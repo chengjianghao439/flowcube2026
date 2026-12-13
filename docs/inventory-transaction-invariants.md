@@ -1,14 +1,62 @@
 # 库存 / 事务 / 幂等不变量
 
+## 现行作业边界
+
+现场作业以本仓 PDA 和正式记录为准。电脑端盘点只编制、下发和查看，允许撤销未下发的草稿。下发后不在电脑端录入、审批或落账。换班时读取同仓最新正式记录，提交携带原版本，冲突保留本机输入。期初批准仍由电脑端办理。
+
+先看[盘点读写边界](#盘点读写边界)、[打印处理表](print-deploy-ops.md#箱贴的当前状态和历史结果)和[验收入口](verification-commands.md#当前验收入口)。发现越仓、覆盖他人实盘、旧标可放行、容器与缓存不符时先停止交付并保存原记录。
+
+## 事务收尾
+
+设备启停的普通事务使用 `withTransaction`，状态和会话吊销共用同一连接。先改仓后停用时，在设备行锁内按新仓复核原调用人范围。普通事务、借用连接、回放、保留失败回执与提交后通知的选择见[后端规范](backend-api-sql-conventions.md#事务边界的选择)。
+
+盘点扫码的 `rollbackScan` 与履约的 `commitFulfillment` 均有专门的提交语义。前者仅在有新请求记录的正式版本拒绝场景退回保存点、保存失败回执，保存失败则全部回滚。后者提交成功后再通知，通知丢失由周期扫描补偿。两者都不能机械换成普通事务包装。
+
+## 盘点读写边界
+
+盘盈条码首次复扫须在锁住原盘点单、核对账号范围、设备仓、库位和条码后确认盘点仍在进行。已取消的盘点不能为作废条码写确认时间。同一已确认条码重试仍核对归属和范围，只读原结果。
+
+`stockcheck.service.js` 负责创建、审批、撤销、盘盈复核和最终落账，不提供手填实盘入口。`stockcheck.query.js` 负责列表与总数、详情、PDA 待盘任务和扫码明细。空仓库范围返回空列表，单据详情和扫码明细在读取单头后先校验访问范围。扫码明细的锁箱标记、箱数、正式行和库位预期在同一连接的只读一致快照中读取，避免查询之间的并发锁箱导致漏列条码。`REPEATABLE READ` 只对这次事务生效。账面数量以有效容器为准，账面箱数与库位预期只计正余量且未被任务锁定的容器。已锁容器不回显账面余量。
+
+`stockcheck.versions.js` 在读写两侧使用相同的盘零识别和正式版本计算。商品版本始终纳入已核对位置。即使扫码行和总量不变，确认另一处为空也会改变版本。核空后再登记盘盈，商品版本还会随实盘总数变化，旧商品页须重新核对。`stockcheck.scan.js` 负责商品、库位两种保存。写入和重放都校验当前授权和作业仓，原键已完成时按回执返回，首次写入时才用 `expectedFormalVersion` 比较正式明细。版本冲突不覆盖他人结果，失败回执按本节上方的收尾规则保存。回执查询通过 `stockcheck.work-receipt.js` 复核真实动作、盘点单、当前权限和设备仓。盘点保存只修改正式明细，PDA 审批后仍须单独执行落账才改变库存。
+
+刷新账面会删除一个商品的正式扫码记录。先锁单头、校验账号范围和作业仓，再校验原键、商品与打开时的 `expectedFormalVersion`。同键成功重放不再清空已重盘的结果。审批与驳回核对 `expectedReviewVersion`，由送审时间、按明细 ID 排序的账面量、实盘量和商品正式版本产生，防止审批到重盘后再次送审的新结果。
+
+电脑取消草稿在单头锁内要求状态 0，不触碰盘盈容器与打印任务。已派发的单据须在 PDA 取消，拒绝从取消草稿入口处理已下发单。批准与驳回只推进审批状态，不写容器和库存缓存。
+
+盘盈建标先锁盘点单，核对当前仓库范围和 PDA 作业仓，再检查原键及正文。并发重试和落账后的重放均返回登记当时的结果。首次建标把待激活容器、打印记录、盘盈明细、实盘更新和回执写进同一事务。打印模块处理渲染失败并保留失败记录，写库异常则整笔回滚。原箱未盘完时，返回值和明细表的实盘数量均为空。
+
+通过本单授权并首次占键后，若建箱前的业务校验明确拒绝登记，例如整数商品填了小数或单箱数量超过 `DECIMAL(12,2)` 上限 9999999999.99，回退至占键后的保存点，仅提交失败回执。越权、设备仓不符、原键冲突或写库异常不会写入或覆盖失败回执。盘盈明细和请求指纹使用去除首尾空格后的完整备注，容器备注只取前 200 个 Unicode 码点。
+
+`347_stockcheck_count_scope.sql` 给 `inventory_check_items` 增加可空的 `count_scope_json`。建单、草稿下发和刷新账面时，以同一次读取的正余量 ACTIVE 容器计算数量与摘要，摘要包含仓库、商品、所选库位及逐箱编号、条码、库位与余量。初始已核对库位为空。刷新清空原实盘，并递增本行刷新次数。按商品的正式版本包含本行刷新次数，按库位的版本包含全单刷新次数，避免空位上的串位扫码沿用刷新前的版本。
+
+两种保存和盘盈建标都比对原摘要。正式保存记录已核对的库位，按商品整组确认时也记录未扫箱所在位置。整仓或按商品建单时，若原串位箱移至已记录的现场位置，须按商品重扫齐全且能还原原摘要，才允许保留原串位事实更正数量。旧单不回填推测值，保留常规手工实盘和逐箱齐全的非库位旧单。缺少摘要的旧单若仍有未扫箱，需先刷新账面后重盘。缺少依据的旧库位单和可能误扣未扫箱的旧记录拒绝执行。
+
+`stockcheck.scope.js` 在 PDA 提审、批准和执行时统一检查锁箱、正式扫描、盘盈条码及范围摘要。库位清单损坏或失效时拒绝作业，电脑仍可查看，已下发的任务可由有权人员在本仓 PDA 取消。锁箱只影响本次盘点范围内的商品，不能通过解锁后沿用受阻页面绕过核对。执行在取齐商品策略和库存维度锁后锁容器，先核对整单及净盘亏的现货预占，再仅变更范围内的容器。已明确整组盘零也按这些容器逐箱结算，不走全仓 FIFO。回归入口为 `npm run smoke:inventory-pda-boundary`。
+
+按商品保存时，对本次填写和从原行继承的现场库位去重后批量加共享锁，拒绝无效编号、异仓库位和新填的已删除库位。旧行关联到异仓时隐藏库位号与编码，正式版本仍用原行计算，允许按原版本在本仓重新核实。按库位保存复用已按明细 ID 加锁的范围，通过一次 `JSON_TABLE` 更新本单受影响商品，包括空扫盘零的商品。商品回执和写库共用同一个两位差量。数量容器实盘超过账面时，额外实物通过「登记盘盈建标」处理，旧版确认字段不放宽数量限制。
+
+## 分区打印的并发边界
+
+区域启停和用途覆盖变更按仓库行锁串行校验。正在排队或打印的设备不能改绑、停用或删除。未领取批次改派重查整批状态，保留原任务 ID、过期时间与幂等键。库存变动和打印结果分开处理，渲染失败继续保留失败记录。
+
+手动释放和重试先定位来源、核对授权，再按 ID 锁容器和箱子，最后锁打印记录并复核来源、用途和仓库。分片锚点也遵循这个顺序。按仓库、来源类型、来源 ID 和用途核对现存记录，优先复用排队或已领取的任务，其余只允许处理最新记录。无来源任务各自独立。已领取的失败记录不能经普通释放重入，旧失败记录被后续任务替代时明确重试返回 `409 PRINT_JOB_STATE_CONFLICT`。收货标签重试提交后通知履约刷新。
+
+盘盈初次登记和后续补打都因缺机失败时，PDA 可以用明细保存的原号请求最新任务。持有容器及打印记录锁后，以 `FOR SHARE OF e,h SKIP LOCKED` 核对盘盈明细和单头，遇到取消或贴标正在持锁时不放行。要求盘点仍在进行、同仓同一待激活容器、未贴标，且每条库存标签均可证明仅缺机、没有派发或回执证据。成功入队时保留盘盈明细和原补打回执，同事务终止被替代记录。取消盘点按单头、盘盈容器、打印记录的顺序加锁，容器作废时一并终止未领取任务。
+
+明确重试在上述校验后用 `FOR SHARE NOWAIT` 复核原打印机归属。配置事务已锁定打印机时返回 `409 PRINT_JOB_STATE_CONFLICT`，保留原失败状态，避免持任务锁反向等待打印机锁。
+
+期初例外仅检查同仓 `stock_init_batches.mode='opening'`、未删除且状态为 1、2、5 或 6 的批次。已完成、已取消和盘差核实批次均不豁免。
+
 ### 2026-12-10 库房岗位职责硬隔离（1A + 2B + 期初箱级防漏扫与 ERP 审批）
 
 - **2B 库房现场作业资格硬闸门（系统管理员拥有最大权限，其余非库房岗位严格隔离）**：新增独立权限点 `pda.warehouse.execute`（`PERMISSIONS.PDA_WAREHOUSE_EXECUTE`，迁移 `338_split_inventory_execution_permissions.sql`），并在 `backend/src/middleware/auth.js` 新增 `requirePdaExecution` / `requireAnyPdaExecution`；所有 PDA 实物写路由均挂载该中间件。**系统管理员（`role_id = 1`）在满足 `pdaOnly` 与单仓设备会话后拥有 ERP 与 PDA 最大权限**；其他非库房岗位每次请求实时查库验证当前角色同时持有 `pda.warehouse.execute` 与对应作业权限码，缺失时统一返回 `403 WAREHOUSE_OPERATOR_REQUIRED`，撤权后下一请求立即生效。
-- **PDA 设备强制绑定唯一仓库**：`pda-devices.routes.js` 与 `pda-devices.service.js` 禁止登记或编辑为不限仓（`warehouseId: null` 返回 `400`）；`pdaSessionRequired()` 对任何历史未绑仓设备会话统一拒绝 `403 PDA_DEVICE_WAREHOUSE_REQUIRED`。
+- **PDA 会话必须指定唯一作业仓**。固定仓设备的会话仓必须与设备一致。共用设备允许 `pda_devices.warehouse_id IS NULL`，签发的会话必须指定账号范围内的单一启用仓库。历史空仓票据不能作业。业务层的设备仓统一取自已验证的 `req.pda.warehouseId`。切仓时锁定设备，在同一事务中吊销本机当前账号的旧票并签发新票。ERP 改绑或停用仍吊销整台设备的会话。
 - **1A 销售改单职责边界（迁移 `336`）**：废止 PDA 直接批准/拒绝改单入口（`POST /api/warehouse-tasks/adjustment-requests/:requestId/{approve,reject}` 统一返回 `410 ADJUSTMENT_PDA_DECISION_MOVED`）；PDA 改为调用 `POST /api/warehouse-tasks/adjustment-requests/:requestId/report-intercept` 仅回报现场可否截停（`1 → 5 可截停` / `1 → 6 无法截停`），**严禁读写 `sale_orders` 或调用改单执行引擎**；ERP 端通过 `POST /api/sale/:id/adjustment-requests/:requestId/confirm`（仅允许状态 `5` 拍板生效 `5 → 2`）或 `/cancel`（状态 `1/5/6 → 4` 终止并恢复原任务）掌握完整商业决策权。
 - **期初核实箱级防漏扫与 ERP 差异审批（迁移 `337`）**：`import.stock-init.js` 详情展开商品当前在库逐箱清单 `bookContainers`；`verifyInitItem` 强制每箱必须要么扫码登记实盘数、要么显式写入 `missingScans`（附原因）或整品 `confirmZero`（附原因），漏扫任一在库箱即拒 `400 STOCK_INIT_UNSCANNED_BOXES_REMAINING`；批次状态机升级为 `1/2 → 5（PDA 提交 ERP 确认）→ 6（ERP 审批通过，零库存写入）→ 3（PDA 执行落账）`，跳过 ERP 审批直接 `/complete` 返回 `409 STOCK_INIT_APPROVAL_REQUIRED`。回归见 `npm run test:inventory-pda-boundary` 与 `npm run smoke:role-segregation-pda`。
 - **期初续传不可修改已开始核实的批次**。同一文件同键只处理未成功行。暂存时通过 `SELECT ... FOR UPDATE` 读取原批次状态，与 PDA 核实和 ERP 审批互斥。仅状态 1 可以新增明细或更新目标量，其他状态抛出 `STOCK_INIT_BATCH_NOT_OPEN`，该行事务回滚并在导入结果中保留行号及原因。成功行不会重新取库存快照。
 - **期初核实版本**。列表、详情和保存共用逐项摘要，包含批次审批轮次、核实快照、可用在库箱、缺失原因、新标和复扫状态。旧页面不得覆盖已核实数量或作废其他人已贴的新标。复扫返回前后版本，期初回放还要核对批次归属。
-- **盘点正式明细并发守卫与现场库位保留（2026-12-12 简化）**：已剥离中间换班暂存层与跨入口裁决接口，保留正式表直接写入与并发版本锁；`stockcheck.service.js` 的 `resolveBoxScanAttribution` 将现场库位继承与实盘数量一致解耦——按商品仅更正数量未重扫库位时继续继承原正式行的 `scanned_location_id`、`expected_location_id` 与 `location_mismatch`（仅更新更正数量后的扫码人），同时保留 `expectedFormalVersion`（`409 FORMAL_SCANS_CHANGED`）防止双 PDA 静默覆盖。
+- **盘点正式明细并发守卫与现场库位保留（2026-12-12 简化）**：已剥离中间换班暂存层与跨入口裁决接口，保留正式表直接写入与并发版本锁；`stockcheck.scan.js` 的 `resolveBoxScanAttribution` 将现场库位继承与实盘数量一致解耦——按商品仅更正数量未重扫库位时继续继承原正式行的 `scanned_location_id`、`expected_location_id` 与 `location_mismatch`（仅更新更正数量后的扫码人），同时保留 `expectedFormalVersion`（`409 FORMAL_SCANS_CHANGED`）防止双 PDA 静默覆盖。
 
 ### 2026-12-09 库存作业边界铁律：ERP 禁止直接改动实物库存，全部物理变动收口至绑定 PDA
 
@@ -16,15 +64,16 @@
   - **已废止直改入口（统一返回 `410`）**：`POST /api/admin/putaway`（`ADMIN_PUTAWAY_DEPRECATED`）、`POST /api/inventory/outbound`（`MANUAL_OUTBOUND_MOVED`）、`PUT /api/stockcheck/:id/items`（`STOCKCHECK_MANUAL_QTY_DISABLED`）。
   - **路由收口至 PDA 专属**：`PUT /inventory/containers/:containerId/location`、`POST /inventory/containers/batch-move`、`POST /inventory/containers/:id/split`、`POST /inventory/containers/:id/split-cases`、`POST /inventory/containers/merge-cases`、`POST /inventory/containers/confirm-barcode`、`POST /plastic-boxes/:id/fill`、`POST /plastic-boxes/:id/repack`、`POST /disposals/:id/dispose`、`POST /stock-outbound-orders/:id/execute`、`POST /inbound-tasks/:id/void-verify-container`、`POST /inbound-tasks/:id/void-receipt`、`POST /stockcheck/:id/{request-approval,items/:itemId/surplus,surplus/:surplusId/confirm-barcode,submit}`、`POST /import/stock-batches/:id/{items/:itemId/verify,scans/:scanId/confirm-barcode,complete}`、`POST /transfer/:id/discrepancy/{report,execute}`、`POST /warehouse-tasks/:id/verify-return-barcode`。
   - **定向扣容器原语**：`containerEngine.deductFromSpecificContainers(conn, ...)` 供其他出库与报废执行按 PDA 实际扫描的 `{ containerId, qty }` 扣减，严格遵循 `lockStockDimension` → 按 `id ASC` 锁容器 → `syncStockFromContainers` 锁序与缓存守恒。
-  - **两段式零预写不变量**：ERP 侧动作（发起其他出库申请、审批报废单、发起收货待撤回 `request-void`、审批盘点结果 `approve-diff`、上传期初库存导入 Excel、审批调拨到货差异 `discrepancy/approve`）在数据库事务内**零容器/零库存缓存写入**；调拨在途异常了结（`forceCloseInTransit`）若存在任何 `PENDING_PUTAWAY` 在途容器则 `409 TRANSFER_IN_TRANSIT_DISCREPANCY_REQUIRED` 拒绝直接作废，仅允许调入仓 PDA 在审批通过后执行 `executeDiscrepancy` 置 `VOID` 并同事务置 `has_transfer_history = 1`。
+  - **两段式零预写不变量**：ERP 侧动作（发起其他出库申请、审批报废单、发起收货待撤回 `request-void`、下发盘点任务、上传期初库存导入 Excel、审批调拨到货差异 `discrepancy/approve`）在数据库事务内**零容器/零库存缓存写入**；调拨在途异常了结（`forceCloseInTransit`）若存在任何 `PENDING_PUTAWAY` 在途容器则 `409 TRANSFER_IN_TRANSIT_DISCREPANCY_REQUIRED` 拒绝直接作废，仅允许调入仓 PDA 在审批通过后执行 `executeDiscrepancy` 置 `VOID` 并同事务置 `has_transfer_history = 1`。
 
 ### 2026-12-09 PDA 强闭环加固：调拨在途拆分拦截、空盒可复用、打包重开清核验与移库幂等
 
 - **调拨在途严禁拆合确认**：`inventory.split.js` 的 `listPendingConfirmContainersOp` 增加 `AND c.transfer_order_id IS NULL` 排除调拨在途箱；`containerEngine.js` 的 `confirmSplitContainer` 明确拒绝 `c.transfer_order_id != null`（`409 CONTAINER_IN_TRANSFER`），确认转 `ACTIVE` 时同步清零 `overdue_notified_at` / `overdue_escalated_at`，并在已确认幂等分支校验 `source_type === 'container_split'`，杜绝跨源误认。
 - **可复用空散件盒与跨权限扫码查询**：`inventory.service.js` 的 `getContainerByBarcode` 放行 `status = 2` 的可复用空散件盒（返回 `containerStatus: 'empty'`）并补返 `transferOrderId` / `sourceType` / `sourceRefId`；`GET /inventory/containers/barcode/:bc` 与 `GET /locations/code/:code` 改为 `requireAnyPermission` 覆盖各 PDA 单岗位权限，同时 `locations` 支持 `?warehouseId=` 与用户范围求交。
 - **批量移库原子幂等与范围前置复核**：`inventory.service.js` `assignContainersLocationBatch` 在按 `id ASC` 锁齐全部容器后，**先执行仓库范围（`assertInScope`）与设备仓核验，再调用 `beginResourceOperationRequest(..., { action: 'inventory.batch-move', resourceId: locationId })`** 与 `completeOperationRequest`；`system.controller.js` 回执查询同步校验 `warehouseId` 范围，确保范围被撤销后重放仍返回 `403 WAREHOUSE_SCOPE_DENIED`。
-- **装箱重开清除出库核验与旧标作废**：迁移 `326_packages_ship_verified_at.sql` 为 `packages` 幂等新增 `ship_verified_at` / `ship_verified_by`；`packages.service.js` 的 `addItem` / `removeItem` 在 `status = 2`（已完成箱）变更明细时自动将箱态重开回 `status = 1`、清空 `ship_verified_at` / `ship_verified_by` 并作废该箱全部 `status IN (0, 1, 4)` 的旧箱贴打印任务；`assertTaskPackagingClosure(..., { requireShipVerified: true })` 在打包出库事务内强制校验全部已完成箱均已服务端扫码核验（否则 `409 PACKAGES_SHIP_UNVERIFIED`）。
-- **分拣格锁后强校验与盘点账面分母**：`warehouse-tasks.sort.js` 核验商品码分拣传入的 `binCode` 与已分配分拣格一致且拦截 `nextSortedQty < sorted_qty`（`409 SORT_QTY_REGRESSION`）；`stockcheck.service.js` 统计 `book_container_count` / `book_loose_box_count` 补齐 `AND c.remaining_qty > 0`（保持 `locked_by_task_id IS NULL`）。
+- **不同任务同时封箱**。`finishPackage`、`printPackageLabel` 与补打中心统一在当前事务使用 `READ COMMITTED`。先锁任务和箱，再锁打印历史行，避免不同任务第一次封箱时空的历史范围相互阻塞插入。不能依靠隔离级别代替同箱串行校验。`tests/helpers/packageLabelLifecycle.js` 将两个独立任务停在真实入队前再同步放行，同时核对迟到的放行不会新建第二张。
+- **装箱重开清除出库核验与旧标作废**：迁移 `326_packages_ship_verified_at.sql` 为 `packages` 幂等新增 `ship_verified_at` / `ship_verified_by`；`packages.service.js` 的 `addItem` / `removeItem` 在 `status = 2`（已完成箱）变更明细时自动将箱态重开回 `status = 1`、清空 `ship_verified_at` / `ship_verified_by` 。迁移 349 后，旧版箱贴同事务标记失效。未领取的 0 和 4 取消为 5，已领取的保留回报，成功与失败历史均保留。重新封箱沿用原键前缀并关联上次记录 ID，重复封箱复用当前任务。`assertTaskPackagingClosure(..., { requireShipVerified: true })` 在打包出库事务内强制校验全部已完成箱均已服务端扫码核验（否则 `409 PACKAGES_SHIP_UNVERIFIED`）。
+- **分拣格锁后强校验与盘点账面分母**：`warehouse-tasks.sort.js` 核验商品码分拣传入的 `binCode` 与已分配分拣格一致且拦截 `nextSortedQty < sorted_qty`（`409 SORT_QTY_REGRESSION`）；`stockcheck.query.js` 统计 `book_container_count` / `book_loose_box_count` 补齐 `AND c.remaining_qty > 0`（保持 `locked_by_task_id IS NULL`）。
 
 ### 2026-12-08 执行期改单申请与 PDA 审批锁序及原子性
 
@@ -113,7 +162,7 @@
 - **守恒**：放货（整件 → 盒）与还原整件（盒 → 若干整件码）都只改变「货在哪只容器里」，`inventory_stock` 的 ACTIVE 合计恒不变；`smoke:plastic-box-batch-a` 逐笔断言汇总守恒。
 - **批次/效期已退役（2026-12-08）**：系统已彻底移除库存批次管理、保质期/有效期采集、混批标识传递与效期并盒拦截；`deductFromContainers` / `deductFromTaskLockedContainers` 与拣货推荐改为纯 **FIFO**（`created_at ASC, id ASC`），同商品同仓整件可自由并入同一塑料盒。历史数据库列（`batch_no`、`mfg_date`、`exp_date`、`is_mixed_batch`、`batch_managed`、`shelf_life_days`）保留不删列，运行时不再读写。
 - **幂等按目标容器绑定**：`fill` / `repack` 的资源级幂等 action 形如 `plastic_box.<动作>.<盒 id>`，同键重放返回原回执（不重复建码、不重复建打印任务）。**范围（仓库）校验必须先于重放判断**——否则同键重放可绕过权限拿到结果。
-- **设备仓只在 PDA 分支生效**（`pdaSessionOptional`，判据以代码为准）：**带 `X-Client: pda` 或携带 `X-PDA-Session`，任一成立即走完整设备闸**（校验票据有效、未吊销、未过期、设备未停用、未换仓、与当前账号一致）；**带 PDA 标记却缺票必须拒绝**（不能当 PC 放行）；**两者都没有才是纯 PC 路径**（走权限 + 仓库数据范围，`req.pda = null`）。走设备闸时业务层还须把**设备绑定仓**与目标盒所属仓比对。
+- **设备仓只在 PDA 分支生效**。共享接口的 `pdaSessionOptional` 识别已认证的 PDA 登录、`X-Client: pda` 或非空 `X-PDA-Session`，任一成立即校验票据、当前账号、设备状态与会话仓。缺票不得放行。纯 ERP 请求仍走权限和仓库数据范围。业务层还须比对作业仓与目标盒所属仓。
   > 注：该闸只保证「票有效」，**不自动核对目标任务仓**——跨仓比对必须在业务服务层显式做。
 - **打印失败降级不回滚库存**：标签入队失败（无可用打印机 / 渲染失败）只产生 `status=3` 的失败记录供补打，业务事务照常提交；两种原因**分开计数**（`noPrinterCount` / `renderFailedCount`），界面不得说错原因。
 
@@ -234,7 +283,7 @@ C2规格复审补充：销售退货receive、QA完成与putaway完成三处门�
 
 ## PDA 退货、盘点与包裹授权顺序（2026-10-06）
 
-退货收货、质检、上架，以及盘点扫码，先按既有业务锁顺序读取当前任务/盘点单，核当前用户仓库范围与非空设备仓，再 begin/replay 原操作回执；合法同键重放仍返回原结果，状态检查保持在回放之后。设备未绑定仓库不能退化为不限仓。退货 PDA 队列也核设备仓属于当前用户范围，并只查询该设备仓。
+退货收货、质检、上架，以及盘点扫码，先按既有业务锁顺序读取当前任务/盘点单，核当前用户仓库范围与非空设备仓，再 begin/replay 原操作回执；合法同键重放仍返回原结果，状态检查保持在回放之后。会话缺少作业仓时必须拒绝作业。退货 PDA 队列也核设备仓属于当前用户范围，并只查询该设备仓。
 
 PDA 新建包裹必须同时满足用户范围和设备仓与任务仓相同。包裹任务列表和条码详情在查询商品与打印详情前核任务仓库范围；无明确归属仓的包裹任务不对限仓用户放行。没有改动数量、状态迁移、预占、资金与凭证政策。回归及设备/实物验证边界见 `docs/security-scope-remediation-2026-10-06.md`。
 
@@ -384,6 +433,9 @@ RF确认仅冻结退款本体/精确付款分配，不出入库；实际receive�
 撤收保持付款、锁定、在途、移出本仓、数量及预占检查；库存维度仍先于容器锁。永久事实使用同任务全部未删容器的当前共享读，包含 VOID，旧调拨流水兼作兼容守卫；不只看撤回候选集。普通无调拨事实的合法撤收保持可用。
 
 补打意图使用 `print.barcodeReprint.<recordId>` / `inbound.reprint.<taskId>`。请求键、操作人、完整规范化正文指纹绑定；新意图入队、事件和原回执同事务。当前权限及来源仓范围在重放前复核；原回执仓范围也复核。同键异正文返回 `PRINT_REPRINT_REQUEST_CONFLICT`，同键并发/重试回原任务，主动再补使用新键。按项目资源绑定约定，不同资源的 action 独立。回执查询同样校验当前权限、当前来源与原回执仓。沿用 operation_requests 的 7 天保留期，超期回执不能保证恢复；原键携带意图创建时间，回执清理后拒绝未知/过期原键重建，预留两分钟时间余量。当前容器/收货头/明细归属和VOID在回执重放及GET读取同样复核；收货来源补打按任务→容器锁序，不取库存维度。全局保留政策不变。
+
+释放与重试先按任务定位来源，按 ID 顺序锁容器、箱子，再锁打印记录复核来源、用途和仓库。容器当前仓须落在授权范围内，与任务仓及已指定的 PDA 作业仓一致。打印记录按同仓、同来源和同用途串行处理。成功入队时，比本次任务更早且已被覆盖的待打印或失败记录置为 `status=3`、`dispatch_reason='superseded'`，保留原失败原因和领取证据。后继清理后也禁止释放、重试这些记录。无机或渲染失败不触发替代，保留期与清理范围不变。已丢失后继证据的历史记录不做推测性回填。
+
 ### 2026-10-10 销售调整与取消的只读交接资料
 
 `warehouse-tasks.handoff.js` 只投影原因、实际申请人/时间、真实阶段与确认人/时间；改单按销售单 ID 和调整 ID 关联同事务变更，取消按销售单和具体任务关联。旧记录没有原因或确认事实时保持空值，前端显示“未记录”。仓库 DTO 不包含销售单价、金额、请求指纹或完整变更正文。任务详情先执行既有范围校验；销售批读还在 helper 内复核真实未删除任务的当前仓库范围，后续仅读可见任务，空范围返回空。部分发货取消后未发物料可能已删，不能由订单头、现存物料或传入任务摘要反推历史任务已授权；不逐行查询。
@@ -475,12 +527,14 @@ confirmContainerReturn仍按既有维度→容器锁序，锁后复核当前容�
 - **数量原始输入尺度前置校验**：其他出库（`stock-outbound.service.js`）、报废执行（`disposal.service.js`）、盘点盘盈建标（`stockcheck.service.js`）与期初核实（`import.stock-init.js`）一律先对原始输入执行 `assertQtyScale` 与 `assertQtyPrecision`，再执行 `roundQty`，禁止先截断取整后校验。
 - **其他出库创建与执行双层幂等**：`stock_outbound.create` 使用 `beginCreationOperationRequest` 载荷指纹防重复建单；`stock_outbound.execute` 沿用资源级幂等 `stock_outbound.execute.<id>`。
 - **期初导入核实依据保护、显式零实盘与标签保留（迁移 `335_stock_init_snapshot.sql`）**：`stock_init_items` 新增 `verified_snapshot_json`（记录 PDA 核实当下本仓未锁定在库条码清单）与 `zero_confirmed`。`verifyInitItem` 支持 `X-Request-Key` 资源级幂等（`stock_init.verify.<itemId>`）及 `keepScanIds`/同位同量复用，重保存不作废已打印物理标签，并持久化 `stock_init_scans.print_job_id`；存在在库库存时禁止空提交隐式清零（`400 STOCK_INIT_EMPTY_VERIFY_FORBIDDEN`），零实盘必须显式提交 `confirmZero: true`。`completeInitBatch` 仅对核实依据内的条码核对与对账，核实后新上架的在库条码绝不触碰；若核实依据内的条码在核实后发生变动或被锁定则拒绝落账（`409 STOCK_INIT_SNAPSHOT_CHANGED`），净减库存时复用 `assertStockcheckLossSupported` 保护现货预占。
-- **标签打印任务回执统一字段**：`enqueueQtyChangedContainerLabels` 返回 `{ printJobIds, printJobByContainerId, noPrinterCount, renderFailedCount }`，其他出库、报废执行、盘点盘盈建标与期初建标均读取 `printJobIds` / `printJobByContainerId` 返回给 PDA 触发手动打印。
+- **标签打印任务回执统一字段**：`enqueueQtyChangedContainerLabels` 返回 `{ printJobIds, printJobByContainerId, noPrinterCount, renderFailedCount }`。盘盈登记单独保留无机且可恢复的 `printJobByContainerId`，写入明细和登记回执，方便补绑后手动打印。此类记录计入 `noPrinterCount`，不计入可立即打印的 `printJobIds`。渲染失败不返回可恢复编号。其他出库、报废执行与期初建标仍按原口径返回任务号。
 
-## 2026-12-10 岗位隔离（1A+2B）、ERP 审批闸门、期初撤回批准与换班暂存（迁移 336–339）
+## 2026-12-10 岗位隔离、期初撤回批准与同仓接续（历史沿革，迁移 336–339）
 
-- **库房岗位资格铁律（2B，迁移 336–338）**：全部物理容器/库存/在途变动路由统一挂载 `requirePdaExecution` / `requireAnyPdaExecution`（**系统管理员 `role_id=1` 在绑仓 PDA 上拥有最大权限**，其他非库房岗位须显式持有 `pda.warehouse.execute`）+ `pdaOnly` + `pdaSessionRequired()`（强制设备绑仓，禁 `warehouse_id IS NULL`）。销售执行期改单按 1A 拆分：PDA 仅通过 `report-intercept` 回报能否截停（不动销售单与库存），ERP 确认生效或终止；旧 `approve/reject` 返回 `410 ADJUSTMENT_PDA_DECISION_MOVED`。
-- **ERP 审批端闸门（`middleware/erpOnly.js` + JWT `clientType`）与期初权限拆分（迁移 `339_stock_init_approve_permission.sql`）**：盘点 `approve-diff`/`reject-diff`、期初 `approve`/`reject`/`revoke-approval`/`cancel`、调拨差异 `discrepancy/approve`/`discrepancy/reject` 与销售改单 `adjustment-requests/:requestId/confirm` 统一挂载 `erpOnly`——除拦截请求头 `X-Client: pda` / `X-PDA-Session` 外，同时校验登录时服务端签发并在 refresh 延续的 JWT 声明 `clientType === 'pda'`（即使剥离请求头仍返回 `403 ERP_ONLY_ACTION`）。期初审批拆出独立权限 `stock.init.approve`（不授 `preset_warehouse_operator`）；按业务要求不做双人同账号互斥，持有审批权者可审批自建单据。
+旧标题中的换班暂存机制已经取消。盘点审批在本仓 PDA，现行入口见[盘点读写边界](#盘点读写边界)。
+
+- **库房岗位资格铁律（2B，迁移 336–338）**：全部物理容器/库存/在途变动路由统一挂载 `requirePdaExecution` / `requireAnyPdaExecution`（**系统管理员 `role_id=1` 在绑仓 PDA 上拥有最大权限**，其他非库房岗位须显式持有 `pda.warehouse.execute`）+ `pdaOnly` + `pdaSessionRequired()`（强制会话指定单一作业仓）。销售执行期改单按 1A 拆分：PDA 仅通过 `report-intercept` 回报能否截停（不动销售单与库存），ERP 确认生效或终止；旧 `approve/reject` 返回 `410 ADJUSTMENT_PDA_DECISION_MOVED`。
+- **ERP 审批端闸门（`middleware/erpOnly.js` + JWT `clientType`）与期初权限拆分（迁移 `339_stock_init_approve_permission.sql`）**：取消盘点草稿 `cancel-draft`、期初 `approve`/`reject`/`revoke-approval`/`cancel`、调拨差异 `discrepancy/approve`/`discrepancy/reject` 与销售改单 `adjustment-requests/:requestId/confirm` 统一挂载 `erpOnly`——除拦截请求头 `X-Client: pda` / `X-PDA-Session` 外，同时校验登录时服务端签发并在 refresh 延续的 JWT 声明 `clientType === 'pda'`（即使剥离请求头仍返回 `403 ERP_ONLY_ACTION`）。期初审批拆出独立权限 `stock.init.approve`（不授 `preset_warehouse_operator`）；按业务要求不做双人同账号互斥，持有审批权者可审批自建单据。
 - **期初逐箱差异暴露、漂移全链路拦截与 `6→2` 撤回批准恢复**：`hydrateBatches` 暴露 `changedBoxes`（原箱实盘 ≠ 账面，即使 `+2/-2` 净抵消仍逐箱展示）与 `driftedBoxes`（核实依据内原箱发生变动、拆箱、耗尽或锁定；核实后另行新上架箱体按迁移 335 约定不触碰）；`requestInitBatchApproval`（`2→5`）与 `approveInitBatch`（`5→6`）均前置调用 `findDriftedItemsInTx`，存在漂移即拒绝返回 `409 STOCK_INIT_REVERIFY_REQUIRED`；当 `completeInitBatch` 返回 `409 STOCK_INIT_SNAPSHOT_CHANGED` 后，ERP 调用 `POST /api/import/stock-batches/:id/revoke-approval`（或驳回 `reject` `5→2`）将批次退回 `2` 并将漂移明细状态复位为 `1`（保留未漂移明细状态 `2`）；`verifyInitItem` 对命中漂移的原箱强制校验本轮显式重核标记 `reverified: true`（未重核直接沿用旧实盘数提交返回 `400 STOCK_INIT_DRIFTED_BOX_REVERIFY_REQUIRED`）。
-- **盘点版本与接续**。`getScanItems` 返回商品、库位和已扫箱的 `formalVersion`，覆盖实盘数、现场库位与串位依据。未盘与已确认零盘分开处理。原来没有账面箱的实扫库位也返回版本。按库位替换前，跨位覆盖其他位置的已扫箱须核对 `expectedScanVersion`，异地无旧箱行且原商品已确认为零时用 `zero`。未改数的箱继承原扫码人，按商品仅改数时保留现场与账面库位证据。
+- **盘点版本与接续**。`getScanItems` 返回商品、库位和已扫箱的 `formalVersion`，覆盖实盘数、现场库位与串位依据。未盘与已确认零盘分开处理。原来没有账面箱的实扫库位也返回版本。按库位替换时，异位已扫箱须以原正式箱行的版本核对 `expectedScanVersion`。没有箱行时，整品已盘零，或 `count_scope_json.locations` 已核对该箱的账面位置，均须传 `zero`。即使另有盘盈或其他位置尚未盘完也保留此依据。未核对的其他位置仍可接续。未改数的箱继承原扫码人，按商品仅改数时保留现场与账面库位证据。
 - **版本冲突和回执**。盘点按商品、按库位提交及期初逐项核实都先验范围与设备仓，再查原键回执。新写入在事务锁内校验 `expectedFormalVersion`。缺版本或空白返回 409 `FORMAL_VERSION_REQUIRED`，过期返回 409 `FORMAL_SCANS_CHANGED`。盘点命中这两类拒绝时回退到写入前的保存点，仅提交失败回执，离线重试者可查询确认。成功回放不重复修改明细。回归见 `npm run smoke:role-segregation-pda` 与 `npm run smoke:inventory-pda-boundary`。

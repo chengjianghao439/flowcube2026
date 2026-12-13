@@ -6,6 +6,7 @@ const { normalizePagination } = require('../../utils/pagination')
 const { CONTAINER_STATUS } = require('../../engine/containerEngine')
 const { MOVE_TYPE } = require('../../engine/inventoryEngine')
 const { fmt } = require('./print-jobs.helpers')
+const { PACKAGE_LABEL_SQL, packageLabelBlockReason } = require('../packages/package-label')
 const {
   STATUS,
   EXPIRE_MESSAGE,
@@ -21,6 +22,7 @@ const {
 
 function requestMetadata(row) {
   return {
+    reprintReason: row.reprint_reason ?? null,
     requestPurpose: ['initial', 'reprint'].includes(row.request_purpose) ? row.request_purpose : null,
     createdById: row.created_by == null ? null : Number(row.created_by),
     createdByName: row.created_by_name ?? null,
@@ -78,9 +80,9 @@ async function findAll({ printerId, status, page = 1, pageSize = 50, scopeWareho
   const [rows] = await pool.query(
     `SELECT j.id, j.printer_id, j.template_id, j.title, j.content_type, j.copies,
             j.priority, j.job_type, j.warehouse_id, j.status, j.retry_count, j.error_message,
-            j.expires_at, j.acknowledged_at, j.job_unique_key, j.dispatch_reason,
+            j.expires_at, j.acknowledged_at, j.job_unique_key, j.dispatch_reason, j.package_label_invalidated_at,
             j.ref_type, j.ref_id, j.ref_code, j.dispatched_at, j.created_by, j.created_at,
-            j.request_purpose, j.created_by_name, j.source_print_job_id,
+            j.request_purpose, j.reprint_reason, j.created_by_name, j.source_print_job_id,
             p.code AS printer_code, p.name AS printer_name
      FROM print_jobs j
      LEFT JOIN printers p ON p.id = j.printer_id
@@ -255,7 +257,7 @@ function genericStatusClause(status, alias = 'j') {
   if (status === 'failed') return { sql: `AND ${alias}.status = ? AND IFNULL(${alias}.error_message, '') NOT IN (?, ?)`, params: [STATUS.FAILED, EXPIRE_MESSAGE, CLIENT_OFFLINE_MESSAGE] }
   if (status === 'printing') return { sql: `AND ${alias}.status = ?`, params: [STATUS.PRINTING] }
   if (status === 'queued') return { sql: `AND ${alias}.id IS NOT NULL AND ${alias}.status = ?`, params: [STATUS.PENDING] }
-  if (status === 'cancelled') return { sql: 'AND 1=0', params: [] }
+  if (status === 'cancelled') return { sql: `AND ${alias}.status = ?`, params: [STATUS.CANCELLED] }
   return { sql: '', params: [] }
 }
 
@@ -342,7 +344,7 @@ async function findInboundBarcodeRecords({ keyword = '', status, page = 1, pageS
         pj.created_at AS print_created_at,
         pj.updated_at AS print_updated_at,
         pj.dispatch_reason,
-        pj.request_purpose, pj.created_by, pj.created_by_name, pj.copies,
+        pj.request_purpose, pj.reprint_reason, pj.created_by, pj.created_by_name, pj.copies,
         pj.acknowledged_at, pj.source_print_job_id, pj.ref_type, pj.ref_id, pj.ref_code,
         pj.printer_code,
         pj.printer_name
@@ -354,7 +356,7 @@ async function findInboundBarcodeRecords({ keyword = '', status, page = 1, pageS
      LEFT JOIN (
        SELECT j.id, j.ref_id, j.status, j.error_message, j.printer_id,
               j.created_at, j.updated_at, j.dispatch_reason,
-              j.request_purpose, j.created_by, j.created_by_name, j.copies,
+              j.request_purpose, j.reprint_reason, j.created_by, j.created_by_name, j.copies,
               j.acknowledged_at, j.source_print_job_id, j.ref_type, j.ref_code,
               pr.code AS printer_code, pr.name AS printer_name
        FROM print_jobs j
@@ -470,7 +472,9 @@ async function findOutboundBarcodeRecords({ keyword = '', status, page = 1, page
   const outboundScope = warehouseScopePredicate(scopeWarehouseIds, 'wt.warehouse_id')
   const like = `%${normalizeBarcodeQueryKeyword(keyword)}%`
   const offset = (page - 1) * pageSize
-  const statusClause = genericStatusClause(status, 'pj')
+  const statusClause = status === 'voided'
+    ? { sql: 'AND (p.status <> 2 OR pj.package_label_invalidated_at IS NOT NULL)', params: [] }
+    : genericStatusClause(status, 'pj')
 
   const [rows] = await pool.query(
     `SELECT
@@ -493,16 +497,17 @@ async function findOutboundBarcodeRecords({ keyword = '', status, page = 1, page
         pj.id AS print_job_id,
         pj.status AS print_status,
         pj.error_message,
+        pj.package_label_invalidated_at,
         pj.printer_id,
         pj.created_at AS print_created_at,
         pj.updated_at AS print_updated_at,
         pj.dispatch_reason,
-        pj.request_purpose, pj.created_by, pj.created_by_name, pj.copies,
+        pj.request_purpose, pj.reprint_reason, pj.created_by, pj.created_by_name, pj.copies,
         pj.acknowledged_at, pj.source_print_job_id, pj.ref_type, pj.ref_id, pj.ref_code,
         pj.printer_code,
         pj.printer_name
      FROM packages p
-     INNER JOIN warehouse_tasks wt ON wt.id = p.warehouse_task_id
+     INNER JOIN warehouse_tasks wt ON wt.id = p.warehouse_task_id AND wt.deleted_at IS NULL
      LEFT JOIN (
        SELECT pwt_in.task_id, MAX(pwt_in.wave_id) AS wave_id
        FROM picking_wave_tasks pwt_in
@@ -511,9 +516,9 @@ async function findOutboundBarcodeRecords({ keyword = '', status, page = 1, page
      ) pwt ON pwt.task_id = wt.id
      LEFT JOIN picking_waves pw ON pw.id = pwt.wave_id
      LEFT JOIN (
-       SELECT j.id, j.ref_id, j.status, j.error_message, j.printer_id,
+       SELECT j.id, j.ref_id, j.status, j.error_message, j.printer_id, j.package_label_invalidated_at,
               j.created_at, j.updated_at, j.dispatch_reason,
-              j.request_purpose, j.created_by, j.created_by_name, j.copies,
+              j.request_purpose, j.reprint_reason, j.created_by, j.created_by_name, j.copies,
               j.acknowledged_at, j.source_print_job_id, j.ref_type, j.ref_code,
               pr.code AS printer_code, pr.name AS printer_name
        FROM print_jobs j
@@ -521,7 +526,7 @@ async function findOutboundBarcodeRecords({ keyword = '', status, page = 1, page
        INNER JOIN (
          SELECT ref_id, MAX(id) AS max_id
          FROM print_jobs
-         WHERE ref_type = 'package'
+         WHERE ${PACKAGE_LABEL_SQL}
          GROUP BY ref_id
        ) latest ON latest.max_id = j.id
      ) pj ON pj.ref_id = p.id
@@ -538,6 +543,8 @@ async function findOutboundBarcodeRecords({ keyword = '', status, page = 1, page
   )
   const mapped = rows.map((row) => {
     const derived = deriveGenericBarcodeStatus(row)
+    const packageStatus = Number(row.package_status)
+    const voidReason = packageLabelBlockReason(packageStatus, row.package_label_invalidated_at)
     return {
       category: 'outbound',
       recordId: Number(row.record_id),
@@ -571,21 +578,25 @@ async function findOutboundBarcodeRecords({ keyword = '', status, page = 1, page
             updatedAt: row.print_updated_at,
           }
         : null,
-      canReprint: true,
+      packageStatus,
+      canReprint: !voidReason,
+      barcodeStatusKey: voidReason ? 'voided' : 'sealed',
+      barcodeStatusLabel: !voidReason ? '已封箱' : packageStatus === 3 ? '箱子已作废' : '箱贴已失效',
+      voidReason,
     }
   })
 
   const [[{ total: totalRaw }]] = await pool.query(
     `SELECT COUNT(*) AS total
      FROM packages p
-     INNER JOIN warehouse_tasks wt ON wt.id = p.warehouse_task_id
+     INNER JOIN warehouse_tasks wt ON wt.id = p.warehouse_task_id AND wt.deleted_at IS NULL
      LEFT JOIN (
-       SELECT j.id, j.ref_id, j.status, j.error_message, j.printer_id, j.updated_at
+       SELECT j.id, j.ref_id, j.status, j.error_message, j.printer_id, j.package_label_invalidated_at, j.updated_at
        FROM print_jobs j
        INNER JOIN (
          SELECT ref_id, MAX(id) AS max_id
          FROM print_jobs
-         WHERE ref_type = 'package'
+         WHERE ${PACKAGE_LABEL_SQL}
          GROUP BY ref_id
        ) latest ON latest.max_id = j.id
      ) pj ON pj.ref_id = p.id
@@ -613,7 +624,7 @@ async function findLogisticsBarcodeRecords({ keyword = '', status, page = 1, pag
   const [rows] = await pool.query(
     `SELECT j.id, j.printer_id, j.status, j.error_message, j.dispatch_reason,
             j.created_at, j.updated_at, j.ref_type, j.ref_id, j.ref_code, j.title, j.copies,
-            j.request_purpose, j.created_by, j.created_by_name, j.acknowledged_at, j.source_print_job_id,
+            j.request_purpose, j.reprint_reason, j.created_by, j.created_by_name, j.acknowledged_at, j.source_print_job_id,
             p.code AS printer_code, p.name AS printer_name
      FROM print_jobs j
      LEFT JOIN printers p ON p.id = j.printer_id

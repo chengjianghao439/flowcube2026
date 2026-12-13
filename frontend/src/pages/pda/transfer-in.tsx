@@ -288,7 +288,7 @@ export default function PdaTransferInPage() {
       />
       <PdaFlash flash={flash} />
 
-      <PdaFlowSteps steps={TRANSFER_IN_STEPS} currentId={currentContainer ? 'location' : 'container'} />
+      {canExecuteTransfer && <PdaFlowSteps steps={TRANSFER_IN_STEPS} currentId={currentContainer ? 'location' : 'container'} />}
 
       <div className="flex-1 overflow-y-auto">
         <div className="max-w-md mx-auto px-4 py-3.5 space-y-3">
@@ -356,7 +356,7 @@ export default function PdaTransferInPage() {
                     </div>
                   </div>
                   <div className={`shrink-0 rounded-xl px-2.5 py-1.5 text-right tabular-nums ${itemDone ? 'bg-success/10 text-success-ink' : 'bg-primary/10 text-primary'}`}>
-                    <p className="text-xs font-medium opacity-80">{itemDone ? '已入完' : '待入库'}</p>
+                    <p className="text-xs font-medium">{itemDone ? '已入完' : '待入库'}</p>
                     <p className="text-lg font-bold leading-tight">
                       {formatQty(remainingIn)}
                       {item.unit ? <span className="ml-0.5 text-xs font-semibold">{item.unit}</span> : null}

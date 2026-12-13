@@ -14,7 +14,7 @@
  * - shipping     待出库：warehouse_tasks status = 6
  * - saleReturn   销售退货：return_tasks status IN (1,2,3,4) 且已提交
  * - transfer     调拨：transfer_orders status IN (2待出库, 3在途)，设备仓库在 from/to 任一
- * - stockcheck   盘点：inventory_checks status = 1 进行中且仍有未扫明细（或历史无明细空单）
+ * - stockcheck   盘点：盘点中（含待提交）、待审批、待落账
  * - cancelReturn 拣货退回：warehouse_tasks cancel_requested_at 非空（逆向归还中）
  * - adjustments  改单确认：warehouse_tasks adjustment_requested_at 非空
  */
@@ -133,22 +133,7 @@ async function getTodoCounts(warehouseId, scopeWarehouseIds = null, user = null)
   const [checkRows] = await pool.query(
     `SELECT COUNT(*) AS n FROM inventory_checks ic
      WHERE ic.deleted_at IS NULL
-       AND (
-         ic.status = 5
-         OR (
-           ic.status = 1
-           AND (
-             EXISTS (
-               SELECT 1 FROM inventory_check_items ici
-               WHERE ici.check_id = ic.id AND ici.actual_qty IS NULL
-             )
-             OR NOT EXISTS (
-               SELECT 1 FROM inventory_check_items ici
-               WHERE ici.check_id = ic.id
-             )
-           )
-         )
-       ) ${icScope.sql}`,
+       AND ic.status IN (1, 4, 5) ${icScope.sql}`,
     icScope.params,
   )
 

@@ -139,7 +139,7 @@ export const StatementPanel = forwardRef<StatementPanelHandle, Props>(function S
     { key: 'status', title: '状态', width: 90, render: (v, row) => (
       <SoftStatusLabel label={(row as ReconciliationStatement).statusName} tone={ST_TONE[v as number] ?? 'draft'} />
     )},
-    { key: 'id', title: '操作', width: 130, render: (_, row) => {
+    { key: 'id', title: '操作', width: 164, render: (_, row) => {
       const r = row as ReconciliationStatement
       // 与「按单登记」tab 一致：主按钮 + 下拉次操作，随状态变化
       const items: TableActionItem[] = [{ label: '明细', afterMenuClose: true, onClick: () => setDetailId(r.id) }]

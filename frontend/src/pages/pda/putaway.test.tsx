@@ -12,6 +12,8 @@ import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { useAuthStore } from '@/store/authStore'
+import type { User } from '@/types'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import { ApiClientError } from '@/api/client'
 import Page from './putaway'
@@ -301,6 +303,19 @@ test('上架请求结果未知时保留原箱和库位步骤', async () => {
   expect(host.textContent).toContain('上架结果待确认')
   const draft = JSON.parse(sessionStorage.getItem('pda_flow_inbound-putaway-1979')!)
   expect(draft).toMatchObject({ stepId: 'scan-location', context: { containerId: 917 } })
+})
+
+test('只读上架详情保留进度，标题不要求查验员扫码', async () => {
+  const prev = useAuthStore.getState().user
+  try {
+    useAuthStore.setState({ user: { id: 9, roleId: 37, permissions: ['pda.warehouse.execute', 'inbound.order.view'] } as User })
+    await mountPage({ ...TASK, status: 3 })
+    await vi.waitFor(() => expect(host.textContent).toContain('本单上架进度'))
+    expect(host.querySelector('h1')?.textContent).toBe('上架进度')
+    expect(host.textContent).not.toContain('手动输入')
+  } finally {
+    await act(async () => useAuthStore.setState({ user: prev }))
+  }
 })
 
 test('上架页展示本单进度与待上架条码清单', async () => {

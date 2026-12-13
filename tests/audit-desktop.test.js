@@ -374,3 +374,322 @@ test('packaged app ignores FLOWCUBE_UPDATE_MANIFEST_PUBLIC_KEY env override', as
   assert.match(h.update.getUpdateState().message, /缺少可信更新清单公钥/)
   assert.equal(h.opened.length, 0)
 })
+
+// 使用真实主进程注册的生命周期回调，显示器、定时器、原生对话框由测试驱动。
+async function windowHarness(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'flowcube-window-test-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const app = Object.assign(new EventEmitter(), {
+    getVersion: () => '1.0.0', getPath: () => dir, requestSingleInstanceLock: () => true,
+    whenReady: () => Promise.resolve(), quit() {},
+  })
+  const area = { x: 0, y: 0, width: 1280, height: 720 }
+  const screen = Object.assign(new EventEmitter(), {
+    getPrimaryDisplay: () => ({ workArea: area }), getDisplayMatching: () => ({ workArea: area }),
+  })
+  const messages = new Map()
+  const boxes = []
+  const loads = []
+  const timers = new Map()
+  let win
+  let bridge
+  class BrowserWindow extends EventEmitter {
+    static getAllWindows() { return win ? [win] : [] }
+    static fromWebContents() { return win }
+    constructor() {
+      super()
+      win = this
+      this.bounds = { ...area }
+      this.webContents = Object.assign(new EventEmitter(), {
+        isDestroyed: () => false, session: { setPermissionRequestHandler() {}, setPermissionCheckHandler() {} },
+        setWindowOpenHandler() {}, send() {}, executeJavaScript: async () => {},
+      })
+    }
+    getBounds() { return this.bounds }
+    setBounds(next) { this.bounds = { ...next } }
+    isDestroyed() { return !!this.closed }
+    isMinimized() { return false }
+    isMaximized() { return false }
+    show() {}
+    focus() {}
+    async loadURL(url) { loads.push(url); this.webContents.mainFrame = { url } }
+    close() {
+      let prevented = false
+      this.emit('close', { preventDefault() { prevented = true } })
+      if (!prevented) {
+        this.closed = true
+        this.emit('closed')
+      }
+    }
+  }
+  const electron = {
+    app, screen, BrowserWindow, Menu: {},
+    ipcMain: { handle() {}, on: (name, fn) => messages.set(name, fn) },
+    dialog: { showMessageBox: (_, options) => new Promise(resolve => {
+      boxes.push({ ...options, answer: response => resolve({ response }) })
+    }) },
+    contextBridge: { exposeInMainWorld: (_, value) => { bridge = value } },
+    ipcRenderer: { send: (name, ...args) => messages.get(name)?.({
+      sender: win.webContents, senderFrame: win.webContents.mainFrame,
+    }, ...args) },
+  }
+  load('desktop/main.js', {
+    electron, 'electron-log/main': quiet, './lib/localPrint': {},
+    './lib/updateCheck': { supportsWindowsUpdate: () => false, getUpdateState: () => ({ stage: 'idle' }) },
+  }, {
+    setTimeout(fn, ms) { timers.set(fn, ms); return fn },
+    clearTimeout(fn) { timers.delete(fn) },
+  })
+  load('desktop/preload.js', { electron })
+  await new Promise(resolve => setImmediate(resolve))
+  const tick = async (limit = 3000) => {
+    for (const [fn, ms] of [...timers]) if (ms <= limit && timers.delete(fn)) fn()
+    await new Promise(resolve => setImmediate(resolve))
+  }
+  return { win, app, bridge, boxes, screen, loads, tick, wc: win.webContents }
+}
+
+test('连续关闭只确认一次，取消后刷新仍受保护，确认后才放行本窗的卸载', async t => {
+  const { win, wc, boxes, bridge, tick } = await windowHarness(t)
+  const unloadAllowed = () => {
+    let allowed = false
+    wc.emit('will-prevent-unload', { preventDefault() { allowed = true } })
+    return allowed
+  }
+  win.close()
+  win.close()
+  assert.equal(boxes.length, 1)
+  assert.doesNotMatch(boxes[0].message, /未保存/)
+  boxes[0].answer(1)
+  await tick()
+  assert.equal(win.isDestroyed(), false)
+  bridge.setDirtyTabTitles(['新建销售单', '新建采购单'])
+  win.close()
+  win.close()
+  assert.equal(boxes.length, 2)
+  assert.match(boxes[1].message, /未保存/)
+  assert.match(boxes[1].detail, /新建销售单.*新建采购单/s)
+  assert.equal(boxes[1].defaultId, 1)
+  boxes[1].answer(1)
+  await tick()
+  assert.equal(unloadAllowed(), false)
+  win.close()
+  assert.equal(boxes[2].detail, boxes[1].detail)
+  boxes[2].answer(0)
+  await tick()
+  assert.equal(win.isDestroyed(), true)
+})
+
+test('仅原生确认后允许绕过一次 beforeunload，普通刷新及下次刷新都不放行', async t => {
+  const { win, wc, boxes, tick } = await windowHarness(t)
+  let allowed = 0
+  function unload() { wc.emit('will-prevent-unload', { preventDefault() { allowed++ } }) }
+  unload()
+  assert.equal(allowed, 0)
+  win.close()
+  win.close = () => { unload(); unload() }
+  boxes[0].answer(0)
+  await tick()
+  assert.equal(allowed, 1)
+})
+
+test('连续渲染崩溃即使每次成功加载也只自动重试两次，手动重试后稳定运行才恢复额度', async t => {
+  const { wc, loads, boxes, tick } = await windowHarness(t)
+  const crash = () => wc.emit('render-process-gone', {}, { reason: 'crashed' })
+  for (let i = 0; i < 3; i++) {
+    wc.emit('did-finish-load')
+    crash()
+    await tick()
+  }
+  assert.equal(loads.length, 3)
+  assert.equal(boxes.length, 1)
+  assert.match(boxes[0].buttons[0], /重试/)
+  boxes[0].answer(0)
+  await tick()
+  assert.equal(loads.length, 4)
+  wc.emit('did-finish-load')
+  await tick(60000)
+  crash()
+  await tick()
+  assert.equal(loads.length, 5)
+})
+
+test('主文档加载失败合并重复信号，耗尽后可直接退出，关闭后不再加载', async t => {
+  const { wc, win, boxes, tick, loads, screen } = await windowHarness(t)
+  const fail = (code = -6, main = true) => wc.emit('did-fail-load', {}, code, 'fail', loads[0], main)
+  fail(-3)
+  fail(-6, false)
+  await tick()
+  assert.equal(loads.length, 1)
+  for (let i = 0; i < 3; i++) {
+    fail()
+    fail()
+    await tick()
+    assert.equal(loads.length, Math.min(i + 2, 3))
+  }
+  assert.equal(boxes.length, 1)
+  assert.match(boxes[0].buttons[1], /退出/)
+  boxes[0].answer(1)
+  await tick(60000)
+  assert.equal(win.isDestroyed(), true)
+  assert.equal(screen.listenerCount('display-removed'), 0)
+  assert.equal(boxes.length, 1)
+  assert.equal(loads.length, 3)
+})
+
+test('关窗确认期间不重载，取消后继续恢复，已恢复的文档不再重试', async t => {
+  const { win, wc, boxes, loads, tick } = await windowHarness(t)
+  const fail = () => wc.emit('did-fail-load', {}, -6, 'fail', loads[0], true)
+  fail()
+  win.close()
+  await tick()
+  assert.equal(loads.length, 1)
+  boxes[0].answer(1)
+  await tick()
+  await tick()
+  assert.equal(loads.length, 2)
+  fail()
+  // 另一轮导航已成功提交新的主文档。
+  wc.emit('did-navigate', {}, loads[0])
+  wc.emit('did-finish-load')
+  await tick()
+  assert.equal(loads.length, 2)
+})
+
+test('副屏断开和第二次启动都让离屏窗口可见', async t => {
+  const { win, screen, app, tick } = await windowHarness(t)
+  win.bounds = { x: 2000, y: -100, width: 1700, height: 900 }
+  screen.emit('display-removed')
+  await tick()
+  assert.deepEqual(win.bounds, { x: 0, y: 0, width: 1280, height: 720 })
+  win.bounds.x = -2000
+  app.emit('second-instance')
+  assert.equal(win.bounds.x, 0)
+})
+
+test('最大化的窗口断开副屏后恢复到剩余显示器，仍保持最大化', async t => {
+  const { win, screen, tick } = await windowHarness(t)
+  win.bounds.x = 2000
+  let maximized = true
+  win.isMaximized = () => maximized
+  win.getNormalBounds = () => win.bounds
+  win.maximize = () => { maximized = true; win.emit('maximize') }
+  win.unmaximize = () => { maximized = false; win.emit('unmaximize') }
+  screen.emit('display-removed')
+  await tick()
+  assert.equal(win.bounds.x, 0)
+  assert.equal(win.isMaximized(), true)
+})
+
+test('应用菜单退出同样确认，新主文档不能沿用旧确认或旧未保存标签', async t => {
+  const { win, app, bridge, wc, boxes, tick } = await windowHarness(t)
+  let exits = 0
+  app.quit = () => {
+    let intercepted = false
+    app.emit('before-quit', { preventDefault() { intercepted = true } })
+    if (!intercepted) { exits++; win.close() }
+  }
+  bridge.setDirtyTabTitles(['旧表单'])
+  app.quit()
+  assert.equal(exits, 0)
+  assert.match(boxes[0].detail, /旧表单/)
+  wc.emit('did-navigate')
+  boxes[0].answer(0)
+  await tick()
+  assert.equal(win.isDestroyed(), false)
+  app.quit()
+  assert.equal(boxes[1].detail, undefined)
+  boxes[1].answer(0)
+  await tick()
+  assert.equal(exits, 1)
+  assert.equal(win.isDestroyed(), true)
+})
+
+test('确认时收到新增未保存标签，不沿用空白工作区的退出授权', async t => {
+  const { win, bridge, boxes, tick } = await windowHarness(t)
+  win.close()
+  bridge.setDirtyTabTitles(['新建销售单'])
+  boxes[0].answer(0)
+  await tick()
+  assert.equal(win.isDestroyed(), false)
+  win.close()
+  assert.match(boxes[1].detail, /新建销售单/)
+})
+
+test('恢复提示期间页面自己加载成功，过期的重试选择不再重新加载', async t => {
+  const { wc, boxes, loads, tick } = await windowHarness(t)
+  for (let i = 0; i < 3; i++) {
+    wc.emit('render-process-gone', {}, { reason: 'crashed' })
+    await tick()
+  }
+  wc.emit('did-navigate', {}, loads[0])
+  wc.emit('did-finish-load')
+  boxes[0].answer(0)
+  await tick()
+  assert.equal(loads.length, 3)
+})
+
+test('最大化窗口只剩 8 像素边框相交时重定位，正常最大化溢出 8 像素不抖动', async t => {
+  const { win, screen, tick } = await windowHarness(t)
+  let maximized = true
+  let restores = 0
+  win.isMaximized = () => maximized
+  win.getNormalBounds = () => win.bounds
+  win.maximize = () => { maximized = true; win.emit('maximize') }
+  win.unmaximize = () => { restores++; maximized = false; win.emit('unmaximize') }
+  win.bounds = { x: -8, y: -8, width: 1296, height: 736 }
+  screen.emit('display-metrics-changed')
+  await tick()
+  assert.equal(restores, 0)
+  for (const [x, y] of [[1272, -8], [-1288, -8], [-8, 712], [-8, -728]]) {
+    win.bounds = { x, y, width: 1296, height: 736 }
+    screen.emit('display-removed')
+    await tick()
+    assert.deepEqual(win.bounds, { x: 0, y: 0, width: 1280, height: 720 })
+    assert.equal(win.isMaximized(), true)
+  }
+  assert.equal(restores, 4)
+})
+
+test('失败主文档随后发出完成事件不能取消待恢复或重置额度', async t => {
+  const { wc, boxes, loads, tick } = await windowHarness(t)
+  for (let i = 0; i < 3; i++) {
+    wc.emit('did-fail-load', {}, -6, 'fail', loads[0], true)
+    wc.emit('did-finish-load')
+    await tick(60000)
+    assert.equal(loads.length, Math.min(i + 2, 3))
+  }
+  assert.equal(boxes.length, 1)
+  wc.emit('did-finish-load')
+  boxes[0].answer(0)
+  await tick()
+  assert.equal(loads.length, 4)
+})
+
+test('旧恢复提示期间新主文档再次崩溃，旧选择失效，新的恢复提示只出现一次且退出后停止', async t => {
+  const { win, wc, boxes, loads, tick } = await windowHarness(t)
+  const crash = () => wc.emit('render-process-gone', {}, { reason: 'crashed' })
+  for (let i = 0; i < 3; i++) {
+    crash()
+    await tick()
+  }
+  assert.equal(boxes.length, 1)
+  wc.emit('did-navigate', {}, loads[0])
+  wc.emit('did-finish-load')
+  crash()
+  crash()
+  await tick()
+  assert.equal(boxes.length, 1)
+  boxes[0].answer(0)
+  await tick()
+  await tick()
+  assert.equal(loads.length, 3)
+  assert.equal(boxes.length, 2)
+  assert.match(boxes[1].buttons[0], /重试/)
+  boxes[1].answer(1)
+  await tick()
+  await tick(60000)
+  assert.equal(win.isDestroyed(), true)
+  assert.equal(boxes.length, 2)
+  assert.equal(loads.length, 3)
+})

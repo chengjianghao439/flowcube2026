@@ -13,6 +13,8 @@ import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { useAuthStore } from '@/store/authStore'
+import type { User } from '@/types'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import Page from './ship'
 
@@ -149,6 +151,17 @@ test('出库入口提示物流码或箱码，无退货任务时在空态展示�
   expect(host.textContent).toContain('请逐箱扫描本任务全部物流码或箱码')
 })
 
+test('作业权撤销时标题切到进度，扫码入口同时消失', async () => {
+  const prev = useAuthStore.getState().user
+  try {
+    expect(host.querySelector('h1')?.textContent).toBe('出库确认')
+    await act(async () => useAuthStore.setState({ user: { id: 10, roleId: 37, permissions: ['pda.warehouse.execute', 'warehouse.task.view'] } as User }))
+    expect(host.querySelector('h1')?.textContent).toBe('出库进度')
+    expect(host.textContent).not.toContain('扫描物流码或箱码出库')
+    expect(api.ship).not.toHaveBeenCalled()
+  } finally { await act(async () => useAuthStore.setState({ user: prev })) }
+})
+
 async function scanBox(barcode = 'BOX1') {
   const manual=[...host.querySelectorAll('button')].find(b=>b.textContent==='手动输入')
   if (manual) await act(async()=>manual.click())
@@ -189,6 +202,100 @@ const twoBoxShipInfo = (scannedBarcode: string) => ({
       items: [{ id: 2, productId: 12, productCode: 'P002', productName: 'B型底座', unit: '套', qty: 4, labelBarcode: 'I000102' }],
     },
   ],
+})
+
+async function openShipment() {
+  await act(async () => { root.unmount() })
+  root = createRoot(host)
+  await act(async () => {
+    root.render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter initialEntries={['/pda/ship/21']}>
+          <Routes>
+            <Route path="/pda/ship/:id" element={<Page />} />
+            <Route path="/pda/ship" element={<Page />} />
+          </Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    )
+  })
+}
+
+const action = (label: string) => [...host.querySelectorAll('button')].find(b => b.textContent === label)
+
+test.each(['切换', '继续出库'])('指定单据点%s后重新显示通用出库列表和扫码栏', async label => {
+  api.pkgs.mockResolvedValue([{ barcode: 'L000001', status: 2 }])
+  api.pkg.mockResolvedValue(twoBoxShipInfo('L000001'))
+  await openShipment()
+  expect(host.textContent).toContain('WT-BATCH-2')
+  if (label === '继续出库') await act(async () => { await api.confirm({ taskId: 21 }) })
+  await act(async () => { action(label)!.click() })
+  await act(async () => { await new Promise(r => setTimeout(r, 10)) })
+  expect(host.textContent).toContain('WT-RET-B')
+  expect(host.textContent).not.toContain('WT-BATCH-2')
+  expect(action('手动输入')).toBeDefined()
+  expect(api.ship).not.toHaveBeenCalled()
+})
+
+test('刷新包裹期间不允许切换，避免旧响应重新占用出库页', async () => {
+  api.pkgs.mockResolvedValue([{ barcode: 'L000001', status: 2 }])
+  const details = twoBoxShipInfo('L000001')
+  let finish!: (value: typeof details) => void
+  const latest = new Promise<typeof details>(resolve => { finish = resolve })
+  api.pkg.mockResolvedValueOnce(details).mockReturnValueOnce(latest)
+  await openShipment()
+  await act(async () => { action('刷新')!.click() })
+  expect(action('切换')?.disabled).toBe(true)
+  await act(async () => { finish(details) })
+  expect(action('切换')?.disabled).toBe(false)
+})
+
+test('指定任务中箱码反查的单据不一致时留在原单重试', async () => {
+  api.pkgs.mockResolvedValue([{ barcode: 'L000001', status: 2 }])
+  api.pkg.mockResolvedValue({ ...twoBoxShipInfo('L000001'), warehouseTaskId: 99, taskNo: 'WT-OTHER' })
+  await openShipment()
+  expect(host.textContent).toContain('出库任务 #21 加载失败')
+  expect(host.textContent).not.toContain('WT-OTHER')
+  expect(action('手动输入')).toBeUndefined()
+  expect(action('重试')).toBeDefined()
+})
+
+test('指定任务在第一箱之前也不能被其他单的箱码替换', async () => {
+  api.pkgs.mockResolvedValue([{ barcode: 'L000001', status: 2 }])
+  api.pkg.mockResolvedValueOnce(twoBoxShipInfo('L000001')).mockResolvedValueOnce({
+    ...twoBoxShipInfo('L000099'), warehouseTaskId: 99, taskNo: 'WT-OTHER',
+  })
+  await openShipment()
+  expect(host.textContent).toContain('已核对 0 / 2 箱')
+  await scanBox('L000099')
+  expect(host.textContent).toContain('WT-BATCH-2')
+  expect(host.textContent).not.toContain('WT-OTHER')
+  expect(api.err).toHaveBeenCalledWith(expect.stringContaining('切换'))
+})
+
+test.each([
+  ['已出库', { warehouseTaskStatus: 7 }],
+  ['拣货退回', { cancelRequestedAt: '2026-12-13T09:12:00Z' }],
+  ['改单', { adjustmentPending: true }],
+] as const)('指定单据%s时只展示状态，不能收箱码、拍照或确认出库', async (message, flags) => {
+  api.pkgs.mockResolvedValue([{ barcode: 'L000001', status: 2 }])
+  api.pkg.mockResolvedValue({ ...twoBoxShipInfo('L000001'), ...flags })
+  await openShipment()
+  expect(host.textContent).toContain(message)
+  expect(action('手动输入')).toBeUndefined()
+  expect(host.querySelector('input[type=file]')).toBeNull()
+  expect(host.textContent).not.toContain('请先逐箱扫码核对')
+  expect(action('切换')).toBeDefined()
+})
+
+test('无有效箱时不进入已作废的包裹，也不引导扫描其他任务', async () => {
+  api.pkgs.mockResolvedValue([{ barcode: 'L000001', status: 3 }])
+  api.task.mockResolvedValue({ id: 21, taskNo: 'WT-BATCH-2', taskType: 'sale', status: 5 })
+  await openShipment()
+  expect(host.textContent).toContain('暂无有效物流箱')
+  expect(api.pkg).not.toHaveBeenCalled()
+  expect(action('手动输入')).toBeUndefined()
+  expect(action('返回出库列表')).toBeDefined()
 })
 
 test('多箱任务必须逐箱扫码核对每箱所装商品，未核全禁止出库，核全后点击确认出库', async () => {
@@ -387,6 +494,7 @@ test('深链 /pda/ship/:id 读取包裹失败时停留在目标单号并提供�
   })
   await act(async () => { await new Promise(r => setTimeout(r, 20)) })
   expect(host.textContent).toContain('出库任务 #101 加载失败')
+  expect(action('手动输入')).toBeUndefined()
   expect(host.textContent).not.toContain('WT-RET-A')
   expect(host.textContent).not.toContain('待出库的退货任务')
 

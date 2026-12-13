@@ -3,7 +3,8 @@
  * 路由：/pda/pack
  */
 import { CircleCheck, Package as PackageIcon } from 'lucide-react'
-import { useState, useCallback, useEffect, useMemo, useRef } from 'react'
+import { useState, useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from 'react'
+import { getDeviceBindingSnapshot, subscribeDeviceBinding } from '@/lib/pdaDeviceBinding'
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { parseBarcode } from '@/utils/barcode'
@@ -28,14 +29,16 @@ import { useNetworkStatus } from '@/hooks/useNetworkStatus'
 import { triggerPrintPoll } from '@/lib/printQueue'
 import { useCriticalPdaAction } from '@/hooks/useCriticalPdaAction'
 import { usePendingRequests } from '@/hooks/usePendingRequests'
-import { resolvePackPendingSpec } from '@/lib/pdaPackRecovery'
+import { packageReceiptNotice, resolvePackPendingSpec } from '@/lib/pdaPackRecovery'
 import { DoneBoxDetail, DoneBoxList, LastFinishedPrintCard, PackedInBoxCard, PackSkuProgressCard, UnprintedBoxesNotice, VoidPackageDialog } from './pack/PackComponents'
 import { PackRecoveryNotice, RemovePackageItemDialog } from './pack/PackRecoveryCard'
 import { PackBottomActions } from './pack/PackBottomActions'
-import { PackDoneScreen, renderPackPreconditionView } from './pack/PackStateViews'
+import { PackDoneScreen } from './pack/PackDoneScreen'
+import { renderPackPreconditionView } from './pack/PackStateViews'
 import { computeSkuPackProgress, isPackFrozenRecordTrusted, packageLabelTraceMessage, readPositiveId, resolveScanPackQty } from './pack/packHelpers'
 
 export default function PdaPackPage() {
+  useSyncExternalStore(subscribeDeviceBinding, getDeviceBindingSnapshot, getDeviceBindingSnapshot)
   const navigate = useNavigate()
   const routeParams = useParams()
   const [params] = useSearchParams()
@@ -43,6 +46,7 @@ export default function PdaPackPage() {
   const authUser = useAuthStore(s => s.user)
   const { can } = usePdaRole()
   const canPack = !authUser || can(PERMISSIONS.WAREHOUSE_TASK_PACK)
+  const canReprint = canPack && (!authUser || can(PERMISSIONS.PRINT_JOB_REPRINT))
   const isOnline = useNetworkStatus() === 'online'
   const { flash, ok, err, warn } = usePdaFeedback()
   const routeTaskId = readPositiveId(routeParams.id) || readPositiveId(params.get('taskId'))
@@ -115,7 +119,7 @@ export default function PdaPackPage() {
     [pendingRecords],
   )
   // 箱贴打印 / 完成打包与 finish 同源：旧版 action 都绑了 taskId，换成 base 后旧记录会永久失联。
-  // 同样只**定位**，沿用原 action 让记录继续阻断；是否据以恢复另有严格校验（见各自 resolveServerState）。
+  // 沿用旧记录的操作名，原箱归属交由 pdaPackRecovery 核对。
   // 后缀 `none` 是旧版在 taskId 缺失时写的（`package.print.${taskId || 'none'}`）：
   // 同样**沿用原 action** 让它继续阻断（不静默消失）；后缀不是数字时 resolver 不据以恢复。
   const legacyPrintRecord = useMemo(
@@ -126,18 +130,14 @@ export default function PdaPackPage() {
     () => pendingRecords.find((r) => /^warehouse\.pack-done\.(\d+|none)$/.test(String(r.action || ''))) ?? null,
     [pendingRecords],
   )
-  // 「是否**据以恢复内容**」的严格校验在下面两处（都不满足就只阻断、不恢复）：
-  //   · `frozenRecordTrusted` —— 决定冻结卡片**展不展示原内容**（归属不明时只提示人工核对）；
-  //   · `resolveServerState` —— 决定能不能把查询结果判成「本次成功」。
-  // 三道条件：① scoped action 后缀 === `metadata.taskId`；② `packageId` 为正整数；③ owner 可信。
-  // 任一条不满足 ⇒ **仍然沿用旧 action 让记录继续阻断**（不静默消失），但**不据其 metadata 恢复**，
-  // 由用户显式「清除记录」收场 —— **不静默抛弃**。
-
+  // 无法核对归属时仍阻断重复提交。冻结卡片和断线查询分别校验原任务与箱号。
   const [lastFinishedPrint, setLastFinishedPrint] = useState<{ packageId: number; printJobId: number } | null>(null)
   const finishAction = useCriticalPdaAction<{
     id: number
     allPackagesDone?: boolean
     printJobId?: number | null
+    printJobStatus?: number | null
+    printQueued?: boolean
     awaitingPrint?: boolean
     printJob?: PackagePrintJob
     /** 回执自带原任务 id：用来判断「所有箱完成」是不是**当前任务**的结论 */
@@ -146,50 +146,37 @@ export default function PdaPackPage() {
     // 有旧版 scoped 记录 ⇒ 沿用原 action（不绑 taskId 的新写法见下）；
     // 否则用 base：`usePendingRequests` 按 action 名存/找记录，带 taskId 会让「换任务重挂」
     // 后匹配不上，冻结定位与「确认」入口一起消失。服务端幂等 action 仍是 scoped
-    // `package.finish.<箱id>`，具体绑定由 `resolveServerState` 里的 scoped 查询完成。
+    // `package.finish.<箱id>`，恢复时由关键操作钩子根据冻结的箱号查询。
     action: legacyFinishRecord?.action ?? 'package.finish',
     requestAction: 'package.finish',
     label: '完成箱子',
-    onConfirmed: async (data) => {
+    onConfirmed: async (data, { recovered }) => {
       await refetch()
       const jobId = Number(data?.printJobId ?? data?.printJob?.id)
-      if (Number.isInteger(jobId) && jobId > 0) {
-        setLastFinishedPrint({ packageId: Number(data?.id || 0), printJobId: jobId })
+      const status = data?.printJobStatus ?? data?.printJob?.status
+      const awaiting = status === 4 || (status == null && data?.awaitingPrint === true)
+      setLastFinishedPrint(awaiting && Number.isSafeInteger(jobId) && jobId > 0
+        ? { packageId: Number(data.id), printJobId: jobId } : null)
+      const notice = recovered && packageReceiptNotice('package.finish', data)
+      if (notice) {
+        if (notice.warning) warn(notice.text, 5000)
+        else ok(notice.text)
+        return
       }
-      ok(`箱子已完成（#${data?.id ?? '—'}），请点击「打印箱贴」出纸`)
-      // 「所有箱子都完成了」只对当前任务说：可能是在**别的任务**的页面上查回**原任务**的原箱回执，
-      // 直接说「所有箱完成」会被当成当前任务的结论。回执自带 `warehouseTaskId`，据此判断；
-      // 该字段缺失 / 非法时不能拼出 `#NaN`，退回一句中文说明。
-      const originalTaskId = Number(data?.warehouseTaskId)
-      const hasOriginalTaskId = Number.isInteger(originalTaskId) && originalTaskId > 0
-      const isCurrentTask = hasOriginalTaskId && originalTaskId === Number(taskId)
-      if (data.allPackagesDone && isCurrentTask) {
+      const title = `箱子已完成（#${data?.id ?? '—'}）`
+      if (data?.printJob?.renderFailed) warn(`${title}，箱贴生成失败，请检查标签模板后补打`, 5000)
+      else if (status === 3 || status === 5 || (!awaiting && data?.printQueued === false)) {
+        warn(`${title}，箱贴未进入打印队列，请核对打印记录`, 5000)
+      } else if ((status === 0 || status === 1) && data.printJob?.dispatchHint?.clientOnline === false) {
+        warn(packageLabelTraceMessage(data.printJob), 5000)
+      } else if (data?.allPackagesDone && Number(data.warehouseTaskId) === Number(taskId)) {
         ok('本任务所有箱子已完成。请确认箱贴打印完成后，再结束打包进入待出库。')
-      } else if (data.allPackagesDone) {
-        warn(
-          hasOriginalTaskId
-            ? `这是原任务 #${originalTaskId} 的箱子，该任务箱子已全部完成；当前任务以本页列表为准。`
-            : '这是其它任务的箱子（结果里没有任务号），当前任务以本页列表为准。',
-          5000,
-        )
-      }
-    },
-    resolveServerState: async ({ record }) => {
-      const spec = resolvePackPendingSpec(record, 'package.finish')
-      if (!spec || spec.blockedMessage || !spec.expectedPackageId) return { effective: false }
-      const packageId = spec.expectedPackageId
-      const st = await getOperationRequestStatusApi(record.requestKey, spec.queryAction)
-      if (st?.status !== 'success') return { effective: false }
-      if (st.resourceId != null && Number(st.resourceId) !== packageId) return { effective: false }
-      return {
-        effective: true,
-        data: st.data as { id: number; allPackagesDone?: boolean },
-        message: '本次完成箱已确认',
-      }
+      } else ok(status === 0 || status === 1 ? '箱贴已加入打印队列' : title)
     },
   })
   const printAction = useCriticalPdaAction<{
     queued: boolean
+    renderFailed?: boolean
     job?: PackagePrintJob | unknown
   }>({
     // 与 finish 同源的问题：action 绑 `taskId` 会让「换任务重挂」后原 pending 匹配不上。
@@ -197,12 +184,16 @@ export default function PdaPackPage() {
     action: legacyPrintRecord?.action ?? 'package.print-label',
     requestAction: 'package.print-label',
     label: '箱贴打印',
-    onConfirmed: async (data) => {
-      // **三种成功路径都走这里**（正常提交 / 恢复确认 / hook 兜底确认）——所以轮询唤醒、刷新、
-      // 离线提示、未绑定提示**全部放这一处**。只放 mutation 会让「查回执恢复」那条路静默：
-      // 恢复不走 `mutation.onSuccess`，用户确认完什么提示都看不到。
+    onConfirmed: async (data, { recovered }) => {
       const job = (data?.job && typeof data.job === 'object' ? data.job : null) as
         (PackagePrintJob & { id?: number; refCode?: string }) | null
+      const notice = recovered && packageReceiptNotice('package.print-label', data)
+      if (notice) {
+        refetch()
+        if (notice.warning) warn(notice.text, 5000)
+        else ok(notice.text)
+        return
+      }
       if (data?.queued === true) {
         // PDA 自身不打印，箱贴由仓库里的桌面打印客户端领取执行；此处唤醒仅在桌面端生效
         triggerPrintPoll()
@@ -214,22 +205,9 @@ export default function PdaPackPage() {
         else ok(`箱贴已加入打印队列（打印任务 #${job?.id ?? '—'}${job?.refCode ? `，箱 ${job.refCode}` : ''}）——仅表示已排队，不代表已出纸`)
       } else {
         // 未绑定打印机：泛指「本次打印记录」，**不**拿当前界面上的箱去补旧 payload 里缺的信息
-        warn('本次打印记录已保留，但未排队、未出纸；请先绑定打印机，再到「打印记录」页补打', 5000)
-      }
-    },
-    resolveServerState: async ({ record }) => {
-      const spec = resolvePackPendingSpec(record, 'package.print-label')
-      if (!spec || spec.blockedMessage || !spec.expectedPackageId) return { effective: false }
-      const packageId = spec.expectedPackageId
-      const st = await getOperationRequestStatusApi(record.requestKey, spec.queryAction)
-      if (st?.status !== 'success') return { effective: false }
-      if (st.resourceId != null && Number(st.resourceId) !== packageId) return { effective: false }
-      const job = (st.data as { job?: { refId?: number } } | null)?.job
-      if (job && job.refId != null && Number(job.refId) !== packageId) return { effective: false }
-      return {
-        effective: true,
-        data: st.data as { queued: boolean; job?: PackagePrintJob | unknown },
-        message: '本次箱贴打印已确认',
+        warn(data?.renderFailed
+          ? '箱贴生成失败，记录已保留，请检查标签模板后补打'
+          : '本次打印记录已保留，未进入打印队列，请先绑定打印机再补打', 5000)
       }
     },
   })
@@ -516,6 +494,7 @@ export default function PdaPackPage() {
   const printLabelMut = useMutation({
     mutationFn: async (pkgId: number) => {
       if (!taskDetail) throw new Error('任务数据仍在加载，请稍后重试')
+      if (!canReprint) throw new Error('没有补打箱贴权限')
       if (taskDetail.status !== WT_STATUS.PACKING) throw new Error('当前任务不是待打包状态，不能打印箱贴')
       const pkg = (packages ?? []).find(p => Number(p.id) === pkgId)
       const result = await printAction.run((requestKey, config) =>
@@ -554,12 +533,6 @@ export default function PdaPackPage() {
       if (res.kind === 'pending') {
         warn('网络中断，装箱结果待确认。请先确认刚才那次是否成功，再决定是否重试。')
         return
-      }
-      const awaitingManualPrint = Boolean(res.data.awaitingPrint || res.data.printJob?.status === 4)
-      if (!awaitingManualPrint) {
-        const job = res.data.printJob
-        if (job?.dispatchHint?.clientOnline === false) warn(packageLabelTraceMessage(job), 5000)
-        else ok(packageLabelTraceMessage(job), 4000)
       }
       if (progress.remainingTotalQty === 0) {
         setActiveTab('done')
@@ -733,7 +706,9 @@ export default function PdaPackPage() {
     onGoHome: () => navigate('/pda'),
     onRetryTask: () => { void refetchTask() },
   })
-  if (preconditionView !== null || !taskDetail) return <>{preconditionView}</>
+  if (preconditionView !== null || !taskDetail) {
+    return <><PdaFlash flash={flash} />{preconditionView}</>
+  }
 
   const totalBoxes = activeBoxes.length
   const doneBoxes = doneBoxesList.length
@@ -835,7 +810,9 @@ export default function PdaPackPage() {
             </div>
           )}
           {recoveryNotice}
-          {canPack && lastFinishedPrint && (
+          {canEditBoxes && !pkgError && !pkgLoading && lastFinishedPrint && doneBoxesList.some(box =>
+            Number(box.id) === lastFinishedPrint.packageId && box.printStatus?.key === 'awaiting_print'
+            && Number(box.printStatus.jobId) === lastFinishedPrint.printJobId) && (
             <LastFinishedPrintCard
               packageId={lastFinishedPrint.packageId}
               printJobId={lastFinishedPrint.printJobId}
@@ -912,7 +889,8 @@ export default function PdaPackPage() {
                 removingItemId={removingItemId}
                 onBack={() => setSelectedDoneBoxId(null)}
                 onRemoveItem={(item) => handleRemoveFromBox(selectedDoneBox, item)}
-                onPrintLabel={canPack ? () => {
+                onRelease={() => { void refetch() }}
+                onPrintLabel={canReprint ? () => {
                   if (anySubmitBlocked) { err(anyBlockedReason || '上次操作结果待确认，请先确认'); return }
                   printLabelMut.mutate(selectedDoneBox.id)
                 } : undefined}

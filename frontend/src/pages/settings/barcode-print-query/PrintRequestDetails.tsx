@@ -1,5 +1,5 @@
 import { formatDisplayDateTime } from '@/lib/dateTime'
-import { formatPrintStatus } from '@/utils/displayFormatters'
+import { formatPrintIssue, formatPrintStatus } from '@/utils/displayFormatters'
 import type { BarcodePrintJobInfo } from '@/types/print-jobs'
 
 const REF_LABELS: Record<string, string> = {
@@ -16,11 +16,16 @@ function printResultHint(status: BarcodePrintJobInfo['statusKey']) {
 }
 
 /** 展示已打开的打印任务及其客户端回报。 */
-export default function PrintRequestDetails({ job, hasNewerJob }: { job: BarcodePrintJobInfo; hasNewerJob: boolean }) {
+export default function PrintRequestDetails({ job, hasNewerJob, allowReprint }: { job: BarcodePrintJobInfo; hasNewerJob: boolean; allowReprint: boolean }) {
   const purpose = job.requestPurpose === 'initial' ? '初打' : job.requestPurpose === 'reprint' ? '补打' : '未记录'
   const requester = `${job.createdByName || '未记录'}${job.createdById != null ? `（#${job.createdById}）` : ''}`
   const copies = job.requestedCopies != null ? `${job.requestedCopies} 份` : '未记录'
-  const state = job.statusKey === 'success' ? '客户端回报成功' : formatPrintStatus(job.statusKey, job.printStateLabel, job.errorMessage)
+  // 详情只描述当次打印结果。能否补打取决于当前业务记录，不能按旧任务的失败状态判断。
+  const state = job.statusKey === 'success' ? '客户端回报成功'
+    : allowReprint && !hasNewerJob ? formatPrintStatus(job.statusKey, job.printStateLabel, job.errorMessage)
+    : job.statusKey === 'unassigned' ? '未配置打印机'
+    : job.statusKey === 'failed' ? '打印失败'
+    : formatPrintStatus(job.statusKey, job.printStateLabel)
   const referenceLabel = job.refType ? REF_LABELS[job.refType] : null
   const fields = [
     ['记录 ID', `#${job.id}`],
@@ -46,7 +51,7 @@ export default function PrintRequestDetails({ job, hasNewerJob }: { job: Barcode
         </div>)}
         {job.errorMessage && <div className="min-w-0 space-y-0.5 sm:col-span-2">
           <dt className="text-xs text-muted-foreground">错误</dt>
-          <dd className="whitespace-pre-wrap text-destructive-ink [overflow-wrap:anywhere]">{job.errorMessage}</dd>
+          <dd className="whitespace-pre-wrap text-destructive-ink [overflow-wrap:anywhere]">{formatPrintIssue(job.errorMessage)}</dd>
         </div>}
       </dl>
       <p className="border-t pt-3 text-xs leading-5 text-muted-foreground">

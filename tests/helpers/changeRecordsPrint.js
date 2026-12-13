@@ -20,6 +20,23 @@ async function runPrintCases(c, test, { packedSale }) {
     assert.equal(job.created_by_name, c.mark)
     assert.equal(Number(job.copies), 1)
   }
+  const { STATUS, claimClientJobs } = c.req('backend/src/modules/print-jobs/print-jobs.service')
+  // 同一条码仍在排队或打印时会沿用原任务。验证独立补打的元数据前，先由这台合成电脑领走并确认上一张。
+  const finishJob = async job => {
+    const id = Number(job.id)
+    if (Number(job.status) === STATUS.AWAITING_PRINT) {
+      const released = await c.ok('POST', '/print-jobs/release', { jobIds: [id] }, { headers: c.a.headers })
+      assert.deepEqual(released.releasedIds, [id])
+    } else {
+      assert.equal(Number(job.status), STATUS.PENDING)
+    }
+    const claimed = await claimClientJobs({ identity: c.printClient.identity, scopeWarehouseIds: [c.a.id], limit: 1 })
+    assert.deepEqual(claimed.map(row => row.id), [id])
+    await c.ok('POST', `/print-jobs/${id}/complete-client`, { ackToken: claimed[0].ackToken }, { headers: c.printClient.headers })
+    const done = await c.one('SELECT status,request_purpose FROM print_jobs WHERE id=?', [id])
+    assert.equal(Number(done.status), STATUS.DONE)
+    assert.equal(done.request_purpose, job.request_purpose)
+  }
   await test('打印元数据迁移：重复执行、列序与未知形状拒绝', async () => {
     const { splitSqlStatements } = c.req('backend/src/database/sqlStatements')
     const parts = splitSqlStatements(fs.readFileSync(path.join(__dirname, '../../backend/src/database/287_print_request_metadata.sql'), 'utf8'))
@@ -41,11 +58,12 @@ async function runPrintCases(c, test, { packedSale }) {
   })
   const sample = await c.receive('PRINT-META')
   c.guiBarcode = sample.barcode
-  await test('自动收货初打与中心并发补打：目的独立、回放一次、库存账款不变', async () => {
+  await test('收货初打确认后从中心并发补打，目的独立、回放一次、库存账款不变', async () => {
     const original = await jobs('inventory_container', sample.containerId)
     assert.equal(original.length, 1); metadata(original[0], 'initial')
     const facts = async () => ({ container: await c.one('SELECT remaining_qty,status,warehouse_id,locked_by_task_id FROM inventory_containers WHERE id=?', [sample.containerId]), payable: await c.rows('SELECT id,total_amount,paid_amount FROM payment_records WHERE type=1 AND order_id=? ORDER BY id', [sample.poId]) })
     const before = await facts(), requestKey = key(), body = { category: 'inbound', recordId: sample.containerId }
+    await finishJob(original[0])
     const pair = await Promise.all([c.ok('POST', '/print-jobs/barcodes/reprint', body, { key: requestKey }), c.ok('POST', '/print-jobs/barcodes/reprint', body, { key: requestKey })])
     assert.deepEqual(pair[0], pair[1])
     assert.deepEqual(await c.ok('POST', '/print-jobs/barcodes/reprint', body, { key: requestKey }), pair[0])
@@ -63,7 +81,9 @@ async function runPrintCases(c, test, { packedSale }) {
     const item = await c.one('SELECT id FROM inbound_task_items WHERE task_id=?', [sample.taskId])
     const outcomes = []
     for (const body of [{ mode: 'task' }, { mode: 'item', itemId: item.id }, { mode: 'barcode', barcode: sample.barcode }]) {
-      const before = (await jobs('inventory_container', sample.containerId)).length, requestKey = key()
+      const previous = await jobs('inventory_container', sample.containerId)
+      const before = previous.length, requestKey = key()
+      await finishJob(previous.at(-1))
       const first = await c.ok('POST', `/inbound-tasks/${sample.taskId}/reprint`, body, { key: requestKey })
       assert.deepEqual(await c.ok('POST', `/inbound-tasks/${sample.taskId}/reprint`, body, { key: requestKey }), first)
       const rows = await jobs('inventory_container', sample.containerId)
@@ -132,6 +152,7 @@ async function runPrintCases(c, test, { packedSale }) {
     const packed = await packedSale('PRINT-OUTBOUND')
     const original = await jobs('package', packed.packageId)
     assert.ok(original.length); metadata(original.at(-1), 'initial')
+    await finishJob(original.at(-1))
     const out = await c.ok('POST', '/print-jobs/barcodes/reprint', { category: 'outbound', recordId: packed.packageId }, { key: key() })
     const packageRow = (await jobs('package', packed.packageId)).at(-1)
     metadata(packageRow, 'reprint')

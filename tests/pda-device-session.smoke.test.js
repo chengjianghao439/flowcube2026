@@ -14,6 +14,9 @@
  * 运行：node tests/pda-device-session.smoke.test.js
  */
 
+const { isDeepStrictEqual } = require('node:util')
+const { createHash, randomBytes } = require('node:crypto')
+const { setTimeout: delay } = require('node:timers/promises')
 const {
   createLogger,
   prepareSmokeContext,
@@ -61,12 +64,13 @@ async function registerDevice(http, token, { deviceName, warehouseId }) {
 }
 
 /** 用设备码+密钥换票据 */
-async function openSession(http, token, { deviceCode, deviceSecret }) {
+async function openSession(http, token, { deviceCode, deviceSecret }, warehouseId) {
   const resp = await http.post('/api/pda/sessions', {
     token,
-    json: { device_code: deviceCode, device_secret: deviceSecret },
+    json: { device_code: deviceCode, device_secret: deviceSecret, warehouse_id: warehouseId },
   })
-  return { status: resp.status, token: resp.data?.data?.session_token, warehouseId: resp.data?.data?.warehouse_id }
+  return { status: resp.status, code: resp.data?.code, token: resp.data?.data?.session_token,
+    warehouseId: resp.data?.data?.warehouse_id, options: resp.data?.data?.warehouse_options }
 }
 
 /** 建一张指定仓库、已提交到 PDA 的收货订单 */
@@ -81,6 +85,33 @@ async function seedInboundTask(ctx, token, warehouse) {
   const taskId = Number(taskResp.data?.data?.taskId)
   await ctx.http.post(`/api/inbound-tasks/${taskId}/submit`, { token })
   return { taskId, product }
+}
+
+async function scenarioRuntimeStats({ http, warehouseToken }, log, adminToken) {
+  log.section('运行统计只对系统管理员可见')
+  const path = '/api/system/runtime-stats'
+  log.assert('匿名不读取运行统计', (await http.get(path)).status === 401)
+  log.assert('仓库账号不能读取全站统计', (await http.get(path, { token: warehouseToken })).status === 403)
+  const { status, data } = await http.get(path, { token: adminToken })
+  const stats = data?.data
+  log.assert('管理员可见模板计数、连接等待、履约与打印状态',
+    status === 200 && data.success && stats?.requests?.some(r => r.path === '/api/warehouse-tasks/:id')
+    && Number.isSafeInteger(stats.pool?.waiting) && Number.isSafeInteger(stats.fulfillment?.pending)
+    && ['empty', 'ok'].includes(stats.print?.pendingState))
+}
+
+async function scenarioClientCapabilities({ http, warehouseToken }, log, adminToken) {
+  log.section('客户端功能声明不授予设备管理权限')
+  const path = '/api/system/client-capabilities'
+  log.assert('未登录不能查询功能声明', (await http.get(path)).status === 401)
+  const expected = { schemaVersion: 1, sharedPdaWarehouse: true, disabledPdaDelete: true, printerAreas: true }
+  for (const [role, token] of [['管理员', adminToken], ['仓库作业员', warehouseToken]]) {
+    const result = await http.get(path, { token })
+    log.assert(`${role}仅收到协议版本和已就绪功能`, result.status === 200 && result.data?.success === true
+      && isDeepStrictEqual(result.data.data, expected), `status=${result.status}`)
+  }
+  const denied = await registerDevice(http, warehouseToken, { deviceName: '无管理权限的共用机', warehouseId: null })
+  log.assert('作业员读取功能声明后仍无权登记共用设备', denied.status === 403 && denied.raw?.code === 'PERMISSION_DENIED')
 }
 
 async function scenarioRegisterAndBind(ctx, log, token) {
@@ -117,13 +148,47 @@ async function scenarioRegisterAndBind(ctx, log, token) {
     `票据仓库=${session.warehouseId} 期望=${warehouse.id}`,
   )
 
-  const unboundAttempt = await registerDevice(http, token, { deviceName: '禁止不限仓设备', warehouseId: null })
-  log.assert('★ 登记不限仓设备（warehouseId=null）必须被 400 拒绝', unboundAttempt.status === 400, `status=${unboundAttempt.status}`)
-
   const wrongSecret = await openSession(http, ctx.warehouseToken, { deviceCode: created.data.deviceCode, deviceSecret: 'x'.repeat(64) })
   log.assert('错误密钥换不到票据', wrongSecret.status === 401, `status=${wrongSecret.status}`)
 
   return { device: created.data, sessionToken: session.token }
+}
+
+async function scenarioSharedDevice(ctx, log, token, fixed) {
+  log.section('共用设备：选仓、续期、切仓和改回固定仓')
+  const { http, pool, warehouse, warehouseToken, pdaSessionHeaders } = ctx
+  const second = await createWarehouse(pool, '共用设备验证仓')
+  const created = await registerDevice(http, token, { deviceName: '跨仓共用机', warehouseId: null })
+  log.assert('不限仓账号可以登记共用设备', created.status === 201 && created.data.warehouseId === null)
+  if (created.status !== 201) return
+  const exchange = id => openSession(http, warehouseToken, created.data, id)
+  const renew = ticket => http.post('/api/pda/sessions/renew', { token: warehouseToken, headers: pdaSessionHeaders(ticket) })
+  const choice = await exchange()
+  log.assert('多仓待选择时不签票', choice.status === 409 && choice.code === 'PDA_WAREHOUSE_SELECTION_REQUIRED'
+    && !choice.token && [warehouse, second].every(w => choice.options?.some(o => o.id === w.id)))
+  const first = await exchange(warehouse.id)
+  log.assert('选择首仓签发单仓票据', !!first.token && first.warehouseId === warehouse.id)
+  if (!first.token) return
+  const renewed = await renew(first.token)
+  log.assert('续期保留作业仓', renewed.status === 200 && renewed.data.data.warehouse_id === warehouse.id)
+  if (!renewed.ok) return
+  const task = await seedInboundTask(ctx, token, warehouse)
+  const receive = ticket => http.post(`/api/inbound-tasks/${task.taskId}/receive`, {
+    token: warehouseToken, headers: pdaSessionHeaders(ticket),
+    json: { productId: task.product.id, packages: [{ qty: 1 }] },
+  })
+  log.assert('共用机在当前作业仓可正常收货', (await receive(renewed.data.data.session_token)).ok)
+  const next = await exchange(second.id)
+  log.assert('切换后新票可用，旧票失效', next.warehouseId === second.id && !!next.token
+    && (await renew(renewed.data.data.session_token)).status === 403)
+  const blocked = await receive(next.token)
+  log.assert('共用机选第二仓后不能收第一仓的货', blocked.status === 403 && /仓库不一致/.test(blocked.data.message), blocked.data.code)
+  const [received] = await dbQuery(pool, 'SELECT SUM(received_qty) AS qty FROM inbound_task_items WHERE task_id=?', [task.taskId])
+  log.assert('切仓后被拒绝的收货未重复入账', Number(received.qty) === 1)
+  const locked = await openSession(http, warehouseToken, fixed.device, second.id)
+  log.assert('固定仓设备不能通过换票改仓', locked.status === 403 && !locked.token)
+  const update = await http.put('/api/pda-devices/' + created.data.id, { token, json: { warehouseId: second.id } })
+  log.assert('ERP 改为固定仓即吊销既有票据', update.status === 200 && (await renew(next.token)).status === 403)
 }
 
 async function scenarioCrossWarehouseBlocked(ctx, log, token, bound) {
@@ -154,6 +219,167 @@ async function scenarioCrossWarehouseBlocked(ctx, log, token, bound) {
 
   const [items] = [await dbQuery(ctx.pool, 'SELECT COALESCE(SUM(received_qty),0) AS q FROM inbound_task_items WHERE task_id=?', [others.taskId])]
   log.assert('被拒时别仓那张单一件都没入账', Number(items[0].q) === 0, `received=${items[0].q}`)
+  return otherWarehouse
+}
+
+async function deviceState(db, id) {
+  const [row] = await dbQuery(db,
+    `SELECT d.status, d.warehouse_id,
+            (SELECT COUNT(*) FROM pda_device_sessions s WHERE s.device_id=d.id AND s.revoked_at IS NULL) AS tickets
+       FROM pda_devices d WHERE d.id=?`, [id])
+  return { status: row.status, warehouseId: Number(row.warehouse_id), tickets: Number(row.tickets) }
+}
+
+async function waitForDeviceLock(connection) {
+  const deadline = Date.now() + 5000
+  while (true) {
+    const [[{ blocked }]] = await connection.query(
+      `SELECT EXISTS (
+         SELECT 1 FROM performance_schema.data_lock_waits w
+         JOIN performance_schema.threads b ON b.THREAD_ID=w.BLOCKING_THREAD_ID
+         JOIN performance_schema.data_locks r ON r.ENGINE_LOCK_ID=w.REQUESTING_ENGINE_LOCK_ID
+         WHERE b.PROCESSLIST_ID=CONNECTION_ID() AND r.OBJECT_SCHEMA=DATABASE() AND r.OBJECT_NAME='pda_devices'
+       ) AS blocked`)
+    if (Number(blocked)) return
+    if (Date.now() >= deadline) throw new Error('操作未进入设备行锁等待')
+    await delay(20)
+  }
+}
+
+async function scenarioWarehouseLists({ http, pool, warehouse }, log, second, userId, erp, pda) {
+  const key = randomRef('PDA')
+  const records = [[warehouse.id, key + 'A'], [second.id, key + 'B']]
+  const ids = records.map(([, code]) => code)
+  try {
+    await pool.query('INSERT INTO warehouse_locations (warehouse_id, code, name) VALUES ?',
+      [records.map(([id, code]) => [id, code, code])])
+    await pool.query('INSERT INTO warehouse_racks (warehouse_id, code) VALUES ?', [records])
+    await pool.query('INSERT INTO inventory_checks (warehouse_id, check_no, warehouse_name, operator_id, operator_name, status) VALUES ?',
+      [records.map(([id, code]) => [id, code, code, userId, '设备读取测试', 0])])
+    for (const path of ['/api/stockcheck', '/api/locations', '/api/racks']) {
+      const url = `${path}?keyword=${key}`
+      const rows = (await http.get(url, erp)).data?.data?.list
+      const own = rows?.find(t => t.warehouseId === warehouse.id)
+      const other = rows?.find(t => t.warehouseId === second.id)
+      log.assert(`ERP 读取两仓 ${path}`, rows?.length === 2 && own && other)
+      if (!own || !other) continue
+      const list = (await http.get(url, pda)).data?.data
+      log.assert(`PDA 列表和总数仅含本仓 ${path}`, list?.pagination?.total === 1
+        && list.list.length === 1 && list.list[0].id === own.id)
+      log.assert(`PDA 可查本仓详情 ${path}`, (await http.get(path + '/' + own.id, pda)).ok)
+      const rejected = await http.get(path + '/' + other.id, pda)
+      log.assert(`PDA 不能按编号读取他仓 ${path}`, rejected.status === 403 && rejected.data.code === 'WAREHOUSE_SCOPE_DENIED')
+      for (const route of [url, path + '/' + own.id]) {
+        const missing = await http.get(route, { token: pda.token })
+        log.assert(`PDA 缺票不得读取 ${route.split('?')[0]}`, missing.status === 403 && missing.data.code === 'PDA_SESSION_REQUIRED')
+      }
+    }
+    const active = '/api/racks/active'
+    const racks = (await http.get(active, pda)).data?.data
+    log.assert('启用货架只含作业仓', racks?.some(r => r.code === ids[0]) && racks.every(r => r.warehouseId === warehouse.id))
+    log.assert('启用货架缺票拒绝读取', (await http.get(active, { token: pda.token })).data?.code === 'PDA_SESSION_REQUIRED')
+  } finally {
+    await pool.query('UPDATE inventory_checks SET deleted_at=NOW() WHERE check_no IN (?) AND operator_id=?', [ids, userId])
+    await pool.query('UPDATE warehouse_racks SET deleted_at=NOW() WHERE code IN (?) AND warehouse_id IN (?)', [ids, [warehouse.id, second.id]])
+    await pool.query('UPDATE warehouse_locations SET deleted_at=NOW() WHERE code IN (?) AND name=code', [ids])
+  }
+}
+
+async function scenarioSharedReads(ctx, log, admin, second) {
+  log.section('同一账号双端读取：PDA 缺票不能放宽到 ERP 范围，固定仓撤权后不能续期')
+  const { http, pool, warehouse, warehouseUser } = ctx
+  const account = { username: randomRef('pda_reads'), password: randomBytes(24).toString('hex') }
+  const created = await http.post('/api/users', {
+    token: admin, json: { ...account, roleId: warehouseUser.roleId, realName: '设备读取测试' },
+  })
+  const userId = created.data?.data?.id
+  if (!userId) throw new Error(`创建读取测试账号失败 HTTP ${created.status}`)
+  const scope = async warehouseIds => {
+    const response = await http.put(`/api/users/${userId}/warehouse-scope`, { token: admin, json: { warehouseIds } })
+    if (!response.ok) throw new Error(`设置测试仓库范围失败 HTTP ${response.status}`)
+  }
+  try {
+    await scope([warehouse.id, second.id])
+    const erp = await login(http, account.username, account.password)
+    const signed = await http.post('/api/auth/login', { json: account, headers: noSessionHeaders() })
+    const { token, refreshToken } = signed.data?.data ?? {}
+    if (!erp.token || !token || !refreshToken) throw new Error('读取测试账号双端登录失败')
+    const fixed = await registerDevice(http, admin, { deviceName: '双端读取固定仓', warehouseId: warehouse.id })
+    const first = await openSession(http, token, fixed.data)
+    if (!first.token) throw new Error('固定仓设备换票失败')
+    const list = '/api/inbound-tasks'
+    const read = (token, headers) => http.get(list, { token, headers })
+    const deny = (label, res) => log.assert(label, res.status === 403 && res.data?.code === 'PDA_SESSION_REQUIRED',
+      `HTTP ${res.status} ${res.data?.code}`)
+    const erpRows = (await read(erp.token)).data?.data?.list
+    log.assert('ERP 可见两个仓的收货任务', [warehouse, second].every(w => erpRows?.some(t => t.warehouseId === w.id)))
+    const headers = { 'X-PDA-Session': first.token }
+    await scenarioWarehouseLists(ctx, log, second, userId, { token: erp.token }, { token, headers })
+    for (const access of [token, erp.token]) {
+      const rows = (await read(access, headers)).data?.data?.list
+      log.assert('仅带票据时始终限定当前仓', rows?.length && rows.every(t => t.warehouseId === warehouse.id))
+    }
+    deny('ERP 携带 PDA 标记时也必须有票据', await read(erp.token, { 'X-Client': ' PdA ' }))
+    deny('ERP 携带无效设备票据时不能回退到账号范围', await read(erp.token, { 'X-PDA-Session': 'invalid' }))
+    for (const path of [list, '/api/warehouse-tasks', '/api/warehouse-tasks/my', '/api/warehouse-tasks/stats',
+      '/api/warehouse-tasks/my-sku-summary', '/api/stockcheck/scan/pending', '/api/transfer', '/api/print-jobs',
+      '/api/sorting-bins', '/api/inbound-tasks/pending-containers']) {
+      log.assert(`有效票据可读取 ${path}`, (await http.get(path, { token, headers })).ok)
+      deny(`PDA 登录缺少两个头时拒绝 ${path}`, await http.get(path, { token }))
+    }
+    const refreshed = await http.post('/api/auth/refresh', { json: { refreshToken } })
+    const access = refreshed.data?.data?.token
+    if (!access) throw new Error('PDA 登录刷新失败')
+    deny('刷新后的 PDA 登录不能改报桌面绕过设备校验', await read(access, { 'X-Client': 'desktop' }))
+    const renew = ticket => http.post('/api/pda/sessions/renew', { token: access, headers: { 'X-PDA-Session': ticket } })
+    const renewed = await renew(first.token)
+    const ticket = renewed.data?.data?.session_token
+    log.assert('有权限的固定仓正常轮换票据', renewed.ok && ticket && ticket !== first.token
+      && renewed.data.data.warehouse_id === warehouse.id)
+    if (!ticket) return
+    await scope([second.id])
+    const scoped = await read(access, { 'X-PDA-Session': ticket })
+    log.assert('撤权后固定仓列表仍采用空交集', scoped.ok && scoped.data?.data?.list?.length === 0)
+    const denied = await openSession(http, access, fixed.data)
+    log.assert('撤权后新建固定仓会话返回范围错误', denied.status === 403 && denied.code === 'WAREHOUSE_SCOPE_DENIED' && !denied.token)
+    const rejected = await renew(ticket)
+    const [stored] = await dbQuery(pool,
+      'SELECT COUNT(*) AS n FROM pda_device_sessions WHERE device_id=? AND session_token_hash=?',
+      [fixed.data.id, createHash('sha256').update(ticket).digest('hex')])
+    log.assert('撤权后固定仓不能续期或轮换原票', rejected.status === 403 && rejected.data?.code === 'WAREHOUSE_SCOPE_DENIED'
+      && !rejected.data?.data?.session_token && Number(stored.n) === 1, `HTTP ${rejected.status} ${rejected.data?.code}`)
+    // 请求鉴权通过后阻塞在设备锁，再从 ERP 撤权，复核真正轮换票据时的范围。
+    async function revokeDuringWait(request) {
+      await scope([warehouse.id, second.id])
+      const blocker = await pool.getConnection()
+      let pending
+      try {
+        await blocker.beginTransaction()
+        await blocker.query('SELECT id FROM pda_devices WHERE id=? FOR UPDATE', [fixed.data.id])
+        pending = request()
+        await waitForDeviceLock(blocker)
+        await scope([second.id])
+      } finally {
+        await blocker.rollback()
+        blocker.release()
+        if (pending) await pending
+      }
+      return pending
+    }
+    const raced = await revokeDuringWait(() => renew(ticket))
+    log.assert('续期等待设备锁期间撤权也不得签发新票', raced.status === 403 && raced.data?.code === 'WAREHOUSE_SCOPE_DENIED'
+      && !raced.data?.data?.session_token, `HTTP ${raced.status} ${raced.data?.code}`)
+    const exchanged = await revokeDuringWait(() => openSession(http, access, fixed.data))
+    log.assert('换票等待设备锁期间撤权也不得签发新票', exchanged.status === 403 && exchanged.code === 'WAREHOUSE_SCOPE_DENIED'
+      && !exchanged.token, `HTTP ${exchanged.status} ${exchanged.code}`)
+    const disabled = await http.put(`/api/pda-devices/${fixed.data.id}/status`, { token: admin, json: { status: 'disabled' } })
+    log.assert('停用双端读取测试机', disabled.ok)
+    deny('停用后缺票仍拒绝读取', await read(access))
+    deny('停用后持原票也拒绝读取', await read(access, { 'X-PDA-Session': ticket }))
+  } finally {
+    await scope([])
+    log.assert('清理独立的读取测试账号', (await http.delete(`/api/users/${userId}`, { token: admin })).ok)
+  }
 }
 
 async function scenarioDisableRevokes(ctx, log, token, bound) {
@@ -167,20 +393,18 @@ async function scenarioDisableRevokes(ctx, log, token, bound) {
   })
   log.assert('停用前可正常作业', before.ok, `status=${before.status}`)
 
-  const off = await http.put(`/api/pda-devices/${bound.device.id}/status`, { token, json: { status: 'disabled' } })
-  log.assert('停用设备成功', off.ok, JSON.stringify(off.data).slice(0, 140))
-  log.assert(
-    '★ 停用同时吊销了在用会话（只改状态不吊票据的话，那台机器还能用到票据过期）',
-    Number(off.data?.data?.revokedSessions) >= 1,
-    `revoked=${off.data?.data?.revokedSessions}`,
-  )
-
-  const [sessions] = [await dbQuery(
-    ctx.pool,
-    'SELECT COUNT(*) AS n FROM pda_device_sessions WHERE device_id=? AND revoked_at IS NULL',
-    [bound.device.id],
-  )]
-  log.assert('库里已无该设备的有效会话', Number(sessions[0].n) === 0, `剩余=${sessions[0].n}`)
+  const { id, warehouseId } = bound.device
+  async function checkStatus(label, status, revokedSessions, tickets = 0) {
+    const response = await http.put(`/api/pda-devices/${id}/status`, { token, json: { status } })
+    const result = response.data?.data
+    const stored = await deviceState(ctx.pool, id)
+    log.assert(`${label}返回 200，吊销 ${revokedSessions} 张，剩余 ${tickets} 张，库内状态一致`,
+      response.status === 200 && result?.id === id && result.warehouseId === warehouseId
+      && result.status === status && result.revokedSessions === revokedSessions && result.activeSessions === tickets
+      && isDeepStrictEqual(stored, { status, warehouseId, tickets }),
+      `HTTP ${response.status}，吊销 ${result?.revokedSessions} 张，剩余 ${stored.tickets} 张`)
+  }
+  await checkStatus('停用', 'disabled', 1)
 
   // 观察模式下被吊销的票据等同于「没带票据」→ 放行；强制模式下必须 403。
   // 数量刻意与上一次不同：同商品同箱型 30 秒内重复提交会命中重复扫码防重（P1-5），
@@ -195,8 +419,51 @@ async function scenarioDisableRevokes(ctx, log, token, bound) {
     `status=${after.status} code=${after.data?.code}`,
   )
 
-  const backOn = await http.put(`/api/pda-devices/${bound.device.id}/status`, { token, json: { status: 'active' } })
-  log.assert('可以重新启用设备', backOn.ok, `status=${backOn.status}`)
+  await checkStatus('重复停用', 'disabled', 0)
+  // 只给本轮设备补一条无明文凭据的历史残留，验证状态未变化也必须执行吊销。
+  await ctx.pool.query(
+    `INSERT INTO pda_device_sessions (device_id, user_id, session_token_hash, scopes, warehouse_id, expires_at)
+     SELECT device_id, user_id, SHA2(UUID(), 256), scopes, warehouse_id, expires_at
+       FROM pda_device_sessions WHERE device_id=? AND revoked_at IS NOT NULL LIMIT 1`, [id])
+  await checkStatus('带残留票据重复停用', 'disabled', 1)
+  await checkStatus('重新启用', 'active', 0)
+  const fresh = await openSession(http, warehouseToken, bound.device)
+  log.assert('启用后可以重新换票', fresh.status === 200 && !!fresh.token)
+  await checkStatus('重复启用', 'active', 0, 1)
+  await checkStatus('报废', 'retired', 1)
+}
+
+async function scenarioStatusWarehouseRace(ctx, log, target) {
+  log.section('停用与改仓竞争，锁后按实际仓库复核范围')
+  const devices = require('../backend/src/modules/pda-devices/pda-devices.service')
+  const { pool, warehouse, http, warehouseToken } = ctx
+  const device = await devices.create({ deviceName: '停用与改仓并发测试机', warehouseId: warehouse.id })
+  const session = await openSession(http, warehouseToken, device)
+  log.assert('改仓前有一张有效票据', !!session.token && (await deviceState(pool, device.id)).tickets === 1)
+
+  // 第一个连接已改仓但尚未提交。第二个连接的普通预读仍可见原仓，锁定读必须等待。
+  const moving = await pool.getConnection()
+  let pending
+  try {
+    await moving.beginTransaction()
+    await moving.query('UPDATE pda_devices SET warehouse_id=? WHERE id=?', [target.id, device.id])
+    const revoked = await devices.revokeSessions(device.id, '设备改绑仓库', moving)
+    log.assert('改仓事务吊销原仓票据', revoked === 1)
+    pending = devices.setStatus(device.id, 'disabled', [warehouse.id]).catch(error => error)
+    await waitForDeviceLock(moving)
+    await moving.commit()
+  } catch (error) {
+    await moving.rollback()
+    throw error
+  } finally {
+    moving.release()
+    if (pending) await pending
+  }
+  const result = await pending
+  log.assert('改仓提交后，原仓停用请求返回 403 WAREHOUSE_SCOPE_DENIED',
+    result.statusCode === 403 && result.code === 'WAREHOUSE_SCOPE_DENIED')
+  log.assert('新仓设备保持启用，旧仓有效票据为零',
+    isDeepStrictEqual(await deviceState(pool, device.id), { warehouseId: target.id, status: 'active', tickets: 0 }))
 }
 
 async function scenarioResetSecret(ctx, log, token) {
@@ -300,9 +567,14 @@ async function main() {
     if (!token) throw new Error('登录失败')
 
 
+    await scenarioClientCapabilities(ctx, log, token)
+    await scenarioRuntimeStats(ctx, log, token)
     const bound = await scenarioRegisterAndBind(ctx, log, token)
-    await scenarioCrossWarehouseBlocked(ctx, log, token, bound)
+    await scenarioSharedDevice(ctx, log, token, bound)
+    const otherWarehouse = await scenarioCrossWarehouseBlocked(ctx, log, token, bound)
+    await scenarioSharedReads(ctx, log, token, otherWarehouse)
     await scenarioDisableRevokes(ctx, log, token, bound)
+    await scenarioStatusWarehouseRace(ctx, log, otherWarehouse)
     await scenarioResetSecret(ctx, log, token)
     await scenarioNoSessionBehaviour(ctx, log, token)
     await scenarioPackagesRequireSession(ctx, log, token)

@@ -10,6 +10,8 @@ import type { StatusTone } from '@/lib/statusTone'
 import { qty as formatQty } from '@/lib/format'
 import { roundQuantity } from '@/lib/qtyStep'
 import { getPdaReturnTasksApi, type ReturnTask } from '@/api/returns'
+import { usePdaWriteAccess } from '@/hooks/usePdaWriteAccess'
+import { PERMISSIONS } from '@/lib/permission-codes'
 
 /** return_tasks 内联状态机：1待收货 2收货中 3待质检 4待上架 5已完成 6已取消 */
 const STATUS_TONE: Record<number, StatusTone> = {
@@ -54,7 +56,7 @@ function deriveReturnProgress(task: ReturnTask) {
   }
 }
 
-function TaskCard({ task }: { task: ReturnTask }) {
+function TaskCard({ task, canExecute }: { task: ReturnTask; canExecute: boolean }) {
   const nav = useNavigate()
   const canEnter = [1, 2, 3, 4].includes(task.status)
   const actionLabel = task.status === 4 ? '去上架 →' : task.status === 3 ? '去质检 →' : '去收货 →'
@@ -65,7 +67,7 @@ function TaskCard({ task }: { task: ReturnTask }) {
     <PdaTaskListCard
       code={task.taskNo}
       badges={<SoftStatusLabel label={task.statusName} tone={STATUS_TONE[task.status] ?? 'draft'} className="shrink-0" />}
-      actionLabel={canEnter ? actionLabel : undefined}
+      actionLabel={canEnter ? (canExecute ? actionLabel : '查看进度 →') : undefined}
       title={task.partyName || task.returnNo}
       meta={[task.warehouseName, task.returnNo ? `退货单 ${task.returnNo}` : null].filter(Boolean).join(' · ')}
       remark={task.remark}
@@ -86,6 +88,7 @@ function TaskCard({ task }: { task: ReturnTask }) {
 
 export default function PdaSaleReturnListPage() {
   const nav = useNavigate()
+  const canExecute = usePdaWriteAccess(PERMISSIONS.RETURN_ORDER_EXECUTE)
   const isOnline = useNetworkStatus() === 'online'
   const { data: tasks, isLoading, isFetching, isError, refetch } = useQuery({
     queryKey: ['pda-return-tasks'],
@@ -111,7 +114,7 @@ export default function PdaSaleReturnListPage() {
         {!isLoading && !isError && (!tasks || tasks.length === 0) && (
           <PdaEmptyCard icon={<ArrowDownToLine className="h-12 w-12 text-muted-foreground" />} title="暂无退货任务" description="请在 ERP 端确认退货单并提交到 PDA" />
         )}
-        {!isError && tasks?.map(t => <TaskCard key={t.id} task={t} />)}
+        {!isError && tasks?.map(t => <TaskCard key={t.id} task={t} canExecute={canExecute} />)}
       </div>
     </div>
   )

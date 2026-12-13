@@ -59,7 +59,7 @@ function SaleReturnReceive({ taskId }: { taskId: number }) {
   const canExecuteReturn = usePdaWriteAccess(PERMISSIONS.RETURN_ORDER_EXECUTE)
   const [productId, setProductId] = useState<number | null>(null)
   // 「只能整数」的商品把收货/质检数量框的 step 切成 1（迁移 254）
-  const allowDecimalOf = useProductQtyPolicies([productId])
+  const allowDecimalOf = useProductQtyPolicies(canExecuteReturn ? [productId] : [])
   // 收货阶段：仅点收实收数量（不提前打标）
   const [receiveQtyStr, setReceiveQtyStr] = useState('')
   // 质检阶段：合格品逐箱录入（与采购收货同款，每箱打印 1 张上架标签）+ 不合格数量
@@ -215,7 +215,7 @@ function SaleReturnReceive({ taskId }: { taskId: number }) {
         key={index}
         {...action}
         onConfirm={() => void action.confirmPending()}
-        onRetry={action.canRetry ? () => { void action.retryPending().catch(e => err(e instanceof Error ? e.message : '重试失败')) } : undefined}
+        onRetry={canExecuteReturn && action.canRetry ? () => { void action.retryPending().catch(e => err(e instanceof Error ? e.message : '重试失败')) } : undefined}
         onClear={action.clearPending}
         onDismissError={action.clearError}
       />
@@ -232,10 +232,13 @@ function SaleReturnReceive({ taskId }: { taskId: number }) {
     void refetch()
   }, [refetch])
 
+  const labelNotice = (
+    <ReturnLabelReceiptView receipt={labelReceipt} awaitingPrintJobIds={awaitingPrintJobIds} onPrinted={handleLabelsPrinted} />
+  )
   const terminalNotice = (
     <div className="mx-auto w-full max-w-md space-y-3 px-4 pt-4">
       {notices}
-      <ReturnLabelReceiptView receipt={labelReceipt} awaitingPrintJobIds={awaitingPrintJobIds} onPrinted={handleLabelsPrinted} />
+      {labelNotice}
     </div>
   )
 
@@ -245,7 +248,7 @@ function SaleReturnReceive({ taskId }: { taskId: number }) {
       <div className="mx-auto w-full max-w-md space-y-3 p-4">
         {notices}
         {isError ? <PdaQueryError onRetry={() => { void refetch() }} /> : <PdaLoading className="h-40" />}
-        <ReturnLabelReceiptView receipt={labelReceipt} awaitingPrintJobIds={awaitingPrintJobIds} onPrinted={handleLabelsPrinted} />
+        {labelNotice}
       </div>
     </div>
   )
@@ -277,11 +280,13 @@ function SaleReturnReceive({ taskId }: { taskId: number }) {
         <PdaTaskState
           notice={terminalNotice}
           title={task.status === 4 ? '退货质检' : '退货任务已结束'}
-          description={task.status === 4 ? '质检与分箱打标已完成，请贴好标签后进入扫码上架' : '退货任务已结束'}
-          actionText={task.status === 4 && !hasPending ? '前往退货上架' : '返回退货列表'}
+          description={task.status === 4
+            ? (canExecuteReturn ? '质检与分箱打标已完成，请贴好标签后进入扫码上架' : '质检已完成，等待上架')
+            : '退货任务已结束'}
+          actionText={task.status === 4 && !hasPending ? (canExecuteReturn ? '前往退货上架' : '查看上架进度') : '返回退货列表'}
           onAction={() => {
             if (task.status === 4 && !hasPending) {
-              if (awaitingPrintJobIds.length > 0) setPutawayWarnOpen(true)
+              if (canExecuteReturn && awaitingPrintJobIds.length > 0) setPutawayWarnOpen(true)
               else nav(`/pda/sale-return/${taskId}/putaway`)
             } else {
               nav('/pda/sale-return')
@@ -290,7 +295,7 @@ function SaleReturnReceive({ taskId }: { taskId: number }) {
           secondaryText={task.status === 4 && !hasPending ? '返回退货列表' : undefined}
           onSecondary={task.status === 4 && !hasPending ? () => nav('/pda/sale-return') : undefined}
         />
-        {putawayWarnOpen && (
+        {canExecuteReturn && putawayWarnOpen && (
           <PdaDialog
             title="还有退货标签未打印"
             description={`本单尚有 ${awaitingPrintJobIds.length} 张上架标签未点击打印，建议先出纸贴标再上架。`}
@@ -333,7 +338,7 @@ function SaleReturnReceive({ taskId }: { taskId: number }) {
 
   // ── 收货阶段计算 ──
   const receiveQtyNum = parseQtyDraft(receiveQtyStr)
-  const canReceive = Boolean(selectedProduct)
+  const canReceive = canExecuteReturn && Boolean(selectedProduct)
     && Number.isFinite(receiveQtyNum)
     && receiveQtyNum > 0
     && roundQuantity(receiveQtyNum) <= remainingReceive
@@ -360,7 +365,7 @@ function SaleReturnReceive({ taskId }: { taskId: number }) {
   // 如果录入了任意非空合格箱，不允许同时夹带未填的空箱（防止误点+后直接提交漏掉一箱）；全拒收（无合格箱且不合格 > 0）允许保留单个默认空箱
   const hasStrayBlankBox = nonEmptyBoxes.length > 0 && hasBlankBox
   const isSingleFullPass = boxes.length === 1 && nonEmptyBoxes.length === 1 && passedTotal === availableForPass && availableForPass > 0
-  const canCheck = Boolean(selectedProduct)
+  const canCheck = canExecuteReturn && Boolean(selectedProduct)
     && rejectedValid
     && allEnteredBoxesValid
     && !hasStrayBlankBox
@@ -518,17 +523,19 @@ function SaleReturnReceive({ taskId }: { taskId: number }) {
               : `已收 ${formatQty(taskTotals.received)} / ${formatQty(taskTotals.expected)}`}
           </span>
         </div>
-        <ReturnLabelReceiptView receipt={labelReceipt} awaitingPrintJobIds={awaitingPrintJobIds} onPrinted={handleLabelsPrinted} />
+        {labelNotice}
         {notices}
 
         {/* 商品列表 */}
         {step === 'select' && (
           <>
-            <p className="text-xs text-muted-foreground">
-              {taskPhase === 'check'
-                ? '点选或扫码选择待质检商品，按合格品分箱录入并打印最终上架标签。'
-                : '点选或扫码选择商品登记实收数量；收完后在「退货质检」环节分箱打标。'}
-            </p>
+            {canExecuteReturn && (
+              <p className="text-xs text-muted-foreground">
+                {taskPhase === 'check'
+                  ? '点选或扫码选择待质检商品，按合格品分箱录入并打印最终上架标签。'
+                  : '点选或扫码选择商品登记实收数量。收完后在「退货质检」环节分箱打标。'}
+              </p>
+            )}
             {productList.map(p => {
               const isCheckPhase = taskPhase === 'check'
               const targetTotal = isCheckPhase ? p.totalReceived : p.totalExpected
@@ -586,8 +593,17 @@ function SaleReturnReceive({ taskId }: { taskId: number }) {
           </>
         )}
 
+        {!canExecuteReturn && step !== 'select' && selectedProduct && (
+          <PdaCard className="space-y-3 text-sm tabular-nums">
+            <PdaProductIdentity code={selectedProduct.productCode} name={selectedProduct.productName} view="detail" />
+            <p>应退 {formatQty(selectedProduct.totalExpected)} {selectedProduct.unit}</p>
+            <p>已收货：{formatQty(selectedProduct.totalReceived)} {selectedProduct.unit}</p>
+            <p>已质检：{formatQty(selectedProduct.totalChecked)} {selectedProduct.unit}</p>
+          </PdaCard>
+        )}
+
         {/* 收货数量点收（不提前打标） */}
-        {step === 'qty' && selectedProduct && (
+        {canExecuteReturn && step === 'qty' && selectedProduct && (
           <PdaCard className="space-y-3.5">
             <div className="border-b border-border/60 pb-3">
               <div className="flex items-start justify-between gap-3">
@@ -648,7 +664,7 @@ function SaleReturnReceive({ taskId }: { taskId: number }) {
         )}
 
         {/* 质检确认 + 合格品分箱打标（采购收货同款录入器） */}
-        {step === 'check' && selectedProduct && (
+        {canExecuteReturn && step === 'check' && selectedProduct && (
           <PdaCard className="space-y-3.5">
             {/* 商品信息与待质检概览 */}
             <div className="border-b border-border/60 pb-3">
@@ -977,7 +993,7 @@ function SaleReturnReceive({ taskId }: { taskId: number }) {
           </p>
         </div>
       )}
-      {allRejectConfirmOpen && selectedProduct && (
+      {canExecuteReturn && allRejectConfirmOpen && selectedProduct && (
         <PdaDialog
           title="确认全部标记为不合格？"
           description={`将把「${selectedProduct.productName}」待检数量 ${formatQty(remainingCheck)} ${selectedProduct.unit} 全部填为不合格，并清空已填合格分箱。`}
@@ -1004,7 +1020,7 @@ function SaleReturnReceive({ taskId }: { taskId: number }) {
           )}
         />
       )}
-      {submitAllRejectConfirmOpen && selectedProduct && (
+      {canExecuteReturn && submitAllRejectConfirmOpen && selectedProduct && (
         <PdaDialog
           title="确认提交「全部不合格」质检结果？"
           description={`本次提交「${selectedProduct.productName}」不合格 ${formatQty(rejectedQtyNum)} ${selectedProduct.unit}、合格 0。不合格品不会入库上架且不可直接撤销，请确认核对无误。`}
@@ -1059,7 +1075,7 @@ function ReturnLabelReceiptView({
         )}
       </div>
       {(putawayContainers.length > 0 || mergedJobIds.length > 0) && (
-        <p className="text-xs text-muted-foreground">请按每箱数量分开放置，先点击下方打印出纸并贴好标签，再进入扫码上架。</p>
+        <p className="text-xs text-muted-foreground">每箱对应一张上架标签，贴标后可扫码上架。</p>
       )}
       {(receipt?.noPrinterCount || 0) > 0 ? (
         <p role="alert" className="rounded-xl bg-destructive/10 px-3 py-2 text-xs leading-5 text-destructive-ink">

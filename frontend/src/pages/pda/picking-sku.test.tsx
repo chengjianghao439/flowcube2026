@@ -217,6 +217,20 @@ test('展示按商品聚合的待拣订单明细，常驻显示取货位置、�
   expect(host.textContent).not.toContain('散件盒数量')
 })
 
+test('待拣订单在扣除扫码栏的独立区域内滚动，键盘浏览不改当前扫入订单', async () => {
+  await mount()
+  const target = buttonByText('SL20261208003')
+  const pane = target.closest('[role="region"][aria-label="取货信息和待拣订单"]')
+  expect(pane?.classList.contains('overflow-y-auto')).toBe(true)
+  expect(pane?.classList.contains('min-h-0')).toBe(true)
+  expect(pane?.parentElement?.classList.contains('pda-h-viewport')).toBe(true)
+  expect(pane?.textContent).not.toContain('当前扫入')
+  await act(async () => target.focus())
+  expect(document.activeElement).toBe(target)
+  expect(target.getAttribute('aria-pressed')).toBe('false')
+  expect(host.textContent).toContain('当前扫入：SL20261208002')
+})
+
 test('点击切换待拣订单后，扫码会落账到选中的订单行并在整单拣齐时自动推进', async () => {
   await mount()
   await act(async () => { buttonByText('SL20261208003').click() })

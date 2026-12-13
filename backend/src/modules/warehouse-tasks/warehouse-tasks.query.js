@@ -1,3 +1,4 @@
+const { CURRENT_PACKAGE_LABEL_SQL } = require('../packages/package-label')
 const { pool } = require('../../config/db')
 const AppError = require('../../utils/AppError')
 const { assertInScope } = require('../../utils/warehouseScope')
@@ -144,7 +145,7 @@ async function findById(id, scopeWarehouseIds = null) {
            INNER JOIN (
              SELECT ref_id, MAX(id) AS max_id
              FROM print_jobs
-             WHERE ref_type = 'package' AND ref_id IN (?)
+             WHERE ${CURRENT_PACKAGE_LABEL_SQL} AND ref_id IN (?)
              GROUP BY ref_id
            ) latest ON latest.max_id = j1.id
          ) j ON j.ref_id = p.id AND j.ref_type = 'package'

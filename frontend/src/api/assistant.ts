@@ -490,7 +490,7 @@ export async function downloadProposalDraft(
     }
     const blob = response.data instanceof Blob ? response.data : new Blob([response.data])
     const disposition = response.headers?.['content-disposition']
-    const filename = parseFilenameFromHeader(disposition, `草稿_${proposalId.slice(0, 8)}.${format}`)
+    const filename = parseFilenameFromHeader(disposition, `订单_${proposalId.slice(0, 8)}.${format}`)
     return { blob, filename }
   } catch (cause) {
     if (axios.isCancel(cause)) throw new DOMException('请求已中止', 'AbortError')

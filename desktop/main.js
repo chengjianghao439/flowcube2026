@@ -96,19 +96,21 @@ async function resolveCanonicalPrinterNameForRaw(event, requestedName) {
   const sample = names.slice(0, 14).join('、')
   const more = names.length > 14 ? ` … 共 ${names.length} 台` : ''
   throw new Error(
-    `找不到打印机「${raw}」。请打开「设置 → 打印机管理」，用「从本机添加」重新选择标签机，勿手改打印机名称；须与下列系统名称之一完全一致：${sample}${more}`,
+    `找不到打印机「${raw}」。请打开「设置 → 打印机管理」，在对应设备的更多操作中选择「重新绑定到本机」。可选的本机打印机有 ${sample}${more}`,
   )
 }
 
-/** 用户已在渲染层确认退出，允许真正关闭窗口（与 ipc flowcube:close-accept 共用） */
+const dirtyTabTitles = new WeakMap()
+const quitRequested = new WeakSet()
 const closeAllowed = new WeakSet()
+const systemShutdown = new WeakSet()
 const workAreaInsetsByWindow = new WeakMap()
 const minSizeByWindow = new WeakMap()
 let mainWindow = null
 
-function allowAllWindowsClose() {
+function prepareSystemShutdown() {
   for (const win of BrowserWindow.getAllWindows()) {
-    if (win && !win.isDestroyed()) closeAllowed.add(win)
+    if (win && !win.isDestroyed()) systemShutdown.add(win)
   }
 }
 
@@ -118,6 +120,7 @@ function focusExistingWindow() {
     : BrowserWindow.getAllWindows().find(item => item && !item.isDestroyed())
   if (!win) return
   if (win.isMinimized()) win.restore()
+  ensureWindowVisible(win)
   win.show()
   win.focus()
 }
@@ -125,14 +128,6 @@ function focusExistingWindow() {
 function quitForInstaller() {
   for (const win of BrowserWindow.getAllWindows()) {
     if (!win || win.isDestroyed()) continue
-    try {
-      win.webContents.executeJavaScript(
-        `window.dispatchEvent(new CustomEvent('flowcube-quit-confirmed'))`,
-        true,
-      ).catch(() => {})
-    } catch {
-      /* ignore */
-    }
     closeAllowed.add(win)
     try {
       win.close()
@@ -236,11 +231,12 @@ handleRenderer('flowcube:restart-to-update', async (event) => {
   await restartToUpdate(app, win, quitForInstaller)
 })
 
-onRenderer('flowcube:close-accept', (event) => {
+onRenderer('flowcube:dirty-tab-titles', (event, titles) => {
   const win = BrowserWindow.fromWebContents(event.sender)
-  if (!win || win.isDestroyed()) return
-  closeAllowed.add(win)
-  win.close()
+  if (!win || win.isDestroyed() || !Array.isArray(titles)) return
+  const valid = titles.slice(0, 30).filter(title => typeof title === 'string')
+    .map(title => title.slice(0, 60).replace(/[\r\n\t]/g, ' ').trim() || '未保存表单')
+  dirtyTabTitles.set(win, valid)
 })
 
 const ALLOWED_MESSAGE_BOX_TYPES = new Set(['none', 'info', 'error', 'question', 'warning'])
@@ -493,6 +489,183 @@ function syncWindowWorkAreaInset(win) {
   }
 }
 
+const MIN_VISIBLE_WINDOW_EDGE = 48 // Electron 屏幕坐标为 DIP
+
+function ensureWindowVisible(win) {
+  if (win.isDestroyed() || win.isMinimized() || win.isFullScreen?.()) return
+  syncWindowMinimumSize(win)
+  const bounds = win.getBounds()
+  if (win.isMaximized()) {
+    const area = getWindowDisplay(win)?.workArea
+    if (!area) return
+    // 比较实际可见区域，允许正常的最大化边框越界，但只有一条窄边留在屏幕上时需要移回。
+    const visibleWidth = Math.min(bounds.x + bounds.width, area.x + area.width) - Math.max(bounds.x, area.x)
+    const visibleHeight = Math.min(bounds.y + bounds.height, area.y + area.height) - Math.max(bounds.y, area.y)
+    if (visibleWidth < Math.min(MIN_VISIBLE_WINDOW_EDGE, area.width)
+      || visibleHeight < Math.min(MIN_VISIBLE_WINDOW_EDGE, area.height)) {
+      // 已登记的 unmaximize 回调会先校正普通窗口，完成后再恢复最大化。
+      win.once('unmaximize', () => { if (!win.isDestroyed()) win.maximize() })
+      win.unmaximize()
+    }
+    return
+  }
+  const { x, y, width, height } = clampWindowState(bounds, screen)
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return
+  if (x !== bounds.x || y !== bounds.y || width !== bounds.width || height !== bounds.height) {
+    win.setBounds({ x, y, width, height })
+  }
+}
+
+const AUTOMATIC_RELOAD_LIMIT = 2
+const STABLE_RENDERER_MS = 30_000
+
+/** 同一个窗口同一时刻只有一个重载任务、一个原生确认框。 */
+function manageWindowLifecycle(win, url) {
+  const wc = win.webContents
+  let attempts = 0
+  let revision = 0
+  let retryTimer = null
+  let stableTimer = null
+  let recoveryRevision = null
+  let prompting = false
+
+  const closing = () => win.isDestroyed() || closeAllowed.has(win)
+  function stopTimers() {
+    clearTimeout(retryTimer)
+    clearTimeout(stableTimer)
+    retryTimer = stableTimer = null
+  }
+  function closeConfirmed() {
+    stopTimers()
+    closeAllowed.add(win)
+    if (quitRequested.delete(win)) app.quit()
+    else win.close()
+  }
+  async function promptForClose() {
+    const documentRevision = revision
+    const titles = dirtyTabTitles.get(win) || []
+    const dirty = titles.length > 0
+    const { response } = await dialog.showMessageBox(win, {
+      type: dirty ? 'warning' : 'question',
+      buttons: dirty ? ['放弃修改并退出', '继续编辑'] : ['退出应用', '取消'],
+      defaultId: 1,
+      cancelId: 1,
+      title: '退出极序 Flow',
+      message: dirty ? `有 ${titles.length} 个页面包含未保存的单据或表单，确定放弃修改并退出吗？` : '确定要退出极序 Flow 吗？',
+      ...(dirty ? { detail: titles.join('、') } : {}),
+      noLink: true,
+    })
+    if (response !== 0 || closing() || documentRevision !== revision) return
+    // 原生确认过程中若另一份草稿刚登记，本次同意不覆盖未向用户展示的内容。
+    const current = dirtyTabTitles.get(win)
+    if (current?.length && current !== titles) return
+    closeConfirmed()
+  }
+  win.on('close', event => {
+    if (closing() || systemShutdown.delete(win)) return
+    event.preventDefault()
+    if (prompting || getUpdateState().stage === 'installing') return
+    prompting = true
+    promptForClose().catch(err => log.error('[FlowCube] 退出确认失败:', err)).finally(() => {
+      prompting = false
+      quitRequested.delete(win)
+      if (recoveryRevision !== null && !closing()) scheduleRecovery()
+    })
+  })
+  // Electron 对此事件调用 preventDefault 表示忽略页面的拦截，只消费已确认窗口的一次卸载。
+  wc.on('will-prevent-unload', event => {
+    if (closeAllowed.delete(win)) event.preventDefault()
+  })
+
+  async function promptForRecovery() {
+    const failedRevision = revision
+    prompting = true
+    try {
+      const { response } = await dialog.showMessageBox(win, {
+        type: 'error',
+        title: '主界面无法加载',
+        message: '极序 Flow 多次加载失败。可以手动重试，或退出后重新启动应用。',
+        buttons: ['重试', '退出应用'],
+        defaultId: 0,
+        cancelId: 1,
+        noLink: true,
+      })
+      if (closing() || recoveryRevision === null || revision !== failedRevision) return
+      if (response === 0) loadDocument()
+      else closeConfirmed()
+    } catch (err) {
+      log.error('[FlowCube] 恢复确认失败:', err)
+    } finally {
+      prompting = false
+      quitRequested.delete(win)
+      // 旧对话框占用期间，新文档的失败只做了登记。只接续新故障，避免对同一提示反复弹框。
+      if (revision !== failedRevision && recoveryRevision === revision && !closing()) scheduleRecovery()
+    }
+  }
+  function scheduleRecovery() {
+    if (closing()) return
+    clearTimeout(stableTimer)
+    stableTimer = null
+    recoveryRevision = revision
+    if (retryTimer || prompting) return
+    retryTimer = setTimeout(() => {
+      retryTimer = null
+      if (closing() || prompting || recoveryRevision === null) return
+      if (attempts >= AUTOMATIC_RELOAD_LIMIT) {
+        void promptForRecovery()
+        return
+      }
+      attempts++
+      loadDocument()
+    }, 800)
+  }
+  function loadDocument() {
+    if (closing()) return
+    recoveryRevision = null
+    const loadRevision = ++revision
+    win.loadURL(url).catch(err => {
+      if (revision !== loadRevision || closing() || err.code === 'ERR_ABORTED' || err.errno === -3) return
+      log.error('[FlowCube] 无法加载界面文件:', err)
+      scheduleRecovery()
+    })
+  }
+  wc.on('render-process-gone', (_event, details) => {
+    dirtyTabTitles.delete(win)
+    if (details?.reason === 'clean-exit' || closing()) return
+    log.error('[FlowCube] 渲染进程异常退出:', details)
+    scheduleRecovery()
+  })
+  wc.on('did-fail-load', (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
+    if (!isMainFrame || errorCode === -3 || closing()) return
+    log.error('[FlowCube] 主界面加载失败:', { errorCode, errorDescription, validatedURL })
+    scheduleRecovery()
+  })
+  // 主文档提交后旧页面已经离开。HashRouter 的页内切换不会触发 did-navigate。
+  wc.on('did-navigate', (_event, targetUrl) => {
+    revision++
+    dirtyTabTitles.delete(win)
+    if (rendererGuard.allowsNavigation(wc, targetUrl)) {
+      stopTimers()
+      recoveryRevision = null
+    }
+  })
+  wc.on('did-finish-load', () => {
+    // 已失败的文档也可能发出完成事件。只有主动重载或新应用文档提交才能取消恢复。
+    if (recoveryRevision !== null || closing()) return
+    stopTimers()
+    triggerPackagedUpdateCheck(win)
+    if (attempts) {
+      stableTimer = setTimeout(() => { attempts = 0; stableTimer = null }, STABLE_RENDERER_MS)
+    }
+  })
+  win.once('closed', () => {
+    stopTimers()
+    dirtyTabTitles.delete(win)
+    quitRequested.delete(win)
+  })
+  loadDocument()
+}
+
 function createWindow() {
   const savedState = loadWindowState()
   const win = new BrowserWindow({
@@ -555,51 +728,30 @@ function createWindow() {
     syncWindowWorkAreaState({ settle: true })
     saveWindowState(win)
   })
+  win.on('enter-full-screen', () => syncWindowWorkAreaState({ settle: true }))
+
+  const onDisplayChanged = () => {
+    ensureWindowVisible(win)
+    syncWindowWorkAreaState({ settle: true })
+  }
+  win.on('restore', onDisplayChanged)
   win.on('unmaximize', () => {
-    syncWindowWorkAreaState()
+    onDisplayChanged()
     saveWindowState(win)
   })
-  win.on('enter-full-screen', () => syncWindowWorkAreaState({ settle: true }))
-  win.on('leave-full-screen', () => syncWindowWorkAreaState({ settle: true }))
-
-  const onDisplayChanged = () => syncWindowWorkAreaState({ settle: true })
+  win.on('leave-full-screen', onDisplayChanged)
   if (screen && typeof screen.on === 'function') {
     screen.on('display-metrics-changed', onDisplayChanged)
     screen.on('display-added', onDisplayChanged)
     screen.on('display-removed', onDisplayChanged)
   }
 
-  win.on('close', (e) => {
+  win.on('close', () => {
     if (saveBoundsTimer) {
       clearTimeout(saveBoundsTimer)
       saveBoundsTimer = null
     }
     saveWindowState(win)
-    if (closeAllowed.has(win)) return
-    e.preventDefault()
-    void (async () => {
-      const { response } = await dialog.showMessageBox(win, {
-        type: 'question',
-        buttons: ['退出应用', '取消'],
-        defaultId: 1,
-        cancelId: 1,
-        title: '退出极序 Flow',
-        message: '确定要退出极序 Flow吗？',
-        noLink: true,
-      })
-      if (response !== 0 || win.isDestroyed()) return
-      try {
-        await win.webContents.executeJavaScript(
-          `window.dispatchEvent(new CustomEvent('flowcube-quit-confirmed'))`,
-          true,
-        )
-      } catch {
-        /* 页面未就绪等 */
-      }
-      if (win.isDestroyed()) return
-      closeAllowed.add(win)
-      win.close()
-    })()
   })
 
   win.once('ready-to-show', () => {
@@ -652,42 +804,7 @@ function createWindow() {
   ))
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
   win.webContents.on('will-attach-webview', event => event.preventDefault())
-  let recoverAttempts = 0
-  win.webContents.on('render-process-gone', (_event, details) => {
-    log.error('[FlowCube] 渲染进程异常退出:', details)
-    if (win.isDestroyed() || details?.reason === 'clean-exit') return
-    if (recoverAttempts < 2) {
-      recoverAttempts += 1
-      win.loadURL(url).catch((err) => log.error('[FlowCube] 渲染进程恢复重载失败:', err))
-    } else {
-      dialog.showMessageBox(win, {
-        type: 'error',
-        title: '界面异常',
-        message: '极序 Flow 界面多次异常退出，请关闭后重新启动应用。',
-        buttons: ['确定'],
-        noLink: true,
-      }).catch(() => {})
-    }
-  })
-  win.webContents.on('did-fail-load', (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
-    if (!isMainFrame || errorCode === -3 || win.isDestroyed()) return
-    log.error('[FlowCube] 主界面加载失败:', { errorCode, errorDescription, validatedURL })
-    if (recoverAttempts < 2) {
-      recoverAttempts += 1
-      setTimeout(() => {
-        if (!win.isDestroyed()) win.loadURL(url).catch(() => {})
-      }, 800)
-    }
-  })
-  win.webContents.on('did-finish-load', () => { recoverAttempts = 0 })
-  win.loadURL(url).catch((err) => {
-    log.error('[FlowCube] 无法加载界面文件:', indexHtml, err)
-  })
-
-  if (supportsWindowsUpdate(app)) {
-    win.webContents.once('did-finish-load', () => triggerPackagedUpdateCheck(win))
-  }
-
+  manageWindowLifecycle(win, url)
   return win
 }
 
@@ -697,13 +814,18 @@ app.on('certificate-error', (_event, _webContents, _url, _error, _certificate, c
   callback(false)
 })
 
-app.on('before-quit', () => {
-  allowAllWindowsClose()
+app.on('before-quit', event => {
+  const win = mainWindow
+  if (!win || win.isDestroyed() || closeAllowed.has(win) || systemShutdown.has(win)) return
+  event.preventDefault()
+  if (getUpdateState().stage === 'installing') return
+  quitRequested.add(win)
+  win.close()
 })
 
 if (powerMonitor && typeof powerMonitor.on === 'function') {
   powerMonitor.on('shutdown', () => {
-    allowAllWindowsClose()
+    prepareSystemShutdown()
   })
 }
 

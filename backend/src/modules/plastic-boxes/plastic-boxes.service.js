@@ -445,10 +445,11 @@ async function printLabel(id, { userId = null, scopeWarehouseIds = null } = {}) 
   )
   if (!row) throw new AppError('散件盒不存在', 404)
   assertInScope(scopeWarehouseIds, row.warehouse_id, '散件盒')
-  // 找不到可用打印机时 enqueueContainerLabelJob 返回 null（预期状态，非异常），由控制器提示。
+  // 无可用打印机或渲染失败会保留 unprintable 记录，控制器按未入队回复。
   return enqueueContainerLabelJob({
     containerId: Number(row.id),
     warehouseId: row.warehouse_id != null ? Number(row.warehouse_id) : null,
+    scopeWarehouseIds,
     data: {
       container_code: row.barcode,
       product_name: row.product_name,

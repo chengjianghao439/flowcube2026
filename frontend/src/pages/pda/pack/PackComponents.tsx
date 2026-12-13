@@ -4,6 +4,7 @@ import { usePdaWriteAccess } from '@/hooks/usePdaWriteAccess'
 import { PERMISSIONS } from '@/lib/permission-codes'
 import { ArrowLeft, CircleCheck, Package as PackageIcon, Printer, Trash2 } from 'lucide-react'
 import { qty as formatQty } from '@/lib/format'
+import { formatPrintIssue } from '@/utils/displayFormatters'
 import { roundQuantity } from '@/lib/qtyStep'
 import { formatUnitTotalsSummary } from '@/lib/unitSummary'
 import { useNetworkStatus } from '@/hooks/useNetworkStatus'
@@ -202,7 +203,7 @@ export function PackedInBoxCard({
           <Button
             size="sm"
             variant="ghost"
-            className="h-8 shrink-0 gap-1 px-2 text-xs text-destructive-ink hover:bg-destructive/10 hover:text-destructive-ink"
+            className="min-h-11 shrink-0 gap-1 px-2 text-xs text-destructive-ink hover:bg-destructive/10 hover:text-destructive-ink"
             onClick={onVoid}
             disabled={voiding}
           >
@@ -214,7 +215,7 @@ export function PackedInBoxCard({
       <div className="px-3.5 py-3">
         <BoxItemRows
           items={pkg.items}
-          emptyText="扫描下方条码装入本箱"
+          emptyText={canEdit ? '扫描下方条码装入本箱' : '本箱暂无商品'}
           canEdit={canEdit}
           removingItemId={removingItemId}
           onRemoveItem={onRemoveItem}
@@ -348,6 +349,7 @@ export function DoneBoxDetail({
   onBack,
   onRemoveItem,
   onPrintLabel,
+  onRelease,
   printingLabel,
   onVoid,
   voiding,
@@ -359,6 +361,7 @@ export function DoneBoxDetail({
   onBack: () => void
   onRemoveItem: (item: PackageItem) => void
   onPrintLabel?: () => void
+  onRelease?: () => void
   printingLabel: boolean
   onVoid: () => void
   voiding: boolean
@@ -401,7 +404,7 @@ export function DoneBoxDetail({
         <div className="space-y-3 px-3.5 py-3">
           <BoxItemRows
             items={pkg.items}
-            emptyText="箱内已无商品，可扫描下方条码补装，或作废本箱"
+            emptyText={canEdit ? '箱内已无商品，可扫描下方条码补装，或作废本箱' : '本箱暂无商品'}
             canEdit={canEdit}
             removingItemId={removingItemId}
             onRemoveItem={onRemoveItem}
@@ -410,10 +413,14 @@ export function DoneBoxDetail({
           <div className="space-y-2 border-t border-border/60 pt-3">
             {pkg.printStatus?.errorMessage && (
               <p className="rounded-xl bg-destructive/10 px-3 py-2 text-xs text-destructive-ink [overflow-wrap:anywhere]">
-                箱贴异常：{pkg.printStatus.errorMessage}
+                箱贴异常：{formatPrintIssue(pkg.printStatus.errorMessage)}
               </p>
             )}
-            {onPrintLabel && (
+            {pkg.printStatus?.key === 'awaiting_print' ? (
+              canEdit && onRelease && pkg.printStatus.jobId && !printingLabel ? (
+                <PdaManualPrintButton label="打印箱贴" jobIds={[pkg.printStatus.jobId]} onPrinted={onRelease} />
+              ) : null
+            ) : onPrintLabel && !['pending', 'queued', 'printing'].includes(pkg.printStatus?.key ?? '') && (
               <Button
                 size="pda"
                 variant="outline"
@@ -422,7 +429,7 @@ export function DoneBoxDetail({
                 disabled={printingLabel}
               >
                 <Printer className="h-4 w-4" aria-hidden="true" />
-                {printingLabel ? '打印中…' : '打印箱贴'}
+                {printingLabel ? '打印中…' : '补打箱贴'}
               </Button>
             )}
             {canEdit && (
@@ -539,7 +546,7 @@ export function UnprintedBoxesNotice({
       )}
       {onPrinted && (
         <p className="text-warning-ink">
-          可打印全部待打箱贴，或进入单箱明细点击「打印箱贴」。若未出纸，请确认绑定打印机的桌面端已启动。
+          若未出纸，请确认绑定打印机的桌面端已启动。
         </p>
       )}
     </div>

@@ -68,12 +68,11 @@ function uniqueStrings(list) {
 }
 
 /**
- * 读取已出库销售订单的「发货清单（装箱单）」：
- * - 仅纳入已出库（warehouse_tasks.status = 7）任务下已完成（packages.status = 2）的箱子；
- * - 按出库时间顺序为各已出库任务编排批次号（第一批、第二批…）；
- * - 同箱同商品因 label_container_id 产生的多行 package_items 自动按 (package_id, product_id) 合并求和；
- * - 汇总订单剩余未发货明细（orderedQty - shippedQty > 0），供收货人核对后续待补发商品；
- * - 严格校验整单仓库范围，且不返回任何价格/成本/订单金额字段。
+ * 读取销售订单的发货清单（装箱单）。
+ * - 纳入待出库和已出库任务中已经封箱的箱子，按任务编排批次号。
+ * - 同箱同商品合并扫码明细，分箱装的商品按各箱实际数量分别列出。
+ * - 未发货数量扣除已出库数量和选中批次内已封箱待出库的数量。
+ * - 整单校验全部仓库，指定批次校验该批仓库，只返回授权范围内的明细，不含价格和金额。
  */
 async function getPackingList(saleOrderId, { taskId = null, scopeWarehouseIds = null } = {}) {
   const orderId = Number(saleOrderId)
@@ -317,7 +316,6 @@ async function getPackingList(saleOrderId, { taskId = null, scopeWarehouseIds = 
   }
 
   const totalBoxes = selectedPkgRows.length
-  const skuSummaryMap = new Map()
   const allMergedItems = []
   const batchBoxSeq = new Map()
 
@@ -343,32 +341,6 @@ async function getPackingList(saleOrderId, { taskId = null, scopeWarehouseIds = 
     const boxTrackingNos = uniqueStrings(
       (pkgWbs.length ? pkgWbs : fallbackTaskWbs).flatMap(w => w.trackingNos),
     )
-
-    for (const item of mergedItems) {
-      let agg = skuSummaryMap.get(item.productId)
-      if (!agg) {
-        agg = {
-          productId: item.productId,
-          productCode: item.productCode,
-          productName: item.productName,
-          articleNumber: item.articleNumber,
-          spec: item.spec,
-          color: item.color,
-          unit: item.unit,
-          totalQty: 0,
-          boxes: [],
-        }
-        skuSummaryMap.set(item.productId, agg)
-      }
-      agg.totalQty = roundQty(agg.totalQty + item.qty)
-      agg.boxes.push({
-        boxNo,
-        batchNo: task?.batchNo || 1,
-        batchLabel: task?.batchLabel || '第一批',
-        barcode: pkg.barcode,
-        qty: item.qty,
-      })
-    }
 
     return {
       id: pid,
@@ -461,7 +433,6 @@ async function getPackingList(saleOrderId, { taskId = null, scopeWarehouseIds = 
     })
     .filter(item => item.unshippedQty > 0)
 
-  const skuSummary = Array.from(skuSummaryMap.values())
   const hasUnshippedActiveTask = visibleTaskRows.some(
     t => ![WT_STATUS.SHIPPING, WT_STATUS.SHIPPED, WT_STATUS.CANCELLED].includes(Number(t.status)),
   )
@@ -511,11 +482,10 @@ async function getPackingList(saleOrderId, { taskId = null, scopeWarehouseIds = 
     batches,
     selectedTaskId: requestedTaskId,
     packages,
-    skuSummary,
     unshippedItems,
     summary: {
       totalBoxes,
-      totalSkuCount: skuSummary.length,
+      totalSkuCount: new Set(allMergedItems.map(item => item.productId)).size,
       qtyByUnit: summarizeByUnit(allMergedItems),
       shippedTaskCount: shippedTasks.length,
       selectedTaskCount: selectedTasks.length,

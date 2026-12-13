@@ -237,6 +237,27 @@ test('操作单元格沿销售与表头一起滚动，不单独吸附遮挡相�
 })
 
 
+test('采购商品明细由外层滚动，不能同时出现两个横向停靠点', async () => {
+  const client = vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(720)
+  const width = vi.spyOn(HTMLElement.prototype, 'scrollWidth', 'get').mockReturnValue(960)
+  try {
+    state.order = order()
+    await render('/purchase/12')
+    const scroll = host.querySelector<HTMLElement>('[aria-label="采购商品明细"]')!
+    expect(scroll.hasAttribute('data-scroll-right')).toBe(true)
+    const inner = scroll.querySelector<HTMLElement>('[data-table-scroll]')!
+    expect(inner.hasAttribute('data-scroll-right')).toBe(false)
+    expect(inner.hasAttribute('tabindex')).toBe(false)
+    scroll.scrollLeft = 240
+    scroll.dispatchEvent(new Event('scroll'))
+    expect(scroll.hasAttribute('data-scroll-left')).toBe(true)
+    expect(scroll.hasAttribute('data-scroll-right')).toBe(false)
+  } finally {
+    client.mockRestore()
+    width.mockRestore()
+  }
+})
+
 test('长明细汇总使用整单800行与原采购总额，不随虚拟挂载行缩减', async () => {
   vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} })
   const items = Array.from({ length: 800 }, (_, index) => ({

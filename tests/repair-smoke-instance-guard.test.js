@@ -436,7 +436,9 @@ if (cmd === 'start') { process.exit(0) }
 if (cmd === 'rm') {
   if (process.env.FC_STUB_STUCK_CONTAINER === '1') process.exit(0)
   const key = rest[rest.length - 1]
-  st.containers = st.containers.filter((c) => c.id !== key && c.name !== key); save(); process.exit(0)
+  st.containers = st.containers.filter((c) => c.id !== key && c.name !== key)
+  if (process.env.FC_STUB_REPLACED === '1') st.volumes[0].labels['flowcube.repair.batch'] = 'another-run'
+  save(); process.exit(0)
 }
 if (cmd === 'port') {
   const c = findCtr(rest[1]); if (!c) process.exit(1)
@@ -448,7 +450,7 @@ if (cmd === 'inspect') {
   const c = findCtr(target)
   if (!c) { process.stderr.write('Error: No such object: ' + target + '\\n'); process.exit(1) }
   let out = ''
-  if (tpl.includes('.Mounts')) out = volOf(c.name)
+  if (tpl.includes('.Mounts')) out = process.env.FC_STUB_MOUNT === '1' ? '' : volOf(c.name)
   else if (tpl.includes('.Id')) out = c.id
   else if (tpl.includes('.Name')) out = '/' + c.name
   else if (tpl.includes('.Created')) out = c.createdAt
@@ -458,6 +460,11 @@ if (cmd === 'inspect') {
 }
 if (cmd === 'exec') {
   const sql = rest.join(' ')
+  if (sql.includes('mysqldump')) {
+    process.stdout.write('-- synthetic local test database\\n')
+    process.exit(Number(process.env.FC_STUB_DUMP_RC))
+  }
+  if (sql.includes('@@datadir')) { process.stdout.write(process.env.FC_STUB_TMPFS === '1' ? '/mnt/ram/' : '/var/lib/mysql/\\n'); process.exit(0) }
   if (rest.includes('SELECT 1')) {
     st.readinessAttempts = (st.readinessAttempts || 0) + 1
     const password = rest.find((value) => value.startsWith('MYSQL_PWD=')) || ''
@@ -487,6 +494,11 @@ function runRunner(opts = {}) {
   fs.mkdirSync(stubDir, { recursive: true })
   fs.mkdirSync(configDir, { recursive: true })
   fs.mkdirSync(tmpRoot, { recursive: true })
+  fs.mkdirSync(path.join(tmpRoot, 'scripts'))
+  const tool = path.join(ROOT, 'scripts/local-test-db.cjs')
+  fs.copyFileSync(tool, path.join(tmpRoot, 'scripts/local-test-db.cjs'))
+  fs.copyFileSync(path.join(ROOT, 'package.json'), path.join(tmpRoot, 'package.json'))
+  fs.writeFileSync(path.join(stubDir, 'colima'), '#!/bin/sh\necho "/dev/vdb1 100 50 50 50% /var/lib/docker"\n', { mode: 0o755 })
   // The production helper is not loaded by this shell/Docker fixture. Keep the
   // new explicit preparation boundary observable without any real database.
   fs.mkdirSync(path.join(tmpRoot, 'tests/helpers'), { recursive: true })
@@ -527,11 +539,19 @@ function runRunner(opts = {}) {
   const script = path.join(dir, 'runner.sh')
   fs.writeFileSync(script, body, { mode: 0o755 })
 
-  const result = spawnSync('bash', [script], {
+  const result = spawnSync('bash', [script, ...(opts.args || [])], {
     encoding: 'utf8',
     env: {
       ...process.env,
       PATH: `${stubDir}:${process.env.PATH}`,
+      HOME: dir,
+      CI: opts.local ? '' : 'true',
+      GITHUB_ACTIONS: '',
+      FC_STUB_DUMP_RC: String(opts.dumpRc || 0),
+      FC_STUB_REPLACED: opts.replacedVolume ? '1' : '0',
+      FC_STUB_MOUNT: opts.unsafeMount ? '1' : '0',
+      FC_STUB_TMPFS: opts.otherDataDir ? '1' : '0',
+      FC_STUB_SMOKE_RC: String(opts.smokeRc || 0),
       FC_STUB_LOG: log,
       FC_STUB_STATE: statePath,
       FC_STUB_QA_FAIL: opts.qaFixtureFails ? '1' : '0',
@@ -554,6 +574,7 @@ function runRunner(opts = {}) {
   })
   return {
     result, dir,
+    failureDir: path.join(dir, '.config/flowcube/test-db-failures'),
     calls: fs.readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)),
     state: () => JSON.parse(fs.readFileSync(statePath, 'utf8')),
     configFiles: () => fs.readdirSync(configDir),
@@ -570,7 +591,7 @@ const NPM_STUB = [
   'const src = process.env.FLOWCUBE_REPAIR_INSTANCE_FILE',
   'const dst = process.env.FC_STUB_OWNERSHIP_COPY',
   'if (src && dst) { try { fs.copyFileSync(src, dst) } catch {} }',
-  'process.exit(0)',
+  'process.exit(src ? Number(process.env.FC_STUB_SMOKE_RC) : 0)',
   '',
 ].join('\n')
 
@@ -578,6 +599,75 @@ const NPM_STUB = [
 const cmdOf = (call) => (call[0] === '--context' ? call[2] : call[0])
 const subOf = (call) => (call[0] === '--context' ? call[3] : call[1])
 const failed = (run) => `status=${run.result.status} stderr=${run.result.stderr}`
+
+test('固定端口的专用回归在申请临时实例前被拦截，全批均不启动', t => {
+  const run = runRunner({ local: true, args: ['--local', 'smoke:mainline', 'smoke:pack-quota'] })
+  t.after(run.cleanup)
+  assert.notEqual(run.result.status, 0)
+  assert.match(run.result.stderr, /3307/)
+  assert.deepEqual(run.calls, [])
+})
+
+test('日常回归使用本批新库，多项串行，只收回一次，成功无快照', t => {
+  const run = runRunner({ local: true, args: ['--local', 'smoke:mainline', 'smoke:finance'] })
+  t.after(run.cleanup)
+  assert.equal(run.result.status, 0, failed(run))
+  assert.equal(run.ownership().database, 'flowcube_local_test')
+  assert.deepEqual(run.calls.filter(c => c[0] === 'npm'), [['npm', 'run', 'smoke:mainline'], ['npm', 'run', 'smoke:finance']])
+  assert.equal(run.calls.filter(c => cmdOf(c) === 'rm').length, 1)
+  assert.equal(run.state().volumes.length, 0)
+  assert.ok(!run.calls.some(c => c.join(' ').includes('mysqldump')))
+  assert.ok(!fs.existsSync(run.failureDir) || !fs.readdirSync(run.failureDir).length)
+})
+
+test('本地失败仅导出本批数据库，先归档再回收，保留原始失败码', t => {
+  const run = runRunner({ local: true, args: ['--local', 'smoke:mainline', 'smoke:finance'], smokeRc: 37 })
+  t.after(run.cleanup)
+  assert.equal(run.result.status, 37, failed(run))
+  const dump = run.calls.findIndex(c => c.join(' ').includes('mysqldump'))
+  assert.ok(dump > 0 && dump < run.calls.findIndex(c => cmdOf(c) === 'rm'))
+  assert.ok(run.calls[dump].includes(run.ownership().containerId))
+  assert.ok(run.calls[dump].includes('flowcube_local_test'))
+  assert.ok(!run.calls.some(c => c.includes('smoke:finance')))
+  const files = fs.readdirSync(run.failureDir)
+  assert.equal(files.length, 1)
+  assert.match(files[0], /\.sql\.gz$/)
+  const data = fs.readFileSync(path.join(run.failureDir, files[0]))
+  assert.equal(require('node:zlib').gunzipSync(data).toString().trim(), '-- synthetic local test database')
+  assert.equal(run.state().containers.length + run.state().volumes.length, 0)
+  assert.deepEqual(run.configFiles(), [])
+})
+
+test('CI 不归档，导出中断不发布半成品，未确认归属时禁止导出', t => {
+  for (const opts of [{}, { local: true, dumpRc: 3 }, { local: true, dbExists: true }]) {
+    const run = runRunner({ smokeRc: 23, ...opts })
+    t.after(run.cleanup)
+    assert.notEqual(run.result.status, 0)
+    if (opts.dumpRc) {
+      assert.equal(run.result.status, 23)
+      assert.match(run.result.stderr, /归档失败/)
+    } else assert.ok(!run.calls.some(c => c.join(' ').includes('mysqldump')))
+    assert.ok(!fs.existsSync(run.failureDir) || !fs.readdirSync(run.failureDir).length)
+    assert.equal(run.state().containers.length + run.state().volumes.length, 0)
+  }
+})
+
+test('挂载不明、实际数据目录异常或同名卷被换走时，禁止清理对应资源', t => {
+  for (const opts of [{ unsafeMount: true }, { otherDataDir: true }, { replacedVolume: true }]) {
+    const run = runRunner(opts)
+    t.after(run.cleanup)
+    assert.notEqual(run.result.status, 0)
+    assert.equal(run.state().volumes.length, 1)
+    assert.ok(!run.calls.some(c => cmdOf(c) === 'volume' && subOf(c) === 'rm'))
+    if (opts.replacedVolume) {
+      assert.match(run.result.stderr, /清理失败/)
+      assert.equal(run.state().containers.length, 0)
+    } else {
+      assert.ok(!run.calls.some(c => cmdOf(c) === 'rm' || c.join(' ').includes('CREATE DATABASE')))
+      if (opts.unsafeMount) assert.ok(!run.calls.some(c => cmdOf(c) === 'start'))
+    }
+  }
+})
 
 test('runner：临时socket服务不算就绪，TCP使用本批口令认证后才读取身份及建库', (t) => {
   const run = runRunner({ strictReadiness: true, readyAfter: 2 })

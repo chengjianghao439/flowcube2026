@@ -47,3 +47,36 @@ test('worktree include patterns leave backend environment files out of the copy 
   assert.ifError(result.error)
   assert.equal(result.status, 1, `worktree include matches an environment file or Git failed: ${result.stdout}${result.stderr}`)
 })
+
+// 只核对可复制的指令和独立脚本名。CI 的动态矩阵名和历史叙述不当作可运行指令。
+function verificationCommandIssues(markdown) {
+  const packages = new Map(['.', 'agent', 'backend', 'desktop', 'frontend', 'scripts/browser-smoke'].map(dir =>
+    [dir, Object.keys(JSON.parse(read(path.join(dir, 'package.json'))).scripts ?? {})]))
+  const names = new Set([...packages.values()].flat())
+  const issues = new Set()
+  for (const line of markdown.split('\n')) {
+    for (const [, prefix, script] of line.matchAll(/\bnpm\s+(?:--prefix\s+([\w./-]+)\s+)?run\s+([\w:-]+)(?![\w:.$-])/g)) {
+      const dir = prefix?.replace(/^\.\//, '').replace(/\/$/, '') || '.'
+      if (!packages.get(dir)?.includes(script)) issues.add(`${dir} → ${script}`)
+    }
+    for (const [, name] of line.matchAll(/`((?:test|smoke|assistant):[\w:-]+)`/g)) {
+      if (!names.has(name)) issues.add(name)
+    }
+    for (const [, command] of line.matchAll(/`(node\s+[^`]+)`/g)) {
+      for (const [, file] of command.matchAll(/(?:^|\s)((?:tests|scripts|agent\/test|backend|frontend)\/[\w./-]+\.[cm]?js)(?=\s|$)/g)) {
+        if (!fs.existsSync(path.join(root, file))) issues.add(file)
+      }
+    }
+  }
+  return [...issues].sort()
+}
+
+test('验收手册的 npm 脚本属于指定包，直接运行的测试文件存在', () => {
+  assert.deepEqual(verificationCommandIssues(read('docs/verification-commands.md')), [])
+})
+test('验收手册检查能发现拼错的名称、错包、已删除的直接测试入口', () => {
+  assert.deepEqual(verificationCommandIssues('npm --prefix frontend run test:unit -- src/pages/stockcheck'), [])
+  assert.deepEqual(verificationCommandIssues('npm run test:unit'), ['. → test:unit'])
+  assert.deepEqual(verificationCommandIssues('`smoke:not-a-suite`'), ['smoke:not-a-suite'])
+  assert.deepEqual(verificationCommandIssues('`node --test tests/not-a-suite.test.js`'), ['tests/not-a-suite.test.js'])
+})

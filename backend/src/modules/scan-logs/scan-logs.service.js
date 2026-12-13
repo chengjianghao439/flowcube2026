@@ -687,11 +687,7 @@ async function createCancelReturnBoxScanLog({
     if (Number(pkg.status) !== 2) throw new AppError('该箱不在待拆箱确认状态（可能已处理）', 409)
 
     await conn.query('UPDATE packages SET status = 3 WHERE id = ?', [pkg.id])
-    await conn.query(
-      `UPDATE print_jobs SET status = 3, error_message = '仓库任务拣货退回：箱子已拆箱作废', ack_token = NULL
-       WHERE ref_type = 'package' AND ref_id = ? AND status IN (0, 1, 4)`,
-      [pkg.id],
-    )
+    await require('../packages/package-label').invalidatePackageLabels(conn, [pkg.id])
 
     try {
       await recordEvent(conn, {

@@ -13,8 +13,7 @@ import { getDesktopClientId } from '@/lib/printQueue'
 /**
  * 打印入队请求头。
  * - X-Flowcube-Desktop-Local-Print：标识来自桌面端，便于后端日志区分
- * - X-Print-Client-Id：本机打印客户端标识，供后端做「在哪台电脑点的就从哪台电脑的打印机出纸」
- *   路由。商品标签这类没有仓库归属的打印尤其依赖它，否则会被派到其它仓库的机器上。
+ * - X-Print-Client-Id 仅标识来源电脑，服务器按仓库、用途与区域选机。
  */
 export function desktopLocalPrintRequestHeaders(): Record<string, string> {
   if (!isElectronRuntime()) return {}
@@ -54,6 +53,7 @@ export async function reportPrintOutcomeWithRetry(
       await apiClient.post(url, data, config)
       return
     } catch (e) {
+      if ((e as { code?: string } | null)?.code === 'PRINT_CLIENT_CREDENTIAL_INVALID') throw e
       if (isConflictError(e)) return
       lastErr = e
       if (i < attempts - 1) {

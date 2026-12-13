@@ -83,6 +83,8 @@ test('旧工作站打印机仍能停用，但不能更换到未注册工作站',
   const row = { id: 1, name: 'legacy', type: 1, code: 'L', status: 1, warehouse_id: 1, client_id: 'legacy' }
   let writes = 0
   const conn = { beginTransaction: async () => {}, commit: async () => {}, rollback: async () => {}, release: () => {}, query: async sql => {
+    if (sql.includes('FROM inventory_warehouses')) return [[{ id: 1 }]]
+    if (sql.includes('FROM warehouse_areas') || sql.includes('FROM print_jobs')) return [[]]
     if (sql.includes('FROM printers')) return [[row]]
     if (sql.includes('FROM print_clients')) return [[{ client_id: 'new', warehouse_id: 1, credential_hash: null }]]
     writes++; return [{ affectedRows: 1 }]
@@ -98,15 +100,17 @@ test('用途绑定锁定打印机仓库直到写入，外仓拒绝且回滚', as
   const events = []
   let warehouse = 1
   const conn = { beginTransaction: async () => events.push('begin'), commit: async () => events.push('commit'), rollback: async () => events.push('rollback'), release: () => events.push('release'), query: async sql => {
+    if (sql.includes('FROM warehouse_areas')) return [[]]
+    if (sql.includes('FROM inventory_warehouses')) { assert.match(sql, /FOR UPDATE/); events.push('warehouse'); return [[{id: 1}]] }
     if (sql.includes('SELECT')) { assert.match(sql, /FOR UPDATE/); events.push('lock'); return [[{ id: 1, code: 'P', warehouse_id: warehouse, device_type: 1 }]] }
     events.push('write'); return [{ affectedRows: 1 }]
   } }
   const service = load('backend/src/modules/printer-bindings/printer-bindings.service.js', dbStub({ getConnection: async () => conn }))
   await service.bind('product_label', 1, 1, [1])
-  assert.deepEqual(events, ['begin', 'lock', 'write', 'commit', 'release'])
+  assert.deepEqual(events, ['begin', 'warehouse', 'lock', 'write', 'commit', 'release'])
   events.length = 0; warehouse = 2
   await assert.rejects(service.bind('product_label', 1, 1, [1]), e => e.code === 'WAREHOUSE_SCOPE_DENIED')
-  assert.deepEqual(events, ['begin', 'lock', 'rollback', 'release'])
+  assert.deepEqual(events, ['begin', 'warehouse', 'lock', 'rollback', 'release'])
 })
 
 test('打印机全局资源对限仓用户关闭', async () => {
@@ -208,6 +212,7 @@ test('Unix RAW使用私有目录并在lp失败后清理，旧可预测路径不�
     } },
   })
   try {
+    await assert.rejects(printer.printZpl({ printerName: '', content: '^XA^XZ' }), /绑定打印机/)
     await assert.rejects(printer.printZpl({ printerName: 'test', content: '^XA^FDtest^FS^XZ' }), /controlled lp failure/)
     assert.notEqual(observed.dir, tmp)
     assert.equal(observed.fileMode, 0o600)
@@ -252,6 +257,18 @@ test('工作站身份随机、凭据按服务器加密保存；安全存储不�
     assert.equal(second.getCredential('https://server-b.invalid'), null)
     for (const filename of fs.readdirSync(dir)) assert.ok(!fs.readFileSync(path.join(dir, filename)).includes(Buffer.from(credential)))
     const memoryOnly = createPrintClientIdentity({ userDataPath: dir, safeStorage: { isEncryptionAvailable: () => false }, hostname: 'test' })
+    assert.throws(() => memoryOnly.getCredential('https://server-a.invalid'), /暂时无法读取/)
+    assert.equal(memoryOnly.getCredential('https://server-b.invalid'), null)
+    let locked = true
+    const retry = createPrintClientIdentity({ userDataPath: dir, safeStorage: {
+      ...safeStorage, decryptString(buf) {
+        if (locked) throw new Error('locked')
+        return safeStorage.decryptString(buf)
+      },
+    } })
+    assert.deepEqual(retry.getCredential('https://server-a.invalid'), { unreadable: true })
+    locked = false
+    assert.equal(retry.getCredential('https://server-a.invalid'), credential)
     const before = fs.readdirSync(dir)
     assert.deepEqual(memoryOnly.setCredential('https://server-b.invalid', credential), { persisted: false })
     assert.equal(memoryOnly.getCredential('https://server-b.invalid'), credential)
@@ -296,4 +313,33 @@ test('两个并发 RAW 批次按整批串行，前者失败后后者可继续', 
   await second
   assert.deepEqual(before, ['first'])
   assert.deepEqual(calls, ['first', 'second'])
+})
+
+test('打印身份和密文文件的临时读取错误可重试，不覆盖原电脑身份', () => {
+  const clientId = 'desktop:' + crypto.randomUUID()
+  const credential = crypto.randomBytes(32).toString('hex')
+  const origin = 'https://test.invalid'
+  let fail = true, writes = 0
+  const { createPrintClientIdentity } = load('desktop/lib/printClientIdentity.js', {
+    fs: { ...fs, readFileSync(file) {
+      if (fail) throw Object.assign(new Error('private path'), { code: 'EBUSY' })
+      if (file.endsWith('.json')) return JSON.stringify({ clientId })
+      if (fail === null) throw Object.assign(new Error('missing'), { code: 'ENOENT' })
+      return Buffer.from('encrypted')
+    }, mkdirSync() {}, writeFileSync() { writes++ } },
+  })
+  const create = () => createPrintClientIdentity({ userDataPath: 'mock', safeStorage: {
+    isEncryptionAvailable: () => true, decryptString: () => JSON.stringify({ clientId, credential }),
+  } })
+  const temporary = e => e.message.includes('暂时无法读取') && !e.message.includes('private path')
+  assert.throws(create, temporary)
+  assert.equal(writes, 0)
+  fail = false
+  const identity = create()
+  fail = true
+  assert.throws(() => identity.getCredential(origin), temporary)
+  fail = false
+  assert.equal(identity.getCredential(origin), credential)
+  fail = null
+  assert.equal(create().getCredential(origin), null)
 })

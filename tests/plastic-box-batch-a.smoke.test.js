@@ -130,7 +130,9 @@ async function main() {
   const repackReq = (boxId, body, k) =>
     http.post(`/api/plastic-boxes/${boxId}/repack`, { token: ctx.warehouseToken, headers: pdaHeaders({ 'X-Request-Key': k }), json: body })
 
+  let unbindPrint
   try {
+    unbindPrint = await require('./helpers/printClientIdentity').bindSmokePrintUse(ctx, 'container_label')
     // ── 1. 放货：按来源整件全部放入，库存守恒 ─────────────────────────────────
     await check('放货把来源整件全部放入，来源转空，库存汇总不变', async () => {
       const src = await makeWholeContainer(200)
@@ -776,6 +778,7 @@ async function main() {
         '快照不符不得写库存流水')
     })
   } finally {
+    try { await unbindPrint?.() } catch (e) { failed++; console.error('[FAIL] 本次打印用途清理失败', e.message) }
     // 收尾不吞错：close 或全局 pool 关闭失败要显式记录，不能静默掩盖为「通过」
     try {
       await close()

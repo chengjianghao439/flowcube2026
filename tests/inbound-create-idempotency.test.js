@@ -83,7 +83,7 @@ test('本人最小创建回执必须当前VIEW，宽prefix实际命中也拒绝'
 })
 test('真实回执query schema保留原仓/64位正文指纹，旧action查询仍兼容',()=>{
  const file=path.resolve(__dirname,'../backend/src/modules/system/system.routes.js'),real=createRequire(file),module_={exports:{}},noop=()=>{}
- vm.runInNewContext(fs.readFileSync(file,'utf8'),{module:module_,require:id=>id==='./system.controller'?{requestStatus:noop,reportError:noop}:id==='../../middleware/auth'?{authMiddleware:noop}:id==='./system.split-device'?{splitReceiptDevice:noop}:real(id)},{filename:file})
+ vm.runInNewContext(fs.readFileSync(file,'utf8'),{module:module_,require:id=>id==='./system.controller'?{requestStatus:noop,reportError:noop,clientCapabilities:noop,runtimeStats:noop}:id==='../../middleware/auth'?{authMiddleware:noop}:id==='./system.split-device'?{splitReceiptDevice:noop}:real(id)},{filename:file})
  const validate=module_.exports.stack.find(l=>l.route?.path==='/request-status/:key').route.stack[0].handle
  const req={query:{action:'inbound.create',warehouseId:'2',requestFingerprint:'a'.repeat(64)}};let passed=false;validate(req,{},()=>{passed=true});assert.equal(passed,true);assert.equal(req.query.warehouseId,2);assert.equal(req.query.requestFingerprint,'a'.repeat(64))
  const old={query:{action:'inbound.update.81'}};validate(old,{},noop);assert.equal(old.query.action,'inbound.update.81')

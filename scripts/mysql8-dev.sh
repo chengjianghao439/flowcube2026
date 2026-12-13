@@ -108,6 +108,7 @@ if [[ "$ACTION" = start ]]; then
   # 反过来的话，在从未启动过的机器上 context 尚不存在 ⇒ 检查失败 ⇒ 永远起不来。
   require_colima
   require_local_context
+  node "$ROOT/scripts/local-test-db.cjs" --maintain || echo '本机测试快照维护未完成，开发库仍可照常启动。' >&2
   compose up -d --wait --wait-timeout 150
   echo 'MySQL 8 已就绪：127.0.0.1:3307（仅启动实例，未改动任何库结构）。'
   echo '如需把结构迁移到开发库 flowcube_dev8，请显式运行：npm run dev:mysql8:migrate'

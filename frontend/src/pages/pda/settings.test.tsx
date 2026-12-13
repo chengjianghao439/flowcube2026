@@ -10,6 +10,7 @@ import { usePdaSoundStore } from '@/store/pdaSoundStore'
 const mocks = vi.hoisted(() => ({
   user: { id: 9, username: 'worker', realName: '小李', roleId: 37, roleName: '仓库作业员', permissions: [] as string[] },
   performSessionLogout: vi.fn(),
+  choosing: false,
   credential: { deviceCode: 'PDA-261208-294D', deviceSecret: 'sec', boundAt: '2026-12-08T00:00:00Z' },
   session: { token: 'tok', warehouseId: 1, warehouseName: '预览主仓', expiresAt: null, scopes: [] },
 }))
@@ -18,7 +19,8 @@ vi.mock('@/store/authStore', () => ({ useAuthStore: (select: (v: { user: typeof 
 vi.mock('@/lib/authSession', () => ({ performSessionLogout: mocks.performSessionLogout }))
 vi.mock('@/lib/pdaDeviceBinding', () => ({
   getDeviceCredential: () => mocks.credential,
-  getDeviceSession: () => mocks.session,
+  getDeviceSession: () => mocks.choosing ? null : mocks.session,
+  getPendingWarehouseChoice: () => mocks.choosing ? { options: [], message: '' } : null,
 }))
 
 let host: HTMLDivElement
@@ -31,6 +33,7 @@ beforeEach(() => {
   useThemeStore.getState().setPreference('light')
   usePdaSoundStore.getState().resetDefaults()
   mocks.performSessionLogout.mockReset()
+  mocks.choosing = false
   host = document.createElement('div')
   document.body.append(host)
   root = createRoot(host)
@@ -61,6 +64,13 @@ function renderPage() {
     )
   })
 }
+
+test('共用设备等待确认作业仓时提示待选仓', async () => {
+  mocks.choosing = true
+  await renderPage()
+  expect(host.textContent).toContain('待选仓')
+  expect(host.textContent).not.toContain('待续期')
+})
 
 test('设置主页收起外观与提示音选项为菜单栏，外部仅直接暴露退出登录按钮', async () => {
   await renderPage()

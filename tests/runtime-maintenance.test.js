@@ -5,8 +5,313 @@ const fs = require('node:fs')
 const path = require('node:path')
 const { test } = require('node:test')
 const vm = require('node:vm')
+const { loader } = require('./helpers/offlineModuleLoader')
 
 const root = path.resolve(__dirname, '..')
+
+function runtime(options = {}) {
+  const { createRuntimeStats } = require('../backend/src/utils/runtimeStats')
+  return createRuntimeStats({ getPool: () => null, getRefreshStats: () => null, ...options })
+}
+
+test('履约补扫保留上轮耗时，运行中展示本轮年龄，失败不泄露单据或游标', async () => {
+  const { createFallbackScanner } = require('../backend/src/modules/fulfillment/fulfillment.fallback')
+  const { createRefreshQueue } = require('../backend/src/modules/fulfillment/fulfillment.refresh-queue')
+  let clock = 1000
+  const now = () => clock
+  const scanner = createFallbackScanner(now)
+  const queue = createRefreshQueue({ now, process: async () => { throw Error('synthetic secret') } })
+  queue.notify('sale', 98765432)
+  await queue.run()
+  await scanner.run({
+    types: ['sale'], list: async () => [{ id: 98765432 }],
+    sync: async () => { clock += 17; throw Error('synthetic secret') },
+  })
+  assert.equal(scanner.stats().lastDurationMs, 17)
+  const stats = runtime({ now, getRefreshStats: () => ({ ...queue.stats(), fallback: scanner.stats() }) })
+  const blocked = Promise.withResolvers()
+  const running = scanner.run({ types: ['sale'], list: () => blocked.promise })
+  clock += 2000
+  const { fulfillment } = await stats.snapshot()
+  assert.equal(fulfillment.pending, 1)
+  assert.equal(fulfillment.failed, 1)
+  assert.equal(fulfillment.oldestPendingMs, 2017)
+  assert.equal(fulfillment.fallback.running, true)
+  assert.equal(fulfillment.fallback.runningMs, 2000)
+  assert.equal(fulfillment.fallback.lastDurationMs, 17)
+  assert.equal(fulfillment.fallback.lastSuccessfulAt, null)
+  assert.equal(fulfillment.fallback.failures, 1)
+  assert.equal(fulfillment.fallback.lastFailureAt, 1017)
+  assert.doesNotMatch(JSON.stringify(fulfillment), /types|cursor|98765432|secret/)
+  blocked.resolve([])
+  await running
+  const done = (await stats.snapshot()).fulfillment.fallback
+  assert.equal(done.lastDurationMs, 2000)
+  assert.equal(done.lastSuccessfulAt, clock)
+  assert.equal(done.runningMs, null)
+})
+
+test('打印等待年龄只在诊断时限时读取，合并并发，缓存零值、空队列和故障', async () => {
+  let clock = 0, reads = 0, released = 0, acquisitions = 0
+  const sqls = []
+  const pool = {
+    getAcquisitionStats() { return { waiting: 0, timeouts: 0, rejected: 0, maxWaitMs: 3, extra: 'private' } },
+    async getConnection({ timeoutMs }) {
+      acquisitions++
+      assert.ok(timeoutMs > 0 && timeoutMs <= 500)
+      return {
+        async query(sql) {
+          sqls.push(sql)
+          if (++reads === 1) return [[{ oldestPendingMs: 0, content: 'private' }]]
+          if (reads === 2) return [[]]
+          if (reads === 3) throw Error('private database error')
+          if (reads === 4) return [[{ oldestPendingMs: null }]]
+          return [[{ oldestPendingMs: '1729' }]]
+        },
+        release() { released++ },
+      }
+    },
+  }
+  const stats = runtime({ now: () => clock, getPool: () => pool })
+  for (let i = 0; i < 200; i++) stats.recordRequest('POST', '/api/scan-logs', 200, 1)
+  assert.equal(acquisitions, 0)
+  for (const [pendingState, age] of [['ok', 0], ['empty', null], ['unknown', null], ['unknown', null], ['ok', 1729]]) {
+    const responses = await Promise.all([stats.snapshot(), stats.snapshot()])
+    clock += 4999
+    responses.push(await stats.snapshot())
+    for (const response of responses) {
+      assert.equal(response.print.pendingState, pendingState)
+      assert.equal(response.print.oldestPendingMs, age)
+      assert.doesNotMatch(JSON.stringify(response), /private|content|database error/)
+    }
+    clock++
+  }
+  assert.equal(acquisitions, 5)
+  assert.equal(released, 5)
+  assert.equal(sqls.length, 5)
+  for (const sql of sqls) {
+    assert.match(sql, /^\s*SELECT\b.*MAX_EXECUTION_TIME\(\d+\)/i)
+    assert.match(sql, /FROM print_jobs\s+WHERE status\s*=\s*0/i)
+    assert.doesNotMatch(sql, /claimed_client_id|dispatched_at/i, '重试可保留历史认领人，只有当前待打印状态决定是否计时')
+    assert.match(sql, /expires_at IS NULL OR expires_at\s*>\s*NOW\(/i)
+    assert.match(sql, /ORDER BY updated_at ASC\s+LIMIT 1/i)
+    assert.doesNotMatch(sql, /content|credential|ack_token|FOR UPDATE/i)
+  }
+})
+
+test('真实有界池等待与累计超时分开，迟到连接归还，不继续查过期的诊断请求', async () => {
+  const { boundPoolAcquisition } = require('../backend/src/utils/boundedPool')
+  const delayed = Promise.withResolvers()
+  const pool = boundPoolAcquisition({ getConnection: () => delayed.promise }, { timeoutMs: 12, warnCooldownMs: Number.MAX_SAFE_INTEGER })
+  const stats = runtime({ getPool: () => pool, timeoutMs: 80 })
+  const reading = stats.snapshot()
+  assert.equal(pool.getAcquisitionStats().waiting, 1)
+  const result = await reading
+  assert.equal(result.pool.waiting, 0)
+  assert.equal(result.pool.timeouts, 1)
+  assert.equal(result.pool.rejected, 0)
+  assert.equal(result.print.pendingState, 'unknown')
+  assert.equal(result.print.oldestPendingMs, null)
+  let released = 0, queried = 0
+  delayed.resolve({ release() { released++ }, query() { queried++ } })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(released, 1)
+  assert.equal(queried, 0)
+  const second = await stats.snapshot()
+  assert.equal(second.processStartedAt, result.processStartedAt)
+  assert.equal(second.pool.timeouts - result.pool.timeouts, 0)
+})
+
+test('连接和查询分别卡住时诊断仍可返回，放弃迟到查询并销毁挂起连接', async () => {
+  for (const during of ['acquire', 'query']) {
+    const delayed = Promise.withResolvers()
+    let destroyed = 0, released = 0, reads = 0
+    const conn = {
+      query() { reads++; return delayed.promise },
+      release() { released++ }, destroy() { destroyed++ },
+    }
+    const pool = { getConnection: () => during === 'acquire' ? delayed.promise : conn }
+    const stats = runtime({ getPool: () => pool, timeoutMs: 12 })
+    const { print } = await stats.snapshot()
+    assert.equal(print.pendingState, 'unknown')
+    assert.equal(print.oldestPendingMs, null)
+    if (during === 'acquire') delayed.resolve(conn)
+    else delayed.reject(Error('delayed SQL failure'))
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(destroyed, during === 'query' ? 1 : 0)
+    assert.equal(released, during === 'acquire' ? 1 : 0)
+    assert.equal(reads, during === 'query' ? 1 : 0)
+  }
+})
+
+test('指标源故障独立降级，不输出私有信息，停采不运行额外查询', async () => {
+  let reads = 0
+  const fail = () => { throw Error('private source error') }
+  const pool = { getAcquisitionStats: fail, getConnection: () => { reads++; fail() } }
+  const options = { getPool: () => pool, getRefreshStats: fail }
+  const stats = runtime(options)
+  stats.recordRequest('POST', '/api/scan-logs', 200, 1)
+  const response = await stats.snapshot()
+  assert.equal(response.pool, null)
+  assert.equal(response.fulfillment, null)
+  assert.equal(response.print.pendingState, 'unknown')
+  assert.equal(response.requests.find(r => r.path === '/api/scan-logs').count, 1)
+  assert.doesNotMatch(JSON.stringify(response), /private|source error/)
+  const before = reads
+  const disabled = runtime({ ...options, enabled: false })
+  disabled.recordRequest('POST', '/api/scan-logs', 200, 1)
+  const stopped = await disabled.snapshot()
+  assert.equal(stopped.enabled, false)
+  assert.equal(stopped.requests, null)
+  assert.equal(stopped.print, null)
+  assert.equal(reads, before)
+})
+
+test('畸形数据不能冒充空队列，不把非数值的耗时和改派行数写进指标', async () => {
+  const pool = {
+    getConnection: () => ({ query: async () => [{ message: 'private' }], release() {} }),
+    getAcquisitionStats: () => ({ waiting: 'private', rejected: -1, maxWaitMs: 0 }),
+  }
+  const stats = runtime({ getPool: () => pool })
+  stats.recordRequest('POST', '/api/scan-logs', 200, 'private')
+  stats.recordReroute('rerouted', 'private')
+  const response = await stats.snapshot()
+  assert.equal(response.print.pendingState, 'unknown')
+  assert.equal(response.print.reroutedRows, 0)
+  assert.equal(response.print.reroutedBatches, 0)
+  assert.equal(response.requests.find(r => r.path === '/api/scan-logs').sampleCount, 0)
+  assert.deepEqual(response.pool, { waiting: null, timeouts: null, rejected: null, maxWaitMs: 0 })
+  assert.doesNotMatch(JSON.stringify(response), /private/)
+})
+
+test('同步统计源意外返回未完成或拒绝的 Promise 时立即降级，不能引发未处理拒绝', async () => {
+  const stats = runtime({
+    getPool: () => ({ getAcquisitionStats: () => Promise.reject(Error('synthetic stats failure')) }),
+    getRefreshStats: () => new Promise(() => {}),
+  })
+  const response = await stats.snapshot()
+  assert.equal(response.pool, null)
+  assert.equal(response.fulfillment, null)
+  await new Promise(resolve => setImmediate(resolve))
+})
+
+test('改派只计已提交的行，原机恢复、锁竞争和状态变更跳过，候选耗尽与事务失败单列', async () => {
+  const source = name => require.resolve('../backend/src/' + name)
+  const events = []
+  const cases = ['move', 'none', 'changed', 'claimed', 'recovered', 'originalLocked', 'locked', 'commit', 'move']
+  const targetLookups = [], updates = []
+  let commits = 0, rollbacks = 0, released = 0, pageCalls = 0
+  const commitError = Error('private failed commit')
+  const binding = { binding_id: 10, printer_id: 2, owner_wh: 8, warehouse_id: 8, status: 1, online: 1, client_id: 'private-target' }
+  const pool = {
+    async query(sql) {
+      if (sql.includes('MAX(id)')) return [[{ ceiling: '100' }]]
+      if (++pageCalls === 3) throw Error('synthetic page failure')
+      return [cases.map((_, i) => ({ id: String(2 * i + 1), dispatch_batch: String(i + 1), printer_id: 1, client_id: 'private-original' }))]
+    },
+    async getConnection() {
+      let current, firstId, clientLocked = false
+      return {
+        async beginTransaction() {},
+        async commit() { if (current === 'commit') throw commitError; commits++ },
+        async rollback() { rollbacks++ },
+        release() { released++ },
+        async query(sql, params) {
+          if (sql.includes('FROM print_clients WHERE')) {
+            assert.match(sql, /FOR UPDATE/)
+            assert.deepEqual(params, ['private-original'])
+            clientLocked = true
+            return [[{ client_id: 'private-original' }]]
+          }
+          if (sql.includes('FROM print_jobs j WHERE')) {
+            assert.equal(clientLocked, true, '先锁原电脑再锁批次明细')
+            assert.match(sql, /dispatch_batch=\?[\s\S]*FOR UPDATE/)
+            const index = Number(params[0]) - 1
+            current = cases[index]
+            firstId = 2 * index + 1
+            return [[firstId, firstId + 1].map(id => ({ id: String(id), printer_id: 1, warehouse_id: 8, job_type: 'product_label',
+              dispatch_reason: 'binding', status: 0, claimed_client_id: current === 'claimed' ? 'private-claimed' : null }))]
+          }
+          if (sql.includes('FROM print_jobs j JOIN printers p')) {
+            assert.match(sql, /FOR SHARE NOWAIT/)
+            assert.deepEqual(params, [String(firstId)])
+            if (current === 'originalLocked') throw Object.assign(Error('private original lock'), { code: 'ER_LOCK_NOWAIT' })
+            return [[{ client_id: 'private-original', usable: current === 'recovered' ? 1 : 0 }]]
+          }
+          if (sql.includes('FROM printer_bindings')) {
+            if (sql.includes('FOR SHARE NOWAIT')) {
+              if (current === 'locked') throw Object.assign(Error('private lock'), { code: 'ER_LOCK_NOWAIT' })
+              return [[current === 'changed' ? { ...binding, online: 0 } : binding]]
+            }
+            targetLookups.push(current)
+            return [current === 'none' ? [] : [binding]]
+          }
+          if (sql.includes('UPDATE print_jobs SET printer_id=')) {
+            assert.deepEqual(params, [binding.printer_id, [String(firstId), String(firstId + 1)]])
+            updates.push(current)
+            return [{ affectedRows: 2 }]
+          }
+          throw Error('unexpected SQL in reroute fixture')
+        },
+      }
+    },
+  }
+  const load = loader(new Map([
+    [source('config/db'), { pool }], [source('config/env'), { env: {} }], [source('utils/logger'), {}],
+    [source('utils/warehouseScope'), {}], [source('modules/printers/print-client-auth'), {}],
+    [source('modules/print-jobs/print-jobs.query'), {}], [source('modules/print-jobs/printer-health'), {}],
+    [source('modules/print-jobs/print-jobs.status'), { STATUS: { PENDING: 0 } }],
+    [path.join(root, 'backend/src/utils/runtimeStats.js'), { recordReroute: (...args) => events.push(args) }],
+  ]))
+  const { rerouteWaitingJobs } = load(source('modules/print-jobs/print-jobs.dispatch'))
+  const first = rerouteWaitingJobs()
+  assert.equal(rerouteWaitingJobs(), first)
+  await assert.rejects(first, error => error instanceof AggregateError && error.errors.length === 1 && error.errors[0] === commitError)
+  assert.deepEqual(targetLookups, ['move', 'none', 'changed', 'locked', 'commit', 'move'])
+  assert.deepEqual(updates, ['move', 'commit', 'move'])
+  assert.equal(commits, 8)
+  assert.equal(rollbacks, 1)
+  assert.equal(released, 9)
+  cases.splice(1)
+  assert.equal(await rerouteWaitingJobs(), 2)
+  await assert.rejects(rerouteWaitingJobs(), /synthetic page failure/)
+  assert.ok(events.length, '真实改派分页必须记录指标')
+  const stats = runtime()
+  for (const event of events) stats.recordReroute(...event)
+  const { print } = await stats.snapshot()
+  assert.equal(print.scans, 3)
+  assert.equal(print.scanFailures, 1)
+  assert.equal(print.scannedBatches, 10)
+  assert.equal(print.skippedBatches, 5)
+  assert.equal(print.unmatchedBatches, 1)
+  assert.equal(print.failedBatches, 1)
+  assert.equal(print.reroutedBatches, 3)
+  assert.equal(print.reroutedRows, 6)
+  assert.doesNotMatch(JSON.stringify(events), /private|client|printer|warehouse|id|binding/)
+})
+
+test('第 51 个候选仅做翻页判断，统计失败不能改变分页结果或异常', async () => {
+  const { createReroutePager } = require('../backend/src/modules/print-jobs/reroute-pager')
+  const events = []
+  const failed = new Error('private SQL error')
+  const tick = createReroutePager({
+    upper: async () => '51',
+    page: async after => after === '0' ? Array.from({ length: 51 }, (_, i) => ({ id: String(i + 1) })) : [{ id: '51' }],
+    visit: async row => { if (row.id === '51') throw failed; return 2 },
+    observe(...args) {
+      events.push(args)
+      if (events.length === 2) return Promise.reject(Error('synthetic asynchronous failure'))
+      throw Error('synthetic sampler failure')
+    },
+  })
+  assert.equal(await tick(), 100)
+  assert.ok(events.length, '分页统计应由真实访问驱动')
+  const stats = runtime()
+  for (const event of events) stats.recordReroute(...event)
+  assert.equal((await stats.snapshot()).print.scannedBatches, 50)
+  await assert.rejects(tick(), error => error instanceof AggregateError && error.errors[0] === failed)
+  await new Promise(resolve => setImmediate(resolve))
+})
 
 async function withLoki(fetch) {
   const diagnostics = [], output = []
@@ -36,10 +341,12 @@ test('Loki 204 succeeds, refusal and timeout are visible without flooding local 
   assert.match(timeout.flat().join(' '), /TimeoutError/)
 })
 
-test('backend Compose forwards the production logistics stop switch into the container', () => {
+test('backend Compose forwards the logistics and runtime sampling switches into the container', () => {
   const main = fs.readFileSync(path.join(root, 'docker-compose.yml'), 'utf8')
   const override = fs.readFileSync(path.join(root, 'docker-compose.prod.yml'), 'utf8')
   const backend = main.split(/^  backend:/m)[1].split(/^  [a-z][\w-]*:/m)[0]
+  assert.match(backend, /^\s+DISABLE_RUNTIME_STATS: \$\{DISABLE_RUNTIME_STATS:-0\}$/m)
+  assert.doesNotMatch(override, /^\s+DISABLE_RUNTIME_STATS:/m)
   assert.match(backend, /^\s+LOGISTICS_WORKER_ENABLED: \$\{LOGISTICS_WORKER_ENABLED:-1\}$/m)
   assert.doesNotMatch(override, /^\s+LOGISTICS_WORKER_ENABLED:/m, 'production must not override the requested switch')
 })

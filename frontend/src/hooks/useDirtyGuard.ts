@@ -18,7 +18,7 @@
 
 import { useEffect, useState } from 'react'
 import { useDirtyGuardStore } from '@/store/dirtyGuardStore'
-import { consumeAllowUnloadOnce } from '@/lib/electronUnloadGate'
+import { registerUnloadGuard } from '@/lib/electronUnloadGate'
 
 export function useDirtyGuard(tabPath: string, isDirty: boolean) {
   const setDirty = useDirtyGuardStore(s => s.setDirty)
@@ -31,15 +31,7 @@ export function useDirtyGuard(tabPath: string, isDirty: boolean) {
     return () => setDirty(tabPath, false, source)
   }, [tabPath, isDirty, setDirty, source])
 
-  // 浏览器刷新 / 关闭标签页保护（Electron 内主进程退出确认后会 dispatch 事件放行一次，避免二次原生离开提示）
   useEffect(() => {
-    if (!isDirty) return
-    const handler = (e: BeforeUnloadEvent) => {
-      if (consumeAllowUnloadOnce()) return
-      e.preventDefault()
-      e.returnValue = ''
-    }
-    window.addEventListener('beforeunload', handler)
-    return () => window.removeEventListener('beforeunload', handler)
+    if (isDirty) return registerUnloadGuard()
   }, [isDirty])
 }

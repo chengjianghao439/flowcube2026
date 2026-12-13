@@ -9,8 +9,11 @@ import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import AppRouter from './index'
 import { KeepAliveOutlet } from '@/components/layout/KeepAliveOutlet'
-import { disposeWorkspaceHistoryGuard } from './workspaceHistoryGuard'
+import { disposeWorkspaceHistoryGuard, initializeWorkspaceHistoryGuard } from './workspaceHistoryGuard'
 import { useAuthStore } from '@/store/authStore'
+import { useDirtyGuardStore } from '@/store/dirtyGuardStore'
+import { performSessionLogout } from '@/lib/authSession'
+import { confirmDirtyLeave } from '@/lib/unsavedChanges'
 import { HOME_TAB, useWorkspaceStore } from '@/store/workspaceStore'
 import api from '@/api/client'
 import type { User } from '@/types'
@@ -44,6 +47,7 @@ vi.mock('@/pages/assistant', () => ({ default: () => <h1>小满</h1> }))
 vi.mock('@/pages/dashboard', () => ({ default: () => { boundary.dashboard(); return <h1>仪表盘</h1> } }))
 vi.mock('@/pages/reports/role-workbench', () => ({ default: () => <h1>待办中心</h1> }))
 vi.mock('@/pages/sale', () => ({ default: () => <h1>销售订单</h1> }))
+vi.mock('@/pages/sale/form', () => ({ default: () => <h1>新建销售单</h1> }))
 vi.mock('@/pages/payments/payable', () => ({ default: () => <h1>供应商往来</h1> }))
 vi.mock('@/pages/403', async importOriginal => {
   const { default: ForbiddenPage } = await importOriginal<typeof import('@/pages/403')>()
@@ -84,6 +88,8 @@ beforeEach(() => {
 afterEach(async () => {
   await act(async () => root.unmount()); cache.clear(); host.remove()
   disposeWorkspaceHistoryGuard(); api.defaults.adapter = originalAdapter
+  useDirtyGuardStore.setState(useDirtyGuardStore.getInitialState())
+  vi.unstubAllGlobals()
   useAuthStore.setState(previousAuth, true); useWorkspaceStore.getState().closeAll()
   localStorage.clear(); sessionStorage.clear(); window.history.replaceState(null, '', '/')
 })
@@ -213,6 +219,81 @@ test('有权的来源保留查询条件', async () => {
   await renderAt('/sale?keyword=keep'); await submit(); await at('/sale?keyword=keep')
 })
 
+test.each(['浏览器', '桌面', '已有离开确认'])('%s退出后不再拦截登录跳转，重登不携带旧草稿、放行状态或回跳地址', async mode => {
+  const showMessageBox = vi.fn().mockResolvedValue({ response: 1 })
+  if (mode === '桌面') vi.stubGlobal('flowcubeDesktop', { isDesktop: true, showMessageBox })
+  initializeWorkspaceHistoryGuard()
+  useAuthStore.getState().login('synthetic-access', 'synthetic-refresh', loginUser)
+  await renderAt('/sale/new')
+  await vi.waitFor(() => expect(host.textContent).toContain('新建销售单'))
+  const guard = useDirtyGuardStore.getState()
+  guard.setDirty('/sale/new', true)
+  guard.setBypassNextBlock(true)
+  if (mode === '已有离开确认') {
+    window.history.replaceState(null, '', '#/sale')
+    window.dispatchEvent(new PopStateEvent('popstate'))
+    expect(useDirtyGuardStore.getState().pendingConfirm).not.toBeNull()
+  }
+  const staleConfirm = useDirtyGuardStore.getState().pendingConfirm
+  await act(async () => {
+    performSessionLogout()
+    // 浏览器可在旧工作区的卸载清理之前通知同文档 hash 变化。
+    window.dispatchEvent(new PopStateEvent('popstate', { state: window.history.state }))
+  })
+  await vi.waitFor(() => expect(window.location.hash).toBe('#/login'))
+  expect(showMessageBox).not.toHaveBeenCalled()
+  expect(useDirtyGuardStore.getState().dirtyTabs).toEqual({})
+  expect(useDirtyGuardStore.getState()).toMatchObject({ pendingConfirm: null, bypassNextBlock: false })
+  await submit()
+  await at('/dashboard')
+  expect(useWorkspaceStore.getState().tabs).toEqual([HOME_TAB])
+  expect(calls).toEqual(['post /auth/logout', 'post /auth/login'])
+  await act(async () => { staleConfirm?.onConfirm() })
+  expect(window.location.hash).toBe('#/dashboard')
+  expect(useDirtyGuardStore.getState().pendingConfirm).toBeNull()
+})
+
+test('桌面原生离开框在退出和重新登录后才放弃，旧业务操作不能导航或放行', async () => {
+  let discard!: () => void
+  const showMessageBox = vi.fn(() => new Promise(resolve => { discard = () => resolve({ response: 0 }) }))
+  vi.stubGlobal('flowcubeDesktop', { isDesktop: true, showMessageBox })
+  initializeWorkspaceHistoryGuard()
+  useAuthStore.getState().login('synthetic-access', 'synthetic-refresh', loginUser)
+  await renderAt('/sale/new')
+  useDirtyGuardStore.getState().setDirty('/sale/new', true)
+  const proceed = vi.fn(() => { window.location.hash = '#/sale' })
+  confirmDirtyLeave({ dirtyKeys: ['/sale/new'], proceed })
+  expect(showMessageBox).toHaveBeenCalledTimes(1)
+  expect(useDirtyGuardStore.getState().pendingConfirm).toBeNull()
+  await act(async () => performSessionLogout())
+  await submit()
+  await at('/dashboard')
+  await act(async () => discard())
+  expect(proceed).not.toHaveBeenCalled()
+  expect(useDirtyGuardStore.getState().bypassNextBlock).toBe(false)
+  expect(window.location.hash).toBe('#/dashboard')
+})
+
+test.each([
+  ['续期', '放弃'], ['续期', '继续编辑'], ['续期', '原生错误'],
+  ['退出', '放弃'], ['退出', '继续编辑'], ['退出', '原生错误'],
+])('桌面离开确认在%s后收到%s，只处理同一会话的结果', async (session, action) => {
+  useAuthStore.getState().login('synthetic-access', null, loginUser)
+  const showMessageBox = vi.fn(async () => {
+    if (action === '原生错误') throw new Error('原生确认失败')
+    return { response: action === '放弃' ? 0 : 1 }
+  })
+  vi.stubGlobal('flowcubeDesktop', { isDesktop: true, showMessageBox })
+  const confirm = vi.fn(), cancel = vi.fn()
+  useDirtyGuardStore.getState().showConfirm('离开确认', confirm, cancel)
+  if (session === '续期') useAuthStore.getState().setTokens('renewed', null)
+  else useAuthStore.getState().logout()
+  await act(async () => {})
+  expect(showMessageBox).toHaveBeenCalledTimes(1)
+  expect(confirm).toHaveBeenCalledTimes(session === '续期' && action === '放弃' ? 1 : 0)
+  expect(cancel).toHaveBeenCalledTimes(session === '续期' && action !== '放弃' ? 1 : 0)
+})
+
 test.each(['/403', '/login', '/missing', '//outside.invalid', 'https://outside.invalid', '/pda'])('无效ERP登录来源%s回仪表盘', async from => {
   await renderAt('/login', from); await submit(); await at('/dashboard')
 })
@@ -262,4 +343,5 @@ test.each(['/pda/login', '/pda/login/'])('PDA真实路由%s登录继续换设备
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)) })
   await at('/pda')
   expect(boundary.deviceTicket).toHaveBeenCalledOnce()
+  expect(boundary.binding).not.toHaveBeenCalled()
 })

@@ -922,6 +922,10 @@ test('200个成套展开600行仍虚拟挂载，全量汇总和输入保留，En
   vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockImplementation(function (this: HTMLElement) { return this.getAttribute('aria-label') === '销售录入明细' ? 480 : 0 })
   vi.spyOn(HTMLElement.prototype, 'scrollHeight', 'get').mockImplementation(function (this: HTMLElement) { return this.getAttribute('aria-label') === '销售录入明细' ? 600 * 48 : 0 })
   vi.spyOn(HTMLElement.prototype, 'offsetWidth', 'get').mockReturnValue(1200)
+  vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(1200)
+  vi.spyOn(HTMLElement.prototype, 'scrollWidth', 'get').mockImplementation(function (this: HTMLElement) {
+    return this.hasAttribute('data-sale-entry-items') ? 1400 : 1200
+  })
   vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
     const scroll = document.querySelector<HTMLElement>('[aria-label="销售录入明细"]')
     const height = this === scroll ? 480 : this.tagName === 'TR' ? 48 : 0
@@ -937,6 +941,10 @@ test('200个成套展开600行仍虚拟挂载，全量汇总和输入保留，En
   try {
     await mount(async () => {
       const scroll = document.querySelector<HTMLElement>('[aria-label="销售录入明细"]')!
+      expect(scroll.hasAttribute('data-scroll-right')).toBe(true)
+      act(() => { scroll.scrollLeft = 200; scroll.dispatchEvent(new Event('scroll')) })
+      expect(scroll.hasAttribute('data-scroll-right')).toBe(false)
+      expect(scroll.hasAttribute('data-scroll-left')).toBe(true)
       scroll.scrollTo = vi.fn((options: ScrollToOptions) => { scroll.scrollTop = options.top ?? 0; scroll.dispatchEvent(new Event('scroll')) }) as typeof scroll.scrollTo
       const mountedRows = () => scroll.querySelectorAll('tbody tr:not([aria-hidden])')
       expect(scroll.querySelector('table')?.getAttribute('aria-rowcount')).toBe('601')

@@ -130,18 +130,25 @@ Electron 使用 `file://` 打开页面时没有浏览器域名，旧逻辑会默
    git diff --cached --check
    git commit -m "release: bump version"
    ```
-5. 通过 PR 将待发布代码合入 `main`，同步本地 `main` 并保持工作区干净。获得正式发布授权后运行：
+5. 通过 PR 将待发布代码合入 `main`，同步本地 `main` 并保持工作区干净。默认由 GitHub Actions 与服务器直接传输产物，使用 HTTPS 直拉或 WireGuard 分片 SCP。只有直传连续失败才考虑通过 `FLOWCUBE_USE_LOCAL_RELAY=1` 启用应急中转。详见[传输与中转说明](print-deploy-ops.md)和[发布入口](../scripts/release-prod.sh)。
+6. 获得正式发布授权后运行以下命令。
    ```bash
    npm run release:prod
    ```
 
-`release:prod` 校验本地 HEAD 等于 GitHub 实际 `main`，核可信主机键、代理（`HTTPS_PROXY`）和 `flowcube-prod` SSH 别名。预检通过后显式触发同 SHA 的网页和 PDA 工作流，记录两个运行编号，中转和等待只使用本次编号。触发结果未知时先核对已存在的运行，避免重复触发。主线检查、网页和 PDA 完成后，才推送对应的 Windows tag 并核对线上三端。桌面 tag 前置检查仍要求目标为最新 `main`。如中途主线前移导致该检查失败，保留已完成阶段和原运行记录。运行期间保持中转 Mac 在线，CI 仍可按原边界使用 HTTPS/SCP 故障回退。发布后可重复只读验收：
+`release:prod` 校验本地 HEAD 等于 GitHub 实际 `main`，核对 CI 可信主机键。仅启用本机中转时预检代理及中转 SSH 别名。预检通过后显式触发同 SHA 的网页和 PDA 工作流，记录两个运行编号，中转和等待只使用本次编号。触发结果未知时先核对已存在的运行，避免重复触发。主线检查、网页和 PDA 完成后，才推送对应的 Windows tag 并核对线上三端。桌面 tag 前置检查仍要求目标为最新 `main`。如中途主线前移导致该检查失败，保留已完成阶段和原运行记录。运行期间保持发布操作端在线，CI 可按原边界使用 HTTPS/SCP 故障回退。发布后可重复只读验收：
 
 ```bash
 npm run release:verify -- --origin https://<生产域名>
 ```
 
-逐项核对 `/latest.json`、`/api/app-update/latest`、`/api/pda/version`（版本 + versionCode + 可下载）与 `/api/health`，随后实际下载 EXE/APK 并核对 SHA256；**PDA 落后或包摘要不符即视为发版未完成**（v0.9.19 曾出现浏览器/桌面已发布、PDA 停在上一版而无人发现）。PDA 补跑见 `.agents/skills/release-flowcube/SKILL.md` 的「PDA 没跟上时」。
+操作端连接中断时，核实原提交和运行编号，再用 `--resume --browser-run-id=<网页编号> --pda-run-id=<PDA编号>` 继续原流程。发布任务明确失败时按失败处置流程保留现场。同一提交的测试、安全扫描、网页、PDA 和桌面验证构建都须通过，才能发布 Windows 版本标签。
+
+只读验收先核对 `/latest.json`、`/api/app-update/latest`、`/api/pda/version` 与 `/api/health`。四项响应和清单内容全部通过后，才依次下载 EXE、APK 并按各自清单核对 SHA256。清单和文件请求均拒绝跳转。下载地址可以相对或绝对，解析后必须与验收站点同源且使用 HTTPS。
+
+两份桌面清单须指向 `/versions/v<版本>/FlowCube-Setup-<版本>.exe`，声明的文件名和摘要须一致。配置 Ed25519 公钥时逐份验签。PDA 版本接口须报告成功且可下载，地址须为 `/api/pda/download`，只含一个与目标 versionCode 完全一致的 `code`。允许时间戳 `t`。可选的 `v` 和 `sha256` 各自最多出现一次，值须与清单一致。
+
+**PDA 落后或包摘要不符即视为发版未完成**。仅在确认 PDA 版本落后时按 `.agents/skills/release-flowcube/SKILL.md` 的「PDA 没跟上时」补跑。缺少摘要的旧版清单也须提供本站下载地址，路径和参数须与线上旧版自身的版本及序号相符，才会提示补跑。缺少摘要仍不能通过验收。线上版本超前、接口报错、地址或摘要异常时，先核对原发布记录。
 
 发布收尾检查（必做）：成功发布且健康、版本验收通过后，按 [DEPLOY.md「发布成功后的镜像与磁盘收尾」](DEPLOY.md#发布成功后的镜像与磁盘收尾)完成镜像引用与空间盘点，将保留集合、精确拟清理清单及已处理/待确认/无安全清理对象的结论写入本版发布结果。
 

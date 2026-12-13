@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
+import { approveProposal, createR2Proposal } from '../src/policy.js';
+import { createMemorySessionStore } from '../src/store.js';
 import { registry } from '../src/tools.js';
 
 // 零 DB 契约校验：仅加载路由层 Zod Schema，提供测试占位环境变量满足 env.js 启动检查
@@ -15,7 +17,7 @@ process.env.DB_NAME ||= 'flowcube_contract_test';
 const require = createRequire(import.meta.url);
 
 // 加载真实后端路由表，直接抽取 validateBody(schema) 挂载的线上 Zod Schema，
-// 零 DB 依赖，确保 12 个 R2 写工具出站载荷与后端接口契约 100% 同步。
+// 零 DB 依赖，核对全部 R2 写工具的出站载荷与后端接口契约。
 const ROUTER_MAP = {
   sale: () => require('../../backend/src/modules/sale/sale.routes.js'),
   purchase: () => require('../../backend/src/modules/purchase/purchase.routes.js'),
@@ -43,12 +45,13 @@ function extractZodSchema(routerKey, method, routePath) {
 
 function createContractClient() {
   const calls = [];
-  const capture = (method, path, body) => {
-    calls.push({ method, path, body });
+  const capture = (method, path, body, options) => {
+    calls.push({ method, path, body, requestKey: options?.requestKey });
     return { id: 888, orderNo: 'TEST20261130001', status: 1 };
   };
   return {
     calls,
+    reserveFingerprint: 'a'.repeat(64),
     async get(path) {
       if (path.startsWith('/api/customers/')) return { id: 18, name: '远山装饰', code: 'C18' };
       if (path.startsWith('/api/suppliers/')) return { id: 31, name: '海螺五金厂', code: 'S31' };
@@ -62,7 +65,7 @@ function createContractClient() {
           orderId: 501,
           warehouseId: 1,
           warehouseName: '华东主仓',
-          reserveFingerprint: 'a'.repeat(64),
+          reserveFingerprint: this.reserveFingerprint,
           reservationEventId: 9,
           items: [{
             itemId: 11,
@@ -102,12 +105,12 @@ function createContractClient() {
       if (path === '/api/finance/expense-categories') return [{ id: 3, name: '差旅交通' }];
       return { list: [] };
     },
-    async post(path, body) {
+    async post(path, body, options) {
       if (path === '/api/assistant/order-check') return { alerts: [] };
-      return capture('POST', path, body);
+      return capture('POST', path, body, options);
     },
-    async put(path, body) {
-      return capture('PUT', path, body);
+    async put(path, body, options) {
+      return capture('PUT', path, body, options);
     },
   };
 }
@@ -162,10 +165,9 @@ const R2_CONTRACT_CASES = [
   },
 ];
 
-test('全部已注册 R2 写工具必须 100% 纳入后端 Zod 契约守卫（防止新增工具漏测）', () => {
-  const registeredR2 = registry.listAll().filter(t => t.riskTier === 'R2').map(t => t.name).sort();
-  const covered = R2_CONTRACT_CASES.map(c => c.toolName).sort();
-  assert.deepEqual(covered, registeredR2);
+test('R2 写工具的注册顺序与后端 Zod 契约用例逐项一致', () => {
+  const registeredR2 = registry.listAll().filter(t => t.riskTier === 'R2').map(t => t.name);
+  assert.deepEqual(registeredR2, R2_CONTRACT_CASES.map(c => c.toolName));
   for (const retired of ['sale.adjust_items', 'payments.record_receipt', 'payments.settle_allocations', 'refunds.execute']) {
     assert.equal(registry.get(retired), null, `已下线的高危写工具 ${retired} 不得注册`);
   }
@@ -180,11 +182,13 @@ for (const c of R2_CONTRACT_CASES) {
 
     const preflight = await tool.preflight(client, c.args, SUPER_ACTOR);
     assert.ok(preflight && typeof preflight === 'object', 'preflight 必须返回预览与载荷');
-    await tool.execute(client, c.args, `prop-contract-${c.toolName}`, preflight);
+    const requestKey = `prop-contract-${c.toolName}`;
+    await tool.execute(client, c.args, requestKey, preflight);
 
     assert.equal(client.calls.length, 1, `${c.toolName} 应发出 1 次写请求`);
     const outbound = client.calls[0];
     assert.equal(outbound.method, c.method);
+    assert.equal(outbound.requestKey, requestKey);
 
     // 核心正向验证：出站 body 直接喂给后端真实 Zod Schema 必须零错误通过
     assert.doesNotThrow(
@@ -196,3 +200,67 @@ for (const c of R2_CONTRACT_CASES) {
     assert.throws(() => schema.parse(c.invalidBody), `${c.toolName} 对应的 Zod Schema 应拒绝非法载荷`);
   });
 }
+
+test('销售占库确认时复核原单指纹和当前权限，在途及完成后重复点击只写一次', async t => {
+  const store = createMemorySessionStore();
+  const client = createContractClient();
+  const actor = { id: 9, warehouseIds: [1], permissions: ['assistant.use', 'sale.order.reserve'] };
+  const session = await store.createSession({ userId: actor.id });
+  const proposal = await createR2Proposal({
+    store, client, actor, sessionId: session.id, tool: registry.get('sale.reserve'), args: { saleOrderId: 501 },
+  });
+  const confirm = (revision, currentActor = actor) => approveProposal({
+    store, client, actor: currentActor, proposalId: proposal.id, revision, registry,
+  });
+  assert.equal(proposal.idempotencyAction, 'sale.reserve.501');
+  assert.equal(proposal.status, 'pending_confirm');
+  assert.equal(client.calls.length, 0);
+
+  // 可用量、待占量和订单状态完全相同，仅原单指纹变化也必须重新确认。
+  client.reserveFingerprint = 'b'.repeat(64);
+  const refreshed = await confirm(proposal.revision);
+  assert.equal(refreshed.status, 'refreshed');
+  const revision = refreshed.proposal.revision;
+  assert.equal(revision, proposal.revision + 1);
+  await assert.rejects(() => confirm(proposal.revision), { status: 409, code: 'PREVIEW_REVISION_CONFLICT' });
+  await assert.rejects(() => confirm(revision, { ...actor, permissions: ['assistant.use'] }), {
+    status: 403, code: 'PERMISSION_DENIED',
+  });
+  await assert.rejects(() => confirm(revision, { ...actor, warehouseIds: [] }), {
+    status: 403, code: 'WAREHOUSE_SCOPE_DENIED',
+  });
+  assert.equal(client.calls.length, 0);
+
+  // 挂起第一次占库的响应，确保第二次点击发生在业务请求仍在途时。
+  const started = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const post = client.post.bind(client);
+  t.mock.method(client, 'post', async (...args) => {
+    const result = await post(...args);
+    started.resolve();
+    await release.promise;
+    return result;
+  }, { times: 1 });
+  const first = confirm(revision);
+  await Promise.race([
+    started.promise,
+    first.then(() => assert.fail('首次确认提前结束，未进入占库写入')),
+  ]);
+  const reads = t.mock.method(client, 'get');
+  try {
+    await assert.rejects(() => confirm(revision), { status: 409, code: 'PROPOSAL_IN_PROGRESS' });
+    assert.equal(client.calls.length, 1);
+    assert.equal(reads.mock.callCount(), 0);
+  } finally {
+    release.resolve();
+  }
+  const done = await first;
+  assert.equal(done.status, 'succeeded');
+  assert.equal(done.proposal.verification.route, '/sale/501');
+  assert.equal((await confirm(revision)).alreadyDone, true);
+  assert.deepEqual(reads.mock.calls.map(call => call.arguments[0]), ['/api/sale/501']);
+  assert.equal(client.calls.length, 1);
+  assert.equal(client.calls[0].path, '/api/sale/501/reserve');
+  assert.equal(client.calls[0].requestKey, proposal.requestKey);
+  assert.equal(client.calls[0].body.expectedReserveFingerprint, client.reserveFingerprint);
+});

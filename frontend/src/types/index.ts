@@ -50,7 +50,7 @@ export interface TableColumn<T extends object> {
   key: keyof T | string
   title: string
   width?: number | string
-  /** 比例布局的可读最小列宽（px，含内边距）；默认业务列 96、操作列 128。手动像素列宽不受此值影响。 */
+  /** 比例布局的可读最小列宽（px，含内边距）；普通列默认 96（显式窄像素参考值可更小）、操作列默认 128。手动像素列宽不受此值影响。 */
   minWidth?: number
   render?: (value: unknown, record: T) => React.ReactNode
   sortable?: boolean

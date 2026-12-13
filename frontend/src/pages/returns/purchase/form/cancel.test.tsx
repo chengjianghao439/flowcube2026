@@ -48,6 +48,45 @@ afterEach(() => {
 })
 async function flush() { await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)) }) }
 
+test('详情读取失败仍有页面标题和重试入口，刷新失败时保留原单和局部提示', async () => {
+  let fail = true
+  apiClient.defaults.adapter = async config => {
+    if (config.method !== 'get' || config.url !== '/returns/purchase/11') {
+      unknownRequests.push(`${config.method} ${config.url}`)
+      throw new Error('意外请求')
+    }
+    if (fail) throw new AxiosError('读取失败', 'ERR_NETWORK', config)
+    return { config, data: { success: true, data: detail }, status: 200, statusText: 'OK', headers: {} }
+  }
+  const host = document.createElement('div')
+  const root = createRoot(host)
+  const cache = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  try {
+    await act(async () => root.render(
+      <QueryClientProvider client={cache}>
+        <MemoryRouter initialEntries={[path]}>
+          <TabPathContext.Provider value={path}><PurchaseReturnFormPage /></TabPathContext.Provider>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    ))
+    await flush()
+    expect(host.querySelector('h1')?.textContent).toContain('采购退货单')
+    fail = false
+    await act(async () => { [...host.querySelectorAll('button')].find(b => b.textContent === '重试')!.click() })
+    await flush()
+    expect(host.textContent).toContain('原退货商品')
+    fail = true
+    await act(async () => { await cache.refetchQueries() })
+    await flush()
+    expect(host.textContent).toContain('原退货商品')
+    expect(host.textContent).toContain('刷新失败')
+    fail = false
+    await act(async () => { await cache.refetchQueries() })
+    await flush()
+    expect(host.textContent).not.toContain('刷新失败')
+  } finally { act(() => root.unmount()); cache.clear() }
+})
+
 test.each([
   { label: 'physical return pending', result: { pendingCancel: true, tasks: [{ id: 21, taskNo: 'WT21' }] }, expectedStatus: 2, message: '取消处理中，请先按原任务完成实物归还，完成后再次确认取消' },
   { label: 'legacy completed null result', result: null, expectedStatus: 4, message: '已取消' },

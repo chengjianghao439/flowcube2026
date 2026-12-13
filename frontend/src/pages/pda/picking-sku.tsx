@@ -836,7 +836,7 @@ export default function PdaPickingSkuPage() {
   const busy = scanning || pickAction.submitBlocked || readyAction.submitBlocked
 
   return (
-    <div className="flex min-h-screen flex-col bg-background">
+    <div className="pda-h-viewport flex flex-col bg-background">
       <PdaHeader
         title={detail?.productCode ?? '按商品拣货'}
         subtitle={detail?.productName}
@@ -851,7 +851,7 @@ export default function PdaPickingSkuPage() {
       />
       <PdaFlash flash={flash} />
 
-      <div className="flex-1 overflow-y-auto">
+      <div role="region" aria-label="取货信息和待拣订单" className="min-h-0 flex-1 overflow-y-auto scroll-py-2">
         <div className="mx-auto max-w-md px-4 py-3.5 space-y-3.5">
           {recoveryNotice}
           {pendingPrintJobIds.length > 0 ? (

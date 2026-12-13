@@ -10,7 +10,7 @@
  *   §3 其他出库两段式（ERP 发起申请零扣库 → ERP 执行 403 → 本仓 PDA 扫指定容器扣库 + 幂等）
  *   §4 报废两段式（ERP 审批零扣库 → ERP 执行 403 → 本仓 PDA 扫码扣指定容器）
  *   §5 收货两段式撤回（含未上架 + 已上架双容器逐箱核实，少核 1 箱必 409）
- *   §6 盘点强制经 ERP 确认（零差异同样不得绕过 ERP；1 → 4 → 5 → 2）
+ *   §6 盘点强制经 PDA 审批（零差异同样不得绕过审批；1 → 4 → 5 → 2）
  *   §7 期初库存导入两段式（Excel 导入仅落暂存批，零容器/库存写入 → PDA 核实复扫落账）
  *   §8 调拨在途到货差异闭环（ERP force-close 拒 409 → B 仓 PDA 登记 → ERP 批准 → B 仓 PDA 核销置 VOID + has_transfer_history=1）
  *
@@ -155,6 +155,7 @@ async function createBoundPdaHeaders(pool, warehouseId, label, userId) {
 async function run() {
   const ctx = await prepareSmokeContext()
   let firstBatchId
+  let unbindPrint
   const { http, pool, warehouse, location, pdaHeaders } = ctx
   const adminAuth = await login(http, 'smoke_admin', 'SmokeAdmin123!')
   const token = adminAuth.token
@@ -406,8 +407,8 @@ async function run() {
     }
     log.pass('§5 收货两段式全容器逐箱核实撤回通过')
 
-    // ── §6 盘点强制经 ERP 确认（零差异同样不豁免） ──
-    log.step('§6 验证盘点零差异仍强制经 ERP 确认（1 → 4 → 5 → 2）')
+    // ── §6 盘点强制经 PDA 审批（零差异同样不豁免） ──
+    log.step('§6 验证盘点零差异仍强制经 PDA 审批（1 → 4 → 5 → 2）')
     {
       const prod = await createTestProduct(pool, 'CHK')
       const { containers } = await seedStockViaInbound(ctx, token, {
@@ -434,11 +435,30 @@ async function run() {
       // 派发草稿（如有需要）
       const [[chkRow]] = await pool.query('SELECT status FROM inventory_checks WHERE id=?', [checkId])
       if (Number(chkRow.status) === 0) {
-        const disp = await http.post(`/api/stockcheck/${checkId}/confirm-draft`, { token, json: {} })
+        const disp = await http.post(`/api/stockcheck/${checkId}/confirm`, { token, json: {} })
         assert.ok(disp.ok, `派发盘点单失败: ${JSON.stringify(disp.data)}`)
       }
       const [chkItems] = await pool.query('SELECT id FROM inventory_check_items WHERE check_id=? AND product_id=?', [checkId, prod.id])
       const chkItemId = Number(chkItems[0].id)
+
+      const path = `/api/stockcheck/${checkId}`
+      const manual = await http.put(path + '/items', { token, json: { items: [{ id: chkItemId, actualQty: 99 }] } })
+      assert.equal(manual.status, 410)
+      assert.equal(manual.data.code, 'STOCKCHECK_MANUAL_QTY_DISABLED')
+      for (const [route, json] of [
+        [`/items/${chkItemId}/scan`, { scans: [], expectedFormalVersion: 'empty' }],
+        [`/items/${chkItemId}/refresh`, { expectedFormalVersion: 'empty' }],
+        [`/items/${chkItemId}/surplus`, {}], ['/request-approval', {}], ['/cancel', {}],
+      ]) {
+        const denied = await http.post(path + route, { token, json })
+        assert.equal(denied.status, 403, route)
+        assert.equal(denied.data.code, 'PDA_ONLY', route)
+      }
+      const racedDraft = await http.post(path + '/cancel-draft', { token, json: { draftOnly: true } })
+      assert.equal(racedDraft.status, 409)
+      assert.equal(racedDraft.data.code, 'STOCKCHECK_NOT_DRAFT')
+      const read = await http.get(path, { token })
+      assert.equal(read.data.data.items[0].actualQty, null)
 
       // PDA 扫全量（零差异）
       const scanRes = await http.post(`/api/stockcheck/${checkId}/items/${chkItemId}/scan`, {
@@ -454,22 +474,33 @@ async function run() {
         headers: pdaHeaders(),
         json: {},
       })
-      assert.ok([400, 409].includes(bypassSubmit.status), `状态 1 零差异绕过 ERP 直接落账应被拒，实得 ${bypassSubmit.status}`)
+      assert.ok([400, 409].includes(bypassSubmit.status), `状态 1 零差异绕过审批直接落账应被拒，实得 ${bypassSubmit.status}`)
 
-      // PDA 提交待 ERP 确认（1 → 4）
+      // PDA 提交待审批（1 → 4）
       const reqApp = await http.post(`/api/stockcheck/${checkId}/request-approval`, {
         token,
         headers: pdaHeaders(),
         json: {},
       })
-      assert.ok(reqApp.ok, `PDA 提交盘点待 ERP 确认失败: ${JSON.stringify(reqApp.data)}`)
+      assert.ok(reqApp.ok, `PDA 提交盘点审批失败: ${JSON.stringify(reqApp.data)}`)
 
-      // ERP 确认（4 → 5，不直接落账）
-      const erpApp = await http.post(`/api/stockcheck/${checkId}/approve-diff`, {
-        token,
-        json: {},
+      // 已下发单据，电脑即使有全部权限也只能查看。
+      const pending = await http.get('/api/stockcheck/scan/pending', { token, headers: ctx.adminPdaHeaders() })
+      assert.ok(pending.data.data.some(row => row.id === checkId && row.status === 4 && row.statusName === '待审批'))
+      for (const route of ['/approve-diff', '/reject-diff', '/cancel']) {
+        const erp = await http.post(path + route, { token, json: {} })
+        assert.equal(erp.status, 403)
+        assert.equal(erp.data.code, 'PDA_ONLY')
+        const noSession = await http.post(path + route, { token, headers: { 'X-Client': 'pda' }, json: {} })
+        assert.equal(noSession.status, 403)
+        assert.equal(noSession.data.code, 'PDA_SESSION_REQUIRED')
+      }
+      const review = await http.get(path + '/scan-items', { token, headers: ctx.adminPdaHeaders() })
+      const pdaApp = await http.post(path + '/approve-diff', {
+        token, headers: ctx.adminPdaHeaders({ 'X-Request-Key': randomRef('sc-confirm') }),
+        json: { expectedReviewVersion: review.data.data.reviewVersion },
       })
-      assert.ok(erpApp.ok, `ERP 确认盘点失败: ${JSON.stringify(erpApp.data)}`)
+      assert.ok(pdaApp.ok, `PDA 确认盘点失败: ${JSON.stringify(pdaApp.data)}`)
       const [[afterApp]] = await pool.query('SELECT status FROM inventory_checks WHERE id=?', [checkId])
       assert.equal(Number(afterApp.status), 5)
 
@@ -487,7 +518,7 @@ async function run() {
       const [[afterDone]] = await pool.query('SELECT status FROM inventory_checks WHERE id=?', [checkId])
       assert.equal(Number(afterDone.status), 2)
     }
-    log.pass('§6 盘点强制经 ERP 确认闭环通过')
+    log.pass('§6 盘点强制经 PDA 审批闭环通过')
 
     // ── §7 期初库存导入暂存 → PDA 核实生效 ──
     log.step('§7 验证期初库存导入仅落暂存批，经 PDA 核实复扫后生效')
@@ -687,19 +718,8 @@ async function run() {
     // ── §9 独立复验修复项专项回归（期初核实依据保护/零实盘/标签保留/printJobIds/三位小数/其他出库创建幂等） ──
     log.step('§9 验证独立复验修复项：期初不误清后上架箱、空提交拦截、重复保存不废标签、printJobIds、三位小数拦截与创建幂等')
     {
-      // 为本仓绑定一台虚拟标签打印机，真实校验 4 个模块返回非空 printJobIds / printJobId
-      const pCode = randomRef('PRN-BND').slice(0, 30)
-      const [pIns] = await pool.query(
-        'INSERT INTO printers (name, code, type, warehouse_id, status) VALUES (?, ?, 1, ?, 1)',
-        ['边界验收标签机', pCode, warehouse.id],
-      )
-      const printerId = Number(pIns.insertId)
-      await pool.query(
-        `INSERT INTO printer_bindings (warehouse_id, print_type, printer_id, printer_code)
-         VALUES (?, 'container_label', ?, ?)
-         ON DUPLICATE KEY UPDATE printer_id = VALUES(printer_id), printer_code = VALUES(printer_code)`,
-        [warehouse.id, printerId, pCode],
-      )
+      // 用测试电脑和仓内标签用途，验证四条真实业务链都返回打印任务。
+      unbindPrint = await require('./helpers/printClientIdentity').bindSmokePrintUse(ctx, 'container_label')
 
       // 9.1 期初盘差：核实 A 箱后新上架 B 箱，落账绝不能误清 B 箱；空提交必 400；重放不作废标签；三位小数必 400
       const prodRec = await createTestProduct(pool, 'REC')
@@ -886,7 +906,7 @@ async function run() {
       const chkSurplusId = Number(chkSurplus.data.data.id)
       const [[chkSurplusRow]] = await pool.query('SELECT status FROM inventory_checks WHERE id=?', [chkSurplusId])
       if (Number(chkSurplusRow.status) === 0) {
-        await http.post(`/api/stockcheck/${chkSurplusId}/confirm-draft`, { token, json: {} })
+        await http.post(`/api/stockcheck/${chkSurplusId}/confirm`, { token, json: {} })
       }
       const [chkSurplusItems] = await pool.query('SELECT id FROM inventory_check_items WHERE check_id=? AND product_id=?', [chkSurplusId, prodRec.id])
       const chkSurplusItemId = Number(chkSurplusItems[0].id)
@@ -942,7 +962,7 @@ async function run() {
 
     log.done('全部 9 组库存作业边界与复验修复闭环验收 100% 通过！')
   } finally {
-    await ctx.close()
+    try { await unbindPrint?.() } finally { await ctx.close() }
   }
 }
 

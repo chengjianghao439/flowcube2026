@@ -1,8 +1,16 @@
 # 核心业务语义
 
+## 现场盘点和箱贴
+
+电脑端可以编制、下发、撤销草稿和只读查看盘点。下发后的实盘、重盘、提审、审批、取消和落账由本仓 PDA 按岗位办理。未盘与正式盘零要分开。盘盈建标由有盘点作业权限的人完成。放行已有标签只受打印放行权限和任务状态控制，不授予录入权。
+
+出库箱贴对应本次封好的箱内物品。加货或移出使原出库核验与箱贴失效。重封建立新标签，原箱贴的打印结果仍可追溯。现场要移除旧标签并核对新标签。物流面单独立于箱贴，见[打印处理表](print-deploy-ops.md#箱贴的当前状态和历史结果)。
+
 ## 同仓出库分工
 
 拣货员完成拣货，有分拣权限的仓员负责分拣入格。复核员接着扫码复核并装箱。后续出库仍由有出库执行权限的人员操作。系统管理员可执行各步。同仓人员按查看权限共享进度，不增加换班或交接操作。返货出库原有的跳过复核和打包规则保持不变。
+
+拣货、分拣回写销售状态时，`warehouse-tasks.pick.js` 和 `warehouse-tasks.sort.js` 只调用 `sale/sale.picking-sync.js` 的 `syncPickingByWarehouseTaskWithinTransaction`。外层仍按原顺序锁定销售单与任务并决定提交或回滚。回写在该连接上核对销售状态，已处于状态 3 时返回原任务，其余通过原状态规则后更新关联并记录拣货完成事件。事件写入失败向外抛出。销售服务保留同名导出，共用 `sale.format.js` 的返回格式。
 
 ## 2026-12-12 商品绑定货架/库位与定向上架推荐升级（迁移 `341`）
 
@@ -14,18 +22,19 @@
 
 ## 2026-12-10 ERP 与 PDA 岗位职责闭环（改单 1A、期初审批、盘点权责拆分、下架 ERP 仓库发货）
 
-- **彻底下架 ERP「仓库发货」页面**：移除 `frontend/src/pages/warehouse-shipping/` 及路由注册，所有出库拍照、逐箱核对与确认出库统一由绑定仓库的 PDA 在 `/pda/ship` 执行。
+- **彻底下架 ERP「仓库发货」页面**：移除 `frontend/src/pages/warehouse-shipping/` 及路由注册，所有出库拍照、逐箱核对与确认出库统一由已确定作业仓的 PDA 在 `/pda/ship` 执行。
 - **执行期销售改单 1A（迁移 `336`）**：销售在 ERP 提交改单申请后挂起对应仓库任务；仓库作业员在 PDA「改单确认」仅核查现场实物并回报「可截停（状态 `5`）」或「无法截停（状态 `6` + 原因）」，不再直接批准/拒绝改单（旧接口返回 `410`）；由 ERP 销售侧据此点击「确认改单生效（`5 → 2`）」或「终止改单并恢复原任务（`1/5/6 → 4`）」。
 - **期初导入部分成功时的处理**。仓库尚未开始核实时，可修正缺失的商品资料后续传原文件。已经开始核实或关闭的批次保留原明细及审批结果，ERP 将未能追加的行列为失败。只将失败行另存为新文件导入，新批次仍须经 PDA 核实、ERP 审批和 PDA 落账。
 - **期初核实逐箱防漏扫与 ERP 差异确认（迁移 `337`）**：PDA「期初核实」逐箱核对系统账面在库箱，缺失箱必须显式登记缺失原因（禁止静默漏扫导致误清零）；全部明细核对完成后由 PDA 提交「提交 ERP 差异确认（`1/2 → 5`）」，ERP 在库存管理页「期初待确认」审核差异并点击「确认通过（`5 → 6`）」或「驳回重核（`5 → 2`）」，最终仅由 PDA 从状态 `6` 执行落账（`6 → 3`）。
-- **ERP/PDA 权限彻底拆分（迁移 `338`）**：拆分 `stock.outbound.execute`（PDA 其他出库执行）、`stockcheck.approve`（ERP 盘点结果确认）、`inbound.order.void_execute`（PDA 撤回收货执行）、`stock.init.execute`（PDA 期初核实执行）与 `pda.warehouse.execute`（库房现场作业资格），回收销售员（`sales`）误授的 `return.order.execute`。
+- **ERP/PDA 权限彻底拆分（迁移 `338`）**：拆分 `stock.outbound.execute`（PDA 其他出库执行）、`stockcheck.approve`（盘点结果确认，现由授权人员在 PDA 审批）、`inbound.order.void_execute`（PDA 撤回收货执行）、`stock.init.execute`（PDA 期初核实执行）与 `pda.warehouse.execute`（库房现场作业资格），回收销售员（`sales`）误授的 `return.order.execute`。
 
 ## 2026-12-09 库存作业边界收口：ERP 仅决策审批、PDA 专属执行物理库存变更
 
 - **采购退货出库独立队列与多箱逐箱核对（迁移 `329`）**：新增 `warehouse_task_return_verifications` 表与 `POST /api/warehouse-tasks/:id/verify-return-barcode`、`GET /api/warehouse-tasks/purchase-return-queue`；退货出库任务发运事务内经 `assertTaskReturnBoxVerificationClosure` 强校验全部锁定库存条码逐箱核实（否则 `409 RETURN_BOXES_UNVERIFIED`），PDA 新增 `/pda/purchase-return` 专用队列。
 - **其他出库与报废出库两段式（迁移 `330`/`331`）**：ERP 库存页由原直扣出库改为发起「其他出库申请」（`stock_outbound_orders`，零扣库），报废单 ERP 仅保留审批/驳回（移除「执行报废」）；仓库统一在 PDA `/pda/misc-outbound`（「其他报废出库」）逐箱扫描实际来源库存条码并经 `deductFromSpecificContainers` 落账，支持稳定 `X-Request-Key` 幂等重放。
 - **采购收货两段式全容器逐箱撤回（迁移 `332`）**：ERP「撤回收货」改为调用 `POST /api/inbound-tasks/:id/request-void` 标记待撤回（校验应付/锁定/调拨前置条件，不改容器与库存），支持 `cancel-void` 撤销申请；仓库在 PDA `/pda/inbound-void`（「收货撤回」）逐箱扫描该收货单下**全部未上架（status=4）与已上架（status=1）库存条码**（`POST /:id/void-verify-container`）核实无误后，再执行 `POST /:id/void-receipt` 作废容器并反冲应付（漏核任一箱返回 `409 INBOUND_VOID_BOXES_UNVERIFIED`）。
-- **盘点强制经 ERP 确认（无零差异豁免）与盘盈建标（迁移 `333`）**：盘点状态机收口为 `0 草稿 → 1 盘点中 → 4 待ERP确认 → 5 ERP已确认待PDA落账 → 2 已完成`。无论是否有差异，PDA 盘完均须先调 `POST /api/stockcheck/:id/request-approval` (`1→4`) 提交 ERP；盘盈多出实物经 PDA `POST /:id/items/:itemId/surplus` 新建 `PENDING_PUTAWAY` 标签并复扫确认（`confirm-barcode`）；ERP 审核确认（`POST /:id/approve-diff`，`4→5`，不动库存）或驳回重盘（`POST /:id/reject-diff`，`4→1`）；最终由 PDA 执行 `POST /:id/submit` (`5→2`) 生效盘盈容器并落账。
+- **盘点由电脑下发，仓库在 PDA 实盘、审批和落账**。电脑选择仓库和范围下发任务，也可核对、调整或取消尚未发出的草稿。任务下发后，电脑只查看进度和实际结果。未盘保持空值，只有现场明确确认盘零才记 0。历史手填接口返回 410。
+- **盘点审批仍然必需**。任务从草稿下发或直接创建后进入盘点中（1）。现场扫码完毕提交审批（`1→4`）。无论有无差异，有 `stockcheck.approve` 的人员在本仓 PDA 核对后批准（`4→5`）或驳回重盘（`4→1`）。批准不改库存，只有具备落账权限的作业人员执行 `submit`（`5→2`）时才调整容器与库存。盘盈新建的 `PENDING_PUTAWAY` 标签必须复扫确认。
 - **期初库存导入两段式核实（迁移 `333`）**：`POST /api/import/stock` 仅将 Excel 数据暂存至 `stock_init_batches` / `stock_init_items`（零容器、零库存写入）；仓库在 PDA `/pda/stock-init`（「期初核实」）按商品扫描已有条码或选库位建新标并复扫确认，全部核实后由 PDA 调用 `/complete` 正式落账。
 - **调拨在途到货差异审批闭环（迁移 `334`）**：ERP `force-close` 仅保留无在途库存条码的纯未发短发结案；若存在未入库在途条码返回 `409 TRANSFER_IN_TRANSIT_DISCREPANCY_REQUIRED`，必须由调入仓 PDA 发起 `POST /api/transfer/:id/discrepancy/report` 登记差异（锁定 `scan-in`），经 ERP 审批（`approve`）或驳回（`reject`）后，由调入仓 PDA 调用 `execute` 核对在途依据一致后置 `VOID` 且同事务置 `has_transfer_history = 1` 并结案（`closed_reason = 'discrepancy_closed'`）。
 
@@ -169,7 +178,9 @@
 
 - **销售退货返货出库（2026-09-26，任务 1 第二期）**：退货单取消时，已入库的货**退回给客户**，走**独立的返货出库任务**（`warehouse_tasks.task_type='sale_return_out'`、`return_id = sale_returns.id`），**出库完成才真正取消**（退货单停在状态 2，页面显示"待返货出库"）。三个与销售出库不同的点：① **跳过复核与打包**——`warehouse-tasks.pick.js` `readyToShipWithinTransaction` 把 `purchase_return | sale_return_out` 统一当 `isReturnOut`，拣货完成目标状态直接是 `WT_STATUS.SHIPPING`，只有 `sale_out` 才进 `SORTING`；② **没有包裹与物流箱码**，PDA 扫箱码出库那条路扫不到它，改由独立待出库列表 `GET /warehouse-tasks/return-out-pending`（`task_type IN ('purchase_return','sale_return_out') AND status=待出库`，叠加用户仓库范围与**绑定设备仓**过滤，权限 `WAREHOUSE_TASK_SHIP`）由仓库点着出库；③ **重复取消是幂等**——`returns-sale.service.js` `enterSaleReturnReverse` 先按 `task_type='sale_return_out' AND return_id=? AND status NOT IN (已出库,已取消)` 查既有单，命中即原样返回 `{pendingReverse:true, taskId, taskNo, alreadyRequested:true}`，**不返回 409**（一张退货单只允许一张进行中的返货单，重复点击属幂等重放）。**会计全程一分不动**：可取消的退货单只有状态 1/2，此时应收**从未冲减**、退货凭证**从未生成**（引擎取数条件 `sr.status = 3`），所以**既不加回、也不冲减**——加回（+）会**多收**客户、收入虚增，再冲减（−）会**少收**客户、收入虚减；应收保持未冲减的全额才与"货退回客户"的事实自洽。`ship.js` 的应收重算由 `sale_order_id` 驱动，返货该字段必须为 NULL（非空直接 500，不静默），天然不进入重算。返货出库明细按行关联 `sale_return_items` 取退货单价（迁移 `262_warehouse_task_item_sale_return_link.sql`）；PDA 拣货推荐按 `taskType` 只展示本任务预锁的原批次容器（`onlyLockedByTask`）。自动化证据：`tests/sale-return-cancel-guard.smoke.test.js`、`frontend/src/api/warehouse-tasks.return-out-paging.test.ts`；**PDA 真机尚未验证；浏览器返货卡片已于 2026-09-27 实测通过**（`ReverseTaskCard` 挂进退货详情页渲染树，`tsc -b`/eslint 过，并在独立可弃验收库里对真实单据走了一遍「部分上架 → 取消 → 看卡片 → 重复取消幂等提示」，验收后该库已重建为干净迁移态）。设计见 `docs/sale-return-reverse-flow-2026-09-26.md`。
 - **调拨**：列表批量返回本页已授权单据的逐行计划、已出、已收数量，不做逐单N+1；在途且任一行尚未出完时，PDA列表保留源仓出库入口，全部出完才隐藏。源仓扫码出 → 在途 → 目标仓扫码入；在途不可普通取消，异常走有独立权限的 force-close。正常完成须每行计划量=已出量=已收量且无在途容器，部分发收不能提前结束。重复商品行合法，整箱按商品合计余量校验，再按行 ID 用百分之一整数单位分配；不拆实物容器。创建、读写沿用至少一端在用户仓库范围的跨仓规则。扫码 action 为 `transfer.scanOut.<id>` / `transfer.scanIn.<id>`，执行及重放先验单据、仓库范围和设备仓；旧固定 action 只兼容资源归属一致的回执。自有回执查询保留权限调整后的读取契约，不等同于再次执行权限。扫码出/入库的事件描述与回执里的**商品名取商品主档 `product_items.name`**（普通读，不并入锁定读，以免把主档行拉进既有「只锁维度行 + 容器行」的锁序），不用 `transfer_order_items.product_name`——后者是建单请求体直接写入、服务端未归一化的显示名。`inventory_containers` 没有商品名列，此前从 `SELECT *` 容器行上取，回执恒为 `undefined`、描述渲染成「容器#X  ×N」；回归 `tests/inbound-void-transferred-container.smoke.test.js`（§G 改名后显示新名）。
-- **盘点**：账面读取 ACTIVE 容器；提交前整单检查账面漂移，任一漂移拒绝整单，刷新账面会清空对应实盘值。差异调整走引擎。
+- **盘点范围**。全盘和按商品抽盘核对该商品在本仓的 ACTIVE 容器。指定库位抽盘只累计所选库位内的在库数量，建单、下发、刷新、扫码、盘盈建标及最终调整沿用同一范围。串位实扫只记录现场与账面位置，库位抽盘要求两个位置都在所选范围内。差异按本次范围计算，库存流水的变动前后数量、库存缓存和现货预占仍按商品与整仓计算。
+- **盘点完成条件**。按商品提交是整组核对，空清单代表整组盘零。按库位提交只确认本位，现场已扫齐的串位箱可以计入实盘。某商品还有箱子既未扫到、所在库位也未经确认时，保留已扫记录，实盘和差异留空。无登记库位的箱子可在现场实扫，或切到按商品核对。盘盈建标不能代替清点原箱。盘点范围内有拣货占用时不得把锁箱记亏，解除占用后须刷新核对。
+- **盘点期间的变化**。首次保存、重新保存、送审、批准和执行均核对逐箱事实。即使总量相同，换箱或移位后也不能用旧清单把新箱或移入箱计亏。已记录串位的箱子移到对应现场库位后，整仓或按商品建单可逐箱核齐并更正数量，保留原串位记录。进行中的过期记录由 PDA 按商品刷新账面后重盘。待审批先在 PDA 驳回。已批准待执行则在 PDA 取消后由电脑重新下发。
 - **商品快照**：已有业务快照读快照，无快照的过程表按既定 JOIN 读取主档。`article_number` / `articleNumber` 语义为供应商型号，不恢复随机生成；`spec` 为系统型号，不能因改展示名擅改历史列名。
 
 - 履约及时性（2026-09-12）：关键业务提交成功后以 `commitFulfillment` 合并通知，在事务外按有界批次刷新本单及相关销售供应依赖；回滚不通知。删行或改仓前在事务内捕获旧商品/仓库维度，提交后同时通知旧供应依赖；每单最多保留 500 个维度（读取第 501 项检测截断），截断计入 `snapshotOverflow`，不能为获取快照提前到授信所需客户锁之前。单据和库存维度提示共享 1,000 项有界队列，相关单据分批推进游标；普通依赖刷新不得重置已有展开游标。原 30 秒周期游标扫描保留为重启/丢通知兜底。队列的积压和处理时间决定实际延迟，不承诺全量单据每秒完成。业务交期与事项人工处理期限分开，不因刷新擅自覆盖人工期限。查询和事件职责从 service 拆出并保留兼容导出。待办显示业务单号、往来方及仓库，支持单据类型和关键词筛选；状态/类型按用户保存在本机，关键词和业务数据不持久化，返回原工作区保留筛选和滚动位置。详见 `docs/fulfillment-refresh-2026-09-12.md`。
@@ -553,6 +564,6 @@ PDA 拆分、塑料盒放货与还原必须明确设备身份并有有效非空�
 
 - **其他出库与报废两段式执行**：ERP 创建并提交其他出库申请单（`stock_outbound_orders`）或审批报废单（`inventory_disposal_orders`）均不扣减库存；由绑定本仓的 PDA 在 `/pda/misc-outbound` 逐箱扫描实际来源条码扣减并按余量生成新标签打印任务。
 - **收货撤回两段式逐箱核实**：ERP 发起待撤回申请（`POST /api/inbound-tasks/:id/request-void`，前置校验已付应付 `INBOUND_TASK_PAYABLE_PAID`、调拨/锁定/改动守卫，不动容器与账款）→ PDA 逐箱扫描本单全部未作废容器（含未上架与已上架）核验通过后，由 PDA 执行最终撤回落账（`POST /api/inbound-tasks/:id/void-receipt`）。
-- **盘点全量经 ERP 确认与无码盘盈建标**：无论是否存在差异，PDA 完成盘点扫码后必须先提交 ERP 确认（`1 → 4 → 5`），再由 PDA 执行落账（`5 → 2`）；发现无码实物或超账面盘盈时，PDA 在按商品/按库位盘点页均可通过「登记盘盈建标」新建待激活条码、打印贴标并复扫确认（按库位提交实盘同时汇总 `inventory_check_surplus_entries`），待盘点落账时统一激活。
+- **盘点全量经 PDA 审批与无码盘盈建标**：无论是否存在差异，PDA 完成盘点扫码后必须先提交并通过 PDA 审批（`1 → 4 → 5`），再由 PDA 执行落账（`5 → 2`）；发现无码实物或超账面盘盈时，PDA 在按商品/按库位盘点页均可通过「登记盘盈建标」新建待激活条码、打印贴标并复扫确认（按库位提交实盘同时汇总 `inventory_check_surplus_entries`），待盘点落账时统一激活。
 - **期初库存导入两段式核实**：ERP 上传库存初始化模板仅生成待核批次（`stock_init_batches`），不直接建容器或写库存缓存；PDA 在 `/pda/stock-init` 逐商品扫描已有箱码（可修改每箱实盘数）或扫库位新建标并复扫确认，零实盘必须显式勾选确认；落账阶段严格按核实时的本仓未锁定在库依据对账，绝不误清核实后新上架的在库箱。
 - **调拨在途到货差异闭环**：存在在途容器时禁止 ERP 直接 `force-close`（`409 TRANSFER_IN_TRANSIT_DISCREPANCY_REQUIRED`），须经调入仓 PDA 登记到货差异 → ERP 审批 → 调入仓 PDA 执行损耗核销（置 `VOID` 且同事务置 `has_transfer_history = 1`）。

@@ -95,7 +95,10 @@ async function buildNotifications(scopeWarehouseIds = null, userId = null, authC
 
   const STALE_DAYS = Number(process.env.STALE_WARNING_DAYS || 90)
   const printFailureCond = '(j.status = 3 OR (j.status IN (0,1) AND j.updated_at <= DATE_SUB(NOW(), INTERVAL ? MINUTE)))'
-  const noNewerSuccessPrintCond = '(j.ref_type IS NULL OR j.ref_id IS NULL OR NOT EXISTS (SELECT 1 FROM print_jobs newer WHERE newer.ref_type = j.ref_type AND newer.ref_id = j.ref_id AND newer.id > j.id AND newer.status = 2))'
+  const noNewerSuccessPrintCond = `(j.ref_type IS NULL OR j.ref_id IS NULL OR NOT EXISTS (
+    SELECT 1 FROM print_jobs newer WHERE newer.ref_type = j.ref_type AND newer.ref_id = j.ref_id
+      AND newer.id > j.id AND newer.status = 2 AND newer.package_label_invalidated_at IS NULL
+      AND (j.ref_type <> 'package' OR COALESCE(newer.job_type, 'package_label') = COALESCE(j.job_type, 'package_label'))))`
   const putawayTimeoutCond = '(putaway_deadline_at IS NOT NULL AND putaway_deadline_at < NOW()) OR (putaway_deadline_at IS NULL AND created_at <= DATE_SUB(NOW(), INTERVAL ? HOUR))'
   const zeroRow = alias => Promise.resolve([[{ [alias]: 0 }]])
   const emptyRow = () => Promise.resolve([[null]])
@@ -149,7 +152,7 @@ async function buildNotifications(scopeWarehouseIds = null, userId = null, authC
       ? pool.query(`SELECT COUNT(*) AS pendingInbound FROM inbound_tasks WHERE status IN (1,2,3) AND deleted_at IS NULL${inSc.sql}`, inSc.params)
       : zeroRow('pendingInbound'),
     canPrint
-      ? pool.query(`SELECT COUNT(*) AS failedPrintJobs FROM print_jobs j WHERE j.status = 3 AND ${noNewerSuccessPrintCond}${printSc.sql}`, printSc.params)
+      ? pool.query(`SELECT COUNT(*) AS failedPrintJobs FROM print_jobs j WHERE j.status = 3 AND j.package_label_invalidated_at IS NULL AND ${noNewerSuccessPrintCond}${printSc.sql}`, printSc.params)
       : zeroRow('failedPrintJobs'),
     canPrint
       ? pool.query(
@@ -205,7 +208,8 @@ async function buildNotifications(scopeWarehouseIds = null, userId = null, authC
          FROM print_jobs j
          INNER JOIN packages p ON p.id = j.ref_id AND j.ref_type = 'package'
          INNER JOIN warehouse_tasks wt ON wt.id = p.warehouse_task_id
-         WHERE p.status IN (1, 2) AND wt.deleted_at IS NULL AND wt.status IN (5, 6)
+         WHERE p.status = 2 AND j.package_label_invalidated_at IS NULL
+           AND (j.job_type = 'package_label' OR j.job_type IS NULL) AND wt.deleted_at IS NULL AND wt.status IN (5, 6)
            AND ${printFailureCond} AND ${noNewerSuccessPrintCond}${printSc.sql}`,
         [printTimeoutMinutes, ...printSc.params],
       )
@@ -223,7 +227,8 @@ async function buildNotifications(scopeWarehouseIds = null, userId = null, authC
            GROUP BY pwt_in.task_id
          ) pwt ON pwt.task_id = wt.id
          LEFT JOIN picking_waves pw ON pw.id = pwt.wave_id
-         WHERE p.status IN (1, 2) AND wt.deleted_at IS NULL AND wt.status IN (5, 6)
+         WHERE p.status = 2 AND j.package_label_invalidated_at IS NULL
+           AND (j.job_type = 'package_label' OR j.job_type IS NULL) AND wt.deleted_at IS NULL AND wt.status IN (5, 6)
            AND ${printFailureCond} AND ${noNewerSuccessPrintCond}${printSc.sql}
          ORDER BY j.updated_at DESC
          LIMIT 1`,

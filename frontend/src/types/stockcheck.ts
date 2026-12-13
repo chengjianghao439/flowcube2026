@@ -7,7 +7,7 @@ export interface CheckItem {
   bookQty: number
   actualQty: number | null
   diffQty: number | null
-  /** PDA 扫码盘点行：实盘数由扫码集派生，ERP 手填锁定 */
+  /** 是否已有 PDA 现场盘点依据。电脑端所有行只读。 */
   scanDriven?: boolean
   scannedContainerCount?: number
   mismatchCount?: number
@@ -151,6 +151,8 @@ export interface ScanCheckScopeLocation {
   code: string
   name: string | null
   formalVersion?: string
+  counted?: boolean
+  hasLockedContainers?: boolean
   expectedContainers: ScopeLocationExpectedContainer[]
 }
 
@@ -179,6 +181,8 @@ export interface SaveLocationScansResult {
   }>
 }
 
+export const SURPLUS_REQUEST_VERSION = 1
+
 export interface SurplusEntry {
   id: number
   locationId: number
@@ -204,6 +208,10 @@ export interface ScanCheckItem {
   bookQty: number
   actualQty: number | null
   bookContainerCount: number
+  hasLockedContainers?: boolean
+  hasUnlocatedContainers?: boolean
+  /** 原箱已核对的账面库位。0 表示无库位的原箱已按商品核对。 */
+  countedLocationIds?: number[]
   bookLooseBoxCount?: number
   scannedContainerCount: number
   formalVersion?: string
@@ -217,6 +225,7 @@ export interface ScanCheckDetail {
   warehouseId: number
   warehouseName: string
   status: number
+  reviewVersion?: string
   checkType?: 1 | 2
   scopeType?: 'abc' | 'zone' | 'manual' | 'location' | null
   scopeValue?: string | null
@@ -224,5 +233,7 @@ export interface ScanCheckDetail {
   remark?: string | null
   mismatchCount?: number
   scopeLocations?: ScanCheckScopeLocation[]
+  supportsSurplusReceipts?: boolean
+  emptyLocationVersion?: string
   items: ScanCheckItem[]
 }

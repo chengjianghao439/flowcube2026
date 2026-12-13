@@ -18,8 +18,15 @@ import { PdaEmptyCard, PdaListSkeleton, PdaQueryError } from '@/components/pda/P
 import { qty as formatQty } from '@/lib/format'
 import { roundQuantity } from '@/lib/qtyStep'
 import { getDeviceSession } from '@/lib/pdaDeviceBinding'
+import { usePdaWriteAccess } from '@/hooks/usePdaWriteAccess'
+import { PERMISSIONS } from '@/lib/permission-codes'
 
-function TransferCard({ order, phase, onTap }: { order: TransferOrder; phase: 'out' | 'in'; onTap: () => void }) {
+function TransferCard({ order, phase, canExecute, onTap }: {
+  order: TransferOrder
+  phase: 'out' | 'in'
+  canExecute: boolean
+  onTap: () => void
+}) {
   const lineCount = order.items?.length ?? 0
   const planned = roundQuantity(order.items?.reduce((s, i) => s + (i.quantity ?? 0), 0) ?? 0)
   const deducted = roundQuantity(order.items?.reduce((s, i) => s + (i.deductedQty ?? 0), 0) ?? 0)
@@ -39,7 +46,9 @@ function TransferCard({ order, phase, onTap }: { order: TransferOrder; phase: 'o
           className="shrink-0"
         />
       }
-      actionLabel={phase === 'out' ? '去出库 →' : '去入库 →'}
+      actionLabel={canExecute
+        ? (phase === 'out' ? '去出库 →' : '去入库 →')
+        : (phase === 'out' ? '查看调出进度 →' : '查看调入进度 →')}
       title={`${order.fromWarehouseName} → ${order.toWarehouseName}`}
       meta={order.operatorName ? `经办人 ${order.operatorName}` : undefined}
       remark={order.remark}
@@ -63,6 +72,7 @@ function TransferCard({ order, phase, onTap }: { order: TransferOrder; phase: 'o
 
 export default function PdaTransferPage() {
   const navigate = useNavigate()
+  const canExecute = usePdaWriteAccess(PERMISSIONS.TRANSFER_ORDER_EXECUTE)
   const isOnline = useNetworkStatus() === 'online'
   const { data, isLoading, isFetching, isError, refetch } = useQuery({
     queryKey: ['pda-transfers'],
@@ -85,7 +95,7 @@ export default function PdaTransferPage() {
 
   return (
     <div className="min-h-screen bg-background">
-      <PdaHeader title="调拨执行" onBack={() => navigate('/pda')} right={<PdaRefreshButton loading={isFetching} onRefresh={() => refetch()} />} />
+      <PdaHeader title={canExecute ? '调拨执行' : '调拨进度'} onBack={() => navigate('/pda')} right={<PdaRefreshButton loading={isFetching} onRefresh={() => refetch()} />} />
       <div className="max-w-md mx-auto px-4 py-4 pb-[max(1.5rem,var(--pda-padding-bottom,0px))] space-y-4">
         {isLoading && <PdaListSkeleton />}
         {isError && <PdaQueryError onRetry={() => { void refetch() }} />}
@@ -100,19 +110,19 @@ export default function PdaTransferPage() {
 
         {!isLoading && !isError && (outbound.length > 0 || inbound.length > 0) && (
           <section className="space-y-3">
-            <p className="text-xs font-medium text-muted-foreground tabular-nums">待出库（调出仓扫码）· {outbound.length}</p>
+            <p className="text-xs font-medium text-muted-foreground tabular-nums">待出库{canExecute && '（调出仓扫码）'} · {outbound.length}</p>
             {outbound.length === 0
               ? <PdaEmptyCard compact icon={<ArrowUpFromLine className="h-12 w-12 text-muted-foreground" />} title="暂无待出库调拨" />
-              : outbound.map(o => <TransferCard key={o.id} order={o} phase="out" onTap={() => navigate(`/pda/transfer-out/${o.id}`)} />)}
+              : outbound.map(o => <TransferCard key={o.id} order={o} phase="out" canExecute={canExecute} onTap={() => navigate(`/pda/transfer-out/${o.id}`)} />)}
           </section>
         )}
 
         {!isLoading && !isError && (outbound.length > 0 || inbound.length > 0) && (
           <section className="space-y-3">
-            <p className="text-xs font-medium text-muted-foreground tabular-nums">待入库（调入仓扫码）· {inbound.length}</p>
+            <p className="text-xs font-medium text-muted-foreground tabular-nums">待入库{canExecute && '（调入仓扫码）'} · {inbound.length}</p>
             {inbound.length === 0
               ? <PdaEmptyCard compact icon={<ArrowDownToLine className="h-12 w-12 text-muted-foreground" />} title="暂无待入库调拨" />
-              : inbound.map(o => <TransferCard key={o.id} order={o} phase="in" onTap={() => navigate(`/pda/transfer-in/${o.id}`)} />)}
+              : inbound.map(o => <TransferCard key={o.id} order={o} phase="in" canExecute={canExecute} onTap={() => navigate(`/pda/transfer-in/${o.id}`)} />)}
           </section>
         )}
       </div>

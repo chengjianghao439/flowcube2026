@@ -1,4 +1,4 @@
-import { Capacitor } from '@capacitor/core'
+import { Capacitor, SystemBars, SystemBarsStyle } from '@capacitor/core'
 import { create } from 'zustand'
 
 export type ThemePreference = 'light' | 'dark' | 'system'
@@ -48,6 +48,11 @@ function syncNativeShellTheme(resolved: ResolvedTheme, preference?: ThemePrefere
   }
   try {
     if (Capacitor.isNativePlatform()) {
+      // Android 透明系统栏显示的是系统窗口底色，两条栏的图标都要按系统日夜模式设置。
+      if (Capacitor.getPlatform?.() === 'android') {
+        void SystemBars.setStyle({ style: SystemBarsStyle.Default }).catch(() => {})
+        return
+      }
       void import('@capacitor/status-bar')
         .then(async ({ StatusBar, Style }) => {
           await StatusBar.setStyle({ style: resolved === 'dark' ? Style.Dark : Style.Light })
@@ -127,8 +132,11 @@ export function initTheme(): void {
   if (typeof window.matchMedia === 'function') {
     const media = window.matchMedia('(prefers-color-scheme: dark)')
     const onMediaChange = () => {
-      if (useThemeStore.getState().preference === 'system') {
-        useThemeStore.getState().syncFromSystem()
+      const { preference, resolved, syncFromSystem } = useThemeStore.getState()
+      if (preference === 'system') {
+        syncFromSystem()
+      } else if (Capacitor.getPlatform?.() === 'android') {
+        syncNativeShellTheme(resolved)
       }
     }
     if (typeof media.addEventListener === 'function') {

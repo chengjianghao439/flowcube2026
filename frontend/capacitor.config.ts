@@ -22,8 +22,8 @@ const config: CapacitorConfig = {
       spinnerColor: '#0b339a',
     },
     StatusBar: {
-      style: 'Dark',
-      backgroundColor: '#0f172a',
+      style: 'Default',
+      backgroundColor: '#00000000',
     },
   },
 }

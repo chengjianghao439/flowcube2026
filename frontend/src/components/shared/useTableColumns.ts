@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react'
 import type { TableColumn } from '@/types'
 
+const MIN_MANUAL_WIDTH = 80
+
 export function isAction(key: string, title: string): boolean { return key === 'actions' || title === '操作' }
 
 /** 列布局持久化及鼠标/键盘交互；不负责行数据呈现。 */
@@ -111,34 +113,61 @@ export function useTableColumns<T extends object>({columns, fluid, columnStorage
     setDraggingKey(null)
   }
 
+  const hasCustomWidths = Object.keys(columnWidths).length > 0
+  const { pixelHints, defaultWeight } = useMemo(() => {
+    // 已存比例只与同一份记忆中的权重混算，新列取其平均值。
+    const hints = hasCustomWidths ? Object.values(columnWidths) : columns
+      .map(col => Number.parseFloat(String(col.width)))
+      .filter(width => Number.isFinite(width) && width > 0)
+    const total = hints.reduce((sum, w) => sum + w, 0)
+    const defaultWeight = hints.length ? total / hints.length : 100 / (columns.length || 1)
+    // 优先识别单位。无单位时保留超过 100 的像素提示；窄表按旧版的均值和最大值判断，
+    // 不能只看总和，销售等比例表的权重合计也可能超过 100。
+    const hasPercent = columns.some(col => typeof col.width === 'string' && col.width.trim().endsWith('%'))
+    const explicitPixels = columns.some(col => typeof col.width === 'string' && col.width.trim().endsWith('px'))
+    const pixelHints = usesPercent && !hasCustomWidths && !hasPercent &&
+      (explicitPixels || hints.some(width => width > 100 || (defaultWeight >= 60 && width >= 80)))
+    return { pixelHints, defaultWeight }
+  }, [columns, columnWidths, hasCustomWidths, usesPercent])
+
   const getColumnWidth = useCallback((col: TableColumn<T>) => {
     const key = String(col.key)
-    const fallback = usesPercent ? 100 / (columns.length || 1) : (isAction(key, col.title) ? 180 : 160)
-    // 比例表在手动模式新增列时，百分比默认值不能被当作几个像素。
-    const width = columnWidths[key] ?? (fluid && !usesPercent ? fallback : col.width) ?? fallback
-    const parsed = Number.parseFloat(String(width))
+    const saved = columnWidths[key]
+    if (typeof saved === 'number' && Number.isFinite(saved) && saved > 0) return saved
+    const fallback = usesPercent && !pixelHints ? defaultWeight : (isAction(key, col.title) ? 180 : 160)
+    // 新列沿用已存布局的单位，不混入当前页面可能不同量级的默认值。
+    if (fluid && (!usesPercent || hasCustomWidths)) return fallback
+    const parsed = Number.parseFloat(String(col.width))
     return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback
-  }, [columnWidths, fluid, usesPercent, columns])
+  }, [columnWidths, fluid, usesPercent, pixelHints, defaultWeight, hasCustomWidths])
 
-  const hasCustomWidths = Object.keys(columnWidths).length > 0
   const tableWidth = orderedColumns.reduce((sum, col) => sum + getColumnWidth(col), isSelectEnabled ? 56 : 0)
 
   const percentLayout = useMemo(() => {
-    const weights = orderedColumns.map(getColumnWidth)
+    const hints = orderedColumns.map(getColumnWidth)
+    const floors = orderedColumns.map((col, index) => {
+      if (typeof col.minWidth === 'number' && Number.isFinite(col.minWidth) && col.minWidth > 0) return col.minWidth
+      if (isAction(String(col.key), col.title)) return 128
+      // 普通列可声明较窄的像素参考值；操作列只接受显式 minWidth 覆盖。
+      return pixelHints ? Math.min(96, hints[index]) : 96
+    })
+    // 只抬高不足下限的像素参考值，避免为单个窄列等比放大整表。
+    const weights = pixelHints ? hints.map((w, i) => Math.max(w, floors[i])) : hints
     const totalWeight = weights.reduce((sum, weight) => sum + weight, 0)
     const selectionWidth = isSelectEnabled ? 56 : 0
     const widths: Record<string, string> = {}
+    const validTotal = Number.isFinite(totalWeight) && totalWeight > 0
     let minimum = 0
     orderedColumns.forEach((col, index) => {
-      const share = Number.isFinite(totalWeight) && totalWeight > 0 ? weights[index] / totalWeight : 1 / orderedColumns.length
-      const fallback = isAction(String(col.key), col.title) ? 128 : 96
-      const floor = typeof col.minWidth === 'number' && Number.isFinite(col.minWidth) && col.minWidth > 0 ? col.minWidth : fallback
-      minimum = Math.max(minimum, floor / share)
+      const share = validTotal ? weights[index] / totalWeight : 1 / orderedColumns.length
+      // 先用下限除以权重，二者相等时避免反除比例后向上取整多出 1px。
+      const required = validTotal ? floors[index] / weights[index] * totalWeight : floors[index] / share
+      minimum = Math.max(minimum, required)
       // fixed table 自动扣除固定勾选列后分配比例；col 不支持混合百分比/像素的 calc。
       widths[String(col.key)] = `${share * 100}%`
     })
     return { widths, minWidth: selectionWidth + Math.ceil(minimum) }
-  }, [orderedColumns, getColumnWidth, isSelectEnabled])
+  }, [orderedColumns, getColumnWidth, isSelectEnabled, pixelHints])
 
   const getPercentColumnWidth = (col: TableColumn<T>) => percentLayout.widths[String(col.key)]
 
@@ -147,7 +176,20 @@ export function useTableColumns<T extends object>({columns, fluid, columnStorage
     return Object.fromEntries(orderedColumns.map((col, index) => [String(col.key), elements[index]?.getBoundingClientRect().width || getColumnWidth(col)]))
   }
 
-  const savePixelWidths = (widths: Record<string, number>) => {
+  const resizeWidth = (width: number, delta: number, input: 'mouse' | 'keyboard') => {
+    // 拖回起点保留实测小数。窄列向左调整时不能被手动下限反向放大。
+    if (delta === 0 || (delta < 0 && width <= MIN_MANUAL_WIDTH)) return width
+    const target = width + delta
+    return Math.max(MIN_MANUAL_WIDTH, input === 'mouse' ? Math.round(target) : target)
+  }
+
+  const savePixelWidths = (widths: Record<string, number>, keyboardStep?: { key: string; delta: number }) => {
+    if (keyboardStep) {
+      const { key, delta } = keyboardStep
+      const target = resizeWidth(widths[key], delta, 'keyboard')
+      if (target === widths[key]) return
+      widths = { ...widths, [key]: target }
+    }
     persistLayout(allowReorder && columnOrder.length ? columnOrder : currentKeys, widths, 'px')
   }
 
@@ -183,7 +225,7 @@ export function useTableColumns<T extends object>({columns, fluid, columnStorage
       })
     }
     const updateTarget = (clientX: number) => {
-      targetWidth = Math.max(80, Math.round(snapshot[key] + clientX - startX))
+      targetWidth = resizeWidth(snapshot[key], clientX - startX, 'mouse')
       changed = targetWidth !== snapshot[key]
     }
     const cleanup = () => {
@@ -227,7 +269,7 @@ export function useTableColumns<T extends object>({columns, fluid, columnStorage
     resizeCleanupRef.current?.()
     const index = orderedColumns.findIndex(item => item.key === col.key) + (isSelectEnabled ? 1 : 0)
     const snapshot = measureWidths()
-    let width = 80
+    let width = MIN_MANUAL_WIDTH
     const textProbe = document.createElement('span')
     textProbe.style.position = 'absolute'
     textProbe.style.visibility = 'hidden'

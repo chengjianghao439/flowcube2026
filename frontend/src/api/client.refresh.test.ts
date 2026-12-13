@@ -21,7 +21,7 @@ function unauthorized(config: InternalAxiosRequestConfig, code?: string) {
   return new AxiosError('unauthorized', 'ERR_BAD_REQUEST', config, undefined,
     { data: { message: 'unauthorized', code }, status: 401, statusText: 'Unauthorized', config, headers: {} })
 }
-beforeEach(() => {
+beforeEach(async () => {
   vi.resetModules()
   vi.clearAllMocks()
   session.sessionGeneration = 1
@@ -49,6 +49,7 @@ beforeEach(() => {
     if (failReplay) throw unauthorized(config, 'AUTH_SESSION_INVALID')
     return { data: 'ok', status: 200, statusText: 'OK', headers: {}, config }
   }
+  await import('./installClientSession')
 })
 
 afterEach(() => vi.unstubAllGlobals())
@@ -215,13 +216,13 @@ test('旧账套迟到的成功响应不能进入新账套页面', async () => {
 })
 
 test('列表自动取齐，旧 URL 页码失效，所有批次保持筛选与账套', async () => {
-  axios.defaults.adapter = async config => {
+  const { default: api, payloadClient } = await import('./client')
+  api.defaults.adapter = async config => {
     requests.push(config)
     const p = Number(config.params.page)
     const pageSize = Number(config.params.pageSize)
     return {config,status:200,statusText:'OK',headers:{},data:{success:true,data:{list:Array.from({length:p===1?200:5},(_,i)=>({id:(p-1)*pageSize+i})),pagination:{page:p,pageSize,total:205},summary:{amount:123}}}}
   }
-  const {payloadClient} = await import('./client')
   const response = await payloadClient.get<{list:unknown[];summary:{amount:number}}>('/accounting/invoices?page=9&pageSize=20&keyword=%E5%AE%A2%E6%88%B7', {params:{warehouseId:7}})
   expect(response.list).toHaveLength(205)
   expect(response.summary.amount).toBe(123)
@@ -232,13 +233,13 @@ test('列表自动取齐，旧 URL 页码失效，所有批次保持筛选与账
 })
 
 test.each(['session','company'])('完整列表读取中 %s 改变，不再接入新范围续批', async kind => {
-  axios.defaults.adapter = async config => {
+  const { default: api, payloadClient } = await import('./client')
+  api.defaults.adapter = async config => {
     requests.push(config)
     if(kind==='session') session.sessionGeneration++
     else company.companyId=2
     return {config,status:200,statusText:'OK',headers:{},data:{success:true,data:{list:[{id:1}],pagination:{page:1,pageSize:1,total:2}}}}
   }
-  const {payloadClient} = await import('./client')
   await expect(payloadClient.get('/accounting/invoices',{params:{page:1,pageSize:20}})).rejects.toThrow()
   expect(requests).toHaveLength(1)
 })

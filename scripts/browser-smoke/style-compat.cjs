@@ -21,6 +21,54 @@ const temporary = mkdtempSync(path.join(tmpdir(), 'flowcube-style-compat-'))
 const session = `flowcube-style-compat-${process.pid}`
 const cli = (...args) => execFileSync('agent-browser', ['--session', session, ...args], { encoding: 'utf8', timeout: 45000 })
 const evaluate = expression => JSON.parse(cli('eval', expression, '--json')).data.result
+function verifyReadability(htmlPath) {
+  cli('set', 'viewport', '320', '568')
+  cli('open', pathToFileURL(htmlPath).href + '?readability')
+  cli('wait', '#waiting')
+  settle()
+  const checks = evaluate(`(() => {
+    const root = document.querySelector('.pda-root')
+    const button = document.getElementById('waiting')
+    const retry = root.querySelector('[role=alert] button')
+    const oneLine = el => el.clientHeight <= Math.ceil(parseFloat(getComputedStyle(el).lineHeight)) && el.scrollWidth <= el.clientWidth
+    return {
+      task: oneLine(root.querySelector('h1')),
+      customer: oneLine(root.querySelector('header p')),
+      steps: [...root.querySelectorAll('ol p')].filter(oneLine).length,
+      controls: [...root.querySelectorAll('header button')].filter(el => el.offsetHeight >= 44 && el.offsetWidth >= 44).length,
+      retry: retry.offsetHeight >= 44 && retry.offsetWidth >= 44 && retry.parentElement.scrollWidth <= retry.parentElement.clientWidth,
+      inactive: button.disabled && getComputedStyle(button).opacity === '1' && button.scrollWidth <= button.clientWidth,
+    }
+  })()`)
+  cli('set', 'viewport', '1024', '720')
+  evaluate(`document.querySelector('.pda-root').remove()`)
+  settle()
+  for (const dark of [false, true]) {
+    evaluate(`document.documentElement.classList.toggle('dark', ${dark})`)
+    settle()
+    const ready = evaluate(`(() => {
+      const active = getComputedStyle(document.getElementById('active-draft'))
+      const fields = ['pending-area', 'pending-account'].map(id => document.getElementById(id))
+      if (!fields.every(field => field.disabled && getComputedStyle(field).opacity === '1')) return false
+      return ['pending-draft', 'pending-select'].every(id => {
+        const item = document.getElementById(id)
+        const css = getComputedStyle(item)
+        return item.disabled && css.opacity === '1' && css.color !== css.backgroundColor
+          && css.backgroundColor !== active.backgroundColor && css.pointerEvents === 'none'
+      })
+    })()`)
+    assert.equal(ready, true, '电脑端不可用操作仍需读清，且和可用主操作区分')
+  }
+  evaluate(`document.documentElement.classList.remove('dark')`)
+  settle()
+  checks.balance = evaluate(`(() => {
+    const amount = document.querySelector('dd')
+    const strip = amount.closest('dl')
+    return amount.clientHeight <= Math.ceil(parseFloat(getComputedStyle(amount).lineHeight))
+      && amount.scrollWidth <= amount.clientWidth && strip.scrollWidth <= strip.clientWidth
+  })()`)
+  assert.deepEqual(checks, { task: true, customer: true, steps: 3, controls: 2, retry: true, inactive: true, balance: true })
+}
 const ids = ['title', 'input', 'primary', 'secondary', 'pda', 'badge', 'card', 'surface', 'success', 'warning', 'first', 'second', 'palette', 'dialog']
 const props = ['backgroundColor', 'color', 'borderColor', 'borderWidth', 'borderRadius', 'fontSize', 'fontWeight', 'lineHeight', 'height', 'paddingTop', 'paddingLeft', 'marginTop', 'marginBottom', 'outlineStyle', 'outlineWidth', 'boxShadow']
 const edges = ['hidden-y-first', 'hidden-y-second', 'hidden-x-first', 'hidden-x-second', 'responsive-y-first', 'responsive-y-second', 'responsive-x-first', 'responsive-x-second', 'margin-first', 'margin-second', 'reverse-y-first', 'reverse-y-second', 'reverse-x-first', 'reverse-x-second', 'divide-y-first', 'divide-y-second', 'responsive-divide-first', 'responsive-divide-second', 'reverse-divide-first', 'reverse-divide-second']
@@ -270,6 +318,7 @@ async function main() {
     cli('find', 'role', 'button', 'click', '--name', '关闭', '--exact')
     cli('wait', '--fn', '!document.getElementById("dialog")')
     console.log(JSON.stringify({ touch, dialogOpenClose: true }))
+    verifyReadability(htmlPath)
   } catch (error) {
     if (browserStarted) {
       try { console.error(cli('errors')); console.error(cli('snapshot')) } catch (diagnosticError) { console.error(diagnosticError.message) }

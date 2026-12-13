@@ -165,6 +165,8 @@ function fixture(options = {}) {
     },
   }
   saleDeps['./sale.events'] = load('modules/sale/sale.events.js', {})
+  saleDeps['./sale.format'] = require('../backend/src/modules/sale/sale.format')
+  saleDeps['./sale.picking-sync'] = require('../backend/src/modules/sale/sale.picking-sync')
   const saleShipment = load('modules/sale/sale.shipment-command.js', saleDeps)
   saleDeps['./sale.shipment-command'] = saleShipment
   saleDeps['../warehouse-tasks/warehouse-tasks.sale-dispatch-command'] = taskSvc

@@ -222,7 +222,7 @@ export default function PurchasePage() {
   ].filter(Boolean) as { key: string; label: string; onRemove: () => void }[]
 
   const columns: TableColumn<PurchaseOrder>[] = [
-    { key: 'orderNo', title: '采购单号', width: 142, minWidth: 142, noWrap: true, render: (_, order) => (
+    { key: 'orderNo', title: '采购单号', width: 160, minWidth: 160, noWrap: true, render: (_, order) => (
       <button type="button" className="max-w-full whitespace-normal [overflow-wrap:anywhere] rounded text-left font-medium text-primary hover:underline focus-visible:outline focus-visible:outline-ring"
         onClick={() => goToDetail(order)}>{order.orderNo}</button>
     ) },
@@ -410,6 +410,7 @@ export default function PurchasePage() {
         virtualized
         fluid
         scrollLabel="采购订单表格"
+        pinOrderEdges
         columnStorageKey="purchase:status-v3"
       />}
 

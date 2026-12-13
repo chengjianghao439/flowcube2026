@@ -256,7 +256,7 @@ async function exportSalePackingList(req, res, next) {
       taskId: req.query.taskId ?? null,
       scopeWarehouseIds: req.user?.warehouseIds ?? null,
     })
-    await exportPackingListXlsx(res, packingList)
+    await exportPackingListXlsx(res, packingList, () => require('../settings/settings.service').getLogoImage())
   } catch (e) { next(e) }
 }
 

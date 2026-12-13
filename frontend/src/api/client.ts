@@ -5,10 +5,9 @@ import type { AxiosError, AxiosRequestConfig, AxiosResponse, InternalAxiosReques
 import { Capacitor } from '@capacitor/core'
 import { IS_CAPACITOR_PDA } from '@/lib/platform'
 import { useAuthStore } from '@/store/authStore'
-import { resetCompanyScope, useCompanyStore } from '@/store/companyStore'
+import { useCompanyStore } from '@/store/companyStore'
 import { isAccountingRequest } from '@/lib/companyScope'
 import { toast } from '@/lib/toast'
-import { performSessionLogout } from '@/lib/authSession'
 import type { ApiErrorResponse, ApiResponse } from '@/types'
 import {
   collectErpApiFallbackCandidates,
@@ -19,15 +18,34 @@ import {
 } from '@/config/api'
 import { getHashRouterWindowLocation } from '@/router/hashLocation'
 import { resolveApiErrorMessage } from '@/utils/displayFormatters'
-import { getDeviceBindingGeneration, getDeviceCredential, getDeviceSession, getLastKnownDeviceWarehouseId } from '@/lib/pdaDeviceBinding'
+import {
+  getDeviceBindingGeneration, getDeviceCredential, getDeviceSession, getLastKnownDeviceWarehouseId,
+  getPendingWarehouseChoice, type PdaDeviceSession,
+} from '@/lib/pdaDeviceBinding'
 import { queryClient } from '@/lib/queryClient'
 import { matchServiceMaintenanceError } from '@/lib/maintenance'
 import { useMaintenanceStore } from '@/store/maintenanceStore'
-import { ensureDeviceSession, renewDeviceSession } from './pda-session'
+import { apiClient, getApiClientBaseRevision, getApiClientBaseURL, matchesActiveApiBase, setApiClientBaseURL } from './clientBase'
+
+export { getApiClientBaseRevision, getApiClientBaseURL, setApiClientBaseURL, subscribeApiClientBaseURL } from './clientBase'
+
+interface ClientSessionActions {
+  performSessionLogout(): void
+  ensureDeviceSession(warehouseId: number | undefined, options: { recover: true }): Promise<PdaDeviceSession | null>
+  renewDeviceSession(): Promise<PdaDeviceSession | null>
+}
+
+// 启动时同步接入。拦截器不导入依赖此客户端的登录、头像与设备接口。
+let sessionActions: ClientSessionActions
+export function bindClientSession(actions: ClientSessionActions) {
+  sessionActions = actions
+}
 
 /** 标记已为设备票据失效重试过一次，防止无限换票循环 */
 type RetriableConfig = InternalAxiosRequestConfig & { __pdaSessionRetried?: boolean }
 const isDeviceSessionRoute = (url = '') => /^\/pda\/sessions(?:\/renew)?(?:[?]|$)/.test(url)
+const isSessionSetup = (url = '') => isDeviceSessionRoute(url)
+  || /^\/(?:auth\/(?:login|logout|refresh)|system\/client-capabilities)(?:[/?]|$)/.test(url)
 
 /**
  * 用 refresh token 换新 access（2026-08-21 权衡修复）。
@@ -35,26 +53,15 @@ const isDeviceSessionRoute = (url = '') => /^\/pda\/sessions(?:\/renew)?(?:[?]|$
  */
 // 独立实例不安装业务拦截器，refresh 的 401 不可递归续期。
 const authRefreshClient = axios.create()
-let apiBaseRevision = 0
 let refreshInFlight: { sessionGeneration: number; refreshToken: string; baseURL: string | undefined; baseRevision: number; promise: Promise<RefreshResult> } | null = null
 const revokedAccessCodes = new Set(['AUTH_SESSION_INVALID', 'AUTH_USER_NOT_FOUND', 'AUTH_USER_DISABLED'])
-function matchesActiveApiBase(requestBase: string | undefined) {
-  const activeBase = apiClient.defaults.baseURL
-  if (requestBase == null || requestBase === activeBase) return true
-  const pageURL = typeof window === 'undefined' ? undefined : window.location.href
-  try {
-    const requested = new URL(requestBase, pageURL)
-    const active = new URL(activeBase || '/', pageURL)
-    return requested.href.replace(/\/+$/, '') === active.href.replace(/\/+$/, '')
-  } catch { return false }
-}
 
 async function tryRefreshTokens(config: InternalAxiosRequestConfig): Promise<RefreshResult> {
   assertCurrentAuthSession(config)
   const { token, refreshToken, sessionGeneration } = useAuthStore.getState()
   if (!refreshToken) return { kind: 'unavailable' }
-  const baseURL = apiClient.defaults.baseURL
-  const baseRevision = apiBaseRevision
+  const baseURL = getApiClientBaseURL()
+  const baseRevision = getApiClientBaseRevision()
   // 旧服务器的迟到401不能把原会话的刷新凭据发送到新服务器。
   if (!matchesActiveApiBase(config.baseURL)) return { kind: 'superseded' }
   if (refreshInFlight?.sessionGeneration === sessionGeneration && refreshInFlight.refreshToken === refreshToken
@@ -62,7 +69,7 @@ async function tryRefreshTokens(config: InternalAxiosRequestConfig): Promise<Ref
   const isCurrentSession = () => {
     const current = useAuthStore.getState()
     return current.sessionGeneration === sessionGeneration && current.token === token && current.refreshToken === refreshToken
-      && apiClient.defaults.baseURL === baseURL && apiBaseRevision === baseRevision
+      && getApiClientBaseURL() === baseURL && getApiClientBaseRevision() === baseRevision
   }
   const promise = coordinateAuthRefresh({
     scope: baseURL ?? '',
@@ -203,7 +210,7 @@ declare module 'axios' {
 }
 
 function assertCurrentAuthSession(config?: AxiosRequestConfig): void {
-  if (config?._apiBaseRevision != null && config._apiBaseRevision !== apiBaseRevision) {
+  if (config?._apiBaseRevision != null && config._apiBaseRevision !== getApiClientBaseRevision()) {
     throw new axios.CanceledError('服务器已切换，请重新操作')
   }
   if (config?._authSessionGeneration != null && config._authSessionGeneration !== useAuthStore.getState().sessionGeneration) {
@@ -218,7 +225,7 @@ function assertCurrentPdaBinding(config?: AxiosRequestConfig): void {
 }
 
 function originFromAxiosConfig(config: InternalAxiosRequestConfig): string | null {
-  const base = (config.baseURL ?? apiClient.defaults.baseURL ?? '/api') as string
+  const base = (config.baseURL ?? getApiClientBaseURL() ?? '/api') as string
   if (base.startsWith('http')) {
     try {
       const u = new URL(base)
@@ -252,35 +259,11 @@ async function tryErpApiFallbackAndRetry(config: InternalAxiosRequestConfig): Pr
     setApiBase(n)
     const nextBase = `${n}/api`
     setApiClientBaseURL(nextBase)
-    config._apiBaseRevision = apiBaseRevision
+    config._apiBaseRevision = getApiClientBaseRevision()
     config.baseURL = nextBase
     return true
   }
   return false
-}
-
-const apiClient = axios.create({
-  baseURL: '/api',
-  timeout: 15000,
-  headers: {
-    'Content-Type': 'application/json',
-  },
-})
-
-const apiBaseURLListeners = new Set<() => void>()
-export function getApiClientBaseRevision(): number { return apiBaseRevision }
-export function getApiClientBaseURL(): string | undefined { return apiClient.defaults.baseURL }
-export function subscribeApiClientBaseURL(listener: () => void): () => void {
-  apiBaseURLListeners.add(listener)
-  return () => { apiBaseURLListeners.delete(listener) }
-}
-/** Runtime改址统一入口：同步默认请求地址后通知依赖服务器身份的读取界面。 */
-export function setApiClientBaseURL(baseURL: string | undefined): void {
-  if (apiClient.defaults.baseURL === baseURL) return
-  apiClient.defaults.baseURL = baseURL
-  apiBaseRevision++
-  resetCompanyScope()
-  for (const listener of apiBaseURLListeners) listener()
 }
 
 apiClient.interceptors.request.use(
@@ -289,7 +272,7 @@ apiClient.interceptors.request.use(
     assertCurrentPdaBinding(config)
     const { token, sessionGeneration } = useAuthStore.getState()
     config._authSessionGeneration ??= sessionGeneration
-    config._apiBaseRevision ??= apiBaseRevision
+    config._apiBaseRevision ??= getApiClientBaseRevision()
     if (token) {
       config.headers.Authorization = `Bearer ${token}`
     }
@@ -298,25 +281,24 @@ apiClient.interceptors.request.use(
     // 漏一个接口就等于那条路径上的跨仓拦截失效（X-Client 就是逐个手加的，很容易漏）。
     const deviceSession = getDeviceSession()
     const isPdaPage = typeof window !== 'undefined' && /^\/pda(?:\/|$)/.test(getHashRouterWindowLocation().pathname)
+    // 旧服务仅凭请求头识别双端共享接口，即使本地已无有效票据也要保留 PDA 身份。
+    if ((IS_CAPACITOR_PDA || isPdaPage) && !isSessionSetup(config.url)) config.headers.set('X-Client', 'pda')
     if (deviceSession?.token || IS_CAPACITOR_PDA || isPdaPage || isDeviceSessionRoute(config.url)) {
       config._pdaBindingGeneration ??= getDeviceBindingGeneration()
     }
-    // 发起时刻即冻结当前 PDA 设备所属仓库，避免并发 403 换票或过期清理后误判为未切仓而静默重放
-    if ((deviceSession || IS_CAPACITOR_PDA || isPdaPage) && !isDeviceSessionRoute(config.url) && !config._hasPdaWarehouseSnapshot) {
-      let knownWarehouseId: number | null | undefined = deviceSession ? (deviceSession.warehouseId ?? null) : undefined
-      if (!deviceSession) {
-        try {
-          knownWarehouseId = getLastKnownDeviceWarehouseId()
-        } catch {
-          knownWarehouseId = undefined
-        }
+    // 两条 401 续期及 403 换票重试都从此处重新派发。先核对首次作业仓，再替换票据。
+    if (config._hasPdaWarehouseSnapshot || ((deviceSession || IS_CAPACITOR_PDA || isPdaPage) && !isSessionSetup(config.url))) {
+      const warehouseId = (deviceSession ? deviceSession.warehouseId : getLastKnownDeviceWarehouseId()) ?? null
+      if (config._hasPdaWarehouseSnapshot && (!warehouseId || config._pdaWarehouseId !== warehouseId)) {
+        throw new axios.CanceledError('设备绑定已变化，请重新操作')
       }
-      if (knownWarehouseId !== undefined) {
-        config._pdaWarehouseId = knownWarehouseId
-        config._hasPdaWarehouseSnapshot = true
-      }
+      config._pdaWarehouseId = warehouseId
+      config._hasPdaWarehouseSnapshot = true
+      if (!config._pdaWarehouseId && config.method !== 'get' && config.method !== 'head') config.automaticReplay = false
     }
-    if (deviceSession?.token && !(isDeviceSessionRoute(config.url) && config.headers.has('X-PDA-Session'))) {
+    // 登录结果未定时保留原会话，但不能把上一位操作员的设备票据附到登录请求。
+    const isLoginRequest = /^\/auth\/login\/?(?:\?|$)/.test(config.url ?? '')
+    if (deviceSession?.token && !isLoginRequest && !(isDeviceSessionRoute(config.url) && config.headers.has('X-PDA-Session'))) {
       config.headers['X-PDA-Session'] = deviceSession.token
     }
     // 会计账套（文档10 多账套）：当前账套 id 注入头，后端 companyScope 中间件解析。
@@ -340,19 +322,33 @@ apiClient.interceptors.request.use(
 // 低频触发（约每 4 小时一次、且仅 PDA 端）避免每次请求都续期；静默失败由
 // 403 自动换票路径兜底。
 let lastPdaRenewAt = 0
-let pdaRenewInFlight = false
+// 换票和心跳共用间隔。仅记录本次启动中新签发的票据，冷启动读出的旧票仍需心跳。
+export function markPdaSessionIssued() {
+  lastPdaRenewAt = Date.now()
+}
+
+let pdaRenewInFlight: {
+  sessionGeneration: number
+  baseRevision: number
+  bindingGeneration: number
+  promise: Promise<void>
+} | null = null
 const PDA_RENEW_INTERVAL_MS = 4 * 60 * 60 * 1000
 function maybeRenewPdaSession() {
   if (!IS_CAPACITOR_PDA || pdaRenewInFlight) return
   const now = Date.now()
   if (now - lastPdaRenewAt < PDA_RENEW_INTERVAL_MS) return
-  pdaRenewInFlight = true
-  renewDeviceSession()
-    .then((session) => {
-      if (session?.token) lastPdaRenewAt = Date.now()
-    })
-    .catch(() => { /* 静默：失败走 403 换票兜底 */ })
-    .finally(() => { pdaRenewInFlight = false })
+  pdaRenewInFlight = {
+    sessionGeneration: useAuthStore.getState().sessionGeneration,
+    baseRevision: getApiClientBaseRevision(),
+    bindingGeneration: getDeviceBindingGeneration(),
+    promise: sessionActions.renewDeviceSession()
+      .then((session) => {
+        if (session?.token) markPdaSessionIssued()
+      })
+      .catch(() => { /* 静默：失败走 403 换票兜底 */ })
+      .finally(() => { pdaRenewInFlight = null }),
+  }
 }
 
 apiClient.interceptors.response.use(
@@ -361,7 +357,7 @@ apiClient.interceptors.response.use(
     assertCurrentPdaBinding(response.config)
     if (response.config._companyScopeId != null && response.config._companyScopeId !== useCompanyStore.getState().companyId) throw new axios.CanceledError('账套已切换，忽略旧结果')
     if (useMaintenanceStore.getState().active) useMaintenanceStore.getState().clearMaintenance()
-    if (!isDeviceSessionRoute(response.config.url)) maybeRenewPdaSession()
+    if (!isSessionSetup(response.config.url)) maybeRenewPdaSession()
     return response
   },
   async (error: AxiosError<ApiErrorResponse<PrintQuotaErrorPayload>>) => {
@@ -401,17 +397,27 @@ apiClient.interceptors.response.use(
     if (
       cfg
       && cfg.automaticReplay !== false
-      && !isDeviceSessionRoute(cfg.url)
+      && !isSessionSetup(cfg.url)
+      && (!cfg._hasPdaWarehouseSnapshot || cfg._pdaWarehouseId != null)
       && status === 403
       && error.response?.data?.code === 'PDA_SESSION_REQUIRED'
       && !(cfg as RetriableConfig).__pdaSessionRetried
     ) {
+      // 服务端心跳提交后旧票立即失效，403 可能早于续期回包。只等原身份的心跳，
+      // 再读当前有效票据，避免共用设备在已选仓后再次发起无仓换票。
+      const heartbeat = pdaRenewInFlight
+      if (heartbeat && heartbeat.sessionGeneration === cfg._authSessionGeneration
+        && heartbeat.baseRevision === cfg._apiBaseRevision && heartbeat.bindingGeneration === cfg._pdaBindingGeneration) {
+        await heartbeat.promise
+      }
       assertCurrentAuthSession(cfg)
+      assertCurrentPdaBinding(cfg)
       if (!matchesActiveApiBase(cfg.baseURL)) throw new axios.CanceledError('服务器已切换，请重新操作')
-      const dispatchedWarehouseId = cfg._hasPdaWarehouseSnapshot
-        ? (cfg._pdaWarehouseId ?? null)
-        : (getDeviceSession()?.warehouseId ?? getLastKnownDeviceWarehouseId())
-      const renewed = await ensureDeviceSession()
+      const current = getDeviceSession()
+      const dispatchedWarehouseId = cfg._pdaWarehouseId
+      const renewed = dispatchedWarehouseId != null && current?.token && current.token !== cfg.headers.get('X-PDA-Session')
+        ? current
+        : await sessionActions.ensureDeviceSession(dispatchedWarehouseId ?? undefined, { recover: true })
       assertCurrentAuthSession(cfg)
       if (renewed?.token) {
         assertCurrentPdaBinding(cfg)
@@ -438,9 +444,8 @@ apiClient.interceptors.response.use(
         ;(cfg.headers as Record<string, string>)['X-PDA-Session'] = renewed.token
         return apiClient.request(cfg)
       }
-      // 若设备被停用/删除，ensureDeviceSession 已清空本机凭据：此时让原 403 向下返回真实 ApiClientError，
-      // 不抛 CanceledError（避免关键作业将其误判为不确定网络错误而锁死）。仅当用户主动换绑了另一台新设备时才取消旧请求。
-      if (getDeviceCredential()) {
+      // 停用清绑、撤权或改仓待确认时保留真实 403，避免关键作业误判为结果未知。
+      if (getDeviceCredential() && !getPendingWarehouseChoice()) {
         assertCurrentPdaBinding(cfg)
       }
     }
@@ -497,7 +502,7 @@ apiClient.interceptors.response.use(
       }
       const expiredWithoutRefresh = businessCode === 'AUTH_TOKEN_EXPIRED' && !before.refreshToken
       if (before.token && (revoked || expiredWithoutRefresh)) {
-        performSessionLogout()
+        sessionActions.performSessionLogout()
         return Promise.reject(structuredError)
       }
       if (!config401.__authRefreshed && before.refreshToken && canRenew) {
@@ -509,7 +514,7 @@ apiClient.interceptors.response.use(
           return apiClient.request(config401)
         }
         if (refreshed.kind === 'revoked') {
-          performSessionLogout()
+          sessionActions.performSessionLogout()
           return Promise.reject(structuredError)
         }
         const unknown = refreshed.kind === 'unknown'
@@ -578,7 +583,7 @@ export const payloadClient = {
     // 在整次列表读取开始时绑定会话/账套，避免续批随用户切换而混入另一范围。
     const fixedConfig: AxiosRequestConfig = {
       ...config,
-      _apiBaseRevision: config?._apiBaseRevision ?? apiBaseRevision,
+      _apiBaseRevision: config?._apiBaseRevision ?? getApiClientBaseRevision(),
       _authSessionGeneration: config?._authSessionGeneration ?? useAuthStore.getState().sessionGeneration,
       ...(isAccountingRequest(url) ? { _companyScopeId: config?._companyScopeId ?? useCompanyStore.getState().companyId } : {}),
     }

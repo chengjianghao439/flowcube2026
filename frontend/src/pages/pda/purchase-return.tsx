@@ -17,6 +17,8 @@ import { isComposingKey } from '@/lib/pdaInput'
 import { Input } from '@/components/ui/input'
 import { SoftStatusLabel } from '@/components/shared/StatusBadge'
 import { useNetworkStatus } from '@/hooks/useNetworkStatus'
+import { usePdaWriteAccess } from '@/hooks/usePdaWriteAccess'
+import { PERMISSIONS } from '@/lib/permission-codes'
 import { getPurchaseReturnQueueApi, type PurchaseReturnQueueTask } from '@/api/warehouse-tasks'
 import { WT_STATUS, WT_STATUS_TONE } from '@/constants/warehouseTaskStatus'
 import { formatUnitTotalsSummary } from '@/lib/unitSummary'
@@ -27,6 +29,8 @@ const PAGE_SIZE = 100
 
 export default function PdaPurchaseReturnPage() {
   const navigate = useNavigate()
+  const canPick = usePdaWriteAccess(PERMISSIONS.WAREHOUSE_TASK_PICK)
+  const canShip = usePdaWriteAccess(PERMISSIONS.WAREHOUSE_TASK_SHIP)
   const isOnline = useNetworkStatus() === 'online'
   const [stage, setStage] = useState<Stage>('shipping')
   const [keyword, setKeyword] = useState('')
@@ -160,7 +164,7 @@ export default function PdaPurchaseReturnPage() {
             description={
               stage === 'picking'
                 ? 'ERP 确认采购退货单后会自动生成待拣任务'
-                : '完成采购退货拣货后，会直接转入待出库并在此逐箱核对出库'
+                : '采购退货拣货完成后，待出库任务会显示在这里'
             }
           />
         )}
@@ -171,11 +175,13 @@ export default function PdaPurchaseReturnPage() {
           const unitSummary = formatUnitTotalsSummary(task.unitTotals, task.totalRequired)
           const isPicking = task.status === WT_STATUS.PENDING || task.status === WT_STATUS.PICKING
           const isShipping = task.status === WT_STATUS.SHIPPING
-          const actionLabel = isPicking
-            ? (task.status === WT_STATUS.PICKING ? '继续拣货 →' : '开始拣货 →')
-            : isShipping
-              ? '逐箱出库 →'
-              : '查看详情 →'
+          const actionLabel = (isPicking && !canPick) || (isShipping && !canShip)
+            ? '查看进度 →'
+            : isPicking
+              ? (task.status === WT_STATUS.PICKING ? '继续拣货 →' : '开始拣货 →')
+              : isShipping
+                ? '逐箱出库 →'
+                : '查看详情 →'
           const progressText = isPicking
             ? `${task.itemCount} 种商品 · 已拣 ${task.totalPicked} / ${unitSummary}`
             : isShipping

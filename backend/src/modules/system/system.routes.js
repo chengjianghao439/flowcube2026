@@ -30,6 +30,11 @@ const requestStatusQuery = z.object({
 
 router.use(authMiddleware)
 
+router.get('/runtime-stats', ctrl.runtimeStats)
+
+// 仅声明当前服务支持的协议和功能。执行时仍由相应业务路由鉴权。
+router.get('/client-capabilities', ctrl.clientCapabilities)
+
 // GET /api/system/request-status/:key — 查询关键操作的提交回执（断网后确认「上次到底成没成」）
 // 不挂 requirePermission：查的是调用者自己的提交结果，且底层按 user_id 限定；
 // 若要求业务权限，反而会让权限被调整过的操作员无法确认自己刚才那次操作。

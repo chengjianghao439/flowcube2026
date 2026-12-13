@@ -85,7 +85,10 @@ function opLogger(req, res, next) {
   const actor = () => req.operationActor || req.user
   const userId = () => actor()?.userId ?? null
   const userName = () => actor()?.username || actor()?.realName || null
-  const safe = sanitizeBody(req.body)
+  // 资金表单包含银行资料，入库前排除整个正文，同时覆盖平铺格式、版本封装和校验失败。
+  const fundForm = (req.method === 'POST' && /^\/api\/finance\/(accounts|transfers|other-transactions)\/?$/i.test(requestPath))
+    || (req.method === 'PUT' && /^\/api\/finance\/accounts\/[^/]+\/?$/i.test(requestPath))
+  const safe = fundForm ? null : sanitizeBody(req.body)
   const bodyStr = safe && Object.keys(safe).length
     ? JSON.stringify(safe).substring(0, 500)
     : null

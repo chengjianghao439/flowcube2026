@@ -1,8 +1,10 @@
 const racksService = require('./racks.service')
 const rackBindingsService = require('./rack-bindings.service')
 const { successResponse } = require('../../utils/response')
+const { effectiveWarehouseScope } = require('../../utils/warehouseScope')
 
 const scopeOf = (req) => req.user?.warehouseIds ?? null
+const effectiveScopeOf = (req) => effectiveWarehouseScope(scopeOf(req), req.pda?.warehouseId)
 const operatorOf = (req) => ({
   userId: req.user?.userId ?? null,
   username: req.user?.username ?? null,
@@ -18,7 +20,7 @@ async function list(req, res, next) {
       keyword:     keyword            || '',
       warehouseId: warehouseId ? parseInt(warehouseId) : null,
       zone:        zone               || null,
-      scopeWarehouseIds: scopeOf(req),
+      scopeWarehouseIds: effectiveScopeOf(req),
     })
     return successResponse(res, result, '查询成功')
   } catch (err) { next(err) }
@@ -27,14 +29,14 @@ async function list(req, res, next) {
 async function listActive(req, res, next) {
   try {
     const warehouseId = req.query.warehouseId ? parseInt(req.query.warehouseId) : null
-    const data = await racksService.findActive(warehouseId, scopeOf(req))
+    const data = await racksService.findActive(warehouseId, effectiveScopeOf(req))
     return successResponse(res, data, '查询成功')
   } catch (err) { next(err) }
 }
 
 async function detail(req, res, next) {
   try {
-    const data = await racksService.findById(parseInt(req.params.id), scopeOf(req))
+    const data = await racksService.findById(parseInt(req.params.id), effectiveScopeOf(req))
     return successResponse(res, data, '查询成功')
   } catch (err) { next(err) }
 }
@@ -167,6 +169,12 @@ async function deleteBinding(req, res, next) {
 }
 
 module.exports = {
+  async areas(req, res, next) {
+    try { return successResponse(res, await require('./areas').list(scopeOf(req))) } catch (err) { next(err) }
+  },
+  async saveArea(req, res, next) {
+    try { return successResponse(res, await require('./areas').save(req.body, scopeOf(req), require('../printer-bindings/config-request').configRequest(req))) } catch (err) { next(err) }
+  },
   list, listActive, detail, create, update, remove, printLabel, scanHint,
   resolveBindingTarget, listBindings, createBinding, setPrimaryBinding, deleteBinding,
 }

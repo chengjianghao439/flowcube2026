@@ -205,7 +205,7 @@ jobs:
           set -euo pipefail
           # The runner's regional HTTP mirrors failed on both indices and package downloads.
           printf '%s\n' 'https://archive.ubuntu.com/ubuntu/' | sudo tee /etc/apt/apt-mirrors.txt >/dev/null
-      - run: node scripts/browser-smoke/node_modules/playwright-core/cli.js install --with-deps chromium
+      - run: npm --prefix scripts/browser-smoke run install:chromium -- --with-deps
       - run: npm run test:browser-smoke
       - run: npm ci --prefix frontend
       - run: npm install --global agent-browser@0.36.0
@@ -350,6 +350,9 @@ jobs:
       - name: 本地实例脚本 — start 不改库结构、migrate 显式且目标固定
         run: npm run test:mysql8-dev-script
 
+      - name: 本地临时测试库的归属、失败快照和到期清理
+        run: npm run test:local-test-db
+
       - name: 修复专项归属门 — 含全表清理的 smoke 只允许落在本批专属临时实例
         run: npm run test:repair-smoke-instance-guard
 
@@ -364,7 +367,7 @@ jobs:
       - name: "PDA 契约回归 — pdaOnly 路由必须带 X-Client 头"
         run: node --test tests/pda-only-client-header.test.js
 
-      - name: 全局库存作业边界契约 — ERP 不得直改库存 / PDA 专属物理执行
+      - name: 全局库存作业边界契约 — ERP 不得直改库存 / PDA 专属执行和盘点回执范围
         run: npm run test:inventory-pda-boundary
 
       - name: 商品绑货架/库位契约、上架推荐与按商品找货单测（无需 DB）
@@ -698,7 +701,7 @@ jobs:
       - name: 契约测试 — 前端命名与呈现结构（菜单/标签/页面标题同名、标签长度、重置口径、图标按钮可读）
         run: npm run test:frontend-conventions
 
-      - name: 契约测试 — 引擎不得自行管理事务（防写操作脱离调用方事务）
+      - name: 契约测试 — 引擎与销售拣货回写复用仓储事务，核对调用边界
         run: npm run test:engine-transaction
 
       - name: SQL 占位符与列数一致性契约（机械核对，防 ER_PARSE_ERROR）
@@ -726,7 +729,7 @@ jobs:
       - name: 契约测试 — 分布类图表系列必须有界（防 94 个账户/253 个仓全量成系列，调色板只有 8 色）
         run: npm run test:chart-series-limit
 
-      - name: 契约测试 — 前端调用的接口后端必须存在（防路由改名漏改前端后运行期 404）
+      - name: 契约测试 — 前后端路由存在性、设备类型生成对账与客户端能力兼容
         run: npm run test:api-route-contract
 
       - name: 契约测试 — 只读路径不得逐行单查（防 N+1，锁内逐行加锁不在判定范围）
@@ -893,7 +896,7 @@ jobs:
       - name: 仓库级数据权限回归
         run: npm run smoke:warehouse-scope
 
-      - name: PDA 设备会话回归（设备未绑定即拒绝作业）
+      - name: PDA 会话、客户端功能声明与管理员诊断权限回归
         run: npm run smoke:pda-device-session
 
       - name: 安全扫描修复真实HTTP与SQL

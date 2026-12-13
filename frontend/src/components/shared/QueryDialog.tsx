@@ -31,7 +31,11 @@ export function QueryDialog({ open, dialogId, title, description, width = 520, c
     const input = Array.from(bodyRef.current?.querySelectorAll<HTMLInputElement>('input:not([type]),input[type="text"],input[type="search"]') ?? [])
       .find(available)
     const target = input ?? Array.from(bodyRef.current?.querySelectorAll<HTMLElement>('button,[role="combobox"]') ?? []).find(available)
-    if (target) { event.preventDefault(); target.focus() }
+    if (target) {
+      event.preventDefault()
+      target.focus()
+      input?.select()
+    }
   }
   return (
     <AppDialog open={open} dialogId={dialogId} title={title} defaultWidth={width}
@@ -47,7 +51,13 @@ export function QueryDialog({ open, dialogId, title, description, width = 520, c
         </div>
       </div>}
     >
-      <div ref={bodyRef} className="fc-query-dialog-content min-w-0">{children}</div>
+      <div ref={bodyRef} className="fc-query-dialog-content min-w-0"
+        onKeyDownCapture={event => {
+          if (event.key !== 'Enter' || !(event.target instanceof HTMLInputElement)) return
+          // 保留输入法原生选字，并阻止下层字段把这次回车当作查询。
+          if (event.nativeEvent.isComposing || event.keyCode === 229 || event.repeat) event.stopPropagation()
+        }}
+      >{children}</div>
     </AppDialog>
   )
 }

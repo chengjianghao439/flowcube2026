@@ -17,6 +17,10 @@ const rows = vi.hoisted(() => [
   { recordId: 6, category: 'inbound', inboundTaskId: 9, bizNo: 'IT-9', barcodeStatusKey: 'voided', voidReason: '入库撤回', latestJob: { statusKey: 'success', printStateLabel: '已打印' } },
   // 因作废被撤回终结的任务：结果要说「未出纸」，不能说成「打印失败」
   { recordId: 7, category: 'inbound', inboundTaskId: 9, bizNo: 'IT-9', barcodeStatusKey: 'voided', latestJob: { statusKey: 'voided_job', printStateLabel: '未出纸（库存条码已作废）' } },
+  { recordId: 8, category: 'outbound', packageStatus: 1, canReprint: false, barcodeStatusKey: 'voided', barcodeStatusLabel: '箱贴已失效', voidReason: '请重新封箱', latestJob: { statusKey: 'success' } },
+  { recordId: 9, category: 'outbound', packageStatus: 2, canReprint: true, barcodeStatusKey: 'sealed', barcodeStatusLabel: '已封箱', latestJob: { statusKey: 'success' } },
+  { recordId: 10, category: 'outbound', canReprint: true, latestJob: { statusKey: 'success' } },
+  { recordId: 11, category: 'outbound', packageStatus: 3, canReprint: false, barcodeStatusKey: 'voided', barcodeStatusLabel: '箱子已作废', latestJob: { statusKey: 'cancelled' } },
 ].map(row => ({ ...row, waveId: 11, waveNo: 'WAVE-11' })))
 vi.mock('@tanstack/react-query', async importOriginal => ({
   ...await importOriginal<typeof import('@tanstack/react-query')>(),
@@ -27,12 +31,16 @@ vi.mock('@tanstack/react-query', async importOriginal => ({
 vi.mock('@/api/print-jobs', () => ({ getBarcodePrintRecordsApi: vi.fn(), reprintBarcodeRecordApi: vi.fn() }))
 vi.mock('@/store/workspaceStore', () => ({ useWorkspaceStore: () => vi.fn() }))
 vi.mock('@/hooks/useActiveWorkspaceTab', () => ({ useActiveWorkspaceTab: () => true }))
+vi.mock('@/hooks/usePermission', () => ({ usePermission: () => ({ can: () => true }) }))
+vi.mock('@/components/shared/TableActionsMenu', () => ({
+  default: ({ primaryDisabled }: { primaryDisabled: boolean }) => <button disabled={primaryDisabled}>补打</button>,
+}))
 vi.mock('@/components/shared/DataTable', () => ({
   default: ({ columns, data }: {
     columns: Array<{ key: string; render?: (value: unknown, row: unknown) => React.ReactNode }>
     data: unknown[]
   }) => <div>{data.map((row, index) => (
-    <div key={index} data-row-index={index}>{columns.filter(column => ['barcodeStatusKey', 'latestJob', 'printer'].includes(column.key)).map(column => (
+    <div key={index} data-row-index={index}>{columns.filter(column => ['barcodeStatusKey', 'latestJob', 'printer', 'action'].includes(column.key)).map(column => (
       <div key={column.key} data-column-key={column.key}>{column.render?.(undefined, row)}</div>
     ))}</div>
   ))}</div>,
@@ -110,4 +118,22 @@ test('两个打印查询缓存标签各自保留原收货上下文，不能读�
   expect(count('[data-tab="B"]', '打印失败')).toBe('1')
   expect(count('[data-tab="A"]', '超时待确认')).toBe('0')
   expect(count('[data-tab="B"]', '超时待确认')).toBe('1')
+})
+
+test('出库箱贴分列显示有效性与打印结果，旧服务缺箱状态不能发起补打', () => {
+  render('?category=outbound')
+  const cell = (index: number, key: string) =>
+    host.querySelector(`[data-row-index="${index}"] [data-column-key="${key}"]`)
+  const disabled = (index: number) => cell(index, 'action')?.querySelector('button')?.disabled
+  expect(cell(7, 'barcodeStatusKey')?.textContent).toContain('箱贴已失效')
+  expect(cell(7, 'barcodeStatusKey')?.textContent).toContain('请重新封箱')
+  expect(cell(7, 'latestJob')?.textContent).toBe('已打印')
+  expect(disabled(7)).toBe(true)
+  expect(cell(8, 'barcodeStatusKey')?.textContent).toContain('已封箱')
+  expect(disabled(8)).toBe(false)
+  expect(cell(9, 'barcodeStatusKey')?.textContent).toContain('箱状态待核实')
+  expect(disabled(9)).toBe(true)
+  expect(cell(10, 'barcodeStatusKey')?.textContent).toContain('箱子已作废')
+  expect(cell(10, 'latestJob')?.textContent).toBe('已取消')
+  expect(disabled(10)).toBe(true)
 })

@@ -253,7 +253,7 @@ test('Wave2: print-jobs 事务内解析打印机与模板全面透传 conn，零
   const mockConn = {
     async query(sql) {
       connQueries.push(sql)
-      if (sql.includes('FROM printer_bindings')) return [[{ printer_id: 7, warehouse_id: 1 }]]
+      if (sql.includes('FROM printer_bindings')) return [[{ printer_id: 7, warehouse_id: 1, status: 1, online: 1 }, { printer_id: 8, warehouse_id: 1, status: 1, online: 1 }]]
       if (sql.includes('FROM printer_health_stats')) return [[]]
       if (sql.includes('FROM print_clients')) return [[{ id: 7, last_seen: new Date() }]]
       if (sql.includes('FROM print_jobs')) return [[]]
@@ -279,7 +279,9 @@ test('Wave2: print-jobs 事务内解析打印机与模板全面透传 conn，零
   const zpl = await tplMod.getLabelZplFromDefaultTemplate(6, { code: 'I000001' }, mockConn)
   assert.match(zpl, /I000001/)
   assert.equal(poolTouched, false)
-  assert.ok(connQueries.length >= 5)
+  for (const table of ['printer_bindings', 'print_clients', 'print_jobs', 'printer_health_stats', 'print_templates']) {
+    assert.ok(connQueries.some(sql => sql.includes(table)), table)
+  }
 })
 
 test('Wave2: oplogs.findAll 空 keyword 不拼 LIKE 也不拼 %undefined%，packages.getByBarcode 与 reports.query 消除全表扫描反模式', async () => {
@@ -299,7 +301,10 @@ test('Wave2: oplogs.findAll 空 keyword 不拼 LIKE 也不拼 %undefined%，pack
   assert.ok(oplogSqls.every(q => !q.sql.includes('LIKE') && !JSON.stringify(q.params).includes('undefined')))
 
   const pkgSrc = fs.readFileSync(path.join(ROOT, 'backend/src/modules/packages/packages.service.js'), 'utf8')
-  assert.match(pkgSrc, /WHERE ref_type = 'package' AND ref_id IN \(\$\{allPkgIds/)
+    .replace(/^\s*\/\/[^\n]*$/gm, '')
+  const { CURRENT_PACKAGE_LABEL_SQL } = require('../backend/src/modules/packages/package-label')
+  assert.match(CURRENT_PACKAGE_LABEL_SQL, /ref_type = 'package'.*job_type = 'package_label'.*package_label_invalidated_at IS NULL/)
+  assert.match(pkgSrc, /WHERE \$\{CURRENT_PACKAGE_LABEL_SQL\} AND ref_id IN \(\$\{allPkgIds/)
 
   const reportsSrc = fs.readFileSync(path.join(ROOT, 'backend/src/modules/reports/reports.query.js'), 'utf8')
   assert.doesNotMatch(reportsSrc, /TIMESTAMPDIFF\(MINUTE,\s*j\.updated_at,\s*NOW\(\)\)/)

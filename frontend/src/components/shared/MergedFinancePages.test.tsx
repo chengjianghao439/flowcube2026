@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { act } from 'react'
+import { webcrypto } from 'node:crypto'
 import { createRoot, type Root } from 'react-dom/client'
 import { MemoryRouter, useNavigate, type NavigateFunction } from 'react-router-dom'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
@@ -15,12 +16,13 @@ import { PERMISSIONS as P } from '@/lib/permission-codes'
 
 vi.mock('@/api/finance', async importOriginal => ({
   ...await importOriginal<typeof import('@/api/finance')>(),
-  getAccountsApi: vi.fn(async () => ({ list: [], summary: { totalBalance: 0, accountCount: 0 } })),
+  getAccountsApi: vi.fn(async () => ({ list: [], summary: { totalBalance: 0, accountCount: 0 }, fundRequestVersion: 1 })),
   getActiveAccountsApi: vi.fn(async () => []),
   getAccountTransactionsApi: vi.fn(async () => ({ list: [], summary: { inAmount: 0, outAmount: 0 }, pagination: { total: 0 } })),
   createAccountApi: vi.fn(),
 }))
 let root: Root, host: HTMLDivElement, qc: QueryClient, navigate: NavigateFunction
+const previousLocks = Object.getOwnPropertyDescriptor(navigator, 'locks')
 function RouterObserver() { navigate = useNavigate(); return null }
 async function settle() {
   // 路由外壳与首次子页各一层lazy，逐次让Suspense提交后再等待下一层。
@@ -48,9 +50,16 @@ beforeEach(() => {
 afterEach(async () => {
   await act(async () => root.unmount()); host.remove(); qc.clear(); disposeWorkspaceHistoryGuard()
   useAuthStore.getState().logout()
+  if (previousLocks) Object.defineProperty(navigator, 'locks', previousLocks)
+  else Reflect.deleteProperty(navigator, 'locks')
+  vi.unstubAllGlobals()
 })
 
 test('真实资金表单切子页保持输入和未决提交；隐藏页不重新读，首次不取其余子页', async () => {
+  vi.stubGlobal('crypto', webcrypto)
+  Object.defineProperty(navigator, 'locks', { configurable: true, value: {
+    request: async (_name: string, _options: LockOptions, run: (lock: object) => unknown) => run({}),
+  } })
   let finish!: (result: { id: number; code: string }) => void
   vi.mocked(createAccountApi).mockImplementation(() => new Promise(resolve => { finish = resolve }))
   await act(async () => root.render(<QueryClientProvider client={qc}><MemoryRouter initialEntries={['/finance/accounts?keyword=old']}><RouterObserver /><KeepAliveOutlet /></MemoryRouter></QueryClientProvider>))
@@ -70,7 +79,7 @@ test('真实资金表单切子页保持输入和未决提交；隐藏页不重�
   expect(document.querySelector<HTMLInputElement>('input[placeholder="如：工商银行基本户"]')?.value).toBe('未保存账户')
   await click('保存')
   expect(createAccountApi).toHaveBeenCalledTimes(1)
-  expect(createAccountApi).toHaveBeenCalledWith(expect.objectContaining({ name: '未保存账户' }))
+  expect(createAccountApi).toHaveBeenCalledWith(expect.objectContaining({ name: '未保存账户' }), expect.any(String))
   await act(async () => navigate('/finance/transactions?keyword=other')); await settle()
   await act(async () => navigate('/finance/accounts?keyword=old')); await settle()
   expect(document.querySelector('[role="dialog"]')?.textContent).toContain('保存中…')

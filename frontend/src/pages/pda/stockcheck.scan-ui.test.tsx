@@ -5,38 +5,58 @@ import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import PdaStockcheckPage from './stockcheck'
 import { useAuthStore } from '@/store/authStore'
+import { getApiClientBaseURL, setApiClientBaseURL } from '@/api/client'
+import { clearDeviceBinding, saveDeviceCredential, saveDeviceSession } from '@/lib/pdaDeviceBinding'
 import type { User } from '@/types'
 
-const inventory = vi.hoisted(() => ({ container: vi.fn(), run: vi.fn(), history: [] as Array<Record<string, unknown>>, surplus: [] as Array<Record<string, unknown>>, actualQty: null as number | null }))
+const inventory = vi.hoisted(() => ({
+  container: vi.fn(), run: vi.fn(), refetch: vi.fn(), warn: vi.fn(), err: vi.fn(), location: vi.fn(),
+  byLocation: false, locked: false, counted: false,
+  history: [] as Array<Record<string, unknown>>, surplus: [] as Array<Record<string, unknown>>,
+  countedLocationIds: [] as number[],
+  actualQty: null as number | null, itemVersion: 'item-start', locVersion: 'loc-start',
+  lastError: '', readError: false, readStatus: 0, queryKey: [] as unknown[],
+}))
 vi.mock('@/api/inventory', () => ({ getContainerByBarcodeApi: inventory.container }))
+vi.mock('@/api/locations', () => ({ getLocationByCodeApi: inventory.location }))
+function currentDetail() {
+  return {
+    id: 1, checkNo: 'PD001', warehouseId: 1, warehouseName: '主仓',
+    scopeType: inventory.byLocation ? 'location' : 'manual', status: 1, emptyLocationVersion: 'empty-after-refresh',
+    scopeLocations: [{
+      counted: inventory.counted, hasLockedContainers: inventory.locked,
+      id: 10, code: 'A01-01', name: 'A区1层', formalVersion: inventory.locVersion,
+      expectedContainers: [{
+        containerId: 7, barcode: 'I000007', productId: 3, productCode: 'P000003',
+        productName: '测试商品', unit: '个', remainingQty: 2, individual: false, containerKind: 'inventory',
+      }],
+    }],
+    items: [{
+      hasLockedContainers: inventory.locked,
+      countedLocationIds: inventory.countedLocationIds,
+      id: 7, formalVersion: inventory.itemVersion, productId: 3, productCode: 'P000003', productName: '测试商品',
+      bookQty: 2, unit: '个', bookContainerCount: 1, actualQty: inventory.actualQty, surplusEntries: inventory.surplus,
+      scans: inventory.history, scannedContainerCount: inventory.history.length,
+    }],
+  }
+}
 vi.mock('@tanstack/react-query', async (importOriginal) => ({
   ...await importOriginal<typeof import('@tanstack/react-query')>(),
-  useQuery: () => ({
-    data: {
-      id: 1, checkNo: 'PD001', warehouseId: 1, warehouseName: '主仓',
-      scopeLocations: [{
-        id: 10, code: 'A01-01', name: 'A区1层', formalVersion: 'loc-start',
-        expectedContainers: [{
-          containerId: 7, barcode: 'I000007', productId: 3, productCode: 'P000003',
-          productName: '测试商品', unit: '个', remainingQty: 2, individual: false, containerKind: 'inventory',
-        }],
-      }],
-      items: [{
-        id: 7, formalVersion: 'item-start', productId: 3, productCode: 'P000003', productName: '测试商品',
-        bookQty: 2, unit: '个', bookContainerCount: 1, actualQty: inventory.actualQty, surplusEntries: inventory.surplus,
-        scans: inventory.history, scannedContainerCount: inventory.history.length,
-      }],
-    },
-    isLoading: false,
-    refetch: vi.fn(),
-  }),
+  useQuery: ({ queryKey }: { queryKey: unknown[] }) => {
+    inventory.queryKey = queryKey
+    if (queryKey[0] === 'pda-stockcheck-pending') return { data: [], refetch: inventory.refetch }
+    return { data: currentDetail(), isLoading: false, isError: inventory.readError, error: { status: inventory.readStatus }, refetch: inventory.refetch }
+  },
 }))
 vi.mock('@/hooks/useCriticalPdaAction', () => ({
-  useCriticalPdaAction: () => ({ submitBlocked: false, phase: 'idle', run: inventory.run }),
+  useCriticalPdaAction: () => ({
+    submitBlocked: false, phase: inventory.lastError ? 'failed' : 'idle', run: inventory.run,
+    lastErrorMessage: inventory.lastError, clearError: () => { inventory.lastError = '' },
+  }),
 }))
 vi.mock('@/hooks/useProductQtyPolicies', () => ({ useProductQtyPolicies: () => () => false }))
 vi.mock('@/hooks/usePdaFeedback', () => ({
-  usePdaFeedback: () => ({ flash: null, ok: vi.fn(), err: vi.fn() }),
+  usePdaFeedback: () => ({ flash: null, ok: vi.fn(), err: inventory.err, warn: inventory.warn, clear: vi.fn() }),
 }))
 
 let host: HTMLDivElement
@@ -46,7 +66,18 @@ beforeEach(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
   inventory.history = []
   inventory.surplus = []
+  inventory.countedLocationIds = []
   inventory.actualQty = null
+  inventory.byLocation = inventory.locked = inventory.counted = false
+  inventory.err.mockReset()
+  inventory.location.mockReset()
+  inventory.itemVersion = 'item-start'
+  inventory.locVersion = 'loc-start'
+  inventory.lastError = ''
+  inventory.readError = false
+  inventory.readStatus = 0
+  inventory.warn.mockReset()
+  inventory.refetch.mockReset().mockImplementation(async () => ({ data: currentDetail(), isError: inventory.readError }))
   inventory.run.mockReset().mockResolvedValue(undefined)
   inventory.container.mockReset().mockResolvedValue({
     barcode: 'I000007', productId: 3, containerStatus: 'stored', individual: false, remainingQty: 2, containerKind: 'inventory',
@@ -59,6 +90,22 @@ beforeEach(() => {
 afterEach(async () => {
   await act(async () => { root.unmount() })
   host.remove()
+})
+
+test.each([
+  [[], '盘点进度'],
+  [['stockcheck.update'], '扫码盘点'],
+  [['stockcheck.approve'], '盘点审批'],
+  [['stockcheck.submit'], '盘点任务'],
+] as const)('盘点列表用实际岗位标题 %j', async (permissions, title) => {
+  const prev = useAuthStore.getState().user
+  try {
+    useAuthStore.setState({ user: { id: 5, roleId: 4, permissions: ['stockcheck.view', 'pda.warehouse.execute', ...permissions] } as User })
+    await act(async () => { root.render(<MemoryRouter initialEntries={['/pda/stockcheck']}><PdaStockcheckPage /></MemoryRouter>) })
+    expect(host.querySelector('h1')?.textContent).toBe(title)
+  } finally {
+    await act(async () => useAuthStore.setState({ user: prev }))
+  }
 })
 
 async function openCheckDetail() {
@@ -248,4 +295,266 @@ test('按库位盘点模式：扫入系统记录在其它库位的条码自动�
   expect(meta.locationId).toBe(10)
   expect(meta).toMatchObject({ expectedFormalVersion: 'loc-start' })
   expect(meta.requestBody.scans).toEqual([{ barcode: 'I000077', countedQty: 2, expectedScanVersion: 'original-box' }])
+})
+
+const submittedBox = (barcode: string, countedQty: number, scannedLocationId = 10) => ({
+  barcode, countedQty, scannedLocationId, scannedLocationCode: scannedLocationId === 10 ? 'A01-01' : 'B02-03',
+  individual: false, containerBookQty: 8, formalVersion: `box-${countedQty}`,
+})
+
+function rejectVersion() {
+  inventory.run.mockImplementationOnce(async () => {
+    inventory.lastError = '同事已更新正式盘点结果'
+    throw Object.assign(new Error(inventory.lastError), { status: 409, code: 'FORMAL_SCANS_CHANGED' })
+  })
+}
+
+function button(label: string) {
+  const match = [...host.querySelectorAll('button')].find(b => b.textContent?.includes(label))
+  expect(match, label).toBeDefined()
+  return match!
+}
+
+async function click(label: string) {
+  await act(async () => { button(label).click() })
+}
+
+test.each(['商品', '库位'])('库位抽盘按%s录入时拒绝范围外的同商品条码', async mode => {
+  inventory.byLocation = true
+  await openCheckDetail()
+  if (mode === '商品') await click('按商品')
+  await click(mode === '商品' ? '测试商品' : 'A01-01')
+  inventory.container.mockResolvedValueOnce({
+    barcode: 'I000077', productId: 3, warehouseId: 1, locationId: 22, locationCode: 'B02-03',
+    containerStatus: 'stored', individual: false, remainingQty: 7, containerKind: 'inventory',
+  })
+  await click('手动输入')
+  await submitManualBarcode(host.querySelector<HTMLInputElement>('[data-scanner-manual="true"]')!, 'I000077')
+  expect(inventory.err).toHaveBeenCalledWith(expect.stringContaining('不在本次抽盘范围'))
+  expect(inventory.run).not.toHaveBeenCalled()
+})
+
+test('库位抽盘只允许进入所选库位，明确空盘显示已核对', async () => {
+  inventory.byLocation = inventory.counted = true
+  inventory.location.mockResolvedValueOnce({ id: 22, code: 'B02-03', warehouseId: 1 })
+  await openCheckDetail()
+  expect(button('A01-01').textContent).toContain('已核对')
+  await click('手动输入')
+  await submitManualBarcode(host.querySelector<HTMLInputElement>('[data-scanner-manual="true"]')!, 'B02-03')
+  expect(inventory.err).toHaveBeenCalledWith(expect.stringContaining('不在本次抽盘范围'))
+  expect(host.textContent).not.toContain('提交库位 B02-03')
+})
+
+test('扫码进入列表外空库位，串位提交沿用本单刷新后的空位版本', async () => {
+  inventory.location.mockResolvedValueOnce({ id: 22, code: 'B02-03', warehouseId: 1 })
+  inventory.container.mockResolvedValueOnce({
+    barcode: 'I000007', productId: 3, warehouseId: 1, locationId: 10, locationCode: 'A01-01',
+    containerStatus: 'stored', individual: false, remainingQty: 2, containerKind: 'inventory',
+  })
+  await openCheckDetail()
+  await click('按库位')
+  for (const code of ['B02-03', 'I000007']) {
+    await click('手动输入')
+    await submitManualBarcode(host.querySelector<HTMLInputElement>('[data-scanner-manual="true"]')!, code)
+  }
+  await click('提交库位 B02-03')
+  expect(inventory.run.mock.calls[0][1]).toMatchObject({ locationId: 22, expectedFormalVersion: 'empty-after-refresh' })
+})
+
+test('锁箱提示暂缓送审，不能用未扫数量预告盘亏', async () => {
+  inventory.locked = true
+  await openCheckDetail()
+  expect(host.textContent).toContain('拣货占用')
+  await click('测试商品')
+  expect(button('核对零实盘').disabled).toBe(true)
+  expect(host.textContent).not.toContain('按 0 提交将计入盘亏')
+})
+
+function qtyField(mode: string, barcode = 'I000007') {
+  return host.querySelector<HTMLInputElement>(`[aria-label="${barcode} ${mode === '库位' ? '库位' : ''}实盘数量"]`)!
+}
+
+async function startDraft(mode: string) {
+  inventory.history = [submittedBox('I000007', 4), submittedBox('I000009', 3)]
+  await openCheckDetail()
+  if (mode === '库位') await click('按库位')
+  await click(mode === '商品' ? '测试商品' : 'A01-01')
+  await act(async () => {
+    const input = qtyField(mode)
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, '5')
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+}
+
+test.each(['商品', '库位'])('按%s轮询后仍以打开时版本提交，冲突时展示本机与正式值，经核对才更新版本', async mode => {
+  await startDraft(mode)
+  inventory.history = [submittedBox('I000007', 6), submittedBox('I000008', 1), submittedBox('I000009', 2)]
+  inventory.itemVersion = inventory.locVersion = 'reviewed'
+  await openCheckDetail()
+  expect(qtyField(mode).value).toBe('5')
+  rejectVersion()
+  const submit = mode === '商品' ? '提交本商品' : '提交库位'
+  await click(submit)
+  expect(inventory.run.mock.calls[0][1].expectedFormalVersion).toBe(mode === '商品' ? 'item-start' : 'loc-start')
+  expect(qtyField(mode).value).toBe('5')
+  expect(button(submit).disabled).toBe(true)
+  expect(host.textContent).toContain('已提交 6')
+  expect(host.textContent).toContain('本机 5')
+  expect(host.textContent).toContain('I000008')
+  expect(host.textContent).not.toContain('本次提交失败')
+  expect(inventory.warn).not.toHaveBeenCalled()
+  inventory.itemVersion = inventory.locVersion = 'after-review'
+  inventory.history = [submittedBox('I000007', 7)]
+  await openCheckDetail()
+  await click('继续本机')
+  expect(qtyField(mode).value).toBe('5')
+  expect(qtyField(mode, 'I000008').value).toBe('1')
+  expect(inventory.run).toHaveBeenCalledTimes(1)
+  await click(submit)
+  expect(inventory.run.mock.calls[1][1]).toMatchObject({
+    expectedFormalVersion: 'reviewed',
+    requestBody: { scans: [
+      { barcode: 'I000007', countedQty: 5, ...(mode === '库位' ? { expectedScanVersion: 'box-6' } : {}) },
+      { barcode: 'I000009', countedQty: 2 },
+      { barcode: 'I000008', countedQty: 1 },
+    ] },
+  })
+})
+
+test.each(['商品', '库位'])('按%s冲突后读取失败仍保留输入，重试只读取，载入最新不自动提交', async mode => {
+  await startDraft(mode)
+  rejectVersion()
+  inventory.readError = true
+  inventory.history = [submittedBox('I000007', 6)]
+  const submit = mode === '商品' ? '提交本商品' : '提交库位'
+  await click(submit)
+  expect(qtyField(mode)?.value).toBe('5')
+  expect(button(submit).disabled).toBe(true)
+  inventory.readError = false
+  await click('重新读取')
+  expect(inventory.refetch).toHaveBeenCalledTimes(2)
+  expect(qtyField(mode).value).toBe('5')
+  await click('载入最新')
+  expect(qtyField(mode).value).toBe('6')
+  expect(inventory.run).toHaveBeenCalledTimes(1)
+})
+
+test.each(['整品已盘零', '原箱已盘零', '异位已扫'])('跨库位冲突后只在核对后采用新版本（%s）', async mode => {
+  await openCheckDetail()
+  await click('按库位')
+  await click('A01-01')
+  inventory.container.mockResolvedValueOnce({
+    barcode: 'I000077', productId: 3, warehouseId: 1, locationId: 22, locationCode: 'B02-03',
+    containerStatus: 'stored', individual: false, remainingQty: 2, containerKind: 'inventory',
+  })
+  await click('手动输入')
+  await submitManualBarcode(host.querySelector<HTMLInputElement>('[data-scanner-manual="true"]')!, 'I000077')
+  inventory.actualQty = mode === '整品已盘零' ? 0 : 1
+  inventory.history = mode === '异位已扫' ? [submittedBox('i000077', 1, 22)] : []
+  if (mode === '原箱已盘零') {
+    inventory.countedLocationIds = [22]
+    inventory.surplus = [{ id: 1, barcode: 'I000088', qty: 1, locationId: 22, locationCode: 'B02-03' }]
+  }
+  rejectVersion()
+  await click('提交库位')
+  expect(inventory.run.mock.calls[0][1].requestBody.scans[0].expectedScanVersion).toBeUndefined()
+  expect(qtyField('库位', 'I000077')?.value).toBe('2')
+  const notice = host.querySelector('[role="alert"]')
+  expect(notice?.textContent).toContain(mode === '异位已扫' ? 'B02-03' : mode)
+  await click('继续本机')
+  await click('提交库位')
+  expect(inventory.run.mock.calls[1][1].requestBody.scans).toEqual([
+    { barcode: 'I000077', countedQty: 2, expectedScanVersion: mode === '异位已扫' ? 'box-1' : 'zero' },
+  ])
+})
+
+const deviceSession = (warehouseId: number) => saveDeviceSession({
+  token: crypto.randomUUID(), warehouseId, expiresAt: null, scopes: [],
+})
+
+test.each(['账号', '重新登录', '切服', '切服后切回', '设备重新绑定', '换仓', '撤回作业权'])(
+  '%s后清除未提交盘点并隔离同号盘点详情，同仓心跳保留原稿',
+  async change => {
+    const { user, sessionGeneration } = useAuthStore.getState()
+    const base = getApiClientBaseURL()
+    useAuthStore.setState({ user: { id: 1, roleId: 1 } as User })
+    await saveDeviceCredential('SYNTHETIC', crypto.randomUUID())
+    await deviceSession(1)
+    try {
+      await startDraft('商品')
+      const key = inventory.queryKey
+      await act(async () => { await deviceSession(1) })
+      expect(qtyField('商品').value).toBe('5')
+      expect(inventory.queryKey).toEqual(key)
+      await act(async () => {
+        if (change === '账号') useAuthStore.getState().updateUser({ id: 2 })
+        if (change === '重新登录') useAuthStore.setState({ sessionGeneration: sessionGeneration + 1 })
+        if (change === '切服' || change === '切服后切回') setApiClientBaseURL('https://other.invalid/api')
+        if (change === '切服后切回') setApiClientBaseURL(base)
+        if (change === '设备重新绑定') {
+          await saveDeviceCredential('SYNTHETIC', crypto.randomUUID())
+          await deviceSession(1)
+        }
+        if (change === '换仓') await deviceSession(2)
+        if (change === '撤回作业权') useAuthStore.getState().updateUser({ roleId: 4, permissions: ['stockcheck.view', 'pda.warehouse.execute'] })
+      })
+      expect(qtyField('商品')).toBeNull()
+      expect(inventory.queryKey).not.toEqual(key)
+      expect(inventory.run).not.toHaveBeenCalled()
+    } finally {
+      await act(async () => {
+        useAuthStore.setState({ user, sessionGeneration })
+        setApiClientBaseURL(base)
+        await clearDeviceBinding()
+      })
+    }
+  },
+)
+
+test('放弃后重新进入同一商品，前一次冲突读取的迟到回包不覆盖新输入', async () => {
+  await startDraft('商品')
+  let release!: () => void
+  inventory.refetch.mockImplementationOnce(() => new Promise(resolve => {
+    release = () => resolve({ data: currentDetail(), isError: false })
+  }))
+  rejectVersion()
+  await click('提交本商品')
+  await click('商品列表')
+  await act(async () => {
+    const leave = [...document.body.querySelectorAll('button')].find(b => b.textContent === '放弃并返回')!
+    leave.click()
+  })
+  await click('测试商品')
+  inventory.history = [submittedBox('I000007', 6)]
+  await act(async () => { release() })
+  expect(qtyField('商品').value).toBe('4')
+  expect(host.textContent).not.toContain('继续本机')
+})
+
+test('后台读取明确拒绝仓库权限后，重新获准时不能恢复撤权前的草稿', async () => {
+  await startDraft('商品')
+  inventory.readStatus = 403
+  inventory.readError = true
+  await openCheckDetail()
+  expect(host.textContent).not.toContain('测试商品')
+  inventory.readError = false
+  await openCheckDetail()
+  expect(qtyField('商品')).toBeNull()
+  await click('测试商品')
+  expect(qtyField('商品').value).toBe('4')
+})
+
+test('非版本冲突的 409 保留原失败提示，不自动替换清单或刷新', async () => {
+  await startDraft('商品')
+  inventory.run.mockImplementationOnce(async () => {
+    inventory.lastError = '数量超过账面'
+    throw Object.assign(new Error(inventory.lastError), { status: 409, code: 'SCAN_OVER_COUNT' })
+  })
+  await click('提交本商品')
+  await openCheckDetail()
+  expect(host.textContent).toContain('本次提交失败')
+  expect(host.textContent).toContain('数量超过账面')
+  expect(host.textContent).not.toContain('继续本机')
+  expect(inventory.refetch).not.toHaveBeenCalled()
+  expect(qtyField('商品').value).toBe('5')
 })

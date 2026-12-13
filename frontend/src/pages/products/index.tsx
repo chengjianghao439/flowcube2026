@@ -10,7 +10,7 @@ import { QueryChips } from '@/components/shared/QueryChips'
 import PageHeader from '@/components/shared/PageHeader'
 import DataTable from '@/components/shared/DataTable'
 import ListSummary from '@/components/shared/ListSummary'
-import { QueryErrorState } from '@/components/shared/QueryErrorState'
+import { QueryErrorState, QueryRefreshError } from '@/components/shared/QueryErrorState'
 import CategoryPathDisplay from '@/components/shared/CategoryPathDisplay'
 import { Button } from '@/components/ui/button'
 import { SoftStatusLabel } from '@/components/shared/StatusBadge'
@@ -234,8 +234,9 @@ export default function ProductsPage() {
         onClearAll={clearAll}
       />
 
-      {isError ? <QueryErrorState error={error} onRetry={() => void refetch()} title="商品列表加载失败" /> : (
+      {isError && !data ? <QueryErrorState error={error} onRetry={() => void refetch()} title="商品列表加载失败" /> : (
         <>
+          {isError && <QueryRefreshError label="商品列表" fetching={isFetching} onRetry={() => void refetch()} />}
           <ProductsTable virtualized columns={cols} data={data?.list ?? EMPTY_PRODUCTS} loading={isLoading} isFetching={isFetching} rowKey="id" scrollLabel="商品管理表格" />
           {!isLoading && data && <ListSummary total={total} unit="件" loaded={data.list.length} truncated={Boolean((data as { truncated?: boolean }).truncated)} />}
         </>

@@ -2,6 +2,10 @@
 
 const { test } = require('node:test')
 const assert = require('node:assert/strict')
+const { readFileSync } = require('node:fs')
+const { createRequire } = require('node:module')
+const { setImmediate } = require('node:timers/promises')
+const vm = require('node:vm')
 const { LOCK_HIERARCHIES, recordLockAcquisition, resetLockOrder, lockInOrder } = require('../backend/src/utils/lockOrder')
 const { withTransaction, withIdempotentTransaction } = require('../backend/src/utils/tx')
 
@@ -25,6 +29,130 @@ function makeMockPool({ rollbackFails = false } = {}) {
   }
   return { pool, conn, events }
 }
+
+// 运行真实的设备服务、范围校验和事务封装。隔离数据库入口，变异仅作用于内存中的副本。
+function loadDeviceService(pool, events, omitRevokeConnection) {
+  function load(file, stubs, mutate = false) {
+    const filename = require.resolve(file)
+    const localRequire = createRequire(filename)
+    const mod = { exports: {} }
+    let source = readFileSync(filename, 'utf8')
+    if (mutate) {
+      const original = source.replace(/^\s*\/\/.*$/gm, '')
+      source = original.replace(/(await revokeSessions\(id, `设备状态改为 \$\{status\}`), conn\)/, '$1)')
+      assert.notEqual(source, original, '必须实际移除 setStatus 吊销时传入的连接')
+    }
+    vm.runInNewContext(source, {
+      module: mod,
+      require: id => Object.hasOwn(stubs, id) ? stubs[id] : localRequire(id),
+    }, { filename })
+    return mod.exports
+  }
+  const scope = load('../backend/src/utils/warehouseScope', { '../config/db': { pool } })
+  return load('../backend/src/modules/pda-devices/pda-devices.service', {
+    '../../config/db': { pool },
+    '../../utils/warehouseScope': scope,
+    '../../utils/operationRequest': {},
+    '../../utils/tx': {
+      withTransaction(fn, options) {
+        assert.equal(options?.pool, pool)
+        events.push('withTransaction')
+        return withTransaction(fn, options)
+      },
+    },
+  }, omitRevokeConnection)
+}
+
+function deviceTransaction({ status = 'active', moved = false, absent = false, failRevoke = false, omitConn = false } = {}) {
+  const { pool, conn, events } = makeMockPool()
+  const committed = { id: 41, warehouse_id: 7, status, active_sessions: 1 }
+  const pending = { ...committed }
+  const failure = new Error('吊销已执行，返回结果前失败')
+  const revoke = async (row, event) => {
+    await setImmediate()
+    events.push(event)
+    const affectedRows = row.active_sessions
+    row.active_sessions = 0
+    if (failRevoke) throw failure
+    return [{ affectedRows }]
+  }
+  pool.query = async (sql, params) => {
+    assert.deepEqual([...params], [41])
+    if (/^UPDATE pda_device_sessions /.test(sql)) return revoke(committed, 'autocommit')
+    assert.match(sql, /FROM pda_devices d/)
+    events.push('pre-read')
+    return [[{ ...committed }]]
+  }
+  conn.query = async (sql, params) => {
+    if (/^UPDATE pda_devices SET status/.test(sql)) {
+      events.push('status')
+      assert.equal(params[1], 41)
+      const changed = pending.status !== params[0]
+      pending.status = params[0]
+      return [{ affectedRows: Number(changed) }]
+    }
+    assert.deepEqual([...params], [41])
+    if (/FOR UPDATE/.test(sql)) {
+      assert.match(sql, /FROM pda_devices WHERE id = \? AND deleted_at IS NULL FOR UPDATE/)
+      events.push('lock')
+      if (moved) pending.warehouse_id = 8
+      return [absent ? [] : [{ ...pending }]]
+    }
+    if (/^UPDATE pda_device_sessions /.test(sql)) return revoke(pending, 'revoke')
+    assert.match(sql, /FROM pda_devices d/)
+    events.push('read')
+    return [[{ ...pending }]]
+  }
+  conn.commit = async () => {
+    events.push('commit')
+    Object.assign(committed, pending)
+  }
+  const service = loadDeviceService(pool, events, omitConn)
+  return { change: next => service.setStatus(41, next, [7]), committed, events, failure }
+}
+
+const deviceLock = ['pre-read', 'withTransaction', 'getConnection', 'begin', 'lock']
+
+test('PDA 设备状态更新只借一次事务连接，重复停用与报废也吊销，启用保留原票', async () => {
+  for (const [from, to] of [['active', 'disabled'], ['disabled', 'disabled'], ['active', 'retired'], ['disabled', 'active']]) {
+    const { change, committed, events } = deviceTransaction({ status: from })
+    const result = await change(to)
+    await setImmediate()
+    const enable = to === 'active'
+    assert.deepEqual(events, [...deviceLock, 'status', ...(enable ? [] : ['revoke']), 'read', 'commit', 'release'])
+    assert.equal(result.status, to)
+    assert.equal(committed.status, to)
+    assert.equal(result.revokedSessions, enable ? 0 : 1)
+    assert.equal(result.activeSessions, enable ? 1 : 0)
+    assert.equal(committed.active_sessions, result.activeSessions)
+  }
+})
+
+test('停用预读后改仓或删除，锁后复核失败即回滚，不能先写再靠详情查询拒绝', async () => {
+  for (const [opts, error] of [[{ moved: true }, { statusCode: 403, code: 'WAREHOUSE_SCOPE_DENIED' }], [{ absent: true }, { statusCode: 404 }]]) {
+    const { change, events } = deviceTransaction(opts)
+    await assert.rejects(change('disabled'), error)
+    assert.deepEqual(events, [...deviceLock, 'rollback', 'release'])
+  }
+})
+
+test('吊销写入后失败只回滚一次，不遗留独立提交或迟到写入，漏传 conn 的变异必须被抓到', async () => {
+  async function run(omitConn) {
+    const tx = deviceTransaction({ failRevoke: true, omitConn })
+    await assert.rejects(tx.change('disabled'), err => err === tx.failure)
+    await setImmediate()
+    return tx
+  }
+  function assertRolledBack({ committed, events }) {
+    assert.equal(committed.status, 'active')
+    assert.equal(committed.active_sessions, 1, '吊销脱离事务')
+    assert.deepEqual(events, [...deviceLock, 'status', 'revoke', 'rollback', 'release'])
+  }
+  assertRolledBack(await run(false))
+  const mutant = await run(true)
+  assert.deepEqual(mutant.events, [...deviceLock, 'status', 'autocommit', 'rollback', 'release'])
+  assert.throws(() => assertRolledBack(mutant), /吊销脱离事务/)
+})
 
 test('withTransaction 正常提交、异常回滚且不吞原始错误、并支持嵌套复用 conn', async () => {
   const ok = makeMockPool()

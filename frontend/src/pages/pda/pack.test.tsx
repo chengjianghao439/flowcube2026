@@ -7,13 +7,22 @@
  *     （重挂后 activePackageId 可能已指向别的箱子，不能让界面当前状态替代原目标）；
  *  2. 恢复成功后按回执区分「**本次增量**」与该来源的「**累计量**」，不能说成同一个数。
  *
- * 不扩公共 hook：这里只 mock 掉 `useCriticalPdaAction`，验证页面侧的使用方式。
+ * 页面模拟关键操作钩子，封箱与补打使用真实回执查询逻辑。另有恢复测试覆盖钩子本身。
  */
-import { act } from 'react'
+import { act, useState } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
+
+import { releasePrintJobsApi } from '@/api/print-jobs'
+import { readPackageReceipt } from '@/lib/pdaPackRecovery'
+import type { PendingRequestRecord } from '@/hooks/usePendingRequests'
+
+type PackFixture = Pick<PendingRequestRecord, 'action' | 'requestKey'> & Partial<PendingRequestRecord>
+const lookup = (record: PackFixture) => readPackageReceipt({
+  label: '箱贴', createdAt: '2026-12-13T00:00:00Z', ...record,
+})
 
 const st = vi.hoisted(() => ({
   blocked: false,
@@ -33,11 +42,10 @@ const st = vi.hoisted(() => ({
   finalizeMeta: null as Record<string, unknown> | null,
   /** `getOperationRequestStatusApi` 的返回：null 表示 not_found */
   opStatus: null as Record<string, unknown> | null,
-  finishResolve: null as null | ((c: unknown) => Promise<{ effective: boolean; data?: unknown } | null | undefined>),
   /** 页面注册给各关键操作的 action 名（用于断言「不随 taskId 漂移」） */
   seenActions: [] as string[],
   /** `usePendingRequests` 暴露的既有记录（用于验证「旧版 scoped finish 记录仍可见」） */
-  pendingRecords: [] as Record<string, unknown>[],
+  pendingRecords: [] as PackFixture[],
   feedback: [] as { kind: string; text: string }[],
   scannerDisabled: false,
   scannerOnScan: null as null | ((code: string) => void),
@@ -47,7 +55,6 @@ const st = vi.hoisted(() => ({
   /** 箱贴打印 / 完成打包的 hook 回调（C4） */
   printSubmitting: false,
   printOnConfirmed: null as null | ((d: unknown, c: { recovered: boolean }) => Promise<void>),
-  printResolve: null as null | ((c: unknown) => Promise<{ effective: boolean; data?: unknown } | null | undefined>),
   /** `getOperationRequestStatusApi` 每次查询用的 action（断言恢复用的是 scoped 箱维 action） */
   opActions: [] as string[],
   finalizeSubmitBlocked: false,
@@ -94,7 +101,6 @@ vi.mock('@/hooks/useCriticalPdaAction', () => ({
     }
     // 完成箱子的 action 带 taskId 后缀（`package.finish.<taskId>`），按前缀匹配
     if (String(opts.action).startsWith('package.finish')) {
-      st.finishResolve = (opts as { resolveServerState?: typeof st.finishResolve }).resolveServerState ?? null
       st.finishOnConfirmed = (opts as { onConfirmed?: typeof st.finishOnConfirmed }).onConfirmed ?? null
       // 模拟真实 hook 的关键行为：**按 action 名**在既有记录里匹配 —— 这正是
       // 「旧版 scoped 记录若沿用原 action 就仍能被找到」的机制所在。
@@ -112,7 +118,6 @@ vi.mock('@/hooks/useCriticalPdaAction', () => ({
     // 箱贴打印（C4）：action 是 base `package.print-label`（旧版为 `package.print.<taskId>`，按前缀匹配）
     if (String(opts.action).startsWith('package.print')) {
       st.printOnConfirmed = opts.onConfirmed ?? null
-      st.printResolve = (opts as { resolveServerState?: typeof st.printResolve }).resolveServerState ?? null
       const matched = st.pendingRecords.find(r => r.action === opts.action) ?? null
       return {
         ...base,
@@ -167,13 +172,22 @@ vi.mock('@/hooks/usePendingRequests', () => ({
 }))
 
 vi.mock('@/hooks/usePdaFeedback', () => ({
-  usePdaFeedback: () => ({
-    flash: null,
-    ok: (t: string) => { st.feedback.push({ kind: 'ok', text: t }) },
-    warn: (t: string) => { st.feedback.push({ kind: 'warn', text: t }) },
-    err: (t: string) => { st.feedback.push({ kind: 'err', text: t }) },
-  }),
+  usePdaFeedback() {
+    const [flash, setFlash] = useState<{ type: string; msg: string } | null>(null)
+    function show(kind: string, text: string) {
+      st.feedback.push({ kind, text })
+      setFlash({ type: kind, msg: text })
+    }
+    return {
+      flash,
+      ok: (text: string) => show('ok', text),
+      warn: (text: string) => show('warn', text),
+      err: (text: string) => show('err', text),
+    }
+  },
 }))
+
+vi.mock('@/api/print-jobs', () => ({ releasePrintJobsApi: vi.fn() }))
 
 vi.mock('@/api/packages', () => ({
   // 有一个打包中的箱子：页面会自动把它设为 activePackageId，扫码条才会渲染出来
@@ -262,7 +276,6 @@ beforeEach(() => {
   st.pkgPrintKey = 'no_job'
   st.finalizeMeta = null
   st.opStatus = null
-  st.finishResolve = null
   st.seenActions = []
   st.pendingRecords = []
   st.feedback = []
@@ -272,7 +285,6 @@ beforeEach(() => {
   st.taskStatus = 5
   st.printSubmitting = false
   st.printOnConfirmed = null
-  st.printResolve = null
   st.opActions = []
   st.finalizeSubmitBlocked = false
   st.finalizeSubmitting = false
@@ -445,21 +457,17 @@ test('C3 完成箱子恢复：列表 status=2 不能当本次成功，必须靠�
   st.opStatus = { status: 'not_found', data: null }
   mount()
   await act(async () => { await new Promise(r => setTimeout(r, 0)) })
-  expect(st.finishResolve).toBeTruthy()
 
-  const res = await st.finishResolve!({ record: { requestKey: 'k9', metadata: { taskId: 42, packageId: 8 } } })
-  expect(res?.effective).toBe(false)
+  await expect(lookup({ action: 'package.finish', requestKey: 'k9', metadata: { taskId: 42, packageId: 8 } })).resolves.toMatchObject({ status: 'not_found' })
 })
 
 test('C3 完成箱子恢复：原键回执 success 才判本次成功', async () => {
   st.pkgStatus = 2
-  st.opStatus = { status: 'success', data: { id: 8, allPackagesDone: true }, resourceId: 8 }
+  st.opStatus = { status: 'success', data: { id: 8, warehouseTaskId: 42, allPackagesDone: true }, resourceId: 8 }
   mount()
   await act(async () => { await new Promise(r => setTimeout(r, 0)) })
-  expect(st.finishResolve).toBeTruthy()
 
-  const res = await st.finishResolve!({ record: { requestKey: 'k9b', metadata: { taskId: 42, packageId: 8 } } })
-  expect(res?.effective).toBe(true)
+  await expect(lookup({ action: 'package.finish', requestKey: 'k9b', metadata: { taskId: 42, packageId: 8 } })).resolves.toMatchObject({ status: 'success' })
 })
 
 test('C3 完成箱子恢复：注册的 action 不绑 taskId（否则换任务重挂就找不到原 pending）', async () => {
@@ -522,16 +530,15 @@ test('C3 兼容旧版本 pending：action 后缀与 metadata.taskId 不一致时
   st.opStatus = { status: 'success', data: { id: 7 }, resourceId: 7 }
   mount()
   await act(async () => { await new Promise(r => setTimeout(r, 0)) })
-  const res = await st.finishResolve!({ record: st.pendingRecords[0] })
-  expect(res?.effective).toBe(false)
+  await expect(lookup(st.pendingRecords[0])).rejects.toThrow(/任务编号/)
+  expect(st.opActions).toHaveLength(0)
 })
 
 test('C3 完成箱子恢复：回执绑定的是别的资源时拒绝', async () => {
   st.opStatus = { status: 'success', data: { id: 9 }, resourceId: 9 }   // resourceId ≠ 原箱 8
   mount()
   await act(async () => { await new Promise(r => setTimeout(r, 0)) })
-  const res = await st.finishResolve!({ record: { requestKey: 'k9c', metadata: { taskId: 42, packageId: 8 } } })
-  expect(res?.effective).toBe(false)
+  await expect(lookup({ action: 'package.finish', requestKey: 'k9c', metadata: { taskId: 42, packageId: 8 } })).rejects.toThrow(/原箱/)
 })
 
 test('C3 成功提示：在别的任务页面查回原任务回执时，不把原任务的「全部完成」说成当前任务', async () => {
@@ -549,11 +556,23 @@ test('C3 成功提示：在别的任务页面查回原任务回执时，不把�
   expect(texts).not.toContain('本任务所有箱子已完成')
 })
 
-test('C3 成功提示：回执就是当前任务时才说「本任务全部完成」', async () => {
+test('C3 同一任务恢复的是历史封箱回执，箱子可能又开过，不能当成现在的结论', async () => {
+  mount()
+  await flush()
+  st.feedback = []
+  await act(async () => {
+    await st.finishOnConfirmed!({ id: 8, warehouseTaskId: 42, allPackagesDone: true }, { recovered: true })
+  })
+  expect(st.feedback).toHaveLength(1)
+  expect(st.feedback[0].text).toContain('原封箱记录')
+  expect(st.feedback[0].text).not.toContain('所有箱子已完成')
+})
+
+test('C3 当前任务的即时成功响应可说「本任务全部完成」', async () => {
   mount()
   await act(async () => { await new Promise(r => setTimeout(r, 0)) })
   await act(async () => {
-    await st.finishOnConfirmed!({ id: 8, warehouseTaskId: 42, allPackagesDone: true }, { recovered: true })
+    await st.finishOnConfirmed!({ id: 8, warehouseTaskId: 42, allPackagesDone: true }, { recovered: false })
   })
   const texts = st.feedback.map(f => f.text).join(' | ')
   expect(texts).toContain('本任务所有箱子已完成')
@@ -655,23 +674,91 @@ test('C4 箱贴成功反馈用原快照并说明「只是排队」，不谎称�
   expect(st.feedback.filter(f => f.kind === 'ok')).toHaveLength(0)
 })
 
+test.each([
+  [{ printQueued: true, printJobStatus: 3 }, '未进入打印队列'],
+  [{ printQueued: false, printJob: { status: 3, renderFailed: true } }, '箱贴生成失败'],
+])('封箱成功但打印失败时，不用旧版入队标记指引打印 %o', async (receipt, reason) => {
+  mount()
+  await flush()
+  st.feedback = []
+  await act(async () => {
+    await st.finishOnConfirmed!({ id: 8, warehouseTaskId: 42, printJobId: 99, ...receipt }, { recovered: true })
+  })
+  expect(st.feedback.some(f => f.kind === 'warn' && f.text.includes(reason))).toBe(true)
+  expect(st.feedback.some(f => f.text.includes('请点击') || f.text.includes('已入队'))).toBe(false)
+  expect(document.body.textContent).not.toContain('待手动打印箱贴')
+})
+
+test.each([true, false])('最后一箱缺机时，只保留未入队告警，恢复回执=%s', async recovered => {
+  mount()
+  await flush()
+  st.feedback = []
+  await act(async () => {
+    await st.finishOnConfirmed!({ id: 8, warehouseTaskId: 42, allPackagesDone: true, printJobStatus: 3, printQueued: false }, { recovered })
+  })
+  expect(st.feedback).toEqual([{ kind: 'warn', text: expect.stringContaining('未进入打印队列') }])
+})
+
+test('查到历史补打回执时只核对原记录，不宣称现在已入队', async () => {
+  mount()
+  await flush()
+  st.feedback = []
+  await act(async () => {
+    await st.printOnConfirmed!({ queued: true, job: { id: 77, refCode: 'L000777' } }, { recovered: true })
+  })
+  expect(st.feedback[0].text).toContain('77')
+  expect(st.feedback[0].text).not.toContain('已加入打印队列')
+})
+
+test('最新封箱和当前待打印任务匹配时保留打印入口', async () => {
+  st.customPackages = [{
+    id: 8, barcode: 'L000008', status: 2, statusName: '已完成', items: [],
+    printStatus: { key: 'awaiting_print', jobId: 99, label: '待打印' },
+  }]
+  mount()
+  await flush()
+  await act(async () => {
+    await st.finishOnConfirmed!({ id: 8, warehouseTaskId: 42, printJobId: 99, awaitingPrint: true }, { recovered: false })
+  })
+  expect(document.body.textContent).toContain('待手动打印箱贴')
+})
+
+test('旧的待打印回执不能给已重开的箱子挂上旧打印按钮', async () => {
+  mount()
+  await flush()
+  await act(async () => {
+    await st.finishOnConfirmed!({ id: 8, warehouseTaskId: 42, printJobId: 99, awaitingPrint: true }, { recovered: true })
+  })
+  expect(document.body.textContent).not.toContain('待手动打印箱贴')
+})
+
+test('查到原补打渲染失败时不谎报缺少打印机', async () => {
+  mount()
+  await flush()
+  st.feedback = []
+  await act(async () => {
+    await st.printOnConfirmed!({ queued: false, renderFailed: true }, { recovered: true })
+  })
+  expect(st.feedback[0]).toMatchObject({ kind: 'warn', text: expect.stringContaining('箱贴生成失败') })
+  expect(st.feedback[0].text).not.toContain('绑定打印机')
+})
+
 test('C4 箱贴恢复只认原键回执：列表说打印成功也不能判本次成功', async () => {
   mount()
   await flush()
-  expect(st.printResolve).toBeTruthy()
   const rec = {
     action: 'package.print-label', requestKey: 'k-pr', label: '箱贴打印',
     metadata: { taskId: 42, packageId: 8, packageBarcode: 'L000008' },
   }
   st.opStatus = { status: 'not_found' }
-  expect((await st.printResolve!({ record: rec }))?.effective).toBe(false)
+  await expect(lookup(rec)).resolves.toMatchObject({ status: 'not_found' })
 
-  st.opStatus = { status: 'success', resourceId: 8, data: { queued: true, job: { id: 9, refId: 8 } } }
-  expect((await st.printResolve!({ record: rec }))?.effective).toBe(true)
+  st.opStatus = { status: 'success', resourceId: 8, data: { queued: true, job: { id: 9, refType: 'package', refId: 8 } } }
+  await expect(lookup(rec)).resolves.toMatchObject({ status: 'success' })
 
   // 回执绑的是**别的箱**（历史跨箱错误回执的形态）：不据以恢复
-  st.opStatus = { status: 'success', resourceId: 7, data: { queued: true, job: { id: 9, refId: 7 } } }
-  expect((await st.printResolve!({ record: rec }))?.effective).toBe(false)
+  st.opStatus = { status: 'success', resourceId: 7, data: { queued: true, job: { id: 9, refType: 'package', refId: 7 } } }
+  await expect(lookup(rec)).rejects.toThrow(/原箱/)
 })
 
 test('C4 旧 scoped 箱贴记录：后缀是 taskId，与 packageId 不同也能按箱维 scoped 恢复', async () => {
@@ -684,8 +771,8 @@ test('C4 旧 scoped 箱贴记录：后缀是 taskId，与 packageId 不同也能
     metadata: { taskId: 41, packageId: 700, taskNo: 'WT041', packageBarcode: 'L000700' },
   }
   st.opActions = []
-  st.opStatus = { status: 'success', resourceId: 700, data: { queued: true, job: { id: 9, refId: 700 } } }
-  expect((await st.printResolve!({ record: rec }))?.effective).toBe(true)
+  st.opStatus = { status: 'success', resourceId: 700, data: { queued: true, job: { id: 9, refType: 'package', refId: 700 } } }
+  await expect(lookup(rec)).resolves.toMatchObject({ status: 'success' })
   // 恢复查询必须落到**箱维** scoped action（print-label 的幂等作用域是箱，不是任务）
   expect(st.opActions).toContain('package.print-label.700')
 })
@@ -697,12 +784,12 @@ test('C4 旧 scoped 箱贴记录后缀与 metadata.taskId 不一致时只阻断�
     action: 'package.print.42', requestKey: 'k-pr2', label: '箱贴打印',
     metadata: { taskId: 41, packageId: 700 },   // 后缀 42 ≠ taskId 41
   }
-  st.opStatus = { status: 'success', resourceId: 700, data: { queued: true, job: { id: 9, refId: 700 } } }
-  expect((await st.printResolve!({ record: rec }))?.effective).toBe(false)
+  st.opStatus = { status: 'success', resourceId: 700, data: { queued: true, job: { id: 9, refType: 'package', refId: 700 } } }
+  await expect(lookup(rec)).rejects.toThrow(/任务编号/)
 
   // 残缺（没有 taskId）同样不恢复
   const bare = { action: 'package.print.42', requestKey: 'k-pr3', label: '箱贴打印', metadata: { packageId: 700 } }
-  expect((await st.printResolve!({ record: bare }))?.effective).toBe(false)
+  await expect(lookup(bare)).rejects.toThrow(/任务编号/)
 })
 
 test('C4 旧合法箱贴记录（taskId≠packageId）仍能展示原目标定位', async () => {
@@ -779,6 +866,16 @@ test('C4 任务已推进到待出库但存在原键记录时，仍按只读事�
   expect(text).not.toContain('点击下方「新建箱子」开始打包')
 })
 
+test('未选任务时查到旧箱贴缺机回执，选单页仍显示未入队原因', async () => {
+  mount('/pda/pack')
+  await flush()
+  await act(async () => {
+    await st.printOnConfirmed!({ queued: false, job: null, noPrinter: true }, { recovered: true })
+  })
+  expect(st.feedback.at(-1)?.kind).toBe('warn')
+  expect(container.textContent).toContain('未进入打印队列')
+})
+
 test('未选择任务时仍能核对旧箱回执', async () => {
   st.blocked = true
   st.pending = { action: 'package.add', requestKey:'original', label:'装箱确认', createdAt:'2026-09-29T00:00:00Z', metadata:{ taskId:41, packageId:7, packageBarcode:'L000007' } }
@@ -809,6 +906,53 @@ test('普通仓员直达待装箱任务时只读，即便缓存有装箱权限�
   expect(st.scannerOnScan).toBeNull()
 })
 
+test('普通仓员看正在使用的空箱或已装箱时不收到扫码和作废指引', async () => {
+  useAuthStore.setState({ user: {
+    id: 8, username: 'picker', realName: '仓员', roleId: 7, roleCode: 'preset_warehouse_operator', roleName: '仓库作业员',
+    permissions: ['pda.warehouse.execute', 'warehouse.task.view'],
+  } })
+  st.customPackages = [
+    { id: 8, barcode: 'L000008', status: 1, items: [] },
+    { id: 9, barcode: 'L000009', status: 2, items: [] },
+  ]
+  mount()
+  await flush()
+  expect(container.textContent).toContain('只读查看')
+  expect(container.textContent).toContain('L000008')
+  expect(container.textContent).not.toContain('扫描下方条码')
+  await showDoneBox('L000009')
+  expect(container.textContent).toContain('本箱暂无商品')
+  expect(container.textContent).not.toMatch(/扫描下方条码|作废本箱|补打箱贴/)
+  expect(st.scannerOnScan).toBeNull()
+})
+
+async function showDoneBox(barcode: string) {
+  for (const title of ['已装箱', barcode]) {
+    const button = Array.from(container.querySelectorAll('button')).find(b => b.textContent?.includes(title))
+    expect(button, title).toBeTruthy()
+    await act(async () => { button!.click() })
+    await flush()
+  }
+  expect(container.textContent).toContain('返回箱列表')
+}
+
+test.each([
+  ['no printer available', '没有可用的打印机'],
+  ['label render failed: LABEL_RENDER_INVALID', '标签生成失败'],
+  ['print client went offline', '打印电脑已离线'],
+  ['打印机缺纸', '打印机缺纸'],
+])('已装箱的打印问题显示具体中文原因 %s', async (errorMessage, reason) => {
+  st.customPackages = [{
+    id: 8, barcode: 'L000008', status: 2, items: [],
+    printStatus: { key: 'failed', label: '打印失败', errorMessage },
+  }]
+  mount()
+  await flush()
+  await showDoneBox('L000008')
+  expect(container.textContent).toContain(`箱贴异常：${reason}`)
+  expect(container.textContent).not.toMatch(/no printer available|label render failed|print client went offline/)
+})
+
 test('双页签装箱页：无进行中箱且有未装明细时自动新建一箱，并同时展示已装/未装明细', async () => {
   st.customPackages = []
   st.customTaskItems = [
@@ -823,6 +967,52 @@ test('双页签装箱页：无进行中箱且有未装明细时自动新建一�
   expect(text).toContain('未装明细')
   expect(text).toContain('P000005')
   expect(text).toContain('待装 4 箱')
+})
+
+test('仅有装箱权限，仍可在单箱明细按原任务号放行，其他电脑已处理时不新建补打', async () => {
+  useAuthStore.setState({ user: {
+    id: 9, username: 'reviewer', realName: '复核', roleId: 6, roleCode: 'preset_warehouse_reviewer', roleName: '复核员',
+    permissions: ['pda.warehouse.execute', 'warehouse.task.view', 'warehouse.task.pack'],
+  } })
+  st.customPackages = [
+    { id: 10, barcode: 'L000010', status: 2, items: [], printStatus: { key: 'awaiting_print', label: '待手动打印', jobId: 33 } },
+    { id: 11, barcode: 'L000011', status: 1, items: [] },
+  ]
+  vi.mocked(releasePrintJobsApi).mockResolvedValue({
+    releasedIds: [], alreadyQueuedIds: [33], failedIds: [], voidedIds: [], noPrinterCount: 0, renderFailedCount: 0,
+  })
+  mount()
+  await flush()
+  const find = (text: string) => Array.from(container.querySelectorAll('button')).find(b => b.textContent?.includes(text))
+  await act(async () => { find('已装箱')!.click() })
+  await flush()
+  await act(async () => { find('L000010')!.click() })
+  await flush()
+  expect(find('打印箱贴')).toBeDefined()
+  await act(async () => { find('打印箱贴')!.click() })
+  expect(vi.mocked(releasePrintJobsApi).mock.calls.at(-1)?.[0]).toEqual([33])
+  expect(container.textContent).toContain('未重复提交')
+})
+
+test.each([true, false])('复核员可管理已装箱明细，单箱打印入口单独看补打授权=%s', async allowed => {
+  useAuthStore.setState({ user: {
+    id: 9, username: 'reviewer', realName: '复核', roleId: 6, roleCode: 'preset_warehouse_reviewer', roleName: '复核员',
+    permissions: ['pda.warehouse.execute', 'warehouse.task.view', 'warehouse.task.pack', ...(allowed ? ['print.job.reprint'] : [])],
+  } })
+  st.customPackages = [{
+    id: 10, barcode: 'L000010', status: 2, statusName: '已完成', items: [],
+    printStatus: { key: 'success', label: '已打印' },
+  }]
+  mount()
+  await flush()
+  const find = (text: string) => Array.from(container.querySelectorAll('button')).find(b => b.textContent?.includes(text))
+  await act(async () => { find('已装箱')!.click() })
+  await flush()
+  await act(async () => { find('L000010')!.click() })
+  await flush()
+  expect(container.textContent).toContain('返回箱列表')
+  expect(container.textContent).not.toContain('只读查看')
+  expect(!!find('补打箱贴')).toBe(allowed)
 })
 
 test('已装箱页可点进完成箱查看明细、扫码补装、删除明细或作废本箱', async () => {

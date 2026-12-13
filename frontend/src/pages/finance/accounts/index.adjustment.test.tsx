@@ -30,12 +30,12 @@ test('余额冲突后保留目标，展示反向差额并等待再次确认', as
     data: { currentBalance: 130 },
   })).mockResolvedValueOnce({ id: 7, balance: 120, diff: -10 })
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  client.setQueryData(['finance-accounts', { keyword: '', type: '', isActive: '' }], { list: [account] })
   const host = document.createElement('div')
   document.body.append(host)
   const root = createRoot(host)
   try {
     await act(async () => root.render(<QueryClientProvider client={client}><FinanceAccountsPage /></QueryClientProvider>))
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)) })
     const menu = host.querySelector<HTMLButtonElement>('[aria-label="更多操作"]')!
     await act(async () => menu.click())
     const adjustment = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(el => el.textContent === '余额调整')!
@@ -48,6 +48,7 @@ test('余额冲突后保留目标，展示反向差额并等待再次确认', as
       target.dispatchEvent(new Event('input', { bubbles: true }))
     })
     const confirm = [...dialog.querySelectorAll('button')].find(el => el.textContent === '确认调整')!
+    expect(window.dispatchEvent(new Event('beforeunload', { cancelable: true }))).toBe(false)
     expect(dialog.textContent).toContain('+¥20.00')
     expect(dialog.querySelector('.fc-form-dialog-body')?.nextElementSibling?.contains(confirm)).toBe(true)
     await act(async () => confirm.click())
@@ -73,7 +74,6 @@ test('资金账户只读角色可以查流水，删除权限撤回即关闭确�
   const account = { id: 9, name: '合成账户', openingBalance: 0, currentBalance: 0 }
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   api.list.mockResolvedValue({ list: [account] })
-  client.setQueryData(['finance-accounts', { keyword: '', type: '', isActive: '' }], { list: [account] })
   const host = document.body.appendChild(document.createElement('div'))
   const root = createRoot(host)
   const render = async () => act(async () => root.render(<QueryClientProvider client={client}><FinanceAccountsPage /></QueryClientProvider>))
@@ -81,6 +81,7 @@ test('资金账户只读角色可以查流水，删除权限撤回即关闭确�
   try {
     await act(async () => setPermissions(P.FINANCE_ACCOUNT_VIEW))
     await render()
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)) })
     expect(host.textContent).toContain('流水')
     expect(menu()).toBeNull()
 

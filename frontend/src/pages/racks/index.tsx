@@ -26,14 +26,22 @@ import { printQueueFeedback, triggerPrintPoll } from '@/lib/printQueue'
 import { downloadExport } from '@/lib/exportDownload'
 import { QueryChips } from '@/components/shared/QueryChips'
 import RackQueryDialog, { type RackQueryValues } from './RackQueryDialog'
+import { useClientCapabilities } from '@/api/client-capabilities'
+import { useWarehouseAreas } from '@/hooks/useWarehouseAreas'
+import { WarehouseAreas } from './WarehouseAreas'
 import BaseCrudPage from '@/components/shared/BaseCrudPage'
 
 const defaultForm = {
-  warehouseId: 0, zone: '', code: '', name: '',
+  warehouseId: 0, areaId: 0, zone: '', code: '', name: '',
   maxLevels: 5, maxPositions: 10, status: 1, remark: '',
 }
 
 export default function RacksPage() {
+  const capabilities = useClientCapabilities()
+  return <RackList key={capabilities.ownerKey} capabilities={capabilities} />
+}
+
+function RackList({ capabilities }: { capabilities: ReturnType<typeof useClientCapabilities> }) {
   const { can } = usePermission()
   const [keyword, setKeyword] = useState('')
   const [warehouseFilter, setWarehouseFilter] = useState<number | null>(null)
@@ -41,11 +49,18 @@ export default function RacksPage() {
   const [zoneFilter, setZoneFilter] = useState('')
   const [queryOpen, setQueryOpen] = useState(false)
   const [form, setForm] = useState(defaultForm)
+  const [manageAreas, setManageAreas] = useState(false)
+  const supported = capabilities.supports('printerAreas')
+  const legacy = capabilities.isLegacy()
+  const areas = useWarehouseAreas(supported, capabilities.ownerKey)
+  const choices = areas.data?.filter(a => a.warehouseId === form.warehouseId && a.status === 1) ?? []
+  const areaReady = () => legacy ? capabilities.isLegacy() : capabilities.supports('printerAreas') && areas.isSuccess
+    && (!choices.length ? !form.areaId : choices.some(a => a.id === form.areaId))
   const [scanRaw, setScanRaw] = useState('')
   const page = 1
 
   const { data: whData } = useQuery({
-    queryKey: ['warehouses-simple'],
+    queryKey: ['warehouses-simple', capabilities.ownerKey],
     queryFn: () => getWarehousesActiveApi().then(r => r ?? []),
   })
 
@@ -54,6 +69,7 @@ export default function RacksPage() {
     if (editing) {
       setForm({
         warehouseId:  editing.warehouseId,
+        areaId:       editing.areaId ?? 0,
         zone:         editing.zone ?? '',
         code:         editing.code,
         name:         editing.name ?? '',
@@ -85,7 +101,7 @@ export default function RacksPage() {
   const chips = [
     keyword && { key: 'keyword', label: `关键字：${keyword}`, onRemove: () => setKeyword('') },
     warehouseFilter && { key: 'warehouse', label: `仓库：${warehouseName || (whData ?? []).find((w: { id: number; name: string }) => w.id === warehouseFilter)?.name || warehouseFilter}`, onRemove: () => { setWarehouseFilter(null); setWarehouseName('') } },
-    zoneFilter && { key: 'zone', label: `库区：${zoneFilter}`, onRemove: () => setZoneFilter('') },
+    zoneFilter && { key: 'zone', label: `区域：${zoneFilter}`, onRemove: () => setZoneFilter('') },
   ].filter(Boolean) as { key: string; label: string; onRemove: () => void }[]
 
   // 扫码校验（新建弹窗内选填）
@@ -132,7 +148,7 @@ export default function RacksPage() {
         v ? <span className="text-doc-code-strong">{v as string}</span> : <span className="text-muted-foreground">—</span>,
     },
     { key: 'code', title: '编码', width: 100 },
-    { key: 'zone', title: '库区', width: 72, render: v => (v as string) || '—' },
+    { key: 'zone', title: '区域', width: 72, render: v => (v as string) || '—' },
     { key: 'name', title: '名称', width: 180, render: v => (v as string) || '—' },
     { key: 'warehouseName', title: '仓库', width: 140 },
     {
@@ -155,7 +171,7 @@ export default function RacksPage() {
       canEdit={can(PERMISSIONS.RACK_UPDATE)}
       canDelete={can(PERMISSIONS.RACK_DELETE)}
       columns={columns}
-        queryKey={['racks', keyword, warehouseFilter, zoneFilter]}
+        queryKey={['racks', keyword, warehouseFilter, zoneFilter, capabilities.ownerKey]}
         listQuery={() =>
           getRacksApi({
             pageSize: 20,
@@ -172,9 +188,10 @@ export default function RacksPage() {
         saveSuccessMessage={(editing) => editing ? '货架已保存' : '货架已创建'}
         formWidthClass="sm:max-w-2xl"
         onOpen={handleOpen}
-        canSubmit={(editing) => !!form.code && (!!editing || !!form.warehouseId)}
+        canSubmit={(editing) => !!form.code && (!!editing || !!form.warehouseId) && areaReady()}
         headerActions={
           <>
+            {supported && can(PERMISSIONS.RACK_UPDATE) && <Button variant="outline" onClick={() => setManageAreas(true)}>区域管理</Button>}
             <Button variant="outline" onClick={() => downloadExport('/export/racks', {
               ...(keyword ? { keyword } : {}),
               ...(warehouseFilter ? { warehouseId: String(warehouseFilter) } : {}),
@@ -210,14 +227,14 @@ export default function RacksPage() {
                 {isEdit ? (
                   <Input id="rack-warehouse" value={editing?.warehouseName ?? ''} disabled className="bg-muted/50 text-sm" />
                 ) : (
-                  <WarehouseSelect
+                  <WarehouseSelect cacheScope={capabilities.ownerKey}
                     id="rack-warehouse"
                     disabled={locked}
                     showReadStatus
                     placeholder="请选择仓库"
                     className="h-9 w-full"
                     value={form.warehouseId || null}
-                    onChange={id => !locked && setForm(f => ({ ...f, warehouseId: id ?? 0 }))}
+                    onChange={id => !locked && setForm(f => ({ ...f, warehouseId: id ?? 0, areaId: 0 }))}
                   />
                 )}
               </div>
@@ -269,13 +286,15 @@ export default function RacksPage() {
 
               <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                 <div className="space-y-2">
-                  <Label htmlFor="rack-zone">库区</Label>
-                  <Input id="rack-zone"
-                    value={form.zone}
-                    onChange={(e: React.ChangeEvent<HTMLInputElement>) => setForm(f => ({ ...f, zone: e.target.value }))}
-                    placeholder="A"
-                    maxLength={20}
-                  />
+                  <Label htmlFor="rack-zone">{legacy ? '库区' : choices.length > 0 ? '区域 *' : '区域'}</Label>
+                  {legacy ? <Input id="rack-zone" value={form.zone} disabled={locked} maxLength={20}
+                    onChange={e => setForm(f => ({ ...f, zone: e.target.value }))} /> : <Select value={form.areaId ? String(form.areaId) : ''} disabled={locked || !choices.length}
+                    onValueChange={id => setForm(f => ({ ...f, areaId: Number(id) }))}>
+                    <SelectTrigger id="rack-zone" className="w-full">
+                      <SelectValue placeholder={areas.isError ? '区域加载失败' : !form.warehouseId ? '请先选择仓库' : choices.length ? '请选择区域' : '未分区'} />
+                    </SelectTrigger>
+                    <SelectContent>{choices.map(a => <SelectItem key={a.id} value={String(a.id)}>{a.name}</SelectItem>)}</SelectContent>
+                  </Select>}
                 </div>
                 <div className="space-y-2">
                   <Label htmlFor="rack-code">货架编码 *</Label>
@@ -344,10 +363,12 @@ export default function RacksPage() {
             </div>
           )
         }}
-        submitForm={(editing) => {
+        submitForm={async (editing) => {
+          if (!await capabilities.confirm(legacy ? 'legacy' : 'printerAreas') || !areaReady()) throw Error('区域信息已变化')
+          const area = legacy ? { zone: editing ? form.zone : form.zone || undefined } : { areaId: form.areaId || null }
           if (editing) {
             return updateRackApi(editing.id, {
-              zone:         form.zone,
+              ...area,
               code:         form.code         || undefined,
               name:         form.name,
               maxLevels:    form.maxLevels,
@@ -358,7 +379,7 @@ export default function RacksPage() {
           }
           return createRackApi({
             warehouseId:  form.warehouseId,
-            zone:         form.zone         || undefined,
+            ...area,
             code:         form.code,
             name:         form.name         || undefined,
             maxLevels:    form.maxLevels,
@@ -367,7 +388,8 @@ export default function RacksPage() {
           }, { skipGlobalError: true })
         }}
       />
-      <RackQueryDialog
+      {manageAreas && can(PERMISSIONS.RACK_UPDATE) && <WarehouseAreas capabilities={capabilities} initialWarehouseId={warehouseFilter} close={() => setManageAreas(false)} />}
+      <RackQueryDialog cacheScope={capabilities.ownerKey}
         open={queryOpen}
         initial={initialQuery}
         onClose={() => setQueryOpen(false)}

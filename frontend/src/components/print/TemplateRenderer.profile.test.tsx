@@ -48,6 +48,7 @@ async function render(elements = [field()], values = data, displayScale = 1) {
 }
 async function overlay(active = true, values = data) {
   await act(async () => root.render(<QueryClientProvider client={qc}><SectionVisibilityContext.Provider value={active}><OrderPrintOverlay templateType={1} title="订单" data={values} items={[]} onClose={() => {}} /></SectionVisibilityContext.Provider></QueryClientProvider>))
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)) })
 }
 async function print() { await act(async () => { [...document.querySelectorAll('button')].find(b => b.textContent === '打印')!.click() }) }
 
@@ -94,7 +95,10 @@ test('明显溢出预览给出调整模板提示，打印前复测并拒绝裁�
   expect(content().textContent).toContain(data.customerName)
 })
 test('隐藏未测量不被当成溢出；再显示后复测且合法版面可打印', async () => {
+  // 初始隐藏页不请求模板，已有的缓存仍可挂载但不能被判为溢出。
+  qc.setQueryData(['print-templates', 'order', 1], [{ id: 1, name: '模板', paperSize: 'A4', layout: { elements: [field()] } }])
   await overlay(false)
+  expect(mocks.templates).not.toHaveBeenCalled()
   expect(box()?.dataset.printFit).toBe('unavailable')
   expect(document.body.textContent).not.toContain('请增大打印模板')
   await overlay(true)

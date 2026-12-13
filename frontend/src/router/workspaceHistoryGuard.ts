@@ -1,4 +1,5 @@
 import { useDirtyGuardStore } from '@/store/dirtyGuardStore'
+import { useAuthStore } from '@/store/authStore'
 import { getWorkspaceFullPath as getFullPath } from './workspaceRouteMeta'
 import { getHashRouterWindowLocation } from './hashLocation'
 import { canOpenWorkspacePath, WORKSPACE_CAPACITY_MESSAGE } from '@/store/workspaceStore'
@@ -9,7 +10,7 @@ type Entry = { url: string; state: { idx?: number; [key: string]: unknown } | nu
 // 必须在 createRoot/HashRouter 订阅历史之前初始化；登录后才挂载工作区也能拦截。
 function createWorkspaceHistoryGuard() {
   let currentEntry: Entry | null = null
-  let blocked: { current: Entry; target: Entry; delta: number | null; confirming: boolean; decision: boolean | null } | null = null
+  let blocked: { current: Entry; target: Entry; delta: number | null; cancelPrompt?: () => void; decision: boolean | null } | null = null
   let approved: Entry | null = null
   const indexOf = (entry: Entry): number | null => {
     const index = entry.state?.idx
@@ -33,15 +34,15 @@ function createWorkspaceHistoryGuard() {
     }
   }
   const confirm = () => {
-    if (!blocked || blocked.confirming) return
+    if (!blocked || blocked.cancelPrompt) return
     const attempt = blocked
-    attempt.confirming = true
     const decide = (accepted: boolean) => {
       if (blocked !== attempt) return
       attempt.decision = accepted
       settle()
     }
-    useDirtyGuardStore.getState().showConfirm('当前内容尚未保存，确定离开吗？', () => decide(true), () => decide(false))
+    attempt.cancelPrompt = () => decide(false)
+    useDirtyGuardStore.getState().showConfirm('当前内容尚未保存，确定离开吗？', () => decide(true), attempt.cancelPrompt, 'leave')
   }
   const restore = (target: Entry) => {
     if (!blocked) return
@@ -74,7 +75,7 @@ function createWorkspaceHistoryGuard() {
     if (sameEntry(current, target)) return
     if (!canOpenWorkspacePath(target.path)) {
       event.stopImmediatePropagation()
-      blocked = { current, target, confirming: false, decision: false, delta: null }
+      blocked = { current, target, decision: false, delta: null }
       toast.warning(WORKSPACE_CAPACITY_MESSAGE)
       restore(target)
       return
@@ -83,17 +84,34 @@ function createWorkspaceHistoryGuard() {
     event.stopImmediatePropagation()
     const currentIndex = indexOf(current), targetIndex = indexOf(target)
     blocked = {
-      current, target, confirming: false, decision: null,
+      current, target, decision: null,
       delta: currentIndex !== null && targetIndex !== null && currentIndex !== targetIndex
         ? targetIndex - currentIndex : null,
     }
     restore(target)
   }
+  const deactivate = () => { currentEntry = null; blocked = null; approved = null }
+  // 同文档跳转登录页可能早于工作区卸载。会话切换时同步结束旧拦截，普通续期不影响草稿。
+  const unsubscribe = useAuthStore.subscribe((next, previous) => {
+    if (next.sessionGeneration === previous.sessionGeneration) return
+    deactivate()
+    useDirtyGuardStore.setState(useDirtyGuardStore.getInitialState())
+  })
   window.addEventListener('popstate', handlePopState, true)
   return {
-    update(entry: Entry) { currentEntry = entry },
-    deactivate() { currentEntry = null; blocked = null; approved = null },
-    dispose() { this.deactivate(); window.removeEventListener('popstate', handlePopState, true) },
+    update(entry: Entry) {
+      // 保存成功可能在后退确认期间把新建地址替换为详情。仅撤销这次已失效的历史跳转，
+      // 不关闭其他操作后来打开的弹窗。原生确认晚到时 decide 也会因所属跳转已失效而返回。
+      if (blocked && !sameEntry(blocked.current, entry)) {
+        const { cancelPrompt } = blocked
+        blocked = null
+        const guard = useDirtyGuardStore.getState()
+        if (cancelPrompt && guard.pendingConfirm?.onCancel === cancelPrompt) guard.resolveConfirm(false)
+      }
+      currentEntry = entry
+    },
+    deactivate,
+    dispose() { unsubscribe(); deactivate(); window.removeEventListener('popstate', handlePopState, true) },
   }
 }
 let instance: ReturnType<typeof createWorkspaceHistoryGuard> | undefined

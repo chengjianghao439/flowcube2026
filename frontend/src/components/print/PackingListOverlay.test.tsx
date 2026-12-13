@@ -10,6 +10,7 @@ import { PackingListOverlay } from './PackingListOverlay'
 import type { SalePackingList } from '@/types/packing-list'
 
 const mocks = vi.hoisted(() => ({
+  logo: vi.fn(),
   getPackingList: vi.fn(),
   downloadExport: vi.fn(),
 }))
@@ -18,7 +19,7 @@ vi.mock('@/api/sale', () => ({
   getSalePackingListApi: (...args: unknown[]) => mocks.getPackingList(...args),
 }))
 vi.mock('@/api/settings', () => ({
-  getLogoApi: async () => ({ url: '', updatedAt: null }),
+  getLogoApi: mocks.logo,
 }))
 vi.mock('@/lib/exportDownload', () => ({
   downloadExport: (...args: unknown[]) => mocks.downloadExport(...args),
@@ -86,19 +87,6 @@ const MULTI_BATCH_DATA: SalePackingList = {
       items: [{ productId: 2, productCode: 'P-LOCK', productName: '静音门锁套装', articleNumber: 'L-01', spec: '标准', color: '哑黑', unit: '套', qty: 3 }],
     },
   ],
-  skuSummary: [
-    {
-      productId: 1, productCode: 'P-HINGE', productName: '304 缓冲铰链', articleNumber: 'H-304', spec: '直弯', color: '银色', unit: '个', totalQty: 12,
-      boxes: [
-        { boxNo: 1, batchNo: 1, batchLabel: '第一批', barcode: 'BOX000100', qty: 5 },
-        { boxNo: 2, batchNo: 2, batchLabel: '第二批', barcode: 'BOX000102', qty: 7 },
-      ],
-    },
-    {
-      productId: 2, productCode: 'P-LOCK', productName: '静音门锁套装', articleNumber: 'L-01', spec: '标准', color: '哑黑', unit: '套', totalQty: 3,
-      boxes: [{ boxNo: 3, batchNo: 3, batchLabel: '第三批', barcode: 'BOX000103', qty: 3 }],
-    },
-  ],
   unshippedItems: [
     { productId: 1, productCode: 'P-HINGE', productName: '304 缓冲铰链', articleNumber: 'H-304', spec: '直弯', color: '银色', unit: '个', orderedQty: 20, shippedQty: 12, unshippedQty: 8 },
     { productId: 3, productCode: 'P-SEAL', productName: '门底密封条', articleNumber: 'S-200', spec: '2米装', color: '灰色', unit: '条', orderedQty: 8, shippedQty: 0, unshippedQty: 8 },
@@ -117,6 +105,7 @@ const MULTI_BATCH_DATA: SalePackingList = {
 
 beforeEach(() => {
   window.localStorage.clear()
+  mocks.logo.mockReset().mockResolvedValue({ url: '', updatedAt: null })
   mocks.getPackingList.mockReset().mockResolvedValue(MULTI_BATCH_DATA)
   mocks.downloadExport.mockReset().mockResolvedValue(undefined)
 })
@@ -151,19 +140,63 @@ async function mount(onClose = vi.fn()) {
   }
 }
 
-test('发货清单正确展示总箱数、第一批/第二批/第三批逐箱明细、商品反查表与未发货明细，并支持导出与 Escape 关闭', async () => {
+test('发货清单不拼接跨商品的数量汇总，同品逐箱列数量并保留未发货明细和签收栏', async () => {
+  window.localStorage.setItem('flowcube:packing-list-prefs-v1', JSON.stringify({ showSkuSummary: true }))
   const view = await mount()
   try {
     const dialog = screen.getByRole('dialog', { name: '发货清单预览：SL20261204001' })
-    expect(dialog.textContent).toContain('共 3 箱')
+    const paper = dialog.querySelector('article')!
+    expect(paper.textContent).not.toMatch(/发货合计|本批共|共 \d+ 箱|本箱 \d+ 种|剩余未发|12 个 \/ 3 套|8 个 \/ 8 条/)
+    const heading = paper.querySelector('[data-print-letterhead]')!
+    expect(heading.textContent).toContain(MULTI_BATCH_DATA.sender.companyName)
+    expect(heading.textContent).toContain(MULTI_BATCH_DATA.sender.address)
+    expect(heading.textContent).toContain(MULTI_BATCH_DATA.sender.phone)
+    expect(heading.textContent).toContain(MULTI_BATCH_DATA.order.orderNo)
+    expect(paper.textContent).not.toMatch(/深圳主仓|发出仓|单价|金额|复核/)
+    const receiver = paper.querySelector('[aria-label="订单与收货信息"]')!
+    for (const key of ['客户名称', '收货人', '联系电话', '收货地址', '物流信息', '备注']) expect(receiver.textContent).toContain(key)
+    expect(receiver.textContent).toContain(MULTI_BATCH_DATA.order.remark)
+    expect(receiver.querySelector('[class*="bg-"]')).toBeNull()
+    for (const key of ['收货人签字', '签收日期', '异常说明']) {
+      expect(paper.querySelector('footer')?.textContent).toContain(key)
+      expect(paper.textContent?.split(key)).toHaveLength(2)
+    }
     expect(dialog.textContent).toContain('第一批发货')
     expect(dialog.textContent).toContain('第二批发货')
     expect(dialog.textContent).toContain('第三批发货')
     expect(dialog.textContent).toContain('BOX000100')
     expect(dialog.textContent).toContain('304 缓冲铰链')
-    expect(dialog.textContent).toContain('商品汇总与所在箱号对照')
+    expect(dialog.textContent).not.toMatch(/商品反查表|商品汇总与所在箱号对照|实发合计|所在箱号及数量/)
+    expect(paper.querySelectorAll('table')).toHaveLength(4)
     expect(dialog.textContent).toContain('未发货明细（待后续批次补发）')
     expect(dialog.textContent).toContain('门底密封条')
+    const boxes = dialog.querySelectorAll<HTMLTableElement>('section[aria-label="分箱商品明细"] table')
+    expect(boxes).toHaveLength(MULTI_BATCH_DATA.packages.length)
+    boxes.forEach((table, i) => {
+      const pkg = MULTI_BATCH_DATA.packages[i]
+      expect(table.tHead?.textContent).toContain(`第 ${pkg.boxNo} / ${pkg.totalBoxes} 箱`)
+      expect(table.tHead?.textContent).toContain(pkg.barcode)
+      expect(table.tHead?.textContent).toContain(pkg.batchLabel)
+      expect(table.tHead?.textContent).toContain('商品名称 / 型号')
+      expect(table.tHead?.rows[0].cells[0].colSpan).toBe(table.tBodies[0].rows[0].cells.length)
+      expect(table.tBodies[0].rows[0].cells[3].textContent).toBe(`${pkg.items[0].qty} ${pkg.items[0].unit}`)
+    })
+    expect(Array.from(boxes).slice(0, 2).map(table => {
+      const cells = table.tBodies[0].rows[0].cells
+      return [cells[2].textContent, cells[3].textContent]
+    })).toEqual([['P-HINGE', '5 个'], ['P-HINGE', '7 个']])
+    const unshipped = paper.querySelector('section[aria-label="未发货明细"]')!
+    expect(unshipped.querySelector('thead th')?.textContent).toBe('未发货明细（待后续批次补发）')
+    expect(unshipped.querySelector('tbody td:nth-child(6)')?.textContent).toBe('8 个')
+    const checkLastGroup = (label: string, columns: number) => {
+      expect(dialog.querySelectorAll('footer')).toHaveLength(1)
+      const group = dialog.querySelector('footer')?.closest('tbody')
+      expect(group?.closest('section')?.getAttribute('aria-label')).toBe(label)
+      expect(group?.rows).toHaveLength(2)
+      expect(group?.rows[0].cells).toHaveLength(columns)
+      expect(group?.rows[1].cells[0].colSpan).toBe(columns)
+    }
+    checkLastGroup('未发货明细', 6)
 
     // 点击导出 Excel
     await act(async () => {
@@ -176,6 +209,12 @@ test('发货清单正确展示总箱数、第一批/第二批/第三批逐箱明
       await view.user.click(screen.getByRole('checkbox', { name: '未发货明细' }))
     })
     expect(dialog.textContent).not.toContain('未发货明细（待后续批次补发）')
+    checkLastGroup('分箱商品明细', 5)
+    await act(async () => {
+      await view.user.click(screen.getByRole('checkbox', { name: '验货勾选栏' }))
+    })
+    checkLastGroup('分箱商品明细', 4)
+    expect(dialog.querySelector('footer')?.closest('table')?.tHead?.textContent).toContain('BOX000103')
 
     // Escape 关闭
     await act(async () => {
@@ -187,11 +226,37 @@ test('发货清单正确展示总箱数、第一批/第二批/第三批逐箱明
   }
 })
 
+test.each(['关闭', '重复点击', '解码失败'])('发货清单等待标识时%s，不触发过期或重复的打印请求', async action => {
+  mocks.logo.mockResolvedValue({ url: '/brand.png' })
+  const print = vi.spyOn(window, 'print').mockImplementation(() => {})
+  let view: Awaited<ReturnType<typeof mount>> | undefined
+  try {
+    view = await mount()
+    const img = screen.getByRole('img', { name: '公司标识' }) as HTMLImageElement
+    expect(img.getAttribute('src')).toBe('/brand.png')
+    let finish!: () => void
+    const pending = new Promise<void>(resolve => { finish = resolve })
+    img.decode = () => action === '解码失败' ? Promise.reject(new Error('解码失败')) : pending
+    const button = screen.getByRole('button', { name: '打印清单' })
+    await act(async () => { button.click() })
+    if (action !== '解码失败') expect(print).not.toHaveBeenCalled()
+    if (action === '关闭') {
+      view.close()
+      view = undefined
+    }
+    if (action === '重复点击') await act(async () => { button.click() })
+    await act(async () => { finish() })
+    expect(print).toHaveBeenCalledTimes(action === '关闭' ? 0 : 1)
+  } finally {
+    view?.close()
+    print.mockRestore()
+  }
+})
+
 test('历史无箱记录的已出库订单展示空态说明并禁用打印按钮', async () => {
   mocks.getPackingList.mockResolvedValue({
     ...MULTI_BATCH_DATA,
     packages: [],
-    skuSummary: [],
     unshippedItems: [],
     summary: { ...MULTI_BATCH_DATA.summary, totalBoxes: 0, totalSkuCount: 0, qtyByUnit: [], unshippedSkuCount: 0, unshippedQtyByUnit: [] },
     emptyReason: 'NO_PACKAGE_RECORDS',

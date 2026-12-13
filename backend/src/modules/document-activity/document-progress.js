@@ -1,6 +1,6 @@
 const { pool } = require('../../config/db')
 const { getInboundPrintDispatchReasonLabel } = require('../inbound-tasks/inbound-tasks.status')
-const { deriveInboundBarcodeStatus } = require('../print-jobs/print-jobs.status')
+const { deriveInboundBarcodeStatus, deriveGenericBarcodeStatus } = require('../print-jobs/print-jobs.status')
 const { getInboundClosureThresholds } = require('../../utils/inboundThresholds')
 const { MOVE_TYPE } = require('../../engine/inventoryEngine')
 const { scopeFilter } = require('../../utils/warehouseScope')
@@ -61,18 +61,17 @@ async function warehouseTaskSections(taskIds, scopeWarehouseIds, authorizedAudit
 async function packageSections(taskIds) {
   if (!taskIds.length) return []
   const [rows] = await pool.query(
-    `SELECT p.id,p.barcode,p.status AS packageStatus,t.task_no AS taskNo,j.id AS jobId,j.status AS print_status,j.updated_at AS print_updated_at,
+    `SELECT p.id,p.barcode,p.status AS packageStatus,t.task_no AS taskNo,j.id AS jobId,j.status AS print_status,j.updated_at AS print_updated_at,j.printer_id,j.package_label_invalidated_at,
       j.error_message,pr.name AS printerName,j.created_at AS createdAt,j.updated_at AS updatedAt
      FROM packages p JOIN warehouse_tasks t ON t.id=p.warehouse_task_id
-     LEFT JOIN print_jobs j ON j.ref_type='package' AND j.ref_id=p.id
+     LEFT JOIN print_jobs j ON j.ref_type='package' AND j.ref_id=p.id AND (j.job_type='package_label' OR j.job_type IS NULL)
      LEFT JOIN printers pr ON pr.id=j.printer_id WHERE p.warehouse_task_id IN (?) ORDER BY p.id,j.id DESC`, [taskIds])
   const [items] = await pool.query(
     `SELECT i.id,p.barcode,p.status AS packageStatus,i.product_code AS productCode,i.product_name AS productName,i.unit,
       i.article_number AS articleNumber,i.spec,i.color,i.qty FROM package_items i JOIN packages p ON p.id=i.package_id
      WHERE p.warehouse_task_id IN (?) ORDER BY p.id,i.id`, [taskIds])
-  const thresholds = await getInboundClosureThresholds()
   const withPackageState = r => ({ ...r, packageState: ({ 1: '打包中', 2: '已完成', 3: '已取消' })[r.packageStatus] || '未知' })
-  return [section('print', '逐箱商品明细', [['barcode', '包裹条码'], ['packageState', '包裹状态'], ...identity, ['qty', '装箱数量']], items.map(withPackageState)), section('print', '装箱与箱贴打印', [['taskNo', '仓库任务'], ['barcode', '包裹条码'], ['packageState', '包裹状态'], ['jobId', '打印任务'], ['state', '打印状态'], ['printerName', '打印机'], ['createdAt', '任务创建'], ['updatedAt', '任务更新'], ['error_message', '异常说明']], rows.map(r => ({ ...withPackageState(r), state: deriveInboundBarcodeStatus(r, thresholds).printStateLabel })))]
+  return [section('print', '逐箱商品明细', [['barcode', '包裹条码'], ['packageState', '包裹状态'], ...identity, ['qty', '装箱数量']], items.map(withPackageState)), section('print', '装箱与箱贴打印', [['taskNo', '仓库任务'], ['barcode', '包裹条码'], ['packageState', '包裹状态'], ['jobId', '打印任务'], ['state', '打印状态'], ['printerName', '打印机'], ['createdAt', '任务创建'], ['updatedAt', '任务更新'], ['error_message', '异常说明']], rows.map(r => ({ ...withPackageState(r), state: deriveGenericBarcodeStatus(r).printStateLabel + (r.package_label_invalidated_at ? '（箱贴已失效）' : '') })))]
 }
 async function buildProgress(type, id, doc, user) {
   const sections = []

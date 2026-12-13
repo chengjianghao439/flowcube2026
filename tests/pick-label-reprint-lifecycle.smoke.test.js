@@ -187,7 +187,9 @@ async function main() {
     return { ...sale, box, boxBarcode, newI }
   }
 
+  let unbindPrint
   try {
+    unbindPrint = await require('./helpers/printClientIdentity').bindSmokePrintUse(ctx, 'pick_label')
     // ── S6-A 已出库（EMPTY + 解锁）后的取货标签补打：既有能力必须保留 ─────────────
     // `enqueuePickLabelJob` 的变量取自真实 PICK 行，正是为了「发货后余量归 0」仍能打出原取货量。
     // 若补打入口用「当前锁为空」一概拒绝，这条既有能力就被误伤。
@@ -391,6 +393,7 @@ async function main() {
       try { await releaseOwnPackageLabelPrinter(ownPrint, { http, token, assert }) }
       catch (e) { failed++; console.error(`[FAIL] 收尾释放自建打印前提失败：${e.message}`) }
     }
+    try { await unbindPrint?.() } catch (e) { failed++; console.error('[FAIL] 本次打印用途清理失败', e.message) }
     try { await close() } catch (e) { failed++; console.error(`[FAIL] 关闭测试服务/连接池失败：${e.message}`) }
     try { await require('../backend/src/config/db').pool.end() } catch (e) { failed++; console.error(`[FAIL] 关闭全局连接池失败：${e.message}`) }
   }

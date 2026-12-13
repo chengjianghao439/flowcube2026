@@ -1,3 +1,4 @@
+import { TableScrollArea } from '@/components/shared/TableScrollArea'
 import { ExistingSaleEditor } from '../commercial/ExistingSaleEditor'
 import { getSaleListWorkspacePath } from '@/lib/saleListNavigation'
 import { readHandlingSourceId, mayHandle } from '@/lib/disposalHandlingRecovery'
@@ -626,7 +627,7 @@ function DetailView({ saleId, closeTab, tabPath }: { saleId: number; tabPath: st
           {/* 商品明细 */}
           <SectionCard title="商品明细" compact noPadding>
             <div data-sale-detail-items>
-              <div data-workspace-scroll tabIndex={0} aria-label="销售商品明细" className="max-h-[min(60vh,36rem)] overflow-auto [&>div]:rounded-none [&>div]:border-0 [&>div]:overflow-visible [&_[data-table-scroll]]:overflow-visible [&_thead]:sticky [&_thead]:top-0 [&_thead]:z-10">
+              <TableScrollArea data-workspace-scroll tabIndex={0} aria-label="销售商品明细" className="max-h-[min(60vh,36rem)] overflow-auto [&>div]:rounded-none [&>div]:border-0 [&>div]:overflow-visible [&_[data-table-scroll]]:overflow-visible [&_thead]:sticky [&_thead]:top-0 [&_thead]:z-10">
                 <DataTable
                   virtualized
                   columns={[
@@ -721,7 +722,7 @@ function DetailView({ saleId, closeTab, tabPath }: { saleId: number; tabPath: st
                   rowKey="id"
                   emptyText="暂无商品明细"
                 />
-              </div>
+              </TableScrollArea>
               <div className="desktop-order-total flex flex-wrap items-center justify-end gap-x-6 gap-y-2 border-t px-4 py-3 text-sm">
                 <span className="mr-auto tabular-nums"><span className="text-muted-foreground">明细</span> {order.items?.length ?? 0} 行</span>
                 <span className="tabular-nums"><span className="mr-2 text-muted-foreground">折扣金额</span>{Number(order.discountAmount ?? 0) > 0 ? money(-Number(order.discountAmount)) : money(0)}</span>

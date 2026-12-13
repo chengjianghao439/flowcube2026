@@ -10,7 +10,7 @@
  *      （收货/上架走 PDA 会话；上架时 syncStockFromContainers 同步库存缓存）
  *   2. 库存预占：销售单 → 占用库存(reserve) → 释放(release)，校验 reserved 与 stock_reservations
  *   3. 调拨：创建 → 确认 → 执行，校验源/目标仓库库存与目标容器
- *   4. 盘点（盘盈）：创建 → PDA 扫码建标并复扫 → ERP 确认 → PDA 落账，校验库存与盘盈容器
+ *   4. 盘点（盘盈）：创建 → PDA 扫码建标并复扫 → PDA 审批 → PDA 落账，校验库存与盘盈容器
  *   5. 采购退货 / 销售退货：创建 → 确认 → 执行，校验库存出/入
  *   6. 混合采购单收货订单：一张收货单合并 2 个采购单的明细 → PDA 收货/上架 → 审核，
  *      校验每个采购单各自的应付结算金额与自动完成状态（回归测试，防止混单场景下
@@ -292,7 +292,12 @@ async function main() {
       ...pda, json: { barcode: surplus.barcode },
     }), 'PDA 复扫盘盈条码')
     await expectOk(log, await http.post(`${checkPath}/request-approval`, { ...pda, json: {} }), 'PDA 提交盘点结果')
-    await expectOk(log, await http.post(`${checkPath}/approve-diff`, { token, json: {} }), 'ERP 确认盘点结果')
+    const review = await http.get(`${checkPath}/scan-items`, { token, headers: ctx.adminPdaHeaders() })
+    await expectOk(log, review, 'PDA 读取待审批盘点结果')
+    await expectOk(log, await http.post(`${checkPath}/approve-diff`, {
+      token, headers: ctx.adminPdaHeaders({ 'X-Request-Key': randomRef('integ-approve') }),
+      json: { expectedReviewVersion: review.data.data.reviewVersion },
+    }), 'PDA 确认盘点结果')
     log.assert('审批通过尚未落账，库存不变', (await stockQty(pool, product.id, warehouse.id)).quantity === qtyBeforeCheck
       && (await containerSum(pool, product.id, warehouse.id)) === qtyBeforeCheck)
     const submit = { token: ctx.warehouseToken, headers: ctx.pdaHeaders({ 'X-Request-Key': randomRef('integ-submit') }), json: {} }

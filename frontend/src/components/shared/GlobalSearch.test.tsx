@@ -151,3 +151,24 @@ test('其他表单按Escape不清除已收起的搜索草稿或抢走焦点', as
   expect(host.querySelector('input')!.value).toBe('保留关键词')
   other.remove()
 })
+
+test('弹窗输入及输入法组词期间，搜索快捷键不抢焦点，正常使用后 Escape 返回原输入框', () => {
+  const field = document.createElement('input')
+  const dialog = document.createElement('div')
+  dialog.setAttribute('role','dialog')
+  dialog.append(field)
+  document.body.append(dialog)
+  const shortcut = (composing = false) => act(() => { field.dispatchEvent(new KeyboardEvent('keydown',{key:'k',ctrlKey:true,bubbles:true,isComposing:composing})) })
+  try {
+    act(() => field.focus())
+    shortcut()
+    expect(document.activeElement).toBe(field)
+    dialog.removeAttribute('role')
+    shortcut(true)
+    expect(document.activeElement).toBe(field)
+    shortcut()
+    expect(document.activeElement).toBe(host.querySelector('input'))
+    act(() => { document.activeElement?.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true})) })
+    expect(document.activeElement).toBe(field)
+  } finally { dialog.remove() }
+})

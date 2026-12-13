@@ -124,3 +124,16 @@ test.each([
   expect(apply).toHaveBeenCalledExactlyOnceWith({ ...initial, docNo: 'QA-付款', [range.dueStart ? 'dueEnd' : 'endDate']: '2026-10-22' })
   expect(close).toHaveBeenCalledTimes(1)
 })
+
+test('打开时选中已有文本，中文选字与长按回车不会触发子级查询', () => {
+  const submit = vi.fn()
+  draw(<QueryDialog open dialogId="text-query" title="查询" onClose={() => {}} onReset={() => {}} onApply={submit}>
+    <input defaultValue="旧条件" onKeyDown={event => { if (event.key === 'Enter') submit() }} />
+  </QueryDialog>)
+  const input = getByRole(document.body, 'textbox') as HTMLInputElement
+  expect([input.selectionStart, input.selectionEnd]).toEqual([0, 3])
+  for (const init of [{ isComposing: true }, { keyCode: 229 }, { repeat: true }, {}]) {
+    act(() => { input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, ...init })) })
+  }
+  expect(submit).toHaveBeenCalledTimes(1)
+})

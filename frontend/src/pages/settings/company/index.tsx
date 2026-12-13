@@ -53,6 +53,8 @@ export default function CompanyInfoPage() {
     mutationFn: updateSettingsApi,
     onSuccess: (_result, submitted) => {
       void qc.invalidateQueries({ queryKey: ['settings'] })
+      void qc.invalidateQueries({ queryKey: ['print-company-info'] })
+      void qc.invalidateQueries({ queryKey: ['sale-packing-list'] })
       if (JSON.stringify(formRef.current) === JSON.stringify(submitted)) setEditing(false)
       toast.success('公司信息与业务参数已保存')
     },
@@ -334,7 +336,7 @@ export default function CompanyInfoPage() {
           <div className="sample-settings-brand flex flex-col gap-4 sm:flex-row sm:items-start">
             <div
               className={`sample-logo-preview shrink-0 ${
-                logo?.url && !logoImgFailed ? '!border-solid !bg-white text-neutral-900' : ''
+                logo?.url && !logoImgFailed ? '!w-[min(100%,260px)] !border-solid !bg-white text-neutral-900' : ''
               }`}
             >
               {logo?.url && !logoImgFailed ? (
@@ -350,7 +352,7 @@ export default function CompanyInfoPage() {
             </div>
             <div className="min-w-0 flex-1 space-y-2.5">
               <p className="max-w-2xl text-sm leading-6 text-muted-foreground">
-                公司 Logo 用于打印单据模板（销售单 / 采购单 / 出库单 / 仓库任务单），不替换系统左上角极序标识。支持 {LOGO_FRIENDLY}，≤2MB，上传后立即生效。
+                默认单据使用这里的 Logo、企业全称、联系人、电话和地址。支持 {LOGO_FRIENDLY}，图片不超过 2 MB。
               </p>
               {canUpdate && (
                 <div className="flex flex-wrap items-center gap-3">

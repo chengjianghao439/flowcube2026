@@ -4,6 +4,7 @@ import { createRoot, type Root } from 'react-dom/client'
 import { MemoryRouter } from 'react-router-dom'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { fireEvent, within } from '@testing-library/dom'
+import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { chooseSelectOption } from '@/test/chooseSelectOption'
 import PdaDevicesPage from './settings/pda-devices'
@@ -12,16 +13,23 @@ import CarrierAccountsPage from './carrier-accounts'
 
 const read = vi.hoisted(() => ({
   devices: vi.fn(), warehouses: vi.fn(),
+  createDevice: vi.fn(), editDevice: vi.fn(), deleteDevice: vi.fn(), unrestricted: true, modern: true,
   abc: vi.fn(), rules: vi.fn(), coverage: vi.fn(), carriers: vi.fn(), binding: vi.fn(),
 }))
 vi.mock('@/api/stockcheck', () => ({ getAbcListApi: read.abc, getCycleRulesApi: read.rules, getCoverageApi: read.coverage }))
-vi.mock('@/api/pda-devices', () => ({ listPdaDevicesApi: read.devices }))
+vi.mock('@/api/pda-devices', () => ({
+  listPdaDevicesApi: read.devices, createPdaDeviceApi: read.createDevice, updatePdaDeviceApi: read.editDevice,
+  deletePdaDeviceApi: read.deleteDevice,
+}))
 vi.mock('@/api/warehouses', () => ({ getWarehousesActiveApi: read.warehouses }))
 vi.mock('@/api/carriers', () => ({ getCarriersApi: read.carriers, getCarrierAccountBindingApi: read.binding }))
 vi.mock('@/hooks/useActiveWorkspaceTab', () => ({ useActiveWorkspaceTab: () => true }))
 vi.mock('@/hooks/usePermission', () => ({ usePermission: () => ({ can: () => true }) }))
+vi.mock('@/api/client-capabilities', () => ({
+  useClientCapabilities: () => ({ supports: () => read.modern, confirm: async () => read.modern, ownerKey: 'fixture', isCurrent: () => true }),
+}))
 vi.mock('@/hooks/useGlobalPolicyWriteCapability', () => ({
-  useGlobalPolicyWriteCapability: () => ({ allowed: true, isAllowed: () => true, isError: false }),
+  useGlobalPolicyWriteCapability: () => ({ allowed: read.unrestricted, isAllowed: () => read.unrestricted, isError: false }),
 }))
 
 let host: HTMLDivElement, root: Root, cache: QueryClient
@@ -32,6 +40,8 @@ const carrierBinding = { carrierId: 7, carrierName: carrier.name, platformCode: 
 beforeEach(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
   vi.resetAllMocks()
+  read.unrestricted = true
+  read.modern = true
   read.warehouses.mockResolvedValue([{ id: 7, name: '合成验证仓' }])
   host = document.createElement('div')
   document.body.append(host)
@@ -77,7 +87,111 @@ it('设备列表查询保留关键词，首次失败和刷新失败不显示空�
   expect(host.textContent).not.toContain('共 1 台')
 })
 
+it('服务未声明时保留固定仓登记，不提供共用或删除操作', async () => {
+  read.modern = false
+  read.devices.mockResolvedValue({ list: [{ id: 7, deviceName: '合成手持机', warehouseId: 7, status: 'disabled' }], pagination: { total: 1 } })
+  read.createDevice.mockResolvedValue(undefined)
+  await render(<PdaDevicesPage />)
+  const user = userEvent.setup()
+  const menu = await within(host).findByRole('button', { name: '更多操作' })
+  await act(async () => user.click(menu))
+  expect(within(document.body).queryByRole('menuitem', { name: '删除' })).toBeNull()
+  await act(async () => user.keyboard('{Escape}'))
+  await click(within(host).getByRole('button', { name: '登记新设备' }))
+  const dialog = within(await within(document.body).findByRole('dialog'))
+  expect(dialog.queryByText(/不限仓/)).toBeNull()
+  await act(async () => fireEvent.change(dialog.getByRole('textbox', { name: '设备名称' }), { target: { value: '手持机' } }))
+  const trigger = dialog.getByRole('combobox', { name: '所属仓库' })
+  Element.prototype.scrollIntoView ??= () => {}
+  await act(async () => { trigger.focus(); await user.keyboard('{ArrowDown}') })
+  expect(within(document.body).queryByRole('option', { name: '不限仓作业' })).toBeNull()
+  await act(async () => { within(document.body).getByRole('option', { name: '合成验证仓' }).focus(); await user.keyboard('{Enter}') })
+  await click(dialog.getByRole('button', { name: '登记并生成密钥' }))
+  expect(read.createDevice).toHaveBeenCalledWith({ deviceName: '手持机', warehouseId: 7 })
+})
+
+it('已停用设备在更多操作中删除，取消不提交，确认后刷新列表', async () => {
+  const user = userEvent.setup()
+  const device = { id: 7, deviceName: '合成手持机', deviceCode: 'PDA007', warehouseId: 7, status: 'disabled' }
+  read.devices.mockResolvedValue({ list: [device], pagination: { total: 1 } })
+  read.deleteDevice.mockResolvedValue({ id: device.id })
+  await render(<PdaDevicesPage />)
+  const openDelete = async () => {
+    const trigger = await within(host).findByRole('button', { name: '更多操作' })
+    await act(async () => user.click(trigger))
+    const remove = within(document.body).getByRole('menuitem', { name: '删除' })
+    await act(async () => user.click(remove))
+    return within(document.body).findByRole('dialog', { name: /删除 PDA 设备/ })
+  }
+  const confirm = await openDelete()
+  expect(confirm.textContent).toContain(device.deviceCode)
+  await click(within(confirm).getByRole('button', { name: '取消' }))
+  expect(read.deleteDevice).not.toHaveBeenCalled()
+  const again = await openDelete()
+  read.devices.mockResolvedValue({ list: [], pagination: { total: 0 } })
+  await click(within(again).getByRole('button', { name: '删除' }))
+  expect(read.deleteDevice).toHaveBeenCalledWith(device.id, expect.any(String))
+  await vi.waitFor(() => expect(within(host).queryByText(device.deviceName)).toBeNull())
+})
+
+it.each(['登记新设备', '编辑'])('设备%s时可明确选择不限仓作业', async action => {
+  read.devices.mockResolvedValue({ list: [{ id: 1, deviceName: '手持机', deviceCode: 'PDA007', warehouseId: 7, status: 'active' }], pagination: { total: 1 } })
+  read.createDevice.mockResolvedValue(undefined)
+  read.editDevice.mockResolvedValue(undefined)
+  await render(<PdaDevicesPage />)
+  await click(await within(host).findByRole('button', { name: action }))
+  const dialog = within(await within(document.body).findByRole('dialog'))
+  const create = action === '登记新设备'
+  const submit = dialog.getByRole<HTMLButtonElement>('button', { name: create ? '登记并生成密钥' : '保存修改' })
+  if (create) {
+    await act(async () => { fireEvent.change(dialog.getByRole('textbox', { name: '设备名称' }), { target: { value: '手持机' } }) })
+    expect(submit.disabled).toBe(true)
+  }
+  await chooseSelectOption(dialog.getByRole('combobox', { name: '所属仓库' }), '不限仓作业')
+  await click(submit)
+  const data = { deviceName: '手持机', warehouseId: null }
+  if (create) expect(read.createDevice).toHaveBeenCalledWith(data)
+  else expect(read.editDevice).toHaveBeenCalledWith(1, { warehouseId: null })
+})
+
+it.each(['登记新设备', '编辑'])('设备%s过程中服务撤回共用支持，保留名称、恢复选仓占位并阻止误写', async action => {
+  read.devices.mockResolvedValue({ list: [{ id: 1, deviceName: '手持机', deviceCode: 'PDA007', warehouseId: 7, status: 'active' }], pagination: { total: 1 } })
+  await render(<PdaDevicesPage />)
+  await click(await within(host).findByRole('button', { name: action }))
+  const dialog = within(await within(document.body).findByRole('dialog'))
+  const input = dialog.getByRole<HTMLInputElement>('textbox', { name: '设备名称' })
+  await act(async () => { fireEvent.change(input, { target: { value: '已填写的名称' } }) })
+  const warehouse = dialog.getByRole('combobox', { name: '所属仓库' })
+  await chooseSelectOption(warehouse, '不限仓作业')
+  const submit = dialog.getByRole<HTMLButtonElement>('button', { name: action === '登记新设备' ? '登记并生成密钥' : '保存修改' })
+  expect(submit.disabled).toBe(false)
+  read.modern = false
+  await click(submit)
+  await refresh(['pda-devices'])
+  await vi.waitFor(() => expect(submit.disabled).toBe(true))
+  expect(warehouse.textContent).toContain('请选择所属仓库')
+  expect(input.value).toBe('已填写的名称')
+  expect(read.createDevice).not.toHaveBeenCalled()
+  expect(read.editDevice).not.toHaveBeenCalled()
+  await chooseSelectOption(warehouse, '合成验证仓')
+  expect(submit.disabled).toBe(false)
+})
+
+it.each([7, null])('仅改名时不回写打开弹窗时的仓库 %s，刷新列表不改变编辑基准', async warehouseId => {
+  const device = { id: 1, deviceName: '手持机', deviceCode: 'PDA007', warehouseId, status: 'active' }
+  read.devices.mockResolvedValue({ list: [device], pagination: { total: 1 } })
+  await render(<PdaDevicesPage />)
+  await click(await within(host).findByRole('button', { name: '编辑' }))
+  const dialog = within(await within(document.body).findByRole('dialog'))
+  await act(async () => { fireEvent.change(dialog.getByRole('textbox', { name: '设备名称' }), { target: { value: '一号机' } }) })
+  read.devices.mockResolvedValue({ list: [{ ...device, warehouseId: 8 }], pagination: { total: 1 } })
+  await refresh(['pda-devices'])
+  await click(dialog.getByRole('button', { name: '保存修改' }))
+  expect(read.editDevice).toHaveBeenCalledWith(1, { deviceName: '一号机' })
+})
+
 it.each(['登记新设备', '编辑'])('设备%s时仓库选项读取失败可在弹窗重试，保留已输入名称', async action => {
+  read.unrestricted = false
   read.warehouses.mockRejectedValueOnce(failure).mockResolvedValue([{ id: 7, name: '合成验证仓' }])
   read.devices.mockResolvedValue({ list: [{ id: 1, deviceName: '合成手持机', deviceCode: 'PDA007', warehouseId: null, status: 'active' }], pagination: { total: 1 } })
   await render(<PdaDevicesPage />)

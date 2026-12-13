@@ -14,7 +14,7 @@ export const getProductQtyPoliciesApi = async (ids: number[], config?: Parameter
 export const getProductApi        = async (id: number, config?: Parameters<typeof apiClient.get>[1]) => apiClient.get<Product>(`/products/${id}`, config)
 export const getProductSupplyOverviewApi = async (id: number, signal?: AbortSignal) =>
   apiClient.get<ProductSupplyOverview>(`/products/${id}/supply-overview`, { signal, skipGlobalError: true })
-export const getProductsApi       = async (p: QueryParams, signal?: AbortSignal) => apiClient.get<PaginatedData<Product>>('/products', { params: p, signal })
+export const getProductsApi       = async (p: QueryParams, signal?: AbortSignal) => apiClient.get<PaginatedData<Product>>('/products', { params: p, signal, skipGlobalError: true })
 export const createProductApi     = async (d: CreateProductParams) => apiClient.post<{id:number}>('/products', d)
 export const updateProductApi     = async (id:number, d: UpdateProductParams, requestKey=createRequestKey('product.update')) => { await apiClient.put(`/products/${id}`, d, { headers:withRequestKeyHeaders(requestKey) }) }
 export const deleteProductApi     = async (id:number, config?: Parameters<typeof apiClient.delete>[1]) => { await apiClient.delete(`/products/${id}`, config) }

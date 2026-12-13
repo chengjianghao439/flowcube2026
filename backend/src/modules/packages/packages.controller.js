@@ -88,7 +88,7 @@ async function finish(req, res, next) {
       scopeWarehouseIds: req.user?.warehouseIds ?? null,
       pdaWarehouseId: req.pda?.warehouseId ?? null,
     })
-    return successResponse(res, result, '箱子已完成并已进入打印链')
+    return successResponse(res, result, '箱子已完成，箱贴状态请查看打印记录')
   } catch (e) { next(e) }
 }
 

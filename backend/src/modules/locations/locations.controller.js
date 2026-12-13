@@ -22,7 +22,7 @@ async function list(req, res, next) {
       warehouseId: warehouseId ? parseInt(warehouseId) : null,
       status: status || '',
       zone: zone || '',
-      scopeWarehouseIds: scopeOf(req),
+      scopeWarehouseIds: effectiveScopeOf(req),
     })
     return successResponse(res, result, '查询成功')
   } catch (err) { next(err) }
@@ -30,7 +30,7 @@ async function list(req, res, next) {
 
 async function detail(req, res, next) {
   try {
-    const data = await locationsService.findById(parseInt(req.params.id), scopeOf(req))
+    const data = await locationsService.findById(parseInt(req.params.id), effectiveScopeOf(req))
     return successResponse(res, data, '查询成功')
   } catch (err) { next(err) }
 }

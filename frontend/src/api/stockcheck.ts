@@ -3,6 +3,7 @@ import { getOperationRequestStatusApi } from './operation-requests'
 import { useAuthStore } from '@/store/authStore'
 import type { PaginatedData } from '@/types'
 import type { StockCheck, CreateCheckParams, AbcClassRow, CycleCandidate, CycleRulesResult, CoverageRow, PendingScanCheck, ScanCheckDetail, SaveLocationScansResult } from '@/types/stockcheck'
+import { SURPLUS_REQUEST_VERSION } from '@/types/stockcheck'
 import { withRequestKeyHeaders } from '@/lib/requestKey'
 export const getCheckListApi   = (params: object) => client.get<PaginatedData<StockCheck>>('/stockcheck', { params })
 export const getCheckDetailApi = (id: number) => client.get<StockCheck>(`/stockcheck/${id}`)
@@ -11,31 +12,45 @@ export const createCheckApi    = (data: CreateCheckParams, requestKey?: string, 
     ...config,
     ...(requestKey ? { headers: { ...config?.headers, ...withRequestKeyHeaders(requestKey) } } : {}),
   })
-// ERP 盘点详情自行展示失败原因并保留草稿，避免全局与页面重复提示。
-export const updateCheckItemsApi = (id: number, items: { id: number; actualQty: number }[]) => client.put<null>(`/stockcheck/${id}/items`, { items }, { skipGlobalError: true })
 export const requestCheckApprovalApi = (id: number) =>
   client.post<StockCheck>(`/stockcheck/${id}/request-approval`, {}, { headers: { 'X-Client': 'pda' }, skipGlobalError: true })
 
-export const approveCheckDiffApi = (id: number) =>
-  client.post<StockCheck>(`/stockcheck/${id}/approve-diff`, {}, { skipGlobalError: true })
+const decisionConfig = { automaticReplay: false, skipGlobalError: true } as const
 
-export const rejectCheckDiffApi = (id: number, reason?: string) =>
-  client.post<StockCheck>(`/stockcheck/${id}/reject-diff`, { reason }, { skipGlobalError: true })
+export const approveCheckDiffApi = (id: number, expectedReviewVersion: string, requestKey: string) =>
+  client.post<Pick<StockCheck, 'id' | 'status'>>(`/stockcheck/${id}/approve-diff`, { expectedReviewVersion }, {
+    ...decisionConfig, headers: withRequestKeyHeaders(requestKey, { 'X-Client': 'pda' }),
+  })
 
+export const rejectCheckDiffApi = (id: number, reason: string, expectedReviewVersion: string, requestKey: string) =>
+  client.post<Pick<StockCheck, 'id' | 'status'>>(`/stockcheck/${id}/reject-diff`, { reason, expectedReviewVersion }, {
+    ...decisionConfig, headers: withRequestKeyHeaders(requestKey, { 'X-Client': 'pda' }),
+  })
+
+export const cancelCheckApi = (id: number, requestKey: string) =>
+  client.post<null>(`/stockcheck/${id}/cancel`, {}, {
+    ...decisionConfig, headers: withRequestKeyHeaders(requestKey, { 'X-Client': 'pda' }),
+  })
+
+export interface RegisterSurplusBody { locationId: number; qty: number; remark?: string }
+export interface RegisterSurplusResult {
+  checkId: number
+  itemId: number
+  locationId: number
+  surplusId: number
+  containerId: number
+  barcode: string
+  locationCode: string
+  qty: number
+  printJobId: number | null
+  actualQty: number | null
+}
 export const registerCheckSurplusApi = (
-  id: number,
-  itemId: number,
-  body: { locationId: number; qty: number; remark?: string },
+  id: number, itemId: number, body: RegisterSurplusBody, requestKey: string, config: Parameters<typeof client.post>[2],
 ) =>
-  client.post<{
-    surplusId: number
-    containerId: number
-    barcode: string
-    locationCode: string
-    qty: number
-    printJobId: number | null
-    actualQty: number
-  }>(`/stockcheck/${id}/items/${itemId}/surplus`, body, { headers: { 'X-Client': 'pda' }, skipGlobalError: true })
+  client.post<RegisterSurplusResult>(`/stockcheck/${id}/items/${itemId}/surplus`, { surplusRequestVersion: SURPLUS_REQUEST_VERSION, payload: body }, {
+    ...config, skipGlobalError: true, headers: { ...config?.headers, 'X-Client': 'pda', ...withRequestKeyHeaders(requestKey) },
+  })
 
 export const confirmCheckSurplusBarcodeApi = (id: number, surplusId: number, barcode: string) =>
   client.post<{ surplusId: number; barcode: string; confirmed: boolean }>(
@@ -44,7 +59,7 @@ export const confirmCheckSurplusBarcodeApi = (id: number, surplusId: number, bar
     { headers: { 'X-Client': 'pda' }, skipGlobalError: true },
   )
 
-// 每份盘点仅能正式执行一次，仅限经 ERP 确认通过(5)后由 PDA 触发落账。
+// 每份盘点仅能正式执行一次，仅限审批通过(5)后由 PDA 触发落账。
 export async function submitCheckApi(id: number) {
   const { user, sessionGeneration } = useAuthStore.getState()
   if (!user?.id) throw new Error('登录状态已变化，请重新打开盘点单')
@@ -66,13 +81,18 @@ export async function submitCheckApi(id: number) {
     throw new Error('盘点执行结果待核对，请刷新详情；仍为待执行时可用原请求重试')
   }
 }
-export const refreshCheckItemApi = (id: number, itemId: number) => client.post<{ itemId: number; productName: string; bookQty: number }>(`/stockcheck/${id}/items/${itemId}/refresh`, undefined, { skipGlobalError: true })
+export const refreshCheckItemApi = (id: number, itemId: number, expectedFormalVersion: string, requestKey: string) =>
+  client.post<{ itemId: number; productName: string; bookQty: number }>(
+    `/stockcheck/${id}/items/${itemId}/refresh`, { expectedFormalVersion }, { ...decisionConfig, headers: withRequestKeyHeaders(requestKey, { 'X-Client': 'pda' }) },
+  )
 export const confirmCheckDraftApi = (id: number) => client.post<null>(`/stockcheck/${id}/confirm`, undefined, { skipGlobalError: true })
 export const removeCheckDraftItemApi = (id: number, itemId: number) => client.delete<null>(`/stockcheck/${id}/items/${itemId}`, { skipGlobalError: true })
-export const cancelCheckApi    = (id: number) => client.post<null>(`/stockcheck/${id}/cancel`, undefined, { skipGlobalError: true })
+export const cancelCheckDraftApi = (id: number) => client.post<null>(`/stockcheck/${id}/cancel-draft`, undefined, {
+  skipGlobalError: true, automaticReplay: false, headers: withRequestKeyHeaders(`stockcheck-cancel-draft-${id}`),
+})
 
 // PDA 扫码盘点（文档13 §4.3）：一律扫容器码——个体扫到即计 1，数量容器扫码后填实盘数
-/** PDA 任务池：进行中的盘点单 */
+/** PDA 任务池：进行中、待审批和待落账的盘点单 */
 export const getPendingScanChecksApi = () => client.get<PendingScanCheck[]>('/stockcheck/scan/pending')
 /** PDA 作业页：该盘点单的明细行（含账面/已扫容器数与已扫明细） */
 export const getScanCheckItemsApi = (id: number) => client.get<ScanCheckDetail>(`/stockcheck/${id}/scan-items`)

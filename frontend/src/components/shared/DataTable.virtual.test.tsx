@@ -124,3 +124,28 @@ test('显式录入虚拟行保留屏幕外焦点与输入，间隔占位仍守�
   const total = [...host.querySelectorAll<HTMLTableRowElement>('tbody tr')].reduce((sum, row) => sum + (row.hasAttribute('aria-hidden') ? Number.parseFloat(row.cells[0].style.height) : 48), 0)
   expect(total).toBe(48000)
 })
+
+test.each([100,199,200])('列表 %i 条时挂载可视行并保留真实总数', count => {
+  render(true, rows.slice(0,count))
+  expect(host.querySelector('table')?.getAttribute('aria-rowcount')).toBe(String(count+1))
+  expect(host.querySelectorAll('tbody tr').length).toBeLessThan(50)
+})
+
+test('工作区隐藏后断开横向溢出观察，切回重新测量', () => {
+  const watched = new Set<Element>()
+  vi.stubGlobal('ResizeObserver', class {
+    targets = new Set<Element>()
+    observe(e: Element) { this.targets.add(e); watched.add(e) }
+    disconnect() { this.targets.forEach(e => watched.delete(e)) }
+  })
+  const show = (active: boolean) => act(() => root.render(<SectionVisibilityContext.Provider value={active}>
+    <DataTable data={rows.slice(0,3)} columns={columns} scrollLabel="货架列表" />
+  </SectionVisibilityContext.Provider>))
+  show(true)
+  const table = host.querySelector('table')!
+  expect(watched.has(table)).toBe(true)
+  show(false)
+  expect(watched.has(table)).toBe(false)
+  show(true)
+  expect(watched.has(table)).toBe(true)
+})

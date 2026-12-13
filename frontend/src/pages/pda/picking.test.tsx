@@ -129,6 +129,8 @@ test('复核员查看待拣订单不会启动拣货，即便缓存仍带有拣�
     permissions: ['pda.warehouse.execute', 'warehouse.task.view', 'warehouse.task.pick'],
   } })
   await mount()
+  expect(host.textContent).not.toContain('按商品拣货')
+  expect(host.querySelector('button[aria-label="查看 P1001 拣货进度"]')?.textContent).toContain('查看进度')
   await act(async () => { [...host.querySelectorAll('button')].find(button => button.textContent === '订单列表')!.click() })
   expect(host.textContent).not.toContain('开始拣货')
   const view = [...host.querySelectorAll('button')].find(b => b.textContent?.includes('SO001') && b.textContent.includes('查看进度'))

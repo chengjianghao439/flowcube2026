@@ -94,7 +94,7 @@ function PutawaySelectStep() {
   return (
     <div className="flex min-h-screen flex-col bg-background">
       <PdaHeader
-        title="扫码上架"
+        title={canPutaway ? '扫码上架' : '上架进度'}
         onBack={() => navigate('/pda')}
         right={<PdaRefreshButton loading={isFetching} onRefresh={() => refetch()} />}
       />
@@ -111,7 +111,7 @@ function PutawaySelectStep() {
             <PdaEmptyCard
               icon={<ArrowUpFromLine className="h-12 w-12 text-muted-foreground" />}
               title="暂无待上架收货单"
-              description="收货登记后自动出现；也可以直接扫描待上架库存条码进入对应收货单。"
+              description={canPutaway ? '收货登记后也可以直接扫描待上架库存条码进入对应收货单。' : '收货登记后会显示待上架任务。'}
             />
           )}
           {!isError && tasks.map(t => {
@@ -125,7 +125,7 @@ function PutawaySelectStep() {
                 key={t.id}
                 code={t.taskNo}
                 badges={<SoftStatusLabel label={t.status === 3 ? '待上架' : '收货中'} tone="active" className="shrink-0" />}
-                actionLabel="去上架 →"
+                actionLabel={canPutaway ? '去上架 →' : '查看进度 →'}
                 title={t.supplierName ?? '未知供应商'}
                 meta={[t.warehouseName, t.purchaseOrderNo ? `采购单 ${t.purchaseOrderNo}` : null].filter(Boolean).join(' · ')}
                 remark={t.remark}
@@ -307,14 +307,14 @@ function PutawayRunner({ taskId, task }: { taskId: number; task: InboundTask }) 
   return (
     <div className="flex min-h-screen flex-col bg-background">
       <PdaHeader
-        title="扫码上架"
+        title={canPutaway ? '扫码上架' : '上架进度'}
         subtitle={task.taskNo ? `${task.taskNo}${task.warehouseName ? ` · ${task.warehouseName}` : ''}` : `任务 #${taskId}`}
         progress={totalContainers > 0 ? { current: storedContainers, total: totalContainers, label: '本单上架进度' } : undefined}
         backLabel="← 上架列表"
         onBack={() => navigate('/pda/putaway')}
         right={<span className="text-xs tabular-nums text-muted-foreground">待上架 {waitingContainers} 箱</span>}
       />
-      <PdaFlowSteps steps={flowDef.steps} currentId={engine.stepId} />
+      {canPutaway && <PdaFlowSteps steps={flowDef.steps} currentId={engine.stepId} />}
 
       <div className="flex-1 overflow-y-auto">
         <div className="max-w-md mx-auto px-4 py-3 w-full space-y-3">
@@ -507,6 +507,9 @@ function PutawayRunner({ taskId, task }: { taskId: number; task: InboundTask }) 
 }
 
 export default function PdaPutawayPage() {
+  const canPutaway = usePdaWriteAccess(PERMISSIONS.INBOUND_PUTAWAY_EXECUTE)
+  const pageTitle = canPutaway ? '扫码上架' : '上架进度'
+  const canReceive = usePdaWriteAccess(PERMISSIONS.INBOUND_RECEIVE_EXECUTE)
   const navigate = useNavigate()
   const { id } = useParams<{ id?: string }>()
   const taskId = id ? Number(id) : 0
@@ -527,7 +530,7 @@ export default function PdaPutawayPage() {
   const recoveryNotice = <PdaInboundReceiptNotice taskId={taskId} operation="putaway" />
   if (isError || (!isLoading && !task)) {
     return <div className="min-h-screen bg-background">
-      <PdaHeader title="扫码上架" onBack={() => navigate('/pda/putaway')} />{recoveryNotice}
+      <PdaHeader title={pageTitle} onBack={() => navigate('/pda/putaway')} />{recoveryNotice}
       <PdaEmptyState title="加载失败" description="上架任务暂时无法读取，请检查网络后重试" actionText="重试" onAction={() => { void refetch() }} />
     </div>
   }
@@ -535,7 +538,7 @@ export default function PdaPutawayPage() {
   if (isLoading || !task) {
     return (
       <div className="min-h-screen bg-background">
-        <PdaHeader title="扫码上架" onBack={() => navigate('/pda/putaway')} />{recoveryNotice}
+        <PdaHeader title={pageTitle} onBack={() => navigate('/pda/putaway')} />{recoveryNotice}
         <PdaLoading className="h-40 mt-8" />
       </div>
     )
@@ -544,12 +547,12 @@ export default function PdaPutawayPage() {
   if (task.status === 1) {
     return (
       <div className="min-h-screen bg-background">
-        <PdaHeader title="扫码上架" onBack={() => navigate('/pda/putaway')} />{recoveryNotice}
+        <PdaHeader title={pageTitle} onBack={() => navigate('/pda/putaway')} />{recoveryNotice}
         <PdaEmptyState
           icon={<Hourglass className="h-12 w-12 text-muted-foreground" />}
           title="尚未收货"
-          description="这张收货单还没有开始收货，请先到收货页登记实收数量，已收到的货即可扫码上架。"
-          actionText="返回扫码上架"
+          description="这张收货单还没有开始收货，登记实收数量后即可上架。"
+          actionText="返回上架列表"
           onAction={() => navigate('/pda/putaway')}
         />
       </div>
@@ -559,12 +562,12 @@ export default function PdaPutawayPage() {
   if (!task.submittedAt) {
     return (
       <div className="min-h-screen bg-background">
-        <PdaHeader title="扫码上架" onBack={() => navigate('/pda/putaway')} />{recoveryNotice}
+        <PdaHeader title={pageTitle} onBack={() => navigate('/pda/putaway')} />{recoveryNotice}
         <PdaEmptyState
           icon={<ArrowUpFromLine className="h-12 w-12 text-muted-foreground" />}
           title="未提交"
           description="收货订单尚未提交，请先在 ERP 中提交。"
-          actionText="返回扫码上架"
+          actionText="返回上架列表"
           onAction={() => navigate('/pda/putaway')}
         />
       </div>
@@ -574,12 +577,12 @@ export default function PdaPutawayPage() {
   if (task.status === 4 || task.status === 5) {
     return (
       <div className="min-h-screen bg-background">
-        <PdaHeader title="扫码上架" onBack={() => navigate('/pda/putaway')} />{recoveryNotice}
+        <PdaHeader title={pageTitle} onBack={() => navigate('/pda/putaway')} />{recoveryNotice}
         <PdaEmptyState
           icon={<CircleCheck className="h-12 w-12 text-muted-foreground" />}
           title={task.status === 5 ? '已取消' : '已完成'}
           description={task.status === 5 ? '该收货订单已取消，不能继续上架。' : '该订单上架已完成。'}
-          actionText="返回扫码上架"
+          actionText="返回上架列表"
           onAction={() => navigate('/pda/putaway')}
         />
       </div>
@@ -588,8 +591,13 @@ export default function PdaPutawayPage() {
 
   if (task.status === 2 && (task.putawaySummary?.waitingContainers ?? 0) === 0) {
     return <div className="min-h-screen bg-background">
-      <PdaHeader title="扫码上架" onBack={() => navigate('/pda/putaway')} />{recoveryNotice}
-      <PdaEmptyState title="暂无待上架货物" description="已收到的货已全部上架，仍可继续收货" actionText="继续收货" onAction={() => navigate(`/pda/receive/${taskId}`)} />
+      <PdaHeader title={pageTitle} onBack={() => navigate('/pda/putaway')} />{recoveryNotice}
+      <PdaEmptyState
+        title="暂无待上架货物"
+        description={canReceive ? '已收到的货已全部上架，仍可继续收货' : '已收到的货已全部上架，整单仍在收货中。'}
+        actionText={canReceive ? '继续收货' : '查看收货进度'}
+        onAction={() => navigate(`/pda/receive/${taskId}`)}
+      />
     </div>
   }
   return <PutawayRunner key={taskId} taskId={taskId} task={task} />

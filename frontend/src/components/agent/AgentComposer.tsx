@@ -166,7 +166,7 @@ export default function AgentComposer({
             </div>
 
             <div className="flex items-center gap-3 shrink-0">
-              <span className="hidden sm:inline-flex items-center gap-1.5 text-[11px] text-muted-foreground/75 select-none">
+              <span className="hidden sm:inline-flex items-center gap-1.5 text-xs text-muted-foreground select-none">
                 <span>Enter 发送</span>
                 <span aria-hidden="true">·</span>
                 <span>Shift+Enter 换行</span>

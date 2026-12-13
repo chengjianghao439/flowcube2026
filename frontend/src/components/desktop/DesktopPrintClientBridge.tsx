@@ -21,20 +21,20 @@ type ClaimedJob = {
   ackToken?: string | null
 }
 
+class BindingUnreadableError extends Error {}
+
 async function getDesktopClientInfo(): Promise<ClientInfo | null> {
   if (!isElectronRuntime()) return null
   const fn = window.flowcubeDesktop?.getClientInfo
   if (typeof fn !== 'function') return null
-  try {
-    const info = await fn()
-    if (!info?.clientId || !info?.hostname) return null
-    const origin = getEffectiveApiOrigin()
-    const credential = origin ? await window.flowcubeDesktop?.getPrintClientCredential?.(origin) : null
-    if (!credential) return null
-    return { ...info, credential, origin: origin! }
-  } catch {
-    return null
-  }
+  // IPC 被拒绝是临时失败，交给轮询退避重试。只有明确的空结果才停止本机查询。
+  const info = await fn()
+  if (!info?.clientId || !info?.hostname) return null
+  const origin = getEffectiveApiOrigin()
+  if (!origin) return null
+  const credential = await window.flowcubeDesktop?.getPrintClientCredential?.(origin)
+  if (credential && typeof credential !== 'string') throw new BindingUnreadableError()
+  return credential ? { ...info, credential, origin } : null
 }
 
 function clientHeaders(info: ClientInfo) { return { 'X-Client-Id': info.clientId, 'X-Print-Client-Credential': info.credential } }
@@ -74,11 +74,11 @@ async function printClaimedJob(info: ClientInfo, job: ClaimedJob) {
   const printerName = String(job.printerName || '').trim()
   const content = String(job.content || '')
   if (!printerName) {
-    await failClientJob(info, job.id, '打印机未配置本机名称', job.ackToken).catch(() => {})
+    await failClientJob(info, job.id, '打印机未配置本机名称', job.ackToken)
     return
   }
   if (!content.trim()) {
-    await failClientJob(info, job.id, '打印内容为空', job.ackToken).catch(() => {})
+    await failClientJob(info, job.id, '打印内容为空', job.ackToken)
     return
   }
   try {
@@ -89,25 +89,26 @@ async function printClaimedJob(info: ClientInfo, job: ClaimedJob) {
       e instanceof Error && e.message.trim()
         ? e.message.trim()
         : '本机 RAW 打印失败'
-    await failClientJob(info, job.id, message, job.ackToken).catch(() => {})
+    await failClientJob(info, job.id, message, job.ackToken)
     return
   }
   // RAW 已提交到操作系统：核销上报失败（网络卡顿/断网）不等于打印失败，不能再判为 fail，
   // 否则会把已经印好的标签误记为失败，后续人工重试会导致重复出纸。失败留给 TTL 兜底清扫。
-  await completeClientJob(info, job.id, job.ackToken).catch(() => {})
+  await completeClientJob(info, job.id, job.ackToken)
 }
 
 export const PRINT_CLIENT_REGISTERED_EVENT = 'flowcube:print-client-registered'
 
 export default function DesktopPrintClientBridge() {
-  const [registrationRequired, setRegistrationRequired] = useState(false)
+  const [bindingIssue, setBindingIssue] = useState<'expired' | 'unreadable' | null>(null)
   const isAuthenticated = useAuthStore((s) => s.isAuthenticated)
+  const sessionGeneration = useAuthStore(s => s.sessionGeneration)
   const { can } = usePermission()
   const canConsumePrint = can(PERMISSIONS.PRINT_CLIENT_CONSUME)
 
   useEffect(() => {
     if (!isElectronRuntime() || !isAuthenticated || !canConsumePrint) {
-      setRegistrationRequired(false)
+      setBindingIssue(null)
       setDesktopClientId(null)
       return
     }
@@ -116,136 +117,164 @@ export default function DesktopPrintClientBridge() {
     let cancelled = false
     let claimBusy = false
     let heartbeatBusy = false
-    // 本轮执行期间又被唤醒（页面刚入队新任务）：结束后立刻补跑一轮，
-    // 否则这次唤醒会因为 busy 被丢弃，用户要多等一个轮询周期才出纸。
     let claimRerunRequested = false
-    let cachedInfo: Awaited<ReturnType<typeof getDesktopClientInfo>> = null
+    let version = 0
+    let paused = false
+    let cachedInfo: ClientInfo | null = null
+    let localReadFailures = 0
     let claimBackoffIdx = 0
-    const CLAIM_DELAYS_MS = [4000, 8000, 15000]
+    const delays = [4000, 8000, 15000]
     let claimTimer: number | null = null
+    let heartbeatTimer: number | null = null
 
-    const resolveClientInfo = async (forceRefresh = false): Promise<Awaited<ReturnType<typeof getDesktopClientInfo>>> => {
-      if (!forceRefresh && cachedInfo) return cachedInfo
-      const info = await getDesktopClientInfo()
-      if (cancelled) return null
-      cachedInfo = info
-      setRegistrationRequired(!info)
-      // 让入队请求能带上本机标识，实现「在哪台电脑点的就从哪台电脑的打印机出纸」
-      setDesktopClientId(info?.clientId ?? null)
-      return info
+    const stopTimers = () => {
+      if (claimTimer != null) window.clearTimeout(claimTimer)
+      if (heartbeatTimer != null) window.clearInterval(heartbeatTimer)
+      claimTimer = heartbeatTimer = null
     }
-
-    const handleCredentialError = (e: unknown) => {
-      const failure = e as { status?: number; code?: string; response?: { status?: number } }
-      if (failure.code === 'PRINT_CLIENT_CREDENTIAL_INVALID' || (failure.status ?? failure.response?.status) === 401) {
-        cachedInfo = null
-        setRegistrationRequired(true)
+    const pause = (expired: boolean) => {
+      paused = true
+      cachedInfo = null
+      stopTimers()
+      setDesktopClientId(null)
+      setBindingIssue(expired ? 'expired' : null)
+    }
+    const handleCredentialError = (e: unknown, generation: number) => {
+      if (!cancelled && generation === version && (e as { code?: string } | null)?.code === 'PRINT_CLIENT_CREDENTIAL_INVALID') {
+        pause(true)
       }
     }
 
+    // 已绑定的电脑即使最小化、打印批次耗时较长，也要独立发送心跳。
     const sendHeartbeat = async () => {
-      if (cancelled || heartbeatBusy) return
+      if (cancelled || heartbeatBusy || !cachedInfo) return
+      const generation = version
       heartbeatBusy = true
       try {
-        const info = await resolveClientInfo(true)
-        if (!info || cancelled) return
-        await heartbeatClient(info)
-      } catch (e) {
-        handleCredentialError(e)
+        await heartbeatClient(cachedInfo)
+      } catch (error) {
+        handleCredentialError(error, generation)
       } finally {
         heartbeatBusy = false
       }
     }
 
-    const scheduleNextClaim = () => {
-      if (cancelled) return
-      if (claimTimer != null) window.clearTimeout(claimTimer)
-      const delay = CLAIM_DELAYS_MS[Math.min(claimBackoffIdx, CLAIM_DELAYS_MS.length - 1)]
-      claimTimer = window.setTimeout(() => {
-        claimTimer = null
-        void runClaim(false)
-      }, delay)
-    }
-
-    const runClaim = async (withHeartbeat: boolean) => {
-      if (cancelled) return
+    const runClaim = async () => {
+      if (cancelled || paused) return
       if (claimBusy) {
         claimRerunRequested = true
         return
       }
       claimBusy = true
+      const generation = version
       try {
-        const info = await resolveClientInfo(withHeartbeat)
-        if (!info || cancelled) return
-        if (withHeartbeat) await heartbeatClient(info)
+        if (!cachedInfo) {
+          let info: ClientInfo | null
+          try {
+            info = await getDesktopClientInfo()
+            if (generation === version) localReadFailures = 0
+          } catch (error) {
+            if (!cancelled && generation === version) {
+              localReadFailures++
+              if (localReadFailures >= 3 && error instanceof BindingUnreadableError) setBindingIssue('unreadable')
+            }
+            throw error
+          }
+          if (cancelled || generation !== version) return
+          if (!info) return pause(false)
+          await heartbeatClient(info)
+          if (cancelled || generation !== version) return
+          cachedInfo = info
+          setDesktopClientId(info.clientId)
+          setBindingIssue(null)
+          heartbeatTimer = window.setInterval(() => { void sendHeartbeat() }, 20_000)
+        }
+        const info = cachedInfo
         const jobs = await claimClientJobs(info)
-        if (jobs.length > 0) {
-          claimBackoffIdx = 0
-        } else {
-          claimBackoffIdx = Math.min(claimBackoffIdx + 1, CLAIM_DELAYS_MS.length - 1)
-        }
+        claimBackoffIdx = jobs.length ? 0 : Math.min(claimBackoffIdx + 1, delays.length - 1)
         for (const job of jobs) {
-          if (cancelled) break
-          await printClaimedJob(info, job)
+          // 失效或切换绑定后，不再把旧批次的下一张提交给操作系统。
+          if (cancelled || paused || generation !== version) break
+          try {
+            await printClaimedJob(info, job)
+          } catch (error) {
+            handleCredentialError(error, generation)
+          }
         }
-      } catch (e) {
-        handleCredentialError(e)
-        // 静默重试，避免桌面端每次轮询都弹错误
+      } catch (error) {
+        handleCredentialError(error, generation)
+        claimBackoffIdx = Math.min(claimBackoffIdx + 1, delays.length - 1)
       } finally {
         claimBusy = false
-        if (claimRerunRequested && !cancelled) {
-          claimRerunRequested = false
-          claimBackoffIdx = 0
-          void runClaim(false)
-        } else {
-          scheduleNextClaim()
+        if (!cancelled && !paused) {
+          if (claimRerunRequested) {
+            claimRerunRequested = false
+            claimBackoffIdx = 0
+            void runClaim()
+          } else {
+            claimTimer = window.setTimeout(() => {
+              claimTimer = null
+              void runClaim()
+            }, localReadFailures >= 3 ? 60_000 : delays[claimBackoffIdx])
+          }
         }
       }
     }
 
-    // 业务页面入队后通过 triggerPrintPoll() 唤醒本客户端立即领取，无需自己执行打印
-    registerPrintPoller(() => {
+    // 普通入队只唤醒活跃消费者，不能让未绑定的电脑反复读本机凭据。
+    const requestPoll = () => {
+      if (paused || localReadFailures >= 3) return
+      if (claimTimer != null) window.clearTimeout(claimTimer)
+      claimTimer = null
       claimBackoffIdx = 0
-      if (claimTimer != null) {
-        window.clearTimeout(claimTimer)
-        claimTimer = null
-      }
-      void runClaim(false)
-    })
+      void runClaim()
+    }
+    registerPrintPoller(requestPoll)
 
-    // 管理员在本机重新注册工作站凭据后立即清理旧缓存并重新心跳领取，无需重启桌面端
-    const handleRegistered = () => {
+    const reconnect = () => {
+      localReadFailures = 0
+      version++
+      stopTimers()
+      paused = false
       cachedInfo = null
       claimBackoffIdx = 0
-      setRegistrationRequired(false)
-      if (claimTimer != null) {
-        window.clearTimeout(claimTimer)
-        claimTimer = null
-      }
-      void runClaim(true)
+      claimRerunRequested = false
+      setDesktopClientId(null)
+      void runClaim()
     }
-    window.addEventListener(PRINT_CLIENT_REGISTERED_EVENT, handleRegistered)
-
-    // 启动首轮完成心跳与领取；后续心跳（20s，低于后端 30s 离线阈值）与自适应退避领取（4s→8s→15s）解耦。
-    void runClaim(true)
-    const heartbeatTimer = window.setInterval(() => { void sendHeartbeat() }, 20_000)
+    const onOnline = () => {
+      if (!cachedInfo) return reconnect()
+      // 已绑定电脑在长批次中恢复联网时，保留独立心跳与在途任务。
+      void sendHeartbeat()
+      requestPoll()
+    }
+    const onRegistered = (event: Event) => {
+      const reused = (event as CustomEvent<{ reusedClientId?: string }>).detail?.reusedClientId
+      if (cachedInfo && reused === cachedInfo.clientId) requestPoll()
+      else reconnect()
+    }
+    window.addEventListener(PRINT_CLIENT_REGISTERED_EVENT, onRegistered)
+    window.addEventListener('online', onOnline)
+    void runClaim()
 
     return () => {
       cancelled = true
-      window.removeEventListener(PRINT_CLIENT_REGISTERED_EVENT, handleRegistered)
+      window.removeEventListener(PRINT_CLIENT_REGISTERED_EVENT, onRegistered)
+      window.removeEventListener('online', onOnline)
       registerPrintPoller(null)
       setDesktopClientId(null)
-      window.clearInterval(heartbeatTimer)
-      if (claimTimer != null) window.clearTimeout(claimTimer)
+      stopTimers()
     }
-  }, [isAuthenticated, canConsumePrint])
+  }, [isAuthenticated, canConsumePrint, sessionGeneration])
 
-  return registrationRequired && isAuthenticated && canConsumePrint ? (
+  return bindingIssue && isAuthenticated && canConsumePrint ? (
     <div
       role="status"
-      className="fixed bottom-4 right-4 z-[45] max-w-md rounded-xl border border-warning/40 bg-popover px-4 py-3 text-sm text-warning-ink shadow-lg"
+      className="pointer-events-auto max-w-md rounded-xl border border-warning/40 bg-popover px-4 py-3 text-sm text-warning-ink shadow-lg"
     >
-      本机打印尚未注册或凭据已失效。请升级桌面端，由管理员打开「设置 → 打印机管理」注册本机后继续打印。
+      {bindingIssue === 'expired'
+        ? '本机打印机绑定已失效，请由管理员在「设置 → 打印机管理」重新绑定。'
+        : '无法读取本机打印机绑定信息，正在重试。若持续失败，请由管理员在「设置 → 打印机管理」重新绑定。'}
     </div>
   ) : null
 }

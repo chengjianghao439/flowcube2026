@@ -1,4 +1,5 @@
 const { pool } = require('../../config/db')
+const { forRack } = require('./areas')
 const AppError = require('../../utils/AppError')
 const { normalizePagination } = require('../../utils/pagination')
 const { assertInScope, scopeFilter } = require('../../utils/warehouseScope')
@@ -10,6 +11,7 @@ function fmt(r) {
     warehouseName: r.warehouse_name || null,
     barcode:      r.barcode ?? null,
     zone:         r.zone,
+    areaId:       r.area_id ?? null,
     code:         r.code,
     name:         r.name,
     maxLevels:    r.max_levels,
@@ -78,7 +80,7 @@ async function findById(id, scopeWarehouseIds = null) {
 }
 
 async function create(data, scopeWarehouseIds = null) {
-  const { warehouseId, zone = '', code, name = '', maxLevels = 5, maxPositions = 10, remark } = data
+  const { warehouseId, code, name = '', maxLevels = 5, maxPositions = 10, remark } = data
   if (!warehouseId) throw new AppError('仓库不能为空', 400)
   assertInScope(scopeWarehouseIds, warehouseId, '货架')
   if (!code)        throw new AppError('货架编码不能为空', 400)
@@ -96,10 +98,11 @@ async function create(data, scopeWarehouseIds = null) {
   let newId
   try {
     await conn.beginTransaction()
+    const area = await forRack(conn, warehouseId, data)
     const [result] = await conn.query(
-      `INSERT INTO warehouse_racks (warehouse_id, zone, code, name, max_levels, max_positions, remark)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      [warehouseId, zone, code, name, maxLevels, maxPositions, remark || null],
+      `INSERT INTO warehouse_racks (warehouse_id, zone, area_id, code, name, max_levels, max_positions, remark)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      [warehouseId, area.name, area.id, code, name, maxLevels, maxPositions, remark || null],
     )
     newId = result.insertId
     await conn.query('UPDATE warehouse_racks SET barcode = ? WHERE id = ?', [makeRackBarcode(newId), newId])
@@ -128,15 +131,22 @@ async function update(id, data, scopeWarehouseIds = null) {
     if (dup) throw new AppError(`货架编码 ${code} 已存在`, 400)
   }
 
-  await pool.query(
-    `UPDATE warehouse_racks
-     SET zone=COALESCE(?,zone), code=COALESCE(?,code), name=COALESCE(?,name),
-         max_levels=COALESCE(?,max_levels), max_positions=COALESCE(?,max_positions),
-         status=COALESCE(?,status), remark=COALESCE(?,remark)
-     WHERE id = ? AND deleted_at IS NULL`,
-    [zone ?? null, code ?? null, name ?? null, maxLevels ?? null, maxPositions ?? null,
-     status ?? null, remark ?? null, id],
-  )
+  const conn = await pool.getConnection()
+  try {
+    await conn.beginTransaction()
+    const changeArea = zone !== undefined || data.areaId !== undefined
+    const area = changeArea ? await forRack(conn, current.warehouseId, data) : null
+    await conn.query(
+      `UPDATE warehouse_racks
+       SET zone=COALESCE(?,zone), area_id=IF(?, ?, area_id), code=COALESCE(?,code), name=COALESCE(?,name),
+           max_levels=COALESCE(?,max_levels), max_positions=COALESCE(?,max_positions),
+           status=COALESCE(?,status), remark=COALESCE(?,remark)
+       WHERE id = ? AND warehouse_id=? AND deleted_at IS NULL`,
+      [area?.name ?? null, changeArea, area?.id ?? null, code ?? null, name ?? null, maxLevels ?? null,
+       maxPositions ?? null, status ?? null, remark ?? null, id, current.warehouseId],
+    )
+    await conn.commit()
+  } catch (e) { await conn.rollback(); throw e } finally { conn.release() }
   return findById(id)
 }
 
@@ -311,6 +321,7 @@ async function enqueuePrintLabel(id, { userId = null, scopeWarehouseIds = null }
   const job = await enqueueRackLabelJob({
     rackId: id,
     createdBy: userId,
+    scopeWarehouseIds,
   })
   if (!job) return null
   return {

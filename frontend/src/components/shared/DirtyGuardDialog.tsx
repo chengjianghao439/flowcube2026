@@ -19,9 +19,9 @@ export function DirtyGuardDialog() {
       open={pendingConfirm !== null}
       title="离开确认"
       description={pendingConfirm?.message ?? '当前内容尚未保存，确定离开吗？'}
-      confirmText="放弃本次修改"
+      confirmText={pendingConfirm?.confirmText}
       cancelText="继续编辑"
-      variant="destructive"
+      variant={pendingConfirm?.destructive ? 'destructive' : 'default'}
       onConfirm={() => resolveConfirm(true)}
       onCancel={() => resolveConfirm(false)}
     />

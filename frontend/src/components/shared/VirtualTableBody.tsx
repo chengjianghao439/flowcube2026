@@ -2,7 +2,9 @@ import { Fragment, cloneElement, useCallback, useLayoutEffect, useRef, useState,
 import { defaultRangeExtractor, useVirtualizer, type Range, type VirtualItem } from '@tanstack/react-virtual'
 import { useSectionActive } from '@/components/layout/SectionVisibilityContext'
 
+// 编辑明细与选择器保留既有阈值，普通列表更早释放屏外行。
 export const VIRTUAL_TABLE_THRESHOLD = 200
+export const VIRTUAL_LIST_THRESHOLD = 80
 
 type RowElement = ReactElement<HTMLAttributes<HTMLTableRowElement> & RefAttributes<HTMLTableRowElement>>
 interface Props<T> {

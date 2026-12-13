@@ -8,13 +8,7 @@ const { validateBody } = require('../../utils/route')
 const { printClientRequired } = require('./print-client-auth')
 const router = Router()
 
-/**
- * PUT /:id 的请求体校验（2026-09-18 审计 [34]）。
- * 原先这个路由**完全没有校验**，`status` 可以是任意值、`code/type`（NOT NULL 列）可以是 undefined。
- * 注意保持非 strict：前端切换启用状态时会把整份 Printer 对象回传
- * （`{...p, status}` 带 id/typeName/createdAt 等展示字段），strict 会把这些全部拒掉。
- * 未知字段由 zod 默认丢弃，不会进 SQL。
- */
+// 兼容旧端提交完整打印机对象，zod 丢弃未列出的展示字段。
 const updateSchema = z.object({
   name:        z.string().trim().min(1, '名称不能为空').max(100).optional(),
   code:        z.string().trim().min(1, '编码不能为空').max(50).optional(),
@@ -25,7 +19,26 @@ const updateSchema = z.object({
   clientId:    z.union([z.string().max(200), z.null()]).optional(),
 })
 
+const purposeTypes = Object.keys(require('../printer-bindings/coverage').PURPOSES)
+const usesSchema = z.array(z.object({
+  type: z.enum(purposeTypes),
+  areaIds: z.array(z.number().int().positive()).min(1).nullable(),
+}).strict()).max(purposeTypes.length)
+
+// 新端编辑时回传打开弹窗时读到的配置。旧端未传时保留原协议。
+const expectedBinding = z.object({
+  name: z.string().max(100), type: z.number().int().min(0).max(9),
+  warehouseId: z.number().int().positive().nullable(),
+  clientId: z.string().max(200).nullable(),
+  uses: usesSchema,
+}).strict().optional()
+
 router.use(authMiddleware)
+router.post('/bind-local', requirePermission(PERMISSIONS.PRINT_PRINTER_MANAGE), printClientRequired, validateBody(z.object({
+  printerId: z.number().int().positive().optional(), warehouseId: z.number().int().positive(),
+  name: z.string().trim().min(1).max(100), type: z.union([z.literal(1), z.literal(2)]), uses: usesSchema.min(1), expectedBinding,
+}).strict()), ctrl.bindLocal)
+router.put('/:id/uses', requirePermission(PERMISSIONS.PRINT_PRINTER_MANAGE), validateBody(z.object({ uses: usesSchema, expectedBinding }).strict()), ctrl.setUses)
 router.post('/client-heartbeat', requirePermission(PERMISSIONS.PRINT_CLIENT_CONSUME), printClientRequired, ctrl.heartbeatClient)
 router.get('/registration-warehouses', requirePermission(PERMISSIONS.PRINT_PRINTER_MANAGE), ctrl.registrationWarehouses)
 router.post('/clients/register', requirePermission(PERMISSIONS.PRINT_PRINTER_MANAGE), validateBody(z.object({ clientId: z.string().min(1).max(200), hostname: z.string().min(1).max(200), warehouseId: z.number().int().positive().nullable() }).strict()), ctrl.registerClient)

@@ -12,6 +12,7 @@ export interface BarcodePrintJobInfo {
   printerName: string | null
   errorMessage: string | null
   dispatchReason: string | null
+  reprintReason?: string | null
   requestPurpose?: 'initial' | 'reprint' | null
   createdById?: number | null
   createdByName?: string | null
@@ -46,6 +47,8 @@ export interface BarcodePrintRecord {
   createdAt: string
   latestJob: BarcodePrintJobInfo | null
   canReprint: boolean
+  /** 仅出库箱贴。旧服务无此字段，不能确认是否已封箱。 */
+  packageStatus?: number
   canRecover?: boolean
   /**
    * 行级**业务状态**（入库条码才有：作废/取消/正常这类条码本身的状态）。

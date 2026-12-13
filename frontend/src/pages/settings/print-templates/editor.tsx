@@ -2,45 +2,46 @@ import { getWorkspaceListPath } from '@/lib/workspaceListNavigation'
 /**
  * 打印模板编辑器
  *
- * 布局：左侧字段面板 | 中间画布（拖拽定位）| 右侧属性面板
+ * 布局：宽屏并排显示字段、画布和属性，窄屏将面板按需展开
  * 存储单位：mm（毫米），显示时乘以 MM_PX 换算为像素
  * 拖拽方式：
  *   - 从字段面板拖到画布：HTML5 drag API
  *   - 画布内移动：mouse events
  */
 
-import { useState, useRef, useEffect, useCallback, useContext, useId } from 'react'
+import { useState, useRef, useEffect, useCallback, useContext, useId, useMemo } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
+import { hashKey, useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { QueryErrorState } from '@/components/shared/QueryErrorState'
 import { useSectionActive } from '@/components/layout/SectionVisibilityContext'
 import { TabPathContext } from '@/components/layout/TabPathContext'
 import { usePrintTemplatePreview } from '@/hooks/usePrintTemplatePreview'
 import { usePermission } from '@/hooks/usePermission'
 import { PERMISSIONS } from '@/lib/permission-codes'
-import { defaultPreviewElements } from '@/lib/printTemplatePreview'
+import { useWorkspaceStore } from '@/store/workspaceStore'
+import { defaultPreviewElements, scaleTemplateElements, hasDocumentContent } from '@/lib/printTemplatePreview'
 import { useDirtyGuard } from '@/hooks/useDirtyGuard'
 import {
   Save, Eye, EyeOff, Loader2, RotateCcw,
   ZoomIn, ZoomOut, Undo2, Redo2, Copy,
   PanelLeft, PanelRight, Table2,
 } from 'lucide-react'
-import { getLogoApi } from '@/api/settings'
+import flowLockup from '@/assets/brand/flow-lockup.svg'
 import { getPrintTemplateDetailApi, createPrintTemplateApi, updatePrintTemplateApi } from '@/api/print-templates'
 import { confirmAction } from '@/lib/confirm'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { toast } from '@/lib/toast'
-import { formatDisplayDateTime } from '@/lib/dateTime'
+import { formatDisplayDate, formatDisplayDateTime } from '@/lib/dateTime'
 import PageHeader from '@/components/shared/PageHeader'
 import { UnsavedBadge } from '@/components/shared/EditModeBadge'
-import type { PaperSize, PrintPageMargins, TemplateElement, TemplateLayout, TemplateType } from '@/types/print-template'
+import type { CreateTemplateParams, UpdateTemplateParams, PaperSize, PrintPageMargins, TemplateElement, TemplateLayout, TemplateType } from '@/types/print-template'
 import { isZplTemplateLayout } from '@/types/print-template'
 import {
-  DOC_FIELD_DEFS,
-  SALE_TOTAL_FIELD_DEFS,
+  documentFieldDefs,
   DOC_PREVIEW_ITEMS,
+  DOC_PREVIEW_PARTIES,
   DOC_PREVIEW_SAMPLE,
   LABEL_FIELD_DEFS_BY_TYPE,
   LABEL_PREVIEW_SAMPLE,
@@ -48,10 +49,13 @@ import {
 } from '@/constants/printFieldDefs'
 import { resolveLabelWidthMm, resolveLabelHeightMm } from '@/lib/labelGeometry'
 import LabelRasterPreview from '@/components/print/LabelRasterPreview'
+import TemplateRenderer from '@/components/print/TemplateRenderer'
+import { DEFAULT_DOCUMENT_MARGINS, layoutMargins } from '@/components/print/printPaper'
+import { DOCUMENT_PX_PER_MM } from '@/components/print/StandardDocument'
 import {
   MM_PX, EDITOR_ZOOM_MIN, EDITOR_ZOOM_MAX, EDITOR_ZOOM_STEP,
   PAPER_SIZES, TEMPLATE_TYPES,
-  clampEditorZoom, clampVal, isZplLabelType, cloneDefaultLabelElements,
+  canvasHitAreas, clampEditorZoom, clampVal, editorPanels, isZplLabelType, cloneDefaultLabelElements,
   makeId, mkElement, snapAxis,
   type AlignDir, type ResizeDir,
 } from './components/editorUtils'
@@ -59,6 +63,8 @@ import { LayoutNumberInput } from './components/LayoutNumberInput'
 import { PalettePanel } from './components/EditorPalettePanel'
 import { ElementNode } from './components/EditorElementNode'
 import { PropertiesPanel } from './components/EditorPropertiesPanel'
+
+const DRAG_THRESHOLD_PX = 3
 
 // ──────────────────────────────────────────────────────────────────────────
 // Main editor component
@@ -86,31 +92,30 @@ export default function PrintTemplateEditor() {
     enabled: active && validId,
   })
 
-  // 公司 Logo（image 元素预览用）：与 BrandLogo/设置页共享查询键，上传后 invalidate 即刷新
-  const { data: brandLogo } = useQuery({
-    queryKey: ['brand-logo'],
-    queryFn: () => getLogoApi({ skipGlobalError: true }),
-    staleTime: 5 * 60_000,
-    retry: 1,
-  })
-
   // ── Template state ───────────────────────────────────────────
   const [name,       setName]       = useState('未命名模板')
   const [type,       setType]       = useState<TemplateType>(1)
   const [paperSize,  setPaperSize]  = useState<PaperSize>('A4')
-  const [elements,   setElements]   = useState<TemplateElement[]>([])
+  const [elements,   setElements]   = useState<TemplateElement[]>(() => isNew ? defaultPreviewElements(1) : [])
+  const [revision, setRevision] = useState('')
+  const [legacyBody, setLegacyBody] = useState<string | null>(null)
+  const [labelReady, setLabelReady] = useState(false)
+  const [conflict, setConflict] = useState(false)
+  const saving = useRef(false)
   /** 标签类型 5–9：画布纸张（mm），与 layout.canvasWidthMm/HeightMm 同步 */
   const [canvasWidthMm,  setCanvasWidthMm]  = useState(75)
   const [canvasHeightMm, setCanvasHeightMm] = useState(50)
   const [dpi, setDpi] = useState<203 | 300>(203)
   /** 单据类型页面边距（mm），写入 layout.margins；打印 @page 与安全区共用 */
-  const [margins, setMargins] = useState<PrintPageMargins>({ top: 8, bottom: 8, left: 0, right: 0 })
+  const [margins, setMargins] = useState<PrintPageMargins>(DEFAULT_DOCUMENT_MARGINS)
   /** 多选：Shift+点击 toggle；空数组 = 未选中 */
   const [selectedIds, setSelectedIds] = useState<string[]>([])
   const [previewRequested, setPreview] = useState(false)
   const preview = previewRequested || !canManage
-  const [fieldsOpen, setFieldsOpen] = useState(true)
-  const [propertiesOpen, setPropertiesOpen] = useState(true)
+  const [editorWidth, setEditorWidth] = useState(0)
+  const [showFields, setShowFields] = useState(true)
+  const [showProperties, setShowProperties] = useState(true)
+  const [compactPanel, setCompactPanel] = useState<'fields' | 'properties' | 'none'>()
   /** 画布仅影响显示与拖拽换算，不改变存库的 mm 坐标 */
   const [editorZoom, setEditorZoom] = useState(1)
   /** 用户手动缩放后暂停自适应（fit 由「适应画布」按钮/初始化触发；手动调回可再触发） */
@@ -129,62 +134,13 @@ export default function PrintTemplateEditor() {
   elementsRef.current = elements
   const selectedIdsRef = useRef(selectedIds)
   selectedIdsRef.current = selectedIds
-  const nameRef = useRef(name)
-  nameRef.current = name
-  const typeRef = useRef(type)
-  typeRef.current = type
-  const paperSizeRef = useRef(paperSize)
-  paperSizeRef.current = paperSize
-  const canvasWidthMmRef = useRef(canvasWidthMm)
-  canvasWidthMmRef.current = canvasWidthMm
-  const canvasHeightMmRef = useRef(canvasHeightMm)
-  canvasHeightMmRef.current = canvasHeightMm
-  const dpiRef = useRef(dpi)
-  dpiRef.current = dpi
-  const marginsRef = useRef(margins)
-  marginsRef.current = margins
   const snapshotRefs = useRef({ type, paperSize, canvasWidthMm, canvasHeightMm, dpi, margins })
   snapshotRefs.current = { type, paperSize, canvasWidthMm, canvasHeightMm, dpi, margins }
 
   /** 未保存检测基准：水合完成时快照（评审 P1 修复） */
-  const cleanSnapshotRef = useRef<CleanSnapshot | null>(isNew ? {
-    name, type, paperSize, canvasWidthMm, canvasHeightMm, dpi, margins, elements,
-  } : null)
-
-  // 保存成功后基准前移（视作已保存）：水合时也调用重置基准
-  const markClean = useCallback(() => {
-    cleanSnapshotRef.current = {
-      name: nameRef.current,
-      type: typeRef.current,
-      paperSize: paperSizeRef.current,
-      canvasWidthMm: canvasWidthMmRef.current,
-      canvasHeightMm: canvasHeightMmRef.current,
-      dpi: dpiRef.current,
-      margins: { ...marginsRef.current },
-      elements: elementsRef.current,
-    }
-  }, [])
-
-  // ── 未保存检测（评审 P1 修复）──────────────────────────────
-  // 与干净基准逐字段比对（元素量小，JSON 序列化比较可靠；渲染期直接算，不 useMemo——
-  // 基准存在 ref 里，依赖数组无法表达，包 useMemo 反而因依赖恒新恒重算，失去意义）
-  let isDirty = false
-  {
-    const clean = cleanSnapshotRef.current
-    if (clean) {
-      const s = snapshotRefs.current
-      isDirty = (
-        nameRef.current !== clean.name ||
-        typeRef.current !== clean.type ||
-        paperSizeRef.current !== clean.paperSize ||
-        canvasWidthMmRef.current !== clean.canvasWidthMm ||
-        canvasHeightMmRef.current !== clean.canvasHeightMm ||
-        dpiRef.current !== clean.dpi ||
-        JSON.stringify(s.margins) !== JSON.stringify(clean.margins) ||
-        JSON.stringify(elementsRef.current) !== JSON.stringify(clean.elements)
-      )
-    }
-  }
+  const currentLayout: CleanSnapshot = { name, type, paperSize, canvasWidthMm, canvasHeightMm, dpi, margins, elements }
+  const [cleanLayout, setCleanLayout] = useState<CleanSnapshot | null>(isNew ? currentLayout : null)
+  const isDirty = !!cleanLayout && hashKey([cleanLayout]) !== hashKey([currentLayout])
   useDirtyGuard(tabPath, canManage && isDirty)
 
   // Load remote template once per template id（2026-08-21 审计 C.2 修复）：
@@ -192,74 +148,48 @@ export default function PrintTemplateEditor() {
   // 必须随 id 变化重置，否则模板 A 的未保存编辑会残留并可能保存到模板 B。
   const [hydrated, setHydrated] = useState<number | null>(null)
   useEffect(() => {
+    manualZoomRef.current = false
     setHydrated(null)
   }, [id])
   useEffect(() => {
-    if (remote && hydrated === null) {
-      setName(remote.name)
-      setType(remote.type)
-      setPaperSize(remote.paperSize)
-      setDpi(!isZplTemplateLayout(remote.layout) && remote.layout.dpi === 300 ? 300 : 203)
-      if (isZplTemplateLayout(remote.layout)) {
-        setElements(cloneDefaultLabelElements(remote.type))
-        toast.warning('原 ZPL 文本模板已切换为可视化布局，保存后即按新格式存储')
-        if (isZplLabelType(remote.type)) {
-          setCanvasWidthMm(75)
-          setCanvasHeightMm(50)
-        }
-      } else {
-        setElements(Array.isArray(remote.layout.elements) ? remote.layout.elements : [])
-        const lo = remote.layout as { canvasWidthMm?: number; canvasHeightMm?: number; margins?: PrintPageMargins }
-        if (lo.margins) {
-          setMargins({
-            top:    Number.isFinite(lo.margins.top) ? lo.margins.top : 8,
-            bottom: Number.isFinite(lo.margins.bottom) ? lo.margins.bottom : 8,
-            left:   Number.isFinite(lo.margins.left) ? lo.margins.left : 0,
-            right:  Number.isFinite(lo.margins.right) ? lo.margins.right : 0,
-          })
-        }
-        if (isZplLabelType(remote.type)) {
-          const cw = resolveLabelWidthMm(lo, remote.paperSize)
-          const ch = resolveLabelHeightMm(lo)
-          setCanvasWidthMm(Math.min(120, Math.max(30, cw)))
-          setCanvasHeightMm(Math.min(500, Math.max(40, ch)))
-        }
+    if (remote && validId && hydrated === null) {
+      // 用同一份规范化后的值填充编辑器和未保存保护，兼容无边距的旧单据及热敏标签。
+      const { layout, type, name, paperSize } = remote
+      const canvas = isZplTemplateLayout(layout) ? null : layout
+      const label = canvas && isZplLabelType(type)
+      const loaded: CleanSnapshot = {
+        name, type, paperSize,
+        dpi: canvas?.dpi === 300 ? 300 : 203,
+        elements: canvas?.elements ?? [],
+        canvasWidthMm: label ? clampVal(resolveLabelWidthMm(canvas, paperSize), 30, 120) : 75,
+        canvasHeightMm: label ? clampVal(resolveLabelHeightMm(canvas), 40, 500) : 50,
+        margins: isZplLabelType(type) ? DEFAULT_DOCUMENT_MARGINS : layoutMargins(layout),
       }
+      setCleanLayout(loaded)
+      setLegacyBody(isZplTemplateLayout(layout) ? layout.body : null)
+      setRevision(remote.revision)
+      setConflict(false)
+      setSelectedIds([])
+      historyPast.current = []
+      historyFuture.current = []
+      editingInput.current = undefined
+      setName(name)
+      setType(type)
+      setPaperSize(paperSize)
+      setDpi(loaded.dpi)
+      setElements(loaded.elements)
+      setMargins(loaded.margins)
+      setCanvasWidthMm(loaded.canvasWidthMm)
+      setCanvasHeightMm(loaded.canvasHeightMm)
       setHydrated(Number(id) || 0)
-      // 评审 P1 修复：水合完成即记录「干净基准」——任何偏离都算未保存（表单离开保护）。
-      // 基准直接从 remote 构造（不依赖状态 ref 的时序）：这里的 setState 是同一批次的，
-      // 后续渲染里 refs 才同步；直接读 remote 才是最可靠的「保存态」事实。
-      cleanSnapshotRef.current = {
-        name: remote.name,
-        type: remote.type,
-        paperSize: remote.paperSize,
-        dpi: !isZplTemplateLayout(remote.layout) && remote.layout.dpi === 300 ? 300 : 203,
-        canvasWidthMm: isZplTemplateLayout(remote.layout)
-          ? (isZplLabelType(remote.type) ? 75 : 80)
-          : isZplLabelType(remote.type) ? resolveLabelWidthMm(remote.layout, remote.paperSize) : 75,
-        canvasHeightMm: isZplTemplateLayout(remote.layout)
-          ? (isZplLabelType(remote.type) ? 50 : 200)
-          : isZplLabelType(remote.type) ? Math.max(40, resolveLabelHeightMm(remote.layout)) : 50,
-        margins: (() => {
-          if (isZplTemplateLayout(remote.layout)) return { top: 8, bottom: 8, left: 0, right: 0 }
-          const m = (remote.layout as { margins?: PrintPageMargins }).margins
-          return {
-            top: Number.isFinite(m?.top) ? (m?.top as number) : 8,
-            bottom: Number.isFinite(m?.bottom) ? (m?.bottom as number) : 8,
-            left: Number.isFinite(m?.left) ? (m?.left as number) : 0,
-            right: Number.isFinite(m?.right) ? (m?.right as number) : 0,
-          }
-        })(),
-        elements: isZplTemplateLayout(remote.layout) ? cloneDefaultLabelElements(remote.type) : (remote.layout.elements ?? []),
-      }
       bumpHist(v => v + 1) // 触发重渲染刷新 isDirty
     }
-  }, [remote, hydrated, id, markClean])
+  }, [remote, hydrated, id, validId])
 
   function handleTypeChange(v: string) {
     const next = +v as TemplateType
     const prev = type
-    if (next === prev) return
+    if (!isNew || next === prev || saving.current) return
     // P0（评审）修复：类型切换会整体重建画布元素——若已有元素（含默认布局残留），
     // 先确认再重建，且切换本身入 undo 栈（此前是"唯一丢全部工作且不可逆"的操作）
     const doSwitch = () => {
@@ -272,18 +202,17 @@ export default function PrintTemplateEditor() {
         setElements(cloneDefaultLabelElements(next))
         setSelectedIds([])
       } else {
+        const target = isZplLabelType(prev) ? PAPER_SIZES.A4 : PAPER_SIZES[paperSize]
+        setElements(defaultPreviewElements(next, target.w, target.h))
+        setSelectedIds([])
         if (isZplLabelType(prev)) {
-          setElements([])
-          setSelectedIds([])
           setPaperSize('A4')
-          setCanvasWidthMm(80)
-          setCanvasHeightMm(200)
+          setCanvasWidthMm(75)
+          setCanvasHeightMm(50)
         }
       }
     }
-    // 有内容且类型在「单据↔标签」之间切换（重建语义）时确认；纯表单内部无元素不打扰
-    const rebuilding = isZplLabelType(prev) !== isZplLabelType(next) || elements.length > 0
-    if (rebuilding && !isNew) {
+    if (elements.length && !isDefaultLayout()) {
       confirmAction({
         title: `切换到「${TEMPLATE_TYPES.find(t => t.value === next)?.label ?? next}」`,
         description: isZplLabelType(next) !== isZplLabelType(prev)
@@ -300,8 +229,8 @@ export default function PrintTemplateEditor() {
 
   // ── Drag state refs ──────────────────────────────────────────
   const canvasRef      = useRef<HTMLDivElement>(null)
-  /** 画布滚动列（ResizeObserver 自动 fit 用；修复「属性面板挡住画布」——窄视口下自动缩小整图可见） */
-  const canvasColRef   = useRef<HTMLDivElement>(null)
+  // 已有单据模板要等加载完成才挂载画布，纸宽与默认 A4 相同时也要绑定实际列。
+  const [canvasCol, setCanvasCol] = useState<HTMLDivElement | null>(null)
   const draggingField  = useRef<PrintFieldDef | null>(null)   // palette → canvas drag
   const draggingElId   = useRef<string | null>(null)      // element move drag
   const dragStartMouse = useRef({ x: 0, y: 0 })
@@ -309,40 +238,54 @@ export default function PrintTemplateEditor() {
   const endInputEdit = useCallback(() => { editingInput.current = undefined }, [])
 
   // ── Save mutations ───────────────────────────────────────────
-  const createMut = useMutation({
-    mutationFn: (data: Parameters<typeof createPrintTemplateApi>[0]) => {
+  const save = useMutation({
+    mutationFn: async ({ request }: { request: CreateTemplateParams | UpdateTemplateParams; submitted: CleanSnapshot }) => {
       if (!can(PERMISSIONS.PRINT_TEMPLATE_MANAGE)) throw new Error('没有管理打印模板权限')
-      return createPrintTemplateApi(data)
+      if ('id' in request) return updatePrintTemplateApi(request)
+      return createPrintTemplateApi(request)
     },
-    onSuccess: (res) => {
+    onSuccess: (result, { submitted }) => {
       qc.invalidateQueries({ queryKey: ['print-templates'] })
+      // 基准只能前移到此次提交的内容。后到的查询和保存期间的其他状态都不能代替它。
+      setCleanLayout(submitted)
       toast.success('模板已保存')
-      markClean() // 评审 P1：保存后基准前移（取消未保存状态）
-      const newPath = `/settings/print-templates/${res!.id}`
-      navigate(newPath, { replace: true })
+      if (result && 'id' in result) {
+        const workspace = useWorkspaceStore.getState()
+        workspace.removeTab(pathname)
+        if (active) navigate(`/settings/print-templates/${result.id}`, { replace: true })
+      } else {
+        setRevision(result?.revision ?? '')
+        qc.invalidateQueries({ queryKey: ['print-template', id] })
+      }
     },
+    onError: (error: Error & { code?: string }) => {
+      if (error.code === 'PRINT_TEMPLATE_REVISION_CONFLICT') setConflict(true)
+      else toast.error(error.message || '模板保存失败，请重试')
+    },
+    onSettled: () => { saving.current = false },
   })
-
-  const updateMut = useMutation({
-    mutationFn: (data: Parameters<typeof updatePrintTemplateApi>[0]) => {
-      if (!can(PERMISSIONS.PRINT_TEMPLATE_MANAGE)) throw new Error('没有管理打印模板权限')
-      return updatePrintTemplateApi(data)
-    },
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ['print-templates'] })
-      qc.invalidateQueries({ queryKey: ['print-template', id] })
-      toast.success('模板已保存')
-      markClean() // 评审 P1：保存后基准前移（取消未保存状态）
-    },
-  })
-
-  const isPending = createMut.isPending || updateMut.isPending
+  const isPending = save.isPending
+  const lockEditor = useCallback((node: HTMLDivElement | null) => {
+    node?.toggleAttribute('inert', isPending)
+  }, [isPending])
+  function reloadLatest() {
+    confirmAction({
+      title: '重新加载模板',
+      description: '重新加载后，本页尚未保存的修改会丢失。',
+      confirmText: '重新加载',
+      onConfirm: () => void refetch().then(result => {
+        if (result.isSuccess) setHydrated(null)
+        else toast.error('加载失败，已保留本页修改')
+      }),
+    })
+  }
 
   // ── Helpers ──────────────────────────────────────────────────
   const safeCw = Number.isFinite(canvasWidthMm) ? canvasWidthMm : 75
   const safeCh = Number.isFinite(canvasHeightMm) ? canvasHeightMm : 50
-  const labelPaperSize: PaperSize = isZplLabelType(type)
-    ? (safeCw >= 75 ? 'thermal80' : safeCw >= 58 ? 'thermal75' : 'thermal58')
+  const paperWidth = clampVal(Math.round(safeCw), 30, 120)
+  const outputPaperSize: PaperSize = isZplLabelType(type)
+    ? (paperWidth > 75 ? 'thermal80' : paperWidth > 58 ? 'thermal75' : 'thermal58')
     : paperSize
   const paper = isZplLabelType(type)
     ? {
@@ -354,36 +297,40 @@ export default function PrintTemplateEditor() {
   const canvasScale = MM_PX * editorZoom
   const canvasW = paper.w * canvasScale
   const canvasH = paper.h * canvasScale
+  const isLabel = isZplLabelType(type)
+  // 始终测整行，避免收起面板后因画布变宽立即又展开。
+  const fullWidth = paper.w * MM_PX
+  const panelMode = editorPanels(editorWidth, fullWidth, isLabel)
+  const compact = panelMode !== 'both'
+  const above = panelMode === 'above'
+  const fieldsOpen = compact ? compactPanel === 'fields' || (!compactPanel && !elements.length) : showFields
+  const propertiesOpen = compact ? compactPanel === 'properties' : showProperties
+  const panelButton = compact ? 'gap-1 px-2 aria-expanded:border-primary/60 aria-expanded:bg-primary/10' : 'h-7 w-7 p-0'
+  const hitAreas = useMemo(() => preview || isLabel ? undefined
+    : canvasHitAreas(elements, canvasScale, canvasW, canvasH), [preview, isLabel, elements, canvasScale, canvasW, canvasH])
 
-  /** 自动适应（修复「属性面板挡住画布」）：画布列变窄（窗口/面板变化）时，未手动缩放则把图纸缩到整图可见 */
+  const fitCanvas = useCallback(() => {
+    if (!canvasCol) return
+    const width = canvasCol.parentElement?.clientWidth
+    // Windows 常驻滚动条会占用纸面宽度。面板布局按扣除后的空间判断。
+    const scrollbar = Math.max(0, canvasCol.offsetWidth - canvasCol.clientWidth)
+    if (width) setEditorWidth(width - scrollbar)
+    if (manualZoomRef.current) return
+    const available = canvasCol.clientWidth - (compact ? 24 : 48) // 左右内边距及缩放取整余量
+    if (available <= 0) return
+    setEditorZoom(Math.min(1, clampEditorZoom(available / fullWidth)))
+  }, [canvasCol, compact, fullWidth])
+
   useEffect(() => {
-    const col = canvasColRef.current
-    if (!col) return
-    const fit = () => {
-      if (manualZoomRef.current) return
-      const availW = col.clientWidth - 48 // 两侧 p-6 各 24px
-      if (availW <= 0) return
-      const fullW = paper.w * MM_PX
-      if (fullW <= availW) {
-        // 装得下：若当前小于 100%（之前被压小过），恢复 100% 避免长期模糊
-        setEditorZoom(z => (z < 1 ? 1 : z))
-        return
-      }
-      const fitZoom = Math.max(EDITOR_ZOOM_MIN, Math.min(1, availW / fullW))
-      // 双向 fit：超出 → 缩到 fitZoom；小于（窗口变大）→ 升到 fitZoom，跟随列宽
-      setEditorZoom(z => {
-        const r = Math.round(fitZoom * 100) / 100
-        if (z > r || z < r - 0.02) return r
-        return z
-      })
-    }
-    fit()
-    const ro = new ResizeObserver(fit)
-    ro.observe(col)
-    // 窗口 resize 兜底（ResizeObserver 对 flex 布局列宽变化可能滞后/不触发）
-    window.addEventListener('resize', fit)
-    return () => { ro.disconnect(); window.removeEventListener('resize', fit) }
-  }, [paper.w])
+    if (!canvasCol || !active) return
+    fitCanvas()
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(fitCanvas)
+    observer?.observe(canvasCol)
+    if (canvasCol.parentElement) observer?.observe(canvasCol.parentElement)
+    window.addEventListener('resize', fitCanvas)
+    return () => { observer?.disconnect(); window.removeEventListener('resize', fitCanvas) }
+  }, [active, canvasCol, fitCanvas])
+
   // 单据类型（1-4）只用 A 系纸；热敏纸归标签类型（用 mm 输入），不在此下拉出现
   const paperSelectEntries = Object.entries(PAPER_SIZES).filter(([k]) => !k.startsWith('thermal'))
 
@@ -392,17 +339,31 @@ export default function PrintTemplateEditor() {
     ? null
     : elements.find(e => e.id === selectedIds[0]) ?? null
 
-  const paletteFields = isZplLabelType(type) ? (LABEL_FIELD_DEFS_BY_TYPE[type] ?? []) : type === 1 ? [...DOC_FIELD_DEFS, ...SALE_TOTAL_FIELD_DEFS] : DOC_FIELD_DEFS
-  const realPreview = usePrintTemplatePreview(type, isNew || hydrated === Number(id))
-  const previewData: Record<string, string> = realPreview.mapped
-    ? { ...realPreview.mapped.data, companyLogo: brandLogo?.url ?? '' }
-    : isZplLabelType(type) ? { ...(LABEL_PREVIEW_SAMPLE[type] ?? {}) }
-      : { ...DOC_PREVIEW_SAMPLE, companyLogo: brandLogo?.url ?? '', printDate: formatDisplayDateTime(new Date()) }
-  const previewItems = realPreview.mapped?.items ?? DOC_PREVIEW_ITEMS
-  const seededPreview = useRef(new Set<string>())
-  const editedPreviewLayouts = useRef(new Set<string>())
-
-
+  const detailTable = elements.find(el => el.type === 'table')
+  const canDuplicate = selectedIds.length > 0 && (!detailTable || !selectedIds.includes(detailTable.id))
+  const paletteFields: PrintFieldDef[] = isZplLabelType(type) ? (LABEL_FIELD_DEFS_BY_TYPE[type] ?? [])
+    : documentFieldDefs(type).filter(field => field.type !== 'table' || !detailTable)
+  const realPreview = usePrintTemplatePreview(type, legacyBody === null && (isNew || hydrated === Number(id)))
+  // 模板只借用有权查看的明细与金额。实际打印由 OrderPrintOverlay 独立取公司资料。
+  const previewData: Record<string, string> = useMemo(() => {
+    if (isZplLabelType(type)) return realPreview.mapped?.data ?? LABEL_PREVIEW_SAMPLE[type] ?? {}
+    const now = new Date()
+    const data: Record<string, string> = realPreview.mapped?.data ?? {
+      ...DOC_PREVIEW_SAMPLE, orderDate: formatDisplayDate(now), printDate: formatDisplayDateTime(now),
+      ...(type === 2 && { title: '采购订单', orderNo: 'PO-DEMO-001', expectedDate: formatDisplayDate(now) }),
+      ...(type === 3 && { title: '销售退货单', orderNo: 'SR-DEMO-001', returnPartyLabel: '客户' }),
+    }
+    const party = data.returnPartyLabel === '供应商'
+      ? DOC_PREVIEW_PARTIES.supplierName : DOC_PREVIEW_PARTIES.customerName
+    return {
+      ...data, ...DOC_PREVIEW_PARTIES, companyLogo: flowLockup,
+      ...(type === 3 && { returnParty: party }),
+      ...(realPreview.mapped && !data.operator && { operator: '' }),
+    }
+  }, [realPreview.mapped, type])
+  const previewItems = useMemo(() => realPreview.mapped?.items.map(item => ({ ...item, remark: '' })) ?? DOC_PREVIEW_ITEMS,
+    [realPreview.mapped])
+  const flowPreview = preview && !isZplLabelType(type) && elements.some(el => el.type === 'table' && el.printStyle === 'document')
   // ── Undo / redo history ──────────────────────────────────────
   // 快照为全量 EditorSnapshot（elements + type + 纸张 + 画布 + 边距）：
   // P0 修复后类型切换也入 undo 栈，若只存 elements，undo 回来时 type/纸张还停在切换后，
@@ -464,27 +425,11 @@ export default function PrintTemplateEditor() {
   const snapshot = useCallback((inputKey?: string) => {
     if (inputKey !== undefined && editingInput.current === inputKey) return
     editingInput.current = inputKey
-    editedPreviewLayouts.current.add(`${tabPath}:${snapshotRefs.current.type}`)
     historyPast.current.push(currentSnapshot())
     if (historyPast.current.length > 100) historyPast.current.shift()
     historyFuture.current = []
     bumpHist(v => v + 1)
-  }, [currentSnapshot, tabPath])
-  useEffect(() => {
-    if (!canManage || !realPreview.source || (!isNew && hydrated !== Number(id))) return
-    const key = `${tabPath}:${type}`
-    if (seededPreview.current.has(key)) return
-    seededPreview.current.add(key)
-    // 只给初始空布局补默认字段；后续手工清空、编辑及撤销不会被异步数据覆盖。
-    if (elementsRef.current.length === 0 && !editedPreviewLayouts.current.has(key)) {
-      snapshot()
-      const defaults = defaultPreviewElements(type, paper.w, paper.h)
-      if (isNew && cleanSnapshotRef.current && !isDirty) {
-        cleanSnapshotRef.current = { ...cleanSnapshotRef.current, elements: defaults }
-      }
-      setElements(defaults)
-    }
-  }, [canManage, realPreview.source, isNew, isDirty, hydrated, id, tabPath, type, paper.w, paper.h, snapshot])
+  }, [currentSnapshot])
   const undo = useCallback(() => {
     endInputEdit()
     if (!historyPast.current.length) return
@@ -545,7 +490,7 @@ export default function PrintTemplateEditor() {
 
   /** 复制整组：多选时保持相对位置，整体偏移 +2mm（单选时即复制单个） */
   const duplicateGroup = useCallback((ids: string[]) => {
-    if (ids.length === 0) return
+    if (!canDuplicate) return
     snapshot()
     const copies = ids
       .map(id => elementsRef.current.find(e => e.id === id))
@@ -554,7 +499,7 @@ export default function PrintTemplateEditor() {
     if (copies.length === 0) return
     setElements(prev => [...prev, ...copies])
     setSelectedIds(copies.map(c => c.id))
-  }, [snapshot, clampEl])
+  }, [canDuplicate, snapshot, clampEl])
 
   /** 拖动吸附：把元素边/中心吸到画布中线或其他元素边/中心，返回吸附坐标 + 参考线 */
   function computeSnap(x: number, y: number, w: number, h: number, selfId: string) {
@@ -626,31 +571,56 @@ export default function PrintTemplateEditor() {
     }))
   }
 
+  const canSave = !conflict && !isPending && !!name.trim() && (legacyBody !== null || (isLabel
+    ? elements.length > 0 && labelReady && !realPreview.isFetching
+    : hasDocumentContent(elements, paperSize)))
   function handleSave() {
-    if (!can(PERMISSIONS.PRINT_TEMPLATE_MANAGE)) return
-    if (isZplLabelType(type) && elements.length === 0) {
-      toast.error('标签模板至少需要一个画布元素')
+    if (!can(PERMISSIONS.PRINT_TEMPLATE_MANAGE) || saving.current || !canSave) return
+    if (!isNew && !revision) {
+      toast.error('缺少模板版本，请更新服务后重新打开')
       return
     }
-    const cw = Math.min(120, Math.max(30, Math.round(canvasWidthMm)))
-    const ch = Math.min(500, Math.max(40, Math.round(canvasHeightMm)))
-    const derivedPaper: PaperSize = isZplLabelType(type)
-      ? (cw >= 75 ? 'thermal80' : cw >= 58 ? 'thermal75' : 'thermal58')
-      : paperSize
-    const layout: TemplateLayout = isZplLabelType(type)
-      ? { elements, canvasWidthMm: cw, canvasHeightMm: ch, dpi }
+    const title = name.trim()
+    const submitted = { ...currentLayout, name: title }
+    const layout: TemplateLayout = isLabel
+      ? { elements, canvasWidthMm: paperWidth, canvasHeightMm: clampVal(Math.round(safeCh), 40, 500), dpi }
       : { elements, margins }
-    if (isNew) {
-      createMut.mutate({ name, type, paperSize: derivedPaper, layout })
-    } else {
-      updateMut.mutate({ id: +id!, name, type, paperSize: derivedPaper, layout })
+    const content = { name: title, type, paperSize: outputPaperSize, layout }
+    const request = isNew ? content : legacyBody !== null ? { id: Number(id), revision, type, name: title }
+      : { id: Number(id), revision, ...content }
+    setName(title)
+    saving.current = true
+    save.mutate({ request, submitted })
+  }
+
+  function isDefaultLayout() {
+    return hashKey(elements) === hashKey(defaultPreviewElements(type, paper.w, paper.h))
+  }
+
+  // 连续换纸以最后一次手调为基准，避免小纸张的最小字号反复放大，撤销按整张纸还原。
+  const lastResize = useRef<{ original: TemplateElement[]; w: number; h: number; result: TemplateElement[] } | null>(null)
+  function resizePaper(w: number, h: number, next?: PaperSize, inputKey?: string) {
+    if (w === paper.w && h === paper.h) return
+    snapshot(inputKey)
+    const base = lastResize.current?.result === elements ? lastResize.current : { original: elements, w: paper.w, h: paper.h }
+    const result = isDefaultLayout() ? defaultPreviewElements(type, w, h)
+      : scaleTemplateElements(base.original, isLabel, w / base.w, h / base.h)
+    lastResize.current = { ...base, result }
+    setElements(result)
+    if (next) setPaperSize(next)
+    else {
+      setCanvasWidthMm(w)
+      setCanvasHeightMm(h)
     }
   }
 
-  function restoreLabelLayout() {
-    if (!isZplLabelType(type)) return
+  function changePaperSize(next: PaperSize) {
+    resizePaper(PAPER_SIZES[next].w, PAPER_SIZES[next].h, next)
+  }
+
+  function restoreDefaultLayout() {
     snapshot()
-    setElements(cloneDefaultLabelElements(type))
+    setElements(defaultPreviewElements(type, paper.w, paper.h))
     setSelectedIds([])
     toast.success('已恢复默认布局')
   }
@@ -671,35 +641,29 @@ export default function PrintTemplateEditor() {
     if (!field) return
     draggingField.current = null
 
-    const rect = canvasRef.current!.getBoundingClientRect()
-    const xPx  = e.clientX - rect.left
-    const yPx  = e.clientY - rect.top
-    const xMm  = Math.max(0, xPx / canvasScale - (field.defaultW ?? 80) / 2)
-    const yMm  = Math.max(0, yPx / canvasScale - (field.defaultH ?? 7) / 2)
-
-    snapshot()
-    const newEl = mkElement(field, xMm, yMm, isZplLabelType(type))
-    setElements(prev => [...prev, newEl])
-    setSelectedIds([newEl.id])
+    const rect = e.currentTarget.getBoundingClientRect()
+    handlePaletteInsert(field, { x: (e.clientX - rect.left) / canvasScale, y: (e.clientY - rect.top) / canvasScale })
   }
 
-  /** 点击/回车字段列表直接插入画布，按已有元素数量轻微错位避免重叠遮挡 */
-  function handlePaletteInsert(field: PrintFieldDef) {
-    if (preview) return
+  /** 点击与拖入共用纸面限制，新增字段不能沿用比当前纸张还宽的尺寸。 */
+  function handlePaletteInsert(field: PrintFieldDef, drop?: { x: number; y: number }) {
+    if (preview || saving.current || (field.type === 'table' && detailTable)) return
     const offset = (elementsRef.current.length % 6) * 4
-    const defW = field.defaultW ?? 80
-    const defH = field.defaultH ?? 7
-    const xMm = Math.round(clampVal((paper.w - defW) / 2 + offset, 2, Math.max(2, paper.w - defW)))
-    const yMm = Math.round(clampVal(Math.min(paper.h / 4, 12) + offset, 2, Math.max(2, paper.h - defH)))
+    const element = mkElement(field, 0, 0, isLabel)
+    element.width = Math.min(element.width, paper.w - 4)
+    element.height = Math.min(element.height, paper.h - 4)
+    element.x = drop ? drop.x - element.width / 2 : Math.round((paper.w - element.width) / 2 + offset)
+    element.y = drop ? drop.y - element.height / 2 : Math.round(Math.min(paper.h / 4, 12) + offset)
+    const placed = clampEl(element)
     snapshot()
-    const newEl = mkElement(field, xMm, yMm, isZplLabelType(type))
-    setElements(prev => [...prev, newEl])
-    setSelectedIds([newEl.id])
+    if (compact) setCompactPanel('fields')
+    setElements(prev => [...prev, placed])
+    setSelectedIds([placed.id])
   }
 
   // ── Element mouse-drag (move) ────────────────────────────────
   function handleElementMouseDown(e: React.MouseEvent, el: TemplateElement) {
-    if (preview) return
+    if (preview || e.button !== 0) return
     e.preventDefault()
     e.stopPropagation()
 
@@ -728,9 +692,12 @@ export default function PrintTemplateEditor() {
     let moved = false
 
     function onMouseMove(me: MouseEvent) {
+      const dx = me.clientX - dragStartMouse.current.x
+      const dy = me.clientY - dragStartMouse.current.y
+      if (!moved && Math.max(Math.abs(dx), Math.abs(dy)) < DRAG_THRESHOLD_PX) return
       if (!moved) { moved = true; snapshot() }
-      const dxMm = (me.clientX - dragStartMouse.current.x) / canvasScale
-      const dyMm = (me.clientY - dragStartMouse.current.y) / canvasScale
+      const dxMm = dx / canvasScale
+      const dyMm = dy / canvasScale
       const gx: number[] = [], gy: number[] = []
       const moves = new Map<string, { x: number; y: number }>()
       for (const [id, start] of startPositions) {
@@ -750,11 +717,10 @@ export default function PrintTemplateEditor() {
 
     function onMouseUp() {
       setGuides({ x: [], y: [] })
-      // clamp to canvas bounds 并归整到整数 mm（与 resize 一致）
-      setElements(prev => prev.map(e => {
+      // 只有实际拖动才归整坐标，单击选中不能改写原来的小数毫米。
+      if (moved) setElements(prev => prev.map(e => {
         if (!startPositions.has(e.id)) return e
-        const c = clampEl(e)
-        return { ...c, x: Math.round(c.x), y: Math.round(c.y) }
+        return clampEl({ ...e, x: Math.round(e.x), y: Math.round(e.y) })
       }))
       draggingElId.current = null
       document.removeEventListener('mousemove', onMouseMove)
@@ -776,7 +742,7 @@ export default function PrintTemplateEditor() {
    * 其余显式列宽保持不变；未显式指定的列均分剩余宽度（与属性面板/打印端同一口径）。
    */
   function handleColumnResizeStart(e: React.MouseEvent, tableId: string, colKey: string) {
-    if (preview) return
+    if (preview || e.button !== 0) return
     e.preventDefault()
     e.stopPropagation()
     const tableEl = elementsRef.current.find(el => el.id === tableId)
@@ -797,8 +763,10 @@ export default function PrintTemplateEditor() {
     let moved = false
 
     function onMouseMove(me: MouseEvent) {
+      const dx = me.clientX - startX
+      if (!moved && Math.abs(dx) < DRAG_THRESHOLD_PX) return
       if (!moved) { moved = true; snapshot() }
-      const dxMm = (me.clientX - startX) / canvasScale
+      const dxMm = dx / canvasScale
       const newW = Math.max(3, Math.min(tableEl!.width, initW + dxMm)) // 3mm 下限，不超表总宽
       setElements(prev => prev.map(p => p.id === tableId ? {
         ...p,
@@ -818,7 +786,7 @@ export default function PrintTemplateEditor() {
   }
 
   function handleResizeMouseDown(e: React.MouseEvent, el: TemplateElement, dir: ResizeDir) {
-    if (preview) return
+    if (preview || e.button !== 0) return
     e.preventDefault()
     e.stopPropagation()
     setSelectedIds([el.id])
@@ -829,9 +797,12 @@ export default function PrintTemplateEditor() {
     let moved = false
 
     function onMouseMove(me: MouseEvent) {
+      const dx = dir === 'n' || dir === 's' ? 0 : me.clientX - startMouse.x
+      const dy = dir === 'w' || dir === 'e' ? 0 : me.clientY - startMouse.y
+      if (!moved && Math.max(Math.abs(dx), Math.abs(dy)) < DRAG_THRESHOLD_PX) return
       if (!moved) { moved = true; snapshot() }
-      const dxMm = (me.clientX - startMouse.x) / canvasScale
-      const dyMm = (me.clientY - startMouse.y) / canvasScale
+      const dxMm = dx / canvasScale
+      const dyMm = dy / canvasScale
       let x = s.x, y = s.y, w = s.w, h = s.h
       if (dir.includes('e')) w = s.w + dxMm
       if (dir.includes('s')) h = s.h + dyMm
@@ -843,10 +814,10 @@ export default function PrintTemplateEditor() {
       // 不越出画布边界
       if (x < 0) { w += x; x = 0 }
       if (y < 0) { h += y; y = 0 }
-      if (x + w > paper.w) w = paper.w - x
-      if (y + h > paper.h) h = paper.h - y
-      // 吸附到 1mm 整数
-      const rx = Math.round(x), ry = Math.round(y), rw = Math.round(w), rh = Math.round(h)
+      // 仅将实际调整过的值吸附到 1mm，拉右边时仍须保留左上角的小数坐标。
+      const rx = x === s.x ? x : Math.round(x), ry = y === s.y ? y : Math.round(y)
+      const rw = w === s.w ? w : Math.min(Math.round(w), paper.w - rx)
+      const rh = h === s.h ? h : Math.min(Math.round(h), paper.h - ry)
       setElements(prev => prev.map(p => p.id === id ? { ...p, x: rx, y: ry, width: rw, height: rh } : p))
     }
     function onMouseUp() {
@@ -863,7 +834,7 @@ export default function PrintTemplateEditor() {
 
   // Keyboard: 删除 / 取消选中 / 方向键微调位置（Shift=5mm）
   useEffect(() => {
-    if (!active || preview) return
+    if (!active || preview || isPending || legacyBody !== null) return
     const ARROWS: Record<string, [number, number]> = {
       ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1],
     }
@@ -902,11 +873,11 @@ export default function PrintTemplateEditor() {
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [active, preview, selectedIds, clampEl, duplicateGroup, redo, snapshot, undo])
+  }, [active, preview, isPending, legacyBody, selectedIds, clampEl, duplicateGroup, redo, snapshot, undo])
 
   // ── Loading state ────────────────────────────────────────────
   // isNew 不需要 hydrated（新建页没有远程数据）；编辑页等 remote 加载完成
-  if (!isNew && (!validId || isError || (isPaused && hydrated === null))) {
+  if (!isNew && (!validId || ((isError || isPaused) && hydrated !== Number(id)))) {
     return <div className="space-y-4">
       <PageHeader title="打印模板" description="查看或编辑打印版式。" actions={<Button type="button" variant="outline" onClick={() => navigate(getWorkspaceListPath('/settings/print-templates'))}>返回列表</Button>} />
       {!validId
@@ -927,9 +898,39 @@ export default function PrintTemplateEditor() {
     )
   }
 
-  // ── Render ───────────────────────────────────────────────────
+  const conflictNotice = conflict && (
+    <div role="alert" className="flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-md border border-warning/30 bg-warning/10 px-3 py-2 text-sm text-warning-ink">
+      模板已被修改，本页的修改尚未保存。
+      <Button type="button" size="sm" variant="outline" onClick={reloadLatest}>重新加载</Button>
+    </div>
+  )
+  const nameInput = <Input
+    value={name} onChange={e => setName(e.target.value)} disabled={!canManage || isPending} maxLength={100}
+    placeholder="模板名称" className="h-9 w-44 text-sm" aria-label="模板名称"
+  />
+  const saveButton = canManage && <Button type="button" onClick={handleSave} disabled={!canSave} className="gap-1.5">
+    {isPending ? <Loader2 className="size-4 motion-safe:animate-spin" /> : <Save className="size-4" />}
+    {isPending ? '保存中…' : '保存'}
+  </Button>
+  if (legacyBody !== null) {
+    return <div className="space-y-4" ref={lockEditor}>
+      <PageHeader title="旧版标签模板" status={canManage ? <UnsavedBadge show={isDirty} /> : undefined}
+        description="保留原纸张和打印指令。只可修改名称，更换版式请新建模板。"
+        actions={<><Button variant="outline" onClick={() => navigate(getWorkspaceListPath('/settings/print-templates'))}>返回列表</Button>{saveButton}</>} />
+      {conflictNotice}
+      <div className="flex flex-wrap items-center gap-4 rounded-lg border bg-card p-4 text-sm">
+        {nameInput}
+        <span>{TEMPLATE_TYPES.find(t => t.value === type)?.label.replace(' (画布)', '')}</span>
+        <span>纸宽 {paperSize.replace('thermal', '')} mm</span>
+      </div>
+      <details className="rounded-lg border bg-card p-4 text-sm">
+        <summary className="cursor-pointer">查看原打印指令</summary>
+        <pre className="mt-3 max-h-80 overflow-auto text-xs">{legacyBody}</pre>
+      </details>
+    </div>
+  }
   return (
-    <div className="desktop-print-editor flex h-full min-h-0 flex-col gap-5 overflow-hidden">
+    <div className="desktop-print-editor flex h-full min-h-0 flex-col gap-5 overflow-hidden" ref={lockEditor}>
       <PageHeader
         title={isNew ? '新建打印模板' : `${canManage ? '编辑' : '查看'}打印模板 #${id}`}
         status={canManage ? <UnsavedBadge show={isDirty} /> : undefined}
@@ -938,15 +939,15 @@ export default function PrintTemplateEditor() {
           {!preview && (
             <div className="flex items-center gap-1">
               <div className="flex items-center gap-0.5" role="group" aria-label="编辑器面板">
-                <Button type="button" size="sm" variant="ghost" className="h-7 w-7 p-0"
+                <Button type="button" size="sm" variant={compact ? 'outline' : 'ghost'} className={panelButton}
                   aria-expanded={fieldsOpen} aria-controls={fieldsPanelId} aria-label="字段列表" title={fieldsOpen ? '收起字段列表' : '展开字段列表'}
-                  onClick={() => setFieldsOpen(open => !open)}>
-                  <PanelLeft className="size-4" />
+                  onClick={() => compact ? setCompactPanel(fieldsOpen ? 'none' : 'fields') : setShowFields(!fieldsOpen)}>
+                  <PanelLeft className="size-4" />{compact && '字段列表'}
                 </Button>
-                <Button type="button" size="sm" variant="ghost" className="h-7 w-7 p-0"
+                <Button type="button" size="sm" variant={compact ? 'outline' : 'ghost'} className={panelButton}
                   aria-expanded={propertiesOpen} aria-controls={propertiesPanelId} aria-label="属性面板" title={propertiesOpen ? '收起属性面板' : '展开属性面板'}
-                  onClick={() => setPropertiesOpen(open => !open)}>
-                  <PanelRight className="size-4" />
+                  onClick={() => compact ? setCompactPanel(propertiesOpen ? 'none' : 'properties') : setShowProperties(!propertiesOpen)}>
+                  <PanelRight className="size-4" />{compact && '属性面板'}
                 </Button>
               </div>
 
@@ -960,7 +961,7 @@ export default function PrintTemplateEditor() {
                   <Redo2 className="size-3.5" />
                 </Button>
                 <Button type="button" size="sm" variant="ghost" className="h-7 w-7 p-0"
-                  disabled={selectedIds.length === 0} onClick={() => duplicateGroup(selectedIds)} title="复制选中元素 (Ctrl+D)" aria-label="复制选中元素">
+                  disabled={!canDuplicate} onClick={() => duplicateGroup(selectedIds)} title="复制选中元素 (Ctrl+D)" aria-label="复制选中元素">
                   <Copy className="size-3.5" />
                 </Button>
               </div>
@@ -979,26 +980,18 @@ export default function PrintTemplateEditor() {
             {preview ? '退出预览' : '预览'}
           </Button>}
 
-          {canManage && <Button type="button" onClick={handleSave} disabled={isPending} className="gap-1.5">
-            {isPending ? <Loader2 className="size-4 motion-safe:animate-spin" /> : <Save className="size-4" />}
-            {isPending ? '保存中…' : '保存'}
-          </Button>}
+          {saveButton}
         </>}
       />
-
+      {conflictNotice}
       <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-lg border bg-card">
         <div className="flex shrink-0 flex-wrap items-center gap-2 border-b px-3 py-2">
-          <fieldset disabled={!canManage} className="contents">
-          <Input
-            value={name}
-            onChange={e => setName(e.target.value)}
-            placeholder="模板名称"
-            className="h-9 w-36 text-sm" aria-label="模板名称"
-          />
+          <fieldset disabled={!canManage || isPending} className="contents">
+          {nameInput}
 
-          <Select value={String(type)} onValueChange={handleTypeChange}>
-            <SelectTrigger className="h-9 min-h-9 w-32 px-2 py-1.5 text-sm" aria-label="模板类型">
-              <SelectValue />
+          <Select value={String(type)} disabled={!isNew || isPending} onValueChange={handleTypeChange}>
+            <SelectTrigger className="h-9 min-h-9 w-32 whitespace-nowrap px-2 py-1.5 text-sm" aria-label="模板类型">
+              <SelectValue>{TEMPLATE_TYPES.find(t => t.value === type)?.label.replace(' (画布)', '')}</SelectValue>
             </SelectTrigger>
             <SelectContent>
               {TEMPLATE_TYPES.map(t => (
@@ -1016,7 +1009,7 @@ export default function PrintTemplateEditor() {
                 step={1}
                 value={canvasWidthMm}
                 roundOnBlur
-                onValueChange={value => { snapshot('paper-width'); setCanvasWidthMm(value) }}
+                onValueChange={value => resizePaper(value, paper.h, undefined, 'paper-width')}
                 onComplete={endInputEdit}
                 className="h-9 w-[4.25rem] text-sm"
                 title="宽度 mm"
@@ -1029,7 +1022,7 @@ export default function PrintTemplateEditor() {
                 step={1}
                 value={canvasHeightMm}
                 roundOnBlur
-                onValueChange={value => { snapshot('paper-height'); setCanvasHeightMm(value) }}
+                onValueChange={value => resizePaper(paper.w, value, undefined, 'paper-height')}
                 onComplete={endInputEdit}
                 className="h-9 w-[4.25rem] text-sm"
                 title="高度 mm"
@@ -1048,7 +1041,7 @@ export default function PrintTemplateEditor() {
                 variant="outline"
                 size="sm"
                 className="h-9 text-xs tabular-nums"
-                onClick={() => { setCanvasWidthMm(75); setCanvasHeightMm(50) }}
+                onClick={() => resizePaper(75, 50)}
               >
                 75×50
               </Button>
@@ -1057,7 +1050,7 @@ export default function PrintTemplateEditor() {
                 variant="outline"
                 size="sm"
                 className="h-9 text-xs tabular-nums"
-                onClick={() => { setCanvasWidthMm(80); setCanvasHeightMm(200) }}
+                onClick={() => resizePaper(80, 200)}
               >
                 80×200
               </Button>
@@ -1066,13 +1059,13 @@ export default function PrintTemplateEditor() {
                 variant="outline"
                 size="sm"
                 className="h-9 text-xs tabular-nums"
-                onClick={() => { setCanvasWidthMm(58); setCanvasHeightMm(150) }}
+                onClick={() => resizePaper(58, 150)}
               >
                 58×150
               </Button>
             </div>
           ) : (
-            <Select value={paperSize} onValueChange={v => setPaperSize(v as PaperSize)}>
+            <Select value={paperSize} onValueChange={v => changePaperSize(v as PaperSize)}>
               <SelectTrigger className="h-9 min-h-9 w-24 shrink-0 px-2 py-1.5 text-sm" aria-label="纸张规格">
                 <SelectValue>{paperSize.startsWith('thermal') ? paper.label : paperSize}</SelectValue>
               </SelectTrigger>
@@ -1084,8 +1077,8 @@ export default function PrintTemplateEditor() {
             </Select>
           )}
 
-          {isZplLabelType(type) && (
-            <Button type="button" variant="outline" size="sm" className="h-9 gap-1.5" onClick={restoreLabelLayout}>
+          {canManage && (
+            <Button type="button" variant="outline" size="sm" className="h-9 gap-1.5" onClick={restoreDefaultLayout}>
               <RotateCcw className="size-3.5" />
               恢复默认布局
             </Button>
@@ -1159,18 +1152,8 @@ export default function PrintTemplateEditor() {
                 variant="ghost"
                 className="h-7 px-1.5 text-xs"
                 onClick={() => {
-                  // 「适应画布」：重新触发自动 fit（面板变窄后可一键恢复整图可见）
                   manualZoomRef.current = false
-                  const col = canvasColRef.current
-                  if (col) {
-                    const availW = col.clientWidth - 48
-                    const fullW = paper.w * MM_PX
-                    if (fullW > availW && availW > 0) {
-                      setEditorZoom(Math.max(EDITOR_ZOOM_MIN, Math.min(1, Math.round((availW / fullW) * 100) / 100)))
-                    } else {
-                      setEditorZoom(1)
-                    }
-                  }
+                  fitCanvas()
                 }}
                 title="适应画布" aria-label="适应画布"
               >
@@ -1180,11 +1163,12 @@ export default function PrintTemplateEditor() {
           </div>
         </div>
 
-        <div className="flex min-h-0 flex-1 overflow-hidden">
+        <div className={`flex min-h-0 flex-1 overflow-hidden ${above ? 'flex-col' : ''}`}>
           {!preview && (
             <div id={fieldsPanelId} className={fieldsOpen ? 'flex min-h-0 shrink-0' : 'hidden'}>
               <PalettePanel
                 fields={paletteFields}
+                above={above}
                 hint={isZplLabelType(type) ? '拖拽或点击添加条码/文字' : undefined}
                 onDragStart={handlePaletteDragStart}
                 onInsertField={handlePaletteInsert}
@@ -1216,11 +1200,13 @@ export default function PrintTemplateEditor() {
           )}
 
           <div
-            className="flex min-h-0 min-w-0 flex-1 flex-col overflow-auto bg-muted/30 p-4 gap-3"
-            ref={canvasColRef}
+            className={`flex min-h-0 min-w-0 flex-1 flex-col overflow-auto bg-muted/30 py-4 gap-3 ${compact ? 'px-2' : 'px-4'}`}
+            ref={setCanvasCol}
           >
             <div className="mx-auto flex max-w-full flex-wrap items-center justify-center gap-2 text-xs text-muted-foreground" role="status">
-              {realPreview.source && <span className="max-w-full break-words">真实数据：{realPreview.source.sourceLabel}</span>}
+              {realPreview.source && <span className="max-w-full break-words">{isZplLabelType(type)
+                ? `真实数据：${realPreview.source.sourceLabel}`
+                : `明细取自 ${realPreview.source.sourceLabel} · 公司与收货资料为示例`}</span>}
               {realPreview.isError ? (
                 <span className="inline-flex flex-wrap items-center gap-1.5 rounded-md border border-destructive/30 bg-destructive/5 px-2.5 py-1 text-destructive-ink">
                   <span>{(realPreview.error as { status?: number }).status === 403 ? '暂无可用业务数据（无查看权限）' : '真实数据加载失败，保留当前模板'}</span>
@@ -1235,7 +1221,7 @@ export default function PrintTemplateEditor() {
 
             <div
               ref={canvasRef}
-              style={{ width: canvasW, height: canvasH, position: 'relative' }}
+              style={{ width: canvasW, height: flowPreview ? 'auto' : canvasH, minHeight: canvasH, position: 'relative' }}
               className={`mx-auto shrink-0 bg-white text-neutral-900 shadow-xl ring-1 ring-border/30 ${!preview ? 'cursor-crosshair' : ''}`}
               onDragOver={handleCanvasDragOver}
               onDrop={handleCanvasDrop}
@@ -1264,7 +1250,7 @@ export default function PrintTemplateEditor() {
                 setMarqueeActive(false)
                 const rect = e.currentTarget.getBoundingClientRect()
                 const x = e.clientX - rect.left, y = e.clientY - rect.top
-                if (!active || preview || Math.max(Math.abs(x - start.x), Math.abs(y - start.y)) < 3) return
+                if (!active || preview || Math.max(Math.abs(x - start.x), Math.abs(y - start.y)) < DRAG_THRESHOLD_PX) return
                 marqueeJustSelectingRef.current = true
                 const left = Math.min(start.x, x) / canvasScale, right = Math.max(start.x, x) / canvasScale
                 const top = Math.min(start.y, y) / canvasScale, bottom = Math.max(start.y, y) / canvasScale
@@ -1320,15 +1306,21 @@ export default function PrintTemplateEditor() {
                   canvasHeightMm={safeCh}
                   dpi={dpi}
                   data={previewData}
-                  paperSize={labelPaperSize}
+                  paperSize={outputPaperSize}
                   scale={canvasScale}
+                  onReadyChange={setLabelReady}
                 />
               )}
-              {(!isZplLabelType(type) || !previewRequested) && (
-                elements.map(el => (
+              {flowPreview && (
+                <TemplateRenderer layout={{ elements, margins }} paperSize={paperSize} data={previewData}
+                  items={[]} previewRows={previewItems} displayScale={canvasScale / DOCUMENT_PX_PER_MM} />
+              )}
+              {!flowPreview && (!isZplLabelType(type) || !previewRequested) && (
+                elements.map((el, index) => (
                   <ElementNode
                     key={el.id}
                     el={el}
+                    hitArea={hitAreas?.[index]}
                     selected={selectedIds.includes(el.id)}
                     preview={preview}
                     previewData={previewData}
@@ -1339,7 +1331,7 @@ export default function PrintTemplateEditor() {
                     onMouseDown={e => handleElementMouseDown(e, el)}
                     onClick={e => { e.stopPropagation() }}
                     onResizeStart={(e, dir) => handleResizeMouseDown(e, el, dir)}
-                    onFocusSelect={id => setSelectedIds(prev => prev.includes(id) ? prev : [...prev, id])}
+                    onFocusSelect={id => setSelectedIds([id])}
                     onColumnResizeStart={(ev, colKey) => handleColumnResizeStart(ev, el.id, colKey)}
                   />
                 ))
@@ -1376,20 +1368,21 @@ export default function PrintTemplateEditor() {
               {elements.length === 0 && (
                 <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 text-neutral-500 pointer-events-none">
                   <Table2 className="size-10" />
-                  <p className="text-sm">{preview || fieldsOpen ? '从左侧拖拽字段到这里' : '展开字段列表后拖入字段'}</p>
+                  <p className="text-sm">{preview ? '暂无字段' : !fieldsOpen ? '展开字段列表后拖入字段' : above ? '从上方拖拽字段到这里' : '从左侧拖拽字段到这里'}</p>
                 </div>
               )}
             </div>
 
             <p className="mx-auto text-xs tabular-nums text-muted-foreground">
-              {paper.label} · {paper.w} × {paper.h} mm · {elements.length} 个元素
+              {!isZplLabelType(type) && `${paperSize} · `}{paper.w} × {paper.h} mm · {elements.length} 个元素
             </p>
           </div>
 
           {!preview && (
-            <div id={propertiesPanelId} className={propertiesOpen ? 'flex min-h-0 shrink-0' : 'hidden'}>
+            <div id={propertiesPanelId} className={propertiesOpen ? `flex min-h-0 shrink-0 ${above ? 'order-first' : ''}` : 'hidden'}>
               <PropertiesPanel
                 key={selected?.id}
+                panelMode={panelMode}
                 el={selected}
                 multiCount={selectedIds.length}
                 isLabel={isZplLabelType(type)}

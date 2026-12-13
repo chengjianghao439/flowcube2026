@@ -72,8 +72,9 @@ function TaskCard({ task, onStart, starting, canPick }: { task: MyTask; onStart:
 
 // ─── SKU 卡片 ─────────────────────────────────────────────────────────────────
 
-function SkuCard({ sku, onSelect }: {
+function SkuCard({ sku, canPick, onSelect }: {
   sku: PdaTaskSkuSummary
+  canPick: boolean
   onSelect: (productId: number) => void
 }) {
   const pct = sku.totalRequired > 0 ? Math.min(100, Math.round(sku.totalPicked / sku.totalRequired * 100)) : 0
@@ -84,7 +85,7 @@ function SkuCard({ sku, onSelect }: {
       <button
         type="button"
         className="block w-full rounded-xl text-left active:opacity-80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-        aria-label={`进入 ${sku.productCode} 按商品拣货`}
+        aria-label={canPick ? `进入 ${sku.productCode} 按商品拣货` : `查看 ${sku.productCode} 拣货进度`}
         disabled={sku.taskIds.length === 0}
         onClick={() => onSelect(sku.productId)}
       >
@@ -117,7 +118,7 @@ function SkuCard({ sku, onSelect }: {
             style={{ width: `${pct}%` }} />
         </div>
         <p className="mt-2 text-right text-xs font-medium text-primary">
-          {sku.taskIds.length === 0 ? '暂无关联任务' : '按商品拣货 →'}
+          {sku.taskIds.length === 0 ? '暂无关联任务' : canPick ? '按商品拣货 →' : '查看进度 →'}
         </p>
       </button>
     </PdaCard>
@@ -294,6 +295,7 @@ export default function PdaPickingPage() {
                   <SkuCard
                     key={`${sku.productId}|${sku.productCode}|${sku.productName}|${sku.unit}|${sku.articleNumber ?? ''}|${sku.spec ?? ''}|${sku.color ?? ''}`}
                     sku={sku}
+                    canPick={canPick}
                     onSelect={(productId) => navigate(`/pda/picking/sku/${productId}`)}
                   />
                 ))}

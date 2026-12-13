@@ -1,5 +1,91 @@
 # 后端 / API / 数据库规范
 
+## 封箱和补打回执
+
+`package.add`、`package.remove-item`、`package.void` 的处理结果仅原操作人可查。按实际匹配的箱号和所属任务重查当前账号范围，PDA 再核对作业仓。岗位变化不阻止本人在有权仓库查这些历史结果，撤销仓库权限后不得返回商品、数量或条码。
+
+`package.finish.<箱号ID>`、`package.print-label.<箱号ID>` 按箱绑定。即使旧终端用基础动作查询，按实际命中的动作复核当前权限、所属任务及仓库。封箱要求原作业仓的有效 PDA 会话和打包资格，补打按 `print.job.reprint` 授权，有设备会话时收窄到该仓。打印中心 `print.barcodeReprint.<来源ID>` 还核对分类、正文指纹、原仓和现仓。返回的任务若属于别的箱或是面单，保留原记录并拒绝核销。
+
+事务内先锁仓库任务，再锁箱子，最后核对打印历史。重放只返回同一结果，新操作在当前状态下裁决。变更明细或作废时同事务标记旧版箱贴失效。迁移 349 仅增加可空时间列并处理可核实的未封箱、作废箱旧记录，保留此前迁移和唯一键。详见[箱贴状态](print-deploy-ops.md#箱贴的当前状态和历史结果)。
+
+## 小满业务写入
+
+`agent/src/tools/domain-write.js` 按原顺序组装销售、采购、退货、仓库和费用工具，业务参数、预检、确认预览及写后回查留在同目录相应的 `domain-write-*.js`。共享文件只处理仓库编号汇总和校验错误。确认、权限与仓库复核、版本、并发及原键恢复仍由 `agent/src/policy.js` 统一处理。业务单据与库存写入仍须通过受控后端接口。验证见[小满接入与回归](verification-commands.md#小满接入与回归)。
+
+## 资金操作回执
+
+`GET /api/finance/accounts` 在列表顶层返回 `fundRequestVersion=1`，表示服务支持下述三项资金操作的回执。升级时先更新后端，再更新前端。旧服务执行过但未留回执的开户，需要人工核对账户和余额。升级后查询显示未找到记录，仍无法排除旧服务已经开户。
+
+新版客户端对这三项写入发送 `{ fundRequestVersion: 1, payload: 原表单 }` 和非空 `X-Request-Key`。服务端先复核权限，拒绝缺少标识、未知版本或外层夹带其他字段的请求。解包后与旧版平铺表单共用字段校验和正文指纹。同一地址切换到旧服务时，外层缺少旧版表单的必填项，旧服务会在入账前拒绝。
+
+本版 `opLogger` 对这三条 POST 和 `PUT /api/finance/accounts/:id` 仅记录操作者、动作、状态等元数据。无论是平铺、封装还是校验失败，`operation_logs.request_body` 均为空。旧服务的日志行为和历史记录不随页面升级而改变。
+
+`POST /api/finance/accounts`、`/transfers` 和 `/other-transactions` 分别使用 `finance.account.create`、`finance.transfer.create`、`finance.other.create`。`finance-fund-request.js` 以用户、固定动作和 `X-Request-Key` 占键，成功回执带校验后正文按键排序的 SHA-256 摘要 `requestFingerprint`。同键正文不同返回 `409 FINANCE_REQUEST_MISMATCH`，原回执不变。升级前的裸动作成功记录仍回放，旧互转和收支按当时的 16 位创建指纹兼容，同键命中旧记录时不再写入。无键兼容旧客户端，无法保证重试去重。
+
+业务写入和成功回执共用连接与事务。占键后明确拒绝时回退到保存点，仅提交失败回执后返回 `fundNotExecuted`。异常或提交结果不明时不提供此证明。`GET /api/system/request-status/:key` 对这三个动作复核原操作权限，可带 `requestFingerprint` 验证原结果。响应中 `fundRequestVersion=1` 表示本服务支持按原键核对和重试。时限沿用公共回执清理规则。
+
+## 区域和打印用途
+
+`GET /api/racks/areas` 返回范围内区域，`POST /api/racks/areas` 使用仓库、名称、启用状态及可选的区域 ID 新增或维护。区域名称在仓库内唯一。货架提交 `areaId`，旧端名称必须匹配已有区域。未分区仓允许空区域。原库位的 `zone` 继续用于编码，作业区域经货架解析。
+
+`/api/print-jobs/:id` 的详情、重试和回执入口在权限中间件之后统一用 `validatePositiveIntParam` 校验任务编号。无效值返回 400 `INVALID_ID`，避免将非数字传给 SQL。
+
+`POST /api/printers/bind-local` 从已认证的本机身份取得所属电脑。传入已有打印机 ID 时改绑同一记录。`PUT /api/printers/:id/uses` 一次替换这台设备在所属仓的用途。每个用途的 `areaIds=null` 代表动态覆盖全部区域，指定范围则使用非空、同仓、启用的 ID 数组。请求键按用户与资源绑定，正文摘要不一致拒绝重放。旧版解绑接口不允许清空多台设备的绑定。
+
+旧版 `PUT /api/printer-bindings/:type` 仅传 `printerId` 时请求写入公司级默认。在锁定设备后按设备所属仓检查同用途配置。若该仓已配其他设备或限制了区域，返回 `409 PRINT_BINDING_MANAGED_BY_WAREHOUSE`，保留原有分配与公司级默认。未设仓内规则、或仓内只有该设备且覆盖所有区域时仍按原约定处理。限仓账号无权写公司级默认。
+
+`printer_bindings` 使用唯一键 `uk_binding_slot(warehouse_id,print_type,binding_slot)`。生成列对仓内绑定取打印机 ID，对公司级默认取 0。`print_jobs.dispatch_batch` 只表示共同派发范围，不能代替单条任务幂等键。
+
+迁移 348 按 346 的执行时间和旧占位记录订正仓内用途。先恢复被本仓停用机挡住的库存、商品条码、箱贴和面单公司默认，再按旧绑定补足库存机兼任的四种用途，最后迁入可确认的公司专机。核对来源及占位的打印机、绑定两者的 `updated_at`，迁入时保留绑定时间。客户端能力 `printerAreas` 要求 344、345、346、348 全部有成功回执，并通过原有结构检查。打印回执缺失不影响 PDA 能力。
+
+编辑用途与重新绑定旧打印机时，新端携带 `expectedBinding`，包含原 `name`、`type`、`warehouseId`、`clientId` 和 `uses`。先核对现行权限并处理同键回执，再在原事务内核对加锁的打印机名称、类型、电脑、仓库及各用途区域集合。顺序不影响比较，`null` 代表全部区域。原配置变化返回 `409 PRINT_BINDING_CHANGED`，不覆盖或清空。旧请求不带该字段，保留原协议。区域覆盖、待打印任务、改绑权限校验继续执行。
+
+## PDA 设备与能力契约
+
+`pda-devices.schema.js` 提供创建、编辑和状态路由使用的 Zod 定义。创建的 `warehouseId` 必填，可选正整数或显式 `null`。编辑时省略表示保持不变。不限仓仍由服务层校验管理权和仓库范围。能力接口按 `system/client-capabilities.schema.js` 严格校验完整的协议 1 响应后才写缓存。
+
+在根目录执行 `node scripts/generate-device-contracts.cjs` 生成两个请求和一个响应的 TypeScript 类型。生成器直接加载无数据库依赖的定义，仅支持这些对象使用的字段形式，遇到不支持的定义报错。字段长度、整数范围、权限和旧端兼容由运行时与契约用例保证。`--check` 只做逐字对照。
+
+## 盘点作业回执
+
+电脑用 `POST /api/stockcheck` 下发任务，草稿可移除明细、确认下发或通过 `POST /:id/cancel-draft` 取消。下发后只读。手填 `PUT /:id/items` 保留 410，不提供业务层手填函数。取消已下发的任务使用 PDA 专用的 `POST /:id/cancel`，不能复用草稿入口。草稿和已下发任务的取消请求分开记录回执。
+
+`POST /:id/items/:itemId/refresh` 在本仓 PDA 提交 `expectedFormalVersion` 和 `X-Request-Key`，保留该商品的重盘回执。审批与驳回分别用 `approve-diff`、`reject-diff`，校验 `stockcheck.approve`、PDA 会话、当前作业仓和 `scan-items` 中的 `reviewVersion`。客户端提交 `expectedReviewVersion`，旧结果返回 409 `STOCKCHECK_REVIEW_CHANGED`。重复提交原请求仅返回原回执，不能影响下一轮审批。
+
+`stockcheck.work-receipt.js` 按 `receiptContext.matchedAction` 识别 `stockcheck.scan`、`stockcheck.loc-scan`、`stockcheck.surplus`、`stockcheck.submit`、`stockcheck.refresh`、`stockcheck.approve`、`stockcheck.reject`、`stockcheck.cancel`、`stockcheck.cancel-draft`。成功回执必须有合法的盘点单归属，带单号动作与回执必须一致。扫码版本冲突或盘盈预检拒绝的回执只记录失败状态时，从资源动作取得原单号。查不到有效原单或动作与资源不一致返回 409 `STOCKCHECK_RECEIPT_INVALID`。原单查看权、仓库及设备的校验见[权限约定](finance-permission-time.md#盘点回执查看)。
+
+`POST /api/stockcheck/:id/items/:itemId/surplus` 使用 `X-Request-Key` 和 `stockcheck.surplus.<盘点单ID>` 保存本人回执。正文指纹包含明细 ID、库位 ID、校验后归一化的数量和去除首尾空白的备注，空备注与省略等价。保留期内同键改内容返回 409 `STOCKCHECK_SURPLUS_REQUEST_CONFLICT`。旧端不带键仍可建标，但无法用回执防止重复登记。`GET /api/stockcheck/:id/scan-items` 的 `supportsSurplusReceipts: true` 表示当前服务端支持盘盈回执，新旧盘点单均返回该标记。
+
+新版 PDA 的首次登记和原键重试都提交 `{ surplusRequestVersion: 1, payload: { locationId, qty, remark? } }`，请求键去除首尾空白后须为 1 至 80 个字符。旧服务找不到顶层库位和数量，会在建标前拒绝。新服务拒绝未知版本、混合格式及多余字段。旧客户端仍可使用原平铺字段。两种格式解包后共用字段校验、回执指纹和返回结构。旧服务已受理的平铺请求可能没有回执，升级后查无记录不能据此重发。
+
+## 事务边界的选择
+
+| 调用方式 | 所有权与验证 |
+|---|---|
+| 普通事务 | `utils/tx.js` 的 `withTransaction` 负责一次借连接、提交或回滚及释放。试点 `pda-devices.service.js` 的 `setStatus` 保留预读，在同一连接锁行后复核仓库、写状态、按需吊销并读取返回值。重复停用也必须吊销，不用更新行数判断存在性。 |
+| 上层传入连接 | 下层复用 `conn`，不另开、提交、回滚或释放外层事务。传入 `withTransaction(fn, { conn })` 时只执行回调。 |
+| 幂等回放 | 先检查当前权限和原资源范围，再读取本单回执。保留既有回放分支的锁释放顺序，普通事务包装不能替代回执协议。 |
+| 保存特定失败回执 | 盘点 `rollbackScan` 遇版本冲突，或盘盈登记首次占键后在建箱前被业务校验明确拒绝，退回保存点，仅提交失败回执。其余失败整笔回滚。 |
+| 提交后通知 | `commitFulfillment` 自己提交后才通知，保留原有补扫。不得再次提交或把通知失败当作业务失败。 |
+
+## PDA 共用设备与单仓会话
+
+`POST /api/pda-devices` 必须显式提供 `warehouseId`。正整数表示固定仓，`null` 表示不限仓作业。编辑时省略该字段保留原配置。历史设备的空仓配置沿用共用设备语义，旧的空仓会话须重新换票。
+
+`POST /api/pda/sessions` 校验设备凭据后按账号范围确定作业仓。共用设备仅提供未删除且启用的仓库。未传 `warehouse_id` 时，只有一个可用仓就自动签发，多仓返回 `409 PDA_WAREHOUSE_SELECTION_REQUIRED` 和 `data.warehouse_options`，不发票。选仓和切仓传正整数 `warehouse_id`。没有可用仓或选项已失效时返回 `403 PDA_WAREHOUSE_UNAVAILABLE` 和当前可选列表。固定仓设备拒绝指定其他仓库。
+
+成功时 `warehouse_id` 是本次会话的唯一作业仓，共用设备同时返回 `warehouse_options`。`POST /api/pda/sessions/renew` 沿用原会话仓，在轮换票据前核对登录账号的当前仓库范围。固定仓撤权返回 `403 WAREHOUSE_SCOPE_DENIED`，共用设备的失效作业仓由会话校验拒绝。作业接口只认中间件校验过的会话仓，沿用原有的权限与单据仓校验。
+
+创建和续期在取得设备锁后，使用同一事务共享锁读取账号及仓库授权，取请求鉴权时和当前范围的交集。等待设备锁期间已生效的撤权会阻止签发，新增授权由下次请求使用。
+
+双端共享接口使用 `pdaSessionOptional()`。登录令牌的 `clientType` 为 `pda`、`X-Client` 去除首尾空白并转小写后为 `pda`、携带非空 `X-PDA-Session`，任一条件成立均校验设备票据。PDA 登录刷新后仍受此约束，缺票返回 `403 PDA_SESSION_REQUIRED`。盘点、库位、货架的列表与详情和启用货架列表按账号范围与作业仓的交集读取，ERP 正常登录仍按账号范围读取。
+
+## 删除已停用的 PDA
+
+迁移 `343_pda_device_soft_delete.sql` 为 `pda_devices` 幂等增加可空的 `deleted_at`，保留原设备码、作业记录和会话外键。报废与删除各自独立。已删除设备从列表、总数和详情中排除，不能编辑、启用、重置密钥、换票或续期。
+
+`DELETE /api/pda-devices/:id` 要求设备管理权限和长度不超过 80 的非空 `X-Request-Key`。锁定设备后先核对仓库范围，再按 `pdaDevice.delete.<设备ID>` 回放本人原回执。新请求仅允许 `disabled`，其他状态返回 `409 PDA_DEVICE_NOT_DISABLED`，设备不存在或已删除返回 404。写入删除时间、吊销会话和保存回执使用同一事务。查询回执按实际命中的设备重新校验权限与仓库范围。
+
 ## PDA 数量输入所需的商品设置
 
 `GET /api/inventory/containers/barcode/:barcode` 的容器信息与 `GET /api/import/stock-batches` 系列返回的批次明细项提供 `allowDecimalQty`，来自 `product_items.allow_decimal_qty`。值为 `false` 时只允许整数，为 `true` 时允许两位小数。未关联到设置时返回 `null`。期初明细按已授权的批次 ID 查询并左连接商品，保留历史明细。该字段用于前端选择键盘和提示，仓库范围、执行权限、库存写入校验及正式版本计算沿用原逻辑。
@@ -18,7 +104,7 @@
 - **迁移 `313_enrich_company_settings_and_default_warehouse.sql`**：幂等 `INSERT IGNORE` 补齐 13 项企业资料（`company_name`、`company_short_name`、`company_tax_no`、`company_legal_person`、`company_contact`、`company_phone`、`company_email`、`company_website`、`company_address`、`company_bank_name`、`company_bank_account`、`company_intro`、`company_invoice_note`）、`default_warehouse`（`type='warehouse'`）及 `price_rate_a/b/c/d`；历史 `code_prefix_*` 行留在库内，保障 `codeGenerator.js` 连续取号不受影响。
 - **`settings.service.js` 显式托管白名单**：`getAll()` 只返回受托管的公司资料、Logo 元数据与 `default_warehouse` / `price_rate_*`（对外屏蔽 `code_prefix_*`、`low_stock_threshold`、`inbound_*_timeout_*`、`purchase_approval_threshold`）；`updateMany()` 静默忽略已停用旧键、拒绝未知键与 `image`/`timestamp` 独立键，并校验 `company_email` 格式、`price_rate_*`（`0..1000`）与活跃 `default_warehouse`。
 - **迁移 `314_enrich_user_profile_and_avatar.sql` 与个人资料/头像接口**：幂等为 `sys_users` 增加 `phone`、`email`、`job_title`、`bio`、`avatar_data MEDIUMTEXT`、`avatar_updated_at VARCHAR(20)`；在 `users.routes.js` 新增 `PUT /users/me`（strict Zod 仅允许 `realName`/`phone`/`email`/`jobTitle`/`bio`，拒绝 `roleId`/`isActive`/`allowSelfApprove`/`username`/`departmentId` 提权字段）、`GET /users/me/avatar`（私有缓存图片流）、`POST /users/me/avatar`（2MB 内仅 PNG/JPEG/WebP 且经 `utils/imageUpload.js` 魔数校验，禁止 SVG）与 `DELETE /users/me/avatar`；登录与 `/auth/me` 同步返回 `hasAvatar` 与 `avatarUpdatedAt`。回归测试见 `tests/settings-and-profile.test.js`。
-- **已出库订单「发货清单（装箱单）」接口与 Excel 导出**：新增只读模块 `backend/src/modules/sale/sale.packing-list.js`，注册 `GET /api/sale/:id/packing-list` 与 `GET /api/export/sale/:id/packing-list`（均走 `sale.order.view` + 整单仓库范围 `assertInScope`，不含任何单价/成本/金额）；仅纳入已出库任务（`warehouse_tasks.status = 7`）下已完成箱（`packages.status = 2`），按出库顺序自动编排「第一批、第二批、第三批…」批次标签，按 `(package_id, product_id)` 合并因 `label_container_id` 产生的多行装箱记录（`roundQty` 两位小数），按单位分组汇总件数、附商品所在箱号反查表及订单剩余「未发货明细（`orderedQty - shippedQty > 0`）」，支持可选 `taskId` 单批筛选。回归测试见 `tests/sale-packing-list.test.js`。
+- **发货清单（装箱单）与 Excel 导出**共用 `backend/src/modules/sale/sale.packing-list.js`。`GET /api/sale/:id/packing-list` 和 `GET /api/export/sale/:id/packing-list` 均要求 `sale.order.view`。整单校验全部仓库，指定 `taskId` 校验该批仓库，只返回可见范围内的数据，不含单价、成本和金额。待出库及已出库任务（`warehouse_tasks.status IN (6, 7)`）仅列已封箱的箱子（`packages.status = 2`），按出库顺序编排批次号。同箱按 `(package_id, product_id)` 合并分次装入的数量，跨箱分开列出，不生成跨箱对照表。未发货明细扣除已出库数量和选中批次内已封箱待出库的数量。回归见 `tests/sale-packing-list.test.js`。
 
 ## 2026-11-30 小满习惯契约、SSE 心跳与 PDA 心跳节流
 
@@ -204,6 +290,18 @@ routes/controller/service 分工及统一 `successResponse` / `AppError` 信封�
 - **迁移必须逐条执行**：`backend/src/database/migrate.js` 经 `sqlStatements.js` 切分后逐条 `query`。整文件当一条多语句发送时，非末条 `CREATE TRIGGER ... <单语句>;` 的函数体会把结尾分号一起写进 `ACTION_STATEMENT`，mysqldump 导出成 `... ); */;;`，导入必然 1064 且备份不可恢复（2026-09-14 事故，见 `docs/backup-restore-trigger-terminator-2026-09-14.md`）。新增触发器迁移后要确认函数体不残留结尾分号；`sqlStatements.js` 不支持 `DELIMITER`，需要时先扩展再写迁移。
 - 后端启动不自动迁移；本地显式 migrate。生产由部署脚本执行，不能把两者混为一谈。
 - 数据库列注释可能过期，状态含义以常量和执行代码为准。不能凭历史迁移文本认定生产已经存在某列。
+
+### 内置模板增量升级
+
+迁移 351 至 354 以上一版完整 JSON 作更新条件，并按类型、系统创建、默认状态、二进制名称与纸张逐条匹配。353 只更新原样的默认 A4 销售单，单据校验允许可选的 `labelStyle: 'inline'` 字段。354 同时核对 353 的销售单与 352 的采购、退货和仓库任务单，仅替换对应的默认 A4 布局。保留 ID、时间和已选默认项，禁止按名称或单独的元素数覆盖自定义内容。当前种子、迁移比对和热敏点阵验证见 `docs/print-deploy-ops.md` 的“默认单据和标签版式”。公司抬头与图片在打印时读取，不能写入迁移或模板快照。
+
+迁移 355 只移除类型 4、系统创建、仍为默认、名称和纸张逐字匹配且布局完整等于 354 的出厂任务单。其余旧记录不改，接口不读取或重新启用已停用的模板。热敏标签仍为 5 至 11，物流箱贴和取货标签保留各自的仓库权限。小满按订单模板导出，单头备注及采购预计到货来自对应开单信息，导出不发起业务写入。
+
+### 打印模板写入与版本
+
+`/api/print-templates` 的列表和详情按存储内容给出 `revision`。列表中校验失败的单项只有元数据及 `invalidReason`，详情仍严格校验。已有模板更新必须带原 `revision` 和原 `type`。旧手写指令模板仅更新名称，异常布局须明确提交 `repair: true` 才按原类型恢复出厂值。更新返回新的 `revision`。前端切换默认和删除也分别在请求体和查询参数携带版本。若原版本已变，返回 409 `PRINT_TEMPLATE_REVISION_CONFLICT`，即便两次操作发生在同一秒也能判断内容变化。
+
+同类型的保存、设默认和删除在事务内按编号顺序锁定模板并检查名称及默认项。空表首建仅在 MySQL 明确因死锁回滚后最多重试两次，重试时再次读取同类记录。断连或结果未知不自动重发。没有新增表或改写历史迁移。上线时同步更新使用此接口的编辑端，旧版缺少版本的覆盖请求会被拒绝。
 
 ### 空库内置打印模板订正（297，2026-10-21）
 

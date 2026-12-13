@@ -111,7 +111,7 @@ test('旧归还数据没有编码或单位时保留商品名并提示核对单�
   })
 })
 
-async function mount(run: (host: HTMLElement) => Promise<void>) {
+async function mount(run: (host: HTMLElement) => Promise<void>, path = '/pda/cancel-return/80') {
   const host = document.createElement('div'),
     root = createRoot(host),
     cache = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } })
@@ -119,8 +119,9 @@ async function mount(run: (host: HTMLElement) => Promise<void>) {
     await act(async () =>
       root.render(
         <QueryClientProvider client={cache}>
-          <MemoryRouter initialEntries={['/pda/cancel-return/80']}>
+          <MemoryRouter initialEntries={[path]}>
             <Routes>
+              <Route path="/pda/cancel-return" element={<PdaCancelReturnPage />} />
               <Route
                 path="/pda/cancel-return/:id"
                 element={<PdaCancelReturnPage />}
@@ -137,6 +138,78 @@ async function mount(run: (host: HTMLElement) => Promise<void>) {
     cache.clear()
   }
 }
+const sealedBox = { packageId: 40, barcode: 'L40', items: [] }
+
+test.each([
+  ['未申请退回', { cancelRequestedAt: null, packages: [sealedBox] }],
+  ['已出库', { status: 7, cancelRequestedAt: null, packages: [sealedBox] }],
+  ['已取消', { status: 8, cancelRequestedAt: null, containers: [] }],
+  ['暂无待归还货物', { containers: [] }],
+] as const)('退回任务%s时按实际状态显示，不引导扫码或拆箱', async (label, changes) => {
+  mocks.detailGet.mockResolvedValue({ ...detail, ...changes })
+  await mount(async host => {
+    expect(host.textContent).toContain(label)
+    expect(host.textContent).not.toMatch(/已全部归还|即将自动取消|待拆箱|扫描库存条码|L40|I30|scanner/)
+  })
+})
+
+test('有申请但没有明细的列表卡片只提供查看入口', async () => {
+  mocks.detailGet.mockResolvedValue([{ ...detail, containersRemaining: 0, packagesRemaining: 0 }])
+  await mount(async host => {
+    expect(host.textContent).toContain('WT80')
+    expect(host.textContent).toContain('查看详情')
+    expect(host.textContent).not.toMatch(/去归还|任务待归还/)
+  }, '/pda/cancel-return')
+})
+
+test('只剩已封箱的任务保留箱码入口，不要求先扫实物', async () => {
+  mocks.detailGet.mockResolvedValue({ ...detail, packages: [sealedBox], containers: [] })
+  await mount(async host => {
+    expect(host.textContent).toContain('L40')
+    expect(host.textContent).toContain('待拆箱')
+    expect(host.textContent).not.toMatch(/扫描库位条码|先扫下方|已全部归还/)
+    mocks.box.mockResolvedValue({ id: 80, containersRemaining: 0, packagesRemaining: 0, finalized: false })
+    await act(async () => { await mocks.onScan!('L40') })
+    expect(mocks.box).toHaveBeenCalledTimes(1)
+  })
+})
+
+test('查验岗可看条码与箱子，不显示作业指令', async () => {
+  useAuthStore.getState().login('fixture', null, { id: 6, roleId: 5, permissions: [PERMISSIONS.PDA_WAREHOUSE_EXECUTE] } as never)
+  mocks.detailGet.mockResolvedValue({ ...detail, packages: [sealedBox] })
+  await mount(async host => {
+    expect(host.textContent).toContain('I30')
+    expect(host.textContent).toContain('L40')
+    expect(host.textContent).toContain('只读')
+    expect(host.textContent).toContain('退回进度')
+    expect(host.textContent).not.toContain('拣货退回确认')
+    expect(host.textContent).not.toMatch(/扫描库存条码|先扫下方|人工拆开|scanner/)
+  })
+})
+
+test('已取消仍能查询上次归还的结果，不能开启新扫码', async () => {
+  restoreOriginal()
+  mocks.detailGet.mockResolvedValue({ ...detail, status: 8, containers: [], cancelRequestedAt: null })
+  mocks.query.mockResolvedValue({ status: 'not_found', data: null })
+  await mount(async host => {
+    await clickText(host, '查询原归还结果')
+    expect(mocks.query).toHaveBeenCalledTimes(1)
+    expect(host.textContent).not.toContain('scanner')
+    expect(mocks.scan).not.toHaveBeenCalled()
+  })
+})
+
+test('已选条码被同仓人员归还后，刷新不再要求为它扫描库位', async () => {
+  await mount(async host => {
+    await act(async () => { await mocks.onScan!('I30') })
+    expect(host.textContent).toContain('取消重扫')
+    mocks.detailGet.mockResolvedValue({ ...detail, containers: [{ ...detail.containers[0], containerId: 31, barcode: 'I31' }] })
+    await clickText(host, '刷新')
+    expect(host.textContent).toContain('I31')
+    expect(host.textContent).not.toContain('取消重扫')
+  })
+})
+
 test('kit cancel-return shows task share1 separately from physical barcode balance10', async () => {
   await mount(async (host) => {
     expect(host.textContent).toContain('本任务应归还 1')

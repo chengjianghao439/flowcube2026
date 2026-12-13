@@ -73,6 +73,15 @@ async function renderList(order: TransferOrder) {
 const outboundButtons = () => Array.from(host.querySelectorAll('button')).filter(b => b.textContent?.includes('去出库'))
 const inboundButtons = () => Array.from(host.querySelectorAll('button')).filter(b => b.textContent?.includes('去入库'))
 
+test('调拨只读账号仍可查看两仓进度，操作不写成去出库或去入库', async () => {
+  useAuthStore.getState().login('synthetic', null, { id: 8, roleId: 9, permissions: ['pda.warehouse.execute', 'transfer.order.view'] } as User)
+  await renderList(listOrder(3, [[10, 5]]))
+  expect(host.textContent).toContain('查看调出进度')
+  expect(host.textContent).toContain('查看调入进度')
+  expect(outboundButtons()).toHaveLength(0)
+  expect(inboundButtons()).toHaveLength(0)
+})
+
 test.each([
   ['普通部分出库', [[10, 5]]],
   ['同款多行有未完成行', [[3, 3], [7, 2]]],

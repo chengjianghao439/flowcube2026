@@ -28,6 +28,7 @@ function lockPaths(source) {
       identity = account?.initializer?.getText() ?? account?.name?.getText()
     }
     if (method === 'applyAllocations') stage = 'applyAllocations'
+    if (method === 'generateDailyCode' && node.arguments[2] && literals(node.arguments[2]) === 'finance_account_transactions') stage = 'daily_sequences'
     if (!stage) return
     let fn = owner(node)
     // 服务的事务回调归入其注册函数。具名函数分别校验。
@@ -69,15 +70,19 @@ function main() {
       applyAllocations: order.slice(1),
       create: ['finance_accounts', 'applyAllocations'],
     }],
-    ['finance/finance-accounts.service.js', { recordTransaction: ['finance_accounts'] }],
+    ['finance/finance-accounts.service.js', {
+      recordTransaction: ['finance_accounts'],
+      createTransfer: ['finance_accounts', 'finance_accounts', 'daily_sequences'],
+      createOtherTransaction: ['finance_accounts', 'daily_sequences'],
+    }],
   ]) {
     const paths = lockPaths(fs.readFileSync(path.join(modules, file), 'utf8'))
     for (const [name, points] of paths) {
       assert.ok(checkPath(points), file + ' ' + name + ' 取锁顺序 ' + JSON.stringify(points))
     }
     for (const [name, required] of Object.entries(expected)) {
-      const stages = [...new Set((paths.get(name) || []).map(point => point.stage))]
-      assert.deepEqual(stages, required, file + ' ' + name)
+      const stages = (paths.get(name) || []).map(point => point.stage)
+      assert.deepEqual(required.includes('daily_sequences') ? stages : [...new Set(stages)], required, file + ' ' + name)
     }
     console.log(file + ' ' + paths.size + ' 条函数路径通过')
   }

@@ -945,8 +945,8 @@ async function scenarioCancelReverseReturnPacking(log, ctx, adminToken) {
   log.assert('任务已真正变为已取消(8)', Number(taskFinal.status) === 8 && taskFinal.cancel_requested_at === null, JSON.stringify(taskFinal))
 
   const [printJobAfter] = await dbQuery(ctx.pool,
-    "SELECT status FROM print_jobs WHERE ref_type='package' AND ref_id=? ORDER BY id DESC LIMIT 1", [sealedPkgId])
-  log.assert('箱子的箱贴打印任务已被取消', Number(printJobAfter.status) === 3, JSON.stringify(printJobAfter))
+    "SELECT status, package_label_invalidated_at FROM print_jobs WHERE ref_type='package' AND job_type='package_label' AND ref_id=? ORDER BY id DESC LIMIT 1", [sealedPkgId])
+  log.assert('未领取箱贴已取消并失效', Number(printJobAfter.status) === 5 && printJobAfter.package_label_invalidated_at != null, JSON.stringify(printJobAfter))
 }
 
 // 取消逆向归还：待出库(SHIPPING)阶段——打包完成后分拣格已释放，取消仍需正确处理已封箱子 + 拦截出库

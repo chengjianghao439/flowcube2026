@@ -3,7 +3,7 @@
 // 只使用 configureTestEnvironment 指向的独立 MySQL 测试库；SQL 钩子仅控制真实查询时序。
 require('./helpers/testEnvironment').configureTestEnvironment()
 const assert = require('node:assert/strict')
-const { prepareSmokeContext } = require('./helpers/smokeTestKit')
+const { prepareSmokeContext, randomRef } = require('./helpers/smokeTestKit')
 const { pool } = require('../backend/src/config/db')
 const accounts = require('../backend/src/modules/finance/finance-accounts.service')
 const receipts = require('../backend/src/modules/payments/payment-receipts.service')
@@ -17,8 +17,8 @@ async function test(name, run) {
   try { await run(); passed++; console.log('[PASS]', name) }
   catch (e) { failures.push(name); console.error('[FAIL]', name, e.message) }
 }
-async function account() {
-  const a = await accounts.create({ name: 'Prelaunch regression', type: 1 }, op)
+async function account(openingBalance = 0) {
+  const a = await accounts.create({ name: 'Prelaunch regression', type: 1, openingBalance }, op)
   createdAccounts.push(a.id)
   return a
 }
@@ -56,6 +56,79 @@ async function main() {
       const tx = await accounts.findTransactions({ accountId: a.id })
       assert.deepEqual(tx.list.map(r => r.balanceAfter).sort((a, b) => a - b), [10, 30])
       assert.equal(tx.list[0].happenedAt, '2026-09-05')
+    })
+    await test('两个独立账户同时写入首笔流水均成功，原键重放各保留一笔', async () => {
+      const entries = [
+        { id: (await account(500)).id, expectedBalance: 500, targetBalance: 505, key: randomRef('first-a') },
+        { id: (await account()).id, expectedBalance: 0, targetBalance: 1, key: randomRef('first-b') },
+      ]
+      const insert = deferred(), waiting = new Set()
+      const get = pool.getConnection
+      pool.getConnection = async () => {
+        const conn = await get.call(pool)
+        const query = conn.query.bind(conn)
+        conn.query = async (...args) => {
+          if (/^INSERT INTO finance_account_transactions/.test(args[0])) {
+            conn.query = query
+            waiting.add(args[1][0])
+            if (waiting.size === 2) insert.resolve()
+            await timeout(insert.promise)
+          }
+          return query(...args)
+        }
+        return conn
+      }
+      const adjust = ({ id, expectedBalance, targetBalance, key }) => accounts.adjust(id, { expectedBalance, targetBalance }, op, key)
+      let results
+      try { results = await Promise.allSettled(entries.map(adjust)) }
+      finally { pool.getConnection = get }
+      assert.equal(waiting.size, 2)
+      for (const [i, result] of results.entries()) {
+        if (result.status === 'rejected') throw result.reason
+        const { id, targetBalance } = entries[i]
+        assert.equal(result.value.balance, targetBalance)
+        assert.deepEqual(await adjust(entries[i]), result.value)
+        assert.equal((await accounts.findById(id)).currentBalance, targetBalance)
+        const tx = await accounts.findTransactions({ accountId: id })
+        assert.deepEqual(tx.list.map(row => row.balanceAfter), [targetBalance])
+      }
+    })
+    await test('并发倒序收支按最新已提交流水重算逐笔余额，原键核对仍返回本笔余额', async () => {
+      const { id } = await account(500)
+      const earlier = { accountId: id, amount: 100, direction: 1, happenedAt: '2026-11-20' }
+      const key = randomRef('retro-fund')
+      const ready = deferred(), resume = deferred()
+      const get = pool.getConnection
+      pool.getConnection = async () => {
+        const conn = await get.call(pool)
+        pool.getConnection = get
+        const query = conn.query.bind(conn)
+        conn.query = async (...args) => {
+          const result = await query(...args)
+          if (/^SELECT[\s\S]*FROM operation_requests/.test(args[0])) {
+            conn.query = query
+            ready.resolve()
+            await resume.promise
+          }
+          return result
+        }
+        return conn
+      }
+      const pending = accounts.createOtherTransaction(earlier, op, key)
+      try {
+        await timeout(ready.promise)
+        await accounts.createOtherTransaction({ ...earlier, amount: 50, happenedAt: '2026-11-25' }, op)
+      } finally {
+        pool.getConnection = get
+        resume.resolve()
+      }
+      const ack = await pending
+      const replay = await accounts.createOtherTransaction(earlier, op, key)
+      const tx = await accounts.findTransactions({ accountId: id })
+      assert.equal((await accounts.findById(id)).currentBalance, 650)
+      assert.deepEqual(tx.list.map(r => [r.happenedAt, r.balanceAfter]), [['2026-11-25', 650], ['2026-11-20', 600]])
+      assert.equal(ack.balanceAfter, 600)
+      assert.deepEqual(replay, ack)
     })
     await test('F02 deletion and receipt serialize: never delete an account with a committed transaction', async () => {
       const a = await account()

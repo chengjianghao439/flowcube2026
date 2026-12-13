@@ -7,6 +7,9 @@ import { RecordIdentity } from '@/components/shared/RecordIdentity'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { useSectionActive } from '@/components/layout/SectionVisibilityContext'
+import { captureKitReadOwner, assertKitReadOwner } from '@/hooks/useKits'
+import { commercialReadConfig } from '@/api/sale-commercial'
 import { QueryChips } from '@/components/shared/QueryChips'
 import PageHeader from '@/components/shared/PageHeader'
 import DataTable from '@/components/shared/DataTable'
@@ -19,7 +22,7 @@ import { usePermission } from '@/hooks/usePermission'
 import { PERMISSIONS } from '@/lib/permission-codes'
 import TableActionsMenu from '@/components/shared/TableActionsMenu'
 import { SoftStatusLabel } from '@/components/shared/StatusBadge'
-import { getPurchaseReturnsApi, confirmPurchaseReturnApi, cancelPurchaseReturnApi, getSaleReturnsApi, confirmSaleReturnApi, cancelSaleReturnApi } from '@/api/returns'
+import { getPurchaseReturnsApi, getPurchaseReturnDetailApi, confirmPurchaseReturnApi, cancelPurchaseReturnApi, getSaleReturnsApi, getSaleReturnDetailApi, confirmSaleReturnApi, cancelSaleReturnApi } from '@/api/returns'
 import { ApiClientError } from '@/api/client'
 import { downloadExport } from '@/lib/exportDownload'
 import { OrderPrintOverlay } from '@/components/print/OrderPrintOverlay'
@@ -36,6 +39,33 @@ import type { TableColumn } from '@/types'
 type RowType = PurchaseReturn | SaleReturn
 type ReturnType = 'purchase' | 'sale'
 
+/** 列表行没有商品明细。预览必须使用本次读取的同一张退货单，不能把摘要当空明细打印。 */
+function ReturnPrintPreview({ target, type, onClose }: { target: RowType; type: ReturnType; onClose: () => void }) {
+  const [owner] = useState(captureKitReadOwner)
+  const { data, isError, isFetching } = useQuery({
+    queryKey: ['return-print', type, target.id, target.returnNo, owner.baseURL, owner.userId, owner.sessionGeneration],
+    queryFn: async ({ signal }) => {
+      assertKitReadOwner(owner)
+      const detail = type === 'purchase'
+        ? await getPurchaseReturnDetailApi(target.id)
+        : await getSaleReturnDetailApi(target.id, { ...commercialReadConfig(owner), signal })
+      assertKitReadOwner(owner)
+      if (detail.id !== target.id || detail.returnNo !== target.returnNo || !detail.items?.length) {
+        throw new Error('退货单明细缺失或与所选退货单不符')
+      }
+      return mapReturnOrderToPrint({ ...detail, type })
+    },
+    retry: false, gcTime: 0, refetchOnMount: 'always', refetchOnWindowFocus: false,
+  })
+  useEffect(() => {
+    if (!isError) return
+    toast.error('未能读取这张退货单的完整明细，请刷新后重试。')
+    onClose()
+  }, [isError, onClose])
+  if (isError) return null
+  if (!data || isFetching) return <span role="status" className="text-sm text-muted-foreground">正在加载退货明细…</span>
+  return <OrderPrintOverlay templateType={3} title={target.returnNo} {...data} onClose={onClose} />
+}
 
 /** 默认筛选的天数窗口（最近一周，含今天），口径与销售/采购/收货/调拨一致 */
 const DEFAULT_RANGE_DAYS = 7
@@ -46,6 +76,7 @@ const QUICK_STATUSES = [
 ]
 
 export default function ReturnsPage() {
+  const active = useSectionActive()
   const { can } = usePermission()
   const canView = can(PERMISSIONS.RETURN_ORDER_VIEW)
   const canPrint = can(PERMISSIONS.PRINT_TEMPLATE_VIEW)
@@ -371,13 +402,8 @@ export default function ReturnsPage() {
         onCancel={() => { if (pendingId === null) closeConfirm() }}
       />
 
-      {canPrint && printTarget && (
-        <OrderPrintOverlay
-          templateType={3}
-          title={printTarget.returnNo}
-          {...mapReturnOrderToPrint({ ...printTarget, type })}
-          onClose={() => setPrintTarget(null)}
-        />
+      {active && canPrint && printTarget && (
+        <ReturnPrintPreview key={printTarget.id} target={printTarget} type={type} onClose={() => setPrintTarget(null)} />
       )}
 
       <ReturnQueryDialog

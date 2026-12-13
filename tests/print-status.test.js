@@ -106,6 +106,21 @@ check('完成 / 打印中 / 排队 各自映射正确', () => {
   assert.strictEqual(deriveGenericBarcodeStatus({ status: STATUS.PRINTING }).statusKey, 'printing')
   assert.strictEqual(deriveGenericBarcodeStatus({ status: STATUS.PENDING }).statusKey, 'queued')
 })
+check('未领取的旧版箱贴单独显示已取消，不计作打印失败或允许核销', () => {
+  assert.strictEqual(STATUS.CANCELLED, 5)
+  assert.strictEqual(parseListStatus('cancelled'), STATUS.CANCELLED)
+  assert.deepStrictEqual(deriveGenericBarcodeStatus({ print_status: 5 }), { statusKey: 'cancelled', printStateLabel: '已取消' })
+  assert.throws(() => assertCanCompleteLocalDesktop({ status: 5 }, false), { code: 'PRINT_JOB_COMPLETE_INVALID' })
+})
+check('箱贴有效性与打印结果无关，未封箱、作废、失效或来源未知均不放行', () => {
+  const { packageLabelBlockReason, printJobType } = require('../backend/src/modules/packages/package-label')
+  for (const status of [undefined, null, 0, 1, 3, 9]) assert.ok(packageLabelBlockReason(status))
+  assert.ok(packageLabelBlockReason(2, new Date()))
+  assert.strictEqual(packageLabelBlockReason(2), null)
+  assert.strictEqual(printJobType({ ref_type: 'package', job_type: null }), 'package_label')
+  assert.strictEqual(printJobType({ ref_type: 'package', job_type: 'waybill' }), 'waybill')
+  assert.strictEqual(printJobType({ ref_type: 'inventory_container', job_type: null }), null)
+})
 check('无打印任务的记录 → no_job（LEFT JOIN 未命中，两种空值形状都不得误判为待派发）', () => {
   // 真实形状：outbound 查询把业务表 status 别名成 package_status，行上只有 print_status=NULL
   assert.strictEqual(deriveGenericBarcodeStatus({ print_status: null }).statusKey, 'no_job')

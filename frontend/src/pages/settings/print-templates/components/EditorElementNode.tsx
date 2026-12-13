@@ -1,10 +1,12 @@
+import { documentTitle } from '@/components/print/printPaper'
 import type React from 'react'
 import { Image as ImageIcon } from 'lucide-react'
 import BarcodePreview from '@/components/print/BarcodePreview'
 import { TABLE_COLUMN_OPTIONS } from '@/constants/printFieldDefs'
+import { StandardField, StandardTable } from '@/components/print/StandardDocument'
 import type { PreviewTableRow } from '@/lib/printTemplatePreview'
 import type { TemplateElement } from '@/types/print-template'
-import { labelFontMm, labelText, type ResizeDir } from './editorUtils'
+import { labelFontMm, labelText, type CanvasBox, type ResizeDir } from './editorUtils'
 
 const RESIZE_HANDLES: { dir: ResizeDir; css: React.CSSProperties }[] = [
   { dir: 'nw', css: { left: -4, top: -4, cursor: 'nwse-resize' } },
@@ -44,6 +46,8 @@ interface ElementNodeProps {
   useRealData: boolean
   /** mm → 画布 px（已含 MM_PX × 缩放） */
   scale: number
+  /** 单据编辑时的屏幕点选框，不参与实际打印或拖动换算。 */
+  hitArea?: CanvasBox
   /** 标签类型（5-9）：字高用 mm 真实比例、去加粗、文本走 showLabel 规则，与真机 ZPL 一致 */
   isLabel: boolean
   onMouseDown: (e: React.MouseEvent) => void
@@ -55,25 +59,26 @@ interface ElementNodeProps {
   onColumnResizeStart: (e: React.MouseEvent, colKey: string) => void
 }
 
-export function ElementNode({ el, selected, preview, previewData, previewItems, useRealData, scale, isLabel, onMouseDown, onClick, onResizeStart, onFocusSelect, onColumnResizeStart }: ElementNodeProps) {
+export function ElementNode({ el, selected, preview, previewData, previewItems, useRealData, scale, hitArea, isLabel, onMouseDown, onClick, onResizeStart, onFocusSelect, onColumnResizeStart }: ElementNodeProps) {
   const px = (mm: number) => mm * scale
   const showData = preview || useRealData
+  const standard = !isLabel && (el.printStyle === 'document' || el.printStyle === 'signature')
 
   const style: React.CSSProperties = {
     position: 'absolute',
-    left:     px(el.x),
-    top:      px(el.y),
+    left:     px(el.x) - (hitArea?.x ?? 0),
+    top:      px(el.y) - (hitArea?.y ?? 0),
     width:    px(el.width),
     height:   px(el.height),
     fontSize: isLabel ? `${labelFontMm(el) * scale}px` : `${el.fontSize * scale * 0.35}px`,
     fontWeight: isLabel ? 'normal' : el.fontWeight,
     textAlign: el.textAlign,
-    border:   (!isLabel && el.border && el.type !== 'table') ? '1px solid #a3a3a3' : undefined,
+    border:   (!standard && !isLabel && el.border && el.type !== 'table') ? '1px solid #a3a3a3' : undefined,
     outline:  (!preview && selected) ? '2px solid hsl(var(--primary))' : undefined,
     cursor:   preview ? 'default' : 'move',
     overflow: (!preview && selected) ? 'visible' : 'hidden',
     boxSizing: 'border-box',
-    padding:  el.type === 'divider' ? '0' : '1px 2px',
+    padding:  standard || el.type === 'divider' ? '0' : '1px 2px',
     userSelect: 'none',
     background: !preview && selected ? 'hsl(var(--primary)/0.05)' : undefined,
   }
@@ -81,6 +86,17 @@ export function ElementNode({ el, selected, preview, previewData, previewItems, 
   let content: React.ReactNode
   if (isLabel) {
     content = <span className="sr-only">{labelText(el, previewData)}</span>
+  } else if (standard && el.type === 'table') {
+    content = (
+      <div style={{ width: '100%', height: '100%', overflow: 'hidden' }}>
+        <StandardTable el={el} rows={preview ? previewItems : previewItems.slice(0, 3)} data={previewData}
+          pxPerMm={scale} onColumnResizeStart={!preview && selected ? onColumnResizeStart : undefined} />
+      </div>
+    )
+  } else if (standard) {
+    content = el.type === 'image' && !previewData[el.fieldKey] && !preview ? (
+      <span className="inline-flex items-center gap-1 text-neutral-500"><ImageIcon className="size-3" />{el.label}（未上传）</span>
+    ) : <StandardField el={el} data={showData || el.type === 'image' ? previewData : {}} pxPerMm={scale} />
   } else if (el.type === 'image') {
     const src = previewData[el.fieldKey] ?? ''
     content = showData && src ? (
@@ -183,7 +199,7 @@ export function ElementNode({ el, selected, preview, previewData, previewItems, 
           className={!isLabel && el.type === 'title' ? 'font-semibold text-neutral-900' : 'text-neutral-900'}
           style={isLabel ? { fontFamily: "'Courier New', monospace" } : undefined}
         >
-          {isLabel ? labelText(el, previewData) : isDocTitle ? (docText || el.label) : (
+          {isLabel ? labelText(el, previewData) : isDocTitle ? documentTitle(el, previewData) : (
             <>
               {el.label && <span className="text-neutral-500" style={{ fontSize: '0.9em' }}>{el.label}：</span>}
               <span className="text-neutral-900">{docText}</span>
@@ -193,10 +209,17 @@ export function ElementNode({ el, selected, preview, previewData, previewItems, 
       : <span className="text-neutral-500">{el.label}</span>
   }
 
+  const body = <>
+    {content}
+    {!preview && selected && <ResizeHandles onStart={onResizeStart} />}
+  </>
   return (
     <div
-      style={style}
-      className="text-neutral-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+      style={hitArea ? {
+        position: 'absolute', left: hitArea.x, top: hitArea.y, width: hitArea.width, height: hitArea.height,
+        cursor: 'move', userSelect: 'none',
+      } : style}
+      className={`text-neutral-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${hitArea && !selected ? 'hover:bg-primary/10' : ''}`}
       tabIndex={preview ? -1 : 0}
       role={preview ? undefined : 'button'}
       aria-label={preview ? undefined : `元素：${el.label || el.fieldKey}（Enter/空格选中，方向键微调，Delete 删除）`}
@@ -214,8 +237,7 @@ export function ElementNode({ el, selected, preview, previewData, previewItems, 
         }
       }}
     >
-      {content}
-      {!preview && selected && <ResizeHandles onStart={onResizeStart} />}
+      {hitArea ? <div style={style}>{body}</div> : body}
     </div>
   )
 }

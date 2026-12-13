@@ -349,7 +349,7 @@ const visibleDirtyMark = () => [...host.querySelectorAll<HTMLElement>('[role="ta
 const confirmButton = (name: string) => [...document.body.querySelectorAll('button')]
   .find(button => button.textContent === name)
 
-async function chooseConfirmation(name: '继续编辑' | '放弃本次修改') {
+async function chooseConfirmation(name: '继续编辑' | '放弃本次修改' | '离开此页') {
   const button = confirmButton(name)
   expect(button).toBeDefined()
   await act(async () => button!.click())
@@ -450,11 +450,13 @@ test('浏览器回到带履约参数的草稿后，再次后退须确认且取�
   expect(original.value).toBe('履约详情未保存')
 
   await act(async () => window.history.back())
-  await vi.waitFor(() => expect(confirmButton('放弃本次修改')).toBeDefined())
-  await chooseConfirmation('放弃本次修改')
+  await vi.waitFor(() => expect(confirmButton('离开此页')).toBeDefined())
+  expect(confirmButton('放弃本次修改')).toBeUndefined()
+  await chooseConfirmation('离开此页')
   await vi.waitFor(() => expect(route()).toBe('/sale?keyword=original'))
   await act(async () => window.history.forward())
   await vi.waitFor(() => expect(route()).toBe(fulfillmentPath))
   expect(window.history.state).toEqual(originalEntry.state)
   expect(input(fulfillmentPath)).toBe(original)
+  expect(original.value).toBe('履约详情未保存')
 })

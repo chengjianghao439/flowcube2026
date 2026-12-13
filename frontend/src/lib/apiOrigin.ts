@@ -6,7 +6,6 @@ import apiClient, { setApiClientBaseURL } from '@/api/client'
 import {
   getEffectiveApiOrigin,
   getApiBase,
-  isHealthyApiPayload,
   normalizeApiBase,
   setApiBase,
 } from '@/config/api'
@@ -58,23 +57,6 @@ export function getRelativeApiHealthUrl(): string {
     return `${window.location.origin}/api/health`
   }
   return '/api/health'
-}
-
-/** 已配置 apiOrigin 时探测 /api/health（桌面端门控，带 5s 超时防弱网长期白屏） */
-export async function checkErpApiHealth(): Promise<boolean> {
-  const url = getApiHealthUrl()
-  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null
-  const timer = controller ? setTimeout(() => controller.abort(), 5000) : null
-  try {
-    const res = await fetch(url, { method: 'GET', cache: 'no-store', ...(controller ? { signal: controller.signal } : {}) })
-    if (!res.ok) return false
-    const j = await res.json()
-    return isHealthyApiPayload(j)
-  } catch {
-    return false
-  } finally {
-    if (timer != null) clearTimeout(timer)
-  }
 }
 
 /**

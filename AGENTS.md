@@ -19,7 +19,7 @@
 > 涉及这些路径时逐条核对。有测试入口的条目标出回归位置，实际 CI 接线以工作流为准。详细背景见对应主题文档（§4）。
 
 - **撤回收货拒绝调拨在途、已离开任务仓或曾参与过调拨的容器**。在途看 `transfer_order_id`，已离开任务仓返回 `409 INBOUND_TASK_CONTAINER_MOVED_AWAY`。曾调拨按同一收货任务下**全部未删除容器**共享读，覆盖异常了结后的 VOID 容器。迁移 285 的 `has_transfer_history` 是永久标记，真实调出、调入及在途异常了结同事务置 1。历史调拨流水仍是兼容证据，标记或流水命中即返回 `409 INBOUND_TASK_CONTAINER_TRANSFERRED`。覆盖往返本仓、流水清理和异常了结，普通无调拨事实的作废仍可撤回。回归见 `docs/inventory-transaction-invariants.md` 的「保留期与曾调拨事实」。
-- **盘点扫码账面查询必须带 `locked_by_task_id IS NULL`**，action 用 `stockcheck.scan.<盘点单ID>` + 幂等回执（`stockcheck.service.js`、PDA `stockcheck.tsx`）
+- **盘点扫码账面查询必须带 `locked_by_task_id IS NULL`**，action 用 `stockcheck.scan.<盘点单ID>` + 幂等回执（`stockcheck.query.js`、`stockcheck.scan.js`、PDA `stockcheck.tsx`）
 - **行已有预占时禁止更换发货仓库**：400 `RESERVE_WAREHOUSE_CHANGE_NOT_ALLOWED`（`sale.service.js`）
 - **采购收货来源必须按 `(order_id, product_id)` 关联并先跑来源断言**，脏单抛 `INBOUND_PURCHASE_SOURCE_INVALID` / `PURCHASE_LEGACY_RECEIPT_UNRECONCILED`（`inbound-purchase-source.js`）
 - **移库/拆分必须 `assertInScope`**（移库还须目标库位同仓），且**幂等回放前必须先复核当前范围**（回执带着新盒条码等真实库存信息，范围被撤销后同键重放也要 403 `WAREHOUSE_SCOPE_DENIED`）；`resync-stock` 是写操作，走 `inventory.adjust`（`inventory.controller.js`、`inventory.service.js`）
@@ -27,6 +27,7 @@
 - **范围校验必须覆盖读写路径**：`scan-logs` 四条写路径、`POST /admin/putaway`、`findMyTasks`/`findMyTaskSkuSummary`/`getTaskStats`（空范围返回空）
 - **范围校验还必须覆盖**：`GET /products/finder`、`GET /containers/overdue`、`GET /returns/{purchase,sale}/source-order`（逐行校验发货仓）、`GET /approvals/biz/:bizType/:bizId`（`BIZ_DOC_META` + `sys_role_permissions`，未知 400）、`print-jobs` 列表 / **统计 `/stats`** / **打印机健康 `/printer-health`** / 条码补打（统计与健康分别按 `print_jobs.warehouse_id` 与打印机 `printers.warehouse_id` 过滤；回归 `tests/print-jobs-warehouse-scope.smoke.test.js`）
 - **`print-jobs` 三张条码子查询分别用 `c.` / `wt.` / `j.warehouse_id`**；SQL 文本替换必须带足上下文并真跑三种范围
+- 打印按仓库、用途、货架区域整批分配，已领取或结果不明的任务不得自动改派 → `npm run smoke:print-queue`（`docs/print-deploy-ops.md`）。
 - **`complete-local` 同 `complete-client`/`fail-client` 做工作站校验**；打印任务写路由由 `print-jobs.routes.js` 注册并校验权限
 - **数量精度是两位小数（0.01）**：所有数量列 `DECIMAL(_,2)`，用户原量及未取整换算结果超过两位先拒绝，合法值再用 `unitConversion.roundQty`；订单总额及实际退货/资金/核销金额按分，单价、成本、授信限额及中间计算保持各自精度。逐项核对 `10000` 的业务含义，不机械替换（`docs/business-semantics.md`、`docs/cash-cents-policy.md`）。
 - **库存唯一事实源是 ACTIVE 容器的 `inventory_containers.remaining_qty`**，`inventory_stock.quantity` 只是缓存；唯一合法缓存写入口是 `syncStockFromContainers()`，禁止业务代码直接 UPDATE quantity（详见 `docs/inventory-transaction-invariants.md`）
@@ -46,7 +47,7 @@
 - **已执行迁移的漂移只能新增条件式迁移订正**（且仅当值仍是已知错误值）（`249_*`）
 - **新增迁移必须幂等、编号最大 + 1，不得改已执行迁移或删字段**；索引/外键用幂等 DDL 单独补（`250_*`、`251_*`）；只按 `print_type` 的全局唯一索引也用幂等 DDL 删除（`246_*`）
 - **schema 对账必须查 `information_schema` 按名字 + 列序比对，并在生产库核对**（`CREATE TABLE IF NOT EXISTS` 后补索引/外键会静默失效）（`schema-reconcile.js`）
-- **PDA 设备改绑仓库/停用必须单事务**：行锁判换仓、`revokeSessions(..., conn)`，非 active 无条件吊销（`middleware/pdaSession.js`）
+- **PDA 设备改绑仓库、停用和删除必须单事务**。行锁判换仓和设备状态，只有已停用设备可软删除。非 active 无条件吊销会话，复用 `revokeSessions(..., conn)`。回归见 `npm run smoke:audit-remediation`。
 - **源码文本契约测试先去注释**：只剔整行注释（按 `//` 全剔会把 `http://127.0.0.1` 这类字面量的后半行一起砍掉，2026-09-18 实测导致守卫自我误报）；锁顺序按「上一个 `FOR UPDATE` 之后」归属；`INSERT` 列数必须与 `?` 一致
 - **`printers.service.update` 的 `status` 只允许 0/1（路由 + service 双重）**，写语句同事务行锁，缺失字段沿用现值
 - **资源级幂等 action 必须绑定单据 ID**（`action.<resourceId>`）；创建类用载荷指纹；回执查询剥尾部 `.<ID>` 取 base；调拨必须是 `transfer.scanOut.<id>` / `transfer.scanIn.<id>`（`utils/operationRequest.js`）
@@ -61,11 +62,14 @@
 - **服务器 SSH 访问必须复用连接**（`-o ControlMaster=auto -o ControlPath=… -o ControlPersist=…`），并把多条只读查询合并进一次会话；反复新建短连接会被 sshd 限流（2026-09-19 实测：本机 IP 被限流数十分钟，同期 HTTPS 仍正常）
 - **改共用函数或路由契约后，发版前统一跑全量套件**（调用点补 `X-Client-Id`）；调试故障所需的最小验证可提前跑
 - **出库岗位互斥**。系统管理员保留全权。其余仅系统岗位 `preset_warehouse_reviewer` 可复核和装箱，该岗禁止拣货及管理拣货波次。同仓进度仍按查看权限开放。回归见 `npm run smoke:role-segregation-pda`。
-- **库存作业边界与库房岗位隔离铁律（1A+2B）**：ERP 禁止直改物理库存、已下架 `/warehouse-shipping`；所有物理容器/库存/在途变动路由必须同时挂 `pdaOnly`、`pdaSessionRequired()`（强制设备绑仓，禁 `warehouse_id=NULL`）与 `requirePdaExecution` / `requireAnyPdaExecution`（**系统管理员 `role_id=1` 拥有 ERP 与 PDA 最大权限**，其他非库房岗位须显式持有 `pda.warehouse.execute` 与对应执行权限）；废止入口（`admin/putaway`、`inventory/outbound`、`stockcheck/:id/items`、`adjustment-requests/:id/{approve,reject}`）返回 410；销售改单由 PDA 仅回报可否截停、ERP 确认生效/终止；盘点与期初核实均须经 `erpOnly` 保护的 ERP 审批（期初独立 `stock.init.approve`，支持 `6→2` 撤回批准恢复，不做双人互斥）后由 PDA 落账；多 PDA 同仓接续直接基于正式表写入与轮询刷新（盘点提交以 `expectedFormalVersion` 并发保护防覆盖，已移除中间换班暂存层与分拣单任务交接锁）；同仓只读查看解耦执行权限且 `/pda/pack/:id` 禁无权自动建箱；收货撤回须全容器逐箱核实，调拨在途容器须经 PDA 差异登记→ERP 审批→PDA 核销 → `npm run test:inventory-pda-boundary`、`npm run smoke:inventory-pda-boundary`、`npm run smoke:role-segregation-pda`
+- **库存作业边界与库房岗位隔离铁律（1A+2B）**：ERP 禁止直改物理库存、已下架 `/warehouse-shipping`；所有物理容器/库存/在途变动路由必须同时挂 `pdaOnly`、`pdaSessionRequired()`（会话必须指定单一作业仓，共用设备按账号范围选仓）与 `requirePdaExecution` / `requireAnyPdaExecution`（**系统管理员 `role_id=1` 拥有 ERP 与 PDA 最大权限**，其他非库房岗位须显式持有 `pda.warehouse.execute` 与对应执行权限）；废止入口（`admin/putaway`、`inventory/outbound`、`stockcheck/:id/items`、`adjustment-requests/:id/{approve,reject}`）返回 410；销售改单由 PDA 仅回报可否截停、ERP 确认生效/终止；盘点在电脑端仅编制、下发任务和只读查看，下发后重盘、提审、审批、取消和落账限本仓 PDA，审批权 `stockcheck.approve` 与实物作业权分开。期初仍须经 `erpOnly` 保护的 ERP 审批（独立 `stock.init.approve`，支持 `6→2` 撤回批准恢复，不做双人互斥）后由 PDA 落账；多 PDA 同仓接续直接基于正式表写入与轮询刷新（盘点提交以 `expectedFormalVersion` 并发保护防覆盖，已移除中间换班暂存层与分拣单任务交接锁）；同仓只读查看解耦执行权限且 `/pda/pack/:id` 禁无权自动建箱；收货撤回须全容器逐箱核实，调拨在途容器须经 PDA 差异登记→ERP 审批→PDA 核销 → `npm run test:inventory-pda-boundary`、`npm run smoke:inventory-pda-boundary`、`npm run smoke:role-segregation-pda`
 - **返货出库全程不动应收账款**：`sale_return_out` 跳过复核/打包、走独立待出库列表、重复取消**幂等不 409**；状态 1/2 的退货应收**从未冲减**，故**既不冲减也不加回**（加回＝多收客户、再冲减＝少收客户）（详见 `docs/business-semantics.md`）
 
 ## 0.2 有守卫的规则
 
+- 旧箱贴失效与打印结果分开，重封只登记当前标签，补打、重试及回执核对原箱和当前仓。见 `npm run test:print`、`npm run smoke:print-queue`。
+- 离线打印按完整批次轮转，领取与改派先锁原电脑再锁任务。回归见 `docs/verification-commands.md` 的「分区打印专项」。
+- 桌面退出与更新、连接恢复、列表列宽和本机打印状态的回归入口见 `docs/verification-commands.md` 的「桌面端专项」。
 - 销售交接动作识别、只读诊断参数、恢复发布附件、后端入口脚本权限与用户原权限范围见 `docs/verification-commands.md` 的仓库守卫索引。
 - 按 `docs/verification-commands.md` 的「仓库守卫索引」选择检查。新增可机械验证的约束接入测试与 CI，并反向验证。
 - 项目规则统一使用 `AGENTS.md`，子目录需要补充时用同名文件。仓库目录禁止 `AGENTS.override.md` 和 `CLAUDE.md`，以保持共享规则入口一致。检查规则链、必读入口及引用 → `npm run test:agents-md-guard`。
@@ -129,6 +133,7 @@
 
 （命令均以 `npm run <名称>` 调用。）
 
+- 日常本机数据库回归优先用 `npm run dev:test-db -- smoke:mainline`（替换为需要的套件）。专属套件沿用原入口。新任务不在共享实例堆积按日期命名的库。回收边界和 7 天失败快照见 [独立测试库](docs/verification-commands.md#独立测试库)。
 - **涉及数据库的测试必须用独立测试库**（`NODE_ENV=test` + 回环显式 `DB_*` + `flowcube_<用途>_test` 库名），**不得连生产库**。本机凭据在 `~/.config/flowcube/operations20260912-test.env`（`set -a; source …; set +a` 注入），且必须给可写的 `APP_UPDATE_DOWNLOADS_DIR`，否则 `app.js` 启动即 EACCES——**该报错与业务代码无关，别当成回归失败**。
 - 核对本地 Node 是否满足根 `package.json` 的 `engines.node`。需要判断既有失败时，在同一受支持版本和环境下复跑基线。
 - **纯文档修改**核对内容、路径与 diff 即可，不必起数据库或跑全量回归。

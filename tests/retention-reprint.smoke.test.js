@@ -127,12 +127,91 @@ try{
    assert.equal(Number((await facts(x)).container.status), CONTAINER_STATUS.VOID)
    return { ids: x, unrequested, unverified, response: r }
  })
+ const print = c.req('backend/src/modules/print-jobs/print-jobs.service')
+ // 只有独占的合成工作站会领取任务。通过真实领取与回执结束上一轮，再测试独立的补打意图。
+ const completeNext = async (containerId, whilePrinting) => {
+   const scopeWarehouseIds = [c.a.id]
+   const identity = c.printClient.identity
+   const claimed = await print.claimClientJobs({ identity, limit: 1, scopeWarehouseIds })
+   assert.equal(claimed.length, 1)
+   const [job] = claimed
+   assert.equal(job.refType, 'inventory_container')
+   assert.equal(job.refId, containerId)
+   assert.equal(job.status, print.STATUS.PRINTING)
+   if (whilePrinting) await whilePrinting(job.id)
+   const done = await print.complete(job.id, { ackToken: job.ackToken }, scopeWarehouseIds, identity)
+   assert.equal(done.status, print.STATUS.DONE)
+   return done.id
+ }
  const x=await c.receive('print'),body={category:'inbound',recordId:x.containerId},key=`reprint-v2-${Date.now()}-${crypto.randomUUID()}`
  await test('D2-center-loss-and-concurrency-replay',async()=>{const a=await c.request('POST','/print-jobs/barcodes/reprint',body,{key});assert.equal(a.status,200);const b=await c.request('POST','/print-jobs/barcodes/reprint',body,{key});assert.equal(b.status,200);assert.deepEqual(b.data.data,a.data.data);const pair=await Promise.all([c.request('POST','/print-jobs/barcodes/reprint',body,{key}),c.request('POST','/print-jobs/barcodes/reprint',body,{key})]);for(const r of pair){assert.equal(r.status,200);assert.deepEqual(r.data.data,a.data.data)}return{a,b,pair}})
+ await test('D2-center-and-detail-share-the-pending-and-claimed-label', async () => {
+   const labels = () => c.rows("SELECT id,status FROM print_jobs WHERE ref_type='inventory_container' AND ref_id=?", [x.containerId])
+   const original = await labels()
+   assert.equal(original.length, 1)
+   assert.equal(original[0].status, print.STATUS.PENDING)
+   const id = original[0].id
+   const pending = await c.ok('POST', `/inbound-tasks/${x.taskId}/reprint`, { mode: 'task' }, { key: reprintKey() })
+   assert.deepEqual(pending.jobIds, [id])
+   await completeNext(x.containerId, async jobId => {
+     assert.equal(jobId, id)
+     const again = await c.ok('POST', '/print-jobs/barcodes/reprint', body, { key: reprintKey() })
+     assert.equal(again.id, id)
+     assert.deepEqual(await labels(), [{ id, status: print.STATUS.PRINTING }])
+   })
+   assert.deepEqual(await labels(), [{ id, status: print.STATUS.DONE }])
+   return { id }
+ })
+ await test('D2-two-accounts-different-keys-share-one-live-label', async () => {
+   const username = c.mark + '-print'
+   const password = crypto.randomUUID()
+   const otherId = await c.insert(
+     'INSERT INTO sys_users(username,password,real_name,role_id,role_name,is_active) VALUES (?,?,?,1,?,1)',
+     [username, await c.req('backend/node_modules/bcryptjs').hash(password, 10), username, '系统管理员'],
+   )
+   const client = { 'X-Client-Id': username }
+   const session = await c.ok('POST', '/auth/login', { username, password }, { headers: client })
+   const headers = { ...client, Authorization: 'Bearer ' + session.token }
+   const labels = () => c.rows("SELECT id,status FROM print_jobs WHERE ref_type='inventory_container' AND ref_id=? ORDER BY id", [x.containerId])
+   const before = await labels()
+   assert.equal(before.at(-1).status, print.STATUS.DONE)
+   const centerKey = reprintKey(), detailKey = reprintKey()
+   const center = () => c.ok('POST', '/print-jobs/barcodes/reprint', body, { key: centerKey })
+   const detail = () => c.ok('POST', `/inbound-tasks/${x.taskId}/reprint`, { mode: 'task' }, { key: detailKey, headers })
+   const [a, b] = await Promise.all([center(), detail()])
+   const id = a.id
+   assert.deepEqual(b.jobIds, [id])
+   assert.deepEqual(await labels(), [...before, { id, status: print.STATUS.PENDING }])
+   const receipts = await c.rows('SELECT user_id FROM operation_requests WHERE request_key IN (?) ORDER BY user_id', [[centerKey, detailKey]])
+   assert.deepEqual(receipts.map(row => row.user_id), [c.userId, otherId])
+   assert.equal(await completeNext(x.containerId), id)
+   assert.deepEqual(await Promise.all([center(), detail()]), [a, b])
+   assert.deepEqual(await labels(), [...before, { id, status: print.STATUS.DONE }])
+   return { id, accounts: receipts.length }
+ })
  const y=await c.receive('detail');await c.pool.query('UPDATE print_jobs SET status=2,updated_at=DATE_SUB(NOW(),INTERVAL 31 DAY) WHERE ref_type=? AND ref_id=?',['inventory_container',y.containerId]);await c.req('backend/src/modules/print-jobs/print-jobs.dispatch').purgeFinishedJobs()
  const item=await c.one('SELECT id FROM inbound_task_items WHERE task_id=?',[y.taskId])
  for(const payload of [{mode:'task'},{mode:'item',itemId:item.id},{mode:'barcode',barcode:y.barcode}])await test('D3-after-history-purge-'+payload.mode,async()=>{const r=await c.request('POST',`/inbound-tasks/${y.taskId}/reprint`,payload);assert.equal(r.status,200,JSON.stringify(r));assert.equal(r.data.data.count,1);return{ids:y,response:r}})
- await test('D2-detail-cross-ten-second-bucket',async()=>{const key=`reprint-v2-${Date.now()}-${crypto.randomUUID()}`,payload={mode:'task'};const a=await c.request('POST',`/inbound-tasks/${y.taskId}/reprint`,payload,{key});assert.equal(a.status,200);await new Promise(r=>setTimeout(r,10100));const b=await c.request('POST',`/inbound-tasks/${y.taskId}/reprint`,payload,{key});assert.equal(b.status,200);assert.deepEqual(b.data.data,a.data.data);const changed=await c.request('POST',`/inbound-tasks/${y.taskId}/reprint`,{mode:'barcode',barcode:y.barcode},{key});assert.equal(changed.status,409);assert.equal(changed.data.code,'PRINT_REPRINT_REQUEST_CONFLICT');const fresh=await c.request('POST',`/inbound-tasks/${y.taskId}/reprint`,payload);assert.equal(fresh.status,200);assert.notDeepEqual(fresh.data.data.jobIds,a.data.data.jobIds);return{a,b,changed,fresh}})
+ await test('D2-detail-cross-ten-second-bucket', async () => {
+   const key = reprintKey()
+   const payload = { mode: 'task' }
+   const route = `/inbound-tasks/${y.taskId}/reprint`
+   const a = await c.request('POST', route, payload, { key })
+   assert.equal(a.status, 200)
+   assert.deepEqual(a.data.data.jobIds, [await completeNext(y.containerId)])
+   await new Promise(r => setTimeout(r, 10100))
+   const b = await c.request('POST', route, payload, { key })
+   assert.equal(b.status, 200)
+   assert.deepEqual(b.data.data, a.data.data)
+   const changed = await c.request('POST', route, { mode: 'barcode', barcode: y.barcode }, { key })
+   assert.equal(changed.status, 409)
+   assert.equal(changed.data.code, 'PRINT_REPRINT_REQUEST_CONFLICT')
+   const fresh = await c.request('POST', route, payload)
+   assert.equal(fresh.status, 200)
+   assert.notDeepEqual(fresh.data.data.jobIds, a.data.data.jobIds)
+   assert.deepEqual(fresh.data.data.jobIds, [await completeNext(y.containerId)])
+   return { a, b, changed, fresh }
+ })
 
  await test('D1-legacy-events-backfill-idempotent', async () => {
    const legacy = await c.receive('legacy')
@@ -153,8 +232,58 @@ try{
    assert.equal(r.data.code, 'INBOUND_TASK_CONTAINER_TRANSFERRED')
    return { legacy, t, response: r }
  })
- await test('D2-center-fresh-concurrent-intent',async()=>{const key=`reprint-v2-${Date.now()}-${crypto.randomUUID()}`,before=Number((await c.one("SELECT COUNT(*) n FROM print_jobs WHERE ref_type='inventory_container' AND ref_id=?",[x.containerId])).n);const pair=await Promise.all([c.request('POST','/print-jobs/barcodes/reprint',body,{key}),c.request('POST','/print-jobs/barcodes/reprint',body,{key})]);for(const r of pair)assert.equal(r.status,200);assert.deepEqual(pair[0].data.data,pair[1].data.data);assert.equal(Number((await c.one("SELECT COUNT(*) n FROM print_jobs WHERE ref_type='inventory_container' AND ref_id=?",[x.containerId])).n),before+1);const conflict=await c.request('POST','/print-jobs/barcodes/reprint',{category:'logistics',recordId:x.containerId},{key});assert.equal(conflict.status,409);assert.equal(conflict.data.code,'PRINT_REPRINT_REQUEST_CONFLICT');return{pair,conflict}})
- await test('D2-detail-fresh-concurrent-and-event-once',async()=>{const key=`reprint-v2-${Date.now()}-${crypto.randomUUID()}`,before=Number((await c.one("SELECT COUNT(*) n FROM inbound_task_events WHERE task_id=? AND event_type='print_requeued'",[y.taskId])).n);const pair=await Promise.all([c.request('POST',`/inbound-tasks/${y.taskId}/reprint`,{mode:'task'},{key}),c.request('POST',`/inbound-tasks/${y.taskId}/reprint`,{mode:'task'},{key})]);for(const r of pair)assert.equal(r.status,200);assert.deepEqual(pair[0].data.data,pair[1].data.data);assert.equal(Number((await c.one("SELECT COUNT(*) n FROM inbound_task_events WHERE task_id=? AND event_type='print_requeued'",[y.taskId])).n),before+1);return{pair}})
+ await test('D2-center-fresh-concurrent-intent', async () => {
+   const key = reprintKey()
+   const route = '/print-jobs/barcodes/reprint'
+   const count = async () => Number((await c.one("SELECT COUNT(*) n FROM print_jobs WHERE ref_type='inventory_container' AND ref_id=?", [x.containerId])).n)
+   const before = await count()
+   const pair = await Promise.all([c.request('POST', route, body, { key }), c.request('POST', route, body, { key })])
+   for (const r of pair) assert.equal(r.status, 200)
+   assert.deepEqual(pair[0].data.data, pair[1].data.data)
+   assert.equal(await count(), before + 1)
+   const conflict = await c.request('POST', route, { category: 'logistics', recordId: x.containerId }, { key })
+   assert.equal(conflict.status, 409)
+   assert.equal(conflict.data.code, 'PRINT_REPRINT_REQUEST_CONFLICT')
+   assert.equal(await completeNext(x.containerId), pair[0].data.data.id)
+   return { pair, conflict }
+ })
+ await test('D2-detail-fresh-concurrent-and-event-once', async () => {
+   const key = reprintKey()
+   const count = async () => Number((await c.one("SELECT COUNT(*) n FROM inbound_task_events WHERE task_id=? AND event_type='print_requeued'", [y.taskId])).n)
+   const before = await count()
+   const request = () => c.request('POST', `/inbound-tasks/${y.taskId}/reprint`, { mode: 'task' }, { key })
+   const pair = await Promise.all([request(), request()])
+   for (const r of pair) assert.equal(r.status, 200)
+   assert.deepEqual(pair[0].data.data, pair[1].data.data)
+   assert.equal(await count(), before + 1)
+   assert.deepEqual(pair[0].data.data.jobIds, [await completeNext(y.containerId)])
+   return { pair }
+ })
+ await test('D2-real-seven-day-cleanup-then-same-key-refuses', async () => {
+   const z = await c.receive('ttl-proof')
+   const p = { category: 'inbound', recordId: z.containerId }
+   const route = '/print-jobs/barcodes/reprint'
+   const initial = await c.ok('POST', route, p, { key: reprintKey() })
+   assert.equal(await completeNext(z.containerId), initial.id)
+   const firstKey = reprintKey()
+   const oldKey = reprintKey(Date.now() - 7 * 86400000 - 10000)
+   const first = await c.ok('POST', route, p, { key: firstKey })
+   assert.notEqual(first.id, initial.id)
+   await c.apiPool.query('UPDATE operation_requests SET request_key=?,created_at=DATE_ADD(DATE_SUB(NOW(),INTERVAL 7 DAY),INTERVAL 10 SECOND) WHERE request_key=?', [oldKey, firstKey])
+   const op = c.req('backend/src/utils/operationRequest')
+   await op.cleanupExpiredRequests()
+   const within = await c.ok('POST', route, p, { key: oldKey })
+   assert.deepEqual(within, first)
+   await c.apiPool.query('UPDATE operation_requests SET created_at=DATE_SUB(DATE_SUB(NOW(),INTERVAL 7 DAY),INTERVAL 10 SECOND) WHERE request_key=?', [oldKey])
+   await op.cleanupExpiredRequests()
+   assert.equal(Number((await c.apiPool.query('SELECT COUNT(*) n FROM operation_requests WHERE request_key=?', [oldKey]))[0][0].n), 0)
+   const after = await c.request('POST', route, p, { key: oldKey })
+   assert.equal(after.status, 409)
+   assert.equal(after.data.code, 'PRINT_REPRINT_INTENT_EXPIRED')
+   const ids = await c.rows('SELECT id FROM print_jobs WHERE ref_type=? AND ref_id=? ORDER BY id', ['inventory_container', z.containerId])
+   assert.deepEqual(ids.map(row => row.id), [initial.id, first.id])
+   return { z, threshold: '实际东八区会话，七天前后各 10 秒，键时间对应过期意图', within, after, ids }
+ })
  await test('D3-center-history-gate-detail-restoration',async()=>{const z=await c.receive('cleared');await c.pool.query('UPDATE print_jobs SET status=3,updated_at=DATE_SUB(NOW(),INTERVAL 31 DAY) WHERE ref_id=? AND ref_type=?',[z.containerId,'inventory_container']);await c.req('backend/src/modules/print-jobs/print-jobs.dispatch').purgeFinishedJobs();const before=await c.request('POST','/print-jobs/barcodes/reprint',{category:'inbound',recordId:z.containerId});assert.equal(before.status,400);assert.equal(before.data.code,'PRINT_BARCODE_NO_PRINT_RECORD');const detail=await c.request('POST',`/inbound-tasks/${z.taskId}/reprint`,{mode:'barcode',barcode:z.barcode});assert.equal(detail.status,200);const after=await c.request('POST','/print-jobs/barcodes/reprint',{category:'inbound',recordId:z.containerId});assert.equal(after.status,200);return{z,before,detail,after}})
  await test('D2-render-failure-replays-failed-job',async()=>{const key=`reprint-v2-${Date.now()}-${crypto.randomUUID()}`;c.renderFail=true;try{const a=await c.request('POST','/print-jobs/barcodes/reprint',body,{key}),b=await c.request('POST','/print-jobs/barcodes/reprint',body,{key});assert.equal(a.status,200);assert.equal(a.data.data.queued,false);assert.deepEqual(a.data.data,b.data.data);const row=await c.one('SELECT status,error_message FROM print_jobs WHERE id=?',[a.data.data.jobId]);assert.equal(Number(row.status),3);assert.match(row.error_message,/LABEL_RENDER_FAILED/);return{a,b,row}}finally{c.renderFail=false}})
  await test('D2-detail-transaction-rolls-back-event-failure',async()=>{const key=`reprint-v2-${Date.now()}-${crypto.randomUUID()}`,sql="SELECT COUNT(*) n FROM print_jobs WHERE ref_type='inventory_container' AND ref_id=?",before=Number((await c.one(sql,[y.containerId])).n),get=c.apiPool.getConnection;let response;c.apiPool.getConnection=async function(){const conn=await get.call(this),query=conn.query;conn.query=function(statement,args){if(String(statement).includes('INSERT INTO inbound_task_events')&&args?.[1]==='print_requeued')throw new Error('synthetic event failure');return query.call(this,statement,args)};const release=conn.release;conn.release=function(){conn.query=query;conn.release=release;return release.call(this)};return conn};try{response=await c.request('POST',`/inbound-tasks/${y.taskId}/reprint`,{mode:'task'},{key});assert.equal(response.status,500)}finally{c.apiPool.getConnection=get}assert.equal(Number((await c.one(sql,[y.containerId])).n),before);assert.equal(Number((await c.one('SELECT COUNT(*) n FROM operation_requests WHERE request_key=?',[key])).n),0);const retry=await c.request('POST',`/inbound-tasks/${y.taskId}/reprint`,{mode:'task'},{key});assert.equal(retry.status,200);assert.equal(Number((await c.one(sql,[y.containerId])).n),before+1);return{response,retry}})
@@ -202,7 +331,6 @@ try{
  })
  await test('D3-non-inbound-normal-label-still-allowed',async()=>{const z=await c.receive('non-inbound');await c.pool.query("UPDATE inventory_containers SET inbound_task_id=NULL,inbound_task_item_id=NULL,source_ref_type='manual',source_type='manual',source_ref_id=NULL WHERE id=?",[z.containerId]);const ack=await c.request('POST','/print-jobs/barcodes/reprint',{category:'inbound',recordId:z.containerId},{key:reprintKey()});assert.equal(ack.status,200);const recovery=await c.request('POST','/print-jobs/barcodes/reprint',{category:'inbound',recordId:z.containerId,recovery:true},{key:reprintKey()});assert.equal(recovery.status,409);return{z,ack,recovery,fixture:'合成非收货来源行，有历史；不代表覆盖全部其它来源生命周期'}})
  await test('D3-recovery-still-bounded-by-source-and-scope',async()=>{const z=await c.receive('bounded-recovery');await c.pool.query('UPDATE print_jobs SET status=2,updated_at=DATE_SUB(NOW(),INTERVAL 31 DAY) WHERE ref_type=? AND ref_id=?',['inventory_container',z.containerId]);await c.req('backend/src/modules/print-jobs/print-jobs.dispatch').purgeFinishedJobs();const p={category:'inbound',recordId:z.containerId},normal=await c.request('POST','/print-jobs/barcodes/reprint',p,{key:reprintKey()});assert.equal(normal.status,400);assert.equal(normal.data.code,'PRINT_BARCODE_NO_PRINT_RECORD');const svc=c.req('backend/src/modules/print-jobs/print-jobs.service'),scoped=await svc.findBarcodeRecords({category:'inbound',keyword:z.barcode,recovery:true,scopeWarehouseIds:[c.b.id]});assert.equal(scoped.list.length,0);await assert.rejects(svc.reprintBarcodeRecord({...p,recovery:true,createdBy:c.userId,requestKey:reprintKey(),scopeWarehouseIds:[c.b.id]}),{code:'WAREHOUSE_SCOPE_DENIED'});const empty=await c.request('GET','/print-jobs/barcodes?category=inbound&recovery=1');assert.equal(empty.status,400);const fake=await c.request('POST','/print-jobs/barcodes/reprint',{category:'inbound',recordId:999999,recovery:true},{key:reprintKey()});assert.equal(fake.status,404);await c.pool.query('UPDATE inbound_tasks SET deleted_at=NOW() WHERE id=?',[z.taskId]);const hidden=await c.ok('GET',`/print-jobs/barcodes?category=inbound&recovery=1&keyword=${z.barcode}`);assert.equal(hidden.list.length,0);return{z,normal,scoped,empty,fake,hidden}})
- await test('D2-real-seven-day-cleanup-then-same-key-refuses',async()=>{const z=await c.receive('ttl-proof'),p={category:'inbound',recordId:z.containerId},firstKey=reprintKey(),oldKey=reprintKey(Date.now()-7*86400000-10000);const first=await c.ok('POST','/print-jobs/barcodes/reprint',p,{key:firstKey});await c.apiPool.query('UPDATE operation_requests SET request_key=?,created_at=DATE_ADD(DATE_SUB(NOW(),INTERVAL 7 DAY),INTERVAL 10 SECOND) WHERE request_key=?',[oldKey,firstKey]);const op=c.req('backend/src/utils/operationRequest');await op.cleanupExpiredRequests();const within=await c.ok('POST','/print-jobs/barcodes/reprint',p,{key:oldKey});assert.deepEqual(within,first);await c.apiPool.query('UPDATE operation_requests SET created_at=DATE_SUB(DATE_SUB(NOW(),INTERVAL 7 DAY),INTERVAL 10 SECOND) WHERE request_key=?',[oldKey]);await op.cleanupExpiredRequests();assert.equal(Number((await c.apiPool.query('SELECT COUNT(*) n FROM operation_requests WHERE request_key=?',[oldKey]))[0][0].n),0);const after=await c.request('POST','/print-jobs/barcodes/reprint',p,{key:oldKey});assert.equal(after.status,409);assert.equal(after.data.code,'PRINT_REPRINT_INTENT_EXPIRED');const ids=await c.rows('SELECT id FROM print_jobs WHERE ref_type=? AND ref_id=? ORDER BY id',['inventory_container',z.containerId]);assert.equal(ids.length,2);assert.equal(ids.at(-1).id,first.id);return{z,threshold:'实际同+08:00会话，七天前后各10秒；键时间对应过期意图',within,after,ids}})
  await test('D2-cleaned-legacy-key-cannot-recreate',async()=>{const z=await c.receive('legacy-key'),p={category:'inbound',recordId:z.containerId},fresh=reprintKey(),legacy=crypto.randomUUID(),first=await c.ok('POST','/print-jobs/barcodes/reprint',p,{key:fresh});await c.apiPool.query('UPDATE operation_requests SET request_key=? WHERE request_key=?',[legacy,fresh]);assert.deepEqual(await c.ok('POST','/print-jobs/barcodes/reprint',p,{key:legacy}),first);await c.apiPool.query('UPDATE operation_requests SET created_at=DATE_SUB(NOW(),INTERVAL 8 DAY) WHERE request_key=?',[legacy]);await c.req('backend/src/utils/operationRequest').cleanupExpiredRequests();const after=await c.request('POST','/print-jobs/barcodes/reprint',p,{key:legacy});assert.equal(after.status,409);assert.equal(after.data.code,'PRINT_REPRINT_INTENT_UNKNOWN');return{first,after}})
  await test('D3-center-detail-and-void-concurrency-lock-order', async () => {
    const rounds = []

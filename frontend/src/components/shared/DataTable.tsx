@@ -1,11 +1,12 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useId, useMemo, type ReactNode } from 'react'
 import { useTableColumns, isAction } from './useTableColumns'
-import { VirtualTableBody, VIRTUAL_TABLE_THRESHOLD } from './VirtualTableBody'
+import { VirtualTableBody, VIRTUAL_LIST_THRESHOLD } from './VirtualTableBody'
 import { Inbox } from 'lucide-react'
 import { TableTextPreview } from './TableTextPreview'
 import { TableColumnHeader } from './TableColumnHeader'
 import { useSectionActive } from '@/components/layout/SectionVisibilityContext'
 import type { TableColumn } from '@/types'
+import { useTableScroll } from './useTableScroll'
 
 interface DataTableProps<T extends object> {
   columns: TableColumn<T>[]
@@ -13,7 +14,7 @@ interface DataTableProps<T extends object> {
   loading?: boolean
   /** 后台静默刷新中（已有数据时顶部显示细进度条，不替换行内容） */
   isFetching?: boolean
-  /** 达到 200 行时仅渲染可见行，选择和导出仍使用完整数据。 */
+  /** 达到列表阈值时仅渲染可见行，选择和导出仍使用完整数据。 */
   virtualized?: boolean
   /** 虚拟行内有键盘操作时保留聚焦行，失焦后恢复普通可视范围。 */
   preserveFocus?: boolean
@@ -46,9 +47,23 @@ interface DataTableProps<T extends object> {
   fluid?: boolean
   /** 可聚焦的横向滚动区名称。 */
   scrollLabel?: string
+  /** 仅在首列为单号、末列为操作且中间仍有空间时固定两端。 */
+  pinOrderEdges?: boolean
 }
 
 const scrollCellClass = 'overflow-x-auto focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring'
+
+function updateScrollableCell(cell: HTMLElement, overflow: boolean) {
+  if (overflow) {
+    cell.tabIndex = 0
+    cell.setAttribute('role', 'group')
+    cell.setAttribute('aria-label', `${cell.dataset.scrollTitle || '单元格'}，可横向滚动`)
+  } else if (cell.hasAttribute('tabindex')) {
+    cell.removeAttribute('tabindex')
+    cell.removeAttribute('role')
+    cell.removeAttribute('aria-label')
+  }
+}
 
 export default function DataTable<T extends object>({
   columns, data, loading = false, isFetching = false, virtualized = false, preserveFocus = false, retainFocusedRow = false,
@@ -57,27 +72,21 @@ export default function DataTable<T extends object>({
   onRowDoubleClick,
   columnStorageKey,
   sortKey, sortDirection, onSortChange,
-  fluid = false, scrollLabel,
+  fluid = false, scrollLabel, pinOrderEdges = false,
 }: DataTableProps<T>) {
   const isSelectEnabled = !!(selectable || selectionMode)
   const { orderedColumns, usesPercent, getColumnWidth, getPercentColumnWidth, percentMinWidth, colgroupRef, tableRef, tableWidth, hasCustomWidths, setDraggingKey, draggingKey, moveColumn, startResize, fitColumn, resizeCleanupRef, measureWidths, savePixelWidths } = useTableColumns({ columns, fluid, columnStorageKey, isSelectEnabled, fitData: virtualized ? data : undefined })
-  const scrollRef = useRef<HTMLDivElement>(null)
-  const scrollHintId = useId()
-  const [hasHorizontalOverflow, setHasHorizontalOverflow] = useState(false)
-  useEffect(() => {
-    const scroll = scrollRef.current
-    const table = tableRef.current
-    if (!scrollLabel || !scroll || !table) return
-    const measure = () => setHasHorizontalOverflow(scroll.scrollWidth > scroll.clientWidth + 1)
-    measure()
-    if (typeof ResizeObserver === 'undefined') return
-    const observer = new ResizeObserver(measure)
-    observer.observe(scroll)
-    observer.observe(table)
-    return () => observer.disconnect()
-  }, [scrollLabel, tableRef, percentMinWidth, tableWidth])
-
   const sectionActive = useSectionActive()
+  const scrollHintId = useId()
+  const last = orderedColumns.at(-1)
+  const pinEdges = pinOrderEdges && !isSelectEnabled && orderedColumns[0]?.key === 'orderNo'
+    && !!last && isAction(String(last.key), last.title)
+  const { scrollRef, scrollable } = useTableScroll(pinEdges)
+  const titles = !scrollLabel && scrollable
+    ? orderedColumns.map(column => column.title.trim()).filter(Boolean).slice(0, 2).join('、')
+    : ''
+  const scrollName = scrollLabel || (scrollable ? `${titles || '表格'}，可横向滚动` : undefined)
+
   const hasScrollableCells = orderedColumns.some(col => col.noWrap || isAction(String(col.key), col.title))
   useEffect(() => {
     const table = tableRef.current
@@ -88,10 +97,7 @@ export default function DataTable<T extends object>({
         const width = el.clientWidth
         return [el, width > 0 && el.scrollWidth > width]
       })
-      for (const [el, overflow] of updates) {
-        if (overflow && el.tabIndex !== 0) el.tabIndex = 0
-        else if (!overflow && el.hasAttribute('tabindex')) el.removeAttribute('tabindex')
-      }
+      for (const [el, overflow] of updates) updateScrollableCell(el, overflow)
     })
     let measured = new Set<HTMLElement>()
     const measureCells = () => {
@@ -99,7 +105,7 @@ export default function DataTable<T extends object>({
       for (const cell of measured) {
         if (cells.has(cell)) continue
         resize?.unobserve(cell)
-        cell.removeAttribute('tabindex')
+        updateScrollableCell(cell, false)
       }
       // 读写分离：先批量读取 scrollWidth/clientWidth，再统一写 tabindex，避免每格强制回流
       const nextStates: [HTMLElement, boolean][] = []
@@ -108,27 +114,24 @@ export default function DataTable<T extends object>({
         const width = cell.clientWidth
         nextStates.push([cell, width > 0 && cell.scrollWidth > width])
       }
-      for (const [cell, overflow] of nextStates) {
-        if (overflow && cell.tabIndex !== 0) cell.tabIndex = 0
-        else if (!overflow && cell.hasAttribute('tabindex')) cell.removeAttribute('tabindex')
-      }
+      for (const [cell, overflow] of nextStates) updateScrollableCell(cell, overflow)
       measured = cells
     }
     measureCells()
     // MutationObserver 自身已将同微任务内的 DOM 变更合批为一次回调，配合读写分离避免重排风暴。
     const content = new MutationObserver(measureCells)
     content.observe(table, {
-      subtree: true, childList: true, characterData: true, attributeFilter: ['data-table-cell-scroll'],
+      subtree: true, childList: true, characterData: true, attributeFilter: ['data-table-cell-scroll', 'data-scroll-title'],
     })
     return () => {
       content.disconnect()
       resize?.disconnect()
-      for (const cell of measured) cell.removeAttribute('tabindex')
+      for (const cell of measured) updateScrollableCell(cell, false)
     }
   }, [hasScrollableCells, sectionActive, tableRef])
 
-  const enabledIds = useMemo(() => data.filter(row => !selectableCheck || selectableCheck(row))
-    .map(row => Number((row as Record<string, unknown>)[String(rowKey)])), [data, rowKey, selectableCheck])
+  const enabledIds = useMemo(() => !isSelectEnabled ? [] : data.filter(row => !selectableCheck || selectableCheck(row))
+    .map(row => Number((row as Record<string, unknown>)[String(rowKey)])), [data, isSelectEnabled, rowKey, selectableCheck])
   const allSelected = enabledIds.length > 0 && enabledIds.every(id => selectedIds?.has(id))
   const someSelected = !allSelected && enabledIds.some(id => selectedIds?.has(id))
 
@@ -201,9 +204,9 @@ export default function DataTable<T extends object>({
           >
             {actionColumn
               // 极窄操作列在格内滚动，保留所有按钮的可达性，避免越界覆盖相邻列。
-              ? <div data-table-cell-scroll className={`min-w-0 ${scrollCellClass} ${alignClass}`}>{col.render ? (col.render(rawValue, row) as ReactNode) : textValue}</div>
+              ? <div data-table-cell-scroll data-scroll-title={col.title} className={`min-w-0 ${scrollCellClass} ${alignClass}`}>{col.render ? (col.render(rawValue, row) as ReactNode) : textValue}</div>
               : (
-                <div data-table-cell-scroll={col.noWrap || undefined} className={`min-w-0 ${col.noWrap ? `${scrollCellClass} whitespace-nowrap tabular-nums` : 'whitespace-normal [overflow-wrap:anywhere]'} ${alignClass}`} title={titleValue}>
+                <div data-table-cell-scroll={col.noWrap || undefined} data-scroll-title={col.noWrap ? col.title : undefined} className={`min-w-0 ${col.noWrap ? `${scrollCellClass} whitespace-nowrap tabular-nums` : 'whitespace-normal [overflow-wrap:anywhere]'} ${alignClass}`} title={titleValue}>
                   {col.expandableText && typeof rawValue === 'string' && rawValue.trim().length > 0 ? (
                     <TableTextPreview title={col.title} value={textValue}>{col.render ? (col.render(rawValue, row) as ReactNode) : textValue}</TableTextPreview>
                   ) : col.render ? (col.render(rawValue, row) as ReactNode) : textValue}
@@ -216,23 +219,23 @@ export default function DataTable<T extends object>({
     )
   }
 
-  const renderVirtual = virtualized && !loading && data.length >= VIRTUAL_TABLE_THRESHOLD
+  const renderVirtual = virtualized && !loading && data.length >= VIRTUAL_LIST_THRESHOLD
   const getRowKey = useCallback((row: T) => String(row[rowKey]), [rowKey])
   return (
     <div className="desktop-table relative min-w-0 max-w-full rounded-lg border border-border bg-card overflow-hidden">
       {isFetching && !loading && (
         <div className="pointer-events-none absolute inset-x-0 top-0 z-20 h-0.5 bg-primary/80 motion-safe:animate-pulse" aria-hidden="true" />
       )}
-      {scrollLabel && hasHorizontalOverflow && (
+      {scrollable && (
         <p id={scrollHintId} className="sr-only">
           可横向滚动查看其余列。聚焦表格后也可按左右方向键。
         </p>
       )}
       <div ref={scrollRef} className="overflow-x-auto focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring" data-table-scroll
         style={{ containerType: 'inline-size' }}
-        role={scrollLabel ? 'region' : undefined} aria-label={scrollLabel}
-        tabIndex={scrollLabel && hasHorizontalOverflow ? 0 : undefined}
-        aria-describedby={scrollLabel && hasHorizontalOverflow ? scrollHintId : undefined}>
+        role={scrollName ? 'region' : undefined} aria-label={scrollName}
+        tabIndex={scrollable ? 0 : undefined}
+        aria-describedby={scrollable ? scrollHintId : undefined}>
         <table aria-rowcount={renderVirtual ? data.length + 1 : undefined} ref={tableRef} aria-busy={loading} className="table-fixed text-sm" style={usesPercent ? { width: '100%', minWidth: percentMinWidth } : { width: tableWidth, minWidth: hasCustomWidths ? 0 : '100%' }}>
           <colgroup ref={colgroupRef}>
             {isSelectEnabled && <col style={{ width: 56 }} />}
@@ -277,7 +280,7 @@ export default function DataTable<T extends object>({
                         type="button"
                         aria-label={`按${col.title}排序`}
                         onClick={() => onSortChange(String(col.key))}
-                        className={`min-w-0 flex-1 rounded whitespace-normal [overflow-wrap:anywhere] transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+                        className={`mr-2 min-h-6 min-w-0 flex-1 rounded whitespace-normal [overflow-wrap:anywhere] transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
                           col.align === 'right' ? 'text-right' : col.align === 'center' ? 'text-center' : 'text-left'
                         } ${sortKey === String(col.key) ? 'text-primary' : ''}`}
                         title={col.title}

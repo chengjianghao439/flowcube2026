@@ -16,12 +16,14 @@ import {
   createPdaDeviceApi,
   updatePdaDeviceApi,
   setPdaDeviceStatusApi,
+  deletePdaDeviceApi,
   resetPdaDeviceSecretApi,
   buildBindingPayload,
   type PdaDevice,
   type PdaDeviceWithSecret,
   type PdaDeviceStatus,
 } from '@/api/pda-devices'
+import { useClientCapabilities } from '@/api/client-capabilities'
 import { getWarehousesActiveApi } from '@/api/warehouses'
 import { Button } from '@/components/ui/button'
 import { Label } from '@/components/ui/label'
@@ -40,10 +42,14 @@ import PageHeader from '@/components/shared/PageHeader'
 import { KeywordQueryChips, KeywordQueryDialog } from '@/components/shared/KeywordQueryDialog'
 import { EditModeBadge } from '@/components/shared/EditModeBadge'
 import { toast } from '@/lib/toast'
+import { createRequestKey } from '@/lib/requestKey'
 import { usePermission } from '@/hooks/usePermission'
+import { useGlobalPolicyWriteCapability } from '@/hooks/useGlobalPolicyWriteCapability'
 import { PERMISSIONS } from '@/lib/permission-codes'
 import { formatDisplayDateTime } from '@/lib/dateTime'
 import type { TableColumn } from '@/types'
+
+type DeviceEdit = PdaDevice & { original: PdaDevice }
 
 const STATUS_LABEL: Record<PdaDeviceStatus, string> = {
   active: '启用中',
@@ -52,13 +58,23 @@ const STATUS_LABEL: Record<PdaDeviceStatus, string> = {
 }
 
 const EMPTY_FORM = { deviceName: '', warehouseId: '' }
-const UNBOUND_DEVICE_LABEL = '未绑定仓库（需先绑定仓库后方可作业）'
-const DEVICE_SCOPE_HELP = '每台 PDA 设备必须绑定唯一所属仓库，绑定后仅限该仓扫码作业；改绑仓库会让该设备立即退出登录。'
+const SHARED = 'shared'
+const SHARED_LABEL = '不限仓作业'
+const DEVICE_SCOPE_HELP = '固定仓设备只能在所属仓库作业。不限仓设备由登录人员在 PDA 上选仓，只有一个可用仓时自动进入。每次只能在一个仓库作业。'
 
 export default function PdaDevicesPage() {
+  const capabilities = useClientCapabilities()
+  return <DeviceList key={capabilities.ownerKey} capabilities={capabilities} />
+}
+
+function DeviceList({ capabilities }: { capabilities: ReturnType<typeof useClientCapabilities> }) {
   const qc = useQueryClient(), inputId = useId()
   const { can } = usePermission()
   const canManage = can(PERMISSIONS.PDA_DEVICE_MANAGE)
+  const supportsShared = capabilities.supports('sharedPdaWarehouse')
+  const shared = useGlobalPolicyWriteCapability(canManage && supportsShared)
+  const allowShared = () => capabilities.supports('sharedPdaWarehouse') && shared.isAllowed()
+  const allowDelete = () => capabilities.supports('disabledPdaDelete')
   const managePermission = useRef(canManage)
   managePermission.current = canManage
   const [keyword, setKeyword] = useState('')
@@ -66,8 +82,9 @@ export default function PdaDevicesPage() {
   const [createOpen, setCreateOpen] = useState(false)
   const [form, setForm] = useState(EMPTY_FORM)
   const [secretView, setSecretView] = useState<PdaDeviceWithSecret | null>(null)
-  const [editing, setEditing] = useState<PdaDevice | null>(null)
+  const [editing, setEditing] = useState<DeviceEdit | null>(null)
   const [resetTarget, setResetTarget] = useState<PdaDevice | null>(null)
+  const [deleteTarget, setDeleteTarget] = useState<{ device: PdaDevice; requestKey: string } | null>(null)
 
   useEffect(() => {
     if (canManage) return
@@ -76,14 +93,15 @@ export default function PdaDevicesPage() {
     setSecretView(null)
     setEditing(null)
     setResetTarget(null)
+    setDeleteTarget(null)
   }, [canManage])
 
   const { data, isLoading, isFetching, isError, error, refetch } = useQuery({
-    queryKey: ['pda-devices', keyword],
+    queryKey: ['pda-devices', keyword, capabilities.ownerKey],
     queryFn: () => listPdaDevicesApi({ page: 1, pageSize: 20, keyword }),
   })
   const warehouses = useQuery({
-    queryKey: ['warehouse-options'],
+    queryKey: ['warehouse-options', capabilities.ownerKey],
     queryFn: () => getWarehousesActiveApi(),
     enabled: canManage,
   })
@@ -93,12 +111,34 @@ export default function PdaDevicesPage() {
     error={warehouses.error} onRetry={() => void warehouses.refetch()} compact
   /></div>
   const refresh = () => qc.invalidateQueries({ queryKey: ['pda-devices'] })
+  const sharedEnabled = supportsShared && shared.allowed
+  const canCreate = form.warehouseId === SHARED ? sharedEnabled : Number(form.warehouseId) > 0
+  const canSave = editing?.warehouseId === null ? sharedEnabled : Number(editing?.warehouseId) > 0
+  const sharedValue = sharedEnabled ? SHARED : ''
+  const hasChanges = editing && (editing.deviceName?.trim() !== editing.original.deviceName || editing.warehouseId !== editing.original.warehouseId)
+  const warehouseChoices = <>
+    {sharedEnabled && <SelectItem value={SHARED}>{SHARED_LABEL}</SelectItem>}
+    {warehouses.data?.map(w => (
+      <SelectItem key={w.id} value={String(w.id)}>{w.name}</SelectItem>
+    ))}
+  </>
+  const scopeHelp = !supportsShared ? '固定仓设备只能在所属仓库作业。' : shared.isLoading ? '正在确认仓库权限…'
+    : shared.isError ? <span role="alert">
+        暂时无法确认不限仓作业权限。
+        <button type="button" className="text-primary underline" onClick={() => void shared.refetch()}>重新读取权限</button>
+      </span>
+    : shared.allowed ? DEVICE_SCOPE_HELP : '固定仓设备只能在所属仓库作业。设置不限仓作业需要账号具备全部仓库的数据权限。'
 
   const createMut = useMutation({
-    mutationFn: () => createPdaDeviceApi({
-      deviceName: form.deviceName.trim(),
-      warehouseId: Number(form.warehouseId),
-    }),
+    mutationFn: async () => {
+      if (form.warehouseId === SHARED && !await capabilities.confirm('sharedPdaWarehouse')) throw Error('设备登记条件已变化')
+      if (!managePermission.current || !capabilities.isCurrent() || !canCreate
+        || (form.warehouseId === SHARED && !allowShared())) throw Error('设备登记条件已变化')
+      return createPdaDeviceApi({
+        deviceName: form.deviceName.trim(),
+        warehouseId: form.warehouseId === SHARED ? null : Number(form.warehouseId),
+      })
+    },
     onSuccess: (device) => {
       setCreateOpen(false)
       setForm(EMPTY_FORM)
@@ -108,8 +148,17 @@ export default function PdaDevicesPage() {
   })
 
   const updateMut = useMutation({
-    mutationFn: (payload: { id: number; deviceName: string; warehouseId: number | null }) =>
-      updatePdaDeviceApi(payload.id, { deviceName: payload.deviceName, warehouseId: payload.warehouseId }),
+    mutationFn: async (payload: DeviceEdit) => {
+      if (payload.warehouseId === null && !await capabilities.confirm('sharedPdaWarehouse')) throw Error('设备编辑条件已变化')
+      if (!managePermission.current || !capabilities.isCurrent() || !canSave
+        || (payload.warehouseId === null && !allowShared())) throw Error('设备编辑条件已变化')
+      // 仅回传操作人改过的字段，列表刷新和他人同时改仓都不会被旧表单覆盖。
+      const deviceName = payload.deviceName?.trim() ?? ''
+      return updatePdaDeviceApi(payload.id, {
+        ...(deviceName !== payload.original.deviceName && { deviceName }),
+        ...(payload.warehouseId !== payload.original.warehouseId && { warehouseId: payload.warehouseId }),
+      })
+    },
     onSuccess: () => {
       toast.success('已保存')
       setEditing(null)
@@ -120,6 +169,17 @@ export default function PdaDevicesPage() {
   const statusMut = useMutation({
     mutationFn: (payload: { id: number; status: PdaDeviceStatus }) => setPdaDeviceStatusApi(payload.id, payload.status),
     onSuccess: () => { void refresh() },
+  })
+
+  const deleteMut = useMutation({
+    mutationFn: async ({ device, requestKey }: NonNullable<typeof deleteTarget>) => {
+      if (!await capabilities.confirm('disabledPdaDelete') || !managePermission.current || device.status !== 'disabled' || !allowDelete()) throw Error('设备删除条件已变化')
+      return deletePdaDeviceApi(device.id, requestKey)
+    },
+    onSettled: () => {
+      setDeleteTarget(null)
+      return refresh()
+    },
   })
 
   const resetMut = useMutation({
@@ -134,7 +194,7 @@ export default function PdaDevicesPage() {
   const columns: TableColumn<PdaDevice>[] = [
     { key: 'deviceName', title: '设备名称', width: 16, render: v => (v as string) || '—' },
     { key: 'deviceCode', title: '设备码', width: 16, render: v => <span className="font-mono text-xs">{v as string}</span> },
-    { key: 'warehouseName', title: '所属仓库', width: 14, render: (v, row) => (v as string) || <span className="text-destructive-ink">{row.warehouseId == null ? UNBOUND_DEVICE_LABEL : `仓库 #${row.warehouseId}`}</span> },
+    { key: 'warehouseName', title: '所属仓库', width: 14, render: (v, row) => (v as string) || (row.warehouseId == null ? SHARED_LABEL : `仓库 #${row.warehouseId}`) },
     {
       key: 'status', title: '状态', width: 10,
       render: (v) => {
@@ -143,10 +203,10 @@ export default function PdaDevicesPage() {
       },
     },
     {
-      key: 'activeSessions', title: '在线登录', width: 10,
+      key: 'activeSessions', title: '有效登录凭证', width: 10,
       render: v => Number(v) > 0 ? <span className="tabular-nums text-success-ink">{v as number}</span> : <span className="tabular-nums text-muted-foreground">0</span>,
     },
-    { key: 'lastSeenAt', title: '最后在线', width: 14, render: v => <span className="tabular-nums">{v ? formatDisplayDateTime(v as string) : '从未连接'}</span> },
+    { key: 'lastSeenAt', title: '最近连接', width: 14, render: v => <span className="tabular-nums">{v ? formatDisplayDateTime(v as string) : '从未连接'}</span> },
   ]
   if (canManage) {
     columns.push({
@@ -156,7 +216,14 @@ export default function PdaDevicesPage() {
           { label: row.status === 'active' ? '停用' : '启用', disabled: statusMut.isPending, onClick: () => statusMut.mutate({ id: row.id, status: row.status === 'active' ? 'disabled' : 'active' }) },
           { label: '重置密钥', destructive: true, separatorBefore: true, afterMenuClose: true, onClick: () => setResetTarget(row) },
         ]
-        return <TableActionsMenu primaryLabel="编辑" primaryVariant="outline" onPrimaryClick={() => setEditing(row)} items={items} />
+        if (row.status === 'disabled' && allowDelete()) {
+          items.push({
+            label: '删除', destructive: true, afterMenuClose: true,
+            disabled: statusMut.isPending || deleteMut.isPending,
+            onClick: () => setDeleteTarget({ device: row, requestKey: createRequestKey('pda-device-delete') }),
+          })
+        }
+        return <TableActionsMenu primaryLabel="编辑" primaryVariant="outline" onPrimaryClick={() => setEditing({ ...row, original: row })} items={items} />
       },
     })
   }
@@ -165,7 +232,7 @@ export default function PdaDevicesPage() {
     <div className="desktop-record-page space-y-4">
       <PageHeader
         title="PDA 设备"
-        description={canManage ? '登记设备并指定作业范围。停用设备或重置密钥会让设备立即退出登录。' : '查看设备、所属仓库及在线登录情况。'}
+        description={canManage ? '登记设备并指定作业范围。停用后，这台设备无法继续作业。' : '查看设备、所属仓库和最近连接时间。'}
         actions={<>
           <Button variant="outline" onClick={() => setQueryOpen(true)}>查询</Button>
           {canManage && <Button onClick={() => setCreateOpen(true)}>登记新设备</Button>}
@@ -211,16 +278,12 @@ export default function PdaDevicesPage() {
             </div>
             <div>
               <Label htmlFor={`${inputId}-create-warehouseId`} className="mb-1 block">所属仓库</Label>
-              <Select value={form.warehouseId} onValueChange={v => setForm(f => ({ ...f, warehouseId: v }))}>
+              <Select value={form.warehouseId === SHARED ? sharedValue : form.warehouseId} onValueChange={v => setForm(f => ({ ...f, warehouseId: v }))}>
                 <SelectTrigger id={`${inputId}-create-warehouseId`} aria-describedby={`${inputId}-create-warehouse-help`}><SelectValue placeholder="请选择所属仓库（必填）" /></SelectTrigger>
-                <SelectContent>
-                  {warehouses.data?.map(w => (
-                    <SelectItem key={w.id} value={String(w.id)}>{w.name}</SelectItem>
-                  ))}
-                </SelectContent>
+                <SelectContent className="max-h-[min(16rem,var(--radix-select-content-available-height))]">{warehouseChoices}</SelectContent>
               </Select>
               <p id={`${inputId}-create-warehouse-help`} className="mt-1 text-xs text-muted-foreground">
-                {DEVICE_SCOPE_HELP}
+                {scopeHelp}
               </p>
               {warehouseError}
             </div>
@@ -228,8 +291,8 @@ export default function PdaDevicesPage() {
           <DialogFooter>
             <Button variant="outline" disabled={createMut.isPending} onClick={() => setCreateOpen(false)}>取消</Button>
             <Button
-              disabled={!form.deviceName.trim() || !(Number(form.warehouseId) > 0) || createMut.isPending}
-              onClick={() => createMut.mutate()}
+              disabled={!form.deviceName.trim() || !canCreate || createMut.isPending}
+              onClick={() => { if (form.warehouseId !== SHARED || allowShared()) createMut.mutate() }}
             >
               {createMut.isPending ? '登记中…' : '登记并生成密钥'}
             </Button>
@@ -282,7 +345,7 @@ export default function PdaDevicesPage() {
         <DialogContent className="fc-form-dialog sm:max-w-2xl">
           <DialogHeader description={<>{editing && (<>
                 正在编辑：<span className="font-medium text-foreground">{editing.deviceName || editing.deviceCode}</span>{' '}
-              </>)}改绑仓库会让这台设备退出登录，需要重新登录。</>}>
+              </>)}改绑后，PDA 会重新核对作业仓库。</>}>
             <DialogTitle className="flex flex-wrap items-center gap-2">
               编辑设备
               <EditModeBadge />
@@ -301,17 +364,13 @@ export default function PdaDevicesPage() {
               <div>
                 <Label htmlFor={`${inputId}-edit-warehouseId`} className="mb-1 block">所属仓库</Label>
                 <Select
-                  value={editing.warehouseId == null ? '' : String(editing.warehouseId)}
-                  onValueChange={v => setEditing(d => d && ({ ...d, warehouseId: Number(v) }))}
+                  value={editing.warehouseId == null ? sharedValue : String(editing.warehouseId)}
+                  onValueChange={v => setEditing(d => d && ({ ...d, warehouseId: v === SHARED ? null : Number(v) }))}
                 >
                   <SelectTrigger id={`${inputId}-edit-warehouseId`} aria-describedby={`${inputId}-edit-warehouse-help`}><SelectValue placeholder="请选择所属仓库（必填）" /></SelectTrigger>
-                  <SelectContent>
-                    {warehouses.data?.map(w => (
-                      <SelectItem key={w.id} value={String(w.id)}>{w.name}</SelectItem>
-                    ))}
-                  </SelectContent>
+                  <SelectContent className="max-h-[min(16rem,var(--radix-select-content-available-height))]">{warehouseChoices}</SelectContent>
                 </Select>
-                <p id={`${inputId}-edit-warehouse-help`} className="mt-1 text-xs text-muted-foreground">{DEVICE_SCOPE_HELP}</p>
+                <p id={`${inputId}-edit-warehouse-help`} className="mt-1 text-xs text-muted-foreground">{scopeHelp}</p>
                 {warehouseError}
               </div>
             </div>
@@ -319,12 +378,8 @@ export default function PdaDevicesPage() {
           <DialogFooter>
             <Button variant="outline" disabled={updateMut.isPending} onClick={() => setEditing(null)}>取消</Button>
             <Button
-              disabled={!editing?.deviceName?.trim() || !(Number(editing?.warehouseId) > 0) || updateMut.isPending}
-              onClick={() => editing && updateMut.mutate({
-                id: editing.id,
-                deviceName: editing.deviceName ?? '',
-                warehouseId: editing.warehouseId,
-              })}
+              disabled={!editing?.deviceName?.trim() || !hasChanges || !canSave || updateMut.isPending}
+              onClick={() => editing && (editing.warehouseId !== null || allowShared()) && updateMut.mutate(editing)}
             >
               {updateMut.isPending ? '保存中…' : '保存修改'}
             </Button>
@@ -333,9 +388,22 @@ export default function PdaDevicesPage() {
       </Dialog>
 
       <ConfirmDialog
+        open={canManage && allowDelete() && !!deleteTarget}
+        title="删除 PDA 设备"
+        description={`确定删除「${deleteTarget?.device.deviceName ?? ''}」（${deleteTarget?.device.deviceCode ?? ''}）？历史作业记录会保留，再次使用需重新登记。`}
+        confirmText="删除"
+        variant="destructive"
+        loading={deleteMut.isPending}
+        onConfirm={() => {
+          if (managePermission.current && allowDelete() && deleteTarget && !deleteMut.isPending) deleteMut.mutate(deleteTarget)
+        }}
+        onCancel={() => { if (!deleteMut.isPending) setDeleteTarget(null) }}
+      />
+
+      <ConfirmDialog
         open={canManage && !!resetTarget}
         title="重置设备密钥"
-        description={`「${resetTarget?.deviceName ?? ''}」的旧密钥将立即作废，这台设备会退出登录、必须重新扫码绑定才能继续作业。确定要重置吗？`}
+        description={`「${resetTarget?.deviceName ?? ''}」的旧密钥将立即失效，需用新二维码重新绑定才能作业。确定要重置吗？`}
         confirmText="重置密钥"
         variant="destructive"
         loading={resetMut.isPending}

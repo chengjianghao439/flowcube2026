@@ -1,5 +1,45 @@
 # 财务 / 权限 / 时间口径
 
+## 现场打印与回执权限
+
+打印抬头 `GET /api/print-templates/company-info` 需要登录和 `print.template.view`。只返回公司全称、联系人与电话合并行、地址，沿用独立的 Logo 接口。公司设置、银行账户和业务参数不随抬头返回。打印模板预览使用销售、采购等单据数据时还需对应的业务查看权限。
+
+封箱结果限本仓有打包资格的 PDA 查询。补打箱贴及查询原补打结果需要 `print.job.reprint`，失败重试需要 `print.job.retry`。多仓账号用 PDA 操作时取账号范围和当前作业仓的交集。电脑按账号范围操作。账号撤权、切仓或设备票据失效后，原请求键不赋予查看及写入权限。
+
+盘盈登记和放行已有打印任务分开授权。`print-jobs.routes.js` 的 `/release` 采用任一放行权限，`frontend/src/lib/printReleasePermissions.ts` 与其保持一致。只读盘点用户若另有放行权，可在 PDA 盘点中、待审批、待落账时打印本单已有标签，不能据此修改实盘。检查见 `npm run test:print`。
+
+## 资金开户、内部互转和其他收支
+
+开户使用 `finance.account.create` 权限，内部互转和其他收支使用 `finance.account.adjust`。原操作核对只读取本人回执，按实际匹配的动作复核相同权限。三种操作各自绑定稳定的请求键和完整提交内容。在回执保留期内，重试只取原结果，修改内容必须等原结果确认后换新键。核对及重试方式见[资金表单](frontend-pda-conventions.md#资金表单的原结果核对)。
+
+内部互转与其他收支虽然单号前缀不同，但共用当天的资金流水序号。两者先锁定涉及的资金账户，互转按账户 ID 升序锁两行，其他收支锁一行，然后再向 `daily_sequences` 取号并调用 `recordTransaction` 核验账户和记账。
+
+期初余额、单笔金额和入账后的余额须符合[按分规则](cash-cents-policy.md)，绝对值不超过 999999999999.99 元。发生日须为真实日历日期，未传时按北京时间当天入账。其他收支的对方单位选填，新入账最多 100 字，空值存为 NULL，单账户明细与资金流水都从 `party_name` 读取。旧版未保存对方单位，原键重试时先核对旧成功回执。原提交的对方单位超过 100 字仍能取回旧结果，已有旧指纹的请求改金额会被拒绝。
+
+先锁账户并插入流水，再由 `refreshBalance` 在同一次当前读中合计金额并取得 `MAX(happened_at)`。这样两个独立账户同时登记第一笔流水时，不会在插入前锁住相同的空索引区间。若新流水发生日早于最大日期，按发生日和流水 ID 升序重算逐笔余额，原回执保留本笔入账时的逐笔余额。
+
+## 盘点回执查看
+
+`GET /api/system/request-status/:key` 对按商品、按库位盘点、盘盈建标和执行落账的本人回执，按实际命中的动作要求当前 `stockcheck.view` 并查询原盘点单所属仓。携带 PDA 标记或票据时还须有效作业仓与原仓一致。宽前缀、固定动作与带单号的动作适用同一规则。撤销查看权或仓库范围后，旧请求键不能再读取原结果。
+
+## 服务能力与授权
+
+`GET /api/system/client-capabilities` 由系统路由在认证后提供。未登录返回 401，登录后仅返回协议版本、共用 PDA、停用设备删除和分区打印三项能力，不传账号或仓库。服务进程按需检查迁移登记与关键列、索引，成功结果复用 30 秒。探测异常返回可重试的 503，不推断权限。共用设备登记仍须设备管理权及不限仓范围，停用后删除仍须核对当前仓库范围。打印与货架写入的原权限和覆盖校验继续生效。
+
+运行统计是全站汇总，只允许系统管理员在认证后读取。普通账号即使能读取客户端声明也不得查看。仓库和搜索范围测试用专属测试角色承载宽权限，按角色编码识别，禁止用固定编号覆盖预置仓库岗位。
+
+## 打印区域权限
+
+查看区域需货架查看或打印机查看权限，维护区域需货架更新权限。打印机绑定、调整用途与改绑仍受打印机管理权限、账号仓库范围和电脑所属仓约束。打印请求人和执行电脑分开，执行端需有消费权限的登录会话及有效本机身份。领取和回执校验不因账号共用电脑而放宽。
+
+打印领取先按账号范围分别筛选任务、打印机与电脑。三者中凡有明确归属的仓库必须相同，双仓账号和管理员同样遵守。限仓账号不能领取无仓资源。无锁查询没有符合条件的任务时直接返回空列表，正式领取时按锁内的最新归属再次校验。
+
+货架、库位、散件盒、箱贴手动打印及条码补打把账号范围传至选机和入队。限仓账号即使能查看来源，也不能使用无仓设备。重试失败任务按当前实际打印机复核范围，拒绝越权和任务与设备的明确归属冲突。
+
+## PDA 设备删除权限
+
+删除已停用设备和读取本人删除回执均要求 `pda.device.manage`。固定仓设备按原所属仓核对当前账号范围，共用设备仅限仓库范围不限的管理者删除。只有查看权限的账号不能删除。
+
 ## 出库复核员与拣货分岗（迁移 `342`）
 
 - 系统管理员（`role_id=1`）保留全部操作权限。其他岗位中，仅预置复核员（`preset_warehouse_reviewer`）可执行复核、完成复核、装箱和完成装箱。该岗不得拣货、完成拣货或管理拣货波次。设备、绑仓、仓库范围和各动作权限照常校验。
@@ -9,8 +49,10 @@
 ## 2026-12-10 岗位职责隔离 2B：库房现场作业资格与 ERP/PDA 权限拆分（迁移 `338`）
 
 - **库房现场作业资格（`pda.warehouse.execute`）对非超管岗位严格门控**：`requirePdaExecution` / `requireAnyPdaExecution` 每次请求实时读取 `sys_role_permissions`，**系统管理员（`role_id = 1`）在满足 `pdaOnly` 与有效绑仓 PDA 会话后拥有最大权限**；其他非库房岗位（销售、采购、财务、库存专员）即使登录并绑定有效 PDA 设备，未显式持有 `pda.warehouse.execute` 与对应作业权限码时调用任何 PDA 实物写接口均返回 `403 WAREHOUSE_OPERATOR_REQUIRED`，撤权立即生效。
-- **ERP 决策权与 PDA 执行权分离**：`inventory.adjust` / `inbound.order.void_receipt` / `import.stock.execute` / `stockcheck.approve` 保留在 ERP 决策审批侧；`stock.outbound.execute` / `inbound.order.void_execute` / `stock.init.execute` / `stockcheck.submit` 与 `pda.warehouse.execute` 仅授给库房作业岗位（`preset_warehouse_operator`、`warehouse_manager` / `warehouse`），并从 `sales` 角色回收 `return.order.execute`。
-- **PDA 设备强制绑定唯一仓库**：设备新建/编辑禁止 `warehouseId = null`，`pdaSessionRequired()` 对未绑仓设备会话一律拒绝 `403 PDA_DEVICE_WAREHOUSE_REQUIRED`。回归见 `npm run smoke:role-segregation-pda`。
+- **ERP 决策权与 PDA 执行权分离**：`inventory.adjust` / `inbound.order.void_receipt` / `import.stock.execute` 保留在 ERP 决策审批侧；`stock.outbound.execute` / `inbound.order.void_execute` / `stock.init.execute` / `stockcheck.submit` 与 `pda.warehouse.execute` 仅授给库房作业岗位（`preset_warehouse_operator`、`warehouse_manager` / `warehouse`），并从 `sales` 角色回收 `return.order.execute`。
+- **盘点岗位**。电脑用 `stockcheck.create` 建单与下发，未下发前移除草稿商品需 `stockcheck.update`，取消草稿需 `stockcheck.cancel`。下发后电脑只按 `stockcheck.view` 查看。库存专员有查看与 `stockcheck.approve` 权限时可在本仓 PDA 审批或驳回，未获现场资格时不能实盘、重盘、取消已下发单或落账。审批不要求换人，也不授予实物作业权限。现场执行仍须相应动作权限和库房资格，系统管理员同样受终端与作业仓约束。
+- **PDA 共用设备与作业仓**。共用设备只对仓库数据范围不限的账号开放管理页操作，查看需要设备查看权限，登记和维护需要设备管理权限。限仓账号可使用共用设备，作业仓只能从账号当前范围内的启用仓库中选择。只有一个可用仓库时自动选中。没有可用仓库时不签发会话票据。每次请求复核共用设备的会话仓是否仍可用，岗位资格和各动作权限另行校验。回归见 `npm run smoke:pda-device-session` 与 `tests/audit-remediation-security.smoke.test.js`。
+- **双端共享读取和续期**。PDA 登录不能通过省略设备票据或改报桌面客户端扩大读取范围。固定仓设备的账号失去原仓权限后，原票读取仓内任务得到空列表，查询异仓详情仍返回范围错误。新建会话和续期均拒绝签发原仓票据。判定条件见[单仓会话](backend-api-sql-conventions.md#pda-共用设备与单仓会话)。
 
 ## 2026-12-05 财务与会计全链路闭环整改（`codex/finance-full-loop`）
 
@@ -761,4 +803,4 @@ FIN01补正：结账完整性采购builder在来源断言前，仅取本期业�
 ### 2026-12-10 库房现场作业资格（2B）与期初审批权独立拆分
 
 - **库房现场作业资格（`pda.warehouse.execute`）**：所有涉及物理容器、库存或调拨在途状态变动的 PDA 写路由均改由 `requirePdaExecution` / `requireAnyPdaExecution` 校验，**系统管理员（`role_id=1`）在有效绑仓 PDA 会话上拥有最大权限**，其他非库房岗位必须同时显式拥有 `pda.warehouse.execute` 与对应作业执行权限。
-- **期初审批权独立拆分（`stock.init.approve`，迁移 `339`）与 `erpOnly` 双重端别校验**：期初核实差异的 ERP 审批、驳回与撤回批准拆出独立权限 `stock.init.approve`；所有 ERP 审批入口（盘点确认/驳回、期初审批/驳回/撤回批准/取消、调拨差异审批/驳回、销售改单生效确认）均挂载 `erpOnly`，同时拦截 `X-Client: pda` / `X-PDA-Session` 请求头及 PDA 端登录签发（含 refresh 延续）的 JWT `clientType: 'pda'` 声明；保留同人具权可自审策略（不做双人同账号互斥）。
+- **期初审批权独立拆分（`stock.init.approve`，迁移 `339`）与 `erpOnly` 双重端别校验**：期初核实差异的 ERP 审批、驳回与撤回批准拆出独立权限 `stock.init.approve`；ERP 审批入口（期初审批/驳回/撤回批准/取消、调拨差异审批/驳回、销售改单生效确认）均挂载 `erpOnly`，同时拦截 `X-Client: pda` / `X-PDA-Session` 请求头及 PDA 端登录签发（含 refresh 延续）的 JWT `clientType: 'pda'` 声明；保留同人具权可自审策略（不做双人同账号互斥）。

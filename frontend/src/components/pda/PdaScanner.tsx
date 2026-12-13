@@ -29,6 +29,8 @@ interface PdaScannerProps {
   placeholder?: string
   /** 绑定页等需要区分具体录入内容时，给入口和输入框提供同一个名称。 */
   manualEntryLabel?: string
+  /** 仅用于含密钥的绑定码。普通条码被拒绝时仍保留原文，方便纠错。 */
+  sensitiveManualEntry?: boolean
   disabled?: boolean
   /** 处理中才显示 spinner；等待核对/完成等禁用状态使用暂停说明。 */
   busy?: boolean
@@ -46,6 +48,7 @@ export default function PdaScanner({
   resolution,
   placeholder = '等待扫码…',
   manualEntryLabel,
+  sensitiveManualEntry = false,
   disabled = false,
   busy = false,
   disabledReason = '扫码已暂停，请先处理当前提示',
@@ -205,6 +208,7 @@ export default function PdaScanner({
   function commitManual() {
     const code = manualValue.trim()
     if (!code) return
+    if (sensitiveManualEntry) setManualValue('')
     void handleScan(code, 'manual')
   }
 
@@ -248,6 +252,7 @@ export default function PdaScanner({
           {manualMode ? (
             <input
               ref={manualInputRef}
+              type={sensitiveManualEntry ? 'password' : undefined}
               inputMode="text"
               enterKeyHint="done"
               data-scanner-manual="true"
@@ -270,7 +275,7 @@ export default function PdaScanner({
               {busy || processing ? '正在处理扫码结果…' : disabledReason}
             </p>
           ) : (
-            <p className="break-words text-sm font-medium leading-5 text-foreground">
+            <p className="break-words text-balance text-sm font-medium leading-5 text-foreground">
               {placeholder}
             </p>
           )}

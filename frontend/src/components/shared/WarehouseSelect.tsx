@@ -7,6 +7,7 @@ import { useWarehousesActive } from '@/hooks/useWarehouses'
 
 interface WarehouseSelectProps extends Pick<AriaAttributes, 'aria-invalid' | 'aria-describedby' | 'aria-label' | 'aria-required'> {
   readOwner?: KitReadOwner
+  cacheScope?: string
   id?: string
   value: number | null
   onChange: (id: number | null, name: string) => void
@@ -23,6 +24,7 @@ interface WarehouseSelectProps extends Pick<AriaAttributes, 'aria-invalid' | 'ar
 export function WarehouseSelect({
   id,
   readOwner,
+  cacheScope,
   value,
   onChange,
   placeholder = '选择仓库',
@@ -36,7 +38,7 @@ export function WarehouseSelect({
   'aria-label': ariaLabel,
   'aria-required': ariaRequired,
 }: WarehouseSelectProps) {
-  const { data: warehouses, isLoading, isError, isPaused, refetch } = useWarehousesActive(readOwner)
+  const { data: warehouses, isLoading, isError, isPaused, refetch } = useWarehousesActive(readOwner, undefined, cacheScope)
   const loadFailed = showReadStatus && (isError || isPaused)
   const loading = showReadStatus && isLoading
   const prompt = loadFailed ? '仓库加载失败' : loading ? '正在加载仓库…'

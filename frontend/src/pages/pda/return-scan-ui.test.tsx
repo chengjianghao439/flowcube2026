@@ -16,6 +16,8 @@ vi.mock('@/api/client', async importOriginal => ({
   ...await importOriginal<typeof import('@/api/client')>(),
   payloadClient: { get: mocks.get, post: mocks.post },
 }))
+let adjustmentStatus = 1
+let returnStatus = 1
 const cancelDetail: CancelReturnDetail = {
   id: 1, taskNo: 'WT001', status: 2, cancelRequestedAt: '2026-10-01',
   warehouseId: 1, warehouseName: '测试仓', customerName: 'fixture',
@@ -28,11 +30,11 @@ const cancelDetail: CancelReturnDetail = {
 vi.mock('@/hooks/usePdaAdjustment', () => ({
   usePdaAdjustmentDetail: () => ({
     data: {
-      id: 2, adjustmentNo: 'ADJ002', status: 1, saleOrderId: 8, warehouseTaskId: 12,
+      id: 2, adjustmentNo: 'ADJ002', status: adjustmentStatus, saleOrderId: 8, warehouseTaskId: 12,
       taskNo: 'WT002', warehouseName: '测试仓', customerName: 'fixture', items: [{
       id: 4, productId: 3, productCode: 'SYN-3', productName: '测试商品',
       oldRequiredQty: 2, newRequiredQty: 1, pendingReturnQty: 1, pendingPickQty: 0, status: 1,
-      containerReturns: [{ id: 9, containerId: 7, barcode: 'I000009', qty: 1, suggestedLocationCode: 'A02', status: 1, containerRemainingQty: 1 }],
+      containerReturns: [{ id: 9, containerId: 7, barcode: 'I000009', qty: 1, suggestedLocationCode: 'A02', status: returnStatus, containerRemainingQty: 1 }],
       packageVoids: [],
     }] } satisfies AdjustmentDetail,
     isLoading: false, refetch: vi.fn(),
@@ -57,6 +59,7 @@ beforeEach(() => {
   sessionStorage.clear()
   localStorage.clear()
   vi.resetAllMocks()
+  adjustmentStatus = returnStatus = 1
   useAuthStore.getState().login('fixture', null, { id: 5, roleId: 1, permissions: Object.values(PERMISSIONS) } as never)
   mocks.get.mockImplementation(async (url: string) => {
     if (url === '/warehouse-tasks/1/cancel-return-detail') return cancelDetail
@@ -98,6 +101,21 @@ test.each([
       headers: expect.objectContaining({ 'X-Client': 'pda', 'X-Request-Key': expect.any(String) }),
     }))
   }
+})
+
+test('同仓查看改单可看原条码，不提示本人扫码归还', async () => {
+  useAuthStore.getState().login('fixture', null, { id: 6, roleId: 5, permissions: [PERMISSIONS.WAREHOUSE_TASK_VIEW] } as never)
+  await renderPath('/pda/adjustments/2')
+  expect(host.textContent).toContain('I000009')
+  expect(host.textContent).not.toMatch(/先扫下方|手动输入|扫描库存条码/)
+})
+
+test.each([[1, 2], [2, 1], [2, 2]])('改单状态 %i 归还项 %i 无可执行项时不再引导扫码或承诺自动改单', async (status, itemStatus) => {
+  adjustmentStatus = status
+  returnStatus = itemStatus
+  await renderPath('/pda/adjustments/2')
+  expect(host.textContent).not.toMatch(/自动应用|手动输入|扫描库存条码|先扫下方/)
+  expect(host.textContent?.includes('已全部处理完成')).toBe(status === 2)
 })
 
 async function renderPath(path: string) {

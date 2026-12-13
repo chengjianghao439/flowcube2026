@@ -33,7 +33,7 @@ test('查询日期的固定名称不混入展开日历的月份、按钮或日�
   act(() => root.render(<label>创建日期（起）<DatePicker aria-label="创建日期（起）" value="2026-10-08" onChange={change} /></label>))
   const input = host.querySelector('input')!
   act(() => input.focus())
-  expect(document.querySelector('[role="dialog"]')).not.toBeNull()
+  expect(getByRole(document.body, 'dialog', { name: '选择日期' })).toBeTruthy()
   expect(getByRole(document.body, 'textbox', { name: '创建日期（起）' })).toBe(input)
   act(() => document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })))
   await until(() => !document.querySelector('[role="dialog"]'))

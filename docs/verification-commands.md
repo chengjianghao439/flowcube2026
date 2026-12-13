@@ -1,9 +1,94 @@
 # 开发与验证命令（全量）
 
+## 当前验收入口
+
+先读[常用命令与本地环境](#常用命令与本地环境)和[独立测试库](#独立测试库)。用 Node 22，从仓库根目录运行。机器检查以对应包的 `package.json` 为准，远端执行范围核对 `.github/workflows/test.yml`。带日期的过程记录按当时功能理解。
+
+| 场景 | 从这里开始 | 发现这些情况时暂停交付 |
+|---|---|---|
+| 电脑下发、PDA 盘点 | `npm run test:inventory-pda-boundary`、`npm run dev:test-db -- smoke:inventory-pda-boundary` | 电脑能改实盘、空值变成零、后提交覆盖前一人结果 |
+| 箱贴、打印与回执 | [分区打印专项](#分区打印专项)、`npm run dev:test-db -- smoke:print-queue smoke:print-jobs-warehouse-scope` | 旧箱贴仍能打印、同一意图重复派发、跨仓取回原结果 |
+| 表格和断线恢复 | `npm --prefix frontend run test:unit -- src/components/shared/DataTable src/components/shared/ResizableTable src/hooks/useCriticalPdaAction src/pages/pda/pack` | 旧列宽被改写、恢复清错箱或未经确认重发 |
+| 会话、权限与助手 | `npm run test:frontend-session-contract`、`npm run test:agent` | 账号、地址或仓库切换后沿用旧授权 |
+| 金额、单据与库存 | `npm run test:accounting`、`npm run test:engine-transaction`、`npm run test:stock-cache-write` | 账实不符、重复记账、同单重复增减库存 |
+
+现行财务范围参见[财务与权限规范](finance-permission-time.md)。迁移 319 后保留日常账款、资金和发票跟踪，原总账、凭证、结账、跨期补录及对应专项已退役。原始测试记录只供追溯。
+
+## 两端界面复验
+
+- 打印模板编辑专项可运行 `npm --prefix frontend run test:unit -- src/pages/settings/print-templates/editor.test.tsx`，已纳入前端单测。在隔离环境用 1024 × 600 窗口分别打开浅色、深色的新建和已有 A4 销售单模板，再检查重置后适应、缩小一档和退出预览。逐个点选纸面字段，核对选中项、坐标和撤销记录。用 800、960、1024、1280、1440 像素宽度切换字段与属性，检查自动适应时纸面宽度及密排细线。另用测试副本验证轻微抖动、框选拖动、修改列宽、撤销及带小数坐标的保存重开。
+- `npm run test:frontend-unit` 覆盖出库换单、拣货退回、按商品拣货时的键盘焦点与选单、分岗只读、收货录入、原打印批次、刷新失败、字段名称、日历翻月、表格列宽、固定列间的键盘焦点、商品型号换行、已有 A4 打印模板首次自适应与手动缩放后保存的纸张和坐标、画布键盘单选与 Shift 点击多选、滚动与深浅色。前端类型检查使用 `frontend/node_modules/.bin/tsc -p frontend/tsconfig.app.json --noEmit`。
+- `npm run test:style-compat` 含小屏标题、步骤、禁用按钮与重试热区，以及电脑端不可用按钮、选择框和窄窗口大额汇总的浏览器检查。这两组测试分别沿用 `.github/workflows/test.yml` 的前端单测和浏览器样式作业。
+- 另在隔离环境按[界面修复计划](superpowers/plans/2026-12-13-ui-delivery.md)核对实际入口、同仓岗位、浅深色与缩短视口。比较同一业务状态与窗口，键盘导航、触控范围和恢复重试须实际操作。按商品拣货时用键盘逐行聚焦，核对当前行可见、扫码对象不变。录入设备名称前后及清空时，核对登记按钮的颜色与可用状态。小窗口检查首尾固定列、无固定列、单据明细与库存总览，按方向键后再滚到末列，确认阴影随可滚动方向变化。固定列场景用 Tab 与 Shift+Tab 双向经过各个表头。打开已有 A4 模板确认纸面没有被两侧挡住，依次重置、调整窗口、恢复适应。长图表在切换到短区间后复核 Tab 顺序。现场确认 Windows 客户端、PDA 软键盘与扫描头、相机、声振和实体出纸。
+
+## 资金操作专项
+
+- 在独立测试库运行 `npm run smoke:finance`，核对开户、内部互转和其他收支的并发原键、改值冲突、平铺与封装兼容、缺少标识、旧版超长对方单位回放、日志脱敏、权限与双侧余额回滚。`npm run smoke:prelaunch-finance` 验证两个独立账户并发登记首笔流水，并让较晚日期的流水先提交再补录较早日期，核对逐笔余额、账户总额与原键重放。
+- `npm run test:finance-lock-order` 核对互转和其他收支都在锁定相关账户后才取资金流水号。
+- `npm --prefix frontend run test:unit -- src/pages/finance/accounts src/components/shared/MergedFinancePages.test.tsx` 覆盖快速双击、关窗重开、页面重载、切换账号与地址、新旧服务双向切换、跨窗口核对、锁缺失与竞争、表单纠错。
+- `npm run test:copy-conventions` 检查前端提示和后端错误消息。用 `npm run test:frontend-unit -- src/pages/finance/accounts/index.requests.test.tsx src/pages/pda/stockcheck.recovery.test.tsx` 核对旧版系统下的资金提交和盘盈登记提示。资金表单提示刷新账户列表或升级系统，盘盈待确认时保留原记录，升级后再核对。
+
+## 架构试点回归
+
+- `npm run test:frontend-unit` 覆盖单据草稿和真实待确认流程。排查手输条码和原结果核对用 `npm --prefix frontend run test:unit -- src/pages/pda/manual-scan.behavior.test.tsx`。遇到出库网络中断，先等「确认上次结果」可点击再核对，确认发起新的原键查询且出库写入仍只有一次。仅看到「结果待确认」文字或自动查询不代表手动核对有效。定位盘点问题可用 `npm --prefix frontend run test:unit -- src/pages/pda/stockcheck-versions.test.ts src/pages/pda/stockcheck.scan-ui.test.tsx src/pages/pda/stockcheck.recovery.test.tsx src/hooks/useCriticalPdaAction.recovery.test.tsx src/hooks/usePendingRequests.test.tsx`。同仓同时提交要有一次版本冲突，保留局部修改和对方新增条码。另查撤权后旧稿卸载、错仓错单回执拒绝、过期未发送、未决恢复及两模式互斥。
+- `npm --prefix frontend run lint -- --max-warnings 0` 可检查热更新边界。`test:frontend-unit` 中的 `pdaRoutes.check.test.tsx` 核对旧复核链接带任务号、无任务号和无效任务号的去向与历史替换。打包完成后的操作继续由 `workflow-continuity.test.tsx` 覆盖。
+- `npm run smoke:retention-reprint-owned` 在专属合成实例验证两个账号持不同请求键从收货详情和打印记录同时点同一标签，核对两份回执、同一任务及唯一一次领取完成。对七天有效期、渲染失败、事务回滚与真正追加补打的用例，必须先结束上一张。`FLOWCUBE_CHANGE_REGRESSIONS=1 npm run smoke:change-records-owned` 按初打、领取、确认、再补打的顺序核对请求人、份数、来源与目的。使用测试工作站和模拟渲染，禁止连现场打印机。
+- `smoke:audit-20260926` 检查旧版本仅传 `printerId` 时与仓内用途冲突，核对 409、原默认配置与实际派发，并保留同台全仓兼容。用 `smoke:print-queue` 覆盖同一台设备限定区域的情形。`test:frontend-unit` 的 `stockcheck.recovery.test.tsx` 登记同商品的两处盘盈，核对本库位及商品汇总的打印任务集合。
+- `npm run test:frontend-unit -- src/components/pda/PdaManualPrintButton.test.tsx src/pages/pda/stockcheck.recovery.test.tsx` 覆盖任务变化、分片回报迟到、盘盈明细慢于登记与复扫。`smoke:print-queue` 用隔离库核对混合批次的缺失记录、装箱后撤权和设备换仓。`smoke:inventory-pda-boundary` 覆盖取消后另一台 PDA 迟到的盘盈复扫。
+- `smoke:print-queue` 挂载分区、设备状态和离线改派回归。启用状态必须为 1。隔离库的 `smoke:inventory-pda-boundary`、散件取货和还原套件通过 `tests/helpers/printClientIdentity.js` 给专用电脑临时增加相应用途，按本次 ID 清理。取货码和箱贴首次点击复用待打印记录，未确认前不同请求键仍只留一张，确认后显式补打才新增任务。库存审计与打印预览使用各自合成电脑，不覆盖既有绑定。
+
+- `npm run test:api-route-contract` 先查前后端路由，用 `node scripts/generate-device-contracts.cjs --check` 对照设备传输类型，检查名称裁剪、仓库省略与显式空值的区别，再验证功能声明在结构缺损、迁移未完成和临时失败时的返回。设备及区域交互由 `npm run test:frontend-unit` 覆盖。先在同一隔离库执行 `npm run smoke:warehouse-scope`、`node tests/search-scope.smoke.test.js` 再跑 `npm run smoke:pda-device-session`，确认预置作业岗没有被测试夹具提权，且受限管理岗不能登记共用设备。
+- `npm run test:round2-runtime`、`npm run test:prelaunch-runtime` 检查定长采样、故障隔离和诊断权限。实库 `npm run smoke:round2-runtime` 检查连接占满、探测失败后恢复，`smoke:pda-device-session` 检查 401、403 和管理员读取，`smoke:print-queue` 覆盖并发修改用途与真实改派计数。跑打印改派须确认测试库无其他活动候选。
+- `npm run test:tx-lock-order` 验证设备启停只借一次连接，吊销后注入异常时设备和票据同步回滚，内存变异漏传连接必须失败。`npm run smoke:pda-device-session` 需测试账号可读 MySQL 8 的 `performance_schema.data_lock_waits`、`data_locks` 和 `threads`，用两条连接确认改仓先提交、停用方锁后复核。
+- `npm run test:engine-transaction` 保留引擎检查并运行 `tests/module-boundaries.test.js`，用前端已安装的 TypeScript 解析静态依赖，覆盖拣货、分拣、销售回写和连接归属。实库交叉验证使用 `smoke:sale-adjustment`、`smoke:role-segregation-pda` 和 `smoke:concurrency-guards`。
+- `npm run test:inventory-pda-boundary` 包含盘点现场回执的资源号与权限范围。电脑只下发和查看的页面回归随 `npm run test:frontend-unit` 覆盖。`npm run smoke:role-segregation-pda` 分别验证库存专员可在 PDA 审批但不能落账、作业员可落账但无审批权。CI 独立库矩阵的 `npm run smoke:inventory-pda-boundary` 包含 `tests/stockcheck-multi-device.smoke.test.js`，对比同仓双用户、两台 PDA 会话、版本冲突、串位、零盘、丢弃响应正文后原键查询、审批落账和撤权。另验电脑拒绝手填和重盘、已下发单不可按草稿取消、重盘后的旧审批失效以及同键重放。盘盈另查同键并发仅一箱一标、改内容冲突、新键追加、打印记录写入失败回滚及切仓阻断。`stockcheck.recovery.test.tsx` 核对请求头、连续点击和刷新后的原键重试。多设备用例在已隔离的测试库内也可单跑 `node --test tests/stockcheck-multi-device.smoke.test.js`。
+- 多设备盘点另验跨版本和跨库位场景。按商品或原库位盘零后再盘盈 1 件，旧页在异位扫入原箱 3 件须返回 409，核对后允许更正为 4 件。已有 7 件扫码时，另一处核空、随后盘盈 1 件都须更新商品版本，原键回放不改数。两箱在同一位置扫齐后，再核空其中一箱的账面位置，总数不变也须保护该次核对。新版盘盈的版本、正文和请求键均须有效。允许小数的商品实盘 7 后，同键并发登记盘盈 1.5，实盘应为 8.5。用 `stockcheck-versions.test.ts`、`stockcheck.scan-ui.test.tsx` 和 `stockcheck.recovery.test.tsx` 检查原位版本、冲突核对和旧版未决记录只查询不重发。
+
+## 桌面端专项
+
+- `npm run test:audit-client` 覆盖桌面窗口、重复退出、连续崩溃、主文档恢复、多屏与更新。打印身份文件读取及密文恢复用 `node --test tests/security-print-remediation.test.js`，已纳入 `npm run test:security-scan-remediation`。
+- `npm run test:frontend-unit` 包含启动与登录重连、工作区草稿、流式列宽、虚拟滚动、键盘焦点、更新面板、打印机可见性、未绑定停轮询、长批次和绑定失效。应用类型检查使用 `cd frontend && node node_modules/typescript/bin/tsc --noEmit -p tsconfig.app.json`。
+- 本地桌面构建可用合成接口模拟慢响应头、慢正文、网络恢复与状态变化。复核 1366 × 768、1024 × 600 下的表格可视区、固定列命中、弹窗按钮和切页位置。另在 Windows 实机核对多屏 DPI、升级与取消 UAC、长时运行、最小化领取、两台电脑分区出纸和回执中断。
+
+## 默认打印模板专项
+
+- 调整 `backend/src/modules/print-templates/builtin-layouts.js` 后运行 `node scripts/generate-print-defaults.cjs`。`npm run test:label` 校验前端副本与后端一致、版式边界、标签预览和 ZPL、203/300 DPI 条码解码、小满 PDF 和 Excel 订单导出。已执行的模板迁移保持原文，后续升级须另加迁移。
+- `npm run test:frontend-unit` 包含默认布局、撤销、换纸、旧模板未保存保护、单据金额精度、退货详情归属与权限、公司资料加载和取消打印。模板画布需分别验证有业务记录、无记录时都使用极序标识和虚拟联系方式，保存后布局不含图片地址、示例资料或商品名称。`npm run test:wave-and-route-guards` 覆盖发货清单的长品名、公司标识、重复打印列名、同品跨箱分列、同箱合并、待发数量及页脚。`npm run dev:test-db -- smoke:qa-role-upgrade` 验证空库模板和迁移 350 至 355 对旧模板的保护，含手工调整、改名、非默认及重复执行。`npm run dev:test-db -- smoke:print-template-preview` 核对抬头字段白名单、旧任务单模板不可读写、按业务权限取数及打印队列无变化。
+- `smoke:print-template-preview` 还在独立库中通过接口验证无效编号、空白单据、标签越界和条码最小尺寸、旧指令改名保护、同名及并发编辑、默认切换和删除、损坏模板的隔离及显式恢复。将损坏行标成默认时，标签入队应与管理页选择同一张可用模板，读取不得改写数据库。`smoke:qa-role-upgrade` 覆盖空表同时首建、唯一默认与最后一张保护。
+- 复核空库新建、保存后再次新建、后台刷新和冲突处理。预览加载失败应能重试。绘制失败或仍在等待时不可保存标签。七类标签分别换窄纸和高纸并撤销、重做，按 203 和 300 DPI 核对边界与解码。A4 手调标题和列宽切到 A5、A6 后保留，检查序号、单位、续页列名与打印范围。
+- 单页和多页试印核对默认 A4 标识、抬头、制单人或经办人、列名、页码、长品名和明细前的多行备注，末行与唯一的金额汇总同页。销售单和退货单不带仓库。采购单的创建日期和预计到货须可不同，收货订单分别核对来源、应到数量和真实备注。核对仓库任务单已从默认模板和新增选项移除，物流箱贴与取货标签正常。
+- 小满在确认前后均使用订单模板导出 PDF 和 Excel。核对未保存时单号为空、已保存时使用真实单号、备注和预计到货对应开单内容，只有销售订单列折扣，纸面不出现草稿版本或状态。发货清单的普通、分批与按批查看结果均不印仓库、单价或金额。Excel 每条剩余未发明细都标明未发货。只有默认发货清单保留签收栏。
+- 在本地隔离库逐项打开、预览、保存、再打开。从桌面工作区实际输出多页订单及 A4/A5 发货清单，核对首尾页、续页表头、签收区和带小数的单价。仅看滚动预览无法发现打印时根节点高度受限造成的截断。增加一箱多页的样例，逐页核对箱号、箱码、页码和明细顺序。检查同品分装两箱时分别列实际装箱量，预览和 Excel 均不含反查表。切换未发货明细后，签收区应与最后一行一起出现。检查两种分辨率的上机出纸、扫码和补打状态时，使用现场打印机、标签纸及测试单独立验收。
+
+## 分区打印专项
+
+- 从 342 升级时，用 `npm run smoke:qa-role-upgrade` 在独立实例核对箱贴的历史结果和领取凭据，确认作废、重新打开的箱子不能再使用旧标签，当前箱和面单不受影响。`npm run smoke:print-queue` 另测不限仓账号在 PDA 选仓后的封箱与补打范围。
+- 用 `npm --prefix frontend run test:unit -- src/pages/pda/pack.test.tsx src/pages/pda/stockcheck.recovery.test.tsx src/pages/settings/barcode-print-query` 验证查旧回执只读、失败不报成功、无选单仍能看到核对结果及补打权限分离。
+
+`npm run test:print` 核对取消状态与箱贴有效性、补打回执指向、PDA 盘盈放行权限和服务端的一致性。`npm run smoke:print-queue` 中的 `tests/helpers/packageLabelLifecycle.js` 用两个操作人核对加货、移出、作废、领取中、缺机、旧用途、跨仓、撤权、重封与明确追加。`npm run test:print-purge` 在单独测试库核对过期终态和仍在排队的记录。现场另查箱贴内容、打印点和张数。
+
+- `npm run smoke:print-queue` 的分区用例用双仓及不限仓账号核对旧异仓任务、轻查后变仓、无仓任务和整批改派。升级用例在单连接事务内执行 346、348，核对五仓五用途的 25 组结果和重复执行前后的绑定快照，另查有效专用、停用、人工分区、新设与主动解绑。保存点内临时隐藏 346 回执验证跳过订正，回退后核对原回执，最后回滚夹具。缺少 348 回执的降级由 `npm run test:api-route-contract` 的 `tests/client-capabilities.test.js` 核对。
+- 同一分区用例另查产品条码、箱贴、面单只按同用途恢复，346 后仅启停设备也不能触发自动补充。真实货架及库位手工入口验证无仓默认只对不限仓账号生效。明确重试核对实际目标仓、无仓设备、异仓拒绝及改绑锁竞争，失败时保留原任务。
+- 另将公司库存机及电脑设为无仓，核对 346 新增的公司用途、早于回执的真实专用绑定、人工分区和同机重复配置。重放 346 和 348，绑定快照及三个仓的结果须保持不变。原专机所在电脑移往别仓后，双仓账号也不能继续派给该机。
+- 商品打印入口覆盖不限仓、双仓和单仓，核对停用占位、凭据撤销及两仓有效但仅一仓在线时的选仓结果。散件盒手动打印同时核对接口回复和任务行，限仓不能使用无仓设备，保留失败行并回复未入队，不限仓和同仓授权仍可正常入队。
+- `npm run test:print` 包含 `tests/print-reroute-pager.test.js`，覆盖分页上界、大整数、持续入队、并发触发、进程重启和异常重试。将游标固定为零应让第 51 批用例失败。
+- `npm run test:prelaunch-runtime` 的 `tests/runtime-maintenance.test.js` 用模拟连接区分批次明细、原机复核与目标选机。原机恢复或原机复核遇到锁竞争时应跳过整批，不查询目标机。目标机变更或锁竞争也应跳过。提交失败只计失败，后续批次仍可改派。统计只记录分类和行数。
+- `npm run smoke:print-queue` 会扫描整张任务表。使用独立回环测试库与合成打印机，先确认无其他候选和外部消费者，禁用自动清扫。前置 49、50、51、100 个受阻批次，后续两张标签应分别在第 1、2、2、3 轮共同转移。双连接分别让领取、改派先取得原电脑锁，核对同一任务只被领取一次。复验候选查完后原机恢复、目标改区与配置锁竞争。模拟单批有一张在选机后过期，核对整批回滚及其他批次独立提交。
+- `npm run test:round2-runtime` 校验排空等待改派查询完成。停机期间不能因为其他清扫分支先失败而提前关池。
+
+`npm run smoke:print-queue` 中的 `tests/print-queue.smoke.test.js` 还会用合成工作站核对同源旧释放、明确重试、面单克隆、两账号补打、完成后回放和新意图追加。仅临时隔离本例已结束的后继记录，模拟清理后旧单不会再次入队。容器换仓后核对原仓及双仓拒绝、现仓补打和回放。无机盘盈核对登记、明细、原回执和补绑后领取，另验普通打印的可打印数量及异仓、异用途隔离。登记和补打两次缺机时，用盘点页原号验证批次、重复点击、并发补打和单头锁竞争。取消盘点后检查已领取、已完成和同号其他来源均保留，本单未领取标签不可再领。
+
+分区补打用两台各负责一个区域的打印机。先单独释放甲区一张，再整单补打，核对乙区两张的共同批次、实际目标及领取后离线保护。复验普通释放忽略甲区在途记录、显式续片保持首批目标，甲乙都需要新派且没有单机覆盖时拒绝拆批。
+
+`npm run smoke:print-queue` 包含 `tests/print-areas.smoke.test.js`。用隔离库检验同名设备、货架改区、用途独立覆盖、期初例外、管理员并发调整、手动释放分片、整批离线改派、并发领取与失联保护。`tests/security-print-credentials.smoke.test.js` 补充本机绑定的 HTTP 权限、回执重放和异仓拒绝。前端回归见 `pages/readonly-actions.test.tsx`、`pages/racks`、`pages/settings/barcode-print-query` 及 `components/desktop/DesktopPrintClientBridge.test.tsx`。模拟输出不能证明实体出纸。
+
 从[常用命令与本地环境](#常用命令与本地环境)开始，按改动范围选检查。涉及数据库时，先按[独立测试库](#独立测试库)核对归属和连接。实际可执行命令看[根脚本清单](../package.json)和各端清单，远端接线看 [Tests 工作流](../.github/workflows/test.yml)。带日期或候选版本的实测结论按当时提交和环境解读。
 
 ### 仓库作业回归要点
 
+- `node --test tests/stockcheck-transaction-lifecycle.test.js` 随 `npm run test:confirmed-audit` 执行。它通过实际盘点入口核对列表、总数和 PDA 任务的范围及参数、账面排除条件、正式版本、回放与失败后的连接收尾。拆分模块时须让测试替身沿真实依赖生效，禁止加载真实数据库连接。
+- `npm --prefix frontend run test:unit -- src/pages/pda/stockcheck.scan-ui.test.tsx src/pages/pda/stockcheck.recovery.test.tsx src/pages/pda/stockcheck-versions.test.ts` 检查扫码、冲突后保留本机输入、两种模式的待核对记录及跨仓隔离。
+- `npm run smoke:warehouse-masterdata` 先按仓创建同名区域，再验证货架不能选用异仓的同名区域。`npm run smoke:mainline` 为合成标签机临时绑定商品条码用途并按 ID 释放。`npm run smoke:audit-remediation` 独立校验跨仓新任务被拒，以及同一台电脑也无法领取、回报旧异仓任务。`npm run smoke:print-queue` 覆盖打印任务各 ID 路由的非法编号。
 - `npm run test:query-loop` 与 `npm run test:sorting-bin-handoff` 一起检查分拣格补分。多个仓只预查一次空格，空队列不查库，单仓失败后继续处理其他仓。销售或仓库取消任务后，只能在持有事务的一方完成提交和释放连接后补分。
 - `npm run test:security-scan-remediation` 包含期初库存同键续传。原批次处于待核实状态时可补齐失败行。核实中、已完成、已取消、待 ERP 确认、已确认待落账均须保留原批次，失败行不能计为成功。
 - `npm run smoke:security-scan-remediation` 与 `npm run smoke:audit-remediation` 分开验证非复核员建箱、复核员设备仓不匹配、盘点跨仓、设备缺仓和越权改仓。测试要检查具体错误码或持久化结果，避免只凭 HTTP 403 判断拒绝原因。
@@ -26,7 +111,9 @@
 
 ## 仓库守卫索引
 
-- 盘点状态完整性随 CI 的 `node tests/status-rules-integrity.test.js` 检查，已知状态含 4（待 ERP 确认）和 5（待 PDA 落账）。
+- 本机测试库的到期、归属和误删保护运行 `npm run test:local-test-db`。容器、卷、失败归档与启动钩子分别由 `npm run test:repair-smoke-instance-guard`、`npm run test:mysql8-dev-script` 验证。
+
+- 盘点状态完整性随 CI 的 `node tests/status-rules-integrity.test.js` 检查，已知状态含 4（待 PDA 审批）和 5（待 PDA 落账）。
 - 发版回归集合由 `npm run test:change-records` 校验命令及顺序。CI 中 `smoke:pda-audit-20261209` 紧随 `smoke:audit-2026-12-02`，覆盖收货与拣货分页、散件盒补盒、新标签确认、打包与退货的真实计量单位。移除该命令时集合校验必须失败。
 
 先从改动涉及的规则选命令，再核 `package.json` 和 GitHub Tests 工作流的实际接线。新增守卫须在临时副本中验证相应规则被破坏时会失败。规则入口守卫同时运行回归，覆盖项目覆盖文件、规则链的累计预算、兄弟目录独立计量、现行守卫命令及共享交接指南的仓库内链接。
@@ -34,8 +121,8 @@
 - 销售交接动作的逐词识别与 4000 字符边界由 `npm run test:agent` 验证。诊断参数、附件恢复分支和环境、镜像入口脚本所有者及模式由 `npm run test:audit-tooling` 内的部署资源守卫验证。用户管理的当前角色和范围子集由 `npm run test:permissions` 验证，正常委派操作另由 `npm run smoke:user-account-management` 通过独立测试库核对。
 - 分布类图表系列数必须有界（`TOP_SERIES_LIMIT = 8` + 其他 N 个）→ `npm run test:chart-series-limit`
 - 只读路径禁止 N+1；无扫码行的明细必须按 0 拒绝（fail-open 风险）→ `npm run test:query-loop`、`npm run test:warehouse-scan-closure`
-- `fail-loud` 错误不得被调用处吞成静默跳过 → `node --test tests/accounting-voucher-mapping.test.js`
-- 结账逐来源核原业务凭证净投影、零净利仍结平非零损益腿；实际资金/报销按分，正月额资产按实际末笔补尾 → `npm run test:accounting`（详见 `docs/finance-permission-time.md`、`docs/cash-cents-policy.md`；零月额资产政策未定，不追改历史）。
+- 验收手册中的脚本名、所属包及直接运行的测试文件由 `npm run test:agents-md-guard` 核对。动态矩阵项另对照工作流。
+- 进销存资金按分、订单金额尾差、账款相关锁序见 `npm run test:accounting`、`npm run test:finance-lock-order` 和 [金额口径](cash-cents-policy.md)。
 - 全仓默认策略写须原管理权限及当前不限仓；普通折扣退货同源净额累计，短装只结束本次任务，明确结束剩余采购才取消余量 → `npm run test:security-scan-remediation`、`npm run test:accounting`、`npm run test:inbound-edit`（详见对应财务、库存与业务主题文档）。
 - `logger.info/warn` 参数顺序必须是 `(msg, meta, module_)`，meta 是对象 → `npm run test:logger-args-order`
 - 前端业务日期一律走 `lib/dateTime.ts`/`lib/dateRange.ts`，禁止自拼 `getFullYear` 等 → `npm run test:frontend-date-source`
@@ -69,7 +156,10 @@
 
 - 销售/价格有效差异同事务留痕、仓库交接只读、打印目的与派机分开；未知结果复用原正文/键 → `npm run test:change-records`、`npm run smoke:change-records-owned`（详见 `docs/backend-api-sql-conventions.md`、`docs/verification-commands.md`）
 - 出库分岗用 `npm run smoke:role-segregation-pda` 核对管理员例外、岗位互斥、冲突授权和同仓读取。`npm run smoke:qa-role-upgrade` 校验迁移后岗位及完整权限集合。`npm run smoke:credit-override` 中的授信一致性用例覆盖真实仓员拣货、复核员复核装箱和仓员出库，打印回执采用模拟数据。
-- 库存作业边界与库房岗位隔离铁律（ERP 禁止直改物理库存、下架 `/warehouse-shipping`、全部物理容器写路由须同时挂载 `pdaOnly`、`pdaSessionRequired()` 强制绑仓与 `requirePdaExecution()` 校验岗位执行权，系统管理员保留全权且仍需有效设备会话、废止入口返回 410、改单 1A PDA 仅回报截停由 ERP 拍板、期初防漏扫与 ERP 审批、盘点/收货撤回/调拨差异两段式闭环）→ `npm run test:inventory-pda-boundary`、`npm run smoke:inventory-pda-boundary`、`npm run smoke:role-segregation-pda`（详见 `docs/inventory-transaction-invariants.md`、`docs/business-semantics.md`、`docs/finance-permission-time.md`）
+- PDA 共用设备登记、自动选仓、切仓吊销旧票、空仓票据与越仓拒绝由 `npm run smoke:pda-device-session`、`npm run smoke:role-segregation-pda` 和 `tests/audit-remediation-security.smoke.test.js` 覆盖。前端选仓交互见 `frontend/src/pages/pda/warehouse-selection.test.tsx`，票据和缓存见 `frontend/src/api/pda-session.test.ts`。
+- `npm run smoke:pda-device-session` 用同一双仓账号分别登录 ERP 和 PDA，核对缺票、刷新后改报桌面、列表与详情隔离、设备停用，以及固定仓换票和续期等待设备锁期间的撤权。`npm run test:frontend-unit -- src/api/client.pda-renew.test.ts src/api/pda-session.test.ts` 覆盖浏览器与 PDA 构建的请求头、并发换票、原仓校验及待选仓时禁止重放，并用分拣格自动分配核对两条 401 重试路径和换仓后迟到的结果。
+- 停用设备删除、权限与范围、重复提交、并发启用和旧凭据失效由 `npm run smoke:audit-remediation` 覆盖。菜单与删除确认见 `frontend/src/pages/settings/pda-devices/index.permissions.test.tsx` 和 `frontend/src/pages/management-query-errors.test.tsx`。
+- 库存作业边界与库房岗位隔离铁律（ERP 禁止直改物理库存、下架 `/warehouse-shipping`、全部物理容器写路由须同时挂载 `pdaOnly`、`pdaSessionRequired()` 强制会话指定单一作业仓与 `requirePdaExecution()` 校验岗位执行权，系统管理员保留全权且仍需有效设备会话、废止入口返回 410、改单 1A PDA 仅回报截停由 ERP 拍板、期初防漏扫与 ERP 审批、盘点/收货撤回/调拨差异两段式闭环）→ `npm run test:inventory-pda-boundary`、`npm run smoke:inventory-pda-boundary`、`npm run smoke:role-segregation-pda`（详见 `docs/inventory-transaction-invariants.md`、`docs/business-semantics.md`、`docs/finance-permission-time.md`）
 
 ## PR 必过检查与显式发布
 
@@ -91,75 +181,21 @@
 
 `npm run test:purchase-requisition-removal` 验证退役权限/状态机、旧审批配置直链拒绝、待办与回执边界；前端 `src/router/purchaseRequisitionRemoval.test.ts` 验证菜单/路由/业务跳转移除。采购规划、共享审批、独立采购与收货沿现有专项回归；真实数据库测试使用当批专属合成实例。日志与实测边界见本轮任务报告，不引用历史通过数字。
 
-## 小满接入与回归（2026-10-26）
+## 小满接入与回归
 
-`npm run test:agent` 包含历史任务续办核权、原话商品及单位核对、嵌套引用、两千条以外的库存和回执异常。精确商品列表及分页总数在限仓账号下另由 `npm run smoke:warehouse-scope` 访问实际 API 验证。
+当前入口为 `agent/src/tools/domain-write.js`。改动写入工具时，用下方现行套件核对工具顺序、原键、销售占库预览后指纹变化、撤销操作权限或仓库范围、首次确认进行中再次点击，以及完成后的重复确认。用合成数据离线执行，模型调用与客户环境另验。
 
-`npm run test:agent` 运行 `agent/test/*.test.js`，已接入 Tests CI 的 static job，位于后端依赖安装之后。使用 Node 22、合成模型/Flow 数据及真实回环 HTTP，验证业务图、当前权限与归属、请求边界、仓库筛选、数量政策、账款覆盖范围、候选接续、版本冲突、分页及原任务恢复；人物与交流范围回归区分极序讨论、实际业务请求和禁止的无关话题。正式 Express 包装另验当前认证/权限先于32KiB解析、当前仓库范围、成功信封、固定本机 Flow API、持久恢复与损坏文件保全、Docker 同后端镜像及私有卷配置；不读取本机模型配置或连接数据库。
+`npm run test:agent` 运行 `agent/test/*.test.js`。从 `v2-agent-loop.test.js` 核对会话续办和批量确认，从 `v2-security-and-policy.test.js`、`v2-r2-zod-contract.test.js` 和 `v2-wave1-hardening.test.js` 核对权限、参数、提案预检及响应。测试使用合成数据。真实模型、客户数据、打印和实物操作需另行验收。
 
-小满会话日志由 `agent/test/embedded-api.test.js` 复验正式路由下的无任务回复、跨账号隔离、续办与拒绝、服务重启、凭据过滤、写入故障和半行恢复。前端工作区用例核对新对话换号及历史重开。使用合成运行目录运行 `npm run assistant:conversations -- --data-dir <目录>` 查看汇总，再按汇总编号用 `--session` 复核逐轮记录。
+小满 2.0 的会话、提案和工具审计存放在 MySQL。管理员按[会话与工具审计复盘](xiaoman-conversation-review.md)核对有权限的脱敏结果。旧版文件日志命令和按岗位逐文件运行的评测已退役。
 
-岗位对话评测由同一命令发现。可单跑 `node --test agent/test/role-conversation.eval.test.js`，用 `XIAOMAN_EVAL_SPLIT=practice` 或 `XIAOMAN_EVAL_SPLIT=holdout` 选取样本集。素材覆盖认可夹具的全部 13 个岗位；每个场景跑规则和受控模型响应，未注入响应的样本走规则回退。断言任务状态、权限提示、查询仓、库存、候选、金额和正式写入次数，另验撤权回看、数量区间、库存故障与条件草稿改品或单位变化。真实模型使用合成样本单独对照，隔离测试库和浏览器单独验收。
-
-非标准输入可单跑 `node --test agent/test/input-variants.eval.test.js`，已由 `npm run test:agent` 收录。五岗位同题对照规则与受控错路由，检查语音转写、客户和商品简称、分店及仓库编号、缺项续办、引号边界与转发造成的零业务写入。正式回环 API 复验时使用已迁移的隔离 MySQL，按真实岗位权限、合成仓库和商品核对候选、跨仓拒绝与本人确认后单据唯一。
-
-多对象切换可单跑 `node --test agent/test/context-switch.eval.test.js`，已由 `npm run test:agent` 收录。五岗位用同题与受控错路由核对两张草稿、客户应收引用、仓库顺位、候选版本及歧义后的确认卡。隔离实库验收按任务编号及当前权限核对选中的对象、撤仓和跨账号，显式确认及重放后核对独立单据数量。工作区组件另验当前及上一条引用和确认请求的对应关系。
-
-冷会话和隔时续办可单跑 `node --test agent/test/history-resume.eval.test.js`，已由 `npm run test:agent` 收录。五岗位同题对照及持久化重开覆盖历史筛选、过期与价格漂移、撤权、旧版本、原回执身份和零重复写入。隔离 MySQL 验证重新认证和正式续办接口，浏览器验收实际刷新与退出重登。另检查收款已核销时旧确认入口失效。
-
-销售单交接可单跑 `node --test agent/test/sale-handoff.eval.test.js`，已由 `npm run test:agent` 收录。五岗位同题与多轮对照覆盖来源权限、单号追问、来源关联冲突、限仓及撤仓、仓库挂起和重用等待确认的占库。隔离 MySQL 校验正式创建、确认占库、派发后的仓库任务、关联应收及重复确认的写入次数。工作区组件校验只读结果按当前权限打开原单。
-
-跨班次交接同用该专项。检查同一原单复核在原任务，已完成的交接恢复前只给身份和复核标记，重开持久记录后同单去重，两个原单时仅追问销售单号。组件和浏览器分别校验刷新、重新登录及读失败时的当前结果。隔离 MySQL 正式 API 使用合成角色及人工注入的读取状态变更，核对跨账号拒绝、仓库范围变化、来源金额差和业务写入计数。
-
-交接异常同用该专项，覆盖五岗位看到的四类异常、处理责任、假解除、历史精度、权限变化、旧确认卡和原回执恢复。隔离 MySQL 用同批订单抢占及释放造成和解除真实缺货，连同挂起、待审批及应收差异状态复查同一原单，检查原版本拒绝及只补占一次。
-
-沿销售原单追查可单跑 `node --test agent/test/sale-trace.eval.test.js`，由 `npm run test:agent` 收录。覆盖五岗位分批实发、部分退货、分笔核销、来源冲突与续查。销售改单和财务 smoke 分别核对历史退货原单关联与同一收款单的原账款分录。隔离链路用正式出库、退货入仓、收款及核销接口回读数额和回执，浏览器检查原退货链接。
-
-从原收款单追查及分次续办可单跑 `node --test agent/test/receipt-allocation.eval.test.js`，由 `npm run test:agent` 收录。对照五岗位的规则和受控错路由，检查逐单金额、分录归属、缺项追问、撤权、旧预览和原回执。 `npm run smoke:finance` 在隔离 MySQL 核对第二笔账款过期时整次回滚，以及合法分配同键重放只落一次。正式小满 API 另验事务复核期间的并发变化，浏览器复核两张销售单的金额和确认卡。
-
-同单并发续办用小满销售交接、收款核销、月结、退款和正式传输套件中名称含「同单续办」的回归。覆盖五岗位、原单号消歧、已办与原回执的区分、过期版本、已新增核销分录及未知响应。工作区组件回归覆盖过期卡和 408 核对入口。隔离 MySQL 正式 API 用两账号同时确认同单，记录库存净变动、收款分录、原请求回执及越权拒绝。
-
-撤回后的续办回归在小满销售交接、收款核销及月结套件中以「撤回续办」筛选，覆盖五岗位、部分和全量释放、同源负向分录、独立退款、重办与原回执重查。另运行普通销售回执和工作区组件专项。隔离 MySQL 通过正式接口执行占库、全量及部分释放、退款和重新核销。没有正式核销冲回写入口的历史形态在专属测试库使用合成负向分录验收读取。
-
-同单多轮对照以「多轮撤回」筛选销售交接、收款核销和月结的评价用例。确认旧预览后另一个经办人先重占再释放，或收款单新增相抵分录，分别用隔离库验证数量及余额回到原值时仍拒绝旧确认。财务锁内分录校验守卫随原会计套件运行，反向移除校验应使该拒绝断言失败。
-
-客户月结及分次收款可单跑 `node --test agent/test/monthly-reconciliation.eval.test.js`，由 `npm run test:agent` 收录。五岗位按规则和受控错路由对照确认状态、原收款分录、逐单金额差异、缺项追问和续办。 `npm run smoke:finance` 验证未落入本次分配的账款变化也阻止核销、老账顺序和原键重放。正式小满 API 用隔离 MySQL 复核跨账号、同名不同客户、半途并发写入和已提交应答丢失。浏览器核对月结预览上两个来源单号及逐单金额。
-
-销售退货后应收与退款可单跑 `node --test agent/test/return-finance.eval.test.js`。五岗位对照退货实物及冲减、原收款和月结、部分退款、权限及仓库变化。 `npm run smoke:refund-orders` 覆盖实际退款锁内拒绝旧账款预览、同键回执及唯一出账。隔离正式 API 跑销售发货、退货质检上架、月结核销和分次退款，复核最后一次重查后的账款变化、应答丢失和旧任务重放。浏览器核对退款确认卡涉及的单据、账户、日期及金额。
-
-客户退款跨期补录可单跑 `node --test agent/test/cross-period.eval.test.js`。五岗位分别验证期间解释、补号、权限和受控错路由。隔离 MySQL 复核 `tests/finance-backfill-approval.smoke.test.js`、`tests/finance-period-guard.smoke.test.js` 及 `tests/finance-period-lock-order.smoke.test.js`，并以正式小满 API 对照闭期原凭证、付款日期、原审批月份、重复确认和原键恢复。浏览器检查补录卡显示的实际业务日期、调整凭证期间和待审批状态。
-
-复合请求和失败续办可单跑 `node --test agent/test/composite-conversation.eval.test.js`，已由 `npm run test:agent` 收录。按五岗位比较规则与受控错路由，检查步骤顺序、未执行标记、候选续接、持久进度、重新核验权限和原条件。真实回环 API 可注入库存读取 503、提交后响应丢失、回执及详情暂不可读，再用同一任务续办并核对业务写入次数。
-
-小满多轮同题对照可单跑 `node --test agent/test/multiturn.eval.test.js`，已由 `npm run test:agent` 收录。对照销售主管、客服专员、财务专员、仓库作业员及只读查看的规则和受控模型结果。检查原任务与行数据、当前仓库范围、改口与换话题、单位核对、候选作废、旧版本拒绝及预览前零业务写入。页面更换当前记录的回归沿小满组件单测。
-
-一线口语和粘贴单号评测可单跑 `node --test agent/test/workplace-language.eval.test.js`，由 `npm run test:agent` 收录。环境变量 `XIAOMAN_WORKPLACE_SPLIT=holdout` 可仅运行保留样本及独立边界回归。样本使用拟真表述与合成单据，按五岗位分别核对首轮准确获取、额外追问、错误目标、授权与业务写入。孤立编号、两单冲突、独立金额和客户转发设负例。
-
-小满客户身份与只读经营查询可单跑 `node --test agent/test/read-only-operations.test.js`，已由 `npm run test:agent` 收录。断言模型缩短客户名时恢复原话、按岗位调用和过滤来源、仓库作业队列、退货聚合与详情、收款单金额解释，以及历史撤权和零业务写入。真实模型使用合成问句独立对照，正式 API 和浏览器在独立测试库验收。
-
-同一释放或冲回批次跨同事分次续办由五岗位对照及 `tests/ordinary-sale-receipt.test.js`、`tests/payment-tail-allocation.test.js` 守卫。隔离 MySQL 用不同账号和正式接口核对各次办理、原批剩余及锁内回执变化。历史冲回复用合成分录。 多批交叉续办还覆盖五岗位按序号和稳定编号选择、单独关闭的原批、同序号、缺失候选以及另一批抢先确认后的原批重预览。 回执疑点专项核对已圈定原批的缺失与金额错配、跨批冲突、无可信归属、锁内发生证据变化及恢复原回执。 更正专项还覆盖更正前后同一回执锚点、同事期间办理、单方更正仍待核、批次余量不变时锁内旧证据拒绝、已提交原键改归后恢复。正式 API 验收中的更正由隔离夹具将同一事件和对应回执一致更新模拟。 再次更正专项覆盖同一回执先改归、撤回、再改回，统计同事期间的有效补办，并验证时间戳和业务量均相同时旧卡仍由原事务拒绝。迁移 301 随现有迁移编号及严格对账检查执行，复跑 DDL 验证幂等。
-
-同单多笔回执交叉更正可用 `node --test --test-name-pattern=交叉更正 agent/test/sale-handoff.eval.test.js agent/test/receipt-allocation.eval.test.js tests/ordinary-sale-receipt.test.js tests/payment-tail-allocation.test.js` 复验。五岗位执行带原单号的单轮及交叉切换回执的多轮对照。后端覆盖多笔冲突、倒序关联、超出原批、同批其他有效办理，以及按具体编号缩小待核范围。隔离 MySQL 复验用合成回执更正和撤回，补占及核销走正式接口，同时验证余额相同时旧预览仍被事务拒绝。
-
-部分核清后续办可用 `node --test --test-name-pattern=部分核清 agent/test/sale-handoff.eval.test.js agent/test/receipt-allocation.eval.test.js` 复验。五岗位对照同事部分补办与全部补办、在两笔回执间切换、再次冲突及权限。隔离 MySQL 用不同账号完成期间补办，核验旧卡分别在提交前与正式事务内被拦、重复确认零新增和仍有余量的其他批次不被自动选中。
-
-已完批改归可用 `node --test --test-name-pattern=完批改归 agent/test/sale-handoff.eval.test.js agent/test/receipt-allocation.eval.test.js tests/ordinary-sale-receipt.test.js tests/payment-tail-allocation.test.js` 复验。五岗位覆盖待核回执恢复与改归已满批。后端覆盖保留可证办理、超量额、无成功回执不能缩小待核范围及多人修订共同待核。隔离 MySQL 验证同秒且库存与账款未变时，正式事务仍拦截旧卡，恢复后只按原批重新预览。
-
-部分超额更正可用 `node --test --test-name-pattern=部分超额修正 agent/test/sale-handoff.eval.test.js agent/test/receipt-allocation.eval.test.js` 复验。五岗位覆盖仍超额、证据一致的部分撤回和改归。另验其他回执解除超额、当前回执临时缺失和原批金额下调但改归未证实。隔离实库模拟改归及回执暂缺，用正式接口执行同事补办与新预览确认。部分金额变更在隔离库回滚探针中核验正式读取逻辑。
-
-分次改归多批可用 `node --test --test-name-pattern=分次改归多批 agent/test/sale-handoff.eval.test.js agent/test/receipt-allocation.eval.test.js` 复验。五岗位覆盖同组已补完、待核、有无另一可办批、同单但组外有余量、缺少回执范围和明确选批。隔离 MySQL 在确认预检和业务提交之间用同事账号补满，随后验证旧卡 409、待核回执核实后只给相应批次出新卡。
-
-满批重开并核清可用 `node --test --test-name-pattern=满批重开并核清 agent/test/sale-handoff.eval.test.js agent/test/receipt-allocation.eval.test.js` 复验。五岗位覆盖两批可办、部分撤回的回执仍有疑点、原批指代和后续改归。隔离 MySQL 在一笔夹具事务中模拟合成历史记录部分撤回及另一笔核清，再用正式接口验两批余量、预览失效、并发同事补满、跨账号确认拒绝和重复确认零新增。
-
-多批口语可用 `node --test --test-name-pattern=多批口语对照 agent/test/sale-handoff.eval.test.js agent/test/receipt-allocation.eval.test.js` 复验。销售、客服、财务、仓库作业员和只读账号对照直接查询、口语重查和指定批次预览，另验暂缓、切单、撤权和同一待核回执只追问一次。隔离正式 API 分别复跑口语和原问法，沿同一原单和正式写事务验预览与回执。
-
-小满占库与核销确认卡在 `agent/test/receipt*.test.js`、`agent/test/monthly-reconciliation.eval.test.js` 及 `frontend/src/components/agent/AgentWorkspace.test.tsx` 核对整数分来源、小数占库、原单入口权限和过期重查。浏览器可用合成销售与财务账号复验预计差额及直接打开正式原单，预览和查看产生的业务写入为零。
+2026-10-26 以来的历史评测设计可从 `git show 46a04fd8:docs/verification-commands.md` 的“小满接入与回归”查阅。复验跨班交接、续办、部分核销、改归或撤权时，按现行权限准备合成单据，逐笔核对原单、剩余金额、实际写入次数和回执。旧报告不代表现行套件仍逐项覆盖。
 
 `npm --prefix frontend run test:unit -- src/components/agent/AgentWorkspace.test.tsx src/router/assistant.test.ts` 验证实际大页面、当前用户任务恢复、候选选择、改量唯一预览、账户选择、两段确认、旧版本回读、未知结果、读取失败与登录会话隔离；这些文件也由 Tests CI 原前端全量单测入口覆盖。前端另执行 lint、`./frontend/node_modules/.bin/tsc -p frontend/tsconfig.app.json --noEmit` 和 build；路由/KeepAlive/登录落地需补相关回归，UI 约定由 `test:frontend-conventions` 校验。真实模型、本地 API/GUI 和未验范围见 `local-preview-acceptance.md`。
 
 `npm --prefix frontend run test:unit -- src/api/assistant.test.ts src/api/client.refresh.test.ts` 使用真实 Axios 与合成 adapter，核对浏览器相对 API、Electron 绝对 API、原确认同服务器续期、网络失败不改址重放、换服务器/换用户的迟到结果及旧服务器401不续期或登出。组件另覆盖传输状态0进入原任务恢复。修改共享续期边界后须运行前端全量单测；样式沿既有 `src/lib/textWrapping.test.ts`，不能新增标题截断豁免。
 
-2026-10-14 云端 0.13.5 候选夹具维护：`test:return-payment-lock-order` 显式注入真实 `cashMoney` 并补齐原账款余额；旧锁顺序、金额与事件断言保留，另检查原始 DECIMAL4 绑定。`test:expense-pay-backfill-integration`、`test:party-profile` 与 `test:disposal-handling` 补齐新增现金行读取、真实仓库范围和普通销售冻结金额依据；未知 SQL/依赖继续拒绝。处置目标夹具使用真实净额模块、不可变合成成交快照和原已发应收，补断言关闭剩余后应收及原快照不变，不能用空 money guard 代替。
+2026-10-14 的退货锁序夹具仍在 `tests/return-payment-lock-order.test.js`，现由 `npm run test:purchase-return-lock-budget` 运行。客户供应商和处置使用 `npm run test:party-profile` 与 `npm run test:disposal-handling`。当时的跨期补录已退役。
 
 云端 `umask 077` 下，`test:mysql8-dev-script`、`test:repair-smoke-instance-guard` 明确设置自己新建的假文件权限，保留宽权限负例；`smoke:nginx-headers` 仅让该测试新建的公开合成静态文件可由 Nginx worker 读取，不修改真实凭据、系统权限或全局 umask。前端全量测试的登录、工作区返回及异步按钮夹具与当前生产状态对齐；半分历史值同时断言“待核”，不改写金额。上述均不代表真实数据库闭环、实际浏览器或此前受阻探针已验。候选状态及发布阻塞见 `docs/runbooks/cloud-release-0.13.5-2026-10-14.md`。
 
@@ -248,7 +284,7 @@ npm run test:permissions
 |---|---|
 | 库存、状态、并发主链路 | `npm run smoke:mainline`、`npm run smoke:concurrency-guards`、`npm run smoke:p0-regression`、`npm run smoke:p1-regression`、`npm run smoke:fulfillment-credit`、`npm run test:integration` |
 | 销售改单、预计库存 | `npm run smoke:sale-adjustment`、`npm run smoke:atp` |
-| 财务、会计 | `npm run smoke:finance`、`npm run smoke:accounting`、`npm run smoke:accounting-period`、`npm run test:accounting` |
+| 日常财务与发票 | `npm run smoke:finance`、`npm run smoke:prelaunch-finance`、`npm run test:accounting`、`npm run test:loop-closure-guards` |
 | 退款、处置、授信 | `npm run smoke:refund-orders`、`npm run smoke:disposal`、`npm run smoke:credit-outbound` |
 | 权限、设备与认证审计 | `npm run test:permissions`、`npm run smoke:warehouse-scope`、`npm run smoke:pda-device-session`、`npm run smoke:auth-session-remediation` |
 | 打印、标签 | `npm run test:label`、`npm run test:print`、`npm run test:print-purge`、`npm run test:print-barcode-void`、`npm run smoke:print-queue`、`npm run smoke:print-template-preview`、`npm run smoke:print-barcode-void`、`npm run smoke:print-barcode-void-receipt` |
@@ -289,6 +325,15 @@ npm run test:permissions
 
 ### 独立测试库
 
+**日常本机回归**用 `npm run dev:test-db -- smoke:mainline smoke:party-ledger`。先加载项目开发环境，确保本机 Colima 的 `flowcube` 已启动且有 `mysql:8.0` 镜像。只需虚拟机时可用 `colima start flowcube --activate=false`。这条回归命令新建单独的 MySQL 实例、数据卷、合成夹具和下载目录，使用随机回环端口。相同库名要求的套件可以串行运行，任一失败即停。需要独立数据的套件分开调用，例如 `npm run dev:test-db -- test:integration`。
+
+采购和应收修复仍用 `npm run repair:smoke-ephemeral`。已有 `-owned` 的专项使用各自入口。塑料盒和装箱系列同时校验固定库名与 3307 端口，沿用 `regression-plastic-box` 独立环境。混入这些用例时，整批会在建库前拒绝，不会回退连接本机的 3307。浏览器、外部服务与后端转发命令仍按各自说明执行。直接调用 `npm run smoke:...` 或手工建库时，调用方仍负责原环境。禁止根据库名后缀、日期或磁盘占用推断归属。
+
+- 结束时，脚本回收本批容器、命名卷、归属文件和下载目录，并验证结果。不会枚举删除旧数据库或清理其他 Docker 资源。挂载或数据目录异常时保留现场。强制断电或进程被强杀可能留有资源，须另行核对。
+- 建库并确认归属后，本机任务失败会先把该库导出到 `~/.config/flowcube/test-db-failures/`，再回收实例。只保存退出时的数据库内容，已被用例回滚的操作不在快照内。导出失败会报告并保留测试失败码，仍按原流程释放临时实例。CI 不留快照。
+- 快照按归档时间保留 7 × 24 小时。下次运行上述实例脚本或 `npm run dev:mysql8` 时，核对文件名、所有者、权限、修改时间、链接数和 SHA-256，符合条件才删除。无常驻进程。Docker 数据分区使用率达到 80% 时只读展示占用，保留期不变。
+- `npm run dev:test-db:clean -- --dry-run` 预览到期文件，`npm run dev:test-db:clean` 执行同一规则，不需要启动 Docker。排查失败时只将校验匹配的单库 SQL 快照解压导入另一个任务专属空库，禁止导入共享库。
+
 运行涉及数据库的测试前确认连接目标、实例归属与清理行为。公共 `tests/helpers/testEnvironment.js` 要求 `NODE_ENV=test`、显式回环 `DB_HOST`、合法 `DB_PORT`、`DB_USER`、`DB_PASSWORD` 和测试库名。详情见[测试环境校验](../tests/helpers/testEnvironment.js)。新数据库测试复用这项校验。
 
 用 `FLOWCUBE_TEST_ENV_FILE=/绝对路径/.env.test` 加载测试专用配置，或显式导出本任务核实过的测试变量。测试配置文件必须命名为 `.env.test`，命令行环境优先。确认连接目标后再迁移或执行用例。需要启动应用时另设可写的 `APP_UPDATE_DOWNLOADS_DIR`。
@@ -328,7 +373,7 @@ npm run test:permissions
 列表导出筛选透传回归：`npm run test:export-filters`（static job，2026-09-27 新增）——从每个列表接口 `findAll` 的函数签名解析出它支持的筛选键，断言对应的导出函数把其中**每一个**都原样透传，纯离线（stub `findAll`，不连数据库）。判定依据是「列表接口支持什么」而非「导出实现里写了什么」。同时 `smoke:prelaunch-scope-export` 的导出循环补了同一断言（真实服务 + 真实库）。背景：对账单与收付款单导出曾只透传 `type/status/keyword`，页面筛了往来方/单号/日期/金额却拿到全量；旧循环恰好只断言了 `keyword`（当时唯一被正确透传的参数），故缺陷长期不可见。
 
 
-发布页面脚本回归由 `npm run test:browser-smoke` 执行。先用 `npm ci --prefix scripts/browser-smoke --ignore-scripts` 安装锁定依赖，再用 `node scripts/browser-smoke/node_modules/playwright-core/cli.js install chromium` 安装匹配浏览器。测试使用真实 Chromium 和随机回环端口夹具，覆盖 ERP/PDA、受限权限、错页、对账重定向失败及进程退出。旧地址由共用路由注册提供，实际 HashRouter 保留查询参数的行为由前端路由测试覆盖。此套件在 Tests CI 的 `browser-smoke-runtime` 中使用本地合成数据。
+发布页面脚本回归由 `npm run test:browser-smoke` 执行。先用 `npm ci --prefix scripts/browser-smoke --ignore-scripts` 安装锁定依赖，再用 `npm --prefix scripts/browser-smoke run install:chromium` 安装匹配浏览器。测试使用真实 Chromium 和随机回环端口夹具，覆盖 ERP/PDA、受限权限、错页、对账重定向失败及进程退出。旧地址由共用路由注册提供，实际 HashRouter 保留查询参数的行为由前端路由测试覆盖。此套件在 Tests CI 的 `browser-smoke-runtime` 中使用本地合成数据。
 
 发布工具离线回归由 `npm run test:audit-tooling` 验证页面运行时、HTTPS 归档验证与回退，以及 main、PDA 和桌面 tag 的顺序。`npm run test:release-tooling` 覆盖下载流的 SHA256、404、损坏包和缺摘要。CI 浏览器夹具使用 `ubuntu-24.04`，与固定 Playwright 版本的 Noble 发布验收镜像一致。工作流语法可用 `actionlint -shellcheck=''` 核对。线上可用 `npm run release:verify -- --origin https://<生产域名>` 下载并校验两种安装包，每包最多 120 秒。
 
@@ -343,7 +388,7 @@ AST 文案和数量覆盖守卫依赖 frontend 的 TypeScript，必须在安装�
 
 - `npm run smoke:audit-remediation`：独立测试库上的授信、角色、仓库授权、打印动作与 PDA 设备事务/待办/分页验证。
 - `npm run smoke:user-account-management`：独立测试库上的真实 HTTP/MySQL 账号改名权限、重名拒绝及新旧账号登录回归；已接入 Tests CI。
-- `npm run smoke:accounting-sale-period`：销售实际出库期间、旧累计根、闭期冲突、人工红冲、自动修订及来源完整性。
+- `npm run test:sale-commercial-money` 核对商业销售的金额规则。原销售期间凭证及红冲专项随专业会计下线。
 - `npm run test:dirty-navigation`：真实 Chromium 的 file URL、延迟挂载工作区、确认/取消和重复历史遍历；需 `agent-browser@0.36.0` 与其 Chromium，命名会话由脚本 finally 关闭并验证退出。CI 安装依赖并运行。
 - `npm run smoke:qa-followup-browser`：真实 Chromium 使用合成扫码响应，验证拣货、分拣和库存查询拒绝后保留原码、恢复焦点并全选，重复提交只发一次。分拣错误必须在当前视口内紧邻扫码框上方，拣货与库存查询保留标题下的反馈断言。
 - `npm run smoke:nginx-headers`：需要 Docker，可通过 `DOCKER_CONTEXT` 选择本机环境；使用独立命名容器，不连接业务数据库。
@@ -396,7 +441,7 @@ Tests CI 的 `regression-plastic-box` job 使用独立 MySQL 8 service（**映�
 ### 2026-09-29 批 B（B1+B2）：扫盒取货 + 独立取货标签
 
 `npm run smoke:plastic-box-pick`（`tests/plastic-box-pick.smoke.test.js`，**17 项断言**）：与批 A 同一专库/回环约定，在同一 CI job `regression-plastic-box`（**3307 service**）内**顺序执行**，不另造 job。
-覆盖：扫盒取货生成**本任务锁定的新 `I`**（盒减量、PICK **只落新 I** 且 `source_container_id=盒`、库存守恒）、同键重放不重复、合法第二次取货、取 1 个（散件模式）、超盒存 / 超未拣量 4xx 零副作用、旧「扫整件 I」路径不回归、**范围与设备仓校验覆盖重放**、取货标签 `pick_label`/模板 type 11 入队与变量**取自 PICK 行**、批次日期继承（单批继承真实值 / 混合全空）、**补打实跑**（用途仍 `pick_label`、容器量与 scan 数不变）、**两类打印降级**（无可用打印机 / 渲染失败各留 `status=3` 且业务已提交）、type 11 模板保存即默认且**实际渲染生效**。
+覆盖：扫盒取货生成**本任务锁定的新 `I`**（盒减量、PICK **只落新 I** 且 `source_container_id=盒`、库存守恒）、同键重放不重复、合法第二次取货、取 1 个（散件模式）、超盒存 / 超未拣量 4xx 零副作用、旧「扫整件 I」路径不回归、**范围与设备仓校验覆盖重放**、取货标签 `pick_label`/模板 type 11 入队与变量**取自 PICK 行**、批次日期继承（单批继承真实值 / 混合全空）、**补打实跑**（用途仍 `pick_label`、容器量与 scan 数不变）、**两类打印降级**（无可用打印机 / 渲染失败各留 `status=3` 且业务已提交）、已有可用模板时新建 type 11 不会改变默认，显式设为默认后核对实际渲染并还原。
 套件**自建夹具逐笔登记**并在 `finally` 合法取消 + 归还，且**核对** `task.status=8` 与自身锁定容器为 0——任何失败计入 `failed` 并自然 `exit 1`。
 **未验**：GUI、物理打印、减量/归还后的补打恢复（留 B4）。
 
@@ -640,7 +685,7 @@ Root自行Node22运行新守卫24/24、自然exit0（`/tmp/c2-root-cleanup-guard
 
 ### C2 第二批销售前端专项（2026-10-02）
 
-在 Node22 环境，当前商业销售组件/API风险用例可用 `cd frontend && npm run test:unit -- src/pages/sale/commercial src/hooks/useCommercialSale.test.tsx src/api/sale-commercial.test.ts src/router/sale-commercial.test.ts`；均使用纯组件和 API mocks，不需数据库。覆盖共享组件整车预览、缺货仍可保存、四位包装依据、默认普通客户变价与人工/旧套保护、原单初始化/改单头只读、409 保草稿/复制竞态、408 原体原键冻结、双标签及端点/账号代次迟到隔离、商业派发确认与历史桥、客户打印新四位/旧两位与关闭包装口径、原履约事项动作/日期入口和固定来源、局部返回放弃确认、整数基本单位与辅助单位区别、头部普通默认缓存/API兼容和套销售读取/地址维护迟到来源拒绝。bootstrap 外国 kit 缓存只能触发 owned 重读，不能直接初始化编辑器。
+在 Node22 环境，当前商业销售组件/API风险用例可用 `npm --prefix frontend run test:unit -- src/pages/sale/commercial src/hooks/useCommercialSale.test.tsx src/api/sale-commercial.test.ts src/router/sale-commercial.test.ts`；均使用纯组件和 API mocks，不需数据库。覆盖共享组件整车预览、缺货仍可保存、四位包装依据、默认普通客户变价与人工/旧套保护、原单初始化/改单头只读、409 保草稿/复制竞态、408 原体原键冻结、双标签及端点/账号代次迟到隔离、商业派发确认与历史桥、客户打印新四位/旧两位与关闭包装口径、原履约事项动作/日期入口和固定来源、局部返回放弃确认、整数基本单位与辅助单位区别、头部普通默认缓存/API兼容和套销售读取/地址维护迟到来源拒绝。bootstrap 外国 kit 缓存只能触发 owned 重读，不能直接初始化编辑器。
 
 受影响旧回归包括 `src/pages/sale/form`、`src/components/shared/OrderFulfillmentPanel.test.tsx`、`src/components/shared/OrderFulfillmentPanel.handoff-refresh.test.tsx` 、`src/components/finder/CustomerFinder.test.tsx` 和 `src/lib/printTemplatePreview.test.ts`。类型检查仍须 `tsc -p tsconfig.app.json --noEmit`，对改动路径执行 scoped ESLint。本批未跑全量构建/全量回归，留给本批集中验收；组件通过不是 GUI、生产、真机或物理打印证据，第三批来源退货与持久化原请求查询也未完成。
 
@@ -752,9 +797,9 @@ npm --prefix frontend run build:pda
 
 正常Chrome验证本批代表流程及原查询保持，正常GET核受控金额/状态与基线一致；B3是键盘扫码，箱贴只模拟原客户端回报。PDA构建、队列回执和手工运单不能代表真机、实际出纸和官方承运商。发版前仍须跑对应后端及整体回归并现场验收，不把本轮前端全量绿当所有既有C2/C4流程已验收。
 
-### 2026-10-03 C2/C4 财务及受控跨期专项
+### 2026-10-03 C2/C4 财务及受控跨期专项（历史）
 
-`npm run smoke:product-finance-period`（`tests/product-finance-period.smoke.test.js`）接入 Tests CI 的 `prelaunch-regression` 独立矩阵项 `product-finance-period`：每项启动自己的全新 MySQL、完成迁移后单独运行，避免公司级凭证生成/结账扫到共享回归夹具。显式独立测试库、随机回环 HTTP 端口、自有商品/仓库/账号/PDA会话/打印绑定与现金账户，不借既有库存、不全表清理；所有出库、质检上架、资金登记、采购退货、结账/补录审批及凭证生成都走真实 HTTP。直接建基础合成主档，不强写业务 status、paid 或退货执行事实。本地运行与 CI 接线是两类证据，未据此声称远端 CI 已通过。
+以下为迁移 319 以前的验收记录。原跨期专项、测试文件和同名 CI 矩阵已撤下。现行日常财务从 `npm run test:accounting`、`npm run smoke:finance` 与 `npm run smoke:prelaunch-finance` 开始，勿将其结果当作旧凭证或结账验证。
 
 C2：套价100、原数量3/毛额300/折扣30.0101，真实分两批各发1，净应收89.9966→179.9933，会计收入90与89.99、原成本各22。关闭剩余头额保留已发毛额200，应收仍179.9933，原毛额/折扣依据不变；第一批组件2件分两次真实退1，独立字面预期核实际实收行的四位财务净退款35.9987与35.9986，累计来源毛退款80/净退款71.9973，应收143.9946→107.9960及HTTP回读一致；两次会计凭证按现行两位口径各冲36与原成本7。自有商品主档成本改成99后仍用原 `cost_snapshot=7`。核已闭出库月原收入/成本凭证及分录在后批出库、关闭剩余和后期退货之后不漂移；重复生成不新增/修订。
 
@@ -774,9 +819,9 @@ SPEC补强的反向验证仅在专属测试进程加载临时变异器，未修�
 
 旧门禁自然红为6项中2项误判包装函数缺少直接尺度调用；修正后8/8自然通过，既有数量精度与销售单位最小行为回归26/26通过，生产 `unitConversion.js` 未改。委派、原量/换算量 guard、两个批量 precision 及两个批量 delegate 共7个独立来源移除变异均自然 exit1（`/tmp/qty-precision-coverage-mutant-*.log`）；用进程内来源替换保留其他入口/导入/helper，不改产品文件。守卫内另逐项核删除、改名、注释伪装会失败；这些静态和行为证据不代表数据库、全量回归或远端 CI 已通过。
 
-### 2026-10-03 普通销售收入折扣测试夹具同步
+### 2026-10-03 普通销售收入折扣测试夹具同步（历史）
 
-`npm run test:sale-revenue-discount` 的七个原场景继续调用真实 `buildSaleRevenue` 和出库期间投影；普通单夹具显式标记 `commercialModel: null`、提供物料商品/仓库字段，并对已确认商业派发金额查询返回空行。未识别的查询仍抛错，原净折扣、分批比例、税额、借贷平衡和零额凭证断言均未改。原七项因桩未支持 `sale_dispatch_groups` 查询自然 exit1，补齐后七项自然 exit0；相关 `test:accounting` 11项与商业出库会计规则3项自然通过。这是测试夹具契约失配，不是本轮修正了产品收入金额。
+原收入凭证折扣专项随专业会计下线。当时七个场景调用真实 `buildSaleRevenue` 和出库期间投影；普通单夹具显式标记 `commercialModel: null`、提供物料商品/仓库字段，并对已确认商业派发金额查询返回空行。未识别的查询仍抛错，原净折扣、分批比例、税额、借贷平衡和零额凭证断言均未改。原七项因桩未支持 `sale_dispatch_groups` 查询自然 exit1，补齐后七项自然 exit0；相关 `test:accounting` 11项与商业出库会计规则3项自然通过。这是测试夹具契约失配，不是本轮修正了产品收入金额。
 
 反向验证仅在测试进程内替换来源：去掉净额折扣后六项自然失败；去掉税额夹取时超额税场景被金额非负守卫拒绝，另将超额税错误置零时原销项税额断言直接以 `0 !== 10` 失败，均 exit1。正常、原红及变异证据分别位于本机 `/tmp/flowcube-revenue-stub-*.log`；产品字节未改，未跑数据库、GUI或整批全量，不作为发布证明。
 
@@ -1130,9 +1175,9 @@ node --test --test-concurrency=1 tests/go-live-runtime.smoke.test.js
 
 `npm run smoke:go-live-owned` 使用 `repair-smoke-ephemeral.sh --go-live` 新建本批专属 MySQL 实例，全量迁移后调用 `smoke:go-live-runtime`，再以 `FLOWCUBE_PARTY_PROFILE_MYSQL_PROOF=1` 调用既有 `test:party-profile` 验证 278/281 已知旧电话形状与重复执行；真实 DDL 只落在完整归属证明后的本批随机 scratch schema，未知形状保持，精确清理。两项继续通过原实例归属门并在退出时清理核实；后者不能直接用于共享 3307。未知参数在任何 Docker 操作前拒绝。Tests CI 独立 go-live-owned job 和 `test:go-live-runner` 保证可达及归属边界。
 
-`npm run test:expense-pay-backfill-integration` 覆盖费用付款闭期/申请/借用事务、固定首次批准日重试和 smoke 精确清理；`smoke:expense-pay-period-guard` 为真实资金回归。`smoke:operation-alerts` 只在当前独立测试库创建随机事务夹具并回滚，不发机器人。新增 PDA 塑料盒 HTTP 场景接入 `smoke:security-scan-remediation` 中的 scope 测试。
+费用付款闭期、申请及补录检查随专业会计下线。`npm run smoke:operation-alerts` 使用独立测试库，相关 PDA 塑料盒场景见 `npm run smoke:security-scan-remediation`。
 
-首轮 UTC MySQL 批准日故障后的 timezone 接线：`test:expense-pay-backfill-integration` 已包含离线 `tests/db-session-timezone.test.js`，覆盖新连接会话时区、getConnection/query/execute 等待初始化、初始化失败销毁连接及预算超时无业务 SQL。`smoke:expense-pay-period-guard` 先执行 `node --test tests/db-session-timezone.smoke.test.js`，成功后才执行原费用期间 HTTP/MySQL 套件；Tests CI 的原费用期间步骤因此实际可达该 smoke。`smoke:go-live-runtime` 使用 `node --test --test-concurrency=1` 串行执行 timezone 与原 go-live 两文件，继续由 `smoke:go-live-owned` 的专属实例 runner 调用，不能直接用于共享 3307。
+会话时区初始化及失败处理使用 `npm run test:db-session-timezone`。真实时区连接验证在 `npm run smoke:go-live-owned` 的本批专属实例中执行，禁止转向共享实例。
 
 共享 `smokeTestKit` 的夹具池也须初始化北京时间会话：只配置 mysql2 的 `timezone:'+08:00'` 不会改变 SQL `CURDATE()`；UTC 默认实例中，仪表盘夹具的到期日会比应用账龄池少一天。`createDbPool` 保留显式测试环境与独立池、客户端时区和原关闭契约，新连接等待 `SET SESSION time_zone='+08:00'` 成功后才借出，失败销毁且不执行业务 SQL；最后复用 `boundPoolAcquisition` 覆盖 getConnection/query/execute，默认 5 秒等待包含初始化，迟到连接归还而不继续执行业务。既有 timezone 离线套件加载真实应用/夹具池工厂，仅替换 mysql2 传输层，核 UTC 日/月界、三入口等待/拒绝/超时和独立池生命周期。共享池修前有效反证为 12 通过/11 失败，修后 23/23；仪表盘保留原 `[1,1,2,1,1]` 到期分布与产品算法，真实专属 MySQL 复验由发布主任务统一执行，离线结果不代替它。
 
@@ -1168,7 +1213,7 @@ GUI数据库只读核对日志 `/tmp/flowcube-kit-profile-gui-db-proof.log`，�
 
 ### 2026-10-10 收货新建防重复专项
 
-沿 `npm run test:inbound-edit` 新增创建事务及原回执身份/schema守卫，保持原CI入口。前端全量 `npm run test:unit`，重点为 `useInboundTaskCreateRecovery.test.tsx`、`create.freight.test.tsx` 和 `inbound-tasks.edit.test.ts`：原body/key、WebCrypto指纹、重挂、主动查询/双查询原键重试、未知错误、首发rollback、终态清理、隐藏晚响应及账号/端点/权限隔离。
+沿 `npm run test:inbound-edit` 新增创建事务及原回执身份/schema守卫，保持原CI入口。前端全量 `npm --prefix frontend run test:unit`，重点为 `useInboundTaskCreateRecovery.test.tsx`、`create.freight.test.tsx` 和 `inbound-tasks.edit.test.ts`：原body/key、WebCrypto指纹、重挂、主动查询/双查询原键重试、未知错误、首发rollback、终态清理、隐藏晚响应及账号/端点/权限隔离。
 
 真实创建扩入同一 `npm run smoke:inbound-edit-owned`，归属门和清理不变。五个API连接在真实PO/operation_requests锁等待后断言唯一头/来源行/created事件/成功回执；代理吞掉已commit的201并断连接，再查原回执/同键重放；合成触发器使回执写失败，证明整事务回滚后not_found及原键重试。权限与仓撤销仅在本批合成账号上操作，不向真实角色授予权限。GUI另用回环内存mock验证刷新/取消重开及三宽，不能代替MySQL并发证据，也不代表用户认可、CI远端或生产验证。
 
@@ -1277,7 +1322,7 @@ Node22 定向 `node --test tests/export-list-filters-passthrough.test.js tests/o
 
 一次性静态扫描362份 JS 测试及辅助文件，核对103个VM消费者（100个隔离context、3个宿主context）、11个_compile消费者与51个operationRequest文本入口；结合实际调用边界，未确认第三处同类遗漏。文本及字面依赖扫描不能证明所有动态路径。处置来源加载文案只把“正在读取处理来源…”改为现行守卫要求的“正在加载处理来源…”，保留全部既有读取与分页逻辑，未放宽规则。
 
-本轮候选使用Node22运行经审阅的138份普通离线后端测试：1829/1829、退出0、无跳过；其中包含原test:change-records的全部六份入口及会计、退款、数量、权限等所选原测试。独立执行两份VM测试35/35、文案守卫退出0及解析测试6/6；限定离线围栏日志0事件。前端来源组件两文件25/25、相关lint与完整`tsc --noEmit -p tsconfig.app.json`通过；原`npm run build`桌面构建通过。初次直接调用Vite漏设项目桌面模式而被现有产物守卫拒绝，原失败保留，未改构建守卫。
+本轮候选使用Node22运行经审阅的138份普通离线后端测试：1829/1829、退出0、无跳过；其中包含原test:change-records的全部六份入口及会计、退款、数量、权限等所选原测试。独立执行两份VM测试35/35、文案守卫退出0及解析测试6/6；限定离线围栏日志0事件。前端来源组件两文件25/25、相关lint与完整`tsc --noEmit -p tsconfig.app.json`通过；原`npm --prefix frontend run build`桌面构建通过。初次直接调用Vite漏设项目桌面模式而被现有产物守卫拒绝，原失败保留，未改构建守卫。
 
 上述是本轮限定离线证据，不是完整CI或实际API/数据库验收。原真实CORS/Sentry及安全HTTP监听、历史关联授权及两张旧退货首次确认并发探针、生产查询、数据库初始化/迁移、A36均未重试；Windows/PDA真机、扫码和实际出纸仍未验证。不安装软件、不提交、不推送、不部署。详细命令、输入哈希、反证、独立审阅及后续落回验证保存在任务证据`continuation-26-vm-copy-20261017`。
 
@@ -1328,7 +1373,7 @@ CI五处新库初始化显式使用 `tests/helpers/prepareQaRoleTestDatabase.js`
 原 `scripts/smoke-pages.node.js` 与 `scripts/smoke-reconciliation-jumps.node.js` 的API注入式验收同步接受其验收账号权限决定的仪表盘/待办中心，并严格核对对应地址和页面文本，不再把登录即403当成成功；供应商当前视图明确核“账款概览”及新说明，客户“现结账款”检查保持。`npm run test:browser-smoke` 保留原所有错误/旧标题/当前视图/链接/组件/权限/回跳反例，新增 `limited-login-403`：受限账号登录即403必须令脚本失败。反向放宽登录谓词允许403时，新反例准确报错（脚本错误退出0，测试期望1）；恢复后通过。该脚本夹具不替代实际产品页面验证。
 
 
-PR #99 月结直付与打印绑定续修：`npm run test:accounting` 已包含 `tests/payment-input-precision.test.js` 的月结拒绝/现结成功反例；`npm run smoke:finance` 用真实HTTP和MySQL验证月结200/300拒绝、无付款明细、对账单核销成功，并保留现结直付与幂等。`smoke:audit-20260926` 的期间/补录/撤回收货直付夹具明确选现结；`smoke:product-finance-period` 保留月结快照及供应商后来改现结不改旧快照，通过对账单付款和补录复核资金、往来、凭证及幂等；`smoke:go-live-runtime` 保留月结对账单退款并另验证现结直付原来源。数据库专项只运行在专属测试实例。
+PR #99 的现结直付、月结拒绝与核销检查可从 `npm run test:accounting` 和 `npm run smoke:finance` 进入。跨期补录和对应夹具已下线。
 
 `npm --prefix frontend run test:unit -- src/hooks/usePrinterBindings.test.tsx src/router/erpLoginDestination.test.ts src/router/login-landing.test.tsx`：打印读取无权零请求、有权成功、撤权/手动refetch、缓存复用与403无全局红框，连同第1条全部登录反例。`npm run smoke:login-supplier-browser` 同时检查每个登录角色的绑定请求数；HTTP夹具对无权绑定请求真实模拟403，不能统一返回200掩盖回归。新增单测沿既有前端全量单测与 accounting 命令进入CI，不另加工作流或修改检查数量。
 
@@ -1342,7 +1387,7 @@ bash scripts/with-dev-env.sh npm --prefix frontend run test:unit -- src/lib/pdaC
 
 退货回归使用真实页面、关键操作 hook、原键存储和 Axios 客户端，传输层模拟读写与响应丢失，验证多明细逐箱载荷、跨阶段和读失败时查原结果，以及未知或错单结果持续阻断。桌面续期与确认框使用模拟的平台能力和 IPC，系统原生点击、PDA 扫码和标签实际出纸需在设备上验收。
 
-财务、仓库出库与退货的分位回归随 `test:accounting`、`test:sale-commercial-money`、`smoke:accounting-period`、`smoke:audit-2026-09-18` 及 `test:export` 运行。导出边界可用 `TZ=UTC npm run test:export` 和 `TZ=America/Los_Angeles npm run test:export` 核对精确 Excel 序列号。
+财务、仓库出库与退货的分位回归随 `test:accounting`、`test:sale-commercial-money`、`smoke:audit-2026-09-18` 及 `test:export` 运行。导出边界可用 `TZ=UTC npm run test:export` 和 `TZ=America/Los_Angeles npm run test:export` 核对精确 Excel 序列号。
 
 
 `npm run smoke:backend-business-invariants` 在回环独立 MySQL 库验证导入、客户等级回退、波次拣货量和路线步数、空范围、短发结案、库位归属、核销、采购并发和补打最新来源，并检查扫码、箱操作和波次的锁序。履约采购绑定汇总由 `npm run test:fulfillment` 检查。
@@ -1357,7 +1402,7 @@ bash scripts/with-dev-env.sh npm --prefix frontend run test:unit -- src/lib/pdaC
 
 ### 审计中标记为未接 CI 的入口
 
-`prelaunch-regression` 的矩阵通过 `npm run smoke:${{ matrix.suite }}` 执行财务、范围、HR、调拨、工资、运行时、履约、采购计划、资料导入、分拣格、仓库、波次与产品财务期间。在 CI 清单中查 suite 名即可定位任务。
+`prelaunch-regression` 的矩阵通过 `npm run smoke:${{ matrix.suite }}` 执行财务、范围、HR、调拨、工资、运行时、履约、采购计划、资料导入、分拣格、仓库与波次等现行套件。在 CI 清单中查 suite 名即可定位任务。
 
 收货编辑、变更审计、保留期与补打、上线运行时、PDA 审计写入与迁移均由各自的 `*-owned` 作业分配独立实例，再间接运行 `*-runtime`。变更审计作业同时开启回归集。历史采购与应收修复由 `legacy-repair-owned` 运行两套独占库 smoke，`test:legacy-receivable-repair` 在回归作业直接执行。页面与对账跳转需要运行中的 Web、API 和两种角色，其运行器由浏览器夹具与发布门禁覆盖。仓库路径守卫、PDA 请求头与正反夹具使用前端锁文件中的 TypeScript 解析器，`npm run test:contract-scanners` 可在本地复验。
 
@@ -1366,4 +1411,4 @@ bash scripts/with-dev-env.sh npm --prefix frontend run test:unit -- src/lib/pdaC
 
 `npm --prefix frontend run test:unit -- src/api/client.session.test.tsx src/api/pda-session.test.ts src/router/index.test.tsx src/components/layout/WorkspaceTabs.keyboard.test.tsx` 覆盖切服、并发换票、原生票据持久化、令牌轮换、账套与导航。PDA 作业回归使用 `npm --prefix frontend run test:unit -- src/pages/pda src/hooks/useCriticalPdaAction.recovery.test.tsx src/hooks/usePendingRequests.test.tsx`。其中 `src/pages/pda/split.recovery.test.tsx` 覆盖拆分旧记录、两服同号作业与窗口同时占位。以进程内模拟设备事件和原始回执验证待确认作业，真实扫码、打印和出纸另行验收。
 
-`npm --prefix frontend run test:unit -- src/pages/permissions src/pages/stockcheck src/pages/settings/print-templates/editor.test.tsx src/pages/accounting/periods src/pages/logistics src/pages/transfer src/pages/picking-waves src/pages/reports` 验证 ERP 表单、画布、角色操作入口及报表。上述单测均由现有前端 Tests CI 自动发现。隔离 MySQL 下的 `npm run smoke:sale-adjustment` 和 `npm run smoke:accounting-period` 分别核对真实改单回执与重复确认，以及实盘零、容器账面非零的续扫码明细。
+`npm --prefix frontend run test:unit -- src/pages/permissions src/pages/stockcheck src/pages/settings/print-templates/editor.test.tsx src/pages/accounting/invoices src/pages/logistics src/pages/transfer src/pages/picking-waves src/pages/reports` 验证 ERP 表单、画布、角色操作入口及报表。上述单测均由现有前端 Tests CI 自动发现。用独立 MySQL 运行 `npm run smoke:sale-adjustment` 复核实际改单回执与重复确认。实盘零、并发冲突、同仓接续和落账见 `npm run smoke:inventory-pda-boundary`。

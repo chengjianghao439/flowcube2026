@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useState } from 'react'
 import { renderLabelPreviewApi } from '@/api/print-templates'
 import { useSectionActive } from '@/components/layout/SectionVisibilityContext'
 import { useAuthStore } from '@/store/authStore'
@@ -12,10 +12,11 @@ interface Props {
   data: Record<string, string>
   paperSize: PaperSize
   scale: number
+  onReadyChange?: (ready: boolean) => void
 }
 
 /** Both edit and preview modes display the exact 1-bit image sent to the label printer. */
-export default function LabelRasterPreview({ elements, canvasWidthMm, canvasHeightMm, dpi, data, paperSize, scale }: Props) {
+export default function LabelRasterPreview({ elements, canvasWidthMm, canvasHeightMm, dpi, data, paperSize, scale, onReadyChange }: Props) {
   const active = useSectionActive()
   const generation = useAuthStore(s => s.sessionGeneration)
   const authenticated = useAuthStore(s => s.isAuthenticated)
@@ -37,8 +38,13 @@ export default function LabelRasterPreview({ elements, canvasWidthMm, canvasHeig
     }, 200)
     return () => { clearTimeout(timer); abort.abort() }
   }, [request, key, active, authenticated])
-  if (!active || !authenticated) return null
   const current = result?.key === key ? result : null
+  const ready = active && authenticated && !!current?.image
+  useLayoutEffect(() => {
+    onReadyChange?.(ready)
+    return () => onReadyChange?.(false)
+  }, [ready, onReadyChange])
+  if (!active || !authenticated) return null
   return (
     <div className="pointer-events-none absolute inset-0" style={{ width: canvasWidthMm * scale, height: canvasHeightMm * scale }}>
       {current?.image ? (

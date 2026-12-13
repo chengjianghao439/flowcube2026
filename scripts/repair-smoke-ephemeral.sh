@@ -23,11 +23,13 @@ set -euo pipefail
 # 不使用本脚本、直接跑那两条 smoke 会在测试内被归属门拒绝（写入之前失败）——这是预期行为。
 #
 # 用法：npm run repair:smoke-ephemeral
+# 普通本地数据库套件可用 npm run dev:test-db -- smoke:mainline smoke:finance
 # 前置：本机 colima `flowcube` profile 已启动（`npm run dev:mysql8` 可拉起），且已有 `mysql:8.0` 镜像。
 # 约束：不触碰共享 3307 实例、不迁移 flowcube_dev8、不回显任何口令（随机口令只传给本批临时容器与
 #       迁移/smoke 子进程，不写入归属文件、仓库文件或日志；容器退出时删除）。
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+MAINTENANCE="$ROOT/scripts/local-test-db.cjs"
 CTX='colima-flowcube'
 IMAGE='mysql:8.0'
 DB_NAME='flowcube_repair20260908_test'
@@ -39,6 +41,11 @@ CONFIG_DIR="$HOME/.config/flowcube"
 SUITE="${1:-repair}"
 case "$SUITE" in
   repair) ;;
+  --local)
+    shift
+    DB_NAME="$(node "$MAINTENANCE" --select "$@")"
+    unset FLOWCUBE_TEST_ENV_FILE
+    ;;
   --go-live) DB_NAME='flowcube_golive20261006_test' ;;
   --inbound-edit) DB_NAME='flowcube_inboundedit20261010_test' ;;
   --retention-reprint) DB_NAME='flowcube_retentionreprint20261010_test' ;;
@@ -47,10 +54,10 @@ case "$SUITE" in
   --pda-audit-log-migration) DB_NAME='flowcube_pdaaudit293_test'; CONFIG_DIR="${TMPDIR:-/tmp}" ;;
   *) echo '[ephemeral] unsupported validation suite' >&2; exit 1 ;;
 esac
-[ "$#" -le 1 ] || { echo '[ephemeral] unsupported validation suite arguments' >&2; exit 1; }
+[[ "$SUITE" = --local || "$#" -le 1 ]] || { echo '[ephemeral] unsupported validation suite arguments' >&2; exit 1; }
 export LC_ALL=C
 RESOURCE_ARGS=()
-if [[ "$SUITE" = '--inbound-edit' || "$SUITE" = '--retention-reprint' || "$SUITE" = '--change-records' || "$SUITE" = '--pda-audit-log-migration' || "$SUITE" = '--pda-audit-log-api' ]]; then
+if [[ "$SUITE" = '--local' || "$SUITE" = '--inbound-edit' || "$SUITE" = '--retention-reprint' || "$SUITE" = '--change-records' || "$SUITE" = '--pda-audit-log-migration' || "$SUITE" = '--pda-audit-log-api' ]]; then
   RESOURCE_ARGS=(--memory 768m --memory-swap 768m --cpus 1)
 fi
 if [[ "$SUITE" = '--pda-audit-log-migration' || "$SUITE" = '--pda-audit-log-api' ]]; then
@@ -104,9 +111,28 @@ norm_time() {
   node -e 'const d = new Date(process.argv[1]); if (Number.isNaN(d.getTime())) process.exit(1); process.stdout.write(d.toISOString())' "$1"
 }
 
+# 只导出本批已验明归属并新建的合成库。口令从容器内读取，不落盘。
+archive_failure() (
+  umask 077
+  local dir tmp
+  dir="$(node "$MAINTENANCE" --directory)" || exit 1
+  [[ -n "$dir" ]] || exit 1
+  tmp="$(mktemp "$dir/.partial.XXXXXXXX")" || exit 1
+  trap 'rm -f "$tmp"' EXIT
+  # 变量由容器内的 sh 展开。
+  # shellcheck disable=SC2016
+  d exec "$CTR_ID" sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" exec mysqldump -uroot \
+    --single-transaction --quick --hex-blob --set-gtid-purged=OFF --no-tablespaces \
+    --routines --events --triggers "$1"' sh "$DB_NAME" | gzip -c > "$tmp" || exit 1
+  node "$MAINTENANCE" --publish "$tmp" "$BATCH_ID" "$DB_NAME"
+)
+
 # 清理只操作本批资源，并逐项复核「确实已退出」；无法确认即失败，最终以非 0 结束。
 cleanup() {
   local rc=$? st=0 failed=0
+  if [[ "$rc" != 0 && "$FILE_CREATED" = 1 && -z "${CI:-}" && -z "${GITHUB_ACTIONS:-}" ]]; then
+    archive_failure || echo '[test-db] 失败快照归档失败，临时资源仍按原约定回收。' >&2
+  fi
   if [[ "$CTR_CREATED" = 1 ]]; then
     st=0; container_exists "$CTR_ID" || st=$?
     if [[ "$st" = 0 ]]; then
@@ -120,7 +146,11 @@ cleanup() {
   if [[ "$VOL_CREATED" = 1 ]]; then
     st=0; volume_exists "$VOL" || st=$?
     if [[ "$st" = 0 ]]; then
-      d volume rm "$VOL" >/dev/null 2>&1 || true
+      # 容器退出后卷名可能已被其他任务重新使用，删除前重新确认标签。
+      if [[ "$(d volume inspect -f '{{index .Labels "flowcube.repair.batch"}}' "$VOL")" = "$BATCH_ID" \
+         && "$(d volume inspect -f '{{index .Labels "flowcube.repair.role"}}' "$VOL")" = 'ephemeral-smoke' ]]; then
+        d volume rm "$VOL" >/dev/null 2>&1 || true
+      fi
       st=0; volume_exists "$VOL" || st=$?
     fi
     if [[ "$st" != 1 ]]; then
@@ -144,9 +174,13 @@ cleanup() {
   exit "$rc"
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 # —— 1. 先验 context，再做任何 docker 操作 ——
 require_local_context
+node "$MAINTENANCE" --maintain || echo '[test-db] 本机测试快照维护未完成。' >&2
 
 # —— 2. 拒绝复用任何同名资源（实例必须全新，否则归属证据退化为上次运行的残留）——
 if ! taken_ctr="$(d ps -aq --filter "name=^${CTR}$" 2>/dev/null)"; then
@@ -191,7 +225,7 @@ CTR_ID="$(d create ${RESOURCE_ARGS[@]+"${RESOURCE_ARGS[@]}"} \
   --label "flowcube.repair.batch=${BATCH_ID}" \
   --label "flowcube.repair.role=ephemeral-smoke" \
   "$IMAGE")"
-if [[ -z "$CTR_ID" ]]; then
+if [[ ! "$CTR_ID" =~ ^[0-9a-f]{64}$ ]]; then
   echo '[repair-ephemeral] docker create 未返回容器 ID。' >&2
   exit 1
 fi
@@ -200,6 +234,13 @@ CTR_BATCH="$(d inspect -f '{{index .Config.Labels "flowcube.repair.batch"}}' "$C
 CTR_ROLE="$(d inspect -f '{{index .Config.Labels "flowcube.repair.role"}}' "$CTR_ID" 2>/dev/null || true)"
 if [[ "$CTR_BATCH" != "$BATCH_ID" || "$CTR_ROLE" != 'ephemeral-smoke' ]]; then
   echo "[repair-ephemeral] 拒绝：容器 ${CTR_ID} 不是本批新建（label 不符）。保留现场，不删除。" >&2
+  exit 1
+fi
+# 只允许唯一的本批命名卷，拒绝 tmpfs、宿主目录和继承挂载。
+DATA_MOUNT="$(d inspect -f '{{if and (not .HostConfig.Tmpfs) (not .HostConfig.VolumesFrom) (eq (len .Mounts) 1)}}{{range .Mounts}}{{if and (eq .Type "volume") (eq .Destination "/var/lib/mysql")}}{{.Name}}{{end}}{{end}}{{end}}' "$CTR_ID")"
+if [[ "$DATA_MOUNT" != "$VOL" ]]; then
+  echo '[test-db] MySQL 数据挂载未通过核对，保留现场。' >&2
+  VOL_CREATED=0
   exit 1
 fi
 CTR_CREATED=1
@@ -219,6 +260,13 @@ for _ in $(seq 1 90); do
 done
 if ! mysql_ready; then
   echo '[repair-ephemeral] 临时实例未能在预期时间内通过 TCP 本批口令认证（SELECT 1）。' >&2
+  exit 1
+fi
+
+if [[ "$(d exec -e MYSQL_PWD="$ROOT_PW" "$CTR_ID" mysql -uroot -N -B -e 'SELECT @@datadir')" != '/var/lib/mysql/' ]]; then
+  echo '[test-db] MySQL 实际数据目录与专属卷不符，保留现场。' >&2
+  CTR_CREATED=0
+  VOL_CREATED=0
   exit 1
 fi
 
@@ -288,7 +336,7 @@ fs.writeFileSync(file, JSON.stringify({
 NODE
 FILE_CREATED=1
 
-if [[ "$SUITE" = '--go-live' || "$SUITE" = '--inbound-edit' || "$SUITE" = '--retention-reprint' || "$SUITE" = '--change-records' || "$SUITE" = '--pda-audit-log-migration' || "$SUITE" = '--pda-audit-log-api' ]]; then
+if [[ "$SUITE" = '--local' || "$SUITE" = '--go-live' || "$SUITE" = '--inbound-edit' || "$SUITE" = '--retention-reprint' || "$SUITE" = '--change-records' || "$SUITE" = '--pda-audit-log-migration' || "$SUITE" = '--pda-audit-log-api' ]]; then
   DOWNLOADS_DIR="$(mktemp -d "${TMPDIR:-/tmp}/flowcube-golive-downloads.XXXXXX")"
   export APP_UPDATE_DOWNLOADS_DIR="$DOWNLOADS_DIR"
   JWT_SECRET="$(node -e 'process.stdout.write(require("node:crypto").randomBytes(32).toString("hex"))')"
@@ -311,7 +359,8 @@ if [[ "$SUITE" = '--inbound-edit' || "$SUITE" = '--retention-reprint' || "$SUITE
   # Direct migration executor consumes only explicit synthetic env; scripts/migrate.js loads backend/.env.
   NODE_ENV=test DB_HOST=127.0.0.1 DB_PORT="$HOST_PORT" DB_NAME="$DB_NAME" DB_USER=root \
     DB_PASSWORD="$ROOT_PW" node -e 'require("./backend/src/database/migrate").runMigrations().catch(() => { console.error("[inbound-edit] migration failed"); process.exitCode = 1 })'
-else
+elif [[ "$SUITE" != '--local' ]]; then
+  # 普通本地套件已由 prepareQaRoleTestDatabase 跑完全量迁移。
   NODE_ENV=test DB_HOST=127.0.0.1 DB_PORT="$HOST_PORT" DB_NAME="$DB_NAME" DB_USER=root \
     DB_PASSWORD="$ROOT_PW" npm --prefix backend run migrate
 fi
@@ -323,7 +372,12 @@ run_smoke() {
     npm run "$1"
 }
 
-if [[ "$SUITE" = '--go-live' ]]; then
+if [[ "$SUITE" = '--local' ]]; then
+  for suite in "$@"; do
+    log "执行 ${suite}…"
+    run_smoke "$suite"
+  done
+elif [[ "$SUITE" = '--go-live' ]]; then
   log '执行上线新增处置/供应商退款真实链路（独占本批实例）…'
   run_smoke smoke:go-live-runtime
   log '验证客户/供应商旧电话形状的条件迁移（同专属实例）…'

@@ -12,11 +12,14 @@ import BarcodePreview from '@/components/print/BarcodePreview'
 import { money } from '@/lib/format'
 import { documentPrintBudgetError } from '@/lib/documentPrintBudget'
 import { PartyPrintText } from './PartyPrintText'
+import { printItemCells, type PreviewTableRow } from '@/lib/printTemplatePreview'
+import { DOCUMENT_PX_PER_MM, documentTypeface, StandardField, StandardTable } from './StandardDocument'
+import { documentTitle, layoutMargins, letterheadHeight } from './printPaper'
 
 // ─── 常量 ────────────────────────────────────────────────────────────────────
 
 /** 1mm → px（96dpi 标准，与 @page 打印一致） */
-const MM_PX = 3.7795
+const MM_PX = DOCUMENT_PX_PER_MM
 
 const PAPER_MM: Record<string, { w: number; h: number }> = {
   A4:        { w: 210, h: 297 },
@@ -40,19 +43,6 @@ const COL_DEF: Record<string, { label: string; align: 'left' | 'center' | 'right
   remark:    { label: '备注',     align: 'left'   },
 }
 
-/** 模板页面边距（mm）；缺省与历史默认一致：上下 8 / 左右 0。打印 @page 与无表格单页高度共用 */
-function layoutMargins(layout: TemplateLayout): { top: number; bottom: number; left: number; right: number } {
-  if (isZplTemplateLayout(layout)) return { top: 8, bottom: 8, left: 0, right: 0 }
-  const m = layout.margins
-  const n = (v: number | undefined, d: number) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : d)
-  return {
-    top:    n(m?.top, 8),
-    bottom: n(m?.bottom, 8),
-    left:   n(m?.left, 0),
-    right:  n(m?.right, 0),
-  }
-}
-
 // ─── 通用商品行 ───────────────────────────────────────────────────────────────
 
 export interface PrintItem {
@@ -64,6 +54,8 @@ export interface PrintItem {
   /** Commercial rows opt in; old templates retain two-decimal money. */
   priceText?: string
   amount: number
+  /** 退货行使用服务端确认的金额和历史精度。 */
+  amountText?: string
   /** 货号 / 型号 / 颜色 / 行备注（订单明细行均有，透传后可由模板列显示） */
   articleNumber?: string
   spec?: string
@@ -81,7 +73,7 @@ function colValue(col: string, item: PrintItem): string {
     case 'unit':      return item.unit
     case 'qty':       return String(item.quantity)
     case 'price':     return item.priceText ?? money(item.unitPrice)
-    case 'amount':    return money(item.amount)
+    case 'amount':    return item.amountText ?? money(item.amount)
     case 'remark':    return item.remark ?? ''
     default:          return ''
   }
@@ -137,6 +129,10 @@ function ElementNode({
     lineHeight: 1.3,
   }
 
+  if (el.printStyle === 'document' || el.printStyle === 'signature') {
+    return <div style={base}><StandardField el={el} data={data} pxPerMm={MM_PX * scale} /></div>
+  }
+
   if (el.type === 'image') {
     // 公司 Logo：src 取自 data[fieldKey]（系统 Logo URL，带 v= 参数）；空值表示未上传/无值 → 整体不渲染
     const src = data[el.fieldKey] ?? ''
@@ -168,7 +164,7 @@ function ElementNode({
   if (el.type === 'title') {
     return (
       <div style={{ ...base, fontWeight: 'bold', display: 'flex', alignItems: 'center', justifyContent: el.textAlign === 'center' ? 'center' : el.textAlign === 'right' ? 'flex-end' : 'flex-start' }}>
-        {data[el.fieldKey] ?? el.label}
+        {documentTitle(el, data)}
       </div>
     )
   }
@@ -241,12 +237,14 @@ interface Props {
   paperSize: string
   data:      Record<string, string>
   items:     PrintItem[]
+  /** 编辑器已经按单据取值规则转换过的行。 */
+  previewRows?: PreviewTableRow[]
   /** 屏幕预览放大（1=物理 mm 换算；打印前应恢复为 1） */
   displayScale?: number
 }
 
-export default function TemplateRenderer({ layout, paperSize, data, items, displayScale = 1 }: Props) {
-  const budgetError = documentPrintBudgetError(layout, items.length)
+export default function TemplateRenderer({ layout, paperSize, data, items, previewRows, displayScale = 1 }: Props) {
+  const budgetError = documentPrintBudgetError(layout, previewRows?.length ?? items.length)
   if (budgetError) return <div role="alert" className="p-6 text-[#b91c1c]">{budgetError}</div>
   const paper = PAPER_MM[paperSize] ?? PAPER_MM.A4
   const scale = displayScale
@@ -271,7 +269,7 @@ export default function TemplateRenderer({ layout, paperSize, data, items, displ
   const pw = (mm: number) => mm * MM_PX * scale
   const baseStyle: React.CSSProperties = {
     background: '#fff',
-    fontFamily: "'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif",
+    fontFamily: documentTypeface,
     fontSize:   `${9 * scale}pt`,
     color:      '#000',
   }
@@ -291,12 +289,19 @@ export default function TemplateRenderer({ layout, paperSize, data, items, displ
 
   // 有明细表格：上方定位区 + 表格流式分页 + 下方跟随区。整体高度自适应、可跨页、不裁剪。
   const tableBottom = tableEl.y + tableEl.height
-  const aboveEls = layout.elements.filter(e => e.type !== 'table' && e.y < tableEl.y)
+  // 收货单复用采购单的纸张，采购来源和预计到货分开取值。仅替换新版的对应行。
+  const receipt = data.documentKind === 'receipt'
+  const aboveEls = layout.elements.filter(e => e.type !== 'table' && e.y < tableEl.y).map(el => {
+    if (!receipt || el.printStyle !== 'document' || el.fieldKey !== 'expectedDate') return el
+    return data.purchaseSource ? { ...el, fieldKey: 'purchaseSource', label: '采购单' }
+      : { ...el, fieldKey: 'purchaseOrderNo', label: '采购单号' }
+  })
   // 2026-08-25 评审修复：原实现只取 e.y >= tableBottom 为下方元素，y 落在 [table.y, tableBottom)
   // 区间内的元素（画布上「叠在表格框内」的非表格元素）既不进上方也不进下方 → 打印时无声消失。
   // 表格高度打印时随行数自适应，该区间无精确定位语义，统一归入下方跟随区顶部（按原 y 排序堆叠），保证可见且顺序稳定。
   const belowEls = layout.elements
     .filter(e => e.type !== 'table' && e.y >= tableEl.y)
+    .filter(e => !(receipt && e.printStyle === 'document' && e.fieldKey === 'totalAmount'))
     .sort((a, b) => a.y - b.y || a.x - b.x)
   const normalizedBelow = belowEls.map(e => ({
     ...e,
@@ -304,23 +309,68 @@ export default function TemplateRenderer({ layout, paperSize, data, items, displ
     y: e.y >= tableBottom ? e.y - tableBottom : 0,
   }))
   const belowHeight = normalizedBelow.reduce((m, e) => Math.max(m, e.y + e.height), 0)
+  const standard = tableEl.printStyle === 'document'
+  const margins = layoutMargins(layout)
+  const letterhead = letterheadHeight(layout, paperSize)
+  // 仅让紧贴明细、独占整行的新版备注随文字增高。手调过位置的字段沿用画布坐标。
+  const flowRemark = standard ? aboveEls.find(el =>
+    el.type === 'text' && el.printStyle === 'document' && el.fieldKey === 'remark' && el.labelStyle === 'inline' &&
+    el.x === tableEl.x && el.width === tableEl.width && Math.abs(el.y + el.height - tableEl.y) < 0.001 &&
+    aboveEls.every(other => other === el || other.y + other.height <= el.y + 0.001)) : undefined
+  // 没填日期、来源或备注时不印空行，只有独占整行、紧挨备注的字段可以收起高度。
+  const missingSource = flowRemark && aboveEls.find(el =>
+    ['expectedDate', 'purchaseSource', 'purchaseOrderNo'].includes(el.fieldKey) && !data[el.fieldKey] &&
+    el.printStyle === 'document' && el.labelStyle === 'inline' && el.x === tableEl.x && el.width === tableEl.width &&
+    Math.abs(el.y + el.height - flowRemark.y) < 0.001 &&
+    aboveEls.every(other => other === el || other === flowRemark || other.y + other.height <= el.y + 0.001))
+  const infoBottom = missingSource?.y ?? flowRemark?.y ?? tableEl.y
+  const showRemark = flowRemark && data.remark?.trim()
+  // 手调版式的表尾可能宽于表格，保留其画布坐标。出厂版式的表尾随末行整组分页。
+  const together = standard && normalizedBelow.every(e =>
+    e.x >= tableEl.x && e.x + e.width <= tableEl.x + tableEl.width + 0.001)
+  const footer = belowHeight > 0 ? (
+    <div style={{ position: 'relative', height: pw(belowHeight), marginTop: standard ? 0 : pw(2),
+      breakInside: standard ? 'avoid' : undefined }}>
+      {normalizedBelow.map(el => (
+        <ElementNode key={el.id} el={together ? { ...el, x: el.x - tableEl.x } : el} data={data} scale={scale} />
+      ))}
+    </div>
+  ) : null
 
   return (
-    <div style={{ ...baseStyle, width: pw(paper.w) }}>
+    <div data-print-sheet={standard ? paperSize : undefined} data-letter-paper={letterhead > 0 || undefined}
+      style={{ ...baseStyle, width: pw(paper.w),
+        minHeight: standard ? pw(paper.h - margins.top - margins.bottom) : undefined }}>
       {/* 表格上方：固定版式区（页眉/单据信息） */}
-      <div style={{ position: 'relative', height: pw(tableEl.y) }}>
-        {aboveEls.map(el => <ElementNode key={el.id} el={el} data={data} scale={scale} />)}
-      </div>
-      {/* 明细表格：流式，自动撑高 + 跨页分页 + 每页重复表头 */}
-      <FlowTable el={tableEl} items={items} scale={scale} />
-      {/* 表格下方：跟随区（合计/签字/备注），相对表格底部定位 */}
-      {belowHeight > 0 && (
-        <div style={{ position: 'relative', height: pw(belowHeight), marginTop: pw(2) }}>
-          {normalizedBelow.map(el => (
-            <ElementNode key={el.id} el={el} data={data} scale={scale} />
-          ))}
+      {letterhead > 0 && (
+        <div data-print-letterhead="">
+          <div style={{ position: 'relative', height: pw(letterhead), width: pw(paper.w) }}>
+            {aboveEls.filter(el => el.y < letterhead).map(el => (
+              <ElementNode key={el.id} el={el} data={data} scale={scale} />
+            ))}
+          </div>
         </div>
       )}
+      <div data-print-body={letterhead > 0 || undefined}>
+        <div style={{ position: 'relative', height: pw(infoBottom - letterhead + (flowRemark && !showRemark ? 3 : 0)) }}>
+          {aboveEls.filter(el => el !== flowRemark && el !== missingSource && (!letterhead || el.y >= letterhead)).map(el => (
+            <ElementNode key={el.id} el={letterhead ? { ...el, y: el.y - letterhead } : el} data={data} scale={scale} />
+          ))}
+        </div>
+        {flowRemark && showRemark && (
+          <div data-print-flow-remark="" style={{ marginLeft: pw(flowRemark.x), width: pw(flowRemark.width),
+            minHeight: pw(flowRemark.height), paddingBottom: pw(2.5), boxSizing: 'border-box', breakAfter: 'avoid' }}>
+            <StandardField el={flowRemark} data={data} pxPerMm={MM_PX * scale} />
+          </div>
+        )}
+        {standard ? (
+          <div style={{ marginLeft: pw(tableEl.x), width: pw(tableEl.width), breakAfter: 'avoid' }}>
+            <StandardTable el={tableEl} rows={previewRows ?? items.map(printItemCells)}
+              data={data} pxPerMm={MM_PX * scale} footer={together ? footer : null} />
+          </div>
+        ) : <FlowTable el={tableEl} items={items} scale={scale} />}
+        {!together && footer}
+      </div>
     </div>
   )
 }

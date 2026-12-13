@@ -1,7 +1,10 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { AlertTriangle, CircleCheck, Printer } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { releasePrintJobsApi, type ReleasePrintJobsResult } from '@/api/print-jobs'
+import { usePermission } from '@/hooks/usePermission'
+import { PRINT_RELEASE_PERMISSIONS } from '@/lib/printReleasePermissions'
+import { useAuthStore } from '@/store/authStore'
 import { triggerPrintPoll } from '@/lib/printQueue'
 import { formatPdaActionError } from '@/utils/displayFormatters'
 
@@ -10,6 +13,7 @@ export interface PdaManualPrintButtonProps {
   label?: string
   compact?: boolean
   className?: string
+  /** 整批都已放行或已有处理记录时调用，部分失败不得清空待打印列表。 */
   onPrinted?: (res: ReleasePrintJobsResult) => void
 }
 
@@ -25,23 +29,30 @@ export default function PdaManualPrintButton({
   className = '',
   onPrinted,
 }: PdaManualPrintButtonProps) {
+  const canRelease = usePermission().can(PRINT_RELEASE_PERMISSIONS)
+  const session = useAuthStore(state => state.sessionGeneration)
   const validIds = useMemo(
     () => [...new Set((jobIds || []).map(Number).filter((n) => Number.isSafeInteger(n) && n > 0))],
     [jobIds],
   )
-  const key = validIds.join(',')
+  // 轮询可能只换顺序，放行仍按点击时的顺序分片。切到新批次或离页后旧请求不得再驱动页面。
+  const key = [...validIds].sort((a, b) => a - b).join(',')
+  const pending = useRef<symbol | null>(null)
   const [phase, setPhase] = useState<'idle' | 'printing' | 'done' | 'warn' | 'error'>('idle')
   const [message, setMessage] = useState<string | null>(null)
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     setPhase('idle')
     setMessage(null)
-  }, [key])
+    return () => { pending.current = null }
+  }, [key, canRelease, session])
 
-  if (!validIds.length) return null
+  if (!canRelease || !validIds.length) return null
 
   const handlePrint = async () => {
-    if (phase === 'printing' || phase === 'done') return
+    if (pending.current || phase === 'printing' || phase === 'done') return
+    const run = Symbol()
+    pending.current = run
     setPhase('printing')
     setMessage(null)
     try {
@@ -56,7 +67,8 @@ export default function PdaManualPrintButton({
       }
       for (let i = 0; i < validIds.length; i += CHUNK_SIZE) {
         const chunk = validIds.slice(i, i + CHUNK_SIZE)
-        const part = await releasePrintJobsApi(chunk)
+        const part = await releasePrintJobsApi(chunk, merged.releasedIds[0] ?? merged.alreadyQueuedIds[0])
+        if (pending.current !== run) return
         merged.releasedIds.push(...(part.releasedIds ?? []))
         merged.alreadyQueuedIds.push(...(part.alreadyQueuedIds ?? []))
         merged.failedIds.push(...(part.failedIds ?? []))
@@ -65,29 +77,36 @@ export default function PdaManualPrintButton({
         merged.renderFailedCount += Number(part.renderFailedCount ?? 0)
       }
       const res = merged
-      const released = res.releasedIds.length + res.alreadyQueuedIds.length
-      if (released > 0) {
-        triggerPrintPoll()
-      }
-      if (res.failedIds.length > 0 || res.voidedIds.length > 0) {
+      const released = res.releasedIds.length
+      const existing = res.alreadyQueuedIds.length
+      if (released > 0) triggerPrintPoll()
+      const summary = [
+        released > 0 && `已提交 ${released} 张标签打印`,
+        existing > 0 && `${existing} 张已处理，未重复提交`,
+      ].filter(Boolean).join('，')
+      // 盘盈标签可能由新任务接替，仅核对回报数量，不能要求返回原编号。
+      const processed = new Set([...res.releasedIds, ...res.alreadyQueuedIds])
+      if (res.failedIds.length > 0 || res.voidedIds.length > 0 || processed.size !== validIds.length) {
         const reasons: string[] = []
         if (res.noPrinterCount > 0) reasons.push(`${res.noPrinterCount} 张未配置打印机`)
         if (res.renderFailedCount > 0) reasons.push(`${res.renderFailedCount} 张渲染失败`)
-        if (res.voidedIds.length > 0) reasons.push(`${res.voidedIds.length} 张条码已作废`)
+        if (res.voidedIds.length > 0) reasons.push(`${res.voidedIds.length} 张标签已失效`)
+        const otherFailures = res.failedIds.length - res.noPrinterCount - res.renderFailedCount
+        if (otherFailures > 0) reasons.push(`${otherFailures} 张未提交打印`)
+        if (!reasons.length) reasons.push('未收到完整的打印结果')
         setPhase('warn')
-        setMessage(
-          released > 0
-            ? `已提交 ${released} 张打印；另有 ${reasons.join('，')}，请在「条码打印查询」补打`
-            : `${reasons.join('，') || '未能提交打印'}，请在「条码打印查询」补打`,
-        )
+        setMessage([summary, ...reasons, '请核对打印记录'].filter(Boolean).join('，'))
       } else {
         setPhase('done')
-        setMessage(`已提交 ${released} 张标签打印，请确认出纸`)
+        setMessage(`${summary}，请确认出纸`)
+        onPrinted?.(res)
       }
-      onPrinted?.(res)
     } catch (e: unknown) {
+      if (pending.current !== run) return
       setPhase('error')
-      setMessage(formatPdaActionError(e, '提交打印失败，请重试或在「条码打印查询」补打'))
+      setMessage(formatPdaActionError(e, '打印结果未确认，请先核对打印记录和现场纸张'))
+    } finally {
+      if (pending.current === run) pending.current = null
     }
   }
 
@@ -104,7 +123,7 @@ export default function PdaManualPrintButton({
         {phase === 'done' ? (
           <>
             <CircleCheck className="mr-1.5 h-4 w-4 text-success-ink" aria-hidden="true" />
-            <span>已提交打印（{validIds.length} 张）</span>
+            <span>已处理（{validIds.length} 张）</span>
           </>
         ) : (
           <>
@@ -116,7 +135,7 @@ export default function PdaManualPrintButton({
 
       {phase === 'idle' && (
         <p className="text-xs text-muted-foreground">
-          点击上方按钮立即出纸；未点打印也可随时在「条码打印查询」补打。
+          点击后由绑定打印机的电脑处理，可在「条码打印查询」核对结果。
         </p>
       )}
       {phase === 'done' && message && (

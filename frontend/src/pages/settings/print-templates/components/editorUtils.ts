@@ -16,6 +16,7 @@ export function labelFontMm(el: TemplateElement): number {
 export function labelText(el: TemplateElement, data: Record<string, string>): string {
   const value = data[el.fieldKey] ?? ''
   if (el.type === 'title') return value || el.label
+  if (el.printStyle && !value) return ''
   if (el.showLabel && el.label) return `${el.label}：${value}`
   return value
 }
@@ -27,6 +28,60 @@ export const EDITOR_ZOOM_STEP = 0.1
 
 export function clampEditorZoom(z: number) {
   return Math.min(EDITOR_ZOOM_MAX, Math.max(EDITOR_ZOOM_MIN, Math.round(z * 100) / 100))
+}
+
+// 默认 A4 单据在 64% 时，最密的文字和分隔线刚好能分到 24px。只用于安排面板，不限制手动缩放。
+export function editorPanels(width: number, paperPx: number, isLabel: boolean) {
+  const fits = (panels: number, gutter: number) => clampEditorZoom((width - panels - gutter) / paperPx) >= 0.64
+  if (isLabel || !width || fits(208 + 240, 48)) return 'both' // w-52 + w-60
+  return fits(224, 24) ? 'single' : 'above' // 最宽的单栏 w-56
+}
+
+export type CanvasBox = Pick<TemplateElement, 'x' | 'y' | 'width' | 'height'>
+const MIN_HIT_PX = 24
+
+/** 只扩大屏幕上的点选范围。先分配行间空白，再按扩展后的行分配列间空白。 */
+export function canvasHitAreas(elements: CanvasBox[], scale: number, width: number, height: number): CanvasBox[] {
+  const boxes = elements.map(el => ({
+    x: el.x * scale, y: el.y * scale, width: el.width * scale, height: el.height * scale,
+  }))
+  function expand(vertical: boolean) {
+    const [start, size, cross, span] = vertical
+      ? ['y', 'height', 'x', 'width'] as const
+      : ['x', 'width', 'y', 'height'] as const
+    const limit = vertical ? height : width
+    const small = boxes.filter(b => b[size] < MIN_HIT_PX).sort((a, b) => a[start] - b[start])
+    const overlaps = (a: CanvasBox, b: CanvasBox) =>
+      a !== b && b[cross] < a[cross] + a[span] && a[cross] < b[cross] + b[span]
+    // 顺着纸面从前向后排，先用前方的留白，把余量留给后面的窄行。原有重叠不扩展。
+    const expanded = []
+    for (const box of small) {
+      let from = 0, to = limit
+      const end = box[start] + box[size]
+      for (const other of boxes) {
+        if (!overlaps(box, other)) continue
+        if (other[start] + other[size] <= box[start]) from = Math.max(from, other[start] + other[size])
+        else if (other[start] >= end) to = Math.min(to, other[start])
+        else { to = 0; break }
+      }
+      if (to < end || from > box[start]) continue
+      const length = Math.min(MIN_HIT_PX, to - from)
+      expanded.push({ box, centered: box[start] - (length - box[size]) / 2 })
+      box[start] = Math.max(from, end - length)
+      box[size] = length
+    }
+    // 反向收回多借的留白，让点击区尽量与可见内容同心，保留原图层顺序。
+    for (const { box, centered } of expanded.reverse()) {
+      let target = Math.min(centered, limit - box[size])
+      for (const other of boxes) {
+        if (other[start] > box[start] && overlaps(box, other)) target = Math.min(target, other[start] - box[size])
+      }
+      box[start] = Math.max(box[start], target)
+    }
+  }
+  expand(true)
+  expand(false)
+  return boxes
 }
 
 /** 数值钳制到 [min, max] */
@@ -46,8 +101,7 @@ export const PAPER_SIZES: Record<PaperSize, { w: number; h: number; label: strin
 export const TEMPLATE_TYPES: { value: TemplateType; label: string }[] = [
   { value: 1, label: '销售订单' },
   { value: 2, label: '采购订单' },
-  { value: 3, label: '出库单' },
-  { value: 4, label: '仓库任务单' },
+  { value: 3, label: '退货单' },
   { value: 5, label: '货架条码标签 (画布)' },
   { value: 6, label: '库存条码标签 (画布)' },
   { value: 7, label: '物流条码标签 (画布)' },
@@ -86,7 +140,7 @@ export function mkElement(field: PrintFieldDef, xMm: number, yMm: number, isLabe
     fontWeight:   field.type === 'title' ? 'bold' : 'normal',
     textAlign:    'left',
     border:       field.type === 'table',
-    tableColumns: field.type === 'table' ? ['name', 'qty', 'price', 'amount'] : undefined,
+    tableColumns: field.type === 'table' ? field.defaultColumns?.slice() ?? ['name', 'qty', 'price', 'amount'] : undefined,
   }
   if (isLabel) {
     return { ...base, fontWeight: 'normal', showLabel: false, fontHeightMm: field.type === 'title' ? 5 : 3.5 }

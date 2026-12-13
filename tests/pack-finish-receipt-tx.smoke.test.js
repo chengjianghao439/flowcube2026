@@ -198,7 +198,7 @@ async function main() {
       token: ctx.reviewerToken, headers: { ...(headers || ctx.reviewerPdaHeaders()), ...(k ? { 'X-Request-Key': k } : {}) }, json: {},
     })
 
-  // ── 越权夹具：独立仓库 + 独立设备（**走合法 ERP 接口登记**，收尾拒绝解绑、停用设备、软删仓库）──
+  // ── 越权夹具：独立仓库 + 独立设备（**走合法 ERP 接口登记**，收尾改为共用设备、停用设备、软删仓库）──
   const createdDevices = []
   const createdWarehouses = []
   let pda2Headers = null
@@ -502,10 +502,10 @@ async function main() {
         const [sess] = await dbQuery(pool,
           'SELECT COUNT(*) AS c FROM pda_device_sessions WHERE device_id=? AND revoked_at IS NULL AND expires_at > NOW()',
           [d.id])
-        const keptBinding = Number(dev?.warehouse_id) === d.warehouseId
+        const sharedDevice = dev?.warehouse_id === null
         const okDisabled = dev != null && String(dev.status) === 'disabled'
         const okNoSession = Number(sess?.c ?? -1) === 0
-        if (unStatus === 400 && stStatus === 200 && keptBinding && okDisabled && okNoSession) {
+        if (unStatus === 200 && stStatus === 200 && sharedDevice && okDisabled && okNoSession) {
           devicesOk++
         } else {
           failed++
@@ -538,7 +538,7 @@ async function main() {
         console.error(`[FAIL] 收尾核对：越权仓库 ${w.id} 核对过程异常：${e.message}`)
       }
     }
-    console.log(`[INFO] 自建越权夹具收尾核对：设备 ${devicesOk}/${createdDevices.length} 台（拒绝解绑并保留原仓 + 已停用 + 无有效票据）、`
+    console.log(`[INFO] 自建越权夹具收尾核对：设备 ${devicesOk}/${createdDevices.length} 台（改为共用设备 + 已停用 + 无有效票据）、`
       + `仓库 ${warehousesOk}/${createdWarehouses.length} 个（已软删）`)
 
     if (ownPrint) {

@@ -12,7 +12,7 @@ async function main() {
   const ctx = await prepareSmokeContext()
   const { pool, http } = ctx
   const inserted = []
-  const originalBindings = []
+  let clientId
   let passed = 0
   const insert = async (table, data) => {
     const [r] = await pool.query(`INSERT INTO ${table} SET ?`, [data])
@@ -20,7 +20,13 @@ async function main() {
     return r.insertId
   }
   const code = randomRef('PREVIEW')
-  const sourcePermissions = [P.SALE_ORDER_VIEW, P.PURCHASE_ORDER_VIEW, P.RETURN_ORDER_VIEW, P.WAREHOUSE_TASK_VIEW, P.RACK_VIEW, P.INVENTORY_VIEW, P.WAREHOUSE_TASK_VIEW, P.PRODUCT_VIEW, P.INVENTORY_VIEW, P.LOCATION_VIEW]
+  const sourceByType = {
+    1: P.SALE_ORDER_VIEW, 2: P.PURCHASE_ORDER_VIEW, 3: P.RETURN_ORDER_VIEW,
+    5: P.RACK_VIEW, 6: P.INVENTORY_VIEW, 7: P.WAREHOUSE_TASK_VIEW, 8: P.PRODUCT_VIEW,
+    9: P.INVENTORY_VIEW, 10: P.LOCATION_VIEW, 11: P.WAREHOUSE_TASK_VIEW,
+  }
+  const sourcePermissions = Object.values(sourceByType)
+  const types = Object.keys(sourceByType).map(Number)
   try {
     const { token: admin } = await login(http, 'smoke_admin', 'SmokeAdmin123!')
     const get = (type, token = admin) => http.get(`/api/print-templates/preview-data?type=${type}`, { token })
@@ -45,13 +51,32 @@ async function main() {
     }
     console.log('[PASS] 点阵接口鉴权、中文图片、DPI及非法条码校验'); passed++
     assert.equal((await http.get('/api/print-templates/preview-data?type=1')).status, 401)
+    assert.equal((await http.get('/api/print-templates/company-info')).status, 401)
     console.log('[PASS] 未登录访问返回401'); passed++
     // CI shares a test database across suites; empty-data assertions below use
     // this suite's new warehouse scope, independent of existing sale orders.
-    // 合法上界已由 10 扩到 11（批 B2 新增「取货标签」ZPL 模板，见 print-templates.routes.js），
-    // 故越界值改用 12；非法集合仍是 6 项，未放宽任何既有校验。
-    for (const type of ['', '0', '12', '1.5', 'abc', '1&type=2']) assert.equal((await get(type)).status, 400)
-    console.log('[PASS] 非法与重复 type 返回400'); passed++
+    for (const type of ['', '0', '4', '04', '12', '1.5', 'abc', '1&type=2']) assert.equal((await get(type)).status, 400)
+    console.log('[PASS] 非法、已停用与重复 type 返回400'); passed++
+
+    const retired = { name: code, type: 4, paper_size: 'A4', layout_json: '{"elements":[]}', is_default: 0 }
+    const retiredId = await insert('print_templates', retired)
+    const prefix = '/api/print-templates'
+    const list = await http.get(prefix, { token: admin })
+    assert.equal(list.status, 200)
+    assert.ok(list.data.data.every(t => t.type !== 4))
+    assert.equal((await http.get(`${prefix}?type=4`, { token: admin })).status, 400)
+    assert.equal((await http.get(`${prefix}/${retiredId}`, { token: admin })).status, 404)
+    const body = { name: code, type: 4, paperSize: 'A4', layout: require('../backend/src/modules/print-templates/builtin-layouts').builtinLayout(1) }
+    const sample = await insert('print_templates', { ...retired, type: 1, layout_json: JSON.stringify(body.layout) })
+    assert.equal((await http.post(prefix, { token: admin, json: body })).status, 400)
+    assert.equal((await http.put(`${prefix}/${sample}`, { token: admin, json: body })).status, 400)
+    assert.equal((await http.put(`${prefix}/${retiredId}`, { token: admin, json: { ...body, type: 1 } })).status, 404)
+    assert.equal((await http.post(`${prefix}/${retiredId}/default`, { token: admin, json: {} })).status, 404)
+    assert.deepEqual((await pool.query('SELECT type,is_default FROM print_templates WHERE id=?', [retiredId]))[0],
+      [{ type: 4, is_default: 0 }])
+    console.log('[PASS] 旧任务单模板不可列出、读取、新建、改型或启用'); passed++
+    await require('./helpers/printTemplateLifecycle')(ctx, admin, code)
+    console.log('[PASS] 空白和越界拦截、旧标签原文、版本冲突、唯一默认、异常模板修复'); passed++
 
     const w = await insert('inventory_warehouses', { name: '预览可访问仓', code })
     const other = await insert('inventory_warehouses', { name: '预览无权仓', code: `${code}-X` })
@@ -67,16 +92,23 @@ async function main() {
     }
     await setPermissions(sourcePermissions)
     assert.equal((await get(1, limited)).status, 403)
+    assert.equal((await http.get('/api/print-templates/company-info', { token: limited })).status, 403)
     await setPermissions([P.PRINT_TEMPLATE_VIEW])
-    for (let type = 1; type <= 10; type++) assert.equal((await get(type, limited)).status, 403)
+    const company = await http.get('/api/print-templates/company-info', { token: limited })
+    assert.equal(company.status, 200)
+    assert.deepEqual(Object.keys(company.data.data).sort(), ['companyAddress', 'companyContactLine', 'companyName'])
+    const publicLogo = await http.get('/api/settings/logo')
+    assert.deepEqual(Object.keys(publicLogo.data.data).sort(), ['updatedAt', 'url'])
+    console.log('[PASS] 单据抬头限模板查看权且只含打印信息，公开标识不返回公司资料'); passed++
+    for (const type of types) assert.equal((await get(type, limited)).status, 403)
     console.log('[PASS] 模板和10类来源权限分别强制校验'); passed++
-    for (let type = 1; type <= 10; type++) {
-      await setPermissions([P.PRINT_TEMPLATE_VIEW, sourcePermissions[type - 1]])
+    for (const type of types) {
+      await setPermissions([P.PRINT_TEMPLATE_VIEW, sourceByType[type]])
       assert.equal((await get(type, limited)).status, 200, `类型${type}使用对应来源查看权限`)
     }
     console.log('[PASS] 每类来源独立权限可读，未登录返回401'); passed++
     await setPermissions([P.PRINT_TEMPLATE_VIEW, ...sourcePermissions])
-    for (const type of [1, 2, 3, 4, 5, 6, 7, 9, 10]) assert.equal(await read(type, limited), null)
+    for (const type of types.filter(t => t !== 8)) assert.equal(await read(type, limited), null)
     const [productRows] = await pool.query('SELECT id FROM product_items WHERE deleted_at IS NULL')
     try {
       await pool.query('UPDATE product_items SET deleted_at=NOW() WHERE deleted_at IS NULL')
@@ -121,13 +153,14 @@ async function main() {
     }
     const before = await snapshot()
     const expectedLabels = {}
-    for (let type = 1; type <= 10; type++) {
+    // 取货标签的真实 PICK 行由 pick-label-reprint-lifecycle 专项覆盖。
+    for (const type of types.filter(t => t !== 11)) {
       const r = await read(type, limited)
       assert.equal(r.type, type)
       assert.ok(r.sourceLabel)
-      if (type <= 4) {
-        assert.equal(r.kind, ['sale', 'purchase', 'return', 'warehouse-task'][type - 1])
-        assert.equal(r.record.id, [expected.sale, expected.purchase, expected.ret, expected.task][type - 1])
+      if (type <= 3) {
+        assert.equal(r.kind, ['sale', 'purchase', 'return'][type - 1])
+        assert.equal(r.record.id, [expected.sale, expected.purchase, expected.ret][type - 1])
         assert.equal(r.record.items.length, 1)
         if (type === 3) assert.equal(r.record.type, 'sale')
       } else {
@@ -167,18 +200,15 @@ async function main() {
     assert.equal(await snapshot(), before, '预览请求不得修改业务数据或入队打印')
     console.log('[PASS] 10类预览前后业务/库存/打印数据完全一致'); passed++
     // Virtual printer only: queued jobs are inspected and deleted without dispatch.
-    const printer = await insert('printers', { name: '字段测试虚拟机', code: `${code}-LABEL`, type: 1, warehouse_id: w, status: 1 })
+    clientId = code + '-LABEL'
+    await require('./helpers/printClientIdentity').provisionTestPrintClient(pool, { clientId, warehouseId: w })
+    const printer = await insert('printers', { name: '字段测试虚拟机', code: clientId, type: 1, warehouse_id: w, client_id: clientId, status: 1 })
     for (const printType of ['rack_label', 'location_label', 'container_label', 'package_label', 'product_label']) {
-      const [[existing]] = await pool.query('SELECT * FROM printer_bindings WHERE print_type=?', [printType])
-      const binding = { warehouse_id: w, print_type: printType, printer_id: printer, printer_code: `${code}-LABEL` }
-      if (existing) {
-        originalBindings.push(existing)
-        await pool.query('UPDATE printer_bindings SET ? WHERE id=?', [binding, existing.id])
-      } else {
-        await insert('printer_bindings', binding)
-      }
+      await insert('printer_bindings', { warehouse_id: w, print_type: printType, printer_id: printer, printer_code: clientId })
     }
     const [oldDefaults] = await pool.query('SELECT id,is_default FROM print_templates WHERE type BETWEEN 5 AND 10')
+    await assert.rejects(labels.enqueuePackageLabelJob({ packageId: expected.box }), { code: 'PACKAGE_NOT_FINISHED' })
+    await pool.query('UPDATE packages SET status=2 WHERE id=?', [expected.box])
     const jobIds = []
     const enqueue = {
       5: () => labels.enqueueRackLabelJob({ rackId: expected.rack }),
@@ -234,7 +264,7 @@ async function main() {
       let packJobId
       try {
         await packConn.beginTransaction()
-        const [pack] = await packConn.query('INSERT INTO packages SET ?', [{ barcode: `BOXTX${product}`, warehouse_task_id: expected.task, remark: '未提交箱备注' }])
+        const [pack] = await packConn.query('INSERT INTO packages SET ?', [{ barcode: `BOXTX${product}`, warehouse_task_id: expected.task, status: 2, remark: '未提交箱备注' }])
         await packConn.query('INSERT INTO package_items SET ?', [{ package_id: pack.insertId, product_id: product, product_code: code, product_name: '历史名称', unit: '件', qty: 1.75 }])
         const job = await labels.enqueuePackageLabelJob({ conn: packConn, packageId: pack.insertId })
         packJobId = job.id
@@ -272,16 +302,12 @@ async function main() {
     console.log('[PASS] 类型3支持最新采购退货及销售退货契约'); passed++
     console.log(`${passed} passed, 0 failed`)
   } finally {
-    for (const binding of originalBindings) {
-      await pool.query('UPDATE printer_bindings SET ? WHERE id=?', [binding, binding.id])
-      const [[restored]] = await pool.query('SELECT * FROM printer_bindings WHERE id=?', [binding.id])
-      assert.deepEqual(restored, binding, '共享打印绑定须完整恢复')
-    }
     for (const [table, id] of inserted.reverse()) {
       if (table === 'sys_users') await pool.query('DELETE FROM user_warehouse_scope WHERE user_id=?', [id])
       if (table === 'sys_roles') await pool.query('DELETE FROM sys_role_permissions WHERE role_id=?', [id])
       await pool.query(`DELETE FROM ${table} WHERE id=?`, [id])
     }
+    if (clientId) await pool.query('DELETE FROM print_clients WHERE client_id=?', [clientId])
     clearRolePermissionsCache(); clearScopeCache()
     await ctx.close()
     await appPool.end()

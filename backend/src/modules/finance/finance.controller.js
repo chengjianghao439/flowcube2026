@@ -9,7 +9,7 @@ const { PERMISSIONS } = require('../../constants/permissions')
 const list = async(req,res,next)=>{ try{return successResponse(res,await svc.findAll(req.query),'查询成功')}catch(e){next(e)} }
 const active = async(req,res,next)=>{ try{return successResponse(res,await svc.findActive({companyId:req.query.companyId}),'查询成功')}catch(e){next(e)} }
 const detail = async(req,res,next)=>{ try{return successResponse(res,await svc.findById(+req.params.id),'查询成功')}catch(e){next(e)} }
-const create = async(req,res,next)=>{ try{const op=getOperatorFromRequest(req);return successResponse(res,await svc.create(req.body,op),'账户已创建',201)}catch(e){next(e)} }
+const create = async(req,res,next)=>{ try{const op=getOperatorFromRequest(req);return successResponse(res,await svc.create(req.body,op,extractRequestKey(req)),'账户已创建',201)}catch(e){next(e)} }
 const update = async(req,res,next)=>{ try{return successResponse(res,await svc.update(+req.params.id,req.body),'保存成功')}catch(e){next(e)} }
 const remove = async(req,res,next)=>{ try{return successResponse(res,await svc.softDelete(+req.params.id),'删除成功')}catch(e){next(e)} }
 const adjust = async (req, res, next) => {

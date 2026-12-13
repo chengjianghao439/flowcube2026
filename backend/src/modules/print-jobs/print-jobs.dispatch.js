@@ -1,4 +1,7 @@
 const { lifecycle } = require('../../utils/runtimeLifecycle')
+const { recordReroute } = require('../../utils/runtimeStats')
+const { withTransaction } = require('../../utils/tx')
+const { createReroutePager, PAGE_SIZE } = require('./reroute-pager')
 const { scopeFilter } = require('../../utils/warehouseScope')
 const crypto = require('crypto')
 const { requireClientIdentity } = require('../printers/print-client-auth')
@@ -16,6 +19,13 @@ const {
   clientOfflineReclaimSeconds,
 } = require('./print-jobs.status')
 
+// 账号能查看多个仓也不能跨仓出纸。无仓记录兼容原流程，任意两个明确的归属都必须一致。
+const SAME_WAREHOUSE = `(
+  (j.warehouse_id IS NULL OR p.warehouse_id IS NULL OR j.warehouse_id=p.warehouse_id)
+  AND (j.warehouse_id IS NULL OR pc.warehouse_id IS NULL OR j.warehouse_id=pc.warehouse_id)
+  AND (p.warehouse_id IS NULL OR pc.warehouse_id IS NULL OR p.warehouse_id=pc.warehouse_id)
+)`
+
 // 打印调度当前为客户端轮询模式：桌面客户端通过 claimClientJobs() 领取 PENDING 任务。
 // 本模块不提供实时推送通道，避免创建/重试路径误以为存在 push dispatch。
 async function claimClientJobs({ identity, limit = 3, scopeWarehouseIds = null } = {}) {
@@ -24,6 +34,7 @@ async function claimClientJobs({ identity, limit = 3, scopeWarehouseIds = null }
 
   const scope = scopeFilter(scopeWarehouseIds, 'j.warehouse_id')
   const printerScope = scopeFilter(scopeWarehouseIds, 'p.warehouse_id')
+  const clientScope = scopeFilter(scopeWarehouseIds, 'pc.warehouse_id')
 
   // 无锁轻查：先验凭证有效再确认存在待打任务；无任务直接快返 []，避免每轮空转开事务与写 print_clients。
   const [[clientPrecheck]] = await pool.query(
@@ -32,17 +43,18 @@ async function claimClientJobs({ identity, limit = 3, scopeWarehouseIds = null }
   )
   if (!clientPrecheck) throw new AppError('打印工作站认证已失效', 401, 'PRINT_CLIENT_CREDENTIAL_INVALID')
 
-  const [[pendingHint]] = await pool.query(
-    `SELECT j.id
-     FROM print_jobs j
+  // 两次查询共用条件，锁内重新读取电脑、打印机及任务的当前归属。
+  const claimable = `FROM print_jobs j
      INNER JOIN printers p ON p.id = j.printer_id
+     INNER JOIN print_clients pc ON pc.client_id = p.client_id
      WHERE j.status = ?
+       AND j.package_label_invalidated_at IS NULL
        AND (j.expires_at IS NULL OR j.expires_at > NOW())
        AND p.status = 1
-       AND p.client_id = ? ${scope.sql} ${printerScope.sql}
-     LIMIT 1`,
-    [STATUS.PENDING, cid, ...scope.params, ...printerScope.params],
-  )
+       AND p.client_id = ? AND ${SAME_WAREHOUSE}
+       ${scope.sql} ${printerScope.sql} ${clientScope.sql}`
+  const params = [STATUS.PENDING, cid, ...scope.params, ...printerScope.params, ...clientScope.params]
+  const [[pendingHint]] = await pool.query(`SELECT j.id ${claimable} LIMIT 1`, params)
   if (!pendingHint) return []
 
   const conn = await pool.getConnection()
@@ -62,16 +74,11 @@ async function claimClientJobs({ identity, limit = 3, scopeWarehouseIds = null }
 
     const [rows] = await conn.query(
       `SELECT j.id, OCTET_LENGTH(j.content) AS content_bytes, j.copies
-       FROM print_jobs j
-       INNER JOIN printers p ON p.id = j.printer_id
-       WHERE j.status = ?
-         AND (j.expires_at IS NULL OR j.expires_at > NOW())
-         AND p.status = 1
-         AND p.client_id = ? ${scope.sql} ${printerScope.sql}
+       ${claimable}
        ORDER BY j.priority DESC, j.id ASC
        LIMIT ?
        FOR UPDATE`,
-      [STATUS.PENDING, cid, ...scope.params, ...printerScope.params, n],
+      [...params, n],
     )
     const oversized = rows.filter(r => Number(r.content_bytes) > MAX_CONTENT_BYTES || Number(r.content_bytes) * Number(r.copies) > MAX_EXPANDED_BYTES)
     if (oversized.length) await conn.query("UPDATE print_jobs SET status=?, error_message='label render failed: PRINT_CONTENT_BUDGET_EXCEEDED', ack_token=NULL WHERE id IN (?) AND status=?", [STATUS.FAILED, oversized.map(r => r.id), STATUS.PENDING])
@@ -103,7 +110,7 @@ async function claimClientJobs({ identity, limit = 3, scopeWarehouseIds = null }
 
     const jobs = await listJobsByIds(claimed.map((job) => job.id), { includeAckToken: true })
     const tokenMap = new Map(claimed.map((job) => [job.id, job.ackToken]))
-    return jobs.map((job) => ({
+    return jobs.filter(job => !job.packageLabelInvalidatedAt).map((job) => ({
       ...job,
       ackToken: tokenMap.get(Number(job.id)) || job.ackToken || null,
     }))
@@ -187,7 +194,7 @@ async function getDispatchHintForJob(printerCode, jobId, exec = pool) {
   if (!printer?.client_id) {
     return withClients(
       'client_not_bound',
-      '任务已入队，但绑定打印机尚未关联桌面客户端。请在连接该打印机的 极序 Flow 桌面端「从本机添加」打印机后继续派发。',
+      '任务已入队，请在连接打印机的电脑上打开「打印机管理」绑定打印机。',
       0,
       base,
     )
@@ -272,6 +279,87 @@ async function reclaimJobsFromOfflineClients() {
   return r.affectedRows ?? 0
 }
 
+async function upperJobId() {
+  const [[row]] = await pool.query('SELECT CAST(COALESCE(MAX(id),0) AS CHAR) AS ceiling FROM print_jobs')
+  return row.ceiling
+}
+
+async function waitingPage(after, ceiling) {
+  // 先分批再过滤断点。按数值排序，游标跨 mysql2 边界以字符串传输，避免 BIGINT 截断。
+  const [rows] = await pool.query(
+    `SELECT j.dispatch_batch, CAST(MIN(j.id) AS CHAR) AS id,
+            MIN(j.printer_id) AS printer_id, MIN(p.client_id) AS client_id
+     FROM print_jobs j
+     LEFT JOIN printers p ON p.id=j.printer_id
+     LEFT JOIN print_clients pc ON pc.client_id=p.client_id
+     WHERE j.status=0 AND j.claimed_client_id IS NULL AND j.dispatched_at IS NULL
+       AND j.dispatch_reason IN ('binding','load_balance')
+       AND (j.expires_at IS NULL OR j.expires_at>NOW())
+       AND (NOT ${SAME_WAREHOUSE} OR p.status<>1 OR pc.last_seen IS NULL OR pc.revoked_at IS NOT NULL
+            OR pc.last_seen<DATE_SUB(NOW(),INTERVAL 30 SECOND))
+       AND EXISTS (
+         SELECT 1 FROM printer_bindings b JOIN printers alt ON alt.id=b.printer_id AND alt.status=1
+         JOIN print_clients other ON other.client_id=alt.client_id AND other.revoked_at IS NULL
+         WHERE b.warehouse_id=j.warehouse_id AND b.print_type=j.job_type AND alt.id<>j.printer_id
+           AND other.last_seen>=DATE_SUB(NOW(),INTERVAL 30 SECOND)
+       )
+     GROUP BY j.dispatch_batch,IF(j.dispatch_batch IS NULL,j.id,0)
+     HAVING MIN(j.id)>CAST(? AS UNSIGNED) AND MIN(j.id)<=CAST(? AS UNSIGNED)
+     ORDER BY MIN(j.id) LIMIT ?`,
+    [after, ceiling, PAGE_SIZE + 1],
+  )
+  return rows
+}
+
+async function rerouteOne(item, outcome) {
+  const { resolvePrinterForJob } = require('./print-dispatch')
+  return withTransaction(async conn => {
+    // 与 claim 一致，先锁原电脑再锁任务。否则领取持有打印机索引、改派持有主键时会互等。
+    if (item.client_id != null) {
+      await conn.query('SELECT client_id FROM print_clients WHERE client_id=? FOR UPDATE', [item.client_id])
+    }
+    const [rows] = await conn.query(
+      `SELECT CAST(j.id AS CHAR) AS id,printer_id,warehouse_id,job_type,ref_type,ref_id,status,
+              dispatch_reason,dispatched_at,claimed_client_id,expires_at<=NOW() AS expired
+       FROM print_jobs j WHERE ${item.dispatch_batch != null ? 'dispatch_batch=?' : 'id=? AND dispatch_batch IS NULL'}
+       ORDER BY j.id FOR UPDATE`, [item.dispatch_batch ?? item.id])
+    const first = rows[0]
+    if (!first || !rows.every(r => r.status === STATUS.PENDING && !r.expired && !r.dispatched_at && !r.claimed_client_id
+      && (r.dispatch_reason === 'binding' || r.dispatch_reason === 'load_balance')
+      && r.printer_id === item.printer_id && r.warehouse_id === first.warehouse_id && r.job_type === first.job_type)) return 0
+
+    // 候选扫描后可能已纠正错仓。复查原机时不反向等待配置事务持有的打印机锁。
+    try {
+      const [[original]] = await conn.query(
+        `SELECT p.client_id, p.status=1 AND pc.revoked_at IS NULL AND ${SAME_WAREHOUSE}
+                AND pc.last_seen>=DATE_SUB(NOW(),INTERVAL 30 SECOND) AS usable
+         FROM print_jobs j JOIN printers p ON p.id=j.printer_id
+         LEFT JOIN print_clients pc ON pc.client_id=p.client_id
+         WHERE j.id=? FOR SHARE NOWAIT`, [first.id])
+      if (original?.usable || (original?.client_id ?? null) !== item.client_id) return 0
+    } catch (error) {
+      if (error.code === 'ER_LOCK_NOWAIT') return 0
+      throw error
+    }
+
+    const target = await resolvePrinterForJob({ conn, warehouseId: first.warehouse_id, jobType: first.job_type,
+      contentType: 'zpl', sources: rows, onlineOnly: true, lockTarget: true })
+    if (!target.printerId || target.printerId === first.printer_id) {
+      outcome.unmatched = !target.printerId && !target.targetChanged
+      return 0
+    }
+    const [change] = await conn.query(
+      `UPDATE print_jobs SET printer_id=?
+       WHERE id IN (?) AND status=0 AND claimed_client_id IS NULL AND dispatched_at IS NULL
+         AND (expires_at IS NULL OR expires_at>NOW())`,
+      [target.printerId, rows.map(r => r.id)])
+    if (change.affectedRows !== rows.length) throw new Error('改派批次状态已变化')
+    return change.affectedRows
+  }, { pool })
+}
+
+const rerouteWaitingJobs = createReroutePager({ upper: upperJobId, page: waitingPage, visit: rerouteOne, observe: recordReroute })
+
 function startPrintJobSweeper() {
   if (process.env.DISABLE_PRINT_JOB_SWEEPER === '1') return
   const raw = Number(process.env.PRINT_JOB_SWEEP_MS)
@@ -324,13 +412,18 @@ function startPrintJobSweeper() {
             )
           })
       : Promise.resolve()
-    // Each branch handles its usual error independently; drain waits for all three.
-    return Promise.allSettled([expiry, reclaim, purge])
+    // 四项并行工作分别收尾，停机必须等在途改派完成。
+    const reroute = rerouteWaitingJobs().catch(error => {
+      const failures = error.errors
+      logger.error('待打印批次改派失败', failures?.[0] ?? error,
+        { failedBatches: failures?.length, degradation: 'print_job_reroute_failed' }, 'PrintJobs')
+    })
+    return Promise.allSettled([expiry, reclaim, purge, reroute])
   }
   lifecycle.startTask('print-job-sweeper', tick, ms, { immediate: true })
 }
 
-// 已完成/失败的历史打印任务，超过保留窗口（默认 30 天）后分批限流物理删除，防 print_jobs 无界增长与单次大删除打满云盘 IO。
+// 已完成、失败或已取消的历史打印任务，超过保留窗口（默认 30 天）后分批限流物理删除，防 print_jobs 无界增长与单次大删除打满云盘 IO。
 // 幂等窗口（job_unique_key 活跃期唯一索引）只对未完成/近期任务有意义，过期任务删除不破坏幂等。
 async function purgeFinishedJobs() {
   const raw = Number(process.env.PRINT_JOB_RETENTION_DAYS)
@@ -343,10 +436,10 @@ async function purgeFinishedJobs() {
   for (let batch = 0; batch < MAX_BATCHES && Date.now() - started < BUDGET_MS; batch++) {
     const [r] = await pool.query(
       `DELETE FROM print_jobs
-       WHERE status IN (?, ?)
+       WHERE status IN (?, ?, ?)
          AND updated_at < DATE_SUB(NOW(), INTERVAL ? DAY)
        LIMIT ?`,
-      [STATUS.DONE, STATUS.FAILED, days, BATCH_SIZE],
+      [STATUS.DONE, STATUS.FAILED, STATUS.CANCELLED, days, BATCH_SIZE],
     )
     const affected = r.affectedRows ?? 0
     deleted += affected
@@ -356,6 +449,7 @@ async function purgeFinishedJobs() {
 }
 
 module.exports = {
+  rerouteWaitingJobs,
   claimClientJobs,
   getDispatchHintForJob,
   expireStaleJobs,

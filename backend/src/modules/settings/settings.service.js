@@ -188,6 +188,18 @@ async function getLogoImage() {
   return dataUrl
 }
 
+// 只取印在单据上的对外资料，不能把完整设置或开票 / 银行信息交给模板。
+async function getPrintCompanyInfo() {
+  const keys = ['company_name', 'company_contact', 'company_phone', 'company_address']
+  const [rows] = await pool.query('SELECT key_name, value FROM sys_settings WHERE key_name IN (?)', [keys])
+  const values = Object.fromEntries(rows.map(row => [row.key_name, String(row.value ?? '').trim().replace(/\s+/g, ' ')]))
+  return {
+    companyName: values.company_name || '',
+    companyContactLine: [values.company_contact, values.company_phone].filter(Boolean).join('　'),
+    companyAddress: values.company_address || '',
+  }
+}
+
 /**
  * 保存公司 Logo（data URL）。
  *
@@ -231,6 +243,7 @@ module.exports = {
   updateMany,
   getLogo,
   getLogoImage,
+  getPrintCompanyInfo,
   updateLogo,
   MANAGED_COMPANY_KEYS,
   MANAGED_BUSINESS_KEYS,

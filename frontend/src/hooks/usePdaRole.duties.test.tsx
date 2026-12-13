@@ -41,3 +41,26 @@ test.each([
     await act(async () => root.unmount())
   }
 })
+
+test('有盘点审批权和查看权的专员可在 PDA 审批，未授予现场资格仍不能重盘、取消或落账', async () => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
+  const previous = state.user
+  state.user = { ...previous, roleId: 8, roleCode: 'stock_controller',
+    permissions: [P.STOCKCHECK_VIEW, P.STOCKCHECK_APPROVE, P.STOCKCHECK_UPDATE, P.STOCKCHECK_CANCEL, P.STOCKCHECK_SUBMIT] }
+  const root = createRoot(document.createElement('div'))
+  let access!: ReturnType<typeof usePdaRole>
+  function Probe() { access = usePdaRole(); return null }
+  try {
+    await act(async () => root.render(<Probe />))
+    expect(access.hasWarehouseQualification).toBe(false)
+    expect(access.canAll([P.STOCKCHECK_VIEW, P.STOCKCHECK_APPROVE])).toBe(true)
+    expect(access.canAny([P.STOCKCHECK_UPDATE, P.STOCKCHECK_CANCEL, P.STOCKCHECK_SUBMIT])).toBe(false)
+    state.user.permissions = [P.STOCKCHECK_VIEW]
+    await act(async () => root.render(<Probe />))
+    expect(access.can(P.STOCKCHECK_VIEW)).toBe(false)
+    expect(access.can(P.STOCKCHECK_APPROVE)).toBe(false)
+  } finally {
+    state.user = previous
+    await act(async () => root.unmount())
+  }
+})

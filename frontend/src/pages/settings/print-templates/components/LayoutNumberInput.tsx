@@ -40,7 +40,7 @@ export function LayoutNumberInput({ value, min, max, roundOnBlur = false, onValu
     onChange={event => {
       const raw = event.currentTarget.value
       setDraft(raw)
-      if (!event.currentTarget.validity.badInput) apply(raw, false)
+      if (!roundOnBlur && !event.currentTarget.validity.badInput) apply(raw, false)
     }}
     onBlur={event => {
       if (draft != null && !event.currentTarget.validity.badInput) apply(draft, roundOnBlur)

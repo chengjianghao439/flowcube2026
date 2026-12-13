@@ -827,7 +827,8 @@ function WorkspaceInner() {
             </DialogDescription>
           </DialogHeader>
 
-          <div className="flex-1 overflow-y-auto p-5 space-y-4 bg-background">
+          <div role="region" aria-label="小满权限明细" tabIndex={0}
+            className="flex-1 overflow-y-auto p-5 space-y-4 bg-background focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">
             {capabilities && (
               <>
                 <div className="space-y-2">

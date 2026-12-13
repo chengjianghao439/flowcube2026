@@ -38,9 +38,9 @@ const category = { id: 4, name: '合成分类', level: 1, status: 1, sortOrder: 
 const payment = { id: 6, type: 2, orderNo: 'SYN-SO6', partyName: '合成客户', totalAmount: 10, paidAmount: 0, balance: 10, status: 1, statusName: '未收', confirmStatus: 1 }
 const receipt = { id: 7, type: 2, receiptNo: 'SYN-R7', partyName: '合成客户', amount: 10, settledAmount: 0, balance: 10, status: 1, statusName: '待核销' }
 const statement = { id: 8, type: 2, statementNo: 'SYN-ST8', partyName: '合成客户', totalAmount: 10, settledAmount: 0, balance: 10, status: 1, statusName: '草稿' }
-const printer = { id: 9, code: 'SYN-PR9', name: '合成打印机', type: 1, status: 1, clientId: 'synthetic-client', clientAliasName: '合成设备' }
+const printer = { id: 9, warehouseId: 31, code: 'SYN-PR9', name: '合成打印机', type: 1, status: 1, clientId: 'synthetic-client', clientAliasName: '合成设备' }
 const carrier = { id: 10, code: 'SYN-CA10', name: '合成承运商', type: 'express', platformCode: 'sf', isActive: true }
-const template = { id: 11, name: '合成打印模板', type: 1, isDefault: false }
+const template = { id: 11, name: '合成打印模板', type: 1, isDefault: true, revision: 'v1' }
 const expense = { id: 12, claimNo: 'SYN-E12', title: '合成报销', totalAmount: 10, status: 1, statusName: '草稿', applicantName: '合成人员', items: [] }
 const returnOrder = { id: 15, returnNo: 'SYN-RT15', status: 1, statusName: '草稿', totalAmount: 10, supplierName: '合成供应商', customerName: '合成客户', warehouseName: '合成仓库', createdAt: '2026-10-21 10:00:00' }
 const list = (rows: unknown[] = []) => ({ list: rows, pagination: { page: 1, pageSize: 200, total: rows.length } })
@@ -55,6 +55,7 @@ function authorize(extra: string[] = []) {
   useAuthStore.getState().login('synthetic-only', null, { id: 999, roleId: 5, permissions: [...readPermissions, ...extra] } as User)
 }
 function dataFor(path: string) {
+  if (path === '/system/client-capabilities') return { schemaVersion: 1, printerAreas: true }
   if (path === '/categories/tree') return [category]
   if (path === '/products') return list([product])
   if (path === '/products/3') return product
@@ -64,9 +65,10 @@ function dataFor(path: string) {
   if (path === '/logistics/freight/settlements') return list()
   if (path === '/logistics') return list()
   if (path === '/print-templates') return [template]
-  if (path === '/printers') return [printer]
+  if (path === '/printers') return [{ ...printer, online: false, warehouseName: '合成仓库' }]
   if (path === '/printers/registration-warehouses') return [{ id: 31, name: '合成仓库' }]
-  if (path === '/printer-bindings') return {}
+  if (path === '/racks/areas') return [{ id: 2, warehouseId: 31, status: 1, name: '东区' }]
+  if (path === '/printer-bindings') return { routes: [] }
   if (path === '/payments') return { ...list([payment]), summary: { totalAmount: 10, paidAmount: 0, balance: 10 } }
   if (path === '/payments/receipts') return list([receipt])
   if (path === '/payments/statements') return list([statement])
@@ -326,12 +328,17 @@ test('打印模板只读隐藏新建编辑删除，管理权限可编辑', async
   await draw(<PrintTemplatesPage />, '/settings/print-templates')
   expect(host.textContent).toContain(template.name)
   expect(queryByRole(host, 'button', { name: /新建模板/ })).toBeNull()
-  expect(queryByRole(host, 'button', { name: '编辑' })).toBeNull()
-  expect(queryByRole(host, 'button', { name: '更多操作' })).toBeNull()
+  expect(queryByRole(host, 'button', { name: /^(编辑|修复|删除)/ })).toBeNull()
+  expect(queryByRole(host, 'button', { name: /^更多操作/ })).toBeNull()
   expect(getByRole(host, 'button', { name: '查看' })).toBeTruthy()
   await act(async () => authorize([P.PRINT_TEMPLATE_MANAGE]))
   expect(getByRole(host, 'button', { name: /新建模板/ })).toBeTruthy()
-  expect(getByRole(host, 'button', { name: '编辑' })).toBeTruthy()
+  expect(getByRole(host, 'button', { name: `编辑 ${template.name}` })).toBeTruthy()
+  await click(`更多操作 ${template.name}`, host)
+  const blocked = getByRole(document.body, 'menuitem', { name: `删除（需保留可用模板） ${template.name}` })
+  expect(blocked.getAttribute('aria-disabled')).toBe('true')
+  expect(queryByRole(document.body, 'menuitem', { name: /^设为默认/ })).toBeNull()
+  expect(writes).toEqual([])
 })
 
 test('承运商只读查看账号链接明确标成查看', async () => {
@@ -342,6 +349,93 @@ test('承运商只读查看账号链接明确标成查看', async () => {
   expect(getByRole(host, 'button', { name: '管理月结账号' })).toBeTruthy()
 })
 
+test.each(['legacy', 'missing-routes', 'missing-areas'])('旧服务器或不完整的用途数据不可覆盖区域 (%s)', async mode => {
+  authorize([P.PRINT_PRINTER_MANAGE])
+  apiClient.defaults.adapter = async config => {
+    const path = config.url!
+    if (config.method !== 'get') writes.push(path)
+    else reads.push(path)
+    if (path === '/system/client-capabilities' && mode === 'legacy') {
+      throw new AxiosError('old', 'ERR_BAD_REQUEST', config, undefined, {
+        data: {}, status: 404, statusText: 'Not found', headers: {}, config,
+      })
+    }
+    const data = path === '/printers' && mode === 'legacy' ? [printer] : path === '/printer-bindings'
+      ? mode === 'missing-routes' ? {} : { routes: [{ printer_id: printer.id, warehouse_id: 31, print_type: 'rack_label' }] }
+      : dataFor(path)
+    return { data: { success: true, data }, status: 200, statusText: 'OK', headers: {}, config }
+  }
+  await draw(<PrintersPage />, '/settings/printers')
+  expect(host.textContent).toContain(printer.name)
+  expect(reads).toContain('/system/client-capabilities')
+  if (mode === 'legacy') {
+    expect(reads).not.toContain('/racks/areas')
+    expect(host.textContent).toContain('状态未知')
+    expect(host.textContent).toContain('仓库 #31')
+  }
+  expect(host.textContent).not.toContain('全部区域')
+  const button = queryByRole(host, 'button', { name: `绑定用途 ${printer.name}` }) as HTMLButtonElement | null
+  expect(!button || button.disabled).toBe(true)
+  expect(writes).toEqual([])
+})
+
+test('用途编辑打开时重读新绑定，未修改不提交，保存时携带打开时的原值', async () => {
+  authorize([P.PRINT_PRINTER_MANAGE])
+  let snapshot: unknown = { routes: [] }, sent: unknown
+  const original = apiClient.defaults.adapter
+  apiClient.defaults.adapter = async config => {
+    if (config.url === '/printers/9/uses') sent = JSON.parse(config.data)
+    else if (config.url !== '/printer-bindings' && typeof original === 'function') return original(config)
+    return { config, status: 200, statusText: 'OK', headers: {}, data: { success: true, data: snapshot } }
+  }
+  await draw(<PrintersPage />, '/settings/printers')
+  const label = `绑定用途 ${printer.name}`
+  await vi.waitFor(() => expect((getByRole(host, 'button', { name: label }) as HTMLButtonElement).disabled).toBe(false))
+  snapshot = { routes: [{ printer_id: 9, warehouse_id: 31, print_type: 'rack_label', area_ids: [2] }] }
+  await click(label, host)
+  const dialog = await findByRole(document.body, 'dialog', { name: '绑定业务用途' })
+  const save = getByRole(dialog, 'button', { name: '保存用途' }) as HTMLButtonElement
+  expect(save.disabled).toBe(true)
+  expect(getByRole(dialog, 'button', { name: '货架条码' }).getAttribute('aria-pressed')).toBe('true')
+  await click('货架条码', dialog)
+  expect(save.disabled).toBe(false)
+  await click('保存用途', dialog)
+  expect(sent).toEqual({ uses: [], expectedBinding: {
+    clientId: printer.clientId, warehouseId: 31, name: printer.name, type: printer.type, uses: [{ type: 'rack_label', areaIds: [2] }],
+  } })
+})
+
+test('保存前能力重查暂时不可用，保留用途与选区，恢复后再允许写入', async () => {
+  authorize([P.PRINT_PRINTER_MANAGE])
+  await draw(<PrintersPage />, '/settings/printers')
+  const label = `绑定用途 ${printer.name}`
+  await vi.waitFor(() => expect((getByRole(host, 'button', { name: label }) as HTMLButtonElement).disabled).toBe(false))
+  await click(label, host)
+  const dialog = await findByRole(document.body, 'dialog', { name: '绑定业务用途' })
+  await click('库存条码', dialog)
+  await click('东区', dialog)
+  const [cached] = query.getQueryCache().findAll({ queryKey: ['client-capabilities'] })
+  query.setQueryData(cached.queryKey, cached.state.data, { updatedAt: Date.now() - 31_000 })
+  const original = apiClient.defaults.adapter
+  apiClient.defaults.adapter = async config => {
+    if (config.url !== '/system/client-capabilities' && typeof original === 'function') return original(config)
+    throw new AxiosError('暂时不可用', 'ERR_BAD_RESPONSE', config, undefined, {
+      data: {}, status: 503, statusText: 'Unavailable', headers: {}, config,
+    })
+  }
+  await click('保存用途', dialog)
+  await act(async () => { await vi.waitFor(() => expect(cached.state.status).toBe('error')) })
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 15)) })
+  expect(writes).toEqual([])
+  expect(dialog.isConnected).toBe(true)
+  expect((getByRole(dialog, 'button', { name: '保存用途' }) as HTMLButtonElement).disabled).toBe(true)
+  apiClient.defaults.adapter = original
+  await act(async () => { await query.refetchQueries({ queryKey: ['client-capabilities'] }) })
+  await vi.waitFor(() => expect((getByRole(dialog, 'button', { name: '保存用途' }) as HTMLButtonElement).disabled).toBe(false))
+  expect(getByRole(dialog, 'button', { name: '东区' }).getAttribute('aria-pressed')).toBe('true')
+  expect(writes).toEqual([])
+})
+
 test('打印机查看不授予别名保存、状态切换或用途绑定', async () => {
   await draw(<PrintersPage />, '/settings/printers')
   expect(host.textContent).toContain(printer.name)
@@ -349,20 +443,87 @@ test('打印机查看不授予别名保存、状态切换或用途绑定', async
   expect(queryByRole(host, 'button', { name: '在线' })).toBeNull()
   expect(queryByRole(host, 'button', { name: `绑定用途 ${printer.name}` })).toBeNull()
   await act(async () => authorize([P.PRINT_PRINTER_MANAGE]))
-  expect(getByRole(host, 'button', { name: '保存' })).toBeTruthy()
+  expect(queryByRole(host, 'button', { name: '保存' })).toBeNull()
+  await vi.waitFor(() => expect(host.textContent).toContain('电脑离线'))
+  await click(`更多操作 ${printer.name}`, host)
+  await act(async () => { await userEvent.click(getByRole(document.body, 'menuitem', { name: `修改电脑名称 ${printer.name}` })) })
+  const rename = await vi.waitFor(() => getByRole(document.body, 'dialog', { name: '修改电脑名称' }))
+  const alias = getByRole(rename, 'textbox', { name: '电脑名称' }) as HTMLInputElement
+  expect(alias.value).toBe(printer.clientAliasName)
+  await act(async () => { await userEvent.type(alias, '一') })
+  await act(async () => {
+    query.setQueriesData({ queryKey: ['printers'] }, [{ ...printer, online: true }])
+    await new Promise(resolve => setTimeout(resolve, 10))
+  })
+  expect(host.textContent).toContain('电脑在线')
+  expect(alias.value).toBe('合成设备一')
+  const canUnload = () => window.dispatchEvent(new Event('beforeunload', { cancelable: true }))
+  expect(canUnload()).toBe(false)
+  await click('取消', rename)
+  expect(canUnload()).toBe(true)
   await click(`绑定用途 ${printer.name}`, host)
-  const binding = getByRole(document.body, 'dialog', { name: '绑定业务用途' })
+  const binding = await findByRole(document.body, 'dialog', { name: '绑定业务用途' })
   expect(binding.querySelector(':scope > .fc-form-dialog-body [aria-pressed]')).toBeTruthy()
+  await act(async () => { await userEvent.click(binding.querySelector<HTMLElement>('[aria-pressed]')!) })
+  expect(canUnload()).toBe(false)
   const footer = binding.querySelector<HTMLElement>(':scope > .fc-dialog-footer')!
   expect(getByRole(footer, 'button', { name: '关闭' }).classList.contains('fc-button')).toBe(true)
   await click('关闭', footer)
+  expect(canUnload()).toBe(true)
   expect(queryByRole(document.body, 'dialog', { name: '绑定业务用途' })).toBeNull()
   await act(async () => authorize())
   expect(queryByRole(host, 'button', { name: '保存' })).toBeNull()
   expect(writes).toEqual([])
 })
 
-test('打印机关联本机等待设备读取期间撤权，不发送更新请求', async () => {
+test.each([true, false])('绑定打印机时自动处理本机信息，已有绑定 %s', async existing => {
+  const origin = 'https://synthetic.invalid'
+  vi.spyOn(apiConfig, 'getEffectiveApiOrigin').mockReturnValue(origin)
+  const credential = 'a'.repeat(64)
+  const store = vi.fn().mockResolvedValue({ persisted: true })
+  const reset = vi.fn()
+  const bindingEvent = vi.fn()
+  window.addEventListener('flowcube:print-client-registered', bindingEvent, { once: true })
+  vi.stubGlobal('flowcubeDesktop', {
+    isDesktop: true,
+    getPrintClientCredential: async () => existing ? credential : null,
+    setPrintClientCredential: store, resetPrintClientIdentity: reset,
+    getClientInfo: async () => ({ clientId: 'second-desktop', hostname: '另一台电脑' }),
+    getSystemPrinters: async () => [{ name: printer.name }],
+  })
+  const read = apiClient.defaults.adapter
+  const calls: string[] = []
+  apiClient.defaults.adapter = async config => {
+    if (config.method === 'get' && typeof read === 'function') return read(config)
+    calls.push(config.url!)
+    expect(config.baseURL).toBe(origin + '/api')
+    expect(config._erpApiFallbackTried).toBe(true)
+    if (config.url === '/printers/bind-local') {
+      expect(config.headers.get('X-Client-Id')).toBe('second-desktop')
+      expect(config.headers.get('X-Print-Client-Credential')).toBe(credential)
+      expect(JSON.parse(config.data)).toEqual({ name: printer.name, type: 1, warehouseId: 31,
+        uses: [{ type: 'container_label', areaIds: [2] }, { type: 'rack_label', areaIds: null }] })
+    }
+    return { data: { success: true, data: { credential } }, status: 200, statusText: 'OK', headers: {}, config }
+  }
+  authorize([P.PRINT_PRINTER_MANAGE])
+  await draw(<PrintersPage />, '/settings/printers')
+  expect(host.textContent).not.toContain('注册')
+  await vi.waitFor(() => expect((getByRole(host, 'button', { name: '绑定打印机' }) as HTMLButtonElement).disabled).toBe(false))
+  await click('绑定打印机', host)
+  await click('库存条码', document.body)
+  await click('东区', document.body)
+  await click('货架条码', document.body)
+  await click('确认绑定', document.body)
+  await vi.waitFor(() => expect(queryByRole(document.body, 'dialog', { name: '绑定打印机' })).toBeNull())
+  expect(calls).toEqual(existing ? ['/printers/bind-local'] : ['/printers/clients/register', '/printers/bind-local'])
+  expect(reset).not.toHaveBeenCalled()
+  expect(bindingEvent.mock.calls[0][0].detail).toEqual({ reusedClientId: existing ? 'second-desktop' : undefined })
+  if (existing) expect(store).not.toHaveBeenCalled()
+  else expect(store).toHaveBeenCalledWith(origin, credential)
+})
+
+test('打印机重新绑定到本机等待设备读取期间撤权，不发送更新请求', async () => {
   let release!: (value: string) => void
   vi.spyOn(apiConfig, 'getEffectiveApiOrigin').mockReturnValue('https://synthetic.invalid')
   vi.stubGlobal('flowcubeDesktop', {
@@ -375,9 +536,13 @@ test('打印机关联本机等待设备读取期间撤权，不发送更新请�
   await click(`更多操作 ${printer.name}`, host)
   await vi.waitFor(async () => {
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 5)) })
-    expect(getByRole(document.body, 'menuitem', { name: `关联本机 ${printer.name}` }).getAttribute('aria-disabled')).not.toBe('true')
+    expect(getByRole(document.body, 'menuitem', { name: `重新绑定到本机 ${printer.name}` }).getAttribute('aria-disabled')).not.toBe('true')
   })
-  await act(async () => { await userEvent.click(getByRole(document.body, 'menuitem', { name: `关联本机 ${printer.name}` })) })
+  await act(async () => { await userEvent.click(getByRole(document.body, 'menuitem', { name: `重新绑定到本机 ${printer.name}` })) })
+  await vi.waitFor(() => expect(getByRole(document.body, 'button', { name: '库存条码' })).toBeTruthy())
+  await click('库存条码', document.body)
+  await click('东区', document.body)
+  await click('确认绑定', document.body)
   expect(release).toBeTypeOf('function')
   await act(async () => authorize())
   await act(async () => { release('synthetic-only'); await new Promise(resolve => setTimeout(resolve, 5)) })

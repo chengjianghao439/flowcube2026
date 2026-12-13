@@ -50,4 +50,15 @@ const resetSecret = async (req, res, next) => {
   } catch (e) { next(e) }
 }
 
-module.exports = { list, detail, create, update, setStatus, resetSecret }
+const remove = async (req, res, next) => {
+  try {
+    const data = await svc.remove(Number(req.params.id), {
+      userId: req.user.userId,
+      scopeWarehouseIds: scope(req),
+      requestKey: req.headers['x-request-key'],
+    })
+    return successResponse(res, data, '设备已删除')
+  } catch (e) { next(e) }
+}
+
+module.exports = { list, detail, create, update, setStatus, resetSecret, remove }

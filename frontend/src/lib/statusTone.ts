@@ -16,7 +16,7 @@ export const STATUS_TONE_CLASS = {
   /** 中性态：草稿、停用、空闲、未开始——尚未发生任何事 */
   draft: 'bg-muted text-muted-foreground border-border',
   /** 进行中：已占库、拣货中、收货中、待上架，一切流程内的中间态 */
-  active: 'bg-primary/10 text-primary border-primary/20',
+  active: 'bg-primary/10 text-primary-ink border-primary/20',
   /** 终态成功：已完成、已出库、已执行、启用、质检合格 */
   success: 'bg-success/10 text-success-ink border-success/20',
   /** 需要留意但不算失败：在途、超时待确认、部分完成、逾期临近 */

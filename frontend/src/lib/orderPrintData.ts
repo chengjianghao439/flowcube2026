@@ -10,6 +10,8 @@ import type { PrintItem } from '@/components/print/TemplateRenderer'
 import type { SaleOrder } from '@/types/sale'
 import type { PurchaseOrder } from '@/types/purchase'
 import type { InboundTask } from '@/types/inbound-tasks'
+import type { CashMoneyProof, SaleReturn } from '@/api/returns'
+import { ordinaryNetLabel, returnNet } from './returnSourcePresentation'
 
 // ─── 销售单 ─────────────────────────────────────────────────────────────────
 
@@ -58,7 +60,8 @@ export function mapPurchaseOrderToPrint(order: PurchaseOrder): { data: Record<st
       orderNo:         order.orderNo ?? '',
       customerName:    '',
       supplierName:    order.supplierName ?? '',
-      orderDate:       formatDisplayDate(order.expectedDate || order.createdAt, ''),
+      orderDate:       formatDisplayDate(order.createdAt, ''),
+      expectedDate:    formatDisplayDate(order.expectedDate, ''),
       warehouseName:   order.warehouseName ?? '',
       salesperson:     order.operatorName ?? '',
       receiverName:    '',
@@ -75,6 +78,7 @@ export function mapPurchaseOrderToPrint(order: PurchaseOrder): { data: Record<st
       unit: it.unit,
       quantity: it.quantity,
       unitPrice: Number(it.unitPrice),
+      priceText: unitPrice(it.unitPrice, 8),
       amount: Number(it.amount),
       articleNumber: it.articleNumber ?? '',
       spec: it.spec ?? '',
@@ -87,9 +91,11 @@ export function mapPurchaseOrderToPrint(order: PurchaseOrder): { data: Record<st
 // ─── 收货订单 ───────────────────────────────────────────────────────────────
 
 export function mapInboundTaskToPrint(task: InboundTask): { data: Record<string, string>; items: PrintItem[] } {
+  const sources = new Set((task.items ?? []).map(item => item.purchaseOrderNo).filter(Boolean))
   return {
     data: {
       title:           '收货订单',
+      documentKind:    'receipt',
       orderNo:         task.taskNo ?? '',
       customerName:    '',
       supplierName:    task.supplierName ?? '',
@@ -100,7 +106,9 @@ export function mapInboundTaskToPrint(task: InboundTask): { data: Record<string,
       receiverPhone:   '',
       receiverAddress: '',
       totalAmount:     '',
-      remark:          task.purchaseOrderNo ? `采购单：${task.purchaseOrderNo}` : '混合采购',
+      purchaseOrderNo: task.purchaseOrderNo || (sources.size === 1 ? [...sources][0] : '') || '',
+      purchaseSource:  sources.size > 1 ? '混合采购' : '',
+      remark:          task.remark ?? '',
       operator:        task.operatorName ?? '',
       printDate:       formatDisplayDateTime(new Date()),
     },
@@ -121,9 +129,14 @@ export function mapInboundTaskToPrint(task: InboundTask): { data: Record<string,
 
 // ─── 退货单（通用） ─────────────────────────────────────────────────────────
 
-interface ReturnOrderLike {
+interface ReturnOrderLike extends CashMoneyProof {
+  returnNo?: string
   orderNo?: string
   type?: string
+  status?: number
+  moneyModel?: SaleReturn['moneyModel']
+  amountBasis?: SaleReturn['amountBasis']
+  commercialModel?: SaleReturn['commercialModel']
   supplierName?: string
   customerName?: string
   warehouseName?: string
@@ -133,6 +146,7 @@ interface ReturnOrderLike {
   createdAt?: string
   statusName?: string
   items?: Array<{
+    dispatchComponentId?: number | null
     productCode?: string | null
     productName?: string | null
     unit?: string | null
@@ -148,10 +162,17 @@ interface ReturnOrderLike {
 
 export function mapReturnOrderToPrint(order: ReturnOrderLike): { data: Record<string, string>; items: PrintItem[] } {
   const typeLabel = order.type === 'purchase' ? '采购退货单' : '销售退货单'
+  const kit = order.type === 'sale' && (order.commercialModel === 'kit-v1' || order.items?.some(it => it.dispatchComponentId != null))
+  const ordinary = order.type === 'sale' && order.moneyModel === 'ordinary-net-v1' && order.amountBasis
+  const amountLabel = kit ? (order.status === 3 ? '实际净冲减' : order.status === 4 ? '原估算（已取消）' : '预计最多冲减')
+    : ordinary ? ordinaryNetLabel(ordinary, order.status ?? 0) : '退货金额'
+  const formatAmount = (value: number) => kit || ordinary ? `¥${returnNet(value, order)}` : money(value)
   return {
     data: {
-      title:           typeLabel,
-      orderNo:         order.orderNo ?? '',
+      title:           order.status === 4 ? `${typeLabel}（已取消）` : typeLabel,
+      orderNo:         order.returnNo ?? order.orderNo ?? '',
+      returnParty:     (order.type === 'purchase' ? order.supplierName : order.customerName) ?? '',
+      returnPartyLabel: order.type === 'purchase' ? '供应商' : '客户',
       customerName:    order.customerName ?? '',
       supplierName:    order.supplierName ?? '',
       orderDate:       formatDisplayDate(order.createdAt, ''),
@@ -160,7 +181,9 @@ export function mapReturnOrderToPrint(order: ReturnOrderLike): { data: Record<st
       receiverName:    '',
       receiverPhone:   '',
       receiverAddress: '',
-      totalAmount:     order.totalAmount != null ? money(order.totalAmount) : '',
+      totalAmount:     order.totalAmount != null ? formatAmount(order.totalAmount) : '',
+      returnAmountLabel: amountLabel,
+      returnPriceLabel: ordinary ? '原单价参考' : '单价',
       remark:          order.remark ?? '',
       operator:        order.operatorName ?? '',
       printDate:       formatDisplayDateTime(new Date()),
@@ -171,7 +194,9 @@ export function mapReturnOrderToPrint(order: ReturnOrderLike): { data: Record<st
       unit: it.unit ?? '',
       quantity: it.quantity ?? 0,
       unitPrice: Number(it.unitPrice ?? 0),
+      priceText: it.unitPrice == null ? '' : unitPrice(Number(it.unitPrice), 8),
       amount: Number(it.amount ?? 0),
+      amountText: it.amount == null ? '' : formatAmount(Number(it.amount)),
       articleNumber: it.articleNumber ?? '',
       spec: it.spec ?? '',
       color: it.color ?? '',

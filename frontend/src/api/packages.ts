@@ -140,6 +140,7 @@ interface PackagePrintDispatchHint {
 }
 
 export interface PackagePrintJob {
+  renderFailed?: boolean
   id?: number
   jobType?: string | null
   status?: number
@@ -158,6 +159,7 @@ export const finishPackageApi = (packageId: number, requestKey?: string, config?
     id: number
     status: number
     statusName: string
+    warehouseTaskId?: number
     allPackagesDone?: boolean
     printQueued?: boolean
     awaitingPrint?: boolean
@@ -180,6 +182,7 @@ export const finishPackageApi = (packageId: number, requestKey?: string, config?
 export const printPackageLabelApi = (packageId: number, requestKey?: string, config?: AxiosRequestConfig) =>
   client.post<{
     queued: boolean
+    renderFailed?: boolean
     job: PackagePrintJob | unknown
   }>(`/packages/${packageId}/print-label`, undefined, {
     ...config,

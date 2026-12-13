@@ -7,9 +7,11 @@ import { Button } from '../../frontend/src/components/ui/button'
 import { Badge } from '../../frontend/src/components/ui/badge'
 import { SummaryStrip } from '../../frontend/src/components/shared/SummaryStrip'
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '../../frontend/src/components/ui/dialog'
-import { Select, SelectTrigger, SelectValue } from '../../frontend/src/components/ui/select'
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '../../frontend/src/components/ui/select'
 import { PickerField } from '../../frontend/src/components/shared/PickerField'
 import { DatePicker } from '../../frontend/src/components/shared/DatePicker'
+import PdaHeader, { PdaRefreshButton } from '../../frontend/src/components/pda/PdaHeader'
+import PdaFlowSteps from '../../frontend/src/components/pda/PdaFlowSteps'
 
 function Fixture() {
   const [open, setOpen] = useState(true)
@@ -64,5 +66,40 @@ function Fixture() {
   </section>
   </>
 }
-createRoot(document.getElementById('root')!).render(<Fixture />)
+function ReadabilityFixture() {
+  return <>
+    <div className="pda-root">
+      <PdaHeader title="WT20261213011" subtitle="江南家居体验中心" onBack={() => {}}
+        right={<div className="flex items-center gap-1.5"><span className="text-xs font-medium tabular-nums">0/1 箱</span>
+          <PdaRefreshButton loading={false} onRefresh={() => {}} />
+        </div>} />
+      <PdaFlowSteps steps={[
+        { id: 'source', label: '扫整件来源' }, { id: 'target', label: '扫目标盒' }, { id: 'confirm', label: '确认放货' },
+      ]} currentId="source" />
+      <div role="alert" className="flex items-center justify-between gap-3 text-xs">
+        <span>刷新失败，已保留当前 2 个任务</span>
+        <Button size="sm" variant="outline">重新刷新</Button>
+      </div>
+      <Button id="waiting" size="pda" disabled>请先逐箱扫码核对（已核对 0/2 箱）</Button>
+    </div>
+    <div className="desktop-workspace" style={{ width: 792 }}>
+      <Select disabled>
+        <SelectTrigger id="pending-area" aria-label="区域"><SelectValue placeholder="请先选择仓库" /></SelectTrigger>
+      </Select>
+      <Select disabled value="empty">
+        <SelectTrigger id="pending-account" aria-label="收入账户"><SelectValue /></SelectTrigger>
+        <SelectContent><SelectItem value="empty">请选择收入账户</SelectItem></SelectContent>
+      </Select>
+      <Button id="pending-draft" disabled>生成采购单草稿</Button>
+      <Button id="active-draft">生成采购单草稿</Button>
+      <Button id="pending-select" variant="outline" disabled>全选可采购（0）</Button>
+      <SummaryStrip items={[
+        { label: '资金余额', value: '¥1,000,000,004,806.67' }, { label: '账户', value: '2' },
+        { label: '本期收入', value: '¥18.00' }, { label: '本期支出', value: '¥2.00' },
+      ]} />
+    </div>
+  </>
+}
+
+createRoot(document.getElementById('root')!).render(location.search === '?readability' ? <ReadabilityFixture /> : <Fixture />)
 requestAnimationFrame(() => requestAnimationFrame(() => { (window as unknown as { __styleReady: boolean }).__styleReady = true }))

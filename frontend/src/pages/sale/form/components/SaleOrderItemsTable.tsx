@@ -1,3 +1,4 @@
+import { TableScrollArea } from '@/components/shared/TableScrollArea'
 import { ResizableTable } from '@/components/shared/ResizableTable'
 import { productIdentityColumns } from '@/components/shared/productIdentityColumns'
 import { useId } from 'react'
@@ -55,7 +56,7 @@ export function SaleOrderItemsTable({
   const numericCustomerId = Number(customerId) || 0
   const historyByProduct = useCustomerPriceHistory(numericCustomerId, items.map(item => item.productId), readEnabled && numericCustomerId > 0)
   return (
-    <div className={cn('overflow-x-auto', !compact && 'rounded-lg border border-border')}>
+    <TableScrollArea aria-label="销售商品录入" className={cn('overflow-x-auto', !compact && 'rounded-lg border border-border')}>
       <TableShell compact={compact}>
         <tbody onKeyDown={handleGridKeyDown}>
           {items.map((item, rowIndex) => {
@@ -142,7 +143,7 @@ export function SaleOrderItemsTable({
           })}
         </tbody>
       </TableShell>
-    </div>
+    </TableScrollArea>
   )
 }
 

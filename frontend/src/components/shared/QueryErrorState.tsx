@@ -3,6 +3,22 @@ import { Button } from '@/components/ui/button'
 import { EmptyState } from './EmptyState'
 import { formatErrorMessage } from '@/utils/displayFormatters'
 
+// 后台刷新失败时原数据仍可查阅，明确标注为上次结果。
+export function QueryRefreshError({ label, fetching, onRetry }: {
+  label: string
+  fetching: boolean
+  onRetry: () => void
+}) {
+  return (
+    <div role="status" className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-md border border-warning/30 bg-warning/10 px-3 py-2 text-sm text-warning-ink">
+      <span>{label}刷新失败，当前显示上次加载的内容。</span>
+      <Button type="button" size="sm" variant="outline" disabled={fetching} onClick={onRetry}>
+        {fetching ? '正在刷新' : '重试'}
+      </Button>
+    </div>
+  )
+}
+
 interface ErrorPayload {
   message?: string
   code?: string

@@ -15,6 +15,7 @@ const {
 } = require('./helpers/smokeTestKit')
 const inboundService = require('../backend/src/modules/inbound-tasks/inbound-tasks.service')
 const printJobsService = require('../backend/src/modules/print-jobs/print-jobs.service')
+const { bindSmokePrintUse } = require('./helpers/printClientIdentity')
 const reportsService = require('../backend/src/modules/reports/reports.service')
 
 async function createImportWorkbook(rows) {
@@ -37,6 +38,7 @@ async function main() {
   const log = createLogger()
   const ctx = await prepareSmokeContext()
   const { http, warehouse, location, product, supplier, printer, pdaHeaders } = ctx
+  let unbindLabel
 
   try {
     log.section('service contract')
@@ -158,6 +160,7 @@ async function main() {
     )
 
     log.section('print mainline')
+    unbindLabel = await bindSmokePrintUse(ctx, 'product_label')
     const printCreate = await http.post('/api/print-jobs', {
       token: adminToken,
       json: {
@@ -381,7 +384,7 @@ async function main() {
     })
     await expectJsonSuccess(log, pdaPutaway2, '经有效 PDA 扫码上架完成')
   } finally {
-    await ctx.close()
+    try { await unbindLabel?.() } finally { await ctx.close() }
   }
 
   const summary = log.summary()

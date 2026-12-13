@@ -250,15 +250,10 @@ export function installPdaGlobals(): void {
     }
     pdaPrintInFlight = true
     try {
-      const pid = readStoredPdaPrinterId() ?? await syncPdaLabelPrinterBinding()
-      if (!pid) {
-        toast.error('未找到库存条码标签打印机绑定，请先在后台打印机管理中配置')
-        return
-      }
       const res = await payloadClient.post<{ id: number }>(
         '/print-jobs',
         {
-          printerId: pid,
+          jobType: 'container_label',
           warehouseId: getDeviceSession()?.warehouseId ?? null,
           title: 'PDA 标签',
           content: body,

@@ -7,6 +7,7 @@ import { applyErpApiBaseFromStorage } from '@/lib/apiOrigin'
 import { IS_CAPACITOR_PDA } from '@/lib/platform'
 import { persistLoginSuccess } from '@/lib/loginCredentials'
 import { useWorkspaceStore } from '@/store/workspaceStore'
+import { clearDeviceSession } from '@/lib/pdaDeviceBinding'
 import { syncPdaLabelPrinterBinding } from '@/lib/pdaRuntime'
 import { ensureDeviceSession } from '@/api/pda-session'
 import { resolveErpLoginDestination } from '@/router/erpLoginDestination'
@@ -17,11 +18,11 @@ export type LoginMutationVars = LoginParams
 export function useLogin(redirectTo?: string) {
   const login = useAuthStore(s => s.login)
   const navigate = useNavigate()
-  const isPdaLogin = !!matchPath('/pda/login', useLocation().pathname)
+  const isPdaLogin = !!matchPath('/pda/login', useLocation().pathname) || IS_CAPACITOR_PDA
 
   return useMutation({
     mutationFn: ({ username, password }: LoginMutationVars) =>
-      isPdaLogin || IS_CAPACITOR_PDA
+      isPdaLogin
         ? loginApi({ username, password }, { headers: { 'X-Client': 'pda' } })
         : loginApi({ username, password }),
     onSuccess: async (data, variables) => {
@@ -38,15 +39,17 @@ export function useLogin(redirectTo?: string) {
         applyErpApiBaseFromStorage()
       }
       useWorkspaceStore.getState().closeAll()
+      // login() 会立即放行工作台。先同步清掉上次作业上下文，原生存储按队列先删旧票、再存新票。
+      if (isPdaLogin) void clearDeviceSession({ resetKnownWarehouse: true })
       // refreshToken（2026-08-21 权衡修复）：access 2h 过期后自动换新
       login(data.token, data.refreshToken ?? null, data.user)
       const sessionGeneration = useAuthStore.getState().sessionGeneration
       // PDA 端先换取当前仓库的设备票据，再同步该仓库下的标签打印机绑定，避免无票据时命中错误仓库打印机
-      if (isPdaLogin) {
-        await ensureDeviceSession().catch(() => null)
-        if (useAuthStore.getState().sessionGeneration !== sessionGeneration) return
+      const deviceSession = isPdaLogin ? await ensureDeviceSession().catch(() => null) : null
+      if (useAuthStore.getState().sessionGeneration !== sessionGeneration) return
+      if (!isPdaLogin || deviceSession?.warehouseId) {
+        await syncPdaLabelPrinterBinding().catch(() => null)
       }
-      await syncPdaLabelPrinterBinding().catch(() => null)
       if (useAuthStore.getState().sessionGeneration !== sessionGeneration) return
       persistLoginSuccess(variables.username)
       const destination = isPdaLogin

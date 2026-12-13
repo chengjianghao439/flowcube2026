@@ -106,3 +106,20 @@ test('系统设置不再展示公司信息跳转卡片，且无小满权限时�
     viewNoPerm.close()
   }
 })
+
+test('从设置进入统一更新中心，不重复发起原生检查', async () => {
+  const triggerUpdateCheck = vi.fn()
+  const open = vi.fn()
+  window.flowcubeDesktop = { isDesktop:true, triggerUpdateCheck }
+  window.addEventListener('flowcube-open-update', open)
+  const page = await mount()
+  try {
+    await act(async () => { await page.user.click(getByRole(page.host, 'button', { name:'检查更新' })) })
+    expect(open).toHaveBeenCalledTimes(1)
+    expect(triggerUpdateCheck).not.toHaveBeenCalled()
+  } finally {
+    window.removeEventListener('flowcube-open-update', open)
+    delete window.flowcubeDesktop
+    page.close()
+  }
+})

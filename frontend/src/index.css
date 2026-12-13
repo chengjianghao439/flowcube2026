@@ -1,5 +1,9 @@
 @import "tailwindcss";
 @config "../tailwind.config.js";
+/* 文字与实心按钮分开调色，沿用现有的 text-primary 和 hover:text-primary。 */
+@theme inline {
+  --text-color-primary: hsl(var(--primary-ink));
+}
 /* Light primitives are shared by the ERP shell, login, print and portals. */
 /* 保留暗色与 PDA 的既有基础令牌；浅色电脑端在独立条件内覆盖。 */
 :root {
@@ -11,6 +15,7 @@
   --popover-foreground: 222.2 84% 4.9%;
   /* primary: 降饱和(83→58) + 略深(53→47)，对标 Linear/飞书后台风格 */
   --primary: 221 58% 47%;
+  --primary-ink: var(--primary);
   --primary-foreground: 210 40% 98%;
   --secondary: 210 40% 96.1%;
   --secondary-foreground: 222.2 47.4% 11.2%;
@@ -80,6 +85,7 @@
   --popover: 0 0% 100%;
   --popover-foreground: var(--foreground);
   --primary: var(--blue-70);
+  --primary-ink: var(--blue-80);
   --primary-foreground: 0 0% 100%;
   --primary-action: var(--blue-70);
   --primary-hover: var(--blue-80);
@@ -139,8 +145,9 @@
   --card-foreground: 210 38% 96%;
   --popover: 222 34% 13.5%;
   --popover-foreground: 210 38% 96%;
-  /* primary: 暗色模式降饱和(91→68)，避免霓虹蓝，深底配暗字对比度 ≥ 7:1 */
+  /* 暗色实心按钮用深色字，单号、链接和浅底标签用更亮的蓝。 */
   --primary: var(--blue-70);
+  --primary-ink: var(--blue-90);
   --primary-foreground: 222.2 47.4% 4%;
   --primary-action: var(--blue-70);
   --primary-hover: var(--blue-80);
@@ -195,6 +202,14 @@
   background-color:color-mix(in srgb,hsl(var(--destructive)) 86%,black);
 }
 :where(:root) body:not(:has(:where(.pda-root,#pda-username))) :is(.fc-dialog,.fc-app-dialog) { border-radius:var(--radius-dialog); box-shadow:var(--shadow-popover); }
+
+/* 电脑端保留禁用状态，单独弱化底色，避免按钮上的数量和条件跟着整块变淡。 */
+body:not(:has(.pda-root, :where(#pda-username))) button.fc-button:is(.bg-primary, .border-border):disabled {
+  background-color: hsl(var(--foreground) / .08);
+  border-color: transparent;
+  color: hsl(var(--foreground) / .7);
+  opacity: 1;
+}
 
 /* 共用表格与普通明细表头使用相同的不透明底色。 */
 .data-table-header-surface,
@@ -581,6 +596,12 @@
   opacity: 0.9;
 }
 
+/* 刷新、翻页失败时保留任务列表，重试按钮也要能用手指点中。 */
+.pda-root [role="alert"] .fc-button {
+  min-height: 2.75rem;
+  min-width: 2.75rem;
+}
+
 /* PDA 保留原选择器的触控高度（>=44px）和多行文字空间，也覆盖移到 body 的弹层。 */
 body:has(:where(.pda-root,#pda-username)) .fc-select-trigger {
   height: auto;
@@ -613,6 +634,9 @@ body:has(:where(.pda-root,#pda-username)) .fc-select-trigger {
   .pda-desktop-frame .pda-min-h-viewport {
     min-height: 100%;
   }
+  .pda-desktop-frame .pda-h-viewport {
+    height: 100%;
+  }
 }
 
 /* 禁止长按弹出系统菜单（复制/粘贴等），避免误触 */
@@ -636,13 +660,14 @@ html {
   touch-action: manipulation;
 }
 
-/* ERP 桌面壳层固定占满可视视口并由工作区内部滚动，禁止外层页面产生多余上下滑动与边缘回弹；
-   严格限定存在 .desktop-shell-sample 时生效，不影响官网宣传页、登录页与 PDA 的正常滚动。 */
-html:has(.desktop-shell-sample),
-body:has(.desktop-shell-sample) {
-  height: 100%;
-  overflow: hidden;
-  overscroll-behavior: none;
+/* 屏幕上由工作区内部滚动。打印时不能锁住根节点，否则长订单和发货清单只会输出第一页。 */
+@media screen {
+  html:has(.desktop-shell-sample),
+  body:has(.desktop-shell-sample) {
+    height: 100%;
+    overflow: hidden;
+    overscroll-behavior: none;
+  }
 }
 .desktop-shell-sample {
   height: 100vh;

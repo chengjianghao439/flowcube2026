@@ -10,7 +10,7 @@ import { PERMISSIONS as P } from '@/lib/permission-codes'
 import PdaDevicesPage from './index'
 
 const api = vi.hoisted(() => ({
-  list: vi.fn(), warehouses: vi.fn(), create: vi.fn(), update: vi.fn(), status: vi.fn(), reset: vi.fn(),
+  list: vi.fn(), warehouses: vi.fn(), create: vi.fn(), update: vi.fn(), status: vi.fn(), reset: vi.fn(), remove: vi.fn(),
 }))
 vi.mock('@/api/pda-devices', () => ({
   listPdaDevicesApi: api.list,
@@ -18,6 +18,7 @@ vi.mock('@/api/pda-devices', () => ({
   updatePdaDeviceApi: api.update,
   setPdaDeviceStatusApi: api.status,
   resetPdaDeviceSecretApi: api.reset,
+  deletePdaDeviceApi: api.remove,
 }))
 vi.mock('@/api/warehouses', () => ({ getWarehousesActiveApi: api.warehouses }))
 
@@ -50,13 +51,21 @@ test.each([false, true])('设备列表保留查看能力，写入口仅设备管
     expect(Boolean(page.queryByRole('button', { name: '编辑' }))).toBe(canManage)
     expect(Boolean(page.queryByRole('columnheader', { name: '操作' }))).toBe(canManage)
     expect(Boolean(api.warehouses.mock.calls.length)).toBe(canManage)
+    expect(host.textContent).not.toContain('立即退出登录')
+    expect(page.getByRole('columnheader', { name: /有效登录凭证/ })).toBeTruthy()
     if (canManage) {
       await act(async () => user.click(page.getByRole('button', { name: '更多操作' })))
       expect(within(document.body).getByRole('menuitem', { name: '停用' })).toBeTruthy()
-      expect(within(document.body).getByRole('menuitem', { name: '重置密钥' })).toBeTruthy()
-      await act(async () => user.keyboard('{Escape}'))
+      expect(within(document.body).queryByRole('menuitem', { name: '删除' })).toBeNull()
+      await act(async () => user.click(within(document.body).getByRole('menuitem', { name: '重置密钥' })))
+      const reset = await within(document.body).findByRole('dialog', { name: /重置设备密钥/ })
+      expect(reset.textContent).toContain('重新绑定')
+      expect(reset.textContent).not.toContain('退出登录')
+      await act(async () => user.click(within(reset).getByRole('button', { name: '取消' })))
       await act(async () => user.click(page.getByRole('button', { name: '编辑' })))
       const edit = within(document.body).getByRole('dialog', { name: /编辑设备/ })
+      expect(edit.textContent).toContain('重新核对作业仓库')
+      expect(edit.textContent).not.toMatch(/退出登录|重新登录/)
       expect(edit.querySelector('.fc-form-dialog-body')?.nextElementSibling?.classList.contains('fc-dialog-footer')).toBe(true)
       await act(async () => useAuthStore.getState().updateUser({ permissions: [P.PDA_DEVICE_VIEW] }))
       expect(within(document.body).queryByRole('dialog', { name: /编辑设备/ })).toBeNull()
@@ -66,6 +75,7 @@ test.each([false, true])('设备列表保留查看能力，写入口仅设备管
     expect(api.update).not.toHaveBeenCalled()
     expect(api.status).not.toHaveBeenCalled()
     expect(api.reset).not.toHaveBeenCalled()
+    expect(api.remove).not.toHaveBeenCalled()
   } finally {
     await act(async () => root.unmount())
     cache.clear()

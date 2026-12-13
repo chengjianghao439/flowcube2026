@@ -26,8 +26,8 @@ const { verifyManifestSignature, normalizePemKey } = require('../desktop/lib/man
 const root = path.resolve(__dirname, '..')
 
 function resolveManifestPublicKey({ env = process.env, homeDir = os.homedir() } = {}) {
-  const fromEnv = normalizePemKey(env.FLOWCUBE_UPDATE_MANIFEST_PUBLIC_KEY || '')
-  if (fromEnv) return fromEnv
+  const fromEnv = env.FLOWCUBE_UPDATE_MANIFEST_PUBLIC_KEY?.trim()
+  if (fromEnv) return normalizePemKey(fromEnv) || fromEnv
   const candidates = [
     path.join(root, 'desktop/build/update-manifest-pubkey.pem'),
     path.join(homeDir, '.config/flowcube/desktop-manifest-ed25519.pub.pem'),
@@ -35,8 +35,8 @@ function resolveManifestPublicKey({ env = process.env, homeDir = os.homedir() } 
   for (const file of candidates) {
     try {
       if (fs.existsSync(file)) {
-        const pem = normalizePemKey(fs.readFileSync(file, 'utf8'))
-        if (pem) return pem
+        const pem = fs.readFileSync(file, 'utf8').trim()
+        if (pem) return normalizePemKey(pem) || pem
       }
     } catch {
       // 忽略不可读路径，继续探测下一候选
@@ -62,42 +62,85 @@ function resolveOrigin(argv, env = process.env, runner = execFileSync) {
   throw new Error('缺少站点的 origin：用 --origin https://… 指定，或配置 deploy 配置的 erpOrigin')
 }
 
+function validDigest(value) {
+  return typeof value === 'string' && /^[a-f0-9]{64}$/i.test(value)
+}
+
+function downloadUrl(raw, origin) {
+  if (typeof raw !== 'string' || !raw.trim()) return null
+  try {
+    // 旧版纯函数调用没有 origin，只能校验协议和路径。实际验收始终传入本站地址。
+    const url = new URL(raw, origin || 'https://offline.invalid')
+    if (url.protocol !== 'https:' || url.username || url.password || url.hash) return null
+    if (origin && url.origin !== new URL(origin).origin) return null
+    return url
+  } catch { return null }
+}
+
+function validInstaller(manifest, expected, filename) {
+  const url = downloadUrl(manifest?.url, expected.origin)
+  return url?.pathname === `/versions/v${expected.desktopVersion}/${filename}` && !url.search
+}
+
+function validApkUrl(pda, expected) {
+  const url = downloadUrl(pda.downloadUrl, expected.origin)
+  if (url?.pathname !== '/api/pda/download') return false
+  const codes = url.searchParams.getAll('code')
+  const versions = url.searchParams.getAll('v')
+  const hashes = url.searchParams.getAll('sha256')
+  return codes.length === 1 && codes[0] === String(expected.pdaVersionCode)
+    && (!versions.length || (versions.length === 1 && versions[0] === expected.pdaVersion))
+    && (!hashes.length || (hashes.length === 1 && /^[a-f0-9]{64}$/.test(hashes[0]) && hashes[0] === pda.sha256))
+}
+
+function pdaReleaseBehind(response, expected) {
+  const live = response?.data
+  if (response?.success !== true || live?.available !== true || !Number.isInteger(live.versionCode)
+    || live.versionCode <= 0 || live.versionCode >= expected.pdaVersionCode) return false
+  // 正式版才提示补跑。版本名与 Android 更新序号矛盾时需先人工核对。
+  if (typeof live.version !== 'string' || !/^\d+\.\d+\.\d+$/.test(live.version)
+    || live.version.localeCompare(expected.pdaVersion, 'en', { numeric: true }) > 0) return false
+  // 兼容无摘要的旧清单，下载地址始终要对应线上这份清单。
+  return (live.sha256 === undefined || validDigest(live.sha256))
+    && validApkUrl(live, { origin: expected.origin, pdaVersion: live.version, pdaVersionCode: live.versionCode })
+}
+
 /**
  * 纯函数：只做判定，不发请求，便于离线回归。
- * expected: { desktopVersion, pdaVersion, pdaVersionCode }
+ * expected: { desktopVersion, pdaVersion, pdaVersionCode, origin?, manifestPublicKey? }
  */
 function assessLiveRelease({ latestJson, appUpdate, pdaVersion, health }, expected) {
   const checks = []
   const record = (name, ok, detail) => checks.push({ name, ok: !!ok, detail })
 
   const desktopVersion = expected.desktopVersion
+  const filename = `FlowCube-Setup-${desktopVersion}.exe`
+  if (latestJson?.success !== undefined) record('桌面更新清单状态', latestJson.success === true, `success=${latestJson.success}`)
   record('桌面更新清单版本', latestJson?.version === desktopVersion, `latest.json=${latestJson?.version ?? '(缺失)'}，期望 ${desktopVersion}`)
-  record('桌面安装包路径', typeof latestJson?.url === 'string' && latestJson.url.endsWith(`/versions/v${desktopVersion}/FlowCube-Setup-${desktopVersion}.exe`),
-    `url=${latestJson?.url ?? '(缺失)'}`)
-  record('桌面安装包摘要', /^[a-f0-9]{64}$/i.test(latestJson?.sha256 || ''), `sha256=${latestJson?.sha256 ? `${latestJson.sha256.slice(0, 12)}…` : '(缺失)'}`)
-  record('桌面更新说明', typeof latestJson?.notes === 'string' && latestJson.notes.includes(`v${desktopVersion}`), `notes 首行=${(latestJson?.notes || '').split('\n')[0] || '(缺失)'}`)
+  record('桌面安装包路径', validInstaller(latestJson, expected, filename), `latest.json 须指向本站 /versions/v${desktopVersion}/${filename}`)
+  record('桌面安装包摘要', validDigest(latestJson?.sha256), `sha256=${validDigest(latestJson?.sha256) ? `${latestJson.sha256.slice(0, 12)}…` : '(缺失或无效)'}`)
+  const notes = typeof latestJson?.notes === 'string' ? latestJson.notes : ''
+  record('桌面更新说明', notes.includes(`v${desktopVersion}`), `notes 首行=${notes.split('\n')[0] || '(缺失)'}`)
 
   const updateData = appUpdate?.data ?? appUpdate ?? {}
   const updateVersion = updateData?.version
+  if (appUpdate?.success !== undefined) record('桌面更新接口状态', appUpdate.success === true, `success=${appUpdate.success}`)
   record('桌面更新接口版本', updateVersion === desktopVersion, `/api/app-update/latest=${updateVersion ?? '(缺失)'}，期望 ${desktopVersion}`)
+  // 正式清单只含 URL，接口会补出 filename。兼容客户端从 fileName 或 URL 末段取得文件名。
+  const names = [latestJson?.filename, latestJson?.fileName, updateData.filename, updateData.fileName]
+  record('桌面安装包文件名', names.every(name => name == null || (typeof name === 'string' && name.trim() === filename)),
+    `声明的文件名须为 ${filename}`)
+  if (expected.origin || updateData.url !== undefined) {
+    record('桌面更新接口下载地址', validInstaller(updateData, expected, filename), '下载地址须与本站正式版本路径一致')
+  }
+  if (expected.origin || updateData.sha256 !== undefined) {
+    record('桌面更新接口摘要', validDigest(updateData.sha256) && validDigest(latestJson?.sha256)
+      && updateData.sha256.toLowerCase() === latestJson.sha256.toLowerCase(), '两份清单的 SHA256 须一致')
+  }
 
-  const manifestPublicKey = normalizePemKey(expected.manifestPublicKey || '')
-  if (manifestPublicKey) {
-    const filename = `FlowCube-Setup-${desktopVersion}.exe`
-    const latestSigOk = verifyManifestSignature({
-      version: latestJson?.version,
-      sha256: latestJson?.sha256,
-      filename: latestJson?.filename || filename,
-      signature: latestJson?.signature,
-      signatureAlg: latestJson?.signatureAlg,
-    }, manifestPublicKey)
-    const apiSigOk = verifyManifestSignature({
-      version: updateData?.version,
-      sha256: updateData?.sha256,
-      filename: updateData?.filename || filename,
-      signature: updateData?.signature,
-      signatureAlg: updateData?.signatureAlg,
-    }, manifestPublicKey)
+  if (expected.manifestPublicKey) {
+    const latestSigOk = verifyManifestSignature({ ...latestJson, filename }, expected.manifestPublicKey)
+    const apiSigOk = verifyManifestSignature({ ...updateData, filename }, expected.manifestPublicKey)
     record(
       '桌面更新清单 Ed25519 签名',
       latestSigOk && apiSigOk,
@@ -106,14 +149,19 @@ function assessLiveRelease({ latestJson, appUpdate, pdaVersion, health }, expect
   }
 
   const pda = pdaVersion?.data ?? {}
+  record('PDA 版本接口状态', pdaVersion?.success === true, `success=${pdaVersion?.success ?? '(缺失)'}`)
   record('PDA 已发布版本', pda.version === expected.pdaVersion,
     `/api/pda/version=${pda.version ?? '(缺失)'}，期望 ${expected.pdaVersion}`)
-  record('PDA 已发布 versionCode', Number(pda.versionCode) === Number(expected.pdaVersionCode),
+  record('PDA 已发布 versionCode', (Number.isInteger(pda.versionCode) || typeof pda.versionCode === 'string')
+    && String(pda.versionCode) === String(expected.pdaVersionCode),
     `versionCode=${pda.versionCode ?? '(缺失)'}，期望 ${expected.pdaVersionCode}`)
-  record('PDA 安装包可下载', pda.available === true && typeof pda.downloadUrl === 'string' && pda.downloadUrl.includes(`code=${expected.pdaVersionCode}`),
+  record('PDA 安装包可下载', pda.available === true && validApkUrl(pda, expected),
     `available=${pda.available}，downloadUrl=${pda.downloadUrl ? '已提供' : '(缺失)'}`)
+  if (expected.origin || pda.sha256 !== undefined) {
+    record('PDA 下载完整性（清单摘要）', validDigest(pda.sha256), '清单须提供有效 SHA256')
+  }
   record('PDA 更新说明', typeof pda.releaseNote === 'string' && pda.releaseNote.trim().length > 0,
-    `releaseNote=${pda.releaseNote ? `${pda.releaseNote.slice(0, 24)}…` : '(缺失)'}`)
+    `releaseNote=${typeof pda.releaseNote === 'string' ? `${pda.releaseNote.slice(0, 24)}…` : '(缺失)'}`)
 
   record('生产健康检查', health?.success === true && (health?.data?.status ?? 'ok') === 'ok', `/api/health=${health?.data?.status ?? '(缺失)'}`)
 
@@ -121,16 +169,18 @@ function assessLiveRelease({ latestJson, appUpdate, pdaVersion, health }, expect
 }
 
 async function fetchJson(fetchImpl, origin, endpoint, timeoutMs = 15000) {
-  const response = await fetchImpl(`${origin}${endpoint}`, { headers: { 'Cache-Control': 'no-cache' }, signal: AbortSignal.timeout(timeoutMs) })
+  const response = await fetchImpl(`${origin}${endpoint}`, { redirect: 'error', headers: { 'Cache-Control': 'no-cache' }, signal: AbortSignal.timeout(timeoutMs) })
+  if (response.redirected) throw new Error(`${endpoint} 不允许跳转`)
   if (!response.ok) throw new Error(`${endpoint} 返回 HTTP ${response.status}`)
   return response.json()
 }
 
 async function verifyDownload(fetchImpl, origin, downloadPath, expectedHash) {
-  if (!/^[a-f0-9]{64}$/i.test(expectedHash || '')) throw new Error('缺少有效 SHA256')
-  const url = new URL(downloadPath, origin)
-  if (url.origin !== new URL(origin).origin || url.protocol !== 'https:') throw new Error('安装包必须使用本站 HTTPS 地址')
+  if (!validDigest(expectedHash)) throw new Error('缺少有效 SHA256')
+  const url = downloadUrl(downloadPath, origin)
+  if (!url) throw new Error('安装包必须使用本站 HTTPS 地址')
   const response = await fetchImpl(url.href, { redirect: 'error', signal: AbortSignal.timeout(120000) })
+  if (response.redirected) throw new Error('安装包不允许跳转')
   if (!response.ok || !response.body) throw new Error(`下载返回 HTTP ${response.status}`)
   const digest = createHash('sha256')
   let size = 0
@@ -144,6 +194,11 @@ async function verifyDownload(fetchImpl, origin, downloadPath, expectedHash) {
 }
 
 async function verifyLiveRelease({ origin, fetchImpl = fetch, logger = console.log, expected = {}, manifestPublicKey }) {
+  const site = new URL(origin)
+  if (site.protocol !== 'https:' || site.username || site.password || site.pathname !== '/' || site.search || site.hash) {
+    throw new Error('发布验收须使用 HTTPS 站点地址')
+  }
+  origin = site.origin
   const desktop = readJson('desktop/package.json')
   const pdaManifest = readJson('backend/apk/version.json')
   const resolvedPubKey = manifestPublicKey !== undefined
@@ -152,6 +207,7 @@ async function verifyLiveRelease({ origin, fetchImpl = fetch, logger = console.l
       ? expected.manifestPublicKey
       : (fetchImpl === fetch ? resolveManifestPublicKey() : ''))
   const expectation = {
+    origin,
     desktopVersion: expected.desktopVersion || desktop.version,
     pdaVersion: expected.pdaVersion || pdaManifest.version,
     pdaVersionCode: expected.pdaVersionCode || pdaManifest.versionCode,
@@ -175,7 +231,7 @@ async function verifyLiveRelease({ origin, fetchImpl = fetch, logger = console.l
   const failed = checks.filter(check => !check.ok)
   checks.forEach(check => logger(`${check.ok ? '✅' : '❌'} ${check.name}：${check.detail}`))
   logger(`\n核对 ${origin}：${checks.length - failed.length}/${checks.length} 项一致（期望桌面 ${expectation.desktopVersion}、PDA ${expectation.pdaVersion}/${expectation.pdaVersionCode}）`)
-  if (failed.some(check => check.name.startsWith('PDA'))) {
+  if (pdaReleaseBehind(pdaVersion, expectation)) {
     logger('\nPDA 尚未发布本版。用发布提交补跑（勿在只改文档、带 [skip ci] 的提交上跑）：')
     logger('  gh workflow run build-pda-apk.yml --ref main -f checkout_ref=<已部署的发布提交 SHA>')
   }

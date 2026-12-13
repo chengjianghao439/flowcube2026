@@ -166,7 +166,7 @@ export function DatePicker({ id, 'aria-label': ariaLabel, 'aria-invalid': invali
           </button>
         </div>
       </PopoverAnchor>
-      <PopoverContent className="fc-date-menu w-auto p-0" align="start"
+      <PopoverContent aria-label="选择日期" className="fc-date-menu w-auto p-0" align="start"
         onOpenAutoFocus={event => { event.preventDefault(); interactedOutside.current = false }}
         onFocusOutside={event => { if (event.target === inputRef.current) event.preventDefault() }}
         onInteractOutside={() => { interactedOutside.current = true }}

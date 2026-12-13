@@ -51,6 +51,7 @@ async function main() {
       const r = await fetch(`http://127.0.0.1:${server.address().port}/api/${mod}${path}`, { method, headers, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(10000) })
       const payload = await r.json()
       if (method === 'POST' && path === '' && payload.data?.id) remember(tables[mod], payload.data.id)
+      if (mod === 'racks' && path === '/areas' && method === 'POST' && payload.data?.id) remember('warehouse_areas', payload.data.id)
       if (mod === 'sorting-bins' && path === '/batch' && Array.isArray(payload.data)) for (const row of payload.data) remember(tables[mod], row.id)
       return { status: r.status, ...payload }
     }
@@ -84,8 +85,16 @@ async function main() {
     await expect('warehouses','越仓更新',`/${whB.id}`,'PUT',{...whBody,name:`${mark}B`,isActive:true},403,scoped)
     await expect('warehouses','越仓删除',`/${whEmpty.id}`,'DELETE',undefined,403,scoped)
 
-    const rackBody={warehouseId:whA.id,zone:mark,code:`${mark}R`,name:mark,maxLevels:3,maxPositions:4,remark:mark}
-    const rackA=await create('racks',rackBody),rackB=await create('racks',{...rackBody,warehouseId:whB.id})
+    const areaBody = { name: mark, status: 1 }
+    await expect('racks','区域只读账号禁止新增','/areas','POST',{ ...areaBody, warehouseId: whA.id },403,reader)
+    await expect('racks','跨仓禁止新增区域','/areas','POST',{ ...areaBody, warehouseId: whB.id },403,scoped)
+    const areaA = await expect('racks','创建本仓区域','/areas','POST',{ ...areaBody, warehouseId: whA.id },200,scoped)
+    const areaB = await expect('racks','另一仓同名区域','/areas','POST',{ ...areaBody, warehouseId: whB.id },200)
+    check('racks','区域只读当前仓',(await req('racks','/areas','GET',undefined,scoped)).data.map(row => row.id),[areaA.id])
+    const rackBody={warehouseId:whA.id,areaId:areaA.id,code:`${mark}R`,name:mark,maxLevels:3,maxPositions:4,remark:mark}
+    const wrongArea = await req('racks','','POST',{ ...rackBody, areaId: areaB.id })
+    check('racks','同名异仓区域不能混用',[wrongArea.status, wrongArea.code],[400, 'RACK_AREA_INVALID'])
+    const rackA=await create('racks',rackBody),rackB=await create('racks',{...rackBody,warehouseId:whB.id,areaId:areaB.id})
     assert.ok(rackA?.id&&rackB?.id)
     check('racks','H条码及配置持久化',[rackA.barcode, rackA.maxLevels,rackA.maxPositions],[`H${String(rackA.id).padStart(6,'0')}`,3,4])
     await expect('racks','同仓重码','','POST',rackBody,400)
@@ -196,7 +205,7 @@ async function main() {
     if(server)await new Promise(resolve=>server.close(resolve))
     try {
       for(const [table,col,values] of [['auth_audit_logs','user_id',ids('sys_users')],['user_warehouse_scope','user_id',ids('sys_users')],['sys_role_permissions','role_id',ids('sys_roles')]])if(values.length){await pool.query(`DELETE FROM ${table} WHERE ${col} IN (?)`,[values]);const [[r]]=await pool.query(`SELECT COUNT(*) n FROM ${table} WHERE ${col} IN (?)`,[values]);assert.equal(Number(r.n),0)}
-      for(const table of ['warehouse_task_items','warehouse_tasks','sorting_bins','inventory_containers','inventory_stock','inventory_logs','warehouse_locations','warehouse_racks','product_items','inventory_warehouses','sys_users','sys_roles'])if(ids(table).length){await pool.query(`DELETE FROM ${table} WHERE id IN (?)`,[ids(table)]);const [[r]]=await pool.query(`SELECT COUNT(*) n FROM ${table} WHERE id IN (?)`,[ids(table)]);assert.equal(Number(r.n),0,`cleanup ${table}`)}
+      for(const table of ['warehouse_task_items','warehouse_tasks','sorting_bins','inventory_containers','inventory_stock','inventory_logs','warehouse_locations','warehouse_racks','warehouse_areas','product_items','inventory_warehouses','sys_users','sys_roles'])if(ids(table).length){await pool.query(`DELETE FROM ${table} WHERE id IN (?)`,[ids(table)]);const [[r]]=await pool.query(`SELECT COUNT(*) n FROM ${table} WHERE id IN (?)`,[ids(table)]);assert.equal(Number(r.n),0,`cleanup ${table}`)}
       console.log('[warehouse-masterdata] cleanup verified: all owned IDs removed; no whole-table delete; sequences preserved')
     } finally {try { await cleanupFixtureSessionFamilies(pool) } finally { await pool.end() }}
   }

@@ -1,3 +1,4 @@
+import { TableScrollArea } from '@/components/shared/TableScrollArea'
 import { OrderEntryUnitSelect } from '@/components/shared/OrderEntryUnitSelect'
 import { getWorkspaceListPath } from '@/lib/workspaceListNavigation'
 import { ReturnSourceButton } from '@/pages/returns/ReturnSourceButton'
@@ -661,13 +662,13 @@ function FormView({ closeTab, tabPath, editOrder, copyOrder, onSaved, paused = f
         }
       >
         {items.length === 0 ? <p className="py-6 text-center text-sm text-muted-foreground">暂无商品明细</p> : <>
-          <div className="overflow-x-auto" data-table-scroll onKeyDown={handleGridKeyDown}>
+          <TableScrollArea aria-label="采购商品录入" className="overflow-x-auto" data-table-scroll onKeyDown={handleGridKeyDown}>
             <PurchaseEntryTable rowCount={items.length + 1} stickyHeader={items.length >= VIRTUAL_TABLE_THRESHOLD}>
               {items.length >= VIRTUAL_TABLE_THRESHOLD
                 ? <VirtualTableBody data={parsedItems} columns={7} getRowKey={rowKey} renderRow={renderItem} onScrollToIndexReady={registerScroll} />
                 : <tbody>{parsedItems.map((item, idx) => renderItem(item, idx))}</tbody>}
             </PurchaseEntryTable>
-          </div>
+          </TableScrollArea>
           <div className="desktop-order-total flex flex-wrap items-center justify-between gap-3 border-t border-border px-3 py-2 text-sm">
             <div className="min-w-0 space-y-1"><p className="text-muted-body">商品明细：{items.length} 行{summary.invalidLineCount > 0 && <span className="ml-2 text-warning-ink">金额仅含有效明细</span>}</p><PurchaseQuantitySummary groups={summary.quantityGroups} /></div>
             <p className="tabular-nums"><span className="mr-3 text-muted-foreground">采购金额</span><strong>{money(summary.amount)}</strong></p>
@@ -1157,7 +1158,7 @@ function DetailView({ purchaseId, closeTab, tabPath }: { purchaseId: number; clo
       </SectionCard>
 
       <SectionCard title="商品明细" compact noPadding>
-        <div data-workspace-scroll tabIndex={0} aria-label="采购商品明细" className="max-h-[min(60vh,36rem)] overflow-auto [&>div]:rounded-none [&>div]:border-0 [&>div]:overflow-visible [&_[data-table-scroll]]:overflow-visible [&_thead]:sticky [&_thead]:top-0 [&_thead]:z-10">
+        <TableScrollArea data-workspace-scroll tabIndex={0} aria-label="采购商品明细" className="max-h-[min(60vh,36rem)] overflow-auto [&>div]:rounded-none [&>div]:border-0 [&>div]:overflow-visible [&_[data-table-scroll]]:overflow-visible [&_thead]:sticky [&_thead]:top-0 [&_thead]:z-10">
         <DataTable columns={[
           { key: 'productName', title: '商品', width: 32, minWidth: 200, render: (_, item) => <PurchaseProductIdentity item={item} /> },
           { key: 'quantity', title: '订购量', width: 13, minWidth: 92, align: 'right', render: (_, item) => <div className="tabular-nums">{qty(item.entryQty ?? (item.entryUnit === item.unit || !item.entryUnit ? item.quantity : null))}
@@ -1180,7 +1181,7 @@ function DetailView({ purchaseId, closeTab, tabPath }: { purchaseId: number; clo
           { key: 'amount', title: '金额', width: 12, minWidth: 92, align: 'right', render: v => <span className="font-medium tabular-nums">{money(Number(v))}</span> },
         ] satisfies TableColumn<PurchaseOrderItem>[]}
           data={order.items ?? []} rowKey="id" emptyText="暂无商品明细" fluid virtualized columnStorageKey="purchase-detail-items" />
-        </div>
+        </TableScrollArea>
         <div aria-label="采购商品明细汇总" className="desktop-order-total flex flex-wrap items-center justify-end gap-x-6 gap-y-2 border-t border-border px-4 py-3 text-sm">
           <span className="mr-auto tabular-nums"><span className="text-muted-foreground">明细</span> {order.items?.length ?? 0} 行</span>
           <PurchaseQuantitySummary groups={groupPurchaseQuantities(order.items ?? [], 'saved')} />

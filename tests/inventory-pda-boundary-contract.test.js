@@ -4,7 +4,7 @@
  * 目标：从源码级锁死全部 11 项物理库存变动入口：
  * 1. 所有物理容器/库存变动路由必须同时挂载 `pdaOnly` 与 `pdaSessionRequired()`；
  * 2. 已封堵的 ERP 直改库存入口必须显式返回 410，且不再直接写入容器或库存表；
- * 3. 两段式流程（收货撤回、盘点强制 ERP 审批、期初导入暂存、调拨在途差异审批、退货逐箱核对）
+ * 3. 两段式流程（收货撤回、盘点强制 PDA 审批、期初导入暂存、调拨在途差异审批、退货逐箱核对）
  *    的后端关键闸门不被意外删改。
  *
  * 运行：npm run test:inventory-pda-boundary
@@ -121,6 +121,8 @@ test('全部物理库存/容器变动路由必须同时挂载 pdaOnly、pdaSessi
     ['backend/src/modules/stockcheck/stockcheck.routes.js', [
       { method: 'POST', routePath: '/:id/request-approval' },
       { method: 'POST', routePath: '/:id/items/:itemId/scan' },
+      { method: 'POST', routePath: '/:id/items/:itemId/refresh' },
+      { method: 'POST', routePath: '/:id/cancel' },
       { method: 'POST', routePath: '/:id/items/:itemId/surplus' },
       { method: 'POST', routePath: '/:id/surplus/:surplusId/confirm-barcode' },
       { method: 'POST', routePath: '/:id/locations/:locationId/scan' },
@@ -228,7 +230,7 @@ test('收货撤回必须两段式（ERP 发起待撤回 + PDA 全容器逐箱核
   assert.doesNotMatch(reqBody, /syncStockFromContainers/)
 })
 
-test('盘点强制经 ERP 确认（无零差异豁免），且落账仅限状态 5', () => {
+test('盘点强制经有审批权的人员在 PDA 确认（无零差异豁免），且落账仅限状态 5', () => {
   const { DOCUMENT_STATUS_RULES } = require('../backend/src/constants/documentStatusRules')
   const actions = DOCUMENT_STATUS_RULES.stockcheck.actions
   assert.deepEqual(actions.requestApproval.from, [1])
@@ -239,9 +241,9 @@ test('盘点强制经 ERP 确认（无零差异豁免），且落账仅限状态
   assert.equal(actions.submit.to, 2)
 
   const scSvc = readCodeNoLineComments('backend/src/modules/stockcheck/stockcheck.service.js')
-  // approveDiff 不得改容器或同步库存缓存
-  const appStart = scSvc.indexOf('async function approveDiff(')
-  assert.ok(appStart >= 0, '未找到 approveDiff 定义')
+  // 审批和驳回不改容器或库存缓存
+  const appStart = scSvc.indexOf('async function reviewCount(')
+  assert.ok(appStart >= 0, '未找到盘点审批事务')
   const tail = scSvc.slice(appStart)
   const nextFn = tail.slice(30).search(/\nasync function |\nfunction |\nmodule\.exports/)
   const appBody = nextFn > 0 ? tail.slice(0, nextFn + 30) : tail
@@ -256,7 +258,7 @@ test('退货出库发货事务内必须强制校验多箱逐箱核对闭环', ()
   assert.match(helpers, new RegExp(escapeRegExp('RETURN_BOXES_UNVERIFIED')))
 })
 
-test('岗位职责隔离 2B：系统管理员开放最大权限、非库房岗位须显式授予库房资格，强制 PDA 设备绑仓，下架 ERP 仓库发货页面', () => {
+test('岗位职责隔离 2B：系统管理员开放最大权限、非库房岗位须显式授予库房资格，强制 PDA 会话选仓，下架 ERP 仓库发货页面', () => {
   const authMw = readCodeNoLineComments('backend/src/middleware/auth.js')
   const pdaExecStart = authMw.indexOf('function requirePdaExecution(')
   assert.ok(pdaExecStart >= 0, '未找到 requirePdaExecution 定义')
@@ -268,8 +270,9 @@ test('岗位职责隔离 2B：系统管理员开放最大权限、非库房岗�
   const pdaSessionMw = readCodeNoLineComments('backend/src/middleware/pdaSession.js')
   assert.match(pdaSessionMw, /PDA_DEVICE_WAREHOUSE_REQUIRED/)
 
-  const pdaDevRoutes = readCodeNoLineComments('backend/src/modules/pda-devices/pda-devices.routes.js')
-  assert.doesNotMatch(pdaDevRoutes, /warehouseId:.*\.nullable\(\)/)
+  const sessions = readCodeNoLineComments('backend/src/modules/pda/pda.sessions.service.js')
+  assert.match(sessions, /PDA_WAREHOUSE_SELECTION_REQUIRED/)
+  assert.match(pdaSessionMw, /warehouseId: Number\(row\.session_warehouse_id\)/)
 
   const routeDefs = readCodeNoLineComments('frontend/src/router/routeDefinitions.ts')
   assert.doesNotMatch(routeDefs, /\/warehouse-shipping\b/)
@@ -315,10 +318,17 @@ test('ERP 审批端闸门（erpOnly + JWT clientType）、期初漂移闸门、�
 
   const scRoutes = readCodeNoLineComments('backend/src/modules/stockcheck/stockcheck.routes.js')
   const scCalls = extractRouteCalls(scRoutes)
+  const draftCancel = scCalls.find(x => x.routePath === '/:id/cancel-draft')
+  assert.ok(draftCancel, '电脑需要独立的草稿取消入口')
+  assert.match(draftCancel.body, /\berpOnly\b/)
+  assert.match(draftCancel.body, /PERMISSIONS\.STOCKCHECK_CANCEL/)
   for (const pathLit of ['/:id/approve-diff', '/:id/reject-diff']) {
     const c = scCalls.find(x => x.routePath === pathLit)
     assert.ok(c, `缺少盘点审批路由 ${pathLit}`)
-    assert.match(c.body, /\berpOnly\b/, `盘点审批路由 ${pathLit} 必须挂载 erpOnly`)
+    assert.match(c.body, /\bpdaOnly\b/)
+    assert.match(c.body, /\bpdaSessionRequired\(\)/)
+    assert.match(c.body, /requirePermission\(PERMISSIONS\.STOCKCHECK_APPROVE\)/)
+    assert.doesNotMatch(c.body, /\berpOnly\b/)
   }
 
   const impRoutes = readCodeNoLineComments('backend/src/modules/import/import.routes.js')
@@ -344,8 +354,10 @@ test('ERP 审批端闸门（erpOnly + JWT clientType）、期初漂移闸门、�
   assert.ok(saleConfirm, '缺少改单生效确认路由')
   assert.match(saleConfirm.body, /\berpOnly\b/, '销售改单生效确认路由必须挂载 erpOnly')
 
-  const scSvc = readCodeNoLineComments('backend/src/modules/stockcheck/stockcheck.service.js')
-  assert.match(scSvc, /FORMAL_SCANS_CHANGED/, '盘点正式提交必须校验 expectedFormalVersion 并在正式明细变更时返回 409 FORMAL_SCANS_CHANGED')
+  const scan = readCodeNoLineComments('backend/src/modules/stockcheck/stockcheck.scan.js')
+  assert.match(scan, /assertFormalVersion\(itemVersion\(/)
+  assert.match(scan, /assertFormalVersion\(locationVersion\(/)
+  assert.match(readCodeNoLineComments('backend/src/modules/stockcheck/stockcheck.versions.js'), /409,\s*'FORMAL_SCANS_CHANGED'/, '盘点正式提交必须校验 expectedFormalVersion 并在正式明细变更时返回 409 FORMAL_SCANS_CHANGED')
 
   const initSvc = readCodeNoLineComments('backend/src/modules/import/import.stock-init.js')
   assert.match(initSvc, /STOCK_INIT_REVERIFY_REQUIRED/, '期初提交审批与 ERP 批准必须拦截已漂移明细')

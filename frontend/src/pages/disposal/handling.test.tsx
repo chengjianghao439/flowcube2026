@@ -65,6 +65,7 @@ test.each(['sourceNo=', 'sourceType=', 'sourceNo=&sourceNo=', 'sourceType=&sourc
   actualAdapter({ scrap: true })
   const registration = buildWorkspaceTabRegistrationFromPath('/disposals/new?handlingSourceId=11&' + extra)
   await leaf(HandlingScrapPage, registration.path, async host => {
+    expect(host.querySelector('h1')?.textContent).toContain('报废')
     expect(host.querySelector('[role="alert"]')?.textContent ?? '').toContain('处理来源参数无效')
     expect(host.textContent).not.toContain('来源报废草稿')
   })

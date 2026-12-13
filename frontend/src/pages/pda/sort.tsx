@@ -370,13 +370,15 @@ export default function PdaSortPage() {
         />
       ) : (
       <>
-      <PdaFlowSteps
-        steps={[
-          { id: 'scan-product', label: '扫描商品条码' },
-          { id: 'confirm-bin', label: '扫描分拣格条码' },
-        ]}
-        currentId={step}
-      />
+      {canSortWrite && (
+        <PdaFlowSteps
+          steps={[
+            { id: 'scan-product', label: '扫描商品条码' },
+            { id: 'confirm-bin', label: '扫描分拣格条码' },
+          ]}
+          currentId={step}
+        />
+      )}
       <div className="max-w-md mx-auto flex-1 px-4 pb-8 space-y-4 py-4 w-full">
         <PdaCriticalActionNotice
           blockedReason={sortAction.blockedReason}
@@ -476,7 +478,7 @@ export default function PdaSortPage() {
               </p>
               <SoftStatusLabel label="排队中" tone="warning" />
             </div>
-            <p className="text-xs text-muted-foreground">
+            <p className="text-xs text-foreground/80">
               {!freeBins.length ? '当前没有空闲分拣格，释放空格后系统将自动分配。'
                 : !canSort ? '可查看排队进度，等待仓库作业员补分。'
                   : failedQueue === queue ? '补分失败，点刷新重试，也可等待系统自动重试。'
@@ -562,7 +564,7 @@ export default function PdaSortPage() {
                         </span>
                       )}
                       <p className={`font-mono text-lg font-black [overflow-wrap:anywhere] ${codeTone}`}>{bin.code}</p>
-                      <PdaOverviewText className="mt-0.5">
+                      <PdaOverviewText className="mt-0.5 text-foreground/80">
                         {bin.customerName ?? bin.currentTaskNo ?? '占用中'}
                       </PdaOverviewText>
                     </button>

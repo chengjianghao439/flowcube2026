@@ -23,7 +23,7 @@ export default function PdaLoginPage() {
 
   return (
     <PdaViewportFrame>
-      <div
+      <main
         className="pda-root pda-min-h-viewport pda-page-enter-fade relative flex w-full flex-col items-center justify-center bg-background px-4 text-foreground antialiased sm:h-full sm:min-h-0 sm:overflow-y-auto"
         style={{
           paddingTop: 'max(1.5rem, env(safe-area-inset-top))',
@@ -138,7 +138,7 @@ export default function PdaLoginPage() {
 
         </form>
       </div>
-      </div>
+      </main>
     </PdaViewportFrame>
   )
 }

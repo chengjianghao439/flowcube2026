@@ -69,7 +69,7 @@ export default function ApprovalCard({
       a.remove()
       setTimeout(() => URL.revokeObjectURL(url), 2000)
     } catch (e) {
-      toast.error(e instanceof Error ? e.message : '草稿导出失败，请稍后重试')
+      toast.error(e instanceof Error ? e.message : '订单导出失败，请稍后重试')
     } finally {
       setExporting(null)
     }

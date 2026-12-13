@@ -12,45 +12,41 @@ import { useQuery } from '@tanstack/react-query'
 import { Printer, X, ChevronDown, Loader2 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { PrintPreviewZoomControls } from '@/components/shared/PrintPreviewZoomControls'
-import { getPrintTemplateListApi } from '@/api/print-templates'
+import { getPrintCompanyInfoApi, getPrintTemplateListApi } from '@/api/print-templates'
 import { getLogoApi } from '@/api/settings'
 import TemplateRenderer from './TemplateRenderer'
 import type { PrintItem } from './TemplateRenderer'
 import type { PrintTemplate } from '@/types/print-template'
+import { hasDocumentContent } from '@/lib/printTemplatePreview'
 import { isZplTemplateLayout } from '@/types/print-template'
 import { PARTY_PRINT_FIT_EVENT, refreshPartyPrintFields } from './partyPrintFit'
+import { continuationCss, layoutMargins, letterheadCss } from './printPaper'
 
 const PRINT_STYLE_ID = 'fc-order-print-style'
 
-/** CSS @page size 关键字：单据纸张只可能是 A4/A5/A6（编辑器纸张下拉已过滤热敏纸） */
+/** Chromium 不接受 @page 的 A6 关键字，须明确指定物理尺寸。 */
 function paperCssSize(paperSize: PrintTemplate['paperSize']): string {
-  return paperSize === 'A5' || paperSize === 'A6' ? paperSize : 'A4'
+  if (paperSize === 'A6') return '105mm 148mm'
+  return paperSize === 'A5' ? 'A5' : 'A4'
 }
 
-/** 从模板布局读取页面边距（mm）；缺省与历史默认一致：上下 8 / 左右 0 */
-function marginsOf(t: PrintTemplate | null): { top: number; bottom: number; left: number; right: number } {
-  const layout = t?.layout
-  if (!layout || isZplTemplateLayout(layout)) return { top: 8, bottom: 8, left: 0, right: 0 }
-  const m = layout.margins
-  const n = (v: number | undefined, d: number) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : d)
-  return {
-    top: n(m?.top, 8),
-    bottom: n(m?.bottom, 8),
-    left: n(m?.left, 0),
-    right: n(m?.right, 0),
-  }
-}
-
-function buildPrintCss(t: PrintTemplate | null, rootId: string): string {
-  const m = marginsOf(t)
+function buildPrintCss(t: PrintTemplate | null, rootId: string, orderNo?: string): string {
+  const m = layoutMargins(t?.layout)
+  const withNumber = t && !isZplTemplateLayout(t.layout) && m.bottom >= 8
+    && t.layout.elements?.some(el => el.printStyle === 'document' && el.fieldKey === 'orderNo')
   return `
 @media print {
+  html, body { background: white !important; color-scheme: light; }
   body > *:not(#${rootId}) { display: none !important; }
   #${rootId}   { position: static !important; overflow: visible !important; background: #fff !important; }
   #${rootId}-tb     { display: none !important; }
+  #${rootId}-canvas { display: block !important; padding: 0 !important; overflow: visible !important; }
+  #${rootId}-page [data-print-sheet] { min-height: 0 !important; }
   #${rootId}-page   { box-shadow: none !important; margin: 0 !important; width: 100% !important; height: auto !important; overflow: visible !important; transform: none !important; }
   /* 页边距读模板 layout.margins（编辑器「页边距」可调）：避免边缘裁切、续页不贴顶；左右边距参与避免 210mm 内容溢出 */
   @page            { size: ${paperCssSize(t?.paperSize ?? 'A4')}; margin: ${m.top}mm ${m.right}mm ${m.bottom}mm ${m.left}mm; }
+  ${letterheadCss(rootId)}
+  ${withNumber ? continuationCss(orderNo, t.paperSize === 'A6' ? 6 : t.paperSize === 'A5' ? 8 : 14) : ''}
 }
 `
 }
@@ -69,9 +65,19 @@ export function OrderPrintOverlay({ templateType, title, data, items, onClose }:
   const printRootId = `fc-print-root-${instanceId}`
   const printGeneration = useRef(0)
   const canPrint = useRef(false)
-  const [templates, setTemplates] = useState<PrintTemplate[]>([])
-  const [selected,  setSelected]  = useState<PrintTemplate | null>(null)
-  const [loading,   setLoading]   = useState(true)
+  const [pickedId, setPickedId] = useState<number | null>(null)
+  const templateQuery = useQuery({
+    queryKey: ['print-templates', 'order', templateType],
+    queryFn: ({ signal }) => getPrintTemplateListApi({ type: templateType }, signal),
+    enabled: active, retry: false, refetchOnWindowFocus: false, staleTime: 0,
+  })
+  const loading = !templateQuery.isPaused && templateQuery.isPending
+  const failed = templateQuery.isError || templateQuery.isPaused
+  const list = failed ? [] : templateQuery.data ?? []
+  const templates = list.filter((t): t is PrintTemplate =>
+    !t.invalidReason && t.layout != null && !isZplTemplateLayout(t.layout) && hasDocumentContent(t.layout.elements, t.paperSize))
+  const selected = templates.find(t => t.id === pickedId) ?? templates.find(t => t.isDefault) ?? templates[0] ?? null
+  const invalid = !selected && list.length > 0
   const [showPicker, setShowPicker] = useState(false)
   const [docZoom, setDocZoom] = useState(1)
   const [partyTextNotice, setPartyTextNotice] = useState('')
@@ -82,32 +88,42 @@ export function OrderPrintOverlay({ templateType, title, data, items, onClose }:
   docZoomRef.current = docZoom
 
   // 公司 Logo（image 元素数据源）：与 BrandLogo/设置页共享查询键；未上传 url='' → 模板 image 元素不渲染
-  const { data: brandLogo } = useQuery({
+  const { data: brandLogo, isFetching: loadingLogo } = useQuery({
     queryKey: ['brand-logo'],
     enabled: active,
     queryFn: () => getLogoApi({ skipGlobalError: true }),
     staleTime: 5 * 60_000,
     retry: 1,
   })
+  const elements = selected && !isZplTemplateLayout(selected.layout) ? selected.layout.elements ?? [] : []
+  const withCompany = elements.some(el => ['companyName', 'companyContactLine', 'companyAddress'].includes(el.fieldKey))
+  const { data: company, isFetching: loadingCompany } = useQuery({
+    queryKey: ['print-company-info'],
+    enabled: active && withCompany,
+    queryFn: ({ signal }) => getPrintCompanyInfoApi(signal),
+    retry: 1,
+  })
+  const waitingForHeader = templateQuery.isFetching || (loadingLogo && elements.some(el => el.type === 'image' && el.fieldKey === 'companyLogo'))
+    || (withCompany && loadingCompany)
 
   // 隐藏/卸载立即使此前等待图片解码的打印请求失效；再次显示也不能恢复旧请求。
   useLayoutEffect(() => {
-    canPrint.current = active
+    canPrint.current = active && !!selected && !loading
     return () => {
       canPrint.current = false
       printGeneration.current += 1
     }
-  }, [active])
+  }, [active, selected, loading, company, brandLogo?.url])
 
   // 每个预览只管理自己创建的样式；隐藏预览不能影响其他页面的打印。
   useLayoutEffect(() => {
     if (!active) return
     const style = document.createElement('style')
     style.id = `${PRINT_STYLE_ID}-${instanceId}`
-    style.textContent = buildPrintCss(selected, printRootId)
+    style.textContent = buildPrintCss(selected, printRootId, data.orderNo)
     document.head.appendChild(style)
     return () => { style.remove() }
-  }, [active, selected, instanceId, printRootId])
+  }, [active, selected, instanceId, printRootId, data.orderNo])
 
   useLayoutEffect(() => {
     if (!active) return
@@ -134,18 +150,6 @@ export function OrderPrintOverlay({ templateType, title, data, items, onClose }:
     }
   }, [active])
 
-  useEffect(() => {
-    setLoading(true)
-    getPrintTemplateListApi({ type: templateType })
-      .then(res => {
-        const list = res ?? []
-        setTemplates(list)
-        setSelected(list.find(t => t.isDefault) ?? list[0] ?? null)
-      })
-      .catch(() => setSelected(null))
-      .finally(() => setLoading(false))
-  }, [templateType])
-
   useLayoutEffect(() => {
     const root = printRootRef.current
     if (!root) return
@@ -166,7 +170,7 @@ export function OrderPrintOverlay({ templateType, title, data, items, onClose }:
    * decode() 失败（如 CORS/非法图片）时静默放行，不阻塞打印。
    */
   async function handlePrint() {
-    if (!canPrint.current || preparedPrintRef.current) return
+    if (!canPrint.current || preparedPrintRef.current || waitingForHeader) return
     const generation = ++printGeneration.current
     const root = printRootRef.current
     if (root) {
@@ -229,7 +233,7 @@ export function OrderPrintOverlay({ templateType, title, data, items, onClose }:
   }
 
   /** 传给 TemplateRenderer 的 data：把公司 Logo URL 注入 companyLogo 键（模板 image 元素取用） */
-  const printData = { ...data, companyLogo: brandLogo?.url ?? '' }
+  const printData = { ...data, ...company, companyLogo: brandLogo?.url ?? '' }
 
   return createPortal(
     <div
@@ -277,7 +281,7 @@ export function OrderPrintOverlay({ templateType, title, data, items, onClose }:
               {templates.length > 1 && <ChevronDown className="h-3 w-3 text-muted-foreground" aria-hidden="true" />}
             </button>
           ) : (
-            <span role="status" className="text-xs font-medium text-destructive-ink">暂无打印模板</span>
+            <span role="status" className="text-xs font-medium text-destructive-ink">{failed ? '加载失败' : invalid ? '模板不可用' : '暂无打印模板'}</span>
           )}
 
           {showPicker && templates.length > 1 && (
@@ -291,7 +295,7 @@ export function OrderPrintOverlay({ templateType, title, data, items, onClose }:
                   key={t.id}
                   type="button"
                   role="menuitem"
-                  onClick={() => { setSelected(t); setShowPicker(false) }}
+                  onClick={() => { setPickedId(t.id); setShowPicker(false) }}
                   className={`block w-full rounded-md px-3 py-1.5 text-left text-[13px] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
                     t.id === selected?.id
                       ? 'bg-accent font-medium text-accent-foreground'
@@ -313,7 +317,7 @@ export function OrderPrintOverlay({ templateType, title, data, items, onClose }:
         {partyTextNotice && <p role="status" className="m-0 text-xs font-medium text-destructive-ink">{partyTextNotice}</p>}
 
         <div className="flex items-center gap-2">
-          <Button type="button" size="sm" onClick={handlePrint} disabled={!selected}>
+          <Button type="button" size="sm" onClick={handlePrint} disabled={loading || !selected || waitingForHeader}>
             <Printer className="mr-1.5 h-4 w-4" aria-hidden="true" />
             打印
           </Button>
@@ -325,11 +329,16 @@ export function OrderPrintOverlay({ templateType, title, data, items, onClose }:
       </div>
 
       {/* 纸张预览 */}
-      <div className="flex justify-center px-4 pb-14 pt-7">
+      <div id={`${printRootId}-canvas`} className="flex justify-center px-4 pb-14 pt-7">
         {loading ? (
           <div role="status" className="mt-14 flex items-center gap-2 text-sm text-muted-foreground">
             <Loader2 className="h-5 w-5 motion-safe:animate-spin" aria-hidden="true" />
             <span>加载模板中…</span>
+          </div>
+        ) : failed || invalid ? (
+          <div role="alert" className="mt-14 space-y-3 text-center text-sm text-muted-foreground">
+            <p>{failed ? '打印模板加载失败，请重试。' : '此类模板暂不可用，请在「系统设置 → 打印模板」中修复。'}</p>
+            <Button type="button" variant="outline" size="sm" onClick={() => void templateQuery.refetch()}>重试</Button>
           </div>
         ) : selected ? (
           <div

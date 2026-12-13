@@ -123,11 +123,11 @@ function fixture(options = {}) {
       if(/^SELECT /.test(sql)){
         if(sql.startsWith('SELECT COALESCE(SUM(CASE WHEN direction')) {
           assert.match(sql,/WHERE account_id = \? FOR UPDATE$/);assert.equal(args[0],42);events.push('finance_account_transactions:X')
-          return [[{delta:money.moneyText(state.finance_account_transactions.filter(r=>r.account_id===args[0]).reduce((n,r)=>n+(r.direction===1?1n:-1n)*money.moneyUnits(r.amount),0n))}]]
-        }
-        if(sql.startsWith('SELECT MAX(happened_at) AS max_date FROM finance_account_transactions')) {
-          const dates = state.finance_account_transactions.filter(r=>r.account_id===args[0]).map(r=>String(r.happened_at || '')).filter(Boolean).sort()
-          return [[{ max_date: dates.length ? dates[dates.length - 1] : null }]]
+          assert.match(sql,/MAX\(happened_at\) AS max_date/)
+          const rows = state.finance_account_transactions.filter(r=>r.account_id===args[0])
+          const dates = rows.map(r=>String(r.happened_at || '')).filter(Boolean).sort()
+          const delta = rows.reduce((n,r)=>n+(r.direction===1?1n:-1n)*money.moneyUnits(r.amount),0n)
+          return [[{ delta:money.moneyText(delta), max_date:dates.at(-1) ?? null }]]
         }
         if(sql.startsWith('SELECT r.total_amount, r.paid_amount')) {
           assert.match(sql,/WHERE i.statement_id = \? ORDER BY r.id FOR SHARE$/)

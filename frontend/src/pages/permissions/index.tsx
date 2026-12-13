@@ -317,7 +317,7 @@ export default function PermissionsPage() {
                         title={`复制「${r.name}」`}
                         aria-label={`复制「${r.name}」`}
                         onClick={() => setDupTarget(r)}
-                        className="mr-1 rounded-md p-1 text-muted-foreground opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 focus:opacity-100 hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                        className="mr-1 shrink-0 rounded-md p-1.5 text-muted-foreground opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 focus:opacity-100 hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                       >
                         <Copy className="h-3.5 w-3.5" aria-hidden="true" />
                       </button>
@@ -397,7 +397,7 @@ export default function PermissionsPage() {
                       label={xiaomanPreview.entryEnabled ? `已开通 ${enabledXiaomanCount}/${xiaomanPreview.items.length} 项能力` : '未开通「使用小满」总开关'}
                     />
                   </div>
-                  <span className="text-xs text-muted-foreground">
+                  <span className="text-xs text-foreground/80">
                     小满自动跟随本页业务权限与账号仓库范围生效，无需单独维护第二套权限
                   </span>
                 </div>

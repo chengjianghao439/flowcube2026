@@ -1,6 +1,6 @@
 {
   "name": "flowcube-backend",
-  "version": "0.18.0",
+  "version": "0.19.0",
   "description": "极序 Flow ERP Backend API",
   "main": "index.js",
   "type": "commonjs",

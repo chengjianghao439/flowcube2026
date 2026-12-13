@@ -47,6 +47,7 @@ const DIRECT = [
   'backend/src/modules/sale/sale.service.js',
   'backend/src/modules/transfer/transfer.service.js',
   'backend/src/modules/stockcheck/stockcheck.service.js',
+  'backend/src/modules/stockcheck/stockcheck.scan.js',
   'backend/src/modules/inventory/inventory.service.js',
   'backend/src/engine/containerEngine.js',
   'backend/src/engine/reservationEngine.js',
@@ -86,7 +87,8 @@ const DIRECT_ENTRY_POINTS = new Map([
   ['backend/src/utils/unitConversion.js', ['foldEntryItems', 'foldEntryItemsBatch']],
   ['backend/src/modules/sale/sale.service.js', ['reserveStock', 'ship', 'releaseStock']],
   ['backend/src/modules/transfer/transfer.service.js', ['create', 'update']],
-  ['backend/src/modules/stockcheck/stockcheck.service.js', ['create', 'saveItemContainerScans', 'updateItems']],
+  ['backend/src/modules/stockcheck/stockcheck.service.js', ['create', 'registerSurplusEntry', 'submit']],
+  ['backend/src/modules/stockcheck/stockcheck.scan.js', ['saveItemContainerScans', 'saveLocationContainerScans']],
   ['backend/src/modules/inventory/inventory.service.js', ['changeStock']],
   ['backend/src/engine/containerEngine.js', ['splitContainer',
     ...['createContainer', 'createContainersBatch', 'deductFromContainers', 'deductFromTaskLockedContainers', 'splitTaskLockedContainerForReturn','reserveTaskLockedContainersForReturn','adjustContainerStock','syncStockFromContainers','promotePendingContainerToActive','extractFromPlasticBoxToTask'],
@@ -212,8 +214,10 @@ test('直接写数量的入口必须调用 qtyPrecision', () => {
   for (const rel of DIRECT) assertDirectCoverage(rel, read(rel))
 })
 
-test('反向验证：删除或改名调拨任一入口的校验，保留导入和其他入口也必须失败', () => {
-  const rel = 'backend/src/modules/transfer/transfer.service.js'
+for (const [label, rel] of [
+  ['调拨', 'backend/src/modules/transfer/transfer.service.js'],
+  ['盘点扫码', 'backend/src/modules/stockcheck/stockcheck.scan.js'],
+]) test(`反向验证：删除或改名${label}任一入口的校验，保留导入和其他入口也必须失败`, () => {
   const source = read(rel)
   for (const owner of DIRECT_ENTRY_POINTS.get(rel)) {
     const calls = callsInSource(source, rel)

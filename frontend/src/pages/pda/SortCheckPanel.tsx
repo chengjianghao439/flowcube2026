@@ -87,6 +87,7 @@ export default function SortCheckPanel({
   const qc = useQueryClient()
   const isOnline = useNetworkStatus() === 'online'
   const { flash, ok, err, warn, clear } = usePdaFeedback()
+  const canPack = usePdaWriteAccess(PERMISSIONS.WAREHOUSE_TASK_PACK)
   const canCheck = usePdaWriteAccess(PERMISSIONS.WAREHOUSE_TASK_CHECK)
   const [scanning, setScanning] = useState(false)
   const [confirmedOpen, setConfirmedOpen] = useState(false)
@@ -396,7 +397,7 @@ export default function SortCheckPanel({
                           {t.priority === 1 && <SoftStatusLabel label="加急" tone="danger" className="shrink-0" />}
                         </>
                       }
-                      actionLabel="核对确认 →"
+                      actionLabel={canCheck ? '核对确认 →' : '查看进度 →'}
                       title={t.customerName || '未知客户'}
                       meta={[t.warehouseName, t.saleOrderNo ? `销售单 ${t.saleOrderNo}` : null].filter(Boolean).join(' · ')}
                       remark={t.remark}
@@ -516,12 +517,12 @@ export default function SortCheckPanel({
                   </p>
                   <p className="text-xs text-muted-foreground">
                     {task.status === WT_STATUS.PACKING
-                      ? '本单已全部复核确认无误，可以直接进入打包作业装箱。'
-                      : '仅「待复核」状态的订单需要复核扫码；请先将本单货品全部放入分拣格。'}
+                      ? (canPack ? '本单已复核，可以装箱。' : '本单已复核，等待装箱。')
+                      : '仅「待复核」状态的订单需要复核扫码。'}
                   </p>
                   {task.status === WT_STATUS.PACKING && (
                     <Button size="pda" className="w-full" onClick={() => navigate(`/pda/pack/${task.id}`)}>
-                      去打包装箱 →
+                      {canPack ? '去打包装箱 →' : '查看装箱进度 →'}
                     </Button>
                   )}
                 </PdaCard>

@@ -8,6 +8,7 @@ const fs = require('node:fs')
 const path = require('node:path')
 const vm = require('node:vm')
 const crypto = require('node:crypto')
+const { loader } = require('./helpers/offlineModuleLoader')
 
 const ROOT = path.resolve(__dirname, '..')
 
@@ -150,8 +151,6 @@ test('F07(backend): assistant.service 将 X-Company-Id 注入 FlowClient 与 act
 
 // ─── F08: 调拨与盘点创建回执查询复核真实单据仓库范围 ─────────────────────────
 test('F08: 调拨与盘点创建回执查询在移除原仓范围后返回 403，仍在范围内时正常放行', async () => {
-  const transferReceipt = require('../backend/src/modules/transfer/transfer.create-receipt')
-  const stockcheckReceipt = require('../backend/src/modules/stockcheck/stockcheck.create-receipt')
   const db = {
     async query(sql) {
       if (sql.includes('FROM transfer_orders')) return [[{ id: 101, from_warehouse_id: 2, to_warehouse_id: 3 }]]
@@ -159,6 +158,9 @@ test('F08: 调拨与盘点创建回执查询在移除原仓范围后返回 403�
       return [[]]
     },
   }
+  const load = loader(new Map([[require.resolve('../backend/src/config/db'), { pool: db }]]))
+  const transferReceipt = load(require.resolve('../backend/src/modules/transfer/transfer.create-receipt'))
+  const stockcheckReceipt = load(require.resolve('../backend/src/modules/stockcheck/stockcheck.create-receipt'))
   const trData = { status: 'success', resourceType: 'transfer_order', resourceId: 101, data: { id: 101, orderNo: 'TR001' } }
   const scData = { status: 'success', resourceType: 'stockcheck', resourceId: 202, data: { id: 202, checkNo: 'SC001' } }
 
@@ -178,6 +180,7 @@ test('F08: 调拨与盘点创建回执查询在移除原仓范围后返回 403�
 
   // system.controller 端到端接线验证
   const sysCtrl = loadModuleInVm('backend/src/modules/system/system.controller.js', {
+    '../stockcheck/stockcheck.create-receipt': stockcheckReceipt,
     '../../utils/operationRequest': {
       getScopedOperationRequestStatus: async ({ receiptContext }) => {
         receiptContext.matchedAction = 'stockcheck.create.0123456789abcdef'
@@ -321,12 +324,9 @@ test('F13: stockcheck.list 与 warehouse-tasks.stats 按指定 warehouseId 与�
       return [[]]
     },
   }
-  const scSvc = loadModuleInVm('backend/src/modules/stockcheck/stockcheck.service.js', {
-    '../../config/db': { pool: fakePool },
-  })
-  const wtQuery = loadModuleInVm('backend/src/modules/warehouse-tasks/warehouse-tasks.query.js', {
-    '../../config/db': { pool: fakePool },
-  })
+  const load = loader(new Map([[require.resolve('../backend/src/config/db'), { pool: fakePool }]]))
+  const scSvc = load(require.resolve('../backend/src/modules/stockcheck/stockcheck.service'))
+  const wtQuery = load(require.resolve('../backend/src/modules/warehouse-tasks/warehouse-tasks.query'))
 
   // 用户有 [1, 2]，指定查仓 1 → 只查 [1]
   recordedSqls.length = 0

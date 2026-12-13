@@ -63,6 +63,27 @@ async function main() {
       expect(await http.post('/api/printers/clients/register', { token: manager, json: { clientId: ca.clientId, hostname: 'X', warehouseId: a } }), 409)
       for (const wh of [b, null]) expect(await http.post('/api/printers/clients/register', { token: manager, json: { clientId: `desktop:${crypto.randomUUID()}`, hostname: 'X', warehouseId: wh } }), 403)
     })
+    await check('本机绑定只认本机凭据，仓内用途多选且同键不重复建机', async () => {
+      const body = { warehouseId: a, name: '合成区域标签机', type: 1, uses: [{ type: 'rack_label', areaIds: null }, { type: 'location_label', areaIds: null }] }
+      const headers = { ...ca.headers, 'X-Request-Key': suffix + '-bind' }
+      const bind = (token, json, headers) => http.post('/api/printers/bind-local', { token, json, headers })
+      expect(await bind(manager, body, {}), 401)
+      expect(await bind(consumer, body, headers), 403)
+      expect(await bind(manager, { ...body, warehouseId: b }, headers), 403)
+      const result = await bind(manager, body, headers)
+      expect(result, 200)
+      const id = data(result).id
+      created.printers.push(id)
+      const replay = await bind(manager, body, headers)
+      expect(replay, 200)
+      assert.equal(data(replay).id, id)
+      expect(await bind(manager, { ...body, name: '另一台' }, headers), 409)
+      const [[printer]] = await pool.query('SELECT client_id FROM printers WHERE id=?', [id])
+      assert.equal(printer.client_id, ca.clientId)
+      const response = await http.get('/api/printer-bindings', { token: manager })
+      assert.equal(data(response).routes.filter(r => r.printer_id === id).length, 2)
+      expect(await http.put('/api/printers/' + id + '/uses', { token: manager, json: { uses: [{ type: 'rack_label', areaIds: [99999999] }] } }), 400)
+    })
     await check('数据库仅保存凭据哈希，列表和详情不回传凭据', async () => {
       const [[row]] = await pool.query('SELECT credential_hash FROM print_clients WHERE client_id=?', [ca.clientId])
       assert.notEqual(row.credential_hash, ca.credential)
@@ -154,6 +175,7 @@ async function main() {
     })
     console.log(`[SECURITY-PRINT] ${checks} scenarios passed; virtual HTTP receipts do not prove physical paper output`)
   } finally {
+    await pool.query('DELETE FROM operation_requests WHERE request_key=?', [suffix + '-bind'])
     if (created.printers.length) {
       await pool.query('DELETE FROM print_jobs WHERE printer_id IN (?)', [created.printers])
       await pool.query('DELETE FROM printer_bindings WHERE printer_id IN (?)', [created.printers])

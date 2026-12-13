@@ -6,12 +6,18 @@ import type { PrintTemplate } from '@/types/print-template'
 const original = api.defaults.adapter
 const sql = readFileSync(new URL('../../../backend/src/database/079_seed_default_print_templates.sql', import.meta.url), 'utf8')
 const legacyLayout = JSON.parse(sql.match(/SELECT '默认销售订单模板', 1, 'A4', '(.*?)', 1/)![1])
-const template = (): PrintTemplate => ({ id: 1, name: '默认销售订单模板', type: 1, typeName: '销售订单', paperSize: 'A4', layout: structuredClone(legacyLayout), isDefault: true, createdBy: null, createdAt: '', updatedAt: '' })
-function respond(t: PrintTemplate) { api.defaults.adapter = async config => ({ status: 200, statusText: 'OK', config, headers: {}, data: { success: true, data: config.url === '/print-templates' ? [t] : t } }) }
+const template = (): PrintTemplate => ({ id: 1, revision: 'initial', name: '默认销售订单模板', type: 1, typeName: '销售订单', paperSize: 'A4', layout: structuredClone(legacyLayout), isDefault: true, createdBy: null, createdAt: '', updatedAt: '' })
+function respond(t: unknown) { api.defaults.adapter = async config => ({ status: 200, statusText: 'OK', config, headers: {}, data: { success: true, data: config.url === '/print-templates' ? [t] : t } }) }
 afterEach(() => { api.defaults.adapter = original })
+test('旧版服务仍返回仓库任务单时，列表和旧链接都不再显示', async () => {
+  respond({ ...template(), type: 4, name: '历史仓库任务单', typeName: '仓库任务单' })
+  expect(await getPrintTemplateListApi()).toEqual([])
+  await expect(getPrintTemplateDetailApi(1)).rejects.toThrow('模板不存在')
+})
 test('exact historical system sale template is upgraded on reads, preserves gross and never writes', async () => {
   const old = template(), snapshot = JSON.stringify(old); respond(old)
   const [list] = await getPrintTemplateListApi({ type: 1 }), detail = await getPrintTemplateDetailApi(1)
+  if (list.invalidReason !== undefined) throw new Error(list.invalidReason)
   expect(list.layout).toEqual(detail.layout)
   expect('elements' in list.layout && list.layout.elements.map(e => e.fieldKey)).toContain('discountAmount')
   expect('elements' in list.layout && list.layout.elements.map(e => e.fieldKey)).toContain('netAmount')

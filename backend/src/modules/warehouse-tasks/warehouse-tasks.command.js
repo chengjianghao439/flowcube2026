@@ -403,15 +403,6 @@ async function cancelTask(id, options, saleCancellation) {
     // 取消关联的包裹（标记 status=3）并清理包裹打印任务
     const packagesSvc = require('../packages/packages.service')
     const cancelledPkgCount = await packagesSvc.cancelByTaskId(conn, id)
-    if (cancelledPkgCount > 0) {
-      await conn.query(
-        `UPDATE print_jobs SET status = 3, error_message = '仓库任务已取消'
-         WHERE ref_type = 'package'
-           AND ref_id IN (SELECT id FROM packages WHERE warehouse_task_id = ?)
-           AND status IN (0, 1, 4)`,
-        [id],
-      )
-    }
     // 同步作废该任务下尚未提交快递平台的物流运单
     await conn.query(
       `UPDATE logistics_waybills SET status = 5, error_message = '仓库任务已取消'

@@ -2,7 +2,9 @@ import { useVisibleQuery } from '@/hooks/useVisibleQuery'
 import { ReportTable } from '@/components/shared/ReportTable'
 import { money } from '@/lib/format'
 import { RecordIdentity } from '@/components/shared/RecordIdentity'
-import { useId, useState, useEffect, useRef } from 'react'
+import { useContext, useId, useState, useEffect, useRef, useSyncExternalStore } from 'react'
+import { TabPathContext } from '@/components/layout/TabPathContext'
+import { useDirtyGuard } from '@/hooks/useDirtyGuard'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import PageHeader from '@/components/shared/PageHeader'
 import { SummaryStrip } from '@/components/shared/SummaryStrip'
@@ -29,8 +31,8 @@ import { useAuthStore } from '@/store/authStore'
 import { EditModeBadge } from '@/components/shared/EditModeBadge'
 import { PERMISSIONS } from '@/lib/permission-codes'
 import { createRequestKey } from '@/lib/requestKey'
-import { useIdempotentSubmit } from '@/components/shared/payments/useIdempotentSubmit'
-import { ApiClientError } from '@/api/client'
+import { ApiClientError, getApiClientBaseRevision, subscribeApiClientBaseURL } from '@/api/client'
+import { fundAmountError, useFundRequest } from './useFundRequest'
 import {
   getAccountsApi, createAccountApi, updateAccountApi, deleteAccountApi,
   adjustAccountApi, getAccountTransactionsApi, checkAccountsConsistencyApi,
@@ -125,7 +127,26 @@ function mayDeleteFinanceAccount() {
   return hasPermission(user?.permissions, PERMISSIONS.FINANCE_ACCOUNT_DELETE, user?.roleId)
 }
 
+function FundNotice({ request }: { request: ReturnType<typeof useFundRequest> }) {
+  if (!request.error && !request.pending) return null
+  return (
+    <div className="col-span-full space-y-2 text-sm" role="alert">
+      {request.pending && <p>上次提交结果待确认。请先核对结果，或按原内容重试。</p>}
+      {request.error && <p className="text-destructive-ink">{request.error}</p>}
+      {request.pending && <Button type="button" variant="outline" disabled={request.busy} onClick={request.check}>核对结果</Button>}
+    </div>
+  )
+}
+
 export default function FinanceAccountsPage() {
+  const userId = useAuthStore(s => s.user?.id)
+  const session = useAuthStore(s => s.sessionGeneration)
+  const revision = useSyncExternalStore(subscribeApiClientBaseURL, getApiClientBaseRevision)
+  const owner = `${userId}:${session}:${revision}`
+  return <AccountsContent key={owner} owner={owner} />
+}
+
+function AccountsContent({ owner }: { owner: string }) {
   const fieldId = useId()
   const qc = useQueryClient()
   const { can } = usePermission()
@@ -139,6 +160,7 @@ export default function FinanceAccountsPage() {
   const [formOpen, setFormOpen] = useState(false)
   const [editing, setEditing] = useState<FinanceAccount | null>(null)
   const [form, setForm] = useState(EMPTY_FORM)
+  const initialForm = useRef(EMPTY_FORM)
   const [txAccount, setTxAccount] = useState<FinanceAccount | null>(null)
   const [adjustTarget, setAdjustTarget] = useState<FinanceAccount | null>(null)
   const [adjustBalance, setAdjustBalance] = useState('')
@@ -150,13 +172,15 @@ export default function FinanceAccountsPage() {
   const [transferForm, setTransferForm] = useState({ fromAccountId: '', toAccountId: '', amount: '', happenedAt: todayYmd(), remark: '' })
   const [otherOpen, setOtherOpen] = useState(false)
   const [otherForm, setOtherForm] = useState({ accountId: '', direction: '2' as '1' | '2', amount: '', counterpartAccountCode: '银行手续费', happenedAt: todayYmd(), partyName: '', remark: '' })
+  const initialTransfer = useRef(transferForm)
+  const initialOther = useRef(otherForm)
   const [checkingConsistency, setCheckingConsistency] = useState(false)
   useEffect(() => {
     if (!canDelete) setDeleteTarget(null)
   }, [canDelete])
 
   const { data, isLoading, isFetching, isError, error, refetch } = useVisibleQuery({
-    queryKey: ['finance-accounts', query],
+    queryKey: ['finance-accounts', query, owner],
     queryFn: () => getAccountsApi({
       keyword: query.keyword || undefined,
       type: query.type || undefined,
@@ -170,7 +194,7 @@ export default function FinanceAccountsPage() {
   if (query.type) queryChips.push({ key: 'type', text: `类型：${TYPE_NAME[query.type] ?? query.type}`, onClear: dropQ('type') })
   if (query.isActive) queryChips.push({ key: 'act', text: `状态：${query.isActive === '1' ? '启用' : '停用'}`, onClear: dropQ('isActive') })
   const transactionsQuery = useVisibleQuery({
-    queryKey: ['finance-account-transactions', txAccount?.id],
+    queryKey: ['finance-account-transactions', txAccount?.id, owner],
     queryFn: () => getAccountTransactionsApi({ accountId: txAccount!.id, pageSize: 200 }),
     enabled: !!txAccount,
   })
@@ -184,26 +208,37 @@ export default function FinanceAccountsPage() {
     qc.invalidateQueries({ queryKey: ['acct-invoice-order-tracking'] })
   }
 
-  const saveMut = useMutation({
-    mutationFn: () => {
-      if (editing ? !canUpdate : !canCreate) throw new Error('没有保存资金账户的权限')
-      const payload = {
-        name: form.name.trim(),
-        type: Number(form.type),
-        accountNo: form.accountNo || undefined,
-        bankName: form.bankName || undefined,
-        holder: form.holder || undefined,
-        openingBalance: Number(form.openingBalance) || 0,
-        requireInvoice: form.requireInvoice,
-        sortOrder: Number(form.sortOrder) || 0,
-        remark: form.remark || undefined,
-      }
-      return editing
-        ? updateAccountApi(editing.id, { ...payload, isActive: form.isActive })
-        : createAccountApi(payload)
-    },
-    onSuccess: () => { invalidate(); setFormOpen(false); toast.success(editing ? '账户已保存' : '账户已创建') },
+  const supportsReceipts = !isError && data?.fundRequestVersion === 1
+  const opening = useFundRequest('finance.account.create', supportsReceipts, code => {
+    invalidate()
+    if (editing) return
+    setFormOpen(false)
+    setForm(EMPTY_FORM)
+    if (code) toast.success(`账户已创建（${code}）`)
   })
+  const editMut = useMutation({
+    mutationFn: ({ id, body }: { id: number; body: object }) => updateAccountApi(id, body),
+    onSuccess: () => { invalidate(); setFormOpen(false); toast.success('账户已保存') },
+  })
+  const saving = editMut.isPending || opening.busy
+  function saveAccount() {
+    if (saving || (editing ? !canUpdate : !canCreate)) return
+    const invalid = fundAmountError(form.openingBalance)
+    if (invalid && !editing) return opening.setError(invalid)
+    const payload = {
+      name: form.name.trim(),
+      type: Number(form.type),
+      accountNo: form.accountNo || undefined,
+      bankName: form.bankName || undefined,
+      holder: form.holder || undefined,
+      openingBalance: Number(form.openingBalance) || 0,
+      requireInvoice: form.requireInvoice,
+      sortOrder: Number(form.sortOrder) || 0,
+      remark: form.remark || undefined,
+    }
+    if (editing) editMut.mutate({ id: editing.id, body: { ...payload, isActive: form.isActive } })
+    else void opening.submit(payload, createAccountApi)
+  }
   const adjustMut = useMutation({
     mutationFn: ({ id, expectedBalance, targetBalance, remark, requestKey }: AdjustmentIntent) =>
       adjustAccountApi(id, { expectedBalance, targetBalance, remark: remark || undefined }, requestKey),
@@ -227,30 +262,36 @@ export default function FinanceAccountsPage() {
     },
     onSuccess: () => { invalidate(); setDeleteTarget(null); toast.success('账户已删除') },
   })
-  const transferSubmit = useIdempotentSubmit({ action: 'finance.fund.transfer', prefix: 'fund-transfer' })
-  const otherSubmit = useIdempotentSubmit({ action: 'finance.fund.other', prefix: 'fund-other' })
-  const transferMut = useMutation({
-    mutationFn: () => createFundTransferApi({
+  const transfer = useFundRequest('finance.transfer.create', supportsReceipts, transferNo => {
+    invalidate()
+    setTransferOpen(false)
+    initialTransfer.current = { fromAccountId: '', toAccountId: '', amount: '', happenedAt: todayYmd(), remark: '' }
+    setTransferForm(initialTransfer.current)
+    if (transferNo) toast.success(`账户内部互转成功（${transferNo}）`)
+  })
+  function submitTransfer() {
+    const invalid = fundAmountError(transferForm.amount)
+    if (invalid) return transfer.setError(invalid)
+    if (transferForm.fromAccountId === transferForm.toAccountId) return transfer.setError('转出账户和转入账户不能相同')
+    void transfer.submit({
       fromAccountId: Number(transferForm.fromAccountId),
       toAccountId: Number(transferForm.toAccountId),
       amount: Number(transferForm.amount),
       happenedAt: transferForm.happenedAt || undefined,
       remark: transferForm.remark.trim() || undefined,
-    }, transferSubmit.keyRef.current),
-    onSuccess: (res) => {
-      transferSubmit.settle()
-      invalidate()
-      setTransferOpen(false)
-      setTransferForm({ fromAccountId: '', toAccountId: '', amount: '', happenedAt: todayYmd(), remark: '' })
-      toast.success(`账户内部互转成功（${res.transferNo}）`)
-    },
-    onError: (e: Error) => {
-      const outcome = transferSubmit.classify(e)
-      toast.error(outcome === 'uncertain' ? '网络超时或响应异常，原请求键已保留，重试将自动幂等防重' : (e.message || '互转失败'))
-    },
+    }, createFundTransferApi)
+  }
+  const other = useFundRequest('finance.other.create', supportsReceipts, bizNo => {
+    invalidate()
+    setOtherOpen(false)
+    initialOther.current = { accountId: '', direction: '2', amount: '', counterpartAccountCode: '银行手续费', happenedAt: todayYmd(), partyName: '', remark: '' }
+    setOtherForm(initialOther.current)
+    if (bizNo) toast.success(`其他资金收支已登记（${bizNo}）`)
   })
-  const otherMut = useMutation({
-    mutationFn: () => createOtherFundTransactionApi({
+  function submitOther() {
+    const invalid = fundAmountError(otherForm.amount)
+    if (invalid) return other.setError(invalid)
+    void other.submit({
       accountId: Number(otherForm.accountId),
       direction: Number(otherForm.direction) as 1 | 2,
       amount: Number(otherForm.amount),
@@ -258,19 +299,17 @@ export default function FinanceAccountsPage() {
       happenedAt: otherForm.happenedAt || undefined,
       partyName: otherForm.partyName.trim() || undefined,
       remark: otherForm.remark.trim() || undefined,
-    }, otherSubmit.keyRef.current),
-    onSuccess: (res) => {
-      otherSubmit.settle()
-      invalidate()
-      setOtherOpen(false)
-      setOtherForm({ accountId: '', direction: '2', amount: '', counterpartAccountCode: '银行手续费', happenedAt: todayYmd(), partyName: '', remark: '' })
-      toast.success(`其他资金收支已登记（${res.bizNo}）`)
-    },
-    onError: (e: Error) => {
-      const outcome = otherSubmit.classify(e)
-      toast.error(outcome === 'uncertain' ? '网络超时或响应异常，原请求键已保留，重试将自动幂等防重' : (e.message || '登记失败'))
-    },
-  })
+    }, createOtherFundTransactionApi)
+  }
+  const dirtyAccount = formOpen && (editing ? canUpdate : canCreate) && JSON.stringify(form) !== JSON.stringify(initialForm.current)
+  const dirtyTransaction = canAdjust && (
+    (!!adjustTarget && (adjustBalance !== String(adjustTarget.currentBalance) || !!adjustRemark))
+    || (transferOpen && JSON.stringify(transferForm) !== JSON.stringify(initialTransfer.current))
+    || (otherOpen && JSON.stringify(otherForm) !== JSON.stringify(initialOther.current))
+  )
+  useDirtyGuard(useContext(TabPathContext), dirtyAccount || dirtyTransaction
+    || saving || adjustMut.isPending || transfer.busy || other.busy)
+
   async function runConsistencyCheck() {
     setCheckingConsistency(true)
     try {
@@ -284,7 +323,14 @@ export default function FinanceAccountsPage() {
     }
   }
 
-  function openCreate() { if (canCreate) { setEditing(null); setForm(EMPTY_FORM); setFormOpen(true) } }
+  function openCreate() {
+    if (!canCreate) return
+    if (editing || !opening.pending) setForm(EMPTY_FORM)
+    opening.open()
+    setEditing(null)
+    initialForm.current = EMPTY_FORM
+    setFormOpen(true)
+  }
   function openAdjustment(account: FinanceAccount) {
     lastAdjustment.current = null
     setAdjustConflict('')
@@ -308,16 +354,17 @@ export default function FinanceAccountsPage() {
   }
   function openEdit(a: FinanceAccount) {
     setEditing(a)
-    setForm({
+    initialForm.current = {
       name: a.name, type: String(a.type), accountNo: a.accountNo ?? '', bankName: a.bankName ?? '',
       holder: a.holder ?? '', openingBalance: String(a.openingBalance), sortOrder: String(a.sortOrder),
       remark: a.remark ?? '', isActive: a.isActive, requireInvoice: !!a.requireInvoice,
-    })
+    }
+    setForm(initialForm.current)
     setFormOpen(true)
   }
 
   const columns: TableColumn<FinanceAccount>[] = [
-    { key: 'code', title: '账户 / 编码', width: 280, render: (_, r) => <RecordIdentity title={r.name || '—'} code={r.code} /> },
+    { key: 'code', title: '账户 / 编码', width: 200, render: (_, r) => <RecordIdentity title={r.name || '—'} code={r.code} /> },
     { key: 'type', title: '类型', width: 100, render: (_, row) => <SoftStatusLabel label={(row as FinanceAccount).typeName} tone="info" /> },
     { key: 'requireInvoice', title: '开票标记', width: 100, render: (_, row) => {
       const r = row as FinanceAccount
@@ -327,8 +374,8 @@ export default function FinanceAccountsPage() {
       const r = row as FinanceAccount
       return v ? <span className="text-doc-code-muted">{String(v)}{r.bankName ? ` · ${r.bankName}` : ''}</span> : <span className="text-muted-foreground">—</span>
     }},
-    { key: 'openingBalance', title: '期初余额', width: 120, align: 'right', render: v => <span className="tabular-nums text-muted-foreground">{money(v as number)}</span> },
-    { key: 'currentBalance', title: '当前余额', width: 130, align: 'right', render: v => (
+    { key: 'openingBalance', title: '期初余额', width: 184, noWrap: true, align: 'right', render: v => <span className="tabular-nums text-muted-foreground">{money(v as number)}</span> },
+    { key: 'currentBalance', title: '当前余额', width: 184, noWrap: true, align: 'right', render: v => (
       <span className={`tabular-nums font-semibold ${Number(v) < 0 ? 'text-destructive-ink' : 'text-foreground'}`}>{money(v as number)}</span>
     )},
     { key: 'isActive', title: '状态', width: 80, render: (_, row) => {
@@ -367,8 +414,8 @@ export default function FinanceAccountsPage() {
             <Button variant="outline" disabled={checkingConsistency} onClick={() => void runConsistencyCheck()}>
               {checkingConsistency ? '核对中…' : '余额自检'}
             </Button>
-            {canAdjust && <Button variant="outline" onClick={() => setTransferOpen(true)}>内部互转</Button>}
-            {canAdjust && <Button variant="outline" onClick={() => setOtherOpen(true)}>其他收支</Button>}
+            {canAdjust && <Button variant="outline" onClick={() => { transfer.open(); setTransferOpen(true) }}>内部互转</Button>}
+            {canAdjust && <Button variant="outline" onClick={() => { other.open(); setOtherOpen(true) }}>其他收支</Button>}
             <Button variant="outline" onClick={() => downloadExport('/export/finance-accounts', {
               ...(query.keyword ? { keyword: query.keyword } : {}),
               ...(query.type ? { type: query.type } : {}),
@@ -394,7 +441,7 @@ export default function FinanceAccountsPage() {
       <AccountsQueryDialog open={queryOpen} initial={query} onClose={() => setQueryOpen(false)} onApply={setQuery} />
 
       {/* 新建 / 编辑 */}
-      <Dialog open={formOpen && (editing ? canUpdate : canCreate)} onOpenChange={v => { if (!v && !saveMut.isPending) setFormOpen(false) }}>
+      <Dialog open={formOpen && (editing ? canUpdate : canCreate)} onOpenChange={v => { if (!v && !saving) setFormOpen(false) }}>
         <DialogContent className="fc-form-dialog max-w-2xl">
           {/* 编辑态与默认（新建）态一眼可分 */}
           <DialogHeader description={editing ? <>
@@ -406,10 +453,11 @@ export default function FinanceAccountsPage() {
             </DialogTitle>
 
           </DialogHeader>
-          <div className="fc-form-dialog-body grid grid-cols-1 sm:grid-cols-2 gap-4">
+          <fieldset className="fc-form-dialog-body grid min-w-0 grid-cols-1 sm:grid-cols-2 gap-4" disabled={saving}>
+            {!editing && <FundNotice request={opening} />}
             <div className="space-y-1">
               <Label htmlFor={`${fieldId}-name`}>账户名称 *</Label>
-              <Input id={`${fieldId}-name`} value={form.name} onChange={(e: React.ChangeEvent<HTMLInputElement>) => setForm(f => ({ ...f, name: e.target.value }))} placeholder="如：工商银行基本户" />
+              <Input id={`${fieldId}-name`} maxLength={80} value={form.name} onChange={(e: React.ChangeEvent<HTMLInputElement>) => setForm(f => ({ ...f, name: e.target.value }))} placeholder="如：工商银行基本户" />
             </div>
             <div className="space-y-1">
               <Label htmlFor={`${fieldId}-type`}>类型 *</Label>
@@ -422,15 +470,15 @@ export default function FinanceAccountsPage() {
             </div>
             <div className="space-y-1">
               <Label htmlFor={`${fieldId}-account-no`}>账号</Label>
-              <Input id={`${fieldId}-account-no`} value={form.accountNo} onChange={(e: React.ChangeEvent<HTMLInputElement>) => setForm(f => ({ ...f, accountNo: e.target.value }))} placeholder="现金账户可留空" />
+              <Input id={`${fieldId}-account-no`} maxLength={60} value={form.accountNo} onChange={(e: React.ChangeEvent<HTMLInputElement>) => setForm(f => ({ ...f, accountNo: e.target.value }))} placeholder="现金账户可留空" />
             </div>
             <div className="space-y-1">
               <Label htmlFor={`${fieldId}-bank`}>开户行</Label>
-              <Input id={`${fieldId}-bank`} value={form.bankName} onChange={(e: React.ChangeEvent<HTMLInputElement>) => setForm(f => ({ ...f, bankName: e.target.value }))} />
+              <Input id={`${fieldId}-bank`} maxLength={80} value={form.bankName} onChange={(e: React.ChangeEvent<HTMLInputElement>) => setForm(f => ({ ...f, bankName: e.target.value }))} />
             </div>
             <div className="space-y-1">
               <Label htmlFor={`${fieldId}-holder`}>户名</Label>
-              <Input id={`${fieldId}-holder`} value={form.holder} onChange={(e: React.ChangeEvent<HTMLInputElement>) => setForm(f => ({ ...f, holder: e.target.value }))} />
+              <Input id={`${fieldId}-holder`} maxLength={80} value={form.holder} onChange={(e: React.ChangeEvent<HTMLInputElement>) => setForm(f => ({ ...f, holder: e.target.value }))} />
             </div>
             <div className="space-y-1">
               <Label htmlFor={`${fieldId}-opening`}>期初余额</Label>
@@ -440,7 +488,7 @@ export default function FinanceAccountsPage() {
             </div>
             <div className="space-y-1 col-span-full">
               <Label htmlFor={`${fieldId}-remark`}>备注</Label>
-              <Input id={`${fieldId}-remark`} value={form.remark} onChange={(e: React.ChangeEvent<HTMLInputElement>) => setForm(f => ({ ...f, remark: e.target.value }))} />
+              <Input id={`${fieldId}-remark`} maxLength={300} value={form.remark} onChange={(e: React.ChangeEvent<HTMLInputElement>) => setForm(f => ({ ...f, remark: e.target.value }))} />
             </div>
             <div className="col-span-full flex items-center gap-2">
               <input type="checkbox" id={`${fieldId}-require-invoice`} className="accent-primary" checked={form.requireInvoice}
@@ -456,11 +504,11 @@ export default function FinanceAccountsPage() {
                 <Label htmlFor={`${fieldId}-active`} className="cursor-pointer">启用（停用后不可再选作收付款账户）</Label>
               </div>
             )}
-          </div>
+          </fieldset>
           <DialogFooter>
-            <Button variant="outline" disabled={saveMut.isPending} onClick={() => setFormOpen(false)}>取消</Button>
-            <Button disabled={!form.name.trim() || saveMut.isPending} onClick={() => saveMut.mutate()}>
-              {saveMut.isPending ? '保存中…' : (editing ? '保存修改' : '保存')}
+            <Button variant="outline" disabled={saving} onClick={() => setFormOpen(false)}>取消</Button>
+            <Button disabled={!form.name.trim() || saving || (!editing && opening.blocked)} onClick={saveAccount}>
+              {saving ? '保存中…' : editing ? '保存修改' : opening.pending ? '按原内容重试' : '保存'}
             </Button>
           </DialogFooter>
         </DialogContent>
@@ -582,82 +630,90 @@ export default function FinanceAccountsPage() {
       />
 
       {/* 账户内部互转 */}
-      <Dialog open={transferOpen} onOpenChange={v => { if (!v && !transferMut.isPending) setTransferOpen(false) }}>
+      <Dialog open={canAdjust && transferOpen} onOpenChange={v => { if (!v && !transfer.busy) setTransferOpen(false) }}>
         <DialogContent className="fc-form-dialog sm:max-w-lg">
           <DialogHeader description="账户间资金调拨（如银行提现/微信提现到对公户），自动生成成对互转流水。">
             <DialogTitle>账户内部互转</DialogTitle>
           </DialogHeader>
-          <div className="fc-form-dialog-body space-y-3 py-2">
-            <div className="space-y-1">
-              <Label>转出账户 *</Label>
-              <Select value={transferForm.fromAccountId} onValueChange={v => setTransferForm(f => ({ ...f, fromAccountId: v }))}>
-                <SelectTrigger className="h-9"><SelectValue placeholder="选择转出账户" /></SelectTrigger>
-                <SelectContent>{(data?.list ?? []).filter(a => a.isActive).map(a => <SelectItem key={a.id} value={String(a.id)}>{a.name}（余额 {money(a.currentBalance)}）</SelectItem>)}</SelectContent>
-              </Select>
-            </div>
-            <div className="space-y-1">
-              <Label>转入账户 *</Label>
-              <Select value={transferForm.toAccountId} onValueChange={v => setTransferForm(f => ({ ...f, toAccountId: v }))}>
-                <SelectTrigger className="h-9"><SelectValue placeholder="选择转入账户" /></SelectTrigger>
-                <SelectContent>{(data?.list ?? []).filter(a => a.isActive && String(a.id) !== transferForm.fromAccountId).map(a => <SelectItem key={a.id} value={String(a.id)}>{a.name}</SelectItem>)}</SelectContent>
-              </Select>
-            </div>
-            <div className="grid grid-cols-2 gap-3">
-              <div className="space-y-1"><Label>互转金额 *</Label><Input type="number" step="0.01" className="text-right tabular-nums" value={transferForm.amount} onChange={e => setTransferForm(f => ({ ...f, amount: e.target.value }))} /></div>
-              <div className="space-y-1"><Label>发生日期</Label><DatePicker value={transferForm.happenedAt} onChange={v => setTransferForm(f => ({ ...f, happenedAt: v }))} /></div>
-            </div>
-            <div className="space-y-1"><Label>备注</Label><Input value={transferForm.remark} onChange={e => setTransferForm(f => ({ ...f, remark: e.target.value }))} placeholder="如：微信零钱提现至基本户" /></div>
-          </div>
+          <form id={`${fieldId}-transfer`} className="fc-form-dialog-body py-2"
+            onSubmit={event => { event.preventDefault(); submitTransfer() }}>
+            <fieldset className="min-w-0 space-y-3" disabled={transfer.busy}>
+              <FundNotice request={transfer} />
+              <div className="space-y-1">
+                <Label htmlFor={`${fieldId}-transfer-from`}>转出账户 *</Label>
+                <Select value={transferForm.fromAccountId} onValueChange={v => setTransferForm(f => ({ ...f, fromAccountId: v }))}>
+                  <SelectTrigger id={`${fieldId}-transfer-from`} className="h-9"><SelectValue placeholder="选择转出账户" /></SelectTrigger>
+                  <SelectContent>{(data?.list ?? []).filter(a => a.isActive).map(a => <SelectItem key={a.id} value={String(a.id)}>{a.name}（余额 {money(a.currentBalance)}）</SelectItem>)}</SelectContent>
+                </Select>
+              </div>
+              <div className="space-y-1">
+                <Label htmlFor={`${fieldId}-transfer-to`}>转入账户 *</Label>
+                <Select value={transferForm.toAccountId} onValueChange={v => setTransferForm(f => ({ ...f, toAccountId: v }))}>
+                  <SelectTrigger id={`${fieldId}-transfer-to`} className="h-9"><SelectValue placeholder="选择转入账户" /></SelectTrigger>
+                  <SelectContent>{(data?.list ?? []).filter(a => a.isActive && String(a.id) !== transferForm.fromAccountId).map(a => <SelectItem key={a.id} value={String(a.id)}>{a.name}</SelectItem>)}</SelectContent>
+                </Select>
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div className="space-y-1"><Label htmlFor={`${fieldId}-transfer-amount`}>互转金额 *</Label><Input id={`${fieldId}-transfer-amount`} type="number" step="0.01" className="text-right tabular-nums" value={transferForm.amount} onChange={e => setTransferForm(f => ({ ...f, amount: e.target.value }))} /></div>
+                <div className="space-y-1"><Label htmlFor={`${fieldId}-transfer-date`}>发生日期</Label><DatePicker id={`${fieldId}-transfer-date`} value={transferForm.happenedAt} onChange={v => setTransferForm(f => ({ ...f, happenedAt: v }))} /></div>
+              </div>
+              <div className="space-y-1"><Label htmlFor={`${fieldId}-transfer-remark`}>备注</Label><Input id={`${fieldId}-transfer-remark`} maxLength={300} value={transferForm.remark} onChange={e => setTransferForm(f => ({ ...f, remark: e.target.value }))} placeholder="如：微信零钱提现至基本户" /></div>
+            </fieldset>
+          </form>
           <DialogFooter>
-            <Button variant="outline" disabled={transferMut.isPending} onClick={() => setTransferOpen(false)}>取消</Button>
-            <Button disabled={transferMut.isPending || !transferForm.fromAccountId || !transferForm.toAccountId || !(Number(transferForm.amount) > 0)} onClick={() => transferMut.mutate()}>
-              {transferMut.isPending ? '提交中…' : '确认互转'}
+            <Button variant="outline" disabled={transfer.busy} onClick={() => setTransferOpen(false)}>取消</Button>
+            <Button disabled={transfer.blocked || transfer.busy || !transferForm.fromAccountId || !transferForm.toAccountId || !(Number(transferForm.amount) > 0)} type="submit" form={`${fieldId}-transfer`}>
+              {transfer.busy ? '提交中…' : transfer.pending ? '按原内容重试' : '确认互转'}
             </Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
 
       {/* 其他收支登记（手续费/利息/缴税/社保/押金） */}
-      <Dialog open={otherOpen} onOpenChange={v => { if (!v && !otherMut.isPending) setOtherOpen(false) }}>
+      <Dialog open={canAdjust && otherOpen} onOpenChange={v => { if (!v && !other.busy) setOtherOpen(false) }}>
         <DialogContent className="fc-form-dialog sm:max-w-lg">
           <DialogHeader description="登记银行手续费、利息收入、缴纳税费、社保公积金缴纳或押金收付，直接写入资金账户流水。">
             <DialogTitle>其他资金收支登记</DialogTitle>
           </DialogHeader>
-          <div className="fc-form-dialog-body space-y-3 py-2">
-            <div className="grid grid-cols-2 gap-3">
-              <div className="space-y-1">
-                <Label>资金账户 *</Label>
-                <Select value={otherForm.accountId} onValueChange={v => setOtherForm(f => ({ ...f, accountId: v }))}>
-                  <SelectTrigger className="h-9"><SelectValue placeholder="选择账户" /></SelectTrigger>
-                  <SelectContent>{(data?.list ?? []).filter(a => a.isActive).map(a => <SelectItem key={a.id} value={String(a.id)}>{a.name}</SelectItem>)}</SelectContent>
-                </Select>
+          <form id={`${fieldId}-other`} className="fc-form-dialog-body py-2"
+            onSubmit={event => { event.preventDefault(); submitOther() }}>
+            <fieldset className="min-w-0 space-y-3" disabled={other.busy}>
+              <FundNotice request={other} />
+              <div className="grid grid-cols-2 gap-3">
+                <div className="space-y-1">
+                  <Label htmlFor={`${fieldId}-other-account`}>资金账户 *</Label>
+                  <Select value={otherForm.accountId} onValueChange={v => setOtherForm(f => ({ ...f, accountId: v }))}>
+                    <SelectTrigger id={`${fieldId}-other-account`} className="h-9"><SelectValue placeholder="选择账户" /></SelectTrigger>
+                    <SelectContent>{(data?.list ?? []).filter(a => a.isActive).map(a => <SelectItem key={a.id} value={String(a.id)}>{a.name}</SelectItem>)}</SelectContent>
+                  </Select>
+                </div>
+                <div className="space-y-1">
+                  <Label htmlFor={`${fieldId}-other-direction`}>收支方向 *</Label>
+                  <Select value={otherForm.direction} onValueChange={v => setOtherForm(f => ({ ...f, direction: v as '1' | '2' }))}>
+                    <SelectTrigger id={`${fieldId}-other-direction`} className="h-9"><SelectValue /></SelectTrigger>
+                    <SelectContent><SelectItem value="2">支出（扣减账户余额）</SelectItem><SelectItem value="1">收入（增加账户余额）</SelectItem></SelectContent>
+                  </Select>
+                </div>
               </div>
               <div className="space-y-1">
-                <Label>收支方向 *</Label>
-                <Select value={otherForm.direction} onValueChange={v => setOtherForm(f => ({ ...f, direction: v as '1' | '2' }))}>
-                  <SelectTrigger className="h-9"><SelectValue /></SelectTrigger>
-                  <SelectContent><SelectItem value="2">支出（扣减账户余额）</SelectItem><SelectItem value="1">收入（增加账户余额）</SelectItem></SelectContent>
+                <Label htmlFor={`${fieldId}-other-category`}>收支分类</Label>
+                <Select value={otherForm.counterpartAccountCode} onValueChange={v => setOtherForm(f => ({ ...f, counterpartAccountCode: v }))}>
+                  <SelectTrigger id={`${fieldId}-other-category`} className="h-9"><SelectValue /></SelectTrigger>
+                  <SelectContent>{OTHER_CATEGORY_PRESETS.map(p => <SelectItem key={p.code} value={p.code}>{p.label}</SelectItem>)}</SelectContent>
                 </Select>
               </div>
-            </div>
-            <div className="space-y-1">
-              <Label>收支分类</Label>
-              <Select value={otherForm.counterpartAccountCode} onValueChange={v => setOtherForm(f => ({ ...f, counterpartAccountCode: v }))}>
-                <SelectTrigger className="h-9"><SelectValue /></SelectTrigger>
-                <SelectContent>{OTHER_CATEGORY_PRESETS.map(p => <SelectItem key={p.code} value={p.code}>{p.label}</SelectItem>)}</SelectContent>
-              </Select>
-            </div>
-            <div className="grid grid-cols-2 gap-3">
-              <div className="space-y-1"><Label>金额 *</Label><Input type="number" step="0.01" className="text-right tabular-nums" value={otherForm.amount} onChange={e => setOtherForm(f => ({ ...f, amount: e.target.value }))} /></div>
-              <div className="space-y-1"><Label>发生日期</Label><DatePicker value={otherForm.happenedAt} onChange={v => setOtherForm(f => ({ ...f, happenedAt: v }))} /></div>
-            </div>
-            <div className="space-y-1"><Label>对方单位/说明</Label><Input value={otherForm.partyName} onChange={e => setOtherForm(f => ({ ...f, partyName: e.target.value }))} placeholder="如：税务局 / 工商银行" /></div>
-            <div className="space-y-1"><Label>备注</Label><Input value={otherForm.remark} onChange={e => setOtherForm(f => ({ ...f, remark: e.target.value }))} /></div>
-          </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div className="space-y-1"><Label htmlFor={`${fieldId}-other-amount`}>金额 *</Label><Input id={`${fieldId}-other-amount`} type="number" step="0.01" className="text-right tabular-nums" value={otherForm.amount} onChange={e => setOtherForm(f => ({ ...f, amount: e.target.value }))} /></div>
+                <div className="space-y-1"><Label htmlFor={`${fieldId}-other-date`}>发生日期</Label><DatePicker id={`${fieldId}-other-date`} value={otherForm.happenedAt} onChange={v => setOtherForm(f => ({ ...f, happenedAt: v }))} /></div>
+              </div>
+              <div className="space-y-1"><Label htmlFor={`${fieldId}-other-counterpart`}>对方单位/说明</Label><Input id={`${fieldId}-other-counterpart`} maxLength={100} value={otherForm.partyName} onChange={e => setOtherForm(f => ({ ...f, partyName: e.target.value }))} placeholder="如：税务局 / 工商银行" /></div>
+              <div className="space-y-1"><Label htmlFor={`${fieldId}-other-remark`}>备注</Label><Input id={`${fieldId}-other-remark`} maxLength={300} value={otherForm.remark} onChange={e => setOtherForm(f => ({ ...f, remark: e.target.value }))} /></div>
+            </fieldset>
+          </form>
           <DialogFooter>
-            <Button variant="outline" disabled={otherMut.isPending} onClick={() => setOtherOpen(false)}>取消</Button>
-            <Button disabled={otherMut.isPending || !otherForm.accountId || !(Number(otherForm.amount) > 0)} onClick={() => otherMut.mutate()}>
-              {otherMut.isPending ? '登记中…' : '确认登记'}
+            <Button variant="outline" disabled={other.busy} onClick={() => setOtherOpen(false)}>取消</Button>
+            <Button disabled={other.blocked || other.busy || !otherForm.accountId || !(Number(otherForm.amount) > 0)} type="submit" form={`${fieldId}-other`}>
+              {other.busy ? '登记中…' : other.pending ? '按原内容重试' : '确认登记'}
             </Button>
           </DialogFooter>
         </DialogContent>

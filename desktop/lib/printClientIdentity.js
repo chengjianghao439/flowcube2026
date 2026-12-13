@@ -6,9 +6,12 @@ function createPrintClientIdentity({ userDataPath, safeStorage, hostname, requir
   const identityFile = path.join(userDataPath, 'print-client-id.json')
   let clientId
   try {
-    const stored = JSON.parse(fs.readFileSync(identityFile, 'utf8')).clientId
+    const stored = JSON.parse(fs.readFileSync(identityFile, 'utf8'))?.clientId
     if (/^desktop:[a-f0-9-]{36}$/.test(stored)) clientId = stored
-  } catch { /* 首次启动或损坏的非敏感身份文件，生成新身份 */ }
+  } catch (error) {
+    // 首次运行或损坏的 JSON 才能重新生成身份。文件被占用时保留原绑定。
+    if (error.code !== 'ENOENT' && !(error instanceof SyntaxError)) throw new Error('暂时无法读取本机打印信息')
+  }
   const credentials = new Map()
   const keyFor = origin => {
     const url = new URL(origin)
@@ -32,15 +35,24 @@ function createPrintClientIdentity({ userDataPath, safeStorage, hostname, requir
   function getCredential(origin) {
     const key = keyFor(origin)
     if (credentials.has(key)) return credentials.get(key)
-    if (!canPersist()) return null
+    let encrypted
     try {
-      const stored = JSON.parse(safeStorage.decryptString(fs.readFileSync(credentialFile(origin))))
-      if (stored.clientId === clientId && /^[a-f0-9]{64}$/.test(stored.credential)) {
-        credentials.set(key, stored.credential)
-        return stored.credential
-      }
-    } catch { /* 解密失败即未注册，不读明文或发送旧凭据 */ }
-    return null
+      encrypted = fs.readFileSync(credentialFile(origin))
+    } catch (error) {
+      if (error.code === 'ENOENT') return null
+      throw new Error('暂时无法读取本机打印信息')
+    }
+    if (!canPersist()) throw new Error('暂时无法读取本机打印信息')
+    try {
+      const stored = JSON.parse(safeStorage.decryptString(encrypted))
+      if (stored.clientId !== clientId) return null
+      if (!/^[a-f0-9]{64}$/.test(stored.credential)) return { unreadable: true }
+      credentials.set(key, stored.credential)
+      return stored.credential
+    } catch {
+      // 已有密文无法解密时允许管理员主动恢复，禁止后台自行更换电脑身份。
+      return { unreadable: true }
+    }
   }
   function setCredential(origin, credential) {
     if (!/^[a-f0-9]{64}$/.test(credential || '')) throw new Error('打印工作站凭据格式无效')

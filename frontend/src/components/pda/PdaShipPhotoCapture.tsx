@@ -174,11 +174,11 @@ export default function PdaShipPhotoCapture({
       <div className="flex items-center justify-between gap-2">
         <div className="flex items-center gap-1.5 min-w-0">
           <Camera className="h-4 w-4 shrink-0 text-foreground" aria-hidden="true" />
-          <span className="text-sm font-semibold text-foreground">出库留证拍照</span>
+          <span className="text-sm font-semibold text-foreground">{locked ? '出库留证' : '出库留证拍照'}</span>
         </div>
         <SoftStatusLabel
-          label={hasEnough ? `已拍 ${photos.length} / ${MAX_PHOTOS} 张` : '必拍 · 至少 1 张'}
-          tone={hasEnough ? 'success' : 'warning'}
+          label={hasEnough ? `已拍 ${photos.length} / ${MAX_PHOTOS} 张` : locked ? '暂无照片' : '必拍 · 至少 1 张'}
+          tone={hasEnough ? 'success' : locked ? 'draft' : 'warning'}
         />
       </div>
 

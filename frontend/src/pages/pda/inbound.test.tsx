@@ -10,6 +10,8 @@ import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import Page from './inbound'
+import { useAuthStore } from '@/store/authStore'
+import type { User } from '@/types'
 
 const api = vi.hoisted(() => ({ list: vi.fn() }))
 
@@ -84,6 +86,22 @@ beforeEach(() => {
 afterEach(async () => {
   if (root) await act(async () => { root!.unmount() })
   host?.remove()
+  useAuthStore.setState({ user: null })
+})
+
+test.each([
+  [[], '查看收货进度', '查看上架进度'],
+  [['inbound.receive.execute'], '继续收货', '查看上架进度'],
+  [['inbound.putaway.execute'], '查看收货进度', '扫码上架'],
+] as const)('收货与上架的动作文案分别按执行权限判定 %j', async (permissions, receive, putaway) => {
+  useAuthStore.setState({ user: {
+    id: 2, roleId: 9, permissions: ['pda.warehouse.execute', 'inbound.order.view', ...permissions],
+  } as User })
+  await mountPage()
+  expect(buttonByText(receive)).toBeTruthy()
+  expect(buttonByText(putaway)).toBeTruthy()
+  await act(async () => { buttonByText(putaway).click() })
+  expect(host.textContent).toContain('上架扫码页')
 })
 
 test('收到一半（有待上架容器但任务仍是收货中）仍给「继续收货」与上架双入口', async () => {
@@ -134,14 +152,14 @@ test('收货列表使用 submittedOnly 服务端分页，可翻页加载全部 2
 
   expect(api.list).toHaveBeenCalledWith(
     { page: 1, pageSize: 100, status: [1, 2], submittedOnly: 1 },
-    { listMode: 'paged' },
+    { listMode: 'paged', skipGlobalError: true },
   )
   expect(host.textContent).toContain('已显示 100 / 共 101 个待收货任务')
   const moreBtn = buttonByText('加载更多')
   await act(async () => { moreBtn.click(); await new Promise(r => setTimeout(r, 10)) })
   expect(api.list).toHaveBeenCalledWith(
     { page: 2, pageSize: 100, status: [1, 2], submittedOnly: 1 },
-    { listMode: 'paged' },
+    { listMode: 'paged', skipGlobalError: true },
   )
   expect(host.textContent).toContain('IN-PAGE2-201')
   expect(host.textContent).toContain('101 个待收货任务')

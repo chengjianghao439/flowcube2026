@@ -6,7 +6,7 @@
  * 提供「前往原页面」、「查询原结果」与（仅对归属不明的历史记录）「清除历史记录」入口。
  * 查询与清除严格复用 useCriticalPdaAction 的同源身份、固定配置、指纹与单据归属校验。
  */
-import { useEffect, useState } from 'react'
+import { useEffect, useState, useSyncExternalStore } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useQueryClient } from '@tanstack/react-query'
 import { CircleCheck } from 'lucide-react'
@@ -16,25 +16,28 @@ import PdaFlash from '@/components/pda/PdaFlash'
 import { PdaEmptyCard } from '@/components/pda/PdaEmptyState'
 import { SoftStatusLabel } from '@/components/shared/StatusBadge'
 import { Button } from '@/components/ui/button'
-import { usePendingRequests, type PendingRequestRecord } from '@/hooks/usePendingRequests'
+import { isLegacyStockcheck, legacyStockcheckCode, usePendingRequests, type PendingRequestRecord } from '@/hooks/usePendingRequests'
 import { usePdaSplitRecovery } from '@/hooks/usePdaSplitRecovery'
 import {
   assertReceiptIdentity,
   bodyFingerprint,
   requestIdentity,
-  sameDeviceCode,
+  sameBoundWarehouse,
+  sameReceiptDevice,
 } from '@/hooks/useCriticalPdaAction'
 import {
   captureInboundEditOwner,
   inboundEditConfig,
   inboundEditOwnerCurrent,
 } from '@/hooks/useInboundTaskEditRecovery'
+import { usePdaWriteAccess } from '@/hooks/usePdaWriteAccess'
+import { PERMISSIONS } from '@/lib/permission-codes'
 import { usePdaFeedback } from '@/hooks/usePdaFeedback'
 import { useNetworkStatus } from '@/hooks/useNetworkStatus'
 import { getOperationRequestStatusApi, type OperationRequestStatus } from '@/api/operation-requests'
-import { getDeviceBindingGeneration } from '@/lib/pdaDeviceBinding'
+import { getDeviceBindingGeneration, getDeviceBindingSnapshot, getDeviceCredential, getDeviceSession, subscribeDeviceBinding } from '@/lib/pdaDeviceBinding'
 import { matchingCompactTerminal } from '@/lib/criticalTerminalStorage'
-import { resolvePackPendingSpec } from '@/lib/pdaPackRecovery'
+import { isPackManagedAction, packageReceiptNotice, resolvePackPendingSpec } from '@/lib/pdaPackRecovery'
 import { criticalTerminalKey } from '@/lib/pendingRequestStorage'
 import { splitEndpoint } from '@/lib/pdaSplitRecovery'
 import { listOwnedPdaKitQueries, type KitQueryRecord } from '@/lib/kitOperationRecovery'
@@ -67,7 +70,7 @@ function resolveTargetRoute(record: PendingRequestRecord): string | null {
   }
   if (action.startsWith('warehouse.ship')) return '/pda/ship'
 
-  const mStock = /^stockcheck\.scan\.(\d+)$/.exec(action)
+  const mStock = /^stockcheck\.(?:scan|loc-scan)\.(\d+)$/.exec(action)
   if (mStock) return `/pda/stockcheck/${mStock[1]}`
   if (checkId > 0) return `/pda/stockcheck/${checkId}`
 
@@ -142,16 +145,10 @@ function assertExtraReceiptBinding(
   status: OperationRequestStatus,
   spec: ReturnType<typeof resolveQuerySpec>,
 ) {
-  assertReceiptIdentity(record, status)
+  assertReceiptIdentity(record, status, 'lookup')
   if (spec.expectedPackageId != null) {
     if (status.resourceId != null && Number(status.resourceId) !== spec.expectedPackageId) {
       throw new Error('返回结果与原箱子不一致，请保留记录并核对')
-    }
-    if (spec.queryAction.startsWith('package.print-label.')) {
-      const job = (status.data as { job?: { refId?: number } } | null)?.job
-      if (job && job.refId != null && Number(job.refId) !== spec.expectedPackageId) {
-        throw new Error('打印任务与原箱子不一致，请保留记录并核对')
-      }
     }
   } else if (spec.expectedTaskId != null && status.resourceId != null && Number(status.resourceId) !== spec.expectedTaskId) {
     throw new Error('返回结果与原任务不一致，请保留记录并核对')
@@ -161,7 +158,13 @@ function assertExtraReceiptBinding(
 export default function PdaPendingRequestsPage() {
   const navigate = useNavigate()
   const qc = useQueryClient()
-  const { records, removePending, discardUnclaimed, storageError, isPendingCurrent } = usePendingRequests()
+  const { records, removePending, discardUnclaimed, discardLegacyStockcheck, storageError, isPendingCurrent } = usePendingRequests()
+  useSyncExternalStore(subscribeDeviceBinding, getDeviceBindingSnapshot, getDeviceBindingSnapshot)
+  const canViewCheck = usePdaWriteAccess(PERMISSIONS.STOCKCHECK_VIEW)
+  const canUpdateCheck = usePdaWriteAccess(PERMISSIONS.STOCKCHECK_UPDATE)
+  const canClearLegacyCheck = () => canViewCheck && canUpdateCheck && getDeviceCredential()?.deviceCode && getDeviceSession()?.warehouseId
+  const hiddenCheck = (record: PendingRequestRecord) => record.action.startsWith('stockcheck.')
+    && (!canViewCheck || !sameBoundWarehouse(record))
   const splitRecovery = usePdaSplitRecovery({ active: false })
   const splitRecords = splitRecovery.records.filter(r => r.endpoint === splitEndpoint())
   const [kitRecords, setKitRecords] = useState<KitQueryRecord[]>(() => listOwnedPdaKitQueries())
@@ -181,7 +184,7 @@ export default function PdaPendingRequestsPage() {
   const totalCount = records.length + splitRecords.length + kitRecords.length
 
   async function handleCheck(record: PendingRequestRecord) {
-    if (checkingKey !== null) return
+    if (checkingKey !== null || hiddenCheck(record)) return
     if (networkStatus !== 'online') {
       warn('当前网络未恢复，请先等待网络恢复后再查询')
       return
@@ -193,7 +196,7 @@ export default function PdaPendingRequestsPage() {
     }
     const owner = captureInboundEditOwner()
     const bindingGen = getDeviceBindingGeneration()
-    if (record.endpoint && (record.endpoint !== owner.baseURL || !sameDeviceCode(record))) {
+    if (record.endpoint && (record.endpoint !== owner.baseURL || !sameReceiptDevice(record))) {
       err('服务器或设备已变化，请回原服务器和设备确认上次结果')
       return
     }
@@ -201,10 +204,11 @@ export default function PdaPendingRequestsPage() {
       err('原请求记录已变化，请刷新后核对')
       return
     }
-    const isStillCurrent = () =>
-      inboundEditOwnerCurrent(owner)
-      && sameDeviceCode(record)
-      && (!isPendingCurrent || isPendingCurrent(record))
+    const stockcheck = record.action.startsWith('stockcheck.')
+    const resultLabel = stockcheck ? '盘点' : record.label
+    const sameOwner = () => inboundEditOwnerCurrent(owner) && sameReceiptDevice(record)
+      && (!stockcheck || (bindingGen === getDeviceBindingGeneration() && !hiddenCheck(record)))
+    const isStillCurrent = () => sameOwner() && (!isPendingCurrent || isPendingCurrent(record))
 
     setCheckingKey(record.requestKey)
     try {
@@ -224,22 +228,27 @@ export default function PdaPendingRequestsPage() {
       if (status.status === 'success') {
         if (record.unverifiedOwner) discardUnclaimed(record.action, record.requestKey)
         const removed = await removePending(record.action, record.requestKey, 'success', status.data, record)
+        if (!sameOwner()) return
         if (removed === false) {
           warn('原记录状态已变化，请刷新核对后再继续')
           return
         }
         await qc.invalidateQueries()
-        ok(`「${record.label}」已确认成功，无需重复操作`)
+        if (!sameOwner()) return
+        const notice = packageReceiptNotice(spec.queryAction, status.data)
+        if (notice?.warning) warn(notice.text, 5000)
+        else ok(notice?.text ?? `「${resultLabel}」已确认成功，无需重复操作`)
         return
       }
       if (status.status === 'failed') {
         if (record.unverifiedOwner) discardUnclaimed(record.action, record.requestKey)
         const removed = await removePending(record.action, record.requestKey, 'failed', undefined, record)
+        if (!sameOwner()) return
         if (removed === false) {
           warn('原记录状态已变化，请刷新核对后再继续')
           return
         }
-        warn(`「${record.label}」确认未生效，可返回原页面重新提交`)
+        warn(`「${resultLabel}」确认未生效，可返回原页面重新提交`)
         return
       }
       if (status.status === 'pending') {
@@ -248,7 +257,7 @@ export default function PdaPendingRequestsPage() {
       }
       warn('暂时查不到原记录，请前往原页面核对业务状态后再决定是否重扫')
     } catch (error: unknown) {
-      err(formatPdaActionError(error, '查询原结果失败，请稍后重试'))
+      if (sameOwner()) err(formatPdaActionError(error, '查询原结果失败，请稍后重试'))
     } finally {
       setCheckingKey(prev => (prev === record.requestKey ? null : prev))
     }
@@ -323,6 +332,41 @@ export default function PdaPendingRequestsPage() {
           />
         ) : (
           records.map(record => {
+            if (isPackManagedAction(record) && !sameReceiptDevice(record)) {
+              return (
+                <PdaCard key={`hidden-pack:${record.action}:${record.requestKey}`} className="text-sm text-muted-foreground">
+                  打包结果待确认，请在原设备和原仓库核对。
+                </PdaCard>
+              )
+            }
+            if (hiddenCheck(record)) {
+              if (isLegacyStockcheck(record) && canClearLegacyCheck()) {
+                return (
+                  <PdaCard key={`legacy:${record.unverifiedOwner}:${record.action}:${record.requestKey}`} className="space-y-2.5">
+                    <p className="text-sm font-semibold">历史{record.action.startsWith('stockcheck.loc-scan.') ? '库位' : '商品'}盘点 · 核对码 {legacyStockcheckCode(record)}</p>
+                    <p className="text-xs text-muted-foreground">旧版记录缺少作业归属，请先人工核对。仅在确认未生效后清除这条本机记录。</p>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="lg"
+                      className="min-h-11 w-full px-3 text-destructive-ink"
+                      disabled={checkingKey !== null}
+                      onClick={() => {
+                        if (canClearLegacyCheck() && discardLegacyStockcheck(record)) ok('已清除该条历史记录')
+                        else warn('未能清除记录，请刷新后重新核对')
+                      }}
+                    >
+                      结果未生效，清除历史记录
+                    </Button>
+                  </PdaCard>
+                )
+              }
+              return (
+                <PdaCard key={`hidden:${record.unverifiedOwner}:${record.action}:${record.requestKey}`} className="text-sm text-muted-foreground">
+                  盘点结果待确认，请在原设备和原仓库核对。
+                </PdaCard>
+              )
+            }
             const targetRoute = resolveTargetRoute(record)
             const busy = checkingKey === record.requestKey
             return (

@@ -6,7 +6,7 @@ const SAFE_CLIENT_ID = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,199}$/
 const hashCredential = credential => crypto.createHash('sha256').update(credential).digest('hex')
 
 async function authenticateClient(clientId, credential, scopeWarehouseIds = null, exec = pool) {
-  const invalid = () => new AppError('打印工作站未注册或认证已失效，请升级桌面端并由管理员在打印机管理中注册本机', 401, 'PRINT_CLIENT_CREDENTIAL_INVALID')
+  const invalid = () => new AppError('本机打印绑定不可用，请由管理员在打印机管理中重新绑定', 401, 'PRINT_CLIENT_CREDENTIAL_INVALID')
   if (typeof clientId !== 'string' || !SAFE_CLIENT_ID.test(clientId) || typeof credential !== 'string' || !/^[a-f0-9]{64}$/.test(credential)) throw invalid()
   const [[client]] = await exec.query('SELECT client_id, credential_hash, revoked_at, warehouse_id FROM print_clients WHERE client_id=?', [clientId])
   const actualHash = hashCredential(credential)

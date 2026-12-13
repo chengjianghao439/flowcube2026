@@ -17,7 +17,7 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { SoftStatusLabel } from '@/components/shared/StatusBadge'
-import type { StatusTone } from '@/lib/statusTone'
+import { STATUS_TONE, STATUS_OPTIONS } from './status'
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '@/components/ui/dialog'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { useCheckList, useCreateCheck } from '@/hooks/useStockCheck'
@@ -30,16 +30,6 @@ import { formatDisplayDateTime } from '@/lib/dateTime'
 import type { StockCheck } from '@/types/stockcheck'
 import type { Location } from '@/types/locations'
 import type { TableColumn } from '@/types'
-
-const STATUS_TONE: Record<number, StatusTone> = { 0:'draft', 1:'active', 2:'success', 3:'danger' }
-
-const STATUS_OPTIONS = [
-  { value: '', label: '全部盘点单' },
-  { value: '0', label: '草稿' },
-  { value: '1', label: '进行中' },
-  { value: '2', label: '已完成' },
-  { value: '3', label: '已取消' },
-]
 
 export default function StockCheckPage() {
   // 2026-09-17 验收修复（G-10）：新建盘点按钮按权限渲染
@@ -133,7 +123,7 @@ export default function StockCheckPage() {
     { key:'operatorName', title:'经办人', width:100 },
     { key:'createdAt', title:'创建时间', width:160, render:(v)=><span className="tabular-nums">{formatDisplayDateTime(v)}</span> },
     { key:'id', title:'操作', width:128, minWidth:128, render:(_,row)=>(
-      <TableActionsMenu primaryVariant="outline" primaryLabel={(row as StockCheck).status === 0 ? '审查/下发' : '查看/填写'} rowLabel={row.checkNo} onPrimaryClick={() => setDetailId(row.id)} items={[]} />
+      <TableActionsMenu primaryVariant="outline" primaryLabel={(row as StockCheck).status === 0 ? '审查/下发' : '查看详情'} rowLabel={row.checkNo} onPrimaryClick={() => setDetailId(row.id)} items={[]} />
     )}
   ]
 
@@ -168,7 +158,7 @@ export default function StockCheckPage() {
   return (
     <div className="space-y-4">
       <PageHeader title="库存盘点"
-        description={!error && !isLoading && data?.truncated ? <><span role="status">已读取 {data.list.length.toLocaleString()} / 总匹配 {total.toLocaleString()} 单，请缩小查询范围。</span> 创建盘点单并填写实盘数量，提交后自动调整库存。</> : '创建盘点单并填写实盘数量，提交后自动调整库存。'}  actions={<>
+        description={!error && !isLoading && data?.truncated ? <><span role="status">已读取 {data.list.length.toLocaleString()} / 总匹配 {total.toLocaleString()} 单，请缩小查询范围。</span> 下发盘点任务，查看仓库人员在 PDA 上提交的实盘结果。</> : '下发盘点任务，查看仓库人员在 PDA 上提交的实盘结果。'}  actions={<>
           <Button variant="outline" onClick={() => downloadExport('/export/stockcheck', { ...(keyword && { keyword }), ...(status && { status }) }).catch(e => toast.error((e as Error).message))}>导出</Button>
           <Button variant="outline" onClick={() => setQueryOpen(true)}>查询</Button>
           {can(PERMISSIONS.STOCKCHECK_CREATE) ? <Button onClick={()=>setCreateOpen(true)}>新建盘点</Button> : undefined}
@@ -314,7 +304,7 @@ export default function StockCheckPage() {
           </form>
           <DialogFooter>
             <Button type="button" variant="outline" onClick={()=>showCreate(false)} disabled={create.isPending || createLocked}>取消</Button>
-            <Button type="submit" form={createFormId} disabled={create.isPending || createLocked}>{create.isPending || createLocked?'创建中…':'创建盘点'}</Button>
+            <Button type="submit" form={createFormId} disabled={create.isPending || createLocked}>{create.isPending || createLocked?'下发中…':'下发任务'}</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>

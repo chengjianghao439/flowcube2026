@@ -16,9 +16,12 @@ function fixture() {
     async query(sql, params = []) {
       state.queries.push({ sql, params })
       if (sql === 'SET TRANSACTION ISOLATION LEVEL READ COMMITTED') return [[]]
-      if (sql === 'SELECT ref_type,ref_id,warehouse_id FROM print_jobs WHERE id=?'
-        || sql === 'SELECT ref_type,ref_id,warehouse_id,status,error_message,printer_id,content FROM print_jobs WHERE id=? FOR UPDATE') {
-        return [[state.jobs.get(Number(params[0]))].filter(Boolean)]
+      if (sql === 'SELECT id,ref_type,ref_id,job_type,warehouse_id FROM print_jobs WHERE id IN (?)'
+        || sql.includes('FROM print_jobs WHERE id IN (?) ORDER BY id FOR UPDATE')) {
+        return [params[0].map(id => state.jobs.get(Number(id))).filter(Boolean)]
+      }
+      if (sql.includes('WHERE (ref_type,ref_id) IN (?) AND package_label_invalidated_at IS NULL ORDER BY ref_type,ref_id,id FOR UPDATE')) {
+        return [[...state.jobs.values()].filter(j => j.package_label_invalidated_at == null && params[0].some(([type, id]) => j.ref_type === type && j.ref_id === id))]
       }
       if (/INSERT INTO print_jobs/.test(sql)) {
         const columns = sql.match(/INSERT INTO print_jobs\s*\(([^)]+)\)/)[1].split(',').map(v => v.trim())
@@ -48,7 +51,7 @@ function fixture() {
       if (/FROM scan_logs sl/.test(sql)) return [[{ id: 91, task_id: 9, task_status: 3 }]]
       if (/SELECT warehouse_task_id FROM packages/.test(sql)) return [[{ warehouse_task_id: 9 }]]
       if (/FROM warehouse_tasks WHERE id/.test(sql)) return [[{ id: 9, warehouse_id: 4 }]]
-      if (/FROM packages WHERE id/.test(sql)) return [[{ id: params[0], warehouse_task_id: 9 }]]
+      if (/FROM packages WHERE id/.test(sql)) return [[{ id: params[0], warehouse_task_id: 9, status: 2 }]]
       if (/SELECT id FROM print_jobs WHERE ref_type = 'package'/.test(sql)) return [[{ id: 81 }]]
       throw new Error(`Unisolated SQL: ${sql}`)
     },
@@ -62,7 +65,7 @@ function fixture() {
     [path.join(printDir, 'print-dispatch.js'), { normalizeJobType: v => v ?? 'raw', resolvePrinterForJob: async () => ({ printerId: state.printer ? 3 : null, dispatchReason: 'binding' }) }],
     [path.join(printDir, 'printer-health.js'), { recordPrintSuccess: async () => {}, recordPrintFailure: async () => {} }],
     [path.join(root, 'backend/src/modules/printers/print-client-auth.js'), { requireClientIdentity: v => v }],
-    [path.join(printDir, 'labelVariables.js'), { containerLabelVariables: () => ({}), readLabelVariables: async () => ({ row: { warehouse_id: 4, barcode: 'TEST-LABEL', code: 'TEST-PRODUCT' }, vars: { container_code: 'TEST-LABEL' } }) }],
+    [path.join(printDir, 'labelVariables.js'), { containerLabelVariables: () => ({}), readLabelVariables: async () => ({ row: { package_status: 2, warehouse_id: 4, barcode: 'TEST-LABEL', code: 'TEST-PRODUCT' }, vars: { container_code: 'TEST-LABEL' } }) }],
     [path.join(printDir, 'labelZplTemplate.js'), { getLabelZplFromDefaultTemplate: async () => { if (state.renderFails) throw Object.assign(new Error('synthetic renderer failure'), { code: 'LABEL_RENDER_FAILED' }); return '^XA^FO1,1^FDTEST^FS^XZ' } }],
     [path.join(printDir, 'labelRasterService.js'), { renderLabelAsync: async () => { throw new Error('unexpected renderer') } }],
     [path.join(printDir, 'labelRasterDefaults.js'), { defaultLabelLayout: () => ({}) }],
@@ -147,7 +150,7 @@ for (const type of ['container', 'pick', 'outbound', 'logistics']) {
   test(`centre ${type} creates reprint metadata with source job only for an actual logistics clone`, async () => {
     const f = fixture(); f.state.pick = type === 'pick'
     let id = 11
-    if (type === 'logistics') { const job = await f.command.createWithinTransaction(f.conn, { ...args, jobType: 'waybill', refType: 'waybill', refId: 31, requestPurpose: 'initial' }); id = job.id }
+    if (type === 'logistics') { const job = await f.command.createWithinTransaction(f.conn, { ...args, jobType: 'waybill', refType: 'waybill', refId: 31, requestPurpose: 'initial' }); id = job.id; f.state.jobs.get(id).status = 2 }
     const result = await f.labels.reprintBarcodeRecord({ category: ['container', 'pick'].includes(type) ? 'inbound' : type, recordId: id, createdBy: 7, requestKey: 'synthetic-request', scopeWarehouseIds: [4] })
     assert.equal(result.requestPurpose, 'reprint'); assert.equal(result.createdById, 7)
     assert.equal(result.sourcePrintJobId, type === 'logistics' ? id : null)

@@ -1,3 +1,4 @@
+import { ScrollableRegion } from '@/components/shared/ScrollableRegion'
 import type { LucideIcon } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { TONE_ICON, type WidgetTone } from './tokens'
@@ -36,7 +37,7 @@ export function WidgetShell({
         <h2 className="min-w-0 flex-1 text-sm font-semibold leading-5 text-foreground">{title}</h2>
         {action && <div className="dashboard-widget-action flex shrink-0 items-center">{action}</div>}
       </div>
-      <div className={cn('min-h-0 flex-1', scrollBody && 'overflow-y-auto', bodyClassName)}>
+      <ScrollableRegion label={scrollBody ? title : undefined} className={cn('min-h-0 flex-1', bodyClassName)}>
         {error ? (onRetry ? <QueryErrorState error={error} onRetry={onRetry} compact /> : <p role="alert" className="py-6 text-sm text-muted-foreground">数据加载失败</p>) : loading ? (
           <div role="status" aria-label={`正在加载${title}`} className="space-y-3 py-2">
             <div className="h-5 w-1/2 rounded bg-muted motion-safe:animate-pulse" />
@@ -44,7 +45,7 @@ export function WidgetShell({
             <div className="h-4 w-3/4 rounded bg-muted/60 motion-safe:animate-pulse" />
           </div>
         ) : children}
-      </div>
+      </ScrollableRegion>
     </div>
   )
 }

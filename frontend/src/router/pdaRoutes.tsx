@@ -1,4 +1,5 @@
-import { Navigate, Route, useParams } from 'react-router-dom'
+import { Route } from 'react-router-dom'
+import PdaCheckRedirect from './PdaCheckRedirect'
 import { PdaProtectedRoute, PdaGuestRoute } from './PdaAuthRoutes'
 import PdaLayout from '@/layouts/PdaLayout'
 import PdaRoutePermission from '@/components/pda/PdaRoutePermission'
@@ -43,15 +44,6 @@ import {
   PdaPendingRequestsPage,
 } from './pdaPages'
 
-function PdaCheckRedirect() {
-  const { id } = useParams<{ id?: string }>()
-  const taskId = Number(id)
-  const target = Number.isSafeInteger(taskId) && taskId > 0
-    ? `/pda/sort?mode=check&taskId=${taskId}`
-    : '/pda/sort?mode=check'
-  return <Navigate to={target} replace />
-}
-
 // ERP 浏览器与独立 PDA 构建共用同一份路由、认证及权限定义。
 export function pdaRoutes() {
   return <>
@@ -88,8 +80,8 @@ export function pdaRoutes() {
               <Route path="split-recovery" element={<PdaRoutePermission title="拆分结果核对" required={[]} allowNonOperator><PdaSplitRecoveryPage /></PdaRoutePermission>} />
               {/* 放货：扫整件来源 → 扫目标盒 → 全部放入 */}
               <Route path="fill" element={<PdaRoutePermission title="散件盒放货" required={[PERMISSIONS.INVENTORY_CONTAINER_SPLIT]}><PdaFillPage /></PdaRoutePermission>} />
-              <Route path="stockcheck/:id" element={<PdaRoutePermission title="扫码盘点" required={[PERMISSIONS.STOCKCHECK_VIEW]}><PdaStockcheckPage /></PdaRoutePermission>} />
-              <Route path="stockcheck" element={<PdaRoutePermission title="扫码盘点" required={[PERMISSIONS.STOCKCHECK_VIEW]}><PdaStockcheckPage /></PdaRoutePermission>} />
+              <Route path="stockcheck/:id" element={<PdaRoutePermission title="扫码盘点" required={[PERMISSIONS.STOCKCHECK_VIEW]} allowNonOperator><PdaStockcheckPage /></PdaRoutePermission>} />
+              <Route path="stockcheck" element={<PdaRoutePermission title="扫码盘点" required={[PERMISSIONS.STOCKCHECK_VIEW]} allowNonOperator><PdaStockcheckPage /></PdaRoutePermission>} />
               <Route path="stock-init" element={<PdaRoutePermission title="期初核实" mode="any" required={[PERMISSIONS.STOCK_INIT_EXECUTE, PERMISSIONS.STOCKCHECK_VIEW, PERMISSIONS.INVENTORY_VIEW, PERMISSIONS.IMPORT_STOCK_EXECUTE, PERMISSIONS.STOCK_INIT_APPROVE]}><PdaStockInitPage /></PdaRoutePermission>} />
               {/* 设备绑定与系统设置不挂业务权限：任何能登录 PDA 的操作员都要能绑定和调整本机设置 */}
               <Route path="bind" element={<PdaBindPage />} />

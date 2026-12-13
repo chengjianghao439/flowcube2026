@@ -17,7 +17,7 @@ export default function PdaFlowSteps({ steps, currentId }: Props) {
   if (steps.length <= 1) return null
   const currentIdx = steps.findIndex(s => s.id === currentId)
   return (
-    <ol aria-label="作业步骤" className="flex items-center gap-2 px-4 py-3 bg-muted/30 border-b border-border">
+    <ol aria-label="作业步骤" className="flex items-center gap-2 px-4 max-[359px]:gap-1 max-[359px]:px-2 py-3 bg-muted/30 border-b border-border">
       {steps.map((step, idx) => {
         const state =
           idx < currentIdx ? 'done' :
@@ -27,7 +27,7 @@ export default function PdaFlowSteps({ steps, currentId }: Props) {
           <li
             key={step.id}
             aria-current={state === 'active' ? 'step' : undefined}
-            className={`flex items-center gap-2 min-w-0 ${isLast ? 'flex-none' : 'flex-1'}`}
+            className={`flex items-center gap-2 max-[359px]:gap-1 min-w-0 ${isLast ? 'flex-initial' : 'flex-auto'}`}
           >
             <div className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-xs font-bold tabular-nums transition-all motion-reduce:transition-none ${
               state === 'done'   ? 'bg-success/15 text-success-ink border border-success/40' :
@@ -38,7 +38,7 @@ export default function PdaFlowSteps({ steps, currentId }: Props) {
                 ? <Check aria-hidden="true" className="h-3.5 w-3.5" strokeWidth={3} />
                 : idx + 1}
             </div>
-            <p className={`text-xs min-w-0 whitespace-normal [overflow-wrap:anywhere] ${
+            <p className={`text-xs min-w-0 text-balance whitespace-normal [overflow-wrap:anywhere] ${
               state === 'active' ? 'font-semibold text-foreground' : 'text-muted-foreground'
             }`}>{step.label}</p>
             {!isLast && <div aria-hidden="true" className="h-px flex-1 bg-border" />}

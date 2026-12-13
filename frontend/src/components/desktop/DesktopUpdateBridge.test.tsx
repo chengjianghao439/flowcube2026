@@ -130,3 +130,70 @@ test('StrictMode and final unmount both clean up the updater subscription', asyn
   await act(async () => root.unmount())
   expect(unsubscribe).toHaveBeenCalledTimes(2)
 })
+
+test('重复打开不会并发检查，下载或就绪时只显示现有进度，失败后可重试', async () => {
+  const open = () => window.dispatchEvent(new Event('flowcube-open-update'))
+  await act(async () => { open(); open() })
+  expect(check).toHaveBeenCalledTimes(1)
+  for (const stage of ['checking', 'downloading', 'cancelling', 'ready'] as const) {
+    await act(async () => { notify({ stage, ...update }); open() })
+  }
+  expect(check).toHaveBeenCalledTimes(1)
+  await act(async () => notify({ stage: 'error', message: '网络中断' }))
+  await click('重新检查')
+  expect(check).toHaveBeenCalledTimes(2)
+})
+
+test('重启确认列出涉及的销售单和采购单，取消后两份输入仍受保护', async () => {
+  const dirty = useDirtyGuardStore.getState()
+  dirty.setDirty('/sale/new', true)
+  dirty.setDirty('/purchase/new', true)
+  showMessageBox.mockResolvedValue({ response: 1 })
+  await act(async () => notify({ stage: 'ready', ...update }))
+  await click('重启升级')
+  expect(showMessageBox.mock.calls[0][0].message).toMatch(/新建销售单.*新建采购单/s)
+  expect(restart).not.toHaveBeenCalled()
+  expect(Object.keys(useDirtyGuardStore.getState().dirtyTabs)).toHaveLength(2)
+})
+
+test('收起同版本提醒不会反复展开，新版本仍提示', async () => {
+  await act(async () => notify({ stage: 'ready', ...update }))
+  await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="收起更新提醒"]')!.click())
+  await act(async () => notify({ stage: 'ready', ...update }))
+  expect(document.querySelector('aside')).toBeNull()
+  await act(async () => notify({ stage: 'ready', ...update, version: '2.1.0' }))
+  expect(document.querySelector('aside')).not.toBeNull()
+})
+
+test('重启确认期间组件卸载，过期的确认不会继续安装', async () => {
+  let confirm!: () => void
+  showMessageBox.mockReturnValue(new Promise(resolve => { confirm = () => resolve({ response: 0 }) }))
+  useDirtyGuardStore.getState().setDirty('/sale/new', true)
+  await act(async () => notify({ stage: 'ready', ...update }))
+  await click('重启升级')
+  await act(async () => root.unmount())
+  await act(async () => confirm())
+  expect(restart).not.toHaveBeenCalled()
+})
+
+test('检查通讯失败时显示重试入口，重新检查后可提示就绪', async () => {
+  check.mockRejectedValueOnce(new Error('IPC unavailable'))
+  await act(async () => window.dispatchEvent(new Event('flowcube-open-update')))
+  expect(document.body.textContent).toContain('无法检查更新')
+  await click('重新检查')
+  await act(async () => notify({ stage: 'ready', ...update }))
+  expect(check).toHaveBeenCalledTimes(2)
+  expect(document.body.textContent).toContain('已下载，等待重启')
+})
+
+test('用户确认期间安装包发生变化，保留应用并要求再次选择重启', async () => {
+  let confirm!: () => void
+  showMessageBox.mockReturnValue(new Promise(resolve => { confirm = () => resolve({ response: 0 }) }))
+  useDirtyGuardStore.getState().setDirty('/purchase/new', true)
+  await act(async () => notify({ stage: 'ready', ...update }))
+  await click('重启升级')
+  await act(async () => notify({ stage: 'ready', ...update, version: '2.1.0' }))
+  await act(async () => confirm())
+  expect(restart).not.toHaveBeenCalled()
+  expect(document.body.textContent).toContain('2.1.0')
+})

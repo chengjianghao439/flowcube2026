@@ -4,6 +4,7 @@ export interface Rack {
   warehouseName: string | null
   /** 唯一条码 Hxxxxxx */
   barcode: string | null
+  areaId?: number | null
   zone: string
   code: string
   name: string
@@ -21,6 +22,7 @@ export const RACK_STATUS_OPTIONS = [
 
 export interface CreateRackParams {
   warehouseId: number
+  areaId?: number | null
   zone?: string
   code: string
   name?: string
@@ -30,6 +32,7 @@ export interface CreateRackParams {
 }
 
 export interface UpdateRackParams {
+  areaId?: number | null
   zone?: string
   code?: string
   name?: string

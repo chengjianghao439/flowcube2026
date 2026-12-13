@@ -49,6 +49,7 @@ const printLabel = async (req, res, next) => {
       scopeWarehouseIds: req.user.warehouseIds,
     })
     if (!job) return successResponse(res, { queued: false, jobId: null }, '未绑定打印机，未创建打印任务')
+    if (job.unprintable) return successResponse(res, { queued: false, jobId: null }, '未加入打印队列')
     return successResponse(res, { queued: true, jobId: Number(job.id), printerCode: job.printerCode ?? null, printerName: job.printerName ?? null }, '已加入打印队列')
   } catch (e) { next(e) }
 }

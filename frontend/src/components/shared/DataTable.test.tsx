@@ -29,12 +29,90 @@ function render(cols = columns, selectable = false) {
   act(() => root!.render(<DataTable columns={cols} data={[{ id: 1, name: '商品', code: 'P001' }]} selectable={selectable} columnStorageKey="resize-test" />))
 }
 
+test('未单独命名的报表也可用键盘横移，按表头识别滚动区域', () => {
+  vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(380)
+  vi.spyOn(HTMLElement.prototype, 'scrollWidth', 'get').mockReturnValue(500)
+  render()
+  const scroll = host.querySelector<HTMLElement>('[data-table-scroll]')!
+  expect(scroll.hasAttribute('data-scroll-right')).toBe(true)
+  expect(scroll.tabIndex).toBe(0)
+  expect(scroll.getAttribute('role')).toBe('region')
+  expect(scroll.getAttribute('aria-label')).toContain('名称')
+  expect(scroll.getAttribute('aria-label')).toContain('编码')
+  scroll.scrollLeft = 120
+  scroll.dispatchEvent(new Event('scroll'))
+  expect(scroll.hasAttribute('data-scroll-left')).toBe(true)
+  expect(scroll.hasAttribute('data-scroll-right')).toBe(false)
+})
+
+test('订单表头用键盘调宽时，列名和手柄要在单号与操作列之间一起露出', () => {
+  vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(720)
+  vi.spyOn(HTMLElement.prototype, 'scrollWidth', 'get').mockReturnValue(1100)
+  vi.spyOn(HTMLElement.prototype, 'offsetWidth', 'get').mockReturnValue(120)
+  act(() => root!.render(<DataTable scrollLabel="采购" pinOrderEdges data={[]} columns={[
+    { key: 'orderNo', title: '单号' }, { key: 'amount', title: '金额' }, { key: 'actions', title: '操作' },
+  ]} />))
+  const pane = host.querySelector<HTMLElement>('[data-table-scroll]')!
+  const [first, amount, last] = [...pane.querySelectorAll('th')]
+  const rect = (left: number, width: number) => new DOMRect(left, 0, width, 38)
+  vi.spyOn(first, 'getBoundingClientRect').mockReturnValue(rect(20, 120))
+  vi.spyOn(last, 'getBoundingClientRect').mockReturnValue(rect(620, 120))
+  const pos = vi.spyOn(amount, 'getBoundingClientRect').mockReturnValue(rect(24, 120))
+  const handle = amount.querySelector('button')!
+  pane.scrollLeft = 260
+  handle.focus()
+  expect(pane.scrollLeft).toBe(144)
+  first.querySelector('button')!.focus()
+  expect(pane.scrollLeft).toBe(144)
+  pos.mockReturnValue(rect(580, 120))
+  handle.focus()
+  expect(pane.scrollLeft).toBe(224)
+})
+
+test('横向表格只在有剩余列的一侧标记边缘，固定首尾列和扩宽后仍然正确', () => {
+  let width = 800
+  const resize = new Set<() => void>()
+  vi.stubGlobal('ResizeObserver', class {
+    private notify: () => void
+    constructor(callback: (entries: ResizeObserverEntry[]) => void) {
+      this.notify = () => callback([])
+    }
+    observe() { resize.add(this.notify) }
+    disconnect() { resize.delete(this.notify) }
+  })
+  vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(720)
+  vi.spyOn(HTMLElement.prototype, 'scrollWidth', 'get').mockImplementation(() => width)
+  vi.spyOn(HTMLElement.prototype, 'offsetWidth', 'get').mockReturnValue(120)
+  act(() => root!.render(<DataTable scrollLabel="订单" pinOrderEdges data={[]} columns={[
+    { key: 'orderNo', title: '单号' }, { key: 'actions', title: '操作' },
+  ]} />))
+  const scroller = host.querySelector<HTMLElement>('[aria-label="订单"]')!
+  const check = (left: number, showLeft: boolean, showRight: boolean) => {
+    scroller.scrollLeft = left
+    scroller.dispatchEvent(new Event('scroll'))
+    expect(scroller.hasAttribute('data-scroll-left')).toBe(showLeft)
+    expect(scroller.hasAttribute('data-scroll-right')).toBe(showRight)
+  }
+  expect(scroller.tabIndex).toBe(0)
+  expect(scroller.hasAttribute('data-pinned-edges')).toBe(true)
+  check(0, false, true)
+  check(30, true, true)
+  check(79.75, true, false)
+  width = 720
+  act(() => resize.forEach(notify => notify()))
+  expect(scroller.hasAttribute('data-pinned-edges')).toBe(false)
+  expect(scroller.hasAttribute('tabindex')).toBe(false)
+  check(0, false, false)
+})
+
 test('空态保留表格语义，自定义操作可用，加载和有数据时不显示空态', () => {
   const onQuery = vi.fn()
   const emptyState = <button onClick={onQuery}>查询</button>
   act(() => root!.render(<DataTable columns={columns} data={[]} emptyState={emptyState} />))
   const scroll = host.querySelector<HTMLElement>('[data-table-scroll]')!
   const cell = host.querySelector<HTMLTableCellElement>('tbody td')!
+  expect(scroll.hasAttribute('role')).toBe(false)
+  expect(scroll.hasAttribute('tabindex')).toBe(false)
   expect(scroll.style.containerType).toBe('inline-size')
   expect(cell.colSpan).toBe(columns.length)
   expect(cell.firstElementChild?.classList.contains('sticky')).toBe(true)
@@ -71,6 +149,8 @@ test('实际横滚的单元格可键盘聚焦，充分展开后退出 Tab 顺序
   ])
   const cell = (key: string) => host.querySelector<HTMLElement>('tbody td[data-column-key="' + key + '"] > div')!
   expect(cell('name').tabIndex).toBe(0)
+  expect(cell('name').getAttribute('role')).toBe('group')
+  expect(cell('name').getAttribute('aria-label')).toContain('名称')
   expect(cell('code').hasAttribute('tabindex')).toBe(false)
   expect(cell('actions').hasAttribute('tabindex')).toBe(false)
   cell('name').focus()
@@ -86,6 +166,8 @@ test('实际横滚的单元格可键盘聚焦，充分展开后退出 Tab 顺序
     callback(Array.from(targets, target => ({ target } as ResizeObserverEntry)), {} as ResizeObserver)
   }))
   expect(cell('name').hasAttribute('tabindex')).toBe(false)
+  expect(cell('name').hasAttribute('role')).toBe(false)
+  expect(cell('name').hasAttribute('aria-label')).toBe(false)
 })
 
 test('单元格改用换行时移除之前横滚留下的 Tab 停靠点', async () => {
