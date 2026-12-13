@@ -367,7 +367,7 @@ export default function PrintTemplateEditor() {
     : elements.find(e => e.id === selectedIds[0]) ?? null
 
   const paletteFields: PrintFieldDef[] = isZplLabelType(type) ? (LABEL_FIELD_DEFS_BY_TYPE[type] ?? [])
-    : type === 1 ? [...DOC_FIELD_DEFS, ...SALE_TOTAL_FIELD_DEFS]
+    : type === 1 ? [...DOC_FIELD_DEFS.map(field => field.key === 'operator' ? { ...field, label: '制单人' } : field), ...SALE_TOTAL_FIELD_DEFS]
       : type === 3 ? [...DOC_FIELD_DEFS, { key: 'returnParty', label: '往来单位', type: 'text', defaultW: 90, defaultH: 8 }] : DOC_FIELD_DEFS
   const realPreview = usePrintTemplatePreview(type, isNew || hydrated === Number(id))
   // 模板只借用有权查看的明细与金额。实际打印由 OrderPrintOverlay 独立取公司资料。

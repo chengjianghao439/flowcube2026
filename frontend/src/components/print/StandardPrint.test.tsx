@@ -81,11 +81,41 @@ test('销售单只有一处金额汇总，保留折扣和折后金额，明细�
   const last = p.querySelector('[data-print-last-group]')!
   expect(last.querySelector('[data-print-item]')?.textContent).toContain('HG-01')
   expect(last.textContent).toContain('¥19.00')
-  expect(last.querySelectorAll('[data-print-signature]')).toHaveLength(3)
+  expect(last.querySelectorAll('[data-print-signature]')).toHaveLength(0)
   expect(p.textContent).toContain('35mm · 镍色')
   expect(p.textContent).toContain('订单金额')
   expect(p.textContent).toContain('¥19.00')
-  expect(p.querySelectorAll('[data-print-signature]').length).toBe(3)
+  expect(p.querySelector('[data-print-signature]')).toBeNull()
+})
+
+test('销售单把制单人放入抬头，客户与仓库不用灰底，备注只出现在明细前', () => {
+  const p = page(1, { title: '销售订单', operator: '样张员', customerName: '甲方', warehouseName: '主仓', remark: '分箱装运' })
+  const field = (key: string) => p.querySelector<HTMLElement>(`[data-party-print-field="${key}"]`)!
+  expect(p.querySelector('[data-print-letterhead]')?.textContent).toContain('制单人样张员')
+  expect(p.textContent).not.toMatch(/经办人|复核|客户确认/)
+  expect(field('customerName').style.background).toBe('')
+  expect(field('warehouseName').style.background).toBe('')
+  expect(field('remark').textContent).toContain('分箱装运')
+  expect(p.querySelectorAll('[data-party-print-field="remark"]')).toHaveLength(1)
+  expect(field('remark').compareDocumentPosition(p.querySelector('[data-print-detail]')!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+  expect(p.querySelector('[data-print-last-group]')?.textContent).not.toMatch(/备注|制单人/)
+  const purchase = page(2, { supplierName: '乙方' })
+  expect(purchase.querySelector<HTMLElement>('[data-party-print-field="supplierName"]')?.style.background).toBeTruthy()
+  expect(purchase.querySelectorAll('[data-print-signature]')).toHaveLength(3)
+})
+
+test('独占整行且贴着明细的备注可以向下展开，移入其他区域后保留画布位置', () => {
+  const remark = '按货号装箱。\n请标明楼层。\n送货前电话联系。\n尾箱单独核对。'
+  const elements = defaultPreviewElements(1)
+  const flow = page(1, { remark }, elements).querySelector<HTMLElement>('[data-print-flow-remark]')!
+  expect(flow.textContent).toContain(remark)
+  expect(flow.style.minHeight).toBeTruthy()
+  expect(flow.style.height).toBe('')
+  const note = elements.find(el => el.fieldKey === 'remark')!
+  note.width -= 1
+  const moved = page(1, { remark }, elements)
+  expect(moved.querySelector('[data-print-flow-remark]')).toBeNull()
+  expect(moved.querySelector('[data-party-print-field="remark"]')?.textContent).toContain(remark)
 })
 
 test('续页只接收系统单号，单号不可混入样式', () => {

@@ -28,7 +28,8 @@ export function letterheadHeight(layout: TemplateLayout, paperSize: string) {
   const height = rule.y + rule.height + 4
   if (!Number.isFinite(height) || height < 1 || height > 55) return 0
   head.push(...layout.elements.filter(el => el.type === 'text' && el.printStyle === 'document' && el.y < height &&
-    ['orderDate', 'companyName', 'companyContactLine', 'companyAddress'].includes(el.fieldKey)))
+    (['orderDate', 'companyName', 'companyContactLine', 'companyAddress'].includes(el.fieldKey) ||
+      (el.fieldKey === 'operator' && el.labelStyle === 'inline'))))
   if (layout.elements.some(el => head.includes(el) ? el.y + el.height > height : el.y < height)) return 0
   return height
 }

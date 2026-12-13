@@ -305,6 +305,11 @@ export default function TemplateRenderer({ layout, paperSize, data, items, previ
   const standard = tableEl.printStyle === 'document'
   const margins = layoutMargins(layout)
   const letterhead = letterheadHeight(layout, paperSize)
+  // 仅让紧贴明细、独占整行的新版备注随文字增高。手调过位置的字段沿用画布坐标。
+  const flowRemark = standard ? aboveEls.find(el =>
+    el.type === 'text' && el.printStyle === 'document' && el.fieldKey === 'remark' && el.labelStyle === 'inline' &&
+    el.x === tableEl.x && el.width === tableEl.width && Math.abs(el.y + el.height - tableEl.y) < 0.001 &&
+    aboveEls.every(other => other === el || other.y + other.height <= el.y + 0.001)) : undefined
   // 手调版式的表尾可能宽于表格，保留其画布坐标。出厂版式的表尾随末行整组分页。
   const together = standard && normalizedBelow.every(e =>
     e.x >= tableEl.x && e.x + e.width <= tableEl.x + tableEl.width + 0.001)
@@ -332,11 +337,17 @@ export default function TemplateRenderer({ layout, paperSize, data, items, previ
         </div>
       )}
       <div data-print-body={letterhead > 0 || undefined}>
-        <div style={{ position: 'relative', height: pw(tableEl.y - letterhead) }}>
-          {aboveEls.filter(el => !letterhead || el.y >= letterhead).map(el => (
+        <div style={{ position: 'relative', height: pw((flowRemark?.y ?? tableEl.y) - letterhead) }}>
+          {aboveEls.filter(el => el !== flowRemark && (!letterhead || el.y >= letterhead)).map(el => (
             <ElementNode key={el.id} el={letterhead ? { ...el, y: el.y - letterhead } : el} data={data} scale={scale} />
           ))}
         </div>
+        {flowRemark && (
+          <div data-print-flow-remark="" style={{ marginLeft: pw(flowRemark.x), width: pw(flowRemark.width),
+            minHeight: pw(flowRemark.height), paddingBottom: pw(2.5), boxSizing: 'border-box', breakAfter: 'avoid' }}>
+            <StandardField el={flowRemark} data={data} pxPerMm={MM_PX * scale} />
+          </div>
+        )}
         {standard ? (
           <div style={{ marginLeft: pw(tableEl.x), width: pw(tableEl.width), breakAfter: 'avoid' }}>
             <StandardTable el={tableEl} rows={previewRows ?? items.map(printItemCells)}

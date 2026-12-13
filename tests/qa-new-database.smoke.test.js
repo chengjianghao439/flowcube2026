@@ -178,7 +178,7 @@ test('从342升级时仅撤销未封和作废箱的旧标签，保留已领取�
   assert.deepEqual(await read(), after)
 }))
 
-test('350 至 352 逐项核对旧出厂模板，保留自定义布局、非默认选择和原始 ZPL，重放不改动', async () => schema(async ({ conn }) => {
+test('350 至 353 逐项核对旧出厂模板，保留自定义布局、非默认选择和原始 ZPL，重放不改动', async () => schema(async ({ conn }) => {
   async function run(file) {
     await executeMigrationStatements(conn, fs.readFileSync(path.join(root, 'backend/src/database', file), 'utf8'), file)
   }
@@ -204,6 +204,7 @@ test('350 至 352 逐项核对旧出厂模板，保留自定义布局、非默�
     await run('350_refresh_builtin_print_templates.sql')
     await run('351_print_letterheads_and_product_names.sql')
     await run('352_print_company_document_header.sql')
+    await run('353_print_sale_order_header.sql')
   }
   await upgrade()
   const after = await read()
@@ -264,6 +265,35 @@ test('352 仅把原样的公司标识单据更新为可维护的公司抬头，�
   const task = after.find(r => r.type === 4)
   assert.notDeepEqual(json(task.layout_json), json(before.find(r => r.type === 4).layout_json))
   assert.deepEqual(json(task.layout_json), builtinLayout(4))
+  await run(migration)
+  assert.deepEqual(await read(), after)
+}))
+
+test('353 只调整未编辑的默认 A4 销售单，保留其它单据、修改时间和用户版式，重放无变化', async () => schema(async ({ conn }) => {
+  const run = file => executeMigrationStatements(conn, fs.readFileSync(path.join(root, 'backend/src/database', file), 'utf8'), file)
+  for (const file of ['020_print_templates.sql', '079_seed_default_print_templates.sql', '214_seed_location_label_template.sql',
+    '219_print_spec_label_rename.sql', '297_fix_builtin_product_label_layout.sql', '350_refresh_builtin_print_templates.sql',
+    '351_print_letterheads_and_product_names.sql', '352_print_company_document_header.sql']) await run(file)
+  const read = async () => (await conn.query('SELECT * FROM print_templates ORDER BY id'))[0]
+  const sale = (await read()).find(row => row.type === 1)
+  const old = json(sale.layout_json)
+  const moved = structuredClone(old)
+  moved.elements.find(el => el.fieldKey === 'remark').x += 0.25
+  const variants = [{ layout_json: moved }, { name: '我的销售单' }, { paper_size: 'A5' }, { created_by: 'qa' }, { is_default: 0 }]
+  const rows = variants.map(change => {
+    const row = { ...sale, layout_json: old, ...change }
+    return [row.name, row.type, row.paper_size, JSON.stringify(row.layout_json), row.is_default, row.created_by]
+  })
+  await conn.query('INSERT INTO print_templates (name,type,paper_size,layout_json,is_default,created_by) VALUES ?', [rows])
+  await conn.query("UPDATE print_templates SET updated_at='2025-06-01 08:00:00' WHERE id=?", [sale.id])
+  const before = await read()
+  const migration = '353_print_sale_order_header.sql'
+  await run(migration)
+  const after = await read()
+  const current = after.find(row => row.id === sale.id)
+  assert.notDeepEqual(json(current.layout_json), old)
+  assert.deepEqual(json(current.layout_json), builtinLayout(1))
+  assert.deepEqual(after.map(row => row.id === sale.id ? { ...row, layout_json: sale.layout_json } : row), before)
   await run(migration)
   assert.deepEqual(await read(), after)
 }))

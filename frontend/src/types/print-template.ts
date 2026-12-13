@@ -16,6 +16,8 @@ export interface TemplateElement {
   border: boolean
   /** 只作用于带此标记的新元素。历史画布保持原排版。 */
   printStyle?: 'document' | 'signature' | 'badge' | 'headline' | 'product' | 'detail'
+  /** 单据字段使用等宽的标签列和白底，未设置时保留原样式。 */
+  labelStyle?: 'inline'
   // table-specific
   tableColumns?: string[]
   /** 是否显示序号列（第 1 列，打印表格序号；默认 true 不写即显示，兼容旧模板） */

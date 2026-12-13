@@ -9,7 +9,7 @@ import userEvent from '@testing-library/user-event'
 import { getByRole } from '@testing-library/dom'
 import { SectionVisibilityContext } from '@/components/layout/SectionVisibilityContext'
 import { TabPathContext } from '@/components/layout/TabPathContext'
-import { DEFAULT_LABEL_ELEMENTS } from '@/constants/printFieldDefs'
+import { DEFAULT_LABEL_ELEMENTS, DOC_PREVIEW_PARTIES } from '@/constants/printFieldDefs'
 import { defaultPreviewElements } from '@/lib/printTemplatePreview'
 import { useDirtyGuardStore } from '@/store/dirtyGuardStore'
 import { canvasHitAreas } from './components/editorUtils'
@@ -94,13 +94,17 @@ test('自定义单据可恢复出厂布局和撤销，预览展示全部明细�
   const saved = { ...tpl, type: 1, name: '自定义销售单', paperSize: 'A4', layout: { elements: [field] } }
   mocks.detail.mockResolvedValue(saved)
   mocks.sample.mockResolvedValue({ type: 1, kind: 'sale', sourceLabel: 'SO-12', record: {
-    orderNo: 'SO-12', items: Array.from({ length: 12 }, (_, i) => ({
+    orderNo: 'SO-12', operatorName: '林先生', remark: '合并发运', items: Array.from({ length: 12 }, (_, i) => ({
       productCode: `SKU-${i + 1}`, productName: '测试商品', unit: '件', quantity: 1, unitPrice: 2, amount: 2,
     })),
   } })
   await render()
   const count = () => host.querySelectorAll('[role="button"][aria-label^="元素："]').length
   expect(count()).toBe(1)
+  if (host.querySelector('[aria-label="字段列表"]')?.getAttribute('aria-expanded') === 'false') await click('字段列表')
+  const palette = Array.from(host.querySelectorAll('button[draggable="true"]'), el => el.textContent)
+  expect(palette).toContain('制单人')
+  expect(palette).not.toContain('经办人')
   await click('恢复默认布局')
   expect(count()).toBe(defaultPreviewElements(1).length)
   await click('预览')
@@ -108,9 +112,11 @@ test('自定义单据可恢复出厂布局和撤销，预览展示全部明细�
   expect(preview.querySelectorAll('[data-print-item]')).toHaveLength(12)
   const last = preview.querySelector('[data-print-last-group]')!
   expect(last.querySelector('[data-print-item]')?.textContent).toContain('SKU-12')
-  expect(last.querySelectorAll('[data-print-signature]')).toHaveLength(3)
+  expect(preview.querySelector('[data-print-letterhead]')?.textContent).toContain(`制单人${DOC_PREVIEW_PARTIES.operator}`)
+  expect(preview.querySelector('[data-party-print-field="remark"]')?.textContent).toContain(DOC_PREVIEW_PARTIES.remark)
+  expect(preview.textContent).not.toMatch(/林先生|合并发运/)
   expect(preview.textContent).toContain('SKU-12')
-  expect(preview.querySelectorAll('[data-print-signature]')).toHaveLength(3)
+  expect(preview.querySelector('[data-print-signature]')).toBeNull()
   await click('退出预览')
   await click('撤销')
   expect(count()).toBe(1)

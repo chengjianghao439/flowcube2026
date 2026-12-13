@@ -221,7 +221,7 @@ function letterheadHeight(tpl, table) {
   const height = rule.y + rule.height + 4
   if (!Number.isFinite(height) || height < 1 || height > 55) return 0
   head.push(...elements.filter(el => el.type === 'text' && el.printStyle === 'document' && el.y < height &&
-    (el.fieldKey === 'orderDate' || isCompanyText(el))))
+    (el.fieldKey === 'orderDate' || isCompanyText(el) || (el.fieldKey === 'operator' && el.labelStyle === 'inline'))))
   return elements.some(el => head.includes(el) ? el.y + el.height > height : el.y < height) ? 0 : height
 }
 
@@ -351,10 +351,12 @@ async function buildDraftXlsxBuffer(model, template, loadLogo, loadCompany) {
         ws.getRow(rowCursor++).height = draftRowHeight([{ key: 'identity', width }], { identity: sender.value })
       }
     }
-    // 2. 模板表头字段（按模板 y/x 排布，两列配对渲染）
-    for (let i = 0; i < headerTexts.length; i += 2) {
+    // 2. 白底信息区只合并画布同一行的字段，制单人、地址与备注各占一行。旧模板仍依次两两配对。
+    for (let i = 0; i < headerTexts.length;) {
       const left = headerTexts[i]
-      const right = headerTexts[i + 1]
+      const next = headerTexts[i + 1]
+      const right = left.labelStyle === 'inline' && next?.y !== left.y ? undefined : next
+      i += right ? 2 : 1
       const row = ws.getRow(rowCursor)
       row.height = standard ? 25 : 20
       const mid = Math.ceil(totalColCount / 2)
@@ -717,8 +719,9 @@ async function buildDraftPdfBuffer(model, template, loadLogo, loadCompany) {
         const note = el.fieldKey === 'remark'
         const headline = el.fieldKey === 'orderNo'
         const highlight = amount && el.fontWeight === 'bold'
-        const band = ['customerName', 'supplierName', 'returnParty', 'warehouseName'].includes(el.fieldKey)
-        const labelW = el.label && el.showLabel !== false ? Math.min(w / 2, (Math.max(note ? 2 : 4, el.label.length) + 1.25) * size) : 0
+        const inline = el.labelStyle === 'inline'
+        const band = !inline && ['customerName', 'supplierName', 'returnParty', 'warehouseName'].includes(el.fieldKey)
+        const labelW = el.label && el.showLabel !== false ? Math.min(w / 2, (Math.max(note && !inline ? 2 : 4, el.label.length) + 1.25) * size) : 0
         ctx.font = `${el.fontWeight === 'bold' ? 'bold ' : ''}${fontSizePx}px "${FONT_FAMILY}"`
         const pad = band ? Math.round(1.6 * MM_PX) : 0
         const valueW = w - labelW - 2 * pad

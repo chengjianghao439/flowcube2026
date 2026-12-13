@@ -8,7 +8,7 @@ const labelTitles = { 5: '货架', 6: '库存', 7: '箱贴', 8: '商品', 9: '�
 function documentLayout(type) {
   const sale = type === 1
   const task = type === 4
-  const tableY = sale ? 94 : 75
+  const tableY = sale ? 84 : 75
   const bottom = tableY + 60
   const field = (fieldKey, label, x, y, width, height, fontSize = 10, align = 'left', bold = false) => ({
     id: `doc${type}_${fieldKey}`, type: 'text', fieldKey, label, x, y, width, height, fontSize,
@@ -18,7 +18,24 @@ function documentLayout(type) {
   const columns = task
     ? { '#': 10, code: 37, name: 97, unit: 14, qty: 24 }
     : { '#': 10, code: 26, name: 67, unit: 11, qty: 16, price: 25, amount: 27 }
-  const elements = [
+  const inline = (...args) => ({ ...field(...args), labelStyle: 'inline' })
+  const elements = sale ? [
+    { ...field('title', documentTitles[type], 14, 0, 82, 13, 22, 'left', true), type: 'title' },
+    inline('orderNo', '单据编号', 14, 13, 82, 8, 11, 'left', true),
+    inline('orderDate', '单据日期', 14, 21, 82, 7, 10),
+    inline('operator', '制单人', 14, 28, 82, 8, 10),
+    { ...field('companyLogo', '公司 Logo', 154, 0, 42, 9, 10, 'right'), type: 'image' },
+    { ...field('companyName', '本公司名称', 98, 10, 98, 9, 11, 'right', true), showLabel: false },
+    { ...field('companyContactLine', '本公司联系人及电话', 98, 19, 98, 7, 9, 'right'), showLabel: false },
+    { ...field('companyAddress', '本公司地址', 98, 26, 98, 10, 9, 'right'), showLabel: false },
+    { ...field('divider', '分隔线', 14, 38, 182, 1), type: 'divider' },
+    inline('customerName', '客户名称', 14, 43, 110, 10, 11.5, 'left', true),
+    inline('warehouseName', '仓库', 129, 43, 67, 10),
+    inline('receiverName', '收货人', 14, 53, 110, 8),
+    inline('receiverPhone', '联系电话', 129, 53, 67, 8),
+    inline('receiverAddress', '收货地址', 14, 61, 182, 10),
+    inline('remark', '备注', 14, 71, 182, tableY - 71, 9.5),
+  ] : [
     { ...field('title', documentTitles[type], 14, 3, 82, 14, 24, 'left', true), type: 'title' },
     field('orderNo', task ? '任务编号' : '单据编号', 14, 20, 82, 8, 11, 'left', true),
     field('orderDate', '单据日期', 14, 28, 82, 8, 10),
@@ -31,28 +48,21 @@ function documentLayout(type) {
     field('warehouseName', '仓库', 129, 50, 67, 13, 10, 'right'),
     field('operator', task ? '作业人' : '经办人', 129, 64, 67, 9, 10, 'right'),
   ]
-  if (sale) {
-    elements.push(
-      field('receiverName', '收货人', 14, 64, 110, 9),
-      field('receiverPhone', '联系电话', 14, 73, 110, 8),
-      field('receiverAddress', '收货地址', 14, 81, 182, 11),
-    )
-  }
   elements.push({
     ...field('itemsTable', '商品明细', 14, tableY, 182, 60, 9.5),
     type: 'table', tableColumns: Object.keys(columns).slice(1), tableColumnWidths: columns,
     nameAttrs: ['spec', 'color'], tableRowWrap: true, tableMinRowHeightMm: 8.5,
   })
-  elements.push(field('remark', '备注', 14, bottom + 4, task ? 182 : 100, sale ? 32 : 20, 9.5))
+  if (!sale) elements.push(field('remark', '备注', 14, bottom + 4, task ? 182 : 100, 20, 9.5))
   if (!task) elements.push(field('totalAmount', sale ? '商品金额' : type === 3 ? '退货金额' : '合计金额',
     121, bottom + 4, 75, sale ? 8 : 15, sale ? 10 : 15, 'right', !sale))
   if (sale) elements.push(
     field('discountAmount', '折扣金额', 121, bottom + 12, 75, 8, 10, 'right'),
     field('netAmount', '订单金额', 121, bottom + 22, 75, 14, 15, 'right', true),
   )
-  const captions = { 1: ['制单', '复核', '客户确认'], 2: ['采购', '复核', '供应商确认'], 3: ['经办', '复核', '对方确认'], 4: ['作业', '复核', '交接'] }
-  captions[type].forEach((text, i) => elements.push({
-    ...field(`signature${i + 1}`, text, 14 + i * 65, bottom + (sale ? 44 : 30), 52, 13, 9),
+  const captions = { 2: ['采购', '复核', '供应商确认'], 3: ['经办', '复核', '对方确认'], 4: ['作业', '复核', '交接'] }
+  captions[type]?.forEach((text, i) => elements.push({
+    ...field(`signature${i + 1}`, text, 14 + i * 65, bottom + 30, 52, 13, 9),
     printStyle: 'signature',
   }))
   return { elements, margins: { top: 10, bottom: 14, left: 0, right: 0 } }

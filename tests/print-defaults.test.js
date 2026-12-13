@@ -120,7 +120,11 @@ test('四种单据和七种标签的默认字段均在纸内、不互相遮挡�
     const logos = elements.filter(e => e.type === 'image')
     assert.equal(logos.length, 1)
     assert.equal(logos[0].fieldKey, 'companyLogo')
-    assert.ok(logos[0].width >= 48 && logos[0].height >= 16)
+    if (type === 1) {
+      assert.ok(logos[0].width >= 38 && logos[0].width <= 46 && logos[0].height >= 8 && logos[0].height <= 11)
+    } else {
+      assert.ok(logos[0].width >= 48 && logos[0].height >= 16)
+    }
     assert.ok(logos[0].x > elements.find(e => e.type === 'title').x)
     assert.ok(!Object.hasOwn(logos[0], 'src'))
     for (const key of ['companyName', 'companyContactLine', 'companyAddress']) {
@@ -129,6 +133,17 @@ test('四种单据和七种标签的默认字段均在纸内、不互相遮挡�
       assert.equal(field.showLabel, false)
     }
     const table = elements.find(el => el.type === 'table')
+    assert.equal(elements.filter(el => el.printStyle === 'signature').length, type === 1 ? 0 : 3)
+    if (type === 1) {
+      const field = key => elements.find(el => el.fieldKey === key)
+      assert.equal(field('operator').label, '制单人')
+      assert.ok(field('operator').y + field('operator').height <= field('divider').y)
+      assert.equal(elements.filter(el => el.fieldKey === 'remark').length, 1)
+      assert.ok(field('remark').y > field('receiverAddress').y)
+      assert.ok(field('remark').y + field('remark').height <= table.y)
+      assert.equal(field('remark').width, table.width)
+      assert.deepEqual(elements.filter(el => el.y > table.y).map(el => el.fieldKey), ['totalAmount', 'discountAmount', 'netAmount'])
+    }
     assert.ok(table.tableColumnWidths.name >= 64)
     assert.equal(Object.values(table.tableColumnWidths).reduce((s, x) => s + x, 0), table.width)
     assert.equal(table.tableColumns.includes('price'), type !== 4)
@@ -146,7 +161,7 @@ test('小满销售与采购草稿沿用同一套默认字段，Excel 价格仍�
     const type = orderType === 'sale' ? 1 : 2
     const line = { productCode: 'H003', productName: '快装铰链', spec: '35 mm', color: '镍色', unit: '只', qty: 10, unitPrice: 9.1234, lineAmountCents: 9123 }
     const section = { counterpartyName: '模拟往来单位', warehouseName: '样品仓', totalCents: 9123, lines: [line] }
-    const model = { orderType, revision: 3, builtAt: '2026-08-18T03:00:00.000Z', sections: [section] }
+    const model = { orderType, operatorName: '样张员', revision: 3, builtAt: '2026-08-18T03:00:00.000Z', sections: [section] }
     const tpl = resolveTemplate(model, null)
     assert.deepEqual(tpl.layout, builtinLayout(type))
     const wb = new Workbook()
@@ -172,7 +187,16 @@ test('小满销售与采购草稿沿用同一套默认字段，Excel 价格仍�
     const product = values.find(row => row.includes('H003'))
     assert.ok(product.includes('快装铰链\n35 mm · 镍色'))
     assert.ok(product.includes(9.1234) && product.includes(91.23))
-    assert.ok(values.at(-1).includes('复核'))
+    if (orderType === 'sale') {
+      const header = values.slice(0, values.findIndex(row => row.includes('商品名称'))).flat()
+      assert.ok(header.includes('制单人：样张员'))
+      assert.ok(values.some(row => row.includes('客户名称：模拟往来单位') && row.includes('仓库：样品仓')))
+      assert.ok(values.some(row => row.includes('收货人：') && row.includes('联系电话：')))
+      assert.ok(header.some(v => String(v).startsWith('备注：小满草稿预览')))
+      assert.ok(!values.flat().some(v => ['制单', '复核', '客户确认'].includes(v)))
+    } else {
+      assert.ok(values.at(-1).includes('复核'))
+    }
     assert.equal(sheet.pageSetup.fitToWidth, 1)
     const longProduct = {
       ...line, productName: '加厚型全拉出三节缓冲导轨（左右一对，适用于厨房高柜及超宽抽屉）',

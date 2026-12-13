@@ -32,7 +32,7 @@ export function PartyPrintText({ el, value, scale, style }: {
     measure()
     box.addEventListener(MEASURE_EVENT, measure)
     return () => box.removeEventListener(MEASURE_EVENT, measure)
-  }, [el.fontSize, el.height, el.label, el.width, scale, value])
+  }, [el.fontSize, el.height, el.label, el.labelStyle, el.width, scale, value])
 
   if (el.printStyle === 'document') {
     const amount = ['totalAmount', 'discountAmount', 'netAmount'].includes(el.fieldKey)
@@ -40,14 +40,15 @@ export function PartyPrintText({ el, value, scale, style }: {
     const title = el.type === 'title'
     const note = el.fieldKey === 'remark'
     const number = el.fieldKey === 'orderNo'
-    const headline = ['customerName', 'supplierName', 'returnParty', 'warehouseName'].includes(el.fieldKey)
+    const inline = el.labelStyle === 'inline'
+    const headline = !inline && ['customerName', 'supplierName', 'returnParty', 'warehouseName'].includes(el.fieldKey)
     const identity = el.showLabel === false
     const right = el.textAlign === 'right'
     const writeIn = !value && ['receiverName', 'receiverPhone', 'receiverAddress'].includes(el.fieldKey)
     return (
       <div ref={boxRef} data-party-print-field={el.fieldKey} data-party-print-label={el.label} data-print-fit="pending"
         style={{
-          ...style, display: 'flex', gap: title || identity ? 0 : '0.65em', alignItems: note ? 'flex-start' : 'center',
+          ...style, display: 'flex', gap: title || identity || inline ? 0 : '0.65em', alignItems: note ? 'flex-start' : 'center',
           justifyContent: title || identity ? (right ? 'flex-end' : el.textAlign === 'center' ? 'center' : 'flex-start')
             : amount || right ? 'space-between' : 'flex-start',
           paddingTop: note ? '0.53em' : 0,
@@ -60,7 +61,7 @@ export function PartyPrintText({ el, value, scale, style }: {
         }}>
         {!title && !identity && el.label && (
           <span style={{
-            flexShrink: 0, minWidth: right || amount || note ? undefined : '4.5em',
+            flexShrink: 0, minWidth: inline ? '5.25em' : right || amount || note ? undefined : '4.5em',
             fontSize: `${Math.min(9, el.fontSize) * scale}pt`, color: prominent || headline ? '#222' : '#505050',
             fontWeight: prominent || headline ? 600 : 400, textAlign: 'left', whiteSpace: 'nowrap',
           }}>{el.label}</span>
