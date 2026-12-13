@@ -135,7 +135,11 @@ Electron 使用 `file://` 打开页面时没有浏览器域名，旧逻辑会默
    npm run release:prod
    ```
 
-`release:prod` 校验本地 HEAD 等于 GitHub 实际 `main`，核可信主机键、代理（`HTTPS_PROXY`）和 `flowcube-prod` SSH 别名。预检通过后显式触发同 SHA 的网页和 PDA 工作流，记录两个运行编号，中转和等待只使用本次编号。触发结果未知时先核对已存在的运行，避免重复触发。主线检查、网页和 PDA 完成后，才推送对应的 Windows tag 并核对线上三端。桌面 tag 前置检查仍要求目标为最新 `main`。如中途主线前移导致该检查失败，保留已完成阶段和原运行记录。运行期间保持中转 Mac 在线，CI 仍可按原边界使用 HTTPS/SCP 故障回退。发布后可重复只读验收：
+`release:prod` 先核对本地 HEAD、GitHub 实际 `main` 和 SSH 可信主机键。默认由 GitHub Actions 与服务器直接传输产物，使用 HTTPS 直拉或 WireGuard 分片 SCP。只有直传连续失败、显式设置 `FLOWCUBE_USE_LOCAL_RELAY=1` 时，才预检本机代理及 SSH 别名并启动应急中转。详见[传输与中转说明](print-deploy-ops.md)和[发布入口](../scripts/release-prod.sh)。
+
+预检通过后，入口为同一提交依次触发网页和 PDA 工作流。记录两次运行编号。触发结果未知时先核查已有运行，避免重复部署。操作端连接中断后，核实原提交和运行编号再用 `--resume --browser-run-id=<网页编号> --pda-run-id=<PDA编号>` 继续原流程。发布任务明确失败时按失败处置流程保留现场。
+
+在同一提交的测试、安全扫描、网页、PDA 和桌面验证构建均成功后，入口再检查目标是否仍为最新 `main`，推送 Windows 版本标签，等待对应的正式构建并核对线上三端。如主线前移导致检查失败，保留已完成阶段及原运行记录。发布后可重复执行只读验收。
 
 ```bash
 npm run release:verify -- --origin https://<生产域名>
