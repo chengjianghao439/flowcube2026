@@ -38,8 +38,7 @@ import { UnsavedBadge } from '@/components/shared/EditModeBadge'
 import type { PaperSize, PrintPageMargins, TemplateElement, TemplateLayout, TemplateType } from '@/types/print-template'
 import { isZplTemplateLayout } from '@/types/print-template'
 import {
-  DOC_FIELD_DEFS,
-  SALE_TOTAL_FIELD_DEFS,
+  documentFieldDefs,
   DOC_PREVIEW_ITEMS,
   DOC_PREVIEW_PARTIES,
   DOC_PREVIEW_SAMPLE,
@@ -367,21 +366,26 @@ export default function PrintTemplateEditor() {
     : elements.find(e => e.id === selectedIds[0]) ?? null
 
   const paletteFields: PrintFieldDef[] = isZplLabelType(type) ? (LABEL_FIELD_DEFS_BY_TYPE[type] ?? [])
-    : type === 1 ? [...DOC_FIELD_DEFS.map(field => field.key === 'operator' ? { ...field, label: '制单人' } : field), ...SALE_TOTAL_FIELD_DEFS]
-      : type === 3 ? [...DOC_FIELD_DEFS, { key: 'returnParty', label: '往来单位', type: 'text', defaultW: 90, defaultH: 8 }] : DOC_FIELD_DEFS
+    : documentFieldDefs(type)
   const realPreview = usePrintTemplatePreview(type, isNew || hydrated === Number(id))
   // 模板只借用有权查看的明细与金额。实际打印由 OrderPrintOverlay 独立取公司资料。
   const previewData: Record<string, string> = useMemo(() => {
     if (isZplLabelType(type)) return realPreview.mapped?.data ?? LABEL_PREVIEW_SAMPLE[type] ?? {}
     const now = new Date()
-    const data = realPreview.mapped?.data ?? {
+    const data: Record<string, string> = realPreview.mapped?.data ?? {
       ...DOC_PREVIEW_SAMPLE, orderDate: formatDisplayDate(now), printDate: formatDisplayDateTime(now),
-      ...(type === 2 && { title: '采购订单', orderNo: 'PO-DEMO-001' }),
+      ...(type === 2 && { title: '采购订单', orderNo: 'PO-DEMO-001', expectedDate: formatDisplayDate(now) }),
       ...(type === 3 && { title: '销售退货单', orderNo: 'SR-DEMO-001', returnPartyLabel: '客户' }),
       ...(type === 4 && { title: '仓库任务单', orderNo: 'WT-DEMO-001', totalAmount: '' }),
     }
-    const party = data.returnPartyLabel === '供应商' ? DOC_PREVIEW_PARTIES.supplierName : DOC_PREVIEW_PARTIES.customerName
-    return { ...data, ...DOC_PREVIEW_PARTIES, companyLogo: flowLockup, ...(type === 3 && { returnParty: party }) }
+    const party = (data.returnPartyLabel || data.taskPartyLabel) === '供应商'
+      ? DOC_PREVIEW_PARTIES.supplierName : DOC_PREVIEW_PARTIES.customerName
+    return {
+      ...data, ...DOC_PREVIEW_PARTIES, companyLogo: flowLockup,
+      ...(type === 3 && { returnParty: party }),
+      ...(type === 4 && { customerName: party }),
+      ...(realPreview.mapped && !data.operator && { operator: '' }),
+    }
   }, [realPreview.mapped, type])
   const previewItems = useMemo(() => realPreview.mapped?.items.map(item => ({ ...item, remark: '' })) ?? DOC_PREVIEW_ITEMS,
     [realPreview.mapped])
@@ -1394,6 +1398,7 @@ export default function PrintTemplateEditor() {
                 el={selected}
                 multiCount={selectedIds.length}
                 isLabel={isZplLabelType(type)}
+                warehouseTask={type === 4}
                 canvasW={paper.w}
                 canvasH={paper.h}
                 onChange={patchElement}

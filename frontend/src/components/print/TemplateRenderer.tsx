@@ -289,12 +289,19 @@ export default function TemplateRenderer({ layout, paperSize, data, items, previ
 
   // 有明细表格：上方定位区 + 表格流式分页 + 下方跟随区。整体高度自适应、可跨页、不裁剪。
   const tableBottom = tableEl.y + tableEl.height
-  const aboveEls = layout.elements.filter(e => e.type !== 'table' && e.y < tableEl.y)
+  // 收货单复用采购单的纸张，采购来源和预计到货分开取值。仅替换新版的对应行。
+  const receipt = data.documentKind === 'receipt'
+  const aboveEls = layout.elements.filter(e => e.type !== 'table' && e.y < tableEl.y).map(el => {
+    if (!receipt || el.printStyle !== 'document' || el.fieldKey !== 'expectedDate') return el
+    return data.purchaseSource ? { ...el, fieldKey: 'purchaseSource', label: '采购单' }
+      : { ...el, fieldKey: 'purchaseOrderNo', label: '采购单号' }
+  })
   // 2026-08-25 评审修复：原实现只取 e.y >= tableBottom 为下方元素，y 落在 [table.y, tableBottom)
   // 区间内的元素（画布上「叠在表格框内」的非表格元素）既不进上方也不进下方 → 打印时无声消失。
   // 表格高度打印时随行数自适应，该区间无精确定位语义，统一归入下方跟随区顶部（按原 y 排序堆叠），保证可见且顺序稳定。
   const belowEls = layout.elements
     .filter(e => e.type !== 'table' && e.y >= tableEl.y)
+    .filter(e => !(receipt && e.printStyle === 'document' && e.fieldKey === 'totalAmount'))
     .sort((a, b) => a.y - b.y || a.x - b.x)
   const normalizedBelow = belowEls.map(e => ({
     ...e,
@@ -310,6 +317,14 @@ export default function TemplateRenderer({ layout, paperSize, data, items, previ
     el.type === 'text' && el.printStyle === 'document' && el.fieldKey === 'remark' && el.labelStyle === 'inline' &&
     el.x === tableEl.x && el.width === tableEl.width && Math.abs(el.y + el.height - tableEl.y) < 0.001 &&
     aboveEls.every(other => other === el || other.y + other.height <= el.y + 0.001)) : undefined
+  // 没填日期、来源或备注时不印空行，只有独占整行、紧挨备注的字段可以收起高度。
+  const missingSource = flowRemark && aboveEls.find(el =>
+    ['expectedDate', 'purchaseSource', 'purchaseOrderNo'].includes(el.fieldKey) && !data[el.fieldKey] &&
+    el.printStyle === 'document' && el.labelStyle === 'inline' && el.x === tableEl.x && el.width === tableEl.width &&
+    Math.abs(el.y + el.height - flowRemark.y) < 0.001 &&
+    aboveEls.every(other => other === el || other === flowRemark || other.y + other.height <= el.y + 0.001))
+  const infoBottom = missingSource?.y ?? flowRemark?.y ?? tableEl.y
+  const showRemark = flowRemark && data.remark?.trim()
   // 手调版式的表尾可能宽于表格，保留其画布坐标。出厂版式的表尾随末行整组分页。
   const together = standard && normalizedBelow.every(e =>
     e.x >= tableEl.x && e.x + e.width <= tableEl.x + tableEl.width + 0.001)
@@ -337,12 +352,12 @@ export default function TemplateRenderer({ layout, paperSize, data, items, previ
         </div>
       )}
       <div data-print-body={letterhead > 0 || undefined}>
-        <div style={{ position: 'relative', height: pw((flowRemark?.y ?? tableEl.y) - letterhead) }}>
-          {aboveEls.filter(el => el !== flowRemark && (!letterhead || el.y >= letterhead)).map(el => (
+        <div style={{ position: 'relative', height: pw(infoBottom - letterhead + (flowRemark && !showRemark ? 3 : 0)) }}>
+          {aboveEls.filter(el => el !== flowRemark && el !== missingSource && (!letterhead || el.y >= letterhead)).map(el => (
             <ElementNode key={el.id} el={letterhead ? { ...el, y: el.y - letterhead } : el} data={data} scale={scale} />
           ))}
         </div>
-        {flowRemark && (
+        {flowRemark && showRemark && (
           <div data-print-flow-remark="" style={{ marginLeft: pw(flowRemark.x), width: pw(flowRemark.width),
             minHeight: pw(flowRemark.height), paddingBottom: pw(2.5), boxSizing: 'border-box', breakAfter: 'avoid' }}>
             <StandardField el={flowRemark} data={data} pxPerMm={MM_PX * scale} />

@@ -141,7 +141,7 @@ export function mkElement(field: PrintFieldDef, xMm: number, yMm: number, isLabe
     fontWeight:   field.type === 'title' ? 'bold' : 'normal',
     textAlign:    'left',
     border:       field.type === 'table',
-    tableColumns: field.type === 'table' ? ['name', 'qty', 'price', 'amount'] : undefined,
+    tableColumns: field.type === 'table' ? field.defaultColumns?.slice() ?? ['name', 'qty', 'price', 'amount'] : undefined,
   }
   if (isLabel) {
     return { ...base, fontWeight: 'normal', showLabel: false, fontHeightMm: field.type === 'title' ? 5 : 3.5 }

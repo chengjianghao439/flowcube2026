@@ -158,6 +158,21 @@ test('发货清单正确展示总箱数、第一批/第二批/第三批逐箱明
   try {
     const dialog = screen.getByRole('dialog', { name: '发货清单预览：SL20261204001' })
     expect(dialog.textContent).toContain('共 3 箱')
+    const paper = dialog.querySelector('article')!
+    const heading = paper.querySelector('[data-print-letterhead]')!
+    expect(heading.textContent).toContain(MULTI_BATCH_DATA.sender.companyName)
+    expect(heading.textContent).toContain(MULTI_BATCH_DATA.sender.address)
+    expect(heading.textContent).toContain(MULTI_BATCH_DATA.sender.phone)
+    expect(heading.textContent).toContain(MULTI_BATCH_DATA.order.orderNo)
+    expect(paper.textContent).not.toMatch(/深圳主仓|发出仓|单价|金额|复核/)
+    const receiver = paper.querySelector('[aria-label="订单与收货信息"]')!
+    for (const key of ['客户名称', '收货人', '联系电话', '收货地址', '物流信息', '备注']) expect(receiver.textContent).toContain(key)
+    expect(receiver.textContent).toContain(MULTI_BATCH_DATA.order.remark)
+    expect(receiver.querySelector('[class*="bg-"]')).toBeNull()
+    for (const key of ['收货人签字', '签收日期', '异常说明']) {
+      expect(paper.querySelector('footer')?.textContent).toContain(key)
+      expect(paper.textContent?.split(key)).toHaveLength(2)
+    }
     expect(dialog.textContent).toContain('第一批发货')
     expect(dialog.textContent).toContain('第二批发货')
     expect(dialog.textContent).toContain('第三批发货')

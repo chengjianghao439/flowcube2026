@@ -227,20 +227,24 @@ test('多批次部分发货按第一批/第二批/第三批分节、合并同箱
   assert.match(joined, /未发货明细/)
   assert.match(joined, /门底密封条/)
   assert.match(joined, /收货人签字/)
+  assert.match(joined, /签收日期/)
+  assert.doesNotMatch(joined, /深圳主仓|发出仓|发货仓库|单价|金额/)
 })
 
 test('打印发货清单保留标识与单号，长品名在箱内、汇总和未发货明细都留足高度', () => {
   const { createCanvas } = require('../backend/node_modules/@napi-rs/canvas')
   const product = { productName: '加厚隐藏式全拉出阻尼滑轨'.repeat(8), articleNumber: 'REF-45', spec: 'A-45', unit: '副', qty: 1 }
   const list = {
-    order: { orderNo: 'SO-X001', remark: '测试订单备注' },
+    order: { orderNo: 'SO-X001', remark: '测试订单备注', warehouseName: '客户不可见仓' },
     sender: { companyName: '示例发货方', contact: '客服部', phone: '0000', address: '示例地址' },
-    packages: [{ items: [product], barcode: 'BOX000001' }],
+    packages: [{ items: [product], barcode: 'BOX000001', warehouseName: '本箱所在仓' }],
     skuSummary: [{ ...product, totalQty: 1, boxes: [{ boxNo: 1, qty: 1 }] }],
     unshippedItems: [{ ...product, orderedQty: 4, shippedQty: 1, unshippedQty: 3 }],
   }
   const sheet = buildPackingListWorkbook(list, createCanvas(180, 60)).worksheets[0]
   assert.equal(sheet.getImages().length, 1)
+  assert.equal(sheet.getCell('A1').value, '发货清单')
+  assert.equal(sheet.getCell('F2').value, '示例发货方')
   assert.equal(sheet.pageSetup.paperSize, 9)
   assert.equal(sheet.pageSetup.fitToWidth, 1)
   const end = Number(sheet.pageSetup.printTitlesRow.split(':')[1])
@@ -273,7 +277,8 @@ test('打印发货清单保留标识与单号，长品名在箱内、汇总和�
     assert.ok(texts.some(row => row.includes(text)), text)
   }
   assert.equal(heights.length, 3)
-  assert.deepEqual(sections, [[1, '☐ 实收：'], [1, '第1箱(1)'], [3, '订购 4 / 已发 1']])
+  assert.doesNotMatch(texts.join(' '), /客户不可见仓|本箱所在仓|发出仓|发货仓库/)
+  assert.deepEqual(sections, [[1, '☐ 实收：'], [1, '第1箱(1)'], [3, '未发货\n订购 4 / 已发 1']])
   assert.equal(texts.filter(text => text.includes('商品名称')).length, 1)
   assert.ok(heights.every(h => h > 120))
   const simple = buildPackingListWorkbook({ ...list, sender: {}, order: {} }).worksheets[0]

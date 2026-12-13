@@ -9,10 +9,10 @@ import userEvent from '@testing-library/user-event'
 import { getByRole } from '@testing-library/dom'
 import { SectionVisibilityContext } from '@/components/layout/SectionVisibilityContext'
 import { TabPathContext } from '@/components/layout/TabPathContext'
-import { DEFAULT_LABEL_ELEMENTS, DOC_PREVIEW_PARTIES } from '@/constants/printFieldDefs'
+import { DEFAULT_LABEL_ELEMENTS, DOC_PREVIEW_PARTIES, documentFieldDefs } from '@/constants/printFieldDefs'
 import { defaultPreviewElements } from '@/lib/printTemplatePreview'
 import { useDirtyGuardStore } from '@/store/dirtyGuardStore'
-import { canvasHitAreas } from './components/editorUtils'
+import { canvasHitAreas, mkElement } from './components/editorUtils'
 import PrintTemplateEditor from './editor'
 
 const mocks = vi.hoisted(() => ({ detail: vi.fn(), sample: vi.fn(), save: vi.fn(), logo: vi.fn(), company: vi.fn(), generation: 1, permissions: ['print.template.manage'] }))
@@ -89,6 +89,31 @@ test('已有 A4 模板加载后按实际画布列宽缩放，手动重置不随�
   expect(mocks.save.mock.calls[0][0]).toMatchObject({ id: 10, type: 1, paperSize: 'A4', layout: { elements: [field] } })
 })
 
+test.each([2, 3, 4] as const)('单据 %i 只提供业务中有来源的字段', async type => {
+  mocks.detail.mockResolvedValue({ ...tpl, type, paperSize: 'A4', layout: { elements: defaultPreviewElements(type) } })
+  mocks.sample.mockResolvedValue(type === 4 ? { type, kind: 'warehouse-task', sourceLabel: 'WT-1',
+    record: { taskNo: 'WT-1', taskType: 'purchase_return', supplierName: '私有供应商', assignedName: null, items: [] } } : null)
+  await render()
+  if (host.querySelector('[aria-label="字段列表"]')?.getAttribute('aria-expanded') === 'false') await click('字段列表')
+  const palette = Array.from(host.querySelectorAll('button[draggable="true"]'), el => el.textContent)
+  expect(palette).toContain(type === 4 ? '作业人' : '经办人')
+  expect(palette.join(' ')).not.toMatch(/收货人|联系电话|收货地址|折扣金额|业务员|制单人/)
+  if (type === 2) expect(palette).toEqual(expect.arrayContaining(['供应商', '入库仓库', '预计到货']))
+  if (type === 3) expect(palette).toContain('往来单位')
+  if (type === 4) {
+    expect(palette.join(' ')).not.toMatch(/金额/)
+    const table = documentFieldDefs(type).find(field => field.type === 'table')!
+    expect(mkElement(table, 10, 10).tableColumns).toEqual(['code', 'name', 'unit', 'qty'])
+    await act(async () => { await userEvent.setup().click(getByRole(host, 'button', { name: /^元素：商品明细（/ })) })
+    expect(host.textContent).not.toMatch(/\+ (?:单价|金额|备注)/)
+    expect(host.querySelector('input[placeholder="如 location_code"]')).toBeNull()
+    await click('预览')
+    const doc = host.querySelector('[data-print-sheet]')!
+    expect(doc.textContent).toContain(`供应商${DOC_PREVIEW_PARTIES.supplierName}`)
+    expect(doc.textContent).not.toMatch(/私有|作业人|客户名称/)
+  }
+})
+
 test('自定义单据可恢复出厂布局和撤销，预览展示全部明细，没有保存就不改旧模板', async () => {
   const field = { ...defaultPreviewElements(1)[0], label: '自定义抬头', x: 15 }
   const saved = { ...tpl, type: 1, name: '自定义销售单', paperSize: 'A4', layout: { elements: [field] } }
@@ -105,6 +130,8 @@ test('自定义单据可恢复出厂布局和撤销，预览展示全部明细�
   const palette = Array.from(host.querySelectorAll('button[draggable="true"]'), el => el.textContent)
   expect(palette).toContain('制单人')
   expect(palette).not.toContain('经办人')
+  expect(palette).not.toContain('业务员')
+  expect(palette).not.toContain('供应商')
   await click('恢复默认布局')
   expect(count()).toBe(defaultPreviewElements(1).length)
   await click('预览')
@@ -113,6 +140,7 @@ test('自定义单据可恢复出厂布局和撤销，预览展示全部明细�
   const last = preview.querySelector('[data-print-last-group]')!
   expect(last.querySelector('[data-print-item]')?.textContent).toContain('SKU-12')
   expect(preview.querySelector('[data-print-letterhead]')?.textContent).toContain(`制单人${DOC_PREVIEW_PARTIES.operator}`)
+  expect(preview.querySelector('[data-party-print-field="warehouseName"]')).toBeNull()
   expect(preview.querySelector('[data-party-print-field="remark"]')?.textContent).toContain(DOC_PREVIEW_PARTIES.remark)
   expect(preview.textContent).not.toMatch(/林先生|合并发运/)
   expect(preview.textContent).toContain('SKU-12')

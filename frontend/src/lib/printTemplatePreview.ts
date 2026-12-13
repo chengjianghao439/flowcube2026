@@ -29,8 +29,15 @@ export function adaptTemplatePreview(source: PrintTemplatePreview): { data: Reco
   if (source.kind === 'label') return { data: Object.fromEntries(Object.entries(source.data).map(([key, value]) => [key, String(value ?? '')])), items: [] }
   if (source.kind === 'warehouse-task') {
     const task = source.record
+    const supplier = task.taskType === 'purchase_return'
     return {
-      data: { title: '仓库任务单', orderNo: task.taskNo, customerName: task.customerName ?? '', warehouseName: task.warehouseName ?? '', orderDate: formatDisplayDate(task.createdAt, ''), operator: task.assignedName ?? '', remark: task.remark ?? '', printDate: formatDisplayDateTime(new Date()) },
+      data: {
+        title: '仓库任务单', orderNo: task.taskNo, warehouseName: task.warehouseName ?? '',
+        taskPartyLabel: supplier ? '供应商' : '客户名称',
+        customerName: (supplier && task.supplierName) || task.customerName || '',
+        orderDate: formatDisplayDate(task.createdAt, ''), operator: task.assignedName ?? '',
+        remark: task.remark ?? '', printDate: formatDisplayDateTime(new Date()),
+      },
       items: (task.items ?? []).map(it => ({ articleNo: it.articleNumber ?? '', code: it.productCode, name: it.productName, spec: it.spec ?? '', color: it.color ?? '', unit: it.unit, qty: String(it.requiredQty), price: '', amount: '', remark: '' })),
     }
   }

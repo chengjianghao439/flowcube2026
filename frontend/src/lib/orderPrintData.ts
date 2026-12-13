@@ -60,7 +60,8 @@ export function mapPurchaseOrderToPrint(order: PurchaseOrder): { data: Record<st
       orderNo:         order.orderNo ?? '',
       customerName:    '',
       supplierName:    order.supplierName ?? '',
-      orderDate:       formatDisplayDate(order.expectedDate || order.createdAt, ''),
+      orderDate:       formatDisplayDate(order.createdAt, ''),
+      expectedDate:    formatDisplayDate(order.expectedDate, ''),
       warehouseName:   order.warehouseName ?? '',
       salesperson:     order.operatorName ?? '',
       receiverName:    '',
@@ -90,6 +91,7 @@ export function mapPurchaseOrderToPrint(order: PurchaseOrder): { data: Record<st
 // ─── 收货订单 ───────────────────────────────────────────────────────────────
 
 export function mapInboundTaskToPrint(task: InboundTask): { data: Record<string, string>; items: PrintItem[] } {
+  const sources = new Set((task.items ?? []).map(item => item.purchaseOrderNo).filter(Boolean))
   return {
     data: {
       title:           '收货订单',
@@ -104,7 +106,9 @@ export function mapInboundTaskToPrint(task: InboundTask): { data: Record<string,
       receiverPhone:   '',
       receiverAddress: '',
       totalAmount:     '',
-      remark:          task.purchaseOrderNo ? `采购单：${task.purchaseOrderNo}` : '混合采购',
+      purchaseOrderNo: task.purchaseOrderNo || (sources.size === 1 ? [...sources][0] : '') || '',
+      purchaseSource:  sources.size > 1 ? '混合采购' : '',
+      remark:          task.remark ?? '',
       operator:        task.operatorName ?? '',
       printDate:       formatDisplayDateTime(new Date()),
     },

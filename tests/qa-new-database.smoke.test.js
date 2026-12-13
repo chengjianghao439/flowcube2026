@@ -178,7 +178,7 @@ test('从342升级时仅撤销未封和作废箱的旧标签，保留已领取�
   assert.deepEqual(await read(), after)
 }))
 
-test('350 至 353 逐项核对旧出厂模板，保留自定义布局、非默认选择和原始 ZPL，重放不改动', async () => schema(async ({ conn }) => {
+test('350 至 354 逐项核对旧出厂模板，保留自定义布局、非默认选择和原始 ZPL，重放不改动', async () => schema(async ({ conn }) => {
   async function run(file) {
     await executeMigrationStatements(conn, fs.readFileSync(path.join(root, 'backend/src/database', file), 'utf8'), file)
   }
@@ -205,6 +205,7 @@ test('350 至 353 逐项核对旧出厂模板，保留自定义布局、非默�
     await run('351_print_letterheads_and_product_names.sql')
     await run('352_print_company_document_header.sql')
     await run('353_print_sale_order_header.sql')
+    await run('354_print_unified_a4_documents.sql')
   }
   await upgrade()
   const after = await read()
@@ -264,9 +265,11 @@ test('352 仅把原样的公司标识单据更新为可维护的公司抬头，�
   assert.deepEqual(after.filter(r => r.type !== 4), before.filter(r => r.type !== 4))
   const task = after.find(r => r.type === 4)
   assert.notDeepEqual(json(task.layout_json), json(before.find(r => r.type === 4).layout_json))
-  assert.deepEqual(json(task.layout_json), builtinLayout(4))
+  assert.ok(json(task.layout_json).elements.some(el => el.fieldKey === 'companyAddress'))
   await run(migration)
   assert.deepEqual(await read(), after)
+  await run('354_print_unified_a4_documents.sql')
+  assert.deepEqual(json((await read()).find(row => row.id === task.id).layout_json), builtinLayout(4))
 }))
 
 test('353 只调整未编辑的默认 A4 销售单，保留其它单据、修改时间和用户版式，重放无变化', async () => schema(async ({ conn }) => {
@@ -292,8 +295,39 @@ test('353 只调整未编辑的默认 A4 销售单，保留其它单据、修改
   const after = await read()
   const current = after.find(row => row.id === sale.id)
   assert.notDeepEqual(json(current.layout_json), old)
-  assert.deepEqual(json(current.layout_json), builtinLayout(1))
+  assert.ok(json(current.layout_json).elements.some(el => el.fieldKey === 'warehouseName' && el.labelStyle === 'inline'))
   assert.deepEqual(after.map(row => row.id === sale.id ? { ...row, layout_json: sale.layout_json } : row), before)
+  await run(migration)
+  assert.deepEqual(await read(), after)
+  await run('354_print_unified_a4_documents.sql')
+  assert.deepEqual(json((await read()).find(row => row.id === sale.id).layout_json), builtinLayout(1))
+}))
+
+test('354 只更新完整匹配的四种默认 A4 模板，不影响标签或手改模板，重复执行无变化', async () => schema(async ({ conn }) => {
+  const run = file => executeMigrationStatements(conn, fs.readFileSync(path.join(root, 'backend/src/database', file), 'utf8'), file)
+  for (const file of ['020_print_templates.sql', '079_seed_default_print_templates.sql', '214_seed_location_label_template.sql',
+    '219_print_spec_label_rename.sql', '297_fix_builtin_product_label_layout.sql', '350_refresh_builtin_print_templates.sql',
+    '351_print_letterheads_and_product_names.sql', '352_print_company_document_header.sql', '353_print_sale_order_header.sql']) await run(file)
+  const read = async () => (await conn.query('SELECT * FROM print_templates ORDER BY id'))[0]
+  const defaults = (await read()).filter(row => row.type <= 4)
+  assert.deepEqual(defaults.map(row => row.type).sort(), [1, 2, 3, 4])
+  const copies = defaults.flatMap(row => {
+    const old = json(row.layout_json)
+    const changed = structuredClone(old)
+    changed.elements.find(el => el.fieldKey === 'remark').x += 0.25
+    return [{ layout: changed }, { name: row.name + ' ' }, { paper_size: 'A5' }, { created_by: 'qa' }, { is_default: 0 }]
+      .map(change => [change.name ?? row.name, row.type, change.paper_size ?? row.paper_size,
+        JSON.stringify(change.layout ?? old), change.is_default ?? row.is_default, change.created_by ?? null])
+  })
+  await conn.query('INSERT INTO print_templates (name,type,paper_size,layout_json,is_default,created_by) VALUES ?', [copies])
+  await conn.query("UPDATE print_templates SET updated_at='2025-06-01 08:00:00' WHERE type BETWEEN 1 AND 4")
+  const before = await read()
+  const migration = '354_print_unified_a4_documents.sql'
+  await run(migration)
+  const after = await read()
+  const originalIds = new Set(defaults.map(row => row.id))
+  assert.deepEqual(after.map(row => ({ ...row, layout_json: json(row.layout_json) })),
+    before.map(row => ({ ...row, layout_json: originalIds.has(row.id) ? builtinLayout(row.type) : json(row.layout_json) })))
   await run(migration)
   assert.deepEqual(await read(), after)
 }))

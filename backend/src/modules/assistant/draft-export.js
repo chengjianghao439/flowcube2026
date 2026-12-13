@@ -7,9 +7,11 @@
  */
 
 const path = require('node:path')
+const { isDeepStrictEqual } = require('node:util')
 const ExcelJS = require('exceljs')
-const { builtinLayout } = require('../print-templates/builtin-layouts')
+const { builtinLayout, builtinDraftLayout } = require('../print-templates/builtin-layouts')
 const { readPrintLogo, workbookLogo, placeWorkbookLogo } = require('../../utils/printLogo')
+const { writeDocumentHeader } = require('../../utils/excelExport')
 const { createCanvas, GlobalFonts } = require('@napi-rs/canvas')
 
 const FONT_FAMILY = 'Flowcube Draft CJK'
@@ -84,6 +86,18 @@ function resolveTemplate(model, template) {
   return fallbackTemplateFor(model.orderType)
 }
 
+// 仅收起原装单据中草稿没有的字段。手工改过布局、名称或纸张的模板继续按其设置导出。
+function resolveDraftTemplate(model, template) {
+  const tpl = resolveTemplate(model, template)
+  const original = fallbackTemplateFor(model.orderType)
+  if (tpl.createdBy != null || tpl.type !== original.type || tpl.name !== original.name ||
+      tpl.paperSize !== original.paperSize || !isDeepStrictEqual(tpl.layout, original.layout)) return tpl
+  const layout = builtinDraftLayout(tpl.type)
+  const reference = layout.elements.find(el => el.fieldKey === 'orderNo')
+  if (!model.orderNo) Object.assign(reference, { fieldKey: 'draftRevision', label: '草稿版本' })
+  return { ...tpl, layout, draftReference: reference.fieldKey }
+}
+
 function formatBeijingDateTime(iso) {
   if (!iso) return ''
   const d = new Date(iso)
@@ -126,7 +140,7 @@ function sanitizeSheetName(name, index) {
 function buildTemplateFieldData(model, section, template, company) {
   const isPurchase = model.orderType === 'purchase'
   const totalText = formatMoneyFromCents(section.totalCents, template.layout.elements.some(el => el.printStyle === 'document'))
-  const builtDateTime = formatBeijingDateTime(model.builtAt || new Date().toISOString())
+  const builtDateTime = formatBeijingDateTime(model.builtAt)
   const builtDate = builtDateTime.slice(0, 10)
   const isSaved = model.state === 'succeeded' || model.state === 'DONE'
   const draftStateNote = isSaved
@@ -136,8 +150,9 @@ function buildTemplateFieldData(model, section, template, company) {
   const baseTitle = titleEl?.label || (isPurchase ? '采购订单' : '销售订单')
 
   return {
-    title: isSaved ? baseTitle : `${baseTitle}（草稿）`,
-    orderNo: model.orderNo || `草稿-v${model.revision || 1}`,
+    title: isSaved && !template.draftReference ? baseTitle : `${baseTitle}（草稿）`,
+    orderNo: model.orderNo || '',
+    draftRevision: model.revision ? `第 ${model.revision} 版` : '',
     companyName: company?.companyName || '',
     companyContactLine: company?.companyContactLine || '',
     companyAddress: company?.companyAddress || '',
@@ -153,6 +168,7 @@ function buildTemplateFieldData(model, section, template, company) {
     totalAmount: totalText,
     discountAmount: '¥0.00',
     netAmount: totalText,
+    draftStatus: isSaved ? '已保存' : '待确认保存',
     remark: draftStateNote,
     printDate: formatBeijingDateTime(new Date().toISOString()),
   }
@@ -214,7 +230,7 @@ const isCompanyText = el => el.type === 'text' && companyKeys.includes(el.fieldK
 function letterheadHeight(tpl, table) {
   if (tpl.paperSize !== 'A4' || table?.printStyle !== 'document') return 0
   const { elements } = tpl.layout
-  const fields = { companyLogo: 'image', title: 'title', orderNo: 'text', divider: 'divider' }
+  const fields = { companyLogo: 'image', title: 'title', [tpl.draftReference || 'orderNo']: 'text', divider: 'divider' }
   const head = elements.filter(el => el.printStyle === 'document' && fields[el.fieldKey] === el.type)
   if (head.length !== 4 || new Set(head.map(el => el.fieldKey)).size !== 4) return 0
   const rule = head.find(el => el.type === 'divider')
@@ -251,7 +267,7 @@ function draftRowHeight(columns, record) {
  * 严格按打印模板的字段、列配置（tableColumns / showIndex / nameAttrs）生成 .xlsx Buffer。
  */
 async function buildDraftXlsxBuffer(model, template, loadLogo, loadCompany) {
-  const tpl = resolveTemplate(model, template)
+  const tpl = resolveDraftTemplate(model, template)
   const elements = tpl.layout.elements
   const tableEl = elements.find(e => e.type === 'table') || {
     type: 'table',
@@ -262,11 +278,12 @@ async function buildDraftXlsxBuffer(model, template, loadLogo, loadCompany) {
   const titleEl = elements.find(e => e.type === 'title')
   const standard = tableEl.printStyle === 'document'
   const textEls = sortVisualOrder(elements.filter(e => e.type === 'text'))
-  const orderField = textEls.find(e => e.fieldKey === 'orderNo' && e.printStyle === 'document' && e.y < tableEl.y)
+  const orderField = textEls.find(e => e.fieldKey === (tpl.draftReference || 'orderNo') && e.printStyle === 'document' && e.y < tableEl.y)
   const company = elements.some(isCompanyText) ? await loadCompany?.() : null
   const identity = textEls.filter(e => e.y < tableEl.y && isCompanyText(e))
   const date = identity.length ? textEls.find(e => e.fieldKey === 'orderDate' && e.y < tableEl.y) : undefined
-  const headerTexts = textEls.filter(e => e.y < tableEl.y && e !== orderField && e !== date && !isCompanyText(e))
+  const operator = tpl.draftReference && textEls.find(e => e.fieldKey === 'operator')
+  const headerTexts = textEls.filter(e => e.y < tableEl.y && e !== orderField && e !== date && e !== operator && !isCompanyText(e))
   const footerTexts = textEls.filter(e => e.y >= tableEl.y && e.printStyle !== 'signature')
   const signatures = textEls.filter(e => e.y >= tableEl.y && e.printStyle === 'signature')
 
@@ -308,47 +325,59 @@ async function buildDraftXlsxBuffer(model, template, loadLogo, loadCompany) {
 
     // 1. 模板大标题
     let rowCursor = 1
-    const textEnd = logo ? totalColCount - 2 : totalColCount
-    const titleEnd = orderField ? Math.ceil(textEnd / 2) : textEnd
-    ws.mergeCells(rowCursor, 1, rowCursor, titleEnd)
-    const titleCell = ws.getCell(rowCursor, 1)
-    titleCell.value = titleEl ? (data[titleEl.fieldKey] || titleEl.label) : data.title
-    titleCell.font = { size: standard ? 18 : 14, bold: true, color: { argb: 'FF161616' } }
-    titleCell.alignment = { horizontal: titleEl?.textAlign || 'center', vertical: 'middle', shrinkToFit: true }
-    if (orderField) {
-      ws.mergeCells(rowCursor, titleEnd + 1, rowCursor, textEnd)
-      const number = ws.getCell(rowCursor, titleEnd + 1)
-      number.value = `${orderField.label}  ${data.orderNo}`
-      number.font = { size: 11, bold: true, color: { argb: 'FF111111' } }
-      number.alignment = { horizontal: orderField.textAlign, vertical: 'middle', shrinkToFit: true }
-    }
-    ws.getRow(rowCursor).height = logo ? 60 : standard ? 38 : 28
-    if (logo) placeWorkbookLogo(ws, logo, totalColCount)
-    if (standard) {
-      for (let i = 1; i <= totalColCount; i++) {
-        ws.getCell(rowCursor, i).border = { bottom: { style: 'medium', color: { argb: 'FF232323' } } }
+    if (tpl.draftReference) {
+      const fieldText = el => el && data[el.fieldKey] ? `${el.label}：${data[el.fieldKey]}` : ''
+      rowCursor = writeDocumentHeader(ws, {
+        title: data.title, logo, split: 3,
+        rows: [
+          [fieldText(orderField), data.companyName],
+          [fieldText(date), data.companyContactLine],
+          [fieldText(operator), data.companyAddress],
+        ],
+      })
+    } else {
+      const textEnd = logo ? totalColCount - 2 : totalColCount
+      const titleEnd = orderField ? Math.ceil(textEnd / 2) : textEnd
+      ws.mergeCells(rowCursor, 1, rowCursor, titleEnd)
+      const titleCell = ws.getCell(rowCursor, 1)
+      titleCell.value = titleEl ? (data[titleEl.fieldKey] || titleEl.label) : data.title
+      titleCell.font = { size: standard ? 18 : 14, bold: true, color: { argb: 'FF161616' } }
+      titleCell.alignment = { horizontal: titleEl?.textAlign || 'center', vertical: 'middle', shrinkToFit: true }
+      if (orderField) {
+        ws.mergeCells(rowCursor, titleEnd + 1, rowCursor, textEnd)
+        const number = ws.getCell(rowCursor, titleEnd + 1)
+        number.value = `${orderField.label}  ${data.orderNo}`
+        number.font = { size: 11, bold: true, color: { argb: 'FF111111' } }
+        number.alignment = { horizontal: orderField.textAlign, vertical: 'middle', shrinkToFit: true }
       }
-    }
-    rowCursor++
-
-    // 右栏只列实际配置的本公司资料。与左栏的客户 / 供应商、收货地址分开。
-    if (identity.length) {
-      const lines = identity.map(e => data[e.fieldKey]).filter(Boolean)
-      if (date || lines.length) {
-        const mid = date ? Math.floor(totalColCount / 2) : 0
-        if (date) {
-          ws.mergeCells(rowCursor, 1, rowCursor, mid)
-          const cell = ws.getCell(rowCursor, 1)
-          cell.value = `${date.label}：${data.orderDate}`
-          cell.alignment = { vertical: 'middle', shrinkToFit: true }
+      ws.getRow(rowCursor).height = logo ? 60 : standard ? 38 : 28
+      if (logo) placeWorkbookLogo(ws, logo, totalColCount)
+      if (standard) {
+        for (let i = 1; i <= totalColCount; i++) {
+          ws.getCell(rowCursor, i).border = { bottom: { style: 'medium', color: { argb: 'FF232323' } } }
         }
-        ws.mergeCells(rowCursor, mid + 1, rowCursor, totalColCount)
-        const sender = ws.getCell(rowCursor, mid + 1)
-        sender.value = lines.join('\n')
-        sender.font = { size: 10 }
-        sender.alignment = { horizontal: 'right', vertical: 'middle', wrapText: true }
-        const width = excelColumns.slice(mid).reduce((sum, c) => sum + c.width, 0)
-        ws.getRow(rowCursor++).height = draftRowHeight([{ key: 'identity', width }], { identity: sender.value })
+      }
+      rowCursor++
+
+      // 右栏只列实际配置的本公司资料。与左栏的客户 / 供应商、收货地址分开。
+      if (identity.length) {
+        const lines = identity.map(e => data[e.fieldKey]).filter(Boolean)
+        if (date || lines.length) {
+          const mid = date ? Math.floor(totalColCount / 2) : 0
+          if (date) {
+            ws.mergeCells(rowCursor, 1, rowCursor, mid)
+            const cell = ws.getCell(rowCursor, 1)
+            cell.value = `${date.label}：${data.orderDate}`
+            cell.alignment = { vertical: 'middle', shrinkToFit: true }
+          }
+          ws.mergeCells(rowCursor, mid + 1, rowCursor, totalColCount)
+          const sender = ws.getCell(rowCursor, mid + 1)
+          sender.value = lines.join('\n')
+          sender.font = { size: 10 }
+          sender.alignment = { horizontal: 'right', vertical: 'middle', wrapText: true }
+          const width = excelColumns.slice(mid).reduce((sum, c) => sum + c.width, 0)
+          ws.getRow(rowCursor++).height = draftRowHeight([{ key: 'identity', width }], { identity: sender.value })
+        }
       }
     }
     // 2. 白底信息区只合并画布同一行的字段，制单人、地址与备注各占一行。旧模板仍依次两两配对。
@@ -428,7 +457,7 @@ async function buildDraftXlsxBuffer(model, template, loadLogo, loadCompany) {
       const cell = row.getCell(1)
       cell.value = `${footerEl.label}：${data[footerEl.fieldKey] ?? ''}`
       cell.font = { bold: footerEl.fontWeight === 'bold', size: highlight ? 14 : footerEl.fontSize >= 11 ? 11 : 10, color: { argb: 'FF161616' } }
-      if (highlight) cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF2F2F2' } }
+      if (highlight && !tpl.draftReference) cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF2F2F2' } }
       cell.alignment = { horizontal: footerEl.textAlign || 'left', vertical: 'middle', shrinkToFit: true }
       if (footerEl.border) {
         cell.border = {
@@ -637,7 +666,7 @@ function packJpegPagesToPdf(pages) {
  */
 async function buildDraftPdfBuffer(model, template, loadLogo, loadCompany) {
   ensureCjkFont()
-  const tpl = resolveTemplate(model, template)
+  const tpl = resolveDraftTemplate(model, template)
   const paper = PAPER_MM[tpl.paperSize] || PAPER_MM.A4
   const paperWmm = Number(tpl.layout.canvasWidthMm) || paper.w
   const paperHmm = Number(tpl.layout.canvasHeightMm) || paper.h
@@ -717,7 +746,7 @@ async function buildDraftPdfBuffer(model, template, loadLogo, loadCompany) {
         const right = el.textAlign === 'right'
         const amount = ['totalAmount', 'netAmount', 'discountAmount'].includes(el.fieldKey)
         const note = el.fieldKey === 'remark'
-        const headline = el.fieldKey === 'orderNo'
+        const headline = el.fieldKey === (tpl.draftReference || 'orderNo')
         const highlight = amount && el.fontWeight === 'bold'
         const inline = el.labelStyle === 'inline'
         const band = !inline && ['customerName', 'supplierName', 'returnParty', 'warehouseName'].includes(el.fieldKey)
@@ -817,7 +846,8 @@ async function buildDraftPdfBuffer(model, template, loadLogo, loadCompany) {
 
       for (const el of chunk.isFirst ? aboveTableEls : continuation) drawElement(ctx, el, data)
       if (standard && marginBottomPx >= 8 * MM_PX) {
-        const prefix = aboveTableEls.some(e => e.fieldKey === 'orderNo') ? `${data.orderNo}   ·   ` : ''
+        const key = tpl.draftReference || 'orderNo'
+        const prefix = data[key] && aboveTableEls.some(e => e.fieldKey === key) ? `${data[key]}   ·   ` : ''
         drawTextInBox(ctx, `${prefix}第 ${pageIndex + 1} 页 / 共 ${pageChunks.length} 页`, tableX, H - marginBottomPx, tableW, marginBottomPx, {
           fontSizePx: Math.round(8.5 * PT_PX), align: 'right', color: '#505050',
         })

@@ -12,7 +12,7 @@
  */
 
 import { PRINT_DEFAULTS } from '@/generated/printDefaults'
-import type { TemplateElement } from '@/types/print-template'
+import type { TemplateElement, TemplateType } from '@/types/print-template'
 
 /** 可拖拽字段定义：编辑器字段面板 + 拖入画布时的默认尺寸（图标由编辑器按 type 映射） */
 export interface PrintFieldDef {
@@ -21,10 +21,11 @@ export interface PrintFieldDef {
   type: 'text' | 'table' | 'divider' | 'title' | 'barcode' | 'image'
   defaultW?: number // mm
   defaultH?: number // mm
+  defaultColumns?: string[]
 }
 
 /** 单据类字段（type 1–4）——标题 / 分隔线 / 文本字段 / 明细表格 */
-export const DOC_FIELD_DEFS: PrintFieldDef[] = [
+const DOC_FIELD_DEFS: PrintFieldDef[] = [
   // 标题 / 分隔
   { key: 'title', label: '大标题', type: 'title', defaultW: 160, defaultH: 10 },
   { key: 'divider', label: '分隔线', type: 'divider', defaultW: 160, defaultH: 4 },
@@ -37,13 +38,16 @@ export const DOC_FIELD_DEFS: PrintFieldDef[] = [
   { key: 'orderNo', label: '单据编号', type: 'text', defaultW: 80, defaultH: 7 },
   { key: 'customerName', label: '客户名称', type: 'text', defaultW: 80, defaultH: 7 },
   { key: 'supplierName', label: '供应商', type: 'text', defaultW: 80, defaultH: 7 },
+  { key: 'returnParty', label: '往来单位', type: 'text', defaultW: 90, defaultH: 8 },
   { key: 'orderDate', label: '单据日期', type: 'text', defaultW: 60, defaultH: 7 },
+  { key: 'expectedDate', label: '预计到货', type: 'text', defaultW: 70, defaultH: 7 },
   { key: 'warehouseName', label: '仓库', type: 'text', defaultW: 60, defaultH: 7 },
-  { key: 'salesperson', label: '业务员', type: 'text', defaultW: 50, defaultH: 7 },
   { key: 'receiverName', label: '收货人', type: 'text', defaultW: 60, defaultH: 7 },
   { key: 'receiverPhone', label: '联系电话', type: 'text', defaultW: 70, defaultH: 7 },
   { key: 'receiverAddress', label: '收货地址', type: 'text', defaultW: 130, defaultH: 7 },
   { key: 'totalAmount', label: '金额合计', type: 'text', defaultW: 70, defaultH: 7 },
+  { key: 'discountAmount', label: '折扣金额', type: 'text', defaultW: 83, defaultH: 8 },
+  { key: 'netAmount', label: '订单金额', type: 'text', defaultW: 83, defaultH: 8 },
   { key: 'remark', label: '备注', type: 'text', defaultW: 130, defaultH: 12 },
   { key: 'operator', label: '经办人', type: 'text', defaultW: 50, defaultH: 7 },
   { key: 'printDate', label: '打印日期', type: 'text', defaultW: 60, defaultH: 7 },
@@ -51,11 +55,16 @@ export const DOC_FIELD_DEFS: PrintFieldDef[] = [
   { key: 'itemsTable', label: '商品明细', type: 'table', defaultW: 170, defaultH: 50 },
 ]
 
-/** Only sales have order-level discounts; other document palettes retain their fields. */
-export const SALE_TOTAL_FIELD_DEFS: PrintFieldDef[] = [
-  { key: 'discountAmount', label: '折扣金额', type: 'text', defaultW: 83, defaultH: 8 },
-  { key: 'netAmount', label: '订单金额', type: 'text', defaultW: 83, defaultH: 8 },
-]
+/** 字段跟随业务单据。仓库、打印时间仍可手动放到内部自定义模板。 */
+export function documentFieldDefs(type: TemplateType): PrintFieldDef[] {
+  const fields = new Map(PRINT_DEFAULTS[type].map(el => [el.fieldKey, el]))
+  return DOC_FIELD_DEFS.filter(field => fields.has(field.key) || field.key === 'printDate' || field.key === 'warehouseName')
+    .map(field => {
+      const el = fields.get(field.key)
+      if (el?.type === 'table') return { ...field, defaultColumns: el.tableColumns }
+      return el && field.type === 'text' ? { ...field, label: el.label } : field
+    })
+}
 
 /** 各标签类型可拖拽字段（type 5–11），与后端 enqueue*LabelJob 提供变量一致 */
 export const LABEL_FIELD_DEFS_BY_TYPE: Record<number, PrintFieldDef[]> = {

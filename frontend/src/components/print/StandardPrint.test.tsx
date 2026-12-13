@@ -5,7 +5,8 @@ import { expect, test, vi } from 'vitest'
 import { mapReturnOrderToPrint, mapInboundTaskToPrint, mapPurchaseOrderToPrint } from '@/lib/orderPrintData'
 import { resolveLayout } from '@/lib/labelGeometry'
 import type { PurchaseOrder } from '@/types/purchase'
-import { defaultPreviewElements } from '@/lib/printTemplatePreview'
+import { adaptTemplatePreview, defaultPreviewElements } from '@/lib/printTemplatePreview'
+import type { WarehouseTask } from '@/api/warehouse-tasks'
 import type { InboundTask } from '@/types/inbound-tasks'
 import { PRINT_DEFAULTS } from '@/generated/printDefaults'
 import type { TemplateElement } from '@/types/print-template'
@@ -88,20 +89,76 @@ test('销售单只有一处金额汇总，保留折扣和折后金额，明细�
   expect(p.querySelector('[data-print-signature]')).toBeNull()
 })
 
-test('销售单把制单人放入抬头，客户与仓库不用灰底，备注只出现在明细前', () => {
+test('销售单把制单人放入抬头，白底客户信息不显示仓库，备注只出现在明细前', () => {
   const p = page(1, { title: '销售订单', operator: '样张员', customerName: '甲方', warehouseName: '主仓', remark: '分箱装运' })
   const field = (key: string) => p.querySelector<HTMLElement>(`[data-party-print-field="${key}"]`)!
   expect(p.querySelector('[data-print-letterhead]')?.textContent).toContain('制单人样张员')
   expect(p.textContent).not.toMatch(/经办人|复核|客户确认/)
   expect(field('customerName').style.background).toBe('')
-  expect(field('warehouseName').style.background).toBe('')
+  expect(field('warehouseName')).toBeNull()
+  expect(p.textContent).not.toContain('主仓')
   expect(field('remark').textContent).toContain('分箱装运')
   expect(p.querySelectorAll('[data-party-print-field="remark"]')).toHaveLength(1)
   expect(field('remark').compareDocumentPosition(p.querySelector('[data-print-detail]')!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
   expect(p.querySelector('[data-print-last-group]')?.textContent).not.toMatch(/备注|制单人/)
-  const purchase = page(2, { supplierName: '乙方' })
-  expect(purchase.querySelector<HTMLElement>('[data-party-print-field="supplierName"]')?.style.background).toBeTruthy()
-  expect(purchase.querySelectorAll('[data-print-signature]')).toHaveLength(3)
+})
+
+test.each([2, 3, 4] as const)('单据 %i 与销售单共用抬头、明细前备注和白底资料，保留业务岗位及仓库', type => {
+  const p = page(type, { operator: '张先生', supplierName: '供应方', customerName: '甲方', returnParty: '甲方',
+    warehouseName: '内部仓', remark: '分箱装运' })
+  expect(p.querySelector('[data-print-letterhead]')?.textContent).toContain(type === 4 ? '作业人张先生' : '经办人张先生')
+  expect(p.querySelector('[data-print-flow-remark]')?.textContent).toContain('分箱装运')
+  expect(p.querySelector('[data-print-signature]')).toBeNull()
+  expect(p.textContent?.includes('内部仓')).toBe(type !== 3)
+  for (const field of p.querySelectorAll<HTMLElement>('[data-party-print-field]')) expect(field.style.background).toBe('')
+})
+
+test('采购日期和预计到货日期分别取创建时间和开单填写值，空预计日期不借用创建时间', () => {
+  const order = { createdAt: '2026-12-10 10:00:00', expectedDate: '2026-12-20', warehouseName: '南仓', remark: '整箱' }
+  const view = (expectedDate?: string) => page(2, mapPurchaseOrderToPrint({ ...order, expectedDate } as PurchaseOrder).data)
+  const p = view(order.expectedDate)
+  expect(p.querySelector('[data-print-letterhead]')?.textContent).toContain('单据日期2026-12-10')
+  expect(p.textContent).toContain('预计到货2026-12-20')
+  expect(p.textContent).toContain('入库仓库南仓')
+  expect(p.textContent).toContain('备注整箱')
+  expect(view().textContent).not.toContain('预计到货')
+})
+
+test('收货订单的采购单号、备注和应到数量来自不同字段，既不臆测来源也不输出金额', () => {
+  const receipt = (purchaseOrderNo?: string) => mapInboundTaskToPrint({ taskNo: 'IN-19', purchaseOrderNo,
+    remark: '分两车到货', items: [{ ...row, orderedQty: 18, receivedQty: 2 }] } as unknown as InboundTask)
+  const order = receipt('PO-01')
+  const p = page(2, order.data)
+  expect(p.textContent).toContain('采购单号PO-01')
+  expect(p.textContent).toContain('备注分两车到货')
+  expect(p.textContent).toContain('应到数量')
+  expect(order.items[0].quantity).toBe(18)
+  expect(p.textContent).not.toMatch(/单价|金额|预计到货|制单人/)
+  expect(p.querySelector('[data-print-last-group]')).toBeNull()
+  expect(page(2, receipt().data).textContent).not.toMatch(/混合采购|采购单号|预计到货/)
+  const mixed = mapInboundTaskToPrint({ taskNo: 'IN-20', purchaseOrderId: null, purchaseOrderNo: null,
+    items: ['PO-01', 'PO-02'].map(purchaseOrderNo => ({ ...row, purchaseOrderNo })) } as unknown as InboundTask)
+  expect(page(2, mixed.data).textContent).toContain('混合采购')
+  expect(page(2, mixed.data).textContent).not.toMatch(/备注|预计到货/)
+})
+
+test('采购退货任务使用供应商名称，未分配任务不凭空补作业人', () => {
+  const task = { taskNo: 'WT-1', taskType: 'purchase_return', supplierName: '示例供货单位',
+    warehouseName: '退货区', assignedName: null, items: [] } as unknown as WarehouseTask
+  const p = page(4, adaptTemplatePreview({ type: 4, kind: 'warehouse-task', sourceLabel: 'WT-1', record: task }).data)
+  expect(p.textContent).toContain('供应商示例供货单位')
+  expect(p.textContent).not.toMatch(/客户名称|作业人/)
+})
+
+test('自定义单据仍可使用仓库、旧底色和签名字段', () => {
+  const elements = defaultPreviewElements(1)
+  const field = elements.find(el => el.fieldKey === 'customerName')!
+  elements.push({ ...field, id: 'myWarehouse', labelStyle: undefined, fieldKey: 'warehouseName', label: '自定义仓库' },
+    { ...field, id: 'mySignature', fieldKey: 'signature1', label: '签字', printStyle: 'signature', y: 210 })
+  const custom = page(1, { warehouseName: '保留仓' }, elements)
+  expect(custom.querySelector<HTMLElement>('[data-party-print-field="warehouseName"]')?.style.background).toBeTruthy()
+  expect(custom.textContent).toContain('自定义仓库保留仓')
+  expect(custom.querySelector('[data-print-signature]')?.textContent).toBe('签字')
 })
 
 test('独占整行且贴着明细的备注可以向下展开，移入其他区域后保留画布位置', () => {

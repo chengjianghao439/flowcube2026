@@ -303,6 +303,40 @@ function formatQtyByUnit(qtyByUnit) {
   return qtyByUnit.map(item => `${item.qty} ${item.unit}`).join(' / ')
 }
 
+/** 发货清单与默认草稿使用相同的白底抬头，左栏是单据资料，右栏只取本公司信息。 */
+function writeDocumentHeader(ws, { logo, title, split, rows, details = [] }) {
+  const columns = ws.columns
+  const last = columns.length
+  ws.mergeCells(1, 1, 1, logo ? last - 2 : last)
+  const titleCell = ws.getCell('A1')
+  titleCell.value = sanitizeExcelCellValue(title)
+  titleCell.font = { bold: true, size: 22, color: { argb: 'FF161616' } }
+  titleCell.alignment = { horizontal: 'left', vertical: 'middle', shrinkToFit: true }
+  ws.getRow(1).height = 38
+  if (logo) placeWorkbookLogo(ws, logo, last)
+
+  let next = 2
+  function addRow(left, right, bold, company, divider) {
+    const row = ws.getRow(next++)
+    row.height = bold ? 26 : 20
+    function cell(start, end, text, align) {
+      ws.mergeCells(row.number, start, row.number, end)
+      const target = row.getCell(start)
+      target.value = sanitizeExcelCellValue(text)
+      target.font = { bold, size: bold ? 12 : 10, color: { argb: 'FF161616' } }
+      target.alignment = { vertical: 'middle', horizontal: align, wrapText: true }
+      if (divider) target.border = { bottom: { style: 'medium', color: { argb: 'FF232323' } } }
+      const width = columns.slice(start - 1, end).reduce((sum, col) => sum + col.width, 0)
+      row.height = Math.max(row.height, wrappedTextHeight(text, width * (bold ? 0.68 : 0.83)))
+    }
+    cell(1, right == null ? last : split, left, 'left')
+    if (right != null) cell(split + 1, last, right, company ? 'right' : 'left')
+  }
+  rows.forEach(([left, right], index) => addRow(left, right || '', index === 0, true, index === rows.length - 1))
+  details.forEach(([left, right], index) => addRow(left, right, index === 0, false, false))
+  return next
+}
+
 /**
  * 构造已出库销售订单「发货清单（装箱单）」工作簿，供下载与单测直接复用。
  * 不含任何单价、成本或订单金额信息，专供收货人按箱开箱核验。
@@ -331,56 +365,27 @@ function buildPackingListWorkbook(packingList, image) {
   const { order, sender, batches = [], packages = [], skuSummary = [], unshippedItems = [], summary } = packingList
   const totalBoxes = summary?.totalBoxes ?? packages.length
   const showBatchSection = Boolean(order?.isMultiBatch || batches.length > 1 || order?.isPartialShipment)
-  const titleText = [
-    sender?.companyName ? `${sender.companyName} ` : '',
-    '发货清单（装箱单）',
-    order?.isPartialShipment ? `【部分发货 · ${order?.currentBatchLabel || '第一批'}】` : (batches.length > 1 ? `【${order?.currentBatchLabel || `共 ${batches.length} 批`}】` : ''),
-  ].join('')
-
-  // ── 抬头 ──
-  ws.mergeCells(logo ? 'A1:G1' : 'A1:I1')
-  const titleCell = ws.getCell('A1')
-  titleCell.value = sanitizeExcelCellValue(titleText)
-  titleCell.font = { bold: true, size: 16, color: { argb: 'FF161616' } }
-  titleCell.alignment = { horizontal: 'left', vertical: 'middle', wrapText: true }
-  ws.getRow(1).height = Math.max(logo ? 60 : 38, wrappedTextHeight(titleText, logo ? 61 : 76) * 1.5)
-  for (const col of COLS) {
-    ws.getCell(`${col}1`).border = { bottom: { style: 'medium', color: { argb: 'FF232323' } } }
-  }
-  if (logo) placeWorkbookLogo(ws, logo, COLS.length)
-
-  const trackingText = Array.isArray(order?.trackingNos) && order.trackingNos.length
-    ? order.trackingNos.join('、')
-    : '—'
-  const headerPairs = [
-    [`销售单号：${order?.orderNo || '—'}${showBatchSection && order?.currentBatchLabel ? `（${order.currentBatchLabel}）` : ''}`, `发货总箱数：共 ${totalBoxes} 箱（${formatQtyByUnit(summary?.qtyByUnit)}）`],
-    [`客户名称：${order?.customerName || '—'}`, `发货仓库：${order?.warehouseName || '—'}`],
-    [`收货人：${[order?.receiverName, order?.receiverPhone].filter(Boolean).join(' / ') || '—'}`, `出库日期：${ymd(order?.shippedAt) || '—'}`],
-    [`收货地址：${order?.receiverAddress || '—'}`, `承运商 / 运单：${[order?.carrierName, trackingText].filter(Boolean).join(' · ') || '—'}`],
+  const date = order?.shippedAt ? `出库日期：${ymd(order.shippedAt)}`
+    : order?.saleDate ? `订单日期：${ymd(order.saleDate)}` : ''
+  const qty = summary?.qtyByUnit?.length ? ` · ${formatQtyByUnit(summary.qtyByUnit)}` : ''
+  const details = [
+    [`客户名称：${order?.customerName || '—'}`],
+    [`收货人：${order?.receiverName || '—'}`, `联系电话：${order?.receiverPhone || '—'}`],
+    [`收货地址：${order?.receiverAddress || '—'}`],
   ]
-  const contact = [sender?.contact, sender?.phone].filter(Boolean).join(' ')
-  const senderContact = contact ? `发货方联系：${contact}` : ''
-  const senderAddress = sender?.address ? `发货地址：${sender.address}` : ''
-  const remark = order?.remark ? `订单备注：${order.remark}` : ''
-  headerPairs.push([remark || senderAddress || senderContact, `打印日期：${beijingTodayYmd()}`])
-  if (remark && (senderAddress || senderContact)) headerPairs.push([senderAddress, senderContact])
-  else if (senderAddress && senderContact) headerPairs.push([senderContact, ''])
-
-  let rowIdx = 2
-  headerPairs.forEach(([leftText, rightText], i) => {
-    ws.mergeCells(`A${rowIdx}:E${rowIdx}`)
-    ws.mergeCells(`F${rowIdx}:I${rowIdx}`)
-    ws.getCell(`A${rowIdx}`).value = sanitizeExcelCellValue(leftText)
-    ws.getCell(`F${rowIdx}`).value = sanitizeExcelCellValue(rightText)
-    ws.getCell(`A${rowIdx}`).alignment = { vertical: 'middle', wrapText: true }
-    ws.getCell(`F${rowIdx}`).alignment = { vertical: 'middle', wrapText: true }
-    if (i === 0) {
-      ws.getCell(`F${rowIdx}`).font = { bold: true, color: { argb: 'FF111111' } }
-    }
-    ws.getRow(rowIdx).height = Math.max(20, wrappedTextHeight(leftText, 68), wrappedTextHeight(rightText, 44))
-    rowIdx += 1
+  const batch = [showBatchSection && order?.currentBatchLabel, order?.isPartialShipment && '部分发货'].filter(Boolean).join(' · ')
+  if (batch) details.push([`发货批次：${batch}`])
+  const logistics = [order?.carrierName, order?.trackingNos?.join('、')].filter(Boolean).join(' · ')
+  if (logistics) details.push([`物流信息：${logistics}`])
+  if (order?.remark) details.push([`备注：${order.remark}`])
+  let rowIdx = writeDocumentHeader(ws, {
+    title: '发货清单', logo, split: 5, details,
+    rows: [
+      [`销售单号：${order?.orderNo || '—'}`, sender?.companyName],
+      [date, [sender?.contact, sender?.phone].filter(Boolean).join(' ')],
+      [`发货合计：共 ${totalBoxes} 箱${qty}`, sender?.address],
+    ],
   })
-
   ws.getRow(rowIdx++).height = 6
 
   // Excel 每张工作表只能设置一段重复标题。三种明细统一列序，箱号、批次仍在正文。
@@ -439,7 +444,6 @@ function buildPackingListWorkbook(packingList, image) {
         const batchTitle = [
           `■ ${pkg.batchLabel || '第一批'}发货`,
           pkg.taskNo ? `任务号：${pkg.taskNo}` : '',
-          pkg.warehouseName ? `发出仓：${pkg.warehouseName}` : '',
           pkg.shippedAt ? `出库日期：${ymd(pkg.shippedAt)}` : '',
           batchInfo ? `本批共 ${batchInfo.boxCount} 箱（${formatQtyByUnit(batchInfo.qtyByUnit)}）` : '',
         ].filter(Boolean).join('   ')
@@ -460,7 +464,6 @@ function buildPackingListWorkbook(packingList, image) {
       const boxMeta = [
         boxPrefix,
         `箱码：${pkg.barcode}`,
-        pkg.warehouseName ? `发出仓：${pkg.warehouseName}` : '',
         pkg.trackingNos?.length ? `运单：${pkg.trackingNos.join('、')}` : '',
         `本箱小计：共 ${pkg.skuCount} 种 · ${formatQtyByUnit(pkg.qtyByUnit)}`,
       ].filter(Boolean).join('   ')
@@ -515,7 +518,7 @@ function buildPackingListWorkbook(packingList, image) {
     rowIdx += 1
 
     unshippedItems.forEach((item, idx) => {
-      addDetail(idx, item, item.unshippedQty, '订购 ' + item.orderedQty + ' / 已发 ' + item.shippedQty)
+      addDetail(idx, item, item.unshippedQty, `未发货\n订购 ${item.orderedQty} / 已发 ${item.shippedQty}`)
     })
     ws.getRow(rowIdx++).height = 6
   }
@@ -532,8 +535,13 @@ function buildPackingListWorkbook(packingList, image) {
   ws.mergeCells(`G${rowIdx}:I${rowIdx}`)
   ws.getCell(`A${rowIdx}`).value = '收货人签字：__________________'
   ws.getCell(`D${rowIdx}`).value = '签收日期：____年___月___日'
-  ws.getCell(`G${rowIdx}`).value = '异常 / 短少备注：______________'
+  ws.getCell(`G${rowIdx}`).value = '异常说明：________________'
   ws.getRow(rowIdx).height = 28
+  rowIdx++
+  ws.mergeCells(`A${rowIdx}:I${rowIdx}`)
+  ws.getCell(`A${rowIdx}`).value = `打印日期：${beijingTodayYmd()}`
+  ws.getCell(`A${rowIdx}`).alignment = { horizontal: 'right', vertical: 'middle' }
+  ws.getRow(rowIdx).height = 18
 
   return wb
 }
@@ -548,6 +556,7 @@ async function exportPackingListXlsx(res, packingList, loadLogo) {
 }
 
 module.exports = {
+  writeDocumentHeader,
   exportXlsx,
   exportStatementXlsx,
   exportMultiSheetXlsx,

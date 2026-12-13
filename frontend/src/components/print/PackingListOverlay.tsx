@@ -26,7 +26,7 @@ import { getLogoApi } from '@/api/settings'
 import { downloadExport } from '@/lib/exportDownload'
 import { formatDisplayDate, formatDisplayDateTime } from '@/lib/dateTime'
 import { toast } from '@/lib/toast'
-import type { PackingListUnitTotal } from '@/types/packing-list'
+import type { PackingListUnitTotal, SalePackingList } from '@/types/packing-list'
 
 const PRINT_STYLE_ID = 'fc-packing-list-print-style'
 const PREFS_STORAGE_KEY = 'flowcube:packing-list-prefs-v1'
@@ -85,6 +85,7 @@ function buildPrintCss(paperSize: PackingPaperSize, rootId: string, orderNo?: st
   return `
 #${rootId}-page {
   font-family: ${documentTypeface};
+  font-size: ${small ? '8.5pt' : '10pt'};
   color: #161616;
   font-variant-numeric: tabular-nums;
   overflow-wrap: anywhere;
@@ -112,7 +113,7 @@ function buildPrintCss(paperSize: PackingPaperSize, rootId: string, orderNo?: st
   #${rootId} .fc-pl-table thead { display: table-header-group; break-inside: avoid; }
   #${rootId} .fc-pl-table tr { break-inside: avoid; page-break-inside: avoid; }
   #${rootId} [data-print-last-group] { break-inside: avoid; }
-  @page { size: ${paperSize}; margin: ${small ? '8mm 9mm' : '11mm 14mm'}; }
+  @page { size: ${paperSize}; margin: ${small ? '8mm 9mm' : '10mm 14mm 14mm'}; }
   ${letterheadCss(rootId)}
   ${continuationCss(orderNo)}
 }
@@ -158,11 +159,57 @@ function PackingRows({ columns, children, remark, signoff }: {
 
 function PackingField({ label, full, children }: { label: string; full?: boolean; children: React.ReactNode }) {
   return (
-    <div className={`flex gap-2 leading-relaxed ${full ? 'col-span-2' : ''}`}>
-      <span className="w-[4.3em] shrink-0 text-neutral-600">{label}</span>
-      <span className="min-w-0">{children || '—'}</span>
+    <div className={`flex min-h-[8mm] min-w-0 items-baseline leading-snug ${full ? 'col-span-2' : ''}`}>
+      <span className="w-[5.25em] shrink-0 text-[0.9em] text-neutral-600">{label}</span>
+      <span className="min-w-0 whitespace-pre-wrap">{children || '—'}</span>
     </div>
   )
+}
+
+/** 抬头随 A4 续页重复。箱数和出库资料来自这次选中的批次，签收、收货等信息只出现一次。 */
+function PackingHeader({ list, small, logo, showBatch }: {
+  list: SalePackingList; small: boolean; logo?: string; showBatch: boolean
+}) {
+  const { order, sender, summary } = list
+  const contact = [sender.contact, sender.phone].filter(Boolean).join('　')
+  const logistics = [order.carrierName, order.trackingNos.join('、')].filter(Boolean).join(' · ')
+  const batch = [showBatch && order.currentBatchLabel, order.isPartialShipment && '部分发货'].filter(Boolean).join(' · ')
+  return <>
+    <header data-print-letterhead={!small || undefined}>
+      <div className={small ? 'pb-[2mm]' : 'pb-[4mm]'}>
+        <div className="grid grid-cols-[82fr_98fr] gap-x-[2mm] border-b-[0.36mm] border-neutral-800 pb-[2mm]">
+          <div className="min-w-0">
+            <h1 className={`flex items-center font-bold leading-tight tracking-[0.045em] ${small ? 'min-h-[10mm] text-[16pt]' : 'min-h-[13mm] text-[22pt]'}`}>发货清单</h1>
+            <PackingField label="销售单号">
+              <strong className="text-[1.1em] tracking-[0.025em]">{order.orderNo}</strong>
+            </PackingField>
+            {order.shippedAt ? <PackingField label="出库时间">{formatDisplayDateTime(order.shippedAt)}</PackingField>
+              : order.saleDate && <PackingField label="订单日期">{formatDisplayDate(order.saleDate)}</PackingField>}
+            <PackingField label="发货合计">
+              <strong>共 {summary.totalBoxes} 箱</strong>{summary.qtyByUnit.length > 0 && ` · ${formatUnitTotals(summary.qtyByUnit)}`}
+            </PackingField>
+          </div>
+          <div className="flex min-w-0 flex-col items-end text-right leading-snug">
+            {logo && <div className={small ? 'mb-[1mm] h-[7mm] w-[32mm]' : 'mb-[1mm] h-[9mm] w-[42mm]'}>
+              <PrintLogo src={logo} />
+            </div>}
+            {sender.companyName && <strong className="flex min-h-[9mm] items-center text-[1.1em]">{sender.companyName}</strong>}
+            {contact && <div className="flex min-h-[7mm] items-center text-[0.9em]">{contact}</div>}
+            {sender.address && <div className="flex min-h-[9mm] items-center text-[0.9em]">{sender.address}</div>}
+          </div>
+        </div>
+      </div>
+    </header>
+    <section aria-label="订单与收货信息" className="grid grid-cols-[110fr_67fr] gap-x-[5mm] gap-y-[0.5mm]">
+      <PackingField full label="客户名称"><strong className="text-[1.15em]">{order.customerName || '—'}</strong></PackingField>
+      <PackingField label="收货人">{order.receiverName}</PackingField>
+      <PackingField label="联系电话">{order.receiverPhone}</PackingField>
+      <PackingField full label="收货地址">{order.receiverAddress}</PackingField>
+      {batch && <PackingField full label="发货批次">{batch}</PackingField>}
+      {logistics && <PackingField full label="物流信息">{logistics}</PackingField>}
+      {order.remark && <PackingField full label="备注">{order.remark}</PackingField>}
+    </section>
+  </>
 }
 
 export interface PackingListOverlayProps {
@@ -336,15 +383,8 @@ export function PackingListOverlay({
           </div>
         ))}
       </div>
-      <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-neutral-200 pt-2 text-xs text-neutral-500">
-        <span>
-          {[
-            packingList.sender.contact ? `联系人：${packingList.sender.contact}` : '',
-            packingList.sender.phone ? `电话：${packingList.sender.phone}` : '',
-            packingList.sender.address ? `地址：${packingList.sender.address}` : '',
-          ].filter(Boolean).join(' · ') || '发货清单（收货核验联）'}
-        </span>
-        <span className="tabular-nums">打印时间：{formatDisplayDateTime(new Date().toISOString())}</span>
+      <div className="mt-3 border-t border-neutral-200 pt-2 text-right text-xs tabular-nums text-neutral-500">
+        打印时间：{formatDisplayDateTime(new Date().toISOString())}
       </div>
     </footer>
   )
@@ -528,58 +568,16 @@ export function PackingListOverlay({
               style={{
                 width: `${paperWidthMm}mm`,
                 minHeight: prefs.paperSize === 'A5' ? '210mm' : '297mm',
-                padding: small ? '8mm 9mm' : '11mm 14mm',
+                padding: small ? '8mm 9mm' : '10mm 14mm 14mm',
                 transform: docZoom === 1 ? undefined : `scale(${docZoom})`,
                 transformOrigin: 'top left',
                 colorScheme: 'light',
               }}
             >
-              <header data-print-letterhead={!small || undefined}>
-                <div className={small ? '' : 'pb-[3mm]'}>
-                  <div className={`flex items-center justify-between gap-4 ${small ? 'pb-1' : 'min-h-[25mm] pb-3'}`}>
-                    <div className="min-w-0">
-                      <div className="flex flex-wrap items-baseline gap-x-3">
-                        <h1 className={`font-bold leading-tight tracking-[0.045em] ${small ? 'text-[16pt]' : 'text-[24pt]'}`}>发货清单</h1>
-                        <span className="text-xs text-neutral-600">收货核验联</span>
-                      </div>
-                      <div className="mt-1 flex items-baseline gap-2 text-xs text-neutral-600">
-                        销售单号 <strong className="text-[11pt] text-neutral-900">{packingList.order.orderNo}</strong>
-                      </div>
-                    </div>
-                    <div className="flex max-w-[54%] flex-col items-end gap-2 text-right">
-                      {brandLogo?.url && <div className={small ? 'h-[13mm] w-[39mm]' : 'h-[17mm] w-[78mm]'}>
-                        <PrintLogo src={brandLogo.url} />
-                      </div>}
-                      {!small && packingList.sender.companyName && <strong className="text-[11pt]">{packingList.sender.companyName}</strong>}
-                    </div>
-                  </div>
-                  <div className="border-t-[0.36mm] border-neutral-800" />
-                </div>
-              </header>
-
-              <section aria-label="订单与收货信息" className="mt-2 grid grid-cols-2 gap-x-4 gap-y-1 text-xs">
-                <div className="col-span-2 flex flex-wrap items-baseline gap-x-3 bg-[#ededed] px-2 py-1">
-                  <strong className="mr-auto text-[12pt]">{packingList.order.customerName || '—'}</strong>
-                  {showBatchSection && packingList.order.currentBatchLabel && <strong>{packingList.order.currentBatchLabel}</strong>}
-                  {packingList.order.isPartialShipment && <strong>部分发货</strong>}
-                  <strong className="text-[13pt] text-neutral-900">共 {packingList.summary.totalBoxes} 箱</strong>
-                  <span>{formatUnitTotals(packingList.summary.qtyByUnit)}</span>
-                </div>
-                {small && <PackingField label="发货单位">{packingList.sender.companyName}</PackingField>}
-                <PackingField label="收货人">{[packingList.order.receiverName, packingList.order.receiverPhone].filter(Boolean).join(' / ')}</PackingField>
-                <PackingField label="出库时间">
-                  {packingList.order.shippedAt ? formatDisplayDateTime(packingList.order.shippedAt) : formatDisplayDate(packingList.order.saleDate)}
-                </PackingField>
-                <PackingField label="发出仓库">{packingList.order.warehouseName}</PackingField>
-                <PackingField label="物流信息">
-                  {[packingList.order.carrierName, packingList.order.trackingNos.join('、')].filter(Boolean).join(' · ')}
-                </PackingField>
-                <PackingField full={!small} label="收货地址">{packingList.order.receiverAddress}</PackingField>
-                {packingList.order.remark && <PackingField label="订单备注" full>{packingList.order.remark}</PackingField>}
-              </section>
+              <PackingHeader list={packingList} small={small} logo={brandLogo?.url} showBatch={showBatchSection} />
 
               {/* ── 逐箱明细区（多批/部分发货时按第一批、第二批分节展示） ── */}
-              <section aria-label="分箱商品明细" className="mt-4 space-y-4">
+              <section aria-label="分箱商品明细" className="mt-2 space-y-4">
                 {groups.map(({ batch, boxes }) => (
                   <div key={batch?.taskId ?? 0} className="space-y-3">
                     {batch && (
@@ -587,7 +585,6 @@ export function PackingListOverlay({
                         <div className="flex flex-wrap items-center gap-2">
                           <span className="font-bold text-neutral-950">{batch.batchLabel}发货</span>
                           {batch.taskNo && <span className="text-neutral-700">任务号：{batch.taskNo}</span>}
-                          {batch.warehouseName && <span className="text-neutral-700">发出仓：{batch.warehouseName}</span>}
                           {batch.shippedAt && (
                             <span className="text-neutral-700 tabular-nums">
                               出库：{formatDisplayDateTime(batch.shippedAt)}
@@ -615,7 +612,6 @@ export function PackingListOverlay({
                                 </div>
                                 <div className="mt-0.5 flex flex-wrap gap-x-3 text-neutral-700">
                                   <span>箱码 {pkg.barcode}</span>
-                                  {!showBatchSection && shippedTasks.length > 1 && pkg.warehouseName && <span>发出仓 {pkg.warehouseName}</span>}
                                   {pkg.trackingNos.length > 0 && <span>运单 {pkg.trackingNos.join('、')}</span>}
                                 </div>
                               </div>
@@ -646,7 +642,7 @@ export function PackingListOverlay({
                                 <tr key={item.productId} className="align-top">
                                   <td className="px-2 py-1.5 text-center text-neutral-600 tabular-nums">{idx + 1}</td>
                                   <td className="px-2 py-1.5 break-words">
-                                    <div className="font-medium text-neutral-950">{item.productName}</div>
+                                    <div className="text-balance font-medium text-neutral-950">{item.productName}</div>
                                     {attrs.length > 0 && (
                                       <div className="mt-0.5 text-xs text-neutral-600">{attrs.join(' · ')}</div>
                                     )}
@@ -696,7 +692,7 @@ export function PackingListOverlay({
                         <tr key={sku.productId}>
                           <td className="px-2 py-1 text-center text-neutral-600 tabular-nums">{idx + 1}</td>
                           <td className="px-2 py-1 break-words">
-                            <span className="font-medium text-neutral-950">{sku.productName}</span>
+                            <span className="text-balance font-medium text-neutral-950">{sku.productName}</span>
                             {(sku.spec || sku.color) && (
                               <span className="mt-0.5 block text-neutral-600">
                                 {[sku.spec, sku.color].filter(Boolean).join(' · ')}
@@ -750,7 +746,7 @@ export function PackingListOverlay({
                           <tr key={item.productId} className="align-top">
                             <td className="px-2 py-1.5 text-center text-neutral-600 tabular-nums">{idx + 1}</td>
                             <td className="px-2 py-1.5 break-words">
-                              <div className="font-medium text-neutral-950">{item.productName}</div>
+                              <div className="text-balance font-medium text-neutral-950">{item.productName}</div>
                               {attrs.length > 0 && (
                                 <div className="mt-0.5 text-xs text-neutral-600">{attrs.join(' · ')}</div>
                               )}

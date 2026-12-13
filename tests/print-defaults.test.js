@@ -120,11 +120,7 @@ test('四种单据和七种标签的默认字段均在纸内、不互相遮挡�
     const logos = elements.filter(e => e.type === 'image')
     assert.equal(logos.length, 1)
     assert.equal(logos[0].fieldKey, 'companyLogo')
-    if (type === 1) {
-      assert.ok(logos[0].width >= 38 && logos[0].width <= 46 && logos[0].height >= 8 && logos[0].height <= 11)
-    } else {
-      assert.ok(logos[0].width >= 48 && logos[0].height >= 16)
-    }
+    assert.deepEqual([logos[0].x, logos[0].y, logos[0].width, logos[0].height], [154, 0, 42, 9])
     assert.ok(logos[0].x > elements.find(e => e.type === 'title').x)
     assert.ok(!Object.hasOwn(logos[0], 'src'))
     for (const key of ['companyName', 'companyContactLine', 'companyAddress']) {
@@ -133,15 +129,21 @@ test('四种单据和七种标签的默认字段均在纸内、不互相遮挡�
       assert.equal(field.showLabel, false)
     }
     const table = elements.find(el => el.type === 'table')
-    assert.equal(elements.filter(el => el.printStyle === 'signature').length, type === 1 ? 0 : 3)
+    assert.equal(elements.filter(el => el.printStyle === 'signature').length, 0)
+    const field = key => elements.find(el => el.fieldKey === key)
+    assert.equal(field('operator').label, type === 4 ? '作业人' : type === 1 ? '制单人' : '经办人')
+    assert.equal(field('title').fontSize, 22)
+    assert.equal(field('divider').y, 38)
+    assert.ok(field('operator').y + field('operator').height <= field('divider').y)
+    assert.equal(elements.filter(el => el.fieldKey === 'remark').length, 1)
+    assert.equal(field('remark').y + field('remark').height, table.y)
+    assert.equal(field('remark').width, table.width)
+    assert.equal(field('remark').labelStyle, 'inline')
+    assert.equal(Boolean(field('warehouseName')), type === 2 || type === 4)
+    if (field('customerName')) assert.equal(field('customerName').width, table.width)
+    if (field('returnParty')) assert.equal(field('returnParty').width, table.width)
     if (type === 1) {
-      const field = key => elements.find(el => el.fieldKey === key)
-      assert.equal(field('operator').label, '制单人')
-      assert.ok(field('operator').y + field('operator').height <= field('divider').y)
-      assert.equal(elements.filter(el => el.fieldKey === 'remark').length, 1)
       assert.ok(field('remark').y > field('receiverAddress').y)
-      assert.ok(field('remark').y + field('remark').height <= table.y)
-      assert.equal(field('remark').width, table.width)
       assert.deepEqual(elements.filter(el => el.y > table.y).map(el => el.fieldKey), ['totalAmount', 'discountAmount', 'netAmount'])
     }
     assert.ok(table.tableColumnWidths.name >= 64)
@@ -171,8 +173,9 @@ test('小满销售与采购草稿沿用同一套默认字段，Excel 价格仍�
     const values = []
     sheet.eachRow(row => { values.push(row.values) })
     assert.match(String(values[0][1]), /订单（草稿）/)
-    assert.ok(values[0].some(v => String(v).includes('草稿-v3')))
-    assert.ok(values[1].includes(Object.values(company).join('\n')))
+    assert.ok(values[1].includes('草稿版本：第 3 版'))
+    assert.doesNotMatch(values.flat().join(' '), /草稿-v|单据编号/)
+    for (const value of Object.values(company)) assert.ok(values.slice(1, 4).flat().includes(value))
     assert.match(sheet.headerFooter.oddFooter, /第 &P 页.*共 &N 页/)
     const heading = sheet.getRows(1, sheet.rowCount).find(row => row.values.includes('商品名称'))?.number
     assert.ok(heading > 2)
@@ -187,17 +190,31 @@ test('小满销售与采购草稿沿用同一套默认字段，Excel 价格仍�
     const product = values.find(row => row.includes('H003'))
     assert.ok(product.includes('快装铰链\n35 mm · 镍色'))
     assert.ok(product.includes(9.1234) && product.includes(91.23))
+    const header = values.slice(0, values.findIndex(row => row.includes('商品名称'))).flat()
+    assert.ok(header.includes(orderType === 'sale' ? '制单人：样张员' : '经办人：样张员'))
+    assert.ok(header.includes('草稿状态：待确认保存'))
+    assert.doesNotMatch(values.flat().join(' '), /收货人：|联系电话：|收货地址：|折扣金额：|预计到货：|备注：小满/)
+    assert.equal(values.filter(row => row.some(v => String(v).includes('金额：'))).length, 1)
+    assert.ok(!values.flat().some(v => ['制单', '复核', '客户确认', '供应商确认'].includes(v)))
     if (orderType === 'sale') {
-      const header = values.slice(0, values.findIndex(row => row.includes('商品名称'))).flat()
-      assert.ok(header.includes('制单人：样张员'))
-      assert.ok(values.some(row => row.includes('客户名称：模拟往来单位') && row.includes('仓库：样品仓')))
-      assert.ok(values.some(row => row.includes('收货人：') && row.includes('联系电话：')))
-      assert.ok(header.some(v => String(v).startsWith('备注：小满草稿预览')))
-      assert.ok(!values.flat().some(v => ['制单', '复核', '客户确认'].includes(v)))
+      assert.ok(header.includes('客户名称：模拟往来单位'))
+      assert.doesNotMatch(values.flat().join(' '), /仓库|样品仓/)
     } else {
-      assert.ok(values.at(-1).includes('复核'))
+      assert.ok(header.includes('供应商：模拟往来单位'))
+      assert.ok(header.includes('入库仓库：样品仓'))
     }
     assert.equal(sheet.pageSetup.fitToWidth, 1)
+    const saved = new Workbook()
+    await saved.xlsx.load(await buildDraftXlsxBuffer({ ...model, orderNo: 'REAL-37', state: 'succeeded' }, tpl))
+    const top = saved.worksheets[0].getRows(1, 6).flatMap(row => row.values)
+    assert.ok(top.includes('单据编号：REAL-37'))
+    assert.ok(top.includes('草稿状态：已保存'))
+    assert.doesNotMatch(top.join(' '), /草稿版本|草稿-v|待确认/)
+    const edited = structuredClone(tpl)
+    edited.layout.elements.find(el => el.fieldKey === 'remark').label = '保留原稿'
+    const kept = new Workbook()
+    await kept.xlsx.load(await buildDraftXlsxBuffer(model, edited))
+    assert.ok(kept.worksheets[0].getRows(1, 10).some(row => row.values.some(v => String(v).startsWith('保留原稿：'))))
     const longProduct = {
       ...line, productName: '加厚型全拉出三节缓冲导轨（左右一对，适用于厨房高柜及超宽抽屉）',
       productCode: 'SLIDE-LEFT-RIGHT-HEAVY-650MM',

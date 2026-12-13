@@ -22,6 +22,7 @@ interface PropertiesPanelProps {
   panelMode: 'both' | 'single' | 'above'
   multiCount: number
   isLabel: boolean
+  warehouseTask?: boolean
   canvasW: number
   canvasH: number
   onChange: (id: string, patch: Partial<TemplateElement>, inputKey?: string) => void
@@ -33,7 +34,7 @@ interface PropertiesPanelProps {
   onDistribute: (dir: 'horizontal' | 'vertical') => void
 }
 
-export function PropertiesPanel({ el, panelMode, multiCount, isLabel, canvasW, canvasH, onChange, onToggle, onEndInputEdit, onDelete, onDeleteMulti, onAlign, onDistribute }: PropertiesPanelProps) {
+export function PropertiesPanel({ el, panelMode, multiCount, isLabel, warehouseTask, canvasW, canvasH, onChange, onToggle, onEndInputEdit, onDelete, onDeleteMulti, onAlign, onDistribute }: PropertiesPanelProps) {
   const [customColKey, setCustomColKey] = useState('')
   const controlId = useId()
   const above = panelMode === 'above'
@@ -105,6 +106,9 @@ export function PropertiesPanel({ el, panelMode, multiCount, isLabel, canvasW, c
   }
 
   const customCols = (el.tableColumns ?? []).filter(k => !TABLE_COLUMN_OPTIONS.some(c => c.key === k))
+  const availableColumns = warehouseTask
+    ? TABLE_COLUMN_OPTIONS.filter(c => !['price', 'amount', 'remark'].includes(c.key))
+    : TABLE_COLUMN_OPTIONS
 
   return (
     <div className={panelClass}>
@@ -382,7 +386,7 @@ export function PropertiesPanel({ el, panelMode, multiCount, isLabel, canvasW, c
             <div className="space-y-1.5">
               <label className="text-xs font-medium text-muted-foreground">添加列</label>
               <div className="flex flex-wrap gap-1.5">
-                {TABLE_COLUMN_OPTIONS.filter(col => !(el.tableColumns ?? []).includes(col.key)).map(col => (
+                {availableColumns.filter(col => !(el.tableColumns ?? []).includes(col.key)).map(col => (
                   <button
                     key={col.key}
                     type="button"
@@ -395,7 +399,7 @@ export function PropertiesPanel({ el, panelMode, multiCount, isLabel, canvasW, c
               </div>
             </div>
 
-            <div className="space-y-1.5">
+            {(isLabel || customCols.length > 0) && <div className="space-y-1.5">
               <label className="text-xs font-medium text-muted-foreground">自定义列（key）</label>
               {customCols.map(key => (
                 <div key={key} className="flex items-center justify-between rounded-md border border-dashed px-2 py-1">
@@ -413,7 +417,7 @@ export function PropertiesPanel({ el, panelMode, multiCount, isLabel, canvasW, c
                   </Button>
                 </div>
               ))}
-              <form
+              {isLabel && <form
                 className="flex gap-1"
                 onSubmit={e => {
                   e.preventDefault()
@@ -431,8 +435,8 @@ export function PropertiesPanel({ el, panelMode, multiCount, isLabel, canvasW, c
                   className="h-7 flex-1 font-mono text-xs"
                 />
                 <Button type="submit" size="sm" variant="outline" className="h-7 px-2 text-xs">添加</Button>
-              </form>
-            </div>
+              </form>}
+            </div>}
 
             <div className="space-y-1.5 border-t border-border/60 pt-3">
               <label className="text-xs font-medium text-muted-foreground">行高与换行</label>
