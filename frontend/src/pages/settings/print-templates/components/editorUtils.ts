@@ -29,6 +29,60 @@ export function clampEditorZoom(z: number) {
   return Math.min(EDITOR_ZOOM_MAX, Math.max(EDITOR_ZOOM_MIN, Math.round(z * 100) / 100))
 }
 
+// 默认 A4 单据在 64% 时，最密的文字和分隔线刚好能分到 24px。只用于安排面板，不限制手动缩放。
+export function editorPanels(width: number, paperPx: number, isLabel: boolean) {
+  const fits = (panels: number, gutter: number) => clampEditorZoom((width - panels - gutter) / paperPx) >= 0.64
+  if (isLabel || !width || fits(208 + 240, 48)) return 'both' // w-52 + w-60
+  return fits(224, 24) ? 'single' : 'above' // 最宽的单栏 w-56
+}
+
+export type CanvasBox = Pick<TemplateElement, 'x' | 'y' | 'width' | 'height'>
+const MIN_HIT_PX = 24
+
+/** 只扩大屏幕上的点选范围。先分配行间空白，再按扩展后的行分配列间空白。 */
+export function canvasHitAreas(elements: CanvasBox[], scale: number, width: number, height: number): CanvasBox[] {
+  const boxes = elements.map(el => ({
+    x: el.x * scale, y: el.y * scale, width: el.width * scale, height: el.height * scale,
+  }))
+  function expand(vertical: boolean) {
+    const [start, size, cross, span] = vertical
+      ? ['y', 'height', 'x', 'width'] as const
+      : ['x', 'width', 'y', 'height'] as const
+    const limit = vertical ? height : width
+    const small = boxes.filter(b => b[size] < MIN_HIT_PX).sort((a, b) => a[start] - b[start])
+    const overlaps = (a: CanvasBox, b: CanvasBox) =>
+      a !== b && b[cross] < a[cross] + a[span] && a[cross] < b[cross] + b[span]
+    // 顺着纸面从前向后排，先用前方的留白，把余量留给后面的窄行。原有重叠不扩展。
+    const expanded = []
+    for (const box of small) {
+      let from = 0, to = limit
+      const end = box[start] + box[size]
+      for (const other of boxes) {
+        if (!overlaps(box, other)) continue
+        if (other[start] + other[size] <= box[start]) from = Math.max(from, other[start] + other[size])
+        else if (other[start] >= end) to = Math.min(to, other[start])
+        else { to = 0; break }
+      }
+      if (to < end || from > box[start]) continue
+      const length = Math.min(MIN_HIT_PX, to - from)
+      expanded.push({ box, centered: box[start] - (length - box[size]) / 2 })
+      box[start] = Math.max(from, end - length)
+      box[size] = length
+    }
+    // 反向收回多借的留白，让点击区尽量与可见内容同心，保留原图层顺序。
+    for (const { box, centered } of expanded.reverse()) {
+      let target = Math.min(centered, limit - box[size])
+      for (const other of boxes) {
+        if (other[start] > box[start] && overlaps(box, other)) target = Math.min(target, other[start] - box[size])
+      }
+      box[start] = Math.max(box[start], target)
+    }
+  }
+  expand(true)
+  expand(false)
+  return boxes
+}
+
 /** 数值钳制到 [min, max] */
 export function clampVal(v: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, v))

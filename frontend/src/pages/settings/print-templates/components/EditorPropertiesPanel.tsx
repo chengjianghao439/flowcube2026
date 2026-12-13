@@ -19,6 +19,7 @@ import { labelFontMm, type AlignDir } from './editorUtils'
 
 interface PropertiesPanelProps {
   el: TemplateElement | null
+  panelMode: 'both' | 'single' | 'above'
   multiCount: number
   isLabel: boolean
   canvasW: number
@@ -32,12 +33,19 @@ interface PropertiesPanelProps {
   onDistribute: (dir: 'horizontal' | 'vertical') => void
 }
 
-export function PropertiesPanel({ el, multiCount, isLabel, canvasW, canvasH, onChange, onToggle, onEndInputEdit, onDelete, onDeleteMulti, onAlign, onDistribute }: PropertiesPanelProps) {
+export function PropertiesPanel({ el, panelMode, multiCount, isLabel, canvasW, canvasH, onChange, onToggle, onEndInputEdit, onDelete, onDeleteMulti, onAlign, onDistribute }: PropertiesPanelProps) {
   const [customColKey, setCustomColKey] = useState('')
   const controlId = useId()
+  const above = panelMode === 'above'
+  const panelClass = `flex shrink-0 flex-col overflow-hidden bg-muted/20 ${
+    above ? 'h-44 w-full border-b' : panelMode === 'single' ? 'w-56 border-l' : 'w-60 border-l'
+  }`
+  const controlsClass = above
+    ? 'grid min-h-0 flex-1 grid-cols-[repeat(auto-fit,minmax(210px,1fr))] content-start items-start gap-4 overflow-y-auto px-4 py-2'
+    : 'flex-1 space-y-5 overflow-y-auto p-4'
   if (!el) {
     return (
-      <div className="flex w-60 shrink-0 flex-col border-l bg-muted/20">
+      <div className={panelClass}>
         <div className="border-b px-4 py-3">
           <p className="text-sm font-medium text-foreground">属性面板</p>
         </div>
@@ -50,12 +58,12 @@ export function PropertiesPanel({ el, multiCount, isLabel, canvasW, canvasH, onC
 
   if (multiCount > 1) {
     return (
-      <div className="flex w-60 shrink-0 flex-col overflow-hidden border-l bg-muted/20">
+      <div className={panelClass}>
         <div className="flex items-center justify-between border-b px-4 py-3">
           <p className="text-sm font-medium text-foreground">属性面板</p>
           <span className="text-xs text-muted-foreground">已选 {multiCount} 项</span>
         </div>
-        <div className="flex-1 space-y-5 overflow-y-auto p-4">
+        <div className={controlsClass}>
           <div className="space-y-1.5">
             <label className="text-xs font-medium text-muted-foreground">对齐画布</label>
             <div className="grid grid-cols-3 gap-1">
@@ -99,7 +107,7 @@ export function PropertiesPanel({ el, multiCount, isLabel, canvasW, canvasH, onC
   const customCols = (el.tableColumns ?? []).filter(k => !TABLE_COLUMN_OPTIONS.some(c => c.key === k))
 
   return (
-    <div className="flex w-60 shrink-0 flex-col overflow-hidden border-l bg-muted/20">
+    <div className={panelClass}>
       <div className="flex items-center justify-between border-b px-4 py-3">
         <p className="text-sm font-medium text-foreground">属性面板</p>
         <Button type="button" size="sm" variant="ghost" className="size-7 p-0 text-destructive-ink hover:text-destructive-ink" aria-label="删除该元素"
@@ -108,7 +116,7 @@ export function PropertiesPanel({ el, multiCount, isLabel, canvasW, canvasH, onC
         </Button>
       </div>
 
-      <div className="flex-1 overflow-y-auto p-4 space-y-5">
+      <div className={controlsClass}>
         <div className="space-y-1.5">
           <label htmlFor={`${controlId}-label`} className="text-xs font-medium text-muted-foreground">显示标签</label>
           <Input

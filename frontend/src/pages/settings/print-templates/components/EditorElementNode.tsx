@@ -4,7 +4,7 @@ import BarcodePreview from '@/components/print/BarcodePreview'
 import { TABLE_COLUMN_OPTIONS } from '@/constants/printFieldDefs'
 import type { PreviewTableRow } from '@/lib/printTemplatePreview'
 import type { TemplateElement } from '@/types/print-template'
-import { labelFontMm, labelText, type ResizeDir } from './editorUtils'
+import { labelFontMm, labelText, type CanvasBox, type ResizeDir } from './editorUtils'
 
 const RESIZE_HANDLES: { dir: ResizeDir; css: React.CSSProperties }[] = [
   { dir: 'nw', css: { left: -4, top: -4, cursor: 'nwse-resize' } },
@@ -44,6 +44,8 @@ interface ElementNodeProps {
   useRealData: boolean
   /** mm → 画布 px（已含 MM_PX × 缩放） */
   scale: number
+  /** 单据编辑时的屏幕点选框，不参与实际打印或拖动换算。 */
+  hitArea?: CanvasBox
   /** 标签类型（5-9）：字高用 mm 真实比例、去加粗、文本走 showLabel 规则，与真机 ZPL 一致 */
   isLabel: boolean
   onMouseDown: (e: React.MouseEvent) => void
@@ -55,14 +57,14 @@ interface ElementNodeProps {
   onColumnResizeStart: (e: React.MouseEvent, colKey: string) => void
 }
 
-export function ElementNode({ el, selected, preview, previewData, previewItems, useRealData, scale, isLabel, onMouseDown, onClick, onResizeStart, onFocusSelect, onColumnResizeStart }: ElementNodeProps) {
+export function ElementNode({ el, selected, preview, previewData, previewItems, useRealData, scale, hitArea, isLabel, onMouseDown, onClick, onResizeStart, onFocusSelect, onColumnResizeStart }: ElementNodeProps) {
   const px = (mm: number) => mm * scale
   const showData = preview || useRealData
 
   const style: React.CSSProperties = {
     position: 'absolute',
-    left:     px(el.x),
-    top:      px(el.y),
+    left:     px(el.x) - (hitArea?.x ?? 0),
+    top:      px(el.y) - (hitArea?.y ?? 0),
     width:    px(el.width),
     height:   px(el.height),
     fontSize: isLabel ? `${labelFontMm(el) * scale}px` : `${el.fontSize * scale * 0.35}px`,
@@ -193,10 +195,17 @@ export function ElementNode({ el, selected, preview, previewData, previewItems, 
       : <span className="text-neutral-500">{el.label}</span>
   }
 
+  const body = <>
+    {content}
+    {!preview && selected && <ResizeHandles onStart={onResizeStart} />}
+  </>
   return (
     <div
-      style={style}
-      className="text-neutral-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+      style={hitArea ? {
+        position: 'absolute', left: hitArea.x, top: hitArea.y, width: hitArea.width, height: hitArea.height,
+        cursor: 'move', userSelect: 'none',
+      } : style}
+      className={`text-neutral-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${hitArea && !selected ? 'hover:bg-primary/10' : ''}`}
       tabIndex={preview ? -1 : 0}
       role={preview ? undefined : 'button'}
       aria-label={preview ? undefined : `元素：${el.label || el.fieldKey}（Enter/空格选中，方向键微调，Delete 删除）`}
@@ -214,8 +223,7 @@ export function ElementNode({ el, selected, preview, previewData, previewItems, 
         }
       }}
     >
-      {content}
-      {!preview && selected && <ResizeHandles onStart={onResizeStart} />}
+      {hitArea ? <div style={style}>{body}</div> : body}
     </div>
   )
 }

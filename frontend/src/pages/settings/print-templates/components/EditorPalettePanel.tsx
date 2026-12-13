@@ -19,6 +19,7 @@ function fieldIcon(f: PrintFieldDef): React.ReactNode {
 
 export function PalettePanel({
   fields,
+  above,
   hint,
   onDragStart,
   onInsertField,
@@ -30,6 +31,7 @@ export function PalettePanel({
   showLayers,
 }: {
   fields: PrintFieldDef[]
+  above: boolean
   hint?: string
   onDragStart: (field: PrintFieldDef) => void
   /** 点击或键盘回车即可插入到画布（与拖拽并行，兼顾键盘无障碍与高效排布） */
@@ -58,19 +60,21 @@ export function PalettePanel({
   )
 
   return (
-    <div className="flex w-52 shrink-0 flex-col overflow-hidden border-r bg-muted/20">
-      <div className="border-b px-4 py-3">
+    <div className={above
+      ? 'grid h-44 w-full grid-cols-[3fr_2fr] grid-rows-[auto_minmax(0,1fr)] overflow-hidden border-b bg-muted/20'
+      : 'flex w-52 shrink-0 flex-col overflow-hidden border-r bg-muted/20'}>
+      <div className={above ? 'flex flex-wrap items-center gap-x-2 px-3 py-2' : 'border-b px-4 py-3'}>
         <p className="text-sm font-medium text-foreground">字段列表</p>
         <p className="mt-0.5 text-xs text-muted-foreground">{hint ?? '拖拽或点击字段添加到画布'}</p>
       </div>
       {showLayers ? (
         <>
-          <div className="max-h-[42%] overflow-y-auto p-3 space-y-1">
+          <div className={above ? 'grid grid-cols-3 content-start gap-1 overflow-y-auto px-3 pb-2' : 'max-h-[42%] overflow-y-auto p-3 space-y-1'}>
             {fields.map(renderFieldButton)}
           </div>
           {/* 元素图层（评审 P2）：列表点击选中、上下移动调 z 序、× 删除——重叠元素不再只能「删了重加」 */}
-          <div className="flex min-h-0 flex-1 flex-col border-t border-border/60">
-            <div className="px-4 py-2.5">
+          <div className={`flex min-h-0 flex-1 flex-col border-border/60 ${above ? 'col-start-2 row-span-2 row-start-1 border-l' : 'border-t'}`}>
+            <div className={above ? 'flex flex-wrap items-center gap-x-2 px-3 py-2' : 'px-4 py-2.5'}>
               <p className="text-sm font-medium text-foreground">元素图层</p>
               <p className="mt-0.5 text-xs text-muted-foreground">越靠上越先绘制（可重叠置顶置底）</p>
             </div>

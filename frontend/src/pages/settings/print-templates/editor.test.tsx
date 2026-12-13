@@ -11,6 +11,7 @@ import { SectionVisibilityContext } from '@/components/layout/SectionVisibilityC
 import { TabPathContext } from '@/components/layout/TabPathContext'
 import { DEFAULT_LABEL_ELEMENTS } from '@/constants/printFieldDefs'
 import { useDirtyGuardStore } from '@/store/dirtyGuardStore'
+import { canvasHitAreas } from './components/editorUtils'
 import PrintTemplateEditor from './editor'
 
 const mocks = vi.hoisted(() => ({ detail: vi.fn(), sample: vi.fn(), save: vi.fn(), generation: 1, permissions: ['print.template.manage'] }))
@@ -70,6 +71,169 @@ test('已有 A4 模板加载后按实际画布列宽缩放，手动重置不随�
   await click('保存')
   expect(mocks.save).toHaveBeenCalledTimes(1)
   expect(mocks.save.mock.calls[0][0]).toMatchObject({ id: 10, type: 1, paperSize: 'A4', layout: { elements: [field] } })
+})
+
+test('小窗口优先显示 A4 纸面，用户明确开关的面板不被预览或窗口变化覆盖', async () => {
+  let width = 982
+  const measure = Object.getOwnPropertyDescriptor(Element.prototype, 'clientWidth')!.get!
+  vi.spyOn(Element.prototype, 'clientWidth', 'get').mockImplementation(function (this: Element) {
+    return this.querySelector(':scope > div > .cursor-crosshair') ? width : measure.call(this)
+  })
+  const open = (name: string) => btn(name).getAttribute('aria-expanded') === 'true'
+  const resize = (next: number) => act(() => {
+    width = next
+    window.dispatchEvent(new Event('resize'))
+  })
+  mocks.sample.mockResolvedValue({ type: 1, kind: 'sale', sourceLabel: 'SL-1', record: { orderNo: 'SL-1', items: [] } })
+  await render('/settings/print-templates/new')
+  expect(open('字段列表')).toBe(false)
+  expect(open('属性面板')).toBe(false)
+  await click('属性面板')
+  await click('预览')
+  await click('退出预览')
+  expect(open('属性面板')).toBe(true)
+  expect(open('字段列表')).toBe(false)
+  await click('字段列表')
+  expect(open('字段列表')).toBe(true)
+  expect(open('属性面板')).toBe(false)
+  await click('属性面板')
+  resize(1230)
+  expect(open('字段列表')).toBe(true)
+  expect(open('属性面板')).toBe(true)
+  resize(918)
+  expect(open('属性面板')).toBe(true)
+  expect(open('字段列表')).toBe(false)
+  const workspace = host.querySelector('.cursor-crosshair')!.parentElement!.parentElement!
+  expect(workspace.classList.contains('flex-col')).toBe(false)
+  // 同样的窗口宽度，常驻滚动条占走 16px 后不能挤小画布。
+  const column = host.querySelector('.cursor-crosshair')!.parentElement!
+  Object.defineProperty(column, 'offsetWidth', { value: column.clientWidth + 16 })
+  resize(918)
+  expect(workspace.classList.contains('flex-col')).toBe(true)
+  resize(758)
+  expect(workspace.classList.contains('flex-col')).toBe(true)
+  const properties = document.getElementById(btn('属性面板').getAttribute('aria-controls')!)
+  expect(properties?.classList.contains('order-first')).toBe(true)
+  resize(1398)
+  expect(workspace.classList.contains('flex-col')).toBe(false)
+})
+
+test('小字段可从留白点选，分隔线与邻行各自独立，预览与保存保留纸面尺寸', async () => {
+  const elements = [
+    { id: 'no', type: 'text', fieldKey: 'orderNo', label: '单据编号', y: 38, height: 6 },
+    { id: 'line', type: 'divider', fieldKey: 'divider', label: '分隔线', y: 47, height: 3 },
+    { id: 'tel', type: 'text', fieldKey: 'receiverPhone', label: '联系电话', y: 52, height: 6 },
+  ].map(e => ({ ...e, x: 10, width: 90, fontSize: 10, fontWeight: 'normal', textAlign: 'left', border: false }))
+  mocks.detail.mockResolvedValue({ ...tpl, type: 1, paperSize: 'A4', layout: { elements } })
+  mocks.sample.mockResolvedValue(null)
+  await render()
+  await click('缩小画布')
+  await click('缩小画布')
+  const nodes = [...host.querySelectorAll<HTMLElement>('[role="button"][aria-label^="元素："]')]
+  expect(nodes).toHaveLength(3)
+  const boxes = nodes.map(n => ({ top: parseFloat(n.style.top), height: parseFloat(n.style.height) }))
+  for (const [i, box] of boxes.entries()) {
+    expect(box.height).toBeGreaterThanOrEqual(24)
+    if (i > 0) expect(box.top).toBeGreaterThanOrEqual(boxes[i - 1].top + boxes[i - 1].height)
+  }
+  expect(nodes[1].firstElementChild).toHaveProperty('style.height', '12px')
+  await act(async () => { await userEvent.setup().click(nodes[1]) })
+  expect((getByRole(host, 'spinbutton', { name: '高' }) as HTMLInputElement).value).toBe('3')
+  await click('预览')
+  expect(host.querySelector('[role="button"][aria-label^="元素："]')).toBeNull()
+  await click('退出预览')
+  await click('保存')
+  expect(mocks.save.mock.calls[0][0].layout.elements).toEqual(elements)
+})
+
+test('960 宽度展开属性时，密排文字和细线能借用远侧空白，点击区不侵入相邻内容', () => {
+  // 已有销售单从标题到明细表之间最紧凑的一段，特意按倒序提供图层。
+  const rows = [[8, 10], [22, 6], [30, 6], [38, 6], [47, 3], [52, 6], [60, 6], [69, 3], [74, 100]]
+  const fields = rows.map(([y, height]) => ({ x: 10, y, width: 80, height }))
+  const scale = 3.2
+  const areas = canvasHitAreas([...fields].reverse(), scale, 210 * scale, 297 * scale).reverse()
+  for (const [i, box] of areas.entries()) {
+    const { y, height } = fields[i]
+    expect(box.height).toBeGreaterThanOrEqual(23.999)
+    expect(box.y).toBeLessThanOrEqual(y * scale + 0.001)
+    expect(box.y + box.height).toBeGreaterThanOrEqual((y + height) * scale - 0.001)
+    if (i) expect(box.y).toBeGreaterThanOrEqual(areas[i - 1].y + areas[i - 1].height - 0.001)
+  }
+})
+
+test('纸边、贴靠和故意重叠的字段不越界、不改变遮挡关系，旁边有空位时扩展窄字段', () => {
+  const box = (x: number, y: number) => ({ x, y, width: 8, height: 8 })
+  const overlap = [box(12, 15), box(15, 14)]
+  expect(canvasHitAreas(overlap, 1, 100, 100)).toEqual(overlap)
+  const [first, next, last] = canvasHitAreas([box(0, 0), box(8, 0), box(92, 92)], 1, 100, 100)
+  expect(first).toEqual({ x: 0, y: 0, width: 8, height: 24 })
+  expect(next).toEqual({ x: 8, y: 0, width: 24, height: 24 })
+  expect(last).toEqual({ x: 76, y: 76, width: 24, height: 24 })
+})
+
+test('鼠标轻点或轻微抖动不改动小数坐标，真正拖动才产生一次撤销', async () => {
+  const field = { ...DEFAULT_LABEL_ELEMENTS[8][1], id: 'precise', x: 10.4, y: 15.25, width: 24, height: 6 }
+  mocks.detail.mockResolvedValue({ ...tpl, type: 1, paperSize: 'A4', layout: { elements: [field] } })
+  mocks.sample.mockResolvedValue(null)
+  await render()
+  const node = getByRole(host, 'button', { name: /^元素：/ })
+  const pos = () => ['X', 'Y'].map(name => (getByRole(host, 'spinbutton', { name }) as HTMLInputElement).value)
+  const drag = (dx: number) => act(() => {
+    node.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, clientX: 90, clientY: 80 }))
+    if (dx) document.dispatchEvent(new MouseEvent('mousemove', { clientX: 90 + dx, clientY: 80 }))
+    document.dispatchEvent(new MouseEvent('mouseup'))
+  })
+  drag(0)
+  expect(pos()).toEqual(['10.4', '15.25'])
+  drag(1)
+  expect(pos()).toEqual(['10.4', '15.25'])
+  expect(btn('撤销').disabled).toBe(true)
+  drag(35)
+  expect(pos()[0]).toBe('17')
+  await click('撤销')
+  expect(pos()).toEqual(['10.4', '15.25'])
+  expect(btn('撤销').disabled).toBe(true)
+})
+
+test('拖动尺寸手柄和表格分栏时忽略轻微抖动及无关方向的移动', async () => {
+  const table = {
+    ...DEFAULT_LABEL_ELEMENTS[8][1], id: 'items', type: 'table', fieldKey: 'items',
+    x: 10.4, y: 15.25, width: 100, height: 40, showIndex: false, tableColumns: ['name', 'qty'],
+  }
+  mocks.detail.mockResolvedValue({ ...tpl, type: 1, paperSize: 'A4', layout: { elements: [table] } })
+  mocks.sample.mockResolvedValue(null)
+  await render()
+  const select = async () => {
+    await act(async () => { await userEvent.setup().click(getByRole(host, 'button', { name: /^元素：/ })) })
+  }
+  const drag = (selector: string, dx: number, dy: number) => act(() => {
+    host.querySelector(selector)!.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, clientX: 90, clientY: 80 }))
+    document.dispatchEvent(new MouseEvent('mousemove', { clientX: 90 + dx, clientY: 80 + dy }))
+    document.dispatchEvent(new MouseEvent('mouseup'))
+  })
+  const width = '[style*="cursor: ew-resize"]'
+  const column = '[title="拖动调整列宽"]'
+  await select()
+  drag(width, 1, 12)
+  expect(btn('撤销').disabled).toBe(true)
+  expect((getByRole(host, 'spinbutton', { name: 'X' }) as HTMLInputElement).value).toBe('10.4')
+  drag(width, 20, 0)
+  expect((getByRole(host, 'spinbutton', { name: '宽' }) as HTMLInputElement).value).toBe('104')
+  expect((getByRole(host, 'spinbutton', { name: 'X' }) as HTMLInputElement).value).toBe('10.4')
+  expect((getByRole(host, 'spinbutton', { name: 'Y' }) as HTMLInputElement).value).toBe('15.25')
+  await click('撤销')
+  await select()
+  drag(width, 600, 0)
+  expect((getByRole(host, 'spinbutton', { name: '宽' }) as HTMLInputElement).value).toBe('199.6')
+  await click('撤销')
+  await select()
+  drag(column, 2, 18)
+  expect(btn('撤销').disabled).toBe(true)
+  drag(column, 20, 0)
+  expect(host.querySelector('th')!.style.width).toBe('270px')
+  await click('撤销')
+  await click('保存')
+  expect(mocks.save.mock.calls[0][0].layout.elements).toEqual([table])
 })
 
 test('模板编辑器查看权不授予保存，撤销管理权即时隐藏保存', async () => {

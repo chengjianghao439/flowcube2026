@@ -2,14 +2,14 @@ import { getWorkspaceListPath } from '@/lib/workspaceListNavigation'
 /**
  * 打印模板编辑器
  *
- * 布局：左侧字段面板 | 中间画布（拖拽定位）| 右侧属性面板
+ * 布局：宽屏并排显示字段、画布和属性，窄屏将面板按需展开
  * 存储单位：mm（毫米），显示时乘以 MM_PX 换算为像素
  * 拖拽方式：
  *   - 从字段面板拖到画布：HTML5 drag API
  *   - 画布内移动：mouse events
  */
 
-import { useState, useRef, useEffect, useCallback, useContext, useId } from 'react'
+import { useState, useRef, useEffect, useCallback, useContext, useId, useMemo } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { QueryErrorState } from '@/components/shared/QueryErrorState'
@@ -51,7 +51,7 @@ import LabelRasterPreview from '@/components/print/LabelRasterPreview'
 import {
   MM_PX, EDITOR_ZOOM_MIN, EDITOR_ZOOM_MAX, EDITOR_ZOOM_STEP,
   PAPER_SIZES, TEMPLATE_TYPES,
-  clampEditorZoom, clampVal, isZplLabelType, cloneDefaultLabelElements,
+  canvasHitAreas, clampEditorZoom, clampVal, editorPanels, isZplLabelType, cloneDefaultLabelElements,
   makeId, mkElement, snapAxis,
   type AlignDir, type ResizeDir,
 } from './components/editorUtils'
@@ -59,6 +59,8 @@ import { LayoutNumberInput } from './components/LayoutNumberInput'
 import { PalettePanel } from './components/EditorPalettePanel'
 import { ElementNode } from './components/EditorElementNode'
 import { PropertiesPanel } from './components/EditorPropertiesPanel'
+
+const DRAG_THRESHOLD_PX = 3
 
 // ──────────────────────────────────────────────────────────────────────────
 // Main editor component
@@ -109,8 +111,10 @@ export default function PrintTemplateEditor() {
   const [selectedIds, setSelectedIds] = useState<string[]>([])
   const [previewRequested, setPreview] = useState(false)
   const preview = previewRequested || !canManage
-  const [fieldsOpen, setFieldsOpen] = useState(true)
-  const [propertiesOpen, setPropertiesOpen] = useState(true)
+  const [editorWidth, setEditorWidth] = useState(0)
+  const [showFields, setShowFields] = useState(true)
+  const [showProperties, setShowProperties] = useState(true)
+  const [compactPanel, setCompactPanel] = useState<'fields' | 'properties' | 'none'>()
   /** 画布仅影响显示与拖拽换算，不改变存库的 mm 坐标 */
   const [editorZoom, setEditorZoom] = useState(1)
   /** 用户手动缩放后暂停自适应（fit 由「适应画布」按钮/初始化触发；手动调回可再触发） */
@@ -355,19 +359,36 @@ export default function PrintTemplateEditor() {
   const canvasScale = MM_PX * editorZoom
   const canvasW = paper.w * canvasScale
   const canvasH = paper.h * canvasScale
+  const isLabel = isZplLabelType(type)
+  // 始终测整行，避免收起面板后因画布变宽立即又展开。
+  const fullWidth = paper.w * MM_PX
+  const panelMode = editorPanels(editorWidth, fullWidth, isLabel)
+  const compact = panelMode !== 'both'
+  const above = panelMode === 'above'
+  const fieldsOpen = compact ? compactPanel === 'fields' || (!compactPanel && !elements.length) : showFields
+  const propertiesOpen = compact ? compactPanel === 'properties' : showProperties
+  const panelButton = compact ? 'gap-1 px-2 aria-expanded:border-primary/60 aria-expanded:bg-primary/10' : 'h-7 w-7 p-0'
+  const hitAreas = useMemo(() => preview || isLabel ? undefined
+    : canvasHitAreas(elements, canvasScale, canvasW, canvasH), [preview, isLabel, elements, canvasScale, canvasW, canvasH])
 
   const fitCanvas = useCallback(() => {
-    if (!canvasCol || manualZoomRef.current) return
-    const available = canvasCol.clientWidth - 48 // 左右内边距及缩放取整余量
+    if (!canvasCol) return
+    const width = canvasCol.parentElement?.clientWidth
+    // Windows 常驻滚动条会占用纸面宽度。面板布局按扣除后的空间判断。
+    const scrollbar = Math.max(0, canvasCol.offsetWidth - canvasCol.clientWidth)
+    if (width) setEditorWidth(width - scrollbar)
+    if (manualZoomRef.current) return
+    const available = canvasCol.clientWidth - (compact ? 24 : 48) // 左右内边距及缩放取整余量
     if (available <= 0) return
-    setEditorZoom(Math.min(1, clampEditorZoom(available / (paper.w * MM_PX))))
-  }, [canvasCol, paper.w])
+    setEditorZoom(Math.min(1, clampEditorZoom(available / fullWidth)))
+  }, [canvasCol, compact, fullWidth])
 
   useEffect(() => {
     if (!canvasCol || !active) return
     fitCanvas()
     const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(fitCanvas)
     observer?.observe(canvasCol)
+    if (canvasCol.parentElement) observer?.observe(canvasCol.parentElement)
     window.addEventListener('resize', fitCanvas)
     return () => { observer?.disconnect(); window.removeEventListener('resize', fitCanvas) }
   }, [active, canvasCol, fitCanvas])
@@ -667,6 +688,7 @@ export default function PrintTemplateEditor() {
 
     snapshot()
     const newEl = mkElement(field, xMm, yMm, isZplLabelType(type))
+    if (compact) setCompactPanel('fields')
     setElements(prev => [...prev, newEl])
     setSelectedIds([newEl.id])
   }
@@ -681,13 +703,14 @@ export default function PrintTemplateEditor() {
     const yMm = Math.round(clampVal(Math.min(paper.h / 4, 12) + offset, 2, Math.max(2, paper.h - defH)))
     snapshot()
     const newEl = mkElement(field, xMm, yMm, isZplLabelType(type))
+    if (compact) setCompactPanel('fields')
     setElements(prev => [...prev, newEl])
     setSelectedIds([newEl.id])
   }
 
   // ── Element mouse-drag (move) ────────────────────────────────
   function handleElementMouseDown(e: React.MouseEvent, el: TemplateElement) {
-    if (preview) return
+    if (preview || e.button !== 0) return
     e.preventDefault()
     e.stopPropagation()
 
@@ -716,9 +739,12 @@ export default function PrintTemplateEditor() {
     let moved = false
 
     function onMouseMove(me: MouseEvent) {
+      const dx = me.clientX - dragStartMouse.current.x
+      const dy = me.clientY - dragStartMouse.current.y
+      if (!moved && Math.max(Math.abs(dx), Math.abs(dy)) < DRAG_THRESHOLD_PX) return
       if (!moved) { moved = true; snapshot() }
-      const dxMm = (me.clientX - dragStartMouse.current.x) / canvasScale
-      const dyMm = (me.clientY - dragStartMouse.current.y) / canvasScale
+      const dxMm = dx / canvasScale
+      const dyMm = dy / canvasScale
       const gx: number[] = [], gy: number[] = []
       const moves = new Map<string, { x: number; y: number }>()
       for (const [id, start] of startPositions) {
@@ -738,11 +764,10 @@ export default function PrintTemplateEditor() {
 
     function onMouseUp() {
       setGuides({ x: [], y: [] })
-      // clamp to canvas bounds 并归整到整数 mm（与 resize 一致）
-      setElements(prev => prev.map(e => {
+      // 只有实际拖动才归整坐标，单击选中不能改写原来的小数毫米。
+      if (moved) setElements(prev => prev.map(e => {
         if (!startPositions.has(e.id)) return e
-        const c = clampEl(e)
-        return { ...c, x: Math.round(c.x), y: Math.round(c.y) }
+        return clampEl({ ...e, x: Math.round(e.x), y: Math.round(e.y) })
       }))
       draggingElId.current = null
       document.removeEventListener('mousemove', onMouseMove)
@@ -764,7 +789,7 @@ export default function PrintTemplateEditor() {
    * 其余显式列宽保持不变；未显式指定的列均分剩余宽度（与属性面板/打印端同一口径）。
    */
   function handleColumnResizeStart(e: React.MouseEvent, tableId: string, colKey: string) {
-    if (preview) return
+    if (preview || e.button !== 0) return
     e.preventDefault()
     e.stopPropagation()
     const tableEl = elementsRef.current.find(el => el.id === tableId)
@@ -785,8 +810,10 @@ export default function PrintTemplateEditor() {
     let moved = false
 
     function onMouseMove(me: MouseEvent) {
+      const dx = me.clientX - startX
+      if (!moved && Math.abs(dx) < DRAG_THRESHOLD_PX) return
       if (!moved) { moved = true; snapshot() }
-      const dxMm = (me.clientX - startX) / canvasScale
+      const dxMm = dx / canvasScale
       const newW = Math.max(3, Math.min(tableEl!.width, initW + dxMm)) // 3mm 下限，不超表总宽
       setElements(prev => prev.map(p => p.id === tableId ? {
         ...p,
@@ -806,7 +833,7 @@ export default function PrintTemplateEditor() {
   }
 
   function handleResizeMouseDown(e: React.MouseEvent, el: TemplateElement, dir: ResizeDir) {
-    if (preview) return
+    if (preview || e.button !== 0) return
     e.preventDefault()
     e.stopPropagation()
     setSelectedIds([el.id])
@@ -817,9 +844,12 @@ export default function PrintTemplateEditor() {
     let moved = false
 
     function onMouseMove(me: MouseEvent) {
+      const dx = dir === 'n' || dir === 's' ? 0 : me.clientX - startMouse.x
+      const dy = dir === 'w' || dir === 'e' ? 0 : me.clientY - startMouse.y
+      if (!moved && Math.max(Math.abs(dx), Math.abs(dy)) < DRAG_THRESHOLD_PX) return
       if (!moved) { moved = true; snapshot() }
-      const dxMm = (me.clientX - startMouse.x) / canvasScale
-      const dyMm = (me.clientY - startMouse.y) / canvasScale
+      const dxMm = dx / canvasScale
+      const dyMm = dy / canvasScale
       let x = s.x, y = s.y, w = s.w, h = s.h
       if (dir.includes('e')) w = s.w + dxMm
       if (dir.includes('s')) h = s.h + dyMm
@@ -831,10 +861,10 @@ export default function PrintTemplateEditor() {
       // 不越出画布边界
       if (x < 0) { w += x; x = 0 }
       if (y < 0) { h += y; y = 0 }
-      if (x + w > paper.w) w = paper.w - x
-      if (y + h > paper.h) h = paper.h - y
-      // 吸附到 1mm 整数
-      const rx = Math.round(x), ry = Math.round(y), rw = Math.round(w), rh = Math.round(h)
+      // 仅将实际调整过的值吸附到 1mm，拉右边时仍须保留左上角的小数坐标。
+      const rx = x === s.x ? x : Math.round(x), ry = y === s.y ? y : Math.round(y)
+      const rw = w === s.w ? w : Math.min(Math.round(w), paper.w - rx)
+      const rh = h === s.h ? h : Math.min(Math.round(h), paper.h - ry)
       setElements(prev => prev.map(p => p.id === id ? { ...p, x: rx, y: ry, width: rw, height: rh } : p))
     }
     function onMouseUp() {
@@ -926,15 +956,15 @@ export default function PrintTemplateEditor() {
           {!preview && (
             <div className="flex items-center gap-1">
               <div className="flex items-center gap-0.5" role="group" aria-label="编辑器面板">
-                <Button type="button" size="sm" variant="ghost" className="h-7 w-7 p-0"
+                <Button type="button" size="sm" variant={compact ? 'outline' : 'ghost'} className={panelButton}
                   aria-expanded={fieldsOpen} aria-controls={fieldsPanelId} aria-label="字段列表" title={fieldsOpen ? '收起字段列表' : '展开字段列表'}
-                  onClick={() => setFieldsOpen(open => !open)}>
-                  <PanelLeft className="size-4" />
+                  onClick={() => compact ? setCompactPanel(fieldsOpen ? 'none' : 'fields') : setShowFields(!fieldsOpen)}>
+                  <PanelLeft className="size-4" />{compact && '字段列表'}
                 </Button>
-                <Button type="button" size="sm" variant="ghost" className="h-7 w-7 p-0"
+                <Button type="button" size="sm" variant={compact ? 'outline' : 'ghost'} className={panelButton}
                   aria-expanded={propertiesOpen} aria-controls={propertiesPanelId} aria-label="属性面板" title={propertiesOpen ? '收起属性面板' : '展开属性面板'}
-                  onClick={() => setPropertiesOpen(open => !open)}>
-                  <PanelRight className="size-4" />
+                  onClick={() => compact ? setCompactPanel(propertiesOpen ? 'none' : 'properties') : setShowProperties(!propertiesOpen)}>
+                  <PanelRight className="size-4" />{compact && '属性面板'}
                 </Button>
               </div>
 
@@ -1158,11 +1188,12 @@ export default function PrintTemplateEditor() {
           </div>
         </div>
 
-        <div className="flex min-h-0 flex-1 overflow-hidden">
+        <div className={`flex min-h-0 flex-1 overflow-hidden ${above ? 'flex-col' : ''}`}>
           {!preview && (
             <div id={fieldsPanelId} className={fieldsOpen ? 'flex min-h-0 shrink-0' : 'hidden'}>
               <PalettePanel
                 fields={paletteFields}
+                above={above}
                 hint={isZplLabelType(type) ? '拖拽或点击添加条码/文字' : undefined}
                 onDragStart={handlePaletteDragStart}
                 onInsertField={handlePaletteInsert}
@@ -1194,7 +1225,7 @@ export default function PrintTemplateEditor() {
           )}
 
           <div
-            className="flex min-h-0 min-w-0 flex-1 flex-col overflow-auto bg-muted/30 p-4 gap-3"
+            className={`flex min-h-0 min-w-0 flex-1 flex-col overflow-auto bg-muted/30 py-4 gap-3 ${compact ? 'px-2' : 'px-4'}`}
             ref={setCanvasCol}
           >
             <div className="mx-auto flex max-w-full flex-wrap items-center justify-center gap-2 text-xs text-muted-foreground" role="status">
@@ -1242,7 +1273,7 @@ export default function PrintTemplateEditor() {
                 setMarqueeActive(false)
                 const rect = e.currentTarget.getBoundingClientRect()
                 const x = e.clientX - rect.left, y = e.clientY - rect.top
-                if (!active || preview || Math.max(Math.abs(x - start.x), Math.abs(y - start.y)) < 3) return
+                if (!active || preview || Math.max(Math.abs(x - start.x), Math.abs(y - start.y)) < DRAG_THRESHOLD_PX) return
                 marqueeJustSelectingRef.current = true
                 const left = Math.min(start.x, x) / canvasScale, right = Math.max(start.x, x) / canvasScale
                 const top = Math.min(start.y, y) / canvasScale, bottom = Math.max(start.y, y) / canvasScale
@@ -1303,10 +1334,11 @@ export default function PrintTemplateEditor() {
                 />
               )}
               {(!isZplLabelType(type) || !previewRequested) && (
-                elements.map(el => (
+                elements.map((el, index) => (
                   <ElementNode
                     key={el.id}
                     el={el}
+                    hitArea={hitAreas?.[index]}
                     selected={selectedIds.includes(el.id)}
                     preview={preview}
                     previewData={previewData}
@@ -1354,7 +1386,7 @@ export default function PrintTemplateEditor() {
               {elements.length === 0 && (
                 <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 text-neutral-500 pointer-events-none">
                   <Table2 className="size-10" />
-                  <p className="text-sm">{preview || fieldsOpen ? '从左侧拖拽字段到这里' : '展开字段列表后拖入字段'}</p>
+                  <p className="text-sm">{preview ? '暂无字段' : !fieldsOpen ? '展开字段列表后拖入字段' : above ? '从上方拖拽字段到这里' : '从左侧拖拽字段到这里'}</p>
                 </div>
               )}
             </div>
@@ -1365,9 +1397,10 @@ export default function PrintTemplateEditor() {
           </div>
 
           {!preview && (
-            <div id={propertiesPanelId} className={propertiesOpen ? 'flex min-h-0 shrink-0' : 'hidden'}>
+            <div id={propertiesPanelId} className={propertiesOpen ? `flex min-h-0 shrink-0 ${above ? 'order-first' : ''}` : 'hidden'}>
               <PropertiesPanel
                 key={selected?.id}
+                panelMode={panelMode}
                 el={selected}
                 multiCount={selectedIds.length}
                 isLabel={isZplLabelType(type)}
