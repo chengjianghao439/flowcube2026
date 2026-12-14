@@ -113,7 +113,7 @@ git commit -m "release: 发布 v<version> — <一句话主题>"
 ```bash
 npm run release:prod
 ```
-入口核实本地 HEAD 与 GitHub main 相等并预检 CI SSH 可信主机键；**默认走纯云端直传模式**（不校验本机代理、不依赖 `flowcube-prod` SSH 别名、不启动 `local-release-relay.py`）。通过后显式触发网页和 PDA，由 GitHub Actions 通过服务器 HTTPS 直拉（15 秒低速熔断）或 WireGuard 分片 SCP 完成全部产物交付，再等待同 SHA 的 Tests、Security、Browser、PDA 和桌面验证构建，自动打 tag、等待桌面正式发布并核对线上三端 12/12。触发结果不明时保留原运行，不自动重发。若本机中途断网或休眠中断，可通过 `npm run release:prod -- --resume --browser-run-id=<网页ID> --pda-run-id=<PDA ID>` 断点续跑（不重复触发工作流，且远端同 SHA tag 幂等跳过重推）。发版验收后可运行 `bash scripts/prod-disk-audit.sh` 单连接只读盘点镜像与磁盘基线。代码修复本身不构成推送/发版授权。
+入口核实本地 HEAD 与 GitHub main 相等并预检 CI SSH 可信主机键；**默认走纯云端直传模式**（不校验本机代理、传包不依赖 `flowcube-prod` SSH 别名、不启动 `local-release-relay.py`）。通过后显式触发网页和 PDA，由 GitHub Actions 通过服务器 HTTPS 直拉（15 秒低速熔断）或 WireGuard 分片 SCP 完成全部产物交付，再等待同 SHA 的 Tests、Security、Browser、PDA 和桌面验证构建，自动打 tag、等待桌面正式发布并核对线上三端 12/12。触发结果不明时保留原运行，不自动重发。若本机中途断网或休眠中断，可通过 `npm run release:prod -- --resume --browser-run-id=<网页ID> --pda-run-id=<PDA ID>` 断点续跑（不重复触发工作流，且远端同 SHA tag 幂等跳过重推）。发版验收后可运行 `bash scripts/prod-disk-audit.sh` 单连接只读盘点镜像与磁盘基线。代码修复本身不构成推送/发版授权。
 
 **应急本地中转（按需启用）**：仅当跨境直传及 WireGuard 分片 SCP 连续故障时，才显式以 `FLOWCUBE_USE_LOCAL_RELAY=1 npm run release:prod` 启用本机代理中转（需提供 `HTTPS_PROXY`/`FLOWCUBE_RELAY_PROXY` 与 `flowcube-prod` 别名，中转期间保持本机在线并由入口自动收尾）。中转下载 GitHub 原 artifact ZIP；大分段连续失败后仅把该分段缩为 256 KiB 子区间，保留其他已成功分段，最后检查归档摘要与唯一文件，SSH 交付后由服务器再次核对 runner 的原包大小/SHA-256。保留完整门禁和停写收尾窗口，不设固定 15 分钟目标。
 
@@ -129,7 +129,12 @@ npm run release:prod
   唯独 PDA 一直停在上一版而无人发现。
 - 桌面端：用装有旧版的 Windows 设备走一次更新并核对重启后的版本。验收后台下载逻辑时，起点客户端需包含新更新器，再用更高版本的可信 HTTPS 测试安装包验证进度、取消、稍后、未保存表单保护、UAC 取消重试与「重启升级」。
 
+发布及可选中转成功后，确认临时工作树和分支收尾的实际结果。按 `docs/RELEASE.md` 的「发布工作树收尾」核对本机私有恢复清单、工作树和 GitHub 引用。保留未合并、开放申请、受保护、占用或有本地材料的对象。不得为补做清理重复发版。
+
 ### 7. 记录结果与性能
+
+- 每次 `release:prod` 全部验收成功后自动使用 `flowcube-prod` 完成镜像收尾。按 `docs/DEPLOY.md`「发布成功后的镜像与磁盘收尾」保留当前和上一正式版前后端及其他必要镜像。无引用且身份明确的其余旧应用镜像已获长期永久删除授权，逐个低优先级处理，单镜像可超 200 MB，不逐次询问。异常即停，禁止扩大范围。
+- 核对 `output/release-v<版本>/image-retention-*.jsonl`，在结果中记录保留、删除、未完成原因、空间净增和健康复核。清理告警与发布状态分开，未完成时不要重发、强删或把告警写成清理成功。
 
 - 将完整应用 SHA、tag、PDA versionCode、各工作流 run ID、线上镜像 revision、清单及安装包摘要核验写入本版结果文档。工具修复提交与应用发布提交分别记录。
 - 分开报告「正常一次成功」「失败后恢复完成」「尚未完成」。原失败运行不删除、不当成成功；CI/线上下载验收与 Windows/PDA 真机安装、更新弹窗验收分别说明。

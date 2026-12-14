@@ -164,3 +164,11 @@ if [ -n "$RELAY_PID" ]; then
   fi
   RELAY_PID=""
 fi
+
+# 仅三端验收及可选中转全部成功后执行。运维收尾未完成时告警，不重发已上线的版本。
+if ! FLOWCUBE_VERIFIED_SHA="$GITHUB_SHA" node scripts/release-image-retention.cjs; then
+  echo '!! 三端发布已成功，镜像清理未完成。请核对盘点记录与服务器状态，不要重发或强制清理。' >&2
+fi
+if ! FLOWCUBE_VERIFIED_SHA="$GITHUB_SHA" node scripts/release-git-retention.cjs; then
+  echo '!! 三端发布已成功，工作树或分支清理未完成。请核对收尾记录，不要重复发布。' >&2
+fi

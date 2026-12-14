@@ -336,6 +336,12 @@ jobs:
       - name: 发布工具回归 — Release 附件上传（超时/重试/落地校验）与发版后线上核对
         run: npm run test:release-tooling
 
+      - name: 发布成功后的历史镜像保留与清理（离线）
+        run: npm run test:release-images
+
+      - name: 发布后工作树和分支清理（本地隔离仓库）
+        run: npm run test:release-git
+
       # backend/downloads 已废弃：.gitignore 挡住普通提交，但 `git add -f` 仍能把安装包塞进仓库，
       # 守卫只看 git 视角，所以必须在这里真的跑一次。
       - name: 发布工具回归 — 废弃的 backend/downloads 不得提交发布文件
