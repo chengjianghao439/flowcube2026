@@ -1414,3 +1414,11 @@ bash scripts/with-dev-env.sh npm --prefix frontend run test:unit -- src/lib/pdaC
 `npm --prefix frontend run test:unit -- src/api/client.session.test.tsx src/api/pda-session.test.ts src/router/index.test.tsx src/components/layout/WorkspaceTabs.keyboard.test.tsx` 覆盖切服、并发换票、原生票据持久化、令牌轮换、账套与导航。PDA 作业回归使用 `npm --prefix frontend run test:unit -- src/pages/pda src/hooks/useCriticalPdaAction.recovery.test.tsx src/hooks/usePendingRequests.test.tsx`。其中 `src/pages/pda/split.recovery.test.tsx` 覆盖拆分旧记录、两服同号作业与窗口同时占位。以进程内模拟设备事件和原始回执验证待确认作业，真实扫码、打印和出纸另行验收。
 
 `npm --prefix frontend run test:unit -- src/pages/permissions src/pages/stockcheck src/pages/settings/print-templates/editor.test.tsx src/pages/accounting/invoices src/pages/logistics src/pages/transfer src/pages/picking-waves src/pages/reports` 验证 ERP 表单、画布、角色操作入口及报表。上述单测均由现有前端 Tests CI 自动发现。用独立 MySQL 运行 `npm run smoke:sale-adjustment` 复核实际改单回执与重复确认。实盘零、并发冲突、同仓接续和落账见 `npm run smoke:inventory-pda-boundary`。
+
+## 依赖管理
+
+1. 常规版本由 Dependabot 按月检查后端、前端和桌面端的 npm 清单，提交到 main 的合并申请。保持 GitHub Dependabot alerts 开启，安全扫描继续在合并申请、主线推送和每周运行。用 `gh api -i repos/{owner}/{repo}/vulnerability-alerts` 核对开关（204 表示开启）。权限不足或服务不可用时记录待核实，不能当作无告警。
+2. 严重和高危告警立即核实影响范围、现用版本和可用补丁，优先修复。中低危也要记录用途、受影响路径和复查时点。区分生产依赖、构建和测试工具。优先采用兼容补丁。跨大版本须说明实际收益、兼容性和回退办法，独立验收。暂缓项下月复核，出现安全告警时提前处理。
+3. 先核对正式版与主线的清单、锁文件及申请的确切提交。分别在三个包目录执行 `npm ci` 与 `npm audit`，检查实际安装版本、间接依赖和安全公告。禁止通过强制安装、跳过依赖约束或放宽测试消除失败。运行 `npm run test:dependency-policy` 和受影响端的 lint、类型、单元、构建和安全检查。
+4. 打印依赖跑 `test:label`、`test:print`、`smoke:print-queue`、`smoke:print-template-preview`，检查中文、条码、Logo 和纸张尺寸，实际出纸单独验收。库存和数据库用独立实例验证首次连接、迁移和重连，跑 `smoke:mainline`、`smoke:concurrency-guards` 和相关业务回归。桌面下载与安装包依赖跑 `test:builder-download-compat` 并核实 Windows 构建。命令均用 `npm run`，本地数据库回归遵照本页独立测试库规则。
+5. 禁止机器人自动合并或发版。按授权人工核对最新提交的测试及安全门禁，同批变更仍须组合验证。升级合入后随正常版本发布，合并不触发正式发布。逐项核实过期、重复或已被兼容修复取代的申请，核对分支头、独有改动及其他引用后关闭，按发布收尾规则清理。申请仍对应有效问题时保留并记录原因，不能只凭年龄或测试失败删除。

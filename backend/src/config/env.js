@@ -1,3 +1,5 @@
+const { mysqlAuth } = require('./mysqlAuth')
+
 function readString(name, options = {}) {
   const { defaultValue = '', required = false, allowEmpty = false } = options
   const raw = process.env[name]
@@ -47,6 +49,7 @@ const env = {
   NODE_ENV,
   IS_PROD,
   PORT: readInt('PORT', { defaultValue: 3000 }),
+  DB_AUTH_OPTIONS: mysqlAuth(),
   DB_HOST: readString('DB_HOST', { defaultValue: '127.0.0.1' }),
   DB_PORT: readInt('DB_PORT', { defaultValue: 3306 }),
   DB_USER: readString('DB_USER', { defaultValue: 'flowcube' }),

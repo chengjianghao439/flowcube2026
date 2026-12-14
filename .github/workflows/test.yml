@@ -342,6 +342,9 @@ jobs:
       - name: 发布后工作树和分支清理（本地隔离仓库）
         run: npm run test:release-git
 
+      - name: 依赖更新策略与数据库认证
+        run: npm run test:dependency-policy
+
       # backend/downloads 已废弃：.gitignore 挡住普通提交，但 `git add -f` 仍能把安装包塞进仓库，
       # 守卫只看 git 视角，所以必须在这里真的跑一次。
       - name: 发布工具回归 — 废弃的 backend/downloads 不得提交发布文件
@@ -507,6 +510,14 @@ jobs:
       APP_UPDATE_DOWNLOADS_DIR: /tmp/flowcube-downloads
 
     steps:
+      - name: 从本任务 MySQL 容器读取认证公钥
+        env:
+          MYSQL_CONTAINER: ${{ job.services.mysql.id }}
+        run: |
+          set -eo pipefail
+          key=$(docker exec "$MYSQL_CONTAINER" cat /var/lib/mysql/public_key.pem | base64 -w0)
+          test -n "$key"
+          echo "DB_SERVER_PUBLIC_KEY_BASE64=$key" >> "$GITHUB_ENV"
       - name: Checkout
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
 
@@ -593,6 +604,14 @@ jobs:
       DB_NAME: flowcube_qa_roles_test
       APP_UPDATE_DOWNLOADS_DIR: /tmp/flowcube-qa-role-downloads
     steps:
+      - name: 从本任务 MySQL 容器读取认证公钥
+        env:
+          MYSQL_CONTAINER: ${{ job.services.mysql.id }}
+        run: |
+          set -eo pipefail
+          key=$(docker exec "$MYSQL_CONTAINER" cat /var/lib/mysql/public_key.pem | base64 -w0)
+          test -n "$key"
+          echo "DB_SERVER_PUBLIC_KEY_BASE64=$key" >> "$GITHUB_ENV"
       - name: Checkout
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
       - name: Setup Node 22
@@ -644,6 +663,14 @@ jobs:
       APP_UPDATE_DOWNLOADS_DIR: /tmp/flowcube-downloads
 
     steps:
+      - name: 从本任务 MySQL 容器读取认证公钥
+        env:
+          MYSQL_CONTAINER: ${{ job.services.mysql.id }}
+        run: |
+          set -eo pipefail
+          key=$(docker exec "$MYSQL_CONTAINER" cat /var/lib/mysql/public_key.pem | base64 -w0)
+          test -n "$key"
+          echo "DB_SERVER_PUBLIC_KEY_BASE64=$key" >> "$GITHUB_ENV"
       - name: Checkout
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
 
@@ -1043,6 +1070,14 @@ jobs:
       JWT_SECRET: flowcube_ci_test_jwt_secret_0123456789_abcdef
       APP_UPDATE_DOWNLOADS_DIR: /tmp/flowcube-downloads
     steps:
+      - name: 从本任务 MySQL 容器读取认证公钥
+        env:
+          MYSQL_CONTAINER: ${{ job.services.mysql.id }}
+        run: |
+          set -eo pipefail
+          key=$(docker exec "$MYSQL_CONTAINER" cat /var/lib/mysql/public_key.pem | base64 -w0)
+          test -n "$key"
+          echo "DB_SERVER_PUBLIC_KEY_BASE64=$key" >> "$GITHUB_ENV"
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
@@ -1079,6 +1114,14 @@ jobs:
       JWT_SECRET: flowcube_ci_test_jwt_secret_0123456789_abcdef
       APP_UPDATE_DOWNLOADS_DIR: /tmp/flowcube-downloads
     steps:
+      - name: 从本任务 MySQL 容器读取认证公钥
+        env:
+          MYSQL_CONTAINER: ${{ job.services.mysql.id }}
+        run: |
+          set -eo pipefail
+          key=$(docker exec "$MYSQL_CONTAINER" cat /var/lib/mysql/public_key.pem | base64 -w0)
+          test -n "$key"
+          echo "DB_SERVER_PUBLIC_KEY_BASE64=$key" >> "$GITHUB_ENV"
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:

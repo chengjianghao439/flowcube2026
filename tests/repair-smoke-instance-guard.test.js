@@ -460,6 +460,10 @@ if (cmd === 'inspect') {
 }
 if (cmd === 'exec') {
   const sql = rest.join(' ')
+  if (rest.at(-1) === '/var/lib/mysql/public_key.pem') {
+    if (!st.authenticated || !findCtr(rest[1])) process.exit(1)
+    process.stdout.write('synthetic-public-key'); process.exit(0)
+  }
   if (sql.includes('mysqldump')) {
     process.stdout.write('-- synthetic local test database\\n')
     process.exit(Number(process.env.FC_STUB_DUMP_RC))

@@ -72,6 +72,7 @@ async function main() {
   const files = fs.readdirSync(dir).filter(f => f.endsWith('.sql')).sort()
 
   const conn = await mysql2.createConnection({
+    ...env.DB_AUTH_OPTIONS,
     host: env.DB_HOST, port: env.DB_PORT, user: env.DB_USER,
     password: env.DB_PASSWORD, database: env.DB_NAME,
   })

@@ -1,0 +1,59 @@
+'use strict'
+
+const assert = require('node:assert/strict')
+const fs = require('node:fs')
+const { generateKeyPairSync } = require('node:crypto')
+const { test } = require('node:test')
+const { load } = require('../frontend/node_modules/js-yaml')
+const { mysqlAuth } = require('../backend/src/config/mysqlAuth')
+
+function checkUpdates(config) {
+  const updates = config.updates.filter(item => item['package-ecosystem'] === 'npm')
+  assert.deepEqual(updates.map(item => item.directory).sort(), ['/backend', '/desktop', '/frontend'])
+  for (const item of updates) {
+    assert.equal(item.schedule.interval, 'monthly')
+    assert.equal(item['target-branch'], 'main')
+    assert.ok(item['open-pull-requests-limit'] > 0)
+  }
+}
+
+function checkWorkflows(files) {
+  const security = files['security-scan.yml']
+  assert.ok(security.on.schedule.length && security.on.pull_request.branches.includes('main'))
+  assert.ok(security.on.push.branches.includes('main') && security.jobs['npm-audit'])
+  for (const [name, workflow] of Object.entries(files)) {
+    // 检查工作流步骤，不把 YAML 中的说明和注释当成命令。
+    for (const job of Object.values(workflow.jobs)) {
+      for (const step of job.steps || []) {
+        const cmd = (step.run || '').split('\n').filter(line => !/^\s*#/.test(line)).join('\n')
+        assert.doesNotMatch(step.uses || '', /enable-pull-request-automerge|dependabot-auto-merge/i, name)
+        assert.doesNotMatch(cmd, /\bgh\s+pr\s+merge\b|enablePullRequestAutoMerge|\.pulls\.merge\s*\(/, name)
+      }
+    }
+  }
+}
+
+test('三个包按月检查，保留定时和合并安全检查，工作流不自动合入申请', () => {
+  const read = file => load(fs.readFileSync('.github/' + file, 'utf8'))
+  const updates = read('dependabot.yml')
+  checkUpdates(updates)
+  updates.updates[0].schedule.interval = 'weekly'
+  assert.throws(() => checkUpdates(updates), assert.AssertionError)
+  const files = Object.fromEntries(fs.readdirSync('.github/workflows').filter(f => /\.ya?ml$/.test(f))
+    .map(f => [f, read('workflows/' + f)]))
+  checkWorkflows(files)
+  files['bad.yml'] = { jobs: { bad: { steps: [{ run: 'gh pr merge --auto' }] } } }
+  assert.throws(() => checkWorkflows(files), assert.AssertionError)
+})
+
+test('公钥缺失不放宽驱动安全默认值，仅接受合规的 RSA 公钥，兼容 MySQL 8 文件末尾的 NUL', () => {
+  const config = pem => mysqlAuth({ DB_SERVER_PUBLIC_KEY_BASE64: Buffer.from(pem).toString('base64') })
+  const { publicKey, privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 })
+  const pem = publicKey.export({ type: 'spki', format: 'pem' })
+  assert.deepEqual(mysqlAuth({}), {})
+  for (const suffix of ['', '\0']) assert.deepEqual(config(pem + suffix), { serverPublicKey: pem })
+  for (const invalid of [pem + 'bad', 'malformed', privateKey.export({ type: 'pkcs8', format: 'pem' }),
+    generateKeyPairSync('ed25519').publicKey.export({ type: 'spki', format: 'pem' })]) {
+    assert.throws(() => config(invalid), /认证公钥格式无效/)
+  }
+})
