@@ -4,6 +4,8 @@
 
 ## 原则
 
+重大版本发布前必须对候选提交执行 `npm run rules:check` 并按[规则复查](project-working-guide.md#规则复查)记录人工核对结论。检查失败停止发布。合入、月检均不触发正式发布。
+
 - **GitHub `main` 分支为唯一事实源**；未推送的本地提交不得作为正式发布构建依据。
 - 桌面包构建前会执行 `scripts/git-sync-check.sh`（见 `desktop/package.json` 的 `prebuild`）。
 

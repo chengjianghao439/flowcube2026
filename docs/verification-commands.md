@@ -14,6 +14,22 @@
 
 现行财务范围参见[财务与权限规范](finance-permission-time.md)。迁移 319 后保留日常账款、资金和发票跟踪，原总账、凭证、结账、跨期补录及对应专项已退役。原始测试记录只供追溯。
 
+## 按任务选命令
+
+按本次影响选择所有相关行。涉及高风险操作先做最小正反验证，交付前核对[交付核对](project-working-guide.md#交付核对)要求。以下名称均在仓库根目录用 npm run 调用。
+
+| 影响 | 相关命令 |
+|---|---|
+| 库存、状态、并发主链路 | `smoke:mainline`、`smoke:concurrency-guards`、`smoke:p0-regression`、`smoke:p1-regression`、`smoke:fulfillment-credit`、`test:integration` |
+| 销售改单、预计库存 | `smoke:sale-adjustment`、`smoke:atp` |
+| 财务、发票 | `smoke:finance`、`test:accounting`、`test:loop-closure-guards` |
+| 退款、处置、授信 | `smoke:refund-orders`、`smoke:disposal`、`smoke:credit-outbound` |
+| 权限、设备 | `test:permissions`、`smoke:warehouse-scope`、`smoke:pda-device-session` |
+| 打印、标签 | `test:label`、`test:print`、`test:print-purge`、`smoke:print-queue`、`smoke:print-template-preview` |
+| 报表、开票 | `smoke:reports`、`smoke:reports-values`、`smoke:warehouse-ops`、`smoke:invoice-quota` |
+
+结合[独立测试库](#独立测试库)、[桌面端专项](#桌面端专项)、[分区打印专项](#分区打印专项)、[资金操作专项](#资金操作专项)及[仓库守卫索引](#仓库守卫索引)核对前置条件与环境。日期章节只用于查找历史依据。
+
 ## 两端界面复验
 
 - 打印模板编辑专项可运行 `npm --prefix frontend run test:unit -- src/pages/settings/print-templates/editor.test.tsx`，已纳入前端单测。在隔离环境用 1024 × 600 窗口分别打开浅色、深色的新建和已有 A4 销售单模板，再检查重置后适应、缩小一档和退出预览。逐个点选纸面字段，核对选中项、坐标和撤销记录。用 800、960、1024、1280、1440 像素宽度切换字段与属性，检查自动适应时纸面宽度及密排细线。另用测试副本验证轻微抖动、框选拖动、修改列宽、撤销及带小数坐标的保存重开。
@@ -110,6 +126,8 @@
 
 
 ## 仓库守卫索引
+
+- `npm run rules:check` 在前后端安装锁定依赖后运行。覆盖根规则、业务红线、主题入口、门禁接线、依赖审计、主线复核与反例。无需连接数据库。仅检查规则正文和引用可运行 `npm run test:agents-md-guard`。涉及保护变动时按[规则复查](project-working-guide.md#规则复查)记录依据。
 
 - 本机测试库的到期、归属和误删保护运行 `npm run test:local-test-db`。容器、卷、失败归档与启动钩子分别由 `npm run test:repair-smoke-instance-guard`、`npm run test:mysql8-dev-script` 验证。
 

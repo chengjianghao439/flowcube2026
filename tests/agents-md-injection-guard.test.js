@@ -13,6 +13,9 @@ const { execFileSync } = require('node:child_process')
 const fs = require('node:fs')
 const path = require('node:path')
 
+const { createHash } = require('node:crypto')
+const protectedRules = require('./fixtures/project-rules.json')
+const DETAILS = 'docs/business-red-lines.md'
 const ROOT = path.resolve(__dirname, '..')
 const PROJECT_BUDGET_BYTES = 32 * 1024
 const ARCHIVE = 'docs/agents-md-archive-2026-09-18.md'
@@ -65,15 +68,16 @@ function projectDirectories(files) {
 }
 
 function checkAgentsCodeAndScriptRefs(text, files, scripts, problems) {
-  const fileSet = new Set(files)
+  const present = files.filter(file => fs.existsSync(path.join(ROOT, file)))
+  const fileSet = new Set(present)
   const codeRefs = new Set()
   for (const match of text.matchAll(/`([A-Za-z0-9_./-]+\.(?:js|cjs|mjs|ts|tsx|sh|sql|yml))`/g)) {
     const ref = match[1]
     if (ref.startsWith('/')) continue
     codeRefs.add(ref)
     const exists = fs.existsSync(path.join(ROOT, ref))
-      || fileSet.has(ref)
-      || files.some(f => f.endsWith(`/${ref}`))
+      || fileSet.has('backend/src/' + ref)
+      || (!ref.includes('/') && present.some(f => f.endsWith('/' + ref)))
     if (!exists) {
       problems.push(`AGENTS.md 引用的源码/测试路径不存在：${ref}`)
     }
@@ -108,17 +112,35 @@ function checkInstructionChains(directories, problems) {
   }
 }
 
-function checkGuideLinks(problems) {
-  const guide = path.join(ROOT, WORK_GUIDE)
+function checkProtected(source, text, problems) {
+  const rules = Object.entries(protectedRules[source])
+  if (!rules.length || /<!--|^\s*(?:```|~~~)|<(?:details|pre|script|style)\b/im.test(text)) {
+    problems.push(source + ' 受保护条款不得隐藏或为空')
+  }
+  const hashes = new Map()
+  for (const line of text.split(/\r?\n/)) {
+    const hash = createHash('sha256').update(line).digest('hex')
+    hashes.set(hash, (hashes.get(hash) || 0) + 1)
+  }
+  for (const [name, hash] of rules) {
+    if (hashes.get(hash) !== 1) problems.push(source + ' 条款删除、重复或变动，须独立复核 ' + name)
+  }
+}
+
+function checkGuideLinks(source, problems) {
+  const guide = path.join(ROOT, source)
   if (!fs.existsSync(guide)) return
   const text = fs.readFileSync(guide, 'utf8')
-  for (const [, target] of text.matchAll(/\]\(([^#)\s]+)(?:#[^)\s]+)?\)/g)) {
+  for (const [, target, anchor] of text.matchAll(/\]\(([^#)\s]+)(?:#([^)\s]+))?\)/g)) {
     if (/^https?:\/\//i.test(target)) continue
     const resolved = path.resolve(path.dirname(guide), target)
     const relative = path.relative(ROOT, resolved)
     if (path.isAbsolute(target) || relative === '..' || relative.startsWith('..' + path.sep) ||
         !fs.existsSync(resolved)) {
-      problems.push(`${WORK_GUIDE} 的链接在仓库内不可用：${target}`)
+      problems.push(`${source} 的链接在仓库内不可用：${target}`)
+    } else if (anchor && !fs.readFileSync(resolved, 'utf8').split(/\r?\n/)
+      .some(line => /^#{1,6} /.test(line) && line.replace(/^#+ /, '').trim() === anchor)) {
+      problems.push(`${source} 的章节不存在：${target}#${anchor}`)
     }
   }
 }
@@ -140,25 +162,31 @@ function main() {
     if (!text.includes(required)) problems.push(`AGENTS.md 缺少必备内容：${required}`)
   }
 
+  if (Buffer.byteLength(text) > 16 * 1024) problems.push('根规则超过 16 KiB')
+  const details = fs.readFileSync(path.join(ROOT, DETAILS), 'utf8')
+  checkProtected('AGENTS.md', text, problems)
+  checkProtected(DETAILS, details, problems)
+  const combined = text + '\n' + details
   const files = projectFiles()
   const directories = projectDirectories(files)
   checkInstructionChains(directories, problems)
 
   const refs = new Set()
-  for (const match of text.matchAll(/(?:^|[\s`(])(docs\/[A-Za-z0-9._/-]+\.md)/g)) refs.add(match[1])
+  const guide = fs.readFileSync(path.join(ROOT, WORK_GUIDE), 'utf8')
+  for (const match of (combined + '\n' + guide).matchAll(/(?:^|[\s`(])(docs\/[A-Za-z0-9._/-]+\.md)/g)) refs.add(match[1])
   for (const doc of [WORK_GUIDE, VERIFY_GUIDE]) {
     if (!refs.has(doc)) problems.push(`AGENTS.md 缺少工作入口：${doc}`)
   }
   for (const doc of new Set([ARCHIVE, ...refs])) {
     if (!fs.existsSync(path.join(ROOT, doc))) problems.push(`AGENTS.md 引用的文档不存在：${doc}`)
   }
-  checkGuideLinks(problems)
+  for (const source of [WORK_GUIDE, DETAILS, 'AGENTS.md']) checkGuideLinks(source, problems)
 
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'))
   const scripts = new Set(Object.keys(pkg.scripts || {}))
-  const codeRefs = checkAgentsCodeAndScriptRefs(text, files, scripts, problems)
+  const codeRefs = checkAgentsCodeAndScriptRefs(combined, files, scripts, problems)
   const runRefs = new Set()
-  for (const [source, content] of [['AGENTS.md', text], [VERIFY_GUIDE, readGuardIndex(problems)]]) {
+  for (const [source, content] of [['AGENTS.md', text], [DETAILS, details], [VERIFY_GUIDE, readGuardIndex(problems)]]) {
     for (const [, script] of content.matchAll(/npm run ([A-Za-z0-9:_-]+)/g)) {
       runRefs.add(script)
       if (!scripts.has(script)) problems.push(`${source} 引用了不存在的 npm 脚本：npm run ${script}`)
@@ -177,4 +205,5 @@ function main() {
   }
 }
 
-main()
+if (require.main === module) main()
+module.exports = { checkProtected }

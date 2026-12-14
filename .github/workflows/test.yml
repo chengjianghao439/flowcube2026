@@ -267,6 +267,9 @@ jobs:
       - name: 安装前端依赖
         run: npm --prefix frontend ci
 
+      - name: 独立核对项目规则与工作流
+        run: node --test tests/project-rules-ci.test.js tests/project-review.test.js
+
       - name: 安全扫描修复离线契约
         run: npm run test:security-scan-remediation
 
@@ -742,7 +745,7 @@ jobs:
       - name: 契约测试 — SQL 标识符插值必须有白名单校验（防表名/列名注入）
         run: npm run test:sql-identifier
 
-      - name: 契约测试 — AGENTS.md 注入守卫（禁 CLAUDE.md 候选、体积预算、docs 引用有效性）
+      - name: 契约测试 — AGENTS.md 规则链、保护条款、主题索引及反向验证
         run: npm run test:agents-md-guard
       - name: 契约测试 — 前端业务日期必须走 lib/dateTime（防自拼日期偏一天）
         run: npm run test:frontend-date-source

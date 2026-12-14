@@ -106,6 +106,8 @@ PDA 释放、收货补打、打印记录补打与失败重试都会核对同一�
 
 ## 现行业务与发布约束
 
+Tests 直接运行规则接线测试，Security Scan 在 PR 对照主线核查[受保护变更记录](project-working-guide.md#规则复查)。月度检查只读，不使用部署凭据。两道 PR 必过检查仍以当前提交为准。
+
 - **全部自动打印改为手动点击打印 + 补打中心兜底（2026-12-09）**：迁移 `325_print_jobs_awaiting_print.sql` 将 `print_jobs.idem_scope_live_guard` 扩展覆盖 `status=4`（`AWAITING_PRINT` /「待手动打印」）。所有原自动打印路径（采购收货、退货质检合格待上架、整件拆多小箱、多箱合并整件、盒还原整件、整件拆出散件盒、扫散件盒拆零取货、打包封箱、电子面单异步取号、盘点审批增减、报废/手动出库、库存导入及改单减量拆分）均改为落 `status=4`（桌面客户端 `claimClientJobs` 只领 `status=0`，绝不自动出纸，也不会 TTL 误判超时）。操作员在对应 PDA 界面点「打印」按钮经 `POST /api/print-jobs/release` 幂等释放为 `status=0`（若此前未绑打印机或未渲染 ZPL，则释放时动态选机并渲染最新数量标签；前端 `PdaManualPrintButton` 按每批 100 条分片释放；打包页点「打印箱贴」对已有 `status=4` 记录原地释放而非重复建孤儿任务；`printSummary` 同步统计 `awaitingPrintCount`）；即使忘记点击打印，因 `print_jobs` 已有 `status=4` 记录，ERP「条码打印查询（补打中心）」默认即可查到并筛选「待手动打印」，点「立即打印」即可出纸。作废容器（`voidPendingPrintJobsForContainers`）、作废/重开箱子与取消仓库任务同步终结 `status IN (0, 1, 4)` 的待打印记录，且 `releasePrintJobs` 拒绝释放已作废箱子/容器关联任务；原显式手动打印入口（商品/库位/货架/散件盒页/补打中心/打包页「打印箱贴」）保持点击即打。
 - **非散件盒数量变化一律登记新条码（2026-12-09）**：除散件盒（`B` 码 / `container_type=2`，可复用固定条码）外，任何整件/小件条码（`I` 码等 `container_type=1`）只要发生数量变化且仍留有余量（`remaining_qty > 0`），无论是新建还是原箱扣减留余，均必须同事务登记最新数量的待手动打印记录（`print-jobs.label-command.js` 的 `enqueueQtyChangedContainerLabels` 与 `inventory.split.js`），降级不回滚业务事务。回归见 `tests/container-split-recovery.test.js`。
 
