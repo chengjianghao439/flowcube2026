@@ -7,6 +7,7 @@ const { test } = require('node:test')
 const { load } = require('../frontend/node_modules/js-yaml')
 
 const root = path.resolve(__dirname, '../.agents/skills')
+const projectSkills = ['flowcube-dev-acceptance', 'impeccable', 'release-flowcube']
 const read = name => fs.readFileSync(path.join(root, name, 'SKILL.md'), 'utf8')
 
 function verifySkill(name, text) {
@@ -31,7 +32,7 @@ function verifyDiagnosis(text) {
 }
 
 test('仓库技能可解析，相对引用可用，同名设计技能不绑定特定副本', () => {
-  for (const name of ['flowcube-dev-acceptance', 'frontend-design', 'impeccable', 'release-flowcube']) {
+  for (const name of [...projectSkills, 'frontend-design']) {
     verifySkill(name, read(name))
   }
 })
@@ -57,5 +58,18 @@ test('破坏技能元数据、链接或向排障混入写命令时会失败', ()
   for (const command of ['git tag v1', 'npm run release:prod', 'npm run release:tag-desktop', 'git push origin v1',
     'gh workflow run build-pda-apk.yml', 'gh run rerun 42', 'bash scripts/release-desktop-tag.sh']) {
     assert.throws(() => verifyDiagnosis('检查版本\n' + command), assert.AssertionError)
+  }
+})
+
+test('项目规则与工作指南均列出项目技能名称，初始清单省略描述时仍可查到', () => {
+  function verifyNames(text) {
+    for (const name of projectSkills) assert.ok(text.includes('`' + name + '`'), '缺少项目技能名称 ' + name)
+  }
+  for (const file of ['AGENTS.md', 'docs/project-working-guide.md']) {
+    const text = fs.readFileSync(path.resolve(root, '../..', file), 'utf8')
+    verifyNames(text)
+    for (const name of projectSkills) {
+      assert.throws(() => verifyNames(text.replaceAll(name, 'unknown')), assert.AssertionError)
+    }
   }
 })
