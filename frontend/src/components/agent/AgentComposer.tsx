@@ -91,10 +91,10 @@ export default function AgentComposer({
             dragActive
               ? 'border-dashed border-primary ring-4 ring-primary/15'
               : 'border-border/80 hover:border-border',
-            'shadow-[0_2px_14px_-4px_rgba(15,23,42,0.08),0_1px_2px_rgba(15,23,42,0.04)]',
-            'dark:shadow-[0_6px_24px_-6px_rgba(0,0,0,0.5)]',
+            'shadow-[0_2px_14px_-4px_rgb(var(--shadow-ink)/8%),0_1px_2px_rgb(var(--shadow-ink)/4%)]',
+            'dark:shadow-[0_6px_24px_-6px_rgb(var(--shadow-ink)/50%)]',
             'transition-[border-color,box-shadow] duration-150 motion-reduce:transition-none',
-            'focus-within:border-primary/55 focus-within:shadow-[0_6px_24px_-6px_rgba(37,99,235,0.16),0_0_0_3px_hsl(var(--primary)/0.12)]',
+            'focus-within:border-primary/55 focus-within:shadow-[0_6px_24px_-6px_hsl(var(--primary)/0.18),0_0_0_3px_hsl(var(--primary)/0.12)]',
           ].join(' ')}
         >
           {attachedTable && (

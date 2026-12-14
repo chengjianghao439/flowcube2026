@@ -357,7 +357,7 @@ export default function KnowledgePage() {
               className={cn(
                 'group flex items-center rounded-[8px] transition-colors',
                 active
-                  ? 'bg-accent text-primary'
+                  ? 'bg-accent text-accent-foreground'
                   : 'text-foreground/80 hover:bg-muted/70 hover:text-foreground',
               )}
               style={{ paddingLeft: `${6 + depth * 14}px` }}
@@ -385,7 +385,7 @@ export default function KnowledgePage() {
                 <Folder
                   className={cn(
                     'h-3.5 w-3.5 shrink-0',
-                    active ? 'text-primary' : 'text-muted-foreground',
+                    active ? 'text-accent-foreground' : 'text-muted-foreground',
                   )}
                   aria-hidden="true"
                 />
@@ -805,7 +805,7 @@ export default function KnowledgePage() {
                 className={cn(
                   'flex w-full items-center gap-2 rounded-[8px] px-2.5 py-2 text-left text-[13px] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
                   nav.kind === 'all'
-                    ? 'bg-accent font-medium text-primary'
+                    ? 'bg-accent font-medium text-accent-foreground'
                     : 'text-foreground/80 hover:bg-muted/70 hover:text-foreground',
                 )}
               >
@@ -819,7 +819,7 @@ export default function KnowledgePage() {
                 className={cn(
                   'flex w-full items-center gap-2 rounded-[8px] px-2.5 py-2 text-left text-[13px] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
                   nav.kind === 'global'
-                    ? 'bg-accent font-medium text-primary'
+                    ? 'bg-accent font-medium text-accent-foreground'
                     : 'text-foreground/80 hover:bg-muted/70 hover:text-foreground',
                 )}
               >

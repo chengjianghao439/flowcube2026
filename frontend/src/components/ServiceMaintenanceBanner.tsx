@@ -91,23 +91,26 @@ export function ServiceMaintenanceBanner() {
       role="status"
       aria-live="polite"
       data-testid="service-maintenance-banner"
-      className="fixed inset-x-0 top-0 z-[100] border-b border-amber-300/80 bg-amber-50/95 px-4 py-2.5 text-amber-950 shadow-sm backdrop-blur dark:border-amber-700/60 dark:bg-amber-950/95 dark:text-amber-100"
+      // 全站停服维护条高于普通对话框（z-50）与跳转链接（z-[70]），外层铺不透明底色避免滚过的内容透出。
+      className="fixed inset-x-0 top-0 z-[100] border-b border-warning/35 bg-card shadow-sm"
     >
-      <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-2 text-sm">
-        <div className="flex items-center gap-2">
-          <Wrench className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" aria-hidden="true" />
-          <span className="font-medium">系统升级维护中：</span>
-          <span>{message}，正在自动重连…</span>
+      <div className="bg-warning/12 px-4 py-2.5 text-warning-ink">
+        <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-2 text-sm">
+          <div className="flex items-center gap-2">
+            <Wrench className="h-4 w-4 shrink-0 text-warning-ink" aria-hidden="true" />
+            <span className="font-medium">系统升级维护中：</span>
+            <span>{message}，正在自动重连…</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => void checkRecovery()}
+            disabled={checking}
+            className="inline-flex items-center gap-1.5 rounded-md border border-warning/35 bg-card px-2.5 py-1 text-xs font-medium text-warning-ink transition hover:bg-warning/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-60"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${checking ? 'animate-spin' : ''}`} aria-hidden="true" />
+            {checking ? '正在重连…' : '立即重试'}
+          </button>
         </div>
-        <button
-          type="button"
-          onClick={() => void checkRecovery()}
-          disabled={checking}
-          className="inline-flex items-center gap-1.5 rounded-md border border-amber-400/80 bg-white px-2.5 py-1 text-xs font-medium text-amber-900 transition hover:bg-amber-100 disabled:cursor-not-allowed disabled:opacity-60 dark:border-amber-600/80 dark:bg-amber-900/60 dark:text-amber-100 dark:hover:bg-amber-900"
-        >
-          <RefreshCw className={`h-3.5 w-3.5 ${checking ? 'animate-spin' : ''}`} aria-hidden="true" />
-          {checking ? '正在重连…' : '立即重试'}
-        </button>
       </div>
     </div>
   )
