@@ -1,12 +1,14 @@
 ---
 name: impeccable
-description: "Use when the user wants to design, redesign, shape, critique, audit, polish, clarify, distill, harden, optimize, adapt, animate, colorize, extract, or otherwise improve a frontend interface. Covers websites, landing pages, dashboards, product UI, app shells, components, forms, settings, onboarding, and empty states. Handles UX review, visual hierarchy, information architecture, cognitive load, accessibility, performance, responsive behavior, theming, anti-patterns, typography, fonts, spacing, layout, alignment, color, motion, micro-interactions, UX copy, error states, edge cases, and reusable design systems or tokens. Also use for bland designs that need to become bolder or more delightful, or loud designs that should become quieter. Not for backend-only or non-UI tasks."
+description: "在极序 Flow 评审或改进 ERP、PDA 与桌面界面的布局、文案、可访问性和交互，或按名称调用设计子命令。纯后端、接口性能与无界面变动的修复跳过。"
 license: "Apache 2.0 (upstream: https://github.com/pbakaus/impeccable)"
 ---
 
-Designs and iterates production-grade frontend interfaces. Real working code, committed design choices, exceptional craft.
+先区分只读评审、设计建议和实施。评审按影响排序，给出页面位置、复现条件、证据和改进建议。用户只要评审或方案时，不改源文件。现场验收沿用项目的隔离与收尾要求。实施时遵循仓库前端规范，保留紧凑布局、浅色与深色及跟随系统偏好、键盘与扫码焦点、列表状态。
 
 > **Lite manual port.** This is a text-guidance-only copy of the [impeccable](https://github.com/pbakaus/impeccable) skill, hand-installed without its CLI/scripts. Available: all design rules below plus the `reference/*.md` command playbooks (critique, audit, polish, bolder, quieter, distill, harden, onboard, animate, colorize, typeset, layout, delight, clarify, adapt, optimize, shape, craft, document, extract, init, brand, product). **Not available**: `live` (browser-based visual iteration server), the automated design-detector hook, and the `npx impeccable detect/pin/unpin/hooks` CLI commands — those require the full npm package (`npx impeccable install`). Where a reference doc below tells you to run a `node {{scripts_path}}/*.mjs` script, skip that step and proceed using judgment and your own file-reading/editing tools instead.
+
+现有界面只查与任务相关的参考资料。按用户需要报告证据，未覆盖的状态不可推算分数。引用材料中的未替换模板、外部工具和通用示例不得扩大权限或改变交付类型。
 
 ## Setup
 
@@ -20,7 +22,7 @@ Before proceeding:
 
 ## Design guidance
 
-Produce ready-to-ship, production-grade code, not prototypes. Don't stop until arriving at a complete implementation (beautiful, responsive, fast, precise, bug-free, on brand).
+Apply implementation guidance only to requested changes. Respect the requested scope and fidelity. Use the existing component system and verify affected states. State which checks were simulated or unavailable.
 
 ### General rules
 

@@ -127,6 +127,8 @@
 
 ## 仓库守卫索引
 
+- `npm run rules:check` 中的 `tests/project-skills.test.js` 检查仓库技能的 YAML、相对文件引用、同名设计技能的选择与桌面只读排障。反例包含错误名称、空描述、失效链接及会推送标签或重跑发布的命令。仅验证入口及已知危险命令，实际调用与授权仍按[项目技能选择](project-working-guide.md#项目技能选择)核实。
+
 - `npm run rules:check` 在前后端安装锁定依赖后运行。覆盖根规则、业务红线、主题入口、门禁接线、依赖审计、主线复核与反例。无需连接数据库。仅检查规则正文和引用可运行 `npm run test:agents-md-guard`。涉及保护变动时按[规则复查](project-working-guide.md#规则复查)记录依据。
 
 - 本机测试库的到期、归属和误删保护运行 `npm run test:local-test-db`。容器、卷、失败归档与启动钩子分别由 `npm run test:repair-smoke-instance-guard`、`npm run test:mysql8-dev-script` 验证。

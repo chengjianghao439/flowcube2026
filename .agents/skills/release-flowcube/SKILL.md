@@ -1,17 +1,19 @@
 ---
-
 name: release-flowcube
-description: >-
-  极序 Flow（flowcube）的正式发版流程：三端版本号同步递增、填写本版更新内容、合入 main 后显式触发网页和 PDA 部署、
-  打 v* tag 触发桌面安装包构建并发布 latest.json，从而让桌面端能检测到新版本并弹出自动更新。
-  务必在用户提到「发版 / 发布新版本 / 上线新版本 / 出一版 / 桌面端检测不到更新 / 桌面端没有更新提示 /
-  自动更新不弹 / 打 tag / release / 版本号要不要升 / 写更新内容 / changelog / release notes / latest.json」
-  等任意场景时使用本技能——即便用户只是 push 了 main、以为这样桌面端就会更新（这正是最常见的坑）。
+description: "处理极序 Flow 三端发版、版本与更新说明、桌面更新排障和已发布产物恢复。咨询与排障默认只读。推送、打标签、发布和恢复按授权范围分别判断。"
 ---
 
-> **现行发布约束（2026-10-30，用户明确要求）**：发布失败即停止并保留本次 SHA、阶段、迁移状态、备份路径和原镜像身份供人工核查；不自动 tag 旧镜像、不重建或恢复旧容器、不改写 PDA 清单。前置检查失败保持原应用；停写请求开始后失败（含信号、备份、半迁移、应用或页面门禁失败）停止 backend/frontend 并保持停写，核查后向前修复。数据库 DDL 和业务数据不自动回滚。迁移前以固定完整 SHA 的候选镜像、Compose 实际迁移账户运行独立只读 helper（覆盖配置锁定 image/read_only，使用 pull_policy: never 并以 !reset 清除继承 build，兼容 Compose 2.27.0 run 无 --pull 参数，以 node 用户和 node entrypoint 执行，不启动应用或迁移器）。读取候选 SQL 和 db_migrations 求待执行集合；没有待执行触发器/函数时，不因 trust=0 拒绝。有相关待执行 SQL（含动态字符串及 ALTER FUNCTION）时，先核实际迁移数据库的 TRIGGER、CREATE ROUTINE 或 ALTER ROUTINE 权限，再核已有 log_bin=0、trust=1 或迁移账户全局 SUPER/ALL 之一；未知或查询失败在应用标签改变、停写和迁移之前拒绝。显式 DEFINER 身份未证明时拒绝；binlog 开启且 trust 关闭时，无法可靠证明函数声明的 CREATE/ALTER FUNCTION 保守拒绝。发布脚本不执行任何 SET GLOBAL，不修改或恢复数据库全局参数和权限；原 schema 权限与迁移器完整检查继续生效。同 SHA 的镜像、实例归属、全新备份 create/verify、迁移及安全/健康门禁保持。下文历史回退记录不构成当前自动恢复授权。
-
 # 极序 Flow 发版流程
+
+## 先确认本次任务范围
+
+桌面不提示更新时先查[只读诊断清单](references/desktop-diagnosis.md)。用户只要求排查时，给出原因、证据和待核项后结束。
+
+- 仅咨询、核对版本或排障时只读。缺少标签或工作流失败均不授权补发、重跑、回滚或清理。
+- 只写更新说明时，只交付所需文案或获准的文件。准备版本改动时在任务分支完成，核对授权后经 PR 合入。发布前再在干净的发布工作树核对实际主线。
+- 正式发布按 `docs/RELEASE.md` 的唯一入口执行。恢复前核实其授权、原提交、运行和产物身份。发布失败按下文立即停止，禁止自动恢复。成功后的既有收尾范围以当前项目规则为准。
+
+> **现行发布约束（2026-10-30，用户明确要求）**：发布失败即停止并保留本次 SHA、阶段、迁移状态、备份路径和原镜像身份供人工核查；不自动 tag 旧镜像、不重建或恢复旧容器、不改写 PDA 清单。前置检查失败保持原应用；停写请求开始后失败（含信号、备份、半迁移、应用或页面门禁失败）停止 backend/frontend 并保持停写，核查后向前修复。数据库 DDL 和业务数据不自动回滚。迁移前以固定完整 SHA 的候选镜像、Compose 实际迁移账户运行独立只读 helper（覆盖配置锁定 image/read_only，使用 pull_policy: never 并以 !reset 清除继承 build，兼容 Compose 2.27.0 run 无 --pull 参数，以 node 用户和 node entrypoint 执行，不启动应用或迁移器）。读取候选 SQL 和 db_migrations 求待执行集合；没有待执行触发器/函数时，不因 trust=0 拒绝。有相关待执行 SQL（含动态字符串及 ALTER FUNCTION）时，先核实际迁移数据库的 TRIGGER、CREATE ROUTINE 或 ALTER ROUTINE 权限，再核已有 log_bin=0、trust=1 或迁移账户全局 SUPER/ALL 之一；未知或查询失败在应用标签改变、停写和迁移之前拒绝。显式 DEFINER 身份未证明时拒绝；binlog 开启且 trust 关闭时，无法可靠证明函数声明的 CREATE/ALTER FUNCTION 保守拒绝。发布脚本不执行任何 SET GLOBAL，不修改或恢复数据库全局参数和权限；原 schema 权限与迁移器完整检查继续生效。同 SHA 的镜像、实例归属、全新备份 create/verify、迁移及安全/健康门禁保持。下文历史回退记录不构成当前自动恢复授权。
 
 重大版本先在候选提交执行 `npm run rules:check`，按 `docs/project-working-guide.md` 的「规则复查」核对授权、门禁和人工证据。未通过不得发布。
 
@@ -34,7 +36,7 @@ description: >-
             └─ 桌面轮询 /api/app-update/latest，发现更高版本后提示更新
 ```
 
-记住三个事实，发版就不会错：
+版本、更新说明与标签还需核对以下来源。
 - **`desktop/package.json` 的 version 是 git tag 的唯一来源**，CI 会校验 `tag 去掉 v == desktop version`，不一致直接构建失败。
 - **更新内容来自 `docs/release-notes/<version>.md`**（文件名就是版本号，不带 v）。没有这个文件时 CI 用一句兜底文案，桌面更新弹窗会显得很敷衍，所以请务必写。
 - **main 是唯一事实源**，tag 必须指向已 push 的 main HEAD（`git-tag-check.sh` 会强制校验，工作区不干净或 HEAD 不等于 origin/main 就拒绝打 tag）。
@@ -43,16 +45,10 @@ description: >-
 
 按顺序执行。用户明确要求发版后，可沿用本次任务已确认的范围，自行选择常规 patch 版本并整理更新内容，先向用户说明再执行；不要逐步重复索要同一授权。重大兼容性变化、范围不明或用户未授权的生产操作仍需澄清。仅咨询发版流程不构成发布授权。
 
-### 0. 前置检查
+### 0. 准备前核对范围及环境
 - **业务时段发版提醒**：正式发版含迁移或可能触发失败停写，优先避开工作日白天业务高峰（09:00–18:00）；若确需在白天执行，启动 `npm run release:prod` 前须先向用户明示可能存在短暂维护/停写窗口并确认。
 - 生产页面门禁须配置主账号 `SMOKE_USERNAME` / `SMOKE_PASSWORD` 与受限账号 `SMOKE_LIMITED_USERNAME` / `SMOKE_LIMITED_PASSWORD` 四项 Secrets。受限账号按用户 2026-09-09 授权长期保留、发布后不删除，使用随机口令及仅仪表盘/收货查看权限；不恢复源码固定测试口令，不自动恢复其他已删除账号，不跳过权限门禁。
-- 确认在项目根目录、当前在 `main`、工作区干净、本地 main 与 `origin/main` 一致。
-  ```bash
-  git rev-parse --abbrev-ref HEAD   # 应为 main
-  git status --short                # 应为空
-  git pull --ff-only origin main
-  ```
-- 确认要发布的代码改动已经合并进 main（发版是给「已经在 main 上的东西」打版本，不是顺便合特性）。
+- 从已核实的主线创建或复用本次任务分支，检查未提交内容。版本说明和版本号在任务分支准备，不能直接在主线上提交。
 - `release:prod` 会在触发前从 GitHub 仓库变量读取 `FLOWCUBE_SSH_KNOWN_HOSTS`，按 CI 部署配置中的**域名与端口**离线校验。只含本机 SSH 别名或服务器 IP 的记录不能通过；修正前先用独立渠道核实公钥，不能以 `ssh-keyscan` 现场结果代替核验。
 - 若本版新增迁移，先按 `docs/verification-commands.md` 在独立 MySQL 8 测试库完整迁移，并覆盖 CI 默认排序规则 `utf8mb4_0900_ai_ci`；临时表字符列与被比较的业务列需显式对齐。v0.11.0 的角色迁移曾因本地库与 CI 库排序规则不同，在推送后才暴露失败。
 
@@ -107,11 +103,20 @@ git diff --cached --stat
 git diff --cached --check
 git commit -m "release: 发布 v<version> — <一句话主题>"
 ```
-通过 PR 合入待发布提交后，将本地 main 同步到实际远端 SHA，再进入正式发布。`Deploy Browser App` 等待实际发布 SHA 的 Tests 与 Security Scan 成功，由 GitHub runner 构建 Linux amd64 镜像，再在生产部署锁内核对归档摘要/镜像 SHA、加载、迁移、切换和验证。禁止在生产机重新编译。检查失败/取消/超时不能发布；发布失败即停止并保留本次 SHA、阶段、迁移状态、备份路径和原镜像身份供人工核查；不自动 tag 旧镜像、不重建或恢复旧容器、不改写 PDA 清单。前置检查失败保持原应用；停写请求开始后失败（含信号、备份、半迁移、应用或页面门禁失败）停止 backend/frontend 并保持停写，核查后向前修复。数据库 DDL 和业务数据不自动回滚。
+推送、创建 PR 和合入分别核实授权。待发布提交合入后，按步骤 5 核对实际远端 SHA。`Deploy Browser App` 等待实际发布 SHA 的 Tests 与 Security Scan 成功，由 GitHub runner 构建 Linux amd64 镜像，再在生产部署锁内核对归档摘要/镜像 SHA、加载、迁移、切换和验证。禁止在生产机重新编译。检查失败/取消/超时不能发布；发布失败即停止并保留本次 SHA、阶段、迁移状态、备份路径和原镜像身份供人工核查；不自动 tag 旧镜像、不重建或恢复旧容器、不改写 PDA 清单。前置检查失败保持原应用；停写请求开始后失败（含信号、备份、半迁移、应用或页面门禁失败）停止 backend/frontend 并保持停写，核查后向前修复。数据库 DDL 和业务数据不自动回滚。
 
 ### 5. 等待浏览器和 PDA 完成，再打 tag（桌面发布）
 
-已授权正式发版、版本与说明提交后，**只运行这个入口**：
+- 仅在版本 PR 合入后、正式发布获授权时，确认在发布工作树根目录、当前在 `main`、工作区干净、本地 main 与 `origin/main` 一致。
+  ```bash
+  git rev-parse --abbrev-ref HEAD   # 应为 main
+  git status --short                # 应为空
+  git pull --ff-only origin main
+  git rev-parse HEAD origin/main    # 两行应与核实的远端主线 SHA 一致
+  ```
+- 确认拟发布的改动已经合入主线，避免在发布步骤中夹带其他功能。
+
+已获正式发布授权且版本与说明已合入后，**只运行这个入口**。
 ```bash
 npm run release:prod
 ```
@@ -167,7 +172,7 @@ GitHub 不报错，只是干等（旧 PDA 等待上限 25 分钟，期间线上�
 
 #### PDA 没跟上时（`Build PDA APK` 失败 / 被取消 / 根本没触发）
 
-联合发布会显式启动 `Build PDA APK`，并绑定本次网页部署运行。已发布同版由 `preflight` 跳过构建。单独补跑仍须用**已部署的完整发布 SHA**，允许该提交已不在当前 main 顶端：
+联合发布会显式启动 `Build PDA APK`，并绑定本次网页部署运行。已发布同版由 `preflight` 跳过构建。确认线上确实落后且已获补跑授权后，单独补跑仍须用**已部署的完整发布 SHA**，允许该提交已不在当前 main 顶端：
 
 ```bash
 gh workflow run build-pda-apk.yml --ref main -f checkout_ref=<完整的40位发布提交SHA>
@@ -185,18 +190,12 @@ gh workflow run build-pda-apk.yml --ref main -f checkout_ref=<完整的40位发�
   不会因此更新；后续 main 提交无需重建相同版本。
   **要发新安装包必须提升版本号**，不要试图覆盖同 versionCode 的包。
 
-## 排查：桌面端检测不到更新
+## 桌面端恢复（仅在恢复获授权后）
 
-按这个顺序定位（多数情况是前两条）：
+先核对原始运行、版本、标签、产物摘要和已完成阶段。需要补充客户端日志时，在获准的测试环境用 `FLOWCUBE_UPDATE_DIAG=1` 启动客户端。完整升级验收使用版本号更高的可信 HTTPS 测试包。
 
-1. **版本号没升**：`latest.json` 的 version 必须 **>** 桌面端 `app.getVersion()`。两者相同 → 不弹。最常见。
-2. **没打 tag**：只 push 了 main。`Build Desktop Installer` 即使因 push main 跑过，也**不发布 latest.json**。补打 tag：`npm run release:tag-desktop`。
-3. **CI 构建失败**：`gh run list` 看 `Build Desktop Installer` 是否 success；失败常见于 tag 与 `desktop/package.json` 不一致、或 NSIS 校验失败。
-4. **latest.json 没更新**：`curl /latest.json` 看 version 是否真的变了。没变说明服务器发布步骤没跑（多半是 SSH/部署配置缺失，看该 run 日志）。
-5. **桌面端侧诊断**：设置 `FLOWCUBE_UPDATE_DIAG=1` 后启动客户端，可在日志核对清单版本与本机版本。检查或下载失败时结合更新详情及客户端日志查明原因。测试完整升级时使用版本号更高的可信 HTTPS 测试包。
-6. **GitHub Release 里没有安装包**：查 `Publish EXE to canonical download directory` 的预检、草稿准备、服务器写入和转正阶段。发布来源由 tag、原始完整提交和 EXE 的 SHA256 绑定。未发布完时保留原运行和 artifact ID。
-   - 服务器或 GitHub 任一环节尚未收尾，运行 **Build Desktop Installer** 的手动恢复，提供原 `source_run_id`、`source_artifact_id`，`release_tag` 和 `checkout_ref` 都填原 tag，并勾选附件发布。工作流先核同 SHA 门禁，直接复用原 EXE。
-   - 只有草稿尚未转正时可走下面的恢复入口。两种恢复均核对现有摘要，摘要冲突或原产物已过期时停止。
+- 服务器或 GitHub 任一环节尚未收尾，核实恢复授权与原包证据后才能运行 **Build Desktop Installer** 的手动恢复，提供原 `source_run_id`、`source_artifact_id`，`release_tag` 和 `checkout_ref` 都填原 tag，并勾选附件发布。工作流先核同 SHA 门禁，直接复用原 EXE。
+- 只有草稿尚未转正时可走下面的恢复入口。两种恢复均核对现有摘要，摘要冲突或原产物已过期时停止。
 
 ### 草稿收尾失败：复用原包恢复
 

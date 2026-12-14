@@ -11,7 +11,7 @@
 
 ## 0.1 红线
 
-改动前阅读[业务与运维红线](docs/business-red-lines.md)受影响章节及 `4 对应主题，检查完整调用链。下列摘要不能替代细则，未列出不代表允许。
+改动前阅读[业务与运维红线](docs/business-red-lines.md)受影响章节及第 4 节对应主题，检查完整调用链。下列摘要不能替代细则，未列出不代表允许。
 
 - [库存与实物作业](docs/business-red-lines.md#库存与实物作业)以 ACTIVE 容器 `inventory_containers.remaining_qty` 为准，缓存仅由 `syncStockFromContainers` 更新。拆分与改单归还先 `lockStockDimension`。变动必须在后端事务完成。
 - ERP 禁止直改实物库存。电脑端盘点仅编制、下发和只读，现场数量及下发后的执行、审批、落账限本仓 PDA。期初由 ERP 审批后 PDA 落账。系统管理员保留全权，其他岗位拣货与复核装箱互斥。

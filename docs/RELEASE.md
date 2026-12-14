@@ -120,7 +120,7 @@ Electron 使用 `file://` 打开页面时没有浏览器域名，旧逻辑会默
 以下以仓库克隆在 `~/flowcube` 为例，将 `origin` 换成你的远端即可。
 
 1. 进入项目根目录：`cd ~/flowcube`
-2. 同步主分支：`git pull --ff-only origin main`
+2. 核实远端主线，在对应任务分支准备版本改动。只写更新文案时不递增版本。只排查桌面更新时按[只读清单](../.agents/skills/release-flowcube/references/desktop-diagnosis.md)核实证据，缺少标签也不得自动补推。
 3. 先编写 `docs/release-notes/<version>.md`，再同步三端 package/lock 和 PDA 版本（同版本重跑不重复增加 versionCode）：
    ```bash
    bash .agents/skills/release-flowcube/scripts/bump-version.sh <version>
@@ -132,7 +132,7 @@ Electron 使用 `file://` 打开页面时没有浏览器域名，旧逻辑会默
    git diff --cached --check
    git commit -m "release: bump version"
    ```
-5. 通过 PR 将待发布代码合入 `main`，同步本地 `main` 并保持工作区干净。默认由 GitHub Actions 与服务器直接传输产物，使用 HTTPS 直拉或 WireGuard 分片 SCP。只有直传连续失败才考虑通过 `FLOWCUBE_USE_LOCAL_RELAY=1` 启用应急中转。详见[传输与中转说明](print-deploy-ops.md)和[发布入口](../scripts/release-prod.sh)。
+5. 分别核实推送、创建 PR 与合入授权，通过 PR 将待发布代码合入 `main`。在干净的发布工作树核对当前分支为 `main`，用 `git pull --ff-only origin main` 同步并核实实际远端 SHA。默认由 GitHub Actions 与服务器直接传输产物，使用 HTTPS 直拉或 WireGuard 分片 SCP。只有直传连续失败才考虑通过 `FLOWCUBE_USE_LOCAL_RELAY=1` 启用应急中转。详见[传输与中转说明](print-deploy-ops.md)和[发布入口](../scripts/release-prod.sh)。
 6. 获得正式发布授权后运行以下命令。
    ```bash
    npm run release:prod
@@ -150,7 +150,7 @@ npm run release:verify -- --origin https://<生产域名>
 
 两份桌面清单须指向 `/versions/v<版本>/FlowCube-Setup-<版本>.exe`，声明的文件名和摘要须一致。配置 Ed25519 公钥时逐份验签。PDA 版本接口须报告成功且可下载，地址须为 `/api/pda/download`，只含一个与目标 versionCode 完全一致的 `code`。允许时间戳 `t`。可选的 `v` 和 `sha256` 各自最多出现一次，值须与清单一致。
 
-**PDA 落后或包摘要不符即视为发版未完成**。仅在确认 PDA 版本落后时按 `.agents/skills/release-flowcube/SKILL.md` 的「PDA 没跟上时」补跑。缺少摘要的旧版清单也须提供本站下载地址，路径和参数须与线上旧版自身的版本及序号相符，才会提示补跑。缺少摘要仍不能通过验收。线上版本超前、接口报错、地址或摘要异常时，先核对原发布记录。
+**PDA 落后或包摘要不符即视为发版未完成**。仅在确认 PDA 版本落后且已获补跑授权时按 `.agents/skills/release-flowcube/SKILL.md` 的「PDA 没跟上时」补跑。缺少摘要的旧版清单也须提供本站下载地址，路径和参数须与线上旧版自身的版本及序号相符，才会提示补跑。缺少摘要仍不能通过验收。线上版本超前、接口报错、地址或摘要异常时，先核对原发布记录。
 
 发布收尾检查（必做）：成功发布且健康、版本验收通过后，按 [DEPLOY.md「发布成功后的镜像与磁盘收尾」](DEPLOY.md#发布成功后的镜像与磁盘收尾)完成镜像引用与空间盘点，将保留集合、精确拟清理清单及已处理/待确认/无安全清理对象的结论写入本版发布结果。
 
