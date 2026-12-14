@@ -163,6 +163,8 @@
 
 ## PR 必过检查与显式发布
 
+`npm run test:release-images` 使用合成发布记录和离线 Docker 替身，验证版本选择、容器保护、部署锁、IO 及健康异常、删除超时和重复执行。`npm run test:release-git` 使用独立的临时 Git 仓库，覆盖开放申请、未合并或已前移的分支、忽略文件、工作树占用、压缩合并的历史恢复和远端并发保护。测试不连接生产机、不改真实远端。编排回归同时检查两项收尾只在发布验收和中转通过后执行。
+
 `node --test tests/release-orchestration.test.js` 读取真实工作流并执行聚合步骤和发布触发校验，覆盖 PR 全成功、失败、取消、跳过，及错误分支/提交。正式入口通过替身命令校验预检顺序、GitHub main 校验、网页与 PDA 的同一 SHA 和各自运行编号，触发失败后不继续；不会连接 GitHub 或服务器。编排回归已由 Tests 的 `npm run test:audit-tooling` 执行。原包中转运行身份与同一 SHA 的区分由 `npm run test:release-tooling` 的 Python 测试覆盖。
 
 工作流静态解析可用 `actionlint` 核对。实际 GitHub PR 运行、远端 Ruleset 生效及三端正式发布另行验收。

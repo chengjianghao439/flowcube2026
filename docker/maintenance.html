@@ -12,8 +12,10 @@
       --border: #e2e8f0;
       --text: #0f172a;
       --muted: #475569;
-      --accent: #2563eb;
-      --accent-soft: #eff6ff;
+      --badge-text: #1d4ed8;
+      --badge-bg: #eff6ff;
+      --btn-bg: #2563eb;
+      --btn-text: #ffffff;
     }
     @media (prefers-color-scheme: dark) {
       :root {
@@ -22,8 +24,10 @@
         --border: #1f2937;
         --text: #f8fafc;
         --muted: #94a3b8;
-        --accent: #3b82f6;
-        --accent-soft: #172554;
+        --badge-text: #93c5fd;
+        --badge-bg: #172554;
+        --btn-bg: #1d4ed8;
+        --btn-text: #ffffff;
       }
     }
     * { box-sizing: border-box; }
@@ -54,8 +58,8 @@
       border-radius: 999px;
       font-size: 12px;
       font-weight: 600;
-      color: var(--accent);
-      background: var(--accent-soft);
+      color: var(--badge-text);
+      background: var(--badge-bg);
       margin-bottom: 16px;
     }
     h1 {
@@ -76,13 +80,17 @@
       padding: 10px 22px;
       border: 0;
       border-radius: 10px;
-      background: var(--accent);
-      color: #ffffff;
+      background: var(--btn-bg);
+      color: var(--btn-text);
       font-size: 14px;
       font-weight: 600;
       cursor: pointer;
     }
     .btn:hover { opacity: 0.92; }
+    .btn:focus-visible {
+      outline: 2px solid var(--badge-text);
+      outline-offset: 2px;
+    }
     .hint {
       margin-top: 16px;
       font-size: 12px;
@@ -94,7 +102,7 @@
   <main class="card">
     <div class="badge">极序 Flow · 版本升级维护</div>
     <h1>系统正在升级维护</h1>
-    <p>当前正在执行服务发布或维护窗口，数据安全不受影响，预计数分钟内自动恢复。页面将每 15 秒自动重试，您也可以稍后点击下方按钮刷新。</p>
+    <p>当前正在执行服务发布或维护，页面将每 15 秒自动重试，您也可以稍后点击下方按钮刷新。</p>
     <button class="btn" type="button" onclick="window.location.reload()">立即刷新重试</button>
     <div class="hint">如等待超过 10 分钟仍未恢复，请联系系统管理员核对服务状态。</div>
   </main>

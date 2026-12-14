@@ -13,6 +13,13 @@ import "../landing/landing.css";
 
 type Desktop = { version?: string; url?: string } | null;
 
+const LANDING_CONTACT = {
+  phoneDisplay: "157 0117 8441",
+  phoneHref: "tel:15701178441",
+  email: "15701178441@139.com",
+  emailHref: "mailto:15701178441@139.com",
+} as const;
+
 function DesktopDownload({
   desktop,
   loading,
@@ -182,7 +189,7 @@ export default function LandingPage() {
     };
   }, []);
 
-  const latestVersion = desktop?.version || landingUpdates[0]?.version || "";
+  const latestUpdateVersion = landingUpdates[0]?.version || "";
 
   return (
     <div className="official-site" ref={root}>
@@ -290,7 +297,11 @@ export default function LandingPage() {
                   <span className="lp-hero-kicker-dot" aria-hidden="true" />
                   <span>
                     为有仓库的生意而做
-                    {latestVersion ? ` · 当前版本 v${latestVersion}` : ""}
+                    {desktop?.version
+                      ? ` · 当前版本 v${desktop.version}`
+                      : latestUpdateVersion
+                        ? ` · 最近更新说明 v${latestUpdateVersion}`
+                        : ""}
                   </span>
                 </div>
                 <h1>
@@ -611,9 +622,9 @@ export default function LandingPage() {
                 <Download size={16} aria-hidden="true" />
                 下载 Windows 版
               </DesktopDownload>
-              <a className="lp-btn lp-btn-lg lp-btn-ghost-dark" href="tel:15701178441">
+              <a className="lp-btn lp-btn-lg lp-btn-ghost-dark" href={LANDING_CONTACT.phoneHref}>
                 <Phone size={15} aria-hidden="true" />
-                电话聊聊 · 157 0117 8441
+                电话聊聊 · {LANDING_CONTACT.phoneDisplay}
               </a>
             </div>
           </div>
@@ -676,13 +687,13 @@ export default function LandingPage() {
 
             <div>
               <h3>聊聊您的业务</h3>
-              <a className="lp-footer-tel" href="tel:15701178441">
-                157 0117 8441
+              <a className="lp-footer-tel" href={LANDING_CONTACT.phoneHref}>
+                {LANDING_CONTACT.phoneDisplay}
               </a>
               <p className="lp-footer-mail">
                 邮箱 ·{" "}
-                <a className="lp-footer-mail-link" href="mailto:15701178441@139.com">
-                  15701178441@139.com
+                <a className="lp-footer-mail-link" href={LANDING_CONTACT.emailHref}>
+                  {LANDING_CONTACT.email}
                 </a>
               </p>
             </div>
@@ -694,8 +705,8 @@ export default function LandingPage() {
             <span className="lp-num">
               {desktop?.version
                 ? `当前桌面版本 v${desktop.version}`
-                : latestVersion
-                  ? `最新版本 v${latestVersion}`
+                : latestUpdateVersion
+                  ? `最近更新说明 v${latestUpdateVersion}`
                   : "版本信息以发布清单为准"}
             </span>
           </div>

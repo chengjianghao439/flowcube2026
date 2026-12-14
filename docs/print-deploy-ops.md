@@ -116,6 +116,8 @@ PDA 释放、收货补打、打印记录补打与失败重试都会核对同一�
 - **发版可靠性加固（2026-12-04，v0.15.4 27 分钟停服事故后）**：
   - **门禁权限契约前移**：新增 `tests/smoke-pages-permission-contract.test.js`（纳入 `test:audit-tooling` 与 `test.yml`），在 PR 阶段静态核对 `scripts/smoke-pages.node.js` 的 ERP/PDA 路径注册及受限账号 `LIMITED_SMOKE_PERMISSIONS` 与 `frontend/src/router/routeDefinitions.ts` 权限声明，防止因测试脚本权限对照漂移拖到生产迁移后触发停写。
   - **传输低速熔断与并行构镜像**：`scripts/receive-deploy-artifact.py` 的 `curl` 增加 `--speed-limit 262144 --speed-time 15` 低速熔断（连续 15 秒低于 256 KB/s 立即回退 WireGuard SCP，不再死等 150 秒）；`scripts/transfer-release-asset.sh` 对 `>= 50 MiB` 大安装包回退升级为 4 流分片并行 SCP 并继续校验字节数与 SHA-256；`.github/workflows/deploy-browser.yml` 在等待 `Tests` / `Security Scan` 之前并行完成镜像构建与 SBOM 归档，但仍严格在全量检查绿灯后才建立 SSH 并部署生产。
+  - 正式发布通过三端和下载验收后，按[发布工作树收尾](RELEASE.md#发布工作树收尾)检查临时工作树及本地和远端分支。分支处理和生产镜像处理分别记录，异常不重发。
+  - **发布成功后自动清理镜像**。三端正式发布和验收全部成功后，按 [镜像与磁盘收尾规则](DEPLOY.md#发布成功后的镜像与磁盘收尾) 保留当前及上一正式版和其他必要镜像。只读诊断和验收命令不清理。专项见 `npm run test:release-images`。
   - **断点续跑与只读盘点**：`scripts/release-prod.sh` 支持 `--resume --browser-run-id=<id> --pda-run-id=<id>` 复用已触发运行继续等待/推 tag/验收，`scripts/complete-release.js` 在远端同名 tag 已指向同一提交时幂等跳过重推；新增只读脚本 `scripts/prod-disk-audit.sh` 单连接盘点容器、磁盘、IO 与无引用镜像。
   - **Caddy 503 维护页兜底与客户端自动重连**：`docker/Caddyfile` 模板新增 `handle_errors` 拦截上游 `502`/`503`——对 `/api/*` 返回 HTTP `503` + JSON `SERVICE_MAINTENANCE`，对网页请求返回 HTTP `503` 中文维护页（不返回 200 且不复用正常标题，兼容 `monitor.sh` 与 `server-update.sh` 探针）；前端与桌面端在 `frontend/src/api/client.ts`、`frontend/src/lib/maintenance.ts` 与 `frontend/src/components/ServiceMaintenanceBanner.tsx` 识别 `503 SERVICE_MAINTENANCE` 后抑制刷屏错误 toast，展示维护提示横幅并定时探测 `/api/ready` 自动刷新恢复。
   - **桌面更新 Ed25519 在线验签纳入发版核验**：`scripts/verify-live-release.cjs` 在检测到本地或环境变量 Ed25519 公钥时自动核验线上 `latest.json` 与 `/api/app-update/latest` 签名。

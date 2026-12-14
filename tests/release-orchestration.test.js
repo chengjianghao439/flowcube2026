@@ -179,7 +179,7 @@ for (const [name, job] of [['deploy-browser.yml', 'deploy'], ['build-pda-apk.yml
   })
 }
 
-function releaseEntry(t, remoteSha = sha, { proxy = '', useLocalRelay = '0', pdaRunId = '102' } = {}) {
+function releaseEntry(t, remoteSha = sha, { proxy = '', useLocalRelay = '0', pdaRunId = '102', complete = 0, relay = 0, cleanup = 0, gitCleanup = 0 } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'flowcube-release-dispatch-'))
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
   const bin = path.join(dir, 'bin'), log = path.join(dir, 'commands')
@@ -199,7 +199,9 @@ function releaseEntry(t, remoteSha = sha, { proxy = '', useLocalRelay = '0', pda
 `)
   stub('node', `case "$1" in
     -p) echo 1.2.3;;
-    scripts/complete-release.js) echo "complete $BROWSER_RELEASE_RUN_ID $PDA_RELEASE_RUN_ID" >> "$RELEASE_TEST_LOG";;
+    scripts/complete-release.js) echo "complete $BROWSER_RELEASE_RUN_ID $PDA_RELEASE_RUN_ID" >> "$RELEASE_TEST_LOG"; exit "$FIXTURE_COMPLETE";;
+    scripts/release-git-retention.cjs) echo "cleanup-git $FLOWCUBE_VERIFIED_SHA" >> "$RELEASE_TEST_LOG"; exit "$FIXTURE_GIT_CLEANUP";;
+    scripts/release-image-retention.cjs) echo "cleanup $FLOWCUBE_VERIFIED_SHA" >> "$RELEASE_TEST_LOG"; exit "$FIXTURE_CLEANUP";;
     *) echo fixture;;
   esac
 `)
@@ -221,12 +223,14 @@ function releaseEntry(t, remoteSha = sha, { proxy = '', useLocalRelay = '0', pda
   else
     echo "relay $BROWSER_RELEASE_RUN_ID $PDA_RELEASE_RUN_ID"
   fi >> "$RELEASE_TEST_LOG"
+  if [ "$FLOWCUBE_RELAY_PREFLIGHT_ONLY" != 1 ]; then exit "$FIXTURE_RELAY"; fi
 `)
   stub('caffeinate', 'exit 0\n')
   const result = spawnSync('bash', ['scripts/release-prod.sh'], {
     cwd: dir, timeout: 5000, encoding: 'utf8',
     env: { PATH: bin + ':' + process.env.PATH, GITHUB_TOKEN: 'fixture-token',
       FLOWCUBE_USE_LOCAL_RELAY: useLocalRelay, FLOWCUBE_RELAY_PROXY: proxy,
+      FIXTURE_COMPLETE: String(complete), FIXTURE_RELAY: String(relay), FIXTURE_CLEANUP: String(cleanup), FIXTURE_GIT_CLEANUP: String(gitCleanup),
       FIXTURE_SHA: sha, FIXTURE_REMOTE_SHA: remoteSha, FIXTURE_PDA_RUN_ID: pdaRunId, RELEASE_TEST_LOG: log },
   })
   assert.ifError(result.error)
@@ -245,6 +249,22 @@ test('正式入口默认走纯云端直传：无需本机代理也不启动本�
   assert.ok(!result.commands.some(command => command.startsWith('relay')))
   assert.ok(result.commands.includes('complete 101 102'))
   assert.ok(!result.commands.some(command => command.startsWith('git ')))
+})
+
+test('仅在三端和中转均成功后按本次 SHA 清理，清理告警不改写发布结论', t => {
+  for (const options of [{ complete: 1 }, { useLocalRelay: '1', proxy: 'http://fixture.test', relay: 1 }]) {
+    const failed = releaseEntry(t, sha, options)
+    assert.notEqual(failed.status, 0)
+    assert.ok(!failed.commands.some(line => line.startsWith('cleanup')))
+  }
+  const result = releaseEntry(t, sha, { cleanup: 1 })
+  assert.equal(result.status, 0)
+  assert.deepEqual(result.commands.slice(-3), ['complete 101 102', 'cleanup ' + sha, 'cleanup-git ' + sha])
+  assert.match(result.stderr, /镜像清理未完成/)
+  const partial = releaseEntry(t, sha, { gitCleanup: 1 })
+  assert.equal(partial.status, 0)
+  assert.match(partial.stderr, /工作树或分支清理未完成/)
+  assert.equal(partial.commands.filter(s => s.startsWith('complete ')).length, 1)
 })
 
 test('显式启用应急本地中转时执行中转预检、后台中转并在缺代理时拒绝发布', t => {
@@ -978,7 +998,7 @@ test('release-prod.sh --resume 跳过重复触发，直接复用有效运行编�
   fs.writeFileSync(path.join(dir, 'scripts/check-release-ssh-trust.sh'), 'echo ssh-preflight >> "$RELEASE_TEST_LOG"\n')
   const stub = (name, body) => fs.writeFileSync(path.join(bin, name), '#!/bin/sh\n' + body, { mode: 0o755 })
   stub('git', 'case "$1 $2" in "rev-parse --abbrev-ref") echo main;; "rev-parse HEAD") echo "$FIXTURE_SHA";; "status --porcelain") :;; *) exit 3;; esac\n')
-  stub('node', 'case "$1" in -p) echo 1.2.3;; scripts/complete-release.js) echo "complete $BROWSER_RELEASE_RUN_ID $PDA_RELEASE_RUN_ID" >> "$RELEASE_TEST_LOG";; *) echo fixture;; esac\n')
+  stub('node', 'case "$1" in -p) echo 1.2.3;; scripts/complete-release.js) echo "complete $BROWSER_RELEASE_RUN_ID $PDA_RELEASE_RUN_ID" >> "$RELEASE_TEST_LOG";; scripts/release-git-retention.cjs) echo "cleanup-git $FLOWCUBE_VERIFIED_SHA" >> "$RELEASE_TEST_LOG";; scripts/release-image-retention.cjs) echo "cleanup $FLOWCUBE_VERIFIED_SHA" >> "$RELEASE_TEST_LOG";; *) echo fixture;; esac\n')
   stub('gh', 'case "$1 $2" in "repo view") echo fixture/repo;; "api repos/fixture/repo/git/ref/heads/main") echo "$FIXTURE_SHA";; api" "*) echo "UNEXPECTED_DISPATCH $*" >> "$RELEASE_TEST_LOG"; exit 9;; *) exit 4;; esac\n')
   stub('caffeinate', 'exit 0\n')
   const run = args => {
@@ -991,7 +1011,7 @@ test('release-prod.sh --resume 跳过重复触发，直接复用有效运行编�
   const ok = run(['--resume', '--browser-run-id=501', '--pda-run-id=502'])
   assert.equal(ok.status, 0, ok.stdout + ok.stderr)
   const commands = fs.readFileSync(log, 'utf8').trim().split('\n')
-  assert.deepEqual(commands, ['ssh-preflight', 'complete 501 502'])
+  assert.deepEqual(commands, ['ssh-preflight', 'complete 501 502', 'cleanup ' + sha, 'cleanup-git ' + sha])
   for (const badArgs of [['--resume'], ['--resume', '--browser-run-id=501', '--pda-run-id=501'], ['--resume', '--browser-run-id=abc', '--pda-run-id=502']]) {
     const bad = run(badArgs)
     assert.equal(bad.status, 1, bad.stdout + bad.stderr)
