@@ -13,6 +13,8 @@ description: >-
 
 # 极序 Flow 发版流程
 
+重大版本先在候选提交执行 `npm run rules:check`，按 `docs/project-working-guide.md` 的「规则复查」核对授权、门禁和人工证据。未通过不得发布。
+
 ## 这个技能解决什么
 
 浏览器、PDA 和 Windows 发布都从获授权的 `npm run release:prod` 流程起步。合并到 `main` 只触发自动检查和桌面验证构建。桌面客户端只在清单版本严格大于已安装版本时提示更新。正式 Windows 包与更新清单由后续版本 tag 的发布任务产生。

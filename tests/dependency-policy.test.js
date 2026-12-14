@@ -21,6 +21,21 @@ function checkWorkflows(files) {
   const security = files['security-scan.yml']
   assert.ok(security.on.schedule.length && security.on.pull_request.branches.includes('main'))
   assert.ok(security.on.push.branches.includes('main') && security.jobs['npm-audit'])
+  const audit = security.jobs['npm-audit']
+  assert.deepEqual(audit.strategy.matrix, { target: ['backend', 'frontend', 'desktop', 'scripts/browser-smoke'] })
+  const install = audit.steps.find(step => step.run === 'npm ci --prefix ${{ matrix.target }} --ignore-scripts --no-audit')
+  const enforce = audit.steps.find(step => step.name === 'Audit dependencies and enforce result integrity')
+  for (const item of [audit, install, enforce]) {
+    assert.ok(item && item.if === undefined && !item['continue-on-error'])
+  }
+  assert.ok(audit.steps.indexOf(install) < audit.steps.indexOf(enforce))
+  assert.equal(enforce.shell, 'bash')
+  assert.deepEqual(enforce.run.trim().split('\n').map(line => line.trim()), [
+    'set -uo pipefail', 'set +e',
+    'npm --prefix ${{ matrix.target }} audit --json --fetch-timeout=30000 --fetch-retries=1 > audit-report.json',
+    'AUDIT_EXIT=$?', 'set -e', 'node scripts/check-npm-audit.js audit-report.json "$AUDIT_EXIT"',
+  ])
+  assert.ok(security.jobs['pr-gate'].needs.includes('npm-audit'))
   for (const [name, workflow] of Object.entries(files)) {
     // 检查工作流步骤，不把 YAML 中的说明和注释当成命令。
     for (const job of Object.values(workflow.jobs)) {
@@ -42,6 +57,18 @@ test('三个包按月检查，保留定时和合并安全检查，工作流不�
   const files = Object.fromEntries(fs.readdirSync('.github/workflows').filter(f => /\.ya?ml$/.test(f))
     .map(f => [f, read('workflows/' + f)]))
   checkWorkflows(files)
+  for (const change of [
+    job => job.strategy.matrix.target.shift(),
+    job => { job.strategy.matrix.exclude = [{ target: 'desktop' }] },
+    job => { job.if = false },
+    job => { job.steps.at(-1)['continue-on-error'] = true },
+    job => { job.steps.at(-1).run = job.steps.at(-1).run.replace('AUDIT_EXIT=$?', 'AUDIT_EXIT=0') },
+    job => { job.steps.at(-1).run = job.steps.at(-1).run.replace(/node scripts\/check-npm-audit.+/, '') },
+  ]) {
+    const broken = structuredClone(files)
+    change(broken['security-scan.yml'].jobs['npm-audit'])
+    assert.throws(() => checkWorkflows(broken), assert.AssertionError)
+  }
   files['bad.yml'] = { jobs: { bad: { steps: [{ run: 'gh pr merge --auto' }] } } }
   assert.throws(() => checkWorkflows(files), assert.AssertionError)
 })
