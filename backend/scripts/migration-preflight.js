@@ -64,7 +64,7 @@ async function main() {
     const mysql = require('mysql2/promise')
     const { env } = require('../src/config/env')
     const dir = path.join(__dirname, '../src/database')
-    conn = await mysql.createConnection({ host: env.DB_HOST, port: env.DB_PORT, user: env.DB_USER, password: env.DB_PASSWORD, database: env.DB_NAME, connectTimeout: 5000, multipleStatements: false })
+    conn = await mysql.createConnection({ ...env.DB_AUTH_OPTIONS, host: env.DB_HOST, port: env.DB_PORT, user: env.DB_USER, password: env.DB_PASSWORD, database: env.DB_NAME, connectTimeout: 5000, multipleStatements: false })
     await conn.query('START TRANSACTION READ ONLY')
     const result = await checkMigrationConditions(conn, { files: fs.readdirSync(dir).filter(file => file.endsWith('.sql')).sort(), read: file => fs.readFileSync(path.join(dir, file), 'utf8') })
     console.log(JSON.stringify({ status: 'migration-preflight-ok', ...result }))

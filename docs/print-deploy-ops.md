@@ -495,3 +495,7 @@ Windows RAW 打印直接运行安装包 `app.asar.unpacked/lib/print-zpl-raw.ps1
 - **MySQL binlog、迁移前备份与 cron 日志**：`docker/mysql/my.cnf` 显式配置 `binlog_expire_logs_seconds = 259200`（3 天），收口单机云盘 binlog 膨胀；`scripts/lib/pre-migrate-backup.js` 将 `verify` 超时由 20s 调整为 80s（`create` 210s + `verify` 80s 保持在 300s 外层预算内）；`scripts/backup-db.sh` 新增低 IO 清理超 14 天的历史 `pre-migrate-*` 目录（至少保留最近 3 份）并对超 5 MiB 的 5 个宿主机 cron 日志自动截尾。
 - **发布隧道与 Nginx 安全细节**：`scripts/wg-ws-relay.js` 热路径刷新 peer 改为非阻塞异步 `execFile`（3s 超时）并在 `SIGTERM` 增加 5s 强退兜底，`deploy/systemd/flowcube-wg-ws.service` 补齐 `MemoryMax=256M` / `TasksMax=64` / `TimeoutStopSec=10`；`docker/nginx.conf` 为 `/versions/` 补齐安全响应头、为 `/api/` 设 `proxy_read_timeout 120s`、为 `/api/assistant/chat-stream` 设 `client_max_body_size 2m`。
 - **CI 供应链与效率收口**：`.github/workflows/security-scan.yml` 固定 `github/codeql-action/upload-sarif` 至 commit SHA、收紧顶层 `permissions` 为 `contents: read` 并为全部 job 补齐 `timeout-minutes`；`.github/workflows/test.yml` 为第 5 个 MySQL 容器（`consistency-audit-20260926`）补齐 tmpfs 与 5s 健康检查，并为两个工作流启用 PR 级 `concurrency` 自动取消。
+
+### 依赖变更验收
+
+[依赖管理](verification-commands.md#依赖管理)规定月度审核、安全修复和打印专项。桌面打包下载器的 Electron、Undici 精确版本与下载回归同步修改。MySQL 认证公钥通过已确认的容器取得，操作见 [部署说明](DEPLOY.md#mysql-首次认证与重连)。

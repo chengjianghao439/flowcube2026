@@ -14,20 +14,20 @@
     "resync:inventory-stock": "node scripts/resync-inventory-stock.js"
   },
   "dependencies": {
-    "@napi-rs/canvas": "1.0.13",
+    "@napi-rs/canvas": "1.2.1",
     "@sentry/node": "^10.74.0",
     "bcryptjs": "^2.4.3",
     "cors": "^2.8.5",
     "dotenv": "^16.4.7",
     "exceljs": "^4.4.0",
     "express": "^4.22.3",
-    "express-rate-limit": "^8.7.1",
+    "express-rate-limit": "^8.7.6",
     "helmet": "^8.0.0",
     "jsbarcode": "3.12.3",
     "jsonwebtoken": "^9.0.2",
-    "mammoth": "^1.13.0",
+    "mammoth": "^1.13.1",
     "multer": "^2.5.0",
-    "mysql2": "^3.24.6",
+    "mysql2": "^3.26.6",
     "pdf-parse": "^2.4.5",
     "proxy-addr": "^2.0.8",
     "zod": "^4.6.7"
@@ -35,8 +35,8 @@
   "devDependencies": {
     "@eslint/js": "^9.39.5",
     "@zxing/library": "0.21.3",
-    "eslint": "^10.13.0",
-    "globals": "^17.13.0"
+    "eslint": "^10.16.0",
+    "globals": "^17.15.0"
   },
   "overrides": {
     "cross-spawn": "^7.1.2",

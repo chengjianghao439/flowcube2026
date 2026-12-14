@@ -60,7 +60,8 @@ assert_mysql_ready() {
   # authentication. Require TCP and SQL on this exact container; secrets expand
   # only inside it, never into host arguments or deployment output.
   sql_result=$(DOCKER_COMMAND_TIMEOUT=5 docker exec "$mysql_id" sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql --protocol=TCP -h127.0.0.1 -P3306 --connect-timeout=2 -uroot --database="$MYSQL_DATABASE" --batch --skip-column-names -e "SELECT 1"' 2>/dev/null) || return 1
-  [ "$sql_result" = '1' ]
+  [ "$sql_result" = '1' ] || return 1
+  READY_MYSQL_ID="$mysql_id"
 }
 
 ensure_mysql_ready() {
@@ -195,6 +196,10 @@ if command -v docker >/dev/null 2>&1 && [ -f docker-compose.yml ]; then
   fi
   assert_expected_commit
   ensure_mysql_ready
+  # 仅从本次部署已核实的 MySQL 容器读取公开部分，供预检、迁移和新连接池使用。
+  DB_SERVER_PUBLIC_KEY_BASE64=$(DOCKER_COMMAND_TIMEOUT=5 docker exec "$READY_MYSQL_ID" cat /var/lib/mysql/public_key.pem | base64 | tr -d '\r\n') || fail_deploy '无法读取 MySQL 认证公钥'
+  [ -n "$DB_SERVER_PUBLIC_KEY_BASE64" ] || fail_deploy 'MySQL 认证公钥为空'
+  export DB_SERVER_PUBLIC_KEY_BASE64
   assert_migration_conditions
   frontend_image=$(docker image inspect -f '{{.Id}}' "flowcube-frontend:${expected}")
   # Prepare while the source container is still available and before business

@@ -71,6 +71,7 @@ services:
       TZ: Asia/Shanghai
       PORT: ${PORT:-3000}
       DB_HOST: ${DB_HOST:-mysql}
+      DB_SERVER_PUBLIC_KEY_BASE64: ${DB_SERVER_PUBLIC_KEY_BASE64:-}
       DB_PORT: ${DB_PORT:-3306}
       DB_USER: ${DB_USER:?DB_USER is required}
       DB_PASSWORD: ${DB_PASSWORD:?DB_PASSWORD is required}

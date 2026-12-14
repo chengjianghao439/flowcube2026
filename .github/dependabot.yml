@@ -1,5 +1,5 @@
 # ============================================================
-# 极序 Flow — Dependabot 每周依赖更新配置
+# 极序 Flow — Dependabot 每月常规版本检查，安全告警单独处理
 # 文档：https://docs.github.com/en/code-security/dependabot
 # ============================================================
 version: 2
@@ -8,8 +8,7 @@ updates:
   - package-ecosystem: "npm"
     directory: "/backend"
     schedule:
-      interval: "weekly"
-      day: "monday"
+      interval: "monthly"
       time: "06:00"
       timezone: "Asia/Shanghai"
     target-branch: "main"
@@ -18,7 +17,7 @@ updates:
       - "backend"
     # 限制同时打开的 PR 数
     open-pull-requests-limit: 10
-    # 版本策略：补丁和次要版本自动合并，大版本需要人工审查
+    # 仅创建升级申请。所有版本人工审核，不自动合并或发布
     versioning-strategy: increase
     # 忽略大版本跳跃（避免 break change）
     ignore:
@@ -36,8 +35,7 @@ updates:
   - package-ecosystem: "npm"
     directory: "/frontend"
     schedule:
-      interval: "weekly"
-      day: "monday"
+      interval: "monthly"
       time: "06:00"
       timezone: "Asia/Shanghai"
     target-branch: "main"
@@ -62,8 +60,7 @@ updates:
   - package-ecosystem: "npm"
     directory: "/desktop"
     schedule:
-      interval: "weekly"
-      day: "monday"
+      interval: "monthly"
       time: "06:00"
       timezone: "Asia/Shanghai"
     target-branch: "main"

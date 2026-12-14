@@ -122,6 +122,10 @@ if(cmd==='docker') {
  if(a==='compose ps -aq mysql') {if(!first||fs.existsSync(mysqlStarted))console.log(s==='multi_mysql'?'old-mysql-container\\nother-mysql-container':'old-mysql-container');process.exit(0);}
  if(args[0]==='inspect'&&a.includes('.State.Status')) {console.log(s==='mysql_stopped'?'exited healthy':['mysql_unhealthy','first_unhealthy'].includes(s)?'running unhealthy':s==='mysql_no_health'?'running missing':'running healthy');process.exit(0);}
  if(args[0]==='image'&&args[1]==='inspect'&&args.at(-1).startsWith('mysql:')) {process.exit(s==='first_missing_pin'?1:0);}
+ if(args[0]==='exec'&&args.at(-1)==='/var/lib/mysql/public_key.pem') {
+   if(s==='mysql_no_public_key') process.exit(1);
+   console.log('synthetic-public-key');process.exit(0);
+ }
  if(args[0]==='exec'&&a.includes('SELECT 1')) {
    if(!a.includes('--protocol=TCP')||!a.includes('-h127.0.0.1')||!a.includes('-P3306')||!a.includes('--connect-timeout=2')||!a.includes('MYSQL_PWD="$MYSQL_ROOT_PASSWORD"'))process.exit(1);
    if(['mysql','mysql_auth_fail','first_auth_fail'].includes(s))process.exit(1);
@@ -309,6 +313,14 @@ test('失败不改写PDA兼容清单', () => {
   assert.equal(r.legacyMeta.versionCode, 2)
   assert.match(r.stderr, /保持业务停写/)
 })
+test('无法取得指定 MySQL 容器公钥时在停写和迁移前退出', () => {
+  const r = deployment('mysql_no_public_key')
+  assert.notEqual(r.status, 0)
+  assert.match(r.stderr, /MySQL 认证公钥/)
+  assert.ok(r.commands.some(c => c.join(' ') === 'docker exec old-mysql-container cat /var/lib/mysql/public_key.pem'))
+  assert.ok(!r.commands.some(c => /compose (stop|run)/.test(c.join(' '))))
+})
+
 for (const phase of ['前置检查', '暂停写入', '数据库迁移', '迁移完成', '应用切换与验收']) {
   test(`${phase} 收到信号仍失败退出，停写后不恢复写入`, () => {
     const r = deployment('success', source => {

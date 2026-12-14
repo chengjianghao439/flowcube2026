@@ -171,6 +171,7 @@ async function runMigrations({ checkGapsOnly = false, through, connection, migra
 function createMigrationConnection() {
   const { env } = require('../config/env')
   return mysql2.createConnection({
+    ...env.DB_AUTH_OPTIONS,
     host: env.DB_HOST,
     port: env.DB_PORT,
     user: env.DB_USER,

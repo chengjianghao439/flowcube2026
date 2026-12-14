@@ -3,6 +3,7 @@ const { env } = require('./env')
 const { boundPoolAcquisition } = require('../utils/boundedPool')
 
 const pool = mysql.createPool({
+  ...env.DB_AUTH_OPTIONS,
   host: env.DB_HOST,
   port: env.DB_PORT,
   user: env.DB_USER,

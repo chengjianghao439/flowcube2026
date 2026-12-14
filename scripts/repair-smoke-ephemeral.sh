@@ -263,6 +263,11 @@ if ! mysql_ready; then
   exit 1
 fi
 
+# 通过本批容器的管理通道取公钥，与应用首次连接无关。
+DB_SERVER_PUBLIC_KEY_BASE64="$(d exec "$CTR_ID" cat /var/lib/mysql/public_key.pem | base64 | tr -d '\r\n')"
+[[ -n "$DB_SERVER_PUBLIC_KEY_BASE64" ]] || exit 1
+export DB_SERVER_PUBLIC_KEY_BASE64
+
 if [[ "$(d exec -e MYSQL_PWD="$ROOT_PW" "$CTR_ID" mysql -uroot -N -B -e 'SELECT @@datadir')" != '/var/lib/mysql/' ]]; then
   echo '[test-db] MySQL 实际数据目录与专属卷不符，保留现场。' >&2
   CTR_CREATED=0

@@ -67,6 +67,8 @@
 
 ## 0.2 有守卫的规则
 
+- 依赖按月检查，严重和高危告警立即评估，优先兼容补丁。大版本须说明收益，打印、库存和数据库须专项验证。禁止自动合并或发布，过期和重复申请核实后清理。见 [依赖管理](docs/verification-commands.md#依赖管理) 和 `npm run test:dependency-policy`。
+
 - 旧箱贴失效与打印结果分开，重封只登记当前标签，补打、重试及回执核对原箱和当前仓。见 `npm run test:print`、`npm run smoke:print-queue`。
 - 离线打印按完整批次轮转，领取与改派先锁原电脑再锁任务。回归见 `docs/verification-commands.md` 的「分区打印专项」。
 - 桌面退出与更新、连接恢复、列表列宽和本机打印状态的回归入口见 `docs/verification-commands.md` 的「桌面端专项」。
