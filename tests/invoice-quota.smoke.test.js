@@ -649,6 +649,20 @@ async function scenarioTrackingAndAllocations({ http, pool }, log, token, cleanu
   const [source] = await dbQuery(pool, 'SELECT source_type,source_id FROM fin_invoices WHERE id=?', [expense.id])
   log.assert('费用发票普通编辑保留原业务类型和 ID',
     memo.status === 200 && source?.source_type === 'expense' && Number(source.source_id) === po.orderId)
+  for (const patch of [{ sourceId: po.orderId }, { sourceType: 'expense' }]) {
+    const kept = await putInvoice(http, pool, token, expense.id, patch)
+    const [expenseRow] = await dbQuery(pool, 'SELECT source_type,source_id,source_no FROM fin_invoices WHERE id=?', [expense.id])
+    log.assert('部分回传费用的 ' + Object.keys(patch)[0] + ' 不串到已满额的同号采购单或丢失来源',
+      kept.status === 200 && expenseRow.source_type === 'expense' &&
+        Number(expenseRow.source_id) === po.orderId && expenseRow.source_no === null, 'status=' + kept.status)
+  }
+  const typeOnly = await putInvoice(http, pool, token, expense.id, { sourceType: 'purchase_order' })
+  log.assert('只切换业务类型时禁止沿用原费用 ID 去查采购单',
+    typeOnly.status === 400 && typeOnly.data?.code === 'INVOICE_SOURCE_INCOMPLETE', typeOnly.data?.code)
+  const byId = await putInvoice(http, pool, token, freight.id, { sourceId: 42 })
+  const [freightRow] = await dbQuery(pool, 'SELECT source_type,source_id,source_no FROM fin_invoices WHERE id=?', [freight.id])
+  log.assert('仅补运费单 ID 不会按旧单号反查采购',
+    byId.status === 200 && freightRow.source_type === 'freight' && Number(freightRow.source_id) === 42 && freightRow.source_no === po.orderNo)
 
   const dup = await seedSaleWithReceivable(pool, 100, cleanup)
   const over = await create(120, { allocations: [
@@ -657,6 +671,31 @@ async function scenarioTrackingAndAllocations({ http, pool }, log, token, cleanu
   ] })
   log.assert('同一订单用 ID 与单号重复分摊时校验本票合计',
     over.status === 400 && over.code === 'INVOICE_OVER_QUOTA', 'status=' + over.status)
+  const split = await create(60, { allocations: [
+    { sourceId: dup.orderId, allocatedAmount: 25.01 },
+    { sourceNo: dup.orderNo, allocatedAmount: 34.99 },
+  ] })
+  const detail = await track({ direction: 'sale', includeUnpaid: 1, keyword: dup.orderNo })
+  const splitTracked = detail.data?.data?.list?.find(r => r.orderId === dup.orderId)
+  log.assert('同一票分两行计入同一订单的金额相加，张数只算一张',
+    split.status === 201 && splitTracked?.invoicedAmount === 60 && splitTracked?.invoiceCount === 1,
+    'count=' + splitTracked?.invoiceCount)
+  const single = [{ sourceId: dup.orderId, allocatedAmount: 5 }]
+  const conflict = await create(5, { sourceType: 'sale_order', sourceId: b.orderId, allocations: single })
+  log.assert('建票时拒绝抬头 ID 和分摊单据不一致',
+    conflict.status === 400 && conflict.code === 'INVOICE_ALLOCATION_SOURCE_CONFLICT', 'status=' + conflict.status)
+  const accept = await create(5, { sourceNo: dup.orderNo, sourceId: dup.orderId, allocations: single })
+  log.assert('重复提供匹配的抬头和单张分摊允许登记', accept.status === 201)
+  const conflictNo = await putInvoice(http, pool, token, accept.id, { sourceNo: b.orderNo, allocations: single })
+  const [preserved] = await dbQuery(pool, 'SELECT source_no,revision FROM fin_invoices WHERE id=?', [accept.id])
+  log.assert('编辑时拒绝抬头单号和分摊单据不一致，单号与版本不变',
+    conflictNo.status === 400 && conflictNo.data?.code === 'INVOICE_ALLOCATION_SOURCE_CONFLICT' &&
+      preserved?.source_no === dup.orderNo && Number(preserved.revision) === 1, 'status=' + conflictNo.status)
+  const expenseAlloc = await create(3, {
+    ...purchase, sourceType: 'freight', allocations: [{ sourceType: 'expense', sourceId: po.orderId, allocatedAmount: 3 }],
+  })
+  log.assert('进项分摊不允许以运费抬头代替费用明细',
+    expenseAlloc.status === 400 && expenseAlloc.code === 'INVOICE_ALLOCATION_SOURCE_CONFLICT')
   const mismatch = await create(10, { allocations: [{ sourceId: a.orderId, allocatedAmount: 9.99 }] })
   log.assert('分摊合计少一分也要拒绝',
     mismatch.status === 400 && mismatch.code === 'INVOICE_ALLOCATION_SUM_MISMATCH', 'status=' + mismatch.status)

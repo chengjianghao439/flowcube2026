@@ -6,7 +6,7 @@
 const { pool } = require('../../config/db')
 const AppError = require('../../utils/AppError')
 const { beijingTodayYmd } = require('../../utils/backendTime')
-const { cashCents, cashText } = require('../../utils/cashMoney')
+const { cashCents, cashNumber, cashText } = require('../../utils/cashMoney')
 const logger = require('../../utils/logger')
 
 const getWarehouseScope = () => require('../../utils/warehouseScope')
@@ -450,6 +450,35 @@ async function resolveAndCheckAllocations(conn, { invoiceType, partyName, amount
   return resolved
 }
 
+// 分摊是事实来源。兼容只传明细、回传相同抬头两种表单，避免悄悄覆盖相互矛盾的输入。
+function sourceFromAllocations(rows, supplied) {
+  const { sourceType, sourceId, sourceNo } = rows[0]
+  const source = rows.length === 1
+    ? { sourceType, sourceId, sourceNo }
+    : { sourceType, sourceId: null, sourceNo: rows.map(a => a.sourceNo).filter(Boolean).join(',').slice(0, 40) || null }
+  const providedNo = optionalText(supplied.sourceNo)
+  if ((supplied.sourceType != null && supplied.sourceType !== source.sourceType)
+      || (supplied.sourceId != null && Number(supplied.sourceId) !== Number(source.sourceId))
+      || (providedNo && providedNo !== source.sourceNo)) {
+    throw new AppError('发票抬头关联单据与分摊明细不一致，请核对', 400, 'INVOICE_ALLOCATION_SOURCE_CONFLICT')
+  }
+  return source
+}
+
+function sourceForEdit(cur, changes) {
+  // 改类型时不能继承不同业务表的单号或 ID。界面只改关联单号时，仍按原约定重查或清空。
+  const typeChanged = changes.sourceType !== undefined && changes.sourceType !== cur.sourceType
+  const numberChanged = changes.sourceNo !== undefined && optionalText(changes.sourceNo) !== cur.sourceNo
+  const idChanged = changes.sourceId !== undefined && changes.sourceId !== cur.sourceId
+  const keepKind = !typeChanged && !numberChanged && ['expense', 'freight'].includes(cur.sourceType)
+  const sourceType = keepKind ? cur.sourceType : changes.sourceType ?? null
+  const sourceId = changes.sourceId !== undefined ? changes.sourceId
+    : typeChanged || numberChanged ? null : cur.sourceId
+  const sourceNo = changes.sourceNo !== undefined ? optionalText(changes.sourceNo)
+    : typeChanged || (idChanged && !(keepKind && cur.sourceId == null)) ? null : cur.sourceNo
+  return { sourceType, sourceId, sourceNo }
+}
+
 async function createInvoice(d, operator, companyId = 1, { scopeWarehouseIds = null, requestKey = null } = {}) {
   const v = validatePayload(d)
   const cid = Number(companyId) || 1
@@ -493,9 +522,7 @@ async function createInvoice(d, operator, companyId = 1, { scopeWarehouseIds = n
     })
     let source
     if (resolvedAllocs.length) {
-      source = resolvedAllocs.length === 1
-        ? { sourceType: resolvedAllocs[0].sourceType, sourceId: resolvedAllocs[0].sourceId, sourceNo: resolvedAllocs[0].sourceNo }
-        : { sourceType: resolvedAllocs[0].sourceType, sourceId: null, sourceNo: resolvedAllocs.map(a => a.sourceNo).filter(Boolean).join(',').slice(0, 40) || null }
+      source = sourceFromAllocations(resolvedAllocs, d)
     } else {
       const quota = await assertInvoiceQuota({ ...d, invoiceType: v.type, amountWithTax: v.withTax }, null, conn, { scopeWarehouseIds })
       source = resolveSource(v.type, {
@@ -603,17 +630,9 @@ async function updateInvoice(id, d, operator, companyId = 1, { scopeWarehouseIds
     if (cur.invoiceType === 1) {
       await assertNoCodeLessInputDuplicate(conn, cid, code, v.no, v.party, taxNo, date, Number(id))
     }
-    const sourceNoProvided = d.sourceNo !== undefined
-    const nextSourceNo = sourceNoProvided
-      ? (String(d.sourceNo || '').trim() || null)
-      : cur.sourceNo
-    // 普通编辑会回传原单号（费用票可能为 null），未更换来源时保留原业务类型与编号。
-    const keepNonOrder = ['expense', 'freight'].includes(cur.sourceType)
-      && nextSourceNo === cur.sourceNo && d.sourceType === undefined && d.sourceId === undefined
-    const explicitType = keepNonOrder ? cur.sourceType : d.sourceType ?? null
-    const nextSourceId = sourceNoProvided && !keepNonOrder ? (d.sourceId ?? null) : (d.sourceId ?? cur.sourceId)
+    const next = sourceForEdit(cur, d)
     const hasAllocations = Array.isArray(d.allocations)
-    if (!hasAllocations && cur.allocations.length && (nextSourceNo !== cur.sourceNo
+    if (!hasAllocations && cur.allocations.length && (next.sourceNo !== cur.sourceNo
         || (d.sourceId !== undefined && d.sourceId !== cur.sourceId)
         || (d.sourceType !== undefined && d.sourceType !== cur.sourceType))) {
       throw new AppError('这张发票已有分摊明细，修改关联单据时请同时更新分摊', 400, 'INVOICE_ALLOCATION_SOURCE_CONFLICT')
@@ -624,18 +643,14 @@ async function updateInvoice(id, d, operator, companyId = 1, { scopeWarehouseIds
     })
     let source
     if (resolvedAllocs.length) {
-      source = resolvedAllocs.length === 1
-        ? { sourceType: resolvedAllocs[0].sourceType, sourceId: resolvedAllocs[0].sourceId, sourceNo: resolvedAllocs[0].sourceNo }
-        : { sourceType: resolvedAllocs[0].sourceType, sourceId: null, sourceNo: resolvedAllocs.map(a => a.sourceNo).filter(Boolean).join(',').slice(0, 40) || null }
+      source = sourceFromAllocations(resolvedAllocs, d)
     } else {
       const quota = await assertInvoiceQuota(
         {
           ...cur, ...d,
           invoiceType: cur.invoiceType,
-          sourceType: explicitType,
+          ...next,
           amountWithTax: v.withTax,
-          sourceNo: nextSourceNo,
-          sourceId: nextSourceId,
         },
         id,
         conn,
@@ -643,9 +658,9 @@ async function updateInvoice(id, d, operator, companyId = 1, { scopeWarehouseIds
       )
       source = resolveSource(cur.invoiceType, {
         quota,
-        fallbackSourceNo: nextSourceNo,
-        explicitType,
-        explicitId: keepNonOrder ? nextSourceId : d.sourceId ?? null,
+        fallbackSourceNo: next.sourceNo,
+        explicitType: next.sourceType,
+        explicitId: next.sourceId,
       })
     }
     const [r] = await conn.query(
@@ -910,44 +925,35 @@ async function getOrderInvoiceTracking({
 
   // 2) 汇总每张订单已登记有效发票金额与发票号（单单直挂 + 多单分摊不重复计算）
   const invByOrderId = new Map()
-  const addInv = (oid, amt, invNo) => {
-    if (!oid) return
-    const cur = invByOrderId.get(oid) || { amount: 0, count: 0, nos: [] }
-    cur.amount = round2(cur.amount + Number(amt || 0))
-    cur.count += 1
-    if (invNo && !cur.nos.includes(invNo)) cur.nos.push(invNo)
-    invByOrderId.set(oid, cur)
-  }
   const orderIdByNo = new Map(orders.map(o => [String(o.order_no), Number(o.id)]))
-
-  const [directInvRows] = await pool.query(
-    `SELECT fi.source_id, fi.source_no, fi.amount_with_tax, fi.invoice_no
+  const numbers = orderNos.length ? orderNos : ['__NONE__']
+  // 直挂和分摊在同一语句快照内读取，避免编辑切换来源的瞬间少算或重算。
+  const [invoiceRows] = await pool.query(
+    `SELECT fi.source_id, fi.source_no, fi.amount_with_tax AS amount, fi.invoice_no, fi.id AS invoice_id
        FROM fin_invoices fi
       WHERE fi.company_id = ? AND fi.invoice_type = ? AND fi.deleted_at IS NULL
         AND (fi.source_type IS NULL OR fi.source_type NOT IN ('expense', 'freight'))
         AND NOT ((fi.invoice_type = 2 AND fi.status = 2) OR (fi.invoice_type = 1 AND fi.status = 4))
         AND NOT EXISTS (SELECT 1 FROM fin_invoice_allocations a2 WHERE a2.invoice_id = fi.id)
-        AND (fi.source_id IN (?) OR fi.source_no IN (?))`,
-    [cid, invoiceType, orderIds, orderNos.length ? orderNos : ['__NONE__']],
-  )
-  for (const r of directInvRows) {
-    const oid = r.source_id ? Number(r.source_id) : orderIdByNo.get(String(r.source_no || ''))
-    addInv(oid, r.amount_with_tax, r.invoice_no)
-  }
-
-  const [allocInvRows] = await pool.query(
-    `SELECT a.source_id, a.source_no, a.allocated_amount, fi.invoice_no
+        AND (fi.source_id IN (?) OR fi.source_no IN (?))
+      UNION ALL
+     SELECT a.source_id, a.source_no, a.allocated_amount, fi.invoice_no, fi.id
        FROM fin_invoice_allocations a
        JOIN fin_invoices fi ON fi.id = a.invoice_id
       WHERE fi.company_id = ? AND fi.invoice_type = ? AND fi.deleted_at IS NULL
         AND NOT ((fi.invoice_type = 2 AND fi.status = 2) OR (fi.invoice_type = 1 AND fi.status = 4))
         AND a.source_type = ?
         AND (a.source_id IN (?) OR a.source_no IN (?))`,
-    [cid, invoiceType, sourceType, orderIds, orderNos.length ? orderNos : ['__NONE__']],
+    [cid, invoiceType, orderIds, numbers, cid, invoiceType, sourceType, orderIds, numbers],
   )
-  for (const r of allocInvRows) {
+  for (const r of invoiceRows) {
     const oid = r.source_id ? Number(r.source_id) : orderIdByNo.get(String(r.source_no || ''))
-    addInv(oid, r.allocated_amount, r.invoice_no)
+    if (!oid) continue
+    const inv = invByOrderId.get(oid) || { cents: 0n, ids: new Set(), nos: new Set() }
+    inv.cents += cashCents(r.amount)
+    inv.ids.add(r.invoice_id)
+    if (r.invoice_no) inv.nos.add(r.invoice_no)
+    invByOrderId.set(oid, inv)
   }
 
   // 3) 拼装订单开票视图并按业务口径过滤
@@ -957,8 +963,8 @@ async function getOrderInvoiceTracking({
     const oid = Number(o.id)
     const pay = o.payment_record_id ? payByRecord.get(Number(o.payment_record_id)) : null
     const designatedPaid = pay ? pay.designatedPaid : 0
-    const inv = invByOrderId.get(oid) || { amount: 0, count: 0, nos: [] }
-    const invoicedAmount = round2(inv.amount)
+    const inv = invByOrderId.get(oid)
+    const invoicedAmount = inv ? cashNumber(inv.cents) : 0
     const orderTotal = round2(o.pr_total != null ? Number(o.pr_total) : Number(o.order_net_total))
     const paidTotal = round2(o.pr_paid != null ? Number(o.pr_paid) : 0)
     const exempt = Number(o.invoice_exempt) === 1
@@ -980,7 +986,8 @@ async function getOrderInvoiceTracking({
     else if (invoicedAmount + 0.005 < targetAmount) invoiceStatus = 'partial'
     else invoiceStatus = 'billed'
 
-    const invoiceNosText = inv.nos.join('、')
+    const invoiceNos = inv ? [...inv.nos] : []
+    const invoiceNosText = invoiceNos.join('、')
     if (kwLower) {
       const hay = `${o.order_no || ''} ${o.party_name || ''} ${invoiceNosText} ${pay?.accountNames || ''}`.toLowerCase()
       if (!hay.includes(kwLower)) continue
@@ -1004,8 +1011,8 @@ async function getOrderInvoiceTracking({
       targetAmount,
       invoicedAmount,
       remainingAmount,
-      invoiceCount: inv.count,
-      invoiceNos: inv.nos,
+      invoiceCount: inv?.ids.size ?? 0,
+      invoiceNos,
       invoiceStatus,
       invoiceExempt: exempt,
       taxIncluded: Number(o.tax_included) === 1,

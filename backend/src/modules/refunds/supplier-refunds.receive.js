@@ -37,13 +37,14 @@ async function balanceAfterRefund(conn,payment,budget,amount) {
   const {ap,po,pr,gross}=payment
   const oldPaid=moneyUnits(ap.paid_amount),paid=oldPaid-amount,total=moneyUnits(ap.total_amount),oldBalance=moneyUnits(ap.balance)
   const invalid=()=>new AppError('原应付金额或退货信用余额异常，请人工核对',409,'SUPPLIER_REFUND_BUDGET_EXCEEDED')
+  if(ap.party_id!=null&&Number(ap.party_id)!==Number(po.supplier_id))throw invalid()
   if(paid<0n||total<0n||oldBalance<0n||oldPaid>total&&oldBalance!==0n)throw invalid()
   if(paid>total&&(Number(pr.status)!==3||Number(ap.status)!==3))throw invalid()
   if(Number(pr.status)===3){
     const [transfers]=await conn.query("SELECT amount FROM payment_entries WHERE record_id=? AND method='excess_to_advance' ORDER BY id FOR SHARE",[ap.id])
     if(paid>total||transfers.length){
       const [credits]=await conn.query(
-        `SELECT pr.id AS return_id,pr.total_amount,e.delta FROM party_ledger_events e
+        `SELECT pr.id AS return_id,pr.total_amount,e.delta,e.party_id FROM party_ledger_events e
          JOIN purchase_returns pr ON pr.purchase_order_id=e.order_id AND pr.return_no=e.document_no
          WHERE e.record_id=? AND e.order_id=? AND e.type=1 AND e.event_type='RETURN'
            AND pr.supplier_id=? AND pr.warehouse_id=? AND pr.status=3 AND pr.deleted_at IS NULL`,
@@ -51,6 +52,7 @@ async function balanceAfterRefund(conn,payment,budget,amount) {
       const executed=new Map()
       let remaining=0n
       for(const row of credits){
+        if(row.party_id!=null&&Number(row.party_id)!==Number(po.supplier_id))throw invalid()
         const id=Number(row.return_id),credit=moneyUnits(row.total_amount)
         if(executed.has(id)||credit<=0n||credit!==-moneyUnits(row.delta))throw invalid()
         executed.set(id,credit)

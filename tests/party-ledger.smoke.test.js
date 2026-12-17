@@ -380,6 +380,53 @@ test('手工账款、转预收预付和退回余额在同一往来账中闭合',
     return { original, other, first, second, create }
   }
 
+  for (const append of [false, true]) {
+    await t.test('月结' + (append ? '追加' : '建单') + '在归属读取后发生冲减，按加锁时的实际金额汇总', async t => {
+      const party = await fixture(t, 2)
+      const monthly = () => party.manual({ settlementType: 2 })
+      const create = recordId => statements.create({ type: 2, partyName: party.partyName, recordIds: [recordId] }, operator)
+      const draft = append ? await create((await monthly()).id) : null
+      const incoming = await monthly()
+      const writer = await pool.getConnection()
+      const acquire = pool.getConnection.bind(pool)
+      let changed = false
+      // 仅控制交错点。账款变更和两边的读写、隔离与提交均由不同的真实 MySQL 连接完成。
+      const hook = t.mock.method(pool, 'getConnection', async () => {
+        const owner = await acquire()
+        const query = owner.query.bind(owner)
+        await query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ')
+        t.mock.method(owner, 'query', async (sql, args) => {
+          if (!changed && /FROM payment_records WHERE id=\? FOR UPDATE/i.test(sql) && Number(args[0]) === incoming.id) {
+            const [result] = await writer.query(
+              'UPDATE payment_records SET total_amount=80.1234,balance=80.1234 WHERE id=?', [incoming.id],
+            )
+            assert.equal(result.affectedRows, 1)
+            changed = true
+          }
+          return query(sql, args)
+        })
+        return owner
+      }, { times: 1 })
+      let result
+      try {
+        result = append ? await statements.addItems(draft.id, [incoming.id]) : await create(incoming.id)
+      } finally {
+        hook.mock.restore()
+        writer.release()
+      }
+      assert.equal(changed, true)
+      const [[row]] = await pool.query(
+        'SELECT s.total_amount,s.balance,i.total_amount AS added FROM reconciliation_statements s JOIN reconciliation_statement_items i ON s.id=i.statement_id WHERE s.id=? AND i.record_id=?',
+        [result.id, incoming.id],
+      )
+      const total = append ? 180.2334 : 80.1234
+      assert.equal(Number(row.added), 80.1234)
+      assert.equal(Number(row.total_amount), total)
+      assert.equal(Number(row.balance), total)
+      if (append) assert.equal(result.total, total)
+    })
+  }
+
   await t.test('月结建单以账款单位 ID 为准，拒绝同名不同单位及显式 ID 冲突', async t => {
     const { original, first, second, create } = await monthlyPair(t)
     await assert.rejects(create([first.id, second.id]), { statusCode: 409 })

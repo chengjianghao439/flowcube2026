@@ -209,7 +209,8 @@ async function create({ type, partyId = null, partyName, periodStart, periodEnd,
       }
     }
 
-    await refreshSettlement(conn, statementId)
+    // 归属与编号读取可能已建立旧快照，汇总必须与锁内实际账款一致。
+    await refreshSettlement(conn, statementId, { currentRead: true })
     await conn.commit()
     return { id: statementId, statementNo }
   } catch (error) {
@@ -336,7 +337,7 @@ async function addItems(id, recordIds = []) {
         throw e
       }
     }
-    const summary = await refreshSettlement(conn, id)
+    const summary = await refreshSettlement(conn, id, { currentRead: true })
     await conn.commit()
     return { id: Number(id), addedCount: sortedIds.length, ...summary }
   } catch (error) {

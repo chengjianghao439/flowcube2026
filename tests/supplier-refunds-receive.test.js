@@ -50,12 +50,14 @@ test('已付 30 退 6 分两次收到 4 和 2，余额始终为零，重复回�
   assert.equal(f.data.party_ledger_events.filter(r=>r.event_type==='SUPPLIER_REFUND_IN').length,2)
   assert.equal(f.data.payment_entries.length,1)
 })
-for(const defect of ['unexecuted','unproven','otherRecord','wrongAmount','multiple','negativeBalance','positiveBalance','missingCredit','status','converted']){
+for(const defect of ['unexecuted','unproven','otherRecord','wrongAmount','multiple','negativeBalance','positiveBalance','missingCredit','status','converted','apOwner','creditOwner']){
   test('异常或已转预付的应付信用余额拒绝分次回款 '+defect,async()=>{
     const f=await prepared({mutate:returned}),d=f.data
     if(defect==='unexecuted')d.purchase_returns[0].status=2
     if(defect==='unproven')d.party_ledger_events=[]
     if(defect==='otherRecord')d.party_ledger_events[0].record_id++
+    if(defect==='apOwner')d.payment_records[0].party_id=5
+    if(defect==='creditOwner')d.party_ledger_events[0].party_id=5
     if(defect==='wrongAmount')d.party_ledger_events[0].delta='-6.0100'
     if(defect==='multiple')d.party_ledger_events.push(copy(d.party_ledger_events[0]))
     if(defect==='negativeBalance')Object.assign(d.payment_records[0],{balance:'-0.0100',paid_amount:'28.0000'})

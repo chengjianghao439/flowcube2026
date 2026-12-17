@@ -135,14 +135,14 @@ function fixture(options = {}) {
         }
         if(sql.includes(' FROM acct_periods ')){assert.equal(args[0],'202610');assert.equal(args[1],1);events.push('acct_periods:S');return [state.acct_periods.filter(r=>r.period===args[0]&&r.company_id===args[1]).map(r=>({status:r.status}))]}
 
-        if(sql.startsWith('SELECT pr.id AS return_id,pr.total_amount,e.delta FROM party_ledger_events e')){
+        if(sql.startsWith('SELECT pr.id AS return_id,pr.total_amount,e.delta,e.party_id FROM party_ledger_events e')){
           assert.match(sql,/pr.purchase_order_id=e.order_id AND pr.return_no=e.document_no/)
           assert.match(sql,/e.record_id=\? AND e.order_id=\? AND e.type=1 AND e.event_type='RETURN'/)
           assert.match(sql,/pr.supplier_id=\? AND pr.warehouse_id=\? AND pr.status=3 AND pr.deleted_at IS NULL$/)
           const [ap,po,supplier,warehouse]=args
           return [state.party_ledger_events.filter(e=>e.record_id===ap&&e.order_id===po&&e.type===1&&e.event_type==='RETURN')
             .flatMap(e=>state.purchase_returns.filter(p=>p.purchase_order_id===po&&p.return_no===e.document_no&&p.supplier_id===supplier&&p.warehouse_id===warehouse&&p.status===3&&p.deleted_at==null)
-              .map(p=>({return_id:p.id,total_amount:p.total_amount,delta:e.delta})))]
+              .map(p=>({return_id:p.id,total_amount:p.total_amount,delta:e.delta,party_id:e.party_id})))]
         }
         const m=/ FROM ([a-z_]+)(?:\s|$)/.exec(sql);assert.ok(m,sql);const table=m[1]
         if(!Object.hasOwn(state,table))throw Error('Unknown SQL '+sql)

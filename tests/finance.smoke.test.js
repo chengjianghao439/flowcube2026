@@ -1154,6 +1154,23 @@ async function scenarioReturnCredit(ctx, log, userId, approverId) {
     await checkNet('purchase', orderNo, 30, '供应商待收退款未改变指定账户实付金额')
     const raw = { operationUuid: randomUUID() }, owned = options()
     const run = () => refunds.receive(first, raw, owned)
+    for (const [label, statement] of [
+      ['应付归属', 'UPDATE payment_records SET party_id=? WHERE id=?'],
+      ['退货冲减事件归属', "UPDATE party_ledger_events SET party_id=? WHERE record_id=? AND event_type='RETURN'"],
+    ]) {
+      const [changed] = await pool.query(statement, [supplier.id + 10000, recordId])
+      let reason
+      try {
+        await run()
+      } catch (err) {
+        reason = err.code
+      } finally {
+        await pool.query(statement, [supplier.id, recordId])
+      }
+      const [entry] = await dbQuery(pool, 'SELECT COUNT(*) n FROM finance_account_transactions WHERE account_id=? AND biz_type=6', [accountId])
+      log.assert(label + '与原采购不符时拒绝新回款，纠正后原键可重试',
+        changed.affectedRows === 1 && reason === 'SUPPLIER_REFUND_BUDGET_EXCEEDED' && Number(entry.n) === 0, reason)
+    }
     const [a, b] = await Promise.all([run(), run()])
     const partial = await getRecord(pool, recordId)
     log.assert('分次收回 4 元并发同键只产生一笔入账，应付 24、实付 26、余额 0',
