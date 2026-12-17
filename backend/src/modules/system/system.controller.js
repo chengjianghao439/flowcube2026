@@ -88,7 +88,8 @@ const requestStatus = async (req, res, next) => {
       // 客户端须区分能确认原键的服务与旧版无此协议的 not_found，防止重复登记。
       data.invoiceRequestVersion = 1
     }
-    if (/^(?:finance|payment|expense|hr)\./.test(receiptContext.matchedAction ?? '')) {
+    if (/^(?:finance|payment|expense|hr)\./.test(receiptContext.matchedAction ?? '')
+      || /^expense\.pay(?:[.:]|$)/.test(String(receiptContext.requestedAction ?? '').trim())) {
       await require('../finance/finance-operation-receipt').assertFinanceOperationReceipt(req, res, data, receiptContext)
     }
     const fund = /^finance\.(account|transfer|other)\.create(?:\.[a-f0-9]{16})?$/.exec(receiptContext.matchedAction ?? receiptContext.requestedAction)

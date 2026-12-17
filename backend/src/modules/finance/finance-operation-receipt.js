@@ -105,14 +105,22 @@ async function checkPaymentRecord(base, recordId, data, userId) {
 }
 
 async function assertFinanceOperationReceipt(req, res, receipt, context) {
-  const action = context.matchedAction
+  const requested = String(context.requestedAction).trim()
+  // 未匹配时只为合法的报销付款查询声明能力，不因任意前缀或其它财务动作改变返回约定。
+  const missing = !context.matchedAction && receipt.status === 'not_found'
+  if (missing && !/^expense\.pay(?:[.:][1-9]\d*)?$/.test(requested)) return
+  const action = context.matchedAction ?? (missing ? requested : '')
   const base = Object.keys(actions).find(key => action === key || action.startsWith(key + '.') || action.startsWith(key + ':'))
   if (!base) return
   const [write, view, resource] = actions[base]
   const check = requireAnyPermission([write, view])
   await new Promise((resolve, reject) => check(req, res, error => error ? reject(error) : resolve()))
 
-  const requested = String(context.requestedAction).trim()
+  if (base === 'expense.pay') {
+    resourceSuffix(base, action)
+    receipt.expenseRequestVersion = 1
+    if (missing) return
+  }
   const byPrefix = requested === base || base.startsWith(requested + '.')
   const success = receipt.status === 'success'
   const data = receipt.data

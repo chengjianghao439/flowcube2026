@@ -118,6 +118,24 @@ function fixture(load, base) {
 }
 
 module.exports = function financeOperationReceiptChecks(load) {
+  test('报销付款原键协议仅在支持的动作上声明，未命中也核对当前权限', async () => {
+    const f = fixture(load, 'expense.pay')
+    assert.equal((await f.query()).expenseRequestVersion, 1)
+    assert.equal((await f.query('expense')).expenseRequestVersion, 1)
+    for (const action of ['expense.pay', 'expense.pay.85', 'expense.pay:85']) {
+      const none = await f.query(action, { userId: actor + 1 })
+      assert.equal(none.status, 'not_found')
+      assert.equal(none.expenseRequestVersion, 1)
+    }
+    for (const action of ['expense', 'expense.payment', 'expense.pay.0', 'expense.pay.85.more']) {
+      const none = await f.query(action, { userId: actor + 1 })
+      assert.equal(none.expenseRequestVersion, undefined)
+    }
+    assert.equal((await fixture(load, 'finance.expense.create').query()).expenseRequestVersion, undefined)
+    f.permissions = []
+    await assert.rejects(f.query('expense.pay.85', { userId: actor + 1 }), denied)
+  })
+
   for (const [base, , write, view, , , data] of cases) {
     test('财务回执的原操作权、只读、撤权、恢复与原资源 ' + base, async () => {
       const f = fixture(load, base)
