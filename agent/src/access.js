@@ -9,6 +9,7 @@ import {
   WAREHOUSE_SCOPED_SEARCH_TYPES,
   collectToolExecutionAuthMeta,
   evaluateToolActionAuthorization,
+  toolWarehouseSource,
 } from './tools/action-permissions.js';
 
 import { extractWarehouseIdsDeep } from './guards.js';
@@ -254,14 +255,14 @@ function evaluateToolCallOrMessageAccess({ actor, toolName, argsObj, contentObj,
       }
     }
   }
-  // 兼容旧版经营简报记录（缺 warehouseScopeSnapshot）：限仓用户按最小权限隐藏
-  if (toolName === 'analytics.query' && contentObj) {
-    const action = argsObj?.action ?? contentObj?.data?.action ?? contentObj?.action;
-    if (action === 'dashboard_briefing' && !isUnrestrictedWarehouseActor(actor) && snapshots.length === 0) {
+  // 只有真实工具结果需要检查旧版来源，尚未返回结果的 assistant 调用本身没有快照。
+  if (toolName && contentObj && !isUnrestrictedWarehouseActor(actor) && !metadata?.warehouseScopeSnapshot) {
+    const source = toolWarehouseSource(toolName, argsObj, contentObj);
+    if (source === 'scope' || !isWarehouseScopeSnapshotCovered(actor, source)) {
       return {
         allowed: false,
         code: 'WAREHOUSE_SCOPE_DENIED',
-        message: '历史经营简报缺少原仓库范围依据，已按当前授权范围隐藏',
+        message: '当前授权无法覆盖历史业务结果的完整仓库范围，已隐藏原明细',
       };
     }
   }
@@ -283,6 +284,13 @@ function filterUiBlocksForActor(actor, uiBlocks) {
     filtered.push(block);
   }
   return filtered;
+}
+
+// 原始审计留存不改。被遮盖的对话副本只保留关联提案及渲染状态所需的字段。
+function redactedMetadata(meta) {
+  if (!meta) return null;
+  const keys = ['proposalId', 'proposalIds', 'proposalGuide', 'toolName', 'recovered', 'steps', 'toolCount'];
+  return Object.fromEntries(keys.filter(key => meta[key] !== undefined).map(key => [key, meta[key]]));
 }
 
 const REDACTED_ASSISTANT_PLACEHOLDER = '（历史业务明细已隐藏：当前账号业务权限或仓库范围已变更，仅保留操作状态记录。）';
@@ -453,6 +461,7 @@ export function sanitizeSessionForLiveAccess({ actor, session, messages = [], pr
       if (turnDenied && msg?.role === 'tool') {
         sanitizedMessages.push({
           ...msg,
+          metadata: redactedMetadata(msg.metadata),
           content: JSON.stringify({
             redacted: true,
             status: 'redacted',
@@ -477,6 +486,7 @@ export function sanitizeSessionForLiveAccess({ actor, session, messages = [], pr
           : msg.toolCalls;
         sanitizedMessages.push({
           ...msg,
+          metadata: redactedMetadata(msg.metadata),
           content: REDACTED_ASSISTANT_PLACEHOLDER,
           reasoningContent: null,
           toolCalls: safeToolCalls,
@@ -718,7 +728,7 @@ export function collectInheritedContextProvenance({ liveMessages = [], toolRegis
           actor,
         });
         for (const p of authMeta.requiredPermissions) requiredPermissions.add(p);
-        if (authMeta.warehouseScopeSnapshot) scopeSnapshots.push(authMeta.warehouseScopeSnapshot);
+        if (!meta.warehouseScopeSnapshot && authMeta.warehouseScopeSnapshot) scopeSnapshots.push(authMeta.warehouseScopeSnapshot);
       }
       for (const wid of extractWarehouseIdsDeep({ args: tcInfo?.argsObj, content: contentObj })) {
         warehouseIds.add(wid);

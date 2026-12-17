@@ -178,11 +178,12 @@ export function createCoreReadTools(registry) {
         assertToolActionAuthorized(actor, 'erp.get_document', { docType });
         const detail = await client.get(meta.path(Number(id)));
         let activity = null;
+        let activityUnavailable = false;
         if (includeActivity && meta.activityType) {
           try {
             activity = await client.get(`/api/document-activity/${meta.activityType}/${Number(id)}`);
           } catch {
-            activity = null;
+            activityUnavailable = true;
           }
         }
         return {
@@ -190,7 +191,7 @@ export function createCoreReadTools(registry) {
           id: Number(id),
           route: meta.route ? meta.route(Number(id)) : null,
           detail,
-          ...(includeActivity ? { activity } : {}),
+          ...(includeActivity ? { activity, activityUnavailable: activityUnavailable || !meta.activityType } : {}),
           asOf: new Date().toISOString(),
         };
       },
@@ -326,6 +327,8 @@ export function createCoreReadTools(registry) {
             productName: data?.productName ?? null,
             unit: data?.unit ?? null,
             warehouseId: warehouseId ?? null,
+            // 合计涉及的仓库可能不在前 50 个展示容器中。
+            warehouseIds: targetWhIds,
             onHand,
             reservedQty,
             available: Math.max(0, Number((onHand - reservedQty).toFixed(2))),
@@ -343,7 +346,7 @@ export function createCoreReadTools(registry) {
           }
           const data = await client.get(`/api/inventory/containers?${qs({ productId, warehouseId, barcode, page, pageSize })}`);
           const list = Array.isArray(data) ? data : (data?.list ?? []);
-          return { action, containers: list, total: Number(data?.total ?? list.length), asOf: new Date().toISOString() };
+          return { action, containers: list, total: Number(data?.pagination?.total ?? data?.total ?? list.length), asOf: new Date().toISOString() };
         }
         if (action === 'reservations') {
           if (!productId || !warehouseId) {
@@ -441,7 +444,7 @@ export function createCoreReadTools(registry) {
         return {
           domain,
           list,
-          total: Number(data?.total ?? list.length),
+          total: Number(data?.pagination?.total ?? data?.total ?? list.length),
           statusCounts: data?.statusCounts ?? null,
           asOf: new Date().toISOString(),
         };

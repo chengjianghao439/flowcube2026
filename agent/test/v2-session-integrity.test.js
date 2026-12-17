@@ -619,3 +619,198 @@ test('同一消息的两项同名工具跨摘要后按提案与授权仓分别�
   assert.equal(restricted.includes(b.id), false);
   assert.doesNotMatch(restricted, /"warehouseIds":\[2\]/);
 });
+
+const whOwner = {
+  id: 92, roleId: 7, username: 'synthetic', isSuper: false, warehouseIds: [1, 2],
+  permissions: ['assistant.use', 'inventory.view', 'sale.order.view', 'warehouse.task.view', 'warehouse.view', 'product.view'],
+};
+
+async function historyView({ name, input, get, marker, legacy, owner = whOwner }) {
+  const store = createMemorySessionStore();
+  const session = await store.createSession({ userId: owner.id, title: '合成历史' });
+  const call = { id: 'scope-call', type: 'function', function: { name: name.replace('.', '__'), arguments: JSON.stringify(input) } };
+  let step = 0;
+  let latest;
+  const reads = [];
+  const client = { async get(path) {
+    if (path.startsWith('/api/assistant/context?')) return {};
+    reads.push(path);
+    return get(path);
+  } };
+  const rt = createAgentRuntime({
+    store, fastLlmCall: async () => null,
+    llmCall: async ({ messages }) => {
+      latest = JSON.stringify(messages);
+      if (legacy || step++ > 1) return { content: '继续核对' };
+      if (step === 1) return { content: '', toolCalls: [call] };
+      const result = JSON.parse(messages.find(m => m.role === 'tool').content);
+      assert.equal(result.ok, true, result.error);
+      return { content: marker };
+    },
+  });
+  const dispatch = (actor, message) => rt.dispatch({
+    method: message ? 'POST' : 'GET', pathname: '/sessions/' + session.id + (message ? '/turns' : ''),
+    body: { message }, actor, client,
+  });
+  if (legacy) {
+    for (const msg of [
+      { role: 'user', content: '请查看业务情况' },
+      { role: 'assistant', toolCalls: [call] },
+      { role: 'tool', toolCallId: call.id, toolName: name, content: JSON.stringify(legacy.payload), metadata: legacy.metadata },
+      { role: 'assistant', content: marker },
+    ]) await store.appendMessage(session.id, owner.id, msg);
+  } else {
+    await dispatch(owner, '请查看业务情况');
+  }
+  const unrestricted = { ...owner, warehouseIds: null };
+  const original = await dispatch(unrestricted);
+  assert.ok(JSON.stringify(original).includes(marker));
+  const oldCount = reads.length;
+  const mentions = async actor => JSON.stringify(await dispatch(actor)).includes(marker);
+  const same = await mentions(owner);
+  const narrowed = { ...owner, warehouseIds: [1] };
+  const narrowedDetail = await dispatch(narrowed);
+  const reduced = JSON.stringify(narrowedDetail).includes(marker);
+  for (const message of narrowedDetail.messages.filter(m => m.redacted)) {
+    assert.equal(message.metadata?.warehouseIds, undefined);
+    assert.equal(message.metadata?.warehouseScopeSnapshot, undefined);
+    assert.equal(message.metadata?.warehouseScopeSnapshots, undefined);
+  }
+  const noPermission = await mentions({ ...owner, permissions: ['assistant.use'] });
+  assert.deepEqual((await dispatch(unrestricted)).messages, original.messages, '历史脱敏不改动原会话证据');
+  await dispatch(narrowed, '请继续核对');
+  const replayed = latest.includes(marker);
+  await store.updateSession(session.id, owner.id, { summaryText: marker, summaryThroughSeq: original.messages.at(-1).seq });
+  const summary = (await dispatch(narrowed)).session.summaryText;
+  assert.equal(reads.length, oldCount, '不得用现在的业务结果证明旧汇总的来源');
+  return { same, reduced, replayed, noPermission, summary, meta: original.messages.find(m => m.role === 'tool').metadata };
+}
+
+test('仓域汇总及仓库目录在收窄后同样从正文、上下文和摘要消失，明确单仓与普通商品保持可见', async () => {
+  const rows = [{ id: 1, name: '甲仓' }, { id: 2, name: '乙仓' }];
+  const marker = '合成答复 73';
+  for (const [name, input, data, retain] of [
+    ['warehouse.ops_query', { action: 'task_stats' }, { picking: 73 }, false],
+    ['warehouse.ops_query', { action: 'task_stats', warehouseId: 1 }, { picking: 3 }, true],
+    ['master.list', { resource: 'warehouses' }, { list: rows, pagination: { total: 2 } }, false],
+    ['master.list', { resource: 'products' }, { list: [{ id: 2, name: '商品乙' }] }, true],
+    ['orders.query', { domain: 'sale', warehouseId: 1 }, {
+      list: [{ id: 8, warehouseId: 1, warehouseCount: 2, isMultiWarehouse: true, orderNo: 'M-8' }], pagination: { total: 1 },
+    }, false],
+  ]) {
+    const seen = await historyView({ name, input, get: () => data, marker });
+    assert.equal(seen.same, true, name);
+    assert.equal(seen.noPermission, false, name);
+    assert.deepEqual([seen.reduced, seen.replayed, seen.summary], [retain, retain, retain ? marker : null], name);
+  }
+});
+
+test('库存先算合计后裁切 50 条时，仍保留最后一个仓的来源，单仓合计不依赖无关仓', async () => {
+  for (const other of [true, false]) {
+    const containers = Array.from({ length: 51 }, (_, i) => ({ warehouseId: i === 50 && other ? 2 : 1, remainingQty: 1 }));
+    const seen = await historyView({
+      name: 'inventory.inspect', input: { action: 'product_stock', productId: 7 }, marker: '合计51件',
+      get: path => path.includes('query-by-product') ? { containers } : { list: [], summary: { reserved: 0 } },
+    });
+    assert.equal(seen.same, true);
+    assert.equal(seen.meta.warehouseIds.includes(2), other);
+    assert.equal(seen.reduced, !other);
+    assert.equal(seen.replayed, !other);
+  }
+});
+
+test('历史销售单预占与跨 200 个容器的仓号必须在工具结果压缩前保存', async () => {
+  const { extractWarehouseIdsDeep } = await import('../src/guards.js');
+  const rows = Array.from({ length: 201 }, (_, i) => ({ warehouseId: i === 200 ? 2 : 1 }));
+  const seen = await historyView({
+    name: 'warehouse.ops_query', input: { action: 'overdue_containers' }, marker: '合成超期记录',
+    get: () => rows,
+  });
+  assert.equal(seen.same, true);
+  assert.deepEqual(new Set(seen.meta.warehouseIds), new Set([1, 2]));
+  const detail = {
+    warehouseId: 1, orderNo: 'M-7',
+    items: Array.from({ length: 17 }, (_, i) => ({ id: i + 1, warehouseId: 1, quantity: 3, unit: '件' })),
+    timeline: [{ eventType: 'reserved', payload: { reserved: [{ itemId: 23, qty: 78, warehouseId: 2, unit: '件' }] } }],
+  };
+  assert.deepEqual(new Set(extractWarehouseIdsDeep({ payload: { data: { detail } } })), new Set([1, 2]));
+  const result = await historyView({
+    name: 'erp.get_document', input: { docType: 'sale', id: 7 }, marker: '合成旧仓预占78件', get: () => detail,
+  });
+  assert.deepEqual(new Set(result.meta.warehouseIds), new Set([1, 2]));
+  assert.equal(result.same, true);
+  assert.equal(result.reduced, false);
+  assert.equal(result.replayed, false);
+});
+
+test('旧汇总、裁切预览、跨仓订单与缺少仓号的仓库名单不能用头仓或当前数据补作来源证明', async () => {
+  for (const [name, input, payload] of [
+    ['warehouse.ops_query', { action: 'task_stats' }, { ok: true, data: { action: 'task_stats', data: { picking: 17 } } }],
+    ['master.list', { resource: 'warehouses' }, { ok: true, data: { resource: 'warehouses', data: [{ name: '合成旧仓' }] } }],
+    ['inventory.inspect', { action: 'product_stock', productId: 7 }, { ok: true, data: {
+      action: 'product_stock', onHand: 63, containers: Array.from({ length: 50 }, () => ({ warehouseId: 1, remainingQty: 1 })),
+    } }],
+    ['orders.query', { domain: 'sale' }, { ok: true, data: { domain: 'sale', list: [{ id: 7, warehouseId: 1, isMultiWarehouse: true }] } }],
+    ['erp.get_document', { docType: 'sale', id: 7 }, { ok: true, truncated: true, preview: '{"ok":true,"data":{"detail":{"warehouseId":1,"timeline":[' }],
+  ]) {
+    const seen = await historyView({
+      name, input, marker: '历史合成结果', get: () => assert.fail('旧范围不得通过现查补全'),
+      legacy: { payload, metadata: { toolName: name, warehouseIds: [1] } },
+    });
+    assert.deepEqual([seen.reduced, seen.replayed, seen.summary], [false, false, null], name);
+  }
+});
+
+test('工具列表总数采用后端分页口径，含零条、顶层旧契约与普通数组', async () => {
+  for (const [name, input] of [['orders.query', { domain: 'sale' }], ['inventory.inspect', { action: 'containers' }]]) {
+    for (const [data, total] of [
+      [{ list: [{ id: 1 }], pagination: { total: 75 } }, 75],
+      [{ list: [], pagination: { total: 0 } }, 0],
+      [{ list: [{ id: 1 }], total: 27 }, 27],
+      [[{ id: 1 }, { id: 2 }], 2],
+    ]) assert.equal((await registry.get(name).run({ get: async () => data }, input, actor)).total, total, name);
+  }
+});
+
+test('单据动态按已登记的接口类型读取，失败不伪装成空动态', async () => {
+  const { getDefinition } = createRequire(import.meta.url)('../../backend/src/modules/document-activity/document-registry.js');
+  const tool = registry.get('erp.get_document');
+  for (const [docType, apiType] of Object.entries({
+    sale: 'sale', purchase: 'purchase', transfer: 'transfer', sale_return: 'sale-return',
+    purchase_return: 'purchase-return', stockcheck: 'stockcheck',
+  })) {
+    const input = { docType, id: 8, includeActivity: true };
+    const fetch = async fail => tool.run({
+      async get(path) {
+        if (!path.includes('/document-activity/')) return { id: 8, warehouseId: 1 };
+        if (fail) throw Object.assign(new Error('模拟访问失败'), { status: 403 });
+        return { path, events: [] };
+      },
+    }, input, actor);
+    const result = await fetch(false);
+    assert.equal(result.activity.path, '/api/document-activity/' + apiType + '/8');
+    assert.ok(getDefinition(apiType), '动态类型必须在后端注册');
+    assert.equal(result.activityUnavailable, false);
+    const unavailable = await fetch(true);
+    assert.equal(unavailable.activity, null);
+    assert.equal(unavailable.activityUnavailable, true);
+  }
+});
+
+test('原来不限仓的汇总不能按收窄后的仓重新解释，合法单仓旧结果仍可按原证据查看', async () => {
+  const shared = { name: 'warehouse.ops_query', marker: '合成仓库汇总', get: () => ({ picking: 7 }) };
+  const global = await historyView({ ...shared, input: { action: 'task_stats' }, owner: { ...whOwner, warehouseIds: null } });
+  assert.equal(global.meta.warehouseScopeSnapshot, 'ALL');
+  assert.equal(global.reduced, false);
+  assert.equal(global.replayed, false);
+  for (const [name, input, data] of [
+    [shared.name, { action: 'task_stats', warehouseId: 1 }, { action: 'task_stats', data: { picking: 7 } }],
+    ['master.list', { resource: 'warehouses' }, { resource: 'warehouses', data: { list: [{ id: 1 }], pagination: { total: 1 } } }],
+    ['erp.get_document', { docType: 'sale', id: 8 }, { docType: 'sale', detail: { warehouseId: 1, items: [{ warehouseId: 1 }] } }],
+  ]) {
+    const seen = await historyView({ ...shared, name, input, legacy: { payload: { ok: true, data } } });
+    assert.equal(seen.reduced, true, name);
+    assert.equal(seen.replayed, true, name);
+    assert.equal(seen.noPermission, false, name);
+  }
+});

@@ -16,31 +16,29 @@ const WAREHOUSE_KEYS = new Set([
 
 const WAREHOUSE_LIST_KEYS = new Set(['warehouseIds', 'warehouse_ids', 'warehouseIdsSnapshot']);
 
-export function extractWarehouseIdsDeep(input, maxDepth = 6) {
+// 对已解析的工具结果遍历全部来源。展示会裁剪行数和文本，授权依据必须在此之前留全。
+export function extractWarehouseIdsDeep(input) {
   const ids = new Set();
   const seen = new Set();
-  const visit = (node, depth) => {
-    if (!node || typeof node !== 'object' || depth > maxDepth || seen.has(node)) return;
+  const add = value => {
+    const id = Number(value);
+    if (Number.isSafeInteger(id) && id > 0) ids.add(id);
+  };
+  const pending = [input];
+  while (pending.length) {
+    const node = pending.pop();
+    if (!node || typeof node !== 'object' || seen.has(node)) continue;
     seen.add(node);
     if (Array.isArray(node)) {
-      for (let i = 0; i < node.length && i < 200; i++) visit(node[i], depth + 1);
-      return;
+      for (let i = node.length - 1; i >= 0; i--) pending.push(node[i]);
+      continue;
     }
-    for (const [key, val] of Object.entries(node)) {
-      if (WAREHOUSE_KEYS.has(key)) {
-        const n = Number(val);
-        if (Number.isSafeInteger(n) && n > 0) ids.add(n);
-      } else if (WAREHOUSE_LIST_KEYS.has(key) && Array.isArray(val)) {
-        for (const item of val) {
-          const n = Number(item);
-          if (Number.isSafeInteger(n) && n > 0) ids.add(n);
-        }
-      } else if (val && typeof val === 'object') {
-        visit(val, depth + 1);
-      }
+    for (const [key, value] of Object.entries(node)) {
+      if (WAREHOUSE_KEYS.has(key)) add(value);
+      else if (WAREHOUSE_LIST_KEYS.has(key) && Array.isArray(value)) value.forEach(add);
+      else if (value && typeof value === 'object') pending.push(value);
     }
-  };
-  visit(input, 0);
+  }
   return [...ids];
 }
 
