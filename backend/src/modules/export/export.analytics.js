@@ -164,7 +164,7 @@ function tradeDateScope(query) {
 async function getSaleTradeExportPayload(query = {}) {
   const data = await reportsService.querySaleTrade(query, { forExport: true })
   const summaryRows = [
-    ['报表类型', Number(query.status) === 5 ? '商品销售明细与客户分布（仅含已取消）' : '商品销售明细与客户分布（不含已取消）'],
+    ['报表类型', Number(query.status) === 5 ? '商品销售明细与客户分布（仅含已取消）' : '商品销售明细与客户分布（不含已取消）。已出库数量含部分发货，金额仅计整单已出库。'],
     ['统计期间', tradeDateScope(query)],
     ['单据数 / 明细行', `${data.summary.orderCount} 单 / ${data.summary.lineCount} 行`],
     ['销售总数量（已出库）', `${data.summary.totalQty}（已出库 ${data.summary.completedQty}）`],
@@ -297,7 +297,7 @@ async function getSaleTradeExportPayload(query = {}) {
 async function getPurchaseTradeExportPayload(query = {}) {
   const data = await reportsService.queryPurchaseTrade(query, { forExport: true })
   const summaryRows = [
-    ['报表类型', Number(query.status) === 4 ? '商品采购明细与供应商分布（仅含已取消）' : '商品采购明细与供应商分布（不含已取消）'],
+    ['报表类型', Number(query.status) === 4 ? '商品采购明细与供应商分布（仅含已取消）' : '商品采购明细与供应商分布（不含已取消）。已收货数量和金额按结案订单原行汇总，含短收结案，不代表实际入库或应付。'],
     ['统计期间', tradeDateScope(query)],
     ['单据数 / 明细行', `${data.summary.orderCount} 单 / ${data.summary.lineCount} 行`],
     ['采购总数量（已收货）', `${data.summary.totalQty}（已收货 ${data.summary.completedQty}）`],

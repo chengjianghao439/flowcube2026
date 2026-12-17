@@ -1,4 +1,5 @@
 'use strict'
+const { createdRange } = require('./reports.created-range')
 const { pool } = require('../../config/db')
 const { scopeFilter } = require('../../utils/warehouseScope')
 const { saleDocumentScopeFilter } = require('../../utils/saleDocumentScope')
@@ -11,35 +12,10 @@ function positiveInt(v) {
   return Number.isSafeInteger(n) && n > 0 ? n : null
 }
 
-function normalizeYmd(v) {
-  if (v == null || (typeof v === 'string' && !v.trim())) return null
-  const s = typeof v === 'string' ? v.trim() : ''
-  const [year, month, day] = s.split('-').map(Number)
-  if (!/^[1-9]\d{3}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])$/.test(s)
-    || day > new Date(Date.UTC(year, month, 0)).getUTCDate()) {
-    throw new AppError('请使用有效的日期，格式为 YYYY-MM-DD', 400, 'INVALID_TRADE_DATE_RANGE')
-  }
-  return s
-}
-
 function addTradeDates(clauses, params, query) {
-  const start = normalizeYmd(query.startDate)
-  const end = normalizeYmd(query.endDate)
-  if (start && end && start > end) {
-    throw new AppError('开始日期不能晚于结束日期', 400, 'INVALID_TRADE_DATE_RANGE')
-  }
-  if (start) {
-    clauses.push('o.created_at >= ?')
-    params.push(`${start} 00:00:00`)
-  }
-  // MySQL 日期上界不能再加一天。
-  if (end === '9999-12-31') {
-    clauses.push('o.created_at <= ?')
-    params.push('9999-12-31 23:59:59.999999')
-  } else if (end) {
-    clauses.push('o.created_at < DATE_ADD(?, INTERVAL 1 DAY)')
-    params.push(end)
-  }
+  const dates = createdRange(query, 'trade')
+  clauses.push(...dates.clauses)
+  params.push(...dates.params)
 }
 
 function roundQty(v) {
@@ -159,9 +135,14 @@ function buildPurchaseTradeWhere(query = {}) {
   return { whereSql: clauses.join(' AND '), params }
 }
 
-function runTradeQuery(read, filter, limit, forExport) {
+function runTradeQuery(read, filter, limit, { forExport = false, consistent = false }) {
   if (forExport) return withExportSnapshot(pool, conn => read(conn, filter, EXPORT_MAX_ROWS + 1, true))
-  return read(pool, filter, Math.min(Math.max(Number(limit) || 50, 1), 200), false)
+  if (limit != null && (!['string', 'number'].includes(typeof limit) || !Number.isSafeInteger(Number(limit)))) {
+    throw new AppError('预览明细条数应为整数', 400, 'INVALID_TRADE_LIMIT')
+  }
+  const load = conn => read(conn, filter, Math.min(Math.max(Number(limit) || 50, 1), 200), false)
+  // 普通限量查询支持直接读取。对外报表要求汇总、排名和明细在同一时点。
+  return consistent ? withExportSnapshot(pool, load) : load(pool)
 }
 
 function assertTradeRows(summaryRow, detailRows) {
@@ -173,8 +154,8 @@ function assertTradeRows(summaryRow, detailRows) {
   }
 }
 
-async function querySaleTrade(query = {}, { forExport = false } = {}) {
-  return runTradeQuery(readSaleTrade, buildSaleTradeWhere(query), query.limit, forExport)
+async function querySaleTrade(query = {}, options = {}) {
+  return runTradeQuery(readSaleTrade, buildSaleTradeWhere(query), query.limit, options)
 }
 
 async function readSaleTrade(conn, { whereSql, params }, detailLimit, forExport) {
@@ -366,8 +347,8 @@ async function readSaleTrade(conn, { whereSql, params }, detailLimit, forExport)
   }
 }
 
-async function queryPurchaseTrade(query = {}, { forExport = false } = {}) {
-  return runTradeQuery(readPurchaseTrade, buildPurchaseTradeWhere(query), query.limit, forExport)
+async function queryPurchaseTrade(query = {}, options = {}) {
+  return runTradeQuery(readPurchaseTrade, buildPurchaseTradeWhere(query), query.limit, options)
 }
 
 async function readPurchaseTrade(conn, { whereSql, params }, detailLimit, forExport) {

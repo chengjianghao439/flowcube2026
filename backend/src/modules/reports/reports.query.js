@@ -833,6 +833,7 @@ module.exports = {
   fetchReconciliationRows,
   fetchProfitAnalysisRows: lazyKpiProfit("fetchProfitAnalysisRows"),
   normalizeKpiParams: lazyKpiProfit("normalizeKpiParams"),
+  fetchKpiReportRows: lazyKpiProfit("fetchKpiReportRows"),
   fetchKpiRows: lazyKpiProfit("fetchKpiRows"),
   fetchKpiTrendRows: lazyKpiProfit("fetchKpiTrendRows"),
   fetchKpiByWarehouseRows: lazyKpiProfit("fetchKpiByWarehouseRows"),

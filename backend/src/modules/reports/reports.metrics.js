@@ -20,10 +20,7 @@ const {
   fetchRoleWorkbenchRows,
   fetchReconciliationRows,
   fetchProfitAnalysisRows,
-  normalizeKpiParams,
-  fetchKpiRows,
-  fetchKpiTrendRows,
-  fetchKpiByWarehouseRows,
+  fetchKpiReportRows,
   fetchPurchasePriceTrend,
 } = require('./reports.query')
 
@@ -403,10 +400,7 @@ async function profitAnalysis(params = {}) {
 
 /** 经营 KPI：销售净额/毛利/回款/订单数/客单 + 对比期 + 月度趋势 + 当月分仓。gmv key 保持兼容。 */
 async function kpiMetrics(params = {}) {
-  const normalized = normalizeKpiParams(params)
-  const { period, prevPeriod, current, previous } = await fetchKpiRows(normalized)
-  const trend = await fetchKpiTrendRows(normalized)
-  const byWarehouse = await fetchKpiByWarehouseRows(normalized)
+  const { period, prevPeriod, current, previous, trend, byWarehouse } = await fetchKpiReportRows(params)
   // 环比变化率（%）：上期为负时按绝对值作分母；上期为 0 时返回 null（同为0则0）
   const pct = (cur, prev) => {
     const c = Number(cur) || 0

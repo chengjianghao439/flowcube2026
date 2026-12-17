@@ -95,6 +95,13 @@ async function verifyProfitAnalysis(ctx, log) {
     await addOrder(900, 0, [[0, 1, 900, 3]], { date: '2040-06-14' })
     await addOrder(900, 0, [[0, 1, 900, 3]], { status: 5 })
     const params = { startDate: day, endDate: day, scopeWarehouseIds: [a] }
+    for (const invalid of [{ startDate: '2041-02-29' }, { endDate: '0999-12-31' }, { endDate: '2040-06-14' }]) {
+      let error
+      try { await reportsSvc.profitAnalysis({ ...params, ...invalid }) } catch (e) { error = e }
+      log.assert('利润报表拒绝不可能、越界或倒序日期', error?.statusCode === 400 && error?.code === 'INVALID_PROFIT_DATE_RANGE')
+    }
+    const throughEnd = await reportsSvc.profitAnalysis({ ...params, endDate: '9999-12-31' })
+    log.assert('利润报表包含 MySQL 最后一天，开始日期之前的订单仍排除', near(throughEnd.summary.saleAmount, 540))
     const saleStats = await reportsSvc.saleStats(params)
     log.assert('销售统计按整单明细仓限定，月和客户金额均排除混仓单', near(saleStats.byMonth[0]?.totalAmount, 600)
       && near(saleStats.byCustomer[0]?.totalAmount, 600))

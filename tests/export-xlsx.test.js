@@ -166,13 +166,49 @@ function tradeExport(kind, { initial = 1, detailCount, failRead = false, failRol
     }),
   }
   const reports = load('reports/reports.trade', { '../../config/db': { pool } })
+  const published = load('reports/reports.service', {
+    './reports.trade': reports, './reports.metrics': {}, './reports.trends': {}, './reports.profile': {},
+  })
   const service = load('export/export.analytics', { '../reports/reports.service': reports })
   return { events, reads, cancelled,
     run: service['get' + kind + 'TradeExportPayload'],
-    preview: reports['query' + kind + 'Trade'] }
+    preview: reports['query' + kind + 'Trade'], published: published['query' + kind + 'Trade'] }
 }
 
 for (const kind of ['Sale', 'Purchase']) {
+  test(kind + ' 预览禁止将小数及非数字传入 LIMIT，拒绝时不获取连接', async () => {
+    const { published, reads, events } = tradeExport(kind)
+    for (const limit of ['1.5', 'Infinity', ['2', '3'], 'abc']) {
+      await assert.rejects(published({ limit }), { statusCode: 400, code: 'INVALID_TRADE_LIMIT' })
+    }
+    assert.equal(reads.length + events.length, 0)
+  })
+
+  test(kind + ' 对外贸易预览的六次读取共享快照，明细上限保留 200，不套用整表导出上限', async () => {
+    const { published, reads, events } = tradeExport(kind, { initial: 20000, detailCount: 1 })
+    const view = await published({ limit: 500, scopeWarehouseIds: [7] })
+    assert.equal(view.summary.lineCount, 20000)
+    assert.equal(view.details.length, 1)
+    assert.equal(reads.length, 6)
+    assert.ok(reads.every(r => r.onConnection && r.params[0][0] === 7))
+    assert.equal(reads.at(-1).params.at(-1), 200)
+    assert.deepEqual(events, ['SET TRANSACTION ISOLATION LEVEL REPEATABLE READ', 'START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY', 'commit', 'release'])
+    const error = tradeExport(kind, { failRead: true })
+    await assert.rejects(error.published({}), /synthetic read error/)
+    assert.deepEqual(error.events.slice(2), ['rollback', 'release'])
+  })
+
+  test(kind + ' 导出摘要区分整单与部分履约，表头和汇总位置不变', async () => {
+    const { run } = tradeExport(kind)
+    const payload = await run({})
+    const res = fakeRes()
+    await require('../backend/src/utils/excelExport').exportMultiSheetXlsx(res, payload.filename, payload.sheets)
+    const wb = new ExcelJS.Workbook()
+    await wb.xlsx.load(Buffer.concat(res.chunks))
+    const sheet = wb.worksheets[0]
+    assert.match(sheet.getCell('B1').text, kind === 'Sale' ? /数量含部分发货.*金额仅计整单已出库/ : /按结案订单原行.*含短收结案.*实际入库.*应付/)
+    assert.equal(sheet.getCell('B3').text, '1 单 / 1 行')
+  })
   test(kind + ' 导出六个查询同一只读快照，日期及授权范围相同，显式已取消时表头符合明细', async () => {
     const { run, events, reads, cancelled } = tradeExport(kind)
     const payload = await run({ status: String(cancelled), scopeWarehouseIds: [11, 12], startDate: '2024-02-29', endDate: '2024-03-01' })

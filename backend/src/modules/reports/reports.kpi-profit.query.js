@@ -5,7 +5,8 @@ const AppError = require('../../utils/AppError')
 const { beijingTodayYmd } = require('../../utils/backendTime')
 const { scopeFilter } = require('../../utils/warehouseScope')
 const { getInventoryDisplayProjectionSql } = require('../inventory/inventoryProjection')
-const { buildDateFilter } = require('./reports.helpers')
+const { createdRange } = require('./reports.created-range')
+const { withExportSnapshot } = require('../../utils/exportRows')
 const { effectiveCostSql } = require('../../utils/costBasis')
 
 async function fetchOne(sql, params = [], conn = pool) {
@@ -29,14 +30,19 @@ function saleReportScope(scopeWarehouseIds) {
 }
 
 async function fetchProfitAnalysisRows({ startDate = null, endDate = null, scopeWarehouseIds = null } = {}) {
+  const saleDate = createdRange({ startDate, endDate }, 'profit')
+  return withExportSnapshot(pool, conn => readProfitRows(conn, saleDate, scopeWarehouseIds))
+}
+
+async function readProfitRows(conn, saleDate, scopeWarehouseIds) {
   const inventoryDisplayProjectionSql = getInventoryDisplayProjectionSql()
-  const saleDate = buildDateFilter('so.created_at', startDate, endDate)
+  const dateClause = saleDate.clauses.length ? ' AND ' + saleDate.clauses.join(' AND ') : ''
   const soWh = saleReportScope(scopeWarehouseIds)
   const ipWh = scopeFilter(scopeWarehouseIds, 'ip.warehouse_id')
   const lWh = scopeFilter(scopeWarehouseIds, 'l.warehouse_id')
   // 包含已出库(4)与已有实际发货的执行中订单(3)，并扣减已执行销售退货(status=3)的净额与成本，
   // 避免部分发货被遗漏或全额退货后报表仍虚报高营收与毛利。
-  const saleWhere = `WHERE so.deleted_at IS NULL AND (so.status = 4 OR (so.status = 3 AND EXISTS (SELECT 1 FROM sale_order_items si_s WHERE si_s.order_id = so.id AND COALESCE(si_s.shipped_qty, 0) > 0)))${saleDate.sql}${soWh.sql}`
+  const saleWhere = `WHERE so.deleted_at IS NULL AND (so.status = 4 OR (so.status = 3 AND EXISTS (SELECT 1 FROM sale_order_items si_s WHERE si_s.order_id = so.id AND COALESCE(si_s.shipped_qty, 0) > 0)))${dateClause}${soWh.sql}`
   const saleParams = [...saleDate.params, ...soWh.params]
 
   const effCostP = effectiveCostSql('p')
@@ -152,14 +158,14 @@ async function fetchProfitAnalysisRows({ startDate = null, endDate = null, scope
               COALESCE(SUM(s.estimated_cost_amount), 0) AS estimatedCostAmount,
               COALESCE(SUM(s.missing_cost_line_count), 0) AS missingCostLineCount
        FROM (${saleOrderSql}) s`,
-      saleParams,
+      saleParams, conn,
     ),
     fetchMany(
       `SELECT s.*, s.total_amount - s.cost_amount AS gross_profit
        FROM (${saleOrderSql}) s
        ORDER BY gross_profit DESC, s.created_at DESC, s.id DESC
        LIMIT 20`,
-      saleParams,
+      saleParams, conn,
     ),
     fetchMany(
       `SELECT
@@ -177,7 +183,7 @@ async function fetchProfitAnalysisRows({ startDate = null, endDate = null, scope
        GROUP BY p.id, p.code, p.name, p.unit, p.article_number, p.spec, p.color
        ORDER BY gross_profit DESC, revenue_amount DESC, p.id ASC
        LIMIT 20`,
-      saleParams,
+      saleParams, conn,
     ),
   ])
 
@@ -210,7 +216,7 @@ async function fetchProfitAnalysisRows({ startDate = null, endDate = null, scope
     fetchOne(
       `SELECT COALESCE(SUM(ip.quantity * (${effCostP})), 0) AS stockValue
        ${stockFrom}`,
-      ipWh.params,
+      ipWh.params, conn,
     ),
     fetchMany(
       `SELECT
@@ -222,12 +228,12 @@ async function fetchProfitAnalysisRows({ startDate = null, endDate = null, scope
        GROUP BY p.id, p.code, p.name, p.unit, p.article_number, p.spec, p.color, w.id, w.name
        ORDER BY total_value DESC, p.id ASC, w.id ASC
        LIMIT 30`,
-      ipWh.params,
+      ipWh.params, conn,
     ),
     fetchOne(
       `SELECT COUNT(*) AS slowMovingCount, COALESCE(SUM(st.value), 0) AS slowMovingValue
        ${slowFrom}`,
-      slowParams,
+      slowParams, conn,
     ),
     fetchMany(
       `SELECT
@@ -237,7 +243,7 @@ async function fetchProfitAnalysisRows({ startDate = null, endDate = null, scope
        ${slowFrom}
        ORDER BY stock_value DESC, current_qty DESC, p.id ASC
        LIMIT 30`,
-      slowParams,
+      slowParams, conn,
     ),
   ])
 
@@ -367,7 +373,7 @@ function mapKpiValues(sale = {}, received = 0) {
 }
 
 /** KPI 当期与对比期：销售按业务日期，回款按到账日期，均用半开月区间。 */
-async function fetchKpiRows(params = {}) {
+async function fetchKpiRows(params = {}, conn = pool) {
   const { period, offsetPeriods, scopeWarehouseIds } = normalizeKpiParams(params)
   const prevPeriod = shiftKpiMonth(period, offsetPeriods)
   const readMonth = async (month) => {
@@ -380,9 +386,9 @@ async function fetchKpiRows(params = {}) {
         `SELECT COALESCE(SUM(s.gmv), 0) AS gmv, COALESCE(SUM(s.cost), 0) AS cost, COUNT(*) AS orderCount,
                 COALESCE(SUM(s.estimated_cost_amount), 0) AS estimatedCostAmount,
                 COALESCE(SUM(s.missing_cost_line_count), 0) AS missingCostLineCount
-         FROM (${saleQuery.sql}) s`, saleQuery.params,
+         FROM (${saleQuery.sql}) s`, saleQuery.params, conn,
       ),
-      fetchOne(`SELECT COALESCE(SUM(pe.amount), 0) AS received ${receiptQuery.sql}`, receiptQuery.params),
+      fetchOne(`SELECT COALESCE(SUM(pe.amount), 0) AS received ${receiptQuery.sql}`, receiptQuery.params, conn),
     ])
     return mapKpiValues(sale, receipt.received)
   }
@@ -391,7 +397,7 @@ async function fetchKpiRows(params = {}) {
 }
 
 /** 最近 N 个月（含所选月）；查询在数据库截断至下月首日，空月补零。 */
-async function fetchKpiTrendRows(params = {}) {
+async function fetchKpiTrendRows(params = {}, conn = pool) {
   const { period, months, scopeWarehouseIds } = normalizeKpiParams(params)
   const start = `${shiftKpiMonth(period, -(months - 1))}-01`
   const end = `${shiftKpiMonth(period, 1)}-01`
@@ -402,12 +408,12 @@ async function fetchKpiTrendRows(params = {}) {
       `SELECT DATE_FORMAT(s.sale_date, '%Y-%m') AS month,
               COALESCE(SUM(s.gmv), 0) AS gmv, COALESCE(SUM(s.cost), 0) AS cost, COUNT(*) AS orderCount
        FROM (${saleQuery.sql}) s
-       GROUP BY month ORDER BY month ASC`, saleQuery.params,
+       GROUP BY month ORDER BY month ASC`, saleQuery.params, conn,
     ),
     fetchMany(
       `SELECT DATE_FORMAT(pe.payment_date, '%Y-%m') AS month, COALESCE(SUM(pe.amount), 0) AS received
        ${receiptQuery.sql}
-       GROUP BY month ORDER BY month ASC`, receiptQuery.params,
+       GROUP BY month ORDER BY month ASC`, receiptQuery.params, conn,
     ),
   ])
   const saleMap = new Map(saleRows.map(r => [r.month, r]))
@@ -419,7 +425,7 @@ async function fetchKpiTrendRows(params = {}) {
 }
 
 /** 分仓归属沿用订单头；按仓库 ID 合并历史名称变化，已删除仓的历史销售保留。 */
-async function fetchKpiByWarehouseRows(params = {}) {
+async function fetchKpiByWarehouseRows(params = {}, conn = pool) {
   const { period, scopeWarehouseIds } = normalizeKpiParams(params)
   const saleQuery = kpiSalesQuery(`${period}-01`, `${shiftKpiMonth(period, 1)}-01`, scopeWarehouseIds)
   const rows = await fetchMany(
@@ -428,7 +434,7 @@ async function fetchKpiByWarehouseRows(params = {}) {
      FROM (${saleQuery.sql}) s
      LEFT JOIN inventory_warehouses w ON w.id = s.warehouse_id
      GROUP BY s.warehouse_id
-     ORDER BY gmv DESC, s.warehouse_id ASC`, saleQuery.params,
+     ORDER BY gmv DESC, s.warehouse_id ASC`, saleQuery.params, conn,
   )
   return rows.map(r => {
     const { received: _received, ...values } = mapKpiValues(r)
@@ -436,7 +442,18 @@ async function fetchKpiByWarehouseRows(params = {}) {
   })
 }
 
+async function fetchKpiReportRows(params = {}) {
+  const normalized = normalizeKpiParams(params)
+  return withExportSnapshot(pool, async conn => {
+    const comparison = await fetchKpiRows(normalized, conn)
+    const trend = await fetchKpiTrendRows(normalized, conn)
+    const byWarehouse = await fetchKpiByWarehouseRows(normalized, conn)
+    return { ...comparison, trend, byWarehouse }
+  })
+}
+
 module.exports = {
+  fetchKpiReportRows,
   fetchProfitAnalysisRows,
   normalizeKpiParams,
   fetchKpiRows,

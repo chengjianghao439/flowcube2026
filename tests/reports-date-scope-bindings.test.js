@@ -7,6 +7,84 @@ const projection = require('../backend/src/modules/inventory/inventoryProjection
 const file = path.resolve(__dirname, '../backend/src/modules/reports/reports.query.js')
 const methods = ['fetchPurchaseStatsRows', 'fetchSaleStatsRows', 'fetchInventoryStatsRows', 'fetchWavePerformanceRows', 'fetchPurchasePriceTrend']
 const plain = value => JSON.parse(JSON.stringify(value))
+
+// 同一份业务结果只能读取同一个时点。模拟第一次 SELECT 后另一连接提交更改。
+function reportingFixture(failAt) {
+  const events = [], calls = []
+  let live = 100, snapshot
+  const query = async (sql, params, inTransaction) => {
+    if (!sql.trim().startsWith('SELECT')) {
+      events.push(sql)
+      if (sql === 'START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY') snapshot = live
+      return [[]]
+    }
+    const value = inTransaction ? snapshot : live
+    live = 200
+    calls.push({ sql, params: plain(params), value, inTransaction })
+    if (calls.length === failAt) throw new Error('统计读取失败')
+    return [[{ saleAmount: value, total_amount: value, gmv: value, month: '2040-02', warehouse_id: 7 }]]
+  }
+  const pool = {
+    query: (sql, params) => query(sql, params, false),
+    getConnection: async () => ({
+      query: (sql, params) => query(sql, params, true),
+      commit: async () => events.push('commit'),
+      rollback: async () => events.push('rollback'),
+      release: () => events.push('release'),
+    }),
+  }
+  const filename = require.resolve('../backend/src/modules/reports/reports.kpi-profit.query')
+  const localRequire = require('node:module').createRequire(filename)
+  const loaded = { exports: {} }
+  vm.runInNewContext(fs.readFileSync(filename, 'utf8'), {
+    module: loaded, require: id => id === '../../config/db' ? { pool } : localRequire(id),
+  }, { filename })
+  return { api: loadMetrics(loaded.exports), calls, events }
+}
+
+for (const method of ['kpiMetrics', 'profitAnalysis']) {
+  test(method + ' 七次读取在同一只读快照，提交和错误都释放连接', async () => {
+    const params = { period: '2040-02', startDate: '2040-02-01', endDate: '2040-02-29', scopeWarehouseIds: [7] }
+    const { api, calls, events } = reportingFixture()
+    const result = await api[method](params)
+    assert.equal(calls.length, 7)
+    assert.ok(calls.every(c => c.inTransaction && c.value === 100 && c.params.some(v => Array.isArray(v) && v[0] === 7)))
+    assert.deepEqual(events, ['SET TRANSACTION ISOLATION LEVEL REPEATABLE READ', 'START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY', 'commit', 'release'])
+    if (method === 'profitAnalysis') {
+      assert.equal(result.summary.saleAmount, 100)
+      assert.equal(result.saleOrders[0].totalAmount, 100)
+    } else {
+      assert.equal(result.metrics.find(r => r.key === 'gmv').current, 100)
+      assert.equal(result.byWarehouse[0].gmv, 100)
+      assert.equal(result.trend.at(-1).gmv, 100)
+    }
+    const fail = reportingFixture(4)
+    await assert.rejects(fail.api[method](params), /统计读取失败/)
+    assert.deepEqual(fail.events.slice(2), ['rollback', 'release'])
+  })
+}
+
+test('利润日期在取连接前校验，单边、空范围和末日保留，三项销售查询不包裹索引列', async () => {
+  const invalid = reportingFixture()
+  for (const params of [{ startDate: '2026-02-29' }, { endDate: '0999-01-01' }, { startDate: ['2024-02-29'] },
+    { startDate: '2026-06-02', endDate: '2026-06-01' }, { endDate: '2026-04-31' }]) {
+    await assert.rejects(invalid.api.profitAnalysis(params), { statusCode: 400, code: 'INVALID_PROFIT_DATE_RANGE' })
+  }
+  assert.equal(invalid.calls.length + invalid.events.length, 0)
+  for (const [dates, values] of [
+    [{}, []], [{ startDate: ' 2024-02-29 ' }, ['2024-02-29 00:00:00']],
+    [{ endDate: '2024-03-01' }, ['2024-03-01']],
+    [{ startDate: '1000-01-01', endDate: '9999-12-31' }, ['1000-01-01 00:00:00', '9999-12-31 23:59:59.999999']],
+  ]) {
+    const f = reportingFixture()
+    await f.api.profitAnalysis({ ...dates, scopeWarehouseIds: [7] })
+    for (const { sql, params } of f.calls.slice(0, 3)) {
+      assert.doesNotMatch(sql, /DATE\(so\.created_at\)/i)
+      assert.deepEqual(params, [...values, [7], [7]])
+      assert.equal(params.length, (sql.match(/\?/g) || []).length)
+    }
+  }
+})
 // Exercise the real document-scope SQL builder without loading the database pool.
 const scopeFile = require.resolve('../backend/src/utils/saleDocumentScope')
 const requireScope = require('node:module').createRequire(scopeFile)
