@@ -38,7 +38,7 @@ test('security scope uses real HTTP authentication and real scoped SQL with owne
     }
     const perms = [P.DASHBOARD_VIEW, P.PRODUCT_VIEW, P.INVENTORY_CONTAINER_SPLIT, P.SALE_ORDER_VIEW, P.PURCHASE_ORDER_VIEW, P.RETURN_ORDER_VIEW, P.RETURN_ORDER_EXECUTE, P.WAREHOUSE_TASK_VIEW, P.WAREHOUSE_TASK_PACK, P.STOCKCHECK_VIEW, P.STOCKCHECK_UPDATE, P.FINANCE_EXPENSE_VIEW, P.APPROVAL_TASK_VIEW, P.INVOICE_VIEW, P.REPORT_VIEW]
     const scoped = await user('S', [...perms, P.PDA_WAREHOUSE_EXECUTE, P.INVOICE_MANAGE], [a])
-    const multi = await user('M', [...perms, P.PDA_WAREHOUSE_EXECUTE, P.INVOICE_MANAGE], [a,b])
+    const multi = await user('M', [...perms, P.PDA_WAREHOUSE_EXECUTE, P.INVOICE_MANAGE, P.RETURN_ORDER_CREATE], [a,b])
     const [[role]] = await pool.query("SELECT id FROM sys_roles WHERE code='preset_warehouse_reviewer' AND is_system=1")
     assert.ok(role?.id)
     const reviewer = await user('R', [], [a,b], role.id)
@@ -121,6 +121,7 @@ test('security scope uses real HTTP authentication and real scoped SQL with owne
     const empty = await getReconciliationExportPayload({ type: 2, keyword: ref, scopeWarehouseIds: [] })
     assert.equal(empty.rows.length,0)
     await checkInvoiceScope({ t, req, insert, sale, saleA, saleB, purchaseB, scoped, multi, ref, a, b, product, company: owned.companies[0] })
+    await checkOrderReceipts({ t, req, insert, sale, task, multi, multiA, ref, a, b, product, customer, supplier })
     // 拒绝的PDA写没有创造包裹、盘点扫码或退货容器。
     const [[counts]] = await pool.query('SELECT (SELECT COUNT(*) FROM packages WHERE warehouse_task_id=?) AS packages, (SELECT COUNT(*) FROM inventory_containers WHERE source_ref_type=? AND source_ref_id=?) AS containers', [taskB,'sale_return',returnB])
     assert.equal(Number(counts.packages),1); assert.equal(Number(counts.containers),0)
@@ -234,7 +235,82 @@ test('security scope uses real HTTP authentication and real scoped SQL with owne
   }
 })
 
-// 真实中间件与同一登录会话。限仓和双仓账号有相同业务权限，只相差仓库范围。
+async function checkOrderReceipts({ t, req, insert, sale, task, multi, multiA, ref, a, b, product, customer, supplier }) {
+  const { STATUS } = require('../backend/src/utils/operationRequest')
+  const result = (key, action, device) => req('GET', '/api/system/request-status/' + key + '?action=' + action, multi, undefined, device)
+  const item = { productId: product, productName: ref + '商品', productCode: ref, unit: '个', quantity: 1, unitPrice: 6 }
+  const create = (kind, key, body) => req('POST', '/api/returns/' + kind, multi, body, null, { 'X-Request-Key': key })
+  const narrow = () => pool.query('DELETE FROM user_warehouse_scope WHERE warehouse_id=? AND user_id=?', [b, multi.id])
+  const restore = () => pool.query('INSERT INTO user_warehouse_scope(user_id,warehouse_id) VALUES(?,?)', [multi.id, b])
+  for (const kind of ['sale', 'purchase']) {
+    await t.test(kind + ' 实际创建、并发同键、业务锁忙及收窄后本人宽查询', async () => {
+      const key = ref + kind
+      const action = kind + 'Return.create'
+      const party = kind === 'sale' ? { customerId: customer, customerName: ref } : { supplierId: supplier, supplierName: ref }
+      const body = { ...party, warehouseId: b, warehouseName: ref + '仓B', items: [item] }
+      const pair = await Promise.all([create(kind, key, body), create(kind, key, body)])
+      for (const r of pair) assert.ok([200,201].includes(r.status), kind + ' ' + r.status + ' ' + r.body.code)
+      const { id, returnNo } = pair[0].body.data
+      assert.ok(id && returnNo)
+      assert.equal(pair[1].body.data.id, id)
+      assert.equal((await result(key, action)).body.data.data.id, id)
+      const sql = kind === 'sale' ? 'SELECT id FROM sale_returns WHERE id=? FOR UPDATE' : 'SELECT id FROM purchase_returns WHERE id=? FOR UPDATE'
+      const other = await pool.getConnection()
+      try {
+        await other.beginTransaction()
+        await other.query(sql, [id])
+        const busy = await create(kind, key, body)
+        assert.equal(busy.status, 409)
+        assert.equal(busy.body.code, 'REQUEST_IN_PROGRESS')
+      } finally {
+        await other.rollback()
+        other.release()
+      }
+      assert.equal((await create(kind, key, body)).body.data.id, id)
+      if (kind === 'sale') {
+        const conflict = await create(kind, key + '-bad', { ...body, items: [{ ...item, sourceItemId: 1 }] })
+        assert.equal(conflict.status, 409)
+        assert.equal(conflict.body.code, 'SALE_RETURN_SOURCE_INVALID')
+      }
+      const [updated] = await pool.query('UPDATE operation_requests SET action=? WHERE request_key=? AND user_id=?', [action, key, multi.id])
+      assert.equal(updated.affectedRows, 1)
+      assert.equal((await create(kind, key, body)).body.data.id, id)
+      await narrow()
+      try {
+        const denied = await create(kind, key, { ...body, warehouseId: a, warehouseName: ref + '仓A' })
+        assert.equal(denied.status, 403)
+        for (const requested of [action, kind + 'Return']) assert.equal((await result(key, requested)).status, 403)
+      } finally { await restore() }
+      assert.equal((await result(key, action)).body.data.data.returnNo, returnNo)
+    })
+  }
+  await t.test('原改单回执同时核对仓库、任务归属与现场回报设备仓', async () => {
+    const order = await sale(b, 'MR'), job = await task(b, 'MJ')
+    await pool.query('UPDATE warehouse_tasks SET sale_order_id=? WHERE id=?', [order, job])
+    const id = await insert(
+      "INSERT INTO sale_order_adjustment_requests (request_no,sale_order_id,sale_order_no,warehouse_task_id,warehouse_id,payload_json,diff_snapshot_json) VALUES (?,?,?,?,?,'{}','{}')",
+      [ref + 'MD', order, ref + 'MR', job, b],
+    )
+    const data = { id, warehouseTaskId: job, saleOrderId: order, warehouseId: b, requestNo: ref + 'MD' }
+    for (const action of ['warehouse.adjustment-request.report-intercept', 'sale.adjustment-request.confirm', 'sale.adjustment-request.cancel', 'sale.adjustment-request.create']) {
+      const key = ref + action
+      const isCreate = action.endsWith('create')
+      const resource = isCreate ? order : id
+      await insert('INSERT INTO operation_requests (request_key,action,user_id,status,response_json,resource_type,resource_id) VALUES (?,?,?,?,?,?,?)',
+        [key, action + '.' + resource, multi.id, STATUS.SUCCESS, JSON.stringify(data), isCreate ? 'sale_order' : 'sale_order_adjustment_request', resource])
+      assert.equal((await result(key, action)).body.data.data.id, id)
+      if (action.startsWith('warehouse.')) {
+        const mismatch = await result(key, action, multiA)
+        assert.equal(mismatch.status, 403)
+        assert.equal(mismatch.body.code, 'PDA_WAREHOUSE_MISMATCH')
+      }
+      await narrow()
+      try { assert.equal((await result(key, action)).status, 403) } finally { await restore() }
+    }
+  })
+}
+
+// 真实中间件与同一登录会话。限仓和双仓账号核对发票时使用相同的发票权限。
 async function checkInvoiceScope({ t, req, insert, sale, saleA, saleB, purchaseB, scoped, multi, ref, a, b, product, company }) {
   const base = '/api/accounting/invoices'
   const mixed = await sale(a, 'AB')

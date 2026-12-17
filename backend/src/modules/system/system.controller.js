@@ -94,6 +94,9 @@ const requestStatus = async (req, res, next) => {
     if (/^purchase\.create(?:\.[a-f0-9]{16})?$/.test(String(receiptContext.matchedAction ?? ''))) {
       await require('../purchase/purchase.create-receipt').assertPurchaseCreateReceipt(require('../../config/db').pool, data, req.user?.warehouseIds ?? null, receiptContext)
     }
+    if (/^(purchase|sale)Return\.create(?:[.:]|$)/.test(String(receiptContext.matchedAction ?? ''))) {
+      await require('../returns/returns.create-receipt').assertReturnCreateReceipt(require('../../config/db').pool, data, req.user?.warehouseIds ?? null, receiptContext)
+    }
     if (/^transfer\.create(?:\.[a-f0-9]{16})?$/.test(String(receiptContext.matchedAction ?? ''))) {
       await require('../transfer/transfer.create-receipt').assertTransferCreateReceipt(require('../../config/db').pool, data, req.user?.warehouseIds ?? null, receiptContext)
     }

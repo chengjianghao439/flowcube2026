@@ -212,6 +212,7 @@ async function createPR({ supplierId, supplierName, warehouseId, warehouseName, 
     })
     if (requestState.replay) {
       if (handling) throw new AppError('原通用结果缺少永久来源关联，请人工核对', 409, 'DISPOSAL_HANDLING_RECEIPT_INVALID')
+      await require('./returns.create-receipt').assertReturnCreateReplay(conn, requestState, 'purchase_return', scopeWarehouseIds)
       await conn.rollback()
       return requestState.responseData
     }

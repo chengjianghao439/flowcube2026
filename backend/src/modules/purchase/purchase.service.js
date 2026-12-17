@@ -444,7 +444,7 @@ async function create({ supplierId, supplierName, warehouseId, warehouseName, ex
       'SELECT product_id AS productId, product_name AS productName, unit_price AS unitPrice FROM purchase_order_items WHERE order_id = ?',
       [result.id],
     )
-    const priceWarnings = await getPriceReferenceWarnings(savedItems)
+    const priceWarnings = await getPriceReferenceWarnings(savedItems, conn)
     if (priceWarnings.length) result.priceWarnings = priceWarnings
     await completeOperationRequest(conn, requestState, {
       data: result,
@@ -626,7 +626,7 @@ async function confirm(id, operator, scopeWarehouseIds = null) {
     }
     // 审计 4.7：提交时按审批阈值计算是否需审批。超阈值单 → 状态 5 待审批
     // （审批通过后才回 2 可建收货）；未超阈值 → 原流程直接进 2。
-    const threshold = await getApprovalThreshold()
+    const threshold = await getApprovalThreshold(conn)
     const needApproval = threshold > 0 && Number(orderRow.total_amount) > threshold
     const toStatus = needApproval ? 5 : rule.to
     await conn.query(
@@ -651,9 +651,10 @@ async function confirm(id, operator, scopeWarehouseIds = null) {
 }
 
 /** 读取采购审批阈值（sys_settings.purchase_approval_threshold，元；0 表示不启用） */
-async function getApprovalThreshold() {
-  const [[row]] = await pool.query(
-    "SELECT value FROM sys_settings WHERE key_name='purchase_approval_threshold' LIMIT 1",
+async function getApprovalThreshold(conn) {
+  // 复用锁单连接。按唯一键当前读，避免沿用先前明细查询建立的旧快照。
+  const [[row]] = await conn.query(
+    "SELECT value FROM sys_settings WHERE key_name='purchase_approval_threshold' LIMIT 1 FOR SHARE",
   )
   const n = Number(row?.value)
   return Number.isFinite(n) && n > 0 ? n : 0

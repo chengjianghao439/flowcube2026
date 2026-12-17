@@ -359,12 +359,18 @@ async function createSR({ customerId, customerName, warehouseId, warehouseName, 
   try {
     await conn.beginTransaction()
     const [[modelOrder]]=saleOrderId || saleOrderNo ? await conn.query('SELECT * FROM sale_orders WHERE '+(saleOrderId?'id=?':'order_no=?')+' AND deleted_at IS NULL '+(commercialModel==='kit-v1'?'FOR UPDATE':'FOR SHARE'),[saleOrderId||saleOrderNo]) : [[]]
+    const orderWarehouseIds = new Set()
     if(modelOrder){
       assertInScope(scopeWarehouseIds,modelOrder.warehouse_id,'销售单')
       commercialStore.assertModel(modelOrder,{commercialModel,expectedRevision})
       commercialStore.assertRequestKey(modelOrder.commercial_model,requestKey)
-      const [scopeRows]=await conn.query('SELECT warehouse_id FROM sale_order_items WHERE order_id=?',[modelOrder.id])
-      for(const r of scopeRows)assertInScope(scopeWarehouseIds,r.warehouse_id ?? modelOrder.warehouse_id,'销售单')
+      orderWarehouseIds.add(Number(modelOrder.warehouse_id))
+      const [scopeRows] = await conn.query('SELECT warehouse_id FROM sale_order_items WHERE order_id=?', [modelOrder.id])
+      for (const row of scopeRows) {
+        const lineWarehouse = row.warehouse_id ?? modelOrder.warehouse_id
+        assertInScope(scopeWarehouseIds, lineWarehouse, '销售单')
+        orderWarehouseIds.add(Number(lineWarehouse))
+      }
     } else if(commercialModel)throw new AppError('套内配件退货必须选择原销售单',400,'SALE_RETURN_SOURCE_REQUIRED')
     const requestState = await beginCreationOperationRequest(conn, {
       requestKey,
@@ -373,49 +379,26 @@ async function createSR({ customerId, customerName, warehouseId, warehouseName, 
       payload: { customerId, customerName, warehouseId, warehouseName, saleOrderId, saleOrderNo, remark, items, commercialModel },
     })
     if (requestState.replay) {
+      await require('./returns.create-receipt').assertReturnCreateReplay(conn, requestState, 'sale_return', scopeWarehouseIds)
       await conn.rollback()
       return requestState.responseData
     }
     if(modelOrder)commercialStore.assertRevision(modelOrder,{expectedRevision})
-    let resolvedSaleOrderId = saleOrderId || null
-    let sourceOrder = null
-    let orderWarehouseIds = null
-    if (!resolvedSaleOrderId && saleOrderNo) {
-      sourceOrder = await loadSaleSourceOrderByNo(saleOrderNo)
-      resolvedSaleOrderId = sourceOrder.id
-      orderWarehouseIds = new Set(
-        [sourceOrder.warehouseId, ...(sourceOrder.candidateWarehouses || []).map(w => w.warehouseId)]
-          .map(Number)
-          .filter(Number.isFinite),
-      )
-    } else if (resolvedSaleOrderId) {
-      const [rows] = await conn.query(
-        'SELECT id, order_no, customer_id, warehouse_id FROM sale_orders WHERE id=? AND deleted_at IS NULL LIMIT 1',
-        [resolvedSaleOrderId],
-      )
-      if (!rows[0]) throw new AppError('关联销售单不存在', 404)
-      const [itemWhRows] = await conn.query(
-        'SELECT DISTINCT COALESCE(warehouse_id, ?) AS warehouse_id FROM sale_order_items WHERE order_id=?',
-        [rows[0].warehouse_id, resolvedSaleOrderId],
-      )
-      sourceOrder = {
-        id: Number(rows[0].id),
-        orderNo: rows[0].order_no,
-        customerId: Number(rows[0].customer_id),
-        warehouseId: Number(rows[0].warehouse_id),
-      }
-      orderWarehouseIds = new Set(
-        [rows[0].warehouse_id, ...itemWhRows.map(r => r.warehouse_id)]
-          .map(Number)
-          .filter(Number.isFinite),
-      )
+    // 两种入口都已锁定并验过同一来源，不另借连接按单号重查整单。
+    if ((saleOrderId || saleOrderNo) && !modelOrder) throw new AppError('关联销售单不存在', 404)
+    const resolvedSaleOrderId = modelOrder?.id ?? null
+    const resolvedSaleOrderNo = modelOrder?.order_no ?? null
+    if (!modelOrder && items.some(item => item.sourceItemId != null)) {
+      throw new AppError('来源明细缺少准确原销售单，请先核对', 409, 'SALE_RETURN_SOURCE_INVALID')
     }
-    const resolvedSaleOrderNo = saleOrderNo || sourceOrder?.orderNo || null
-    if (sourceOrder) {
-      if (Number(sourceOrder.customerId) !== Number(customerId)) {
+    if (modelOrder) {
+      if (saleOrderId && saleOrderNo && saleOrderNo !== resolvedSaleOrderNo) {
+        throw new AppError('原销售单号与来源不一致', 409, 'SALE_RETURN_SOURCE_INVALID')
+      }
+      if (Number(modelOrder.customer_id) !== Number(customerId)) {
         throw new AppError('销售退货客户必须与原销售单一致', 400)
       }
-      if (modelOrder?.commercial_model !== 'kit-v1' && orderWarehouseIds && !orderWarehouseIds.has(Number(warehouseId))) {
+      if (modelOrder.commercial_model !== 'kit-v1' && !orderWarehouseIds.has(Number(warehouseId))) {
         throw new AppError('销售退货仓库必须属于原销售单的发货仓库', 400)
       }
     }

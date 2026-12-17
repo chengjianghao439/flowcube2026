@@ -28,7 +28,7 @@ const closeReceipt = load('modules/purchase/purchase.close-receipt.js', { '../..
 const qtyPrecision = require('../backend/src/utils/qtyPrecision')
 const operator = { userId: 9, realName: 'fixture' }
 const input = { supplierId: 4, supplierName: 'fixture', warehouseId: 8, warehouseName: 'fixture', purchaseOrderId: 10, purchaseOrderNo: 'PO10', operator, scopeWarehouseIds: [8], items: [{ sourceItemId: 101, productId: 3, productName: 'fixture', quantity: 3, unitPrice: 99, unit: '个' }] }
-function fixture({ verified = true, photographed = true, waitBudget = false, legacy = false, orphan = false, driftPR = false, driftWT = false, pendingCancel = false, tasks, wrongPOWarehouse = false } = {}) {
+function fixture({ verified = true, photographed = true, waitBudget = false, legacy = false, orphan = false, driftPR = false, driftWT = false, pendingCancel = false, tasks, wrongPOWarehouse = false, replayData } = {}) {
   const events = [], sqls = [], moves = [], inserts = [], cancelOptions = [], poLockIds = [], headroomInputs = []
   let isolation = 'RR', pendingRC = false, returned = 0
   const po = { id: 10, order_no: 'PO10', supplier_id: 4, supplier_name: 'fixture', warehouse_id: wrongPOWarehouse ? 9 : 8, status: 2, total_amount:120 }
@@ -116,6 +116,10 @@ function fixture({ verified = true, photographed = true, waitBudget = false, leg
   const commitFulfillment = async actual => { assert.equal(actual, conn); await conn.commit() }
   const request = { beginCreationOperationRequest: async actual => { assert.equal(actual, conn); return { replay: false } }, beginResourceOperationRequest: async actual => { assert.equal(actual, conn); return { replay: false } }, completeOperationRequest: async actual => assert.equal(actual, conn) }
   const locksPath = 'modules/returns/returns.purchase-lock.js'
+  if (replayData) request.beginCreationOperationRequest = async actual => {
+    assert.equal(actual, conn)
+    return { id: 41, replay: true, responseData: replayData }
+  }
   const locks = fs.existsSync(path.join(base, locksPath)) ? load(locksPath, { '../../utils/AppError': AppError, '../../utils/warehouseScope': scope, '../../utils/statusTransition': transition }) : {}
   const taskSvc = { createForPurchaseReturn: async data => { assert.equal(data.conn, conn); events.push('createWT'); return { taskId: 31, taskNo: 'WT31' } }, cancel: async (id, opts) => { cancelOptions.push(opts); assert.equal(opts.conn, conn); const task = wt.find(t => t.id === id); if (pendingCancel) task.cancel_requested_at = 'pending'; else task.status = 8 } }
   const returnEvents = { RETURN_EVENT: {}, record: async actual => assert.equal(actual, conn) }
@@ -131,6 +135,7 @@ function fixture({ verified = true, photographed = true, waitBudget = false, leg
     '../../utils/costBasis': require('../backend/src/utils/costBasis'),
   })
   const returns = load('modules/returns/returns-purchase.service.js', {
+    './returns.create-receipt': load('modules/returns/returns.create-receipt.js', { '../../utils/AppError': AppError, '../../utils/warehouseScope': scope }),
     '../refunds/supplier-refunds.pr-gate': { assertNoPendingRefund: async () => ({ received: false }) },
     '../../config/db': { pool: { getConnection: async () => conn } }, '../../utils/AppError': AppError,
     '../../utils/statusTransition': transition, '../../constants/documentStatusRules': status,
@@ -175,7 +180,10 @@ function fixture({ verified = true, photographed = true, waitBudget = false, leg
   const purchase = load('modules/purchase/purchase.service.js', {
     '../inbound-tasks/inbound-tasks.short-receipt': shortReceipt, './purchase.close-receipt': closeReceipt,
     '../../constants/purchaseOrderStatus': require('../backend/src/constants/purchaseOrderStatus'),
-    '../fulfillment/fulfillment.refresh': { commitFulfillment }, '../../config/db': { pool: { getConnection: async () => conn } }, '../../utils/AppError': AppError,
+    '../fulfillment/fulfillment.refresh': { commitFulfillment }, '../../config/db': { pool: {
+      getConnection: async () => conn,
+      query: async () => { throw Error('POOL_REENTRY: 采购事务不得重复借连接') },
+    } }, '../../utils/AppError': AppError,
     '../../utils/codeGenerator': {}, '../inbound-tasks/inbound-tasks.helpers': {}, '../inbound-tasks/inbound-tasks.query': {}, '../../utils/inboundThresholds': {},
     '../../utils/statusTransition': transition, '../../constants/documentStatusRules': status, '../../utils/operationRequest': request,
     '../inbound-tasks/inbound-tasks.settle': { recomputePurchasePayable: async (actual, _id, opts) => { assert.equal(actual, conn); events.push(`settle:${opts?.sourceReadMode}`) } },
@@ -183,6 +191,69 @@ function fixture({ verified = true, photographed = true, waitBudget = false, leg
   })
   return { returns, ship, inbound, purchase, conn, events, sqls, moves, inserts, cancelOptions, pr, pri, po, poLockIds, headroomInputs }
 }
+test('采退旧键按原回执、原退单与关联采购单验仓，无来源仍允许合法重放', async () => {
+  for (const [change, expected] of [
+    [{}, null], [{ source_id: null, order_id: null, order_warehouse_id: null }, null],
+    [{ warehouse_id: 9 }, 'WAREHOUSE_SCOPE_DENIED'], [{ order_warehouse_id: 9 }, 'WAREHOUSE_SCOPE_DENIED'],
+    [{ order_id: null }, 'RETURN_CREATE_RECEIPT_INVALID'], [{ return_no: 'PR99' }, 'RETURN_CREATE_RECEIPT_INVALID'],
+  ]) {
+    const responseData = { id: 11, returnNo: 'PR11' }
+    const f = fixture({ replayData: responseData })
+    const query = f.conn.query
+    f.conn.query = async (sql, args) => {
+      if (sql.includes('FROM operation_requests')) {
+        assert.match(sql, /WHERE id=\? FOR SHARE$/)
+        assert.equal(args[0], 41)
+        return [[{ resource_type: 'purchase_return', resource_id: 11 }]]
+      }
+      if (sql.includes('FROM purchase_returns r')) {
+        assert.match(sql, /WHERE r.id=\? FOR SHARE NOWAIT$/)
+        assert.equal(args[0], 11)
+        return [[{ id: 11, return_no: 'PR11', warehouse_id: 8, source_id: 10, order_id: 10, order_warehouse_id: 8, ...change }]]
+      }
+      return query(sql, args)
+    }
+    const action = f.returns.createPR({ ...input, requestKey: 'same-key' })
+    if (expected) await assert.rejects(action, e => e.code === expected)
+    else assert.equal(await action, responseData)
+    assert.deepEqual(f.events, ['nextRC', 'begin:RC', 'rollback', 'release'])
+    assert.equal(f.inserts.length, 0)
+  }
+})
+function approvalFixture({ amount = 150, threshold = '100', fail = false, price = 1 } = {}) {
+  const f = fixture()
+  Object.assign(f.po, { status: 1, total_amount: amount })
+  const query = f.conn.query, changes = []
+  f.conn.query = async (sql, args) => {
+    if (sql.includes('FROM purchase_order_items')) return [[{ unit_price: price }]]
+    if (sql.includes('FROM sys_settings')) {
+      assert.match(sql, /WHERE key_name='purchase_approval_threshold' LIMIT 1 FOR SHARE$/)
+      f.events.push('threshold')
+      if (fail) throw Error('SETTING_UNAVAILABLE')
+      return [[{ value: threshold }]]
+    }
+    if (sql.startsWith('UPDATE purchase_orders')) changes.push(args[0])
+    return query(sql, args)
+  }
+  return { ...f, changes }
+}
+test('采购提交锁单后在同一连接当前读审批阈值，严格大于才送审，零仍关闭审批', async () => {
+  for (const [amount, threshold, expected] of [[150, '100', 5], [100, '100', 2], [150, '0', 2]]) {
+    const f = approvalFixture({ amount, threshold })
+    const result = await f.purchase.confirm(10, operator, [8])
+    assert.deepEqual({ ...result }, { needApproval: expected === 5, status: expected, approved: expected === 2 })
+    assert.deepEqual(f.changes, [Number(expected === 5), expected])
+    assert.deepEqual(f.events, ['begin:RR', 'PO:X', 'threshold', 'commit', 'release'])
+  }
+})
+test('采购提交保留验仓和零单价前置拒绝，阈值读取失败则回滚，不得按免审放行', async () => {
+  for (const [opts, allowed, expected] of [[{}, [], 'WAREHOUSE_SCOPE_DENIED'], [{ price: 0 }, [8], 'PURCHASE_ZERO_PRICE_NOT_ALLOWED'], [{ fail: true }, [8], 'SETTING_UNAVAILABLE']]) {
+    const f = approvalFixture(opts)
+    await assert.rejects(f.purchase.confirm(10, operator, allowed), e => (e.code || e.message) === expected)
+    assert.deepEqual(f.changes, [])
+    assert.deepEqual(f.events, ['begin:RR', 'PO:X', ...(opts.fail ? ['threshold'] : []), 'rollback', 'release'])
+  }
+})
 test('create waits accurate PO then reads committed return budget using next-transaction RC, never SESSION', async () => {
   const f = fixture({ waitBudget: true })
   await assert.rejects(f.returns.createPR(input), e => e.statusCode === 409)

@@ -11,16 +11,17 @@ const DEVIATION_WARN = Number(process.env.PRICE_DEVIATION_WARN || 20) // 百分�
 
 /**
  * @param {Array<{productId:number, unitPrice:number, productName?:string}>} items
+ * @param {object} [db] 创建事务传入原连接。已提交且释放连接的场景可使用连接池。
  * @returns {Promise<Array<{productId:number, productName:string, avgPrice:number, count:number, deviationPct:number}>>}
  */
-async function getPriceReferenceWarnings(items) {
+async function getPriceReferenceWarnings(items, db = pool) {
   const rows = Array.isArray(items) ? items : []
   if (!rows.length) return []
   const productIds = [...new Set(rows.map((i) => Number(i.productId)).filter(Boolean))]
   if (!productIds.length) return []
 
   // 同商品最近 3 次成交价（已确认 2/已完成 3 的采购单基本单位单价）
-  const [refs] = await pool.query(
+  const [refs] = await db.query(
     `SELECT poi.product_id,
             AVG(poi.unit_price) AS avg_price,
             COUNT(*) AS cnt

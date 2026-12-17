@@ -20,7 +20,7 @@ const scope = load('utils/warehouseScope.js', { '../config/db': {}, './AppError'
 const shortReceipt = load('modules/inbound-tasks/inbound-tasks.short-receipt.js', { '../../utils/AppError': AppError, '../../utils/warehouseScope': scope, './inbound-tasks.cost': require('../backend/src/modules/inbound-tasks/inbound-tasks.cost') })
 const closeReceipt = load('modules/purchase/purchase.close-receipt.js', { '../../utils/AppError': AppError, '../../utils/warehouseScope': scope })
 const body = { supplierId: 3, supplierName: '合成供商', warehouseId: 8, warehouseName: '合成仓', items: [{ productId: 5, productCode: 'P5', productName: '合成商品', unit: '个', quantity: 2, unitPrice: 1.2345 }], operator: { userId: 7, realName: '合成制单人' }, requestKey: 'same-key' }
-function fixture({ replay = false, savedWarehouse = 8, missingReceipt = false, wrongResource = false, missingOrder = false, nullWarehouse = false, missingWarehouse = false, activeWarehouse = true } = {}) {
+function fixture({ replay = false, savedWarehouse = 8, missingReceipt = false, wrongResource = false, missingOrder = false, nullWarehouse = false, missingWarehouse = false, activeWarehouse = true, priceRefs = [] } = {}) {
   const events = [], queries = []
   const conn = {
     async beginTransaction() { events.push('begin') }, async rollback() { events.push('rollback') }, release() { events.push('release') },
@@ -32,20 +32,32 @@ function fixture({ replay = false, savedWarehouse = 8, missingReceipt = false, w
       if (sql.includes('FROM supply_suppliers')) return [[{ is_active: 1 }]]
       if (sql.includes('INSERT INTO purchase_orders')) { events.push('head'); return [{ insertId: 81 }] }
       if (sql.includes('INSERT INTO purchase_order_items')) { events.push('item'); return [{}] }
+      if (sql.startsWith('SELECT product_id AS productId')) return [[{ productId: 5, productName: '合成商品', unitPrice: 1.2345 }]]
+      if (sql.includes('AVG(poi.unit_price)')) {
+        assert.match(sql, /po2.status IN \(2, 3\)/)
+        assert.match(sql, /poi.rn <= 3/)
+        assert.deepEqual(Array.from(params[0]), [5])
+        return [priceRefs]
+      }
       if (sql.includes('FROM purchase_order_items'))return [[{id:91,product_id:5,unit:'个',quantity:2,unit_price:1.2345,amount:2.47}]]
       if (sql.startsWith('UPDATE purchase_orders SET cash_basis='))return [{affectedRows:1}]
       throw Error(`未 stub SQL ${sql}`)
     },
   }
+  const pool = {
+    async getConnection() { return conn },
+    async query() { throw Error('POOL_REENTRY: 采购参考价不得重复借连接') },
+  }
+  const priceReference = load('utils/priceReference.js', { '../config/db': { pool } }, source => 'const process = { env: {} }\n' + source)
   const service = load('modules/purchase/purchase.service.js', {
     '../inbound-tasks/inbound-tasks.short-receipt': shortReceipt, './purchase.close-receipt': closeReceipt,
     '../fulfillment/fulfillment.refresh': { captureDimensions() {}, async commitFulfillment(actual) { assert.equal(actual, conn); events.push('commit') } },
-    '../../config/db': { pool: { async getConnection() { return conn } } }, '../../utils/AppError': AppError,
+    '../../config/db': { pool }, '../../utils/AppError': AppError,
     '../../utils/codeGenerator': { async generateDailyCode() { events.push('number'); return 'PO81' } },
     '../inbound-tasks/inbound-tasks.helpers': {}, '../inbound-tasks/inbound-tasks.query': {}, '../../utils/inboundThresholds': {}, '../../utils/statusTransition': {}, '../../constants/documentStatusRules': {},
     '../../utils/operationRequest': { async beginCreationOperationRequest() { events.push('request'); return { id: 21, enabled: true, replay, responseData: { id: 81, orderNo: 'PO81' } } }, async completeOperationRequest() { events.push('receipt') } },
     '../inbound-tasks/inbound-tasks.settle': {}, '../../utils/unitConversion': { round2: n => Math.round(n * 100) / 100, async foldEntryItems(actual, items) { assert.equal(actual, conn); events.push('fold'); return items.map(item => ({ ...item, entryQty: item.quantity, entryUnit: item.unit, conversionRate: 1, amount: 2.47 })) } },
-    '../../utils/warehouseScope': scope, '../../utils/selfApprove': {}, '../../utils/pagination': {}, '../../utils/priceReference': { async getPriceReferenceWarnings() { return [] } }, '../../constants/purchaseOrderStatus': {}, '../../utils/backendTime': {},
+    '../../utils/warehouseScope': scope, '../../utils/selfApprove': {}, '../../utils/pagination': {}, '../../utils/priceReference': priceReference, '../../constants/purchaseOrderStatus': {}, '../../utils/backendTime': {},
     './purchase.create-receipt': load('modules/purchase/purchase.create-receipt.js', { '../../utils/AppError': AppError, '../../utils/warehouseScope': scope }),
   })
   return { service, conn, events, queries }
@@ -78,6 +90,17 @@ test('本仓与null不限仓沿原数量/价格创建，草稿和明细同事务
     const itemInsert = f.queries.find(q => q.sql.includes('INSERT INTO purchase_order_items'))
     const itemRow = Array.isArray(itemInsert.params[0]) ? itemInsert.params[0][0] : itemInsert.params
     assert.equal(itemRow[12], 1.2345)
+  }
+})
+test('采购创建同连接读取最近三笔参考均价，保留预警阈值和成交单价', async () => {
+  for (const average of [2, 1.2]) {
+    const f = fixture({ priceRefs: [{ product_id: 5, avg_price: average, cnt: 3 }] })
+    const result = await f.service.create({ ...body, scopeWarehouseIds: [8] })
+    assert.equal(f.queries.filter(row => row.sql.includes('AVG(poi.unit_price)')).length, 1)
+    if (average === 2) {
+      assert.deepEqual({ ...result.priceWarnings[0] }, { productId: 5, productName: '合成商品', avgPrice: 2, count: 3, deviationPct: -38.3 })
+    } else assert.equal(result.priceWarnings, undefined)
+    assert.deepEqual(f.events.slice(-3), ['receipt', 'commit', 'release'])
   }
 })
 test('事务内复用核心亦复核scope，非法计划组不能在已传conn中建采购', async () => {
@@ -196,6 +219,121 @@ test('真实system控制器使用实际匹配action/本人userId/当前scope核�
     if (warehouseIds[0] === 8) { assert.equal(error, undefined); assert.equal(sent[0], successReceipt) }
     else { assert.equal(error?.statusCode, 403); assert.equal(sent.length, 0) }
     assert.equal(f.queries.length, 1)
+  }
+})
+const guardDeps = { '../../utils/AppError': AppError, '../../utils/warehouseScope': scope }
+const { assertReturnCreateReceipt } = load('modules/returns/returns.create-receipt.js', guardDeps)
+const { assertReceiptScope } = load('modules/sale/sale.commercial-receipts.js', guardDeps)
+const deniedWarehouse = error => error.code === 'WAREHOUSE_SCOPE_DENIED' && error.statusCode === 403
+function readOnlyLookup(pattern, id, rows) {
+  return { async query(sql, args) {
+    assert.match(sql, pattern)
+    assert.doesNotMatch(sql, /FOR SHARE|FOR UPDATE|INSERT|DELETE/)
+    assert.deepEqual(Array.from(args), [id])
+    return [rows]
+  } }
+}
+test('采退、销退 GET 以实际命中动作验仓，兼容旧键及无来源，范围收窄后拒绝', async () => {
+  for (const kind of ['purchase', 'sale']) {
+    const result = { status: 'success', resourceType: kind + '_return', resourceId: 11, data: { id: 11, returnNo: 'R11' } }
+    const owner = { id: 11, return_no: 'R11', warehouse_id: 8, source_id: 10, order_id: 10, order_warehouse_id: 8, item_warehouse_id: null }
+    const action = kind + 'Return.create'
+    for (const suffix of [':11', '.wrong']) {
+      await assert.rejects(assertReturnCreateReceipt({}, result, null, { matchedAction: action + suffix }), { code: 'RETURN_CREATE_RECEIPT_INVALID' })
+    }
+    for (const suffix of ['', '.abcdef0123456789']) {
+      const context = { matchedAction: action + suffix, requestedAction: kind + 'Return' }
+      const check = (rows, warehouses = [8], receipt = result) => assertReturnCreateReceipt(
+        readOnlyLookup(kind === 'sale' ? /FROM sale_returns r[\s\S]*JOIN sale_order_items/ : /FROM purchase_returns r[\s\S]*JOIN purchase_orders/, 11, rows),
+        receipt, warehouses, context,
+      )
+      await check([owner])
+      await check([{ ...owner, source_id: null, order_id: null, order_warehouse_id: null }])
+      await check([{ ...owner, warehouse_id: 9 }], null)
+      await assert.rejects(check([owner], []), deniedWarehouse)
+      await assert.rejects(check([{ ...owner, warehouse_id: 9 }]), deniedWarehouse)
+      await assert.rejects(check([{ ...owner, order_warehouse_id: 9 }]), deniedWarehouse)
+      if (kind === 'sale') await assert.rejects(check([owner, { ...owner, item_warehouse_id: 9 }]), deniedWarehouse)
+      for (const rows of [[], [{ ...owner, id: 99 }], [{ ...owner, warehouse_id: null }], [{ ...owner, order_id: null }]]) {
+        await assert.rejects(check(rows, null), { code: 'RETURN_CREATE_RECEIPT_INVALID', statusCode: 409 })
+      }
+      for (const change of [{ resourceType: 'sale_order' }, { resourceId: 12 }, { data: { id: '011', returnNo: 'R11' } }]) {
+        await assert.rejects(check([owner], null, { ...result, ...change }), { code: 'RETURN_CREATE_RECEIPT_INVALID' })
+      }
+    }
+  }
+})
+const adjustmentOwner = {
+  id: 22, request_no: 'R22', sale_order_id: 77, warehouse_task_id: 5,
+  warehouse_id: 8, task_warehouse_id: 8, head_warehouse_id: 8, item_warehouse_id: null,
+}
+function adjustmentReceipt(action) {
+  const create = action === 'create'
+  return {
+    status: 'success', resourceType: create ? 'sale_order' : 'sale_order_adjustment_request', resourceId: create ? 77 : 22,
+    data: {
+      id: 22, requestNo: 'R22', warehouseTaskId: 5, ...(action === 'cancel' ? {} : { saleOrderId: 77 }),
+      ...(create ? { warehouseId: 8, diffSnapshot: { items: [] } } : {}),
+    },
+  }
+}
+test('ERP 申请、确认和撤回实际回执按原申请、任务和整张销售单复核，撤回结果不强求单号 ID', async () => {
+  for (const action of ['create', 'confirm', 'cancel']) {
+    const receipt = adjustmentReceipt(action)
+    const base = 'sale.adjustment-request.' + action
+    for (const matchedAction of [base, base + '.' + receipt.resourceId]) {
+      const check = (rows, warehouses = [8], result = receipt) => assertReceiptScope(
+        readOnlyLookup(/FROM sale_order_adjustment_requests r[\s\S]*JOIN warehouse_tasks[\s\S]*JOIN sale_orders[\s\S]*JOIN sale_order_items/, 22, rows),
+        result, warehouses, { requestedAction: 'sale', matchedAction },
+      )
+      await check([adjustmentOwner])
+      await check([{ ...adjustmentOwner, task_warehouse_id: 9 }], [8, 9])
+      for (const field of ['warehouse_id', 'task_warehouse_id', 'head_warehouse_id', 'item_warehouse_id']) {
+        await assert.rejects(check([adjustmentOwner, { ...adjustmentOwner, [field]: 9 }]), deniedWarehouse)
+      }
+      if (action === 'create') {
+        await assert.rejects(check([adjustmentOwner], [8], { ...receipt, data: { ...receipt.data, warehouseId: 9 } }), deniedWarehouse)
+      }
+      for (const rows of [[], [{ ...adjustmentOwner, request_no: 'other' }], [{ ...adjustmentOwner, warehouse_task_id: 6 }], [{ ...adjustmentOwner, task_warehouse_id: null }]]) {
+        await assert.rejects(check(rows, null), { code: 'SALE_ADJUSTMENT_RECEIPT_INVALID', statusCode: 409 })
+      }
+      await assert.rejects(check([adjustmentOwner], null, { ...receipt, resourceId: 99 }), { code: 'SALE_ADJUSTMENT_RECEIPT_INVALID' })
+      await assert.rejects(assertReceiptScope({}, receipt, null, { matchedAction: base + '.99' }), { code: 'SALE_ADJUSTMENT_RECEIPT_INVALID' })
+    }
+  }
+})
+test('退货及改单结果待确认、未命中或已失败时不猜单据，不触发查单', async () => {
+  for (const status of ['pending', 'not_found', 'failed']) {
+    await assertReturnCreateReceipt({}, { status }, [], { matchedAction: 'saleReturn.create' })
+    await assertReceiptScope({}, { status }, [], { matchedAction: 'sale.adjustment-request.create' })
+  }
+})
+const taskHelpers = load('modules/warehouse-tasks/warehouse-tasks.helpers.js', {
+  ...guardDeps, '../packages/package-label': {}, '../../utils/codeGenerator': {}, '../../constants/warehouseTaskStatus': {}, '../../utils/logger': {},
+})
+const { assertAdjustmentReceipt } = load('modules/warehouse-tasks/warehouse-tasks.adjust-receipt.js', {
+  '../../utils/AppError': AppError, './warehouse-tasks.helpers': taskHelpers,
+})
+test('现场截停回报仅按申请和原任务单仓验用户与设备，兼容旧固定动作，其他销售行不能妨碍本仓', async () => {
+  const base = 'warehouse.adjustment-request.report-intercept'
+  const result = adjustmentReceipt('report')
+  for (const action of [base, base + '.22']) {
+    const check = (scopeWarehouseIds, pdaWarehouseId, rows = [adjustmentOwner], receipt = result) =>
+      assertAdjustmentReceipt(readOnlyLookup(/FROM sale_order_adjustment_requests r[\s\S]*JOIN warehouse_tasks/, 22, rows),
+        receipt, action, { scopeWarehouseIds, pdaWarehouseId })
+    await check([8], 8, [{ ...adjustmentOwner, head_warehouse_id: 9, item_warehouse_id: 9 }])
+    await check(null, 8)
+    await check([8], null)
+    await assert.rejects(check([9], 8), deniedWarehouse)
+    await assert.rejects(check([8, 9], 9), { code: 'PDA_WAREHOUSE_MISMATCH', statusCode: 403 })
+    await assert.rejects(check(null, 9), { code: 'PDA_WAREHOUSE_MISMATCH' })
+    await assert.rejects(check([8], 8, [{ ...adjustmentOwner, task_warehouse_id: 9 }]), deniedWarehouse)
+    await assert.rejects(check([8], 8, [{ ...adjustmentOwner, warehouse_id: 9 }]), deniedWarehouse)
+    for (const rows of [[], [{ ...adjustmentOwner, sale_order_id: 78 }], [{ ...adjustmentOwner, warehouse_task_id: 6 }]]) {
+      await assert.rejects(check(null, 8, rows), { statusCode: 409 })
+    }
+    await assert.rejects(check(null, 8, [adjustmentOwner], { ...result, resourceId: 23 }), { statusCode: 409 })
+    await assertAdjustmentReceipt({}, { status: 'pending' }, action, { scopeWarehouseIds: [] })
   }
 })
 test('反向验证：移除实际采购回执范围门，既定403断言会自然失败', async () => {
