@@ -241,12 +241,27 @@ async function loadInboundTaskClosureSummary(taskIds, thresholds = DEFAULT_INBOU
   return map
 }
 
-async function loadInboundTimeline(taskId, conn = pool) {
+const JOB_EVENTS = new Set(['print_queued', 'print_requeued', 'print_completed', 'print_failed'])
+
+function eventPrintJobIds({ eventType, payload }) {
+  if (!JOB_EVENTS.has(eventType)) return null
+  if (!payload || typeof payload !== 'object') return []
+  const values = Object.hasOwn(payload, 'printJobId') ? [payload.printJobId] : []
+  for (const key of ['printJobIds', 'jobIds', 'failedJobIds']) {
+    if (!Object.hasOwn(payload, key)) continue
+    if (!Array.isArray(payload[key])) return []
+    for (const value of payload[key]) values.push(value)
+  }
+  if (values.some(v => !['number', 'string'].includes(typeof v) || !/^[1-9]\d*$/.test(String(v)) || !Number.isSafeInteger(Number(v)))) return []
+  return values.map(Number)
+}
+
+async function loadInboundTimeline(taskId, conn = pool, scopeWarehouseIds = null) {
   const [rows] = await conn.query(
     `SELECT * FROM inbound_task_events WHERE task_id = ? ORDER BY created_at DESC, id DESC`,
     [taskId],
   )
-  return rows.map(row => ({
+  const events = rows.map(row => ({
     id: Number(row.id),
     eventType: row.event_type,
     title: row.title,
@@ -256,6 +271,26 @@ async function loadInboundTimeline(taskId, conn = pool) {
     createdByName: row.created_by_name || null,
     createdAt: row.created_at,
   }))
+  if (!Array.isArray(scopeWarehouseIds)) return events
+  // 调拨后他仓打印的回报也写入原收货时间线。事件含整批描述，不能只遮盖其中一个任务号。
+  const links = events.map(eventPrintJobIds)
+  const ids = [...new Set(links.flat().filter(Boolean))]
+  if (!ids.length) return events.filter((_, index) => links[index] === null)
+  const job = scopeFilter(scopeWarehouseIds, 'j.warehouse_id')
+  const device = scopeFilter(scopeWarehouseIds, 'pr.warehouse_id')
+  const [visible] = await conn.query(
+    `SELECT j.id FROM print_jobs j
+       JOIN inventory_containers c ON j.ref_type='inventory_container' AND c.id=j.ref_id
+       LEFT JOIN printers pr ON pr.id=j.printer_id
+      WHERE c.inbound_task_id=? AND j.id IN (?)${job.sql}
+        AND (j.printer_id IS NULL OR (pr.id IS NOT NULL${device.sql}))`,
+    [taskId, ids, ...job.params, ...device.params],
+  )
+  const allowed = new Set(visible.map(row => Number(row.id)))
+  return events.filter((_, index) => {
+    const refs = links[index]
+    return refs === null || (refs.length > 0 && refs.every(id => allowed.has(id)))
+  })
 }
 
 async function loadInboundRecentPrintJobs(taskId, thresholds = DEFAULT_INBOUND_THRESHOLDS, conn = pool, scopeWarehouseIds = null) {
@@ -395,7 +430,7 @@ async function findById(id, scopeWarehouseIds = null, conn = pool) {
   const formattedItems = items.map(fmtItem)
   const thresholds = await getInboundClosureThresholds()
   const summaryMap = await loadInboundTaskClosureSummary([id], thresholds, conn, scopeWarehouseIds)
-  const timeline = await loadInboundTimeline(id, conn)
+  const timeline = await loadInboundTimeline(id, conn, scopeWarehouseIds)
   const recentPrintJobs = await loadInboundRecentPrintJobs(id, thresholds, conn, scopeWarehouseIds)
   // 手动打印是当前收货作业，不能把已调走的箱或他仓补打任务交给原仓继续打印。
   const [awaitingRows] = await conn.query(

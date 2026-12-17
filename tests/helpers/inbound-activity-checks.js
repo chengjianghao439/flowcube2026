@@ -38,7 +38,7 @@ async function prepareInboundActivityChecks(ctx, { warehouseId, second, taskId, 
     const { token } = await login(http, username, secret)
     assert.ok(token, '合成的限仓账号应能登录')
     return async (path, status = 200) => {
-      const result = await http.get('/api/' + path + '/' + taskId, { token })
+      const result = await http.get('/api/' + path + (path.startsWith('print-jobs') ? '' : '/' + taskId), { token })
       assert.equal(result.status, status, path)
       return result.data?.data
     }
@@ -58,6 +58,10 @@ async function prepareInboundActivityChecks(ctx, { warehouseId, second, taskId, 
   const oldError = '原打印机错误' + suffix
   const originalFailure = await job(warehouseId, 3, oldError, '原仓历史')
   const original = await job(warehouseId, 2, null, '原仓成功')
+  const recordFailure = id => require('../../backend/src/modules/print-jobs/print-jobs.helpers').appendInboundPrintEventByJob(
+    { id, refType: 'inventory_container', refId: boxId }, 'print_failed', '打印失败',
+    id === originalFailure ? oldError : error, { printJobId: id, barcode },
+  )
   const label = '异仓补打' + suffix
   const error = '异仓异常' + suffix
   const history = get => get(activity).then(view => {
@@ -68,7 +72,9 @@ async function prepareInboundActivityChecks(ctx, { warehouseId, second, taskId, 
     assert.ok(find('progress').length)
     return { box, prints: find('print'), view }
   })
+  await recordFailure(originalFailure)
   const initial = await origin(detail)
+  assert.ok(initial.timeline.some(item => item.description === oldError))
   assert.equal(initial.printSummary.success, 1)
   assert.equal(initial.recentPrintJobs.find(j => j.id === originalFailure)?.errorMessage, oldError)
   assert.ok((await history(origin)).prints.some(j => j.printerName === name))
@@ -108,12 +114,36 @@ async function prepareInboundActivityChecks(ctx, { warehouseId, second, taskId, 
     async afterArrival() {
       await pool.query('UPDATE printers SET warehouse_id=? WHERE id=?', [second.warehouseId, printer])
       await job(second.warehouseId, 4, null, label)
-      await job(second.warehouseId, 3, error, label)
+      const failure = await job(second.warehouseId, 3, error, label)
+      await recordFailure(failure)
+      for (const path of [detail, activity]) {
+        const history = JSON.stringify(await both(path))
+        assert.ok(history.includes(error) && history.includes(oldError))
+        const restricted = JSON.stringify(await origin(path))
+        assert.ok(!restricted.includes(error) && !restricted.includes(oldError))
+      }
+      const old = await origin('print-jobs/' + originalFailure)
+      assert.equal(old.status, 3)
+      for (const key of ['printerId','printerCode','printerName','errorMessage','dispatchReason']) assert.equal(old[key], null)
+      assert.equal((await both('print-jobs/' + originalFailure)).printerName, name)
+      assert.equal((await origin('print-jobs?printerId=' + printer)).pagination.total, 0)
+      assert.equal((await both('print-jobs?printerId=' + printer)).pagination.total, 4)
+      await origin('print-jobs/' + failure, 403)
       await foreign(activity, 403)
       await foreign(detail, 403)
       return { origin: await current('已调出', origin, false, false), both: await current('已调出', both, true, true) }
     },
     async afterReturn() {
+      const url = 'print-jobs/barcodes?category=inbound&keyword=' + encodeURIComponent(barcode)
+      const last = await origin(url)
+      assert.equal(last.pagination.total, 1)
+      assert.equal(last.list[0].latestJob.id, original)
+      assert.equal(last.list[0].latestJob.printerId, null)
+      assert.equal((await origin(url + '&status=failed')).pagination.total, 0)
+      assert.equal((await origin(url + '&status=success')).pagination.total, 1)
+      assert.equal((await origin(url + '&recovery=1')).pagination.total, 0)
+      assert.equal((await foreign(url)).pagination.total, 0)
+      assert.equal((await both(url)).list[0].latestJob.id, jobs[3])
       return { origin: await current('已调回', origin, false, true), both: await current('已调回', both, true, true) }
     },
   }

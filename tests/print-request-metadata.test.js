@@ -180,11 +180,14 @@ test('latest read-only DTO includes persisted facts for all categories with fixe
   for (const category of ['inbound', 'outbound', 'logistics']) {
     const f = fixture(), sqls = []
     const row = { id: 31, record_id: 11, print_job_id: 31, status: 2, print_status: 2, container_status: 1, valid_origin: 1, remaining_qty: 2, barcode: 'TEST', copies: 3, request_purpose: 'reprint', created_by: 7, created_by_name: '原姓名快照', source_print_job_id: 30, acknowledged_at: '2026-10-10 08:01:00', ref_type: 'waybill', ref_id: 9, ref_code: 'TEST', created_at: '2026-10-10 08:00:00', print_created_at: '2026-10-10 08:00:00' }
+    row.source_warehouse_id = 4
     f.overrides.set(path.join(root, 'backend/src/config/db.js'), { pool: { query: async (sql, params) => { sqls.push({ sql, params }); return /SELECT COUNT\(\*\) AS total/.test(sql) ? [[{ total: 1 }]] : [[row]] } } })
     const query = loader(f.overrides)(path.join(printDir, 'print-jobs.query.js'))
     const result = await query.findBarcodeRecords({ category, scopeWarehouseIds: [4], page: 1, pageSize: 100 })
     const job = result.list[0].latestJob
     assert.equal(job.requestPurpose, 'reprint'); assert.equal(job.createdById, 7); assert.equal(job.createdByName, '原姓名快照'); assert.equal(job.requestedCopies, 3); assert.equal(job.sourcePrintJobId, 30); assert.equal(job.acknowledgedAt, row.acknowledged_at)
+    assert.match(sqls[0].sql, /src\.warehouse_id AS source_warehouse_id/)
+    assert.match(sqls[0].sql, /src\.id=j\.source_print_job_id/)
     assert.equal(sqls.length, 2); assert.doesNotMatch(sqls[0].sql, /JOIN sys_users/); assert.match(sqls[0].sql, /j\.request_purpose/); assert.match(sqls[0].sql, /j\.created_by_name/)
     const alias = { inbound: 'c', outbound: 'wt', logistics: 'j' }[category]
     for (const q of sqls) assert.ok(q.sql.includes(`${alias}.warehouse_id IN (?)`))

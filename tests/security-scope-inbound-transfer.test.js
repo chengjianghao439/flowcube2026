@@ -306,9 +306,46 @@ function inboundPrintReader(pool) {
   deps['./inbound-tasks.status'] = load('modules/inbound-tasks/inbound-tasks.status.js', deps)
   return load('modules/inbound-tasks/inbound-tasks.query.js', {
     ...deps, '../../config/db': { pool }, '../../utils/logger': {}, '../../utils/warehouseScope': scope,
-    './inbound-tasks.helpers': { fmtTask: row => ({ id: row.id, status: row.status }), fmtItem: row => row, fmtPurchasableItem: row => row },
+    './inbound-tasks.helpers': { fmtTask: row => ({ id: row.id, status: row.status }), fmtItem: row => row,
+      fmtPurchasableItem: row => row, parseJson: value => value || null },
   })
 }
+
+test('收货时间线一次核对所有关联任务，整批含异仓、错箱、无效或已清理的任务不返回', async t => {
+  const { pool, db } = require('./helpers/changeRecordsActivityScope').activityPrintFixture(t)
+  const rows = [
+    ['created'], ['received'], ['print_prepare_failed'],
+    ['print_queued', { printJobIds: [40, 42] }],
+    ['print_requeued', { jobIds: [40, 41], failedJobIds: [41] }],
+    ['print_completed', { printJobId: 40 }],
+    ['print_failed', { printJobId: 44 }],
+    ['print_queued', { printJobIds: [40, 999] }],
+    ['print_failed', { printJobId: 45 }],
+    ['print_failed', { printJobId: '40x' }],
+    ['print_requeued', { jobIds: [42], failedJobIds: [44] }],
+    ['print_failed', { printJobId: 47 }],
+    ['print_requeued', { jobIds: [40, null] }],
+    ['print_queued', { printJobIds: '40' }],
+    ['print_failed', null],
+  ].map(([event_type, payload_json], i) => ({ id: i+1, event_type, payload_json }))
+  let reads = 0
+  const reader = inboundPrintReader({ async query(sql, args) {
+    if (sql.includes('FROM inbound_task_events')) return [rows]
+    if (/FROM print_jobs j/.test(sql) && /j\.id IN/.test(sql)) reads++
+    return pool.query(sql, args)
+  } })
+  const events = async scope => {
+    const before = reads
+    const task = await reader.findById(11, scope)
+    assert.equal(reads - before, scope === null ? 0 : 1)
+    return Array.from(task.timeline, e => e.id)
+  }
+  assert.deepEqual(await events([8]), [1,2,3,4,6])
+  assert.deepEqual(await events([8,9]), [1,2,3,4,5,6,7,11])
+  assert.deepEqual(await events(null), rows.map(r => r.id))
+  db.exec('UPDATE print_jobs SET printer_id=NULL WHERE id=41')
+  assert.deepEqual(await events([8]), [1,2,3,4,5,6])
+})
 
 test('原收货仓按可见打印任务取最近状态和批次，改仓机器的名称编码和异常不回流', async t => {
   const { pool, db } = require('./helpers/changeRecordsActivityScope').activityPrintFixture(t)

@@ -166,6 +166,68 @@ test('物流条码列表及入出库派生表只取metadata，不读取任何正
   assert.ok(calls.every(sql => !/j\.\*|j\.content\b/.test(sql)), '条码列表及计数派生表不得读取500份正文')
 })
 
+test('箱贴先限仓再取最近任务，物流与箱贴复核设备及源任务，筛选、计数与状态相符', async t => {
+  const { DatabaseSync } = require('node:sqlite')
+  const db = new DatabaseSync(':memory:')
+  t.after(() => db.close())
+  db.exec(`
+    CREATE TABLE packages(id,warehouse_task_id,barcode,status,created_at);
+    CREATE TABLE package_items(package_id,qty);
+    CREATE TABLE warehouse_tasks(id,task_no,warehouse_id,warehouse_name,customer_name,deleted_at);
+    CREATE TABLE picking_wave_tasks(task_id,wave_id);
+    CREATE TABLE picking_waves(id,wave_no,status);
+    CREATE TABLE printers(id,warehouse_id,code,name);
+    CREATE TABLE print_jobs(id,ref_type,ref_id,ref_code,status,error_message,printer_id,warehouse_id,created_at,updated_at,
+      dispatch_reason,request_purpose,reprint_reason,created_by,created_by_name,copies,acknowledged_at,source_print_job_id,
+      template_id,title,content_type,priority,job_type,retry_count,expires_at,job_unique_key,package_label_invalidated_at,dispatched_at);
+    INSERT INTO warehouse_tasks VALUES(20,'WT-20',8,'A','合成',NULL);
+    INSERT INTO packages VALUES (1,20,'PK-A',2,NULL),(2,20,'PK-B',2,NULL);
+    INSERT INTO printers VALUES(30,8,'PR-A','本仓'),(31,9,'PR-B','他仓');
+    INSERT INTO print_jobs(id,ref_type,ref_id,ref_code,job_type,status,error_message,printer_id,warehouse_id,source_print_job_id) VALUES
+      (40,'package',1,'PK-A','package_label',2,NULL,30,8,NULL),
+      (41,'package',1,'PK-A','package_label',3,'B-FAIL',31,9,NULL),
+      (42,'package',2,'PK-B','package_label',3,'B-FAIL',31,9,NULL),
+      (43,'waybill',1,'LOG-A','waybill',3,'B-DEVICE',31,8,41),
+      (44,'waybill',2,'LOG-B','waybill',2,NULL,31,9,NULL),
+      (45,'package',1,'PK-A','waybill',2,NULL,30,8,40);
+  `)
+  const reader = load('backend/src/modules/print-jobs/print-jobs.query.js', dbStub({
+    async query(sql, params) {
+      let i = 0
+      const statement = sql.replace(/\?/g, () => {
+        const p = params[i++]
+        return Array.isArray(p) ? p.map(() => '?').join(',') : '?'
+      })
+      assert.equal(i, params.length)
+      return [db.prepare(statement).all(...params.flat())]
+    },
+  }))
+  const jobs = async (scopeWarehouseIds, category = 'outbound', status, keyword = '') => {
+    const result = await reader.findBarcodeRecords({ scopeWarehouseIds, category, status, keyword })
+    assert.equal(result.list.length, result.pagination.total)
+    return result.list.map(r => r.latestJob)
+  }
+  assert.deepEqual((await jobs([8])).map(j => j.id), [40])
+  assert.deepEqual(await jobs([8], 'outbound', 'failed'), [])
+  assert.equal((await jobs([8], 'outbound', 'success'))[0].printerCode, 'PR-A')
+  assert.deepEqual(await jobs([9]), [])
+  assert.deepEqual(await jobs([]), [])
+  assert.deepEqual((await jobs([8,9])).map(j => j.id), [42,41])
+  assert.deepEqual((await jobs(null)).map(j => j.id), [42,41])
+  const [own] = await jobs([8], 'logistics', 'failed', 'LOG-A')
+  assert.equal(own.status, 3)
+  for (const key of ['printerName','printerCode','printerId','errorMessage','sourcePrintJobId']) assert.equal(own[key], null)
+  const [both] = await jobs([8,9], 'logistics', 'failed', 'LOG-A')
+  assert.equal(both.printerName, '他仓')
+  assert.equal(both.errorMessage, 'B-DEVICE')
+  assert.equal(both.sourcePrintJobId, 41)
+  assert.equal((await jobs([8], 'logistics', 'success', 'PK-A'))[0].sourcePrintJobId, 40)
+  db.exec('UPDATE printers SET warehouse_id=9 WHERE id=30')
+  const [moved] = await jobs([8])
+  assert.equal(moved.status, 2)
+  assert.equal(moved.printerId, null)
+})
+
 test('raw ZPL先计UTF8替换预算，超限不构建展开结果，每变量只sanitize一次', () => {
   const { applyZplTemplate } = require('../backend/src/modules/print-jobs/labelZpl')
   const body = '^XA' + '{{product_name}}'.repeat(20000) + '^XZ'

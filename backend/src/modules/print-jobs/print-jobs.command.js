@@ -373,7 +373,7 @@ async function complete(id, { ackToken } = {}, scopeWarehouseIds = null, identit
       { printJobId: job.id, printerId: latRow.printer_id, latencyMs },
     )
   }
-  return findById(id)
+  return findById(id, scopeWarehouseIds)
 }
 
 async function completeLocalDesktop(id, scopeWarehouseIds = null, body = {}, identity) {
@@ -382,7 +382,9 @@ async function completeLocalDesktop(id, scopeWarehouseIds = null, body = {}, ide
 
 async function fail(id, { ackToken, errorMessage } = {}, scopeWarehouseIds = null, identity) {
   const { clientId, credentialHash } = requireClientIdentity(identity)
-  const job = await findById(id, scopeWarehouseIds)
+  // 设备改仓后仍将故障计入实际承印设备，返回工作站的详情另外按当前权限过滤。
+  const job = await findByIdWithExecutor(pool, id)
+  assertBoundWarehouseInScope(scopeWarehouseIds, job.warehouseId, '打印任务')
   if (typeof ackToken !== 'string' || !ackToken.trim()) {
     throw new AppError('缺少本次领取令牌，无法标记打印失败', 400, 'PRINT_ACK_TOKEN_REQUIRED')
   }
@@ -411,7 +413,7 @@ async function fail(id, { ackToken, errorMessage } = {}, scopeWarehouseIds = nul
     msg,
     { printJobId: job.id, barcode: job.refCode || null, retryCount },
   ), { printJobId: job.id, nextStatus: STATUS.FAILED, retryCount })
-  return findById(id)
+  return findById(id, scopeWarehouseIds)
 }
 
 async function retry(id, scopeWarehouseIds = null) {
