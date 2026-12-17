@@ -1,5 +1,9 @@
 # 财务 / 权限 / 时间口径
 
+## 报废处置结果的仓库范围
+
+按原请求键查询报废处置结果，先匹配本人和实际动作，再核对设备会话。PDA 登录身份、PDA 请求标记或携带设备票据均触发校验。本人仍有原仓权限且当前 PDA 作业仓与处置单相同时，才能取得原单号和已处置金额。无设备的 ERP 本人查询仍按账号当前范围和原单校验。查结果不会再执行报废，也不会自动重发请求。回归见 `tests/disposal.smoke.test.js`、`tests/disposal-transition.test.js` 和 `tests/container-split-recovery.test.js`。
+
 ## 发票台账日期
 
 `GET /api/accounting/invoices` 的 `startDate`、`endDate` 可分别省略，按开票日 `invoice_date` 含首尾筛选。按北京业务日解读时间戳。空参数不限制，日期须为 1000 至 9999 年内有效的 `YYYY-MM-DD`，无效日期、重复参数或倒序区间返回 400 `INVALID_INVOICE_DATE_RANGE`。不传日期沿用原列表范围。默认含进销项及红冲，汇总时需区分票种、状态并核全分页。账套、整单仓库范围、查看权和总数与列表统一。回归见 `tests/security-scope-warehouse.smoke.test.js` 和 `agent/test/v2-audit-2026-12-02.test.js`。

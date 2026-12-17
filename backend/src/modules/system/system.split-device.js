@@ -21,7 +21,8 @@ function splitReceiptDevice(req, res, next) {
   optional(req, res, error => { if (!error) req.splitDeviceChecked = true; next(error) })
 }
 async function ensureSplitReceiptDevice(req, res, action) {
-  if (!needsDevice(action)) return
+  // 报废只在请求键命中本人处置记录后核设备，避免按输入前缀改变未命中和其他业务的查询流程。
+  if (!needsDevice(action) && !/^disposal\.dispose(?:\.[1-9]\d*)?$/.test(String(action ?? ''))) return
   if (!req.splitDeviceChecked) {
     await new Promise((resolve, reject) => optional(req, res, error => error ? reject(error) : resolve()))
     req.splitDeviceChecked = true

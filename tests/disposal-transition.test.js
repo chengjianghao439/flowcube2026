@@ -211,7 +211,7 @@ test('write replay verifies actual stored resource/action via current read after
   assert.ok(current.sqls.some(q => q.sql.includes('operation_requests') && /FOR SHARE|FOR UPDATE/.test(q.sql)))
   for (const options of [{ receiptType: 'sale_order' }, { receiptId: 12 }, { receiptAction: 'disposal.dispose.12' }]) await assert.rejects(fixture({ ...options, replay: true, state: 4 }).service.dispose(11, operator, [8], 'original', execution), e => e.code === 'DISPOSAL_RECEIPT_INVALID')
 })
-function systemReceipt(receipt, context, warehouses = [8], head = { id: 11, warehouse_id: 8, disposal_no: 'DP11' }) {
+function systemReceipt(receipt, context, warehouses = [8], head = { id: 11, warehouse_id: 8, disposal_no: 'DP11' }, pda = null) {
   let sent, error, reads = 0
   const pool = { query: async () => { reads++; return head ? [[head]] : [[]] } }
   const deps = { '../../utils/AppError': AppError, '../../utils/response': { successResponse: (_r, data) => { sent = data } }, '../../utils/operationRequest': { getScopedOperationRequestStatus: async options => { options.receiptContext.matchedAction = context.matchedAction; return receipt } }, '../packages/packages.receipt-guard': { assertPrintLabelReceiptConsistent() {} }, '../../utils/logger': {}, './system.split-device': { ensureSplitReceiptDevice() {} }, '../inventory/inventory.split-receipt': { assertSplitReceipt() {} }, '../sale/sale.commercial-receipts': { assertReceiptScope() {} }, '../../config/db': { pool } }
@@ -220,11 +220,29 @@ function systemReceipt(receipt, context, warehouses = [8], head = { id: 11, ware
   deps['../inbound-tasks/inbound-tasks.edit-receipt'] = load('modules/inbound-tasks/inbound-tasks.edit-receipt.js', { '../../utils/AppError': AppError, '../../utils/warehouseScope': scope })
   deps['../print-jobs/print-jobs.reprint-intent'] = load('modules/print-jobs/print-jobs.reprint-intent.js', { crypto: require('node:crypto'), '../../utils/AppError': AppError, '../../utils/warehouseScope': scope, '../../utils/operationRequest': {}, './print-jobs.reprint-source': {} })
   if (fs.existsSync(path.join(base, 'modules/disposal/disposal.receipt.js'))) deps['../disposal/disposal.receipt'] = load('modules/disposal/disposal.receipt.js', { '../../utils/AppError': AppError, '../../utils/warehouseScope': scope })
+  deps['../../utils/warehouseScope'] = scope
   const controller = load('modules/system/system.controller.js', deps)
-  return controller.requestStatus({ params: { key: 'original' }, query: { action: context.requestedAction }, user: { userId: 9, warehouseIds: warehouses } }, {}, e => { error = e }).then(() => ({ sent, error, reads }))
+  return controller.requestStatus({ params: { key: 'original' }, query: { action: context.requestedAction }, user: { userId: 9, warehouseIds: warehouses }, pda }, {}, e => { error = e }).then(() => ({ sent, error, reads }))
 }
 const receipt = { status: 'success', resourceType: 'inventory_disposal', resourceId: 11, data: original }
 const receiptContext = { requestedAction: 'disposal.dispose.11', matchedAction: 'disposal.dispose.11' }
+test('双仓与不限仓本人查询报废结果也须与设备作业仓一致，ERP 原仓可查', async () => {
+  for (const warehouses of [[8, 9], null]) {
+    for (const requestedAction of ['disposal.dispose', 'disposal.dispose.11']) {
+      const context = { ...receiptContext, requestedAction }
+      for (const pda of [{ warehouseId: 9 }, { warehouseId: null }]) {
+        const r = await systemReceipt(receipt, context, warehouses, undefined, pda)
+        assert.equal(r.error?.code, 'WAREHOUSE_SCOPE_DENIED')
+        assert.equal(r.sent, undefined)
+      }
+      for (const pda of [null, { warehouseId: 8 }]) {
+        const r = await systemReceipt(receipt, context, warehouses, undefined, pda)
+        assert.equal(r.error, undefined)
+        assert.deepEqual(clean(r.sent), receipt)
+      }
+    }
+  }
+})
 test('own status matched disposal domain rejects cross resource/wide prefix/missing head/current scope', async () => {
   for (const [value, context, warehouses, head] of [[{ ...receipt, resourceId: 12 }, receiptContext], [{ ...receipt, resourceType: 'sale_order' }, receiptContext], [receipt, { ...receiptContext, requestedAction: 'disposal' }], [receipt, { ...receiptContext, matchedAction: 'disposal.dispose.12' }], [receipt, receiptContext, []], [receipt, receiptContext, [8], null]]) {
     const r = await systemReceipt(value, context, warehouses, head); assert.ok(r.error, 'domain guard must reject instead of sending success'); assert.equal(r.sent, undefined)

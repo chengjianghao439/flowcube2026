@@ -316,6 +316,24 @@ function deviceFixture() {
   return { calls, gate, middleware }
 }
 const runMiddleware = (fn, req) => new Promise((resolve, reject) => fn(req, {}, error => error ? reject(error) : resolve()))
+test('报废处置按本人实际命中动作复核设备，精确、旧键与宽查询都不能跳过 PDA 会话', async () => {
+  const f = deviceFixture()
+  for (const action of ['disposal.dispose', 'disposal.dispose.11']) {
+    for (const requested of [action, 'disposal']) {
+      const req = { headers: {}, user: { userId: 9, clientType: 'pda' }, query: { action: requested } }
+      await runMiddleware(f.gate.splitReceiptDevice, req)
+      assert.equal(req.splitDeviceChecked, undefined)
+      await assert.rejects(f.gate.ensureSplitReceiptDevice(req, {}, action), e => e.code === 'PDA_SESSION_REQUIRED')
+      req.headers['x-pda-session'] = 'offline-ticket'
+      await f.gate.ensureSplitReceiptDevice(req, {}, action)
+      assert.equal(req.pda.warehouseId, 8)
+    }
+  }
+  assert.equal(f.calls.filter(sql => !sql.startsWith('UPDATE')).length, 4)
+  const pc = { headers: {}, user: { userId: 9 } }
+  await f.gate.ensureSplitReceiptDevice(pc, {}, 'disposal.dispose.11')
+  assert.equal(pc.pda, null)
+})
 test('真实PDA可选设备闸仅已知库存scope领域启用；宽匹配也核票据，其它领域与PC契约保留', async () => {
   const f = deviceFixture()
   const req = { headers: { 'x-client': 'pda' }, user: { userId: 9 }, query: { action: 'inventory.container.split.11' } }

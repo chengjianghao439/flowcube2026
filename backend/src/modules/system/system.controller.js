@@ -187,7 +187,10 @@ const requestStatus = async (req, res, next) => {
       await require('../sale/sale.ordinary-receipt').assertReserveEvent(require('../../config/db').pool, data)
     }
     if ([receiptContext.requestedAction, receiptContext.matchedAction].some(action => String(action ?? '').startsWith('disposal.dispose'))) {
-      await require('../disposal/disposal.receipt').assertDisposalReceipt(require('../../config/db').pool, data, req.user?.warehouseIds ?? null, receiptContext)
+      const scope = req.pda
+        ? require('../../utils/warehouseScope').effectiveWarehouseScope(req.user?.warehouseIds, req.pda.warehouseId ?? 0)
+        : req.user?.warehouseIds ?? null
+      await require('../disposal/disposal.receipt').assertDisposalReceipt(require('../../config/db').pool, data, scope, receiptContext)
     }
     if (receiptContext.matchedAction?.startsWith('package.')) {
       await assertPackageWorkReceipt(require('../../config/db').pool, data, receiptContext, req, res)
