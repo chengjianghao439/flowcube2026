@@ -41,7 +41,7 @@
 
 按工作目录和当前会话实际可用的技能选择。`flowcube-dev-acceptance` 用于按改动范围选择规范、验证及证据。现有界面评审或改善用 `impeccable` 的对应流程，只评审时不写代码。新视觉方向按需选用一份可用的 `frontend-design`，避免按相对路径读取已禁用的同名副本。
 
-版本说明、更新排查、正式发布与恢复用 `release-flowcube` 区分范围。只读诊断依据[桌面更新清单](../.agents/skills/release-flowcube/references/desktop-diagnosis.md)。技能选择不改变操作授权或验证时机。改动技能后从目标工作目录重新核验发现结果，检查触发与不应触发的相邻任务，以及相应副作用。
+版本说明、更新排查、正式发布与恢复用 `release-flowcube` 区分范围。只读诊断依据[桌面更新清单](../.agents/skills/release-flowcube/references/desktop-diagnosis.md)。仅排障时，下一步只列待查证据。版本准备、正式发布或恢复时再按需查阅[发布操作说明](../.agents/skills/release-flowcube/references/release-operations.md)。技能选择不改变操作授权或验证时机。改动技能后从目标工作目录重新核验发现结果，检查触发与不应触发的相邻任务，以及相应副作用。
 
 ## 环境和验收
 

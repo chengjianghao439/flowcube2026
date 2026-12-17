@@ -42,7 +42,13 @@ test('桌面更新的只读诊断与发布、恢复步骤分开', () => {
   const file = 'references/desktop-diagnosis.md'
   assert.ok(entry.includes('](' + file + ')'))
   verifyDiagnosis(fs.readFileSync(path.join(root, 'release-flowcube', file), 'utf8'))
-  assert.doesNotMatch(entry, /release:tag-desktop\b/)
+  verifyDiagnosis(entry)
+  // 正式发布入口仍须可达，操作命令只出现在按需阅读的执行文档。
+  const operations = 'references/release-operations.md'
+  assert.ok(entry.includes('](' + operations + ')'))
+  const procedure = fs.readFileSync(path.join(root, 'release-flowcube', operations), 'utf8')
+  assert.match(procedure, /^npm run release:prod$/m)
+  assert.doesNotMatch(procedure, /release:tag-desktop\b/)
 })
 
 test('破坏技能元数据、链接或向排障混入写命令时会失败', () => {
@@ -55,9 +61,11 @@ test('破坏技能元数据、链接或向排障混入写命令时会失败', ()
     source + '\n[绕过选择](../frontend-design/SKILL.md)',
   ]) assert.throws(() => verifySkill(name, bad), assert.AssertionError)
   verifyDiagnosis('git tag --list v1\ngh run list')
+  const entry = read('release-flowcube')
   for (const command of ['git tag v1', 'npm run release:prod', 'npm run release:tag-desktop', 'git push origin v1',
     'gh workflow run build-pda-apk.yml', 'gh run rerun 42', 'bash scripts/release-desktop-tag.sh']) {
     assert.throws(() => verifyDiagnosis('检查版本\n' + command), assert.AssertionError)
+    assert.throws(() => verifyDiagnosis(entry + '\n' + command), assert.AssertionError)
   }
 })
 
