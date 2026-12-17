@@ -18,7 +18,7 @@ export function createDomainReadTools() {
       tier: 'extended',
       riskTier: 'R0',
       keywords: ['发票', '进项', '销项', '开票', '收票', '税额'],
-      description: '查询发票台账（支持传入 companyId 指定账套）：invoices（发票列表）。说明：原总账/凭证/期末结账/税务申报模块已退役，仅保留轻量发票工作台。',
+      description: '用 invoices 查询发票台账，可传 companyId 指定账套。按开票日期筛选，返回的 invoiceDate 时间戳按北京时间换算日期。默认含进项、销项和红冲。仅返回当前页，汇总时需查全各页并区分票种和红冲状态。原总账、凭证、期末结账和税务申报模块已退役，仅保留轻量发票工作台。',
       parameters: {
         type: 'object',
         properties: {
@@ -28,8 +28,8 @@ export function createDomainReadTools() {
           },
           companyId: { type: 'integer', description: '可选账套 ID（省略时默认使用当前所选账套）' },
           keyword: { type: 'string' },
-          startDate: { type: 'string' },
-          endDate: { type: 'string' },
+          startDate: { type: 'string', description: '开票日期起（含当天），YYYY-MM-DD，可单独传入' },
+          endDate: { type: 'string', description: '开票日期止（含当天），YYYY-MM-DD，可单独传入' },
           page: { type: 'integer' },
           pageSize: { type: 'integer' },
         },

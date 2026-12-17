@@ -90,11 +90,27 @@ function fmt(row) {
   }
 }
 
-async function listInvoices({ invoiceType, status, keyword, page = 1, pageSize = 20, scopeWarehouseIds = null } = {}, companyId = 1) {
+function invoiceQueryDate(value) {
+  if (value == null || (typeof value === 'string' && !value.trim())) return null
+  const date = typeof value === 'string' ? value.trim() : ''
+  const [year, month, day] = date.split('-').map(Number)
+  if (!/^[1-9]\d{3}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])$/.test(date)
+    || day > new Date(Date.UTC(year, month, 0)).getUTCDate()) {
+    throw new AppError('请使用有效的开票日期，格式为 YYYY-MM-DD', 400, 'INVALID_INVOICE_DATE_RANGE')
+  }
+  return date
+}
+
+async function listInvoices({ invoiceType, status, keyword, startDate, endDate, page = 1, pageSize = 20, scopeWarehouseIds = null } = {}, companyId = 1) {
   // 账套过滤（2026-09-18 审计 P1）：写入端与税额汇总(loadTaxMaps)都严格按 company_id 过滤，
   // 查询/编辑/红冲/删除此前却完全不过滤 —— 属单边过滤：A 账套能看到并改写 B 账套的发票。
   const p = Math.max(1, Number(page) || 1)
   const ps = Math.min(200, Math.max(1, Number(pageSize) || 20))
+  const start = invoiceQueryDate(startDate)
+  const end = invoiceQueryDate(endDate)
+  if (start && end && start > end) {
+    throw new AppError('开票起始日期不得晚于结束日期', 400, 'INVALID_INVOICE_DATE_RANGE')
+  }
   if (Array.isArray(scopeWarehouseIds) && scopeWarehouseIds.length === 0) {
     return { list: [], pagination: { page: p, pageSize: ps, total: 0 } }
   }
@@ -103,6 +119,9 @@ async function listInvoices({ invoiceType, status, keyword, page = 1, pageSize =
   if (invoiceType) { where.push('invoice_type = ?'); params.push(Number(invoiceType)) }
   if (status)      { where.push('status = ?'); params.push(Number(status)) }
   if (keyword)     { where.push('(invoice_no LIKE ? OR party_name LIKE ? OR source_no LIKE ?)'); const k = `%${keyword}%`; params.push(k, k, k) }
+  // 开票日期为 DATE，按北京业务日含首尾，保留红冲发票与原有状态过滤。
+  if (start) { where.push('invoice_date >= ?'); params.push(start) }
+  if (end) { where.push('invoice_date <= ?'); params.push(end) }
   const scope = invoiceVisibility(scopeWarehouseIds)
   where.push(scope.sql)
   params.push(...scope.params)

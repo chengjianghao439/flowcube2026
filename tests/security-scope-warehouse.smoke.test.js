@@ -43,13 +43,14 @@ test('security scope uses real HTTP authentication and real scoped SQL with owne
     assert.ok(role?.id)
     const reviewer = await user('R', [], [a,b], role.id)
     const dashboard = await user('D', [P.DASHBOARD_VIEW], [a])
+    const invoiceReaderB = await user('IB', [P.INVOICE_VIEW], [b])
     server = await new Promise(resolve => { const s = app.listen(0, '127.0.0.1', () => resolve(s)) })
     const base = `http://127.0.0.1:${server.address().port}`
     async function req(method, url, u, body, pda, extra = {}) {
       const response = await fetch(base+url, { method, headers: { 'Content-Type': 'application/json', ...(u?.token ? { Authorization: `Bearer ${u.token}` } : {}), ...(pda ? { 'X-Client': 'pda', 'X-PDA-Session': pda } : {}), ...extra }, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(10000) })
       return { status: response.status, body: await response.json() }
     }
-    for (const u of [scoped,multi,dashboard,reviewer]) {
+    for (const u of [scoped,multi,dashboard,reviewer,invoiceReaderB]) {
       const login = await req('POST', '/api/auth/login', null, { username: u.username, password })
       assert.equal(login.status, 200); assert.ok(login.body.data.token); u.token = login.body.data.token
     }
@@ -126,7 +127,7 @@ test('security scope uses real HTTP authentication and real scoped SQL with owne
     }
     const empty = await getReconciliationExportPayload({ type: 2, keyword: ref, scopeWarehouseIds: [] })
     assert.equal(empty.rows.length,0)
-    await checkInvoiceScope({ t, req, insert, sale, saleA, saleB, purchaseB, scoped, multi, ref, a, b, product, company: owned.companies[0] })
+    await checkInvoiceScope({ t, req, insert, sale, saleA, saleB, purchaseB, scoped, multi, invoiceReaderB, ref, a, b, product, company: owned.companies[0] })
     await checkOrderReceipts({ t, req, insert, sale, task, multi, multiA, ref, a, b, product, customer, supplier })
     await t.test('原作业回执按实际资源和作业方向复核账号、当前设备及改仓', () =>
       checkWorkReceipts({ req, insert, multi, multiA, multiB: () => device(multi, b, 'MB'), scoped, ref, a, b, product, taskB, returnB, checkB }))
@@ -392,7 +393,7 @@ async function checkOrderReceipts({ t, req, insert, sale, task, multi, multiA, r
 }
 
 // 真实中间件与同一登录会话。限仓和双仓账号核对发票时使用相同的发票权限。
-async function checkInvoiceScope({ t, req, insert, sale, saleA, saleB, purchaseB, scoped, multi, ref, a, b, product, company }) {
+async function checkInvoiceScope({ t, req, insert, sale, saleA, saleB, purchaseB, scoped, multi, invoiceReaderB, ref, a, b, product, company }) {
   const base = '/api/accounting/invoices'
   const mixed = await sale(a, 'AB')
   await pool.query(
@@ -467,6 +468,7 @@ async function checkInvoiceScope({ t, req, insert, sale, saleA, saleB, purchaseB
   const [revoked] = await pool.query('DELETE FROM sys_role_permissions WHERE role_id=? AND permission=?', [identity.role_id, P.INVOICE_VIEW])
   assert.equal(revoked.affectedRows, 1)
   try {
+    expect('撤销查看权后仅管理权不能按开票日查询', (await read(base + '?startDate=2026-10-06', multi)).status, 403)
     for (const [key, action] of [[createKey, 'invoice'], [statusKey, 'invoice.status.' + inputId], [ref + 'Missing', 'invoice.create']]) {
       const denied = await result(key, action)
       expect('撤销查看权 ' + action, denied.status, 403)
@@ -578,5 +580,60 @@ async function checkInvoiceScope({ t, req, insert, sale, saleA, saleB, purchaseB
     clearTimeout(timer)
     hook.mock.restore()
   }
+  await t.test('XMS-13 发票台账按北京开票日筛选，列表和总数遵守同一账套、整单仓与状态', async () => {
+    const { beijingTodayYmd } = require('../backend/src/utils/backendTime')
+    const aOrder = await sale(a, 'DayA'), bOrder = await sale(b, 'DayB')
+    const create = (suffix, sourceId, invoiceDate, cid = 1) => mk(
+      make('DAY' + suffix, { sourceId, invoiceDate }), ref + '-day-' + suffix, cid,
+    )
+    const before = await create('1', aOrder, '2024-01-31')
+    const first = await create('2', aOrder, '2024-02-01')
+    const bothWarehouses = await create('3', mixed, '2024-02-17')
+    const bOnly = await create('4', bOrder, '2024-02-18')
+    const last = await create('5', aOrder, '2024-02-29')
+    const red = await create('6', aOrder, '2024-02-29')
+    const after = await create('7', aOrder, '2024-03-01')
+    const foreign = await create('8', aOrder, '2024-02-01', company)
+    const flushed = await send(multi, { action: 'redFlush' }, ref + '-day-red', '/' + red + '/status')
+    assert.equal(flushed.body.data.status, 2)
+    const url = base + '?keyword=' + ref + 'DAY'
+    const feb = '&startDate=2024-02-01&endDate=2024-02-29'
+    const check = async (who, params, expected, total = expected.length, cid = 1) => {
+      const response = await read(url + params, who, cid)
+      assert.equal(response.status, 200, params)
+      const { list, pagination } = response.body.data
+      assert.deepEqual(list.map(row => Number(row.id)), expected, params)
+      assert.equal(pagination.total, total, params)
+      return list
+    }
+    const all = [after, red, last, bOnly, bothWarehouses, first, before]
+    await check(multi, '', all)
+    await check(multi, '&startDate=&endDate=', all)
+    await check(multi, '&startDate=1000-01-01&endDate=9999-12-31', all)
+    const rows = await check(multi, feb, [red, last, bOnly, bothWarehouses, first])
+    assert.deepEqual(rows.map(row => beijingTodayYmd(new Date(row.invoiceDate))),
+      ['2024-02-29', '2024-02-29', '2024-02-18', '2024-02-17', '2024-02-01'])
+    assert.deepEqual([rows[0].statusName, rows[0].amountWithTax], ['已红冲', 10])
+    await check(multi, feb + '&page=2&pageSize=2', [bOnly, bothWarehouses], 5)
+    await check(multi, feb + '&invoiceType=2&status=2', [red])
+    await check(multi, feb + '&invoiceType=1&status=2', [])
+    await check(scoped, feb, [red, last, first])
+    await check(invoiceReaderB, feb, [bOnly])
+    await check(scoped, feb, [foreign], 1, company)
+    await check(scoped, '&startDate=2024-02-29', [after, red, last])
+    await check(scoped, '&endDate=2024-02-01', [first, before])
+    await check(scoped, '&startDate=2024-02-29&endDate=2024-02-29', [red, last])
+    const purchase = await read(base + '?keyword=' + ref + 'IX6&startDate=2026-10-06&endDate=2026-10-06&invoiceType=1&status=2', invoiceReaderB)
+    assert.deepEqual(ids(purchase.body.data.list), [inputId])
+    for (const invalid of [
+      'startDate=0999-12-31', 'endDate=10000-01-01', 'startDate=2024-02', 'endDate=2023-02-29',
+      'startDate=2024-02-01T00:00:00Z', 'startDate=2024-03-01&endDate=2024-02-29',
+      'startDate=2024-02-01&startDate=2024-02-02',
+    ]) {
+      const r = await read(url + '&' + invalid, multi)
+      assert.deepEqual([r.status, r.body.code], [400, 'INVALID_INVOICE_DATE_RANGE'], invalid)
+      assert.ok(!r.body.data?.list)
+    }
+  })
   assert.deepEqual(failures, [])
 }

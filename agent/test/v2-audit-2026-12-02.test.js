@@ -496,6 +496,56 @@ test('R1: GET /sessions、PATCH /sessions/:id/title 与 loop done 均脱敏旧�
   }
 });
 
+test('XMS-13: 发票台账只按开票日传单边或双边范围，保留当前账套、分页、红冲状态和查看权', async () => {
+  const tool = registry.get('accounting.query');
+  const actor = makeActor({ companyId: 3, permissions: ['assistant.use', 'invoice.view'] });
+  const calls = [];
+  const client = {
+    companyId: 3,
+    async get(path, options) {
+      const url = new URL(path, 'http://fixture.invalid');
+      calls.push([url.pathname, Object.fromEntries(url.searchParams), options.companyId]);
+      return { list: [{ invoiceDate: '2024-02-28T16:00:00.000Z', statusName: '已红冲' }], pagination: { total: 2 } };
+    },
+  };
+  const query = (args, who = actor) => tool.run(client, { action: 'invoices', ...args }, who);
+  await query({});
+  const range = { startDate: '2024-02-01', endDate: '2024-02-29' };
+  const output = await query({ ...range, keyword: '合成方', companyId: 4, page: 2, pageSize: 1 });
+  await query({ startDate: '2024-02-29' });
+  await query({ endDate: '2024-02-29' });
+  await assert.rejects(() => query(range, { ...actor, permissions: ['assistant.use', 'invoice.manage'] }));
+  const base = '/api/accounting/invoices';
+  const defaults = { page: '1', pageSize: '30' };
+  assert.deepEqual(calls, [
+    [base, defaults, 3],
+    [base, { ...range, keyword: '合成方', page: '2', pageSize: '1' }, 4],
+    [base, { ...defaults, startDate: '2024-02-29' }, 3],
+    [base, { ...defaults, endDate: '2024-02-29' }, 3],
+  ]);
+  assert.equal(output.companyId, 4);
+  assert.equal(output.data.list[0].invoiceDate, '2024-02-28T16:00:00.000Z');
+  assert.equal(output.data.list[0].statusName, '已红冲');
+  assert.equal(output.data.pagination.total, 2);
+  for (const field of ['startDate', 'endDate']) {
+    assert.match(tool.parameters.properties[field].description, /开票日.*YYYY-MM-DD/);
+  }
+  assert.match(tool.description, /红冲/);
+  assert.match(tool.description, /当前页/);
+  assert.match(tool.description, /invoiceDate.*北京时间/);
+  const invalidCalls = [];
+  const invalidClient = {
+    ...client,
+    async get(path) {
+      invalidCalls.push(new URL(path, 'http://fixture.invalid').searchParams.get('startDate'));
+      throw new Error('INVALID_INVOICE_DATE_RANGE');
+    },
+  };
+  await assert.rejects(() => tool.run(invalidClient, { action: 'invoices', startDate: '2023-02-29' }, actor),
+    /INVALID_INVOICE_DATE_RANGE/);
+  assert.deepEqual(invalidCalls, ['2023-02-29']);
+});
+
 // ─── R2: accounting.query & operations.extended_query 账套回标一致 ─────────────
 test('R2: accounting.query 与账套级 operations.extended_query 省略 companyId 时按请求账套返回且显式参数一致', async () => {
   const actor = makeActor({ companyId: 2, permissions: ['assistant.use', 'invoice.view', 'hr.payroll.view'] });

@@ -12,6 +12,7 @@ const invoiceList = async (req, res, next) => {
   try {
     const { list, pagination } = await invoiceSvc.listInvoices({
       invoiceType: req.query.invoiceType, status: req.query.status, keyword: req.query.keyword,
+      startDate: req.query.startDate, endDate: req.query.endDate,
       page: req.query.page, pageSize: req.query.pageSize,
       scopeWarehouseIds: scopeOf(req),
     }, companyOf(req))
