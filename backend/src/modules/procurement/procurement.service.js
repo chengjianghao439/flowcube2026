@@ -59,7 +59,11 @@ async function generatePlan({ window = 30, horizon = 30, warehouseId = null, nam
     await conn.beginTransaction()
     await lockPlanning(conn)
     const requestState = await beginCreationOperationRequest(conn, { requestKey, action: 'procurement.plan.generate', userId: operator?.userId ?? null, payload: { window, horizon, warehouseId, name, defaultLeadTime, forecastMethod, remark } })
-    if (requestState.replay) { await conn.rollback(); return requestState.responseData }
+    if (requestState.replay) {
+      await require('./procurement.generate-receipt').assertGenerateReplay(conn, requestState, scopeWarehouseIds)
+      await conn.rollback()
+      return requestState.responseData
+    }
 
     const { list, params } = await getProcurementPlan({ window, horizon, warehouseId, defaultLeadTime, scopeWarehouseIds, forecastMethod, includeCovered: false }, conn)
     if (!list.length) throw new AppError('当前需求已由库存、在途采购或已有计划覆盖，无需重复生成', 409)

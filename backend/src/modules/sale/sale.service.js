@@ -432,9 +432,9 @@ async function update(id, { customerId, warehouseId, remark, isUrgent,
     const handlingLink = await handlingGuards.readLink(conn, orderRow, 'sale_order', scopeWarehouseIds)
     commercialStore.assertModel(orderRow,{commercialModel,expectedRevision,expectedEditFingerprint},{allowEdit:true})
     commercialStore.assertRequestKey(commercialModel || orderRow.commercial_model,requestKey)
-    if(commercialModel==='kit-v1'){
-      const [authRows]=await conn.query('SELECT warehouse_id FROM sale_order_items WHERE order_id=?',[id])
-      for(const r of authRows)assertInScope(scopeWarehouseIds,r.warehouse_id ?? orderRow.warehouse_id,'销售单')
+    if (Array.isArray(scopeWarehouseIds)) {
+      const [authRows] = await conn.query('SELECT warehouse_id FROM sale_order_items WHERE order_id=? FOR SHARE', [id])
+      for (const row of authRows) assertInScope(scopeWarehouseIds, row.warehouse_id ?? orderRow.warehouse_id, '销售单')
     }
     for (const g of commercialGroups || []) assertInScope(scopeWarehouseIds,g.warehouseId || warehouseId,'销售单')
     const action = operationAction('update', id, { ...orderRow, commercial_model: commercialModel || orderRow.commercial_model })
@@ -1616,6 +1616,7 @@ async function rebindExpectedPurchase(id, {
       userId: operator?.userId ?? null,
     })
     if (requestState.replay) {
+      await require('./sale.ordinary-receipt').assertExpectedRebind(conn, requestState.responseData, scopeWarehouseIds, true)
       await conn.rollback()
       return requestState.responseData ?? null
     }

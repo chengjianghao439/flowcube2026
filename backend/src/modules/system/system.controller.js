@@ -4,6 +4,25 @@ const { getScopedOperationRequestStatus } = require('../../utils/operationReques
 const { assertPackageWorkReceipt, assertCreatePackageReceipt } = require('../packages/packages.receipt-guard')
 const logger = require('../../utils/logger')
 
+// 客户端可用旧动作或前缀查回，这里只按服务端实际命中的动作选择原单校验。
+async function checkDocumentReceipt(req, res, data, context) {
+  const action = String(context.matchedAction ?? '')
+  let domain
+  if (action.startsWith('sale.')) domain = require('../sale/sale.ordinary-receipt')
+  else if (action.startsWith('credit.')) domain = require('../credit-overrides/credit-overrides.receipt')
+  else if (action.startsWith('procurement.plan.generate')) domain = require('../procurement/procurement.generate-receipt')
+  else if (action.startsWith('fulfillment.')) domain = require('../fulfillment/fulfillment.receipt')
+  if (!domain?.isDocumentAction(action)) return
+  if (action.startsWith('sale.delivery-info:')) {
+    // 本人配送结果含收货信息。保留原查看与原修改两条合法路径。
+    const { requireAnyPermission } = require('../../middleware/auth')
+    const { PERMISSIONS } = require('../../constants/permissions')
+    const check = requireAnyPermission([PERMISSIONS.SALE_ORDER_VIEW, PERMISSIONS.SALE_ORDER_UPDATE])
+    await new Promise((resolve, reject) => check(req, res, err => err ? reject(err) : resolve()))
+  }
+  await domain.assertDocumentReceipt(require('../../config/db').pool, data, req.user?.warehouseIds ?? null, context)
+}
+
 const runtimeStats = async (req, res, next) => {
   if (req.user?.roleId !== 1) return next(new AppError('仅系统管理员可查看运行统计', 403, 'PERMISSION_DENIED'))
   try {
@@ -115,11 +134,6 @@ const requestStatus = async (req, res, next) => {
       await require('../refunds/refund-orders.scope').assertRefundReceipt(require('../../config/db').pool, data, req.user?.warehouseIds ?? null, receiptContext)
     }
     const assertWorkReceipt = await require('./system.split-device').ensureSplitReceiptDevice(req, res, receiptContext.matchedAction)
-    if (assertWorkReceipt) {
-      await assertWorkReceipt(require('../../config/db').pool, data, req.user?.warehouseIds ?? null, {
-        ...receiptContext, isPda: Boolean(req.pda), pdaWarehouseId: req.pda?.warehouseId ?? null,
-      })
-    }
     if (String(receiptContext.matchedAction ?? '').startsWith('stockcheck.')
       && require('../stockcheck/stockcheck.work-receipt').isStockcheckWorkAction(receiptContext.matchedAction)) {
       const { requirePermission } = require('../../middleware/auth')
@@ -144,6 +158,13 @@ const requestStatus = async (req, res, next) => {
     await require('../inbound-tasks/inbound-tasks.create-receipt').assertInboundCreateReceipt(require('../../config/db').pool, data, req.user?.warehouseIds ?? null, receiptContext)
     await require('../inbound-tasks/inbound-tasks.edit-receipt').assertInboundEditReceipt(require('../../config/db').pool, data, req.user?.warehouseIds ?? null, receiptContext)
     await require('../sale/sale.commercial-receipts').assertReceiptScope(require('../../config/db').pool,data,req.user?.warehouseIds ?? null,receiptContext)
+    // 无权访问的套单先依原单范围拒绝，不能用错绑与否区分隐藏任务。
+    await checkDocumentReceipt(req, res, data, receiptContext)
+    if (assertWorkReceipt) {
+      await assertWorkReceipt(require('../../config/db').pool, data, req.user?.warehouseIds ?? null, {
+        ...receiptContext, isPda: Boolean(req.pda), pdaWarehouseId: req.pda?.warehouseId ?? null,
+      })
+    }
     if (/^sale\.(reserve|release|ship):/.test(String(receiptContext.matchedAction ?? ''))) {
       await require('../sale/sale.ordinary-receipt').assertOrdinarySaleReceipt(require('../../config/db').pool, data, req.user?.warehouseIds ?? null, receiptContext)
     }
