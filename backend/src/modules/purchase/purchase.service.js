@@ -49,11 +49,7 @@ function fmtOrder(row) {
     taxRate: Number(row.tax_rate || 0),
     totalAmount: Number(row.total_amount),
     ...receiptQuantityFields(row),
-    // 与 closeRemaining() 的两条硬性前提保持完全一致（相关收货订单均已上架完成 + 已有实收数量），
-    // 供列表页判断是否展示"关闭剩余"入口，避免对必然失败的订单诱导点击。
-    canCloseRemaining: row.pending_inbound_count !== undefined
-      ? !Number(row.has_hidden_inbound) && Number(row.pending_inbound_count) === 0 && Number(row.putaway_received_qty || 0) > 0
-      : undefined,
+    canCloseRemaining: row.pending_inbound_count !== undefined ? canCloseFromReceipts(row) : undefined,
     remark: row.remark,
     operatorId: row.operator_id,
     operatorName: row.operator_name,
@@ -76,6 +72,11 @@ const PO_COLUMNS = `po.id, po.order_no, po.supplier_id, po.supplier_name, po.war
 
 const genOrderNo = conn => generateDailyCode(conn, 'PO', 'purchase_orders', 'order_no')
 
+function canCloseFromReceipts(row) {
+  return !Number(row?.has_hidden_inbound) && !Number(row?.wrong_warehouse)
+    && Number(row?.pending_inbound_count || 0) === 0 && Number(row?.putaway_received_qty || 0) > 0
+}
+
 // 正常收货任务与采购同仓。历史错链只展示授权数量，不把不可见的占量误报为可新建或可短装结案。
 async function readInboundTotals(orderIds, scopeWarehouseIds) {
   const scope = scopeFilter(scopeWarehouseIds, 'it.warehouse_id')
@@ -85,13 +86,16 @@ async function readInboundTotals(orderIds, scopeWarehouseIds) {
             COALESCE(SUM(CASE WHEN visible=1 THEN received_qty ELSE 0 END), 0) AS total_received_qty,
             COALESCE(SUM(CASE WHEN visible=1 THEN putaway_qty ELSE 0 END), 0) AS total_putaway_qty,
             MAX(1-visible) AS has_hidden_inbound,
+            MAX(mismatched) AS wrong_warehouse,
             COUNT(DISTINCT CASE WHEN visible=1 AND audit_status <> 1 THEN task_id END) AS pending_inbound_count,
             COALESCE(SUM(CASE WHEN visible=1 AND audit_status=1 THEN putaway_qty ELSE 0 END), 0) AS putaway_received_qty
        FROM (
          SELECT iti.purchase_order_id AS order_id, it.id AS task_id, it.audit_status,
                 ${EFFECTIVE_ASSIGNED_QTY_SQL} AS assigned_qty, iti.received_qty, iti.putaway_qty,
-                CASE WHEN 1=1${scope.sql} THEN 1 ELSE 0 END AS visible
+                CASE WHEN 1=1${scope.sql} THEN 1 ELSE 0 END AS visible,
+                CASE WHEN it.warehouse_id=po.warehouse_id THEN 0 ELSE 1 END AS mismatched
            FROM inbound_task_items iti JOIN inbound_tasks it ON it.id = iti.task_id
+           JOIN purchase_orders po ON po.id=iti.purchase_order_id
           WHERE iti.purchase_order_id IN (?) AND it.deleted_at IS NULL AND it.status <> 5
        ) AS facts
       GROUP BY order_id`,
@@ -211,6 +215,7 @@ async function findAll({ page=1, pageSize=20, keyword='', status=null, productId
       total_putaway_qty: inb?.total_putaway_qty ?? 0,
       total_received_qty: inb?.total_received_qty ?? 0,
       has_hidden_inbound: inb?.has_hidden_inbound ?? 0,
+      wrong_warehouse: inb?.wrong_warehouse ?? 0,
       pending_inbound_count: inb?.pending_inbound_count ?? 0,
       putaway_received_qty: inb?.putaway_received_qty ?? 0,
       waiting_sale_count: wait?.count ?? 0,
@@ -267,7 +272,7 @@ async function findById(id, scopeWarehouseIds = null, { canSale = false } = {}) 
   const [qty] = await readInboundTotals([id], scopeWarehouseIds)
   Object.assign(order, receiptQuantityFields({ ...rows[0], ...qty,
     total_ordered_qty: roundQty(items.reduce((sum, item) => sum + Number(item.quantity), 0)) }))
-  order.canCloseRemaining = !Number(qty?.has_hidden_inbound) && Number(qty?.pending_inbound_count || 0) === 0 && Number(qty?.putaway_received_qty || 0) > 0
+  order.canCloseRemaining = canCloseFromReceipts(qty)
 
   const [[payableRow]] = await pool.query(
     `SELECT id, total_amount, paid_amount, balance, status, confirm_status, settlement_type, due_date

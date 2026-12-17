@@ -457,7 +457,16 @@ async function loadPurchasableCandidates(conn, { supplierId, keyword = '', purch
   if (warehouseId != null) { whereExtra += ' AND po.warehouse_id = ?'; params.push(Number(warehouseId)) }
   const excluded = excludeTaskId == null ? '' : ' OR it.id = ?'
   const excludedParams = excludeTaskId == null ? [] : [Number(excludeTaskId), Number(excludeTaskId), Number(excludeTaskId)]
-  const havingClause = Array.isArray(purchaseItemIds) && purchaseItemIds.length ? '' : 'HAVING remaining_qty > 0'
+  // 先完整聚合占量，再按采购行排除有不可见收货的候选。直接筛掉 JOIN 的任务会虚增可收量。
+  const receiptScope = scopeFilter(scopeWarehouseIds, 'it.warehouse_id')
+  const having = []
+  if (!purchaseItemIds?.length) having.push('remaining_qty > 0')
+  if (receiptScope.sql) {
+    having.push(`MAX(CASE WHEN it.id IS NULL OR it.deleted_at IS NOT NULL OR it.status = 5 THEN 0
+                      WHEN 1=1${receiptScope.sql} THEN 0 ELSE 1 END) = 0`)
+    params.push(...receiptScope.params)
+  }
+  const havingClause = having.length ? `HAVING ${having.join(' AND ')}` : ''
 
   const sql = `SELECT
         poi.id AS purchase_item_id,

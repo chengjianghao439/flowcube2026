@@ -306,7 +306,7 @@ function inboundPrintReader(pool) {
   deps['./inbound-tasks.status'] = load('modules/inbound-tasks/inbound-tasks.status.js', deps)
   return load('modules/inbound-tasks/inbound-tasks.query.js', {
     ...deps, '../../config/db': { pool }, '../../utils/logger': {}, '../../utils/warehouseScope': scope,
-    './inbound-tasks.helpers': { fmtTask: row => ({ id: row.id, status: row.status }), fmtItem: row => row },
+    './inbound-tasks.helpers': { fmtTask: row => ({ id: row.id, status: row.status }), fmtItem: row => row, fmtPurchasableItem: row => row },
   })
 }
 
@@ -451,6 +451,15 @@ test('采购列表和详情按仓库汇总关联任务，有隐藏任务时不�
     assert.deepEqual(Array.from(visible.inboundTasks, task => task.id).sort(), [11,33,35])
     assert.deepEqual(Array.from(visible.purchaseReturns, r => r.id), [37,36])
   }
+  db.exec('UPDATE inbound_tasks SET status=4,audit_status=1 WHERE id=33')
+  for (const all of [null, [8,9]]) {
+    const mismatched = await purchase.findById(31, all)
+    const page = await purchase.findAll({ scopeWarehouseIds: all })
+    for (const task of [mismatched, page.list[0]]) {
+      assert.equal(task.totalReceivedQty, 7)
+      assert.equal(task.canCloseRemaining, false, '即使有两仓权限也不能按错仓实收结案')
+    }
+  }
   db.exec('UPDATE inbound_tasks SET deleted_at=1 WHERE id=33')
   const same = await purchase.findById(31, [8])
   const sameList = await purchase.findAll({ scopeWarehouseIds: [8] })
@@ -459,6 +468,44 @@ test('采购列表和详情按仓库汇总关联任务，有隐藏任务时不�
     assert.equal(task.availableToCreateQty, 11)
     assert.equal(task.canCloseRemaining, true)
   }
+})
+
+test('采购候选不暴露隐藏收货的占量，也不把隐藏占量重新分给本仓', async t => {
+  const { db, pool } = require('./helpers/changeRecordsActivityScope').activityPurchaseFixture(t)
+  db.exec(`
+    UPDATE purchase_orders SET supplier_id=2,order_no='PO-A';
+    UPDATE inbound_tasks SET status=4,audit_status=1 WHERE id=33;
+    ALTER TABLE purchase_order_items ADD COLUMN product_id;
+    ALTER TABLE purchase_order_items ADD COLUMN product_code;
+    ALTER TABLE purchase_order_items ADD COLUMN product_name;
+    ALTER TABLE purchase_order_items ADD COLUMN article_number;
+    ALTER TABLE purchase_order_items ADD COLUMN spec;
+    ALTER TABLE purchase_order_items ADD COLUMN color;
+    ALTER TABLE purchase_order_items ADD COLUMN unit;
+    ALTER TABLE purchase_order_items ADD COLUMN unit_price;
+    INSERT INTO purchase_order_items(id,order_id,quantity) VALUES(42,31,6);
+    UPDATE purchase_order_items SET product_id=15,product_name='合成商品';
+  `)
+  const read = inboundPrintReader(pool)
+  const exact = (scopeWarehouseIds, excludeTaskId) => read.loadPurchasableCandidates(pool,
+    { supplierId: 2, scopeWarehouseIds, purchaseItemIds: [32,42], excludeTaskId, warehouseId: 8 })
+  const keys = rows => Array.from(rows, x => [x.purchase_item_id, x.assigned_qty, x.received_qty, x.remaining_qty])
+  for (const bounded of [false, true]) {
+    const res = await read.findPurchasableItems({ supplierId: 2, scopeWarehouseIds: [8], bounded })
+    if (bounded) assert.equal(res.pagination.total, 1)
+    assert.deepEqual(keys(bounded ? res.list : res), [[42,0,0,6]])
+  }
+  assert.deepEqual(keys(await exact([8])), [[42,0,0,6]])
+  assert.deepEqual(keys(await exact([8], 11)), [[42,0,0,6]])
+  assert.deepEqual(keys(await exact([])), [])
+  for (const both of [null,[8,9]]) {
+    assert.deepEqual(keys(await exact(both)), [[32,7,7,8],[42,0,0,6]])
+    assert.deepEqual(keys(await exact(both, 11)), [[32,3,3,12],[42,0,0,6]])
+  }
+  db.exec('UPDATE inbound_tasks SET status=5 WHERE id=33')
+  assert.deepEqual(keys(await exact([8])), [[32,4,4,11],[42,0,0,6]])
+  db.exec('UPDATE inbound_tasks SET status=4,deleted_at=1 WHERE id=33')
+  assert.deepEqual(keys(await exact([8], 11)), [[32,0,0,15],[42,0,0,6]])
 })
 
 function purchaseBindingFixture(t) {
