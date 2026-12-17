@@ -20,7 +20,7 @@ before(async () => {
  const product=await insert('INSERT INTO product_items(code,name,unit,sale_price_a,allow_decimal_qty) VALUES(?,?,?,10,1)',[suffix+'P','调拨审计商品','个'])
  const role=await insert('INSERT INTO sys_roles(name,code,remark,is_system) VALUES(?,?,?,0)',[suffix,suffix,'审计独占'])
  const P=req('backend/src/constants/permissions').PERMISSIONS
- for(const permission of [P.PDA_WAREHOUSE_EXECUTE,P.TRANSFER_ORDER_VIEW,P.TRANSFER_ORDER_CREATE,P.TRANSFER_ORDER_CONFIRM,P.TRANSFER_ORDER_EXECUTE,P.STOCKCHECK_CREATE,P.WAREHOUSE_VIEW]) if(permission) await q('INSERT INTO sys_role_permissions(role_id,permission) VALUES(?,?)',[role,permission])
+ for(const permission of [P.PDA_WAREHOUSE_EXECUTE,P.TRANSFER_ORDER_VIEW,P.TRANSFER_ORDER_CREATE,P.TRANSFER_ORDER_CONFIRM,P.TRANSFER_ORDER_EXECUTE,P.TRANSFER_ORDER_CANCEL,P.TRANSFER_ORDER_FORCE_CLOSE,P.STOCKCHECK_CREATE,P.WAREHOUSE_VIEW]) if(permission) await q('INSERT INTO sys_role_permissions(role_id,permission) VALUES(?,?)',[role,permission])
  const uid=await insert('INSERT INTO sys_users(username,password,real_name,role_id,role_name,is_active) VALUES(?,?,?,?,?,1)',[suffix,bcrypt.hashSync(crypto.randomBytes(24).toString('hex'),4),'调拨审计员',role,suffix])
  await q('INSERT INTO user_warehouse_scope(user_id,warehouse_id) VALUES(?,?),(?,?)',[uid,wh[0],uid,wh[1]])
  const token=await issueFixtureAccessToken(pool, uid, {expiresIn:'10m'})
@@ -281,6 +281,101 @@ test('调拨核销若批准数量与在途箱不符则保留原箱和审批状�
   assert.deepEqual([row.status, row.discrepancy_status, row.box_status, Number(row.remaining_qty)], [3, 2, 4, 5])
   await transfer.rejectDiscrepancy(id, { reason: '已找到货物' }, operator, wh.slice(0, 2))
   assert.equal(success(await scan(id, 'in', box, 'diff-in')).completed, true)
+})
+
+test('在途取消指明两条处理路径，已发收齐才可短发结案，完整长原因可追溯', async () => {
+  const { order, item, next, scan, http } = ctx
+  const id = await order([item(10)])
+  const box = next()
+  success(await scan(id, 'out', box, 'short-out'))
+  const cancel = await http('cancel-in-transit', 'POST', `/api/transfer/${id}/cancel`)
+  assert.equal(cancel.status, 400)
+  assert.match(cancel.response.message, /调入仓 PDA.*登记.*ERP 审批.*调入仓 PDA.*核销/)
+  assert.match(cancel.response.message, /已发.*收齐.*短发结案/)
+  const reason = '已发货物收齐'.repeat(60)
+  const close = () => http('close-short', 'POST', `/api/transfer/${id}/force-close`, { reason })
+  assert.equal((await close()).status, 409)
+  success(await scan(id, 'in', box, 'short-in'))
+  success(await close())
+  const [events] = await q(`SELECT description, payload_json FROM transfer_order_events
+    WHERE transfer_order_id=? AND event_type='TRANSFER_COMPLETED'`, [id])
+  assert.equal(events.length, 1)
+  assert.equal(Array.from(events[0].description).length, 255)
+  const saved = events[0].payload_json
+  const payload = typeof saved === 'string' ? JSON.parse(saved) : saved
+  assert.equal(payload.reason, reason)
+  assert.equal(payload.shortLines.length, 1)
+  assert.deepEqual(payload.voidedContainers, [])
+})
+
+test('长中文和非 BMP 原因可上报、驳回，24 箱核销重试不重复写事件', async () => {
+  const { wh, loc, suffix } = evidence.fixtures
+  const { http, item, payload, scan } = ctx
+  const [product] = await q('INSERT INTO product_items(code,name,unit) VALUES(?,?,?)',
+    [suffix + 'M', '合成多箱商品', '个'])
+  const productId = product.insertId
+  const line = { ...item(24), productId, productCode: suffix + 'M', productName: '合成多箱商品' }
+  const draft = await http('multi-create', 'POST', '/api/transfer', payload(0, 1, [line]))
+  assert.equal(draft.status, 201)
+  const id = draft.response.data.id
+  const boxes = []
+  const conn = await pool.getConnection()
+  try {
+    await conn.beginTransaction()
+    await engine.lockStockDimension(conn, productId, wh[0])
+    for (let i = 0; i < line.quantity; i++) {
+      boxes.push(await engine.createContainer(conn, {
+        productId, warehouseId: wh[0], initialQty: 1, unit: line.unit, locationId: loc[0],
+        sourceType: engine.SOURCE_TYPE.TRANSFER, sourceRefId: id, barcode: suffix + 'M' + i,
+      }))
+    }
+    await engine.syncStockFromContainers(conn, productId, wh[0])
+    await conn.commit()
+  } catch (error) {
+    await conn.rollback()
+    throw error
+  } finally { conn.release() }
+  success(await http('multi-confirm', 'POST', `/api/transfer/${id}/confirm`))
+  for (const [i, box] of boxes.entries()) success(await scan(id, 'out', box, 'multi-out-' + i))
+  const act = (name, body, device, key) => http('multi-' + name, 'POST',
+    `/api/transfer/${id}/discrepancy/${name}`, body, device, key)
+  const reason = '核'.repeat(250) + '📦'.repeat(25)
+  const rejectReason = '驳回核实'.repeat(75)
+  const report = () => act('report', { reason }, 1, 'multi-report')
+  const first = success(await report())
+  assert.deepEqual(success(await report()), first)
+  assert.equal(first.missingContainers.length, boxes.length)
+  success(await act('reject', { reason: rejectReason }))
+  const next = success(await act('report', { reason: '复查缺箱' }, 1, 'multi-recheck'))
+  assert.notEqual(next.discrepancyId, first.discrepancyId)
+  assert.equal((await act('approve', {}, 1)).status, 403)
+  success(await act('approve', {}))
+  const execute = device => act('execute', {}, device, 'multi-execute')
+  assert.equal((await execute(0)).status, 403)
+  const done = success(await execute(1))
+  assert.equal(done.voidedCount, boxes.length)
+  assert.deepEqual(success(await execute(1)), done)
+  const [events] = await q(`SELECT event_type, description, CHAR_LENGTH(description) AS chars, payload_json
+    FROM transfer_order_events WHERE transfer_order_id=? AND event_type LIKE 'TRANSFER_DISCREPANCY_%' ORDER BY id`, [id])
+  assert.deepEqual(events.map(row => row.event_type), ['REPORTED', 'REJECTED', 'REPORTED', 'APPROVED', 'EXECUTED']
+    .map(name => 'TRANSFER_DISCREPANCY_' + name))
+  for (const index of [0, 1, 4]) {
+    assert.equal(Number(events[index].chars), 255)
+    assert.ok(events[index].description.endsWith('…'))
+  }
+  assert.ok(events[0].description.endsWith('📦…'))
+  const saved = events.map(({ payload_json: value }) => typeof value === 'string' ? JSON.parse(value) : value)
+  assert.equal(saved[0].reason, reason)
+  assert.equal(saved[1].rejectReason, rejectReason)
+  assert.deepEqual(saved[0].missingContainers, first.missingContainers)
+  assert.deepEqual(saved[4].voidedContainers, boxes.map(box => ({
+    id: box.containerId, barcode: box.barcode, productId, qty: 1,
+  })))
+  const [voided] = await q(`SELECT id FROM inventory_containers WHERE product_id=?
+    AND status=? AND has_transfer_history=1 AND transfer_order_id IS NULL ORDER BY id`, [productId, engine.CONTAINER_STATUS.VOID])
+  assert.deepEqual(voided.map(row => row.id), boxes.map(box => box.containerId))
+  const [claims] = await q('SELECT status, reason, reject_reason FROM transfer_discrepancies WHERE transfer_order_id=? ORDER BY id', [id])
+  assert.deepEqual(claims.map(row => [row.status, row.reason, row.reject_reason]), [[4, reason, rejectReason], [3, '复查缺箱', null]])
 })
 
 test('fixture quantity remains conserved and stock caches match ACTIVE containers', async () => {

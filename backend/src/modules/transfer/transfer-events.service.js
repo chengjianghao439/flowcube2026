@@ -1,5 +1,17 @@
 const logger = require('../../utils/logger')
 
+// 迁移 076 的 description 为 utf8mb4 VARCHAR(255)。完整原因和逐箱数据保留在 payload_json。
+function eventSummary(description) {
+  const limit = 255
+  if (description == null || description.length <= limit) return description
+  const chars = []
+  for (const char of description) {
+    if (chars.length === limit) return chars.slice(0, limit - 1).join('') + '…'
+    chars.push(char)
+  }
+  return description
+}
+
 const TRANSFER_EVENT = Object.freeze({
   CREATED: 'TRANSFER_CREATED',
   CONFIRMED: 'TRANSFER_CONFIRMED',
@@ -34,7 +46,7 @@ async function record(conn, {
       orderNo,
       eventType,
       title,
-      description,
+      eventSummary(description),
       payload ? JSON.stringify(payload) : null,
       operatorId,
       operatorName,

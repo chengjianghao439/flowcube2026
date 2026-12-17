@@ -116,3 +116,49 @@ test('原仓范围任一端允许、两端都不在scope拒绝，scope检查先�
   const f = fixture([{ id: 3, qty: 1 }]); await assert.rejects(f.service.confirm(71, null, [10]), { statusCode: 403, code: 'WAREHOUSE_SCOPE_DENIED' })
   assert.ok(!f.calls.some(c => ['policy','dimension','availability'].includes(c[0])))
 })
+
+test('调拨事件仅缩短超过 255 字符的描述，保留完整原因、逐箱数据和非 BMP 字符', async () => {
+  const load = loader(new Map([[path.join(backend, 'utils/logger.js'), { info() {} }]]))
+  const { record, TRANSFER_EVENT } = load(path.join(backend, 'modules/transfer/transfer-events.service.js'))
+  const payload = {
+    reason: '到货差异'.repeat(75),
+    voidedContainers: Array.from({ length: 24 }, (_, i) => ({ barcode: '审计箱-' + i, qty: i + 1 })),
+  }
+  const exact = '箱'.repeat(253) + '📦📦'
+  const descriptions = [null, '', '短摘要', exact, exact + '货', payload.reason,
+    payload.voidedContainers.map(c => c.barcode + '×' + c.qty).join('、') + '📦'.repeat(100)]
+  for (const description of descriptions) {
+    let saved
+    const conn = { async query(sql, params) {
+      assert.match(sql, /INSERT INTO transfer_order_events/)
+      saved = params
+      if (Array.from(params[4] ?? '').length > 255) throw new Error('ER_DATA_TOO_LONG: description')
+    } }
+    await record(conn, {
+      transferOrderId: 71, orderNo: 'T71', eventType: TRANSFER_EVENT.DISCREPANCY_EXECUTED,
+      title: '调拨核销', description, payload,
+    })
+    const chars = Array.from(description ?? '')
+    assert.equal(saved[4], chars.length > 255 ? chars.slice(0, 254).join('') + '…' : description)
+    assert.deepEqual(JSON.parse(saved[5]), payload)
+  }
+})
+
+test('在途不能取消，按在途箱或短发提示处理路径，状态与库存均不变', async () => {
+  const f = fixture([], { status: 3 })
+  await assert.rejects(f.service.cancel(71, null, [8]), error => {
+    assert.equal(error.statusCode, 400)
+    assert.match(error.message, /在途.*不能取消/)
+    assert.match(error.message, /调入仓 PDA.*登记.*ERP 审批.*调入仓 PDA.*核销/)
+    assert.match(error.message, /已发.*收齐.*短发结案/)
+    assert.doesNotMatch(error.message, /盘点/)
+    return true
+  })
+  assert.equal(f.head.status, 3)
+  assert.deepEqual(f.calls.map(c => c[0]), ['begin', 'head', 'rollback', 'release'])
+  for (const status of [1, 2]) {
+    const ready = fixture([], { status })
+    await ready.service.cancel(71, null, [8])
+    assert.equal(ready.head.status, 5)
+  }
+})
