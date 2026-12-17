@@ -4,7 +4,7 @@ import { registry } from './tools.js';
 import { createMemorySessionStore } from './store.js';
 import { isModelConfigured, streamModelCompletion, callFastModel } from './llm.js';
 import { runAgentLoop, loadAllMessagesSince } from './loop.js';
-import { approveProposal, rejectProposal, recoverProposal } from './policy.js';
+import { approveProposal, rejectProposal, recoverProposal, isAwaitingResult, verificationMatches } from './policy.js';
 import {
   evaluateProposalLiveAccess,
   sanitizeProposalWithLiveAccess,
@@ -62,7 +62,8 @@ export function createAgentRuntime({
       const existingProposals = await store.listSessionProposals(session.id, actor.id);
       for (const p of existingProposals) {
         if (p.status === 'pending_confirm') {
-          await rejectProposal({ store, actor, proposalId: p.id, reason: '用户发起了新的补充或修改说明' });
+          const rejected = await rejectProposal({ store, actor, proposalId: p.id, reason: '用户发起了新的补充或修改说明' });
+          emit('proposal_updated', { proposal: sanitizeProposalWithLiveAccess(actor, rejected, toolRegistry), status: 'rejected' });
           if (p.toolCallId) {
             await store.appendMessage(session.id, actor.id, {
               role: 'tool',
@@ -102,68 +103,90 @@ export function createAgentRuntime({
     }
   }
 
-  async function hasSiblingPendingProposals(proposal, actorId) {
-    if (!proposal?.sessionId) return false;
-    const all = await store.listSessionProposals(proposal.sessionId, actorId);
-    return all.some(p => p.id !== proposal.id && p.status === 'pending_confirm' && (proposal.messageId == null || p.messageId === proposal.messageId));
+  // 即使关闭模型续跑或客户端已经断开，确定的工具结果仍须写回。存储层在会话锁内去重。
+  async function recordOutcome({ proposal, status, recovered = false }, actor) {
+    if (!['succeeded', 'failed', 'rejected'].includes(status) || !proposal?.sessionId) return false;
+    if (!proposal.toolCallId) return false;
+    const payload = status === 'succeeded'
+      ? { ok: true, status, result: proposal.result, verification: sanitizeProposalWithLiveAccess(actor, proposal, toolRegistry).verification }
+      : status === 'rejected'
+        ? { ok: false, status, reason: proposal.error?.message || '员工取消了该项写入操作' }
+        : { ok: false, status, error: proposal.error };
+    const appended = await store.appendMessage(proposal.sessionId, actor.id, {
+      role: 'tool',
+      toolCallId: proposal.toolCallId,
+      toolName: proposal.toolName,
+      content: JSON.stringify({ ...payload, ...(recovered ? { recovered: true } : {}) }),
+      metadata: {
+        proposalId: proposal.id, toolName: proposal.toolName, warehouseIds: proposal.warehouseIdsSnapshot || [],
+        ...(recovered ? { recovered: true } : {}),
+      },
+    });
+    return Boolean(appended);
   }
 
-  async function hasRecordedToolMessage(sessionId, actorId, toolCallId) {
-    if (!sessionId || !toolCallId) return false;
-    const recent = await store.listMessages(sessionId, actorId, { limit: 120 });
-    return recent.some(m => m.role === 'tool' && m.toolCallId === toolCallId);
-  }
-
-  async function findLatestUserTriggerText(sessionId, actorId) {
-    if (!sessionId) return '';
-    const recent = await store.listMessages(sessionId, actorId, { limit: 40 });
-    for (let i = recent.length - 1; i >= 0; i -= 1) {
-      if (recent[i]?.role === 'user' && String(recent[i].content || '').trim()) {
-        return String(recent[i].content).trim();
-      }
-    }
-    return '';
-  }
-
-  async function continueAfterProposal({ proposal, outcomePayload, hasSucceededWrite, actor, client, emit, signal }) {
-    const session = await store.getSession(proposal.sessionId, actor.id);
-    if (!session) return null;
-    if (proposal.toolCallId) {
-      const alreadyLogged = await hasRecordedToolMessage(session.id, actor.id, proposal.toolCallId);
-      if (alreadyLogged) return null;
-      await store.appendMessage(session.id, actor.id, {
-        role: 'tool',
-        toolCallId: proposal.toolCallId,
-        toolName: proposal.toolName,
-        content: JSON.stringify(outcomePayload),
-        metadata: { proposalId: proposal.id, toolName: proposal.toolName, warehouseIds: proposal.warehouseIdsSnapshot || [] },
-      });
-    }
-    // 同批次仍有其他待确认提案时，先等待全部确认/取消后再统一唤醒续跑
-    if (await hasSiblingPendingProposals(proposal, actor.id)) {
-      return null;
-    }
-    const runKey = `${actor.id}:${session.id}`;
+  async function finishOutcomes({ proposal, resume, actor, client, emit, signal }) {
+    if (!proposal?.sessionId) return null;
+    const runKey = actor.id + ':' + proposal.sessionId;
     if (activeRuns.has(runKey)) return null;
     activeRuns.add(runKey);
     try {
-      const triggerText = await findLatestUserTriggerText(session.id, actor.id);
+      const session = await store.getSession(proposal.sessionId, actor.id);
+      if (!session) return null;
+      const cards = await store.listSessionProposals(session.id, actor.id);
+      if (cards.some(p => p.status === 'pending_confirm' || isAwaitingResult(p))) return null;
+      if (session.status === 'awaiting_approval') {
+        await store.updateSession(session.id, actor.id, { status: 'idle' });
+      }
+      const siblings = cards.filter(p => proposal.messageId == null ? p.id === proposal.id : p.messageId === proposal.messageId);
+      if (!resume || signal?.aborted || !isModelConfigured()
+        || siblings.some(p => !evaluateProposalLiveAccess(actor, p, toolRegistry).allowed
+          || (p.status === 'succeeded' && !verificationMatches(p, toolRegistry.get(p.toolName))))) return null;
+      const latest = await store.getLatestUserMessage(session.id, actor.id);
+      // 旧卡延迟回执不能以新一轮指令为触发词再跑一次。
+      if (proposal.messageId != null && latest?.id > proposal.messageId) return null;
       return await runAgentLoop({
-        store,
-        client,
-        actor,
-        session,
-        registry: toolRegistry,
-        triggerText,
-        hasSucceededWrite,
-        llmCall,
-        fastLlmCall,
-        emit,
-        signal,
+        store, client, actor, session, registry: toolRegistry,
+        triggerText: String(latest?.content || '').trim(),
+        approval: { messageId: proposal.messageId, statuses: siblings.map(p => p.status) },
+        llmCall, fastLlmCall, signal,
+        // SSE 的最终 done 由外层控制器发出，保留 proposal / results 及 continued。
+        emit(event, payload) { if (event !== 'done') emit(event, payload); },
       });
+    } catch {
+      // 业务结果独立存储；自动续跑失败不得掩盖已经返回的真实结果。
+      return null;
     } finally {
       activeRuns.delete(runKey);
     }
+  }
+
+  async function validateBatch(items, actor) {
+    const seen = new Set();
+    const deferred = new Map();
+    let sessionId;
+    for (const item of items) {
+      const id = String(item?.proposalId || '');
+      if (!UUID_RE.test(id)) throw failure(400, 'INVALID_PROPOSAL_ID', '提案编号格式无效');
+      if (seen.has(id)) throw failure(400, 'INVALID_BATCH', '同一张确认卡只能提交一次');
+      seen.add(id);
+      const proposal = await store.getProposal(id, actor.id);
+      if (!proposal) throw failure(404, 'PROPOSAL_NOT_FOUND', '待确认操作不存在或无权访问');
+      const access = evaluateProposalLiveAccess(actor, proposal, toolRegistry);
+      if (!access.allowed) throw failure(403, access.code, access.message);
+      if (sessionId && sessionId !== proposal.sessionId) throw failure(400, 'INVALID_BATCH', '只能批量确认同一对话内的操作');
+      sessionId = proposal.sessionId;
+      if (proposal.status === 'pending_confirm' && Number(item.revision) !== Number(proposal.revision)) {
+        throw failure(409, 'PREVIEW_REVISION_CONFLICT', '预览已更新，请核对最新版本后再确认');
+      }
+      if (proposal.status === 'pending_confirm' && proposal.preview?.similarInBatch && item.acknowledgeRepeat !== true) {
+        deferred.set(id, proposal);
+      }
+      if (['rejected', 'failed'].includes(proposal.status) && !isAwaitingResult(proposal)) {
+        throw failure(409, 'PROPOSAL_ALREADY_CLOSED', '请选择仍待确认的操作');
+      }
+    }
+    return deferred;
   }
 
   return {
@@ -231,7 +254,7 @@ export function createAgentRuntime({
           const session = await store.getSession(sid, actor.id);
           if (!session) throw failure(404, 'SESSION_NOT_FOUND', '会话不存在或无权访问');
           const [messages, proposals] = await Promise.all([
-            loadAllMessagesSince(store, sid, actor.id, 0),
+            loadAllMessagesSince(store, sid, actor.id, 0, { signal }),
             store.listSessionProposals(sid, actor.id),
           ]);
           const liveView = await sanitizeSessionForLiveAccessAsync({
@@ -275,80 +298,34 @@ export function createAgentRuntime({
         if (!items.length || items.length > 10) {
           throw failure(400, 'INVALID_BATCH', '批量确认需提供 1 至 10 项待确认提案');
         }
+        const deferred = await validateBatch(items, actor);
         const results = [];
         let lastProposal = null;
-        let anySucceeded = false;
         for (const item of items) {
-          const pid = String(item?.proposalId || '');
-          if (!UUID_RE.test(pid)) throw failure(400, 'INVALID_PROPOSAL_ID', '提案编号格式无效');
-          const outcome = await approveProposal({
-            store,
-            client,
-            actor,
-            proposalId: pid,
-            revision: item?.revision,
-            registry: toolRegistry,
-          });
+          if (signal?.aborted || client.signal?.aborted) break;
+          let outcome;
+          try {
+            // 未显示重复提醒的旧客户端保留后续重复卡，不代替员工决定是否另做一笔。
+            outcome = deferred.has(item.proposalId)
+              ? { status: 'pending_confirm', proposal: deferred.get(item.proposalId) }
+              : await approveProposal({
+                store, client, actor, proposalId: item.proposalId, revision: item.revision,
+                registry: toolRegistry, signal,
+              });
+          } catch (err) {
+            if (err?.code !== 'ORIGINAL_RESULT_PENDING') throw err;
+            const pending = await store.getProposal(item.proposalId, actor.id);
+            if (pending?.status !== 'pending_confirm') throw err;
+            outcome = { status: pending.status, proposal: { ...pending, error: { code: err.code, message: err.message } } };
+          }
           const card = sanitizeProposalWithLiveAccess(actor, outcome.proposal, toolRegistry);
           emit('proposal_updated', { proposal: card, status: outcome.status });
-          results.push({ status: outcome.status, proposal: card, error: outcome.error || null });
-          if ((outcome.status === 'succeeded' || outcome.status === 'failed') && !outcome.alreadyDone) {
-            if (outcome.proposal.toolCallId) {
-              const alreadyLogged = await hasRecordedToolMessage(outcome.proposal.sessionId, actor.id, outcome.proposal.toolCallId);
-              if (!alreadyLogged) {
-                lastProposal = outcome.proposal;
-                if (outcome.status === 'succeeded') anySucceeded = true;
-                const payload = outcome.status === 'succeeded'
-                  ? { ok: true, status: 'succeeded', result: outcome.proposal.result, verification: outcome.proposal.verification }
-                  : { ok: false, status: 'failed', error: outcome.error || outcome.proposal.error };
-                await store.appendMessage(outcome.proposal.sessionId, actor.id, {
-                  role: 'tool',
-                  toolCallId: outcome.proposal.toolCallId,
-                  toolName: outcome.proposal.toolName,
-                  content: JSON.stringify(payload),
-                  metadata: {
-                    proposalId: outcome.proposal.id,
-                    toolName: outcome.proposal.toolName,
-                    warehouseIds: outcome.proposal.warehouseIdsSnapshot || [],
-                  },
-                });
-              }
-            } else {
-              lastProposal = outcome.proposal;
-              if (outcome.status === 'succeeded') anySucceeded = true;
-            }
-          }
+          results.push({ status: outcome.status, proposal: card, error: card.error || null });
+          if (await recordOutcome(outcome, actor)) lastProposal = outcome.proposal;
         }
-        let continued = null;
-        if (body?.resume !== false && lastProposal && !(await hasSiblingPendingProposals(lastProposal, actor.id)) && isModelConfigured()) {
-          const session = await store.getSession(lastProposal.sessionId, actor.id);
-          if (session) {
-            const runKey = `${actor.id}:${session.id}`;
-            if (!activeRuns.has(runKey)) {
-              activeRuns.add(runKey);
-              try {
-                const triggerText = await findLatestUserTriggerText(session.id, actor.id);
-                continued = await runAgentLoop({
-                  store,
-                  client,
-                  actor,
-                  session,
-                  registry: toolRegistry,
-                  triggerText,
-                  hasSucceededWrite: anySucceeded,
-                  llmCall,
-                  fastLlmCall,
-                  emit,
-                  signal,
-                });
-              } catch {
-                continued = null;
-              } finally {
-                activeRuns.delete(runKey);
-              }
-            }
-          }
-        }
+        const continued = await finishOutcomes({
+          proposal: lastProposal, resume: body?.resume !== false, actor, client, emit, signal,
+        });
         return { results, continued };
       }
 
@@ -367,110 +344,41 @@ export function createAgentRuntime({
           if (!['pending_confirm', 'succeeded'].includes(proposal.status)) {
             throw failure(409, 'PROPOSAL_EXPORT_NOT_READY', '当前提案状态不支持导出');
           }
+          if (proposal.status === 'succeeded' && !verificationMatches(proposal, toolRegistry.get(proposal.toolName))) {
+            throw failure(409, 'PROPOSAL_EXPORT_NOT_READY', '请先重新核验原单，核对单据编号后再导出。');
+          }
           return {
+            ...proposal.exportModel,
             taskId: proposal.id,
             revision: proposal.revision,
             state: proposal.status,
             builtAt: proposal.updatedAt,
             expiresAt: proposal.expiresAt,
-            orderNo: proposal.verification?.orderNo || proposal.result?.orderNo || null,
-            ...proposal.exportModel,
+            orderNo: proposal.status === 'succeeded'
+              ? proposal.verification.orderNo || proposal.result?.orderNo || proposal.result?.order?.orderNo || null
+              : null,
           };
         }
 
-        if (method === 'POST' && action === 'approve') {
-          const outcome = await approveProposal({
-            store,
-            client,
-            actor,
-            proposalId: pid,
-            revision: body?.revision,
-            registry: toolRegistry,
+        if (method === 'POST' && ['approve', 'reject', 'recover'].includes(action)) {
+          const params = { store, client, actor, proposalId: pid, revision: body?.revision, registry: toolRegistry, signal };
+          let outcome;
+          if (action === 'approve') outcome = await approveProposal(params);
+          if (action === 'recover') outcome = await recoverProposal(params);
+          if (action === 'reject') {
+            const rejected = await rejectProposal({ store, actor, proposalId: pid, reason: body?.reason || '' });
+            outcome = { status: 'rejected', proposal: rejected };
+          }
+          const card = sanitizeProposalWithLiveAccess(actor, outcome.proposal, toolRegistry);
+          emit('proposal_updated', { proposal: card, status: outcome.status });
+          const recorded = await recordOutcome(outcome, actor);
+          const continued = await finishOutcomes({
+            proposal: outcome.proposal,
+            resume: action !== 'recover' && recorded && !outcome.alreadyDone && body?.resume !== false,
+            actor, client, emit, signal,
           });
-          const card = sanitizeProposalWithLiveAccess(actor, outcome.proposal, toolRegistry);
-          emit('proposal_updated', { proposal: card, status: outcome.status });
-
-          if (outcome.status === 'refreshed' || outcome.status === 'result_unknown') {
-            return { status: outcome.status, proposal: card, error: outcome.error || null, continued: null };
-          }
-          // 确认执行成功或确定性失败 → 若本次首次落定且调用方要求续跑（默认 true），自动回灌工具回执唤醒 Agent Loop
-          let continued = null;
-          if (!outcome.alreadyDone && body?.resume !== false && outcome.proposal.toolCallId && isModelConfigured()) {
-            const payload = outcome.status === 'succeeded'
-              ? { ok: true, status: 'succeeded', result: outcome.proposal.result, verification: outcome.proposal.verification }
-              : { ok: false, status: 'failed', error: outcome.error || outcome.proposal.error };
-            try {
-              continued = await continueAfterProposal({
-                proposal: outcome.proposal,
-                outcomePayload: payload,
-                hasSucceededWrite: outcome.status === 'succeeded',
-                actor,
-                client,
-                emit,
-                signal,
-              });
-            } catch {
-              // 写入本身已落库并验证，续跑摘要失败绝不回滚或掩盖成功事实
-              continued = null;
-            }
-          }
-          return { status: outcome.status, proposal: card, error: outcome.error || null, continued };
-        }
-
-        if (method === 'POST' && action === 'reject') {
-          const rejected = await rejectProposal({ store, actor, proposalId: pid, reason: body?.reason || '' });
-          const card = sanitizeProposalWithLiveAccess(actor, rejected, toolRegistry);
-          emit('proposal_updated', { proposal: card, status: 'rejected' });
-          let continued = null;
-          if (body?.resume !== false && rejected.toolCallId && isModelConfigured()) {
-            try {
-              continued = await continueAfterProposal({
-                proposal: rejected,
-                outcomePayload: { ok: false, status: 'rejected', reason: body?.reason || '员工取消了该项写入操作' },
-                hasSucceededWrite: false,
-                actor,
-                client,
-                emit,
-                signal,
-              });
-            } catch {
-              continued = null;
-            }
-          }
-          return { status: 'rejected', proposal: card, continued };
-        }
-
-        if (method === 'POST' && action === 'recover') {
-          const outcome = await recoverProposal({ store, client, actor, proposalId: pid, registry: toolRegistry });
-          const card = sanitizeProposalWithLiveAccess(actor, outcome.proposal, toolRegistry);
-          emit('proposal_updated', { proposal: card, status: outcome.status });
-          // 恢复到明确终态后补写 tool 回执并复位会话状态，避免后续对话误判为 aborted 导致重复提交
-          if (outcome.recovered && (outcome.status === 'succeeded' || outcome.status === 'failed') && outcome.proposal?.sessionId) {
-            if (outcome.proposal.toolCallId) {
-              const alreadyLogged = await hasRecordedToolMessage(outcome.proposal.sessionId, actor.id, outcome.proposal.toolCallId);
-              if (!alreadyLogged) {
-                const payload = outcome.status === 'succeeded'
-                  ? { ok: true, status: 'succeeded', recovered: true, result: outcome.proposal.result, verification: outcome.proposal.verification }
-                  : { ok: false, status: 'failed', recovered: true, error: outcome.error || outcome.proposal.error };
-                await store.appendMessage(outcome.proposal.sessionId, actor.id, {
-                  role: 'tool',
-                  toolCallId: outcome.proposal.toolCallId,
-                  toolName: outcome.proposal.toolName,
-                  content: JSON.stringify(payload),
-                  metadata: {
-                    proposalId: outcome.proposal.id,
-                    toolName: outcome.proposal.toolName,
-                    recovered: true,
-                    warehouseIds: outcome.proposal.warehouseIdsSnapshot || [],
-                  },
-                });
-              }
-            }
-            if (!(await hasSiblingPendingProposals(outcome.proposal, actor.id))) {
-              await store.updateSession(outcome.proposal.sessionId, actor.id, { status: 'idle' });
-            }
-          }
-          return { status: outcome.status, proposal: card, recovered: outcome.recovered, error: outcome.error || null };
+          if (action === 'recover') return { status: outcome.status, proposal: card, recovered: outcome.recovered, error: card.error || null };
+          return { status: outcome.status, proposal: card, error: card.error || null, continued };
         }
       }
 

@@ -1,0 +1,621 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
+import { randomUUID } from 'node:crypto';
+import { createMemorySessionStore } from '../src/store.js';
+import { createR2Proposal } from '../src/policy.js';
+import { createAgentRuntime } from '../src/runtime.js';
+import { loadAllMessagesSince } from '../src/loop.js';
+import { registry } from '../src/tools.js';
+import { config } from '../src/config.js';
+
+const actor = { id: 42, isSuper: true, username: 'synthetic', warehouseIds: null, permissions: [] };
+const tool = registry.get('stockcheck.create_draft');
+const args = { warehouseId: 1, issueToPda: true };
+function configuredModel(t) {
+  const original = { ...config.model };
+  Object.assign(config.model, { baseUrl: 'http://fixture.invalid', name: 'mock', apiKey: randomUUID() });
+  t.after(() => Object.assign(config.model, original));
+}
+
+async function context(length = 1, count = 1) {
+  const store = createMemorySessionStore();
+  const session = await store.createSession({ userId: actor.id, title: '模拟会话' });
+  const queries = [];
+  const writes = [];
+  const runs = [];
+  const events = [];
+  const client = {
+    async get(path) {
+      if (path.startsWith('/api/assistant/context?')) {
+        queries.push(decodeURIComponent(path.split('q=')[1]));
+        return {};
+      }
+      return path.includes('warehouses') ? [{ id: 1, name: '模拟仓' }] : { id: 7, checkNo: 'M-7' };
+    },
+    async post(_path, _body, { requestKey }) { writes.push(requestKey); return { id: 7 }; },
+    async requestStatus() { return { status: 'success', resourceId: 7 }; },
+  };
+  for (let i = 1; i <= length; i++) {
+    await store.appendMessage(session.id, actor.id, { role: 'user', content: '模拟指令' + i });
+  }
+  const cards = [];
+  const add = async (n = 1) => {
+    const calls = Array.from({ length: n }, (_, idx) => ({
+      id: 'mock-call-' + idx, function: { name: 'stockcheck__create_draft', arguments: JSON.stringify(args) },
+    }));
+    const message = await store.appendMessage(session.id, actor.id, { role: 'assistant', toolCalls: calls });
+    for (const call of calls) {
+      cards.push(await createR2Proposal({ store, client, actor, tool, args, sessionId: session.id, messageId: message.id, toolCallId: call.id }));
+    }
+    await store.updateSession(session.id, actor.id, { status: 'awaiting_approval' });
+  };
+  await add(count);
+  const runtime = createAgentRuntime({
+    store, llmCall: async ({ messages }) => { runs.push(messages); return { content: '模拟回复', toolCalls: [] }; }, fastLlmCall: async () => null,
+  });
+  const post = (pathname, body, signal) => runtime.dispatch({
+    method: 'POST', pathname, body, signal, actor, client, emit: event => events.push(event),
+  });
+  const action = (name, card = cards[0], resume = true) => post('/proposals/' + card.id + '/' + name, { revision: card.revision, resume });
+  const batch = (targets = cards, signal) => post('/proposals/batch-approve', {
+    items: targets.map(card => ({ proposalId: card.id, revision: card.revision })),
+  }, signal);
+  const results = async () => (await loadAllMessagesSince(store, session.id, actor.id)).filter(m => m.role === 'tool');
+  const status = async () => (await store.getSession(session.id, actor.id)).status;
+  const turn = () => post('/sessions/' + session.id + '/turns', { message: '接续模拟新指令' });
+  return { store, session, actor, client, cards, queries, writes, runs, events, action, batch, results, status, turn, add };
+}
+
+test('长会话接续取最新员工指令，审批事件保留外层结果，不重复回灌', async t => {
+  configuredModel(t);
+  for (const n of [5, 43, 121, 516]) {
+    const c = await context(n);
+    const res = await c.action('approve');
+    assert.equal(res.status, 'succeeded');
+    assert.ok(res.continued);
+    assert.deepEqual(c.queries, ['模拟指令' + n]);
+    assert.equal(c.events.filter(event => event === 'done').length, 0, '由控制器返回含 proposal 的外层 done');
+    await Promise.all([c.action('recover'), c.action('recover'), c.action('approve')]);
+    assert.equal((await c.results()).length, 1);
+    assert.equal(c.runs.length, 1);
+    assert.deepEqual(c.writes, [c.cards[0].requestKey]);
+  }
+});
+
+test('关闭自动续跑时，确认、取消、明确失败都保留单条工具结果并复位会话', async t => {
+  configuredModel(t);
+  for (const status of ['succeeded', 'rejected', 'failed']) {
+    const c = await context();
+    if (status === 'failed') c.client.post = async () => { throw Object.assign(new Error('模拟拒绝'), { status: 400 }); };
+    const name = status === 'rejected' ? 'reject' : 'approve';
+    await c.action(name, c.cards[0], false);
+    assert.equal(await c.status(), 'idle');
+    assert.equal(c.runs.length, 0);
+    const results = await c.results();
+    assert.equal(results.length, 1);
+    assert.equal(JSON.parse(results[0].content).status, status);
+    if (status !== 'failed') await c.action(name);
+    assert.equal((await c.results()).length, 1);
+    assert.equal(c.runs.length, 0);
+  }
+});
+
+test('同工具编号可跨轮次复用，每项提案同时恢复多次只回写一条结果', async () => {
+  const c = await context();
+  for (let i = 0; i < 2; i++) {
+    if (i) await c.add();
+    const proposal = c.cards[i];
+    await c.store.updateProposal(proposal.id, actor.id, { status: 'result_unknown' });
+    await Promise.all(Array.from({ length: 6 }, () => c.action('recover', proposal)));
+  }
+  assert.deepEqual((await c.results()).map(m => m.metadata.proposalId), c.cards.map(p => p.id));
+  assert.equal(c.writes.length, 0);
+});
+
+test('跨会话、重复或失效编号的批量请求不允许提前写入第一张卡', async () => {
+  const c = await context(2, 2);
+  const other = await c.store.createSession({ userId: actor.id });
+  const different = await createR2Proposal({ store: c.store, client: c.client, actor, tool, args, sessionId: other.id });
+  for (const item of [different, c.cards[0], { id: 'invalid' }, { id: randomUUID() }, { ...c.cards[1], revision: 2 }]) {
+    await assert.rejects(() => c.batch([c.cards[0], item]));
+    assert.equal(c.writes.length, 0);
+  }
+});
+
+test('批量提交中途断开时已发项待核对，后续项仍待确认，未触发模型', async t => {
+  configuredModel(t);
+  const c = await context(2, 2);
+  const ctrl = new AbortController();
+  c.client.post = async (_path, _body, { requestKey }) => {
+    c.writes.push(requestKey);
+    ctrl.abort();
+    throw ctrl.signal.reason;
+  };
+  const batch = await c.batch(c.cards, ctrl.signal);
+  assert.equal(batch.results.length, 1);
+  assert.equal(batch.results[0].status, 'result_unknown');
+  assert.deepEqual(c.writes, [c.cards[0].requestKey]);
+  assert.equal((await c.store.getProposal(c.cards[1].id, actor.id)).status, 'pending_confirm');
+  assert.equal(c.runs.length, 0);
+  assert.equal(await c.status(), 'awaiting_approval');
+});
+
+test('批量完成仅续跑一次，回查失败时不让模型将未核验说成已核验', async t => {
+  configuredModel(t);
+  for (const mismatch of [false, true]) {
+    const c = await context(42, 2);
+    const get = c.client.get;
+    if (mismatch) c.client.get = async path => path.includes('/stockcheck/') ? { id: 77 } : get(path);
+    const res = await c.batch();
+    assert.equal(res.results.length, 2);
+    assert.equal(c.runs.length, mismatch ? 0 : 1);
+    assert.deepEqual(c.queries, mismatch ? [] : ['模拟指令42']);
+    assert.equal((await c.results()).length, 2);
+    assert.equal(await c.status(), 'idle');
+  }
+});
+
+test('结果未知时新指令保留待核对事实，迟到的回执可对应原调用，不能当作未执行', async () => {
+  const c = await context();
+  const card = c.cards[0];
+  await c.store.updateProposal(card.id, actor.id, { status: 'result_unknown' });
+  await c.turn();
+  const receipt = () => JSON.parse(c.runs.at(-1).find(m => m.tool_call_id === card.toolCallId).content);
+  assert.equal(receipt().status, 'result_unknown');
+  assert.match(receipt().note, /重复提交/);
+  await c.action('recover');
+  await c.turn();
+  assert.equal(receipt().status, 'succeeded');
+  assert.equal(receipt().verification.verified, true);
+  assert.equal(c.writes.length, 0);
+});
+
+test('已提交未核对的同一业务请求不能重开新键，其他任务仍可预检', async () => {
+  const c = await context();
+  const proposal = c.cards[0];
+  await c.store.updateProposal(proposal.id, actor.id, { status: 'result_unknown' });
+  const create = newArgs => createR2Proposal({ store: c.store, client: c.client, actor, tool, args: newArgs, sessionId: c.session.id });
+  await assert.rejects(() => create(args), { code: 'ORIGINAL_RESULT_PENDING' });
+  assert.equal((await create({ ...args, warehouseId: 2 })).status, 'pending_confirm');
+});
+
+test('模拟 MySQL 会话锁内按用户、会话、提案和工具号去重，最新指令倒序定位', async () => {
+  const require = createRequire(import.meta.url);
+  const path = require.resolve('../../backend/src/config/db');
+  const original = require.cache[path];
+  const calls = [];
+  const conn = {
+    async beginTransaction() { calls.push('begin'); },
+    async query(sql, params) {
+      calls.push('query');
+      if (/FROM ai_sessions/.test(sql)) {
+        assert.match(sql, /FOR UPDATE/);
+        assert.deepEqual(params, ['mock', actor.id]);
+        return [[{ id: 'mock' }]];
+      }
+      assert.match(sql, /FROM ai_session_messages/);
+      assert.match(sql, /tool_call_id\s*=\s*\?/);
+      assert.match(sql, /metadata_json.*proposalId/);
+      assert.deepEqual(params, ['mock', actor.id, 'tc', 'prop']);
+      return [[{ id: 99 }]];
+    },
+    async commit() { calls.push('commit'); },
+    async rollback() { calls.push('rollback'); },
+    release() { calls.push('release'); },
+  };
+  try {
+    require.cache[path] = { exports: { pool: null } };
+    const { createMysqlSessionStore } = require('../../backend/src/modules/assistant/session-store.mysql');
+    const store = createMysqlSessionStore({
+      async getConnection() { return conn; },
+      async query(sql, params) {
+        assert.match(sql, /role\s*=\s*'user'/);
+        assert.match(sql, /ORDER BY seq DESC\s+LIMIT 1/);
+        assert.deepEqual(params, ['mock', actor.id]);
+        return [[{ id: 2, content: '模拟指令' }]];
+      },
+    });
+    const row = await store.appendMessage('mock', actor.id, { role: 'tool', toolCallId: 'tc', metadata: { proposalId: 'prop' } });
+    assert.equal(row, null);
+    assert.deepEqual(calls, ['begin', 'query', 'query', 'commit', 'release']);
+    assert.equal((await store.getLatestUserMessage('mock', actor.id)).content, '模拟指令');
+  } finally {
+    if (original) require.cache[path] = original;
+    else delete require.cache[path];
+  }
+});
+
+test('审批前员工补充要求会明确取消旧卡，后续模型收到修改指令且原卡不得再确认', async () => {
+  const c = await context();
+  await c.turn();
+  assert.ok(c.events.includes('proposal_updated'));
+  assert.equal(JSON.parse((await c.results())[0].content).status, 'rejected_by_new_input');
+  assert.equal(c.runs[0].at(-1).content, '接续模拟新指令');
+  await assert.rejects(() => c.action('approve'), { code: 'PROPOSAL_ALREADY_CLOSED' });
+  assert.equal(c.writes.length, 0);
+});
+
+test('后端服务将可解释的模型中断传给调用方，未识别内部故障仍然隐藏', async () => {
+  const require = createRequire(import.meta.url);
+  const path = require.resolve('../../backend/src/config/db');
+  const original = require.cache[path];
+  try {
+    require.cache[path] = { exports: { pool: null } };
+    const { createAssistantService } = require('../../backend/src/modules/assistant/assistant.service');
+    for (const code of ['MODEL_INCOMPLETE', 'MODEL_EMPTY_RESPONSE', 'MODEL_INVALID_RESPONSE', 'UNKNOWN_INTERNAL']) {
+      const service = createAssistantService({
+        loadRuntime: async () => ({
+          FlowClient: class {},
+          createAgentRuntime: () => ({ async dispatch() { throw Object.assign(new Error('模拟错误'), { status: 502, code }); } }),
+        }),
+        storeFactory: createMemorySessionStore,
+      });
+      const req = { user: { userId: 42, username: 'synthetic', permissions: ['assistant.use'], warehouseIds: [1] },
+        socket: { localPort: 1 }, headers: { authorization: randomUUID() } };
+      await assert.rejects(() => service.dispatch(req, { method: 'POST', pathname: '/chat' }), {
+        code: code === 'UNKNOWN_INTERNAL' ? 'ASSISTANT_UNAVAILABLE' : code,
+      });
+    }
+  } finally {
+    if (original) require.cache[path] = original;
+    else delete require.cache[path];
+  }
+});
+
+test('不同轮次复用一次工具号，后卡仓域收窄不能错误隐藏前轮仍有权查看的卡片和回复', async () => {
+  const c = await context();
+  const client = c.client;
+  const before = c.cards[0];
+  await c.action('approve', before, false);
+  await c.store.appendMessage(c.session.id, actor.id, { role: 'user', content: '另一项盘点任务' });
+  const otherArgs = { ...args, warehouseId: 2 };
+  const m = await c.store.appendMessage(c.session.id, actor.id, {
+    role: 'assistant', content: '第二仓模拟说明', metadata: { provenanceTracked: true },
+    toolCalls: [{ id: before.toolCallId, function: { name: 'stockcheck__create_draft', arguments: JSON.stringify(otherArgs) } }],
+  });
+  await createR2Proposal({ store: c.store, client, actor, tool, args: otherArgs, sessionId: c.session.id, messageId: m.id, toolCallId: before.toolCallId });
+  const user = { ...actor, isSuper: false, warehouseIds: [1], permissions: ['stockcheck.create'] };
+  const detail = await createAgentRuntime({ store: c.store }).dispatch({ method: 'GET', pathname: '/sessions/' + c.session.id, actor: user, client });
+  assert.notEqual(detail.messages.find(row => row.id === before.messageId).redacted, true);
+  assert.equal(detail.messages.find(row => row.id === m.id).redacted, true);
+  assert.equal(detail.proposals.find(p => p.id === before.id).verification?.verified, true);
+  assert.doesNotMatch(JSON.stringify(detail), /第二仓模拟说明/);
+});
+
+test('工具审计写入失败不阻塞主业务，只记录定位字段和错误码', async t => {
+  const require = createRequire(import.meta.url);
+  const path = require.resolve('../../backend/src/config/db');
+  const original = require.cache[path];
+  const calls = [];
+  t.mock.method(require('../../backend/src/utils/logger'), 'warn', (...args) => calls.push(args));
+  try {
+    require.cache[path] = { exports: { pool: null } };
+    const { createMysqlSessionStore } = require('../../backend/src/modules/assistant/session-store.mysql');
+    const entry = { sessionId: 'session-a', proposalId: 'proposal-a', toolName: tool.name,
+      userId: actor.id, userName: '敏感姓名', redactedArgs: { note: '敏感字段' }, errorMessage: '敏感错误' };
+    await createMysqlSessionStore({ query: async () => [] }).recordToolAudit(entry);
+    assert.equal(calls.length, 0);
+    const failing = createMysqlSessionStore({ async query() {
+      throw Object.assign(new Error('含敏感数据的 SQL'), { code: 'ER_TEST_FAILURE' });
+    } });
+    await failing.recordToolAudit(entry);
+    assert.equal(calls.length, 1);
+    const info = calls[0][1];
+    assert.equal(info.userId, actor.id);
+    assert.equal(info.sessionId, entry.sessionId);
+    assert.equal(info.proposalId, entry.proposalId);
+    assert.equal(info.dbCode, 'ER_TEST_FAILURE');
+    assert.doesNotMatch(JSON.stringify(calls), /敏感/);
+  } finally {
+    if (original) require.cache[path] = original;
+    else delete require.cache[path];
+  }
+});
+
+test('批内重复读取不跨确认请求，预检、提交复检、详情回查和续跑读取各自取现值', async t => {
+  configuredModel(t);
+  const store = createMemorySessionStore();
+  const session = await store.createSession({ userId: actor.id, title: '确认后读取' });
+  const queries = [];
+  let written = false;
+  let step = 0;
+  const client = {
+    async get(path) {
+      if (path.startsWith('/api/assistant/context?')) return {};
+      if (path === '/api/stockcheck/7') {
+        queries.push('回查原单');
+        return { id: 7, checkNo: 'SIM-7', status: 1 };
+      }
+      assert.match(path, /^\/api\/warehouses\//);
+      const name = written ? '提交后仓库' : '提交前仓库';
+      queries.push(name);
+      return [{ id: 1, name }];
+    },
+    async post(path) {
+      assert.equal(path, '/api/stockcheck/');
+      queries.push('提交');
+      written = true;
+      return { id: 7 };
+    },
+  };
+  const calls = () => [1, 2].map(i => ({ id: 'read-' + step + '-' + i, type: 'function',
+    function: { name: 'master__list', arguments: JSON.stringify({ resource: 'warehouses' }) } }));
+  const inputs = [];
+  const runtime = createAgentRuntime({
+    store, fastLlmCall: async () => null,
+    llmCall: async ({ messages }) => {
+      ++step;
+      if (step === 1 || step === 3) return { content: '', toolCalls: calls() };
+      inputs.push(messages.filter(m => m.role === 'tool').slice(-2)[0].content);
+      if (step === 2) return { content: '', toolCalls: [{ id: 'stock-1', type: 'function',
+        function: { name: 'stockcheck__create_draft', arguments: JSON.stringify(args) } }] };
+      return { content: '模拟已核对' };
+    },
+  });
+  const dispatch = (pathname, body) => runtime.dispatch({ method: 'POST', actor, client, pathname, body });
+  const res = await dispatch('/sessions/' + session.id + '/turns', { message: '查询、下发盘点任务后再核对模拟仓库' });
+  const card = res.proposals[0];
+  const outcome = await dispatch('/proposals/' + card.id + '/approve', { revision: card.revision });
+  assert.equal(outcome.proposal.verification.verified, true);
+  assert.equal(step, 4);
+  assert.deepEqual(queries, ['提交前仓库', '提交前仓库', '提交前仓库', '提交', '回查原单', '提交后仓库']);
+  assert.match(inputs[0], /提交前仓库/);
+  assert.match(inputs[1], /提交后仓库/);
+  assert.doesNotMatch(inputs[1], /提交前仓库/);
+});
+
+async function multiCardScenario({ repeat = false, failSecond = false, unknown = false, claim = '两项全部成功。' } = {}) {
+  const c = await context(1, 0);
+  const get = c.client.get;
+  c.client.get = async path => path.includes('/stockcheck/') ? { id: Number(path.split('/').at(-1)) } : get(path);
+  c.client.post = async (_path, _body, { requestKey }) => {
+    c.writes.push(requestKey);
+    if (unknown && c.writes.length === 1) throw Object.assign(new Error('模拟提交后失联'), { status: 502 });
+    if (failSecond && c.writes.length === 2) throw Object.assign(new Error('第二项冲突'), { status: 409 });
+    return { id: c.writes.length };
+  };
+  const answers = [];
+  const runtime = createAgentRuntime({
+    store: c.store, fastLlmCall: async () => null,
+    llmCall: async ({ messages, onTextDelta }) => {
+      answers.push(messages);
+      if (answers.length > 1) {
+        for (const ch of claim) onTextDelta(ch);
+        return { content: claim };
+      }
+      const toolCalls = [1, repeat ? 1 : 2].map((id, i) => ({
+        id: 'make-' + i, type: 'function',
+        function: { name: 'stockcheck__create_draft', arguments: JSON.stringify({ ...args, warehouseId: id }) },
+      }));
+      return { content: '请确认两项。', toolCalls };
+    },
+  });
+  let stream = '';
+  const request = (pathname, body) => runtime.dispatch({
+    method: 'POST', pathname, body, actor, client: c.client,
+    emit: (event, data) => { if (event === 'text_delta') stream += data.delta; },
+  });
+  const { proposals } = await request('/sessions/' + c.session.id + '/turns', { message: '准备盘点' });
+  const execute = acknowledgeRepeat => request('/proposals/batch-approve', {
+    items: proposals.map(p => ({ proposalId: p.id, revision: p.revision, acknowledgeRepeat })),
+  });
+  return { ...c, proposals, execute, stream: () => stream, answers };
+}
+
+test('同批仅部分执行成功时按卡片报告真实结果，流、最终返回与落库均不误报', async t => {
+  configuredModel(t);
+  for (const failSecond of [false, true]) {
+    const claim = '我已下发两张盘点任务，全部成功。';
+    const c = await multiCardScenario({ failSecond, claim });
+    const r = await c.execute();
+    assert.deepEqual(r.results.map(p => p.status), ['succeeded', failSecond ? 'failed' : 'succeeded']);
+    const saved = (await c.store.listMessages(c.session.id, actor.id)).at(-1);
+    assert.equal(r.continued.message.content, saved.content);
+    assert.equal(c.stream().includes(claim), !failSecond);
+    assert.equal(saved.content === claim, !failSecond);
+    if (failSecond) {
+      assert.match(saved.content, /成功\s*1/);
+      assert.match(saved.content, /失败\s*1/);
+    }
+  }
+});
+
+test('模型同轮重复建议保留两张卡。普通批量仅处理首项，明确确认两项才分别提交', async t => {
+  configuredModel(t);
+  for (const acknowledge of [false, true]) {
+    const c = await multiCardScenario({ repeat: true });
+    const [first, second] = c.proposals;
+    assert.equal(c.proposals.length, 2);
+    assert.notEqual(first.id, second.id);
+    assert.equal(second.preview.similarInBatch, true);
+    assert.match(JSON.stringify(second.preview.alerts), /相同/);
+    const r = await c.execute(acknowledge);
+    assert.deepEqual(r.results.map(x => x.status), ['succeeded', acknowledge ? 'succeeded' : 'pending_confirm']);
+    assert.equal(c.writes.length, acknowledge ? 2 : 1);
+    if (!acknowledge) await c.action('approve', second, false);
+    assert.equal(new Set(c.writes).size, 2);
+    await c.action('approve', second, false);
+    assert.equal(c.writes.length, 2);
+  }
+});
+
+test('重复建议首笔失联不能换键继续，原卡核实后方可单独确认第二笔', async t => {
+  configuredModel(t);
+  const c = await multiCardScenario({ repeat: true, unknown: true });
+  const [first, second] = c.proposals;
+  const r = await c.execute(true);
+  assert.deepEqual(r.results.map(x => x.status), ['result_unknown', 'pending_confirm']);
+  await assert.rejects(c.action('approve', second), { code: 'ORIGINAL_RESULT_PENDING' });
+  assert.equal(c.writes.length, 1);
+  await c.action('recover', first);
+  await c.action('approve', second);
+  assert.equal(c.writes.length, 2);
+});
+
+test('会话详情与实际模型调用均保留第 25001 条改口，坏游标或部分读取不得当成完整历史', async () => {
+  const c = await context();
+  const total = 25001;
+  const latest = '撤回，不要继续。';
+  const rows = Array.from({ length: total }, (_, i) => ({
+    id: i + 1, seq: i + 1, role: 'user', content: i + 1 === total ? latest : '旧要求',
+  }));
+  const cursors = [];
+  c.store.listMessages = async (_s, _u, { afterSeq, limit }) => {
+    cursors.push(afterSeq);
+    return rows.slice(afterSeq, afterSeq + limit);
+  };
+  const session = await c.store.updateSession(c.session.id, actor.id, { summaryText: '之前有旧要求', summaryThroughSeq: 24990 });
+  const runtime = createAgentRuntime({ store: c.store });
+  const detail = await runtime.dispatch({ method: 'GET', pathname: '/sessions/' + session.id, actor, client: c.client });
+  assert.equal(detail.messages.at(-1).content, latest);
+  cursors.length = 0;
+  const { runAgentLoop } = await import('../src/loop.js');
+  await runAgentLoop({
+    store: c.store, session, actor, client: c.client, registry, triggerText: latest,
+    llmCall: async ({ messages }) => {
+      c.runs.push(messages);
+      return { content: '收到。' };
+    },
+    fastLlmCall: async () => null,
+  });
+  assert.equal(c.runs[0].at(-1).content, latest);
+  assert.equal(cursors.filter(n => n === 0).length, 1);
+  await assert.rejects(loadAllMessagesSince(c.store, session.id, actor.id, 0, { pageSize: 2, maxPages: 2 }), { code: 'SESSION_HISTORY_INCOMPLETE' });
+  c.store.listMessages = async () => rows.slice(0, 2);
+  await assert.rejects(loadAllMessagesSince(c.store, session.id, actor.id, 0, { pageSize: 2 }), { code: 'SESSION_HISTORY_INCOMPLETE' });
+});
+
+test('摘要跨越原写入后仍按当前回执告知模型，迟到成功覆盖旧状态，撤权不泄露单号', async () => {
+  const c = await context();
+  const { runAgentLoop } = await import('../src/loop.js');
+  const [p] = c.cards;
+  await c.store.updateProposal(p.id, actor.id, { status: 'result_unknown' });
+  for (let i = 0; i < 12; i++) {
+    await c.store.appendMessage(c.session.id, actor.id, { role: 'user', content: '材料'.repeat(3400) });
+    await c.store.appendMessage(c.session.id, actor.id, { role: 'assistant', content: '收到' });
+  }
+  const inputs = [];
+  const invoke = async user => {
+    await c.store.appendMessage(c.session.id, actor.id, { role: 'user', content: '核对刚才业务结果' });
+    await runAgentLoop({
+      store: c.store, session: await c.store.getSession(c.session.id, actor.id), actor: user, registry, client: c.client,
+      llmCall: async ({ messages }) => { c.runs.push(messages); return { content: '好。' }; },
+      fastLlmCall: async ({ messages }) => { inputs.push(messages.at(-1).content); return { content: '仅保留普通过往摘要' }; },
+    });
+    return JSON.stringify(c.runs.at(-1));
+  };
+  assert.match(await invoke(actor), /result_unknown/);
+  assert.match(inputs[0], /result_unknown/);
+  assert.ok((await c.store.getSession(c.session.id, actor.id)).summaryThroughSeq > 2);
+  await c.action('recover');
+  const latest = await invoke(actor);
+  assert.match(latest, /M-7/);
+  assert.doesNotMatch(latest, /result_unknown/);
+  const denied = await invoke({ ...actor, isSuper: false, warehouseIds: [2], permissions: ['stockcheck.create'] });
+  assert.doesNotMatch(denied, /M-7/);
+  assert.equal(c.writes.length, 0);
+});
+
+test('MySQL 尾序号只查本会话和原账号。续读封顶、跨页取消与缺失尾页分别处理', async () => {
+  const require = createRequire(import.meta.url);
+  const path = require.resolve('../../backend/src/config/db');
+  const original = require.cache[path];
+  try {
+    require.cache[path] = { exports: { pool: null } };
+    const { createMysqlSessionStore } = require('../../backend/src/modules/assistant/session-store.mysql');
+    let reads = 0;
+    const store = createMysqlSessionStore({ async query(sql, values) {
+      assert.match(sql, /WHERE session_id = \? AND user_id = \?/);
+      if (/ORDER BY seq DESC LIMIT 1/.test(sql)) {
+        assert.deepEqual(values, ['mock', actor.id]);
+        return [[{ seq: 5 }]];
+      }
+      assert.match(sql, /seq > \?\s+ORDER BY seq ASC/);
+      assert.deepEqual(values, ['mock', actor.id, reads++ * 2, 2]);
+      return [[1, 2].map(i => ({ seq: values[2] + i, id: i, role: 'user', user_id: actor.id, session_id: 'mock' }))];
+    } });
+    const list = await loadAllMessagesSince(store, 'mock', actor.id, 0, { pageSize: 2 });
+    assert.deepEqual(list.map(m => m.seq), [1, 2, 3, 4, 5]);
+    assert.equal(reads, 3);
+    const ctrl = new AbortController();
+    const broken = {
+      async listMessages(_s, _u, { afterSeq }) { return afterSeq ? [] : [{ seq: 1 }, { seq: 2 }]; },
+      async getLastMessageSeq() { return 3; },
+    };
+    await assert.rejects(loadAllMessagesSince(broken, 'mock', actor.id, 0, { pageSize: 2 }), { code: 'SESSION_HISTORY_INCOMPLETE' });
+    broken.getLastMessageSeq = async () => { ctrl.abort(); return 3; };
+    await assert.rejects(loadAllMessagesSince(broken, 'mock', actor.id, 0, { pageSize: 2, signal: ctrl.signal }), { name: 'AbortError' });
+  } finally {
+    if (original) require.cache[path] = original;
+    else delete require.cache[path];
+  }
+});
+
+test('摘要游标超出最新记录时停止，不能以旧摘要替代最新改口', async () => {
+  for (const summaryThroughSeq of [999, 4]) {
+    const c = await context();
+    await c.store.updateSession(c.session.id, actor.id, { summaryThroughSeq, summaryText: '无效旧摘要' });
+    await assert.rejects(c.turn(), { code: 'SESSION_HISTORY_INCOMPLETE' });
+    assert.equal(c.runs.length, 0);
+    assert.equal(c.writes.length, 0);
+  }
+});
+
+test('同批一项预检失败，另一张卡单独通过后也不能把两项都说成成功', async t => {
+  configuredModel(t);
+  const c = await context(1, 0);
+  let steps = 0;
+  const claim = '两项已经全部下发成功。';
+  const runtime = createAgentRuntime({
+    store: c.store, fastLlmCall: async () => null, llmCall: async ({ onTextDelta }) => {
+      if (steps++) { onTextDelta(claim); return { content: claim }; }
+      return { content: '请核对以下内容', toolCalls: [args, { ...args, productIds: [] }].map((a, i) => ({
+        id: String(i), function: { name: 'stockcheck__create_draft', arguments: JSON.stringify(a) },
+      })) };
+    },
+  });
+  const send = (pathname, body) => runtime.dispatch({
+    method: 'POST', pathname, body, actor, client: c.client, emit: (event, data) => {
+      if (event === 'text_delta') c.events.push(data.delta);
+    },
+  });
+  const r = await send('/sessions/' + c.session.id + '/turns', { message: '办理这两项' });
+  assert.equal(r.proposals.length, 1);
+  const a = await send('/proposals/' + r.proposal.id + '/approve', { revision: 1 });
+  assert.equal(c.writes.length, 1);
+  assert.doesNotMatch(c.events.join(''), /全部下发成功/);
+  assert.match(a.continued.message.content, /未提交\s*1/);
+});
+
+test('同一消息的两项同名工具跨摘要后按提案与授权仓分别保留，不带原始备注，缩仓后隐藏失权卡', async () => {
+  const c = await multiCardScenario();
+  const [a, b] = c.proposals;
+  assert.equal(a.messageId, b.messageId);
+  for (const [card, status] of [[a, 'result_unknown'], [b, 'failed']]) {
+    await c.store.updateProposal(card.id, actor.id, { status, error: { message: '原始备注不能带入压缩状态' } });
+  }
+  const { runAgentLoop } = await import('../src/loop.js');
+  const rows = await c.store.listMessages(c.session.id, actor.id);
+  await c.store.updateSession(c.session.id, actor.id, { summaryText: '刚才两项', summaryThroughSeq: rows.at(-1).seq });
+  const view = async user => {
+    await c.store.appendMessage(c.session.id, actor.id, { role: 'user', content: '这些操作各是什么状态' });
+    await runAgentLoop({
+      actor: user, store: c.store, session: await c.store.getSession(c.session.id, actor.id), client: c.client, registry,
+      llmCall: async ({ messages }) => { c.runs.push(messages); return { content: '查看操作卡' }; },
+    });
+    return c.runs.at(-1)[0].content;
+  };
+  const summary = await view(actor);
+  const first = summary.split('\n').find(s => s.includes(a.id));
+  const second = summary.split('\n').find(s => s.includes(b.id));
+  assert.ok(first && second && first !== second);
+  assert.match(first, /result_unknown/);
+  assert.match(first, /"warehouseIds":\[1\]/);
+  assert.match(second, /failed/);
+  assert.match(second, /"warehouseIds":\[2\]/);
+  assert.doesNotMatch(summary, /原始备注不能带入/);
+  const restricted = await view({ ...actor, isSuper: false, permissions: ['stockcheck.create'], warehouseIds: [1] });
+  assert.equal(restricted.includes(b.id), false);
+  assert.doesNotMatch(restricted, /"warehouseIds":\[2\]/);
+});

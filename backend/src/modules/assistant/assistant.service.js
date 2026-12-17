@@ -86,7 +86,7 @@ function createAssistantService({ loadRuntime = loadRuntimeModule, storeFactory 
         if (error?.status >= 400 && error?.status < 500) {
           throw new AppError(error.message, error.status, error.code || 'ASSISTANT_REQUEST_REJECTED', error.proposal ? { proposal: error.proposal } : undefined)
         }
-        if (error?.code === 'MODEL_NOT_CONFIGURED' || error?.code === 'MODEL_UPSTREAM_ERROR') {
+        if (['MODEL_NOT_CONFIGURED', 'MODEL_UPSTREAM_ERROR', 'MODEL_INCOMPLETE', 'MODEL_EMPTY_RESPONSE', 'MODEL_INVALID_RESPONSE'].includes(error?.code)) {
           throw new AppError(error.message, 503, error.code)
         }
         throw new AppError('小满暂时连不上，请稍后重试；未重新提交业务操作。', 503, 'ASSISTANT_UNAVAILABLE')

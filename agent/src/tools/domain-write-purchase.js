@@ -1,6 +1,6 @@
 import { validateQty, amountCents, formatYuan, computePreflightHash } from '../guards.js';
 import { qs } from './core-read.js';
-import { collectWarehouseIds, assertCleanResult } from './domain-write-shared.js';
+import { collectWarehouseIds, assertCleanResult, documentVerification, loadOrderProduct } from './domain-write-shared.js';
 
 export function createPurchaseWriteTools() {
   return [
@@ -14,7 +14,7 @@ export function createPurchaseWriteTools() {
       requires: 'purchase.order.create',
       idempotencyAction: 'purchase.create',
       keywords: ['采购单', '采购草稿', '补货下单', '进货'],
-      description: '准备新建采购订单草稿（仅保存草稿，不自动确认或审批；采购数量必须为正整数）。未指定单价时自动参考供应商最近成交价或商品采购价。',
+      description: '准备新建采购订单草稿（仅保存草稿，不自动确认或审批）。按商品基本单位和数量精度填写，未指定单价时自动参考供应商最近成交价或商品采购价。',
       parameters: {
         type: 'object',
         properties: {
@@ -28,7 +28,7 @@ export function createPurchaseWriteTools() {
               type: 'object',
               properties: {
                 productId: { type: 'integer' },
-                qty: { type: 'integer', description: '正整数' },
+                qty: { type: 'number', description: '正数，仅允许小数的商品可填至多两位小数' },
                 unitPrice: { type: 'number', description: '可选采购单价' },
                 remark: { type: 'string' },
               },
@@ -51,8 +51,8 @@ export function createPurchaseWriteTools() {
         const priceAlerts = [];
         let totalCents = 0;
         for (const item of args.items) {
-          const prod = await client.get(`/api/products/${Number(item.productId)}`);
-          assertCleanResult(validateQty(item.qty, { allowDecimal: false, label: `${prod?.name || item.productId} 采购数量` }));
+          const prod = await loadOrderProduct(client, item.productId);
+          assertCleanResult(validateQty(item.qty, { allowDecimal: prod.allowDecimalQty, label: `${prod.name || item.productId} 采购数量` }));
           const prodUnit = String(prod?.unit || '个').trim();
           let unitPrice = item.unitPrice;
           let priceSource = '指定采购价';
@@ -146,6 +146,7 @@ export function createPurchaseWriteTools() {
                 { key: 'productName', label: '商品' },
                 { key: 'spec', label: '规格' },
                 { key: 'qty', label: '采购量', align: 'right' },
+                { key: 'unit', label: '单位' },
                 { key: 'unitPrice', label: '单价(元)', align: 'right' },
                 { key: 'lineAmountYuan', label: '小计(元)', align: 'right' },
                 { key: 'priceSource', label: '价格来源' },
@@ -192,23 +193,13 @@ export function createPurchaseWriteTools() {
             }],
           },
           warehouseIdsSnapshot: collectWarehouseIds(args.warehouseId),
-          preflightHash: computePreflightHash({
-            supplierId: payload.supplierId,
-            warehouseId: payload.warehouseId,
-            totalCents,
-            items: payload.items,
-          }),
+          preflightHash: computePreflightHash({ payload, totalCents }),
         };
       },
       async execute(client, _args, requestKey, preflightData) {
         return client.post('/api/purchase/', preflightData.payload, { requestKey });
       },
-      async verify(client, execResult) {
-        const id = execResult?.id;
-        if (!id) return { verified: false, reason: '返回缺少采购单 ID' };
-        const doc = await client.get(`/api/purchase/${id}`);
-        return { verified: true, id: doc?.id ?? id, orderNo: doc?.orderNo ?? null, status: doc?.status ?? null, route: `/purchase/${id}` };
-      },
+      ...documentVerification({ endpoint: '/api/purchase', route: id => '/purchase/' + id }),
     },
   ];
 }

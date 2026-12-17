@@ -66,6 +66,8 @@ export type AgentUiBlock =
 export interface AgentProposalPreview {
   title: string
   actionLabel?: string
+  issueToPda?: boolean
+  similarInBatch?: boolean
   summaryFields?: { label: string; value: string; emphasis?: boolean }[]
   table?: {
     columns: AgentTableColumn[]
@@ -97,6 +99,7 @@ export interface AgentProposal {
   status: AgentProposalStatus
   revision: number
   preview: AgentProposalPreview
+  redacted?: boolean
   expiresAt: string
   result?: Record<string, unknown> | null
   verification?: {

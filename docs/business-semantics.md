@@ -43,6 +43,7 @@
 - **采购退货出库独立队列与多箱逐箱核对（迁移 `329`）**：新增 `warehouse_task_return_verifications` 表与 `POST /api/warehouse-tasks/:id/verify-return-barcode`、`GET /api/warehouse-tasks/purchase-return-queue`；退货出库任务发运事务内经 `assertTaskReturnBoxVerificationClosure` 强校验全部锁定库存条码逐箱核实（否则 `409 RETURN_BOXES_UNVERIFIED`），PDA 新增 `/pda/purchase-return` 专用队列。
 - **其他出库与报废出库两段式（迁移 `330`/`331`）**：ERP 库存页由原直扣出库改为发起「其他出库申请」（`stock_outbound_orders`，零扣库），报废单 ERP 仅保留审批/驳回（移除「执行报废」）；仓库统一在 PDA `/pda/misc-outbound`（「其他报废出库」）逐箱扫描实际来源库存条码并经 `deductFromSpecificContainers` 落账，支持稳定 `X-Request-Key` 幂等重放。
 - **采购收货两段式全容器逐箱撤回（迁移 `332`）**：ERP「撤回收货」改为调用 `POST /api/inbound-tasks/:id/request-void` 标记待撤回（校验应付/锁定/调拨前置条件，不改容器与库存），支持 `cancel-void` 撤销申请；仓库在 PDA `/pda/inbound-void`（「收货撤回」）逐箱扫描该收货单下**全部未上架（status=4）与已上架（status=1）库存条码**（`POST /:id/void-verify-container`）核实无误后，再执行 `POST /:id/void-receipt` 作废容器并反冲应付（漏核任一箱返回 `409 INBOUND_VOID_BOXES_UNVERIFIED`）。
+- **小满普通盘点确认后直接下发**。历史工具名 `stockcheck.create_draft` 不改变实际结果。员工明确下发并核对仓库和抽盘商品后才能确认。只要求存草稿或范围不清时先询问。旧卡须刷新后再确认，不能按旧版草稿说明直接下发。拣货异常转盘点草稿仍是独立入口。
 - **盘点由电脑下发，仓库在 PDA 实盘、审批和落账**。电脑选择仓库和范围下发任务，也可核对、调整或取消尚未发出的草稿。任务下发后，电脑只查看进度和实际结果。未盘保持空值，只有现场明确确认盘零才记 0。历史手填接口返回 410。
 - **盘点审批仍然必需**。任务从草稿下发或直接创建后进入盘点中（1）。现场扫码完毕提交审批（`1→4`）。无论有无差异，有 `stockcheck.approve` 的人员在本仓 PDA 核对后批准（`4→5`）或驳回重盘（`4→1`）。批准不改库存，只有具备落账权限的作业人员执行 `submit`（`5→2`）时才调整容器与库存。盘盈新建的 `PENDING_PUTAWAY` 标签必须复扫确认。
 - **期初库存导入两段式核实（迁移 `333`）**：`POST /api/import/stock` 仅将 Excel 数据暂存至 `stock_init_batches` / `stock_init_items`（零容器、零库存写入）；仓库在 PDA `/pda/stock-init`（「期初核实」）按商品扫描已有条码或选库位建新标并复扫确认，全部核实后由 PDA 调用 `/complete` 正式落账。

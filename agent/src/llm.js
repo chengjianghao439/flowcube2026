@@ -17,8 +17,39 @@ export function isModelConfigured(overrides = {}) {
   return Boolean(cfg.baseUrl && cfg.apiKey && cfg.model);
 }
 
+function modelError(code = 'MODEL_INVALID_RESPONSE', message = '模型响应不完整，请稍后重试。') {
+  return Object.assign(new Error(message), { code, status: 502 });
+}
+
+function assertFinishReason(reason) {
+  if (reason != null && !['stop', 'tool_calls'].includes(reason)) {
+    throw modelError('MODEL_INCOMPLETE', '模型未完成本次回复，未执行本步工具。请缩小范围后重试。');
+  }
+}
+
+function validateCompletion(result, reason) {
+  assertFinishReason(reason);
+  if (reason === 'tool_calls' && !result.toolCalls.length) throw modelError();
+  if (!result.content.trim() && !result.toolCalls.length) throw modelError('MODEL_EMPTY_RESPONSE', '没有收到有效回复，请稍后重试。');
+  const ids = new Set();
+  for (const call of result.toolCalls) {
+    if (!call?.id || ids.has(call.id) || !call.function?.name || (call.type && call.type !== 'function')) throw modelError();
+    ids.add(call.id);
+  }
+  return result;
+}
+
+async function readJsonCompletion(res) {
+  let data;
+  try { data = await res.json(); } catch { throw modelError(); }
+  if (data?.error) throw modelError('MODEL_UPSTREAM_ERROR', '模型服务暂时不可用，请稍后重试。');
+  const choice = data?.choices?.[0];
+  return validateCompletion(normalizeMessagePayload(choice?.message, data?.usage), choice?.finish_reason);
+}
+
 function mergeToolCallDelta(acc, deltaCall) {
   const idx = Number.isInteger(deltaCall?.index) ? deltaCall.index : acc.length;
+  if (!deltaCall || idx < 0 || idx > acc.length) throw modelError();
   if (!acc[idx]) {
     acc[idx] = {
       id: deltaCall?.id || `call_${idx}`,
@@ -59,6 +90,7 @@ async function singleStreamAttempt({
   totalTimeoutMs,
 }) {
   const ctrl = new AbortController();
+  let reader;
   let gotFirstByte = false;
   let firstByteTimedOut = false;
 
@@ -95,12 +127,8 @@ async function singleStreamAttempt({
     });
 
     if (!res.ok) {
-      let detail = '';
-      try {
-        const bodyText = await res.text();
-        detail = bodyText.slice(0, 300);
-      } catch { /* ignore */ }
-      const err = new Error(`模型服务返回 ${res.status}${detail ? `：${detail}` : ''}`);
+      await res.body?.cancel().catch(() => {});
+      const err = new Error(`模型服务返回 ${res.status}，请稍后重试。`);
       err.status = res.status >= 500 ? 503 : res.status;
       err.code = 'MODEL_UPSTREAM_ERROR';
       err.retryable = res.status >= 500 || res.status === 429 || res.status === 408;
@@ -111,32 +139,42 @@ async function singleStreamAttempt({
     if (!contentType.includes('text/event-stream') || !res.body) {
       gotFirstByte = true;
       clearTimeout(firstByteTimer);
-      const data = await res.json();
-      const message = data?.choices?.[0]?.message;
-      const out = normalizeMessagePayload(message, data?.usage);
+      const out = await readJsonCompletion(res);
       if (out.reasoningContent) onReasoningDelta?.(out.reasoningContent);
       if (out.content) onTextDelta?.(out.content);
       return out;
     }
 
-    const reader = res.body.getReader();
+    reader = res.body.getReader();
     const decoder = new TextDecoder('utf-8');
     let buffer = '';
     let content = '';
     let reasoningContent = '';
     const toolCalls = [];
     let usage = null;
+    let receivedDone = false;
+    let finishReason = null;
 
     const processLine = (rawLine) => {
       const line = rawLine.trim();
-      if (!line || line.startsWith(':')) return;
+      if (receivedDone || !line || line.startsWith(':')) return;
+      if (/^event:\s*error$/i.test(line)) throw modelError('MODEL_UPSTREAM_ERROR', '模型服务中断，请稍后重试。');
       if (!line.startsWith('data:')) return;
       const rawData = line.slice(5).trim();
-      if (!rawData || rawData === '[DONE]') return;
+      if (!rawData) return;
+      if (rawData === '[DONE]') {
+        receivedDone = true;
+        return;
+      }
       let chunk;
-      try { chunk = JSON.parse(rawData); } catch { return; }
+      try { chunk = JSON.parse(rawData); } catch { throw modelError(); }
+      if (chunk?.error) throw modelError('MODEL_UPSTREAM_ERROR', '模型服务中断，请稍后重试。');
       if (chunk?.usage) usage = chunk.usage;
       const choice = chunk?.choices?.[0];
+      if (choice?.finish_reason != null) {
+        assertFinishReason(choice.finish_reason);
+        finishReason = choice.finish_reason;
+      }
       const delta = choice?.delta;
       if (!delta) return;
       const rDelta = typeof delta.reasoning_content === 'string'
@@ -155,7 +193,7 @@ async function singleStreamAttempt({
       }
     };
 
-    while (true) {
+    while (!receivedDone) {
       const { value, done } = await reader.read();
       if (done) break;
       if (!gotFirstByte) {
@@ -172,7 +210,8 @@ async function singleStreamAttempt({
       for (const line of buffer.split(/\r?\n/)) processLine(line);
     }
 
-    return {
+    if (!receivedDone && !finishReason) throw modelError('MODEL_INCOMPLETE');
+    return validateCompletion({
       content,
       reasoningContent,
       toolCalls: toolCalls.filter(Boolean),
@@ -181,8 +220,9 @@ async function singleStreamAttempt({
         outputTokens: Number(usage.completion_tokens || 0),
         totalTokens: Number(usage.total_tokens || 0),
       } : null,
-    };
+    }, finishReason);
   } catch (err) {
+    if (signal?.aborted) throw Object.assign(new Error('请求已取消'), { name: 'AbortError' });
     if (!gotFirstByte && !signal?.aborted) {
       err.retryableBeforeFirstByte = firstByteTimedOut || err?.retryable || err?.name === 'TypeError' || err?.code === 'ECONNRESET';
     }
@@ -191,6 +231,10 @@ async function singleStreamAttempt({
     clearTimeout(firstByteTimer);
     clearTimeout(totalTimer);
     if (signal) signal.removeEventListener('abort', onExternalAbort);
+    if (reader) {
+      await reader.cancel().catch(() => {});
+      reader.releaseLock();
+    }
   }
 }
 
@@ -263,7 +307,7 @@ export async function streamModelCompletion({
  */
 export async function callFastModel({ messages, temperature = 0.1, signal, baseUrl, apiKey, model, fetchImpl, timeoutMs = 20000 } = {}) {
   const cfg = resolveCfg({ baseUrl, apiKey, model, fast: true });
-  if (!cfg.baseUrl || !cfg.apiKey || !cfg.model) return null;
+  if (signal?.aborted || !cfg.baseUrl || !cfg.apiKey || !cfg.model) return null;
   const doFetch = fetchImpl || fetch;
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
@@ -285,9 +329,12 @@ export async function callFastModel({ messages, temperature = 0.1, signal, baseU
         stream: false,
       }),
     });
-    if (!res.ok) return null;
-    const data = await res.json();
-    return normalizeMessagePayload(data?.choices?.[0]?.message, data?.usage);
+    if (!res.ok || signal?.aborted) {
+      await res.body?.cancel().catch(() => {});
+      return null;
+    }
+    const result = await readJsonCompletion(res);
+    return signal?.aborted || result.toolCalls.length ? null : result;
   } catch {
     return null;
   } finally {

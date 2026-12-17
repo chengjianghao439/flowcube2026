@@ -213,7 +213,9 @@
 
 2026-10-26 以来的历史评测设计可从 `git show 46a04fd8:docs/verification-commands.md` 的“小满接入与回归”查阅。复验跨班交接、续办、部分核销、改归或撤权时，按现行权限准备合成单据，逐笔核对原单、剩余金额、实际写入次数和回执。旧报告不代表现行套件仍逐项覆盖。
 
-`npm --prefix frontend run test:unit -- src/components/agent/AgentWorkspace.test.tsx src/router/assistant.test.ts` 验证实际大页面、当前用户任务恢复、候选选择、改量唯一预览、账户选择、两段确认、旧版本回读、未知结果、读取失败与登录会话隔离；这些文件也由 Tests CI 原前端全量单测入口覆盖。前端另执行 lint、`./frontend/node_modules/.bin/tsc -p frontend/tsconfig.app.json --noEmit` 和 build；路由/KeepAlive/登录落地需补相关回归，UI 约定由 `test:frontend-conventions` 校验。真实模型、本地 API/GUI 和未验范围见 `local-preview-acceptance.md`。
+运行 `npm --prefix frontend run test:unit -- src/components/agent src/components/shared/XiaomanDesktopPet.test.tsx src/router/assistant.test.ts`，核对导航、授权、会话切换与迟到回调、长记录滚动和焦点、确认卡与部分失败、原单核验及桌面入口。流式会话与登录切换另跑 `src/api/assistant.stream.test.ts`。前端另执行 lint、`./frontend/node_modules/.bin/tsc -p frontend/tsconfig.app.json --noEmit` 和 build。UI 约定由 `test:frontend-conventions` 校验。本地 API 和浏览器验收见[本地预览与验收](local-preview-acceptance.md)。
+
+`node agent/eval/run-offline-eval.mjs` 使用合成输入与模拟模型，核对工具参数、授权、动作与回执。另用 `npm run test:agent` 中的 `v2-loop-integrity.test.js`、`v2-proposal-integrity.test.js`、`v2-session-integrity.test.js` 复查中断、版本、权限、上下文压缩和多次恢复。离线结果不衡量真实模型的自由语言理解、延迟或计费。
 
 `npm --prefix frontend run test:unit -- src/api/assistant.test.ts src/api/client.refresh.test.ts` 使用真实 Axios 与合成 adapter，核对浏览器相对 API、Electron 绝对 API、原确认同服务器续期、网络失败不改址重放、换服务器/换用户的迟到结果及旧服务器401不续期或登出。组件另覆盖传输状态0进入原任务恢复。修改共享续期边界后须运行前端全量单测；样式沿既有 `src/lib/textWrapping.test.ts`，不能新增标题截断豁免。
 

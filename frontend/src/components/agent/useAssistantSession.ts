@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { useAuthStore } from '@/store/authStore'
 import { useCompanyStore } from '@/store/companyStore'
 import { queryClient } from '@/lib/queryClient'
+import { batchApprovalItems, canBatchApprove } from './proposalActions'
 
 const XIAOMAN_ERP_QUERY_KEYS = [
   ['sale'],
@@ -81,8 +82,20 @@ export function useAssistantSession() {
 
   const abortRef = useRef<AbortController | null>(null)
   const contextEpochRef = useRef(0)
+  const listEpochRef = useRef(0)
   const prevAuthKeyRef = useRef(`${sessionGeneration}:${activeUserId ?? ''}`)
   const prevContextKeyRef = useRef(`${sessionGeneration}:${activeUserId ?? ''}:${companyId}`)
+
+  const cancelCurrent = useCallback(() => {
+    contextEpochRef.current += 1
+    abortRef.current?.abort()
+    abortRef.current = null
+  }, [])
+
+  useEffect(() => () => {
+    listEpochRef.current += 1
+    cancelCurrent()
+  }, [cancelCurrent])
 
   useEffect(() => {
     const nextAuthKey = `${sessionGeneration}:${activeUserId ?? ''}`
@@ -91,9 +104,9 @@ export function useAssistantSession() {
     const authChanged = prevAuthKeyRef.current !== nextAuthKey
     prevAuthKeyRef.current = nextAuthKey
     prevContextKeyRef.current = nextKey
-    contextEpochRef.current += 1
-    abortRef.current?.abort()
-    abortRef.current = null
+    cancelCurrent()
+    listEpochRef.current += 1
+    setLoadingSessions(false)
     setStreaming(false)
     setProposalBusyId(null)
     setDraft(EMPTY_DRAFT)
@@ -108,20 +121,21 @@ export function useAssistantSession() {
       setMessages([])
       setSessions([])
     }
-  }, [companyId, sessionGeneration, activeUserId])
+  }, [companyId, sessionGeneration, activeUserId, cancelCurrent])
 
   const sessionSearchRef = useRef(sessionSearch)
   sessionSearchRef.current = sessionSearch
 
   const refreshSessions = useCallback(async (keyword?: string) => {
+    const request = ++listEpochRef.current
     setLoadingSessions(true)
     try {
       const res = await listAssistantSessionsApi({ keyword: keyword ?? sessionSearchRef.current, limit: 50 })
-      setSessions(res.sessions || [])
+      if (listEpochRef.current === request) setSessions(res.sessions || [])
     } catch {
       // 忽略静默列表刷新失败
     } finally {
-      setLoadingSessions(false)
+      if (listEpochRef.current === request) setLoadingSessions(false)
     }
   }, [])
 
@@ -139,27 +153,40 @@ export function useAssistantSession() {
     void loadInitial()
   }, [loadInitial])
 
+  const readSession = useCallback(async (sessionId: string, epoch: number, signal?: AbortSignal) => {
+    const detail = await getAssistantSessionDetailApi(sessionId, signal)
+    if (contextEpochRef.current !== epoch || signal?.aborted || detail.session.id !== sessionId) return
+    setActiveSession(detail.session)
+    setMessages(detail.messages || [])
+    setProposals(detail.proposals || [])
+  }, [])
+
   const openSession = useCallback(async (sessionId: string) => {
-    abortRef.current?.abort()
+    cancelCurrent()
     const epoch = contextEpochRef.current
+    const ctrl = new AbortController()
+    abortRef.current = ctrl
     setError(null)
     setActiveSessionId(sessionId)
+    setActiveSession(null)
+    setMessages([])
+    setStreaming(false)
+    setProposalBusyId(null)
     setDraft(EMPTY_DRAFT)
     setProposals([])
     try {
-      const detail = await getAssistantSessionDetailApi(sessionId)
-      if (contextEpochRef.current !== epoch) return
-      setActiveSession(detail.session)
-      setMessages(detail.messages || [])
-      setProposals(detail.proposals || [])
+      await readSession(sessionId, epoch, ctrl.signal)
     } catch (err) {
       if (contextEpochRef.current !== epoch) return
       setError(err instanceof Error ? err.message : '加载对话失败')
+    } finally {
+      if (abortRef.current === ctrl) abortRef.current = null
     }
-  }, [])
+  }, [cancelCurrent, readSession])
 
   const startNewSession = useCallback(() => {
-    abortRef.current?.abort()
+    cancelCurrent()
+    setProposalBusyId(null)
     setError(null)
     setActiveSessionId(null)
     setActiveSession(null)
@@ -167,26 +194,28 @@ export function useAssistantSession() {
     setProposals([])
     setDraft(EMPTY_DRAFT)
     setStreaming(false)
-  }, [])
+  }, [cancelCurrent])
 
   const stopGeneration = useCallback(() => {
-    abortRef.current?.abort()
+    cancelCurrent()
     const epoch = contextEpochRef.current
+    if (proposalBusyId) {
+      invalidateXiaomanErpQueries()
+      setError('已停止接收回复。已提交的操作不会撤回，请核对卡片状态，不要重复提交。')
+    }
+    setProposalBusyId(null)
     setStreaming(false)
     setDraft(EMPTY_DRAFT)
     if (activeSessionId) {
       // 后端收到断链后会落库已流出的半截回答与工具中断占位，稍后回拉刷新保持视图一致
       setTimeout(() => {
         if (contextEpochRef.current !== epoch) return
-        getAssistantSessionDetailApi(activeSessionId).then(detail => {
-          if (contextEpochRef.current !== epoch) return
-          setActiveSession(detail.session)
-          setMessages(detail.messages || [])
-          setProposals(detail.proposals || [])
-        }).catch(() => {})
+        void readSession(activeSessionId, epoch).catch(() => {
+          if (contextEpochRef.current === epoch) setError('暂时无法刷新对话，请重新打开并核对操作结果。')
+        })
       }, 250)
     }
-  }, [activeSessionId])
+  }, [activeSessionId, cancelCurrent, proposalBusyId, readSession])
 
   const upsertProposal = useCallback((next: AgentProposal) => {
     setProposals(prev => {
@@ -244,8 +273,8 @@ export function useAssistantSession() {
 
   const sendMessage = useCallback(async (text: string, activeContext?: Record<string, unknown> | null) => {
     const trimmed = text.trim()
-    if (!trimmed || streaming) return false
-    const epoch = contextEpochRef.current
+    if (!trimmed || streaming || proposalBusyId) return false
+    const epoch = ++contextEpochRef.current
     setError(null)
     setStreaming(true)
     setDraft({ ...EMPTY_DRAFT, stepStatus: '正在连接小满…' })
@@ -270,19 +299,13 @@ export function useAssistantSession() {
       const sid = result.session?.id || activeSessionId
       if (sid) {
         setActiveSessionId(sid)
-        const detail = await getAssistantSessionDetailApi(sid)
+        await readSession(sid, epoch, ctrl.signal)
         if (contextEpochRef.current !== epoch) return false
-        setActiveSession(detail.session)
-        setMessages(detail.messages || [])
-        setProposals(detail.proposals || [])
       }
       if (contextEpochRef.current === epoch) await refreshSessions()
       return true
     } catch (err) {
-      if (contextEpochRef.current !== epoch) {
-        setMessages(prev => prev.filter(m => m.id !== optimisticUser.id))
-        return false
-      }
+      if (contextEpochRef.current !== epoch) return false
       if ((err as Error)?.name === 'AbortError') {
         return false
       }
@@ -296,11 +319,11 @@ export function useAssistantSession() {
         abortRef.current = null
       }
     }
-  }, [activeSessionId, buildStreamCallbacks, refreshSessions, streaming])
+  }, [activeSessionId, buildStreamCallbacks, proposalBusyId, readSession, refreshSessions, streaming])
 
   const approveProposal = useCallback(async (proposal: AgentProposal) => {
-    if (proposalBusyId || streaming) return
-    const epoch = contextEpochRef.current
+    if (proposalBusyId || streaming || proposal.redacted) return
+    const epoch = ++contextEpochRef.current
     setError(null)
     setProposalBusyId(proposal.id)
     setStreaming(true)
@@ -318,30 +341,20 @@ export function useAssistantSession() {
       if (res?.proposal) upsertProposal(res.proposal)
       invalidateXiaomanErpQueries()
       const sid = proposal.sessionId || activeSessionId
-      if (sid) {
-        const detail = await getAssistantSessionDetailApi(sid)
-        if (contextEpochRef.current !== epoch) return
-        setActiveSession(detail.session)
-        setMessages(detail.messages || [])
-        setProposals(detail.proposals || [])
-      }
+      if (sid) await readSession(sid, epoch, ctrl.signal)
       if (contextEpochRef.current === epoch) await refreshSessions()
     } catch (err) {
-      if ((err as Error)?.name !== 'AbortError') {
+      if (contextEpochRef.current === epoch && (err as Error)?.name !== 'AbortError') {
         const isInProgress = err instanceof AssistantRequestError && err.code === 'PROPOSAL_IN_PROGRESS'
         setError(isInProgress
           ? '该操作正在执行中，请勿重复提交，正在自动刷新最新结果…'
-          : (err instanceof Error ? err.message : '确认执行失败，请核对原状态'))
+          : `${err instanceof Error ? err.message : '未收到完整回复'}。请核对原操作状态，不要重复提交。`)
         const sid = proposal.sessionId || activeSessionId
         if (sid && contextEpochRef.current === epoch) {
           const reload = () => {
             if (contextEpochRef.current !== epoch) return
-            getAssistantSessionDetailApi(sid).then(d => {
-              if (contextEpochRef.current !== epoch) return
-              setActiveSession(d.session)
-              setMessages(d.messages || [])
-              setProposals(d.proposals || [])
-              if (isInProgress) setError(null)
+            readSession(sid, epoch).then(() => {
+              if (contextEpochRef.current === epoch && isInProgress) setError(null)
             }).catch(() => {})
           }
           if (isInProgress) setTimeout(reload, 1500)
@@ -356,12 +369,12 @@ export function useAssistantSession() {
         abortRef.current = null
       }
     }
-  }, [activeSessionId, buildStreamCallbacks, proposalBusyId, refreshSessions, streaming, upsertProposal])
+  }, [activeSessionId, buildStreamCallbacks, proposalBusyId, readSession, refreshSessions, streaming, upsertProposal])
 
   const batchApproveProposals = useCallback(async (targets: AgentProposal[]) => {
-    const pending = targets.filter(p => p.status === 'pending_confirm')
+    const pending = targets.filter(canBatchApprove)
     if (!pending.length || proposalBusyId || streaming) return
-    const epoch = contextEpochRef.current
+    const epoch = ++contextEpochRef.current
     setError(null)
     setProposalBusyId('batch')
     setStreaming(true)
@@ -370,7 +383,7 @@ export function useAssistantSession() {
     abortRef.current = ctrl
     try {
       const res = await streamBatchApproveProposals(
-        pending.map(p => ({ proposalId: p.id, revision: p.revision })),
+        batchApprovalItems(pending),
         buildStreamCallbacks(epoch),
         ctrl.signal,
       )
@@ -380,17 +393,13 @@ export function useAssistantSession() {
       }
       invalidateXiaomanErpQueries()
       const sid = pending[0].sessionId || activeSessionId
-      if (sid) {
-        const detail = await getAssistantSessionDetailApi(sid)
-        if (contextEpochRef.current !== epoch) return
-        setActiveSession(detail.session)
-        setMessages(detail.messages || [])
-        setProposals(detail.proposals || [])
-      }
+      if (sid) await readSession(sid, epoch, ctrl.signal)
       if (contextEpochRef.current === epoch) await refreshSessions()
     } catch (err) {
-      if ((err as Error)?.name !== 'AbortError') {
-        setError(err instanceof Error ? err.message : '批量确认失败，请逐项核对状态')
+      if (contextEpochRef.current === epoch && (err as Error)?.name !== 'AbortError') {
+        setError(`${err instanceof Error ? err.message : '批量确认中断'}。请逐项核对状态，不要重复提交。`)
+        invalidateXiaomanErpQueries()
+        await readSession(pending[0].sessionId, epoch, ctrl.signal).catch(() => {})
       }
     } finally {
       if (contextEpochRef.current === epoch) {
@@ -400,11 +409,11 @@ export function useAssistantSession() {
         abortRef.current = null
       }
     }
-  }, [activeSessionId, buildStreamCallbacks, proposalBusyId, refreshSessions, streaming, upsertProposal])
+  }, [activeSessionId, buildStreamCallbacks, proposalBusyId, readSession, refreshSessions, streaming, upsertProposal])
 
   const rejectProposal = useCallback(async (proposal: AgentProposal) => {
     if (proposalBusyId || streaming) return
-    const epoch = contextEpochRef.current
+    const epoch = ++contextEpochRef.current
     setError(null)
     setProposalBusyId(proposal.id)
     setStreaming(true)
@@ -422,16 +431,10 @@ export function useAssistantSession() {
       if (res?.proposal) upsertProposal(res.proposal)
       invalidateXiaomanErpQueries()
       const sid = proposal.sessionId || activeSessionId
-      if (sid) {
-        const detail = await getAssistantSessionDetailApi(sid)
-        if (contextEpochRef.current !== epoch) return
-        setActiveSession(detail.session)
-        setMessages(detail.messages || [])
-        setProposals(detail.proposals || [])
-      }
+      if (sid) await readSession(sid, epoch, ctrl.signal)
       if (contextEpochRef.current === epoch) await refreshSessions()
     } catch (err) {
-      if ((err as Error)?.name !== 'AbortError') {
+      if (contextEpochRef.current === epoch && (err as Error)?.name !== 'AbortError') {
         setError(err instanceof Error ? err.message : '取消操作失败')
       }
     } finally {
@@ -442,29 +445,30 @@ export function useAssistantSession() {
         abortRef.current = null
       }
     }
-  }, [activeSessionId, buildStreamCallbacks, proposalBusyId, refreshSessions, streaming, upsertProposal])
+  }, [activeSessionId, buildStreamCallbacks, proposalBusyId, readSession, refreshSessions, streaming, upsertProposal])
 
   const recoverProposal = useCallback(async (proposal: AgentProposal) => {
-    if (proposalBusyId) return
+    if (proposalBusyId || streaming || proposal.redacted) return
+    const epoch = ++contextEpochRef.current
+    const ctrl = new AbortController()
+    abortRef.current = ctrl
     setError(null)
     setProposalBusyId(proposal.id)
     try {
-      const res = await recoverProposalApi(proposal.id)
+      const res = await recoverProposalApi(proposal.id, ctrl.signal)
+      if (contextEpochRef.current !== epoch) return
       if (res?.proposal) upsertProposal(res.proposal)
+      invalidateXiaomanErpQueries()
       const sid = proposal.sessionId || activeSessionId
-      if (sid) {
-        const detail = await getAssistantSessionDetailApi(sid)
-        setActiveSession(detail.session)
-        setMessages(detail.messages || [])
-        setProposals(detail.proposals || [])
-      }
-      await refreshSessions()
+      if (sid) await readSession(sid, epoch, ctrl.signal)
+      if (contextEpochRef.current === epoch) await refreshSessions()
     } catch (err) {
-      setError(err instanceof Error ? err.message : '核对原结果失败')
+      if (contextEpochRef.current === epoch) setError(err instanceof Error ? err.message : '核对原结果失败')
     } finally {
-      setProposalBusyId(null)
+      if (contextEpochRef.current === epoch) setProposalBusyId(null)
+      if (abortRef.current === ctrl) abortRef.current = null
     }
-  }, [activeSessionId, proposalBusyId, refreshSessions, upsertProposal])
+  }, [activeSessionId, proposalBusyId, readSession, refreshSessions, streaming, upsertProposal])
 
   const renameSession = useCallback(async (sessionId: string, title: string) => {
     const clean = title.trim()

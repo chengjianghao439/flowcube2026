@@ -5,6 +5,7 @@ import { SoftStatusLabel } from '@/components/shared/StatusBadge'
 import type { StatusTone } from '@/lib/statusTone'
 import { toast } from '@/lib/toast'
 import type { AgentProposal } from './types'
+import { needsIssuePreview } from './proposalActions'
 
 interface ApprovalCardProps {
   proposal: AgentProposal
@@ -23,6 +24,8 @@ const STATUS_META: Record<string, { label: string; tone: StatusTone }> = {
   executing: { label: '执行中…', tone: 'active' },
   verifying: { label: '回查验证中…', tone: 'active' },
   result_unknown: { label: '结果待核对', tone: 'warning' },
+  unverified: { label: '已保存，待核验', tone: 'warning' },
+  hidden: { label: '明细已隐藏', tone: 'draft' },
   succeeded: { label: '已保存核验', tone: 'success' },
   failed: { label: '未成功', tone: 'danger' },
   rejected: { label: '已取消', tone: 'draft' },
@@ -53,7 +56,11 @@ export default function ApprovalCard({
     return () => clearTimeout(timer)
   }, [proposal.status, expiresMs, expired, now])
 
-  const badge = STATUS_META[expired ? 'expired' : proposal.status] || { label: proposal.status, tone: 'draft' as StatusTone }
+  const verified = !proposal.redacted && proposal.status === 'succeeded' && proposal.verification?.verified === true
+  const unverified = !proposal.redacted && proposal.status === 'succeeded' && !verified
+  const legacyIssue = !proposal.redacted && needsIssuePreview(proposal)
+  const status = proposal.redacted ? 'hidden' : unverified ? 'unverified' : expired ? 'expired' : proposal.status
+  const badge = STATUS_META[status] || { label: proposal.status, tone: 'draft' as StatusTone }
   const preview = proposal.preview || { title: proposal.toolName }
 
   const handleDownload = async (format: 'xlsx' | 'pdf') => {
@@ -89,7 +96,7 @@ export default function ApprovalCard({
       <div className="px-3.5 py-2.5 bg-muted/40 border-b border-border flex items-center justify-between gap-2">
         <div className="flex items-center gap-2 min-w-0">
           <ShieldCheck className="w-4 h-4 text-primary shrink-0" aria-hidden="true" />
-          <span className="font-semibold text-[13px] text-foreground break-words">{preview.title}</span>
+          <span className="min-w-0 font-semibold text-[13px] text-foreground break-words">{legacyIssue ? '盘点任务' : preview.title}</span>
           <span className="text-xs text-muted-foreground tabular-nums shrink-0">v{proposal.revision}</span>
         </div>
         <SoftStatusLabel label={badge.label} tone={badge.tone} className="shrink-0" />
@@ -164,20 +171,33 @@ export default function ApprovalCard({
           </div>
         )}
 
-        {proposal.error?.message && (
+        {legacyIssue && proposal.status === 'pending_confirm' && (
+          <div role="status" className="rounded-lg border border-warning/30 bg-warning/10 px-3 py-2 text-xs text-warning-ink">
+            普通盘点确认后立即下发到本仓 PDA，无法只存草稿。请先刷新下发预览，再决定是否确认。
+          </div>
+        )}
+
+        {!proposal.redacted && proposal.error?.message && proposal.status !== 'rejected' && (
           <div role="alert" className="flex items-start gap-2 rounded-lg border border-destructive/30 bg-destructive/10 px-2.5 py-2 text-xs text-destructive-ink">
             <XCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" aria-hidden="true" />
             <span>{proposal.error.message}</span>
           </div>
         )}
 
-        {proposal.status === 'succeeded' && (
+        {unverified && (
+          <div role="status" className="flex items-start gap-2 rounded-lg border border-warning/30 bg-warning/10 px-3 py-2 text-xs text-warning-ink">
+            <AlertTriangle className="w-4 h-4 shrink-0" aria-hidden="true" />
+            <span>系统已返回成功，原单尚未核验。请稍后重新核验或到业务页面核对，不要重复提交。</span>
+          </div>
+        )}
+
+        {verified && (
           <div className="flex items-center justify-between gap-2 rounded-lg border border-success/30 bg-success/10 px-3 py-2 text-xs text-success-ink">
             <span className="inline-flex items-center gap-1.5 font-medium">
               <CheckCircle2 className="w-4 h-4 shrink-0" aria-hidden="true" />
               <span>已通过极序事务校验并保存{verifiedNo ? `（单号：${verifiedNo}）` : ''}</span>
             </span>
-            {verifiedRoute && (
+            {verifiedRoute && onNavigate && (
               <button
                 type="button"
                 onClick={() => onNavigate?.(verifiedRoute)}
@@ -192,19 +212,19 @@ export default function ApprovalCard({
 
         <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-border/60">
           <div className="flex items-center gap-2 text-xs text-muted-foreground">
-            {proposal.status === 'pending_confirm' && !expired && (
+            {!proposal.redacted && proposal.status === 'pending_confirm' && !expired && (
               <span className="inline-flex items-center gap-1">
                 <Clock className="w-3 h-3" aria-hidden="true" />
-                <span>确认前系统将自动复核最新价格与权限</span>
+                <span>确认前会复核业务数据与权限</span>
               </span>
             )}
-            {expired && (
+            {expired && !proposal.redacted && (
               <span className="text-warning-ink font-medium">预览已过期，点击下方确认将自动按最新数据刷新版本</span>
             )}
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5">
-            {proposal.exportable && ['pending_confirm', 'succeeded'].includes(proposal.status) && (
+            {!proposal.redacted && proposal.exportable && (proposal.status === 'pending_confirm' || verified) && (
               <>
                 <button
                   type="button"
@@ -229,7 +249,7 @@ export default function ApprovalCard({
               </>
             )}
 
-            {['executing', 'verifying', 'result_unknown'].includes(proposal.status) && (
+            {!proposal.redacted && onRecover && (unverified || ['confirmed', 'executing', 'verifying', 'result_unknown'].includes(proposal.status)) && (
               <button
                 type="button"
                 disabled={busy}
@@ -237,13 +257,13 @@ export default function ApprovalCard({
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-warning text-warning-foreground hover:opacity-90 text-xs font-medium disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               >
                 {busy ? <Loader2 className="w-3.5 h-3.5 motion-safe:animate-spin" aria-hidden="true" /> : <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />}
-                <span>核对原执行结果（不重复提交）</span>
+                <span>{unverified ? '重新核验原单' : '核对原执行结果（不重复提交）'}</span>
               </button>
             )}
 
             {proposal.status === 'pending_confirm' && (
               <>
-                {onRevise && !compact && (
+                {!proposal.redacted && onRevise && !compact && (
                   <button
                     type="button"
                     disabled={busy}
@@ -254,23 +274,23 @@ export default function ApprovalCard({
                     <span>调整参数</span>
                   </button>
                 )}
-                <button
+                {onReject && <button
                   type="button"
                   disabled={busy}
                   onClick={() => onReject?.(proposal)}
                   className="px-3 py-1.5 rounded-lg border border-border bg-card hover:bg-muted/50 text-xs font-medium text-foreground disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 >
                   取消
-                </button>
-                <button
+                </button>}
+                {!proposal.redacted && onApprove && <button
                   type="button"
                   disabled={busy}
                   onClick={() => onApprove?.(proposal)}
                   className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-primary text-primary-foreground hover:opacity-95 text-xs font-medium disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 >
                   {busy && <Loader2 className="w-3.5 h-3.5 motion-safe:animate-spin" aria-hidden="true" />}
-                  <span>{expired ? '刷新并复核' : (preview.actionLabel || '确认执行')}</span>
-                </button>
+                  <span>{legacyIssue ? '刷新下发预览' : expired ? '刷新并复核' : (preview.actionLabel || '确认执行')}</span>
+                </button>}
               </>
             )}
           </div>

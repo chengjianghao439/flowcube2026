@@ -1,6 +1,6 @@
 import { validateQty, amountCents, formatYuan, computePreflightHash } from '../guards.js';
 import { qs } from './core-read.js';
-import { collectWarehouseIds, assertCleanResult } from './domain-write-shared.js';
+import { collectWarehouseIds, assertCleanResult, documentVerification, loadOrderProduct } from './domain-write-shared.js';
 
 export function createSaleWriteTools() {
   return [
@@ -53,8 +53,8 @@ export function createSaleWriteTools() {
         let totalCents = 0;
         const warehouseIds = [];
         for (const item of args.items) {
-          const prod = await client.get(`/api/products/${Number(item.productId)}`);
-          assertCleanResult(validateQty(item.qty, { allowDecimal: Boolean(prod?.allowDecimalQty ?? prod?.allow_decimal_qty ?? false), label: `${prod?.name || item.productId} 数量` }));
+          const prod = await loadOrderProduct(client, item.productId);
+          assertCleanResult(validateQty(item.qty, { allowDecimal: prod.allowDecimalQty, label: `${prod.name || item.productId} 数量` }));
           let unitPrice = item.unitPrice;
           let priceSource = '指定单价';
           if (unitPrice == null) {
@@ -151,12 +151,13 @@ export function createSaleWriteTools() {
           })),
         };
 
+        const warehouseSummary = [...new Set(payload.items.map(item => item.warehouseName))].join('、');
         const preview = {
           title: `新建销售订单草稿 · ${customer?.name || `客户#${args.customerId}`}`,
           actionLabel: '确认创建销售草稿',
           summaryFields: [
             { label: '客户', value: customer?.name || `#${args.customerId}` },
-            { label: '发货仓库', value: args.warehouseId ? (whMap.get(Number(args.warehouseId)) || `#${args.warehouseId}`) : '按行指定/默认' },
+            { label: '发货仓库', value: warehouseSummary },
             { label: '商品行数', value: `${resolvedLines.length} 行` },
             { label: '预计总额', value: `¥${formatYuan(totalCents)}`, emphasis: true },
           ],
@@ -165,11 +166,15 @@ export function createSaleWriteTools() {
               { key: 'productName', label: '商品' },
               { key: 'spec', label: '规格' },
               { key: 'qty', label: '数量', align: 'right' },
+              { key: 'unit', label: '单位' },
+              { key: 'warehouseName', label: '发货仓库' },
               { key: 'unitPrice', label: '单价(元)', align: 'right' },
               { key: 'lineAmountYuan', label: '小计(元)', align: 'right' },
               { key: 'priceSource', label: '价格来源' },
             ],
-            rows: resolvedLines,
+            rows: resolvedLines.map((line, index) => ({
+              ...line, warehouseId: payload.items[index].warehouseId, warehouseName: payload.items[index].warehouseName,
+            })),
           },
           alerts: (habitRes?.alerts || []).map(a => ({
             severity: a.severity === 'warning' ? 'warning' : 'info',
@@ -190,7 +195,7 @@ export function createSaleWriteTools() {
             remark: payload.remark || '',
             counterpartyLabel: '客户',
             counterpartyName: customer?.name || '',
-            warehouseName: args.warehouseId ? (whMap.get(Number(args.warehouseId)) || '') : '',
+            warehouseName: warehouseSummary,
             lines: resolvedLines.map(l => ({
               productCode: l.productCode,
               productName: l.productName,
@@ -213,30 +218,13 @@ export function createSaleWriteTools() {
           preview,
           exportModel,
           warehouseIdsSnapshot: collectWarehouseIds(defaultWhId, args.warehouseId, warehouseIds),
-          preflightHash: computePreflightHash({
-            customerId: payload.customerId,
-            warehouseId: payload.warehouseId ?? null,
-            totalCents,
-            lines: resolvedLines.map(l => ({ productId: l.productId, qty: l.qty, unitPrice: l.unitPrice, warehouseId: l.warehouseId })),
-          }),
+          preflightHash: computePreflightHash({ payload, totalCents }),
         };
       },
       async execute(client, _args, requestKey, preflightData) {
         return client.post('/api/sale/', preflightData.payload, { requestKey });
       },
-      async verify(client, execResult) {
-        const id = execResult?.id ?? execResult?.order?.id;
-        if (!id) return { verified: false, reason: '返回结果缺少订单 ID' };
-        const doc = await client.get(`/api/sale/${id}`);
-        return {
-          verified: true,
-          id: doc?.id ?? id,
-          orderNo: doc?.orderNo ?? execResult?.orderNo ?? null,
-          status: doc?.status ?? null,
-          totalAmount: doc?.totalAmount ?? null,
-          route: `/sale/${id}`,
-        };
-      },
+      ...documentVerification({ endpoint: '/api/sale', route: id => '/sale/' + id, nestedOrder: true, fields: ['totalAmount'] }),
     },
 
     {
@@ -490,10 +478,7 @@ export function createSaleWriteTools() {
       async execute(client, args, requestKey, preflightData) {
         return client.post(`/api/sale/${Number(args.saleOrderId)}/reserve`, preflightData.payload, { requestKey });
       },
-      async verify(client, _execResult, args) {
-        const doc = await client.get(`/api/sale/${Number(args.saleOrderId)}`);
-        return { verified: true, id: doc?.id, orderNo: doc?.orderNo, status: doc?.status, route: `/sale/${doc?.id}` };
-      },
+      ...documentVerification({ endpoint: '/api/sale', route: id => '/sale/' + id, existingOrder: true }),
     },
   ];
 }

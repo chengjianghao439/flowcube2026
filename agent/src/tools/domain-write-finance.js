@@ -1,5 +1,5 @@
 import { validateMoneyCents, toCents, formatYuan, computePreflightHash } from '../guards.js';
-import { assertCleanResult } from './domain-write-shared.js';
+import { assertCleanResult, documentVerification } from './domain-write-shared.js';
 
 function todayBeijing() {
   const now = new Date(Date.now() + 8 * 3600 * 1000);
@@ -107,12 +107,7 @@ export function createFinanceWriteTools() {
       async execute(client, _args, requestKey, preflightData) {
         return client.post('/api/finance/expense-claims', preflightData.payload, { requestKey });
       },
-      async verify(client, execResult) {
-        const id = execResult?.id;
-        if (!id) return { verified: false, reason: '返回缺少报销单 ID' };
-        const doc = await client.get(`/api/finance/expense-claims/${id}`);
-        return { verified: true, id: doc?.id ?? id, claimNo: doc?.claimNo ?? null, status: doc?.status ?? null, route: '/finance/expenses' };
-      },
+      ...documentVerification({ endpoint: '/api/finance/expense-claims', route: '/finance/expenses', numberField: 'claimNo' }),
     },
   ];
 }

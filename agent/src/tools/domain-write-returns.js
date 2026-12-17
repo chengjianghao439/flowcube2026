@@ -1,6 +1,6 @@
 import { validateQty, amountCents, formatYuan, computePreflightHash } from '../guards.js';
 import { qs } from './core-read.js';
-import { collectWarehouseIds, assertCleanResult } from './domain-write-shared.js';
+import { collectWarehouseIds, assertCleanResult, documentVerification } from './domain-write-shared.js';
 
 export function createReturnsWriteTools() {
   return [
@@ -370,20 +370,7 @@ export function createReturnsWriteTools() {
       async execute(client, _args, requestKey, preflightData) {
         return client.post('/api/returns/sale', preflightData.payload, { requestKey });
       },
-      async verify(client, execResult) {
-        const id = execResult?.id;
-        if (!id) return { verified: false, reason: '返回缺少退货单 ID' };
-        const doc = await client.get(`/api/returns/sale/${id}`);
-        return {
-          verified: true,
-          id: doc?.id ?? id,
-          returnNo: doc?.returnNo ?? null,
-          status: doc?.status ?? null,
-          totalAmount: doc?.totalAmount ?? null,
-          cashPolicy: doc?.cashPolicy ?? null,
-          route: `/returns/sale/${id}`,
-        };
-      },
+      ...documentVerification({ endpoint: '/api/returns/sale', route: id => '/returns/sale/' + id, numberField: 'returnNo', fields: ['totalAmount', 'cashPolicy'] }),
     },
   ];
 }

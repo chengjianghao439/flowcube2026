@@ -1,5 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type ClipboardEvent } from 'react'
 import { useNavigate } from 'react-router-dom'
+import { defaultRangeExtractor, useVirtualizer, type Range } from '@tanstack/react-virtual'
+import { useSectionActive } from '@/components/layout/SectionVisibilityContext'
+import { VIRTUAL_LIST_THRESHOLD } from '@/components/shared/VirtualTableBody'
 import {
   ArrowDown,
   Check,
@@ -34,6 +37,7 @@ import MessageText from './MessageText'
 import AgentBlocks from './AgentBlocks'
 import ToolTracePanel from './ToolTracePanel'
 import ApprovalCard from './ApprovalCard'
+import { batchApprovalLabel, batchApprovalNote, canBatchApprove } from './proposalActions'
 import MessageFeedbackBar from './MessageFeedbackBar'
 import HabitsDrawer from './HabitsDrawer'
 import AgentComposer from './AgentComposer'
@@ -79,10 +83,11 @@ function groupVisibleMessages(rawMessages: AgentMessage[]): {
       let ok = true
       let errMsg: string | null = null
       try {
-        const parsed = JSON.parse(m.content || '{}') as { ok?: boolean; error?: string }
-        if (parsed.ok === false) {
+        const parsed = JSON.parse(m.content || '{}') as { ok?: boolean; error?: string | { message?: unknown }; redacted?: boolean }
+        if (parsed.ok === false || parsed.redacted) {
           ok = false
-          errMsg = parsed.error || null
+          const message = typeof parsed.error === 'string' ? parsed.error : parsed.error?.message
+          errMsg = parsed.redacted ? '历史明细已隐藏' : typeof message === 'string' ? message : null
         }
       } catch { /* ignore */ }
       pendingTraces.push({
@@ -311,6 +316,39 @@ function WorkspaceInner() {
   }
 
   const visibleMessages = useMemo(() => groupVisibleMessages(messages), [messages])
+  const active = useSectionActive()
+  const virtual = visibleMessages.length >= VIRTUAL_LIST_THRESHOLD
+  const [focusedMessage, setFocusedMessage] = useState<number | string | null>(null)
+  const focusedIndex = useMemo(() => focusedMessage == null ? -1 : visibleMessages.findIndex(m =>
+    m.message.id === focusedMessage), [focusedMessage, visibleMessages])
+  const rangeExtractor = useCallback((range: Range) => {
+    const indexes = defaultRangeExtractor(range)
+    return focusedIndex < 0 || indexes.includes(focusedIndex) ? indexes : [...indexes, focusedIndex].sort((a, b) => a - b)
+  }, [focusedIndex])
+  const itemKey = useCallback((index: number) => visibleMessages[index].message.id, [visibleMessages])
+  const timeline = useVirtualizer<HTMLDivElement, HTMLDivElement>({
+    count: visibleMessages.length,
+    enabled: virtual,
+    getScrollElement: () => active ? scrollContainerRef.current : null,
+    getItemKey: itemKey,
+    rangeExtractor,
+    anchorTo: 'end',
+    estimateSize: () => 112,
+    overscan: 8,
+    gap: 20,
+  })
+  const measured = virtual ? timeline.getVirtualItems() : []
+  // 新会话尚未测量、切换到隐藏页时只保留末段。实测高度出来后按滚动位置挂载。
+  const renderIndexes = measured.length
+    ? measured.map(item => item.index)
+    : visibleMessages.slice(virtual ? -16 : 0).map((_, index, rows) => visibleMessages.length - rows.length + index)
+  const measuredReady = measured.length > 0
+  useEffect(() => { isNearBottomRef.current = true }, [activeSessionId])
+  useEffect(() => {
+    if (active && isNearBottomRef.current) {
+      bottomRef.current?.scrollIntoView?.({ behavior: 'auto', block: 'end' })
+    }
+  }, [activeSessionId, active, measuredReady])
 
   const lastUserPrompt = useMemo(() => {
     for (let i = visibleMessages.length - 1; i >= 0; i -= 1) {
@@ -340,7 +378,10 @@ function WorkspaceInner() {
     }
     const trailing: AgentProposal[] = []
     for (const p of proposals) {
-      if (p.messageId != null && validAnchors.has(p.messageId)) {
+      // 长会话的待办卡固定在末尾，早期消息卸载也能核对原操作。
+      const unresolved = ['pending_confirm', 'confirmed', 'executing', 'verifying', 'result_unknown'].includes(p.status)
+        || (p.status === 'succeeded' && p.verification?.verified !== true)
+      if (!(virtual && unresolved) && p.messageId != null && validAnchors.has(p.messageId)) {
         const list = byMsg.get(p.messageId) || []
         list.push(p)
         byMsg.set(p.messageId, list)
@@ -351,9 +392,9 @@ function WorkspaceInner() {
     return {
       proposalsByMsgId: byMsg,
       trailingProposals: trailing,
-      pendingBatch: proposals.filter(p => p.status === 'pending_confirm'),
+      pendingBatch: proposals.filter(canBatchApprove),
     }
-  }, [proposals, visibleMessages])
+  }, [proposals, visibleMessages, virtual])
 
   const renderSidebarBody = (closeMobile?: boolean) => (
     <>
@@ -600,7 +641,13 @@ function WorkspaceInner() {
               </div>
             ) : (
               <>
-                {visibleMessages.map(({ message, traces, anchorIds, prevUserText }, msgIdx) => {
+                <div
+                  className={measured.length ? 'relative' : 'space-y-5'}
+                  style={measured.length ? { height: timeline.getTotalSize() } : undefined}
+                >
+                {renderIndexes.map((msgIdx, position) => {
+                  const { message, traces, anchorIds, prevUserText } = visibleMessages[msgIdx]
+                  const item = measured[position]
                   const anchoredProposals = anchorIds.flatMap(aid => proposalsByMsgId.get(aid) || [])
                   const isLastAssistant = message.role === 'assistant' && msgIdx === visibleMessages.length - 1
                   const hasWideContent =
@@ -608,7 +655,17 @@ function WorkspaceInner() {
                     (Boolean(message.uiBlocks?.some(b => b.type === 'data_table' || b.type === 'kpi_cards')) ||
                       /\n\|[\s:-]+\|/.test(message.content || ''))
                   return (
-                    <div key={message.id} className="space-y-2.5">
+                    <div
+                      key={message.id}
+                      data-index={msgIdx}
+                      className="space-y-2.5"
+                      ref={item ? timeline.measureElement : undefined}
+                      style={item ? { position: 'absolute', width: '100%', top: 0, transform: `translateY(${item.start}px)` } : undefined}
+                      onFocusCapture={() => setFocusedMessage(message.id)}
+                      onBlurCapture={event => {
+                        if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) setFocusedMessage(null)
+                      }}
+                    >
                       {message.role === 'user' ? (
                         <div className="group flex items-start justify-end gap-2.5">
                           <div className="flex min-w-0 max-w-[78%] flex-col items-end gap-1">
@@ -700,6 +757,7 @@ function WorkspaceInner() {
                     </div>
                   )
                 })}
+                </div>
 
                 {trailingProposals.length > 0 && (
                   <div className="space-y-2.5 sm:pl-10">
@@ -721,7 +779,7 @@ function WorkspaceInner() {
                 {pendingBatch.length >= 2 && (
                   <div className="sm:ml-10 rounded-xl border border-warning/35 bg-warning/10 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
                     <span className="font-medium text-warning-ink">
-                      当前共有 {pendingBatch.length} 项待确认业务操作，可逐张核对，或确认无误后一键批量执行
+                      {batchApprovalNote(pendingBatch)}
                     </span>
                     <Button
                       type="button"
@@ -729,7 +787,7 @@ function WorkspaceInner() {
                       disabled={Boolean(proposalBusyId) || streaming}
                       onClick={() => void batchApproveProposals(pendingBatch)}
                     >
-                      一键全部确认（{pendingBatch.length} 项）
+                      {batchApprovalLabel(pendingBatch)}
                     </Button>
                   </div>
                 )}

@@ -11,6 +11,7 @@ import {
   X,
 } from 'lucide-react'
 import {
+  getAssistantSessionDetailApi,
   recoverProposalApi,
   streamAgentTurn,
   streamApproveProposal,
@@ -20,8 +21,9 @@ import {
 import MessageText from '@/components/agent/MessageText'
 import ToolTracePanel from '@/components/agent/ToolTracePanel'
 import ApprovalCard from '@/components/agent/ApprovalCard'
+import { batchApprovalItems, batchApprovalLabel, batchApprovalNote, canBatchApprove } from '@/components/agent/proposalActions'
 import AgentBlocks from '@/components/agent/AgentBlocks'
-import type { AgentProposal, AgentToolTrace, AgentUiBlock } from '@/components/agent/types'
+import type { AgentProposal, AgentToolTrace, AgentTurnResult, AgentUiBlock } from '@/components/agent/types'
 import xiaomanLogo from '@/assets/brand/xiaoman-logo.svg'
 import { usePermission } from '@/hooks/usePermission'
 import { PERMISSIONS } from '@/lib/permission-codes'
@@ -182,6 +184,27 @@ export function XiaomanDesktopPet() {
   const prevAuthKeyRef = useRef(`${sessionGeneration}:${activeUserId ?? ''}`)
   const prevContextKeyRef = useRef(`${sessionGeneration}:${activeUserId ?? ''}:${companyId}`)
 
+  const cancelCurrent = useCallback(() => {
+    contextEpochRef.current += 1
+    abortRef.current?.abort()
+    abortRef.current = null
+  }, [])
+
+  useEffect(() => cancelCurrent, [cancelCurrent])
+
+  const clearConversation = useCallback(() => {
+    cancelCurrent()
+    setBusy(false)
+    setSessionId(null)
+    setMessages([])
+    setProposals([])
+    setError(null)
+    setInput('')
+    setStepStatus(null)
+    setStreamText('')
+    setStreamTraces([])
+  }, [cancelCurrent])
+
   useEffect(() => {
     const nextAuthKey = `${sessionGeneration}:${activeUserId ?? ''}`
     const nextKey = `${nextAuthKey}:${companyId}`
@@ -189,9 +212,7 @@ export function XiaomanDesktopPet() {
     const authChanged = prevAuthKeyRef.current !== nextAuthKey
     prevAuthKeyRef.current = nextAuthKey
     prevContextKeyRef.current = nextKey
-    contextEpochRef.current += 1
-    abortRef.current?.abort()
-    abortRef.current = null
+    cancelCurrent()
     setBusy(false)
     setStepStatus(null)
     setStreamText('')
@@ -202,7 +223,7 @@ export function XiaomanDesktopPet() {
       setSessionId(null)
       setMessages([])
     }
-  }, [companyId, sessionGeneration, activeUserId])
+  }, [companyId, sessionGeneration, activeUserId, cancelCurrent])
 
   const upsertProposal = useCallback((next: AgentProposal) => {
     setProposals(prev => {
@@ -345,7 +366,11 @@ export function XiaomanDesktopPet() {
             setStreamTraces(finalTraces)
           },
           onUiBlock: b => { if (contextEpochRef.current === epoch) finalBlocks = [...finalBlocks, b] },
-          onProposalCreated: p => { if (contextEpochRef.current === epoch) upsertProposal(p) },
+          onProposalCreated: p => {
+            if (contextEpochRef.current !== epoch) return
+            setSessionId(p.sessionId)
+            upsertProposal(p)
+          },
           onProposalUpdated: p => { if (contextEpochRef.current === epoch) upsertProposal(p) },
         },
         ctrl.signal,
@@ -378,9 +403,39 @@ export function XiaomanDesktopPet() {
     }
   }, [buildPageContext, busy, input, sessionId, upsertProposal])
 
+  const applyContinuation = useCallback((continued?: AgentTurnResult | null) => {
+    if (!continued) return
+    for (const p of continued.proposals ?? (continued.proposal ? [continued.proposal] : [])) upsertProposal(p)
+    const message = continued.message
+    if (message?.content) {
+      setMessages(prev => [...prev, {
+        id: String(message.id || `a-${Date.now()}`), role: 'assistant', content: message.content, uiBlocks: continued.uiBlocks,
+      }])
+    }
+  }, [upsertProposal])
+
+  const refreshAfterInterruption = useCallback(async (sid: string, epoch: number, err: unknown) => {
+    if (contextEpochRef.current !== epoch) return
+    const reason = (err as Error)?.name === 'AbortError' ? '已停止接收回复' : (err instanceof Error ? err.message : '连接中断')
+    setError(`${reason}。请核对卡片状态，已提交的操作不会撤回，不要重复提交。`)
+    invalidateXiaomanErpQueries()
+    try {
+      const detail = await getAssistantSessionDetailApi(sid)
+      if (contextEpochRef.current === epoch && detail.session.id === sid) setProposals(detail.proposals || [])
+    } catch {
+      if (contextEpochRef.current === epoch) setError('暂时无法刷新状态。请在完整工作区核对原单，不要重复提交。')
+    }
+  }, [])
+
+  const callbacksForAction = useCallback((epoch: number) => ({
+    onProposalCreated: (p: AgentProposal) => { if (contextEpochRef.current === epoch) upsertProposal(p) },
+    onProposalUpdated: (p: AgentProposal) => { if (contextEpochRef.current === epoch) upsertProposal(p) },
+    onTextDelta: (delta: string) => { if (contextEpochRef.current === epoch) setStreamText(prev => prev + delta) },
+  }), [upsertProposal])
+
   const handleProposalAction = useCallback(async (action: 'approve' | 'reject' | 'recover', prop: AgentProposal) => {
-    if (busy) return
-    const epoch = contextEpochRef.current
+    if (busy || (prop.redacted && action !== 'reject')) return
+    const epoch = ++contextEpochRef.current
     const ctrl = new AbortController()
     abortRef.current = ctrl
     setError(null)
@@ -388,47 +443,18 @@ export function XiaomanDesktopPet() {
     setStepStatus(action === 'approve' ? '正在执行并核验…' : (action === 'recover' ? '正在核对原结果…' : '正在取消…'))
     setStreamText('')
     try {
-      if (action === 'recover') {
-        const res = await recoverProposalApi(prop.id, ctrl.signal)
-        if (contextEpochRef.current !== epoch) return
-        if (res.proposal) upsertProposal(res.proposal)
-        invalidateXiaomanErpQueries()
-      } else if (action === 'approve') {
-        const res = await streamApproveProposal(prop.id, { revision: prop.revision, resume: true }, {
-          onProposalUpdated: p => { if (contextEpochRef.current === epoch) upsertProposal(p) },
-          onTextDelta: delta => { if (contextEpochRef.current === epoch) setStreamText(prev => prev + delta) },
-        }, ctrl.signal)
-        if (contextEpochRef.current !== epoch) return
-        if (res.proposal) upsertProposal(res.proposal)
-        invalidateXiaomanErpQueries()
-        if (res.continued?.message?.content) {
-          setMessages(prev => [...prev, {
-            id: `a-${Date.now()}`,
-            role: 'assistant',
-            content: res.continued!.message!.content,
-            uiBlocks: res.continued!.uiBlocks,
-          }])
-        }
-      } else {
-        const res = await streamRejectProposal(prop.id, { resume: true }, {
-          onProposalUpdated: p => { if (contextEpochRef.current === epoch) upsertProposal(p) },
-          onTextDelta: delta => { if (contextEpochRef.current === epoch) setStreamText(prev => prev + delta) },
-        }, ctrl.signal)
-        if (contextEpochRef.current !== epoch) return
-        if (res.proposal) upsertProposal(res.proposal)
-        invalidateXiaomanErpQueries()
-        if (res.continued?.message?.content) {
-          setMessages(prev => [...prev, {
-            id: `a-${Date.now()}`,
-            role: 'assistant',
-            content: res.continued!.message!.content,
-          }])
-        }
-      }
+      const callbacks = callbacksForAction(epoch)
+      const res = action === 'recover'
+        ? await recoverProposalApi(prop.id, ctrl.signal)
+        : action === 'approve'
+          ? await streamApproveProposal(prop.id, { revision: prop.revision, resume: true }, callbacks, ctrl.signal)
+          : await streamRejectProposal(prop.id, { resume: true }, callbacks, ctrl.signal)
+      if (contextEpochRef.current !== epoch) return
+      if (res.proposal) upsertProposal(res.proposal)
+      invalidateXiaomanErpQueries()
+      applyContinuation(res.continued)
     } catch (err) {
-      if (contextEpochRef.current === epoch && (err as Error)?.name !== 'AbortError') {
-        setError(err instanceof Error ? err.message : '操作失败')
-      }
+      await refreshAfterInterruption(prop.sessionId, epoch, err)
     } finally {
       if (contextEpochRef.current === epoch) {
         setBusy(false)
@@ -437,12 +463,12 @@ export function XiaomanDesktopPet() {
       }
       if (abortRef.current === ctrl) abortRef.current = null
     }
-  }, [busy, upsertProposal])
+  }, [busy, upsertProposal, applyContinuation, callbacksForAction, refreshAfterInterruption])
 
+  const pending = useMemo(() => proposals.filter(canBatchApprove), [proposals])
   const handleBatchApprove = useCallback(async () => {
-    const pending = proposals.filter(p => p.status === 'pending_confirm')
     if (pending.length < 2 || busy) return
-    const epoch = contextEpochRef.current
+    const epoch = ++contextEpochRef.current
     const ctrl = new AbortController()
     abortRef.current = ctrl
     setError(null)
@@ -451,11 +477,8 @@ export function XiaomanDesktopPet() {
     setStreamText('')
     try {
       const res = await streamBatchApproveProposals(
-        pending.map(p => ({ proposalId: p.id, revision: p.revision })),
-        {
-          onProposalUpdated: p => { if (contextEpochRef.current === epoch) upsertProposal(p) },
-          onTextDelta: delta => { if (contextEpochRef.current === epoch) setStreamText(prev => prev + delta) },
-        },
+        batchApprovalItems(pending),
+        callbacksForAction(epoch),
         ctrl.signal,
       )
       if (contextEpochRef.current !== epoch) return
@@ -463,18 +486,9 @@ export function XiaomanDesktopPet() {
         if (item?.proposal) upsertProposal(item.proposal)
       }
       invalidateXiaomanErpQueries()
-      if (res?.continued?.message?.content) {
-        setMessages(prev => [...prev, {
-          id: `a-${Date.now()}`,
-          role: 'assistant',
-          content: res.continued!.message!.content,
-          uiBlocks: res.continued!.uiBlocks,
-        }])
-      }
+      applyContinuation(res?.continued)
     } catch (err) {
-      if (contextEpochRef.current === epoch && (err as Error)?.name !== 'AbortError') {
-        setError(err instanceof Error ? err.message : '批量确认失败')
-      }
+      await refreshAfterInterruption(pending[0].sessionId, epoch, err)
     } finally {
       if (contextEpochRef.current === epoch) {
         setBusy(false)
@@ -483,7 +497,7 @@ export function XiaomanDesktopPet() {
       }
       if (abortRef.current === ctrl) abortRef.current = null
     }
-  }, [busy, proposals, upsertProposal])
+  }, [busy, pending, upsertProposal, applyContinuation, callbacksForAction, refreshAfterInterruption])
 
   const handlePointerDown = (e: React.PointerEvent<HTMLButtonElement>) => {
     e.currentTarget.setPointerCapture(e.pointerId)
@@ -604,7 +618,7 @@ export function XiaomanDesktopPet() {
                 type="button"
                 title="清空当前对话"
                 aria-label="清空当前对话"
-                onClick={() => { setSessionId(null); setMessages([]); setProposals([]); setError(null) }}
+                onClick={clearConversation}
                 className="p-1.5 rounded-md hover:bg-primary-foreground/15 text-primary-foreground/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-foreground"
               >
                 <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
@@ -722,10 +736,10 @@ export function XiaomanDesktopPet() {
               />
             ))}
 
-            {proposals.filter(p => p.status === 'pending_confirm').length >= 2 && (
-              <div className="rounded-lg border border-warning/30 bg-warning/10 px-2.5 py-2 flex items-center justify-between gap-2 text-xs">
+            {pending.length >= 2 && (
+              <div className="rounded-lg border border-warning/30 bg-warning/10 px-2.5 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
                 <span className="text-warning-ink font-medium">
-                  共 {proposals.filter(p => p.status === 'pending_confirm').length} 项待确认
+                  {batchApprovalNote(pending)}
                 </span>
                 <button
                   type="button"
@@ -733,7 +747,7 @@ export function XiaomanDesktopPet() {
                   onClick={() => void handleBatchApprove()}
                   className="px-2.5 py-1 rounded bg-primary hover:opacity-95 text-primary-foreground font-medium disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 >
-                  一键全部确认
+                  {batchApprovalLabel(pending)}
                 </button>
               </div>
             )}

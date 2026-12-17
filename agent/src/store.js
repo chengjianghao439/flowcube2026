@@ -119,6 +119,9 @@ export function createMemorySessionStore() {
       const s = sessions.get(sessionId);
       if (!s || s.deletedAt || s.userId !== Number(userId)) throw failure(404, 'SESSION_NOT_FOUND', '会话不存在');
       const list = messages.get(sessionId) || [];
+      if (msg.role === 'tool' && msg.toolCallId && msg.metadata?.proposalId && list.some(m =>
+        m.role === 'tool' && m.userId === Number(userId) && m.toolCallId === msg.toolCallId
+        && m.metadata?.proposalId === msg.metadata.proposalId)) return null;
       const now = new Date().toISOString();
       const row = {
         id: nextMsgId++,
@@ -144,10 +147,16 @@ export function createMemorySessionStore() {
 
     async listMessages(sessionId, userId, { afterSeq = 0, limit = 500 } = {}) {
       const list = messages.get(sessionId) || [];
-      return list
-        .filter(m => m.userId === Number(userId) && m.seq > Number(afterSeq || 0))
-        .slice(0, limit)
+      // 内存消息每个会话从 1 连续编号，无需每次分页都重扫旧消息。
+      const start = Math.max(0, Number(afterSeq) || 0);
+      return list.slice(start, start + Number(limit))
+        .filter(m => m.userId === Number(userId) && m.seq > start)
         .map(clone);
+    },
+
+    async getLatestUserMessage(sessionId, userId) {
+      const row = messages.get(sessionId)?.findLast(m => m.userId === Number(userId) && m.role === 'user');
+      return row ? { id: row.id, content: row.content } : null;
     },
 
     async createProposal(data) {
@@ -215,6 +224,7 @@ export function createMemorySessionStore() {
             if (patch.preview !== undefined) currentProposal.preview = clone(patch.preview);
             if (patch.exportModel !== undefined) currentProposal.exportModel = clone(patch.exportModel);
             if (patch.preflightHash !== undefined) currentProposal.preflightHash = patch.preflightHash;
+            if (patch.warehouseIdsSnapshot !== undefined) currentProposal.warehouseIdsSnapshot = clone(patch.warehouseIdsSnapshot);
             if (patch.expiresAt !== undefined) currentProposal.expiresAt = patch.expiresAt instanceof Date ? patch.expiresAt.toISOString() : String(patch.expiresAt);
             if (patch.result !== undefined) currentProposal.result = clone(patch.result);
             if (patch.verification !== undefined) currentProposal.verification = clone(patch.verification);

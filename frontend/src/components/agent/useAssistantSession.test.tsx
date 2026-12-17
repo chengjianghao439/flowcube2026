@@ -14,12 +14,18 @@ const {
   listAssistantSessionsApiMock,
   getAssistantMeApiMock,
   getAssistantCapabilitiesApiMock,
+  recoverProposalApiMock,
+  streamApproveProposalMock,
+  streamBatchApproveProposalsMock,
 } = vi.hoisted(() => ({
   streamAgentTurnMock: vi.fn(),
   getAssistantSessionDetailApiMock: vi.fn(),
   listAssistantSessionsApiMock: vi.fn(),
   getAssistantMeApiMock: vi.fn(),
   getAssistantCapabilitiesApiMock: vi.fn(),
+  recoverProposalApiMock: vi.fn(),
+  streamApproveProposalMock: vi.fn(),
+  streamBatchApproveProposalsMock: vi.fn(),
 }))
 
 vi.mock('@/api/assistant', async () => {
@@ -31,6 +37,9 @@ vi.mock('@/api/assistant', async () => {
     listAssistantSessionsApi: listAssistantSessionsApiMock,
     getAssistantMeApi: getAssistantMeApiMock,
     getAssistantCapabilitiesApi: getAssistantCapabilitiesApiMock,
+    recoverProposalApi: recoverProposalApiMock,
+    streamApproveProposal: streamApproveProposalMock,
+    streamBatchApproveProposals: streamBatchApproveProposalsMock,
   }
 })
 
@@ -65,6 +74,7 @@ describe('useAssistantSession 切账套隔离旧确认卡（d8ee3a8 P2）', () =
   beforeEach(() => {
     ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
     vi.clearAllMocks()
+    getAssistantSessionDetailApiMock.mockReset()
     container = document.createElement('div')
     document.body.appendChild(container)
     root = createRoot(container)
@@ -87,6 +97,71 @@ describe('useAssistantSession 切账套隔离旧确认卡（d8ee3a8 P2）', () =
     })
     container.remove()
     vi.clearAllMocks()
+  })
+
+  async function mountSession() {
+    let hook!: ReturnType<typeof useAssistantSession>
+    function Harness() {
+      hook = useAssistantSession()
+      return null
+    }
+    await act(async () => { root.render(<Harness />) })
+    return () => hook
+  }
+
+  const detail = (id: string) => ({
+    session: { id }, messages: [{ id, role: 'assistant', content: id }],
+    proposals: [makeProposal({ id: 'card-' + id, sessionId: id })],
+  })
+
+  it('慢返回的旧会话详情不能覆盖新会话或新建对话', async () => {
+    const state = await mountSession()
+    for (const reset of [false, true]) {
+      let release!: (value: unknown) => void
+      getAssistantSessionDetailApiMock.mockReturnValueOnce(new Promise(resolve => { release = resolve }))
+      let old!: Promise<void>
+      await act(async () => { old = state().openSession('A') })
+      getAssistantSessionDetailApiMock.mockResolvedValueOnce(detail('B'))
+      await act(async () => { await state().openSession('B') })
+      if (reset) act(() => state().startNewSession())
+      await act(async () => { release(detail('A')); await old })
+      expect(state().activeSession?.id).toBe(reset ? undefined : 'B')
+      expect(state().messages.map(m => m.id)).toEqual(reset ? [] : ['B'])
+      expect(state().proposals.map(p => p.id)).toEqual(reset ? [] : ['card-B'])
+    }
+  })
+
+  it('切换会话会取消原单回查，晚到结果不能插入新会话', async () => {
+    const state = await mountSession()
+    getAssistantSessionDetailApiMock.mockImplementation(async (id: string) => detail(id))
+    await act(async () => { await state().openSession('A') })
+    let release!: (value: unknown) => void
+    recoverProposalApiMock.mockReturnValueOnce(new Promise(resolve => { release = resolve }))
+    let old!: Promise<void>
+    await act(async () => { old = state().recoverProposal(state().proposals[0]) })
+    const signal = recoverProposalApiMock.mock.calls[0][1] as AbortSignal | undefined
+    await act(async () => { await state().openSession('B') })
+    await act(async () => { release({ proposal: makeProposal({ sessionId: 'A', status: 'succeeded' }) }); await old })
+    expect(signal?.aborted).toBe(true)
+    expect(state().activeSession?.id).toBe('B')
+    expect(state().proposals.map(p => p.id)).toEqual(['card-B'])
+    expect(state().proposalBusyId).toBeNull()
+  })
+
+  it('批量排除已撤权卡，提交中断后回读已发项结果，不能把停止生成当成撤回', async () => {
+    const state = await mountSession()
+    getAssistantSessionDetailApiMock.mockResolvedValueOnce(detail('A'))
+    await act(async () => { await state().openSession('A') })
+    const first = makeProposal({ id: '1', sessionId: 'A' })
+    const hidden = { ...first, id: '2', redacted: true }
+    const second = { ...first, id: '3' }
+    streamBatchApproveProposalsMock.mockRejectedValueOnce(new Error('模拟断线'))
+    getAssistantSessionDetailApiMock.mockResolvedValueOnce({ ...detail('A'), proposals: [{ ...first, status: 'result_unknown' }, second] })
+    await act(async () => { await state().batchApproveProposals([first, hidden, second]) })
+    expect(streamBatchApproveProposalsMock.mock.calls[0][0]).toEqual([{ proposalId: '1', revision: 1 }, { proposalId: '3', revision: 1 }])
+    expect(state().proposals[0].status).toBe('result_unknown')
+    expect(state().error).toContain('核对')
+    expect(streamApproveProposalMock).not.toHaveBeenCalled()
   })
 
   it('账套 2 提案已渲染后切到账套 3，旧流中止且旧确认卡立即从界面移除，新提问正常完成；重开原对话按正式状态恢复', async () => {

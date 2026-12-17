@@ -3,6 +3,7 @@
 const { randomUUID } = require('node:crypto')
 const { pool } = require('../../config/db')
 const AppError = require('../../utils/AppError')
+const logger = require('../../utils/logger')
 const { LEGACY_OR_RESULT_UNKNOWN_SQL, ALIASED_PROTECTED_PROPOSAL_SQL } = require('./proposal-status-sql')
 
 function parseJson(value, fallback = null) {
@@ -250,6 +251,21 @@ function createMysqlSessionStore(dbPool = pool) {
           [sessionId, Number(userId)],
         )
         if (!sessionRows.length) throw new AppError('对话不存在', 404, 'SESSION_NOT_FOUND')
+        // 与插入共用会话行锁，避免并发回查重复回灌。不同轮次可复用 tool_call_id。
+        if (msg.role === 'tool' && msg.toolCallId && msg.metadata?.proposalId) {
+          const [existing] = await conn.query(
+            `SELECT id FROM ai_session_messages
+              WHERE session_id = ? AND user_id = ? AND role = 'tool' AND tool_call_id = ?
+                AND JSON_UNQUOTE(JSON_EXTRACT(metadata_json, '$.proposalId')) = ?
+              LIMIT 1`,
+            [sessionId, Number(userId), msg.toolCallId, msg.metadata.proposalId],
+          )
+          if (existing.length) {
+            await conn.commit()
+            committed = true
+            return null
+          }
+        }
         const [seqRows] = await conn.query(
           `SELECT COALESCE(MAX(seq), 0) AS max_seq FROM ai_session_messages WHERE session_id = ?`,
           [sessionId],
@@ -302,6 +318,26 @@ function createMysqlSessionStore(dbPool = pool) {
         [sessionId, Number(userId), Number(afterSeq || 0), safeLimit],
       )
       return rows.map(mapMessage)
+    },
+
+    async getLastMessageSeq(sessionId, userId) {
+      const [rows] = await dbPool.query(
+        `SELECT seq FROM ai_session_messages
+          WHERE session_id = ? AND user_id = ?
+          ORDER BY seq DESC LIMIT 1`,
+        [sessionId, Number(userId)],
+      )
+      return Number(rows[0]?.seq ?? 0)
+    },
+
+    async getLatestUserMessage(sessionId, userId) {
+      const [rows] = await dbPool.query(
+        `SELECT id, content FROM ai_session_messages
+          WHERE session_id = ? AND user_id = ? AND role = 'user'
+          ORDER BY seq DESC LIMIT 1`,
+        [sessionId, Number(userId)],
+      )
+      return rows.length ? { id: Number(rows[0].id), content: rows[0].content } : null
     },
 
     async createProposal(data) {
@@ -387,6 +423,7 @@ function createMysqlSessionStore(dbPool = pool) {
           if (patch.preview !== undefined) { setClauses.push('preview_json = ?'); params.push(toJsonParam(patch.preview)) }
           if (patch.exportModel !== undefined) { setClauses.push('export_model_json = ?'); params.push(toJsonParam(patch.exportModel)) }
           if (patch.preflightHash !== undefined) { setClauses.push('preflight_hash = ?'); params.push(patch.preflightHash) }
+          if (patch.warehouseIdsSnapshot !== undefined) { setClauses.push('warehouse_ids_snapshot_json = ?'); params.push(toJsonParam(patch.warehouseIdsSnapshot)) }
           if (patch.expiresAt !== undefined) { setClauses.push('expires_at = ?'); params.push(toMysqlDateTime(patch.expiresAt)) }
           if (patch.result !== undefined) { setClauses.push('result_json = ?'); params.push(toJsonParam(patch.result)) }
           if (patch.verification !== undefined) { setClauses.push('verification_json = ?'); params.push(toJsonParam(patch.verification)) }
@@ -438,8 +475,14 @@ function createMysqlSessionStore(dbPool = pool) {
             entry.errorMessage ? String(entry.errorMessage).slice(0, 400) : null,
           ],
         )
-      } catch {
-        // 审计写入失败不阻断主业务，但调用方仍可通过日志观测
+      } catch (error) {
+        // 不阻塞主业务。驱动的异常文本可能含完整 SQL 和用户输入，只记录定位所需的标识。
+        logger.warn('小满工具审计写入失败', {
+          sessionId: entry.sessionId ?? null,
+          proposalId: entry.proposalId ?? null,
+          userId: Number(entry.userId || 0),
+          dbCode: /^[A-Z0-9_]{1,64}$/.test(error?.code) ? error.code : 'UNKNOWN',
+        }, 'Assistant')
       }
     },
 

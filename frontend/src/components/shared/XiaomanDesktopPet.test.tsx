@@ -1,0 +1,110 @@
+// @vitest-environment jsdom
+import { act } from 'react'
+import { createRoot, type Root } from 'react-dom/client'
+import { MemoryRouter } from 'react-router-dom'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import XiaomanDesktopPet from './XiaomanDesktopPet'
+import { useXiaomanPetStore } from '@/store/xiaomanPetStore'
+import type { AgentStreamCallbacks } from '@/api/assistant'
+
+const api = vi.hoisted(() => ({
+  streamAgentTurn: vi.fn(),
+  streamApproveProposal: vi.fn(),
+  streamBatchApproveProposals: vi.fn(),
+  streamRejectProposal: vi.fn(),
+  recoverProposalApi: vi.fn(),
+  getAssistantSessionDetailApi: vi.fn(),
+}))
+
+vi.mock('@/api/assistant', () => api)
+vi.mock('@/hooks/usePermission', () => ({ usePermission: () => ({ can: () => true }) }))
+vi.mock('@/router/routeDefinitions', () => ({ resolveRouteTitle: () => '模拟工作页' }))
+vi.mock('@/router/workspaceRouteMeta', () => ({ buildWorkspaceTabRegistrationFromPath: vi.fn() }))
+vi.mock('@/store/workspaceStore', () => ({ useWorkspaceStore: () => vi.fn() }))
+vi.mock('@/components/shared/UserAvatar', () => ({ UserAvatar: () => null }))
+
+const original = {
+  id: 'card-1', sessionId: 'session-1', toolName: 'sale.create_draft', status: 'pending_confirm', revision: 1,
+  preview: { title: '第一张模拟卡', actionLabel: '确认模拟单' },
+}
+const followUp = { ...original, id: 'card-2', preview: { title: '新确认卡', actionLabel: '确认第二张单' } }
+const button = (label: string) => {
+  const el = [...document.querySelectorAll('button')].find(b => b.getAttribute('aria-label') === label || b.textContent === label)
+  if (!el) throw new Error('缺少操作按钮 ' + label)
+  return el
+}
+
+describe('小满随行窗口操作状态', () => {
+  let container: HTMLDivElement
+  let root: Root
+  beforeEach(async () => {
+    ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
+    vi.resetAllMocks()
+    useXiaomanPetStore.setState({ panelOpen: true, petEnabled: true })
+    container = document.createElement('div')
+    document.body.appendChild(container)
+    root = createRoot(container)
+    await act(async () => { root.render(<MemoryRouter><XiaomanDesktopPet /></MemoryRouter>) })
+  })
+  afterEach(async () => {
+    await act(async () => { root.unmount() })
+    container.remove()
+    useXiaomanPetStore.setState({ panelOpen: false })
+  })
+
+  it('清空对话会取消旧流，后到信息不能恢复旧会话', async () => {
+    let release!: (value: unknown) => void
+    api.streamAgentTurn.mockReturnValueOnce(new Promise(resolve => { release = resolve }))
+    await act(async () => { button('看看今天有哪些待办和异常').click() })
+    const [, callbacks, signal] = api.streamAgentTurn.mock.calls[0] as [unknown, AgentStreamCallbacks, AbortSignal]
+    await act(async () => { button('清空当前对话').click() })
+    await act(async () => {
+      callbacks.onTextDelta?.('过期增量')
+      release({ session: { id: 'session-1' }, message: { content: '旧会话结果' }, proposals: [original] })
+    })
+    expect(signal.aborted).toBe(true)
+    expect(document.body.textContent).not.toMatch(/旧会话结果|过期增量|第一张模拟卡/)
+  })
+
+  it('确认后接续请求生成新卡，窗口同时保留原单核验结果', async () => {
+    api.streamAgentTurn.mockResolvedValueOnce({ session: { id: 'session-1' }, proposals: [original] })
+    api.streamApproveProposal.mockResolvedValueOnce({
+      proposal: { ...original, status: 'succeeded', verification: { verified: true } },
+      continued: { message: { content: '继续办理' }, proposals: [followUp] },
+    })
+    await act(async () => { button('看看今天有哪些待办和异常').click() })
+    await act(async () => { button('确认模拟单').click() })
+    expect(document.body.textContent).toContain('已保存核验')
+    expect(document.body.textContent).toContain('新确认卡')
+  })
+
+  it('同轮两张相同操作清楚提醒，明确确认后保留两项', async () => {
+    const next = { ...followUp, preview: { ...followUp.preview, similarInBatch: true } }
+    api.streamAgentTurn.mockResolvedValueOnce({ session: { id: 'session-1' }, proposals: [original, next] })
+    api.streamBatchApproveProposals.mockResolvedValueOnce({ results: [] })
+    await act(async () => { button('看看今天有哪些待办和异常').click() })
+    expect(document.body.textContent).toContain('相同')
+    await act(async () => { button('分别确认 2 项').click() })
+    expect(api.streamBatchApproveProposals.mock.calls[0][0]).toEqual([
+      { proposalId: 'card-1', revision: 1 }, { proposalId: 'card-2', revision: 1, acknowledgeRepeat: true },
+    ])
+  })
+
+  it('批量中断后仅刷新状态，已撤权卡不入批，结果未知只允许回查', async () => {
+    const issue = { ...followUp, toolName: 'stockcheck.create_draft', preview: { ...followUp.preview, issueToPda: true } }
+    api.streamAgentTurn.mockResolvedValueOnce({
+      session: { id: 'session-1' }, proposals: [original, issue, { ...original, id: 'card-3', redacted: true }],
+    })
+    api.streamBatchApproveProposals.mockRejectedValueOnce(new Error('模拟断线'))
+    api.getAssistantSessionDetailApi.mockResolvedValueOnce({
+      session: { id: 'session-1' }, proposals: [{ ...original, status: 'result_unknown' }, issue],
+    })
+    await act(async () => { button('看看今天有哪些待办和异常').click() })
+    await act(async () => { button('确认 2 项，含 1 项盘点下发').click() })
+    expect(api.streamBatchApproveProposals.mock.calls[0][0]).toHaveLength(2)
+    expect(api.getAssistantSessionDetailApi).toHaveBeenCalledTimes(1)
+    expect(document.body.textContent).toContain('核对原执行结果')
+    expect(document.body.textContent).not.toContain('确认模拟单')
+    expect(api.streamApproveProposal).not.toHaveBeenCalled()
+  })
+})
