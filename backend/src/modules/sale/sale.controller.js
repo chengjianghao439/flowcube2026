@@ -2,7 +2,7 @@ const svc = require('./sale.service')
 const { successResponse } = require('../../utils/response')
 const { getOperatorFromRequest } = require('../../utils/operator')
 const { extractRequestKey } = require('../../utils/requestKey')
-const list   = async(req,res,next)=>{ try{return successResponse(res,await svc.findAll({page:+req.query.page||1,pageSize:+req.query.pageSize||20,focus:req.query.focus==='pending'?'pending':null,keyword:req.query.keyword||'',status:req.query.status?+req.query.status:null,productId:req.query.productId?+req.query.productId:null,customerId:req.query.customerId?+req.query.customerId:null,warehouseId:req.query.warehouseId?+req.query.warehouseId:null,startDate:req.query.startDate||null,endDate:req.query.endDate||null,remark:req.query.remark||null,operatorId:req.query.operatorId?+req.query.operatorId:null,scopeWarehouseIds:req.user?.warehouseIds??null}),'查询成功')}catch(e){next(e)} }
+const list   = async(req,res,next)=>{ try{return successResponse(res,await svc.findAll({...require('../../utils/pagination').listPagination(req.query),focus:req.query.focus==='pending'?'pending':null,keyword:req.query.keyword||'',status:req.query.status?+req.query.status:null,productId:req.query.productId?+req.query.productId:null,customerId:req.query.customerId?+req.query.customerId:null,warehouseId:req.query.warehouseId?+req.query.warehouseId:null,startDate:req.query.startDate||null,endDate:req.query.endDate||null,remark:req.query.remark||null,operatorId:req.query.operatorId?+req.query.operatorId:null,scopeWarehouseIds:req.user?.warehouseIds??null}),'查询成功')}catch(e){next(e)} }
 const detail = async (req, res, next) => {
   try {
     const { hasPermission } = require('../../middleware/auth')

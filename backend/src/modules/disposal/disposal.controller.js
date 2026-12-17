@@ -8,8 +8,7 @@ async function suggestions(req, res, next) {
   try {
     const q = req.query || {}
     const result = await svc.getSuggestions({
-      page: +q.page || 1,
-      pageSize: +q.pageSize || 50,
+      ...require('../../utils/pagination').listPagination(q, 50),
       keyword: q.keyword || '',
       warehouseId: q.warehouseId ? +q.warehouseId : null,
       staleDays: q.staleDays ? +q.staleDays : 90,
@@ -45,8 +44,7 @@ async function list(req, res, next) {
   try {
     const q = req.query || {}
     const result = await svc.findAll({
-      page: +q.page || 1,
-      pageSize: +q.pageSize || 20,
+      ...require('../../utils/pagination').listPagination(q),
       keyword: q.keyword || '',
       status: q.status ? +q.status : null,
       warehouseId: q.warehouseId ? +q.warehouseId : null,

@@ -11,8 +11,7 @@ async function list(req, res, next) {
   try {
     const { page, pageSize, keyword, hideDevelopment } = req.query
     const result = await usersService.findAll({
-      page: parseInt(page) || 1,
-      pageSize: parseInt(pageSize) || 20,
+      ...require('../../utils/pagination').listPagination({ page, pageSize }),
       keyword: keyword || '',
       hideDevelopment: hideDevelopment === '1',
     })

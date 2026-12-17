@@ -9,7 +9,7 @@ exports.list = async (req, res, next) => {
   try {
     const { page = 1, pageSize = 20, keyword = '', status, warehouseId, startDate, endDate } = req.query
     const data = await svc.findAll({
-      page: +page, pageSize: +pageSize, keyword,
+      ...require('../../utils/pagination').listPagination({ page, pageSize }), keyword,
       status: status ? +status : null,
       warehouseId: warehouseId ? +warehouseId : null,
       startDate: startDate || '',

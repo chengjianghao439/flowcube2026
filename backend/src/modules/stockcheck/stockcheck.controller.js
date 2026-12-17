@@ -4,7 +4,7 @@ const AppError = require('../../utils/AppError')
 const { successResponse } = require('../../utils/response')
 const { getOperatorFromRequest } = require('../../utils/operator')
 const { extractRequestKey } = require('../../utils/requestKey')
-const list    = async(req,res,next)=>{ try{const rawStatus=req.query.status;const status=rawStatus!==undefined&&rawStatus!==''?Number(rawStatus):null;return successResponse(res,await svc.findAll({page:+req.query.page||1,pageSize:+req.query.pageSize||20,keyword:req.query.keyword||'',status,warehouseId:req.query.warehouseId??null,scopeWarehouseIds:effectiveScopeOf(req)}),'查询成功')}catch(e){next(e)} }
+const list    = async(req,res,next)=>{ try{const rawStatus=req.query.status;const status=rawStatus!==undefined&&rawStatus!==''?Number(rawStatus):null;return successResponse(res,await svc.findAll({...require('../../utils/pagination').listPagination(req.query),keyword:req.query.keyword||'',status,warehouseId:req.query.warehouseId??null,scopeWarehouseIds:effectiveScopeOf(req)}),'查询成功')}catch(e){next(e)} }
 const detail  = async(req,res,next)=>{ try{return successResponse(res,await svc.findById(+req.params.id,effectiveScopeOf(req)),'查询成功')}catch(e){next(e)} }
 const create  = async(req,res,next)=>{ try{const op=getOperatorFromRequest(req);return successResponse(res,await svc.create({...req.body,operator:op,scopeWarehouseIds:req.user?.warehouseIds??null,requestKey:extractRequestKey(req)}),'创建成功',201)}catch(e){next(e)} }
 const update  = async(_req,_res,next)=>{ return next(new AppError('ERP 手填盘点实盘已关闭：所有实盘数必须由 PDA 扫码登记', 410, 'STOCKCHECK_MANUAL_QTY_DISABLED')) }

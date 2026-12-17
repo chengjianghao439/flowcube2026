@@ -406,6 +406,8 @@ C2仓库执行归还接点：`POST /scan-logs/cancel-return` 的kit分支用SO X
 
 ## 安全扫描后的分页与对账导出（2026-10-06）
 
+普通列表控制器通过 `listPagination` 读取解析器给出的原始 `page`、`pageSize`，不要先用 `parseInt` 截断、按真值回退或转成字符串。重复键、数组、对象、小数和非法数值返回 400。兼容能转换为安全整数的数字字符串、原有空值和零值回退，保留商品选择、报废建议、操作日志各自的默认页长。其余查询字段逐项处理，授权范围始终来自当前身份。
+
 普通列表用 `normalizePagination` 的同一份结果生成 SQL 的偏移量、行数和响应的 `pagination.page`、`pagination.pageSize`。省略和零值沿用第一页、每页 20 条的默认值，负整数归到 1，单次最多取 500 行。传入工具的非整数、非有限值、不安全整数和计算溢出的偏移量在执行分页 SQL 前返回 400。各接口原有参数解析仍有差异，不能用响应中的行数推测总数。打印列表和三类条码查询维持 `PRINT_PAGINATION_INVALID`，对账和其他专用列表保留更严的限制。
 
 回归见 `tests/security-scope-reconciliation-pagination.test.js` 和 `tests/security-print-remediation.test.js`，包括超大页长的真实生效值、非法参数、偏移量和原错误码。

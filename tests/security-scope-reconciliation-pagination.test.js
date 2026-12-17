@@ -200,3 +200,72 @@ for (const [source, ...methods] of listServices) {
     })
   }
 }
+
+const parseListQuery = createRequire(path.join(root, 'backend/package.json'))('express')().get('query parser fn')
+const controllerMethods = {
+  findAll: 'list', getSuggestions: 'suggestions', getStock: 'stock', getLogs: 'logs', getOverview: 'overview',
+  findForFinder: 'finder', findAllPR: 'listPR', findAllSR: 'listSR',
+}
+
+function listRequest(source, handler, pda) {
+  const { calls, service: controller } = listFixture(source)
+  async function request(raw) {
+    calls.length = 0
+    const req = { query: parseListQuery(raw), user: { userId: 712, warehouseIds: [6, 7] }, pda }
+    const res = {
+      status(code) { this.statusCode = code; return this },
+      json(data) { this.body = JSON.parse(JSON.stringify(data)) },
+    }
+    await controller[handler](req, res, err => { throw err })
+    assert.equal(res.statusCode, 200)
+    assert.equal(res.body.success, true)
+    return res.body.data.pagination
+  }
+  return { calls, request }
+}
+
+for (const [source, ...methods] of listServices) {
+  const controller = source.replace(/\.(service|query)$/, '.controller').replace(/returns-(purchase|sale)\./, 'returns.')
+  for (const method of methods) {
+    const handler = controllerMethods[method]
+    const label = controller + '.' + handler
+    test(label + ' 保留缺省页长、空串、零、负整数与页长上限', async () => {
+      const { calls, request } = listRequest(controller, handler)
+      const fallback = { suggestions: 50, finder: 15 }[handler] ?? 20
+      // 操作日志原来仅未传时用 30，显式传 0 或空串仍由普通分页回落到 20。
+      const defaultSize = source === 'oplogs/oplogs.service' ? 30 : fallback
+      for (const [query, page, pageSize] of [
+        ['', 1, defaultSize], ['page=&pageSize=', 1, fallback], ['page=%20&pageSize=%20', 1, fallback],
+        ['page=0&pageSize=0', 1, fallback], ['page=-3&pageSize=-2', 1, 1],
+        ['page=%2002%20&pageSize=015', 2, 15], ['page=2&pageSize=99999', 2, 500],
+      ]) {
+        assert.deepEqual(await request(query), { page, pageSize, total: 750 }, query)
+        const reads = calls.filter(q => /LIMIT\s+\?\s+OFFSET\s+\?/i.test(q.sql))
+        assert.equal(reads.length, 1)
+        assert.deepEqual(reads[0].params.slice(-2), [pageSize, (page - 1) * pageSize])
+      }
+    })
+
+    test(label + ' 拒绝小数、杂字符、重复参数、数组和无效范围，拒绝时不查询', async () => {
+      const { calls, request } = listRequest(controller, handler)
+      for (const field of ['page', 'pageSize']) {
+        for (const suffix of ['=2.5', '=x', '=2x', '=1e309', '=9007199254740992', '=2&' + field + '=3', '[]=2', '[id]=2']) {
+          const query = field + suffix
+          await assert.rejects(request(query), invalidPageError, query)
+          assert.equal(calls.length, 0, query)
+        }
+      }
+    })
+  }
+}
+
+test('普通分页不透传查询中的仓库授权，保留账号与 PDA 交集和显式筛选', async () => {
+  const { calls, request } = listRequest('racks/racks.controller', 'list', { warehouseId: 6 })
+  await request('page=2&pageSize=15&scopeWarehouseIds[]=8&keyword=A&zone=B')
+  assert.equal(calls.length, 2)
+  for (const { sql, params } of calls) {
+    assert.match(sql, /r\.warehouse_id IN \(\?\)/)
+    assert.deepEqual(params.filter(Array.isArray), [[6]])
+    assert.ok(params.includes('%A%') && params.includes('B'))
+  }
+})

@@ -2,7 +2,7 @@ const svc = require('./carriers.service')
 const binding = require('./carriers.binding').createBindingService({ pool: require('../../config/db').pool })
 const { successResponse } = require('../../utils/response')
 
-const list       = async (req, res, next) => { try { return successResponse(res, await svc.findAll({ page: +req.query.page||1, pageSize: +req.query.pageSize||20, keyword: req.query.keyword||'' })) } catch(e) { next(e) } }
+const list       = async (req, res, next) => { try { return successResponse(res, await svc.findAll({ ...require('../../utils/pagination').listPagination(req.query), keyword: req.query.keyword||'' })) } catch(e) { next(e) } }
 const listActive = async (req, res, next) => { try { return successResponse(res, await svc.findAllActive()) } catch(e) { next(e) } }
 const detail     = async (req, res, next) => { try { return successResponse(res, await svc.findById(+req.params.id)) } catch(e) { next(e) } }
 const create     = async (req, res, next) => { try { return successResponse(res, await svc.create(req.body), '创建成功', 201) } catch(e) { next(e) } }

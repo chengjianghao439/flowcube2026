@@ -7,6 +7,11 @@ function pageInteger(value, fallback) {
   return n || fallback
 }
 
+// 仅取普通列表的两个分页字段。先校验原值，服务层继续负责页长上限与安全偏移。
+function listPagination({ page, pageSize }, fallbackSize = 20) {
+  return { page: pageInteger(page, 1), pageSize: pageInteger(pageSize, fallbackSize) }
+}
+
 /**
  * 列表分页参数归一化：page ≥ 1、pageSize 夹到 [1, 500]。
  *
@@ -24,4 +29,4 @@ function normalizePagination({ page = 1, pageSize = 20 } = {}) {
   return { page: p, pageSize: ps, offset }
 }
 
-module.exports = { normalizePagination }
+module.exports = { normalizePagination, listPagination }

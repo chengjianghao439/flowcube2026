@@ -3,7 +3,7 @@ const { successResponse } = require('../../utils/response')
 const { hasPermission } = require('../../middleware/auth')
 const { PERMISSIONS } = require('../../constants/permissions')
 
-const list        = async (req, res, next) => { try { return successResponse(res, await svc.findAll({ page: parseInt(req.query.page)||1, pageSize: parseInt(req.query.pageSize)||20, keyword: req.query.keyword||'' }), '查询成功') } catch(e){next(e)} }
+const list        = async (req, res, next) => { try { return successResponse(res, await svc.findAll({ ...require('../../utils/pagination').listPagination(req.query), keyword: req.query.keyword||'' }), '查询成功') } catch(e){next(e)} }
 const listActive  = async (req, res, next) => { try { return successResponse(res, await svc.findAllActive(), '查询成功') } catch(e){next(e)} }
 const detail      = async (req, res, next) => { try { return successResponse(res, await svc.findById(+req.params.id), '查询成功') } catch(e){next(e)} }
 const performance = async (req, res, next) => {
