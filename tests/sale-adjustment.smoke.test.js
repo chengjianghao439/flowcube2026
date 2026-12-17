@@ -942,6 +942,7 @@ async function scenarioIntegrity(log, ctx, token) {
   log.assert('同仓多任务禁止执行期改单', multi.status === 409, JSON.stringify(multi.data))
   const [sum] = await dbQuery(ctx.pool, 'SELECT SUM(required_qty) AS qty FROM warehouse_task_items WHERE task_id IN (SELECT id FROM warehouse_tasks WHERE sale_order_id=?)', [splitId])
   log.assert('拒绝改单后任务合计仍为10', Number(sum.qty) === 10, JSON.stringify(sum))
+  await scenarioTargetTaskApproval(log, ctx, token, splitId, id)
 
   const creditId = await create()
   const [creditRow] = await dbQuery(ctx.pool, 'SELECT id FROM sale_order_items WHERE order_id=?', [creditId])
@@ -959,6 +960,74 @@ async function scenarioIntegrity(log, ctx, token) {
   } finally {
     await ctx.pool.query('UPDATE sale_customers SET credit_limit=NULL WHERE id=?', [ctx.customer.id])
   }
+}
+
+async function scenarioTargetTaskApproval(log, ctx, token, saleId, otherSaleId) {
+  const [target] = await dbQuery(ctx.pool,
+    `SELECT wt.id FROM warehouse_tasks wt JOIN warehouse_task_items wti ON wti.task_id = wt.id
+      WHERE wt.sale_order_id = ? AND wti.required_qty = 4`, [saleId])
+  const targetTaskId = Number(target.id)
+  const base = `/api/sale/${saleId}/adjustment-requests`
+  const submit = qty => ctx.http.post(base, {
+    token, headers: { 'X-Request-Key': randomRef('task-create') },
+    json: {
+      customerId: Number(ctx.customer.id), customerName: ctx.customer.name,
+      warehouseId: Number(ctx.warehouse.id), warehouseName: ctx.warehouse.name,
+      targetTaskId, items: itemsFrom(ctx.product, qty), changeReason: '只调整四件的子任务',
+    },
+  })
+  const report = reqId => ctx.http.post(`/api/warehouse-tasks/adjustment-requests/${reqId}/report-intercept`, {
+    token, headers: ctx.pdaHeaders({ 'X-Request-Key': randomRef('task-report') }), json: { interceptable: true },
+  })
+  const confirm = (reqId, key) => ctx.http.post(`${base}/${reqId}/confirm`, {
+    token, headers: { 'X-Request-Key': key }, json: {},
+  })
+  const unchanged = await submit(4)
+  log.assert('分批订单只比较目标任务，4→4 无需申请', unchanged.data?.code === 'SALE_ADJUSTMENT_NO_CHANGES', JSON.stringify(unchanged.data))
+
+  const first = await submit(5)
+  const firstId = Number(first.data?.data?.id)
+  const diff = first.data?.data?.diffSnapshot
+  log.assert('4+6 单独增加第一批，申请显示 4→5，整单 100→110',
+    first.ok && diff?.oldTotal === 100 && diff?.newTotal === 110 && diff?.items?.length === 1
+    && diff.items[0].oldQty === 4 && diff.items[0].newQty === 5 && diff.items[0].delta === 1,
+    JSON.stringify(first.data))
+  if (!first.ok) return
+  // 还原修复前已经写入的反向差异，确认时必须整笔回滚并允许撤回。
+  await ctx.pool.query(
+    'UPDATE sale_order_adjustment_requests SET diff_snapshot_json=? WHERE id=? AND sale_order_id=?',
+    [JSON.stringify({ ...diff, newTotal: 50, items: [{ ...diff.items[0], oldQty: 10, delta: -5, changeType: 'decrease' }] }), firstId, saleId],
+  )
+  log.assert('现场只回报截停，不直接变更订单', (await report(firstId)).ok)
+  const stale = await confirm(firstId, randomRef('task-stale'))
+  const [frozen] = await dbQuery(ctx.pool,
+    `SELECT r.status, wt.adjustment_requested_at, so.total_amount FROM sale_order_adjustment_requests r
+       JOIN warehouse_tasks wt ON wt.id = r.warehouse_task_id JOIN sale_orders so ON so.id = r.sale_order_id WHERE r.id=?`, [firstId])
+  log.assert('旧减量申请不能实际增量，原申请与挂起状态保留',
+    stale.status === 409 && stale.data?.code === 'SALE_ADJUSTMENT_SNAPSHOT_CHANGED'
+    && Number(frozen.status) === 5 && frozen.adjustment_requested_at && Number(frozen.total_amount) === 100, JSON.stringify(stale.data))
+  const cancelKey = randomRef('task-cancel')
+  const cancel = id => ctx.http.post(`/api/sale/${id}/adjustment-requests/${firstId}/cancel`, {
+    token, headers: { 'X-Request-Key': cancelKey }, json: {},
+  })
+  log.assert('原单撤回后可重复查询同键回执', (await cancel(saleId)).ok && (await cancel(saleId)).ok)
+  log.assert('其他销售单不能使用本次撤回回执', (await cancel(otherSaleId)).status === 404)
+
+  const second = await submit(5)
+  const secondId = Number(second.data?.data?.id)
+  log.assert('重新申请后可重新核查', second.ok && (await report(secondId)).ok)
+  const key = randomRef('task-confirm')
+  const result = await confirm(secondId, key)
+  const replay = await confirm(secondId, key)
+  log.assert('有效申请只生效一次，原确认回执可重放', result.ok && replay.ok && replay.data?.data?.id === secondId, JSON.stringify(result.data))
+  const [final] = await dbQuery(ctx.pool,
+    `SELECT so.total_amount, soi.quantity, soi.dispatched_qty, soi.reserved_qty, (
+        SELECT SUM(wti.required_qty) FROM warehouse_task_items wti JOIN warehouse_tasks wt ON wt.id = wti.task_id
+        WHERE wt.sale_order_id = so.id
+      ) AS required_qty FROM sale_orders so JOIN sale_order_items soi ON soi.order_id = so.id WHERE so.id=?`, [saleId])
+  log.assert('两批改单后的整单金额 110，数量、已派、预占和任务合计均为 11',
+    Number(final.total_amount) === 110 && [final.quantity, final.dispatched_qty, final.reserved_qty, final.required_qty].every(qty => Number(qty) === 11),
+    JSON.stringify(final))
 }
 
 // ── 场景 0：执行期改单必须经 PDA 仓库同意（防绕过 + 挂起 + 拒绝恢复 + 撤回恢复） ──

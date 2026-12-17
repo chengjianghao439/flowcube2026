@@ -20,6 +20,16 @@
 - **上架推荐三层优先级（`inbound-tasks.suggestion.js`）**：`getPutawaySuggestion` 升级为「① 本仓商品绑定货架/库位（主位优先，细化库位直推、整架绑定展开该货架下启用库位且优先同品聚集→空库位）→ ② 同商品已有在库库位（`same_product`）→ ③ 本仓空库位（`empty_location`）」；哪怕商品当前零库存，首次入库或断货补货上架仍能精准指路，扫码偏离仍走既有「连扫两次确认 + `deviatedFromSuggestion` 留痕」软引导。
 - **按商品找货与货架反查（`inventory.service.js`）**：`queryByProductKeyword` 改为以 `product_items` 为主体检索（支持 `P…`/商品条码/编码/货号/名称，零库存商品亦可查到本仓绑定货架/库位），返回 `bindings`、`totalQty`、`availableQty`、`lockedQty` 与在库容器明细；新增 `GET /api/inventory/query-by-rack` 支持扫货架码（`H…`/`RCK…`/编码）查看已绑商品与该货架全部在库容器；`queryByBarcode` 同步附带 `productBindings`。
 
+## 执行期单任务改单的数量、金额与申请回放
+
+普通销售单分批或多仓派发后，通过 `POST /api/sale/:id/adjustment-requests` 指定 `targetTaskId` 申请调整单个任务。PDA 只核查现场能否截停，ERP 依据可截停回报确认，执行期直调 `PUT /api/sale/:id/adjust` 仍被拒绝。以下规则也适用于旧客户端的单任务申请。
+
+- 差异数量以目标任务的实需数量为准。整单数量加上该任务的变化量后，仍须覆盖已出库数量。折扣和授信按调整后的整单金额校验，其他仓和未涉及的商品金额保留。例如原单 10 件，每件 10 元，分两批 4 件、6 件。第一批调为 5 件时，任务增加 1 件，整单合计 11 件、110 元。
+- 确认前重新计算差异。旧申请的商品、数量、价格、方向或整单金额与当前执行结果不一致时返回 `SALE_ADJUSTMENT_SNAPSHOT_CHANGED`，申请和任务继续挂起。由 ERP 撤回，重新申请并交 PDA 核查。已完成的同键回执通过当前范围校验后仍可回放。
+- ERP 查看改单历史、撤回或确认时核实销售单头、全体明细、申请和目标任务的仓库。原销售明细已删除时仍校验历史申请及任务仓。撤回先核实所属订单，再处理当前或历史请求键。PDA 按当前设备和账号可作业的仓库核查，保留原岗位限制。
+
+回归见 `tests/batch3-delivery-adjust-shortage.test.js`、`tests/sale-adjustment-approval.test.js` 和 `tests/sale-adjustment.smoke.test.js`。
+
 ## 2026-12-10 ERP 与 PDA 岗位职责闭环（改单 1A、期初审批、盘点权责拆分、下架 ERP 仓库发货）
 
 - **彻底下架 ERP「仓库发货」页面**：移除 `frontend/src/pages/warehouse-shipping/` 及路由注册，所有出库拍照、逐箱核对与确认出库统一由已确定作业仓的 PDA 在 `/pda/ship` 执行。

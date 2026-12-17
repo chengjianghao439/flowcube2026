@@ -4,6 +4,8 @@ const { test } = require('node:test')
 const assert = require('node:assert/strict')
 const fs = require('node:fs')
 const path = require('node:path')
+const vm = require('node:vm')
+const { createRequire } = require('node:module')
 const {
   adjustSaleSchema,
   updateDeliveryInfoSchema,
@@ -51,6 +53,138 @@ test('3B 契约：adjustSaleSchema 支持可选 targetTaskId 且单任务改单�
   assert.ok(adjustSrc.includes('SALE_ADJUSTMENT_TASK_MISMATCH'), '单任务改单必须核验任务归属当前销售单')
   assert.ok(adjustSrc.includes('SET quantity = CASE id'), '单任务改单写回销售明细必须使用批量 CASE UPDATE')
 })
+
+// 运行真实校验、金额、数量、仓权和资源回执逻辑，只替换数据库及无关副作用。
+function adjustmentFixture({
+  taskWarehouse = 1, lineWarehouse = taskWarehouse, requestWarehouse = taskWarehouse,
+  discount = 0, legacy = false, taskParts = [4], extraLines = [],
+} = {}) {
+  const order = { id: 77, warehouse_id: 1, customer_id: 11, status: 3, task_id: 8, total_amount: 100, discount_amount: discount }
+  const task = { id: 8, warehouse_id: taskWarehouse, sale_order_id: 77, status: 2 }
+  const line = { id: 51, order_id: 77, warehouse_id: lineWarehouse, product_id: 42, product_name: '合成商品', unit: '件',
+    unit_price: 10, quantity: 10, shipped_qty: 6, dispatched_qty: 10, amount: 100 }
+  order.total_amount += extraLines.reduce((total, row) => total + row.amount, 0)
+  const request = { id: 22, sale_order_id: 77, warehouse_task_id: 8, warehouse_id: requestWarehouse, task_warehouse_id: taskWarehouse, status: 1 }
+  const events = []
+  const conn = {
+    async beginTransaction() {}, async rollback() { events.push('rollback') }, async commit() { events.push('commit') }, release() {},
+    async query(sql, params = []) {
+      if (sql.includes('FROM operation_requests')) {
+        const [key, action] = params
+        const creating = key === 'create'
+        const resourceId = creating ? order.id : request.id
+        if (action !== 'sale.adjustment-request.' + key + (legacy ? '' : '.' + resourceId)) return [[]]
+        return [[{ id: 3, status: 1, resource_id: resourceId, resource_type: creating ? 'sale_order' : 'sale_order_adjustment_request',
+          response_json: JSON.stringify({ id: request.id, warehouseTaskId: task.id, warehouseId: taskWarehouse, saleOrderId: order.id }) }]]
+      }
+      if (sql.includes('INSERT INTO operation_requests')) throw Object.assign(Error('duplicate'), { code: 'ER_DUP_ENTRY' })
+      if (sql.includes('FROM sale_orders WHERE')) return [[order]]
+      if (sql.includes('FROM sale_order_items')) return [[line, ...extraLines]]
+      if (sql.includes('FROM warehouse_task_items')) return [taskParts.map(required_qty => ({ product_id: 42, required_qty }))]
+      if (sql.includes('FROM sale_order_adjustment_requests WHERE warehouse_task_id')) return [[]]
+      if (sql.includes('FROM sale_order_adjustment_requests')) return [[request]]
+      if (sql.includes('INSERT INTO sale_order_adjustment_requests')) {
+        request.diff_snapshot_json = JSON.parse(params[6])
+        events.push('insert')
+        return [{ insertId: request.id }]
+      }
+      if (sql.includes('UPDATE warehouse_tasks')) { events.push('pause'); return [{ affectedRows: 1 }] }
+      throw Error('未预期的 SQL ' + sql)
+    },
+  }
+  const pool = { query: conn.query, getConnection: async () => conn }
+  const deps = {
+    '../../config/db': { pool }, '../config/db': { pool }, './runtimeLifecycle': {},
+    '../../utils/statusTransition': { lockStatusRow: async (_, { table, id }) => table === 'sale_orders' ? { ...order, id } : task },
+    '../../utils/codeGenerator': { generateDailyCode: async () => 'ADR' }, '../../utils/lockOrder': { resetLockOrder() {} },
+    './sale.events': { appendSaleEvent: async () => {} }, './sale.commercial-store': require('../backend/src/modules/sale/sale.edit-baseline'),
+    '../disposal/disposal.handling.target-guards': { readLink: async () => null, assertEditable() {} },
+    '../warehouse-tasks/warehouse-task-events.service': { WT_EVENT: {}, record: async () => {} },
+  }
+  function load(modulePath) {
+    const filename = path.join(ROOT, 'backend/src', modulePath + '.js')
+    const realRequire = createRequire(filename)
+    const mod = { exports: {} }
+    const resolve = name => {
+      if (Object.hasOwn(deps, name)) return deps[name]
+      if (/^(?:node:crypto|\.\/AppError|\.\/sale\.(contracts|shipping-quantity|edit-baseline)|\.\.\/\.\.\/(?:utils\/(AppError|warehouseScope|saleDocumentScope|unitConversion|cashMoney)|constants\/\w+))$/.test(name)) return realRequire(name)
+      return {}
+    }
+    vm.runInNewContext(fs.readFileSync(filename, 'utf8'), { module: mod, exports: mod.exports, require: resolve, Map, Set, Date, JSON }, { filename })
+    return mod.exports
+  }
+  deps['../../utils/operationRequest'] = load('utils/operationRequest')
+  deps['./sale.adjust-command'] = { ...load('modules/sale/sale.adjust-command'),
+    assertCreditForAdjustedOrder: async (_, { newTotal }) => events.push('credit:' + newTotal) }
+  const service = load('modules/sale/sale.adjustment-requests')
+  const options = (action, scopeWarehouseIds = [1]) => ({ scopeWarehouseIds, requestKey: action, operator: { userId: 9 } })
+  const submit = (quantity, warehouseId = taskWarehouse, extra = {}) => service.submitAdjustmentRequest(order.id, {
+    ...adjustSaleSchema.parse({ customerId: 11, customerName: '合成客户', warehouseId: 1, warehouseName: '一仓', targetTaskId: 8, discountAmount: discount,
+      items: [{ productId: 42, productCode: 'P', productName: '合成商品', unit: '件', unitPrice: 10, quantity, warehouseId }] }),
+    ...options(null, [1, 2]), ...extra,
+  }, { hydrateSaleInput: async (_, input) => input, assertNoDuplicateSaleItemLines() {} })
+  return { service, events, submit, options }
+}
+
+test('单任务申请按剩余 4 件计算差异，按含已发 6 件的整单金额校验授信和折扣', async () => {
+  const f = adjustmentFixture()
+  const { diffSnapshot: snapshot } = await f.submit(5)
+  assert.deepEqual([snapshot.oldTotal, snapshot.newTotal], [100, 110])
+  assert.deepEqual(Array.from(snapshot.items, i => [i.oldQty, i.newQty, i.delta, i.changeType]), [[4, 5, 1, 'increase']])
+  assert.deepEqual(f.events, ['credit:110', 'insert', 'pause', 'commit'])
+  assert.equal((await adjustmentFixture({ discount: 60 }).submit(5)).diffSnapshot.newTotal, 110)
+  assert.equal((await adjustmentFixture().submit(10)).diffSnapshot.newTotal, 160)
+  assert.equal((await adjustmentFixture().submit(3)).diffSnapshot.newTotal, 90)
+})
+
+test('同品任务行合计作基准，其他仓同品和本仓其他商品保留金额且不混入任务差异', async () => {
+  const f = adjustmentFixture({ taskParts: [1, 3], extraLines: [
+    { id: 52, product_id: 42, warehouse_id: 2, quantity: 2, amount: 20 },
+    { id: 53, product_id: 43, warehouse_id: 1, quantity: 7, amount: 70 },
+  ] })
+  const { diffSnapshot: snapshot } = await f.submit(5)
+  assert.deepEqual([snapshot.oldTotal, snapshot.newTotal], [190, 200])
+  assert.deepEqual(Array.from(snapshot.items, i => [i.productId, i.oldQty, i.newQty]), [[42, 4, 5]])
+  assert.deepEqual(f.events, ['credit:200', 'insert', 'pause', 'commit'])
+})
+
+test('任务原数量不变和改到其他仓库均不能挂起任务', async () => {
+  const f = adjustmentFixture()
+  await assert.rejects(f.submit(4), { code: 'SALE_ADJUSTMENT_NO_CHANGES' })
+  await assert.rejects(f.submit(5, 2), { code: 'SALE_ADJUSTMENT_WAREHOUSE_READ_ONLY' })
+  assert.equal(f.events.includes('pause'), false)
+})
+
+test('ERP 改单记录依整单、申请仓和任务仓验权，含已删除原明细对应的历史申请', async () => {
+  for (const options of [
+    { taskWarehouse: 2 }, { taskWarehouse: 2, lineWarehouse: 1 }, { lineWarehouse: 2 },
+    { taskWarehouse: 2, lineWarehouse: 1, requestWarehouse: 1 }, { requestWarehouse: 2 },
+  ]) {
+    const { service } = adjustmentFixture(options)
+    await assert.rejects(service.listAdjustmentRequestsBySale(77, [1]), { code: 'WAREHOUSE_SCOPE_DENIED' })
+    assert.equal((await service.listAdjustmentRequestsBySale(77, [1, 2])).length, 1)
+    assert.equal((await service.listAdjustmentRequestsBySale(77, null)).length, 1)
+  }
+})
+
+for (const legacy of [true, false]) {
+  test((legacy ? '历史' : '现行') + '改单回执重放必须先核对销售单、申请归属及当前仓库权限', async () => {
+    const limited = adjustmentFixture({ taskWarehouse: 2, lineWarehouse: 1, legacy })
+    const denied = { code: 'WAREHOUSE_SCOPE_DENIED' }
+    await assert.rejects(limited.service.cancelAdjustmentRequest(77, 22, limited.options('cancel')), denied)
+    await assert.rejects(limited.submit(5, 2, limited.options('create')), denied)
+    const mixed = adjustmentFixture({ lineWarehouse: 2, legacy })
+    await assert.rejects(mixed.service.confirmAdjustmentRequestByErp(77, 22, mixed.options('confirm')), denied)
+    await assert.rejects(mixed.service.cancelAdjustmentRequest(77, 22, mixed.options('cancel')), denied)
+    const f = adjustmentFixture({ legacy })
+    await assert.rejects(f.service.cancelAdjustmentRequest(78, 22, f.options('cancel')), { statusCode: 404 })
+    assert.equal((await f.service.cancelAdjustmentRequest(77, 22, f.options('cancel'))).id, 22)
+    assert.equal((await f.service.confirmAdjustmentRequestByErp(77, 22, f.options('confirm'))).id, 22)
+    assert.equal((await f.submit(5, 1, f.options('create'))).id, 22)
+    await assert.rejects(f.submit(5, 1, { ...f.options('create'), targetTaskId: 9 }), { code: 'SALE_ADJUSTMENT_TASK_MISMATCH' })
+    assert.equal(f.events.includes('commit'), false)
+  })
+}
 
 test('3C 契约：迁移 321/324 幂等且报缺纯记录不挂起订单，专用审查页支持一键转为盘点任务草稿', () => {
   const sql321 = fs.readFileSync(path.join(ROOT, 'backend/src/database/321_warehouse_task_shortage_reports.sql'), 'utf8')
