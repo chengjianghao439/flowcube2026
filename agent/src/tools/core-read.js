@@ -285,40 +285,49 @@ export function createCoreReadTools(registry) {
         if (action === 'product_stock') {
           if (!productId) throw new Error('product_stock 需要提供 productId');
           const data = await client.get(`/api/inventory/query-by-product?${qs({ productId, warehouseId })}`);
-          const containers = data?.containers ?? [];
-          const onHand = containers.reduce((s, x) => s + Number(x.remainingQty || 0), 0);
+          const containers = Array.isArray(data) && !data.length ? data : data?.containers;
+          if (!Array.isArray(containers)) throw reservationReadError();
+          const onHand = containers.reduce((s, x) => s + stockQuantity(x?.remainingQty), 0);
           // /api/inventory/reservations 要求单个合法正整数 warehouseId；未指定仓库时按在库容器涉及仓库并行查询
           const targetWhIds = warehouseId != null
             ? [Number(warehouseId)]
-            : [...new Set(containers.map(c => Number(c.warehouseId ?? c.warehouse_id)).filter(n => Number.isSafeInteger(n) && n > 0))];
+            : [...new Set(containers.map(c => Number(c.warehouseId ?? c.warehouse_id)))];
+          if (targetWhIds.some(id => !Number.isSafeInteger(id) || id < 1)) throw reservationReadError();
           const resvSettled = await Promise.allSettled(
-            targetWhIds.map(wid => client.get(`/api/inventory/reservations?${qs({ productId, warehouseId: wid })}`)),
+            targetWhIds.map(async wid => client.get(`/api/inventory/reservations?${qs({ productId, warehouseId: wid })}`)),
           );
+          const failed = resvSettled.find(r => r.status === 'rejected' && [401, 403].includes(r.reason?.status))
+            ?? resvSettled.find(r => r.status === 'rejected');
+          if (failed) throw reservationReadError(failed.reason);
           const reservations = [];
+          const atpWarehouseIds = [];
           let reservedQty = 0;
           let expectedQty = 0;
           let atpQty = 0;
-          let hasAtpSummary = false;
-          for (const r of resvSettled) {
-            if (r.status === 'fulfilled') {
-              const items = Array.isArray(r.value) ? r.value : (r.value?.list ?? []);
-              reservations.push(...items);
-              const summary = r.value && !Array.isArray(r.value) ? r.value.summary : null;
-              if (summary && summary.reserved != null) {
-                reservedQty += Number(summary.reserved || 0);
-                if (summary.expected != null) expectedQty += Number(summary.expected || 0);
-                if (summary.atp != null) {
-                  atpQty += Number(summary.atp || 0);
-                  hasAtpSummary = true;
-                }
-              } else {
-                reservedQty += items.reduce(
-                  (s, item) => s + Number(item.reservationQuantity ?? item.quantity ?? item.reservedQty ?? 0),
-                  0,
-                );
+          for (const [i, { value }] of resvSettled.entries()) {
+            const items = Array.isArray(value) ? value : value?.list;
+            if ((value?.productId != null && Number(value.productId) !== Number(productId))
+              || (value?.warehouseId != null && Number(value.warehouseId) !== targetWhIds[i])) {
+              throw reservationReadError();
+            }
+            if (value?.summary !== undefined) {
+              const summary = value.summary;
+              reservedQty += stockQuantity(summary?.reserved);
+              if (summary.atp != null && summary.expected != null) {
+                expectedQty += stockQuantity(summary.expected);
+                atpQty += stockQuantity(summary.atp);
+                atpWarehouseIds.push(targetWhIds[i]);
+              }
+            } else {
+              // 旧接口返回完整数组或无分页的 list。分页明细受原单权限过滤，不能替代汇总。
+              if (!Array.isArray(items) || value.pagination != null || value.total != null) throw reservationReadError();
+              for (const item of items) {
+                reservedQty += stockQuantity(item?.reservationQuantity ?? item?.quantity ?? item?.reservedQty);
               }
             }
+            if (Array.isArray(items)) reservations.push(...items);
           }
+          const partialAtp = atpWarehouseIds.length > 0 && atpWarehouseIds.length < targetWhIds.length;
           reservedQty = Number(reservedQty.toFixed(2));
           expectedQty = Number(expectedQty.toFixed(2));
           return {
@@ -332,8 +341,10 @@ export function createCoreReadTools(registry) {
             onHand,
             reservedQty,
             available: Math.max(0, Number((onHand - reservedQty).toFixed(2))),
-            ...(hasAtpSummary ? { expectedQty, atp: Math.max(0, Number(atpQty.toFixed(2))) } : {}),
-            basis: 'ACTIVE容器实存合计；列表可用=max(0, 现存-预占)',
+            ...(atpWarehouseIds.length ? { expectedQty, atp: Math.max(0, Number(atpQty.toFixed(2))) } : {}),
+            ...(partialAtp ? { atpWarehouseIds } : {}),
+            basis: 'ACTIVE容器实存合计；列表可用=max(0, 现存-预占)'
+              + (partialAtp ? '。预计量和可承诺量仅汇总部分仓库，不能代表全部仓库。' : ''),
             containers: containers.slice(0, 50),
             reservations: reservations.slice(0, 30),
             asOf: new Date().toISOString(),
@@ -888,4 +899,22 @@ export function createCoreReadTools(registry) {
       },
     },
   ];
+}
+
+function reservationReadError(reason) {
+  if (reason?.name === 'AbortError') return reason;
+  const status = reason?.status || 502;
+  const denied = status === 401 || status === 403;
+  const message = denied ? '当前登录或仓库权限不允许核查预占，请刷新权限后重试。'
+    : '库存预占读取不完整，暂时无法核实可用量和可承诺量，请重新查询。';
+  // 只带回上游状态和错误码，不把某一仓的原始错误、单据或部分查询结果送入回复。
+  const code = /^[A-Z0-9_]{1,64}$/.test(reason?.code) ? reason.code
+    : denied ? 'PERMISSION_DENIED' : 'INVENTORY_RESERVATIONS_INCOMPLETE';
+  return Object.assign(new Error(message), { status, code });
+}
+
+function stockQuantity(raw) {
+  const n = typeof raw === 'string' && raw.trim() ? Number(raw) : raw;
+  if (!Number.isFinite(n) || n < 0) throw reservationReadError();
+  return n;
 }

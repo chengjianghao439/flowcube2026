@@ -491,3 +491,127 @@ test('读档案的仓库范围在生成缓存键时确定，不随之后的调�
   await f.run('sale', 62, { warehouseIds });
   assert.equal(f.reads(), 2);
 });
+
+const stockActor = makeActor({ permissions: ['assistant.use', 'inventory.view'], warehouseIds: [1, 2] });
+const stockArgs = { action: 'product_stock', productId: 10 };
+const queryStock = (client, args = stockArgs) => registry.get('inventory.inspect').run(client, args, stockActor);
+function stockClient(readReservations) {
+  return {
+    async get(url) {
+      if (url.startsWith('/api/assistant/context')) return { memoryItems: [], experienceItems: [] };
+      const warehouseId = Number(new URL(url, 'http://fixture.invalid').searchParams.get('warehouseId'));
+      if (url.startsWith('/api/inventory/query-by-product?')) {
+        const containers = [{ warehouseId: 1, remainingQty: 100 }, { warehouseId: 2, remainingQty: 50 }];
+        return { productId: 10, containers: containers.filter(row => !warehouseId || row.warehouseId === warehouseId) };
+      }
+      assert.ok(url.startsWith('/api/inventory/reservations?'));
+      return readReservations(warehouseId);
+    },
+  };
+}
+
+test('查预占失败不把该仓当零预占，权限错误优先且不带回部分仓的明细', async () => {
+  for (const warehouseId of [undefined, 2]) {
+    for (const status of [403, 503]) {
+      const code = status === 403 ? 'WAREHOUSE_SCOPE_DENIED' : 'SERVICE_UNAVAILABLE';
+      const client = stockClient(id => {
+        if (id === 1) return { summary: { reserved: 80, expected: 0, atp: 20 }, list: [{ orderNo: '其他仓合成单' }] };
+        throw Object.assign(new Error('上游含合成单号'), { status, code, data: { customerName: '上游合成名称' } });
+      });
+      await assert.rejects(queryStock(client, { ...stockArgs, warehouseId }), error => {
+        assert.equal(error.status, status);
+        assert.equal(error.code, code);
+        assert.equal(error.data, undefined);
+        assert.doesNotMatch(error.message, /合成/);
+        return true;
+      });
+    }
+  }
+  const both = stockClient(id => { throw Object.assign(new Error('模拟故障'), { status: id === 1 ? 503 : 403 }); });
+  await assert.rejects(queryStock(both), err => err.status === 403);
+});
+
+test('查预占区分完整旧明细、合法零与缺失汇总，混合返回明确 ATP 覆盖仓库', async () => {
+  const empty = await queryStock(stockClient(id => ({ summary: { reserved: 0, expected: 0, atp: id === 1 ? 100 : 50 }, list: [] })));
+  assert.deepEqual([empty.reservedQty, empty.available, empty.atp], [0, 150, 150]);
+  const legacy = await queryStock(stockClient(id => id === 1 ? [] : { list: [{ quantity: '0.25' }] }));
+  assert.deepEqual([legacy.reservedQty, legacy.available, legacy.atp], [0.25, 149.75, undefined]);
+  const mixed = await queryStock(stockClient(id => id === 1
+    ? { summary: { reserved: 80, expected: 10, atp: 30 }, list: [] }
+    : { list: [{ reservationQuantity: 20 }] }));
+  assert.deepEqual([mixed.reservedQty, mixed.available, mixed.expectedQty, mixed.atp], [100, 50, 10, 30]);
+  assert.deepEqual(mixed.atpWarehouseIds, [1]);
+  assert.match(mixed.basis, /仅.*汇总/);
+  for (const invalid of [
+    null, undefined, {}, { summary: { reserved: '' }, list: [] }, { summary: {}, list: [] },
+    { summary: { reserved: null }, list: [] }, { summary: { reserved: false }, list: [] },
+    { summary: { reserved: '非法' } }, { list: [{}] }, { list: [], pagination: { page: 1, pageSize: 20, total: 1 } },
+    { productId: 11, warehouseId: 2, summary: { reserved: 0 } },
+    { productId: 10, warehouseId: 1, summary: { reserved: 0 } },
+  ]) {
+    await assert.rejects(queryStock(stockClient(() => invalid), { ...stockArgs, warehouseId: 2 }),
+      error => error.code === 'INVENTORY_RESERVATIONS_INCOMPLETE');
+  }
+});
+
+test('查预占以授权后的汇总为准，空容器和有在途无现存的商品保持原口径', async () => {
+  const client = { async get(url) {
+    if (url.startsWith('/api/inventory/query-by-product?')) return [];
+    return { productId: 10, warehouseId: 2, summary: { reserved: 3, expected: 5, atp: 2 }, list: [], pagination: { total: 0 } };
+  } };
+  const current = await queryStock(client, { ...stockArgs, warehouseId: 2 });
+  assert.deepEqual([current.onHand, current.reservedQty, current.available, current.expectedQty, current.atp], [0, 3, 0, 5, 2]);
+  const empty = await queryStock(client);
+  assert.deepEqual([empty.onHand, empty.available, empty.warehouseIds], [0, 0, []]);
+});
+
+test('仓库预占不完整时写失败审计且不缓存错误值，同一轮可重新核查', async () => {
+  const { createAgentRuntime } = await import('../src/runtime.js');
+  const store = createMemorySessionStore();
+  let attempts = 0, step = 0;
+  const client = stockClient(id => {
+    if (id === 2 && ++attempts === 1) throw Object.assign(new Error('模拟服务故障'), { status: 503 });
+    const available = id === 1 ? 20 : 30;
+    return { summary: { reserved: id === 1 ? 80 : 20, expected: 0, atp: available }, list: [] };
+  });
+  const llmCall = async ({ messages }) => {
+    step++;
+    const tool = messages.findLast(m => m.role === 'tool');
+    if (step === 2) {
+      assert.equal(JSON.parse(tool.content).ok, false);
+      assert.doesNotMatch(tool.content, /onHand|reservedQty|available|atp|remainingQty/);
+    }
+    if (step < 3) return { content: '', toolCalls: [
+      { id: 'stock-' + step, type: 'function', function: { name: 'inventory__inspect', arguments: JSON.stringify(stockArgs) } },
+    ] };
+    const result = JSON.parse(tool.content);
+    assert.equal(result.ok, true);
+    assert.deepEqual([result.data.reservedQty, result.data.available, result.data.atp], [100, 50, 50]);
+    return { content: '已重新核实库存。', toolCalls: [] };
+  };
+  const runtime = createAgentRuntime({ store, llmCall, fastLlmCall: async () => ({ content: '核查库存' }) });
+  await runtime.dispatch({ method: 'POST', pathname: '/chat', body: { message: '核实商品库存' }, actor: stockActor, client });
+  assert.equal(attempts, 2);
+  const logs = await store.listToolAuditLogs({ userId: stockActor.id, toolName: 'inventory.inspect' });
+  assert.deepEqual(logs.map(log => log.status).sort(), ['error', 'ok']);
+});
+
+test('库存来源读取不能把缺失响应当成空仓，也不应漏掉无法核实的仓', async () => {
+  for (const data of [
+    null, {}, { containers: [{ warehouseId: 1 }] },
+    { containers: [{ warehouseId: 1, remainingQty: 8 }, { remainingQty: 6 }] },
+  ]) {
+    const client = { async get(url) {
+      return url.startsWith('/api/inventory/query-by-product?') ? data : { summary: { reserved: 0 } };
+    } };
+    await assert.rejects(queryStock(client), error => error.code === 'INVENTORY_RESERVATIONS_INCOMPLETE');
+  }
+  const failure = Object.assign(new Error('合成异常'), { status: 403, data: { name: '合成记录' } });
+  const client = { get(url) {
+    if (url.startsWith('/api/inventory/query-by-product?')) return { containers: [{ warehouseId: 1, remainingQty: 8 }] };
+    throw failure;
+  } };
+  await assert.rejects(queryStock(client), err => err.status === 403 && err.code === 'PERMISSION_DENIED' && err.data === undefined);
+  const stopped = Object.assign(new Error('请求已取消'), { name: 'AbortError' });
+  await assert.rejects(queryStock(stockClient(() => { throw stopped })), err => err === stopped);
+});

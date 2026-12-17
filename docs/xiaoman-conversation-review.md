@@ -9,6 +9,8 @@
 
 ## 观测与复盘方式
 
+用 `inventory.inspect` 的 `product_stock` 核对实存时，可在合成数据中让一个仓库的预占查询拒绝、超时或缺少分页汇总。此轮应只有读取失败说明，不能把失败仓预占计作零，也不能给出半套库存数字。恢复权限或服务后再查，按新响应核对实存、预占及可用量。兼容旧版完整预占明细时，若只有部分仓提供预计量和可承诺量，结果须标注覆盖的仓库。回归见 `agent/test/v2-wave1-hardening.test.js`。
+
 1. 具备 `knowledge.manage` 权限的管理员可通过 `GET /api/assistant/audit-logs`（支持按 `userId`、`toolName`、`status`、`limit` 筛选）查看工具调用成功率、权限拦截与报错分布；
 2. 结合 `GET /api/assistant/feedback/queue` 查看员工点踩纠错队列，并通过审核将共性经验沉淀到全局经验库（`ai_experience_rules`）或更新对应业务 Playbook（`agent/src/playbooks/index.js`）。
 3. 历史旧版 `agent/data/tasks-v2/` 与 `agent/data/conversations/` 已在重构中清除，不再依赖本地同步落盘文件。
