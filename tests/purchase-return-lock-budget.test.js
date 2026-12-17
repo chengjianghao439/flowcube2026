@@ -27,6 +27,84 @@ const shortReceipt = load('modules/inbound-tasks/inbound-tasks.short-receipt.js'
 const closeReceipt = load('modules/purchase/purchase.close-receipt.js', { '../../utils/AppError': AppError, '../../utils/warehouseScope': scope })
 const qtyPrecision = require('../backend/src/utils/qtyPrecision')
 const operator = { userId: 9, realName: 'fixture' }
+
+function linkedInboundFixture(t, warehouseId, audited = false) {
+  const { db } = require('./helpers/changeRecordsActivityScope').activityPurchaseFixture(t)
+  db.exec(`
+    ALTER TABLE inbound_tasks ADD COLUMN task_no;
+    ALTER TABLE inbound_tasks ADD COLUMN submitted_at;
+    UPDATE inbound_tasks SET deleted_at=1 WHERE id<>11;
+    UPDATE inbound_tasks SET task_no='IT-LINKED' WHERE id=11;
+  `)
+  db.prepare('UPDATE inbound_tasks SET warehouse_id=?, status=?, audit_status=? WHERE id=11').run(warehouseId, audited ? 4 : 1, Number(audited))
+  if (!audited) db.exec('UPDATE inbound_task_items SET received_qty=0,putaway_qty=0 WHERE task_id=11')
+  const stages = []
+  const conn = {
+    async beginTransaction() { stages.push('begin') }, async rollback() { stages.push('rollback') }, release() {},
+    async query(sql, args = []) {
+      if (sql === 'SET TRANSACTION ISOLATION LEVEL READ COMMITTED') { stages.push('rc'); return [[]] }
+      if (sql.includes('sale_order_expected_bindings')) return [[]]
+      if (sql.includes('DELETE FROM inbound_task_items')) { stages.push('remove-item'); return [{ affectedRows: 1 }] }
+      if (sql.includes('FROM inbound_tasks FORCE INDEX')) {
+        assert.match(sql, /ORDER BY id FOR UPDATE/)
+        assert.deepEqual(Array.from(args[0]), [11])
+        stages.push('lock-task')
+      }
+      if (sql.includes('AS pending')) assert.doesNotMatch(sql, /FOR SHARE|FOR UPDATE/)
+      assert.match(sql, /^\s*SELECT/)
+      const read = sql.replace(' FORCE INDEX (PRIMARY)', '').replace(' FOR UPDATE', '').replace('<=>', 'IS')
+      return [db.prepare(read).all(...args.flat())]
+    },
+  }
+  const purchase = load('modules/purchase/purchase.service.js', {
+    '../inbound-tasks/inbound-tasks.short-receipt': shortReceipt, './purchase.close-receipt': closeReceipt,
+    '../../constants/purchaseOrderStatus': require('../backend/src/constants/purchaseOrderStatus'),
+    '../fulfillment/fulfillment.refresh': { async commitFulfillment() { stages.push('commit') } },
+    '../../config/db': { pool: { getConnection: async () => conn } }, '../../utils/AppError': AppError,
+    '../../utils/codeGenerator': {}, '../inbound-tasks/inbound-tasks.helpers': { async appendInboundEvent() { stages.push('event') } },
+    '../inbound-tasks/inbound-tasks.query': {}, '../../utils/inboundThresholds': {},
+    '../../utils/statusTransition': {
+      async lockStatusRow() { stages.push('lock-po'); return { id:31, warehouse_id:8, status:2 } },
+      async compareAndSetStatus(_db, { table }) { stages.push(table) },
+    },
+    '../../constants/documentStatusRules': status, '../../utils/operationRequest': {
+      async beginResourceOperationRequest() { return { enabled: false, replay: false } }, async completeOperationRequest() {},
+    },
+    '../inbound-tasks/inbound-tasks.settle': { async recomputePurchasePayable() { stages.push('payable') } },
+    '../../utils/unitConversion': {}, '../../utils/warehouseScope': scope, '../../utils/selfApprove': {}, '../../utils/pagination': {}, '../../utils/priceReference': {},
+  })
+  return { purchase, stages }
+}
+
+test('采购错挂异仓收货草稿不得撤回或级联取消，原锁序和同仓取消保留', async t => {
+  for (const method of ['cancel','withdrawConfirm']) {
+    for (const ids of [[8],[8,9],null]) {
+      const f = linkedInboundFixture(t, 9)
+      await assert.rejects(f.purchase[method](31, operator, ids), error => {
+        assert.equal(error.code, ids?.length === 1 ? 'WAREHOUSE_SCOPE_DENIED' : 'PURCHASE_INBOUND_WAREHOUSE_MISMATCH')
+        assert.doesNotMatch(error.message, /IT-LINKED/)
+        return true
+      })
+      assert.deepEqual(f.stages, ['rc','begin','lock-task','lock-po','rollback'])
+    }
+  }
+  const own = linkedInboundFixture(t, 8)
+  await own.purchase.cancel(31, operator, [8])
+  assert.deepEqual(own.stages, ['rc','begin','lock-task','lock-po','remove-item','inbound_tasks','event','purchase_orders','commit'])
+  const withdrawn = linkedInboundFixture(t, 8)
+  await assert.rejects(withdrawn.purchase.withdrawConfirm(31, operator, [8]), /IT-LINKED/)
+})
+
+test('错挂已审核收货不得触发采购短装关单或重算应付，同仓通过且不反锁任务', async t => {
+  for (const ids of [[8],[8,9],null]) {
+    const f = linkedInboundFixture(t, 9, true)
+    await assert.rejects(f.purchase.closeRemaining(31, operator, ids), { code: 'PURCHASE_INBOUND_WAREHOUSE_MISMATCH' })
+    assert.deepEqual(f.stages, ['rc','begin','lock-po','rollback'])
+  }
+  const own = linkedInboundFixture(t, 8, true)
+  await own.purchase.closeRemaining(31, operator, [8])
+  assert.deepEqual(own.stages, ['rc','begin','lock-po','payable','purchase_orders','commit'])
+})
 const input = { supplierId: 4, supplierName: 'fixture', warehouseId: 8, warehouseName: 'fixture', purchaseOrderId: 10, purchaseOrderNo: 'PO10', operator, scopeWarehouseIds: [8], items: [{ sourceItemId: 101, productId: 3, productName: 'fixture', quantity: 3, unitPrice: 99, unit: '个' }] }
 function fixture({ verified = true, photographed = true, waitBudget = false, legacy = false, orphan = false, driftPR = false, driftWT = false, pendingCancel = false, tasks, wrongPOWarehouse = false, replayData } = {}) {
   const events = [], sqls = [], moves = [], inserts = [], cancelOptions = [], poLockIds = [], headroomInputs = []

@@ -100,8 +100,16 @@ async function readInboundTotals(orderIds, scopeWarehouseIds) {
   return rows
 }
 
-async function findAll({ page=1, pageSize=20, keyword='', status=null, productId=null, supplierId=null, warehouseId=null, startDate=null, endDate=null, remark=null, operatorId=null, overdueOnly=false, scopeWarehouseIds=null }) {
-  const { pageSize: ps, offset } = normalizePagination({ page, pageSize })
+function visibleSaleBindings(scopeWarehouseIds, canSale) {
+  if (canSale !== true) return { sql: ' AND 1=0', params: [] }
+  const { saleDocumentScopeFilter } = require('../../utils/saleDocumentScope')
+  const sale = saleDocumentScopeFilter(scopeWarehouseIds, 'so.id')
+  const binding = scopeFilter(scopeWarehouseIds, 'b.warehouse_id')
+  return { sql: sale.sql + binding.sql, params: [...sale.params, ...binding.params] }
+}
+
+async function findAll({ page=1, pageSize=20, keyword='', status=null, productId=null, supplierId=null, warehouseId=null, startDate=null, endDate=null, remark=null, operatorId=null, overdueOnly=false, scopeWarehouseIds=null, canSale=false }) {
+  const { page: currentPage, pageSize: ps, offset } = normalizePagination({ page, pageSize })
   const params = []
   let whereExtra = ''
   if (keyword) {
@@ -171,20 +179,21 @@ async function findAll({ page=1, pageSize=20, keyword='', status=null, productId
   const inboundMap = new Map()
   const waitingSaleMap = new Map()
   if (pageIds.length) {
+    const visible = visibleSaleBindings(scopeWarehouseIds, canSale)
     const [[orderedRows], inboundRows, [waitingRows]] = await Promise.all([
       pool.query(
         'SELECT order_id, COALESCE(SUM(quantity), 0) AS total_ordered_qty FROM purchase_order_items WHERE order_id IN (?) GROUP BY order_id',
         [pageIds],
       ),
       readInboundTotals(pageIds, scopeWarehouseIds),
-      pool.query(
+      canSale ? pool.query(
         `SELECT b.purchase_order_id AS order_id, COUNT(DISTINCT b.sale_order_id) AS waiting_sale_count, COALESCE(SUM(b.qty), 0) AS waiting_sale_qty
            FROM sale_order_expected_bindings b
            JOIN sale_orders so ON so.id = b.sale_order_id AND so.deleted_at IS NULL AND so.status NOT IN (4, 5)
-          WHERE b.purchase_order_id IN (?) AND b.released_at IS NULL AND b.qty > 0
+          WHERE b.purchase_order_id IN (?) AND b.released_at IS NULL AND b.qty > 0${visible.sql}
           GROUP BY b.purchase_order_id`,
-        [pageIds],
-      ),
+        [pageIds, ...visible.params],
+      ) : [[]],
     ])
     for (const r of orderedRows) orderedMap.set(Number(r.order_id), r.total_ordered_qty)
     for (const r of inboundRows) inboundMap.set(Number(r.order_id), r)
@@ -210,7 +219,7 @@ async function findAll({ page=1, pageSize=20, keyword='', status=null, productId
   })
   return {
     list: rows.map(r => ({ ...fmtOrder(r), waitingSaleCount: Number(r.waiting_sale_count || 0), waitingSaleQty: Number(r.waiting_sale_qty || 0) })),
-    pagination: { page, pageSize: ps, total },
+    pagination: { page: currentPage, pageSize: ps, total },
   }
 }
 
@@ -463,7 +472,7 @@ async function create({ supplierId, supplierName, warehouseId, warehouseName, ex
   finally { conn.release() }
 }
 
-async function update(id, { supplierId, supplierName, warehouseId, warehouseName, expectedDate, taxIncluded, taxRate, remark, items, scopeWarehouseIds = null }) {
+async function update(id, { supplierId, supplierName, warehouseId, warehouseName, expectedDate, taxIncluded, taxRate, remark, items, scopeWarehouseIds = null, canSale = false }) {
   const conn = await pool.getConnection()
   try {
     await conn.beginTransaction()
@@ -487,7 +496,7 @@ async function update(id, { supplierId, supplierName, warehouseId, warehouseName
     const resolvedSupplierName = supplierRow.name || supplierName
     const resolvedWarehouseName = warehouseRow.name || warehouseName
     const previousDimensions = await captureDimensions(conn, 'purchase', id)
-    await assertNoActiveSaleBinding(conn, id, '修改采购明细')
+    await assertNoActiveSaleBinding(conn, id, '修改采购明细', scopeWarehouseIds, canSale)
     const [[financial]]=await conn.query('SELECT id FROM payment_records WHERE type=1 AND order_id=? LIMIT 1 FOR SHARE',[id])
     const [[executed]]=await conn.query('SELECT id FROM purchase_returns WHERE purchase_order_id=? AND status=3 AND deleted_at IS NULL LIMIT 1 FOR SHARE',[id])
     if(financial||executed)throw new AppError('采购单已有执行财务事实，不能重冻原分预算，请核对原账',409,'PURCHASE_CASH_BASIS_REQUIRED')
@@ -538,33 +547,41 @@ async function update(id, { supplierId, supplierName, warehouseId, warehouseName
  * 用户语义：采购单取消/短装时，必须先解除绑定那些「占用了它预计量」的销售单，
  * 否则取消/短装动作被拒（列出来由操作员到销售单处理）。系统不自动改销售单。
  */
-async function assertNoActiveSaleBinding(conn, purchaseOrderId, actionLabel) {
+async function assertNoActiveSaleBinding(conn, purchaseOrderId, actionLabel, scopeWarehouseIds, canSale) {
+  // 依赖检查与锁仍覆盖所有有效绑定。可见性只决定错误消息和明细允许返回哪些销售单。
+  const visible = visibleSaleBindings(scopeWarehouseIds, canSale)
   const [bindingRows] = await conn.query(
-    `SELECT b.sale_order_id, so.order_no, b.qty AS bound_qty
+    `SELECT b.sale_order_id, so.order_no, b.qty AS bound_qty,
+            CASE WHEN so.deleted_at IS NULL${visible.sql} THEN 1 ELSE 0 END AS may_show
      FROM sale_order_expected_bindings b JOIN sale_orders so ON so.id=b.sale_order_id
      WHERE b.purchase_order_id=? AND b.released_at IS NULL AND b.qty>0
      ORDER BY b.sale_order_id FOR UPDATE OF b`,
-    [purchaseOrderId],
+    [...visible.params, purchaseOrderId],
   )
+  if (!bindingRows.length) return
   const totals = new Map()
   for (const row of bindingRows) {
+    if (Number(row.may_show) !== 1) continue
     const id = Number(row.sale_order_id)
     const current = totals.get(id) || { ...row, bound_qty: 0 }
     current.bound_qty = Math.round((current.bound_qty + Number(row.bound_qty)) * 100) / 100
     totals.set(id, current)
   }
   const binds = [...totals.values()]
-  if (!binds.length) return
   const list = binds.map(b => `${b.order_no}（${Number(b.bound_qty)}）`).join('、')
   throw new AppError(
-    `无法${actionLabel}：采购单的预计到货量已被销售单占用，请先到销售单解除绑定后再操作。涉及：${list}`,
+    `无法${actionLabel}，采购单的预计到货量已被销售单占用。请先由有权人员解除绑定后再操作。${list ? '可查看的销售单有' + list + '。' : ''}`,
     409,
     'BINDING_SALE_DEPENDENCY',
     { saleOrders: binds.map(b => ({ saleOrderId: Number(b.sale_order_id), orderNo: b.order_no, boundQty: Number(b.bound_qty) })) },
   )
 }
 
-async function closeRemaining(id, operator, scopeWarehouseIds = null, { requestKey } = {}) {
+function inboundWarehouseMismatch() {
+  return new AppError('关联收货订单与采购单仓库不一致，请先核对收货来源', 409, 'PURCHASE_INBOUND_WAREHOUSE_MISMATCH')
+}
+
+async function closeRemaining(id, operator, scopeWarehouseIds = null, { requestKey, canSale = false } = {}) {
   const conn = await pool.getConnection()
   try {
     await conn.query('SET TRANSACTION ISOLATION LEVEL READ COMMITTED')
@@ -578,13 +595,15 @@ async function closeRemaining(id, operator, scopeWarehouseIds = null, { requestK
       return requestState.responseData
     }
     const rule = assertStatusAction('purchase', 'close', row.status)
-    await assertNoActiveSaleBinding(conn, id, '结案短装')
-    const [[{ pending }]] = await conn.query(
-      `SELECT COUNT(DISTINCT it.id) AS pending
+    await assertNoActiveSaleBinding(conn, id, '结案短装', scopeWarehouseIds, canSale)
+    const [[{ pending, wrong_warehouse }]] = await conn.query(
+      `SELECT COUNT(DISTINCT CASE WHEN it.audit_status<>1 THEN it.id END) AS pending,
+              MAX(CASE WHEN it.warehouse_id=? THEN 0 ELSE 1 END) AS wrong_warehouse
          FROM inbound_task_items iti JOIN inbound_tasks it ON it.id=iti.task_id
-        WHERE iti.purchase_order_id=? AND it.deleted_at IS NULL AND it.status<>5 AND it.audit_status<>1`,
-      [id],
+        WHERE iti.purchase_order_id=? AND it.deleted_at IS NULL AND it.status<>5`,
+      [row.warehouse_id, id],
     )
+    if (Number(wrong_warehouse)) throw inboundWarehouseMismatch()
     if (Number(pending) > 0) throw new AppError('存在未全部上架完成的收货订单，请先处理完收货/上架再关闭剩余', 409)
     const [[{ received }]] = await conn.query(
       `SELECT COALESCE(SUM(iti.putaway_qty),0) AS received
@@ -675,7 +694,7 @@ async function lockPurchaseAndInboundTasks(conn, id, scopeWarehouseIds) {
   const [candidates] = await conn.query(membersSql, [id])
   const ids = candidates.map(row => row.task_id)
   const [taskRows] = ids.length ? await conn.query(
-    `SELECT id,task_no,status,submitted_at FROM inbound_tasks FORCE INDEX (PRIMARY)
+    `SELECT id,task_no,status,submitted_at,warehouse_id FROM inbound_tasks FORCE INDEX (PRIMARY)
       WHERE id IN (?) AND deleted_at IS NULL AND status<>5 ORDER BY id FOR UPDATE`, [ids],
   ) : [[]]
   const orderRow = await lockStatusRow(conn, { table: 'purchase_orders', id, entityName: '采购单' })
@@ -684,10 +703,14 @@ async function lockPurchaseAndInboundTasks(conn, id, scopeWarehouseIds) {
   if (current.length !== taskRows.length || current.some((row, index) => Number(row.task_id) !== Number(taskRows[index].id))) {
     throw new AppError('关联收货单已变化，请刷新采购单后重试', 409, 'PURCHASE_INBOUND_TASKS_CHANGED')
   }
+  for (const task of taskRows) {
+    assertInScope(scopeWarehouseIds, task.warehouse_id, '收货订单')
+    if (task.warehouse_id == null || Number(task.warehouse_id) !== Number(orderRow.warehouse_id)) throw inboundWarehouseMismatch()
+  }
   return { orderRow, taskRows }
 }
 
-async function withdrawConfirm(id, operator, scopeWarehouseIds = null) {
+async function withdrawConfirm(id, operator, scopeWarehouseIds = null, { canSale = false } = {}) {
   const conn = await pool.getConnection()
   try {
     await conn.query('SET TRANSACTION ISOLATION LEVEL READ COMMITTED')
@@ -700,7 +723,7 @@ async function withdrawConfirm(id, operator, scopeWarehouseIds = null) {
       )
     }
     const rule = assertStatusAction('purchase', 'withdrawConfirm', orderRow.status)
-    await assertNoActiveSaleBinding(conn, id, '撤回采购单')
+    await assertNoActiveSaleBinding(conn, id, '撤回采购单', scopeWarehouseIds, canSale)
     await compareAndSetStatus(conn, {
       table: 'purchase_orders',
       id,
@@ -751,7 +774,7 @@ async function approve(id, operator, scopeWarehouseIds = null) {
 }
 
 /** 采购审批驳回（审计 4.7）：待审批(5) → 草稿(1)，可改后可重新提交。驳回人不能是制单人。 */
-async function reject(id, { reason }, operator, scopeWarehouseIds = null) {
+async function reject(id, { reason }, operator, scopeWarehouseIds = null, { canSale = false } = {}) {
   if (!String(reason || '').trim()) throw new AppError('请填写驳回原因', 400)
   const conn = await pool.getConnection()
   try {
@@ -759,7 +782,7 @@ async function reject(id, { reason }, operator, scopeWarehouseIds = null) {
     const orderRow = await lockStatusRow(conn, { table: 'purchase_orders', id, columns: 'id, status, warehouse_id, operator_id, order_no', entityName: '采购单' })
     assertInScope(scopeWarehouseIds, orderRow.warehouse_id, '采购单')
     const rule = assertStatusAction('purchase', 'reject', orderRow.status)
-    await assertNoActiveSaleBinding(conn, id, '驳回采购单')
+    await assertNoActiveSaleBinding(conn, id, '驳回采购单', scopeWarehouseIds, canSale)
     await assertNotSelfApproval(orderRow.operator_id, operator?.userId, '不能驳回自己提交的采购单')
     await conn.query(
       'UPDATE purchase_orders SET approved_by=?, approved_by_name=?, approved_at=NOW(), reject_reason=? WHERE id=?',
@@ -782,14 +805,14 @@ async function reject(id, { reason }, operator, scopeWarehouseIds = null) {
   }
 }
 
-async function cancel(id, operator, scopeWarehouseIds = null) {
+async function cancel(id, operator, scopeWarehouseIds = null, { canSale = false } = {}) {
   const conn = await pool.getConnection()
   try {
     await conn.query('SET TRANSACTION ISOLATION LEVEL READ COMMITTED')
     await conn.beginTransaction()
     const { orderRow, taskRows } = await lockPurchaseAndInboundTasks(conn, id, scopeWarehouseIds)
     const cancelRule = assertStatusAction('purchase', 'cancel', orderRow.status)
-    await assertNoActiveSaleBinding(conn, id, '取消采购单')
+    await assertNoActiveSaleBinding(conn, id, '取消采购单', scopeWarehouseIds, canSale)
 
     // 本采购单在收货单里已产生实际收货（即便是混单场景），不能随取消动作静默消失，必须先走收货流程处理
     for (const taskRow of taskRows) {

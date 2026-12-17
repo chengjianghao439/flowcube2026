@@ -408,11 +408,9 @@ test('采购退货详情先核仓再取最近任务，软删及错单关联不�
   assert.equal((await reader.findByIdPR(36, [8])).task, null)
 })
 
-test('采购列表和详情按仓库汇总关联任务，有隐藏任务时不误开短装或新增收货入口', async t => {
-  const { db, pool } = require('./helpers/changeRecordsActivityScope').activityPurchaseFixture(t)
+function purchaseReader(pool, summaries = [], dependencies = {}) {
   const inbound = inboundPrintReader(pool)
-  const summaries = []
-  const purchase = load('modules/purchase/purchase.service.js', {
+  return load('modules/purchase/purchase.service.js', {
     '../../config/db': { pool }, '../../utils/warehouseScope': scope, '../../utils/statusTransition': {},
     '../../utils/inboundThresholds': { getInboundClosureThresholds: async () => ({}) },
     '../inbound-tasks/inbound-tasks.helpers': { fmtTask: row => ({ id: row.id, status: row.status }) },
@@ -423,7 +421,14 @@ test('采购列表和详情按仓库汇总关联任务，有隐藏任务时不�
     '../fulfillment/fulfillment.refresh': {}, '../../utils/codeGenerator': {}, '../../utils/operationRequest': {},
     '../inbound-tasks/inbound-tasks.settle': {}, '../../utils/unitConversion': { roundQty: n => Math.round(n * 100) / 100 },
     '../../utils/selfApprove': {}, '../../utils/priceReference': {}, './purchase.cash-money': {}, './purchase.close-receipt': {},
+    ...dependencies,
   })
+}
+
+test('采购列表和详情按仓库汇总关联任务，有隐藏任务时不误开短装或新增收货入口', async t => {
+  const { db, pool } = require('./helpers/changeRecordsActivityScope').activityPurchaseFixture(t)
+  const summaries = []
+  const purchase = purchaseReader(pool, summaries)
   const detail = await purchase.findById(31, [8])
   const { list } = await purchase.findAll({ scopeWarehouseIds: [8] })
   for (const a of [detail, list[0]]) {
@@ -454,6 +459,89 @@ test('采购列表和详情按仓库汇总关联任务，有隐藏任务时不�
     assert.equal(task.availableToCreateQty, 11)
     assert.equal(task.canCloseRemaining, true)
   }
+})
+
+function purchaseBindingFixture(t) {
+  const { db, pool } = require('./helpers/changeRecordsActivityScope').activityPurchaseFixture(t)
+  db.exec(`
+    CREATE TABLE sale_orders(id, warehouse_id, status, order_no, deleted_at);
+    CREATE TABLE sale_order_items(id, order_id, warehouse_id);
+    CREATE TABLE sale_order_expected_bindings(id, purchase_order_id, sale_order_id, qty, warehouse_id, released_at);
+    INSERT INTO sale_orders VALUES (51,8,1,'SO-OWN',NULL),(52,8,1,'SO-MIX',NULL),(53,9,1,'SO-OTHER',NULL);
+    INSERT INTO sale_order_items VALUES (61,51,8),(62,52,8),(63,52,9),(64,53,8);
+    INSERT INTO sale_order_expected_bindings VALUES
+      (1,31,51,0.75,8,NULL),(2,31,51,1.25,8,NULL),(3,31,52,3,8,NULL),(4,31,53,5,8,NULL),(5,31,51,11,8,1);
+  `)
+  const locks = [], writes = []
+  const head = { id: 31, warehouse_id: 8, status: 2, order_no: 'PO-OWN' }
+  async function query(sql, params = []) {
+    if (sql.startsWith('SET TRANSACTION')) return [[]]
+    if (sql.includes('SELECT DISTINCT i.task_id')) return [[]]
+    if (sql.includes('FROM inventory_warehouses') || sql.includes('FROM supply_suppliers')) return [[{ is_active: 1 }]]
+    if (!sql.includes('sale_order_expected_bindings')) return pool.query(sql, params)
+    let i = 0
+    const select = sql.replace(/ FOR UPDATE OF b/, '').replace(/\?/g, () => {
+      const p = params[i++]
+      return Array.isArray(p) ? p.map(() => '?').join(',') : '?'
+    })
+    assert.equal(i, params.length)
+    const rows = db.prepare(select).all(...params.flat())
+    if (sql.includes('FOR UPDATE OF b')) locks.push(rows.map(r => r.sale_order_id))
+    return [rows]
+  }
+  const conn = { query, async beginTransaction() {}, async rollback() {}, release() {} }
+  const service = purchaseReader({ query, getConnection: async () => conn }, [], {
+    '../../utils/statusTransition': { lockStatusRow: async () => head, compareAndSetStatus: async () => writes.push('status') },
+    '../fulfillment/fulfillment.refresh': { captureDimensions: async () => [], commitFulfillment: async () => writes.push('commit') },
+    '../../utils/operationRequest': { beginResourceOperationRequest: async () => ({ replay: false }) },
+  })
+  const { PERMISSIONS } = require('../backend/src/constants/permissions')
+  const controller = load('modules/purchase/purchase.controller.js', {
+    './purchase.service': service, './purchase.price-history': {}, '../../utils/response': { successResponse: (_res, data) => data },
+    '../../middleware/auth': { hasPermission: (req, permission) => req.user.roleId === 1 || req.user.permissions.includes(permission) },
+  })
+  async function call(action, warehouseIds, salesView = false, roleId = 4) {
+    head.status = ({ update: 1, reject: 5 })[action] || 2
+    const user = { roleId, userId: 7, warehouseIds, permissions: salesView ? [PERMISSIONS.SALE_ORDER_VIEW] : [] }
+    const req = { params: { id: 31 }, body: { warehouseId: 8, reason: '测试', canSale: !salesView, scopeWarehouseIds: null },
+      user, query: { canSale: !salesView }, get() {} }
+    return controller[action](req, null, e => { throw e })
+  }
+  return { call, db, locks, writes }
+}
+
+test('采购等待销售统计与看板同口径，按真实权限及销售头、行仓共同限制', async t => {
+  const { call } = purchaseBindingFixture(t)
+  for (const [ids, canSale, counts, role] of [
+    [[8], false, [0,0]], [[8], true, [1,2]], [[8,9], true, [3,10]], [null, false, [0,0]], [null, false, [3,10], 1],
+  ]) {
+    const row = (await call('list', ids, canSale, role)).list[0]
+    assert.deepEqual([row.waitingSaleCount, row.waitingSaleQty], counts)
+  }
+})
+
+test('五条采购变更始终核全量绑定，拒绝消息及数据只携带允许查看的销售单', async t => {
+  const { call, db, locks, writes } = purchaseBindingFixture(t)
+  for (const action of ['cancel','withdrawConfirm','close','reject','update']) {
+    for (const [ids, canSale, visible] of [[[8], false, []], [[8], true, [51]], [[8,9], true, [51,52,53]]]) {
+      await assert.rejects(call(action, ids, canSale), error => {
+        assert.equal(error.code, 'BINDING_SALE_DEPENDENCY')
+        assert.equal(error.statusCode, 409)
+        assert.deepEqual(Array.from(error.data.saleOrders, row => row.saleOrderId), visible)
+        if (visible.length) assert.equal(error.data.saleOrders[0].boundQty, 2)
+        for (const [id, label] of [[51,'SO-OWN'],[52,'SO-MIX'],[53,'SO-OTHER']]) {
+          assert.equal(error.message.includes(label), visible.includes(id))
+        }
+        return true
+      })
+      assert.deepEqual(locks.pop(), [51,51,52,53])
+    }
+  }
+  db.exec('UPDATE sale_order_expected_bindings SET released_at=1 WHERE sale_order_id=51')
+  await assert.rejects(call('cancel', [8], true), error => error.code === 'BINDING_SALE_DEPENDENCY'
+    && error.data.saleOrders.length === 0 && !error.message.includes('SO-'))
+  assert.deepEqual(locks.pop(), [52,53])
+  assert.deepEqual(writes, [])
 })
 test('候选有界浏览稳定分页，精确核实范围过滤，建单锁采购头再锁完整明细且聚合不带LIMIT', async () => {
   const f = inboundReadFixture()

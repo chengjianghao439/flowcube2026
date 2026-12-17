@@ -112,8 +112,9 @@ async function findById(id, scopeWarehouseIds = null) {
      FROM inventory_containers c
      LEFT JOIN product_items p ON p.id = c.product_id
      WHERE c.source_ref_type = 'sale_return' AND c.source_ref_id = ? AND c.status = ?
+       AND c.warehouse_id = ? AND c.transfer_order_id IS NULL AND c.deleted_at IS NULL
      ORDER BY c.id`,
-    [id, REJECTED],
+    [id, REJECTED, row.warehouse_id],
   )
   const [pendingPutawayContainers] = await pool.query(
     `SELECT c.id, c.barcode, c.remaining_qty, c.product_id, p.name AS product_name
@@ -135,6 +136,7 @@ async function findById(id, scopeWarehouseIds = null) {
         AND c.source_ref_id = ?
         AND c.warehouse_id = ? AND c.transfer_order_id IS NULL
         AND c.deleted_at IS NULL
+        AND j.warehouse_id = c.warehouse_id
         AND j.status = 4
       ORDER BY j.id ASC`,
     [id, row.warehouse_id],
@@ -201,7 +203,7 @@ async function submit(id, operator, scopeWarehouseIds = null) {
   } finally {
     conn.release()
   }
-  return findById(id)
+  return findById(id, scopeWarehouseIds)
 }
 
 // 同秒可能连续作业多批，按本次实际生成的容器记录批次，不用时间戳猜测新批次的边界。
