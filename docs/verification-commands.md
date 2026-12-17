@@ -102,6 +102,8 @@
 
 ### 仓库作业回归要点
 
+回执范围先跑 `npm run test:security-scan-remediation`，再用 `npm run dev:test-db -- smoke:security-scan-remediation`。仓库作业测试用真实认证和 SQL 创建 27 类合成回执，分别核对同仓、错误设备、撤仓、恢复及原资源不符。另跑 `smoke:round2-transfer` 和 `smoke:warehouse-ops` 验证业务写入，不能把直接构造回执当作实机扫码。
+
 - `node --test tests/stockcheck-transaction-lifecycle.test.js` 随 `npm run test:confirmed-audit` 执行。它通过实际盘点入口核对列表、总数和 PDA 任务的范围及参数、账面排除条件、正式版本、回放与失败后的连接收尾。拆分模块时须让测试替身沿真实依赖生效，禁止加载真实数据库连接。
 - `npm --prefix frontend run test:unit -- src/pages/pda/stockcheck.scan-ui.test.tsx src/pages/pda/stockcheck.recovery.test.tsx src/pages/pda/stockcheck-versions.test.ts` 检查扫码、冲突后保留本机输入、两种模式的待核对记录及跨仓隔离。
 - `npm run smoke:warehouse-masterdata` 先按仓创建同名区域，再验证货架不能选用异仓的同名区域。`npm run smoke:mainline` 为合成标签机临时绑定商品条码用途并按 ID 释放。`npm run smoke:audit-remediation` 独立校验跨仓新任务被拒，以及同一台电脑也无法领取、回报旧异仓任务。`npm run smoke:print-queue` 覆盖打印任务各 ID 路由的非法编号。

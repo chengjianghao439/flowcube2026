@@ -1,4 +1,5 @@
 'use strict'
+require('./warehouse-work-receipt.test.js')
 const { test } = require('node:test')
 const assert = require('node:assert/strict')
 const fs = require('node:fs')

@@ -122,6 +122,8 @@ test('security scope uses real HTTP authentication and real scoped SQL with owne
     assert.equal(empty.rows.length,0)
     await checkInvoiceScope({ t, req, insert, sale, saleA, saleB, purchaseB, scoped, multi, ref, a, b, product, company: owned.companies[0] })
     await checkOrderReceipts({ t, req, insert, sale, task, multi, multiA, ref, a, b, product, customer, supplier })
+    await t.test('原作业回执按实际资源和作业方向复核账号、当前设备及改仓', () =>
+      checkWorkReceipts({ req, insert, multi, multiA, multiB: () => device(multi, b, 'MB'), scoped, ref, a, b, product, taskB, returnB, checkB }))
     // 拒绝的PDA写没有创造包裹、盘点扫码或退货容器。
     const [[counts]] = await pool.query('SELECT (SELECT COUNT(*) FROM packages WHERE warehouse_task_id=?) AS packages, (SELECT COUNT(*) FROM inventory_containers WHERE source_ref_type=? AND source_ref_id=?) AS containers', [taskB,'sale_return',returnB])
     assert.equal(Number(counts.packages),1); assert.equal(Number(counts.containers),0)
@@ -234,6 +236,73 @@ test('security scope uses real HTTP authentication and real scoped SQL with owne
     } finally { await pool.end() }
   }
 })
+
+async function checkWorkReceipts({ req, insert, multi, multiA, multiB, scoped, ref, a, b, product, taskB, returnB, checkB }) {
+  const { STATUS } = require('../backend/src/utils/operationRequest')
+  const sessionB = await multiB()
+  const get = (u, key, action, device) => req('GET', '/api/system/request-status/' + key + '?action=' + encodeURIComponent(action), u, undefined, device)
+  const inbound = await insert('INSERT INTO inbound_tasks(task_no, warehouse_id) VALUES(?,?)', [ref + 'IN', b])
+  const batch = await insert('INSERT INTO stock_init_batches(batch_no, warehouse_id) VALUES(?,?)', [ref + 'INIT', b])
+  const item = await insert('INSERT INTO stock_init_items(batch_id, row_index, product_id, target_qty) VALUES(?,1,?,3)', [batch, product])
+  const outbound = await insert('INSERT INTO stock_outbound_orders(order_no, warehouse_id) VALUES(?,?)', [ref + 'OUT', b])
+  const line = await insert('INSERT INTO warehouse_task_items(task_id, product_id, product_code, product_name, unit, required_qty) VALUES(?,?,?,?,?,3)', [taskB, product, ref, ref, '个'])
+  const shortage = await insert('INSERT INTO warehouse_task_shortages(task_id, task_no, task_item_id, warehouse_id, product_id, required_qty, picked_qty, shortage_qty) VALUES(?,?,?,?,?,3,1,2)', [taskB, ref+'TB', line, b, product])
+  const transfer = await insert('INSERT INTO transfer_orders(order_no, from_warehouse_id, from_warehouse_name, to_warehouse_id, to_warehouse_name, operator_id, operator_name) VALUES(?,?,?,?,?,?,?)', [ref+'TRANS',a,ref+'仓A',b,ref+'仓B', multi.id, ref])
+  const cases = [
+    ['stock_init.verify', 'stock_init_item', item, { itemId: item, batchId: batch }],
+    ['stock_init.complete', 'stock_init_batch', batch, { id: batch }],
+    ...['receive','putaway'].map(v => ['inbound.' + v, 'inbound_task', inbound, { taskId: inbound }]),
+    ...['receive','check','putaway'].map(v => ['return.' + v, 'return_task', returnB, { taskId: returnB }]),
+    ...['pick','check','cancel-return','cancel-return-box'].map(v => ['scan-log.' + v, 'warehouse_task', taskB, { id: taskB+10 }]),
+    ...['check-done','pack-done','ready-to-ship','ship','sort','assignSortingBin'].map(v => ['warehouse.' + v, 'warehouse_task', taskB, { taskId: taskB }]),
+    ['warehouse.autoAssignSortingBins', 'warehouse', b, { assignedCount: 1 }],
+    ['warehouse.shortage-report', 'warehouse_task', taskB, { taskId: taskB, id: shortage }],
+    ['warehouse.shortage-dismiss', 'warehouse_task_shortage', shortage, { taskId: taskB, id: shortage }],
+    ['shortage.to-stockcheck-draft', 'stockcheck', checkB, { stockcheckId: checkB }, 'abcdef1234567890'],
+    ['stock_outbound.create', 'stock_outbound_order', outbound, { id: outbound }, '0011223344556677'],
+    ['stock_outbound.execute', 'stock_outbound_order', outbound, { id: outbound }],
+    ...['scanOut','scanIn','discrepancy.report','discrepancy.execute'].map(v => ['transfer.' + v, 'transfer_order', transfer, { transferId: transfer }]),
+  ]
+  assert.equal(cases.length, 27)
+  const records = cases.map(([action, type, id, data, suffix], i) => ({
+    key: ref + 'WORK' + i, type, id, data, action, stored: action + '.' + (suffix ?? id),
+    from: action === 'transfer.scanOut', prefix: action.split('.')[0],
+  }))
+  await pool.query('INSERT INTO operation_requests(request_key, action, user_id, status, response_json, resource_type, resource_id) VALUES ?', [
+    records.map(r => [r.key, r.stored, multi.id, STATUS.SUCCESS, JSON.stringify(r.data), r.type, r.id]),
+  ])
+  const first = records[0]
+  assert.equal((await get(scoped, first.key, first.action)).body.data.status, 'not_found')
+  for (const r of records) {
+    const same = await get(multi, r.key, r.action, r.from ? multiA : sessionB)
+    assert.equal(same.status, 200, r.action + ' ' + same.body.code)
+    assert.deepEqual(same.body.data.data, r.data, r.action)
+    const wrong = await get(multi, r.key, r.prefix, r.from ? sessionB : multiA)
+    assert.equal(wrong.status, 403, r.action)
+    assert.equal(wrong.body.code, 'PDA_WAREHOUSE_MISMATCH', r.action)
+    assert.ok(!wrong.body.data?.data)
+  }
+  await pool.query('DELETE FROM user_warehouse_scope WHERE warehouse_id=? AND user_id=?', [b, multi.id])
+  try {
+    for (const r of records) {
+      const current = await get(multi, r.key, r.stored)
+      if (r.from) assert.deepEqual(current.body.data.data, r.data)
+      else {
+        assert.equal(current.status, 403, r.action)
+        assert.equal(current.body.code, 'WAREHOUSE_SCOPE_DENIED', r.action)
+        assert.ok(!current.body.data?.data)
+      }
+    }
+  } finally {
+    await pool.query('INSERT INTO user_warehouse_scope(user_id, warehouse_id) VALUES(?,?)', [multi.id, b])
+  }
+  assert.deepEqual((await get(multi, first.key, first.action)).body.data.data, first.data)
+  await pool.query('UPDATE operation_requests SET action=? WHERE user_id=? AND request_key=?', [first.action, multi.id, first.key])
+  assert.equal((await get(multi, first.key, first.action, multiA)).status, 403)
+  assert.deepEqual((await get(multi, first.key, first.action, sessionB)).body.data.data, first.data)
+  await pool.query('UPDATE operation_requests SET resource_type=? WHERE user_id=? AND request_key=?', ['warehouse_task', multi.id, first.key])
+  assert.equal((await get(multi, first.key, first.action, sessionB)).body.code, 'WAREHOUSE_WORK_RECEIPT_INVALID')
+}
 
 async function checkOrderReceipts({ t, req, insert, sale, task, multi, multiA, ref, a, b, product, customer, supplier }) {
   const { STATUS } = require('../backend/src/utils/operationRequest')

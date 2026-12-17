@@ -110,7 +110,12 @@ const requestStatus = async (req, res, next) => {
     if (/^refund\.execute(?:\.[1-9]\d*)?$/.test(String(receiptContext.matchedAction ?? ''))) {
       await require('../refunds/refund-orders.scope').assertRefundReceipt(require('../../config/db').pool, data, req.user?.warehouseIds ?? null, receiptContext)
     }
-    await require('./system.split-device').ensureSplitReceiptDevice(req, res, receiptContext.matchedAction)
+    const assertWorkReceipt = await require('./system.split-device').ensureSplitReceiptDevice(req, res, receiptContext.matchedAction)
+    if (assertWorkReceipt) {
+      await assertWorkReceipt(require('../../config/db').pool, data, req.user?.warehouseIds ?? null, {
+        ...receiptContext, isPda: Boolean(req.pda), pdaWarehouseId: req.pda?.warehouseId ?? null,
+      })
+    }
     if (String(receiptContext.matchedAction ?? '').startsWith('stockcheck.')
       && require('../stockcheck/stockcheck.work-receipt').isStockcheckWorkAction(receiptContext.matchedAction)) {
       const { requirePermission } = require('../../middleware/auth')
