@@ -8,11 +8,15 @@
  */
 const DEFAULT_COMPANY_ID = 1
 
-function companyScope(req, res, next) {
-  const raw = req.headers['x-company-id']
+function companyIdOf(req) {
+  const raw = req.headers?.['x-company-id']
   const n = Number(raw)
-  req.companyId = Number.isInteger(n) && n > 0 ? n : DEFAULT_COMPANY_ID
+  return Number.isInteger(n) && n > 0 ? n : DEFAULT_COMPANY_ID
+}
+
+function companyScope(req, res, next) {
+  req.companyId = companyIdOf(req)
   next()
 }
 
-module.exports = { companyScope }
+module.exports = { companyScope, companyIdOf }

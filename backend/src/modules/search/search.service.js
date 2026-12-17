@@ -92,6 +92,9 @@ async function searchGlobal(rawQuery, scopeWarehouseIds = null, options = {}) {
     if (ent.type === 'invoice') {
       conds.push('company_id = ?')
       params.push(Number.isSafeInteger(Number(companyId)) && Number(companyId) > 0 ? Number(companyId) : 1)
+      const scope = require('../accounting/accounting.invoice-scope').invoiceVisibility(scopeWarehouseIds)
+      conds.push(scope.sql)
+      params.push(...scope.params)
     }
     if (Array.isArray(scopeWarehouseIds) && ['sale', 'refund', 'creditOverride'].includes(ent.type)) {
       if (!scopeWarehouseIds.length) conds.push('1=0')

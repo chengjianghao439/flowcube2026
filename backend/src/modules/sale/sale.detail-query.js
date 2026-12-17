@@ -243,15 +243,16 @@ async function findSaleById(id, scopeWarehouseIds = null, closurePermissions = n
     order.saleReturns = []
   }
   if (canViewInvoices) {
+    const scope = require('../accounting/accounting.invoice-scope').invoiceVisibility(scopeWarehouseIds)
     const [invoiceRows] = await pool.query(
       `SELECT id, invoice_no, status, amount_with_tax,
               DATE_FORMAT(invoice_date, '%Y-%m-%d') AS invoice_date
          FROM fin_invoices
-        WHERE invoice_type = 2 AND deleted_at IS NULL
+        WHERE invoice_type = 2 AND deleted_at IS NULL AND company_id = ? AND ${scope.sql}
           AND (source_type IS NULL OR source_type = 'sale_order')
           AND (source_id = ? OR (source_id IS NULL AND source_no = ?))
         ORDER BY id DESC`,
-      [id, order.orderNo],
+      [closurePermissions?.companyId ?? 1, ...scope.params, id, order.orderNo],
     )
     order.invoices = invoiceRows.map(r => ({
       id: Number(r.id),

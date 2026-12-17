@@ -12,7 +12,7 @@ const { PERMISSIONS: P } = require('../backend/src/constants/permissions')
 const { hashToken, DEFAULT_PDA_SCOPES } = require('../backend/src/modules/pda/pda.sessions.service')
 const { getReconciliationExportPayload } = require('../backend/src/modules/export/export.service')
 
-test('security scope uses real HTTP authentication and real scoped SQL with owned synthetic records', { timeout: 60000 }, async () => {
+test('security scope uses real HTTP authentication and real scoped SQL with owned synthetic records', { timeout: 60000 }, async t => {
   validateTestEnvironment()
   const [[db]] = await pool.query('SELECT DATABASE() AS db')
   assert.equal(db.db, process.env.DB_NAME)
@@ -37,8 +37,8 @@ test('security scope uses real HTTP authentication and real scoped SQL with owne
       return { id, username: ref+suffix }
     }
     const perms = [P.DASHBOARD_VIEW, P.PRODUCT_VIEW, P.INVENTORY_CONTAINER_SPLIT, P.SALE_ORDER_VIEW, P.PURCHASE_ORDER_VIEW, P.RETURN_ORDER_VIEW, P.RETURN_ORDER_EXECUTE, P.WAREHOUSE_TASK_VIEW, P.WAREHOUSE_TASK_PACK, P.STOCKCHECK_VIEW, P.STOCKCHECK_UPDATE, P.FINANCE_EXPENSE_VIEW, P.APPROVAL_TASK_VIEW, P.INVOICE_VIEW, P.REPORT_VIEW]
-    const scoped = await user('S', [...perms, P.PDA_WAREHOUSE_EXECUTE], [a])
-    const multi = await user('M', [...perms, P.PDA_WAREHOUSE_EXECUTE], [a,b])
+    const scoped = await user('S', [...perms, P.PDA_WAREHOUSE_EXECUTE, P.INVOICE_MANAGE], [a])
+    const multi = await user('M', [...perms, P.PDA_WAREHOUSE_EXECUTE, P.INVOICE_MANAGE], [a,b])
     const [[role]] = await pool.query("SELECT id FROM sys_roles WHERE code='preset_warehouse_reviewer' AND is_system=1")
     assert.ok(role?.id)
     const reviewer = await user('R', [], [a,b], role.id)
@@ -120,6 +120,7 @@ test('security scope uses real HTTP authentication and real scoped SQL with owne
     }
     const empty = await getReconciliationExportPayload({ type: 2, keyword: ref, scopeWarehouseIds: [] })
     assert.equal(empty.rows.length,0)
+    await checkInvoiceScope({ t, req, insert, sale, saleA, saleB, purchaseB, scoped, multi, ref, a, b, product, company: owned.companies[0] })
     // 拒绝的PDA写没有创造包裹、盘点扫码或退货容器。
     const [[counts]] = await pool.query('SELECT (SELECT COUNT(*) FROM packages WHERE warehouse_task_id=?) AS packages, (SELECT COUNT(*) FROM inventory_containers WHERE source_ref_type=? AND source_ref_id=?) AS containers', [taskB,'sale_return',returnB])
     assert.equal(Number(counts.packages),1); assert.equal(Number(counts.containers),0)
@@ -232,3 +233,159 @@ test('security scope uses real HTTP authentication and real scoped SQL with owne
     } finally { await pool.end() }
   }
 })
+
+// 真实中间件与同一登录会话。限仓和双仓账号有相同业务权限，只相差仓库范围。
+async function checkInvoiceScope({ t, req, insert, sale, saleA, saleB, purchaseB, scoped, multi, ref, a, b, product, company }) {
+  const base = '/api/accounting/invoices'
+  const mixed = await sale(a, 'AB')
+  await pool.query(
+    "INSERT INTO sale_order_items(order_id,warehouse_id,product_id,product_code,product_name,unit,quantity,unit_price,amount) VALUES (?,?,?,?,?,'个',1,10,10)",
+    [mixed, b, product, ref, ref],
+  )
+  const make = (suffix, attrs) => ({
+    invoiceType: 2, invoiceNo: ref + suffix, partyName: ref, amountNoTax: 10, taxRate: 0, taxAmount: 0,
+    amountWithTax: 10, invoiceDate: '2026-10-06', ...attrs,
+  })
+  const send = (who, body, key, id = '', cid = 1) => req('POST', base + id, who, body, undefined, {
+    'X-Request-Key': key, 'X-Company-Id': String(cid),
+  })
+  const read = (url, who = scoped, cid = 1) => req('GET', url, who, undefined, undefined, { 'X-Company-Id': String(cid) })
+  const mk = async (body, key, cid = 1) => {
+    const r = await send(multi, body, key, '', cid)
+    assert.equal(r.status, 201, r.body.message)
+    return r.body.data.id
+  }
+  const direct = make('IX1', { sourceId: mixed })
+  const createKey = ref + '-invoice', statusKey = ref + '-status'
+  const mixId = await mk(direct, createKey)
+  const allocationId = await mk(make('IX2', { allocations: [
+    { sourceId: saleA, allocatedAmount: 4 }, { sourceId: mixed, allocatedAmount: 6 },
+  ] }), ref + '-multi')
+  const otherId = await mk(make('IX3', { sourceId: saleB }), ref + '-b')
+  const ownId = await mk(make('IX4', { sourceId: saleA }), ref + '-a')
+  const foreignId = await mk(make('IX5', { sourceId: saleA }), ref + '-foreign', company)
+  const inputId = await mk(make('IX6', { invoiceType: 1, sourceId: purchaseB }), ref + '-purchase')
+  const subAccount = await insert('INSERT INTO finance_accounts (company_id,code,name,type,require_invoice) VALUES (?,?,?,1,1)', [company, ref, ref])
+  const failures = []
+  const expect = (label, got, wanted) => {
+    try { assert.deepEqual(got, wanted) } catch { failures.push({ label, got, wanted }) }
+  }
+  const ids = list => list.map(x => Number(x.id)).sort((x, y) => x - y)
+  const both = await read(base + '?keyword=' + ref, multi)
+  expect('双仓正向', ids(both.body.data.list), [mixId, allocationId, otherId, ownId, inputId])
+  const one = await read(base + '?keyword=' + ref)
+  expect('限仓列表与总数', [ids(one.body.data.list), one.body.data.pagination.total], [[ownId], 1])
+  expect('限仓搜索', ids((await read('/api/search?type=invoice&q=' + ref)).body.data), [ownId])
+  for (const id of [mixId, allocationId, otherId, inputId]) {
+    expect('受限详情 ' + id, (await read(base + '/' + id)).status, 403)
+  }
+  expect('本仓详情', (await read(base + '/' + ownId)).status, 200)
+  const trackingUrl = base + '/order-tracking?includeUnpaid=1&keyword=' + ref
+  const tracking = (await read(trackingUrl)).body.data
+  expect('跟踪限定整单', tracking.list.map(x => x.orderId), [saleA])
+  expect('本仓跟踪不泄露合开发票号码', tracking.list.some(x => x.invoiceNos.includes(ref + 'IX2')), false)
+  expect('隐藏合开票号时仍保留本订单 4 元分摊与本仓 10 元直挂', tracking.list[0].invoicedAmount, 14)
+  expect('当前账套账户', ids(tracking.invoiceAccounts).includes(subAccount), false)
+  expect('其他账套正向', ids((await read(trackingUrl, multi, company)).body.data.invoiceAccounts).includes(subAccount), true)
+  const saleDetail = '/api/sale/' + saleA
+  expect('销售详情主账套', ids((await read(saleDetail)).body.data.invoices), [ownId])
+  expect('销售详情子账套', ids((await read(saleDetail, scoped, company)).body.data.invoices), [foreignId])
+  expect('限仓豁免', (await send(scoped, { direction: 'sale', orderId: mixed, exempt: true }, ref + '-ex', '/order-exempt')).status, 403)
+  expect('限仓新建', (await send(scoped, make('IX7', { sourceId: mixed }), ref + '-new')).status, 403)
+  expect('限仓修改', (await req('PUT', base + '/' + mixId, scoped, { remark: '限仓编辑', revision: 1 })).status, 403)
+  expect('同键正常重放', (await send(multi, direct, createKey)).body.data.id, mixId)
+  const certify = { action: 'certify' }, statusPath = '/' + inputId + '/status'
+  expect('合法认证', (await send(multi, certify, statusKey, statusPath)).body.data.status, 2)
+  expect('同键认证重放', (await send(multi, certify, statusKey, statusPath)).body.data.status, 2)
+  expect('同一键换动作不得以认证代替抵扣', (await send(multi, { action: 'deduct' }, statusKey, statusPath)).status, 409)
+  expect('不同账套不能重放', (await send(multi, certify, statusKey, statusPath, company)).status, 404)
+  const result = (key, action) => read('/api/system/request-status/' + key + '?action=' + action, multi)
+  expect('合法状态回执', (await result(statusKey, 'invoice.status')).body.data.status, 'success')
+  await pool.query('DELETE FROM user_warehouse_scope WHERE user_id=? AND warehouse_id=?', [multi.id, b])
+  try {
+    expect('收窄后创建重放', (await send(multi, direct, createKey)).status, 403)
+    expect('收窄后状态重放', (await send(multi, certify, statusKey, statusPath)).status, 403)
+    for (const [key, action] of [[createKey, 'invoice.create'], [createKey, 'invoice'], [statusKey, 'invoice.status.' + inputId]]) {
+      expect('收窄后本人回执 ' + action, (await result(key, action)).status, 403)
+    }
+  } finally {
+    await pool.query('INSERT INTO user_warehouse_scope(user_id,warehouse_id) VALUES (?,?)', [multi.id, b])
+  }
+  expect('恢复后原键仍可查', (await result(createKey, 'invoice.create')).body.data.data.id, mixId)
+  expect('限仓红冲', (await send(scoped, { action: 'redFlush' }, ref + '-red', '/' + mixId + '/status')).status, 403)
+  expect('限仓删除', (await req('DELETE', base + '/' + allocationId, scoped)).status, 403)
+  const [[facts]] = await pool.query(
+    'SELECT revision,status,(SELECT invoice_exempt FROM sale_orders WHERE id=?) AS exempt FROM fin_invoices WHERE id=?', [mixed, mixId],
+  )
+  expect('拒绝后单据未变', [facts.revision, facts.status, facts.exempt], [1, 1, 0])
+  const intentKey = ref + '-intent'
+  const intentA = await sale(a, 'IntentA'), intentB = await sale(b, 'IntentB')
+  const first = await mk(make('IX8', { invoiceNo: null, sourceId: intentA }), intentKey)
+  const second = await mk(make('IX8', { invoiceNo: null, sourceId: intentB }), intentKey)
+  expect('换来源不能冒用前一张成功回执', Number(second) > 0 && second !== first, true)
+  const requests = require('../backend/src/utils/operationRequest')
+  for (const bare of [true, false]) {
+    const suffix = bare ? 'Old1' : 'Old2'
+    const priorKey = ref + suffix
+    const legacy = make(suffix, { sourceId: intentB })
+    const saved = await mk(legacy, priorKey)
+    const oldPayload = {
+      cid: 1, invoiceType: 2, invoiceCode: null, invoiceNo: legacy.invoiceNo,
+      partyName: ref, amountWithTax: 10, invoiceDate: legacy.invoiceDate,
+    }
+    const oldAction = bare ? 'invoice.create' : 'invoice.create.' + requests.creationFingerprint(oldPayload)
+    const [moved] = await pool.query(
+      "UPDATE operation_requests SET action=? WHERE user_id=? AND request_key=? AND resource_type='fin_invoice' AND resource_id=?",
+      [oldAction, multi.id, priorKey, saved],
+    )
+    assert.equal(moved.affectedRows, 1)
+    expect(suffix + ' 旧请求同内容兼容', (await send(multi, legacy, priorKey)).body.data.id, saved)
+    expect(suffix + ' 旧请求换来源', (await send(multi, { ...legacy, sourceId: intentA }, priorKey)).status, 409)
+    const [[count]] = await pool.query('SELECT COUNT(*) n FROM fin_invoices WHERE invoice_no=?', [legacy.invoiceNo])
+    expect(suffix + ' 仅创建一次', Number(count.n), 1)
+  }
+  const [[weak]] = await pool.query('SELECT order_no FROM sale_orders WHERE id=?', [saleB])
+  const weakId = await insert('INSERT INTO fin_invoices (invoice_type,invoice_no,source_no,party_name,invoice_date,company_id) VALUES (2,?,?,?,CURDATE(),1)',
+    [ref + 'Weak', weak.order_no, ref])
+  expect('仅有单号的跨仓旧票', (await read(base + '/' + weakId)).status, 403)
+  expect('仅有单号的旧票双仓正向', (await read(base + '/' + weakId, multi)).status, 200)
+  const hidden = await req('GET', '/api/system/request-status/' + createKey + '?action=invoice.create', multi,
+    undefined, undefined, { 'X-Company-Id': String(company) })
+  expect('创建回执另账套', hidden.status, 404)
+  // 只控制两个真实事务发起账套锁查询的先后。此前先读幂等表会创建过早的 RR 快照。
+  const target = await sale(a, 'Quota')
+  await insert('INSERT INTO payment_records(type,order_id,order_no,party_name,total_amount,balance) VALUES(2,?,?,?,15,15)', [target, ref+'Quota', ref])
+  const service = require('../backend/src/modules/accounting/accounting.invoice.service')
+  await assert.rejects(service.createInvoice(make('IX0', {}), { userId: multi.id }, 1, { scopeWarehouseIds: [] }),
+    { code: 'WAREHOUSE_SCOPE_DENIED' })
+  const get = pool.getConnection.bind(pool)
+  let arrivals = 0
+  const gate = Promise.withResolvers()
+  const timer = setTimeout(() => gate.reject(new Error('两个开票事务未到达账套行锁')), 5000)
+  const hook = t.mock.method(pool, 'getConnection', async () => {
+    const conn = await get()
+    const run = conn.query.bind(conn)
+    t.mock.method(conn, 'query', async (sql, args) => {
+      if (sql.includes('FROM acct_companies') && sql.includes('FOR UPDATE')) {
+        if (++arrivals === 2) gate.resolve()
+        await gate.promise
+      }
+      return run(sql, args)
+    })
+    return conn
+  }, { times: 2 })
+  try {
+    const attempts = await Promise.allSettled(['I9', 'I10'].map(suffix => service.createInvoice(
+      make(suffix, { sourceId: target }), { userId: multi.id }, 1, { requestKey: ref + suffix, scopeWarehouseIds: [a, b] },
+    )))
+    expect('两个独立请求均到达锁', arrivals, 2)
+    expect('两张 10 元并发申请不能突破 15 元额度',
+      attempts.map(x => x.status === 'fulfilled' ? 'OK' : x.reason.code).sort(), ['INVOICE_OVER_QUOTA', 'OK'])
+    const [[issued]] = await pool.query("SELECT SUM(amount_with_tax) total FROM fin_invoices WHERE source_type='sale_order' AND source_id=?", [target])
+    expect('已开票金额仅一张', Number(issued.total), 10)
+  } finally {
+    clearTimeout(timer)
+    hook.mock.restore()
+  }
+  assert.deepEqual(failures, [])
+}

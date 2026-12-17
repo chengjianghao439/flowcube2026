@@ -51,6 +51,20 @@ const requestStatus = async (req, res, next) => {
       userId: req.user?.userId ?? null,
       receiptContext,
     })
+    if (/^invoice\.(create|status)(?:\.|$)/.test(receiptContext.matchedAction ?? '')) {
+      const { requirePermission } = require('../../middleware/auth')
+      const { PERMISSIONS } = require('../../constants/permissions')
+      const { companyIdOf } = require('../../middleware/companyScope')
+      await new Promise((resolve, reject) => requirePermission(PERMISSIONS.INVOICE_VIEW)(req, res, e => e ? reject(e) : resolve()))
+      if (data.status === 'success') {
+        const { readInvoice } = require('../accounting/accounting.invoice-scope')
+        if (data.resourceType !== 'fin_invoice' || !data.resourceId ||
+            (data.data?.id != null && Number(data.data.id) !== data.resourceId)) {
+          throw new AppError('发票回执与原单不符，请核对原操作', 409, 'INVOICE_REQUEST_MISMATCH')
+        }
+        await readInvoice(require('../../config/db').pool, data.resourceId, companyIdOf(req), req.user?.warehouseIds, { receipt: true })
+      }
+    }
     const fund = /^finance\.(account|transfer|other)\.create(?:\.[a-f0-9]{16})?$/.exec(receiptContext.matchedAction ?? receiptContext.requestedAction)
     if (fund) {
       const { requirePermission } = require('../../middleware/auth')
