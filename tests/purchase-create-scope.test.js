@@ -20,7 +20,7 @@ const scope = load('utils/warehouseScope.js', { '../config/db': {}, './AppError'
 const shortReceipt = load('modules/inbound-tasks/inbound-tasks.short-receipt.js', { '../../utils/AppError': AppError, '../../utils/warehouseScope': scope, './inbound-tasks.cost': require('../backend/src/modules/inbound-tasks/inbound-tasks.cost') })
 const closeReceipt = load('modules/purchase/purchase.close-receipt.js', { '../../utils/AppError': AppError, '../../utils/warehouseScope': scope })
 const body = { supplierId: 3, supplierName: '合成供商', warehouseId: 8, warehouseName: '合成仓', items: [{ productId: 5, productCode: 'P5', productName: '合成商品', unit: '个', quantity: 2, unitPrice: 1.2345 }], operator: { userId: 7, realName: '合成制单人' }, requestKey: 'same-key' }
-function fixture({ replay = false, savedWarehouse = 8, missingReceipt = false, wrongResource = false, missingOrder = false, nullWarehouse = false, missingWarehouse = false, activeWarehouse = true, priceRefs = [] } = {}) {
+function fixture({ replay = false, savedWarehouse = 8, missingReceipt = false, wrongResource = false, missingOrder = false, nullWarehouse = false, missingWarehouse = false, activeWarehouse = true, priceRefs = [], products = [{ id: 5, is_active: 1 }] } = {}) {
   const events = [], queries = []
   const conn = {
     async beginTransaction() { events.push('begin') }, async rollback() { events.push('rollback') }, release() { events.push('release') },
@@ -30,6 +30,10 @@ function fixture({ replay = false, savedWarehouse = 8, missingReceipt = false, w
       if (sql.includes('FROM purchase_orders')) return [missingOrder ? [] : [{ id: 81, warehouse_id: nullWarehouse ? null : savedWarehouse }]]
       if (sql.includes('FROM inventory_warehouses')) return [missingWarehouse ? [] : [{ id: 8, name: '合成仓', is_active: activeWarehouse ? 1 : 0 }]]
       if (sql.includes('FROM supply_suppliers')) return [[{ is_active: 1 }]]
+      if (sql.includes('FROM product_items') && sql.includes('is_active')) {
+        assert.match(sql, /WHERE id IN \(\?\) AND deleted_at IS NULL ORDER BY id FOR SHARE/)
+        return [products.filter(p => !p.deleted_at && params[0].includes(p.id))]
+      }
       if (sql.includes('INSERT INTO purchase_orders')) { events.push('head'); return [{ insertId: 81 }] }
       if (sql.includes('INSERT INTO purchase_order_items')) { events.push('item'); return [{}] }
       if (sql.startsWith('SELECT product_id AS productId')) return [[{ productId: 5, productName: '合成商品', unitPrice: 1.2345 }]]
@@ -39,7 +43,10 @@ function fixture({ replay = false, savedWarehouse = 8, missingReceipt = false, w
         assert.deepEqual(Array.from(params[0]), [5])
         return [priceRefs]
       }
-      if (sql.includes('FROM purchase_order_items'))return [[{id:91,product_id:5,unit:'个',quantity:2,unit_price:1.2345,amount:2.47}]]
+      if (sql.includes('FROM purchase_order_items')) {
+        const inserted = queries.find(q => q.sql.startsWith('INSERT INTO purchase_order_items')).params[0]
+        return [Array.from(inserted, (r, i) => ({ id: 91 + i, product_id: r[1], unit: r[4], quantity: r[9], unit_price: r[12], amount: r[13] }))]
+      }
       if (sql.startsWith('UPDATE purchase_orders SET cash_basis='))return [{affectedRows:1}]
       throw Error(`未 stub SQL ${sql}`)
     },
@@ -108,6 +115,31 @@ test('事务内复用核心亦复核scope，非法计划组不能在已传conn�
   await assert.rejects(f.service.createWithinTransaction(f.conn, { ...body, scopeWarehouseIds: [9] }), e => e.statusCode === 403)
   assert.equal(f.queries.length, 0); noWrite(f)
 })
+test('新建及计划组按商品编号去重排序一次锁读，停用、软删或缺失均不写采购头行', async () => {
+  const products = [{ id: 9, is_active: 1 }, { id: 5, is_active: 1 }]
+  const items = [9, 5, 9, 6].map(productId => ({ ...body.items[0], productId }))
+  for (const [bad, status] of [[{ id: 6, is_active: 0 }, 400], [{ id: 6, is_active: 1, deleted_at: 1 }, 404], [null, 404]]) {
+    for (const plan of [false, true]) {
+      const f = fixture({ products: bad ? [...products, bad] : products })
+      const input = { ...body, items, scopeWarehouseIds: [8] }
+      const action = plan
+        ? f.service.createWithinTransaction(f.conn, { ...input, sourcePlanId: 71 })
+        : f.service.create(input)
+      await assert.rejects(action, e => e.statusCode === status)
+      const checks = f.queries.filter(q => q.sql.includes('FROM product_items'))
+      assert.equal(checks.length, 1)
+      assert.deepEqual(Array.from(checks[0].params[0]), [5, 6, 9])
+      assert.ok(!f.events.some(e => ['head', 'item', 'receipt', 'commit'].includes(e)))
+      if (!plan) assert.deepEqual(f.events.slice(-2), ['rollback', 'release'])
+    }
+  }
+})
+test('采购商品后来停用仍允许原成功键按原单查回，不重新折算或重建', async () => {
+  const f = fixture({ replay: true, products: [{ id: 5, is_active: 0 }] })
+  assert.equal((await f.service.create({ ...body, scopeWarehouseIds: [8] })).id, 81)
+  assert.ok(!f.queries.some(q => q.sql.includes('FROM product_items')))
+  assert.deepEqual(f.events, ['begin', 'request', 'rollback', 'release'])
+})
 test('成功同键回放核当前真实PO仓，允许不重复写、撤范围拒绝', async () => {
   const allow = fixture({ replay: true })
   assert.equal((await allow.service.create({ ...body, scopeWarehouseIds: [8] })).id, 81)
@@ -168,6 +200,44 @@ test('本人GET无原命中/未成功/其它领域不查采购，不编造succes
   for (const status of ['pending', 'failed', 'not_found']) await f.guard.assertPurchaseCreateReceipt(f.db, { status }, [], { matchedAction: 'purchase.create' })
   for (const matchedAction of [undefined, 'sale.create', 'purchase.requisition.create.1234567890abcdef', 'purchase.create.bad']) await f.guard.assertPurchaseCreateReceipt(f.db, successReceipt, [], { matchedAction })
   assert.equal(f.queries.length, 0)
+})
+test('计划预检通过后商品已停用，转采购要用同一连接重新核锁，不能消费原计划行', async () => {
+  const row = { id: 11, product_id: 5, warehouse_id: 8, supplier_id: 3, adjusted_qty: 2, status: 1, unit: '个' }
+  for (const active of [false, true]) {
+    const { conn, service, events, queries } = fixture({ products: [{ id: 5, is_active: Number(active) }] })
+    const query = conn.query
+    conn.commit = async () => { events.push('commit') }
+    conn.query = async (sql, args) => {
+      if (sql.includes('SELECT * FROM procurement_plan_items')) return [[row]]
+      if (sql.includes('ROW_NUMBER() OVER') || sql.includes('FROM supplier_product_purchase_policies')) return [[]]
+      if (sql.startsWith('SELECT id, cost_price')) return [[{ id: 5, cost_price: 1.2345, allow_decimal_qty: 1 }]]
+      if (sql.includes('SELECT COUNT(*) AS pending')) return [[{ pending: 0 }]]
+      if (sql.startsWith('UPDATE procurement_')) { events.push('link'); return [{}] }
+      return query(sql, args)
+    }
+    const planning = load('modules/procurement/procurement.service.js', {
+      '../../config/db': { pool: { async getConnection() { return conn } } }, '../../utils/AppError': AppError, '../../utils/warehouseScope': scope,
+      '../fulfillment/fulfillment.refresh': { notifyFulfillment() {} }, '../purchase/purchase.service': service,
+      '../../utils/statusTransition': { async lockStatusRow() { return { id: 21, status: 1 } }, async compareAndSetStatus() { events.push('plan') } },
+      '../../constants/documentStatusRules': { assertStatusAction() {} }, '../../utils/codeGenerator': {},
+      '../../utils/operationRequest': { async beginOperationRequest() { return { replay: false } }, async completeOperationRequest() { events.push('receipt') } },
+      '../inventory/inventory.procurement': { async getProcurementPlan() { return { list: [{ id: '5-8', netRequirement: 2 }] } } },
+      './procurement.planning': { async lockPlanning() {}, roundPurchase: n => n }, '../../utils/backendTime': {},
+      './procurement.policies': { async getPolicy() { events.push('precheck'); return { packMultiple: 1, conversionRate: 1, minimumOrderQty: 0 } } },
+      '../../utils/pagination': {}, '../../utils/qtyPrecision': {},
+    })
+    const action = planning.convert(21, { itemIds: [11], operator: body.operator, requestKey: 'plan', scopeWarehouseIds: [8] })
+    if (active) {
+      assert.equal((await action).createdOrders.length, 1)
+      assert.deepEqual(events.slice(-5), ['link', 'plan', 'receipt', 'commit', 'release'])
+    } else {
+      await assert.rejects(action, e => e.statusCode === 400)
+      assert.deepEqual(events.slice(-2), ['rollback', 'release'])
+      assert.ok(!events.some(e => ['head', 'item', 'link', 'plan', 'receipt', 'commit'].includes(e)))
+    }
+    assert.ok(events.includes('precheck'))
+    assert.equal(queries.filter(q => q.sql.includes('FROM product_items') && q.sql.includes('FOR SHARE')).length, 1)
+  }
 })
 test('计划转采购显式把同一已授权scope和事务传入复用创建核心', async () => {
   const items = [{ id: 11, product_id: 5, warehouse_id: 8, supplier_id: 3, adjusted_qty: 2, status: 1 }, { id: 12, product_id: 6, warehouse_id: 9, supplier_id: 3, adjusted_qty: 2, status: 1 }]

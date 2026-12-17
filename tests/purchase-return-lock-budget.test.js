@@ -28,6 +28,116 @@ const closeReceipt = load('modules/purchase/purchase.close-receipt.js', { '../..
 const qtyPrecision = require('../backend/src/utils/qtyPrecision')
 const operator = { userId: 9, realName: 'fixture' }
 
+function draftProductFixture(products, previous = []) {
+  const order = { id: 81, warehouse_id: 8, supplier_id: 3, status: 1 }
+  const stages = [], writes = [], checks = []
+  let lines = previous
+  const conn = {
+    async beginTransaction() { stages.push('begin') },
+    async rollback() { stages.push('rollback') },
+    release() { stages.push('release') },
+    async query(sql, args = []) {
+      if (sql.includes('FROM purchase_orders WHERE')) {
+        assert.match(sql, /FOR UPDATE/)
+        stages.push('lock-order')
+        return [[order]]
+      }
+      if (sql.includes('FROM inventory_warehouses')) return [[{ id: 8, is_active: 1 }]]
+      if (sql.includes('FROM supply_suppliers')) return [[{ id: 3, is_active: 1 }]]
+      if (/FROM (sale_order_expected_bindings|payment_records|purchase_returns)/.test(sql)) return [[]]
+      if (sql.startsWith('SELECT') && sql.includes('FROM purchase_order_items')) {
+        assert.equal(Number(args[0]), order.id)
+        if (!writes.length) {
+          assert.match(sql, /WHERE order_id=\? ORDER BY id FOR UPDATE/)
+          stages.push('lock-lines')
+        }
+        return [lines]
+      }
+      if (sql.includes('FROM product_items')) {
+        assert.match(sql, /ORDER BY id FOR SHARE/)
+        if (sql.includes('is_active')) {
+          assert.match(sql, /deleted_at IS NULL/)
+          stages.push('lock-products')
+          checks.push(Array.from(args[0]))
+        } else stages.push('quantity-policy')
+        return [products.filter(p => args[0].includes(p.id) && (!p.deleted_at || !sql.includes('deleted_at IS NULL')))]
+      }
+      if (sql.includes('FROM product_units')) return [[{ unit_name: '箱', conversion_rate: 4 }]]
+      if (/^(UPDATE purchase_orders|DELETE FROM purchase_order_items|INSERT INTO purchase_order_items)/.test(sql)) {
+        writes.push(sql.split(' ')[0])
+        if (sql.startsWith('INSERT')) {
+          lines = Array.from(args[0], (row, i) => ({
+            id: 100 + i, product_id: row[1], unit: row[4], entry_unit: row[5],
+            quantity: row[9], entry_qty: row[10], conversion_rate: row[11], unit_price: row[12], amount: row[13],
+          }))
+        }
+        return [{ affectedRows: 1 }]
+      }
+      throw Error('未模拟采购编辑语句 ' + sql)
+    },
+  }
+  const pool = { async getConnection() { return conn }, async query(sql) {
+    assert.equal(stages.at(-1), 'release')
+    if (sql.startsWith('SELECT * FROM purchase_orders')) return [[order]]
+    if (sql.startsWith('SELECT * FROM purchase_order_items')) return [lines]
+    assert.match(sql, /FROM (inbound_tasks|inbound_task_items|payment_records|purchase_returns)/)
+    return [[]]
+  } }
+  const service = load('modules/purchase/purchase.service.js', {
+    '../inbound-tasks/inbound-tasks.short-receipt': shortReceipt, './purchase.close-receipt': closeReceipt,
+    '../../constants/purchaseOrderStatus': require('../backend/src/constants/purchaseOrderStatus'),
+    '../fulfillment/fulfillment.refresh': { async captureDimensions() {}, async commitFulfillment() { stages.push('commit') } },
+    '../../config/db': { pool }, '../../utils/AppError': AppError, '../../utils/codeGenerator': {},
+    '../inbound-tasks/inbound-tasks.helpers': {}, '../inbound-tasks/inbound-tasks.query': { async loadInboundTaskClosureSummary() { return new Map() } },
+    '../../utils/inboundThresholds': { async getInboundClosureThresholds() { return {} } },
+    '../../utils/statusTransition': transition, '../../constants/documentStatusRules': status, '../../utils/operationRequest': {},
+    '../inbound-tasks/inbound-tasks.settle': {}, '../../utils/unitConversion': require('../backend/src/utils/unitConversion'),
+    '../../utils/warehouseScope': scope, '../../utils/selfApprove': {}, '../../utils/pagination': {},
+    '../../utils/priceReference': { async getPriceReferenceWarnings() { return [] } },
+  })
+  const edit = items => service.update(order.id, { supplierId: 3, warehouseId: 8, items }, operator, [8])
+  return { edit, stages, writes, checks }
+}
+
+const originalItem = { productId: 5, unit: '个', quantity: '8.00', entryUnit: '箱', entryQty: '2.00', conversionRate: '4.000000', unitPrice: '1.23450000' }
+const draftLine = { productId: 5, productCode: 'P5', productName: '合成商品', unit: '个', entryUnit: '箱', quantity: 2, unitPrice: 4.938 }
+
+test('编辑采购先锁单与原行，再批量锁商品。停用、软删或不存在的替换行不得删除旧明细', async () => {
+  for (const [bad, statusCode] of [[{ id: 6, is_active: 0 }, 400], [{ id: 6, is_active: 1, deleted_at: 1 }, 404], [null, 404]]) {
+    const f = draftProductFixture(bad ? [bad] : [], [originalItem])
+    await assert.rejects(f.edit([{ ...draftLine, productId: 6 }]), e => e.statusCode === statusCode)
+    assert.deepEqual(f.checks, [[6]])
+    assert.deepEqual(f.writes, [])
+    assert.deepEqual(f.stages.slice(-2), ['rollback', 'release'])
+  }
+})
+test('停用旧商品只保留原样行，不能重复借用、改量、改价或换单位', async () => {
+  for (const items of [[draftLine, draftLine], [{ ...draftLine, quantity: 3 }], [{ ...draftLine, unitPrice: 5 }],
+    [{ ...draftLine, entryUnit: '个', quantity: 8, unitPrice: 1.2345 }]]) {
+    const f = draftProductFixture([{ id: 5, is_active: 0 }], [originalItem])
+    await assert.rejects(f.edit(items), e => e.statusCode === 400)
+    assert.deepEqual(f.writes, [])
+  }
+})
+test('保留停用原行可同时选启用商品，重复商品只做一次批量状态核验，折算和金额沿用原规则', async () => {
+  const f = draftProductFixture([{ id: 5, is_active: 0 }, { id: 8, is_active: 1 }], [originalItem])
+  const other = { ...draftLine, productId: 8, entryUnit: '个', quantity: 3, unitPrice: 1.5 }
+  const saved = await f.edit([other, draftLine, other])
+  assert.deepEqual(f.checks, [[5, 8]])
+  assert.deepEqual(f.stages.slice(0, 5), ['begin', 'lock-order', 'lock-lines', 'lock-products', 'quantity-policy'])
+  assert.deepEqual(f.stages.slice(-2), ['commit', 'release'])
+  assert.deepEqual(f.writes, ['UPDATE', 'DELETE', 'INSERT', 'UPDATE'])
+  assert.deepEqual(Array.from(saved.items, i => [i.productId, i.quantity, i.unitPrice, i.amount]), [[8, 3, 1.5, 4.5], [5, 8, 1.2345, 9.88], [8, 3, 1.5, 4.5]])
+})
+test('停用商品的多条旧明细可重排，缺历史录入单位和录入量时沿用基本单位，不合并重复行', async () => {
+  const legacy = { productId: 5, unit: '个', quantity: '2.00', entryUnit: null, entryQty: null, unitPrice: '3.00000000' }
+  const f = draftProductFixture([{ id: 5, is_active: 0 }], [originalItem, legacy, legacy])
+  const oldLine = { ...draftLine, entryUnit: null, quantity: 2, unitPrice: 3 }
+  const saved = await f.edit([oldLine, draftLine, oldLine])
+  assert.deepEqual(f.checks, [[5]])
+  assert.deepEqual(Array.from(saved.items, i => [i.entryUnit, i.entryQty, i.amount]), [['个', 2, 6], ['箱', 2, 9.88], ['个', 2, 6]])
+})
+
 function linkedInboundFixture(t, warehouseId, audited = false) {
   const { db } = require('./helpers/changeRecordsActivityScope').activityPurchaseFixture(t)
   db.exec(`

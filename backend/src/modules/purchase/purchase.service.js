@@ -352,6 +352,48 @@ async function findById(id, scopeWarehouseIds = null, { canSale = false } = {}) 
   return order
 }
 
+// 草稿保存会重建明细，不能用客户端行号证明旧商品归属。按原行逐笔匹配，防止复制同一条停用商品。
+function purchaseLineKey({ productId, unit, entryUnit, quantity, entryQty, conversionRate, unitPrice }) {
+  return JSON.stringify([Number(productId), unit, entryUnit || unit, Number(quantity),
+    Number(entryQty ?? quantity), Number(conversionRate ?? 1), Number(unitPrice)])
+}
+
+async function preparePurchaseItems(conn, items, orderId = null) {
+  if (!items.length) return []
+  // 编辑已持有采购单锁。先锁本单原行，再依照折算校验的相同顺序锁商品。
+  const [previous] = orderId == null ? [[]] : await conn.query(
+    `SELECT product_id AS productId, unit, entry_unit AS entryUnit, quantity,
+            entry_qty AS entryQty, conversion_rate AS conversionRate, unit_price AS unitPrice
+       FROM purchase_order_items WHERE order_id=? ORDER BY id FOR UPDATE`, [orderId],
+  )
+  const ids = [...new Set(items.map(item => Number(item.productId)))].sort((a, b) => a - b)
+  const [products] = await conn.query(
+    'SELECT id, is_active FROM product_items WHERE id IN (?) AND deleted_at IS NULL ORDER BY id FOR SHARE', [ids],
+  )
+  const activeById = new Map(products.map(p => [Number(p.id), Number(p.is_active) === 1]))
+  const inactiveError = id => new AppError(`商品 ${id} 已停用，无法新增或变更采购明细`, 400)
+  for (const id of ids) {
+    if (!activeById.has(id)) throw new AppError(`商品 ${id} 不存在`, 404)
+    if (!activeById.get(id) && !previous.length) throw inactiveError(id)
+  }
+  const remainingByLine = new Map()
+  for (const row of previous) {
+    if (activeById.get(Number(row.productId)) !== false) continue
+    const key = purchaseLineKey(row)
+    remainingByLine.set(key, (remainingByLine.get(key) || 0) + 1)
+  }
+  const folded = await foldEntryItems(conn, items)
+  return folded.map(item => {
+    if (!activeById.get(Number(item.productId))) {
+      const key = purchaseLineKey(item)
+      const left = remainingByLine.get(key) || 0
+      if (!left) throw inactiveError(item.productId)
+      remainingByLine.set(key, left - 1)
+    }
+    return { ...item, amount: cash.cashNumber(cash.productCents(item.quantity, item.unitPrice)) }
+  })
+}
+
 // 事务内建单核心：供应商校验 + 建采购单草稿(status=1) + 明细。承接调用方 conn，不自管事务、不做幂等
 // （幂等由外层 create 的 operationRequest 负责）。供采购计划转采购(procurement.service.convert)在同一事务复用。
 async function createWithinTransaction(conn, { supplierId, supplierName, warehouseId, warehouseName, expectedDate, taxIncluded = false, taxRate = 0, remark, sourcePlanId = null, demandLinks = null, items, operator, scopeWarehouseIds = null }) {
@@ -372,7 +414,7 @@ async function createWithinTransaction(conn, { supplierId, supplierName, warehou
   const resolvedSupplierName = supplierRow.name || supplierName
   const resolvedWarehouseName = warehouseRow.name || warehouseName
   const orderNo = await genOrderNo(conn)
-  const folded=(await foldEntryItems(conn,items)).map(i=>({...i,amount:cash.cashNumber(cash.productCents(i.quantity,i.unitPrice))}))
+  const folded = await preparePurchaseItems(conn, items)
   const total=cash.cashNumber(cash.sumCashCents(folded.map(i=>i.amount)))
   const taxIncludedFlag = taxIncluded ? 1 : 0
   const normalizedTaxRate = taxIncludedFlag ? Math.max(0, Math.min(1, Number(taxRate) || 0)) : 0
@@ -505,7 +547,7 @@ async function update(id, { supplierId, supplierName, warehouseId, warehouseName
     const [[financial]]=await conn.query('SELECT id FROM payment_records WHERE type=1 AND order_id=? LIMIT 1 FOR SHARE',[id])
     const [[executed]]=await conn.query('SELECT id FROM purchase_returns WHERE purchase_order_id=? AND status=3 AND deleted_at IS NULL LIMIT 1 FOR SHARE',[id])
     if(financial||executed)throw new AppError('采购单已有执行财务事实，不能重冻原分预算，请核对原账',409,'PURCHASE_CASH_BASIS_REQUIRED')
-    const folded=(await foldEntryItems(conn,items)).map(i=>({...i,amount:cash.cashNumber(cash.productCents(i.quantity,i.unitPrice))}))
+    const folded = await preparePurchaseItems(conn, items, id)
     const total=cash.cashNumber(cash.sumCashCents(folded.map(i=>i.amount)))
     const nextTaxIncluded = taxIncluded !== undefined ? (taxIncluded ? 1 : 0) : Number(row.tax_included ? 1 : 0)
     const nextTaxRate = nextTaxIncluded
