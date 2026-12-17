@@ -25,7 +25,7 @@ before(async () => {
  await q('INSERT INTO user_warehouse_scope(user_id,warehouse_id) VALUES(?,?),(?,?)',[uid,wh[0],uid,wh[1]])
  const token=await issueFixtureAccessToken(pool, uid, {expiresIn:'10m'})
  const sessions=[]; for(let i=0;i<4;i++) { const session=crypto.randomBytes(24).toString('hex');const did=await insert('INSERT INTO pda_devices(device_code,device_name,warehouse_id,status,secret_hash) VALUES(?,?,?,\'active\',?)',[suffix+'D'+i,'审计设备',wh[i],bcrypt.hashSync('fixture',4)]);await q('INSERT INTO pda_device_sessions(device_id,user_id,session_token_hash,warehouse_id,scopes,expires_at) VALUES(?,?,?,?,?,DATE_ADD(NOW(),INTERVAL 1 DAY))',[did,uid,req('backend/src/modules/pda/pda.sessions.service').hashToken(session),wh[i],'[]']); sessions.push(session) }
- const app=express(); app.use(express.json());app.use('/api/system',req('backend/src/modules/system/system.routes'));app.use('/api/warehouses',req('backend/src/modules/warehouses/warehouses.routes'));app.use('/api/transfer',req('backend/src/modules/transfer/transfer.routes'));app.use('/api/stockcheck',req('backend/src/modules/stockcheck/stockcheck.routes'));app.use(req('backend/src/middleware/errorHandler'));server=await new Promise(r=>{const s=app.listen(0,'127.0.0.1',()=>r(s))});const base='http://127.0.0.1:'+server.address().port
+ const app=express(); app.use(express.json());app.use('/api/system',req('backend/src/modules/system/system.routes'));app.use('/api/warehouses',req('backend/src/modules/warehouses/warehouses.routes'));app.use('/api/transfer',req('backend/src/modules/transfer/transfer.routes'));app.use('/api/document-activity',req('backend/src/modules/document-activity/document-activity.routes'));app.use('/api/stockcheck',req('backend/src/modules/stockcheck/stockcheck.routes'));app.use(req('backend/src/middleware/errorHandler'));server=await new Promise(r=>{const s=app.listen(0,'127.0.0.1',()=>r(s))});const base='http://127.0.0.1:'+server.address().port
  async function http(label,method,path,body,device,key){const headers={Authorization:'Bearer '+token,'Content-Type':'application/json'};if(device!==undefined){headers['X-Client']='pda';headers['X-PDA-Session']=sessions[device]}if(key)headers['X-Request-Key']=suffix+key;const r=await fetch(base+path,{method,headers,body:body?JSON.stringify(body):undefined});const data=await r.json();const record={label,method,path,status:r.status,response:data};if(path.includes('/scan-')) record.sqlAfter={items:(await q('SELECT order_id,quantity,deducted_qty,received_qty FROM transfer_order_items WHERE order_id=?',[Number(path.split('/')[3])]))[0],order:(await q('SELECT id,status FROM transfer_orders WHERE id=?',[Number(path.split('/')[3])]))[0],container:(await q('SELECT barcode,warehouse_id,status,transfer_order_id FROM inventory_containers WHERE barcode=?',[body.containerBarcode]))[0]};evidence.calls.push(record);return record}
  const item=quantity=>({productId:product,productCode:suffix+'P',productName:'调拨审计商品',unit:'个',quantity})
  const payload=(from,to,items)=>({fromWarehouseId:wh[from],fromWarehouseName:suffix+'仓'+from,toWarehouseId:wh[to],toWarehouseName:suffix+'仓'+to,items})
@@ -60,6 +60,13 @@ after(async () => {
 })
 
 function success(r) { assert.equal(r.status,200,JSON.stringify(r)); return r.response.data }
+
+async function transferProgress(http, id) {
+  const view = success(await http('activity', 'GET', '/api/document-activity/transfer/' + id))
+  const progress = view.sections.find(s => s.group === 'progress')
+  assert.equal(progress.rows.length, 1)
+  return progress
+}
 test('R2-06 creation rejects both warehouses outside scope without inserting',async()=>{
  const {http,payload,item}=ctx; const [[before]]=await q('SELECT COUNT(*) n FROM transfer_orders')
  const result=await http('outside-create','POST','/api/transfer',payload(2,3,[item(1)]));assert.equal(result.status,403)
@@ -306,6 +313,10 @@ test('在途取消指明两条处理路径，已发收齐才可短发结案，�
   assert.equal(payload.reason, reason)
   assert.equal(payload.shortLines.length, 1)
   assert.deepEqual(payload.voidedContainers, [])
+  const short = await transferProgress(http, id)
+  assert.match(short.description, /短发结案/)
+  assert.equal(short.columns.some(c => c.key === 'transportLossQty'), false)
+  assert.equal(short.rows[0].transportLossQty, 0)
 })
 
 test('长中文和非 BMP 原因可上报、驳回，24 箱核销重试不重复写事件', async () => {
@@ -355,6 +366,11 @@ test('长中文和非 BMP 原因可上报、驳回，24 箱核销重试不重复
   const done = success(await execute(1))
   assert.equal(done.voidedCount, boxes.length)
   assert.deepEqual(success(await execute(1)), done)
+  const loss = await transferProgress(http, id)
+  assert.match(loss.description, /运输损耗/)
+  assert.ok(loss.columns.some(c => c.key === 'transportLossQty'))
+  assert.equal(loss.rows[0].transportLossQty, boxes.length)
+  assert.equal(loss.rows[0].inTransitQty, 0)
   const [events] = await q(`SELECT event_type, description, CHAR_LENGTH(description) AS chars, payload_json
     FROM transfer_order_events WHERE transfer_order_id=? AND event_type LIKE 'TRANSFER_DISCREPANCY_%' ORDER BY id`, [id])
   assert.deepEqual(events.map(row => row.event_type), ['REPORTED', 'REJECTED', 'REPORTED', 'APPROVED', 'EXECUTED']

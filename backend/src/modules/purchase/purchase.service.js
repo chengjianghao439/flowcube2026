@@ -28,7 +28,7 @@ function receiptQuantityFields(row) {
   const open = [2, 5].includes(Number(row.status))
   return { totalOrderedQty: ordered, totalReceivedQty: received, totalAssignedQty: assigned, totalPutawayQty: putaway,
     remainingUnreceivedQty: unreceived, remainingReceivableQty: open ? unreceived : 0,
-    availableToCreateQty: Number(row.status) === 2 ? Math.max(0, roundQty(ordered - assigned)) : 0,
+    availableToCreateQty: Number(row.status) === 2 && !Number(row.has_hidden_inbound) ? Math.max(0, roundQty(ordered - assigned)) : 0,
     pendingPutawayQty: Math.max(0, roundQty(received - putaway)),
     cancelledRemainingQty: row.closed_reason === 'short_close' ? unreceived : 0,
     closedReason: row.closed_reason || null }
@@ -52,7 +52,7 @@ function fmtOrder(row) {
     // 与 closeRemaining() 的两条硬性前提保持完全一致（相关收货订单均已上架完成 + 已有实收数量），
     // 供列表页判断是否展示"关闭剩余"入口，避免对必然失败的订单诱导点击。
     canCloseRemaining: row.pending_inbound_count !== undefined
-      ? Number(row.pending_inbound_count) === 0 && Number(row.putaway_received_qty || 0) > 0
+      ? !Number(row.has_hidden_inbound) && Number(row.pending_inbound_count) === 0 && Number(row.putaway_received_qty || 0) > 0
       : undefined,
     remark: row.remark,
     operatorId: row.operator_id,
@@ -75,6 +75,30 @@ const PO_COLUMNS = `po.id, po.order_no, po.supplier_id, po.supplier_name, po.war
   po.approved_at, po.reject_reason, po.closed_reason, po.source_plan_id`
 
 const genOrderNo = conn => generateDailyCode(conn, 'PO', 'purchase_orders', 'order_no')
+
+// 正常收货任务与采购同仓。历史错链只展示授权数量，不把不可见的占量误报为可新建或可短装结案。
+async function readInboundTotals(orderIds, scopeWarehouseIds) {
+  const scope = scopeFilter(scopeWarehouseIds, 'it.warehouse_id')
+  const [rows] = await pool.query(
+    `SELECT order_id,
+            COALESCE(SUM(CASE WHEN visible=1 THEN assigned_qty ELSE 0 END), 0) AS total_assigned_qty,
+            COALESCE(SUM(CASE WHEN visible=1 THEN received_qty ELSE 0 END), 0) AS total_received_qty,
+            COALESCE(SUM(CASE WHEN visible=1 THEN putaway_qty ELSE 0 END), 0) AS total_putaway_qty,
+            MAX(1-visible) AS has_hidden_inbound,
+            COUNT(DISTINCT CASE WHEN visible=1 AND audit_status <> 1 THEN task_id END) AS pending_inbound_count,
+            COALESCE(SUM(CASE WHEN visible=1 AND audit_status=1 THEN putaway_qty ELSE 0 END), 0) AS putaway_received_qty
+       FROM (
+         SELECT iti.purchase_order_id AS order_id, it.id AS task_id, it.audit_status,
+                ${EFFECTIVE_ASSIGNED_QTY_SQL} AS assigned_qty, iti.received_qty, iti.putaway_qty,
+                CASE WHEN 1=1${scope.sql} THEN 1 ELSE 0 END AS visible
+           FROM inbound_task_items iti JOIN inbound_tasks it ON it.id = iti.task_id
+          WHERE iti.purchase_order_id IN (?) AND it.deleted_at IS NULL AND it.status <> 5
+       ) AS facts
+      GROUP BY order_id`,
+    [...scope.params, orderIds],
+  )
+  return rows
+}
 
 async function findAll({ page=1, pageSize=20, keyword='', status=null, productId=null, supplierId=null, warehouseId=null, startDate=null, endDate=null, remark=null, operatorId=null, overdueOnly=false, scopeWarehouseIds=null }) {
   const { pageSize: ps, offset } = normalizePagination({ page, pageSize })
@@ -147,25 +171,12 @@ async function findAll({ page=1, pageSize=20, keyword='', status=null, productId
   const inboundMap = new Map()
   const waitingSaleMap = new Map()
   if (pageIds.length) {
-    const [[orderedRows], [inboundRows], [waitingRows]] = await Promise.all([
+    const [[orderedRows], inboundRows, [waitingRows]] = await Promise.all([
       pool.query(
         'SELECT order_id, COALESCE(SUM(quantity), 0) AS total_ordered_qty FROM purchase_order_items WHERE order_id IN (?) GROUP BY order_id',
         [pageIds],
       ),
-      pool.query(
-        `SELECT
-           iti.purchase_order_id AS order_id,
-           COALESCE(SUM(${EFFECTIVE_ASSIGNED_QTY_SQL}), 0) AS total_assigned_qty,
-           COALESCE(SUM(iti.putaway_qty), 0) AS total_putaway_qty,
-           COALESCE(SUM(iti.received_qty), 0) AS total_received_qty,
-           COUNT(DISTINCT CASE WHEN it.audit_status <> 1 THEN it.id END) AS pending_inbound_count,
-           COALESCE(SUM(CASE WHEN it.audit_status = 1 THEN iti.putaway_qty ELSE 0 END), 0) AS putaway_received_qty
-         FROM inbound_task_items iti
-         JOIN inbound_tasks it ON it.id = iti.task_id
-         WHERE iti.purchase_order_id IN (?) AND it.deleted_at IS NULL AND it.status <> 5
-         GROUP BY iti.purchase_order_id`,
-        [pageIds],
-      ),
+      readInboundTotals(pageIds, scopeWarehouseIds),
       pool.query(
         `SELECT b.purchase_order_id AS order_id, COUNT(DISTINCT b.sale_order_id) AS waiting_sale_count, COALESCE(SUM(b.qty), 0) AS waiting_sale_qty
            FROM sale_order_expected_bindings b
@@ -190,6 +201,7 @@ async function findAll({ page=1, pageSize=20, keyword='', status=null, productId
       total_assigned_qty: inb?.total_assigned_qty ?? 0,
       total_putaway_qty: inb?.total_putaway_qty ?? 0,
       total_received_qty: inb?.total_received_qty ?? 0,
+      has_hidden_inbound: inb?.has_hidden_inbound ?? 0,
       pending_inbound_count: inb?.pending_inbound_count ?? 0,
       putaway_received_qty: inb?.putaway_received_qty ?? 0,
       waiting_sale_count: wait?.count ?? 0,
@@ -212,6 +224,8 @@ async function findById(id, scopeWarehouseIds = null, { canSale = false } = {}) 
   if (!rows[0]) throw new AppError('采购单不存在', 404)
   assertInScope(scopeWarehouseIds, rows[0].warehouse_id, '采购单')
   const order = fmtOrder(rows[0])
+  const inboundScope = scopeFilter(scopeWarehouseIds, 'it.warehouse_id')
+  const relatedScope = scopeFilter(scopeWarehouseIds, 'warehouse_id')
   const [items] = await pool.query('SELECT * FROM purchase_order_items WHERE order_id=?',[id])
   const [lineProgressRows] = await pool.query(
     `SELECT iti.purchase_item_id,
@@ -219,9 +233,9 @@ async function findById(id, scopeWarehouseIds = null, { canSale = false } = {}) 
             COALESCE(SUM(iti.received_qty), 0) AS received_qty,
             COALESCE(SUM(iti.putaway_qty), 0) AS putaway_qty
        FROM inbound_task_items iti JOIN inbound_tasks it ON it.id = iti.task_id
-      WHERE iti.purchase_order_id = ? AND it.deleted_at IS NULL AND it.status <> 5
+      WHERE iti.purchase_order_id = ? AND it.deleted_at IS NULL AND it.status <> 5${inboundScope.sql}
       GROUP BY iti.purchase_item_id`,
-    [id],
+    [id, ...inboundScope.params],
   )
   const progressByItem = new Map(lineProgressRows.map(r => [Number(r.purchase_item_id), r]))
   order.items = items.map(r => {
@@ -241,19 +255,10 @@ async function findById(id, scopeWarehouseIds = null, { canSale = false } = {}) 
     }
   })
 
-  const [[qty]] = await pool.query(
-    `SELECT COALESCE(SUM(${EFFECTIVE_ASSIGNED_QTY_SQL}),0) AS total_assigned_qty,
-            COALESCE(SUM(iti.received_qty),0) AS total_received_qty,
-            COALESCE(SUM(iti.putaway_qty),0) AS total_putaway_qty,
-            COUNT(DISTINCT CASE WHEN it.audit_status <> 1 THEN it.id END) AS pending_inbound_count,
-            COALESCE(SUM(CASE WHEN it.audit_status = 1 THEN iti.putaway_qty ELSE 0 END), 0) AS putaway_received_qty
-     FROM inbound_task_items iti JOIN inbound_tasks it ON it.id = iti.task_id
-     WHERE iti.purchase_order_id = ? AND it.deleted_at IS NULL AND it.status<>5`,
-    [id],
-  )
+  const [qty] = await readInboundTotals([id], scopeWarehouseIds)
   Object.assign(order, receiptQuantityFields({ ...rows[0], ...qty,
     total_ordered_qty: roundQty(items.reduce((sum, item) => sum + Number(item.quantity), 0)) }))
-  order.canCloseRemaining = Number(qty?.pending_inbound_count || 0) === 0 && Number(qty?.putaway_received_qty || 0) > 0
+  order.canCloseRemaining = !Number(qty?.has_hidden_inbound) && Number(qty?.pending_inbound_count || 0) === 0 && Number(qty?.putaway_received_qty || 0) > 0
 
   const [[payableRow]] = await pool.query(
     `SELECT id, total_amount, paid_amount, balance, status, confirm_status, settlement_type, due_date
@@ -274,9 +279,9 @@ async function findById(id, scopeWarehouseIds = null, { canSale = false } = {}) 
   const [returnRows] = await pool.query(
     `SELECT id, return_no, status, total_amount, created_at
        FROM purchase_returns
-      WHERE purchase_order_id = ? AND deleted_at IS NULL
+      WHERE purchase_order_id = ? AND deleted_at IS NULL${relatedScope.sql}
       ORDER BY id DESC`,
-    [id],
+    [id, ...relatedScope.params],
   )
   order.purchaseReturns = returnRows.map(r => ({
     id: Number(r.id),
@@ -290,14 +295,14 @@ async function findById(id, scopeWarehouseIds = null, { canSale = false } = {}) 
   const [taskRows] = await pool.query(
     `SELECT * FROM inbound_tasks
      WHERE id IN (SELECT DISTINCT task_id FROM inbound_task_items WHERE purchase_order_id = ?)
-       AND deleted_at IS NULL
+       AND deleted_at IS NULL${relatedScope.sql}
      ORDER BY created_at ASC`,
-    [id],
+    [id, ...relatedScope.params],
   )
   // 展示的状态要跟收货订单详情页一致：不能只看 status（4=已完成）字段，还要叠加
   // 打印超时/失败、上架超期等异常——否则这里显示"已完成"，点进去却是"异常中"。
   const thresholds = await getInboundClosureThresholds()
-  const closureSummaryMap = await loadInboundTaskClosureSummary(taskRows.map(r => r.id), thresholds)
+  const closureSummaryMap = await loadInboundTaskClosureSummary(taskRows.map(r => r.id), thresholds, pool, scopeWarehouseIds)
   order.inboundTasks = taskRows.map(r => {
     const task = fmtTask(r)
     const withClosure = buildTaskWithClosure(task, [], closureSummaryMap.get(task.id), [], [], thresholds)
@@ -519,7 +524,7 @@ async function update(id, { supplierId, supplierName, warehouseId, warehouseName
     await commitFulfillment(conn, 'purchase', id, previousDimensions)
   } catch(e){ await conn.rollback(); throw e }
   finally { conn.release() }
-  const saved = await findById(id)
+  const saved = await findById(id, scopeWarehouseIds)
   // 采购价格参考（P2-3）：以折算后基本单位单价对比历史均价
   const priceWarnings = await getPriceReferenceWarnings(saved.items)
   if (priceWarnings.length) saved.priceWarnings = priceWarnings

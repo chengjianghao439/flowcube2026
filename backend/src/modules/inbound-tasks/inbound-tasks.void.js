@@ -5,7 +5,7 @@ const { CONTAINER_STATUS, syncStockFromContainers, lockStockDimension, getStockP
 const { MOVE_TYPE, writeInventoryLog } = require('../../engine/inventoryEngine')
 const { appendInboundEvent, assertPurchaseOrdersOpen } = require('./inbound-tasks.helpers')
 const { lockStatusRow, compareAndSetStatus } = require('../../utils/statusTransition')
-const { assertInScope, scopeFilter } = require('../../utils/warehouseScope')
+const { assertInScope, scopeFilter, effectiveWarehouseScope } = require('../../utils/warehouseScope')
 const { assertStatusAction } = require('../../constants/documentStatusRules')
 const { recomputePurchasePayable } = require('./inbound-tasks.settle')
 const { findById } = require('./inbound-tasks.query')
@@ -497,7 +497,7 @@ async function voidReceipt(taskId, operator, scopeWarehouseIds = null, { pdaWare
     )
 
     await commitFulfillment(conn, 'inbound', taskId)
-    return findById(taskId)
+    return findById(taskId, effectiveWarehouseScope(scopeWarehouseIds, pdaWarehouseId))
   } catch (e) {
     await conn.rollback()
     throw e
@@ -633,7 +633,7 @@ async function requestVoidReceipt(taskId, { reason = null } = {}, operator, scop
       { containerCount: activeOrPending.length },
     )
     await conn.commit()
-    return findById(taskId)
+    return findById(taskId, scopeWarehouseIds)
   } catch (e) {
     await conn.rollback()
     throw e
@@ -661,7 +661,7 @@ async function cancelVoidReceiptRequest(taskId, operator, scopeWarehouseIds = nu
     await conn.query('DELETE FROM inbound_task_void_verifications WHERE task_id = ?', [taskId])
     await appendInboundEvent(conn, taskId, 'receipt_void_cancelled', '取消撤回收货申请', 'ERP 已取消该收货单的撤回申请', operator)
     await conn.commit()
-    return findById(taskId)
+    return findById(taskId, scopeWarehouseIds)
   } catch (e) {
     await conn.rollback()
     throw e

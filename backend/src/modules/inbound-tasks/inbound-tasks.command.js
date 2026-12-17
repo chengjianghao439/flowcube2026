@@ -175,7 +175,7 @@ async function submit(taskId, operator, scopeWarehouseIds = null) {
       null,
     )
     await commitFulfillment(conn, 'inbound', taskId)
-    return findById(taskId)
+    return findById(taskId, scopeWarehouseIds)
   } catch (e) {
     await conn.rollback()
     throw e

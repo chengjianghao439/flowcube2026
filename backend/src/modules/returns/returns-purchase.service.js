@@ -170,9 +170,10 @@ async function findByIdPR(id, scopeWarehouseIds = null) {
   const ret=fmtPR(rows[0])
   const [items]=await pool.query('SELECT * FROM purchase_return_items WHERE return_id=?',[id])
   ret.items=items.map(r=>({id:r.id,sourceItemId:r.purchase_item_id||null,productId:r.product_id,productCode:r.product_code,productName:r.product_name,articleNumber:r.article_number||null,spec:r.spec||null,color:r.color||null,unit:r.unit,entryUnit:r.entry_unit||r.unit,quantity:Number(r.quantity),entryQty:r.entry_qty!=null?Number(r.entry_qty):Number(r.quantity),conversionRate:Number(r.conversion_rate),unitPrice:Number(r.unit_price),amount:Number(r.amount)}))
+  const taskScope = scopeFilter(scopeWarehouseIds, 'warehouse_id')
   const [[task]]=await pool.query(
-    "SELECT id, task_no, status FROM warehouse_tasks WHERE return_id=? AND task_type='purchase_return' AND deleted_at IS NULL ORDER BY id DESC LIMIT 1",
-    [id],
+    `SELECT id, task_no, status FROM warehouse_tasks WHERE return_id=? AND task_type='purchase_return' AND deleted_at IS NULL${taskScope.sql} ORDER BY id DESC LIMIT 1`,
+    [id, ...taskScope.params],
   )
   ret.task = task ? { id: Number(task.id), taskNo: task.task_no, status: Number(task.status), statusName: WT_STATUS_NAME[Number(task.status)] || '未知' } : null
   const [refundRows] = await pool.query(

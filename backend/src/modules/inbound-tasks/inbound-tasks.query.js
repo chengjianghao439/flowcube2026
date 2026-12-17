@@ -80,7 +80,7 @@ function buildTaskWithClosure(task, items = [], summary = {}, timeline = [], rec
   return base
 }
 
-async function loadInboundTaskClosureSummary(taskIds, thresholds = DEFAULT_INBOUND_THRESHOLDS, conn = pool) {
+async function loadInboundTaskClosureSummary(taskIds, thresholds = DEFAULT_INBOUND_THRESHOLDS, conn = pool, scopeWarehouseIds = null) {
   const ids = [...new Set((taskIds || []).map(Number).filter(id => Number.isFinite(id) && id > 0))]
   if (!ids.length) return new Map()
   const placeholders = ids.map(() => '?').join(',')
@@ -142,6 +142,8 @@ async function loadInboundTaskClosureSummary(taskIds, thresholds = DEFAULT_INBOU
     ],
   )
 
+  // 先限定历史任务的仓库再取最近一条。调入仓补打不能替代原仓最近一次的打印结果。
+  const jobs = scopeFilter(scopeWarehouseIds, 'warehouse_id')
   const [printRows] = await conn.query(
     `SELECT
         task_id,
@@ -168,14 +170,14 @@ async function loadInboundTaskClosureSummary(taskIds, thresholds = DEFAULT_INBOU
        INNER JOIN (
          SELECT ref_id, MAX(id) AS max_id
          FROM print_jobs
-         WHERE ref_type = 'inventory_container'
+         WHERE ref_type = 'inventory_container'${jobs.sql}
          GROUP BY ref_id
        ) latest_ref ON latest_ref.ref_id = c.id
        INNER JOIN print_jobs latest ON latest.id = latest_ref.max_id
        WHERE c.inbound_task_id IN (${placeholders})
      ) AS jobs
      GROUP BY task_id`,
-    [EXPIRE_MESSAGE, printTimeoutMinutes, EXPIRE_MESSAGE, CLIENT_OFFLINE_MESSAGE, ...ids],
+    [EXPIRE_MESSAGE, printTimeoutMinutes, EXPIRE_MESSAGE, CLIENT_OFFLINE_MESSAGE, ...jobs.params, ...ids],
   )
 
   const map = new Map(ids.map(id => [id, {
@@ -256,13 +258,16 @@ async function loadInboundTimeline(taskId, conn = pool) {
   }))
 }
 
-async function loadInboundRecentPrintJobs(taskId, thresholds = DEFAULT_INBOUND_THRESHOLDS, conn = pool) {
+async function loadInboundRecentPrintJobs(taskId, thresholds = DEFAULT_INBOUND_THRESHOLDS, conn = pool, scopeWarehouseIds = null) {
+  const current = scopeFilter(scopeWarehouseIds, 'c.warehouse_id')
+  const jobs = scopeFilter(scopeWarehouseIds, 'j.warehouse_id')
+  const printers = scopeFilter(scopeWarehouseIds, 'pr.warehouse_id')
   const [rows] = await conn.query(
     `SELECT
         j.id,
         j.status,
         j.printer_id,
-        j.error_message,
+        CASE WHEN j.printer_id IS NULL OR pr.id IS NOT NULL THEN j.error_message END AS error_message,
         j.ref_id,
         j.ref_code,
         j.created_at,
@@ -274,18 +279,18 @@ async function loadInboundRecentPrintJobs(taskId, thresholds = DEFAULT_INBOUND_T
         c.product_id,
         p.code AS product_code,
         p.name AS product_name,
-        c.remaining_qty
+        CASE WHEN c.deleted_at IS NULL${current.sql} THEN c.remaining_qty END AS remaining_qty
      FROM print_jobs j
      INNER JOIN inventory_containers c
        ON j.ref_type = 'inventory_container'
       AND j.ref_id = c.id
      LEFT JOIN inbound_tasks t ON t.id = c.inbound_task_id
      LEFT JOIN product_items p ON p.id = c.product_id
-     LEFT JOIN printers pr ON pr.id = j.printer_id
-     WHERE c.inbound_task_id = ?
+     LEFT JOIN printers pr ON pr.id = j.printer_id${printers.sql}
+     WHERE c.inbound_task_id = ?${jobs.sql}
      ORDER BY j.id DESC
      LIMIT 20`,
-    [taskId],
+    [...current.params, ...printers.params, taskId, ...jobs.params],
   )
   return rows.map(row => ({
     ...deriveInboundPrintJobState(row, thresholds),
@@ -300,7 +305,7 @@ async function loadInboundRecentPrintJobs(taskId, thresholds = DEFAULT_INBOUND_T
     productId: row.product_id != null ? Number(row.product_id) : null,
     productCode: row.product_code || null,
     productName: row.product_name || null,
-    qty: Number(row.remaining_qty || 0),
+    qty: row.remaining_qty == null ? null : Number(row.remaining_qty),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   }))
@@ -356,15 +361,15 @@ async function findAll({ page = 1, pageSize = 20, keyword = '', status = null, p
   )
   const list = rows.map(fmtTask)
   const thresholds = await getInboundClosureThresholds()
-  const summaryMap = await loadInboundTaskClosureSummary(list.map(item => item.id), thresholds)
+  const summaryMap = await loadInboundTaskClosureSummary(list.map(item => item.id), thresholds, pool, scopeWarehouseIds)
   return {
     list: list.map(task => buildTaskWithClosure(task, [], summaryMap.get(task.id), [], [], thresholds)),
     pagination: { page, pageSize: ps, total },
   }
 }
 
-// scopeWarehouseIds 默认 null：内部调用方（submit/void 等拿返回值）保持原行为，
-// 只有 HTTP controller 传 req.user.warehouseIds，用于挡住「知道 id 就直查详情」
+// 详情和提交后的回读都要传原作业范围，包含已认证 PDA 的单仓约束。
+// 内部不限仓调用仍可传 null。
 async function findById(id, scopeWarehouseIds = null, conn = pool) {
   const [[row]] = await conn.query('SELECT * FROM inbound_tasks WHERE id = ? AND deleted_at IS NULL', [id])
   if (!row) throw new AppError('入库任务不存在', 404)
@@ -389,17 +394,21 @@ async function findById(id, scopeWarehouseIds = null, conn = pool) {
   )
   const formattedItems = items.map(fmtItem)
   const thresholds = await getInboundClosureThresholds()
-  const summaryMap = await loadInboundTaskClosureSummary([id], thresholds, conn)
+  const summaryMap = await loadInboundTaskClosureSummary([id], thresholds, conn, scopeWarehouseIds)
   const timeline = await loadInboundTimeline(id, conn)
-  const recentPrintJobs = await loadInboundRecentPrintJobs(id, thresholds, conn)
+  const recentPrintJobs = await loadInboundRecentPrintJobs(id, thresholds, conn, scopeWarehouseIds)
+  // 手动打印是当前收货作业，不能把已调走的箱或他仓补打任务交给原仓继续打印。
   const [awaitingRows] = await conn.query(
     `SELECT j.id
        FROM print_jobs j
        INNER JOIN inventory_containers c
          ON j.ref_type = 'inventory_container'
         AND j.ref_id = c.id
+       INNER JOIN inbound_tasks t ON t.id = c.inbound_task_id
       WHERE c.inbound_task_id = ?
         AND c.deleted_at IS NULL
+        AND ${AT_RECEIVING_WAREHOUSE}
+        AND j.warehouse_id = t.warehouse_id
         AND j.status = 4
       ORDER BY j.id ASC`,
     [id],

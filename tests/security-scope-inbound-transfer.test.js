@@ -69,7 +69,7 @@ function inboundFixture({ warehouse = 8, transferred = false, outsideCandidates 
     '../../utils/statusTransition': { async lockStatusRow() { return task }, async compareAndSetStatus() { events.push('status') } },
     '../../constants/documentStatusRules': { assertStatusAction: () => ({ from: [3], to: 1 }) },
     './inbound-tasks.settle': { async recomputePurchasePayable() { events.push('payable') } },
-    './inbound-tasks.query': { async findById() { return { id: 21 } } },
+    './inbound-tasks.query': { async findById(id, warehouseIds) { return { id, warehouseIds } } },
     '../print-jobs/print-jobs.service': { async voidPendingPrintJobsForContainers() { events.push('print') } },
   })
   return { service, conn, events, calls }
@@ -97,13 +97,16 @@ test('未调拨正常收货允许撤回，在途仍拒绝，任务越范围先�
   const operator = { userId: 7 }
   const execute = () => normal.service.voidReceipt(21, operator, [8], { pdaWarehouseId: 8 })
   await assert.rejects(execute(), { statusCode: 409, code: 'INBOUND_VOID_REQUEST_REQUIRED' })
-  await normal.service.requestVoidReceipt(21, { reason: '测试撤回' }, operator, [8])
+  const requested = await normal.service.requestVoidReceipt(21, { reason: '测试撤回' }, operator, [8])
+  assert.deepEqual(requested.warehouseIds, [8])
   await assert.rejects(execute(), { statusCode: 409, code: 'INBOUND_VOID_BOXES_UNVERIFIED' })
   assert.ok(!normal.events.some(e => ['payable', 'log', 'sync', 'status', 'print'].includes(e)))
   const scan = await normal.service.verifyVoidContainer(21, { barcode: 'I11' }, operator, { scopeWarehouseIds: [8], pdaWarehouseId: 8 })
   assert.equal(scan.allVerified, true)
   normal.events.length = 0
-  assert.equal((await execute()).id, 21)
+  const result = await execute()
+  assert.equal(result.id, 21)
+  assert.deepEqual(Array.from(result.warehouseIds), [8])
   assert.ok(normal.events.includes('payable')); assert.ok(normal.events.includes('commit'))
   const transit = inboundFixture({ inTransit: true })
   await assert.rejects(transit.service.voidReceipt(21, { userId: 7 }, [8]), error => error.statusCode === 409 && /调拨在途/.test(error.message))
@@ -258,6 +261,199 @@ test('收货列表移除混合数量展示后保持闭环与全容器编辑守�
   assert.equal(summary.receivedQty, 3); assert.equal(summary.putawayQty, 1)
   assert.equal(f.calls.length, 4); assert.match(f.calls[0].sql, /GROUP BY task_id/)
   assert.doesNotMatch(f.calls[0].sql, /OVER|GROUP BY task_id, product_id/)
+})
+
+test('撤销撤回申请后回读收货详情沿用原仓授权', async () => {
+  const f = inboundFixture()
+  const result = await f.service.cancelVoidReceiptRequest(21, { userId: 7 }, [8])
+  assert.deepEqual(result.warehouseIds, [8])
+})
+
+test('多仓账号在单仓 PDA 完成撤回后，只按设备绑定仓返回打印历史', async () => {
+  const f = inboundFixture()
+  const operator = { userId: 7 }
+  await f.service.verifyVoidContainer(21, { barcode: 'I11' }, operator, { scopeWarehouseIds: [8,9], pdaWarehouseId: 8 })
+  const result = await f.service.voidReceipt(21, operator, [8,9], { pdaWarehouseId: 8 })
+  assert.deepEqual(Array.from(result.warehouseIds), [8])
+})
+
+test('收货草稿提交后回读详情使用同一账号范围', async () => {
+  const task = { id: 21, warehouse_id: 8, status: 1 }
+  const conn = { async beginTransaction() {}, release() {}, async rollback() {} }
+  const service = load('modules/inbound-tasks/inbound-tasks.command.js', {
+    '../../config/db': { pool: { async getConnection() { return conn } } }, '../../utils/warehouseScope': scope,
+    '../../utils/qtyPrecision': {}, '../../engine/containerEngine': {}, '../print-jobs/print-jobs.service': {},
+    '../print-jobs/print-jobs.reprint-source': {}, '../print-jobs/print-jobs.reprint-intent': {},
+    '../fulfillment/fulfillment.refresh': { async commitFulfillment() {} },
+    './inbound-tasks.helpers': { async appendInboundEvent() {} }, './inbound-tasks.status': { assertTaskCanSubmit() {} },
+    './inbound-tasks.putaway': {}, './inbound-tasks.query': { async findById(id, warehouseIds) { return { id, warehouseIds } } },
+    '../../utils/statusTransition': { async lockStatusRow() { return task }, async compareAndSetStatus() {} },
+    '../../utils/operationRequest': {}, './inbound-tasks.create-receipt': {}, './inbound-tasks.edit-rules': {},
+  })
+  const submitted = await service.submit(21, { userId: 7 }, [8])
+  assert.deepEqual(submitted.warehouseIds, [8])
+  assert.equal((await service.submit(21, { userId: 7 }, null)).warehouseIds, null)
+  await assert.rejects(service.submit(21, { userId: 7 }, [9]), { statusCode: 403 })
+})
+
+function inboundPrintReader(pool) {
+  const thresholds = { printTimeoutMinutes: 5, putawayTimeoutHours: 24 }
+  const deps = {
+    '../../utils/inboundThresholds': { DEFAULT_INBOUND_THRESHOLDS: thresholds, getInboundClosureThresholds: async () => thresholds },
+    '../../engine/containerEngine': { CONTAINER_STATUS: statuses },
+  }
+  deps['../print-jobs/print-jobs.status'] = load('modules/print-jobs/print-jobs.status.js', deps)
+  deps['./inbound-tasks.status'] = load('modules/inbound-tasks/inbound-tasks.status.js', deps)
+  return load('modules/inbound-tasks/inbound-tasks.query.js', {
+    ...deps, '../../config/db': { pool }, '../../utils/logger': {}, '../../utils/warehouseScope': scope,
+    './inbound-tasks.helpers': { fmtTask: row => ({ id: row.id, status: row.status }), fmtItem: row => row },
+  })
+}
+
+test('原收货仓按可见打印任务取最近状态和批次，改仓机器的名称编码和异常不回流', async t => {
+  const { pool, db } = require('./helpers/changeRecordsActivityScope').activityPrintFixture(t)
+  const reader = inboundPrintReader(pool)
+  const detail = await reader.findById(11, [8])
+  const { list } = await reader.findAll({ scopeWarehouseIds: [8] })
+  for (const task of [detail, list[0]]) {
+    assert.equal(task.printSummary.success, 1)
+    assert.equal(task.printSummary.failed, 0)
+    assert.equal(task.exceptionFlags.hasException, false)
+  }
+  assert.deepEqual(Array.from(detail.recentPrintJobs, r => r.id), [42,41,40])
+  assert.equal(detail.recentPrintJobs[0].qty, null)
+  assert.equal(detail.recentPrintJobs[0].printerName, '机-A')
+  assert.doesNotMatch(JSON.stringify(detail), /机-B|CODE-B|ERR-/)
+  assert.equal(detail.awaitingPrintJobIds.length, 0)
+  for (const all of [null, [8,9]]) {
+    const visible = await reader.findById(11, all)
+    assert.equal(visible.printSummary.failed, 1)
+    assert.equal(visible.exceptionFlags.hasException, true)
+    assert.equal(visible.recentPrintJobs[0].qty, 7)
+    assert.equal(visible.recentPrintJobs[0].errorMessage, 'ERR-OTHER')
+    assert.ok(visible.printBatches.some(batch => batch.printerNames.includes('机-B')))
+    assert.equal(visible.awaitingPrintJobIds.length, 0)
+  }
+  db.exec('UPDATE inventory_containers SET warehouse_id=8, transfer_order_id=7; UPDATE print_jobs SET status=4 WHERE id=42')
+  assert.equal((await reader.findById(11, [8])).awaitingPrintJobIds.length, 0)
+  db.exec('UPDATE inventory_containers SET transfer_order_id=NULL, remaining_qty=0')
+  const returned = await reader.findById(11, [8])
+  assert.deepEqual(Array.from(returned.awaitingPrintJobIds), [42])
+  assert.equal(returned.recentPrintJobs[0].qty, 0)
+  assert.doesNotMatch(JSON.stringify(returned), /机-B|CODE-B|ERR-/)
+  db.exec('UPDATE inventory_containers SET deleted_at=1')
+  const deleted = await reader.findById(11, [8])
+  assert.equal(deleted.recentPrintJobs[0].qty, null)
+  assert.equal(deleted.awaitingPrintJobIds.length, 0)
+})
+
+test('销退详情保留原质检数，隔离箱和返货出库清单分别核验当前仓及软删标记', async t => {
+  const { db, pool } = require('./helpers/changeRecordsActivityScope').activityPrintFixture(t)
+  db.exec(`
+    CREATE TABLE sale_returns(id, warehouse_id, deleted_at, status, sale_order_id, ordinary_net_basis_order_id);
+    INSERT INTO sale_returns VALUES(13,8,NULL,2,NULL,NULL);
+    CREATE TABLE sale_ordinary_return_bases(order_id);
+    CREATE TABLE sale_return_items(return_id);
+    INSERT INTO return_tasks VALUES (15,13,'sale',9,NULL,'RT-B',5),(16,13,'sale',8,1,'REMOVED',5);
+    CREATE TABLE return_task_items(task_id,rejected_qty);
+    INSERT INTO return_task_items VALUES (12,10),(15,20);
+    INSERT INTO warehouse_tasks(id,task_no,warehouse_id,task_type,return_id,status) VALUES
+      (17,'W-A',8,'sale_return_out',13,2),(18,'W-B',9,'sale_return_out',13,2);
+    ALTER TABLE inventory_containers ADD COLUMN locked_by_task_id;
+    UPDATE inventory_containers SET status=6 WHERE id=2;
+    INSERT INTO inventory_containers(id,warehouse_id,source_ref_type,source_ref_id,remaining_qty,status,deleted_at) VALUES
+      (3,8,'sale_return',12,1,6,NULL),(4,8,'sale_return',12,2,6,1);
+    INSERT INTO inventory_containers(id,warehouse_id,locked_by_task_id,remaining_qty,status,deleted_at) VALUES
+      (5,8,17,2,1,NULL),(6,9,17,4,1,NULL),(7,8,17,9,1,1);
+  `)
+  const reader = load('modules/returns/returns-sale.service.js', {
+    '../../config/db': { pool }, '../../utils/warehouseScope': scope, '../../engine/containerEngine': { CONTAINER_STATUS: { ...statuses, REJECTED: 6 } },
+    '../sale/sale.commercial-returns': {}, '../sale/sale.commercial-store': {}, '../sale/sale.ordinary-return-money': {},
+    '../../utils/statusTransition': {}, '../../utils/operationRequest': {}, './return-events.service': {}, './returns.helpers': {},
+    '../../utils/unitConversion': {}, '../return-tasks/return-tasks.service': { RT_STATUS_NAME: {} },
+    '../../constants/warehouseTaskStatus': { WT_STATUS_NAME: {} },
+  })
+  const a = await reader.findByIdSR(13, [8])
+  assert.equal(a.task.taskNo, 'RT-A')
+  assert.equal(a.task.rejectedQty, 10)
+  assert.deepEqual(Array.from(a.task.rejectedContainers, c => c.id), [3])
+  assert.equal(a.reverseTask.taskNo, 'W-A')
+  assert.deepEqual(Array.from(a.reverseTask.containers, c => c.id), [5])
+  const both = await reader.findByIdSR(13, [8,9])
+  assert.equal(both.task.taskNo, 'RT-B')
+  assert.equal(both.reverseTask.taskNo, 'W-B')
+  db.exec('UPDATE return_tasks SET deleted_at=1 WHERE id=15; UPDATE warehouse_tasks SET deleted_at=1 WHERE id=18')
+  const all = await reader.findByIdSR(13)
+  assert.deepEqual(Array.from(all.task.rejectedContainers, c => c.id), [2,3])
+  assert.deepEqual(Array.from(all.reverseTask.containers, c => c.id), [5,6])
+})
+
+test('采购退货详情先核仓再取最近任务，软删及错单关联不遮挡原仓历史', async t => {
+  const { db, pool } = require('./helpers/changeRecordsActivityScope').activityPurchaseFixture(t)
+  db.exec(`
+    CREATE TABLE purchase_return_items(return_id);
+    INSERT INTO warehouse_tasks(id,task_no,warehouse_id,task_type,return_id,status,deleted_at) VALUES
+      (51,'P-A',8,'purchase_return',36,2,NULL),(52,'P-B',9,'purchase_return',36,2,NULL),
+      (53,'GONE',8,'purchase_return',36,2,1),(54,'WRONG',8,'sale_return_out',36,2,NULL);
+  `)
+  const reader = load('modules/returns/returns-purchase.service.js', {
+    '../../config/db': { pool: { query: (sql, args) => sql.includes('FROM supplier_refund_orders') ? [[]] : pool.query(sql, args) } },
+    '../../utils/warehouseScope': scope, '../../utils/unitConversion': {}, '../../utils/statusTransition': {},
+    './return-events.service': {}, '../../utils/operationRequest': {}, './returns.helpers': {},
+    '../refunds/supplier-refunds.pr-gate': {}, './returns.purchase-lock': {}, '../purchase/purchase.cash-money': {},
+  })
+  assert.equal((await reader.findByIdPR(36, [8])).task.taskNo, 'P-A')
+  assert.equal((await reader.findByIdPR(36, null)).task.taskNo, 'P-B')
+  db.exec('UPDATE warehouse_tasks SET deleted_at=1 WHERE id=51')
+  assert.equal((await reader.findByIdPR(36, [8])).task, null)
+})
+
+test('采购列表和详情按仓库汇总关联任务，有隐藏任务时不误开短装或新增收货入口', async t => {
+  const { db, pool } = require('./helpers/changeRecordsActivityScope').activityPurchaseFixture(t)
+  const inbound = inboundPrintReader(pool)
+  const summaries = []
+  const purchase = load('modules/purchase/purchase.service.js', {
+    '../../config/db': { pool }, '../../utils/warehouseScope': scope, '../../utils/statusTransition': {},
+    '../../utils/inboundThresholds': { getInboundClosureThresholds: async () => ({}) },
+    '../inbound-tasks/inbound-tasks.helpers': { fmtTask: row => ({ id: row.id, status: row.status }) },
+    '../inbound-tasks/inbound-tasks.query': { ...inbound, async loadInboundTaskClosureSummary(...args) {
+      summaries.push(args[3])
+      return inbound.loadInboundTaskClosureSummary(...args)
+    } },
+    '../fulfillment/fulfillment.refresh': {}, '../../utils/codeGenerator': {}, '../../utils/operationRequest': {},
+    '../inbound-tasks/inbound-tasks.settle': {}, '../../utils/unitConversion': { roundQty: n => Math.round(n * 100) / 100 },
+    '../../utils/selfApprove': {}, '../../utils/priceReference': {}, './purchase.cash-money': {}, './purchase.close-receipt': {},
+  })
+  const detail = await purchase.findById(31, [8])
+  const { list } = await purchase.findAll({ scopeWarehouseIds: [8] })
+  for (const a of [detail, list[0]]) {
+    assert.equal(a.totalReceivedQty, 4)
+    assert.equal(a.totalAssignedQty, 4)
+    assert.equal(a.totalPutawayQty, 4)
+    assert.equal(a.canCloseRemaining, false)
+    assert.equal(a.availableToCreateQty, 0)
+  }
+  assert.deepEqual(Array.from(detail.inboundTasks, task => task.id).sort(), [11,35])
+  assert.deepEqual(Array.from(detail.purchaseReturns, r => r.id), [36])
+  assert.equal(detail.items[0].receivedQty, 4)
+  assert.deepEqual(summaries[0], [8])
+  for (const all of [null, [8,9]]) {
+    const visible = await purchase.findById(31, all)
+    assert.equal(visible.totalReceivedQty, 7)
+    assert.equal(visible.totalPutawayQty, 5)
+    assert.equal(visible.availableToCreateQty, 8)
+    assert.equal(visible.canCloseRemaining, false)
+    assert.deepEqual(Array.from(visible.inboundTasks, task => task.id).sort(), [11,33,35])
+    assert.deepEqual(Array.from(visible.purchaseReturns, r => r.id), [37,36])
+  }
+  db.exec('UPDATE inbound_tasks SET deleted_at=1 WHERE id=33')
+  const same = await purchase.findById(31, [8])
+  const sameList = await purchase.findAll({ scopeWarehouseIds: [8] })
+  for (const task of [same, sameList.list[0]]) {
+    assert.equal(task.totalReceivedQty, 4)
+    assert.equal(task.availableToCreateQty, 11)
+    assert.equal(task.canCloseRemaining, true)
+  }
 })
 test('候选有界浏览稳定分页，精确核实范围过滤，建单锁采购头再锁完整明细且聚合不带LIMIT', async () => {
   const f = inboundReadFixture()

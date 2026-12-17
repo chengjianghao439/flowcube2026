@@ -122,5 +122,126 @@ async function runActivityScopeCases(c, test) {
     const rows=[];book.eachSheet(sheet=>sheet.eachRow(row=>rows.push(row.values)));assert.ok(rows.length>1);assert.ok(!JSON.stringify(rows).includes(marks.B))
     return {directForbiddenDetail:403,pdaPriceFieldsAbsent:true,currentSaleReadable:true,actualExportRows:rows.length,scope:'新增审计不进入当前详情或现有销售导出；不概括全系统历史字段'}
   })
+  await test('销退活动中的任务、操作、旧请求及业务摘要均按可见仓和软删标记过滤', async () => {
+    const key = 'RA' + String(c.mark).slice(-14)
+    const returnId = await c.insert(
+      'INSERT INTO sale_returns(return_no,customer_id,customer_name,warehouse_id,warehouse_name,status,operator_id,operator_name) VALUES(?,?,?,?,?,2,?,?)',
+      [key, c.customer.id, c.customer.name, c.a.id, c.a.name, c.userId, key])
+    const ids = {}
+    for (const [tag, wh] of [['OWN', c.a], ['OTHER', c.b], ['REMOVED', c.a]]) {
+      const taskNo = key + '-' + tag
+      const taskId = await c.insert(
+        "INSERT INTO return_tasks(task_no,return_type,return_id,return_no,warehouse_id,warehouse_name,status) VALUES(?,'sale',?,?,?,?,5)",
+        [taskNo, returnId, key, wh.id, wh.name])
+      ids[tag] = taskId
+      await c.insert('INSERT INTO return_task_items(task_id,product_id,product_code,product_name,unit,expected_qty,received_qty,checked_qty,putaway_qty) VALUES(?,?,?,?,?,1,1,1,1)',
+        [taskId, product.id, product.code, product.name, product.unit])
+      if (tag === 'REMOVED') await c.pool.query('UPDATE return_tasks SET deleted_at=NOW() WHERE id=?', [taskId])
+      await c.insert("INSERT INTO document_operation_events(document_type,document_id,title,description,created_by,created_by_name) VALUES ('return-task',?,'退货作业',?,?,?)",
+        [taskId, 'OP-' + taskNo, c.userId, key])
+      await c.insert("INSERT INTO operation_logs(user_id,user_name,method,path,status_code) VALUES(?,?,'POST',?,200)",
+        [c.userId, 'OLD-' + taskNo, '/api/return-tasks/' + taskId + '/receive'])
+      await c.insert("INSERT INTO return_order_events(return_type,return_id,return_no,event_type,title,description,payload_json,created_by_name) VALUES('sale',?,?,'RETURN_RECEIVE_RECORDED','退货收货已登记',?,?,?)",
+        [returnId, key, 'BIZ-' + taskNo, JSON.stringify({taskId, packageCount: 1, totalQty: 1}), 'ACTOR-' + taskNo])
+    }
+    await c.insert("INSERT INTO return_order_events(return_type,return_id,return_no,event_type,title) VALUES('sale',?,?,'RETURN_CREATED',?)", [returnId, key, 'ORIGINAL-' + key])
+    const activityService = c.req('backend/src/modules/document-activity/document-activity.service')
+    const details = c.req('backend/src/modules/returns/returns-sale.service')
+    const own = await activityService.getActivity('sale-return', returnId, { warehouseIds: [c.a.id] })
+    assert.equal((await details.findByIdSR(returnId, [c.a.id])).task.id, ids.OWN)
+    const all = await c.ok('GET', '/document-activity/sale-return/' + returnId)
+    for (const [result, canSeeOther] of [[own, false], [all, true]]) {
+      const text = JSON.stringify(result)
+      assert.ok(text.includes('ORIGINAL-' + key))
+      for (const prefix of ['OP-', 'OLD-', 'BIZ-', 'ACTOR-']) {
+        assert.ok(text.includes(prefix + key + '-OWN'), prefix)
+        assert.equal(text.includes(prefix + key + '-OTHER'), canSeeOther, prefix)
+      }
+      assert.ok(!text.includes(key + '-REMOVED'))
+      if (!canSeeOther) assert.ok(!text.includes(key + '-OTHER'))
+    }
+    return { own: true, hidden: true, deleted: true, preservedHistory: true }
+  })
 }
-module.exports={runActivityScopeCases}
+
+// 与上面的隔离 MySQL 夹具互不相连。单测使用真实 SELECT 对照同一组 A→B 和 A→B→A 历史。
+function activityPrintFixture(t) {
+  const { DatabaseSync } = require('node:sqlite')
+  const db = new DatabaseSync(':memory:')
+  t.after(() => db.close())
+  db.exec(`
+    CREATE TABLE inbound_tasks(id, warehouse_id, status, deleted_at, created_at);
+    INSERT INTO inbound_tasks VALUES (11,8,4,NULL,NULL);
+    CREATE TABLE return_tasks(id, return_id, return_type, warehouse_id, deleted_at, task_no, status);
+    INSERT INTO return_tasks VALUES (12,13,'sale',8,NULL,'RT-A',5);
+    CREATE TABLE inventory_containers(id,barcode,inbound_task_id,source_ref_type,source_ref_id,warehouse_id,
+      product_id,unit,initial_qty,remaining_qty,status,location_id,created_at,deleted_at,transfer_order_id);
+    INSERT INTO inventory_containers VALUES
+      (1,'BOX',11,NULL,NULL,9,1,'件',10,7,1,29,NULL,NULL,NULL),
+      (2,'RETURN',NULL,'sale_return',12,9,1,'件',10,7,1,29,NULL,NULL,NULL);
+    CREATE TABLE warehouse_locations(id,warehouse_id,code,deleted_at);
+    INSERT INTO warehouse_locations VALUES (28,8,'LOC-A',NULL),(29,9,'LOC-B',NULL);
+    CREATE TABLE product_items(id,code,name,article_number,spec,color);
+    CREATE TABLE printers(id,warehouse_id,code,name);
+    INSERT INTO printers VALUES (38,8,'CODE-A','机-A'),(39,9,'CODE-B','机-B');
+    CREATE TABLE print_jobs(id,warehouse_id,ref_id,ref_type,printer_id,status,error_message,ref_code,created_at,
+      updated_at,dispatch_reason,job_type,package_label_invalidated_at);
+    INSERT INTO print_jobs VALUES
+      (40,8,1,'inventory_container',38,2,NULL,'BOX',NULL,NULL,NULL,NULL,NULL),
+      (41,8,1,'inventory_container',39,3,'ERR-B','BOX',NULL,NULL,NULL,NULL,NULL),
+      (42,8,1,'inventory_container',38,2,NULL,'BOX',NULL,NULL,NULL,NULL,NULL),
+      (43,9,1,'inventory_container',39,4,NULL,'BOX',NULL,NULL,NULL,NULL,NULL),
+      (44,9,1,'inventory_container',39,3,'ERR-OTHER','BOX',NULL,NULL,NULL,NULL,NULL),
+      (45,8,2,'inventory_container',38,2,NULL,'RETURN',NULL,NULL,NULL,NULL,NULL),
+      (46,9,2,'inventory_container',39,3,'ERR-OTHER','RETURN',NULL,NULL,NULL,NULL,NULL),
+      (47,8,3,'package',39,3,'ERR-B','PK',NULL,NULL,NULL,'package_label',NULL),
+      (48,9,3,'package',39,2,NULL,'PK',NULL,NULL,NULL,'package_label',NULL);
+    CREATE TABLE packages(id,warehouse_task_id,barcode,status);
+    INSERT INTO packages VALUES (3,14,'PK',2);
+    CREATE TABLE warehouse_tasks(id,task_no,warehouse_id,task_type,return_id,deleted_at,status,shipped_at,created_at);
+    INSERT INTO warehouse_tasks(id,task_no) VALUES (14,'WT');
+  `)
+  const pool = { async query(sql, params = []) {
+    // 其余执行、上架、事件明细由专门套件覆盖。TIMESTAMPDIFF 在本例里没有待派发/进行中任务。
+    if (/FROM (return_task_items i JOIN|inbound_task_events|warehouse_task_items|scan_logs|inventory_logs|warehouse_task_events|package_items)\b|AS overdue_containers/.test(sql)) return [[]]
+    if (sql.includes('FROM inbound_task_items') && !sql.includes('purchase_order_id')) return [[]]
+    const values = []
+    let index = 0
+    const select = sql.replace(/TIMESTAMPDIFF\(MINUTE, latest\.updated_at, NOW\(\)\)/g, '0').replace(/\?/g, () => {
+      const value = params[index++]
+      const list = Array.isArray(value) ? value : [value]
+      values.push(...list)
+      return list.map(() => '?').join(',')
+    })
+    assert.equal(index, params.length)
+    return [db.prepare(select).all(...values)]
+  } }
+  return { db, pool }
+}
+
+function activityPurchaseFixture(t) {
+  const { pool, db } = activityPrintFixture(t)
+  db.exec(`
+    CREATE TABLE purchase_orders(id,order_no,supplier_id,supplier_name,warehouse_id,warehouse_name,
+      status,expected_date,tax_included,tax_rate,total_amount,remark,operator_id,operator_name,
+      created_at,updated_at,deleted_at,need_approval,approved_by,approved_by_name,
+      approved_at,reject_reason,closed_reason,source_plan_id);
+    INSERT INTO purchase_orders(id,warehouse_id,status) VALUES(31,8,2);
+    CREATE TABLE purchase_order_items(id,order_id,quantity);
+    INSERT INTO purchase_order_items VALUES(32,31,15);
+    ALTER TABLE inbound_tasks ADD COLUMN audit_status;
+    ALTER TABLE inbound_tasks ADD COLUMN closed_reason;
+    UPDATE inbound_tasks SET audit_status=1;
+    INSERT INTO inbound_tasks(id,warehouse_id,status,deleted_at,audit_status) VALUES
+      (33,9,3,NULL,0),(34,8,4,1,1),(35,8,5,NULL,1);
+    CREATE TABLE inbound_task_items(task_id,purchase_order_id,purchase_item_id,ordered_qty,received_qty,putaway_qty);
+    INSERT INTO inbound_task_items VALUES (11,31,32,4,4,4),(33,31,32,3,3,1),(34,31,32,5,5,5),(35,31,32,7,7,7);
+    CREATE TABLE purchase_returns(id,purchase_order_id,warehouse_id,deleted_at,return_no,status,total_amount,created_at);
+    INSERT INTO purchase_returns(id,purchase_order_id,warehouse_id) VALUES(36,31,8),(37,31,9);
+  `)
+  return { db, pool: { async query(sql, params) {
+    if (/FROM (payment_records|sale_order_expected_bindings)/.test(sql)) return [[]]
+    return pool.query(sql, params)
+  } } }
+}
+module.exports={runActivityScopeCases,activityPrintFixture,activityPurchaseFixture}
