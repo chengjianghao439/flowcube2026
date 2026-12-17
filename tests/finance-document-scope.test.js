@@ -16,6 +16,7 @@ function load(relative, deps, transform = source => source) {
   } }, { filename })
   return module.exports
 }
+require('./helpers/finance-operation-receipt-checks')(load)
 const warehouseScope = load('utils/warehouseScope.js', { '../config/db': {}, './AppError': AppError })
 const helperPath = path.join(base, 'utils/saleDocumentScope.js')
 const saleScope = fs.existsSync(helperPath) ? load('utils/saleDocumentScope.js', { './AppError': AppError, './warehouseScope': warehouseScope, './sqlIdentifier': require('../backend/src/utils/sqlIdentifier') }) : {}

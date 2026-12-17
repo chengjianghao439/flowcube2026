@@ -90,6 +90,8 @@ before(async () => {
   const app = express()
   app.use(express.json())
   app.use('/api/finance', req('backend/src/modules/finance/finance.routes'))
+  app.use('/api/payments', req('backend/src/modules/payments/payments.routes'))
+  app.use('/api/hr', req('backend/src/modules/hr/hr.routes'))
   app.use('/api/transfer', req('backend/src/modules/transfer/transfer.routes'))
   app.use('/api/stockcheck', req('backend/src/modules/stockcheck/stockcheck.routes'))
   app.use('/api/returns', req('backend/src/modules/returns/returns.routes'))
@@ -156,9 +158,10 @@ after(async () => {
   }
 })
 
-async function api(method, urlPath, body, requestKey) {
+async function api(method, urlPath, body, requestKey, companyId) {
   const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }
   if (requestKey) headers['X-Request-Key'] = requestKey
+  if (companyId != null) headers['X-Company-Id'] = String(companyId)
   const res = await fetch(base + urlPath, { method, headers, body: body ? JSON.stringify(body) : undefined })
   return { status: res.status, body: await res.json() }
 }
@@ -198,6 +201,182 @@ test('F06(MySQL): 并发同键提交费用报销草稿仅生成一张草稿，�
   assert.equal(receipt.body.data.resourceType, 'expense_claim')
   assert.equal(Number(receipt.body.data.resourceId), Number(firstData.id))
   assert.equal(receipt.body.data.data.claimNo, firstData.claimNo)
+})
+
+// 每条用例只调整自身新建角色的指定权限。沿用同一会话核验下一次请求立即生效。
+async function receiptRole(t, permissions) {
+  const [original] = await q('SELECT permission FROM sys_role_permissions WHERE role_id=? AND permission IN (?)', [roleId, permissions])
+  async function set(...next) {
+    await q('DELETE FROM sys_role_permissions WHERE role_id=? AND permission IN (?)', [roleId, permissions])
+    for (const p of next) {
+      assert.ok(permissions.includes(p))
+      await q('INSERT INTO sys_role_permissions (role_id, permission) VALUES (?,?)', [roleId, p])
+    }
+  }
+  t.after(() => set(...original.map(row => row.permission)))
+  return set
+}
+
+async function receiptWrite(action, path, body, expected = 200, companyId) {
+  const key = suffix + '-FINREC-' + createdKeys.length
+  createdKeys.push(key)
+  const result = await api(path.startsWith('/api/hr/') ? 'PATCH' : 'POST', path, body, key, companyId)
+  assert.equal(result.status, expected, action + ' ' + result.body.message)
+  return { action, key, data: result.body.data }
+}
+
+async function readReceipt({ key, action, data }, expected = 200, companyId) {
+  const result = await api('GET', '/api/system/request-status/' + encodeURIComponent(key) +
+    '?action=' + encodeURIComponent(action), undefined, undefined, companyId)
+  assert.equal(result.status, expected, action + ' ' + result.body.message)
+  if (expected === 200) {
+    assert.equal(result.body.data.status, 'success')
+    assert.deepEqual(result.body.data.data, data)
+  } else {
+    assert.notEqual(result.body.data?.status, 'success')
+    assert.equal(result.body.data?.data, undefined)
+  }
+  return result.body
+}
+
+async function receiptAccount(t, label) {
+  const [account] = await q(
+    'INSERT INTO finance_accounts (company_id,code,name,type,opening_balance,current_balance,is_active) VALUES (1,?,?,1,500,500,1)',
+    [suffix + label, '回执测试账户' + label],
+  )
+  t.after(async () => {
+    await q('DELETE FROM finance_account_transactions WHERE account_id=?', [account.insertId])
+    await q('DELETE FROM finance_accounts WHERE id=?', [account.insertId])
+  })
+  return account.insertId
+}
+
+test('FINREC(MySQL) 工资回执核查当前账套、原行、管理与只读权限，撤权后拒绝再授权后可查', async t => {
+  const { HR_PAYROLL_MANAGE: manage, HR_PAYROLL_VIEW: view } = PERMISSIONS
+  const set = await receiptRole(t, [manage, view])
+  const hr = req('backend/src/modules/hr/hr.service')
+  const [company] = await q('INSERT INTO acct_companies (code,name,is_active) VALUES (?,?,1)', [suffix, '工资回执测试账套'])
+  const cid = company.insertId
+  t.after(async () => {
+    await q('DELETE l FROM hr_payroll_lines l JOIN hr_payrolls p ON p.id=l.payroll_id WHERE p.company_id=?', [cid])
+    await q('DELETE FROM hr_payrolls WHERE company_id=?', [cid])
+    await q('DELETE FROM hr_employees WHERE company_id=?', [cid])
+    await q('DELETE FROM acct_companies WHERE id=?', [cid])
+  })
+  await hr.createEmployee({ empNo: suffix, name: '回执工资员工' }, { userId: uid }, cid)
+  const payroll = await hr.createPayroll({ period: '202610' }, { userId: uid }, cid)
+  const [line] = (await hr.getPayroll(payroll.id, cid)).lines
+  const action = `hr.line.${cid}.${payroll.id}.${line.id}`
+  const path = `/api/hr/payrolls/${payroll.id}/lines/${line.id}`
+  await set(manage)
+  const first = await receiptWrite(action, path, { gross: 234 }, 200, cid)
+  await receiptWrite(action, path, { gross: 345 }, 200, cid)
+  await readReceipt(first, 200, cid)
+  await readReceipt(first, 404, cid + 1)
+  await set()
+  await readReceipt(first, 403, cid)
+  await set(view)
+  await readReceipt({ ...first, action: 'hr.line' }, 200, cid)
+  await readReceipt({ ...first, action: 'hr' }, 404, cid + 1)
+  assert.equal((await hr.getPayroll(payroll.id, cid)).lines[0].gross, 345)
+})
+
+test('FINREC(MySQL) 本人报销按原权限恢复，他人报销付款须有付款权或同时具备查看和查看全部', async t => {
+  const { FINANCE_EXPENSE_CREATE: create, FINANCE_EXPENSE_PAY: pay,
+    FINANCE_EXPENSE_VIEW: view, FINANCE_EXPENSE_VIEW_ALL: all } = PERMISSIONS
+  const set = await receiptRole(t, [create, pay, view, all])
+  const items = [{ categoryId: catId, amount: 6.25, happenedAt: '2026-11-01' }]
+  await set(create)
+  const own = await receiptWrite('finance.expense.create', '/api/finance/expense-claims', { items }, 201)
+  createdClaimIds.push(own.data.id)
+  await readReceipt(own)
+  await set()
+  await readReceipt(own, 403)
+  await set(view)
+  await readReceipt(own)
+
+  const exp = req('backend/src/modules/finance/expense-claims.service')
+  const [person] = await q('INSERT INTO sys_users (username,password,real_name,role_id,role_name,is_active) VALUES (?,?,?,?,?,1)',
+    ['a_' + suffix.toLowerCase(), bcrypt.hashSync(crypto.randomBytes(16).toString('hex'), 4), '回执申请人', roleId, '角色_' + suffix])
+  const applicant = { operatorId: person.insertId, operatorName: '回执申请人' }
+  const claim = await exp.create({ items }, applicant)
+  t.after(async () => {
+    await q('DELETE FROM expense_claim_items WHERE claim_id=?', [claim.id])
+    await q('DELETE FROM expense_claims WHERE id=?', [claim.id])
+    await q('DELETE FROM sys_users WHERE id=?', [person.insertId])
+  })
+  const accountId = await receiptAccount(t, 'E')
+  await exp.submit(claim.id, applicant)
+  await exp.approve(claim.id, { operatorId: uid, operatorName: '审计员_' + suffix })
+  await set(pay)
+  const payment = await receiptWrite('expense.pay.' + claim.id, `/api/finance/expense-claims/${claim.id}/pay`, { accountId })
+  await readReceipt(payment)
+  await set(view)
+  assert.equal((await readReceipt({ ...payment, action: 'expense.pay' }, 403)).code, 'EXPENSE_VIEW_DENIED')
+  await set(all)
+  await readReceipt(payment, 403)
+  await set(view, all)
+  await readReceipt(payment)
+  await set(pay)
+  await readReceipt(payment)
+})
+
+test('FINREC(MySQL) 真实收款、退款、调账和转预收回执只按原资源恢复，查看与执行权限独立', async t => {
+  const { PAYMENT_CREATE: create, PAYMENT_EXECUTE: execute, PAYMENT_CONFIRM: confirm, PAYMENT_VIEW: view,
+    FINANCE_ACCOUNT_ADJUST: adjust, FINANCE_ACCOUNT_VIEW: accountView } = PERMISSIONS
+  const set = await receiptRole(t, [create, execute, confirm, view, adjust, accountView])
+  const identity = { type: 2, partyId: customerId, partyName: '审计客户_' + suffix }
+  const orderNo = suffix + '_RC'
+  t.after(async () => {
+    await q('DELETE FROM party_ledger_events WHERE type=2 AND party_id=?', [customerId])
+    await q('DELETE FROM payment_record_events WHERE order_no=?', [orderNo])
+    await q('DELETE FROM payment_adjustments WHERE party_type=2 AND party_id=?', [customerId])
+    await q('DELETE e FROM payment_entries e JOIN payment_records r ON r.id=e.record_id WHERE r.order_no=?', [orderNo])
+    await q('DELETE FROM payment_receipts WHERE type=2 AND party_id=?', [customerId])
+    await q('DELETE FROM payment_records WHERE order_no=?', [orderNo])
+  })
+  const accountId = await receiptAccount(t, 'R')
+  await set(create, execute, confirm, adjust)
+  const day = '2026-10-20'
+  const account = await receiptWrite('finance.account.adjust.' + accountId, `/api/finance/accounts/${accountId}/adjust`,
+    { expectedBalance: 500, targetBalance: 510, happenedAt: day })
+  const manual = await receiptWrite('payment.record.create', '/api/payments',
+    { ...identity, orderNo, totalAmount: 100, settlementType: 1, businessDate: day }, 201)
+  const id = manual.data.id
+  const adjustRecord = () => receiptWrite('payment.record.adjust.' + id, `/api/payments/${id}/adjustments`,
+    { amount: 3, adjustType: 'discount', businessDate: day, reason: '回执核对' }, 201)
+  const first = await adjustRecord()
+  const adjustment = first.data.id === id ? await adjustRecord() : first
+  assert.notEqual(adjustment.data.id, id)
+  const wrong = await readReceipt({ ...adjustment, action: 'payment.record.adjust.' + adjustment.data.id }, 409)
+  assert.equal(wrong.code, 'FINANCE_OPERATION_RECEIPT_INVALID')
+  const receipt = await receiptWrite('payment.receipt.create', '/api/payments/receipts',
+    { ...identity, accountId, paymentDate: day, amount: 12 }, 201)
+  const rid = receipt.data.id
+  const settle = await receiptWrite('payment.receipt.settle.' + rid, `/api/payments/receipts/${rid}/settle`,
+    { settleDate: day, allocations: [{ recordId: id, amount: 7 }] })
+  const refund = await receiptWrite('payment.receipt.refund.' + rid, `/api/payments/receipts/${rid}/refund`,
+    { accountId, refundDate: day, amount: 5 })
+  const pay = await receiptWrite('payment.record.pay.' + id, `/api/payments/${id}/pay`,
+    { amount: adjustment.data.newBalance - 7, paymentDate: day, accountId })
+  assert.equal(pay.data.newBalance, 0)
+  // 仅在本测试专属的已结清账款中模拟退货降低原净额，核验后续真实转预收回执。
+  const [change] = await q('UPDATE payment_records SET total_amount=total_amount-4 WHERE id=? AND balance=0', [id])
+  assert.equal(change.affectedRows, 1)
+  const convert = await receiptWrite('payment.record.convertExcess.' + id,
+    `/api/payments/${id}/convert-excess-to-advance`, { businessDate: day }, 201)
+  assert.equal(convert.data.amount, 4)
+  const results = [account, manual, first, receipt, settle, refund, pay, convert]
+  if (first !== adjustment) results.push(adjustment)
+  for (const result of results) await readReceipt(result)
+  await set()
+  for (const result of results) await readReceipt(result, 403)
+  await set(view, accountView)
+  // 普通账款和账户详情不依赖当前会计账套，原始登记余额也不随核销变化。
+  for (const result of results) await readReceipt(result, 200, 2)
+  const [[row]] = await q('SELECT balance FROM payment_receipts WHERE id=?', [rid])
+  assert.equal(Number(row.balance), 0)
+  assert.equal(receipt.data.balance, 12)
 })
 
 test('F08(MySQL): 调拨和盘点创建成功后，移除原仓范围再查通用回执返回 403 WAREHOUSE_SCOPE_DENIED', async () => {
