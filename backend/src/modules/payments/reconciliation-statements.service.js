@@ -158,30 +158,15 @@ async function listCandidates({ type, partyName, startDate, endDate }) {
   }))
 }
 
-async function resolveStatementPartyId(conn, { type, partyId, partyName, recordIds }) {
-  if (partyId != null && Number.isSafeInteger(Number(partyId)) && Number(partyId) > 0) {
-    return Number(partyId)
+// 与核销共用账款归属规则。名称是快照，改名后可能被另一家单位复用。
+async function resolveStatementPartyId(conn, { type, partyId, recordIds }) {
+  const { recordParties } = require('./party-identity')
+  const owners = new Set(await recordParties(conn, recordIds, type))
+  if (owners.size !== 1 || (partyId != null && !owners.has(Number(partyId)))) {
+    throw new AppError('对账明细的往来单位不一致或归属不明确，请分别对账', 409, 'STATEMENT_PARTY_MISMATCH')
   }
-  const side = Number(type)
-  if (recordIds.length) {
-    const orderTable = side === 2 ? 'sale_orders' : 'purchase_orders'
-    const partyCol = side === 2 ? 'customer_id' : 'supplier_id'
-    const [orderParties] = await conn.query(
-      `SELECT DISTINCT o.${partyCol} AS party_id
-         FROM payment_records pr
-         JOIN ${orderTable} o ON o.id = pr.order_id
-        WHERE pr.id IN (?) AND pr.type = ? AND o.${partyCol} IS NOT NULL`,
-      [recordIds, side],
-    )
-    if (orderParties.length === 1) return Number(orderParties[0].party_id)
-  }
-  const masterTable = side === 2 ? 'sale_customers' : 'supply_suppliers'
-  const [masters] = await conn.query(
-    `SELECT id FROM ${masterTable} WHERE name = ? AND deleted_at IS NULL LIMIT 2`,
-    [partyName],
-  )
-  if (masters.length === 1) return Number(masters[0].id)
-  return null
+  // 全为未归属的旧账仍可按原名称单独对账，不能借同名或指定编号挂到已知单位。
+  return owners.values().next().value
 }
 
 async function create({ type, partyId = null, partyName, periodStart, periodEnd, recordIds = [], remark }, operator) {
@@ -190,7 +175,7 @@ async function create({ type, partyId = null, partyName, periodStart, periodEnd,
   const conn = await pool.getConnection()
   try {
     await conn.beginTransaction()
-    const resolvedPartyId = await resolveStatementPartyId(conn, { type, partyId, partyName, recordIds: sortedIds })
+    const resolvedPartyId = await resolveStatementPartyId(conn, { type, partyId, recordIds: sortedIds })
     const prefix = Number(type) === 1 ? 'SP' : 'SC'
     const statementNo = await generateDailyCode(conn, prefix, 'reconciliation_statements', 'statement_no')
     const [r] = await conn.query(
@@ -325,6 +310,11 @@ async function addItems(id, recordIds = []) {
     const [[st]] = await conn.query('SELECT * FROM reconciliation_statements WHERE id=? AND deleted_at IS NULL FOR UPDATE', [id])
     if (!st) throw new AppError('对账单不存在', 404)
     if (Number(st.status) !== ST.DRAFT) throw new AppError('只有草稿状态的对账单可添加明细，请先解锁', 409)
+    // 旧草稿可能没有抬头 ID，连同已有成员一起核对，不自动改写旧归属。
+    const [existing] = await conn.query('SELECT record_id FROM reconciliation_statement_items WHERE statement_id=?', [st.id])
+    await resolveStatementPartyId(conn, {
+      type: st.type, partyId: st.party_id, recordIds: [...existing.map(row => row.record_id), ...sortedIds],
+    })
     for (const recordId of sortedIds) {
       const [[rec]] = await conn.query('SELECT * FROM payment_records WHERE id=? FOR UPDATE', [recordId])
       if (!rec) throw new AppError(`账款 ${recordId} 不存在`, 404)

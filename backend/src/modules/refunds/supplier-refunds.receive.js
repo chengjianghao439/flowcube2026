@@ -30,6 +30,47 @@ async function lookupOwnedReceiveAck(refundId,raw,options,readOwn) {
   return own.data
 }
 
+// 退货执行已将超付留在 AP.paid_amount - total_amount，账面余额为 0。
+// 转预付只关联 AP，不关联单张退货。须在同一 AP 锁内核对已执行的合计冲减，
+// 防止同一份信用余额既转预付又收现金。单张退货和原付款分配仍由 source.assertBudget 把关。
+async function balanceAfterRefund(conn,payment,budget,amount) {
+  const {ap,po,pr,gross}=payment
+  const oldPaid=moneyUnits(ap.paid_amount),paid=oldPaid-amount,total=moneyUnits(ap.total_amount),oldBalance=moneyUnits(ap.balance)
+  const invalid=()=>new AppError('原应付金额或退货信用余额异常，请人工核对',409,'SUPPLIER_REFUND_BUDGET_EXCEEDED')
+  if(paid<0n||total<0n||oldBalance<0n||oldPaid>total&&oldBalance!==0n)throw invalid()
+  if(paid>total&&(Number(pr.status)!==3||Number(ap.status)!==3))throw invalid()
+  if(Number(pr.status)===3){
+    const [transfers]=await conn.query("SELECT amount FROM payment_entries WHERE record_id=? AND method='excess_to_advance' ORDER BY id FOR SHARE",[ap.id])
+    if(paid>total||transfers.length){
+      const [credits]=await conn.query(
+        `SELECT pr.id AS return_id,pr.total_amount,e.delta FROM party_ledger_events e
+         JOIN purchase_returns pr ON pr.purchase_order_id=e.order_id AND pr.return_no=e.document_no
+         WHERE e.record_id=? AND e.order_id=? AND e.type=1 AND e.event_type='RETURN'
+           AND pr.supplier_id=? AND pr.warehouse_id=? AND pr.status=3 AND pr.deleted_at IS NULL`,
+        [ap.id,po.id,po.supplier_id,po.warehouse_id])
+      const executed=new Map()
+      let remaining=0n
+      for(const row of credits){
+        const id=Number(row.return_id),credit=moneyUnits(row.total_amount)
+        if(executed.has(id)||credit<=0n||credit!==-moneyUnits(row.delta))throw invalid()
+        executed.set(id,credit)
+        remaining+=credit
+      }
+      if(executed.get(Number(pr.id))!==gross)throw invalid()
+      for(const row of budget.rows){
+        if(row.budget_state==='received'&&executed.has(Number(row.purchase_return_id)))remaining-=moneyUnits(row.amount)
+      }
+      for(const row of transfers){
+        const transfer=moneyUnits(row.amount)
+        if(transfer>=0n||transfer%100n!==0n)throw invalid()
+        remaining+=transfer
+      }
+      if(oldPaid-total>remaining||amount>remaining)throw invalid()
+    }
+  }
+  return {oldPaid,paid,balance:paid>total?0n:total-paid}
+}
+
 // Internal borrowed-connection entry. Caller supplies a server-owned immutable locator;
 // this function never obtains a connection or controls transaction/isolation/lifecycle.
 async function receiveInTransaction(conn,refundId,raw,options) {
@@ -61,9 +102,9 @@ async function receiveInTransaction(conn,refundId,raw,options) {
   const amount=moneyUnits(row.amount)
   if(frozen.own.some(a=>a.budget_state!=='reserved')||new Set(frozen.own.map(a=>Number(a.entry_id))).size!==frozen.body.allocations.length
     ||frozen.own.reduce((sum,a)=>sum+moneyUnits(a.amount),0n)!==amount)throw operations.conflict()
-  source.assertBudget(frozen.payment,await source.budget(conn,frozen.payment),row.amount,frozen.body.allocations,Number(row.id))
-  const oldPaid=moneyUnits(frozen.payment.ap.paid_amount),paid=oldPaid-amount,total=moneyUnits(frozen.payment.ap.total_amount),balance=total-paid
-  if(paid<0n||total<0n||balance<0n)throw new AppError('原应付金额异常，请人工核对',409,'SUPPLIER_REFUND_BUDGET_EXCEEDED')
+  const budget=await source.budget(conn,frozen.payment)
+  source.assertBudget(frozen.payment,budget,row.amount,frozen.body.allocations,Number(row.id))
+  const {oldPaid,paid,balance}=await balanceAfterRefund(conn,frozen.payment,budget,amount)
   const result=await finance.recordTransaction(conn,{
     accountId:Number(row.income_account_id),direction:finance.DIRECTION.IN,bizType:finance.BIZ_TYPE.SUPPLIER_REFUND,bizId:Number(row.id),bizNo:row.refund_no,
     amount:moneyText(amount),partyName:ctx.po.supplier_name||ctx.pr.supplier_name,happenedAt:fixed.refundDate,remark:row.remark,

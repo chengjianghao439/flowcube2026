@@ -471,10 +471,10 @@ async function findEntries(recordId, includeReceipt = false) {
  * 不产生现金流水（钱此前已经进/出账户），仅将超额已付金额从本单转为往来单位未核销预收/预付，
  * 供后续任意订单核销抵扣，或再通过退款单退回现金。
  */
-async function convertExcessToAdvance(id, { amount = null, convertDate = null, remark = null } = {}, operator, requestKey = null) {
+async function convertExcessToAdvance(id, { amount = null, businessDate = null, convertDate = null, remark = null } = {}, operator, requestKey = null) {
   const { beijingTodayYmd } = require('../../utils/backendTime')
   const { generateDailyCode } = require('../../utils/codeGenerator')
-  const bizDate = convertDate || beijingTodayYmd()
+  const bizDate = businessDate || convertDate || beijingTodayYmd()
   const conn = await pool.getConnection()
   try {
     await conn.beginTransaction()
@@ -492,6 +492,7 @@ async function convertExcessToAdvance(id, { amount = null, convertDate = null, r
     }
     const [[record]] = await conn.query('SELECT * FROM payment_records WHERE id = ? FOR UPDATE', [id])
     if (!record) throw new AppError('账款记录不存在', 404)
+    for (const field of ['total_amount', 'paid_amount', 'balance']) storedCashCents(record[field], `原账款${field}`)
     const totalUnits = moneyUnits(record.total_amount)
     const paidUnits = moneyUnits(record.paid_amount)
     const excessUnits = paidUnits - totalUnits
@@ -571,7 +572,7 @@ async function convertExcessToAdvance(id, { amount = null, convertDate = null, r
 
 /**
  * 应收/应付调整核销（坏账核销 6701 / 折让抹零 6603 / 营业外收入 6301 等）：
- * 落 payment_adjustments，同时减少账款总额与未付余额，重算对账单；凭证引擎投影 PAYMENT_ADJUSTMENT。
+ * 落 payment_adjustments，同时减少账款总额与未付余额，重算对账单。
  */
 async function createAdjustment(id, { adjustType = 'discount', amount, accountCode = null, businessDate = null, happenedAt = null, reason = null }, operator, requestKey = null) {
   const { beijingTodayYmd } = require('../../utils/backendTime')
@@ -601,6 +602,7 @@ async function createAdjustment(id, { adjustType = 'discount', amount, accountCo
     }
     const [[record]] = await conn.query('SELECT * FROM payment_records WHERE id = ? FOR UPDATE', [id])
     if (!record) throw new AppError('账款记录不存在', 404)
+    for (const field of ['total_amount', 'paid_amount', 'balance']) storedCashCents(record[field], `原账款${field}`)
     const balanceUnits = moneyUnits(record.balance)
     if (adjUnits > balanceUnits) {
       throw new AppError(`调整金额 ¥${moneyNumber(adjUnits).toFixed(2)} 超出账款未结余额 ¥${moneyNumber(balanceUnits).toFixed(2)}`, 400)
@@ -627,12 +629,14 @@ async function createAdjustment(id, { adjustType = 'discount', amount, accountCo
     for (const s of stmtRows) {
       await statementSvc.refreshSettlement(conn, s.statement_id, { cashOnly: true })
     }
+    // 调整单保留原始原因，事件摘要列仅容纳 255 个字符。
+    const description = `已核销调整 ¥${moneyNumber(adjUnits).toFixed(2)}（科目 ${finalCode}）${reason ? `：${reason}` : ''}`
     await recordPaymentEvent(conn, {
       paymentRecordId: Number(id),
       orderNo: record.order_no,
       eventType: PAYMENT_EVENT.ADJUSTED_BY_RETURN,
       title: `往来调整（${adjustType}）`,
-      description: `已核销调整 ¥${moneyNumber(adjUnits).toFixed(2)}（科目 ${finalCode}）${reason ? `：${reason}` : ''}`,
+      description: Array.from(description).slice(0, 255).join(''),
       operatorId: operator?.operatorId ?? null,
       operatorName: operator?.operatorName ?? null,
       requestId: getRequestId(),
@@ -709,7 +713,7 @@ async function batchConfirmRecords(ids = [], operator) {
   }
 }
 
-/** 作废删除未核销的手工应收/应付账款（仅 order_id IS NULL 且 paid_amount = 0 且未进对账单且期间未结账） */
+/** 仅无关联业务、无核销及调整的手工账款可作废，保留已发生的往来流水。 */
 async function voidManualRecord(id, operator) {
   const conn = await pool.getConnection()
   try {
@@ -717,11 +721,34 @@ async function voidManualRecord(id, operator) {
     const [[record]] = await conn.query('SELECT * FROM payment_records WHERE id = ? FOR UPDATE', [id])
     if (!record) throw new AppError('账款记录不存在', 404)
     if (record.order_id != null) throw new AppError('业务单据自动生成的账款不可删除', 409)
-    if (moneyUnits(record.paid_amount) > 0n) throw new AppError('已有核销/收付款记录的账款不可删除', 409)
+    if (moneyUnits(record.paid_amount) !== 0n) throw new AppError('已有核销/收付款记录的账款不可删除', 409)
     const [[inStmt]] = await conn.query('SELECT statement_id FROM reconciliation_statement_items WHERE record_id = ? LIMIT 1', [id])
     if (inStmt) throw new AppError('该账款已加入对账单，请先移出对账单再删除', 409)
     const [[freight]] = await conn.query('SELECT id FROM logistics_freight_settlements WHERE payment_record_id = ? LIMIT 1', [id])
     if (freight) throw new AppError('运费汇总生成的应付不可直接删除', 409)
+    if (Number(record.type) === 1) {
+      const [[inbound]] = await conn.query('SELECT id FROM inbound_tasks WHERE freight_payable_id = ? LIMIT 1', [id])
+      if (inbound) throw new AppError('采购入库运费生成的应付不可直接删除', 409)
+    }
+    const [[linked]] = await conn.query(
+      `SELECT id FROM payment_entries WHERE record_id = ?
+       UNION ALL SELECT id FROM payment_adjustments WHERE payment_record_id = ? LIMIT 1`, [id, id],
+    )
+    if (linked) throw new AppError('已有收付款明细或调整单的账款不可删除', 409)
+    // 删除没有记账触发器。原记录行锁串行化作废，保留原入账，按同一单位反向记账。
+    await conn.query(
+      `INSERT INTO party_ledger_events
+         (type,party_id,party_name,record_id,document_no,event_type,delta,business_date,baseline_key)
+       VALUES (?,?,?,?,?,'MANUAL_VOID',?,CURRENT_DATE(),?)`,
+      [record.type, record.party_id, record.party_name, record.id, record.order_no,
+       moneyText(-moneyUnits(record.total_amount)), `manual_void:${record.id}`],
+    )
+    await recordPaymentEvent(conn, {
+      paymentRecordId: record.id, orderNo: record.order_no,
+      eventType: PAYMENT_EVENT.VOIDED, title: '手工账款作废',
+      operatorId: operator?.operatorId ?? null, operatorName: operator?.operatorName ?? null,
+      requestId: getRequestId(), payload: { type: record.type, partyId: record.party_id, totalAmount: record.total_amount },
+    })
     await conn.query('DELETE FROM payment_records WHERE id = ?', [id])
     await conn.commit()
     return { id: Number(id), deletedBy: operator?.operatorName ?? null }

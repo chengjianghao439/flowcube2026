@@ -669,13 +669,13 @@ async function unallocate(receiptId, { entryId, reason = null }, operator) {
     if (!record) throw new AppError('关联账款记录不存在', 404)
     const [[entry]] = await conn.query('SELECT * FROM payment_entries WHERE id=? AND receipt_id=? FOR UPDATE', [eid, Number(receiptId)])
     if (!entry) throw new AppError('核销明细已被撤回', 409)
-    // 检查该明细是否已被供应商退款分配占用
+    // 取消退款只释放预算。迁移 280 的 fk_sra_entry 仍禁止删除原付款分配。
     try {
       const [[rfUsed]] = await conn.query(
-        "SELECT id FROM supplier_refund_allocations WHERE entry_id=? AND budget_state IN ('draft','reserved','received') LIMIT 1",
+        'SELECT id FROM supplier_refund_allocations WHERE entry_id=? LIMIT 1 FOR SHARE',
         [eid],
       )
-      if (rfUsed) throw new AppError('该核销记录已关联供应商退款单，不可反核销', 409)
+      if (rfUsed) throw new AppError('该核销记录已关联供应商退款单，取消退款后也须保留原分配，不可反核销，请联系财务核对', 409, 'SUPPLIER_REFUND_ALLOCATION_LINKED')
     } catch (e) {
       if (!e || e.code !== 'ER_NO_SUCH_TABLE') throw e
     }
@@ -727,9 +727,7 @@ async function unallocate(receiptId, { entryId, reason = null }, operator) {
 
 /**
  * 未核销预收/预付余额直接原路退款（无需绑定单笔订单）。
- * 锁序：账套锁(期间闸门) → finance_accounts → payment_receipts。
- *   - 客户预收(type=2)退回：资金账户 OUT + biz_type=REFUND → 凭证 借 1122 / 贷 1002
- *   - 供应商预付(type=1)收回：资金账户 IN + biz_type=OTHER(counterpart=2202) → 凭证 借 1002 / 贷 2202
+ * 锁序：finance_accounts → payment_receipts。退回客户预收款为支出，收回供应商预付款为收入。
  */
 async function refundAdvance(receiptId, { amount, accountId, refundDate, remark = null }, operator, requestKey = null) {
   const amtCents = cashCents(amount, { label: '退款金额' })
@@ -758,6 +756,7 @@ async function refundAdvance(receiptId, { amount, accountId, refundDate, remark 
     if (!acct || Number(acct.is_active) === 0) throw new AppError('退款资金账户不存在或已停用', 400, 'REFUND_ACCOUNT_INVALID')
     const [[receipt]] = await conn.query('SELECT * FROM payment_receipts WHERE id=? AND deleted_at IS NULL FOR UPDATE', [Number(receiptId)])
     if (!receipt) throw new AppError('收付款单不存在', 404)
+    for (const field of ['amount', 'settled_amount', 'balance']) storedCashCents(receipt[field], `原收付款单${field}`)
     const balUnits = moneyUnits(receipt.balance)
     if (amtUnits > balUnits) {
       throw new AppError(`退款金额 ¥${amtNum.toFixed(2)} 超过该单未核销余额 ¥${moneyNumber(balUnits).toFixed(2)}`, 400, 'RECEIPT_REFUND_EXCEED_BALANCE')
@@ -769,7 +768,7 @@ async function refundAdvance(receiptId, { amount, accountId, refundDate, remark 
       'UPDATE payment_receipts SET settled_amount=?, balance=?, status=? WHERE id=?',
       [moneyText(newSettledUnits), moneyText(newBalUnits), resolveReceiptStatus(moneyUnits(receipt.amount), newSettledUnits), receipt.id],
     )
-    await accountSvc.recordTransaction(conn, {
+    const fund = await accountSvc.recordTransaction(conn, {
       accountId: accId,
       direction: isCustomer ? accountSvc.DIRECTION.OUT : accountSvc.DIRECTION.IN,
       amount: amtNum,
@@ -781,6 +780,15 @@ async function refundAdvance(receiptId, { amount, accountId, refundDate, remark 
       counterpartAccountCode: isCustomer ? null : '2202',
       remark: remark || `${isCustomer ? '退回客户预收款' : '收回供应商预付款'} ${receipt.receipt_no}`,
     }, { operatorId: operator?.operatorId ?? operator?.userId, operatorName: operator?.operatorName })
+    // 汇款新增已全额抵减往来，退回未核销款只改变收付款单余额，没有分录触发器补回。
+    await conn.query(
+      `INSERT INTO party_ledger_events
+         (type,party_id,party_name,receipt_id,document_no,event_type,delta,business_date,baseline_key)
+       VALUES (?,?,?,?,?,?,?,?,?)`,
+      [receipt.type, receipt.party_id, receipt.party_name, receipt.id, `${receipt.receipt_no}-RF`,
+       isCustomer ? 'CUSTOMER_ADVANCE_REFUND' : 'SUPPLIER_ADVANCE_REFUND',
+       moneyText(amtUnits), bizDate, `advance_refund:${fund.id}`],
+    )
     const result = {
       receiptId: Number(receipt.id),
       receiptNo: receipt.receipt_no,

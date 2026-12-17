@@ -135,6 +135,15 @@ function fixture(options = {}) {
         }
         if(sql.includes(' FROM acct_periods ')){assert.equal(args[0],'202610');assert.equal(args[1],1);events.push('acct_periods:S');return [state.acct_periods.filter(r=>r.period===args[0]&&r.company_id===args[1]).map(r=>({status:r.status}))]}
 
+        if(sql.startsWith('SELECT pr.id AS return_id,pr.total_amount,e.delta FROM party_ledger_events e')){
+          assert.match(sql,/pr.purchase_order_id=e.order_id AND pr.return_no=e.document_no/)
+          assert.match(sql,/e.record_id=\? AND e.order_id=\? AND e.type=1 AND e.event_type='RETURN'/)
+          assert.match(sql,/pr.supplier_id=\? AND pr.warehouse_id=\? AND pr.status=3 AND pr.deleted_at IS NULL$/)
+          const [ap,po,supplier,warehouse]=args
+          return [state.party_ledger_events.filter(e=>e.record_id===ap&&e.order_id===po&&e.type===1&&e.event_type==='RETURN')
+            .flatMap(e=>state.purchase_returns.filter(p=>p.purchase_order_id===po&&p.return_no===e.document_no&&p.supplier_id===supplier&&p.warehouse_id===warehouse&&p.status===3&&p.deleted_at==null)
+              .map(p=>({return_id:p.id,total_amount:p.total_amount,delta:e.delta})))]
+        }
         const m=/ FROM ([a-z_]+)(?:\s|$)/.exec(sql);assert.ok(m,sql);const table=m[1]
         if(!Object.hasOwn(state,table))throw Error('Unknown SQL '+sql)
         if(sql.includes(' FROM supplier_refund_orders rf JOIN ')){
@@ -168,6 +177,7 @@ function fixture(options = {}) {
         if(sql.includes('deleted_at IS NULL'))rows=rows.filter(r=>r.deleted_at==null)
         if(sql.includes("budget_state='reserved'"))rows=rows.filter(r=>r.budget_state==='reserved')
         if(sql.includes('amount>0'))rows=rows.filter(r=>money.moneyUnits(r.amount)>0n)
+        if(sql.includes("method='excess_to_advance'"))rows=rows.filter(r=>r.method==='excess_to_advance')
         if(sql.includes('FROM purchase_return_items pri LEFT JOIN purchase_order_items poi')){assert.equal(args[0],11);return [rows.map(r=>{const source=state.purchase_order_items.find(item=>item.id===r.purchase_item_id);return {...r,source_item_id:source?.id,source_order_id:source?.order_id,source_product_id:source?.product_id}})]}
         const projection=/^SELECT (.*?) FROM /.exec(sql)[1]
         if(projection!=='*'){

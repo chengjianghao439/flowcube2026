@@ -39,6 +39,21 @@ test('批量已用额度在扣除本单前保留精确四位金额，不因大�
   assert.equal(result.get(11),0.0001);assert.equal(result.get(12),99999999999.9999);assert.equal(calls,1)
 })
 
+test('授信敞口合并折扣比例、预收抵减并扣除本单后，只在最终结果取四位', async () => {
+  const db = { query: async () => [[
+    { customer_id: 7, order_id: 11, used: '1.9933333333333333' },
+    { customer_id: 7, order_id: 12, used: '1.9933333333333333' },
+    { customer_id: 7, order_id: 0, used: '-0.0100000000000000' },
+    { customer_id: 8, order_id: 0, used: '-0.0100000000000000' },
+  ]] }
+  const result = await getCustomerCreditUsedForOrders(db, [
+    { id: 11, customer_id: 7 }, { id: 13, customer_id: 7 }, { id: 14, customer_id: 8 },
+  ])
+  assert.equal(result.get(11), 1.9833)
+  assert.equal(result.get(13), 3.9767)
+  assert.equal(result.get(14), 0)
+})
+
 for(const size of [1,100])test(`批准列表${size}行固定4次补充读取，无逐单查询`,async()=>{
   const orders=Array.from({length:size},(_,i)=>({id:i+1,customer_id:7,warehouse_id:1,total_amount:'20.0000',discount_amount:'0.00',status:1,current_credit_limit:1}))
   const items=orders.map(o=>({order_id:o.id,id:o.id,product_id:9,warehouse_id:1,unit:'个',quantity:'2.00',unit_price:'10.0000'}))

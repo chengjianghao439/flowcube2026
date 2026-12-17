@@ -1,5 +1,15 @@
 # 财务 / 权限 / 时间口径
 
+## 账款、往来、授信与指定账户开票跟踪
+
+- 手工账款作废保留原往来事件，在同一事务写入 `MANUAL_VOID` 反向明细和作废人记录。关联采购入库运费、物流结算、收付款、调账或对账的记录保留原关联。调账原因沿用原接口长度，全文保存在调账单，事件摘要最多 255 字。
+- 退回未核销预收或收回未核销预付，按实际资金流水分别生成 `CUSTOMER_ADVANCE_REFUND` 或 `SUPPLIER_ADVANCE_REFUND` 往来明细。转预收预付沿用传入的 `businessDate`，不再产生现金。新调账、转预付预收、汇款退款逐项核实历史本金、已付或已核销及余额都是整分。已成功请求仍可取回原回执。
+- 月结建单和草稿追加与核销共用 `recordParties` 检查全部账款归属。不同单位 ID 不能因同名合并。全组未归属的历史记录仍可按原名称单独对账，不凭同名主档或传入的 ID 改变归属。
+- 采购退货执行后形成的超付可分次收回。原 PO、退货、付款分配、真实出账及冻结证明和预算检查保持不变。分次收回后仍超付，仅在原余额为零、原账款为已结清且相同应付上有足额已执行退货冲减时保持余额零。按原应付记录核对既往已收金额和已转预付，防止同一份退货信用余额两次使用。迁移 `280` 的外键 `fk_sra_entry` 保留已取消退款的原付款分配。反核销遇到该关联，返回 `409 SUPPLIER_REFUND_ALLOCATION_LINKED` 并提示联系财务核对。
+- 授信单笔及批量查询保留 SQL 比例计算的精度，排除本单、抵减未核销预收后统一保留四位。实际现金仍按分核验。
+- 开票跟踪按直收付或已核销的汇款所属账户计入，完成的客户退款和已收供应商退款按精确匹配的实际资金账户冲减一次。待处理、取消退款、退预收预付和无现金转预付不重复计入订单。费用、运费同 ID 或同单号不占订单发票额度。分摊按真实来源 ID 累加限额，合计必须与票面一致到分，编辑省略分摊也要核对存量分摊。仅改备注保留原来源与北京时间业务日。
+- 回归使用 `npm run test:supplier-refunds`、`npm run test:accounting`、`npm run test:approval-list-batches`，以及独立 MySQL 入口 `npm run dev:test-db -- smoke:party-ledger smoke:finance smoke:invoice-quota smoke:credit-override`。以上动作只影响新业务和当前读取，不改写历史账款、金额或迁移。
+
 ## 现场打印与回执权限
 
 打印抬头 `GET /api/print-templates/company-info` 需要登录和 `print.template.view`。只返回公司全称、联系人与电话合并行、地址，沿用独立的 Logo 接口。公司设置、银行账户和业务参数不随抬头返回。打印模板预览使用销售、采购等单据数据时还需对应的业务查看权限。
@@ -65,7 +75,7 @@
 ## 2026-12-05 销售业财闭环、结账门禁与仓配脱敏加固（`codex/sale-loop-optimization`）
 
 - **销售退货执行时间锚定与结账完整性**：迁移 `317_sale_loop_closure.sql` 为 `sale_returns` 补齐不可变 `executed_at` 并回填历史已执行退货，`syncSaleReturnCompleted` 置 `status=3` 时写入 `executed_at`；`voucher-engine.js` `buildSaleReturn` 改用 `COALESCE(sr.executed_at, sr.updated_at)` 防止事后更新引发跨期漂移；新增 `assertSaleReturnPeriodCurrent` 并接入 `accounting.period.service.js` `closePeriod()`，阻止当期有源销售退货未生成凭证或陈旧时结账。
-- **手工应收归属、客户授信敞口与对账单状态闭环**：迁移 `317` 重建 `trg_party_ledger_record_insert` 以 `ELSE NEW.party_id` 保留无单手工应收/应付的往来单位 ID；`creditExposure.js` 改用 `LEFT JOIN sale_orders` + `COALESCE(so.customer_id, pr.party_id)` 将无单手工客户应收纳入授信敞口；`payments.service.js` `findAll` 按 `partyId` 筛选同步命中 `pr.party_id`；`reconciliation-statements.service.js` 将明细全额退货归零的已确认对账单正确归口为 `ST.SETTLED(3)`。
+- **手工应收归属、客户授信敞口与对账单状态闭环**：迁移 `317` 回填已知归属的历史手工账款事件。新增手工应收应付由 `payments.service.js#createManual` 在原事务内写回往来单位 ID。`creditExposure.js` 改用 `LEFT JOIN sale_orders` + `COALESCE(so.customer_id, pr.party_id)` 将无单手工客户应收纳入授信敞口。`payments.service.js` `findAll` 按 `partyId` 筛选同步命中 `pr.party_id`。`reconciliation-statements.service.js` 将明细全额退货归零的已确认对账单正确归口为 `ST.SETTLED(3)`。
 - **销项发票防超开、客户退款单必选账户与利润/KPI 口径对齐**：`accounting.invoice.service.js` `assertInvoiceQuota` 拒绝已取消订单（`400 INVOICE_ORDER_CANCELLED`），并区分「无账款记录（允许预开票）」与「账款已存在且总额归零（全额退货，按 0 基准拒绝 `INVOICE_OVER_QUOTA`）」；`refund-orders` 路由与服务强制必选启用中的退款资金账户（`400 REFUND_ACCOUNT_REQUIRED`，杜绝脱账退款），建单时扣减同销售单在途（草稿/已确认）退款单额度；`reports.kpi-profit.query.js` 利润分析与经营 KPI 纳入已有实发的部分发货订单（`status=3`）并扣减已执行销售退货（`status=3`）的营收与成本。
 - **权限与仓配金额隔离**：`price-change.controller.js` 修正幽灵权限为 `PERMISSIONS.APPROVAL_TASK_VIEW`；`GET /api/customers/next-code` 补 `CUSTOMER_CREATE`；`GET /api/warehouse-tasks/stats` 挂 `pdaSessionOptional()`；`warehouse-tasks.query.js` `findEvents` 先按含软删任务校验 `assertInScope` 并对无采购/销售查看权用户剥离 `totalAmount`；`warehouse-tasks.ship.js` 对 PDA 与无商业权限用户隐藏超额授信具体金额明细；`customers.controller.js` `performance` 对无 `SALE_ORDER_VIEW` 角色剥离全部金额字段。回归见 `tests/sale-full-loop-guards.test.js`。
 

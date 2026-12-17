@@ -1086,6 +1086,164 @@ async function scenarioAging(ctx, log, token) {
 
 // ── 7. 账户一致性收尾 ─────────────────────────────────────────────────────────
 
+async function scenarioReturnCredit(ctx, log, userId, approverId) {
+  log.section('实付、实际退货冲减、分次回款与转预付不能重复使用信用余额')
+  const { randomUUID } = require('node:crypto')
+  const { beijingTodayYmd } = require('../backend/src/utils/backendTime')
+  const { adjustPaymentRecordForReturn } = require('../backend/src/modules/returns/returns.helpers')
+  const { getOrderInvoiceTracking } = require('../backend/src/modules/accounting/accounting.invoice.service')
+  const payments = require('../backend/src/modules/payments/payments.service')
+  const receipts = require('../backend/src/modules/payments/payment-receipts.service')
+  const statements = require('../backend/src/modules/payments/reconciliation-statements.service')
+  const refunds = require('../backend/src/modules/refunds/supplier-refunds.service')
+  const customers = require('../backend/src/modules/refunds/refund-orders.service')
+  const { supplier, warehouse, product, pool } = ctx
+  const operator = { operatorId: userId, operatorName: '退款测试' }
+  const actor = { userId, realName: operator.operatorName }
+  const confirmer = { userId: approverId, realName: '复核测试' }
+  const day = beijingTodayYmd()
+  const orderNo = randomRef('AP-PO'), returnNo = randomRef('AP-PR')
+  const options = (id = userId) => ({ userId: id, requestKey: randomUUID() })
+  const conn = await pool.getConnection()
+  let accountId, orderId, recordId, purchaseReturnId
+  try {
+    await conn.beginTransaction()
+    const insert = async (sql, params) => (await conn.query(sql, params))[0].insertId
+    accountId = await insert("INSERT INTO finance_accounts(company_id,code,name,type,require_invoice) VALUES(1,?,'实收付退款测试',1,1)", [randomRef('AF')])
+    orderId = await insert(
+      "INSERT INTO purchase_orders(order_no,supplier_id,supplier_name,warehouse_id,warehouse_name,total_amount,status,operator_id,operator_name) VALUES(?,?,?,?,?,30,3,?,'退款测试')",
+      [orderNo, supplier.id, supplier.name, warehouse.id, warehouse.name, userId])
+    const itemId = await insert(
+      "INSERT INTO purchase_order_items(order_id,product_id,product_code,product_name,unit,quantity,unit_price,amount) VALUES(?,?,?,?,'个',10,3,30)",
+      [orderId, product.id, product.code, product.name])
+    recordId = await insert(
+      'INSERT INTO payment_records(type,order_id,order_no,party_id,party_name,total_amount,paid_amount,balance,status,settlement_type,confirm_status) VALUES(1,?,?,?,?,30,0,30,1,1,1)',
+      [orderId, orderNo, supplier.id, supplier.name])
+    purchaseReturnId = await insert(
+      "INSERT INTO purchase_returns(return_no,supplier_id,supplier_name,warehouse_id,warehouse_name,purchase_order_id,purchase_order_no,total_amount,status,operator_id,operator_name) VALUES(?,?,?,?,?,?,?,6,2,?,'退款测试')",
+      [returnNo, supplier.id, supplier.name, warehouse.id, warehouse.name, orderId, orderNo, userId])
+    await insert(
+      "INSERT INTO purchase_return_items(return_id,purchase_item_id,product_id,product_code,product_name,unit,quantity,unit_price,amount) VALUES(?,?,?,?,?,'个',2,3,6)",
+      [purchaseReturnId, itemId, product.id, product.code, product.name])
+    await conn.commit()
+    const { entryId } = await payments.recordPayment(recordId, { amount: 18, accountId, paymentDate: day }, operator, randomUUID())
+    const payment = await receipts.create({
+      type: 1, partyId: supplier.id, partyName: supplier.name, amount: 12, accountId, paymentDate: day, allocations: [{ recordId, amount: 12 }],
+    }, operator, randomUUID())
+    const [allocation] = await dbQuery(pool, 'SELECT id FROM payment_entries WHERE record_id=? AND receipt_id=?', [recordId, payment.id])
+    await conn.beginTransaction()
+    await conn.query('UPDATE purchase_returns SET status=3 WHERE id=? AND status=2', [purchaseReturnId])
+    const projected = await adjustPaymentRecordForReturn(conn, {
+      recordType: 1, orderId, orderNo, returnNo, returnType: 'purchase', amount: 6, operator: actor,
+    })
+    await conn.commit()
+    log.assert('采购退货冲减应付 6 元形成同额信用余额', projected.excessPaidAmount === 6 && projected.newBalance === 0)
+    const prepare = async (amount, sourceId) => {
+      const { id } = await refunds.create({
+        operationUuid: randomUUID(), purchaseReturnId, incomeAccountId: accountId, refundDate: day, amount, allocations: [{ entryId: sourceId, amount }],
+      }, options())
+      await refunds.confirm(id, { operationUuid: randomUUID() }, options(approverId))
+      return id
+    }
+    const first = await prepare('4.00', entryId), rest = await prepare('2.00', Number(allocation.id))
+    const checkNet = async (direction, keyword, expected, label, selectedAccount = accountId) => {
+      const tracking = await getOrderInvoiceTracking({ direction, accountId: selectedAccount, keyword })
+      const net = tracking.list.find(r => r.orderNo === keyword)?.designatedPaid
+      log.assert(label, net === expected, 'net=' + net)
+    }
+    await checkNet('purchase', orderNo, 30, '供应商待收退款未改变指定账户实付金额')
+    const raw = { operationUuid: randomUUID() }, owned = options()
+    const run = () => refunds.receive(first, raw, owned)
+    const [a, b] = await Promise.all([run(), run()])
+    const partial = await getRecord(pool, recordId)
+    log.assert('分次收回 4 元并发同键只产生一笔入账，应付 24、实付 26、余额 0',
+      a.fundTransactionId === b.fundTransactionId && Number(partial.total_amount) === 24 && Number(partial.paid_amount) === 26 &&
+      Number(partial.balance) === 0 && Number(partial.status) === 3 && Number(partial.confirm_status) === 0)
+    await checkNet('purchase', orderNo, 26, '供应商实际收到部分退款后按资金账户计算实付净额')
+    const advance = await payments.convertExcessToAdvance(recordId, { businessDate: day }, operator, randomUUID())
+    const [receipt] = await dbQuery(pool, 'SELECT amount,balance FROM payment_receipts WHERE id=?', [advance.receiptId])
+    log.assert('仅剩 2 元可转预付，无额外资金流水', advance.amount === 2 && advance.remainingExcess === 0 &&
+      Number(receipt.amount) === 2 && Number(receipt.balance) === 2)
+    let code
+    try { await refunds.receive(rest, { operationUuid: randomUUID() }, options()) } catch (e) { code = e.code }
+    const [received] = await dbQuery(pool, 'SELECT COUNT(*) n,SUM(amount) amt FROM finance_account_transactions WHERE account_id=? AND biz_type=6', [accountId])
+    const [ledger] = await dbQuery(pool, "SELECT COUNT(*) n,SUM(delta) amt FROM party_ledger_events WHERE record_id=? AND event_type='SUPPLIER_REFUND_IN'", [recordId])
+    const final = await getRecord(pool, recordId)
+    log.assert('转预付后同源现金退款拒收，已收回执、往来、资金、应付均保持一致',
+      code === 'SUPPLIER_REFUND_BUDGET_EXCEEDED' && (await run()).fundTransactionId === a.fundTransactionId &&
+      Number(received.n) === 1 && Number(received.amt) === 4 && Number(ledger.n) === 1 && Number(ledger.amt) === 4 &&
+      Number(final.paid_amount) === 24 && Number(final.balance) === 0 && Number((await getAccount(pool, accountId)).current_balance) === -26, code)
+    await refunds.cancel(rest, { operationUuid: randomUUID() }, options())
+    await checkNet('purchase', orderNo, 26, '已取消供应商退款和非现金转预付不改变指定账户净额')
+    let reversal
+    try { await receipts.unallocate(payment.id, { entryId: allocation.id, reason: '测试已取消退款的分配保护' }, operator) } catch (e) { reversal = e }
+    log.assert('已取消供应商退款仍有冻结分配凭据，反核销须返回可解释的冲突并保留原始分录',
+      reversal?.statusCode === 409 && reversal.code === 'SUPPLIER_REFUND_ALLOCATION_LINKED' &&
+      (await dbQuery(pool, 'SELECT id FROM payment_entries WHERE id=?', [allocation.id])).length === 1,
+      reversal?.code)
+    const [sale] = await seedGuardedReceiptTargets(ctx, 2, [40])
+    const statement = await statements.create({
+      type: 2, partyId: ctx.customer.id, partyName: ctx.customer.name, recordIds: [sale.recordId],
+      periodStart: '2026-01-01', periodEnd: '2026-01-31',
+    }, operator)
+    await statements.confirm(statement.id, operator)
+    for (const amount of [12, 28]) {
+      await receipts.create({
+        type: 2, partyId: ctx.customer.id, partyName: ctx.customer.name, amount, accountId,
+        paymentDate: '2026-01-31', allocations: [{ statementId: statement.id, amount }],
+      }, operator, randomUUID())
+    }
+    await conn.beginTransaction()
+    const credit = await adjustPaymentRecordForReturn(conn, {
+      recordType: 2, orderId: sale.orderId, orderNo: sale.orderNo, returnNo: randomRef('AR-SR'), returnType: 'sale', amount: 9, operator: actor,
+    })
+    await conn.commit()
+    log.assert('月结分两笔核销后退货 9 元形成客户信用余额', credit.excessPaidAmount === 9 && credit.newBalance === 0)
+    const createCustomer = amount => customers.create({ saleOrderId: sale.orderId, amount, accountId, refundDate: '2026-02-01' }, actor, null, randomUUID())
+    const cancelled = await createCustomer(3)
+    await customers.cancel(cancelled.id)
+    const refund = await createCustomer(7)
+    await customers.submit(refund.id, confirmer)
+    await checkNet('sale', sale.orderNo, 40, '已取消与仅确认的客户退款不改变指定账户实收金额')
+    const key = randomUUID()
+    await customers.execute(refund.id, actor, null, key)
+    await customers.execute(refund.id, actor, null, key)
+    log.assert('客户退款 7 元重复执行只出账一次', Number((await getRecord(pool, sale.recordId)).paid_amount) === 33 &&
+      Number((await getAccount(pool, accountId)).current_balance) === 7)
+    const [monthly] = await dbQuery(pool, 'SELECT total_amount,settled_amount,balance,status FROM reconciliation_statements WHERE id=?', [statement.id])
+    log.assert('跨月退回 7 元，原对账单总额和已结金额均为 31 元，保持结清',
+      Number(monthly.total_amount) === 31 && Number(monthly.settled_amount) === 31 && Number(monthly.balance) === 0 && Number(monthly.status) === 3)
+    await checkNet('sale', sale.orderNo, 33, '客户退款重复执行后按指定账户实收净额跟踪')
+    const [other] = await pool.query("INSERT INTO finance_accounts(company_id,code,name,type,require_invoice) VALUES(1,?,'退款测试备选账户',1,1)", [randomRef('AF')])
+    const secondaryId = other.insertId
+    await checkNet('sale', sale.orderNo, undefined, '指定其他账户时不返回该销售单', secondaryId)
+    await checkNet('purchase', orderNo, undefined, '指定其他账户时不返回该采购单', secondaryId)
+    const [mixed] = await seedGuardedReceiptTargets(ctx, 1, [50])
+    await payments.recordPayment(mixed.recordId, { amount: 20, accountId, paymentDate: day }, operator, randomUUID())
+    await receipts.create({
+      type: 2, partyId: ctx.customer.id, partyName: ctx.customer.name, amount: 30, accountId: secondaryId, paymentDate: day,
+      allocations: [{ recordId: mixed.recordId, amount: 30 }],
+    }, operator, randomUUID())
+    const second = await customers.create({ saleOrderId: mixed.orderId, amount: 9, accountId: secondaryId, refundDate: day }, actor, null, randomUUID())
+    await customers.submit(second.id, confirmer)
+    await customers.execute(second.id, actor, null, randomUUID())
+    await checkNet('sale', mixed.orderNo, 20, '多账户退款不影响另一账户的直接收款')
+    await checkNet('sale', mixed.orderNo, 21, '汇款核销账户收到 30 退 9 后净额 21', secondaryId)
+    await checkNet('sale', mixed.orderNo, 41, '多账户合计只计一次退款', null)
+    try {
+      await pool.query("UPDATE payment_entries SET account_id=? WHERE record_id=? AND method='refund'", [secondaryId, mixed.recordId])
+      await checkNet('sale', mixed.orderNo, 21, '退款负分录即使已有账户也不重复扣减', secondaryId)
+    } finally {
+      await pool.query("UPDATE payment_entries SET account_id=NULL WHERE record_id=? AND method='refund'", [mixed.recordId])
+    }
+  } catch (e) {
+    await conn.rollback()
+    throw e
+  } finally {
+    conn.release()
+  }
+}
+
 async function scenarioFinalConsistency(ctx, log, token) {
   log.section('收尾：全部账户余额与流水一致')
   const { http } = ctx
@@ -1102,7 +1260,7 @@ async function main() {
     const { token, user } = await login(ctx.http, 'smoke_admin', 'SmokeAdmin123!')
     if (!token) throw new Error('管理员登录失败')
 
-    await ensureApprover(ctx.pool)
+    const approverId = await ensureApprover(ctx.pool)
     const { token: approverToken } = await login(ctx.http, APPROVER_USER, APPROVER_PW)
     if (!approverToken) throw new Error('审批人登录失败')
 
@@ -1120,6 +1278,7 @@ async function main() {
     await scenarioRecordPayment(ctx, log, token, accountId)
     await scenarioAging(ctx, log, token)
     await scenarioFundCreation(ctx, log, token, Number(user.id), approverToken)
+    await scenarioReturnCredit(ctx, log, Number(user.id), approverId)
     await scenarioFinalConsistency(ctx, log, token)
   } finally {
     await ctx.close()

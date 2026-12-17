@@ -602,12 +602,99 @@ async function scenarioUpdateSourceIntent(ctx, log, token, cleanup) {
   )
 }
 
+async function scenarioTrackingAndAllocations({ http, pool }, log, token, cleanup) {
+  const create = async (amount, attrs) => {
+    const response = await postInvoice(http, token, {
+      amountNoTax: amount, taxRate: 0, taxAmount: 0, amountWithTax: amount, ...attrs,
+    })
+    const id = Number(response.data?.data?.id)
+    if (Number.isInteger(id)) cleanup.invoiceIds.push(id)
+    return { id, status: response.status, code: response.data?.code }
+  }
+  const track = params => http.get('/api/accounting/invoices/order-tracking?' + new URLSearchParams(params), { token })
+  const a = await seedSaleWithReceivable(pool, 100, cleanup)
+  const b = await seedSaleWithReceivable(pool, 100, cleanup)
+  for (const [order, paid] of [[a, 40], [b, 70]]) {
+    const [account] = await pool.query(
+      "INSERT INTO finance_accounts (company_id,code,name,type,require_invoice) VALUES (1,?,'开票账户回归',1,1)",
+      [randomRef('IA')],
+    )
+    cleanup.accountIds.push(account.insertId)
+    const [record] = await dbQuery(pool, 'SELECT id FROM payment_records WHERE type=2 AND order_id=?', [order.orderId])
+    await pool.query('UPDATE payment_records SET paid_amount=?,balance=total_amount-?,status=2 WHERE id=?', [paid, paid, record.id])
+    const [entry] = await pool.query(
+      'INSERT INTO payment_entries(record_id,amount,account_id,payment_date) VALUES (?,?,?,CURDATE())',
+      [record.id, paid, account.insertId],
+    )
+    cleanup.entryIds.push(entry.insertId)
+  }
+  const byAccount = await track({ direction: 'sale', accountId: cleanup.accountIds[0] })
+  const rows = byAccount.data?.data?.list
+  log.assert('指定账户只统计对应销售单与该账户实收净额',
+    byAccount.status === 200 && rows?.length === 1 && rows[0].orderId === a.orderId && rows[0].designatedPaid === 40,
+    'status=' + byAccount.status)
+
+  const po = await seedPurchaseWithPayable(pool, 100, cleanup)
+  const purchase = { invoiceType: 1, partyName: '发票归属测试供应商' }
+  const expense = await create(30, { ...purchase, sourceType: 'expense', sourceId: po.orderId })
+  const freight = await create(10, { ...purchase, sourceType: 'freight', sourceNo: po.orderNo })
+  log.assert('非订单进项可按原业务类型登记', expense.status === 201 && freight.status === 201)
+  const poTracking = await track({ direction: 'purchase', includeUnpaid: 1, keyword: po.orderNo })
+  const tracked = poTracking.data?.data?.list?.find(r => r.orderId === po.orderId)
+  log.assert('非订单进项与采购单同 ID 或同号均不计入采购开票跟踪',
+    tracked?.invoicedAmount === 0 && tracked?.invoiceCount === 0, 'amount=' + tracked?.invoicedAmount)
+  const poInv = await create(100, { ...purchase, sourceType: 'purchase_order', sourceId: po.orderId })
+  log.assert('非订单进项不占用采购单发票配额', poInv.status === 201, poInv.code)
+  const memo = await putInvoice(http, pool, token, expense.id, { remark: '只改备注', sourceNo: null })
+  const [source] = await dbQuery(pool, 'SELECT source_type,source_id FROM fin_invoices WHERE id=?', [expense.id])
+  log.assert('费用发票普通编辑保留原业务类型和 ID',
+    memo.status === 200 && source?.source_type === 'expense' && Number(source.source_id) === po.orderId)
+
+  const dup = await seedSaleWithReceivable(pool, 100, cleanup)
+  const over = await create(120, { allocations: [
+    { sourceId: dup.orderId, allocatedAmount: 60 },
+    { sourceNo: dup.orderNo, allocatedAmount: 60 },
+  ] })
+  log.assert('同一订单用 ID 与单号重复分摊时校验本票合计',
+    over.status === 400 && over.code === 'INVOICE_OVER_QUOTA', 'status=' + over.status)
+  const mismatch = await create(10, { allocations: [{ sourceId: a.orderId, allocatedAmount: 9.99 }] })
+  log.assert('分摊合计少一分也要拒绝',
+    mismatch.status === 400 && mismatch.code === 'INVOICE_ALLOCATION_SUM_MISMATCH', 'status=' + mismatch.status)
+  const unknown = await create(10, { allocations: [{ sourceNo: randomRef('NONE'), allocatedAmount: 10 }] })
+  log.assert('未知单据不能写入缺少来源 ID 的分摊行',
+    unknown.status === 400 && unknown.code === 'INVOICE_SOURCE_NOT_FOUND', 'status=' + unknown.status)
+
+  const allocations = [{ sourceId: a.orderId, allocatedAmount: 20 }, { sourceId: b.orderId, allocatedAmount: 40 }]
+  const multi = await create(60, { allocations })
+  log.assert('多单分摊金额相等时可正常登记', multi.status === 201)
+  const editMemo = await putInvoice(http, pool, token, multi.id, { remark: '仅改备注', sourceNo: a.orderNo + ',' + b.orderNo })
+  const [head] = await dbQuery(pool, "SELECT source_type,source_no,revision,DATE_FORMAT(invoice_date,'%Y-%m-%d') AS invoice_day FROM fin_invoices WHERE id=?", [multi.id])
+  log.assert('多单分摊普通编辑保留原抬头业务来源', editMemo.status === 200 && head?.source_type === 'sale_order')
+  log.assert('多单分摊普通编辑保留原发票北京时间业务日', head?.invoice_day === '2026-08-09', head?.invoice_day)
+  const edit = await putInvoice(http, pool, token, multi.id, { amountNoTax: 65, amountWithTax: 65 })
+  log.assert('分摊发票仅更改票面导致与原分摊不平时拒绝',
+    edit.status === 400 && edit.data?.code === 'INVOICE_ALLOCATION_SUM_MISMATCH', 'status=' + edit.status)
+  const relink = await putInvoice(http, pool, token, multi.id, { sourceNo: a.orderNo })
+  log.assert('分摊发票不能在省略分摊时单独改变抬头关联',
+    relink.status === 400 && relink.data?.code === 'INVOICE_ALLOCATION_SOURCE_CONFLICT', 'status=' + relink.status)
+  const [after] = await dbQuery(pool, 'SELECT amount_with_tax,source_no,revision FROM fin_invoices WHERE id=?', [multi.id])
+  log.assert('分摊错误不会改变票面、单号与修订号',
+    Number(after?.amount_with_tax) === 60 && after?.source_no === head?.source_no && after?.revision === head?.revision)
+  const update = await putInvoice(http, pool, token, multi.id, {
+    amountNoTax: 65, amountWithTax: 65, allocations: [{ ...allocations[0], allocatedAmount: 25 }, allocations[1]],
+  })
+  const revised = await track({ direction: 'sale', keyword: a.orderNo })
+  const linked = revised.data?.data?.list?.find(r => r.orderId === a.orderId)
+  log.assert('合法改分摊后跟踪只计一次且仍按指定账户实收净额计算剩余金额',
+    update.status === 200 && linked?.invoicedAmount === 25 && linked?.remainingAmount === 15 && linked?.invoiceCount === 1)
+}
+
 async function main() {
   const log = createLogger()
   const ctx = await prepareSmokeContext()
   const { pool } = ctx
   // 本轮自建夹具的精确 ID；收尾按依赖顺序自洁（**只删本轮创建的**，历史遗留一律不动）
-  const cleanup = { orderIds: [], poIds: [], invoiceIds: [] }
+  const cleanup = { orderIds: [], poIds: [], invoiceIds: [], accountIds: [], entryIds: [] }
 
   // 运行前快照：用于证明**本轮没有净新增残留**。本文件历史遗留的行本来就存在，
   // 本批不清、也不把它们当成本批缺陷——只要求「前后一致」。
@@ -642,10 +729,18 @@ async function main() {
       await scenarioInvoiceBeforeShipmentKeepsLink(ctx, log, token, cleanup)
       await scenarioExplicitSourceInputContract(ctx, log, token, cleanup)
       await scenarioUpdateSourceIntent(ctx, log, token, cleanup)
+      await scenarioTrackingAndAllocations(ctx, log, token, cleanup)
     } finally {
       // 1) 按精确 ID 清理本轮自建夹具（共享库自洁）。依赖顺序：发票 → 账款 → 单据
       const safe = async (sql, params) => { try { await pool.query(sql, params) } catch (e) { console.error(`[清理告警] ${e.message}`) } }
-      for (const id of cleanup.invoiceIds) await safe('DELETE FROM fin_invoices WHERE id=?', [id])
+      for (const id of cleanup.invoiceIds) {
+        await safe('DELETE FROM fin_invoice_allocations WHERE invoice_id=?', [id])
+        await safe('DELETE FROM fin_invoices WHERE id=?', [id])
+      }
+      if (cleanup.entryIds.length) await safe('DELETE FROM payment_entries WHERE id IN (?)', [cleanup.entryIds])
+      if (cleanup.accountIds.length) await safe('DELETE FROM finance_accounts WHERE id IN (?)', [cleanup.accountIds])
+      if (cleanup.orderIds.length) await safe('DELETE FROM party_ledger_events WHERE type=2 AND order_id IN (?)', [cleanup.orderIds])
+      if (cleanup.poIds.length) await safe('DELETE FROM party_ledger_events WHERE type=1 AND order_id IN (?)', [cleanup.poIds])
       for (const id of cleanup.orderIds) {
         await safe('DELETE FROM payment_records WHERE type=2 AND order_id=?', [id])
         await safe('DELETE FROM sale_orders WHERE id=?', [id])
@@ -665,6 +760,12 @@ async function main() {
           return Number(r?.n ?? 0)
         }
         const invLeft = await countIn('fin_invoices', cleanup.invoiceIds)
+        const allocLeft = await countIn('fin_invoice_allocations', cleanup.invoiceIds, 'invoice_id')
+        const accountLeft = await countIn('finance_accounts', cleanup.accountIds)
+        const entryLeft = await countIn('payment_entries', cleanup.entryIds)
+        const ledgerLeft = await countIn('party_ledger_events', cleanup.orderIds, 'order_id', 'AND type=2')
+          + await countIn('party_ledger_events', cleanup.poIds, 'order_id', 'AND type=1')
+        log.assert('本轮自建分摊、账户、付款明细和往来事件均已清除', allocLeft + accountLeft + entryLeft + ledgerLeft === 0)
         const soLeft = await countIn('sale_orders', cleanup.orderIds)
         const poLeft = await countIn('purchase_orders', cleanup.poIds)
         // 应收/应付**分开复查**：`sale_orders.id` 与 `purchase_orders.id` 是两条独立自增序列，

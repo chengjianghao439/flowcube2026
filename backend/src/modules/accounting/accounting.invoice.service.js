@@ -1,11 +1,12 @@
 /**
  * 发票管理 Service（文档 10 · Phase 3 · 设计 §4.5）
  * 进项/销项发票池 + 认证/抵扣/红冲台账。发票与业务单弱关联（source 可空可后补），
- * **不改采购/销售单金额口径**；税额只在凭证映射时按本表 tax_amount 拆分（见 voucher-engine §5.3）。
- * 后补/修改发票后，凭证靠幂等重算自然带上税额拆分。
+ * 开票配额读取采购/销售账款基准，发票录入不改变原单金额。
  */
 const { pool } = require('../../config/db')
 const AppError = require('../../utils/AppError')
+const { beijingTodayYmd } = require('../../utils/backendTime')
+const { cashCents, cashText } = require('../../utils/cashMoney')
 const logger = require('../../utils/logger')
 
 const getWarehouseScope = () => require('../../utils/warehouseScope')
@@ -62,12 +63,7 @@ const optionalText = (value) => String(value ?? '').trim() || null
 // 直接 slice 出非法日期）；前端传的字符串原样返回
 const fmtDate = (d) => {
   if (!d) return null
-  if (d instanceof Date) {
-    const y = d.getFullYear()
-    const m = String(d.getMonth() + 1).padStart(2, '0')
-    const day = String(d.getDate()).padStart(2, '0')
-    return `${y}-${m}-${day}`
-  }
+  if (d instanceof Date) return beijingTodayYmd(d)
   return String(d).slice(0, 10)
 }
 
@@ -204,7 +200,7 @@ async function getInvoice(id, companyId = 1, { scopeWarehouseIds = null } = {}) 
  * @returns {Promise<{base: number, issued: number, sourceId: number, quotaChecked: boolean}|null>}
  *   `null` = 按该单号查不到业务单；与「查到但无基准」（`base=0, quotaChecked=false`）不同。
  */
-async function assertInvoiceQuota(d, excludeId = null, conn = pool, { scopeWarehouseIds = null } = {}) {
+async function assertInvoiceQuota(d, excludeId = null, conn = pool, { scopeWarehouseIds = null, allocatedByOrder = null } = {}) {
   // 非订单类进项专票（费用报销/物流运费）不查采销订单表配额
   if (Number(d.invoiceType) === 1 && ['expense', 'freight'].includes(d.sourceType)) {
     return null
@@ -304,6 +300,7 @@ async function assertInvoiceQuota(d, excludeId = null, conn = pool, { scopeWareh
     `SELECT COALESCE(SUM(amount_with_tax), 0) AS issuedSum
        FROM fin_invoices
       WHERE invoice_type = ? AND deleted_at IS NULL
+        AND (source_type IS NULL OR source_type NOT IN ('expense', 'freight'))
         ${matchClause}
         AND NOT ((invoice_type = 2 AND status = 2) OR (invoice_type = 1 AND status = 4))
         AND NOT EXISTS (SELECT 1 FROM fin_invoice_allocations a2 WHERE a2.invoice_id = fin_invoices.id)
@@ -327,11 +324,12 @@ async function assertInvoiceQuota(d, excludeId = null, conn = pool, { scopeWareh
     allocParams,
   )
   const issued = round2(Number(issuedSum) + Number(allocRow?.allocSum || 0))
-  const incoming = round2(Number(d.amountWithTax))
-  // 负数红字发票冲减已开票额度，不触发超开限制（但总净额不得为负）
-  if (incoming > 0 && round2(issued + incoming) > round2(base)) {
+  // 同票分摊可以同时按单号和 ID 引用同一订单。使用反查出的真实 ID 累计本票金额。
+  const incoming = (allocatedByOrder?.get(order.id) || 0n) + cashCents(round2(d.amountWithTax))
+  allocatedByOrder?.set(order.id, incoming)
+  if (incoming > 0n && cashCents(issued) + incoming > cashCents(round2(base))) {
     throw new AppError(
-      `该单累计已开票 ${issued.toFixed(2)} + 本次 ${incoming.toFixed(2)} 超过${type === 2 ? '应收' : '应付'}基准 ${base.toFixed(2)}，请核对是否多开票`,
+      `该单累计已开票 ${issued.toFixed(2)} + 本次 ${cashText(incoming)} 超过${type === 2 ? '应收' : '应付'}基准 ${base.toFixed(2)}，请核对是否多开票`,
       400, 'INVOICE_OVER_QUOTA',
     )
   }
@@ -405,9 +403,10 @@ function validatePayload(d) {
 
 async function resolveAndCheckAllocations(conn, { invoiceType, partyName, amountWithTax, allocations, excludeId = null, scopeWarehouseIds = null }) {
   if (!Array.isArray(allocations) || !allocations.length) return []
-  const sum = round2(allocations.reduce((s, a) => s + Number(a.allocatedAmount || 0), 0))
-  if (Math.abs(sum - round2(amountWithTax)) > 0.01) {
-    throw new AppError(`多单分摊合计 ${sum.toFixed(2)} 与发票价税合计 ${round2(amountWithTax).toFixed(2)} 不一致`, 400, 'INVOICE_ALLOCATION_SUM_MISMATCH')
+  // 逐行按实际落库值相加，不能容忍一分差额或先汇总后舍入。
+  const sum = allocations.reduce((s, a) => s + cashCents(round2(a.allocatedAmount)), 0n)
+  if (sum !== cashCents(round2(amountWithTax))) {
+    throw new AppError(`多单分摊合计 ${cashText(sum)} 与发票价税合计 ${round2(amountWithTax).toFixed(2)} 不一致`, 400, 'INVOICE_ALLOCATION_SUM_MISMATCH')
   }
   // 按确定性顺序 (sourceType, sourceId, sourceNo) 排序加锁，防止多单分摊并发交叉顺序触发 AB-BA 死锁
   const ordered = allocations
@@ -419,6 +418,7 @@ async function resolveAndCheckAllocations(conn, { invoiceType, partyName, amount
       || (x.idx - y.idx)
     ))
   const resolved = new Array(allocations.length)
+  const allocatedByOrder = new Map()
   for (const { a, idx, st } of ordered) {
     assertExplicitTypeMatches(invoiceType, st)
     const allocAmt = round2(a.allocatedAmount)
@@ -428,18 +428,20 @@ async function resolveAndCheckAllocations(conn, { invoiceType, partyName, amount
         { invoiceType, partyName, amountWithTax: allocAmt, sourceType: st, sourceId: a.sourceId, sourceNo: a.sourceNo },
         excludeId,
         conn,
-        { scopeWarehouseIds },
+        { scopeWarehouseIds, allocatedByOrder },
       )
+      if (!q?.sourceId) throw new AppError('分摊单据不存在，请核对关联单号或编号', 400, 'INVOICE_SOURCE_NOT_FOUND')
       resolved[idx] = {
         sourceType: st,
-        sourceId: q?.sourceId ?? (a.sourceId ? Number(a.sourceId) : null),
+        sourceId: q.sourceId,
         sourceNo: q?.sourceNo || (a.sourceNo ? String(a.sourceNo).trim() : null),
         allocatedAmount: allocAmt,
       }
     } else {
+      if (!a.sourceId) throw new AppError('费用或运费分摊必须提供关联单据编号', 400, 'INVOICE_SOURCE_INCOMPLETE')
       resolved[idx] = {
         sourceType: st,
-        sourceId: a.sourceId ? Number(a.sourceId) : null,
+        sourceId: Number(a.sourceId),
         sourceNo: a.sourceNo ? String(a.sourceNo).trim() : null,
         allocatedAmount: allocAmt,
       }
@@ -605,15 +607,23 @@ async function updateInvoice(id, d, operator, companyId = 1, { scopeWarehouseIds
     const nextSourceNo = sourceNoProvided
       ? (String(d.sourceNo || '').trim() || null)
       : cur.sourceNo
-    const nextSourceId = sourceNoProvided ? (d.sourceId ?? null) : (d.sourceId ?? cur.sourceId)
+    // 普通编辑会回传原单号（费用票可能为 null），未更换来源时保留原业务类型与编号。
+    const keepNonOrder = ['expense', 'freight'].includes(cur.sourceType)
+      && nextSourceNo === cur.sourceNo && d.sourceType === undefined && d.sourceId === undefined
+    const explicitType = keepNonOrder ? cur.sourceType : d.sourceType ?? null
+    const nextSourceId = sourceNoProvided && !keepNonOrder ? (d.sourceId ?? null) : (d.sourceId ?? cur.sourceId)
     const hasAllocations = Array.isArray(d.allocations)
-    const resolvedAllocs = hasAllocations
-      ? await resolveAndCheckAllocations(conn, {
-        invoiceType: cur.invoiceType, partyName: v.party, amountWithTax: v.withTax, allocations: d.allocations, excludeId: Number(id), scopeWarehouseIds,
-      })
-      : null
+    if (!hasAllocations && cur.allocations.length && (nextSourceNo !== cur.sourceNo
+        || (d.sourceId !== undefined && d.sourceId !== cur.sourceId)
+        || (d.sourceType !== undefined && d.sourceType !== cur.sourceType))) {
+      throw new AppError('这张发票已有分摊明细，修改关联单据时请同时更新分摊', 400, 'INVOICE_ALLOCATION_SOURCE_CONFLICT')
+    }
+    const resolvedAllocs = await resolveAndCheckAllocations(conn, {
+      invoiceType: cur.invoiceType, partyName: v.party, amountWithTax: v.withTax,
+      allocations: hasAllocations ? d.allocations : cur.allocations, excludeId: Number(id), scopeWarehouseIds,
+    })
     let source
-    if (resolvedAllocs && resolvedAllocs.length) {
+    if (resolvedAllocs.length) {
       source = resolvedAllocs.length === 1
         ? { sourceType: resolvedAllocs[0].sourceType, sourceId: resolvedAllocs[0].sourceId, sourceNo: resolvedAllocs[0].sourceNo }
         : { sourceType: resolvedAllocs[0].sourceType, sourceId: null, sourceNo: resolvedAllocs.map(a => a.sourceNo).filter(Boolean).join(',').slice(0, 40) || null }
@@ -622,6 +632,7 @@ async function updateInvoice(id, d, operator, companyId = 1, { scopeWarehouseIds
         {
           ...cur, ...d,
           invoiceType: cur.invoiceType,
+          sourceType: explicitType,
           amountWithTax: v.withTax,
           sourceNo: nextSourceNo,
           sourceId: nextSourceId,
@@ -633,8 +644,8 @@ async function updateInvoice(id, d, operator, companyId = 1, { scopeWarehouseIds
       source = resolveSource(cur.invoiceType, {
         quota,
         fallbackSourceNo: nextSourceNo,
-        explicitType: d.sourceType ?? null,
-        explicitId: d.sourceId ?? null,
+        explicitType,
+        explicitId: keepNonOrder ? nextSourceId : d.sourceId ?? null,
       })
     }
     const [r] = await conn.query(
@@ -853,17 +864,38 @@ async function getOrderInvoiceTracking({
   const payByRecord = new Map()
   if (recordIds.length) {
     const acctFilterSql = filterAcctId ? 'AND fa.id = ?' : ''
-    const payParams = filterAcctId ? [recordIds, filterAcctId] : [recordIds]
+    // 客户退款另有一条负分录，供应商退款只有资金入账。两者均按完成单与对应资金流水
+    // 归入实际退款账户，一张单只冲减一次。退款业务 ID 可能与退预收款的 ID 相同，必须核对单号。
+    const refunds = isSale
+      ? `SELECT r.payment_record_id, r.account_id, -r.amount, NULL
+           FROM refund_orders r
+           JOIN payment_records p ON p.id=r.payment_record_id AND p.type=2 AND p.order_id=r.sale_order_id
+          WHERE r.payment_record_id IN (?) AND r.status=3 AND r.deleted_at IS NULL
+            AND EXISTS (SELECT 1 FROM finance_account_transactions t
+              WHERE t.biz_type=5 AND t.direction=2 AND t.biz_id=r.id AND t.biz_no=r.refund_no
+                AND t.account_id=r.account_id AND t.amount=r.amount)`
+      : `SELECT r.payment_record_id, r.income_account_id, -r.amount, NULL
+           FROM supplier_refund_orders r
+           JOIN payment_records p ON p.id=r.payment_record_id AND p.type=1 AND p.order_id=r.purchase_order_id
+           JOIN finance_account_transactions t ON t.id=r.fund_transaction_id AND t.biz_type=6 AND t.direction=1
+            AND t.biz_id=r.id AND t.biz_no=r.refund_no AND t.account_id=r.income_account_id AND t.amount=r.amount
+          WHERE r.payment_record_id IN (?) AND r.status=3`
+    const payParams = [recordIds, recordIds]
+    if (filterAcctId) payParams.push(filterAcctId)
     const [payRows] = await pool.query(
       `SELECT pe.record_id,
               COALESCE(SUM(pe.amount), 0) AS designated_net,
               GROUP_CONCAT(DISTINCT fa.name ORDER BY fa.id SEPARATOR '、') AS account_names,
               MAX(CASE WHEN pe.amount > 0 THEN pe.payment_date ELSE NULL END) AS last_pay_date
-         FROM payment_entries pe
-         LEFT JOIN payment_receipts rc ON rc.id = pe.receipt_id AND rc.deleted_at IS NULL
-         JOIN finance_accounts fa ON fa.id = COALESCE(pe.account_id, rc.account_id)
+         FROM (
+           SELECT e.record_id, COALESCE(e.account_id, rc.account_id) AS account_id, e.amount, e.payment_date
+             FROM payment_entries e
+             LEFT JOIN payment_receipts rc ON rc.id = e.receipt_id AND rc.deleted_at IS NULL
+            WHERE e.record_id IN (?) AND (e.amount >= 0 OR COALESCE(e.method, '') <> 'refund')
+           UNION ALL ${refunds}
+         ) pe
+         JOIN finance_accounts fa ON fa.id = pe.account_id
           AND fa.deleted_at IS NULL AND fa.require_invoice = 1 ${acctFilterSql}
-        WHERE pe.record_id IN (?)
         GROUP BY pe.record_id`,
       payParams,
     )
@@ -892,6 +924,7 @@ async function getOrderInvoiceTracking({
     `SELECT fi.source_id, fi.source_no, fi.amount_with_tax, fi.invoice_no
        FROM fin_invoices fi
       WHERE fi.company_id = ? AND fi.invoice_type = ? AND fi.deleted_at IS NULL
+        AND (fi.source_type IS NULL OR fi.source_type NOT IN ('expense', 'freight'))
         AND NOT ((fi.invoice_type = 2 AND fi.status = 2) OR (fi.invoice_type = 1 AND fi.status = 4))
         AND NOT EXISTS (SELECT 1 FROM fin_invoice_allocations a2 WHERE a2.invoice_id = fi.id)
         AND (fi.source_id IN (?) OR fi.source_no IN (?))`,

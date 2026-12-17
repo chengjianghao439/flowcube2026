@@ -1,10 +1,24 @@
 /**
  * 客户授信口径（文档 05）。集中一处实现，供占库校验、客户用信接口、看板复用，避免口径漂移。
  *
- * 已用授信 = 未清应收余额(A) + 在途订单敞口(B)。
+ * 已用授信 = max(0, 未清应收余额(A) + 在途订单敞口(B) - 未核销预收(C))。
  * 必须传事务连接 conn：额度校验要在客户行锁 FOR UPDATE 内、同一事务读，才能挡住
  * "同客户两单并发都读到旧已用值、双双放行、合计超限"的竞态（docs/claude-md-archive-2026-09-04.md 第 11 节）。
  */
+const { decimalUnits, halfUp } = require('../modules/accounting/voucher-sale-money')
+const { moneyNumber } = require('./decimalMoney')
+
+// 折扣按未发比例分摊时，MySQL 的 DECIMAL 结果可能超过四位小数。
+// 保留 DECIMAL 的全部小数位，合计、抵减及排除本单后统一取四位。
+const EXPOSURE_SCALE = 30
+const FOUR_PLACES = 10n ** BigInt(EXPOSURE_SCALE - 4)
+function exposureUnits(value) {
+  const text = String(value ?? 0).trim()
+  return text.startsWith('-') ? -decimalUnits(text.slice(1), EXPOSURE_SCALE) : decimalUnits(text, EXPOSURE_SCALE)
+}
+function usedAmount(units) {
+  return units > 0n ? moneyNumber(halfUp(units, FOUR_PLACES)) : 0
+}
 
 async function getCustomerCreditUsed(conn, customerId, { excludeSaleOrderId = null } = {}) {
   const excludeOrderSql = excludeSaleOrderId != null ? ' AND (pr.order_id IS NULL OR pr.order_id <> ?)' : ''
@@ -42,13 +56,12 @@ async function getCustomerCreditUsed(conn, customerId, { excludeSaleOrderId = nu
       WHERE type = 2 AND deleted_at IS NULL AND balance > 0 AND party_id = ?`,
     [customerId],
   )
-  return Math.max(0, Math.round((Number(a.used) + Number(b.used_open) - Number(adv?.advance_credit || 0)) * 10000) / 10000)
+  return usedAmount(exposureUnits(a.used) + exposureUnits(b.used_open) - exposureUnits(adv?.advance_credit))
 }
 
 // Fixed-size batch for approved-request lists. Same A+B-C source predicates as above.
 async function getCustomerCreditUsedForOrders(db, orders) {
   if (!orders.length) return new Map()
-  const { moneyUnits, moneyNumber } = require('./decimalMoney')
   const customerIds = [...new Set(orders.map(o => Number(o.customer_id)))]
   const [rows] = await db.query(`SELECT customer_id,order_id,SUM(amount) AS used FROM (
     SELECT COALESCE(so.customer_id, pr.party_id) AS customer_id, COALESCE(so.id, 0) AS order_id, pr.balance AS amount
@@ -70,13 +83,13 @@ async function getCustomerCreditUsedForOrders(db, orders) {
   ) credit_parts GROUP BY customer_id,order_id`, [customerIds, customerIds, customerIds])
   const totals = new Map(), own = new Map()
   for (const r of rows) {
-    const amount = moneyUnits(r.used ?? 0)
+    const amount = exposureUnits(r.used)
     totals.set(Number(r.customer_id),(totals.get(Number(r.customer_id)) || 0n)+amount)
     if (Number(r.order_id) > 0) own.set(Number(r.order_id),amount)
   }
   return new Map(orders.map(o => {
     const net = (totals.get(Number(o.customer_id)) || 0n) - (own.get(Number(o.id)) || 0n)
-    return [Number(o.id), moneyNumber(net > 0n ? net : 0n)]
+    return [Number(o.id), usedAmount(net)]
   }))
 }
 

@@ -134,6 +134,39 @@ test('过期后保留原预占，禁止新增占库，部分占库单可重申�
   const [[row]]=await ctx.pool.query('SELECT reserved_qty FROM sale_order_items WHERE id=?',[item.id]);assert.equal(Number(row.reserved_qty),0)
 })
 
+test('有折扣的部分发货单产生循环小数敞口，审批列表与单笔用信口径一致', async () => {
+  const { getCustomerCreditUsed, getCustomerCreditUsedForOrders } = require('../backend/src/utils/creditExposure')
+  const conn = await ctx.pool.getConnection()
+  try {
+    await conn.beginTransaction()
+    const [customer] = await conn.query("INSERT INTO sale_customers (code,name) VALUES (LEFT(UUID(),30),'合成折扣客户')")
+    const customerId = customer.insertId
+    const orders = []
+    for (const state of [3, 3, 1]) {
+      const [order] = await conn.query(
+        "INSERT INTO sale_orders(order_no,customer_id,customer_name,warehouse_id,warehouse_name,status,total_amount,discount_amount,operator_id,operator_name) VALUES(LEFT(UUID(),30),?,'合成折扣客户',?,?,?,3,0.01,?,'回归')",
+        [customerId, ctx.warehouse.id, ctx.warehouse.name, state, adminId],
+      )
+      await conn.query(
+        "INSERT INTO sale_order_items(order_id,product_id,product_code,product_name,unit,warehouse_id,quantity,shipped_qty,unit_price,amount) VALUES(?,?,?,'合成折扣商品','个',?,3,?,1,3)",
+        [order.insertId, productId, ref, ctx.warehouse.id, state === 3 ? 1 : 0],
+      )
+      orders.push({ id: order.insertId, customer_id: customerId })
+    }
+    await conn.query(
+      "INSERT INTO payment_receipts(receipt_no,type,party_id,party_name,amount,balance,payment_date) VALUES(LEFT(UUID(),30),2,?,'合成折扣客户',0.01,0.01,CURDATE())",
+      [customerId],
+    )
+    const single = []
+    for (const row of orders) single.push(await getCustomerCreditUsed(conn, customerId, { excludeSaleOrderId: row.id }))
+    assert.deepEqual(single, [1.9833, 1.9833, 3.9767])
+    const batch = await getCustomerCreditUsedForOrders(conn, orders)
+    assert.deepEqual(orders.map(row => batch.get(row.id)), single)
+  } finally {
+    try { await conn.rollback() } finally { conn.release() }
+  }
+})
+
 test('有效批准、草稿和待审批申请继续防重复，旧审批不被重做',async()=>{
   for(const state of ['valid','draft','pending']){
     const o=await order()
