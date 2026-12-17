@@ -841,7 +841,8 @@ function WorkspaceInner() {
           <div className="pointer-events-none absolute bottom-3 inset-x-0 flex justify-center z-10">
             <button
               type="button"
-              onClick={() => scrollToBottom('smooth')}
+              // 长列表沿途测量会调整滚动位置，可能打断浏览器的平滑滚动。
+              onClick={() => scrollToBottom(virtual ? 'auto' : 'smooth')}
               className="pointer-events-auto inline-flex items-center gap-1 rounded-full border border-border bg-card/95 px-3 py-1 text-xs font-medium text-foreground shadow-md hover:bg-muted transition-colors motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             >
               <ArrowDown className="w-3.5 h-3.5" aria-hidden="true" />

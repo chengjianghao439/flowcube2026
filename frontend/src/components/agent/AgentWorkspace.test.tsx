@@ -283,6 +283,17 @@ describe('AgentWorkspace v2', () => {
       expect(container.querySelectorAll('[data-index]').length).toBeLessThan(40)
       await act(async () => { first.blur() })
       expect(container.textContent).not.toContain('模拟消息0。')
+      Object.defineProperty(scroll, 'scrollHeight', { configurable: true, value: 600 * 132 })
+      Object.defineProperty(scroll, 'clientHeight', { configurable: true, value: 400 })
+      await jump(300 * 132)
+      const end = scroll.lastElementChild?.lastElementChild as HTMLElement
+      const jumpToEnd = vi.fn()
+      end.scrollIntoView = jumpToEnd
+      const back = [...container.querySelectorAll('button')].find(el => el.textContent === '回到底部')
+      expect(back).toBeDefined()
+      await act(async () => { back!.click() })
+      expect(jumpToEnd).toHaveBeenCalledWith({ behavior: 'auto', block: 'end' })
+      expect(container.textContent).not.toContain('回到底部')
     } finally {
       height.mockRestore()
       width.mockRestore()
