@@ -55,7 +55,7 @@ function fixture({ replay = false, savedWarehouse = 8, missingReceipt = false, w
     async getConnection() { return conn },
     async query() { throw Error('POOL_REENTRY: 采购参考价不得重复借连接') },
   }
-  const priceReference = load('utils/priceReference.js', { '../config/db': { pool } }, source => 'const process = { env: {} }\n' + source)
+  const priceReference = load('utils/priceReference.js', { '../config/db': { pool }, './warehouseScope': scope }, source => 'const process = { env: {} }\n' + source)
   const service = load('modules/purchase/purchase.service.js', {
     '../inbound-tasks/inbound-tasks.short-receipt': shortReceipt, './purchase.close-receipt': closeReceipt,
     '../fulfillment/fulfillment.refresh': { captureDimensions() {}, async commitFulfillment(actual) { assert.equal(actual, conn); events.push('commit') } },
@@ -108,6 +108,23 @@ test('采购创建同连接读取最近三笔参考均价，保留预警阈值�
       assert.deepEqual({ ...result.priceWarnings[0] }, { productId: 5, productName: '合成商品', avgPrice: 2, count: 3, deviationPct: -38.3 })
     } else assert.equal(result.priceWarnings, undefined)
     assert.deepEqual(f.events.slice(-3), ['receipt', 'commit', 'release'])
+  }
+})
+test('按当前仓过滤后再排最近三笔，无仓权限的历史不参与预警，来源不传客户端', async () => {
+  for (const scopeWarehouseIds of [[8], [8, 9], null]) {
+    const f = fixture({ priceRefs: [{ product_id: 5, avg_price: 2, cnt: 1, source_warehouses: [8] }] })
+    const result = await f.service.create({ ...body, scopeWarehouseIds })
+    const q = f.queries.find(row => row.sql.includes('AVG(poi.unit_price)'))
+    assert.match(q.sql, /JSON_ARRAYAGG\(poi.warehouse_id\)/)
+    if (scopeWarehouseIds) {
+      assert.match(q.sql, /po2.warehouse_id IN \(\?\)[\s\S]*?\) poi\s+WHERE poi.rn <= 3/)
+      assert.deepEqual(Array.from(q.params[1]), scopeWarehouseIds)
+    } else {
+      assert.doesNotMatch(q.sql, /po2.warehouse_id IN/)
+      assert.equal(q.params.length, 1)
+    }
+    assert.equal(result._priceWarningSources, undefined)
+    assert.deepEqual({ ...result.priceWarnings[0] }, { productId: 5, productName: '合成商品', avgPrice: 2, count: 1, deviationPct: -38.3 })
   }
 })
 test('事务内复用核心亦复核scope，非法计划组不能在已传conn中建采购', async () => {
@@ -174,6 +191,23 @@ function receiptFixture(saved = { id: 81, warehouse_id: 8 }) {
   const guard = load('modules/purchase/purchase.create-receipt.js', { '../../utils/AppError': AppError, '../../utils/warehouseScope': scope })
   return { queries, db, guard }
 }
+test('本人查回执按每种商品原成交仓收窄预警，保留原单和可见参考价，不披露内部来源', async () => {
+  const warnings = [{ productId: 5, count: 1, avgPrice: 2 }, { productId: 6, count: 3, avgPrice: 6 }]
+  const complete = { 5: [8], 6: [8, 9, 8] }
+  for (const [scopeIds, sources, expected] of [
+    [[8], complete, warnings.slice(0, 1)], [[8, 9], complete, warnings], [null, complete, warnings],
+    [[8], undefined, undefined], [null, undefined, warnings], [[8], { 5: [], 6: [8] }, undefined],
+    [[8], { 5: [null], 6: [8, '8x', 8] }, undefined],
+  ]) {
+    const data = { ...successReceipt.data, priceWarnings: warnings, _priceWarningSources: sources }
+    const f = receiptFixture()
+    await f.guard.assertPurchaseCreateReceipt(f.db, { ...successReceipt, data }, scopeIds, { matchedAction: 'purchase.create.1234567890abcdef' })
+    assert.equal(data.id, 81)
+    assert.equal(data.orderNo, 'PO81')
+    assert.equal(Object.hasOwn(data, '_priceWarningSources'), false)
+    assert.deepEqual(data.priceWarnings, expected)
+  }
+})
 test('本人GET按实际命中create域核scope，不强加VIEW，base/精确/宽prefix均保护', async () => {
   for (const requestedAction of ['purchase.create', 'purchase.create.1234567890abcdef', 'purchase']) {
     const f = receiptFixture(), context = { requestedAction, matchedAction: 'purchase.create.1234567890abcdef' }

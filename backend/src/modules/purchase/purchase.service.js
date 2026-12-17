@@ -505,10 +505,11 @@ async function create({ supplierId, supplierName, warehouseId, warehouseName, ex
       'SELECT product_id AS productId, product_name AS productName, unit_price AS unitPrice FROM purchase_order_items WHERE order_id = ?',
       [result.id],
     )
-    const priceWarnings = await getPriceReferenceWarnings(savedItems, conn)
+    const sources = {}
+    const priceWarnings = await getPriceReferenceWarnings(savedItems, conn, { scopeWarehouseIds, sources })
     if (priceWarnings.length) result.priceWarnings = priceWarnings
     await completeOperationRequest(conn, requestState, {
-      data: result,
+      data: priceWarnings.length ? { ...result, _priceWarningSources: sources } : result,
       message: '创建成功',
       resourceType: 'purchase_order',
       resourceId: result.id,
@@ -582,7 +583,7 @@ async function update(id, { supplierId, supplierName, warehouseId, warehouseName
   finally { conn.release() }
   const saved = await findById(id, scopeWarehouseIds)
   // 采购价格参考（P2-3）：以折算后基本单位单价对比历史均价
-  const priceWarnings = await getPriceReferenceWarnings(saved.items)
+  const priceWarnings = await getPriceReferenceWarnings(saved.items, pool, { scopeWarehouseIds })
   if (priceWarnings.length) saved.priceWarnings = priceWarnings
   return saved
 }
