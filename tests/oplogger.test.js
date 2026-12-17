@@ -254,3 +254,41 @@ test('小满已发送错误事件后不再发送隐式成功，也不重复补�
   assert.doesNotMatch(text, /event: done/)
   assert.deepStrictEqual(f.updates, [[7, '合成', 409, null, 1]])
 })
+
+test('两条打印轮询按 Express 等价路径免记成功心跳和空领取，其他操作保留原路径与身份', async () => {
+  const heartbeat = '/api/printers/client-heartbeat'
+  const claim = '/api/print-jobs/claim-client'
+  const empty = { success: true, data: [] }
+  const cases = [
+    [heartbeat + '/?state=1', 200, { success: true }, false],
+    [heartbeat.toUpperCase(), 200, { success: true }, false],
+    [claim + '/', 200, empty, false],
+    [claim.toUpperCase() + '/?state=1', 200, empty, false],
+    [claim.toUpperCase() + '/', 200, { success: true, data: [{ id: 12 }] }, true],
+    [claim + '/', 200, { success: true, data: null }, true],
+    [claim + '/', 200, { success: false, data: [] }, true],
+    [heartbeat + '/', 403, { success: false }, true],
+    [claim + '//', 404, empty, true],
+    [claim + '/other', 200, empty, true],
+    [claim + '%2F', 200, empty, true],
+  ]
+  for (const [url, status, body, logged] of cases) {
+    const f = auditFixture()
+    const { res } = await f.start(url)
+    res.statusCode = status
+    res.json(body)
+    await new Promise(resolve => setImmediate(resolve))
+    assert.ok(res.writableEnded, url)
+    assert.equal(f.inserts.length, Number(logged), url)
+    if (logged) {
+      const [row] = f.inserts
+      assert.equal(row[0], 7)
+      assert.equal(row[4], url.split('?')[0])
+      assert.equal(row[7] ?? f.updates[0][2], status)
+    } else assert.equal(f.updates.length, 0)
+  }
+  for (const url of [heartbeat, claim + '/', claim + '//', claim + '%2F']) {
+    assert.equal(shouldRecordOperation('PUT', url, 200, empty), true)
+  }
+  assert.equal(shouldRecordOperation('POST', claim + '//', 200, empty), true)
+})

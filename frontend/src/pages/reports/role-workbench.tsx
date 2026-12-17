@@ -185,11 +185,13 @@ export default function RoleWorkbenchPage() {
   const fulfillmentSectionRef = useRef<HTMLElement | null>(null)
   const focusFulfillment = searchParams.get('tab') === 'fulfillment'
 
+  const canReadNotifications = can(PERMISSIONS.DASHBOARD_VIEW)
+  const pollNotifications = isActiveTab && canReadNotifications
   const notifications = useQuery({
-    queryKey: ['notifications-page'],
-    queryFn: () => getNotificationsApi(),
-    enabled: isActiveTab,
-    refetchInterval: isActiveTab ? 60_000 : false,
+    queryKey: ['notifications'],
+    queryFn: getNotificationsApi,
+    enabled: pollNotifications,
+    refetchInterval: pollNotifications ? 60_000 : false,
   })
   const fulfillmentIssues = useQuery({
     queryKey: ['workbench-fulfillment-issues', issueFilter, issueDocType],
@@ -216,9 +218,17 @@ export default function RoleWorkbenchPage() {
   const quietCards = sections.flatMap(section =>
     section.cards.filter(card => card.count === 0).map(card => ({ card, sectionTitle: section.title })),
   )
-  const reminderItems = getReminderNotifications(notifications.data?.items ?? []).filter(item => canOpenWorkbenchPath(item.path, can))
+  const reminderItems = canReadNotifications
+    ? getReminderNotifications(notifications.data?.items ?? []).filter(item => canOpenWorkbenchPath(item.path, can))
+    : []
   const issueList = (fulfillmentIssues.data?.list ?? []).filter(item => !item.action_path || canOpenWorkbenchPath(item.action_path, can))
-  const refreshing = workbench.isFetching || notifications.isFetching || fulfillmentIssues.isFetching
+  const refreshing = workbench.isFetching || (canReadNotifications && notifications.isFetching) || fulfillmentIssues.isFetching
+
+  function refresh() {
+    void workbench.refetch()
+    if (pollNotifications) void notifications.refetch()
+    void fulfillmentIssues.refetch()
+  }
 
   function openPath(path: string, title: string) {
     if (canOpenWorkbenchPath(path, can) && addTab({ key: path, title, path })) navigate(path)
@@ -260,7 +270,7 @@ export default function RoleWorkbenchPage() {
       <PageHeader
         title="待办中心"
         description="按岗位查看待办与需要关注的事项。"
-        actions={<Button type="button" disabled={!isActiveTab || refreshing} onClick={() => { void workbench.refetch(); void notifications.refetch(); void fulfillmentIssues.refetch() }}>{refreshing ? '刷新中…' : '立即刷新'}</Button>}
+        actions={<Button type="button" disabled={!isActiveTab || refreshing} onClick={refresh}>{refreshing ? '刷新中…' : '立即刷新'}</Button>}
       />
 
       <section
@@ -386,7 +396,7 @@ export default function RoleWorkbenchPage() {
           <p className={cardFrame + ' px-4 py-4 text-sm text-muted-foreground'}>暂无岗位待办</p>}
       </div>
 
-      <ReminderBlock items={reminderItems} query={notifications} onOpen={openPath} />
+      {canReadNotifications && <ReminderBlock items={reminderItems} query={notifications} onOpen={openPath} />}
 
       {quietCards.length > 0 && (
         <details className={cardFrame}>

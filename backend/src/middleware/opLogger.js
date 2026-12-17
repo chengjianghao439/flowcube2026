@@ -71,13 +71,20 @@ function getModule(path) {
   return MODULE_MAP[prefix] || 'system'
 }
 
+function printPollKind(method, path) {
+  // Express 允许大小写变化和一个尾斜杠。只识别这两个 POST 路由，审计仍使用原路径。
+  if (method !== 'POST') return null
+  if (/^\/api\/printers\/client-heartbeat\/?$/i.test(path)) return 'heartbeat'
+  if (/^\/api\/print-jobs\/claim-client\/?$/i.test(path)) return 'claim'
+  return null
+}
+
 function shouldRecordOperation(method, path, statusCode, body) {
   // 桌面端周期性轮询不是用户操作；异常和实际领取仍留痕。
   const success = statusCode >= 200 && statusCode < 300 && body?.success === true
-  if (!success || method !== 'POST') return true
-  if (path === '/api/printers/client-heartbeat') return false
-  if (path === '/api/print-jobs/claim-client' && Array.isArray(body.data) && body.data.length === 0) return false
-  return true
+  if (!success) return true
+  const kind = printPollKind(method, path)
+  return kind !== 'heartbeat' && !(kind === 'claim' && Array.isArray(body.data) && body.data.length === 0)
 }
 
 function opLogger(req, res, next) {
@@ -110,7 +117,7 @@ function opLogger(req, res, next) {
     }
   }
   // 高频打印客户端轮询保持原有免记录语义；实际领取结果由打印任务自身留痕。
-  if (requestPath === '/api/printers/client-heartbeat' || requestPath === '/api/print-jobs/claim-client') {
+  if (printPollKind(req.method, requestPath)) {
     res.json = function (body) {
       if (!shouldRecordOperation(req.method, requestPath, res.statusCode, body)) return originalJson(body)
       pool.query(

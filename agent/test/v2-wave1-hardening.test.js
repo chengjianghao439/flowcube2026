@@ -1,5 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { runInNewContext } from 'node:vm';
 import { buildModelMessages, buildSystemPrompt, estimateMessagesTokens } from '../src/context.js';
 import { FlowClient } from '../src/flow.js';
 import { approveProposal, createR2Proposal } from '../src/policy.js';
@@ -370,4 +373,121 @@ test('Round2-PR1: buildModelMessages 跨过 proposalGuide 收集紧随其后的�
   assert.equal(parsed.result.orderNo, 'SO20261204001');
   // proposalGuide 纯 UI 引导消息不应夹在 tool_calls 和 tool 之间
   assert.equal(built.filter(m => m.role === 'assistant').length, 1);
+});
+
+function orderCheckFixture({ failFirst = false } = {}) {
+  const require = createRequire(import.meta.url);
+  const source = require.resolve('../../backend/src/modules/assistant/order-check.service');
+  const ready = Promise.withResolvers(), gate = Promise.withResolvers();
+  let reads = 0, now = 1_700_000_000_000;
+  const scopes = [];
+  async function profile(id, options) {
+    scopes.push(Array.from(options.scopeWarehouseIds || []));
+    const seq = ++reads;
+    assert.equal(options.skipLastOrder, true);
+    assert.equal(options.skipReturnSummary, true);
+    if (seq === 1) {
+      ready.resolve();
+      await gate.promise;
+      if (failFirst) throw Error('模拟档案失败');
+    }
+    return { notes: seq === 1 ? [{ id, content: '合成旧备注', structuredValue: { avoidCarrier: '合成快递' } }] : [] };
+  }
+  const helper = require.resolve('../../backend/src/utils/cachedRead');
+  const cacheModule = { exports: {} };
+  runInNewContext(readFileSync(helper, 'utf8'), { module: cacheModule, Date: { now: () => now } }, { filename: helper });
+  const mod = { exports: {} };
+  runInNewContext(readFileSync(source, 'utf8'), {
+    module: mod,
+    process: { env: { NODE_ENV: 'cache-fixture' } },
+    require(name) {
+      if (name === '../../utils/cachedRead') return cacheModule.exports;
+      if (name === '../../config/db') return { pool: {} };
+      if (name === '../reports/reports.profile') return { getCustomerProfile: profile, getSupplierProfile: profile };
+      if (name === './order-habit-rules') return require('../../backend/src/modules/assistant/order-habit-rules');
+      throw Error('未声明的依赖 ' + name);
+    },
+  }, { filename: source });
+  const run = (orderType = 'sale', partyId = 62, actor = {}) => mod.exports.checkOrderAgainstHabits(
+    { orderType, partyId, carrier: '合成快递' }, makeActor({ warehouseIds: [6, 7], ...actor }),
+  );
+  return { run, scopes, ready: ready.promise, release: gate.resolve, reads: () => reads, advance: ms => { now += ms }, invalidate: mod.exports.invalidateOrderCheckCache };
+}
+
+for (const [kind, type] of [['customer', 'sale'], ['supplier', 'purchase']]) {
+  test('往来习惯停用后原查询不能覆盖或继续复用，新查询按仓库与单据类型隔离 ' + kind, async () => {
+    for (const failFirst of [false, true]) {
+      const f = orderCheckFixture({ failFirst });
+      const first = f.run(type);
+      await f.ready;
+      const other = type === 'sale' ? 'purchase' : 'sale';
+      await f.run(other);
+      await f.run(type, 621);
+      f.invalidate(kind, 62);
+      const renewed = f.run(type);
+      await new Promise(resolve => setImmediate(resolve));
+      const refreshed = f.reads();
+      f.release();
+      if (failFirst) await assert.rejects(first, /模拟档案失败/);
+      else assert.equal((await first).notes.length, 1);
+      assert.equal(refreshed, 4);
+      assert.equal((await renewed).notes.length, 0);
+      const warm = await f.run(type, 62, { warehouseIds: [7, 6] });
+      assert.equal(warm.notes.length, 0);
+      assert.equal(warm.alerts.length, 0);
+      await f.run(other);
+      await f.run(type, 621);
+      assert.equal(f.reads(), 4);
+      await f.run(type, 62, { warehouseIds: [7] });
+      assert.equal(f.reads(), 5);
+      f.invalidate(kind);
+      await f.run(type, 62, { warehouseIds: [7] });
+      await f.run(type, 621);
+      await f.run(other);
+      assert.equal(f.reads(), 7);
+    }
+  });
+}
+
+test('档案合并冷读前先检查权限，失败后能重试，缓存过期不复用未完成的旧请求', async () => {
+  const f = orderCheckFixture({ failFirst: true });
+  const first = f.run();
+  await f.ready;
+  const same = f.run('sale', 62, { warehouseIds: [7, 6] });
+  const revoked = f.run('sale', 62, { permissions: ['sale.order.view'] });
+  await new Promise(resolve => setImmediate(resolve));
+  f.release();
+  const outcomes = await Promise.allSettled([first, same, revoked]);
+  assert.deepEqual(outcomes.map(x => x.status), ['rejected', 'rejected', 'fulfilled']);
+  assert.equal(outcomes[2].value.notes.length, 0);
+  assert.equal(f.reads(), 1);
+  await f.run();
+  assert.equal(f.reads(), 2);
+
+  const g = orderCheckFixture();
+  const old = g.run();
+  await g.ready;
+  g.advance(60_000);
+  const latest = g.run();
+  await new Promise(resolve => setImmediate(resolve));
+  g.release();
+  assert.equal((await old).notes.length, 1);
+  assert.equal((await latest).notes.length, 0);
+  assert.equal((await g.run()).notes.length, 0);
+  assert.equal(g.reads(), 2);
+});
+
+test('读档案的仓库范围在生成缓存键时确定，不随之后的调用参数变化', async () => {
+  const f = orderCheckFixture();
+  const warehouseIds = [6];
+  const pending = f.run('sale', 62, { warehouseIds });
+  warehouseIds.push(7);
+  await f.ready;
+  f.release();
+  await pending;
+  assert.deepEqual(f.scopes, [[6]]);
+  await f.run('sale', 62, { warehouseIds: [6] });
+  assert.equal(f.reads(), 1);
+  await f.run('sale', 62, { warehouseIds });
+  assert.equal(f.reads(), 2);
 });

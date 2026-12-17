@@ -39,9 +39,19 @@ function setGlobal(s: NetworkStatus) {
   listeners.forEach(fn => fn(s))
 }
 
-async function probe(): Promise<boolean> {
-  const ctrl = new AbortController()
+let activeProbe: AbortController | null = null
+
+function cancelProbe() {
+  activeProbe?.abort()
+  activeProbe = null
+}
+
+async function probe(ctrl: AbortController): Promise<boolean> {
   const timer = setTimeout(() => ctrl.abort(), HEARTBEAT_TIMEOUT)
+  // 部分容器的 fetch 可能不立即响应取消。超时仍须结束本轮，允许按时复探。
+  let onAbort!: () => void
+  const aborted = new Promise<null>(resolve => { onAbort = () => resolve(null) })
+  ctrl.signal.addEventListener('abort', onAbort, { once: true })
   try {
     // PDA 浏览器 dev（VITE_CAPACITOR 构建但非原生，即 Vite live 跑在浏览器）：心跳强制走相对 /api
     // （Vite 代理到本机后端），不依赖 apiClient.defaults.baseURL——baseURL 一旦被 ERP fallback
@@ -49,12 +59,13 @@ async function probe(): Promise<boolean> {
     const url = IS_CAPACITOR_PDA && !Capacitor.isNativePlatform()
       ? getRelativeApiHealthUrl()
       : getApiHealthUrl()
-    const res = await fetch(url, { signal: ctrl.signal, cache: 'no-store' })
-    return res.ok
+    const res = await Promise.race([fetch(url, { signal: ctrl.signal, cache: 'no-store' }), aborted])
+    return !ctrl.signal.aborted && res?.ok === true
   } catch {
     return false
   } finally {
     clearTimeout(timer)
+    ctrl.signal.removeEventListener('abort', onAbort)
   }
 }
 
@@ -62,20 +73,25 @@ async function probe(): Promise<boolean> {
 // 最后一个退订时清理。旧实现模块级直接 setInterval 永不清除，dev 热更新会叠加
 // 多个定时器与监听器。
 let heartbeatTimer: ReturnType<typeof setInterval> | null = null
-let eventHandlersBound = false
 let refCount = 0
 
 async function runProbeCycle(immediate = false): Promise<boolean> {
-  if (!immediate && typeof document !== 'undefined' && document.hidden) return globalStatus === 'online'
-  if (typeof navigator !== 'undefined' && !navigator.onLine) {
-    const ok = await probe()
+  if (refCount <= 0) return globalStatus === 'online'
+  if (!immediate && (activeProbe || confirmTimer || (typeof document !== 'undefined' && document.hidden))) {
+    return globalStatus === 'online'
+  }
+  clearConfirmTimer()
+  cancelProbe()
+  const browserOffline = typeof navigator !== 'undefined' && !navigator.onLine
+  const ctrl = new AbortController()
+  activeProbe = ctrl
+  const ok = await probe(ctrl)
+  // 断网、重新探测或退出页面后，旧请求即使忽略取消信号也不能改变当前状态。
+  if (activeProbe !== ctrl) return globalStatus === 'online'
+  activeProbe = null
+  if (browserOffline || ok) {
     setGlobal(ok ? 'online' : 'offline')
     return ok
-  }
-  const ok = await probe()
-  if (ok) {
-    setGlobal('online')
-    return true
   }
   consecutiveFailures += 1
   // 主动重连或已连续失败 2 次，或本就处于 offline，直接判离线；首次偶发超时先 1.5s 快速复探确认
@@ -94,8 +110,21 @@ async function runProbeCycle(immediate = false): Promise<boolean> {
 
 /** 供 PdaNetworkBar 离线条「重试连接」按钮主动触发，无需苦等下一个 10s 心跳周期 */
 export async function recheckNetworkStatus(): Promise<boolean> {
-  clearConfirmTimer()
   return runProbeCycle(true)
+}
+
+function onOnline() {
+  void runProbeCycle(true)
+}
+
+function onOffline() {
+  clearConfirmTimer()
+  cancelProbe()
+  setGlobal('offline')
+}
+
+function onVisibilityChange() {
+  if (!document.hidden) void runProbeCycle()
 }
 
 function startHeartbeat() {
@@ -108,20 +137,9 @@ function startHeartbeat() {
     void runProbeCycle()
   }, HEARTBEAT_INTERVAL)
 
-  if (!eventHandlersBound) {
-    window.addEventListener('online',  async () => {
-      const ok = await probe()
-      setGlobal(ok ? 'online' : 'offline')
-    })
-    window.addEventListener('offline', () => setGlobal('offline'))
-    if (typeof document !== 'undefined') {
-      document.addEventListener('visibilitychange', () => {
-        if (document.hidden || refCount <= 0) return
-        void runProbeCycle(false)
-      })
-    }
-    eventHandlersBound = true
-  }
+  window.addEventListener('online', onOnline)
+  window.addEventListener('offline', onOffline)
+  if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisibilityChange)
 }
 
 function stopHeartbeat() {
@@ -130,7 +148,11 @@ function stopHeartbeat() {
     clearInterval(heartbeatTimer)
     heartbeatTimer = null
   }
-  // 事件监听器保留（绑定一次，模块生命周期内不重复）；interval 才是叠加源
+  cancelProbe()
+  consecutiveFailures = 0
+  window.removeEventListener('online', onOnline)
+  window.removeEventListener('offline', onOffline)
+  if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibilityChange)
 }
 
 export function useNetworkStatus() {

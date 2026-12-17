@@ -6,6 +6,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import DashboardPage from '@/pages/dashboard'
 import { DailyWork } from './DailyWork'
+import NotificationBell from './NotificationBell'
 import RoleWorkbenchPage from '@/pages/reports/role-workbench'
 import { KeepAliveOutlet } from '@/components/layout/KeepAliveOutlet'
 import { TabPathContext } from '@/components/layout/TabPathContext'
@@ -37,6 +38,7 @@ const retiredIssues = vi.hoisted(() => vi.fn(async () => ({ list: [], pagination
 vi.mock('@/api/fulfillment', async importOriginal => ({
   ...await importOriginal<typeof import('@/api/fulfillment')>(),
   getFulfillmentIssues: retiredIssues,
+  listFulfillmentIssuesApi: vi.fn(async () => ({ list: [], pagination: { total: 0 } })),
 }))
 // KeepAlive 自身与 store 使用真实实现；只替换目的页业务体，观察内存筛选/草稿是否保留。
 vi.mock('@/router/routeRegistry', async importOriginal => ({
@@ -256,8 +258,53 @@ test('仪表盘待处理与关注沿用岗位动作，无已退役的履约摘�
   workbenchWithData()
   saved.widgets = saved.widgets.map(widget => widget.id === 'board-workbench' ? { ...widget, visible: true } : widget)
   await render('dashboard')
-  await vi.waitFor(() => expect(host.textContent).toContain('打印失败待补打'))
+  await vi.waitFor(async () => {
+    await settle()
+    expect(host.textContent).toContain('打印失败待补打')
+  })
   expect(button('进入审批中心')).toBeTruthy()
   expect(host.textContent).not.toContain('履约事项')
   expect(retiredIssues).not.toHaveBeenCalled()
+})
+
+test('只有报表权限时待办可读可刷新，通知无自动与手动请求，收回权限后隐藏旧提醒', async () => {
+  workbenchWithData()
+  const permissions = [P.REPORT_VIEW, P.PAYMENT_VIEW, P.INBOUND_ORDER_VIEW]
+  login(permissions)
+  await render('workbench')
+  expect(host.textContent).toContain('打印失败待补打')
+  expect(vi.mocked(getNotificationsApi)).not.toHaveBeenCalled()
+  await refreshWorkbench()
+  expect(vi.mocked(getRoleWorkbenchApi)).toHaveBeenCalledTimes(2)
+  expect(vi.mocked(getNotificationsApi)).not.toHaveBeenCalled()
+
+  await act(async () => useAuthStore.getState().updateUser({ permissions: [...permissions, P.DASHBOARD_VIEW] }))
+  await settle()
+  expect(vi.mocked(getNotificationsApi)).toHaveBeenCalledTimes(1)
+  expect(host.textContent).toContain(payable.text)
+  await act(async () => useAuthStore.getState().updateUser({ permissions }))
+  expect(host.textContent).not.toContain(payable.text)
+  await refreshWorkbench()
+  expect(vi.mocked(getNotificationsApi)).toHaveBeenCalledTimes(1)
+  expect(vi.mocked(getRoleWorkbenchApi)).toHaveBeenCalledTimes(3)
+})
+
+test('待办与通知铃铛共用一次读取，现有通知失效键可刷新两处', async () => {
+  workbenchWithData()
+  const path = '/reports/role-workbench'
+  await act(async () => root.render(
+    <QueryClientProvider client={qc}>
+      <MemoryRouter initialEntries={[path]}>
+        <TabPathContext.Provider value={path}><NotificationBell /><RoleWorkbenchPage /></TabPathContext.Provider>
+      </MemoryRouter>
+    </QueryClientProvider>,
+  ))
+  await settle()
+  expect(vi.mocked(getNotificationsApi)).toHaveBeenCalledTimes(1)
+  expect(host.textContent).toContain(payable.text)
+  vi.mocked(getNotificationsApi).mockResolvedValueOnce({ items: [], total: 0, counts: {} })
+  await act(async () => { await qc.invalidateQueries({ queryKey: ['notifications'] }) })
+  await settle()
+  expect(vi.mocked(getNotificationsApi)).toHaveBeenCalledTimes(2)
+  expect(host.textContent).not.toContain(payable.text)
 })

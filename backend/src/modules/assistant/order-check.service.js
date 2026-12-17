@@ -5,6 +5,7 @@
  */
 
 const { pool } = require('../../config/db')
+const { cachedRead } = require('../../utils/cachedRead')
 const { getCustomerProfile, getSupplierProfile } = require('../reports/reports.profile')
 const { evaluateOrderHabits } = require('./order-habit-rules')
 
@@ -72,32 +73,20 @@ async function checkOrderAgainstHabits({ orderType, partyId, warehouseId, carrie
   const useCache = process.env.NODE_ENV !== 'test'
   const loadProfile = async () => {
     if (!canRead || !cleanPartyId) return null
-    const key = profileCacheKey(isPurchase ? 'purchase' : 'sale', cleanPartyId, actor?.warehouseIds ?? null)
-    if (useCache) {
-      const hit = profileCache.get(key)
-      if (hit && Date.now() - hit.at < PROFILE_CACHE_TTL_MS) return hit.value
+    const scope = Array.isArray(actor?.warehouseIds) ? [...actor.warehouseIds] : actor?.warehouseIds ?? null
+    const key = profileCacheKey(isPurchase ? 'purchase' : 'sale', cleanPartyId, scope)
+    const fetchProfile = isPurchase ? getSupplierProfile : getCustomerProfile
+    const options = {
+      scopeWarehouseIds: scope,
+      permissions: [...perms],
+      isSuper: Boolean(actor?.isSuper),
+      skipLastOrder: true,
+      skipReturnSummary: true,
     }
+    const load = () => fetchProfile(cleanPartyId, options)
     try {
-      const value = isPurchase
-        ? await getSupplierProfile(cleanPartyId, {
-            scopeWarehouseIds: actor?.warehouseIds ?? null,
-            permissions: actor?.permissions || [],
-            isSuper: Boolean(actor?.isSuper),
-            skipLastOrder: true,
-            skipReturnSummary: true,
-          })
-        : await getCustomerProfile(cleanPartyId, {
-            scopeWarehouseIds: actor?.warehouseIds ?? null,
-            permissions: actor?.permissions || [],
-            isSuper: Boolean(actor?.isSuper),
-            skipLastOrder: true,
-            skipReturnSummary: true,
-          })
-      if (useCache) {
-        if (profileCache.size > 300) profileCache.clear()
-        profileCache.set(key, { value, at: Date.now() })
-      }
-      return value
+      // 权限先于缓存。停用或修改备注时，失效操作也会移除正在读取的档案。
+      return await (useCache ? cachedRead(profileCache, key, PROFILE_CACHE_TTL_MS, 300, load) : load())
     } catch (err) {
       if (err?.statusCode !== 404) throw err
       return null

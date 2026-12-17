@@ -1,4 +1,5 @@
 const { pool } = require('../../config/db')
+const { cachedRead } = require('../../utils/cachedRead')
 const { getInboundClosureThresholds } = require('../../utils/inboundThresholds')
 const { scopeFilter, transferScopeFilter } = require('../../utils/warehouseScope')
 const { saleDocumentScopeFilter } = require('../../utils/saleDocumentScope')
@@ -23,12 +24,13 @@ function cacheScopeKey(scopeWarehouseIds) {
   return [...scopeWarehouseIds].map(Number).sort((a, b) => a - b).join(',')
 }
 
-async function queryStaleCount(cSc, staleDays, useCache) {
+function queryStaleCount(cSc, staleDays, useCache) {
+  if (!useCache) return loadStaleCount(cSc, staleDays)
   const key = `${cacheScopeKey(cSc.params[0])}:${staleDays}:${cSc.sql}`
-  if (useCache) {
-    const hit = staleCountCache.get(key)
-    if (hit && Date.now() - hit.at < STALE_COUNT_CACHE_TTL_MS) return hit.value
-  }
+  return cachedRead(staleCountCache, key, STALE_COUNT_CACHE_TTL_MS, 100, () => loadStaleCount(cSc, staleDays))
+}
+
+async function loadStaleCount(cSc, staleDays) {
   const [[{ staleCount }]] = await pool.query(
     `SELECT COUNT(*) AS staleCount FROM (
        SELECT c.product_id, c.warehouse_id
@@ -42,10 +44,6 @@ async function queryStaleCount(cSc, staleDays, useCache) {
      ) t`,
     [...cSc.params, staleDays],
   )
-  if (useCache) {
-    if (staleCountCache.size > 100) staleCountCache.clear()
-    staleCountCache.set(key, { value: staleCount, at: Date.now() })
-  }
   return staleCount
 }
 
@@ -59,25 +57,29 @@ async function buildNotifications(scopeWarehouseIds = null, userId = null, authC
     ? new Set(Array.isArray(authContext.permissions) ? authContext.permissions : [])
     : null
   const can = perm => !permSet || permSet.has(perm)
-  const canPurchase = can(P.PURCHASE_ORDER_VIEW)
-  const canSale = can(P.SALE_ORDER_VIEW)
-  const canInventory = can(P.INVENTORY_VIEW)
-  const canPayment = can(P.PAYMENT_VIEW)
-  const canTransfer = can(P.TRANSFER_ORDER_VIEW)
-  const canInbound = can(P.INBOUND_TASK_VIEW)
-  const canPrint = can(P.PRINT_JOB_VIEW)
-  const canWave = can(P.PICKING_WAVE_VIEW)
-  const canShortageReview = can(P.STOCKCHECK_VIEW) || can(P.WAREHOUSE_TASK_VIEW)
-  const permMask = [canPurchase, canSale, canInventory, canPayment, canTransfer, canInbound, canPrint, canWave, canShortageReview]
-    .map(v => (v ? '1' : '0'))
-    .join('')
+  const access = {
+    canPurchase: can(P.PURCHASE_ORDER_VIEW),
+    canSale: can(P.SALE_ORDER_VIEW),
+    canInventory: can(P.INVENTORY_VIEW),
+    canPayment: can(P.PAYMENT_VIEW),
+    canTransfer: can(P.TRANSFER_ORDER_VIEW),
+    canInbound: can(P.INBOUND_TASK_VIEW),
+    canPrint: can(P.PRINT_JOB_VIEW),
+    canWave: can(P.PICKING_WAVE_VIEW),
+    canShortageReview: can(P.STOCKCHECK_VIEW) || can(P.WAREHOUSE_TASK_VIEW),
+  }
+  const permMask = Object.values(access).map(v => (v ? '1' : '0')).join('')
 
   const useCache = process.env.NODE_ENV !== 'test' && !process.env.NODE_TEST_CONTEXT && !process.execArgv.includes('--test')
-  const cacheKey = `${cacheScopeKey(scopeWarehouseIds)}:${userId ?? 'anon'}:${permMask}`
-  if (useCache) {
-    const hit = notifCache.get(cacheKey)
-    if (hit && Date.now() - hit.at < NOTIF_CACHE_TTL_MS) return hit.value
-  }
+  // 查询可在下一次微任务执行，键和 SQL 必须沿用同一份已授权范围。
+  const scope = Array.isArray(scopeWarehouseIds) ? [...scopeWarehouseIds] : scopeWarehouseIds
+  const cacheKey = `${cacheScopeKey(scope)}:${userId ?? 'anon'}:${permMask}`
+  const load = () => loadNotifications(scope, userId, access, useCache)
+  return useCache ? cachedRead(notifCache, cacheKey, NOTIF_CACHE_TTL_MS, 200, load) : load()
+}
+
+async function loadNotifications(scopeWarehouseIds, userId, access, useCache) {
+  const { canPurchase, canSale, canInventory, canPayment, canTransfer, canInbound, canPrint, canWave, canShortageReview } = access
 
   const inboundThresholds = await getInboundClosureThresholds()
   const printTimeoutMinutes = Number(inboundThresholds.printTimeoutMinutes)
@@ -350,7 +352,7 @@ async function buildNotifications(scopeWarehouseIds = null, userId = null, authC
 
   items.sort((a, b) => (a.priority ?? 100) - (b.priority ?? 100))
 
-  const result = {
+  return {
     total: items.length,
     items,
     counts: {
@@ -377,11 +379,6 @@ async function buildNotifications(scopeWarehouseIds = null, userId = null, authC
       healthAnomalies: 0, // 保留旧响应字段；巡检功能已取消，不再查询或发提醒。
     },
   }
-  if (useCache) {
-    if (notifCache.size > 200) notifCache.clear()
-    notifCache.set(cacheKey, { value: result, at: Date.now() })
-  }
-  return result
 }
 
 module.exports = {
