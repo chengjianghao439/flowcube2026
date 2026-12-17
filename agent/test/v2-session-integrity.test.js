@@ -814,3 +814,284 @@ test('原来不限仓的汇总不能按收窄后的仓重新解释，合法单�
     assert.equal(seen.noPermission, false, name);
   }
 });
+
+function peerRuntime(c, llmCall) {
+  const runtime = createAgentRuntime({ store: c.store, llmCall, fastLlmCall: async () => null });
+  const send = (pathname, body, signal) => runtime.dispatch({
+    method: 'POST', pathname, body, actor, client: c.client, signal, emit: event => c.events.push(event),
+  });
+  return {
+    turn: (message, signal) => send('/sessions/' + c.session.id + '/turns', { message }, signal),
+    approve: p => send('/proposals/' + p.id + '/approve', { revision: p.revision }),
+    recover: p => send('/proposals/' + p.id + '/recover', {}),
+  };
+}
+
+test('多服务同时发言时只受理一次，忙碌提示不入库，员工手动重试可取消旧卡', async () => {
+  const c = await context(1, 0);
+  const started = Promise.withResolvers();
+  const ready = Promise.withResolvers();
+  const old = peerRuntime(c, async () => {
+    started.resolve();
+    await ready.promise;
+    return { content: '', toolCalls: [{ id: 'old', function: { name: 'stockcheck__create_draft', arguments: JSON.stringify(args) } }] };
+  });
+  const request = old.turn('下发一张盘点任务');
+  await started.promise;
+  try {
+    await assert.rejects(old.turn('取消'), { code: 'SESSION_BUSY', status: 409 });
+    await assert.rejects(c.turn(), { code: 'SESSION_BUSY', status: 409 });
+    assert.equal(c.runs.length, 0);
+    assert.equal((await c.store.getLatestUserMessage(c.session.id, actor.id)).content, '下发一张盘点任务');
+    const other = await c.store.createSession({ userId: actor.id });
+    const peer = peerRuntime({ ...c, session: other }, async () => ({ content: '另一会话' }));
+    assert.equal((await peer.turn('另一会话')).message.content, '另一会话');
+  } finally {
+    ready.resolve();
+  }
+  const { proposal } = await request;
+  assert.equal(proposal.status, 'pending_confirm');
+  await c.turn();
+  assert.equal((await c.store.getProposal(proposal.id, actor.id)).status, 'rejected');
+  await assert.rejects(old.approve(proposal), { code: 'PROPOSAL_ALREADY_CLOSED' });
+  const rows = await c.store.listMessages(c.session.id, actor.id);
+  assert.equal(rows.at(-3).metadata.proposalId, proposal.id);
+  assert.equal(rows.at(-2).content, '接续模拟新指令');
+  assert.equal(c.writes.length, 0);
+});
+
+test('多服务并行确认同一轮独立两卡分别写入，全部回执只触发一次接续', async t => {
+  configuredModel(t);
+  const c = await multiCardScenario();
+  const cards = await c.store.listSessionProposals(c.session.id, actor.id);
+  assert.equal(cards.length, 2);
+  const both = Promise.withResolvers();
+  const audit = c.store.recordToolAudit;
+  let count = 0;
+  c.store.recordToolAudit = async function (data) {
+    await audit.call(this, data);
+    if (data.status !== 'ok') return;
+    if (++count === 2) both.resolve();
+    await both.promise;
+  };
+  const peer = peerRuntime(c, async ({ messages }) => {
+    c.runs.push(messages);
+    return { content: '已核对' };
+  });
+  const results = await Promise.all([c.action('approve', cards[0]), peer.approve(cards[1])]);
+  assert.deepEqual(results.map(r => r.status), ['succeeded', 'succeeded']);
+  assert.deepEqual([...c.writes].sort(), cards.map(p => p.requestKey).sort());
+  assert.equal((await c.results()).length, 2);
+  assert.equal(results.filter(r => r.continued).length, 1);
+  assert.equal(c.runs.length, 1);
+  assert.equal(c.runs[0].filter(m => m.role === 'tool' && JSON.parse(m.content).status === 'succeeded').length, 2);
+  assert.equal(await c.status(), 'idle');
+  await Promise.all([c.action('recover', cards[0]), peer.approve(cards[1])]);
+  assert.equal(c.writes.length, 2);
+  assert.equal(c.runs.length, 1);
+});
+
+test('多服务超时恢复后旧模型、预检和异常收尾都不能改写新轮次', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  for (const stage of ['model', 'preflight', 'error']) {
+    const c = await context(1, 0);
+    const started = Promise.withResolvers();
+    const resume = Promise.withResolvers();
+    const waiting = Promise.withResolvers();
+    const end = Promise.withResolvers();
+    const hold = async () => { started.resolve(); await resume.promise; };
+    const get = c.client.get;
+    c.client.get = async path => {
+      if (stage === 'preflight' && path.includes('warehouses')) await hold();
+      return get(path);
+    };
+    const a = peerRuntime(c, async () => {
+      if (stage !== 'preflight') await hold();
+      if (stage === 'error') throw new Error('模拟超时失败');
+      return { toolCalls: [{ id: 'expired', function: { name: 'stockcheck__create_draft', arguments: JSON.stringify(args) } }] };
+    });
+    const b = peerRuntime(c, async () => { waiting.resolve(); await end.promise; return { content: '不再下发' }; });
+    const old = a.turn('下发甲仓盘点').catch(e => e);
+    await started.promise;
+    t.mock.timers.tick(301_000);
+    const current = b.turn('取消甲仓盘点');
+    await waiting.promise;
+    const before = await c.store.listMessages(c.session.id, actor.id);
+    resume.resolve();
+    const result = await old;
+    try {
+      if (stage !== 'error') assert.equal(result.code, 'SESSION_RUN_SUPERSEDED');
+      assert.equal(await c.status(), 'running');
+      assert.deepEqual(await c.store.listMessages(c.session.id, actor.id), before);
+      assert.deepEqual(await c.store.listSessionProposals(c.session.id, actor.id), []);
+      assert.ok(!c.events.includes('proposal_created'));
+      await assert.rejects(c.turn(), { code: 'SESSION_BUSY' });
+    } finally {
+      end.resolve();
+    }
+    assert.equal((await current).message.content, '不再下发');
+    assert.equal(await c.status(), 'idle');
+    assert.equal(c.writes.length, 0);
+  }
+});
+
+test('多服务长任务持续更新处理状态，运行超过恢复窗口仍拒绝抢占', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setInterval'], now: Date.now() });
+  const c = await context(0, 0);
+  const started = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  const peer = peerRuntime(c, async () => { started.resolve(); await resume.promise; return { content: '原任务完成' }; });
+  const work = peer.turn('等待多步分析');
+  await started.promise;
+  try {
+    for (let i = 0; i < 8; i++) {
+      t.mock.timers.tick(60_000);
+      await new Promise(resolve => setImmediate(resolve));
+    }
+    await assert.rejects(c.turn(), { code: 'SESSION_BUSY' });
+  } finally {
+    resume.resolve();
+  }
+  assert.equal((await work).message.content, '原任务完成');
+  assert.equal(await c.status(), 'idle');
+  t.mock.timers.tick(60_000);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(await c.status(), 'idle');
+});
+
+test('会话短锁只借一次连接，核对本人和未删除，复用消息事务并在失败时释放', async () => {
+  const require = createRequire(import.meta.url);
+  const path = require.resolve('../../backend/src/config/db');
+  const original = require.cache[path];
+  const calls = [];
+  let active = false;
+  const conn = {
+    async beginTransaction() { calls.push('begin'); },
+    async query(sql, args) {
+      if (sql.includes('FROM ai_sessions')) {
+        assert.match(sql, /id = \? AND user_id = \? AND deleted_at IS NULL FOR UPDATE/);
+        assert.equal(args[0], 'mock');
+        if (args[1] !== actor.id) return [[]];
+        calls.push('lock');
+        return [[{ id: 'mock', status: 'running', quiet_seconds: 301 }]];
+      }
+      if (sql.includes('COALESCE(MAX(seq)')) return [[{ max_seq: 1 }]];
+      if (sql.includes('INSERT INTO ai_session_messages')) {
+        calls.push('insert');
+        return [{ insertId: 2 }];
+      }
+      if (sql.includes('UPDATE ai_sessions')) return [{ affectedRows: 1 }];
+      if (sql.includes('FROM ai_session_messages WHERE id = ?')) {
+        return [[{ id: 2, session_id: 'mock', user_id: actor.id, seq: 2, role: 'user', content: '模拟指令' }]];
+      }
+      assert.fail('非预期的模拟查询');
+    },
+    async commit() { calls.push('commit'); },
+    async rollback() { calls.push('rollback'); },
+    release() { active = false; calls.push('release'); },
+  };
+  try {
+    require.cache[path] = { exports: { pool: null } };
+    const { createMysqlSessionStore } = require('../../backend/src/modules/assistant/session-store.mysql');
+    const store = createMysqlSessionStore({
+      async getConnection() { assert.equal(active, false); active = true; return conn; },
+      async query() { assert.fail('事务内不得另借连接'); },
+    });
+    const row = await store.withSessionRunLock('mock', actor.id, async (locked, state) => {
+      assert.equal(state.quietSeconds, 301);
+      return locked.appendMessage('mock', actor.id, { role: 'user', content: '模拟指令' });
+    });
+    assert.equal(row.id, 2);
+    assert.deepEqual(calls, ['begin', 'lock', 'insert', 'commit', 'release']);
+    await assert.rejects(store.withSessionRunLock('mock', actor.id + 1, async () => assert.fail()), { code: 'SESSION_NOT_FOUND' });
+    assert.deepEqual(calls.slice(-3), ['begin', 'rollback', 'release']);
+    await assert.rejects(store.withSessionRunLock('mock', actor.id, async () => { throw new Error('模拟失败'); }), /模拟失败/);
+    assert.deepEqual(calls.slice(-4), ['begin', 'lock', 'rollback', 'release']);
+    assert.equal(active, false);
+  } finally {
+    if (original) require.cache[path] = original;
+    else delete require.cache[path];
+  }
+});
+
+test('多服务旧上下文读取迟到，不把新一轮消息交给旧模型', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const c = await context(1, 0);
+  const oldInput = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  const get = c.client.get;
+  c.client.get = async path => {
+    if (path.startsWith('/api/assistant/context?') && decodeURIComponent(path).includes('旧请求')) {
+      oldInput.resolve();
+      await resume.promise;
+    }
+    return get(path);
+  };
+  let oldCalls = 0;
+  const a = peerRuntime(c, async () => { oldCalls++; return { content: '旧答复' }; });
+  const pending = a.turn('旧请求').catch(e => e);
+  await oldInput.promise;
+  t.mock.timers.tick(301_000);
+  await c.turn();
+  resume.resolve();
+  assert.equal((await pending).code, 'SESSION_RUN_SUPERSEDED');
+  assert.equal(oldCalls, 0);
+  assert.equal(c.runs.length, 1);
+  assert.equal(await c.status(), 'idle');
+});
+
+test('多服务发送时连接退出立即复位，已取消卡不恢复，下一请求可接续', async () => {
+  const c = await context();
+  const runtime = createAgentRuntime({ store: c.store, llmCall: async () => assert.fail('不应启动模型') });
+  await assert.rejects(runtime.dispatch({
+    method: 'POST', pathname: '/sessions/' + c.session.id + '/turns', actor, client: c.client,
+    body: { message: '取消旧卡' }, emit: () => { throw new Error('模拟推送中断'); },
+  }), /模拟推送中断/);
+  assert.equal(await c.status(), 'idle');
+  assert.equal((await c.store.getProposal(c.cards[0].id, actor.id)).status, 'rejected');
+  assert.equal((await c.turn()).message.content, '模拟回复');
+  assert.equal(c.writes.length, 0);
+});
+
+for (const phase of ['工具回执前', '工具回执后']) {
+  for (const action of ['approve', 'recover']) {
+    test('多服务' + phase + '重放 ' + action + ' 不能抢先结束首次确认的接续', async t => {
+      configuredModel(t);
+      const c = await context();
+      const ready = Promise.withResolvers();
+      const resume = Promise.withResolvers();
+      const pause = async () => { ready.resolve(); await resume.promise; };
+      if (phase === '工具回执前') {
+        const audit = c.store.recordToolAudit;
+        c.store.recordToolAudit = async function (data) {
+          await audit.call(this, data);
+          if (data.status === 'ok') await pause();
+        };
+      } else {
+        const append = c.store.appendMessage;
+        c.store.appendMessage = async function (id, userId, msg) {
+          const row = await append.call(this, id, userId, msg);
+          if (msg.role === 'tool' && row) await pause();
+          return row;
+        };
+      }
+      const first = c.action('approve');
+      await ready.promise;
+      try {
+        let peerCalls = 0;
+        const peer = peerRuntime(c, async () => { peerCalls++; return { content: '不应被调用' }; });
+        const replay = await peer[action](c.cards[0]);
+        assert.equal(replay.status, 'succeeded');
+        assert.ok(!replay.continued);
+        assert.equal(peerCalls, 0);
+      } finally {
+        resume.resolve();
+      }
+      assert.equal((await first).continued?.message?.content, '模拟回复');
+      assert.equal(c.runs.length, 1);
+      assert.equal(c.writes.length, 1);
+      assert.equal((await c.results()).length, 1);
+      assert.equal(await c.status(), 'idle');
+    });
+  }
+}

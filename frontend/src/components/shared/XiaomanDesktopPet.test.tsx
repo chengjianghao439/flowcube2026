@@ -66,6 +66,51 @@ describe('小满随行窗口操作状态', () => {
     expect(document.body.textContent).not.toMatch(/旧会话结果|过期增量|第一张模拟卡/)
   })
 
+
+  it.each(['', '继续输入的新文案'])('明确未受理时删除临时气泡并保留输入，期间新输入为 %s', async next => {
+    const input = document.querySelector<HTMLInputElement>('input[aria-label="向小满输入消息"]')!
+    const enter = (value: string) => act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, value)
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    let reject!: (error: Error) => void
+    api.streamAgentTurn.mockReturnValueOnce(new Promise((_, fail) => { reject = fail }))
+    const originalText = '  请取消甲仓下发  '
+    await enter(originalText)
+    await act(async () => { button('发送消息').click() })
+    expect(document.body.textContent).toContain(originalText.trim())
+    if (next) await enter(next)
+    await act(async () => { reject(Object.assign(new Error('上一轮仍在处理'), { code: 'SESSION_BUSY', status: 409 })) })
+    expect(document.body.textContent).not.toContain(originalText.trim())
+    expect(input.value).toBe(next || originalText)
+    expect(document.querySelector('[role="alert"]')?.textContent).toContain('上一轮仍在处理')
+    expect(api.streamAgentTurn).toHaveBeenCalledTimes(1)
+  })
+
+  it('清空会话后到达的忙碌拒绝不恢复原输入或错误', async () => {
+    const input = document.querySelector<HTMLInputElement>('input[aria-label="向小满输入消息"]')!
+    let reject!: (error: Error) => void
+    api.streamAgentTurn.mockReturnValueOnce(new Promise((_, fail) => { reject = fail }))
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, '旧会话输入')
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    await act(async () => { button('发送消息').click() })
+    await act(async () => { button('清空当前对话').click() })
+    await act(async () => { reject(Object.assign(new Error('仍在处理'), { code: 'SESSION_BUSY', status: 409 })) })
+    expect(document.body.textContent).not.toContain('旧会话输入')
+    expect(input.value).toBe('')
+    expect(document.querySelector('[role="alert"]')).toBeNull()
+  })
+
+  it('流式响应中断不推定服务未接收，不自动重发', async () => {
+    api.streamAgentTurn.mockRejectedValueOnce(Object.assign(new Error('已断开'), { code: 'STREAM_INCOMPLETE' }))
+    await act(async () => { button('看看今天有哪些待办和异常').click() })
+    expect(document.body.textContent).toContain('看看今天有哪些待办和异常')
+    expect(document.querySelector('[role="alert"]')?.textContent).toContain('已断开')
+    expect(api.streamAgentTurn).toHaveBeenCalledTimes(1)
+  })
+
   it('确认后接续请求生成新卡，窗口同时保留原单核验结果', async () => {
     api.streamAgentTurn.mockResolvedValueOnce({ session: { id: 'session-1' }, proposals: [original] })
     api.streamApproveProposal.mockResolvedValueOnce({

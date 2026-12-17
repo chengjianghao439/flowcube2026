@@ -416,7 +416,9 @@ export async function recoverProposal({ store, client, actor, proposalId, regist
     });
     return { status: updated.status, proposal: updated, recovered: true };
   }
-  if (status === 'failed' || (status === 'succeeded' && !retryVerification)) return { status, proposal, recovered: true };
+  if (status === 'failed' || (status === 'succeeded' && !retryVerification)) {
+    return { status, proposal, recovered: true, alreadyDone: true };
+  }
   if (!retryVerification && !isAwaitingResult(proposal)) {
     throw failure(409, 'PROPOSAL_NOT_SUBMITTED', '只有已提交的操作才能核对原结果');
   }
@@ -461,7 +463,7 @@ export async function recoverProposal({ store, client, actor, proposalId, regist
   const outcome = await store.withProposalLock(proposal.id, actor.id, async (latest, update) => {
     const current = proposalStatus(latest);
     if (current === 'failed' || (current === 'succeeded' && (!retryVerification || verificationMatches(latest, tool) || patch.status !== 'succeeded'))) {
-      return { status: current, proposal: latest, recovered: true };
+      return { status: current, proposal: latest, recovered: true, alreadyDone: true };
     }
     const updated = await update(patch);
     recordedSuccess = updated.status === 'succeeded';

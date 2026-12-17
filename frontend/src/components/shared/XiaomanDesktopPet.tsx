@@ -390,6 +390,11 @@ export function XiaomanDesktopPet() {
       }
     } catch (err) {
       if (contextEpochRef.current === epoch && (err as Error)?.name !== 'AbortError') {
+        // 只有明确未受理才撤回临时气泡。断线时可能已入库，不替员工重发。
+        if (err instanceof Error && 'code' in err && err.code === 'SESSION_BUSY') {
+          setMessages(prev => prev.filter(item => item !== userMsg))
+          if (rawText === undefined) setInput(current => current || input)
+        }
         setError(err instanceof Error ? err.message : '发送失败，请重试')
       }
     } finally {

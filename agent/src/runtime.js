@@ -34,77 +34,102 @@ export function createAgentRuntime({
   llmCall = streamModelCompletion,
   fastLlmCall = callFastModel,
 } = {}) {
-  const activeRuns = new Set(); // 防止同一会话并发双跑
+  // 同一次员工输入的全部续跑共享消息编号。服务失联后允许新输入接手，
+  // 每次写入时仍在同一把短锁内核实归属，迟到的旧进程不能替新一轮收尾。
+  async function runClaimed({ session, input, actor, client, emit, signal, approval, rejected = [] }) {
+    const scoped = Object.create(store);
+    let settled = false;
+    let renewing = false;
+    const assertCurrentInput = id => {
+      if (id !== input.id) {
+        settled = true;
+        throw failure(409, 'SESSION_RUN_SUPERSEDED', '会话已有新的处理进度，请刷新查看。');
+      }
+    };
+    const write = (apply, backgroundTitle = false) => store.withSessionRunLock(session.id, actor.id, async (locked, state) => {
+      const closed = settled || state.status !== 'running';
+      const current = backgroundTitle || !closed ? await locked.getLatestUserMessage(session.id, actor.id) : null;
+      assertCurrentInput(current?.id);
+      return apply(locked);
+    });
+    scoped.appendMessage = (id, userId, msg) => write(locked => locked.appendMessage(id, userId, msg));
+    scoped.createProposal = data => write(locked => locked.createProposal(data));
+    scoped.updateSession = async (id, userId, patch) => {
+      const backgroundTitle = settled && patch.title !== undefined
+        && Object.keys(patch).every(key => ['title', 'addInputTokens', 'addOutputTokens'].includes(key));
+      const saved = await write(locked => locked.updateSession(id, userId, patch), backgroundTitle);
+      if (patch.status && patch.status !== 'running') settled = true;
+      return saved;
+    };
+    // 五分钟是失联恢复窗口，不限制长任务时长。续期不跨调用持有连接。
+    const timer = setInterval(async () => {
+      if (settled || renewing) return;
+      renewing = true;
+      try {
+        await scoped.updateSession(session.id, actor.id, { status: 'running' });
+      } catch (err) {
+        if (err?.code === 'SESSION_RUN_SUPERSEDED' || err?.code === 'SESSION_NOT_FOUND') clearInterval(timer);
+        // 短暂断线允许恢复，下一次写入仍须重新核对归属。
+      } finally {
+        renewing = false;
+      }
+    }, 60_000);
+    timer.unref?.();
+    try {
+      for (const p of rejected) {
+        emit('proposal_updated', { proposal: sanitizeProposalWithLiveAccess(actor, p, toolRegistry), status: 'rejected' });
+      }
+      return await runAgentLoop({
+        store: scoped, client, actor, session, registry: toolRegistry, assertCurrentInput,
+        triggerText: String(input.content || '').trim(), approval, llmCall, fastLlmCall, emit, signal,
+      });
+    } finally {
+      clearInterval(timer);
+      if (!settled) await scoped.updateSession(session.id, actor.id, { status: 'idle' }).catch(() => {});
+    }
+  }
 
   async function runTurn({ sessionId, message, activeContext, actor, client, emit, signal }) {
     const text = String(message || '').trim();
     if (!text || text.length > 8000) throw failure(400, 'INVALID_MESSAGE', '请输入 1 至 8000 字的目标或问题');
+    if (sessionId && !UUID_RE.test(sessionId)) throw failure(400, 'INVALID_SESSION_ID', '会话编号格式无效');
+    const id = sessionId || (await store.createSession({ userId: actor.id, activeContext: activeContext || null })).id;
 
-    let session = null;
-    if (sessionId) {
-      if (!UUID_RE.test(sessionId)) throw failure(400, 'INVALID_SESSION_ID', '会话编号格式无效');
-      session = await store.getSession(sessionId, actor.id);
-      if (!session) throw failure(404, 'SESSION_NOT_FOUND', '会话不存在或无权访问');
-    } else {
-      session = await store.createSession({ userId: actor.id, activeContext: activeContext || null });
-    }
-
-    const runKey = `${actor.id}:${session.id}`;
-    if (activeRuns.has(runKey)) {
-      throw failure(409, 'SESSION_BUSY', '当前会话上一轮仍在处理中，请稍候');
-    }
-    activeRuns.add(runKey);
-    try {
-      if (activeContext !== undefined) {
-        session = await store.updateSession(session.id, actor.id, { activeContext });
+    const claim = await store.withSessionRunLock(id, actor.id, async (locked, state) => {
+      if (state.status === 'running' && (!Number.isFinite(state.quietSeconds) || state.quietSeconds < 300)) {
+        throw failure(409, 'SESSION_BUSY', '当前会话上一轮仍在处理中，请稍候');
       }
-      // 如果会话有挂起的 pending_confirm 提案而用户改口继续发消息，自动把未确认提案标为已取消并告知模型
-      const existingProposals = await store.listSessionProposals(session.id, actor.id);
-      for (const p of existingProposals) {
-        if (p.status === 'pending_confirm') {
-          const rejected = await rejectProposal({ store, actor, proposalId: p.id, reason: '用户发起了新的补充或修改说明' });
-          emit('proposal_updated', { proposal: sanitizeProposalWithLiveAccess(actor, rejected, toolRegistry), status: 'rejected' });
-          if (p.toolCallId) {
-            await store.appendMessage(session.id, actor.id, {
-              role: 'tool',
-              toolCallId: p.toolCallId,
-              toolName: p.toolName,
-              content: JSON.stringify({
-                ok: false,
-                status: 'rejected_by_new_input',
-                note: '员工未直接确认该提案，而是发出了新的指令或修改意见，请结合下一条用户消息重新规划。',
-              }),
-              metadata: { proposalId: p.id, toolName: p.toolName, warehouseIds: p.warehouseIdsSnapshot || [] },
-            });
-          }
+      // 旧卡取消、工具回执和员工新指令顺序入库。未受理的输入不改变会话或卡片。
+      const rejected = [];
+      const pending = await locked.listSessionProposals(id, actor.id, { pendingOnly: true });
+      for (const p of pending) {
+        if (p.status !== 'pending_confirm') continue;
+        rejected.push(await rejectProposal({ store: locked, actor, proposalId: p.id, reason: '用户发起了新的补充或修改说明' }));
+        if (p.toolCallId) {
+          await locked.appendMessage(id, actor.id, {
+            role: 'tool',
+            toolCallId: p.toolCallId,
+            toolName: p.toolName,
+            content: JSON.stringify({
+              ok: false,
+              status: 'rejected_by_new_input',
+              note: '员工未直接确认该提案，而是发出了新的指令或修改意见，请结合下一条用户消息重新规划。',
+            }),
+            metadata: { proposalId: p.id, toolName: p.toolName, warehouseIds: p.warehouseIdsSnapshot || [] },
+          });
         }
       }
-
-      await store.appendMessage(session.id, actor.id, {
-        role: 'user',
-        content: text,
-        metadata: activeContext ? { activeContext } : null,
+      const input = await locked.appendMessage(id, actor.id, {
+        role: 'user', content: text, metadata: activeContext ? { activeContext } : null,
       });
-
-      return await runAgentLoop({
-        store,
-        client,
-        actor,
-        session,
-        registry: toolRegistry,
-        triggerText: text,
-        llmCall,
-        fastLlmCall,
-        emit,
-        signal,
-      });
-    } finally {
-      activeRuns.delete(runKey);
-    }
+      const session = await locked.updateSession(id, actor.id, { status: 'running', activeContext });
+      return { session, input, rejected };
+    });
+    return runClaimed({ ...claim, actor, client, emit, signal });
   }
 
   // 即使关闭模型续跑或客户端已经断开，确定的工具结果仍须写回。存储层在会话锁内去重。
-  async function recordOutcome({ proposal, status, recovered = false }, actor) {
+  async function recordOutcome({ proposal, status, recovered = false, alreadyDone = false }, actor) {
     if (!['succeeded', 'failed', 'rejected'].includes(status) || !proposal?.sessionId) return false;
     if (!proposal.toolCallId) return false;
     const payload = status === 'succeeded'
@@ -122,42 +147,41 @@ export function createAgentRuntime({
         ...(recovered ? { recovered: true } : {}),
       },
     });
-    return Boolean(appended);
+    // 重放可能先补齐缺失的工具回执，但不能代替首次确认结束或领取续跑。
+    // 真正确认成功或失败的请求仍可竞争同一轮续跑，由会话行锁保证最多一次。
+    return !alreadyDone && (Boolean(appended) || status !== 'rejected');
   }
 
   async function finishOutcomes({ proposal, resume, actor, client, emit, signal }) {
     if (!proposal?.sessionId) return null;
-    const runKey = actor.id + ':' + proposal.sessionId;
-    if (activeRuns.has(runKey)) return null;
-    activeRuns.add(runKey);
+    const id = proposal.sessionId;
     try {
-      const session = await store.getSession(proposal.sessionId, actor.id);
-      if (!session) return null;
-      const cards = await store.listSessionProposals(session.id, actor.id);
-      if (cards.some(p => p.status === 'pending_confirm' || isAwaitingResult(p))) return null;
-      if (session.status === 'awaiting_approval') {
-        await store.updateSession(session.id, actor.id, { status: 'idle' });
-      }
-      const siblings = cards.filter(p => proposal.messageId == null ? p.id === proposal.id : p.messageId === proposal.messageId);
-      if (!resume || signal?.aborted || !isModelConfigured()
-        || siblings.some(p => !evaluateProposalLiveAccess(actor, p, toolRegistry).allowed
-          || (p.status === 'succeeded' && !verificationMatches(p, toolRegistry.get(p.toolName))))) return null;
-      const latest = await store.getLatestUserMessage(session.id, actor.id);
-      // 旧卡延迟回执不能以新一轮指令为触发词再跑一次。
-      if (proposal.messageId != null && latest?.id > proposal.messageId) return null;
-      return await runAgentLoop({
-        store, client, actor, session, registry: toolRegistry,
-        triggerText: String(latest?.content || '').trim(),
-        approval: { messageId: proposal.messageId, statuses: siblings.map(p => p.status) },
-        llmCall, fastLlmCall, signal,
+      const claim = await store.withSessionRunLock(id, actor.id, async (locked, state) => {
+        if (state.status !== 'awaiting_approval') return null;
+        const cards = await locked.listSessionProposals(id, actor.id);
+        if (cards.some(p => p.status === 'pending_confirm' || isAwaitingResult(p))) return null;
+        const input = await locked.getLatestUserMessage(id, actor.id);
+        // 旧卡延迟回执不能重启已结束的轮次，也不能领走新一轮的续跑机会。
+        if (proposal.messageId != null && (input?.id > proposal.messageId || cards.some(p => p.messageId > proposal.messageId))) return null;
+        const siblings = cards.filter(p => proposal.messageId == null ? p.id === proposal.id : p.messageId === proposal.messageId);
+        if (!input || !resume || signal?.aborted || !isModelConfigured()
+          || siblings.some(p => !evaluateProposalLiveAccess(actor, p, toolRegistry).allowed
+            || (p.status === 'succeeded' && !verificationMatches(p, toolRegistry.get(p.toolName))))) {
+          await locked.updateSession(id, actor.id, { status: 'idle' });
+          return null;
+        }
+        const session = await locked.updateSession(id, actor.id, { status: 'running' });
+        return { session, input, approval: { messageId: proposal.messageId, statuses: siblings.map(p => p.status) } };
+      });
+      if (!claim) return null;
+      return await runClaimed({
+        ...claim, actor, client, signal,
         // SSE 的最终 done 由外层控制器发出，保留 proposal / results 及 continued。
         emit(event, payload) { if (event !== 'done') emit(event, payload); },
       });
     } catch {
       // 业务结果独立存储；自动续跑失败不得掩盖已经返回的真实结果。
       return null;
-    } finally {
-      activeRuns.delete(runKey);
     }
   }
 
@@ -371,10 +395,10 @@ export function createAgentRuntime({
           }
           const card = sanitizeProposalWithLiveAccess(actor, outcome.proposal, toolRegistry);
           emit('proposal_updated', { proposal: card, status: outcome.status });
-          const recorded = await recordOutcome(outcome, actor);
+          const mayFinish = await recordOutcome(outcome, actor);
           const continued = await finishOutcomes({
-            proposal: outcome.proposal,
-            resume: action !== 'recover' && recorded && !outcome.alreadyDone && body?.resume !== false,
+            proposal: mayFinish || !outcome.proposal.toolCallId ? outcome.proposal : null,
+            resume: action !== 'recover' && mayFinish && body?.resume !== false,
             actor, client, emit, signal,
           });
           if (action === 'recover') return { status: outcome.status, proposal: card, recovered: outcome.recovered, error: card.error || null };

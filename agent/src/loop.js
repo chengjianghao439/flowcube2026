@@ -168,6 +168,7 @@ export async function runAgentLoop({
   registry,
   triggerText = '',
   approval = null,
+  assertCurrentInput = null,
   llmCall = streamModelCompletion,
   fastLlmCall = callFastModel,
   emit = () => {},
@@ -175,7 +176,7 @@ export async function runAgentLoop({
   maxSteps = config.maxSteps,
   maxConcurrentTools = config.maxConcurrentTools,
 }) {
-  let currentSession = await store.updateSession(session.id, actor.id, { status: 'running' });
+  let currentSession = assertCurrentInput ? session : await store.updateSession(session.id, actor.id, { status: 'running' });
   const unlockedTools = new Set(Array.isArray(currentSession.unlockedTools) ? currentSession.unlockedTools : []);
   const unlockTools = (names = []) => {
     for (const n of names) unlockedTools.add(n);
@@ -266,6 +267,8 @@ export async function runAgentLoop({
         loadHistory(),
         store.listSessionProposals(currentSession.id, actor.id),
       ]);
+      // 旧服务若在读取上下文时失联，恢复后不能把后来的指令作为本轮内容送入模型。
+      assertCurrentInput?.(allPersistedMessages.findLast(m => m.role === 'user')?.id);
       const liveView = await sanitizeSessionForLiveAccessAsync({
         actor,
         session: currentSession,
@@ -644,7 +647,7 @@ export async function runAgentLoop({
             markResponded(item.tc.id); // 挂起提案将由人工确认/拒绝流回补对应 tool 消息
             emit('proposal_created', { proposal: sanitizeProposalWithLiveAccess(actor, proposal, registry) });
           } catch (err) {
-            if (err?.name === 'AbortError' || signal?.aborted) throw err;
+            if (err?.name === 'AbortError' || signal?.aborted || err?.code === 'SESSION_RUN_SUPERSEDED') throw err;
             await reportIssue(item, err, false); // policy 已记录预检失败
           }
         }
@@ -729,6 +732,7 @@ export async function runAgentLoop({
     }
     return result;
   } catch (err) {
+    if (err?.code === 'SESSION_RUN_SUPERSEDED') throw err;
     // 1) 为中途中断遗留的 tool_calls 补齐中断占位回执，确保会话历史永不触发协议 400
     for (const pending of unrespondedToolCalls) {
       await store.appendMessage(currentSession.id, actor.id, {

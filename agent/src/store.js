@@ -9,6 +9,7 @@ export function createMemorySessionStore() {
   const messages = new Map(); // sessionId -> Message[]
   const proposals = new Map(); // proposalId -> Proposal
   const proposalLocks = new Set();
+  const heldSession = Symbol('heldSession');
   const sessionLockQueues = new Map(); // sessionId -> Promise chain
   const audits = [];
   let nextMsgId = 1;
@@ -54,6 +55,19 @@ export function createMemorySessionStore() {
       sessions.set(session.id, session);
       messages.set(session.id, []);
       return this.getSession(session.id, userId);
+    },
+
+    async withSessionRunLock(sessionId, userId, handler) {
+      return runWithSessionLock(sessionId, async () => {
+        const s = sessions.get(sessionId);
+        if (!s || s.deletedAt || s.userId !== Number(userId)) throw failure(404, 'SESSION_NOT_FOUND', '会话不存在或无权访问');
+        const locked = Object.create(this);
+        locked[heldSession] = sessionId;
+        return handler(locked, {
+          status: s.status,
+          quietSeconds: Math.floor((Date.now() - Date.parse(s.updatedAt)) / 1000),
+        });
+      });
     },
 
     async getSession(sessionId, userId) {
@@ -196,9 +210,9 @@ export function createMemorySessionStore() {
       return clone(p);
     },
 
-    async listSessionProposals(sessionId, userId) {
+    async listSessionProposals(sessionId, userId, { pendingOnly = false } = {}) {
       return [...proposals.values()]
-        .filter(p => p.sessionId === sessionId && p.userId === Number(userId))
+        .filter(p => p.sessionId === sessionId && p.userId === Number(userId) && (!pendingOnly || p.status === 'pending_confirm'))
         .sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)))
         .map(clone);
     },
@@ -206,7 +220,7 @@ export function createMemorySessionStore() {
     async withProposalLock(proposalId, userId, handler) {
       const p = proposals.get(proposalId);
       if (!p || p.userId !== Number(userId)) throw failure(404, 'PROPOSAL_NOT_FOUND', '待确认操作不存在或无权访问');
-      return runWithSessionLock(p.sessionId, async () => {
+      const perform = async () => {
         if (proposalLocks.has(proposalId)) {
           throw failure(409, 'PROPOSAL_BUSY', '该操作正在执行中，请稍候查看结果');
         }
@@ -236,7 +250,8 @@ export function createMemorySessionStore() {
         } finally {
           proposalLocks.delete(proposalId);
         }
-      });
+      };
+      return this[heldSession] === p.sessionId ? perform() : runWithSessionLock(p.sessionId, perform);
     },
 
     async updateProposal(proposalId, userId, patch) {
