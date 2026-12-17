@@ -63,6 +63,12 @@ test('security scope uses real HTTP authentication and real scoped SQL with owne
     const reviewerA = await device(reviewer, a, 'RA')
     const product = await insert("INSERT INTO product_items (code,name,unit) VALUES (?,?,'个')", [ref,ref+'商品'])
     const customer = await insert('INSERT INTO sale_customers (code,name) VALUES (?,?)', [ref,ref+'客户'])
+    await t.test('同一客户并发新增常用地址时不能突破上限', child =>
+      require('./helpers/customer-address-checks').checkLimit(child, pool, customer))
+    await t.test('地址在等锁前失效不能清空其他默认地址', async child => {
+      const otherCustomer = await insert('INSERT INTO sale_customers (code,name) VALUES (?,?)', [ref+'ADDR',ref+'第二客户'])
+      await require('./helpers/customer-address-checks').checkConcurrentDeletion(child, pool, otherCustomer)
+    })
     const supplier = await insert('INSERT INTO supply_suppliers (code,name) VALUES (?,?)', [ref,ref+'供应商'])
     async function sale(warehouseId,suffix) {
       return insert('INSERT INTO sale_orders (order_no,customer_id,customer_name,warehouse_id,warehouse_name,operator_id,operator_name) VALUES (?,?,?,?,?,?,?)', [ref+suffix,customer,ref,warehouseId,ref,scoped.id,ref])
