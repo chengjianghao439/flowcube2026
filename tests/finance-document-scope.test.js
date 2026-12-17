@@ -176,6 +176,29 @@ test('数量0的保存外仓行也拒绝，写事务用当前共享读，详情�
   assert.equal(auth.length, 2); assert.ok(auth.every(q => /FOR SHARE$/.test(q.sql)))
 })
 const receipt = { status: 'success', resourceType: 'refund_order', resourceId: 21, data: { id: 21, refundNo: 'RF21', amount: 10 } }
+test('退款创建回执按实际命中动作核对申请编号、退款号与全部销售行仓，兼容旧固定键', async () => {
+  for (const matchedAction of ['refund.order.create', 'refund.order.create.1234567890123456', 'refund.order.create.aa00112233445566']) {
+    const context = { matchedAction, requestedAction: 'refund' }
+    const f = fixture()
+    await assert.rejects(receiptModule().assertRefundReceipt(f.db, receipt, [1], context), denied)
+    await receiptModule().assertRefundReceipt(f.db, receipt, [1,2], context)
+    assert.ok(f.queries.every(q => /^SELECT/.test(q.sql)))
+    for (const changed of [{ resourceId: 20 }, { resourceType: 'sale_order' }, { data: { id: 21, refundNo: 'OTHER' } }, { status: 'pending' }]) {
+      await assert.rejects(receiptModule().assertRefundReceipt(f.db, { ...receipt, ...changed }, [1,2], context),
+        e => e.code === 'REFUND_RECEIPT_INVALID')
+    }
+  }
+})
+test('退款执行回执不可借用同键其他单据的身份或结果', async () => {
+  const f = fixture()
+  for (const [requestedAction, matchedAction] of [
+    ['refund.execute.22', 'refund.execute'], ['refund.execute.22', 'refund.execute.21'],
+    ['refund.order.create', 'refund.execute.21'], ['refund.execute.21', 'refund.order.create'],
+  ]) {
+    await assert.rejects(receiptModule().assertRefundReceipt(f.db, receipt, [1,2], { requestedAction, matchedAction }),
+      e => e.code === 'REFUND_RECEIPT_INVALID')
+  }
+})
 const receiptModule = transform => load('modules/refunds/refund-orders.scope.js', { '../../utils/AppError': AppError, '../../utils/saleDocumentScope': saleScope }, transform)
 test('本人退款GET实际命中action核原资源与全SO范围，exact/base/宽prefix仍同范围且只读', async () => {
   for (const requestedAction of ['refund.execute.21', 'refund.execute', 'refund']) {

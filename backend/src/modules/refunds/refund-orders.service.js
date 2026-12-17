@@ -180,7 +180,7 @@ async function create(d, operator, scopeWarehouseIds = null, requestKey = null) 
         FOR UPDATE`,
       [condParam],
     )
-    if (!sale) throw new AppError('关联销售单不存在', 404)
+    if (!sale) throw new AppError('关联销售单不存在', 404, 'REFUND_SALE_NOT_FOUND')
     await assertSaleDocumentInScope(conn, scopeWarehouseIds, sale.sale_order_id, { entityName: '退款单', currentRead: true })
     if (!Number.isInteger(accountId) || accountId <= 0) {
       throw new AppError('请选择退款资金账户（退款必须落地资金流水与会计凭证）', 400, 'REFUND_ACCOUNT_REQUIRED')

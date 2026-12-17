@@ -130,8 +130,19 @@ const requestStatus = async (req, res, next) => {
       await require('../procurement/procurement.convert-receipt').assertConvertReceipt(require('../../config/db').pool, data, req.user?.warehouseIds ?? null, receiptContext)
     }
     if (String(receiptContext.matchedAction ?? '').startsWith('purchase.requisition.')) throw new AppError('采购申请功能已移除', 410)
-    if (/^refund\.execute(?:\.[1-9]\d*)?$/.test(String(receiptContext.matchedAction ?? ''))) {
-      await require('../refunds/refund-orders.scope').assertRefundReceipt(require('../../config/db').pool, data, req.user?.warehouseIds ?? null, receiptContext)
+    const refundActions = [receiptContext.requestedAction, receiptContext.matchedAction]
+    if (refundActions.some(action => String(action ?? '').trim().startsWith('refund.'))) {
+      const { assertRefundReceipt, receiptKind } = require('../refunds/refund-orders.scope')
+      const kinds = new Set(refundActions.map(receiptKind).filter(Boolean))
+      for (const kind of kinds) {
+        const { requirePermission } = require('../../middleware/auth')
+        const { PERMISSIONS } = require('../../constants/permissions')
+        const permission = kind === 'create' ? PERMISSIONS.REFUND_ORDER_CREATE : PERMISSIONS.REFUND_ORDER_EXECUTE
+        await new Promise((resolve, reject) => requirePermission(permission)(req, res, e => e ? reject(e) : resolve()))
+      }
+      await assertRefundReceipt(require('../../config/db').pool, data, req.user?.warehouseIds ?? null, receiptContext)
+      // 仅支持原键核对的动作可声明版本。旧服务的 not_found 不能用作重新发起退款的依据。
+      if (kinds.size) data.refundRequestVersion = 1
     }
     const assertWorkReceipt = await require('./system.split-device').ensureSplitReceiptDevice(req, res, receiptContext.matchedAction)
     if (String(receiptContext.matchedAction ?? '').startsWith('stockcheck.')
