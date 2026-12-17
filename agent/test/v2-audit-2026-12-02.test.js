@@ -496,6 +496,79 @@ test('R1: GET /sessions、PATCH /sessions/:id/title 与 loop done 均脱敏旧�
   }
 });
 
+test('finance.query 筛选按原动作透传创建日、汇款日与核销状态，撤权不发请求', async () => {
+  const tool = registry.get('finance.query');
+  const both = { startDate: '2024-02-01', endDate: '2024-02-29' };
+  const party = { partyType: 'supplier', partyId: 41, status: '2' };
+  const supplierQuery = { type: '1', partyId: '41', status: '2' };
+  const actions = [
+    ['unsettled_payments', '/api/payments/', 'payment.view', party, { ...supplierQuery, status: 'unsettled' }],
+    ['payment_records', '/api/payments/', 'payment.view', party, supplierQuery],
+    ['statements', '/api/payments/statements', 'payment.view', party, supplierQuery],
+    ['refunds', '/api/refunds', 'refund.order.view', { status: '2' }, { status: '2' }],
+    ['receipts', '/api/payments/receipts', 'payment.view', { ...party, partyName: '合成方' }, { ...supplierQuery, partyName: '合成方' }],
+  ];
+  for (const [action, endpoint, permission, args, expected] of actions) {
+    const calls = [];
+    const data = { list: [{ id: 7 }], pagination: { total: 5 } };
+    const client = { async get(path) {
+      const url = new URL(path, 'http://fixture.invalid');
+      calls.push([url.pathname, Object.fromEntries(url.searchParams)]);
+      return data;
+    } };
+    const run = (params, perm = permission) => tool.run(client, { action, ...params },
+      makeActor({ warehouseIds: [6], permissions: ['assistant.use', perm] }));
+    const wrong = permission === 'payment.view' ? 'refund.order.view' : 'payment.view';
+    await assert.rejects(() => run({ ...args, ...both }, wrong), { status: 403, code: 'PERMISSION_DENIED' });
+    assert.equal(calls.length, 0);
+    await run({});
+    const defaults = action === 'unsettled_payments' ? { type: '2', status: 'unsettled' } : {};
+    assert.deepEqual(calls.pop(), [endpoint, { ...defaults, page: '1', pageSize: '30' }], action);
+    for (const dates of [both, { startDate: both.startDate }, { endDate: both.endDate }, {}]) {
+      const page = { page: 2, pageSize: 150, keyword: '单号 + 甲' };
+      const result = await run({ ...args, ...dates, ...page });
+      assert.deepEqual(result.data, data);
+      assert.deepEqual(calls.pop(), [endpoint,
+        { ...expected, ...dates, page: '2', pageSize: '100', keyword: page.keyword }], action);
+    }
+    assert.equal(calls.length, 0);
+  }
+  assert.match(tool.description, /账款创建日/);
+  assert.match(tool.description, /对账单创建日/);
+  assert.match(tool.description, /退款单创建日/);
+  assert.match(tool.description, /汇款日/);
+});
+
+test('finance.query 新增的创建日筛选拒绝非法或倒序日期，不重试无条件查询', async () => {
+  const tool = registry.get('finance.query');
+  const actor = makeActor({ permissions: ['assistant.use', 'payment.view', 'refund.order.view'] });
+  let calls = 0;
+  const client = { async get() { calls++; } };
+  for (const action of ['unsettled_payments', 'statements', 'refunds']) {
+    for (const invalid of [
+      { startDate: '2023-02-29' }, { endDate: '2024-13-01' }, { startDate: '2024-01-31T16:00:00Z' },
+      { startDate: '2024-03-01', endDate: '2024-02-29' },
+    ]) {
+      await assert.rejects(() => tool.run(client, { action, ...invalid }, actor), { status: 400 });
+    }
+  }
+  assert.equal(calls, 0);
+});
+
+test('finance.query 收付款单状态须为核销阶段，错误条件不能退回查全部', async () => {
+  const tool = registry.get('finance.query');
+  const actor = makeActor({ permissions: ['assistant.use', 'payment.view'] });
+  const seen = [];
+  const client = { async get(path) { seen.push(new URL(path, 'http://fixture.invalid').searchParams.get('status')); } };
+  const run = status => tool.run(client, { action: 'receipts', status }, actor);
+  for (const valid of ['1', '2', '3', '']) await run(valid);
+  for (const invalid of ['0', '4', '已核销', '2.1', '1,2']) {
+    await assert.rejects(() => run(invalid), { status: 400 });
+  }
+  assert.deepEqual(seen, ['1', '2', '3', null]);
+  assert.match(tool.parameters.properties.status.description, /1.*待核销.*2.*部分核销.*3.*已核销/);
+});
+
 test('XMS-13: 发票台账只按开票日传单边或双边范围，保留当前账套、分页、红冲状态和查看权', async () => {
   const tool = registry.get('accounting.query');
   const actor = makeActor({ companyId: 3, permissions: ['assistant.use', 'invoice.view'] });
