@@ -296,7 +296,7 @@ test('收货草稿提交后回读详情使用同一账号范围', async () => {
   await assert.rejects(service.submit(21, { userId: 7 }, [9]), { statusCode: 403 })
 })
 
-function inboundPrintReader(pool) {
+function inboundPrintReader(pool, helpers) {
   const thresholds = { printTimeoutMinutes: 5, putawayTimeoutHours: 24 }
   const deps = {
     '../../utils/inboundThresholds': { DEFAULT_INBOUND_THRESHOLDS: thresholds, getInboundClosureThresholds: async () => thresholds },
@@ -306,10 +306,147 @@ function inboundPrintReader(pool) {
   deps['./inbound-tasks.status'] = load('modules/inbound-tasks/inbound-tasks.status.js', deps)
   return load('modules/inbound-tasks/inbound-tasks.query.js', {
     ...deps, '../../config/db': { pool }, '../../utils/logger': {}, '../../utils/warehouseScope': scope,
-    './inbound-tasks.helpers': { fmtTask: row => ({ id: row.id, status: row.status }), fmtItem: row => row,
+    './inbound-tasks.helpers': helpers || { fmtTask: row => ({ id: row.id, status: row.status }), fmtItem: row => row,
       fmtPurchasableItem: row => row, parseJson: value => value || null },
   })
 }
+
+// 仅在内存中构造历史快照。真实读取 SQL 一律只允许 SELECT，打印守卫由上一组覆盖。
+function inboundPurchaseReader(t) {
+  const { DatabaseSync } = require('node:sqlite')
+  const db = new DatabaseSync(':memory:')
+  t.after(() => db.close())
+  db.function('regexp', (pattern, value) => Number(new RegExp(pattern).test(value)))
+  db.exec(`
+    CREATE TABLE inbound_tasks(id,task_no,warehouse_id,status,purchase_order_id,purchase_order_no,supplier_name,created_at,deleted_at);
+    INSERT INTO inbound_tasks VALUES
+      (11,'IT11',8,1,41,'PO-A','现场供应商',1,NULL),(12,'IT12',8,1,NULL,'2 单混合','同一供应商',2,NULL),
+      (13,'IT13',8,1,42,'PO-B','本仓供应商',3,NULL),(14,'IT14',8,1,42,'PO-A','冲突快照',4,NULL),
+      (15,'IT15',8,1,NULL,NULL,'手工供应商',5,NULL),(16,'IT16',8,5,NULL,'PO-OLD','历史供应商',6,NULL);
+    CREATE TABLE purchase_orders(id,order_no,warehouse_id,supplier_id,deleted_at);
+    INSERT INTO purchase_orders VALUES(41,'PO-A',9,1,NULL),(42,'PO-B',8,2,NULL),(43,'PO-OLD',8,2,1);
+    CREATE TABLE purchase_order_items(id,order_id,product_id,unit_price,remark);
+    INSERT INTO purchase_order_items VALUES(31,41,7,91.25,'外仓备注'),(32,42,7,8,'本仓备注'),(33,42,5,52,'其他商品');
+    CREATE TABLE product_items(id,barcode);
+    CREATE TABLE product_units(id,product_id,unit_name,conversion_rate,is_base,is_active,sort_order);
+    INSERT INTO product_units VALUES(1,7,'箱',3,0,1,1);
+    CREATE TABLE inbound_task_items(id,task_id,purchase_order_id,purchase_order_no,purchase_item_id,product_id,product_name,ordered_qty,received_qty,putaway_qty);
+    INSERT INTO inbound_task_items VALUES
+      (21,11,41,'PO-A',31,7,'本仓商品',6,1,0),
+      (22,12,41,'PO-A',31,7,'本仓商品',3,0,0),(23,12,42,'PO-B',32,7,'本仓商品',6,4,2),
+      (24,13,42,'PO-B',31,7,'本仓商品',1,0,0),(25,13,42,'PO-B',33,7,'本仓商品',1,0,0),
+      (26,13,42,'PO-B',NULL,7,'历史商品',1,0,0),(27,15,NULL,NULL,NULL,7,'手工商品',1,0,0);
+    CREATE TABLE inbound_task_events(id,task_id,event_type,title,description,payload_json,created_at);
+    INSERT INTO inbound_task_events VALUES
+      (1,13,'created','创建','创建收货单','{"purchaseOrderNo":"PO-A","warehouseName":"外仓"}',1),
+      (2,13,'items_removed_by_purchase_cancel','移出','因采购单 PO-A 已取消，已从收货订单 IT13 中移出其未收货明细','{"purchaseOrderId":41,"purchaseOrderNo":"PO-A"}',2),
+      (3,13,'cancelled_by_purchase','取消','因采购单 PO-A 已取消，收货订单 IT13 自动取消',NULL,3),
+      (4,13,'received','收货','实收一箱','{"receivedQty":3}',4),
+      (5,13,'created','创建','创建收货单','{"purchaseOrderNo":"PO-OLD","warehouseName":"本仓"}',5);
+  `)
+  const calls = []
+  const pool = { async query(sql, params = []) {
+    assert.match(sql, /^\s*SELECT\s/i)
+    if (/FROM (inventory_containers|print_jobs)\b/.test(sql)) return [[]]
+    calls.push(sql)
+    let index = 0
+    const stmt = sql.replace(/\?/g, () => [params[index++]].flat().map(() => '?').join(','))
+    assert.equal(index, params.length)
+    return [db.prepare(stmt).all(...params.flat())]
+  } }
+  const helpers = load('modules/inbound-tasks/inbound-tasks.helpers.js', {
+    '../../utils/codeGenerator': {}, '../../engine/containerEngine': { CONTAINER_STATUS: statuses }, './inbound-purchase-source': {},
+  })
+  const reader = inboundPrintReader(pool, helpers)
+  const ctrl = load('modules/inbound-tasks/inbound-tasks.controller.js', {
+    './inbound-tasks.service': reader, '../../utils/response': { successResponse: (_res, data) => data },
+    '../../utils/requestKey': {}, '../../utils/operator': {}, '../../middleware/auth': { hasPermission: req => req.user.canPrice },
+  })
+  const detail = (id, warehouseIds, pda, canPrice = true) => ctrl.detail({ params: { id }, user: { warehouseIds, canPrice }, pda }, null, e => { throw e })
+  return { reader, detail, calls }
+}
+
+test('收货详情保留本仓业务快照，采购来源逐行核仓，PDA 取设备交集且无权不带价', async t => {
+  const { detail } = inboundPurchaseReader(t)
+  const source = i => [i.purchaseOrderId, i.purchaseOrderNo, i.purchaseItemId, i.unitPrice, i.remark]
+  const hidden = [null,null,null,null,null]
+  const task = await detail(11, [8])
+  assert.deepEqual([task.taskNo,task.supplierName,task.purchaseOrderId,task.purchaseOrderNo], ['IT11','现场供应商',null,null])
+  const [line] = task.items
+  assert.deepEqual([line.id,line.productName,line.orderedQty,line.receivedQty,line.boxUnit,line.boxRate], [21,'本仓商品',6,1,'箱',3])
+  assert.deepEqual(source(line), hidden)
+  await assert.rejects(detail(11, [9]), e => e.statusCode === 403)
+  const mixed = await detail(12, [8,9], { warehouseId: 8 })
+  assert.deepEqual([mixed.purchaseOrderNo,mixed.orderedQty,mixed.receivedQty,mixed.putawayQty], ['2 单混合',9,4,2])
+  assert.deepEqual(source(mixed.items.find(i => i.id === 22)), hidden)
+  assert.deepEqual(source(mixed.items.find(i => i.id === 23)), [42,'PO-B',32,null,'本仓备注'])
+  assert.equal((await detail(12,[8],null,false)).items.find(i => i.id === 23).unitPrice, null)
+  for (const ids of [[8,9], null]) {
+    assert.deepEqual(source((await detail(11,ids)).items[0]), [41,'PO-A',31,91.25,'外仓备注'])
+    const dirty = await detail(13,ids)
+    for (const id of [24,25]) assert.deepEqual(source(dirty.items.find(i => i.id === id)), hidden)
+    assert.deepEqual(source(dirty.items.find(i => i.id === 26)), [42,'PO-B',null,null,null])
+  }
+  assert.equal((await detail(14,[8,9])).purchaseOrderNo, null)
+  assert.equal((await detail(15,[8])).supplierName, '手工供应商')
+  assert.equal((await detail(16,[8])).purchaseOrderNo, 'PO-OLD')
+})
+
+test('采购来源按整页批量核对，列表、关键词、供应商与计数使用相同范围，保留混单本仓行', async t => {
+  const { reader, calls } = inboundPurchaseReader(t)
+  async function list(options, ids = [8]) {
+    calls.length = 0
+    const result = await reader.findAll({ scopeWarehouseIds: ids, ...options })
+    assert.ok(calls.filter(sql => /FROM purchase_orders/.test(sql) && !sql.includes('FROM inbound_tasks t')).length <= 1)
+    return [result.pagination.total, Array.from(result.list, row => [row.id,row.purchaseOrderNo])]
+  }
+  assert.deepEqual(await list({}), [6,[[16,'PO-OLD'],[15,null],[14,null],[13,'PO-B'],[12,'2 单混合'],[11,null]]])
+  assert.deepEqual(await list({ keyword: 'PO-A' }), [0,[]])
+  assert.deepEqual(await list({ keyword: 'PO-A' }, [8,9]), [1,[[11,'PO-A']]])
+  assert.deepEqual(await list({ keyword: '混合' }), [1,[[12,'2 单混合']]])
+  assert.deepEqual(await list({ supplierId: 1 }), [0,[]])
+  assert.deepEqual(await list({ supplierId: 2, pageSize: 1 }), [2,[[13,'PO-B']]])
+  assert.deepEqual(await list({ keyword: 'IT11' }), [1,[[11,null]]])
+  assert.deepEqual(await list({ keyword: 'PO-OLD' }), [1,[[16,'PO-OLD']]])
+  assert.deepEqual(await list({ keyword: 'IT' }, []), [0,[]])
+})
+
+test('已移出的采购来源按事件历史核对，不借当前收货头透出原单和仓名', async t => {
+  const { detail, calls } = inboundPurchaseReader(t)
+  const { timeline } = await detail(13, [8])
+  assert.equal(timeline.length, 5)
+  assert.doesNotMatch(JSON.stringify(timeline), /PO-A|外仓/)
+  assert.equal(timeline.find(e => e.id === 4).payload.receivedQty, 3)
+  assert.equal(timeline.find(e => e.id === 5).payload.purchaseOrderNo, 'PO-OLD')
+  assert.ok(calls.filter(sql => sql.includes('FROM purchase_orders')).length <= 1)
+  const both = (await detail(13, [8,9])).timeline
+  assert.equal(both.find(e => e.id === 1).payload.warehouseName, '外仓')
+  assert.equal(both.find(e => e.id === 2).payload.purchaseOrderId, 41)
+  assert.match(both.find(e => e.id === 2).description, /PO-A/)
+})
+
+test('待上架保留条码、收货号和数量，来源采购号按相同范围批量核实', async () => {
+  let reads = 0
+  const reader = inboundPrintReader({ async query(sql, args) {
+    // 仅检查清单投影，不执行超时刷新，也不连接任何业务库。
+    if (sql.startsWith('UPDATE inventory_containers c')) return [{ affectedRows: 0 }]
+    assert.match(sql, /^SELECT /)
+    if (sql.includes('FROM inventory_containers c')) {
+      assert.match(sql, /c\.transfer_order_id IS NULL AND c\.warehouse_id = t\.warehouse_id/)
+      return [[41,42].map((id, index) => ({
+        id, barcode: 'BOX'+id, warehouse_id: 8, task_no: 'IT'+id, remaining_qty: 2,
+        purchase_order_id: id, purchase_order_no: index ? 'PO-B' : 'PO-A',
+      }))]
+    }
+    assert.match(sql, /FROM purchase_orders po/)
+    reads++
+    return [[{ id: 42, order_no: 'PO-B' }, ...(args.flat().includes(9) ? [{ id: 41, order_no: 'PO-A' }] : [])]]
+  } })
+  const own = await reader.listAllPendingPutawayContainers([8])
+  assert.deepEqual(Array.from(own, r => [r.barcode,r.taskNo,r.qty,r.purchaseOrderNo]), [['BOX41','IT41',2,null],['BOX42','IT42',2,'PO-B']])
+  assert.equal((await reader.listAllPendingPutawayContainers([8,9]))[0].purchaseOrderNo, 'PO-A')
+  assert.equal(reads, 2)
+})
 
 test('收货时间线一次核对所有关联任务，整批含异仓、错箱、无效或已清理的任务不返回', async t => {
   const { pool, db } = require('./helpers/changeRecordsActivityScope').activityPrintFixture(t)

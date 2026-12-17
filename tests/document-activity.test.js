@@ -430,6 +430,16 @@ test('采退业务事件沿用进度已核仓库任务，不回流跨仓任务�
   assert.doesNotMatch(JSON.stringify(result), /他仓|错误方向/)
 })
 
+test('收货进度只传展示列，不能通过活动读取采购单价、原单行或内部备注', async () => {
+  const { buildProgress } = progressReader({ query: async () => [[]] })
+  const product = { productCode: 'P', articleNumber: 'A', spec: 'S', productName: '商品', color: '白', unit: '件' }
+  const item = { ...product, orderedQty: 4, receivedQty: 3.1, putawayQty: 1.2, purchaseItemId: 9, unitPrice: 32, remark: '采购备注', unexpected: '未来字段' }
+  const { sections } = await buildProgress('inbound', 11, { status: 3, items: [item] }, { warehouseIds: [8] })
+  const progress = sections.find(s => s.group === 'progress')
+  assert.deepEqual({ ...progress.rows[0] }, { ...product, orderedQty: 4, receivedQty: 3.1, putawayQty: 1.2, waitingQty: 1.9 })
+  assert.deepEqual(Object.keys(progress.rows[0]).sort(), Array.from(progress.columns, c => c.key).sort())
+})
+
 for (const [type, id] of [['inbound', 11], ['sale-return', 13]]) {
   test(`${type} 原办理记录、现存实物和打印历史分别核仓，往返调拨不能带出他仓记录`, async t => {
     const { db, pool } = require('./helpers/changeRecordsActivityScope').activityPrintFixture(t)

@@ -128,7 +128,14 @@ async function buildProgress(type, id, doc, user) {
     sections.push(section('progress', '关联收货订单', [['taskNo', '收货单号'], ['state', '当前状态']], (doc.inboundTasks || []).map(t => ({ ...t, state: t.receiptStatus?.label || ({ 1: '待收货', 2: '收货中', 3: '待上架', 4: '已完成', 5: '已取消' })[t.status] }))))
   }
   if (type === 'inbound') {
-    sections.push(section('progress', '收货 → 上架', [...identity, ['orderedQty', '应到数量'], ['receivedQty', '已收数量'], ['putawayQty', '已上架数量'], ['waitingQty', '未上架数量']], items.map(i => ({ ...i, waitingQty: Math.max(0, difference(i.receivedQty, i.putawayQty)) }))))
+    // 活动按收货权限开放，不能把详情中按采购权限单独处理的价格或来源字段随行透传。
+    const columns = [...identity, ['orderedQty', '应到数量'], ['receivedQty', '已收数量'], ['putawayQty', '已上架数量'], ['waitingQty', '未上架数量']]
+    const rows = items.map(item => ({
+      ...Object.fromEntries(identity.map(([key]) => [key, item[key]])),
+      orderedQty: item.orderedQty, receivedQty: item.receivedQty, putawayQty: item.putawayQty,
+      waitingQty: Math.max(0, difference(item.receivedQty, item.putawayQty)),
+    }))
+    sections.push(section('progress', '收货 → 上架', columns, rows))
     sections.push(...await containerSections('c.inbound_task_id=?', [id], doc.status, user?.warehouseIds))
   }
   if (type === 'sale-return') {

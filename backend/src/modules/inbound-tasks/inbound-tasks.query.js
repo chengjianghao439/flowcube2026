@@ -25,6 +25,7 @@ const {
 } = require('./inbound-tasks.status')
 const { EXPIRE_MESSAGE, CLIENT_OFFLINE_MESSAGE } = require('../print-jobs/print-jobs.status')
 const { EFFECTIVE_ASSIGNED_QTY_SQL } = require('./inbound-tasks.short-receipt')
+const { inboundPurchaseFilter, filterInboundPurchaseRefs } = require('./inbound-purchase-visibility')
 
 // 收货任务关联贯穿条码历史，当前可操作的容器另按仓库和调拨归属筛选。
 const AT_RECEIVING_WAREHOUSE = 'c.transfer_order_id IS NULL AND c.warehouse_id = t.warehouse_id'
@@ -348,19 +349,10 @@ async function loadInboundRecentPrintJobs(taskId, thresholds = DEFAULT_INBOUND_T
 
 async function findAll({ page = 1, pageSize = 20, keyword = '', status = null, productId = null, warehouseId = null, operatorId = null, startDate = null, endDate = null, remark = null, supplierId = null, submittedOnly = false, scopeWarehouseIds = null }) {
   const { page: currentPage, pageSize: ps, offset } = normalizePagination({ page, pageSize })
-  const conds = ['t.deleted_at IS NULL']
-  const params = []
+  const { conds, params } = inboundPurchaseFilter({ keyword, supplierId, scopeWarehouseIds })
+  conds.push('t.deleted_at IS NULL')
   if (submittedOnly) {
     conds.push('t.submitted_at IS NOT NULL')
-  }
-  if (keyword) {
-    const like = `%${keyword}%`
-    conds.push('(t.task_no LIKE ? OR t.purchase_order_no LIKE ?)')
-    params.push(like, like)
-  }
-  if (supplierId) {
-    conds.push('EXISTS (SELECT 1 FROM inbound_task_items iti JOIN purchase_orders po ON po.id = iti.purchase_order_id WHERE iti.task_id = t.id AND po.supplier_id = ?)')
-    params.push(supplierId)
   }
   if (status) {
     const statusList = Array.isArray(status) ? status : [status]
@@ -394,7 +386,7 @@ async function findAll({ page = 1, pageSize = 20, keyword = '', status = null, p
     `SELECT COUNT(*) AS total FROM inbound_tasks t WHERE ${where}`,
     params,
   )
-  const list = rows.map(fmtTask)
+  const { tasks: list } = await filterInboundPurchaseRefs(pool, scopeWarehouseIds, { tasks: rows.map(fmtTask) })
   const thresholds = await getInboundClosureThresholds()
   const summaryMap = await loadInboundTaskClosureSummary(list.map(item => item.id), thresholds, pool, scopeWarehouseIds)
   return {
@@ -415,11 +407,11 @@ async function findById(id, scopeWarehouseIds = null, conn = pool) {
   // 多单位（文档03 Phase4b）：带出该商品的主辅助单位 + 换算率，供 PDA 收货「按箱快捷录入」
   // （率由系统给定、现场不可改；配了辅助单位才有值，否则 null 走原逐件录入）。取 sort_order 最靠前的辅助单位。
   const [items] = await conn.query(
-    `SELECT iti.*, p.barcode AS product_barcode, poi.unit_price, poi.remark AS purchase_item_remark,
+    `SELECT iti.*, p.barcode AS product_barcode, poi.order_id AS linked_order_id, poi.unit_price, poi.remark AS purchase_item_remark,
             pu.unit_name AS box_unit, pu.conversion_rate AS box_rate
      FROM inbound_task_items iti
      LEFT JOIN product_items p ON p.id = iti.product_id
-     LEFT JOIN purchase_order_items poi ON poi.id = iti.purchase_item_id
+     LEFT JOIN purchase_order_items poi ON poi.id = iti.purchase_item_id AND poi.product_id = iti.product_id
      LEFT JOIN product_units pu ON pu.id = (
        SELECT pu2.id FROM product_units pu2
        WHERE pu2.product_id = iti.product_id AND pu2.is_base = 0 AND pu2.is_active = 1
@@ -427,7 +419,6 @@ async function findById(id, scopeWarehouseIds = null, conn = pool) {
      WHERE iti.task_id = ?`,
     [id],
   )
-  const formattedItems = items.map(fmtItem)
   const thresholds = await getInboundClosureThresholds()
   const summaryMap = await loadInboundTaskClosureSummary([id], thresholds, conn, scopeWarehouseIds)
   const timeline = await loadInboundTimeline(id, conn, scopeWarehouseIds)
@@ -448,7 +439,8 @@ async function findById(id, scopeWarehouseIds = null, conn = pool) {
       ORDER BY j.id ASC`,
     [id],
   )
-  const taskWithClosure = buildTaskWithClosure(task, formattedItems, summaryMap.get(id), timeline, recentPrintJobs, thresholds)
+  const visible = await filterInboundPurchaseRefs(conn, scopeWarehouseIds, { tasks: [task], items, events: timeline })
+  const taskWithClosure = buildTaskWithClosure(visible.tasks[0], visible.items.map(fmtItem), summaryMap.get(id), visible.events, recentPrintJobs, thresholds)
   taskWithClosure.awaitingPrintJobIds = awaitingRows.map(r => Number(r.id))
   return taskWithClosure
 }
@@ -666,7 +658,7 @@ async function listAllPendingPutawayContainers(scopeWarehouseIds = null) {
   const [rows] = await pool.query(
     `SELECT c.id, c.barcode, c.product_id, c.warehouse_id, c.remaining_qty, c.created_at,
             c.putaway_deadline_at, c.putaway_flagged_overdue, c.is_overdue, c.inbound_task_id,
-            t.task_no, t.purchase_order_no, t.warehouse_name
+            t.task_no, t.purchase_order_id, t.purchase_order_no, t.warehouse_name
      FROM inventory_containers c
      INNER JOIN inbound_tasks t ON t.id = c.inbound_task_id
      WHERE c.status = ? AND c.deleted_at IS NULL AND (c.is_legacy = 0 OR c.is_legacy IS NULL)
@@ -674,7 +666,10 @@ async function listAllPendingPutawayContainers(scopeWarehouseIds = null) {
      ORDER BY c.created_at ASC`,
     [CONTAINER_STATUS.PENDING_PUTAWAY, ...scope.params],
   )
-  return rows.map(r => ({
+  const { tasks } = await filterInboundPurchaseRefs(pool, scopeWarehouseIds, {
+    tasks: rows.map(r => ({ purchaseOrderId: r.purchase_order_id, purchaseOrderNo: r.purchase_order_no })),
+  })
+  return rows.map((r, index) => ({
     id: r.id,
     barcode: r.barcode,
     productId: r.product_id,
@@ -685,7 +680,7 @@ async function listAllPendingPutawayContainers(scopeWarehouseIds = null) {
     isOverdue: !!Number(r.is_overdue ?? r.putaway_flagged_overdue),
     inboundTaskId: r.inbound_task_id,
     taskNo: r.task_no,
-    purchaseOrderNo: r.purchase_order_no,
+    purchaseOrderNo: tasks[index].purchaseOrderNo,
     warehouseName: r.warehouse_name,
   }))
 }
