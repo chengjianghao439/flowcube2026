@@ -48,7 +48,7 @@ async function heartbeatClient(info: ClientInfo) {
 async function claimClientJobs(info: ClientInfo): Promise<ClaimedJob[]> {
   const res = await apiClient.post<ClaimedJob[]>(
     '/print-jobs/claim-client',
-    { limit: 3 },
+    { limit: 1 },
     clientConfig(info),
   )
   return Array.isArray(res) ? res : []
@@ -119,6 +119,7 @@ export default function DesktopPrintClientBridge() {
     let heartbeatBusy = false
     let claimRerunRequested = false
     let version = 0
+    let connectionVersion = 0
     let paused = false
     let cachedInfo: ClientInfo | null = null
     let localReadFailures = 0
@@ -190,17 +191,27 @@ export default function DesktopPrintClientBridge() {
           heartbeatTimer = window.setInterval(() => { void sendHeartbeat() }, 20_000)
         }
         const info = cachedInfo
-        const jobs = await claimClientJobs(info)
-        claimBackoffIdx = jobs.length ? 0 : Math.min(claimBackoffIdx + 1, delays.length - 1)
-        for (const job of jobs) {
-          // 失效或切换绑定后，不再把旧批次的下一张提交给操作系统。
-          if (cancelled || paused || generation !== version) break
-          try {
-            await printClaimedJob(info, job)
-          } catch (error) {
-            handleCredentialError(error, generation)
+        let processed = 0
+        // 长作业期间后续标签留在服务端。保持每轮三件的处理上限，回执结束后再领下一件。
+        while (processed < 3 && !cancelled && !paused && generation === version) {
+          const connection = connectionVersion
+          claimRerunRequested = false
+          const jobs = await claimClientJobs(info)
+          if (!jobs.length) break
+          for (const job of jobs) {
+            // 复联前的响应可能已被回收。已交给 RAW 的任务只处理原回执。
+            if (cancelled || paused || generation !== version || connection !== connectionVersion) return
+            processed++
+            try {
+              await printClaimedJob(info, job)
+            } catch (error) {
+              handleCredentialError(error, generation)
+              claimBackoffIdx = 0
+              return
+            }
           }
         }
+        claimBackoffIdx = processed ? 0 : Math.min(claimBackoffIdx + 1, delays.length - 1)
       } catch (error) {
         handleCredentialError(error, generation)
         claimBackoffIdx = Math.min(claimBackoffIdx + 1, delays.length - 1)
@@ -245,6 +256,7 @@ export default function DesktopPrintClientBridge() {
     const onOnline = () => {
       if (!cachedInfo) return reconnect()
       // 已绑定电脑在长批次中恢复联网时，保留独立心跳与在途任务。
+      connectionVersion++
       void sendHeartbeat()
       requestPoll()
     }

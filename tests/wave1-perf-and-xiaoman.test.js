@@ -53,6 +53,100 @@ test('claimClientJobs 无待打任务时无锁快返 []，不开事务也不写 
   assert.equal(queries.some(sql => sql.includes('FOR UPDATE') || sql.includes('UPDATE print_clients')), false)
 })
 
+// 只放行一条连接，走真实的任务查询、结果格式化和获取超时逻辑。
+function singleConnectionClaim(fault) {
+  const { boundPoolAcquisition } = require('../backend/src/utils/boundedPool')
+  const events = []
+  const rows = [42, 43].map(id => ({ id, copies: 1, content: '^XA^XZ', content_bytes: 6, status: 0 }))
+  let held = false
+  let waiting
+  const conn = {
+    async beginTransaction() { events.push('begin') },
+    async commit() { events.push('commit') },
+    async rollback() { events.push('rollback') },
+    release() {
+      held = false
+      if (waiting) { const resume = waiting; waiting = null; resume(conn) }
+    },
+    async query(sql, params) {
+      if (sql.includes('SELECT client_id FROM print_clients')) return [[{ client_id: 'pc-1' }]]
+      if (sql.includes('UPDATE print_clients')) return [{ affectedRows: 1 }]
+      if (sql.includes('SELECT j.id') && !sql.includes('j.ack_token')) return [rows]
+      if (sql.includes('UPDATE print_jobs')) {
+        const row = rows.find(r => r.id === params[5])
+        Object.assign(row, { status: params[0], ack_token: params[1] })
+        return [{ affectedRows: 1 }]
+      }
+      if (sql.includes('SELECT j.*')) {
+        events.push('read')
+        if (fault === 'read') throw Error('content unavailable')
+        if (fault === 'missing') return [rows.slice(0, 1)]
+        if (fault === 'duplicate') return [[rows[0], rows[0]]]
+        if (fault === 'token') return [[rows[0], { ...rows[1], ack_token: 'changed' }]]
+        if (fault === 'state') return [[rows[0], { ...rows[1], status: 3 }]]
+        return [rows]
+      }
+      assert.match(sql, /package_label_invalidated_at IS NULL/)
+      assert.match(sql, /status\s*=\s*\?/)
+      assert.match(sql, /claimed_client_id\s*=\s*\?/)
+      assert.match(sql, /claimed_credential_hash\s*=\s*\?/)
+      assert.match(sql, /pc.revoked_at IS NULL/)
+      assert.equal(params[0], 1)
+      assert.deepEqual(Array.from(params[2]), [42, 43])
+      assert.match(sql, /expires_at > NOW\(\)/)
+      events.push('verify')
+      if (fault === 'verify') throw Error('verification unavailable')
+      if (fault === 'revoked') return [rows.slice(1)]
+      if (fault === 'reclaimed') return [[{ ...rows[0], ack_token: 'new-claim' }, rows[1]]]
+      return [rows]
+    },
+  }
+  const pool = boundPoolAcquisition({
+    async getConnection() {
+      if (held) return new Promise(resolve => { waiting = resolve })
+      held = true
+      return conn
+    },
+  }, { timeoutMs: 25, warnCooldownMs: Infinity })
+  const deps = {
+    '../../config/db': { pool },
+    '../../utils/warehouseScope': { scopeFilter: () => ({ sql: '', params: [] }) },
+    '../../engine/containerEngine': { CONTAINER_STATUS: { VOID: 3 } }, '../../engine/inventoryEngine': {},
+    '../../utils/runtimeLifecycle': {}, '../../utils/runtimeStats': {}, '../../utils/tx': {},
+    '../../utils/inboundThresholds': {}, '../../utils/pagination': {}, '../../utils/logger': {},
+    '../printers/print-client-auth': { requireClientIdentity: x => x },
+  }
+  for (const name of ['status', 'helpers', 'query', 'dispatch']) {
+    deps['./print-jobs.' + name] = loadCommonJs('backend/src/modules/print-jobs/print-jobs.' + name + '.js', deps)
+  }
+  const claim = () => deps['./print-jobs.dispatch'].claimClientJobs({ identity: { clientId: 'pc-1', credentialHash: 'a'.repeat(64) } })
+  return { claim, events, rows, held: () => held }
+}
+
+test('打印领取只用原连接准备任务并在提交后复核，作废或换令牌的单项不再下发', async () => {
+  for (const fault of [null, 'revoked', 'reclaimed']) {
+    const fixture = singleConnectionClaim(fault)
+    const jobs = await fixture.claim()
+    assert.deepEqual(Array.from(jobs, j => j.id), fault ? [43] : [42, 43])
+    for (const job of jobs) {
+      assert.ok(job.ackToken)
+      assert.equal(job.ackToken, fixture.rows.find(r => r.id === job.id).ack_token)
+    }
+    assert.deepEqual(fixture.events, ['begin', 'read', 'commit', 'verify'])
+    assert.equal(fixture.held(), false)
+  }
+})
+
+test('打印领取读取不完整时整批回滚，提交后复核异常不伪造回滚', async () => {
+  for (const fault of ['read', 'missing', 'duplicate', 'token', 'state', 'verify']) {
+    const fixture = singleConnectionClaim(fault)
+    const error = { read: /content unavailable/, verify: /verification unavailable/ }[fault]
+    await assert.rejects(fixture.claim(), error || { code: 'PRINT_JOB_STATE_CONFLICT' })
+    assert.deepEqual(fixture.events, fault === 'verify' ? ['begin', 'read', 'commit', 'verify'] : ['begin', 'read', 'rollback'])
+    assert.equal(fixture.held(), false)
+  }
+})
+
 test('pdaSession.js 对同一设备 30s 内节流 last_seen_at 写入，首次写 2 次，二次跳过', async () => {
   const queries = []
   const { pdaSessionRequired } = loadCommonJs('backend/src/middleware/pdaSession.js', {

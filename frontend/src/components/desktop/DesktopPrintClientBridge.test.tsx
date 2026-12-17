@@ -101,8 +101,9 @@ test('三份标签以单份内容和份数提交，携带工作站凭据完成�
   expect(print).toHaveBeenCalledExactlyOnceWith({ printerName: job.printerName, content: raw, copies: 3 })
   expect(requests().map(({ url, method, body }) => ({ url, method, body }))).toEqual([
     { url: `${origin}/api/printers/client-heartbeat`, method: 'post', body: { hostname: 'test-only' } },
-    { url: `${origin}/api/print-jobs/claim-client`, method: 'post', body: { limit: 3 } },
+    { url: `${origin}/api/print-jobs/claim-client`, method: 'post', body: { limit: 1 } },
     { url: `${origin}/api/print-jobs/${job.id}/complete-client`, method: 'post', body: { ackToken: job.ackToken } },
+    { url: `${origin}/api/print-jobs/claim-client`, method: 'post', body: { limit: 1 } },
   ])
   for (const { config } of requests()) {
     expect(config.headers.get('X-Client-Id')).toBe('test-client')
@@ -137,6 +138,7 @@ test('本机 RAW 错误使用本次令牌标记失败', async () => {
 test('提交后核销网络失败只重试回执，不补打也不改报失败', async () => {
   await run({ copies: 2 }, 'network')
   expect(print).toHaveBeenCalledTimes(1)
+  expect(reports('claim')).toHaveLength(1)
   expect(reports('complete').map(({ url, body }) => ({ url, body }))).toEqual(Array.from({ length: 3 }, () => ({
     url: `${origin}/api/print-jobs/${job.id}/complete-client`, body: { ackToken: job.ackToken },
   })))
@@ -258,6 +260,129 @@ test('长批次出纸期间网络恢复，心跳持续且不重领同一批次',
   await act(async () => { finish() })
   expect(print).toHaveBeenCalledTimes(1)
   expect(reports('complete')).toHaveLength(1)
+})
+
+test('首件耗时 150 秒，断网后失联回收，复联不把已经回收的旧任务交给 RAW', async () => {
+  const queue = [123, 124, 125]
+  const active = new Set<number>()
+  const recovered: number[] = []
+  const completed: number[] = []
+  const sentAfterRecovery: number[] = []
+  let online = true
+  print.mockImplementation(({ content }) => {
+    const id = Number(content.match(/\^FD(\d+)/)[1])
+    if (!active.has(id)) sentAfterRecovery.push(id)
+    if (id === 123) return new Promise<void>(resolve => setTimeout(resolve, 150_000))
+  })
+  transport.mockImplementation(async config => {
+    if (!online) throw new AxiosError('Network Error', 'ERR_NETWORK', config)
+    let data: unknown = []
+    if (config.url === '/print-jobs/claim-client') {
+      const { limit } = JSON.parse(String(config.data))
+      data = queue.splice(0, limit).map(id => {
+        active.add(id)
+        return { ...job, id, copies: id === 123 ? 100 : 1, content: `^XA^FD${id}^FS^XZ`, ackToken: `claim-${id}` }
+      })
+    } else if (config.url?.endsWith('/complete-client')) {
+      const id = Number(config.url.split('/')[2])
+      if (!active.delete(id)) throw rejectResponse(config, 409, 'PRINT_JOB_STATE_CONFLICT')
+      completed.push(id)
+    }
+    return { config, status: 200, statusText: 'OK', headers: {}, data: { success: true, data } }
+  })
+  await act(async () => root.render(<DesktopPrintClientBridge />))
+  online = false
+  await act(async () => { await vi.advanceTimersByTimeAsync(125_000) })
+  // 领取和最近心跳均已超过服务端默认 120 秒，模拟清扫所有已领取项。
+  recovered.push(...active)
+  active.clear()
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(10_000)
+    online = true
+    window.dispatchEvent(new Event('online'))
+    await vi.advanceTimersByTimeAsync(15_000)
+  })
+  expect(sentAfterRecovery).toEqual([])
+  expect(recovered).toEqual([123])
+  expect(completed).toEqual([124, 125])
+  expect(print.mock.calls.map(([p]) => p.content)).toEqual([123, 124, 125].map(id => `^XA^FD${id}^FS^XZ`))
+  expect(reports('complete').map(r => r.body)).toEqual([123, 124, 125].map(id => ({ ackToken: `claim-${id}` })))
+  expect(reports('fail')).toHaveLength(0)
+  expect(reports('claim').map(r => r.body)).toEqual([{ limit: 1 }, { limit: 1 }, { limit: 1 }])
+})
+
+test('网络恢复前发出的领取请求迟到时丢弃旧结果，立即重新查询', async () => {
+  let finish!: () => void
+  let claimed = false
+  transport.mockImplementation(async config => {
+    let data: unknown = []
+    if (config.url === '/print-jobs/claim-client' && !claimed) {
+      claimed = true
+      await new Promise<void>(resolve => { finish = resolve })
+      data = [job]
+    }
+    return { config, status: 200, statusText: 'OK', headers: {}, data: { success: true, data } }
+  })
+  await act(async () => root.render(<DesktopPrintClientBridge />))
+  await act(async () => {
+    window.dispatchEvent(new Event('online'))
+    finish()
+  })
+  expect(print).not.toHaveBeenCalled()
+  expect(reports('complete')).toHaveLength(0)
+  expect(reports('fail')).toHaveLength(0)
+  expect(reports('claim')).toHaveLength(2)
+})
+
+test.each(['claim', 'printing'] as const)('桥接在 %s 阶段卸载后停止轮询和送印，已发出的 RAW 只处理原回执', async stage => {
+  let finish!: () => void
+  const pending = new Promise<void>(resolve => { finish = resolve })
+  if (stage === 'printing') print.mockReturnValueOnce(pending)
+  transport.mockImplementation(async config => {
+    let data: unknown = []
+    if (config.url === '/print-jobs/claim-client') {
+      if (stage === 'claim') await pending
+      data = [job]
+    }
+    return { config, status: 200, statusText: 'OK', headers: {}, data: { success: true, data } }
+  })
+  await act(async () => root.render(<DesktopPrintClientBridge />))
+  await act(async () => root.render(null))
+  await act(async () => {
+    finish()
+    triggerPrintPoll()
+    window.dispatchEvent(new Event('online'))
+    window.dispatchEvent(new CustomEvent(PRINT_CLIENT_REGISTERED_EVENT))
+    await vi.advanceTimersByTimeAsync(180_000)
+  })
+  expect(print).toHaveBeenCalledTimes(stage === 'claim' ? 0 : 1)
+  expect(reports('complete')).toHaveLength(stage === 'claim' ? 0 : 1)
+  expect(reports('fail')).toHaveLength(0)
+  expect(reports('claim')).toHaveLength(1)
+  expect(requests().filter(r => r.url.endsWith('/client-heartbeat'))).toHaveLength(1)
+})
+
+test('每轮最多三件，逐件完成后领取，有任务等 4 秒，空轮退避到 8 和 15 秒', async () => {
+  const start = Date.now()
+  const claimTimes: number[] = []
+  const queue = [123, 124, 125, 126]
+  transport.mockImplementation(async config => {
+    let data: unknown = []
+    if (config.url === '/print-jobs/claim-client') {
+      claimTimes.push(Date.now() - start)
+      const { limit } = JSON.parse(String(config.data))
+      data = queue.splice(0, limit).map(id => ({ ...job, id }))
+    }
+    return { config, status: 200, statusText: 'OK', headers: {}, data: { success: true, data } }
+  })
+  await act(async () => root.render(<DesktopPrintClientBridge />))
+  expect(requests().slice(1).map(r => r.config.url)).toEqual([123, 124, 125].flatMap(id => [
+    '/print-jobs/claim-client', `/print-jobs/${id}/complete-client`,
+  ]))
+  await act(async () => { await vi.advanceTimersByTimeAsync(31_000) })
+  expect(claimTimes).toEqual([0, 0, 0, 4000, 4000, 8000, 16_000, 31_000])
+  expect(print).toHaveBeenCalledTimes(4)
+  expect(requests().filter(r => r.url.endsWith('/client-heartbeat'))).toHaveLength(2)
 })
 
 test('本机信息持续不可读时退避，恢复后单次领取，无误报未绑定', async () => {

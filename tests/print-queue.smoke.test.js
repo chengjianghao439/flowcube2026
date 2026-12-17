@@ -48,6 +48,56 @@ async function main() {
       }
     })
 
+    await check('领取内容读取失败时仍可重领，提交后被回收的任务不下发', async () => {
+      const first = await createJob()
+      const second = await createJob()
+      const acquire = appPool.getConnection
+      let injectReadFailure = true
+      appPool.getConnection = async (...args) => {
+        const conn = await acquire.apply(appPool, args)
+        let readBatch = false
+        return new Proxy(conn, { get(target, key) {
+          if (key === 'query') return async (sql, params) => {
+            if (String(sql).includes('SELECT j.*') && params?.includes(first.id)) {
+              readBatch = true
+              if (injectReadFailure) throw new Error('injected print content read failure')
+            }
+            return target.query(sql, params)
+          }
+          if (key === 'commit') return async () => {
+            await target.commit()
+            if (readBatch) {
+              // 模拟刚解除事务锁时，另一条连接已经将本批第一件收回。
+              const [result] = await pool.query(
+                'UPDATE print_jobs SET status=3, ack_token=NULL WHERE id=? AND status=1', [first.id],
+              )
+              assert.equal(result.affectedRows, 1)
+            }
+          }
+          return typeof target[key] === 'function' ? target[key].bind(target) : target[key]
+        } })
+      }
+      try {
+        await assert.rejects(claim(), /injected print content read failure/)
+        for (const { id } of [first, second]) {
+          const row = await state(id)
+          assert.equal(row.status, 0)
+          assert.equal(row.ack_token, null)
+        }
+        injectReadFailure = false
+        const batch = await claim()
+        assert.equal((await state(first.id)).status, 3)
+        assert.ok(!batch.some(j => j.id === first.id))
+        const retained = batch.find(j => j.id === second.id)
+        assert.ok(retained?.ackToken)
+        assert.equal((await state(second.id)).ack_token, retained.ackToken)
+        assert.equal((await post(`/api/print-jobs/${second.id}/complete-client`, { ackToken: retained.ackToken })).status, 200)
+        assert.equal((await state(second.id)).status, 2)
+      } finally {
+        appPool.getConnection = acquire
+      }
+    })
+
     await check('缺少本次令牌的失败回执拒绝，正确令牌可失败并重试', async () => {
       const job = await createJob(); const a = (await claim()).find(j => j.id === job.id)
       const missing = await post(`/api/print-jobs/${job.id}/fail-client`, { errorMessage: 'missing token' })
