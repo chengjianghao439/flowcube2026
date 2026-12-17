@@ -151,13 +151,21 @@ async function getProfitAnalysisExportPayload(query) {
   }
 }
 
+/** 采销明细按创建时间筛选，可仅指定起日或止日。 */
+function tradeDateScope(query) {
+  const start = String(query.startDate ?? '').trim()
+  const end = String(query.endDate ?? '').trim()
+  if (start && end) return `${start} 至 ${end}`
+  if (start) return `自 ${start} 起`
+  return end ? `截至 ${end}` : '全部期间'
+}
+
 /** 商品/客户销售明细导出 */
 async function getSaleTradeExportPayload(query = {}) {
   const data = await reportsService.querySaleTrade(query, { forExport: true })
-  const dateScope = query.startDate || query.endDate ? `${query.startDate || '起始'} 至 ${query.endDate || '至今'}` : '全部期间'
   const summaryRows = [
-    ['报表类型', '商品销售明细与客户分布（不含已取消）'],
-    ['统计期间', dateScope],
+    ['报表类型', Number(query.status) === 5 ? '商品销售明细与客户分布（仅含已取消）' : '商品销售明细与客户分布（不含已取消）'],
+    ['统计期间', tradeDateScope(query)],
     ['单据数 / 明细行', `${data.summary.orderCount} 单 / ${data.summary.lineCount} 行`],
     ['销售总数量（已出库）', `${data.summary.totalQty}（已出库 ${data.summary.completedQty}）`],
     ['销售总金额（已出库）', `${data.summary.totalAmount.toFixed(2)}（已出库 ${data.summary.completedAmount.toFixed(2)}）`],
@@ -288,10 +296,9 @@ async function getSaleTradeExportPayload(query = {}) {
 /** 商品/供应商采购明细导出 */
 async function getPurchaseTradeExportPayload(query = {}) {
   const data = await reportsService.queryPurchaseTrade(query, { forExport: true })
-  const dateScope = query.startDate || query.endDate ? `${query.startDate || '起始'} 至 ${query.endDate || '至今'}` : '全部期间'
   const summaryRows = [
-    ['报表类型', '商品采购明细与供应商分布（不含已取消）'],
-    ['统计期间', dateScope],
+    ['报表类型', Number(query.status) === 4 ? '商品采购明细与供应商分布（仅含已取消）' : '商品采购明细与供应商分布（不含已取消）'],
+    ['统计期间', tradeDateScope(query)],
     ['单据数 / 明细行', `${data.summary.orderCount} 单 / ${data.summary.lineCount} 行`],
     ['采购总数量（已收货）', `${data.summary.totalQty}（已收货 ${data.summary.completedQty}）`],
     ['采购总金额（已收货）', `${data.summary.totalAmount.toFixed(2)}（已收货 ${data.summary.completedAmount.toFixed(2)}）`],

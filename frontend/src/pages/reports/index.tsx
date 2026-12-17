@@ -255,7 +255,7 @@ export default function ReportsPage() {
                     {!!purchaseQ.data.byMonth.length && <MonthlyAmountChart rows={purchaseQ.data.byMonth} label="采购金额" />}
                   </div>
                   <div className="rounded-lg border border-border bg-card p-5">
-                    <h3 className="mb-4 text-card-title">供应商排名 Top 10</h3>
+                    <h3 className="mb-4 text-card-title">供应商排名 Top 20</h3>
                     <DataTable
                       columns={[
                         rankColumn(),
@@ -358,7 +358,7 @@ export default function ReportsPage() {
                     {!!saleQ.data.byMonth.length && <MonthlyAmountChart rows={saleQ.data.byMonth} label="销售金额" />}
                   </div>
                   <div className="rounded-lg border border-border bg-card p-5">
-                    <h3 className="mb-4 text-card-title">客户销售排名 Top 10</h3>
+                    <h3 className="mb-4 text-card-title">客户销售排名 Top 20</h3>
                     <DataTable
                       columns={[
                         rankColumn(),
@@ -371,7 +371,17 @@ export default function ReportsPage() {
                       rowKey="rank"
                       emptyText="暂无数据"
                       onRowDoubleClick={canOpenWorkbenchPath('/sale', can)
-                        ? row => openDrillPath(`/sale?keyword=${encodeURIComponent(row.customerName)}&${buildRangeSuffix()}`, `销售·${row.customerName}`)
+                        ? row => {
+                          const params = new URLSearchParams()
+                          if (row.customerId) {
+                            params.set('customerId', String(row.customerId))
+                            params.set('customerName', row.customerName)
+                          } else if (row.customerName) {
+                            // 兼容旧服务或无客户 ID 的历史记录。
+                            params.set('keyword', row.customerName)
+                          } else return
+                          openDrillPath(`/sale?${params.toString()}&${buildRangeSuffix()}`, `销售·${row.customerName}`)
+                        }
                         : undefined}
                     />
                   </div>

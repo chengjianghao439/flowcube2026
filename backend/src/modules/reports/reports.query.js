@@ -96,7 +96,7 @@ async function fetchSaleStatsRows({ startDate, endDate, scopeWarehouseIds = null
   )
 
   const byCustomer = await fetchMany(
-    `SELECT o.customer_name,
+    `SELECT o.customer_id, o.customer_name,
             COUNT(*) AS order_count,
             SUM(o.total_amount) AS total_amount
      FROM sale_orders o

@@ -20,7 +20,7 @@ interface PurchaseStats {
 }
 interface SaleStats {
   byMonth: { month: string; orderCount: number; totalAmount: number; shippedAmount: number }[]
-  byCustomer: { customerName: string; orderCount: number; totalAmount: number }[]
+  byCustomer: { customerId?: number; customerName: string; orderCount: number; totalAmount: number }[]
   byProduct: ProductStatsRow[]
 }
 export type TurnoverUnavailableReason = 'date_range_required' | 'history_outside_retention' | 'insufficient_movements' | 'stock_history_unavailable'

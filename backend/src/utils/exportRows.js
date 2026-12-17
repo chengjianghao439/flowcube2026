@@ -29,14 +29,14 @@ async function collectExportRows(findPage, query = {}) {
   }
 }
 
-/** Export every bounded page through the same read-only snapshot. */
-async function collectSnapshotExportRows(pool, findPage, query) {
+/** 汇总和明细共用同一个只读快照。读完即释放连接，再生成文件。 */
+async function withExportSnapshot(pool, read) {
   const conn = await pool.getConnection()
   let reusable = true
   try {
     await conn.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ')
     await conn.query('START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY')
-    const result = await collectExportRows(options => findPage(options, conn), query)
+    const result = await read(conn)
     await conn.commit()
     return result
   } catch (error) {
@@ -52,4 +52,8 @@ async function collectSnapshotExportRows(pool, findPage, query) {
   }
 }
 
-module.exports = { collectExportRows, collectSnapshotExportRows, assertExportLimit, EXPORT_MAX_ROWS }
+async function collectSnapshotExportRows(pool, findPage, query) {
+  return withExportSnapshot(pool, conn => collectExportRows(options => findPage(options, conn), query))
+}
+
+module.exports = { collectExportRows, collectSnapshotExportRows, withExportSnapshot, assertExportLimit, EXPORT_MAX_ROWS }

@@ -117,3 +117,131 @@ test('北京午夜及正午写入确切 Excel 日期序列号', async () => {
   assert.equal(ymd(midnight), '2026-07-01')
   assert.equal(ymd('2026-07-01'), '2026-07-01')
 })
+
+// 真实路径负责 SQL、限额及表格生成，夹具只替代 MySQL 并模拟读取期间的并发写入。
+function tradeExport(kind, { initial = 1, detailCount, failRead = false, failRollback = false } = {}) {
+  const { readFileSync } = require('node:fs')
+  const { createRequire } = require('node:module')
+  const { runInNewContext } = require('node:vm')
+  const load = (name, overrides) => {
+    const filename = require.resolve('../backend/src/modules/' + name)
+    const localRequire = createRequire(filename)
+    const module = { exports: {} }
+    runInNewContext(readFileSync(filename, 'utf8'), {
+      module, require: id => overrides[id] ?? localRequire(id),
+    }, { filename })
+    return module.exports
+  }
+  const events = [], reads = []
+  const cancelled = kind === 'Sale' ? 5 : 4
+  let liveCount = initial, snapshot
+  const read = async (sql, params, onConnection) => {
+    if (!sql.trim().startsWith('SELECT')) {
+      events.push(sql)
+      if (sql === 'START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY') snapshot = liveCount
+      return [[]]
+    }
+    reads.push({ sql, params, onConnection })
+    const count = onConnection ? snapshot : liveCount
+    if (sql.includes(' AS line_count')) {
+      liveCount = 0
+      return [[{ order_count: 1, line_count: String(count) }]]
+    }
+    if (failRead) throw new Error('synthetic read error')
+    if (!sql.includes(' AS order_id')) return [[]]
+    const cancelledOnly = sql.includes('o.status = ?') && params.includes(cancelled)
+    return [Array(detailCount ?? count).fill({
+      order_id: 42, product_id: 88, status_name: cancelledOnly ? '已取消' : '草稿',
+      quantity: 1.25, unit_price: 12, amount: 15,
+    })]
+  }
+  const pool = {
+    query: (sql, params) => read(sql, params, false),
+    getConnection: async () => ({
+      query: (sql, params) => read(sql, params, true),
+      commit: async () => events.push('commit'),
+      rollback: async () => { events.push('rollback'); if (failRollback) throw new Error('synthetic rollback error') },
+      release: () => events.push('release'),
+      destroy: () => events.push('destroy'),
+    }),
+  }
+  const reports = load('reports/reports.trade', { '../../config/db': { pool } })
+  const service = load('export/export.analytics', { '../reports/reports.service': reports })
+  return { events, reads, cancelled,
+    run: service['get' + kind + 'TradeExportPayload'],
+    preview: reports['query' + kind + 'Trade'] }
+}
+
+for (const kind of ['Sale', 'Purchase']) {
+  test(kind + ' 导出六个查询同一只读快照，日期及授权范围相同，显式已取消时表头符合明细', async () => {
+    const { run, events, reads, cancelled } = tradeExport(kind)
+    const payload = await run({ status: String(cancelled), scopeWarehouseIds: [11, 12], startDate: '2024-02-29', endDate: '2024-03-01' })
+    assert.deepEqual(events, ['SET TRANSACTION ISOLATION LEVEL REPEATABLE READ', 'START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY', 'commit', 'release'])
+    assert.equal(reads.length, 6)
+    for (const { sql, params, onConnection } of reads) {
+      assert.equal(onConnection, true)
+      assert.equal((sql.match(/\?/g) || []).length, params.length)
+      const scopes = kind === 'Sale' ? [[11, 12], [11, 12]] : [[11, 12]]
+      assert.deepEqual(Array.from(params).slice(0, scopes.length + 3), [...scopes, cancelled, '2024-02-29 00:00:00', '2024-03-01'])
+    }
+    const res = fakeRes()
+    await require('../backend/src/utils/excelExport').exportMultiSheetXlsx(res, payload.filename, payload.sheets)
+    const wb = new ExcelJS.Workbook()
+    await wb.xlsx.load(Buffer.concat(res.chunks))
+    const sheet = wb.worksheets[0]
+    assert.match(sheet.getCell('B1').text, /仅含已取消/)
+    assert.equal(sheet.getCell('B2').text, '2024-02-29 至 2024-03-01')
+    assert.equal(sheet.getCell('B3').text, '1 单 / 1 行')
+    assert.equal(sheet.getCell('D8').text, '已取消')
+  })
+
+  test(kind + ' 导出不接受不可能、丢失或倒置的日期边界，单边过滤和无日期保留', async () => {
+    const { run, reads } = tradeExport(kind)
+    for (const opts of [{startDate: '2026/02/01'}, {endDate: '2026-02-29'}, {startDate: '2026-04-31'},
+      {startDate: '2026-02-02', endDate: '2026-02-01'}]) {
+      await assert.rejects(run(opts), { statusCode: 400, code: 'INVALID_TRADE_DATE_RANGE' })
+    }
+    assert.equal(reads.length, 0)
+    const { run: since, reads: queries } = tradeExport(kind)
+    const data = await since({ startDate: ' 2026-02-01 ', endDate: '', scopeWarehouseIds: [] })
+    assert.ok(queries.every(q => q.sql.includes('1=0') && q.params[0] === '2026-02-01 00:00:00'))
+    assert.match(data.sheets[0].summaryRows[0][1], /不含已取消/)
+    assert.equal(data.sheets[0].summaryRows[1][1], '自 2026-02-01 起')
+    const until = tradeExport(kind)
+    const oldest = await until.run({ endDate: '9999-12-31' })
+    assert.equal(oldest.sheets[0].summaryRows[1][1], '截至 9999-12-31')
+    assert.ok(until.reads.every(q => q.sql.includes('o.created_at <= ?') && q.params[0] === '9999-12-31 23:59:59.999999'))
+    const empty = await tradeExport(kind, {initial: 0}).run({})
+    assert.equal(empty.sheets[0].summaryRows[1][1], '全部期间')
+    assert.equal(empty.sheets[0].rows.length, 0)
+  })
+
+  test(kind + ' 恰好一万行完整，汇总超限只查一次，明细涨超限和滞后缺失均拒绝', async () => {
+    const full = tradeExport(kind, {initial: 10000})
+    assert.equal((await full.run({})).sheets[0].rows.length, 10000)
+    for (const [opts, code, count] of [
+      [{initial: 10001}, 'EXPORT_ROW_LIMIT_EXCEEDED', 1],
+      [{detailCount: 10001}, 'EXPORT_ROW_LIMIT_EXCEEDED', 6],
+      [{detailCount: 0}, 'EXPORT_DATA_CHANGED', 6],
+      [{detailCount: 2}, 'EXPORT_DATA_CHANGED', 6],
+    ]) {
+      const {run, reads, events} = tradeExport(kind, opts)
+      await assert.rejects(run({}), {code})
+      assert.equal(reads.length, count)
+      assert.deepEqual(events.slice(-2), ['rollback', 'release'])
+    }
+  })
+
+  test(kind + ' 导出异常时回滚释放，回滚失败销毁连接并保留首个错误，预览仍按普通限量查询', async () => {
+    for (const failRollback of [true, false]) {
+      const {run, events} = tradeExport(kind, {failRead: true, failRollback})
+      await assert.rejects(run({}), /synthetic read error/)
+      assert.deepEqual(events.slice(2), ['rollback', failRollback ? 'destroy' : 'release'])
+    }
+    const {preview, reads, events} = tradeExport(kind, {initial: 20000})
+    await preview({limit: 500})
+    assert.equal(events.length, 0)
+    assert.ok(reads.every(r => !r.onConnection))
+    assert.equal(reads.at(-1).params.at(-1), 200)
+  })
+}

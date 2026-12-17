@@ -3,9 +3,10 @@ import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter } from 'react-router-dom'
-import { fireEvent, getByRole } from '@testing-library/dom'
+import { fireEvent, getByRole, getByText } from '@testing-library/dom'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
-import { getPurchaseStatsApi } from '@/api/reports'
+import { getPurchaseStatsApi, getSaleStatsApi } from '@/api/reports'
+import { useWorkspaceStore } from '@/store/workspaceStore'
 import { todayYmd } from '@/lib/dateTime'
 import ReportsPage from './index'
 
@@ -16,8 +17,13 @@ vi.mock('@/api/reports', () => ({
   getPurchasePriceTrendApi: vi.fn(),
 }))
 
+const can = vi.hoisted(() => vi.fn(() => true))
+vi.mock('@/hooks/usePermission', () => ({ usePermission: () => ({ can }) }))
+
 let host: HTMLDivElement, root: Root, client: QueryClient
 beforeEach(async () => {
+  can.mockReturnValue(true)
+  vi.spyOn(useWorkspaceStore.getState(), 'addTab').mockReturnValue(false)
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
   vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} })
   vi.mocked(getPurchaseStatsApi).mockReset().mockImplementation(() => new Promise(() => {}))
@@ -25,7 +31,7 @@ beforeEach(async () => {
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   await act(async () => root.render(<MemoryRouter initialEntries={['/reports']}><QueryClientProvider client={client}><ReportsPage /></QueryClientProvider></MemoryRouter>))
 })
-afterEach(() => { act(() => root.unmount()); client.clear(); host.remove(); vi.unstubAllGlobals() })
+afterEach(() => { act(() => root.unmount()); client.clear(); host.remove(); vi.unstubAllGlobals(); vi.restoreAllMocks() })
 
 const dates = () => [...host.querySelectorAll('input')] as HTMLInputElement[]
 const button = (name: string) => getByRole(host, 'button', { name })
@@ -65,4 +71,36 @@ test('保留非法日期供修正，查询只应用合法日期，重置仍明�
   expect(getPurchaseStatsApi).toHaveBeenLastCalledWith({ startDate: '', endDate: '' })
   expect(dates().map(input => input.value)).toEqual(['', ''])
   expect(host.textContent).toContain('已应用日期：不限')
+})
+
+test.each([true, false])('销售榜明细保留客户 ID 和已应用日期，历史无 ID 按名称检索，查看权限 %s', async allowed => {
+  can.mockReturnValue(allowed)
+  const addTab = vi.mocked(useWorkspaceStore.getState().addTab)
+  const rows = [
+    { customerId: 81, customerName: '合成甲 & A', orderCount: 1, totalAmount: 50 },
+    { customerId: 82, customerName: '合成甲 & AB', orderCount: 1, totalAmount: 40 },
+    { customerName: '历史乙', orderCount: 1, totalAmount: 10 },
+  ]
+  const data = { byCustomer: rows, byMonth: [], byProduct: [] }
+  vi.mocked(getSaleStatsApi).mockResolvedValue(data)
+  client.setQueryData(['report-sale', { startDate: todayYmd(), endDate: todayYmd() }], data)
+  await act(async () => button('销售统计').click())
+  await act(async () => { fireEvent.doubleClick(getByText(host, rows[0].customerName)) })
+  if (!allowed) {
+    expect(addTab).not.toHaveBeenCalled()
+    return
+  }
+  expect(addTab).toHaveBeenCalledTimes(1)
+  const path = new URL(addTab.mock.calls[0][0].path, 'https://example.invalid')
+  expect(path.pathname).toBe('/sale')
+  expect(path.searchParams.get('customerId')).toBe('81')
+  expect(path.searchParams.get('customerName')).toBe(rows[0].customerName)
+  expect(path.searchParams.has('keyword')).toBe(false)
+  expect(path.searchParams.get('startDate')).toBe(todayYmd())
+  expect(path.searchParams.get('endDate')).toBe(todayYmd())
+  expect(host.textContent).toContain('客户销售排名 Top 20')
+  await act(async () => { fireEvent.doubleClick(getByText(host, rows[2].customerName)) })
+  const legacy = new URL(addTab.mock.calls[1][0].path, 'https://example.invalid')
+  expect(legacy.searchParams.has('customerId')).toBe(false)
+  expect(legacy.searchParams.get('keyword')).toBe('历史乙')
 })

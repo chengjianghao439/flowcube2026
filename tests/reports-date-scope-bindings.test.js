@@ -142,3 +142,56 @@ test('turnover marks incomplete history and a single movement unavailable withou
       [120, null, null, null, null, fixture.reason])
   }
 })
+
+function loadMetrics(query) {
+  const filename = require.resolve('../backend/src/modules/reports/reports.metrics')
+  const module = { exports: {} }
+  vm.runInNewContext(fs.readFileSync(filename, 'utf8'), {
+    module, Date,
+    require: name => ({
+      './reports.query': query,
+      './reports.helpers': helpers,
+      '../../utils/backendTime': require('../backend/src/utils/backendTime'),
+    })[name] || {},
+  }, { filename })
+  return module.exports
+}
+
+test('客户榜按客户 ID 和名称分组，向销售单明细透传同一 ID，保留历史无 ID 数据', async () => {
+  const f = load()
+  await f.svc.fetchSaleStatsRows({ scopeWarehouseIds: [2] })
+  const rank = f.calls.find(c => c.sql.includes('GROUP BY o.customer_id'))
+  assert.match(rank.sql, /SELECT\s+o\.customer_id,\s*o\.customer_name/)
+  assert.match(rank.sql, /o\.status != 5/)
+  assert.match(rank.sql, /LIMIT 20/)
+  assert.deepEqual(rank.params, [[2], [2]])
+  const metrics = loadMetrics({ fetchSaleStatsRows: async () => ({
+    byMonth: [], byProduct: [],
+    byCustomer: ['81', '82', null].map(customer_id => ({ customer_id, customer_name: '合成甲', order_count: '1', total_amount: '25.01' })),
+  }) })
+  const list = await metrics.saleStats({})
+  assert.deepEqual(plain(list.byCustomer.map(r => r.customerId)), [81, 82, null])
+  assert.ok(list.byCustomer.every(r => r.customerName === '合成甲' && r.orderCount === 1 && r.totalAmount === 25.01))
+})
+
+test('PDA 日统计按北京时间跨月，不受后端宿主时区影响，保留字符串和原数量', async () => {
+  const tz = process.env.TZ
+  const metrics = loadMetrics({ fetchPdaPerformanceRows: async ids => {
+    assert.deepEqual(ids, [11])
+    return { todaySummary: { scan_count: 2, pick_qty: 4.75 }, byOperator: [],
+      daily: [new Date('2026-03-01T00:00:00+08:00'), '2026-03-02'].map(date => ({ date, scan_count: '2', pick_qty: '4.75' })) }
+  } })
+  try {
+    for (const zone of ['UTC', 'America/Los_Angeles', 'Asia/Shanghai']) {
+      process.env.TZ = zone
+      const result = await metrics.pdaPerformance([11])
+      assert.deepEqual(plain(result.daily), [
+        { date: '2026-03-01', scanCount: 2, pickQty: 4.75 },
+        { date: '2026-03-02', scanCount: 2, pickQty: 4.75 },
+      ])
+    }
+  } finally {
+    if (tz === undefined) delete process.env.TZ
+    else process.env.TZ = tz
+  }
+})
