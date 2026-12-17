@@ -312,7 +312,7 @@ async function loadInboundRecentPrintJobs(taskId, thresholds = DEFAULT_INBOUND_T
 }
 
 async function findAll({ page = 1, pageSize = 20, keyword = '', status = null, productId = null, warehouseId = null, operatorId = null, startDate = null, endDate = null, remark = null, supplierId = null, submittedOnly = false, scopeWarehouseIds = null }) {
-  const { pageSize: ps, offset } = normalizePagination({ page, pageSize })
+  const { page: currentPage, pageSize: ps, offset } = normalizePagination({ page, pageSize })
   const conds = ['t.deleted_at IS NULL']
   const params = []
   if (submittedOnly) {
@@ -364,7 +364,7 @@ async function findAll({ page = 1, pageSize = 20, keyword = '', status = null, p
   const summaryMap = await loadInboundTaskClosureSummary(list.map(item => item.id), thresholds, pool, scopeWarehouseIds)
   return {
     list: list.map(task => buildTaskWithClosure(task, [], summaryMap.get(task.id), [], [], thresholds)),
-    pagination: { page, pageSize: ps, total },
+    pagination: { page: currentPage, pageSize: ps, total },
   }
 }
 

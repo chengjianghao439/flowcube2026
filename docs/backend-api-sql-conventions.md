@@ -406,6 +406,10 @@ C2仓库执行归还接点：`POST /scan-logs/cancel-return` 的kit分支用SO X
 
 ## 安全扫描后的分页与对账导出（2026-10-06）
 
+普通列表用 `normalizePagination` 的同一份结果生成 SQL 的偏移量、行数和响应的 `pagination.page`、`pagination.pageSize`。省略和零值沿用第一页、每页 20 条的默认值，负整数归到 1，单次最多取 500 行。传入工具的非整数、非有限值、不安全整数和计算溢出的偏移量在执行分页 SQL 前返回 400。各接口原有参数解析仍有差异，不能用响应中的行数推测总数。打印列表和三类条码查询维持 `PRINT_PAGINATION_INVALID`，对账和其他专用列表保留更严的限制。
+
+回归见 `tests/security-scope-reconciliation-pagination.test.js` 和 `tests/security-print-remediation.test.js`，包括超大页长的真实生效值、非法参数、偏移量和原错误码。
+
 运单、运费账单/结算、费用报销与库龄服务在 SQL 前核分页参数为正安全整数，再用 `normalizePagination` 将单批行数夹到 500；不接受非整数、非有限值或不安全 offset。对账报表保持单批 200，并采用相同的整数/offset 校验。校验放在 service 边界，不能只相信 controller 的数值转换。
 
 账款、对账报表与对账单列表导出通过 `collectSnapshotExportRows` 在同一 MySQL 只读 REPEATABLE READ 快照收齐有界批次。计数、仓库授权谓词、筛选和金额读取共用连接，报表逾期排序固定为开始时的北京时间业务日。总行数超 `EXPORT_MAX_ROWS`、页不完整或重复行直接拒绝，数据库中断回滚，不输出半份文件。公共列表分页上限和其他导出共用的 `collectExportRows` 行为保留。回归见 `tests/export-rows.test.js`、`npm run smoke:payments-default-scope`。

@@ -73,7 +73,7 @@ const fmt = r => ({
 })
 
 async function findAll({ page = 1, pageSize = 20, keyword = '', saleOrderNo = '', status = null, startDate = null, endDate = null, scopeWarehouseIds = null } = {}) {
-  const { pageSize: ps, offset } = normalizePagination({ page, pageSize })
+  const { page: currentPage, pageSize: ps, offset } = normalizePagination({ page, pageSize })
   const conds = ['ro.deleted_at IS NULL']
   const params = []
   if (keyword) { conds.push('(ro.refund_no LIKE ? OR ro.sale_order_no LIKE ? OR ro.customer_name LIKE ?)'); const k = `%${keyword}%`; params.push(k, k, k) }
@@ -94,7 +94,7 @@ async function findAll({ page = 1, pageSize = 20, keyword = '', saleOrderNo = ''
       ORDER BY ro.created_at DESC, ro.id DESC LIMIT ? OFFSET ?`,
     [...params, ps, offset],
   )
-  return { list: rows.map(fmt), pagination: { page, pageSize: ps, total: Number(total) } }
+  return { list: rows.map(fmt), pagination: { page: currentPage, pageSize: ps, total: Number(total) } }
 }
 
 async function readRefund(db, id, scopeWarehouseIds, trace) {

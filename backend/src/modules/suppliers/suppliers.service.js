@@ -53,7 +53,7 @@ async function assertSupplierDeletable(id) {
 
 async function findAll({ page = 1, pageSize = 20, keyword = '' }) {
   // clamp：防止 pageSize=99999 全表拉取（此前手写 offset 无上限）
-  const { pageSize: ps, offset } = normalizePagination({ page, pageSize })
+  const { page: currentPage, pageSize: ps, offset } = normalizePagination({ page, pageSize })
   const like = `%${keyword}%`
   const [rows] = await pool.query(
     `SELECT * FROM supply_suppliers WHERE deleted_at IS NULL AND (code LIKE ? OR name LIKE ?)
@@ -64,7 +64,7 @@ async function findAll({ page = 1, pageSize = 20, keyword = '' }) {
     `SELECT COUNT(*) AS total FROM supply_suppliers WHERE deleted_at IS NULL AND (code LIKE ? OR name LIKE ?)`,
     [like, like],
   )
-  return { list: rows.map(fmt), pagination: { page, pageSize: ps, total } }
+  return { list: rows.map(fmt), pagination: { page: currentPage, pageSize: ps, total } }
 }
 
 async function findAllActive() {

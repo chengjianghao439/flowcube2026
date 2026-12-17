@@ -48,7 +48,7 @@ const fmt = r => ({
 })
 
 async function findAll({ page = 1, pageSize = 20, keyword = '', status = null, productId = null, applicantId = null } = {}) {
-  const { pageSize: ps, offset } = normalizePagination({ page, pageSize })
+  const { page: currentPage, pageSize: ps, offset } = normalizePagination({ page, pageSize })
   const conds = []
   const params = []
   if (keyword) { conds.push('(request_no LIKE ? OR product_code LIKE ? OR product_name LIKE ?)'); const k = `%${keyword}%`; params.push(k, k, k) }
@@ -65,7 +65,7 @@ async function findAll({ page = 1, pageSize = 20, keyword = '', status = null, p
       ${where} ORDER BY pcr.created_at DESC, pcr.id DESC LIMIT ? OFFSET ?`,
     [...params, ps, offset],
   )
-  return { list: rows.map(fmt), pagination: { page, pageSize: ps, total: Number(total) } }
+  return { list: rows.map(fmt), pagination: { page: currentPage, pageSize: ps, total: Number(total) } }
 }
 
 async function findById(id, viewer = null) {

@@ -229,7 +229,7 @@ async function syncShippedByWarehouseTaskWithinTransaction(conn, id, options) {
 }
 
 async function findAll({ page=1, pageSize=20, keyword='', status=null, productId=null, customerId=null, warehouseId=null, startDate=null, endDate=null, remark=null, operatorId=null, scopeWarehouseIds=null, focus=null }) {
-  const { pageSize: ps, offset } = normalizePagination({ page, pageSize })
+  const { page: currentPage, pageSize: ps, offset } = normalizePagination({ page, pageSize })
   const params = []
   let where = 'so.deleted_at IS NULL'
   if (keyword) {
@@ -317,7 +317,7 @@ async function findAll({ page=1, pageSize=20, keyword='', status=null, productId
   const rows = pageRows.map(r => ({ ...r, ...(aggMap.get(r.id) || {}) }))
   const [[{total}]] = await pool.query(`SELECT COUNT(*) AS total FROM sale_orders so WHERE ${filteredWhere}`, filteredParams)
   const presentation = await loadSalePresentation(pool, pageIds)
-  return { list:rows.map(r => ({ ...fmt(r), ...presentation.get(Number(r.id)) })), statusCounts, pagination:{page, pageSize: ps, total} }
+  return { list:rows.map(r => ({ ...fmt(r), ...presentation.get(Number(r.id)) })), statusCounts, pagination: { page: currentPage, pageSize: ps, total } }
 }
 
 async function findById(id, scopeWarehouseIds = null, closurePermissions = null) {

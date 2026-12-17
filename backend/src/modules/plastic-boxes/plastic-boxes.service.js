@@ -51,7 +51,7 @@ async function findAll({ page = 1, pageSize = 20, keyword, warehouseId, productI
   const where = `WHERE ${conditions.join(' AND ')}${scope.sql}`
   params.push(...scope.params)
   // clamp：防止 pageSize=99999 全表拉取（此前手写 offset 无上限）
-  const { pageSize: ps, offset } = normalizePagination({ page, pageSize })
+  const { page: currentPage, pageSize: ps, offset } = normalizePagination({ page, pageSize })
 
   const [[{ total }]] = await pool.query(`SELECT COUNT(*) AS total FROM inventory_containers c LEFT JOIN product_items p ON p.id = c.product_id ${where}`, params)
   const [rows] = await pool.query(
@@ -67,7 +67,7 @@ async function findAll({ page = 1, pageSize = 20, keyword, warehouseId, productI
 
   return {
     list: rows.map(fmt),
-    pagination: { page, pageSize: ps, total: Number(total) },
+    pagination: { page: currentPage, pageSize: ps, total: Number(total) },
   }
 }
 

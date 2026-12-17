@@ -55,7 +55,7 @@ async function assertLocationDeletable(id) {
 
 async function findAll({ page = 1, pageSize = 20, keyword = '', warehouseId = null, status = '', zone = '', scopeWarehouseIds = null }) {
   // clamp：防止 pageSize=99999 全表拉取（此前手写 offset 无上限）
-  const { pageSize: ps, offset } = normalizePagination({ page, pageSize })
+  const { page: currentPage, pageSize: ps, offset } = normalizePagination({ page, pageSize })
   const like = `%${keyword}%`
 
   const conditions = ['wl.deleted_at IS NULL', '(wl.code LIKE ? OR wl.name LIKE ?)']
@@ -91,7 +91,7 @@ async function findAll({ page = 1, pageSize = 20, keyword = '', warehouseId = nu
     whereParams,
   )
 
-  return { list: rows.map(formatRow), pagination: { page, pageSize: ps, total } }
+  return { list: rows.map(formatRow), pagination: { page: currentPage, pageSize: ps, total } }
 }
 
 async function findById(id, scopeWarehouseIds = null) {

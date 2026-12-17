@@ -108,7 +108,7 @@ async function assertTransferAvailability(conn, order) {
 }
 
 async function findAll({ page=1, pageSize=20, keyword='', status=null, productId=null, warehouseId=null, operatorId=null, startDate=null, endDate=null, remark=null, scopeWarehouseIds=null }) {
-  const { pageSize: ps, offset } = normalizePagination({ page, pageSize }), like=`%${keyword}%`
+  const { page: currentPage, pageSize: ps, offset } = normalizePagination({ page, pageSize }), like=`%${keyword}%`
   const params=[like,like,like]
   let whereExtra=''
   if (Array.isArray(status)) {
@@ -144,7 +144,7 @@ async function findAll({ page=1, pageSize=20, keyword='', status=null, productId
     const [items] = await pool.query('SELECT * FROM transfer_order_items WHERE order_id IN (?) ORDER BY order_id, id', [rows.map(row => row.id)])
     for (const item of items) itemsByOrder.get(Number(item.order_id)).push(fmtItem(item))
   }
-  return { list:rows.map(row => ({ ...fmt(row), items:itemsByOrder.get(Number(row.id)) })), pagination:{page,pageSize:ps,total} }
+  return { list:rows.map(row => ({ ...fmt(row), items:itemsByOrder.get(Number(row.id)) })), pagination: { page: currentPage, pageSize: ps, total } }
 }
 
 async function findById(id, scopeWarehouseIds = null) {

@@ -19,7 +19,7 @@ const { assertQtyPrecisionWith } = require('../../utils/qtyPrecision')  // 商�
  * - 不应用于关键业务判定
  */
 async function getStockSnapshotForDisplay({ page=1, pageSize=20, keyword='', warehouseId=null, productIds=null, scopeWarehouseIds=null }) {
-  const { pageSize: ps, offset } = normalizePagination({ page, pageSize })
+  const { page: currentPage, pageSize: ps, offset } = normalizePagination({ page, pageSize })
   const like = `%${keyword}%`
   const scope = scopeFilter(scopeWarehouseIds, 'dims.warehouse_id')
   const whFilter = (warehouseId ? 'AND dims.warehouse_id=?' : '') + scope.sql
@@ -94,7 +94,7 @@ async function getStockSnapshotForDisplay({ page=1, pageSize=20, keyword='', war
         warehouseId: r.warehouse_id, warehouseName: r.warehouse_name,
       }
     }),
-    pagination: { page, pageSize: ps, total },
+    pagination: { page: currentPage, pageSize: ps, total },
   }
 }
 
@@ -151,7 +151,7 @@ async function getAvailabilityByProducts({ productIds, scopeWarehouseIds = null,
 // ─── 流水记录 ─────────────────────────────────────────────────────────────────
 
 async function getLogs({ page=1, pageSize=20, type=null, productId=null, warehouseId=null, startDate=null, endDate=null, scopeWarehouseIds=null }) {
-  const { pageSize: ps, offset } = normalizePagination({ page, pageSize })
+  const { page: currentPage, pageSize: ps, offset } = normalizePagination({ page, pageSize })
   const conditions = ['1=1']
   const params = []
   if (type) { conditions.push('l.type=?'); params.push(type) }
@@ -195,7 +195,7 @@ async function getLogs({ page=1, pageSize=20, type=null, productId=null, warehou
       logSourceRefId: r.log_source_ref_id != null ? Number(r.log_source_ref_id) : null,
       createdAt: r.created_at,
     })),
-    pagination: { page, pageSize: ps, total },
+    pagination: { page: currentPage, pageSize: ps, total },
   }
 }
 
@@ -314,6 +314,7 @@ async function changeStock({ type, productId, warehouseId, supplierId, quantity,
 // ─── 库存总览（含分类路径、汇总统计、分页） ───────────────────────────────────
 
 async function getOverview({ page=1, pageSize=20, keyword='', warehouseId=null, categoryId=null, scopeWarehouseIds=null }) {
+  const { page: currentPage, pageSize: ps, offset } = normalizePagination({ page, pageSize })
   const inventoryDisplayProjectionSql = getInventoryDisplayProjectionSql()
   // 1. 加载所有分类，用于路径重建和后代展开
   const [catRows] = await pool.query(
@@ -380,7 +381,7 @@ async function getOverview({ page=1, pageSize=20, keyword='', warehouseId=null, 
   // 分单位统计来自同一条只读 SQL，不能由多批明细拼成一个假定同步的全局数量。
   // CAST AS BINARY 保留单位的精确身份，不按数据库默认不区分大小写的排序规则合并别名。
   // 首批携带全局统计，续批由现有 collectAllRecords 保留首批字段，避免重复聚合。
-  const unitRows = Number(page) === 1 ? (await pool.query(
+  const unitRows = currentPage === 1 ? (await pool.query(
     `SELECT MIN(p.unit) AS quantity_unit, COUNT(*) AS matched_rows,
        COALESCE(SUM(ip.quantity), 0) AS total_on_hand,
        COALESCE(SUM(ip.reserved), 0) AS total_reserved
@@ -393,7 +394,6 @@ async function getOverview({ page=1, pageSize=20, keyword='', warehouseId=null, 
   ))[0] : null
 
   // 5. 分页列表
-  const { pageSize: ps, offset } = normalizePagination({ page, pageSize })
   const [rows] = await pool.query(
     `SELECT
        -((ip.product_id * 1000000) + ip.warehouse_id) AS id,
@@ -474,7 +474,7 @@ async function getOverview({ page=1, pageSize=20, keyword='', warehouseId=null, 
         updatedAt:    r.updated_at,
       }
     }),
-    pagination: { page, pageSize: ps, total },
+    pagination: { page: currentPage, pageSize: ps, total },
   }
 }
 

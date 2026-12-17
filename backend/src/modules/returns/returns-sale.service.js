@@ -185,7 +185,7 @@ async function validateSaleReturnItems(conn, saleOrderId, items, returnWarehouse
 }
 
 async function findAllSR({ page=1, pageSize=20, keyword='', saleOrderNo='', status=null, productId=null, customerId=null, warehouseId=null, operatorId=null, startDate=null, endDate=null, remark=null, scopeWarehouseIds=null }) {
-  const { pageSize: ps, offset } = normalizePagination({ page, pageSize }), like=`%${keyword}%`
+  const { page: currentPage, pageSize: ps, offset } = normalizePagination({ page, pageSize }), like=`%${keyword}%`
   const params=[like,like]
   let whereExtra=''
   if (saleOrderNo) {
@@ -212,7 +212,7 @@ async function findAllSR({ page=1, pageSize=20, keyword='', saleOrderNo='', stat
     if(r.ordinary_net_basis_order_id!=null&&Number(r.has_ordinary_net_source)!==1)throw new AppError('退货净额来源标记需核对',409,'SALE_RETURN_NET_BASIS_REQUIRED')
     return {...fmtSR(r), ...(saleOrderNo && !r.sale_order_no ? { saleOrderNo } : {}),
       ...(Number(r.has_ordinary_net_source)===1?{moneyModel:'ordinary-net-v1',amountBasis:Number(r.status)===3?'executed_net':'estimated_net',...(r.cash_policy===ordinaryReturnMoney.CASH_POLICY?{moneyPrecision:2,cashPolicy:r.cash_policy}:{})}:{})}
-  }), pagination:{page,pageSize:ps,total} }
+  }), pagination: { page: currentPage, pageSize: ps, total } }
 }
 
 async function findByIdSR(id, scopeWarehouseIds = null, includeExecution = false, { canViewRefunds = true } = {}) {

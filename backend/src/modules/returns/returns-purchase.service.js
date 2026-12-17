@@ -141,7 +141,7 @@ async function validatePurchaseReturnItems(conn, purchaseOrderId, items, expecte
 }
 
 async function findAllPR({ page=1, pageSize=20, keyword='', status=null, productId=null, supplierId=null, warehouseId=null, operatorId=null, startDate=null, endDate=null, remark=null, scopeWarehouseIds=null }) {
-  const { pageSize: ps, offset } = normalizePagination({ page, pageSize }), like=`%${keyword}%`
+  const { page: currentPage, pageSize: ps, offset } = normalizePagination({ page, pageSize }), like=`%${keyword}%`
   const params=[like,like]
   let whereExtra=''
   if (status) { whereExtra += ' AND status=?'; params.push(status) }
@@ -160,7 +160,7 @@ async function findAllPR({ page=1, pageSize=20, keyword='', status=null, product
   const where = `deleted_at IS NULL AND (return_no LIKE ? OR supplier_name LIKE ?) ${whereExtra}`
   const [rows]=await pool.query(`SELECT * FROM purchase_returns WHERE ${where} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`,[...params,ps,offset])
   const [[{total}]]=await pool.query(`SELECT COUNT(*) AS total FROM purchase_returns WHERE ${where}`,params)
-  return { list:rows.map(fmtPR), pagination:{page,pageSize:ps,total} }
+  return { list:rows.map(fmtPR), pagination: { page: currentPage, pageSize: ps, total } }
 }
 
 async function findByIdPR(id, scopeWarehouseIds = null) {

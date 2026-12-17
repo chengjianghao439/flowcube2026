@@ -130,7 +130,7 @@ async function findForFinder({ page = 1, pageSize = 20, keyword = '', categoryId
   // 若不校验范围，限仓用户只要换一个 warehouseId 就能枚举任意仓库的可用量
   // （2026-09-18 审计 P2）。传 null 表示不限仓，与既有约定一致。
   assertInScope(scopeWarehouseIds, warehouseId, '仓库')
-  const { pageSize: ps, offset } = normalizePagination({ page, pageSize })
+  const { page: currentPage, pageSize: ps, offset } = normalizePagination({ page, pageSize })
   const inventoryDisplayProjectionSql = getInventoryDisplayProjectionSql()
   // 1. 先取所有分类，用于路径拼接 + 子孙 ID 展开
   const [catRows] = await pool.query(
@@ -239,7 +239,7 @@ async function findForFinder({ page = 1, pageSize = 20, keyword = '', categoryId
         earliestExpectedDate: key ? (earliestDateMap.get(key) || null) : null,
       }
     }),
-    pagination: { page, pageSize: ps, total },
+    pagination: { page: currentPage, pageSize: ps, total },
   }
 }
 
@@ -315,7 +315,7 @@ async function assertProductDeletable(id) {
 
 async function findAll({ page=1, pageSize=20, keyword='', categoryId=null, status='', supplierId=null, minPrice=null, maxPrice=null }) {
   // clamp：防止 pageSize=99999 全表拉取（此前手写 offset 无上限）
-  const { pageSize: ps, offset } = normalizePagination({ page, pageSize })
+  const { page: currentPage, pageSize: ps, offset } = normalizePagination({ page, pageSize })
   const conds = ['p.deleted_at IS NULL']
   const params = []
   const search = productSearch(keyword, 'p')
@@ -357,7 +357,7 @@ async function findAll({ page=1, pageSize=20, keyword='', categoryId=null, statu
     for (const u of uRows) (byProduct[u.product_id] ||= []).push({ unitName: u.unit_name, conversionRate: Number(u.conversion_rate), isBase: Number(u.is_base) === 1 })
     list.forEach(p => { p.units = byProduct[p.id] || [] })
   }
-  return { list, pagination: { page, pageSize, total } }
+  return { list, pagination: { page: currentPage, pageSize: ps, total } }
 }
 
 async function findAllActive() {

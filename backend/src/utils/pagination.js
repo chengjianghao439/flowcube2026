@@ -1,3 +1,12 @@
+const AppError = require('./AppError')
+
+function pageInteger(value, fallback) {
+  if (value == null) return fallback
+  const n = typeof value === 'string' ? Number(value) : value
+  if (!Number.isSafeInteger(n)) throw new AppError('分页参数无效', 400)
+  return n || fallback
+}
+
 /**
  * 列表分页参数归一化：page ≥ 1、pageSize 夹到 [1, 500]。
  *
@@ -8,9 +17,11 @@
  * 所有列表 service 的 findAll 统一用它，替换手写的 `const offset = (page-1)*pageSize`。
  */
 function normalizePagination({ page = 1, pageSize = 20 } = {}) {
-  const p = Math.max(1, Number(page) || 1)
-  const ps = Math.min(500, Math.max(1, Number(pageSize) || 20))
-  return { page: p, pageSize: ps, offset: (p - 1) * ps }
+  const p = Math.max(1, pageInteger(page, 1))
+  const ps = Math.min(500, Math.max(1, pageInteger(pageSize, 20)))
+  const offset = (p - 1) * ps
+  if (!Number.isSafeInteger(offset)) throw new AppError('分页参数无效', 400)
+  return { page: p, pageSize: ps, offset }
 }
 
 module.exports = { normalizePagination }

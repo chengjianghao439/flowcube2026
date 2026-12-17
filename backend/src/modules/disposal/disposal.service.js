@@ -83,7 +83,7 @@ const fmt = r => ({
  * 纯只读，不写、不 FOR UPDATE，接仓库数据权限。金额口径与库龄报表一致。
  */
 async function getSuggestions({ page = 1, pageSize = 50, keyword = '', warehouseId = null, staleDays = 90, scopeWarehouseIds = null }) {
-  const { pageSize: ps, offset } = normalizePagination({ page, pageSize })
+  const { page: currentPage, pageSize: ps, offset } = normalizePagination({ page, pageSize })
   const conds = ['c.status = 1', 'c.remaining_qty > 0', 'c.deleted_at IS NULL', 'p.deleted_at IS NULL']
   const params = []
   if (keyword) { conds.push('(p.code LIKE ? OR p.name LIKE ?)'); params.push(`%${keyword}%`, `%${keyword}%`) }
@@ -155,7 +155,7 @@ async function getSuggestions({ page = 1, pageSize = 50, keyword = '', warehouse
     lastOutboundAt: r.last_outbound_at,
     avgCost: Number(r.avg_cost || 0),
   }))
-  return { list, pagination: { page, pageSize: ps, total }, staleDays: Number(staleDays) }
+  return { list, pagination: { page: currentPage, pageSize: ps, total }, staleDays: Number(staleDays) }
 }
 
 // 调用方从已核仓库范围的报废来源取得 productId，不接受用户另传商品或价格。
@@ -169,7 +169,7 @@ async function getScrapValuation(productId) {
 }
 
 async function findAll({ page = 1, pageSize = 20, keyword = '', status = null, warehouseId = null, startDate = '', endDate = '', scopeWarehouseIds = null }) {
-  const { pageSize: ps, offset } = normalizePagination({ page, pageSize })
+  const { page: currentPage, pageSize: ps, offset } = normalizePagination({ page, pageSize })
   const like = `%${keyword}%`
   const scope = scopeFilter(scopeWarehouseIds, 'warehouse_id')
   const conds = ['deleted_at IS NULL']
@@ -191,7 +191,7 @@ async function findAll({ page = 1, pageSize = 20, keyword = '', status = null, w
     `SELECT COUNT(*) AS total FROM inventory_disposal_orders WHERE ${where}`,
     params,
   )
-  return { list: rows.map(fmt), pagination: { page, pageSize: ps, total } }
+  return { list: rows.map(fmt), pagination: { page: currentPage, pageSize: ps, total } }
 }
 
 async function findById(id, scopeWarehouseIds = null) {

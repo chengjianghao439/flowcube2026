@@ -99,7 +99,7 @@ async function casWaveStatus(conn, { id, fromStatus, toStatus, extraSet = '', ex
 // ── 列表查询 ──────────────────────────────────────────────────────────────────
 
 async function findAll({ page = 1, pageSize = 20, keyword = '', status = null, warehouseId = null, startDate = '', endDate = '', scopeWarehouseIds = null }) {
-  const { pageSize: ps, offset } = normalizePagination({ page, pageSize })
+  const { page: currentPage, pageSize: ps, offset } = normalizePagination({ page, pageSize })
   const like = `%${keyword}%`
   const conds = ['w.wave_no LIKE ?']
   const params = [like]
@@ -151,7 +151,7 @@ async function findAll({ page = 1, pageSize = 20, keyword = '', status = null, w
     ...(aggMap.get(Number(r.id)) || { itemCount: 0, totalQty: 0, pickedQty: 0 }),
   }))
 
-  return { list, pagination: { page, pageSize: ps, total } }
+  return { list, pagination: { page: currentPage, pageSize: ps, total } }
 }
 
 // ── 详情 ──────────────────────────────────────────────────────────────────────

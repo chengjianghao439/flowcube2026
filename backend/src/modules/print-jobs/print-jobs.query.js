@@ -39,9 +39,15 @@ function normalizePrintPagination({ page, pageSize }) {
   if (![page, pageSize].every(v => (typeof v === 'number' || typeof v === 'string') && Number.isSafeInteger(Number(v)) && Number(v) > 0)) {
     throw new AppError('分页参数须为有限的正整数', 400, 'PRINT_PAGINATION_INVALID')
   }
-  const paging = normalizePagination({ page, pageSize })
-  if (!Number.isSafeInteger(paging.offset)) throw new AppError('分页范围超过安全限制', 400, 'PRINT_PAGINATION_INVALID')
-  return paging
+  try {
+    return normalizePagination({ page, pageSize })
+  } catch (err) {
+    // 页码与页长已校验，通用分页仍可能因计算偏移量溢出而拒绝。保留打印接口的错误码。
+    if (err instanceof AppError && err.statusCode === 400) {
+      throw new AppError('分页范围超过安全限制', 400, 'PRINT_PAGINATION_INVALID')
+    }
+    throw err
+  }
 }
 
 async function listJobsByIds(ids, { includeAckToken = false, exec = pool } = {}) {

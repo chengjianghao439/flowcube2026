@@ -150,7 +150,7 @@ test('打印列表与三类条码分页拒绝非有限整数及不安全offset�
   const q = load('backend/src/modules/print-jobs/print-jobs.query.js', dbStub({ query: async () => { throw new Error('UNEXPECTED_SQL') } }))
   for (const paging of [{ pageSize: Infinity }, { page: 'Infinity' }, { page: NaN }, { page: 1.5 }, { pageSize: 1.5 }, { page: 0 }, { pageSize: -1 }, { page: Number.MAX_SAFE_INTEGER, pageSize: 500 }]) {
     for (const list of [options => q.findAll(options), ...['inbound', 'outbound', 'logistics'].map(category => options => q.findBarcodeRecords({ ...options, category }))]) {
-      await assert.rejects(list(paging), e => e instanceof AppError && e.statusCode === 400)
+      await assert.rejects(list(paging), e => e instanceof AppError && e.statusCode === 400 && e.code === 'PRINT_PAGINATION_INVALID')
     }
   }
 })
