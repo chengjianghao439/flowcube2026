@@ -4,7 +4,7 @@ This is a code-level audit, not a design critique. Check what's measurable and v
 
 ## Diagnostic Scan
 
-Run comprehensive checks across 5 dimensions. Score each dimension 0-4 using the criteria below.
+Check the requested dimensions. Score only if requested and sufficiently supported by evidence. For incomplete coverage, report unverified aspects and omit the aggregate score.
 
 ### 1. Accessibility (A11y)
 
@@ -58,7 +58,7 @@ Check against ALL the **DON'T** guidelines from the parent impeccable skill (alr
 
 ## Generate Report
 
-### Audit Health Score
+### Optional score for a complete audit
 
 | # | Dimension | Score | Key Finding |
 |---|-----------|-------|-------------|
@@ -72,12 +72,12 @@ Check against ALL the **DON'T** guidelines from the parent impeccable skill (alr
 **Rating bands**: 18-20 Excellent (minor polish), 14-17 Good (address weak dimensions), 10-13 Acceptable (significant work needed), 6-9 Poor (major overhaul), 0-5 Critical (fundamental issues)
 
 ### Anti-Patterns Verdict
-**Start here.** Pass/fail: Does this look AI-generated? List specific tells. Be brutally honest.
+Describe observable usability and consistency issues when relevant. Do not infer authorship from appearance.
 
 ### Executive Summary
-- Audit Health Score: **??/20** ([rating band])
+- Optional score when all five dimensions were assessed
 - Total issues found (count by severity: P0/P1/P2/P3)
-- Top 3-5 critical issues
+- Highest impact issues supported by evidence
 - Recommended next steps
 
 ### Detailed Findings by Severity
@@ -95,7 +95,7 @@ For each issue, document:
 - **Impact**: How it affects users
 - **WCAG/Standard**: Which standard it violates (if applicable)
 - **Recommendation**: How to fix it
-- **Suggested command**: Which command to use (prefer: {{available_commands}})
+- **Verification**: How to reproduce the issue and confirm the proposed fix
 
 ### Patterns & Systemic Issues
 
@@ -109,24 +109,4 @@ Note what's working well: good practices to maintain and replicate.
 
 ## Recommended Actions
 
-List recommended commands in priority order (P0 first, then P1, then P2):
-
-1. **[P?] `{{command_prefix}}command-name`**: Brief description (specific context from audit findings)
-2. **[P?] `{{command_prefix}}command-name`**: Brief description (specific context)
-
-**Rules**: Only recommend commands from: {{available_commands}}. Map findings to the most appropriate command. End with `{{command_prefix}}impeccable polish` as the final step if any fixes were recommended.
-
-After presenting the summary, tell the user:
-
-> You can ask me to run these one at a time, all at once, or in any order you prefer.
->
-> Re-run `{{command_prefix}}impeccable audit` after fixes to see your score improve.
-
-**IMPORTANT**: Be thorough but actionable. Too many P3 issues creates noise. Focus on what actually matters.
-
-**NEVER**:
-- Report issues without explaining impact (why does this matter?)
-- Provide generic recommendations (be specific and actionable)
-- Skip positive findings (celebrate what works)
-- Forget to prioritize (everything can't be P0)
-- Report false positives without verification
+优先报告阻断操作、权限误导和数据丢失风险。区分代码审阅、浏览器验证与真机证据。对照用户指定的主题范围，未限定时按受影响状态检查浅色、深色和跟随系统。只评审时止于建议与复测方法，不执行修复或不存在的 CLI 命令。

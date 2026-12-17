@@ -102,7 +102,7 @@
     "test:warehouse-scan-closure": "node --test tests/warehouse-scan-closure.test.js tests/ship-photo-closure.test.js",
     "test:chart-series-limit": "node --test tests/chart-series-limit-contract.test.js",
     "rules:baseline": "node scripts/check-project-baseline.cjs",
-    "rules:check": "npm run test:agents-md-guard && node --test tests/project-rules-ci.test.js tests/project-review.test.js && npm run test:dependency-policy",
+    "rules:check": "npm run test:agents-md-guard && node --test tests/project-rules-ci.test.js tests/project-review.test.js tests/project-skills.test.js && npm run test:dependency-policy",
     "test:agents-md-guard": "node --test tests/agents-md-injection-guard.test.js tests/agents-md-guard-regression.test.js tests/project-onboarding.test.js",
     "test:frontend-session-contract": "node tests/frontend-session-contract.test.js",
     "test:frontend-polling-contract": "node tests/frontend-polling-contract.test.js",

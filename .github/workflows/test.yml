@@ -268,7 +268,7 @@ jobs:
         run: npm --prefix frontend ci
 
       - name: 独立核对项目规则与工作流
-        run: node --test tests/project-rules-ci.test.js tests/project-review.test.js
+        run: node --test tests/project-rules-ci.test.js tests/project-review.test.js tests/project-skills.test.js
 
       - name: 安全扫描修复离线契约
         run: npm run test:security-scan-remediation

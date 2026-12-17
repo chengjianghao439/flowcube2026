@@ -11,7 +11,7 @@ const current = {
   scripts: require('../package.json').scripts,
   tests: workflow('test'), security: workflow('security-scan'), monthly: workflow('project-rules'),
 }
-const direct = 'node --test tests/project-rules-ci.test.js tests/project-review.test.js'
+const direct = 'node --test tests/project-rules-ci.test.js tests/project-review.test.js tests/project-skills.test.js'
 const commands = {
   'rules:baseline': 'node scripts/check-project-baseline.cjs',
   'test:agents-md-guard': 'node --test tests/agents-md-injection-guard.test.js tests/agents-md-guard-regression.test.js tests/project-onboarding.test.js',
@@ -74,7 +74,10 @@ function verify({ scripts, tests, security, monthly }) {
 test('项目规则、清理、依赖和基线复核实际进入必过检查，月检只读', () => verify(current))
 
 test('删入口、跳过、静默吞错、漏接、绕开主线复核或取消月检会失败', () => {
+  // 先证明未破坏的配置能通过，避免反例因无关的既有错误而误报成功。
+  verify(current)
   for (const change of [
+    c => { c.tests.jobs.static.steps.find(s => s.run === direct).run = direct.replace(' tests/project-skills.test.js', '') },
     c => { c.scripts['test:agents-md-guard'] = 'node --test tests/project-onboarding.test.js' },
     c => { c.scripts['test:dependency-policy'] = 'echo ok' },
     c => { c.tests.jobs.regression.steps = c.tests.jobs.regression.steps.filter(s => s.run !== 'npm run test:agents-md-guard') },

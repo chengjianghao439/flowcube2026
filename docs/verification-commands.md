@@ -127,6 +127,8 @@
 
 ## 仓库守卫索引
 
+- `npm run rules:check` 中的 `tests/project-skills.test.js` 检查仓库技能的 YAML、相对文件引用与同名设计技能的选择。发布技能入口和桌面诊断页都不能含已知写入命令，独立的发布操作说明须保留正式发布入口。反例包含错误名称、空描述、失效链接及会推送标签或重跑发布的命令。仅验证入口及已知危险命令，实际调用与授权仍按[项目技能选择](project-working-guide.md#项目技能选择)核实。
+
 - `npm run rules:check` 在前后端安装锁定依赖后运行。覆盖根规则、业务红线、主题入口、门禁接线、依赖审计、主线复核与反例。无需连接数据库。仅检查规则正文和引用可运行 `npm run test:agents-md-guard`。涉及保护变动时按[规则复查](project-working-guide.md#规则复查)记录依据。
 
 - 本机测试库的到期、归属和误删保护运行 `npm run test:local-test-db`。容器、卷、失败归档与启动钩子分别由 `npm run test:repair-smoke-instance-guard`、`npm run test:mysql8-dev-script` 验证。
@@ -1440,3 +1442,5 @@ bash scripts/with-dev-env.sh npm --prefix frontend run test:unit -- src/lib/pdaC
 3. 先核对正式版与主线的清单、锁文件及申请的确切提交。分别在三个包目录执行 `npm ci` 与 `npm audit`，检查实际安装版本、间接依赖和安全公告。禁止通过强制安装、跳过依赖约束或放宽测试消除失败。运行 `npm run test:dependency-policy` 和受影响端的 lint、类型、单元、构建和安全检查。
 4. 打印依赖跑 `test:label`、`test:print`、`smoke:print-queue`、`smoke:print-template-preview`，检查中文、条码、Logo 和纸张尺寸，实际出纸单独验收。库存和数据库用独立实例验证首次连接、迁移和重连，跑 `smoke:mainline`、`smoke:concurrency-guards` 和相关业务回归。桌面下载与安装包依赖跑 `test:builder-download-compat` 并核实 Windows 构建。命令均用 `npm run`，本地数据库回归遵照本页独立测试库规则。
 5. 禁止机器人自动合并或发版。按授权人工核对最新提交的测试及安全门禁，同批变更仍须组合验证。升级合入后随正常版本发布，合并不触发正式发布。逐项核实过期、重复或已被兼容修复取代的申请，核对分支头、独有改动及其他引用后关闭，按发布收尾规则清理。申请仍对应有效问题时保留并记录原因，不能只凭年龄或测试失败删除。
+
+前端 Vite 6 的开发服务器需核对[安全公告 GHSA-p4f5-76q4-ffq7](https://github.com/advisories/GHSA-p4f5-76q4-ffq7)。在前端目录按锁文件安装后，用 `npm ls vite` 核实实际版本。该公告在 6.x 的修复版本为 6.4.6。升级后复测前端单元测试、桌面与 PDA 两种构建。
