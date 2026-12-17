@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { onlineManager, QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import HrPayrollPage from './index'
 import { useAuthStore } from '@/store/authStore'
@@ -9,6 +9,8 @@ import { useCompanyStore } from '@/store/companyStore'
 import { todayYmd } from '@/lib/dateTime'
 import { PERMISSIONS } from '@/lib/permission-codes'
 import * as hrApi from '@/api/hr'
+import { getActiveAccountsApi, type FinanceAccount } from '@/api/finance'
+import { money } from '@/lib/format'
 
 vi.mock('@/api/finance', () => ({
   getActiveAccountsApi: vi.fn(async () => [{ id: 91, name: '合成发薪户', currentBalance: 90000 }]),
@@ -106,6 +108,23 @@ describe('HrPayrollPage', () => {
     })
   }
   const grossInput = () => host.querySelector<HTMLInputElement>('input[aria-label="张三应发工资"]')!
+  const payrollPermissions = [PERMISSIONS.HR_PAYROLL_VIEW, PERMISSIONS.HR_PAYROLL_MANAGE]
+  const setAccountAccess = (allowed: boolean) => useAuthStore.getState().updateUser({
+    permissions: allowed ? [...payrollPermissions, PERMISSIONS.FINANCE_ACCOUNT_VIEW] : payrollPermissions,
+  })
+  const account = (currentBalance: number): FinanceAccount => ({
+    id: 91, name: '合成发薪户', currentBalance, code: 'A91', type: 1, typeName: '现金',
+    openingBalance: 950, isActive: true, sortOrder: 1, createdAt: '2026-01-01',
+  })
+  const payButton = () => [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')].find(b => b.textContent?.trim() === '确认发放')
+  const selectPayAccount = async (balance: number) => {
+    const trigger = document.querySelector('#hr-payroll-pay-acct')!
+    await act(async () => { trigger.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })) })
+    const option = document.querySelector<HTMLElement>('[role="option"]')
+    expect(option?.textContent).toContain(money(balance))
+    await act(async () => option!.click())
+    await settle()
+  }
   const rates = {
     year: todayYmd().slice(0, 4), socialCompanyRate: 0.235, socialPersonalRate: 0.04,
     fundCompanyRate: 0.036, fundPersonalRate: 0.031, baseMin: 3200, baseMax: 28500,
@@ -226,6 +245,7 @@ describe('HrPayrollPage', () => {
   })
 
   it('发放响应丢失后按原单刷新，服务端已发放不保留再次提交入口', async () => {
+    setAccountAccess(true)
     const get = vi.mocked(hrApi.getHrPayrollDetailApi)
     const current = await get(10)
     get.mockClear().mockResolvedValueOnce({ ...current, status: 2 }).mockResolvedValue({ ...current, status: 3 })
@@ -254,6 +274,255 @@ describe('HrPayrollPage', () => {
     }
   })
 
+  it.each(['成功', '回包丢失'])('发薪%s后下次发放看到扣款后的余额，后台更新失败或账户停用都不能提交', async outcome => {
+    setAccountAccess(true)
+    qc.setDefaultOptions({ queries: { retry: false, staleTime: 300_000 } })
+    const invalidate = vi.spyOn(qc, 'invalidateQueries')
+    const details = vi.mocked(hrApi.getHrPayrollDetailApi)
+    const initial = await details(10)
+    const next = { ...initial, id: 11, payrollNo: 'PAY-202612', period: '202612', status: 2 }
+    let paid = false
+    vi.mocked(hrApi.getHrPayrollsApi).mockResolvedValue({
+      list: [{ ...initial, status: 2 }, next], pagination: { page: 1, pageSize: 50, total: 2 },
+    })
+    details.mockImplementation(async id => id === next.id ? next : { ...initial, totalNet: 100, status: paid ? 3 : 2 })
+    vi.mocked(getActiveAccountsApi).mockImplementation(async () => [account(paid ? 850 : 950)])
+    vi.mocked(hrApi.payHrPayrollApi).mockImplementationOnce(async () => {
+      paid = true
+      if (outcome === '回包丢失') throw Object.assign(new Error('合成断线'), { code: 'NETWORK_ERROR' })
+      return { id: 10 }
+    })
+    const previous = Element.prototype.scrollIntoView
+    Element.prototype.scrollIntoView = vi.fn()
+    vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} })
+    try {
+      await openPayroll()
+      await click(findButton('确认发放'))
+      await selectPayAccount(950)
+      await click(payButton())
+      expect(hrApi.payHrPayrollApi).toHaveBeenCalledOnce()
+      expect(invalidate).toHaveBeenCalledWith({ queryKey: ['finance-accounts-active'] })
+      expect(findButton('确认发放')).toBeUndefined()
+      await click([...host.querySelectorAll('button')].find(b => b.textContent?.includes(next.payrollNo)))
+      await click(findButton('确认发放'))
+      await selectPayAccount(850)
+      expect(payButton()?.disabled).toBe(false)
+
+      vi.mocked(getActiveAccountsApi).mockRejectedValueOnce(new Error('合成余额查询失败')).mockResolvedValueOnce([])
+      await act(async () => { await qc.invalidateQueries({ queryKey: ['finance-accounts-active'] }) })
+      await settle()
+      expect(document.body.textContent).toContain('发薪账户加载失败')
+      expect(document.body.textContent).not.toContain(money(850))
+      expect(payButton()?.disabled).toBe(true)
+      await click(findButton('重试'))
+      expect(document.body.textContent).toContain('暂无可用的发薪账户')
+      expect(payButton()?.disabled).toBe(true)
+      vi.mocked(getActiveAccountsApi).mockResolvedValueOnce([{ ...account(1000), id: 92 }])
+      await act(async () => { await qc.invalidateQueries({ queryKey: ['finance-accounts-active'] }) })
+      await settle()
+      expect(document.querySelector('#hr-payroll-pay-acct')?.textContent).toContain('请选择发薪账户')
+      expect(payButton()?.disabled).toBe(true)
+      expect(hrApi.payHrPayrollApi).toHaveBeenCalledOnce()
+    } finally {
+      vi.unstubAllGlobals()
+      Element.prototype.scrollIntoView = previous
+      vi.mocked(getActiveAccountsApi).mockResolvedValue([account(90000)])
+    }
+  })
+
+  it('重新打开发薪弹窗先核对最新账户，加载中不能用新鲜期内的旧余额发薪', async () => {
+    setAccountAccess(true)
+    qc.setDefaultOptions({ queries: { retry: false, staleTime: 300_000 } })
+    qc.setQueryData(['finance-accounts-active'], [account(950)])
+    qc.setQueryData(['finance-accounts-active', 'hr-payroll', 0], [account(950)])
+    const get = vi.mocked(hrApi.getHrPayrollDetailApi)
+    get.mockResolvedValue({ ...await get(10), status: 2 })
+    let resolve!: (items: FinanceAccount[]) => void
+    vi.mocked(getActiveAccountsApi).mockImplementationOnce(() => new Promise(done => { resolve = done }))
+    await openPayroll()
+    await click(findButton('确认发放'))
+    expect(getActiveAccountsApi).toHaveBeenCalledOnce()
+    expect(document.querySelector('#hr-payroll-pay-acct')).toBeNull()
+    expect(payButton()?.disabled).toBe(true)
+    await act(async () => resolve([]))
+    await settle()
+    expect(document.body.textContent).toContain('暂无可用的发薪账户')
+    expect(payButton()?.disabled).toBe(true)
+  })
+
+  it('断网时提示暂停核对并隐藏缓存账户，连接恢复后才能选择账户', async () => {
+    setAccountAccess(true)
+    qc.setQueryData(['finance-accounts-active'], [account(950)])
+    qc.setQueryData(['finance-accounts-active', 'hr-payroll', 0], [account(950)])
+    const get = vi.mocked(hrApi.getHrPayrollDetailApi)
+    get.mockResolvedValue({ ...await get(10), status: 2 })
+    await openPayroll()
+    const online = onlineManager.isOnline()
+    try {
+      await act(async () => onlineManager.setOnline(false))
+      await click(findButton('确认发放'))
+      expect(document.body.textContent).toContain('网络已暂停，请恢复连接后核对发薪账户')
+      expect(document.querySelector('#hr-payroll-pay-acct')).toBeNull()
+      expect(payButton()?.disabled).toBe(true)
+      await act(async () => onlineManager.setOnline(true))
+      await settle()
+      expect(document.querySelector('#hr-payroll-pay-acct')).toBeTruthy()
+      expect(getActiveAccountsApi).toHaveBeenCalled()
+      expect(hrApi.payHrPayrollApi).not.toHaveBeenCalled()
+    } finally {
+      await act(async () => onlineManager.setOnline(online))
+    }
+  })
+
+  it('有工资管理但无账户查看权限时不读账户，不用缓存余额发薪，仍可核算和计提', async () => {
+    qc.setQueryData(['finance-accounts-active'], [account(950)])
+    qc.setQueryData(['finance-accounts-active', 'hr-payroll', 0], [account(950)])
+    const get = vi.mocked(hrApi.getHrPayrollDetailApi)
+    get.mockResolvedValue({ ...await get(10), status: 2 })
+    await openPayroll()
+    expect(findButton('确认发放')?.disabled).toBe(true)
+    expect(host.textContent).toContain('请先获取资金账户查看权限')
+    expect(findButton('重新核算')?.disabled).toBe(false)
+    expect(findButton('月末计提')?.disabled).toBe(false)
+    await click(findButton('确认发放'))
+    expect(getActiveAccountsApi).not.toHaveBeenCalled()
+    expect(document.body.textContent).not.toContain('合成发薪户')
+    expect(hrApi.payHrPayrollApi).not.toHaveBeenCalled()
+  })
+
+  it.each(['撤回', '撤回后立即恢复', '确认时撤回'])('账户查看权限%s后不再显示余额或使用旧选择，重新授权后需重选', async mode => {
+    setAccountAccess(true)
+    const get = vi.mocked(hrApi.getHrPayrollDetailApi)
+    get.mockResolvedValue({ ...await get(10), status: 2 })
+    vi.mocked(getActiveAccountsApi).mockResolvedValueOnce([account(950)]).mockResolvedValueOnce([account(850)])
+    const previous = Element.prototype.scrollIntoView
+    Element.prototype.scrollIntoView = vi.fn()
+    vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} })
+    try {
+      await openPayroll()
+      await click(findButton('确认发放'))
+      await selectPayAccount(950)
+      expect(payButton()?.disabled).toBe(false)
+      await act(async () => {
+        if (mode === '确认时撤回') payButton()!.click()
+        setAccountAccess(false)
+        if (mode === '撤回后立即恢复') setAccountAccess(true)
+      })
+      await settle()
+      expect(payButton()).toBeUndefined()
+      expect(document.body.textContent).not.toContain('合成发薪户')
+      expect(document.body.textContent).not.toContain(money(950))
+      expect(hrApi.payHrPayrollApi).not.toHaveBeenCalled()
+      if (mode !== '撤回后立即恢复') await act(async () => setAccountAccess(true))
+      expect(payButton()).toBeUndefined()
+      await click(findButton('确认发放'))
+      expect(payButton()?.disabled).toBe(true)
+      await selectPayAccount(850)
+      expect(payButton()?.disabled).toBe(false)
+    } finally {
+      vi.unstubAllGlobals()
+      Element.prototype.scrollIntoView = previous
+      vi.mocked(getActiveAccountsApi).mockReset().mockResolvedValue([account(90000)])
+    }
+  })
+
+  it('撤权前尚未返回的账户不能在重新授权后替代新查询', async () => {
+    setAccountAccess(true)
+    const get = vi.mocked(hrApi.getHrPayrollDetailApi)
+    get.mockResolvedValue({ ...await get(10), status: 2 })
+    let resolve!: (accounts: FinanceAccount[]) => void
+    vi.mocked(getActiveAccountsApi).mockImplementationOnce(() => new Promise(done => { resolve = done }))
+      .mockResolvedValueOnce([account(850)])
+    const previous = Element.prototype.scrollIntoView
+    Element.prototype.scrollIntoView = vi.fn()
+    vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} })
+    try {
+      await openPayroll()
+      await click(findButton('确认发放'))
+      expect(getActiveAccountsApi).toHaveBeenCalledOnce()
+      await act(async () => { setAccountAccess(false); setAccountAccess(true) })
+      await settle()
+      expect(payButton()).toBeUndefined()
+      await click(findButton('确认发放'))
+      await act(async () => resolve([account(950)]))
+      await settle()
+      expect(getActiveAccountsApi).toHaveBeenCalledTimes(2)
+      await selectPayAccount(850)
+      expect(hrApi.payHrPayrollApi).not.toHaveBeenCalled()
+    } finally {
+      vi.unstubAllGlobals()
+      Element.prototype.scrollIntoView = previous
+      vi.mocked(getActiveAccountsApi).mockReset().mockResolvedValue([account(90000)])
+    }
+  })
+
+  it('仅撤回资金账户查看权限不会清空本次工资草稿', async () => {
+    setAccountAccess(true)
+    await openPayroll()
+    await fill(grossInput(), '6521.08')
+    await act(async () => setAccountAccess(false))
+    await settle()
+    expect(grossInput().value).toBe('6521.08')
+    expect(findButton('批量保存')?.disabled).toBe(false)
+    expect(hrApi.batchUpdateHrPayrollLinesApi).not.toHaveBeenCalled()
+  })
+
+  it('工资单达到上限时展示总数，合法期间提交后才查，清空后保留原工资草稿', async () => {
+    const get = vi.mocked(hrApi.getHrPayrollsApi)
+    const { list } = await get()
+    get.mockClear().mockImplementation(async params => params?.period ? {
+      list: [], pagination: { page: 1, pageSize: 50, total: 0 },
+    } : { list, pagination: { page: 1, pageSize: 50, total: 5001 }, truncated: true })
+    await openPayroll()
+    expect(host.textContent).toContain('月度工资单（5001）')
+    expect(host.textContent).toContain('仅显示前 1 张')
+    await fill(grossInput(), '6666.88')
+    const period = host.querySelector<HTMLInputElement>('input[aria-label="筛选工资期间"]')!
+    await fill(period, '202613')
+    expect(findButton('查询工资单')?.disabled).toBe(true)
+    await fill(period, '202610')
+    expect(get).toHaveBeenCalledOnce()
+    await click(findButton('查询工资单'))
+    expect(get).toHaveBeenLastCalledWith({ page: 1, pageSize: 50, period: '202610' })
+    expect(host.textContent).toContain('未找到该期间的工资单')
+    expect(findButton('核算个税')).toBeUndefined()
+    expect(grossInput()).toBeNull()
+    expect(host.textContent).not.toContain('仅显示前')
+    await click(host.querySelector<HTMLButtonElement>('button[aria-label="清空工资期间"]')!)
+    expect(host.textContent).toContain('月度工资单（5001）')
+    expect(grossInput().value).toBe('6666.88')
+    expect(hrApi.batchUpdateHrPayrollLinesApi).not.toHaveBeenCalled()
+  })
+
+  it('员工截断后可按工号或姓名查询，切账套不沿用原筛选', async () => {
+    const get = vi.mocked(hrApi.getHrEmployeesApi)
+    const { list } = await get()
+    get.mockClear().mockImplementation(async params => params?.keyword ? {
+      list: [{ ...list[0], empNo: 'E5002', id: 5002, name: '合成尾页员工' }], pagination: { page: 1, pageSize: 100, total: 1 },
+    } : { list, pagination: { page: 1, pageSize: 100, total: 5002 }, truncated: true })
+    await mount()
+    expect(host.textContent).toContain('员工档案（5002）')
+    expect(host.textContent).toContain('仅显示前 1 名')
+    const keyword = () => host.querySelector<HTMLInputElement>('input[aria-label="筛选员工姓名或工号"]')!
+    await fill(keyword(), ' E5002 ')
+    expect(get).toHaveBeenCalledOnce()
+    await click(findButton('查询员工'))
+    expect(get).toHaveBeenLastCalledWith({ page: 1, pageSize: 100, keyword: 'E5002' })
+    expect(host.textContent).toContain('合成尾页员工')
+    expect(host.textContent).toContain('员工档案（1）')
+    expect(host.textContent).not.toContain('仅显示前')
+    const initial = useCompanyStore.getState().companyId
+    try {
+      await act(async () => useCompanyStore.setState({ companyId: initial + 1 }))
+      await settle()
+      expect(keyword().value).toBe('')
+      expect(host.textContent).not.toContain('合成尾页员工')
+      expect(get).toHaveBeenLastCalledWith({ page: 1, pageSize: 100 })
+    } finally {
+      await act(async () => useCompanyStore.setState({ companyId: initial }))
+    }
+  })
+
   it('管理权限在员工编辑过程中撤回，关闭编辑且不提交资料', async () => {
     await mount()
     await click(findButton('编辑'))
@@ -276,6 +545,8 @@ describe('HrPayrollPage', () => {
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)) })
 
     expect(host.textContent).toContain('工资管理')
+    expect(host.querySelector('input[aria-label="筛选工资期间"]')).toBeNull()
+    expect(host.querySelector('input[aria-label="筛选员工姓名或工号"]')).toBeNull()
     expect(host.textContent).toContain('张三')
     expect(host.textContent).toContain('PAY-202611')
 
