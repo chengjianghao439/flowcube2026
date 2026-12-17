@@ -2,7 +2,7 @@ import { ChartContainer } from '@/components/shared/ChartContainer'
 import { ChartTooltipContent, ChartLegendContent } from '@/components/shared/ChartPresentation'
 import { useMemo, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { useQuery } from '@tanstack/react-query'
+import { useReportQuery } from './reportAccess'
 import { Wallet, BarChart3, ShoppingCart, HandCoins, ReceiptText } from 'lucide-react'
 import {
   ComposedChart, Bar, Line, XAxis, YAxis, CartesianGrid, Tooltip, Legend,
@@ -84,7 +84,7 @@ export default function KpiPage() {
     }
   }
 
-  const { data, isLoading, isFetching, isError, error, refetch } = useQuery({
+  const { data, isLoading, isFetching, isError, error, refetch, revoked } = useReportQuery({
     queryKey: ['reports-kpi', period],
     enabled: active,
     queryFn: () => getKpiApi({ period }),
@@ -101,7 +101,7 @@ export default function KpiPage() {
     const describe = (label: string, b?: { missingCostLineCount?: number; estimatedCostAmount?: number }) => {
       const bits: string[] = []
       if (Number(b?.missingCostLineCount) > 0) bits.push(`${b?.missingCostLineCount} 行无成本按 0 计`)
-      if (Number(b?.estimatedCostAmount) > 0) bits.push(`${money(b?.estimatedCostAmount)} 按当前进价估算`)
+      if (Number(b?.estimatedCostAmount) > 0) bits.push(`原出库成本中 ${money(b?.estimatedCostAmount)} 按当前进价估算`)
       return bits.length ? `${label}：${bits.join('，')}` : ''
     }
     const notes = [describe('当期', basis.current), describe('上期', basis.previous)].filter(Boolean)
@@ -117,14 +117,14 @@ export default function KpiPage() {
     { key: 'orderCount', title: '订单数', width: 100, align: 'right', render: v => <span className="tabular-nums">{Number(v).toLocaleString('zh-CN')}</span> },
     { key: 'avgOrderValue', title: '平均客单', width: 120, align: 'right', render: v => <span className="tabular-nums">{money(Number(v))}</span> },
     { key: 'share', title: '销售净额占比', width: 140, align: 'right', render: (_, r) => <span className="tabular-nums text-muted-foreground">{(totalGmv > 0 ? (r.gmv / totalGmv) * 100 : 0).toFixed(1)}%</span> },
-    { key: 'actions', title: '明细', width: 126, render: (_, r) => canOpenWorkbenchPath('/sale', can) && <Button size="sm" variant="outline" onClick={() => openWarehouseSales(r)}>查看销售单</Button> },
+    { key: 'actions', title: '销售单', width: 170, render: (_, r) => canOpenWorkbenchPath('/sale', can) && <Button size="sm" variant="outline" onClick={() => openWarehouseSales(r)}>按创建日查看销售单</Button> },
   ]
 
   return (
     <div className="space-y-4">
       <PageHeader
         title="经营 KPI"
-        description={<>销售按已出库订单的业务日期统计，净额扣除整单折扣；回款按到账日期统计。受限仓库账号仅统计可归属且有权查看的销售单回款。分仓以订单头仓库归属，环比遇负值上期按其绝对值计算。{costBasisNote}</>}
+        description={<>销售按业务日期统计，部分发货按实发计。净额已扣整单折扣、有效退货和直接关联的有效销项税。回款按收款明细日期统计，含退款等负向记录。受限仓库账号仅统计可归属且有权查看的销售单回款。分仓以订单头仓库归属，环比遇负值上期按其绝对值计算。{costBasisNote}</>}
         actions={
           <div className="flex flex-wrap items-center gap-2">
             <span className="desktop-page-meta tabular-nums">与 {data?.prevPeriod ? '上期(' + data.prevPeriod + ')' : '上期'} 环比</span>
@@ -136,7 +136,7 @@ export default function KpiPage() {
                 {options.map((m) => <SelectItem key={m} value={m}>{m}</SelectItem>)}
               </SelectContent>
             </Select>
-            <Button variant="outline" disabled={isFetching} onClick={() => void refetch()}>{isFetching ? '正在刷新…' : '立即刷新'}</Button>
+            <Button variant="outline" disabled={isFetching || revoked} onClick={() => void refetch()}>{isFetching ? '正在刷新…' : '立即刷新'}</Button>
           </div>
         }
       />
@@ -183,7 +183,7 @@ export default function KpiPage() {
 
           <ReportPanel
             title="当月分仓表现"
-            description={`${data?.period ?? ''} 各仓库销售净额 / 毛利 / 订单数 / 客单`}
+            description={`${data?.period ?? ''} 各仓库销售净额 / 毛利 / 订单数 / 客单。销售单列表按创建日期筛选，可含未发货订单，与本表统计范围不同。`}
             empty={!data?.byWarehouse?.length}
             emptyTitle="该月暂无分仓数据"
             emptyDescription="当前期间内没有已出库销售单"

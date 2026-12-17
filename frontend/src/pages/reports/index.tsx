@@ -7,7 +7,7 @@ import { useActiveWorkspaceTab } from '@/hooks/useActiveWorkspaceTab'
 import { productIdentityColumns } from '@/components/shared/productIdentityColumns'
 import { Fragment, useId, useMemo, useReducer, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { useQuery } from '@tanstack/react-query'
+import { useReportQuery } from './reportAccess'
 import { BarChart, Bar, Legend, LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip } from 'recharts'
 import type { InventoryStats, TurnoverUnavailableReason } from '@/api/reports'
 import { getInventoryStatsApi, getPurchaseStatsApi, getSaleStatsApi, getPurchasePriceTrendApi } from '@/api/reports'
@@ -90,8 +90,8 @@ export default function ReportsPage() {
   const [dateReset, resetDateFields] = useReducer((version: number) => version + 1, 0)
   const dateInputId = useId()
   const rangeInvalid = !!(startDate && endDate && startDate > endDate)
-  const [pickerOpen, setPickerOpen] = useState(false)
-  const [priceProduct, setPriceProduct] = useState<{ id: number; name: string } | null>(null)
+  const [pickerOwner, setPickerOwner] = useState<number | null>(null)
+  const [selection, setSelection] = useState<{ id: number; name: string; owner: number } | null>(null)
 
   const summaryTabs: { key: SummaryTab; label: string }[] = [
     { key: 'purchase', label: '采购统计' },
@@ -118,24 +118,25 @@ export default function ReportsPage() {
     ? `${applied.startDate} 至 ${applied.endDate}`
     : applied.startDate ? `自 ${applied.startDate} 起` : applied.endDate ? `截至 ${applied.endDate}` : '不限'
 
-  const purchaseQ = useQuery({
+  const purchaseQ = useReportQuery({
     queryKey: ['report-purchase', applied],
     queryFn: () => getPurchaseStatsApi(applied),
     enabled: active && (tab === 'purchase' || tab === 'compare'),
   })
-  const saleQ = useQuery({
+  const saleQ = useReportQuery({
     queryKey: ['report-sale', applied],
     queryFn: () => getSaleStatsApi(applied),
     enabled: active && (tab === 'sale' || tab === 'compare'),
   })
-  const invQ = useQuery({
+  const invQ = useReportQuery({
     queryKey: ['report-inv', applied],
     queryFn: () => getInventoryStatsApi(applied),
     enabled: active && tab === 'inventory',
   })
 
   // 采购价格趋势：只在商品已选且位于采购 tab 时请求
-  const priceTrendQ = useQuery({
+  const priceProduct = selection?.owner === purchaseQ.owner ? selection : null
+  const priceTrendQ = useReportQuery({
     queryKey: ['report-price-trend', priceProduct?.id, applied],
     queryFn: () => getPurchasePriceTrendApi({ productId: priceProduct!.id, ...applied }),
     enabled: active && tab === 'purchase' && priceProduct != null,
@@ -310,7 +311,7 @@ export default function ReportsPage() {
                         按商品查看已收齐采购单的月度均价（当前日期范围），便于观察进价波动
                       </p>
                     </div>
-                    <Button variant="outline" size="sm" onClick={() => setPickerOpen(true)}>
+                    <Button variant="outline" size="sm" onClick={() => setPickerOwner(purchaseQ.owner)}>
                       {priceProduct ? `切换商品：${priceProduct.name}` : '选择商品'}
                     </Button>
                   </div>
@@ -471,11 +472,12 @@ export default function ReportsPage() {
       </section>
 
       <ProductFinderModal
-        open={pickerOpen}
-        onClose={() => setPickerOpen(false)}
+        key={purchaseQ.owner}
+        open={pickerOwner === purchaseQ.owner && !!purchaseQ.data}
+        onClose={() => setPickerOwner(null)}
         onConfirm={(product) => {
-          setPriceProduct({ id: product.id, name: product.name })
-          setPickerOpen(false)
+          setSelection({ id: product.id, name: product.name, owner: purchaseQ.owner })
+          setPickerOwner(null)
         }}
       />
     </div>

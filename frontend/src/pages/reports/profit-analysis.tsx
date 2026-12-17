@@ -6,15 +6,15 @@ import KeepAliveSection from '@/components/shared/KeepAliveSection'
 import { money } from '@/lib/format'
 import { useActiveWorkspaceTab } from '@/hooks/useActiveWorkspaceTab'
 import { ProductIdentitySummary } from '@/components/shared/ProductIdentitySummary'
-import { useMemo, useState } from 'react'
-import { useQuery } from '@tanstack/react-query'
+import { useMemo, useReducer, useRef, useState } from 'react'
+import { useReportQuery } from './reportAccess'
 import { useNavigate } from 'react-router-dom'
 import PageHeader from '@/components/shared/PageHeader'
 import DataTable from '@/components/shared/DataTable'
 import { DateRangeQueryBar } from '@/components/shared/DateRangeQueryBar'
 import { Button } from '@/components/ui/button'
 import { SoftStatusLabel } from '@/components/shared/StatusBadge'
-import { getMonthDateRange, getRelativeDateRange } from '@/lib/dateRange'
+import { getMonthDateRange, getRelativeDateRange, isReversedDateRange } from '@/lib/dateRange'
 import { useWorkspaceStore } from '@/store/workspaceStore'
 import { ReportQueryFeedback } from './ReportQueryFeedback'
 import { costBasisNote } from './costBasisNote'
@@ -52,7 +52,14 @@ export default function ProfitAnalysisPage() {
   const [endDate, setEndDate] = useState(recent30d.endDate)
   const [applied, setApplied] = useState({ startDate: recent30d.startDate, endDate: recent30d.endDate })
 
-  const profitQ = useQuery({
+  const rangeForm = useRef<HTMLFormElement>(null)
+  const invalidYear = [startDate, endDate].some(date => date && (date < '1000-01-01' || date > '9999-12-31'))
+  const [dateReset, resetDates] = useReducer((version: number) => version + 1, 0)
+  const appliedRange = applied.startDate && applied.endDate
+    ? `${applied.startDate} 至 ${applied.endDate}`
+    : applied.startDate ? `自 ${applied.startDate} 起` : applied.endDate ? `截至 ${applied.endDate}` : '不限'
+
+  const profitQ = useReportQuery({
     queryKey: ['profit-analysis', applied],
     enabled: active,
     queryFn: () => getProfitAnalysisApi({
@@ -73,7 +80,7 @@ export default function ProfitAnalysisPage() {
       parts.push(`${summary.missingCostLineCount} 行无成本数据按 0 计，毛利可能偏高`)
     }
     if (Number(summary.estimatedCostAmount) > 0) {
-      parts.push(`其中 ${money(summary.estimatedCostAmount)} 按当前进价估算`)
+      parts.push(`原出库成本中 ${money(summary.estimatedCostAmount)} 按当前进价估算，销售成本已另扣退货成本`)
     }
     return parts.join('；')
   })()
@@ -83,8 +90,26 @@ export default function ProfitAnalysisPage() {
     if (canOpen(path) && addTab({ ...buildWorkspaceTabRegistrationFromPath(path), title })) navigate(path)
   }
 
-  function applyFilters() {
+  function applyPreset({ startDate, endDate }: { startDate: string; endDate: string }) {
+    setStartDate(startDate)
+    setEndDate(endDate)
     setApplied({ startDate, endDate })
+    resetDates()
+  }
+
+  async function exportRanking() {
+    const canDownload = profitQ.captureAccess()
+    if (!canDownload()) return
+    try {
+      await downloadExport('/export/profit-analysis', {
+        ...(applied.startDate ? { startDate: applied.startDate } : {}),
+        ...(applied.endDate ? { endDate: applied.endDate } : {}),
+      }, canDownload)
+    } catch (error) {
+      if (!canDownload()) return
+      profitQ.clearDenied(error)
+      toast.error((error as Error).message)
+    }
   }
 
   const presetItems = [
@@ -148,50 +173,48 @@ export default function ProfitAnalysisPage() {
     <div className="space-y-4">
       <PageHeader
         title="利润 / 库存分析"
-        description="查看销售毛利、商品毛利与库存金额分析。"
+        description="销售毛利和商品毛利按销售单创建日期统计，库存金额和滞销库存按当前数据展示。"
         actions={(
           <div className="flex flex-wrap gap-2">
-            <Button variant="outline"
-              onClick={() => downloadExport('/export/profit-analysis', {
-                ...(applied.startDate ? { startDate: applied.startDate } : {}),
-                ...(applied.endDate ? { endDate: applied.endDate } : {}),
-              }).catch(e => toast.error((e as Error).message))}>
+            <Button variant="outline" disabled={profitQ.revoked} onClick={() => void exportRanking()}>
               导出排行榜
             </Button>
             {canOpen('/sale') && <Button variant="outline" onClick={() => openPath('/sale', '销售订单')}>查看销售订单</Button>}
             {canOpen('/inventory/overview') && <Button variant="outline" onClick={() => openPath('/inventory/overview', '库存总览')}>查看库存总览</Button>}
-            <Button disabled={isFetching} onClick={() => void refetch()}>{isFetching ? '正在刷新…' : '立即刷新'}</Button>
+            <Button disabled={isFetching || profitQ.revoked} onClick={() => void refetch()}>{isFetching ? '正在刷新…' : '立即刷新'}</Button>
           </div>
         )}
       />
 
 
       <div className="grid gap-3 sm:grid-cols-2 min-[960px]:grid-cols-4">
-        <SummaryCard label="销售毛利" value={money(summary?.grossProfit)} hint={`不含税销售净额 ${money(summary?.saleAmount)}（已扣退货与已开有效销项税）`} negative={(summary?.grossProfit ?? 0) < 0} />
+        <SummaryCard label="销售毛利" value={money(summary?.grossProfit)} hint={`不含税销售净额 ${money(summary?.saleAmount)}（已扣退货与直接关联的有效销项税）`} negative={(summary?.grossProfit ?? 0) < 0} />
         <SummaryCard label="销售成本" value={money(summary?.costAmount)} hint={costBasisHint} />
         <SummaryCard label="库存金额" value={money(summary?.stockValue)} hint="当前账号可查看仓库的全部库存估值" />
         <SummaryCard label="滞销库存" value={summary ? `${summary.slowMovingCount} 种商品` : '—'} hint={`金额 ${money(summary?.slowMovingValue)} · 查看同口径明细`} onClick={() => setTab('slow')} />
       </div>
 
-      <DateRangeQueryBar
-        label="销售开单日期"
-        startDate={startDate}
-        endDate={endDate}
-        onStartDateChange={setStartDate}
-        onEndDateChange={setEndDate}
-        onApply={applyFilters}
-        onReset={() => {
-          setStartDate(recent30d.startDate)
-          setEndDate(recent30d.endDate)
-          setApplied({ startDate: recent30d.startDate, endDate: recent30d.endDate })
-        }}
-        presets={presetItems}
-        onPresetSelect={(preset) => {
-          setStartDate(preset.startDate)
-          setEndDate(preset.endDate)
-          setApplied({ startDate: preset.startDate, endDate: preset.endDate })
-        }}
-      />
+      <form ref={rangeForm} className="space-y-2" onInvalid={event => event.preventDefault()}
+        onSubmit={event => {
+          event.preventDefault()
+          if (!invalidYear && !isReversedDateRange(startDate, endDate)) setApplied({ startDate, endDate })
+        }}>
+        <DateRangeQueryBar
+          key={dateReset}
+          label="销售开单日期"
+          startDate={startDate}
+          endDate={endDate}
+          appliedRange={applied}
+          onStartDateChange={setStartDate}
+          onEndDateChange={setEndDate}
+          onApply={() => rangeForm.current?.requestSubmit()}
+          onReset={() => applyPreset(recent30d)}
+          presets={presetItems}
+          onPresetSelect={applyPreset}
+        />
+        {invalidYear && <p role="alert" className="text-sm text-destructive-ink">销售开单日期的年份应为 1000 至 9999。</p>}
+        <p role="status" className="text-xs text-muted-foreground tabular-nums">已应用的销售开单日期（含导出）：{appliedRange}</p>
+      </form>
 
       <ReportQueryFeedback title="利润 / 库存分析" hasData={!!data} isError={isError} isFetching={isFetching} error={error} onRetry={() => void refetch()} />
 
