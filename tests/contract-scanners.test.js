@@ -82,3 +82,29 @@ test('页面目录的相对导入、嵌套泛型与真实接口路径均被收�
   const src = "import transport from '../../api/client'\n/* transport.get('/example/missing') */\ntransport.get<Page<Array<Row>>>('/example/items')"
   assert.deepEqual(callsInSource('pages/items/view.tsx', src).map(c => c.key), ['GET /api/example/items'])
 })
+
+test('设计清单按实际的懒加载、仓库子页、PDA 参数和兼容跳转解析入口', () => {
+  const { execFileSync } = require('node:child_process')
+  const result = execFileSync(process.execPath, ['scripts/design-audit/inventory.mjs', '--routes'], {
+    cwd: root, encoding: 'utf8',
+  })
+  const { routes } = JSON.parse(result)
+  const entries = new Map(routes.map(route => [route.route, route]))
+  assert.equal(entries.size, routes.length)
+  assert.equal(entries.get('/sale/new').source, 'frontend/src/pages/sale/form/index.tsx')
+  assert.equal(entries.get('/racks').source, 'frontend/src/pages/racks/index.tsx')
+  assert.equal(entries.get('/no-access').source, 'frontend/src/pages/no-access/index.tsx')
+  assert.equal(entries.has('ERP_NO_ACCESS_PATH'), false)
+  assert.equal(entries.get('/pda/check/:id').kind, 'alias')
+  assert.equal(entries.get('/pda/check').aliasTarget, '/pda/sort?mode=check')
+  for (const route of ['/pda/picking/sku/:productId', '/pda/sort/bin/:binId', '/pda/receive/:id']) {
+    assert.equal(entries.get(route).kind, 'dynamic')
+    assert.equal(entries.get(route).pattern, route)
+    assert.equal(entries.get(route).path, null)
+  }
+  for (const entry of routes) {
+    assert.doesNotMatch(entry.page, /undefined/)
+    assert.ok(entry.source && fs.existsSync(path.join(root, entry.source)), entry.route)
+    assert.equal(entry.verification, '未执行')
+  }
+})

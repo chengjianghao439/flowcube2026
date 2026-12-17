@@ -6,6 +6,7 @@
  * Run with Node 22 after frontend dependencies are installed:
  *   node scripts/design-audit/inventory.mjs
  *   node scripts/design-audit/inventory.mjs --check
+ *   node scripts/design-audit/inventory.mjs --routes  (stdout only, no saved reviews)
  * --check checks that the generated inventories are current; it is not a product test.
  * Review fields survive reruns by route/call identity. Their source snapshot is
  * recorded separately, so rerunning cannot promote source inventory to acceptance.
@@ -20,7 +21,10 @@ import { serializeInventory } from './serialize-inventory.mjs'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
 const srcRoot = path.join(root, 'frontend/src')
-const outDir = path.join(root, 'docs/design-audit-2026-10-08')
+// Never overwrite a dated report or attach its manual verification to different sources.
+const outDir = path.join(root, 'output/design-audit')
+const routesOnly = process.argv.includes('--routes')
+if (routesOnly && process.argv.includes('--check')) throw new Error('--routes 与 --check 不能同时使用')
 const outputFile = path.join(outDir, 'coverage.json')
 const require = createRequire(path.join(root, 'frontend/package.json'))
 const ts = require('typescript')
@@ -161,21 +165,28 @@ for (const info of bySource.values()) {
 const routeDefinitions = bySource.get('frontend/src/router/routeDefinitions.ts')
 const componentRegistry = bySource.get('frontend/src/router/routeRegistry.ts')
 const mergedInfo = bySource.get('frontend/src/components/shared/MergedPage.tsx')
-const components = declaration(componentRegistry.sf, 'components')
+const components = declaration(componentRegistry.sf, 'componentLoaders')
+if (!components || !ts.isObjectLiteralExpression(components)) throw new Error('Missing route componentLoaders')
 const componentSources = new Map(components.properties.filter(ts.isPropertyAssignment).map(node => {
   const module = importIn(node.initializer)
-  const file = module ? resolveModule(componentRegistry.sf.fileName, module) : path.join(srcRoot, 'components/shared/MergedPage.tsx')
+  const file = module && resolveModule(componentRegistry.sf.fileName, module)
+  if (!file) throw new Error('Unresolved route component: ' + propertyName(node.name))
   return [propertyName(node.name), { source: relative(file), evidence: where(node) }]
 }))
 const viewSources = new Map(declaration(mergedInfo.sf, 'views').properties.filter(ts.isPropertyAssignment).map(node => [propertyName(node.name), relative(resolveModule(mergedInfo.sf.fileName, importIn(node.initializer)))]))
 const mergedGroups = literal(declaration(bySource.get('frontend/src/router/mergedPageGroups.ts').sf, 'MERGED_PAGE_GROUPS'))
 const warehousePage = bySource.get('frontend/src/pages/warehouse-structure/index.tsx')
-const warehousePaths = literal(declaration(warehousePage.sf, 'KEY_TO_PATH'))
-const warehouseSources = Object.fromEntries(Object.entries(warehousePaths).map(([key, route]) => {
-  const target = [...warehousePage.imports.values()].find(item => item.module === `@/pages/${key}`)
-  return [route, target?.resolved]
+const warehouseSources = Object.fromEntries(literal(declaration(warehousePage.sf, 'views')).map(({ path, Component }) => {
+  const source = warehousePage.imports.get(Component)?.resolved
+  if (!source || !path) throw new Error('Unresolved warehouse view: ' + Component)
+  return [path, source]
 }))
 const pdaInfo = bySource.get('frontend/src/router/pdaRoutes.tsx')
+for (const [name, binding] of pdaInfo.imports) {
+  const target = bySource.get(binding.resolved)?.lazy.get(binding.exportName)
+  if (target) pdaInfo.lazy.set(name, target)
+}
+const noAccess = literal(declaration(bySource.get('frontend/src/router/erpLoginDestination.ts').sf, 'ERP_NO_ACCESS_PATH'))
 const publicInfo = bySource.get('frontend/src/router/index.tsx')
 const pdaNav = literal(declaration(bySource.get('frontend/src/pages/pda/index.tsx').sf, 'ALL_OPS'))
 const dailyNav = literal(declaration(bySource.get('frontend/src/components/shared/DailyWork.tsx').sf, 'DAILY_GROUPS'))
@@ -195,7 +206,7 @@ function purpose(route, title, kind) {
   if (kind === 'alias') return `兼容旧地址，重定向至 ${route}`
   if (kind === 'authentication') return `本人原请求结果核对；登录准入，原业务权限与写权限仍须按页面核查`
   if (route.endsWith('/new') || route === '/sale/new-kit') return `${title}；创建、录入与保存表面`
-  if (route.includes(':id')) return `${title}；具体单据/记录详情、编辑或执行表面`
+  if (route.includes(':')) return `${title}；具体单据/记录详情、编辑或执行表面`
   if (route.startsWith('/pda')) return `${title}；PDA 工作台、扫码作业或设备入口`
   return `${title}；当前已注册页面或工作区子视图`
 }
@@ -228,7 +239,7 @@ function addRoute(data) {
   const id = `route:${data.route}`
   if (routes.some(route => route.id === id)) return
   const group = mergedGroups.find(item => item.views.some(view => view.path === data.route))
-  const actualSource = warehouseSources[data.route] ?? viewSources.get(data.route) ?? data.source
+  const actualSource = warehouseSources[data.route] ?? (group && viewSources.get(data.route)) ?? data.source
   routes.push({ id, ...data, path: data.kind === 'dynamic' ? null : data.route, pattern: data.routePattern ?? data.route, source: actualSource, rendererSource: data.source, category: category(data.aliasTarget ?? data.route), purpose: data.kind === 'fallback' ? '未知地址的路由回退；须独立验证，不作为可遍历业务页' : purpose(data.aliasTarget ?? data.route, data.page, data.kind), mergedWorkspace: group ? { key: group.key, title: group.title, view: group.views.find(view => view.path === data.route)?.label, allViews: group.views.map(view => view.path), permissionFiltered: true } : undefined })
 }
 for (const arrayName of ['routeRegistry', 'routePatterns', 'authenticationRoutes']) {
@@ -251,20 +262,39 @@ function scanJsxRoutes(info, mode) {
     if (ts.isJsxElement(node) && tagName(node.openingElement) === 'Route' || ts.isJsxSelfClosingElement(node) && tagName(node) === 'Route') {
       const opening = ts.isJsxElement(node) ? node.openingElement : node
       const attrs = jsxAttrs(opening)
+      if (attrs.path === 'ERP_NO_ACCESS_PATH') attrs.path = noAccess
       const current = attrs.path ? (attrs.path.startsWith('/') ? attrs.path : attrs.path === '*' && !prefix ? '*' : `${prefix}/${attrs.path}`) : attrs.index ? prefix : prefix
       const elementAttr = opening.attributes.properties.find(attr => ts.isJsxAttribute(attr) && attr.name.text === 'element')
       const tags = elementAttr ? jsxTags(elementAttr) : []
       const component = tags.find(tag => info.lazy.has(tagName(tag)))
       const navigate = tags.find(tag => tagName(tag) === 'Navigate')
+      const checkRedirect = tags.some(tag => tagName(tag) === 'PdaCheckRedirect')
       const landing = tags.find(tag => tagName(tag) === 'LandingGate')
-      if ((attrs.path || attrs.index) && (component || navigate || landing)) {
-        const componentKey = component ? tagName(component) : landing ? 'LandingPage' : 'Navigate'
-        const source = component ? info.lazy.get(componentKey) : landing ? info.lazy.get('LandingPage') : info.source
+      if ((attrs.path || attrs.index) && (component || navigate || landing || checkRedirect)) {
+        const componentKey = component ? tagName(component) : landing ? 'LandingPage' : checkRedirect ? 'PdaCheckRedirect' : 'Navigate'
+        const source = checkRedirect ? info.imports.get(componentKey).resolved : info.lazy.get(componentKey) ?? info.source
         const permission = tags.find(tag => tagName(tag) === 'PdaRoutePermission')
         const permissionAttrs = permission ? jsxAttrs(permission) : undefined
         const nav = pdaNav.find(item => item.path === current)
-        const aliasTarget = navigate ? jsxAttrs(navigate).to : undefined
-        addRoute({ route: current, page: permissionAttrs?.title ?? nav?.label ?? (componentKey === 'PdaIndexPage' ? 'PDA 工作台' : componentKey === 'PdaLoginPage' ? 'PDA 登录' : componentKey === 'PdaBindPage' ? '设备绑定' : landing ? '官网入口' : componentKey === 'LoginPage' ? '系统登录' : componentKey === 'ForbiddenPage' ? '无访问权限' : `跳转 → ${aliasTarget}`), component: componentKey, source, kind: navigate ? current === '*' ? 'fallback' : 'alias' : mode === 'PDA' ? current.includes(':id') ? 'dynamic' : 'static' : 'public', routeEvidence: where(opening), aliasTarget, entryCondition: landing ? '无 hash 且非 file 协议显示官网；已有 hash 由 LandingGate 转系统登录' : undefined, permission: permissionAttrs?.required ?? (mode === 'PDA' ? current === '/pda/login' ? '游客；设备缓存水合闸门' : 'PDA 登录、设备绑定/会话守卫' : '游客/公开路由；见路由父守卫'), navigation: { hidden: !nav, mode: nav ? nav.more ? 'PDA 更多功能（按权限过滤）' : 'PDA 常用作业（按权限过滤）' : mode === 'PDA' ? 'PDA 子作业/条件入口/直达' : '公开/认证/回退入口', declaration: nav } })
+        const aliasTarget = checkRedirect ? '/pda/sort?mode=check' + (current.includes(':id') ? '&taskId=:id' : '') : navigate ? jsxAttrs(navigate).to : undefined
+        const page = permissionAttrs?.title ?? nav?.label ?? ({
+          PdaIndexPage: 'PDA 工作台', PdaLoginPage: 'PDA 登录', PdaBindPage: '设备绑定', PdaSettingsPage: 'PDA 设置',
+          LandingPage: '官网入口', LoginPage: '系统登录', NoAccessPage: '暂无可访问页面', ForbiddenPage: '无访问权限',
+        })[componentKey] ?? (aliasTarget ? `跳转 → ${aliasTarget}` : componentKey)
+        const kind = aliasTarget ? (current === '*' ? 'fallback' : 'alias')
+          : mode === 'PDA' ? (current.includes(':') ? 'dynamic' : 'static') : 'public'
+        addRoute({
+          route: current, page, component: componentKey, source, kind, routeEvidence: where(opening), aliasTarget,
+          entryCondition: landing ? '无 hash 且非 file 协议显示官网；已有 hash 由 LandingGate 转系统登录' : undefined,
+          permission: permissionAttrs?.required ?? (mode === 'PDA'
+            ? current === '/pda/login' ? '游客；设备缓存水合闸门' : 'PDA 登录、设备绑定/会话守卫'
+            : '游客/公开路由；见路由父守卫'),
+          navigation: {
+            hidden: !nav, declaration: nav,
+            mode: nav ? nav.more ? 'PDA 更多功能（按权限过滤）' : 'PDA 常用作业（按权限过滤）'
+              : mode === 'PDA' ? 'PDA 子作业/条件入口/直达' : '公开/认证/回退入口',
+          },
+        })
       }
       if (ts.isJsxElement(node)) for (const child of node.children) walk(child, current)
       return
@@ -429,7 +459,7 @@ for (const info of bySource.values()) {
     }
   })
 }
-const previous = fs.existsSync(outputFile) ? JSON.parse(fs.readFileSync(outputFile, 'utf8')) : undefined
+const previous = !routesOnly && fs.existsSync(outputFile) ? JSON.parse(fs.readFileSync(outputFile, 'utf8')) : undefined
 const oldRecords = new Map([...(previous?.routes ?? []), ...(previous?.surfaces ?? [])].map(record => [record.id, record]))
 const snapshotHash = crypto.createHash('sha256').update([...bySource.values()].map(info => `${info.source}\n${info.text}`).join('\n')).digest('hex')
 function reviewFields(record) {
@@ -459,14 +489,13 @@ for (const surface of surfaces) Object.assign(surface, reviewFields(surface))
 const statusComponents = [...new Set(surfaces.filter(surface => ['表格状态', '状态表面'].includes(surface.type)).map(surface => surface.definition?.source).filter(Boolean))].map(source => ({ source, calls: surfaces.filter(surface => surface.definition?.source === source).map(surface => surface.id), states: stateEvidence(bySource.get(source).sf), actualView: '未查看', verification: '未执行', note: '组件源码能力与每个业务用方必须分别验收' }))
 const data = {
   schemaVersion: 1,
-  auditDate: '2026-10-08',
   sourceCommit: execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim(),
   sourceSnapshot: snapshotHash,
   generatedBy: 'scripts/design-audit/inventory.mjs',
   scope: '当前 frontend/src 可达 ERP/PDA/公开入口、工作区子视图、源码组件调用、弹窗/抽屉/选择器和状态表面',
   evidenceBoundary: '本文件包含静态覆盖地图与按具体路径/条件登记的审查证据。route、import、JSX、共享组件能力、截图捕获或测试文件存在均不能证明 GUI/业务/权限/真机/打印验收。所有新记录未查看、未执行；入口总览、人工细看、交互和状态验证分别记录，不能相互代替。',
   readAllowlist: ['frontend/src/**/*.{ts,tsx,js,jsx}（排除测试、生成代码、声明文件、assets）', '本目录 coverage.json（仅保留人工复核字段）', 'git rev-parse HEAD（版本元数据）'],
-  sources: ['frontend/src/router/routeDefinitions.ts', 'frontend/src/router/routeRegistry.ts', 'frontend/src/router/index.tsx', 'frontend/src/router/pdaRoutes.tsx', 'frontend/src/router/mergedPageGroups.ts', 'frontend/src/components/shared/MergedPage.tsx', 'frontend/src/pages/warehouse-structure/index.tsx', 'frontend/src/pages/pda/index.tsx', 'frontend/src/components/shared/DailyWork.tsx', 'frontend/src/main.tsx'],
+  sources: ['frontend/src/router/routeDefinitions.ts', 'frontend/src/router/routeRegistry.ts', 'frontend/src/router/index.tsx', 'frontend/src/router/pdaRoutes.tsx', 'frontend/src/router/pdaPages.tsx', 'frontend/src/router/PdaCheckRedirect.tsx', 'frontend/src/router/erpLoginDestination.ts', 'frontend/src/router/mergedPageGroups.ts', 'frontend/src/components/shared/MergedPage.tsx', 'frontend/src/pages/warehouse-structure/index.tsx', 'frontend/src/pages/pda/index.tsx', 'frontend/src/components/shared/DailyWork.tsx', 'frontend/src/main.tsx'],
   summary: { routes: routes.length, canonicalRoutes: routes.filter(route => !['alias', 'fallback'].includes(route.kind)).length, aliases: routes.filter(route => route.kind === 'alias').length, fallbacks: routes.filter(route => route.kind === 'fallback').length, dynamicRoutes: routes.filter(route => route.kind === 'dynamic').length, newRoutes: routes.filter(route => route.kind === 'new' || route.route.endsWith('/new') || route.route === '/sale/new-kit').length, authenticationRoutes: routes.filter(route => route.kind === 'authentication').length, pdaRoutes: routes.filter(route => route.category === 'PDA').length, surfaces: surfaces.length, componentCalls: componentCalls.length, statusComponentDefinitions: statusComponents.length, parsedSourceFiles: bySource.size, reachableSourceFiles: reachable.size, excludedUnreachableSourceFiles: excludedFiles.length, actualViewed: routes.filter(route => route.evidence.some(item => item.humanViewed || item.overviewReviewed)).length, capturedRoutes: routes.filter(route => route.evidence.some(item => item.screenshots?.length)).length, overviewReviewedRoutes: routes.filter(route => route.evidence.some(item => item.overviewReviewed)).length, detailReviewedRoutes: routes.filter(route => route.evidence.some(item => item.humanViewed)).length, interactedRoutes: routes.filter(route => route.evidence.some(item => item.interaction)).length, reviewedSurfaces: surfaces.filter(surface => surface.evidence.some(item => item.humanViewed || item.interaction)).length, unreviewedSurfaces: surfaces.filter(surface => !surface.evidence.some(item => item.humanViewed || item.interaction)).length, groups: GROUPS.map(group => ({ group, routes: routes.filter(route => route.category === group).length, surfaces: surfaces.filter(surface => surface.category === group).length })), surfaceTypes: Object.fromEntries([...new Set(surfaces.map(surface => surface.type))].map(type => [type, surfaces.filter(surface => surface.type === type).length])) },
   evidenceIntegration: previous?.evidenceIntegration ?? { method: '尚未合入实际验收记录', sources: [], pending: [] },
   evidenceIndex: previous?.evidenceIndex ?? [],
@@ -497,7 +526,7 @@ function issueSummary(issues) {
   return issues.map(issue => typeof issue === 'string' ? issue : /^F\d{2}$/.test(issue.id ?? '') ? `${issue.id}/${issue.severity}` : `${issue.id ?? '发现'}：${String(issue.description ?? issue.result ?? issue.title ?? '具体结论见JSON').slice(0, 140)}`).join('；')
 }
 const md = [
-  '# 2026-10-08 全系统设计审查覆盖地图',
+  '# 全系统设计审查覆盖地图',
   '',
   `源码提交：\`${data.sourceCommit}\`；扫描源码快照：\`${data.sourceSnapshot}\`（仅本脚本allowlist，不是整工作树/GUI截图版本指纹）。`,
   '',
@@ -519,7 +548,7 @@ const md = [
   '',
   cell(data.evidenceIntegration.method),
   '',
-  `coverage.json 的 evidenceIndex 收录 ${data.evidenceIndex.length} 条明确来源索引，保留观察路径、截图、阶段、人工查看/交互与调用记录关联。问题列的F01–F17对应 findings.md；映射仅表示源/调用影响范围，完整逐项结论及验证边界在JSON，不表示本页已经复现或全状态通过。`,
+  `coverage.json 的 evidenceIndex 收录 ${data.evidenceIndex.length} 条明确来源索引，保留观察路径、截图、阶段、人工查看/交互与调用记录关联。映射仅表示源/调用影响范围，完整逐项结论及验证边界在JSON，不表示本页已经复现或全状态通过。`,
   '',
   ...(data.evidenceIntegration.sources ?? []).map(item => `- ${cell(typeof item === 'string' ? item : JSON.stringify(item))}`),
   '',
@@ -570,9 +599,11 @@ const md = [
   ...data.excludedSources.map(item => `- \`${item.source}\` — ${item.reason}`),
   '',
 ].join('\n')
-const json = serializeInventory(data)
-const routeMap = JSON.stringify({ sourceCommit: data.sourceCommit, sourceSnapshot: data.sourceSnapshot, evidenceBoundary: data.evidenceBoundary, routes: routes.map(route => ({ route: route.route, path: route.kind === 'dynamic' ? null : route.route, pattern: route.routePattern ?? (route.route.includes(':id') ? route.route : null), kind: route.kind, aliases: routes.filter(alias => alias.aliasTarget === route.route).map(alias => alias.route), aliasTarget: route.aliasTarget ?? null, source: route.source, rendererSource: route.rendererSource, category: route.category, routeKey: route.mergedWorkspace?.key ?? route.aliasTarget ?? route.route, page: route.page, permission: route.permission, navigation: route.navigation, actualView: route.actualView, verification: route.verification.gui })) }, null, 2) + '\n'
-if (process.argv.includes('--check')) {
+const json = routesOnly ? null : serializeInventory(data)
+const routeMap = JSON.stringify({ sourceCommit: data.sourceCommit, sourceSnapshot: data.sourceSnapshot, evidenceBoundary: data.evidenceBoundary, routes: routes.map(route => ({ route: route.route, path: route.kind === 'dynamic' ? null : route.route, pattern: route.routePattern ?? (route.route.includes(':') ? route.route : null), kind: route.kind, aliases: routes.filter(alias => alias.aliasTarget === route.route).map(alias => alias.route), aliasTarget: route.aliasTarget ?? null, source: route.source, rendererSource: route.rendererSource, category: route.category, routeKey: route.mergedWorkspace?.key ?? route.aliasTarget ?? route.route, page: route.page, permission: route.permission, navigation: route.navigation, actualView: route.actualView, verification: route.verification.gui })) }, null, 2) + '\n'
+if (routesOnly) {
+  process.stdout.write(routeMap)
+} else if (process.argv.includes('--check')) {
   const mismatches = [[outputFile, json], [path.join(outDir, 'coverage.md'), md], [path.join(outDir, 'routes.json'), routeMap]].filter(([file, value]) => !fs.existsSync(file) || fs.readFileSync(file, 'utf8') !== value).map(([file]) => relative(file))
   if (mismatches.length) { process.stderr.write(`Inventory stale: ${mismatches.join(', ')}\n`); process.exitCode = 1 }
 } else {
@@ -581,4 +612,4 @@ if (process.argv.includes('--check')) {
   fs.writeFileSync(path.join(outDir, 'coverage.md'), md)
   fs.writeFileSync(path.join(outDir, 'routes.json'), routeMap)
 }
-process.stdout.write(JSON.stringify(data.summary, null, 2) + '\n')
+if (!routesOnly) process.stdout.write(JSON.stringify(data.summary, null, 2) + '\n')
