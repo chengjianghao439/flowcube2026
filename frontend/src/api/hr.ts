@@ -31,6 +31,7 @@ export interface HrPayroll {
 
 export interface HrSocialRate {
   id?: number
+  companyId?: number
   year: string
   socialCompanyRate: number
   socialPersonalRate: number
@@ -77,8 +78,8 @@ export const updateHrEmployeeApi = (id: number, body: Partial<{
   isActive: boolean
 }>) => client.put<unknown>(`/hr/employees/${id}`, body)
 
-export const getHrSocialRatesApi = () => client.get<HrSocialRate[]>('/hr/social-rates')
-export const upsertHrSocialRateApi = (body: HrSocialRate) => client.put<{ id: number }>('/hr/social-rates', body)
+export const getHrSocialRatesApi = (year: string) => client.get<HrSocialRate>('/hr/social-rates', { params: { year } })
+export const upsertHrSocialRateApi = (body: HrSocialRate) => client.put<HrSocialRate>('/hr/social-rates', body)
 
 export const getHrPayrollsApi = (params?: { page?: number; pageSize?: number; period?: string }) =>
   client.get<PaginatedData<HrPayroll>>('/hr/payrolls', { params })
@@ -97,7 +98,7 @@ export const updateHrPayrollLineApi = (id: number, lineId: number, gross: number
   client.patch<unknown>(`/hr/payrolls/${id}/lines/${lineId}`, { gross }, { headers: withRequestKeyHeaders(requestKey) })
 
 export const batchUpdateHrPayrollLinesApi = (id: number, lines: Array<{ lineId: number; gross: number }>, requestKey?: string) =>
-  client.put<unknown>(
+  client.put<{ payrollId: number; updated: number }>(
     `/hr/payrolls/${id}/lines`,
     { lines },
     requestKey ? { headers: withRequestKeyHeaders(requestKey) } : undefined,

@@ -22,8 +22,8 @@ const lineIdSchema = idSchema.extend({ lineId: z.coerce.number().int().positive(
 const lineSchema = z.object({ gross: z.number().finite().min(0).max(999999999.99).refine(v => Math.abs(v * 100 - Math.round(v * 100)) < 0.00001, '工资最多两位小数') }).strict()
 const batchLinesSchema = z.object({
   lines: z.array(z.object({
-    lineId: z.number().int().positive(),
-    gross: z.number().finite().min(0).max(999999999.99),
+    lineId: z.number().int().positive().safe(),
+    gross: lineSchema.shape.gross,
   })).min(1),
 })
 const paySchema = z.object({

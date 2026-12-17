@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Calculator, CheckCircle2, Plus, UserPlus } from 'lucide-react'
 import PageHeader from '@/components/shared/PageHeader'
@@ -50,12 +50,31 @@ const PAYROLL_STATUS: Record<number, { label: string; tone: 'draft' | 'info' | '
   3: { label: '已发放', tone: 'success' },
 }
 
+const rateFields = [
+  ['socialCompanyRate', '单位社保总比例'], ['socialPersonalRate', '个人社保总比例'],
+  ['fundCompanyRate', '单位公积金比例'], ['fundPersonalRate', '个人公积金比例'],
+  ['baseMin', '基数下限'], ['baseMax', '基数上限'],
+] as const
+type RateField = typeof rateFields[number][0]
+type GrossLine = { lineId: number; gross: number }
+
+function validGross(text: string) {
+  const amount = Number(text)
+  return text.trim() !== '' && Number.isFinite(amount) && amount >= 0 && amount <= 999999999.99
+    && Math.abs(amount * 100 - Math.round(amount * 100)) < 0.00001
+}
+
 export default function HrPayrollPage() {
+  const companyId = useCompanyStore(s => s.companyId)
   const { can } = usePermission()
   const canManage = can(PERMISSIONS.HR_PAYROLL_MANAGE)
+  // 切换账套或撤回管理权限时，原账套的弹窗与编辑状态一并失效。
+  return <PayrollWorkspace key={`${companyId}:${canManage}`} companyId={companyId} canManage={canManage} />
+}
+
+function PayrollWorkspace({ companyId, canManage }: { companyId: number; canManage: boolean }) {
   const qc = useQueryClient()
 
-  const companyId = useCompanyStore(s => s.companyId)
   const defaultPeriod = todayYmd().slice(0, 7).replace('-', '')
   const [selectedPayrollId, setSelectedPayrollId] = useState<number | null>(null)
   const [confirmPayId, setConfirmPayId] = useState<number | null>(null)
@@ -64,10 +83,8 @@ export default function HrPayrollPage() {
   const [empDialogOpen, setEmpDialogOpen] = useState(false)
   const [editingEmp, setEditingEmp] = useState<HrEmployee | null>(null)
   const [ratesDialogOpen, setRatesDialogOpen] = useState(false)
-  const [rateDraft, setRateDraft] = useState<HrSocialRate>({
-    year: todayYmd().slice(0, 4), socialCompanyRate: 0.255, socialPersonalRate: 0.105,
-    fundCompanyRate: 0.07, fundPersonalRate: 0.07, baseMin: 4000, baseMax: 35000,
-  })
+  const [rateYear, setRateYear] = useState(() => todayYmd().slice(0, 4))
+  const [rateDraft, setRateDraft] = useState<Partial<Record<RateField, string>>>({})
   const [payrollDialogOpen, setPayrollDialogOpen] = useState(false)
   const [empName, setEmpName] = useState('')
   const [empNo, setEmpNo] = useState('')
@@ -75,13 +92,6 @@ export default function HrPayrollPage() {
   const [newPeriod, setNewPeriod] = useState(defaultPeriod)
   const [grossDrafts, setGrossDrafts] = useState<Record<number, string>>({})
   const [confirmCalcOpen, setConfirmCalcOpen] = useState(false)
-
-  useEffect(() => {
-    setSelectedPayrollId(null)
-    setConfirmCalcOpen(false)
-    setConfirmPayId(null)
-    setGrossDrafts({})
-  }, [companyId])
 
   const employeesQuery = useQuery({
     queryKey: useCompanyQueryKey(['hr-employees']),
@@ -101,12 +111,38 @@ export default function HrPayrollPage() {
     queryFn: () => getActiveAccountsApi(),
     enabled: confirmPayId != null,
   })
+  const hasYear = /^\d{4}$/.test(rateYear)
   const socialRatesQuery = useQuery({
-    queryKey: ['hr-social-rates'],
-    queryFn: getHrSocialRatesApi,
-    enabled: ratesDialogOpen,
+    queryKey: useCompanyQueryKey(['hr-social-rates', rateYear]),
+    queryFn: () => getHrSocialRatesApi(rateYear),
+    enabled: ratesDialogOpen && hasYear,
+    staleTime: 0,
   })
+  const rates = socialRatesQuery.data
+  const ratesMatch = rates?.year === rateYear && (rates.companyId == null || rates.companyId === companyId)
+  const rateValue = (field: RateField) => rateDraft[field] ?? (ratesMatch ? String(rates[field]) : '')
+  const ratesValid = ratesMatch && rateFields.every(([field]) => {
+    const text = rateValue(field)
+    const value = Number(text)
+    const ratio = field.endsWith('Rate')
+    const scaled = value * (ratio ? 10000 : 100)
+    return text.trim() !== '' && Number.isFinite(value) && value >= 0 && (!ratio || value <= 1)
+      && Math.abs(scaled - Math.round(scaled)) < 0.00001
+  })
+  const ratesReady = ratesMatch && !socialRatesQuery.isFetching && !socialRatesQuery.isError
   const activeAccounts = accountsQuery.data ?? []
+
+  const refreshPayroll = (payrollId: number) => Promise.all([
+    qc.invalidateQueries({ queryKey: ['hr-payroll-detail', companyId, payrollId] }),
+    qc.invalidateQueries({ queryKey: ['hr-payrolls', companyId] }),
+  ])
+  const clearSaved = (lines: GrossLine[]) => setGrossDrafts(previous => {
+    const remaining = { ...previous }
+    for (const { lineId, gross } of lines) {
+      if (validGross(remaining[lineId] ?? '') && Number(remaining[lineId]) === gross) delete remaining[lineId]
+    }
+    return remaining
+  })
 
   const createEmp = useMutation({
     mutationFn: () => editingEmp
@@ -131,26 +167,33 @@ export default function HrPayrollPage() {
     onSuccess: () => { toast.success('员工在职状态已更新'); void qc.invalidateQueries({ queryKey: ['hr-employees'] }) },
   })
   const saveRateMut = useMutation({
-    mutationFn: () => upsertHrSocialRateApi(rateDraft),
-    onSuccess: () => { toast.success('社保公积金比例已保存'); setRatesDialogOpen(false); void qc.invalidateQueries({ queryKey: ['hr-social-rates'] }) },
+    mutationFn: (input: HrSocialRate) => upsertHrSocialRateApi(input),
+    onSuccess: (_, input) => {
+      toast.success('社保公积金比例已保存')
+      setRatesDialogOpen(false)
+      void qc.invalidateQueries({ queryKey: ['hr-social-rates', companyId, input.year], refetchType: 'none' })
+    },
     onError: (e: Error) => toast.error(e.message || '保存失败'),
   })
   const batchSaveMut = useMutation({
-    mutationFn: ({ payrollId, lines }: { payrollId: number; lines: Array<{ lineId: number; gross: number }> }) =>
-      batchUpdateHrPayrollLinesApi(payrollId, lines),
-    onSuccess: () => {
-      toast.success('批量保存应发工资成功')
-      setGrossDrafts({})
-      void qc.invalidateQueries({ queryKey: ['hr-payroll-detail', selectedPayrollId] })
-      void qc.invalidateQueries({ queryKey: ['hr-payrolls'] })
+    mutationFn: async ({ payrollId, lines }: { payrollId: number; lines: GrossLine[] }) => {
+      const result = await batchUpdateHrPayrollLinesApi(payrollId, lines)
+      if (result.payrollId !== payrollId || result.updated !== lines.length) {
+        throw new Error('工资明细未全部保存，请核对原单。已保留本次录入。')
+      }
     },
+    onSuccess: async (_, { payrollId, lines }) => {
+      await refreshPayroll(payrollId)
+      clearSaved(lines)
+      toast.success('批量保存应发工资成功')
+    },
+    onError: (e: Error) => toast.error(e.message || '批量保存失败，已保留本次录入。'),
   })
   const accruePayroll = useMutation({
     mutationFn: (id: number) => accrueHrPayrollApi(id),
-    onSuccess: () => {
+    onSuccess: async (_, id) => {
       toast.success('已完成月末工资计提确认')
-      void qc.invalidateQueries({ queryKey: ['hr-payroll-detail', selectedPayrollId] })
-      void qc.invalidateQueries({ queryKey: ['hr-payrolls'] })
+      await refreshPayroll(id)
     },
     onError: (e: Error) => toast.error(e.message || '计提失败'),
   })
@@ -178,47 +221,51 @@ export default function HrPayrollPage() {
       }
       return updateHrPayrollLineApi(payrollId, lineId, gross, key)
     },
-    onSuccess: (_res, vars) => {
+    onSuccess: async (_res, vars) => {
       saveLineKeysRef.current.delete(`${vars.payrollId}:${vars.lineId}:${vars.gross}`)
+      await refreshPayroll(vars.payrollId)
+      clearSaved([vars])
       toast.success('应发工资已保存')
-      void qc.invalidateQueries({ queryKey: ['hr-payroll-detail', selectedPayrollId] })
-      void qc.invalidateQueries({ queryKey: ['hr-payrolls'] })
     },
   })
 
   const calcPayroll = useMutation({
     mutationFn: (id: number) => calculateHrPayrollApi(id),
-    onSuccess: () => {
+    onSuccess: async (_, id) => {
       toast.success('工资核算完成')
-      void qc.invalidateQueries({ queryKey: ['hr-payroll-detail', selectedPayrollId] })
-      void qc.invalidateQueries({ queryKey: ['hr-payrolls'] })
+      await refreshPayroll(id)
     },
   })
 
   const payPayroll = useMutation({
     mutationFn: ({ id, accountId, paidDate }: { id: number; accountId: number; paidDate: string }) =>
       payHrPayrollApi(id, { accountId, paidDate }, paySubmit.keyRef.current),
-    onSuccess: () => {
+    onSuccess: async (_, { id }) => {
       paySubmit.settle()
       toast.success('工资已发放并扣减资金账户')
-      void qc.invalidateQueries({ queryKey: ['hr-payroll-detail'] })
-      void qc.invalidateQueries({ queryKey: ['hr-payrolls'] })
+      await refreshPayroll(id)
       void qc.invalidateQueries({ queryKey: ['finance-accounts'] })
       void qc.invalidateQueries({ queryKey: ['finance-account-transactions'] })
       void qc.invalidateQueries({ queryKey: ['finance-dashboard'] })
       void qc.invalidateQueries({ queryKey: ['dash-finance'] })
     },
-    onError: (e: Error) => {
+    onError: async (e: Error, { id }) => {
       const outcome = paySubmit.classify(e)
       if (outcome === 'uncertain') {
-        toast.error('网络超时或响应异常，已保留原请求标识，重试将自动防重')
+        toast.error('工资发放结果待核对，请先核对工资单状态和资金流水。')
       }
+      await refreshPayroll(id)
     },
   })
 
   const employees = employeesQuery.data?.list ?? []
   const payrolls = payrollsQuery.data?.list ?? []
-  const detail = detailQuery.data
+  const detail = detailQuery.isError ? undefined : detailQuery.data
+  const edits = detail?.lines.filter(line => grossDrafts[line.id] !== undefined) ?? []
+  const invalidEdits = edits.some(line => !validGross(grossDrafts[line.id]))
+  const savingGross = batchSaveMut.isPending || saveLine.isPending
+  const busy = savingGross || calcPayroll.isPending || accruePayroll.isPending || payPayroll.isPending || detailQuery.isFetching
+  const canCalculate = !busy && edits.length === 0 && !!detail?.lines.length && (detail.status === 1 || detail.status === 2)
 
   return (
     <div className="space-y-4">
@@ -227,7 +274,11 @@ export default function HrPayrollPage() {
         description="维护员工档案、按月录入应发工资并完成社保个税核算与发放。"
         actions={canManage ? (
           <div className="flex items-center gap-2">
-            <Button size="sm" variant="outline" className="h-9" onClick={() => setRatesDialogOpen(true)}>
+            <Button size="sm" variant="outline" className="h-9" onClick={() => {
+              setRateYear(todayYmd().slice(0, 4))
+              setRateDraft({})
+              setRatesDialogOpen(true)
+            }}>
               社保比例
             </Button>
             <Button size="sm" variant="outline" className="h-9 gap-1.5" onClick={() => { setEditingEmp(null); setEmpName(''); setEmpNo(''); setEmpDept(''); setEmpDialogOpen(true) }}>
@@ -264,7 +315,7 @@ export default function HrPayrollPage() {
                       key={p.id}
                       type="button"
                       aria-pressed={active}
-                      onClick={() => { setSelectedPayrollId(p.id); setGrossDrafts({}) }}
+                      onClick={() => setSelectedPayrollId(p.id)}
                       className={`flex w-full items-center justify-between px-4 py-3 text-left text-sm transition-colors hover:bg-muted/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${active ? 'bg-accent/60' : ''}`}
                     >
                       <div>
@@ -325,30 +376,28 @@ export default function HrPayrollPage() {
             noPadding
             actions={detail && canManage ? (
               <div className="flex flex-wrap items-center gap-2">
-                {detail.status === 1 && Object.keys(grossDrafts).length > 0 && (
-                  <Button size="sm" variant="outline" className="h-9" disabled={batchSaveMut.isPending} onClick={() => {
-                    const lines = Object.entries(grossDrafts)
-                      .filter(([, v]) => v.trim() !== '' && !Number.isNaN(Number(v)))
-                      .map(([k, v]) => ({ lineId: Number(k), gross: Number(v) }))
-                    if (lines.length) batchSaveMut.mutate({ payrollId: detail.id, lines })
-                  }}>批量保存</Button>
+                {detail.status === 1 && edits.length > 0 && (
+                  <Button size="sm" variant="outline" className="h-9" disabled={busy || invalidEdits} onClick={() => {
+                    const lines = edits.map(({ id }) => ({ lineId: id, gross: Number(grossDrafts[id]) }))
+                    batchSaveMut.mutate({ payrollId: detail.id, lines })
+                  }}>{batchSaveMut.isPending ? '保存中…' : '批量保存'}</Button>
                 )}
                 {(detail.status === 1 || detail.status === 2) && (
-                  <Button size="sm" variant="outline" className="h-9 gap-1" disabled={calcPayroll.isPending}
+                  <Button size="sm" variant="outline" className="h-9 gap-1" disabled={!canCalculate}
                     onClick={() => setConfirmCalcOpen(true)}>
                     <Calculator className="h-3.5 w-3.5" aria-hidden="true" />
                     {calcPayroll.isPending ? '核算中…' : (detail.status === 1 ? '核算个税' : '重新核算')}
                   </Button>
                 )}
                 {detail.status === 2 && !detail.accruedAt && (
-                  <Button size="sm" variant="outline" className="h-9" disabled={accruePayroll.isPending}
+                  <Button size="sm" variant="outline" className="h-9" disabled={busy}
                     onClick={() => accruePayroll.mutate(detail.id)}>
                     {accruePayroll.isPending ? '计提中…' : '月末计提'}
                   </Button>
                 )}
                 {detail.accruedAt && <SoftStatusLabel label="已计提" tone="info" />}
                 {detail.status === 2 && (
-                  <Button size="sm" className="h-9 gap-1" disabled={payPayroll.isPending}
+                  <Button size="sm" className="h-9 gap-1" disabled={busy}
                     onClick={() => { setPayDate(todayYmd()); setPayAccountId(''); setConfirmPayId(detail.id) }}>
                     <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
                     {payPayroll.isPending ? '发放中…' : '确认发放'}
@@ -357,6 +406,21 @@ export default function HrPayrollPage() {
               </div>
             ) : undefined}
           >
+            {detail?.status === 1 && edits.length > 0 && (
+              <div role="status" className="flex flex-wrap items-center justify-between gap-2 border-b px-4 py-2 text-sm">
+                <span>{invalidEdits
+                  ? '请填写有效应发额，最多两位小数。零工资请填 0。'
+                  : `有 ${edits.length} 行应发工资未保存，请先保存再核算。`}</span>
+                <Button size="sm" variant="ghost" disabled={busy} onClick={() => setGrossDrafts(previous => {
+                  const next = { ...previous }
+                  for (const { id } of edits) delete next[id]
+                  return next
+                })}>撤销本单修改</Button>
+              </div>
+            )}
+            {detail?.lines.length === 0 && (
+              <p role="status" className="px-4 py-3 text-sm">本单没有员工明细，无法核算，请核对在职状态和入职月份。</p>
+            )}
             {selectedPayrollId == null ? (
               <div className="p-6"><EmptyState variant="no-data" title="尚未选择工资单" description="请从左侧选择一张工资单查看或录入明细。" compact /></div>
             ) : detailQuery.isError ? (
@@ -398,6 +462,8 @@ export default function HrPayrollPage() {
                                 min="0"
                                 step="0.01"
                                 value={draft}
+                                disabled={savingGross || calcPayroll.isPending}
+                                aria-invalid={!validGross(draft) && grossDrafts[line.id] !== undefined}
                                 placeholder="录入金额"
                                 aria-label={`${line.employeeName}应发工资`}
                                 onChange={e => setGrossDrafts(prev => ({ ...prev, [line.id]: e.target.value }))}
@@ -414,7 +480,7 @@ export default function HrPayrollPage() {
                                 size="sm"
                                 variant="outline"
                                 className="h-8 px-2.5 text-xs"
-                                disabled={saveLine.isPending || draft.trim() === '' || Number.isNaN(Number(draft))}
+                                disabled={busy || !validGross(draft)}
                                 onClick={() => saveLine.mutate({ payrollId: detail.id, lineId: line.id, gross: Number(draft) })}
                               >
                                 {saveLine.isPending && saveLine.variables?.lineId === line.id ? '保存中…' : '保存'}
@@ -456,8 +522,8 @@ export default function HrPayrollPage() {
             <Input id="hr-emp-name" className="h-9" value={empName} onChange={e => setEmpName(e.target.value)} placeholder="请输入姓名" />
           </div>
           <div className="space-y-1.5">
-            <Label htmlFor="hr-emp-no">工号（选填）</Label>
-            <Input id="hr-emp-no" className="h-9" value={empNo} onChange={e => setEmpNo(e.target.value)} placeholder="留空自动生成" />
+            <Label htmlFor="hr-emp-no">{editingEmp ? '工号（只读）' : '工号（选填）'}</Label>
+            <Input id="hr-emp-no" className="h-9" readOnly={!!editingEmp} value={empNo} onChange={e => setEmpNo(e.target.value)} placeholder="留空自动生成" />
           </div>
           <div className="space-y-1.5">
             <Label htmlFor="hr-emp-dept">部门（选填）</Label>
@@ -500,7 +566,7 @@ export default function HrPayrollPage() {
         loading={calcPayroll.isPending}
         onCancel={() => { if (!calcPayroll.isPending) setConfirmCalcOpen(false) }}
         onConfirm={() => {
-          if (!detail) return
+          if (!detail || !canCalculate || !canManage) return
           calcPayroll.mutate(detail.id, { onSettled: () => setConfirmCalcOpen(false) })
         }}
       />
@@ -519,7 +585,7 @@ export default function HrPayrollPage() {
             <Button variant="outline" disabled={payPayroll.isPending} onClick={() => setConfirmPayId(null)}>取消</Button>
             <Button
               variant="destructive"
-              disabled={!payDate || !payAccountId || payPayroll.isPending}
+              disabled={!payDate || !payAccountId || busy || detail?.status !== 2 || detail.id !== confirmPayId || !canManage}
               onClick={() => {
                 const targetId = confirmPayId
                 if (targetId != null && payAccountId) {
@@ -565,28 +631,65 @@ export default function HrPayrollPage() {
         defaultWidth={520}
         footer={
           <>
-            <Button variant="outline" onClick={() => setRatesDialogOpen(false)}>取消</Button>
-            <Button disabled={saveRateMut.isPending || !/^\d{4}$/.test(rateDraft.year.trim())} onClick={() => saveRateMut.mutate()}>
+            <Button variant="outline" disabled={saveRateMut.isPending} onClick={() => setRatesDialogOpen(false)}>取消</Button>
+            <Button disabled={!canManage || saveRateMut.isPending || !ratesReady || !ratesValid} onClick={() => {
+              saveRateMut.mutate({
+                year: rateYear,
+                socialCompanyRate: Number(rateValue('socialCompanyRate')),
+                socialPersonalRate: Number(rateValue('socialPersonalRate')),
+                fundCompanyRate: Number(rateValue('fundCompanyRate')),
+                fundPersonalRate: Number(rateValue('fundPersonalRate')),
+                baseMin: Number(rateValue('baseMin')),
+                baseMax: Number(rateValue('baseMax')),
+              })
+            }}>
               {saveRateMut.isPending ? '保存中…' : '保存比例'}
             </Button>
           </>
         }
       >
         <div className="space-y-3 text-sm">
-          {socialRatesQuery.data && socialRatesQuery.data.length > 0 && (
-            <div className="text-xs text-muted-foreground">
-              当前已配置：{socialRatesQuery.data.map(r => `${r.year}年(单位社保${(r.socialCompanyRate * 100).toFixed(1)}%/个人${(r.socialPersonalRate * 100).toFixed(1)}%/公积金${(r.fundCompanyRate * 100).toFixed(1)}%)`).join('；')}
-            </div>
+          <label className="block space-y-1">
+            <span>适用年度（YYYY）</span>
+            <Input className="h-8" value={rateYear} disabled={saveRateMut.isPending} inputMode="numeric" onChange={e => {
+              setRateYear(e.target.value.replace(/\D/g, '').slice(0, 4))
+              setRateDraft({})
+            }} />
+          </label>
+          {!hasYear ? (
+            <p className="text-muted-foreground">请输入四位年度。</p>
+          ) : socialRatesQuery.isError ? (
+            <QueryErrorState title="社保公积金比例加载失败" error={socialRatesQuery.error} onRetry={() => void socialRatesQuery.refetch()} compact />
+          ) : socialRatesQuery.isFetching ? (
+            <p role="status" className="text-muted-foreground">正在读取 {rateYear} 年的比例…</p>
+          ) : !ratesMatch ? (
+            <p role="alert" className="text-destructive-ink">费率与当前年度或账套不符，请重新打开核对。</p>
+          ) : (
+            <>
+              <p className="text-muted-foreground">
+                {rates.id == null && rateFields.every(([field]) => rates[field] === 0) ? '本年度尚未配置，核算时按零费率处理。' : ''}
+                比例用小数填写，例如 0.1 表示 10%。基数上限为 0 时不限上限。
+              </p>
+              <div className="grid grid-cols-2 gap-3">
+                {rateFields.map(([field, label]) => (
+                  <label key={field} className="space-y-1">
+                    <span>{label}</span>
+                    <Input
+                      className="h-8 text-right tabular-nums" type="number" min={0}
+                      max={field.endsWith('Rate') ? 1 : undefined}
+                      step={field.endsWith('Rate') ? '0.0001' : '0.01'}
+                      value={rateValue(field)} disabled={saveRateMut.isPending}
+                      onChange={e => {
+                        const value = e.target.value
+                        setRateDraft(prev => ({ ...prev, [field]: value }))
+                      }}
+                    />
+                  </label>
+                ))}
+              </div>
+              {!ratesValid && <p role="alert" className="text-destructive-ink">请填全各项。比例须为 0 至 1，最多四位小数。基数须非负，最多两位小数。</p>}
+            </>
           )}
-          <div className="grid grid-cols-2 gap-3">
-            <label className="space-y-1 col-span-2"><span>适用年度（YYYY）</span><Input className="h-8" value={rateDraft.year} onChange={e => setRateDraft(r => ({ ...r, year: e.target.value.replace(/\D/g, '').slice(0, 4) }))} /></label>
-            <label className="space-y-1"><span>单位社保总比例</span><Input className="h-8 text-right" type="number" step="0.001" value={rateDraft.socialCompanyRate} onChange={e => setRateDraft(r => ({ ...r, socialCompanyRate: Number(e.target.value) }))} /></label>
-            <label className="space-y-1"><span>个人社保总比例</span><Input className="h-8 text-right" type="number" step="0.001" value={rateDraft.socialPersonalRate} onChange={e => setRateDraft(r => ({ ...r, socialPersonalRate: Number(e.target.value) }))} /></label>
-            <label className="space-y-1"><span>单位公积金比例</span><Input className="h-8 text-right" type="number" step="0.001" value={rateDraft.fundCompanyRate} onChange={e => setRateDraft(r => ({ ...r, fundCompanyRate: Number(e.target.value) }))} /></label>
-            <label className="space-y-1"><span>个人公积金比例</span><Input className="h-8 text-right" type="number" step="0.001" value={rateDraft.fundPersonalRate} onChange={e => setRateDraft(r => ({ ...r, fundPersonalRate: Number(e.target.value) }))} /></label>
-            <label className="space-y-1"><span>基数下限</span><Input className="h-8 text-right" type="number" value={rateDraft.baseMin} onChange={e => setRateDraft(r => ({ ...r, baseMin: Number(e.target.value) }))} /></label>
-            <label className="space-y-1"><span>基数上限</span><Input className="h-8 text-right" type="number" value={rateDraft.baseMax} onChange={e => setRateDraft(r => ({ ...r, baseMax: Number(e.target.value) }))} /></label>
-          </div>
         </div>
       </AppDialog>
     </div>

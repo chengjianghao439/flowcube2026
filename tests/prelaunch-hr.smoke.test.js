@@ -59,6 +59,42 @@ async function main() {
       for (const gross of [undefined, null, '', '100', -1, 0.001, Infinity, NaN]) await assert.rejects(hr.updatePayrollLine(payroll.id, line.id, { gross }, op, companyId), /工资/)
       await assert.rejects(hr.updatePayrollLine(payroll.id, line.id + 100000, { gross: 1 }, op, companyId), e => e.statusCode === 404)
     })
+    const batchCompany = await createTestCompany(`PHB${stamp}`, '批量录入工资回归')
+    const batchCid = batchCompany.id
+    createdCompanies.push(batchCid)
+    await hr.createEmployee({ name: '合成员工甲', empNo: `HA${stamp}`, hireDate: '2026-03-01' }, op, batchCid)
+    await hr.createEmployee({ name: '合成员工乙', empNo: `HB${stamp}` }, op, batchCid)
+    await test('员工入职业务日按北京时间回显，不提前至前月，空入职日保留', async () => {
+      const { list } = await hr.listEmployees({ companyId: batchCid })
+      assert.deepEqual(list.map(row => row.hireDate), ['2026-03-01', null])
+    })
+    await test('批量工资只接受本单不重复的明细，错误时整批保持原值，显式零和同值重试可保存', async () => {
+      const cid = batchCid
+      const current = await hr.createPayroll({ period: '202603' }, op, cid)
+      const other = await hr.createPayroll({ period: '202604' }, op, cid)
+      const [a, b] = (await hr.getPayroll(current.id, cid)).lines
+      const another = (await hr.getPayroll(other.id, cid)).lines[0]
+      const batch = rows => hr.batchUpdatePayrollLines(current.id, rows, op, cid)
+      const gross = async () => (await hr.getPayroll(current.id, cid)).lines.map(row => row.gross)
+      const valid = [{ lineId: b.id, gross: 0 }, { lineId: a.id, gross: 9600.25 }]
+      for (let i = 0; i < 2; i++) {
+        assert.deepEqual(await batch(valid), { payrollId: current.id, updated: 2 })
+        assert.deepEqual(await gross(), [9600.25, 0])
+      }
+      for (const wrongId of [line.id, another.id, a.id + 1000000]) {
+        await assert.rejects(batch([{ lineId: a.id, gross: 1 }, { lineId: wrongId, gross: 2 }]), e => e.statusCode === 404)
+        assert.deepEqual(await gross(), [9600.25, 0])
+      }
+      await assert.rejects(batch([{ lineId: a.id, gross: 1 }, { lineId: a.id, gross: 2 }]), e => e.statusCode === 400)
+      for (const amount of [null, '', false, '0', 0.001]) {
+        await assert.rejects(batch([{ lineId: a.id, gross: amount }]), e => e.statusCode === 400)
+      }
+      assert.deepEqual(await gross(), [9600.25, 0])
+      assert.equal((await hr.getPayroll(other.id, cid)).lines[0].gross, null)
+      assert.equal((await hr.getPayroll(payroll.id, companyId)).lines[0].gross, null)
+      await hr.calculatePayroll(current.id, op, cid)
+      await assert.rejects(batch(valid), e => e.statusCode === 409)
+    })
     await test('显式零工资可以录入及核算，重复绝对值写入不累加', async () => {
       await hr.updatePayrollLine(payroll.id, line.id, { gross: 0 }, op, companyId)
       await hr.updatePayrollLine(payroll.id, line.id, { gross: 0 }, op, companyId)
