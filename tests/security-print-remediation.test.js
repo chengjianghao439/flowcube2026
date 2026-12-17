@@ -361,6 +361,76 @@ test('Windows RAW 异步提交内置脚本，失败也清理专用标签目录',
   assert.deepEqual(require('../desktop/package.json').build.asarUnpack, ['lib/print-zpl-raw.ps1'])
 })
 
+function localPrintFixture({ platform = 'win32', blocked = 3, code = 'EPERM', driverFails = false, logFails = false } = {}) {
+  const dir = path.join('synthetic', 'fc_desktop_zpl_private')
+  const state = { calls: 0, copies: 0, cleanup: [], delays: [], warnings: [] }
+  const printer = load('desktop/lib/localPrint.js', {
+    os: { tmpdir: () => 'synthetic', platform: () => platform },
+    fs: { constants: fs.constants, promises: {
+      access: async () => {}, mkdtemp: async () => dir, chmod: async () => {}, writeFile: async () => {},
+      rm: async (target, options) => {
+        state.cleanup.push({ target, ...options })
+        if (state.cleanup.length <= blocked) throw Object.assign(new Error('private path ' + dir), { code })
+      },
+    } },
+    'node:timers/promises': { setTimeout: async ms => { state.delays.push(ms) } },
+    'electron-log/main': { warn: (...args) => {
+      state.warnings.push(args)
+      if (logFails) throw new Error('日志写入失败')
+    } },
+    child_process: { execFile: (_file, args, _options, done) => {
+      state.calls++
+      if (driverFails) return done(new Error('原始驱动错误'))
+      state.copies += platform === 'win32' ? Number(args[args.indexOf('-Copies') + 1]) : 1
+      done(null)
+    } },
+  })
+  const run = (copies = 1) => printer.printZpl({ printerName: '模拟队列', content: '^XA^FDprivate-label^FS^XZ', copies })
+  return { run, state, dir }
+}
+
+test('RAW 成功后只重试本次目录清理，不重复送印，持续占用仅记脱敏告警', async () => {
+  for (const platform of ['win32', 'linux']) {
+    const { run, state, dir } = localPrintFixture({ platform })
+    const copies = platform === 'win32' ? 3 : 1
+    await run(copies)
+    assert.equal(state.calls, 1)
+    assert.equal(state.copies, copies)
+    assert.deepEqual(state.cleanup, Array(3).fill({ target: dir, recursive: true, force: true }))
+    assert.deepEqual(state.delays, [50, 100])
+    assert.equal(state.warnings.length, 1)
+    assert.match(String(state.warnings), /临时.*清理失败/)
+    assert.doesNotMatch(JSON.stringify(state.warnings), /private|synthetic|模拟队列|label\.zpl/)
+  }
+})
+
+test('临时目录第二次清理成功不报警，持续占用及日志异常也不能覆盖原始投递结果', async () => {
+  const transient = localPrintFixture({ blocked: 1, code: 'EBUSY' })
+  await transient.run()
+  assert.equal(transient.state.calls, 1)
+  assert.equal(transient.state.cleanup.length, 2)
+  assert.equal(transient.state.warnings.length, 0)
+  const permanent = localPrintFixture({ code: 'EROFS' })
+  await permanent.run()
+  assert.equal(permanent.state.cleanup.length, 1)
+  assert.equal(permanent.state.warnings.length, 1)
+  const success = localPrintFixture({ logFails: true })
+  await success.run()
+  assert.equal(success.state.calls, 1)
+  assert.equal(success.state.warnings.length, 1)
+})
+
+test('驱动和临时目录清理都失败时，仍使用本次打印的原始错误且仅送印一次', async () => {
+  for (const platform of ['win32', 'linux']) {
+    const { run, state } = localPrintFixture({ platform, driverFails: true, logFails: platform === 'linux' })
+    await assert.rejects(run(), err => err.message === '原始驱动错误')
+    assert.equal(state.calls, 1)
+    assert.equal(state.copies, 0)
+    assert.equal(state.cleanup.length, 3)
+    assert.equal(state.warnings.length, 1)
+  }
+})
+
 test('两个并发 RAW 批次按整批串行，前者失败后后者可继续', async () => {
   const { printBoundedBatch } = require('../desktop/lib/printBudget')
   const calls = []

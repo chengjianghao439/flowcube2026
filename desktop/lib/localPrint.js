@@ -7,6 +7,7 @@ const fs = require('fs')
 const path = require('path')
 const os = require('os')
 const { execFile } = require('child_process')
+const { setTimeout: delay } = require('node:timers/promises')
 
 function powershellExe() {
   const root = process.env.SystemRoot || process.env.windir
@@ -24,6 +25,25 @@ function stripUtf8Bom(s) {
 
 const RAW_TIMEOUT_MS = 30_000
 
+// RAW 已提交时，清理失败不能把成功改报为失败；驱动异常也应保留原始原因。
+// 只重试本次 mkdtemp 创建的目录，绝不重新调用打印指令。
+async function removeLabelDirectory(dir) {
+  for (const waitMs of [0, 50, 100]) {
+    try {
+      if (waitMs) await delay(waitMs)
+      await fs.promises.rm(dir, { recursive: true, force: true })
+      return
+    } catch (error) {
+      if (!['EBUSY', 'EPERM', 'ENOTEMPTY', 'EMFILE', 'ENFILE'].includes(error?.code)) break
+    }
+  }
+  try {
+    require('electron-log/main').warn('[FlowCube RAW] 标签临时目录清理失败，请检查文件占用和临时目录权限。')
+  } catch {
+    // 本机日志不可用也不能改变投递结果。
+  }
+}
+
 async function withLabelFile(content, submit) {
   const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'fc_desktop_zpl_'))
   try {
@@ -32,7 +52,7 @@ async function withLabelFile(content, submit) {
     await fs.promises.writeFile(file, content, { flag: 'wx', mode: 0o600 })
     await submit(file)
   } finally {
-    await fs.promises.rm(dir, { recursive: true, force: true })
+    await removeLabelDirectory(dir)
   }
 }
 
