@@ -59,6 +59,10 @@ function assertDifferentWarehouses(fromWarehouseId, toWarehouseId) {
   }
 }
 
+// 计划明细和容器都是已按商品策略校验的两位数量，汇总、比较和分摊共用整数百分位。
+const quantityUnits = value => Math.round(Number(value) * 100)
+const totalQuantity = rows => rows.reduce((sum, row) => sum + quantityUnits(row.quantity), 0) / 100
+
 async function assertTransferAvailability(conn, order) {
   if (!order.items?.length) throw new AppError('调拨单无明细', 400)
 
@@ -67,12 +71,12 @@ async function assertTransferAvailability(conn, order) {
     const key = `${order.fromWarehouseId}:${item.productId}`
     const prev = merged.get(key)
     if (prev) {
-      prev.quantity += Number(item.quantity)
+      prev.units += quantityUnits(item.quantity)
     } else {
       merged.set(key, {
         productId: item.productId,
         productName: item.productName,
-        quantity: Number(item.quantity),
+        units: quantityUnits(item.quantity),
       })
     }
   }
@@ -94,9 +98,9 @@ async function assertTransferAvailability(conn, order) {
       warehouseId: order.fromWarehouseId,
       lock: true,
     })
-    if (available < item.quantity) {
+    if (quantityUnits(available) < item.units) {
       throw new AppError(
-        `调拨库存不足：${item.productName} 可用 ${available}，申请 ${item.quantity}`,
+        `调拨库存不足：${item.productName} 可用 ${available}，申请 ${item.units / 100}`,
         400,
       )
     }
@@ -219,7 +223,7 @@ async function create({ fromWarehouseId, fromWarehouseName, toWarehouseId, toWar
         fromWarehouseId,
         toWarehouseId,
         lineCount: items.length,
-        totalQty: items.reduce((sum, item) => sum + Number(item.quantity || 0), 0),
+        totalQty: totalQuantity(items),
       },
     })
     const result = { id: r.insertId, orderNo }
@@ -308,7 +312,7 @@ async function confirm(id, operator = null, scopeWarehouseIds = null) {
         fromWarehouseId: Number(orderRow.from_warehouse_id),
         toWarehouseId: Number(orderRow.to_warehouse_id),
         lineCount: itemRows.length,
-        totalQty: itemRows.reduce((sum, row) => sum + Number(row.quantity || 0), 0),
+        totalQty: totalQuantity(itemRows),
       },
     })
     await commitFulfillment(conn, 'transfer', id)
@@ -328,11 +332,10 @@ async function allocateTransferQuantity(conn, orderId, productId, qty, direction
     [orderId, productId],
   )
   if (!items.length) throw new AppError('该商品不在本调拨单明细内', 400)
-  const units = value => Math.round(Number(value) * 100)
-  let remaining = units(qty)
+  let remaining = quantityUnits(qty)
   if (!Number.isSafeInteger(remaining) || remaining <= 0) throw new AppError('库存条码的剩余数量无效，无法调拨', 409)
   const capacities = items.map(item => {
-    const planned = units(item.quantity), shipped = units(item.deducted_qty), received = units(item.received_qty)
+    const planned = quantityUnits(item.quantity), shipped = quantityUnits(item.deducted_qty), received = quantityUnits(item.received_qty)
     if (received < 0 || shipped < received || planned < shipped) throw new AppError('调拨明细数量不一致，请先核对单据', 409)
     return { id: item.id, units: direction === 'out' ? planned - shipped : shipped - received }
   })
@@ -497,7 +500,7 @@ async function scanIn(id, { containerBarcode, locationId }, operator, requestKey
     // 先按 (商品, 目标仓) 取维度锁，再锁容器——顺序与 scanOut/上架/收货一致（先 lockStockDimension
     // 后单容器）。此前这里先锁容器、再在 syncStockFromContainers 里汇总锁 ACTIVE 范围，与上架的
     // 「先 stock 后容器」相反，且 scanIn 把 status 4→1 迁移会触发插入意向锁与间隙锁冲突，成环死锁
-    // （审计 2026-08-30）。product_id/warehouse_id 是容器不可变字段，无锁预读安全。
+    // （审计 2026-08-30）。锁箱后还要确认商品和实际目标仓匹配刚取得的维度锁。
     const { isInvalidatedOldContainer, UNRECOGNIZED_BARCODE_MESSAGE } = require('../../engine/containerEngine')
     const isOldInvalid = (row) => typeof isInvalidatedOldContainer === 'function' && isInvalidatedOldContainer(row)
     const unrecognizedMsg = UNRECOGNIZED_BARCODE_MESSAGE || '条码无法识别（已拆箱、已出库或已作废），请核实实物'
@@ -515,6 +518,9 @@ async function scanIn(id, { containerBarcode, locationId }, operator, requestKey
     if (!c || isOldInvalid(c)) throw new AppError(unrecognizedMsg, 404, 'BARCODE_UNRECOGNIZED')
     if (Number(c.transfer_order_id) !== Number(id) || Number(c.status) !== CONTAINER_STATUS.PENDING_PUTAWAY) {
       throw new AppError('该库存条码不是本调拨单的在途库存条码', 400)
+    }
+    if (Number(c.warehouse_id) !== toWh || Number(c.product_id) !== Number(cRef.product_id)) {
+      throw new AppError('在途库存条码的目标仓库或商品已变化，请核对调拨记录', 409, 'TRANSFER_CONTAINER_DIMENSION_MISMATCH')
     }
 
     const [[loc]] = await conn.query(
@@ -917,20 +923,28 @@ async function executeDiscrepancy(id, operator, { scopeWarehouseIds = null, pdaW
     const disc = discRows[0]
     if (!disc) throw new AppError('未找到已批准的到货差异记录', 404)
     const snapshot = parseJsonSafe(disc.missing_containers_json, [])
-    const expectedIds = snapshot.map(c => Number(c.id)).filter(Number.isFinite).sort((a, b) => a - b)
+    const expected = Array.isArray(snapshot) ? [...snapshot].sort((a, b) => Number(a?.id) - Number(b?.id)) : []
 
     const [containers] = await conn.query(
-      'SELECT id, barcode, product_id, remaining_qty FROM inventory_containers WHERE transfer_order_id = ? AND status = ? AND deleted_at IS NULL ORDER BY id FOR UPDATE',
+      'SELECT id, barcode, product_id, warehouse_id, remaining_qty FROM inventory_containers WHERE transfer_order_id = ? AND status = ? AND deleted_at IS NULL ORDER BY id FOR UPDATE',
       [id, CONTAINER_STATUS.PENDING_PUTAWAY],
     )
-    const actualIds = containers.map(c => Number(c.id)).sort((a, b) => a - b)
-    if (!actualIds.length || actualIds.length !== expectedIds.length || actualIds.some((cid, idx) => cid !== expectedIds[idx])) {
+    // 批准的是逐箱实物和数量。显示名称可更新，身份、仓库和数量不允许变化。
+    const matches = containers.length > 0 && containers.length === expected.length && containers.every((box, index) => {
+      const approved = expected[index]
+      return Number(box.warehouse_id) === Number(orderRow.to_warehouse_id)
+        && Number(box.id) === Number(approved?.id)
+        && box.barcode === approved.barcode
+        && Number(box.product_id) === Number(approved.productId)
+        && Number(box.remaining_qty) > 0 && Number(box.remaining_qty) === Number(approved.qty)
+    })
+    if (!matches) {
       throw new AppError('当前在途库存条码与审批登记时的依据不一致，请由 ERP 驳回后重新登记核对', 409, 'TRANSFER_DISCREPANCY_SNAPSHOT_MISMATCH')
     }
 
     await conn.query(
       'UPDATE inventory_containers SET status = ?, transfer_order_id = NULL, has_transfer_history = 1 WHERE id IN (?)',
-      [CONTAINER_STATUS.VOID, actualIds],
+      [CONTAINER_STATUS.VOID, containers.map(c => c.id)],
     )
     await conn.query(
       'UPDATE transfer_discrepancies SET status = 3, executed_by = ?, executed_by_name = ?, executed_at = NOW(), device_id = ? WHERE id = ?',

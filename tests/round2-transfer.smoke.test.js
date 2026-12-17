@@ -215,6 +215,74 @@ test('PDA list returns this authorized page of ordered duplicate-line quantities
   assert.equal(page.list[0].items.length, Number(expected.n))
 })
 
+test('调拨同品两行 0.10 + 0.20 可完整调出和收齐，申请多 0.01 时拒绝派发', async () => {
+  const { wh, loc, suffix } = evidence.fixtures
+  const { payload, item, http, scan, state } = ctx
+  const [created] = await q(
+    'INSERT INTO product_items(code,name,unit,allow_decimal_qty) VALUES(?,?,?,1)',
+    [suffix + 'Q', '调拨小数商品', '米'])
+  const productId = created.insertId
+  const line = qty => ({ ...item(qty), productId, productCode: suffix + 'Q', productName: '调拨小数商品', unit: '米' })
+  const draft = async qty => {
+    const order = await http('decimal-create', 'POST', '/api/transfer', payload(0, 1, [line(0.10), line(qty)]))
+    assert.equal(order.status, 201)
+    return order.response.data.id
+  }
+  const id = await draft(0.20)
+  const conn = await pool.getConnection()
+  let box
+  try {
+    await conn.beginTransaction()
+    await engine.lockStockDimension(conn, productId, wh[0])
+    box = await engine.createContainer(conn, {
+      productId, warehouseId: wh[0], initialQty: 0.30, unit: '米', locationId: loc[0],
+      sourceType: engine.SOURCE_TYPE.TRANSFER, sourceRefId: id,
+    })
+    await engine.syncStockFromContainers(conn, productId, wh[0])
+    await conn.commit()
+  } catch (error) {
+    await conn.rollback()
+    throw error
+  } finally { conn.release() }
+  const excessive = await draft(0.21)
+  assert.equal((await http('decimal-short', 'POST', `/api/transfer/${excessive}/confirm`)).status, 400)
+  assert.equal((await q('SELECT status FROM transfer_orders WHERE id=?', [excessive]))[0][0].status, 1)
+  success(await http('decimal-confirm', 'POST', `/api/transfer/${id}/confirm`))
+  assert.equal(success(await scan(id, 'out', box, 'decimal-out')).qty, 0.30)
+  assert.equal(success(await scan(id, 'in', box, 'decimal-in')).completed, true)
+  assert.deepEqual(await state(id), [
+    { quantity: 0.10, deducted_qty: 0.10, received_qty: 0.10 },
+    { quantity: 0.20, deducted_qty: 0.20, received_qty: 0.20 },
+  ])
+  const [stocks] = await q('SELECT warehouse_id,quantity FROM inventory_stock WHERE product_id=?', [productId])
+  const byWarehouse = new Map(stocks.map(r => [Number(r.warehouse_id), Number(r.quantity)]))
+  assert.equal(byWarehouse.get(wh[0]), 0)
+  assert.equal(byWarehouse.get(wh[1]), 0.30)
+})
+
+test('调拨核销若批准数量与在途箱不符则保留原箱和审批状态，驳回后可正常入库', async () => {
+  const { wh, uid, order, next, scan, suffix } = ctx
+  const id = await order()
+  const box = next()
+  success(await scan(id, 'out', box, 'diff-out'))
+  const transfer = req('backend/src/modules/transfer/transfer.service')
+  const operator = { userId: uid, realName: '合成调拨人' }
+  const incoming = { scopeWarehouseIds: [wh[1]], pdaWarehouseId: wh[1] }
+  const report = await transfer.reportDiscrepancy(id, { reason: '到货待核对' }, operator,
+    { ...incoming, requestKey: suffix + 'diff-report' })
+  await transfer.approveDiscrepancy(id, operator, wh.slice(0, 2))
+  // 只改本例专属审批夹具，不改实际在途箱。
+  await q("UPDATE transfer_discrepancies SET missing_containers_json=JSON_SET(missing_containers_json,'$[0].qty',4) WHERE id=?", [report.discrepancyId])
+  await assert.rejects(transfer.executeDiscrepancy(id, operator, { ...incoming, requestKey: suffix + 'diff-apply' }),
+    { statusCode: 409, code: 'TRANSFER_DISCREPANCY_SNAPSHOT_MISMATCH' })
+  const [[row]] = await q(`SELECT o.status, o.discrepancy_status, c.status AS box_status, c.remaining_qty
+    FROM transfer_orders o JOIN inventory_containers c ON c.transfer_order_id=o.id
+    WHERE o.id=? AND c.id=?`, [id, box.containerId])
+  assert.deepEqual([row.status, row.discrepancy_status, row.box_status, Number(row.remaining_qty)], [3, 2, 4, 5])
+  await transfer.rejectDiscrepancy(id, { reason: '已找到货物' }, operator, wh.slice(0, 2))
+  assert.equal(success(await scan(id, 'in', box, 'diff-in')).completed, true)
+})
+
 test('fixture quantity remains conserved and stock caches match ACTIVE containers', async () => {
   const { product } = evidence.fixtures
   const [[total]] = await q('SELECT SUM(remaining_qty) n, MIN(remaining_qty) minimum FROM inventory_containers WHERE product_id=?', [product])

@@ -53,6 +53,21 @@ function fixture(items, { available = new Map(), from = 8, to = 9, status = 1 } 
   const service = loader(overrides)(path.join(backend, 'modules/transfer/transfer.service.js'))
   return { service, calls, head }
 }
+
+test('调拨同商品多行按百分位合并，刚好够调的 0.10 + 0.20 不被误拒，少 0.01 仍拒绝', async () => {
+  const items = [{ id: 9, qty: 0.10 }, { id: 9, qty: 0.20 }]
+  const enough = fixture(items, { available: new Map([[9, 0.30]]) })
+  await enough.service.confirm(71)
+  assert.equal(enough.head.status, 2)
+  assert.equal(enough.calls.filter(([call]) => call === 'availability').length, 1)
+
+  const short = fixture(items, { available: new Map([[9, 0.29]]) })
+  await assert.rejects(short.service.confirm(71), error =>
+    error.statusCode === 400 && /可用 0\.29，申请 0\.3$/.test(error.message))
+  assert.equal(short.head.status, 1)
+  assert.deepEqual(short.calls.slice(-2), [['rollback'], ['release']])
+})
+
 for (const items of [[{ id: 9, qty: 2 }, { id: 3, qty: 1 }], [{ id: 3, qty: 1 }, { id: 9, qty: 2 }], [{ id: '20', qty: 2 }, { id: '3', qty: 1 }]]) {
   test('调拨confirm不同原明细顺序都在可用量读取前取齐按商品/仓有序维度', async () => {
     const f = fixture(items); await f.service.confirm(71)

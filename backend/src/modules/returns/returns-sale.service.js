@@ -592,16 +592,22 @@ async function cancelSR(id, operator = null, scopeWarehouseIds = null) {
         ORDER BY id FOR UPDATE`,
       [id],
     )
+    // 原箱可能已调走、耗尽，甚至不再存在。按上架明细判断是否必须返货，
+    // 仍保留原箱兜底，防止历史明细缺失时把已入库的退货误作未收货。
     const [[inbound]] = await conn.query(
-      `SELECT COUNT(*) AS cnt, COALESCE(SUM(c.remaining_qty), 0) AS qty
-         FROM inventory_containers c
-         JOIN return_tasks rt ON rt.id = c.source_ref_id
-        WHERE rt.return_id = ? AND rt.return_type = 'sale'
-          AND c.source_ref_type = 'sale_return'
-          AND c.status = ? AND c.deleted_at IS NULL`,
-      [id, CONTAINER_STATUS.ACTIVE],
+      `SELECT EXISTS (
+         SELECT 1 FROM return_tasks rt JOIN return_task_items i ON i.task_id = rt.id
+          WHERE rt.return_id = ? AND rt.return_type = 'sale' AND rt.deleted_at IS NULL
+            AND i.putaway_qty > 0
+       ) OR EXISTS (
+         SELECT 1 FROM inventory_containers c JOIN return_tasks rt ON rt.id = c.source_ref_id
+          WHERE rt.return_id = ? AND rt.return_type = 'sale'
+            AND c.source_ref_type = 'sale_return' AND c.deleted_at IS NULL
+            AND (c.status = ? OR c.transfer_order_id IS NOT NULL)
+       ) AS needs_reverse`,
+      [id, id, CONTAINER_STATUS.ACTIVE],
     )
-    if (Number(inbound.cnt) > 0) {
+    if (Number(inbound.needs_reverse)) {
       const reverse = await enterSaleReturnReverse(conn, { retRow, operator, linkedTasks })
       await conn.commit()
       return reverse
@@ -709,29 +715,6 @@ async function enterSaleReturnReverse(conn, { retRow, operator, linkedTasks }) {
     // 也没有必要——退货单最终会转为已取消，任务 5 只是"当时确实完成过入库"的历史记录。
   }
 
-  // 未上架的容器不可能再上架了，当场作废（PENDING_QA=5 / PENDING_PUTAWAY=4）。不这么做它们会
-  // 永久卡在待上架：任务已不是 4，putaway() 的前置条件再也不满足，货实收而系统里永远找不到。
-  // 这些容器从未计入库存（不是 ACTIVE），作废不需要回滚任何数量。
-  const taskIds = linkedTasks.map(t => Number(t.id))
-  if (taskIds.length) {
-    const [voidContainers] = await conn.query(
-      `SELECT id FROM inventory_containers
-        WHERE source_ref_type = 'sale_return' AND source_ref_id IN (?)
-          AND status IN (?, ?, ?) AND deleted_at IS NULL
-        ORDER BY id FOR UPDATE`,
-      [taskIds, CONTAINER_STATUS.PENDING_QA, CONTAINER_STATUS.PENDING_PUTAWAY, CONTAINER_STATUS.REJECTED],
-    )
-    if (voidContainers.length) {
-      const voidContainerIds = voidContainers.map(c => Number(c.id))
-      await conn.query(
-        'UPDATE inventory_containers SET status = ? WHERE id IN (?)',
-        [CONTAINER_STATUS.VOID, voidContainerIds],
-      )
-      const { voidPendingPrintJobsForContainers } = require('../print-jobs/print-jobs.dispatch')
-      await voidPendingPrintJobsForContainers(conn, voidContainerIds)
-    }
-  }
-
   // 返货明细按「实际入库量」生成（per 退货明细行的 putaway_qty 汇总）。只取 qty>0 的行：
   // 没入库的明细退回不了任何东西。行级关联到 sale_return_items 行，出库按该行取退货单价。
   const [items] = await conn.query(
@@ -756,56 +739,7 @@ async function enterSaleReturnReverse(conn, { retRow, operator, linkedTasks }) {
     )
   }
 
-  // ── 可返量与明细口径核对（2026-09-26 一致性审查 · 任务 1 第二期）────────────────
-  // required_qty 不能直接照抄历史 rti.putaway_qty：这批货上架后就是普通可用库存，之后可能被
-  // 别的销售出库按 FIFO 扣走一部分。若按历史量建单而容器里不够，拣货扫码会因「超过库存条码
-  // 可用数量」永远填不满，任务卡死在拣货中——退货单既取消不了、货也退不回去。
-  // 反过来「按现有量静默少退」同样不行：客户少拿回货而单据照旧取消，差额无人知晓、日后必成纠纷。
-  // 返货的语义是原样退回，货不全说明物理前提已被破坏，这里停下来让人核查（报错逐商品列出差额）。
-  //
-  // 口径必须与预锁容器完全一致：都取「ACTIVE 且 remaining_qty > 0」（零量容器不可扫，不进集合）。
-  const [available] = await conn.query(
-    `SELECT c.product_id, COALESCE(SUM(c.remaining_qty), 0) AS qty
-       FROM inventory_containers c
-       JOIN return_tasks rt ON rt.id = c.source_ref_id AND rt.return_type = 'sale'
-      WHERE rt.return_id = ? AND c.source_ref_type = 'sale_return'
-        AND c.status = ? AND c.deleted_at IS NULL AND c.remaining_qty > 0
-      GROUP BY c.product_id`,
-    [retRow.id, CONTAINER_STATUS.ACTIVE],
-  )
-  const RATIO = 100  // 按分比较，避开 DECIMAL 浮点尾差（同 assertTaskPackagingClosure）
-  const availByProduct = new Map(available.map(r => [Number(r.product_id), Math.round(Number(r.qty) * RATIO)]))
-  const expectByProduct = new Map()
-  const productNameById = new Map()
-  for (const it of items) {
-    const pid = Number(it.product_id)
-    expectByProduct.set(pid, (expectByProduct.get(pid) || 0) + Math.round(Number(it.qty) * RATIO))
-    productNameById.set(pid, it.product_name)
-  }
-  const stockChanged = []
-  for (const pid of new Set([...expectByProduct.keys(), ...availByProduct.keys()])) {
-    const expected = expectByProduct.get(pid) || 0
-    const avail = availByProduct.get(pid) || 0
-    if (expected !== avail) {
-      stockChanged.push({
-        productId: pid,
-        productName: productNameById.get(pid) || `商品#${pid}`,
-        expected: expected / RATIO,
-        available: avail / RATIO,
-      })
-    }
-  }
-  if (stockChanged.length) {
-    throw new AppError(
-      '退货单已入库的货与账面不符，无法生成返货出库单：'
-      + stockChanged.map(m => `「${m.productName}」应返 ${m.expected}，当前在库 ${m.available}`).join('；')
-      + '。这批货可能已被其它出库或库存调整动用，请先核查该批退货库存条码的去向，再重新取消退货单',
-      409,
-      'SALE_RETURN_REVERSE_STOCK_CHANGED',
-      { mismatches: stockChanged },
-    )
-  }
-
+  // 可返量由建单侧在原仓库存维度和原箱加锁后核对，避免等锁时库存变化。
   const { taskId, taskNo } = await commandSvc.createForSaleReturnReverse({
     returnId: Number(retRow.id),
     returnNo: retRow.return_no,
@@ -825,6 +759,8 @@ async function enterSaleReturnReverse(conn, { retRow, operator, linkedTasks }) {
     })),
     conn,
   })
+
+  await returnTasksSvc.voidUnpostedReturnContainers(conn, linkedTasks.map(t => Number(t.id)), retRow.warehouse_id)
 
   await recordReturnEvent(conn, {
     returnType: 'sale',

@@ -15,7 +15,7 @@ function load(rel, mocks) {
   }, { filename })
   return module.exports
 }
-function fixture({ task = {}, container = {}, location = {}, deleteBeforeLock = false } = {}) {
+function fixture({ task = {}, container = {}, location = {}, deleteBeforeLock = false, changeBeforeLock = null } = {}) {
   const taskRow = { id: 31, status: 4, warehouse_id: 2, return_type: 'sale', ...task }
   const containerRow = { id: 917, barcode: 'I000123', status: 4, warehouse_id: 2, source_ref_type: 'sale_return', source_ref_id: 31, ...container }
   const locationRow = { id: 804, code: 'LOC-A01', barcode: 'R000456', status: 1, warehouse_id: 2, ...location }
@@ -25,12 +25,16 @@ function fixture({ task = {}, container = {}, location = {}, deleteBeforeLock = 
     if (sql.includes('FROM return_tasks')) return [[taskRow]]
     if (sql.includes('FROM return_task_items')) return [[]]
     if (sql.includes('FROM product_items')) return [[{ id: params?.[0] ?? 1, avg_cost: 0, cost_price: 0 }]]
-    if (sql.includes('c.source_ref_type')) return [[containerRow].filter(r => r.source_ref_id === params[0] && r.status === params[1])]
+    if (sql.includes('c.source_ref_type')) return [[containerRow].filter(r =>
+      r.source_ref_id === params[0] && r.status === params[1]
+      && (!sql.includes('c.transfer_order_id IS NULL') || r.transfer_order_id == null)
+      && (!sql.includes('c.warehouse_id = ?') || r.warehouse_id === params[2]))]
 
+    if (changeBeforeLock && sql.includes('FROM inventory_containers') && sql.includes('FOR UPDATE')) Object.assign(containerRow, changeBeforeLock)
     if (sql.includes('FROM inventory_containers') && deleteBeforeLock && sql.includes('FOR UPDATE')) containerRow.deleted_at = '2026-09-04 12:00:00'
     if (sql.includes('FROM inventory_containers') && sql.includes('deleted_at IS NULL') && containerRow.deleted_at) return [[]]
-    if (sql.includes('FROM inventory_containers')) return [[containerRow].filter(r => typeof params[0] === 'number'
-      ? r.id === params[0] && r.source_ref_type === 'sale_return' && r.source_ref_id === params[1]
+    if (sql.includes('FROM inventory_containers')) return [[{ ...containerRow }].filter(r => typeof params[0] === 'number'
+      ? r.id === params[0] && (!sql.includes('source_ref_id = ?') || (r.source_ref_type === 'sale_return' && r.source_ref_id === params[1]))
       : r.barcode.toUpperCase() === String(params[0]).toUpperCase())]
     if (sql.includes('FROM warehouse_locations')) return [[locationRow].filter(r => [r.code, r.barcode].includes(params[0]))]
     throw new Error(`Unexpected SQL ${sql}`)
@@ -137,4 +141,22 @@ test('task detail exposes the real pending container barcode after quality-check
   assert.equal(detail.pendingPutawayContainers?.length, 1)
   assert.equal(detail.pendingPutawayContainers[0].barcode, 'I000918')
   assert.equal(detail.pendingPutawayContainers[0].qty, 4)
+})
+
+test('调回原仓尚在途的退货箱不再作为退货待上架箱，查码、推荐和提交均拒绝', async () => {
+  const h = fixture({ container: { product_id: 8, transfer_order_id: 42, remaining_qty: '4.00' } })
+  assert.deepEqual(Array.from((await h.svc.findById(31, [2])).pendingPutawayContainers), [])
+  await assert.rejects(h.svc.findPutawayContainer(31, 'I000123', access), /调拨/)
+  await assert.rejects(h.svc.getPutawaySuggestion(31, 917, access), /调拨/)
+  await assert.rejects(h.svc.putaway(h.pool, 31, { containerId: 917, locationId: 804, ...access }), /调拨/)
+  assert.ok(h.calls.every(c => !/^\s*(UPDATE|INSERT)\b/.test(c.sql)))
+})
+
+test('退货上架锁箱后重新校验在途和商品仓库维度，不能依赖预读', async () => {
+  for (const changeBeforeLock of [{ transfer_order_id: 42 }, { warehouse_id: 3 }, { product_id: 9 }]) {
+    const h = fixture({ container: { product_id: 8 }, changeBeforeLock })
+    await assert.rejects(h.svc.putaway(h.pool, 31, { containerId: 917, locationId: 804, ...access }), /调拨|仓库|商品/)
+    assert.ok(h.calls.some(c => /FROM inventory_containers/.test(c.sql) && /FOR UPDATE/.test(c.sql)))
+    assert.ok(h.calls.every(c => !/^\s*(UPDATE|INSERT)\b/.test(c.sql)))
+  }
 })

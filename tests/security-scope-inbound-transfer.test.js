@@ -164,8 +164,30 @@ function transferFixture(direction = 'out') {
     '../../utils/requestContext': { getRequestId: () => null }, '../../utils/operationRequest': { async completeOperationRequest() {} },
     './transfer-requests': { async beginTransferRequest() { return { replay: false } } }, '../../utils/qtyPrecision': require('../backend/src/utils/qtyPrecision'),
   })
-  return { service, events, calls, recorded }
+  return { service, events, calls, recorded, container }
 }
+test('调拨核销按已批准的逐箱商品、数量和条码校验，依据变化时不作废任何箱', async () => {
+  for (const changed of [{ remaining_qty: 9.99 }, { barcode: 'I12' }, { product_id: 4 }, { warehouse_id: 8 }, { id: 12 }]) {
+    const f = transferFixture('in')
+    const operator = { userId: 7 }
+    const pda = { scopeWarehouseIds: [9], pdaWarehouseId: 9 }
+    await f.service.reportDiscrepancy(51, { reason: '到货缺失' }, operator, { ...pda, requestKey: 'report' })
+    await f.service.approveDiscrepancy(51, operator, [8])
+    Object.assign(f.container, changed)
+    f.events.length = 0
+    await assert.rejects(f.service.executeDiscrepancy(51, operator, { ...pda, requestKey: 'execute' }),
+      { statusCode: 409, code: 'TRANSFER_DISCREPANCY_SNAPSHOT_MISMATCH' })
+    assert.deepEqual(f.events, ['rollback'])
+  }
+})
+test('调入锁箱后必须复核在途条码仓库，异仓不得变为在库', async () => {
+  const f = transferFixture('in')
+  f.container.warehouse_id = 8
+  await assert.rejects(f.service.scanIn(51, { containerBarcode: 'I11', locationId: 91 }, {}, 'owned', [9], 9),
+    { statusCode: 409 })
+  assert.ok(f.events.includes('rollback'))
+  assert.ok(!f.events.includes('write'))
+})
 test('调出/调入显示商品真实主档名，不读容器无列或信任建单显示名，并保持维度先锁', async () => {
   for (const direction of ['out', 'in']) {
     const f = transferFixture(direction)

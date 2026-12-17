@@ -128,6 +128,60 @@ async function main() {
       VALUES (?,?,?,'库存回归','个',10)`, [taskId, f.productId, f.code])
     return taskId
   }
+  test('退货收货按整批箱数和总量提示重复，不拼接相邻批次或把单箱当成整批', async f => {
+    const taskId = await returnFixture(f)
+    const receive = (quantities, extra = {}) => rt.receive(conn, taskId, {
+      pdaWarehouseId: wh, productId: f.productId, packages: quantities.map(qty => ({ qty })), ...extra,
+    })
+    const operation = { requestKey: unique('RC'), userId: 1 }
+    const first = await receive([0.1, 0.2], operation)
+    assert.deepEqual(await receive([0.1, 0.2], operation), first, '同键回放')
+    await assert.rejects(receive([0.15, 0.15]), { code: 'DUPLICATE_SCAN_CONFIRM_REQUIRED' })
+    assert.equal((await receive([0.3])).receivedQty, 0.3, '同总量、不同箱数')
+    assert.equal((await receive([0.2])).receivedQty, 0.2, '上批其中一箱的数量不能当作整批')
+    assert.equal((await receive([0.2, 0.3])).receivedQty, 0.5, '两次单箱收货不能拼成一个双箱批次')
+    await assert.rejects(receive([0.3]), { code: 'DUPLICATE_SCAN_CONFIRM_REQUIRED' })
+    await assert.rejects(receive([0.15, 0.15]), { code: 'DUPLICATE_SCAN_CONFIRM_REQUIRED' })
+    await receive([0.3], { confirmDuplicate: true })
+    const [[item]] = await conn.query('SELECT received_qty FROM return_task_items WHERE task_id=?', [taskId])
+    assert.equal(Number(item.received_qty), 1.6)
+    const [[boxes]] = await conn.query("SELECT COUNT(*) n FROM inventory_containers WHERE source_ref_type='sale_return' AND source_ref_id=?", [taskId])
+    assert.equal(Number(boxes.n), 7)
+  })
+  test('退货质检同一商品多次提交按每批合格与不合格分布、箱数判断重复', async f => {
+    const taskId = await returnFixture(f)
+    const item = { pdaWarehouseId: wh, productId: f.productId }
+    await rt.receive(conn, taskId, { ...item, qty: 10 })
+    const check = (passed, rejectedQty, extra = {}) => rt.check(conn, taskId, {
+      ...item, passedPackages: passed.map(qty => ({ qty })), rejectedQty, ...extra,
+    })
+    await check([1], 1)
+    await assert.rejects(check([1], 1), { code: 'DUPLICATE_SCAN_CONFIRM_REQUIRED' })
+    await check([2], 0)
+    await check([0.5, 0.5], 1)
+    await assert.rejects(check([1], 1), { code: 'DUPLICATE_SCAN_CONFIRM_REQUIRED' })
+    await assert.rejects(check([0.4, 0.6], 1), { code: 'DUPLICATE_SCAN_CONFIRM_REQUIRED' })
+    await check([1], 1, { confirmDuplicate: true })
+    const [[result]] = await conn.query('SELECT checked_qty, rejected_qty FROM return_task_items WHERE task_id=?', [taskId])
+    assert.deepEqual([Number(result.checked_qty), Number(result.rejected_qty)], [8, 3])
+  })
+  test('无批次事件的旧收货和旧质检仍防重复，超过 30 秒正常放行', async f => {
+    for (const quality of [false, true]) {
+      const taskId = await returnFixture(f)
+      const item = { pdaWarehouseId: wh, productId: f.productId }
+      const source = { sourceRefType: 'sale_return', sourceRefId: taskId }
+      await conn.query('UPDATE return_tasks SET status=? WHERE id=?', [quality ? 3 : 2, taskId])
+      await conn.query('UPDATE return_task_items SET received_qty=?, checked_qty=? WHERE task_id=?', [quality ? 10 : 2, quality ? 2 : 0, taskId])
+      if (quality) await f.container(8, ce.CONTAINER_STATUS.PENDING_QA, source)
+      const previous = await f.container(2, quality ? ce.CONTAINER_STATUS.PENDING_PUTAWAY : ce.CONTAINER_STATUS.PENDING_QA, source)
+      const submit = qty => quality ? rt.check(conn, taskId, { ...item, passedQty: qty }) : rt.receive(conn, taskId, { ...item, qty })
+      await assert.rejects(submit(2), { code: 'DUPLICATE_SCAN_CONFIRM_REQUIRED' })
+      await submit(1)
+      await assert.rejects(submit(2), { code: 'DUPLICATE_SCAN_CONFIRM_REQUIRED' })
+      await conn.query('UPDATE inventory_containers SET created_at=DATE_SUB(NOW(), INTERVAL 31 SECOND) WHERE id=?', [previous])
+      await submit(2)
+    }
+  })
   async function labelPrinter() {
     const code = unique('PR')
     await require('./helpers/printClientIdentity').provisionTestPrintClient(conn, { clientId: code, warehouseId: wh })
