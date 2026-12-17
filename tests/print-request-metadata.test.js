@@ -46,7 +46,13 @@ function fixture() {
       if (/UPDATE print_jobs/.test(sql)) { const id = /retry_count=0/.test(sql) ? params[2] : params[1]; const j = state.jobs.get(id); if (j) { j.status = params[0]; if (/acknowledged_at=NOW/.test(sql)) j.acknowledged_at = '2026-10-10 08:01:00' } return [{ affectedRows: j ? 1 : 0 }] }
       if (/TIMESTAMPDIFF\(MICROSECOND/.test(sql)) return [[]]
       if (/FROM printers/.test(sql)) return [state.printer ? [{ id: 3, code: 'TEST-P', status: 1, warehouse_id: 4 }] : []]
-      if (/FROM inventory_containers c/.test(sql)) return [[{ id: params[0], barcode: 'I-SYNTHETIC', remaining_qty: 2, warehouse_id: 4, product_id: 5, container_status: 1, has_print_job: 1, source_ref_type: state.pick ? 'plastic_box_pick' : 'inbound_task', locked_by_task_id: 9 }]]
+      if (/FROM inventory_containers c/.test(sql)) {
+        if (!state.pick) {
+          assert.match(sql, /j\.warehouse_id IN \(\?\)/)
+          assert.deepEqual(Array.from(params[0]), [4])
+        }
+        return [[{ id: params.at(-1), barcode: 'I-SYNTHETIC', remaining_qty: 2, warehouse_id: 4, product_id: 5, container_status: 1, has_print_job: 1, source_ref_type: state.pick ? 'plastic_box_pick' : 'inbound_task', locked_by_task_id: 9 }]]
+      }
       if (/SELECT name FROM product_items/.test(sql)) return [[{ name: '测试商品' }]]
       if (/FROM scan_logs sl/.test(sql)) return [[{ id: 91, task_id: 9, task_status: 3 }]]
       if (/SELECT warehouse_task_id FROM packages/.test(sql)) return [[{ warehouse_task_id: 9 }]]
@@ -70,7 +76,7 @@ function fixture() {
     [path.join(printDir, 'labelRasterService.js'), { renderLabelAsync: async () => { throw new Error('unexpected renderer') } }],
     [path.join(printDir, 'labelRasterDefaults.js'), { defaultLabelLayout: () => ({}) }],
     [path.join(printDir, 'print-jobs.dispatch.js'), { getDispatchHintForJob: async () => null }],
-    [path.join(printDir, 'print-jobs.reprint-source.js'), { lockContainerReprintSource: async () => ({ id: 11, warehouse_id: 4 }), identity: row => ({ id: row.id }) }],
+    [path.join(printDir, 'print-jobs.reprint-source.js'), { lockContainerReprintSource: async () => ({ id: 11, warehouse_id: 4, source_ref_type: state.pick ? 'plastic_box_pick' : 'inbound_task' }), identity: row => ({ id: row.id }) }],
     // Reprint intent protocol has its own real-module suite. Here we isolate only its I/O
     // to exercise the existing centre branches and assert metadata does not rewrite replay.
     [path.join(printDir, 'print-jobs.reprint-intent.js'), { beginReprintIntent: async () => state.stored ? { replay: true, result: state.stored } : { id: 51 }, completeReprintIntent: async (_c, _i, data) => { state.stored = data.result } }],
