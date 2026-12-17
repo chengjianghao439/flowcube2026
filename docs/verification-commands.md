@@ -37,6 +37,10 @@
 - `npm run test:style-compat` 含小屏标题、步骤、禁用按钮与重试热区，以及电脑端不可用按钮、选择框和窄窗口大额汇总的浏览器检查。这两组测试分别沿用 `.github/workflows/test.yml` 的前端单测和浏览器样式作业。
 - 另在隔离环境按[界面修复计划](superpowers/plans/2026-12-13-ui-delivery.md)核对实际入口、同仓岗位、浅深色与缩短视口。比较同一业务状态与窗口，键盘导航、触控范围和恢复重试须实际操作。按商品拣货时用键盘逐行聚焦，核对当前行可见、扫码对象不变。录入设备名称前后及清空时，核对登记按钮的颜色与可用状态。小窗口检查首尾固定列、无固定列、单据明细与库存总览，按方向键后再滚到末列，确认阴影随可滚动方向变化。固定列场景用 Tab 与 Shift+Tab 双向经过各个表头。打开已有 A4 模板确认纸面没有被两侧挡住，依次重置、调整窗口、恢复适应。长图表在切换到短区间后复核 Tab 顺序。现场确认 Windows 客户端、PDA 软键盘与扫描头、相机、声振和实体出纸。
 
+## 发票连续操作专项
+
+在 frontend 下运行 `npx --no-install vitest run src/hooks/useInvoices src/hooks/useSale src/lib/companyScope src/lib/queryKeys src/pages/accounting/invoices src/pages/sale`，核对原税额、清空备注、同键重试、断线刷新、跨窗口、撤权及账套、服务器切换。实库用 `npm run dev:test-db -- smoke:security-scan-remediation` 及 `npm run dev:test-db -- smoke:invoice-quota smoke:finance`。另模拟创建或红冲已提交但回包丢失，刷新后查询原操作，核对台账、回执及写请求次数。
+
 ## 资金操作专项
 
 - 在独立测试库运行 `npm run smoke:finance`，核对开户、内部互转和其他收支的并发原键、改值冲突、平铺与封装兼容、缺少标识、旧版超长对方单位回放、日志脱敏、权限与双侧余额回滚。`npm run smoke:prelaunch-finance` 验证两个独立账户并发登记首笔流水，并让较晚日期的流水先提交再补录较早日期，核对逐笔余额、账户总额与原键重放。

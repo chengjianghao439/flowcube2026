@@ -456,7 +456,12 @@ async function beginInvoiceCreate(conn, { requestKey, userId, base, d, v, scopeW
         (src.sourceType == null || src.sourceType === saved.sourceType)
       const original = fmt(row)
       const noSource = d.sourceId == null && d.sourceType == null && !optionalText(d.sourceNo) && !d.allocations?.length
-      if (original.invoiceType !== v.type || original.invoiceNo !== v.no || !same(d, original) ||
+      // 旧键缺失的部分只能和可见原票核实。若原票已经被编辑而无法确认，要求人工核对。
+      if (original.invoiceType !== v.type || original.invoiceNo !== v.no || original.invoiceCode !== base.invoiceCode ||
+          original.partyName !== v.party || original.partyTaxNo !== optionalText(d.partyTaxNo) ||
+          fmtDate(original.invoiceDate) !== base.invoiceDate || original.amountWithTax !== v.withTax ||
+          original.amountNoTax !== v.noTax || original.taxAmount !== v.tax || original.taxRate !== round4(d.taxRate) ||
+          (original.remark || null) !== (d.remark || null) || !same(d, original) ||
           (noSource && (original.sourceType != null || original.sourceId != null || original.sourceNo)) ||
           allocations.length !== (d.allocations?.length ?? 0) ||
           allocations.some((a, i) => !same(d.allocations[i], a) || round2(d.allocations[i].allocatedAmount) !== a.allocatedAmount)) {

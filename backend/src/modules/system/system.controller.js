@@ -51,19 +51,23 @@ const requestStatus = async (req, res, next) => {
       userId: req.user?.userId ?? null,
       receiptContext,
     })
-    if (/^invoice\.(create|status)(?:\.|$)/.test(receiptContext.matchedAction ?? '')) {
+    if ([receiptContext.requestedAction, receiptContext.matchedAction].some(action => /^invoice\.(create|status)(?:[.:]|$)/.test(String(action ?? '')))) {
       const { requirePermission } = require('../../middleware/auth')
       const { PERMISSIONS } = require('../../constants/permissions')
       const { companyIdOf } = require('../../middleware/companyScope')
       await new Promise((resolve, reject) => requirePermission(PERMISSIONS.INVOICE_VIEW)(req, res, e => e ? reject(e) : resolve()))
       if (data.status === 'success') {
         const { readInvoice } = require('../accounting/accounting.invoice-scope')
-        if (data.resourceType !== 'fin_invoice' || !data.resourceId ||
+        const statusId = /^invoice\.status[.:]([1-9]\d*)$/.exec(receiptContext.matchedAction ?? '')
+        if (data.resourceType !== 'fin_invoice' || !Number.isSafeInteger(data.resourceId) || data.resourceId <= 0 ||
+            (statusId && Number(statusId[1]) !== data.resourceId) ||
             (data.data?.id != null && Number(data.data.id) !== data.resourceId)) {
           throw new AppError('发票回执与原单不符，请核对原操作', 409, 'INVOICE_REQUEST_MISMATCH')
         }
         await readInvoice(require('../../config/db').pool, data.resourceId, companyIdOf(req), req.user?.warehouseIds, { receipt: true })
       }
+      // 客户端须区分能确认原键的服务与旧版无此协议的 not_found，防止重复登记。
+      data.invoiceRequestVersion = 1
     }
     const fund = /^finance\.(account|transfer|other)\.create(?:\.[a-f0-9]{16})?$/.exec(receiptContext.matchedAction ?? receiptContext.requestedAction)
     if (fund) {

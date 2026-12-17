@@ -1,7 +1,7 @@
 import { useVisibleQuery } from './useVisibleQuery'
 import { useWarehouseHandoffQuery } from './useWarehouseHandoffQuery'
-import { useId, useRef, useState } from 'react'
-import { useQuery, useMutation } from '@tanstack/react-query'
+import { useEffect, useId, useRef, useState } from 'react'
+import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { getSaleListApi, getSaleDetailApi, getSaleReservePreviewApi, createSaleApi, cancelSaleApi, deleteSaleApi, updateSaleDeliveryInfoApi, updateSaleUrgentApi, type UpdateSaleDeliveryInfoParams } from '@/api/sale'
 import { useInvalidate } from '@/hooks/useInvalidate'
 import { toast } from '@/lib/toast'
@@ -15,11 +15,32 @@ import { useKitOperation } from './useKitOperation'
 import { useActiveWorkspaceTab } from './useActiveWorkspaceTab'
 import { commercialReadConfig } from '@/api/sale-commercial'
 import { useAuthStore } from '@/store/authStore'
+import { useCompanyStore } from '@/store/companyStore'
 import { hasPermission } from '@/lib/permissions'
 import { useOrdinarySaleOperation, type OrdinarySaleBody, type OrdinarySaleKind } from './useOrdinarySaleOperation'
 
 export const useSaleList   = (params: object, summary = false) => useVisibleQuery({ queryKey: queryKeys.sale.list(params, summary), queryFn: ({ signal }) => getSaleListApi(params, summary, signal) })
-export const useSaleDetail = (id: number, visible = true) => useWarehouseHandoffQuery({ queryKey: queryKeys.sale.detail(id), queryFn: () => getSaleDetailApi(id), enabled: !!id }, visible)
+export function useSaleDetail(id: number, visible = true) {
+  const qc = useQueryClient()
+  const companyId = useCompanyStore(s => s.companyId)
+  const canViewInvoices = useAuthStore(s => hasPermission(s.user?.permissions, PERMISSIONS.INVOICE_VIEW, s.user?.roleId))
+  useEffect(() => {
+    if (!canViewInvoices) qc.removeQueries({ queryKey: ['sale', id, 'company'] })
+  }, [canViewInvoices, id, qc])
+  const query = useWarehouseHandoffQuery({
+    queryKey: queryKeys.sale.scopedDetail(id, companyId, canViewInvoices),
+    queryFn: async ({ signal }) => {
+      const order = canViewInvoices ? await getSaleDetailApi(id, { signal, _companyScopeId: companyId }) : await getSaleDetailApi(id)
+      return canViewInvoices || !order?.invoices?.length ? order : { ...order, invoices: [] }
+    },
+    enabled: !!id,
+  }, visible)
+  // 范围收窄后的刷新拒绝不能继续暴露旧单。临时离线仍保留原销售查看体验。
+  const reason = query.error ?? query.failureReason
+  if (reason && typeof reason === 'object' && 'status' in reason && [401, 403, 404].includes(Number(reason.status))) return { ...query, data: undefined }
+  if (!canViewInvoices && query.data?.invoices?.length) return { ...query, data: { ...query.data, invoices: [] } }
+  return query
+}
 // 占库分仓弹窗打开时才拉取，避免为每个草稿行都请求一次；ATP/可用量属强实时数据，staleTime 固定 0
 export const useSaleReservePreview = (id: number, enabled: boolean) =>
   useQuery({ queryKey: queryKeys.sale.reservePreview(id), queryFn: () => getSaleReservePreviewApi(id), enabled: enabled && !!id, staleTime: INVENTORY_STALE_TIME })

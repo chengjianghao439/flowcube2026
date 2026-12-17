@@ -446,6 +446,29 @@ async function checkInvoiceScope({ t, req, insert, sale, saleA, saleB, purchaseB
   expect('不同账套不能重放', (await send(multi, certify, statusKey, statusPath, company)).status, 404)
   const result = (key, action) => read('/api/system/request-status/' + key + '?action=' + action, multi)
   expect('合法状态回执', (await result(statusKey, 'invoice.status')).body.data.status, 'success')
+  for (const [key, action] of [[createKey, 'invoice.create'], [statusKey, 'invoice.status.' + inputId], [ref + 'Missing', 'invoice.create']]) {
+    const response = await result(key, action)
+    expect('开票回执协议 ' + action, response.body.data.invoiceRequestVersion, 1)
+    expect('回执确认状态 ' + action, response.body.data.status, key.endsWith('Missing') ? 'not_found' : 'success')
+  }
+  const [[identity]] = await pool.query('SELECT role_id FROM sys_users WHERE id=?', [multi.id])
+  const [revoked] = await pool.query('DELETE FROM sys_role_permissions WHERE role_id=? AND permission=?', [identity.role_id, P.INVOICE_VIEW])
+  assert.equal(revoked.affectedRows, 1)
+  try {
+    for (const [key, action] of [[createKey, 'invoice'], [statusKey, 'invoice.status.' + inputId], [ref + 'Missing', 'invoice.create']]) {
+      const denied = await result(key, action)
+      expect('撤销查看权 ' + action, denied.status, 403)
+      assert.ok(!denied.body.data?.resourceId)
+    }
+  } finally {
+    await pool.query('INSERT INTO sys_role_permissions(role_id,permission) VALUES(?,?)', [identity.role_id, P.INVOICE_VIEW])
+  }
+  expect('恢复查看权核对原操作', (await result(statusKey, 'invoice')).body.data.data.status, 2)
+  const setReceiptResource = id => pool.query('UPDATE operation_requests SET resource_id=? WHERE request_key=? AND user_id=?', [id, statusKey, multi.id])
+  await setReceiptResource(ownId)
+  try {
+    expect('状态回执错绑其他可见发票', (await result(statusKey, 'invoice')).body.code, 'INVOICE_REQUEST_MISMATCH')
+  } finally { await setReceiptResource(inputId) }
   await pool.query('DELETE FROM user_warehouse_scope WHERE user_id=? AND warehouse_id=?', [multi.id, b])
   try {
     expect('收窄后创建重放', (await send(multi, direct, createKey)).status, 403)
@@ -486,6 +509,17 @@ async function checkInvoiceScope({ t, req, insert, sale, saleA, saleB, purchaseB
     assert.equal(moved.affectedRows, 1)
     expect(suffix + ' 旧请求同内容兼容', (await send(multi, legacy, priorKey)).body.data.id, saved)
     expect(suffix + ' 旧请求换来源', (await send(multi, { ...legacy, sourceId: intentA }, priorKey)).status, 409)
+    // 老指纹不含税率、税号和备注。旧裸键连金额和日期也无法区分，逐项核实原票。
+    for (const change of [
+      { taxRate: 0.13, amountNoTax: 8.85, taxAmount: 1.15 }, { taxRate: 0.06 },
+      { partyTaxNo: 'SYNTHETIC' }, { remark: '更改内容' },
+      ...(bare ? [{ partyName: ref + '乙' }, { invoiceDate: '2026-10-07' }, { invoiceCode: '1234567890' },
+        { amountNoTax: 11, amountWithTax: 11 }] : []),
+    ]) {
+      const denied = await send(multi, { ...legacy, ...change }, priorKey)
+      expect(suffix + ' 旧请求换内容 ' + Object.keys(change)[0], [denied.status, denied.body.code], [409, 'INVOICE_REQUEST_MISMATCH'])
+    }
+    expect(suffix + ' 未改动原回执', (await send(multi, legacy, priorKey)).body.data.id, saved)
     const [[count]] = await pool.query('SELECT COUNT(*) n FROM fin_invoices WHERE invoice_no=?', [legacy.invoiceNo])
     expect(suffix + ' 仅创建一次', Number(count.n), 1)
   }

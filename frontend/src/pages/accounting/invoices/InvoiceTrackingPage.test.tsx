@@ -1,5 +1,7 @@
 // @vitest-environment jsdom
 import { act, createElement } from 'react'
+import { webcrypto } from 'node:crypto'
+import { fireEvent } from '@testing-library/dom'
 import { createRoot, type Root } from 'react-dom/client'
 import { MemoryRouter } from 'react-router-dom'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
@@ -7,9 +9,13 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import InvoiceTrackingPage from './InvoiceTrackingPage'
 import {
   getOrderInvoiceTrackingApi, setOrderInvoiceExemptApi,
-  getInvoicesApi, createInvoiceApi, changeInvoiceStatusApi, deleteInvoiceApi,
+  getInvoicesApi, createInvoiceApi, changeInvoiceStatusApi, deleteInvoiceApi, updateInvoiceApi,
 } from '@/api/accounting'
 import { PERMISSIONS } from '@/lib/permission-codes'
+import { getOperationRequestStatusApi } from '@/api/operation-requests'
+import { useAuthStore } from '@/store/authStore'
+import { useCompanyStore } from '@/store/companyStore'
+import type { Invoice } from '@/types/accounting'
 
 vi.mock('@/api/accounting', () => ({
   getOrderInvoiceTrackingApi: vi.fn(),
@@ -20,14 +26,18 @@ vi.mock('@/api/accounting', () => ({
   changeInvoiceStatusApi: vi.fn(),
   deleteInvoiceApi: vi.fn(),
 }))
-vi.mock('@/hooks/usePermission', () => ({
-  usePermission: () => ({ can: (code: string) => code === PERMISSIONS.INVOICE_MANAGE || code === PERMISSIONS.INVOICE_VIEW, permissions: [] }),
-}))
 vi.mock('@/lib/toast', () => ({ toast: { success: vi.fn(), error: vi.fn(), warning: vi.fn() } }))
+vi.mock('@/api/operation-requests', () => ({ getOperationRequestStatusApi: vi.fn() }))
 
 let host: HTMLDivElement, root: Root, client: QueryClient
+const user = { id: 55, username: 'fixture', realName: '合成', roleId: 9, roleName: '销售', permissions: [PERMISSIONS.INVOICE_MANAGE, PERMISSIONS.INVOICE_VIEW] }
 
 beforeEach(() => {
+  localStorage.clear()
+  vi.mocked(getOperationRequestStatusApi).mockReset()
+  vi.stubGlobal('crypto', webcrypto)
+  useAuthStore.setState({ user })
+  vi.mocked(updateInvoiceApi).mockReset().mockResolvedValue(undefined)
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
   host = document.createElement('div')
   document.body.append(host)
@@ -57,6 +67,9 @@ beforeEach(() => {
 
 afterEach(() => {
   act(() => root.unmount())
+  localStorage.clear()
+  useAuthStore.setState({ user: null })
+  vi.unstubAllGlobals()
   client.clear()
   host.remove()
 })
@@ -88,4 +101,134 @@ it('展示走指定开票账户的订单并支持免填发票号一键轻量登�
   expect(payload.sourceType).toBe('sale_order')
   expect(payload.sourceId).toBe(101)
   expect(payload.amountWithTax).toBe(600)
+  expect(vi.mocked(createInvoiceApi).mock.calls[0][1]).toBeTruthy()
+})
+
+const fixture = (taxRate: number, taxAmount: number) => ({
+  id: 41, invoiceType: 2, invoiceNo: 'SYN-41', status: 1, revision: 7, partyName: '合成客户',
+  amountNoTax: Math.round((113 - taxAmount) * 100) / 100, taxRate, taxAmount, amountWithTax: 113,
+  invoiceDate: '2026-01-31T16:00:00.000Z', remark: '', sourceNo: null,
+} as Invoice)
+async function click(label: string) {
+  const button = await vi.waitFor(() => {
+    const b = [...document.querySelectorAll<HTMLButtonElement>('button')].find(el => el.textContent?.trim() === label)
+    expect(b).toBeTruthy()
+    return b!
+  })
+  await act(async () => button.click())
+}
+async function editInvoice(taxRate: number, taxAmount: number) {
+  const invoice = fixture(taxRate, taxAmount)
+  vi.mocked(getInvoicesApi).mockResolvedValue({ list: [invoice], pagination: { total: 1, page: 1, pageSize: 50 } })
+  await act(async () => root.render(<MemoryRouter><QueryClientProvider client={client}><InvoiceTrackingPage /></QueryClientProvider></MemoryRouter>))
+  await click('发票记录')
+  await click('编辑')
+  const input = document.querySelector<HTMLInputElement>('input[id$="-remark"]')!
+  await act(async () => { fireEvent.change(input, { target: { value: '仅改备注' } }) })
+  return invoice
+}
+
+it.each([[.13, 12.99], [.10, 10.27], [.015, 1.67]])('仅改备注不重算原税率 %s 和税额 %s', async (rate, tax) => {
+  const invoice = await editInvoice(rate, tax)
+  await click('保存')
+  await vi.waitFor(() => expect(updateInvoiceApi).toHaveBeenCalledOnce())
+  const fields = vi.mocked(updateInvoiceApi).mock.calls[0][1]
+  expect(fields).toMatchObject({ remark: '仅改备注', revision: 7, invoiceDate: '2026-02-01' })
+  expect({ ...invoice, ...fields }).toMatchObject({
+    amountNoTax: invoice.amountNoTax, amountWithTax: 113, taxRate: rate, taxAmount: tax,
+  })
+})
+
+it('明确修改价税合计时使用原有税率重新拆分', async () => {
+  await editInvoice(.10, 10.27)
+  const input = document.querySelector<HTMLInputElement>('input[id$="-amt"]')!
+  await act(async () => { fireEvent.change(input, { target: { value: '220' } }) })
+  await click('保存')
+  await vi.waitFor(() => expect(updateInvoiceApi).toHaveBeenCalledOnce())
+  expect(vi.mocked(updateInvoiceApi).mock.calls[0][1]).toMatchObject({ amountNoTax: 200, taxRate: .1, taxAmount: 20, amountWithTax: 220 })
+})
+
+it.each(['撤销管理权', '切换账套'])('%s 后关闭已打开的发票草稿', async reason => {
+  const id = useCompanyStore.getState().companyId
+  try {
+    await editInvoice(.13, 13)
+    expect(document.querySelector('input[id$="-remark"]')).not.toBeNull()
+    await act(async () => {
+      if (reason === '切换账套') useCompanyStore.getState().setCompany(id + 1)
+      else useAuthStore.setState({ user: { ...user, permissions: [PERMISSIONS.INVOICE_VIEW] } })
+    })
+    expect(document.querySelector('input[id$="-remark"]')).toBeNull()
+    expect(updateInvoiceApi).not.toHaveBeenCalled()
+  } finally {
+    await act(async () => useCompanyStore.getState().setCompany(id))
+  }
+})
+
+async function uncertainRegistration() {
+  vi.mocked(createInvoiceApi).mockRejectedValueOnce(new Error('离线'))
+  await act(async () => root.render(<MemoryRouter><QueryClientProvider client={client}><InvoiceTrackingPage /></QueryClientProvider></MemoryRouter>))
+  await click('登记开票')
+  await click('确认登记')
+  await vi.waitFor(() => expect(document.body.textContent).toContain('查询上次结果'))
+}
+
+it('失联保留原登记内容，关窗后独立核实回执，查询成功不重发', async () => {
+  await uncertainRegistration()
+  expect(document.querySelector<HTMLInputElement>('input[id$="-amt"]')?.value).toBe('600')
+  await click('取消')
+  const result = { status: 'success' as const, data: { id: 99 }, message: '', resourceId: 99, resourceType: 'fin_invoice', invoiceRequestVersion: 1 }
+  vi.mocked(getOperationRequestStatusApi).mockResolvedValueOnce(result)
+  await click('查询上次结果')
+  await vi.waitFor(() => expect(document.body.textContent).not.toContain('查询上次结果'))
+  expect(getOperationRequestStatusApi).toHaveBeenCalledWith(vi.mocked(createInvoiceApi).mock.calls[0][1], 'invoice.create', expect.objectContaining({ automaticReplay: false }))
+  expect(createInvoiceApi).toHaveBeenCalledOnce()
+})
+
+it('其他窗口已处理原登记时，本窗口不再提供未刷新草稿的再次提交入口', async () => {
+  await uncertainRegistration()
+  const key = Object.keys(localStorage).find(k => k.startsWith('flowcube-invoice-v1:'))!
+  const oldValue = localStorage.getItem(key)
+  await act(async () => {
+    localStorage.removeItem(key)
+    window.dispatchEvent(new StorageEvent('storage', { key, oldValue, newValue: null }))
+  })
+  expect(document.body.textContent).not.toContain('确认登记')
+  expect(document.querySelector<HTMLInputElement>('input[id$="-amt"]')).toBeNull()
+  expect(createInvoiceApi).toHaveBeenCalledOnce()
+})
+
+it('撤销查看权限后移除发票查询、原销售订单和弹窗内容', async () => {
+  await uncertainRegistration()
+  await act(async () => useAuthStore.setState({ user: { ...user, permissions: [PERMISSIONS.INVOICE_MANAGE] } }))
+  expect(document.body.textContent).not.toContain('SO20261206001')
+  expect(document.body.textContent).not.toContain('查询上次结果')
+  expect(document.querySelector<HTMLInputElement>('input[id$="-amt"]')).toBeNull()
+  expect(getOperationRequestStatusApi).not.toHaveBeenCalled()
+})
+
+it('撤回查看权后重新授权，五分钟缓存期内也要重新读取，加载中不显示旧编号', async () => {
+  client.setDefaultOptions({ queries: { retry: false, staleTime: 300000 } })
+  await act(async () => root.render(<MemoryRouter><QueryClientProvider client={client}><InvoiceTrackingPage /></QueryClientProvider></MemoryRouter>))
+  await vi.waitFor(() => expect(host.textContent).toContain('SO20261206001'))
+  await act(async () => useAuthStore.setState({ user: { ...user, permissions: [] } }))
+  expect(host.textContent).not.toContain('SO20261206001')
+  vi.mocked(getOrderInvoiceTrackingApi).mockRejectedValueOnce(new Error('模拟离线'))
+  await act(async () => useAuthStore.setState({ user }))
+  await vi.waitFor(() => expect(getOrderInvoiceTrackingApi).toHaveBeenCalledTimes(2))
+  expect(host.textContent).not.toContain('SO20261206001')
+})
+
+it('明确清空已有备注后不会被旧服务的空值回退恢复，税额和修订号继续沿用', async () => {
+  const invoice = { ...fixture(.10, 10.27), remark: '原备注' }
+  vi.mocked(getInvoicesApi).mockResolvedValue({ list: [invoice], pagination: { total: 1, page: 1, pageSize: 50 } })
+  await act(async () => root.render(<MemoryRouter><QueryClientProvider client={client}><InvoiceTrackingPage /></QueryClientProvider></MemoryRouter>))
+  await click('发票记录')
+  await click('编辑')
+  const input = document.querySelector<HTMLInputElement>('input[id$="-remark"]')!
+  await act(async () => { fireEvent.change(input, { target: { value: '' } }) })
+  await click('保存')
+  await vi.waitFor(() => expect(updateInvoiceApi).toHaveBeenCalledOnce())
+  const changes = vi.mocked(updateInvoiceApi).mock.calls[0][1]
+  expect(changes.remark ?? invoice.remark).toBe('')
+  expect(changes).toMatchObject({ revision: 7, taxRate: .10, taxAmount: 10.27 })
 })

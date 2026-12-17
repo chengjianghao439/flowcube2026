@@ -1,4 +1,5 @@
 import { payloadClient as client } from './client'
+import { useCompanyStore } from '@/store/companyStore'
 import { withRequestKeyHeaders } from '@/lib/requestKey'
 import type { PaginatedData } from '@/types'
 import type { SaleOrder, CreateSaleParams, UpdateSaleParams, AdjustSaleResult, ReservePreview, ReserveItemOverride, ShipItemRequest } from '@/types/sale'
@@ -14,7 +15,8 @@ export interface CustomerSalePriceHistoryItem {
   unit: string
 }
 export const getSaleListApi    = (params: object, summary = false, signal?: AbortSignal) => client.get<PaginatedData<SaleOrder> & { statusCounts?: Record<string, number> }>('/sale', { params, signal, ...(summary ? { listMode: 'summary' as const } : {}) })
-export const getSaleDetailApi  = (id: number) => client.get<SaleOrder>(`/sale/${id}`)
+export const getSaleDetailApi  = (id: number, config?: Parameters<typeof client.get>[1]) =>
+  client.get<SaleOrder>(`/sale/${id}`, { ...config, _companyScopeId: config?._companyScopeId ?? useCompanyStore.getState().companyId })
 export const getSalePackingListApi = (id: number, taskId?: number | null) =>
   client.get<SalePackingList>(`/sale/${id}/packing-list`, {
     params: taskId ? { taskId } : undefined,
