@@ -232,6 +232,8 @@ test('security scope uses real HTTP authentication and real scoped SQL with owne
       }
     }
     await pool.query('UPDATE user_warehouse_scope SET warehouse_id=? WHERE user_id=? AND warehouse_id=?', [a,scoped.id,b])
+    await t.test('移库与拆合箱真实写入、配置和原始打印历史回执按原仓及设备复查', () =>
+      require('./helpers/case-receipt-checks')({ pool, req, insert, scoped, scopedA, scopedB, multi, ref, a, b, product }))
   } finally {
     if (server) await new Promise((resolve,reject) => { server.close(e => e ? reject(e) : resolve()); server.closeAllConnections() })
     // 精确自有资源收尾；交易/授权夹具保留作审计，不清理共享表。

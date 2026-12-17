@@ -6,6 +6,9 @@ const workReceipts = [
   require('../warehouse-tasks/warehouse-work-receipt'),
   require('../warehouse-tasks/warehouse-shortage-receipt'),
   require('../transfer/transfer.work-receipt'),
+  require('../inventory/inventory.case-receipt'),
+  require('../print-jobs/print-jobs.raw-receipt'),
+  require('../printer-bindings/config-receipt'),
 ]
 const workGuard = action => workReceipts.find(domain => domain.isWorkAction(action))?.assertWorkReceipt
 const optional = pdaSessionOptional()

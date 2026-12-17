@@ -172,6 +172,9 @@ async function splitContainerToCasesOp(
       resourceId: containerId,
     })
     if (state.replay) {
+      await require('./inventory.case-receipt').assertReplay(conn, state, scopeWarehouseIds, {
+        requestedAction: 'inventory.container.split-cases.' + containerId, isPda, pdaWarehouseId, qtys,
+      })
       await conn.commit()
       return state.responseData
     }
@@ -291,6 +294,9 @@ async function mergeContainersToCasesOp(
       resourceId,
     })
     if (state.replay) {
+      await require('./inventory.case-receipt').assertReplay(conn, state, scopeWarehouseIds, {
+        requestedAction: 'inventory.container.merge-cases.' + resourceId, isPda, pdaWarehouseId, sourceIds: orderedIds,
+      })
       await conn.commit()
       return state.responseData
     }

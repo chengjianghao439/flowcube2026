@@ -139,3 +139,260 @@ test('设备仓非法值不视为 ERP，宽前缀只采用实际命中的动作'
     }), wrongDevice)
   }
 })
+
+// 同键写重试走真实业务函数的重放分支。操作请求已由本人提交，库中的箱子和仓库随后可能变化。
+const { readFileSync } = require('node:fs')
+const { runInNewContext } = require('node:vm')
+const { createRequire } = require('node:module')
+const { assertInScope } = require('../backend/src/utils/warehouseScope')
+const AppError = require('../backend/src/utils/AppError')
+const moveData = { warehouseId: 2, locationId: 41, movedCount: 1, containers: [{ containerId: 47, barcode: 'I47' }] }
+const caseData = {
+  'inventory.container.split-cases': {
+    sourceContainerId: 41, sourceBarcode: 'I41', warehouseId: 2, productId: 33,
+    created: [{ containerId: 47, barcode: 'I47', qty: 1.25 }, { containerId: 48, barcode: 'I48', qty: 2, isRemainder: true }],
+  },
+  'inventory.container.merge-cases': {
+    newContainerId: 47, newBarcode: 'I47', totalQty: 3.25, warehouseId: 2, productId: 33,
+    sources: [{ containerId: 48, barcode: 'I48', qty: 2 }, { containerId: 41, barcode: 'I41', qty: 1.25 }],
+  },
+}
+const logRows = (merge, warehouse_id = 2) => (merge
+  ? [[48, 2], [41, 1.25], [47, 3.25]]
+  : [[41, 1.25], [47, 1.25], [41, 2], [48, 2]])
+  .map(([container_id, quantity]) => ({ container_id, quantity, warehouse_id, product_id: 33, barcode: 'I' + container_id }))
+
+function replayFunction(action, warehouseId, data) {
+  const move = action === 'inventory.batch-move'
+  const merge = action.endsWith('merge-cases')
+  const name = move ? 'assignContainersLocationBatch' : merge ? 'mergeContainersToCasesOp' : 'splitContainerToCasesOp'
+  const filename = require.resolve('../backend/src/modules/inventory/inventory.' + (move ? 'service' : 'split'))
+  const source = readFileSync(filename, 'utf8')
+  const body = source.slice(source.indexOf('async function ' + name + '(')).split('\n}')[0] + '\n}'
+  const conn = {
+    async beginTransaction() {}, async commit() {}, async rollback() {}, release() {},
+    async query(sql, params) {
+      assert.match(sql, /^SELECT /)
+      if (sql.includes('FROM inventory_logs')) {
+        assert.match(sql, /FORCE INDEX \(idx_inv_logs_container\)/)
+        assert.match(sql, /FOR SHARE$/)
+        assert.doesNotMatch(sql, /JOIN inventory_containers/)
+        return [logRows(merge)]
+      }
+      if (sql.includes('FROM operation_requests')) return [[{
+        id: 13, action: action + '.41', status: 1, resource_id: 41, resource_type: move ? 'location' : 'inventory_container',
+        response_json: JSON.stringify(data),
+      }]]
+      assert.match(sql, /FROM inventory_containers/)
+      const ids = Array.isArray(params[0]) ? params[0] : [params[0]]
+      return [ids.map(id => ({ id, warehouse_id: warehouseId, product_id: 33, barcode: 'I' + id }))]
+    },
+  }
+  const fn = runInNewContext('(' + body + ')', {
+    require: createRequire(filename), AppError, assertInScope, pool: { async getConnection() { return conn } },
+    lockStockDimension: async () => {}, requireSplitDeviceWarehouse() {}, expandSplitCaseQtys: opts => opts.items,
+    async beginResourceOperationRequest(_conn, input) {
+      assert.equal(input.action, action)
+      assert.equal(input.resourceId, 41)
+      return { replay: true, responseData: data, action: action + '.41', id: 13, userId: 10 }
+    },
+  }, { filename })
+  return (scope, device, inputs = {}) => {
+    const opts = { requestKey: 'example', userId: 10, pdaWarehouseId: device, isPda: true, scopeWarehouseIds: scope, ...inputs }
+    if (move) return fn(inputs.ids || [47], 41, opts)
+    if (merge) return fn({ sourceContainerIds: [48, 41], ...opts }, scope)
+    return fn(41, { items: [1.25], ...opts }, scope)
+  }
+}
+
+for (const [action, data] of Object.entries({ 'inventory.batch-move': moveData, ...caseData })) {
+  test(action + ' 同键重试仍需原仓账号和作业设备，换仓后不得只核新箱仓', async () => {
+    const same = replayFunction(action, 2, data)
+    assert.deepEqual(await same([2], 2), data)
+    await assert.rejects(same([1], 2), { statusCode: 403 })
+    const moved = replayFunction(action, 1, data)
+    await assert.rejects(moved([1], 1), denied)
+    await assert.rejects(moved([1, 2], 1), wrongDevice)
+  })
+}
+
+test('同位置换箱、合箱替换一个来源或拆箱数量不符均不能误认旧结果', async () => {
+  await assert.rejects(replayFunction('inventory.batch-move', 2, moveData)([2], 2, { ids: [49] }), inconsistent)
+  const merge = 'inventory.container.merge-cases'
+  await assert.rejects(replayFunction(merge, 2, caseData[merge])([2], 2, { sourceContainerIds: [49, 41] }), inconsistent)
+  const split = 'inventory.container.split-cases'
+  await assert.rejects(replayFunction(split, 2, caseData[split])([2], 2, { items: [2] }), inconsistent)
+  const retry = replayFunction(split, 2, caseData[split])
+  assert.deepEqual(await retry([2], 2, { items: [1.25 + Number.EPSILON] }), caseData[split])
+  await assert.rejects(retry([2], 2, { items: [1.251] }), { code: 'QTY_DECIMALS_EXCEEDED' })
+})
+
+test('批量移库回执按作业时的仓和库位，后续改名或移箱不改变历史结果', async () => {
+  const cases = require('../backend/src/modules/inventory/inventory.case-receipt')
+  const data = { status: 'success', resourceType: 'location', resourceId: 41, data: moveData }
+  const context = { matchedAction: 'inventory.batch-move.41', requestedAction: 'inventory', pdaWarehouseId: 2 }
+  await cases.assertWorkReceipt(noRead, data, [2], context)
+  await assert.rejects(cases.assertWorkReceipt(noRead, data, [1], context), denied)
+  await assert.rejects(cases.assertWorkReceipt(noRead, data, null, { ...context, pdaWarehouseId: 1 }), wrongDevice)
+  for (const change of [{ locationId: 42 }, { warehouseId: null }, { movedCount: 2 }]) {
+    await assert.rejects(cases.assertWorkReceipt(noRead, { ...data, data: { ...moveData, ...change } }, null, context), inconsistent)
+  }
+})
+
+for (const [action, data] of Object.entries(caseData)) {
+  test(action + ' 按原容器流水和仓查回，合箱按最小编号识别请求，按首个原箱核流水', async () => {
+    const cases = require('../backend/src/modules/inventory/inventory.case-receipt')
+    const receipt = { status: 'success', resourceType: 'inventory_container', resourceId: 41, data }
+    const merge = action.endsWith('merge-cases')
+    const rows = logRows(merge)
+    const db = records => ({ async query(sql, params) {
+      assert.match(sql, /FROM inventory_logs/)
+      assert.match(sql, /container_id IN \(\?\)/)
+      assert.doesNotMatch(sql, /FOR SHARE|FOR UPDATE/)
+      assert.equal(params[0], merge ? 'container_merge' : 'container_split')
+      assert.equal(params[1], merge ? 48 : 41)
+      return [records]
+    } })
+    for (const matchedAction of [action, action + '.41']) {
+      assert.equal(cases.isWorkAction(matchedAction), true)
+      const ctx = { matchedAction, requestedAction: 'inventory.container', pdaWarehouseId: 2 }
+      await cases.assertWorkReceipt(db(rows), receipt, [2], ctx)
+      await assert.rejects(cases.assertWorkReceipt(noRead, receipt, [], ctx), denied)
+      await assert.rejects(cases.assertWorkReceipt(noRead, receipt, null, { ...ctx, pdaWarehouseId: 3 }), wrongDevice)
+      await assert.rejects(cases.assertWorkReceipt(noRead, { ...receipt, resourceId: 42 }, null, ctx), inconsistent)
+      for (const records of [rows.slice(1), logRows(merge, 1), rows.map(r => ({ ...r, quantity: 3 })), rows.map(r => ({ ...r, barcode: 'wrong' }))]) {
+        await assert.rejects(cases.assertWorkReceipt(db(records), receipt, null, ctx), inconsistent)
+      }
+    }
+  })
+}
+
+const printSamples = [
+  ['area.create.2', 'warehouse_areas', { id: 41, warehouseId: 2, name: 'A' }],
+  ['area.edit.41', 'warehouse_areas', { id: 41, warehouseId: 2, name: 'A' }],
+  ['printer.bind.2', 'printers', { id: 41, code: 'P-41' }],
+  ['printer.bind.41', 'printers', { id: 41, code: 'P-41' }],
+  ['printer.uses.41', 'printers', { id: 41, warning: null }],
+]
+for (const [action, table, result] of printSamples) {
+  test(action + ' 查回配置按原库区或打印机仓核对，创建时动作编号可以是仓号', async () => {
+    const config = require('../backend/src/modules/printer-bindings/config-receipt')
+    const ctx = { requestedAction: action.split('.')[0], matchedAction: action }
+    assert.equal(config.isWorkAction(action), true)
+    const db = { async query(sql, params) {
+      assert.match(sql, new RegExp('FROM ' + table + '\\b'))
+      assert.doesNotMatch(sql, /FOR SHARE|FOR UPDATE/)
+      assert.deepEqual(params, [41])
+      return [[{ warehouse_id: 2, code: 'P-41' }]]
+    } }
+    const receipt = { status: 'success', resourceType: null, resourceId: 41, data: { result, warehouseId: 2, fingerprint: 'a'.repeat(64) } }
+    await config.assertWorkReceipt(db, receipt, [2], ctx)
+    await assert.rejects(config.assertWorkReceipt(db, receipt, [1], ctx), denied)
+    await assert.rejects(config.assertWorkReceipt(db, receipt, null, { ...ctx, pdaWarehouseId: 1 }), wrongDevice)
+    await assert.rejects(config.assertWorkReceipt(db, receipt, null, { matchedAction: action.replace(/\.\d+$/, '.42') }), inconsistent)
+    await assert.rejects(config.assertWorkReceipt(noRead, { ...receipt, resourceId: 42 }, null, ctx), inconsistent)
+    await assert.rejects(config.assertWorkReceipt({ async query() { return [[]] } }, receipt, null, ctx), inconsistent)
+  })
+}
+
+test('原始打印回执只允许原任务、原请求人、同一请求与当前授权仓，保留全局打印任务规则', async () => {
+  const raw = require('../backend/src/modules/print-jobs/print-jobs.raw-receipt')
+  const ctx = { requestedAction: 'print', matchedAction: 'print.raw.create', requestedUserId: 19, requestedKey: 'raw:' + 'a'.repeat(64) }
+  const payloadHash = 'b'.repeat(64)
+  const jobUniqueKey = 'raw:19:' + 'a'.repeat(64) + ':' + payloadHash
+  const data = { jobId: 41, jobUniqueKey, payloadHash }
+  const receipt = { status: 'success', resourceType: 'print_job', resourceId: 41, data }
+  const db = change => ({ async query(sql, params) {
+    assert.match(sql, /FROM print_jobs/)
+    assert.doesNotMatch(sql, /FOR SHARE|FOR UPDATE|content|template/i)
+    assert.deepEqual(params, [41])
+    return [[{ warehouse_id: 2, created_by: 19, job_unique_key: jobUniqueKey, ref_type: null, ref_id: null, ...change }]]
+  } })
+  assert.equal(raw.isWorkAction(ctx.matchedAction), true)
+  assert.equal(raw.isWorkAction('print.barcodeReprint.41'), false)
+  await raw.assertWorkReceipt(db(), receipt, [2], ctx)
+  await assert.rejects(raw.assertWorkReceipt(db(), receipt, [1], ctx), denied)
+  await assert.rejects(raw.assertWorkReceipt(db(), receipt, null, { ...ctx, pdaWarehouseId: 1 }), wrongDevice)
+  await raw.assertWorkReceipt(db({ warehouse_id: null }), receipt, null, ctx)
+  await assert.rejects(raw.assertWorkReceipt(db({ warehouse_id: null }), receipt, [2], ctx), denied)
+  await assert.rejects(raw.assertWorkReceipt(db({ warehouse_id: null }), receipt, null, { ...ctx, pdaWarehouseId: 2 }), denied)
+  await assert.rejects(raw.assertWorkReceipt(db({ warehouse_id: null }), receipt, null, { ...ctx, isPda: true }), wrongDevice)
+  for (const change of [{ created_by: 18 }, { job_unique_key: 'other' }, { ref_type: 'package' }, { ref_id: 22 }]) {
+    await assert.rejects(raw.assertWorkReceipt(db(change), receipt, null, ctx), inconsistent)
+  }
+  for (const change of [{ requestedUserId: 20 }, { requestedKey: 'raw:' + 'c'.repeat(64) }]) {
+    await assert.rejects(raw.assertWorkReceipt(db(), receipt, null, { ...ctx, ...change }), inconsistent)
+  }
+})
+
+function configState(action, warehouseId = 2, code = 'P-41') {
+  const db = { async query(sql) {
+    assert.match(sql, /FROM printers/)
+    assert.doesNotMatch(sql, /FOR UPDATE|FOR SHARE/)
+    return [[{ warehouse_id: warehouseId, code }]]
+  } }
+  const receipt = {
+    status: 'success', resourceType: null, resourceId: 41,
+    data: { fingerprint: 'a'.repeat(64), result: { id: 41, warning: 'A', ...(action.includes('bind') ? { code: 'P-41' } : {}) } },
+  }
+  return { db, receipt, context: { matchedAction: action } }
+}
+
+test('打印机换仓后核新旧两仓，旧无仓快照时只给当前可核字段，不可沿用失效编码', async () => {
+  const { assertWorkReceipt } = require('../backend/src/modules/printer-bindings/config-receipt')
+  for (const name of ['printer.bind.41', 'printer.uses.41']) {
+    const unknown = configState(name, 1, 'P-NEW')
+    await assertWorkReceipt(unknown.db, unknown.receipt, [1], unknown.context)
+    assert.deepEqual(unknown.receipt.data.result, { id: 41 })
+    const full = configState(name)
+    await assertWorkReceipt(full.db, full.receipt, null, full.context)
+    assert.equal(full.receipt.data.result.warning, 'A')
+    const current = configState(name)
+    current.receipt.data.warehouseId = 2
+    await assertWorkReceipt(current.db, current.receipt, [2], current.context)
+    assert.equal(current.receipt.data.result.warning, 'A')
+    const moved = configState(name, 1)
+    moved.receipt.data.warehouseId = 2
+    for (const scope of [[1], [2]]) await assert.rejects(assertWorkReceipt(moved.db, moved.receipt, scope, moved.context), denied)
+    await assertWorkReceipt(moved.db, moved.receipt, [1, 2], moved.context)
+    assert.equal(moved.receipt.data.result.warning, undefined)
+  }
+  const legacy = configState('printer.bind.2', 1)
+  await assert.rejects(assertWorkReceipt(legacy.db, legacy.receipt, [1], legacy.context), denied)
+  const unchanged = configState('printer.bind.2')
+  await assertWorkReceipt(unchanged.db, unchanged.receipt, [2], unchanged.context)
+  assert.equal(unchanged.receipt.data.result.warning, 'A')
+  const renamed = configState('printer.bind.41', 2, 'P-NEW')
+  renamed.receipt.data.warehouseId = 2
+  await assertWorkReceipt(renamed.db, renamed.receipt, [2], renamed.context)
+  assert.equal(renamed.receipt.data.result.code, undefined)
+})
+
+test('配置写入保留原仓，同键重放在作业仓已变或编码已改后不能返回旧提示与旧码', async () => {
+  const filename = require.resolve('../backend/src/modules/printer-bindings/config-request')
+  const real = createRequire(filename)
+  let saved
+  const mod = { exports: {} }
+  runInNewContext(readFileSync(filename, 'utf8'), { module: mod, require(id) {
+    if (id === '../../utils/operationRequest') return {
+      stableStringify: JSON.stringify,
+      beginOperationRequest: async (_db, { action }) => ({ action, replay: Boolean(saved), responseData: saved?.data }),
+      completeOperationRequest: async (_db, _state, value) => { saved = value },
+    }
+    return real(id)
+  } }, { filename })
+  const { configIntent } = mod.exports
+  const action = 'printer.bind.41'
+  const input = { warehouseId: 2 }
+  const ctx = { userId: 19, requestKey: 'example', scopeWarehouseIds: [2] }
+  const start = await configIntent(noRead, ctx, action, input)
+  await start.finish({ id: 41, code: 'P-41', warning: 'A' })
+  assert.equal(saved.data.warehouseId, 2)
+  await assert.rejects(configIntent(configState(action, 1).db, ctx, action, input), denied)
+  const changed = await configIntent(configState(action, 1, 'P-NEW').db, { ...ctx, scopeWarehouseIds: [1, 2] }, action, input)
+  assert.deepEqual(changed.replay, { id: 41 })
+  delete saved.data.warehouseId
+  const old = await configIntent(configState(action).db, ctx, action, input)
+  assert.equal(old.replay.warning, 'A')
+  await assert.rejects(configIntent(noRead, ctx, action, { warehouseId: 1 }), { code: 'IDEMPOTENCY_CONFLICT' })
+})

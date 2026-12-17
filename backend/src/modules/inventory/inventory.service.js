@@ -1536,6 +1536,9 @@ async function assignContainersLocationBatch(
       userId,
     })
     if (reqState.replay) {
+      await require('./inventory.case-receipt').assertReplay(conn, reqState, scopeWarehouseIds, {
+        requestedAction: 'inventory.batch-move.' + locationId, pdaWarehouseId, sourceIds: uniqueIds,
+      })
       await conn.rollback()
       return reqState.responseData
     }
