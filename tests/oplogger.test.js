@@ -119,3 +119,138 @@ console.log('opLogger 敏感字段测试：')
 console.log(results.join('\n'))
 if (failures > 0) { console.error(`\n${failures} 个断言失败`); process.exit(1) }
 console.log(`\n全部通过（${results.length} 项）`)
+
+const { test } = require('node:test')
+const { EventEmitter } = require('node:events')
+const { loader } = require('./helpers/offlineModuleLoader')
+const source = name => require.resolve('../backend/src/' + name)
+
+function auditFixture({ updateFails = false } = {}) {
+  const inserts = [], updates = [], errors = []
+  let released = 0
+  const load = loader(new Map([
+    [source('modules/assistant/assistant.service'), {}],
+    [source('modules/assistant/draft-export'), {}],
+    [source('utils/logger'), { error: (...args) => errors.push(args) }],
+    [source('config/db'), { pool: {
+      async query(sql, args) {
+        assert.match(sql, /INSERT INTO operation_logs/)
+        inserts.push(args)
+        return [{ insertId: inserts.length }]
+      },
+      async getConnection() {
+        return {
+          async query(sql, args) {
+            assert.match(sql, /UPDATE operation_logs/)
+            updates.push(args)
+            if (updateFails) throw Error('synthetic-log-failure')
+            return [{ affectedRows: 1 }]
+          },
+          release() { released++ },
+        }
+      },
+    } }],
+  ]))
+  const opLogger = load(source('middleware/opLogger'))
+  const { createAssistantController } = load(source('modules/assistant/assistant.controller'))
+  const { lifecycle } = load(source('utils/runtimeLifecycle'))
+  async function start(originalUrl, baseUrl) {
+    const req = { originalUrl, baseUrl, method: 'POST', user: { userId: 7, username: '合成' }, params: { id: 'fixture' } }
+    const res = Object.assign(new EventEmitter(), {
+      statusCode: 200, chunks: [], setHeader() {},
+      write(value) { this.chunks.push(value) },
+      json(body) { this.end(); return body },
+      end() { this.writableEnded = true },
+    })
+    await new Promise((resolve, reject) => opLogger(req, res, err => err ? reject(err) : resolve()))
+    return { req, res }
+  }
+  async function stream(dispatch) {
+    const { req, res } = await start('/api/assistant/sessions/fixture/turns/stream', '/api/assistant')
+    await createAssistantController({ dispatch: (...args) => dispatch(res, ...args) }).turnStream(req, res)
+    await new Promise(resolve => setImmediate(resolve))
+    assert.strictEqual(res.listenerCount('close'), 0)
+    assert.strictEqual(released, updates.length)
+    assert.strictEqual(inserts[0][7], null)
+    return res.chunks.join('')
+  }
+  return { start, stream, inserts, updates, errors, lifecycle }
+}
+
+test('操作日志按应用注册的完整模块段分类，不将 PDA 设备或供应商退款记作其他业务', async () => {
+  const fs = require('node:fs')
+  const app = fs.readFileSync(source('app'), 'utf8')
+  const mounts = new Set(Array.from(app.matchAll(/app\.use\('(\/api\/[\w-]+)',\s+require\('\.\/modules\//g), match => match[1]))
+  assert.ok(mounts.has('/api/pda-devices') && mounts.has('/api/supplier-refunds'))
+  const f = auditFixture()
+  for (const base of mounts) {
+    const { res } = await f.start(base + '/example?keyword=test', base)
+    assert.strictEqual(f.inserts.at(-1)[5], base === '/api/disposals' ? 'disposal' : base.slice(5))
+    res.json({ success: false })
+  }
+  for (const [path, mount, expected] of [
+    ['/api/pda-devices/3/reset-secret', undefined, 'pda-devices'],
+    ['/API/PDA-DEVICES', '/API/PDA-DEVICES', 'pda-devices'],
+    ['/api/pda-extra', undefined, 'system'],
+    ['/api/pda/device', '/api/pda', 'pda'],
+    ['/api/alias/3', '/api/sale', 'sale'],
+  ]) {
+    const { res } = await f.start(path, mount)
+    assert.strictEqual(f.inserts.at(-1)[5], expected)
+    res.json({ success: false })
+  }
+  await new Promise(resolve => setImmediate(resolve))
+  assert.strictEqual(f.updates.length, f.inserts.length)
+  assert.strictEqual(f.errors.length, 0)
+})
+
+test('小满流式完成、失败与排空只补记一次，保留业务卡片状态与原事件', async () => {
+  for (const outcome of ['done', 'implicit', 'error', 'drain', 'mixed']) {
+    const f = auditFixture()
+    const events = await f.stream(async (res, req, { emit, signal }) => {
+      if (outcome === 'done') emit('done', { success: true, data: {} })
+      if (outcome === 'error') throw Object.assign(Error('合成拒绝'), { statusCode: 403 })
+      if (outcome === 'drain') {
+        f.lifecycle.beginDrain()
+        assert.ok(signal.aborted)
+      }
+      if (outcome === 'mixed') return { results: [{ status: 'succeeded' }, { status: 'failed' }] }
+      return {}
+    })
+    const code = outcome === 'error' ? 403 : outcome === 'drain' ? 503 : 200
+    assert.strictEqual((events.match(/event: (done|error)\n/g) || []).length, 1)
+    assert.match(events, code === 200 ? /event: done/ : /event: error/)
+    if (outcome === 'mixed') assert.match(events, /"status":"failed"/)
+    assert.deepStrictEqual(f.updates, [[7, '合成', code, null, 1]])
+    assert.strictEqual(f.errors.length, 0)
+  }
+})
+
+test('小满断线未返回终态时保留待确认，日志补写失败不伪造第二个错误事件', async () => {
+  const lost = auditFixture()
+  const interrupted = await lost.stream(async (res, req, { signal }) => {
+    res.destroyed = true
+    res.emit('close')
+    assert.ok(signal.aborted)
+    return { status: 'result_unknown' }
+  })
+  assert.doesNotMatch(interrupted, /event: (done|error)/)
+  assert.deepStrictEqual(lost.updates, [])
+  const unavailable = auditFixture({ updateFails: true })
+  const completed = await unavailable.stream(async () => ({}))
+  assert.match(completed, /event: done/)
+  assert.doesNotMatch(completed, /event: error/)
+  assert.strictEqual(unavailable.updates.length, 1)
+  assert.strictEqual(unavailable.errors.length, 1)
+})
+
+test('小满已发送错误事件后不再发送隐式成功，也不重复补写状态', async () => {
+  const f = auditFixture()
+  const text = await f.stream(async (res, req, { emit }) => {
+    emit('error', { status: 409, message: '合成冲突' })
+    return {}
+  })
+  assert.match(text, /event: error/)
+  assert.doesNotMatch(text, /event: done/)
+  assert.deepStrictEqual(f.updates, [[7, '合成', 409, null, 1]])
+})

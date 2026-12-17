@@ -178,3 +178,124 @@ for (const responseCode of [200, 403, 0]) {
     } finally { await new Promise(resolve => server.close(resolve)) }
   })
 }
+
+test('诊断、慢请求、设备拒绝和鉴权审计只记录安全路径，保留用户、请求和原始筛选条件', async () => {
+  const logs = [], audits = [], samples = []
+  const write = (...args) => logs.push(args)
+  const load = loader(new Map([
+    [source('config/env'), { env: { NODE_ENV: 'test' } }],
+    [source('utils/errorTracking'), { initializeErrorTracking() {}, captureUnexpectedError() {} }],
+    [source('modules/pda/pda.sessions.service'), {}],
+    [source('utils/logger'), { warn: write, info: write, error: write, slowApi: write }],
+    [source('utils/runtimeStats'), { recordRequest: (...args) => samples.push(args) }],
+    [source('config/db'), { pool: { async query(sql, args) {
+      assert.match(sql, /INSERT INTO auth_audit_logs/)
+      audits.push(args)
+      return [{ insertId: 1 }]
+    } } }],
+  ]))
+  const requestLogger = load(source('middleware/requestLogger'))
+  const errorHandler = load(source('middleware/errorHandler'))
+  const denied = load(source('middleware/pdaSession')).pdaSessionRequired()
+  const { recordAuthAudit } = load(source('modules/auth/auth-audit.service'))
+  const { getRequestContext } = load(source('utils/requestContext'))
+  const AppError = load(source('utils/AppError'))
+  const marker = 'synthetic-private-value'
+  const requests = [
+    ['/api/customers?keyword=' + marker, '/api/customers'],
+    ['/api/warehouse-tasks/16?warehouseId=2&ref=' + marker, '/api/warehouse-tasks/16'],
+    ['/api/system/request-status/' + marker + '?action=test', '/api/system/request-status/:key'],
+    ['/api/system/request-status/ab%2F' + marker, '/api/system/request-status/:key'],
+    ['/api/packages/barcode/' + marker, '/api/packages/barcode/:barcode'],
+    ['/api/inventory/product-by-barcode/' + marker, '/api/inventory/product-by-barcode/:barcode'],
+    ['/api/locations/code/' + marker, '/api/locations/code/:code'],
+    ['/api/supplier-refunds/operations/' + marker, '/api/supplier-refunds/operations/:id'],
+    ['/api/disposals/handling-operations/' + marker, '/api/disposals/handling-operations/:id'],
+    ['/api/syst%65m/request-status/' + marker, '/api/:value'],
+    ['/api/a%3Fb%3D' + marker + '/tail', '/api/:value'],
+    ['/api/assistant/sessions/a%2F' + marker, '/api/assistant/sessions/:value'],
+    ['/downloads/file%20' + marker + '?test=1', '/downloads/:value'],
+  ]
+  for (const [originalUrl, expected] of requests) {
+    const params = originalUrl.startsWith('/api/assistant/') ? { id: 'a/' + marker } : { id: '16' }
+    const req = { method: 'GET', originalUrl, url: originalUrl, params, query: { keyword: marker }, user: { userId: 8 }, headers: { 'x-request-id': 'synthetic-event' } }
+    const res = Object.assign(new EventEmitter(), {
+      setHeader() {}, getHeader() {}, status(n) { this.statusCode = n; return this }, json(data) { this.body = data },
+    })
+    const begin = logs.length
+    const throughResponse = async () => {
+      await recordAuthAudit({ eventType: 'permission_denied', title: '合成权限拒绝', userId: 8 })
+      await denied(req, res, error => assert.equal(error.code, 'PDA_SESSION_REQUIRED'))
+      errorHandler(new AppError('合成拒绝', 403, 'PERMISSION_DENIED'), req, res, () => {})
+      res.emit('finish')
+      assert.equal(getRequestContext().path, expected)
+    }
+    let completed
+    requestLogger(req, res, () => { completed = throughResponse() })
+    await completed
+    assert.equal(req.originalUrl, originalUrl)
+    assert.equal(req.query.keyword, marker)
+    assert.equal(req.requestId, 'synthetic-event')
+    assert.equal(res.statusCode, 403)
+    assert.equal(res.body.code, 'PERMISSION_DENIED')
+    assert.equal(audits.at(-1)[8], expected)
+    assert.equal(audits.at(-1)[4], 8)
+    assert.equal(audits.at(-1)[6], 'synthetic-event')
+    assert.equal(samples.at(-1)[1], expected)
+    const recent = logs.slice(begin)
+    assert.ok(recent.some(args => args[1]?.route === expected && args[1]?.userId === 8))
+    assert.ok(recent.some(args => args[1]?.path === expected && args[1]?.code === 'PERMISSION_DENIED'))
+    if (params.id === '16') assert.ok(recent.some(args => args[1]?.refNo === '16'))
+    assert.ok(recent.some(args => args[0] === 'GET' && args[1] === expected))
+    assert.doesNotMatch(JSON.stringify([recent, audits.at(-1)]), /synthetic-private-value|%2F|%3F/)
+  }
+})
+
+test('操作审计保留原单号和会话关联，诊断日志不回显私有标识和请求条件', async () => {
+  const persisted = [], diagnostics = []
+  const load = loader(new Map([
+    [source('utils/logger'), {
+      warn: (...args) => diagnostics.push(args), info: (...args) => diagnostics.push(args),
+      error: (...args) => diagnostics.push(args), slowApi() {},
+    }],
+    [source('config/db'), { pool: {
+      async query(sql, args) {
+        assert.match(sql, /INSERT INTO operation_logs/)
+        persisted.push(args)
+        return [{ insertId: persisted.length }]
+      },
+      async getConnection() {
+        return { async query() { throw Error('synthetic-finalize-failure') }, release() {} }
+      },
+    } }],
+  ]))
+  const requestLogger = load(source('middleware/requestLogger'))
+  const opLogger = load(source('middleware/opLogger'))
+  const id = '00000000-0000-4000-8000-000000000002'
+  const card = '/api/assistant/proposals/' + id + '/approve-stream'
+  for (const [path, stored] of [
+    [card, card], ['/api/purchase/71/reject', '/api/purchase/71/reject'],
+    ['/api/assistant/proposals/test%2Fprotected/approve-stream', '/api/assistant/proposals/:value'],
+  ]) {
+    const req = {
+      user: { userId: 7, username: '合成' }, headers: {}, originalUrl: path + '?q=private-filter',
+      method: 'POST', body: { remark: '合成操作说明' },
+    }
+    const res = Object.assign(new EventEmitter(), {
+      statusCode: 400, setHeader() {}, getHeader() {}, json() { this.emit('finish') },
+    })
+    await new Promise((resolve, reject) => {
+      res.once('finish', resolve)
+      requestLogger(req, res, () => opLogger(req, res, err => err ? reject(err) : res.json({ success: false })))
+    })
+    const [actor, , action, method, captured, , body] = persisted.at(-1)
+    assert.equal(actor, 7)
+    assert.equal(action, 'POST ' + stored)
+    assert.equal(method, 'POST')
+    assert.equal(captured, stored)
+    assert.equal(JSON.parse(body).remark, '合成操作说明')
+  }
+  assert.equal(diagnostics.filter(args => args.at(-1) === 'OPLOG').length, 3)
+  assert.ok(!JSON.stringify(diagnostics).includes(id))
+  assert.doesNotMatch(JSON.stringify([persisted, diagnostics]), /%2F|protected|private-filter/)
+})

@@ -1,6 +1,7 @@
 const { pool } = require('../config/db')
 const AppError = require('../utils/AppError')
 const logger = require('../utils/logger')
+const { diagnosticPath } = require('../utils/diagnosticPath')
 const { hashToken, normalizeScopes } = require('../modules/pda/pda.sessions.service')
 
 const LAST_SEEN_THROTTLE_MS = 30_000
@@ -23,7 +24,7 @@ const lastSeenWriteAt = new Map()
 function getRouteMeta(req) {
   return {
     method: req.method,
-    route: req.originalUrl || req.url,
+    route: diagnosticPath(req),
     userId: req.user?.userId ?? null,
   }
 }

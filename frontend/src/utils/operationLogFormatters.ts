@@ -27,6 +27,48 @@ export const OPERATION_LOG_MODULE_OPTIONS = [
   { value: 'returns', label: '退货' },
   { value: 'payments', label: '账款' },
   { value: 'settings', label: '设置' },
+  { value: 'assistant', label: '小满' },
+  { value: 'knowledge', label: '知识库' },
+  { value: 'pda-devices', label: 'PDA 设备' },
+  { value: 'return-tasks', label: '退货任务' },
+  { value: 'stock-outbound-orders', label: '其他出库' },
+  { value: 'containers', label: '库存条码' },
+  { value: 'plastic-boxes', label: '散件盒' },
+  { value: 'sorting-bins', label: '分拣格' },
+  { value: 'locations', label: '库位' },
+  { value: 'racks', label: '货架' },
+  { value: 'disposal', label: '库存处置' },
+  { value: 'logistics', label: '物流' },
+  { value: 'carriers', label: '承运商' },
+  { value: 'fulfillment', label: '履约' },
+  { value: 'procurement', label: '采购建议' },
+  { value: 'kits', label: '成套配件' },
+  { value: 'categories', label: '商品分类' },
+  { value: 'price-lists', label: '价格表' },
+  { value: 'price-change', label: '商品改价申请' },
+  { value: 'customer-addresses', label: '客户地址' },
+  { value: 'credit-overrides', label: '超额放行' },
+  { value: 'accounting', label: '会计' },
+  { value: 'finance', label: '资金' },
+  { value: 'refunds', label: '客户退款' },
+  { value: 'supplier-refunds', label: '供应商退款' },
+  { value: 'departments', label: '部门' },
+  { value: 'hr', label: '人事工资' },
+  { value: 'approvals', label: '审批' },
+  { value: 'notifications', label: '通知' },
+  { value: 'print-templates', label: '打印模板' },
+  { value: 'printer-bindings', label: '打印机绑定' },
+  { value: 'printers', label: '打印机' },
+  { value: 'import', label: '导入' },
+  { value: 'export', label: '导出' },
+  { value: 'oplogs', label: '操作日志' },
+  { value: 'reports', label: '报表' },
+  { value: 'dashboard', label: '工作台' },
+  { value: 'document-activity', label: '单据动态' },
+  { value: 'portal', label: '门户' },
+  { value: 'search', label: '搜索' },
+  { value: 'admin', label: '管理工具' },
+  { value: 'app-update', label: '应用更新' },
 ] as const
 
 const MODULE_LABELS = Object.fromEntries(
@@ -214,6 +256,10 @@ export function formatApiPath(path: unknown, method?: unknown, statusCode?: unkn
   const lower = normalized.toLowerCase()
 
   if (!lower) return '未识别访问'
+  const reset = /^\/api\/pda-devices\/([1-9]\d*)\/reset-secret\/?$/.exec(lower)
+  if (reset && normalizeText(method).toUpperCase() === 'POST' && Number.isSafeInteger(Number(reset[1]))) {
+    return 'PDA 设备 · 重置密钥'
+  }
   if (isSensitivePath(lower)) return '外部探测敏感路径'
   if (lower === '/api/auth/login') {
     const code = Number(statusCode)
@@ -245,6 +291,9 @@ export function formatApiPath(path: unknown, method?: unknown, statusCode?: unkn
 }
 
 export function formatOperationResult(path: unknown, statusCode: unknown): string {
+  if (Number(statusCode) === 200 && /^\/api\/assistant\/.*[-/]stream\/?(?:\?|$)/i.test(normalizePath(path))) {
+    return '流式响应完成'
+  }
   if (isSensitivePath(path)) {
     const code = Number(statusCode)
     if (code === 404) return '已拦截 / 未找到'

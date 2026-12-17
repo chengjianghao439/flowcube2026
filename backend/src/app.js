@@ -4,6 +4,7 @@ const fs = require('fs')
 const cors = require('cors')
 const helmet = require('helmet')
 const { buildTrustedProxy } = require('./utils/trustedProxy')
+const { diagnosticPath } = require('./utils/diagnosticPath')
 const { createApiLimiter, loginLimiter, createRequestConcurrencyGuard, validateBodyBudget } = require('./middleware/apiIngress')
 const errorHandler    = require('./middleware/errorHandler')
 const requestLogger   = require('./middleware/requestLogger')
@@ -172,7 +173,7 @@ function logDeprecatedDownloadsAccess(req) {
   const logger = require('./utils/logger')
   logger.warn('[Downloads] DEPRECATED /downloads alias accessed; use /versions/ or /current/ for new clients.', {
     method: req.method,
-    path: req.originalUrl,
+    path: diagnosticPath(req),
   }, 'Downloads')
 }
 

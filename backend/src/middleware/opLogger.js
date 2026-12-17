@@ -57,14 +57,18 @@ const MODULE_MAP = {
   '/api/departments': 'departments', '/api/customer-addresses': 'customer-addresses',
   '/api/procurement': 'procurement', '/api/logistics': 'logistics',
   '/api/plastic-boxes': 'plastic-boxes', '/api/pda-devices': 'pda-devices',
-  '/api/system': 'system',
+  '/api/system': 'system', '/api/assistant': 'assistant',
+  '/api/kits': 'kits', '/api/stock-outbound-orders': 'stock-outbound-orders',
+  '/api/supplier-refunds': 'supplier-refunds', '/api/return-tasks': 'return-tasks',
+  '/api/fulfillment': 'fulfillment', '/api/price-change': 'price-change',
+  '/api/knowledge': 'knowledge', '/api/portal': 'portal',
+  '/api/document-activity': 'document-activity',
 }
 
 function getModule(path) {
-  for (const [prefix, mod] of Object.entries(MODULE_MAP)) {
-    if (path.startsWith(prefix)) return mod
-  }
-  return 'system'
+  // 使用可信挂载前缀，按完整路径段匹配，防止 /api/pda 吞掉 /api/pda-devices。
+  const prefix = /^\/api\/[^/]+/i.exec(path)?.[0].toLowerCase()
+  return MODULE_MAP[prefix] || 'system'
 }
 
 function shouldRecordOperation(method, path, statusCode, body) {
@@ -81,6 +85,9 @@ function opLogger(req, res, next) {
   req.operationLogStarted = true
 
   const requestPath = (req.originalUrl || req.path).split('?')[0]
+  const moduleName = getModule(req.baseUrl || requestPath)
+  const logPath = req.operationLogPaths?.audit || requestPath
+  const diagnostic = req.operationLogPaths?.diagnostic || requestPath
   // 登录和退出由认证控制器在验证后设置 operationActor；其他路由使用认证中间件身份。
   const actor = () => req.operationActor || req.user
   const userId = () => actor()?.userId ?? null
@@ -108,8 +115,8 @@ function opLogger(req, res, next) {
       if (!shouldRecordOperation(req.method, requestPath, res.statusCode, body)) return originalJson(body)
       pool.query(
         `INSERT INTO operation_logs (user_id,user_name,action,method,path,module,request_body,status_code,ip) VALUES (?,?,?,?,?,?,?,?,?)`,
-        [userId(), userName(), `${req.method} ${requestPath}`, req.method, requestPath, getModule(requestPath), bodyStr, res.statusCode, ip],
-      ).catch(error => logger.error('写入打印轮询日志失败', error, { path: requestPath }, 'OPLOG'))
+        [userId(), userName(), `${req.method} ${logPath}`, req.method, logPath, moduleName, bodyStr, res.statusCode, ip],
+      ).catch(error => logger.error('写入打印轮询日志失败', error, { path: diagnostic }, 'OPLOG'))
         .finally(() => deliver(() => originalJson(body)))
       return res
     }
@@ -119,15 +126,14 @@ function opLogger(req, res, next) {
   // 请求进入业务路由前先持久化意图。业务提交后即使进程退出，待确认记录仍可追查。
   pool.query(
     `INSERT INTO operation_logs (user_id,user_name,action,method,path,module,request_body,status_code,ip) VALUES (?,?,?,?,?,?,?,?,?)`,
-    [userId(), userName(), `${req.method} ${requestPath}`, req.method, requestPath, getModule(requestPath), bodyStr, null, ip],
+    [userId(), userName(), `${req.method} ${logPath}`, req.method, logPath, moduleName, bodyStr, null, ip],
   ).then(([logged]) => {
   req.operationLogId = Number(logged.insertId)
   let jsonDispatch = false
-  const finalize = (body, send) => {
-    const operation = resolveOperation(req.method, requestPath, res.statusCode, body)
-    const statusCode = res.statusCode
+  const complete = (statusCode, body) => {
+    const operation = resolveOperation(req.method, requestPath, statusCode, body)
     const needsEventInsert = Boolean(operation && req.documentChangeHandled !== true)
-    ;(async () => {
+    return (async () => {
       const conn = await pool.getConnection()
       try {
         if (!needsEventInsert) {
@@ -157,8 +163,13 @@ function opLogger(req, res, next) {
         conn.release()
       }
     })().catch(error => {
-      logger.error('完成操作日志失败，保留待确认记录', error, { path: req.path, method: req.method }, 'OPLOG')
-    }).finally(() => deliver(send))
+      logger.error('完成操作日志失败，保留待确认记录', error, { path: diagnostic, method: req.method }, 'OPLOG')
+    })
+  }
+  // 流响应由控制器在明确的终态事件后补记，不拦截通用 end，也不将中断当作确认成功。
+  req.completeStreamLog = statusCode => complete(statusCode, null)
+  const finalize = (body, send) => {
+    complete(res.statusCode, body).finally(() => deliver(send))
     return res
   }
   res.json = function (body) {

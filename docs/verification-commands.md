@@ -205,6 +205,8 @@
 
 ## 小满接入与回归
 
+日志与断线用 `npm run test:oplog`、`npm run test:round2-runtime`、`npm run test:agent`，以及在 frontend 下执行 `npx --no-install vitest run src/utils/operationLogFormatters.test.ts`。覆盖模块映射、查询参数和标识符脱敏、流式成功与错误终帧、未收到终帧就断开。联调需逐笔对照流事件和操作日志，HTTP 200 不能单独证明业务成功。
+
 当前入口为 `agent/src/tools/domain-write.js`。改动写入工具时，用下方现行套件核对工具顺序、原键、销售占库预览后指纹变化、撤销操作权限或仓库范围、首次确认进行中再次点击，以及完成后的重复确认。用合成数据离线执行，模型调用与客户环境另验。
 
 `npm run test:agent` 运行 `agent/test/*.test.js`。从 `v2-agent-loop.test.js` 核对会话续办和批量确认，从 `v2-security-and-policy.test.js`、`v2-r2-zod-contract.test.js` 和 `v2-wave1-hardening.test.js` 核对权限、参数、提案预检及响应。测试使用合成数据。真实模型、客户数据、打印和实物操作需另行验收。

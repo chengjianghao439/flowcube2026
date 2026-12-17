@@ -60,6 +60,7 @@ function createFixture(query, { taskWarehouse = 8 } = {}) {
     '../../utils/route': require('../../backend/src/utils/route'),
   })
   const errorHandler = load('backend/src/middleware/errorHandler.js', {
+    '../utils/diagnosticPath': require('../../backend/src/utils/diagnosticPath'),
     '../utils/AppError': AppError, multer: require('../../backend/node_modules/multer'), '../utils/logger': logger,
     '../utils/response': require('../../backend/src/utils/response'), '../config/env': { env: { NODE_ENV: 'test', SENTRY_DSN: '' } },
     '../utils/errorTracking': { initializeErrorTracking: noop, captureUnexpectedError: noop },
