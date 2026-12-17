@@ -269,3 +269,52 @@ test('普通分页不透传查询中的仓库授权，保留账号与 PDA 交集
     assert.ok(params.includes('%A%') && params.includes('B'))
   }
 })
+
+function creditWarningFixture() {
+  // 两个客户的实际占用略有差异，按现有四位占用率口径均为 1.1000。
+  const rows = [
+    [400, 14000], [300, 13000], [200, 12000], [30, 11500], [2, 11000.01], [10, 11000.02],
+    [5, 10000], [6, 9000], [7, 8990],
+  ].map(([id, used]) => ({ id, used, credit_limit: 10000, name: '合成客户' + id }))
+  let reverse = false
+  const base = path.join(root, 'backend/src')
+  const pool = {
+    async query(sql) {
+      assert.match(sql, /^\s*SELECT\b/i)
+      assert.match(sql, /FROM sale_customers c/)
+      // 数据保持不变，相邻读取以不同顺序返回。
+      const result = reverse ? [...rows].reverse() : [...rows]
+      reverse = !reverse
+      return [result]
+    },
+  }
+  const read = loader(new Map([
+    [path.join(base, 'config/db.js'), { pool }],
+    [path.join(base, 'config/env.js'), { env: { NODE_ENV: 'test' } }],
+  ]))
+  return read(path.join(base, 'modules/dashboard/dashboard.service.js')).getCreditWarning
+}
+
+test('授信超限明细并列跨页时按客户编号稳定区分，不丢客户、不改变四位占用率排序', async () => {
+  const getCreditWarning = creditWarningFixture()
+  const first = await getCreditWarning({ page: 1, pageSize: 5 })
+  const second = await getCreditWarning({ page: 2, pageSize: 5 })
+  assert.deepEqual(first.pagination, { page: 1, pageSize: 5, total: 6 })
+  assert.deepEqual(second.pagination, { page: 2, pageSize: 5, total: 6 })
+  const customers = [...first.list, ...second.list]
+  assert.deepEqual(customers.map(row => row.customerId), [400, 300, 200, 30, 2, 10])
+  assert.deepEqual(customers.slice(-2).map(row => [row.usageRate, row.usageRatePct, row.used]), [
+    [1.1, 110, 11000.01], [1.1, 110, 11000.02],
+  ])
+})
+
+test('授信预警前五客户并列仍稳定，超限和高占用档位保持不变', async () => {
+  const getCreditWarning = creditWarningFixture()
+  for (let i = 0; i < 2; i++) {
+    const summary = await getCreditWarning()
+    assert.equal(summary.totalCustomers, 9)
+    assert.equal(summary.overCount, 6)
+    assert.equal(summary.highRiskCount, 2)
+    assert.deepEqual(summary.top.map(row => row.customerId), [400, 300, 200, 30, 2])
+  }
+})

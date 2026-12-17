@@ -230,7 +230,7 @@ async function getCreditWarning(pagination = null) {
       usageRate: Math.round((used / limit) * 10000) / 10000,
       over: used > limit,
     }
-  }).sort((a, b) => b.usageRate - a.usageRate)
+  }).sort((a, b) => b.usageRate - a.usageRate || a.customerId - b.customerId)
 
   if (pagination) {
     const { page, pageSize, offset } = normalizePagination(pagination)
