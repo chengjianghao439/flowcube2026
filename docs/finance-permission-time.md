@@ -1,5 +1,9 @@
 # 财务 / 权限 / 时间口径
 
+## 待办与异常通知
+
+销售待处理数核对单头和全部行仓。收货查看权对应收货待办和超时上架，超时只计仍在收货仓、无在途调拨的待上架箱。打印失败历史按打印任务仓保留，同一来源的其他仓成功任务不会清除本仓失败提醒。分类提醒同时核对任务、容器和原单范围。无波次权限或没有同仓波次时，出库失败直接打开出库补打。只有库存查看权时，补货和滞销提醒打开库存管理。有报表权限时直达对应报表。回归见 `tests/security-notification-print-import-scope.test.js`、`tests/security-scope-warehouse.smoke.test.js`。
+
 ## 报废处置结果的仓库范围
 
 按原请求键查询报废处置结果，先匹配本人和实际动作，再核对设备会话。PDA 登录身份、PDA 请求标记或携带设备票据均触发校验。本人仍有原仓权限且当前 PDA 作业仓与处置单相同时，才能取得原单号和已处置金额。无设备的 ERP 本人查询仍按账号当前范围和原单校验。查结果不会再执行报废，也不会自动重发请求。回归见 `tests/disposal.smoke.test.js`、`tests/disposal-transition.test.js` 和 `tests/container-split-recovery.test.js`。

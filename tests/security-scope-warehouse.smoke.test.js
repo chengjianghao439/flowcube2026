@@ -44,13 +44,17 @@ test('security scope uses real HTTP authentication and real scoped SQL with owne
     const reviewer = await user('R', [], [a,b], role.id)
     const dashboard = await user('D', [P.DASHBOARD_VIEW], [a])
     const invoiceReaderB = await user('IB', [P.INVOICE_VIEW], [b])
+    const noticeRights = [P.DASHBOARD_VIEW, P.INBOUND_ORDER_VIEW, P.PRINT_JOB_VIEW, P.PICKING_WAVE_VIEW, P.SALE_ORDER_VIEW]
+    const noticeA = await user('NA', noticeRights, [a])
+    const noticeBoth = await user('NAB', noticeRights, [a, b])
+    const printOnly = await user('NP', [P.DASHBOARD_VIEW, P.PRINT_JOB_VIEW], [a])
     server = await new Promise(resolve => { const s = app.listen(0, '127.0.0.1', () => resolve(s)) })
     const base = `http://127.0.0.1:${server.address().port}`
     async function req(method, url, u, body, pda, extra = {}) {
       const response = await fetch(base+url, { method, headers: { 'Content-Type': 'application/json', ...(u?.token ? { Authorization: `Bearer ${u.token}` } : {}), ...(pda ? { 'X-Client': 'pda', 'X-PDA-Session': pda } : {}), ...extra }, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(10000) })
       return { status: response.status, body: await response.json() }
     }
-    for (const u of [scoped,multi,dashboard,reviewer,invoiceReaderB]) {
+    for (const u of [scoped,multi,dashboard,reviewer,invoiceReaderB,noticeA,noticeBoth,printOnly]) {
       const login = await req('POST', '/api/auth/login', null, { username: u.username, password })
       assert.equal(login.status, 200); assert.ok(login.body.data.token); u.token = login.body.data.token
     }
@@ -239,6 +243,7 @@ test('security scope uses real HTTP authentication and real scoped SQL with owne
       require('./helpers/document-receipt-checks')({ pool, req, insert, sale, multi, scoped, ref, a, b, product, customer }))
     await t.test('退款创建丢回包后同键仅占一次额度，查回按当前权限、原单和行仓复核', () =>
       require('./helpers/refund-receipt-checks')({ pool, req, insert, sale, multi, scoped, ref, a, b, product }))
+    await checkNotificationTargets({ t, req, insert, sale, task, noticeA, noticeBoth, printOnly, ref, a, b, product })
   } finally {
     if (server) await new Promise((resolve,reject) => { server.close(e => e ? reject(e) : resolve()); server.closeAllConnections() })
     // 精确自有资源收尾；交易/授权夹具保留作审计，不清理共享表。
@@ -249,6 +254,75 @@ test('security scope uses real HTTP authentication and real scoped SQL with owne
     } finally { await pool.end() }
   }
 })
+
+async function checkNotificationTargets({ t, req, insert, sale, task, noticeA, noticeBoth, printOnly, ref, a, b, product }) {
+  const notices = async u => {
+    const result = await req('GET', '/api/notifications', u)
+    assert.equal(result.status, 200)
+    return result.body.data
+  }
+  const link = (r, code) => r.items.find(item => item.code === code)?.path
+  const before = await notices(noticeA), all = await notices(noticeBoth)
+  const mixed = await sale(a, 'NS')
+  await insert("INSERT INTO sale_order_items(order_id,warehouse_id,product_id,product_code,product_name,unit,quantity,unit_price,amount) VALUES (?,?,?,?,?,'个',1,10,10)",
+    [mixed, b, product, ref, ref])
+  const receive = (wh, suffix) => insert('INSERT INTO inbound_tasks(task_no,warehouse_id,status) VALUES(?,?,3)', [ref + suffix, wh])
+  const local = await receive(a, 'NI'), foreign = await receive(b, 'NJ')
+  const box = (taskId, suffix, transfer = null) => insert(
+    `INSERT INTO inventory_containers(barcode,product_id,warehouse_id,initial_qty,remaining_qty,status,unit,inbound_task_id,transfer_order_id,putaway_deadline_at)
+     VALUES (?,?,?,1,1,4,'个',?,?,DATE_SUB(NOW(),INTERVAL 1 HOUR))`, [ref + suffix, product, a, taskId, transfer])
+  const transit = await box(foreign, 'NT', 71)
+  const wrong = await box(foreign, 'NW')
+  const print = (wh, refId, status, pkg = false) => insert(
+    `INSERT INTO print_jobs(warehouse_id,job_type,title,content,ref_type,ref_id,status) VALUES(?,?,'合成标签','synthetic',?,?,?)`,
+    [wh, pkg ? 'package_label' : 'container_label', pkg ? 'package' : 'inventory_container', refId, status])
+  await print(a, transit, 3)
+  await print(a, wrong, 3)
+  const first = await notices(noticeA)
+  await t.test('销售待处理按整单仓库计算，收货角色能见本仓待处理', async () => {
+    assert.equal(first.counts.pendingSale, before.counts.pendingSale)
+    assert.equal(first.counts.pendingInbound, before.counts.pendingInbound + 1)
+    const both = await notices(noticeBoth)
+    assert.equal(both.counts.pendingSale, all.counts.pendingSale + 1)
+    assert.equal(both.counts.pendingInbound, all.counts.pendingInbound + 2)
+    assert.equal((await notices(printOnly)).counts.pendingInbound, 0)
+  })
+  await t.test('调拨在途和错接收货不产生上架超时，打印失败历史保留但不引往他仓任务', async () => {
+    assert.equal(first.counts.overdueInboundPutaway, before.counts.overdueInboundPutaway)
+    assert.equal(first.counts.inboundPrintFailures, before.counts.inboundPrintFailures)
+    assert.equal(first.counts.failedPrintJobs, before.counts.failedPrintJobs + 2)
+    assert.equal((await notices(noticeBoth)).counts.overdueInboundPutaway, all.counts.overdueInboundPutaway)
+    assert.ok(!JSON.stringify(first.items).includes('inboundTaskId=' + foreign))
+  })
+  const visible = await box(local, 'NL')
+  await print(a, visible, 3)
+  await print(b, visible, 2)
+  await t.test('同一条码他仓成功记录不消除本次失败，本仓成功后收起', async () => {
+    const current = await notices(noticeA)
+    assert.equal(current.counts.inboundPrintFailures, before.counts.inboundPrintFailures + 1)
+    assert.equal(current.counts.failedPrintJobs, before.counts.failedPrintJobs + 3)
+    assert.equal(current.counts.overdueInboundPutaway, before.counts.overdueInboundPutaway + 1)
+    assert.ok(link(current, 'INBOUND_PRINT_FAILED').endsWith('inboundTaskId=' + local))
+    assert.ok(link(current, 'INBOUND_PUTAWAY_TIMEOUT').includes('/inbound-tasks/' + local + '?'))
+    await print(a, visible, 2)
+    assert.equal((await notices(noticeA)).counts.inboundPrintFailures, before.counts.inboundPrintFailures)
+  })
+  const job = await task(a, 'NWV')
+  const pkg = await insert('INSERT INTO packages(barcode,warehouse_task_id,status) VALUES(?,?,2)', [ref + 'PK', job])
+  const wave = await insert('INSERT INTO picking_waves(wave_no,warehouse_id,status) VALUES(?,?,4)', [ref + 'NW', a])
+  await insert('INSERT INTO picking_wave_tasks(wave_id,task_id) VALUES(?,?)', [wave, job])
+  await print(a, pkg, 3, true)
+  await t.test('有波次权限且同仓才跳到具体批次，打印岗位留在出库补打', async () => {
+    const fallback = '/settings/barcode-print-query?category=outbound&status=failed'
+    const code = 'OUTBOUND_PRINT_FAILED'
+    assert.equal(link(await notices(printOnly), code), fallback)
+    assert.equal(link(await notices(noticeA), code), '/picking-waves?waveId=' + wave + '&focus=print-closure')
+    await pool.query('UPDATE picking_waves SET warehouse_id=? WHERE id=?', [b, wave])
+    assert.equal(link(await notices(noticeA), code), fallback)
+    await pool.query('UPDATE warehouse_tasks SET warehouse_id=? WHERE id=?', [b, job])
+    assert.equal((await notices(noticeA)).counts.outboundPrintFailures, before.counts.outboundPrintFailures)
+  })
+}
 
 async function checkWorkReceipts({ req, insert, multi, multiA, multiB, scoped, ref, a, b, product, taskB, returnB, checkB }) {
   const { STATUS } = require('../backend/src/utils/operationRequest')

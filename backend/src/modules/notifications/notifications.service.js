@@ -63,9 +63,10 @@ async function buildNotifications(scopeWarehouseIds = null, userId = null, authC
     canInventory: can(P.INVENTORY_VIEW),
     canPayment: can(P.PAYMENT_VIEW),
     canTransfer: can(P.TRANSFER_ORDER_VIEW),
-    canInbound: can(P.INBOUND_TASK_VIEW),
+    canInbound: can(P.INBOUND_ORDER_VIEW),
     canPrint: can(P.PRINT_JOB_VIEW),
     canWave: can(P.PICKING_WAVE_VIEW),
+    canReport: can(P.REPORT_VIEW),
     canShortageReview: can(P.STOCKCHECK_VIEW) || can(P.WAREHOUSE_TASK_VIEW),
   }
   const permMask = Object.values(access).map(v => (v ? '1' : '0')).join('')
@@ -79,14 +80,13 @@ async function buildNotifications(scopeWarehouseIds = null, userId = null, authC
 }
 
 async function loadNotifications(scopeWarehouseIds, userId, access, useCache) {
-  const { canPurchase, canSale, canInventory, canPayment, canTransfer, canInbound, canPrint, canWave, canShortageReview } = access
+  const { canPurchase, canSale, canInventory, canPayment, canTransfer, canInbound, canPrint, canWave, canReport, canShortageReview } = access
 
   const inboundThresholds = await getInboundClosureThresholds()
   const printTimeoutMinutes = Number(inboundThresholds.printTimeoutMinutes)
   const putawayTimeoutHours = Number(inboundThresholds.putawayTimeoutHours)
 
   const poSc = scopeFilter(scopeWarehouseIds, 'warehouse_id')
-  const soSc = scopeFilter(scopeWarehouseIds, 'warehouse_id')
   const soDocSc = saleDocumentScopeFilter(scopeWarehouseIds, 'so.id')
   const sDocSc = saleDocumentScopeFilter(scopeWarehouseIds, 's.id')
   const trSc = transferScopeFilter(scopeWarehouseIds, 'from_warehouse_id', 'to_warehouse_id')
@@ -100,8 +100,30 @@ async function loadNotifications(scopeWarehouseIds, userId, access, useCache) {
   const noNewerSuccessPrintCond = `(j.ref_type IS NULL OR j.ref_id IS NULL OR NOT EXISTS (
     SELECT 1 FROM print_jobs newer WHERE newer.ref_type = j.ref_type AND newer.ref_id = j.ref_id
       AND newer.id > j.id AND newer.status = 2 AND newer.package_label_invalidated_at IS NULL
+      AND (newer.warehouse_id = j.warehouse_id OR (newer.warehouse_id IS NULL AND j.warehouse_id IS NULL))
       AND (j.ref_type <> 'package' OR COALESCE(newer.job_type, 'package_label') = COALESCE(j.job_type, 'package_label'))))`
-  const putawayTimeoutCond = '(putaway_deadline_at IS NOT NULL AND putaway_deadline_at < NOW()) OR (putaway_deadline_at IS NULL AND created_at <= DATE_SUB(NOW(), INTERVAL ? HOUR))'
+  // 分类通知和跳转目标使用同一来源与仓库条件。无权追溯时只保留有权看到的通用失败记录。
+  const headSc = scopeFilter(scopeWarehouseIds, 't.warehouse_id')
+  const taskSc = scopeFilter(scopeWarehouseIds, 'wt.warehouse_id')
+  const inboundFailures = `FROM print_jobs j
+         INNER JOIN inventory_containers c ON c.id = j.ref_id AND j.ref_type = 'inventory_container'
+         INNER JOIN inbound_tasks t ON t.id = c.inbound_task_id AND t.deleted_at IS NULL
+         WHERE c.deleted_at IS NULL AND c.status NOT IN (3, 6)
+           AND ${printFailureCond} AND ${noNewerSuccessPrintCond}${printSc.sql}${cSc.sql}${headSc.sql}`
+  const inboundParams = [printTimeoutMinutes, ...printSc.params, ...cSc.params, ...headSc.params]
+  const overdueBoxes = `FROM inventory_containers c
+         INNER JOIN inbound_tasks t ON t.id = c.inbound_task_id AND t.deleted_at IS NULL AND t.warehouse_id = c.warehouse_id
+         WHERE c.deleted_at IS NULL AND c.transfer_order_id IS NULL AND c.status = ? AND c.inbound_task_id IS NOT NULL
+           AND ((c.putaway_deadline_at IS NOT NULL AND c.putaway_deadline_at < NOW())
+             OR (c.putaway_deadline_at IS NULL AND c.created_at <= DATE_SUB(NOW(), INTERVAL ? HOUR)))${cSc.sql}`
+  const overdueParams = [CONTAINER_STATUS.PENDING_PUTAWAY, putawayTimeoutHours, ...cSc.params]
+  const packageTables = `FROM print_jobs j
+         INNER JOIN packages p ON p.id = j.ref_id AND j.ref_type = 'package'
+         INNER JOIN warehouse_tasks wt ON wt.id = p.warehouse_task_id`
+  const packageFailures = `WHERE p.status = 2 AND j.package_label_invalidated_at IS NULL
+           AND (j.job_type = 'package_label' OR j.job_type IS NULL) AND wt.deleted_at IS NULL AND wt.status IN (5, 6)
+           AND ${printFailureCond} AND ${noNewerSuccessPrintCond}${printSc.sql}${taskSc.sql}`
+  const packageParams = [printTimeoutMinutes, ...printSc.params, ...taskSc.params]
   const zeroRow = alias => Promise.resolve([[{ [alias]: 0 }]])
   const emptyRow = () => Promise.resolve([[null]])
 
@@ -137,7 +159,7 @@ async function loadNotifications(scopeWarehouseIds, userId, access, useCache) {
       ? pool.query(`SELECT COUNT(*) AS pendingPurchase FROM purchase_orders WHERE status IN (1,2,5) AND deleted_at IS NULL${poSc.sql}`, poSc.params)
       : zeroRow('pendingPurchase'),
     canSale
-      ? pool.query(`SELECT COUNT(*) AS pendingSale FROM sale_orders WHERE status IN (1,2,3,6) AND deleted_at IS NULL${soSc.sql}`, soSc.params)
+      ? pool.query(`SELECT COUNT(*) AS pendingSale FROM sale_orders so WHERE so.status IN (1,2,3,6) AND so.deleted_at IS NULL${soDocSc.sql}`, soDocSc.params)
       : zeroRow('pendingSale'),
     canInventory
       ? countLowStockWithInTransit(pool, scopeWarehouseIds)
@@ -157,84 +179,34 @@ async function loadNotifications(scopeWarehouseIds, userId, access, useCache) {
       ? pool.query(`SELECT COUNT(*) AS failedPrintJobs FROM print_jobs j WHERE j.status = 3 AND j.package_label_invalidated_at IS NULL AND ${noNewerSuccessPrintCond}${printSc.sql}`, printSc.params)
       : zeroRow('failedPrintJobs'),
     canPrint
-      ? pool.query(
-        `SELECT COUNT(*) AS inboundPrintFailures
-         FROM print_jobs j
-         INNER JOIN inventory_containers c ON c.id = j.ref_id AND j.ref_type = 'inventory_container'
-         WHERE c.deleted_at IS NULL AND c.status NOT IN (3, 6)
-           AND c.inbound_task_id IS NOT NULL
-           AND ${printFailureCond} AND ${noNewerSuccessPrintCond}${printSc.sql}`,
-        [printTimeoutMinutes, ...printSc.params],
-      )
+      ? pool.query(`SELECT COUNT(*) AS inboundPrintFailures ${inboundFailures}`, inboundParams)
       : zeroRow('inboundPrintFailures'),
     canPrint
-      ? pool.query(
-        `SELECT c.inbound_task_id AS taskId
-         FROM print_jobs j
-         INNER JOIN inventory_containers c ON c.id = j.ref_id AND j.ref_type = 'inventory_container'
-         WHERE c.deleted_at IS NULL AND c.status NOT IN (3, 6)
-           AND c.inbound_task_id IS NOT NULL
-           AND ${printFailureCond} AND ${noNewerSuccessPrintCond}${printSc.sql}
-         ORDER BY j.updated_at DESC
-         LIMIT 1`,
-        [printTimeoutMinutes, ...printSc.params],
-      )
+      ? pool.query(`SELECT c.inbound_task_id AS taskId ${inboundFailures} ORDER BY j.updated_at DESC, j.id DESC LIMIT 1`, inboundParams)
       : emptyRow(),
     canInbound
-      ? pool.query(
-        `SELECT COUNT(*) AS overdueInboundPutaway
-         FROM inventory_containers
-         WHERE deleted_at IS NULL
-           AND status = ?
-           AND inbound_task_id IS NOT NULL
-           AND (${putawayTimeoutCond})${warehouseSc.sql}`,
-        [CONTAINER_STATUS.PENDING_PUTAWAY, putawayTimeoutHours, ...warehouseSc.params],
-      )
+      ? pool.query(`SELECT COUNT(*) AS overdueInboundPutaway ${overdueBoxes}`, overdueParams)
       : zeroRow('overdueInboundPutaway'),
     canInbound
-      ? pool.query(
-        `SELECT inbound_task_id AS taskId
-         FROM inventory_containers
-         WHERE deleted_at IS NULL
-           AND status = ?
-           AND inbound_task_id IS NOT NULL
-           AND (${putawayTimeoutCond})${warehouseSc.sql}
-         ORDER BY created_at ASC
-         LIMIT 1`,
-        [CONTAINER_STATUS.PENDING_PUTAWAY, putawayTimeoutHours, ...warehouseSc.params],
-      )
+      ? pool.query(`SELECT c.inbound_task_id AS taskId ${overdueBoxes} ORDER BY c.created_at ASC, c.id ASC LIMIT 1`, overdueParams)
       : emptyRow(),
     canPrint
-      ? pool.query(
-        `SELECT COUNT(*) AS outboundPrintFailures
-         FROM print_jobs j
-         INNER JOIN packages p ON p.id = j.ref_id AND j.ref_type = 'package'
-         INNER JOIN warehouse_tasks wt ON wt.id = p.warehouse_task_id
-         WHERE p.status = 2 AND j.package_label_invalidated_at IS NULL
-           AND (j.job_type = 'package_label' OR j.job_type IS NULL) AND wt.deleted_at IS NULL AND wt.status IN (5, 6)
-           AND ${printFailureCond} AND ${noNewerSuccessPrintCond}${printSc.sql}`,
-        [printTimeoutMinutes, ...printSc.params],
-      )
+      ? pool.query(`SELECT COUNT(*) AS outboundPrintFailures ${packageTables} ${packageFailures}`, packageParams)
       : zeroRow('outboundPrintFailures'),
-    canPrint
+    canPrint && canWave
       ? pool.query(
-        `SELECT pw.id AS waveId, pw.wave_no AS waveNo, wt.task_no AS taskNo
-         FROM print_jobs j
-         INNER JOIN packages p ON p.id = j.ref_id AND j.ref_type = 'package'
-         INNER JOIN warehouse_tasks wt ON wt.id = p.warehouse_task_id
+        `SELECT pw.id AS waveId
+         ${packageTables}
          LEFT JOIN (
-           SELECT pwt_in.task_id, MAX(pwt_in.wave_id) AS wave_id
+           SELECT pwt_in.task_id, pw_in.warehouse_id, MAX(pwt_in.wave_id) AS wave_id
            FROM picking_wave_tasks pwt_in
            INNER JOIN picking_waves pw_in ON pw_in.id = pwt_in.wave_id AND pw_in.status <> 5
-           GROUP BY pwt_in.task_id
-         ) pwt ON pwt.task_id = wt.id
+           GROUP BY pwt_in.task_id, pw_in.warehouse_id
+         ) pwt ON pwt.task_id = wt.id AND pwt.warehouse_id = wt.warehouse_id
          LEFT JOIN picking_waves pw ON pw.id = pwt.wave_id
-         WHERE p.status = 2 AND j.package_label_invalidated_at IS NULL
-           AND (j.job_type = 'package_label' OR j.job_type IS NULL) AND wt.deleted_at IS NULL AND wt.status IN (5, 6)
-           AND ${printFailureCond} AND ${noNewerSuccessPrintCond}${printSc.sql}
-         ORDER BY j.updated_at DESC
-         LIMIT 1`,
-        [printTimeoutMinutes, ...printSc.params],
+         ${packageFailures}
+         ORDER BY j.updated_at DESC, j.id DESC LIMIT 1`,
+        packageParams,
       )
       : emptyRow(),
     canWave
@@ -329,8 +301,8 @@ async function loadNotifications(scopeWarehouseIds, userId, access, useCache) {
   if (pendingApprovals > 0) pushNotification(items, seen, { code: 'PENDING_APPROVAL', category: 'approval', priority: 5, type: 'warning', icon: '✅', text: `${pendingApprovals} 条审批待处理`, path: '/approvals' })
   if (overduePayable > 0) pushNotification(items, seen, { code: 'OVERDUE_PAYABLE', category: 'finance', priority: 10, type: 'danger', icon: '🚨', text: `${overduePayable} 笔应付账款已逾期`, path: '/payments/payable' })
   if (overdueReceivable > 0) pushNotification(items, seen, { code: 'OVERDUE_RECEIVABLE', category: 'finance', priority: 10, type: 'danger', icon: '🚨', text: `${overdueReceivable} 笔应收账款已逾期`, path: '/payments/receivable' })
-  if (lowStockCount > 0) pushNotification(items, seen, { code: 'LOW_STOCK', category: 'inventory', priority: 20, type: 'warning', icon: '⚠️', text: `${lowStockCount} 项库存低于补货点`, path: '/reports/replenishment' })
-  if (staleCount > 0) pushNotification(items, seen, { code: 'STALE_STOCK', category: 'inventory', priority: 17, type: 'warning', icon: '🏚️', text: `${staleCount} 项在库商品从未出库，或距最近一次出库超过 ${STALE_DAYS} 天（按仓计数）`, path: '/reports/inventory-aging' })
+  if (lowStockCount > 0) pushNotification(items, seen, { code: 'LOW_STOCK', category: 'inventory', priority: 20, type: 'warning', icon: '⚠️', text: `${lowStockCount} 项库存低于补货点`, path: canReport ? '/reports/replenishment' : '/inventory' })
+  if (staleCount > 0) pushNotification(items, seen, { code: 'STALE_STOCK', category: 'inventory', priority: 17, type: 'warning', icon: '🏚️', text: `${staleCount} 项在库商品从未出库，或距最近一次出库超过 ${STALE_DAYS} 天（按仓计数）`, path: canReport ? '/reports/inventory-aging' : '/inventory' })
   if (pendingPurchase > 0) pushNotification(items, seen, { code: 'PENDING_PURCHASE', category: 'operations', priority: 30, type: 'info', icon: '📦', text: `${pendingPurchase} 笔采购单待处理`, path: '/purchase' })
   if (pendingSale > 0) pushNotification(items, seen, { code: 'PENDING_SALE', category: 'operations', priority: 30, type: 'info', icon: '🚚', text: `${pendingSale} 笔销售单待处理`, path: '/sale' })
   if (unpaidPayable > 0) pushNotification(items, seen, { code: 'UNPAID_PAYABLE', category: 'finance', priority: 12, type: 'danger', icon: '💳', text: `${unpaidPayable} 笔应付账款未结清`, path: '/payments/payable' })

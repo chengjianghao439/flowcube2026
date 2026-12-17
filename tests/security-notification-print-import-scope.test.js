@@ -25,7 +25,7 @@ function loader(overrides) {
   }
   return load
 }
-function notificationFixture() {
+function notificationFixture({ stockAlerts = false } = {}) {
   const calls = []
   const aliases = ['failedPrintJobs', 'inboundPrintFailures', 'overdueInboundPutaway', 'outboundPrintFailures', 'staleWavePicking', 'staleWaveSorting', 'logisticsPrintFailures']
   const pool = { async query(sql, params = []) {
@@ -34,6 +34,7 @@ function notificationFixture() {
     const scope = params.find(Array.isArray)
     const visible = /AND 1=0/.test(sql) ? [] : /warehouse_id IN \(\?\)/.test(sql) ? [22, 11].filter(id => scope.includes(id)) : [22, 11]
     if (aliases.includes(alias)) return [[{ [alias]: visible.length }]]
+    if (stockAlerts && alias === 'staleCount') return [[{ staleCount: 3 }]]
     if (/AS taskId/.test(sql)) return [visible.map(id => ({ taskId: id * 10 }))]
     if (/AS waveId/.test(sql)) return [visible.map(id => ({ waveId: id * 10, waveNo: 'SYNTHETIC-' + id }))]
     if (alias === 'pendingTransfer') {
@@ -47,6 +48,7 @@ function notificationFixture() {
     [path.join(backend, 'config/db.js'), { pool }],
     [path.join(backend, 'utils/inboundThresholds.js'), { getInboundClosureThresholds: async () => ({ printTimeoutMinutes: 10, putawayTimeoutHours: 24 }) }],
     [path.join(backend, 'engine/containerEngine.js'), { CONTAINER_STATUS: { PENDING_PUTAWAY: 4 } }],
+    ...(stockAlerts ? [[path.join(backend, 'utils/supplyDemandProjection.js'), { countLowStockWithInTransit: async () => 2 }]] : []),
   ]))
   return { calls, aliases, build: load(path.join(backend, 'modules/notifications/notifications.service.js')).buildNotifications }
 }
@@ -62,16 +64,39 @@ for (const [label, scope, expected, target] of [['A仓', [11], 1, 110], ['B仓',
     }
     assert.equal(result.counts.unpaidPayable, 7); assert.equal(result.counts.overdueReceivable, 7)
     assert.equal(result.counts.pendingTransfer, scope?.length === 0 ? 0 : 1)
-    for (const q of f.calls.filter(q => /COUNT\(\*\) AS (inboundPrintFailures|overdueInboundPutaway|outboundPrintFailures|staleWavePicking|staleWaveSorting)/.test(q.sql))) {
-      const table = q.sql.match(/FROM (\w+)(?:\s+j)?/)[1]
-      const targetQ = f.calls.find(r => r !== q && r.sql.includes('FROM ' + table) && /AS (taskId|waveId)/.test(r.sql) && (table !== 'print_jobs' || r.sql.includes(q.sql.includes("'inventory_container'") ? "'inventory_container'" : "'package'")))
-      assert.ok(targetQ, table)
-      const authorization = sql => sql.match(/AND (?:(?:j\.)?warehouse_id IN \(\?\)|1=0)/)?.[0] ?? ''
-      assert.equal(authorization(q.sql), authorization(targetQ.sql), 'COUNT/target must share warehouse authorization; original target-link predicates stay intact')
+    // 排除同一来源后续成功的子查询也含 'package'。要按主查询、来源和状态唯一配对。
+    const sources = {
+      inboundPrintFailures: /FROM print_jobs j\s+INNER JOIN inventory_containers c[^\n]+j\.ref_type = 'inventory_container'/,
+      overdueInboundPutaway: /FROM inventory_containers c\s+INNER JOIN inbound_tasks t/,
+      outboundPrintFailures: /FROM print_jobs j\s+INNER JOIN packages p[^\n]+j\.ref_type = 'package'/,
+      staleWavePicking: /FROM picking_waves\s+WHERE status = 2/,
+      staleWaveSorting: /FROM picking_waves\s+WHERE status = 3/,
+    }
+    for (const [alias, source] of Object.entries(sources)) {
+      const counts = f.calls.filter(r => r.sql.includes('COUNT(*) AS ' + alias) && source.test(r.sql))
+      const targets = f.calls.filter(r => /AS (taskId|waveId)/.test(r.sql) && source.test(r.sql))
+      assert.equal(counts.length, 1, alias)
+      assert.equal(targets.length, 1, alias)
+      const [q] = counts, [targetQ] = targets
+      const authorization = sql => sql.match(/AND (?:(?:\w+\.)?warehouse_id IN \(\?\)|1=0)/g) || []
+      assert.deepEqual(authorization(q.sql), authorization(targetQ.sql), 'COUNT/target must share warehouse authorization; original target-link predicates stay intact')
       assert.deepEqual(q.params, targetQ.params)
     }
   })
 }
+test('通知按实际岗位取数，只给具有目的页权限的用户报表或批次链接', async () => {
+  const { PERMISSIONS: P } = require('../backend/src/constants/permissions')
+  for (const extras of [[], [P.PICKING_WAVE_VIEW, P.REPORT_VIEW]]) {
+    const f = notificationFixture({ stockAlerts: true })
+    const result = await f.build([11], null, { roleId: 2, permissions: [P.INBOUND_ORDER_VIEW, P.INVENTORY_VIEW, P.PRINT_JOB_VIEW, ...extras] })
+    const link = code => result.items.find(item => item.code === code)?.path
+    assert.ok(f.calls.some(q => q.sql.includes('AS pendingInbound')))
+    assert.ok(f.calls.some(q => q.sql.includes('AS overdueInboundPutaway') && q.sql.includes('transfer_order_id IS NULL')))
+    assert.equal(link('OUTBOUND_PRINT_FAILED'), extras.length ? '/picking-waves?waveId=110&focus=print-closure' : '/settings/barcode-print-query?category=outbound&status=failed')
+    assert.equal(link('LOW_STOCK'), extras.length ? '/reports/replenishment' : '/inventory')
+    assert.equal(link('STALE_STOCK'), extras.length ? '/reports/inventory-aging' : '/inventory')
+  }
+})
 function importFixture() {
   const calls = []
   const pool = { async query(sql, params = []) {
