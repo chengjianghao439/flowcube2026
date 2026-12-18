@@ -129,7 +129,10 @@ async function claimClientJobs({ identity, limit = 3, scopeWarehouseIds = null }
       [STATUS.PRINTING, ...deviceParams, claimedIds, cid, credentialHash, credentialHash],
     )
     const valid = new Map(current.map(row => [Number(row.id), row.ack_token]))
+    // 仅附上本服务的离线回收时长。领取期限仍以本次 dispatchedAt、expiresAt 为准。
+    const offlineSeconds = clientOfflineReclaimSeconds()
     return jobs.filter(job => valid.get(job.id) === job.ackToken)
+      .map(job => ({ ...job, clientOfflineReclaimSeconds: offlineSeconds }))
   } catch (e) {
     if (!committed) await conn.rollback()
     throw e

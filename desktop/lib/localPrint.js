@@ -44,22 +44,26 @@ async function removeLabelDirectory(dir) {
   }
 }
 
-async function withLabelFile(content, submit) {
+async function withLabelFile(content, check, submit) {
   const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'fc_desktop_zpl_'))
   try {
     await fs.promises.chmod(dir, 0o700)
     const file = path.join(dir, 'label.zpl')
     await fs.promises.writeFile(file, content, { flag: 'wx', mode: 0o600 })
+    await check?.()
     await submit(file)
   } finally {
     await removeLabelDirectory(dir)
   }
 }
 
-async function printZplViaLp(queue, content) {
-  await withLabelFile(content, file => new Promise((resolve, reject) => {
-    execFile('lp', ['-d', queue, '-o', 'raw', file], { timeout: RAW_TIMEOUT_MS },
-      error => error ? reject(error) : resolve())
+async function printZplViaLp(queue, content, check) {
+  await withLabelFile(content, check, file => new Promise((resolve, reject) => {
+    execFile('lp', ['-d', queue, '-o', 'raw', file], { timeout: RAW_TIMEOUT_MS }, error => {
+      if (!error) return resolve()
+      if (error.killed || error.code === 'ETIMEDOUT') return reject(new Error('本机打印进程超时或被中断'))
+      reject(error)
+    })
   }))
 }
 
@@ -82,31 +86,54 @@ function bufferForWindowsRaw(stringContent) {
   return Buffer.from(stringContent, 'utf8')
 }
 
-async function printZplWindowsRaw(printerName, payload, copies = 1) {
+// 同一 PowerShell 进程中的每份都是一个独立 RAW 作业。在下一份开始前确认，
+// 不终止已送交驱动的本份。管道中只有固定标记和 0/1，不传凭据或标签内容。
+function watchPrintRequests(child, check) {
+  const decoder = new TextDecoder('utf-8')
+  let pending = ''
+  child.stdin.on('error', () => { /* 进程已关闭，投递结果仍由 execFile 回调报告 */ })
+  child.stdout.on('data', chunk => {
+    const lines = (pending + decoder.decode(chunk, { stream: true })).split('\n')
+    pending = lines.pop()
+    for (const line of lines) {
+      if (line.trim() !== 'FC_CHECK') continue
+      void check().then(() => '1\n', () => '0\n').then(answer => {
+        if (!child.stdin.destroyed) child.stdin.write(answer)
+      }).catch(() => { /* 进程已关闭 */ })
+    }
+  })
+}
+
+async function printZplWindowsRaw(printerName, payload, copies = 1, check) {
   const directory = __dirname.replace(/([\\/])app\.asar(?=[\\/])/, '$1app.asar.unpacked')
   const script = path.join(directory, 'print-zpl-raw.ps1')
   await fs.promises.access(script, fs.constants.R_OK)
   const count = Math.max(1, Math.min(100, Math.trunc(Number(copies) || 1)))
   const timeoutMs = Math.min(180_000, RAW_TIMEOUT_MS + (count - 1) * 1500)
-  await withLabelFile(payload, file => new Promise((resolve, reject) => {
-    execFile(powershellExe(), [
+  await withLabelFile(payload, check, file => new Promise((resolve, reject) => {
+    const child = execFile(powershellExe(), [
       '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', script,
-      '-ZplPath', file, '-Copies', String(count),
+      '-ZplPath', file, '-Copies', String(count), ...(check ? ['-CheckBeforeSend'] : []),
     ], {
       timeout: timeoutMs, maxBuffer: 1024 * 1024, windowsHide: true, encoding: 'buffer',
       env: { ...process.env, FC_PRINTER_NAME: printerName },
     }, (error, stdout, stderr) => {
       if (!error) return resolve()
-      const detail = decodeWindowsProcessOutput(stderr) || decodeWindowsProcessOutput(stdout) || error.message
+      if (error.killed || error.code === 'ETIMEDOUT') {
+        return reject(new Error('Windows 打印进程超时或被中断，已提交份数不明，请人工核对后再补打'))
+      }
+      const output = decodeWindowsProcessOutput(stdout).replace(/^FC_CHECK\r?$/gm, '').trim()
+      const detail = decodeWindowsProcessOutput(stderr) || output || error.message
       reject(new Error(detail.trim() || 'Windows RAW 打印失败，请核对驱动和打印机队列'))
     })
+    if (check) watchPrintRequests(child, check)
   }))
 }
 
 /**
  * @param {{ content: string, printerName: string, copies?: number }} opts
  */
-async function printZpl(opts) {
+async function printZpl(opts, check) {
   let content = stripUtf8Bom(String(opts?.content ?? '').trim())
   if (!content) throw new Error('ZPL 内容为空')
   const printerName = String(opts?.printerName ?? '').trim()
@@ -128,12 +155,12 @@ async function printZpl(opts) {
     /* 忽略 */
   }
   if (platform === 'win32') {
-    await printZplWindowsRaw(printerName, winPayload || Buffer.from(content, 'utf8'), copies)
+    await printZplWindowsRaw(printerName, winPayload || Buffer.from(content, 'utf8'), copies, check)
     return
   }
   try {
     for (let i = 0; i < copies; i += 1) {
-      await printZplViaLp(printerName, content)
+      await printZplViaLp(printerName, content, check)
     }
   } catch (err) {
     const msg = err && err.message ? String(err.message) : String(err)

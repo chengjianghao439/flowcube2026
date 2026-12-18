@@ -19,6 +19,37 @@ type ClaimedJob = {
   contentType: string
   copies?: number
   ackToken?: string | null
+  dispatchedAt?: string | null
+  expiresAt?: string | null
+  clientOfflineReclaimSeconds?: number
+}
+
+const printClock = () => ({ wall: Date.now(), monotonic: performance.now() })
+type PrintClock = ReturnType<typeof printClock>
+
+function elapsed(start: PrintClock, now: PrintClock) {
+  return Math.max(now.wall - start.wall, now.monotonic - start.monotonic)
+}
+
+// 服务器领取时重新计时。用两个服务器时间的差值，避免客户端时区和时钟偏差。
+// 从请求前保守起算，计入往返、排队和休眠。旧版缺少字段时沿用服务端默认值。
+function printLease(job: ClaimedJob, start: PrintClock, active: () => boolean) {
+  const ttl = job.expiresAt == null && job.dispatchedAt == null
+    ? 30 * 60_000
+    : Date.parse(job.expiresAt || '') - (job.dispatchedAt ? Date.parse(job.dispatchedAt) : start.wall)
+  const offline = (job.clientOfflineReclaimSeconds ?? 120) * 1000
+  let online = start
+  let valid = Number.isFinite(ttl) && ttl > 0 && Number.isFinite(offline) && offline > 0
+  const canSubmit = () => {
+    const now = printClock()
+    valid = valid && active() && elapsed(start, now) < ttl && elapsed(online, now) < offline
+    return valid
+  }
+  return {
+    canSubmit,
+    // 心跳仅在仍有效时刷新离线窗口，迟到的成功响应不能复活已失效的领取。
+    heartbeat(sent: PrintClock) { if (canSubmit()) online = sent },
+  }
 }
 
 class BindingUnreadableError extends Error {}
@@ -70,7 +101,7 @@ async function failClientJob(info: ClientInfo, jobId: number, errorMessage: stri
   )
 }
 
-async function printClaimedJob(info: ClientInfo, job: ClaimedJob) {
+async function printClaimedJob(info: ClientInfo, job: ClaimedJob, canSubmit: () => boolean) {
   const printerName = String(job.printerName || '').trim()
   const content = String(job.content || '')
   if (!printerName) {
@@ -83,7 +114,8 @@ async function printClaimedJob(info: ClientInfo, job: ClaimedJob) {
   }
   try {
     const batch = preparePrintJobContent(content, job.copies)
-    await window.flowcubeDesktop!.printZpl!({ printerName, ...batch })
+    if (!canSubmit()) throw new Error('打印任务已过期或工作站连接已失效，请人工核对后再补打')
+    await window.flowcubeDesktop!.printZpl!({ printerName, ...batch }, canSubmit)
   } catch (e) {
     const message =
       e instanceof Error && e.message.trim()
@@ -117,6 +149,7 @@ export default function DesktopPrintClientBridge() {
     let cancelled = false
     let claimBusy = false
     let heartbeatBusy = false
+    let pendingPrint: ReturnType<typeof printLease> | null = null
     let claimRerunRequested = false
     let version = 0
     let connectionVersion = 0
@@ -151,9 +184,19 @@ export default function DesktopPrintClientBridge() {
       if (cancelled || heartbeatBusy || !cachedInfo) return
       const generation = version
       heartbeatBusy = true
+      const sent = printClock()
+      const printing = pendingPrint
       try {
         await heartbeatClient(cachedInfo)
+        if (printing && printing === pendingPrint) printing.heartbeat(sent)
       } catch (error) {
+        // 权限或仓范围被服务器明确拒绝时，废弃本次领取和仍在路上的响应。
+        // 短时网络错误仍由离线时长判断，下一次领取照常由服务端鉴权。
+        const status = (error as { status?: number } | null)?.status
+        if (generation === version && (status === 401 || status === 403)) {
+          pendingPrint = null
+          connectionVersion++
+        }
         handleCredentialError(error, generation)
       } finally {
         heartbeatBusy = false
@@ -196,18 +239,23 @@ export default function DesktopPrintClientBridge() {
         while (processed < 3 && !cancelled && !paused && generation === version) {
           const connection = connectionVersion
           claimRerunRequested = false
+          const started = printClock()
           const jobs = await claimClientJobs(info)
           if (!jobs.length) break
           for (const job of jobs) {
             // 复联前的响应可能已被回收。已交给 RAW 的任务只处理原回执。
             if (cancelled || paused || generation !== version || connection !== connectionVersion) return
             processed++
+            const lease = printLease(job, started, () => !cancelled && !paused && generation === version && pendingPrint === lease)
+            pendingPrint = lease
             try {
-              await printClaimedJob(info, job)
+              await printClaimedJob(info, job, lease.canSubmit)
             } catch (error) {
               handleCredentialError(error, generation)
               claimBackoffIdx = 0
               return
+            } finally {
+              pendingPrint = null
             }
           }
         }

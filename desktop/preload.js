@@ -3,6 +3,24 @@
  */
 const { contextBridge, ipcRenderer } = require('electron')
 
+let printSequence = 0
+
+// 逐份确认只在本次调用期间有效。页面拿不到 IPC 事件，也不能给主进程指定有效期。
+async function printZpl(opts, canSubmit) {
+  if (canSubmit == null) return ipcRenderer.invoke('flowcube:print-zpl', opts)
+  if (typeof canSubmit !== 'function') throw new Error('无效的送印确认')
+  const ticket = ++printSequence
+  const check = (_event, target, request) => {
+    if (target !== ticket) return
+    let ready = false
+    try { ready = canSubmit() === true } catch { /* 原消费者已不可用 */ }
+    ipcRenderer.send('flowcube:print-checked', request, ready)
+  }
+  ipcRenderer.on('flowcube:print-check', check)
+  try { return await ipcRenderer.invoke('flowcube:print-zpl', opts, ticket) }
+  finally { ipcRenderer.removeListener('flowcube:print-check', check) }
+}
+
 contextBridge.exposeInMainWorld('flowcubeDesktop', {
   isDesktop: true,
   /** 订阅主进程的更新状态，窗口重载后也能看到原下载。 */
@@ -85,5 +103,5 @@ contextBridge.exposeInMainWorld('flowcubeDesktop', {
    * 本机 ZPL：printerName 与「打印机管理」中名称一致（从本机添加时的系统打印机名）
    * @param {{ content: string, printerName: string }} opts
    */
-  printZpl: (opts) => ipcRenderer.invoke('flowcube:print-zpl', opts),
+  printZpl,
 })

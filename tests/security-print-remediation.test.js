@@ -498,3 +498,206 @@ test('打印身份和密文文件的临时读取错误可重试，不覆盖原�
   fail = null
   assert.equal(create().getCredential(origin), null)
 })
+
+test('领取提交复核仍绑定原令牌，客户端可读取服务器的实际离线回收秒数', async () => {
+  const status = require('../backend/src/modules/print-jobs/print-jobs.status')
+  const query = async (sql, args) => {
+    if (/SELECT client_id FROM print_clients/.test(sql)) return [[{ client_id: 'pc' }]]
+    if (sql.includes('UPDATE print_clients')) return [{ affectedRows: 1 }]
+    if (sql.includes('SELECT j.id, j.ack_token')) return [[{ id: 7, ack_token: receipt }]]
+    if (sql.includes('SELECT j.id')) return [[{ id: 7, content_bytes: 6, copies: 100 }]]
+    assert.match(sql, /expires_at = DATE_ADD\(NOW\(\), INTERVAL \? MINUTE\)/)
+    receipt = args[1]
+    return [{ affectedRows: 1 }]
+  }
+  let receipt
+  const conn = { query, beginTransaction() {}, commit() {}, rollback() {}, release() {} }
+  const svc = load('backend/src/modules/print-jobs/print-jobs.dispatch.js', {
+    ...dbStub({ query, getConnection: async () => conn }),
+    './print-jobs.status': { ...status, clientOfflineReclaimSeconds: () => 47 },
+    './print-jobs.query': { listJobsByIds: async () => [{ id: 7, status: 1, ackToken: receipt }] },
+  })
+  const jobs = await svc.claimClientJobs({ identity: { clientId: 'pc', credentialHash: '7'.repeat(64) }, limit: 1 })
+  assert.equal(jobs.length, 1)
+  assert.equal(jobs[0].id, 7)
+  assert.equal(jobs[0].status, 1)
+  assert.ok(receipt && receipt === jobs[0].ackToken)
+  assert.equal(jobs[0].clientOfflineReclaimSeconds, 47)
+})
+
+function desktopLeaseFixture({ getPrintersAsync = async () => [], printZpl, noReply = false } = {}) {
+  const { EventEmitter } = require('node:events')
+  const channels = new Map()
+  const powerMonitor = new EventEmitter()
+  const app = Object.assign(new EventEmitter(), { getVersion: () => 'test', getPath: () => '', requestSingleInstanceLock: () => false, quit() {} })
+  const electron = {
+    app, powerMonitor, ipcMain: { handle: (k, fn) => channels.set(k, fn), on: (k, fn) => channels.set(k, fn) },
+    contextBridge: { exposeInMainWorld: (_name, api) => { bridge = api } },
+  }
+  const guard = require('../desktop/lib/rendererSecurity').createRendererGuard()
+  const mainFrame = { url: 'file:///test/index.html' }
+  const sender = Object.assign(new EventEmitter(), { mainFrame, getPrintersAsync, isDestroyed: () => false,
+    send: (channel, ...args) => { if (!noReply) electron.ipcRenderer.emit(channel, {}, ...args) } })
+  guard.register(sender, mainFrame.url)
+  const invoke = (k, ...args) => channels.get(k)({ sender, senderFrame: mainFrame }, ...args)
+  electron.ipcRenderer = Object.assign(new EventEmitter(), { invoke, send: invoke })
+  const local = []
+  const deps = {
+    electron, './lib/updateCheck': {}, './lib/rendererSecurity': { createRendererGuard: () => guard },
+    './lib/localPrint': { printZpl: printZpl || (async opts => { local.push(opts.content) }) },
+    'electron-log/main': { initialize() {}, info() {}, warn() {}, transports: { file: {}, console: {} } },
+  }
+  const main = path.join(ROOT, 'desktop/main.js')
+  const win = Object.assign(new EventEmitter(), { webContents: sender, isDestroyed: () => false, loadURL: async () => {} })
+  require('node:vm').runInNewContext(fs.readFileSync(main, 'utf8') + '\nmanageWindowLifecycle(win, win.webContents.mainFrame.url)', {
+    __dirname: path.dirname(main), setTimeout, clearTimeout, Date, performance, win,
+    process: { platform: 'win32', env: {}, on() {} },
+    require: k => Object.hasOwn(deps, k) ? deps[k] : Module.createRequire(main)(k),
+  })
+  let bridge
+  load('desktop/preload.js', { electron })
+  const opts = { printerName: 'mock', content: '^XA^XZ' }
+  const send = (ready, extra) => bridge.printZpl({ ...opts, ...extra }, ready)
+  return { send, local, powerMonitor, renderer: electron.ipcRenderer, sender }
+}
+
+test('枚举期间失效或系统休眠，迟到的设备列表不送印，旧单参数路径仍可用', async () => {
+  for (const reason of ['invalid', 'suspend', 'resume', 'reload', 'rendererExit']) {
+    const pending = Promise.withResolvers()
+    const f = desktopLeaseFixture({ getPrintersAsync: () => pending.promise })
+    let live = true
+    const job = f.send(() => live, { expiresAt: Number.MAX_SAFE_INTEGER, timeout: 1e12 })
+    if (reason === 'invalid') live = false
+    else if (reason === 'reload') f.sender.emit('did-navigate', {}, f.sender.mainFrame.url)
+    else if (reason === 'rendererExit') f.sender.emit('render-process-gone', {}, { reason: 'clean-exit' })
+    else f.powerMonitor.emit(reason)
+    pending.resolve([{ name: 'mock' }])
+    await assert.rejects(job, /核对/)
+    assert.deepEqual(f.local, [])
+    assert.deepEqual(f.renderer.eventNames(), [])
+    await f.send()
+    assert.deepEqual(f.local, ['^XA^XZ'])
+  }
+})
+
+test('设备枚举和送印确认都有独立期限，超时后恢复不送印', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+  for (const noReply of [false, true]) {
+    const pending = Promise.withResolvers()
+    const f = desktopLeaseFixture({ getPrintersAsync: noReply ? async () => [] : () => pending.promise, noReply })
+    const job = f.send(() => true)
+    await new Promise(resolve => setImmediate(resolve))
+    t.mock.timers.tick(130_000)
+    pending.resolve([{ name: 'mock' }])
+    await assert.rejects(job, /超时|核对/)
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(f.local, [])
+    assert.deepEqual(f.renderer.eventNames(), [])
+  }
+})
+
+test('排队和逐份送印前都检查原任务，保留已提交份数，不重复送印', async () => {
+  const pending = Promise.withResolvers()
+  let live = true, sent = 0
+  const f = desktopLeaseFixture({ printZpl: async () => { sent++; if (sent === 1) await pending.promise } })
+  const batch = f.send(() => live, { copies: 100 })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(sent, 1)
+  const next = f.send(() => live)
+  await new Promise(resolve => setImmediate(resolve))
+  live = false
+  pending.resolve()
+  await Promise.all([assert.rejects(batch, /已提交 1 份.*核对/), assert.rejects(next, /核对/)])
+  assert.equal(sent, 1)
+  assert.deepEqual(f.renderer.eventNames(), [])
+})
+
+test('写入临时标签时失效，Windows 和 CUPS 都不启动进程', async () => {
+  for (const platform of ['win32', 'linux']) {
+    let live = true, starts = 0, cleaned = 0
+    const printer = load('desktop/lib/localPrint.js', {
+      os: { tmpdir: () => 'mock', platform: () => platform },
+      fs: { constants: fs.constants, promises: { access: async () => {}, mkdtemp: async () => 'mock', chmod: async () => {},
+        writeFile: async () => { live = false }, rm: async () => { cleaned++ } } },
+      child_process: { execFile: (_cmd, _args, _options, cb) => { starts++; cb(null) } },
+    })
+    await assert.rejects(printer.printZpl({ printerName: 'mock', content: '^XA^XZ' },
+      async () => { if (!live) throw Error('已失效') }), /已失效/)
+    assert.equal(starts, 0)
+    assert.equal(cleaned, 1)
+  }
+})
+
+test('Windows 单进程逐份校验，中途失效只停止后续份，超时不假定零出纸', async () => {
+  const { EventEmitter } = require('node:events')
+  for (const stopAfter of [0, 1, 100, 'timeout']) {
+    let starts = 0, sent = 0, allowed = true, replied = false
+    const printer = load('desktop/lib/localPrint.js', {
+      os: { tmpdir: () => 'mock', platform: () => 'win32' },
+      fs: { constants: fs.constants, promises: { access: async () => {}, mkdtemp: async () => 'mock', chmod: async () => {},
+        writeFile: async () => {}, rm: async () => {} } },
+      child_process: { execFile: (_cmd, args, opts, done) => {
+        starts++
+        assert.ok(args.includes('-CheckBeforeSend'))
+        assert.equal(opts.timeout, 178_500)
+        const stdout = new EventEmitter()
+        const ask = () => {
+          allowed = sent < stopAfter
+          if (sent === 0) {
+            stdout.emit('data', Buffer.from([0xef]))
+            stdout.emit('data', Buffer.from([0xbb, 0xbf]))
+            setImmediate(() => { if (!replied) done(Error('missing initial check')) })
+          }
+          stdout.emit('data', Buffer.from('FC_'))
+          stdout.emit('data', Buffer.from('CHECK\r\n'))
+        }
+        const stdin = Object.assign(new EventEmitter(), { write(data) {
+          replied = true
+          if (data.trim() === '1' && ++sent < 100) return queueMicrotask(ask)
+          if (sent === 100) return done(null)
+          done(Error('stopped'), null, Buffer.from('已提交 ' + sent + ' 份，请人工核对'))
+        } })
+        if (stopAfter === 'timeout') queueMicrotask(() => done(Object.assign(Error('mock command path'), { killed: true })))
+        else queueMicrotask(ask)
+        return { stdin, stdout }
+      } },
+    })
+    const run = () => printer.printZpl({ printerName: 'mock', content: '^XA^XZ', copies: 100 },
+      async () => { if (!allowed) throw Error('已失效') })
+    if (stopAfter === 100) await run()
+    else if (stopAfter === 'timeout') await assert.rejects(run(), e => /超时.*核对/.test(e.message) && !/mock|已提交 0/.test(e.message))
+    else await assert.rejects(run(), new RegExp('已提交 ' + stopAfter + ' 份.*核对'))
+    assert.equal(starts, 1)
+    assert.equal(sent, stopAfter === 'timeout' ? 0 : stopAfter)
+  }
+  const ps = fs.readFileSync(path.join(ROOT, 'desktop/lib/print-zpl-raw.ps1'), 'utf8')
+  assert.match(ps, /\$CheckBeforeSend[\s\S]*?FC_CHECK[\s\S]*?\[Console\]::In\.ReadLine\(\)[\s\S]*?exit [1-9][\s\S]*?\[FlowCubeRawPrint\]::Send/)
+})
+
+test('CUPS 当前份超时，明确先前成功提交数，当前结果未知，不带临时路径也不补发', async () => {
+  let starts = 0
+  const printer = load('desktop/lib/localPrint.js', {
+    os: { tmpdir: () => 'mock', platform: () => 'linux' },
+    fs: { constants: fs.constants, promises: { mkdtemp: async () => 'mock', chmod: async () => {}, writeFile: async () => {}, rm: async () => {} } },
+    child_process: { execFile: (_cmd, _args, _options, cb) => {
+      cb(++starts === 1 ? null : Object.assign(Error('/mock/private/label.zpl'), { killed: true }))
+    } },
+  })
+  const { printBoundedBatch } = require('../desktop/lib/printBudget')
+  await assert.rejects(printBoundedBatch({ printerName: 'mock', content: '^XA^XZ', copies: 3 }, printer.printZpl),
+    e => /超时.*已提交 1 份.*当前份.*核对/.test(e.message) && !/label\.zpl|private/.test(e.message))
+  assert.equal(starts, 2)
+})
+
+test('Windows 单份子进程超时不擅自报告零份，也不重启打印', async () => {
+  const { printBoundedBatch } = require('../desktop/lib/printBudget')
+  let calls = 0
+  const print = async () => {
+    calls++
+    throw Error('Windows 打印进程超时或被中断，已提交份数不明，请人工核对后再补打')
+  }
+  print.supportsBatchCopies = true
+  await assert.rejects(printBoundedBatch({ content: '^XA^XZ', copies: 1 }, print),
+    e => /份数不明.*核对/.test(e.message) && !/已提交 0 份/.test(e.message))
+  assert.equal(calls, 1)
+})

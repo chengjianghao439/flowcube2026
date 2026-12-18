@@ -7,23 +7,27 @@ function validatePrintBudget(content, copies = 1) {
   if (copies > 1 && /\^PQ/i.test(content)) throw new Error('模板已设置打印份数，请将任务份数设为 1，或移除模板中的份数指令')
   return { content, copies }
 }
-async function submitBatch(opts, printCopy, batch) {
-  if (batch.copies > 1 && printCopy && printCopy.supportsBatchCopies === true) {
-    await printCopy({ printerName: opts.printerName, content: batch.content, copies: batch.copies })
+async function submitBatch(opts, printCopy, batch, check) {
+  // Windows 脚本自行记录逐份进度。单份超时也可能已经出纸，不再追加“已提交 0 份”。
+  if (printCopy?.supportsBatchCopies === true) {
+    await check?.()
+    await printCopy({ printerName: opts.printerName, content: batch.content, copies: batch.copies }, check)
     return
   }
   for (let i = 0; i < batch.copies; i += 1) {
-    try { await printCopy({ printerName: opts.printerName, content: batch.content }) }
-    catch (e) { throw new Error(`${e?.message || 'RAW 打印失败'}；已提交 ${i} 份，当前份结果需核对，请人工核对后再补打`) }
+    try {
+      await check?.()
+      await printCopy({ printerName: opts.printerName, content: batch.content }, check)
+    } catch (e) { throw new Error(`${e?.message || 'RAW 打印失败'}；已提交 ${i} 份，当前份结果需核对，请人工核对后再补打`) }
   }
 }
 let pendingBatches = 0
 let queue = Promise.resolve()
-async function printBoundedBatch(opts, printCopy) {
+async function printBoundedBatch(opts, printCopy, check) {
   const batch = validatePrintBudget(opts?.content, opts?.copies)
   if (pendingBatches >= 8) throw new Error('本机打印队列已满，请稍后重试')
   pendingBatches++
-  const job = queue.then(() => submitBatch(opts, printCopy, batch))
+  const job = queue.then(() => submitBatch(opts, printCopy, batch, check))
   queue = job.catch(() => {})
   try { await job } finally { pendingBatches-- }
 }

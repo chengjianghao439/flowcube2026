@@ -2,7 +2,8 @@
 # 打印机名由 Node 进程环境变量 FC_PRINTER_NAME 传入（UTF-16 环境块，避免命令行中文损坏）
 param(
   [Parameter(Mandatory = $true)][string]$ZplPath,
-  [int]$Copies = 1
+  [int]$Copies = 1,
+  [switch]$CheckBeforeSend
 )
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
@@ -117,6 +118,14 @@ public static class FlowCubeRawPrint {
 
 for ($i = 0; $i -lt $Copies; $i++) {
   try {
+    if ($CheckBeforeSend) {
+      [Console]::Out.WriteLine('FC_CHECK')
+      [Console]::Out.Flush()
+      if ([Console]::In.ReadLine() -ne '1') {
+        [Console]::Error.WriteLine("送印确认失效，已提交 $i 份，剩余份数未送印，请人工核对后再补打")
+        exit 6
+      }
+    }
     [FlowCubeRawPrint]::Send($PrinterName, $bytes)
   } catch {
     $msg = $_.Exception.GetBaseException().Message

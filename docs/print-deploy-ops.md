@@ -50,6 +50,10 @@ PDA 封箱和单箱补打按账号范围与作业仓的交集选机。不限仓�
 
 ## 桌面电脑状态和打印恢复
 
+新版桌面每次领取从请求前计时，按响应的 `expiresAt` 与 `dispatchedAt` 之差限制总时长，按 `clientOfflineReclaimSeconds` 限制离线时间。成功心跳只能在有效期内续离线时间。旧服务未返回这两类信息时分别用原默认值 30 分钟和 120 秒。自定义回收时间要与服务端同步升级，旧客户端没有逐份核验。
+
+查询本机打印机最多等待 60 秒，逐份送印前的页面确认最多等待 5 秒。过期、会话撤销、页面重载或系统休眠后停止后续投递。已经交给系统的单份仍等原回执，不能按超时推断未出纸，也不自动重投。最后一次确认与驱动实际接收之间仍可能断线，需人工核对。回归见 `DesktopPrintClientBridge.test.tsx` 和 `tests/security-print-remediation.test.js`。
+
 Windows RAW 标签提交按份检查写入字节数、[结束打印页](https://learn.microsoft.com/en-us/windows/win32/printdocs/endpageprinter)和[结束作业](https://learn.microsoft.com/en-us/windows/win32/printdocs/enddocprinter)的结果。任一步失败即停止余下份数，回执保留首个错误。多份任务列出此前已提交的份数。请先核对本机打印队列和实物，确认缺少的标签后再人工补打。系统提交成功不能证明已经出纸。回归见 `tests/security-print-remediation.test.js`。
 
 「打印机管理」每 15 秒刷新当前可见列表，切回时立即查询。电脑在线表示收到本机心跳，不能用来确认打印机已连接、有纸或已出纸。停用状态优先，刷新失败时已有列表显示状态未知。电脑名称在设备的更多操作中修改，同一电脑的设备共用名称。

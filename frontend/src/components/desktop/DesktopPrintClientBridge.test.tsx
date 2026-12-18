@@ -98,7 +98,7 @@ test('共享 ERP 构建中的网页即使存在同名方法也不领取桌面打
 
 test('三份标签以单份内容和份数提交，携带工作站凭据完成核销', async () => {
   await run({ copies: 3 })
-  expect(print).toHaveBeenCalledExactlyOnceWith({ printerName: job.printerName, content: raw, copies: 3 })
+  expect(print).toHaveBeenCalledExactlyOnceWith({ printerName: job.printerName, content: raw, copies: 3 }, expect.any(Function))
   expect(requests().map(({ url, method, body }) => ({ url, method, body }))).toEqual([
     { url: `${origin}/api/printers/client-heartbeat`, method: 'post', body: { hostname: 'test-only' } },
     { url: `${origin}/api/print-jobs/claim-client`, method: 'post', body: { limit: 1 } },
@@ -112,8 +112,8 @@ test('三份标签以单份内容和份数提交，携带工作站凭据完成�
     expect(config._erpApiFallbackTried).toBe(true)
   }
 })
-test('旧任务缺省份数保持单份', async () => { await run(); expect(print).toHaveBeenCalledWith({ printerName: job.printerName, content: raw, copies: 1 }) })
-test('单份保留原始 ^PQ 模板', async () => { const content = '^XA^PQ2^FDABC^FS^XZ'; await run({ copies: 1, content }); expect(print).toHaveBeenCalledWith({ printerName: job.printerName, content, copies: 1 }) })
+test('旧任务缺省份数保持单份', async () => { await run(); expect(print).toHaveBeenCalledWith({ printerName: job.printerName, content: raw, copies: 1 }, expect.any(Function)) })
+test('单份保留原始 ^PQ 模板', async () => { const content = '^XA^PQ2^FDABC^FS^XZ'; await run({ copies: 1, content }); expect(print).toHaveBeenCalledWith({ printerName: job.printerName, content, copies: 1 }, expect.any(Function)) })
 test('模板内已有份数时拒绝叠加，避免意外多打', async () => {
   await run({ copies: 2, content: '^XA^PQ2^FDABC^FS^XZ' })
   expect(print).not.toHaveBeenCalled()
@@ -460,4 +460,98 @@ test('同一电脑沿用有效绑定新增打印机时，已领取批次仍按�
   expect(print).toHaveBeenCalledTimes(3)
   expect(reports('complete').map(r => r.config.url)).toEqual([123, 124, 125].map(id => '/print-jobs/' + id + '/complete-client'))
   expect(requests().filter(r => r.url.endsWith('/client-heartbeat'))).toHaveLength(1)
+})
+
+async function holdPrint({
+  ttl = 300_000, offline = 120, beat = 'ok', legacy = false, claimDelay = 0,
+}: { ttl?: number; offline?: number; beat?: 'ok' | 'lost' | 'invalid' | 'forbidden'; legacy?: boolean; claimDelay?: number } = {}) {
+  setApiClientBaseURL(`${origin}/api`)
+  let sent = false
+  let beats = 0
+  let release!: () => void
+  let check!: () => boolean
+  const gate = new Promise<void>(resolve => { release = resolve })
+  const dispatched = new Date('2026-12-17T11:00:00Z').valueOf()
+  const lease = legacy ? {} : {
+    dispatchedAt: new Date(dispatched).toISOString(), expiresAt: new Date(dispatched + ttl).toISOString(),
+    clientOfflineReclaimSeconds: offline,
+  }
+  let online = beat === 'ok'
+  transport.mockImplementation(async config => {
+    let data: unknown = []
+    if (config.url === '/printers/client-heartbeat' && ++beats > 1 && !online) {
+      if (beat === 'invalid') throw rejectResponse(config, 401, 'PRINT_CLIENT_CREDENTIAL_INVALID')
+      if (beat === 'forbidden') throw rejectResponse(config, 403, 'PERMISSION_DENIED')
+      throw new AxiosError('Network Error', 'ERR_NETWORK', config)
+    }
+    if (config.url === '/print-jobs/claim-client' && !sent) {
+      sent = true
+      data = [{ ...job, ...lease, copies: 100 }]
+      if (claimDelay) await new Promise<void>(resolve => setTimeout(resolve, claimDelay))
+    }
+    return { config, status: 200, statusText: 'OK', headers: {}, data: { success: true, data } }
+  })
+  print.mockImplementationOnce((_opts, beforeSend) => { check = beforeSend ?? (() => true); return gate })
+  await act(async () => root.render(<DesktopPrintClientBridge />))
+  return {
+    ready: () => check(),
+    resume: async () => {
+      online = true
+      await act(async () => { window.dispatchEvent(new Event('online')) })
+    },
+    done: async () => { await act(async () => { release() }) },
+    tick: async (ms: number) => { await act(async () => { await vi.advanceTimersByTimeAsync(ms) }) },
+  }
+}
+
+test('正常心跳可持续 100 份长批次，不能延长本次领取的固定时长，已投递仍只上报原回执', async () => {
+  const f = await holdPrint({ ttl: 160_000, offline: 40 })
+  expect(f.ready()).toBe(true)
+  await f.tick(150_000)
+  expect(f.ready()).toBe(true)
+  expect(requests().filter(r => r.url.endsWith('/client-heartbeat'))).toHaveLength(8)
+  await f.tick(10_000)
+  expect(f.ready()).toBe(false)
+  await f.done()
+  expect(print).toHaveBeenCalledTimes(1)
+  expect(reports('complete').map(r => r.body)).toEqual([{ ackToken: job.ackToken }])
+  expect(reports('fail')).toHaveLength(0)
+})
+
+test.each([false, true])('离线超过回收时长后即使心跳恢复也不能续印旧批次，旧服务=%s', async legacy => {
+  const f = await holdPrint({ legacy, offline: 45, beat: 'lost' })
+  await f.tick(legacy ? 119_999 : 44_999)
+  expect(f.ready()).toBe(true)
+  await f.tick(10)
+  await f.resume()
+  expect(f.ready()).toBe(false)
+  await f.done()
+  expect(print).toHaveBeenCalledTimes(1)
+  expect(reports('fail')).toHaveLength(0)
+})
+
+test.each(['invalid', 'forbidden', 'logout'] as const)('打印准备期间 %s，后续份不再送出', async stage => {
+  const f = await holdPrint({ beat: stage === 'logout' ? 'ok' : stage })
+  expect(f.ready()).toBe(true)
+  if (stage !== 'logout') await f.tick(21_000)
+  else await act(async () => { useAuthStore.setState({ isAuthenticated: false }) })
+  expect(f.ready()).toBe(false)
+  await f.done()
+  expect(print).toHaveBeenCalledTimes(1)
+})
+
+test.each([-3_600_000, 3_600_000])('系统时钟变动 %i 毫秒不能延长送印期限', async jump => {
+  const f = await holdPrint({ ttl: 60_000, offline: 45 })
+  expect(f.ready()).toBe(true)
+  vi.setSystemTime(Date.now() + jump)
+  if (jump < 0) await f.tick(61_000)
+  expect(f.ready()).toBe(false)
+  await f.done()
+})
+
+test('领取响应迟到超过有效时长，连首份也不能发给本地打印机', async () => {
+  const f = await holdPrint({ ttl: 5_000, claimDelay: 6_000 })
+  await f.tick(6_000)
+  expect(print).not.toHaveBeenCalled()
+  expect(reports('complete')).toHaveLength(0)
 })
