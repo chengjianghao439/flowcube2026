@@ -7,6 +7,7 @@ import { currentApiEndpoint } from '@/lib/apiEndpoint'
 import { OPERATION_CLOCK_MARGIN_MS, OPERATION_RETENTION_MS } from '@/lib/criticalTerminalStorage'
 import { money } from '@/lib/format'
 import { PERMISSIONS } from '@/lib/permission-codes'
+import { collectFinanceMarkers, financeWindowLock } from '@/lib/financeWindowLock'
 import { createRequestKey } from '@/lib/requestKey'
 import { subscribeSaleEntry } from '@/lib/saleEntryOwner'
 import { toast } from '@/lib/toast'
@@ -129,18 +130,7 @@ export function usePaymentRecordRecovery(type: 1 | 2, invalidate: () => void) {
       const scope = prefix + hash + ':'
       setArea({ epoch: generation, type, scope })
       // 完成标记使其他窗口的原稿失效。过保留期的旧窗口本身也须重新打开。
-      try {
-        for (const slot of Object.keys(localStorage)) {
-          if (!slot.startsWith(scope)) continue
-          const stamp = /^done-(\d+)-[a-z0-9]+$/.exec(read(slot) ?? '')
-          if (stamp && Date.now() - Number(stamp[1]) > OPERATION_RETENTION_MS && navigator.locks?.request) {
-            // 清理和发送共用一把锁，不能误删另一个窗口刚写入的待核记录。
-            void navigator.locks.request(slot, { ifAvailable: true }, lock => {
-              if (lock && read(slot) === stamp[0]) localStorage.removeItem(slot)
-            }).catch(() => { /* 下次进入时再清理。 */ })
-          }
-        }
-      } catch { /* 创建时重新检查存储是否可写。 */ }
+      void collectFinanceMarkers(scope, OPERATION_RETENTION_MS)
     }, () => { /* 用户操作时提示，不阻断只读账款页。 */ })
     return () => { alive = false; mountedType.current = null }
   }, [generation, userId, type])
@@ -183,7 +173,9 @@ export function usePaymentRecordRecovery(type: 1 | 2, invalidate: () => void) {
     const previous = record
     let expected = target.raw
     const key = previous?.requestKey ?? createRequestKey(keyPrefix(kind))
+    const lock = financeWindowLock(slot, '另一窗口正在处理这笔账款，请稍后再试')
     const guard = () => {
+      lock.check()
       if (!active() || read(slot) !== expected) throw Error('其他窗口已更新原单，请重新核对')
     }
     function write(next: string, close = false) {
@@ -250,17 +242,19 @@ export function usePaymentRecordRecovery(type: 1 | 2, invalidate: () => void) {
     running.add(slot)
     notify()
     try {
-      if (!navigator.locks?.request) await perform()
-      else await navigator.locks.request(slot, { ifAvailable: true }, async lock => {
-        if (!lock) throw Error('另一窗口正在处理这笔账款，请稍后再试')
-        await perform()
+      await lock.run(async () => {
+        try { await perform() }
+        catch (error) {
+          // 确定拒绝的完成标记也必须在归还锁之前写入。
+          if (!submit || !active() || retainPaymentAttempt(!!previous, error) || !rejected(error) || read(slot) !== expected) throw error
+          try { finish(false, error instanceof Error ? error.message : '提交失败，请核对原单') }
+          catch { toast.error('记录不可用，请核对原单') }
+        }
       })
     } catch (error) {
       if (!active()) return
       const message = error instanceof Error && !(error instanceof DOMException) ? error.message : '无法安全保存原请求，请核对原单'
-      if (submit && !retainPaymentAttempt(!!previous, error) && rejected(error) && read(slot) === expected) {
-        try { finish(false, message) } catch { toast.error('记录不可用，请核对原单') }
-      } else toast.error(message)
+      toast.error(message)
     } finally {
       running.delete(slot)
       notify()

@@ -16,6 +16,7 @@ import { getOperationRequestStatusApi } from '@/api/operation-requests'
 import { cashCents } from './cashCent'
 import { isUncertainError } from './useIdempotentSubmit'
 import { UncertainSubmitNotice } from './UncertainSubmitNotice'
+import { financeWindowLock } from '@/lib/financeWindowLock'
 import { createRequestKey } from '@/lib/requestKey'
 import { todayYmd, shiftYmd, beijingYmd } from '@/lib/dateTime'
 import { toast } from '@/lib/toast'
@@ -222,8 +223,10 @@ function PayableForm({ open, onClose, initialValues, generation, stale }: Source
   async function run(mode: Mode) {
     if (!current() || !slot || damaged || running.has(slot) || (mode === 'submit' ? !canCreate : !canCheck || !pending)) return
     const key = pending?.requestKey ?? requestKey
+    const lock = financeWindowLock(slot, '另一窗口正在处理这笔应付，请稍后核对。')
     let expected = raw
     function guard() {
+      lock.check()
       if (!current() || read(slot) !== expected) throw Error('上次应付状态已变化，请重新核对。')
     }
     function clear() {
@@ -303,11 +306,7 @@ function PayableForm({ open, onClose, initialValues, generation, stale }: Source
     running.set(slot, mode)
     notify()
     try {
-      if (!navigator.locks?.request) await perform()
-      else await navigator.locks.request(slot, { ifAvailable: true }, async lock => {
-        if (!lock) throw Error('另一窗口正在处理这笔应付，请稍后核对。')
-        await perform()
-      })
+      await lock.run(perform)
     } catch (e) {
       if (current()) setError(mode === 'check' ? '查询上次结果失败，请稍后再试。'
         : e instanceof Error && !(e instanceof DOMException) ? e.message : '本地应付记录不可用，请先核对上次结果。')

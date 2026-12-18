@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { stubFinanceStorage } from '@/test/financeStorage'
 import { act } from 'react'
 import { createHash, randomUUID } from 'node:crypto'
 import { createRoot } from 'react-dom/client'
@@ -13,6 +14,7 @@ Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
 beforeEach(() => {
   localStorage.clear()
   useAuthStore.setState({ user: { id: 31, roleId: 5, permissions: ['payment.execute'] } as never })
+  stubFinanceStorage()
   vi.stubGlobal('crypto', { randomUUID, subtle: {
     digest: async (_algorithm: string, input: Uint8Array) => Uint8Array.from(createHash('sha256').update(input).digest()).buffer,
   } })

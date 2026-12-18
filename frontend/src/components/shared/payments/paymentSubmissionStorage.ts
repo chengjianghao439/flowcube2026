@@ -3,6 +3,7 @@ import type { OperationRequestStatus } from '@/api/operation-requests'
 import { currentApiEndpoint } from '@/lib/apiEndpoint'
 import { OPERATION_CLOCK_MARGIN_MS, OPERATION_RETENTION_MS } from '@/lib/criticalTerminalStorage'
 import { createRequestKey } from '@/lib/requestKey'
+import { collectFinanceMarkers, financeWindowLock } from '@/lib/financeWindowLock'
 import { subscribeSaleEntry } from '@/lib/saleEntryOwner'
 import { useAuthStore } from '@/store/authStore'
 import { useCompanyStore } from '@/store/companyStore'
@@ -74,17 +75,7 @@ export async function submissionScope(userId: number, type: 1 | 2) {
   if (!positive(userId)) throw Error('请重新登录后核对资金操作')
   const scope = prefix + await digest([currentApiEndpoint(), userId, type]) + ':'
   // 完成标记使其他窗口的旧稿失效，过期清理和创建共用同一把锁。
-  try {
-    for (const slot of Object.keys(localStorage)) {
-      if (!slot.startsWith(scope)) continue
-      const marker = /^done-(\d+)-[a-z0-9]+$/.exec(readSlot(slot) ?? '')
-      if (marker && Date.now() - Number(marker[1]) > OPERATION_RETENTION_MS && navigator.locks?.request) {
-        void navigator.locks.request(slot, { ifAvailable: true }, lock => {
-          if (lock && readSlot(slot) === marker[0]) localStorage.removeItem(slot)
-        }).catch(() => { /* 下次再清理 */ })
-      }
-    }
-  } catch { /* 写入前再次检查本地存储。 */ }
+  void collectFinanceMarkers(scope, OPERATION_RETENTION_MS)
   return scope
 }
 export function validAction(action: string, family: PaymentPrefix) {
@@ -147,15 +138,12 @@ export function replaceSlot(slot: string, expected: string | null, draft?: Draft
   notify()
   return next
 }
-export async function withSubmissionLock(slot: string, fn: () => Promise<void>) {
+export async function withSubmissionLock(slot: string, fn: (check: () => void) => Promise<void>) {
   if (sending.has(slot)) throw Error('另一窗口正在处理，请稍后核对原单')
   sending.add(slot)
   try {
-    if (!navigator.locks?.request) await fn()
-    else await navigator.locks.request(slot, { ifAvailable: true }, async lock => {
-      if (!lock) throw Error('另一窗口正在处理，请稍后核对原单')
-      await fn()
-    })
+    const lock = financeWindowLock(slot, '另一窗口正在处理，请稍后核对原单')
+    await lock.run(() => fn(lock.check))
   } finally { sending.delete(slot) }
 }
 

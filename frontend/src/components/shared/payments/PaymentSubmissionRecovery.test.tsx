@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { stubFinanceStorage } from '@/test/financeStorage'
 import { act } from 'react'
 import { createHash, randomUUID } from 'node:crypto'
 import { createRoot } from 'react-dom/client'
@@ -79,6 +80,7 @@ beforeEach(() => {
   localStorage.clear()
   login()
   useCompanyStore.setState({ companyId: 1 })
+  stubFinanceStorage()
   vi.stubGlobal('crypto', { randomUUID, subtle: {
     digest: async (_algorithm: string, input: Uint8Array) => Uint8Array.from(createHash('sha256').update(input).digest()).buffer,
   } })
@@ -561,6 +563,17 @@ it('新建汇款查到金额相同但核销及余额不守恒的结果，仍保�
 })
 
 for (const mode of ['pay', 'create', 'settle'] as const) {
+  it(mode + ' 两种窗口协调能力都不可用时拒绝写入，保留输入', async () => {
+    vi.stubGlobal('navigator', { locks: undefined })
+    vi.stubGlobal('indexedDB', undefined)
+    const app = await mount(mode)
+    await app.fill()
+    await app.submit()
+    expect(api.post).not.toHaveBeenCalled()
+    expect(app.close).not.toHaveBeenCalled()
+    expect(api.warning).toHaveBeenCalledWith(expect.stringMatching(/窗口/))
+  })
+
   it(mode + ' 另一窗口持有同操作锁时不排队，释放后明确重试才写入', async () => {
     let busy = true
     const locks = vi.fn(async (name: string, opts: {ifAvailable: boolean}, run: (lock: unknown) => Promise<void>) => {

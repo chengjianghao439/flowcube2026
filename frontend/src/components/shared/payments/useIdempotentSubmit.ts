@@ -181,17 +181,20 @@ export function usePaymentSubmission<T>({ action, prefix, open, type, allowed, c
     const guard = () => {
       if (!current() || !latest.current.allowed || expired(view.opened)) throw Error('操作权限或窗口已变化，请重新核对原单')
     }
-    async function write() {
+    async function write(checkLock: () => void) {
       guard()
       const encoded = await envelope(slot, key, serialized, own)
       guard()
+      checkLock()
       const expected = replaceSlot(slot, raw, { key, label, body: serialized, raw: encoded })
       observe(slot, expected)
       if (!own) nextKey.current = key
+      checkLock()
       let result: T
       try { result = await send(key) }
       catch (error) {
         if (!current() || readSlot(slot) !== expected) return
+        checkLock()
         if (!retainPaymentAttempt(!!own, error) && !interruptedResponse(error)) {
           finish(slot, expected, key, sameWindow(action))
         }
@@ -199,6 +202,7 @@ export function usePaymentSubmission<T>({ action, prefix, open, type, allowed, c
         return
       }
       if (!current() || readSlot(slot) !== expected) return
+      checkLock()
       if (!validPaymentResult(action, result, undefined, serialized)) throw Error('资金操作结果与原单不符，请先查询上次结果')
       const same = sameWindow(action)
       finish(slot, expected, key, same)
