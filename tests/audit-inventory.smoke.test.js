@@ -496,6 +496,37 @@ async function main() {
     await conn.query('DELETE FROM product_items WHERE id=?', [f.productId])
     await conn.query('DELETE FROM inventory_warehouses WHERE id=?', [wh])
   }
+  test('改单拆分使用锁定的当前结余，拆出与拆入两条流水不能沿用上架前快照', async f => {
+    const source = await f.container(4)
+    const arrival = await f.container(7, ce.CONTAINER_STATUS.PENDING_PUTAWAY)
+    await conn.query('UPDATE inventory_containers SET locked_by_task_id=31 WHERE id=?', [source])
+    const other = await mysql.createConnection(databaseOptions)
+    try {
+      await conn.commit()
+      await other.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ')
+      await other.beginTransaction()
+      const [[old]] = await other.query('SELECT quantity FROM inventory_stock WHERE product_id=? AND warehouse_id=?', [f.productId, wh])
+      assert.equal(Number(old.quantity), 4)
+      await conn.beginTransaction()
+      assert.equal(await ce.promotePendingContainerToActive(conn, arrival, f.productId, wh), 11)
+      await conn.commit()
+
+      const target = await ce.splitTaskLockedContainerForReturn(other, { taskId: 31, containerId: source, qty: 1 })
+      const [logs] = await other.query(
+        `SELECT container_id, before_qty, quantity, after_qty FROM inventory_logs
+         WHERE product_id=? AND warehouse_id=? AND ref_type='container_split' AND ref_id=? ORDER BY id`,
+        [f.productId, wh, source],
+      )
+      assert.deepEqual(logs.map(r => [+r.container_id, +r.before_qty, +r.quantity, +r.after_qty]),
+        [[source, 11, 1, 11], [target.containerId, 11, 1, 11]])
+    } finally {
+      await other.rollback()
+      await other.end()
+      await conn.rollback()
+      await conn.query('DELETE FROM inventory_containers WHERE product_id=? AND id IN (?)', [f.productId, [source, arrival]])
+      await cleanCommittedFixture(f)
+    }
+  })
   test('F05 并发预占在旧事务快照下也不能超配', async f => {
     const a = await f.sale(6), b = await f.sale(6)
     await conn.commit()

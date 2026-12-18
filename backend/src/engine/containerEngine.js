@@ -1936,9 +1936,9 @@ async function splitTaskLockedContainerForReturn(conn, { taskId, containerId, qt
   )
 
   // 改单归还拆分同样留痕。这里不调 syncStockFromContainers——两个容器的 remaining 之和不变，
-  // 缓存本就无需刷新（原实现也没刷），所以直接读当前缓存值作为流水快照。
+  // 复用已锁定维度的当前余额，避免读到确认请求早于并发上架的快照。
   const [[stockRow]] = await conn.query(
-    'SELECT quantity FROM inventory_stock WHERE product_id = ? AND warehouse_id = ?',
+    'SELECT quantity FROM inventory_stock WHERE product_id = ? AND warehouse_id = ? FOR UPDATE',
     [row.product_id, row.warehouse_id],
   )
   await logContainerSplit(conn, {
