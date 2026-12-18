@@ -49,6 +49,94 @@ const helpers = load(path.join(root, 'backend/src/modules/warehouse-tasks/wareho
   '../../utils/logger': {},
 })
 
+const loadReservation = (lockStockDimension, partialReleaseByProduct) => load(
+  path.join(root, 'backend/src/modules/warehouse-tasks/warehouse-tasks.adjust-reservation.js'), {
+    '../../utils/AppError': AppError,
+    '../../engine/containerEngine': { lockStockDimension },
+    '../../engine/reservationEngine': { partialReleaseByProduct },
+    '../../constants/warehouseTaskStatus': require('../backend/src/constants/warehouseTaskStatus'),
+    '../../utils/unitConversion': unitConversion,
+  },
+)
+
+function reservationFixture() {
+  const state = {
+    active: 6,
+    lines: [{ quantity: 11, reserved_qty: 12, shipped_qty: 6, dispatched_qty: 11 }],
+    parts: [
+      { id: 5, status: 7, required_qty: 6, picked_qty: 6 },
+      { id: 6, status: 2, required_qty: 2, picked_qty: 0 },
+      { id: 7, status: 2, required_qty: 3, picked_qty: 4, adjustment_requested_at: 'pending', item_id: 12, new_required_qty: 3, pending_return_qty: 1 },
+    ],
+    balance: { reserved: 8, ledger: 8, bound: 0 },
+  }
+  const calls = []
+  const { releaseAdjustmentReservation } = loadReservation(
+    (tx, product, warehouse) => { assert.equal(tx, conn); assert.deepEqual([product, warehouse], [8, 1]); calls.push('lock') },
+    (tx, effect) => { assert.equal(tx, conn); calls.push({ ...effect }) },
+  )
+  const conn = {
+    async query(sql, values) {
+      assert.equal(calls[0], 'lock')
+      if (sql.includes('SELECT qty,status FROM stock_reservations')) {
+        assert.deepEqual([...values], [9, 8, 1])
+        assert.match(sql, /FOR UPDATE/)
+        return [[{ qty: 6, status: 2 }, { qty: state.active, status: 1 }]]
+      }
+      if (sql.includes('FROM sale_order_items')) {
+        assert.deepEqual([...values], [9, 8, 1, 1])
+        return [state.lines]
+      }
+      if (sql.includes('FROM warehouse_tasks w')) {
+        assert.deepEqual([...values], [8, 9, 1])
+        return [state.parts]
+      }
+      if (sql.includes('FROM inventory_stock s')) return [[state.balance]]
+      throw new Error('Unexpected SQL: ' + sql)
+    },
+  }
+  const run = () => releaseAdjustmentReservation(conn, {
+    adj: { sale_order_id: 9, warehouse_task_id: 7 },
+    item: { id: 12, product_id: 8, old_required_qty: 4, new_required_qty: 3, pending_return_qty: 1 },
+    sale: { id: 9, status: 3, warehouse_id: 1 },
+    task: { sale_order_id: 9, warehouse_id: 1 },
+    taskItem: { required_qty: 3, picked_qty: 4 },
+  })
+  return { state, calls, run }
+}
+
+test('同仓分批已发、已派与待还份额相符，只部分释放本任务的一件', async () => {
+  const f = reservationFixture()
+  await f.run()
+  assert.deepEqual(f.calls, ['lock', { refType: 'sale_order', refId: 9, productId: 8, warehouseId: 1, qty: 1 }])
+})
+
+test('共享预占证据缺失、重复或矛盾均拒绝，即使活动量正好等于当前任务实拣也要保护另一批', async () => {
+  for (const mutate of [
+    s => { s.lines = [] },
+    s => { s.lines.push({ ...s.lines[0] }) },
+    s => { s.parts.splice(1, 1) },
+    s => { s.parts.push({ ...s.parts[1] }) },
+    s => { s.parts[0].picked_qty = 5 },
+    s => { s.parts[1].picked_qty = 3 },
+    s => { s.parts[2].pending_return_qty = 2 },
+    s => { s.parts[2].adjustment_requested_at = null },
+    s => { s.parts[2].item_id = 13 },
+    s => { s.parts[2].new_required_qty = 4 },
+    s => { s.lines[0].reserved_qty = 11 },
+    s => { s.lines[0].dispatched_qty = 10 },
+    s => { s.active = 4; s.lines[0].reserved_qty = 10 },
+    s => { s.active = 7; s.lines[0].reserved_qty = 13 },
+    s => { s.balance.reserved = 7 },
+    s => { s.balance.bound = 7 },
+  ]) {
+    const f = reservationFixture()
+    mutate(f.state)
+    await assert.rejects(f.run, { statusCode: 409, code: 'ADJUSTMENT_RETURN_RESERVATION_MISMATCH' }, String(mutate))
+    assert.deepEqual(f.calls, ['lock'])
+  }
+})
+
 function fixture({ container = {}, ret = {}, dim = {}, location = {}, failAfterReturnWrite = false } = {}) {
   let state = {
     container: { id: 101, barcode: 'INV09-SYNTHETIC', product_id: 11, warehouse_id: 3, location_id: null, remaining_qty: '2.00', status: 1, deleted_at: null, locked_by_task_id: 7, ...container },
@@ -104,6 +192,7 @@ function fixture({ container = {}, ret = {}, dim = {}, location = {}, failAfterR
     },
   }
   const api = load(source, {
+    './warehouse-tasks.adjust-reservation': loadReservation(engine.lockStockDimension, () => assert.fail('must not release while package pending')),
     '../../utils/operationRequest': {
       beginResourceOperationRequest: async (_conn, { requestKey }) => { assert.equal(requestKey, undefined); return { enabled: false } },
       completeOperationRequest: async (_conn, request) => { assert.equal(request.enabled, false) },
