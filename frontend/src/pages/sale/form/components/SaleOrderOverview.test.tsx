@@ -37,3 +37,25 @@ test.each([
     }
   }
 )
+
+test('分批调量展示已发与待发净额，回款余额独立且缺少数据时不凭余额推算', () => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
+  const host = document.createElement('div')
+  const root = createRoot(host)
+  const order = { totalAmount: 180, discountAmount: 3, frozenNetAmount: 177.3,
+    shippedNetAmount: 118.20, unshippedNetAmount: 59.10,
+    receivableBalance: 78.50, receivableStatus: 2 } as SaleOrder
+  try {
+    act(() => root.render(<SaleOrderOverview order={order} />))
+    for (const text of ['成交净额¥177.30', '已发¥118.20', '未发¥59.10']) expect(host.textContent).toContain(text)
+    expect(host.textContent).not.toContain('¥177.00')
+    act(() => root.render(<SaleOrderOverview order={{ ...order, unshippedNetAmount: undefined }} />))
+    expect(host.textContent).toContain('成交净额¥177.30')
+    expect(host.textContent).not.toContain('未发¥')
+    expect(host.textContent).not.toContain('已发¥')
+    act(() => root.render(<SaleOrderOverview order={{ ...order, shippedNetAmount: 177.3, unshippedNetAmount: 0 }} />))
+    expect(host.textContent).toContain('未发¥0.00')
+  } finally {
+    act(() => root.unmount())
+  }
+})

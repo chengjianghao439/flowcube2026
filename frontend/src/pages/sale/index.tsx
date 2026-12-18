@@ -1,4 +1,5 @@
 import { money } from '@/lib/format'
+import { saleOrderNetAmount } from '@/lib/saleCommercialDisplay'
 import { TabPathContext } from '@/components/layout/TabPathContext'
 import { useContext } from 'react'
 import { OrderStatusFilter } from '@/components/shared/OrderStatusFilter'
@@ -245,7 +246,7 @@ export default function SalePage() {
     ) },
     { key: 'customerName', title: '客户', width: 124, minWidth: 112 },
     { key: 'status', title: '状态', width: 104, minWidth: 104, render: (_, r) => { const ws = getSaleWorkflowStatus(r); return <SoftStatusLabel label={ws.label} tone={ws.tone} title={ws.detail} onClick={r.taskNo && r.taskId ? () => goToDetail(r) : undefined} /> } },
-    { key: 'totalAmount', title: '折后金额', width: 108, minWidth: 108, noWrap: true, align: 'right', render: (_, r) => <span className="font-medium tabular-nums">{money(Math.max(0, r.totalAmount - (r.discountAmount ?? 0)))}</span> },
+    { key: 'totalAmount', title: '折后金额', width: 108, minWidth: 108, noWrap: true, align: 'right', render: (_, r) => <span className="font-medium tabular-nums">{money(saleOrderNetAmount(r))}</span> },
     { key: 'receivableStatus', title: '回款状态', width: 100, minWidth: 100, render: (_, r) => { const rs = getReceivableStatus(r); return <SoftStatusLabel label={rs.label} tone={rs.tone} className="whitespace-nowrap" title={rs.dueDate ? `账期至 ${formatDisplayDate(rs.dueDate)}` : undefined} /> } },
     { key: 'warehouseName', title: '仓库', width: 112, minWidth: 112 },
     { key: 'operatorName', title: '经办人', width: 90, minWidth: 90, noWrap: true },

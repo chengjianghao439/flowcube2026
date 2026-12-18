@@ -15,6 +15,7 @@ import {
 import { getReceivableStatus } from '@/lib/receivableStatus'
 import { formatDisplayDateTime } from '@/lib/dateTime'
 import { money } from '@/lib/format'
+import { hasFrozenSaleAmount, saleOrderNetAmount } from '@/lib/saleCommercialDisplay'
 import type { SaleOrder } from '@/types/sale'
 
 export default function SaleOrderPreview({
@@ -88,10 +89,10 @@ export default function SaleOrderPreview({
                   </div>
                   <div>
                     <dt className="mb-1 text-xs text-muted-foreground">
-                      折后金额
+                      {hasFrozenSaleAmount(order) ? '成交净额' : '折后金额'}
                     </dt>
                     <dd className="font-semibold tabular-nums">
-                      {money(Math.max(0, order.totalAmount - (order.discountAmount ?? 0)))}
+                      {money(saleOrderNetAmount(order))}
                     </dd>
                   </div>
                   <div>

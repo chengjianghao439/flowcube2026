@@ -136,8 +136,12 @@ export interface SaleOrder {
   receivableSettlementType?: 1 | 2 | null
   saleDate?: string
   totalAmount: number
-  /** 整单折扣金额（P2-4），应收 = 原值 − 折扣 */
+  /** 原折扣输入。首发后调量时，实际成交净额由冻结预算确定。 */
   discountAmount?: number
+  /** 普通销售单按原成交依据计算的当前净额，含已发与未发两部分。 */
+  frozenNetAmount?: number
+  shippedNetAmount?: number
+  unshippedNetAmount?: number
   remark?: string
   taskId?: number | null
   taskNo?: string | null

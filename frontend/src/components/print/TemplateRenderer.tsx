@@ -106,7 +106,7 @@ function nameValue(el: TemplateElement, item: PrintItem): string {
 // ─── 单元渲染 ─────────────────────────────────────────────────────────────────
 
 function ElementNode({
-  el,
+  el: original,
   data,
   scale,
 }: {
@@ -114,6 +114,12 @@ function ElementNode({
   data: Record<string, string>
   scale: number
 }) {
+  // 仅为系统销售模板的原始金额标题补充口径，保留用户改过的字段名和布局。
+  const frozen = data.saleAmountBasis === 'frozen'
+  const el = frozen && original.fieldKey === 'discountAmount' && original.label === '折扣金额'
+    && ['doc1_discountAmount', 's_discount'].includes(original.id) ? { ...original, label: '原折扣' }
+    : frozen && original.fieldKey === 'netAmount' && original.label === '订单金额'
+      && ['doc1_netAmount', 's_net'].includes(original.id) ? { ...original, label: '成交净额' } : original
   const px = (mm: number) => mm * MM_PX * scale
   const base: React.CSSProperties = {
     position:   'absolute',
