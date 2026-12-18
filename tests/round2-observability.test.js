@@ -299,3 +299,85 @@ test('操作审计保留原单号和会话关联，诊断日志不回显私有�
   assert.ok(!JSON.stringify(diagnostics).includes(id))
   assert.doesNotMatch(JSON.stringify([persisted, diagnostics]), /%2F|protected|private-filter/)
 })
+
+function diagnosticFixture(pool) {
+  const warnings = []
+  const load = loader(new Map([
+    [source('config/db'), { pool }],
+    [source('config/env'), { env: { NODE_ENV: 'test' } }],
+    [source('utils/errorTracking'), { initializeErrorTracking() {}, captureUnexpectedError() { assert.fail('预期异常不应上报') } }],
+    [source('utils/logger'), { warn: (...args) => warnings.push(args) }],
+  ]))
+  const handler = load(source('middleware/errorHandler'))
+  function capture(error, req, status, code, message, data = null) {
+    const res = { status(n) { this.statusCode = n; return this }, json(body) { this.body = body } }
+    handler(error, { method: 'POST', requestId: 'offline-42', user: { userId: 7 }, ...req }, res, assert.fail)
+    assert.equal(res.statusCode, status)
+    assert.deepEqual(res.body, { success: false, code, message, data })
+    assert.equal(warnings.length, 1)
+    const [label, meta, moduleName] = warnings.pop()
+    assert.equal(meta.requestId, 'offline-42')
+    assert.equal(meta.userId, 7)
+    assert.equal(meta.code, code)
+    return { label, meta, moduleName }
+  }
+  return { load, capture }
+}
+
+test('业务诊断保留扫码失败的请求、操作和仓库错误码，原箱码只返回调用方', async () => {
+  const barcode = 'I654321'
+  const { load, capture } = diagnosticFixture({ async getConnection() {
+    return {
+      async beginTransaction() {}, async rollback() {}, release() {},
+      async query(sql, args) {
+        if (sql.includes('FROM warehouse_racks')) return [[{ id: 2, warehouse_id: 8, status: 1 }]]
+        assert.match(sql, /FROM inventory_containers/)
+        assert.deepEqual(args, [barcode])
+        return [[{ warehouse_id: 9, barcode }]]
+      },
+    }
+  } })
+  const { bindProductToRack } = load(source('modules/racks/rack-bindings.service'))
+  const body = { rackId: 2, scanCode: barcode }
+  const error = await bindProductToRack(body, null, { scopeWarehouseIds: [8], pdaWarehouseId: 8 }).catch(e => e)
+  const route = '/api/racks/bindings'
+  const log = capture(error, { originalUrl: route, body }, 403, 'PDA_WAREHOUSE_MISMATCH', '库存条码「' + barcode + '」不属于当前仓库')
+  assert.equal(body.scanCode, barcode)
+  assert.ok(!JSON.stringify(log).includes(barcode))
+  assert.match(log.label, /^\[AppError\]/)
+  assert.equal(log.moduleName, 'ERR')
+  assert.equal(log.meta.method, 'POST')
+  assert.equal(log.meta.path, route)
+  assert.equal(log.meta.statusCode, 403)
+})
+
+test('业务诊断保留单号与主键，无错误码的提示和附加数据不随日志回显', () => {
+  const { load, capture } = diagnosticFixture()
+  const AppError = load(source('utils/AppError'))
+  const message = '请先核对商品「合成私有商品」及箱贴 L654321'
+  const data = { scanCode: 'I456789' }
+  for (const [body, expected] of [[{ orderNo: 'SO-42' }, 'SO-42'], [{ ref_no: 'RQ-3' }, 'RQ-3'], [{}, '77']]) {
+    const req = { originalUrl: '/api/sale/77', params: { id: '77' }, body }
+    const log = capture(new AppError(message, 409, data), req, 409, null, message, data)
+    assert.equal(log.meta.refNo, expected)
+    assert.equal(log.meta.statusCode, 409)
+    assert.doesNotMatch(JSON.stringify(log), /合成私有商品|L654321|I456789/)
+  }
+})
+
+test('校验诊断不回显 Zod 严格模式的未知字段，完整提示仍按原顺序返回', () => {
+  const { capture } = diagnosticFixture()
+  const { z } = require('../backend/node_modules/zod')
+  const body = { name: '', 'synthetic-private-field': true }
+  const { error } = z.object({ name: z.string().min(1, '请输入名称') }).strict().safeParse(body)
+  const message = error.issues.map(issue => issue.message).join('；')
+  assert.match(message, /^请输入名称；.*synthetic-private-field/)
+  const log = capture(error, { originalUrl: '/api/racks/areas', body }, 400, 'VALIDATION_ERROR', message)
+  assert.doesNotMatch(JSON.stringify(log), /synthetic-private-field/)
+  assert.match(log.label, /^\[ZodError\]/)
+  assert.equal(log.moduleName, 'VALID')
+  assert.equal(log.meta.method, 'POST')
+  assert.equal(log.meta.path, '/api/racks/areas')
+  assert.equal(log.meta.statusCode, 400)
+  assert.equal(log.meta.issueCount, 2)
+})

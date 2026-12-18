@@ -50,7 +50,10 @@ function errorHandler(err, req, res, next) {
     // ISSUE-003 / ISSUE-016：现场反复刷新永远无效）。保留 message 保真，
     // 调用方仍可自行生成 code（如 AppError 第三参数）。
     const errorCode = err.code || null
-    logger.warn(`[AppError] ${err.message}`, { path, userId, refNo, requestId, code: errorCode, statusCode: err.statusCode }, 'ERR')
+    // 业务提示可能包含箱码、商品名等私有信息。诊断按动作和错误码定位，原文只用于响应。
+    logger.warn('[AppError] 业务操作未完成', {
+      method: req.method, path, userId, refNo, requestId, code: errorCode, statusCode: err.statusCode,
+    }, 'ERR')
     return errorResponse(res, err.message, err.statusCode, err.data ?? null, errorCode)
   }
 
@@ -84,8 +87,12 @@ function errorHandler(err, req, res, next) {
 
   // ── Zod 校验错误 ─────────────────────────────────────────────────────────
   if (err.name === 'ZodError') {
-    const message = (err.issues ?? err.errors).map((e) => e.message).join('；')
-    logger.warn(`[ZodError] ${message}`, { path, userId, requestId, code: 'VALIDATION_ERROR' }, 'VALID')
+    const issues = err.issues ?? err.errors
+    const message = issues.map((e) => e.message).join('；')
+    // 严格模式的校验文案会带出提交的未知字段名。
+    logger.warn('[ZodError] 请求校验失败', {
+      method: req.method, path, userId, requestId, code: 'VALIDATION_ERROR', statusCode: 400, issueCount: issues.length,
+    }, 'VALID')
     return errorResponse(res, message, 400, null, 'VALIDATION_ERROR')
   }
 
