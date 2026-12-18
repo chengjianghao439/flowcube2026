@@ -569,6 +569,54 @@ test('finance.query 收付款单状态须为核销阶段，错误条件不能退
   assert.match(tool.parameters.properties.status.description, /1.*待核销.*2.*部分核销.*3.*已核销/);
 });
 
+test('XMS-19: 供应商退款只按阶段分页，不把不支持的条件改成全量查询', async () => {
+  const tool = registry.get('finance.query');
+  const actor = makeActor({ warehouseIds: [6], permissions: [
+    'assistant.use', 'supplier.refund.view', 'purchase.order.view', 'return.order.view', 'payment.view',
+  ] });
+  const calls = [];
+  const client = { async get(path) {
+    const url = new URL(path, 'http://fixture.invalid');
+    assert.equal(url.pathname, '/api/supplier-refunds');
+    const q = Object.fromEntries(url.searchParams);
+    calls.push(q);
+    return { list: [{ id: 88, status: Number(q.status || 3) }], total: 101, page: Number(q.page), pageSize: Number(q.pageSize) };
+  } };
+  const run = (args, who = actor) => tool.run(client, { action: 'supplier_refunds', ...args }, who);
+  await run({});
+  await run({ keyword: '', startDate: '', endDate: '', status: '' });
+  assert.deepEqual(calls, [{ page: '1', pageSize: '30' }, { page: '1', pageSize: '30' }]);
+  for (const status of ['1', '2', '3', '4']) {
+    const result = await run({ status, partyType: 'supplier', page: 2, pageSize: 200 });
+    assert.deepEqual(calls.at(-1), { status, page: '2', pageSize: '100' });
+    assert.equal(result.data.total, 101);
+    assert.equal(result.data.list[0].status, Number(status));
+  }
+  for (const params of [
+    { keyword: '合成单位' }, { startDate: '2026-01-01' }, { endDate: '2026-01-31' },
+    { partyId: 42 }, { partyName: '合成单位' }, { partyType: 'customer' }, { topLimit: 5 },
+    { status: '0' }, { status: '5' }, { status: '1,2' }, { status: '已收退款' }, { status: ['3'] },
+  ]) await assert.rejects(() => run({ status: '2', ...params }), { status: 400 });
+  await assert.rejects(() => run({ status: '3', keyword: '合成' },
+    { ...actor, permissions: actor.permissions.filter(p => p !== 'supplier.refund.view') }),
+  { status: 403, code: 'PERMISSION_DENIED' });
+  assert.equal(calls.length, 6);
+  assert.match(tool.parameters.properties.status.description, /supplier_refunds.*1.*草稿.*2.*待收退款.*3.*已收退款.*4.*已取消/);
+});
+
+test('XMS-19: 供应商退款不能展示与指定阶段不符的旧回包，保留原服务拒绝', async () => {
+  const tool = registry.get('finance.query');
+  const actor = makeActor({ permissions: ['assistant.use', 'supplier.refund.view'] });
+  const args = { action: 'supplier_refunds', status: '3' };
+  const run = get => tool.run({ get }, args, actor);
+  await assert.rejects(() => run(async () => ({ list: [{ status: 3 }, { status: 1 }], total: 2 })), /阶段/);
+  await assert.rejects(() => run(async () => ({ list: [{ status: [3] }], total: 1 })), /阶段/);
+  await assert.rejects(() => run(async () => ({ total: 0 })), /阶段/);
+  const forbidden = Object.assign(new Error('原单查看权已撤销'), { status: 403 });
+  await assert.rejects(() => run(async () => { throw forbidden; }), error => error === forbidden);
+  assert.deepEqual((await run(async () => ({ list: [], total: 0 }))).data.list, []);
+});
+
 test('XMS-13: 发票台账只按开票日传单边或双边范围，保留当前账套、分页、红冲状态和查看权', async () => {
   const tool = registry.get('accounting.query');
   const actor = makeActor({ companyId: 3, permissions: ['assistant.use', 'invoice.view'] });

@@ -101,6 +101,21 @@ async function refund(pr, entry, amount, { date = ctx.today, allocations } = {})
   assert.equal(query.status, 'success'); assert.deepEqual(query.data, ack)
   return { ...ack, body, key }
 }
+// 本套件独占仓库中的有效原单。筛选应在分页前完成，列表和总数使用相同条件。
+async function checkRefundListStage(rf, status) {
+  const ids = (await ctx.rows(
+    'SELECT id FROM supplier_refund_orders WHERE company_id=1 AND warehouse_id=? AND status=? ORDER BY id DESC',
+    [ctx.warehouse.id, status],
+  )).map(row => Number(row.id))
+  assert.ok(ids.includes(Number(rf.id)))
+  const url = '/supplier-refunds?status=' + status + '&pageSize=1'
+  for (const page of new Set([1, 2, ids.indexOf(Number(rf.id)) + 1])) {
+    const result = await ctx.ok('GET', url + '&page=' + page)
+    assert.equal(result.total, ids.length)
+    assert.deepEqual([result.page, result.pageSize], [page, 1])
+    assert.deepEqual(result.list.map(row => [Number(row.id), row.status]), ids.slice(page - 1, page).map(id => [id, status]))
+  }
+}
 async function confirmRefund(rf) {
   const body = { operationUuid: randomUUID() }, key = randomUUID()
   rejected(await ctx.post(`/supplier-refunds/${rf.id}/confirm`, body, { key }), 403, 'SELF_APPROVAL_FORBIDDEN')
@@ -345,11 +360,20 @@ test('本轮真实事务与API验收', { concurrency: false }, async t => {
     assert.equal(receiptProof.out.bizNo, original.receipts.find(row => Number(row.id) === Number(receipt.receipt_id)).receipt_no)
     assert.equal(Number(receiptProof.out.bizId), Number(receipt.receipt_id))
     const rf = await refund(pr, firstReceipt, '30.1200')
+    await checkRefundListStage(rf, 1)
     const before = await funds(purchase)
     await confirmRefund(rf)
+    await checkRefundListStage(rf, 2)
     assert.deepEqual(await funds(purchase), before, '确认只占额度，不收钱')
     rejected(await ctx.post(`/returns/purchase/${pr.id}/confirm`, {}, { user: 'approver' }), 409, 'SUPPLIER_REFUND_PENDING')
     const got = await receive(rf)
+    await checkRefundListStage(rf, 3)
+    for (const query of ['status=0', 'status=5', 'status=2&status=3']) {
+      rejected(await ctx.get('/supplier-refunds?' + query), 400, 'SUPPLIER_REFUND_INPUT_INVALID')
+    }
+    const hidden = must(await ctx.get('/supplier-refunds?status=3', { user: 'scoped' }))
+    assert.deepEqual([hidden.total, hidden.list], [0, []])
+    rejected(await ctx.get('/supplier-refunds?status=3', { user: 'denied' }), 403, 'SUPPLIER_REFUND_AUTH_DENIED')
     const after = await assertReceived(purchase, rf, got, before, original)
     assert.equal(after.ap.paid_amount, '69.8800')
     assert.equal(after.ap.balance, '30.1200')
@@ -448,6 +472,7 @@ test('本轮真实事务与API验收', { concurrency: false }, async t => {
     assert.equal(current.reserved, '30.0000')
     assert.equal((await funds(purchase)).incoming.length, 0)
     await ctx.ok('POST', `/supplier-refunds/${winner.id}/cancel`, { operationUuid: randomUUID() })
+    await checkRefundListStage(winner, 4)
     assert.equal((await ctx.one('SELECT budget_state FROM supplier_refund_allocations WHERE refund_id=?', [winner.id])).budget_state, 'released')
     await ctx.ok('POST', `/supplier-refunds/${loser.id}/confirm`, attempts[loserIndex].body, { key: attempts[loserIndex].key, user: 'approver' })
     const body = { operationUuid: randomUUID() }, key = randomUUID(), before = await funds(purchase), original = await originalPayments(purchase)

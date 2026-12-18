@@ -590,7 +590,7 @@ export function createCoreReadTools(registry) {
           partyId: { type: 'integer' },
           partyName: { type: 'string', description: 'statement_candidates 可传往来方名称（缺省时若提供 partyId+partyType 会自动查询）' },
           keyword: { type: 'string' },
-          status: { type: 'string', description: '按动作选择状态。receipts 仅可传 1 待核销、2 部分核销、3 已核销，省略查全部。unsettled_payments 固定为未结。' },
+          status: { type: 'string', description: 'receipts 可传 1 待核销、2 部分核销、3 已核销。supplier_refunds 仅支持阶段和分页，1 草稿、2 待收退款、3 已收退款、4 已取消。以上省略状态查全部阶段。unsettled_payments 固定为未结。' },
           startDate: { type: 'string', description: '起始日（含当天），YYYY-MM-DD，可单独传入' },
           endDate: { type: 'string', description: '结束日（含当天），YYYY-MM-DD，可单独传入' },
           topLimit: { type: 'integer' },
@@ -654,7 +654,22 @@ export function createCoreReadTools(registry) {
           return { action, data, asOf: new Date().toISOString() };
         }
         if (action === 'supplier_refunds') {
-          const data = await client.get(`/api/supplier-refunds?${qs({ keyword, status, page, pageSize })}`);
+          const unsupported = Object.entries(args).some(([field, value]) =>
+            !['action', 'status', 'page', 'pageSize'].includes(field)
+            && !(field === 'partyType' && value === 'supplier')
+            && value != null && !(typeof value === 'string' && !value.trim()));
+          if (unsupported) {
+            throw Object.assign(new Error('供应商退款单仅支持按业务阶段和分页查询，暂不支持关键字、日期或指定往来方等条件。'), { status: 400 });
+          }
+          const stage = typeof status === 'string' ? status.trim() : status;
+          if (stage != null && stage !== '' && !['1', '2', '3', '4', 1, 2, 3, 4].includes(stage)) {
+            throw Object.assign(new Error('供应商退款阶段请传 1 草稿、2 待收退款、3 已收退款或 4 已取消'), { status: 400 });
+          }
+          const data = await client.get(`/api/supplier-refunds?${qs({ status: stage, page, pageSize })}`);
+          if (stage && (!Array.isArray(data?.list) || data.list.some(row =>
+            row?.status !== Number(stage) && row?.status !== String(stage)))) {
+            throw new Error('返回的供应商退款单与筛选阶段不符，请在供应商退款页核对。');
+          }
           return { action, data, asOf: new Date().toISOString() };
         }
         if (action === 'expense_claims') {

@@ -2,7 +2,7 @@
 const {pool}=require('../../config/db')
 const AppError=require('../../utils/AppError')
 const {PERMISSIONS:P}=require('../../constants/permissions')
-const {assertStatusAction}=require('../../constants/documentStatusRules')
+const {assertStatusAction,DOCUMENT_STATUS_RULES}=require('../../constants/documentStatusRules')
 const {moneyText,moneyUnits}=require('../../utils/decimalMoney')
 const rules=require('./supplier-refunds.rules')
 const actor=require('./supplier-refunds.actor')
@@ -128,11 +128,17 @@ async function getOwnOperation(uuid,query,userId,expectedIdentity=null) {
   })
 }
 // Count and page use the same read-only snapshot and identical full head warehouse gates.
-function listWhere(currentActor) {
+function listWhere(currentActor,status) {
   const scope=currentActor.warehouseIds
   const terms=['rf.company_id=1','po.id=rf.purchase_order_id','pr.purchase_order_id=po.id','pr.supplier_id=po.supplier_id','rf.supplier_id=po.supplier_id','rf.warehouse_id=pr.warehouse_id','pr.warehouse_id=po.warehouse_id','rf.warehouse_id>0','po.warehouse_id>0','pr.warehouse_id>0']
   const args=[]
   if(scope!==null){if(!scope.length)terms.push('1=0');else{terms.push('rf.warehouse_id IN (?) AND po.warehouse_id IN (?) AND pr.warehouse_id IN (?)');args.push(scope,scope,scope)}}
+  if(status!=null && status!==''){
+    const stage=rules.safeId(status)
+    if(!Object.hasOwn(DOCUMENT_STATUS_RULES.supplierRefund.statuses,stage))throw new AppError('供应商退款阶段无效',400,'SUPPLIER_REFUND_INPUT_INVALID')
+    terms.push('rf.status=?')
+    args.push(stage)
+  }
   return{where:terms.join(' AND '),args}
 }
 async function findAll(query,userId) {
@@ -140,7 +146,7 @@ async function findAll(query,userId) {
   if(pageSize>200 || !Number.isSafeInteger((page-1)*pageSize))throw new AppError('每页最多200条',400,'SUPPLIER_REFUND_INPUT_INVALID')
   return transaction(true,async conn=>{
     const currentActor=await actor.load(conn,userId,false);actor.authorize(currentActor)
-    const {where,args}=listWhere(currentActor),from=' FROM supplier_refund_orders rf JOIN purchase_orders po ON po.id=rf.purchase_order_id JOIN purchase_returns pr ON pr.id=rf.purchase_return_id WHERE '+where
+    const {where,args}=listWhere(currentActor,query.status),from=' FROM supplier_refund_orders rf JOIN purchase_orders po ON po.id=rf.purchase_order_id JOIN purchase_returns pr ON pr.id=rf.purchase_return_id WHERE '+where
     const [[count]]=await conn.query('SELECT COUNT(*) AS total'+from,args)
     const [list]=await conn.query('SELECT rf.id,rf.refund_no,rf.purchase_return_id,rf.purchase_order_id,rf.warehouse_id,rf.refund_date,rf.amount,rf.status,pr.return_no AS purchase_return_no,po.order_no AS purchase_order_no,pr.supplier_name,pr.warehouse_name'+from+' ORDER BY rf.id DESC LIMIT ? OFFSET ?',[...args,pageSize,(page-1)*pageSize])
     return{list:list.map(row=>({...row,refund_date:rules.date(row.refund_date)})),total:Number(count.total),page,pageSize}
