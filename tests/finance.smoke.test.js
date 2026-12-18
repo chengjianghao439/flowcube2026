@@ -544,6 +544,87 @@ async function scenarioAllocationGuards(ctx, log, token, accountId) {
     `paid=${after.paid_amount} status=${after.status}`)
 }
 
+// 两个汇款入口共用核销事务。故意让现结行的主键较小，验证后续月结拒绝会回滚前一行和资金流水。
+async function scenarioMonthlyReceiptRoute(ctx, log, token, accountId, userId) {
+  const { http, pool } = ctx
+  const { isDeepStrictEqual } = require('node:util')
+  const { creationFingerprint } = require('../backend/src/utils/operationRequest')
+  const post = (path, json, key = randomRef('KEY')) =>
+    http.post('/api/payments/' + path, { token, headers: { 'X-Request-Key': key }, json })
+  const rows = (sql, ...args) => dbQuery(pool, sql, args)
+  for (const type of [1, 2]) {
+    const label = type === 1 ? '应付' : '应收'
+    log.section(label + '月结账款经对账单分配，禁止直接指定账款')
+    const partyName = randomRef('月结' + label)
+    const cashId = await seedRecord(http, token, pool, { type, partyName, amount: 1 })
+    const monthlyId = await seedRecord(http, token, pool, { type, partyName, amount: 5, settlementType: 2 })
+    const ids = [cashId, monthlyId]
+    const base = { type, partyName, amount: 3, paymentDate: today(), accountId }
+    const advance = await post('receipts', base)
+    const receiptId = Number(advance.data?.data?.id)
+    log.assert('空分配可登记，现结行先于月结行取得锁', advance.status === 201 && receiptId > 0 && cashId < monthlyId)
+    const continuation = 'receipts/' + receiptId + '/settle'
+    const snapshot = () => Promise.all([
+      rows('SELECT current_balance FROM finance_accounts WHERE id=?', accountId),
+      rows('SELECT id,amount,balance_after FROM finance_account_transactions WHERE account_id=? ORDER BY id', accountId),
+      rows('SELECT id,status,settlement_type,paid_amount,balance FROM payment_records WHERE id IN (?) ORDER BY id', ids),
+      rows('SELECT id,settled_amount,balance,status FROM payment_receipts WHERE type=? AND party_name=? ORDER BY id', type, partyName),
+      rows('SELECT id,amount,statement_id FROM payment_entries WHERE record_id IN (?) ORDER BY id', ids),
+      rows('SELECT id FROM payment_record_events WHERE payment_record_id IN (?) ORDER BY id', ids),
+      rows('SELECT id,delta FROM party_ledger_events WHERE type=? AND party_name=? ORDER BY id', type, partyName),
+      rows('SELECT id,status,settled_amount,balance FROM reconciliation_statements WHERE type=? AND party_name=? ORDER BY id', type, partyName),
+    ])
+    async function rejectBare(stage, code) {
+      const allocations = [{ recordId: monthlyId, amount: 1 }, { recordId: cashId, amount: 1 }]
+      for (const [path, body] of [['receipts', base], [continuation, {}]]) {
+        const before = await snapshot()
+        const key = randomRef('KEY')
+        const res = await post(path, { ...body, allocations }, key)
+        const action = path === 'receipts' ? '新建' : '继续'
+        log.assert(stage + action + '按账款核销被拒', res.status === 409 && res.data?.code === code)
+        const changes = await rows('SELECT id FROM operation_requests WHERE request_key=? AND user_id=?', key, userId)
+        log.assert(stage + action + '原子回滚资金、明细、往来、事件及请求记录', changes.length === 0 && isDeepStrictEqual(await snapshot(), before))
+      }
+    }
+    await rejectBare('未对账', 'MONTHLY_PAYMENT_REQUIRES_STATEMENT')
+    const draft = await post('statements', { type, partyName, recordIds: [monthlyId] })
+    const statementId = Number(draft.data?.data?.id)
+    log.assert('月结生成草稿', draft.status === 201 && statementId > 0)
+    await rejectBare('草稿', 'STATEMENT_DRAFT_NOT_SETTLEABLE')
+    log.assert('月结对账确认', (await post('statements/' + statementId + '/confirm', {})).ok)
+    await rejectBare('已确认', 'MONTHLY_PAYMENT_REQUIRES_STATEMENT')
+    const first = await post('receipts', { ...base, allocations: [
+      { recordId: cashId, amount: 1 }, { statementId, amount: 2, itemAllocations: [{ recordId: monthlyId, amount: 2 }] },
+    ] })
+    const second = await post(continuation, { allocations: [{ statementId, amount: 3 }] })
+    log.assert('现结与合法月结自选明细可同批，继续按对账单顺序核清', first.status === 201 && second.status === 200
+      && first.data.data.balance === 0 && second.data.data.balance === 0)
+    const links = await rows('SELECT record_id,statement_id,amount FROM payment_entries WHERE record_id IN (?) ORDER BY id', ids)
+    log.assert('现结无对账单，两笔月结都指向原对账单', isDeepStrictEqual(
+      links.map(r => [Number(r.record_id), r.statement_id == null ? null : Number(r.statement_id), Number(r.amount)]),
+      [[cashId, null, 1], [monthlyId, statementId, 2], [monthlyId, statementId, 3]]))
+    const settled = await post('receipts', { ...base, allocations: [{ recordId: monthlyId, amount: 1 }] })
+    log.assert('已结清账款保留原拒绝原因', settled.status === 400 && /已结清/.test(settled.data.message))
+    // 仅合成旧版本成功回执。模拟历史按账款请求重送，不能把回放当成本次重新核销。
+    const oldBody = { ...base, allocations: [{ recordId: cashId, amount: 1 }, { recordId: monthlyId, amount: 2 }] }
+    const beforeReplay = await snapshot()
+    for (const [path, action, suffix, body, result] of [
+      ['receipts', 'payment.receipt.create', creationFingerprint(oldBody), oldBody, first],
+      [continuation, 'payment.receipt.settle', receiptId, { allocations: [{ recordId: monthlyId, amount: 3 }] }, second],
+    ]) {
+      for (const originalAction of [action, action + '.' + suffix]) {
+        const key = randomRef('KEY')
+        const original = result.data.data
+        await pool.query('INSERT INTO operation_requests (request_key,action,user_id,status,response_json,resource_type,resource_id) VALUES (?,?,?,1,?,?,?)',
+          [key, originalAction, userId, JSON.stringify(original), 'payment_receipt', original.id])
+        const replay = await post(path, body, key)
+        log.assert(action + ' 旧成功键仅返回原回执', replay.status === result.status
+          && isDeepStrictEqual(replay.data.data, original) && isDeepStrictEqual(await snapshot(), beforeReplay))
+      }
+    }
+  }
+}
+
 async function scenarioMonthlyPayableConfirmation(ctx, log, adminToken) {
   log.section('月结应付财务确认：后端权限与重复确认')
   const { http, pool } = ctx
@@ -1347,6 +1428,7 @@ async function main() {
     await scenarioMonthlyPayableConfirmation(ctx, log, token)
     await scenarioIdempotency(ctx, log, token, accountId)
     await scenarioStatement(ctx, log, token, accountId)
+    await scenarioMonthlyReceiptRoute(ctx, log, token, accountId, Number(user.id))
     await scenarioStatementProjection(ctx, log, token)
     await scenarioSettlementSnapshot(ctx, log, token)
     await scenarioExpenseClaim(ctx, log, token, approverToken, accountId, Number(user?.id))

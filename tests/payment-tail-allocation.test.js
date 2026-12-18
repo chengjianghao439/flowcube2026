@@ -98,6 +98,51 @@ for (const amount of ['12.3400', '0.0100', '9999999999.9900']) {
     assert.deepEqual(Array.from(f.settled()), [amount, '0.0000', 3, 91])
   })
 }
+for (const type of [1, 2]) {
+  for (const settlement of [2, '2']) {
+    test(`direct allocation checks monthly snapshot ${JSON.stringify(settlement)} on the locked record (type=${type})`, async () => {
+      const f = fixture(['20.0000'], '20.0000')
+      f.receipt.type = type
+      const row = f.records.get(1)
+      Object.assign(row, { type, confirm_status: 1, settlement_type: settlement })
+      const before = { ...row }
+      await assert.rejects(service().applyAllocations(f.conn, f.receipt, [{ recordId: 1, amount: 1 }], {}),
+        { statusCode: 409, code: 'MONTHLY_PAYMENT_REQUIRES_STATEMENT', message: '月结账款请通过对账单核销付款' })
+      assert.deepEqual(row, before)
+      assert.equal(f.entries.length, 0)
+      assert.equal(f.settled(), undefined)
+    })
+  }
+}
+
+test('direct allocation keeps cash and missing legacy snapshots compatible', async () => {
+  for (const settlement_type of [1, '1', undefined, null]) {
+    const f = fixture(['1.0000'], '1.0000')
+    f.records.get(1).settlement_type = settlement_type
+    const result = await service().applyAllocations(f.conn, f.receipt, [{ recordId: 1, amount: 1 }], {})
+    assert.equal(result.receiptBalance, 0)
+    assert.equal(f.entries.length, 1)
+  }
+})
+
+test('monthly direct allocation keeps pre-existing validation errors', async () => {
+  for (const [row, statusCode, message] of [
+    [{ type: 1 }, 400, /类型不符/],
+    [{ party_name: 'other' }, 400, /往来方/],
+    [{ status: 3 }, 400, /已结清/],
+    [{ type: 1, confirm_status: 0 }, 409, /尚未财务确认/],
+    [{ balance: '0.9000' }, 400, /超出其余额/],
+    [{ paid_amount: '0.0001' }, 409, /分/],
+  ]) {
+    const f = fixture(['2.0000'], '2.0000')
+    if (row.confirm_status === 0) f.receipt.type = 1
+    Object.assign(f.records.get(1), row, { settlement_type: 2 })
+    await assert.rejects(service().applyAllocations(f.conn, f.receipt, [{ recordId: 1, amount: 1 }], {}),
+      { statusCode, message })
+    assert.equal(f.entries.length, 0)
+  }
+})
+
 test('actual allocation sums original .1/.2/.01 exact cent values to .31', async () => {
   const balances=['0.1000','0.2000','0.0100'],f=fixture(balances,'0.3100')
   const result=await service().applyAllocations(f.conn,f.receipt,balances.map((b,i)=>({recordId:i+1,amount:Number(b)})).reverse(),{})

@@ -321,6 +321,10 @@ async function applyAllocations(conn, receipt, allocations, operator, expectedTa
     }
 
     await assertAllocationParty(conn, record.id, receipt)
+    // 与按单登记一致，按已锁账款的结算快照判定。仅经对账单展开的分配带有 statementId。
+    if (!alloc.statementId && Number(record.settlement_type) === SETTLEMENT_TYPE.MONTHLY) {
+      throw new AppError('月结账款请通过对账单核销付款', 409, 'MONTHLY_PAYMENT_REQUIRES_STATEMENT')
+    }
     const newPaid = moneyUnits(record.paid_amount) + allocUnits
     const newBalance = moneyUnits(record.total_amount) - newPaid
     const newStatus = newBalance <= 0n ? 3 : 2

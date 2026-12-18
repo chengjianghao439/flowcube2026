@@ -529,7 +529,17 @@ async function main() {
     const [centAR]=await q('SELECT id FROM payment_records WHERE type=2 AND order_id=?',[centSale.id])
     fixture.account=await http('/finance/accounts',{name:ref,type:2,openingBalance:0},{expect:201})
     const today=require('../backend/src/utils/backendTime').beijingTodayYmd()
-    await http('/payments/receipts',{type:2,partyName:ref,amount:0.01,paymentDate:today,accountId:fixture.account.id,allocations:[{recordId:Number(centAR.id),amount:0.01}]},{expect:201})
+    // 此客户使用月结默认值，两条一分退货链都要经真实对账、确认和核销。
+    async function collectMonthlyCent(recordId) {
+      const party = { type: 2, partyName: ref, partyId: fixture.customerId }
+      const statement = await http('/payments/statements', { ...party, recordIds: [recordId] }, { expect: 201 })
+      await http(`/payments/statements/${statement.id}/confirm`, {})
+      const paid = await http('/payments/receipts', { ...party, amount: 0.01, paymentDate: today,
+        accountId: fixture.account.id, allocations: [{ statementId: statement.id, amount: 0.01 }] }, { expect: 201 })
+      const [entry] = await q('SELECT record_id,statement_id,amount FROM payment_entries WHERE receipt_id=?', [paid.id])
+      assert.deepEqual([Number(entry.record_id), Number(entry.statement_id), Number(entry.amount)], [recordId, statement.id, 0.01])
+    }
+    await collectMonthlyCent(Number(centAR.id))
     let paidCent=true
     const centSource=(await sourceRead(centSale.orderNo)).items[0]
     async function prepareCentReturn(){
@@ -678,7 +688,7 @@ async function main() {
     const discountedSR=await sourceCreate({customerId:fixture.customerId,customerName:ref,warehouseId:fixture.warehouseId,warehouseName:ref,saleOrderId:discounted.id,saleOrderNo:discounted.orderNo,commercialModel:'kit-v1',expectedRevision:closeTail?2:1,items:discountedSources.items.map(i=>({...i,quantity:i.remainingQty})),operator:operator(),requestKey:randomUUID()})
     if(closeTail){
       const [tailAR]=await q('SELECT id FROM payment_records WHERE type=2 AND order_id=?',[discounted.id])
-      await http('/payments/receipts',{type:2,partyName:ref,amount:.01,paymentDate:today,accountId:fixture.account.id,allocations:[{recordId:Number(tailAR.id),amount:.01}]},{expect:201})
+      await collectMonthlyCent(Number(tailAR.id))
       const tailRefund=await http('/refunds',{saleOrderId:discounted.id,amount:.01,accountId:fixture.account.id,refundDate:today,remark:ref})
       await q('UPDATE sys_users SET allow_self_approve=1 WHERE id=?',[fixture.userId])
       try{
