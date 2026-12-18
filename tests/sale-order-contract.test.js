@@ -258,3 +258,38 @@ test('销售空仓范围覆盖列表、总数和状态，未限仓只按原条�
     assert.deepEqual(structuredClone(data.statusCounts), {})
   }
 })
+
+for (const focus of [null, 'pending']) {
+  test('销售' + (focus ? '待办' : '普通') + '列表在同一条 SQL 内先按完整范围分页，再按本页 ID 关联并稳定排序', async () => {
+    const { calls, svc } = saleListFixture({
+      pageRows: [
+        { id: 17, status: 1, total_amount: 20, receivable_balance: '8.50', warehouse_task_id: 14 },
+        { id: 13, status: 1, total_amount: 12 },
+      ],
+      total: 6,
+    })
+    const data = await svc.findAll({
+      page: 3, pageSize: 2, status: 1, customerId: 8, warehouseId: 4,
+      scopeWarehouseIds: [3, 4], focus,
+    })
+    assert.equal(calls.length, 4, '状态统计、单条分页、批量明细聚合、总数')
+    const [, page, aggregation, count] = calls
+    const slice = page.sql.match(/ FROM \( *SELECT so\.id FROM sale_orders so WHERE (.+?) ORDER BY (.+?) LIMIT \? OFFSET \? *\) page_ids (?:INNER )?JOIN sale_orders so ON so\.id = page_ids\.id /)
+    assert.ok(slice, '只能在取得有界订单 ID 后关联快照、任务、应收与客户')
+    const [, where, order] = slice
+    assert.equal(where, count.sql.split(' FROM sale_orders so WHERE ')[1])
+    assert.deepEqual(page.params, [8, 4, [3, 4], [3, 4], 1, 2, 4])
+    assert.equal((page.sql.match(/\?/g) || []).length, page.params.length)
+    const afterPage = page.sql.slice(slice.index + slice[0].length)
+    for (const table of ['sale_ordinary_return_bases', 'warehouse_tasks', 'payment_records', 'sale_customers']) {
+      assert.ok(afterPage.includes('LEFT JOIN ' + table + ' '), table)
+    }
+    assert.ok(afterPage.endsWith(' ORDER BY ' + order), '外层重排须保留内层完整顺序和同时间 ID 决胜顺序')
+    if (focus) assert.match(order, /^CASE WHEN EXISTS .*focus_task.*THEN 0 WHEN EXISTS .*focus_credit.*THEN 1 ELSE 2 END, so\.created_at ASC,so\.id ASC$/)
+    else assert.equal(order, 'so.created_at DESC,so.id DESC')
+    assert.deepEqual(aggregation.params, [[17, 13]])
+    assert.deepEqual(structuredClone(data.list.map(row => row.id)), [17, 13])
+    assert.equal(data.list[0].receivableBalance, 8.5)
+    assert.equal(data.list[0].taskId, 14)
+  })
+}

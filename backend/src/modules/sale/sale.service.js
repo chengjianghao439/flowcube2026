@@ -288,17 +288,21 @@ async function findAll({ page=1, pageSize=20, keyword='', status=null, productId
   const statusCounts = Object.fromEntries(statusRows.map(r => [String(r.status), Number(r.count)]))
   const filteredWhere = status ? `${where} AND so.status=?` : where
   const filteredParams = status ? [...params, status] : params
-  // 两段式列表查询（性能）：itemAggJoin 是对整张 sale_order_items 的全量 GROUP BY 派生表，
-  // 直接 LEFT JOIN 时每翻一页都全表重建一次。改为先分页取本页订单 id，再对
-  // 本页 id 做 IN 聚合，明细表走 idx_order_id，翻页成本与数据总量解耦。
+  // 所有筛选和排序只依赖订单及其 EXISTS 子查询。先分页取 ID，再在同一条 SQL 内
+  // 回表关联唯一的快照、最近任务、应收和客户，避免全量宽行参与排序。
+  // 派生表的顺序不保证传到外层，须按同一规则重排本页。明细仍按本页 ID 批量聚合。
   const [pageRows] = await pool.query(
     `SELECT so.*, ${warehouseTaskProjection}, ${paymentProjection}, ${frozenAmountColumns()}
-     FROM sale_orders so
+     FROM (
+       SELECT so.id FROM sale_orders so
+       WHERE ${filteredWhere}
+       ORDER BY ${orderSql} LIMIT ? OFFSET ?
+     ) page_ids
+     INNER JOIN sale_orders so ON so.id = page_ids.id
      ${frozenAmountJoin()}
      ${latestWarehouseTaskJoin}
      ${paymentJoin}
-     WHERE ${filteredWhere}
-     ORDER BY ${orderSql} LIMIT ? OFFSET ?`,
+     ORDER BY ${orderSql}`,
     [...filteredParams, ps, offset],
   )
   const pageIds = pageRows.map(r => r.id)

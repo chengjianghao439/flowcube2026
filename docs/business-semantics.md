@@ -44,6 +44,10 @@
 - **上架推荐三层优先级（`inbound-tasks.suggestion.js`）**：`getPutawaySuggestion` 升级为「① 本仓商品绑定货架/库位（主位优先，细化库位直推、整架绑定展开该货架下启用库位且优先同品聚集→空库位）→ ② 同商品已有在库库位（`same_product`）→ ③ 本仓空库位（`empty_location`）」；哪怕商品当前零库存，首次入库或断货补货上架仍能精准指路，扫码偏离仍走既有「连扫两次确认 + `deviatedFromSuggestion` 留痕」软引导。
 - **按商品找货与货架反查（`inventory.service.js`）**：`queryByProductKeyword` 改为以 `product_items` 为主体检索（支持 `P…`/商品条码/编码/货号/名称，零库存商品亦可查到本仓绑定货架/库位），返回 `bindings`、`totalQty`、`availableQty`、`lockedQty` 与在库容器明细；新增 `GET /api/inventory/query-by-rack` 支持扫货架码（`H…`/`RCK…`/编码）查看已绑商品与该货架全部在库容器；`queryByBarcode` 同步附带 `productBindings`。
 
+## 销售列表分页
+
+销售列表先在同一个 SQL 语句中按整单仓库范围、查询条件和状态筛出本页订单 ID，再关联本页的成交依据、最近任务、应收与客户信息。明细只汇总本页，列表总数和状态分布仍按各自完整范围计算。普通列表按创建时间和 ID 倒序。待办保留任务申请、授信待办及其他订单的优先顺序，同档按创建时间和 ID 正序。关联后再使用相同排序，避免同一时间的订单在翻页时重复或缺失。
+
 ## 执行期单任务改单的数量、金额与申请回放
 
 普通销售单分批或多仓派发后，通过 `POST /api/sale/:id/adjustment-requests` 指定 `targetTaskId` 申请调整单个任务。PDA 只核查现场能否截停，ERP 依据可截停回报确认，执行期直调 `PUT /api/sale/:id/adjust` 仍被拒绝。以下规则也适用于旧客户端的单任务申请。
