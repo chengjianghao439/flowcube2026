@@ -227,7 +227,7 @@ async function submitAdjustmentRequest(saleOrderId, input, helpers) {
     const orderRow = await lockStatusRow(conn, {
       table: 'sale_orders',
       id,
-      columns: 'id, order_no, status, task_id, task_no, warehouse_id, warehouse_name, customer_id, customer_name, total_amount, discount_amount, commercial_model, commercial_revision, disposal_handling_link_id, carrier_id, carrier, freight_type, shipping_product, receiver_name, receiver_phone, receiver_address, remark',
+      columns: 'id, order_no, status, task_id, task_no, warehouse_id, warehouse_name, customer_id, customer_name, total_amount, discount_amount, cash_policy, commercial_model, commercial_revision, disposal_handling_link_id, carrier_id, carrier, freight_type, shipping_product, receiver_name, receiver_phone, receiver_address, remark',
       entityName: '销售单',
     })
     assertInScope(scopeWarehouseIds, orderRow.warehouse_id, '销售单')
@@ -355,10 +355,10 @@ async function submitAdjustmentRequest(saleOrderId, input, helpers) {
     const plan = targetTaskId == null ? null : planSingleTaskAdjustment({
       orderRow, taskRow, folded, taskItemRows, saleItemRows: oldItemRows,
     })
-    if (plan) await assertTaskPlanCanShip(conn, orderRow, oldItemRows, plan)
+    const frozenAmounts = plan && await assertTaskPlanCanShip(conn, orderRow, oldItemRows, plan)
     const newTotal = plan?.total ?? (commercial ? commercial.total : cashNumber(sumCashCents(folded.map(i => i.amount))))
     assertDiscountWithinTotal(orderRow.discount_amount, newTotal)
-    await assertCreditForAdjustedOrder(conn, { orderRow, newTotal, operator })
+    await assertCreditForAdjustedOrder(conn, { orderRow, newTotal, frozenAmounts, operator })
 
     const diffSnapshot = buildDiffSnapshot(plan?.oldTaskRows ?? oldItemRows, folded, {
       oldTotal: Number(orderRow.total_amount),

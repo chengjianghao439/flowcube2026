@@ -59,7 +59,9 @@ function adjustmentFixture({
   taskWarehouse = 1, lineWarehouse = taskWarehouse, requestWarehouse = taskWarehouse,
   discount = 0, legacy = false, taskParts = [4], extraLines = [], frozen = null,
 } = {}) {
-  const order = { id: 77, warehouse_id: 1, customer_id: 11, status: 3, task_id: 8, total_amount: 100, discount_amount: discount }
+  const order = { id: 77, warehouse_id: 1, customer_id: 11, status: 3, task_id: 8, total_amount: 100, discount_amount: discount,
+    cash_policy: frozen ? 'cash-cents-v1' : null }
+  const creditAmounts = []
   const task = { id: 8, warehouse_id: taskWarehouse, sale_order_id: 77, status: 2 }
   const line = { id: 51, order_id: 77, warehouse_id: lineWarehouse, product_id: 42, product_name: '合成商品', unit: '件',
     unit_price: 10, quantity: 10, shipped_qty: 6, dispatched_qty: 10, amount: 100 }
@@ -112,7 +114,7 @@ function adjustmentFixture({
     const mod = { exports: {} }
     const resolve = name => {
       if (Object.hasOwn(deps, name)) return deps[name]
-      if (name === './sale.ordinary-return-money') return realRequire(name)
+      if (name === './sale.ordinary-return-money' || name === './sale.frozen-amounts') return realRequire(name)
       if (/^(?:node:crypto|\.\/AppError|\.\/sale\.(contracts|shipping-quantity|edit-baseline)|\.\.\/\.\.\/(?:utils\/(AppError|warehouseScope|saleDocumentScope|unitConversion|cashMoney)|constants\/\w+))$/.test(name)) return realRequire(name)
       return {}
     }
@@ -121,7 +123,10 @@ function adjustmentFixture({
   }
   deps['../../utils/operationRequest'] = load('utils/operationRequest')
   deps['./sale.adjust-command'] = { ...load('modules/sale/sale.adjust-command'),
-    assertCreditForAdjustedOrder: async (_, { newTotal }) => events.push('credit:' + newTotal) }
+    assertCreditForAdjustedOrder: async (_, { newTotal, frozenAmounts }) => {
+      creditAmounts.push(frozenAmounts)
+      events.push('credit:' + newTotal)
+    } }
   const service = load('modules/sale/sale.adjustment-requests')
   const options = (action, scopeWarehouseIds = [1]) => ({ scopeWarehouseIds, requestKey: action, operator: { userId: 9 } })
   const submit = (quantity, warehouseId = taskWarehouse, extra = {}) => service.submitAdjustmentRequest(order.id, {
@@ -129,7 +134,7 @@ function adjustmentFixture({
       items: [{ productId: 42, productCode: 'P', productName: '合成商品', unit: '件', unitPrice: 10, quantity, warehouseId }] }),
     ...options(null, [1, 2]), ...extra,
   }, { hydrateSaleInput: async (_, input) => input, assertNoDuplicateSaleItemLines() {} })
-  return { service, events, submit, options }
+  return { service, events, submit, options, creditAmounts }
 }
 
 test('单任务申请按剩余 4 件计算差异，按含已发 6 件的整单金额校验授信和折扣', async () => {
@@ -254,4 +259,20 @@ test('3C 契约：迁移 321/324 幂等且报缺纯记录不挂起订单，专�
   const shipSrc = fs.readFileSync(path.join(ROOT, 'backend/src/modules/warehouse-tasks/warehouse-tasks.ship.js'), 'utf8')
   assert.ok(!pickSrc.includes('WAREHOUSE_TASK_SHORTAGE_PENDING'), '拣货推进不再因现场异常记录而挂起')
   assert.ok(!shipSrc.includes('WAREHOUSE_TASK_SHORTAGE_PENDING'), '出库确认不再因现场异常记录而挂起')
+})
+
+test('首发后改单按全部原行预算计算用信，未改单仓的金额保留且原折扣仍可原样传入', async () => {
+  const first = { id: 51, productId: 42, warehouseId: 1, unitPrice: '10.00000000', quantity: '10.00', amount: '100.00' }
+  const second = { ...first, id: 52, warehouseId: 2, quantity: '5.00', amount: '50.00' }
+  const frozen = { order_id: 77, basis_origin: 'first_real_ship', gross_basis: '150.00', discount_basis: '3.00',
+    net_basis: '147.00', source_snapshot: JSON.stringify({version:2,items:[first,second]}) }
+  const extraLines = [{ id:52, order_id:77, warehouse_id:2, product_id:42, quantity:5, amount:50, shipped_qty:2, unit_price:10 }]
+  const f = adjustmentFixture({ frozen, discount:3, extraLines })
+  const result = await f.submit(3)
+  assert.equal(result.diffSnapshot.newTotal,140)
+  assert.deepEqual(f.events,['credit:140','insert','pause','commit'])
+  assert.deepEqual({...f.creditAmounts[0]},{before:147,after:137.2})
+  const historical = adjustmentFixture({ discount:3, extraLines })
+  await historical.submit(3)
+  assert.equal(historical.creditAmounts[0],undefined)
 })

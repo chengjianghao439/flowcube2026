@@ -122,6 +122,7 @@ async function assertFrozenAdjustment(conn, orderId, updates, hasInserts) {
   })) {
     throw new AppError('首批已发货，请沿用原商品、仓库和单价，累计数量不能超过原成交量。新增需求请另开销售单', 409, 'SALE_ADJUSTMENT_FROZEN_SOURCE_CONFLICT')
   }
+  return basis
 }
 async function assertLegacyProof(conn, orderId) {
   const [closed] = await conn.query("SELECT id FROM sale_order_events WHERE sale_order_id=? AND event_type='partial_ship_closed' LIMIT 1 FOR SHARE", [orderId])

@@ -7,12 +7,12 @@ const root = path.resolve(__dirname, '..')
 const AppError = require('../backend/src/utils/AppError')
 const contracts = require('../backend/src/modules/sale/sale.contracts')
 
-function shipping(approved = null) {
+function shipping(approved = null, frozenNet = null, onApproval = () => {}) {
   const sandbox = { module: { exports: {} }, require: name => {
     if (name === '../../utils/AppError') return AppError
-    if (name === '../../utils/creditExposure') return { getCustomerCreditUsed: async () => 0, hasCreditOverridePermission: async () => true }
+    if (name === '../../utils/creditExposure') return { getSaleCreditExposure: async () => ({ used: 0, thisAmount: frozenNet }), hasCreditOverridePermission: async () => true }
     if (name === './sale.contracts') return contracts
-    if (name === '../credit-overrides/credit-overrides.service') return { hasApprovedOverride: async () => approved }
+    if (name === '../credit-overrides/credit-overrides.service') return { hasApprovedOverride: async (_id, info) => { onApproval(info); return approved } }
     return {}
   } }
   vm.runInNewContext(fs.readFileSync(path.join(root, 'backend/src/modules/sale/sale.credit.js'), 'utf8'), sandbox)
@@ -67,4 +67,21 @@ test('审批锁后读取当前实例及节点，避免等待订单锁后仍用�
   const got = await sandbox.module.exports.getActiveInstanceByBiz(conn, { bizType: 'sale_credit_override', bizId: 11, currentRead: true })
   assert.equal(got.tasks[0].id, 72)
   assert.ok(queries.every(sql => sql.endsWith(' FOR SHARE')))
+})
+
+test('已发后同单继续派发按冻结金额扣除已收，核审批按整单冻结金额，未授信批准不能直放', async () => {
+  const seen = []
+  const own = { id: 11, customer_id: 7, total_amount: 180, discount_amount: 3 }
+  const current = paid => ({ query: async sql => {
+    if (sql.includes('sale_customers')) return [[{ id: 7, credit_limit: 157.20 }]]
+    if (sql.includes('payment_records')) return [[{ paid_amount: paid }]]
+    throw Error('Unexpected SQL: ' + sql)
+  } })
+  const issue = (approval, paid) => shipping(approval,177.3,info=>seen.push(info))(current(paid),7,177,{ userId:9 },11,{orderRow:own})
+  await assert.rejects(issue(null,20),{code:'CREDIT_LIMIT_EXCEEDED'})
+  assert.equal(seen[0].thisAmount,177.3)
+  assert.equal(seen[0].overAmount,0.10)
+  assert.equal((await issue(91,20)).approvedOverrideId,91)
+  assert.equal(await issue(null,20.10),null)
+  assert.equal(seen.length,2)
 })

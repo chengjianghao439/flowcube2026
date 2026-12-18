@@ -471,6 +471,14 @@ async function scenarioCrossLayerPartialPicks(log, ctx, token) {
   log.assert('改单余量完成拣货、分拣、复核、装箱和出库，实存15、有效预占及绑定归零',
     stages.every(r => r.ok) && done.quantity === 15 && done.reserved === 0 && done.ledger === 0 && done.bound === 0,
     JSON.stringify({ stages: stages.map(r => r.data?.message), done }))
+  const card = await http.get(`/api/sale/${saleId}`, { token })
+  const page = await http.get(`/api/sale?keyword=${encodeURIComponent(card.data?.data?.orderNo || '')}`, { token })
+  const listed = page.data?.data?.list?.find(row => Number(row.id) === saleId)
+  const amountsOnly = row => row?.frozenNetAmount === 30 && row.shippedNetAmount === 30 && row.unshippedNetAmount === 0
+    && !Object.hasOwn(row, '_frozenAmount') && !Object.hasOwn(row, 'source_snapshot')
+  log.assert('改单余量出库后列表、详情一致展示应计与已发30元，未发归零且不下发原始成交快照',
+    card.ok && page.ok && amountsOnly(card.data.data) && amountsOnly(listed),
+    JSON.stringify({ detailStatus: card.status, listStatus: page.status, listed: Boolean(listed) }))
 }
 
 async function scenarioSharedReservation(log, ctx, token, mode) {

@@ -28,7 +28,8 @@ const { round2 } = require('../../utils/unitConversion')  // 金额仍保留原�
 const { normalizeFixedSaleItems, originalSaleItems, legacyPreviewGroups } = require('./sale.shipping-quantity')
 const { assertQtyPrecision, loadQtyPolicies } = require('../../utils/qtyPrecision')  // 商品级数量精度开关（迁移 254）
 const { lockStatusRow, compareAndSetStatus } = require('../../utils/statusTransition')
-const { getCustomerCreditUsed } = require('../../utils/creditExposure')
+const { getSaleCreditExposure } = require('../../utils/creditExposure')
+const { frozenAmountColumns, frozenAmountJoin, viewFrozenAmounts } = require('./sale.frozen-amounts')
 const creditOverrideSvc = require('../credit-overrides/credit-overrides.service')
 const { assertCreditWithinLimit } = require('./sale.credit')
 const { assertStatusAction } = require('../../constants/documentStatusRules')
@@ -291,8 +292,9 @@ async function findAll({ page=1, pageSize=20, keyword='', status=null, productId
   // 直接 LEFT JOIN 时每翻一页都全表重建一次。改为先分页取本页订单 id，再对
   // 本页 id 做 IN 聚合，明细表走 idx_order_id，翻页成本与数据总量解耦。
   const [pageRows] = await pool.query(
-    `SELECT so.*, ${warehouseTaskProjection}, ${paymentProjection}
+    `SELECT so.*, ${warehouseTaskProjection}, ${paymentProjection}, ${frozenAmountColumns()}
      FROM sale_orders so
+     ${frozenAmountJoin()}
      ${latestWarehouseTaskJoin}
      ${paymentJoin}
      WHERE ${filteredWhere}
@@ -317,7 +319,7 @@ async function findAll({ page=1, pageSize=20, keyword='', status=null, productId
   const rows = pageRows.map(r => ({ ...r, ...(aggMap.get(r.id) || {}) }))
   const [[{total}]] = await pool.query(`SELECT COUNT(*) AS total FROM sale_orders so WHERE ${filteredWhere}`, filteredParams)
   const presentation = await loadSalePresentation(pool, pageIds)
-  return { list:rows.map(r => ({ ...fmt(r), ...presentation.get(Number(r.id)) })), statusCounts, pagination: { page: currentPage, pageSize: ps, total } }
+  return { list:rows.map(r => ({ ...fmt(r), ...viewFrozenAmounts(r), ...presentation.get(Number(r.id)) })), statusCounts, pagination: { page: currentPage, pageSize: ps, total } }
 }
 
 async function findById(id, scopeWarehouseIds = null, closurePermissions = null) {
@@ -646,8 +648,9 @@ async function getReservePreview(id, scopeWarehouseIds = null) {
     )
     if (cust && cust.credit_limit != null) {
       const limit = Number(cust.credit_limit)
-      const thisOrder = getNetOrderAmount(orderRow.total_amount, orderRow.discount_amount)
-      const used = await getCustomerCreditUsed(pool, orderRow.customer_id, { excludeSaleOrderId: id })
+      const { used, thisAmount: thisOrder } = await getSaleCreditExposure(
+        pool, orderRow.customer_id, id, getNetOrderAmount(orderRow.total_amount, orderRow.discount_amount),
+      )
       credit = {
         customerId: Number(orderRow.customer_id),
         creditLimit: limit,
@@ -752,8 +755,10 @@ async function reserveStock(id, operator, items = [], { scopeWarehouseIds = null
       [orderRow.customer_id],
     )
     if (cust && cust.credit_limit != null) {
-      const used = await getCustomerCreditUsed(conn, orderRow.customer_id, { excludeSaleOrderId: id }) // 补占时本单已计入敞口，先排除再加回
-      const thisOrder = getNetOrderAmount(orderRow.total_amount, orderRow.discount_amount)
+      // 补占仍排除本单再加回。已发普通单与其它在途单共用冻结成交依据。
+      const { used, thisAmount: thisOrder } = await getSaleCreditExposure(
+        conn, orderRow.customer_id, id, getNetOrderAmount(orderRow.total_amount, orderRow.discount_amount),
+      )
       const limit = Number(cust.credit_limit)
       if (used + thisOrder > limit) {
         const overBy = Math.round((used + thisOrder - limit) * 100) / 100

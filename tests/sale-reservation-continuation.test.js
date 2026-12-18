@@ -18,7 +18,7 @@ const { assertQtyPrecision } = require('../backend/src/utils/qtyPrecision')
 const file = path.resolve(__dirname, '../backend/src/modules/sale/sale.service.js')
 const source = () => fs.readFileSync(file, 'utf8')
 
-function fixture({ status = 3, quantity = 10, reserved = 4, shipped = 4, ledger, allowDecimal = 0, pending = false, fault = false, replay = false, creditLimit = null, creditUsed = 0, code = source() } = {}) {
+function fixture({ status = 3, quantity = 10, reserved = 4, shipped = 4, ledger, allowDecimal = 0, pending = false, fault = false, replay = false, creditLimit = null, creditUsed = 0, frozenNet = null, code = source() } = {}) {
   const order = { id: 9, order_no: '合成续量单', status, customer_id: 5, warehouse_id: 2, total_amount: 200, discount_amount: 0 }
   const item = { id: 19, order_id: 9, product_id: 7, product_name: '合成商品', warehouse_id: 2, unit: '个', quantity, reserved_qty: reserved, dispatched_qty: reserved, shipped_qty: shipped }
   const calls = [], reserves = [], events = []
@@ -64,7 +64,7 @@ function fixture({ status = 3, quantity = 10, reserved = 4, shipped = 4, ledger,
     '../../constants/documentStatusRules': rules,
     '../../constants/saleOrderStatus': { SALE_STATUS },
     '../../constants/settlementType': require('../backend/src/constants/settlementType'),
-    '../../utils/creditExposure': { getCustomerCreditUsed: async (_conn, customerId, options) => { assert.equal(customerId, 5); assert.equal(options.excludeSaleOrderId, 9); return creditUsed }, hasCreditOverridePermission: async () => false },
+    '../../utils/creditExposure': { getSaleCreditExposure: async (_conn, customerId, orderId, nominalNet) => { assert.equal(customerId, 5); assert.equal(orderId, 9); return { used: creditUsed, thisAmount: frozenNet ?? nominalNet } }, hasCreditOverridePermission: async () => false },
     '../credit-overrides/credit-overrides.service': { hasApprovedOverride: async () => null },
     '../../utils/operationRequest': { beginOperationRequest: async () => { calls.push('key'); return { enabled: true, id: 1, replay, responseData: null } }, completeOperationRequest: async () => { calls.push('receipt'); if (fault) throw new Error('合成回执写失败') } },
     '../../utils/expectedStock': { lockExpectedPurchaseOrders: async () => calls.push('PO-X') },
@@ -258,4 +258,15 @@ test('部分释占事件保留本次明细，可按原仓、原单位续占', as
   assert.deepEqual(JSON.parse(payload).released, [{ itemId: 19, qty: 2, warehouseId: 2, unit: '个' }])
   const [batch] = await releaseBatches(f.conn, orderId, [{ id: 11, event_type: eventType, payload_json: payload }], [2])
   assert.ok(canSupplementRelease(batch, [{ id: 19, warehouseId: 2, unit: '个', reserveQty: 2 }]))
+})
+
+test('执行中减量后的补占预检和实占均按冻结金额，原折扣仍是输入字段', async () => {
+  const f = fixture({ creditLimit:197, creditUsed:19.8, frozenNet:177.3 })
+  Object.assign(f.order, { total_amount:180, discount_amount:3 })
+  const {credit} = await f.svc.getReservePreview(9,[2])
+  assert.equal(credit.thisOrder,177.3)
+  assert.equal(credit.willExceed,true)
+  assert.equal(credit.overAmount,0.10)
+  await assert.rejects(reserve(f),{code:'CREDIT_LIMIT_EXCEEDED'})
+  assert.equal(f.reserves.length,0)
 })

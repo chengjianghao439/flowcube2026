@@ -232,3 +232,87 @@ test('重申链保留独立权限：无权或仅审批不能申请，申请权�
     assert.equal((await detail(id)).approvalInvalidReasonCode,'SUPERSEDED')
   } finally { await ctx.pool.query('UPDATE sys_users SET allow_self_approve=0 WHERE id=?',[applicantId]) }
 })
+
+test('普通单先发后减量时单笔与审批批量按冻结净额计剩余用信，已收和已退只影响未清余额', async () => {
+  const { getCustomerCreditUsed, getCustomerCreditUsedForOrders, getSaleCreditExposure } = require('../backend/src/utils/creditExposure')
+  const conn = await ctx.pool.getConnection()
+  try {
+    await conn.beginTransaction()
+    const [customer] = await conn.query("INSERT INTO sale_customers (code,name,credit_limit) VALUES (LEFT(UUID(),30),'合成冻结折扣客户',197)")
+    const customerId = Number(customer.insertId)
+    const orders = []
+    for (const [state,gross,discount] of [[3,180,3],[1,19.8,0]]) {
+      const [order] = await conn.query(
+        `INSERT INTO sale_orders(order_no,customer_id,customer_name,warehouse_id,warehouse_name,status,total_amount,
+          discount_amount,operator_id,operator_name,cash_policy)
+         VALUES(LEFT(UUID(),30),?,'合成冻结折扣客户',?,?,?,?,?,?,'回归','cash-cents-v1')`,
+        [customerId, ctx.warehouse.id, ctx.warehouse.name, state, gross, discount, adminId],
+      )
+      orders.push({ id: Number(order.insertId), customer_id: customerId })
+    }
+    const orderId = orders[0].id
+    const [item] = await conn.query(
+      `INSERT INTO sale_order_items(order_id,product_id,product_code,product_name,unit,warehouse_id,quantity,shipped_qty,unit_price,amount)
+       VALUES(?,?,?,'合成折扣商品','个',?,9,6,20,180)`, [orderId, productId, ref, ctx.warehouse.id],
+    )
+    const snapshot = { version: 2, items: [{ id: Number(item.insertId), productId: Number(productId),
+      warehouseId: Number(ctx.warehouse.id), quantity: '10.00', unitPrice: '20.00000000', amount: '200.00', unit: '个' }] }
+    await conn.query(
+      `INSERT INTO sale_ordinary_return_bases(order_id,gross_basis,discount_basis,net_basis,source_snapshot,basis_origin)
+       VALUES(?,200,3,197,?,'first_real_ship')`, [orderId, JSON.stringify(snapshot)],
+    )
+    await conn.query(
+      `INSERT INTO payment_records(type,order_id,order_no,party_name,total_amount,paid_amount,balance,status)
+       SELECT 2,id,order_no,customer_name,118.20,0,118.20,1 FROM sale_orders WHERE id=?`, [orderId],
+    )
+    let calls = 0
+    const db = { query(...args) { calls++; return conn.query(...args) } }
+    const check = async expected => {
+      calls = 0
+      assert.equal(await getCustomerCreditUsed(db,customerId), expected)
+      assert.equal(calls, 3)
+      assert.deepEqual(await getSaleCreditExposure(db,customerId,orderId,177), { used: 0, thisAmount: 177.3 })
+      assert.equal(calls, 6)
+      const batch = await getCustomerCreditUsedForOrders(db,orders)
+      assert.deepEqual(orders.map(row => batch.get(row.id)), [0,expected])
+      assert.equal(calls, 7)
+    }
+    await check(177.30)
+    // 模拟原应收扣除已退 19.70、再收 20。未发 3 件仍占 59.10，不能用变更后的应收倒推。
+    await conn.query('UPDATE payment_records SET total_amount=98.50,paid_amount=20,balance=78.50,status=2 WHERE type=2 AND order_id=?', [orderId])
+    await check(137.60)
+
+    // 同量和恢复原量保留未发比例的四位精度。数量改变但舍入到分后毛额没变，不能漏掉调整。
+    const { frozenAmountJoin, frozenAmountColumns, readFrozenAmounts } = require('../backend/src/modules/sale/sale.frozen-amounts')
+    const verifyQuantity = async ({ units, ordered, shipped, price, gross, discount, posted, exposure, adjusted }) => {
+      const source = { ...snapshot, items: [{ ...snapshot.items[0], quantity: units, unitPrice: price, amount: gross }] }
+      await conn.query('UPDATE sale_orders SET total_amount=?,discount_amount=? WHERE id=?', [gross,discount,orderId])
+      await conn.query('UPDATE sale_order_items SET quantity=?,shipped_qty=?,unit_price=?,amount=? WHERE id=?',
+        [ordered,shipped,price,gross,item.insertId])
+      await conn.query('UPDATE sale_ordinary_return_bases SET gross_basis=?,discount_basis=?,net_basis=?-?,source_snapshot=? WHERE order_id=?',
+        [gross,discount,gross,discount,JSON.stringify(source),orderId])
+      await conn.query('UPDATE payment_records SET total_amount=?,paid_amount=0,balance=?,status=1 WHERE type=2 AND order_id=?',
+        [posted,posted,orderId])
+      const projection = async adjustedOnly => {
+        const [[row]] = await conn.query(
+          `SELECT so.id,${frozenAmountColumns('so',{adjustedOnly})}
+             FROM sale_orders so ${frozenAmountJoin()} WHERE so.id=?`, [orderId],
+        )
+        return readFrozenAmounts(row)
+      }
+      const full = await projection(false)
+      assert.equal(full.adjusted, adjusted)
+      assert.deepEqual(await projection(true), adjusted ? full : null)
+      assert.equal(await getCustomerCreditUsed(conn, customerId), exposure)
+      const batch = await getCustomerCreditUsedForOrders(conn, orders)
+      assert.deepEqual(orders.map(row => batch.get(row.id)), [0,exposure])
+    }
+    const fine = { units:'100.00', shipped:'50.00', price:'0.001', gross:'0.10', discount:'0', posted:'0.05', exposure:0.1 }
+    await verifyQuantity({ ...fine, ordered:'99.00', adjusted:true })
+    await verifyQuantity({ ...fine, ordered:'100.00', adjusted:false })
+    await verifyQuantity({ units:'3.00', ordered:'3.00', shipped:'1.00', price:'1', gross:'3.00', discount:'0.02',
+      posted:'0.99', exposure:2.9767, adjusted:false })
+  } finally {
+    try { await conn.rollback() } finally { conn.release() }
+  }
+})

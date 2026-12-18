@@ -7,6 +7,8 @@
  */
 const { decimalUnits, halfUp } = require('../modules/accounting/voucher-sale-money')
 const { moneyNumber } = require('./decimalMoney')
+const { cashNumber, cashText } = require('./cashMoney')
+const { frozenAmountColumns, frozenAmountJoin, readFrozenAmounts } = require('../modules/sale/sale.frozen-amounts')
 
 // 折扣按未发比例分摊时，MySQL 的 DECIMAL 结果可能超过四位小数。
 // 保留 DECIMAL 的全部小数位，合计、抵减及排除本单后统一取四位。
@@ -20,9 +22,25 @@ function usedAmount(units) {
   return units > 0n ? moneyNumber(halfUp(units, FOUR_PLACES)) : 0
 }
 
-async function getCustomerCreditUsed(conn, customerId, { excludeSaleOrderId = null } = {}) {
+// Keep the unfrozen / legacy DECIMAL calculation intact. For a frozen order, the two cash
+// endpoints are computed from the same order and item snapshot in this query, with no N+1.
+const openOrders = `SELECT so.customer_id, so.id AS order_id,
+       CASE WHEN so.total_amount > 0 THEN GREATEST(0,
+         (so.total_amount - COALESCE(so.discount_amount, 0))
+         * COALESCE((SELECT SUM(GREATEST(0, soi.quantity - soi.shipped_qty) * soi.unit_price)
+                       FROM sale_order_items soi WHERE soi.order_id = so.id), 0)
+         / so.total_amount) ELSE 0 END AS used_open,
+       ${frozenAmountColumns('so', { adjustedOnly: true })}
+     FROM sale_orders so ${frozenAmountJoin()}
+     WHERE so.status IN (2,3,6) AND so.deleted_at IS NULL`
+
+function openUnits(amounts, fallback) {
+  // A partial shipment alone must not round an existing four-place exposure to cents.
+  return exposureUnits(amounts?.adjusted ? cashText(amounts.openCents) : fallback)
+}
+
+async function getSaleCreditExposure(conn, customerId, excludeSaleOrderId, nominalNet) {
   const excludeOrderSql = excludeSaleOrderId != null ? ' AND (pr.order_id IS NULL OR pr.order_id <> ?)' : ''
-  const excludeSaleSql = excludeSaleOrderId != null ? ' AND so.id <> ?' : ''
   const params = excludeSaleOrderId != null ? [customerId, Number(excludeSaleOrderId)] : [customerId]
   // (A) 未清应收：payment_records type=2 未付清的 balance（同时覆盖关联销售单应收与带 party_id 的手工应收）
   const [[a]] = await conn.query(
@@ -33,22 +51,20 @@ async function getCustomerCreditUsed(conn, customerId, { excludeSaleOrderId = nu
        AND COALESCE(so.customer_id, pr.party_id) = ?${excludeOrderSql}`,
     params,
   )
-  // (B) 在途敞口：按未发数量占比计算未发净额，避免退货冲减 pr.total_amount 后把已退金额重新算成在途敞口
-  const [[b]] = await conn.query(
-    `SELECT COALESCE(SUM(
-       CASE
-         WHEN so.total_amount > 0 THEN GREATEST(0,
-           (so.total_amount - COALESCE(so.discount_amount, 0))
-           * COALESCE((SELECT SUM(GREATEST(0, soi.quantity - soi.shipped_qty) * soi.unit_price)
-                         FROM sale_order_items soi WHERE soi.order_id = so.id), 0)
-           / so.total_amount)
-         ELSE 0
-       END
-     ), 0) AS used_open
-     FROM sale_orders so
-     WHERE so.customer_id = ? AND so.status IN (2, 3, 6) AND so.deleted_at IS NULL${excludeSaleSql}`,
-    params,
-  )
+  // (B) 只计未发。已退和已收在 A、C 中处理，不能从当前应收倒推发货进度。
+  const [orders] = await conn.query(`${openOrders} AND so.customer_id = ?`, [customerId])
+  let open = 0n
+  let thisAmount = nominalNet
+  for (const order of orders) {
+    if (excludeSaleOrderId != null && Number(order.order_id) === Number(excludeSaleOrderId)) {
+      if (nominalNet !== undefined) {
+        const amounts = readFrozenAmounts(order)
+        if (amounts?.adjusted) thisAmount = cashNumber(amounts.targetCents)
+      }
+      continue
+    }
+    open += openUnits(readFrozenAmounts(order), order.used_open)
+  }
   // (C) 客户未核销预收款余额抵减敞口（含退货转预收的信用余额），结果下限为 0
   const [[adv]] = await conn.query(
     `SELECT COALESCE(SUM(balance), 0) AS advance_credit
@@ -56,36 +72,36 @@ async function getCustomerCreditUsed(conn, customerId, { excludeSaleOrderId = nu
       WHERE type = 2 AND deleted_at IS NULL AND balance > 0 AND party_id = ?`,
     [customerId],
   )
-  return usedAmount(exposureUnits(a.used) + exposureUnits(b.used_open) - exposureUnits(adv?.advance_credit))
+  return { used: usedAmount(exposureUnits(a.used) + open - exposureUnits(adv?.advance_credit)), thisAmount }
+}
+
+async function getCustomerCreditUsed(conn, customerId, { excludeSaleOrderId = null } = {}) {
+  return (await getSaleCreditExposure(conn, customerId, excludeSaleOrderId)).used
 }
 
 // Fixed-size batch for approved-request lists. Same A+B-C source predicates as above.
 async function getCustomerCreditUsedForOrders(db, orders) {
   if (!orders.length) return new Map()
   const customerIds = [...new Set(orders.map(o => Number(o.customer_id)))]
-  const [rows] = await db.query(`SELECT customer_id,order_id,SUM(amount) AS used FROM (
-    SELECT COALESCE(so.customer_id, pr.party_id) AS customer_id, COALESCE(so.id, 0) AS order_id, pr.balance AS amount
+  // One open-order row per order. Separate A/B/C groups keep the one B proof intact even when A exists.
+  const [rows] = await db.query(`SELECT customer_id,order_id,SUM(amount) AS used,ANY_VALUE(_frozenAmount) AS _frozenAmount FROM (
+    SELECT COALESCE(so.customer_id, pr.party_id) AS customer_id, COALESCE(so.id, 0) AS order_id,
+           pr.balance AS amount, NULL AS _frozenAmount, 1 AS source_part
     FROM payment_records pr LEFT JOIN sale_orders so ON so.id=pr.order_id
     WHERE pr.type=2 AND pr.status IN (1,2) AND COALESCE(so.customer_id, pr.party_id) IN (?)
     UNION ALL
-    SELECT so.customer_id, so.id,
-      CASE WHEN so.total_amount > 0 THEN GREATEST(0,
-        (so.total_amount - COALESCE(so.discount_amount, 0))
-        * COALESCE((SELECT SUM(GREATEST(0, soi.quantity - soi.shipped_qty) * soi.unit_price)
-                      FROM sale_order_items soi WHERE soi.order_id = so.id), 0)
-        / so.total_amount) ELSE 0 END
-    FROM sale_orders so
-    WHERE so.customer_id IN (?) AND so.status IN (2,3,6) AND so.deleted_at IS NULL
+    SELECT customer_id,order_id,used_open,_frozenAmount,2 FROM
+      (${openOrders} AND so.customer_id IN (?)) open_sales
     UNION ALL
-    SELECT r.party_id AS customer_id, 0 AS order_id, -r.balance AS amount
+    SELECT r.party_id AS customer_id, 0 AS order_id, -r.balance AS amount, NULL,3
     FROM payment_receipts r
     WHERE r.type=2 AND r.deleted_at IS NULL AND r.balance > 0 AND r.party_id IN (?)
-  ) credit_parts GROUP BY customer_id,order_id`, [customerIds, customerIds, customerIds])
+  ) credit_parts GROUP BY customer_id,order_id,source_part`, [customerIds, customerIds, customerIds])
   const totals = new Map(), own = new Map()
   for (const r of rows) {
-    const amount = exposureUnits(r.used)
+    const amount = openUnits(readFrozenAmounts(r), r.used)
     totals.set(Number(r.customer_id),(totals.get(Number(r.customer_id)) || 0n)+amount)
-    if (Number(r.order_id) > 0) own.set(Number(r.order_id),amount)
+    if (Number(r.order_id) > 0) own.set(Number(r.order_id),(own.get(Number(r.order_id)) || 0n) + amount)
   }
   return new Map(orders.map(o => {
     const net = (totals.get(Number(o.customer_id)) || 0n) - (own.get(Number(o.id)) || 0n)
@@ -93,4 +109,4 @@ async function getCustomerCreditUsedForOrders(db, orders) {
   }))
 }
 
-module.exports = { getCustomerCreditUsed, getCustomerCreditUsedForOrders }
+module.exports = { getCustomerCreditUsed, getCustomerCreditUsedForOrders, getSaleCreditExposure }

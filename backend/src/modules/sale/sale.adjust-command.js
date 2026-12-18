@@ -21,7 +21,8 @@ const { lockStockDimensions } = require('../../engine/containerEngine')
 const { generateDailyCode } = require('../../utils/codeGenerator')
 const { round2 } = require('../../utils/unitConversion')
 const { normalizeFixedSaleItems, originalSaleItems } = require('./sale.shipping-quantity')
-const { assertFrozenAdjustment } = require('./sale.ordinary-return-money')
+const { assertFrozenAdjustment, CASH_POLICY } = require('./sale.ordinary-return-money')
+const { projectedAmounts } = require('./sale.frozen-amounts')
 const { lockStatusRow, compareAndSetStatus } = require('../../utils/statusTransition')
 const { getCustomerCreditUsed } = require('../../utils/creditExposure')
 const { assertStatusAction } = require('../../constants/documentStatusRules')
@@ -35,10 +36,10 @@ const { getNetOrderAmount, assertDiscountWithinTotal } = require('./sale.contrac
 const { assertEditBaseline } = require('./sale.edit-baseline')
 const { captureSaleSnapshot, assertChangeRequest, bindChangeRequest, normalizeReason } = require('../document-activity/document-change-audit')
 
-async function assertCreditForAdjustedOrder(conn, { orderRow, newTotal }) {
+async function assertCreditForAdjustedOrder(conn, { orderRow, newTotal, frozenAmounts }) {
   const id = Number(orderRow.id)
-  const oldNet = getNetOrderAmount(orderRow.total_amount, orderRow.discount_amount)
-  const newNet = getNetOrderAmount(newTotal, orderRow.discount_amount)
+  const oldNet = frozenAmounts?.before ?? getNetOrderAmount(orderRow.total_amount, orderRow.discount_amount)
+  const newNet = frozenAmounts?.after ?? getNetOrderAmount(newTotal, orderRow.discount_amount)
   if (!(newNet > oldNet + 1e-6)) return
   recordLockAcquisition(conn, 'inventory', 'customer')
   const [[cust]] = await conn.query(
@@ -361,7 +362,15 @@ function planSingleTaskAdjustment({ orderRow, taskRow, folded, taskItemRows, sal
 
 async function assertTaskPlanCanShip(conn, orderRow, saleItemRows, plan) {
   if (orderRow.commercial_model === 'kit-v1' || !saleItemRows.some(row => Number(row.shipped_qty) > 0)) return
-  await assertFrozenAdjustment(conn, orderRow.id, plan.nextTaskWhUpdates, plan.nextTaskWhInserts.length > 0)
+  const basis = await assertFrozenAdjustment(conn, orderRow.id, plan.nextTaskWhUpdates, plan.nextTaskWhInserts.length > 0)
+  if (!basis || basis.cashPolicy !== CASH_POLICY || orderRow.cash_policy !== CASH_POLICY) return
+  const changes = new Map(plan.nextTaskWhUpdates.map(row => [row.id, row.quantity]))
+  const removed = new Set(plan.nextTaskWhDeletes)
+  const next = saleItemRows.filter(row => !removed.has(Number(row.id))).map(row => ({
+    ...row, quantity: changes.get(Number(row.id)) ?? row.quantity,
+  }))
+  const net = rows => cashNumber(projectedAmounts(basis, rows, orderRow.warehouse_id).targetCents)
+  return { before: net(saleItemRows), after: net(next) }
 }
 
 async function adjustSingleTaskWithinTransaction(conn, {
@@ -402,9 +411,9 @@ async function adjustSingleTaskWithinTransaction(conn, {
     oldTaskQtyByProduct, newTaskQtyByProduct, nextTaskWhUpdates, nextTaskWhInserts, nextTaskWhDeletes,
   } = plan
   helpers.verifyTaskChange(oldTaskRows, folded, { oldTotal: orderRow.total_amount, newTotal: total })
-  await assertTaskPlanCanShip(conn, orderRow, saleItemRows, plan)
+  const frozenAmounts = await assertTaskPlanCanShip(conn, orderRow, saleItemRows, plan)
   assertDiscountWithinTotal(orderRow.discount_amount, total)
-  await assertCreditForAdjustedOrder(conn, { orderRow, newTotal: total, operator })
+  await assertCreditForAdjustedOrder(conn, { orderRow, newTotal: total, frozenAmounts, operator })
 
   await conn.query('UPDATE sale_orders SET total_amount = ? WHERE id = ?', [total, id])
   if (nextTaskWhDeletes.length) {
@@ -605,7 +614,7 @@ async function executeAdjustmentWithConn(conn, id, input, helpers, { ownsTransac
   normalizeReason(changeReason)
   const orderRow = await lockStatusRow(conn, {
     table: 'sale_orders', id,
-    columns: 'id, order_no, status, task_id, task_no, warehouse_id, warehouse_name, customer_id, total_amount, discount_amount, commercial_model, commercial_revision, disposal_handling_link_id, carrier_id, carrier, freight_type, shipping_product, receiver_name, receiver_phone, receiver_address, remark',
+    columns: 'id, order_no, status, task_id, task_no, warehouse_id, warehouse_name, customer_id, total_amount, discount_amount, cash_policy, commercial_model, commercial_revision, disposal_handling_link_id, carrier_id, carrier, freight_type, shipping_product, receiver_name, receiver_phone, receiver_address, remark',
     entityName: '销售单',
   })
   assertInScope(scopeWarehouseIds, orderRow.warehouse_id, '销售单')

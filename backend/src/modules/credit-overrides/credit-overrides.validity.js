@@ -2,6 +2,7 @@ const AppError = require('../../utils/AppError')
 const policy = require('./credit-overrides.policy')
 const { getNetOrderAmount } = require('../sale/sale.contracts')
 const { getCustomerCreditUsedForOrders } = require('../../utils/creditExposure')
+const { frozenAmountColumns, frozenAmountJoin, viewFrozenAmounts } = require('../sale/sale.frozen-amounts')
 
 // Supersession is an append-only fact: even a cancelled/rejected/deleted newer
 // request must not resurrect an older approval. Original documents/engine/audit
@@ -69,7 +70,8 @@ async function decorate(db, rows) {
   if (!ids.length) return rows
   const [meta] = await db.query(`${APPROVAL_SELECT} WHERE c.id IN (?)`,[ids])
   const orderIds = [...new Set(meta.map(r=>Number(r.sale_order_id)))]
-  const [orders] = await db.query(`SELECT so.*,c.credit_limit AS current_credit_limit FROM sale_orders so
+  const [orders] = await db.query(`SELECT so.*,c.credit_limit AS current_credit_limit,
+    ${frozenAmountColumns('so', { adjustedOnly: true })} FROM sale_orders so ${frozenAmountJoin()}
     LEFT JOIN sale_customers c ON c.id=so.customer_id AND c.deleted_at IS NULL WHERE so.id IN (?)`,[orderIds])
   const [items] = await db.query('SELECT order_id,id,product_id,warehouse_id,unit,quantity,unit_price FROM sale_order_items WHERE order_id IN (?) ORDER BY order_id,id',[orderIds])
   const used = await getCustomerCreditUsedForOrders(db,orders)
@@ -80,7 +82,7 @@ async function decorate(db, rows) {
     if(![2,3].includes(row.status))return row
     const r=byId.get(row.id), order=byOrder.get(Number(r?.sale_order_id)), lines=byItems.get(Number(order?.id)) || []
     if(!r)return row
-    const amount=order?getNetOrderAmount(order.total_amount,order.discount_amount):0
+    const amount=order?(viewFrozenAmounts(order).frozenNetAmount ?? getNetOrderAmount(order.total_amount,order.discount_amount)):0
     const limit=order?.current_credit_limit
     const overAmount=Math.max(0,Math.round(((used.get(Number(order?.id)) || 0)+amount-Number(limit || 0))*100)/100)
     const shared={supersededBy:r.superseded_by?Number(r.superseded_by):null,expiresAt:r.expires_at,

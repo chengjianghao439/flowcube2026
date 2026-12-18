@@ -131,7 +131,9 @@
 
 - **退货与退款解耦（先退货、后转信用余额，自由退款或抵扣）**：销售退货与采购退货执行时允许 `paid_amount > new_total` 不再 409 硬阻断仓库收货/出库；退货按实际合格量冲减账款总额后，超出净额的已收/已付自动留痕为 `excessPaidAmount`（`balance` 夹断至 0），财务可在账款页一键「转客户预收 / 供应商预付余额（`POST /api/payments/:id/convert-excess-to-advance`，零现金流，可抵扣后续订单）」，或发起现金退款（客户退款单强制制单与确认分离，供应商退款放开 `PR status IN (1, 2, 3)` 并修复 `findById` 状态误判）。
 - **采购入库运费去向与严格不含税成本红线**：延续「`avg_cost` 与 `1405 库存商品` 严格按不含税计算、入库运费永不计入商品成本」原则；`inbound_tasks` 新增 `freight_settlement_mode`（`none`/`supplier_ap`/`carrier_pool`/`expense_claim`）与 `freight_payable_id`，选择 `supplier_ap`/`carrier_pool` 且 `freight_amount > 0` 时，上架审核结算同事务自动挂入 `6601` 费用应付，避免运费沦为备注孤岛。
-- **授信敞口与对账投影自洽**：`creditExposure.js` 在途敞口按未发商品数量占比净额计算（不再因部分退货倒涨）并扣减客户未核销预收余额 `payment_receipts.balance`；`sale.shipment-command.js` 与 `logistics.freight.js` 写 `payment_records` 时遵循「对账单→账款」锁序并同事务调用 `refreshSettlement`，消除核销/退款预览 409 死锁。
+- **授信敞口与对账投影自洽**：`creditExposure.js` 对已冻结且变更原行数量的普通分批订单，按冻结成交净额与累计已发净额的差计算在途敞口。未改量等其他订单仍按未发商品的金额占比分摊。合计后扣减客户未核销预收余额 `payment_receipts.balance`；`sale.shipment-command.js` 与 `logistics.freight.js` 写 `payment_records` 时遵循「对账单→账款」锁序并同事务调用 `refreshSettlement`，消除核销/退款预览 409 死锁。
+
+销售列表与详情保留原 `totalAmount` 和 `discountAmount`。可按第二版普通冻结依据核验时，另返回 `frozenNetAmount`（当前数量的成交净额）、`shippedNetAmount`（累计已发成交净额）、`unshippedNetAmount`（前两者之差）。这些数均在退货和回款之前，不能当作待收余额。冻结明细不得出现在响应中，无法核实的历史单据不补零。额度判断不得以损坏的冻结记录推断新授信。见[授信与金额规则](finance-permission-time.md)。
 
 ## 2026-12-05 销售全链路闭环优化（`codex/sale-loop-optimization`）
 

@@ -1,7 +1,7 @@
 'use strict'
 
 const AppError = require('../../utils/AppError')
-const { getCustomerCreditUsed } = require('../../utils/creditExposure')
+const { getSaleCreditExposure } = require('../../utils/creditExposure')
 const creditOverrideSvc = require('../credit-overrides/credit-overrides.service')
 const { getNetOrderAmount, getOutstandingOrderAmount } = require('./sale.contracts')
 
@@ -23,7 +23,7 @@ async function assertCreditWithinLimit(
     [customerId],
   )
   if (!cust || cust.credit_limit == null) return null
-  const used = await getCustomerCreditUsed(conn, customerId, { excludeSaleOrderId })
+  const { used, thisAmount: frozenNet } = await getSaleCreditExposure(conn, customerId, excludeSaleOrderId, null)
   let paidAmount = 0
   if (excludeSaleOrderId != null) {
     const [[receivable]] = await conn.query(
@@ -32,7 +32,7 @@ async function assertCreditWithinLimit(
     )
     paidAmount = Number(receivable?.paid_amount) || 0
   }
-  const thisOrder = getOutstandingOrderAmount(thisOrderAmount, 0, paidAmount)
+  const thisOrder = getOutstandingOrderAmount(frozenNet ?? thisOrderAmount, 0, paidAmount)
   const limit = Number(cust.credit_limit)
   if (used + thisOrder > limit) {
     const overBy = Math.round((used + thisOrder - limit) * 100) / 100
@@ -46,7 +46,7 @@ async function assertCreditWithinLimit(
           order,
           customerId,
           creditLimit: limit,
-          thisAmount: getNetOrderAmount(order.total_amount, order.discount_amount),
+          thisAmount: frozenNet ?? getNetOrderAmount(order.total_amount, order.discount_amount),
           overAmount: overBy,
           explainInvalid: true,
         })

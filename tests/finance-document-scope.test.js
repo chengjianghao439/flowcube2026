@@ -74,7 +74,7 @@ function fixture({ lines = [1, 2], header = 1, replay = false, status = 1, missi
   const creditActions = load('modules/credit-overrides/credit-overrides.actions.js',{'../../config/db':{pool},'../../utils/AppError':AppError,'../../engine/approvalEngine':{},'../../utils/saleDocumentScope':saleScope,'../../utils/operationRequest':{},'./credit-overrides.policy':creditPolicy})
   const creditSvc = load('modules/credit-overrides/credit-overrides.service.js', {
     '../../config/db': { pool }, '../../utils/AppError': AppError, '../../utils/codeGenerator': { async generateDailyCode() { events.push('number'); return 'CO31' } },
-    '../../utils/creditExposure': { async getCustomerCreditUsed() { return 0 } }, '../sale/sale.contracts': { getNetOrderAmount: (total, discount) => total - discount, isApprovedOverrideApplicable: () => true },
+    '../../utils/creditExposure': { async getSaleCreditExposure(_conn, _customerId, _orderId, thisAmount) { return { used: 0, thisAmount } } }, '../sale/sale.contracts': { getNetOrderAmount: (total, discount) => total - discount, isApprovedOverrideApplicable: () => true },
     '../../constants/documentStatusRules': rules, '../../utils/statusTransition': statusTransition,
     '../../utils/pagination': { normalizePagination: ({ page = 1, pageSize = 20 }) => ({ page, pageSize, offset: (page - 1) * pageSize }) },
     '../../utils/saleDocumentScope': saleScope,

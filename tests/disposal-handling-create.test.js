@@ -108,6 +108,7 @@ function fixture(type, options = {}) {
   const saleContracts = load('modules/sale/sale.contracts.js', { '../../utils/cashMoney': require('../backend/src/utils/cashMoney'), zod: { z }, '../../utils/AppError': AppError, '../../utils/qtyPrecision': qty, '../disposal/disposal.handling.contracts': contracts })
   let svc
   if (type === 'sale_order') svc = load('modules/sale/sale.service.js', { ...common,
+    './sale.frozen-amounts': require('../backend/src/modules/sale/sale.frozen-amounts'),
     './sale.format': require('../backend/src/modules/sale/sale.format'),
     './sale.picking-sync': require('../backend/src/modules/sale/sale.picking-sync'),
     '../warehouse-tasks/warehouse-tasks.sorting-bin': { autoAssignAfterCommit() { throw Error('创建销售单不得自动分格') } },
