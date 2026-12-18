@@ -341,6 +341,8 @@ npm run test:permissions
 
 同一份只读报告需要交叉看来源和金额。收货混单按明细检查采购头、商品与实际作业仓，采购退货核对原供方、仓库和明细归属。即使金额一致，也要查看 `inbound_purchase_link`、`purchase_return_source`。取消销售单的残留预占、缺失或已软删任务仍持有实物锁分别见 `active_reservation_state`、`task_lock_leak`。
 
+一致性扫描的实库反例由 `tests/audit-business-consistency.smoke.test.js` 统一从已核验的连接执行。入口和归属检查置于所有写入夹具之前，辅助函数只接收入口传入的连接。修改夹具时须同时复跑 `npm run test:repair-smoke-instance-guard` 的结构与反例检查、`npm run repair:smoke-ephemeral` 的实库验证。
+
 `purchase_payable_projection` 保留原先大于一分的疑点。仅旧单整分、未发现来源冲突时也报告恰好一分差异。缺应付按零比较，未发现差额不代表已验证冻结分摊。若 `expected_amount` 为空，按 `review_reason` 人工核对冻结计价依据（`frozen_cash_basis`）、原单来源（`source_identity`）或历史精度（`legacy_precision`），不可按空值补零。回归在 `npm run repair:smoke-ephemeral` 的专属库执行，含混单、旧单、分摊、批量差异计数与样本上限。
 
 `npm run test:purchase-repair` 检查空采购来源、错行归属和定向修复守卫，已加入 Tests CI 配置；`npm run smoke:purchase-repair` 在同一专用 `flowcube_repair20260908_test` 库验证事务回滚、幂等、库存/应付不变和规范化后真实应付重算，必须与应收专项串行运行。生产只执行已授权的定向修复脚本，不执行这些测试。
