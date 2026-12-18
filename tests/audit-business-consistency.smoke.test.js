@@ -9,6 +9,186 @@ const mysql = require('../backend/node_modules/mysql2/promise')
 const { assertOwnedRepairInstance } = require('./helpers/repairInstanceOwnership')
 const { audit, checks } = require('../backend/scripts/audit-business-consistency.cjs')
 
+async function checkRows(c, name, first, last) {
+  const [rows] = await c.query(checks.find(x => x.id === name).sql)
+  return rows.map(r => Number(r.id)).filter(id => id >= first && id <= last).sort((a, b) => a - b)
+}
+
+async function withFixture(c, run) {
+  // 同连接直接执行原检查 SELECT，避免 audit() 内部另起只读事务提交这些临时业务行。
+  await c.beginTransaction()
+  try { await run() } finally { await c.rollback() }
+}
+
+async function seedPurchase(c) {
+  await c.query(`INSERT INTO purchase_orders
+    (id,order_no,supplier_id,supplier_name,warehouse_id,warehouse_name,operator_id,operator_name,status,total_amount,deleted_at)
+    VALUES (93001,'AUDIT-PO-1',91,'供方',901,'本仓',1,'验收',2,32,NULL),
+           (93002,'AUDIT-PO-2',91,'供方',901,'本仓',1,'验收',2,32,NULL),
+           (93003,'AUDIT-PO-3',91,'供方',901,'本仓',1,'验收',2,32,NOW())`)
+  await c.query(`INSERT INTO purchase_order_items
+    (id,order_id,product_id,product_code,product_name,unit,quantity,unit_price,amount)
+    VALUES (93101,93001,91,'P91','样品','件',4,8,32),(93102,93002,91,'P91','样品','件',4,8,32),
+           (93103,93003,91,'P91','样品','件',4,8,32)`)
+}
+
+async function verifySourceChecks(t, c) {
+  await t.test('批量应付差异在原扫描时限内完整计数，同单多处来源异常不得放大金额或条数', () => withFixture(c, async () => {
+    const count = 6000
+    const first = 3000000
+    const ids = JSON.stringify(Array.from({ length: count }, (_, i) => first + i))
+    await c.query(`INSERT INTO purchase_orders
+      (id,order_no,supplier_id,supplier_name,warehouse_id,warehouse_name,operator_id,operator_name,status,total_amount)
+      SELECT id,CONCAT('QA-AP-',id),91,'供方',901,'本仓',1,'验收',3,32
+      FROM JSON_TABLE(?, '$[*]' COLUMNS (id INT PATH '$')) seq`, [ids])
+    const range = [first, first + count]
+    await c.query(`INSERT INTO purchase_order_items(id,order_id,product_id,product_code,product_name,unit,quantity,unit_price,amount)
+      SELECT id,id,91,'QA','样品','件',4,8,32 FROM purchase_orders WHERE id>=? AND id<?`, range)
+    await c.query(`INSERT INTO inbound_tasks(id,task_no,purchase_order_id,warehouse_id,status,audit_status)
+      SELECT id,CONCAT('QA-IN-',id),id,901,4,1 FROM purchase_orders WHERE id>=? AND id<?`, range)
+    await c.query(`INSERT INTO inbound_task_items
+        (task_id,purchase_order_id,purchase_item_id,product_id,product_name,ordered_qty,received_qty,putaway_qty)
+      SELECT id,id,id,91,'样品',4,4,4 FROM purchase_orders WHERE id>=? AND id<?`, range)
+    // 同一原单既由任务头、明细指向，又有两条异常行。两条不属于有效结算，不能重复计数。
+    await c.query('UPDATE inbound_tasks SET warehouse_id=902 WHERE id=?', [first])
+    await c.query(`INSERT INTO inbound_task_items
+        (task_id,purchase_order_id,purchase_item_id,product_id,product_name,ordered_qty,received_qty,putaway_qty)
+      VALUES (?,NULL,?,91,'样品',0,0,0)`, [first, first])
+    const sql = checks.find(x => x.id === 'purchase_payable_projection').sql
+    const [rows] = await c.query(`SELECT id,expected_amount,review_reason,COUNT(*) OVER() AS n FROM (${sql}) q
+      WHERE id>=? AND id<? ORDER BY id LIMIT 100`, range)
+    assert.equal(rows.length, 100)
+    assert.equal(Number(rows[0].n), count)
+    assert.equal(rows[0].review_reason, 'source_identity')
+    assert.equal(rows[0].expected_amount, null)
+    assert.equal(Number(rows[1].id), first + 1)
+    assert.equal(Number(rows[1].expected_amount), 32)
+  }))
+
+  await t.test('错仓已审数量和应付同向多算时仍须单独报来源，正确混单与已作废或软删任务不报错', () => withFixture(c, async () => {
+    await seedPurchase(c)
+    await c.query(`INSERT INTO inbound_tasks(id,task_no,purchase_order_id,warehouse_id,status,audit_status,deleted_at) VALUES
+      (93201,'AUDIT-IT-1',NULL,901,4,1,NULL),(93202,'AUDIT-IT-2',93001,902,4,1,NULL),
+      (93203,'AUDIT-IT-3',93001,902,5,0,NULL),(93204,'AUDIT-IT-4',93001,902,4,1,NOW()),
+      (93205,'AUDIT-IT-5',93002,902,3,0,NULL),(93206,'AUDIT-IT-6',93003,901,3,0,NULL),
+      (93207,'AUDIT-IT-7',93001,901,3,0,NULL),(93208,'AUDIT-IT-8',93001,901,3,0,NULL)`)
+    await c.query(`INSERT INTO inbound_task_items
+      (task_id,purchase_order_id,purchase_item_id,product_id,product_name,ordered_qty,received_qty,putaway_qty) VALUES
+      (93201,93001,93101,91,'样品',2,2,2),(93201,93002,93102,91,'样品',2,2,2),
+      (93202,93001,93101,91,'样品',2,2,2),(93203,93001,93101,91,'样品',2,2,0),
+      (93204,93001,93101,91,'样品',2,2,2),(93205,93002,93102,91,'样品',1,1,0),
+      (93206,93003,93103,91,'样品',1,1,0),(93207,93001,93101,92,'错品',1,1,0),
+      (93208,93001,93102,91,'样品',1,1,0)`)
+    await c.query(`INSERT INTO payment_records(type,order_id,order_no,party_name,total_amount,balance)
+      VALUES (1,93001,'AUDIT-PO-1','供方',32,32)`)
+    const [gross] = await c.query(checks.find(x => x.id === 'purchase_payable_projection').sql)
+    assert.equal(gross.some(r => Number(r.id) === 93001), false, '原应付和两次收货均为32，金额相等不足以证明来源')
+    assert.deepEqual(await checkRows(c, 'inbound_purchase_link', 93201, 93208), [93202, 93205, 93206, 93207, 93208])
+  }))
+
+  await t.test('应付保留原差额疑点，仅来源可靠的旧整分给推算金额，精确一分与空应付都要核查', () => withFixture(c, async () => {
+    await seedPurchase(c)
+    await c.query("INSERT INTO inbound_tasks(id,task_no,purchase_order_id,warehouse_id,status,audit_status) VALUES (93211,'AUDIT-IT-11',93001,901,4,1)")
+    await c.query(`INSERT INTO inbound_task_items
+      (task_id,purchase_order_id,purchase_item_id,product_id,product_name,ordered_qty,received_qty,putaway_qty)
+      VALUES (93211,93001,93101,91,'样品',4,4,4)`)
+    const projected = async () => {
+      const [rows] = await c.query(checks.find(x => x.id === 'purchase_payable_projection').sql)
+      return rows.filter(r => Number(r.id) === 93001).map(r => [
+        r.recorded_amount == null ? null : Number(r.recorded_amount),
+        r.expected_amount == null ? null : Number(r.expected_amount),
+        r.review_reason ?? null,
+      ])
+    }
+    assert.deepEqual(await projected(), [[null, 32, null]])
+    await c.query(`INSERT INTO payment_records(type,order_id,order_no,party_name,total_amount,balance)
+      VALUES (1,93001,'AUDIT-PO-1','供方',31.99,31.99)`)
+    assert.deepEqual(await projected(), [[31.99, 32, null]])
+    await c.query('UPDATE payment_records SET total_amount=32,balance=32 WHERE type=1 AND order_id=93001')
+    assert.deepEqual(await projected(), [])
+    await c.query('UPDATE payment_records SET total_amount=16,balance=16 WHERE type=1 AND order_id=93001')
+    await c.query('UPDATE inbound_tasks SET warehouse_id=902 WHERE id=93211')
+    assert.deepEqual(await projected(), [[16, null, 'source_identity']])
+    await c.query('UPDATE inbound_tasks SET warehouse_id=901 WHERE id=93211')
+    const basis = require('../backend/src/modules/purchase/purchase.cash-money').freezeBasis(
+      { id: 93001, supplier_id: 91, warehouse_id: 901, total_amount: 32 },
+      [{ id: 93101, product_id: 91, unit: '件', quantity: 4, unit_price: 8, amount: 32 }])
+    await c.query('UPDATE purchase_orders SET cash_basis=? WHERE id=93001', [JSON.stringify(basis)])
+    assert.deepEqual(await projected(), [[16, null, 'frozen_cash_basis']])
+    await c.query('UPDATE purchase_orders SET cash_basis=NULL WHERE id=93001')
+    await c.query('UPDATE purchase_order_items SET unit_price=8.001 WHERE id=93101')
+    assert.deepEqual(await projected(), [[16, null, 'legacy_precision']])
+    await c.query('DELETE FROM payment_records WHERE type=1 AND order_id=93001')
+    await c.query('UPDATE purchase_order_items SET unit_price=0.01,quantity=1,amount=0.01 WHERE id=93101')
+    await c.query('UPDATE purchase_orders SET total_amount=0.01 WHERE id=93001')
+    await c.query('UPDATE inbound_task_items SET ordered_qty=1,received_qty=1,putaway_qty=1 WHERE task_id=93211')
+    assert.deepEqual(await projected(), [[null, 0.01, null]])
+    await c.query('UPDATE inbound_tasks SET audit_status=0 WHERE id=93211')
+    assert.deepEqual(await projected(), [])
+  }))
+
+  await t.test('采退按有效头和明细归属核对，保留无源文本、空单号及已撤销的历史', () => withFixture(c, async () => {
+    await seedPurchase(c)
+    // id、原单、原单号、供应商、仓、状态、来源行、商品、软删。
+    const cases = [
+      [93301, 93001, 'AUDIT-PO-1', 91, 901, 1, 93101, 91, false],
+      [93302, 93001, 'AUDIT-PO-1', 91, 902, 2, 93101, 91, false],
+      [93303, 93001, 'AUDIT-PO-1', 92, 901, 1, 93101, 91, false],
+      [93304, 93001, 'AUDIT-PO-1', 91, 901, 3, 93101, 92, false],
+      [93305, 93001, 'AUDIT-PO-1', 91, 901, 1, 93102, 91, false],
+      [93306, 93001, 'AUDIT-PO-1', 91, 902, 4, 93101, 91, false],
+      [93307, 93001, 'AUDIT-PO-1', 91, 902, 1, 93101, 91, true],
+      [93308, 93001, null, 91, 901, 2, 93101, 91, false],
+      [93309, null, '历史文本', 91, 901, 1, null, 91, false],
+      [93310, 93001, 'AUDIT-PO-2', 91, 901, 1, 93101, 91, false],
+      [93311, null, '历史文本', 91, 901, 1, 93101, 91, false],
+      [93312, 93001, 'AUDIT-PO-1', 91, 901, 1, null, 91, false],
+      [93313, 93003, 'AUDIT-PO-3', 91, 901, 2, 93103, 91, false],
+    ]
+    await c.query(`INSERT INTO purchase_returns
+      (id,return_no,purchase_order_id,purchase_order_no,supplier_id,supplier_name,warehouse_id,warehouse_name,
+       status,total_amount,operator_id,operator_name,deleted_at) VALUES ?`,
+    [cases.map(([id, po, no, supplier, wh, status, , , deleted]) =>
+      [id, 'AUDIT-PR-' + id, po, no, supplier, '供方', wh, '仓库', status, 8, 1, '验收', deleted ? '2026-01-01 00:00:00' : null])])
+    await c.query(`INSERT INTO purchase_return_items
+      (return_id,purchase_item_id,product_id,product_code,product_name,unit,quantity,unit_price,amount) VALUES ?`,
+    [cases.map(([id, , , , , , item, product]) => [id, item, product, 'P91', '样品', '件', 1, 8, 8])])
+    assert.deepEqual(await checkRows(c, 'purchase_return_source', 93301, 93313),
+      [93302, 93303, 93304, 93305, 93310, 93311, 93312, 93313])
+  }))
+
+  await t.test('已取消销售单不应留有效预占，已占库、拣货、部分占库和已释放不误报', () => withFixture(c, async () => {
+    const stages = [1, 2, 3, 4, 5, 6, 5]
+    await c.query(`INSERT INTO sale_orders
+      (id,order_no,customer_id,customer_name,warehouse_id,warehouse_name,operator_id,operator_name,status) VALUES ?`,
+    [stages.map((state, i) => [93401 + i, 'AUDIT-SO-' + i, 91, '客户', 901, '本仓', 1, '验收', state])])
+    await c.query(`INSERT INTO stock_reservations
+      (id,product_id,warehouse_id,qty,ref_type,ref_id,ref_no,status) VALUES ?`,
+    [stages.map((_, i) => [93501 + i, 91, 901, 2, 'sale_order', 93401 + i, 'AUDIT-SO-' + i, i === 6 ? 3 : 1])])
+    await c.query('INSERT INTO inventory_stock(product_id,warehouse_id,quantity,reserved) VALUES(91,901,30,12)')
+    const [balances] = await c.query(checks.find(x => x.id === 'inventory_reserved_projection').sql)
+    assert.equal(balances.some(r => Number(r.product_id) === 91 && Number(r.warehouse_id) === 901), false)
+    assert.deepEqual(await checkRows(c, 'active_reservation_state', 93501, 93507), [93501, 93504, 93505])
+  }))
+
+  await t.test('非空实物锁必须有有效的仓库任务，保留正常作业、调拨在途及已解锁的历史', () => withFixture(c, async () => {
+    await c.query(`INSERT INTO warehouse_tasks
+      (id,task_no,sale_order_id,sale_order_no,customer_id,customer_name,warehouse_id,warehouse_name,status,deleted_at) VALUES
+      (93601,'AUDIT-WT-1',1,'SO1',91,'客户',901,'本仓',3,NULL),
+      (93602,'AUDIT-WT-2',2,'SO2',91,'客户',901,'本仓',7,NULL),
+      (93603,'AUDIT-WT-3',3,'SO3',91,'客户',901,'本仓',8,NULL),
+      (93604,'AUDIT-WT-4',4,'SO4',91,'客户',901,'本仓',3,NOW())`)
+    await c.query(`INSERT INTO inventory_containers
+      (id,barcode,product_id,warehouse_id,initial_qty,remaining_qty,status,locked_by_task_id,transfer_order_id,deleted_at) VALUES
+      (93701,'AUDIT-C-1',91,901,2,2,1,93601,NULL,NULL),(93702,'AUDIT-C-2',91,901,2,2,1,93602,NULL,NULL),
+      (93703,'AUDIT-C-3',91,901,2,2,1,93603,NULL,NULL),(93704,'AUDIT-C-4',91,901,2,2,1,93604,NULL,NULL),
+      (93705,'AUDIT-C-5',91,901,2,2,1,93605,NULL,NULL),(93706,'AUDIT-C-6',91,901,2,2,4,NULL,93700,NULL),
+      (93707,'AUDIT-C-7',91,901,2,2,1,NULL,NULL,NULL),(93708,'AUDIT-C-8',91,901,2,2,1,93605,NULL,NOW()),
+      (93709,'AUDIT-C-9',91,901,2,0,2,93602,NULL,NULL)`)
+    assert.deepEqual(await checkRows(c, 'task_lock_leak', 93701, 93709), [93702, 93703, 93704, 93705])
+  }))
+}
+
 test('一致性扫描：状态口径、真实异常与完整计数', async t => {
   const c = await mysql.createConnection(config)
   // 归属门：本套件在复合命令 smoke:legacy-receivable-repair 内与本批专属库共享连接并写入，
@@ -22,6 +202,7 @@ test('一致性扫描：状态口径、真实异常与完整计数', async t => 
       const r = await audit(c)
       assert.deepEqual(r.checks.filter(x => x.error), [])
     })
+    await verifySourceChecks(t, c)
     await c.query("INSERT INTO inbound_tasks(id,task_no,warehouse_id,status,audit_status) VALUES(9001,'TEST-AUDIT-9001',9001,3,0)")
     await c.query("INSERT INTO inbound_task_items(id,task_id,product_id,product_name,ordered_qty,received_qty,putaway_qty) VALUES(9001,9001,9001,'模拟商品',1,1,0)")
     await t.test('待上架且已收未上架，不误报已完成数量缺失', async () => {
