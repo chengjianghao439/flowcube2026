@@ -950,3 +950,89 @@ test('Batch1: operation_requests 过期清理按批循环删除并遵守低 IO �
   assert.equal(stopped, 0)
   assert.equal(calls.length, 0)
 })
+
+function knowledgeFixture(tags, failChunks = false) {
+  const actions = []
+  const writes = []
+  const existing = {
+    id: 5, doc_type: 'business_rule', scope_type: 'global', title: '合成知识',
+    raw_markdown: '合成原文', version: 4, is_active: 1, tags_json: tags,
+  }
+  const conn = {
+    beginTransaction: async () => actions.push('begin'),
+    commit: async () => actions.push('commit'),
+    rollback: async () => actions.push('rollback'),
+    release: () => actions.push('release'),
+    async query(sql, params) {
+      if (/SELECT .* FROM ai_kb_documents .* FOR UPDATE/i.test(sql)) {
+        actions.push('lock')
+        return [[existing]]
+      }
+      if (/SELECT id, parse_status FROM ai_kb_documents/.test(sql)) return [[{ id: 5, parse_status: 'ready' }]]
+      if (/FROM product_categories/.test(sql)) return [[]]
+      if (/^(?:INSERT INTO|UPDATE) ai_kb_(?:documents|aliases)\b/.test(sql)) {
+        writes.push({ sql, params: Array.from(params) })
+        actions.push('write')
+        return [{ insertId: 5, affectedRows: 1 }]
+      }
+      if (/^DELETE FROM ai_kb_(?:chunks|document_categories)/.test(sql)) return [{ affectedRows: 0 }]
+      if (/^INSERT INTO ai_kb_chunks/.test(sql)) {
+        if (failChunks) throw new Error('合成切块失败')
+        return [{ affectedRows: 1 }]
+      }
+      assert.fail('知识库夹具收到未预期的语句')
+    },
+  }
+  const svc = loadModuleInVm('backend/src/modules/knowledge/knowledge.service.js', {
+    '../../config/db': { pool: { getConnection: async () => conn, query: conn.query } },
+  })
+  return { svc, actions, writes }
+}
+
+test('知识库仅改正文时保留原 JSON 列，显式标签可替换、去重或清空', async () => {
+  const special = ['A,B', '含"引号"', 'A\\B', '型材🌱']
+  for (const initial of [special, null, [], ['一'], ['123'], ['true'], JSON.stringify(special)]) {
+    const { svc, actions, writes } = knowledgeFixture(initial)
+    const updated = await svc.updateDocument(5, { rawMarkdown: '合成新内容' }, { id: 13, name: '登记员' })
+    assert.equal(updated.version, 5)
+    assert.deepEqual(actions, ['begin', 'lock', 'write', 'commit', 'release'])
+    const [{ sql, params }] = writes
+    assert.deepEqual(params.slice(-4), [null, 13, '登记员', 5])
+    assert.match(sql, /tags_json\s*=\s*COALESCE\(CAST\(\? AS JSON\), tags_json\)/i)
+  }
+  for (const [tags, expected] of [[[], []], [[' 业务 ', '业务', '', ...special], ['业务', ...special]]]) {
+    const { svc, writes } = knowledgeFixture(['旧标签'])
+    await svc.updateDocument(5, { tags }, { id: 13, name: '登记员' })
+    assert.equal(writes[0].params.at(-4), JSON.stringify(expected))
+  }
+  const { svc, actions } = knowledgeFixture(special, true)
+  await assert.rejects(svc.updateDocument(5, { rawMarkdown: '合成新内容' }, { id: 13 }), /合成切块失败/)
+  assert.deepEqual(actions, ['begin', 'lock', 'write', 'rollback', 'release'])
+})
+
+test('知识库使用已认证请求操作人，编辑保留原创建人，上传、导入和别名均有归属', async () => {
+  const { getOperatorFromRequest } = require('../backend/src/utils/operator')
+  const maker = getOperatorFromRequest({ user: { userId: 7, realName: '合成登记员' } })
+  const editor = getOperatorFromRequest({ user: { userId: 9, realName: '合成编辑员' } })
+  const { svc, writes } = knowledgeFixture([])
+  const doc = { title: '合成规则', scopeType: 'global', rawMarkdown: '合成正文', operatorId: 888 }
+  await svc.createMarkdownDocument(doc, maker)
+  await svc.uploadDocumentFile({ ...doc, file: { originalname: 'sample.md', buffer: Buffer.from(doc.rawMarkdown) } }, maker)
+  await svc.importByCategories({
+    originalname: 'sample.csv',
+    buffer: Buffer.from('大分类,小分类,知识类型,知识标题,知识内容\n,,业务规则,合成规则,合成正文'),
+  }, maker)
+  await svc.updateDocument(5, { tags: [], operatorId: 888 }, editor)
+  await svc.setDocumentStatus(5, false, editor)
+  await svc.deleteDocument(5, editor)
+  await svc.createAlias({ aliasTerm: '简称', canonicalTerm: '全称' }, editor)
+  assert.equal(writes.length, 7)
+  for (const { params } of writes.slice(0, 3)) {
+    assert.deepEqual(params.slice(-4), [7, '合成登记员', 7, '合成登记员'])
+  }
+  for (const { sql, params } of writes.slice(3, 6)) {
+    assert.doesNotMatch(sql, /\bcreated_by\b/i)
+    assert.deepEqual(params.slice(-3), [9, '合成编辑员', 5])
+  }
+  assert.equal(writes.at(-1).params.at(-1), 9)
+})
