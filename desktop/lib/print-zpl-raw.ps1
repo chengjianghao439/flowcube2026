@@ -50,10 +50,17 @@ public static class FlowCubeRawPrint {
   static extern bool EndPagePrinter(IntPtr hPrinter);
   [DllImport("winspool.drv", EntryPoint = "WritePrinter", SetLastError = true)]
   static extern bool WritePrinter(IntPtr hPrinter, IntPtr pBytes, int dwCount, out int dwWritten);
+  static System.ComponentModel.Win32Exception PrintError(string operation, int code) {
+    string detail = code == 0 ? "驱动未返回错误码" : new System.ComponentModel.Win32Exception(code).Message;
+    return new System.ComponentModel.Win32Exception(code, operation + "失败：" + detail);
+  }
   public static void Send(string printerName, byte[] bytes) {
     IntPtr h = IntPtr.Zero;
     if (!OpenPrinter(printerName, out h, IntPtr.Zero))
-      throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+      throw PrintError("打开打印机", Marshal.GetLastWin32Error());
+    bool documentStarted = false;
+    bool pageStarted = false;
+    Exception failure = null;
     try {
       var di = new DOCINFO {
         pDocName = "FlowCube RAW",
@@ -61,28 +68,49 @@ public static class FlowCubeRawPrint {
         pDatatype = "RAW"
       };
       if (!StartDocPrinter(h, 1, di))
-        throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+        throw PrintError("启动打印作业", Marshal.GetLastWin32Error());
+      documentStarted = true;
+      if (!StartPagePrinter(h))
+        throw PrintError("启动打印页", Marshal.GetLastWin32Error());
+      pageStarted = true;
+      IntPtr p = Marshal.AllocCoTaskMem(bytes.Length);
       try {
-        if (!StartPagePrinter(h))
-          throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
-        IntPtr p = Marshal.AllocCoTaskMem(bytes.Length);
-        try {
-          Marshal.Copy(bytes, 0, p, bytes.Length);
-          int written;
-          if (!WritePrinter(h, p, bytes.Length, out written))
-            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
-          if (written != bytes.Length)
-            throw new System.InvalidOperationException("WritePrinter 写入字节数不完整: " + written + "/" + bytes.Length);
-        } finally {
-          Marshal.FreeCoTaskMem(p);
-        }
+        Marshal.Copy(bytes, 0, p, bytes.Length);
+        int written;
+        if (!WritePrinter(h, p, bytes.Length, out written))
+          throw PrintError("写入打印内容", Marshal.GetLastWin32Error());
+        if (written != bytes.Length)
+          throw new System.InvalidOperationException("WritePrinter 写入字节数不完整: " + written + "/" + bytes.Length);
       } finally {
-        EndPagePrinter(h);
-        EndDocPrinter(h);
+        Marshal.FreeCoTaskMem(p);
       }
+    } catch (Exception error) {
+      failure = error;
     } finally {
-      ClosePrinter(h);
+      // 每个已启动的阶段都要结束。先调用驱动，再判断是否需要记录这个错误，保留首因。
+      if (pageStarted) {
+        try {
+          if (!EndPagePrinter(h) && failure == null)
+            failure = PrintError("结束打印页", Marshal.GetLastWin32Error());
+        } catch (Exception error) {
+          if (failure == null) failure = error;
+        }
+      }
+      if (documentStarted) {
+        try {
+          if (!EndDocPrinter(h) && failure == null)
+            failure = PrintError("结束打印作业", Marshal.GetLastWin32Error());
+        } catch (Exception error) {
+          if (failure == null) failure = error;
+        }
+      }
+      try {
+        ClosePrinter(h);
+      } catch (Exception error) {
+        if (failure == null) failure = error;
+      }
     }
+    if (failure != null) throw failure;
   }
 }
 '@
@@ -91,11 +119,11 @@ for ($i = 0; $i -lt $Copies; $i++) {
   try {
     [FlowCubeRawPrint]::Send($PrinterName, $bytes)
   } catch {
-    $msg = $_.Exception.Message
+    $msg = $_.Exception.GetBaseException().Message
     if ($Copies -gt 1) {
-      Write-Error "$msg；已提交 $i 份，当前份结果需核对，请人工核对后再补打"
+      [Console]::Error.WriteLine("$msg；已提交 $i 份，当前份结果需核对，请人工核对后再补打")
     } else {
-      Write-Error $msg
+      [Console]::Error.WriteLine("$msg；当前份结果需核对，请人工核对后再补打")
     }
     exit 5
   }

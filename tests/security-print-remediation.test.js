@@ -361,6 +361,29 @@ test('Windows RAW 异步提交内置脚本，失败也清理专用标签目录',
   assert.deepEqual(require('../desktop/package.json').build.asarUnpack, ['lib/print-zpl-raw.ps1'])
 })
 
+test('Windows RAW 只结束已启动的页面与作业，结束故障不能漏报或覆盖首因', () => {
+  const raw = fs.readFileSync(path.join(ROOT, 'desktop/lib/print-zpl-raw.ps1'))
+  assert.equal(raw.subarray(0, 3).toString('hex'), 'efbbbf', 'Windows PowerShell 需要 UTF-8 BOM')
+  const source = raw.toString('utf8')
+  const send = source.slice(source.indexOf('public static void Send('), source.indexOf("\n'@"))
+    .replace(/\/\/[^\n]*/g, '').replace(/\s+/g, ' ')
+  assert.match(send, /if \(!StartDocPrinter\(h, 1, di\)\) throw [^;]+; documentStarted = true;/)
+  assert.match(send, /if \(!StartPagePrinter\(h\)\) throw [^;]+; pageStarted = true;/)
+  assert.match(send, /if \(!WritePrinter\(.+?\)\) throw [^;]+; if \(written != bytes\.Length\) throw /)
+  assert.match(send, /finally \{ Marshal\.FreeCoTaskMem\(p\); \}/)
+  assert.match(send, /catch \(Exception error\) \{ failure = error; \} finally \{/)
+  const finishes = [...send.matchAll(/if \((pageStarted|documentStarted)\) \{ try \{ if \(!(\w+)\(h\) && failure == null\) failure = [^;]*Marshal\.GetLastWin32Error\(\)[^;]*;/g)]
+  assert.deepEqual(finishes.map(m => [m[1], m[2]]), [
+    ['pageStarted', 'EndPagePrinter'], ['documentStarted', 'EndDocPrinter'],
+  ])
+  assert.ok(send.indexOf('ClosePrinter(h)') > finishes[1].index)
+  assert.match(send, /ClosePrinter\(h\).*if \(failure != null\) throw failure;/)
+  assert.match(source, /\$msg = \$_\.Exception\.GetBaseException\(\)\.Message/)
+  assert.match(source, /已提交 \$i 份.*人工核对/)
+  assert.match(source, /\[Console\]::Error\.WriteLine\("\$msg；当前份结果需核对/)
+  assert.match(source, /\[FlowCubeRawPrint\]::Send\([\s\S]*?catch \{[\s\S]*?exit 5/)
+})
+
 function localPrintFixture({ platform = 'win32', blocked = 3, code = 'EPERM', driverFails = false, logFails = false } = {}) {
   const dir = path.join('synthetic', 'fc_desktop_zpl_private')
   const state = { calls: 0, copies: 0, cleanup: [], delays: [], warnings: [] }
