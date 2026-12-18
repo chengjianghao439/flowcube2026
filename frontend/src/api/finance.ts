@@ -50,6 +50,9 @@ export const getAccountsApi = (p: object = {}) =>
 /** 收付款弹窗的账户下拉：只返回启用的 */
 export const getActiveAccountsApi = (config: import('axios').AxiosRequestConfig = {}) => client.get<FinanceAccount[]>('/finance/accounts/active', config)
 
+export const getFinanceAccountApi = (id: number, config: import('axios').AxiosRequestConfig = {}) =>
+  client.get<FinanceAccount>(`/finance/accounts/${id}`, config)
+
 const fundConfig = (requestKey: string) => ({
   headers: withRequestKeyHeaders(requestKey), automaticReplay: false as const, skipGlobalError: true,
 })
@@ -67,8 +70,14 @@ export const adjustAccountApi = (id: number, d: { expectedBalance: number; targe
     automaticReplay: false,
   })
 
-export const checkAccountsConsistencyApi = () =>
-  client.get<{ healthy: boolean; accounts: Array<{ id: number; name: string; storedBalance: number; computedBalance: number; diff: number }> }>('/finance/accounts/consistency')
+export interface AccountConsistency {
+  checked: number
+  mismatchCount: number
+  mismatches: Array<{ id: number; code: string; name: string; recorded: number; expected: number }>
+}
+
+export const checkAccountsConsistencyApi = (signal?: AbortSignal) =>
+  client.get<AccountConsistency>('/finance/accounts/consistency', { signal, automaticReplay: false, skipGlobalError: true })
 
 export const createFundTransferApi = (d: { fromAccountId: number; toAccountId: number; amount: number; happenedAt?: string; remark?: string }, requestKey: string) =>
   client.post<{ transferNo: string; amount: number; outTransactionId: number; inTransactionId: number }>('/finance/transfers', fundBody(d), fundConfig(requestKey))

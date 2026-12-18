@@ -2,8 +2,9 @@ import { useVisibleQuery } from '@/hooks/useVisibleQuery'
 import { ReportTable } from '@/components/shared/ReportTable'
 import { money } from '@/lib/format'
 import { RecordIdentity } from '@/components/shared/RecordIdentity'
-import { useContext, useId, useState, useEffect, useRef, useSyncExternalStore } from 'react'
+import { useContext, useId, useState, useEffect, useLayoutEffect, useRef, useSyncExternalStore } from 'react'
 import { TabPathContext } from '@/components/layout/TabPathContext'
+import { useSectionActive } from '@/components/layout/SectionVisibilityContext'
 import { useDirtyGuard } from '@/hooks/useDirtyGuard'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import PageHeader from '@/components/shared/PageHeader'
@@ -28,15 +29,16 @@ import { downloadExport } from '@/lib/exportDownload'
 import { usePermission } from '@/hooks/usePermission'
 import { hasPermission } from '@/lib/permissions'
 import { useAuthStore } from '@/store/authStore'
+import { useCompanyStore } from '@/store/companyStore'
 import { EditModeBadge } from '@/components/shared/EditModeBadge'
 import { PERMISSIONS } from '@/lib/permission-codes'
 import { createRequestKey } from '@/lib/requestKey'
 import { ApiClientError, getApiClientBaseRevision, subscribeApiClientBaseURL } from '@/api/client'
 import { fundAmountError, useFundRequest } from './useFundRequest'
 import {
-  getAccountsApi, createAccountApi, updateAccountApi, deleteAccountApi,
+  getAccountsApi, getFinanceAccountApi, getActiveAccountsApi, createAccountApi, updateAccountApi, deleteAccountApi,
   adjustAccountApi, getAccountTransactionsApi, checkAccountsConsistencyApi,
-  createFundTransferApi, createOtherFundTransactionApi, type FinanceAccount,
+  createFundTransferApi, createOtherFundTransactionApi, type FinanceAccount, type AccountConsistency,
 } from '@/api/finance'
 import { todayYmd } from '@/lib/dateTime'
 import { DatePicker } from '@/components/shared/DatePicker'
@@ -127,6 +129,33 @@ function mayDeleteFinanceAccount() {
   return hasPermission(user?.permissions, PERMISSIONS.FINANCE_ACCOUNT_DELETE, user?.roleId)
 }
 
+function hasConsistentCounts(result: AccountConsistency) {
+  return Number.isSafeInteger(result?.checked) && result.checked >= 0
+    && Number.isSafeInteger(result.mismatchCount) && result.mismatchCount >= 0 && result.mismatchCount <= result.checked
+    && Array.isArray(result.mismatches) && result.mismatches.length === result.mismatchCount
+    && result.mismatches.every(item => Number.isSafeInteger(item?.id) && item.id > 0
+      && Number.isFinite(item.recorded) && Number.isFinite(item.expected))
+}
+
+async function readAccountTransactions(accountId: number, signal: AbortSignal) {
+  const config = { signal, skipGlobalError: true, automaticReplay: false as const }
+  const [account, transactions] = await Promise.all([
+    getFinanceAccountApi(accountId, config),
+    getAccountTransactionsApi({ accountId, pageSize: 200 }, config),
+  ])
+  if (account?.id !== accountId || !Number.isFinite(account.currentBalance)
+    || !Array.isArray(transactions?.list) || transactions.list.some(row => row?.accountId !== accountId)
+    || !Number.isSafeInteger(transactions.pagination?.total) || transactions.pagination.total < transactions.list.length
+    || !Number.isFinite(transactions.summary?.inAmount) || !Number.isFinite(transactions.summary.outAmount)) {
+    throw Error('账户和流水信息不完整，请重新查询')
+  }
+  // 该窗口只传账户，不筛选日期或类型，后端按发生日和编号倒序。仅比较界面显示到分的读数。
+  const last = transactions.pagination.page === 1 && transactions.pagination.total > 0 ? transactions.list[0] : undefined
+  const displayed = (amount: number) => money(Math.abs(amount) < 0.005 ? 0 : amount)
+  const showDifference = last && Number.isFinite(last.balanceAfter) && displayed(last.balanceAfter) !== displayed(account.currentBalance)
+  return { ...transactions, currentBalance: account.currentBalance, differingBalance: showDifference ? last.balanceAfter : null }
+}
+
 function FundNotice({ request }: { request: ReturnType<typeof useFundRequest> }) {
   if (!request.error && !request.pending) return null
   return (
@@ -139,14 +168,18 @@ function FundNotice({ request }: { request: ReturnType<typeof useFundRequest> })
 }
 
 export default function FinanceAccountsPage() {
+  const { can } = usePermission()
   const userId = useAuthStore(s => s.user?.id)
   const session = useAuthStore(s => s.sessionGeneration)
   const revision = useSyncExternalStore(subscribeApiClientBaseURL, getApiClientBaseRevision)
   const owner = `${userId}:${session}:${revision}`
+  if (!can(PERMISSIONS.FINANCE_ACCOUNT_VIEW)) return <p role="alert">没有查看资金账户的权限</p>
   return <AccountsContent key={owner} owner={owner} />
 }
 
 function AccountsContent({ owner }: { owner: string }) {
+  const visible = useSectionActive()
+  const companyId = useCompanyStore(s => s.companyId)
   const fieldId = useId()
   const qc = useQueryClient()
   const { can } = usePermission()
@@ -175,6 +208,30 @@ function AccountsContent({ owner }: { owner: string }) {
   const initialTransfer = useRef(transferForm)
   const initialOther = useRef(otherForm)
   const [checkingConsistency, setCheckingConsistency] = useState(false)
+  const checkInFlight = useRef<AbortController | null>(null)
+  // 自检覆盖全部资金账户。直接订阅以捕捉同轮切回，保留正在编辑的资金表单。
+  useLayoutEffect(() => {
+    function discardReads() {
+      checkInFlight.current?.abort()
+      checkInFlight.current = null
+      setCheckingConsistency(false)
+      setTxAccount(null)
+    }
+    if (!visible) discardReads()
+    const stopCompany = useCompanyStore.subscribe((state, previous) => {
+      if (state.companyId !== previous.companyId) discardReads()
+    })
+    const stopAuth = useAuthStore.subscribe(({ user, sessionGeneration }, previous) => {
+      if (sessionGeneration !== previous.sessionGeneration || user?.id !== previous.user?.id
+        || !hasPermission(user?.permissions, PERMISSIONS.FINANCE_ACCOUNT_VIEW, user?.roleId)) discardReads()
+    })
+    return () => {
+      stopCompany()
+      stopAuth()
+      checkInFlight.current?.abort()
+      checkInFlight.current = null
+    }
+  }, [visible])
   useEffect(() => {
     if (!canDelete) setDeleteTarget(null)
   }, [canDelete])
@@ -194,11 +251,35 @@ function AccountsContent({ owner }: { owner: string }) {
   if (query.type) queryChips.push({ key: 'type', text: `类型：${TYPE_NAME[query.type] ?? query.type}`, onClear: dropQ('type') })
   if (query.isActive) queryChips.push({ key: 'act', text: `状态：${query.isActive === '1' ? '启用' : '停用'}`, onClear: dropQ('isActive') })
   const transactionsQuery = useVisibleQuery({
-    queryKey: ['finance-account-transactions', txAccount?.id, owner],
-    queryFn: () => getAccountTransactionsApi({ accountId: txAccount!.id, pageSize: 200 }),
-    enabled: !!txAccount,
+    queryKey: ['finance-account-transactions', txAccount?.id, owner, companyId],
+    queryFn: ({ signal }) => readAccountTransactions(txAccount!.id, signal),
+    enabled: !!txAccount, retry: false, staleTime: 0, gcTime: 0,
   })
-  const transactions = transactionsQuery.isError ? undefined : transactionsQuery.data
+  const transactions = transactionsQuery.isSuccess && transactionsQuery.fetchStatus === 'idle' ? transactionsQuery.data : undefined
+
+  // 未筛选的账户列表已包含全部可选项。筛选后，资金操作独立查询启用账户。
+  const filtered = queryChips.length > 0
+  const available = useVisibleQuery({
+    queryKey: ['finance-accounts', 'active-options', owner, companyId],
+    enabled: filtered && canAdjust && (transferOpen || otherOpen),
+    queryFn: async ({ signal }) => {
+      const options = await getActiveAccountsApi({ signal, skipGlobalError: true, automaticReplay: false })
+      if (!Array.isArray(options) || options.some(a => !Number.isSafeInteger(a?.id) || a.id <= 0 || !Number.isFinite(a.currentBalance))) {
+        throw Error('账户信息不完整，请重新查询')
+      }
+      return options
+    },
+    retry: false, staleTime: 0, gcTime: 0,
+  })
+  const optionsError = filtered ? available.isError : isError
+  const loadingOptions = filtered ? available.fetchStatus !== 'idle' || available.isPending : isLoading || isFetching
+  const choices = optionsError || loadingOptions ? [] : (filtered ? available.data : data?.list)?.filter(a => a.isActive) ?? []
+  const hasAccount = (id: string) => choices.some(account => String(account.id) === id)
+  const canTransfer = hasAccount(transferForm.fromAccountId) && hasAccount(transferForm.toAccountId)
+    && transferForm.fromAccountId !== transferForm.toAccountId
+  const optionsNotice = optionsError
+    ? <QueryErrorState error={filtered ? available.error : error} onRetry={() => void (filtered ? available.refetch() : refetch())} title="可用账户加载失败" compact />
+    : loadingOptions && <p role="status" className="text-sm text-muted-foreground">正在核对可用账户…</p>
 
   const invalidate = () => {
     qc.invalidateQueries({ queryKey: ['finance-accounts'] })
@@ -273,6 +354,7 @@ function AccountsContent({ owner }: { owner: string }) {
     const invalid = fundAmountError(transferForm.amount)
     if (invalid) return transfer.setError(invalid)
     if (transferForm.fromAccountId === transferForm.toAccountId) return transfer.setError('转出账户和转入账户不能相同')
+    if (!canTransfer) return transfer.setError('请重新选择可用的转出和转入账户')
     void transfer.submit({
       fromAccountId: Number(transferForm.fromAccountId),
       toAccountId: Number(transferForm.toAccountId),
@@ -289,6 +371,7 @@ function AccountsContent({ owner }: { owner: string }) {
     if (bizNo) toast.success(`其他资金收支已登记（${bizNo}）`)
   })
   function submitOther() {
+    if (!hasAccount(otherForm.accountId)) return other.setError('请重新选择可用的资金账户')
     const invalid = fundAmountError(otherForm.amount)
     if (invalid) return other.setError(invalid)
     void other.submit({
@@ -311,15 +394,25 @@ function AccountsContent({ owner }: { owner: string }) {
     || saving || adjustMut.isPending || transfer.busy || other.busy)
 
   async function runConsistencyCheck() {
+    if (!visible || checkInFlight.current || !can(PERMISSIONS.FINANCE_ACCOUNT_VIEW)) return
+    const controller = new AbortController()
+    checkInFlight.current = controller
     setCheckingConsistency(true)
     try {
-      const res = await checkAccountsConsistencyApi()
-      if (res.healthy) toast.success(`全部 ${res.accounts.length} 个资金账户余额与流水汇总 100% 一致`)
-      else toast.warning(`发现 ${res.accounts.filter(a => Math.abs(a.diff) > 0.005).length} 个账户余额与流水存在差异，请核查`)
+      const result = await checkAccountsConsistencyApi(controller.signal)
+      if (controller.signal.aborted) return
+      if (!hasConsistentCounts(result)) toast.error('无法核对账户余额，请刷新后重新自检')
+      else if (result.checked === 0) toast.warning('没有可核对的资金账户')
+      else if (result.mismatchCount) toast.warning(`共核对 ${result.checked} 个账户，其中 ${result.mismatchCount} 个账户余额与流水存在差异，请核查`)
+      else toast.success(`全部 ${result.checked} 个资金账户余额与流水汇总一致`)
     } catch (e) {
-      toast.error((e as Error).message || '一致性检查失败')
+      if (!controller.signal.aborted) toast.error(e instanceof ApiClientError && e.status === 403
+        ? '没有查看资金账户的权限' : '账户余额核对失败，请稍后重试')
     } finally {
-      setCheckingConsistency(false)
+      if (checkInFlight.current === controller) {
+        checkInFlight.current = null
+        setCheckingConsistency(false)
+      }
     }
   }
 
@@ -519,20 +612,24 @@ function AccountsContent({ owner }: { owner: string }) {
         <DialogContent className="fc-form-dialog max-w-4xl">
           <DialogHeader><DialogTitle>账户流水 — {txAccount?.name}</DialogTitle></DialogHeader>
           <div className="fc-form-dialog-body space-y-4">
-            {txAccount && (
+            {transactions && (
               <div className="text-sm text-muted-foreground tabular-nums">
-                当前余额 <span className="font-semibold text-foreground">{money(txAccount.currentBalance)}</span>
-                {transactions && <>
-                  {' '}· 累计收入 <span className="text-success-ink">{money(transactions.summary.inAmount)}</span>
-                  {' '}· 累计支出 <span className="text-destructive-ink">{money(transactions.summary.outAmount)}</span>
-                </>}
+                当前余额 <span className="font-semibold text-foreground">{money(transactions.currentBalance)}</span>
+                {' '}· 累计收入 <span className="text-success-ink">{money(transactions.summary.inAmount)}</span>
+                {' '}· 累计支出 <span className="text-destructive-ink">{money(transactions.summary.outAmount)}</span>
+              </div>
+            )}
+            {transactions && transactions.differingBalance != null && (
+              <div role="status" className="flex flex-wrap items-center gap-2 text-sm text-warning-ink">
+                <span>最新一笔流水后的余额 {money(transactions.differingBalance)} 与当前余额不同。请重新加载，若仍有差异，请执行余额自检。</span>
+                <Button type="button" variant="outline" size="sm" onClick={() => void transactionsQuery.refetch()}>重新加载</Button>
               </div>
             )}
             {transactionsQuery.isError ? (
               <QueryErrorState error={transactionsQuery.error} onRetry={() => void transactionsQuery.refetch()} title="账户流水加载失败" compact />
-            ) : transactionsQuery.isLoading ? (
+            ) : !transactions ? (
               <p role="status" className="text-sm text-muted-foreground">正在加载账户流水…</p>
-            ) : transactions && <div className="overflow-x-auto rounded-md border">
+            ) : <div className="overflow-x-auto rounded-md border">
               <ReportTable className="w-full text-sm">
                 <thead className="sticky top-0 text-xs text-muted-foreground">
                   <tr>
@@ -635,22 +732,25 @@ function AccountsContent({ owner }: { owner: string }) {
           <DialogHeader description="账户间资金调拨（如银行提现/微信提现到对公户），自动生成成对互转流水。">
             <DialogTitle>账户内部互转</DialogTitle>
           </DialogHeader>
+          {optionsNotice}
           <form id={`${fieldId}-transfer`} className="fc-form-dialog-body py-2"
             onSubmit={event => { event.preventDefault(); submitTransfer() }}>
             <fieldset className="min-w-0 space-y-3" disabled={transfer.busy}>
               <FundNotice request={transfer} />
               <div className="space-y-1">
                 <Label htmlFor={`${fieldId}-transfer-from`}>转出账户 *</Label>
-                <Select value={transferForm.fromAccountId} onValueChange={v => setTransferForm(f => ({ ...f, fromAccountId: v }))}>
+                <Select value={hasAccount(transferForm.fromAccountId) ? transferForm.fromAccountId : ''} disabled={!choices.length}
+                  onValueChange={v => setTransferForm(f => ({ ...f, fromAccountId: v, toAccountId: v === f.toAccountId ? '' : f.toAccountId }))}>
                   <SelectTrigger id={`${fieldId}-transfer-from`} className="h-9"><SelectValue placeholder="选择转出账户" /></SelectTrigger>
-                  <SelectContent>{(data?.list ?? []).filter(a => a.isActive).map(a => <SelectItem key={a.id} value={String(a.id)}>{a.name}（余额 {money(a.currentBalance)}）</SelectItem>)}</SelectContent>
+                  <SelectContent>{choices.map(a => <SelectItem key={a.id} value={String(a.id)}>{a.name}（余额 {money(a.currentBalance)}）</SelectItem>)}</SelectContent>
                 </Select>
               </div>
               <div className="space-y-1">
                 <Label htmlFor={`${fieldId}-transfer-to`}>转入账户 *</Label>
-                <Select value={transferForm.toAccountId} onValueChange={v => setTransferForm(f => ({ ...f, toAccountId: v }))}>
+                <Select value={hasAccount(transferForm.toAccountId) ? transferForm.toAccountId : ''} disabled={!choices.length}
+                  onValueChange={v => setTransferForm(f => ({ ...f, toAccountId: v }))}>
                   <SelectTrigger id={`${fieldId}-transfer-to`} className="h-9"><SelectValue placeholder="选择转入账户" /></SelectTrigger>
-                  <SelectContent>{(data?.list ?? []).filter(a => a.isActive && String(a.id) !== transferForm.fromAccountId).map(a => <SelectItem key={a.id} value={String(a.id)}>{a.name}</SelectItem>)}</SelectContent>
+                  <SelectContent>{choices.filter(a => String(a.id) !== transferForm.fromAccountId).map(a => <SelectItem key={a.id} value={String(a.id)}>{a.name}</SelectItem>)}</SelectContent>
                 </Select>
               </div>
               <div className="grid grid-cols-2 gap-3">
@@ -662,7 +762,7 @@ function AccountsContent({ owner }: { owner: string }) {
           </form>
           <DialogFooter>
             <Button variant="outline" disabled={transfer.busy} onClick={() => setTransferOpen(false)}>取消</Button>
-            <Button disabled={transfer.blocked || transfer.busy || !transferForm.fromAccountId || !transferForm.toAccountId || !(Number(transferForm.amount) > 0)} type="submit" form={`${fieldId}-transfer`}>
+            <Button disabled={transfer.blocked || transfer.busy || !canTransfer || !(Number(transferForm.amount) > 0)} type="submit" form={`${fieldId}-transfer`}>
               {transfer.busy ? '提交中…' : transfer.pending ? '按原内容重试' : '确认互转'}
             </Button>
           </DialogFooter>
@@ -675,6 +775,7 @@ function AccountsContent({ owner }: { owner: string }) {
           <DialogHeader description="登记银行手续费、利息收入、缴纳税费、社保公积金缴纳或押金收付，直接写入资金账户流水。">
             <DialogTitle>其他资金收支登记</DialogTitle>
           </DialogHeader>
+          {optionsNotice}
           <form id={`${fieldId}-other`} className="fc-form-dialog-body py-2"
             onSubmit={event => { event.preventDefault(); submitOther() }}>
             <fieldset className="min-w-0 space-y-3" disabled={other.busy}>
@@ -682,9 +783,9 @@ function AccountsContent({ owner }: { owner: string }) {
               <div className="grid grid-cols-2 gap-3">
                 <div className="space-y-1">
                   <Label htmlFor={`${fieldId}-other-account`}>资金账户 *</Label>
-                  <Select value={otherForm.accountId} onValueChange={v => setOtherForm(f => ({ ...f, accountId: v }))}>
+                  <Select value={hasAccount(otherForm.accountId) ? otherForm.accountId : ''} disabled={!choices.length} onValueChange={v => setOtherForm(f => ({ ...f, accountId: v }))}>
                     <SelectTrigger id={`${fieldId}-other-account`} className="h-9"><SelectValue placeholder="选择账户" /></SelectTrigger>
-                    <SelectContent>{(data?.list ?? []).filter(a => a.isActive).map(a => <SelectItem key={a.id} value={String(a.id)}>{a.name}</SelectItem>)}</SelectContent>
+                    <SelectContent>{choices.map(a => <SelectItem key={a.id} value={String(a.id)}>{a.name}</SelectItem>)}</SelectContent>
                   </Select>
                 </div>
                 <div className="space-y-1">
@@ -712,7 +813,7 @@ function AccountsContent({ owner }: { owner: string }) {
           </form>
           <DialogFooter>
             <Button variant="outline" disabled={other.busy} onClick={() => setOtherOpen(false)}>取消</Button>
-            <Button disabled={other.blocked || other.busy || !otherForm.accountId || !(Number(otherForm.amount) > 0)} type="submit" form={`${fieldId}-other`}>
+            <Button disabled={other.blocked || other.busy || !hasAccount(otherForm.accountId) || !(Number(otherForm.amount) > 0)} type="submit" form={`${fieldId}-other`}>
               {other.busy ? '登记中…' : other.pending ? '按原内容重试' : '确认登记'}
             </Button>
           </DialogFooter>
