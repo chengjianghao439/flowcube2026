@@ -154,8 +154,8 @@ function auditFixture({ updateFails = false } = {}) {
   const opLogger = load(source('middleware/opLogger'))
   const { createAssistantController } = load(source('modules/assistant/assistant.controller'))
   const { lifecycle } = load(source('utils/runtimeLifecycle'))
-  async function start(originalUrl, baseUrl) {
-    const req = { originalUrl, baseUrl, method: 'POST', user: { userId: 7, username: '合成' }, params: { id: 'fixture' } }
+  async function start(originalUrl, baseUrl, body) {
+    const req = { originalUrl, baseUrl, body, method: 'POST', user: { userId: 7, username: '合成' }, params: { id: 'fixture' } }
     const res = Object.assign(new EventEmitter(), {
       statusCode: 200, chunks: [], setHeader() {},
       write(value) { this.chunks.push(value) },
@@ -291,4 +291,71 @@ test('两条打印轮询按 Express 等价路径免记成功心跳和空领取�
     assert.equal(shouldRecordOperation('PUT', url, 200, empty), true)
   }
   assert.equal(shouldRecordOperation('POST', claim + '//', 200, empty), true)
+})
+
+test('错误上报不复制正文到操作审计，保留身份、动作与最终状态，其他业务照常记录', async () => {
+  const body = { message: '合成错误', url: 'https://fixture.invalid/#/products?keyword=private', stack: 'synthetic' }
+  for (const [url, status, omit] of [
+    ['/api/system/error-report', 200, true],
+    ['/API/System/ERROR-REPORT/?source=private', 400, true],
+    ['/api/system/error-report-extra', 404, false],
+    ['/api/system/error-report//', 404, false],
+    ['/api/system/error-report%2F', 404, false],
+    ['/api/products', 201, false],
+    ['/api/finance/accounts', 400, true],
+  ]) {
+    const f = auditFixture()
+    const { req, res } = await f.start(url, undefined, body)
+    assert.strictEqual(req.body, body)
+    assert.strictEqual(f.inserts.length, 1)
+    const [actor, name, action, method, path, , stored, pending] = f.inserts[0]
+    assert.strictEqual(actor, 7)
+    assert.strictEqual(name, '合成')
+    assert.strictEqual(method, 'POST')
+    assert.strictEqual(path, url.split('?')[0])
+    assert.strictEqual(action, 'POST ' + path)
+    assert.strictEqual(stored, omit ? null : JSON.stringify(body), path)
+    assert.strictEqual(pending, null)
+    res.statusCode = status
+    res.json({ success: status < 400 })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.ok(res.writableEnded)
+    assert.deepStrictEqual(f.updates, [[7, '合成', status, null, 1]])
+    assert.strictEqual(f.errors.length, 0)
+  }
+})
+
+test('新旧错误上报均按页面定位，诊断保留错误和堆栈，不含搜索词、动态编号或本机路径', async () => {
+  const logs = []
+  const load = loader(new Map([
+    [source('utils/operationRequest'), {}],
+    [source('modules/packages/packages.receipt-guard'), {}],
+    [source('utils/logger'), { error: (...args) => logs.push(args) }],
+  ]))
+  const { reportError } = load(source('modules/system/system.controller'))
+  for (const [url, page] of [
+    ['https://fixture.invalid/?outer=private#/products?keyword=private', '/products'],
+    ['file:///Users/private/index.html#/settings/print-templates/572?search=private', '/settings/print-templates'],
+    ['https://fixture.invalid/#/assistant/sessions/00000000-0000-4000-8000-000000000002', '/assistant'],
+    ['https://fixture.invalid/#/assistant/sessions/private?keyword=private', '/assistant'],
+    ['https://fixture.invalid/#/pda/receive/572?barcode=private', '/pda/receive'],
+    ['/pda/sort/bin/572', '/pda/sort/bin'],
+    ['/payments/ledger/customer/572', '/payments/ledger/customer'],
+    ['/products/a%2Fprivate', '/products'],
+    ['file:///Users/private/index.html', '/'],
+    ['/reports/reconciliation/payable', '/reports/reconciliation/payable'],
+    ['/403?ref=private', '/403'],
+    ['private-label', '/'],
+    ['/products', '/products'],
+  ]) {
+    const body = { url, message: '合成渲染错误', stack: 'at Demo (demo.js:10:4)', componentStack: 'at SyntheticPage' }
+    const res = { status(n) { this.statusCode = n; return this }, json(data) { this.sent = data } }
+    await reportError({ body }, res, assert.fail)
+    assert.strictEqual(body.url, url)
+    assert.strictEqual(res.statusCode, 200)
+    assert.deepStrictEqual(res.sent, { success: true, data: null, message: '已记录' })
+    assert.deepStrictEqual(logs.splice(0), [['[frontend-error] ' + body.message, {
+      url: page, stack: body.stack, componentStack: body.componentStack,
+    }, { module: 'frontend' }]])
+  }
 })

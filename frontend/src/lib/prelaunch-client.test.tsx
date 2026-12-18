@@ -10,6 +10,7 @@ import apiClient from '@/api/client'
 import { downloadExport } from './exportDownload'
 import { GlobalErrorBoundary } from '@/components/GlobalErrorBoundary'
 import { useAuthStore } from '@/store/authStore'
+import { reportReactRenderError } from './errorReporting'
 
 vi.mock('@/api/accounting', () => ({ getInvoicesApi: vi.fn(async () => ({ list: [{ id: useCompanyStore.getState().companyId }], pagination: { total: 1 } })) }))
 vi.mock('@/api/pda-session', () => ({ ensureDeviceSession: vi.fn(), renewDeviceSession: vi.fn() }))
@@ -49,4 +50,41 @@ it('错误边界通过认证客户端上报，不单独拼服务器地址', asyn
   boundary.componentDidCatch(new Error('audit render failure'), { componentStack: 'Audit' })
   await Promise.resolve()
   expect(post).toHaveBeenCalledWith('/system/error-report', expect.objectContaining({ message: 'audit render failure' }), expect.objectContaining({ skipGlobalError: true }))
+})
+
+it('错误边界只发送页面位置，保留错误与组件堆栈，未登录不向后端上报', () => {
+  const previous = window.location.href
+  const token = useAuthStore.getState().token
+  const post = vi.spyOn(apiClient, 'post').mockResolvedValue({ data: {} })
+  const error = new Error('合成渲染错误')
+  const info = { componentStack: 'at SyntheticPage' }
+  try {
+    useAuthStore.setState({ token: null })
+    reportReactRenderError(error, info, { boundary: 'global' })
+    expect(post).not.toHaveBeenCalled()
+    useAuthStore.setState({ token: crypto.randomUUID() })
+    for (const [path, page] of [
+      ['/index.html?outer=private#/products?keyword=private#selection', '/products'],
+      ['/#/settings/print-templates/572?filter=private', '/settings/print-templates'],
+      ['/#/payments/ledger/customer/572?filter=private', '/payments/ledger/customer'],
+      ['/#/assistant?session=private', '/assistant'],
+      ['/#/assistant/sessions/00000000-0000-4000-8000-000000000002', '/assistant'],
+      ['/#/pda/receive/572?barcode=private', '/pda/receive'],
+      ['/#/pda/sort/bin/572', '/pda/sort/bin'],
+      ['/#/unknown/abc%2Fprivate', '/'],
+      ['/#/sales?keyword=private', '/sale'],
+      ['/#/403?ref=private', '/403'],
+    ]) {
+      window.history.replaceState(null, '', path)
+      reportReactRenderError(error, info, { boundary: 'global' })
+      expect(post).toHaveBeenLastCalledWith('/system/error-report', {
+        url: page, message: error.message, stack: error.stack, componentStack: info.componentStack,
+      }, { skipGlobalError: true })
+      expect(window.location.pathname + window.location.search + window.location.hash).toBe(path)
+    }
+    expect(post).toHaveBeenCalledTimes(10)
+  } finally {
+    window.history.replaceState(null, '', previous)
+    useAuthStore.setState({ token })
+  }
 })

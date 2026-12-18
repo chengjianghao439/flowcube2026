@@ -207,17 +207,34 @@ const requestStatus = async (req, res, next) => {
   } catch (e) { next(e) }
 }
 
+// 同时接受新版的页面路径和旧版桌面、PDA、浏览器的完整地址。
+function reportedPage(value) {
+  if (typeof value !== 'string' || !value) return ''
+  let path = value.startsWith('#/') ? value.slice(1) : value
+  if (!path.startsWith('/')) {
+    try {
+      const url = new URL(value)
+      path = url.hash.startsWith('#/') ? url.hash.slice(1) : /^https?:$/.test(url.protocol) ? url.pathname : '/'
+    } catch { return '/' }
+  }
+  const { diagnosticPath } = require('../../utils/diagnosticPath')
+  const safe = diagnosticPath({ path })
+  if (safe === '/403') return safe
+  if (safe.startsWith('/assistant/')) return '/assistant'
+  const pda = safe.match(/^\/pda(?:\/[a-z][a-z-]*)?(?:\/(?:bin|sku))?(?=\/|$)/)
+  if (pda) return pda[0]
+  return safe.match(/^\/[a-z][a-z-]*(?:\/[a-z][a-z-]*){0,2}(?=\/|$)/)?.[0].slice(0, 500) || '/'
+}
+
 /**
  * 前端错误上报（P2-12 错误追踪）：GlobalErrorBoundary 捕获 render 错误时调用。
  * 用 logger.error 记录 → 配置了 LOKI_URL 时自动进 Loki（与后端错误同一检索源）。
- * 只记一条 warn 级日志，绝不抛错影响响应。
- *
- * 加固（2026-08-22）：url 剥查询串（防 query 里的敏感参数进日志）；stack 截断+脱敏字符。
+ * 地址只保留页面位置，堆栈沿用原有截断和字符清理。
  */
 const reportError = async (req, res, next) => {
   try {
     const { message, stack, componentStack, url } = req.body || {}
-    const safeUrl = String(url || '').split('?')[0].slice(0, 500)
+    const safeUrl = reportedPage(url)
     const sanitize = s => String(s || '').replace(/[^\x20-\x7E一-龥]/g, '?').slice(0, 2000)
     logger.error('[frontend-error] ' + String(message || '未知前端错误').slice(0, 500),
       { url: safeUrl, stack: sanitize(stack), componentStack: sanitize(componentStack) },
