@@ -181,6 +181,63 @@ test('混合来源不同采购价仍按容器归属上架结算，重复确认�
   const costs = await rows("SELECT unit_price FROM inventory_logs WHERE ref_type='inbound_task' AND ref_id=? ORDER BY id", [a.taskId])
   assert.deepEqual(costs.map(r => Number(r.unit_price)), [10, 30])
 })
+test('历史收货错仓不能收货、计应付或借数退货，原草稿仍可撤销', async () => {
+  const f = await fixture(4)
+  const foreign = await insert('INSERT INTO inventory_warehouses(code,name) VALUES(?,?)', [ref + 'W', ref + 'W'])
+  destinationIds.push(foreign)
+  // 仅在本用例独占的合成单上模拟历史错链，保留任务的原设备仓。
+  const setOrigin = id => rows('UPDATE purchase_orders SET warehouse_id=? WHERE id=?', [id, f.poId])
+  const key = randomUUID()
+  const before = await snapshot(f)
+  try {
+    await setOrigin(foreign)
+    const rejected = await post(`/inbound-tasks/${f.taskId}/receive`, { productId: f.product.id, packages: [{ qty: 4 }] },
+      { headers: { ...headers, 'X-Request-Key': key } })
+    assert.equal(rejected.status, 409)
+    assert.equal(rejected.data.code, 'INBOUND_PURCHASE_SOURCE_INVALID')
+    assert.deepEqual(await snapshot(f), before)
+    assert.equal(await ap(f), undefined)
+  } finally { await setOrigin(warehouse.id) }
+
+  const received = await receive(f, 4, key)
+  await put(f, received.containers[0])
+  const account = await ap(f)
+  assert.equal(Number(account.total_amount), 40)
+  const body = {
+    supplierId: supplier.id, supplierName: supplier.name, warehouseId: warehouse.id, warehouseName: warehouse.name,
+    purchaseOrderId: f.poId, purchaseOrderNo: account.order_no,
+    items: [{ sourceItemId: f.purchaseItemId, productId: f.product.id, productCode: f.product.code,
+      productName: f.product.name, unit: '个', quantity: 1, unitPrice: 10 }],
+  }
+  const draft = ok(await post('/returns/purchase', body))
+  const conn = await pool.getConnection()
+  try {
+    await rows('UPDATE inbound_tasks SET warehouse_id=? WHERE id=?', [foreign, f.taskId])
+    const source = await http.get('/api/returns/purchase/source-order?orderNo=' + encodeURIComponent(account.order_no), { token })
+    const create = await post('/returns/purchase', body)
+    const confirm = await post(`/returns/purchase/${draft.id}/confirm`)
+    for (const result of [source, create, confirm]) {
+      assert.equal(result.status, 409)
+      assert.equal(result.data.code, 'PURCHASE_RETURN_SOURCE_INVALID')
+    }
+    assert.deepEqual(await rows('SELECT id,status FROM purchase_returns WHERE purchase_order_id=?', [f.poId]), [{ id: draft.id, status: 1 }])
+    assert.equal(await one("SELECT id FROM warehouse_tasks WHERE task_type='purchase_return' AND return_id=?", [draft.id]), undefined)
+    const { recomputePurchasePayable } = require('../backend/src/modules/inbound-tasks/inbound-tasks.settle')
+    await conn.beginTransaction()
+    await conn.query('SELECT id FROM purchase_orders WHERE id=? FOR UPDATE', [f.poId])
+    await assert.rejects(recomputePurchasePayable(conn, f.poId), { code: 'INBOUND_PURCHASE_SOURCE_INVALID' })
+    await conn.rollback()
+    ok(await post(`/returns/purchase/${draft.id}/cancel`))
+    assert.deepEqual(await ap(f), account)
+    const stock = await one('SELECT quantity,reserved FROM inventory_stock WHERE product_id=? AND warehouse_id=?', [f.product.id, warehouse.id])
+    assert.deepEqual([Number(stock.quantity), Number(stock.reserved)], [4, 0])
+  } finally {
+    await conn.rollback()
+    conn.release()
+    await rows('UPDATE inbound_tasks SET warehouse_id=? WHERE id=?', [warehouse.id, f.taskId])
+  }
+})
+
 test('同采购跨批结算保留已付与首次账期，并扣已执行退货来源金额', async () => {
   const f = await fixture(100, { taskQty: 40 })
   const first = await receive(f, 40); await put(f, first.containers[0])

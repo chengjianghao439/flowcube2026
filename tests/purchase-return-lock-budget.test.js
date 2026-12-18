@@ -216,7 +216,7 @@ test('错挂已审核收货不得触发采购短装关单或重算应付，同�
   assert.deepEqual(own.stages, ['rc','begin','lock-po','payable','purchase_orders','commit'])
 })
 const input = { supplierId: 4, supplierName: 'fixture', warehouseId: 8, warehouseName: 'fixture', purchaseOrderId: 10, purchaseOrderNo: 'PO10', operator, scopeWarehouseIds: [8], items: [{ sourceItemId: 101, productId: 3, productName: 'fixture', quantity: 3, unitPrice: 99, unit: '个' }] }
-function fixture({ verified = true, photographed = true, waitBudget = false, legacy = false, orphan = false, driftPR = false, driftWT = false, pendingCancel = false, tasks, wrongPOWarehouse = false, replayData } = {}) {
+function fixture({ verified = true, photographed = true, waitBudget = false, legacy = false, orphan = false, driftPR = false, driftWT = false, pendingCancel = false, tasks, wrongPOWarehouse = false, replayData, sourceRead, shipReplay } = {}) {
   const events = [], sqls = [], moves = [], inserts = [], cancelOptions = [], poLockIds = [], headroomInputs = []
   let isolation = 'RR', pendingRC = false, returned = 0
   const po = { id: 10, order_no: 'PO10', supplier_id: 4, supplier_name: 'fixture', warehouse_id: wrongPOWarehouse ? 9 : 8, status: 2, total_amount:120 }
@@ -239,6 +239,13 @@ function fixture({ verified = true, photographed = true, waitBudget = false, leg
       }
       if (sql.includes('sale_order_expected_bindings')) return [[]]
       if (sql.startsWith('SET TRANSACTION ISOLATION LEVEL READ COMMITTED')) { pendingRC = true; events.push('nextRC'); return [{}] }
+      if (sourceRead && sql.includes('AS received_qty') && sql.includes('AS returned_qty') && sql.includes('FROM purchase_order_items poi')) {
+        assert.match(sql, /FROM inbound_task_items iti/)
+        assert.match(sql, /FROM purchase_return_items pri/)
+        assert.doesNotMatch(sql, /FOR SHARE|FOR UPDATE/)
+        events.push('source')
+        return sourceRead(sql, args)
+      }
       if (sql.includes('FROM purchase_orders')) {
         if (/FOR UPDATE|FOR SHARE/.test(sql)) { events.push(sql.includes('FOR UPDATE') ? 'PO:X' : 'PO:S'); poLockIds.push(Number(args[0])); if (waitBudget) returned = 8 }
         return [[{ ...po, id: typeof args[0] === 'number' ? args[0] : 10 }]]
@@ -304,6 +311,10 @@ function fixture({ verified = true, photographed = true, waitBudget = false, leg
   const commitFulfillment = async actual => { assert.equal(actual, conn); await conn.commit() }
   const request = { beginCreationOperationRequest: async actual => { assert.equal(actual, conn); return { replay: false } }, beginResourceOperationRequest: async actual => { assert.equal(actual, conn); return { replay: false } }, completeOperationRequest: async actual => assert.equal(actual, conn) }
   const locksPath = 'modules/returns/returns.purchase-lock.js'
+  if (shipReplay) request.beginResourceOperationRequest = async actual => {
+    assert.equal(actual, conn)
+    return { replay: true, responseData: shipReplay }
+  }
   if (replayData) request.beginCreationOperationRequest = async actual => {
     assert.equal(actual, conn)
     return { id: 41, replay: true, responseData: replayData }
@@ -324,8 +335,8 @@ function fixture({ verified = true, photographed = true, waitBudget = false, leg
   })
   const returns = load('modules/returns/returns-purchase.service.js', {
     './returns.create-receipt': load('modules/returns/returns.create-receipt.js', { '../../utils/AppError': AppError, '../../utils/warehouseScope': scope }),
-    '../refunds/supplier-refunds.pr-gate': { assertNoPendingRefund: async () => ({ received: false }) },
-    '../../config/db': { pool: { getConnection: async () => conn } }, '../../utils/AppError': AppError,
+    '../refunds/supplier-refunds.pr-gate': { assertNoPendingRefund: async () => { events.push('refund'); return { received: false } } },
+    '../../config/db': { pool: { getConnection: async () => conn, query: sourceRead } }, '../../utils/AppError': AppError,
     '../../utils/statusTransition': transition, '../../constants/documentStatusRules': status,
     './return-events.service': returnEvents, './returns.shipment-command': shipment,
     '../../constants/warehouseTaskStatus': warehouseStatus, '../../utils/requestContext': { getRequestId: () => null }, '../../utils/operationRequest': request,
@@ -664,3 +675,151 @@ test('actual confirmPR passes exact locked PR identity to headroom only with lin
  const old = fixture({legacy:true}); old.pr.status=1
  await old.returns.confirmPR(11,operator,[8]); assert.equal(old.headroomInputs.length,0)
 })
+
+// 接入真实读来源与创建/确认/出库服务的 SELECT。故障只注入内存数据，写入只记录原事务夹具的调用。
+function purchaseReturnSources(t, change = '') {
+  const { DatabaseSync } = require('node:sqlite')
+  const db = new DatabaseSync(':memory:')
+  t.after(() => db.close())
+  db.exec(`
+    CREATE TABLE purchase_orders(id INTEGER PRIMARY KEY, order_no, supplier_id, warehouse_id, deleted_at);
+    CREATE TABLE purchase_order_items(id INTEGER PRIMARY KEY, order_id, product_id, unit_price, unit, quantity, amount);
+    CREATE TABLE inbound_tasks(id INTEGER PRIMARY KEY, purchase_order_id, warehouse_id, status, audit_status, deleted_at);
+    CREATE TABLE inbound_task_items(id INTEGER PRIMARY KEY, task_id, purchase_order_id, purchase_item_id, product_id, received_qty);
+    CREATE TABLE purchase_returns(id INTEGER PRIMARY KEY, purchase_order_id, purchase_order_no, supplier_id, warehouse_id, status, deleted_at);
+    CREATE TABLE purchase_return_items(id INTEGER PRIMARY KEY, return_id, purchase_item_id, product_id, quantity);
+    INSERT INTO purchase_orders VALUES (10,'PO10',4,8,NULL),(20,'PO20',4,8,NULL);
+    INSERT INTO purchase_order_items VALUES (101,10,3,4,'个',10,40),(102,10,3,8,'个',10,80),(201,20,3,4,'个',10,40);
+    INSERT INTO inbound_tasks VALUES (1,NULL,8,3,0,NULL),(2,10,8,4,1,NULL),(3,10,9,5,0,NULL),(4,10,9,4,1,1);
+    INSERT INTO inbound_task_items VALUES (1,1,10,101,3,4),(2,1,20,201,3,3),(3,2,10,101,3,2),
+      (4,3,10,101,3,8),(5,4,10,101,3,9);
+    INSERT INTO purchase_returns VALUES (11,10,'PO10',4,8,2,NULL),(12,10,'PO10',4,9,4,NULL),
+      (13,10,'PO10',4,9,3,1),(14,20,'PO20',4,8,1,NULL);
+    INSERT INTO purchase_return_items VALUES (21,11,101,3,2),(22,12,101,3,3),(23,13,101,3,4),(24,14,201,3,2);
+    ${change};
+    PRAGMA query_only=ON;
+  `)
+  return async (sql, args) => {
+    assert.match(sql, /^\s*SELECT/)
+    assert.doesNotMatch(sql, /FOR SHARE|FOR UPDATE/)
+    return [db.prepare(sql).all(...args)]
+  }
+}
+const sourceError = { code: 'PURCHASE_RETURN_SOURCE_INVALID', statusCode: 409 }
+const wrongTask = 'UPDATE inbound_tasks SET warehouse_id=9 WHERE id=1'
+
+test('可退量保留本仓已收未审与混单，按行减有效采退，错仓作废和软删不占额度', async t => {
+  const f = fixture({ sourceRead: purchaseReturnSources(t, 'UPDATE purchase_returns SET purchase_order_no=NULL WHERE id=11') })
+  const source = await f.returns.loadPurchaseSourceOrderByNo('PO10', [8])
+  assert.deepEqual(Array.from(source.items, r => [r.sourceItemId, r.receivedQty, r.returnedQty, r.remainingQty]),
+    [[101, 6, 2, 4], [102, 0, 0, 0]])
+  await assert.rejects(f.returns.loadPurchaseSourceOrderByNo('PO10', [9]), e => e.statusCode === 403)
+  await assert.rejects(f.returns.createPR({ ...input, items: [{ ...input.items[0], quantity: 5 }] }), /超出实际收货数量/)
+  await f.returns.createPR(input)
+  assert.ok(f.inserts.length > 0)
+})
+
+for (const [label, change] of [
+  ['收货跨仓', wrongTask],
+  ['收货同明细错单', 'UPDATE inbound_task_items SET purchase_order_id=20 WHERE id=1'],
+  ['收货混单缺行采购', 'UPDATE inbound_task_items SET purchase_order_id=NULL WHERE id=1'],
+  ['收货同明细错品', 'UPDATE inbound_task_items SET product_id=5 WHERE id=3'],
+  ['退货跨仓', 'UPDATE purchase_returns SET warehouse_id=9 WHERE id=11'],
+  ['退货同明细错单', 'UPDATE purchase_returns SET purchase_order_id=20 WHERE id=11'],
+  ['退货同明细错品', 'UPDATE purchase_return_items SET product_id=5 WHERE id=21'],
+  ['退货供应商不符', 'UPDATE purchase_returns SET supplier_id=5 WHERE id=11'],
+  ['退货单号不符', "UPDATE purchase_returns SET purchase_order_no='PO20' WHERE id=11"],
+  ['收货另单行错挂本采购', 'UPDATE inbound_task_items SET purchase_order_id=10 WHERE id=2'],
+  ['退货另单行错挂本采购', "UPDATE purchase_returns SET purchase_order_id=10,purchase_order_no='PO10' WHERE id=14"],
+]) {
+  test(label + '，读取和创建整单拒绝，不按访问者仓库过滤后重算', async t => {
+    const f = fixture({ sourceRead: purchaseReturnSources(t, change) })
+    for (const scopeIds of [[8], [8, 9], null]) {
+      await assert.rejects(f.returns.loadPurchaseSourceOrderByNo('PO10', scopeIds), sourceError)
+      await assert.rejects(f.returns.createPR({ ...input, scopeWarehouseIds: scopeIds }), sourceError)
+    }
+    assert.deepEqual(f.inserts, [])
+    assert.deepEqual(f.events.filter(e => ['PO:X', 'POI', 'source', 'rollback'].includes(e)),
+      Array(3).fill(['PO:X', 'POI', 'source', 'rollback']).flat())
+  })
+}
+
+test('既有采退草稿确认在退款检查之后复核，异常不创任务、不占库、仍可撤销', async t => {
+  const f = fixture({ sourceRead: purchaseReturnSources(t, wrongTask) })
+  f.pr.status = 1
+  await assert.rejects(f.returns.confirmPR(11, operator, [8]), sourceError)
+  assert.deepEqual(f.events.filter(e => ['PO:S', 'PR', 'refund', 'source', 'createWT', 'reserve', 'PR:status', 'rollback'].includes(e)),
+    ['PO:S', 'PR', 'refund', 'source', 'rollback'])
+  assert.equal(f.headroomInputs.length, 0)
+  await f.returns.cancelPR(11, operator, [8])
+  assert.equal(f.pr.status, 4)
+  assert.equal(f.events.filter(e => e === 'source').length, 1)
+})
+
+test('确认后错仓在任务锁与重放之后、实物与应付之前复核；成功重放不重做', async t => {
+  const sourceRead = purchaseReturnSources(t, wrongTask)
+  const f = fixture({ sourceRead })
+  const ship = x => x.ship.ship(31, operator, { saleOrderId: null }, { scopeWarehouseIds: [8], pdaWarehouseId: 8 })
+  await assert.rejects(ship(f), sourceError)
+  assert.deepEqual(f.events.filter(e => ['PO:S', 'PR', 'WT', 'source', 'inventory', 'AP', 'rollback'].includes(e)),
+    ['PO:S', 'PR', 'WT', 'source', 'rollback'])
+  assert.deepEqual(f.moves, [])
+  const shipReplay = { taskId: 31 }
+  const replay = fixture({ sourceRead, shipReplay })
+  assert.deepEqual(await ship(replay), shipReplay)
+  assert.ok(!replay.events.includes('source'))
+  assert.deepEqual(replay.moves, [])
+})
+
+test('内部出库入口不能绕过来源与任务身份，错仓已确认单仍能走原撤销', async t => {
+  const sourceRead = purchaseReturnSources(t, wrongTask)
+  const direct = fixture({ sourceRead })
+  const submit = purchaseReturnIdentity => direct.ship.shipWithinTransaction(direct.conn, 31, operator, null, {
+    scopeWarehouseIds: [8], pdaWarehouseId: 8, purchaseReturnIdentity,
+  })
+  await assert.rejects(submit(null), { code: 'PURCHASE_RETURN_SOURCE_CHANGED' })
+  await assert.rejects(submit(direct.pr), sourceError)
+  assert.deepEqual(direct.moves, [])
+  assert.equal(direct.events.includes('AP'), false)
+  const cancel = fixture({ sourceRead })
+  await cancel.returns.cancelPR(11, operator, [8])
+  assert.equal(cancel.pr.status, 4)
+  assert.equal(cancel.cancelOptions[0].purchaseReturnId, 11)
+  assert.equal(cancel.events.includes('source'), false)
+})
+
+test('同仓已确认单保留原价与数量，锁前不读来源，直接出库只扣一次', async t => {
+  const f = fixture({ sourceRead: purchaseReturnSources(t) })
+  await f.ship.ship(31, operator, null, { scopeWarehouseIds: [8], pdaWarehouseId: 8 })
+  assert.deepEqual(f.events.filter(e => ['PO:S', 'PR', 'WT', 'source', 'inventory', 'AP'].includes(e)),
+    ['PO:S', 'PR', 'WT', 'source', 'inventory', 'AP'])
+  assert.equal(f.moves.length, 1)
+  assert.equal(f.moves[0].unitPrice, 4)
+  assert.equal(f.moves[0].quantity ?? f.moves[0].qty, 2)
+})
+
+for (const frozen of [false, true]) {
+  test(`跳过来源查询直接开单也不能借用异仓数量，合法混单仍可开单（冻结金额=${frozen}）`, async t => {
+    const prepare = change => {
+      const sourceRead = purchaseReturnSources(t, 'UPDATE purchase_returns SET status=4 WHERE id=11;' + change)
+      const f = fixture({ sourceRead })
+      f.pr.status = 4
+      if (frozen) {
+        const money = require('../backend/src/modules/purchase/purchase.cash-money')
+        const lines = [101, 102].map((id, i) => ({
+          id, product_id: 3, order_id: 10, quantity: 10, unit: '个', unit_price: 4 * (i + 1), amount: 40 * (i + 1),
+        }))
+        f.po.cash_basis = money.freezeBasis(f.po, lines)
+      }
+      return f
+    }
+    const wrong = prepare(wrongTask)
+    await assert.rejects(wrong.returns.createPR(input), sourceError)
+    assert.deepEqual(wrong.inserts, [])
+    const correct = prepare('')
+    await correct.returns.createPR(input)
+    assert.ok(correct.inserts.length > 0)
+    assert.deepEqual(correct.events.filter(e => ['PO:X', 'POI', 'source', 'commit'].includes(e)),
+      ['PO:X', 'POI', 'source', 'commit'])
+  })
+}

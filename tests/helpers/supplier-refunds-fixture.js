@@ -82,6 +82,19 @@ function fixture(options = {}) {
         events.push('alloc:status');return [{affectedRows:changed}]
       }
       if(sql.startsWith('UPDATE purchase_returns SET')){ const [to,id,from]=args;assert.equal(id,11);const row=state.purchase_returns.find(r=>r.id===id&&r.status===from);if(!row)return [{affectedRows:0}];row.status=to;events.push('PR:status');return [{affectedRows:1}] }
+      if(sql.startsWith('SELECT poi.*,')&&sql.includes('AS invalid_inbound_item')&&sql.includes('AS invalid_return_item')){
+        assert.deepEqual(Array.from(args),[10,10,10])
+        assert.doesNotMatch(sql,/FOR SHARE|FOR UPDATE/)
+        assert.match(sql,/FROM inbound_task_items iti JOIN inbound_tasks it/)
+        assert.match(sql,/it\.warehouse_id=po\.warehouse_id/)
+        assert.match(sql,/pr\.warehouse_id=po\.warehouse_id/)
+        assert.match(sql,/FROM purchase_order_items poi JOIN purchase_orders po/)
+        // 这里仅模拟同仓已收与当前有效退货。真实来源 SQL 的异常组合在 purchase-return-lock-budget 中执行。
+        return [state.purchase_order_items.filter(i=>i.order_id===10).map(i=>({
+          ...i,received_qty:i.quantity,invalid_inbound_item:0,invalid_return_item:0,
+          returned_qty:state.purchase_return_items.filter(r=>r.purchase_item_id===i.id&&state.purchase_returns.some(h=>h.id===r.return_id&&h.deleted_at==null&&h.status!==4)).reduce((sum,r)=>sum+Number(r.quantity),0),
+        }))]
+      }
       if(/^SELECT /.test(sql)){
         const m=/ FROM ([a-z_]+)(?:\s|$)/.exec(sql);assert.ok(m,sql);const table=m[1]
         if(!Object.hasOwn(state,table))throw Error('Unknown SQL '+sql)

@@ -24,7 +24,7 @@ const {
   assertTaskScope,
 } = require('./warehouse-tasks.helpers')
 const { findById } = require('./warehouse-tasks.query')
-const { peekPurchaseReturn, lockPurchaseReturn } = require('../returns/returns.purchase-lock')
+const { peekPurchaseReturn, lockPurchaseReturn, readPurchaseReturnSources } = require('../returns/returns.purchase-lock')
 
 /**
  * 调用方持有事务。仓库扣库存和更新任务，销售与退货命令回写各自单据。
@@ -85,6 +85,8 @@ async function shipWithinTransaction(conn, id, operator, saleData, { requestKey,
   }
 
   const rule = assertWarehouseTaskAction('ship', taskRow.status)
+  // 保留 PO→PR→WT 锁序，等任务锁和成功重放检查后才读历史来源，不在等待 WT 前建立快照。
+  if (lockedPurchaseReturn?.po) await readPurchaseReturnSources(conn, lockedPurchaseReturn.po.id)
   if (!isValidTransition(taskRow.status, rule.toStatus)) throw new AppError(`非法状态迁移：${taskRow.status} → ${rule.toStatus}`, 400)
   const strategy = resolveShipStrategy(taskRow, saleRow)
   if (handlingLink) {
