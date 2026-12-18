@@ -1,6 +1,6 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import { money } from '@/lib/format'
-import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { AppDialog } from '@/components/shared/AppDialog'
 import { QueryErrorState } from '@/components/shared/QueryErrorState'
 import { CustomerFinder } from '@/components/finder/CustomerFinder'
@@ -21,7 +21,7 @@ import { toast } from '@/lib/toast'
 import { confirmAction } from '@/lib/confirm'
 import { formatDisplayDate, todayYmd } from '@/lib/dateTime'
 import { UncertainSubmitNotice } from './UncertainSubmitNotice'
-import { useIdempotentSubmit } from './useIdempotentSubmit'
+import { usePaymentSubmission } from './useIdempotentSubmit'
 import { cashCents, cashText } from './cashCent'
 
 interface Props {
@@ -65,8 +65,6 @@ export function SettleReceiptDialog({ open, onClose, type, settlementTypes, rece
 
   const { can } = usePermission()
   const canExecute = can(PERMISSIONS.PAYMENT_EXECUTE)
-  const permissionRef = useRef(canExecute)
-  permissionRef.current = canExecute
   const [partyId, setPartyId] = useState<number | null>(null)
   const [finderOpen, setFinderOpen] = useState(false)
   const [partyName, setPartyName] = useState('')
@@ -78,20 +76,36 @@ export function SettleReceiptDialog({ open, onClose, type, settlementTypes, rece
   /** recordId → 分配金额（字符串，便于处理输入中间态） */
   const [alloc, setAlloc] = useState<Record<number, string>>({})
 
-  // 请求键轮换时机交给守卫（见 useIdempotentSubmit）：成功与明确被拒才换，超时/断网与期间已结账保留
-  const guard = useIdempotentSubmit({
-    action: isContinue ? 'payment.receipt.settle' : 'payment.receipt.create',
-    prefix: 'receipt',
-  })
+  function invalidatePaymentViews() {
+    qc.invalidateQueries({ queryKey: ['payments'] })
+    qc.invalidateQueries({ queryKey: ['reconciliation'] })
+    qc.invalidateQueries({ queryKey: ['payment-receipts'] })
+    qc.invalidateQueries({ queryKey: ['payment-statements'] })
+    qc.invalidateQueries({ queryKey: ['payment-statement-detail'] })
+    qc.invalidateQueries({ queryKey: ['party-ledger'] })
+    qc.invalidateQueries({ queryKey: ['finance-accounts'] })
+    qc.invalidateQueries({ queryKey: ['finance-account-transactions'] })
+    qc.invalidateQueries({ queryKey: ['finance-dashboard'] })
+    qc.invalidateQueries({ queryKey: ['dash-finance'] })
+  }
 
-  // 本次提交指向哪张汇款单（继续核销才有；新建收付款单为 null）。
-  // 用来：① 把 receiptId 绑进「查询上次结果」的 action，使服务端能精确定位本笔；
-  //       ② 查询完成时判断「提交的那一张」是否仍是「当前正在看的这一张」，避免关掉另一张的草稿。
-  const submittedReceiptIdRef = useRef<number | null>(null)
-  const submittedReceiptNoRef = useRef<string | null>(null)
-  // 当前正在看的这一张（新建模式为 null）——每次 render 更新，查询完成时用它跟「查询发起时的快照」比
-  const currentReceiptIdRef = useRef<number | null>(null)
-  currentReceiptIdRef.current = receipt?.id ?? null
+  const guard = usePaymentSubmission<{ balance: number }>({
+    action: receipt ? `payment.receipt.settle.${receipt.id}` : 'payment.receipt.create',
+    prefix: 'receipt',
+    allowed: open && canExecute,
+    onSuccess: (res, sameTarget, label) => {
+      invalidatePaymentViews()
+      const left = Number(res?.balance ?? 0)
+      const result = left > 0 ? `${actionLabel}登记成功，还有 ${balanceLabel(left)} 未核销` : `${actionLabel}登记并核销完成`
+      toast.success(sameTarget ? result : `${result}（${label}）`)
+      if (sameTarget) onClose()
+    },
+    onRecovered: (sameTarget, label) => {
+      invalidatePaymentViews()
+      toast.success(`上次提交已成功，无需重复登记（${label}）`)
+      if (sameTarget) onClose()
+    },
+  })
 
   // 上一次填的是哪一张汇款单（null＝「新建」）。用来区分「重新打开同一笔」与「换了另一笔」：
   // 后者是另一笔业务，表单必须按新的业务对象重建，不能沿用上一张的往来方与金额。
@@ -165,14 +179,14 @@ export function SettleReceiptDialog({ open, onClose, type, settlementTypes, rece
   const totalAmount = Number(amount) || 0
   const allocatedUnits = Object.values(alloc).reduce<bigint>((sum, value) => sum + (cashCents(value) ?? 0n), 0n)
   const candidatesReady = !isError && !isPending && !isFetching
-  const canUseAllocations = guard.uncertain || allocatedUnits === 0n || candidatesReady
+  const canUseAllocations = guard.retrying || allocatedUnits === 0n || candidatesReady
   const candidateBalances = useMemo(() => new Map(candidates.map(c => [c.key, cashCents(c.balance)])), [candidates])
   const validAllocations = Object.entries(alloc).every(([id, value]) => {
     const units = cashCents(value)
     const balance = candidateBalances.get(Number(id))
     // An uncertain original submission may already have consumed this balance.
     // Keep the existing same-key retry/query contract; the server owns replay.
-    return units != null && units >= 0n && (guard.uncertain || (balance != null && units <= balance))
+    return units != null && units >= 0n && (guard.retrying || (balance != null && units <= balance))
   })
   const unallocatedUnits = (totalUnits ?? 0n) - allocatedUnits
   const allocatedTotal = Number(allocatedUnits) / 100
@@ -197,68 +211,50 @@ export function SettleReceiptDialog({ open, onClose, type, settlementTypes, rece
       : `账款已全部分配完，仍有 ${money(Number(left) / 100)} 未分配，将留作预${actionLabel}`)
   }
 
-  const mut = useMutation({
-    mutationFn: async () => {
-      if (!permissionRef.current) throw new Error('没有登记核销权限')
-      if (!isContinue && !guard.uncertain && !accountAvailable) throw Object.assign(new Error('请选择启用的资金账户'), { status: 400 })
-      if (!canUseAllocations) throw Object.assign(new Error('请先重新读取待核销明细'), { status: 400 })
-      if (totalUnits == null || totalUnits <= 0n || !validAllocations || unallocatedUnits < 0n) throw Object.assign(Error('金额与核销金额须按分填写且不能超过余额'), { status: 400 })
-      const settleTargetId = isContinue && receipt ? receipt.id : null
-      submittedReceiptIdRef.current = settleTargetId
-      submittedReceiptNoRef.current = settleTargetId != null && receipt ? receipt.receiptNo : null
-      guard.remember(
-        `${actionLabel} ${money(totalAmount)} · ${payDate} · ${partyName.trim()}`
-          + (settleTargetId != null && receipt ? ` · 汇款单 ${receipt.receiptNo}` : ''),
-        settleTargetId != null ? `payment.receipt.settle.${settleTargetId}` : undefined,
-      )
-      const allocations = Object.entries(alloc)
-        .map(([id, v]) => ({
-          ...(byStatement ? { statementId: Number(id) } : { recordId: Number(id) }),
-          amount: Number(v) || 0,
-        }))
-        .filter(a => a.amount > 0)
-      const cfg = { skipGlobalError: true }
-      if (isContinue && receipt) {
-        const origDate = formatDisplayDate(receipt.paymentDate, '')
-        if (origDate && payDate && payDate < origDate) {
-          throw Object.assign(new Error(`核销日期不能早于原汇款日期 ${origDate}`), { status: 400 })
-        }
-        const effectiveSettleDate = payDate && payDate !== origDate ? payDate : undefined
-        return settleReceiptApi(receipt.id, allocations, guard.keyRef.current, cfg, effectiveSettleDate)
-      }
-      return createReceiptApi({
-        type, ...(partyId ? { partyId } : {}), partyName: partyName.trim(), amount: totalAmount,
-        paymentDate: payDate, method, accountId: Number(accountId),
-        remark: remark || undefined, allocations,
-      }, guard.keyRef.current, cfg)
-    },
-    onSuccess: (res) => {
-      guard.settle()
-      qc.invalidateQueries({ queryKey: ['payments'] })
-      qc.invalidateQueries({ queryKey: ['reconciliation'] })
-      qc.invalidateQueries({ queryKey: ['payment-receipts'] })
-      qc.invalidateQueries({ queryKey: ['payment-statements'] })
-      qc.invalidateQueries({ queryKey: ['payment-statement-detail'] })
-      qc.invalidateQueries({ queryKey: ['party-ledger'] })
-      qc.invalidateQueries({ queryKey: ['finance-accounts'] })
-      qc.invalidateQueries({ queryKey: ['finance-account-transactions'] })
-      qc.invalidateQueries({ queryKey: ['finance-dashboard'] })
-      qc.invalidateQueries({ queryKey: ['dash-finance'] })
-      const left = Number(res?.balance ?? 0)
-      toast.success(left > 0 ? `${actionLabel}登记成功，还有 ${balanceLabel(left)} 未核销` : `${actionLabel}登记并核销完成`)
-      onClose()
-    },
-    onError: (e) => {
-      const kind = guard.classify(e)
-      if (kind === 'uncertain') return
-      toast.error(e instanceof Error ? e.message : '提交失败')
-    },
-  })
-
   const receiptOrigDate = isContinue && receipt ? formatDisplayDate(receipt.paymentDate, '') : ''
   const settleDateTooEarly = Boolean(isContinue && receiptOrigDate && payDate && payDate < receiptOrigDate)
-  const canSubmit = partyName.trim() && totalUnits != null && totalUnits > 0n && validAllocations && unallocatedUnits >= 0n && !mut.isPending
-    && canUseAllocations && !settleDateTooEarly && (isContinue || (guard.uncertain ? !!accountId : accountAvailable))
+  const canSubmit = partyName.trim() && totalUnits != null && totalUnits > 0n && validAllocations && unallocatedUnits >= 0n && !guard.isPending
+    && canUseAllocations && !settleDateTooEarly && (isContinue || (guard.retrying ? !!accountId : accountAvailable))
+
+  function submit() {
+    if (!canExecute || !canSubmit) return
+    const allocations = Object.entries(alloc)
+      .map(([id, value]) => ({
+        ...(byStatement ? { statementId: Number(id) } : { recordId: Number(id) }),
+        amount: Number(value) || 0,
+      }))
+      .filter(a => a.amount > 0)
+    const cfg = { skipGlobalError: true }
+    const label = `${actionLabel} ${money(totalAmount)} · ${payDate} · ${partyName.trim()}`
+    if (receipt) {
+      const settleDate = payDate && payDate !== receiptOrigDate ? payDate : undefined
+      const settle = guard.prepare(
+        { allocations, settleDate }, `${label} · 汇款单 ${receipt.receiptNo}`,
+        key => settleReceiptApi(receipt.id, allocations, key, cfg, settleDate),
+      )
+      settle?.()
+      return
+    }
+    const body = {
+      type, ...(partyId ? { partyId } : {}), partyName: partyName.trim(), amount: totalAmount,
+      paymentDate: payDate, method, accountId: Number(accountId),
+      remark: remark || undefined, allocations,
+    }
+    const create = guard.prepare(body, label, key => createReceiptApi(body, key, cfg))
+    if (!create) return
+    const account = accounts.find(a => String(a.id) === accountId)
+    if (isPayableType(type) && account && totalAmount > account.currentBalance + 1e-6) {
+      confirmAction({
+        title: '账户余额不足',
+        description: `账户「${account.name}」当前余额 ${money(account.currentBalance)}，本次付款 ${money(totalAmount)} 将形成负余额。确认继续？`,
+        variant: 'destructive',
+        confirmText: '仍然付款',
+        onConfirm: create,
+      })
+      return
+    }
+    create()
+  }
 
   return (
     <>
@@ -277,50 +273,14 @@ export function SettleReceiptDialog({ open, onClose, type, settlementTypes, rece
         footer={
           <div className="flex justify-end gap-2">
             <Button variant="outline" onClick={onClose}>取消</Button>
-            {canExecute && <Button disabled={!canSubmit} onClick={() => {
-              // 应付付款(新建收付款单，从账户出账)透支前二次确认；继续核销(isContinue)不动账户、无需确认
-              const acc = accounts.find(a => String(a.id) === accountId)
-              if (!isContinue && isPayableType(type) && acc && totalAmount > acc.currentBalance + 1e-6) {
-                confirmAction({
-                  title: '账户余额不足',
-                  description: `账户「${acc.name}」当前余额 ${money(acc.currentBalance)}，本次付款 ${money(totalAmount)} 将形成负余额。确认继续？`,
-                  variant: 'destructive',
-                  confirmText: '仍然付款',
-                  onConfirm: () => mut.mutate(),
-                })
-                return
-              }
-              mut.mutate()
-            }}>
-              {mut.isPending ? '提交中…' : (allocatedTotal > 0 ? `确认核销 ${money(allocatedTotal)}` : '仅登记不核销')}
+            {canExecute && <Button disabled={!canSubmit} onClick={submit}>
+              {guard.isPending ? '提交中…' : (allocatedTotal > 0 ? `确认核销 ${money(allocatedTotal)}` : '仅登记不核销')}
             </Button>}
           </div>
         }
       >
         <div ref={bodyRef} tabIndex={-1} className="flex min-h-full flex-col gap-4 focus:outline-none">
-          <UncertainSubmitNotice
-            visible={guard.uncertain}
-            pending={guard.checkMut.isPending}
-            what={guard.lastLabelRef.current ?? undefined}
-            onCheck={() => {
-              // 点「查询上次结果」这一刻先给「这次在确认哪一次提交」拍快照：
-              // 继续核销 = 该 receipt 的 id/单号；新建收付款单 = null（新建也是一身份）。
-              // 不能等回调里现读 ref——查询期间若又发生一次提交，ref 已被换成新的目标。
-              const queriedId = submittedReceiptIdRef.current
-              const queriedNo = submittedReceiptNoRef.current
-              return guard.checkLastResult(() => {
-                qc.invalidateQueries({ queryKey: ['payments'] })
-                qc.invalidateQueries({ queryKey: ['payment-receipts'] })
-                qc.invalidateQueries({ queryKey: ['finance-accounts'] })
-                // 提示带上被确认的那张单号，避免在另一张单的界面上报一句不带身份的「已成功」
-                toast.success(`上次提交的${actionLabel}已成功，无需重复登记`
-                  + (queriedNo ? `（汇款单 ${queriedNo}）` : ''))
-                // 只有「查询指向的那一次提交」正是「现在正在看的这一张」时才关窗；
-                // 切到别的单、或切到新建模式，都保留当前未提交的草稿。
-                if (queriedId === currentReceiptIdRef.current) onClose()
-              })
-            }}
-          />
+          {guard.notice && <UncertainSubmitNotice {...guard.notice} />}
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-[minmax(160px,1fr)_minmax(220px,1.4fr)_1fr_1fr]">
             <div className="space-y-1 sm:col-span-2">
               <Label htmlFor={`${idPrefix}-party`}>{partyLabel} *</Label>

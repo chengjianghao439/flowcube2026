@@ -1,4 +1,4 @@
-import { useCallback, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { useMutation } from '@tanstack/react-query'
 import { createRequestKey } from '@/lib/requestKey'
 import { getOperationRequestStatusApi } from '@/api/operation-requests'
@@ -45,20 +45,8 @@ export function receiptDecision(status: 'pending' | 'success' | 'failed' | 'not_
     : { rotateKey: false, keepUncertain: true }
 }
 
-/**
- * 幂等提交守卫：管住请求键的轮换时机，并提供「查询上次结果」。
- *
- * 请求键就是这笔操作在服务端的身份（operation_requests 的唯一键含 request_key）。三条规则：
- *   · 成功 → 轮换（这一笔已有确定结果，下一次是全新的一笔）；
- *   · 明确被拒（4xx 业务错误）→ 轮换（这次确定没做成，别让后续重试撞上这次的痕迹）；
- *   · 收到不到答复（超时/断网）与**期间已结账**→ **保留**。
- *     前者是因为服务器可能已经做成了，要用同一个键去查回执甚至让后端回放；
- *     后者是因为补录申请必须复用同一个键重发，换了键后端会记成两笔。
- *
- * 早先的实现是「弹窗打开就换键」，那样在响应超时后用户关窗重开再提交一次，后端认不出
- * 是同一次提交，同一笔付款会被登记两遍。
- */
-export function useIdempotentSubmit({ action, prefix }: { action: string; prefix: string }) {
+// 工资、转预收付和账款调整沿用原单次提交方式。
+export function useIdempotentSubmit({ prefix }: { action: string; prefix: string }) {
   const keyRef = useRef(createRequestKey(prefix))
   // state 管渲染（提示条），ref 供回调判定：补录弹窗的确认回调是旧渲染里存下的函数，读 state 会过期
   const [uncertain, setUncertain] = useState(false)
@@ -79,74 +67,121 @@ export function useIdempotentSubmit({ action, prefix }: { action: string; prefix
     return 'rejected'
   }
 
-  // 这次提交的是什么（金额/日期/单号），供未确认提示条说明「在确认哪一笔」；
-  // 以及**查回执要用的 action**。资源级入口（如「继续核销某张汇款单」）在提交时**已经知道**
-  // 本次资源 ID，必须把它传进来（actionOverride）——否则查询只能传 base action，服务端
-  // `getScopedOperationRequestStatus` 对同键多条只认「恰好一条」：
-  //   · 同键下两条（先后核销过两张单）⇒ 返回 not_found，两笔其实都已成功却报「查不到」；
-  //   · 同键下一条（切到另一张单但**没提交**）⇒ 直接返回**那一张**的回执，界面把它当成
-  //     「本次提交成功」，还会关窗丢掉当前这张单的草稿。
-  // 创建类入口拿不到载荷指纹，只能沿用 hook 的 base action（由服务端按前缀解析）。
-  // 都用 ref：它们只在 mutationFn / remember 里写入，渲染由 uncertain 触发。
-  const lastLabelRef = useRef<string | null>(null)
-  const lastActionRef = useRef(action)
-  // 提交代次：每提交一次 +1。回执查询在途期间若又提交过一次，代次就变了——
-  // 此时回来的回执对应的是**更早**的那一次：既不能据此清掉当前这一次的「未确认」，
-  // 更不能轮换它的请求键（否则当前这一笔会被当成新的一笔重做）。
-  const submitGenRef = useRef(0)
-  const remember = (label: string, actionOverride?: string) => {
-    lastLabelRef.current = label
-    lastActionRef.current = actionOverride ?? action
-    submitGenRef.current += 1
+  const isUncertain = useCallback(() => uncertainRef.current, [])
+  return { keyRef, uncertain, uncertainRef, isUncertain, classify, settle }
+}
+
+// 一次重试被拒，只能证明这次没有执行，不能否定原来丢失响应的那笔提交。
+export function retainPaymentAttempt(retry: boolean, error: unknown) {
+  return retry || isUncertainError(error) || (error as { code?: string } | null)?.code === 'REQUEST_IN_PROGRESS'
+}
+
+type Attempt = {
+  action: string
+  key: string
+  body: string
+  label: string
+}
+type Submission<T> = {
+  attempt: Attempt
+  send: (key: string) => Promise<T>
+  retry: boolean
+}
+
+/** 只在当前弹窗组件内保留待核对记录。不同单据可共享裸键，但完整动作名和每次提交的身份独立。 */
+export function usePaymentSubmission<T>({ action, prefix, allowed, onSuccess, onRecovered }: {
+  action: string
+  prefix: string
+  allowed: boolean
+  onSuccess: (result: T, sameTarget: boolean, label: string) => void
+  onRecovered: (sameTarget: boolean, label: string) => void
+}) {
+  const nextKey = useRef(createRequestKey(prefix))
+  const current = useRef({ action, allowed })
+  current.current = { action, allowed }
+  const active = useRef<Attempt | null>(null)
+  const confirmation = useRef(0)
+  const [pending, setPending] = useState<Attempt[]>([])
+  const pendingRef = useRef(pending)
+  const isUncertain = useCallback(() => pendingRef.current.some(p => p.action === current.current.action), [])
+  const own = pending.find(p => p.action === action)
+  const notice = own ?? pending[0]
+
+  // 关窗、失权或卸载后，已经弹出的透支确认不可因重新打开或重新授权而恢复。
+  useEffect(() => () => { confirmation.current++ }, [allowed])
+
+  function finish(attempt: Attempt, retain: boolean) {
+    const remaining = pendingRef.current.filter(p => p.action !== attempt.action)
+    if (retain) remaining.unshift(attempt)
+    else if (attempt.key === nextKey.current) nextKey.current = createRequestKey(prefix)
+    pendingRef.current = remaining
+    setPending(remaining)
   }
 
-  /**
-   * 读「当下」是否处于未确认（不触发渲染）。给「打开弹窗要不要重置表单」这类 effect 用：
-   * 那里必须读最新值，不能读 state 闭包，也不该把 uncertain 放进依赖（会让重置在提交后重跑一遍）。
-   * 稳定引用，可安全放进依赖数组。
-   */
-  const isUncertain = useCallback(() => uncertainRef.current, [])
-
-  const checkMut = useMutation({
-    mutationFn: () => getOperationRequestStatusApi(keyRef.current, lastActionRef.current),
+  const write = useMutation({
+    // 由本次调用判断服务是否可达。离线时不在切单、换人或重连后自动补发资金请求。
+    networkMode: 'always',
+    retry: false,
+    gcTime: 0,
+    mutationFn: ({ attempt, send }: Submission<T>) => {
+      if (!current.current.allowed) throw new Error('当前没有登记收付款权限')
+      return send(attempt.key)
+    },
+    onSuccess: (result, { attempt }) => {
+      finish(attempt, false)
+      onSuccess(result, current.current.action === attempt.action, attempt.label)
+    },
+    onError: (error, { attempt, retry }) => {
+      finish(attempt, retainPaymentAttempt(retry, error))
+      if (!isUncertainError(error)) toast.error(error?.message || (retry ? '重试未成功，请核对上次结果' : '提交失败'))
+    },
+    onSettled: () => { active.current = null },
   })
 
-  /**
-   * 查上次提交的回执。这是「结果未确认」时唯一能确定成没成的办法——
-   * 不看就重录，可能把同一笔做两遍。
-   *
-   * @param onDone 已确认那次提交**成功**时的收尾（刷新视图、提示、关窗）
-   */
-  const checkLastResult = (onDone: () => void) => {
-    // 记下发起查询时的提交代次：返回时若已变，说明期间又提交过，这条回执属于更早那一次
-    const genAtCheck = submitGenRef.current
-    return checkMut.mutate(undefined, {
-      onSuccess: (r) => {
-        if (submitGenRef.current !== genAtCheck) {
-          // 陈旧回执：不动当前的未确认状态与请求键，避免抹掉「更晚那一次」的结果未确认
-          toast.warning('这次查到的是更早一次提交的结果；这期间你又提交过一次，请再点一次「查询上次结果」确认最新那一次')
-          return
-        }
-        if (r.status === 'success') { settle(); onDone(); return }
-        const d = receiptDecision(r.status)
-        if (d.rotateKey) {
-          markUncertain(false)
-          rotate()
-          toast.success('已确认上次提交失败，可以放心重试')
-          return
-        }
-        // pending / not_found：都保持「未确认」与原请求键（判定依据见 receiptDecision）。
-        // not_found 的成因要说清楚，否则用户会以为「服务器没收到=可以随便重录」。
-        markUncertain(true)
-        if (r.status === 'pending') {
-          toast.warning('上次提交仍在服务器处理中，请稍后再点「查询上次结果」')
-          return
-        }
-        toast.warning('系统暂时查不到这次提交：可能仍在处理中，也可能没有送达。不要换内容重录——用同一份内容再提交一次即可（系统会识别为同一笔，不会重复记账）')
-      },
-      onError: () => toast.error('查询上次结果失败，请稍后再试。确认之前请不要关掉重开重新录入，以免重复提交'),
-    })
+  // 点击时固定目标、实际请求正文和发送函数，透支确认后不能改用新渲染的表单。
+  function prepare(body: object, label: string, send: Submission<T>['send']) {
+    if (!allowed || active.current) return
+    const original = pendingRef.current.find(p => p.action === action)
+    const serialized = JSON.stringify(body)
+    if (original && original.body !== serialized) {
+      toast.warning('上次提交尚未确认，请先查询原单结果，或恢复原内容后重试')
+      return
+    }
+    const attempt: Attempt = { action, key: original?.key ?? nextKey.current, body: serialized, label: original?.label ?? label }
+    const ticket = ++confirmation.current
+    return () => {
+      if (ticket !== confirmation.current || active.current || !current.current.allowed) return
+      if (pendingRef.current.find(p => p.action === action) !== original) return
+      confirmation.current++
+      active.current = attempt
+      write.mutate({ attempt, send, retry: !!original })
+    }
   }
 
-  return { keyRef, uncertain, uncertainRef, isUncertain, classify, settle, checkMut, checkLastResult, remember, lastLabelRef }
+  const check = useMutation({
+    gcTime: 0,
+    mutationFn: (attempt: Attempt) => getOperationRequestStatusApi(attempt.key, attempt.action),
+    onSuccess: (r, attempt) => {
+      // 每次重试均生成新的 attempt 对象。旧查询只在目标没有新一轮提交时有效。
+      if (!pendingRef.current.includes(attempt) || active.current?.action === attempt.action) return
+      if (receiptDecision(r.status).rotateKey) {
+        finish(attempt, false)
+        if (r.status === 'success') onRecovered(current.current.action === attempt.action, attempt.label)
+        else toast.success('已确认上次提交失败，可以重新提交')
+      } else {
+        toast.warning(r.status === 'pending'
+          ? '上次提交仍在处理中，请稍后查询'
+          : '暂未查到记录，原请求可能仍在处理中，请稍后查询或按原内容重试')
+      }
+    },
+    onError: () => toast.error('查询上次结果失败，请稍后再试。确认前请勿重新录入'),
+  })
+
+  return {
+    prepare, isUncertain, retrying: !!own, isPending: write.isPending,
+    notice: notice && {
+      visible: true, pending: check.isPending, onCheck: () => check.mutate(notice),
+      message: `上次提交没有收到确定答复（${notice.label}）。请先查询上次结果，仅按原内容重试。刷新或离开页面后请先核对原单和资金流水。`,
+    },
+  }
 }
