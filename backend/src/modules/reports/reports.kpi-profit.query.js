@@ -53,16 +53,18 @@ async function readProfitRows(conn, saleDate, scopeWarehouseIds) {
   const effQtyExpr = 'CASE WHEN so.status = 4 THEN soi.quantity ELSE COALESCE(soi.shipped_qty, 0) END'
   const effGrossExpr = 'CASE WHEN so.status = 4 THEN soi.amount ELSE ROUND(COALESCE(soi.shipped_qty, 0) * soi.unit_price, 2) END'
   const kitConfirmedGrossExpr = `(SELECT COALESCE(SUM(dg.confirmed_gross), 0) FROM sale_dispatch_groups dg WHERE dg.order_id = so.id AND dg.confirmed_at IS NOT NULL AND dg.active = 1)`
-  const shippedOrderNetExpr = adjusted.earned(`CASE
-    WHEN so.status = 4
-      THEN GREATEST(0, GREATEST(0, so.total_amount) - GREATEST(0, COALESCE(so.discount_amount, 0)))
-    WHEN so.commercial_model = 'kit-v1'
-      THEN GREATEST(0, (${kitConfirmedGrossExpr}) - COALESCE(GREATEST(0, COALESCE(so.discount_amount, 0)) * (${kitConfirmedGrossExpr}) / NULLIF(GREATEST(0, so.total_amount), 0), 0))
-    ELSE GREATEST(0, COALESCE(SUM(${effGrossExpr}), 0) - COALESCE(GREATEST(0, COALESCE(so.discount_amount, 0)) * COALESCE(SUM(${effGrossExpr}), 0) / NULLIF(GREATEST(0, so.total_amount), 0), 0))
-  END`)
+  const fullNet = 'GREATEST(0, GREATEST(0, so.total_amount) - GREATEST(0, COALESCE(so.discount_amount, 0)))'
+  const knownNet = adjusted.earned(`CASE WHEN so.status = 4 THEN ${fullNet} END`)
+  // GROUP BY 物化时只保存原始分子、分母。提前存储除法结果会截短中间精度，
+  // 令后续税额比例与原来按完整表达式计算的结果不同。
+  const shippedOrderNetExpr = `COALESCE(a.known_net, CASE
+    WHEN a.commercial_model = 'kit-v1'
+      THEN GREATEST(0, a.kit_gross - COALESCE(a.discount * a.kit_gross / NULLIF(a.gross, 0), 0))
+    ELSE GREATEST(0, a.items_amount - COALESCE(a.discount * a.items_amount / NULLIF(a.gross, 0), 0))
+  END)`
   // 销项税额扣减（统一不含税收入口径）：扣除主账套(company_id=1)已开具未红冲销项发票税额；
   // 部分出库(status=3)按已发净额占整单折后净额比例分摊销项税，防止整单预开票把部分发货收入扣成 0。
-  const orderFullNetExpr = adjusted.target('GREATEST(0, GREATEST(0, so.total_amount) - GREATEST(0, COALESCE(so.discount_amount, 0)))')
+  const orderFullNetExpr = adjusted.target(fullNet)
   const rawOutputTaxExpr = `COALESCE((
     SELECT SUM(fi.tax_amount)
     FROM fin_invoices fi
@@ -70,10 +72,10 @@ async function readProfitRows(conn, saleDate, scopeWarehouseIds) {
       AND fi.status = 1 AND fi.deleted_at IS NULL
   ), 0)`
   const orderOutputTaxExpr = `CASE
-    WHEN so.status = 4 THEN LEAST(${shippedOrderNetExpr}, ${rawOutputTaxExpr})
-    ELSE LEAST(${shippedOrderNetExpr}, ROUND(${rawOutputTaxExpr} * LEAST(1, COALESCE((${shippedOrderNetExpr}) / NULLIF(${orderFullNetExpr}, 0), 0)), 2))
+    WHEN b.status = 4 THEN LEAST(b.shipped_before_tax, b.raw_output_tax)
+    ELSE LEAST(b.shipped_before_tax, ROUND(b.raw_output_tax * LEAST(1, COALESCE(b.shipped_before_tax / NULLIF(b.full_net, 0), 0)), 2))
   END`
-  const orderTaxExclRatioExpr = `CASE WHEN (${shippedOrderNetExpr}) > 0 THEN GREATEST(0, (${shippedOrderNetExpr}) - (${orderOutputTaxExpr})) / (${shippedOrderNetExpr}) ELSE 1 END`
+  const orderTaxExclRatioExpr = `CASE WHEN o.shipped_before_tax > 0 THEN GREATEST(0, o.shipped_before_tax - o.output_tax) / o.shipped_before_tax ELSE 1 END`
   const orderReturnRevExpr = `COALESCE((
     SELECT SUM(sr.total_amount)
     FROM sale_returns sr
@@ -96,11 +98,14 @@ async function readProfitRows(conn, saleDate, scopeWarehouseIds) {
     WHERE sr.sale_order_id = so.id AND sr.status = 3 AND sr.deleted_at IS NULL
   ), 0)`
 
-  const saleOrderSql = `SELECT
+  // 按原范围先聚合到每单一行。两张榜共用这层，避免税额与已发净额随每个引用重复展开。
+  const orderBasisSql = `SELECT
        so.id, so.order_no, so.customer_name, so.warehouse_name, so.created_at, so.status,
-       GREATEST(0, (${shippedOrderNetExpr}) - (${orderOutputTaxExpr})) AS shipped_net_amount,
-       (${orderTaxExclRatioExpr}) AS tax_excl_ratio,
-       GREATEST(0, (${shippedOrderNetExpr}) - (${orderOutputTaxExpr}) - ROUND((${orderReturnRevExpr}) * (${orderTaxExclRatioExpr}), 2)) AS total_amount,
+       so.commercial_model, GREATEST(0, so.total_amount) AS gross,
+       GREATEST(0, COALESCE(so.discount_amount, 0)) AS discount,
+       CASE WHEN so.status = 3 AND so.commercial_model = 'kit-v1' THEN ${kitConfirmedGrossExpr} END AS kit_gross,
+       ${knownNet} AS known_net, ${orderFullNetExpr} AS full_net,
+       ${rawOutputTaxExpr} AS raw_output_tax, ${orderReturnRevExpr} AS returned_amount,
        COALESCE(SUM(${effGrossExpr}), 0) AS items_amount,
        GREATEST(0, COALESCE(SUM((${effQtyExpr}) * COALESCE(soi.cost_snapshot, NULLIF(${effCostP}, 0), 0)), 0) - (${orderReturnCostExpr})) AS cost_amount,
        COALESCE(SUM(CASE WHEN (${effQtyExpr}) > 0 AND soi.cost_snapshot IS NULL AND (${effCostP}) <> 0
@@ -162,38 +167,88 @@ async function readProfitRows(conn, saleDate, scopeWarehouseIds) {
   const productRevenue = `COALESCE(SUM(GREATEST(0, COALESCE(so.shipped_net_amount * (${productEffGross}) / NULLIF(so.items_amount, 0), 0) - ROUND((${lineRetRevExpr}) * COALESCE(so.tax_excl_ratio, 1), 2))), 0)`
   const productCost = `COALESCE(SUM(GREATEST(0, (${productEffQty}) - (${lineRetQtyExpr})) * COALESCE(soi.cost_snapshot, NULLIF(${effCostP}, 0), 0)), 0)`
 
-  // 成交依据一次批读。汇总在截取前覆盖全部订单，和订单排行共用一份结果。
-  const [saleRows, productRows] = await Promise.all([
-    fetchMany(
-      `SELECT s.*, s.total_amount - s.cost_amount AS gross_profit,
-              SUM(s.total_amount) OVER () AS saleAmount,
-              SUM(s.cost_amount) OVER () AS costAmount,
-              SUM(s.estimated_cost_amount) OVER () AS estimatedCostAmount,
-              SUM(s.missing_cost_line_count) OVER () AS missingCostLineCount
-       FROM (${saleOrderSql}) s
-       ORDER BY gross_profit DESC, s.created_at DESC, s.id DESC
-       LIMIT 20`,
-      saleParams, conn,
-    ),
-    fetchMany(
-      `SELECT
+  const productTotalsSql = `SELECT
          p.id, p.code, p.name, p.unit, p.article_number, p.spec, p.color,
          COALESCE(SUM(GREATEST(0, (${productEffQty}) - (${lineRetQtyExpr}))), 0) AS total_qty,
          ${productRevenue} AS revenue_amount,
          ${productCost} AS cost_amount,
-         ${productRevenue} - ${productCost} AS gross_profit,
          COALESCE(SUM(CASE WHEN (${productEffQty}) > 0 AND soi.cost_snapshot IS NULL AND (${effCostP}) <> 0
                            THEN (${productEffQty}) * (${effCostP}) ELSE 0 END), 0) AS estimated_cost_amount,
          COALESCE(SUM(CASE WHEN (${productEffQty}) > 0 AND soi.cost_snapshot IS NULL AND (${effCostP}) = 0 THEN 1 ELSE 0 END), 0) AS missing_cost_line_count
-       FROM (${saleOrderSql}) so
+       FROM sale_amounts so
        INNER JOIN sale_order_items soi ON soi.order_id = so.id
        INNER JOIN product_items p ON p.id = soi.product_id
-       GROUP BY p.id, p.code, p.name, p.unit, p.article_number, p.spec, p.color
-       ORDER BY gross_profit DESC, revenue_amount DESC, p.id ASC
-       LIMIT 20`,
-      saleParams, conn,
-    ),
-  ])
+       GROUP BY p.id, p.code, p.name, p.unit, p.article_number, p.spec, p.color`
+
+  // 订单汇总先覆盖全集，两个榜单分别排序、截取。UNION ALL 仅合并两种标记，
+  // 不混合日期、商品信息或精度不同的 DECIMAL。外层还原各榜的同额排序。
+  // 成本窗口让 MySQL 在订单金额算完后物化 sale_amounts，保留原逐单 DECIMAL 精度。
+  // 商品分摊与收入汇总都读该结果，不能跨过这层直接代入未物化的除法余数。
+  const boards = await fetchMany(
+    `SELECT ranks.* FROM (
+       WITH order_basis AS (${orderBasisSql}),
+       shipped_amounts AS (
+         SELECT a.*, ${shippedOrderNetExpr} AS shipped_before_tax FROM order_basis a
+       ),
+       order_tax AS (
+         SELECT b.*, ${orderOutputTaxExpr} AS output_tax FROM shipped_amounts b
+       ),
+       sale_amounts AS (
+         SELECT o.id, o.order_no, o.customer_name, o.warehouse_name, o.created_at, o.status,
+                GREATEST(0, o.shipped_before_tax - o.output_tax) AS shipped_net_amount,
+                ${orderTaxExclRatioExpr} AS tax_excl_ratio,
+                GREATEST(0, o.shipped_before_tax - o.output_tax - ROUND(o.returned_amount * (${orderTaxExclRatioExpr}), 2)) AS total_amount,
+                o.items_amount, o.cost_amount, o.estimated_cost_amount, o.missing_cost_line_count,
+                SUM(o.cost_amount) OVER () AS costAmount,
+                SUM(o.estimated_cost_amount) OVER () AS estimatedCostAmount,
+                SUM(o.missing_cost_line_count) OVER () AS missingCostLineCount
+         FROM order_tax o
+       ),
+       sale_top AS (
+         SELECT s.id, s.order_no, s.customer_name, s.warehouse_name, s.created_at, s.status,
+                s.shipped_net_amount, s.tax_excl_ratio, s.total_amount, s.items_amount,
+                s.cost_amount, s.estimated_cost_amount, s.missing_cost_line_count,
+                s.total_amount - s.cost_amount AS gross_profit,
+                SUM(s.total_amount) OVER () AS saleAmount,
+                s.costAmount, s.estimatedCostAmount, s.missingCostLineCount
+         FROM sale_amounts s
+         ORDER BY gross_profit DESC, s.created_at DESC, s.id DESC
+         LIMIT 20
+       ),
+       product_totals AS (${productTotalsSql}),
+       product_top AS (
+         SELECT p.*, p.revenue_amount - p.cost_amount AS gross_profit
+         FROM product_totals p
+         ORDER BY gross_profit DESC, p.revenue_amount DESC, p.id ASC
+         LIMIT 20
+       )
+       SELECT s.*, p.id AS product_id, p.code, p.name, p.unit, p.article_number, p.spec, p.color,
+              p.total_qty, p.revenue_amount, p.cost_amount AS product_cost_amount,
+              p.gross_profit AS product_gross_profit, p.estimated_cost_amount AS product_estimated_cost_amount,
+              p.missing_cost_line_count AS product_missing_cost_line_count
+       FROM (SELECT 1 AS sale_side UNION ALL SELECT 0) side
+       LEFT JOIN sale_top s ON side.sale_side = 1
+       LEFT JOIN product_top p ON side.sale_side = 0
+     ) ranks
+     WHERE ranks.id IS NOT NULL OR ranks.product_id IS NOT NULL
+     ORDER BY ranks.gross_profit DESC, ranks.created_at DESC, ranks.id DESC,
+              ranks.product_gross_profit DESC, ranks.revenue_amount DESC, ranks.product_id ASC`,
+    saleParams, conn,
+  )
+  const saleRows = [], productRows = []
+  for (const row of boards) {
+    const {
+      product_id, code, name, unit, article_number, spec, color, total_qty, revenue_amount,
+      product_cost_amount, product_gross_profit, product_estimated_cost_amount, product_missing_cost_line_count,
+      ...sale
+    } = row
+    if (sale.id != null) saleRows.push(sale)
+    else if (product_id != null) productRows.push({
+      id: product_id, code, name, unit, article_number, spec, color, total_qty, revenue_amount,
+      cost_amount: product_cost_amount, gross_profit: product_gross_profit,
+      estimated_cost_amount: product_estimated_cost_amount, missing_cost_line_count: product_missing_cost_line_count,
+    })
+  }
 
   const { saleAmount = 0, costAmount = 0, estimatedCostAmount = 0, missingCostLineCount = 0 } = saleRows[0] || {}
   const summaryRow = { saleAmount, costAmount, estimatedCostAmount, missingCostLineCount }

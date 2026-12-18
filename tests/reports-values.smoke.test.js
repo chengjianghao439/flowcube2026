@@ -254,6 +254,51 @@ async function verifyProfitAnalysis(ctx, log) {
     const returnDay = '2040-06-17'
     await verifyReturnRevenue({ pool, customer, warehouse: a, product: products[3], day: returnDay, log, near,
       order: await addOrder(200, 3, [[3, 10, 200, 10]], { date: returnDay }) })
+
+    // 全部同额同刻，订单取 ID 降序，商品取 ID 升序。第 21 行须进总额、不能串榜。
+    const rankDay = '2040-06-18', ranked = []
+    for (let i = 0; i < 21; i++) {
+      ranked.push(await addOrder(20.1111, 0, [[i, 1, 20.1111, 1.0049]], { date: rankDay }))
+    }
+    await addOrder(999, 0, [[21, 1, 999, 1]], { date: rankDay, status: 3 })
+    const reportQueries = require('../backend/src/modules/reports/reports.query')
+    const rankParams = { startDate: rankDay, endDate: rankDay, scopeWarehouseIds: [a] }
+    const raw = await reportQueries.fetchProfitAnalysisRows(rankParams)
+    log.assert('利润双榜分别截取 20 条，未发货单不入榜，同额排序保留各自的方向',
+      isDeepStrictEqual(raw.saleRows.map(r => r.id), ranked.slice(1).reverse())
+      && isDeepStrictEqual(raw.productRows.map(r => r.id), products.slice(0, 20)))
+    log.assert('利润汇总覆盖截断前的 21 笔四位金额，日期和 DECIMAL 保持原驱动类型',
+      near(raw.summaryRow.saleAmount, 422.3331) && near(raw.summaryRow.costAmount, 21.1029)
+      && raw.saleRows.every(r => r.created_at instanceof Date && typeof r.total_amount === 'string' && near(r.gross_profit, 19.1062))
+      && raw.productRows.every(r => typeof r.revenue_amount === 'string' && near(r.gross_profit, 19.1062)))
+    const manyItemsDay = '2040-06-19'
+    await addOrder(300, 30, items, { date: manyItemsDay })
+    const manyItems = await reportsSvc.profitAnalysis({ ...params, startDate: manyItemsDay, endDate: manyItemsDay })
+    log.assert('一笔多商品的两榜不互相扩大', manyItems.saleOrders.length === 1 && manyItems.products.length === 2)
+    const noSale = await reportsSvc.profitAnalysis({ ...params, startDate: '2040-06-20', endDate: '2040-06-20' })
+    log.assert('无成交时两榜没有空行，库存独立展示', noSale.saleOrders.length === 0 && noSale.products.length === 0
+      && noSale.summary.saleAmount === 0 && noSale.summary.costAmount === 0 && noSale.stockValue.length === 30)
+
+    // 同一商品两行部分出库。折扣除法在计算税率之前不落列，商品分摊则读取已物化的订单净额。
+    const fineDay = '2040-06-21'
+    const fineId = await addOrder(31.8517, 0.9911, [[0, 2.5, 25.2778, 0.9901], [0, 1, 6.574, 0]], { date: fineDay, status: 3 })
+    await pool.query(`UPDATE sale_order_items
+      SET unit_price=IF(quantity=2.5,10.1111,6.574), shipped_qty=IF(quantity=2.5,1.25,0.25)
+      WHERE order_id=?`, [fineId])
+    const [invoice] = await pool.query(`INSERT INTO fin_invoices
+      (company_id,invoice_type,invoice_no,party_name,amount_no_tax,tax_rate,tax_amount,amount_with_tax,invoice_date,status,source_type,source_id,source_no)
+      SELECT 1,2,?,customer_name,10,0.13,1.30,11.30,DATE(created_at),1,'sale_order',id,order_no FROM sale_orders WHERE id=?`,
+    [randomRef('PRTX'), fineId])
+    try {
+      const fine = await reportQueries.fetchProfitAnalysisRows({ ...params, startDate: fineDay, endDate: fineDay })
+      log.assert('部分出库销项税分摊保留原始比例的全部 16 位小数',
+        fine.saleRows.length === 1 && fine.saleRows[0].tax_excl_ratio === '0.9580793471740848')
+      log.assert('商品金额按原订单净额分摊，不带入中间折扣除法的尾数', fine.productRows.length === 1
+        && fine.productRows[0].revenue_amount === '13.25566239792500000000'
+        && fine.productRows[0].gross_profit === '12.01803739792500000000')
+    } finally {
+      await pool.query("DELETE FROM fin_invoices WHERE id=? AND source_type='sale_order' AND source_id=?", [invoice.insertId, fineId])
+    }
   } finally {
     if (orders.length) {
       await pool.query('DELETE FROM sale_order_items WHERE order_id IN (?)', [orders])
