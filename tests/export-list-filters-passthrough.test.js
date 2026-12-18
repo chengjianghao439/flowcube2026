@@ -14,7 +14,7 @@
  * 而 keyword 是全仓唯一被正确透传的参数，其余参数无人验证。
  * 这类「同一防护只装一半」的缺陷在页面/接口/守卫都全绿时完全不可见。
  *
- * 判定口径（刻意不硬编码参数清单）：**从 findAll 的函数签名解析出它支持的筛选键**，
+ * 判定口径（刻意不硬编码参数清单）：**从 findAll 实际解构的查询入参解析出筛选键**，
  * 再断言导出把其中每一个都传了下去。这样测的是「列表接口支持什么」，而不是
  * 「导出实现里写了什么」——避免测试跟着实现一起错。
  *
@@ -47,22 +47,25 @@ const assert = require('node:assert/strict')
 
 const exportService = require(path.resolve(__dirname, '../backend/src/modules/export/export.service'))
 
-/**
- * 从 findAll 的签名解析筛选键。
- * 解析 `findAll` 的第一个解构参数。后续参数用于授权或执行上下文。
- */
-function parseFindAllFilterKeys(fn) {
-  const src = fn.toString()
-  const matched = src.match(/findAll\s*\(\s*\{([\s\S]*?)\}\s*=\s*\{\s*\}\s*[,)]/)
-  if (!matched) throw new Error('无法解析 findAll 的解构签名，测试口径失效——请检查函数形态是否变化')
-  return matched[1]
-    .split(',')
-    .map(piece => piece.split('=')[0].trim())
-    .filter(Boolean)
-}
+const { parseFilterKeys } = require('./helpers/exportFilterKeys')
 
-/** 分页由 collectExportRows 注入，不属于「筛选」，不参与断言。 */
-const PAGING_KEYS = new Set(['page', 'pageSize'])
+test('筛选守卫覆盖首参解构、快照内解构和新增筛选，拒绝解析不全', () => {
+  assert.deepEqual(parseFilterKeys(async function findAll({ page, pageSize, type, extra } = {}, conn = pool) {}), ['type', 'extra'])
+  assert.deepEqual(parseFilterKeys(async function findAll(query = {}, conn = pool) {
+    const preview = query.includeConfirmation === '1' && query.type === '1'
+    const { page, pageSize, type, more = '' } = query
+    const { offset } = normalizePagination({ page, pageSize })
+  }), ['type', 'more'])
+  assert.throws(() => parseFilterKeys(async function findAll(query = {}) {
+    const { page, pageSize, type } = other
+  }), /直接解构/)
+  assert.throws(() => parseFilterKeys(async function findAll(query = {}) {
+    const { page, pageSize, type } = query
+    return query.missing
+  }), /未解构的查询字段/)
+  assert.throws(() => parseFilterKeys(async function findAll({ page, pageSize, type, ...rest } = {}) {}), /未识别/)
+  assert.throws(() => parseFilterKeys(async function findAll({ page, pageSize } = {}) {}), /未解析出/)
+})
 
 /** 每个值都可辨识，便于断言「传下去的是同一个值，没被丢/被改写」。 */
 const PROBE_VALUE = 'PROBE'
@@ -93,7 +96,7 @@ const CASES = [
 for (const testCase of CASES) {
   test(`${testCase.name}导出透传列表接口支持的每一个筛选`, async () => {
     const service = require(path.resolve(__dirname, testCase.servicePath))
-    const filterKeys = parseFindAllFilterKeys(service.findAll).filter(key => !PAGING_KEYS.has(key))
+    const filterKeys = parseFilterKeys(service.findAll)
     assert.ok(filterKeys.length > 0, `${testCase.name}：未解析出任何筛选键，口径失效`)
 
     const received = []

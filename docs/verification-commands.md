@@ -408,7 +408,7 @@ npm run test:permissions
 
 导出格式回归：`npm run test:export`（static job 与 `test:upload` 同一步执行）——校验 xlsx 导出的日期列写成日期单元格并带 `yyyy-mm-dd` / `yyyy-mm-dd hh:mm` 数字格式（2026-09-16 起），不连数据库。
 
-列表导出筛选透传回归：`npm run test:export-filters`（static job，2026-09-27 新增）——从每个列表接口 `findAll` 的函数签名解析出它支持的筛选键，断言对应的导出函数把其中**每一个**都原样透传，纯离线（stub `findAll`，不连数据库）。判定依据是「列表接口支持什么」而非「导出实现里写了什么」。同时 `smoke:prelaunch-scope-export` 的导出循环补了同一断言（真实服务 + 真实库）。背景：对账单与收付款单导出曾只透传 `type/status/keyword`，页面筛了往来方/单号/日期/金额却拿到全量；旧循环恰好只断言了 `keyword`（当时唯一被正确透传的参数），故缺陷长期不可见。
+列表导出筛选透传回归：`npm run test:export-filters`（static job，2026-09-27 新增）——由 `tests/helpers/exportFilterKeys.js` 从 `findAll` 的首参或函数体内对同一查询入参的解构读取筛选键，断言导出把**每一个**都原样透传。`page`、`pageSize` 由导出分页注入，`includeConfirmation` 只控制应付审批预览。新增查询字段未纳入解构、解析结果为空或未知写法均须显式复核。静态套件覆盖反例，纯离线（stub `findAll`，不连数据库）。判定依据是「列表接口支持什么」而非「导出实现里写了什么」。`smoke:prelaunch-scope-export` 在独立库调用导出服务，503 条场景替换列表取数方法，逐页核对两次请求的每个筛选值，并检验超限拒绝。背景：对账单与收付款单导出曾只透传 `type/status/keyword`，页面筛了往来方/单号/日期/金额却拿到全量；旧循环恰好只断言了 `keyword`（当时唯一被正确透传的参数），故缺陷长期不可见。
 
 
 发布页面脚本回归由 `npm run test:browser-smoke` 执行。先用 `npm ci --prefix scripts/browser-smoke --ignore-scripts` 安装锁定依赖，再用 `npm --prefix scripts/browser-smoke run install:chromium` 安装匹配浏览器。测试使用真实 Chromium 和随机回环端口夹具，覆盖 ERP/PDA、受限权限、错页、对账重定向失败及进程退出。旧地址由共用路由注册提供，实际 HashRouter 保留查询参数的行为由前端路由测试覆盖。此套件在 Tests CI 的 `browser-smoke-runtime` 中使用本地合成数据。
