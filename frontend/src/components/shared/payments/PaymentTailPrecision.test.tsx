@@ -1,12 +1,27 @@
 // @vitest-environment jsdom
 import { act } from 'react'
+import { createHash, randomUUID } from 'node:crypto'
 import { createRoot } from 'react-dom/client'
-import { afterEach, expect, it, vi } from 'vitest'
+import { useAuthStore } from '@/store/authStore'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { RegisterPaymentDialog } from './RegisterPaymentDialog'
 import { SettleReceiptDialog } from './SettleReceiptDialog'
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
+
+beforeEach(() => {
+  localStorage.clear()
+  useAuthStore.setState({ user: { id: 31, roleId: 5, permissions: ['payment.execute'] } as never })
+  vi.stubGlobal('crypto', { randomUUID, subtle: {
+    digest: async (_algorithm: string, input: Uint8Array) => Uint8Array.from(createHash('sha256').update(input).digest()).buffer,
+  } })
+})
+afterEach(() => {
+  vi.unstubAllGlobals()
+  localStorage.clear()
+  useAuthStore.setState({ user: null })
+})
 
 const fixture = vi.hoisted(() => ({
   candidates: [] as Array<Record<string, unknown>>,
@@ -39,23 +54,25 @@ vi.mock('@/api/payments', () => ({
   payApi: async (id: number, body: { amount: number }, key: string) => {
     fixture.payCalls.push({ id, body, key })
     if (fixture.fail) throw fixture.fail
-    return { id }
+    return { entryId: id + 50, newPaid: body.amount, newBalance: 0, status: 3 }
   },
   settleReceiptApi: async (id: number, allocations: Array<{ amount: number }>, key: string) => {
     fixture.settleCalls.push({ id, allocations, key })
     if (fixture.fail) throw fixture.fail
-    return { id, balance: 0 }
+    return { id, receiptNo: 'RC-TAIL', settledAmount: allocations.reduce((n, r) => n + r.amount, 0), balance: 0 }
   },
   createReceiptApi: async (body: { amount: number; allocations: Array<{ amount: number }> }, key: string) => {
     fixture.createCalls.push({ body, key })
     if (fixture.fail) throw fixture.fail
-    return { id: 9, balance: 0 }
+    return { id: 9, receiptNo: 'RC-NEW', amount: body.amount, settledAmount: body.amount, balance: 0 }
   },
 }))
 vi.mock('@/api/operation-requests', () => ({
   getOperationRequestStatusApi: async (key: string, action: string) => {
     fixture.statusCalls.push({ key, action })
-    return { status: 'success', data: null }
+    const id = Number(action.split('.').at(-1))
+    return { status: 'success', data: { id, receiptNo: 'RC-TAIL', settledAmount: 12.34, balance: 0 },
+      resourceType: 'payment_receipt', resourceId: id }
   },
 }))
 

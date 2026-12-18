@@ -22,6 +22,7 @@ import { confirmAction } from '@/lib/confirm'
 import { formatDisplayDate, todayYmd } from '@/lib/dateTime'
 import { UncertainSubmitNotice } from './UncertainSubmitNotice'
 import { usePaymentSubmission } from './useIdempotentSubmit'
+import { submissionConfig, useSubmissionWindow } from './paymentSubmissionStorage'
 import { cashCents, cashText } from './cashCent'
 
 interface Props {
@@ -53,7 +54,13 @@ const balanceLabel = (value: number) => value == null || !Number.isFinite(Number
  * 2026-09-18 弹窗重构：从 components/shared/ReceiptFormDialog.tsx 迁入并换成
  * AppDialog 工作区外壳（可拖拽、尺寸记忆、正文区内滚动），分配区随窗口高度自适应。
  */
-export function SettleReceiptDialog({ open, onClose, type, settlementTypes, receipt, target = 'record' }: Props) {
+export function SettleReceiptDialog(props: Props) {
+  const session = useSubmissionWindow(props.open, props.onClose)
+  return <SettleReceiptForm key={session.key + ':' + props.type} {...props} open={session.open}
+    receipt={session.open ? props.receipt : null} />
+}
+
+function SettleReceiptForm({ open, onClose, type, settlementTypes, receipt, target = 'record' }: Props) {
   const idPrefix = useId()
   const active = useActiveWorkspaceTab()
   const bodyRef = useRef<HTMLDivElement>(null)
@@ -65,6 +72,8 @@ export function SettleReceiptDialog({ open, onClose, type, settlementTypes, rece
 
   const { can } = usePermission()
   const canExecute = can(PERMISSIONS.PAYMENT_EXECUTE)
+  const canCheck = canExecute || can(PERMISSIONS.PAYMENT_VIEW)
+  const canViewAccounts = can(PERMISSIONS.FINANCE_ACCOUNT_VIEW)
   const [partyId, setPartyId] = useState<number | null>(null)
   const [finderOpen, setFinderOpen] = useState(false)
   const [partyName, setPartyName] = useState('')
@@ -92,7 +101,8 @@ export function SettleReceiptDialog({ open, onClose, type, settlementTypes, rece
   const guard = usePaymentSubmission<{ balance: number }>({
     action: receipt ? `payment.receipt.settle.${receipt.id}` : 'payment.receipt.create',
     prefix: 'receipt',
-    allowed: open && canExecute,
+    content: JSON.stringify([partyId, partyName, amount, payDate, method, accountId, remark, alloc]),
+    open, type, allowed: open && canExecute && (isContinue || canViewAccounts), canCheck,
     onSuccess: (res, sameTarget, label) => {
       invalidatePaymentViews()
       const left = Number(res?.balance ?? 0)
@@ -133,6 +143,30 @@ export function SettleReceiptDialog({ open, onClose, type, settlementTypes, rece
     // isUncertain 是稳定引用（见 useIdempotentSubmit），放进依赖不会让这个 effect 重跑
   }, [open, receipt, isUncertain])
 
+  const restore = guard.restore
+  useEffect(() => {
+    if (!open || !canExecute) return
+    const saved = restore()
+    if (!saved) return
+    const body = JSON.parse(saved)
+    const rows: Array<{ statementId?: number; recordId?: number; amount: number }> = body.allocations
+    // 原单与月结对账的分配编号可能相同，禁止跨入口还原成另一笔核销。
+    const field = byStatement ? 'statementId' : 'recordId'
+    if (rows.some(row => !row[field])) return
+    setAlloc(Object.fromEntries(rows.map(row => [row[field], String(row.amount)])))
+    if (isContinue) {
+      if (body.settleDate) setPayDate(body.settleDate)
+      return
+    }
+    setPartyId(body.partyId ?? null)
+    setPartyName(body.partyName)
+    setAmount(String(body.amount))
+    setPayDate(body.paymentDate)
+    setMethod(body.method)
+    setAccountId(String(body.accountId))
+    setRemark(body.remark ?? '')
+  }, [byStatement, canExecute, isContinue, open, restore])
+
   // 往来方确定后才拉候选；status!==3 由前端过滤（接口的 status 只能传单值）
   const { data, isFetching, isPending, isPaused, isError, error, refetch } = useQuery({
     queryKey: ['payments', 'settleable', { type, partyId, partyName, settlementTypes, target }],
@@ -140,18 +174,17 @@ export function SettleReceiptDialog({ open, onClose, type, settlementTypes, rece
     queryFn: async (): Promise<{ list: (PaymentRecord | ReconciliationStatement)[] }> => byStatement
       ? getStatementsApi({ type, pageSize: 500, ...(partyId ? { partyId } : { keyword: partyName }) })
       : getPaymentsApi({ type, pageSize: 500, ...(partyId ? { partyId } : { keyword: partyName }), settlementTypes }),
-    enabled: active && open && partyName.trim().length > 0,
+    enabled: active && open && canCheck && partyName.trim().length > 0,
   })
 
   // 收付款必须落到具体账户上，否则账户余额永远不准
   const accountsQuery = useQuery({
     queryKey: ['finance-accounts', 'active'],
     queryFn: () => getActiveAccountsApi({ skipGlobalError: true }),
-    enabled: active && open && !isContinue,
+    enabled: active && open && !isContinue && canCheck && canViewAccounts,
   })
-  const accounts = accountsQuery.data ?? []
-  const canViewAccounts = can(PERMISSIONS.FINANCE_ACCOUNT_VIEW)
-  const accountAvailable = !accountsQuery.isError && accounts.some(a => String(a.id) === accountId)
+  const accounts = canViewAccounts && !accountsQuery.isError ? accountsQuery.data ?? [] : []
+  const accountAvailable = accounts.some(a => String(a.id) === accountId)
 
   /** 统一成 {key, label, balance, sub} 结构，下方列表不必区分两种目标 */
   const candidates = useMemo(() => {
@@ -213,8 +246,8 @@ export function SettleReceiptDialog({ open, onClose, type, settlementTypes, rece
 
   const receiptOrigDate = isContinue && receipt ? formatDisplayDate(receipt.paymentDate, '') : ''
   const settleDateTooEarly = Boolean(isContinue && receiptOrigDate && payDate && payDate < receiptOrigDate)
-  const canSubmit = partyName.trim() && totalUnits != null && totalUnits > 0n && validAllocations && unallocatedUnits >= 0n && !guard.isPending
-    && canUseAllocations && !settleDateTooEarly && (isContinue || (guard.retrying ? !!accountId : accountAvailable))
+  const canSubmit = !guard.blocked && partyName.trim() && totalUnits != null && totalUnits > 0n && validAllocations && unallocatedUnits >= 0n && !guard.isPending
+    && canUseAllocations && !settleDateTooEarly && (isContinue || accountAvailable)
 
   function submit() {
     if (!canExecute || !canSubmit) return
@@ -224,13 +257,12 @@ export function SettleReceiptDialog({ open, onClose, type, settlementTypes, rece
         amount: Number(value) || 0,
       }))
       .filter(a => a.amount > 0)
-    const cfg = { skipGlobalError: true }
     const label = `${actionLabel} ${money(totalAmount)} · ${payDate} · ${partyName.trim()}`
     if (receipt) {
       const settleDate = payDate && payDate !== receiptOrigDate ? payDate : undefined
       const settle = guard.prepare(
         { allocations, settleDate }, `${label} · 汇款单 ${receipt.receiptNo}`,
-        key => settleReceiptApi(receipt.id, allocations, key, cfg, settleDate),
+        key => settleReceiptApi(receipt.id, allocations, key, submissionConfig, settleDate),
       )
       settle?.()
       return
@@ -240,7 +272,7 @@ export function SettleReceiptDialog({ open, onClose, type, settlementTypes, rece
       paymentDate: payDate, method, accountId: Number(accountId),
       remark: remark || undefined, allocations,
     }
-    const create = guard.prepare(body, label, key => createReceiptApi(body, key, cfg))
+    const create = guard.prepare(body, label, key => createReceiptApi(body, key, submissionConfig))
     if (!create) return
     const account = accounts.find(a => String(a.id) === accountId)
     if (isPayableType(type) && account && totalAmount > account.currentBalance + 1e-6) {
@@ -258,9 +290,14 @@ export function SettleReceiptDialog({ open, onClose, type, settlementTypes, rece
 
   return (
     <>
+      {!open && guard.notices.length > 0 && (
+        <div className="max-h-36 shrink-0 space-y-1 overflow-y-auto">
+          {guard.notices.map(({ slot, ...notice }) => <UncertainSubmitNotice key={slot} {...notice} />)}
+        </div>
+      )}
       <AppDialog formDialog descriptionInHeader
         description={isContinue && totalUnits == null ? <span className="text-warning-ink">原余额 ¥{String(receipt?.balance)}，含不足一分的尾差，请先核对</span> : "核对收付款信息并选择本次核销账款。"}
-        open={open}
+        open={open && canCheck}
         onOpenChange={v => { if (!v) onClose() }}
         dialogId="payment-receipt-settle"
         title={isContinue ? `继续核销 — ${receipt?.receiptNo}` : `登记${actionLabel}并核销`}
@@ -280,6 +317,7 @@ export function SettleReceiptDialog({ open, onClose, type, settlementTypes, rece
         }
       >
         <div ref={bodyRef} tabIndex={-1} className="flex min-h-full flex-col gap-4 focus:outline-none">
+          {guard.blocked && <p role="alert" className="mb-3 text-sm text-warning-ink">{guard.blocked}</p>}
           {guard.notice && <UncertainSubmitNotice {...guard.notice} />}
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-[minmax(160px,1fr)_minmax(220px,1.4fr)_1fr_1fr]">
             <div className="space-y-1 sm:col-span-2">
@@ -328,7 +366,7 @@ export function SettleReceiptDialog({ open, onClose, type, settlementTypes, rece
               </div>
               <div className="space-y-1">
                 <Label htmlFor={`${idPrefix}-account`}>{isPayableType(type) ? '付款账户' : '收款账户'} *</Label>
-                <Select value={accountId} onValueChange={setAccountId} disabled={accountsQuery.isError || !accounts.length}>
+                <Select value={accountAvailable ? accountId : ''} onValueChange={setAccountId} disabled={accountsQuery.isError || !accounts.length}>
                   <SelectTrigger id={`${idPrefix}-account`} className="h-9 w-full"><SelectValue placeholder="请选择账户" /></SelectTrigger>
                   <SelectContent>
                     {accounts.map(a => (
@@ -338,7 +376,7 @@ export function SettleReceiptDialog({ open, onClose, type, settlementTypes, rece
                     ))}
                   </SelectContent>
                 </Select>
-                {accountsQuery.isError ? (
+                {!canViewAccounts || accountsQuery.isError ? (
                   <div className="flex flex-wrap items-center gap-2">
                     <p role="alert" className="text-helper">{canViewAccounts ? '账户读取失败，请重试。' : '当前账号无账户查看权限，请联系管理员。'}</p>
                     {canViewAccounts && <Button type="button" size="sm" variant="outline" onClick={() => void accountsQuery.refetch()}>重读账户</Button>}
@@ -422,7 +460,7 @@ export function SettleReceiptDialog({ open, onClose, type, settlementTypes, rece
         </div>
       </AppDialog>
 
-      {finderOpen && can(type === 2 ? PERMISSIONS.CUSTOMER_VIEW : PERMISSIONS.SUPPLIER_VIEW) && (type === 2
+      {open && canCheck && finderOpen && can(type === 2 ? PERMISSIONS.CUSTOMER_VIEW : PERMISSIONS.SUPPLIER_VIEW) && (type === 2
         ? <CustomerFinder open={finderOpen} onClose={() => setFinderOpen(false)} onConfirm={party => { setPartyId(party.id); setPartyName(party.name); setAlloc({}); setFinderOpen(false) }} />
         : <SupplierFinder open={finderOpen} onClose={() => setFinderOpen(false)} onConfirm={party => { setPartyId(party.id); setPartyName(party.name); setAlloc({}); setFinderOpen(false) }} />)}
     </>

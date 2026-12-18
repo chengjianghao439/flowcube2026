@@ -1,5 +1,11 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
-import { useMutation } from '@tanstack/react-query'
+import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { ApiClientError } from '@/api/client'
+import { useAuthStore } from '@/store/authStore'
+import {
+  decode, envelope, expired, readSlot, replaceSlot, storedFor, submissionEpoch, submissionScope,
+  submittedDraft, submittedLabel, useSubmissionRevision, validAction, validPaymentResult,
+  withSubmissionLock, type PaymentPrefix, type Stored,
+} from './paymentSubmissionStorage'
 import { createRequestKey } from '@/lib/requestKey'
 import { getOperationRequestStatusApi } from '@/api/operation-requests'
 import { toast } from '@/lib/toast'
@@ -45,7 +51,7 @@ export function receiptDecision(status: 'pending' | 'success' | 'failed' | 'not_
     : { rotateKey: false, keepUncertain: true }
 }
 
-// 工资、转预收付和账款调整沿用原单次提交方式。
+// 工资发放沿用原单次提交方式。
 export function useIdempotentSubmit({ prefix }: { action: string; prefix: string }) {
   const keyRef = useRef(createRequestKey(prefix))
   // state 管渲染（提示条），ref 供回调判定：补录弹窗的确认回调是旧渲染里存下的函数，读 state 会过期
@@ -76,112 +82,184 @@ export function retainPaymentAttempt(retry: boolean, error: unknown) {
   return retry || isUncertainError(error) || (error as { code?: string } | null)?.code === 'REQUEST_IN_PROGRESS'
 }
 
-type Attempt = {
-  action: string
-  key: string
-  body: string
-  label: string
-}
-type Submission<T> = {
-  attempt: Attempt
-  send: (key: string) => Promise<T>
-  retry: boolean
+// 网关超时、连接关闭或没有拿到 HTTP 应答，都无法证明资金事务未执行。
+function interruptedResponse(error: unknown) {
+  if (error instanceof ApiClientError && !error.status && !error.code) return true
+  const e = error as { status?: number; code?: string; data?: { uncertain?: boolean } } | null
+  return e?.status === 408 || e?.status === 499 || e?.code === 'ERR_CANCELED' || !!e?.data?.uncertain
 }
 
-/** 只在当前弹窗组件内保留待核对记录。不同单据可共享裸键，但完整动作名和每次提交的身份独立。 */
-export function usePaymentSubmission<T>({ action, prefix, allowed, onSuccess, onRecovered }: {
+type WindowState = { id: symbol; slot: string; raw: string | null; opened: number }
+
+/** 保留同键跨单的旧约定。动作必须精确到原账款、原汇款或本方向的新建入口。 */
+export function usePaymentSubmission<T>({ action, prefix, open, type, allowed, canCheck, content, onSuccess, onRecovered }: {
   action: string
-  prefix: string
+  prefix: PaymentPrefix
+  open: boolean
+  type: 1 | 2
   allowed: boolean
+  canCheck: boolean
+  content: string
   onSuccess: (result: T, sameTarget: boolean, label: string) => void
   onRecovered: (sameTarget: boolean, label: string) => void
 }) {
-  const nextKey = useRef(createRequestKey(prefix))
-  const current = useRef({ action, allowed })
-  current.current = { action, allowed }
-  const active = useRef<Attempt | null>(null)
+  const revision = useSubmissionRevision()
+  const userId = useAuthStore(s => s.user?.id)
+  const [scope, setScope] = useState('')
+  const [view, setView] = useState<WindowState | null>(null)
+  const [isPending, setPending] = useState(false)
+  const [checking, setChecking] = useState('')
+  const nextKey = useRef('')
+  const active = useRef('')
   const confirmation = useRef(0)
-  const [pending, setPending] = useState<Attempt[]>([])
-  const pendingRef = useRef(pending)
-  const isUncertain = useCallback(() => pendingRef.current.some(p => p.action === current.current.action), [])
-  const own = pending.find(p => p.action === action)
-  const notice = own ?? pending[0]
+  const mounted = useRef(false)
+  const epoch = submissionEpoch()
+  const current = () => mounted.current && epoch === submissionEpoch()
 
-  // 关窗、失权或卸载后，已经弹出的透支确认不可因重新打开或重新授权而恢复。
-  useEffect(() => () => { confirmation.current++ }, [allowed])
+  useLayoutEffect(() => {
+    mounted.current = true
+    let alive = true
+    if (userId) void submissionScope(userId, type).then(value => {
+      if (alive) setScope(value)
+    }, () => { /* 确认操作时说明原因，读取账款不受影响。 */ })
+    return () => { alive = mounted.current = false }
+  }, [userId, type])
+  const slot = scope && validAction(action, prefix) ? scope + action : ''
+  useLayoutEffect(() => {
+    setView(open && slot ? { id: Symbol(), slot, raw: readSlot(slot), opened: Date.now() } : null)
+  }, [slot, open])
+  // 透支确认时可以查看其他单据，关窗或失权后先前弹出的确认不得继续。
+  useLayoutEffect(() => () => { confirmation.current++ }, [allowed])
 
-  function finish(attempt: Attempt, retain: boolean) {
-    const remaining = pendingRef.current.filter(p => p.action !== attempt.action)
-    if (retain) remaining.unshift(attempt)
-    else if (attempt.key === nextKey.current) nextKey.current = createRequestKey(prefix)
-    pendingRef.current = remaining
-    setPending(remaining)
+  const raw = readSlot(slot)
+  const parsed = decode(scope, action, prefix, raw)
+  const own = parsed && parsed !== 'damaged' ? parsed : null
+  const stale = !!view && view.slot === slot && view.raw !== raw && !own
+  const latest = useRef({ action, allowed, canCheck, content, view, own })
+  latest.current = { action, allowed, canCheck, content, view, own }
+  const isUncertain = useCallback(() => !!latest.current.own, [])
+  const restore = useCallback(() => {
+    const raw = readSlot(slot)
+    if (raw?.startsWith('done-')) return null
+    const entry = decode(scope, action, prefix, raw)
+    if (!entry || entry === 'damaged') return
+    return submittedDraft(entry)?.body
+  }, [scope, action, prefix, slot])
+
+  function sameWindow(target: string) {
+    const now = latest.current
+    return current() && open && !!view && now.view?.id === view.id && now.content === content && target === now.action
+  }
+  function observe(target: string, next: string) {
+    setView(v => v && v.id === view?.id && v.slot === target ? { ...v, raw: next } : v)
+  }
+  function finish(target: string, expected: string, key: string, same: boolean) {
+    const done = replaceSlot(target, expected)
+    if (nextKey.current === key) nextKey.current = ''
+    if (same) observe(target, done)
   }
 
-  const write = useMutation({
-    // 由本次调用判断服务是否可达。离线时不在切单、换人或重连后自动补发资金请求。
-    networkMode: 'always',
-    retry: false,
-    gcTime: 0,
-    mutationFn: ({ attempt, send }: Submission<T>) => {
-      if (!current.current.allowed) throw new Error('当前没有登记收付款权限')
-      return send(attempt.key)
-    },
-    onSuccess: (result, { attempt }) => {
-      finish(attempt, false)
-      onSuccess(result, current.current.action === attempt.action, attempt.label)
-    },
-    onError: (error, { attempt, retry }) => {
-      finish(attempt, retainPaymentAttempt(retry, error))
-      if (!isUncertainError(error)) toast.error(error?.message || (retry ? '重试未成功，请核对上次结果' : '提交失败'))
-    },
-    onSettled: () => { active.current = null },
-  })
-
-  // 点击时固定目标、实际请求正文和发送函数，透支确认后不能改用新渲染的表单。
-  function prepare(body: object, label: string, send: Submission<T>['send']) {
-    if (!allowed || active.current) return
-    const original = pendingRef.current.find(p => p.action === action)
+  // 发送在本次点击中执行。异步算摘要和等待窗口锁之后都要复查当前员工与原请求。
+  function prepare(body: object, label: string, send: (key: string) => Promise<T>) {
+    if (!allowed || !current() || active.current) return
+    if (!view || !slot || view.slot !== slot) {
+      toast.error('请检查登录状态和安全连接，再核对原单')
+      return
+    }
+    if (parsed === 'damaged' || stale || expired(view.opened) || readSlot(slot) !== raw) {
+      toast.warning('原操作状态已变化，请先核对原单')
+      return
+    }
     const serialized = JSON.stringify(body)
-    if (original && original.body !== serialized) {
+    const known = submittedDraft(own)
+    if (known && known.body !== serialized) {
       toast.warning('上次提交尚未确认，请先查询原单结果，或恢复原内容后重试')
       return
     }
-    const attempt: Attempt = { action, key: original?.key ?? nextKey.current, body: serialized, label: original?.label ?? label }
+    const key = own?.key ?? ((!raw && nextKey.current) || createRequestKey(prefix))
     const ticket = ++confirmation.current
+    const guard = () => {
+      if (!current() || !latest.current.allowed || expired(view.opened)) throw Error('操作权限或窗口已变化，请重新核对原单')
+    }
+    async function write() {
+      guard()
+      const encoded = await envelope(slot, key, serialized, own)
+      guard()
+      const expected = replaceSlot(slot, raw, { key, label, body: serialized, raw: encoded })
+      observe(slot, expected)
+      if (!own) nextKey.current = key
+      let result: T
+      try { result = await send(key) }
+      catch (error) {
+        if (!current() || readSlot(slot) !== expected) return
+        if (!retainPaymentAttempt(!!own, error) && !interruptedResponse(error)) {
+          finish(slot, expected, key, sameWindow(action))
+        }
+        if (!isUncertainError(error)) toast.error(error instanceof Error ? error.message : '提交失败，请核对原单')
+        return
+      }
+      if (!current() || readSlot(slot) !== expected) return
+      if (!validPaymentResult(action, result, undefined, serialized)) throw Error('资金操作结果与原单不符，请先查询上次结果')
+      const same = sameWindow(action)
+      finish(slot, expected, key, same)
+      onSuccess(result, same, label)
+    }
     return () => {
-      if (ticket !== confirmation.current || active.current || !current.current.allowed) return
-      if (pendingRef.current.find(p => p.action === action) !== original) return
+      if (!current() || ticket !== confirmation.current || active.current || !latest.current.allowed || readSlot(slot) !== raw) return
       confirmation.current++
-      active.current = attempt
-      write.mutate({ attempt, send, retry: !!original })
+      active.current = slot
+      setPending(true)
+      void withSubmissionLock(slot, write).catch(error => {
+        if (current()) toast.error(error instanceof Error ? error.message : '请先核对原单')
+      }).finally(() => {
+        active.current = ''
+        if (mounted.current) setPending(false)
+      })
     }
   }
 
-  const check = useMutation({
-    gcTime: 0,
-    mutationFn: (attempt: Attempt) => getOperationRequestStatusApi(attempt.key, attempt.action),
-    onSuccess: (r, attempt) => {
-      // 每次重试均生成新的 attempt 对象。旧查询只在目标没有新一轮提交时有效。
-      if (!pendingRef.current.includes(attempt) || active.current?.action === attempt.action) return
-      if (receiptDecision(r.status).rotateKey) {
-        finish(attempt, false)
-        if (r.status === 'success') onRecovered(current.current.action === attempt.action, attempt.label)
-        else toast.success('已确认上次提交失败，可以重新提交')
-      } else {
-        toast.warning(r.status === 'pending'
-          ? '上次提交仍在处理中，请稍后查询'
+  async function check(entry: Stored) {
+    if (!current() || !canCheck || checking || active.current === entry.slot || readSlot(entry.slot) !== entry.raw) return
+    const fresh = () => current() && latest.current.canCheck && active.current !== entry.slot && readSlot(entry.slot) === entry.raw
+    const label = submittedLabel(entry)
+    setChecking(entry.slot)
+    try {
+      const receipt = await getOperationRequestStatusApi(entry.key, entry.action, { automaticReplay: false })
+      if (!fresh()) return
+      if (!receiptDecision(receipt.status).rotateKey) {
+        toast.warning(receipt.status === 'pending' ? '上次提交仍在处理中，请稍后查询'
           : '暂未查到记录，原请求可能仍在处理中，请稍后查询或按原内容重试')
+        return
       }
-    },
-    onError: () => toast.error('查询上次结果失败，请稍后再试。确认前请勿重新录入'),
-  })
-
-  return {
-    prepare, isUncertain, retrying: !!own, isPending: write.isPending,
-    notice: notice && {
-      visible: true, pending: check.isPending, onCheck: () => check.mutate(notice),
-      message: `上次提交没有收到确定答复（${notice.label}）。请先查询上次结果，仅按原内容重试。刷新或离开页面后请先核对原单和资金流水。`,
-    },
+      if (receipt.status === 'success' && !validPaymentResult(entry.action, receipt.data, receipt, submittedDraft(entry)?.body)) {
+        toast.error('查询结果与原单不符，请核对资金流水')
+        return
+      }
+      await withSubmissionLock(entry.slot, async () => {
+        if (!fresh()) return
+        const same = sameWindow(entry.action)
+        finish(entry.slot, entry.raw, entry.key, same)
+        if (receipt.status === 'success') onRecovered(same, label)
+        else toast.success('已确认上次提交失败，可以重新提交')
+      })
+    } catch {
+      if (fresh()) toast.error('查询上次结果失败，请稍后再试。确认前请勿重新录入')
+    } finally { if (mounted.current) setChecking('') }
   }
+
+  // 只在记录变动或授权变化时重读其他待核记录，避免每次金额输入扫描全部本地存储。
+  const pending = useMemo(() => {
+    void revision
+    return canCheck ? storedFor(scope, prefix) : []
+  }, [revision, canCheck, scope, prefix])
+  const entries = canCheck && open && own ? [own] : pending
+  const notices = entries.filter(p => active.current !== p.slot).map(entry => ({
+    slot: entry.slot, visible: true, pending: !!checking, onCheck: () => void check(entry),
+    message: '上次提交没有收到确定答复（' + submittedLabel(entry) + '）。' + (expired(entry.createdAt)
+      ? '已超出安全重试期限，请联系财务核对。' : '请先查询上次结果，仅按原内容重试。'),
+  }))
+  const blocked = parsed === 'damaged' ? '原操作记录不可用，请联系财务核对。'
+    : stale ? '其他窗口或上次操作已更新结果，请先核对原单。如需再次登记，请关闭后重新打开。'
+      : own && expired(own.createdAt) ? '已超出安全重试期限，请联系财务核对。' : ''
+  return { prepare, isUncertain, restore, retrying: !!own, isPending, blocked, notices, notice: notices[0] }
 }

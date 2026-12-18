@@ -1,11 +1,26 @@
 // @vitest-environment jsdom
 import { act } from 'react'
+import { createHash, randomUUID } from 'node:crypto'
 import { createRoot } from 'react-dom/client'
-import { afterEach, expect, it, vi } from 'vitest'
+import { useAuthStore } from '@/store/authStore'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { SettleReceiptDialog } from './SettleReceiptDialog'
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
+
+beforeEach(() => {
+  localStorage.clear()
+  useAuthStore.setState({ user: { id: 31, roleId: 5, permissions: ['payment.execute'] } as never })
+  vi.stubGlobal('crypto', { randomUUID, subtle: {
+    digest: async (_algorithm: string, input: Uint8Array) => Uint8Array.from(createHash('sha256').update(input).digest()).buffer,
+  } })
+})
+afterEach(() => {
+  vi.unstubAllGlobals()
+  localStorage.clear()
+  useAuthStore.setState({ user: null })
+})
 
 const fixture = vi.hoisted(() => ({
   /** 回执查询实际收到的 (requestKey, action)——本文件断言的就是这里的 action */
@@ -88,18 +103,24 @@ vi.mock('@/api/payments', () => ({
   createReceiptApi: async ({ amount }: { amount: number }, requestKey: string) => {
     fixture.createCalls.push({ amount, requestKey })
     if (fixture.failWith) throw fixture.failWith
-    return { id: 1, receiptNo: 'PY-NEW', settledAmount: 0, balance: 0 }
+    return { id: 1, receiptNo: 'PY-NEW', amount, settledAmount: 0, balance: amount }
   },
   settleReceiptApi: async (id: number, _alloc: unknown, requestKey: string) => {
     fixture.settleCalls.push({ id, requestKey })
     if (fixture.failWith) throw fixture.failWith
-    return { id, receiptNo: 'PY20260929077', settledAmount: 0, balance: 0 }
+    return { id, receiptNo: 'PY202609290' + id, settledAmount: 20, balance: 10 }
   },
 }))
 vi.mock('@/api/operation-requests', () => ({
   getOperationRequestStatusApi: async (key: string, action: string) => {
     fixture.statusCalls.push({ key, action })
-    const payload = { status: fixture.receiptStatus, data: null, message: '来自回执查询' }
+    const create = action === 'payment.receipt.create'
+    const id = create ? 1 : Number(action.split('.').at(-1))
+    const data = create
+      ? { id, receiptNo: 'PY-NEW', amount: fixture.createCalls.at(-1)?.amount, settledAmount: 0, balance: 20 }
+      : { id, receiptNo: 'PY202609290' + id, settledAmount: 20, balance: 10 }
+    const payload = { status: fixture.receiptStatus, data: fixture.receiptStatus === 'success' ? data : null,
+      resourceType: 'payment_receipt', resourceId: id, message: '来自回执查询' }
     if (fixture.deferStatus) {
       return await new Promise(res => { fixture.statusResolver = () => res(payload) })
     }
@@ -311,7 +332,11 @@ it('候选请求失败可重试，待确认的应付说明为尚无符合条件�
   try {
     await vi.waitFor(() => expect(host.textContent).toContain('待核销明细读取失败'))
     expect(host.textContent).not.toContain('当前没有符合条件')
-    await act(async () => button(host, '重试').click())
+    await act(async () => {
+      button(host, '重试').click()
+      // 与首次挂载一致，等待 React Query 发送异步更新，再读取实际 DOM。
+      await new Promise(resolve => setTimeout(resolve, 0))
+    })
     await vi.waitFor(() => expect(host.textContent).toContain('待确认账款请先确认结算'))
     expect(host.textContent).not.toContain('AP-待确认')
   } finally {

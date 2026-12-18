@@ -1,14 +1,27 @@
 // @vitest-environment jsdom
 import { act } from 'react'
+import { createHash, randomUUID } from 'node:crypto'
 import { createRoot } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { onlineManager, QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { RegisterPaymentDialog } from './RegisterPaymentDialog'
 import { useAuthStore } from '@/store/authStore'
 
-beforeEach(() => useAuthStore.setState({ user: { roleId: 5, permissions: ['payment.execute'] } as never }))
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
+
+beforeEach(() => {
+  localStorage.clear()
+  useAuthStore.setState({ user: { id: 31, roleId: 5, permissions: ['payment.execute', 'finance.account.view'] } as never })
+  vi.stubGlobal('crypto', { randomUUID, subtle: {
+    digest: async (_algorithm: string, input: Uint8Array) => Uint8Array.from(createHash('sha256').update(input).digest()).buffer,
+  } })
+})
+afterEach(() => {
+  vi.unstubAllGlobals()
+  localStorage.clear()
+  useAuthStore.setState({ user: null })
+})
 
 const fixture = vi.hoisted(() => ({
   statusCalls: [] as Array<{ key: string; action: string }>,
@@ -50,13 +63,15 @@ vi.mock('@/api/payments', () => ({
   payApi: async (id: number, d: object, requestKey: string) => {
     fixture.payCalls.push({ id, requestKey, body: d as Record<string, unknown> })
     if (fixture.failWith) throw fixture.failWith
-    return { ok: true }
+    return { entryId: 80, newPaid: 60, newBalance: 40, status: 2 }
   },
 }))
 vi.mock('@/api/operation-requests', () => ({
   getOperationRequestStatusApi: async (key: string, action: string) => {
     fixture.statusCalls.push({ key, action })
-    return { status: fixture.receiptStatus, data: null, message: '' }
+    const resourceId = Number(action.split('.').at(-1))
+    return { status: fixture.receiptStatus, resourceType: 'payment_record', resourceId, message: '',
+      data: fixture.receiptStatus === 'success' ? { entryId: 80, newPaid: 60, newBalance: 40, status: 2 } : null }
   },
 }))
 
@@ -210,8 +225,8 @@ it('透支确认挂起时经历撤权和重新授权，或窗口已卸载，旧�
   await fillPayment()
   await register(null)
   const stale = fixture.pendingConfirm!
-  await act(async () => useAuthStore.setState({ user: { roleId: 5, permissions: ['payment.view'] } as never }))
-  await act(async () => useAuthStore.setState({ user: { roleId: 5, permissions: ['payment.execute'] } as never }))
+  await act(async () => useAuthStore.setState({ user: { id: 31, roleId: 5, permissions: ['payment.view'] } as never }))
+  await act(async () => useAuthStore.setState({ user: { id: 31, roleId: 5, permissions: ['payment.execute', 'finance.account.view'] } as never }))
   await act(async () => stale())
   expect(fixture.payCalls).toHaveLength(0)
   await register(null)
@@ -315,7 +330,7 @@ it('余额不足确认已打开时撤权，原确认回调不能发送付款请�
   await setAmount('7')
   await act(async () => button('确认登记').click())
   expect(fixture.pendingConfirm).toBeTypeOf('function')
-  await act(async () => useAuthStore.setState({ user: { roleId: 5, permissions: ['payment.view'] } as never }))
+  await act(async () => useAuthStore.setState({ user: { id: 31, roleId: 5, permissions: ['payment.view'] } as never }))
   await act(async () => { fixture.pendingConfirm?.(); await Promise.resolve() })
   expect(fixture.payCalls).toHaveLength(0)
   expect(document.querySelector('button[type="submit"]')).toBeNull()
