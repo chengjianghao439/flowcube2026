@@ -125,11 +125,19 @@ async function readProfitRows(conn, saleDate, scopeWarehouseIds) {
     WHERE sr.sale_order_id = so.id AND sr.status = 3 AND sr.deleted_at IS NULL
       AND ${lineRetMatchCond}
   ), 0)`
+  // 新分位回执落库时，退货行已按实际合格量写成冲减净额。只认同单同行的执行凭据，
+  // 不按申请标记推断，也不通过联接回执展开重复的退货行。
   const lineRetRevExpr = `COALESCE((
     SELECT SUM(
       CASE
         WHEN sri.dispatch_component_id IS NOT NULL THEN COALESCE(cri.financial_amount, sri.amount)
         WHEN sr.cash_policy = 'ordinary-net-v1' THEN sri.amount
+        WHEN sr.cash_policy = 'cash-cents-v1' AND sr.ordinary_net_basis_order_id = so.id
+          AND EXISTS (
+            SELECT 1 FROM sale_ordinary_return_receipts net_receipt
+            WHERE net_receipt.order_id = so.id AND net_receipt.return_item_id = sri.id
+              AND net_receipt.cash_execution_basis IS NOT NULL
+          ) THEN sri.amount
         WHEN rti_agg.good_qty IS NOT NULL AND sri.quantity > 0
           THEN ROUND(sri.amount * rti_agg.good_qty / sri.quantity, 2)
         ELSE sri.amount

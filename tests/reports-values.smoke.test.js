@@ -40,6 +40,66 @@ function cnYmd(d) {
   return `${t.getUTCFullYear()}-${pad(t.getUTCMonth() + 1)}-${pad(t.getUTCDate())}`
 }
 
+// 只构造报表读取的事实。出库、质检和退货结算另由业务链回归覆盖。
+async function verifyReturnRevenue({ pool, customer, warehouse, product, order, day, log, near }) {
+  const [[line]] = await pool.query('SELECT id, product_code FROM sale_order_items WHERE order_id=?', [order])
+  const ref = randomRef('PRRT')
+  const policy = 'cash-cents-v1'
+  const params = { startDate: day, endDate: day, scopeWarehouseIds: [warehouse] }
+  let returnId, taskId
+  try {
+    await pool.query('UPDATE sale_orders SET cash_policy=? WHERE id=?', [policy, order])
+    await pool.query('UPDATE sale_order_items SET shipped_qty=10 WHERE id=?', [line.id])
+    const source = { version: 2, items: [{ id: line.id, productId: product, warehouseId: warehouse,
+      quantity: '10.00', unitPrice: '20.00000000', amount: '200.00', unit: '个' }] }
+    await pool.query(`INSERT INTO sale_ordinary_return_bases
+      (order_id,gross_basis,discount_basis,net_basis,source_snapshot,basis_origin)
+      VALUES (?,200,3,197,?,'first_real_ship')`, [order, JSON.stringify(source)])
+    const [ret] = await pool.query(`INSERT INTO sale_returns
+      (return_no,customer_id,customer_name,warehouse_id,warehouse_name,sale_order_id,status,executed_at,
+       total_amount,operator_id,operator_name,ordinary_net_basis_order_id,cash_policy)
+      VALUES (?,?,?,?,'利润同名仓',?,3,NOW(),19.70,1,'报表测试员',?,?)`,
+    [ref, customer.id, customer.name, warehouse, order, order, policy])
+    returnId = ret.insertId
+    const [item] = await pool.query(`INSERT INTO sale_return_items
+      (return_id,sale_item_id,product_id,product_code,product_name,unit,quantity,unit_price,amount)
+      VALUES (?,?,?,?,'利润商品','个',2,20,39.40)`, [returnId, line.id, product, line.product_code])
+    const [task] = await pool.query(`INSERT INTO return_tasks
+      (task_no,return_type,return_id,return_no,warehouse_id,status) VALUES (?,'sale',?,?,?,4)`,
+    [randomRef('PRQA'), returnId, ref, warehouse])
+    taskId = task.insertId
+    const [qa] = await pool.query(`INSERT INTO return_task_items
+      (task_id,return_item_id,product_id,product_code,product_name,unit,expected_qty,received_qty,checked_qty,rejected_qty,putaway_qty)
+      VALUES (?,?,?,?,'利润商品','个',2,2,2,1,1)`, [taskId, item.insertId, product, line.product_code])
+    const assertRevenue = async label => {
+      const data = await reportsSvc.profitAnalysis(params)
+      const sku = data.products.find(r => r.id === product)
+      log.assert(label, near(data.summary.saleAmount, 177.30) && near(sku?.revenueAmount, 177.30)
+        && near(sku?.totalQty, 9) && near(sku?.costAmount, 90) && near(sku?.grossProfit, 87.30),
+      JSON.stringify({ revenue: sku?.revenueAmount, profit: sku?.grossProfit, qty: sku?.totalQty }))
+    }
+    await assertRevenue('仅有分位策略和意图，未存执行证明的申请金额仍按合格量折算')
+    const proof = { version: 2, cashPolicy: policy, shipped: [{ id: line.id, quantity: '10.00' }],
+      priorQualified: [{ id: line.id, quantity: '0.00' }], priorFinancial: '0.00' }
+    await pool.query(`INSERT INTO sale_ordinary_return_receipts
+      (order_id,return_item_id,return_task_item_id,qualified_qty,gross_amount,financial_amount,cash_execution_basis)
+      VALUES (?,?,?,1,20,19.70,?)`, [order, item.insertId, qa.insertId, JSON.stringify(proof)])
+    await pool.query('UPDATE sale_return_items SET amount=19.70 WHERE id=?', [item.insertId])
+    await assertRevenue('退两件合格一件，已执行的19.70元不得再次折半，商品利润与订单一致')
+  } finally {
+    await pool.query('DELETE FROM sale_ordinary_return_receipts WHERE order_id=?', [order])
+    if (taskId) {
+      await pool.query('DELETE FROM return_task_items WHERE task_id=?', [taskId])
+      await pool.query('DELETE FROM return_tasks WHERE id=?', [taskId])
+    }
+    if (returnId) {
+      await pool.query('DELETE FROM sale_return_items WHERE return_id=?', [returnId])
+      await pool.query('DELETE FROM sale_returns WHERE id=?', [returnId])
+    }
+    await pool.query('DELETE FROM sale_ordinary_return_bases WHERE order_id=?', [order])
+  }
+}
+
 // 利润库存用专属仓库做精确断言；每次只清理本函数创建的 ID。
 async function verifyProfitAnalysis(ctx, log) {
   const { pool, customer } = ctx
@@ -134,6 +194,9 @@ async function verifyProfitAnalysis(ctx, log) {
     const { getProfitAnalysisExportPayload } = require('../backend/src/modules/export/export.service')
     const exported = await getProfitAnalysisExportPayload(params)
     log.assert('导出复用折后毛利与授权仓库存口径', exported.sheets[0].rows.some(r => r.totalAmount === '270.00' && r.grossProfit === '240.00') && exported.sheets[2].rows.length === 30 && exported.sheets[3].rows.every(r => r.currentQty === '1.00'))
+    const returnDay = '2040-06-17'
+    await verifyReturnRevenue({ pool, customer, warehouse: a, product: products[3], day: returnDay, log, near,
+      order: await addOrder(200, 3, [[3, 10, 200, 10]], { date: returnDay }) })
   } finally {
     if (orders.length) {
       await pool.query('DELETE FROM sale_order_items WHERE order_id IN (?)', [orders])
