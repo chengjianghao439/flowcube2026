@@ -176,3 +176,123 @@ test('现结应付仍可逐笔付款，账户/账款/entry与事件正常写入'
   assert.equal(f.events.filter(x => x.account).length, 1)
   assert.equal(f.events.filter(x => x.paymentEvent).length, 1)
 })
+
+// Same source rows as the payment list and settlement-detail endpoint. The transaction double
+// records attempted writes too, so a rollback cannot disguise a partial approval loop.
+function confirmationFixture() {
+  const rows = [1, 2].map(id => ({ id, type: 1, order_id: id + 10, order_no: 'PO' + id,
+    party_name: '合成单位', total_amount: '30.0000', paid_amount: '0.0000', balance: '30.0000', status: 1, confirm_status: 0 }))
+  const lines = rows.map(r => ({ purchase_order_id: r.order_id, task_id: r.id + 40, task_no: 'IN' + r.id, item_id: r.id + 20,
+    purchase_item_id: r.id + 30, product_name: '合成零件', putaway_qty: '3.00', unit_price: '10.0000', amount: '30.0000' }))
+  const returns = [], calls = [], writes = [], events = []
+  const conn = {
+    beginTransaction: async () => calls.push('begin'), commit: async () => calls.push('commit'),
+    rollback: async () => calls.push('rollback'), release: () => calls.push('release'),
+    query: async (raw, args = []) => {
+      const sql = raw.replace(/\s+/g, ' ').trim()
+      calls.push(sql)
+      if (/^(SET TRANSACTION|START TRANSACTION)/.test(sql)) return [{}]
+      if (sql.includes('FROM payment_records WHERE id=?')) return [[rows.find(row => row.id === args[0])]]
+      if (sql.includes('FROM payment_records WHERE id IN')) {
+        assert.match(sql, /ORDER BY id FOR UPDATE$/)
+        assert.deepEqual(Array.from(args[0]), [1, 2])
+        return [rows]
+      }
+      if (sql.startsWith('SELECT pr.* FROM payment_records')) return [rows]
+      if (sql.startsWith('SELECT COUNT(*)')) return [[{ total: 2 }]]
+      if (sql.startsWith('SELECT COALESCE(SUM(')) return [[{ totalAmount: 60, paidAmount: 0, balance: 60 }]]
+      if (sql.includes('FROM inbound_tasks it') || sql.includes('FROM purchase_returns')) {
+        assert.doesNotMatch(sql, /FOR UPDATE|FOR SHARE/)
+        const ids = [args[0]].flat()
+        return [(sql.includes('FROM inbound_tasks it') ? lines : returns).filter(r => ids.includes(r.purchase_order_id))]
+      }
+      if (sql.startsWith('UPDATE payment_records')) { writes.push(args); return [{ affectedRows: 1 }] }
+      throw Error('Unexpected confirmation SQL: ' + sql)
+    },
+  }
+  const svc = load('modules/payments/payments.service.js', {
+    'node:crypto': require('node:crypto'), '../../config/db': { pool: { getConnection: async () => conn, query: conn.query } },
+    '../../utils/AppError': AppError, '../../utils/decimalMoney': money, '../../utils/cashMoney': cash,
+    '../../utils/pagination': require('../backend/src/utils/pagination'), '../../constants/settlementType': settlement,
+    '../../utils/exportRows': require('../backend/src/utils/exportRows'), '../../utils/requestContext': { getRequestId: () => null },
+    '../../utils/operationRequest': {}, './reconciliation-statements.service': {}, '../finance/finance-accounts.service': {},
+    './payment-events.service': { PAYMENT_EVENT: { CREATED: 'created' }, record: async (_conn, event) => events.push(event) },
+  })
+  return { svc, rows, lines, returns, calls, writes, events }
+}
+const previewChanged = { statusCode: 409, code: 'PAYMENT_CONFIRMATION_CHANGED' }
+for (const batch of [false, true]) {
+  for (const change of ['amount', 'putaway', 'return', 'amountOnly', 'versionOnly']) {
+    test(`${batch ? '批量' : '单笔'}确认核对上架、退货和金额，${change} 变化不落任何一行`, async () => {
+      const f = confirmationFixture()
+      const old = []
+      for (const id of [1, 2]) {
+        const detail = await f.svc.settlementDetail(id)
+        old.push({ id, ...detail.record.confirmationPreview })
+      }
+      const { id, ...last } = old[1]
+      if (change === 'amount') f.rows[1].total_amount = '70.0000'
+      if (change === 'putaway') f.lines[1].task_no = 'IN-replaced'
+      if (change === 'return') f.returns.push({ purchase_order_id: 12, id: 9, return_no: 'RT9', total_amount: '0.0000' })
+      if (change === 'amountOnly') last.totalAmount = '30.0001'
+      if (change === 'versionOnly') last.version = '0'.repeat(64)
+      f.calls.length = 0
+      const run = batch ? f.svc.batchConfirmRecords([2, 1], operator, [old[0], { id, ...last }]) : f.svc.confirmRecord(id, operator, last)
+      await assert.rejects(run, previewChanged)
+      assert.deepEqual(f.writes, [])
+      assert.deepEqual(f.events, [])
+      assert.deepEqual(f.calls.slice(-2), ['rollback', 'release'])
+      assert.match(f.calls[1], /payment_records .* FOR UPDATE$/)
+      assert.equal(f.calls.filter(sql => sql.includes('FROM inbound_tasks it')).length, 1)
+      assert.equal(f.calls.filter(sql => sql.includes('FROM purchase_returns')).length, 1)
+    })
+  }
+}
+test('待确认列表按页读取原单，一致快照与单笔明细相同，旧查询不额外读取', async () => {
+  const f = confirmationFixture()
+  const plain = await f.svc.findAll({ type: 1 })
+  assert.equal(plain.list[0].confirmationPreview, undefined)
+  assert.equal(f.calls.length, 3)
+  f.calls.length = 0
+  const { list } = await f.svc.findAll({ type: 1, includeConfirmation: '1' })
+  assert.match(f.calls[1], /CONSISTENT SNAPSHOT/)
+  assert.deepEqual(f.calls.slice(-2), ['commit', 'release'])
+  assert.equal(f.calls.filter(s => s.includes('FROM inbound_tasks it')).length, 1)
+  assert.equal(f.calls.filter(s => s.includes('FROM purchase_returns')).length, 1)
+  for (const item of list) {
+    const info = await f.svc.settlementDetail(item.id)
+    assert.equal(info.lines.length, 1)
+    assert.deepEqual(item.confirmationPreview, info.record.confirmationPreview)
+    assert.match(item.confirmationPreview.version, /^[0-9a-f]{64}$/)
+  }
+  const previews = list.map(({ id, confirmationPreview }) => ({ id, ...confirmationPreview }))
+  assert.equal((await f.svc.batchConfirmRecords([2, 1, 1], operator, previews)).confirmed, 2)
+  assert.equal(f.events.length, 2)
+  assert.equal(f.writes.length, 2)
+})
+test('批量预览不能遗漏、重复或夹带其他 ID，既有 ID 客户端仍按原规则', async () => {
+  const f = confirmationFixture()
+  const a = { id: 1, ...(await f.svc.settlementDetail(1)).record.confirmationPreview }
+  for (const confirmations of [[], [a], [a, a], [a, { ...a, id: 3 }], null]) {
+    await assert.rejects(f.svc.batchConfirmRecords([1, 2], operator, confirmations), { statusCode: 400 })
+  }
+  assert.equal(f.writes.length, 0)
+  f.rows[0].confirm_status = 1
+  f.calls.length = 0
+  const result = await f.svc.batchConfirmRecords([1, 2], operator)
+  assert.deepEqual({ ...result }, { requested: 2, confirmed: 1 })
+  assert.equal((await f.svc.confirmRecord(2, operator)).confirmStatus, 1)
+  assert.equal(f.calls.filter(sql => sql.includes('FROM inbound_tasks it')).length, 0)
+})
+test('历史四位金额原样比对，不能舍入到分后确认', async () => {
+  const f = confirmationFixture()
+  f.rows[0].total_amount = '30.0031'
+  const preview = (await f.svc.settlementDetail(1)).record.confirmationPreview
+  assert.equal(preview.totalAmount, '30.0031')
+  f.rows[0].total_amount = '30.0032'
+  await assert.rejects(f.svc.confirmRecord(1, operator, preview), previewChanged)
+  assert.equal(f.writes.length, 0)
+  const latest = (await f.svc.settlementDetail(1)).record.confirmationPreview
+  assert.equal((await f.svc.confirmRecord(1, operator, latest)).confirmStatus, 1)
+  assert.equal(f.events[0].payload.totalAmount, 30.0032)
+})

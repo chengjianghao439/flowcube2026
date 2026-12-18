@@ -57,12 +57,17 @@ function normalizeSettlementList(input) {
  *        账款页传即时结算三种，对账页传月结，不传则不限。
  * @param keyword         按单号或往来方名称模糊查
  */
-async function findAll({
-  page = 1, pageSize = 20, type = '', status = '', settlementTypes = null, keyword = '',
-  orderNo = '', partyName = '', partyId = null,
-  confirmStatus = '', startDate = '', endDate = '', dueStart = '', dueEnd = '',
-  minAmount = '', maxAmount = '',
-} = {}, conn = pool) {
+async function findAll(query = {}, conn = pool) {
+  const preview = query.includeConfirmation === '1' && Number(query.type) === 1
+  if (preview && conn === pool) {
+    return require('../../utils/exportRows').withExportSnapshot(pool, tx => findAll(query, tx))
+  }
+  const {
+    page = 1, pageSize = 20, type = '', status = '', settlementTypes = null, keyword = '',
+    orderNo = '', partyName = '', partyId = null,
+    confirmStatus = '', startDate = '', endDate = '', dueStart = '', dueEnd = '',
+    minAmount = '', maxAmount = '',
+  } = query
   const { page: normalizedPage, pageSize: normalizedPageSize, offset } = normalizePagination({ page, pageSize })
   const conds = []
   const params = []
@@ -129,8 +134,15 @@ async function findAll({
     params,
   )
 
+  const pending = preview ? rows.filter(r => Number(r.confirm_status) === 0) : []
+  const sources = pending.length ? await confirmationSources(conn, pending) : null
+  const list = rows.map(r => {
+    const item = mapPaymentRecord(r)
+    if (preview && item.confirmStatus === 0) item.confirmationPreview = confirmationPreview(r, sources)
+    return item
+  })
   return {
-    list: rows.map(mapPaymentRecord),
+    list,
     pagination: { page: normalizedPage, pageSize: normalizedPageSize, total },
     summary: {
       totalAmount: Number(summary.totalAmount),
@@ -373,7 +385,7 @@ async function recordPayment(id, { amount, paymentDate, method, remark, accountI
 }
 
 /** 财务确认应付结算金额：确认后才允许登记付款；金额被重算改变会自动打回待确认 */
-async function confirmRecord(id, operator) {
+async function confirmRecord(id, operator, expectedConfirmation) {
   const conn = await pool.getConnection()
   try {
     await conn.beginTransaction()
@@ -381,6 +393,9 @@ async function confirmRecord(id, operator) {
     if (!record) throw new AppError('账款记录不存在', 404)
     if (Number(record.type) !== 1) throw new AppError('只有应付账款需要财务确认', 400)
     if (Number(record.confirm_status) === 1) throw new AppError('该应付账款已确认', 409)
+    if (expectedConfirmation !== undefined) {
+      assertCurrentConfirmation(record, await confirmationSources(conn, [record]), expectedConfirmation)
+    }
     await conn.query(
       `UPDATE payment_records
        SET confirm_status=1, confirmed_by=?, confirmed_by_name=?, confirmed_at=NOW()
@@ -413,39 +428,70 @@ async function confirmRecord(id, operator) {
  * 按收货订单×商品分行展示 实际上架量×采购单价，外加已执行采购退货的冲减行。
  */
 async function settlementDetail(id) {
-  const [[record]] = await pool.query('SELECT * FROM payment_records WHERE id=?', [id])
-  if (!record) throw new AppError('账款记录不存在', 404)
-  if (Number(record.type) !== 1) throw new AppError('只有应付账款有结算明细', 400)
-  const poId = Number(record.order_id)
-  if (!poId) return { record: mapPaymentRecord(record), lines: [], returns: [] }
+  return require('../../utils/exportRows').withExportSnapshot(pool, async conn => {
+    const [[record]] = await conn.query('SELECT * FROM payment_records WHERE id=?', [id])
+    if (!record) throw new AppError('账款记录不存在', 404)
+    if (Number(record.type) !== 1) throw new AppError('只有应付账款有结算明细', 400)
+    const sources = await confirmationSources(conn, [record])
+    const { lines, returns } = sources.get(Number(record.order_id)) || { lines: [], returns: [] }
+    return {
+      record: { ...mapPaymentRecord(record), confirmationPreview: confirmationPreview(record, sources) },
+      lines: lines.map(r => ({
+        taskNo: r.task_no,
+        productName: r.product_name,
+        articleNumber: r.article_number || null,
+        putawayQty: Number(r.putaway_qty),
+        unitPrice: Number(r.unit_price),
+        amount: Number(r.amount),
+      })),
+      returns: returns.map(r => ({ returnNo: r.return_no, amount: -Number(r.total_amount) })),
+    }
+  })
+}
 
-  const [lines] = await pool.query(
-    `SELECT it.task_no, iti.product_name, iti.article_number, iti.putaway_qty,
+// 一页或一批只查两次原始明细。写入时先锁定全部应付，再做一致性读；不能反向锁住收货与退货行。
+async function confirmationSources(conn, records) {
+  const sources = new Map()
+  for (const r of records) {
+    if (r.order_id) sources.set(Number(r.order_id), { lines: [], returns: [] })
+  }
+  if (!sources.size) return sources
+  const ids = [...sources.keys()]
+  const [lines] = await conn.query(
+    `SELECT iti.purchase_order_id, it.id AS task_id, it.warehouse_id, iti.id AS item_id, iti.purchase_item_id,
+            it.task_no, iti.product_name, iti.article_number, iti.putaway_qty,
             poi.unit_price, iti.putaway_qty * poi.unit_price AS amount
        FROM inbound_tasks it
        JOIN inbound_task_items iti ON iti.task_id = it.id
        JOIN purchase_order_items poi ON poi.id = iti.purchase_item_id
-      WHERE iti.purchase_order_id = ? AND it.deleted_at IS NULL
+      WHERE iti.purchase_order_id IN (?) AND it.deleted_at IS NULL
         AND it.status <> 5 AND it.audit_status = 1 AND iti.putaway_qty > 0
-      ORDER BY it.id, iti.id`,
-    [poId],
+      ORDER BY iti.purchase_order_id, it.id, iti.id`,
+    [ids],
   )
-  const [returns] = await pool.query(
-    `SELECT return_no, total_amount FROM purchase_returns
-      WHERE purchase_order_id = ? AND deleted_at IS NULL AND status = 3`,
-    [poId],
+  const [returns] = await conn.query(
+    `SELECT purchase_order_id, id, warehouse_id, return_no, total_amount FROM purchase_returns
+      WHERE purchase_order_id IN (?) AND deleted_at IS NULL AND status = 3 ORDER BY purchase_order_id, id`,
+    [ids],
   )
-  return {
-    record: mapPaymentRecord(record),
-    lines: lines.map(r => ({
-      taskNo: r.task_no,
-      productName: r.product_name,
-      articleNumber: r.article_number || null,
-      putawayQty: Number(r.putaway_qty),
-      unitPrice: Number(r.unit_price),
-      amount: Number(r.amount),
-    })),
-    returns: returns.map(r => ({ returnNo: r.return_no, amount: -Number(r.total_amount) })),
+  for (const row of lines) sources.get(Number(row.purchase_order_id)).lines.push(row)
+  for (const row of returns) sources.get(Number(row.purchase_order_id)).returns.push(row)
+  return sources
+}
+
+function confirmationPreview(row, sources) {
+  // 保留历史四位 DECIMAL；金额相同也可能有新上架批次或不同退货单。摘要仅用于比较，不代替权限。
+  const totalAmount = moneyText(moneyUnits(row.total_amount))
+  const source = sources.get(Number(row.order_id))
+  const basis = [row.id, row.order_id, row.order_no, row.party_name, totalAmount, source]
+  const version = require('node:crypto').createHash('sha256').update(JSON.stringify(basis)).digest('hex')
+  return { totalAmount, version }
+}
+
+function assertCurrentConfirmation(record, sources, expected) {
+  const current = confirmationPreview(record, sources)
+  if (current.totalAmount !== expected?.totalAmount || current.version !== expected?.version) {
+    throw new AppError('应付金额或结算明细已变化，请重新核对后确认', 409, 'PAYMENT_CONFIRMATION_CHANGED')
   }
 }
 
@@ -708,17 +754,29 @@ async function listAdjustments({ recordId = null, partyType = null, page = 1, pa
 }
 
 /** 批量财务确认应付账款 */
-async function batchConfirmRecords(ids = [], operator) {
+async function batchConfirmRecords(ids = [], operator, expectedConfirmations) {
   if (!Array.isArray(ids) || !ids.length) throw new AppError('请选择要确认的应付账款', 400)
   const uniqueIds = [...new Set(ids.map(Number).filter(n => Number.isSafeInteger(n) && n > 0))].sort((a, b) => a - b)
   if (!uniqueIds.length) throw new AppError('无效账款编号列表', 400)
+  let previews
+  if (expectedConfirmations !== undefined) {
+    if (!Array.isArray(expectedConfirmations)) throw new AppError('应付确认明细格式不正确', 400)
+    previews = new Map(expectedConfirmations.map(p => [p?.id, p]))
+    if (previews.size !== uniqueIds.length || previews.size !== expectedConfirmations.length || uniqueIds.some(id => !previews.has(id))) {
+      throw new AppError('每笔应付账款都应对应一份确认明细', 400)
+    }
+  }
   const conn = await pool.getConnection()
   try {
     await conn.beginTransaction()
-    const [rows] = await conn.query('SELECT id, type, confirm_status, order_no, total_amount FROM payment_records WHERE id IN (?) ORDER BY id FOR UPDATE', [uniqueIds])
+    const [rows] = await conn.query('SELECT id, type, confirm_status, order_id, order_no, party_name, total_amount FROM payment_records WHERE id IN (?) ORDER BY id FOR UPDATE', [uniqueIds])
+    const pending = rows.filter(r => Number(r.type) === 1 && Number(r.confirm_status) !== 1)
+    if (previews) {
+      const sources = await confirmationSources(conn, pending)
+      for (const r of pending) assertCurrentConfirmation(r, sources, previews.get(Number(r.id)))
+    }
     let confirmed = 0
-    for (const r of rows) {
-      if (Number(r.type) !== 1 || Number(r.confirm_status) === 1) continue
+    for (const r of pending) {
       await conn.query(
         'UPDATE payment_records SET confirm_status=1, confirmed_by=?, confirmed_by_name=?, confirmed_at=NOW() WHERE id=?',
         [operator?.operatorId ?? null, operator?.operatorName ?? null, r.id],

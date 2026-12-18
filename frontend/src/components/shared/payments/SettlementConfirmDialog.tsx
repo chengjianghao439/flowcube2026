@@ -2,15 +2,14 @@ import { ReportTable } from '@/components/shared/ReportTable'
 import { QueryErrorState } from '@/components/shared/QueryErrorState'
 import { EmptyState } from '@/components/shared/EmptyState'
 import { money } from '@/lib/format'
-import { useMutation } from '@tanstack/react-query'
+import { useEffect, useRef } from 'react'
+import { useSectionActive } from '@/components/layout/SectionVisibilityContext'
 import { useVisibleQuery } from '@/hooks/useVisibleQuery'
 import { AppDialog } from '@/components/shared/AppDialog'
 import { Button } from '@/components/ui/button'
 import { confirmPaymentApi, getSettlementDetailApi } from '@/api/payments'
-import { toast } from '@/lib/toast'
 import { usePaymentViewInvalidation } from './usePaymentViewInvalidation'
-import { usePermission } from '@/hooks/usePermission'
-import { PERMISSIONS } from '@/lib/permission-codes'
+import { confirmationAmount, confirmationFor, usePaymentConfirmation } from './usePaymentConfirmation'
 
 interface Props {
   open: boolean
@@ -25,32 +24,46 @@ interface Props {
  * AppDialog 承载，表格区自己滚动而不是把整张弹窗撑长（2026-09-18 弹窗重构）。
  */
 export function SettlementConfirmDialog({ open, onClose, record }: Props) {
-  const { can } = usePermission()
   const invalidatePaymentViews = usePaymentViewInvalidation()
+  const active = useSectionActive()
+  const action = usePaymentConfirmation(active && open && !!record, String(record?.id))
+  const selected = useRef(action.owner)
+  if (!open) selected.current = action.owner
+  const changed = open && selected.current !== action.owner
+  useEffect(() => { if (changed) onClose() }, [changed, onClose])
+  const visible = action.allowed && !changed
 
-  const { data: settlement, isPending, isError, error, refetch } = useVisibleQuery({
-    queryKey: ['payment-settlement', record?.id],
+  const { data, isPending, isFetching, isPaused, isError, error, refetch } = useVisibleQuery({
+    queryKey: ['payment-settlement', record?.id, ...action.scope],
     queryFn: () => getSettlementDetailApi(record!.id),
-    enabled: open && !!record,
+    enabled: visible,
+    staleTime: 0,
+    refetchOnMount: 'always',
   })
-  const confirmMut = useMutation({
-    mutationFn: (id: number) => {
-      if (!can(PERMISSIONS.PAYMENT_CONFIRM)) throw new Error('没有确认结算权限')
-      return confirmPaymentApi(id)
-    },
-    onSuccess: () => {
-      invalidatePaymentViews()
-      onClose()
-      toast.success('应付结算已确认')
-    },
-  })
+  const settlement = visible && !isError && record && data?.record?.id === record.id && data.record.type === 1
+    && data.record.orderNo === record.orderNo && Array.isArray(data.lines) && Array.isArray(data.returns) ? data : undefined
+  const preview = settlement && confirmationFor(settlement.record)
+  const ready = !!preview && !isFetching && !isPaused && !action.pending
+  function confirm() {
+    if (!ready || !record || !preview) return
+    const id = record.id
+    action.confirm({
+      submit: async config => {
+        const result = await confirmPaymentApi(id, preview, config)
+        if (result?.id !== id || result.confirmStatus !== 1) throw new Error('确认结果与原应付不符，请刷新核对')
+        return '应付结算已确认'
+      },
+      completed: () => { invalidatePaymentViews(); onClose() },
+      refresh: () => { invalidatePaymentViews(); void refetch() },
+    })
+  }
 
   return (
     <AppDialog formDialog descriptionInHeader description={<>{<>
           该应付由收货上架自动结算生成。请核对以下明细（实际上架量 × 采购单价）后确认；确认后才可登记付款。
           若结算金额后续被重算改变（补收货/退货/撤回收货），会自动打回待确认。
         </>}</>}
-      open={open}
+      open={visible}
       onOpenChange={v => { if (!v) onClose() }}
       dialogId="payment-settlement-confirm"
       title={<>应付结算确认 — <span className="text-doc-code-strong">{record?.orderNo}</span></>}
@@ -61,9 +74,9 @@ export function SettlementConfirmDialog({ open, onClose, record }: Props) {
       footer={
         <div className="flex justify-end gap-2">
           <Button variant="outline" onClick={onClose}>取消</Button>
-          {can(PERMISSIONS.PAYMENT_CONFIRM) && <Button disabled={confirmMut.isPending || isPending || isError || !settlement} onClick={() => { if (record) confirmMut.mutate(record.id) }}>
-            {confirmMut.isPending ? '确认中…' : '确认结算金额'}
-          </Button>}
+          <Button disabled={!ready} onClick={confirm}>
+            {action.pending ? '确认中…' : '确认结算金额'}
+          </Button>
         </div>
       }
     >
@@ -106,7 +119,12 @@ export function SettlementConfirmDialog({ open, onClose, record }: Props) {
             </ReportTable>
           </div>
         )}
-        <p className="text-right text-sm">应付合计：<span className="font-bold tabular-nums">{money(record?.totalAmount)}</span></p>
+        {!isError && !isPending && !isFetching && !preview && (
+          <p role="alert" className="text-sm text-destructive-ink">
+            {settlement?.record.confirmStatus === 1 ? '该笔应付已确认。' : '无法核对当前结算明细，请刷新后重试。若仍无法确认，请联系管理员检查服务版本。'}
+          </p>
+        )}
+        {settlement && <p className="text-right text-sm">应付合计：<span className="font-bold tabular-nums">{confirmationAmount(settlement.record)}</span></p>}
       </div>
     </AppDialog>
   )

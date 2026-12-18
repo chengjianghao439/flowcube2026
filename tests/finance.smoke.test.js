@@ -625,6 +625,54 @@ async function scenarioMonthlyReceiptRoute(ctx, log, token, accountId, userId) {
   }
 }
 
+async function scenarioConfirmationPreview(ctx, log, token) {
+  log.section('应付确认核对当前金额和明细')
+  const { http, pool } = ctx
+  const partyName = randomRef('核对供应商')
+  const ids = []
+  for (const amount of [10, 20, 30]) {
+    ids.push(await seedRecord(http, token, pool, { type: 1, partyName, amount, confirmStatus: 0 }))
+  }
+  const list = async () => {
+    const r = await http.get('/api/payments?type=1&includeConfirmation=1&partyName=' + encodeURIComponent(partyName), { token })
+    return ids.map(id => ({ id, ...r.data.data.list.find(x => x.id === id).confirmationPreview }))
+  }
+  const single = async id => (await http.get('/api/payments/' + id + '/settlement-detail', { token })).data.data.record.confirmationPreview
+  const post = (id, expectedConfirmation) => http.post('/api/payments/' + id + '/confirm', { token, json: { expectedConfirmation } })
+  const batch = expectedConfirmations => http.post('/api/payments/batch-confirm', { token, json: { ids, expectedConfirmations } })
+  const initial = await list()
+  const last = ids[2]
+  const before = await single(last)
+  log.assert('页面和明细采用同一份四位金额和版本', before.totalAmount === '30.0000'
+    && /^[a-f0-9]{64}$/.test(before.version) && initial[2].version === before.version)
+  // 仅调整合成待确认记录的历史小数。实际分次采购入库另走完整业务接口验收。
+  await pool.query("UPDATE payment_records SET total_amount='30.0001',balance='30.0001' WHERE id=?", [last])
+  for (const preview of [null, { ...before, totalAmount: 30 }, { ...before, totalAmount: '30.00001' }, { ...before, version: 'bad' }]) {
+    log.assert('损坏的单条确认信息不能降级成旧版请求', (await post(last, preview)).status === 400)
+  }
+  for (const preview of [null, [], initial.slice(1), [...initial, initial[0]], [initial[0], initial[0], initial[2]]]) {
+    log.assert('缺项或重复绑定的批量确认无效', (await batch(preview)).status === 400)
+  }
+  for (const res of [await post(last, before), await batch(initial)]) {
+    log.assert('同一账款历史金额即使只变化万分之一也要重核', res.status === 409 && res.data?.code === 'PAYMENT_CONFIRMATION_CHANGED')
+  }
+  const counts = async () => {
+    const [[r]] = await pool.query(`SELECT SUM(confirm_status) AS approvals,
+        (SELECT COUNT(*) FROM payment_record_events WHERE payment_record_id IN (?)
+          AND title IN ('应付结算批量确认','应付结算已财务确认')) AS events,
+        (SELECT COUNT(*) FROM payment_entries WHERE record_id IN (?)) AS entries
+      FROM payment_records WHERE id IN (?)`, [ids, ids, ids])
+    return [Number(r.approvals), Number(r.events), Number(r.entries)].join(',')
+  }
+  log.assert('末笔冲突没有先提交前两笔、确认事件或资金明细', await counts() === '0,0,0')
+  const latest = await single(last)
+  log.assert('刷新后可明确确认原历史金额', latest.totalAmount === '30.0001' && latest.version !== before.version && (await post(last, latest)).ok)
+  const fresh = await list()
+  const result = await batch([fresh[0], fresh[1], { id: last, ...latest }])
+  log.assert('跳过同事已经确认的应付，其余两笔同批提交', result.ok && result.data.data.requested === 3 && result.data.data.confirmed === 2)
+  log.assert('每笔仅一次确认且没有资金出入', await counts() === '3,3,0')
+}
+
 async function scenarioMonthlyPayableConfirmation(ctx, log, adminToken) {
   log.section('月结应付财务确认：后端权限与重复确认')
   const { http, pool } = ctx
@@ -1426,6 +1474,7 @@ async function main() {
     await scenarioGuardedMonthlyAllocation(ctx, log, token, accountId)
     await scenarioAllocationGuards(ctx, log, token, accountId)
     await scenarioMonthlyPayableConfirmation(ctx, log, token)
+    await scenarioConfirmationPreview(ctx, log, token)
     await scenarioIdempotency(ctx, log, token, accountId)
     await scenarioStatement(ctx, log, token, accountId)
     await scenarioMonthlyReceiptRoute(ctx, log, token, accountId, Number(user.id))
