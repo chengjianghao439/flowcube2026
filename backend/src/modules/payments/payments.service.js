@@ -4,7 +4,7 @@ const { moneyUnits, moneyText } = require('../../utils/decimalMoney')
 const { cashCents, storedCashCents, cashNumber } = require('../../utils/cashMoney')
 const moneyNumber = units => cashNumber(storedCashCents(moneyText(units)))
 const { getRequestId } = require('../../utils/requestContext')
-const { beginCreationOperationRequest, beginResourceOperationRequest, completeOperationRequest } = require('../../utils/operationRequest')
+const { beginCreationOperationRequest, beginResourceOperationRequest, completeOperationRequest, creationFingerprint } = require('../../utils/operationRequest')
 const { PAYMENT_EVENT, record: recordPaymentEvent } = require('./payment-events.service')
 const statementSvc = require('./reconciliation-statements.service')
 const accountSvc = require('../finance/finance-accounts.service')
@@ -140,6 +140,42 @@ async function findAll({
   }
 }
 
+const CREATE_ACTION = 'payment.record.create'
+
+// 关联主档的账款按 ID 识别往来单位，名称只用作入账时的快照。旧版指纹含当时
+// 的主档名（可能与请求和当前主档都不同），用同一操作者的创建事件还原并比对全文。
+async function manualCreationIdentity(conn, requestKey, userId, payload) {
+  const key = String(requestKey ?? '').trim()
+  if (!key || payload.partyId == null) return payload
+  const stable = { ...payload, partyName: null }
+  const [prior] = await conn.query(
+    `SELECT o.action, COALESCE(e.payload_json->>'$.partyName', r.party_name) AS original_name
+       FROM operation_requests o
+       LEFT JOIN payment_records r
+         ON r.id=CAST(IF(JSON_VALID(o.response_json), JSON_UNQUOTE(JSON_EXTRACT(o.response_json,'$.id')), NULL) AS UNSIGNED)
+        AND r.type=? AND r.party_id=?
+       LEFT JOIN payment_record_events e
+         ON e.payment_record_id=r.id
+        AND e.created_by=o.user_id AND e.event_type='PAYMENT_RECORD_CREATED'
+      WHERE o.request_key=? AND o.user_id <=> ? AND o.action LIKE 'payment.record.create.%'`,
+    [payload.type, payload.partyId, key, userId],
+  )
+  if (!prior.length) return stable
+  const stableAction = `${CREATE_ACTION}.${creationFingerprint(stable)}`
+  const matches = new Map()
+  for (const row of prior) {
+    if (row.action === stableAction) {
+      matches.set(stableAction, stable)
+      continue
+    }
+    const legacy = row.original_name ? { ...payload, partyName: row.original_name } : payload
+    if (row.action === `${CREATE_ACTION}.${creationFingerprint(legacy)}`) matches.set(row.action, legacy)
+  }
+  if (matches.size > 1) throw new AppError('该请求已有多笔匹配账款，请先核对原单', 409, 'PAYMENT_CREATION_AMBIGUOUS')
+  // 这里只选定兼容指纹。并发时仍由原有唯一键、重复插入和当前读决定是否回放。
+  return matches.values().next().value ?? stable
+}
+
 async function createManual({ type, orderNo, partyId = null, partyName, totalAmount, dueDate, businessDate = null, remark, settlementType }, operator, requestKey) {
   cashCents(totalAmount, { label: '账款总额' })
   const totalText = moneyText(moneyUnits(totalAmount))
@@ -161,15 +197,12 @@ async function createManual({ type, orderNo, partyId = null, partyName, totalAmo
     const due = dueDate
       ? { expr: 'DATE(?)', params: [dueDate] }
       : buildDueDateSql(sType, sType === SETTLEMENT_TYPE.MONTHLY ? 30 : 0, new Date())
-    const reqState = await beginCreationOperationRequest(conn, {
-      requestKey,
-      action: 'payment.record.create',
-      userId: operator?.operatorId ?? null,
-      payload: {
-        type, orderNo, partyId: resolvedPartyId, partyName: resolvedPartyName, totalAmount, dueDate,
-        businessDate: businessDate || null, remark, settlementType: sType,
-      },
+    const userId = operator?.operatorId ?? null
+    const payload = await manualCreationIdentity(conn, requestKey, userId, {
+      type, orderNo, partyId: resolvedPartyId, partyName: resolvedPartyName, totalAmount, dueDate,
+      businessDate: businessDate || null, remark, settlementType: sType,
     })
+    const reqState = await beginCreationOperationRequest(conn, { requestKey, action: CREATE_ACTION, userId, payload })
     if (reqState.replay) {
       await conn.commit()
       return reqState.responseData ?? { id: null, replayed: true }

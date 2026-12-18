@@ -207,7 +207,7 @@ test('手工账款、转预收预付和退回余额在同一往来账中闭合',
       if (keys.length) await pool.query('DELETE FROM operation_requests WHERE request_key IN (?) AND user_id=?', [keys, operator.operatorId])
       await pool.query('DELETE i FROM reconciliation_statement_items i JOIN reconciliation_statements s ON s.id=i.statement_id WHERE s.type=? AND s.party_name=?', [type, partyName])
       await pool.query('DELETE FROM reconciliation_statements WHERE type=? AND party_name=?', [type, partyName])
-      await pool.query('DELETE FROM party_ledger_events WHERE type=? AND party_name=?', [type, partyName])
+      await pool.query('DELETE FROM party_ledger_events WHERE type=? AND (party_name=? OR party_id=?)', [type, partyName, partyId])
       await pool.query('DELETE FROM payment_record_events WHERE order_no=?', [code])
       await pool.query('DELETE FROM payment_adjustments WHERE party_type=? AND party_id=?', [type, partyId])
       await pool.query('DELETE e FROM payment_entries e JOIN payment_records r ON r.id=e.record_id WHERE r.order_no=?', [code])
@@ -235,11 +235,73 @@ test('手工账款、转预收预付和退回余额在同一往来账中闭合',
     }
     const manual = (extra = {}) => payments.createManual({ ...identity, settlementType: 1, orderNo: code, totalAmount: 100.11, ...extra }, operator, key())
     const advance = () => receipts.create({ ...identity, accountId, paymentDate, amount: 100.11 }, operator, key())
-    return { ...identity, accountId, key, ledger, funds, manual, advance }
+    return { ...identity, accountId, key, ledger, funds, manual, advance, code }
   }
 
   for (const type of [1, 2]) {
     const label = type === 2 ? '客户' : '供应商'
+    await t.test(label + '更名前后已有两份历史建账回执时提示核对，不写第三笔', async t => {
+      const { partyId, partyName, key, code, ledger } = await fixture(t, type)
+      const { creationFingerprint } = require('../backend/src/utils/operationRequest')
+      const payload = { type, partyId, partyName, orderNo: code, totalAmount: 20, settlementType: 1 }
+      const requestKey = key()
+      const table = type === 2 ? 'sale_customers' : 'supply_suppliers'
+      // 还原旧版本按两次入账时不同的主档名分别保存成功回执的情形。
+      for (const name of [partyName, partyName + '乙']) {
+        await pool.query('UPDATE ?? SET name=? WHERE id=?', [table, name, partyId])
+        const separateKey = key()
+        await payments.createManual(payload, operator, separateKey)
+        const old = creationFingerprint({ ...payload, partyName: name, businessDate: null })
+        const [changed] = await pool.query(
+          'UPDATE operation_requests SET request_key=?, action=? WHERE request_key=? AND user_id=? AND status=1',
+          [requestKey, `payment.record.create.${old}`, separateKey, operator.operatorId],
+        )
+        assert.equal(changed.affectedRows, 1)
+      }
+      await pool.query('UPDATE ?? SET name=? WHERE id=?', [table, partyName + '丙', partyId])
+      await assert.rejects(payments.createManual(payload, operator, requestKey), { statusCode: 409, code: 'PAYMENT_CREATION_AMBIGUOUS' })
+      assert.equal((await ledger()).summary.closingBalance, 40)
+      const [[{ n }]] = await pool.query('SELECT COUNT(*) n FROM operation_requests WHERE request_key=? AND user_id=?', [requestKey, operator.operatorId])
+      assert.equal(Number(n), 2)
+    })
+
+    for (const legacy of [false, true]) {
+      await t.test(label + (legacy ? '旧名称指纹' : '当前指纹') + '手工建账在主档更名后并发重放不再建账', async t => {
+        const { partyId, partyName, key, code, ledger, funds } = await fixture(t, type)
+        const requestKey = key()
+        // 原请求中的显示名也可能早已过时。记账时以主档为准，重试不依赖这两个可变名称。
+        const payload = { type, partyId, partyName: '旧客户端名称', orderNo: code, totalAmount: 20, settlementType: 1, remark: '首次' }
+        const send = extra => payments.createManual({ ...payload, ...extra }, operator, requestKey)
+        const first = await send()
+        if (legacy) {
+          const { creationFingerprint } = require('../backend/src/utils/operationRequest')
+          const old = creationFingerprint({ ...payload, partyName, businessDate: null })
+          const [changed] = await pool.query(
+            'UPDATE operation_requests SET action=? WHERE request_key=? AND user_id=? AND status=1',
+            [`payment.record.create.${old}`, requestKey, operator.operatorId],
+          )
+          assert.equal(changed.affectedRows, 1)
+        }
+        const table = type === 2 ? 'sale_customers' : 'supply_suppliers'
+        await pool.query('UPDATE ?? SET name=? WHERE id=?', [table, partyName + '新', partyId])
+        const replays = await Promise.all([send(), send({ partyName: partyName + '新' }), send()])
+        assert.deepEqual(replays, [first, first, first])
+        const [[counts]] = await pool.query(
+          `SELECT (SELECT COUNT(*) FROM payment_records WHERE order_no=?) records_n,
+                  (SELECT COUNT(*) FROM payment_record_events WHERE order_no=? AND event_type='PAYMENT_RECORD_CREATED') events_n,
+                  (SELECT COUNT(*) FROM operation_requests WHERE request_key=? AND user_id=?) requests_n`,
+          [code, code, requestKey, operator.operatorId],
+        )
+        assert.deepEqual([Number(counts.records_n), Number(counts.events_n), Number(counts.requests_n)], [1, 1, 1])
+        assert.equal((await ledger()).summary.closingBalance, 20)
+        const other = await send({ remark: '独立内容' })
+        assert.notEqual(other.id, first.id)
+        assert.deepEqual(await send(), first)
+        assert.deepEqual(await send({ remark: '独立内容' }), other)
+        assert.equal((await ledger()).summary.closingBalance, 40)
+        assert.deepEqual(await funds(), [500, 0])
+      })
+    }
     await t.test(label + '手工账款作废保留原始事件、反向记账且不能重复作废', async t => {
       const { manual, ledger, funds } = await fixture(t, type)
       const { id } = await manual()
