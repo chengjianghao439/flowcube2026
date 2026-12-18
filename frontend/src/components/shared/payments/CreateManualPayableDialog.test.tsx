@@ -313,14 +313,20 @@ it('切换结算方式时到期日跟着走，改成月结即 30 天后（手工
   await act(async () => root.unmount())
 })
 
-it('金额按四位精度录入（金额/单价四位、数量两位）', async () => {
+it('应付总额按分提交，允许四位输入的末尾补零，不舍入非分金额', async () => {
   const { host, root } = await mount()
   const amountInput = field(host, '本次应付金额')
-  expect(amountInput.getAttribute('step')).toBe('0.0001')
+  expect(amountInput.getAttribute('step')).toBe('0.01')
+  expect(amountInput.getAttribute('min')).toBe('0.01')
   await fillValid(host)
   await setField(amountInput, '8.3333')
   await act(async () => button(host, '创建').click())
-  expect(fixture.calls.at(-1)!.payload.totalAmount).toBe(8.3333)
+  expect(fixture.calls).toHaveLength(0)
+  expect(amountInput.value).toBe('8.3333')
+  await setField(amountInput, '12.3400')
+  await act(async () => button(host, '创建').click())
+  expect(fixture.calls).toHaveLength(1)
+  expect(fixture.calls[0].payload.totalAmount).toBe(12.34)
   await act(async () => root.unmount())
 })
 
@@ -334,6 +340,17 @@ const submit = async (host: HTMLElement) => {
   })
 }
 const check = async (host: HTMLElement) => { await act(async () => button(host, '查询上次结果').click()) }
+it.each(['8.3333', '1.005', '1.010000000000000001'])('绕过原生校验提交 %s 也不会丢失精度或发送请求', async value => {
+  const { host, root } = await mount()
+  await fillValid(host)
+  await setField(field(host, '本次应付金额'), value)
+  await submit(host)
+  expect(fixture.calls).toHaveLength(0)
+  expect(host.textContent).toContain('精确到分')
+  expect(button(host, '查询上次结果')).toBeUndefined()
+  await act(async () => root.unmount())
+})
+
 function waitForRelease() {
   let release!: () => void
   const promise = new Promise<void>(resolve => { release = resolve })
@@ -611,7 +628,33 @@ it('手工应付 两个已打开的同来源窗口仅首次发送，迟到核对
   expect(fixture.checks).toEqual([[fixture.calls[0].requestKey, 'payment.record.create']])
   expect(button(first.host, '查询上次结果')).toBeUndefined()
   expect(closeCount).toBe(1)
+  await submit(first.host)
+  expect(fixture.calls).toHaveLength(1)
+  expect(button(first.host, '创建').disabled).toBe(true)
+  expect(first.host.textContent).toContain('核对原单')
   await act(async () => { first.root.unmount(); other.root.unmount() })
+})
+
+it('另一标签已处理同一来源，旧窗不能再用新键提交，其他来源不受影响', async () => {
+  const left = await mount(true, freight(1))
+  const right = await mount(true, freight(2))
+  fixture.failWith = lost()
+  await submit(left.host)
+  const [key, oldValue] = Object.entries(localStorage).find(([k]) => k.includes('manual-payable'))!
+  await act(async () => {
+    localStorage.removeItem(key)
+    window.dispatchEvent(new StorageEvent('storage', { key, oldValue, newValue: null, storageArea: localStorage }))
+  })
+  fixture.failWith = null
+  await submit(left.host)
+  expect(fixture.calls).toHaveLength(1)
+  expect(button(left.host, '创建').disabled).toBe(true)
+  expect(left.host.textContent).toContain('核对原单')
+  await submit(right.host)
+  expect(fixture.calls).toHaveLength(2)
+  expect(fixture.calls[1].payload.orderNo).toBe(freight(2).orderNo)
+  expect(closeCount).toBe(1)
+  await act(async () => { left.root.unmount(); right.root.unmount() })
 })
 
 it('手工应付 旧窗口沿用的运费预填信息不传给另一名有创建权的员工', async () => {

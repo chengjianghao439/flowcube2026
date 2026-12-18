@@ -13,6 +13,7 @@ import { DatePicker } from '@/components/shared/DatePicker'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { createPaymentApi } from '@/api/payments'
 import { getOperationRequestStatusApi } from '@/api/operation-requests'
+import { cashCents } from './cashCent'
 import { isUncertainError } from './useIdempotentSubmit'
 import { UncertainSubmitNotice } from './UncertainSubmitNotice'
 import { createRequestKey } from '@/lib/requestKey'
@@ -32,11 +33,8 @@ const SETTLE_CASH = 1
 const SETTLE_MONTHLY = 2
 /** 月结默认账期，与后端 normalizeTermsDays 的月结默认值一致 */
 const MONTHLY_TERMS_DAYS = 30
-/**
- * 金额输入精度：金额与单价按四位小数存储（数量两位，见 lib/qtyStep.ts）。
- * step/min 都给四位，否则浏览器原生校验会把「单价 8.3333」这类合法金额判为非法。
- */
-const AMOUNT_STEP = '0.0001'
+// 这里是整笔账款的总额，服务端 createManual 按分核对。
+const AMOUNT_STEP = '0.01'
 
 /**
  * 现结当天到期；月结按默认账期 30 天。与后端 buildDueDateSql 的推算口径一致。
@@ -175,6 +173,7 @@ function PayableForm({ open, onClose, initialValues, generation, stale }: Source
   const source = initialValues?.orderNo ?? null
   const alive = useRef(false)
   const completed = useRef(false)
+  const [needsReview, setNeedsReview] = useState(false)
   const current = () => alive.current && !completed.current && generation === epoch
   useLayoutEffect(() => {
     alive.current = true
@@ -186,6 +185,26 @@ function PayableForm({ open, onClose, initialValues, generation, stale }: Source
     }
     return () => { alive.current = false }
   }, [userId, source, generation, canCheck])
+  useLayoutEffect(() => {
+    if (!slot) return
+    // 另一窗口查明结果后即使已经移除本地记录，也不能把仍打开的旧表单当作一笔新建。
+    function retire() {
+      completed.current = true
+      setNeedsReview(true)
+    }
+    function otherWindow(e: StorageEvent) {
+      if (e.newValue === null && (e.key === slot || e.key === null)) retire()
+    }
+    function otherForm(e: Event) {
+      if ((e as CustomEvent).detail !== completed) retire()
+    }
+    changes.addEventListener(slot, otherForm)
+    window.addEventListener('storage', otherWindow)
+    return () => {
+      changes.removeEventListener(slot, otherForm)
+      window.removeEventListener('storage', otherWindow)
+    }
+  }, [slot])
   const raw = useSyncExternalStore(subscribe, () => read(slot))
   const busy = useSyncExternalStore(subscribe, () => running.get(slot))
   const pending = parse(slot, raw)
@@ -193,7 +212,7 @@ function PayableForm({ open, onClose, initialValues, generation, stale }: Source
   const damaged = raw !== null && !pending
   const saved = drafts.get(slot)
   const frozen = canCreate && saved && saved.key === pending?.requestKey && saved.company === company ? saved.draft : null
-  const locked = !!busy || !!frozen || !canCreate || damaged || !slot
+  const locked = needsReview || !!busy || !!frozen || !canCreate || damaged || !slot
   const displayed = frozen ?? draft
   const { orderNo, partyId, partyName, totalAmount, dueDate, settlementType, dueTouched, remark } = displayed
   function edit(fields: Partial<Draft>) {
@@ -213,6 +232,7 @@ function PayableForm({ open, onClose, initialValues, generation, stale }: Source
       if (read(slot) !== null) throw Error('无法清除原请求，请继续核对。')
       drafts.delete(slot)
       if (frozen) setDraft(frozen)
+      changes.dispatchEvent(new CustomEvent(slot, { detail: completed }))
       notify()
     }
     function finish(message: string) {
@@ -235,7 +255,7 @@ function PayableForm({ open, onClose, initialValues, generation, stale }: Source
           setError('已确认上次提交失败，可以放心重试。')
         } else {
           setError(receipt.status === 'pending' ? '上次提交仍在服务器处理中，请稍后再点「查询上次结果」。'
-            : !canCreate ? '上次提交尚无可用回执，请稍后再查或联系财务核对。'
+            : !canCreate ? '暂未查到上次提交结果，请稍后再查或联系财务核对。'
             : '当前还查不到这次提交，可能仍在处理中或没有送达。请勿改动原内容。按相同内容再次点击「创建」，系统会识别为同一笔，不会重复入账。')
         }
         return
@@ -303,6 +323,7 @@ function PayableForm({ open, onClose, initialValues, generation, stale }: Source
     if (!orderNo.trim()) { setError('请填写单号'); return }
     if (!partyName.trim()) { setError('请填写供应商名称'); return }
     if (!(Number(totalAmount) > 0)) { setError('金额必须大于 0'); return }
+    if (cashCents(totalAmount) === null) { setError('应付金额需精确到分，请核对输入。'); return }
     void run('submit')
   }
 
@@ -320,15 +341,16 @@ function PayableForm({ open, onClose, initialValues, generation, stale }: Source
       footer={
         <div className="flex justify-end gap-2">
           <Button type="button" variant="outline" onClick={onClose}>取消</Button>
-          {canCreate && <Button type="submit" form={formId} disabled={!!busy || !!expired || damaged || !slot}>
+          {canCreate && <Button type="submit" form={formId} disabled={needsReview || !!busy || !!expired || damaged || !slot}>
             {busy === 'submit' ? '创建中…' : '创建'}
           </Button>}
         </div>
       }
     >
       <form id={formId} onSubmit={submit} className="min-h-full">
-        {stale && <p role="alert" className="mb-4 text-sm text-destructive-ink">会话或账套已切换，请从当前收货任务重新打开运费应付。</p>}
-        {pending && busy !== 'submit' && (
+        {stale && <p role="alert" className="mb-4 text-sm text-destructive-ink">登录身份或账套已切换，请从当前收货任务重新打开运费应付。</p>}
+        {needsReview && <p role="alert" className="mb-4 text-sm text-destructive-ink">另一窗口已更新应付记录。请先核对原单和应付账款，确需新建时再重新打开。</p>}
+        {!needsReview && pending && busy !== 'submit' && (
           <div className="mb-4">
             <UncertainSubmitNotice
               visible
@@ -397,7 +419,7 @@ function PayableForm({ open, onClose, initialValues, generation, stale }: Source
             <Input disabled={locked} id={`${idPrefix}-remark`} value={remark} onChange={(e: React.ChangeEvent<HTMLInputElement>) => edit({ remark: e.target.value })} placeholder="选填：为什么没有单据、对应哪笔业务" />
           </div>
         </div>
-        {(damaged || (error && !pending)) && <p role="alert" className="mt-4 text-sm text-destructive-ink">{damaged ? '原应付记录不可用，请联系财务核对，暂不允许创建。' : error}</p>}
+        {!needsReview && (damaged || (error && !pending)) && <p role="alert" className="mt-4 text-sm text-destructive-ink">{damaged ? '原应付记录不可用，请联系财务核对，暂不允许创建。' : error}</p>}
       </form>
     </AppDialog>
     {supplierFinderOpen && !locked && (
