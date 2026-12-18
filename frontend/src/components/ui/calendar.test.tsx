@@ -15,6 +15,12 @@ test('日历切换月份使用中文控件名，前后翻月可回到原月份',
     const month = () => host.querySelector('[aria-live]')?.textContent
     const initial = month()
     expect(initial).toBeTruthy()
+    const arrows = () => ['上个月', '下个月'].map(name => getByRole(host, 'button', { name }).querySelector('svg'))
+    const previous = arrows()
+    expect(previous.every(Boolean)).toBe(true)
+    act(() => root.render(<Calendar mode="single" defaultMonth={new Date(2026, 5, 17)} />))
+    // 弹窗的 FocusScope 会监听移除节点。输入框失焦时不应重建导航图标。
+    arrows().forEach((icon, i) => expect(icon).toBe(previous[i]))
     act(() => { fireEvent.click(getByRole(host, 'button', { name: '下个月' })) })
     expect(month()).not.toBe(initial)
     act(() => { fireEvent.click(getByRole(host, 'button', { name: '上个月' })) })

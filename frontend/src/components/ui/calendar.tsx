@@ -8,6 +8,12 @@ import { buttonVariants } from "@/components/ui/buttonVariants"
 
 type CalendarProps = React.ComponentProps<typeof DayPicker>
 
+// 失焦期间替换图标节点会让外层弹窗把焦点收回容器。
+const calendarIcons = {
+  IconLeft: () => <ChevronLeft className="h-4 w-4" aria-hidden="true" />,
+  IconRight: () => <ChevronRight className="h-4 w-4" aria-hidden="true" />,
+}
+
 function Calendar({
   className,
   classNames,
@@ -64,10 +70,7 @@ function Calendar({
         day_hidden: "invisible",
         ...classNames,
       }}
-      components={{
-        IconLeft: () => <ChevronLeft className="h-4 w-4" aria-hidden="true" />,
-        IconRight: () => <ChevronRight className="h-4 w-4" aria-hidden="true" />,
-      }}
+      components={calendarIcons}
       {...props}
     />
   )
