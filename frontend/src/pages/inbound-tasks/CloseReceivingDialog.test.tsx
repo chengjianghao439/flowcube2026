@@ -8,7 +8,11 @@ import { useAuthStore } from '@/store/authStore'
 const api = vi.hoisted(() => ({ close: vi.fn(), query: vi.fn(), defaults: { baseURL: '/api' } }))
 vi.mock('@/api/inbound-tasks', () => ({ closeReceivingInboundApi: api.close }))
 vi.mock('@/api/operation-requests', () => ({ getOperationRequestStatusApi: api.query }))
-vi.mock('@/api/client', () => ({ default: { defaults: api.defaults } }))
+vi.mock('@/api/client', () => ({
+  default: { defaults: api.defaults },
+  getApiClientBaseURL: () => api.defaults.baseURL,
+  subscribeApiClientBaseURL: () => () => {},
+}))
 vi.mock('@/lib/toast', () => ({ toast: { success: vi.fn(), warning: vi.fn(), error: vi.fn() } }))
 let host: HTMLDivElement, root: Root, qc: QueryClient
 const onClose = vi.fn()

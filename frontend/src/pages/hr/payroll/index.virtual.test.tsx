@@ -40,10 +40,12 @@ function collected<T>(factory: (id: number) => T, filtered: boolean) {
 
 const oldScrollTo = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'scrollTo')
 const oldScrollIntoView = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollIntoView')
+let extraHeight = 0
 const rights = [P.HR_PAYROLL_VIEW, P.HR_PAYROLL_MANAGE]
 beforeEach(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
   vi.clearAllMocks()
+  extraHeight = 0
   count = 150
   lineCount = 301
   useAuthStore.getState().login('test', null, {
@@ -73,8 +75,8 @@ beforeEach(() => {
   } })
   const height = (el: HTMLElement) => el.matches('[data-workspace-scroll]') ? 480
     : el.matches('[role="list"]') ? 288
-    : el.matches('[role="listitem"]') ? (el.dataset.index === '0' ? 124 : 56)
-    : el.tagName === 'TR' ? 48 : 0
+    : el.matches('[role="listitem"]') ? (el.dataset.index === '0' ? 124 : 56 + extraHeight)
+    : el.tagName === 'TR' ? 48 + extraHeight : 0
   vi.spyOn(HTMLElement.prototype, 'offsetWidth', 'get').mockReturnValue(850)
   for (const property of ['offsetHeight', 'clientHeight'] as const) {
     vi.spyOn(HTMLElement.prototype, property, 'get').mockImplementation(function (this: HTMLElement) { return height(this) })
@@ -178,6 +180,23 @@ test('大列表 工资明细只挂载可见行，屏幕阅读器获知完整表�
   expect(gross(5001).closest('tr')?.getAttribute('aria-rowindex')).toBe('5002')
   expect(api.getHrPayrollDetailApi).toHaveBeenCalledTimes(1)
 }, 20000)
+
+test('大列表 跨区滚动时新挂载行高与预估不同时，测量不能在提交阶段强制同步渲染', async () => {
+  const consoleErrors = vi.spyOn(console, 'error')
+  await openLines()
+  extraHeight = 5
+  for (const label of ['员工档案', '月度工资单']) {
+    expect(await key(group(label, 1).querySelector('button')!, 'End')).toBe(true)
+    await until(() => expect(document.activeElement).toBe(group(label, count)?.querySelector('button')))
+  }
+  expect(await key(gross(1), 'End', { ctrlKey: true })).toBe(true)
+  await until(() => expect(document.activeElement).toBe(gross(lineCount)))
+  await until(() => {
+    const calls = vi.mocked(Element.prototype.scrollIntoView).mock.contexts
+    expect(calls.filter(control => control === gross(lineCount)).length).toBeGreaterThanOrEqual(2)
+  })
+  expect(consoleErrors.mock.calls.filter(([message]) => String(message).includes('flushSync'))).toHaveLength(0)
+})
 
 test('大列表 月份的首尾与方向键只移动焦点，选中末笔请求正确原单', async () => {
   await draw()

@@ -67,8 +67,17 @@ function usePayrollNavigation(data: Row[], scrollToIndex: (index: number) => voi
       }
       const options = controls(destination)
       const control = options.at(nextColumn) ?? options[0]
-      control?.focus()
-      control?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+      if (!control) return
+      control.focus()
+      const reveal = () => control.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+      reveal()
+      // 远端行挂载及旧焦点行解除固定后，行高校正可能再次移走光标。
+      if (Math.abs(next - index) > 1) {
+        frame.current = requestAnimationFrame(() => {
+          frame.current = null
+          if (document.activeElement === control && !root.closest('[hidden],[inert]')) reveal()
+        })
+      }
     }
     focus()
   }
@@ -102,6 +111,8 @@ function WindowedList<T extends Row>({ label, data, readOnly, retainFocusedRow, 
   const itemKey = useCallback((index: number) => data[index].id, [data])
   const virtualizer = useVirtualizer<HTMLDivElement, HTMLDivElement>({
     count: data.length,
+    // 首尾定位后 ref 测量会校正滚动位置，此时 React 仍在提交新挂载的行。
+    useFlushSync: false,
     getScrollElement: () => active ? root.current : null,
     getItemKey: itemKey,
     estimateSize: () => 56,
