@@ -277,15 +277,19 @@ function scanJsxRoutes(info, mode) {
         const permissionAttrs = permission ? jsxAttrs(permission) : undefined
         const nav = pdaNav.find(item => item.path === current)
         const aliasTarget = checkRedirect ? '/pda/sort?mode=check' + (current.includes(':id') ? '&taskId=:id' : '') : navigate ? jsxAttrs(navigate).to : undefined
+        // ERP 的 /* 先进入受保护的 AppLayout，不能把最后一条 * 声明当作首页别名。
+        const erpFallback = mode === 'public' && current === '*' && aliasTarget
         const page = permissionAttrs?.title ?? nav?.label ?? ({
           PdaIndexPage: 'PDA 工作台', PdaLoginPage: 'PDA 登录', PdaBindPage: '设备绑定', PdaSettingsPage: 'PDA 设置',
           LandingPage: '官网入口', LoginPage: '系统登录', NoAccessPage: '暂无可访问页面', ForbiddenPage: '无访问权限',
-        })[componentKey] ?? (aliasTarget ? `跳转 → ${aliasTarget}` : componentKey)
+        })[componentKey] ?? (erpFallback ? '未知页面（页面不存在）' : aliasTarget ? `跳转 → ${aliasTarget}` : componentKey)
         const kind = aliasTarget ? (current === '*' ? 'fallback' : 'alias')
           : mode === 'PDA' ? (current.includes(':') ? 'dynamic' : 'static') : 'public'
         addRoute({
           route: current, page, component: componentKey, source, kind, routeEvidence: where(opening), aliasTarget,
-          entryCondition: landing ? '无 hash 且非 file 协议显示官网；已有 hash 由 LandingGate 转系统登录' : undefined,
+          entryCondition: erpFallback
+            ? `未登录由 ErpProtectedRoute 转 /login，已登录且可进入工作区时由 KeepAliveOutlet 显示页面不存在。末尾 Navigate 声明指向 ${aliasTarget}`
+            : landing ? '无 hash 且非 file 协议显示官网；已有 hash 由 LandingGate 转系统登录' : undefined,
           permission: permissionAttrs?.required ?? (mode === 'PDA'
             ? current === '/pda/login' ? '游客；设备缓存水合闸门' : 'PDA 登录、设备绑定/会话守卫'
             : '游客/公开路由；见路由父守卫'),
@@ -600,7 +604,7 @@ const md = [
   '',
 ].join('\n')
 const json = routesOnly ? null : serializeInventory(data)
-const routeMap = JSON.stringify({ sourceCommit: data.sourceCommit, sourceSnapshot: data.sourceSnapshot, evidenceBoundary: data.evidenceBoundary, routes: routes.map(route => ({ route: route.route, path: route.kind === 'dynamic' ? null : route.route, pattern: route.routePattern ?? (route.route.includes(':') ? route.route : null), kind: route.kind, aliases: routes.filter(alias => alias.aliasTarget === route.route).map(alias => alias.route), aliasTarget: route.aliasTarget ?? null, source: route.source, rendererSource: route.rendererSource, category: route.category, routeKey: route.mergedWorkspace?.key ?? route.aliasTarget ?? route.route, page: route.page, permission: route.permission, navigation: route.navigation, actualView: route.actualView, verification: route.verification.gui })) }, null, 2) + '\n'
+const routeMap = JSON.stringify({ sourceCommit: data.sourceCommit, sourceSnapshot: data.sourceSnapshot, evidenceBoundary: data.evidenceBoundary, routes: routes.map(route => ({ route: route.route, path: route.kind === 'dynamic' ? null : route.route, pattern: route.routePattern ?? (route.route.includes(':') ? route.route : null), kind: route.kind, aliases: routes.filter(alias => alias.kind === 'alias' && alias.aliasTarget === route.route).map(alias => alias.route), aliasTarget: route.aliasTarget ?? null, source: route.source, rendererSource: route.rendererSource, category: route.category, routeKey: route.kind === 'fallback' ? route.route : route.mergedWorkspace?.key ?? route.aliasTarget ?? route.route, page: route.page, entryCondition: route.entryCondition, permission: route.permission, navigation: route.navigation, actualView: route.actualView, verification: route.verification.gui })) }, null, 2) + '\n'
 if (routesOnly) {
   process.stdout.write(routeMap)
 } else if (process.argv.includes('--check')) {
