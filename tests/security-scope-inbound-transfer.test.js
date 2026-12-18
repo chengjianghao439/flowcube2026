@@ -448,6 +448,223 @@ test('待上架保留条码、收货号和数量，来源采购号按相同范�
   assert.equal(reads, 2)
 })
 
+// C7 从 A 整箱调到 B，仍保留来源 IT-13。C8 是巧合同 ID 的手工记录。IT-11 虽在 B，采购单在 A。
+function inboundRelatedReader(t, { oversize = false } = {}) {
+  const { DatabaseSync } = require('node:sqlite')
+  const db = new DatabaseSync(':memory:')
+  t.after(() => db.close())
+  db.function('DATE_FORMAT', (v, fmt) => String(v))
+  db.function('regexp', (pattern, value) => Number(new RegExp(pattern).test(value)))
+  db.exec(`
+    CREATE TABLE inbound_tasks(id,task_no,warehouse_id,warehouse_name,status,purchase_order_id,purchase_order_no,supplier_name,operator_name,created_at,deleted_at,remark);
+    INSERT INTO inbound_tasks VALUES(11,'IT-11',8,'仓B',1,41,'PO-A','收货单供应商','操作',1,NULL,NULL),(12,'IT-12',8,'仓B',2,42,'PO-B','收货单供应商','操作',2,NULL,NULL),(13,'IT-13',9,'仓A',1,41,'PO-A','其他供应商','操作',3,NULL,NULL);
+    CREATE TABLE purchase_orders(id,order_no,warehouse_id,supplier_id,deleted_at);
+    INSERT INTO purchase_orders VALUES(41,'PO-A',9,1,NULL),(42,'PO-B',8,2,NULL);
+    CREATE TABLE purchase_order_items(id,order_id,product_id);
+    INSERT INTO purchase_order_items VALUES(31,41,7),(32,42,7);
+    CREATE TABLE inbound_task_items(id,task_id,purchase_order_id,purchase_order_no,purchase_item_id,product_id);
+    INSERT INTO inbound_task_items VALUES(21,11,41,'PO-A',31,7),(22,12,42,'PO-B',32,7),(23,13,41,'PO-A',31,7);
+    CREATE TABLE product_items(id,code,name,unit,article_number,spec,color,deleted_at);
+    INSERT INTO product_items VALUES(7,'P07','样品','件',NULL,NULL,NULL,NULL);
+    CREATE TABLE inventory_warehouses(id,name,deleted_at);
+    INSERT INTO inventory_warehouses VALUES(8,'仓B',NULL),(9,'仓A',NULL);
+    CREATE TABLE inventory_containers(id,barcode,product_id,warehouse_id,remaining_qty,status,created_at,putaway_deadline_at,is_overdue,putaway_flagged_overdue,inbound_task_id,source_type,source_ref_id,source_ref_no,source_ref_type,deleted_at,is_legacy,transfer_order_id);
+    INSERT INTO inventory_containers VALUES
+    (1,'C1',7,8,6,1,1,1,0,0,11,'inbound_task',11,'IT-11','inbound_task',NULL,0,NULL),
+    (2,'C2',7,8,4,1,2,2,0,0,12,'inbound_task',12,'IT-12','inbound_task',NULL,0,NULL),
+    (3,'C3',7,8,2,4,3,3,1,1,11,'inbound_task',11,'IT-11','inbound_task',NULL,0,NULL),
+    (4,'C4',7,8,1,4,4,4,1,1,12,'inbound_task',12,'IT-12','inbound_task',NULL,0,NULL),
+    (5,'C5',7,8,1,4,5,5,1,1,13,'inbound_task',13,'IT-13','inbound_task',NULL,0,61),
+    (6,'C6',7,8,8,4,6,6,1,1,NULL,'manual',61,'MAN-61','manual',NULL,0,NULL);
+    ALTER TABLE inventory_containers ADD COLUMN container_type;
+    ALTER TABLE inventory_containers ADD COLUMN initial_qty;
+    ALTER TABLE inventory_containers ADD COLUMN unit;
+    ALTER TABLE inventory_containers ADD COLUMN remark;
+    ALTER TABLE inventory_containers ADD COLUMN location_id;
+    ALTER TABLE inventory_containers ADD COLUMN locked_by_task_id;
+    ALTER TABLE product_items ADD COLUMN barcode;
+    ALTER TABLE product_items ADD COLUMN allow_decimal_qty;
+    CREATE TABLE warehouse_locations(id,code,rack,warehouse_id,deleted_at);
+    CREATE TABLE warehouse_tasks(id,task_no);
+    CREATE TABLE sys_users(id,username,real_name);
+    INSERT INTO warehouse_locations VALUES(51,'LOC-B','R-B',8,NULL);
+    INSERT INTO inventory_containers VALUES
+    (7,'C7',7,8,3,1,7,7,0,0,13,'inbound_task',13,'IT-13','inbound_task',NULL,0,NULL,1,5,'件','收货待上架 IT-13 第1箱',51,NULL),
+    (8,'C8',7,8,8,1,8,8,0,0,NULL,'manual',13,'MAN-13','manual',NULL,0,NULL,1,8,'件','手工备注',51,NULL),
+    (9,'C9',7,8,7,1,9,9,0,0,12,'inbound_task',12,'IT-12','inbound_task',NULL,0,NULL,1,7,'件','收货待上架 IT-12 第1箱',51,NULL);
+    INSERT INTO inventory_containers(id,barcode,product_id,warehouse_id,remaining_qty,status,inbound_task_id,source_type,source_ref_id,source_ref_no,source_ref_type) VALUES
+    (10,'C10',7,8,1,4,NULL,'return',13,'RT-13','sale_return'),
+    (11,'C11',7,8,1,4,12,NULL,NULL,NULL,NULL),
+    (12,'C12',7,8,1,4,13,'inbound_task',13,'IT-13','inbound_task'),
+    (13,'C13',7,8,1,4,997,'inbound_task',997,'IT-997','inbound_task'),
+    (14,'C14',7,8,1,4,13,'legacy',13,'IT-13','inbound_task');
+    PRAGMA query_only = ON;
+  `)
+  const calls = []
+  const pool = { async query(sql, params = []) {
+    assert.match(sql, /^\s*SELECT\s/i)
+    calls.push(sql)
+    if (oversize) {
+      assert.match(sql, /FROM inbound_tasks t/)
+      return [Array(10001).fill({ purchase_order_id: 41, purchase_order_no: 'PO-A' })]
+    }
+    let index = 0
+    const stmt = sql.replace(/\?/g, () => [params[index++]].flat().map(() => '?').join(','))
+    assert.equal(index, params.length)
+    return [db.prepare(stmt).all(...params.flat())]
+  } }
+  const permissions = require('../backend/src/constants/permissions')
+  const deps = {
+    '../../config/db': { pool }, '../../utils/warehouseScope': scope, '../../constants/permissions': permissions,
+    '../../utils/AppError': require('../backend/src/utils/AppError'), '../../utils/sqlIdentifier': require('../backend/src/utils/sqlIdentifier'),
+    '../../utils/backendTime': { beijingTodayYmd: () => '2026-12-17' }, '../../engine/containerEngine': { CONTAINER_STATUS: statuses },
+    '../inbound-tasks/inbound-purchase-visibility': require('../backend/src/modules/inbound-tasks/inbound-purchase-visibility'),
+  }
+  function readModule(name, extras) {
+    const filename = path.join(base, 'modules', name + '.js'), module = { exports: {} }
+    const local = { ...deps, ...extras }
+    vm.runInNewContext(fs.readFileSync(filename, 'utf8'), { module, require: key => local[key] || {} }, { filename })
+    return module.exports
+  }
+  const exp = readModule('export/export.service', { '../../utils/exportRows': require('../backend/src/utils/exportRows') })
+  const search = readModule('search/search.service', { '../products/productSearch': { PRODUCT_SEARCH_FIELDS: ['name'] } })
+  const inventory = readModule('inventory/inventory.service', {
+    '../racks/rack-bindings.service': { loadProductBindingsMap: async () => new Map(), resolveTarget: async () => ({ warehouseId: 8, rack: { id: 51, code: 'R-B' }, bindings: [] }) },
+    '../locations/locations.service': { findByCode: async () => ({ id: 51, code: 'LOC-B', warehouseId: 8 }) },
+  })
+  const containers = readModule('containers/containers.service', {
+    '../inbound-tasks/inbound-tasks.service': { refreshPutawayOverdueMarks: async () => {} },
+  })
+  // 看板只执行待收货相关查询，独立分组由各自套件覆盖。
+  const reports = readModule('reports/reports.query', {
+    '../../config/db': { pool: { query: async (sql, args) => /FROM (inbound_tasks|purchase_orders)/.test(sql) ? pool.query(sql, args) : [[]] } },
+    '../../utils/costBasis': { effectiveCostSql: () => '1' },
+    '../../utils/saleDocumentScope': { saleDocumentScopeFilter: () => ({ sql: '', params: [] }) },
+  })
+  return { exp, search, permissions, inventory, containers, reports, calls }
+}
+
+test('收货导出沿用列表的来源与筛选条件，不额外输出辅助 ID', async t => {
+  const { exp, calls } = inboundRelatedReader(t)
+  const read = async (scopeWarehouseIds, filters) => {
+    calls.length = 0
+    const result = await exp.getInboundTasksExportPayload({ scopeWarehouseIds, ...filters })
+    assert.ok(calls.length <= 2)
+    return result.rows
+  }
+  const rows = await read([8])
+  assert.deepEqual(Array.from(rows, r => [r.task_no,r.purchase_order_no,r.supplier_name]), [['IT-12','PO-B','收货单供应商'],['IT-11',null,'收货单供应商']])
+  assert.ok(rows.every(r => !('purchase_order_id' in r)))
+  assert.equal((await read([8], { keyword: 'PO-A' })).length, 0)
+  assert.equal((await read([8], { supplierId: 1 })).length, 0)
+  assert.equal((await read([8], { supplierId: '0' })).length, 0)
+  assert.equal((await read([8], { supplierId: '2' })).length, 1)
+  assert.equal((await read([8], { keyword: 'IT-11' })).length, 1)
+  assert.equal((await read([8,9], { keyword: 'PO-A', supplierId: 1 })).length, 2)
+  assert.equal((await read([])).length, 0)
+  const large = inboundRelatedReader(t, { oversize: true })
+  await assert.rejects(large.exp.getInboundTasksExportPayload({ scopeWarehouseIds: [8] }), e => e.code === 'EXPORT_ROW_LIMIT_EXCEEDED')
+  assert.equal(large.calls.length, 1)
+})
+
+test('全局搜索保留本仓收货结果和详情路径，按页核实采购单号', async t => {
+  const { search, permissions, calls } = inboundRelatedReader(t)
+  const user = { permissions: [permissions.PERMISSIONS.INBOUND_ORDER_VIEW] }
+  const read = (ids, beforeId) => search.searchGlobal('IT-', ids, { type: 'inbound', user, beforeId })
+  const own = await read([8])
+  assert.ok(calls.length <= 2)
+  assert.deepEqual(Array.from(own.data, r => r.title), ['IT-12','IT-11'])
+  assert.equal(own.data[1].path, '/inbound-tasks/11')
+  assert.doesNotMatch(JSON.stringify(own), /PO-A/)
+  assert.match(JSON.stringify(own), /PO-B/)
+  assert.match(JSON.stringify(await read([8,9],12)), /PO-A/)
+  assert.equal((await read([])).data.length, 0)
+})
+
+test('工作台待收货只裁剪无权原采购信息，不影响任务总量、分页及本仓供应商', async t => {
+  const { reports } = inboundRelatedReader(t)
+  const read = (ids, batchPage) => reports.fetchRoleWorkbenchRows({ thresholds: {}, scopeWarehouseIds: ids, batchPage, batchSize: 1 })
+  const own = await read([8],1)
+  assert.equal(own.pendingReceiveCount.count, 2)
+  assert.deepEqual(Array.from(own.pendingReceiveRows, r => [r.title,r.subtitle]), [['IT-11','收货单供应商']])
+  assert.doesNotMatch(JSON.stringify(own.pendingReceiveRows), /PO-A|purchase_order_id/)
+  assert.equal((await read([8],2)).pendingReceiveRows[0].subtitle, '收货单供应商 · PO-B')
+  assert.equal((await read([8,9],1)).pendingReceiveRows[0].subtitle, '收货单供应商 · PO-A')
+  assert.equal((await read([],1)).pendingReceiveCount.count, 0)
+})
+
+test('超时容器分别核收货来源和原采购，保留本仓与无源的实体和数量', async t => {
+  const { containers } = inboundRelatedReader(t)
+  const own = await containers.listOverduePending([8])
+  assert.deepEqual(Array.from(own, c => [c.barcode,c.qty,c.taskNo,c.purchaseOrderNo,c.sourceRefNo]), [
+    ['C3',2,'IT-11',null,'IT-11'], ['C4',1,'IT-12','PO-B','IT-12'], ['C5',1,null,null,null], ['C6',8,null,null,'MAN-61'],
+  ])
+  assert.deepEqual([own[2].inboundTaskId,own[2].sourceRefId], [null,null])
+  assert.notEqual(own[2].warehouseName, '仓A')
+  const both = await containers.listOverduePending([8,9])
+  assert.deepEqual([both[2].inboundTaskId,both[2].sourceRefNo,both[2].purchaseOrderNo], [13,'IT-13','PO-A'])
+  assert.equal((await containers.listOverduePending([9])).length, 0)
+})
+
+test('库存追溯的来源文档、汇总、逐箱链、来源筛选一致，调入实物数量仍完整', async t => {
+  const { inventory } = inboundRelatedReader(t)
+  const trace = (scopeWarehouseIds, filters) => inventory.traceByProductId(7, { scopeWarehouseIds, ...filters })
+  const own = await trace([8])
+  assert.equal(own.summary.reduce((n, s) => n + s.totalQty, 0), 28)
+  assert.equal(own.chains.length, 5)
+  assert.equal(own.containers.length, 5)
+  assert.doesNotMatch(JSON.stringify(own), /IT-13|PO-A/)
+  assert.equal(own.chains.find(c => c.container.barcode === 'C1').document.no, 'IT-11')
+  assert.equal(own.chains.find(c => c.container.barcode === 'C7').source.sourceRefId, null)
+  assert.equal(own.containers.find(c => c.barcode === 'C7').sourceRefId, null)
+  const filter = { sourceType: 'inbound_task', sourceRefId: 13 }
+  const hidden = await trace([8], filter)
+  assert.deepEqual([hidden.summary.length,hidden.chains.length,hidden.containers.length], [0,0,0])
+  assert.equal((await trace([8], { sourceRefId: 13 })).chains[0].source.sourceRefNo, 'MAN-13')
+  for (const ids of [[8,9], null]) {
+    const both = await trace(ids, filter)
+    assert.equal(both.summary[0].totalQty, 3)
+    assert.equal(both.chains[0].document.purchaseOrderNo, 'PO-A')
+    assert.equal(both.containers[0].sourceRefNo, 'IT-13')
+  }
+})
+
+test('库存列表、PDA 条码和库位货架不回流原仓收货号，不影响手工备注和本仓定位', async t => {
+  const { inventory, calls } = inboundRelatedReader(t)
+  const own = await inventory.getContainers({ productId: 7, scopeWarehouseIds: [8] })
+  assert.ok(calls.length <= 2)
+  const c = own.find(r => r.barcode === 'C7')
+  assert.deepEqual([c.sourceRefId,c.sourceRefNo,c.remainingQty], [null,null,3])
+  const pda = { scopeWarehouseIds: [8] }
+  const location = await inventory.queryByLocation('LOC-B',pda)
+  const rack = await inventory.queryByRack('R-B',pda)
+  for (const rows of [own,location.containers,rack.containers]) {
+    assert.doesNotMatch(JSON.stringify(rows), /IT-13/)
+    assert.equal(rows.find(r => r.barcode === 'C8').remark, '手工备注')
+    assert.match(rows.find(r => r.barcode === 'C9').remark, /IT-12/)
+  }
+  assert.doesNotMatch(JSON.stringify(await inventory.queryByBarcode('C7',pda)), /IT-13/)
+  assert.match(JSON.stringify(await inventory.queryByBarcode('C7',{ scopeWarehouseIds: [8,9] })), /IT-13/)
+  const scan = (barcode, scope = [8]) => inventory.getContainerByBarcode(barcode, scope)
+  const moved = await scan('C7')
+  assert.deepEqual([moved.inboundTaskId,moved.sourceRefId,moved.remainingQty], [null,null,3])
+  assert.equal((await scan('C7',[8,9])).inboundTaskId, 13)
+  assert.equal((await scan('C8')).sourceRefId, 13)
+  assert.equal((await scan('C10')).sourceRefId, 13)
+  assert.equal((await scan('C11')).inboundTaskId, 12)
+  assert.equal((await scan('C12')).inboundTaskId, null)
+  assert.equal((await scan('C13')).inboundTaskId, 997)
+})
+
+test('货架按 PDA 单仓另核原备注，旧来源字段仍可证明收货身份', async t => {
+  const { inventory } = inboundRelatedReader(t)
+  const rack = pdaWarehouseId => inventory.queryByRack('R-B', { scopeWarehouseIds: [8,9], pdaWarehouseId })
+  assert.match(JSON.stringify(await rack(null)), /IT-13/)
+  assert.doesNotMatch(JSON.stringify(await rack(8)), /IT-13/)
+  assert.equal((await inventory.getContainerByBarcode('C14',[8])).sourceRefId, null)
+  assert.equal((await inventory.getContainerByBarcode('C14',[8,9])).sourceRefId, 13)
+})
+
 test('收货时间线一次核对所有关联任务，整批含异仓、错箱、无效或已清理的任务不返回', async t => {
   const { pool, db } = require('./helpers/changeRecordsActivityScope').activityPrintFixture(t)
   const rows = [

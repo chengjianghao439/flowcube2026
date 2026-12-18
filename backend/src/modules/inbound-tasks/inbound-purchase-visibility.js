@@ -26,7 +26,7 @@ function inboundPurchaseFilter({ keyword, supplierId, scopeWarehouseIds }) {
       WHERE iti.task_id = t.id AND po.supplier_id = ?
         AND (iti.purchase_order_no IS NULL OR iti.purchase_order_no = po.order_no)
         AND (iti.purchase_item_id IS NULL OR poi.id IS NOT NULL)${scope.sql})`)
-    params.push(supplierId, ...scope.params)
+    params.push(Number(supplierId), ...scope.params)
   }
   return { conds, params }
 }
@@ -96,4 +96,59 @@ async function filterInboundPurchaseRefs(conn, scopeWarehouseIds, { tasks = [], 
   }
 }
 
-module.exports = { inboundPurchaseFilter, filterInboundPurchaseRefs }
+// 外围查询只展示原采购号。辅助 ID 不传给报表、搜索或导出调用端。
+async function filterInboundPurchaseRows(conn, scopeWarehouseIds, rows) {
+  const { tasks } = await filterInboundPurchaseRefs(conn, scopeWarehouseIds, {
+    tasks: rows.map(r => ({ purchaseOrderId: r.purchase_order_id, purchaseOrderNo: r.purchase_order_no })),
+  })
+  return rows.map(({ purchase_order_id, ...row }, index) => ({ ...row, purchase_order_no: tasks[index].purchaseOrderNo }))
+}
+
+// 调拨不重写收货来源。当前仓的条码和数量仍可用，原任务及自动生成的箱备注另核原仓。
+// 同号手工、退货等来源不能借数字 ID 碰撞被误判。仅有旧任务 ID 而查不到原记录时保留原行为。
+async function filterContainerInboundSources(conn, scopeWarehouseIds, rows) {
+  if (!Array.isArray(scopeWarehouseIds) || !rows.length) return rows
+  const ids = new Set(), numbers = new Set()
+  const links = rows.map(r => {
+    const taskId = sourceId(r.inbound_task_id)
+    const type = r.source_type ?? r.sourceType
+    const refType = r.source_ref_type ?? r.sourceRefType
+    const inbound = type === 'inbound_task' || ((!type || type === 'legacy')
+      && (refType === 'inbound_task' || (!refType && taskId != null)))
+    const refId = inbound ? sourceId(r.source_ref_id ?? r.sourceRefId) : null
+    const refNo = inbound ? r.source_ref_no ?? r.sourceRefNo : null
+    if (taskId) ids.add(taskId)
+    if (refId) ids.add(refId)
+    if (refNo) numbers.add(refNo)
+    return { taskId, refId, refNo }
+  })
+  if (!ids.size && !numbers.size) return rows
+  const where = [], params = []
+  if (ids.size) { where.push('id IN (?)'); params.push([...ids]) }
+  if (numbers.size) { where.push('task_no IN (?)'); params.push([...numbers]) }
+  if (scopeWarehouseIds.length) params.push(scopeWarehouseIds)
+  const [hidden] = await conn.query(
+    `SELECT id, task_no FROM inbound_tasks WHERE (${where.join(' OR ')})${scopeWarehouseIds.length ? ' AND warehouse_id NOT IN (?)' : ''}`,
+    params,
+  )
+  if (!hidden.length) return rows
+  const byId = new Map(hidden.map(t => [Number(t.id), t.task_no]))
+  const byNo = new Set(byId.values())
+  return rows.map((r, index) => {
+    const { taskId, refId, refNo } = links[index]
+    const hiddenId = byId.has(refId)
+    const hiddenNo = refNo && byNo.has(refNo)
+    if (!byId.has(taskId) && !hiddenId && !hiddenNo) return r
+    const row = { ...r }
+    if (byId.has(taskId)) row.inbound_task_id = null
+    if (hiddenId || hiddenNo) {
+      const camel = Object.hasOwn(r, 'sourceRefId')
+      if (hiddenId) row[camel ? 'sourceRefId' : 'source_ref_id'] = null
+      row[camel ? 'sourceRefNo' : 'source_ref_no'] = null
+    }
+    if (r.remark && [byId.get(taskId), byId.get(refId), hiddenNo && refNo].some(no => no && r.remark.includes(no))) row.remark = null
+    return row
+  })
+}
+
+module.exports = { inboundPurchaseFilter, filterInboundPurchaseRefs, filterInboundPurchaseRows, filterContainerInboundSources }

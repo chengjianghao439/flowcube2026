@@ -1,6 +1,7 @@
 const { beginManualStockRequest } = require('./manual-stock-request')
 const { pool } = require('../../config/db')
 const { scopeFilter, assertInScope, transferScopeFilter } = require('../../utils/warehouseScope')
+const { filterInboundPurchaseRows, filterContainerInboundSources } = require('../inbound-tasks/inbound-purchase-visibility')
 const AppError = require('../../utils/AppError')
 const { MOVE_TYPE, MOVE_TYPE_LABEL, writeInventoryLog } = require('../../engine/inventoryEngine')
 const { adjustContainerStock, SOURCE_TYPE } = require('../../engine/containerEngine')
@@ -504,7 +505,7 @@ async function getContainers({ productId, warehouseId, includeLegacy = false, sc
        c.id, c.barcode,
        c.container_type, c.initial_qty, c.remaining_qty,
        c.source_type, c.source_ref_id,
-       c.source_ref_type, c.source_ref_no,
+       c.source_ref_type, c.source_ref_no, c.inbound_task_id,
        c.is_legacy,
        c.unit, c.remark,
        c.created_at,
@@ -518,7 +519,8 @@ async function getContainers({ productId, warehouseId, includeLegacy = false, sc
     [...params, ...scope.params],
   )
 
-  return rows.map(r => ({
+  const visible = await filterContainerInboundSources(pool, scopeWarehouseIds, rows)
+  return visible.map(r => ({
     id:           r.id,
     barcode:      r.barcode,
     initialQty:   Number(r.initial_qty),
@@ -597,7 +599,7 @@ async function resolveSourceDocumentsBatch(items, scopeWarehouseIds = null) {
   }
 
   const queries = {
-    inbound_task: 'SELECT id, task_no, status, purchase_order_no, warehouse_name FROM inbound_tasks WHERE id IN (?) AND deleted_at IS NULL',
+    inbound_task: 'SELECT id, task_no, status, purchase_order_id, purchase_order_no, warehouse_name FROM inbound_tasks WHERE id IN (?) AND deleted_at IS NULL',
     stockcheck: 'SELECT id, check_no, status, warehouse_name FROM inventory_checks WHERE id IN (?) AND deleted_at IS NULL',
     transfer: 'SELECT id, order_no, status, from_warehouse_name, to_warehouse_name FROM transfer_orders WHERE id IN (?) AND deleted_at IS NULL',
     import: 'SELECT id, file_name, row_count, created_at FROM inventory_import_batches WHERE id IN (?)',
@@ -623,7 +625,8 @@ async function resolveSourceDocumentsBatch(items, scopeWarehouseIds = null) {
     try {
       const idList = [...ids]
       const [rows] = await pool.query(sql + scope.sql, [idList, ...scope.params])
-      for (const r of rows) {
+      const visible = sourceType === 'inbound_task' ? await filterInboundPurchaseRows(pool, scopeWarehouseIds, rows) : rows
+      for (const r of visible) {
         const key = `${sourceType}:${r.id}`
         result.set(key, rowMappers[sourceType](r))
       }
@@ -700,8 +703,8 @@ async function traceByProductId(productId, {
     params.push(Number(sourceRefId))
   }
 
-  const [rows] = await pool.query(
-    `SELECT c.id AS containerId, c.barcode, c.source_type AS sourceType, c.source_ref_id AS sourceRefId,
+  const [raw] = await pool.query(
+    `SELECT c.id AS containerId, c.barcode, c.inbound_task_id, c.source_type AS sourceType, c.source_ref_id AS sourceRefId,
             c.source_ref_no AS sourceRefNo, c.source_ref_type AS sourceRefType,
             c.warehouse_id AS warehouseId, w.name AS warehouseName,
             c.remaining_qty AS remainingQty, c.created_at AS createdAt,
@@ -713,6 +716,9 @@ async function traceByProductId(productId, {
     [...params, ...scope.params],
   )
 
+  // 未指定来源时保留调入实物。按具体来源筛选时不可借被隐藏的 ID 命中，汇总与链路共用结果。
+  const visible = await filterContainerInboundSources(pool, scopeWarehouseIds, raw)
+  const rows = sourceRefId != null && sourceRefId !== '' ? visible.filter(r => r.sourceRefId != null) : visible
   const summaryMap = new Map()
   for (const r of rows) {
     const k = `${r.sourceType || 'unknown'}:${r.sourceRefId ?? 'null'}`
@@ -933,10 +939,10 @@ async function resyncStock({ scopeWarehouseIds = null } = {}) {
 }
 
 async function getContainerByBarcode(barcode, scopeWarehouseIds = null) {
-  const [[row]] = await pool.query(
+  const [[raw]] = await pool.query(
     `SELECT c.id, c.barcode, c.container_type, c.product_id, c.warehouse_id, c.location_id,
             c.remaining_qty, c.initial_qty, c.unit, c.status, c.inbound_task_id, c.transfer_order_id,
-            c.source_type, c.source_ref_id, c.is_legacy,
+            c.source_type, c.source_ref_id, c.source_ref_type, c.source_ref_no, c.is_legacy,
             c.locked_by_task_id, p.allow_decimal_qty,
             p.code AS product_code, p.name AS product_name, p.barcode AS product_barcode, p.article_number, p.spec, p.color,
             w.name AS warehouse_name,
@@ -951,8 +957,9 @@ async function getContainerByBarcode(barcode, scopeWarehouseIds = null) {
        AND (c.status IN (1, 4) OR (c.status = 2 AND (c.container_type = 2 OR c.barcode LIKE 'B%')))`,
     [barcode],
   )
-  if (!row) throw new AppError('该条码无法识别（已拆箱、已出库或已作废），请核对并扫描最新有效条码', 404, 'BARCODE_UNRECOGNIZED')
-  assertInScope(scopeWarehouseIds, row.warehouse_id, '库存条码')
+  if (!raw) throw new AppError('该条码无法识别（已拆箱、已出库或已作废），请核对并扫描最新有效条码', 404, 'BARCODE_UNRECOGNIZED')
+  assertInScope(scopeWarehouseIds, raw.warehouse_id, '库存条码')
+  const [row] = await filterContainerInboundSources(pool, scopeWarehouseIds, [raw])
   return {
     containerId:   row.id,
     barcode:       row.barcode,
@@ -999,7 +1006,7 @@ async function queryByBarcode(barcode, { scopeWarehouseIds = null } = {}) {
     `SELECT c.id, c.barcode, c.container_type, c.product_id, c.warehouse_id, c.location_id,
             c.remaining_qty, c.initial_qty, c.unit, c.status, c.inbound_task_id,
             c.remark,
-            c.source_type, c.source_ref_id, c.is_legacy,
+            c.source_type, c.source_ref_id, c.source_ref_type, c.source_ref_no, c.is_legacy,
             c.locked_by_task_id,
             p.code AS product_code, p.name AS product_name, p.barcode AS product_barcode, p.article_number, p.spec, p.color,
             w.name AS warehouse_name,
@@ -1019,7 +1026,8 @@ async function queryByBarcode(barcode, { scopeWarehouseIds = null } = {}) {
   if (!rows.length) throw new AppError('该条码无法识别（已拆箱、已出库或已作废），请核对并扫描最新有效条码', 404, 'INVENTORY_BARCODE_NOT_FOUND')
   const { loadProductBindingsMap } = require('../racks/rack-bindings.service')
   const bindingsMap = await loadProductBindingsMap(pool, rows.map(r => r.product_id), scopeWarehouseIds)
-  return rows.map(r => {
+  const visible = await filterContainerInboundSources(pool, scopeWarehouseIds, rows)
+  return visible.map(r => {
     const productBindings = (bindingsMap.get(Number(r.product_id)) || [])
       .filter(b => Number(b.warehouseId) === Number(r.warehouse_id))
       .map(b => ({
@@ -1067,6 +1075,7 @@ async function queryByLocation(code, { scopeWarehouseIds = null } = {}) {
   const [rows] = await pool.query(
     `SELECT c.id, c.barcode, c.container_type, c.product_id, c.warehouse_id, c.location_id,
             c.remaining_qty, c.initial_qty, c.unit, c.status, c.remark, c.is_legacy,
+            c.inbound_task_id, c.source_type, c.source_ref_type, c.source_ref_id, c.source_ref_no,
             c.locked_by_task_id,
             p.code AS product_code, p.name AS product_name, p.article_number, p.spec, p.color,
             w.name AS warehouse_name,
@@ -1080,7 +1089,8 @@ async function queryByLocation(code, { scopeWarehouseIds = null } = {}) {
       ORDER BY c.container_type DESC, p.code ASC, c.id ASC`,
     [loc.id, loc.warehouseId],
   )
-  const containers = rows.map(r => ({
+  const visible = await filterContainerInboundSources(pool, scopeWarehouseIds, rows)
+  const containers = visible.map(r => ({
     containerId: r.id,
     barcode: r.barcode,
     productId: r.product_id,
@@ -1193,6 +1203,7 @@ async function queryByRack(code, { scopeWarehouseIds = null, pdaWarehouseId = nu
   const [rows] = await pool.query(
     `SELECT c.id, c.barcode, c.container_type, c.product_id, c.warehouse_id, c.location_id,
             c.remaining_qty, c.initial_qty, c.unit, c.status, c.remark, c.is_legacy,
+            c.inbound_task_id, c.source_type, c.source_ref_type, c.source_ref_id, c.source_ref_no,
             c.locked_by_task_id,
             p.code AS product_code, p.name AS product_name, p.article_number, p.spec, p.color,
             w.name AS warehouse_name,
@@ -1210,7 +1221,10 @@ async function queryByRack(code, { scopeWarehouseIds = null, pdaWarehouseId = nu
       LIMIT 200`,
     [resolved.warehouseId, String(rack.code || '').trim()],
   )
-  const containers = rows.map(r => ({
+  // 此入口的账号范围和设备仓分开传递。resolveTarget 已核对交集，来源展示沿用该设备仓。
+  const sourceScope = pdaWarehouseId == null ? scopeWarehouseIds : [Number(resolved.warehouseId)]
+  const visible = await filterContainerInboundSources(pool, sourceScope, rows)
+  const containers = visible.map(r => ({
     containerId: r.id,
     barcode: r.barcode,
     productId: r.product_id,

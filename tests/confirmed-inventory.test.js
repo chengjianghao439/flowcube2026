@@ -69,6 +69,7 @@ function overviewFixture({ scope = [8], groups, count = 2, failGroups = false, d
     throw new Error(sql)
   } }
   const serviceStubs = {
+    '../inbound-tasks/inbound-purchase-visibility': serviceRequire('../inbound-tasks/inbound-purchase-visibility'),
     '../../config/db': { pool }, '../../utils/warehouseScope': scopeModule.exports,
     './inventoryProjection': serviceRequire('./inventoryProjection'), '../../utils/pagination': serviceRequire('../../utils/pagination'),
     '../../utils/AppError': serviceRequire('../../utils/AppError'), './manual-stock-request': {},

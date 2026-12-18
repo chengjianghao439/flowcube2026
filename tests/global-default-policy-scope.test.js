@@ -41,6 +41,7 @@ function domain() {
   const scopes = load('backend/src/utils/warehouseScope.js', { '../config/db': { pool } })
   const common = { '../../config/db': { pool }, '../../utils/warehouseScope': scopes }
   const inventory = load('backend/src/modules/inventory/inventory.service.js', {
+    '../inbound-tasks/inbound-purchase-visibility': require('../backend/src/modules/inbound-tasks/inbound-purchase-visibility'),
     ...common, './manual-stock-request': {}, '../../engine/inventoryEngine': {}, '../../engine/containerEngine': {}, './inventoryProjection': {}, '../../utils/pagination': {}, '../../utils/expectedStock': {}, '../../utils/operationRequest': {}, '../../utils/supplyDemandProjection': {}, '../fulfillment/fulfillment.refresh': { notifyFulfillment: () => {} },
   })
   const cycle = load('backend/src/modules/stockcheck/stockcheck.cycle.js', {

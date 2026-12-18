@@ -7,6 +7,7 @@ const paymentsService = require('../payments/payments.service')
 const receiptsService = require('../payments/payment-receipts.service')
 const statementsService = require('../payments/reconciliation-statements.service')
 const { scopeFilter, transferScopeFilter } = require('../../utils/warehouseScope')
+const { inboundPurchaseFilter, filterInboundPurchaseRows } = require('../inbound-tasks/inbound-purchase-visibility')
 const agingService = require('../payments/payment-aging.service')
 const creditOverridesService = require('../credit-overrides/credit-overrides.service')
 const logisticsService = require('../logistics/logistics.service')
@@ -197,6 +198,7 @@ async function getInboundTasksExportPayload(query) {
   const { keyword, status, productId, warehouseId, operatorId, startDate, endDate, remark, supplierId, scopeWarehouseIds } = query
   let sql = `SELECT
     t.task_no,
+    t.purchase_order_id,
     t.purchase_order_no,
     t.supplier_name,
     t.warehouse_name,
@@ -210,14 +212,9 @@ async function getInboundTasksExportPayload(query) {
   const sc = scopeFilter(scopeWarehouseIds, 't.warehouse_id')
   sql += sc.sql
   params.push(...sc.params)
-  if (keyword) {
-    sql += ' AND (t.task_no LIKE ? OR t.purchase_order_no LIKE ?)'
-    params.push(`%${keyword}%`, `%${keyword}%`)
-  }
-  if (supplierId) {
-    sql += ' AND EXISTS (SELECT 1 FROM inbound_task_items iti JOIN purchase_orders po ON po.id = iti.purchase_order_id WHERE iti.task_id = t.id AND po.supplier_id = ?)'
-    params.push(+supplierId)
-  }
+  const purchase = inboundPurchaseFilter({ keyword, supplierId, scopeWarehouseIds })
+  if (purchase.conds.length) sql += ' AND ' + purchase.conds.join(' AND ')
+  params.push(...purchase.params)
   if (remark) { sql += ' AND t.remark LIKE ?'; params.push(`%${remark}%`) }
   if (status) { sql += ' AND t.status=?'; params.push(+status) }
   if (productId) {
@@ -230,6 +227,7 @@ async function getInboundTasksExportPayload(query) {
   if (endDate) { sql += ' AND t.created_at<DATE_ADD(?, INTERVAL 1 DAY)'; params.push(endDate) }
   sql += ' ORDER BY t.created_at DESC LIMIT 10001'
   const [rows] = await pool.query(sql, params)
+  if (rows.length > EXPORT_MAX_ROWS) assertExportLimit(rows.length)
   return buildExportPayload({
     filenamePrefix: '收货订单',
     sheetName: '收货订单',
@@ -243,7 +241,7 @@ async function getInboundTasksExportPayload(query) {
       { header: '创建时间', key: 'created_at', width: 20 },
       { header: '备注', key: 'remark', width: 24 },
     ],
-    rows,
+    rows: await filterInboundPurchaseRows(pool, scopeWarehouseIds, rows),
   })
 }
 
