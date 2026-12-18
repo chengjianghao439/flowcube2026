@@ -359,3 +359,171 @@ test('无价格引用集合不发空IN查询，旧摘要仍可读',async()=>{
   const answer=await svc.getActivity('product',7,{})
   assert.equal(batchCount,0);assert.equal(answer.events[0].description,'历史记录')
 })
+
+function priceImportFixture({ fail = '', replay = null } = {}) {
+  const calls = [], state = { commits: 0, rollbacks: 0, releases: 0, parses: 0 }
+  let items = []
+  const conn = {
+    beginTransaction: async () => {},
+    commit: async () => { state.commits++ },
+    rollback: async () => { state.rollbacks++ },
+    release() { state.releases++ },
+    async query(sql, params) {
+      calls.push({ sql, params })
+      if (fail && sql.includes(fail)) throw new Error('synthetic transaction fault')
+      if (sql.includes('INSERT INTO operation_requests')) {
+        if (replay) throw Object.assign(new Error('duplicate'), { code: 'ER_DUP_ENTRY' })
+        return [{ insertId: 41 }]
+      }
+      if (sql.includes('FROM operation_requests')) return [[{ id: 41, status: replay ? 1 : 0,
+        request_fingerprint: replay?.fingerprint, response_json: replay?.response }]]
+      if (sql.includes('FROM price_lists')) return [[{ id: 2 }, { id: 5 }]]
+      if (sql.includes('FROM product_items')) return [[{ id: 7, code: 'SYN', name: '合成商品', unit: '件' }]]
+      if (sql.includes('FROM price_list_items')) return [items]
+      if (sql.includes('INSERT INTO price_list_items')) {
+        const values = Array.isArray(params[0]) ? params[0] : [params]
+        items = values.map(([list_id, product_id, product_code, product_name, unit, price]) =>
+          ({ list_id, product_id, product_code, product_name, unit, sale_price: Number(price).toFixed(4) }))
+      }
+      return [{ affectedRows: 1 }]
+    },
+  }
+  const pool = { query: conn.query, getConnection: async () => conn }
+  const svc = loadService('backend/src/modules/import/import.service.js', {
+    '../../config/db': { pool },
+    './importBudget': { parseBudgetedRows: async (_, { entity }) => {
+      assert.equal(entity, 'priceListItems')
+      state.parses++
+      return [['表','编码','价格'],[5,'SYN',11],[2,'SYN',14],[5,'SYN',12.34567],[2,'PRIVATE',10]]
+    } },
+    '../../engine/containerEngine': {}, './import.stock-init': {}, './stockImportBatches': {},
+  })
+  const run = overrides => svc.importPriceListItems({
+    fileBuffer: Buffer.from('synthetic workbook'), requestKey: 'price-import-example',
+    operator: { userId: 8, realName: '合成导入人', operationLogId: 23 }, ...overrides,
+  })
+  return { calls, state, run, by: text => calls.filter(c => c.sql.includes(text)) }
+}
+
+test('价格表导入先锁父行、批量增量写，按表核对数据库终值与真实操作人，回执不存商品或价款', async () => {
+  const f = priceImportFixture()
+  const { data } = await f.run()
+  assert.equal(data.success, 2)
+  assert.equal(data.errors.length, 1)
+  assert.match(data.errors[0], /^第5行.*PRIVATE/)
+  assert.deepEqual(f.state, { commits: 1, rollbacks: 0, releases: 1, parses: 1 })
+  const parent = f.by('FROM price_lists')[0]
+  assert.match(parent.sql, /ORDER BY id(?: ASC)? FOR UPDATE/)
+  assert.ok(f.calls.indexOf(parent) < f.calls.indexOf(f.by('FROM price_list_items')[0]))
+  assert.equal(f.by('DELETE FROM price_list_items').length, 0)
+  assert.equal(f.by('INSERT INTO price_list_items').length, 1)
+  const audit = f.by('INSERT INTO document_operation_events')
+  assert.equal(audit.length, 1)
+  assert.equal(audit[0].params[0].length, 2)
+  const row = audit[0].params[0].find(v => v[1] === 5)
+  const payload = JSON.parse(row.find(v => typeof v === 'string' && v.startsWith('{')))
+  assert.equal(row[2] ?? payload.context.operationLogId, 23)
+  assert.equal(audit[0].params[0].filter(v => v[2] === 23).length, 1)
+  assert.equal(payload.actors.operator.id, 8)
+  assert.equal(payload.actors.operator.name, '合成导入人')
+  assert.equal(payload.rows[0].after.unitPrice, '12.3457')
+  const receipt = f.by('response_json =')[0]
+  assert.doesNotMatch(receipt.params[1], /PRIVATE|SYN|12\.345|synthetic workbook/)
+  const previous = { fingerprint: f.by('SET request_fingerprint')[0].params[0], response: receipt.params[1] }
+  const duplicate = priceImportFixture({ replay: previous })
+  assert.deepEqual(JSON.parse(JSON.stringify((await duplicate.run()).data)), JSON.parse(JSON.stringify(data)))
+  assert.equal(duplicate.calls.filter(v => /price_lists|price_list_items|product_items|document_operation_events/.test(v.sql)).length, 0)
+  const changed = priceImportFixture({ replay: previous })
+  await assert.rejects(changed.run({ fileBuffer: Buffer.from('other order') }), e => e.code === 'CHANGE_REQUEST_CONFLICT')
+  assert.equal(changed.by('INSERT INTO price_list_items').length, 0)
+})
+
+test('价格表导入任一业务写、差异记录、回执完成失败均回滚并归还连接', async () => {
+  for (const fail of ['INSERT INTO price_list_items', 'INSERT INTO document_operation_events', 'response_json =']) {
+    const f = priceImportFixture({ fail })
+    await assert.rejects(f.run(), /synthetic transaction fault/)
+    assert.deepEqual(f.state, { commits: 0, rollbacks: 1, releases: 1, parses: 1 })
+  }
+})
+
+test('价格表导入对过长键或不明身份的有键请求在文件解析前拒绝', async () => {
+  const f = priceImportFixture()
+  await assert.rejects(f.run({ requestKey: 'x'.repeat(81) }), e => e.statusCode === 400)
+  await assert.rejects(f.run({ operator: null }), e => e.statusCode === 401)
+  assert.equal(f.state.parses, 0)
+  assert.equal(f.calls.length, 0)
+})
+
+test('批量变更记录跳过等值，按一百条分批并沿用单条记录的正文与键', async () => {
+  const { appendChangeAudit, appendChangeAudits } = loadService('backend/src/modules/document-activity/document-change-audit.js', { '../../config/db': { pool: {} } })
+  const batch = []
+  const db = { async query(sql, params) { batch.push({ sql, params }); return [{ insertId: 31 }] } }
+  const entry = id => ({ documentType: 'price-list', documentId: id, title: '合成',
+    operator: { userId: 7, realName: '合成' }, requestState: { id: 11 },
+    before: [], after: [{ product_id: 8, sale_price: '10.0000' }] })
+  const first = await appendChangeAudit(db, entry(1))
+  assert.equal(first.id, 31)
+  const equal = entry(2)
+  equal.before = equal.after
+  await appendChangeAudits(db, [equal])
+  assert.equal(batch.length, 1)
+  await appendChangeAudits(db, Array.from({ length: 101 }, (_, i) => entry(i + 1)))
+  assert.deepEqual(batch.slice(1).map(x => x.params[0].length), [100, 1])
+  const params = batch[1].params[0][0]
+  assert.ok(params.includes(JSON.stringify(first.payload)))
+  assert.ok(params.includes(first.key))
+})
+
+test('同次操作跨批导入多张价表只挂一次唯一日志列，后续记录保留同一操作来源', async () => {
+  const { appendChangeAudits } = loadService('backend/src/modules/document-activity/document-change-audit.js', { '../../config/db': { pool: {} } })
+  const rows = []
+  const db = { async query(_sql, [values]) { rows.push(...values) } }
+  const operator = { userId: 8, realName: '合成导入人', operationLogId: 91 }
+  const changes = Array.from({ length: 102 }, (_, i) => ({
+    documentType: 'price-list', documentId: i + 1, title: '合成', operator,
+    after: i ? [{ product_id: 7, sale_price: '9.0000' }] : [],
+  }))
+  await appendChangeAudits(db, changes)
+  assert.equal(rows.length, 101)
+  assert.equal(rows.filter(row => row[2] != null).length, 1)
+  for (const row of rows) {
+    const payload = JSON.parse(row[8])
+    assert.equal(row[2] ?? payload.context.operationLogId, 91)
+    assert.equal(payload.actors.operator.id, 8)
+  }
+})
+
+test('价格表上传沿用认证操作人和原请求键，正文中的同名字段不参与归属', async () => {
+  let captured
+  const ctrl = loadService('backend/src/modules/import/import.controller.js', {
+    './import.stock-init': {},
+    './import.service': { async importPriceListItems(input) {
+      captured = input
+      input.operator.changeAuditHandled = true
+      return { data: { success: 1, errors: [] }, message: '合成成功' }
+    } },
+    '../../utils/response': { successResponse: (_res, data, message) => ({ data, message }) },
+  })
+  const req = {
+    user: { userId: 17, realName: '合成操作人' }, operationLogId: 42, file: { buffer: Buffer.from('file') },
+    headers: { 'idempotency-key': 'prior-import' }, body: { userId: 99, operationLogId: 73, requestKey: 'discard' },
+  }
+  const result = await ctrl.importPriceListItems(req, null, err => { throw err })
+  assert.equal(result.message, '合成成功')
+  assert.equal(captured.fileBuffer, req.file.buffer)
+  assert.equal(captured.operator.userId, 17)
+  assert.equal(captured.operator.operationLogId, 42)
+  assert.equal(captured.requestKey, 'prior-import')
+  assert.equal(req.documentChangeHandled, true)
+})
+
+test('价格表有键重放遇损坏回执不得误报成功，也不从当前商品和价格表重做', async () => {
+  const first = priceImportFixture()
+  await first.run()
+  const fingerprint = first.by('SET request_fingerprint')[0].params[0]
+  for (const response of ['{', '{"success":3,"errors":[[7,"product"]]}', '{"success":2,"errors":[[2,"other"]]}', '{"success":1,"errors":[[2,"list"],[2,"list"]]}']) {
+    const f = priceImportFixture({ replay: { fingerprint, response } })
+    await assert.rejects(f.run(), e => e.code === 'CHANGE_REQUEST_UNCONFIRMED')
+    assert.equal(f.calls.filter(c => /price_list|product_items/.test(c.sql)).length, 0)
+  }
+})

@@ -97,18 +97,49 @@ async function bindChangeRequest(conn, state, fingerprint) {
 function parsePayload(raw) {
   try { return typeof raw === 'string' ? JSON.parse(raw) : raw || null } catch { return null }
 }
-async function appendChangeAudit(conn, { documentType, documentId, title, operator, applicant, approver, reason, before = [], after = [], context = {}, requestState, businessEventKey, kind = 'line_changes', description }) {
+function prepareChangeAudit({ documentType, documentId, title, operator, applicant, approver, reason, before = [], after = [], context = {}, requestState, businessEventKey, kind = 'line_changes', description }) {
   const payload = { version: 1, kind, reason: normalizeReason(reason), quantityScale: 2, priceScale: 4,
     actors: { operator: actor(operator, 'operator'), ...(applicant ? { applicant: actor(applicant, 'applicant') } : {}), ...(approver ? { approver: actor(approver, 'approver') } : {}) },
     rows: lineDiff(before, after, context.warehouseId), context }
   if (kind === 'line_changes' && !payload.rows.length && context.phase !== 'cancellation_requested') { if (operator) operator.changeAuditHandled = true; return null }
   const summary = description || (kind === 'price_history_refs' ? `变更 ${context.priceHistoryIds?.length || 0} 项价格，详情取自商品价格历史` : `变更 ${payload.rows.length} 行${context.pending ? '，等待仓库确认' : ''}`)
   const key = businessEventKey || (requestState?.id ? `request.${requestState.id}` : `change.${randomUUID()}`)
+  return { documentType, documentId, title, summary, payload, key, operator }
+}
+function changeFields({ documentType, documentId, title, summary, payload }, operationLogId) {
+  return [documentType, documentId, operationLogId ?? null, title, summary, payload.actors.operator.id, payload.actors.operator.name]
+}
+async function appendChangeAudit(conn, change) {
+  const event = prepareChangeAudit(change)
+  if (!event) return null
+  const { payload, key, operator } = event
   const [result] = await conn.query(
     `INSERT INTO document_operation_events (document_type,document_id,operation_log_id,title,description,created_by,created_by_name,payload_version,payload_json,business_event_key) VALUES (?,?,?,?,?,?,?,1,?,?)`,
-    [documentType, documentId, operator?.operationLogId ?? null, title, summary, payload.actors.operator.id, payload.actors.operator.name, JSON.stringify(payload), key],
+    [...changeFields(event, operator?.operationLogId), JSON.stringify(payload), key],
   )
   if (operator) operator.changeAuditHandled = true
   return { id: Number(result.insertId), payload, key }
 }
-module.exports = { normalizeReason, canonicalLine, lineDiff, captureSaleSnapshot, assertChangeRequest, bindChangeRequest, appendChangeAudit, parsePayload }
+// 每份有实际变化的单据各留一条记录。批量写入不推断连续自增 ID。
+async function appendChangeAudits(conn, changes) {
+  const events = changes.map(prepareChangeAudit).filter(Boolean)
+  const linked = new Set()
+  for (let start = 0; start < events.length; start += 100) {
+    const rows = events.slice(start, start + 100).map(event => {
+      // 234 的 uk_document_operation_log 限制一次请求只能关联一个事件。
+      // 首个实际变更沿用直接关联，其他表的同一操作编号留在不对外展示的审计正文中。
+      const id = event.operator?.operationLogId
+      const shared = id != null && linked.has(id)
+      if (id != null) linked.add(id)
+      const { payload, key } = event
+      if (shared) payload.context = { ...payload.context, operationLogId: id }
+      return [...changeFields(event, shared ? null : id), payload.version, JSON.stringify(payload), key]
+    })
+    await conn.query(
+      'INSERT INTO document_operation_events (document_type,document_id,operation_log_id,title,description,created_by,created_by_name,payload_version,payload_json,business_event_key) VALUES ?',
+      [rows],
+    )
+  }
+  for (const { operator } of events) if (operator) operator.changeAuditHandled = true
+}
+module.exports = { normalizeReason, canonicalLine, lineDiff, captureSaleSnapshot, assertChangeRequest, bindChangeRequest, appendChangeAudit, appendChangeAudits, parsePayload }
