@@ -209,10 +209,10 @@ async function getLogs({ page=1, pageSize=20, type=null, productId=null, warehou
 // 所有路径均通过 containerEngine 完成，inventory_stock 仅作缓存写入
 
 async function changeStock({ type, productId, warehouseId, supplierId, quantity, unitPrice, remark, operator, requestKey = null, scopeWarehouseIds = null }) {
+  if (type !== 2) throw new AppError(type === 1 ? '手动入库已关闭：请通过入库任务收货上架' : '库存调整已关闭：请通过盘点单处理', 403)
   const conn = await pool.getConnection()
   try {
     await conn.beginTransaction()
-    if (type !== 2) throw new AppError(type === 1 ? '手动入库已关闭：请通过入库任务收货上架' : '库存调整已关闭：请通过盘点单处理', 403)
     assertInScope(scopeWarehouseIds, warehouseId, '出库仓库')
     const requestState = await beginManualStockRequest(conn, {
       requestKey, userId: operator?.userId ?? null,

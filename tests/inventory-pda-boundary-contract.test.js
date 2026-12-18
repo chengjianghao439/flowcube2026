@@ -13,8 +13,28 @@ const test = require('node:test')
 const assert = require('node:assert/strict')
 const fs = require('node:fs')
 const path = require('node:path')
+const { loader } = require('./helpers/offlineModuleLoader')
 
 const ROOT = path.resolve(__dirname, '..')
+
+test('已停用手动入库和调整在连接池繁忙时仍然拒绝，内部出库继续经过事务入口', async () => {
+  let acquired = 0
+  const saturated = new Error('busy')
+  const pool = { async getConnection() { acquired += 1; throw saturated } }
+  const load = loader(new Map([
+    [path.join(ROOT, 'backend/src/config/db.js'), { pool }],
+  ]))
+  const { changeStock } = load(path.join(ROOT, 'backend/src/modules/inventory/inventory.service.js'))
+  for (const [type, message] of [
+    [1, '手动入库已关闭：请通过入库任务收货上架'],
+    [3, '库存调整已关闭：请通过盘点单处理'],
+  ]) {
+    await assert.rejects(changeStock({ type }), { statusCode: 403, message })
+    assert.equal(acquired, 0)
+  }
+  await assert.rejects(changeStock({ type: 2 }), error => error === saturated)
+  assert.equal(acquired, 1)
+})
 
 function readCodeNoLineComments(relPath) {
   const fullPath = path.join(ROOT, relPath)
