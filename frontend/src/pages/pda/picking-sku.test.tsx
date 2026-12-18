@@ -307,3 +307,41 @@ test('本商品所有订单均已拣齐时展示完成页并支持返回商品�
   await act(async () => { buttonByText('返回商品列表').click() })
   expect(host.textContent).toContain('当前路径：/pda/picking')
 })
+
+test.each(['拣齐', '退出任务池', '主动改选'] as const)('%s 切换扫入订单，不将未确认的同商品箱码带到下一单', async change => {
+  // 同仓、同商品，两个订单都能拣这一箱，不能依赖后端商品校验发现输错单。
+  const second = { ...DETAIL.lines[1], suggestions: DETAIL.lines[0].suggestions }
+  api.detail.mockResolvedValue({ ...DETAIL, lines: [DETAIL.lines[0], second] })
+  await mount()
+  await act(async () => { buttonByText(second.saleOrderNo!).click() })
+  await act(async () => { buttonByText('手动输入').click() })
+  const input = host.querySelector<HTMLInputElement>('[data-scanner-manual]')!
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, 'I000001')
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  const refresh = async (lines: PdaSkuPickDetail['lines']) => {
+    api.detail.mockResolvedValue({ ...DETAIL, lines })
+    await act(async () => { await qc.refetchQueries({ queryKey: ['pda-sku-pick-detail', DETAIL.productId] }) })
+    await settle()
+  }
+  await refresh([DETAIL.lines[0], { ...second, pickedQty: 2, remaining: 8, taskTotalPicked: 2 }])
+  expect(input.isConnected).toBe(true)
+  expect(input.value).toBe('I000001')
+  expect(api.warn).not.toHaveBeenCalled()
+  if (change === '主动改选') {
+    await act(async () => { buttonByText(DETAIL.lines[0].saleOrderNo!).click() })
+  } else {
+    await refresh(change === '拣齐'
+      ? [DETAIL.lines[0], { ...second, pickedQty: 10, remaining: 0, taskTotalPicked: 10 }]
+      : [DETAIL.lines[0]])
+  }
+  expect(host.textContent).toContain('当前扫入：SL20261208002')
+  await act(async () => { input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })) })
+  expect(api.submitScan).not.toHaveBeenCalled()
+  expect(host.querySelector('[data-scanner-manual]')).toBeNull()
+  expect(api.warn).toHaveBeenCalledWith(expect.stringMatching(/订单.*重新扫/))
+  await gunScan('I000001')
+  expect(api.submitScan).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({ taskId: 1, itemId: 101, barcode: 'I000001', qty: 6 }), 'sku-stable-key')
+})

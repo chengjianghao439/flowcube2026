@@ -8,11 +8,12 @@
  *  - onScan 通过 ref 调用，避免 useEffect 依赖变化导致反复注册/销毁事件监听
  *  - 高频扫码（每秒多次）不丢码，不重复注册
  */
-import { useEffect, useRef } from 'react'
+import { useEffect, useLayoutEffect, useRef } from 'react'
 import { Capacitor } from '@capacitor/core'
 import { PdaScanBridge } from '@/lib/pdaScanBridge'
 
 const SCAN_INTERVAL_MS = 50  // 扫码枪相邻字符最大间隔（毫秒）
+const SCAN_FLUSH_MS = 200  // 无回车时收齐键盘串的等待时间
 const MIN_SCAN_LENGTH  = 3   // 最短有效条码长度
 const DUPLICATE_WINDOW_MS = 1000  // 同一条码在这段时间内的重复上报会被丢弃
 const INTENTIONAL_REPEAT_MIN_MS = 300 // 偏离库位确认时，挡住硬件抖动但接受明确的第二次实扫
@@ -26,11 +27,23 @@ interface Options {
   /** 命中防重复窗口时触发（可选，用于页面自定义提示）；不传则静默丢弃 */
   onDuplicate?: (barcode: string) => void
   allowIntentionalRepeat?: boolean
+  scanTarget?: string
+  onStaleInput?: () => void
 }
 
-export function usePdaScanner({ onScan, enabled = true, canAccept, onDuplicate, allowIntentionalRepeat = false }: Options) {
+export function usePdaScanner({
+  onScan, enabled = true, canAccept, onDuplicate, allowIntentionalRepeat = false, scanTarget, onStaleInput,
+}: Options) {
   const bufferRef   = useRef<string>('')
   const lastTimeRef = useRef<number>(0)
+  const crossedTarget = useRef(false)
+  const nativeEcho = useRef('')
+  const staleInputRef = useRef(onStaleInput)
+  staleInputRef.current = onStaleInput
+  useLayoutEffect(() => {
+    // 即使切走又切回也丢弃这一整段。等到边界再清理，避免将尾部误当下一次扫码。
+    if (bufferRef.current && !nativeEcho.current) crossedTarget.current = true
+  }, [scanTarget])
   const timerRef    = useRef<ReturnType<typeof setTimeout> | null>(null)
   // 防重复扫码：扫码枪硬件常见"回车键抖动/重复上报"，同一条码短时间内只处理一次；
   // 这个保护原本只有 task.tsx 自己实现，现在下沉到这里，所有走 usePdaScanner/PdaScanner 的
@@ -74,10 +87,27 @@ export function usePdaScanner({ onScan, enabled = true, canAccept, onDuplicate, 
       onScanRef.current(code)
     }
 
+    function clearBuffer(reportChange = false) {
+      const stale = crossedTarget.current
+      const paired = !!nativeEcho.current
+      nativeEcho.current = ''
+      crossedTarget.current = false
+      bufferRef.current = ''
+      if (timerRef.current) clearTimeout(timerRef.current)
+      timerRef.current = null
+      if (stale && reportChange && !paused()) staleInputRef.current?.()
+      return stale || paired
+    }
+
     function flush() {
       const code = bufferRef.current
-      bufferRef.current = ''
-      acceptCode(code, 'keyboard')
+      if (!clearBuffer(true)) acceptCode(code, 'keyboard')
+    }
+
+    function appendCharacter(key: string) {
+      bufferRef.current += key
+      if (timerRef.current) clearTimeout(timerRef.current)
+      timerRef.current = setTimeout(flush, SCAN_FLUSH_MS)
     }
 
     let nativeListener: { remove: () => Promise<void> } | null = null
@@ -85,10 +115,16 @@ export function usePdaScanner({ onScan, enabled = true, canAccept, onDuplicate, 
     if (Capacitor.isNativePlatform()) {
       void PdaScanBridge.addListener('scan', ({ barcode }) => {
         if (paused() || typeof barcode !== 'string') return
-        // 双输出设备可能先发键盘字符、后发广播；丢弃未结束的键盘缓冲。
-        bufferRef.current = ''
-        if (timerRef.current) clearTimeout(timerRef.current)
-        acceptCode(barcode, 'native')
+        // 双输出可在键盘串中间送来整码。保留已收前缀，吞掉同一扫描的剩余字符和回车。
+        const code = barcode.trim()
+        const prefix = bufferRef.current.trim()
+        if (prefix && code.length >= MIN_SCAN_LENGTH && code.startsWith(prefix) &&
+            (!nativeEcho.current || nativeEcho.current === code)) {
+          bufferRef.current = prefix
+          nativeEcho.current = code
+          if (crossedTarget.current) return
+        } else if (!crossedTarget.current && !nativeEcho.current) clearBuffer()
+        acceptCode(code, 'native')
       }).then((listener) => {
         if (disposed) void listener.remove()
         else nativeListener = listener
@@ -98,19 +134,13 @@ export function usePdaScanner({ onScan, enabled = true, canAccept, onDuplicate, 
     }
 
     function handleKeyDown(e: KeyboardEvent) {
-      if (paused()) {
-        bufferRef.current = ''
-        if (timerRef.current) clearTimeout(timerRef.current)
-        return
-      }
       if (e.defaultPrevented || e.ctrlKey || e.altKey || e.metaKey) return
       if (e.key === 'Shift' || e.key === 'Control' || e.key === 'Alt' || e.key === 'Meta') return
 
       // 人工数量、搜索与备注不属于扫码流；默认扫码仍不依赖输入焦点。
       const target = e.target instanceof Element ? e.target : null
       if (target?.closest('input, textarea, select, [contenteditable="true"]')) {
-        bufferRef.current = ''
-        if (timerRef.current) clearTimeout(timerRef.current)
+        clearBuffer()
         return
       }
 
@@ -118,24 +148,44 @@ export function usePdaScanner({ onScan, enabled = true, canAccept, onDuplicate, 
       const gap = now - lastTimeRef.current
       lastTimeRef.current = now
 
-      if (gap > SCAN_INTERVAL_MS && bufferRef.current.length > 0 && e.key !== 'Enter') {
-        bufferRef.current = ''
+      // 原生广播也可能先于首个按键。仅匹配本次忙碌窗口内的同码，不补交暂停期间的输入。
+      const blocked = paused()
+      const last = lastScanRef.current
+      if (blocked && !bufferRef.current && last?.source === 'native' && e.key.length === 1 &&
+          last.barcode.startsWith(e.key) && now >= last.time && now - last.time < SCAN_FLUSH_MS) {
+        nativeEcho.current = last.barcode
+      }
+      const echo = nativeEcho.current
+      if (echo && e.key === 'Enter') {
+        e.preventDefault()
+        clearBuffer(true)
+        return
+      }
+      // 广播已触发异步处理时，键盘尾码仍须接收至结束，不能等解除禁用后被当作独立条码。
+      if (echo && e.key.length === 1 && echo[bufferRef.current.length] === e.key) {
+        appendCharacter(e.key)
+        return
+      }
+      if (blocked) {
+        clearBuffer()
+        return
+      }
+      if (bufferRef.current && e.key !== 'Enter' && (gap > SCAN_INTERVAL_MS || echo === bufferRef.current)) {
+        clearBuffer(true)
       }
 
       if (e.key === 'Enter') {
         // 没有完整扫码缓冲时，保留按钮/链接的原生 Enter 激活。
-        if (bufferRef.current.length < MIN_SCAN_LENGTH) return
+        if (bufferRef.current.length < MIN_SCAN_LENGTH) {
+          if (crossedTarget.current) clearBuffer(true)
+          return
+        }
         e.preventDefault()
-        if (timerRef.current) clearTimeout(timerRef.current)
         flush()
         return
       }
 
-      if (e.key.length === 1) {
-        bufferRef.current += e.key
-        if (timerRef.current) clearTimeout(timerRef.current)
-        timerRef.current = setTimeout(flush, 200)
-      }
+      if (e.key.length === 1) appendCharacter(e.key)
     }
 
     document.addEventListener('keydown', handleKeyDown)

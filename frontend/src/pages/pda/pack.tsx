@@ -939,6 +939,7 @@ export default function PdaPackPage() {
           createPending={createMut.isPending}
           onScan={handleScan}
           onDuplicateScan={() => err('重复扫码，请稍候')}
+          onStaleInput={() => warn('箱子已切换，请核对后重新扫码或输入')}
           onFinishBox={(pkgId) => {
             if (anySubmitBlocked) { err(anyBlockedReason || '上次操作结果待确认，请先确认'); return }
             finishMut.mutate(pkgId)

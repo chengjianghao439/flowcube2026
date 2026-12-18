@@ -1051,6 +1051,8 @@ export default function PdaPickingSkuPage() {
           )}
           <PdaScanner
             onScan={handleScan}
+            scanTarget={activeLine ? `${activeLine.warehouseId}:${activeLine.taskId}:${activeLine.itemId}` : undefined}
+            onStaleInput={() => warn('订单已切换，请核对后重新扫码或输入')}
             resolution={pendingScan && (pendingScan.action === 'pick' ? pickAction : readyAction).phase === 'failed'
               ? { requestKey: pendingScan.requestKey, outcome: 'rejected' }
               : scanResolution}

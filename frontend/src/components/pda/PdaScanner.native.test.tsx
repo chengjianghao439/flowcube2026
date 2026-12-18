@@ -32,6 +32,7 @@ beforeEach(() => {
 afterEach(async () => {
   await act(async () => { root.unmount() })
   host.remove()
+  vi.useRealTimers()
 })
 
 test('手动输入框打开时仍接收扫码广播，扫码后收起输入框', async () => {
@@ -71,4 +72,160 @@ test('手输打开时的广播仍走同一异步业务入口，失败保留原�
   expect(host.querySelector('input')).toBe(input)
   await act(async () => finish('rejected'))
   expect(input.value).toBe('原手输'); expect(document.activeElement).toBe(other)
+})
+
+function keyboardSession() {
+  vi.useFakeTimers()
+  const onScan = vi.fn(), onStaleInput = vi.fn()
+  const show = (target: string) => act(async () => {
+    root.render(<PdaScanner scanTarget={target} onScan={onScan} onStaleInput={onStaleInput} />)
+  })
+  const keys = (...values: string[]) => act(async () => {
+    for (const key of values) document.body.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true }))
+  })
+  return { onScan, onStaleInput, show, keys }
+}
+
+test.each([
+  { mode: '首字符后切换', first: 'I', rest: '000123', back: false, timer: false },
+  { mode: '回车前切换', first: 'I000123', rest: '', back: false, timer: false },
+  { mode: '拼接过程中切走再切回', first: 'I00', rest: '0123', back: true, timer: false },
+  { mode: '无回车的延迟提交', first: 'I000123', rest: '', back: false, timer: true },
+])('$mode 丢弃旧键盘流，允许立即补扫，不重装原生监听', async ({ first, rest, back, timer }) => {
+  const { onScan, onStaleInput, show, keys } = keyboardSession()
+  await show('a')
+  const nativeScan = native.listener
+  expect(nativeScan).toBeTypeOf('function')
+  await keys(...first)
+  await show('b')
+  if (back) await show('a')
+  if (timer) await act(async () => { vi.advanceTimersByTime(205) })
+  else await keys(...rest, 'Enter')
+  expect(onScan).not.toHaveBeenCalled()
+  expect(onStaleInput).toHaveBeenCalledTimes(1)
+  await keys(...'I000123', 'Enter')
+  expect(onScan).toHaveBeenCalledExactlyOnceWith('I000123')
+  expect(native.listener).toBe(nativeScan)
+  await show('c')
+  await act(async () => { nativeScan?.({ barcode: 'I000123' }) })
+  expect(onScan).toHaveBeenCalledTimes(1)
+  await act(async () => { nativeScan?.({ barcode: 'I000124' }) })
+  expect(onScan).toHaveBeenLastCalledWith('I000124')
+})
+
+test('同一目标刷新不截断输入，旧码未结束时遇到新一轮扫码不误吞新码', async () => {
+  const { onScan, onStaleInput, show, keys } = keyboardSession()
+  await show('a')
+  await keys(...'I00')
+  await show('a')
+  await keys(...'0123', 'Enter')
+  await keys(...'I000124')
+  await show('b')
+  vi.advanceTimersByTime(60)
+  await keys(...'I000125', 'Enter')
+  expect(onScan.mock.calls).toEqual([['I000123'], ['I000125']])
+  expect(onStaleInput).toHaveBeenCalledTimes(1)
+})
+
+test('换单时尚未达到最短长度的残码遇到回车后，不拼接或吞掉下一轮完整扫码', async () => {
+  const { onScan, onStaleInput, show, keys } = keyboardSession()
+  await show('a')
+  await keys('I')
+  await show('b')
+  await keys('Enter')
+  await keys(...'I000123', 'Enter')
+  expect(onScan).toHaveBeenCalledExactlyOnceWith('I000123')
+  expect(onStaleInput).toHaveBeenCalledTimes(1)
+})
+
+test.each([
+  { prefix: 'I', tail: '000123', delay: 0, back: false, enter: true },
+  { prefix: 'I00', tail: '0123', delay: 80, back: false, enter: false },
+  { prefix: 'I000123', tail: '', delay: 0, back: true, enter: true },
+])('换单后广播匹配旧键盘前缀 $prefix，拦截整段，结束后同码可以重扫', async ({ prefix, tail, delay, back, enter }) => {
+  const { onScan, onStaleInput, show, keys } = keyboardSession()
+  await show('a')
+  await keys(...prefix)
+  await show('b')
+  if (back) await show('a')
+  vi.advanceTimersByTime(delay)
+  await act(async () => { native.listener?.({ barcode: 'I000123' }) })
+  await keys(...tail)
+  if (enter) await keys('Enter')
+  else await act(async () => { vi.advanceTimersByTime(210) })
+  expect(onScan).not.toHaveBeenCalled()
+  expect(onStaleInput).toHaveBeenCalledTimes(1)
+  await act(async () => { native.listener?.({ barcode: 'I000123' }) })
+  expect(onScan).toHaveBeenCalledExactlyOnceWith('I000123')
+})
+
+test('同一对象广播先到整码，后到的键盘尾码不能另作一次扫码，回车不能误触按钮', async () => {
+  const { onScan, onStaleInput, show, keys } = keyboardSession()
+  await show('a')
+  await keys(...'I00')
+  await act(async () => { native.listener?.({ barcode: 'I000123' }) })
+  expect(onScan).toHaveBeenCalledExactlyOnceWith('I000123')
+  await show('b')
+  await keys(...'0123')
+  const button = host.querySelector('button')!
+  const press = () => button.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
+  await act(async () => { expect(press()).toBe(false) })
+  expect(onScan).toHaveBeenCalledTimes(1)
+  expect(onStaleInput).not.toHaveBeenCalled()
+  // 已收尾后，无扫码串的普通按钮回车仍按原行为激活。
+  expect(press()).toBe(true)
+  await keys(...'I000124', 'Enter')
+  expect(onScan).toHaveBeenLastCalledWith('I000124')
+})
+
+test('完整键盘码后紧跟原生广播，收尾回车被消费，下一码不与旧输入拼接', async () => {
+  const { onScan, show, keys } = keyboardSession()
+  await show('a')
+  await keys(...'I000123')
+  await act(async () => { native.listener?.({ barcode: 'I000123' }) })
+  const button = host.querySelector('button')!
+  expect(button.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))).toBe(false)
+  await keys(...'I000124')
+  await act(async () => { native.listener?.({ barcode: 'I000124' }) })
+  await keys(...'I000125', 'Enter')
+  expect(onScan.mock.calls).toEqual([['I000123'], ['I000124'], ['I000125']])
+})
+
+test('换单后不同的完整广播立即独立处理，手输键盘与普通按钮回车不归扫码枪', async () => {
+  const { onScan, show, keys } = keyboardSession()
+  await show('a')
+  await keys(...'I000123')
+  await show('b')
+  await act(async () => { native.listener?.({ barcode: 'I000124' }) })
+  expect(onScan).toHaveBeenCalledExactlyOnceWith('I000124')
+  await keys('Enter')
+  const input = document.createElement('input')
+  host.append(input)
+  try {
+    for (const key of [...'I000777', 'Enter']) {
+      expect(input.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }))).toBe(true)
+    }
+    expect(onScan).toHaveBeenCalledTimes(1)
+  } finally { input.remove() }
+})
+
+test.each(['I00', ''] as const)('广播送出整码时键盘已到 %s，异步结束不能放行剩余尾码', async prefix => {
+  vi.useFakeTimers()
+  let finish!: () => void
+  const onScan = vi.fn(() => new Promise<'accepted'>(resolve => { finish = () => resolve('accepted') }))
+  await act(async () => root.render(<PdaScanner scanTarget="a" onScan={onScan} />))
+  const type = async (...values: string[]) => {
+    await act(async () => {
+      for (const key of values) document.body.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true }))
+    })
+  }
+  await type(...prefix)
+  await act(async () => { native.listener?.({ barcode: 'I000123' }) })
+  await type(...(prefix ? '0' : 'I000'))
+  await act(async () => finish())
+  await type(...'123', 'Enter')
+  expect(onScan).toHaveBeenCalledExactlyOnceWith('I000123')
+  await type(...'I000124', 'Enter')
+  expect(onScan.mock.calls).toEqual([['I000123'], ['I000124']])
+  await act(async () => finish())
 })
