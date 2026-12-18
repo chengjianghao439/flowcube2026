@@ -516,9 +516,9 @@ async function createInvoice(d, operator, companyId = 1, { scopeWarehouseIds = n
     // 先挡「显式 sourceType 与发票类型不符」——纯输入错误，须在配额校验之前报出，
     // 否则会被「超配额」抢先掩盖成另一个原因（见 assertExplicitTypeMatches 注释）。
     assertExplicitTypeMatches(v.type, d.sourceType ?? null)
-    if (v.type === 1) {
-      await assertNoCodeLessInputDuplicate(conn, cid, code, v.no, v.party, taxNo, d.invoiceDate)
-    }
+    await assertNoCodeLessDuplicate(conn, cid, {
+      type: v.type, code, no: v.no, party: v.party, taxNo, date: d.invoiceDate,
+    })
     const resolvedAllocs = await resolveAndCheckAllocations(conn, {
       invoiceType: v.type, partyName: v.party, amountWithTax: v.withTax, allocations: d.allocations, excludeId: null, scopeWarehouseIds,
     })
@@ -568,20 +568,25 @@ async function createInvoice(d, operator, companyId = 1, { scopeWarehouseIds = n
   }
 }
 
-// NULL 代码不受原唯一索引保护。进项写入先锁账套，再用事务内首次一致性读
-// 检查同一票号和日期：双方均有税号时以税号为准，缺税号时用供应商名称。
-async function assertNoCodeLessInputDuplicate(conn, cid, code, no, party, taxNo, date, excludeId = 0) {
+// NULL 代码不受原唯一索引保护。账套锁将同一方向的查重与写入串行化。
+// 双方均有税号时以税号为准，任一方缺税号时比较往来单位名称。
+async function assertNoCodeLessDuplicate(conn, cid, { type, code, no, party, taxNo, date, excludeId = 0 }) {
   if (code || !no) return
   const [[duplicate]] = await conn.query(
     `SELECT id FROM fin_invoices
-      WHERE company_id = ? AND invoice_type = 1 AND invoice_no = ? AND invoice_date = ?
+      WHERE company_id = ? AND invoice_type = ? AND invoice_no = ? AND invoice_date = ?
         AND (invoice_code IS NULL OR TRIM(invoice_code) = '') AND deleted_at IS NULL AND id <> ?
         AND CASE WHEN ? IS NOT NULL AND NULLIF(TRIM(party_tax_no), '') IS NOT NULL
                  THEN TRIM(party_tax_no) = ? ELSE TRIM(party_name) = ? END
       LIMIT 1`,
-    [cid, no, fmtDate(date), excludeId, taxNo, taxNo, party],
+    [cid, type, no, fmtDate(date), excludeId, taxNo, taxNo, party],
   )
-  if (duplicate) throw new AppError('同一供应商、开票日期和票号的无代码进项发票已存在，请核对原票', 400, 'INVOICE_DUP')
+  if (duplicate) {
+    const message = type === 1
+      ? '同一供应商、开票日期和票号的无代码进项发票已存在，请核对原票'
+      : '同一客户、开票日期和票号的无代码销项发票已存在，请核对原票'
+    throw new AppError(message, 400, 'INVOICE_DUP')
+  }
 }
 
 async function updateInvoice(id, d, operator, companyId = 1, { scopeWarehouseIds = null } = {}) {
@@ -617,8 +622,14 @@ async function updateInvoice(id, d, operator, companyId = 1, { scopeWarehouseIds
     if (d.invoiceType != null && Number(d.invoiceType) !== Number(cur.invoiceType)) {
       throw new AppError('发票类型不可修改', 400, 'INVOICE_TYPE_IMMUTABLE')
     }
-    if (cur.invoiceType === 1) {
-      await assertNoCodeLessInputDuplicate(conn, cid, code, v.no, v.party, taxNo, date, Number(id))
+    // 历史销项可能已重复。修改查重字段时排除本票重查，保留原身份时仍可补备注等。
+    const identityChanged = code !== optionalText(locked.invoice_code) || v.no !== optionalText(locked.invoice_no)
+      || v.party !== optionalText(locked.party_name) || taxNo !== optionalText(locked.party_tax_no)
+      || date !== fmtDate(locked.invoice_date)
+    if (cur.invoiceType === 1 || identityChanged) {
+      await assertNoCodeLessDuplicate(conn, cid, {
+        type: cur.invoiceType, code, no: v.no, party: v.party, taxNo, date, excludeId: Number(id),
+      })
     }
     const next = sourceForEdit(cur, d)
     const hasAllocations = Array.isArray(d.allocations)
@@ -708,8 +719,10 @@ async function changeStatus(id, action, operator, companyId = 1, { scopeWarehous
     const allowedFrom = Array.isArray(from) ? from : [from]
     if (!allowedFrom.includes(cur.status)) throw new AppError(`当前状态「${cur.statusName}」不可执行此操作`, 400, 'INVOICE_STATUS_INVALID')
     if (cur.invoiceType === 1 && action !== 'redFlush') {
-      await assertNoCodeLessInputDuplicate(conn, cid, optionalText(cur.invoiceCode), cur.invoiceNo,
-        cur.partyName, optionalText(cur.partyTaxNo), cur.invoiceDate, Number(id))
+      await assertNoCodeLessDuplicate(conn, cid, {
+        type: cur.invoiceType, code: optionalText(cur.invoiceCode), no: cur.invoiceNo,
+        party: cur.partyName, taxNo: optionalText(cur.partyTaxNo), date: cur.invoiceDate, excludeId: Number(id),
+      })
     }
     const [r] = await conn.query(
       'UPDATE fin_invoices SET status=? WHERE id=? AND status=? AND company_id=? AND deleted_at IS NULL',

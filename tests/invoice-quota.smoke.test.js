@@ -355,14 +355,14 @@ async function putInvoice(http, pool, token, id, json) {
 }
 
 /** 通用建票（可传 sourceType/sourceId 等覆盖项，用于验证显式输入契约） */
-async function postInvoice(http, token, overrides = {}) {
+async function postInvoice(http, token, overrides = {}, headers = {}) {
   const base = {
     invoiceType: 2, invoiceCode: 'INV-CODE', invoiceNo: `Q${randomRef('Z').slice(0, 10)}`,
     partyName: '开票量测试客户', partyTaxNo: '91110000TEST',
     amountNoTax: round2(565 / 1.13), taxRate: 0.13, taxAmount: round2(565 - 565 / 1.13),
     amountWithTax: 565, invoiceDate: '2026-08-09',
   }
-  return http.post('/api/accounting/invoices', { token, json: { ...base, ...overrides } })
+  return http.post('/api/accounting/invoices', { token, headers, json: { ...base, ...overrides } })
 }
 
 /**
@@ -728,12 +728,83 @@ async function scenarioTrackingAndAllocations({ http, pool }, log, token, cleanu
     update.status === 200 && linked?.invoicedAmount === 25 && linked?.remainingAmount === 15 && linked?.invoiceCount === 1)
 }
 
+async function scenarioNumberedOutput(ctx, log, token, cleanup) {
+  const { pool, http } = ctx
+  const no = randomRef('DN').slice(-15)
+  const base = { invoiceNo: no, invoiceCode: null, partyName: '销项查重' + no, partyTaxNo: 'TAX' + no }
+  const create = async (overrides = {}, headers) => {
+    const res = await postInvoice(http, token, { ...base, ...overrides }, headers)
+    if (res.status === 201) cleanup.invoiceIds.push(Number(res.data.data.id))
+    return res
+  }
+  const duplicate = res => res.status === 400 && res.data?.code === 'INVOICE_DUP'
+  const pair = await Promise.all([create(), create({ invoiceCode: ' ' })])
+  const original = pair.find(r => r.status === 201)?.data?.data?.id
+  log.assert('无代码销项并发登记只成功一次', !!original && pair.filter(duplicate).length === 1)
+  if (!original) return
+  const [stored] = await dbQuery(pool,
+    'SELECT COUNT(*) AS n, SUM(amount_with_tax) AS total FROM fin_invoices WHERE company_id=1 AND invoice_type=2 AND invoice_no=? AND deleted_at IS NULL', [no])
+  log.assert('并发后只保留原票金额', Number(stored.n) === 1 && Number(stored.total) === 565)
+  log.assert('税号相同，改名和票号首尾空格不能重复登记',
+    duplicate(await create({ partyName: '更名后的客户', invoiceNo: ' ' + no + ' ' })))
+  log.assert('一方税号缺失时按同名客户查重', duplicate(await create({ partyTaxNo: null })))
+  log.assert('双方税号不同，即使同名同号仍可登记', (await create({ partyTaxNo: 'OTHER' + no })).status === 201)
+  log.assert('不同开票日保留同号', (await create({ invoiceDate: '2026-08-10' })).status === 201)
+  log.assert('进销项允许各自登记', (await create({ invoiceType: 1 })).status === 201)
+  const [company] = await pool.query('INSERT INTO acct_companies (code, name) VALUES (?, ?)', [no, '销项对照账套' + no])
+  cleanup.companyIds.push(company.insertId)
+  const companyHeader = { 'X-Company-Id': String(company.insertId) }
+  const other = await create({}, companyHeader)
+  log.assert('同一客户同日同号在另一账套首次允许，第二次拒绝',
+    other.status === 201 && duplicate(await create({}, companyHeader)))
+  const firstEdit = await create({ invoiceNo: no + 'A1' })
+  const secondEdit = await create({ invoiceNo: no + 'A2' })
+  log.assert('改票竞争前两张不同票均正常', firstEdit.status === 201 && secondEdit.status === 201)
+  if (firstEdit.status === 201 && secondEdit.status === 201) {
+    const edits = await Promise.all([firstEdit, secondEdit].map(r =>
+      putInvoice(http, pool, token, r.data.data.id, { invoiceNo: no + 'A' })))
+    log.assert('两张旧票并发改成同号只有一张成功', edits.filter(r => r.status === 200).length === 1 && edits.filter(duplicate).length === 1)
+  }
+  const removed = await create({ invoiceNo: no + 'D' })
+  log.assert('已删除对照发票建票成功', removed.status === 201)
+  if (removed.status === 201) {
+    const result = await http.delete(`/api/accounting/invoices/${removed.data.data.id}`, { token })
+    log.assert('删除后可按原身份补录', result.status === 200 && (await create({ invoiceNo: no + 'D' })).status === 201)
+  }
+  const coded = await create({ invoiceCode: 'INV-CODE' })
+  log.assert('有发票代码不套无代码规则', coded.status === 201)
+  if (coded.status === 201) {
+    const id = coded.data.data.id
+    const edit = await putInvoice(http, pool, token, id, { invoiceCode: null })
+    const [after] = await dbQuery(pool, 'SELECT invoice_code,revision FROM fin_invoices WHERE id=?', [id])
+    log.assert('改为空代码撞票时原代码和版本保留', duplicate(edit) && after.invoice_code === 'INV-CODE' && Number(after.revision) === 1)
+  }
+  const blank = await Promise.all([create({ invoiceNo: null }), create({ invoiceNo: ' ' })])
+  log.assert('无票号不按客户和日期拦截', blank.every(r => r.status === 201))
+  const next = await create({ invoiceNo: no + 'B', partyTaxNo: null })
+  log.assert('同客户不同票号可分别登记', next.status === 201)
+  if (next.status === 201) {
+    log.assert('原票缺税号时也按客户名称', duplicate(await create({ invoiceNo: no + 'B' })))
+    const edit = await putInvoice(http, pool, token, next.data.data.id, { invoiceNo: no })
+    log.assert('改票排除自身但拒绝撞到其他票号', duplicate(edit))
+  }
+  // 直接构造升级前同号的合成对照，核对旧票能否改备注及红冲。
+  const [legacy] = await pool.query(
+    `INSERT INTO fin_invoices (company_id,invoice_type,invoice_no,party_name,party_tax_no,invoice_date,amount_no_tax,tax_amount,amount_with_tax)
+     VALUES (1,2,?,?,?,'2026-08-09',500,65,565)`, [no, base.partyName, base.partyTaxNo])
+  cleanup.invoiceIds.push(legacy.insertId)
+  const remark = await putInvoice(http, pool, token, legacy.insertId, { remark: '保留原票' })
+  log.assert('历史重复销项不改身份仍可补备注', remark.status === 200)
+  const red = await http.post(`/api/accounting/invoices/${legacy.insertId}/status`, { token, json: { action: 'redFlush' } })
+  log.assert('历史重复票仍能红冲', red.status === 200)
+}
+
 async function main() {
   const log = createLogger()
   const ctx = await prepareSmokeContext()
   const { pool } = ctx
   // 本轮自建夹具的精确 ID；收尾按依赖顺序自洁（**只删本轮创建的**，历史遗留一律不动）
-  const cleanup = { orderIds: [], poIds: [], invoiceIds: [], accountIds: [], entryIds: [] }
+  const cleanup = { orderIds: [], poIds: [], invoiceIds: [], accountIds: [], entryIds: [], companyIds: [] }
 
   // 运行前快照：用于证明**本轮没有净新增残留**。本文件历史遗留的行本来就存在，
   // 本批不清、也不把它们当成本批缺陷——只要求「前后一致」。
@@ -769,6 +840,7 @@ async function main() {
       await scenarioExplicitSourceInputContract(ctx, log, token, cleanup)
       await scenarioUpdateSourceIntent(ctx, log, token, cleanup)
       await scenarioTrackingAndAllocations(ctx, log, token, cleanup)
+      await scenarioNumberedOutput(ctx, log, token, cleanup)
     } finally {
       // 1) 按精确 ID 清理本轮自建夹具（共享库自洁）。依赖顺序：发票 → 账款 → 单据
       const safe = async (sql, params) => { try { await pool.query(sql, params) } catch (e) { console.error(`[清理告警] ${e.message}`) } }
@@ -776,6 +848,7 @@ async function main() {
         await safe('DELETE FROM fin_invoice_allocations WHERE invoice_id=?', [id])
         await safe('DELETE FROM fin_invoices WHERE id=?', [id])
       }
+      for (const id of cleanup.companyIds) await safe('DELETE FROM acct_companies WHERE id=?', [id])
       if (cleanup.entryIds.length) await safe('DELETE FROM payment_entries WHERE id IN (?)', [cleanup.entryIds])
       if (cleanup.accountIds.length) await safe('DELETE FROM finance_accounts WHERE id IN (?)', [cleanup.accountIds])
       if (cleanup.orderIds.length) await safe('DELETE FROM party_ledger_events WHERE type=2 AND order_id IN (?)', [cleanup.orderIds])
@@ -799,6 +872,7 @@ async function main() {
           return Number(r?.n ?? 0)
         }
         const invLeft = await countIn('fin_invoices', cleanup.invoiceIds)
+        const companyLeft = await countIn('acct_companies', cleanup.companyIds)
         const allocLeft = await countIn('fin_invoice_allocations', cleanup.invoiceIds, 'invoice_id')
         const accountLeft = await countIn('finance_accounts', cleanup.accountIds)
         const entryLeft = await countIn('payment_entries', cleanup.entryIds)
@@ -813,8 +887,8 @@ async function main() {
         const prPoLeft = await countIn('payment_records', cleanup.poIds, 'order_id', 'AND type=1')
         log.assert(
           '★ 本轮自建夹具已全部清除（按 ID 复查为 0）',
-          invLeft + soLeft + poLeft + prSaleLeft + prPoLeft === 0,
-          `发票=${invLeft} 销售单=${soLeft} 采购单=${poLeft} 应收(type2)=${prSaleLeft} 应付(type1)=${prPoLeft}`
+          invLeft + companyLeft + soLeft + poLeft + prSaleLeft + prPoLeft === 0,
+          `发票=${invLeft} 账套=${companyLeft} 销售单=${soLeft} 采购单=${poLeft} 应收(type2)=${prSaleLeft} 应付(type1)=${prPoLeft}`
           + `（本轮自建 ${cleanup.invoiceIds.length} 票 / ${cleanup.orderIds.length} 销售单 / ${cleanup.poIds.length} 采购单）`,
         )
 
