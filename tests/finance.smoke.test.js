@@ -794,6 +794,64 @@ async function scenarioStatementProjection(ctx, log, token) {
       && Number(row.status) === Number(head.status),
     `列表=${JSON.stringify(row && { t: row.totalAmount, s: row.settledAmount, st: row.status })} `
       + `详情=${JSON.stringify({ t: head.totalAmount, s: head.settledAmount, st: head.status })}`)
+  await checkStatementStatusFilters(ctx, log, token, party, head.statementNo)
+}
+
+async function checkStatementStatusFilters({ http, pool }, log, token, party, firstNo) {
+  const { isDeepStrictEqual } = require('node:util')
+  const { Workbook } = require('../backend/node_modules/exceljs')
+  // 上一张 800/0 的已确认单实时已结清。其余均为本轮独占的滞后快照，直接模拟历史数据，不执行资金动作。
+  const expected = [[firstNo, 3]]
+  const fixtures = [
+    // 存储状态、展示状态、有效明细的总额/实付/余额。
+    [3, 2, [[300, 100, 200]]],
+    [1, 1, [[100, 100, 0]]],
+    [3, 2, []],
+    [2, 3, [[0, 0, 0]]],
+    [2, 3, [[20, 21, 0]]],
+    [3, 2, [['12.3456', '12.3455', '0.0001']]],
+    [2, 3, [[5, 7, 0], [7, 5, 2]]],
+  ]
+  for (const [stored, displayed, records] of fixtures) {
+    const number = randomRef('Stage')
+    const statement = await dbQuery(pool,
+      'INSERT INTO reconciliation_statements(statement_no,type,party_name,total_amount,settled_amount,balance,status) VALUES (?,2,?,100,?,?,?)',
+      [number, party, stored === 3 ? 100 : 0, stored === 3 ? 0 : 100, stored])
+    for (const [total, paid, balance] of records) {
+      const orderNo = randomRef('StageAR')
+      const record = await dbQuery(pool,
+        'INSERT INTO payment_records(type,order_no,party_name,total_amount,paid_amount,balance,status,settlement_type) VALUES (2,?,?,?,?,?,?,2)',
+        [orderNo, party, total, paid, balance, Number(balance) === 0 ? 3 : 2])
+      await dbQuery(pool,
+        'INSERT INTO reconciliation_statement_items(statement_id,record_id,order_no,total_amount) VALUES (?,?,?,?)',
+        [statement.insertId, record.insertId, orderNo, total])
+    }
+    expected.unshift([number, displayed])
+  }
+  const base = '/api/payments/statements?type=2&partyName=' + encodeURIComponent(party)
+  const names = { 1: '草稿', 2: '已确认', 3: '已核销' }
+  for (const status of [null, 1, 2, 3]) {
+    const url = base + (status ? '&status=' + status : '')
+    const wanted = expected.filter(([, phase]) => !status || status === phase)
+    for (let page = 1; page <= Math.ceil(wanted.length / 2) + 1; page++) {
+      const res = await http.get(url + '&pageSize=2&page=' + page, { token })
+      const got = res.data?.data
+      log.assert('对账单实时状态、分页与总数 ' + (names[status] || '全部') + ' 第' + page + '页',
+        res.ok && Number(got.pagination.total) === wanted.length
+        && isDeepStrictEqual(got.list.map(r => [r.statementNo, r.status]), wanted.slice((page - 1) * 2, page * 2)))
+    }
+    const file = await http.get(url.replace('/api/payments/', '/api/export/'), { token, expectBinary: true })
+    if (!file.ok) throw new Error('对账单状态筛选导出失败 ' + file.status)
+    const book = new Workbook()
+    await book.xlsx.load(file.data)
+    const sheet = book.worksheets[0]
+    const values = sheet.getSheetValues().slice(2).map(row => [row[1], row[8]])
+    log.assert('导出与列表筛选、排序及状态一致 ' + (names[status] || '全部'),
+      isDeepStrictEqual(values, wanted.map(([number, phase]) => [number, names[phase]])))
+  }
+  const storedAmount = await http.get(base + '&minAmount=1000', { token })
+  log.assert('金额筛选仍按入单时存储值，展示 1500 的 800 元快照不命中',
+    storedAmount.ok && Number(storedAmount.data.data.pagination.total) === 0)
 }
 
 // ── 5. 结算方式快照 ───────────────────────────────────────────────────────────

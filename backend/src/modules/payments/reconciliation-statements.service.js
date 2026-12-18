@@ -423,7 +423,15 @@ async function findAll({
       LEFT JOIN ${table} co ON co.id=cp.order_id WHERE ci.statement_id=s.id AND (co.${column} IS NULL OR co.${column}<>?))))`)
     params.push(id, side, id, side, id)
   }
-  if (status) { conds.push('s.status=?'); params.push(Number(status)) }
+  const filterLiveStatus = [ST.CONFIRMED, ST.SETTLED].includes(Number(status))
+  if (filterLiveStatus) {
+    // 与 realShaped 一致。按原 DECIMAL 汇总比较，超付按已结清处理，零额须有有效明细。
+    // 只有草稿状态始终取自单头，筛选必须在分页前执行，导出和总数复用同一条件。
+    conds.push(`CASE WHEN s.status = 1 THEN 1
+      WHEN agg.matched_item_count > 0 AND agg.real_total >= 0 AND agg.real_paid >= agg.real_total THEN 3
+      ELSE 2 END = ?`)
+    params.push(Number(status))
+  } else if (status) { conds.push('s.status=?'); params.push(Number(status)) }
   const kw = String(keyword || '').trim()
   if (kw) { conds.push('(s.statement_no LIKE ? OR s.party_name LIKE ?)'); params.push(`%${kw}%`, `%${kw}%`) }
   const no = String(statementNo || '').trim()
@@ -436,13 +444,7 @@ async function findAll({
   if (maxAmount !== '' && maxAmount != null) { conds.push('s.total_amount<=?'); params.push(Number(maxAmount)) }
   const where = `WHERE ${conds.join(' AND ')}`
 
-  const [rows] = await conn.query(
-    `SELECT s.*, (SELECT COUNT(*) FROM reconciliation_statement_items i WHERE i.statement_id = s.id) AS item_count,
-            COALESCE(agg.matched_item_count, 0) AS matched_item_count,
-            COALESCE(agg.real_total, 0) AS real_total, COALESCE(agg.real_paid, 0) AS real_paid,
-            COALESCE(agg.pending_payable_count, 0) AS pending_payable_count
-       FROM reconciliation_statements s
-       LEFT JOIN (
+  const aggregate = `LEFT JOIN (
          SELECT i.statement_id,
                 COUNT(*) AS matched_item_count,
                 SUM(r.total_amount) AS real_total,
@@ -451,12 +453,21 @@ async function findAll({
            FROM reconciliation_statement_items i
            JOIN payment_records r ON r.id = i.record_id
           GROUP BY i.statement_id
-       ) agg ON agg.statement_id = s.id
+       ) agg ON agg.statement_id = s.id`
+  const [rows] = await conn.query(
+    `SELECT s.*, (SELECT COUNT(*) FROM reconciliation_statement_items i WHERE i.statement_id = s.id) AS item_count,
+            COALESCE(agg.matched_item_count, 0) AS matched_item_count,
+            COALESCE(agg.real_total, 0) AS real_total, COALESCE(agg.real_paid, 0) AS real_paid,
+            COALESCE(agg.pending_payable_count, 0) AS pending_payable_count
+       FROM reconciliation_statements s
+       ${aggregate}
        ${where}
       ORDER BY s.created_at DESC, s.id DESC LIMIT ? OFFSET ?`,
     [...params, ps, offset],
   )
-  const [[{ total }]] = await conn.query(`SELECT COUNT(*) AS total FROM reconciliation_statements s ${where}`, params)
+  const [[{ total }]] = await conn.query(
+    `SELECT COUNT(*) AS total FROM reconciliation_statements s ${filterLiveStatus ? aggregate : ''} ${where}`, params,
+  )
   // 列表金额改用下属账款实时汇总，与详情(findById 明细 JOIN payment_records)口径统一：退货冲减/分批
   // 补应收会改下属账款 total_amount/paid_amount，但这些路径不触发 refreshSettlement，存储在
   // reconciliation_statements 上的投影会过期，导致列表总额与详情对不上、导出的对账额与系统实时值不符。
