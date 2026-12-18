@@ -1181,8 +1181,10 @@ async function completeInitBatch(batchId, operator, { requestKey, scopeWarehouse
 
     for (const item of items) {
       const itemScans = scansByItem.get(Number(item.id)) || []
+      // 已按商品顺序取得维度锁。领取回执后的旧快照可能漏掉等锁期间提交的上架，
+      // 流水前量必须从当前锁定的行读取，不能把这段增量再计到期初。
       const [[stockBeforeRow]] = await conn.query(
-        'SELECT COALESCE(quantity, 0) AS qty FROM inventory_stock WHERE product_id = ? AND warehouse_id = ?',
+        'SELECT COALESCE(quantity, 0) AS qty FROM inventory_stock WHERE product_id = ? AND warehouse_id = ? FOR UPDATE',
         [item.product_id, batch.warehouse_id],
       )
       const before = roundQty(Number(stockBeforeRow?.qty || 0))

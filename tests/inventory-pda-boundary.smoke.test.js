@@ -135,6 +135,40 @@ async function getStockQty(pool, productId, warehouseId) {
   return rows[0] ? Number(rows[0].quantity) : 0
 }
 
+// 只拦本次期初请求写入回执的时点，不替换任何 SQL 结果。另一连接按真实 PDA 入口上架后再继续。
+async function completeDuringPutaway(key, complete, putaway) {
+  const { pool } = require('../backend/src/config/db')
+  const acquire = pool.getConnection
+  let calls = 0
+  pool.getConnection = async function (...args) {
+    const conn = await acquire.apply(this, args)
+    return new Proxy(conn, {
+      get(target, name) {
+        if (name !== 'query') {
+          const value = target[name]
+          return typeof value === 'function' ? value.bind(target) : value
+        }
+        return async (sql, values, ...rest) => {
+          const result = await target.query(sql, values, ...rest)
+          if (values?.[0] === key && /INSERT INTO operation_requests\b/i.test(sql)) {
+            calls++
+            pool.getConnection = acquire
+            await putaway()
+          }
+          return result
+        }
+      },
+    })
+  }
+  try {
+    const response = await complete()
+    assert.equal(calls, 1, '必须在期初领取原键后、锁库存前完成上架')
+    return response
+  } finally {
+    pool.getConnection = acquire
+  }
+}
+
 async function createBoundPdaHeaders(pool, warehouseId, label, userId) {
   const code = randomRef(`PDA-${label}`).slice(0, 32)
   const secret = 'smoke-pda-secret'
@@ -522,8 +556,8 @@ async function run() {
 
     // ── §7 期初库存导入暂存 → PDA 核实生效 ──
     log.step('§7 验证期初库存导入仅落暂存批，经 PDA 核实复扫后生效')
-    {
-      const prod = await createTestProduct(pool, 'INIT')
+    for (const concurrent of [false, true]) {
+      const prod = await createTestProduct(pool, concurrent ? 'INIT-RACE' : 'INIT')
       const wb = new ExcelJS.Workbook()
       const ws = wb.addWorksheet('库存初始化')
       ws.addRow(['商品编码*（需已存在）', '仓库ID*', '库存数量*'])
@@ -556,7 +590,7 @@ async function run() {
       assert.ok(pendingRes.ok, `查询期初待核批失败: ${JSON.stringify(pendingRes.data)}`)
       const batch = (pendingRes.data.data || []).find(b => b.items?.some(i => Number(i.productId) === Number(prod.id)))
       assert.ok(batch, '未找到刚生成的期初待核批')
-      firstBatchId = batch.id
+      if (!concurrent) firstBatchId = batch.id
 
       const detailRes = await http.get(`/api/import/stock-batches/${batch.id}`, {
         token,
@@ -604,13 +638,32 @@ async function run() {
       })
       assert.ok(erpAppRes.ok, `ERP 确认期初差异失败: ${JSON.stringify(erpAppRes.data)}`)
 
-      const completeRes = await http.post(`/api/import/stock-batches/${batch.id}/complete`, {
+      const key = randomRef('init-complete')
+      const complete = () => http.post(`/api/import/stock-batches/${batch.id}/complete`, {
         token,
-        headers: { ...pdaHeaders(), 'X-Request-Key': randomRef('init-complete') },
+        headers: { ...pdaHeaders(), 'X-Request-Key': key },
         json: {},
       })
+      const inbound = concurrent && await seedStockViaInbound(ctx, token, { product: prod, qtyList: [7] })
+      const completeRes = !concurrent ? await complete() : await completeDuringPutaway(key, complete, async () => {
+        const put = await http.post(`/api/inbound-tasks/${inbound.taskId}/putaway`, {
+          token, headers: pdaHeaders(), json: { containerId: Number(inbound.containers[0].id), locationId: location.id },
+        })
+        assert.equal(put.status, 200)
+        assert.equal(await getStockQty(pool, prod.id, warehouse.id), 7)
+      })
       assert.ok(completeRes.ok, `PDA 完成期初核实入账失败: ${JSON.stringify(completeRes.data)}`)
-      assert.equal(await getStockQty(pool, prod.id, warehouse.id), 12)
+      const before = concurrent ? 7 : 0
+      assert.equal(await getStockQty(pool, prod.id, warehouse.id), before + 12)
+      const replay = await complete()
+      assert.equal(replay.status, 200)
+      assert.deepEqual(replay.data.data, completeRes.data.data)
+      const [logs] = await pool.query(
+        'SELECT before_qty, quantity, after_qty FROM inventory_logs WHERE product_id=? AND warehouse_id=? AND ref_type=? AND ref_id=?',
+        [prod.id, warehouse.id, 'import', batch.id],
+      )
+      assert.deepEqual(logs.map(r => [+r.before_qty, +r.quantity, +r.after_qty]), [[before, 12, before + 12]],
+        '期初流水只计本批净增，不重复计算已提交的同期采购入库')
     }
     log.pass('§7 期初库存导入两段式核实生效通过')
 
