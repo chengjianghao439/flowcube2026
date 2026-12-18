@@ -582,20 +582,65 @@ async function getContainerLogs(containerId, scopeWarehouseIds = null) {
   }))
 }
 
+// 旧入口用 IMP{文件ID}，期初用 INIT-{文件ID}-{仓ID}。仅拒绝已知格式的明确矛盾，
+// 保留旧导入有文件 ID 但无号或自定义旧号的记录。
+function isImportFile(row) {
+  if (row.sourceRefType !== 'import' || /^INIT-[1-9]\d*-[1-9]\d*$/.test(row.sourceRefNo)) return false
+  const match = /^IMP([1-9]\d*)$/.exec(row.sourceRefNo)
+  return !match || match[1] === String(row.sourceRefId)
+}
+
+// 期初与旧导入的 ID 来自不同表。期初还须逐箱核对建标记录，不能复用同批其他箱的证明。
+function traceDocumentKey(row) {
+  if (row.sourceType === 'import' && !isImportFile(row)) return `import:box:${row.containerId}`
+  return `${row.sourceType || 'unknown'}:${row.sourceRefId ?? 'null'}`
+}
+
+async function resolveStockInitDocuments(boxes, productId, scopeWarehouseIds, result) {
+  const scope = scopeFilter(scopeWarehouseIds, 'b.warehouse_id')
+  const batchIds = [...new Set(Array.from(boxes.values(), r => Number(r.sourceRefId)))]
+  const [rows] = await pool.query(
+    `SELECT b.id, b.batch_no, s.container_id, s.barcode
+       FROM stock_init_batches b
+       JOIN stock_init_items i ON i.batch_id = b.id AND i.product_id = ?
+       JOIN stock_init_scans s ON s.batch_id = b.id AND s.item_id = i.id
+      WHERE b.id IN (?) AND b.status = 3 AND b.deleted_at IS NULL
+        AND s.container_id IN (?) AND s.entry_type = 'new_container' AND s.label_confirmed_at IS NOT NULL${scope.sql}`,
+    [productId, batchIds, [...boxes.keys()], ...scope.params],
+  )
+  for (const r of rows) {
+    const box = boxes.get(Number(r.container_id))
+    if (!box || Number(box.sourceRefId) !== Number(r.id) || box.sourceRefNo !== r.batch_no || box.barcode !== r.barcode) continue
+    result.set(traceDocumentKey(box), { kind: 'stock_init', id: r.id, no: r.batch_no })
+  }
+}
+
 /**
  * 批量解析容器来源文档（避免 N+1 查询）
  */
-async function resolveSourceDocumentsBatch(items, scopeWarehouseIds = null) {
+async function resolveSourceDocumentsBatch(items, productId, scopeWarehouseIds) {
   const result = new Map()
   if (!items.length) return result
 
-  // 按 sourceType 分组收集 ID
-  const byType = new Map()
-  for (const { sourceType, sourceRefId } of items) {
+  const byType = new Map(), initBoxes = new Map()
+  for (const item of items) {
+    const { sourceType, sourceRefId, sourceRefType } = item
     const rid = Number(sourceRefId)
     if (!Number.isFinite(rid) || rid <= 0 || !sourceType) continue
+    if (sourceType === 'import' && !isImportFile(item)) {
+      if (sourceRefType === 'stock_init' && item.sourceRefNo) initBoxes.set(Number(item.containerId), item)
+      continue
+    }
     if (!byType.has(sourceType)) byType.set(sourceType, new Set())
     byType.get(sourceType).add(rid)
+  }
+
+  if (initBoxes.size) {
+    try {
+      await resolveStockInitDocuments(initBoxes, productId, scopeWarehouseIds, result)
+    } catch (e) {
+      if (e.code !== 'ER_NO_SUCH_TABLE') throw e
+    }
   }
 
   const queries = {
@@ -721,7 +766,9 @@ async function traceByProductId(productId, {
   const rows = sourceRefId != null && sourceRefId !== '' ? visible.filter(r => r.sourceRefId != null) : visible
   const summaryMap = new Map()
   for (const r of rows) {
-    const k = `${r.sourceType || 'unknown'}:${r.sourceRefId ?? 'null'}`
+    const k = r.sourceType === 'import'
+      ? JSON.stringify([r.sourceType, r.sourceRefType, r.sourceRefId, r.sourceRefNo])
+      : traceDocumentKey(r)
     const prev = summaryMap.get(k) || {
       sourceType: r.sourceType,
       sourceRefId: r.sourceRefId,
@@ -735,20 +782,9 @@ async function traceByProductId(productId, {
   }
 
   const chains = []
-  // 按来源类型分组，批量解析文档（避免 N+1）
-  const grouped = new Map()
+  const docMap = await resolveSourceDocumentsBatch(rows, productId, scopeWarehouseIds)
   for (const r of rows) {
-    const st = r.sourceType || 'unknown'
-    const sri = r.sourceRefId ?? 'null'
-    if (!r.sourceRefId || !Number.isFinite(Number(r.sourceRefId))) continue
-    const key = `${st}:${sri}`
-    if (!grouped.has(key)) grouped.set(key, { sourceType: st, sourceRefId: sri })
-  }
-  const docMap = await resolveSourceDocumentsBatch([...grouped.values()], scopeWarehouseIds)
-
-  for (const r of rows) {
-    const key = `${r.sourceType || 'unknown'}:${r.sourceRefId ?? 'null'}`
-    const doc = docMap.get(key) || null
+    const doc = docMap.get(traceDocumentKey(r)) || null
     chains.push({
       container: {
         containerId: r.containerId,
