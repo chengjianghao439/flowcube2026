@@ -482,21 +482,23 @@ async function findTransactions({ accountId, page = 1, pageSize = 50, bizType = 
  * 与 inventory/check-consistency 同一个用途——缓存必须能被验证，否则不敢信。
  */
 async function checkConsistency() {
+  // 四位定点数先在数据库内相加、比较，避免大额账户加减一分的浮点误差。
+  const expected = 'a.opening_balance + COALESCE(SUM(CASE WHEN t.direction=1 THEN t.amount ELSE -t.amount END), 0)'
   const [rows] = await pool.query(
-    `SELECT a.id, a.code, a.name, a.opening_balance, a.current_balance,
-            COALESCE(SUM(CASE WHEN t.direction=1 THEN t.amount ELSE -t.amount END), 0) AS delta
+    `SELECT a.id, a.code, a.name, a.current_balance,
+            ${expected} AS expected, a.current_balance <> (${expected}) AS differs
        FROM finance_accounts a
        LEFT JOIN finance_account_transactions t ON t.account_id = a.id
       WHERE a.deleted_at IS NULL
       GROUP BY a.id`,
   )
   const mismatches = rows
+    .filter(r => Number(r.differs) === 1)
     .map(r => ({
       id: Number(r.id), code: r.code, name: r.name,
       recorded: Number(r.current_balance),
-      expected: Number(r.opening_balance) + Number(r.delta),
+      expected: Number(r.expected),
     }))
-    .filter(r => Math.abs(r.recorded - r.expected) > 1e-6)
   return { checked: rows.length, mismatchCount: mismatches.length, mismatches }
 }
 

@@ -209,6 +209,25 @@ async function scenarioFundCreation({ http, pool, warehouseToken, warehouseUser 
   log.assert('最大合法金额允许，转入余额超限时两侧均未写入且可确认失败', max.status === 201 && over.status === 400
     && (await status('finance.transfer.create', overflowKey)).data.data?.status === 'failed'
     && Number((await getAccount(pool, from.id)).current_balance) === 300)
+  const largeAccounts = []
+  for (const [openingBalance, direction, expected] of [
+    [100000000000.01, 1, '100000000000.0200'],
+    [100000000000.02, 2, '100000000000.0100'],
+  ]) {
+    const opened = await post('accounts', { ...opening, name: randomRef('大额核对'), openingBalance }, randomRef('large'))
+    const accountId = opened.data.data.id
+    const movement = await post('other-transactions', {
+      ...other, accountId, direction, amount: 0.01, counterpartAccountCode: direction === 1 ? '银行利息' : '手续费',
+    }, randomRef('cent'))
+    const [row] = await dbQuery(pool, 'SELECT CAST(current_balance AS CHAR) AS balance FROM finance_accounts WHERE id=?', [accountId])
+    log.assert(`大额账户${direction === 1 ? '收入' : '支出'}一分按原值记账`,
+      opened.status === 201 && movement.status === 201 && row.balance === expected)
+    largeAccounts.push(accountId)
+  }
+  const afterCents = await http.get('/api/finance/accounts/consistency', { token })
+  log.assert('余额自检不会把大额账户的分位加减当作账实差异', afterCents.ok
+    && afterCents.data.data.checked >= largeAccounts.length
+    && !afterCents.data.data.mismatches.some(r => largeAccounts.includes(r.id)))
   const noAccessKey = randomRef('revoked')
   await pool.query('INSERT INTO operation_requests (request_key,action,user_id,status,response_json) VALUES (?,?,?,1,?)',
     [noAccessKey, 'finance.other.create', warehouseUser.id, JSON.stringify(txn)])
@@ -266,6 +285,12 @@ async function scenarioAccountProjection(ctx, log, token) {
     consistency.ok && Number(consistency.data?.data?.mismatchCount) === 0,
     JSON.stringify(consistency.data?.data || null))
 
+  // 仅改本测试账户的投影。自检仍须识别小于一分的历史差异，不能放宽阈值。
+  await pool.query('UPDATE finance_accounts SET current_balance=1300.0001 WHERE id=?', [accountId])
+  const fractional = await http.get('/api/finance/accounts/consistency', { token })
+  log.assert('自检能识别四位金额最小单位的差异', fractional.ok && fractional.data.data.mismatches.some(
+    r => r.id === accountId && r.recorded === 1300.0001 && r.expected === 1300,
+  ))
   // ★ 投影的硬证明：把缓存列篡改成错值，再走一笔真实业务，余额必须被全量重算回来。
   // 若实现是「读余额→加减→写回」，错值会被继承下去（1300→9999→10299）。
   await pool.query('UPDATE finance_accounts SET current_balance=9999 WHERE id=?', [accountId])
