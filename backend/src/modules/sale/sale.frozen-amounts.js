@@ -105,10 +105,10 @@ function readFrozenAmounts(row) {
   }
 }
 
-function viewFrozenAmounts(row) {
+function viewFrozenAmounts(row, { adjustedOnly = false } = {}) {
   try {
     const amounts = readFrozenAmounts(row)
-    if (!amounts) return {}
+    if (!amounts || (adjustedOnly && !amounts.adjusted)) return {}
     return {
       frozenNetAmount: cashNumber(amounts.targetCents),
       shippedNetAmount: cashNumber(amounts.earnedCents),

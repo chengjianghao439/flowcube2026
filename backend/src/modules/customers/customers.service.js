@@ -2,6 +2,7 @@ const { pool } = require('../../config/db')
 const AppError = require('../../utils/AppError')
 const { generateMasterCode } = require('../../utils/codeGenerator')
 const { getCustomerCreditUsed } = require('../../utils/creditExposure')
+const { frozenAmountJoin, frozenAmountColumns, viewFrozenAmounts } = require('../sale/sale.frozen-amounts')
 const { normalizePagination } = require('../../utils/pagination')
 const { normalizePartyProfile } = require('../../utils/partyProfile')
 const { scopeFilter } = require('../../utils/warehouseScope')
@@ -166,8 +167,9 @@ async function getPerformance(id, scopeWarehouseIds = null) {
               ) THEN 'partial_ship_closed'
               ELSE so.closed_reason
             END AS closed_reason,
-            GREATEST(0, so.total_amount - COALESCE(so.discount_amount, 0)) AS net_amount
-       FROM sale_orders so
+            GREATEST(0, so.total_amount - COALESCE(so.discount_amount, 0)) AS net_amount,
+            ${frozenAmountColumns('so', { adjustedOnly: true })}
+       FROM sale_orders so ${frozenAmountJoin()}
       WHERE so.customer_id = ? AND so.deleted_at IS NULL AND so.status IN (2, 3, 4, 6)${soScope.sql}
       ORDER BY so.created_at DESC, so.id DESC`,
     [id, ...soScope.params],
@@ -202,7 +204,8 @@ async function getPerformance(id, scopeWarehouseIds = null) {
   for (const r of soRows) {
     const status = Number(r.status)
     const closedReason = r.closed_reason || null
-    const netAmount = Math.round(Number(r.net_amount || 0) * 100) / 100
+    const netAmount = viewFrozenAmounts(r, { adjustedOnly: true }).frozenNetAmount
+      ?? Math.round(Number(r.net_amount || 0) * 100) / 100
     totalOrderAmount += netAmount
     if (status === 4) completedCount += 1
     if (closedReason === 'partial_ship_closed' || closedReason === 'partial_ship_close') partialCloseCount += 1

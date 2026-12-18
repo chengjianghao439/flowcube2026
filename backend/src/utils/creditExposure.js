@@ -109,4 +109,39 @@ async function getCustomerCreditUsedForOrders(db, orders) {
   }))
 }
 
-module.exports = { getCustomerCreditUsed, getCustomerCreditUsedForOrders, getSaleCreditExposure }
+// 一次读取有授信额度的客户。应收与预收已按客户汇总，每户只取一次；在途逐单按同一冻结依据计入。
+// 合计后再判断是否超限，避免把原单头推算未超限、实际已超限的客户提前过滤掉。
+async function getCreditWarningRows(conn) {
+  const [rows] = await conn.query(
+    `SELECT c.id, c.name, c.credit_limit,
+            COALESCE(a.used_receivable, 0) - COALESCE(adv.advance_credit, 0) AS used,
+            b.order_id, b.used_open, b._frozenAmount
+     FROM sale_customers c
+     LEFT JOIN (
+        SELECT COALESCE(so.customer_id, pr.party_id) AS customer_id, SUM(pr.balance) AS used_receivable
+        FROM payment_records pr LEFT JOIN sale_orders so ON so.id=pr.order_id
+        WHERE pr.type=2 AND pr.status IN (1,2) AND COALESCE(so.customer_id, pr.party_id) IS NOT NULL
+        GROUP BY COALESCE(so.customer_id, pr.party_id)
+     ) a ON a.customer_id = c.id
+     LEFT JOIN (${openOrders}) b ON b.customer_id = c.id
+     LEFT JOIN (
+        SELECT party_id AS customer_id, SUM(balance) AS advance_credit
+        FROM payment_receipts
+        WHERE type=2 AND deleted_at IS NULL AND balance > 0 AND party_id IS NOT NULL
+        GROUP BY party_id
+     ) adv ON adv.customer_id = c.id
+     WHERE c.deleted_at IS NULL AND c.credit_limit IS NOT NULL AND c.credit_limit > 0`,
+  )
+  const customers = new Map()
+  for (const row of rows) {
+    const id = Number(row.id)
+    if (!customers.has(id)) {
+      customers.set(id, { id, name: row.name, credit_limit: row.credit_limit, units: exposureUnits(row.used) })
+    }
+    if (row.order_id != null) customers.get(id).units += openUnits(readFrozenAmounts(row), row.used_open)
+  }
+  return [...customers.values()].filter(c => c.units > 0n).map(({ id, name, credit_limit, units }) =>
+    ({ id, name, credit_limit, used: usedAmount(units) }))
+}
+
+module.exports = { getCustomerCreditUsed, getCustomerCreditUsedForOrders, getSaleCreditExposure, getCreditWarningRows }

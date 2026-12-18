@@ -100,6 +100,58 @@ async function verifyReturnRevenue({ pool, customer, warehouse, product, order, 
   }
 }
 
+async function verifyAdjustedSale({ pool, warehouse, product, order, day, log, near }) {
+  const customers = require('../backend/src/modules/customers/customers.service')
+  const dashboard = require('../backend/src/modules/dashboard/dashboard.service')
+  const [[line]] = await pool.query('SELECT id FROM sale_order_items WHERE order_id=?', [order])
+  const [customer] = await pool.query("INSERT INTO sale_customers (code,name,credit_limit) VALUES (?,'折扣测试',177.20)",
+    [randomRef('FR')])
+  const id = customer.insertId
+  try {
+    // 10 件折 3 元，首发 6 件后改为 9 件。原价与原折扣仍在单头，实际每件 19.70 元。
+    await pool.query("UPDATE sale_orders SET customer_id=?,customer_name='折扣测试',sale_date=?,cash_policy='cash-cents-v1' WHERE id=?",
+      [id, day, order])
+    await pool.query('UPDATE sale_order_items SET shipped_qty=6 WHERE id=?', [line.id])
+    const source = { version: 2, items: [{ id: line.id, productId: product, warehouseId: warehouse,
+      quantity: '10.00', unitPrice: '20.00000000', amount: '200.00', unit: '个' }] }
+    await pool.query(`INSERT INTO sale_ordinary_return_bases
+      (order_id,gross_basis,discount_basis,net_basis,source_snapshot,basis_origin)
+      VALUES (?,200,3,197,?,'first_real_ship')`, [order, JSON.stringify(source)])
+    await pool.query(`INSERT INTO payment_records (type,order_id,order_no,party_name,total_amount,paid_amount,balance,status)
+      SELECT 2,id,order_no,customer_name,118.20,0,118.20,1 FROM sale_orders WHERE id=?`, [order])
+    const history = await customers.getPerformance(id, [warehouse])
+    log.assert('客户履约汇总及最近订单都用当前原行预算的成交净额', near(history.totalOrderAmount, 177.30)
+      && near(history.recentOrders[0]?.netAmount, 177.30) && near(history.unpaidReceivableAmount, 118.20))
+    const warning = await dashboard.getCreditWarning({ page: 1, pageSize: 100 })
+    const hit = warning.list.find(row => row.customerId === id)
+    log.assert('未发用信59.10与已发118.20合计177.30，先按实际用信筛出超限客户再分页', hit?.over && near(hit.used, 177.30))
+    const check = async (label, net, cost) => {
+      const scopeWarehouseIds = [warehouse]
+      const p = await reportsSvc.profitAnalysis({ startDate: day, endDate: day, scopeWarehouseIds })
+      const k = await reportsSvc.kpiMetrics({ period: day.slice(0, 7), months: 1, scopeWarehouseIds })
+      const sku = p.products.find(row => row.id === product)
+      log.assert(label + '利润汇总、订单、商品按同一份已发预算计算',
+        near(p.summary.saleAmount, net) && near(p.saleOrders[0]?.totalAmount, net) && near(sku?.revenueAmount, net)
+        && near(sku?.costAmount, cost) && near(sku?.grossProfit, net - cost))
+      log.assert(label + '按业务月计算的指标、趋势和分仓金额一致',
+        near(k.metrics.find(row => row.key === 'gmv')?.current, net) && near(k.trend[0]?.gmv, net)
+        && near(k.byWarehouse[0]?.gmv, net) && near(k.byWarehouse[0]?.grossProfit, net - cost))
+      log.assert(label + '接口不返回冻结快照和内部列', !/source_snapshot|_frozenAmount|gross_basis/.test(
+        JSON.stringify([history, warning, p, k])))
+    }
+    await check('分批改单后', 118.20, 60)
+    await pool.query('UPDATE sale_order_items SET shipped_qty=9 WHERE id=?', [line.id])
+    await pool.query('UPDATE sale_orders SET status=4 WHERE id=?', [order])
+    await check('整单交付后', 177.30, 90)
+  } finally {
+    await pool.query('DELETE FROM payment_records WHERE type=2 AND order_id=?', [order])
+    await pool.query('DELETE FROM sale_ordinary_return_bases WHERE order_id=?', [order])
+    await pool.query('DELETE FROM sale_order_items WHERE order_id=?', [order])
+    await pool.query('DELETE FROM sale_orders WHERE id=?', [order])
+    await pool.query('DELETE FROM sale_customers WHERE id=?', [id])
+  }
+}
+
 // 利润库存用专属仓库做精确断言；每次只清理本函数创建的 ID。
 async function verifyProfitAnalysis(ctx, log) {
   const { pool, customer } = ctx
@@ -194,6 +246,9 @@ async function verifyProfitAnalysis(ctx, log) {
     const { getProfitAnalysisExportPayload } = require('../backend/src/modules/export/export.service')
     const exported = await getProfitAnalysisExportPayload(params)
     log.assert('导出复用折后毛利与授权仓库存口径', exported.sheets[0].rows.some(r => r.totalAmount === '270.00' && r.grossProfit === '240.00') && exported.sheets[2].rows.length === 30 && exported.sheets[3].rows.every(r => r.currentQty === '1.00'))
+    const adjustedDay = '2040-07-17'
+    await verifyAdjustedSale({ pool, warehouse: a, product: products[4], day: adjustedDay, log, near,
+      order: await addOrder(180, 3, [[4, 9, 180, 10]], { date: adjustedDay, status: 3 }) })
     const returnDay = '2040-06-17'
     await verifyReturnRevenue({ pool, customer, warehouse: a, product: products[3], day: returnDay, log, near,
       order: await addOrder(200, 3, [[3, 10, 200, 10]], { date: returnDay }) })
