@@ -64,6 +64,94 @@ test('real DB: concurrent plan generation, conversion and cancellation preserve 
   }
 })
 
+test('计划生成后按当前可见仓计数并筛选调拨候选、转单参考价与采购跳转', async () => {
+  const prefix = 'PS' + crypto.randomBytes(5).toString('hex')
+  const warehouses = []
+  for (const code of ['A', 'B', 'C']) {
+    warehouses.push(await insert('INSERT INTO inventory_warehouses(code,name) VALUES(?,?)', [prefix + code, prefix + code]))
+  }
+  const [a, b, c] = warehouses
+  const operator = { userId: 1, realName: '合成采购员', roleId: 1, warehouseIds: warehouses }
+  const supplierId = await insert('INSERT INTO supply_suppliers(code,name) VALUES(?,?)', [prefix, prefix])
+  const product = cost => insert('INSERT INTO product_items(code,name,unit,supplier_id,cost_price) VALUES(?,?,?,?,?)',
+    [prefix + cost, prefix, '件', supplierId, cost])
+  const p1 = await product(3), p2 = await product(4)
+  await insert("INSERT INTO product_units(product_id,unit_name,conversion_rate) VALUES(?,'箱',2)", [p1])
+  await policies.savePolicy({ productId: p1, supplierId, entryUnit: '箱', packMultiple: 1, minimumOrderQty: 0 })
+  for (const [w, p] of [[a, p1], [a, p2], [c, p1]]) {
+    const sale = await insert('INSERT INTO sale_orders(order_no,customer_id,customer_name,warehouse_id,warehouse_name,operator_id,operator_name) VALUES(?,1,?,?,?,1,?)',
+      [prefix + w + '-' + p, prefix, w, prefix, prefix])
+    await insert('INSERT INTO sale_order_items(order_id,product_id,product_code,product_name,unit,quantity,warehouse_id) VALUES(?,?,?,?,?,10,?)',
+      [sale, p, prefix, prefix, '件', w])
+  }
+  const conn = await pool.getConnection()
+  try {
+    await conn.beginTransaction()
+    await containers.lockStockDimension(conn, p1, b)
+    await containers.createContainer(conn, { productId: p1, warehouseId: b, initialQty: 20, unit: '件', sourceType: 'transfer', sourceRefId: 1 })
+    await containers.syncStockFromContainers(conn, p1, b)
+    await conn.commit()
+  } catch (e) { await conn.rollback(); throw e } finally { conn.release() }
+  for (const [w, p, price] of [[a, p1, 8], [b, p1, 91.25], [b, p2, 85]]) {
+    const id = await insert('INSERT INTO purchase_orders(order_no,supplier_id,supplier_name,warehouse_id,warehouse_name,status,operator_id,operator_name,total_amount) VALUES(?,?,?,?,?,3,1,?,?)',
+      [prefix + price, supplierId, prefix, w, prefix, prefix, price])
+    await insert('INSERT INTO purchase_order_items(order_id,product_id,product_code,product_name,unit,quantity,unit_price,amount) VALUES(?,?,?,?,?,1,?,?)',
+      [id, p, prefix, prefix, '件', price, price])
+  }
+  const made = await plan.generatePlan({ scopeWarehouseIds: warehouses, operator, requestKey: prefix + '-plan' })
+  assert.equal(made.itemCount, 3)
+  const view = async (scopeWarehouseIds, count, candidates) => {
+    const detail = await plan.getPlan(made.id, scopeWarehouseIds)
+    const list = await plan.listPlans({ keyword: made.code, status: 1, scopeWarehouseIds })
+    assert.equal(list.pagination.total, 1)
+    assert.equal(list.list[0].itemCount, count)
+    assert.equal(detail.itemCount, count)
+    assert.equal(detail.items.length, count)
+    for (const item of detail.items.filter(i => i.productId === p1)) {
+      assert.deepEqual(item.supplySnapshot.transferCandidates.map(v => v.warehouseId), candidates)
+      assert.deepEqual(item.currentSupply.transferCandidates.map(v => v.warehouseId), candidates)
+    }
+    return detail.items
+  }
+  const items = await view([a], 2, [])
+  const secondary = await view([b, c], 1, [b])
+  await view([c], 1, [])
+  await view(null, 3, [b])
+  await assert.rejects(plan.getPlan(made.id, []), { statusCode: 403 })
+  assert.equal((await plan.listPlans({ keyword: made.code, scopeWarehouseIds: [] })).pagination.total, 0)
+  const convert = async (rows, scopeWarehouseIds, key) => {
+    const result = await plan.convert(made.id, { itemIds: rows.map(r => r.id), operator, scopeWarehouseIds, requestKey: prefix + key })
+    const id = result.createdOrders[0].purchaseOrderId
+    const [lines] = await pool.query('SELECT product_id,entry_unit,entry_qty,quantity,unit_price FROM purchase_order_items WHERE order_id=? ORDER BY product_id', [id])
+    return { id, lines }
+  }
+  const first = await convert(items, [a], '-a')
+  assert.deepEqual(first.lines.map(r => [r.entry_unit, Number(r.entry_qty), Number(r.unit_price)]), [['箱', 5, 8], ['件', 10, 4]])
+  const second = await convert(secondary, [b, c], '-c')
+  assert.equal(Number(second.lines[0].unit_price), 91.25)
+  // 正常编辑草稿换仓。保留计划行，不能用旧行的仓库代替当前采购单的仓库。
+  await purchase.update(first.id, {
+    supplierId, supplierName: prefix, warehouseId: b, warehouseName: prefix + 'B', scopeWarehouseIds: [a, b],
+    items: first.lines.map(r => ({ productId: r.product_id, productCode: prefix, productName: prefix,
+      unit: '件', quantity: Number(r.quantity), unitPrice: Number(r.unit_price) })),
+  })
+  for (const scope of [[a], [a, b], null]) {
+    const detail = await plan.getPlan(made.id, scope)
+    const rows = detail.items.filter(i => i.warehouseId === a)
+    assert.equal(rows.length, 2)
+    for (const row of rows) {
+      assert.equal(row.status, 2)
+      if (scope && !scope.includes(b)) {
+        assert.equal(row.purchaseOrderId, null)
+        assert.equal(row.purchaseOrderNo, null)
+      } else {
+        assert.equal(row.purchaseOrderId, first.id)
+        assert.ok(row.purchaseOrderNo)
+      }
+    }
+  }
+})
+
 test('real DB: ACTIVE projection ignores cache drift and scope protects transfer candidate quantities', async () => {
   const suffix = 'PA' + crypto.randomBytes(5).toString('hex')
   const wh = []

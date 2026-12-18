@@ -24,13 +24,22 @@ function fmtPlan(r) {
     horizonDays: Number(r.horizon_days), forecastMethod: r.forecast_method, forecastWindow: Number(r.forecast_window),
     defaultLeadTime: Number(r.default_lead_time),
     status: Number(r.status), statusName: PLAN_STATUS_NAME[Number(r.status)] || '',
-    itemCount: Number(r.item_count),
+    itemCount: Number(r.visible_item_count ?? r.item_count),
     operatorId: Number(r.operator_id), operatorName: r.operator_name || null,
     remark: r.remark || null, createdAt: r.created_at, updatedAt: r.updated_at,
   }
 }
 
-function fmtItem(r) {
+function visibleSupplySnapshot(raw, warehouses) {
+  const snapshot = typeof raw === 'string' ? JSON.parse(raw) : raw
+  if (!snapshot) return null
+  if (!warehouses || snapshot.transferCandidates == null) return snapshot
+  // 候选来源仓是按制单人当时的范围保存的，不能直接交给今天的查看人。
+  const candidates = Array.isArray(snapshot.transferCandidates) ? snapshot.transferCandidates : []
+  return { ...snapshot, transferCandidates: candidates.filter(c => warehouses.has(Number(c?.warehouseId))) }
+}
+
+function fmtItem(r, warehouses) {
   return {
     id: Number(r.id), planId: Number(r.plan_id),
     productId: Number(r.product_id), productCode: r.product_code, productName: r.product_name, unit: r.unit,
@@ -41,8 +50,8 @@ function fmtItem(r) {
     available: Number(r.available), inTransit: Number(r.in_transit), leadTimeDays: Number(r.lead_time_days),
     suggestedQty: Number(r.suggested_qty), adjustedQty: Number(r.adjusted_qty),
     expectedArrival: r.expected_arrival instanceof Date ? beijingTodayYmd(r.expected_arrival) : r.expected_arrival, status: Number(r.status), statusName: ITEM_STATUS_NAME[Number(r.status)] || '',
-    supplySnapshot: typeof r.supply_snapshot === 'string' ? JSON.parse(r.supply_snapshot) : (r.supply_snapshot || null),
-    purchaseOrderId: r.purchase_order_id != null ? Number(r.purchase_order_id) : null,
+    supplySnapshot: visibleSupplySnapshot(r.supply_snapshot, warehouses),
+    purchaseOrderId: r.visible_purchase_id != null ? Number(r.visible_purchase_id) : null,
     purchaseOrderNo: r.purchase_order_no || null,
   }
 }
@@ -152,9 +161,12 @@ async function listPlans({ page = 1, pageSize = 20, keyword = '', status = null,
   }
   const where = conds.join(' AND ')
   const { pageSize: ps, offset } = normalizePagination({ page, pageSize })
+  const visibleCount = scope.sql
+    ? `, (SELECT COUNT(*) FROM procurement_plan_items ppi WHERE ppi.plan_id=pp.id${scope.sql}) AS visible_item_count`
+    : ''
   const [rows] = await pool.query(
-    `SELECT * FROM procurement_plans pp WHERE ${where} ORDER BY pp.id DESC LIMIT ? OFFSET ?`,
-    [...params, ps, offset],
+    `SELECT pp.*${visibleCount} FROM procurement_plans pp WHERE ${where} ORDER BY pp.id DESC LIMIT ? OFFSET ?`,
+    [...scope.params, ...params, ps, offset],
   )
   const [[{ total }]] = await pool.query(`SELECT COUNT(*) AS total FROM procurement_plans pp WHERE ${where}`, params)
   return { list: rows.map(fmtPlan), pagination: { page: Number(page), pageSize: ps, total: Number(total) } }
@@ -165,15 +177,17 @@ async function getPlan(id, scopeWarehouseIds = null, { canSale = false } = {}) {
   if (!plan) throw new AppError('采购计划不存在', 404)
   // 明细按数据权限过滤（跨仓计划里，限权用户只看自己仓的行）
   const scope = scopeFilter(scopeWarehouseIds, 'ppi.warehouse_id')
+  const warehouses = Array.isArray(scopeWarehouseIds) ? new Set(scopeWarehouseIds.map(Number)) : null
+  const purchaseScope = scopeFilter(scopeWarehouseIds, 'po.warehouse_id')
   const [items] = await pool.query(
-    `SELECT ppi.*, po.order_no AS purchase_order_no, p.article_number, p.spec, p.color, pol.entry_unit AS policy_entry_unit, COALESCE(pol.pack_multiple,0) AS policy_pack, COALESCE(pol.minimum_order_qty,0) AS policy_minimum, COALESCE(CASE WHEN pol.entry_unit=p.unit THEN 1 ELSE pu.conversion_rate END,1) AS policy_rate
+    `SELECT ppi.*, po.id AS visible_purchase_id, po.order_no AS purchase_order_no, p.article_number, p.spec, p.color, pol.entry_unit AS policy_entry_unit, COALESCE(pol.pack_multiple,0) AS policy_pack, COALESCE(pol.minimum_order_qty,0) AS policy_minimum, COALESCE(CASE WHEN pol.entry_unit=p.unit THEN 1 ELSE pu.conversion_rate END,1) AS policy_rate
        FROM procurement_plan_items ppi
        JOIN product_items p ON p.id = ppi.product_id
-       LEFT JOIN purchase_orders po ON po.id = ppi.purchase_order_id AND po.deleted_at IS NULL
+       LEFT JOIN purchase_orders po ON po.id = ppi.purchase_order_id AND po.deleted_at IS NULL${purchaseScope.sql}
        LEFT JOIN supplier_product_purchase_policies pol ON pol.product_id=ppi.product_id AND pol.supplier_id=ppi.supplier_id
        LEFT JOIN product_units pu ON pu.product_id=ppi.product_id AND pu.unit_name=pol.entry_unit
       WHERE ppi.plan_id = ?${scope.sql} ORDER BY ppi.suggested_qty DESC, ppi.id`,
-    [id, ...scope.params],
+    [...purchaseScope.params, id, ...scope.params],
   )
   if (!items.length && scopeWarehouseIds !== null) throw new AppError('无权查看该采购计划', 403)
   const itemIds = items.map(i => Number(i.id))
@@ -204,11 +218,11 @@ async function getPlan(id, scopeWarehouseIds = null, { canSale = false } = {}) {
   }
   const { list: live } = await getProcurementPlan({ window: plan.forecast_window, horizon: plan.horizon_days, defaultLeadTime: plan.default_lead_time, forecastMethod: plan.forecast_method, scopeWarehouseIds, excludePlanItemIds: items.filter(i => Number(i.status) === 1).map(i => Number(i.id)), includeAll: true })
   const liveMap = new Map(live.map(r => [r.id, r]))
-  return { ...fmtPlan(plan), items: items.map(r => {
+  return { ...fmtPlan({ ...plan, visible_item_count: items.length }), items: items.map(r => {
     const current = liveMap.get(`${r.product_id}-${r.warehouse_id}`)
     const packMultiple = Number(r.policy_pack) * Number(r.policy_rate), minimumOrderQty = Number(r.policy_minimum) * Number(r.policy_rate)
     const suggestedQty = roundPurchase(current?.netRequirement || 0, packMultiple, minimumOrderQty)
-    return { ...fmtItem(r), demandSales: demandLinksByItem.get(Number(r.id)) || [], currentSupply: current ? { ...current, supplierId: r.supplier_id, supplierName: r.supplier_name, entryUnit: r.policy_entry_unit || r.unit, conversionRate: Number(r.policy_rate), packMultiple, minimumOrderQty, suggestedQty, excessQty: Math.round((suggestedQty - current.netRequirement) * 100) / 100 } : null }
+    return { ...fmtItem(r, warehouses), demandSales: demandLinksByItem.get(Number(r.id)) || [], currentSupply: current ? { ...current, supplierId: r.supplier_id, supplierName: r.supplier_name, entryUnit: r.policy_entry_unit || r.unit, conversionRate: Number(r.policy_rate), packMultiple, minimumOrderQty, suggestedQty, excessQty: Math.round((suggestedQty - current.netRequirement) * 100) / 100 } : null }
   }) }
 }
 
@@ -336,7 +350,8 @@ async function convert(planId, { itemIds, target = 'purchase', operator, request
       const [supplierId, warehouseId] = key.split(':').map(Number)
       const first = groupItems[0]
       const groupProductIds = [...new Set(groupItems.map(it => Number(it.product_id)))]
-      // 预填参考价（优先同供应商最近有效采购单基本单价，次选商品成本价）与供应商默认采购单位，
+      const historyScope = scopeFilter(scopeWarehouseIds, 'po2.warehouse_id')
+      // 先按可见仓筛选，再在每个商品内取最近有效采购基本单价。无历史时回退到成本价，
       // 避免转出 0 元草稿误提交绕过审批，同时保留供应商包装单位体验。
       const [historyRows] = await conn.query(
         `SELECT poi.product_id, poi.unit_price
@@ -346,10 +361,10 @@ async function convert(planId, { itemIds, target = 'purchase', operator, request
                FROM purchase_order_items poi2
                JOIN purchase_orders po2 ON po2.id = poi2.order_id
               WHERE po2.deleted_at IS NULL AND po2.supplier_id = ? AND po2.status NOT IN (1, 4)
-                AND poi2.product_id IN (?) AND poi2.unit_price > 0
+                AND poi2.product_id IN (?) AND poi2.unit_price > 0${historyScope.sql}
            ) poi
           WHERE poi.rn = 1`,
-        [supplierId, groupProductIds],
+        [supplierId, groupProductIds, ...historyScope.params],
       )
       const [productRows] = await conn.query(
         'SELECT id, cost_price, allow_decimal_qty FROM product_items WHERE id IN (?)',
