@@ -5,7 +5,7 @@
  * 从 sale.service.js 拆出以降低主服务复杂度，保持原有状态机、单头只读、锁序与幂等契约 100% 一致。
  */
 
-const { cashNumber, sumCashCents, roundCashCents } = require('../../utils/cashMoney')
+const { cashNumber, sumCashCents, productCents } = require('../../utils/cashMoney')
 const handlingGuards = require('../disposal/disposal.handling.target-guards')
 const commercialDispatch = require('./sale.commercial-dispatch')
 const commercialStore = require('./sale.commercial-store')
@@ -21,6 +21,7 @@ const { lockStockDimensions } = require('../../engine/containerEngine')
 const { generateDailyCode } = require('../../utils/codeGenerator')
 const { round2 } = require('../../utils/unitConversion')
 const { normalizeFixedSaleItems, originalSaleItems } = require('./sale.shipping-quantity')
+const { assertFrozenAdjustment } = require('./sale.ordinary-return-money')
 const { lockStatusRow, compareAndSetStatus } = require('../../utils/statusTransition')
 const { getCustomerCreditUsed } = require('../../utils/creditExposure')
 const { assertStatusAction } = require('../../constants/documentStatusRules')
@@ -317,11 +318,13 @@ function planSingleTaskAdjustment({ orderRow, taskRow, folded, taskItemRows, sal
         nextTaskWhDeletes.push(Number(saleRow.id))
       } else {
         const unitPrice = foldedItem ? Number(foldedItem.unitPrice) : Number(saleRow.unit_price)
-        const nextAmount = cashNumber(roundCashCents(nextQty * unitPrice))
+        const nextAmount = cashNumber(productCents(nextQty, unitPrice))
         const convRate = Number(saleRow.conversion_rate || 1) || 1
         const nextEntryQty = round2(nextQty / convRate)
         nextTaskWhUpdates.push({
           id: Number(saleRow.id),
+          productId: pid,
+          warehouseId: taskWhId,
           quantity: nextQty,
           entryQty: nextEntryQty,
           unitPrice,
@@ -356,6 +359,11 @@ function planSingleTaskAdjustment({ orderRow, taskRow, folded, taskItemRows, sal
   }
 }
 
+async function assertTaskPlanCanShip(conn, orderRow, saleItemRows, plan) {
+  if (orderRow.commercial_model === 'kit-v1' || !saleItemRows.some(row => Number(row.shipped_qty) > 0)) return
+  await assertFrozenAdjustment(conn, orderRow.id, plan.nextTaskWhUpdates, plan.nextTaskWhInserts.length > 0)
+}
+
 async function adjustSingleTaskWithinTransaction(conn, {
   orderRow, targetTaskId, items, operator, requestState, previousDimensions, before, changeReason, requestFingerprint, scopeWarehouseIds = null, ownsTransaction = true,
 }, helpers) {
@@ -388,11 +396,13 @@ async function adjustSingleTaskWithinTransaction(conn, {
   )
   const saleItemRows = await originalSaleItems(conn, id)
   const folded = normalizeFixedSaleItems(items, saleItemRows)
+  const plan = planSingleTaskAdjustment({ orderRow, taskRow, folded, taskItemRows, saleItemRows })
   const {
     total, oldTaskRows, taskWhId, allProductIds, foldedByProduct, taskMetaByProduct,
     oldTaskQtyByProduct, newTaskQtyByProduct, nextTaskWhUpdates, nextTaskWhInserts, nextTaskWhDeletes,
-  } = planSingleTaskAdjustment({ orderRow, taskRow, folded, taskItemRows, saleItemRows })
+  } = plan
   helpers.verifyTaskChange(oldTaskRows, folded, { oldTotal: orderRow.total_amount, newTotal: total })
+  await assertTaskPlanCanShip(conn, orderRow, saleItemRows, plan)
   assertDiscountWithinTotal(orderRow.discount_amount, total)
   await assertCreditForAdjustedOrder(conn, { orderRow, newTotal: total, operator })
 
@@ -935,6 +945,7 @@ async function requestAdjustment(id, input, helpers) {
 
 module.exports = {
   planSingleTaskAdjustment,
+  assertTaskPlanCanShip,
   assertCreditForAdjustedOrder,
   syncExpectedBindingsAfterRebuild,
   adjustReservedWithinTransaction,

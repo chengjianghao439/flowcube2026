@@ -57,7 +57,7 @@ test('3B 契约：adjustSaleSchema 支持可选 targetTaskId 且单任务改单�
 // 运行真实校验、金额、数量、仓权和资源回执逻辑，只替换数据库及无关副作用。
 function adjustmentFixture({
   taskWarehouse = 1, lineWarehouse = taskWarehouse, requestWarehouse = taskWarehouse,
-  discount = 0, legacy = false, taskParts = [4], extraLines = [],
+  discount = 0, legacy = false, taskParts = [4], extraLines = [], frozen = null,
 } = {}) {
   const order = { id: 77, warehouse_id: 1, customer_id: 11, status: 3, task_id: 8, total_amount: 100, discount_amount: discount }
   const task = { id: 8, warehouse_id: taskWarehouse, sale_order_id: 77, status: 2 }
@@ -79,6 +79,11 @@ function adjustmentFixture({
       }
       if (sql.includes('INSERT INTO operation_requests')) throw Object.assign(Error('duplicate'), { code: 'ER_DUP_ENTRY' })
       if (sql.includes('FROM sale_orders WHERE')) return [[order]]
+      if (sql.includes('FROM sale_ordinary_return_bases')) {
+        assert.deepEqual([...params], [77])
+        assert.match(sql, /FOR SHARE/)
+        return [frozen ? [frozen] : []]
+      }
       if (sql.includes('FROM sale_order_items')) return [[line, ...extraLines]]
       if (sql.includes('FROM warehouse_task_items')) return [taskParts.map(required_qty => ({ product_id: 42, required_qty }))]
       if (sql.includes('FROM sale_order_adjustment_requests WHERE warehouse_task_id')) return [[]]
@@ -107,6 +112,7 @@ function adjustmentFixture({
     const mod = { exports: {} }
     const resolve = name => {
       if (Object.hasOwn(deps, name)) return deps[name]
+      if (name === './sale.ordinary-return-money') return realRequire(name)
       if (/^(?:node:crypto|\.\/AppError|\.\/sale\.(contracts|shipping-quantity|edit-baseline)|\.\.\/\.\.\/(?:utils\/(AppError|warehouseScope|saleDocumentScope|unitConversion|cashMoney)|constants\/\w+))$/.test(name)) return realRequire(name)
       return {}
     }
@@ -135,6 +141,39 @@ test('单任务申请按剩余 4 件计算差异，按含已发 6 件的整单�
   assert.equal((await adjustmentFixture({ discount: 60 }).submit(5)).diffSnapshot.newTotal, 110)
   assert.equal((await adjustmentFixture().submit(10)).diffSnapshot.newTotal, 160)
   assert.equal((await adjustmentFixture().submit(3)).diffSnapshot.newTotal, 90)
+})
+
+test('单任务改单量价先精确相乘再按分舍入，浮点尾差不阻止合法调整', async () => {
+  for (const [unitPrice, expected] of [[9.98, 89.82], [1.005, 9.05], [0.0001, 0]]) {
+    const f = adjustmentFixture()
+    const extra = { items: [{ productId: 42, productName: '合成商品', unit: '件', unitPrice, quantity: 3, warehouseId: 1 }] }
+    assert.equal((await f.submit(3, 1, extra)).diffSnapshot.newTotal, expected)
+    assert.deepEqual(f.events, ['credit:' + expected, 'insert', 'pause', 'commit'])
+  }
+})
+
+test('首发已冻结的原成交行不接受超量、换价、换源或新增行，未挂起前拒绝，范围内仍可调整', async () => {
+  const source = { id: 51, productId: 42, warehouseId: 1, unitPrice: '10.00000000', quantity: '10.00', amount: '100.00' }
+  const basis = (change = {}) => ({
+    order_id: 77, basis_origin: 'first_real_ship', gross_basis: '100.00', discount_basis: '0.00', net_basis: '100.00',
+    source_snapshot: JSON.stringify({ version: 2, items: [{ ...source, ...change }] }),
+  })
+  const item = { productId: 42, productCode: 'P', productName: '合成商品', unit: '件', unitPrice: 10, quantity: 3, warehouseId: 1 }
+  for (const [frozen, quantity, extra] of [
+    [basis(), 5], [basis({ warehouseId: 2 }), 3], [basis({ productId: 99 }), 3], [basis({ id: 53 }), 3],
+    [basis(), 3, { items: [{ ...item, unitPrice: 9.98 }] }],
+    [basis(), 3, { items: [item, { ...item, productId: 43 }] }],
+  ]) {
+    const f = adjustmentFixture({ frozen })
+    await assert.rejects(f.submit(quantity, 1, extra), { code: 'SALE_ADJUSTMENT_FROZEN_SOURCE_CONFLICT' })
+    assert.deepEqual(f.events, ['rollback'])
+  }
+  const f = adjustmentFixture({ frozen: basis() })
+  assert.equal((await f.submit(3)).diffSnapshot.newTotal, 90)
+  assert.deepEqual(f.events, ['credit:90', 'insert', 'pause', 'commit'])
+  const corrupt = adjustmentFixture({ frozen: { ...basis(), net_basis: '98.00' } })
+  await assert.rejects(corrupt.submit(3), { code: 'SALE_RETURN_NET_BASIS_REQUIRED' })
+  assert.deepEqual(corrupt.events, ['rollback'])
 })
 
 test('同品任务行合计作基准，其他仓同品和本仓其他商品保留金额且不混入任务差异', async () => {

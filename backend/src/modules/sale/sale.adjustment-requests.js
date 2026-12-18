@@ -22,7 +22,7 @@ const { normalizeFixedSaleItems, originalSaleItems } = require('./sale.shipping-
 const { assertDiscountWithinTotal } = require('./sale.contracts')
 const { assertEditBaseline } = require('./sale.edit-baseline')
 const { appendSaleEvent } = require('./sale.events')
-const { assertCreditForAdjustedOrder, executeAdjustmentWithConn, planSingleTaskAdjustment } = require('./sale.adjust-command')
+const { assertCreditForAdjustedOrder, executeAdjustmentWithConn, planSingleTaskAdjustment, assertTaskPlanCanShip } = require('./sale.adjust-command')
 const commercialStore = require('./sale.commercial-store')
 const commercialResolver = require('./sale.commercial-resolver')
 const handlingGuards = require('../disposal/disposal.handling.target-guards')
@@ -355,6 +355,7 @@ async function submitAdjustmentRequest(saleOrderId, input, helpers) {
     const plan = targetTaskId == null ? null : planSingleTaskAdjustment({
       orderRow, taskRow, folded, taskItemRows, saleItemRows: oldItemRows,
     })
+    if (plan) await assertTaskPlanCanShip(conn, orderRow, oldItemRows, plan)
     const newTotal = plan?.total ?? (commercial ? commercial.total : cashNumber(sumCashCents(folded.map(i => i.amount))))
     assertDiscountWithinTotal(orderRow.discount_amount, newTotal)
     await assertCreditForAdjustedOrder(conn, { orderRow, newTotal, operator })

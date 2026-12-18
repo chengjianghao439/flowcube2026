@@ -519,13 +519,42 @@ test('本轮真实事务与API验收', { concurrency: false }, async t => {
       return Number((await ctx.one('SELECT task_id FROM sale_orders WHERE id=?', [id])).task_id)
     }
     await ctx.ok('POST', path + '/reserve', {})
-    await ctx.shipTask(await dispatch(6), containers[0])
+    const firstTaskId = await dispatch(6)
     const targetTaskId = await dispatch(4)
-    const { id: request } = await ctx.ok('POST', path + '/adjustment-requests',
-      ctx.saleBody(product, 3, { targetTaskId, changeReason: '剩余任务减一件' }))
-    await ctx.ok('POST', '/warehouse-tasks/adjustment-requests/' + request + '/report-intercept',
+    const adjustPath = path + '/adjustment-requests'
+    const change = qty => ctx.saleBody(product, qty, { targetTaskId, changeReason: '调整未发任务数量' })
+    const report = request => ctx.ok('POST', '/warehouse-tasks/adjustment-requests/' + request + '/report-intercept',
       { interceptable: true }, { user: 'operator' })
-    await ctx.ok('POST', path + '/adjustment-requests/' + request + '/confirm', {})
+    const priceCheck = change(3)
+    priceCheck.items[0].unitPrice = 9.98
+    const priceRequest = await ctx.ok('POST', adjustPath, priceCheck)
+    assert.equal(priceRequest.diffSnapshot.newTotal, 89.82)
+    await ctx.ok('POST', adjustPath + '/' + priceRequest.id + '/cancel', {})
+    // 首发前允许申请加一件，另一任务随后先出库，确认时必须重新核对。
+    const { id: beforeShip } = await ctx.ok('POST', adjustPath, change(5))
+    await report(beforeShip)
+    await ctx.shipTask(firstTaskId, containers[0])
+    const frozen = () => ctx.one('SELECT * FROM sale_ordinary_return_bases WHERE order_id=?', [id])
+    const original = await frozen()
+    const getTask = () => ctx.one('SELECT status, adjustment_requested_at FROM warehouse_tasks WHERE id=?', [targetTaskId])
+    const waiting = await getTask()
+    assert.ok(waiting.adjustment_requested_at)
+    rejected(await ctx.post(adjustPath + '/' + beforeShip + '/confirm', {}), 409, 'SALE_ADJUSTMENT_FROZEN_SOURCE_CONFLICT')
+    assert.deepEqual(await getTask(), waiting)
+    await ctx.ok('POST', adjustPath + '/' + beforeShip + '/cancel', {})
+    const reprice = change(3)
+    reprice.items[0].unitPrice = 19
+    for (const rejectedChange of [change(5), reprice]) {
+      rejected(await ctx.post(adjustPath, rejectedChange), 409, 'SALE_ADJUSTMENT_FROZEN_SOURCE_CONFLICT')
+      assert.equal((await getTask()).adjustment_requested_at, null)
+      assert.equal(Number((await ctx.one('SELECT COUNT(*) AS n FROM sale_order_adjustment_requests WHERE sale_order_id=?', [id])).n), 2)
+    }
+    for (const qty of [3, 4, 3]) {
+      const { id: request } = await ctx.ok('POST', adjustPath, change(qty))
+      await report(request)
+      await ctx.ok('POST', adjustPath + '/' + request + '/confirm', {})
+    }
+    assert.deepEqual(await frozen(), original)
     const ledger = async () => Number((await ctx.one(
       "SELECT COALESCE(SUM(qty),0) AS held FROM stock_reservations WHERE ref_type='sale_order' AND ref_id=? AND status=1", [id])).held)
     const [item] = (await ctx.ok('GET', path + '/reserve-preview')).items

@@ -48,11 +48,12 @@
 
 普通销售单分批或多仓派发后，通过 `POST /api/sale/:id/adjustment-requests` 指定 `targetTaskId` 申请调整单个任务。PDA 只核查现场能否截停，ERP 依据可截停回报确认，执行期直调 `PUT /api/sale/:id/adjust` 仍被拒绝。以下规则也适用于旧客户端的单任务申请。
 
-- 差异数量以目标任务的实需数量为准。整单数量加上该任务的变化量后，仍须覆盖已出库数量。折扣和授信按调整后的整单金额校验，其他仓和未涉及的商品金额保留。例如原单 10 件，每件 10 元，分两批 4 件、6 件。第一批调为 5 件时，任务增加 1 件，整单合计 11 件、110 元。
+- 差异数量以目标任务的实需数量为准。整单数量加上该任务的变化量后，仍须覆盖已出库数量。折扣和授信按调整后的整单金额校验，其他仓和未涉及的商品金额保留。例如原单 10 件，每件 10 元，分两批 4 件、6 件。尚未发货时，第一批调为 5 件，任务增加 1 件，整单合计 11 件、110 元。
+- 首次实际出库已冻结[原成交依据](cash-cents-policy.md)时，申请和 ERP 确认都核对原行身份、商品、仓库、单价和数量上限。已发 6 件后余 4 件减为 3 件或再恢复为 4 件均可依原流程办理。超过原行数量、换价或新增行会在原出库规则下失败，因此申请时即返回 `409 SALE_ADJUSTMENT_FROZEN_SOURCE_CONFLICT`，不挂起任务。若申请后另一任务先发货，再确认遇冲突则回滚，保留原申请供 ERP 撤回。增量另开销售单。此核对不生成、重写冻结依据或重算已发应收。
 - 确认前重新计算差异。旧申请的商品、数量、价格、方向或整单金额与当前执行结果不一致时返回 `SALE_ADJUSTMENT_SNAPSHOT_CHANGED`，申请和任务继续挂起。由 ERP 撤回，重新申请并交 PDA 核查。已完成的同键回执通过当前范围校验后仍可回放。
 - ERP 查看改单历史、撤回或确认时核实销售单头、全体明细、申请和目标任务的仓库。原销售明细已删除时仍校验历史申请及任务仓。撤回先核实所属订单，再处理当前或历史请求键。PDA 按当前设备和账号可作业的仓库核查，保留原岗位限制。
 
-回归见 `tests/batch3-delivery-adjust-shortage.test.js`、`tests/sale-adjustment-approval.test.js` 和 `tests/sale-adjustment.smoke.test.js`。
+调整后的行金额与普通新单同用 `productCents`。数量和单价分别转成定点数，再相乘并按分四舍五入，避免 `9 × 9.98` 的浮点尾差造成超精度误报。回归见 `tests/batch3-delivery-adjust-shortage.test.js`、`tests/sale-adjustment-approval.test.js`、`tests/sale-adjustment.smoke.test.js` 和 `tests/go-live-runtime.smoke.test.js`。
 
 ## 2026-12-10 ERP 与 PDA 岗位职责闭环（改单 1A、期初审批、盘点权责拆分、下架 ERP 仓库发货）
 
@@ -113,7 +114,7 @@
 ## 2026-12-07 批次 3：未出库收货物流变更、单任务改单与 PDA 拣货报缺（`codex/fulfillment-batch1-credit-waybill`）
 
 - **未出库独立修改收货与物流信息（`PUT /api/sale/:id/delivery-info`）**：`sale.delivery-info.js` 允许状态 `1/2/3/6` 销售单在不改动客户、仓库、商品明细、单价与库存预占的前提下独立更新收货人/电话/地址、承运商、运费方式与快递产品；锁关联非作废 `logistics_waybills` 同步核对——已提交直连平台或取号中的运单返回 `409 DELIVERY_INFO_WAYBILL_SUBMITTED` 要求先在物流页作废，未提交运单同事务刷新快照（切为非直连时自动作废原未提交直连运单）。ERP 销售详情页新增「改收货/物流」弹窗，原明细改单继续保持 `headerReadOnly`。
-- **多仓/分批订单单任务级执行期改单**：`PUT /api/sale/:id/adjust` 支持普通销售单传 `targetTaskId`，在不影响其他仓库或已出库任务的前提下，对指定活跃仓库任务做同仓增/减量调整（严禁削减已出库量 `SALE_ADJUSTMENT_BELOW_SHIPPED`），沿用三层吸收（未拣→拆箱→归还库位）与增额授信校验，仅挂起目标任务。
+- **多仓/分批订单单任务级执行期改单**。通过 `POST /api/sale/:id/adjustment-requests` 传 `targetTaskId`，按本页「执行期单任务改单的数量、金额与申请回放」核对。严禁削减已出库量（`SALE_ADJUSTMENT_BELOW_SHIPPED`），沿用三层吸收（未拣→拆箱→归还库位）与增额授信校验，仅挂起目标任务。
 - **PDA 拣货现场报缺/破损异常上报与处置闭环**：迁移 `321_warehouse_task_shortage_reports.sql` 新增 `warehouse_task_shortages` 表与 `warehouse_tasks.shortage_reported_at`；PDA 拣货页（`pda/task.tsx`）可上报实物短缺/破损/库位无货并挂起任务（阻断 `ready` / `ship` 推进，返回 `409 WAREHOUSE_TASK_SHORTAGE_PENDING`）及推送站内通知；销售/主管在 ERP 销售详情处置条一键「已补货恢复拣货（`resume`）」或「同意按实拣短发（`short_ship`，同步减量并精准释放缺口预占）」。回归接入 `npm run test:sale-order-contract` 与 `frontend/src/pages/pda/task.test.tsx`。
 
 ## 2026-12-07 批次 2：严禁普通大箱直接散拣，散货统一经拆箱/塑料盒拣取（`codex/fulfillment-batch1-credit-waybill`）
