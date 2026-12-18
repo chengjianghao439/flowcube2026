@@ -110,6 +110,8 @@ export interface InventoryQueryContainer {
   unit: string | null
   containerKind: 'inventory' | 'plastic_box'
   containerStatus: 'waiting_putaway' | 'stored' | 'empty'
+  /** 旧服务缺省。查询页只展示调拨在途状态，不读取调拨单号。 */
+  inTransit?: boolean
   individual: boolean
   lockedByTaskId: number | null
   lockedByTaskNo: string | null

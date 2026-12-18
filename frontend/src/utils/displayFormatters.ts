@@ -108,6 +108,7 @@ export function formatPdaActionError(error: unknown, fallback = '操作失败，
 }
 
 export const PDA_INVENTORY_NOT_FOUND = '未找到可用的库存条码，请核对条码后重试'
+export const PDA_TRANSFER_IN_TRANSIT = '调拨在途，请到「调拨执行」入库'
 
 /** 仅统一两条库存读取接口的已知未命中；权限、网络和其它中文原因保持。 */
 export function formatPdaInventoryError(error: unknown, fallback = '条码查询失败'): string {

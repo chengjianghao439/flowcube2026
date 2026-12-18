@@ -190,6 +190,14 @@ test('库内移库三步双扫闭环：移前扫商品码与全部库存码 → 
   expect(host.textContent).toContain('B-02-03')
 })
 
+test('调拨在途的箱子不能移库，也不指向普通扫码上架', async () => {
+  await mountPage()
+  api.container.mockResolvedValueOnce({ containerId: 305, barcode: 'I000305', containerStatus: 'waiting_putaway', transferOrderId: 19 })
+  await scan('I000305')
+  expect(host.textContent).toContain('调拨在途')
+  expect(host.textContent).not.toContain('完成首次上架')
+})
+
 test('移前先扫库存条码未扫商品条码时不可进入下一步，且拒绝待上架、已锁定或异商品条码', async () => {
   await mountPage()
   api.container.mockResolvedValueOnce({

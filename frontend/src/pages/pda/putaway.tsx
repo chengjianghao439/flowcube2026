@@ -24,7 +24,7 @@ import PdaFlash from '@/components/pda/PdaFlash'
 import PdaProductIdentity from '@/components/pda/PdaProductIdentity'
 import { formatPutawaySuggestionSource, makePutawayFlow, type PutawayFlowContext } from '@/flows/putawayFlow'
 import { parseBarcode } from '@/utils/barcode'
-import { formatPdaInventoryError } from '@/utils/displayFormatters'
+import { formatPdaInventoryError, PDA_TRANSFER_IN_TRANSIT } from '@/utils/displayFormatters'
 import { qty as formatQty } from '@/lib/format'
 import { useNetworkStatus } from '@/hooks/useNetworkStatus'
 
@@ -69,6 +69,11 @@ function PutawaySelectStep() {
       const c = await getContainerByBarcodeApi(trimmed, { skipGlobalError: true })
       if (c.containerStatus !== 'waiting_putaway') {
         err('该库存条码不是待上架状态')
+        return 'rejected'
+      }
+      // 整箱调拨保留原入库来源，先按当前调拨判断，避免误入历史任务。
+      if (c.transferOrderId != null) {
+        err(PDA_TRANSFER_IN_TRANSIT)
         return 'rejected'
       }
       if (c.sourceType === 'return' && c.sourceRefId) {

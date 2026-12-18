@@ -1004,7 +1004,7 @@ async function queryByBarcode(barcode, { scopeWarehouseIds = null } = {}) {
   const scope = scopeFilter(scopeWarehouseIds, 'c.warehouse_id')
   const [rows] = await pool.query(
     `SELECT c.id, c.barcode, c.container_type, c.product_id, c.warehouse_id, c.location_id,
-            c.remaining_qty, c.initial_qty, c.unit, c.status, c.inbound_task_id,
+            c.remaining_qty, c.initial_qty, c.unit, c.status, c.inbound_task_id, c.transfer_order_id,
             c.remark,
             c.source_type, c.source_ref_id, c.source_ref_type, c.source_ref_no, c.is_legacy,
             c.locked_by_task_id,
@@ -1053,6 +1053,7 @@ async function queryByBarcode(barcode, { scopeWarehouseIds = null } = {}) {
       unit:          r.unit,
       containerKind: Number(r.container_type) === 2 || /^B/i.test(String(r.barcode || '')) ? 'plastic_box' : 'inventory',
       containerStatus: Number(r.status) === 4 ? 'waiting_putaway' : Number(r.status) === 2 ? 'empty' : 'stored',
+      inTransit:     Number(r.status) === 4 && r.transfer_order_id != null,
       individual:    Number(r.container_type) === 1 && Number(r.initial_qty) === 1,
       lockedByTaskId: r.locked_by_task_id != null ? Number(r.locked_by_task_id) : null,
       lockedByTaskNo: r.locked_task_no || null,

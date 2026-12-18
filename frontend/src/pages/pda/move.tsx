@@ -38,7 +38,7 @@ import {
 } from '@/api/inventory'
 import { getLocationByCodeApi } from '@/api/locations'
 import { parseBarcode } from '@/utils/barcode'
-import { formatPdaActionError, formatPdaInventoryError } from '@/utils/displayFormatters'
+import { formatPdaActionError, formatPdaInventoryError, PDA_TRANSFER_IN_TRANSIT } from '@/utils/displayFormatters'
 import { qty as formatQty } from '@/lib/format'
 import { roundQuantity } from '@/lib/qtyStep'
 
@@ -334,7 +334,7 @@ export default function PdaMovePage() {
       try {
         const c = await getContainerByBarcodeApi(trimmed, { skipGlobalError: true })
         if (c.containerStatus === 'waiting_putaway') {
-          err('该条码尚未上架，请使用「扫码上架」完成首次上架')
+          err(c.transferOrderId != null ? PDA_TRANSFER_IN_TRANSIT : '该条码尚未上架，请使用「扫码上架」完成首次上架')
           return 'rejected'
         }
         if (c.lockedByTaskId != null) {

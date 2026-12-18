@@ -98,8 +98,20 @@ test('调拨和盘点并发创建后，同键返回同一单号并可按原 acti
   }
 })
 test('R2-01 partial arrival keeps plan open until second batch is received',async()=>{
- const {order,item,next,scan,state}=ctx,id=await order([item(10)]),a=next(),b=next()
- success(await scan(id,'out',a,'partial-out1')); assert.equal(success(await scan(id,'in',a,'partial-in1')).completed,false)
+ const {order,item,next,scan,state,wh}=ctx,id=await order([item(10)]),a=next(),b=next()
+ const {queryByBarcode,getContainerByBarcode}=req('backend/src/modules/inventory/inventory.service')
+ const lookup=async()=> (await queryByBarcode(a.barcode,{scopeWarehouseIds:[wh[1]]}))[0]
+ success(await scan(id,'out',a,'partial-out1'))
+ const transit=await lookup()
+ assert.equal(transit.containerStatus,'waiting_putaway')
+ assert.equal(transit.inTransit,true)
+ assert.ok(!Object.hasOwn(transit,'transferOrderId'))
+ assert.equal((await getContainerByBarcode(a.barcode,[wh[1]])).transferOrderId,id)
+ await assert.rejects(queryByBarcode(a.barcode,{scopeWarehouseIds:[wh[0]]}),{code:'INVENTORY_BARCODE_NOT_FOUND'})
+ assert.equal(success(await scan(id,'in',a,'partial-in1')).completed,false)
+ const stored=await lookup()
+ assert.equal(stored.inTransit,false)
+ assert.equal(stored.containerStatus,'stored')
  const [[row]]=await q('SELECT status FROM transfer_orders WHERE id=?',[id]);assert.equal(row.status,3)
  success(await scan(id,'out',b,'partial-out2'));assert.equal(success(await scan(id,'in',b,'partial-in2')).completed,true)
  assert.deepEqual(await state(id),[{quantity:10,deducted_qty:10,received_qty:10}])

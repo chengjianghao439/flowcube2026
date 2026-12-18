@@ -51,6 +51,15 @@ beforeEach(() => {
   host = document.createElement('div'); document.body.append(host); qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
 })
 afterEach(() => { act(() => root?.unmount()); qc.clear(); host.remove(); api.defaults.adapter = originalAdapter; useAuthStore.getState().logout(); vi.restoreAllMocks() })
+test('整箱调拨在途时说明入库入口，停在扫码步骤', async () => {
+  load = async () => ({ containerId: 11, barcode: 'I11', containerStatus: 'waiting_putaway', transferOrderId: 7 })
+  await mount()
+  await click('扫描I11')
+  await vi.waitFor(() => expect(host.textContent).toContain('调拨在途'))
+  expect(host.querySelector('input[type="number"]')).toBeNull()
+  expect(requests.some(r => r.method === 'post')).toBe(false)
+})
+
 test('真实PDA拆分5xx保留原账号/服务器/源码/完整body/key，重挂只展示不自动POST或查询', async () => {
   await mount(); await click('扫描I11'); await act(flush); await input('3'); await click('确认拆分'); await act(flush)
   const submitted = requests.find(r => r.method === 'post')!

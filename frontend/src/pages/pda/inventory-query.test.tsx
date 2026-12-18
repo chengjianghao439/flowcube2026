@@ -67,6 +67,18 @@ afterEach(async () => {
   host.remove()
 })
 
+test.each([true, false, undefined])('扫码查货区分调拨在途和普通待上架，兼容旧响应 %s', async inTransit => {
+  mocks.queryInventoryByBarcodeApi.mockResolvedValue([{
+    containerId: 7, barcode: 'I000007', productId: 12, productCode: 'P000012', productName: '导轨',
+    warehouseId: 3, warehouseName: '目标仓', remainingQty: 5, containerKind: 'inventory',
+    containerStatus: 'waiting_putaway', inTransit,
+  }])
+  await act(async () => root.render(<MemoryRouter><PdaInventoryQueryPage /></MemoryRouter>))
+  await act(async () => { await mocks.onScanRef.current?.('I000007') })
+  expect(host.textContent).toContain(inTransit ? '调拨在途' : '待上架')
+  expect(host.textContent).not.toContain(inTransit ? '待上架' : '调拨在途')
+})
+
 test('按商品找货：支持零库存商品展示绑定货架与有库存商品的可拣/锁定拆分', async () => {
   mocks.queryInventoryByProductKeywordApi.mockResolvedValue([
     {
