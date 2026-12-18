@@ -253,7 +253,7 @@ function archivedReceiptContext(receipts) {
  * 并对历史消息执行协议自愈：确保每条 assistant.tool_calls 的每个 tool_call_id
  * 都有紧随其后的 tool 回执，且过滤孤立的 tool 消息，彻底避免中途取消/断链导致会话后续 400 卡死。
  */
-export function buildModelMessages({
+function assembleModelMessages({
   systemPrompt, persistedMessages = [], summaryThroughSeq = 0, toolSpecs = [], proposals = [],
   archived = selectArchivedReceipts(proposals, persistedMessages, summaryThroughSeq),
 }) {
@@ -378,6 +378,61 @@ export function buildModelMessages({
   return out;
 }
 
+// 仅调整发给模型的视图。商品行由服务端按 id 开头序列化，尾段可能停在字段、转义或标签中。
+const PRODUCT_LIST_PREFIX = '{"ok":true,"data":{"resource":"products","data":{"list":[';
+const PREVIEW_PREFIX = '{"ok":true,"tool":"master.list","truncated":true,';
+
+function smallerProductPreview(content, fullPages) {
+  try {
+    const { ok, tool, truncated, preview, note } = JSON.parse(content);
+    if (ok !== true || tool !== 'master.list' || truncated !== true || typeof note !== 'string'
+      || typeof preview !== 'string' || !preview.startsWith(PRODUCT_LIST_PREFIX)) return content;
+    // 首次返回刚好放得下、追加缓存说明才截断时，两份外层信封并不相同。
+    if (fullPages.some(page => page.startsWith(preview))) return content;
+    const separator = '},{"id":';
+    const end = preview.lastIndexOf(separator) + 1;
+    const tail = preview.slice(end);
+    // 行尾、下一行开头不全或列表已闭合时沿用原文，避免把完整商品误放入尾段。
+    if (!end || separator.startsWith(preview.slice(preview.lastIndexOf('}'))) || tail.includes('}]')) return content;
+    const suffix = ']}}}';
+    const structured = JSON.parse(preview.slice(0, end) + suffix);
+    // 只接受能逐字还原原始信封的结果。遇到额外状态、缓存、未知格式或非规范 JSON 不做转换。
+    const restored = JSON.stringify(structured).slice(0, -suffix.length) + tail;
+    if (JSON.stringify({ ok, tool, truncated, preview: restored, note }) !== content) return content;
+    const next = JSON.stringify({ ok, tool, truncated, preview: structured, _previewTail: tail, note });
+    return next.length < content.length ? next : content;
+  } catch {
+    return content;
+  }
+}
+
+export function buildModelMessages(options) {
+  const messages = assembleModelMessages(options);
+  const lastUser = messages.findLastIndex(m => m.role === 'user');
+  if (lastUser < 0 || !messages.some(m => m.role === 'tool' && typeof m.content === 'string' && m.content.startsWith(PREVIEW_PREFIX))
+    || estimateMessagesTokens(messages, options.toolSpecs) <= config.contextTokenBudget) return messages;
+
+  // 跨步复用的大列表可能先于 _cached 字段被截断。以本轮未折叠的完整回执排除所有重复项。
+  const source = options.persistedMessages;
+  const unique = new Map();
+  const fullPages = [];
+  for (let i = source.length - 1; i >= 0 && source[i].role !== 'user'; i--) {
+    const m = source[i];
+    if (m.role !== 'tool' || m.toolName !== 'master.list' || typeof m.content !== 'string') continue;
+    if (m.content.startsWith(PRODUCT_LIST_PREFIX)) fullPages.push(m.content);
+    if (!m.content.startsWith(PREVIEW_PREFIX)) continue;
+    const skip = m.redacted || m.metadata?.proposalId || m.metadata?.cached || unique.has(m.content);
+    unique.set(m.content, skip ? null : m.toolCallId);
+  }
+  for (let i = lastUser + 1; i < messages.length; i++) {
+    const m = messages[i];
+    if (m.role === 'tool' && m.tool_call_id && unique.get(m.content) === m.tool_call_id) {
+      m.content = smallerProductPreview(m.content, fullPages);
+    }
+  }
+  return messages;
+}
+
 /**
  * 当会话估算 Token 超过预算 65% 时，自动将早期轮次压缩写入 ai_sessions.summary_text。
  */
@@ -391,7 +446,7 @@ export async function maybeCompactSession({
   fastLlmCall = callFastModel,
   signal,
 }) {
-  const currentModelMessages = buildModelMessages({
+  const currentModelMessages = assembleModelMessages({
     systemPrompt,
     persistedMessages,
     proposals,
