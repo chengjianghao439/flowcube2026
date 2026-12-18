@@ -123,6 +123,25 @@ async function register(failure: unknown) {
   await act(async () => button('确认登记').click())
 }
 
+it('查询确认成功后再开原单，不带入已记账的金额和资金账户', async () => {
+  const { root, rerender } = await mount(REC(1, 'AP-A-1'))
+  try {
+    await fillPayment()
+    await register(lost)
+    await act(async () => button('查询上次结果').click())
+    expect(closeCount).toBe(1)
+    await rerender(REC(1, 'AP-A-1'))
+    expect(numInput().value).toBe('')
+    await setAmount('20')
+    await register(null)
+    expect(fixture.payCalls).toHaveLength(1)
+    await fillPayment()
+    await register(null)
+    expect(fixture.payCalls).toHaveLength(2)
+    expect(fixture.payCalls[1].requestKey).not.toBe(fixture.payCalls[0].requestKey)
+  } finally { await act(async () => root.unmount()) }
+})
+
 it.each([401, 403, 409, 503])('登记已提交但断线，重试收到 %s 仍保留原键和核对入口', async status => {
   const { root } = await mount(REC(1, 'AP-A-1'))
   try {

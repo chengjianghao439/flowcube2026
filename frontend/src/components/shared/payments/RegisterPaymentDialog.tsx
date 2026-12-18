@@ -1,5 +1,5 @@
 import { money } from '@/lib/format'
-import { useEffect, useId, useState } from 'react'
+import { useCallback, useEffect, useId, useState } from 'react'
 import { usePermission } from '@/hooks/usePermission'
 import { PERMISSIONS } from '@/lib/permission-codes'
 import { useVisibleQuery } from '@/hooks/useVisibleQuery'
@@ -57,14 +57,15 @@ export function RegisterPaymentDialog({ open, onClose, type, record }: Props) {
   const [payRemark, setPayRemark] = useState('')
   const [payAccountId, setPayAccountId] = useState('')
 
-  // 同一组件承载多张账款。切换目标时清表单，原单待查回执仍由下方守卫分别保留。
-  useEffect(() => {
+  // 切换目标或本单已确认成功后清空。查到另一单的成功不能改写当前草稿。
+  const resetPayment = useCallback(() => {
     setPayAmount('')
     setPayDate(todayYmd())
     setPayMethod('转账')
     setPayRemark('')
     setPayAccountId('')
-  }, [record?.id, type])
+  }, [])
+  useEffect(resetPayment, [record?.id, type, resetPayment])
 
   // 收/付款账户下拉：仅在弹窗打开时拉取启用账户
   const { data: activeAccounts, isPending: accountsPending, isError: accountsError, refetch: refetchAccounts } = useVisibleQuery({
@@ -80,13 +81,15 @@ export function RegisterPaymentDialog({ open, onClose, type, record }: Props) {
       invalidatePaymentViews()
       toast.success(sameTarget ? `${actionLabel}成功` : `已登记（${label}）`)
       if (!sameTarget) return
+      resetPayment()
       onClose()
-      setPayAmount(''); setPayRemark(''); setPayAccountId('')
     },
     onRecovered: (sameTarget, label) => {
       invalidatePaymentViews()
       toast.success(`上次提交已成功，无需重复登记（${label}）`)
-      if (sameTarget) onClose()
+      if (!sameTarget) return
+      resetPayment()
+      onClose()
     },
   })
 
