@@ -61,7 +61,8 @@ async function preflightCsv(buffer, shape, limits) {
     input.pipe(parser)
   })
 }
-async function parse({ buffer, entries, shape, limits, preserveSettlementLexeme, preserveRowNumbers }) {
+async function parse({ buffer, entries, entity, shape, limits, preserveSettlementLexeme, preserveRowNumbers }) {
+  const priceCells = entity === 'priceListItems'
   let expanded = 0, sheetEntries = 0
   if (entries) {
     for (const entry of entries) {
@@ -79,9 +80,8 @@ async function parse({ buffer, entries, shape, limits, preserveSettlementLexeme,
   if (entries) await workbook.xlsx.load(buffer)
   else {
     await preflightCsv(buffer, shape, limits)
-    // Keep ExcelJS's original numeric/date/error coercion; customer/supplier fields
-    // alone preserve raw lexemes for the strict settlement-type validator.
-    await workbook.csv.read(Readable.from(buffer.toString('utf8')), preserveSettlementLexeme ? { map: value => value } : undefined)
+    // 价表商品编码可能包含前导零、长数字或日期字符，自动转换后无法可靠还原。
+    await workbook.csv.read(Readable.from(buffer.toString('utf8')), preserveSettlementLexeme || priceCells ? { map: value => value } : undefined)
   }
   if (workbook.worksheets.length > shape.sheets) exceed()
   let cells = 0, stringBytes = 0
@@ -104,6 +104,11 @@ async function parse({ buffer, entries, shape, limits, preserveSettlementLexeme,
     const out = []
     for (let c = 1; c <= sheet.columnCount; c++) {
       const value = row.getCell(c).value
+      // 不传递公式或缓存结果。错误留给价表按原行号处理，预算检查仍覆盖原单元格。
+      if (priceCells && value && typeof value === 'object') {
+        if ('formula' in value || 'sharedFormula' in value) { out.push({ formula: true }); continue }
+        if (value.error) { out.push({ error: true }); continue }
+      }
       out.push(preserveSettlementLexeme && c === 5 && value && typeof value === 'object' && value.error ? String(value.error) : normalized(value))
     }
     if (preserveRowNumbers) rows[row.number - 1] = out

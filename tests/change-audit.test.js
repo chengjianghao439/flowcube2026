@@ -360,7 +360,7 @@ test('无价格引用集合不发空IN查询，旧摘要仍可读',async()=>{
   assert.equal(batchCount,0);assert.equal(answer.events[0].description,'历史记录')
 })
 
-function priceImportFixture({ fail = '', replay = null } = {}) {
+function priceImportFixture({ fail = '', replay = null, rows = null } = {}) {
   const calls = [], state = { commits: 0, rollbacks: 0, releases: 0, parses: 0 }
   let items = []
   const conn = {
@@ -391,9 +391,13 @@ function priceImportFixture({ fail = '', replay = null } = {}) {
   const pool = { query: conn.query, getConnection: async () => conn }
   const svc = loadService('backend/src/modules/import/import.service.js', {
     '../../config/db': { pool },
-    './importBudget': { parseBudgetedRows: async (_, { entity }) => {
+    './importBudget': { parseBudgetedRows: async (_, { entity, preserveRowNumbers }) => {
       assert.equal(entity, 'priceListItems')
       state.parses++
+      if (rows) {
+        state.preserveRowNumbers = preserveRowNumbers
+        return [['表', '编码', '价格'], ...rows]
+      }
       return [['表','编码','价格'],[5,'SYN',11],[2,'SYN',14],[5,'SYN',12.34567],[2,'PRIVATE',10]]
     } },
     '../../engine/containerEngine': {}, './import.stock-init': {}, './stockImportBatches': {},
@@ -436,6 +440,53 @@ test('价格表导入先锁父行、批量增量写，按表核对数据库终�
   const changed = priceImportFixture({ replay: previous })
   await assert.rejects(changed.run({ fileBuffer: Buffer.from('other order') }), e => e.code === 'CHANGE_REQUEST_CONFLICT')
   assert.equal(changed.by('INSERT INTO price_list_items').length, 0)
+})
+
+test('价表末行售价错误不回退到前一行，零价和合法十进制文本保留', async () => {
+  for (const price of [0, '0', ' 12.34567 ', '.25']) {
+    const f = priceImportFixture({ rows: [['2', 'SYN', 21], [2, ' SYN ', price]] })
+    assert.equal((await f.run()).data.success, 1)
+    assert.equal(f.by('INSERT INTO price_list_items')[0].params[0][0][5], Number(price))
+  }
+  for (const price of ['   ', true, false, new Date(0), '0x10', '1元', '=2+3', { formula: true }]) {
+    const f = priceImportFixture({ rows: [[2, 'SYN', 21], [], ['', '', ''], ['2', 'SYN', price]] })
+    const result = (await f.run()).data
+    assert.equal(result.success, 0)
+    assert.equal(result.errors.length, 1)
+    assert.match(result.errors[0], /^第5行/)
+    if (price === '=2+3' || price?.formula) assert.match(result.errors[0], /请粘贴为值/)
+    assert.equal(f.by('INSERT INTO price_list_items').length, 0)
+    assert.equal(f.by('INSERT INTO document_operation_events').length, 0)
+    const replay = {
+      fingerprint: f.by('SET request_fingerprint')[0].params[0],
+      response: f.by('response_json =')[0].params[1],
+    }
+    const again = priceImportFixture({ rows: [[2, 'SYN', 21], [], ['', '', ''], ['2', 'SYN', price]], replay })
+    assert.equal((await again.run()).data.errors[0], result.errors[0])
+    assert.equal(again.by('FROM price_lists').length, 0)
+  }
+})
+
+test('价表身份不猜测公式、布尔、日期、数值编码或非规范编号，残缺行报原位置', async () => {
+  const rows = [
+    [{ formula: true }, 'SYN', 1], [2, { formula: true }, 1],
+    [2, 1, 3], [2, true, 3], [2, new Date(0), 3], [2, 12345678901234568000, 3],
+    [true, 'SYN', 4], [new Date(0), 'SYN', 4], ['2e0', 'SYN', 4], ['9007199254740992', 'SYN', 4],
+    ['', '', 0], ['', ' ', ''], [' 2 ', 'SYN', 0],
+  ]
+  const f = priceImportFixture({ rows })
+  const { data } = await f.run()
+  assert.equal(data.success, 1)
+  assert.equal(data.errors.length, 11)
+  for (let i = 0; i < 11; i++) {
+    const reason = i < 2 ? /请粘贴为值/ : i < 6 ? /商品编码.*文本/ : i < 10 ? /价格表ID/ : /必填/
+    assert.ok(data.errors[i].startsWith('第' + (i + 2) + '行'))
+    assert.match(data.errors[i], reason)
+  }
+  assert.deepEqual(Array.from(f.by('FROM price_lists')[0].params[0]), [2])
+  assert.deepEqual(Array.from(f.by('FROM product_items')[0].params[0]), ['SYN'])
+  assert.equal(f.by('INSERT INTO price_list_items')[0].params[0].length, 1)
+  assert.equal(f.state.preserveRowNumbers, true)
 })
 
 test('价格表导入任一业务写、差异记录、回执完成失败均回滚并归还连接', async () => {

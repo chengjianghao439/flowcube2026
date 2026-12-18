@@ -30,9 +30,10 @@ function parseImportedSettlementType(value) {
 
 async function buildWorkbookBuffer(sheets) {
   const workbook = new ExcelJS.Workbook()
-  sheets.forEach(({ name, rows, widths }) => {
+  sheets.forEach(({ name, rows, widths, textColumns = [] }) => {
     const ws = workbook.addWorksheet(name)
     if (Array.isArray(widths)) ws.columns = widths.map((width) => ({ width }))
+    for (const column of textColumns) ws.getColumn(column).numFmt = '@'
     rows.forEach((row) => ws.addRow(row))
   })
   return workbook.xlsx.writeBuffer()
@@ -637,17 +638,33 @@ async function buildPriceListTemplate() {
   ]
   return {
     filename: '价格表明细导入模板.xlsx',
-    buffer: await buildWorkbookBuffer([{ name: '价格表明细', rows, widths: [12, 24, 12] }]),
+    buffer: await buildWorkbookBuffer([{ name: '价格表明细', rows, widths: [12, 24, 12], textColumns: [2] }]),
   }
 }
 
 // 整份文件是一项导入操作，可跨多个价格表。首行是表头，重复商品沿用最后一行。
 function priceImportRows(rows) {
   const merged = new Map()
-  rows.slice(1).filter(row => row[0] || row[1]).forEach(([id, code, raw], i) => {
-    const listId = String(id ?? '').trim()
-    const productCode = String(code ?? '').trim()
-    merged.set(JSON.stringify([listId, productCode]), { listId, productCode, raw, line: i + 2 })
+  const blank = value => value == null || (typeof value === 'string' && !value.trim())
+  const formula = value => value?.formula === true || (typeof value === 'string' && value.trimStart().startsWith('='))
+  rows.slice(1).forEach((row, i) => {
+    if (row.every(blank)) return
+    const [id, code, raw] = row
+    const listId = typeof id === 'number' || typeof id === 'string' ? String(id).trim() : ''
+    const productCode = typeof code === 'string' ? code.trim() : ''
+    const validId = /^[1-9]\d*$/.test(listId) && Number.isSafeInteger(Number(listId))
+    const price = typeof raw === 'number' ? raw
+      : typeof raw === 'string' && /^(?:\d+(?:\.\d*)?|\.\d+)$/.test(raw.trim()) ? Number(raw) : NaN
+    let error
+    if (row.some(formula)) error = 'formula'
+    else if ([id, code, raw].some(blank)) error = 'required'
+    else if (!validId) error = 'id'
+    else if (!productCode) error = 'code'
+    else if (!Number.isFinite(price) || price < 0) error = 'price'
+    // 编码列被 Excel 转成数字时，无法判断原值是 1 还是 0001，不能猜测或与文本行合并。
+    // 身份明确时保留错误末行，避免回退写入较早的售价。
+    const key = validId && productCode && !formula(code) ? JSON.stringify([listId, productCode]) : i
+    merged.set(key, { listId, productCode, price, error, line: i + 2 })
   })
   if (!merged.size) throw new AppError('文件无数据行', 400)
   return [...merged.values()]
@@ -666,6 +683,9 @@ function priceImportResult(rows, receipt) {
     const label = `第${row.line}行：`
     switch (entry[1]) {
       case 'required': return label + '价格表ID、商品编码、销售价为必填'
+      case 'formula': return label + '不支持公式，请粘贴为值'
+      case 'id': return label + '价格表ID须为有效的正整数'
+      case 'code': return label + '商品编码请使用文本格式，核对原始编码后重新填写'
       case 'list': return label + `价格表 ${row.listId} 不存在或已删除`
       case 'product': return label + `商品编码"${row.productCode}"不存在`
       case 'price': return label + '销售价无效'
@@ -678,25 +698,24 @@ function priceImportResult(rows, receipt) {
 }
 
 async function preparePriceImport(conn, rows) {
-  const ids = [...new Set(rows.map(row => Number(row.listId)).filter(id => Number.isSafeInteger(id) && id > 0))].sort((a, b) => a - b)
+  const valid = rows.filter(row => !row.error)
+  const ids = [...new Set(valid.map(row => Number(row.listId)))].sort((a, b) => a - b)
   const [lists] = ids.length ? await conn.query(
     'SELECT id FROM price_lists WHERE id IN (?) AND deleted_at IS NULL ORDER BY id FOR UPDATE', [ids],
   ) : [[]]
   const allowed = new Set(lists.map(row => String(row.id)))
-  const codes = [...new Set(rows.filter(row => allowed.has(row.listId)).map(row => row.productCode)
+  const codes = [...new Set(valid.filter(row => allowed.has(row.listId)).map(row => row.productCode)
     .filter(code => code && Array.from(code).length <= 50))]
   const [products] = codes.length ? await conn.query(
     'SELECT code, id, name, unit FROM product_items WHERE code IN (?) AND deleted_at IS NULL ORDER BY id FOR SHARE', [codes],
   ) : [[]]
   const byCode = new Map(products.map(p => [String(p.code), p]))
   const values = [], errors = []
-  rows.forEach(({ listId, productCode, raw }, i) => {
+  rows.forEach(({ listId, productCode, price, error }, i) => {
     const product = byCode.get(productCode)
-    const price = Number(raw)
-    if (!listId || !productCode || raw === '' || raw == null) errors.push([i, 'required'])
+    if (error) errors.push([i, error])
     else if (!allowed.has(listId)) errors.push([i, 'list'])
     else if (!product) errors.push([i, 'product'])
-    else if (!Number.isFinite(price) || price < 0) errors.push([i, 'price'])
     // DECIMAL(12,4) 四舍五入后溢出的行仍单独报错，不使同批有效行写入失败。
     else if (price >= 99999999.99995) errors.push([i, 'range'])
     else values.push([Number(listId), product.id, product.code, product.name, product.unit, price])
@@ -740,7 +759,7 @@ async function importPriceListItems({ fileBuffer, operator = null, requestKey = 
   if (requestKey && !(Number.isSafeInteger(Number(operator?.userId)) && Number(operator.userId) > 0)) {
     throw new AppError('请重新登录后再导入价格表', 401)
   }
-  const rows = priceImportRows(await readSheetRows(fileBuffer, { entity: 'priceListItems' }))
+  const rows = priceImportRows(await readSheetRows(fileBuffer, { entity: 'priceListItems', preserveRowNumbers: true }))
   // 沿用变更回执的 16 位指纹，按上传原字节区分文件和行次序。
   const fingerprint = requestKey ? createHash('sha256').update(fileBuffer).digest('hex').slice(0, 16) : null
   const conn = await pool.getConnection()
