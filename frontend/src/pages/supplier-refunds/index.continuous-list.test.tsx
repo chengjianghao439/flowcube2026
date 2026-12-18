@@ -18,6 +18,9 @@ vi.mock('@/lib/toast', () => ({ toast: { error: vi.fn(), warning: vi.fn(), succe
 const spec = { path: '/supplier-refunds', api: '/api/supplier-refunds', key: 'supplier-refunds', code: 'SRF-SYN-', title: '供应商退款', backfill: false }
 let host: HTMLDivElement, root: Root, cache: QueryClient
 let total = 1, failedPage = 0, driftPage = 0
+let mixedStagePage = 0
+let detailFailure = 0
+let pendingDetail: Promise<Response> | null = null
 let pendingSecond: Promise<Response> | null = null, pendingFirst: Promise<Response> | null = null
 const requestSignals: (AbortSignal | undefined)[] = []
 const requests: { url: URL; company: string | null; auth: string | null }[] = [], unexpected: string[] = []
@@ -45,6 +48,16 @@ const transport = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => 
     if (page === failedPage) return response(null, 503)
     if (page === 2 && pendingSecond) return pendingSecond
     const from = (page - 1) * pageSize
+    // 合成首 5000 单均待收，其后均已收。只有显式全范围筛选才走带阶段的请求。
+    const stage = url.searchParams.get('status')
+    if (stage) {
+      const matches = stage === '3' ? Math.max(0, total - 5000) : stage === '2' ? Math.min(5000, total) : 0
+      const first = stage === '3' ? 5001 : 1
+      const list = Array.from({ length: Math.max(0, Math.min(pageSize, matches - from)) }, (_, i) => ({
+        ...row(first + from + i), status: page === mixedStagePage && i === 0 ? 2 : Number(stage),
+      }))
+      return response({ list, page, pageSize, total: matches })
+    }
     const list = Array.from({ length: Math.max(0, Math.min(pageSize, total - from)) }, (_, i) => row(from + i + 1))
     const count = page === driftPage ? total + 1 : total
     return response(spec.backfill
@@ -54,7 +67,11 @@ const transport = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => 
   if (url.pathname === '/api/finance/accounts/active') return response([{ id: 42, name: '合成原收入账户' }])
   if (url.pathname === '/api/warehouses/active') return response([{ id: 8, name: '合成仓库' }])
   const detail = new RegExp(`^${spec.api}/([1-9][0-9]*)$`).exec(url.pathname)
-  if (detail) return response(row(Number(detail[1])))
+  if (detail) {
+    if (pendingDetail) return pendingDetail
+    const id = Number(detail[1])
+    return detailFailure ? response(null, detailFailure) : response({ ...row(id), status: id > 5000 ? 3 : 2 })
+  }
   unexpected.push(`${method} ${url.pathname}`)
   throw Error(`分页回归禁止未声明端点：${url.pathname}`)
 })
@@ -72,9 +89,9 @@ async function click(text: string, scope: ParentNode = host) {
   const node = button(text, scope); expect(node, text).toBeTruthy()
   await act(async () => node!.click()); await flush()
 }
-async function draw(active = true) {
-  await act(async () => root.render(<QueryClientProvider client={cache}><MemoryRouter initialEntries={[spec.path]}>
-    <TabPathContext.Provider value={spec.path}><KeepAliveSection active={active}><div data-workspace-scroll><Page /></div></KeepAliveSection></TabPathContext.Provider>
+async function draw(active = true, path = spec.path) {
+  await act(async () => root.render(<QueryClientProvider client={cache}><MemoryRouter initialEntries={[path]}>
+    <TabPathContext.Provider value={path}><KeepAliveSection active={active}><div data-workspace-scroll><Page /></div></KeepAliveSection></TabPathContext.Provider>
   </MemoryRouter></QueryClientProvider>)); await flush()
 }
 async function loaded() { await wait(() => expect(query()?.state.status).toBe('success')) }
@@ -93,6 +110,8 @@ async function chooseBizType(label: string) {
 }
 
 beforeEach(() => {
+  mixedStagePage = detailFailure = 0
+  pendingDetail = null
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
   localStorage.clear(); total = 1; failedPage = 0; driftPage = 0; pendingSecond = null; pendingFirst = null; requestSignals.length = 0; requests.length = 0; unexpected.length = 0
   setApiClientBaseURL('http://finance-pages.test/api'); useCompanyStore.setState({ companyId: 1 })
@@ -150,6 +169,331 @@ test.each([5000, 5001])('%i匹配最多读取5000，真实collector标记与页�
     expect(host.textContent).toContain('共 0 单')
   }
   expect(requests).toHaveLength(25)
+})
+
+async function chooseBeyondLimit(tail: number) {
+  total = 5000 + tail
+  await draw(); await loaded()
+  expect(button('按所选阶段重新查询')).toBeUndefined()
+  await click('已收退款')
+  expect(requests).toHaveLength(25)
+  expect(requests.every(r => !r.url.searchParams.has('status'))).toBe(true)
+  expect(host.textContent).toContain('已加载记录中有 0 单符合所选状态')
+  expect(button('按所选阶段重新查询')).toBeTruthy()
+}
+
+test('RF 阶段查询找回第 5001 单，换阶段重查，清空后恢复本地快速筛选', async () => {
+  await chooseBeyondLimit(1)
+  expect(host.textContent).toContain('所有可查看的退款单')
+  await click('按所选阶段重新查询'); await loaded()
+  expect(requests).toHaveLength(26)
+  expect(requests.at(-1)!.url.searchParams.get('status')).toBe('3')
+  expect(data()?.list.map(r => r.id)).toEqual([5001])
+  expect(host.textContent).toContain(code(5001))
+  expect(host.textContent).toContain('共 1 单')
+  await click('草稿'); await loaded()
+  expect(requests.at(-1)!.url.searchParams.get('status')).toBe('1')
+  expect(host.textContent).toContain('共 0 单')
+  expect(host.textContent).not.toContain(code(5001))
+  await click('查询')
+  const dialog = document.querySelector<HTMLElement>('[role="dialog"]')!
+  await click('清空', dialog); await click('查询', dialog); await loaded()
+  expect(requests.at(-1)!.url.searchParams.has('status')).toBe(false)
+  const count = requests.length
+  await click('已收退款')
+  expect(requests).toHaveLength(count)
+  expect(button('按所选阶段重新查询')).toBeTruthy()
+})
+
+test('RF 阶段查询仍限制 5000 单，每批带原阶段，能返回已加载范围', async () => {
+  await chooseBeyondLimit(5001)
+  await click('按所选阶段重新查询'); await loaded()
+  expect(requests).toHaveLength(50)
+  expect(requests.slice(25).every((r, i) => r.url.searchParams.get('status') === '3'
+    && Number(r.url.searchParams.get('page')) === i + 1 && r.url.searchParams.get('pageSize') === '200')).toBe(true)
+  expect(data()?.list).toHaveLength(5000)
+  expect(data()?.truncated).toBe(true)
+  const text = host.textContent!.replace(/[,\s]/g, '')
+  expect(text).toContain('已加载5000')
+  expect(text).toContain('共5001')
+  expect(text).not.toContain('状态筛选仅覆盖已加载记录')
+  await click('返回快速筛选'); await loaded()
+  expect(requests.at(-1)!.url.searchParams.has('status')).toBe(false)
+  expect(host.textContent).toContain('已加载记录中有 0 单符合所选状态')
+})
+
+test.each(['旧服务忽略阶段', '首批少一行', '首批页码错误'])('RF 阶段查询%s不得给出无匹配或完整结论', async kind => {
+  await chooseBeyondLimit(201)
+  const ignored = kind === '旧服务忽略阶段'
+  pendingFirst = Promise.resolve(response({
+    list: Array.from({ length: kind === '首批少一行' ? 199 : 200 }, (_, i) => ({
+      ...row((ignored ? 1 : 5001) + i), status: ignored ? 2 : 3,
+    })),
+    page: kind === '首批页码错误' ? 2 : 1, pageSize: 200, total: ignored ? total : 201,
+  }))
+  await click('按所选阶段重新查询')
+  await wait(() => expect(query()?.state.status).toBe('error'))
+  expect(requests).toHaveLength(26)
+  expect(data()).toBeUndefined()
+  expect(actualRows()).toHaveLength(0)
+  expect(host.textContent).toContain(ignored ? '退款单与所选阶段不符' : '退款单分页信息不一致')
+  expect(host.textContent).not.toContain('共 0 单')
+  expect(host.textContent).not.toContain('当前条件下没有供应商退款单')
+  pendingFirst = null
+  await click('返回快速筛选'); await loaded()
+  expect(host.textContent).toContain('已加载记录中有 0 单符合所选状态')
+})
+
+test.each(['旧服务混入其他阶段', '第二批失败'])('RF 阶段查询%s拒绝残缺结果，按原阶段从首批重试', async kind => {
+  await chooseBeyondLimit(201)
+  if (kind === '第二批失败') failedPage = 2
+  else mixedStagePage = 2
+  await click('按所选阶段重新查询')
+  await wait(() => expect(query()?.state.status).toBe('error'))
+  expect(data()).toBeUndefined()
+  expect(actualRows()).toHaveLength(0)
+  expect(host.textContent).not.toContain('共 201 单')
+  expect(host.textContent).not.toContain('共 0 单')
+  if (mixedStagePage) expect(host.textContent).toContain('退款单与所选阶段不符')
+  mixedStagePage = failedPage = 0
+  await click('重试'); await loaded()
+  expect(requests.slice(25).map(r => [r.url.searchParams.get('status'), r.url.searchParams.get('page')]))
+    .toEqual([['3', '1'], ['3', '2'], ['3', '1'], ['3', '2']])
+  expect(data()?.list).toHaveLength(201)
+})
+
+test.each(['切阶段', '隐藏', '撤权'])('RF 阶段查询续批时%s，迟到回包不得覆盖新范围或继续翻页', async mode => {
+  await chooseBeyondLimit(401)
+  let release!: (value: Response) => void
+  pendingSecond = new Promise(resolve => { release = resolve })
+  await click('按所选阶段重新查询')
+  await wait(() => expect(requests).toHaveLength(27))
+  const signal = requestSignals.at(-1)
+  if (mode === '隐藏') await draw(false)
+  else if (mode === '撤权') await act(async () => useAuthStore.getState().updateUser({ permissions: ['supplier.refund.view'] }))
+  else { await click('草稿'); await loaded() }
+  await act(async () => release(response({
+    list: Array.from({ length: 200 }, (_, i) => ({ ...row(5201 + i), status: 3 })), page: 2, pageSize: 200, total: 401,
+  })))
+  await flush()
+  expect(signal?.aborted).toBe(true)
+  expect(requests.filter(r => r.url.searchParams.get('status') === '3')).toHaveLength(2)
+  expect(host.textContent).not.toContain(spec.code)
+  expect(host.querySelectorAll('tbody tr td:not([colspan])')).toHaveLength(0)
+  pendingSecond = null
+  if (mode === '隐藏') {
+    expect(host.textContent).not.toContain('当前条件下没有供应商退款单')
+    await draw(); await loaded()
+    expect(requests.slice(27).map(r => r.url.searchParams.get('page'))).toEqual(['1', '2', '3'])
+    expect(data()?.list).toHaveLength(401)
+  } else if (mode === '撤权') {
+    expect(host.textContent).toContain('完整原单查看权限')
+    expect(host.textContent).not.toContain('当前条件下没有供应商退款单')
+    expect(button('按所选阶段重新查询')).toBeUndefined()
+    expect(button('返回快速筛选')).toBeUndefined()
+  } else {
+    expect(requests.at(-1)!.url.searchParams.get('status')).toBe('1')
+    expect(host.textContent).toContain('共 0 单')
+  }
+})
+
+const refundDialog = () => document.querySelector<HTMLElement>('[role="dialog"]')
+const receiptNote = () => document.querySelector<HTMLInputElement>('[aria-label="登记实际已收到说明"]')
+
+async function startReceiptNote(path = spec.path) {
+  await draw(true, path); await loaded()
+  if (path === spec.path) await click(code(1))
+  await wait(() => expect(button('登记实际已收到', refundDialog()!)).toBeTruthy())
+  await click('登记实际已收到', refundDialog()!)
+  const note = receiptNote()!
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(note, '原收款说明')
+    note.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  expect(note.value).toBe('原收款说明')
+  expect(button('确认实际已收到', refundDialog()!)?.disabled).toBe(false)
+}
+
+test.each(['supplier.refund.view', 'purchase.order.view', 'return.order.view', 'payment.view'])('RF 详情第 5001 单撤回 %s 后不再展示，恢复授权不复用旧会话详情', async permission => {
+  await chooseBeyondLimit(1)
+  await click('按所选阶段重新查询'); await loaded(); await click(code(5001))
+  await wait(() => expect(refundDialog()?.textContent).toContain(code(5001)))
+  expect(button('登记实际已收到', refundDialog()!)).toBeUndefined()
+  const { permissions = [] } = useAuthStore.getState().user!
+  await act(async () => useAuthStore.getState().updateUser({ permissions: permissions.filter(p => p !== permission) }))
+  await flush()
+  expect(host.textContent).toContain('完整原单查看权限')
+  expect(refundDialog()).toBeNull()
+  expect(document.body.textContent).not.toContain('合成供应商')
+  await act(async () => useAuthStore.getState().updateUser({ permissions }))
+  await flush()
+  expect(document.body.textContent).not.toContain(code(5001))
+  expect(refundDialog()).toBeNull()
+  expect(requests.slice(26).every(r => !r.url.searchParams.has('status'))).toBe(true)
+})
+
+test.each(['切账号', '切服务器', '同人重新登录'])('RF 详情待收草稿%s后不允许原窗口续办，切回也不展示旧明细', async mode => {
+  await startReceiptNote()
+  const previous = useAuthStore.getState().user!
+  const original = getApiClientBaseURL()
+  const change = async (back: boolean) => act(async () => {
+    if (mode === '切账号') useAuthStore.getState().login('paging-fixture', null, back ? previous : { ...previous, id: 12 })
+    else if (mode === '同人重新登录') {
+      if (back) useAuthStore.getState().login('paging-fixture', null, previous)
+      else useAuthStore.getState().logout()
+    } else setApiClientBaseURL(back ? original : 'http://second-fixture.test/api')
+  })
+  for (const back of [false, true]) {
+    await change(back); await flush()
+    expect(refundDialog()).toBeNull()
+    expect(receiptNote()).toBeNull()
+    expect(requests.every(r => r.url.hostname === 'finance-pages.test')).toBe(true)
+    if (!back || mode !== '切服务器') {
+      expect(document.body.textContent).not.toContain(code(1))
+      expect(requests).toHaveLength(1)
+    }
+  }
+})
+
+test('RF 详情仅撤回收款权限，原单可重新查阅，不再允许续办', async () => {
+  await startReceiptNote()
+  const { permissions = [] } = useAuthStore.getState().user!
+  await act(async () => useAuthStore.getState().updateUser({ permissions: permissions.filter(p => p !== 'supplier.refund.receive') }))
+  await loaded()
+  if (!refundDialog()) await click(code(1))
+  await wait(() => expect(refundDialog()?.textContent).toContain('合成供应商'))
+  expect(requests).toHaveLength(2)
+  expect(receiptNote()).toBeNull()
+  expect(button('登记实际已收到', refundDialog()!)).toBeUndefined()
+  expect(button('确认实际已收到', refundDialog()!)).toBeUndefined()
+})
+
+test('RF 详情关闭后切到另一张待收单，不带入原单收款说明', async () => {
+  total = 2
+  await startReceiptNote()
+  await click('关闭', refundDialog()!)
+  await click(code(2))
+  await wait(() => expect(refundDialog()?.textContent).toContain(code(2)))
+  await click('登记实际已收到', refundDialog()!)
+  expect(receiptNote()?.value).toBe('')
+})
+
+test.each(['仅名称变化', '原仓变化', '原始凭据变化', '已登记'])('RF 详情同一编号重读%s后，仅同一待收来源沿用说明', async change => {
+  await startReceiptNote()
+  await draw(false)
+  const next = { ...row(1), supplier_name: '合成新名称' }
+  if (change === '原仓变化') next.warehouse_id = 9
+  if (change === '原始凭据变化') next.source_fingerprint = 'synthetic-replacement'
+  if (change === '已登记') next.status = 3
+  pendingDetail = Promise.resolve(response(next))
+  await draw()
+  await wait(() => expect(refundDialog()?.textContent).toContain('合成新名称'))
+  if (change === '仅名称变化') {
+    expect(receiptNote()?.value).toBe('原收款说明')
+  } else {
+    expect(receiptNote()).toBeNull()
+    expect(button('确认实际已收到', refundDialog()!)).toBeUndefined()
+    if (change === '已登记') expect(button('登记实际已收到', refundDialog()!)).toBeUndefined()
+    else {
+      await click('登记实际已收到', refundDialog()!)
+      expect(receiptNote()?.value).toBe('')
+    }
+  }
+})
+
+test('RF 详情关闭在途第一单后打开第二单，第一单迟到不关闭或覆盖新窗口', async () => {
+  let release!: (response: Response) => void
+  pendingDetail = new Promise(resolve => { release = resolve })
+  total = 2
+  await draw(); await loaded(); await click(code(1))
+  await click('返回列表', refundDialog()!)
+  pendingDetail = null
+  await click(code(2))
+  await wait(() => expect(refundDialog()?.textContent).toContain(code(2)))
+  await act(async () => release(response(row(1))))
+  await flush()
+  expect(refundDialog()?.textContent).toContain(code(2))
+  expect(refundDialog()?.textContent).not.toContain(code(1))
+  expect(document.querySelectorAll('[role="dialog"]')).toHaveLength(1)
+})
+
+test('RF 详情同一会话临时隐藏再恢复，核对成功后保留原收款说明', async () => {
+  await startReceiptNote()
+  await draw(false)
+  expect(refundDialog()).toBeNull()
+  await draw(); await loaded()
+  await wait(() => expect(button('确认实际已收到', refundDialog()!)?.disabled).toBe(false))
+  expect(receiptNote()?.value).toBe('原收款说明')
+})
+
+test.each(['列表手动', '审批直达'])('RF 详情%s同人切回，等待核对和临时错误期间不显示旧资料，重试仍保留原说明', async source => {
+  const path = source === '列表手动' ? spec.path : spec.path + '?detailId=1'
+  await startReceiptNote(path)
+  await draw(false, path)
+  let release!: (response: Response) => void
+  pendingDetail = new Promise(resolve => { release = resolve })
+  await draw(true, path); await loaded()
+  expect(refundDialog()?.textContent ?? '').not.toContain('合成供应商')
+  expect(receiptNote()).toBeNull()
+  await act(async () => release(response(null, 503)))
+  await wait(() => expect(document.body.textContent).toContain(source === '列表手动' ? '原退款详情' : '原单读取失败'))
+  expect(refundDialog()?.textContent ?? '').not.toContain(code(1))
+  pendingDetail = null
+  if (source === '列表手动') await click('重试', refundDialog()!)
+  else await click('重读原单')
+  await wait(() => expect(receiptNote()?.value).toBe('原收款说明'))
+})
+
+test('RF 详情换仓后原单不在可读范围，空列表和迟到拒绝都不呈现原金额及收款输入', async () => {
+  await startReceiptNote()
+  await draw(false)
+  let release!: (response: Response) => void
+  total = 0
+  pendingDetail = new Promise(resolve => { release = resolve })
+  await draw(); await loaded()
+  expect(document.body.textContent).not.toContain('合成供应商')
+  expect(document.body.textContent).not.toContain(code(1))
+  await act(async () => release(response(null, 403)))
+  await wait(() => expect(document.body.textContent).toContain('原退款详情'))
+  expect(document.body.textContent).not.toContain('¥100.00')
+  expect(receiptNote()).toBeNull()
+  pendingDetail = null
+  await click('重试', refundDialog()!)
+  await wait(() => expect(button('登记实际已收到', refundDialog()!)).toBeTruthy())
+  await click('登记实际已收到', refundDialog()!)
+  expect(receiptNote()?.value).toBe('')
+})
+
+test('RF 详情审批直达切回时已改为另一张单，可以关闭旧目标，原输入不跟随', async () => {
+  total = 2
+  await startReceiptNote(spec.path + '?detailId=1')
+  await draw(false, spec.path + '?detailId=1')
+  await draw(true, spec.path + '?detailId=2')
+  expect(refundDialog()).toBeNull()
+  expect(host.textContent).toContain('先关闭当前原单')
+  await click('关闭原单')
+  await wait(() => expect(refundDialog()?.textContent).toContain(code(2)))
+  await click('登记实际已收到', refundDialog()!)
+  expect(receiptNote()?.value).toBe('')
+})
+
+test.each([
+  ['列表手动', 403], ['审批直达', 403], ['列表手动', 404], ['列表手动', 409], ['列表手动', 200],
+] as const)('RF 详情%s再读取时服务端拒绝查看或空结果（%i），不保留旧详情', async (source, failure) => {
+  const path = source === '列表手动' ? spec.path : spec.path + '?detailId=1'
+  await draw(true, path); await loaded()
+  if (source === '列表手动') await click(code(1))
+  await wait(() => expect(refundDialog()?.textContent).toContain('合成供应商'))
+  await draw(false, path)
+  detailFailure = failure
+  await draw(true, path)
+  await wait(() => expect(document.body.textContent).toContain(source === '列表手动' ? '原退款详情' : '原单读取失败'))
+  expect(refundDialog()?.textContent ?? '').not.toContain('合成供应商')
+  expect(refundDialog()?.textContent ?? '').not.toContain(code(1))
+  detailFailure = 0
+  if (source === '列表手动') await click('重试', refundDialog()!)
+  else await click('重读原单')
+  await wait(() => expect(refundDialog()?.textContent).toContain('合成供应商'))
 })
 
 test.each(['failure', 'drift'])('第二批%s拒绝残缺成功、旧计数与行入口，重试从原首批开始', async kind => {
