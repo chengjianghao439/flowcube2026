@@ -4,7 +4,7 @@ const AppError=require('../../utils/AppError')
 const createName=action=>typeof action==='string'&&/^sale\.create(?:\.|$)/.test(action)
 const createAction=action=>typeof action==='string'&&/^sale\.create(?:\.[a-f0-9]{16})?$/.test(action)
 const invalidCreate=()=>{throw new AppError('原创建结果与销售单不一致，请保留原请求并人工核对',409,'SALE_CREATE_RECEIPT_INVALID')}
-const invalidAdjustment = () => new AppError('改单回执与原单或任务不一致，请保留原请求并人工核对', 409, 'SALE_ADJUSTMENT_RECEIPT_INVALID')
+const invalidAdjustment = () => new AppError('改单结果与原单或任务不一致，请保留原操作记录并人工核对', 409, 'SALE_ADJUSTMENT_RECEIPT_INVALID')
 function adjustmentId(value) {
   if (typeof value !== 'number' && typeof value !== 'string') throw invalidAdjustment()
   if (!/^[1-9]\d*$/.test(String(value)) || !Number.isSafeInteger(Number(value))) throw invalidAdjustment()

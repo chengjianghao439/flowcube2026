@@ -37,7 +37,7 @@ const queries = {
   stock_outbound_order: 'SELECT warehouse_id FROM stock_outbound_orders WHERE id = ? AND deleted_at IS NULL',
 }
 
-const invalid = () => new AppError('原作业回执与业务记录不一致，请核对原操作', 409, 'WAREHOUSE_WORK_RECEIPT_INVALID')
+const invalid = () => new AppError('原作业结果与业务记录不一致，请核对原操作', 409, 'WAREHOUSE_WORK_RECEIPT_INVALID')
 
 function positiveId(value) {
   if (typeof value === 'string' && /^[1-9]\d*$/.test(value)) value = Number(value)

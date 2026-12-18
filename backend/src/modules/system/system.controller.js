@@ -81,7 +81,7 @@ const requestStatus = async (req, res, next) => {
         if (data.resourceType !== 'fin_invoice' || !Number.isSafeInteger(data.resourceId) || data.resourceId <= 0 ||
             (statusId && Number(statusId[1]) !== data.resourceId) ||
             (data.data?.id != null && Number(data.data.id) !== data.resourceId)) {
-          throw new AppError('发票回执与原单不符，请核对原操作', 409, 'INVOICE_REQUEST_MISMATCH')
+          throw new AppError('发票处理结果与原单不符，请核对原操作', 409, 'INVOICE_REQUEST_MISMATCH')
         }
         await readInvoice(require('../../config/db').pool, data.resourceId, companyIdOf(req), req.user?.warehouseIds, { receipt: true })
       }

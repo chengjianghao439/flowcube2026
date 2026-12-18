@@ -184,7 +184,7 @@ function useRefundOperation<T extends number | CreateRefundParams>(
           if (receipt.resourceType !== 'refund_order' || !result || !Number.isSafeInteger(result.id) || result.id <= 0
             || typeof result.refundNo !== 'string' || !result.refundNo.trim()
             || receipt.resourceId !== result.id || !isCreate && String(result.id) !== target) {
-            throw new RefundGuardError('退款回执与原单不符，请核对原单和流水。')
+            throw new RefundGuardError('退款结果与原单不符，请核对原单和流水。')
           }
           save(rows.filter(r => r !== old))
           return result
@@ -202,7 +202,7 @@ function useRefundOperation<T extends number | CreateRefundParams>(
         }
         if (!body || retryTarget !== target) {
           setRetryTarget(target)
-          throw new RefundGuardError('暂未查到退款回执。请稍后核对，也可确认原内容后按原请求键重试。')
+          throw new RefundGuardError('暂未查到退款结果。请稍后核对，也可确认原内容后重试同一笔退款。')
         }
       }
       if (!body) throw new RefundGuardError('未找到待核对的退款。')

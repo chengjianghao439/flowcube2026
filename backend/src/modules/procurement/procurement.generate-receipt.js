@@ -4,7 +4,7 @@ const AppError = require('../../utils/AppError')
 const { scopeFilter } = require('../../utils/warehouseScope')
 
 const isDocumentAction = action => /^procurement\.plan\.generate(?:\.[a-f0-9]{16})?$/.test(String(action ?? ''))
-const invalid = () => new AppError('采购计划回执与原计划不一致，请核对原操作', 409, 'PROCUREMENT_GENERATE_RECEIPT_INVALID')
+const invalid = () => new AppError('采购计划生成结果与原计划不一致，请核对原操作', 409, 'PROCUREMENT_GENERATE_RECEIPT_INVALID')
 
 async function assertDocumentReceipt(db, receipt, scopeIds, { matchedAction } = {}) {
   if (!isDocumentAction(matchedAction)) return

@@ -758,7 +758,7 @@ function PayrollWorkspace({ companyId, canManage, canViewAccounts }: { companyId
           ) : socialRatesQuery.isError ? (
             <QueryErrorState title="社保公积金比例加载失败" error={socialRatesQuery.error} onRetry={() => void socialRatesQuery.refetch()} compact />
           ) : socialRatesQuery.isFetching ? (
-            <p role="status" className="text-muted-foreground">正在读取 {rateYear} 年的比例…</p>
+            <p role="status" className="text-muted-foreground">正在加载 {rateYear} 年的比例…</p>
           ) : !ratesMatch ? (
             <p role="alert" className="text-destructive-ink">费率与当前年度或账套不符，请重新打开核对。</p>
           ) : (

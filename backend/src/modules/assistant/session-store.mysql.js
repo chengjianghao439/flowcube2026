@@ -111,7 +111,7 @@ function createMysqlSessionStore(dbPool = pool, heldSession = null) {
           [sessionId, Number(userId)],
         )
         const row = rows[0]
-        if (!row) throw new AppError('会话不存在或无权访问', 404, 'SESSION_NOT_FOUND')
+        if (!row) throw new AppError('对话不存在或无权访问', 404, 'SESSION_NOT_FOUND')
         const locked = createMysqlSessionStore(conn, { conn, sessionId, userId: Number(userId) })
         return handler(locked, { status: row.status, quietSeconds: Number(row.quiet_seconds) })
       })

@@ -171,7 +171,7 @@ function useInvoiceWrite<T extends InvoiceWrite>(action: Action, onResolvedElsew
           const id = receipt.resourceId
           if (receipt.resourceType !== 'fin_invoice' || !Number.isSafeInteger(id) || Number(id) <= 0 ||
               (pending.invoiceId == null ? data?.id !== id : pending.invoiceId !== id || data?.status !== pending.targetStatus)) {
-            throw new InvoiceGuardError('发票回执与原操作不符，请核对台账')
+            throw new InvoiceGuardError('发票处理结果与原操作不符，请核对台账')
           }
           save(rows.filter(r => r !== pending))
           return
@@ -181,7 +181,7 @@ function useInvoiceWrite<T extends InvoiceWrite>(action: Action, onResolvedElsew
           throw new InvoiceGuardError('原发票操作已确认失败，请核对内容后再提交')
         }
         if (receipt.status !== 'not_found') throw new InvoiceGuardError('发票操作仍在处理中，请稍后核对')
-        if (!body || current !== pending) throw new InvoiceGuardError('暂未查到回执，请稍后核对或按原内容重试')
+        if (!body || current !== pending) throw new InvoiceGuardError('暂未查到处理结果，请稍后核对或按原内容重试')
         const elapsed = Date.now() - pending.createdAt
         if (elapsed < 0 || elapsed >= OPERATION_RETENTION_MS - OPERATION_CLOCK_MARGIN_MS) {
           throw new InvoiceGuardError('已超出安全重试时限，请核对发票台账')

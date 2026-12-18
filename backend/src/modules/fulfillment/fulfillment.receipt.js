@@ -6,7 +6,7 @@ const { assertSaleDocumentInScope } = require('../../utils/saleDocumentScope')
 
 const actionPattern = /^fulfillment\.(sale|purchase|inbound|transfer)\.([1-9]\d*)\.(dates|create|issue\.([1-9]\d*))$/
 const isDocumentAction = action => actionPattern.test(String(action ?? ''))
-const invalid = () => new AppError('履约回执与原单据或事项不一致，请核对原操作', 409, 'FULFILLMENT_RECEIPT_INVALID')
+const invalid = () => new AppError('履约处理结果与原单据或事项不一致，请核对原操作', 409, 'FULFILLMENT_RECEIPT_INVALID')
 const positive = id => Number.isSafeInteger(id) && id > 0
 const sources = {
   purchase: 'SELECT warehouse_id FROM purchase_orders WHERE id = ?',

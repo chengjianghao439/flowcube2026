@@ -5,7 +5,7 @@ const { assertSaleDocumentInScope } = require('../../utils/saleDocumentScope')
 
 const actionPattern = /^credit\.(approve|reject)(?:\.([1-9]\d*))?$/
 const isDocumentAction = action => actionPattern.test(String(action ?? ''))
-const invalid = () => new AppError('信用放行回执与原申请不一致，请核对原操作', 409, 'CREDIT_RECEIPT_INVALID')
+const invalid = () => new AppError('信用放行结果与原申请不一致，请核对原操作', 409, 'CREDIT_RECEIPT_INVALID')
 
 async function assertDocumentReceipt(db, receipt, scopeIds, { matchedAction, requestedAction } = {}) {
   const matched = actionPattern.exec(String(matchedAction ?? ''))

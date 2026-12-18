@@ -451,7 +451,7 @@ function invoiceIntent(d, v, base) {
 }
 
 function requestMismatch() {
-  throw new AppError('发票回执与本次操作不一致，请核对原单', 409, 'INVOICE_REQUEST_MISMATCH')
+  throw new AppError('发票处理结果与本次操作不一致，请核对原单', 409, 'INVOICE_REQUEST_MISMATCH')
 }
 
 async function beginInvoiceCreate(conn, { requestKey, userId, base, d, v, scopeWarehouseIds }) {
