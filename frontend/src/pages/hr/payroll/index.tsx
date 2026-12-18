@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Calculator, CheckCircle2, Plus, UserPlus } from 'lucide-react'
 import PageHeader from '@/components/shared/PageHeader'
@@ -10,7 +10,7 @@ import { DatePicker } from '@/components/shared/DatePicker'
 import { ConfirmDialog } from '@/components/shared/ConfirmDialog'
 import { EmptyState } from '@/components/shared/EmptyState'
 import { QueryErrorState } from '@/components/shared/QueryErrorState'
-import { ReportTable } from '@/components/shared/ReportTable'
+import { PayrollLineTable, PayrollVirtualList } from './PayrollVirtualList'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -111,6 +111,7 @@ export default function HrPayrollPage() {
 
 function PayrollWorkspace({ companyId, canManage, canViewAccounts }: { companyId: number; canManage: boolean; canViewAccounts: boolean }) {
   const qc = useQueryClient()
+  const rowLabel = useId()
 
   const defaultPeriod = todayYmd().slice(0, 7).replace('-', '')
   const [selectedPayrollId, setSelectedPayrollId] = useState<number | null>(null)
@@ -381,8 +382,8 @@ function PayrollWorkspace({ companyId, canManage, canViewAccounts }: { companyId
                 ? <EmptyState variant="no-result" title="未找到该期间的工资单" compact />
                 : <EmptyState variant="no-data" title="暂无工资单" description="点击右上角「新建工资单」创建本月工资表。" compact />}</div>
             ) : (
-              <div className="divide-y divide-border/50">
-                {payrolls.map((p: HrPayroll) => {
+              <PayrollVirtualList label="月度工资单" data={payrolls} className="divide-y divide-border/50">
+                {(p: HrPayroll) => {
                   const st = PAYROLL_STATUS[p.status] ?? { label: '未知', tone: 'draft' as const }
                   const active = selectedPayrollId === p.id
                   return (
@@ -391,9 +392,9 @@ function PayrollWorkspace({ companyId, canManage, canViewAccounts }: { companyId
                       type="button"
                       aria-pressed={active}
                       onClick={() => setSelectedPayrollId(p.id)}
-                      className={`flex w-full items-center justify-between px-4 py-3 text-left text-sm transition-colors hover:bg-muted/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${active ? 'bg-accent/60' : ''}`}
+                      className={`flex w-full items-center justify-between gap-2 px-4 py-3 text-left text-sm transition-colors hover:bg-muted/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring ${active ? 'bg-accent/60' : ''}`}
                     >
-                      <div>
+                      <div className="min-w-0 [overflow-wrap:anywhere]">
                         <div className="font-medium text-foreground tabular-nums">{p.period} · {p.payrollNo}</div>
                         <div className="mt-0.5 text-xs text-muted-foreground tabular-nums">
                           人数 {p.empCount} · 应发 {money(p.totalGross)} · 实发 {money(p.totalNet)}
@@ -402,8 +403,8 @@ function PayrollWorkspace({ companyId, canManage, canViewAccounts }: { companyId
                       <SoftStatusLabel label={st.label} tone={st.tone} />
                     </button>
                   )
-                })}
-              </div>
+                }}
+              </PayrollVirtualList>
             )}
           </SectionCard>
 
@@ -426,26 +427,29 @@ function PayrollWorkspace({ companyId, canManage, canViewAccounts }: { companyId
                 ? <EmptyState variant="no-result" title="未找到匹配的员工" compact />
                 : <EmptyState variant="no-data" title="暂无员工档案" description="请先新增员工后再新建月度工资单。" compact />}</div>
             ) : (
-              <div className="max-h-72 overflow-y-auto divide-y divide-border/40">
-                {employees.map(emp => (
-                  <div key={emp.id} className="flex items-center justify-between px-4 py-2.5 text-sm">
-                    <div>
+              <PayrollVirtualList label="员工档案" data={employees} readOnly={!canManage} retainFocusedRow={empDialogOpen}
+                className="max-h-72 overflow-y-auto divide-y divide-border/40">
+                {emp => (
+                  <div key={emp.id} className="flex items-center justify-between gap-2 px-4 py-2.5 text-sm [overflow-wrap:anywhere]">
+                    <div className="min-w-0" id={`${rowLabel}-employee-${emp.id}`}>
                       <span className="font-medium">{emp.name}</span>
                       <span className="ml-2 font-mono text-xs text-muted-foreground tabular-nums">{emp.empNo}</span>
                       {!emp.isActive && <span className="ml-1.5 text-xs text-destructive-ink">已离职</span>}
                     </div>
-                    <div className="flex items-center gap-2">
-                      <span className="text-xs text-muted-foreground">{emp.departmentName || '未分部门'}</span>
+                    <div className="flex min-w-fit items-center gap-2">
+                      <span className="max-w-24 text-xs text-muted-foreground">{emp.departmentName || '未分部门'}</span>
                       {canManage && (
                         <>
-                          <Button size="sm" variant="ghost" className="h-6 px-1.5 text-xs" onClick={() => { setEditingEmp(emp); setEmpName(emp.name); setEmpNo(emp.empNo); setEmpDept(emp.departmentName || ''); setEmpDialogOpen(true) }}>编辑</Button>
-                          <Button size="sm" variant="ghost" className="h-6 px-1.5 text-xs text-muted-foreground" onClick={() => toggleEmpActive.mutate(emp)}>{emp.isActive ? '离职' : '复职'}</Button>
+                          <Button size="sm" variant="ghost" className="h-6 px-1.5 text-xs" aria-describedby={`${rowLabel}-employee-${emp.id}`}
+                            onClick={() => { setEditingEmp(emp); setEmpName(emp.name); setEmpNo(emp.empNo); setEmpDept(emp.departmentName || ''); setEmpDialogOpen(true) }}>编辑</Button>
+                          <Button size="sm" variant="ghost" className="h-6 px-1.5 text-xs text-muted-foreground" aria-describedby={`${rowLabel}-employee-${emp.id}`}
+                            onClick={() => toggleEmpActive.mutate(emp)}>{emp.isActive ? '离职' : '复职'}</Button>
                         </>
                       )}
                     </div>
                   </div>
-                ))}
-              </div>
+                )}
+              </PayrollVirtualList>
             )}
           </SectionCard>
         </div>
@@ -517,8 +521,8 @@ function PayrollWorkspace({ companyId, canManage, canViewAccounts }: { companyId
               <div className="p-6"><EmptyState variant="no-data" title="工资明细不存在" compact /></div>
             ) : (
               <div className="overflow-x-auto">
-                <ReportTable className="fc-table-compact w-full">
-                  <thead>
+                <PayrollLineTable key={detail.id} data={detail.lines} editable={detail.status === 1 && canManage}
+                  head={<thead>
                     <tr>
                       <th className="text-left">员工</th>
                       <th className="text-right">应发工资</th>
@@ -527,13 +531,13 @@ function PayrollWorkspace({ companyId, canManage, canViewAccounts }: { companyId
                       <th className="text-right">实发工资</th>
                       {detail.status === 1 && canManage && <th className="text-center">操作</th>}
                     </tr>
-                  </thead>
-                  <tbody>
-                    {detail.lines.map(line => {
+                  </thead>}>
+                    {(line, focusable) => {
                       const draft = grossDrafts[line.id] ?? (line.gross !== null ? String(line.gross) : '')
                       return (
-                        <tr key={line.id}>
-                          <td>
+                        <tr key={line.id} data-payroll-row={line.id} tabIndex={focusable ? 0 : undefined}
+                          className="focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring">
+                          <td className="[overflow-wrap:anywhere]" id={`${rowLabel}-line-${line.id}`}>
                             <span className="font-medium">{line.employeeName}</span>
                             <span className="ml-1.5 font-mono text-xs text-muted-foreground tabular-nums">{line.empNo}</span>
                           </td>
@@ -548,6 +552,7 @@ function PayrollWorkspace({ companyId, canManage, canViewAccounts }: { companyId
                                 aria-invalid={!validGross(draft) && grossDrafts[line.id] !== undefined}
                                 placeholder="录入金额"
                                 aria-label={`${line.employeeName}应发工资`}
+                                aria-describedby={`${rowLabel}-line-${line.id}`}
                                 onChange={e => setGrossDrafts(prev => ({ ...prev, [line.id]: e.target.value }))}
                                 className="ml-auto h-8 w-28 text-right text-sm tabular-nums"
                               />
@@ -562,6 +567,7 @@ function PayrollWorkspace({ companyId, canManage, canViewAccounts }: { companyId
                                 size="sm"
                                 variant="outline"
                                 className="h-8 px-2.5 text-xs"
+                                aria-describedby={`${rowLabel}-line-${line.id}`}
                                 disabled={busy || !validGross(draft)}
                                 onClick={() => saveLine.mutate({ payrollId: detail.id, lineId: line.id, gross: Number(draft) })}
                               >
@@ -571,9 +577,8 @@ function PayrollWorkspace({ companyId, canManage, canViewAccounts }: { companyId
                           )}
                         </tr>
                       )
-                    })}
-                  </tbody>
-                </ReportTable>
+                    }}
+                </PayrollLineTable>
               </div>
             )}
           </SectionCard>
