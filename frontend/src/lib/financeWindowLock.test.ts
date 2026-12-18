@@ -2,7 +2,7 @@
 import { webcrypto } from 'node:crypto'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { stubFinanceStorage } from '@/test/financeStorage'
-import { collectFinanceMarkers, financeWindowLock } from './financeWindowLock'
+import { collectFinanceMarkers, financeListLock, financeWindowLock } from './financeWindowLock'
 
 const name = 'test-pay:合成操作'
 const lock = (slot = name) => financeWindowLock(slot, '另一窗口处理中')
@@ -16,6 +16,28 @@ afterEach(() => {
   vi.unstubAllGlobals()
   vi.restoreAllMocks()
   localStorage.clear()
+})
+
+it('异步取锁期间另一窗口写入又清空时停止旧提交，新的主动操作不受影响', async () => {
+  stubFinanceStorage()
+  const list = () => financeListLock(name, '已占用', Error)
+  const delayed = list()
+  let resume!: () => void
+  const wait = new Promise<void>(resolve => { resume = resolve })
+  vi.stubGlobal('navigator', { locks: { request: async (_n: string, _o: object, task: (l: object) => Promise<unknown>) => {
+    await wait
+    return task({})
+  } } })
+  const second = delayed.run(sent)
+  vi.stubGlobal('navigator', {})
+  const first = list()
+  await first.run(async () => { first.write('[1]'); first.write(null) })
+  expect(localStorage.getItem(name)).toBeNull()
+  resume()
+  await expect(second).rejects.toThrow('请先核对')
+  expect(sent).not.toHaveBeenCalled()
+  expect(await list().run(sent)).toBe(17)
+  expect(sent).toHaveBeenCalledOnce()
 })
 
 it('只回收本范围已过期的完成标记，等待期间写入的待核记录不能被删除', async () => {

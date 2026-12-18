@@ -85,6 +85,33 @@ export function financeWindowLock(slot: string, busy: string, Failure: new (mess
   return { run, check }
 }
 
+// 待核列表可能从空到有再回到空。另一窗口在异步取锁期间已经写完时，
+// 只比对列表内容会漏掉这次变化。每个列表只保留一个无业务内容的版本号。
+export function financeListLock(slot: string, busy: string, Failure: new (message: string) => Error) {
+  const lock = financeWindowLock(slot, busy, Failure)
+  const revision = 'flowcube-finance-revision:' + slot
+  function current() {
+    try { return localStorage.getItem(revision) } catch { throw new Failure(unavailable) }
+  }
+  function run<T>(task: () => Promise<T>) {
+    const before = current()
+    return lock.run(async () => {
+      if (current() !== before) throw new Failure('其他窗口已处理过相关操作，请先核对结果')
+      return task()
+    })
+  }
+  function write(next: string | null) {
+    lock.check()
+    const stamp = createRequestKey('version')
+    localStorage.setItem(revision, stamp)
+    if (current() !== stamp) throw Error(unavailable)
+    if (next === null) localStorage.removeItem(slot)
+    else localStorage.setItem(slot, next)
+    if (localStorage.getItem(slot) !== next) throw Error(unavailable)
+  }
+  return { run, write, check: lock.check }
+}
+
 /** 已完成标记只在原窗口也超期后才可回收。按次限量串行处理，不扫描其他人的记录内容。 */
 export async function collectFinanceMarkers(scope: string, retention: number) {
   if (!scope) return

@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { webcrypto } from 'node:crypto'
+import { stubFinanceStorage } from '@/test/financeStorage'
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
@@ -47,6 +48,7 @@ beforeEach(async () => {
   vi.stubGlobal('crypto', webcrypto)
   localStorage.clear()
   vi.resetAllMocks()
+  stubFinanceStorage()
   useAuthStore.setState({ user })
   useCompanyStore.setState({ companyId: 1 })
   root = createRoot(document.createElement('div'))
@@ -64,6 +66,43 @@ afterEach(() => {
   localStorage.clear()
   vi.unstubAllGlobals()
   vi.restoreAllMocks()
+})
+
+test('缺少窗口协调能力时不登记、不变更状态，原生锁可用时仍能操作', async () => {
+  vi.stubGlobal('navigator', {})
+  stubFinanceStorage().options.abort = true
+  expect(await run(() => create.mutateAsync(body))).toBeInstanceOf(Error)
+  expect(await run(() => change.mutateAsync({ id: 41, action: 'redFlush', invoiceType: 2 }))).toBeInstanceOf(Error)
+  expect(created).not.toHaveBeenCalled()
+  expect(changed).not.toHaveBeenCalled()
+  expect(create.pending).toBe(false)
+  vi.stubGlobal('navigator', { locks: { request: (_n: string, _o: object, task: (lock: object) => unknown) => task({}) } })
+  expect(await run(() => create.mutateAsync(body))).toBeUndefined()
+  expect(created).toHaveBeenCalledOnce()
+})
+
+test('无原生锁时同一登记范围只能有一个持有者，迟到成功不能冲掉原记录', async () => {
+  vi.stubGlobal('navigator', {})
+  const db = stubFinanceStorage()
+  const now = Date.now()
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(now)
+  created.mockImplementationOnce(async () => {
+    clock.mockReturnValue(now + 120001)
+    return { id: 41 }
+  })
+  expect(await run(() => create.mutateAsync(body))).toBeInstanceOf(Error)
+  const key = created.mock.calls[0][1]!
+  expect(create.pending).toBe(true)
+  expect(create.current?.requestKey).toBe(key)
+  db.options.blocked = true
+  expect(await run(() => create.check.mutateAsync(key))).toBeInstanceOf(Error)
+  expect(statusApi).not.toHaveBeenCalled()
+  expect(create.pending).toBe(true)
+  db.options.blocked = false
+  statusApi.mockResolvedValueOnce(receipt('success', { id: 41 }))
+  expect(await run(() => create.check.mutateAsync(key))).toBeUndefined()
+  expect(create.pending).toBe(false)
+  expect(created).toHaveBeenCalledOnce()
 })
 
 test('确认后相同内容是新意图，首次明确超额可改正，均使用独立请求键', async () => {

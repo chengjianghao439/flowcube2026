@@ -5,6 +5,7 @@ import { getActiveAccountsApi, getExpenseClaimApi, payExpenseClaimApi, type Expe
 import { getOperationRequestStatusApi, type OperationRequestStatus } from '@/api/operation-requests'
 import { usePermission } from '@/hooks/usePermission'
 import { currentApiEndpoint } from '@/lib/apiEndpoint'
+import { financeWindowLock } from '@/lib/financeWindowLock'
 import { OPERATION_CLOCK_MARGIN_MS, OPERATION_RETENTION_MS } from '@/lib/criticalTerminalStorage'
 import { PERMISSIONS as P } from '@/lib/permission-codes'
 import { createRequestKey } from '@/lib/requestKey'
@@ -144,9 +145,13 @@ export function useExpensePayment(invalidate: () => void, active: boolean) {
   async function perform(task: Task) {
     if (!slot || !records) throw new PaymentNotice('本地付款核对记录不可读，请先核对报销单和账户流水。')
     const id = 'pay' in task ? task.pay.id : task.check.target
+    const lockKey = slot + ':' + id
+    const busy = '其他窗口正在处理付款，请稍后核对。'
+    const lock = financeWindowLock(lockKey, busy, PaymentNotice)
     const old = records.find(r => r.target === id)
     let expected = old
     function guard() {
+      lock.check()
       const latest = decode(read(slot))
       if (!isCurrent() || !latest || JSON.stringify(latest.find(r => r.target === id)) !== JSON.stringify(expected) || !view
         || ('pay' in task && (!canPay || target?.id !== id))
@@ -170,8 +175,8 @@ export function useExpensePayment(invalidate: () => void, active: boolean) {
           throw new PaymentNotice('无法保存付款核对记录，请检查本地存储并核对原单。')
         } finally { listeners.forEach(notify => notify()) }
       }
-      if (!navigator.locks?.request) return write()
-      return navigator.locks.request(slot, write)
+      if (navigator.locks?.request) return navigator.locks.request(slot, write)
+      return financeWindowLock(slot, busy, PaymentNotice).run(async () => write())
     }
     const config = { skipGlobalError: true, automaticReplay: false as const, _authSessionGeneration: generation, _apiBaseRevision: revision }
     async function run() {
@@ -245,15 +250,10 @@ export function useExpensePayment(invalidate: () => void, active: boolean) {
       return { id, message: '付款完成，已记入账户流水' }
     }
 
-    const lockKey = slot + ':' + id
     if (inFlight.has(lockKey)) throw new PaymentNotice('正在处理付款，请稍后核对。')
     inFlight.add(lockKey)
     try {
-      if (!navigator.locks?.request) return await run()
-      return await navigator.locks.request(lockKey, { ifAvailable: true }, lock => {
-        if (!lock) throw new PaymentNotice('其他窗口正在处理付款，请稍后核对。')
-        return run()
-      })
+      return await lock.run(run)
     } finally { inFlight.delete(lockKey) }
   }
 

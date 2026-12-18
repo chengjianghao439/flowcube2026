@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { ApiClientError, getApiClientBaseRevision, subscribeApiClientBaseURL } from '@/api/client'
 import { getOperationRequestStatusApi, type OperationRequestStatus } from '@/api/operation-requests'
 import { currentApiEndpoint } from '@/lib/apiEndpoint'
+import { financeListLock } from '@/lib/financeWindowLock'
 import { OPERATION_CLOCK_MARGIN_MS, OPERATION_RETENTION_MS } from '@/lib/criticalTerminalStorage'
 import { toast } from '@/lib/toast'
 import { hasPermission } from '@/lib/permissions'
@@ -126,8 +127,10 @@ function useInvoiceWrite<T extends InvoiceWrite>(action: Action, onResolvedElsew
   }, [slot, action, qc, bound, onResolvedElsewhere])
 
   async function perform(body?: InvoiceWrite, checkKey?: string) {
+    const lock = financeListLock(slot, '其他窗口正在处理发票，请稍后核对', InvoiceGuardError)
     let expected = raw
     function guard() {
+      lock.check()
       const auth = useAuthStore.getState()
       const user = auth.user
       if (!mounted.current || !user || user.id !== userId || auth.sessionGeneration !== generation
@@ -142,9 +145,7 @@ function useInvoiceWrite<T extends InvoiceWrite>(action: Action, onResolvedElsew
       guard()
       expected = next.length ? JSON.stringify(next) : null
       try {
-        if (expected) localStorage.setItem(slot, expected)
-        else localStorage.removeItem(slot)
-        if (read(slot) !== expected) throw Error()
+        lock.write(expected)
       } catch { throw new InvoiceGuardError('无法保存发票核对记录，请检查本地存储并核对原操作') }
       listeners.forEach(notify => notify())
     }
@@ -218,11 +219,7 @@ function useInvoiceWrite<T extends InvoiceWrite>(action: Action, onResolvedElsew
     if (inFlight.has(slot)) throw new InvoiceGuardError('发票操作正在处理中，请稍后核对')
     inFlight.add(slot)
     try {
-      if (!navigator.locks?.request) return await run()
-      return await navigator.locks.request(slot, { ifAvailable: true }, lock => {
-        if (!lock) throw new InvoiceGuardError('其他窗口正在处理发票，请稍后核对')
-        return run()
-      })
+      return await lock.run(run)
     } finally { inFlight.delete(slot) }
   }
   const options = { onSuccess: () => invalidate(qc), retry: false, networkMode: 'always' as const }

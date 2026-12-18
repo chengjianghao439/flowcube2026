@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { act, createElement } from 'react'
 import { webcrypto } from 'node:crypto'
+import { stubFinanceStorage } from '@/test/financeStorage'
 import { fireEvent } from '@testing-library/dom'
 import { createRoot, type Root } from 'react-dom/client'
 import { MemoryRouter } from 'react-router-dom'
@@ -36,6 +37,7 @@ beforeEach(() => {
   localStorage.clear()
   vi.mocked(getOperationRequestStatusApi).mockReset()
   vi.stubGlobal('crypto', webcrypto)
+  stubFinanceStorage()
   useAuthStore.setState({ user })
   vi.mocked(updateInvoiceApi).mockReset().mockResolvedValue(undefined)
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })

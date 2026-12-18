@@ -76,12 +76,16 @@ const button = (text: string) =>
 
 const permissions = [PERMISSIONS.REFUND_ORDER_VIEW, PERMISSIONS.REFUND_ORDER_CREATE, PERMISSIONS.REFUND_ORDER_EXECUTE]
 beforeEach(() => {
+  // 切换退款单时只等待本单回执。模拟原生锁即时授予，备用锁时序由窗口锁测试覆盖。
+  const request = async (_slot: string, _opts: object, work: (lock: object) => unknown) => work({})
+  vi.stubGlobal('navigator', Object.assign(Object.create(navigator), { locks: { request } }))
   useAuthStore.getState().login('test', null, { id: 54, username: 'fixture', realName: '合成', roleId: 5, roleName: '财务', permissions })
 })
 
 afterEach(() => {
   // Radix Portal 会往 body 追加节点；失败时也要卸载，避免污染下一例
-  roots.splice(0).forEach(r => { try { r.unmount() } catch { /* 已卸载 */ } })
+  act(() => { roots.splice(0).forEach(r => r.unmount()) })
+  vi.unstubAllGlobals()
   hosts.splice(0).forEach(h => h.remove())
   qc.clear()
   useAuthStore.getState().logout()

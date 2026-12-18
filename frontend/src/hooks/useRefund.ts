@@ -7,6 +7,7 @@ import { hasPermission } from '@/lib/permissions'
 import { PERMISSIONS as P } from '@/lib/permission-codes'
 import { saleEntryEpoch, subscribeSaleEntry } from '@/lib/saleEntryOwner'
 import { currentApiEndpoint } from '@/lib/apiEndpoint'
+import { financeListLock } from '@/lib/financeWindowLock'
 import { OPERATION_CLOCK_MARGIN_MS, OPERATION_RETENTION_MS } from '@/lib/criticalTerminalStorage'
 import { createRequestKey } from '@/lib/requestKey'
 import { toast } from '@/lib/toast'
@@ -138,8 +139,10 @@ function useRefundOperation<T extends number | CreateRefundParams>(
   async function perform(body?: T, check?: Pending) {
     if (!records) throw new RefundGuardError('本地退款核对记录不可读，请先核对退款单和资金流水。')
     const rows = records
+    const lock = financeListLock(slot, '其他窗口正在处理退款，请稍后核对。', RefundGuardError)
     let expected = raw
     function guard() {
+      lock.check()
       assertAccess(epoch, action, isCreate && !!body)
       if (!mounted.current || !isCurrent() || read(slot) !== expected) {
         throw new RefundGuardError('退款操作已变化，请核对原单和上次结果。')
@@ -149,9 +152,7 @@ function useRefundOperation<T extends number | CreateRefundParams>(
       guard()
       expected = next.length ? JSON.stringify(next) : null
       try {
-        if (expected) localStorage.setItem(slot, expected)
-        else localStorage.removeItem(slot)
-        if (read(slot) !== expected) throw Error()
+        lock.write(expected)
       } catch { throw new RefundGuardError('不能保存退款核对记录，请检查本地存储并核对原单。') }
       listeners.forEach(notify => notify())
     }
@@ -234,11 +235,7 @@ function useRefundOperation<T extends number | CreateRefundParams>(
     if (inFlight.has(slot)) throw new RefundGuardError('正在处理退款，请稍后核对。')
     inFlight.add(slot)
     try {
-      if (!navigator.locks?.request) return await run()
-      return await navigator.locks.request(slot, { ifAvailable: true }, lock => {
-        if (!lock) throw new RefundGuardError('其他窗口正在处理退款，请稍后核对。')
-        return run()
-      })
+      return await lock.run(run)
     } finally { inFlight.delete(slot) }
   }
   const options = {

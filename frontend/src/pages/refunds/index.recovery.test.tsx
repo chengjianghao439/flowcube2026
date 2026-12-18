@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { webcrypto } from 'node:crypto'
+import { stubFinanceStorage } from '@/test/financeStorage'
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { MemoryRouter } from 'react-router-dom'
@@ -68,6 +69,7 @@ beforeEach(async () => {
   vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} })
   localStorage.clear()
   vi.resetAllMocks()
+  stubFinanceStorage()
   useAuthStore.getState().login('test', null, user)
   fixture.create.mockResolvedValue(response)
   fixture.accounts.mockResolvedValue([{ id: 9, name: '合成账户' }])
@@ -236,6 +238,14 @@ it('同一窗口连续两次触发只写一次，其他窗口先确认后当前�
   await act(async () => submit.click())
   await settle()
   expect(fixture.create).toHaveBeenCalledOnce()
+})
+
+it('浏览器既无原生锁也无法领取备用锁时不提交退款，保留原稿', async () => {
+  await open()
+  stubFinanceStorage().options.abort = true
+  await click('创建退款单')
+  expect(fixture.create).not.toHaveBeenCalled()
+  expect(input('sale').value).toBe('SYN-ORD-1')
 })
 
 it('无法可靠保存原请求时不发送退款创建请求', async () => {

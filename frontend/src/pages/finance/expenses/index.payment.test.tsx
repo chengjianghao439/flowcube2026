@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { webcrypto } from 'node:crypto'
+import { stubFinanceStorage } from '@/test/financeStorage'
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { MemoryRouter } from 'react-router-dom'
@@ -96,6 +97,7 @@ beforeEach(async () => {
   vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} })
   localStorage.clear()
   vi.resetAllMocks()
+  stubFinanceStorage()
   useAuthStore.setState({ user, isAuthenticated: true, sessionGeneration: 5 })
   api.list.mockImplementation(async () => {
     const actor = useAuthStore.getState().user!
@@ -263,6 +265,19 @@ it('账户变化和重新读取 403 不允许用旧余额及旧账户付款', as
   expect(dialog()?.textContent).not.toContain(account.name)
   expect(button('确认付款')?.disabled).not.toBe(false)
   expect(api.pay).not.toHaveBeenCalled()
+})
+
+it('不能协调窗口时不发送付款，恢复后可按原表单重试', async () => {
+  await open()
+  await select()
+  const db = stubFinanceStorage()
+  db.options.fail = true
+  await click(button('确认付款'))
+  expect(api.pay).not.toHaveBeenCalled()
+  expect(stored()).toHaveLength(0)
+  db.options.fail = false
+  await click(button('确认付款'))
+  expect(api.pay).toHaveBeenCalledOnce()
 })
 
 it('本地记录写入失败绝不出款，首次确定的业务拒绝允许重新选择', async () => {
