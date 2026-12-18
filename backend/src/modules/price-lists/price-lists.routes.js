@@ -3,7 +3,7 @@ const { z } = require('zod')
 const ctrl = require('./price-lists.controller')
 const { authMiddleware, requirePermission } = require('../../middleware/auth')
 const { PERMISSIONS } = require('../../constants/permissions')
-const { validateBody } = require('../../utils/route')
+const { validateBody, validatePositiveIntParam } = require('../../utils/route')
 const router = Router()
 router.use(authMiddleware)
 
@@ -20,7 +20,7 @@ router.get('/customer-price', requirePermission(PERMISSIONS.PRICE_LIST_VIEW), ct
 router.post('/', requirePermission(PERMISSIONS.PRICE_LIST_CREATE), validateBody(z.object({ name:z.string().min(1), remark:z.string().optional() })), ctrl.create)
 
 // 批量更新价格表明细（覆盖写入）
-router.put('/:id/items', requirePermission(PERMISSIONS.PRICE_LIST_UPDATE), ctrl.updateItems)
+router.put('/:id/items', requirePermission(PERMISSIONS.PRICE_LIST_UPDATE), validatePositiveIntParam('id', '价格表编号'), ctrl.updateItems)
 
 // 更新客户关联的价格表
 // **必须注册在 `/:id` 之前**：Express 按注册顺序匹配，`/:id` 会先命中 `bind-customer`

@@ -88,6 +88,39 @@ test('价格表覆盖基于锁内旧集合并同事务保留四位单价差异�
   assert.equal(payload.rows[0].before.unitPrice, '1.2345')
   assert.equal(payload.rows[0].after.unitPrice, '1.2356')
 })
+test('整表覆盖遇到错误编号、缺价、非价格或越界，一行也不能删除或新增', async () => {
+  const good = { productId: 7, salePrice: 2 }
+  const badIds = [undefined, null, true, [7], '7e0', '0x7', '7.1', 0, -7, 7.1, Number.MAX_SAFE_INTEGER + 1]
+  const badPrices = [undefined, null, true, false, [], [2], '', '  ', '0x10', '1e1', -1, '100000000', '99999999.99995']
+  const examples = [
+    ...badIds.map(id => [id, good]),
+    ...badIds.map(productId => [3, { ...good, productId }]),
+    ...badPrices.map(salePrice => [3, { ...good, salePrice }]),
+  ]
+  for (const [id, last] of examples) {
+    const f = fixture()
+    const svc = loadService('backend/src/modules/price-lists/price-lists.service.js', { '../../config/db': { pool: f.pool } })
+    await assert.rejects(svc.updateItems(id, [good, last]), error => error.statusCode === 400, JSON.stringify([id, last]))
+    assert.equal(f.saved.length, 0)
+    assert.ok(!f.queries.some(q => /(?:DELETE FROM|INSERT INTO) price_list_items/.test(q.sql)))
+  }
+})
+test('整表覆盖保留显式零价、非负小数文本、末行优先与空数组清空', async () => {
+  for (const [items, expected] of [
+    [[{ productId: 7, salePrice: 6 }, { productId: '7', salePrice: 0 }], 0],
+    [[{ productId: 7, salePrice: '  .3400 ' }], 0.34],
+    [[{ productId: 7, salePrice: '99999999.9999' }], 99999999.9999],
+    [[], null],
+  ]) {
+    const f = fixture()
+    const svc = loadService('backend/src/modules/price-lists/price-lists.service.js', { '../../config/db': { pool: f.pool } })
+    await svc.updateItems('3', items)
+    const insert = f.queries.find(q => q.sql.includes('INSERT INTO price_list_items'))
+    assert.equal(f.queries.filter(q => q.sql.includes('DELETE FROM price_list_items')).length, 1)
+    assert.equal(insert?.params[0].length ?? 0, expected == null ? 0 : 1)
+    assert.equal(insert?.params[0][0][5] ?? null, expected)
+  }
+})
 test('差异留痕失败使价格表业务事务回滚', async () => {
   const f = fixture({ failAudit: true }), svc = loadService('backend/src/modules/price-lists/price-lists.service.js', { '../../config/db': { pool: f.pool } })
   await assert.rejects(svc.updateItems(3, [{ productId: 7, salePrice: 2 }]), /audit write failed/)

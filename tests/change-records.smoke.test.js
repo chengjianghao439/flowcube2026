@@ -163,6 +163,21 @@ async function main() {
       const list = await c.ok('POST', '/price-lists', { name: c.mark + '价格表' })
       await c.ok('PUT', `/price-lists/${list.id}/items`, { items: [{ productId: a.id, salePrice: 20.0001 }, { productId: b.id, salePrice: 21 }] })
       const payload = { items: [{ productId: a.id, salePrice: 20.0002 }, { productId: d.id, salePrice: 22 }], changeReason: '合成批量报价' }, key = crypto.randomUUID()
+      const url = `/price-lists/${list.id}/items`
+      const before = await c.ok('GET', url)
+      for (const [target, item] of [
+        [`/price-lists/${list.id}e0/items`, payload.items[1]],
+        [url, { productId: b.id + 0.5, salePrice: 1 }],
+        [url, { productId: b.id, salePrice: false }],
+        [url, { productId: b.id }],
+        [url, { productId: b.id, salePrice: '100000000' }],
+      ]) {
+        const bad = await c.request('PUT', target, { items: [payload.items[0], item] }, { key })
+        assert.equal(bad.status, 400)
+        assert.deepEqual(await c.ok('GET', url), before)
+        assert.equal((await audit('price-list', list.id)).length, 1)
+        assert.equal(Number((await c.one('SELECT COUNT(*) n FROM operation_requests WHERE request_key=?', [key])).n), 0)
+      }
       await c.ok('PUT', `/price-lists/${list.id}/items`, payload, { key }); await c.ok('PUT', `/price-lists/${list.id}/items`, payload, { key })
       const rows = await audit('price-list', list.id); assert.equal(rows.length, 2)
       const changes = rows.at(-1).payload.rows

@@ -2,6 +2,7 @@ const { assertQtyPrecision } = require('../../utils/qtyPrecision')
 const { createHash } = require('node:crypto')
 const ExcelJS = require('exceljs')
 const { parseBudgetedRows } = require('./importBudget')
+const { priceListRowId, priceListSalePrice, PRICE_LIST_OVERFLOW } = require('../price-lists/price-list-values')
 const { pool } = require('../../config/db')
 const AppError = require('../../utils/AppError')
 const { generateMasterCode } = require('../../utils/codeGenerator')
@@ -652,15 +653,14 @@ function priceImportRows(rows) {
     const [id, code, raw] = row
     const listId = typeof id === 'number' || typeof id === 'string' ? String(id).trim() : ''
     const productCode = typeof code === 'string' ? code.trim() : ''
-    const validId = /^[1-9]\d*$/.test(listId) && Number.isSafeInteger(Number(listId))
-    const price = typeof raw === 'number' ? raw
-      : typeof raw === 'string' && /^(?:\d+(?:\.\d*)?|\.\d+)$/.test(raw.trim()) ? Number(raw) : NaN
+    const validId = priceListRowId(listId) != null
+    const price = priceListSalePrice(raw)
     let error
     if (row.some(formula)) error = 'formula'
     else if ([id, code, raw].some(blank)) error = 'required'
     else if (!validId) error = 'id'
     else if (!productCode) error = 'code'
-    else if (!Number.isFinite(price) || price < 0) error = 'price'
+    else if (price == null) error = 'price'
     // 编码列被 Excel 转成数字时，无法判断原值是 1 还是 0001，不能猜测或与文本行合并。
     // 身份明确时保留错误末行，避免回退写入较早的售价。
     const key = validId && productCode && !formula(code) ? JSON.stringify([listId, productCode]) : i
@@ -717,7 +717,7 @@ async function preparePriceImport(conn, rows) {
     else if (!allowed.has(listId)) errors.push([i, 'list'])
     else if (!product) errors.push([i, 'product'])
     // DECIMAL(12,4) 四舍五入后溢出的行仍单独报错，不使同批有效行写入失败。
-    else if (price >= 99999999.99995) errors.push([i, 'range'])
+    else if (price >= PRICE_LIST_OVERFLOW) errors.push([i, 'range'])
     else values.push([Number(listId), product.id, product.code, product.name, product.unit, price])
   })
   values.sort((a, b) => a[0] - b[0] || a[1] - b[1])
