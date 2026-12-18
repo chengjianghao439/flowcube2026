@@ -627,7 +627,7 @@ test('closeReceiving rejects canceled or outside-scope original PO before IT sta
     assert.ok(!f.events.includes('IT:status')); assert.ok(!f.events.includes('finish'))
   }
 })
-test('real settle opt-in keeps source assertions/upsert but avoids reverse IT/PR locks; default still locks sources', async () => {
+test('real settle opt-in keeps source assertions and strict first insert but avoids reverse IT/PR locks; default still locks sources', async () => {
   for (const sourceReadMode of ['current', 'locked']) {
     const sqls = [], args = [], order = []
     const conn = { query: async (sql, params) => {
@@ -647,6 +647,8 @@ test('real settle opt-in keeps source assertions/upsert but avoids reverse IT/PR
     assert.deepEqual(order, ['source', 'gross', 'returned']); assert.equal(args[0][3], 92)
     assert.equal(sqls.filter(sql => /FROM inbound_tasks|FROM purchase_returns/.test(sql) && sql.includes('FOR UPDATE')).length, sourceReadMode === 'current' ? 0 : 2)
     assert.ok(sqls.at(-1).includes('confirm_status')); assert.ok(sqls.at(-1).includes('settlement_type'))
+    assert.doesNotMatch(sqls.at(-1), /ON DUPLICATE KEY|INSERT IGNORE/i)
+    assert.equal(sqls.filter(sql => /FROM payment_records/.test(sql) && sql.includes('FOR UPDATE')).length, 0)
   }
 })
 test('pending cancel controller returns 202 and truthful data, while completed cancel keeps original null/200', async () => {
