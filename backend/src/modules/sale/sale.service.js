@@ -556,13 +556,39 @@ async function rejectAdjustmentRequest(requestId, options) {
   return require('./sale.adjustment-requests').rejectAdjustmentRequest(requestId, options)
 }
 
-// 占库前的分仓预览：按明细行的产品，列出各仓库当前可用量，供占库弹窗逐行选仓库。
 async function latestReservationEventId(db, id, locking = false) {
   const [[event]] = await db.query(`SELECT id FROM sale_order_events
     WHERE sale_order_id=? AND event_type IN ('reserved', 'released') ORDER BY id DESC LIMIT 1${locking ? ' FOR SHARE' : ''}`, [id])
   return Number(event?.id ?? 0)
 }
 
+// 旧的分批发货改单可能把累计已占改写为当前活动量。补占不能据此再次占用已发数量。
+async function assertExecutionReservations(db, orderRow, rows) {
+  if (Number(orderRow.status) !== SALE_STATUS.PICKING || orderRow.commercial_model === 'kit-v1'
+      || !rows.some(row => Number(row.shipped_qty) > 0)) return
+  const mismatch = () => new AppError('累计预占与已发数量、当前预占不一致，请核对原销售单后再补占', 409, 'SALE_RESERVATION_LEDGER_MISMATCH')
+  const units = value => Math.round(Number(value ?? 0) * 100)
+  const outstanding = new Map()
+  for (const row of rows) {
+    const key = `${row.product_id}:${row.warehouse_id ?? orderRow.warehouse_id}`
+    const remaining = units(row.reserved_qty) - units(row.shipped_qty)
+    if (remaining < 0) throw mismatch()
+    outstanding.set(key, (outstanding.get(key) ?? 0) + remaining)
+  }
+  const [ledger] = await db.query(
+    `SELECT product_id, warehouse_id, SUM(qty) AS active_qty FROM stock_reservations
+       WHERE ref_type='sale_order' AND ref_id=? AND status=1 GROUP BY product_id, warehouse_id`,
+    [orderRow.id],
+  )
+  for (const row of ledger) {
+    const key = `${row.product_id}:${row.warehouse_id}`
+    if (outstanding.get(key) !== units(row.active_qty)) throw mismatch()
+    outstanding.delete(key)
+  }
+  if ([...outstanding.values()].some(value => value !== 0)) throw mismatch()
+}
+
+// 占库前按明细列出可用量，供占库弹窗逐行选仓库。
 async function getReservePreview(id, scopeWarehouseIds = null) {
   const [[orderRow]] = await pool.query(
     'SELECT * FROM sale_orders WHERE id = ? AND deleted_at IS NULL', [id],
@@ -579,6 +605,7 @@ async function getReservePreview(id, scopeWarehouseIds = null) {
   const [itemRows] = await pool.query('SELECT * FROM sale_order_items WHERE order_id = ? ORDER BY id', [id])
   if (!itemRows.length) throw new AppError('销售单无明细，无法占用库存', 400)
   for (const item of itemRows) assertInScope(scopeWarehouseIds, item.warehouse_id ?? orderRow.warehouse_id, '销售单')
+  await assertExecutionReservations(pool, orderRow, itemRows)
 
   const productIds = [...new Set(itemRows.map(r => r.product_id))]
   const availability = await getAvailabilityByProducts({ productIds, scopeWarehouseIds, includeExpected: true })
@@ -760,6 +787,7 @@ async function reserveStock(id, operator, items = [], { scopeWarehouseIds = null
     }
     handlingGuards.assertSaleItems(handlingLink, allItemRows, orderRow)
     if (!allItemRows.length) throw new AppError('销售单无明细，无法占用库存', 400)
+    await assertExecutionReservations(conn, orderRow, allItemRows)
     const itemById = new Map(allItemRows.map(r => [Number(r.id), r]))
     // 向后兼容：不传 items（旧客户端/测试）＝占满所有未占余量（等价于旧的整单占库）
     const effectiveItems = items.length

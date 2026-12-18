@@ -467,7 +467,7 @@ async function getAdjustmentDetail(adjustmentId, scopeWarehouseIds = null) {
 async function lockAdjustmentSale(conn, entryId, isContainerReturn) {
   const entryTable = isContainerReturn ? 'sale_order_adjustment_container_returns' : 'sale_order_adjustment_package_voids'
   const [[sale]] = await conn.query(
-    `SELECT so.id, so.status, so.task_id FROM sale_orders so
+    `SELECT so.id, so.status, so.task_id, so.warehouse_id FROM sale_orders so
      JOIN sale_order_adjustments a ON a.sale_order_id=so.id
      JOIN sale_order_adjustment_items i ON i.adjustment_id=a.id
      JOIN ${entryTable} e ON e.adjustment_item_id=i.id
@@ -760,12 +760,12 @@ async function checkAdjustmentClearedAndFinalize(conn, adjustmentId, { operator,
       [Number(item.new_required_qty), Number(item.new_required_qty), adj.warehouse_task_id, item.product_id],
     )
     await conn.query(
-      `UPDATE sale_order_items soi SET reserved_qty = (
+      `UPDATE sale_order_items soi SET reserved_qty = COALESCE(soi.shipped_qty, 0) + (
          SELECT COALESCE(SUM(sr.qty), 0) FROM stock_reservations sr
          WHERE sr.ref_type='sale_order' AND sr.ref_id=soi.order_id
-           AND sr.product_id=soi.product_id AND sr.warehouse_id=soi.warehouse_id AND sr.status=1
-       ) WHERE soi.order_id=? AND soi.product_id=? AND soi.warehouse_id=?`,
-      [adj.sale_order_id, item.product_id, Number(taskRow.warehouse_id)],
+           AND sr.product_id=soi.product_id AND sr.warehouse_id=? AND sr.status=1
+       ) WHERE soi.order_id=? AND soi.product_id=? AND COALESCE(soi.warehouse_id, ?)=?`,
+      [taskRow.warehouse_id, adj.sale_order_id, item.product_id, sale.warehouse_id, taskRow.warehouse_id],
     )
     // 已归还容器对应的原容器（可能是被拆分的原容器，也可能是整只被归还的容器本身）
     // 同步下调拣货扫码记录，见 reducePickScanLogForContainer 顶部说明。

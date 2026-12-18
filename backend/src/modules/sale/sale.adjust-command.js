@@ -483,12 +483,12 @@ async function adjustSingleTaskWithinTransaction(conn, {
 
   await syncExpectedBindingsAfterRebuild(conn, id)
   await conn.query(
-    `UPDATE sale_order_items soi SET reserved_qty = (
+    `UPDATE sale_order_items soi SET reserved_qty = COALESCE(soi.shipped_qty, 0) + (
        SELECT COALESCE(SUM(sr.qty), 0) FROM stock_reservations sr
        WHERE sr.ref_type='sale_order' AND sr.ref_id=soi.order_id
-         AND sr.product_id=soi.product_id AND sr.warehouse_id=soi.warehouse_id AND sr.status=1
+         AND sr.product_id=soi.product_id AND sr.warehouse_id=COALESCE(soi.warehouse_id, ?) AND sr.status=1
      ) WHERE soi.order_id=?`,
-    [id],
+    [orderRow.warehouse_id, id],
   )
 
   if (!descriptors.length) {

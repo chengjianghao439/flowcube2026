@@ -503,4 +503,42 @@ test('本轮真实事务与API验收', { concurrency: false }, async t => {
       FROM finance_accounts a LEFT JOIN finance_account_transactions t ON t.account_id=a.id WHERE a.id=? GROUP BY a.id`, [ctx.income.id])
     assert.equal(units4(balance.current_balance), units4(balance.opening_balance) + units4(balance.delta))
   })
+
+  await t.test('分批首发 6，改单将余 4 减为 3，不能再占首批 6 件，完结后 8 件可供另单', async () => {
+    const { product, containers } = await ctx.purchase({ quantity: 17, packages: [6, 3, 8] })
+    const create = async qty => {
+      const sale = await ctx.ok('POST', '/sale', ctx.saleBody(product, qty))
+      ctx.remember('sales', sale.id)
+      return sale.id
+    }
+    const id = await create(10)
+    const path = '/sale/' + id
+    const line = await ctx.one('SELECT id FROM sale_order_items WHERE order_id=?', [id])
+    const dispatch = async qty => {
+      await ctx.ok('POST', path + '/ship', { items: [{ id: Number(line.id), qty }] })
+      return Number((await ctx.one('SELECT task_id FROM sale_orders WHERE id=?', [id])).task_id)
+    }
+    await ctx.ok('POST', path + '/reserve', {})
+    await ctx.shipTask(await dispatch(6), containers[0])
+    const targetTaskId = await dispatch(4)
+    const { id: request } = await ctx.ok('POST', path + '/adjustment-requests',
+      ctx.saleBody(product, 3, { targetTaskId, changeReason: '剩余任务减一件' }))
+    await ctx.ok('POST', '/warehouse-tasks/adjustment-requests/' + request + '/report-intercept',
+      { interceptable: true }, { user: 'operator' })
+    await ctx.ok('POST', path + '/adjustment-requests/' + request + '/confirm', {})
+    const ledger = async () => Number((await ctx.one(
+      "SELECT COALESCE(SUM(qty),0) AS held FROM stock_reservations WHERE ref_type='sale_order' AND ref_id=? AND status=1", [id])).held)
+    const [item] = (await ctx.ok('GET', path + '/reserve-preview')).items
+    assert.deepEqual([item.quantity, item.reservedQty, item.remainToReserve, await ledger()], [9, 9, 0, 3])
+    rejected(await ctx.post(path + '/reserve', { items: [{ id: Number(line.id), qty: 6 }] }), 400)
+    assert.equal(await ledger(), 3)
+    await ctx.shipTask(targetTaskId, containers[1])
+    const final = await ctx.one('SELECT quantity,shipped_qty,reserved_qty FROM sale_order_items WHERE id=?', [line.id])
+    assert.deepEqual([Number(final.quantity), Number(final.shipped_qty), Number(final.reserved_qty)], [9, 9, 9])
+    assert.equal(await ledger(), 0)
+    assert.equal(await ctx.stock(product.id), 8)
+    const other = await create(8)
+    await ctx.ok('POST', '/sale/' + other + '/reserve', {})
+    assert.equal(Number((await ctx.one('SELECT reserved_qty FROM sale_order_items WHERE order_id=?', [other])).reserved_qty), 8)
+  })
 })

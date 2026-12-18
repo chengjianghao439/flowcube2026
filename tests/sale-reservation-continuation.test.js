@@ -18,7 +18,7 @@ const { assertQtyPrecision } = require('../backend/src/utils/qtyPrecision')
 const file = path.resolve(__dirname, '../backend/src/modules/sale/sale.service.js')
 const source = () => fs.readFileSync(file, 'utf8')
 
-function fixture({ status = 3, quantity = 10, reserved = 4, shipped = 4, allowDecimal = 0, pending = false, fault = false, replay = false, creditLimit = null, creditUsed = 0, code = source() } = {}) {
+function fixture({ status = 3, quantity = 10, reserved = 4, shipped = 4, ledger, allowDecimal = 0, pending = false, fault = false, replay = false, creditLimit = null, creditUsed = 0, code = source() } = {}) {
   const order = { id: 9, order_no: '合成续量单', status, customer_id: 5, warehouse_id: 2, total_amount: 200, discount_amount: 0 }
   const item = { id: 19, order_id: 9, product_id: 7, product_name: '合成商品', warehouse_id: 2, unit: '个', quantity, reserved_qty: reserved, dispatched_qty: reserved, shipped_qty: shipped }
   const calls = [], reserves = [], events = []
@@ -35,6 +35,12 @@ function fixture({ status = 3, quantity = 10, reserved = 4, shipped = 4, allowDe
       if (sql.includes('FROM warehouse_tasks')) return [pending ? [{ id: 30 }] : []]
       if (sql.includes('SELECT warehouse_id FROM sale_order_items')) return [[{ warehouse_id: 2 }]]
       if (sql.includes('SELECT * FROM sale_order_items')) return [[item]]
+      if (sql.includes('FROM stock_reservations')) {
+        assert.deepEqual([...params], [9])
+        assert.match(sql, /status\s*=\s*1/)
+        assert.match(sql, /ref_type\s*=\s*'sale_order'/)
+        return [ledger ?? [{ product_id: 7, warehouse_id: 2, active_qty: Math.max(0, reserved - shipped) }]]
+      }
       if (sql.includes('SELECT id FROM sale_order_events')) return [[]]
       if (sql.includes('FROM inventory_warehouses')) return [[{ id: 2, name: '合成仓', is_active: 1 }, { id: 3, name: '第二合成仓', is_active: 1 }]]
       if (sql.includes('UPDATE sale_order_items SET warehouse_id')) { item.warehouse_id = params[0]; return [{ affectedRows: 1 }] }
@@ -116,6 +122,44 @@ test('原仓不变：已发后累计预占非零仍禁止补占换仓', async ()
   const f = fixture()
   await assert.rejects(reserve(f, 6, 3), { code: 'RESERVE_WAREHOUSE_CHANGE_NOT_ALLOWED' })
   assert.equal(f.item.warehouse_id, 2)
+})
+test('部分实发后旧单仅记录活动预占，预览、显式补占和整单补占均拒绝，不能把实发部分重复预占', async () => {
+  for (const shipped of [1, 6]) {
+    // 原预占 9，改单写回时漏加已实发数。已派可以小于现存活动量，不能只比较已派。
+    const f = fixture({ quantity: 10, reserved: 9, shipped })
+    f.item.reserved_qty = 9 - shipped
+    f.item.dispatched_qty = shipped
+    const conflict = { code: 'SALE_RESERVATION_LEDGER_MISMATCH' }
+    await assert.rejects(f.svc.getReservePreview(9, [2]), conflict)
+    await assert.rejects(reserve(f, 1), conflict)
+    assert.equal(f.reserves.length, 0)
+    assert.equal(f.events.length, 0)
+    f.item.reserved_qty = 9 - shipped
+    await assert.rejects(f.svc.reserveStock(9, actor, [], options), conflict)
+    assert.equal(f.reserves.length, 0)
+    assert.equal(f.events.length, 0)
+  }
+})
+test('旧单活动量缺失、串仓、串商品或多出账本行都阻止补占，合法小数按百分位核对', async () => {
+  const held = { product_id: 7, warehouse_id: 2, active_qty: '0.20' }
+  const partial = { quantity: 1, shipped: 0.1, reserved: 0.3, allowDecimal: 1 }
+  for (const ledger of [[], [{ ...held, warehouse_id: 3 }], [{ ...held, product_id: 8 }], [held, { ...held, warehouse_id: 3 }]]) {
+    const f = fixture({ ...partial, ledger })
+    await assert.rejects(reserve(f, 0.7), { code: 'SALE_RESERVATION_LEDGER_MISMATCH' })
+    assert.equal(f.reserves.length, 0)
+  }
+  const f = fixture({ ...partial, ledger: [held] })
+  f.item.warehouse_id = null
+  await reserve(f, 0.7)
+  assert.equal(f.item.reserved_qty, 1)
+})
+test('部分实发后保留原未派预占，只补确实剩余的一件', async () => {
+  const f = fixture({ quantity: 10, reserved: 9, shipped: 6 })
+  f.item.dispatched_qty = 6
+  assert.equal((await f.svc.getReservePreview(9, [2])).items[0].remainToReserve, 1)
+  await reserve(f, 1)
+  assert.equal(f.item.reserved_qty, 10)
+  assert.deepEqual(f.reserves.map(r => r.qty), [1])
 })
 test('取消或改单待仓库确认时补占拒绝，原请求未进入库存引擎', async () => {
   const f = fixture({ pending: true })
