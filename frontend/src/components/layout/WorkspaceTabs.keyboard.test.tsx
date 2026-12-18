@@ -69,6 +69,34 @@ test('标签栏有 tablist、可聚焦 tab 按钮，关闭按钮独立且键盘�
   expect(namedButton('关闭 商品管理').tabIndex).toBe(0)
 })
 
+test('新激活或缩窗时，标题与关闭按钮一起滚入可见区，焦点仍交给标题', async () => {
+  const observed = new Set<Element>()
+  const frames = new Set<() => void>()
+  vi.stubGlobal('ResizeObserver', class {
+    private reveal: () => void
+    constructor(reveal: () => void) { this.reveal = reveal; frames.add(reveal) }
+    observe(el: Element) { observed.add(el) }
+    disconnect() { frames.delete(this.reveal) }
+  })
+  await render()
+  const scroll = vi.mocked(Element.prototype.scrollIntoView)
+  const pair = (title: string) => {
+    const group = tab(title).parentElement!
+    expect(group.contains(namedButton('关闭 ' + title))).toBe(true)
+    expect(scroll.mock.contexts.at(-1)).toBe(group)
+    expect(observed.has(group)).toBe(true)
+  }
+  pair('销售订单')
+  await key(tab('销售订单'), 'End')
+  await settle()
+  pair('商品管理')
+  expect(document.activeElement).toBe(tab('商品管理'))
+  scroll.mockClear()
+  for (const reveal of frames) reveal()
+  expect(scroll).toHaveBeenCalledTimes(1)
+  pair('商品管理')
+})
+
 test('tablist 只包含或拥有标签，关闭按钮不冒充其允许子角色', async () => {
   await render()
   const list = host.querySelector<HTMLElement>('[role="tablist"]')!
