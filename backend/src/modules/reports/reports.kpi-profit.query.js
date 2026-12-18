@@ -398,28 +398,29 @@ function mapKpiValues(sale = {}, received = 0) {
   }
 }
 
+const kpiTotals = `COALESCE(SUM(s.gmv), 0) AS gmv, COALESCE(SUM(s.cost), 0) AS cost, COUNT(*) AS orderCount,
+                   COALESCE(SUM(s.estimated_cost_amount), 0) AS estimatedCostAmount,
+                   COALESCE(SUM(s.missing_cost_line_count), 0) AS missingCostLineCount`
+
+async function readKpiMonth(conn, month, scopeWarehouseIds, adjustments) {
+  const start = `${month}-01`
+  const end = `${shiftKpiMonth(month, 1)}-01`
+  const saleQuery = kpiSalesQuery(start, end, scopeWarehouseIds, adjustments)
+  const receiptQuery = kpiReceiptsQuery(start, end, scopeWarehouseIds)
+  const [sale, receipt] = await Promise.all([
+    fetchOne(`SELECT ${kpiTotals} FROM (${saleQuery.sql}) s`, saleQuery.params, conn),
+    fetchOne(`SELECT COALESCE(SUM(pe.amount), 0) AS received ${receiptQuery.sql}`, receiptQuery.params, conn),
+  ])
+  return mapKpiValues(sale, receipt.received)
+}
+
 /** KPI 当期与对比期：销售按业务日期，回款按到账日期，均用半开月区间。 */
 async function fetchKpiRows(params = {}, conn = pool, sharedAdjustments) {
   const normalized = normalizeKpiParams(params)
   const { period, offsetPeriods, scopeWarehouseIds } = normalized
   const adjustments = sharedAdjustments ?? await kpiAdjustments(conn, { ...normalized, months: 1 })
   const prevPeriod = shiftKpiMonth(period, offsetPeriods)
-  const readMonth = async (month) => {
-    const start = `${month}-01`
-    const end = `${shiftKpiMonth(month, 1)}-01`
-    const saleQuery = kpiSalesQuery(start, end, scopeWarehouseIds, adjustments)
-    const receiptQuery = kpiReceiptsQuery(start, end, scopeWarehouseIds)
-    const [sale, receipt] = await Promise.all([
-      fetchOne(
-        `SELECT COALESCE(SUM(s.gmv), 0) AS gmv, COALESCE(SUM(s.cost), 0) AS cost, COUNT(*) AS orderCount,
-                COALESCE(SUM(s.estimated_cost_amount), 0) AS estimatedCostAmount,
-                COALESCE(SUM(s.missing_cost_line_count), 0) AS missingCostLineCount
-         FROM (${saleQuery.sql}) s`, saleQuery.params, conn,
-      ),
-      fetchOne(`SELECT COALESCE(SUM(pe.amount), 0) AS received ${receiptQuery.sql}`, receiptQuery.params, conn),
-    ])
-    return mapKpiValues(sale, receipt.received)
-  }
+  const readMonth = month => readKpiMonth(conn, month, scopeWarehouseIds, adjustments)
   const [current, previous] = await Promise.all([readMonth(period), readMonth(prevPeriod)])
   return { period, prevPeriod, current, previous }
 }
@@ -468,20 +469,66 @@ async function fetchKpiByWarehouseRows(params = {}, conn = pool, sharedAdjustmen
      GROUP BY s.warehouse_id
      ORDER BY gmv DESC, s.warehouse_id ASC`, saleQuery.params, conn,
   )
-  return rows.map(r => {
-    const { received: _received, ...values } = mapKpiValues(r)
-    return { warehouseId: Number(r.warehouse_id), warehouseName: r.warehouse_name, ...values }
-  })
+  return rows.map(mapKpiWarehouse)
+}
+
+function mapKpiWarehouse(row) {
+  const { gmv, cost, orderCount } = row
+  const { received: _received, ...values } = mapKpiValues({ gmv, cost, orderCount })
+  return { warehouseId: Number(row.warehouse_id), warehouseName: row.warehouse_name, ...values }
 }
 
 async function fetchKpiReportRows(params = {}) {
   const normalized = normalizeKpiParams(params)
+  const { period, months, offsetPeriods, scopeWarehouseIds } = normalized
+  const prevPeriod = shiftKpiMonth(period, offsetPeriods)
+  const first = shiftKpiMonth(period, 1 - months)
+  const start = `${first}-01`
+  const end = `${shiftKpiMonth(period, 1)}-01`
   return withExportSnapshot(pool, async conn => {
     const adjustments = await kpiAdjustments(conn, normalized)
-    const comparison = await fetchKpiRows(normalized, conn, adjustments)
-    const trend = await fetchKpiTrendRows(normalized, conn, adjustments)
-    const byWarehouse = await fetchKpiByWarehouseRows(normalized, conn, adjustments)
-    return { ...comparison, trend, byWarehouse }
+    const saleQuery = kpiSalesQuery(start, end, scopeWarehouseIds, adjustments)
+    // 一次汇总产出每月小计和当期分仓。月小计直接由原始销售金额计算，避免累加舍入后的分仓数值。
+    // sale_date 已按半开区间排除 NULL，总计的月份为 NULL。用 GROUPING 区分小计与空仓分组。
+    const sales = await fetchMany(
+      `SELECT m.*, COALESCE(w.name, m.snapshot_name) AS warehouse_name
+       FROM (
+         SELECT DATE_FORMAT(s.sale_date, '%Y-%m') AS month, s.warehouse_id,
+                GROUPING(s.warehouse_id) AS month_total, MAX(s.warehouse_name) AS snapshot_name,
+                ${kpiTotals}
+         FROM (${saleQuery.sql}) s
+         GROUP BY month, s.warehouse_id WITH ROLLUP
+       ) m
+       LEFT JOIN inventory_warehouses w ON w.id = m.warehouse_id
+       WHERE m.month IS NOT NULL AND (m.month_total = 1 OR m.month = ?)
+       ORDER BY m.gmv DESC, m.warehouse_id ASC`,
+      [...saleQuery.params, period], conn,
+    )
+    const monthly = new Map()
+    const byWarehouse = []
+    for (const row of sales) {
+      if (Number(row.month_total) === 1) monthly.set(row.month, row)
+      else byWarehouse.push(mapKpiWarehouse(row))
+    }
+
+    // 到账和销售分开按月汇总，避免遗漏无销售但有回款的月份。
+    const receiptQuery = kpiReceiptsQuery(start, end, scopeWarehouseIds)
+    const receipts = await fetchMany(
+      `SELECT DATE_FORMAT(pe.payment_date, '%Y-%m') AS month, SUM(pe.amount) AS received
+       ${receiptQuery.sql} GROUP BY month`, receiptQuery.params, conn,
+    )
+    const received = new Map(receipts.map(r => [r.month, r.received]))
+    const card = month => mapKpiValues(monthly.get(month) ?? { estimatedCostAmount: 0 }, received.get(month))
+    const current = card(period)
+    const previous = prevPeriod >= first && prevPeriod <= period
+      ? card(prevPeriod)
+      : await readKpiMonth(conn, prevPeriod, scopeWarehouseIds, adjustments)
+    const trend = Array.from({ length: months }, (_, i) => {
+      const month = shiftKpiMonth(first, i)
+      const { estimatedCostAmount: _estimated, missingCostLineCount: _missing, ...values } = card(month)
+      return { month, ...values }
+    })
+    return { period, prevPeriod, current, previous, trend, byWarehouse }
   })
 }
 

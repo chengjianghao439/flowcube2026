@@ -9,7 +9,7 @@ const methods = ['fetchPurchaseStatsRows', 'fetchSaleStatsRows', 'fetchInventory
 const plain = value => JSON.parse(JSON.stringify(value))
 
 // 同一份业务结果只能读取同一个时点。模拟第一次 SELECT 后另一连接提交更改。
-function reportingFixture(failAt) {
+function reportingFixture(failAt, respond) {
   const events = [], calls = []
   let live = 100, snapshot
   const query = async (sql, params, inTransaction) => {
@@ -22,6 +22,11 @@ function reportingFixture(failAt) {
     live = 200
     calls.push({ sql, params: plain(params), value, inTransaction })
     if (calls.length === failAt) throw new Error('统计读取失败')
+    if (respond) return [respond(sql, value)]
+    if (sql.includes('WITH ROLLUP')) return [[
+      { month: '2040-02', month_total: 1, gmv: value },
+      { month: '2040-02', month_total: 0, gmv: value, warehouse_id: 7 },
+    ]]
     return [[{ saleAmount: value, total_amount: value, gmv: value, month: '2040-02', warehouse_id: 7 }]]
   }
   const pool = {
@@ -39,15 +44,16 @@ function reportingFixture(failAt) {
   vm.runInNewContext(fs.readFileSync(filename, 'utf8'), {
     module: loaded, require: id => id === '../../config/db' ? { pool } : localRequire(id),
   }, { filename })
-  return { api: loadMetrics(loaded.exports), calls, events }
+  return { api: loadMetrics(loaded.exports), queries: loaded.exports, calls, events }
 }
 
 for (const method of ['kpiMetrics', 'profitAnalysis']) {
-  test(method + ' 七次读取在同一只读快照，提交和错误都释放连接', async () => {
+  const reads = method === 'kpiMetrics' ? 3 : 7
+  test(method + ' 的 ' + reads + ' 次读取在同一只读快照，提交和每一步失败都释放连接', async () => {
     const params = { period: '2040-02', startDate: '2040-02-01', endDate: '2040-02-29', scopeWarehouseIds: [7] }
     const { api, calls, events } = reportingFixture()
     const result = await api[method](params)
-    assert.equal(calls.length, 7)
+    assert.equal(calls.length, reads)
     assert.ok(calls.every(c => c.inTransaction && c.value === 100 && c.params.some(v => Array.isArray(v) && v[0] === 7)))
     assert.deepEqual(events, ['SET TRANSACTION ISOLATION LEVEL REPEATABLE READ', 'START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY', 'commit', 'release'])
     if (method === 'profitAnalysis') {
@@ -58,11 +64,72 @@ for (const method of ['kpiMetrics', 'profitAnalysis']) {
       assert.equal(result.byWarehouse[0].gmv, 100)
       assert.equal(result.trend.at(-1).gmv, 100)
     }
-    const fail = reportingFixture(4)
-    await assert.rejects(fail.api[method](params), /统计读取失败/)
-    assert.deepEqual(fail.events.slice(2), ['rollback', 'release'])
+    for (let i = 1; i <= reads; i++) {
+      const fail = reportingFixture(i)
+      await assert.rejects(fail.api[method](params), /统计读取失败/)
+      assert.deepEqual(fail.events.slice(2), ['rollback', 'release'])
+    }
   })
 }
+
+test('KPI 窗口内含跨年与本期自比只汇总一次销售，窗外只补对比月并保留整单仓权限', async () => {
+  const a = [7, 8]
+  const bounds = ['2039-12-01', '2040-03-01']
+  for (const [offsetPeriods, outside] of [[0, []], [-2, []], [-4, ['2039-10-01', '2039-11-01']], [2, ['2040-04-01', '2040-05-01']]]) {
+    const input = { period: '2040-02', months: 3, offsetPeriods, scopeWarehouseIds: a }
+    const { queries, calls, events } = reportingFixture()
+    await queries.fetchKpiReportRows(input)
+    assert.equal(calls.length, outside.length ? 5 : 3)
+    assert.ok(calls.every(c => c.inTransaction && c.value === 100))
+    const [adjusted, sales, receipts, extraSale, extraReceipt] = calls
+    assert.deepEqual(adjusted.params, [...bounds, ...outside, a, a])
+    assert.deepEqual(sales.params, [...bounds, a, a, '2040-02'])
+    assert.deepEqual(receipts.params, [...bounds, a, a])
+    assert.match(sales.sql, /GROUPING\(s\.warehouse_id\) AS month_total/i)
+    assert.match(sales.sql, /GROUP BY month, s\.warehouse_id WITH ROLLUP/i)
+    assert.match(sales.sql, /month IS NOT NULL AND .*month_total.* OR .*month = \?/)
+    assert.match(sales.sql, /ORDER BY .*gmv DESC, .*warehouse_id ASC/)
+    assert.match(receipts.sql, /pe\.payment_date >= \? AND pe\.payment_date < \?/)
+    assert.equal(calls.filter(c => c.sql.includes('GROUP BY so.id')).length, outside.length ? 2 : 1)
+    for (const call of calls) {
+      assert.equal(call.params.length, (call.sql.match(/\?/g) || []).length)
+      assert.match(call.sql, /so\.warehouse_id IN \(\?\).*si_scope\.warehouse_id NOT IN \(\?\)/s)
+    }
+    assert.deepEqual(events.slice(2), ['commit', 'release'])
+    if (outside.length) {
+      for (const call of [extraSale, extraReceipt]) assert.deepEqual(call.params, [...outside, a, a])
+      for (let i = 1; i <= 5; i++) {
+        const fail = reportingFixture(i)
+        await assert.rejects(fail.queries.fetchKpiReportRows(input), /统计读取失败/)
+        assert.deepEqual(fail.events.slice(2), ['rollback', 'release'])
+      }
+    }
+  }
+})
+
+test('KPI 按数据库原始小计各自舍入，区分真实空仓和月小计，保留仅到账月份及完整成本口径', async () => {
+  const { queries } = reportingFixture(null, sql => {
+    if (sql.includes('WITH ROLLUP')) return [
+      { month: '2040-02', month_total: 1, gmv: '100.0049', cost: '20.0051', orderCount: '2', estimatedCostAmount: '2.12', missingCostLineCount: '1' },
+      { month: '2040-02', month_total: 0, warehouse_id: null, warehouse_name: '未归属', gmv: '50.0025', cost: '10', orderCount: 1, estimatedCostAmount: 0 },
+      { month: '2040-02', month_total: 0, warehouse_id: 7, warehouse_name: '历史仓', gmv: '50.0024', cost: '10.0051', orderCount: 1, estimatedCostAmount: 2.12 },
+    ]
+    if (sql.includes('FROM payment_entries')) return [{ month: '2040-01', received: '44.20' }]
+    return []
+  })
+  const data = plain(await queries.fetchKpiReportRows({ period: '2040-02', months: 3 }))
+  const zero = { gmv: 0, grossProfit: 0, orderCount: 0, received: 0, avgOrderValue: 0 }
+  const current = { gmv: 100, grossProfit: 80, orderCount: 2, received: 0, avgOrderValue: 50 }
+  assert.deepEqual(data.current, { ...current, estimatedCostAmount: 2.12, missingCostLineCount: 1 })
+  assert.deepEqual(data.previous, { ...zero, received: 44.2, estimatedCostAmount: 0, missingCostLineCount: 0 })
+  assert.deepEqual(data.trend, [
+    { month: '2039-12', ...zero }, { month: '2040-01', ...zero, received: 44.2 }, { month: '2040-02', ...current },
+  ])
+  assert.deepEqual(data.byWarehouse, [
+    { warehouseId: 0, warehouseName: '未归属', gmv: 50, grossProfit: 40, orderCount: 1, avgOrderValue: 50 },
+    { warehouseId: 7, warehouseName: '历史仓', gmv: 50, grossProfit: 40, orderCount: 1, avgOrderValue: 50 },
+  ])
+})
 
 test('利润日期在取连接前校验，单边、空范围和末日保留，三项销售查询不包裹索引列', async () => {
   const invalid = reportingFixture()

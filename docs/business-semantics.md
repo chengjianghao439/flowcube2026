@@ -603,6 +603,12 @@ PDA 拆分、塑料盒放货与还原必须明确设备身份并有有效非空�
 - **散件盒低水位/空盒主动补盒**：`GET /api/plastic-boxes/replenish-alerts` 仅统计同仓内存在可用未锁定整件库存（`container_type=1, status=1, remaining_qty>0, locked_by_task_id IS NULL`）且散件盒已空或余量 `<= lowThreshold` 的商品，用于提前补盒而不改动任何库存事实。
 - **退货上架库位推荐**：`GET /api/return-tasks/:id/putaway-suggestion` 按「同仓同商品已有在库库位 Top 5 → 同仓启用空库位 Top 5」推荐上架位，偏离推荐库位上架时在库位作业备注留痕。
 
+## 经营看板的统计范围
+
+经营看板按销售业务日和实际到账日分别汇总，同一只读快照包含成交调整依据、趋势、本期及对比期、当期分仓。趋势窗口含本期，对比月在窗口内时复用月小计，窗口外只补查指定月。没有销售的月份仍显示当月回款。利润分析沿用创建时间筛选。
+
+销售沿用整单仓库范围及已履约口径。月小计直接汇总未舍入的销售额和成本，不能加总界面已舍入的分仓毛利。分仓按订单头仓号合并，优先显示当前名称，缺失时使用单据名称。月小计与无归属分组用 `GROUPING` 区分。估算成本和缺失成本行数仍只展示在两期汇总。回归见 `tests/reports-date-scope-bindings.test.js` 和 `tests/reports-values.smoke.test.js`。
+
 ## 2026-12-09 ERP 仅决策与 PDA 唯一物理执行边界
 
 - **其他出库与报废两段式执行**：ERP 创建并提交其他出库申请单（`stock_outbound_orders`）或审批报废单（`inventory_disposal_orders`）均不扣减库存；由绑定本仓的 PDA 在 `/pda/misc-outbound` 逐箱扫描实际来源条码扣减并按余量生成新标签打印任务。

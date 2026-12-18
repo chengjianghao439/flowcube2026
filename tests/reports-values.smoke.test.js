@@ -21,6 +21,7 @@
  * 利润库存按专属仓库及日期做精确断言，finally 清理本次夹具。
  */
 
+const { isDeepStrictEqual } = require('node:util')
 const {
   createLogger,
   prepareSmokeContext,
@@ -129,6 +130,7 @@ async function verifyAdjustedSale({ pool, warehouse, product, order, day, log, n
       const scopeWarehouseIds = [warehouse]
       const p = await reportsSvc.profitAnalysis({ startDate: day, endDate: day, scopeWarehouseIds })
       const k = await reportsSvc.kpiMetrics({ period: day.slice(0, 7), months: 1, scopeWarehouseIds })
+      await compareKpiReport(log, label, { period: day.slice(0, 7), months: 2, scopeWarehouseIds })
       const sku = p.products.find(row => row.id === product)
       log.assert(label + '利润汇总、订单、商品按同一份已发预算计算',
         near(p.summary.saleAmount, net) && near(p.saleOrders[0]?.totalAmount, net) && near(sku?.revenueAmount, net)
@@ -266,6 +268,18 @@ async function verifyProfitAnalysis(ctx, log) {
   }
 }
 
+// 原有三个独立入口作为基准，逐字段比较计算结果、数组顺序及对外字段集合。
+async function compareKpiReport(log, label, input) {
+  const queries = require('../backend/src/modules/reports/reports.query')
+  const actual = await queries.fetchKpiReportRows(input)
+  const comparison = await queries.fetchKpiRows(input)
+  const trend = await queries.fetchKpiTrendRows(input)
+  const byWarehouse = await queries.fetchKpiByWarehouseRows(input)
+  log.assert('KPI 联合查询与三个独立入口一致，' + label,
+    isDeepStrictEqual(actual, { ...comparison, trend, byWarehouse }))
+  return actual
+}
+
 async function verifyKpiMetrics(ctx, log) {
   const { pool, customer } = ctx
   const warehouses = [], products = [], orders = [], records = []
@@ -398,6 +412,36 @@ async function verifyKpiMetrics(ctx, log) {
     reportPool.query = function(sql, args) { sqlCalls.push({ sql, args }); return originalQuery.call(this, sql, args) }
     try { await queries.fetchKpiTrendRows(params) } finally { reportPool.query = originalQuery }
     log.assert('KPI 趋势销售/回款SQL均在数据库按下月首日截断', sqlCalls.length === 2 && sqlCalls.every(({sql,args}) => /(?:sale_date|payment_date)\s*<\s*\?/.test(sql) && args.includes('2040-03-01')))
+
+    // 新增合成月份在既有检查之后构造。仓库 b 已软删除，历史单及同额排序仍按头仓 ID 保留。
+    await pool.query('UPDATE product_items SET cost_price=0, avg_cost=0 WHERE id=?', [products[1]])
+    const july = await addOrder('2040-07-01', 20, 2, { costs: [null, null], quantity: 1, itemWh: null })
+    await addOrder('2040-07-31', 20, 2, { wh: b, name: '历史仓名', costs: [3, 0], quantity: 1 })
+    await addReceipt(july, [['2040-08-31', 11.11]])
+    for (const wh of [a, b]) await addOrder('2040-10-01', 20, 0, { wh, costs: [1.0049, 0], quantity: 1 })
+
+    const compareReport = (label, input) => compareKpiReport(log, label, input)
+    const julyParams = { period: '2040-07', months: 2, offsetPeriods: 0, scopeWarehouseIds: [a, b] }
+    const same = await compareReport('当期自比及成本缺失', julyParams)
+    log.assert('KPI 自比两期均含估算与缺失成本，空行仓仍随头仓计入', near(same.current.gmv, 36)
+      && near(same.current.grossProfit, 31) && near(same.current.estimatedCostAmount, 2)
+      && same.current.missingCostLineCount === 1 && isDeepStrictEqual(same.current, same.previous))
+    log.assert('KPI 同额分仓按 ID 升序，软删仓仍按现有名称显示', same.byWarehouse.length === 2
+      && same.byWarehouse[0]?.warehouseId === a && same.byWarehouse[1]?.warehouseId === b
+      && same.byWarehouse.every(row => row.warehouseName === 'KPI同名仓' && near(row.gmv, 18)))
+    const onlyReceipt = await compareReport('空月、仅到账、窗口首月', { ...julyParams, period: '2040-09', months: 3, offsetPeriods: -2 })
+    log.assert('KPI 仅到账月保留回款，空月不造仓库，比较月保留成本信息', onlyReceipt.current.orderCount === 0
+      && onlyReceipt.byWarehouse.length === 0 && near(onlyReceipt.trend[1]?.received, 11.11)
+      && onlyReceipt.trend[1]?.orderCount === 0 && onlyReceipt.previous.missingCostLineCount === 1)
+    const exact = await compareReport('四位成本及窗外负偏移', { ...julyParams, period: '2040-10', months: 1, offsetPeriods: -3 })
+    log.assert('KPI 月毛利从原始成本计算，不累加舍入后的分仓', near(exact.current.grossProfit, 37.99)
+      && exact.byWarehouse.length === 2 && exact.byWarehouse.every(row => near(row.grossProfit, 19)))
+    await compareReport('正偏移至仅到账月', { ...julyParams, offsetPeriods: 1 })
+    await compareReport('跨年及窗口内比较', params)
+    await compareReport('混仓受限', { ...params, scopeWarehouseIds: [a, b] })
+    await compareReport('混仓均授权', { ...params, scopeWarehouseIds: warehouses })
+    await compareReport('无归属到账与已删来源', { ...params, scopeWarehouseIds: null })
+    await compareReport('无仓范围', { ...params, scopeWarehouseIds: [] })
   } finally {
     if (records.length) { await pool.query('DELETE FROM payment_entries WHERE record_id IN (?)', [records]); await pool.query('DELETE FROM payment_records WHERE id IN (?)', [records]) }
     if (orders.length) { await pool.query('DELETE FROM sale_order_items WHERE order_id IN (?)', [orders]); await pool.query('DELETE FROM sale_orders WHERE id IN (?)', [orders]) }
