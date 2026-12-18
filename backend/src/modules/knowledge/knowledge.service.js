@@ -13,6 +13,7 @@ const AppError = require('../../utils/AppError')
 const { safeJsonParse } = require('../../utils/safeJsonParse')
 const {
   chunkMarkdownText,
+  detectExtension,
   parseUploadedFile,
   parseCategoryImportWorkbook,
   buildCategoryImportTemplateBuffer,
@@ -484,6 +485,7 @@ async function importByCategories(file, operator, { signal = null } = {}) {
   const originalName = Buffer.from(file.originalname || 'import.xlsx', 'latin1').toString('utf8')
   const categories = await loadAllCategories()
   const { validEntries, errors } = await parseCategoryImportWorkbook(originalName, file.buffer, categories, { signal })
+  const fileExt = detectExtension(originalName)
 
   if (!validEntries.length) {
     return { importedCount: 0, errorCount: errors.length, errors }
@@ -503,11 +505,12 @@ async function importByCategories(file, operator, { signal = null } = {}) {
            (doc_type, scope_type, title, summary, source_filename, file_ext, file_size,
             raw_markdown, parse_status, version, is_active, tags_json,
             created_by, created_by_name, updated_by, updated_by_name)
-         VALUES (?, ?, ?, ?, ?, 'xlsx', ?, ?, 'ready', 1, 1, ?, ?, ?, ?, ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'ready', 1, 1, ?, ?, ?, ?, ?)`,
         [
           entry.docType, entry.scopeType, entry.title,
           entry.rawMarkdown.slice(0, 160),
           originalName.slice(0, 255),
+          fileExt,
           Buffer.byteLength(entry.rawMarkdown, 'utf8'),
           entry.rawMarkdown,
           JSON.stringify(entry.tags),

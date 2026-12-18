@@ -1010,6 +1010,19 @@ test('知识库仅改正文时保留原 JSON 列，显式标签可替换、去�
   assert.deepEqual(actions, ['begin', 'lock', 'write', 'rollback', 'release'])
 })
 
+test('知识库分类导入沿用解析器确认的文件格式，保留原名和各行字节数', async () => {
+  const { svc, writes } = knowledgeFixture([])
+  const buffer = Buffer.from('大分类,小分类,知识类型,知识标题,知识内容\n,,业务规则,合成规则,甲正文\n,,业务规则,合成二,乙🌱')
+  for (const originalname of ['items.csv', 'items.2026.CSV']) {
+    const result = await svc.importByCategories({ originalname, buffer }, { id: 7 })
+    assert.equal(result.importedCount, 2)
+    for (const { params } of writes.slice(-2)) {
+      assert.deepEqual(params.slice(4, 6), [originalname, 'csv'])
+      assert.equal(params[6], Buffer.byteLength(params[7], 'utf8'))
+    }
+  }
+})
+
 test('知识库使用已认证请求操作人，编辑保留原创建人，上传、导入和别名均有归属', async () => {
   const { getOperatorFromRequest } = require('../backend/src/utils/operator')
   const maker = getOperatorFromRequest({ user: { userId: 7, realName: '合成登记员' } })
