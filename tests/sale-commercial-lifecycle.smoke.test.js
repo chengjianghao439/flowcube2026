@@ -320,6 +320,11 @@ async function main() {
     const reserveKey=randomUUID()
     await svc.reserveStock(sale.id,operator(),items.map(i=>({id:i.id,warehouseId:fixture.warehouseId,qty:i.productId===fixture.products[0]?1:8})),{commercialModel:'kit-v1',expectedRevision:1,requestKey:reserveKey})
     await svc.reserveStock(sale.id,operator(),[],{commercialModel:'kit-v1',expectedRevision:1,requestKey:reserveKey})
+    // 同一物料在两个套装与普通行共用物理明细，历史价只能取普通行。纯配件不能占据最近一笔。
+    const historyFor = productId => http(`/sale/customer-price-history?customerId=${fixture.customerId}&productId=${productId}&limit=1`, undefined, { method: 'GET' })
+    const ordinaryHistory = await historyFor(fixture.products[0])
+    assert.deepEqual(ordinaryHistory.map(row => [row.orderId, row.quantity, row.unitPrice]), [[sale.id, 1, 30]])
+    assert.deepEqual(await historyFor(fixture.products[1]), [])
     await assert.rejects(svc.ship(sale.id,operator(),{commercialModel:'kit-v1',expectedRevision:1,groups:detail.commercialGroups.filter(g=>g.kind==='kit').map(g=>({groupId:g.id,qty:1})),requestKey:randomUUID()}))
     const dispatchKey=randomUUID(),a=detail.commercialGroups[0]
     await svc.ship(sale.id,operator(),{commercialModel:'kit-v1',expectedRevision:1,groups:[{groupId:a.id,qty:1}],requestKey:dispatchKey})

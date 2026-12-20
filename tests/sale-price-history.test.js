@@ -23,6 +23,19 @@ test('非法 customerId / productId 返回 400 INVALID_PARAM 且不查库', asyn
   assert.equal(queried, false)
 })
 
+test('普通行沿用原单价，保留不足一分的价格和行金额尾差', async () => {
+  const db = {
+    query: async () => [[
+      { order_id: 3, unit_price: '1.23450000', amount: '1.23', quantity: '1', entry_qty: '1', unit: '件' },
+      { order_id: 2, unit_price: '1.23450000', amount: '2.47', quantity: '2', entry_qty: '2', unit: '件' },
+      { order_id: 1, unit_price: '0.00490000', amount: '0.00', quantity: '1', entry_qty: '1', unit: '件' },
+    ]],
+  }
+  const rows = await findCustomerPriceHistory({ customerId: 10, productId: 20 }, db)
+  assert.deepEqual(rows.map(row => row.unitPrice), [1.2345, 1.2345, 0.0049])
+  assert.equal(Math.round(rows[0].unitPrice * 10000), 12345)
+})
+
 test('空仓库范围直接返回空数组且不查库', async () => {
   let queried = false
   const db = { query: async () => { queried = true; return [[]] } }
