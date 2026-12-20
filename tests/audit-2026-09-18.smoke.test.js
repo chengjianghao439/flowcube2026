@@ -594,6 +594,9 @@ async function main() {
     assert.equal(Number((await invoiceSvc.getInvoice(invId, otherCompany)).id), invId)
 
     // 跨账套红冲/删除必须被拒，且不得留下任何改动
+    await assert.rejects(() => invoiceSvc.changeStatus(invId, 'redFlush', { userId: 1 }, 1),
+      (e) => { assert.equal(e.statusCode, 404); return true })
+    // 保留旧动作名的边界检查，不能通过不支持的动作探知他账套发票。
     await assert.rejects(() => invoiceSvc.changeStatus(invId, 'reverse', { userId: 1 }, 1),
       (e) => { assert.equal(e.statusCode, 404); return true })
     await assert.rejects(() => invoiceSvc.removeInvoice(invId, { userId: 1 }, 1),
@@ -601,7 +604,12 @@ async function main() {
     const [[still]] = await conn.query('SELECT status, deleted_at FROM fin_invoices WHERE id=?', [invId])
     assert.equal(Number(still.status), 1, '状态不得被跨账套红冲')
     assert.equal(still.deleted_at, null, '不得被跨账套软删')
-  })
+    // 对照同一张发票，同账套使用当前生效的动作必须可以完成红冲。
+    assert.equal((await invoiceSvc.changeStatus(invId, 'redFlush', { userId: 1 }, otherCompany)).status, 2)
+    const [[changed]] = await conn.query('SELECT status, deleted_at FROM fin_invoices WHERE id=? AND company_id=?', [invId, otherCompany])
+    assert.equal(Number(changed.status), 2)
+    assert.equal(changed.deleted_at, null)
+  }, 'READ COMMITTED')
 
   test('★P1 占库期改单（状态 2/6 无任务）必须拦下重复 (商品,仓库) 明细行', async f => {
     // 占库期分支在 `if (!orderRow.task_id)` 处提前 return，而重复行校验原先只写在执行期分支内，
