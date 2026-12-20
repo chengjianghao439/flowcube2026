@@ -115,6 +115,8 @@ export const executeStockOutboundOrderApi = (
     { scans },
     {
       ...config,
+      automaticReplay: false,
+      _erpApiFallbackTried: true,
       skipGlobalError: true,
       headers: {
         ...config?.headers,
