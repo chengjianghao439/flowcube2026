@@ -67,6 +67,40 @@ test('静态契约与反向验证：341 迁移生成列、PDA 三道写门与删
   }))
 })
 
+test('移库查货与商品绑货架先按编码或条码解析，多个商品匹配时不写入', async () => {
+  let candidates = [{ id: 5, code: 'P000002', name: '导轨', is_active: 1 }]
+  const conn = {
+    async beginTransaction() {}, async rollback() {}, release() {},
+    async query(sql, args) {
+      if (sql.includes('FROM warehouse_racks')) return [[{ id: 10, warehouse_id: 1, code: 'A01', status: 1 }]]
+      assert.match(sql, /FROM product_items/)
+      if (sql.includes('barcode = ? OR code = ?')) {
+        assert.match(sql, /LIMIT 2/)
+        assert.deepEqual(args, ['P000002', 'P000002'])
+        return [candidates]
+      }
+      assert.equal(candidates.length, 0, '仅无显式匹配时允许按旧数字编号解析')
+      assert.match(sql, /WHERE id = \?/)
+      assert.equal(Number(args[0]), 2)
+      return [[{ id: 2, code: 'OLD', is_active: 1 }]]
+    },
+  }
+  await withStubbedPool({ ...conn, async getConnection() { return conn } }, async () => {
+    const lookup = () => require(inventorySvcPath).getProductByBarcode('P000002')
+    const bind = () => require(rackBindingsPath).bindProductToRack({ rackId: 10, scanCode: 'P000002' },
+      { userId: 1 }, { scopeWarehouseIds: [1], pdaWarehouseId: 1 })
+    assert.equal((await lookup()).productId, 5)
+    candidates[0].is_active = 0
+    await assert.rejects(bind(), { code: 'PRODUCT_DISABLED' })
+    candidates.push({ id: 7, barcode: 'P000002', is_active: 1 })
+    for (const run of [bind, lookup]) {
+      await assert.rejects(run(), { statusCode: 409, code: 'PRODUCT_BARCODE_AMBIGUOUS' })
+    }
+    candidates = []
+    assert.equal((await lookup()).productId, 2)
+  })
+})
+
 test('rack-bindings.service：首次绑定自动设主、重复扫幂等返回、解绑主位自动递补备选', async () => {
   const bindingsTable = []
   let nextId = 100

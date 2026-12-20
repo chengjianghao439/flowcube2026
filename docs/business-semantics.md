@@ -68,6 +68,10 @@
 - **上架推荐三层优先级（`inbound-tasks.suggestion.js`）**：`getPutawaySuggestion` 升级为「① 本仓商品绑定货架/库位（主位优先，细化库位直推、整架绑定展开该货架下启用库位且优先同品聚集→空库位）→ ② 同商品已有在库库位（`same_product`）→ ③ 本仓空库位（`empty_location`）」；哪怕商品当前零库存，首次入库或断货补货上架仍能精准指路，扫码偏离仍走既有「连扫两次确认 + `deviatedFromSuggestion` 留痕」软引导。
 - **按商品找货与货架反查（`inventory.service.js`）**：`queryByProductKeyword` 改为以 `product_items` 为主体检索（支持 `P…`/商品条码/编码/货号/名称，零库存商品亦可查到本仓绑定货架/库位），返回 `bindings`、`totalQty`、`availableQty`、`lockedQty` 与在库容器明细；新增 `GET /api/inventory/query-by-rack` 支持扫货架码（`H…`/`RCK…`/编码）查看已绑商品与该货架全部在库容器；`queryByBarcode` 同步附带 `productBindings`。
 
+### 商品标签识别
+
+货架绑定与库内移库复用 `findProductForScan`。库存箱、散件盒仍先走各自的容器校验。商品标签先查未删除的商品编码和商品条码，即使两个字段都命中同一商品也只计一次。匹配多个商品时返回 `409 PRODUCT_BARCODE_AMBIGUOUS` 并提示核对，不根据启用状态或数字后缀猜测。均未匹配时才尝试旧 P/PRD 数字编号，货架绑定另保留货号兜底。停用商品仍不能新绑定。保留既有绑定和已有库存。
+
 ## 销售历史价
 
 明细的历史价供员工主动点选。只在当前客户和可见行仓内选取未删除、非草稿、未取消的销售单，先按单位与来源筛选，再取最近记录。原普通单使用单价字段，保留四位小数，不用已收至分的金额反推。未记录辅助单位的旧单仍须有明确且相同的基本单位。录入单位不符、换算率不为一或数量口径不一致时跳过。

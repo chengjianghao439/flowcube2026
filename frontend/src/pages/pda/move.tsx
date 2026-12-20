@@ -9,7 +9,7 @@
  *    仅调整库位，不改变库存数量；权限由 INVENTORY_CONTAINER_MOVE 与后端仓库范围守卫。
  */
 import { ArrowRight, CircleCheck, MapPin, Package, Trash2 } from 'lucide-react'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import PdaHeader from '@/components/pda/PdaHeader'
 import PdaCard from '@/components/pda/PdaCard'
@@ -86,17 +86,8 @@ const MOVE_STEPS = [
   { id: 'after', label: '移后复核' },
 ] as const
 
-function matchesProductBarcode(raw: string, product: MoveProductInfo): boolean {
-  const code = raw.trim().toUpperCase()
-  if (!code) return false
-  if (product.productBarcode && product.productBarcode.trim().toUpperCase() === code) return true
-  if (product.productCode && product.productCode.trim().toUpperCase() === code) return true
-  const parsed = parseBarcode(code)
-  if (parsed.type === 'product' && parsed.id != null && parsed.id === product.productId) return true
-  return false
-}
-
 interface MoveDraftSnapshot {
+  productCheckedOnline?: boolean
   step: MoveStep
   product: MoveProductInfo | null
   beforeProductVerified: boolean
@@ -116,10 +107,10 @@ function readMoveDraft(storageKey: string): MoveDraftSnapshot | null {
     return {
       step,
       product: parsed.product ?? null,
-      beforeProductVerified: Boolean(parsed.beforeProductVerified),
+      beforeProductVerified: parsed.productCheckedOnline === true && Boolean(parsed.beforeProductVerified),
       containers: Array.isArray(parsed.containers) ? parsed.containers : [],
       targetLocation: parsed.targetLocation ?? null,
-      afterProductVerified: Boolean(parsed.afterProductVerified),
+      afterProductVerified: parsed.productCheckedOnline === true && Boolean(parsed.afterProductVerified),
       afterVerifiedIds: Array.isArray(parsed.afterVerifiedIds) ? parsed.afterVerifiedIds.map(Number).filter(n => Number.isFinite(n)) : [],
     }
   } catch {
@@ -158,6 +149,7 @@ export default function PdaMovePage() {
         return
       }
       const snapshot: MoveDraftSnapshot = {
+        productCheckedOnline: true,
         step,
         product,
         beforeProductVerified,
@@ -318,6 +310,42 @@ export default function PdaMovePage() {
     }
   }, [err, moveAction, networkStatus, ok, resetAll, warn])
 
+  // 编码的数字后缀不代表商品主键，移前与移后都以服务端的唯一匹配为准。
+  const productRead = useRef<AbortController | null>(null)
+  useLayoutEffect(() => () => {
+    productRead.current?.abort()
+    productRead.current = null
+  }, [draftKey])
+
+  const readProduct = useCallback(async (code: string) => {
+    if (productRead.current) return null
+    const controller = new AbortController()
+    productRead.current = controller
+    setBusy(true)
+    try {
+      const found = await getInventoryProductByBarcodeApi(code, { signal: controller.signal })
+      if (controller.signal.aborted) return null
+      if (product && found.productId !== product.productId) {
+        err(`扫描的条码与当前商品「${product.productName}」不符，请核对实物标签`)
+        return null
+      }
+      return found
+    } catch (e: unknown) {
+      if (controller.signal.aborted) return null
+      if (e instanceof ApiClientError && e.status === 404) {
+        err('未识别到该商品条码，请扫描商品条码（或商品编码）及库存条码（I… / B…）')
+      } else {
+        err(formatPdaActionError(e, '识别商品条码失败，请重试'))
+      }
+      return null
+    } finally {
+      if (productRead.current === controller) {
+        productRead.current = null
+        setBusy(false)
+      }
+    }
+  }, [err, product])
+
   /** 第一步（移前核验）：扫描商品条码 + 全部待移库存条码 */
   const handleScanBefore = useCallback(async (raw: string): Promise<PdaScanOutcome> => {
     const trimmed = raw.trim()
@@ -395,23 +423,13 @@ export default function PdaMovePage() {
     }
 
     // 2. 扫商品条码（P… / 商品条码 / 商品编码）
-    if (product) {
-      if (matchesProductBarcode(trimmed, product)) {
-        if (beforeProductVerified) {
-          warn('商品条码已核验，请继续扫描库存条码或进入下一步')
-          return 'ignored'
-        }
-        setBeforeProductVerified(true)
-        ok(`商品条码核验通过：${product.productName}`)
-        return 'accepted'
-      }
-      err(`扫描的条码与当前商品「${product.productName}」不符，请核对商品条码或扫描库存条码（I… / B…）`)
-      return 'rejected'
+    const p = await readProduct(trimmed)
+    if (!p) return 'rejected'
+    if (beforeProductVerified) {
+      warn('商品条码已核验，请继续扫描库存条码或进入下一步')
+      return 'ignored'
     }
-
-    setBusy(true)
-    try {
-      const p = await getInventoryProductByBarcodeApi(trimmed)
+    if (!product) {
       setProduct({
         productId: p.productId,
         productCode: p.productCode,
@@ -419,21 +437,12 @@ export default function PdaMovePage() {
         productBarcode: p.productBarcode || null,
         unit: p.unit || '',
       })
-      setBeforeProductVerified(true)
       setLastMove(null)
-      ok(`商品已核验：${p.productName}，请扫描本次要移的所有库存条码`)
-      return 'accepted'
-    } catch (e: unknown) {
-      if (e instanceof ApiClientError && e.status === 404) {
-        err('未识别到该商品条码，请扫描商品条码（或商品编码）及库存条码（I… / B…）')
-      } else {
-        err(formatPdaActionError(e, '识别商品条码失败，请重试'))
-      }
-      return 'rejected'
-    } finally {
-      setBusy(false)
     }
-  }, [beforeProductVerified, busy, containers, err, ok, product, warn])
+    setBeforeProductVerified(true)
+    ok(product ? `商品条码核验通过：${p.productName}` : `商品已核验：${p.productName}，请扫描本次要移的所有库存条码`)
+    return 'accepted'
+  }, [beforeProductVerified, busy, containers, err, ok, product, readProduct, warn])
 
   /** 第二步（目标库位）：扫描或输入同仓目标库位 */
   const handleScanLocation = useCallback(async (raw: string): Promise<PdaScanOutcome> => {
@@ -477,23 +486,7 @@ export default function PdaMovePage() {
     const trimmed = raw.trim()
     if (!trimmed || busy || !product || !targetLocation) return 'ignored'
 
-    // 1. 复扫商品条码
-    if (matchesProductBarcode(trimmed, product)) {
-      if (afterProductVerified) {
-        warn('商品条码已复核，请继续复扫剩余库存条码')
-        return 'ignored'
-      }
-      setAfterProductVerified(true)
-      const doneNow = afterVerifiedIds.size === containers.length
-      if (doneNow) {
-        const committed = await submitBatchMove(product, containers, targetLocation)
-        return committed ? 'accepted' : 'rejected'
-      }
-      ok(`商品条码已复核，还剩 ${containers.length - afterVerifiedIds.size} 个库存条码待复扫`)
-      return 'accepted'
-    }
-
-    // 2. 复扫本次移库的库存条码
+    // 清单内的库存码按原箱复核，不能被同名商品条码截走。
     const matched = containers.find(c => c.barcode.toUpperCase() === trimmed.toUpperCase())
     if (matched) {
       if (afterVerifiedIds.has(matched.containerId)) {
@@ -517,9 +510,24 @@ export default function PdaMovePage() {
       return 'accepted'
     }
 
-    err(`条码 ${trimmed} 不匹配商品条码或本次移库清单，请核对实物标签`)
-    return 'rejected'
-  }, [afterProductVerified, afterVerifiedIds, busy, containers, err, ok, product, submitBatchMove, targetLocation, warn])
+    if (parseBarcode(trimmed).type === 'container') {
+      err(`条码 ${trimmed} 不匹配商品条码或本次移库清单，请核对实物标签`)
+      return 'rejected'
+    }
+    const checked = await readProduct(trimmed)
+    if (!checked) return 'rejected'
+    if (afterProductVerified) {
+      warn('商品条码已复核，请继续复扫剩余库存条码')
+      return 'ignored'
+    }
+    setAfterProductVerified(true)
+    if (afterVerifiedIds.size === containers.length) {
+      const committed = await submitBatchMove(product, containers, targetLocation)
+      return committed ? 'accepted' : 'rejected'
+    }
+    ok(`商品条码已复核，还剩 ${containers.length - afterVerifiedIds.size} 个库存条码待复扫`)
+    return 'accepted'
+  }, [afterProductVerified, afterVerifiedIds, busy, containers, err, ok, product, readProduct, submitBatchMove, targetLocation, warn])
 
   const beforeScannerPlaceholder = !product
     ? '先扫商品条码，再扫库存条码（I…/B…）'

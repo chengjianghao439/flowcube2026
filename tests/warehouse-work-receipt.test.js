@@ -289,6 +289,10 @@ for (const [action, data] of Object.entries({ 'inventory.batch-move': moveData, 
 }
 
 test('同位置换箱、合箱替换一个来源或拆箱数量不符均不能误认旧结果', async () => {
+  const move = replayFunction('inventory.batch-move', 2, moveData)
+  assert.deepEqual(await move([2], 2, { productId: 33 }), moveData)
+  await assert.rejects(move([2], 2, { productId: 34 }), { statusCode: 409, code: 'REQUEST_BODY_CONFLICT' })
+  await assert.rejects(move([1], 2, { productId: 34 }), { statusCode: 403 })
   await assert.rejects(replayFunction('inventory.batch-move', 2, moveData)([2], 2, { ids: [49] }), inconsistent)
   const merge = 'inventory.container.merge-cases'
   await assert.rejects(replayFunction(merge, 2, caseData[merge])([2], 2, { sourceContainerIds: [49, 41] }), inconsistent)

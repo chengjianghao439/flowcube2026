@@ -130,6 +130,9 @@
 
 ### 2026-12-09 PDA 强闭环加固：调拨在途拆分拦截、空盒可复用、打包重开清核验与移库幂等
 
+- 移前和移后商品复核以服务端查到的唯一商品编号为准。先扫箱时也要查码，歧义、商品不符、网络中断或离页不能触发移库。旧页面暂存的本地核验标记不能代替重新查码，保留暂存箱清单与目标位。回归见 `move.test.tsx` 和 `test:product-rack-bindings`。
+- 批量移库先核仓库权限、设备仓和原来源箱集合。同键带商品编号时还要与锁定的箱内商品相符，否则返回 `409 REQUEST_BODY_CONFLICT`。旧客户端省略商品编号、同组箱换序以及后续已移到其它库位均保留原结果查询。回归见 `warehouse-work-receipt.test.js`。
+
 - **调拨在途严禁拆合确认**：`inventory.split.js` 的 `listPendingConfirmContainersOp` 增加 `AND c.transfer_order_id IS NULL` 排除调拨在途箱；`containerEngine.js` 的 `confirmSplitContainer` 明确拒绝 `c.transfer_order_id != null`（`409 CONTAINER_IN_TRANSFER`），确认转 `ACTIVE` 时同步清零 `overdue_notified_at` / `overdue_escalated_at`，并在已确认幂等分支校验 `source_type === 'container_split'`，杜绝跨源误认。
 - **可复用空散件盒与跨权限扫码查询**：`inventory.service.js` 的 `getContainerByBarcode` 放行 `status = 2` 的可复用空散件盒（返回 `containerStatus: 'empty'`）并补返 `transferOrderId` / `sourceType` / `sourceRefId`；`GET /inventory/containers/barcode/:bc` 与 `GET /locations/code/:code` 改为 `requireAnyPermission` 覆盖各 PDA 单岗位权限，同时 `locations` 支持 `?warehouseId=` 与用户范围求交。
 - **批量移库原子幂等与范围前置复核**：`inventory.service.js` `assignContainersLocationBatch` 在按 `id ASC` 锁齐全部容器后，**先执行仓库范围（`assertInScope`）与设备仓核验，再调用 `beginResourceOperationRequest(..., { action: 'inventory.batch-move', resourceId: locationId })`** 与 `completeOperationRequest`；`system.controller.js` 回执查询同步校验 `warehouseId` 范围，确保范围被撤销后重放仍返回 `403 WAREHOUSE_SCOPE_DENIED`。

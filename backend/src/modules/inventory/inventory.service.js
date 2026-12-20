@@ -1504,25 +1504,7 @@ async function assignContainerLocation(containerId, locationId, scopeWarehouseId
 async function getProductByBarcode(barcode) {
   const code = String(barcode || '').trim()
   if (!code) throw new AppError('请扫描商品条码', 400)
-  let [[row]] = await pool.query(
-    `SELECT id, code, name, barcode, unit, article_number, spec, color
-       FROM product_items
-      WHERE deleted_at IS NULL AND (barcode = ? OR code = ?)
-      LIMIT 1`,
-    [code, code],
-  )
-  if (!row) {
-    const m = /^(?:P|PRD)(\d+)$/i.exec(code)
-    if (m) {
-      ;[[row]] = await pool.query(
-        `SELECT id, code, name, barcode, unit, article_number, spec, color
-           FROM product_items
-          WHERE deleted_at IS NULL AND id = ?
-          LIMIT 1`,
-        [Number(m[1])],
-      )
-    }
-  }
+  const row = await require('../products/products.scan').findProductForScan(pool, code)
   if (!row) {
     throw new AppError('未找到对应的商品条码，请核对商品标签后重试', 404, 'PRODUCT_BARCODE_NOT_FOUND')
   }
@@ -1590,6 +1572,10 @@ async function assignContainersLocationBatch(
       await require('./inventory.case-receipt').assertReplay(conn, reqState, scopeWarehouseIds, {
         requestedAction: 'inventory.batch-move.' + locationId, pdaWarehouseId, sourceIds: uniqueIds,
       })
+      // 原仓、设备与来源集合通过后，明确填写的商品也须与已锁定的原箱相符。
+      if (productId != null && rows.some(c => Number(c.product_id) !== Number(productId))) {
+        throw new AppError('商品与原移库条码不符，请查询原请求结果并核对实物，勿重复操作', 409, 'REQUEST_BODY_CONFLICT')
+      }
       await conn.rollback()
       return reqState.responseData
     }

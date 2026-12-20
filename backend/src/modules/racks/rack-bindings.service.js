@@ -1,6 +1,7 @@
 const { pool } = require('../../config/db')
 const AppError = require('../../utils/AppError')
 const { assertInScope, scopeFilter } = require('../../utils/warehouseScope')
+const { findProductForScan } = require('../products/products.scan')
 
 function fmtBindingRow(r) {
   return {
@@ -294,30 +295,18 @@ async function resolveProductForBinding(conn, { productId = null, scanCode = nul
     return resolveProductForBinding(conn, { productId: c.product_id, warehouseId })
   }
 
-  // 2) 产品条码 Pxxxxxx / PRDxxxxxx
-  const prdMatch = /^(?:P|PRD)(\d+)$/i.exec(raw)
-  if (prdMatch) {
-    const pid = Number(prdMatch[1])
-    const [[byId]] = await conn.query(
-      'SELECT id, code, name, barcode, article_number, spec, color, unit, is_active FROM product_items WHERE id = ? AND deleted_at IS NULL LIMIT 1',
-      [pid],
+  // 2) 与移库共用编码、商品条码和旧编号解析。货架绑定另保留按货号查询。
+  let row = await findProductForScan(conn, raw)
+  if (!row) {
+    const [[article]] = await conn.query(
+      `SELECT id, code, name, barcode, article_number, spec, color, unit, is_active
+         FROM product_items
+        WHERE deleted_at IS NULL AND article_number = ?
+        ORDER BY id ASC LIMIT 1`,
+      [raw],
     )
-    if (byId) {
-      if (Number(byId.is_active) === 0) throw new AppError(`商品「${byId.name}」已停用，无法绑定`, 400, 'PRODUCT_DISABLED')
-      return byId
-    }
+    row = article
   }
-
-  // 3) 商品条码 / 商品编码 / 货号精确匹配
-  const [[row]] = await conn.query(
-    `SELECT id, code, name, barcode, article_number, spec, color, unit, is_active
-       FROM product_items
-      WHERE deleted_at IS NULL
-        AND (barcode = ? OR code = ? OR article_number = ?)
-      ORDER BY (barcode = ?) DESC, (code = ?) DESC, id ASC
-      LIMIT 1`,
-    [raw, raw, raw, raw, raw],
-  )
   if (!row) throw new AppError(`未找到条码或编码为「${raw}」的商品`, 404, 'PRODUCT_NOT_FOUND')
   if (Number(row.is_active) === 0) throw new AppError(`商品「${row.name}」已停用，无法绑定`, 400, 'PRODUCT_DISABLED')
   return row
