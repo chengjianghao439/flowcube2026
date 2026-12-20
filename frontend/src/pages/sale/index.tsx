@@ -226,7 +226,7 @@ export default function SalePage() {
   // 当前生效筛选摘要（可逐项移除）
   const chips = [
     focus && {key:'focus',label:'优先待办排序',onRemove:()=>updateParams({focus:null,page:1})},
-    keyword && { key: 'keyword', label: `单号：${keyword}`, onRemove: () => updateParams({ keyword: null, page: 1 }) },
+    keyword && { key: 'keyword', label: `单号或客户名称：${keyword}`, onRemove: () => updateParams({ keyword: null, page: 1 }) },
     remark && { key: 'remark', label: `备注：${remark}`, onRemove: () => updateParams({ remark: null, page: 1 }) },
     operatorId && { key: 'operator', label: `经办人：${operatorName || operatorId}`, onRemove: () => updateParams({ operatorId: null, operatorName: null, page: 1 }) },
     statusFilter && !QUICK_STATUSES.some(item => item.value === statusFilter) && { key: 'status', label: `状态：${STATUS_LABELS[statusFilter] ?? statusFilter}`, onRemove: () => updateParams({ status: null, page: 1 }) },

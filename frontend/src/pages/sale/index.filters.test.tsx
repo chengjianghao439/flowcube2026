@@ -108,7 +108,7 @@ test('倒置日期禁用查询并拦截单号回车，单边与清除日期仍�
   await input(dates()[0], '2026-10-09')
   expect(dates().every(field => field.getAttribute('aria-invalid') === 'true')).toBe(true)
   expect(button('查询').disabled).toBe(true)
-  const orderNo = document.querySelector<HTMLInputElement>('input[placeholder="销售单号…"]')!
+  const orderNo = document.querySelector<HTMLInputElement>('input[placeholder="输入单号或客户名称"]')!
   await act(async () => orderNo.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })))
   retained()
   await input(dates()[1], '')

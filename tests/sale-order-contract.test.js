@@ -205,6 +205,7 @@ function saleListFixture({ pageRows = [], statusRows = [], total = 0 } = {}) {
     '../../constants/settlementType': require('../backend/src/constants/settlementType'),
     './sale.format': require('../backend/src/modules/sale/sale.format'),
     './sale.frozen-amounts': require('../backend/src/modules/sale/sale.frozen-amounts'),
+    './sale.list-order': require('../backend/src/modules/sale/sale.list-order'),
     './sale.presentation': { loadSalePresentation: async () => new Map() },
   })
   return { calls, svc }

@@ -312,6 +312,69 @@ test('采购导出按经办人编号和逾期状态筛选，原经办人名称�
   assert.deepEqual(queries[1].params, ['%合成经办人%'])
 })
 
+test('销售导出和列表应用相同的客户关键词、普通排序和待办顺序', async () => {
+  const { pool } = require(offlineDbPath)
+  const queries = []
+  pool.query = async (sql, params) => { queries.push({ sql: sql.replace(/\s+/g, ' '), params }); return [[]] }
+  try {
+    await exportService.getSaleExportPayload({ keyword: '合成A%_店', status: 1, scopeWarehouseIds: [3, 8] })
+    await exportService.getSaleExportPayload({ focus: 'pending', keyword: '合成', scopeWarehouseIds: [3] })
+  } finally {
+    pool.query = unexpectedDbCall
+  }
+  assert.equal(queries.length, 2)
+  const [normal, pending] = queries
+  for (const { sql } of queries) {
+    assert.match(sql, /AND \(o\.order_no LIKE \? OR o\.customer_name LIKE \?\)/)
+    assert.doesNotMatch(sql, /合成/)
+  }
+  assert.deepEqual(normal.params, [[3, 8], [3, 8], '%合成A%_店%', '%合成A%_店%', 1])
+  assert.deepEqual(pending.params, [[3], [3], '%合成%', '%合成%'])
+  assert.doesNotMatch(normal.sql, /focus_task|focus_credit/)
+  assert.match(normal.sql, /ORDER BY o\.created_at DESC,\s*o\.id DESC LIMIT 10001$/)
+  assert.match(pending.sql, /o\.status IN \(1,2,3,6\) OR EXISTS .*focus_task\.status<>8.*focus_task\.adjustment_requested_at IS NOT NULL/)
+  assert.match(pending.sql, /ORDER BY CASE WHEN EXISTS .*focus_task\.status<>8.*THEN 0 WHEN EXISTS .*focus_credit.*focus_proof\.expires_at > NOW\(\).*NOT EXISTS .*focus_newer\.id>focus_credit\.id.*THEN 1 ELSE 2 END, o\.created_at ASC,\s*o\.id ASC LIMIT 10001$/)
+})
+
+test('销售导出保留前九列，追加真实折后金额，并隐藏内部冻结依据', async () => {
+  const { pool } = require(offlineDbPath)
+  const frozen = {
+    order_id: 11, warehouse_id: 1, basis_origin: 'first_real_ship',
+    gross_basis: '200', discount_basis: '3', net_basis: '197',
+    source_snapshot: { version: 2, items: [{ id: 301, productId: 9, warehouseId: 1, quantity: '10', unitPrice: '20', amount: '200' }] },
+    lines: [{ id: 301, product_id: 9, warehouse_id: 1, quantity: '9', shipped_qty: '6', unit_price: '20' }],
+  }
+  const input = [
+    { total_amount: '180', discount_amount: '3', _frozenAmount: JSON.stringify(frozen) },
+    { total_amount: '180', discount_amount: '3', _frozenAmount: { ...frozen, lines: [] } },
+    { total_amount: '30', discount_amount: '5', _frozenAmount: null },
+    { total_amount: '10.1234', discount_amount: '0.0034', _frozenAmount: null },
+    { total_amount: '1.0000', discount_amount: '1.1', _frozenAmount: null },
+    { total_amount: '0.01', discount_amount: '0', _frozenAmount: { ...frozen, discount_basis: '200', net_basis: '0' } },
+    { total_amount: '42', discount_amount: null, _frozenAmount: '{' },
+  ]
+  let count = 0
+  pool.query = async sql => {
+    count++
+    assert.match(sql, /frozen_basis\.order_id=o\.id/)
+    assert.match(sql, /commercial_model.*<>'kit-v1'/)
+    assert.match(sql, /o\.discount_amount/)
+    return [input]
+  }
+  try {
+    const payload = await exportService.getSaleExportPayload({})
+    assert.equal(count, 1)
+    assert.deepEqual(payload.columns.map(c => c.header),
+      ['单号', '客户', '仓库', '状态', '金额', '销售日期', '经办人', '创建时间', '备注', '折后金额'])
+    assert.deepEqual(payload.columns.map(c => c.key),
+      ['order_no', 'customer_name', 'warehouse_name', 'status_name', 'total_amount', 'sale_date', 'operator_name', 'created_at', 'remark', 'net_amount'])
+    const expected = [177.3, 177, 25, 10.12, 0, 0, 42]
+    assert.deepEqual(payload.rows, input.map(({ total_amount }, i) => ({ total_amount, net_amount: expected[i] })))
+  } finally {
+    pool.query = unexpectedDbCall
+  }
+})
+
 test('销售导出按已应用的经办人编号查询并保留整单仓库范围', async () => {
   const { pool } = require(offlineDbPath)
   const queries = []

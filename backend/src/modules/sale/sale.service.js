@@ -276,12 +276,8 @@ async function findAll({ page=1, pageSize=20, keyword='', status=null, productId
     where += ' AND NOT EXISTS (SELECT 1 FROM sale_order_items soi_scope WHERE soi_scope.order_id=so.id AND soi_scope.warehouse_id NOT IN (?))'
     params.push(scopeWarehouseIds)
   }
-  const pendingTask = 'EXISTS (SELECT 1 FROM warehouse_tasks focus_task WHERE focus_task.sale_order_id=so.id AND focus_task.deleted_at IS NULL AND focus_task.status<>8 AND (focus_task.cancel_requested_at IS NOT NULL OR focus_task.adjustment_requested_at IS NOT NULL))'
-  const pendingCredit = 'EXISTS (SELECT 1 FROM sale_credit_overrides focus_credit LEFT JOIN sale_credit_approval_proofs focus_proof ON focus_proof.override_id=focus_credit.id AND focus_proof.sale_order_id=focus_credit.sale_order_id WHERE focus_credit.sale_order_id=so.id AND focus_credit.deleted_at IS NULL AND focus_credit.status=2 AND (focus_proof.expires_at IS NULL OR focus_proof.expires_at > NOW()) AND NOT EXISTS (SELECT 1 FROM sale_credit_overrides focus_newer WHERE focus_newer.sale_order_id=focus_credit.sale_order_id AND focus_newer.id>focus_credit.id))'
-  if (focus === 'pending') where += ` AND (so.status IN (1,2,3,6) OR ${pendingTask})`
-  const orderSql = focus === 'pending'
-    ? `CASE WHEN ${pendingTask} THEN 0 WHEN ${pendingCredit} THEN 1 ELSE 2 END, so.created_at ASC,so.id ASC`
-    : 'so.created_at DESC,so.id DESC'
+  const { pendingWhere, orderSql } = require('./sale.list-order').saleListOrder(focus, 'so')
+  where += pendingWhere
 
   // 状态分布用于状态栏，按基础条件统计；当前选定状态只用于列表和分页总数。
   const [statusRows] = await pool.query(
