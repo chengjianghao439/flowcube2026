@@ -6,6 +6,7 @@ const { generateMasterCode } = require('../../utils/codeGenerator')
 const { loadPriceRates, computeTierPrices } = require('../../utils/priceLevels')
 const { getInventoryDisplayProjectionSql } = require('../inventory/inventoryProjection')
 const { normalizePagination } = require('../../utils/pagination')
+const { withExportSnapshot, assertExportLimit, EXPORT_MAX_ROWS } = require('../../utils/exportRows')
 const { assertInScope, scopeFilter } = require('../../utils/warehouseScope')
 const { getExpectedStock } = require('../../utils/expectedStock')
 const { beijingTodayYmd } = require('../../utils/backendTime')
@@ -320,9 +321,7 @@ async function assertProductDeletable(id) {
   }
 }
 
-async function findAll({ page=1, pageSize=20, keyword='', categoryId=null, status='', supplierId=null, minPrice=null, maxPrice=null }) {
-  // clamp：防止 pageSize=99999 全表拉取（此前手写 offset 无上限）
-  const { page: currentPage, pageSize: ps, offset } = normalizePagination({ page, pageSize })
+function productListQuery({ keyword, categoryId, status, supplierId, minPrice, maxPrice }) {
   const conds = ['p.deleted_at IS NULL']
   const params = []
   const search = productSearch(keyword, 'p')
@@ -338,12 +337,19 @@ async function findAll({ page=1, pageSize=20, keyword='', categoryId=null, statu
   if (minPrice != null && minPrice !== '') { conds.push(`${priceExpr} >= ?`); params.push(Number(minPrice)) }
   if (maxPrice != null && maxPrice !== '') { conds.push(`${priceExpr} <= ?`); params.push(Number(maxPrice)) }
   const where = conds.join(' AND ')
+  const source = `FROM product_items p LEFT JOIN product_categories c ON p.category_id=c.id
+     LEFT JOIN supply_suppliers s ON p.supplier_id=s.id
+     WHERE ${where} ORDER BY ${search.keyword ? 'search_rank ASC, ' : ''}p.created_at DESC, p.id DESC`
+  return { search, params, where, source }
+}
 
+async function findAll({ page=1, pageSize=20, keyword='', categoryId=null, status='', supplierId=null, minPrice=null, maxPrice=null } = {}) {
+  // clamp：防止 pageSize=99999 全表拉取（此前手写 offset 无上限）
+  const { page: currentPage, pageSize: ps, offset } = normalizePagination({ page, pageSize })
+  const { search, params, where, source } = productListQuery({ keyword, categoryId, status, supplierId, minPrice, maxPrice })
   const [rows] = await pool.query(
     `SELECT p.*, c.name AS category_name, s.name AS supplier_name${search.select}
-     FROM product_items p LEFT JOIN product_categories c ON p.category_id=c.id
-     LEFT JOIN supply_suppliers s ON p.supplier_id=s.id
-     WHERE ${where} ORDER BY ${search.keyword ? 'search_rank ASC, ' : ''}p.created_at DESC, p.id DESC LIMIT ? OFFSET ?`,
+     ${source} LIMIT ? OFFSET ?`,
     [...search.selectParams, ...params, ps, offset],
   )
 
@@ -365,6 +371,36 @@ async function findAll({ page=1, pageSize=20, keyword='', categoryId=null, statu
     list.forEach(p => { p.units = byProduct[p.id] || [] })
   }
   return { list, pagination: { page: currentPage, pageSize: ps, total } }
+}
+
+// 导出只取主单位与表格所需字段。计数和明细共用只读快照，超限时不读取明细。
+async function findForExport(query = {}) {
+  const { search, params, where, source } = productListQuery(query)
+  const limit = EXPORT_MAX_ROWS + 1
+  const records = await withExportSnapshot(pool, async conn => {
+    const [[count]] = await conn.query(
+      `SELECT COUNT(*) AS total FROM (SELECT p.id FROM product_items p WHERE ${where} LIMIT ?) AS bounded`,
+      [...params, limit],
+    )
+    const total = Number(count?.total)
+    assertExportLimit(total)
+    if (!Number.isSafeInteger(total) || total < 0) {
+      throw new AppError('导出期间数据发生变化，请重新导出', 409, 'EXPORT_DATA_CHANGED')
+    }
+    const [rows] = await conn.query(
+      `SELECT p.id, p.code, p.sku_code, p.name, p.unit, p.article_number, p.spec, p.color, p.barcode,
+              p.cost_price, p.sale_price, p.sale_price_a, p.sale_price_b, p.sale_price_c, p.sale_price_d,
+              p.is_active, p.remark, c.name AS category_name, s.name AS supplier_name${search.select}
+         ${source} LIMIT ?`,
+      [...search.selectParams, ...params, limit],
+    )
+    assertExportLimit(rows.length)
+    if (rows.length !== total || new Set(rows.map(row => String(row.id))).size !== total) {
+      throw new AppError('导出期间数据发生变化，请重新导出', 409, 'EXPORT_DATA_CHANGED')
+    }
+    return rows
+  })
+  return records.map(fmtProduct)
 }
 
 async function findAllActive() {
@@ -731,7 +767,7 @@ async function getSupplyOverview(id, { scopeWarehouseIds = null, canPurchase = f
 
 module.exports = {
   findQtyPolicies,
-  findAll, findAllActive, findById, create, update, softDelete,
+  findAll, findForExport, findAllActive, findById, create, update, softDelete,
   enqueueLabel,
   findForFinder,
   getSupplyOverview,

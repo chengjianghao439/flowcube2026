@@ -49,6 +49,118 @@ const exportService = require(path.resolve(__dirname, '../backend/src/modules/ex
 
 const { parseFilterKeys } = require('./helpers/exportFilterKeys')
 
+// 商品档案读取真实商品服务和导出映射。替身只给 SQL 返回合成行，记录是否使用同一只读连接。
+const { EXPORT_MAX_ROWS: productLimit } = require('../backend/src/utils/exportRows')
+async function productFixture({ rows, total = rows.length, fault }, run) {
+  const { pool } = require(offlineDbPath)
+  const original = { query: pool.query, getConnection: pool.getConnection }
+  const calls = [], events = []
+  const read = async (sql, params, source) => {
+    if (sql === 'SET TRANSACTION ISOLATION LEVEL REPEATABLE READ') return events.push('isolation')
+    if (sql === 'START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY') return events.push('snapshot')
+    const kind = /FROM product_units/.test(sql) ? 'units' : /^SELECT COUNT/.test(sql) ? 'count' : 'data'
+    calls.push({ sql: sql.replace(/\s+/g, ' ').trim(), params, source, kind })
+    events.push(source + '.' + kind)
+    if (fault === kind) throw new Error('fixture ' + kind)
+    if (kind === 'units') return [[]]
+    assert.match(sql, /FROM product_items p/)
+    return kind === 'count' ? [[{ total }]] : [rows]
+  }
+  pool.query = (sql, params) => read(sql, params, 'pool')
+  pool.getConnection = async () => {
+    events.push('acquire')
+    return {
+      query: (sql, params) => read(sql, params, 'conn'),
+      async commit() { events.push('commit') },
+      async rollback() { events.push('rollback') },
+      release() { events.push('release') },
+    }
+  }
+  try {
+    await run({ calls, events })
+  } finally {
+    Object.assign(pool, original)
+  }
+}
+
+test('商品导出在同一快照内复用全部列表筛选和排序，保持 17 列、主单位、旧 A 价与空值', async () => {
+  const products = require('../backend/src/modules/products/products.service')
+  const filters = { keyword: ' P!_% ', categoryId: 12, supplierId: 5, status: '0', minPrice: 0, maxPrice: '86.4321' }
+  assert.deepEqual(parseFilterKeys(products.findAll).sort(), Object.keys(filters).sort())
+  const rows = [
+    { id: 8, code: 'P1', sku_code: 'S1', name: '配件', unit: '件', article_number: 'A1', spec: '宽', color: '红',
+      barcode: '001', cost_price: '1.2345', sale_price_a: null, sale_price: '1.9876', sale_price_b: '0.0000',
+      sale_price_c: null, sale_price_d: '2.4321', is_active: 0, remark: '合成' },
+    { id: 3, code: 'P2', category_name: '分类', supplier_name: '供应商', sale_price_a: '0', sale_price: '99', is_active: 1 },
+  ]
+  for (const query of [filters, { ...filters, keyword: ' ', status: '1' }, {}]) {
+    await productFixture({ rows }, async ({ calls, events }) => {
+      const list = await products.findAll({ ...query, pageSize: 50000 })
+      assert.equal(list.pagination.pageSize, 500)
+      assert.deepEqual(events, ['pool.data', 'pool.count', 'pool.units'])
+      const [page, count] = calls.splice(0)
+      events.length = 0
+      const payload = await exportService.getProductsExportPayload({ ...query, page: 93, pageSize: 1, exportLimit: 1 })
+      assert.deepEqual(events, ['acquire', 'isolation', 'snapshot', 'conn.count', 'conn.data', 'commit', 'release'])
+      const [bounded, data] = calls
+      assert.match(bounded.sql, /^SELECT COUNT\(\*\) AS total FROM \(SELECT p.id FROM product_items p WHERE .+ LIMIT \?\)/)
+      assert.ok(bounded.sql.includes(count.sql.slice(count.sql.indexOf('FROM product_items p')) + ' LIMIT ?'))
+      assert.deepEqual(bounded.params, [...count.params, productLimit + 1])
+      if (query === filters) {
+        assert.deepEqual(count.params, [...Array(6).fill('%P!!!_!%%'), 12, '0', 5, 0, 86.4321])
+        assert.match(data.sql, /ORDER BY search_rank ASC, p\.created_at DESC, p\.id DESC LIMIT \?$/)
+      } else {
+        assert.doesNotMatch(data.sql, /search_rank/)
+        assert.match(data.sql, /ORDER BY p\.created_at DESC, p\.id DESC LIMIT \?$/)
+      }
+      assert.doesNotMatch(data.sql, /p\.\*|OFFSET|product_units/)
+      assert.match(data.sql, /p\.sale_price\b/)
+      assert.ok(data.sql.endsWith(page.sql.slice(page.sql.indexOf('FROM product_items p')).replace(/ OFFSET \?$/, '')))
+      assert.deepEqual(data.params, [...page.params.slice(0, -2), productLimit + 1])
+      assert.equal(payload.sheetName, '商品档案')
+      assert.equal(payload.columns.length, 17)
+      assert.equal(payload.columns.find(c => c.key === 'supplier_name').wrapText, true)
+      assert.deepEqual(payload.rows[0], {
+        code: 'P1', sku_code: 'S1', name: '配件', category_name: '—', supplier_name: '—', unit: '件', article_number: 'A1',
+        spec: '宽', color: '红', barcode: '001', cost_price: 1.2345, sale_price_a: 1.9876, sale_price_b: 0,
+        sale_price_c: '', sale_price_d: 2.4321, is_active: '停用', remark: '合成',
+      })
+      assert.equal(payload.rows[1].sale_price_a, 0)
+      assert.equal(payload.rows[1].supplier_name, '供应商')
+      assert.equal(payload.rows[1].category_name, '分类')
+    })
+  }
+})
+
+test('商品导出空表、跨原分页和恰达上限均只读两次，不能被传入的页号或上限截断', async () => {
+  for (const size of [0, 501, productLimit]) {
+    const rows = Array.from({ length: size }, (_, i) => ({ id: i + 1, code: 'P' + i }))
+    await productFixture({ rows }, async ({ events }) => {
+      const payload = await exportService.getProductsExportPayload({ page: 99, pageSize: 1, exportLimit: 2 })
+      assert.deepEqual(events, ['acquire', 'isolation', 'snapshot', 'conn.count', 'conn.data', 'commit', 'release'])
+      assert.deepEqual(payload.rows.map(row => row.code), rows.map(row => row.code))
+    })
+  }
+})
+
+test('商品导出拒绝超限、异常计数、缺行、多行和重复编号，查询失败回滚且释放连接', async () => {
+  for (const [total, rows, beforeDetail, fault] of [
+    [productLimit + 1, [], true], [Number.NaN, [], true], [-1, [], true], [1.5, [], true],
+    [2, [{ id: 1 }]], [1, [{ id: 1 }, { id: 2 }]], [2, [{ id: 1 }, { id: '1' }]],
+    [1, [], true, 'count'], [1, [], false, 'data'],
+  ]) {
+    await productFixture({ rows, total, fault }, async ({ events }) => {
+      await assert.rejects(exportService.getProductsExportPayload({ pageSize: 999999, exportLimit: 999999 }), e => {
+        if (fault) return e.message === 'fixture ' + fault
+        if (total > productLimit) return e.statusCode === 400 && e.code === 'EXPORT_ROW_LIMIT_EXCEEDED'
+        return e.statusCode === 409 && e.code === 'EXPORT_DATA_CHANGED'
+      })
+      assert.deepEqual(events, ['acquire', 'isolation', 'snapshot', 'conn.count', ...(beforeDetail ? [] : ['conn.data']), 'rollback', 'release'])
+    })
+  }
+})
+
+
 test('单张对账单按导出上限整单拒绝，抬头与明细共用快照，正常查看仍完整', async () => {
   const { pool } = require(offlineDbPath)
   const { EXPORT_MAX_ROWS } = require('../backend/src/utils/exportRows')
