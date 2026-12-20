@@ -91,7 +91,16 @@ function returnFixture(quantities, picks = quantities, allowDecimal = 1) {
   const conn = {
     async query(sql, params) {
       if (sql.includes('FROM product_items')) return [[{id:7,name:'小数商品',allow_decimal_qty:allowDecimal}]]
-      if (sql.includes('INSERT INTO inventory_stock') || sql.includes('SELECT quantity FROM inventory_stock')) return [[]]
+      if (sql.includes('INSERT INTO inventory_stock')) {
+        assert.deepEqual([...params], [7, 1])
+        assert.match(sql, /ON DUPLICATE KEY UPDATE product_id = product_id/)
+        return [{ affectedRows: 1 }]
+      }
+      if (sql.includes('SELECT quantity FROM inventory_stock')) {
+        assert.deepEqual([...params], [7, 1])
+        assert.match(sql, /FOR UPDATE/)
+        return [[{ quantity: quantities.reduce((total, n) => total + n, 0) }]]
+      }
       if (sql.includes('FROM scan_logs')) {
         assert.match(sql, /task_id=\? AND item_id=\? AND COALESCE\(scan_purpose,1\)=1/)
         assert.match(sql, /FOR UPDATE/)

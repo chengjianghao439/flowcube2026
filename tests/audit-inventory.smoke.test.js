@@ -102,6 +102,56 @@ async function main() {
   }
   const tests = []
   const test = (name, run, isolation = 'REPEATABLE READ') => tests.push({ name, run, isolation })
+  test('首次上架仅建立一次库存维度，后续上架先锁已有行，再锁条码、汇总及原行回写', async f => {
+    const first = await f.container(7, ce.CONTAINER_STATUS.PENDING_PUTAWAY)
+    const second = await f.container(3, ce.CONTAINER_STATUS.PENDING_PUTAWAY)
+    const steps = []
+    const traced = { query(sql, params) {
+      if (/INSERT INTO inventory_stock/i.test(sql)) steps.push('insert')
+      if (/SELECT quantity FROM inventory_stock.*FOR UPDATE/i.test(sql)) steps.push('lock')
+      if (/FROM inventory_containers WHERE id=\?.*FOR UPDATE/i.test(sql)) steps.push('container')
+      if (/SUM\(remaining_qty\)/i.test(sql)) {
+        assert.match(sql, /product_id=\? AND warehouse_id=\? AND status=1 AND deleted_at IS NULL\s+FOR UPDATE/i)
+        assert.deepEqual(params, [f.productId, wh])
+        steps.push('sum')
+      }
+      if (/^UPDATE inventory_stock SET quantity/i.test(sql)) {
+        assert.deepEqual(params.slice(1), [f.productId, wh])
+        steps.push('update')
+      }
+      return conn.query(sql, params)
+    } }
+    assert.equal(await ce.promotePendingContainerToActive(traced, first, f.productId, wh), 7)
+    assert.deepEqual(steps, ['insert', 'lock', 'container', 'sum', 'update'])
+    steps.length = 0
+    await f.reserve(await f.sale(2), 2)
+    assert.equal(await ce.promotePendingContainerToActive(traced, second, f.productId, wh), 10)
+    assert.deepEqual(steps, ['lock', 'container', 'sum', 'update'])
+    const [[stock]] = await conn.query('SELECT quantity, reserved FROM inventory_stock WHERE product_id=? AND warehouse_id=?', [f.productId, wh])
+    assert.deepEqual([Number(stock.quantity), Number(stock.reserved)], [10, 2])
+  })
+  test('已锁库存同步不能错用连接或维度，也不能吞掉原行消失，同量重算允许影响零行', async f => {
+    // 无前置维度锁的校准入口仍能首次建行。
+    assert.equal(await ce.syncStockFromContainers(conn, f.productId, wh), 0)
+    let rereads = 0
+    const traced = { async query(sql, params) {
+      const result = await conn.query(sql, params)
+      if (/^UPDATE inventory_stock SET quantity/i.test(sql)) result[0].affectedRows = 0
+      if (/SELECT quantity FROM inventory_stock.*FOR UPDATE/i.test(sql)) rereads++
+      return result
+    } }
+    const held = await ce.lockStockDimension(traced, f.productId, wh)
+    rereads = 0
+    assert.equal(await ce.syncStockFromContainers(traced, f.productId, wh, held), 0)
+    assert.equal(rereads, 1)
+    for (const args of [[conn, f.productId, wh], [traced, f.productId + 1, wh], [traced, f.productId, wh + 1]]) {
+      await assert.rejects(ce.syncStockFromContainers(...args, held), { code: 'STOCK_DIMENSION_CHANGED' })
+    }
+    await conn.query('DELETE FROM inventory_stock WHERE product_id=? AND warehouse_id=?', [f.productId, wh])
+    await assert.rejects(ce.syncStockFromContainers(traced, f.productId, wh, held), { code: 'STOCK_DIMENSION_CHANGED' })
+    const [[missing]] = await conn.query('SELECT COUNT(*) n FROM inventory_stock WHERE product_id=? AND warehouse_id=?', [f.productId, wh])
+    assert.equal(missing.n, 0)
+  })
   for (const [passed, rejected] of [[1, 1], [5, 0], [0, 5], [0.1, 0.2]]) {
     test(`F01 部分质检 ${passed}/${rejected} 保留未检量并可继续`, async f => {
       const taskId = await insert(`INSERT INTO return_tasks (task_no,return_type,return_id,return_no,warehouse_id,warehouse_name,status)

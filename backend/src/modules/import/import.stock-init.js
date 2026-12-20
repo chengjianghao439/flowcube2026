@@ -1167,8 +1167,9 @@ async function completeInitBatch(batchId, operator, { requestKey, scopeWarehouse
     }
 
     const lockProductIds = [...new Set(items.map(i => Number(i.product_id)))].sort((a, b) => a - b)
+    const stockLocks = new Map()
     for (const pid of lockProductIds) {
-      await lockStockDimension(conn, pid, Number(batch.warehouse_id))
+      stockLocks.set(pid, await lockStockDimension(conn, pid, Number(batch.warehouse_id), { locateExisting: true }))
     }
 
     const scansByItem = new Map()
@@ -1298,11 +1299,12 @@ async function completeInitBatch(batchId, operator, { requestKey, scopeWarehouse
         }
       }
 
+      const stockLock = stockLocks.get(Number(item.product_id))
       for (const s of newScans) {
-        await promotePendingContainerToActive(conn, Number(s.container_id), Number(item.product_id), Number(batch.warehouse_id))
+        await promotePendingContainerToActive(conn, Number(s.container_id), Number(item.product_id), Number(batch.warehouse_id), stockLock)
       }
 
-      const after = await syncStockFromContainers(conn, Number(item.product_id), Number(batch.warehouse_id))
+      const after = await syncStockFromContainers(conn, Number(item.product_id), Number(batch.warehouse_id), stockLock)
       const diff = roundQty(after - before)
       if (Math.abs(diff) > 1e-6) {
         await writeInventoryLog(conn, {

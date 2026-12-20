@@ -183,6 +183,15 @@ async function createContainer(conn, {
   return { containerId: r.insertId, barcode: bc }
 }
 
+// 只在本次事务的调用栈中传递，禁止挂到连接池、请求或跨事务缓存上。
+const stockLockOwner = Symbol('stockLockOwner')
+function assertStockLock(held, conn, productId, warehouseId) {
+  if (held[stockLockOwner] !== conn || String(held.productId) !== String(productId)
+    || String(held.warehouseId) !== String(warehouseId)) {
+    throw new AppError('库存维度已变化，请刷新后重试', 409, 'STOCK_DIMENSION_CHANGED')
+  }
+}
+
 /**
  * 取「商品+仓库」维度锁 —— 上架类操作的加锁顺序基准。
  *
@@ -196,11 +205,12 @@ async function createContainer(conn, {
  * 每个商品/仓库共用一条 inventory_stock 记录串行化事实层变更。
  * 多维度释放先取得全部商品的共享策略锁，再依序锁各库存记录。
  */
-async function lockStockDimension(conn, productId, warehouseId) {
-  await lockStockDimensions(conn, [{ product_id: productId, warehouse_id: warehouseId }])
+async function lockStockDimension(conn, productId, warehouseId, options) {
+  await lockStockDimensions(conn, [{ product_id: productId, warehouse_id: warehouseId }], options)
+  return Object.freeze({ [stockLockOwner]: conn, productId, warehouseId })
 }
 
-async function lockStockDimensions(conn, dimensions) {
+async function lockStockDimensions(conn, dimensions, { locateExisting = false, held } = {}) {
   // 先锁所有商品策略，再按商品、仓库顺序锁库存。两阶段都使用事务当前读。
   const ordered = [...dimensions].sort((a, b) => a.product_id - b.product_id || a.warehouse_id - b.warehouse_id)
   await assertQtyPrecision(conn, ordered.map(d => ({ productId: d.product_id, qty: 0, label: '数量策略' })))
@@ -211,27 +221,39 @@ async function lockStockDimensions(conn, dimensions) {
     // 去请求另一段的插入意向锁——间隙锁彼此兼容、插入意向锁却与间隙锁冲突，照样成环。
     // 换成单行锁后，等待方手里不持有任何容器锁，构不成环。
     //
-    // 先做一次 no-op upsert 确保该行存在：若行不存在就直接 FOR UPDATE，
-    // 空结果集上的加锁会退化成间隙锁，两个事务锁住相邻间隙再各自插入，反而制造新死锁。
-    await conn.query(
-      `INSERT INTO inventory_stock (product_id, warehouse_id, quantity, reserved)
-       VALUES (?, ?, 0, 0)
-       ON DUPLICATE KEY UPDATE product_id = product_id`,
-      [productId, warehouseId],
-    )
-    await conn.query(
+    // 上架和期初已有普通读，可先定位已存在的行，避开重复 INSERT 对主键末端的插入意向锁。
+    // 定位不提供库存数量，也不能代替当前锁读。未见行时先占位，否则空锁读后插入会产生间隙锁冲突。
+    const params = [productId, warehouseId]
+    let exists = false
+    if (held) {
+      assertStockLock(held, conn, productId, warehouseId)
+      exists = true
+    } else if (locateExisting) {
+      const [rows] = await conn.query('SELECT 1 FROM inventory_stock WHERE product_id=? AND warehouse_id=?', params)
+      exists = rows.length > 0
+    }
+    if (!exists) {
+      await conn.query(
+        `INSERT INTO inventory_stock (product_id, warehouse_id, quantity, reserved)
+         VALUES (?, ?, 0, 0)
+         ON DUPLICATE KEY UPDATE product_id = product_id`,
+        params,
+      )
+    }
+    const [locked] = await conn.query(
       'SELECT quantity FROM inventory_stock WHERE product_id = ? AND warehouse_id = ? FOR UPDATE',
-      [productId, warehouseId],
+      params,
     )
+    if (locked.length !== 1) throw new AppError('库存维度已变化，请刷新后重试', 409, 'STOCK_DIMENSION_CHANGED')
   }
 }
 
 /**
  * 待上架容器在同一事务内转为在库并刷新缓存（盘点盘盈、导入等非调拨/退货路径）
  */
-async function promotePendingContainerToActive(conn, containerId, productId, warehouseId) {
+async function promotePendingContainerToActive(conn, containerId, productId, warehouseId, held) {
   // 必须先取维度锁再改状态，理由见 lockStockDimension 注释
-  await lockStockDimension(conn, productId, warehouseId)
+  const locked = await lockStockDimension(conn, productId, warehouseId, { locateExisting: true, held })
   const [[sourceContainer]] = await conn.query('SELECT product_id,warehouse_id,remaining_qty FROM inventory_containers WHERE id=? AND deleted_at IS NULL FOR UPDATE',[containerId])
   if (!sourceContainer || Number(sourceContainer.product_id)!==Number(productId) || Number(sourceContainer.warehouse_id)!==Number(warehouseId)) throw new AppError('库存条码与上架商品或仓库不一致',409)
   await assertQtyPrecision(conn,[{productId,qty:sourceContainer.remaining_qty,label:'上架条码数量'}])
@@ -244,7 +266,7 @@ async function promotePendingContainerToActive(conn, containerId, productId, war
   if (r.affectedRows !== 1) {
     throw new AppError('库存条码无法从待上架转为在库（状态已变更或不存在）', 409)
   }
-  return syncStockFromContainers(conn, productId, warehouseId)
+  return syncStockFromContainers(conn, productId, warehouseId, locked)
 }
 
 /**
@@ -430,7 +452,8 @@ async function deductFromTaskLockedContainers(conn, {
  * @param {number} warehouseId
  * @returns {number} 汇总后的库存数量
  */
-async function syncStockFromContainers(conn, productId, warehouseId) {
+async function syncStockFromContainers(conn, productId, warehouseId, held) {
+  if (held) assertStockLock(held, conn, productId, warehouseId)
   await assertQtyPrecision(conn, [{productId,qty:0,label:'数量策略'}])
   // 仅汇总指定商品+仓库维度，禁止全表扫描。
   //
@@ -444,7 +467,6 @@ async function syncStockFromContainers(conn, productId, warehouseId) {
   //
   // 改为让 SUM 持锁后，上述两个问题一并消除；配合迁移 131 的 idx_container_hot，
   // 锁范围收敛在「该商品+仓库的在库容器」这一精确区间内，不会波及 EMPTY 历史行。
-  // 加锁顺序对所有调用方都是同一区间，不构成环，因此不会引入新的死锁。
   const [[{ total }]] = await conn.query(
     `SELECT COALESCE(SUM(remaining_qty), 0) AS total
      FROM inventory_containers
@@ -455,8 +477,25 @@ async function syncStockFromContainers(conn, productId, warehouseId) {
   const qty = Number(total)
   await assertQtyPrecision(conn, [{ productId, qty, label: '同步库存数量' }])
 
-  // INSERT ... ON DUPLICATE KEY UPDATE 自带行锁且写入的是重算后的绝对值（非增量），
-  // 在上面的容器锁保护下已经足够，无需再对 inventory_stock 单独预加锁。
+  if (held) {
+    const [result] = await conn.query(
+      'UPDATE inventory_stock SET quantity=? WHERE product_id=? AND warehouse_id=?',
+      [qty, productId, warehouseId],
+    )
+    if (result.affectedRows !== 1) {
+      // 部分驱动同值写回报告零行。仅允许锁定的原行数量已相等，不对消失的行重新插入。
+      const [rows] = await conn.query(
+        'SELECT quantity FROM inventory_stock WHERE product_id = ? AND warehouse_id = ? FOR UPDATE',
+        [productId, warehouseId],
+      )
+      if (result.affectedRows !== 0 || rows.length !== 1 || Number(rows[0].quantity) !== qty) {
+        throw new AppError('库存缓存行已变化，请刷新后重试', 409, 'STOCK_DIMENSION_CHANGED')
+      }
+    }
+    return qty
+  }
+
+  // 未传入本事务维度锁的原调用仍可在首次同步时建行，写入重算后的绝对值。
   await conn.query(
     `INSERT INTO inventory_stock (product_id, warehouse_id, quantity)
      VALUES (?,?,?)
