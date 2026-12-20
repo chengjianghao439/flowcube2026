@@ -1,6 +1,8 @@
 // @vitest-environment jsdom
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
+import { MemoryRouter } from 'react-router-dom'
+import { SectionVisibilityContext } from '@/components/layout/SectionVisibilityContext'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { useCustomerPriceHistory } from '@/pages/sale/form/useCustomerPriceHistory'
 import { useSupplierPriceHistory } from '@/pages/purchase/form/useSupplierPriceHistory'
@@ -46,7 +48,7 @@ describe.each([
     return <CustomerPriceHistoryHint history={history.get(3)} onSelect={onSelect} />
   }
   const show = (party: number, enabled = true) => act(async () => {
-    root.render(<Line party={party} enabled={enabled} />)
+    root.render(<MemoryRouter><Line party={party} enabled={enabled} /></MemoryRouter>)
   })
   const button = () => host.querySelector('button')
 
@@ -82,6 +84,33 @@ describe.each([
     expect(button()).toBeNull()
     expect(load).toHaveBeenCalledTimes(3)
   })
+})
+
+it('采购单隐藏后取消查价，返回同一单时等待本轮报价再允许点选', async () => {
+  const onSelect = vi.fn()
+  const next = deferRows()
+  purchases.mockResolvedValueOnce(rows(8.4)).mockReturnValueOnce(next.promise)
+  function Line() {
+    const history = useSupplierPriceHistory(1, [3])
+    return <CustomerPriceHistoryHint history={history.get(3)} onSelect={onSelect} />
+  }
+  const show = (active: boolean) => act(async () => {
+    root.render(<MemoryRouter initialEntries={['/purchase/new']}>
+      <SectionVisibilityContext.Provider value={active}><Line /></SectionVisibilityContext.Provider>
+    </MemoryRouter>)
+  })
+  await show(true)
+  expect(host.querySelector('button')?.textContent).toBe('¥8.4')
+  const signal = purchases.mock.calls[0][3] as AbortSignal
+  await show(false)
+  expect(signal.aborted).toBe(true)
+  expect(host.querySelector('button')).toBeNull()
+  await show(true)
+  expect(purchases).toHaveBeenCalledTimes(2)
+  expect(host.querySelector('button')).toBeNull()
+  await act(async () => next.resolve(rows(12.34)))
+  act(() => host.querySelector('button')?.click())
+  expect(onSelect).toHaveBeenCalledExactlyOnceWith(12.34, rows(12.34)[0])
 })
 
 it('销售不提供无法确认当前单位的旧价，保留采购原有换算提示', async () => {
