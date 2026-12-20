@@ -90,6 +90,7 @@ async function openBatches() {
       </QueryClientProvider>,
     )
   })
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
   await vi.waitFor(() => expect(host.textContent).toContain('INIT-RECOUNT-1'))
 }
 
@@ -98,6 +99,52 @@ test('只查验期初进度时标题和按钮均不引导核实', async () => {
   await openBatches()
   expect(host.querySelector('h1')?.textContent).toBe('期初进度')
   expect(host.textContent).toContain('查看进度')
+})
+
+test.each([1, 2, 5, 6])('原仓已删的期初批次只展示进度和核实内容，状态 %i', async status => {
+  Object.assign(mocks.batches[0], { warehouseDeleted: true, status, approvedByName: '审批人' })
+  await openBatches()
+  expect(host.textContent).toContain('仓库已删除')
+  expect(host.textContent).toContain('查看进度')
+  expect(host.textContent).not.toMatch(/去核实|执行落账|等待 ERP 确认/)
+  await act(async () => [...host.querySelectorAll('button')].find(b => b.textContent?.includes('INIT-RECOUNT-1'))!.click())
+  expect(host.textContent).toContain('验收一仓')
+  expect(host.textContent).toContain('仓库已删除')
+  expect(host.textContent).not.toMatch(/执行期初核实落账|提交 ERP|可执行期初落账|请点进|请先在电脑端/)
+  await act(async () => [...host.querySelectorAll('button')].find(b => b.textContent?.includes('重核验收商品'))!.click())
+  expect(host.textContent).toContain('I009919')
+  expect(host.textContent).toContain('仓库已删除')
+  expect(host.textContent).toContain('实核 4 米')
+  expect(host.querySelector('input,textarea')).toBeNull()
+  expect(mocks.verifyApi).not.toHaveBeenCalled()
+  expect(mocks.confirmApi).not.toHaveBeenCalled()
+})
+
+test('已删仓核实明细中的零实盘与导入目标分开显示', async () => {
+  Object.assign(mocks.batches[0], { warehouseDeleted: true, status: 5 })
+  Object.assign((mocks.batches[0].items as object[])[0], { verifiedQty: 0, zeroConfirmed: true, status: 2 })
+  await openFirstItem()
+  expect(host.textContent).toContain('实核 0 米（零实盘）')
+  expect(host.textContent).toContain('导入目标')
+})
+
+test('停在原单明细时批次从待办消失，下一批从自己的摘要进入', async () => {
+  await openFirstItem()
+  const next = {
+    ...mocks.batches[0], id: 88, batchNo: 'INIT-NEW-88',
+    items: [{ ...(mocks.batches[0].items as object[])[0], batchId: 88, id: 880, productCode: 'P-88', productName: '下一批商品' }],
+  }
+  await act(async () => {
+    mocks.batches = [next]
+    qc.setQueryData(['pda-stock-init-pending'], [next])
+    await new Promise(resolve => setTimeout(resolve, 0))
+  })
+  await vi.waitFor(() => expect(host.textContent).toContain('INIT-NEW-88'))
+  await act(async () => [...host.querySelectorAll('button')].find(b => b.textContent?.includes('INIT-NEW-88'))!.click())
+  expect(host.textContent).toContain('下一批商品')
+  expect(host.textContent).not.toContain('重核验收商品')
+  expect(host.querySelector('input,textarea')).toBeNull()
+  expect(mocks.verifyApi).not.toHaveBeenCalled()
 })
 
 async function openFirstItem(expectedBarcode = 'I009919') {
@@ -232,7 +279,10 @@ test('期初后台轮询不把新版本套到未保存的旧输入', async () =>
   await openFirstItem()
   await editQty('3')
   publishVerifiedItem('v2', 7)
-  await act(async () => { await qc.refetchQueries({ queryKey: ['pda-stock-init-pending'] }) })
+  await act(async () => {
+    await qc.refetchQueries({ queryKey: ['pda-stock-init-pending'] })
+    await new Promise(resolve => setTimeout(resolve, 0))
+  })
   await vi.waitFor(() => expect(button('请先加载最新记录').disabled).toBe(true))
   expect(boxQty().value).toBe('3')
   expect(mocks.verifyApi).not.toHaveBeenCalled()
@@ -244,7 +294,10 @@ test('期初保存断网后即使轮询发现新版本，仍可用原键和原�
   mocks.verifyApi.mockRejectedValueOnce(new Error('请求超时'))
   await act(async () => { button('保存本商品逐箱核实').click() })
   publishVerifiedItem('v2', 4)
-  await act(async () => { await qc.refetchQueries({ queryKey: ['pda-stock-init-pending'] }) })
+  await act(async () => {
+    await qc.refetchQueries({ queryKey: ['pda-stock-init-pending'] })
+    await new Promise(resolve => setTimeout(resolve, 0))
+  })
   await vi.waitFor(() => expect(button('按原请求重试保存')).toBeTruthy())
   await act(async () => { button('按原请求重试保存').click() })
   expect(mocks.verifyApi.mock.calls[1]).toEqual(mocks.verifyApi.mock.calls[0])

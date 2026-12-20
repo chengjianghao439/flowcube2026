@@ -69,6 +69,7 @@ export interface StockInitBatch {
   batchNo: string
   warehouseId: number
   warehouseName: string
+  warehouseDeleted?: boolean
   mode: 'opening' | 'reconcile'
   status: number
   statusName: string
@@ -94,6 +95,9 @@ export const getPendingStockInitBatchesApi = () =>
 
 export const getStockInitBatchApi = (id: number) =>
   client.get<StockInitBatch>(`/import/stock-batches/${id}`)
+
+export const cancelStockInitBatchApi = (id: number) =>
+  client.post<null>(`/import/stock-batches/${id}/cancel`, {}, { skipGlobalError: true, automaticReplay: false })
 
 export const verifyStockInitItemApi = (
   batchId: number,
