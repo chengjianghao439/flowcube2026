@@ -201,6 +201,7 @@ function fixture(options = {}) {
   Object.assign(pure,{
     '../../utils/codeGenerator':{generateDailyCode:()=>{throw Error('unexpected generator')},generateMasterCode:()=>{throw Error('unexpected mastercode')}},
     '../../utils/pagination':require('../../backend/src/utils/pagination'),
+    '../../utils/exportRows':require('../../backend/src/utils/exportRows'),
     '../../constants/settlementType':require('../../backend/src/constants/settlementType'),
     '../../utils/logger':{info:(message,meta)=>assert.equal(typeof meta,'object')},
     '../../middleware/auth':{hasPermission:()=>{throw Error('unexpected frontend auth')}},

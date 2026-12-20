@@ -153,6 +153,7 @@
 - 只读路径禁止 N+1；无扫码行的明细必须按 0 拒绝（fail-open 风险）→ `npm run test:query-loop`、`npm run test:warehouse-scan-closure`
 - 验收手册中的脚本名、所属包及直接运行的测试文件由 `npm run test:agents-md-guard` 核对。动态矩阵项另对照工作流。
 - 进销存资金按分、订单金额尾差、账款相关锁序见 `npm run test:accounting`、`npm run test:finance-lock-order` 和 [金额口径](cash-cents-policy.md)。
+- 财务回归的隔离加载器按文件列明依赖。月结查询和供应商退款用例复用实际导出上限模块，退货仓库范围用例复用实际请求内容比对模块。未声明的依赖仍应报错，数据库连接只由各自夹具提供。
 - 全仓默认策略写须原管理权限及当前不限仓；普通折扣退货同源净额累计，短装只结束本次任务，明确结束剩余采购才取消余量 → `npm run test:security-scan-remediation`、`npm run test:accounting`、`npm run test:inbound-edit`（详见对应财务、库存与业务主题文档）。
 - `logger.info/warn` 参数顺序必须是 `(msg, meta, module_)`，meta 是对象 → `npm run test:logger-args-order`
 - 前端业务日期一律走 `lib/dateTime.ts`/`lib/dateRange.ts`，禁止自拼 `getFullYear` 等 → `npm run test:frontend-date-source`

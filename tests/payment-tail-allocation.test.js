@@ -209,6 +209,7 @@ function statementService(parts, { status = 2 } = {}) {
     '../../utils/cashMoney': cash, '../../utils/decimalMoney': money, '../../config/db': { pool: conn },
     '../../utils/AppError': AppError, '../../utils/codeGenerator': {}, '../../constants/settlementType': {},
     '../../utils/pagination': { normalizePagination: () => ({ page: 1, pageSize: 20, offset: 0 }) },
+    '../../utils/exportRows': require('../backend/src/utils/exportRows'),
   }
   let source = fs.readFileSync(file, 'utf8')
   if (process.env.STATEMENT_CASH_MUTANT === 'float_projection') source = source.replace('const realBalance = totalUnits > paidUnits ? totalUnits - paidUnits : 0n', 'const realBalance = moneyUnits(Number(total) - Number(paid))')
