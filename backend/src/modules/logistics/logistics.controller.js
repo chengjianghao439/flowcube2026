@@ -78,7 +78,11 @@ const createBill = async (req, res, next) => {
   try { return successResponse(res, await freight.createFreightBill(req.body), '已录入运费账单', 201) } catch (e) { next(e) }
 }
 const importBills = async (req, res, next) => {
-  try { return successResponse(res, await freight.importFreightBills(req.body), '批量导入运费账单完成', 201) } catch (e) { next(e) }
+  try {
+    const { carrierId, billPeriod, items } = req.body
+    const bills = items.map(row => ({ ...row, carrierId, billPeriod: row.billPeriod || billPeriod }))
+    return successResponse(res, await freight.importFreightBills(bills), '批量导入运费账单完成', 201)
+  } catch (e) { next(e) }
 }
 const listSettlements = async (req, res, next) => {
   try {

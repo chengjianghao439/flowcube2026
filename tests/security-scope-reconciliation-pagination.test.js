@@ -19,6 +19,43 @@ function fixture(file) {
     '../../utils/operationRequest': {},
   }) }
 }
+test('运费列表与总数按相同核对状态筛选，区分字符串 0 和 1', async () => {
+  for (const [input, expected] of [
+    ['0', 0], ['false', 0], [false, 0], [0, 0], ['1', 1], ['true', 1], [true, 1], [1, 1],
+    ['', null], [null, null], [undefined, null],
+  ]) {
+    const { svc, calls } = fixture('backend/src/modules/logistics/logistics.freight.js')
+    await svc.listFreightBills({ carrierId: 8, billPeriod: '2026-10', reconciled: input })
+    assert.equal(calls.length, 2)
+    for (const { sql, params } of calls) {
+      assert.equal(sql.includes('b.reconciled = ?'), expected !== null)
+      assert.deepEqual([...params].slice(0, expected === null ? 2 : 3), expected === null
+        ? [8, '2026-10'] : [8, '2026-10', expected])
+    }
+  }
+  const { svc, calls } = fixture('backend/src/modules/logistics/logistics.freight.js')
+  for (const input of ['2', 'anything', ['0', '1']]) {
+    await assert.rejects(svc.listFreightBills({ reconciled: input }), { statusCode: 400 })
+  }
+  assert.equal(calls.length, 0)
+})
+
+test('运费批导按行反馈输入错误，内部异常不能泄露到导入结果', async () => {
+  const { svc } = fixture('backend/src/modules/logistics/logistics.freight.js')
+  // 该夹具没有 getConnection，最后一行会遇到非业务异常。
+  const batch = { carrierId: 8, billPeriod: '2026-10', actualFreight: 3 }
+  const result = await svc.importFreightBills([
+    { ...batch, trackingNo: 'A', billPeriod: '2026-13' },
+    { ...batch, trackingNo: 'B', actualFreight: 1.001 },
+    { ...batch, trackingNo: 'C' },
+  ])
+  assert.equal(result.imported, 0)
+  assert.deepEqual(Array.from(result.errors, e => e.index), [1, 2, 3])
+  assert.match(result.errors[0].message, /账期/)
+  assert.match(result.errors[1].message, /两位小数/)
+  assert.equal(result.errors[2].message, '该行导入结果未确认，请核对运费账单后再试')
+})
+
 for (const [file, method, cap] of [
   ['backend/src/modules/logistics/logistics.service.js', 'listWaybills', 500],
   ['backend/src/modules/logistics/logistics.freight.js', 'listFreightBills', 500],

@@ -25,6 +25,31 @@ require.cache[shipmentPath] = {
 
 const logisticsController = require('../backend/src/modules/logistics/logistics.controller')
 
+test('运费批量导入把承运商和默认账期传给各行，保留指定账期及逐项结果', async t => {
+  const freight = require(freightPath)
+  const result = { imported: 2, errors: [{ index: 2, trackingNo: 'B', message: '账期格式应为 YYYY-MM' }] }
+  let supplied
+  freight.importFreightBills = async rows => { supplied = rows; return result }
+  t.after(() => { delete freight.importFreightBills })
+  const body = {
+    carrierId: 7, billPeriod: '2026-10',
+    items: [
+      { trackingNo: 'A', actualFreight: 0, weight: 0 },
+      { trackingNo: 'B', actualFreight: 2.25, billPeriod: '2026-13' },
+      { trackingNo: 'C', actualFreight: 3, billPeriod: '2026-09' },
+    ],
+  }
+  const original = structuredClone(body)
+  const res = { status(n) { assert.equal(n, 201); return this }, json({ data }) { return data } }
+  assert.equal(await logisticsController.importBills({ body }, res, assert.fail), result)
+  assert.deepEqual(body, original)
+  assert.deepEqual(supplied, [
+    { carrierId: 7, trackingNo: 'A', actualFreight: 0, weight: 0, billPeriod: '2026-10' },
+    { carrierId: 7, trackingNo: 'B', actualFreight: 2.25, billPeriod: '2026-13' },
+    { carrierId: 7, trackingNo: 'C', actualFreight: 3, billPeriod: '2026-09' },
+  ])
+})
+
 test('运单 :id 参数非法时在进入数据库前抛出 400 INVALID_ID，避免 NaN 触发 500', async () => {
   const invalidIds = ['shipments', 'abc', '0', '-1', '1.5', '1e2', '9007199254740992', '']
   const handlers = [

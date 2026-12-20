@@ -72,7 +72,12 @@ async function listFreightBills({ page = 1, pageSize = 20, carrierId = null, bil
   const params = []
   if (carrierId) { where.push('b.carrier_id = ?'); params.push(Number(carrierId)) }
   if (billPeriod) { where.push('b.bill_period = ?'); params.push(billPeriod) }
-  if (reconciled != null && reconciled !== '') { where.push('b.reconciled = ?'); params.push(reconciled ? 1 : 0) }
+  if (reconciled != null && reconciled !== '') {
+    const yes = [1, true, '1', 'true'].includes(reconciled)
+    if (!yes && ![0, false, '0', 'false'].includes(reconciled)) throw new AppError('核对状态无效', 400)
+    where.push('b.reconciled = ?')
+    params.push(yes ? 1 : 0)
+  }
   const whereSql = `WHERE ${where.join(' AND ')}`
   const { offset } = pagination
   const [rows] = await pool.query(
@@ -162,7 +167,9 @@ async function importFreightBills(bills = []) {
       await createFreightBill({ ...bills[i], source: bills[i].source || 'batch_import' })
       results.imported += 1
     } catch (err) {
-      results.errors.push({ index: i + 1, trackingNo: bills[i]?.trackingNo || '', message: err.message })
+      const message = err instanceof AppError && err.statusCode >= 400 && err.statusCode < 500
+        ? err.message : '该行导入结果未确认，请核对运费账单后再试'
+      results.errors.push({ index: i + 1, trackingNo: bills[i]?.trackingNo || '', message })
     }
   }
   return results
