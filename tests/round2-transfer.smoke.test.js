@@ -38,7 +38,7 @@ before(async () => {
  async function scan(id,type,container,key,device=type==='out'?0:1) {return http('scan-'+type,'POST',`/api/transfer/${id}/scan-${type}`,{containerBarcode:container.barcode,...(type==='in'?{locationId:loc[1]}:{})},device,key)}
  async function state(id) { return (await q('SELECT quantity,deducted_qty,received_qty FROM transfer_order_items WHERE order_id=? ORDER BY id',[id]))[0].map(x=>Object.fromEntries(Object.entries(x).map(([k,v])=>[k,Number(v)]))) }
  async function receipt(key,action) { return http('receipt','GET',`/api/system/request-status/${suffix+key}?action=${action}`) }
- ctx={http,item,payload,order,scan,state,receipt,wh,uid,suffix,next:()=>containers[ci++]}
+ ctx={http,item,payload,order,scan,state,receipt,wh,loc,uid,suffix,next:()=>containers[ci++]}
  evidence.fixtures={suffix,uid,role,wh,loc,product,containers:containers.map(c=>c.containerId)}
 })
 after(async () => {
@@ -134,6 +134,33 @@ test('same-order retries do not duplicate inventory logs, events or received qua
  const {order,next,scan,state}=ctx,id=await order(),c=next()
  const out=success(await scan(id,'out',c,'retry-out'));assert.deepEqual(success(await scan(id,'out',c,'retry-out')),out)
  const incoming=success(await scan(id,'in',c,'retry-in'));assert.deepEqual(success(await scan(id,'in',c,'retry-in')),incoming)
+ const { loc, http, receipt, uid, suffix } = ctx
+ const changed = { barcode: c.barcode + 'X' }
+ const wrongLocation = () => http('other-location','POST',`/api/transfer/${id}/scan-in`,
+   { containerBarcode: c.barcode, locationId: loc[0] }, 1, 'retry-in')
+ const mismatch = result => {
+   assert.equal(result.status, 409)
+   assert.equal(result.response.code, 'TRANSFER_SCAN_REQUEST_MISMATCH')
+ }
+ mismatch(await scan(id,'out',changed,'retry-out'))
+ mismatch(await scan(id,'in',changed,'retry-in'))
+ mismatch(await wrongLocation())
+ assert.equal(incoming.locationId,loc[1])
+ assert.deepEqual(success(await scan(id,'in',{barcode:' '+c.barcode.toLowerCase()+' '},'retry-in')),incoming)
+ // 两种历史 action 都没有库位字段，只能从同一单同一箱当时的入库事件核对。
+ const historical = { ...incoming }
+ delete historical.locationId
+ for (const action of [`transfer.scanIn.${id}`, 'transfer.scanIn']) {
+   await q('UPDATE operation_requests SET action=?, response_json=? WHERE request_key=? AND user_id=?',
+     [action, JSON.stringify(historical), suffix+'retry-in', uid])
+   assert.deepEqual(success(await scan(id,'in',c,'retry-in')),historical)
+   mismatch(await scan(id,'in',changed,'retry-in'))
+   mismatch(await wrongLocation())
+   assert.deepEqual(success(await receipt('retry-in',`transfer.scanIn.${id}`)).data,historical)
+ }
+ await q("UPDATE transfer_order_events SET payload_json=JSON_REMOVE(payload_json,'$.locationId') WHERE transfer_order_id=? AND event_type='TRANSFER_SCAN_IN'",[id])
+ mismatch(await scan(id,'in',c,'retry-in'))
+ assert.deepEqual(success(await receipt('retry-in','transfer.scanIn')).data,historical)
  assert.deepEqual(await state(id),[{quantity:5,deducted_qty:5,received_qty:5}])
  const [[logs]]=await q("SELECT COUNT(*) n FROM inventory_logs WHERE ref_type='transfer' AND ref_id=?",[id]);assert.equal(logs.n,2)
  const [[events]]=await q("SELECT COUNT(*) n FROM transfer_order_events WHERE transfer_order_id=? AND event_type='TRANSFER_COMPLETED'",[id]);assert.equal(events.n,1)

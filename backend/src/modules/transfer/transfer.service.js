@@ -364,7 +364,7 @@ async function scanOut(id, { containerBarcode }, operator, requestKey, scopeWare
     if (pdaWarehouseId != null && Number(pdaWarehouseId) !== Number(orderRow.from_warehouse_id)) {
       throw new AppError('设备绑定仓库与调拨源仓不一致，无法扫出', 403, 'PDA_WAREHOUSE_MISMATCH')
     }
-    const requestState = await beginTransferRequest(conn, { requestKey, action: 'transfer.scanOut', transferId: id, userId: operator?.userId ?? null })
+    const requestState = await beginTransferRequest(conn, { requestKey, action: 'transfer.scanOut', transferId: id, userId: operator?.userId ?? null, containerBarcode })
     if (requestState.replay) { await conn.rollback(); return requestState.responseData }
 
     assertStatusAction('transfer', 'scanOut', orderRow.status)
@@ -492,7 +492,7 @@ async function scanIn(id, { containerBarcode, locationId }, operator, requestKey
     if (pdaWarehouseId != null && Number(pdaWarehouseId) !== Number(orderRow.to_warehouse_id)) {
       throw new AppError('设备绑定仓库与调拨目标仓不一致，无法扫入', 403, 'PDA_WAREHOUSE_MISMATCH')
     }
-    const requestState = await beginTransferRequest(conn, { requestKey, action: 'transfer.scanIn', transferId: id, userId: operator?.userId ?? null })
+    const requestState = await beginTransferRequest(conn, { requestKey, action: 'transfer.scanIn', transferId: id, userId: operator?.userId ?? null, containerBarcode, locationId })
     if (requestState.replay) { await conn.rollback(); return requestState.responseData }
 
     assertStatusAction('transfer', 'scanIn', orderRow.status)
@@ -602,7 +602,7 @@ async function scanIn(id, { containerBarcode, locationId }, operator, requestKey
       })
     }
 
-    const result = { transferId: Number(id), containerBarcode: c.barcode, productId: c.product_id, productName, qty, completed }
+    const result = { transferId: Number(id), containerBarcode: c.barcode, productId: c.product_id, productName, qty, locationId: Number(loc.id), completed }
     await completeOperationRequest(conn, requestState, { data: result, message: completed ? '调拨完成' : '入库成功', resourceType: 'transfer_order', resourceId: Number(id) })
     await commitFulfillment(conn, 'transfer', id)
     return result

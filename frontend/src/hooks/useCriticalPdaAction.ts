@@ -59,11 +59,15 @@ export function assertReceiptIdentity(record: PendingRequestRecord, receipt: Ope
   if (!expected) return
   if (receipt.resourceType != null && receipt.resourceType !== expected.type || receipt.resourceId != null && receipt.resourceId !== expected.id) throw Error('返回结果与原单据不一致，请保留原记录并核对')
   if (receipt.status === 'success' && expected.kind === 'transfer') {
-    const data = receipt.data as { transferId?: unknown; containerBarcode?: unknown } | null
+    const data = receipt.data as { transferId?: unknown; containerBarcode?: unknown; locationId?: unknown } | null
     const barcode = record.metadata?.barcode
     if (data?.transferId !== expected.id || (typeof barcode === 'string' && barcode.trim() &&
       (typeof data.containerBarcode !== 'string' || data.containerBarcode.trim().toUpperCase() !== barcode.trim().toUpperCase()))) {
       throw Error('返回结果与原调拨单或箱码不一致，请保留原记录并核对')
+    }
+    const body = record.metadata?.requestBody as { locationId?: unknown } | undefined
+    if (data.locationId !== undefined && body?.locationId !== undefined && data.locationId !== body.locationId) {
+      throw Error('返回结果与原调拨库位不一致，请保留原记录并核对')
     }
   }
   if (receipt.status === 'success' && expected.kind === 'returnTask') {

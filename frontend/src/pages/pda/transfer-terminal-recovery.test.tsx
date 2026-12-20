@@ -226,7 +226,7 @@ for (const d of ['In', 'Out'] as const) {
     expect(scanner.resolution).toBeNull()
     expect(scanner.disabled).toBe(true)
     const result = success(d)
-    for (const change of [{ transferId: 32 }, { containerBarcode: 'I000002' }]) {
+    for (const change of [{ transferId: 32 }, { containerBarcode: 'I000002' }, ...(d === 'In' ? [{ locationId: 89 }] : [])]) {
       receipt = async () => ({ ...result, data: { ...result.data, ...change } })
       await click('确认上次结果')
       expect(scanner.resolution).toBeNull()
