@@ -34,6 +34,10 @@ export function useShortageReport({ taskId, taskNo, skuProductId, canPick, ok, e
       return reportTaskShortageApi(original.taskId, original.body, key, config)
     },
     onConfirmed: async (data, ctx) => { if (ctx.recovered) await confirmed(data.taskId) },
+    onRejected: async message => {
+      err(message)
+      try { await refresh(taskId) } catch { err('报缺未登记，余量刷新失败，请重新打开任务核对') }
+    },
   })
   const submitting = action.phase === 'submitting'
   const blocked = !active || submitting || action.submitBlocked

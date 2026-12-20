@@ -12,7 +12,7 @@ import { criticalTerminalKey, readCriticalTerminal } from '@/lib/pendingRequestS
 import { assertPackageReceipt, isPackageReceiptRecord, isPackManagedAction, readPackageReceipt } from '@/lib/pdaPackRecovery'
 import { SURPLUS_REQUEST_VERSION } from '@/types/stockcheck'
 import { assertOutboundReceipt, outboundTarget, readOutboundBody } from '@/lib/pdaMiscOutboundRecovery'
-import { assertShortageReceipt, isShortageAction, readShortageBody } from '@/lib/pdaShortageRecovery'
+import { assertShortageFailure, assertShortageReceipt, isShortageAction, readShortageBody } from '@/lib/pdaShortageRecovery'
 
 function isUncertain(e: unknown) {
   const error = e as { status?: number; code?: string | null; message?: string } | null
@@ -123,9 +123,10 @@ type ServerStateResult<T> = { effective: true; data?: T; message?: string } | { 
 type ResolveServerState<T> = (ctx: { record: PendingRequestRecord; operationStatus?: OperationRequestStatus | null; error?: unknown }) => Promise<ServerStateResult<T> | null | undefined>
 type RecoveryExecutor<T> = (record: PendingRequestRecord, requestKey: string, config: AxiosRequestConfig) => Promise<T>
 
-export function useCriticalPdaAction<T>({ action, requestAction, label, onConfirmed, active = true, retryExecutor, requireBoundWarehouse = false }: {
+export function useCriticalPdaAction<T>({ action, requestAction, label, onConfirmed, onRejected, active = true, retryExecutor, requireBoundWarehouse = false }: {
   action: string; requestAction?: string; label: string
   onConfirmed?: (data: T, ctx: ConfirmContext) => void | Promise<void>
+  onRejected?: (message: string) => void | Promise<void>
   /** 兼容调用点类型；业务当前进度不再用来确认原请求。 */
   resolveServerState?: ResolveServerState<T>
   retryExecutor?: RecoveryExecutor<T>
@@ -206,7 +207,8 @@ export function useCriticalPdaAction<T>({ action, requestAction, label, onConfir
     setPhase(status === 'success' ? 'idle' : 'failed'); setPhaseMessage(null)
     setLastErrorMessage(status === 'failed' ? message || `${record.label}未执行，可检查原输入后重新提交。` : null)
     if (status === 'success') await onConfirmed?.(data as T, { recovered: true, requestKey: record.requestKey })
-  }, [action, discardUnclaimed, onConfirmed, ownerKey, removePending])
+    else await onRejected?.(message || '原操作未执行')
+  }, [action, discardUnclaimed, onConfirmed, onRejected, ownerKey, removePending])
   const renderUserId = renderOwner.userId
   useEffect(() => {
     if (!lostRecord || !active || renderUserId == null || !sameReceiptDevice(lostRecord)) return
@@ -233,6 +235,10 @@ export function useCriticalPdaAction<T>({ action, requestAction, label, onConfir
       : await getOperationRequestStatusApi(record.requestKey, receiptAction(record), captured.config)
     if (!captured.current()) return null
     if (!isPackage) assertReceiptIdentity(record, status, 'lookup')
+    if (status.status === 'failed' && isShortageAction(record.action)) {
+      await assertShortageFailure(record, status, bodyFingerprint)
+      if (!captured.current()) return null
+    }
     if (status.status === 'success' || status.status === 'failed') await finish(record, status.status, status.data, status.message)
     else {
       setPhase('pending'); setLastErrorMessage(null)
@@ -354,6 +360,10 @@ export function useCriticalPdaAction<T>({ action, requestAction, label, onConfir
         if (captured.current()) { setPhase('pending'); setPhaseMessage(`原操作仍待确认。${(e as Error).message || '请继续查询原结果。'}`) }
         // 盘盈预检拒绝会写失败回执。只凭原键查询的终态解除阻断，不能把重发时的错误当作原结果。
         const error = e as { status?: number; code?: string } | null
+        if (captured.current() && isShortageAction(pendingRecord.action) &&
+          error?.status === 400 && error.code === 'SHORTAGE_QTY_INVALID') {
+          return await query(pendingRecord, captured)
+        }
         if (captured.current() && resource(pendingRecord)?.kind === 'stockcheckSurplus' &&
           (error?.status === 400 || error?.status === 404 || (error?.status === 409 && error.code?.startsWith('STOCKCHECK_SCOPE_')))) {
           return await query(pendingRecord, captured)

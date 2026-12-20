@@ -44,7 +44,7 @@ import { listOwnedPdaKitQueries, type KitQueryRecord } from '@/lib/kitOperationR
 import { formatDisplayDateTime } from '@/lib/dateTime'
 import { formatPdaActionError } from '@/utils/displayFormatters'
 import { outboundTarget, readOutboundBody } from '@/lib/pdaMiscOutboundRecovery'
-import { isShortageAction, readShortageBody } from '@/lib/pdaShortageRecovery'
+import { assertShortageFailure, isShortageAction, readShortageBody } from '@/lib/pdaShortageRecovery'
 
 function resolveTargetRoute(record: PendingRequestRecord): string | null {
   const action = record.action
@@ -265,6 +265,11 @@ export default function PdaPendingRequestsPage() {
         return
       }
       if (status.status === 'failed') {
+        const shortage = isShortageAction(record.action)
+        if (shortage) {
+          await assertShortageFailure(record, status, bodyFingerprint)
+          if (!isStillCurrent()) return
+        }
         if (record.unverifiedOwner) discardUnclaimed(record.action, record.requestKey)
         const removed = await removePending(record.action, record.requestKey, 'failed', undefined, record)
         if (!sameOwner()) return
@@ -272,7 +277,10 @@ export default function PdaPendingRequestsPage() {
           warn('原记录状态已变化，请刷新核对后再继续')
           return
         }
-        warn(`「${resultLabel}」确认未生效，可返回原页面重新提交`)
+        if (shortage) {
+          await qc.invalidateQueries()
+          if (sameOwner()) warn(status.message || '报缺未登记，请核对最新余量')
+        } else warn(`「${resultLabel}」确认未生效，可返回原页面重新提交`)
         return
       }
       if (status.status === 'pending') {

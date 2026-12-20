@@ -174,6 +174,47 @@ for (const [guard, action, resourceType, table, data, create] of actions) {
   })
 }
 
+test('报缺数量拒绝仅按本人原任务、当前仓和原设备查回，历史无据不得确认', async () => {
+  const action = 'warehouse.shortage-report.41'
+  const context = {
+    requestedAction: action, matchedAction: action, requestedKey: 'original', requestedUserId: 7,
+    isPda: true, pdaWarehouseId: 2,
+  }
+  const fingerprint = 'a12b34c56d78e90f'
+  const proof = { resource_type: 'warehouse_task', resource_id: 41, request_fingerprint: fingerprint }
+  const check = async (row, override = {}, scope = [2]) => {
+    const receipt = { status: 'failed', data: null, message: '异常数量超过未拣余量' }
+    const db = { async query(sql, args) {
+      if (sql.includes('FROM warehouse_tasks')) {
+        assert.match(sql, /deleted_at IS NULL/)
+        assert.deepEqual(args, [41])
+        return [[{ warehouse_id: 2 }]]
+      }
+      assert.match(sql, /FROM operation_requests/)
+      assert.match(sql, /status\s*=\s*2/)
+      assert.deepEqual(args, ['original', action, 7])
+      return [row ? [row] : []]
+    } }
+    await shortage.assertWorkReceipt(db, receipt, scope, { ...context, ...override })
+    return receipt
+  }
+  assert.deepEqual(await check(proof), {
+    status: 'failed', data: null, message: '异常数量超过未拣余量',
+    resourceType: 'warehouse_task', resourceId: 41, shortageFailureFingerprint: fingerprint,
+  })
+  assert.deepEqual(await check(proof, { requestedAction: 'warehouse.shortage-report' }), await check(proof))
+  await assert.rejects(check(proof, {}, [3]), denied)
+  await assert.rejects(check(proof, { pdaWarehouseId: 3 }), { code: 'PDA_WAREHOUSE_MISMATCH' })
+  await assert.rejects(check(proof, { requestedAction: 'warehouse.shortage-report.42' }), inconsistent)
+  for (const invalid of [null, { ...proof, resource_type: 'stockcheck' }, { ...proof, resource_id: 42 },
+    { ...proof, request_fingerprint: 'incomplete' }]) {
+    await assert.rejects(check(invalid), inconsistent)
+  }
+  const legacy = await check({ resource_type: null, resource_id: null, request_fingerprint: null })
+  assert.deepEqual(legacy, { status: 'failed', data: null, message: '异常数量超过未拣余量' })
+  await assert.rejects(shortage.assertWorkReceipt(noRead, { status: 'failed', data: { taskId: 41 } }, [2], context), inconsistent)
+})
+
 test('不接管其它业务与无成功结果的查回请求', async () => {
   for (const guard of domains) {
     for (const matchedAction of ['transfer.create', 'warehouse.adjustment-return.41', 'inbound.closeReceiving.41', 'return.sale.create', 'stockcheck.scan.41', 'warehouse']) {

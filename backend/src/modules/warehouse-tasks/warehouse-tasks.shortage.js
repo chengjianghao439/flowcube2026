@@ -9,9 +9,11 @@ const { assertQtyPrecision, hasTooManyDecimals } = require('../../utils/qtyPreci
 const { roundQty } = require('../../utils/unitConversion')
 const { WT_STATUS } = require('../../constants/warehouseTaskStatus')
 const {
+  STATUS,
   beginCreationOperationRequest,
   beginResourceOperationRequest,
   completeOperationRequest,
+  creationFingerprint,
 } = require('../../utils/operationRequest')
 const stockcheckSvc = require('../stockcheck/stockcheck.service')
 const { WT_EVENT, record: recordEvent } = require('./warehouse-task-events.service')
@@ -132,6 +134,7 @@ async function reportShortage(taskId, {
   pdaWarehouseId = null,
 } = {}) {
   const conn = await pool.getConnection()
+  let refusal
   try {
     await conn.beginTransaction()
     const taskRow = await lockStatusRow(conn, {
@@ -175,15 +178,28 @@ async function reportShortage(taskId, {
     )
     if (!itemRow) throw new AppError('任务明细不存在', 404)
 
+    // 同事可能在断网期间先拣货。只给本次新占键、已锁定任务和明细的明确数量拒绝留下终态。
+    if (requestState.enabled) await conn.query('SAVEPOINT before_shortage')
+    const invalidQuantity = message => {
+      const error = new AppError(message, 400, 'SHORTAGE_QTY_INVALID')
+      if (requestState.enabled) {
+        const fingerprint = creationFingerprint([
+          'warehouse.shortage-report.v1', Number(taskRow.id), Number(taskRow.warehouse_id),
+          Number(itemRow.id), Number(itemRow.product_id), shortageQty, normalizedReason, trimmedRemark || null,
+        ])
+        refusal = { error, fingerprint, requestId: requestState.id }
+      }
+      return error
+    }
     const remaining = roundQty(Number(itemRow.required_qty) - Number(itemRow.picked_qty))
     if (!(remaining > 0)) {
-      throw new AppError('该商品已拣齐，无需登记短缺异常', 400, 'SHORTAGE_QTY_INVALID')
+      throw invalidQuantity('该商品已拣齐，无需登记短缺异常')
     }
     const effectiveQty = shortageQty != null ? Number(shortageQty) : remaining
     await assertQtyPrecision(conn, [{ productId: itemRow.product_id, qty: effectiveQty, label: '未拣数量' }])
     const qty = roundQty(effectiveQty)
     if (!(qty > 0) || qty > remaining + 1e-6) {
-      throw new AppError(`异常数量须大于 0 且不超过当前未拣余量 ${remaining}`, 400, 'SHORTAGE_QTY_INVALID')
+      throw invalidQuantity(`异常数量须大于 0 且不超过当前未拣余量 ${remaining}`)
     }
 
     const [ins] = await conn.query(
@@ -233,7 +249,22 @@ async function reportShortage(taskId, {
     await conn.commit()
     return payload
   } catch (e) {
-    await conn.rollback()
+    if (refusal && e === refusal.error) {
+      try {
+        await conn.query('ROLLBACK TO SAVEPOINT before_shortage')
+        const [updated] = await conn.query(
+          `UPDATE operation_requests SET status=?, error_message=?, resource_type=?, resource_id=?, request_fingerprint=?
+           WHERE id=? AND status=?`,
+          [STATUS.FAILED, '报缺未登记。' + e.message, 'warehouse_task', Number(taskId),
+            refusal.fingerprint, refusal.requestId, STATUS.PENDING],
+        )
+        if (updated.affectedRows !== 1) throw new AppError('报缺结果暂时无法确认，请查询原请求', 500)
+        await conn.commit()
+      } catch (failure) {
+        await conn.rollback()
+        throw failure
+      }
+    } else await conn.rollback()
     throw e
   } finally {
     conn.release()

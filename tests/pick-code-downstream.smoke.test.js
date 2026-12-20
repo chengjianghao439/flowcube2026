@@ -392,6 +392,76 @@ async function main() {
       assert.deepEqual(await accepted(k, body), original, '关闭异常不改变上报时的原回执')
     })
 
+    await check('同仓先拣后报缺数量不足仅留下原键失败回执，换键按新余量可登记一次', async () => {
+      for (const picked of [2, 4]) {
+        const box = await makeWholeContainer(picked)
+        if (picked < 4) await makeWholeContainer(4 - picked)
+        const [{ barcode }] = await dbQuery(pool, 'SELECT barcode FROM inventory_containers WHERE id=?', [box])
+        const { taskId, itemId } = await saleToTask(4)
+        const k = key('offline-shortage')
+        const action = 'warehouse.shortage-report.' + taskId
+        const input = { itemId, shortageQty: 4, reasonType: 'missing', remark: '现场缺货' }
+        const report = (requestKey, json = input) => http.post('/api/warehouse-tasks/' + taskId + '/shortage-report', {
+          token: ctx.warehouseToken, headers: pdaHeaders({ 'X-Request-Key': requestKey }), json,
+        })
+        const get = async (requested = action, actor = ctx.warehouseToken, headers = pdaHeaders()) => {
+          const result = await http.get('/api/system/request-status/' + k + '?action=' + requested, { token: actor, headers })
+          assert.equal(result.status, 200)
+          return result.data.data
+        }
+        const snapshot = async () => ({
+          scans: await dbQuery(pool, 'SELECT id,operator_id,container_id,qty FROM scan_logs WHERE task_id=? ORDER BY id', [taskId]),
+          item: await dbQuery(pool, 'SELECT picked_qty,required_qty FROM warehouse_task_items WHERE id=?', [itemId]),
+          box: await dbQuery(pool, 'SELECT locked_by_task_id,remaining_qty,status FROM inventory_containers WHERE id=?', [box]),
+        })
+        assert.equal((await get()).status, 'not_found')
+        // 强制使用另一名有拣货权的登录人与其本人会话，避免测试桥接到登记人。
+        const peer = await http.post('/api/scan-logs', {
+          token, headers: ctx.adminPdaHeaders({ 'X-Request-Key': key('peer-pick') }),
+          json: { taskId, itemId, containerId: box, barcode, productId: Number(product.id), qty: picked, scanMode: '整件' },
+        })
+        assert.equal(peer.status, 201)
+        const before = await snapshot()
+        assert.equal(before.scans.length, 1)
+        assert.notEqual(Number(before.scans[0].operator_id), Number(ctx.warehouseUser.id))
+        assert.equal(Number(before.item[0].picked_qty), picked)
+        assert.equal(Number(before.box[0].remaining_qty), picked)
+        assert.equal(Number(before.box[0].locked_by_task_id), taskId)
+        const denied = await report(k)
+        assert.equal(denied.status, 400)
+        assert.equal(denied.data.code, 'SHORTAGE_QTY_INVALID')
+        const failure = await get()
+        assert.equal(failure.status, 'failed')
+        assert.equal(failure.resourceType, 'warehouse_task')
+        assert.equal(failure.resourceId, taskId)
+        assert.equal(failure.data, null)
+        assert.match(failure.message, /未登记/)
+        assert.match(failure.message, picked === 4 ? /已拣齐/ : /未拣余量 2/)
+        const fingerprint = require('node:crypto').createHash('sha256').update(JSON.stringify([
+          'warehouse.shortage-report.v1', taskId, Number(warehouse.id), itemId, Number(product.id), 4, 'missing', '现场缺货',
+        ])).digest('hex').slice(0, 16)
+        assert.equal(failure.shortageFailureFingerprint, fingerprint)
+        assert.deepEqual(await get('warehouse.shortage-report'), failure)
+        assert.equal((await get(action, token, ctx.adminPdaHeaders())).status, 'not_found')
+        const fixed = { ...input, shortageQty: 2 }
+        assert.equal((await report(k)).status, 409)
+        assert.equal((await report(k, fixed)).status, 409)
+        assert.deepEqual(await get(), failure)
+        const count = async () => (await dbQuery(pool, 'SELECT id FROM warehouse_task_shortages WHERE task_id=?', [taskId])).length
+        assert.equal(await count(), 0)
+        if (picked < 4) {
+          const next = key('updated-shortage')
+          const success = await report(next, fixed)
+          assert.equal(success.status, 201)
+          assert.equal(success.data.data.shortageQty, 2)
+          assert.deepEqual((await report(next, fixed)).data.data, success.data.data)
+          assert.equal(await count(), 1)
+          assert.deepEqual(await get(), failure)
+        }
+        assert.deepEqual(await snapshot(), before)
+      }
+    })
+
     // ── B3a-R2 分拣原键重放（状态规则 vs replay 的先后）────────────────────
     await check('分拣原键重放①：纯旧商品码路径，完成(3→4)后重放返回原回执且不重复推进', async () => {
       // 必须用**真的**纯旧商品码任务（整件 I 直接拣，A=0）。扫盒生成的取货码会让

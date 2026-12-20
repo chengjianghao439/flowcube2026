@@ -39,6 +39,20 @@ export function readShortageBody(record: PendingRequestRecord): ShortageBody | n
   return request
 }
 
+// 失败没有异常明细。与后端只在明确数量拒绝时保存的字段和顺序一致。
+export async function assertShortageFailure(
+  record: PendingRequestRecord, receipt: OperationRequestStatus, fingerprint: (body: unknown) => Promise<string>,
+) {
+  const request = readShortageBody(record)
+  if (!request || receipt.data !== null || !receipt.shortageFailureFingerprint) throw Error('原报缺缺少失败依据，请保留记录并核对')
+  const { body } = request
+  const expected = await fingerprint([
+    'warehouse.shortage-report.v1', request.taskId, record.deviceWarehouseId,
+    body.itemId, request.productId, body.shortageQty, body.reasonType, body.remark ?? null,
+  ])
+  if (receipt.shortageFailureFingerprint !== expected.slice(0, 16)) throw Error('失败结果与原报缺内容不符，请保留记录并核对')
+}
+
 export function assertShortageReceipt(record: PendingRequestRecord, receipt: OperationRequestStatus, lookup: boolean) {
   const request = readShortageBody(record)
   const checkResource = lookup && (receipt.status === 'success' || receipt.status === 'failed')

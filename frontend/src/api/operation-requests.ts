@@ -7,6 +7,7 @@ export interface OperationRequestStatus {
   message: string
   resourceType?: string | null
   resourceId?: number | null
+  shortageFailureFingerprint?: string
 }
 
 export const getOperationRequestStatusApi = (requestKey: string, action: string, config?: AxiosRequestConfig) =>
