@@ -368,6 +368,10 @@ async function scanOut(id, { containerBarcode }, operator, requestKey, scopeWare
     if (requestState.replay) { await conn.rollback(); return requestState.responseData }
 
     assertStatusAction('transfer', 'scanOut', orderRow.status)
+    // 差异登记持有同一单头锁。保留已完成回执，但新扫出不能改变待核销的在途箱集合。
+    if (Number(orderRow.discrepancy_status || 0) !== 0) {
+      throw new AppError('本调拨单已登记到货差异，暂停出库。ERP 驳回后可继续扫码出库', 409, 'TRANSFER_DISCREPANCY_LOCKED')
+    }
     assertDifferentWarehouses(orderRow.from_warehouse_id, orderRow.to_warehouse_id)
     const fromWh = Number(orderRow.from_warehouse_id)
     const toWh = Number(orderRow.to_warehouse_id)
@@ -846,7 +850,7 @@ async function approveDiscrepancy(id, operator, scopeWarehouseIds = null) {
 }
 
 /**
- * ERP 驳回到货差异（1/2 → 4，重置 discrepancy_status = 0，允许调入仓继续找货扫码入库或重新登记）。
+ * ERP 驳回到货差异（1/2 → 4，重置 discrepancy_status = 0，恢复两仓扫码，允许重新登记）。
  */
 async function rejectDiscrepancy(id, { reason } = {}, operator, scopeWarehouseIds = null) {
   const cleanReason = String(reason || '').trim()

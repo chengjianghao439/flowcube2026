@@ -115,6 +115,66 @@ test.each(['In', 'Out'] as const)('successful empty detail %s is distinguishable
   receipt = async () => { const result = success(d); return { ...result, data: { ...result.data, completed: false } } }
   await click('确认上次结果'); expect(scanner.disabled).toBe(false); expect(posts()).toHaveLength(0)
 })
+test.each([1, 2] as const)('调拨到货差异 %s 暂停新出库，保留上次回执查询，驳回后恢复', async discrepancyStatus => {
+  detail = async () => ({ ...order(3), discrepancyStatus })
+  await seed('Out')
+  await render('Out')
+  expect(button('确认上次结果')).toBeTruthy()
+  receipt = async () => success('Out')
+  await click('确认上次结果')
+  expect(localStorage.getItem(pendingKey('Out'))).toBeNull()
+  expect(host.textContent).toContain('暂停出库')
+  expect(scanner.disabled).toBe(true)
+  await act(async () => { await scanner.scan!('I000002') })
+  expect(posts()).toHaveLength(0)
+  detail = async () => order(3)
+  await act(async () => { await cache.invalidateQueries({ queryKey: ['pda-transfer', 31] }) })
+  await pause()
+  expect(scanner.disabled).toBe(false)
+  expect(host.textContent).not.toContain('暂停出库')
+  expect(posts()).toHaveLength(0)
+})
+
+test('登记前留下的扫码回调不能跨入暂停期发起新出库', async () => {
+  detail = async () => order(3)
+  await render('Out')
+  const late = scanner.scan!
+  detail = async () => ({ ...order(3), discrepancyStatus: 1 })
+  await act(async () => { await cache.invalidateQueries({ queryKey: ['pda-transfer', 31] }) })
+  await pause()
+  await act(async () => { await late('I000002') })
+  expect(posts()).toHaveLength(0)
+})
+
+test('出库正在本机登记请求时接到暂停通知，未发送不应显示结果待确认', async () => {
+  detail = async () => order(3)
+  await render('Out')
+  let proceed!: () => void
+  const wait = new Promise<void>(resolve => { proceed = resolve })
+  let entered = false
+  Object.defineProperty(navigator, 'locks', { configurable: true, value: {
+    request: async (name: string, options: unknown, run?: (lock: object) => unknown) => {
+      if (name.startsWith('flowcube-pda:')) { entered = true; await wait }
+      return (typeof options === 'function' ? options : run!)({})
+    },
+  } })
+  let completion: void | Promise<void>
+  await act(async () => { completion = scanner.scan!('I000002') })
+  try {
+    expect(entered).toBe(true)
+    detail = async () => ({ ...order(3), discrepancyStatus: 1 })
+    await act(async () => { await cache.invalidateQueries({ queryKey: ['pda-transfer', 31] }) })
+    await pause()
+    expect(host.textContent).toContain('暂停出库')
+  } finally {
+    await act(async () => { proceed(); await completion })
+  }
+  expect(posts()).toHaveLength(0)
+  expect(readOwnedCriticalPending(1)).toHaveLength(0)
+  expect(host.textContent).toContain('本次未出库')
+  expect(host.textContent).not.toContain('可重新提交')
+})
+
 test.each(['In', 'Out'] as const)('initial detail error %s already retains error and receipt query', async d => {
   detail = async () => rejection(); await seed(d); await render(d)
   expect(host.textContent).toContain('加载失败'); expect(button('重试')).toBeTruthy(); expect(button('确认上次结果')).toBeTruthy(); expect(posts()).toHaveLength(0)

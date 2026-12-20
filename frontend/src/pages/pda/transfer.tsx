@@ -33,6 +33,7 @@ function TransferCard({ order, phase, canExecute, onTap }: {
   const received = roundQuantity(order.items?.reduce((s, i) => s + (i.receivedQty ?? 0), 0) ?? 0)
   const remainingOut = Math.max(0, roundQuantity(planned - deducted))
   const remainingIn = Math.max(0, roundQuantity(deducted - received))
+  const outPaused = phase === 'out' && Boolean(order.discrepancyStatus)
   const pctOut = planned > 0 ? Math.min(100, Math.round((deducted / planned) * 100)) : 0
   const pctIn = deducted > 0 ? Math.min(100, Math.round((received / deducted) * 100)) : 0
 
@@ -41,12 +42,12 @@ function TransferCard({ order, phase, canExecute, onTap }: {
       code={order.orderNo}
       badges={
         <SoftStatusLabel
-          label={phase === 'out' ? '待出库' : '在途待入'}
-          tone={phase === 'out' ? 'active' : 'warning'}
+          label={outPaused ? '暂停出库' : phase === 'out' ? '待出库' : '在途待入'}
+          tone={phase === 'out' && !outPaused ? 'active' : 'warning'}
           className="shrink-0"
         />
       }
-      actionLabel={canExecute
+      actionLabel={canExecute && !outPaused
         ? (phase === 'out' ? '去出库 →' : '去入库 →')
         : (phase === 'out' ? '查看调出进度 →' : '查看调入进度 →')}
       title={`${order.fromWarehouseName} → ${order.toWarehouseName}`}

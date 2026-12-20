@@ -18,6 +18,7 @@ import PdaFlash from '@/components/pda/PdaFlash'
 import PdaEmptyState, { PdaLoading, PdaQueryError } from '@/components/pda/PdaEmptyState'
 import { usePdaFeedback } from '@/hooks/usePdaFeedback'
 import { usePdaWriteAccess } from '@/hooks/usePdaWriteAccess'
+import { useNetworkStatus } from '@/hooks/useNetworkStatus'
 import { PERMISSIONS } from '@/lib/permission-codes'
 import { useCriticalPdaAction } from '@/hooks/useCriticalPdaAction'
 import PdaCriticalActionNotice from '@/components/pda/PdaCriticalActionNotice'
@@ -30,6 +31,7 @@ export default function PdaTransferOutPage() {
   const transferId = id ? Number(id) : 0
   const { flash, ok, err, warn } = usePdaFeedback()
   const canExecuteTransfer = usePdaWriteAccess(PERMISSIONS.TRANSFER_ORDER_EXECUTE)
+  const isOnline = useNetworkStatus() === 'online'
   const [scanOwner] = useState(captureInboundEditOwner)
   const mounted = useRef(true), currentTransferId = useRef(transferId), currentOrderId = useRef<number | null>(null)
   currentTransferId.current = transferId
@@ -44,8 +46,12 @@ export default function PdaTransferOutPage() {
     refetchOnMount: 'always',
     refetchOnWindowFocus: true,
     refetchOnReconnect: true,
+    refetchInterval: query => isOnline && (query.state.data?.status === 2 || query.state.data?.status === 3) ? 15_000 : false,
   })
   currentOrderId.current = order?.id ?? null
+  const paused = Boolean(order?.discrepancyStatus)
+  const pausedRef = useRef(paused)
+  pausedRef.current = paused
 
   const scanAction = useCriticalPdaAction<TransferScanResult>({
     action: `transfer.scanOut.${transferId}`,
@@ -70,6 +76,8 @@ export default function PdaTransferOutPage() {
       if (!currentOrder(originalId)) throw Error('原扫码来源已变化，请返回调拨执行重新打开')
       const result = await scanAction.run((requestKey, config) => {
         if (!currentOrder(originalId)) throw Error('原扫码来源已变化，本次不提交')
+        // 本机保存请求期间可能刚收到暂停通知，此时尚未发出 POST，须按明确拒绝释放待确认记录。
+        if (pausedRef.current) throw Object.assign(Error('到货差异处理中，暂停出库'), { status: 409, code: 'TRANSFER_DISCREPANCY_LOCKED' })
         return scanOutTransferApi(originalId, barcode, requestKey, config).then(r => r!)
       }, { barcode, requestBody: { transferId: originalId, barcode } })
       return result
@@ -79,7 +87,19 @@ export default function PdaTransferOutPage() {
       if (result.kind === 'pending') { warn('网络中断，出库结果待确认。请先确认结果，避免重复扫码。'); return }
       ok(`已出库 ${result.data.productName ?? ''} ×${result.data.qty}`)
     },
-    onError: (e: unknown, { originalId }) => { if (currentOrder(originalId)) err((e as { message?: string })?.message ?? '出库失败') },
+    onError: (e: unknown, { originalId }) => {
+      if (!currentOrder(originalId)) return
+      const error = e as { message?: string; code?: string } | null
+      if (error?.code === 'TRANSFER_DISCREPANCY_LOCKED') {
+        // 已确认本次未出库。保留失败反馈，当前操作状态按最新单据显示，避免提示立即重试。
+        scanAction.clearError()
+        void qc.invalidateQueries({ queryKey: ['pda-transfer', originalId] })
+        void qc.invalidateQueries({ queryKey: ['pda-transfers'] })
+        err('本次未出库，扫码时已登记到货差异。')
+        return
+      }
+      err(error?.message ?? '出库失败')
+    },
   })
 
   const handleScan = useCallback(async (raw: string): Promise<PdaScanOutcome> => {
@@ -87,6 +107,7 @@ export default function PdaTransferOutPage() {
     if (!b) return 'ignored'
     if (!currentOrder(transferId)) { err('原扫码来源已变化，请返回调拨执行重新打开'); return 'rejected' }
     if (!order) { err('调拨单加载中，请稍后扫码'); return 'rejected' }
+    if (pausedRef.current) return 'rejected'
     if (order.status !== 2 && order.status !== 3) { err('该单不在待出库，不能扫码'); return 'rejected' }
     try {
       const res = await scanMut.mutateAsync({ barcode: b, originalId: transferId })
@@ -189,6 +210,15 @@ export default function PdaTransferOutPage() {
           {isError && <PdaQueryError onRetry={() => { void refetch() }} />}
           {recoveryNotice}
 
+          {paused && (
+            <div role="status" className="space-y-1 rounded-2xl border border-warning/40 bg-warning/10 px-4 py-3 text-xs">
+              <p className="font-semibold text-warning-ink">
+                暂停出库 · {order.discrepancyStatus === 1 ? '到货差异待 ERP 审批' : '等待调入仓核销差异'}
+              </p>
+              <p className="text-muted-foreground">如 ERP 驳回差异申请，刷新后可继续扫码。</p>
+            </div>
+          )}
+
           {/*
             整容器调拨要求「容器数量 ≤ 该商品剩余可调量」，扫到更大的容器会被系统拒绝。
             页面直接把待出库余量作为主数字摆出来，避免现场拿大箱去凑小计划
@@ -232,7 +262,8 @@ export default function PdaTransferOutPage() {
 
       {canExecuteTransfer ? (
         <PdaBottomBar>
-          <PdaScanner onScan={handleScan} placeholder="扫描调出仓库存条码" disabled={scanMut.isPending || scanAction.submitBlocked || isError || !currentOrder(transferId)} busy={scanMut.isPending} allowManualEntry={false} />
+          <PdaScanner onScan={handleScan} placeholder="扫描调出仓库存条码" disabled={paused || scanMut.isPending || scanAction.submitBlocked || isError || !currentOrder(transferId)}
+            disabledReason={paused ? '到货差异处理中，请勿扫出' : undefined} busy={scanMut.isPending} allowManualEntry={false} />
         </PdaBottomBar>
       ) : (
         <div className="mx-auto w-full max-w-md px-4 pb-6">

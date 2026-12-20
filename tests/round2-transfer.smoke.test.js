@@ -279,6 +279,39 @@ test('调拨同品两行 0.10 + 0.20 可完整调出和收齐，申请多 0.01 �
   assert.equal(byWarehouse.get(wh[1]), 0.30)
 })
 
+test('登记到货差异即暂停同单新扫出，旧回执可重放，驳回后从原箱继续', async () => {
+  const { order, item, next, scan, state, http, wh } = ctx
+  const id = await order([item(10)])
+  const first = next(), second = next()
+  const sent = success(await scan(id, 'out', first, 'pause-first'))
+  const act = (name, body, device, key) => http('pause-' + name, 'POST',
+    `/api/transfer/${id}/discrepancy/${name}`, body, device, key)
+  const report = success(await act('report', { reason: '首箱未到' }, 1, 'pause-report'))
+  assert.deepEqual(report.missingContainers.map(c => Number(c.id)), [first.containerId])
+  for (const stage of [1, 2]) {
+    if (stage === 2) success(await act('approve', {}))
+    const blocked = await scan(id, 'out', second, 'pause-second')
+    assert.equal(blocked.status, 409)
+    assert.equal(blocked.response.code, 'TRANSFER_DISCREPANCY_LOCKED')
+    assert.equal((await scan(id, 'out', first, 'pause-first', 1)).status, 403)
+    assert.deepEqual(success(await scan(id, 'out', first, 'pause-first')), sent)
+    assert.deepEqual(await state(id), [{ quantity: 10, deducted_qty: 5, received_qty: 0 }])
+    const [[row]] = await q(`SELECT o.discrepancy_status, c.status, c.warehouse_id, c.transfer_order_id,
+      c.has_transfer_history FROM transfer_orders o JOIN inventory_containers c ON c.id=? WHERE o.id=?`,
+    [second.containerId, id])
+    assert.deepEqual([row.discrepancy_status, row.status, row.warehouse_id, row.transfer_order_id,
+      row.has_transfer_history], [stage, engine.CONTAINER_STATUS.ACTIVE, wh[0], null, 0])
+  }
+  success(await act('reject', { reason: '已确认首箱位置' }))
+  const resumed = success(await scan(id, 'out', second, 'pause-second'))
+  assert.deepEqual(success(await scan(id, 'out', second, 'pause-second')), resumed)
+  assert.equal(success(await scan(id, 'in', first, 'pause-receive1')).completed, false)
+  assert.equal(success(await scan(id, 'in', second, 'pause-receive2')).completed, true)
+  assert.deepEqual(await state(id), [{ quantity: 10, deducted_qty: 10, received_qty: 10 }])
+  const [[events]] = await q("SELECT COUNT(*) AS n FROM transfer_order_events WHERE transfer_order_id=? AND event_type='TRANSFER_SCAN_OUT'", [id])
+  assert.equal(events.n, 2)
+})
+
 test('调拨核销若批准数量与在途箱不符则保留原箱和审批状态，驳回后可正常入库', async () => {
   const { wh, uid, order, next, scan, suffix } = ctx
   const id = await order()

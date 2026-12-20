@@ -106,6 +106,16 @@ async function renderList(order: TransferOrder) {
 const outboundButtons = () => Array.from(host.querySelectorAll('button')).filter(b => b.textContent?.includes('去出库'))
 const inboundButtons = () => Array.from(host.querySelectorAll('button')).filter(b => b.textContent?.includes('去入库'))
 
+test.each([1, 2] as const)('到货差异阶段 %s 仍能打开源仓进度，但不引导继续出库', async discrepancyStatus => {
+  await renderList({ ...listOrder(3, [[10, 5]]), discrepancyStatus })
+  expect(host.textContent).toContain('暂停出库')
+  expect(outboundButtons()).toHaveLength(0)
+  const progress = Array.from(host.querySelectorAll('button')).find(b => b.textContent?.includes('查看调出进度'))
+  expect(progress).toBeTruthy()
+  await act(async () => progress!.click())
+  expect(host.querySelector('[data-testid="location"]')?.textContent).toBe('/pda/transfer-out/31')
+})
+
 test('调拨只读账号仍可查看两仓进度，操作不写成去出库或去入库', async () => {
   useAuthStore.getState().login('synthetic', null, { id: 8, roleId: 9, permissions: ['pda.warehouse.execute', 'transfer.order.view'] } as User)
   await renderList(listOrder(3, [[10, 5]]))
