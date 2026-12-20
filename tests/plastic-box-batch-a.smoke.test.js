@@ -130,6 +130,51 @@ async function main() {
   const repackReq = (boxId, body, k) =>
     http.post(`/api/plastic-boxes/${boxId}/repack`, { token: ctx.warehouseToken, headers: pdaHeaders({ 'X-Request-Key': k }), json: body })
 
+  const splitReq = (id, body, k) =>
+    http.post(`/api/inventory/containers/${id}/split`, { token: ctx.warehouseToken, headers: pdaHeaders({ 'X-Request-Key': k }), json: body })
+
+  async function checkReplays({ base, id, currentKey, original, post, same, changed, ambiguous = false }) {
+    const scoped = `${base}.${id}`
+    const fixed = key('fixed')
+    const scopedOld = key('old')
+    // 只复制本次真实成功的回执，模拟固定动作及带编号但无摘要的历史记录。
+    const added = await dbQuery(pool, `INSERT INTO operation_requests
+      (request_key, action, user_id, status, response_json, response_message, resource_type, resource_id, request_fingerprint)
+      SELECT copies.k, copies.act, r.user_id, r.status, r.response_json, r.response_message, r.resource_type, r.resource_id, NULL
+        FROM operation_requests r CROSS JOIN (SELECT ? AS k, ? AS act UNION ALL SELECT ?, ?) copies
+       WHERE r.request_key=? AND r.action=? AND r.status=1 AND r.resource_id=? AND r.request_fingerprint IS NOT NULL`,
+    [fixed, base, scopedOld, scoped, currentKey, scoped, id])
+    assert.equal(added.affectedRows, 2)
+    const facts = async () => ({
+      stock: await stockQty(),
+      containers: await dbQuery(pool, 'SELECT id,status,remaining_qty FROM inventory_containers WHERE product_id=? ORDER BY id', [product.id]),
+      logs: await dbQuery(pool, 'SELECT COUNT(*) n FROM inventory_logs WHERE product_id=?', [product.id]),
+      print: await dbQuery(pool, 'SELECT COUNT(*) n FROM print_jobs'),
+    })
+    const before = await facts()
+    for (const [k, action] of [[currentKey, scoped], [fixed, base], [scopedOld, scoped]]) {
+      const expectConflict = async body => {
+        const denied = await post(body, k)
+        assert.equal(denied.status, 409)
+        assert.equal(denied.data.code, 'REQUEST_BODY_CONFLICT')
+        assert.ok(denied.data.data == null)
+      }
+      if (ambiguous && k !== currentKey) await expectConflict(same)
+      else {
+        const retry = await post(same, k)
+        assert.equal(retry.status, 200)
+        assert.deepEqual(retry.data.data, original)
+      }
+      for (const body of changed) await expectConflict(body)
+      const found = await http.get(`/api/system/request-status/${k}?action=${action}`, { token: ctx.warehouseToken, headers: pdaHeaders() })
+      assert.equal(found.status, 200)
+      assert.equal(found.data.data.status, 'success')
+      assert.equal(found.data.data.resourceId, id)
+      assert.deepEqual(found.data.data.data, original)
+    }
+    assert.deepEqual(await facts(), before, '原样、换内容及旧键重放均不得再次转移、建码或打印')
+  }
+
   let unbindPrint
   try {
     unbindPrint = await require('./helpers/printClientIdentity').bindSmokePrintUse(ctx, 'container_label')
@@ -161,6 +206,57 @@ async function main() {
       assert.equal(r2.data.data.targetQtyAfter, r1.data.data.targetQtyAfter, '重放应返回原结果')
       const boxRow = await containerOf(box)
       assert.equal(Number(boxRow.remaining_qty), 120, '重放不得重复转移')
+    })
+
+    await check('拆分、整箱放货和逐箱还原只重放同一内容，历史凭据不依赖当前余额', async () => {
+      const box = await createEmptyBox()
+      const dest = await createEmptyBox()
+      const src = await makeWholeContainer(20)
+      const other = await makeWholeContainer(20)
+      const k = key('filled')
+      const filled = await fillReq(box, src, k, { expectedSourceQty: 20 })
+      assert.equal(filled.status, 200)
+      const splitKey = key('into')
+      const into = { qty: 2, targetContainerId: dest }
+      const first = await splitReq(box, into, splitKey)
+      assert.equal(first.status, 200)
+      const split = {
+        base: 'inventory.container.split', id: box, currentKey: splitKey, original: first.data.data,
+        post: (body, requestKey) => splitReq(box, body, requestKey),
+        same: { ...into, printLabel: true, remark: '核对' },
+        changed: [{ ...into, qty: 3 }, { ...into, qty: 2.001 }, { qty: 2 }],
+      }
+      await checkReplays(split)
+      // 同来源同目标另有一次合法拆入。旧凭据不能按碰巧相等的数量选一笔，仍能查回原结果。
+      assert.equal((await splitReq(box, { ...into, qty: 3 }, key('again'))).status, 200)
+      await checkReplays({ ...split, ambiguous: true })
+      const newKey = key('new')
+      const made = await splitReq(box, { qty: 3 }, newKey)
+      assert.equal(made.status, 200)
+      const confirmed = await confirmSmokeSplitBarcodes(http, [made.data.data.newBarcode], { token, headers: pdaHeaders() })
+      assert.equal(confirmed.length, 1)
+      assert.equal(confirmed[0].status, 200)
+      await checkReplays({
+        ...split, currentKey: newKey, original: made.data.data, same: { qty: 3, printLabel: true },
+        changed: [{ qty: 4 }, { qty: 3, targetContainerId: made.data.data.newContainerId }],
+      })
+      const r = key('ordered')
+      const repacked = await repackReq(box, { items: [2, 3] }, r)
+      assert.equal(repacked.status, 200)
+      const restored = await confirmSmokeSplitBarcodes(http, repacked.data.data.created.map(c => c.barcode), { token, headers: pdaHeaders() })
+      assert.equal(restored.length, 2)
+      assert.ok(restored.every(x => x.ok))
+      await checkReplays({
+        base: 'plastic_box.repack', id: box, currentKey: r, original: repacked.data.data,
+        post: (body, requestKey) => repackReq(box, body, requestKey),
+        same: { items: [2, 3] }, changed: [{ items: [3, 2] }, { items: [2.001, 3] }, { items: [5] }],
+      })
+      await checkReplays({
+        base: 'plastic_box.fill', id: box, currentKey: k, original: filled.data.data,
+        post: ({ sourceContainerId, ...body }, requestKey) => fillReq(box, sourceContainerId, requestKey, body),
+        same: { sourceContainerId: src, expectedSourceQty: 20 },
+        changed: [{ sourceContainerId: other, expectedSourceQty: 20 }, { sourceContainerId: src, expectedSourceQty: 19 }],
+      })
     })
 
     await check('范围校验覆盖重放：无该仓权限的同键重放必须被拒', async () => {
@@ -267,6 +363,9 @@ async function main() {
       for (const n of counts1) assert.equal(n, 1, '每个整件码应有一条打印任务')
       const r2 = await repackReq(box, { perBoxQty: 50, boxCount: 2 }, k)
       assert.equal(r2.status, 200)
+      const listed = await repackReq(box, { items: [50, 50] }, k)
+      assert.equal(listed.status, 200)
+      assert.deepEqual(listed.data.data, r1.data.data, '快捷形式与同序逐箱等价')
       const counts2 = await Promise.all(created.map((c) => printJobCount(c.containerId)))
       for (let i = 0; i < counts2.length; i++) {
         assert.equal(counts2[i], counts1[i], '同键重放不得新增打印任务')

@@ -13,6 +13,7 @@ const {
 const { beginResourceOperationRequest, completeOperationRequest } = require('../../utils/operationRequest')
 const { enqueueContainerLabelJob } = require('../print-jobs/print-jobs.service')
 const { assertSplitReceipt, requireSplitDeviceWarehouse } = require('./inventory.split-receipt')
+const { splitIntent } = require('./inventory.loose-intent')
 
 function isLooseBoxBarcode(barcode) {
   return String(barcode || '').trim().toUpperCase().startsWith('B')
@@ -49,7 +50,10 @@ async function splitContainerOp(containerId, { qty, remark, printLabel, targetCo
     if (Number(source.product_id) !== Number(dim.product_id) || Number(source.warehouse_id) !== Number(dim.warehouse_id)) throw new AppError('库存条码所属仓库已变，请重新扫码', 409)
     assertInScope(scopeWarehouseIds, source.warehouse_id, '库存容器')
     if (pdaWarehouseId != null && Number(pdaWarehouseId) !== Number(source.warehouse_id)) throw new AppError('该库存条码不属于当前PDA绑定仓库', 403)
-    const state = await beginResourceOperationRequest(conn, { requestKey, action: 'inventory.container.split', userId, resourceType: 'inventory_container', resourceId: containerId })
+    const state = await beginResourceOperationRequest(conn, {
+      requestKey, action: 'inventory.container.split', userId, resourceType: 'inventory_container', resourceId: containerId,
+      intent: splitIntent(qty, targetContainerId),
+    })
     requestState = state
     if (state.replay) {
       await assertSplitReceipt(conn, { status: 'success', resourceType: 'inventory_container', resourceId: Number(containerId), data: state.responseData }, scopeWarehouseIds, { matchedAction: state.action || `inventory.container.split.${containerId}`, requestedAction: `inventory.container.split.${containerId}`, isPda, pdaWarehouseId, currentRead: true })
