@@ -26,9 +26,10 @@ const getLogoImage = async (req, res, next) => {
     res.set('Content-Type', parsed.mime)
     res.set('Content-Security-Policy', "default-src 'none'; sandbox")
     res.set('X-Content-Type-Options', 'nosniff')
-    // 浏览器行为区分：图标被 HTTP 缓存时（含 v 参数同 URL），GET 返回 304 省流量；
-    // v 参数变化即全新 URL，正常回 200。
-    res.set('Cache-Control', 'public, max-age=3600')
+    // 替换前获取的旧地址仍显示当前图片，避免把新图写进旧图的缓存。
+    const hash = req.query?.h
+    const stale = hash != null && hash !== svc.logoContentVersion(parsed.buffer)
+    res.set('Cache-Control', stale ? 'no-store' : 'public, max-age=3600')
     return res.send(parsed.buffer)
   } catch (e) {
     next(e)

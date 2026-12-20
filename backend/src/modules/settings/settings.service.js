@@ -1,6 +1,7 @@
+const { createHash } = require('node:crypto')
 const { pool } = require('../../config/db')
 const AppError = require('../../utils/AppError')
-const { buildBeijingTimestamp } = require('../../utils/imageUpload')
+const { buildBeijingTimestamp, parseImageDataUrl } = require('../../utils/imageUpload')
 
 /**
  * 可维护的企业信息与业务参数白名单（按展示顺序排列）。
@@ -52,7 +53,9 @@ const PRICE_RATE_KEYS = new Set(['price_rate_a', 'price_rate_b', 'price_rate_c',
 const TEXTAREA_KEYS = new Set(['company_intro', 'company_invoice_note'])
 
 async function getAll() {
-  const [rows] = await pool.query('SELECT key_name, value, label, type, remark FROM sys_settings ORDER BY id ASC')
+  const [rows] = await pool.query(
+    "SELECT key_name, IF(key_name='company_logo', '', value) AS value, label, type, remark FROM sys_settings ORDER BY id ASC"
+  )
   const orderIndex = new Map(VISIBLE_SETTING_ORDER.map((k, idx) => [k, idx]))
   const visibleRows = rows
     .filter(r => VISIBLE_SETTING_KEYS.has(r.key_name))
@@ -85,6 +88,7 @@ async function updateMany(updates) {
   const [knownRows] = await pool.query('SELECT key_name, type FROM sys_settings')
   const knownKeys = new Set(knownRows.map(r => r.key_name))
   const specialTypes = new Set(knownRows.filter(r => r.type === 'image' || r.type === 'timestamp').map(r => r.key_name))
+  specialTypes.add('company_logo_version')
   for (const [key] of entries) {
     if (!knownKeys.has(key)) {
       throw new AppError(`未知设置项：${key}`, 400, 'SETTINGS_KEY_NOT_ALLOWED')
@@ -157,25 +161,34 @@ async function updateMany(updates) {
 // base64 上限：前端限制 2MB 文件 → base64 ≈ 2.8MB + data URL 前缀，留 2 倍余量
 const LOGO_DATA_URL_MAX_LENGTH = 12 * 1024 * 1024
 
+function logoContentVersion(bytes) {
+  return createHash('sha256').update(bytes).digest('hex')
+}
+
 /**
  * 读取公司 Logo 元数据（公开接口，登录页/PDA 未登录也需展示）。
  *
  * 返回 { url, updatedAt }：
- * - url 指向 /api/settings/logo/image（v= 时间戳参数随之变化）；
+ * - 保留旧版 v 时间戳，新上传的图片再附内容版本，区分同一秒内的两次替换。
  * - 未上传（空值）返回 url:''，前端回退默认图标+文字。
  * 图片二进制由 getLogoImage 输出；本端点只给 <img src> 用的 URL 与 React Query 的查询值。
  */
 async function getLogo() {
-  const [rows] = await pool.query(
-    "SELECT key_name, value FROM sys_settings WHERE key_name IN ('company_logo','company_logo_updated_at')"
+  // 一次取回时间和版本。旧版尚无摘要，或图片比版本记录更新时，只判断是否有图。
+  const [[row]] = await pool.query(
+    `SELECT (SELECT value FROM sys_settings WHERE key_name='company_logo_updated_at') AS stamp,
+            COALESCE(
+              (SELECT NULLIF(v.value, '') FROM sys_settings v
+                 JOIN sys_settings img ON img.key_name='company_logo' AND img.updated_at <= v.updated_at
+                WHERE v.key_name='company_logo_version'),
+              (SELECT '' FROM sys_settings WHERE key_name='company_logo' AND OCTET_LENGTH(value)>0)
+            ) AS logo_version`
   )
-  const map = {}
-  rows.forEach(r => { map[r.key_name] = r.value })
-  const dataUrl = map.company_logo || ''
-  const updatedAt = map.company_logo_updated_at || null
-  if (!dataUrl) return { url: '', updatedAt }
+  const updatedAt = row.stamp || null
+  if (row.logo_version == null) return { url: '', updatedAt }
   const v = updatedAt ? encodeURIComponent(updatedAt) : ''
-  return { url: `/api/settings/logo/image?v=${v}`, updatedAt }
+  const content = /^[a-f0-9]{64}$/.test(row.logo_version) ? `&h=${row.logo_version}` : ''
+  return { url: `/api/settings/logo/image?v=${v}${content}`, updatedAt }
 }
 
 /**
@@ -205,7 +218,7 @@ async function getPrintCompanyInfo() {
  *
  * 校验与 key 白名单不同：本函数只接受「已通过 controller 图片校验」的 data URL，
  * 这里再兜一道格式与长度防线（service 是 SQL 与业务规则的唯一入口，不能信任入参）。
- * 连带更新 updated_at 键（YYYYMMDDHHMMSS 串），使图片 URL 的 v= 参数变化。
+ * 图片、北京时间（YYYYMMDDHHMMSS）与内容版本一起提交。
  */
 async function updateLogo(dataUrl) {
   if (typeof dataUrl !== 'string' || !dataUrl.startsWith('data:image/')) {
@@ -214,6 +227,9 @@ async function updateLogo(dataUrl) {
   if (dataUrl.length > LOGO_DATA_URL_MAX_LENGTH) {
     throw new AppError('Logo 文件过大', 400, 'LOGO_TOO_LARGE')
   }
+  const image = parseImageDataUrl(dataUrl)
+  if (!image?.buffer.length) throw new AppError('Logo 数据格式不正确', 400, 'LOGO_INVALID')
+  const version = logoContentVersion(image.buffer)
   const [rows] = await pool.query("SELECT key_name FROM sys_settings WHERE key_name='company_logo'")
   if (!rows.length) {
     // 迁移 218 会 seed 该键；此处兜底防「迁移未跑而代码已上线」的部署竞态
@@ -229,6 +245,12 @@ async function updateLogo(dataUrl) {
       tsRows.length ? timestamp : '',
       'company_logo_updated_at',
     ])
+    await conn.query(
+      `INSERT INTO sys_settings (key_name, value, label, type)
+       VALUES ('company_logo_version', ?, 'Logo 内容版本', 'text')
+       ON DUPLICATE KEY UPDATE value=?, updated_at=CURRENT_TIMESTAMP`,
+      [version, version],
+    )
     await conn.commit()
   } catch (e) {
     await conn.rollback()
@@ -243,6 +265,7 @@ module.exports = {
   updateMany,
   getLogo,
   getLogoImage,
+  logoContentVersion,
   getPrintCompanyInfo,
   updateLogo,
   MANAGED_COMPANY_KEYS,
