@@ -77,11 +77,13 @@ export function createWarehouseWriteTools() {
             summaryFields: [
               { label: '调出仓', value: whName(payload.fromWarehouseId) },
               { label: '调入仓', value: whName(payload.toWarehouseId) },
+              ...(payload.remark ? [{ label: '备注', value: payload.remark }] : []),
               { label: '商品行数', value: `${rows.length} 行` },
             ],
             table: {
               columns: [
                 { key: 'productName', label: '商品' },
+                { key: 'productCode', label: '商品编码' },
                 { key: 'quantity', label: '调拨数量', align: 'right' },
                 { key: 'unit', label: '单位' },
               ],
@@ -90,7 +92,7 @@ export function createWarehouseWriteTools() {
             alerts: [],
           },
           warehouseIdsSnapshot: collectWarehouseIds(payload.fromWarehouseId, payload.toWarehouseId),
-          preflightHash: computePreflightHash(payload),
+          preflightHash: computePreflightHash({ payload, previewVersion: 2 }),
         };
       },
       async execute(client, _args, requestKey, preflightData) {

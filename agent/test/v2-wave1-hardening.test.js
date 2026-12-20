@@ -144,6 +144,7 @@ test('Wave1: sale.create_draft / purchase.create_draft / order.habit_check 均�
   const capturedOrderChecks = [];
   const client = {
     async get(path) {
+      if (path === '/api/carriers/active') return [{ id: 78, code: 'TEST78', name: '顺丰' }];
       if (path.startsWith('/api/customers/')) return { id: 12, name: '测试客户' };
       if (path.startsWith('/api/suppliers/')) return { id: 34, name: '测试供应商' };
       if (path.startsWith('/api/warehouses/')) return { items: [{ id: 1, name: '主仓' }] };
@@ -171,6 +172,8 @@ test('Wave1: sale.create_draft / purchase.create_draft / order.habit_check 均�
 
   assert.equal(sale.exportModel.sections[0].title, '销售订单');
   assert.equal(sale.exportModel.sections[0].remark, '按箱分装');
+  assert.equal(sale.payload.carrierId, 78);
+  assert.equal(sale.payload.carrier, '顺丰');
 
   const purchase = await registry.get('purchase.create_draft').preflight(client, {
     supplierId: 34,

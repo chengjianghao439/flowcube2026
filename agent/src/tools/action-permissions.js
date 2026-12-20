@@ -1,4 +1,4 @@
-// 小满多动作只读工具的单一权限真源（R1）：
+// 小满工具按动作或参数附加的权限规则：
 // 工具在线执行（core-read.js / domain-read.js）与历史回放脱敏（access.js）共用本文件，
 // 防止两处工具名或子动作权限漂移导致撤权后旧业务明细继续暴露或进入模型上下文。
 import { denialReply, hasAnyPerm, hasPerm } from '../perms.js';
@@ -312,6 +312,10 @@ export const MULTI_ACTION_TOOL_AUTH_RESOLVERS = {
     const resource = argsObj?.resource ?? contentObj?.data?.resource ?? contentObj?.resource;
     return resource ? MASTER_RESOURCE_PERMS[String(resource)] || null : null;
   },
+  // 只有指定承运商的销售草稿需要核对有效档案，未指定时保持原有销售权限。
+  'sale.create_draft': ({ carrierId, carrierName }) => (
+    carrierId != null || carrierName ? MASTER_RESOURCE_PERMS.carriers : null
+  ),
   'inventory.inspect': (argsObj, contentObj) => {
     const action = argsObj?.action ?? contentObj?.data?.action ?? contentObj?.action;
     return action ? INVENTORY_ACTION_PERMS[String(action)] || { all: ['inventory.view'] } : { all: ['inventory.view'] };

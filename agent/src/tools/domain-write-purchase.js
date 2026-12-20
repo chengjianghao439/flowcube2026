@@ -138,20 +138,24 @@ export function createPurchaseWriteTools() {
             summaryFields: [
               { label: '供应商', value: supplier?.name || `#${args.supplierId}` },
               { label: '入库仓库', value: whName },
+              ...(payload.expectedDate ? [{ label: '预计到货日期', value: payload.expectedDate }] : []),
+              ...(payload.remark ? [{ label: '备注', value: payload.remark }] : []),
               { label: '商品行数', value: `${resolvedLines.length} 行` },
               { label: '预计采购总额', value: `¥${formatYuan(totalCents)}`, emphasis: true },
             ],
             table: {
               columns: [
                 { key: 'productName', label: '商品' },
+                { key: 'productCode', label: '商品编码' },
                 { key: 'spec', label: '规格' },
                 { key: 'qty', label: '采购量', align: 'right' },
                 { key: 'unit', label: '单位' },
                 { key: 'unitPrice', label: '单价(元)', align: 'right' },
                 { key: 'lineAmountYuan', label: '小计(元)', align: 'right' },
                 { key: 'priceSource', label: '价格来源' },
+                ...(resolvedLines.some(l => l.remark) ? [{ key: 'remark', label: '明细备注' }] : []),
               ],
-              rows: resolvedLines,
+              rows: resolvedLines.map((line, index) => ({ ...line, productCode: payload.items[index].productCode })),
             },
             alerts: [
               ...priceAlerts,
@@ -193,7 +197,7 @@ export function createPurchaseWriteTools() {
             }],
           },
           warehouseIdsSnapshot: collectWarehouseIds(args.warehouseId),
-          preflightHash: computePreflightHash({ payload, totalCents }),
+          preflightHash: computePreflightHash({ payload, totalCents, previewVersion: 2 }),
         };
       },
       async execute(client, _args, requestKey, preflightData) {

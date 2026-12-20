@@ -3,6 +3,7 @@
 import { config } from './config.js';
 import { checkToolAuthorization, denialReply, isWarehouseInActorScope } from './perms.js';
 import { extractWarehouseIdsDeep, redactSensitiveText, redactSensitiveValue, stableStringify } from './guards.js';
+import { assertToolActionAuthorized } from './tools/action-permissions.js';
 
 const failure = (status, code, message, extra = {}) => Object.assign(new Error(message), { status, code, ...extra });
 
@@ -208,6 +209,8 @@ function validateProposalForApproval(proposal, { actor, revision, registry }) {
   if (!auth.allowed) {
     throw failure(403, 'PERMISSION_DENIED', denialReply(actor, auth.missing));
   }
+  // 权限按当前卡片的参数复核，必须早于版本冲突等会返回原预览的分支。
+  assertToolActionAuthorized(actor, proposal.toolName, proposal.args);
   assertActorWarehouseSnapshot(actor, proposal.warehouseIdsSnapshot, proposal.args);
 
   if (proposal.status === 'succeeded') {
@@ -405,6 +408,7 @@ export async function recoverProposal({ store, client, actor, proposalId, regist
   if (!tool) throw failure(400, 'PROPOSAL_TOOL_UNAVAILABLE', `工具 ${proposal.toolName} 不可用`);
   const auth = checkToolAuthorization(actor, tool);
   if (!auth.allowed) throw failure(403, 'PERMISSION_DENIED', denialReply(actor, auth.missing));
+  assertToolActionAuthorized(actor, proposal.toolName, proposal.args);
   assertActorWarehouseSnapshot(actor, proposal.warehouseIdsSnapshot, proposal.args);
   const status = proposalStatus(proposal);
   const retryVerification = status === 'succeeded' && tool.verify && !verificationMatches(proposal, tool);

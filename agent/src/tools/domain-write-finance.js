@@ -88,6 +88,7 @@ export function createFinanceWriteTools() {
               { label: '报销总额', value: `¥${formatYuan(totalCents)}`, emphasis: true },
               { label: '明细条数', value: `${rows.length} 条` },
               ...(payload.title ? [{ label: '标题', value: payload.title }] : []),
+              ...(payload.remark ? [{ label: '备注', value: payload.remark }] : []),
             ],
             table: {
               columns: [
@@ -101,7 +102,7 @@ export function createFinanceWriteTools() {
             alerts: [],
           },
           warehouseIdsSnapshot: [],
-          preflightHash: computePreflightHash(payload),
+          preflightHash: computePreflightHash(payload.remark ? { payload, previewVersion: 2 } : payload),
         };
       },
       async execute(client, _args, requestKey, preflightData) {
