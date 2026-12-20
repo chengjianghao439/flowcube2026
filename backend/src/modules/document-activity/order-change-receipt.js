@@ -6,7 +6,7 @@ const { assertSaleDocumentInScope } = require('../../utils/saleDocumentScope')
 
 const actionPattern = /^(sale\.urgent|purchase\.expectedDate):([1-9]\d*)$/
 const isDocumentAction = action => /^(sale\.urgent|purchase\.expectedDate):/.test(String(action ?? ''))
-const invalid = () => { throw new AppError('操作回执与原单不符，请核对原操作', 409, 'ORDER_CHANGE_RECEIPT_INVALID') }
+const invalid = () => { throw new AppError('操作结果与原单不符，请核对原操作', 409, 'ORDER_CHANGE_RECEIPT_INVALID') }
 
 function validateResult(action, data) {
   const match = actionPattern.exec(action)

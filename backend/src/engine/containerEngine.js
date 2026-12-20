@@ -489,7 +489,7 @@ async function syncStockFromContainers(conn, productId, warehouseId, held) {
         [productId, warehouseId],
       )
       if (result.affectedRows !== 0 || rows.length !== 1 || Number(rows[0].quantity) !== qty) {
-        throw new AppError('库存缓存行已变化，请刷新后重试', 409, 'STOCK_DIMENSION_CHANGED')
+        throw new AppError('账面库存已变化，请刷新后重试', 409, 'STOCK_DIMENSION_CHANGED')
       }
     }
     return qty

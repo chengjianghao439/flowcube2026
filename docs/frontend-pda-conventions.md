@@ -700,6 +700,8 @@ Web 部署支持上一代摘要资源，供旧浏览器标签继续懒加载。�
 
 ### 写操作的请求键（2026-09-29）
 
+库存变化与操作结果不符时，面向员工说明账面库存、原单和下一步核对动作。程序按原错误码区分刷新重试与核对原操作，避免将结果不明的操作当成失败重新提交。
+
 - **请求键由「提交动作」持有并在意图内保持稳定**：用 `useRef(createRequestKey(...))`（或既有的 `useIdempotentSubmit`），**成功**或**明确 4xx 业务拒绝**后才轮换；**超时 / 断网 / 服务器 5xx 一律保留**。**禁止**在 api 函数体内每次 `createRequestKey()` —— 那会让「后台已成功、响应丢失」后的重试带新键，后端当成新请求，**同一次意图被执行两遍**（2026-09-29 已退役请购转单的历史复现）。
 - **载荷变化即新意图**：同一次提交内若用户**改了内容**再提交，要么换新键（上一笔已确定），要么在**上一笔结果未确认**时**阻止提交**并引导先查回执（`/api/system/request-status/:key`）——不能拿旧键提交新内容（后端会沿用上次内容，用户会以为新内容生效）。现行采购计划转单核对原仓权限、选择范围及原正文，未知结果先查原回执。
 - **所有 5xx 视为「结果未确认」**：网关/代理中断、上游异常等**不能证明提交没做成**；`isUncertainError` 把 **500–599 一律**归为未确认（**只看状态码区间、不区分有无业务码**，见 `docs/finance-permission-time.md` 本次补充）。
@@ -755,7 +757,7 @@ Web 部署支持上一代摘要资源，供旧浏览器标签继续懒加载。�
 - **箱贴补打 `print-label` 的幂等键必须绑资源**：`jobUniqueKey` 只带 requestKey 时，同一个 `X-Request-Key` 被用到另一只箱上会命中前一箱的活跃 job（`createRecord` 见同 key + 同仓 + 同 jobType 即原样返回）——**后一只箱根本没进队，调用方却拿到「已加入打印队列」和别人的 job**。改为 `package_label:<箱id>:<requestKey>`；**不做截断**（截断会引入隐式碰撞），超长由 `createRecord` 明确 400 并整体回滚。
 - **补打要走 service 同事务**：原实现在 controller 用 `pool` 做 begin（自动提交）、业务在另一条连接、`complete` 又在 pool —— 同时留下「队列已提交、回执未落」的半成功窗口，和「失败留 PENDING 把原 key 永久挡住」。现与 `finish` 同口径：**范围/设备仓先于 begin/replay；队列 / `dispatchHint`（须传同一 `conn`）/ `complete` 同 conn 同事务；失败整体 rollback**。缺箱在 begin **之前**明确 **404**（不留回执行、不留队列行，原 key 可重试）。
 - **补打同时服务 PC 与 PDA**。路由用 `pdaSessionOptional()`。正常 ERP 请求走权限和数据范围。PDA 登录、`X-Client: pda` 或非空 `X-PDA-Session` 均触发完整设备校验，业务层比对作业仓和箱所属仓（`PDA_WAREHOUSE_MISMATCH`）。
-- **历史错误回执（跨箱串 job）在「写重放」与「查询回执」两个入口都要拦**：`GET /api/system/request-status` 是前端恢复的实际入口，公共 hook 看到 `status==='success'` 就会清 pending 并按成功处理，之后再无校验点。做法是把**领域纯校验**抽到 `packages/packages.receipt-guard.js`，两个入口共用；只对 `package.print-label` 的 `SUCCESS` 校验 `data.job` 的 `refType/refId` 与 `receipt.resourceId` 一致，不一致 **409 要求人工核对原打印**——**不自动补打**（重复出纸同样是事故），也**不改写历史行**；`operationRequest` 的查询匹配语义不动。
+- **历史错误回执（跨箱串 job）在「写重放」与「查询回执」两个入口都要拦**：`GET /api/system/request-status/:key` 是前端恢复的实际入口，公共 hook 看到 `status==='success'` 就会清 pending 并按成功处理，之后再无校验点。做法是把**领域纯校验**抽到 `packages/packages.receipt-guard.js`，两个入口共用；只对 `package.print-label` 的 `SUCCESS` 校验 `data.job` 的 `refType/refId` 与 `receipt.resourceId` 一致，不一致 **409 要求人工核对原打印**——**不自动补打**（重复出纸同样是事故），也**不改写历史行**；`operationRequest` 的查询匹配语义不动。
 - **前端 `print` / `finalize` 与 `finish` 同源**：action 一律**不绑 `taskId`**（改 base），旧版 scoped 记录**沿用原 action** 继续阻断（不静默消失）。恢复**只认原键回执**：`finalize` 校 `warehouse.pack-done.<原任务>` + `resourceId`（**不再用当前任务的状态**判本次成功）；`print` 校 `package.print-label.<原箱>` + `resourceId` + 回执内 `job.refId`。
   **注意旧版 scoped 记录的后缀是 `taskId`**（HEAD 原实现 `package.print.<taskId>` / `warehouse.pack-done.<taskId>`，`taskId` 缺失时是 `none`）：校验一律比对 `metadata.taskId`，**不要拿后缀比 `packageId`** —— `task 41 / pkg 700` 这类记录是合法的，比错会把它判死。print 另外要求 `metadata.packageId` 为正整数（拼 `package.print-label.<箱id>` 查回执用）。**残缺或对不上一律只阻断、不恢复**（不靠 action 后缀猜原目标），冻结卡片对这类记录**不展示原内容**。
   > **覆盖范围（勿外推）**：这些 metadata 校验只作用于**两条分支** —— `frozenRecordTrusted`（冻结卡片的**展示**）与 `resolveServerState`（hook 仅在 **`not_found` / `pending` / `failed` / 抛错** 时才调用）。`confirmPending` 的**主成功路径**（查询直接返回 `status === 'success'`）**不经过** `resolveServerState`，会直接清 pending 并 `onConfirmed` —— **该路径未被本批组件证据覆盖**（B 待查 / 全链路未验）。合法原键回执的归属由**服务端**按 `(request_key, action, user_id)` + `resource` 保证；因**无真实错目标缺陷证据**，本批**不改公共 hook**。详见 `docs/plastic-box-batch-c4-handover-2026-09-29.md` §11。
