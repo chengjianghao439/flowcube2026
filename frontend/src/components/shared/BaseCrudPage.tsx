@@ -136,7 +136,8 @@ export default function BaseCrudPage<T extends RowLike>(props: Props<T>) {
     mutationFn: (id: number) => deleteApi(id),
     onSuccess: () => { invalidate(); setDeleteTarget(null); toast.success('已删除') },
     onError: (e: unknown) =>
-      toast.error((e as { response?: { data?: { message?: string } } })?.response?.data?.message ?? '删除失败'),
+      toast.error(e instanceof ApiClientError && e.message ? e.message
+        : (e as { response?: { data?: { message?: string } } })?.response?.data?.message || '删除失败'),
   })
 
   function openCreate() { if (!canCreate || saveMut.isPending) return; setSaved(false); setDirty(false); setEditing(null); setFormOpen(true); props.onOpen?.(null) }
@@ -165,6 +166,7 @@ export default function BaseCrudPage<T extends RowLike>(props: Props<T>) {
   function openDelete(row: T) { if (canDelete && !deleteMut.isPending) setDeleteTarget(row) }
 
   const list = Array.isArray(data) ? data : (data as { list?: T[] })?.list ?? []
+  const deleteLabel = deleteTarget && (editTargetLabel(deleteTarget) || editTargetLabel(deleteTarget, ['barcode']))
 
   const columns: TableColumn<T>[] = showActions
     ? [
@@ -255,7 +257,7 @@ export default function BaseCrudPage<T extends RowLike>(props: Props<T>) {
       <ConfirmDialog
         open={!!deleteTarget}
         title={`删除${title.replace(/管理$/, '')}`}
-        description={deleteMessage}
+        description={deleteLabel ? `即将删除「${deleteLabel}」。${deleteMessage}` : deleteMessage}
         variant="destructive"
         confirmText="确认删除"
         loading={deleteMut.isPending}

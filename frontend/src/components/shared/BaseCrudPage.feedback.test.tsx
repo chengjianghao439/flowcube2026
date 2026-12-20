@@ -90,6 +90,50 @@ test.each([
 })
 
 
+test.each([
+  { error: new ApiClientError({ status: 409, message: '供应商已被应付账款引用，禁止删除，请改为停用' }), expected: '供应商已被应付账款引用，禁止删除，请改为停用' },
+  { error: { response: { data: { message: '已被其他单据引用' } } }, expected: '已被其他单据引用' },
+  { error: {}, expected: '删除失败' },
+])('删除未成功保留原确认框并显示具体原因 $expected', async ({ error, expected }) => {
+  const remove = vi.fn<(id: number) => Promise<never>>().mockRejectedValue(error)
+  await act(async () => root.render(
+    <QueryClientProvider client={queryClient}>
+      <BaseCrudPage title="供应商管理" description="维护供应商。" canEdit={false}
+        columns={[]} queryKey={['delete-feedback']} listQuery={async () => [{ id: 7, code: 'SUP07', name: '合成往来' }]}
+        deleteApi={remove} deleteMessage="删除供应商" renderForm={() => null} submitForm={async () => null} />
+    </QueryClientProvider>,
+  ))
+  const find = (name: string) => [...document.querySelectorAll('button')].find(button => button.textContent === name)
+  for (let i = 0; i < 50 && !find('删除'); i++) {
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)) })
+  }
+  await act(async () => { find('删除')!.click() })
+  expect(document.querySelector('[role="dialog"]')?.textContent).toContain('SUP07 · 合成往来')
+  await act(async () => { find('确认删除')!.click() })
+  expect(remove).toHaveBeenCalledExactlyOnceWith(7)
+  expect(toast.error).toHaveBeenCalledExactlyOnceWith(expected)
+  expect(find('取消')).toBeDefined()
+})
+
+test('仅有条码的档案删除前核对原条码，取消不发删除请求', async () => {
+  const remove = vi.fn()
+  await act(async () => root.render(
+    <QueryClientProvider client={queryClient}>
+      <BaseCrudPage title="散件盒管理" description="维护散件盒。" canEdit={false} columns={[]}
+        queryKey={['box-delete']} listQuery={async () => [{ id: 1, barcode: 'B001234' }]}
+        deleteApi={remove} deleteMessage="确认删除该散件盒？" renderForm={() => null} submitForm={async () => null} />
+    </QueryClientProvider>,
+  ))
+  const find = (name: string) => [...document.querySelectorAll('button')].find(button => button.textContent === name)
+  for (let i = 0; i < 50 && !find('删除'); i++) {
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)) })
+  }
+  await act(async () => { find('删除')!.click() })
+  expect(document.querySelector('[role="dialog"]')?.textContent).toContain('B001234')
+  await act(async () => { find('取消')!.click() })
+  expect(remove).not.toHaveBeenCalled()
+})
+
 test('页头只有一处小字，有业务提示时替代用途说明，无提示时使用用途说明', async () => {
   const render = (notice?: string) => <QueryClientProvider client={queryClient}>
     <BaseCrudPage title="货架管理" description="维护货架资料与位置。" notice={notice}
