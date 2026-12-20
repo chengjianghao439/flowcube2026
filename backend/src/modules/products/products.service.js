@@ -18,6 +18,13 @@ async function ensureCategoryExists(categoryId) {
   if (!row) throw new AppError('商品分类不存在或已停用', 400)
 }
 
+// 路由要求选择供应商，内部无供应商的旧调用仍可保留空值。
+async function lockNewSupplier(conn, supplierId, previousId = null) {
+  if (supplierId == null || supplierId === '' || (previousId != null && Number(previousId) === Number(supplierId))) return
+  const [[supplier]] = await conn.query('SELECT id FROM supply_suppliers WHERE id=? AND deleted_at IS NULL FOR SHARE', [supplierId])
+  if (!supplier) throw new AppError('供应商不存在', 404)
+}
+
 async function ensureBarcodeUnique(barcode, currentId = null) {
   if (!barcode || !String(barcode).trim()) return null
   const normalized = String(barcode).trim()
@@ -404,6 +411,7 @@ async function create({ name, categoryId, supplierId, unit, spec, color, barcode
   const conn = await pool.getConnection()
   try {
     await conn.beginTransaction()
+    await lockNewSupplier(conn, supplierId)
     // 编码/条码用「全局最大 +1」生成，本身带并发窗口（两个事务能读到同一个 MAX）。
     // 数据库级的兜底是迁移 252 加的活跃编码唯一键 `uk_product_items_code_active`；
     // 真正的撞号在这里换号重试一次，而不是把「数据已存在，请勿重复提交」这种与真实原因
@@ -466,7 +474,7 @@ async function update(id, { name, categoryId, supplierId, unit, spec, color, bar
     // 并发两次手工改价会各自以同一个旧价写历史（旧价链断裂），继承字段也会沿用陈旧值；
     // 行锁同时把「手工改价」与「审批通过改价」串行化（两者锁同一商品行）。
     const [[current]] = await conn.query(
-      `SELECT id, code, name, cost_price, sale_price, sale_price_a, sale_price_b, sale_price_c, sale_price_d, allow_decimal_qty, revision
+      `SELECT id, code, name, supplier_id, cost_price, sale_price, sale_price_a, sale_price_b, sale_price_c, sale_price_d, allow_decimal_qty, revision
          FROM product_items WHERE id=? AND deleted_at IS NULL FOR UPDATE`, [id],
     )
     if (!current) throw new AppError('商品不存在', 404)
@@ -493,6 +501,7 @@ async function update(id, { name, categoryId, supplierId, unit, spec, color, bar
     // 老客户端不带这个字段时保持原值（取**锁内**值），不能把「没传」当成「关闭小数」。
     // 注意 NULL 的既定语义是**默认允许小数**（迁移 254）——这里读的是裸列，
     // 不能写成 `Number(col) ? 1 : 0`（NULL 会被当成 0 而关掉小数，属回归）。
+    await lockNewSupplier(conn, supplierId, current.supplier_id)
     const allowDecimalFlag = allowDecimalQty === undefined
       ? (current.allow_decimal_qty == null || Number(current.allow_decimal_qty) === 1 ? 1 : 0)
       : (allowDecimalQty ? 1 : 0)

@@ -1,6 +1,7 @@
 const { pool } = require('../../config/db')
 const { forRack } = require('./areas')
 const AppError = require('../../utils/AppError')
+const { lockWarehouseReferences } = require('../warehouses/warehouse-references')
 const { normalizePagination } = require('../../utils/pagination')
 const { assertInScope, scopeFilter } = require('../../utils/warehouseScope')
 
@@ -98,6 +99,7 @@ async function create(data, scopeWarehouseIds = null) {
   let newId
   try {
     await conn.beginTransaction()
+    await lockWarehouseReferences(conn, [warehouseId])
     const area = await forRack(conn, warehouseId, data)
     const [result] = await conn.query(
       `INSERT INTO warehouse_racks (warehouse_id, zone, area_id, code, name, max_levels, max_positions, remark)

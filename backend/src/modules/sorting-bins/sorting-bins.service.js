@@ -4,6 +4,8 @@
  */
 const { pool } = require('../../config/db')
 const AppError = require('../../utils/AppError')
+const { withTransaction } = require('../../utils/tx')
+const { lockWarehouseReferences } = require('../warehouses/warehouse-references')
 const { assertInScope, scopeFilter } = require('../../utils/warehouseScope')
 
 const { WT_STATUS, WT_STATUS_NAME } = require('../../constants/warehouseTaskStatus')
@@ -438,13 +440,17 @@ async function create({ code, warehouseId, remark }, scopeWarehouseIds = null) {
     [warehouseId, code],
   )
   if (exist) throw new AppError(`编号 ${code} 在该仓库已存在`, 400)
-  const [r] = await pool.query(
-    'INSERT INTO sorting_bins (code, warehouse_id, remark) VALUES (?,?,?)',
-    [code, warehouseId, remark || null],
-  )
+  const id = await withTransaction(async conn => {
+    await lockWarehouseReferences(conn, [warehouseId])
+    const [r] = await conn.query(
+      'INSERT INTO sorting_bins (code, warehouse_id, remark) VALUES (?,?,?)',
+      [code, warehouseId, remark || null],
+    )
+    return r.insertId
+  }, { pool })
   const { autoAssignAfterCommit } = require('../warehouse-tasks/warehouse-tasks.sorting-bin')
   await autoAssignAfterCommit([warehouseId], 'auto_after_bin_created')
-  return { id: r.insertId, code, warehouseId }
+  return { id, code, warehouseId }
 }
 
 /**
@@ -464,6 +470,8 @@ async function batchCreate({ warehouseId, prefix, from, to }, scopeWarehouseIds 
         [warehouseId, code],
       )
       if (!exist) {
+        // 仅首次实际新增前锁仓，整批重号仍返回空列表。
+        if (!created.length) await lockWarehouseReferences(conn, [warehouseId])
         const [r] = await conn.query(
           'INSERT INTO sorting_bins (code, warehouse_id) VALUES (?,?)',
           [code, warehouseId],

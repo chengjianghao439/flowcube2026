@@ -1,6 +1,7 @@
 const { commitFulfillment, captureDimensions } = require('../fulfillment/fulfillment.refresh')
 const { pool } = require('../../config/db')
 const AppError = require('../../utils/AppError')
+const { lockWarehouseReferences } = require('../warehouses/warehouse-references')
 const { MOVE_TYPE, writeInventoryLog } = require('../../engine/inventoryEngine')
 const { SOURCE_TYPE, getAvailableStockForDecision, syncStockFromContainers, CONTAINER_STATUS, lockStockDimension } = require('../../engine/containerEngine')
 const { generateDailyCode } = require('../../utils/codeGenerator')
@@ -197,6 +198,7 @@ async function create({ fromWarehouseId, fromWarehouseName, toWarehouseId, toWar
       await conn.rollback()
       return requestState.responseData
     }
+    await lockWarehouseReferences(conn, [fromWarehouseId, toWarehouseId])
     const orderNo=await genNo(conn)
     const [r]=await conn.query(`INSERT INTO transfer_orders (order_no,from_warehouse_id,from_warehouse_name,to_warehouse_id,to_warehouse_name,remark,operator_id,operator_name) VALUES (?,?,?,?,?,?,?,?)`,[orderNo,fromWarehouseId,fromWarehouseName,toWarehouseId,toWarehouseName,remark||null,operator.userId,operator.realName])
     // 批量插入（2026-09-18）：同一明细表在循环里逐行 INSERT，改为一次 `VALUES ?`；
@@ -250,6 +252,10 @@ async function update(id, { fromWarehouseId, fromWarehouseName, toWarehouseId, t
     // 改单同样受限：改完之后源仓/目标仓至少有一端仍要在自己的 scope 内
     assertTransferInScope(scopeWarehouseIds, fromWarehouseId, toWarehouseId)
     assertStatusAction('transfer', 'edit', row.status)
+    const changedWarehouses = []
+    if (Number(fromWarehouseId) !== Number(row.from_warehouse_id)) changedWarehouses.push(fromWarehouseId)
+    if (Number(toWarehouseId) !== Number(row.to_warehouse_id)) changedWarehouses.push(toWarehouseId)
+    await lockWarehouseReferences(conn, changedWarehouses)
     const previousDimensions = await captureDimensions(conn, 'transfer', id)
     await conn.query(`UPDATE transfer_orders SET from_warehouse_id=?, from_warehouse_name=?, to_warehouse_id=?, to_warehouse_name=?, remark=? WHERE id=?`,[fromWarehouseId,fromWarehouseName,toWarehouseId,toWarehouseName,remark||null,id])
     await conn.query('DELETE FROM transfer_order_items WHERE order_id=?', [id])

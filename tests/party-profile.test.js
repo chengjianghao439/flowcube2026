@@ -182,6 +182,127 @@ for (const kind of ['customers', 'suppliers', 'warehouses']) {
   })
 }
 
+// 真实保存入口，模拟已在表单打开后删除的目标 8。停用但未删的档案仍沿用原规则。
+function bindingFixture(kind, { missing = false, replay = false, duplicate = false } = {}) {
+  const events = [], locks = []
+  const product = { id: 4, supplier_id: '7', revision: 1, cost_price: 2, allow_decimal_qty: 1 }
+  const draft = { id: 4, status: 1, from_warehouse_id: '7', to_warehouse_id: '3' }
+  const receipt = async () => ({ replay, responseData: { id: 4 } })
+  async function query(sql, params, inTransaction) {
+    if (/FROM (supply_suppliers|inventory_warehouses) WHERE/.test(sql)) {
+      assert.ok(inTransaction && events[0] === 'begin')
+      assert.match(sql, /deleted_at IS NULL/)
+      assert.match(sql, /FOR SHARE$/)
+      assert.doesNotMatch(sql, /is_active/)
+      if (kind === 'products') assert.match(sql, /FROM supply_suppliers WHERE id\s*=\s*\?/)
+      else assert.match(sql, /FROM inventory_warehouses WHERE id IN \(\?\).*ORDER BY id FOR SHARE/)
+      const ids = params.flat()
+      locks.push(ids)
+      events.push('lock')
+      return [ids.filter(id => !missing || id !== 8).map(id => ({ id, is_active: 0 }))]
+    }
+    if (sql.includes('FROM product_categories')) return [[{ id: 1 }]]
+    if (sql.includes('FROM product_items')) {
+      if (sql.includes('FOR UPDATE')) {
+        events.push('product')
+        return [[sql.includes('supplier_id') ? product : { ...product, supplier_id: undefined }]]
+      }
+      return [[product]]
+    }
+    if (sql.includes('FROM transfer_orders')) return [[draft]]
+    if (/FROM transfer_(order_items|discrepancies)/.test(sql)) return [[]]
+    if (sql.includes('FROM warehouse_racks r')) return [[{ id: 4, warehouse_id: 8 }]]
+    if (sql.includes('FROM warehouse_racks WHERE')) return [[]]
+    if (sql.includes('FROM sorting_bins WHERE')) return [duplicate ? [{ id: 4 }] : []]
+    if (/^\s*(INSERT|UPDATE|DELETE)/.test(sql)) {
+      events.push(inTransaction ? 'write' : 'outside')
+      return [{ insertId: 4, affectedRows: 1 }]
+    }
+    throw new Error('未预期的查询 ' + sql)
+  }
+  const conn = {
+    beginTransaction: async () => events.push('begin'), rollback: async () => events.push('rollback'),
+    commit: async () => events.push('commit'), release: () => events.push('release'),
+    query: (sql, params) => query(sql, params, true),
+  }
+  const pool = { getConnection: async () => conn, query: (sql, params) => query(sql, params, false) }
+  const service = load('backend/src/modules/' + kind + '/' + kind + '.service.js', {
+    '../../config/db': { pool }, '../../utils/warehouseScope': load('backend/src/utils/warehouseScope.js', { '../config/db': { pool } }),
+    '../../utils/operationRequest': { beginCreationOperationRequest: receipt, beginOperationRequest: receipt, completeOperationRequest: noop },
+    '../../utils/codeGenerator': { generateMasterCode: () => 'P', generateDailyCode: () => 'TR' },
+    '../../utils/priceLevels': { loadPriceRates: noop, computeTierPrices: () => ({}) },
+    '../document-activity/document-change-audit': { assertChangeRequest: noop, normalizeReason: noop, bindChangeRequest: noop },
+    '../inventory/inventoryProjection': {}, '../../utils/expectedStock': {}, '../../utils/qtyPrecision': { assertQtyPrecision: noop },
+    '../../engine/inventoryEngine': {}, '../../engine/containerEngine': {}, './transfer-requests': {},
+    '../../utils/statusTransition': { lockStatusRow: async () => { events.push('draft'); return draft } },
+    './transfer-events.service': { TRANSFER_EVENT: {}, record: noop },
+    '../fulfillment/fulfillment.refresh': { commitFulfillment: c => c.commit(), captureDimensions: noop },
+    './areas': { forRack: async () => { events.push('area'); return { id: null, name: '' } } },
+    '../warehouse-tasks/warehouse-tasks.sorting-bin': { autoAssignAfterCommit: async () => events.push('assign') },
+  })
+  return { service, events, locks }
+}
+const newProduct = { name: '合成商品', categoryId: 1, unit: '件', supplierId: 8, costPrice: 2, revision: 1, isActive: true }
+const transferDraft = { fromWarehouseId: 8, toWarehouseId: 3, operator: { userId: 1 }, items: [{ productId: 4, quantity: 1 }] }
+const bins = { warehouseId: 8, prefix: 'Q', from: 1, to: 2 }
+for (const [kind, action, save, ids] of [
+  ['products', '创建', s => s.create(newProduct), [8]],
+  ['products', '更换供应商', s => s.update(4, newProduct), [8]],
+  ['racks', '创建', s => s.create({ warehouseId: 8, code: 'Q' }), [8]],
+  ['sorting-bins', '创建', s => s.create({ warehouseId: 8, code: 'Q' }), [8]],
+  ['sorting-bins', '批建', s => s.batchCreate(bins), [8]],
+  ['transfer', '创建调出', s => s.create(transferDraft), [3, 8]],
+  ['transfer', '创建调入', s => s.create({ ...transferDraft, fromWarehouseId: 3, toWarehouseId: 8 }), [3, 8]],
+  ['transfer', '更换调出', s => s.update(4, transferDraft), [8]],
+  ['transfer', '更换调入', s => s.update(4, { ...transferDraft, fromWarehouseId: 7, toWarehouseId: 8 }), [8]],
+]) {
+  test(kind + ' ' + action + ' 仅在同事务锁住新引用后才写，目标消失则回滚', async () => {
+    const gone = bindingFixture(kind, { missing: true })
+    await assert.rejects(save(gone.service), { statusCode: 404 })
+    assert.deepEqual(gone.locks, [ids])
+    assert.deepEqual(gone.events.slice(-2), ['rollback', 'release'])
+    assert.ok(!gone.events.some(x => ['write', 'outside', 'assign', 'commit', 'area'].includes(x)))
+    const kept = bindingFixture(kind)
+    await save(kept.service)
+    assert.deepEqual(kept.locks, [ids])
+    assert.ok(!kept.events.includes('outside') && kept.events.indexOf('lock') < kept.events.indexOf('write'))
+    if (kind === 'racks') assert.ok(kept.events.indexOf('lock') < kept.events.indexOf('area'))
+    assert.deepEqual(kept.events.slice(kept.events.indexOf('commit')),
+      kind === 'sorting-bins' ? ['commit', 'release', 'assign'] : ['commit', 'release'])
+  })
+}
+test('保留原档案、内部无供应商与旧键回放不新增绑定，也不因旧档案缺失而重写', async () => {
+  for (const [kind, save] of [
+    ['products', s => s.update(4, { ...newProduct, supplierId: 7 })],
+    ['products', s => s.create({ ...newProduct, supplierId: null })],
+    ['products', s => s.update(4, { ...newProduct, supplierId: undefined })],
+    ['transfer', s => s.update(4, { ...transferDraft, fromWarehouseId: 7 })],
+  ]) {
+    const f = bindingFixture(kind, { missing: true })
+    await save(f.service)
+    assert.deepEqual(f.locks, [])
+    assert.ok(f.events.includes('commit'))
+  }
+  for (const kind of ['products', 'transfer']) {
+    const f = bindingFixture(kind, { missing: true, replay: true })
+    const result = kind === 'products' ? await f.service.update(4, newProduct) : await f.service.create(transferDraft)
+    assert.equal(result.id, 4)
+    assert.deepEqual(f.locks, [])
+    assert.deepEqual(f.events, kind === 'products' ? ['begin', 'product', 'rollback', 'release'] : ['begin', 'rollback', 'release'])
+  }
+})
+test('版本冲突和调拨范围仍优先处理，分拣格全部重号时不新增也不触发分配', async () => {
+  const item = bindingFixture('products', { missing: true })
+  await assert.rejects(item.service.update(4, { ...newProduct, revision: 2 }), { code: 'PRODUCT_VERSION_CONFLICT' })
+  assert.deepEqual(item.locks, [])
+  const move = bindingFixture('transfer', { missing: true })
+  await assert.rejects(move.service.update(4, { ...transferDraft, scopeWarehouseIds: [7] }), { code: 'WAREHOUSE_SCOPE_DENIED' })
+  assert.deepEqual(move.locks, [])
+  const full = bindingFixture('sorting-bins', { missing: true, duplicate: true })
+  assert.deepEqual(await full.service.batchCreate(bins), [])
+  assert.deepEqual(full.events.filter(x => ['assign', 'write', 'outside'].includes(x)), [])
+})
+
 function importer() {
   const calls = []; const names = new Set(); const generatedCodes = []
   const pool = { query: async (sql, values) => {
