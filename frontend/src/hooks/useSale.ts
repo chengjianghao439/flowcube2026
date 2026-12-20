@@ -7,6 +7,7 @@ import { useInvalidate } from '@/hooks/useInvalidate'
 import { toast } from '@/lib/toast'
 import { ApiClientError } from '@/api/client'
 import { createRequestKey } from '@/lib/requestKey'
+import { showOrderChangeError, useOrderChangeKey } from './useOrderChangeKey'
 import { INVENTORY_STALE_TIME, queryKeys } from '@/lib/queryKeys'
 import { PERMISSIONS } from '@/lib/permission-codes'
 import type { CreateSaleParams, ReserveItemOverride, ShipItemRequest } from '@/types/sale'
@@ -148,19 +149,19 @@ export const useUpdateSaleDeliveryInfo = (saleId?: number | null) => {
 
 export const useUpdateSaleUrgent = (saleId?: number | null) => {
   const invalidate = useInvalidate()
+  const submit = useOrderChangeKey('sale-urgent')
+  const scope = `${useId()}:${saleId}`
   return useMutation({
     mutationFn: (isUrgent: boolean) => {
       if (!saleId) throw new Error('销售单无效')
-      return updateSaleUrgentApi(saleId, isUrgent)
+      return submit(saleId, [isUrgent], key => updateSaleUrgentApi(saleId, isUrgent, key))
     },
     onSuccess: (res) => {
       invalidate('sale_update')
       const suffix = res?.syncedTaskCount ? `（已同步 ${res.syncedTaskCount} 个进行中仓库任务）` : ''
-      toast.success(`${res?.isUrgent ? '已设为加急订单' : '已取消加急'}${suffix}`)
+      toast.success(`${res?.isUrgent ? '设置加急' : '取消加急'}已确认${suffix}`, undefined, scope)
     },
-    onError: (e: unknown) => {
-      toast.error(e instanceof Error ? e.message : '修改加急状态失败')
-    },
+    onError: (error) => showOrderChangeError(error, '修改加急状态', scope),
   })
 }
 

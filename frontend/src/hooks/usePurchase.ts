@@ -1,9 +1,11 @@
-import { useRef } from 'react'
+import { useId, useRef } from 'react'
 import { useQuery, useMutation } from '@tanstack/react-query'
 import { getPurchaseListApi, getPurchaseDetailApi, createPurchaseApi, updatePurchaseApi, confirmPurchaseApi, withdrawConfirmPurchaseApi, approvePurchaseApi, rejectPurchaseApi, cancelPurchaseApi, updatePurchaseExpectedDateApi } from '@/api/purchase'
 import { useInvalidate } from '@/hooks/useInvalidate'
 import { useWarehouseHandoffQuery } from './useWarehouseHandoffQuery'
 import { createRequestKey } from '@/lib/requestKey'
+import { showOrderChangeError, useOrderChangeKey } from './useOrderChangeKey'
+import { toast } from '@/lib/toast'
 import type { CreatePurchaseParams } from '@/types/purchase'
 
 export const usePurchaseList   = (params: object) => useQuery({ queryKey: ['purchase', params], queryFn: () => getPurchaseListApi(params) })
@@ -79,9 +81,16 @@ export const useCancelPurchase = () => {
 
 export const useUpdatePurchaseExpectedDate = () => {
   const invalidate = useInvalidate()
+  const submit = useOrderChangeKey('purchase-date')
+  const scope = useId()
   return useMutation({
-    mutationFn: ({ id, expectedDate, reason }: { id: number; expectedDate: string | null; reason?: string }) => updatePurchaseExpectedDateApi(id, expectedDate, reason),
-    onSuccess: () => invalidate('purchase_update'),
+    mutationFn: ({ id, expectedDate, reason }: { id: number; expectedDate: string | null; reason?: string }) =>
+      submit(id, [expectedDate, reason?.trim() || ''], key => updatePurchaseExpectedDateApi(id, expectedDate, reason, key)),
+    onSuccess: (_, { id }) => {
+      invalidate('purchase_update')
+      toast.success('预计到货日调整已确认', undefined, `${scope}:${id}`)
+    },
+    onError: (error, { id }) => showOrderChangeError(error, '预计到货日调整', `${scope}:${id}`),
   })
 }
 

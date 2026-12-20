@@ -1248,7 +1248,6 @@ function DetailView({ purchaseId, closeTab, tabPath }: { purchaseId: number; clo
                 { id: order.id, expectedDate: nextExpectedDate.trim() || null, reason: expectedDateReason.trim() || undefined },
                 {
                   onSuccess: () => {
-                    toast.success('预计到货日已更新')
                     setExpectedDateDialogOpen(false)
                     setFulfillmentTick(t => t + 1)
                     void refetch()

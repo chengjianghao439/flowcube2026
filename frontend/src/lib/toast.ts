@@ -14,7 +14,7 @@
 
 export type ToastType = 'success' | 'error' | 'warning'
 
-type AddToastFn = (type: ToastType, message: string, duration?: number) => void
+type AddToastFn = (type: ToastType, message: string, duration?: number, scope?: string) => void
 
 let _addFn: AddToastFn | null = null
 
@@ -37,19 +37,19 @@ export function resolveToastDurationMs(type: ToastType, duration?: number): numb
   return Math.min(Math.max(n, 1500), 120_000)
 }
 
-function add(type: ToastType, message: string, duration?: number): void {
+function add(type: ToastType, message: string, duration?: number, scope?: string): void {
   if (!_addFn) {
     // AppToast 未挂载（如在路由守卫层触发），静默忽略
     return
   }
-  _addFn(type, message, resolveToastDurationMs(type, duration))
+  _addFn(type, message, resolveToastDurationMs(type, duration), scope)
 }
 
 export const toast = {
   /** 绿色成功提示，默认 3 秒自动关闭 */
-  success: (message: string, duration?: number) => add('success', message, duration),
+  success: (message: string, duration?: number, scope?: string) => add('success', message, duration, scope),
   /** 红色失败提示，默认 4 秒自动关闭 */
-  error:   (message: string, duration?: number) => add('error', message, duration),
+  error:   (message: string, duration?: number, scope?: string) => add('error', message, duration, scope),
   /** 橙色警告提示，默认 3 秒自动关闭 */
-  warning: (message: string, duration?: number) => add('warning', message, duration),
+  warning: (message: string, duration?: number, scope?: string) => add('warning', message, duration, scope),
 }

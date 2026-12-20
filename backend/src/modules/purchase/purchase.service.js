@@ -978,7 +978,8 @@ async function cancel(id, operator, scopeWarehouseIds = null, { canSale = false 
 }
 
 /** 非财务事实变更：允许已提交(2)采购单更新预计到货日，统一同步交期承诺表与履约日志，闭合延期提醒并刷新下游销售预计交期。 */
-async function updateExpectedDate(id, expectedDate, operator, scopeWarehouseIds = null, { reason = '' } = {}) {
+async function updateExpectedDate(id, expectedDate, operator, scopeWarehouseIds = null, { reason = '', requestKey } = {}) {
+  const { beginOrderChange } = require('../document-activity/order-change-receipt')
   const { dateOnly } = require('../fulfillment/fulfillment.rules')
   const { event: recordFulfillmentEvent } = require('../fulfillment/fulfillment.events')
   const conn = await pool.getConnection()
@@ -986,10 +987,19 @@ async function updateExpectedDate(id, expectedDate, operator, scopeWarehouseIds 
     await conn.beginTransaction()
     const row = await lockStatusRow(conn, { table: 'purchase_orders', id, columns: 'id, status, warehouse_id, expected_date', entityName: '采购单' })
     assertInScope(scopeWarehouseIds, row.warehouse_id, '采购单')
+    const date = dateOnly(expectedDate)
+    const reasonText = String(reason || '').trim()
+    const request = await beginOrderChange(conn, {
+      requestKey, action: `purchase.expectedDate:${Number(id)}`, userId: operator?.userId,
+      payload: { expectedDate: date, reason: reasonText },
+    })
+    if (request.replay) {
+      await conn.rollback()
+      return request.responseData
+    }
     if (Number(row.status) !== 2) {
       throw new AppError('只有已提交状态的采购单支持直接调整预计到货日', 400)
     }
-    const date = dateOnly(expectedDate)
     const [[previous]] = await conn.query(
       "SELECT promised_date, original_date, processing_days FROM order_delivery_commitments WHERE document_type='purchase' AND document_id=? AND item_id=0 FOR UPDATE",
       [id],
@@ -1003,14 +1013,15 @@ async function updateExpectedDate(id, expectedDate, operator, scopeWarehouseIds 
       [id, date, original, previous?.processing_days ?? null],
     )
     await conn.query('UPDATE purchase_orders SET expected_date = ? WHERE id = ?', [date, id])
-    const reasonText = String(reason || '').trim()
     await recordFulfillmentEvent(
       conn, 'purchase', id, '更新采购预计到货日期',
       `整单：${before || '未设置'} → ${date || '未设置'}${reasonText ? `；${reasonText}` : ''}`,
       operator,
     )
+    const data = { id: Number(id), expectedDate: date }
+    await completeOperationRequest(conn, request, { data, resourceType: 'purchase_order', resourceId: id })
     await commitFulfillment(conn, 'purchase', id)
-    return { id: Number(id), expectedDate: date }
+    return data
   } catch (e) {
     await conn.rollback()
     throw e

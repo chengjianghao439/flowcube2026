@@ -80,8 +80,10 @@ export interface UpdateSaleUrgentResult {
   isUrgent: boolean
   syncedTaskCount: number
 }
-export const updateSaleUrgentApi = (id: number, isUrgent: boolean) =>
-  client.put<UpdateSaleUrgentResult>(`/sale/${id}/urgent`, { isUrgent }, { skipGlobalError: true })
+export const updateSaleUrgentApi = (id: number, isUrgent: boolean, requestKey?: string) =>
+  client.put<UpdateSaleUrgentResult>(`/sale/${id}/urgent`, { isUrgent }, {
+    skipGlobalError: true, ...(requestKey ? { headers: withRequestKeyHeaders(requestKey) } : {}),
+  })
 export interface SaleAdjustmentDiffItem {
   productId: number
   productCode: string

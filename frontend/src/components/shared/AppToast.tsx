@@ -29,6 +29,7 @@ interface ToastItem {
   message:  string
   duration: number
   open:     boolean
+  scope?:   string
 }
 
 // ─── 样式映射 ──────────────────────────────────────────────────────────────────
@@ -152,7 +153,7 @@ const ToastInstance = memo(function ToastInstance({
 export function AppToast() {
   const [toasts, setToasts] = useState<ToastItem[]>([])
 
-  const addToast = useCallback((type: ToastType, message: string, duration = 3000) => {
+  const addToast = useCallback((type: ToastType, message: string, duration = 3000, scope?: string) => {
     const id = `${Date.now()}-${Math.random().toString(36).slice(2)}`
     setToasts(prev => {
       // 同一句话（同类型）在 5 秒内重复触发时不再叠加：未绑定设备 / 网络断开这类
@@ -161,6 +162,7 @@ export function AppToast() {
       const now = Date.now()
       const dup = prev.find(t =>
         t.type === type
+        && t.scope === scope
         && t.message === message
         && t.open
         && now - Number(t.id.split('-')[0]) < 5000,
@@ -170,7 +172,9 @@ export function AppToast() {
         const rest = prev.filter(t => t.id !== dup.id)
         return [...rest, { ...dup, duration: Math.max(dup.duration, duration) }]
       }
-      const next = [...prev, { id, type, message, duration, open: true }]
+      // 当前操作的结果取代自己的待确认提示，不影响其他操作和普通消息。
+      const rest = scope ? prev.filter(t => t.scope !== scope) : prev
+      const next = [...rest, { id, type, message, duration, open: true, scope }]
       return next.length > MAX_TOASTS ? next.slice(next.length - MAX_TOASTS) : next
     })
   }, [])

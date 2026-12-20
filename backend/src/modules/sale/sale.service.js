@@ -1692,7 +1692,8 @@ async function rebindExpectedPurchase(id, {
   finally { conn.release() }
 }
 
-async function updateUrgent(id, { isUrgent, operator, scopeWarehouseIds = null }) {
+async function updateUrgent(id, { isUrgent, operator, scopeWarehouseIds = null, requestKey }) {
+  const { beginOrderChange } = require('../document-activity/order-change-receipt')
   const nextUrgent = Boolean(isUrgent)
   const conn = await pool.getConnection()
   try {
@@ -1710,6 +1711,14 @@ async function updateUrgent(id, { isUrgent, operator, scopeWarehouseIds = null }
     )
     for (const r of itemWhRows) {
       assertInScope(scopeWarehouseIds, r.warehouse_id ?? orderRow.warehouse_id, '销售单')
+    }
+    const request = await beginOrderChange(conn, {
+      requestKey, action: saleOperationAction('urgent', id), userId: operator?.userId,
+      payload: { isUrgent: nextUrgent },
+    })
+    if (request.replay) {
+      await conn.rollback()
+      return request.responseData
     }
     const status = Number(orderRow.status)
     if (status === SALE_STATUS.SHIPPED || status === SALE_STATUS.CANCELLED) {
@@ -1740,8 +1749,10 @@ async function updateUrgent(id, { isUrgent, operator, scopeWarehouseIds = null }
       operator,
       { isUrgent: nextUrgent, syncedTaskCount },
     )
+    const data = { id: Number(id), isUrgent: nextUrgent, syncedTaskCount }
+    await completeOperationRequest(conn, request, { data, resourceType: 'sale_order', resourceId: id })
     await conn.commit()
-    return { id: Number(id), isUrgent: nextUrgent, syncedTaskCount }
+    return data
   } catch (e) {
     await conn.rollback()
     throw e

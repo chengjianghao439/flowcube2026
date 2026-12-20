@@ -94,7 +94,8 @@ const sale = require('../backend/src/modules/sale/sale.ordinary-receipt')
 const credit = require('../backend/src/modules/credit-overrides/credit-overrides.receipt')
 const procurement = require('../backend/src/modules/procurement/procurement.generate-receipt')
 const fulfillment = require('../backend/src/modules/fulfillment/fulfillment.receipt')
-const guards = [sale, credit, procurement, fulfillment]
+const orderChange = require('../backend/src/modules/document-activity/order-change-receipt')
+const guards = [sale, credit, procurement, fulfillment, orderChange]
 const noRead = { async query() { assert.fail('不得读取不属于本业务的请求') } }
 const delivery = {
   id: 31, receiverName: '样例收件人', receiverPhone: 'TEST-ONLY', receiverAddress: '样例地址',
@@ -125,11 +126,31 @@ function source({ head = 1, items = [2], deleted = false, taskWarehouse = 2, mis
   } }
 }
 
+test('加急和改期回执不能错配单号、结果内容或操作', async () => {
+  const contexts = [
+    ['sale.urgent', 'sale_order', { id: 31, isUrgent: true, syncedTaskCount: 2 }, { isUrgent: 'true' }],
+    ['purchase.expectedDate', 'purchase_order', { id: 31, expectedDate: '2040-02-29' }, { expectedDate: '未确定' }],
+  ]
+  for (const [action, type, result, bad] of contexts) {
+    const context = { requestedAction: action, matchedAction: action + ':31' }
+    const ok = receipt(type, result)
+    const check = (r, ctx = context) => orderChange.assertDocumentReceipt(source(), r, [1, 2], ctx)
+    await check(ok)
+    await assert.rejects(check(ok, { ...context, requestedAction: action + ':44' }), invalid)
+    await assert.rejects(check(ok, { ...context, matchedAction: action + ':44' }), invalid)
+    await assert.rejects(check({ ...ok, resourceType: 'other' }), invalid)
+    await assert.rejects(check(receipt(type, { ...result, id: 44 })), invalid)
+    await assert.rejects(check(receipt(type, { ...result, ...bad })), invalid)
+  }
+})
+
 const documentCases = [
   ...['sale.adjust', 'sale.reserve', 'sale.ship', 'sale.release', 'sale.cancel:31', 'sale.delete:31',
     'sale.update:31', 'sale.update:31.abcdef0123456789'].map(action => [sale, action, receipt('sale_order', null)]),
   [sale, 'sale.adjust:31', receipt('sale_order', { adjustmentId: 71, adjustmentNo: 'A71', pending: true, targetTaskId: 81 })],
   [sale, 'sale.delivery-info:31', receipt('sale_order', delivery)],
+  [orderChange, 'sale.urgent:31', receipt('sale_order', { id: 31, isUrgent: false, syncedTaskCount: 0 })],
+  [orderChange, 'purchase.expectedDate:31', receipt('purchase_order', { id: 31, expectedDate: null })],
   [sale, 'sale.rebind_expected:31', receipt('sale_order', rebind)],
   ...['approve', 'reject'].map(verb => [credit, 'credit.' + verb + '.31', receipt('credit_override', { id: 31, status: 3, processedTaskId: 81 })]),
   ...['procurement.plan.generate', 'procurement.plan.generate.abcdef0123456789'].map(action =>

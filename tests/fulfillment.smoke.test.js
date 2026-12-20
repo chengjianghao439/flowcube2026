@@ -9,6 +9,7 @@ async function main() {
   require.cache[require.resolve('../backend/src/config/db')] = { exports: { pool: { query: (...args) => conn.query(...args), getConnection: async () => transaction } } }
   const service = require('../backend/src/modules/fulfillment/fulfillment.service')
   const sales = require('../backend/src/modules/sale/sale.service')
+  const purchases = require('../backend/src/modules/purchase/purchase.service')
   const { syncDocument } = require('../backend/src/modules/fulfillment/fulfillment.worker')
   const { purchaseImpacts } = require('../backend/src/modules/fulfillment/fulfillment.delivery')
   const { PERMISSIONS: P } = require('../backend/src/constants/permissions')
@@ -63,8 +64,42 @@ async function main() {
     const denied = { userId: owner, roleId: 2, permissions: [P.PURCHASE_ORDER_VIEW], warehouseIds: [w1] }
     await assert.rejects(service.createIssue('purchase', po, { title: '越权', reason: '越权', dueDate: null }, denied, code()), e => e.statusCode === 403)
     await assert.rejects(service.getDocument('purchase', po, { ...denied, warehouseIds: [w2] }), e => e.statusCode === 403)
+    // 修改类请求可返回当时的回执，但不能覆盖之后其他请求已经保存的值。
+    const firstKey = code()
+    const urgent = (isUrgent, requestKey, scope = [w1]) =>
+      sales.updateUrgent(so, { isUrgent, requestKey, operator: user, scopeWarehouseIds: scope })
+    const arrival = (date, reason, requestKey, scope = [w1]) =>
+      purchases.updateExpectedDate(po, date, user, scope, { reason, requestKey })
+    const firstUrgent = await urgent(true, firstKey)
+    const firstDate = await arrival('2099-02-01', '  首次调整  ', firstKey)
+    assert.equal(firstUrgent.isUrgent, true)
+    assert.equal(firstDate.expectedDate, '2099-02-01')
+    await urgent(false, code())
+    await arrival('2099-01-10', '再次调整', code())
+    assert.deepEqual(await urgent(true, firstKey), firstUrgent)
+    assert.deepEqual(await arrival('2099-02-01', '首次调整', firstKey), firstDate)
+    const [[latest]] = await conn.query(
+      "SELECT is_urgent, (SELECT DATE_FORMAT(expected_date,'%Y-%m-%d') FROM purchase_orders WHERE id=?) AS expected FROM sale_orders WHERE id=?",
+      [po, so],
+    )
+    assert.deepEqual([Number(latest.is_urgent), latest.expected], [0, '2099-01-10'])
+    const mismatch = { statusCode: 409, code: 'CHANGE_REQUEST_CONFLICT' }
+    await assert.rejects(urgent(false, firstKey), mismatch)
+    await assert.rejects(arrival('2099-02-01', '另一原因', firstKey), mismatch)
+    await assert.rejects(arrival(null, '首次调整', firstKey), mismatch)
+    await assert.rejects(arrival('2099-02-01', '首次调整', firstKey, [w2]), { statusCode: 403 })
+    const [[count]] = await conn.query(
+      "SELECT COUNT(*) n FROM order_fulfillment_events WHERE document_type='purchase' AND document_id=? AND title='更新采购预计到货日期'", [po],
+    )
+    assert.equal(Number(count.n), Number(saved.n) + 2)
+    const [[events]] = await conn.query("SELECT COUNT(*) n FROM sale_order_events WHERE sale_order_id=? AND event_type='urgent_updated'", [so])
+    assert.equal(Number(events.n), 2)
+    await urgent(false)
+    await arrival('2099-01-10', '旧版未带键')
     await insert("INSERT INTO sale_order_items(order_id,product_id,product_code,product_name,unit,warehouse_id,quantity,unit_price,amount) VALUES(?,?,?,'跨仓商品','件',?,1,1,1)", [so, product, code(), w2])
     const limitedSale = { ...denied, permissions: [P.PURCHASE_ORDER_VIEW, P.SALE_ORDER_VIEW] }
+    await assert.rejects(urgent(true, firstKey), { statusCode: 403 })
+    assert.deepEqual(await urgent(true, firstKey, [w1, w2]), firstUrgent)
     assert.equal((await purchaseImpacts(conn, po, limitedSale)).length, 0, '混仓销售不可从采购影响清单旁路读取')
     const filtered = await service.listIssues({ keyword: '测试', documentType: 'purchase', pageSize: 99999, filter: 'resolved' }, user)
     assert.equal(filtered.pagination.pageSize, 500)

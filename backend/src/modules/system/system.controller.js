@@ -8,16 +8,21 @@ const logger = require('../../utils/logger')
 async function checkDocumentReceipt(req, res, data, context) {
   const action = String(context.matchedAction ?? '')
   let domain
-  if (action.startsWith('sale.')) domain = require('../sale/sale.ordinary-receipt')
+  if (action.startsWith('sale.urgent:') || action.startsWith('purchase.expectedDate:')) {
+    domain = require('../document-activity/order-change-receipt')
+  } else if (action.startsWith('sale.')) domain = require('../sale/sale.ordinary-receipt')
   else if (action.startsWith('credit.')) domain = require('../credit-overrides/credit-overrides.receipt')
   else if (action.startsWith('procurement.plan.generate')) domain = require('../procurement/procurement.generate-receipt')
   else if (action.startsWith('fulfillment.')) domain = require('../fulfillment/fulfillment.receipt')
   if (!domain?.isDocumentAction(action)) return
-  if (action.startsWith('sale.delivery-info:')) {
-    // 本人配送结果含收货信息。保留原查看与原修改两条合法路径。
+  const purchaseDate = action.startsWith('purchase.expectedDate:')
+  if (action.startsWith('sale.delivery-info:') || action.startsWith('sale.urgent:') || purchaseDate) {
+    // 按实际命中的原单，复核本人的查看或对应修改权限。仓库范围另行核对。
     const { requireAnyPermission } = require('../../middleware/auth')
     const { PERMISSIONS } = require('../../constants/permissions')
-    const check = requireAnyPermission([PERMISSIONS.SALE_ORDER_VIEW, PERMISSIONS.SALE_ORDER_UPDATE])
+    const check = requireAnyPermission(purchaseDate
+      ? [PERMISSIONS.PURCHASE_ORDER_VIEW, PERMISSIONS.PURCHASE_ORDER_CONFIRM]
+      : [PERMISSIONS.SALE_ORDER_VIEW, PERMISSIONS.SALE_ORDER_UPDATE])
     await new Promise((resolve, reject) => check(req, res, err => err ? reject(err) : resolve()))
   }
   await domain.assertDocumentReceipt(require('../../config/db').pool, data, req.user?.warehouseIds ?? null, context)
