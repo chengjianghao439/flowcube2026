@@ -1,4 +1,5 @@
 const { pool } = require('../../config/db')
+const { withTransaction } = require('../../utils/tx')
 const AppError = require('../../utils/AppError')
 const { generateMasterCode } = require('../../utils/codeGenerator')
 const { getCustomerCreditUsed } = require('../../utils/creditExposure')
@@ -44,7 +45,7 @@ const fmt = r => ({
   createdAt:r.created_at,
 })
 
-async function assertCustomerDeletable(id) {
+async function assertCustomerDeletable(conn, id) {
   const checks = [
     { sql: 'SELECT 1 FROM sale_orders WHERE customer_id=? LIMIT 1', label: '销售订单' },
     { sql: 'SELECT 1 FROM sale_returns WHERE customer_id=? LIMIT 1', label: '销售退货单' },
@@ -54,7 +55,7 @@ async function assertCustomerDeletable(id) {
     { sql: 'SELECT 1 FROM sale_credit_overrides WHERE customer_id=? AND deleted_at IS NULL LIMIT 1', label: '超额授信申请' },
   ]
   for (const check of checks) {
-    const [rows] = await pool.query(check.sql, [id])
+    const [rows] = await conn.query(check.sql, [id])
     if (rows[0]) {
       throw new AppError(`客户已被${check.label}引用，禁止删除；请改为停用`, 409)
     }
@@ -116,9 +117,13 @@ async function update(id,{name,contact,phone,email,address,remark,isActive,settl
   } catch (e) { await conn.rollback(); throw e } finally { conn.release() }
 }
 async function softDelete(id) {
-  await findById(id)
-  await assertCustomerDeletable(id)
-  await pool.query('UPDATE sale_customers SET deleted_at=NOW() WHERE id=? AND deleted_at IS NULL',[id])
+  return withTransaction(async conn => {
+    // 先等持有主档共享锁的草稿提交，再建立引用查询的读快照。
+    const [[row]] = await conn.query('SELECT id FROM sale_customers WHERE id=? AND deleted_at IS NULL FOR UPDATE', [id])
+    if (!row) throw new AppError('客户不存在', 404)
+    await assertCustomerDeletable(conn, id)
+    await conn.query('UPDATE sale_customers SET deleted_at=NOW() WHERE id=? AND deleted_at IS NULL', [id])
+  }, { pool })
 }
 /** 客户用信情况：额度 / 已用授信 / 可用 / 用信率（%）。creditLimit=null 表示未启用信控 */
 async function getCustomerCredit(id) {

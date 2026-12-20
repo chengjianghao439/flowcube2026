@@ -1,4 +1,5 @@
 const { pool } = require('../../config/db')
+const { withTransaction } = require('../../utils/tx')
 const AppError = require('../../utils/AppError')
 const { generateMasterCode } = require('../../utils/codeGenerator')
 const { normalizePagination } = require('../../utils/pagination')
@@ -33,7 +34,7 @@ function fmt(row) {
   }
 }
 
-async function assertSupplierDeletable(id) {
+async function assertSupplierDeletable(conn, id) {
   const checks = [
     { sql: 'SELECT 1 FROM product_items WHERE supplier_id=? AND deleted_at IS NULL LIMIT 1', label: '商品默认供应商' },
     { sql: 'SELECT 1 FROM purchase_orders WHERE supplier_id=? LIMIT 1', label: '采购订单' },
@@ -44,7 +45,7 @@ async function assertSupplierDeletable(id) {
     { sql: 'SELECT 1 FROM inventory_logs WHERE supplier_id=? LIMIT 1', label: '库存流水' },
   ]
   for (const check of checks) {
-    const [rows] = await pool.query(check.sql, [id])
+    const [rows] = await conn.query(check.sql, [id])
     if (rows[0]) {
       throw new AppError(`供应商已被${check.label}引用，禁止删除；请改为停用`, 409)
     }
@@ -109,9 +110,13 @@ async function update(id, { name, contact, phone, email, address, remark, isActi
 }
 
 async function softDelete(id) {
-  await findById(id)
-  await assertSupplierDeletable(id)
-  await pool.query('UPDATE supply_suppliers SET deleted_at=NOW() WHERE id=? AND deleted_at IS NULL', [id])
+  return withTransaction(async conn => {
+    // 先等持有主档共享锁的草稿提交，再建立引用查询的读快照。
+    const [[row]] = await conn.query('SELECT id FROM supply_suppliers WHERE id=? AND deleted_at IS NULL FOR UPDATE', [id])
+    if (!row) throw new AppError('供应商不存在', 404)
+    await assertSupplierDeletable(conn, id)
+    await conn.query('UPDATE supply_suppliers SET deleted_at=NOW() WHERE id=? AND deleted_at IS NULL', [id])
+  }, { pool })
 }
 
 function diffDaysYmd(laterYmd, earlierYmd) {

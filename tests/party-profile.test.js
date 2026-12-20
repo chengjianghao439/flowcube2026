@@ -110,6 +110,78 @@ for (const kind of ['customers', 'suppliers']) {
   })
 }
 
+// 真实删除服务和事务封装，替身只模拟锁等待前后可见的引用，不连接数据库。
+function deletionFixture(kind, { reference, pending = false, missing = false, failWrite = false } = {}) {
+  const master = { customers: 'sale_customers', suppliers: 'supply_suppliers', warehouses: 'inventory_warehouses' }[kind]
+  const events = []
+  let locked = false
+  async function query(sql, params, inTransaction) {
+    assert.deepEqual(params, sql.includes('OR to_warehouse_id=?') ? [8, 8] : [8])
+    if (sql.includes('FROM ' + master + ' WHERE')) {
+      assert.match(sql, /deleted_at IS NULL/)
+      locked = inTransaction && /FOR UPDATE$/.test(sql)
+      events.push(locked ? 'lock' : 'read')
+      return [missing ? [] : [{ id: 8 }]]
+    }
+    const table = sql.match(/^SELECT 1 FROM (\w+) WHERE /)?.[1]
+    if (table) {
+      events.push(table)
+      if (table === 'sale_order_items') assert.match(sql, /WHERE warehouse_id=\? LIMIT 1/)
+      return [table === reference && (!pending || locked && inTransaction) ? [{ found: 1 }] : []]
+    }
+    assert.ok(sql.startsWith('UPDATE ' + master + ' SET deleted_at'))
+    assert.match(sql, /WHERE id\s*=\s*\? AND deleted_at IS NULL/)
+    events.push(inTransaction ? 'write' : 'outside')
+    if (failWrite) throw new Error('模拟写入失败')
+    return [{ affectedRows: 1 }]
+  }
+  const conn = {
+    beginTransaction: async () => events.push('begin'),
+    query: (sql, params) => query(sql, params, true),
+    commit: async () => events.push('commit'),
+    rollback: async () => events.push('rollback'),
+    release: () => events.push('release'),
+  }
+  const pool = { getConnection: async () => conn, query: (sql, params) => query(sql, params, false) }
+  const service = load('backend/src/modules/' + kind + '/' + kind + '.service.js', {
+    '../../config/db': { pool }, '../../utils/codeGenerator': { generateMasterCode: noop },
+  })
+  return { remove: (scope = [8]) => service.softDelete(8, scope), events }
+}
+
+for (const [kind, reference] of [
+  ['customers', 'sale_orders'], ['suppliers', 'purchase_orders'], ['warehouses', 'sale_orders'],
+  ['warehouses', 'sale_order_items'], ['warehouses', 'purchase_orders'],
+]) {
+  test(kind + ' 删除等待前笔草稿提交后能看到 ' + reference + ' 引用', async () => {
+    const f = deletionFixture(kind, { reference, pending: true })
+    await assert.rejects(f.remove(), e => e.statusCode === 409 && /禁止删除/.test(e.message))
+    assert.deepEqual(f.events.slice(0, 2), ['begin', 'lock'])
+    assert.deepEqual(f.events.slice(-3), [reference, 'rollback', 'release'])
+  })
+}
+test('仅销售行引用的仓库也禁止删除，越仓调用仍受原仓范围限制', async () => {
+  const linked = deletionFixture('warehouses', { reference: 'sale_order_items' })
+  await assert.rejects(linked.remove(), e => e.statusCode === 409)
+  const denied = deletionFixture('warehouses')
+  await assert.rejects(denied.remove([9]), e => e.statusCode === 403 && e.code === 'WAREHOUSE_SCOPE_DENIED')
+  assert.deepEqual(denied.events, ['begin', 'lock', 'rollback', 'release'])
+})
+for (const kind of ['customers', 'suppliers', 'warehouses']) {
+  test(kind + ' 未引用可软删，原行已删及写入失败时回滚释放', async () => {
+    const unused = deletionFixture(kind)
+    await unused.remove()
+    assert.deepEqual(unused.events.slice(0, 2), ['begin', 'lock'])
+    assert.deepEqual(unused.events.slice(-3), ['write', 'commit', 'release'])
+    const missing = deletionFixture(kind, { missing: true })
+    await assert.rejects(missing.remove(), e => e.statusCode === 404)
+    assert.deepEqual(missing.events, ['begin', 'lock', 'rollback', 'release'])
+    const failed = deletionFixture(kind, { failWrite: true })
+    await assert.rejects(failed.remove(), /模拟写入失败/)
+    assert.deepEqual(failed.events.slice(-3), ['write', 'rollback', 'release'])
+  })
+}
+
 function importer() {
   const calls = []; const names = new Set(); const generatedCodes = []
   const pool = { query: async (sql, values) => {
