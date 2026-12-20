@@ -325,9 +325,9 @@ test('版本冲突和调拨范围仍优先处理，分拣格全部重号时不�
   assert.deepEqual(full.events.filter(x => ['assign', 'write', 'outside'].includes(x)), [])
 })
 
-function importer() {
+function importer(importPool) {
   const calls = []; const names = new Set(); const generatedCodes = []
-  const pool = { query: async (sql, values) => {
+  const pool = importPool ?? { query: async (sql, values) => {
     calls.push({ sql, values })
     if (sql.startsWith('SELECT id')) return [sql.includes('name=?') && names.has(values[0]) ? [{ id: 1 }] : []]
     if (sql.includes('INSERT INTO')) names.add(values[1])
@@ -354,6 +354,53 @@ async function xlsx(rows) {
   const workbook = new ExcelJS.Workbook()
   workbook.addWorksheet('资料导入').addRows(rows)
   return Buffer.from(await workbook.xlsx.writeBuffer())
+}
+for (const [format, encode] of [['CSV', csv], ['XLSX', xlsx]]) {
+  test(`商品 ${format} 导入逐行锁住预读的供应商编号，删除后跳过该行，保留空值与停用档案`, async () => {
+    const events = []
+    const f = importer({
+      async query(sql) {
+        assert.equal(sql, 'SELECT id, code, name FROM supply_suppliers WHERE deleted_at IS NULL')
+        events.push('map')
+        return [[{ id: 11, name: '旧供方', code: 'S11' }, { id: 12, name: '保留', code: 'S12' }]]
+      },
+      async getConnection() {
+        return {
+          async beginTransaction() { events.push('begin') },
+          async query(sql, args) {
+            if (sql === 'SELECT id FROM supply_suppliers WHERE id=? AND deleted_at IS NULL FOR SHARE') {
+              events.push(`supplier:${args[0]}:codes:${f.generatedCodes.length}`)
+              return [args[0] === 12 ? [{ id: 12, is_active: 0 }] : []]
+            }
+            if (sql.startsWith('INSERT INTO product_items')) {
+              events.push('item:' + args[4])
+              return [{ insertId: 45 }]
+            }
+            assert.match(sql, /^INSERT INTO product_units/)
+            events.push('unit')
+            return [{}]
+          },
+          async commit() { events.push('commit') },
+          async rollback() { events.push('rollback') },
+          release() { events.push('release') },
+        }
+      },
+    })
+    const row = (supplier, code) => [code, '件', '型号', '原色', '', 1, 2, '', '', '', '', supplier, code]
+    const fileBuffer = await encode([
+      ['商品名称', '单位', '型号', '颜色', '货号', '进价', '价格A', '价格B', '价格C', '价格D', '分类', '供应商', '条码'],
+      row('', 'P1'), row('旧供方', 'P2'), row('S12', 'P3'), row('S11', 'P4'),
+    ])
+    const { data } = await f.service.importProducts({ fileBuffer })
+    assert.deepEqual(data, { success: 2, skip: 0, errors: ['第3行：供应商「旧供方」不存在', '第5行：供应商「S11」不存在'] })
+    assert.deepEqual(events, [
+      'map', 'begin', 'item:null', 'unit', 'commit', 'release',
+      'begin', 'supplier:11:codes:2', 'rollback', 'release',
+      'begin', 'supplier:12:codes:2', 'item:12', 'unit', 'commit', 'release',
+      'begin', 'supplier:11:codes:4', 'rollback', 'release',
+    ])
+    assert.equal(f.generatedCodes.length, 4)
+  })
 }
 for (const kind of ['Customers', 'Suppliers']) {
   const supplier = kind === 'Suppliers'

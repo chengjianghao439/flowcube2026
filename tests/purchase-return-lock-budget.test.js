@@ -664,6 +664,33 @@ test('completed cancellation releases budget; physical pending cancellation does
   await assert.rejects(pending.returns.createPR(input), e => e.statusCode === 409)
   assert.equal(pending.inserts.length, 0)
 })
+test('手工采退在旧回执和来源校验后锁未删除仓库、供应商，任一缺失不落单', async () => {
+  const manual = { ...input, purchaseOrderId: null, purchaseOrderNo: null, items: [{ ...input.items[0], sourceItemId: undefined }] }
+  for (const missing of ['inventory_warehouses', 'supply_suppliers', null]) {
+    const f = fixture()
+    const query = f.conn.query
+    const locks = []
+    f.conn.query = async (sql, args) => {
+      const table = /^SELECT id FROM (inventory_warehouses|supply_suppliers) WHERE id=\? AND deleted_at IS NULL FOR SHARE$/.exec(sql)?.[1]
+      if (!table) return query(sql, args)
+      assert.equal(f.inserts.length, 0)
+      assert.equal(args[0], table === 'inventory_warehouses' ? 8 : 4)
+      locks.push(table)
+      return [table === missing ? [] : [{ id: args[0], is_active: 0 }]]
+    }
+    const save = f.returns.createPR(manual)
+    if (missing) {
+      await assert.rejects(save, { statusCode: 404, message: missing === 'inventory_warehouses' ? '仓库不存在' : '供应商不存在' })
+      assert.equal(f.inserts.length, 0)
+      assert.deepEqual(f.events.slice(-2), ['rollback', 'release'])
+    } else {
+      await save
+      assert.deepEqual(Array.from(f.inserts[0]).slice(5, 8), [null, null, 297])
+      assert.deepEqual(f.events.slice(-2), ['commit', 'release'])
+    }
+    assert.deepEqual(locks, missing === 'inventory_warehouses' ? ['inventory_warehouses'] : ['inventory_warehouses', 'supply_suppliers'])
+  }
+})
 test('new create resolves order number on same connection and persists actual order number; no source guessing', async () => {
   const f = fixture()
   await f.returns.createPR({ ...input, purchaseOrderId: null, items: [{ ...input.items[0], quantity: 1 }] })

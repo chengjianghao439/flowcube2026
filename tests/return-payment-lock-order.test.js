@@ -61,7 +61,7 @@ function fixture({ movedMember = false, movedRecord = false, paid = 20, projecti
   return { conn, helpers, statements, events, updates, sqls, statementBindings }
 }
 const returnScope = load('utils/warehouseScope.js', { '../config/db': {}, './AppError': AppError })
-function saleCreateFixture({ replay = false, warehouse = 8, line = 8, returned = 0, unavailable = false, poolFactory } = {}) {
+function saleCreateFixture({ replay = false, warehouse = 8, line = 8, returned = 0, unavailable = false, missingMaster, poolFactory } = {}) {
   const events = [], writes = []
   const order = { id: 10, order_no: 'SO10', customer_id: 3, warehouse_id: 8 }
   const conn = {
@@ -78,6 +78,13 @@ function saleCreateFixture({ replay = false, warehouse = 8, line = 8, returned =
         assert.equal(args[0], 11)
         if (unavailable) throw Object.assign(Error('busy'), { code: 'ER_LOCK_NOWAIT' })
         return [[{ id: 11, return_no: 'SR11', warehouse_id: warehouse, source_id: 10, order_id: 10, order_warehouse_id: 8, item_warehouse_id: line }]]
+      }
+      const table = /^SELECT id FROM (sale_customers|inventory_warehouses) WHERE id=\? AND deleted_at IS NULL FOR SHARE$/.exec(sql)?.[1]
+      if (table) {
+        assert.equal(writes.length, 0)
+        assert.equal(args[0], table === 'sale_customers' ? 3 : 8)
+        events.push(table)
+        return [table === missingMaster ? [] : [{ id: args[0], is_active: 0 }]]
       }
       if (sql.startsWith('SELECT * FROM sale_orders')) {
         assert.match(sql, /FOR SHARE$/)
@@ -167,6 +174,7 @@ test('普通销退允许完整无源，拒绝脱离原单的来源行，历史�
   assert.deepEqual({ ...await manual.create({ items: [item] }) }, { id: 11, returnNo: 'SR11' })
   assert.deepEqual(Array.from(manual.writes[0]).slice(5, 8), [null, null, 198])
   assert.equal(manual.writes[1][0][0][1], null)
+  assert.deepEqual(manual.events, ['begin', 'sale_customers', 'inventory_warehouses', 'commit', 'release'])
   const orphan = saleCreateFixture()
   await assert.rejects(orphan.create({ items: [item, { ...item, sourceItemId: 101 }] }), { code: 'SALE_RETURN_SOURCE_INVALID', statusCode: 409 })
   assert.deepEqual(orphan.events, ['begin', 'rollback', 'release'])
@@ -174,6 +182,20 @@ test('普通销退允许完整无源，拒绝脱离原单的来源行，历史�
   const history = saleCreateFixture({ replay: true })
   assert.deepEqual({ ...await history.create({}) }, { id: 11, returnNo: 'SR11' })
   assert.equal(history.writes.length, 0)
+})
+test('手工销退客户或仓库已删除时拒绝新建，原仓域校验先行', async () => {
+  const items = [{ productId: 4, quantity: 2, unitPrice: 99 }]
+  for (const missingMaster of ['sale_customers', 'inventory_warehouses']) {
+    const f = saleCreateFixture({ missingMaster })
+    await assert.rejects(f.create({ items }), {
+      statusCode: 404, message: missingMaster === 'sale_customers' ? '客户不存在' : '仓库不存在',
+    })
+    assert.deepEqual(f.events.slice(-2), ['rollback', 'release'])
+    assert.equal(f.writes.length, 0)
+  }
+  const outside = saleCreateFixture()
+  await assert.rejects(outside.create({ warehouseId: 9, items }), { code: 'WAREHOUSE_SCOPE_DENIED' })
+  assert.deepEqual(outside.events, [])
 })
 test('销退旧键按已存退单和原销售单全仓核验，锁忙需原键重试', async () => {
   for (const [options, expected] of [[{}, null], [{ warehouse: 9 }, 'WAREHOUSE_SCOPE_DENIED'], [{ line: 9 }, 'WAREHOUSE_SCOPE_DENIED'], [{ unavailable: true }, 'REQUEST_IN_PROGRESS']]) {

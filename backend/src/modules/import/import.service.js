@@ -186,6 +186,11 @@ async function importProducts({ fileBuffer }) {
       // 取号、写商品与写基准单位必须在同一事务内完成，遇撞号换号重试一次（对齐 products.service.js）
       conn = await pool.getConnection()
       await conn.beginTransaction()
+      // 整表预读与逐行写入之间可能换档。只锁本行原编号，不能改挂同名新供应商。
+      if (supplierId != null) {
+        const [[supplier]] = await conn.query('SELECT id FROM supply_suppliers WHERE id=? AND deleted_at IS NULL FOR SHARE', [supplierId])
+        if (!supplier) throw new AppError(`供应商「${supplierKey}」不存在`, 400)
+      }
       let insertId = null
       for (let attempt = 0; attempt < 2 && insertId == null; attempt += 1) {
         const code = await generateMasterCode(conn, 'P', 'product_items')

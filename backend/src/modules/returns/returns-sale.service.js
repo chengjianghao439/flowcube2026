@@ -404,6 +404,12 @@ async function createSR({ customerId, customerName, warehouseId, warehouseName, 
       if (modelOrder.commercial_model !== 'kit-v1' && !orderWarehouseIds.has(Number(warehouseId))) {
         throw new AppError('销售退货仓库必须属于原销售单的发货仓库', 400)
       }
+    } else {
+      // 手工退货没有原单保护引用。沿用销售的客户、仓库锁序，兼容已停用档案。
+      const [[customer]] = await conn.query('SELECT id FROM sale_customers WHERE id=? AND deleted_at IS NULL FOR SHARE', [customerId])
+      if (!customer) throw new AppError('客户不存在', 404)
+      const [[warehouse]] = await conn.query('SELECT id FROM inventory_warehouses WHERE id=? AND deleted_at IS NULL FOR SHARE', [warehouseId])
+      if (!warehouse) throw new AppError('仓库不存在', 404)
     }
     // 多单位折算（文档03 Phase4a）：入参 quantity/unitPrice 恒为录入单位口径，折算成基本单位后
     // 再校验/落库。有源退货前端锁死数量/单价（entryUnit=基本单位→rate 1，等价旧行为）；

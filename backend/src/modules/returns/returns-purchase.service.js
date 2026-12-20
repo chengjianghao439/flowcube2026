@@ -205,6 +205,13 @@ async function createPR({ supplierId, supplierName, warehouseId, warehouseName, 
     const folded = await foldEntryItems(conn, items)
     if (!resolvedPurchaseOrderId && folded.some(item => item.sourceItemId != null)) throw new AppError('来源明细缺少准确原采购单，请先核对', 409, 'PURCHASE_RETURN_SOURCE_INVALID')
     if (handling && (!resolvedPurchaseOrderId || folded.length !== 1 || !folded[0].sourceItemId)) throw new AppError('关联退货须绑定准确原采购单及明细', 409, 'PURCHASE_RETURN_SOURCE_INVALID')
+    // 手工退货没有原单保护引用。沿用采购的商品、仓库、供应商锁序，只校验未删除。
+    if (!sourceOrder) {
+      const [[warehouse]] = await conn.query('SELECT id FROM inventory_warehouses WHERE id=? AND deleted_at IS NULL FOR SHARE', [warehouseId])
+      if (!warehouse) throw new AppError('仓库不存在', 404)
+      const [[supplier]] = await conn.query('SELECT id FROM supply_suppliers WHERE id=? AND deleted_at IS NULL FOR SHARE', [supplierId])
+      if (!supplier) throw new AppError('供应商不存在', 404)
+    }
     const sourceItems = await validatePurchaseReturnItems(conn, resolvedPurchaseOrderId, folded, handlingContext?.source.unit ?? null)
     if (handling) await handling.validateItems(conn, handlingContext, folded, warehouseId)
     const returnNo=await genNo(conn,'PR','purchase_returns','return_no')
