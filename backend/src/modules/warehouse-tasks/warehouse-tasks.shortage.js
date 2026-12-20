@@ -527,12 +527,27 @@ async function dismissShortage(shortageId, {
     if (!row) throw new AppError('异常记录不存在', 404)
     assertInScope(scopeWarehouseIds, row.warehouse_id, '拣货异常')
 
+    // 保留既有空值处理。纯空格修剪后实际写入空串，缺省或空串则使用默认意见。
+    const trimmedRemark = remark ? String(remark).trim().slice(0, 200) : '核实无误，无需盘点'
+    const userId = operator?.userId ?? null
     const requestState = await beginResourceOperationRequest(conn, {
       requestKey,
       action: 'warehouse.shortage-dismiss',
-      userId: operator?.userId ?? null,
+      userId,
       resourceType: 'warehouse_task_shortage',
       resourceId: Number(shortageId),
+      intent: {
+        body: { remark: trimmedRemark },
+        matchesLegacy(_conn, { responseData: data }) {
+          if (data.id !== Number(shortageId) || data.taskId !== Number(row.task_id)
+            || data.warehouseId !== Number(row.warehouse_id) || data.status !== SHORTAGE_STATUS.DISMISSED
+            || data.resolvedBy !== (userId == null ? null : Number(userId))) return false
+          if (trimmedRemark) return data.resolutionRemark === trimmedRemark
+          // fmtShortage 把空串展示为 null。只在原关闭行能证明空串时兼容，不能用缺字段代替。
+          return data.resolutionRemark === null && row.resolution_remark === ''
+            && Number(row.status) === SHORTAGE_STATUS.DISMISSED && Number(row.resolved_by) === Number(userId)
+        },
+      },
     })
     if (requestState.replay) {
       await conn.rollback()
@@ -543,7 +558,6 @@ async function dismissShortage(shortageId, {
       throw new AppError('该异常记录已处理，请勿重复操作', 409, 'SHORTAGE_ALREADY_HANDLED')
     }
 
-    const trimmedRemark = remark ? String(remark).trim().slice(0, 200) : '核实无误，无需盘点'
     await conn.query(
       `UPDATE warehouse_task_shortages
           SET status = ?,

@@ -124,6 +124,65 @@ async function main() {
     return http.put(`/api/warehouse-tasks/${taskId}/ready`, { token, headers: pdaHeaders() })
   }
 
+  async function checkDismissReceipt(shortageId, note, expected) {
+    const action = 'warehouse.shortage-dismiss'
+    const scoped = `${action}.${shortageId}`
+    const post = (k, remark) => http.post(`/api/warehouse-tasks/shortages/${shortageId}/dismiss`, {
+      token, headers: { 'X-Request-Key': k }, json: { remark },
+    })
+    const conflict = async (k, remark) => {
+      const r = await post(k, remark)
+      assert.equal(r.status, 409)
+      assert.equal(r.data.code, 'REQUEST_BODY_CONFLICT')
+      assert.ok(r.data.data == null)
+    }
+    const currentKey = key('dismiss')
+    const first = await post(currentKey, note)
+    assert.equal(first.status, 200)
+    const original = first.data.data
+    assert.equal(original.status, 3)
+    assert.equal(original.resolutionRemark, expected)
+    await conflict(currentKey, '复核结论已变更')
+
+    for (const [k, label] of [[currentKey, scoped], [key('dismiss-fixed'), action], [key('dismiss-scoped'), scoped]]) {
+      if (k !== currentKey) {
+        const added = await dbQuery(pool, `INSERT INTO operation_requests
+          (request_key, action, user_id, status, response_json, response_message, resource_type, resource_id)
+          SELECT ?, ?, user_id, status, response_json, response_message, resource_type, resource_id
+            FROM operation_requests WHERE request_key=? AND action=? AND status=1 AND resource_id=? AND request_fingerprint IS NOT NULL`,
+        [k, label, currentKey, scoped, shortageId])
+        assert.equal(added.affectedRows, 1)
+      }
+      for (const equivalent of [note, ` ${expected} `, ...(note == null ? [null, ''] : [])]) {
+        const r = await post(k, equivalent)
+        assert.equal(r.status, 200)
+        assert.deepEqual(r.data.data, original)
+      }
+      await conflict(k, '   ')
+      await conflict(k, note == null ? '实物已找回' : undefined)
+      const found = await http.get(`/api/system/request-status/${k}?action=${label}`, { token })
+      assert.equal(found.status, 200)
+      assert.deepEqual(found.data.data.data, original)
+    }
+    // 旧结果缺关闭意见字段时不能猜成默认值，保留已存的本人查询结果。
+    const incompleteKey = key('dismiss-unknown')
+    const copied = await dbQuery(pool, `INSERT INTO operation_requests
+      (request_key, action, user_id, status, response_json, response_message, resource_type, resource_id)
+      SELECT ?, action, user_id, status, JSON_REMOVE(response_json, '$.resolutionRemark'), response_message, resource_type, resource_id
+        FROM operation_requests WHERE request_key=? AND action=? AND status=1 AND resource_id=?`,
+    [incompleteKey, currentKey, scoped, shortageId])
+    assert.equal(copied.affectedRows, 1)
+    await conflict(incompleteKey, note)
+    const legacy = await http.get(`/api/system/request-status/${incompleteKey}?action=${scoped}`, { token })
+    const snapshot = { ...original }
+    delete snapshot.resolutionRemark
+    assert.equal(legacy.status, 200)
+    assert.deepEqual(legacy.data.data.data, snapshot)
+    const [closed] = await dbQuery(pool, 'SELECT status, resolution_remark FROM warehouse_task_shortages WHERE id=?', [shortageId])
+    assert.equal(Number(closed.status), 3)
+    assert.equal(closed.resolution_remark, expected)
+  }
+
   const sortDoneRaw = (taskId, items, k) =>
     http.put(`/api/warehouse-tasks/${taskId}/sort-done`, {
       token,
@@ -328,6 +387,9 @@ async function main() {
       }
       const rows = await dbQuery(pool, 'SELECT id FROM warehouse_task_shortages WHERE task_id=? ORDER BY id', [taskId])
       assert.deepEqual(rows.map(r => Number(r.id)), [original.id, partial.id])
+      await checkDismissReceipt(original.id, '  实物找回  ', '实物找回')
+      await checkDismissReceipt(partial.id, undefined, '核实无误，无需盘点')
+      assert.deepEqual(await accepted(k, body), original, '关闭异常不改变上报时的原回执')
     })
 
     // ── B3a-R2 分拣原键重放（状态规则 vs replay 的先后）────────────────────

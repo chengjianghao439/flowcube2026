@@ -103,6 +103,23 @@ async function listByTask(taskId, scopeWarehouseIds = null) {
   }))
 }
 
+// 历史建箱回执不含备注。任务已锁，只按原任务、箱号和条码核对建箱时保存的原文。
+// 封箱、作废或任务推进不会改变备注，不能依当前状态或箱内明细推断建箱请求。
+function createPackageIntent(taskId, remark) {
+  return {
+    body: { remark },
+    async matchesLegacy(conn, { action, responseData: data }) {
+      if (action !== `${CREATE_PACKAGE_ACTION}.${taskId}` || data.warehouseTaskId !== Number(taskId)
+        || !Number.isSafeInteger(data.id) || data.id <= 0 || !/^L\d+$/.test(data.barcode)) return false
+      const [[box]] = await conn.query(
+        'SELECT barcode, remark FROM packages WHERE id=? AND warehouse_task_id=? FOR SHARE',
+        [data.id, taskId],
+      )
+      return box?.barcode === data.barcode && box.remark === remark
+    },
+  }
+}
+
 // ─── 创建新物流条码（L + 6位 ID）───────────────────────────────────────────────
 async function createPackage(taskId, remark = null, scopeWarehouseIds = null, pdaWarehouseId = null, { requestKey, userId } = {}) {
   const conn = await pool.getConnection()
@@ -118,6 +135,7 @@ async function createPackage(taskId, remark = null, scopeWarehouseIds = null, pd
     const requestState = requestKey ? await beginResourceOperationRequest(conn, {
       requestKey, action: CREATE_PACKAGE_ACTION, userId,
       resourceType: 'warehouse_task', resourceId: taskId,
+      intent: createPackageIntent(taskId, remark),
     }) : null
     if (requestState?.replay) {
       await conn.commit()
