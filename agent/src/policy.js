@@ -248,7 +248,7 @@ function validateProposalForApproval(proposal, { actor, revision, registry }) {
  * 3. 短事务行锁 CAS 复核 revision/状态/新鲜度并写 executing 4. 释放锁后带稳定 X-Request-Key 提交
  * 5. 断网/5xx 进 result_unknown 6. 写后回查验证 → succeeded。
  */
-export async function approveProposal({ store, client, actor, proposalId, revision, registry, signal = client.signal }) {
+export async function approveProposal({ store, client, actor, proposalId, revision, registry, signal = client.signal, refreshActor }) {
   checkNotCancelled(signal);
   const started = Date.now();
   let prepared = null;
@@ -273,6 +273,12 @@ export async function approveProposal({ store, client, actor, proposalId, revisi
   const previous = precheck.proposal;
   const related = await store.listSessionProposals(previous.sessionId, actor.id);
   assertNoPendingMatch(related.filter(p => p.id !== previous.id), tool.name, fresh.preflightHash, previous.args);
+
+  // 预检可能耗时。进事务前重取受理人权限，锁内再按最新授权检查卡片原参数和仓域。
+  if (refreshActor) {
+    actor = await refreshActor();
+    assertActorWarehouseSnapshot(actor, fresh.warehouseIdsSnapshot);
+  }
 
   // 第三阶段（短事务行锁 CAS，零外部 HTTP）：复核期间未被并发确认/改版/删会话，再置为 executing 或刷新预览
   const expectedRevision = Number(revision);
