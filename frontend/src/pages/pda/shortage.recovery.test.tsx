@@ -2,7 +2,7 @@
 import { createHash, webcrypto } from 'node:crypto'
 import { MemoryRouter } from 'react-router-dom'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { act } from 'react'
+import { act, useState } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { beforeEach, afterEach, expect, test, vi } from 'vitest'
 import { useAuthStore } from '@/store/authStore'
@@ -42,9 +42,15 @@ async function tap(label: string) {
 }
 
 function Probe({ taskId, skuProductId, canPick, remaining }: { taskId: number; skuProductId?: number; canPick: boolean; remaining: number }) {
-  const options = { taskId, taskNo: 'WT' + taskId, skuProductId, canPick, refresh: api.refresh, ok: api.ok, err: api.err }
+  const [message, setMessage] = useState('')
+  const options = {
+    taskId, taskNo: 'WT' + taskId, skuProductId, canPick, refresh: api.refresh, ok: api.ok,
+    err: (msg: string) => { api.err(msg); setMessage(msg) },
+    flash: message ? { type: 'err' as const, msg: message } : null, clearFlash: () => setMessage(''),
+  }
   const report = useShortageReport(options)
   return <>
+    {report.flash?.msg}
     {report.notice}
     {skuProductId && <PreviousSkuShortages {...options} />}
     <button disabled={report.blocked} onClick={() => void report.submit(item, { ...input, shortageQty: remaining })}>报缺/破损</button>
@@ -204,6 +210,10 @@ test.each([undefined, 4])('同事先拣后重发拒绝，必须再查本人原�
   expect(button('报缺/破损')?.disabled).toBe(false)
   expect(host.textContent).toContain('未登记')
   expect(host.textContent).toContain('余量 2')
+  expect(host.textContent?.split(failed.message)).toHaveLength(2)
+  expect(host.textContent).not.toContain('可重新提交')
+  await tap('我已知晓')
+  expect(host.textContent).not.toContain('未登记')
   await show(12, sku, true, 2)
   api.send.mockResolvedValue({ ...success, shortageQty: 2 })
   await tap('报缺/破损')

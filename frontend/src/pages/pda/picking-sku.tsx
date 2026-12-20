@@ -201,7 +201,7 @@ export default function PdaPickingSkuPage() {
   const qc = useQueryClient()
   const isOnline = useNetworkStatus() === 'online'
   const canPick = usePdaWriteAccess(PERMISSIONS.WAREHOUSE_TASK_PICK)
-  const { flash, ok, err, warn } = usePdaFeedback()
+  const { flash, ok, err, warn, clear } = usePdaFeedback()
   const onLogFailure = useCallback((error: unknown) => {
     err(formatPdaActionError(error, '扫码日志保存失败，请稍后重试'))
   }, [err])
@@ -375,7 +375,7 @@ export default function PdaPickingSkuPage() {
 
   const shortageOptions = {
     taskId: shortageLine?.taskId ?? activeTaskId, taskNo: shortageLine?.taskNo ?? activeLine?.taskNo,
-    skuProductId: productId, canPick, ok, err, refresh: invalidatePickingQueries,
+    skuProductId: productId, canPick, ok, err, flash, clearFlash: clear, refresh: invalidatePickingQueries,
   }
   const shortage = useShortageReport(shortageOptions)
   const shortageNotice = <>{shortage.notice}<PreviousSkuShortages {...shortageOptions} /></>
@@ -802,6 +802,7 @@ export default function PdaPickingSkuPage() {
         actionText="返回商品列表"
         onAction={() => navigate('/pda/picking')}
       >
+        {shortage.flash?.type === 'err' && <PdaFlash flash={shortage.flash} inline />}
         {recoveryNotice}
         {shortageNotice}
         {(lastPickedReceipt || pendingPrintJobIds.length > 0) && (
@@ -856,7 +857,7 @@ export default function PdaPickingSkuPage() {
         } : undefined}
         right={<PdaRefreshButton loading={isFetching} onRefresh={() => { void refetch() }} />}
       />
-      <PdaFlash flash={flash} />
+      <PdaFlash flash={shortage.flash} />
 
       <div role="region" aria-label="取货信息和待拣订单" className="min-h-0 flex-1 overflow-y-auto scroll-py-2">
         <div className="mx-auto max-w-md px-4 py-3.5 space-y-3.5">

@@ -1,5 +1,6 @@
 import { reportTaskShortageApi, type WarehouseTaskShortage } from '@/api/warehouse-tasks'
 import { useCriticalPdaAction } from '@/hooks/useCriticalPdaAction'
+import type { FlashState } from '@/hooks/usePdaFeedback'
 import { shortageAction, readShortageBody, type ShortageBody } from '@/lib/pdaShortageRecovery'
 import { hasQuantityPrecision } from '@/lib/qtyStep'
 import { formatPdaActionError } from '@/utils/displayFormatters'
@@ -12,12 +13,14 @@ export type ReportOptions = {
   canPick: boolean
   ok: (message: string) => void
   err: (message: string) => void
+  flash?: FlashState | null
+  clearFlash?: () => void
   refresh: (taskId: number) => Promise<void>
 }
 
 const reasons = { missing: '实物短缺', damaged: '商品破损', not_found: '库位无货' }
 
-export function useShortageReport({ taskId, taskNo, skuProductId, canPick, ok, err, refresh }: ReportOptions) {
+export function useShortageReport({ taskId, taskNo, skuProductId, canPick, ok, err, flash = null, clearFlash, refresh }: ReportOptions) {
   const active = canPick && taskId > 0
   const confirmed = async (id: number) => {
     ok('已登记现场异常，等待负责人审查（不影响当前订单）')
@@ -77,6 +80,9 @@ export function useShortageReport({ taskId, taskNo, skuProductId, canPick, ok, e
 
   const original = action.pendingRecord && readShortageBody(action.pendingRecord)
   const reportError = (e: unknown) => err(formatPdaActionError(e, '暂时无法确认原报缺结果'))
+  // 失败反馈仍触发声音和震动。同一条错误已有内联提示时，只展示一处。
+  const showFailure = active && !action.pendingRecord && !!action.lastErrorMessage
+  const sameFailure = showFailure && flash?.type === 'err' && flash.msg === action.lastErrorMessage
   const notice = active && (action.pendingRecord || action.lastErrorMessage || (action.submitBlocked && action.networkStatus === 'online')) ? (
     <div className="space-y-1">
       {original && <p className="break-all text-xs text-muted-foreground">
@@ -91,11 +97,15 @@ export function useShortageReport({ taskId, taskNo, skuProductId, canPick, ok, e
         phase={action.phase}
         phaseMessage={action.phaseMessage}
         lastErrorMessage={action.lastErrorMessage}
-        onDismissError={action.clearError}
+        readOnly={showFailure}
+        onDismissError={() => {
+          if (sameFailure) clearFlash?.()
+          action.clearError()
+        }}
         onConfirm={() => void action.confirmPending().catch(reportError)}
         onRetry={action.canRetry && original ? () => void action.retryPending().catch(reportError) : undefined}
       />
     </div>
   ) : null
-  return { submit, notice, blocked, submitting, awaiting: !!action.pendingRecord && !submitting }
+  return { submit, notice, flash: sameFailure ? null : flash, blocked, submitting, awaiting: !!action.pendingRecord && !submitting }
 }

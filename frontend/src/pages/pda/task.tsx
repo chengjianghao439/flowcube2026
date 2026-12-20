@@ -181,7 +181,7 @@ export default function PdaTaskPage() {
   const qc        = useQueryClient()
   const isOnline  = useNetworkStatus() === 'online'
   const canPick   = usePdaWriteAccess(PERMISSIONS.WAREHOUSE_TASK_PICK)
-  const { flash, ok, err, warn }  = usePdaFeedback()
+  const { flash, ok, err, warn, clear } = usePdaFeedback()
   const onLogFailure = useCallback((error: unknown) => {
     err(formatPdaActionError(error, '扫码日志保存失败，请稍后重试'))
   }, [err])
@@ -357,7 +357,7 @@ export default function PdaTaskPage() {
   })
 
   const shortage = useShortageReport({
-    taskId, taskNo: task?.taskNo, canPick, ok, err,
+    taskId, taskNo: task?.taskNo, canPick, ok, err, flash, clearFlash: clear,
     refresh: async (id) => {
       await Promise.all([
         qc.invalidateQueries({ queryKey: ['pda-task', id] }),
@@ -760,7 +760,7 @@ export default function PdaTaskPage() {
       />
 
       {/* Flash */}
-      <PdaFlash flash={flash} />
+      <PdaFlash flash={shortage.flash} />
 
       {/* Product list */}
       <div className="flex-1 overflow-y-auto">

@@ -12,6 +12,7 @@ const api = vi.hoisted(() => ({
   start: vi.fn(),
   ready: vi.fn(),
   reportShortage: vi.fn(),
+  feedback: vi.fn(),
   container: vi.fn(),
   submitScan: vi.fn(),
   logError: vi.fn(),
@@ -31,7 +32,7 @@ vi.mock('@/hooks/useOfflineScan', () => ({
   useOfflineScan: () => ({ submitScan: api.submitScan, logError: api.logError, logUndo: vi.fn() }),
 }))
 vi.mock('@/hooks/usePdaFeedback', () => ({
-  usePdaFeedback: () => ({ flash: null, ok: api.ok, err: api.err, warn: api.warn }),
+  usePdaFeedback: () => ({ flash: api.feedback() ?? null, ok: api.ok, err: api.err, warn: api.warn }),
 }))
 vi.mock('@/hooks/useCriticalPdaAction', () => ({
   useCriticalPdaAction: () => ({
@@ -292,6 +293,17 @@ test('扫到其他商品条码时拦截并提示核对实物', async () => {
   await gunScan('I000999')
   expect(api.submitScan).not.toHaveBeenCalled()
   expect(api.err).toHaveBeenCalledWith(expect.stringContaining('不是当前商品 P000001'))
+})
+
+test('同事已拣齐时，完成页仍告知上次报缺没有登记', async () => {
+  const msg = '报缺未登记。该商品已拣齐，无需登记短缺异常'
+  api.feedback.mockReturnValue({ type: 'err', msg })
+  api.detail.mockResolvedValueOnce({ ...DETAIL, totalRequired: 0, totalPicked: 0, totalRemaining: 0, lines: [] })
+  await mount()
+  expect(host.textContent).toContain('本商品已全部拣齐')
+  expect(host.textContent?.split(msg)).toHaveLength(2)
+  expect(host.textContent).not.toContain('可重新提交')
+  expect(host.textContent).not.toContain('报缺/破损')
 })
 
 test('本商品所有订单均已拣齐时展示完成页并支持返回商品列表', async () => {
