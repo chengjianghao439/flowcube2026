@@ -78,6 +78,15 @@ async function generatePlan({ window = 30, horizon = 30, warehouseId = null, nam
     if (!list.length) throw new AppError('当前需求已由库存、在途采购或已有计划覆盖，无需重复生成', 409)
 
     await assertQtyPrecision(conn, list.map(item => ({productId:item.productId,qty:item.suggestedQty,label:'计算后的采购计划数量'})))
+    // 供应商来自需求快照。锁完商品后一次性复核原编号，避免生成时挂到已删除的档案。
+    const supplierIds = [...new Set(list.map(item => item.supplierId).filter(id => id != null))].sort((a, b) => a - b)
+    if (supplierIds.length) {
+      const [suppliers] = await conn.query(
+        'SELECT id FROM supply_suppliers WHERE id IN (?) AND deleted_at IS NULL ORDER BY id FOR SHARE',
+        [supplierIds],
+      )
+      if (suppliers.length !== supplierIds.length) throw new AppError('供应商不存在，请刷新后重新生成采购计划', 404)
+    }
     const code = await generateMasterCode(conn, 'PLAN', 'procurement_plans')
     const [r] = await conn.query(
       `INSERT INTO procurement_plans (code, name, horizon_days, forecast_method, forecast_window, default_lead_time, status, item_count, operator_id, operator_name, remark)
@@ -259,7 +268,7 @@ async function updatePlanItem(planId, itemId, { adjustedQty, supplierId, ignore 
         sets.push('supplier_id = NULL, supplier_name = NULL, lead_time_days = ?, expected_arrival = ?')
         params.push(defaultLead, addDaysYmd(defaultLead))
       } else {
-        const [[sup]] = await conn.query('SELECT id, name, is_active, lead_time_days FROM supply_suppliers WHERE id = ? AND deleted_at IS NULL', [Number(supplierId)])
+        const [[sup]] = await conn.query('SELECT id, name, is_active, lead_time_days FROM supply_suppliers WHERE id = ? AND deleted_at IS NULL FOR SHARE', [Number(supplierId)])
         if (!sup) throw new AppError('供应商不存在', 404)
         if (!sup.is_active) throw new AppError('该供应商已停用', 400)
         const nextLead = Number(sup.lead_time_days) > 0 ? Number(sup.lead_time_days) : defaultLead
