@@ -50,6 +50,7 @@ function domain() {
   })
   const products = load('backend/src/modules/products/products.service.js', {
     ...common,
+    '../../utils/exportRows': require('../backend/src/utils/exportRows'),
     '../document-activity/document-change-audit': { normalizeReason: () => {}, assertChangeRequest: async () => 'proof', bindChangeRequest: async () => {} },
     '../../utils/operationRequest': { beginOperationRequest: async () => ({ replay: true, responseData: { updated: true } }) },
     '../../utils/codeGenerator': { generateMasterCode: async () => 'SYN-NEW' },
