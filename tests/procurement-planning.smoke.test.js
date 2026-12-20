@@ -7,6 +7,7 @@ const policies = require('../backend/src/modules/procurement/procurement.policie
 const { getSupplyRows } = require('../backend/src/modules/inventory/inventory.procurement')
 const containers = require('../backend/src/engine/containerEngine')
 const purchase = require('../backend/src/modules/purchase/purchase.service')
+const { beijingTodayYmd } = require('../backend/src/utils/backendTime')
 const insert = async (sql, params) => (await pool.query(sql, params))[0].insertId
 
 test.after(() => pool.end())
@@ -48,6 +49,28 @@ test('real DB: concurrent plan generation, conversion and cancellation preserve 
     const final = await plan.generatePlan({ ...options, requestKey: suffix + '-6' })
     assert.ok(final.id)
     await plan.cancel(final.id, [warehouseId])
+    // 清空和重新选择未设专属交期的供应商都沿用本计划默认值，尤其是明确的零天。
+    await pool.query('UPDATE supply_suppliers SET lead_time_days=0 WHERE id=?', [supplierId])
+    for (const days of [0, 5]) {
+      const created = await plan.generatePlan({ ...options, defaultLeadTime: days, requestKey: suffix + '-lead-' + days })
+      const original = await plan.getPlan(created.id, [warehouseId])
+      const row = original.items.find(i => i.productId === productId)
+      assert.equal(original.defaultLeadTime, days)
+      assert.equal(row.leadTimeDays, days)
+      try {
+        for (const nextSupplier of [null, supplierId]) {
+          const today = beijingTodayYmd()
+          const next = await plan.updatePlanItem(created.id, row.id, { supplierId: nextSupplier }, [warehouseId])
+          const changed = next.items.find(i => i.id === row.id)
+          assert.equal(changed.supplierId, nextSupplier)
+          assert.equal(changed.leadTimeDays, days)
+          const dates = [today, beijingTodayYmd()].map(date => beijingTodayYmd(new Date(Date.parse(date + 'T00:00:00+08:00') + days * 86400000)))
+          assert.ok(dates.includes(changed.expectedArrival))
+        }
+      } finally {
+        await plan.cancel(created.id, [warehouseId])
+      }
+    }
     await policies.savePolicy({ productId, supplierId, entryUnit: '件', packMultiple: 12, minimumOrderQty: 0 })
     const reducePlan = await plan.generatePlan({ ...options, requestKey: suffix + '-reduce' })
     const reduceItems = (await plan.getPlan(reducePlan.id, [warehouseId])).items

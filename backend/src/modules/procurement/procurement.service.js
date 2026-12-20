@@ -249,7 +249,7 @@ async function updatePlanItem(planId, itemId, { adjustedQty, supplierId, ignore 
       sets.push('adjusted_qty = ?'); params.push(q)
     }
     if (supplierId !== undefined) {
-      const defaultLead = Math.max(0, Number(plan.default_lead_time || 7))
+      const defaultLead = Math.max(0, Number(plan.default_lead_time ?? 7))
       const addDaysYmd = (days) => {
         const d = new Date(`${beijingTodayYmd()}T00:00:00+08:00`)
         d.setDate(d.getDate() + days)

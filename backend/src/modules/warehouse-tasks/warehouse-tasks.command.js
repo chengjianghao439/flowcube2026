@@ -204,8 +204,17 @@ async function lockContainersForSaleReturnReverse(conn, { taskId, returnId, ware
  */
 async function assign(id, { userId, userName }, scopeWarehouseIds = null) {
   const task = await findById(id, scopeWarehouseIds)
-  assertWarehouseTaskAction('assign', task.status)
-  await pool.query('UPDATE warehouse_tasks SET assigned_to=?, assigned_name=? WHERE id=?', [userId, userName, id])
+  const rule = assertWarehouseTaskAction('assign', task.status)
+  // 读取权限与分配写入之间，ERP 可能已经取消任务，或 PDA 已经出库。
+  const [result] = await pool.query(
+    `UPDATE warehouse_tasks
+     SET assigned_to=?, assigned_name=?
+     WHERE id=? AND deleted_at IS NULL AND warehouse_id <=> ? AND status IN (?)`,
+    [userId, userName, id, task.warehouseId, rule.allowed],
+  )
+  if (result.affectedRows !== 1) {
+    throw new AppError('任务状态或仓库已变化，请刷新后重试', 409, 'WAREHOUSE_TASK_ASSIGN_STATUS_CONFLICT')
+  }
 }
 
 /**
