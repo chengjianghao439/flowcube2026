@@ -59,7 +59,6 @@ async function runKnowledgeParseWorker(mode, buffer, { entries = null, timeoutMs
   if (activeKbWorkers >= KB_WORKER_MAX_CONCURRENT) {
     throw new AppError('当前正在解析其他知识文档，请稍后再试', 429, 'KB_PARSE_BUSY')
   }
-  activeKbWorkers += 1
   return new Promise((resolve, reject) => {
     const worker = fork(path.join(__dirname, 'knowledgeParseWorker.js'), [], {
       execArgv: [`--max-old-space-size=${KB_PARSE_LIMITS.heapMb}`],
@@ -67,6 +66,8 @@ async function runKnowledgeParseWorker(mode, buffer, { entries = null, timeoutMs
       stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
       serialization: 'advanced',
     })
+    // fork 可能同步抛错。拿到子进程才占用名额，此后由 exit/close 共用的一次性收尾归还。
+    activeKbWorkers += 1
     let result
     let error
     let settled = false

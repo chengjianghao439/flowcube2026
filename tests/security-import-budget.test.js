@@ -163,6 +163,30 @@ test('HTTP admission rejects before allocation and releases both completed and a
   } finally { for (const release of releases) release(); await new Promise(resolve => server.close(resolve)) }
 })
 
+test('知识解析同步启动失败不占名额，恢复后仍限制两个真实解析进程', async () => {
+  const fs = require('node:fs'), path = require('node:path'), vm = require('node:vm')
+  const childProcess = require('node:child_process'), { createRequire } = require('node:module')
+  const filename = require.resolve('../backend/src/modules/knowledge/knowledge.parser')
+  const localRequire = createRequire(filename), isolated = { exports: {} }
+  let attempts = 0
+  function fork(...args) {
+    attempts++
+    if (attempts <= 2) throw new Error('synthetic synchronous fork failure')
+    return childProcess.fork(...args)
+  }
+  vm.runInNewContext(fs.readFileSync(filename, 'utf8'), {
+    require: id => id === 'node:child_process' ? { fork } : localRequire(id),
+    module: isolated, __dirname: path.dirname(filename), Buffer, process, setTimeout, clearTimeout,
+  }, { filename })
+  const parser = isolated.exports
+  const data = await parser.buildCategoryImportTemplateBuffer([{ id: 1, name: '样例', level: 1, path: '', status: 1 }])
+  const parse = () => parser.parseUploadedFile('small.xlsx', data)
+  for (let i = 0; i < 2; i++) await assert.rejects(parse(), /synthetic synchronous fork failure/)
+  const results = await Promise.allSettled([parse(), parse(), parse()])
+  assert.deepEqual(results.map(r => r.value?.parseStatus || r.reason?.code), ['ready', 'ready', 'KB_PARSE_BUSY'])
+  assert.equal(attempts, 4)
+  assert.equal((await parse()).parseStatus, 'ready')
+})
 test('knowledge parser parses valid XLSX in isolated worker and rejects high-ratio ZIP bombs before inflation', async () => {
   const kbParser = require('../backend/src/modules/knowledge/knowledge.parser')
   const categories = [{ id: 1, name: '百隆', level: 1, path: '', status: 1 }]
