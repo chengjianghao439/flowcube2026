@@ -61,6 +61,38 @@ const policyInput = { productId: 7, supplierId: 8, entryUnit: '个', packMultipl
 const decimalsError = error => error.code === 'QTY_DECIMALS_EXCEEDED'
 const integerError = error => error.code === 'QTY_INTEGER_REQUIRED'
 
+test('包装策略先锁计划再核对启用供应商，主档删除先完成时不写策略', async () => {
+  for (const deleted of [true, false]) {
+    const ctx = context(), events = []
+    const query = ctx.conn.query.bind(ctx.conn)
+    ctx.conn.query = async (sql, params) => {
+      if (sql.includes('FROM supply_suppliers')) {
+        assert.match(sql, /WHERE id=\? AND is_active=1 AND deleted_at IS NULL/)
+        assert.deepEqual([...params], [8])
+        events.push('supplier')
+        if (deleted && sql.endsWith('FOR SHARE')) return [[]]
+      }
+      return query(sql, params)
+    }
+    ctx.conn.beginTransaction = async () => events.push('begin')
+    ctx.conn.rollback = async () => events.push('rollback')
+    ctx.conn.commit = async () => events.push('commit')
+    ctx.conn.release = () => events.push('release')
+    const service = load('backend/src/modules/procurement/procurement.policies.js', {
+      ...ctx.mocks, './procurement.planning': { lockPlanning: async conn => {
+        assert.equal(conn, ctx.conn)
+        events.push('planning')
+      } },
+    })
+    const save = service.savePolicy({ ...policyInput, packMultiple: 2 })
+    if (deleted) await assert.rejects(save, e => e.statusCode === 400 && e.message === '供应商不存在或已停用')
+    else await save
+    assert.equal(ctx.writes.length, deleted ? 0 : 1)
+    assert.deepEqual(events, ['begin', 'planning', 'supplier', deleted ? 'rollback' : 'commit', 'release'])
+  }
+})
+
+
 test('purchase policy rejects each raw overprecision field without writes', async () => {
   for (const field of ['packMultiple', 'minimumOrderQty']) {
     const ctx = context()

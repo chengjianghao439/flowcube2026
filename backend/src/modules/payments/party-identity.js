@@ -37,7 +37,7 @@ async function resolveReceiptParty(conn, { type, partyId = null, partyName, allo
   if (specified != null) {
     if (!Number.isSafeInteger(specified) || specified < 1) throw new AppError('往来单位编号无效',400)
     const table = Number(type) === 2 ? 'sale_customers' : 'supply_suppliers'
-    const [[party]] = await conn.query(`SELECT id FROM ${table} WHERE id=? AND deleted_at IS NULL`, [specified])
+    const [[party]] = await conn.query(`SELECT id FROM ${table} WHERE id=? AND deleted_at IS NULL FOR SHARE`, [specified])
     if (!party) throw new AppError('往来单位不存在',400)
   }
   const recordIds = new Set(allocations.filter(a => a.recordId).map(a => Number(a.recordId)))

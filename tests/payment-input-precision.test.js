@@ -15,7 +15,7 @@ function load(file, deps, transform = source => source) {
   } }, { filename })
   return module.exports
 }
-function fixture({ total = '0.3000', paid = '0.1000', replay = false, settlementType = 1, type = 2, lockedSettlementType = settlementType, transform } = {}) {
+function fixture({ total = '0.3000', paid = '0.1000', replay = false, settlementType = 1, type = 2, lockedSettlementType = settlementType, partyDeleted = false, transform } = {}) {
   const writes = [], events = [], calls = [], items = []
   let acquired = 0
   const conn = {
@@ -29,6 +29,13 @@ function fixture({ total = '0.3000', paid = '0.1000', replay = false, settlement
         return [{ insertId: 21, affectedRows: 1 }]
       }
       if (/FROM payment_records WHERE id\s*=/.test(sql)) return [[{ settlement_type: sql.includes('FOR UPDATE') ? lockedSettlementType : settlementType, id: 5, type, order_no: 'SYNTHETIC-AR5', total_amount: total, paid_amount: paid, balance: money.moneyText(money.moneyUnits(total) - money.moneyUnits(paid)), status: 1, confirm_status: 1 }]]
+      if (/^SELECT id, name FROM (supply_suppliers|sale_customers) WHERE/.test(sql)) {
+        assert.ok(sql.startsWith('SELECT id, name FROM ' + (type === 1 ? 'supply_suppliers' : 'sale_customers') + ' WHERE id=? AND deleted_at IS NULL'))
+        assert.doesNotMatch(sql, /is_active/)
+        assert.deepEqual([...params], [8])
+        events.push('party')
+        return [partyDeleted && sql.endsWith('FOR SHARE') ? [] : [{ id: 8, name: '合成现名', is_active: 0 }]]
+      }
       if (sql.includes('statement_id FROM reconciliation_statement_items')) return [[]]
       if (sql.includes('SELECT id FROM finance_accounts')) return [[{ id: 8 }]]
       if (sql.includes('FROM acct_accounts')) return [[{ code: params[0] || '6051', name: '其他业务收入', is_leaf: 1, is_active: 1 }]]
@@ -67,6 +74,36 @@ const manual = amount => ({ type: 2, orderNo: 'SYNTHETIC-AR', partyName: 'SYNTHE
 const pay = (f, amount, accountId = 8) => f.payments.recordPayment(5, { amount, paymentDate: '2026-10-14', accountId }, operator, 'original-key')
 const claim = amounts => ({ title: 'SYNTHETIC', items: amounts.map(amount => ({ categoryId: 3, amount, happenedAt: '2026-10-14' })) })
 const invalidPrecision = e => e.statusCode === 400 && e.code === 'CASH_PRECISION_INVALID'
+// 模拟打开表单时存在、保存前已删除的主档。普通快照仍有旧值，当前读应拒绝新增。
+for (const [type, table] of [[1, 'supply_suppliers'], [2, 'sale_customers']]) {
+  test(table + ' 手工账款写入前锁定所选编号，删除先完成则不建账', async () => {
+    const body = { ...manual(13.57), type, partyId: 8 }
+    const gone = fixture({ type, partyDeleted: true })
+    await assert.rejects(gone.payments.createManual(body, operator, null), { statusCode: 404 })
+    assert.deepEqual(gone.events, ['begin', 'party', 'rollback', 'release'])
+    assert.equal(gone.writes.length, 0)
+    const current = fixture({ type })
+    await current.payments.createManual(body, operator, null)
+    assert.deepEqual(current.events.slice(0, 2), ['begin', 'party'])
+    const insert = current.writes.find(x => x.sql.startsWith('INSERT INTO payment_records'))
+    assert.equal(insert.params[0], type)
+    assert.equal(insert.params[2], '合成现名')
+    assert.equal(insert.params.at(-1), 8)
+  })
+  test(table + ' 明示编号的预收预付等删除提交后复核，不因停用而扩大限制', async () => {
+    const { resolveReceiptParty } = require('../backend/src/modules/payments/party-identity')
+    const party = { type, partyId: 8, partyName: '合成旧名', allocations: [] }
+    const conn = gone => ({ async query(sql, params) {
+      assert.deepEqual(params, [8])
+      assert.ok(sql.startsWith('SELECT id FROM ' + table + ' WHERE id=? AND deleted_at IS NULL'))
+      assert.doesNotMatch(sql, /is_active/)
+      return [gone && sql.endsWith('FOR SHARE') ? [] : [{ id: 8, is_active: 0 }]]
+    } })
+    await assert.rejects(resolveReceiptParty(conn(true), party), e => e.statusCode === 400 && e.message === '往来单位不存在')
+    assert.equal(await resolveReceiptParty(conn(false), party), 8)
+  })
+}
+
 test('手工账款非分有效小数在任何SQL写入/回执前400', async () => {
   for (const value of [12.3456, 0.0001, 12.34567, 0.00004]) {
     const f = fixture(); await assert.rejects(f.payments.createManual(manual(value), operator, 'key'), invalidPrecision)

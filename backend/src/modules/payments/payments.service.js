@@ -200,7 +200,7 @@ async function createManual({ type, orderNo, partyId = null, partyName, totalAmo
       const pid = Number(partyId)
       if (!Number.isSafeInteger(pid) || pid <= 0) throw new AppError('往来单位编号无效', 400)
       const table = Number(type) === 2 ? 'sale_customers' : 'supply_suppliers'
-      const [[partyRow]] = await conn.query(`SELECT id, name FROM ${table} WHERE id=? AND deleted_at IS NULL`, [pid])
+      const [[partyRow]] = await conn.query(`SELECT id, name FROM ${table} WHERE id=? AND deleted_at IS NULL FOR SHARE`, [pid])
       if (!partyRow) throw new AppError('往来单位不存在', 404)
       resolvedPartyId = Number(partyRow.id)
       resolvedPartyName = partyRow.name || partyName
