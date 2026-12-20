@@ -47,7 +47,7 @@ export function assertOutboundReceipt(record: PendingRequestRecord, receipt: Ope
   const terminal = receipt.status === 'success' || receipt.status === 'failed'
   if (!body || ((lookup && terminal || receipt.resourceType != null) && receipt.resourceType !== target.type)
     || ((lookup && terminal || receipt.resourceId != null) && receipt.resourceId !== target.id)) {
-    throw Error('出库回执与原单据不一致，请保留记录并核对')
+    throw Error('出库结果与原单据不一致，请保留记录并核对')
   }
   if (receipt.status !== 'success') return
   const data = receipt.data as Record<string, unknown> | null
