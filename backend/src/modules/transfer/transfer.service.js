@@ -730,6 +730,7 @@ async function reportDiscrepancy(id, { reason, responsibleWarehouseId = null } =
     if (pdaWarehouseId != null && Number(pdaWarehouseId) !== Number(orderRow.to_warehouse_id)) {
       throw new AppError('设备绑定仓库与调拨目标仓不一致，无法登记到货差异', 403, 'PDA_WAREHOUSE_MISMATCH')
     }
+    const respWhId = responsibleWarehouseId != null ? Number(responsibleWarehouseId) : null
     const requestState = await beginTransferRequest(conn, {
       requestKey,
       action: 'transfer.discrepancy.report',
@@ -737,6 +738,20 @@ async function reportDiscrepancy(id, { reason, responsibleWarehouseId = null } =
       userId: operator?.userId ?? null,
     })
     if (requestState.replay) {
+      // 驳回后可重新登记。原回执只有差异单号，必须核对该笔登记的完整原因和责任仓。
+      const data = requestState.responseData
+      const conflict = () => new AppError('无法确认与原到货差异的原因和责任仓一致，请查询原登记结果', 409, 'REQUEST_BODY_CONFLICT')
+      if (data?.transferId !== Number(orderRow.id) || !Number.isSafeInteger(data.discrepancyId) || data.discrepancyId <= 0) {
+        throw conflict()
+      }
+      const [[original]] = await conn.query(
+        'SELECT reason, responsible_warehouse_id FROM transfer_discrepancies WHERE id=? AND transfer_order_id=? AND reported_by <=> ? FOR SHARE',
+        [data.discrepancyId, orderRow.id, operator?.userId ?? null],
+      )
+      if (!original || original.reason !== cleanReason
+        || (original.responsible_warehouse_id == null ? null : Number(original.responsible_warehouse_id)) !== respWhId) {
+        throw conflict()
+      }
       await conn.rollback()
       return requestState.responseData
     }
@@ -746,7 +761,6 @@ async function reportDiscrepancy(id, { reason, responsibleWarehouseId = null } =
     if (Number(orderRow.discrepancy_status || 0) !== 0) {
       throw new AppError('本调拨单已有进行中的到货差异审批，请勿重复提交', 409, 'TRANSFER_DISCREPANCY_EXISTS')
     }
-    const respWhId = responsibleWarehouseId != null ? Number(responsibleWarehouseId) : null
     if (respWhId != null && respWhId !== Number(orderRow.from_warehouse_id) && respWhId !== Number(orderRow.to_warehouse_id)) {
       throw new AppError('责任仓库只能选择本调拨单的调出仓或调入仓', 400)
     }

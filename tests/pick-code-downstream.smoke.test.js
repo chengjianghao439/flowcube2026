@@ -269,6 +269,67 @@ async function main() {
       assert.equal(Number(d.qty), 150, '取货码的 PICK 有效量应为 150')
     })
 
+    await check('拣货异常按原行、未拣量、原因和备注核对，继续拣货后仍可查回', async () => {
+      const whole = await makeWholeContainer(6)
+      const [{ barcode }] = await dbQuery(pool, 'SELECT barcode FROM inventory_containers WHERE id=?', [whole])
+      const { taskId, itemId } = await saleToTask(6)
+      const base = 'warehouse.shortage-report'
+      const scoped = `${base}.${taskId}`
+      const report = (k, json) => http.post(`/api/warehouse-tasks/${taskId}/shortage-report`, {
+        token: ctx.warehouseToken, headers: pdaHeaders({ 'X-Request-Key': k }), json,
+      })
+      const accepted = async (k, json) => {
+        const response = await report(k, json)
+        assert.equal(response.status, 201)
+        return response.data.data
+      }
+      const conflict = async (k, json) => {
+        const response = await report(k, json)
+        assert.equal(response.status, 409)
+        assert.equal(response.data.code, 'REQUEST_BODY_CONFLICT')
+        assert.ok(response.data.data == null)
+      }
+      const k = key('shortage'), partialKey = key('partial')
+      const body = { itemId, remark: '  待复查  ' }
+      const original = await accepted(k, body)
+      assert.equal(original.shortageQty, 6)
+      assert.equal(original.remark, '待复查')
+      const partial = await accepted(partialKey, { itemId, shortageQty: 2, reasonType: 'damaged', remark: '   ' })
+      assert.equal(partial.shortageQty, 2)
+      assert.equal(partial.remark, null)
+      await conflict(k, { ...body, shortageQty: 6.001 })
+      await conflict(k, { ...body, itemId: itemId + 1 })
+      await conflict(k, { ...body, remark: '待 复查' })
+      await conflict(k, { ...body, reasonType: 'not_found' })
+      assert.ok((await pickScan(taskId, itemId, whole, barcode, 6, key('short-pick'))).ok)
+      assert.ok((await readyApi(taskId)).ok)
+      await conflict(partialKey, { itemId, reasonType: 'damaged' })
+      assert.deepEqual(await accepted(partialKey, { itemId, shortageQty: 2, reasonType: 'damaged' }), partial)
+
+      // 两种旧动作均以原始回执中的应拣、已拣和异常数量为准。
+      for (const [rk, action] of [[k, scoped], [key('short-fixed'), base], [key('short-scoped'), scoped]]) {
+        if (rk !== k) {
+          const added = await dbQuery(pool, `INSERT INTO operation_requests
+            (request_key, action, user_id, status, response_json, response_message, resource_type, resource_id)
+            SELECT ?, ?, user_id, status, response_json, response_message, resource_type, resource_id
+              FROM operation_requests WHERE request_key=? AND action=? AND user_id=? AND status=1 AND resource_id=?`,
+          [rk, action, k, scoped, ctx.warehouseUser.id, taskId])
+          assert.equal(added.affectedRows, 1)
+        }
+        assert.deepEqual(await accepted(rk, body), original)
+        assert.deepEqual(await accepted(rk, { itemId, shortageQty: 6, reasonType: 'missing', remark: '待复查' }), original)
+        await conflict(rk, { ...body, shortageQty: 5 })
+        await conflict(rk, { itemId })
+        const found = await http.get(`/api/system/request-status/${rk}?action=${action}`, {
+          token: ctx.warehouseToken, headers: pdaHeaders(),
+        })
+        assert.equal(found.status, 200)
+        assert.deepEqual(found.data.data.data, original)
+      }
+      const rows = await dbQuery(pool, 'SELECT id FROM warehouse_task_shortages WHERE task_id=? ORDER BY id', [taskId])
+      assert.deepEqual(rows.map(r => Number(r.id)), [original.id, partial.id])
+    })
+
     // ── B3a-R2 分拣原键重放（状态规则 vs replay 的先后）────────────────────
     await check('分拣原键重放①：纯旧商品码路径，完成(3→4)后重放返回原回执且不重复推进', async () => {
       // 必须用**真的**纯旧商品码任务（整件 I 直接拣，A=0）。扫盒生成的取货码会让

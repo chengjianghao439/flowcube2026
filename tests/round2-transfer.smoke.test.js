@@ -307,16 +307,36 @@ test('调拨同品两行 0.10 + 0.20 可完整调出和收齐，申请多 0.01 �
 })
 
 test('登记到货差异即暂停同单新扫出，旧回执可重放，驳回后从原箱继续', async () => {
-  const { order, item, next, scan, state, http, wh } = ctx
+  const { order, item, next, scan, state, http, wh, uid, suffix, receipt } = ctx
   const id = await order([item(10)])
   const first = next(), second = next()
   const sent = success(await scan(id, 'out', first, 'pause-first'))
   const act = (name, body, device, key) => http('pause-' + name, 'POST',
     `/api/transfer/${id}/discrepancy/${name}`, body, device, key)
-  const report = success(await act('report', { reason: '首箱未到' }, 1, 'pause-report'))
+  const body = { reason: '首箱未到', responsibleWarehouseId: wh[0] }
+  const report = success(await act('report', body, 1, 'pause-report'))
+  const sameReport = async key => {
+    assert.deepEqual(success(await act('report', { ...body, reason: '  首箱未到  ' }, 1, key)), report)
+    for (const changed of [
+      { ...body, reason: '包装破损' },
+      { ...body, responsibleWarehouseId: wh[1] },
+      { ...body, responsibleWarehouseId: null },
+      { reason: body.reason },
+    ]) {
+      const denied = await act('report', changed, 1, key)
+      assert.equal(denied.status, 409)
+      assert.equal(denied.response.code, 'REQUEST_BODY_CONFLICT')
+      assert.ok(denied.response.data == null)
+    }
+    const found = success(await receipt(key, `transfer.discrepancy.report.${id}`))
+    assert.equal(found.status, 'success')
+    assert.deepEqual(found.data, report)
+  }
   assert.deepEqual(report.missingContainers.map(c => Number(c.id)), [first.containerId])
   for (const stage of [1, 2]) {
     if (stage === 2) success(await act('approve', {}))
+    assert.equal((await act('report', body, 0, 'pause-report')).status, 403)
+    await sameReport('pause-report')
     const blocked = await scan(id, 'out', second, 'pause-second')
     assert.equal(blocked.status, 409)
     assert.equal(blocked.response.code, 'TRANSFER_DISCREPANCY_LOCKED')
@@ -337,6 +357,21 @@ test('登记到货差异即暂停同单新扫出，旧回执可重放，驳回�
   assert.deepEqual(await state(id), [{ quantity: 10, deducted_qty: 10, received_qty: 10 }])
   const [[events]] = await q("SELECT COUNT(*) AS n FROM transfer_order_events WHERE transfer_order_id=? AND event_type='TRANSFER_SCAN_OUT'", [id])
   assert.equal(events.n, 2)
+  await sameReport('pause-report')
+  const base = 'transfer.discrepancy.report'
+  const scoped = `${base}.${id}`
+  for (const [key, action] of [['pause-fixed', base], ['pause-scoped', scoped]]) {
+    const [added] = await q(`INSERT INTO operation_requests
+      (request_key,action,user_id,status,response_json,response_message,resource_type,resource_id)
+      SELECT ?,?,user_id,status,response_json,response_message,resource_type,resource_id
+        FROM operation_requests WHERE request_key=? AND action=? AND user_id=? AND status=1 AND resource_id=?`,
+    [suffix + key, action, suffix + 'pause-report', scoped, uid, id])
+    assert.equal(added.affectedRows, 1)
+    await sameReport(key)
+  }
+  const [reports] = await q('SELECT id,reason,responsible_warehouse_id,status FROM transfer_discrepancies WHERE transfer_order_id=?', [id])
+  assert.deepEqual(reports.map(r => [Number(r.id), r.reason, Number(r.responsible_warehouse_id), r.status]),
+    [[report.discrepancyId, body.reason, wh[0], 4]])
 })
 
 test('调拨核销若批准数量与在途箱不符则保留原箱和审批状态，驳回后可正常入库', async () => {
@@ -431,6 +466,13 @@ test('长中文和非 BMP 原因可上报、驳回，24 箱核销重试不重复
   success(await act('reject', { reason: rejectReason }))
   const next = success(await act('report', { reason: '复查缺箱' }, 1, 'multi-recheck'))
   assert.notEqual(next.discrepancyId, first.discrepancyId)
+  // 仍按第一笔登记的完整原因核对，不能用最新记录或被截断的事件摘要。
+  assert.deepEqual(success(await act('report', { reason, responsibleWarehouseId: null }, 1, 'multi-report')), first)
+  for (const changed of ['复查缺箱', reason.slice(0, -2) + '🧾']) {
+    const denied = await act('report', { reason: changed }, 1, 'multi-report')
+    assert.equal(denied.status, 409)
+    assert.equal(denied.response.code, 'REQUEST_BODY_CONFLICT')
+  }
   assert.equal((await act('approve', {}, 1)).status, 403)
   success(await act('approve', {}))
   const execute = device => act('execute', {}, device, 'multi-execute')

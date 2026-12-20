@@ -5,7 +5,7 @@ const AppError = require('../../utils/AppError')
 const { lockStatusRow } = require('../../utils/statusTransition')
 const { scopeFilter, assertInScope } = require('../../utils/warehouseScope')
 const { normalizePagination } = require('../../utils/pagination')
-const { assertQtyPrecision } = require('../../utils/qtyPrecision')
+const { assertQtyPrecision, hasTooManyDecimals } = require('../../utils/qtyPrecision')
 const { roundQty } = require('../../utils/unitConversion')
 const { WT_STATUS } = require('../../constants/warehouseTaskStatus')
 const {
@@ -105,6 +105,18 @@ const BASE_SELECT = `
     LEFT JOIN inventory_checks ic ON ic.id = s.stockcheck_id AND ic.deleted_at IS NULL
 `
 
+// 省略数量表示登记当时的未拣余量。上报后仍能继续拣货，不能再用当前进度补算。
+function matchesShortageReport(data, task, { itemId, shortageQty, reason, remark, userId }) {
+  if (!Number.isSafeInteger(data?.id) || data.id <= 0 || data.taskId !== Number(task.id)
+    || data.warehouseId !== Number(task.warehouse_id) || data.reportedBy !== (userId == null ? null : Number(userId))
+    || data.taskItemId !== Number(itemId) || data.reasonType !== reason || data.remark !== (remark || null)
+    || !Number.isFinite(data.requiredQty) || !Number.isFinite(data.pickedQty)) return false
+
+  const remaining = roundQty(data.requiredQty - data.pickedQty)
+  const qty = shortageQty == null ? remaining : Number(shortageQty)
+  return qty > 0 && !hasTooManyDecimals(qty) && roundQty(qty) === data.shortageQty && data.shortageQty <= remaining
+}
+
 /**
  * PDA 拣货现场登记实物短缺/破损异常：
  * 只落一条待审查记录供仓库负责人核查并转为盘点草稿，不挂起任务、不影响销售单流转。
@@ -130,6 +142,8 @@ async function reportShortage(taskId, {
     })
     assertTaskScope(taskRow, { scopeWarehouseIds, pdaWarehouseId })
 
+    const normalizedReason = Object.prototype.hasOwnProperty.call(REASON_LABEL, reasonType) ? reasonType : 'missing'
+    const trimmedRemark = remark ? String(remark).trim().slice(0, 200) : null
     const requestState = await beginResourceOperationRequest(conn, {
       requestKey,
       action: 'warehouse.shortage-report',
@@ -138,6 +152,11 @@ async function reportShortage(taskId, {
       resourceId: Number(taskId),
     })
     if (requestState.replay) {
+      if (!matchesShortageReport(requestState.responseData, taskRow, {
+        itemId, shortageQty, reason: normalizedReason, remark: trimmedRemark, userId: operator?.userId,
+      })) {
+        throw new AppError('无法确认与原拣货异常的明细、数量、原因和备注一致，请查询原上报结果', 409, 'REQUEST_BODY_CONFLICT')
+      }
       await conn.rollback()
       return requestState.responseData
     }
@@ -166,9 +185,6 @@ async function reportShortage(taskId, {
     if (!(qty > 0) || qty > remaining + 1e-6) {
       throw new AppError(`异常数量须大于 0 且不超过当前未拣余量 ${remaining}`, 400, 'SHORTAGE_QTY_INVALID')
     }
-
-    const normalizedReason = Object.prototype.hasOwnProperty.call(REASON_LABEL, reasonType) ? reasonType : 'missing'
-    const trimmedRemark = remark ? String(remark).trim().slice(0, 200) : null
 
     const [ins] = await conn.query(
       `INSERT INTO warehouse_task_shortages
