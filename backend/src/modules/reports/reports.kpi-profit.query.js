@@ -366,14 +366,15 @@ function kpiSalesQuery(start, end, scopeWarehouseIds, adjustments) {
   const effQty = 'CASE WHEN so.status = 4 THEN soi.quantity ELSE COALESCE(soi.shipped_qty, 0) END'
   const effGross = 'CASE WHEN so.status = 4 THEN soi.amount ELSE ROUND(COALESCE(soi.shipped_qty, 0) * soi.unit_price, 2) END'
   const kitGross = `(SELECT COALESCE(SUM(dg.confirmed_gross), 0) FROM sale_dispatch_groups dg WHERE dg.order_id = so.id AND dg.confirmed_at IS NOT NULL AND dg.active = 1)`
-  const shippedNet = adjusted.earned(`CASE
-    WHEN so.status = 4
-      THEN GREATEST(0, GREATEST(0, so.total_amount) - GREATEST(0, COALESCE(so.discount_amount, 0)))
-    WHEN so.commercial_model = 'kit-v1'
-      THEN GREATEST(0, (${kitGross}) - COALESCE(GREATEST(0, COALESCE(so.discount_amount, 0)) * (${kitGross}) / NULLIF(GREATEST(0, so.total_amount), 0), 0))
-    ELSE GREATEST(0, COALESCE(SUM(${effGross}), 0) - COALESCE(GREATEST(0, COALESCE(so.discount_amount, 0)) * COALESCE(SUM(${effGross}), 0) / NULLIF(GREATEST(0, so.total_amount), 0), 0))
-  END`)
-  const fullNet = adjusted.target('GREATEST(0, GREATEST(0, so.total_amount) - GREATEST(0, COALESCE(so.discount_amount, 0)))')
+  const fullNet = 'GREATEST(0, GREATEST(0, so.total_amount) - GREATEST(0, COALESCE(so.discount_amount, 0)))'
+  const knownNet = adjusted.earned(`CASE WHEN so.status = 4 THEN ${fullNet} END`)
+  // 先按单汇总原始金额，组合确认、销项税和已发毛额各读取一次。
+  // 部分出库的折扣除法保留在最终订单表达式内，以免中间结果落列后截短税额比例。
+  const shippedNet = `COALESCE(x.known_net, CASE
+    WHEN x.commercial_model = 'kit-v1'
+      THEN GREATEST(0, x.kit_gross - COALESCE(x.discount * x.kit_gross / NULLIF(x.gross, 0), 0))
+    ELSE GREATEST(0, x.items_amount - COALESCE(x.discount * x.items_amount / NULLIF(x.gross, 0), 0))
+  END)`
   const rawOutTax = `COALESCE((
     SELECT SUM(fi.tax_amount)
     FROM fin_invoices fi
@@ -381,14 +382,14 @@ function kpiSalesQuery(start, end, scopeWarehouseIds, adjustments) {
       AND fi.status = 1 AND fi.deleted_at IS NULL
   ), 0)`
   const outTax = `CASE
-    WHEN so.status = 4 THEN LEAST(${shippedNet}, ${rawOutTax})
-    ELSE LEAST(${shippedNet}, ROUND(${rawOutTax} * LEAST(1, COALESCE((${shippedNet}) / NULLIF(${fullNet}, 0), 0)), 2))
+    WHEN x.status = 4 THEN LEAST(${shippedNet}, x.raw_output_tax)
+    ELSE LEAST(${shippedNet}, ROUND(x.raw_output_tax * LEAST(1, COALESCE((${shippedNet}) / NULLIF(x.full_net, 0), 0)), 2))
   END`
   const kpiTaxExclRatio = `CASE WHEN (${shippedNet}) > 0 THEN GREATEST(0, (${shippedNet}) - (${outTax})) / (${shippedNet}) ELSE 1 END`
   const retRev = `COALESCE((
     SELECT SUM(sr.total_amount)
     FROM sale_returns sr
-    WHERE sr.sale_order_id = so.id AND sr.status = 3 AND sr.deleted_at IS NULL
+    WHERE sr.sale_order_id = x.id AND sr.status = 3 AND sr.deleted_at IS NULL
   ), 0)`
   const retCost = `COALESCE((
     SELECT SUM(
@@ -406,20 +407,30 @@ function kpiSalesQuery(start, end, scopeWarehouseIds, adjustments) {
     LEFT JOIN product_items p_r ON p_r.id = sri.product_id
     WHERE sr.sale_order_id = so.id AND sr.status = 3 AND sr.deleted_at IS NULL
   ), 0)`
+  // 退货按本单收入比例扣减。保持先生成每单的 DECIMAL 结果，再按月或按仓累计。
   return {
-    sql: `SELECT so.id, so.sale_date, so.warehouse_id, so.warehouse_name,
+    sql: `SELECT x.id, x.sale_date, x.warehouse_id, x.warehouse_name,
             GREATEST(0, (${shippedNet}) - (${outTax}) - ROUND((${retRev}) * (${kpiTaxExclRatio}), 2)) AS gmv,
-            GREATEST(0, COALESCE(SUM((${effQty}) * COALESCE(soi.cost_snapshot, NULLIF(${effCostP}, 0), 0)), 0) - (${retCost})) AS cost,
-            COALESCE(SUM(CASE WHEN (${effQty}) > 0 AND soi.cost_snapshot IS NULL AND (${effCostP}) <> 0
-                              THEN (${effQty}) * (${effCostP}) ELSE 0 END), 0) AS estimated_cost_amount,
-            COALESCE(SUM(CASE WHEN (${effQty}) > 0 AND soi.cost_snapshot IS NULL AND (${effCostP}) = 0 THEN 1 ELSE 0 END), 0) AS missing_cost_line_count
-          FROM sale_orders so
-          INNER JOIN sale_order_items soi ON soi.order_id = so.id
-          INNER JOIN product_items p ON p.id = soi.product_id
-          ${adjusted.sql}
-          WHERE ${saleEligibility}
-            AND so.sale_date >= ? AND so.sale_date < ?${wh.sql}
-          GROUP BY so.id`,
+            x.cost, x.estimated_cost_amount, x.missing_cost_line_count
+          FROM (
+            SELECT so.id, so.sale_date, so.warehouse_id, so.warehouse_name, so.status, so.commercial_model,
+              GREATEST(0, so.total_amount) AS gross,
+              GREATEST(0, COALESCE(so.discount_amount, 0)) AS discount,
+              CASE WHEN so.status = 3 AND so.commercial_model = 'kit-v1' THEN ${kitGross} END AS kit_gross,
+              ${knownNet} AS known_net, ${adjusted.target(fullNet)} AS full_net,
+              ${rawOutTax} AS raw_output_tax, COALESCE(SUM(${effGross}), 0) AS items_amount,
+              GREATEST(0, COALESCE(SUM((${effQty}) * COALESCE(soi.cost_snapshot, NULLIF(${effCostP}, 0), 0)), 0) - (${retCost})) AS cost,
+              COALESCE(SUM(CASE WHEN (${effQty}) > 0 AND soi.cost_snapshot IS NULL AND (${effCostP}) <> 0
+                                THEN (${effQty}) * (${effCostP}) ELSE 0 END), 0) AS estimated_cost_amount,
+              COALESCE(SUM(CASE WHEN (${effQty}) > 0 AND soi.cost_snapshot IS NULL AND (${effCostP}) = 0 THEN 1 ELSE 0 END), 0) AS missing_cost_line_count
+            FROM sale_orders so
+            INNER JOIN sale_order_items soi ON soi.order_id = so.id
+            INNER JOIN product_items p ON p.id = soi.product_id
+            ${adjusted.sql}
+            WHERE ${saleEligibility}
+              AND so.sale_date >= ? AND so.sale_date < ?${wh.sql}
+            GROUP BY so.id
+          ) x`,
     params: [...adjusted.params, start, end, ...wh.params],
   }
 }

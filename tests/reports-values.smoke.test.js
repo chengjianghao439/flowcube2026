@@ -281,10 +281,14 @@ async function verifyProfitAnalysis(ctx, log) {
 
     // 同一商品两行部分出库。折扣除法在计算税率之前不落列，商品分摊则读取已物化的订单净额。
     const fineDay = '2040-06-21'
-    const fineId = await addOrder(31.8517, 0.9911, [[0, 2.5, 25.2778, 0.9901], [0, 1, 6.574, 0]], { date: fineDay, status: 3 })
-    await pool.query(`UPDATE sale_order_items
-      SET unit_price=IF(quantity=2.5,10.1111,6.574), shipped_qty=IF(quantity=2.5,1.25,0.25)
-      WHERE order_id=?`, [fineId])
+    const addFineOrder = async () => {
+      const id = await addOrder(31.8517, 0.9911, [[0, 2.5, 25.2778, 0.9901], [0, 1, 6.574, 0]], { date: fineDay, status: 3 })
+      await pool.query(`UPDATE sale_order_items
+        SET unit_price=IF(quantity=2.5,10.1111,6.574), shipped_qty=IF(quantity=2.5,1.25,0.25)
+        WHERE order_id=?`, [id])
+      return id
+    }
+    const fineId = await addFineOrder()
     const [invoice] = await pool.query(`INSERT INTO fin_invoices
       (company_id,invoice_type,invoice_no,party_name,amount_no_tax,tax_rate,tax_amount,amount_with_tax,invoice_date,status,source_type,source_id,source_no)
       SELECT 1,2,?,customer_name,10,0.13,1.30,11.30,DATE(created_at),1,'sale_order',id,order_no FROM sale_orders WHERE id=?`,
@@ -296,6 +300,25 @@ async function verifyProfitAnalysis(ctx, log) {
       log.assert('商品金额按原订单净额分摊，不带入中间折扣除法的尾数', fine.productRows.length === 1
         && fine.productRows[0].revenue_amount === '13.25566239792500000000'
         && fine.productRows[0].gross_profit === '12.01803739792500000000')
+
+      // 每单折后金额都有未保留的尾数。若直接累加除法余数，汇总末位会从 0 变成 1。
+      const second = await addFineOrder()
+      await pool.query("UPDATE sale_orders SET sale_date='2040-08-01' WHERE id IN (?)", [[fineId, second]])
+      const kpiInput = { period: '2040-08', offsetPeriods: -1, months: 1, scopeWarehouseIds: [a] }
+      const subtotals = []
+      await reportQueries.fetchKpiRows(kpiInput, {
+        async query(sql, values) {
+          const result = await pool.query(sql, values)
+          for (const row of result[0]) if (Number(row.orderCount) === 2 && row.gmv !== undefined) subtotals.push(row)
+          return result
+        },
+      })
+      log.assert('KPI 按单保留分税精度，含税和未开票两笔按原始金额汇总',
+        subtotals.length === 1 && subtotals[0].gmv === '27.091324795850' && subtotals[0].cost === '2.475250')
+      const kpi = await compareKpiReport(log, '两笔部分出库销售按业务月汇总', kpiInput)
+      log.assert('KPI 卡片、趋势、分仓在订单金额汇总后再按分舍入',
+        [kpi.current, kpi.trend[0], kpi.byWarehouse[0]].every(v =>
+          v?.orderCount === 2 && v.gmv === 27.09 && v.grossProfit === 24.62))
     } finally {
       await pool.query("DELETE FROM fin_invoices WHERE id=? AND source_type='sale_order' AND source_id=?", [invoice.insertId, fineId])
     }

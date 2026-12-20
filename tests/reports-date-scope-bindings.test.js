@@ -107,6 +107,37 @@ test('KPI 窗口内含跨年与本期自比只汇总一次销售，窗外只补�
   }
 })
 
+test('KPI 各入口每个销售区间只汇总一次组合金额和销项税，分摊保留订单级精度', async () => {
+  const scope = [7, 8]
+  const input = { period: '2040-02', scopeWarehouseIds: scope, months: 2, offsetPeriods: -2 }
+  for (const [method, ranges] of [
+    ['fetchKpiReportRows', 2], ['fetchKpiRows', 2], ['fetchKpiTrendRows', 1], ['fetchKpiByWarehouseRows', 1],
+  ]) {
+    const { queries, calls } = reportingFixture()
+    await queries[method](input)
+    const sales = calls.filter(c => c.sql.includes('GROUP BY so.id'))
+    assert.equal(sales.length, ranges, method)
+    for (const { sql, params } of sales) {
+      assert.equal(params.length, (sql.match(/\?/g) || []).length)
+      assert.deepEqual({
+        kit: (sql.match(/FROM sale_dispatch_groups dg\b/g) || []).length,
+        tax: (sql.match(/FROM fin_invoices fi\b/g) || []).length,
+        gross: (sql.match(/SUM\(CASE WHEN so\.status = 4 THEN soi\.amount/g) || []).length,
+      }, { kit: 1, tax: 1, gross: 1 }, method)
+      assert.match(sql, /dg\.confirmed_at IS NOT NULL AND dg\.active = 1/)
+      assert.match(sql, /fi\.company_id = 1 AND fi\.invoice_type = 2.*fi\.status = 1 AND fi\.deleted_at IS NULL/s)
+      assert.match(sql, /sr\.status = 3 AND sr\.deleted_at IS NULL/)
+      assert.match(sql, /so\.sale_date >= \? AND so\.sale_date < \?.*si_scope\.warehouse_id NOT IN \(\?\)/s)
+      // 折扣除法不能在订单原始数量汇总时就被截断。退货金额只在本单分摊时读取一次。
+      const basis = sql.slice(sql.indexOf('SELECT so.id, so.sale_date'), sql.indexOf('GROUP BY so.id'))
+      assert.match(basis, /AS items_amount/)
+      assert.doesNotMatch(basis, /\/ NULLIF/)
+      assert.equal((sql.match(/SUM\(sr\.total_amount\)/g) || []).length, 1)
+      assert.match(sql, /SUM\(sr\.total_amount\)[\s\S]+AS gmv[\s\S]+SELECT so\.id, so\.sale_date/)
+    }
+  }
+})
+
 test('KPI 按数据库原始小计各自舍入，区分真实空仓和月小计，保留仅到账月份及完整成本口径', async () => {
   const { queries } = reportingFixture(null, sql => {
     if (sql.includes('WITH ROLLUP')) return [
