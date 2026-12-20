@@ -38,6 +38,7 @@ async function assertWarehouseDeletable(conn, id) {
     'SELECT 1 FROM sale_returns WHERE warehouse_id=? LIMIT 1',
     'SELECT 1 FROM transfer_orders WHERE from_warehouse_id=? OR to_warehouse_id=? LIMIT 1',
     'SELECT 1 FROM inventory_checks WHERE warehouse_id=? LIMIT 1',
+    'SELECT 1 FROM stock_init_batches WHERE warehouse_id=? AND status IN (1, 2, 5, 6) AND deleted_at IS NULL LIMIT 1',
     'SELECT 1 FROM inventory_containers WHERE warehouse_id=? LIMIT 1',
     'SELECT 1 FROM inventory_stock WHERE warehouse_id=? LIMIT 1',
     'SELECT 1 FROM inventory_logs WHERE warehouse_id=? LIMIT 1',

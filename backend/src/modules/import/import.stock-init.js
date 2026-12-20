@@ -172,14 +172,27 @@ async function lockInitItem(conn, batch, itemId, quantities = []) {
   return { item, bookById, verifiedSnapshot, scanRows, scans, formalVersion }
 }
 
+// 调用方已锁住未完成批次，删除仓库时会检查这一引用。这里只排除已删仓，停用仓允许收尾。
+// 续传先锁仓、后锁批次。推进时不反向锁仓，避免与续传和排队删仓形成循环等待。
+async function assertInitWarehousePresent(conn, warehouseId) {
+  const [[warehouse]] = await conn.query('SELECT id FROM inventory_warehouses WHERE id=? AND deleted_at IS NULL', [warehouseId])
+  if (!warehouse) throw new AppError('仓库已删除，期初批次仅可查看或由 ERP 取消', 409, 'STOCK_INIT_WAREHOUSE_DELETED')
+}
+
 async function hydrateBatches(rows) {
   const ids = rows.map(r => Number(r.id))
   const batchById = new Map(rows.map(r => [Number(r.id), r]))
   const itemsByBatch = new Map()
   const scansByItem = new Map()
   const bookContainersByKey = new Map()
+  const existingWarehouses = new Set()
 
   if (ids.length) {
+    const [warehouses] = await pool.query(
+      'SELECT id FROM inventory_warehouses WHERE id IN (?) AND deleted_at IS NULL',
+      [[...new Set(rows.map(r => Number(r.warehouse_id)))]],
+    )
+    for (const w of warehouses) existingWarehouses.add(Number(w.id))
     const [itemRows] = await pool.query(
       `SELECT i.*, p.allow_decimal_qty FROM stock_init_items i
          LEFT JOIN product_items p ON p.id = i.product_id
@@ -308,6 +321,7 @@ async function hydrateBatches(rows) {
       batchNo: r.batch_no,
       warehouseId: Number(r.warehouse_id),
       warehouseName: r.warehouse_name || '',
+      warehouseDeleted: !existingWarehouses.has(Number(r.warehouse_id)),
       mode: r.mode || 'opening',
       status: Number(r.status),
       statusName: BATCH_STATUS_NAME[Number(r.status)] || String(r.status),
@@ -450,6 +464,7 @@ async function verifyInitItem(
     if (![1, 2].includes(Number(batch.status))) {
       throw new AppError('该期初批次当前不在可核实状态（待ERP确认/已确认/已完成批次需先驳回才可重核）', 409)
     }
+    await assertInitWarehousePresent(conn, batch.warehouse_id)
 
     if (typeof expectedFormalVersion !== 'string' || !expectedFormalVersion.trim()) {
       throw new AppError('缺少期初核实版本，请更新 PDA 并刷新明细后重新核实', 409, 'FORMAL_VERSION_REQUIRED')
@@ -804,6 +819,7 @@ async function confirmInitScanBarcode(batchId, scanId, { barcode }, { scopeWareh
     if (![1, 2].includes(Number(batch.status))) {
       throw new AppError('当前批次状态不可复扫确认新建条码', 409)
     }
+    await assertInitWarehousePresent(conn, batch.warehouse_id)
     const [[row]] = await conn.query(
       "SELECT item_id FROM stock_init_scans WHERE id = ? AND batch_id = ? AND entry_type = 'new_container'",
       [scanId, batchId],
@@ -913,6 +929,7 @@ async function requestInitBatchApproval(batchId, operator, { scopeWarehouseIds =
     if (![1, 2].includes(Number(batch.status))) {
       throw new AppError('仅待核实或核实中的期初批次可提交 ERP 确认', 409)
     }
+    await assertInitWarehousePresent(conn, batch.warehouse_id)
 
     const [items] = await conn.query('SELECT * FROM stock_init_items WHERE batch_id = ? ORDER BY id ASC FOR UPDATE', [batchId])
     if (!items.length) throw new AppError('期初批次无明细', 400)
@@ -975,6 +992,7 @@ async function approveInitBatch(batchId, operator, { scopeWarehouseIds = null } 
     if (Number(batch.status) !== 5) {
       throw new AppError('仅待 ERP 确认状态的期初批次可执行确认通过', 409)
     }
+    await assertInitWarehousePresent(conn, batch.warehouse_id)
     const [items] = await conn.query('SELECT * FROM stock_init_items WHERE batch_id = ? ORDER BY id ASC FOR SHARE', [batchId])
     const driftedItems = await findDriftedItemsInTx(conn, batch, items)
     if (driftedItems.length) {
@@ -1028,6 +1046,7 @@ async function rejectInitBatch(batchId, { reason = null } = {}, _operator, { sco
     if (Number(batch.status) !== 5) {
       throw new AppError('仅待 ERP 确认状态的期初批次可驳回重核', 409)
     }
+    await assertInitWarehousePresent(conn, batch.warehouse_id)
     const [items] = await conn.query('SELECT * FROM stock_init_items WHERE batch_id = ? ORDER BY id ASC FOR UPDATE', [batchId])
     const driftedItems = await findDriftedItemsInTx(conn, batch, items)
     if (driftedItems.length) {
@@ -1076,6 +1095,7 @@ async function revokeInitBatchApproval(batchId, { reason = null } = {}, _operato
     if (Number(batch.status) !== 6) {
       throw new AppError('仅 ERP 已确认待落账状态的期初批次可撤回批准并退回重核', 409)
     }
+    await assertInitWarehousePresent(conn, batch.warehouse_id)
     const [items] = await conn.query('SELECT * FROM stock_init_items WHERE batch_id = ? ORDER BY id ASC FOR UPDATE', [batchId])
     const driftedItems = await findDriftedItemsInTx(conn, batch, items)
     if (driftedItems.length) {
@@ -1152,6 +1172,7 @@ async function completeInitBatch(batchId, operator, { requestKey, scopeWarehouse
         'STOCK_INIT_APPROVAL_REQUIRED',
       )
     }
+    await assertInitWarehousePresent(conn, batch.warehouse_id)
 
     const [items] = await conn.query('SELECT * FROM stock_init_items WHERE batch_id = ? ORDER BY id ASC FOR UPDATE', [batchId])
     if (!items.length) throw new AppError('期初批次无明细', 400)

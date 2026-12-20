@@ -317,7 +317,7 @@ async function importSingleStockRow({
     }
 
     const [[warehouse]] = await connection.query(
-      'SELECT id, name FROM inventory_warehouses WHERE id=? AND deleted_at IS NULL AND is_active=1',
+      'SELECT id, name FROM inventory_warehouses WHERE id=? AND deleted_at IS NULL AND is_active=1 FOR SHARE',
       [+warehouseId],
     )
     if (!warehouse) {

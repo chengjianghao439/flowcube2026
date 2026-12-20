@@ -127,6 +127,7 @@ function deletionFixture(kind, { reference, pending = false, missing = false, fa
     if (table) {
       events.push(table)
       if (table === 'sale_order_items') assert.match(sql, /WHERE warehouse_id=\? LIMIT 1/)
+      if (table === 'stock_init_batches') assert.match(sql, /WHERE warehouse_id=\? AND status IN \(1, 2, 5, 6\) AND deleted_at IS NULL LIMIT 1$/)
       if (kind === 'suppliers') {
         if (table === 'payment_records' || table === 'payment_receipts') assert.match(sql, / WHERE type=1 AND party_id=\? LIMIT 1$/)
         else if (table === 'kit_definitions' || table === 'product_items') assert.match(sql, / WHERE supplier_id=\? AND deleted_at IS NULL LIMIT 1$/)
@@ -156,9 +157,9 @@ function deletionFixture(kind, { reference, pending = false, missing = false, fa
 
 for (const [kind, reference] of [
   ['customers', 'sale_orders'], ['suppliers', 'purchase_orders'], ['warehouses', 'sale_orders'],
-  ['warehouses', 'sale_order_items'], ['warehouses', 'purchase_orders'],
+  ['warehouses', 'sale_order_items'], ['warehouses', 'purchase_orders'], ['warehouses', 'stock_init_batches'],
 ]) {
-  test(kind + ' 删除等待前笔草稿提交后能看到 ' + reference + ' 引用', async () => {
+  test(kind + ' 删除等待前笔业务提交后能看到 ' + reference + ' 引用', async () => {
     const f = deletionFixture(kind, { reference, pending: true })
     await assert.rejects(f.remove(), e => e.statusCode === 409 && /禁止删除/.test(e.message))
     assert.deepEqual(f.events.slice(0, 2), ['begin', 'lock'])
