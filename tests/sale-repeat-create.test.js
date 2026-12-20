@@ -72,6 +72,122 @@ test('创建opt-in只读header，不信body冒充，原key/operator/scope保留'
   }
 })
 const realScope = load('utils/warehouseScope.js', { '../config/db': {}, './AppError': AppError })
+
+// 模拟同一事务的旧快照仍显示启用，锁定读才返回主档现值。真实并发另用隔离库验证。
+function draftMasterFixture({ disabled, replay = false } = {}) {
+  const reads = [], writes = [], events = []
+  const order = { id: 81, warehouse_id: 8, status: 1 }
+  const conn = {
+    async beginTransaction() { events.push('begin') },
+    async rollback() { events.push('rollback') },
+    release() { events.push('release') },
+    async query(sql, params) {
+      const shared = /\bFOR SHARE\s*$/.test(sql)
+      const master = (kind, id, name) => {
+        reads.push({ kind, shared })
+        return { id, name: shared ? name : '旧' + name, is_active: shared && disabled === kind ? 0 : 1 }
+      }
+      if (sql.includes('FROM sale_customers')) {
+        assert.deepEqual([...params], [4])
+        return [[master('customer', 4, '客户')]]
+      }
+      if (sql.includes('FROM inventory_warehouses')) {
+        assert.deepEqual([...params[0]], [8, 9])
+        if (shared) assert.match(sql, /ORDER BY id FOR SHARE$/)
+        return [[master('head', 8, '主仓'), master('line', 9, '行仓')]]
+      }
+      if (sql.includes('FROM product_items')) return [[{ ...master('product', 11, '商品'), code: 'P11', unit: '件' }]]
+      if (sql.includes('FROM carriers')) {
+        assert.deepEqual([...params], [12])
+        return [[master('carrier', 12, '承运商')]]
+      }
+      if (sql.startsWith('SELECT * FROM sale_order_items')) return [[]]
+      if (/^(INSERT INTO|UPDATE|DELETE FROM) sale_order/.test(sql)) {
+        writes.push({ sql, params })
+        return [{ insertId: 81 }]
+      }
+      throw Error('未建模的销售查询 ' + sql)
+    },
+  }
+  const noop = () => {}
+  const adjustment = (_id, body, helpers) => helpers.hydrateSaleInput(conn, body)
+  const svc = load('modules/sale/sale.service.js', {
+    '../../config/db': { pool: { getConnection: async () => conn } },
+    '../../utils/AppError': AppError,
+    '../../utils/cashMoney': require('../backend/src/utils/cashMoney'),
+    '../../utils/warehouseScope': realScope,
+    '../../utils/statusTransition': { lockStatusRow: async () => order },
+    '../../constants/documentStatusRules': require('../backend/src/constants/documentStatusRules'),
+    '../../constants/settlementType': require('../backend/src/constants/settlementType'),
+    '../../utils/operationRequest': {
+      beginCreationOperationRequest: async () => ({ replay }),
+      completeOperationRequest: async () => events.push('receipt'),
+    },
+    '../../utils/codeGenerator': { generateDailyCode: async () => 'S81' },
+    '../fulfillment/fulfillment.refresh': { captureDimensions: noop, commitFulfillment: async () => events.push('commit') },
+    '../fulfillment/fulfillment.sale-items': { snapshotItemCommitments: noop, restoreItemCommitments: noop },
+    '../document-activity/document-change-audit': {
+      normalizeReason: noop, assertChangeRequest: noop, bindChangeRequest: noop, captureSaleSnapshot: noop, appendChangeAudit: noop,
+    },
+    '../disposal/disposal.handling.target-guards': { readLink: noop, assertEditable: noop, assertSaleItems: noop },
+    '../logistics/shipping-products': require('../backend/src/modules/logistics/shipping-products'),
+    './sale.commercial-store': { ...require('../backend/src/modules/sale/sale.edit-baseline'), assertRequestKey: noop },
+    './sale.edit-baseline': require('../backend/src/modules/sale/sale.edit-baseline'),
+    './sale.contracts': require('../backend/src/modules/sale/sale.contracts'),
+    './sale.shipping-quantity': require('../backend/src/modules/sale/sale.shipping-quantity'),
+    './sale.items': require('../backend/src/modules/sale/sale.items'),
+    './sale.events': require('../backend/src/modules/sale/sale.events'),
+    './sale.adjust-command': { requestAdjustment: adjustment },
+    './sale.adjustment-requests': { submitAdjustmentRequest: adjustment },
+  })
+  const body = { ...input, carrierId: 12, items: [{ productId: 11, warehouseId: 9, quantity: 2, unitPrice: 1.2345 }] }
+  return { save: method => method === 'create' ? svc.create(body) : svc[method](81, body), reads, writes, events }
+}
+
+for (const method of ['create', 'update']) {
+  for (const [kind, message] of [
+    ['customer', /客户已停用/], ['head', /仓库「主仓」已停用/], ['line', /仓库「行仓」已停用/],
+    ['product', /商品「商品」已停用/], ['carrier', /承运商「承运商」已停用/],
+  ]) {
+    test('销售草稿 ' + method + ' 旧快照启用但 ' + kind + ' 现已停用时不写单', async () => {
+      const f = draftMasterFixture({ disabled: kind })
+      await assert.rejects(f.save(method), e => e.statusCode === 400 && message.test(e.message))
+      assert.ok(f.reads.some(x => x.kind === kind && x.shared))
+      if (kind === 'customer') assert.deepEqual(f.reads, [{ kind: 'customer', shared: true }])
+      assert.deepEqual(f.writes, [])
+      assert.deepEqual(f.events, ['begin', 'rollback', 'release'])
+    })
+  }
+  test('销售草稿 ' + method + ' 按顺序锁定当前主档，使用最新名称并保留单价和行额', async () => {
+    const f = draftMasterFixture()
+    await f.save(method)
+    assert.deepEqual(f.reads.map(x => x.kind), ['customer', 'head', 'line', 'product', 'carrier'])
+    assert.ok(f.reads.every(x => x.shared))
+    const header = f.writes[0].params
+    assert.equal(header[method === 'create' ? 2 : 1], '客户')
+    assert.equal(header[method === 'create' ? 4 : 3], '主仓')
+    assert.equal(header[method === 'create' ? 10 : 9], '承运商')
+    const row = f.writes.find(x => x.sql.startsWith('INSERT INTO sale_order_items')).params[0][0]
+    assert.equal(row[2], '行仓')
+    assert.equal(row[5], '商品')
+    assert.equal(row[14], 1.2345)
+    assert.equal(row[15], 2.47)
+    assert.deepEqual(f.events, ['begin', 'receipt', 'commit', 'release'])
+  })
+}
+test('草稿编辑旧回执不重新校验客户，执行期与审批改单不提前取得客户共享锁', async () => {
+  const prior = draftMasterFixture({ disabled: 'customer', replay: true })
+  await prior.save('update')
+  assert.deepEqual(prior.reads, [])
+  assert.deepEqual(prior.writes, [])
+  assert.deepEqual(prior.events, ['begin', 'rollback', 'release'])
+  for (const method of ['requestAdjustment', 'submitAdjustmentRequest']) {
+    const f = draftMasterFixture()
+    await f.save(method)
+    assert.deepEqual(f.reads.filter(x => x.shared).map(x => x.kind), ['product'])
+  }
+})
+
 test('普通create同原载荷重放核已存头仓及全部行当前scope，不新建订单', async () => {
   const original = { ...input, repeatCreate: true, items: [{ productId: 11, quantity: 1, warehouseId: 9 }] }
   const allowed = creation({ replay: true, storedReplay: true })

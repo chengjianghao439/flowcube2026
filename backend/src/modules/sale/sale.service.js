@@ -119,10 +119,12 @@ function assertNoDuplicateSaleItemLines(items, fallbackWarehouseId) {
   }
 }
 
-async function hydrateSaleInput(conn, { customerId, warehouseId, carrierId = null, shippingProduct = null, items, scopeWarehouseIds }) {
+async function hydrateSaleInput(conn, { customerId, warehouseId, carrierId = null, shippingProduct = null, items, scopeWarehouseIds }, { lockDraftMasters = false } = {}) {
   assertInScope(scopeWarehouseIds, warehouseId, '销售单')
+  // 建单和草稿编辑用当前读，直到保存结束才允许并发停用。执行期改单另有授信排他锁，不能在此提前取得客户共享锁。
+  const draftLock = lockDraftMasters ? ' FOR SHARE' : ''
   const [[customer]] = await conn.query(
-    'SELECT id, name, is_active FROM sale_customers WHERE id=? AND deleted_at IS NULL',
+    'SELECT id, name, is_active FROM sale_customers WHERE id=? AND deleted_at IS NULL' + draftLock,
     [customerId],
   )
   if (!customer) throw new AppError('客户不存在', 404)
@@ -130,7 +132,7 @@ async function hydrateSaleInput(conn, { customerId, warehouseId, carrierId = nul
 
   const warehouseIds = [...new Set([warehouseId, ...items.map(item => item.warehouseId || warehouseId)].map(Number))]
   const [warehouses] = await conn.query(
-    'SELECT id, name, is_active FROM inventory_warehouses WHERE id IN (?) AND deleted_at IS NULL',
+    'SELECT id, name, is_active FROM inventory_warehouses WHERE id IN (?) AND deleted_at IS NULL' + (lockDraftMasters ? ' ORDER BY id FOR SHARE' : ''),
     [warehouseIds],
   )
   const warehouseById = new Map(warehouses.map(row => [Number(row.id), row]))
@@ -152,7 +154,7 @@ async function hydrateSaleInput(conn, { customerId, warehouseId, carrierId = nul
   let product = null
   if (carrierId != null) {
     const [[carrierRow]] = await conn.query(
-      'SELECT id, name, is_active, platform_code, shipping_product FROM carriers WHERE id = ? AND deleted_at IS NULL',
+      'SELECT id, name, is_active, platform_code, shipping_product FROM carriers WHERE id = ? AND deleted_at IS NULL' + draftLock,
       [Number(carrierId)],
     )
     if (!carrierRow) throw new AppError('承运商不存在', 404)
@@ -382,7 +384,7 @@ async function create({ customerId, warehouseId, remark, isUrgent = false,
     }
     const commercial = commercialModel === 'kit-v1' ? await commercialResolver.resolve(conn,{customerId,warehouseId,commercialGroups,scopeWarehouseIds}) : null
     if (commercial) items=commercial.items
-    const hydrated = await hydrateSaleInput(conn, { customerId, warehouseId, carrierId, shippingProduct, items, scopeWarehouseIds })
+    const hydrated = await hydrateSaleInput(conn, { customerId, warehouseId, carrierId, shippingProduct, items, scopeWarehouseIds }, { lockDraftMasters: true })
     const customerName = hydrated.customerName
     const warehouseName = hydrated.warehouseName
     carrier = hydrated.carrier
@@ -458,7 +460,7 @@ async function update(id, { customerId, warehouseId, remark, isUrgent,
     const commercial = commercialModel === 'kit-v1' ? await commercialResolver.resolve(conn,{customerId,warehouseId,commercialGroups,scopeWarehouseIds},await commercialStore.loadGroups(conn,id,{lock:true})) : null
     if (commercial) items=commercial.items
     if (!items || !items.length) throw new AppError('至少需要一条商品明细', 400)
-    const hydrated = await hydrateSaleInput(conn, { customerId, warehouseId, carrierId, shippingProduct, items, scopeWarehouseIds })
+    const hydrated = await hydrateSaleInput(conn, { customerId, warehouseId, carrierId, shippingProduct, items, scopeWarehouseIds }, { lockDraftMasters: true })
     const customerName = hydrated.customerName
     const warehouseName = hydrated.warehouseName
     carrier = hydrated.carrier
