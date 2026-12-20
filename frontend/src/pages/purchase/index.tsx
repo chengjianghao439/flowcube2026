@@ -2,7 +2,7 @@ import { useWorkspaceSearchParams } from '@/hooks/useWorkspaceSearchParams'
 import { money } from '@/lib/format'
 import { PURCHASE_STATUS_NAME } from '@/generated/status'
 import { OrderStatusFilter } from '@/components/shared/OrderStatusFilter'
-import { useEffect, useId, useMemo, useState } from 'react'
+import { memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { QueryChips } from '@/components/shared/QueryChips'
 import PageHeader from '@/components/shared/PageHeader'
@@ -36,10 +36,27 @@ const STATUS_LABELS: Record<string, string> = PURCHASE_STATUS_NAME
 /** 首次打开采购页时默认筛选的天数窗口（最近一周） */
 const DEFAULT_RANGE_DAYS = 7
 
+type PurchaseListProps = {
+  searchParams: URLSearchParams
+  navigate: (path: string) => void
+  setSearchParams: ReturnType<typeof useWorkspaceSearchParams>[1]
+}
+
 export default function PurchasePage() {
-  const navigate   = useNavigate()
+  const navigate = useNavigate()
   const [searchParams, setSearchParams] = useWorkspaceSearchParams()
-  const { addTab } = useWorkspaceStore()
+  // 其他标签跳转也会更新 Router。只把本页筛选变化传给列表，点击时仍使用最新路由操作。
+  const router = useRef({ navigate, setSearchParams })
+  useLayoutEffect(() => { router.current = { navigate, setSearchParams } }, [navigate, setSearchParams])
+  const actions = useMemo(() => ({
+    navigate: (path: string) => router.current.navigate(path),
+    setSearchParams: (...args: Parameters<typeof setSearchParams>) => router.current.setSearchParams(...args),
+  }), [])
+  return <PurchaseList searchParams={searchParams} {...actions} />
+}
+
+const PurchaseList = memo(function PurchaseList({ searchParams, navigate, setSearchParams }: PurchaseListProps) {
+  const addTab = useWorkspaceStore(state => state.addTab)
 
   const [queryOpen, setQueryOpen] = useState(false)
   // 到货看板"逾期未到"跳转筛选：草稿/已确认且预计到货日已过
@@ -476,4 +493,4 @@ export default function PurchasePage() {
       </Dialog>
     </div>
   )
-}
+})
