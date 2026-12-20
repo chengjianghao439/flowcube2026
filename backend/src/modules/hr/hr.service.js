@@ -402,7 +402,10 @@ async function accruePayroll(id, operator, companyId = 1) {
     const gross = Number(payroll.total_gross)
     const sc = Number(payroll.total_social_company)
     const sp = round2(lines.reduce((sum, line) => sum + Number(line.social_personal), 0))
-    await conn.query('UPDATE hr_payrolls SET accrued_at=NOW() WHERE id=?', [Number(id)])
+    await conn.query(
+      'UPDATE hr_payrolls SET accrued_at=COALESCE(accrued_at, NOW()) WHERE id=? AND company_id=?',
+      [Number(id), cid],
+    )
     await conn.commit()
     return { id: Number(id), period, accrueDate, accrualVoucherId: null, gross, socialCompany: sc, socialPersonal: sp }
   } catch (e) { await conn.rollback(); throw e } finally { conn.release() }
