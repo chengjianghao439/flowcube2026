@@ -21,7 +21,6 @@
 const assert = require('node:assert/strict')
 const ExcelJS = require('../backend/node_modules/exceljs')
 const {
-  createLogger,
   prepareSmokeContext,
   dbQuery,
   login,
@@ -184,6 +183,69 @@ async function createBoundPdaHeaders(pool, warehouseId, label, userId) {
     userId,
   })
   return (extra = {}) => ({ 'X-Client': 'pda', 'X-PDA-Session': sess.sessionToken, ...extra })
+}
+
+async function assertInitVerifyReceipts(ctx, token, key, original, body) {
+  const { http, pool, pdaHeaders } = ctx
+  const { batchId, itemId } = original
+  const action = 'stock_init.verify'
+  const scoped = `${action}.${itemId}`
+  const url = `/api/import/stock-batches/${batchId}/items/${itemId}/verify`
+  const post = (k, json) => http.post(url, {
+    token, headers: { ...pdaHeaders(), 'X-Request-Key': k }, json,
+  })
+  const conflict = async (k, json) => {
+    const r = await post(k, json)
+    assert.equal(r.status, 409, '不能把不同核实内容或无法核实的旧回执当作本次保存成功')
+    assert.equal(r.data.code, 'REQUEST_BODY_CONFLICT')
+    assert.ok(r.data.data == null)
+  }
+  const count = body.existingScans[0]
+  const label = body.newContainers[0]
+  const redistributed = {
+    existingScans: [{ ...count, qty: count.qty - 1 }],
+    newContainers: [{ ...label, qty: label.qty + 1 }],
+  }
+  await conflict(key, redistributed)
+  await conflict(key, { ...body, existingScans: [{ ...count, qty: count.qty + 0.001 }] })
+  await conflict(key, { ...body, existingScans: [{ ...count, reverified: true }] })
+  await conflict(key, { ...body, newContainers: [{ ...label, qty: 1 }, { ...label, qty: 1 }] })
+  await conflict(key, { ...body, keepScanIds: [] })
+  await conflict(key, { ...body, existingScans: [], missingScans: [{ containerId: count.containerId, reason: '实物缺失' }] })
+  await conflict(key, { confirmZero: true, zeroReason: '现场重新核对' })
+
+  // 仅在本测试库复制成功结果。总量和建标清单不足以证明原有每箱实盘数、缺失原因与保留方式。
+  const fixedKey = randomRef('init-fixed')
+  const scopedKey = randomRef('init-scoped')
+  const copied = await dbQuery(pool, `INSERT INTO operation_requests
+    (request_key, action, user_id, status, response_json, response_message, resource_type, resource_id, request_fingerprint)
+    SELECT c.k, c.act, r.user_id, r.status, r.response_json, r.response_message, r.resource_type, r.resource_id, NULL
+      FROM operation_requests r CROSS JOIN (SELECT ? AS k, ? AS act UNION ALL SELECT ?, ?) c
+     WHERE r.request_key=? AND r.action=? AND r.status=1 AND r.resource_id=? AND r.request_fingerprint IS NOT NULL`,
+  [fixedKey, action, scopedKey, scoped, key, scoped, itemId])
+  assert.equal(copied.affectedRows, 2)
+  for (const k of [key, fixedKey, scopedKey]) {
+    if (k !== key) {
+      await conflict(k, body)
+      await conflict(k, redistributed)
+    }
+    for (const query of [action, scoped]) {
+      const found = await http.get(`/api/system/request-status/${k}?action=${query}`, { token, headers: pdaHeaders() })
+      assert.equal(found.status, 200)
+      const receipt = found.data.data
+      assert.equal(receipt.status, 'success')
+      assert.equal(receipt.resourceType, 'stock_init_item')
+      assert.equal(receipt.resourceId, itemId)
+      assert.deepEqual(receipt.data, original)
+    }
+  }
+  const retry = await post(key, {
+    ...body, confirmZero: false, zeroReason: null, missingScans: [],
+    existingScans: [{ ...count, qty: 6.000000000000001 }],
+    newContainers: [{ ...label, qty: 2.0000000000000004 }],
+  })
+  assert.equal(retry.status, 200)
+  assert.deepEqual(retry.data.data, original)
 }
 
 async function run() {
@@ -898,6 +960,10 @@ async function run() {
       })
       assert.equal(wrongBatch.status, 409, '同键回执不能跨批次读取')
       assert.equal(wrongBatch.data.code, 'STOCK_INIT_BATCH_MISMATCH')
+      await assertInitVerifyReceipts(ctx, token, verifyKey, vOk1.data.data, {
+        existingScans: [{ containerId: Number(boxA.id), qty: 6 }],
+        newContainers: [{ locationId: location.id, qty: 2 }],
+      })
 
       // 关键 P0 场景：在核实完成后、落账之前，另行上架一个新箱 B（4 件）
       const { containers: [boxB] } = await seedStockViaInbound(ctx, token, {

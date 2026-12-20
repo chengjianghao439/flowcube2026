@@ -1,7 +1,7 @@
 const { createHash } = require('node:crypto')
 const { pool } = require('../../config/db')
 const AppError = require('../../utils/AppError')
-const { assertQtyPrecision, assertQtyScale } = require('../../utils/qtyPrecision')
+const { assertQtyPrecision, assertQtyScale, hasTooManyDecimals } = require('../../utils/qtyPrecision')
 const { roundQty } = require('../../utils/unitConversion')
 const { scopeFilter, assertInScope } = require('../../utils/warehouseScope')
 const { lockStatusRow, compareAndSetStatus } = require('../../utils/statusTransition')
@@ -406,6 +406,49 @@ async function cancelInitBatch(id, scopeWarehouseIds = null) {
   }
 }
 
+function assertVerifyBatch(recordedId, batchId) {
+  if (Number(recordedId) !== Number(batchId)) {
+    throw new AppError('期初核实明细不属于此批次', 409, 'STOCK_INIT_BATCH_MISMATCH')
+  }
+}
+
+function zeroReasonText(reason) {
+  return (String(reason || '').trim() || '现场确认零实盘（整商品无实物）').slice(0, 300)
+}
+
+async function beginVerifyRequest(conn, {
+  requestKey, userId, batchId, itemId, existingScans, missingScans, newContainers, keepScanIds, confirmZero, zeroReason,
+}) {
+  if (typeof requestKey !== 'string' || !requestKey.trim()) return null
+  // 正式版本只约束首次保存。逐箱顺序和复核声明有意义。仅消除合法数量的浮点尾差。
+  const quantity = value => hasTooManyDecimals(value) ? Number(value) : roundQty(value)
+  const body = {
+    batchId: Number(batchId),
+    itemId: Number(itemId),
+    existingScans: existingScans.map(s => [Number(s.containerId), quantity(s.qty), Boolean(s.reverified)]),
+    missingScans: missingScans.map(s => [Number(s.containerId), String(s.reason || '').trim().slice(0, 300), Boolean(s.reverified)]),
+    newContainers: newContainers.map(n => [Number(n.locationId), quantity(n.qty)]),
+    // 缺省按原库位和数量自动匹配。显式传入时按集合保留，空数组表示不保留。
+    keepScanIds: Array.isArray(keepScanIds) ? [...new Set(keepScanIds.map(Number))].sort((a, b) => a - b) : null,
+    confirmZero: Boolean(confirmZero),
+    zeroReason: confirmZero ? zeroReasonText(zeroReason) : null,
+  }
+  try {
+    return await beginResourceOperationRequest(conn, {
+      requestKey, action: 'stock_init.verify', userId, resourceType: 'stock_init_item', resourceId: itemId,
+      // 旧回执只有总量与建标结果，后续重核会替换原扫描行。无摘要仅允许查询原结果。
+      intent: { body },
+    })
+  } catch (error) {
+    // 原键跨批且同时改了内容时，仍优先提示批次不符。只读不可变的归属，不能用当前实盘反推原请求。
+    if (error.code === 'REQUEST_BODY_CONFLICT') {
+      const [[item]] = await conn.query('SELECT batch_id FROM stock_init_items WHERE id = ?', [itemId])
+      if (item) assertVerifyBatch(item.batch_id, batchId)
+    }
+    throw error
+  }
+}
+
 /**
  * PDA 按商品逐箱核实期初/导入盘差：
  * - existingScans: 扫描已有在库箱码（[{ containerId, qty }]）
@@ -445,19 +488,12 @@ async function verifyInitItem(
     if (Number(pdaWarehouseId) !== Number(batch.warehouse_id)) {
       throw new AppError('当前 PDA 设备绑定仓库与期初批次仓库不一致', 403, 'PDA_WAREHOUSE_MISMATCH')
     }
-    const requestState = (typeof requestKey === 'string' && requestKey.trim())
-      ? await beginResourceOperationRequest(conn, {
-        requestKey,
-        action: 'stock_init.verify',
-        userId: operator?.userId ?? null,
-        resourceType: 'stock_init_item',
-        resourceId: itemId,
-      })
-      : null
+    const requestState = await beginVerifyRequest(conn, {
+      requestKey, userId: operator?.userId ?? null, batchId, itemId,
+      existingScans, missingScans, newContainers, keepScanIds, confirmZero, zeroReason,
+    })
     if (requestState?.replay) {
-      if (Number(requestState.responseData?.batchId) !== Number(batchId)) {
-        throw new AppError('期初核实明细不属于此批次', 409, 'STOCK_INIT_BATCH_MISMATCH')
-      }
+      assertVerifyBatch(requestState.responseData?.batchId, batchId)
       await conn.commit()
       return requestState.responseData
     }
@@ -558,9 +594,9 @@ async function verifyInitItem(
     // 逐箱防漏扫校验：本仓每只未锁定在库箱都必须被明确处置（扫码或显式登记缺失），绝不允许漏扫静默清零
     const finalMissingList = [...normalizedMissing]
     if (confirmZero && verifiedSnapshot.length > 0) {
-      const zReason = String(zeroReason || '').trim() || '现场确认零实盘（整商品无实物）'
+      const zReason = zeroReasonText(zeroReason)
       for (const snap of verifiedSnapshot) {
-        finalMissingList.push({ containerId: snap.containerId, reason: zReason.slice(0, 300) })
+        finalMissingList.push({ containerId: snap.containerId, reason: zReason })
       }
     } else if (verifiedSnapshot.length > 0) {
       const accountedSet = new Set([
