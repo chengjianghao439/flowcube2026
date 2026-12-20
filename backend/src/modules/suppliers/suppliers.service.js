@@ -43,6 +43,9 @@ async function assertSupplierDeletable(conn, id) {
     { sql: 'SELECT 1 FROM procurement_plan_items WHERE supplier_id=? LIMIT 1', label: '采购计划明细' },
     { sql: 'SELECT 1 FROM supplier_product_purchase_policies WHERE supplier_id=? LIMIT 1', label: '供应商采购包装策略' },
     { sql: 'SELECT 1 FROM inventory_logs WHERE supplier_id=? LIMIT 1', label: '库存流水' },
+    { sql: 'SELECT 1 FROM payment_records WHERE type=1 AND party_id=? LIMIT 1', label: '应付账款' },
+    { sql: 'SELECT 1 FROM payment_receipts WHERE type=1 AND party_id=? LIMIT 1', label: '供应商付款单' },
+    { sql: 'SELECT 1 FROM kit_definitions WHERE supplier_id=? AND deleted_at IS NULL LIMIT 1', label: '套件' },
   ]
   for (const check of checks) {
     const [rows] = await conn.query(check.sql, [id])

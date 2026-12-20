@@ -127,6 +127,11 @@ function deletionFixture(kind, { reference, pending = false, missing = false, fa
     if (table) {
       events.push(table)
       if (table === 'sale_order_items') assert.match(sql, /WHERE warehouse_id=\? LIMIT 1/)
+      if (kind === 'suppliers') {
+        if (table === 'payment_records' || table === 'payment_receipts') assert.match(sql, / WHERE type=1 AND party_id=\? LIMIT 1$/)
+        else if (table === 'kit_definitions' || table === 'product_items') assert.match(sql, / WHERE supplier_id=\? AND deleted_at IS NULL LIMIT 1$/)
+        else assert.match(sql, / WHERE supplier_id=\? LIMIT 1$/)
+      }
       return [table === reference && (!pending || locked && inTransaction) ? [{ found: 1 }] : []]
     }
     assert.ok(sql.startsWith('UPDATE ' + master + ' SET deleted_at'))
@@ -179,6 +184,23 @@ for (const kind of ['customers', 'suppliers', 'warehouses']) {
     const failed = deletionFixture(kind, { failWrite: true })
     await assert.rejects(failed.remove(), /模拟写入失败/)
     assert.deepEqual(failed.events.slice(-3), ['write', 'rollback', 'release'])
+  })
+}
+
+// 归属按供应商编号判断。已结清的应付或付款、已停用但未删除的套件也保留引用。
+for (const [reference, reason] of [
+  ['product_items', '商品默认供应商'], ['purchase_orders', '采购订单'],
+  ['purchase_returns', '采购退货单'], ['supplier_refund_orders', '供应商退款单'],
+  ['procurement_plan_items', '采购计划明细'], ['supplier_product_purchase_policies', '供应商采购包装策略'],
+  ['inventory_logs', '库存流水'], ['payment_records', '应付账款'],
+  ['payment_receipts', '付款'], ['kit_definitions', '套件'],
+]) {
+  test('供应商删除在主档锁内检查 ' + reference + ' 的最新引用', async () => {
+    const f = deletionFixture('suppliers', { reference, pending: true })
+    await assert.rejects(f.remove(), e => e.statusCode === 409 && e.message.includes(reason) && e.message.includes('请改为停用'))
+    assert.deepEqual(f.events.slice(0, 2), ['begin', 'lock'])
+    assert.deepEqual(f.events.slice(-3), [reference, 'rollback', 'release'])
+    assert.ok(!f.events.includes('write') && !f.events.includes('outside'))
   })
 }
 
