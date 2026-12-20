@@ -2,7 +2,7 @@
 // 负责权限复核、仓域复核、预检与新鲜度哈希、稳定 X-Request-Key 幂等执行、RESULT_UNKNOWN 断网回执恢复与写后回查。
 import { config } from './config.js';
 import { checkToolAuthorization, denialReply, isWarehouseInActorScope } from './perms.js';
-import { extractWarehouseIdsDeep, redactSensitiveText, redactSensitiveValue, stableStringify } from './guards.js';
+import { computePreflightHash, extractWarehouseIdsDeep, redactSensitiveText, redactSensitiveValue, stableStringify } from './guards.js';
 import { assertToolActionAuthorized } from './tools/action-permissions.js';
 
 const failure = (status, code, message, extra = {}) => Object.assign(new Error(message), { status, code, ...extra });
@@ -92,6 +92,61 @@ function previewWithRepeatWarning(preview, repeated) {
       title: '本批有内容相同的操作',
       detail: '这些卡片会分别提交。只需办理一次时，请取消多余的卡片。',
     }],
+  };
+}
+
+// 旧版摘要只用于解释这一次刷新。是否允许执行仍由原版本、权限和预检闸门决定。
+function matchesFormerPreview(proposal, fresh) {
+  if (!proposal.preflightHash || !fresh.payload) return false;
+  switch (proposal.toolName) {
+    case 'sale.create_draft':
+    case 'purchase.create_draft':
+      return Number.isSafeInteger(fresh.preview?.totalCents) &&
+        proposal.preflightHash === computePreflightHash({ payload: fresh.payload, totalCents: fresh.preview.totalCents });
+    case 'transfer.create_draft':
+    case 'expense.create_draft':
+      return proposal.preflightHash === computePreflightHash(fresh.payload);
+    default:
+      return false;
+  }
+}
+
+function changedPreviewFields(before, after) {
+  const changes = new Set();
+  const different = (a, b) => Number.isFinite(a) && Number.isFinite(b) && a !== b;
+  const previousRows = before?.table?.rows;
+  const rows = after?.table?.rows;
+  if (Array.isArray(previousRows) && Array.isArray(rows)) {
+    rows.forEach((row, index) => {
+      const previous = previousRows[index];
+      if (!previous?.productId || previous.productId !== row?.productId || previous.itemId !== row.itemId) return;
+      if (previous.unit && previous.unit === row.unit && different(previous.unitPrice, row.unitPrice)) changes.add('商品单价');
+      if (previous.warehouseId && previous.warehouseId === row.warehouseId && different(previous.availableQty, row.availableQty)) changes.add('可用量');
+      if (previous.productName && row.productName && previous.productName !== row.productName) changes.add('商品名称');
+    });
+  }
+  if (different(before?.totalCents, after?.totalCents)) changes.add('总额');
+  const carrierInfo = preview => Array.isArray(preview?.summaryFields)
+    ? preview.summaryFields.find(f => f?.label === '承运商')?.value : undefined;
+  const oldCarrier = carrierInfo(before);
+  const newCarrier = carrierInfo(after);
+  if ([oldCarrier, newCarrier].every(v => typeof v === 'string' && /（档案编号 \d+）$/.test(v)) && oldCarrier !== newCarrier) {
+    changes.add('承运商信息');
+  }
+  return [...changes].join('、');
+}
+
+function previewRefreshAlert(proposal, fresh, expired) {
+  const supplemented = matchesFormerPreview(proposal, fresh);
+  const changes = supplemented ? '' : changedPreviewFields(proposal.preview, fresh.preview);
+  let title = expired ? '确认预览已过期并自动刷新' : '确认预览已更新';
+  if (changes) title = `${changes}已变化，${title}`;
+  else if (supplemented && !expired) title = '确认预览已补充核对信息';
+  return {
+    severity: 'warning',
+    kind: changes ? 'preview_change' : 'preview_refresh',
+    title,
+    detail: '请核对新版后再次确认。',
   };
 }
 
@@ -297,13 +352,7 @@ export async function approveProposal({ store, client, actor, proposalId, revisi
           ...fresh.preview,
           alerts: [
             ...(fresh.preview.alerts || []),
-            {
-              severity: 'warning',
-              title: isExpired ? '确认预览已过期并自动刷新' : '提交前发现业务数据已变动',
-              detail: isExpired
-                ? '原预览超过有效期，已按当前最新价格/库存/余额重新试算，请再次核对后点击确认。'
-                : '价格、可用量、余额或单据状态自上次预览后发生变化，已为您更新最新明细，请核对新版后再次确认。',
-            },
+            previewRefreshAlert(proposal, fresh, isExpired),
           ],
         }, proposal.preview?.similarInBatch),
         exportModel: fresh.exportModel ?? proposal.exportModel,

@@ -14,6 +14,16 @@ function fmtMoney(v) {
   return Number.isFinite(n) ? `¥${n.toFixed(2)}` : '¥0.00'
 }
 
+// 单价与成本保留原始精度，整单合计和包邮差额仍按分显示。
+const unitPriceFormat = new Intl.NumberFormat('zh-CN', {
+  useGrouping: false, minimumFractionDigits: 2, maximumFractionDigits: 8,
+})
+
+function fmtUnitPrice(value) {
+  const number = Number(value)
+  return Number.isFinite(number) ? `¥${unitPriceFormat.format(number)}` : '—'
+}
+
 function fmtQty(v) {
   const n = Number(v || 0)
   if (!Number.isFinite(n)) return '0'
@@ -157,14 +167,16 @@ function evaluateOrderHabits({ orderType, profile, warehouseId, carrier, items =
         }
       }
 
-      const baselinePrice = Number(hist.lastUnitPrice ?? hist.lastPrice ?? 0) > 0
-        ? Number(hist.lastUnitPrice ?? hist.lastPrice)
-        : Number(hist.avgUnitPrice ?? 0)
+      const lastPrice = Number(hist.lastUnitPrice ?? hist.lastPrice ?? 0)
+      const baselinePrice = lastPrice > 0 ? lastPrice : Number(hist.avgUnitPrice ?? 0)
       if (item.unitPrice != null && item.unitPrice > 0 && baselinePrice > 0) {
         const diffRatio = (item.unitPrice - baselinePrice) / baselinePrice
         if (Math.abs(diffRatio) >= 0.15) {
           const dir = diffRatio > 0 ? '偏高' : '偏低'
           const pct = Math.round(Math.abs(diffRatio) * 100)
+          const reference = lastPrice > 0
+            ? `上次${isPurchase ? '采购价' : '成交价'}为 ${fmtUnitPrice(lastPrice)}${hist.avgUnitPrice ? `（均价 ${fmtUnitPrice(hist.avgUnitPrice)}）` : ''}`
+            : `历史均价为 ${fmtUnitPrice(baselinePrice)}`
           pushAlert({
             id: `price-dev-${item.productId}`,
             code: 'PRICE_DEVIATION',
@@ -172,7 +184,7 @@ function evaluateOrderHabits({ orderType, profile, warehouseId, carrier, items =
             productId: item.productId,
             lineIndex: item.index,
             title: `「${name}」单价较历史${dir} ${pct}%`,
-            detail: `${partyName}上次${isPurchase ? '采购价' : '成交价'}为 ${fmtMoney(baselinePrice)}${hist.avgUnitPrice ? `（均价 ${fmtMoney(hist.avgUnitPrice)}）` : ''}，本次录入 ${fmtMoney(item.unitPrice)}，请核对单价。`,
+            detail: `${partyName}${reference}，本次录入 ${fmtUnitPrice(item.unitPrice)}，请核对单价。`,
           })
         }
       }
@@ -203,7 +215,7 @@ function evaluateOrderHabits({ orderType, profile, warehouseId, carrier, items =
           productId: item.productId,
           lineIndex: item.index,
           title: `「${name}」售价低于参考成本`,
-          detail: `当前单价 ${fmtMoney(item.unitPrice)} 低于参考成本 ${fmtMoney(refCost)}，请核对是否为特价或录错单价。`,
+          detail: `当前单价 ${fmtUnitPrice(item.unitPrice)} 低于参考成本 ${fmtUnitPrice(refCost)}，请核对是否为特价或录错单价。`,
         })
       }
     }

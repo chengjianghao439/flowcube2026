@@ -49,7 +49,60 @@ describe('小满随行窗口操作状态', () => {
   afterEach(async () => {
     await act(async () => { root.unmount() })
     container.remove()
-    useXiaomanPetStore.setState({ panelOpen: false })
+    useXiaomanPetStore.setState({ panelOpen: false, alerts: [], activeSourceKey: null, partyId: null, orderType: null, dismissedBySource: {} })
+  })
+
+  it('巡检只提醒，备注输入不失焦，主动打开仍能查看和忽略提醒', async () => {
+    const memo = document.createElement('input')
+    container.after(memo)
+    const { setPanelOpen, setSourceAlerts } = useXiaomanPetStore.getState()
+    const alert = { code: 'WAREHOUSE', severity: 'info' as const, title: '核对仓库', detail: '合成仓库与常用仓不同' }
+    const notify = (sourceKey: string) => setSourceAlerts({ sourceKey, orderType: 'purchase', partyId: 11, alerts: [alert] })
+    const frame = () => new Promise<void>(resolve => requestAnimationFrame(() => resolve()))
+    const chat = () => document.querySelector('input[aria-label="向小满输入消息"]')
+    try {
+      await act(async () => { setPanelOpen(false) })
+      memo.value = 'A'
+      memo.focus()
+      await act(async () => { notify('first') })
+      await frame()
+      expect(document.activeElement).toBe(memo)
+      expect(chat()).toBeNull()
+      const orb = button('唤出小满随行助手')
+      expect(orb.textContent).toBe('1')
+      expect(document.getElementById(orb.getAttribute('aria-describedby')!)?.textContent).toContain('1 条做单提醒')
+      await act(async () => { orb.click() })
+      await frame()
+      expect(document.activeElement).toBe(chat())
+      expect(document.body.textContent).toContain(alert.detail)
+      await act(async () => { button('全部忽略').click() })
+      await act(async () => { notify('first') })
+      expect(document.body.textContent).not.toContain(alert.detail)
+      await act(async () => { notify('second') })
+      expect(document.body.textContent).toContain(alert.detail)
+      expect(document.activeElement).toBe(chat())
+    } finally {
+      memo.remove()
+    }
+  })
+
+  it.each(['ctrlKey', 'metaKey'])('%s + J 主动打开后聚焦，收起后新巡检不再自动打开', async key => {
+    const store = useXiaomanPetStore.getState()
+    const toggle = () => act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'j', [key]: true }))
+    })
+    await act(async () => { store.setPanelOpen(false) })
+    await toggle()
+    await new Promise<void>(resolve => requestAnimationFrame(() => resolve()))
+    expect(document.activeElement?.getAttribute('aria-label')).toBe('向小满输入消息')
+    await toggle()
+    await act(async () => {
+      store.setSourceAlerts({ sourceKey: key, orderType: 'sale', partyId: 5, alerts: [
+        { code: 'QUANTITY', severity: 'warning', title: '核对数量', detail: '合成数量偏高' },
+      ] })
+    })
+    expect(document.querySelector('[aria-label="小满随行伙伴"]')).toBeNull()
+    expect(button('唤出小满随行助手').textContent).toBe('1')
   })
 
   it('清空对话会取消旧流，后到信息不能恢复旧会话', async () => {

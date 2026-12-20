@@ -25,7 +25,6 @@ interface XiaomanPetState {
   partyId: number | null
   alerts: OrderHabitAlert[]
   dismissedBySource: Record<string, string[]>
-  seenBySource: Record<string, string[]>
   panelOpen: boolean
   petEnabled: boolean
   positionResetSeq: number
@@ -57,7 +56,6 @@ export const useXiaomanPetStore = create<XiaomanPetState>((set, get) => ({
   partyId: null,
   alerts: [],
   dismissedBySource: {},
-  seenBySource: {},
   panelOpen: false,
   petEnabled: readPetEnabled(),
   positionResetSeq: 0,
@@ -65,22 +63,8 @@ export const useXiaomanPetStore = create<XiaomanPetState>((set, get) => ({
   pendingTaskId: null,
 
   setSourceAlerts: ({ sourceKey, orderType, partyId, alerts }) => {
-    const state = get()
-    const seen = new Set(state.seenBySource[sourceKey] || [])
-    const dismissed = new Set(state.dismissedBySource[sourceKey] || [])
-    const visible = alerts.filter(a => !dismissed.has(petAlertKey(a)))
-    const hasBrandNew = visible.some(a => !seen.has(petAlertKey(a)))
-    if (visible.length > 0 && hasBrandNew) {
-      visible.forEach(a => seen.add(petAlertKey(a)))
-    }
-    set({
-      activeSourceKey: sourceKey,
-      orderType,
-      partyId,
-      alerts,
-      seenBySource: { ...state.seenBySource, [sourceKey]: [...seen] },
-      panelOpen: (visible.length > 0 && hasBrandNew) ? true : state.panelOpen,
-    })
+    // 巡检可能在员工输入时返回。只更新当前单据的提醒，由用户主动展开聊天。
+    set({ activeSourceKey: sourceKey, orderType, partyId, alerts })
   },
 
   clearSourceAlerts: (sourceKey) => {
@@ -97,10 +81,8 @@ export const useXiaomanPetStore = create<XiaomanPetState>((set, get) => ({
   resetPartyState: (sourceKey) => {
     const state = get()
     const nextDismissed = { ...state.dismissedBySource }
-    const nextSeen = { ...state.seenBySource }
     delete nextDismissed[sourceKey]
-    delete nextSeen[sourceKey]
-    set({ dismissedBySource: nextDismissed, seenBySource: nextSeen })
+    set({ dismissedBySource: nextDismissed })
   },
 
   dismissAlert: (alert) => {

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { useLocation, useNavigate } from 'react-router-dom'
 import {
@@ -144,6 +144,7 @@ export function XiaomanDesktopPet() {
   const isAssistantPage = location.pathname === '/assistant' || location.pathname.startsWith('/assistant/')
 
   const activeSourceKey = useXiaomanPetStore(s => s.activeSourceKey)
+  const alertCountId = useId()
   const orderType = useXiaomanPetStore(s => s.orderType)
   const partyId = useXiaomanPetStore(s => s.partyId)
   const alerts = useXiaomanPetStore(s => s.alerts)
@@ -569,11 +570,15 @@ export function XiaomanDesktopPet() {
 
   return createPortal(
     <>
+      <span id={alertCountId} role="status" className="sr-only">
+        {visibleAlerts.length > 0 ? `有 ${visibleAlerts.length} 条做单提醒` : ''}
+      </span>
       <button
         ref={orbRef}
         type="button"
         title="唤出小满（Ctrl/⌘+J）"
         aria-label={panelOpen ? '收起小满随行助手' : '唤出小满随行助手'}
+        aria-describedby={visibleAlerts.length > 0 ? alertCountId : undefined}
         aria-expanded={panelOpen}
         onClick={handleOrbClick}
         onPointerDown={handlePointerDown}

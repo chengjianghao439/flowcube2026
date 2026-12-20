@@ -176,6 +176,56 @@ test('pdaSession.js 对同一设备 30s 内节流 last_seen_at 写入，首次�
   assert.equal(queries.filter(q => q.startsWith('UPDATE')).length, 2, '30s 内重复请求不应再次写 last_seen_at')
 })
 
+function orderPriceAlerts(orderType, unitPrice, { last = 10, average = 10, cost = 0, allowCostAlert = false } = {}) {
+  const { evaluateOrderHabits } = require('../backend/src/modules/assistant/order-habit-rules')
+  const { alerts } = evaluateOrderHabits({
+    orderType,
+    profile: {
+      customer: { name: '合成客户' },
+      supplier: { name: '合成供应商' },
+      topProducts: [{ productId: 1, orderCount: 2, lastUnitPrice: last, avgUnitPrice: average }],
+      notes: [{ id: 2, content: '满 90 元包邮', structuredValue: { minFreeShippingAmount: 90 } }],
+    },
+    items: [{ productId: 1, qty: 3, unitPrice }],
+    productsMeta: new Map([[1, { name: '合成商品', avgCost: cost }]]),
+    allowCostAlert,
+  })
+  return Object.fromEntries(alerts.map(alert => [alert.code, alert]))
+}
+
+test('采购和销售巡检保留本次单价、历史价和均价精度，包邮金额仍按分', () => {
+  for (const type of ['purchase', 'sale']) {
+    const alerts = orderPriceAlerts(type, 20.8125)
+    assert.match(alerts.PRICE_DEVIATION.detail, /本次录入 ¥20\.8125，/)
+    assert.match(alerts.PRICE_DEVIATION.title, /108%/)
+    assert.match(alerts.FREE_SHIPPING_GAP.title, /¥27\.56$/)
+    assert.match(alerts.FREE_SHIPPING_GAP.detail, /¥62\.44。/)
+    const prior = orderPriceAlerts(type, 0.0049, { last: 0.0179, average: 0.01234567 })
+    assert.match(prior.PRICE_DEVIATION.detail, /¥0\.0179.*¥0\.01234567.*¥0\.0049，/)
+    assert.equal(prior.ZERO_QTY_OR_PRICE, undefined)
+  }
+})
+
+test('无上次单价时明确均价来源，维持历史偏差触发边界', () => {
+  const alerts = orderPriceAlerts('purchase', 11.5, { last: null })
+  assert.match(alerts.PRICE_DEVIATION.title, /15%/)
+  assert.match(alerts.PRICE_DEVIATION.detail, /均价.*¥10\.00/)
+  assert.doesNotMatch(alerts.PRICE_DEVIATION.detail, /上次采购价/)
+  assert.equal(orderPriceAlerts('sale', 11.4999).PRICE_DEVIATION, undefined)
+  assert.equal(orderPriceAlerts('sale', 10, { last: null, average: null }).PRICE_DEVIATION, undefined)
+  assert.ok(orderPriceAlerts('sale', 0).ZERO_QTY_OR_PRICE)
+})
+
+test('成本提醒只对有权销售展示，万分之一的差价仍可辨认', () => {
+  const options = { last: 20.81, average: 20.81, cost: 20.8126 }
+  const denied = orderPriceAlerts('sale', 20.8125, options)
+  assert.equal(denied.BELOW_COST, undefined)
+  assert.doesNotMatch(JSON.stringify(denied), /20\.8126/)
+  const allowed = { ...options, allowCostAlert: true }
+  assert.equal(orderPriceAlerts('purchase', 20.8125, allowed).BELOW_COST, undefined)
+  assert.match(orderPriceAlerts('sale', 20.8125, allowed).BELOW_COST.detail, /¥20\.8125.*¥20\.8126/)
+})
+
 test('loadPromptContextForActor 返回记忆与经验且小满 2.0 context.js 以不可信数据标签安全注入', async () => {
   const memService = loadCommonJs('backend/src/modules/assistant/memory-feedback.service.js', {
     '../../config/db': {

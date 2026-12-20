@@ -140,13 +140,15 @@ export function useAssistantSession() {
   }, [])
 
   const loadInitial = useCallback(async () => {
+    const initialListEpoch = listEpochRef.current
     const [meRes, capRes] = await Promise.allSettled([
       getAssistantMeApi(),
       getAssistantCapabilitiesApi(),
     ])
     if (meRes.status === 'fulfilled') setMe(meRes.value)
     if (capRes.status === 'fulfilled') setCapabilities(capRes.value)
-    await refreshSessions('')
+    // 员工查询或桌宠交接已经发起了更新的读取，初始化不得再覆盖它。
+    if (initialListEpoch === listEpochRef.current) await refreshSessions()
   }, [refreshSessions])
 
   useEffect(() => {

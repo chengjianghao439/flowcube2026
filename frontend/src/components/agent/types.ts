@@ -73,7 +73,12 @@ export interface AgentProposalPreview {
     columns: AgentTableColumn[]
     rows: Record<string, unknown>[]
   } | null
-  alerts?: { severity: 'warning' | 'info'; title: string; detail: string }[]
+  alerts?: {
+    severity: 'warning' | 'info'
+    title: string
+    detail: string
+    kind?: 'preview_refresh' | 'preview_change'
+  }[]
   totalCents?: number
   exportable?: boolean
 }

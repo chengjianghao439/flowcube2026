@@ -183,8 +183,10 @@ function WorkspaceInner() {
     const handoffSessionId = consumePendingSessionId()
     if (handoffSessionId) {
       void openSession(handoffSessionId)
+      // 桌宠可能新建了对话或完成了提案，按工作台原筛选同步侧栏。
+      void refreshSessions()
     }
-  }, [pendingSessionId, consumePendingSessionId, openSession])
+  }, [pendingSessionId, consumePendingSessionId, openSession, refreshSessions])
 
   const getScrollBehavior = (preferred: ScrollBehavior): ScrollBehavior => {
     if (preferred === 'auto') return 'auto'
@@ -478,6 +480,7 @@ function WorkspaceInner() {
                 ) : (
                   <button
                     type="button"
+                    aria-current={active ? 'true' : undefined}
                     onClick={() => {
                       void openSession(s.id)
                       if (closeMobile) setMobileSidebarOpen(false)

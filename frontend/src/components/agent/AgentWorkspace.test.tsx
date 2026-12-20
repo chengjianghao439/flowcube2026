@@ -7,6 +7,7 @@ import { MemoryRouter } from 'react-router-dom'
 import AgentWorkspace from './AgentWorkspace'
 import ApprovalCard from './ApprovalCard'
 import MessageText from './MessageText'
+import { useXiaomanPetStore } from '@/store/xiaomanPetStore'
 import type { AgentProposal } from './types'
 
 const mockApi = vi.hoisted(() => ({
@@ -64,6 +65,81 @@ describe('AgentWorkspace v2', () => {
   afterEach(() => {
     act(() => { root.unmount() })
     container.remove()
+    useXiaomanPetStore.setState({ pendingSessionId: null })
+  })
+
+  const sendFromPet = async (id: string) => {
+    await act(async () => { useXiaomanPetStore.getState().setPendingSessionId(id) })
+  }
+  const search = async (value: string) => {
+    const input = container.querySelector<HTMLInputElement>('input[aria-label="搜索历史对话"]')!
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, value)
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    return input
+  }
+
+  it('桌宠交接刷新已挂载的历史列表，保留搜索并拒收旧列表，普通点选不额外读取列表', async () => {
+    const session = { id: 'pet', title: '合成采购', pendingProposals: 1, status: 'awaiting_approval' }
+    const messages = [{ id: 1, seq: 1, role: 'user', content: '从桌宠继续核对' }]
+    mockApi.getAssistantSessionDetailApi.mockResolvedValue({ session, messages, proposals: [] })
+    await act(async () => { root.render(<MemoryRouter><AgentWorkspace /></MemoryRouter>) })
+    let release!: (value: unknown) => void
+    mockApi.listAssistantSessionsApi.mockReturnValueOnce(new Promise(resolve => { release = resolve }))
+    const input = await search('合成')
+    mockApi.listAssistantSessionsApi.mockResolvedValue({ sessions: [session] })
+    await sendFromPet(session.id)
+    expect(container.textContent).toContain('从桌宠继续核对')
+    const selected = () => container.querySelector('button[aria-current="true"]')
+    expect(selected()?.textContent).toBe(session.title)
+    expect(selected()?.parentElement?.textContent).toContain('待确认')
+    expect(input.value).toBe('合成')
+    expect(mockApi.listAssistantSessionsApi).toHaveBeenCalledTimes(3)
+    expect(mockApi.listAssistantSessionsApi).toHaveBeenLastCalledWith({ keyword: '合成', limit: 50 })
+    await act(async () => { release({ sessions: [{ id: 'old', title: '合成旧会话' }] }) })
+    expect(selected()?.textContent).toBe(session.title)
+    expect(container.textContent).not.toContain('合成旧会话')
+    mockApi.listAssistantSessionsApi.mockResolvedValue({ sessions: [{ ...session, pendingProposals: 0 }] })
+    await sendFromPet(session.id)
+    expect(selected()?.parentElement?.textContent).not.toContain('待确认')
+    expect(mockApi.listAssistantSessionsApi).toHaveBeenCalledTimes(4)
+    await act(async () => { selected()!.dispatchEvent(new MouseEvent('click', { bubbles: true })) })
+    expect(mockApi.listAssistantSessionsApi).toHaveBeenCalledTimes(4)
+    expect(mockApi.getAssistantSessionDetailApi).toHaveBeenCalledTimes(3)
+    expect(mockApi.streamAgentTurn).not.toHaveBeenCalled()
+  })
+
+  it('桌宠首次交接不等待能力列表，迟到初始化不能清空筛选或强行插入不匹配会话', async () => {
+    let finish!: (value: unknown) => void
+    mockApi.getAssistantCapabilitiesApi.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    const session = { id: 'first', title: '合成采购', pendingProposals: 0, status: 'idle' }
+    mockApi.getAssistantSessionDetailApi.mockResolvedValue({ session, messages: [{ id: 1, role: 'user', seq: 1, content: '当前详情' }], proposals: [] })
+    mockApi.listAssistantSessionsApi.mockImplementation(async ({ keyword }) => ({ sessions: keyword ? [] : [session] }))
+    useXiaomanPetStore.getState().setPendingSessionId(session.id)
+    await act(async () => { root.render(<MemoryRouter><AgentWorkspace /></MemoryRouter>) })
+    expect(mockApi.listAssistantSessionsApi).toHaveBeenCalledTimes(1)
+    expect(mockApi.listAssistantSessionsApi).toHaveBeenCalledWith({ keyword: '', limit: 50 })
+    const input = await search('不匹配')
+    await sendFromPet(session.id)
+    await act(async () => { finish({ items: [], forbidden: [] }) })
+    expect(mockApi.listAssistantSessionsApi).toHaveBeenCalledTimes(3)
+    expect(mockApi.listAssistantSessionsApi).toHaveBeenLastCalledWith({ keyword: '不匹配', limit: 50 })
+    expect(input.value).toBe('不匹配')
+    expect(container.textContent).toContain('当前详情')
+    expect(container.textContent).toContain('暂无历史对话')
+    expect(container.querySelector('button[aria-current="true"]')).toBeNull()
+  })
+
+  it('主页面加载期间已有员工发起查询时，较慢的初始化不得补发空关键词读取', async () => {
+    let finish!: (value: unknown) => void
+    mockApi.getAssistantMeApi.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    await act(async () => { root.render(<MemoryRouter><AgentWorkspace /></MemoryRouter>) })
+    const input = await search('仓库')
+    await act(async () => { finish({ id: 1, realName: '合成员工' }) })
+    expect(input.value).toBe('仓库')
+    expect(mockApi.listAssistantSessionsApi).toHaveBeenCalledTimes(1)
+    expect(mockApi.listAssistantSessionsApi).toHaveBeenCalledWith({ keyword: '仓库', limit: 50 })
   })
 
   it('renders autonomous welcome workspace and opens dynamic capabilities modal', async () => {
@@ -155,6 +231,113 @@ describe('AgentWorkspace v2', () => {
       expect(buttons.some(b => b.textContent?.includes('确认创建销售草稿'))).toBe(false)
       act(() => { recoverBtn!.click() })
       expect(onRecover).toHaveBeenCalledWith(card)
+    }
+  })
+
+  it.each([false, true])('已刷新卡片仅待确认时显示再次确认，保留业务提醒和真实变化，紧凑模式 %s', compact => {
+    const preview = {
+      title: '合成采购',
+      alerts: [
+        { kind: 'preview_refresh' as const, severity: 'warning' as const, title: '确认预览已补充核对信息', detail: '请核对新版后再次确认。' },
+        { kind: 'preview_change' as const, severity: 'warning' as const, title: '商品单价已变化，确认预览已更新', detail: '请核对新版后再次确认。' },
+        { severity: 'warning' as const, title: '历史价提醒', detail: '本次录入 ¥20.8125' },
+        { severity: 'warning' as const, title: '本批有内容相同的操作', detail: '本批两项分别办理' },
+      ],
+    }
+    const original = JSON.stringify(preview)
+    for (const status of ['pending_confirm', 'confirmed', 'executing', 'verifying', 'result_unknown', 'failed', 'rejected', 'succeeded'] as const) {
+      const proposal: AgentProposal = {
+        id: 'refreshed', sessionId: 'batch', toolName: 'purchase.create_draft', riskTier: 'R2', status, revision: 2,
+        preview, createdAt: '', updatedAt: '', expiresAt: '',
+      }
+      act(() => root.render(<ApprovalCard proposal={proposal} compact={compact} onApprove={vi.fn()} onRecover={vi.fn()} />))
+      const text = container.textContent!
+      expect(text.includes('请核对新版后再次确认')).toBe(status === 'pending_confirm')
+      expect(text.includes('确认预览已补充核对信息')).toBe(status === 'pending_confirm')
+      expect(text.includes('确认执行')).toBe(status === 'pending_confirm')
+      expect(text).toContain('商品单价已变化')
+      expect(text).toContain('本次录入 ¥20.8125')
+      expect(text).toContain('本批两项分别办理')
+      if (status === 'result_unknown') expect(text).toContain('核对原执行结果')
+      if (status === 'succeeded') expect(text).toContain('重新核验原单')
+      expect(JSON.stringify(preview)).toBe(original)
+    }
+  })
+
+  it('重开旧卡时只识别系统的完整刷新提示，保留相同标题的独立业务信息', () => {
+    const changed = '提交前发现业务数据已变动'
+    const oldTitle = '确认预览已过期并自动刷新'
+    const legacy = [
+      { title: changed, detail: '价格、可用量、余额或单据状态自上次预览后发生变化，已为您更新最新明细，请核对新版后再次确认。' },
+      { title: oldTitle, detail: '原预览超过有效期，已按当前最新价格/库存/余额重新试算，请再次核对后点击确认。' },
+    ]
+    for (const alert of legacy) {
+      const proposal: AgentProposal = {
+        id: 'old', sessionId: 'original', toolName: 'purchase.create_draft', riskTier: 'R2',
+        status: 'pending_confirm', revision: 2, createdAt: '', updatedAt: '', expiresAt: '',
+        preview: { title: '合成采购', alerts: [
+          { ...alert, severity: 'warning' }, { title: changed, detail: '本例必须保留的业务说明', severity: 'warning' },
+        ] },
+      }
+      const snapshot = JSON.stringify(proposal.preview)
+      act(() => root.render(<ApprovalCard proposal={proposal} onApprove={vi.fn()} />))
+      expect(container.textContent).toContain('再次')
+      expect(container.textContent).not.toContain('价格、可用量、余额或单据状态自上次预览后发生变化')
+      if (alert.title === oldTitle) expect(container.textContent).toContain('过期')
+      const saved = { ...proposal, status: 'succeeded' as const, verification: { verified: true } }
+      act(() => root.render(<ApprovalCard proposal={saved} />))
+      expect(container.textContent).toContain('已保存核验')
+      expect(container.textContent).not.toMatch(/再次|请核对新版|过期并自动刷新/)
+      expect(container.textContent).toContain('本例必须保留的业务说明')
+      expect(JSON.stringify(proposal.preview)).toBe(snapshot)
+    }
+  })
+
+  it.each([false, true])('明细只在存在横向溢出时提示并可键盘聚焦，紧凑模式 %s', compact => {
+    let width = 660
+    const observers = new Set<() => void>()
+    vi.stubGlobal('ResizeObserver', class {
+      private readonly notify: () => void
+      constructor(notify: () => void) { this.notify = notify }
+      observe() { observers.add(this.notify) }
+      disconnect() { observers.delete(this.notify) }
+    })
+    const clientWidth = vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockImplementation(() => width)
+    const scrollWidth = vi.spyOn(HTMLElement.prototype, 'scrollWidth', 'get').mockImplementation(() => Math.max(width, 596))
+    const card: AgentProposal = {
+      id: 'wide', sessionId: 'table', toolName: 'sale.create_draft', riskTier: 'R2', status: 'pending_confirm', revision: 1,
+      preview: { title: '合成销售', table: {
+        columns: [{ key: 'productName', label: '商品' }, { key: 'remark', label: '明细备注' }],
+        rows: [{ productName: '合成商品', remark: '逐件装袋' }],
+      } },
+      createdAt: '', updatedAt: '', expiresAt: '',
+    }
+    const resize = (next: number) => act(() => { width = next; observers.forEach(notify => notify()) })
+    try {
+      act(() => root.render(<ApprovalCard proposal={card} compact={compact} />))
+      expect(container.textContent).not.toContain('左右滚动')
+      expect(container.querySelector('table')?.parentElement?.hasAttribute('tabindex')).toBe(false)
+      resize(352)
+      expect(container.textContent).toContain('左右滚动')
+      const region = container.querySelector<HTMLElement>('[role="region"][aria-label="确认卡明细"]')!
+      expect(region.tabIndex).toBe(0)
+      expect(region.textContent).toContain('逐件装袋')
+      expect(region.hasAttribute('data-scroll-right')).toBe(true)
+      region.focus()
+      expect(document.activeElement).toBe(region)
+      region.scrollLeft = 244
+      region.dispatchEvent(new Event('scroll'))
+      expect(region.hasAttribute('data-scroll-left')).toBe(true)
+      expect(region.hasAttribute('data-scroll-right')).toBe(false)
+      resize(640)
+      expect(container.textContent).not.toContain('左右滚动')
+      expect(region.hasAttribute('tabindex')).toBe(false)
+      act(() => root.render(null))
+      expect(observers.size).toBe(0)
+    } finally {
+      clientWidth.mockRestore()
+      scrollWidth.mockRestore()
+      vi.unstubAllGlobals()
     }
   })
 

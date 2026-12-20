@@ -1,10 +1,11 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useId, useState, type ReactNode } from 'react'
 import { AlertTriangle, CheckCircle2, Clock, Download, ExternalLink, Loader2, Pencil, RefreshCw, ShieldCheck, XCircle } from 'lucide-react'
 import { downloadProposalDraft } from '@/api/assistant'
 import { SoftStatusLabel } from '@/components/shared/StatusBadge'
+import { useTableScroll } from '@/components/shared/useTableScroll'
 import type { StatusTone } from '@/lib/statusTone'
 import { toast } from '@/lib/toast'
-import type { AgentProposal } from './types'
+import type { AgentProposal, AgentProposalPreview } from './types'
 import { needsIssuePreview } from './proposalActions'
 
 interface ApprovalCardProps {
@@ -31,6 +32,43 @@ const STATUS_META: Record<string, { label: string; tone: StatusTone }> = {
   rejected: { label: '已取消', tone: 'draft' },
   expired: { label: '预览已过期', tone: 'draft' },
   escalated: { label: '已升级审批', tone: 'info' },
+}
+
+function visibleAlerts(preview: AgentProposalPreview, pending: boolean) {
+  return (preview.alerts || []).flatMap(alert => {
+    // 旧回执没有提醒类型。只匹配当时系统生成的整条文案，不能按关键词移除业务提醒。
+    const oldUpdate = !alert.kind && alert.title === '提交前发现业务数据已变动'
+      && alert.detail === '价格、可用量、余额或单据状态自上次预览后发生变化，已为您更新最新明细，请核对新版后再次确认。'
+    const oldExpiry = !alert.kind && alert.title === '确认预览已过期并自动刷新'
+      && alert.detail === '原预览超过有效期，已按当前最新价格/库存/余额重新试算，请再次核对后点击确认。'
+    if (oldUpdate) return pending ? [{ ...alert, title: '确认预览已更新', detail: '请核对新版后再次确认。' }] : []
+    if (pending) return [alert]
+    if (oldExpiry || alert.kind === 'preview_refresh') return []
+    // 已核实的变更保留在历史卡中，仅移除待确认时的操作指引。
+    return alert.kind === 'preview_change' ? [{ ...alert, detail: '' }] : [alert]
+  })
+}
+
+function PreviewTable({ children }: { children: ReactNode }) {
+  const { scrollRef, scrollable } = useTableScroll()
+  const hintId = useId()
+  return (
+    <div>
+      {scrollable && <p id={hintId} className="mb-1 text-xs text-muted-foreground">左右滚动查看完整明细</p>}
+      <div className="fc-table-edges relative min-w-0 max-w-full">
+        <div
+          ref={scrollRef}
+          role="region"
+          aria-label="确认卡明细"
+          aria-describedby={scrollable ? hintId : undefined}
+          tabIndex={scrollable ? 0 : undefined}
+          className="overflow-x-auto rounded-lg border border-border focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+        >
+          {children}
+        </div>
+      </div>
+    </div>
+  )
 }
 
 export default function ApprovalCard({
@@ -62,6 +100,7 @@ export default function ApprovalCard({
   const status = proposal.redacted ? 'hidden' : unverified ? 'unverified' : expired ? 'expired' : proposal.status
   const badge = STATUS_META[status] || { label: proposal.status, tone: 'draft' as StatusTone }
   const preview = proposal.preview || { title: proposal.toolName }
+  const alerts = proposal.redacted ? [] : visibleAlerts(preview, status === 'pending_confirm')
 
   const handleDownload = async (format: 'xlsx' | 'pdf') => {
     setExporting(format)
@@ -117,7 +156,7 @@ export default function ApprovalCard({
         )}
 
         {preview.table && preview.table.rows.length > 0 && (
-          <div className="overflow-x-auto rounded-lg border border-border">
+          <PreviewTable>
             <table className="fc-report-table fc-table-compact min-w-full text-xs border-collapse">
               <thead>
                 <tr>
@@ -147,12 +186,12 @@ export default function ApprovalCard({
                 ))}
               </tbody>
             </table>
-          </div>
+          </PreviewTable>
         )}
 
-        {preview.alerts && preview.alerts.length > 0 && (
+        {alerts.length > 0 && (
           <div className="space-y-1.5">
-            {preview.alerts.map((a, idx) => (
+            {alerts.map((a, idx) => (
               <div
                 key={idx}
                 className={`flex items-start gap-2 rounded-lg border px-2.5 py-2 text-xs ${

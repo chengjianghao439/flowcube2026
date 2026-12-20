@@ -216,6 +216,8 @@ test('旧卡缺少备注或同名档案编号变更均须重新确认，旧版�
     assert.equal(refreshed.proposal.revision, 2);
     assert.equal(refreshed.proposal.requestKey, proposal.requestKey);
     assert.equal(summary(refreshed.proposal.preview, '备注'), order.remark);
+    const notice = refreshed.proposal.preview.alerts.at(-1);
+    assert.match(notice.title + notice.detail, old ? /补充核对信息/ : /承运商.*变化/);
     if (!old) assert.match(summary(refreshed.proposal.preview, '承运商'), /92/);
     await assert.rejects(() => confirm(1), { code: 'PREVIEW_REVISION_CONFLICT' });
     assert.equal(client.writes.length, 0);
@@ -225,6 +227,92 @@ test('旧卡缺少备注或同名档案编号变更均须重新确认，旧版�
     assert.equal(client.writes.length, 1);
     assert.equal(client.writes[0].key, proposal.requestKey);
     assert.equal(client.writes[0].body.carrierId, old ? undefined : 92);
+  }
+});
+
+async function refreshNotice(name, args, { legacy, unknown, expired, price, available, oldCarrierName } = {}) {
+  const client = fixture();
+  const current = { price: 20.8125, available: 5 };
+  const get = client.get.bind(client);
+  client.get = async path => {
+    if (path.startsWith('/api/price-lists/customer-price?')) return { salePrice: current.price };
+    const data = await get(path);
+    if (path === '/api/sale/7/reserve-preview') data.items[0].warehouses[0].available = current.available;
+    return data;
+  };
+  const user = { ...actor, permissions: [...actor.permissions, 'purchase.order.create', 'purchase.order.view',
+    'supplier.view', 'sale.order.reserve', 'transfer.order.create', 'transfer.order.view', 'finance.expense.create', 'finance.expense.view'] };
+  const store = createMemorySessionStore();
+  const { id: sessionId } = await store.createSession({ userId: user.id });
+  const before = await registry.get(name).preflight(client, args, user);
+  const { payload, preview, warehouseIdsSnapshot } = before;
+  let preflightHash = before.preflightHash;
+  if (legacy) {
+    preview.summaryFields = preview.summaryFields.filter(f => !['备注', '预计到货日期'].includes(f.label));
+    if (oldCarrierName) preview.summaryFields.find(f => f.label === '承运商').value = oldCarrierName;
+    preview.table.columns = preview.table.columns.filter(c => !['remark', 'productCode'].includes(c.key));
+    preflightHash = computePreflightHash(['sale.create_draft', 'purchase.create_draft'].includes(name)
+      ? { payload, totalCents: preview.totalCents } : payload);
+  }
+  if (unknown) preflightHash = computePreflightHash({ previousFormat: true });
+  const original = await store.createProposal({
+    userId: user.id, sessionId, toolName: name, args, preview, warehouseIdsSnapshot, preflightHash,
+    expiresAt: new Date(Date.now() + (expired ? -300000 : 300000)),
+  });
+  current.price = price ?? current.price;
+  current.available = available ?? current.available;
+  const result = await approveProposal({ store, actor: user, client, registry, proposalId: original.id, revision: 1 });
+  assert.equal(result.status, 'refreshed');
+  assert.equal(result.proposal.revision, 2);
+  assert.equal(result.proposal.status, 'pending_confirm');
+  assert.equal(result.proposal.requestKey, original.requestKey);
+  assert.deepEqual(client.writes, []);
+  const notice = result.proposal.preview.alerts.at(-1);
+  assert.match(notice.detail, /再次确认/);
+  return notice;
+}
+
+test('同一写入内容补全旧核对字段，不能误报价格库存变化', async () => {
+  for (const [name, args] of [
+    ['sale.create_draft', order],
+    ['purchase.create_draft', { supplierId: 5, warehouseId: 1, items: order.items, expectedDate: '2027-01-12' }],
+    ['transfer.create_draft', { fromWarehouseId: 1, toWarehouseId: 2, items: [{ productId: 4, quantity: 3 }], remark: '上午调拨' }],
+    ['expense.create_draft', { remark: '合成费用', items: [{ categoryId: 6, amount: 2.57, happenedAt: '2026-12-01' }] }],
+  ]) {
+    const notice = await refreshNotice(name, args, { legacy: true });
+    assert.match(notice.title, /预览.*补充核对信息/);
+    assert.doesNotMatch(notice.title + notice.detail, /变动|变化|过期/);
+    assert.equal(notice.kind, 'preview_refresh');
+  }
+});
+
+test('旧卡只显示承运商名称，写入编号相同，补充编号不等于更换承运商', async () => {
+  const args = { ...order, carrierId: carrier.id };
+  const notice = await refreshNotice('sale.create_draft', args, { legacy: true, oldCarrierName: carrier.name });
+  assert.match(notice.title, /补充核对信息/);
+  assert.doesNotMatch(notice.title + notice.detail, /变化/);
+});
+
+test('真实单价或可用量变化须提醒，旧版和同时过期均不得掩盖价格变化', async () => {
+  const quoted = { ...order, items: [{ productId: 4, qty: 3 }] };
+  for (const options of [{}, { legacy: true }, { expired: true, legacy: true }]) {
+    // 万分之一元的单价变化不会改变本单按分结算的总额。
+    const notice = await refreshNotice('sale.create_draft', quoted, { ...options, price: 20.8126 });
+    assert.match(notice.title + notice.detail, /单价.*变化/);
+    assert.doesNotMatch(notice.title + notice.detail, /补充核对信息|可用量/);
+    assert.equal(notice.title.includes('过期'), !!options.expired);
+  }
+  const reserve = await refreshNotice('sale.reserve', { saleOrderId: 7 }, { available: 4 });
+  assert.match(reserve.title + reserve.detail, /可用量.*变化/);
+  assert.doesNotMatch(reserve.title + reserve.detail, /单价|价格/);
+});
+
+test('仅过期与原因不明的旧摘要都要刷新，不推断具体业务字段变化', async () => {
+  for (const options of [{ expired: true }, { unknown: true }, { legacy: true, unknown: true }]) {
+    const notice = await refreshNotice('sale.create_draft', order, options);
+    assert.equal(notice.title.includes('过期'), !!options.expired);
+    assert.match(notice.title, /预览.*更|预览.*刷新/);
+    assert.doesNotMatch(notice.title + notice.detail, /变动|变化|补充核对信息/);
   }
 });
 
