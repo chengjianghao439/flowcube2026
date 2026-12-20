@@ -12,13 +12,16 @@
 //   ⑤ 关闭后重开：选中被清空；**关闭时未落定的 debounce 必须清掉**，否则重开后永久 pending；
 //   ⑥ 带首尾空格的输入不会永久 pending（搜索值与比较值同语义）。
 // 用**真实** `CustomerFinder` + **真实** `QueryClient`，只 mock 边界接口与 AppDialog。
-import { act } from 'react'
+import { act, StrictMode } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import type { ReactNode } from 'react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { CustomerFinder } from './CustomerFinder'
 import { getCustomersApi } from '@/api/customers'
+import { captureKitReadOwner } from '@/hooks/useKits'
+import { useAuthStore } from '@/store/authStore'
+import { SectionVisibilityContext } from '@/components/layout/SectionVisibilityContext'
 
 vi.mock('@/api/customers', () => ({ getCustomersApi: vi.fn() }))
 vi.mock('@/components/shared/AppDialog', () => ({
@@ -53,6 +56,53 @@ const btn = (t: string) => [...host.querySelectorAll('button')].find(b => (b.tex
 const hasRow = (name: string) => rows().some(r => (r.textContent ?? '').includes(name))
 const searchInput = () => host.querySelector('input') as HTMLInputElement
 const waitRow = (name: string) => vi.waitFor(() => expect(hasRow(name)).toBe(true))
+
+it('条件挂载在严格模式可读，隐藏、切换来源与关闭只中断各自未完成的读取', async () => {
+  const original = useAuthStore.getState()
+  useAuthStore.setState({ token: 'fixture', user: { id: 7 } as never, sessionGeneration: 11 })
+  const owner = captureKitReadOwner()
+  const pending: Array<{ signal: AbortSignal; finish: () => void }> = []
+  vi.mocked(getCustomersApi).mockImplementation((_, config) => new Promise(resolve => {
+    const signal = config?.signal as AbortSignal
+    const name = '客户' + (pending.length + 1)
+    pending.push({ signal, finish: () => resolve(pageOf([row({ name })]) as never) })
+  }))
+  const show = async (active: boolean, epoch: number, open = true) => act(async () => {
+    root.render(<StrictMode>
+      <QueryClientProvider client={client}>
+        <SectionVisibilityContext.Provider value={active}>
+          {open && <CustomerFinder compact open readOwner={owner} readGuard={{ epoch, isCurrent: () => true }} onClose={vi.fn()} onConfirm={vi.fn()} />}
+        </SectionVisibilityContext.Provider>
+      </QueryClientProvider>
+    </StrictMode>)
+  })
+  try {
+    await show(true, 1)
+    const first = pending.at(-1)!
+    expect(first.signal.aborted).toBe(false)
+    await show(false, 1)
+    expect(first.signal.aborted).toBe(true)
+    await show(true, 1)
+    const second = pending.at(-1)!
+    expect(second.signal.aborted).toBe(false)
+    await show(true, 2)
+    expect(second.signal.aborted).toBe(true)
+    const current = pending.at(-1)!
+    expect(current.signal.aborted).toBe(false)
+    await act(async () => { for (const request of [...pending].reverse()) request.finish() })
+    await waitRow('客户' + pending.length)
+    expect(rows()).toHaveLength(1)
+    await show(true, 3)
+    const closing = pending.at(-1)!
+    expect(closing).not.toBe(current)
+    await show(true, 3, false)
+    expect(closing.signal.aborted).toBe(true)
+    await act(async () => closing.finish())
+  } finally {
+    useAuthStore.setState(original)
+  }
+})
+
 function setNativeValue(el: HTMLInputElement, v: string) {
   Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(el, v)
 }

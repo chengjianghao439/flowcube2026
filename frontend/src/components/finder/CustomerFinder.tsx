@@ -4,7 +4,7 @@ import type { KitReadOwner } from '@/api/kits'
 import { assertKitReadOwner } from '@/hooks/useKits'
 import { toast } from '@/lib/toast'
 import { RecordIdentity } from '@/components/shared/RecordIdentity'
-import { useState, useRef, useEffect, useMemo } from 'react'
+import { useState, useRef, useEffect } from 'react'
 import { Users } from 'lucide-react'
 import { FinderModal } from './FinderModal'
 import { useCustomers } from '@/hooks/useCustomers'
@@ -38,12 +38,9 @@ const COMPACT_COLUMNS: FinderColumn<Row>[] = [
 export function CustomerFinder({ open, onClose, onConfirm, readOwner, readGuard, compact = false }: CustomerFinderProps) {
   const active = useSectionActive(), latest = useRef({ open, active, readGuard })
   latest.current = { open, active, readGuard }
-  const current = () => latest.current.open && latest.current.active && (!latest.current.readGuard || latest.current.readGuard.isCurrent())
+  const current = () => latest.current.open && latest.current.active &&
+    latest.current.readGuard?.epoch === readGuard?.epoch && (!latest.current.readGuard || latest.current.readGuard.isCurrent())
   const visible = readGuard ? current() : open
-  // The controller belongs to this visibility/owner epoch; reopening aborts the old read.
-  const readLifecycle = useMemo(() => ({ controller: new AbortController(), visible, epoch: readGuard?.epoch }), [visible, readGuard?.epoch])
-  const abort = readLifecycle.controller
-  useEffect(() => () => abort.abort(), [abort])
   const [keyword,    setKeyword]    = useState('')
   const [searchText, setSearchText] = useState('')
   // 只存 id：选中行一律从**当前启用列表**派生 ⇒ 后台刷新后拿到的是最新值，
@@ -64,7 +61,10 @@ export function CustomerFinder({ open, onClose, onConfirm, readOwner, readGuard,
     return () => clearTimeout(debounceRef.current)
   }, [open])
 
-  const { data, isFetching, isError, error, refetch } = useCustomers({ pageSize: 500, keyword: searchText }, false, readOwner, readGuard ? current : undefined, readGuard ? abort.signal : undefined, open)
+  const { data, isFetching, isError, error, refetch } = useCustomers(
+    { pageSize: 500, keyword: searchText }, false, readOwner,
+    readGuard ? { epoch: readGuard.epoch, isCurrent: current } : undefined, open,
+  )
 
   function handleKeywordChange(v: string) {
     if (readGuard && !current()) return
