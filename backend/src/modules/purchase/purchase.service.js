@@ -20,6 +20,7 @@ const { getPriceReferenceWarnings } = require('../../utils/priceReference')
 const { PURCHASE_STATUS_NAME: STATUS } = require('../../constants/purchaseOrderStatus')
 const { EFFECTIVE_ASSIGNED_QTY_SQL } = require('../inbound-tasks/inbound-tasks.short-receipt')
 const { assertPurchaseCloseReceipt } = require('./purchase.close-receipt')
+const { editHeadColumns, editFingerprint, assertEditBaseline } = require('./purchase.edit-baseline')
 
 function receiptQuantityFields(row) {
   const ordered = Number(row.total_ordered_qty || 0), received = Number(row.total_received_qty || 0)
@@ -241,6 +242,7 @@ async function findById(id, scopeWarehouseIds = null, { canSale = false } = {}) 
   const inboundScope = scopeFilter(scopeWarehouseIds, 'it.warehouse_id')
   const relatedScope = scopeFilter(scopeWarehouseIds, 'warehouse_id')
   const [items] = await pool.query('SELECT * FROM purchase_order_items WHERE order_id=?',[id])
+  if (Number(order.status) === 1) order.editFingerprint = editFingerprint(rows[0], items)
   const [lineProgressRows] = await pool.query(
     `SELECT iti.purchase_item_id,
             COALESCE(SUM(${EFFECTIVE_ASSIGNED_QTY_SQL}), 0) AS assigned_qty,
@@ -358,14 +360,8 @@ function purchaseLineKey({ productId, unit, entryUnit, quantity, entryQty, conve
     Number(entryQty ?? quantity), Number(conversionRate ?? 1), Number(unitPrice)])
 }
 
-async function preparePurchaseItems(conn, items, orderId = null) {
+async function preparePurchaseItems(conn, items, previous = []) {
   if (!items.length) return []
-  // 编辑已持有采购单锁。先锁本单原行，再依照折算校验的相同顺序锁商品。
-  const [previous] = orderId == null ? [[]] : await conn.query(
-    `SELECT product_id AS productId, unit, entry_unit AS entryUnit, quantity,
-            entry_qty AS entryQty, conversion_rate AS conversionRate, unit_price AS unitPrice
-       FROM purchase_order_items WHERE order_id=? ORDER BY id FOR UPDATE`, [orderId],
-  )
   const ids = [...new Set(items.map(item => Number(item.productId)))].sort((a, b) => a - b)
   const [products] = await conn.query(
     'SELECT id, is_active FROM product_items WHERE id IN (?) AND deleted_at IS NULL ORDER BY id FOR SHARE', [ids],
@@ -378,8 +374,11 @@ async function preparePurchaseItems(conn, items, orderId = null) {
   }
   const remainingByLine = new Map()
   for (const row of previous) {
-    if (activeById.get(Number(row.productId)) !== false) continue
-    const key = purchaseLineKey(row)
+    if (activeById.get(Number(row.product_id)) !== false) continue
+    const key = purchaseLineKey({
+      productId: row.product_id, unit: row.unit, entryUnit: row.entry_unit, quantity: row.quantity,
+      entryQty: row.entry_qty, conversionRate: row.conversion_rate, unitPrice: row.unit_price,
+    })
     remainingByLine.set(key, (remainingByLine.get(key) || 0) + 1)
   }
   const folded = await foldEntryItems(conn, items)
@@ -520,11 +519,11 @@ async function create({ supplierId, supplierName, warehouseId, warehouseName, ex
   finally { conn.release() }
 }
 
-async function update(id, { supplierId, supplierName, warehouseId, warehouseName, expectedDate, taxIncluded, taxRate, remark, items, scopeWarehouseIds = null, canSale = false }) {
+async function update(id, { supplierId, supplierName, warehouseId, warehouseName, expectedDate, taxIncluded, taxRate, remark, items, scopeWarehouseIds = null, canSale = false, expectedEditFingerprint }) {
   const conn = await pool.getConnection()
   try {
     await conn.beginTransaction()
-    const row = await lockStatusRow(conn, { table: 'purchase_orders', id, columns: 'id, status, warehouse_id, tax_included, tax_rate', entityName: '采购单' })
+    const row = await lockStatusRow(conn, { table: 'purchase_orders', id, columns: editHeadColumns, entityName: '采购单' })
     assertInScope(scopeWarehouseIds, row.warehouse_id, '采购单')
     // 改单同时限制目标仓：不能把单据「搬」到 scope 之外的仓库
     assertInScope(scopeWarehouseIds, warehouseId, '采购单')
@@ -548,7 +547,14 @@ async function update(id, { supplierId, supplierName, warehouseId, warehouseName
     const [[financial]]=await conn.query('SELECT id FROM payment_records WHERE type=1 AND order_id=? LIMIT 1 FOR SHARE',[id])
     const [[executed]]=await conn.query('SELECT id FROM purchase_returns WHERE purchase_order_id=? AND status=3 AND deleted_at IS NULL LIMIT 1 FOR SHARE',[id])
     if(financial||executed)throw new AppError('采购单已有执行财务事实，不能重冻原分预算，请核对原账',409,'PURCHASE_CASH_BASIS_REQUIRED')
-    const folded = await preparePurchaseItems(conn, items, id)
+    // 沿用单头、关联校验、原行、商品的锁序。版本和停用商品复核共用锁内原行。
+    const [previous] = await conn.query(
+      `SELECT id, product_id, product_code, product_name, unit, entry_unit, article_number, spec, color,
+              quantity, entry_qty, conversion_rate, unit_price, amount, remark
+         FROM purchase_order_items WHERE order_id=? ORDER BY id FOR UPDATE`, [id],
+    )
+    assertEditBaseline(row, previous, expectedEditFingerprint)
+    const folded = await preparePurchaseItems(conn, items, previous)
     const total=cash.cashNumber(cash.sumCashCents(folded.map(i=>i.amount)))
     const nextTaxIncluded = taxIncluded !== undefined ? (taxIncluded ? 1 : 0) : Number(row.tax_included ? 1 : 0)
     const nextTaxRate = nextTaxIncluded

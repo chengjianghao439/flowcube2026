@@ -20,6 +20,8 @@ vi.mock('@/hooks/useProductQtyPolicies', () => ({ useProductQtyPolicies: () => (
 vi.mock('@/hooks/usePermission', () => ({ usePermission: () => ({ can: (code: string) => state.allowed == null || state.allowed.has(code) }) }))
 vi.mock('@/hooks/useActiveWorkspaceTab', () => ({ useActiveWorkspaceTab: () => true }))
 vi.mock('@/api/products', () => ({ getProductApi: async () => ({ units: [] }) }))
+vi.mock('@/api/purchase', () => ({ getSupplierPriceHistoryApi: async () => [] }))
+vi.mock('@/api/fulfillment', () => ({ getFulfillment: async () => ({ impacts: [] }) }))
 vi.mock('@/components/shared/OrderDetailSections', () => ({ OrderDetailSections: ({ children }: { children: React.ReactNode }) => <>{children}</> }))
 vi.mock('@/components/shared/WarehouseSelect', () => ({ WarehouseSelect: () => <button>选择仓库</button> }))
 vi.mock('@/components/finder', () => ({
@@ -35,7 +37,49 @@ const button = (text: string) => [...document.querySelectorAll('button')].find(b
 const click = async (text: string) => act(async () => button(text).click())
 const numbers = () => host.querySelectorAll<HTMLInputElement>('input[data-entry-input]')
 const setValue = (input: HTMLInputElement, value: string) => act(() => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, value); input.dispatchEvent(new Event('input', { bubbles: true })) })
-const order = (): PurchaseOrder => ({ id: 12, orderNo: 'PO12', status: 1, statusName: '草稿', supplierId: 1, supplierName: '供应商', warehouseId: 1, warehouseName: '仓库', totalAmount: 2.55, operatorId: 1, operatorName: '经办人', createdAt: '2026-10-09', items: [{ id: 1, productId: 11, productCode: 'P11', productName: '标准商品', unit: '个', quantity: 1, unitPrice: 2.55, amount: 2.55 }] })
+const order = (): PurchaseOrder => ({ id: 12, orderNo: 'PO12', status: 1, statusName: '草稿', editFingerprint: 'a'.repeat(64), supplierId: 1, supplierName: '供应商', warehouseId: 1, warehouseName: '仓库', totalAmount: 2.55, operatorId: 1, operatorName: '经办人', createdAt: '2026-10-09', items: [{ id: 1, productId: 11, productCode: 'P11', productName: '标准商品', unit: '个', quantity: 1, unitPrice: 2.55, amount: 2.55 }] })
+
+test('采购后台刷新后仍按进入编辑时的版本提交。冲突保留已填值并阻止继续覆盖', async () => {
+  state.order = order()
+  await render('/purchase/12'); await click('编辑')
+  setValue(numbers()[0], '9')
+  state.order = { ...order(), editFingerprint: 'b'.repeat(64), remark: '另一人更新' }
+  await render('/purchase/12')
+  expect(numbers()[0].value).toBe('9')
+  state.update.mockRejectedValueOnce({ status: 409, code: 'PURCHASE_EDIT_BASELINE_CONFLICT' })
+  await click('保存修改')
+  expect(state.update).toHaveBeenCalledWith({ id: 12, data: expect.objectContaining({
+    expectedEditFingerprint: 'a'.repeat(64), items: [expect.objectContaining({ quantity: 9 })],
+  }) })
+  expect(numbers()[0].value).toBe('9')
+  expect(host.querySelector('[role="alert"]')?.textContent).toContain('本次未保存')
+  expect(state.refetch).toHaveBeenCalledTimes(1)
+  await render('/purchase/12?edit=1')
+  expect(numbers()[0].value).toBe('9')
+  expect(button('保存修改').disabled).toBe(true)
+  await click('取消编辑')
+  expect(useDirtyGuardStore.getState().pendingConfirm).not.toBeNull()
+  expect(state.update).toHaveBeenCalledTimes(1)
+})
+
+test('采购取消后重开使用新版本，不沿用上次编辑依据', async () => {
+  state.order = order()
+  await render('/purchase/12?edit=1')
+  state.order = { ...order(), editFingerprint: 'b'.repeat(64) }
+  await render('/purchase/12')
+  await click('取消编辑'); await click('编辑')
+  setValue(numbers()[0], '7'); await click('保存修改')
+  expect(state.update).toHaveBeenCalledWith({ id: 12, data: expect.objectContaining({ expectedEditFingerprint: 'b'.repeat(64) }) })
+})
+
+test.each([undefined, '', ' ', 'x'.repeat(64), ['a'.repeat(64)]].map(value => ({ value })))('采购缺少合法版本 $value 时不降级成旧客户端保存', async ({ value }) => {
+  state.order = { ...order(), editFingerprint: value as string | undefined }
+  await render('/purchase/12'); await click('编辑')
+  expect(button('保存修改').disabled).toBe(true)
+  expect(host.querySelector('[role="alert"]')?.textContent).toContain('版本')
+  await click('保存修改')
+  expect(state.update).not.toHaveBeenCalled()
+})
 
 test('新增选择器取消前后均不插入草稿空行或虚增数量', async () => {
   await render(); await click('添加商品'); expect(numbers()).toHaveLength(0)
@@ -308,7 +352,10 @@ test('保存采购单跳转到虚拟列表外的第一条错误明细', async ()
     await click('编辑')
     expect(target()).toBeNull()
     await click('保存修改')
-    await act(async () => { await new Promise(resolve => setTimeout(resolve, 80)) })
+    // 滚动、虚拟行挂载和聚焦分帧发生。每帧都让 React 提交更新，按表单的重试上限观察。
+    for (let frame = 0; frame < 30 && document.activeElement !== target(); frame++) {
+      await act(async () => { await new Promise(requestAnimationFrame) })
+    }
     expect(target()?.getAttribute('aria-invalid')).toBe('true')
     expect(document.activeElement).toBe(target())
     expect(host.scrollTop).toBeGreaterThan(9000)

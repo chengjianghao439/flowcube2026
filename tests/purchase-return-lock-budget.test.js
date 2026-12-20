@@ -15,6 +15,7 @@ function load(file, deps) {
     if (Object.hasOwn(deps, name)) return deps[name]
     if(name==='../purchase/purchase.cash-money'||name==='./purchase.cash-money')return require('../backend/src/modules/purchase/purchase.cash-money')
     if(name==='../../utils/cashMoney')return require('../backend/src/utils/cashMoney')
+    if(name==='./purchase.edit-baseline')return require('../backend/src/modules/purchase/purchase.edit-baseline')
     unknown.push(`require ${file}: ${name}`); throw Error(`Unstubbed require ${file}: ${name}`)
   } }, { filename })
   return module.exports
@@ -32,8 +33,10 @@ function draftProductFixture(products, previous = []) {
   const order = { id: 81, warehouse_id: 8, supplier_id: 3, status: 1 }
   const stages = [], writes = [], checks = []
   let lines = previous
+  let writesAtStart = 0
+  let nextLine = 100
   const conn = {
-    async beginTransaction() { stages.push('begin') },
+    async beginTransaction() { writesAtStart = writes.length; stages.push('begin') },
     async rollback() { stages.push('rollback') },
     release() { stages.push('release') },
     async query(sql, args = []) {
@@ -47,7 +50,7 @@ function draftProductFixture(products, previous = []) {
       if (/FROM (sale_order_expected_bindings|payment_records|purchase_returns)/.test(sql)) return [[]]
       if (sql.startsWith('SELECT') && sql.includes('FROM purchase_order_items')) {
         assert.equal(Number(args[0]), order.id)
-        if (!writes.length) {
+        if (writes.length === writesAtStart) {
           assert.match(sql, /WHERE order_id=\? ORDER BY id FOR UPDATE/)
           stages.push('lock-lines')
         }
@@ -66,8 +69,8 @@ function draftProductFixture(products, previous = []) {
       if (/^(UPDATE purchase_orders|DELETE FROM purchase_order_items|INSERT INTO purchase_order_items)/.test(sql)) {
         writes.push(sql.split(' ')[0])
         if (sql.startsWith('INSERT')) {
-          lines = Array.from(args[0], (row, i) => ({
-            id: 100 + i, product_id: row[1], unit: row[4], entry_unit: row[5],
+          lines = Array.from(args[0], row => ({
+            id: nextLine++, product_id: row[1], unit: row[4], entry_unit: row[5],
             quantity: row[9], entry_qty: row[10], conversion_rate: row[11], unit_price: row[12], amount: row[13],
           }))
         }
@@ -95,12 +98,58 @@ function draftProductFixture(products, previous = []) {
     '../../utils/warehouseScope': scope, '../../utils/selfApprove': {}, '../../utils/pagination': {},
     '../../utils/priceReference': { async getPriceReferenceWarnings() { return [] } },
   })
-  const edit = items => service.update(order.id, { supplierId: 3, warehouseId: 8, items }, operator, [8])
-  return { edit, stages, writes, checks }
+  const edit = (items, options = {}) => service.update(order.id, { supplierId: 3, warehouseId: 8, items, ...options }, operator, [8])
+  return { edit, order, lines: () => lines, read: () => service.findById(order.id, [8]), stages, writes, checks }
 }
 
-const originalItem = { productId: 5, unit: '个', quantity: '8.00', entryUnit: '箱', entryQty: '2.00', conversionRate: '4.000000', unitPrice: '1.23450000' }
+const originalItem = { product_id: 5, unit: '个', quantity: '8.00', entry_unit: '箱', entry_qty: '2.00', conversion_rate: '4.000000', unit_price: '1.23450000' }
 const draftLine = { productId: 5, productCode: 'P5', productName: '合成商品', unit: '个', entryUnit: '箱', quantity: 2, unitPrice: 4.938 }
+
+test('采购草稿按详情原版本保存，旧客户端兼容，同秒重建原行后旧页面不能覆盖', async () => {
+  const f = draftProductFixture([{ id: 5, is_active: 1 }])
+  const start = await f.edit([draftLine])
+  assert.match(start.editFingerprint, /^[0-9a-f]{64}$/)
+  const baseline = { expectedEditFingerprint: start.editFingerprint }
+  assert.equal((await f.read()).editFingerprint, start.editFingerprint)
+  const saved = await f.edit([draftLine], baseline)
+  assert.notEqual(saved.editFingerprint, start.editFingerprint)
+  assert.equal(saved.items[0].amount, 9.88)
+  const oldWrites = f.writes.slice()
+  await assert.rejects(f.edit([{ ...draftLine, quantity: 3 }], baseline), e =>
+    e.statusCode === 409 && e.code === 'PURCHASE_EDIT_BASELINE_CONFLICT')
+  assert.deepEqual(f.stages.slice(-5), ['begin', 'lock-order', 'lock-lines', 'rollback', 'release'])
+  assert.deepEqual(f.writes, oldWrites)
+  const refreshed = await f.edit([{ ...draftLine, quantity: 3 }], { expectedEditFingerprint: saved.editFingerprint })
+  assert.equal(refreshed.items[0].quantity, 12)
+  assert.equal(refreshed.items[0].amount, 14.81)
+  f.order.status = 2
+  assert.equal((await f.read()).editFingerprint, undefined)
+})
+
+test('采购草稿修改版本前复核原仓和目标仓。锁内检查税率、交期、备注和原价，使用原行号排序', async () => {
+  const f = draftProductFixture([{ id: 5, is_active: 1 }])
+  const { editFingerprint } = await f.edit([draftLine, { ...draftLine, quantity: 3 }])
+  const oldWrites = f.writes.slice()
+  const expectConflict = opts => assert.rejects(f.edit([draftLine], { expectedEditFingerprint: editFingerprint, ...opts }),
+    e => e.statusCode === 409 && e.code === 'PURCHASE_EDIT_BASELINE_CONFLICT')
+  f.lines().reverse()
+  assert.equal((await f.read()).editFingerprint, editFingerprint)
+  for (const [target, field, changed] of [
+    [f.order, 'expected_date', '2040-02-29'], [f.order, 'tax_rate', '0.13'], [f.order, 'tax_included', 1],
+    [f.order, 'remark', '另改'], [f.order, 'supplier_id', 7], [f.lines()[0], 'remark', '补注'],
+    [f.lines()[0], 'unit_price', '1.23450001'], [f.lines()[0], 'entry_unit', '包'], [f.lines()[1], 'entry_qty', '1.00'],
+  ]) {
+    const before = target[field]
+    target[field] = changed
+    await expectConflict()
+    target[field] = before
+  }
+  for (const [scopeWarehouseIds, warehouseId] of [[[9], 9], [[8], 9]]) {
+    await assert.rejects(f.edit([draftLine], { scopeWarehouseIds, warehouseId, expectedEditFingerprint: 'f'.repeat(64) }),
+      e => e.statusCode === 403 && e.code === 'WAREHOUSE_SCOPE_DENIED')
+  }
+  assert.deepEqual(f.writes, oldWrites)
+})
 
 test('编辑采购先锁单与原行，再批量锁商品。停用、软删或不存在的替换行不得删除旧明细', async () => {
   for (const [bad, statusCode] of [[{ id: 6, is_active: 0 }, 400], [{ id: 6, is_active: 1, deleted_at: 1 }, 404], [null, 404]]) {
@@ -130,7 +179,7 @@ test('保留停用原行可同时选启用商品，重复商品只做一次批�
   assert.deepEqual(Array.from(saved.items, i => [i.productId, i.quantity, i.unitPrice, i.amount]), [[8, 3, 1.5, 4.5], [5, 8, 1.2345, 9.88], [8, 3, 1.5, 4.5]])
 })
 test('停用商品的多条旧明细可重排，缺历史录入单位和录入量时沿用基本单位，不合并重复行', async () => {
-  const legacy = { productId: 5, unit: '个', quantity: '2.00', entryUnit: null, entryQty: null, unitPrice: '3.00000000' }
+  const legacy = { product_id: 5, unit: '个', quantity: '2.00', entry_unit: null, entry_qty: null, unit_price: '3.00000000' }
   const f = draftProductFixture([{ id: 5, is_active: 0 }], [originalItem, legacy, legacy])
   const oldLine = { ...draftLine, entryUnit: null, quantity: 2, unitPrice: 3 }
   const saved = await f.edit([oldLine, draftLine, oldLine])

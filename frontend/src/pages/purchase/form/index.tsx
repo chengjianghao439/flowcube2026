@@ -173,15 +173,16 @@ export default function PurchaseFormPage() {
   }
 
   if (isNew) return <FormView key={`new-${copySession.seq}`} closeTab={closeTab} tabPath={tabPath} copyOrder={copySession.order} />
-  return <DetailView purchaseId={purchaseId!} closeTab={closeTab} tabPath={tabPath} />
+  return <DetailView key={purchaseId} purchaseId={purchaseId!} closeTab={closeTab} tabPath={tabPath} />
 }
 
-function FormView({ closeTab, tabPath, editOrder, copyOrder, onSaved, paused = false }: {
+function FormView({ closeTab, tabPath, editOrder, copyOrder, onSaved, onEditConflict, paused = false }: {
   closeTab: (targetPath?: string) => void
   tabPath: string
   editOrder?: PurchaseOrder
   copyOrder?: Partial<PurchaseOrder>
   onSaved?: () => void
+  onEditConflict?: () => void
   paused?: boolean
 }) {
   const navigate = useNavigate()
@@ -189,6 +190,9 @@ function FormView({ closeTab, tabPath, editOrder, copyOrder, onSaved, paused = f
   const createMutate = useCreatePurchase()
   const updateMutate = useUpdatePurchase()
   const isEdit = !!editOrder
+  const [editConflict, setEditConflict] = useState(false)
+  const missingVersion = isEdit && (typeof editOrder.editFingerprint !== 'string' || !/^[a-f0-9]{64}$/.test(editOrder.editFingerprint))
+  const editBlocked = missingVersion || editConflict
   const seedOrder = editOrder ?? copyOrder
   const submitting = createMutate.isPending || updateMutate.isPending
   const formId = useId()
@@ -399,7 +403,7 @@ function FormView({ closeTab, tabPath, editOrder, copyOrder, onSaved, paused = f
   const addError = issues.get('add')
 
   async function handleSubmit() {
-    if (submitLocked || submitting || paused) return
+    if (submitLocked || submitting || paused || editBlocked) return
     setValidationAttempted(true)
     const headerIssue = allIssues.find(issue => issue.target === 'party' || issue.target === 'warehouse')
     const target = headerIssue?.target ?? (invalidExpectedDate ? 'expected-date' : allIssues[0]?.target)
@@ -429,7 +433,9 @@ function FormView({ closeTab, tabPath, editOrder, copyOrder, onSaved, paused = f
     try {
       setSubmitLocked(true)
       if (isEdit && editOrder) {
-        const saved = await updateMutate.mutateAsync({ id: editOrder.id, data: payload })
+        const saved = await updateMutate.mutateAsync({
+          id: editOrder.id, data: { ...payload, expectedEditFingerprint: editOrder.editFingerprint },
+        })
         toast.success('已保存')
         if (saved?.priceWarnings?.length) {
           const summaryText = saved.priceWarnings.slice(0, 2).map(w => `${w.productName}（偏离近${w.count}次均价 ¥${w.avgPrice} 达 ${w.deviationPct > 0 ? '+' : ''}${w.deviationPct}%）`).join('；')
@@ -446,7 +452,11 @@ function FormView({ closeTab, tabPath, editOrder, copyOrder, onSaved, paused = f
         }
         closeTab(id ? `/purchase/${id}` : '/purchase')
       }
-    } catch (_) {
+    } catch (error) {
+      if (isEdit && (error as { code?: string })?.code === 'PURCHASE_EDIT_BASELINE_CONFLICT') {
+        setEditConflict(true)
+        onEditConflict?.()
+      }
     } finally {
       setSubmitLocked(false)
     }
@@ -525,7 +535,7 @@ function FormView({ closeTab, tabPath, editOrder, copyOrder, onSaved, paused = f
             <Button variant="outline" disabled={submitting || submitLocked} onClick={() => requestLeave(() => isEdit ? onSaved?.() : closeTab())}>
               {isEdit ? '取消编辑' : '取消'}
             </Button>
-            <Button onClick={handleSubmit} disabled={submitting || submitLocked || paused} className="gap-1.5">
+            <Button onClick={handleSubmit} disabled={submitting || submitLocked || paused || editBlocked} className="gap-1.5">
               {submitting || submitLocked ? (
                 <>
                   <Loader2 className="h-4 w-4 motion-safe:animate-spin" />
@@ -542,6 +552,12 @@ function FormView({ closeTab, tabPath, editOrder, copyOrder, onSaved, paused = f
         }
       />
 
+      {editBlocked && (
+        <div role="alert" className="rounded-md border border-warning/30 bg-warning/5 px-3 py-2 text-sm">
+          {missingVersion ? '未读取到采购单版本，暂时无法保存。' : '采购单已更新，本次未保存。'}
+          请先复制需要保留的内容，再取消编辑，重新读取最新采购单后核对。
+        </div>
+      )}
       <SectionCard title="订单信息" compact>
         <div className="grid grid-cols-1 items-start gap-4 sm:grid-cols-2 lg:grid-cols-4 [&>*]:min-w-0">
           <div data-entry-field="party" className="space-y-1.5">
@@ -747,8 +763,12 @@ function DetailView({ purchaseId, closeTab, tabPath }: { purchaseId: number; clo
   }
   const canApprove = can(PERMISSIONS.PURCHASE_ORDER_APPROVE)
   const canEdit = can(PERMISSIONS.PURCHASE_ORDER_CREATE)
-  const [editing, setEditing] = useState(false)
-  usePurchaseEditEntry(tabPath, !!order && !isLoading && !isFetching && !error, () => { if (order?.status === 1 && canEdit) setEditing(true) })
+  // 轮询仍用于判断状态和权限。编辑内容与提交版本始终来自打开时的同一次详情读取。
+  const [editing, setEditing] = useState<PurchaseOrder | null>(null)
+  function startEdit() {
+    if (order?.status === 1 && canEdit) setEditing(current => current ?? order)
+  }
+  usePurchaseEditEntry(tabPath, !!order && !isLoading && !isFetching && !error, startEdit)
 
   const [confirmState, setConfirmState] = useState<{
     open: boolean
@@ -827,7 +847,7 @@ function DetailView({ purchaseId, closeTab, tabPath }: { purchaseId: number; clo
       setCreatingInbound(false)
     }
   }
-  const editPaused = editing && (accessUnavailable || !canEdit || order.status !== 1)
+  const editPaused = !!editing && (accessUnavailable || !canEdit || order.status !== 1)
   const pauseReason = status === 403 ? '没有权限查看采购单' : status === 404 ? '采购单不存在或已删除' : !canEdit ? '当前没有采购编辑权限' : '采购单已不是草稿，无法继续编辑'
 
   return (
@@ -841,7 +861,8 @@ function DetailView({ purchaseId, closeTab, tabPath }: { purchaseId: number; clo
         <Button size="sm" variant="outline" onClick={() => { void refetch() }}>重试</Button>
       </div>
       <div hidden={editPaused} className="flex min-w-0 flex-col gap-3">
-      {editing ? <FormView editOrder={order} closeTab={closeTab} tabPath={tabPath} paused={editPaused} onSaved={() => setEditing(false)} /> : <>
+      {editing ? <FormView editOrder={editing} closeTab={closeTab} tabPath={tabPath} paused={editPaused}
+        onEditConflict={() => { void refetch() }} onSaved={() => setEditing(null)} /> : <>
       <ActionBar
         title={order.orderNo}
         description="核对采购明细、金额与收货进度。"
@@ -918,7 +939,7 @@ function DetailView({ purchaseId, closeTab, tabPath }: { purchaseId: number; clo
               </Button>
             )}
             {order.status === 1 && canEdit && (
-              <Button variant={canConfirm ? 'outline' : 'default'} disabled={isPending} onClick={() => setEditing(true)}>
+              <Button variant={canConfirm ? 'outline' : 'default'} disabled={isPending} onClick={startEdit}>
                 编辑
               </Button>
             )}

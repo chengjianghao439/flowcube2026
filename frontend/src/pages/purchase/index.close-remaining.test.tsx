@@ -12,8 +12,28 @@ import { kitQuerySession } from '@/lib/kitRecoveryIdentity'
 import type { TableColumn } from '@/types'
 import type { PurchaseOrder } from '@/types/purchase'
 
-const io = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn(), defaults: { baseURL: '/a' }, invalidate: vi.fn() }))
-vi.mock('@/api/client', () => ({ default: { defaults: io.defaults }, payloadClient: { get: io.get, post: io.post } }))
+const io = vi.hoisted(() => {
+  let baseURL = '/a'
+  const listeners = new Set<() => void>()
+  const defaults = {
+    get baseURL() { return baseURL },
+    set baseURL(next: string) {
+      if (baseURL === next) return
+      baseURL = next
+      listeners.forEach(notify => notify())
+    },
+  }
+  return { get: vi.fn(), post: vi.fn(), defaults, listeners, invalidate: vi.fn() }
+})
+vi.mock('@/api/client', () => ({
+  default: { defaults: io.defaults },
+  getApiClientBaseURL: () => io.defaults.baseURL,
+  subscribeApiClientBaseURL: (notify: () => void) => {
+    io.listeners.add(notify)
+    return () => { io.listeners.delete(notify) }
+  },
+  payloadClient: { get: io.get, post: io.post },
+}))
 vi.mock('@/hooks/useInvalidate', () => ({ useInvalidate: () => io.invalidate }))
 vi.mock('@/components/print/OrderPrintOverlay', () => ({ OrderPrintOverlay: () => null }))
 vi.mock('./PurchaseQueryDialog', () => ({ default: () => null }))

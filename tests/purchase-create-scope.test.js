@@ -12,6 +12,7 @@ function load(relative, deps, transform = source => source) {
     if (Object.hasOwn(deps, name)) return deps[name]
     if(name==='../../utils/cashMoney')return require('../backend/src/utils/cashMoney')
     if(name==='./purchase.cash-money')return require('../backend/src/modules/purchase/purchase.cash-money')
+    if(name==='./purchase.edit-baseline')return require('../backend/src/modules/purchase/purchase.edit-baseline')
     throw Error(`未 stub 依赖 ${name}`)
   } }, { filename })
   return module.exports
@@ -20,6 +21,25 @@ const scope = load('utils/warehouseScope.js', { '../config/db': {}, './AppError'
 const shortReceipt = load('modules/inbound-tasks/inbound-tasks.short-receipt.js', { '../../utils/AppError': AppError, '../../utils/warehouseScope': scope, './inbound-tasks.cost': require('../backend/src/modules/inbound-tasks/inbound-tasks.cost') })
 const closeReceipt = load('modules/purchase/purchase.close-receipt.js', { '../../utils/AppError': AppError, '../../utils/warehouseScope': scope })
 const body = { supplierId: 3, supplierName: '合成供商', warehouseId: 8, warehouseName: '合成仓', items: [{ productId: 5, productCode: 'P5', productName: '合成商品', unit: '个', quantity: 2, unitPrice: 1.2345 }], operator: { userId: 7, realName: '合成制单人' }, requestKey: 'same-key' }
+test('只有采购编辑保留原单版本字段。省略时兼容旧请求，空白和格式错误不能当作省略', () => {
+  const routes = load('modules/purchase/purchase.routes.js', {
+    express: require('../backend/node_modules/express'), zod: require('../backend/node_modules/zod'),
+    './purchase.controller': new Proxy({}, { get: () => () => {} }),
+    '../../middleware/auth': { authMiddleware() {}, requirePermission: () => () => {} },
+    '../../constants/permissions': require('../backend/src/constants/permissions'),
+    '../../utils/route': require('../backend/src/utils/route'),
+  })
+  const schema = (method, path) => routes.stack.find(layer => layer.route?.path === path && layer.route.methods[method])
+    .route.stack.find(layer => layer.handle.__zodSchema).handle.__zodSchema
+  const create = schema('post', '/'), edit = schema('put', '/:id')
+  const expectedEditFingerprint = 'a'.repeat(64)
+  assert.equal(edit.parse({ ...body, expectedEditFingerprint }).expectedEditFingerprint, expectedEditFingerprint)
+  assert.equal(create.parse({ ...body, expectedEditFingerprint }).expectedEditFingerprint, undefined)
+  assert.equal(edit.parse(body).expectedEditFingerprint, undefined)
+  for (const invalid of [null, false, '', ' ', '0'.repeat(63), 'a'.repeat(65), 'g'.repeat(64), expectedEditFingerprint + '\n']) {
+    assert.equal(edit.safeParse({ ...body, expectedEditFingerprint: invalid }).success, false)
+  }
+})
 function fixture({ replay = false, savedWarehouse = 8, missingReceipt = false, wrongResource = false, missingOrder = false, nullWarehouse = false, missingWarehouse = false, activeWarehouse = true, priceRefs = [], products = [{ id: 5, is_active: 1 }] } = {}) {
   const events = [], queries = []
   const conn = {

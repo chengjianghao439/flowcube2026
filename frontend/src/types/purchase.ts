@@ -49,6 +49,8 @@ export interface PurchaseDemandSaleLink {
 export interface PurchaseOrder {
   id: number
   orderNo: string
+  /** 仅草稿详情提供，编辑时保留打开表单时的原值。 */
+  editFingerprint?: string
   supplierId: number
   supplierName: string
   warehouseId: number
@@ -98,6 +100,8 @@ export interface CreatePurchaseDemandLinkInput {
   demandQty: number
 }
 export interface CreatePurchaseParams {
+  /** 仅编辑已有草稿时发送。 */
+  expectedEditFingerprint?: string
   supplierId: number
   supplierName: string
   warehouseId: number
