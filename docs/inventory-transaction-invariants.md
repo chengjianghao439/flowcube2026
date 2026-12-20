@@ -1,5 +1,13 @@
 # 库存 / 事务 / 幂等不变量
 
+## 仓内扫码重试的原操作核对
+
+收货、上架、拣货、复核、装箱增加与移出在原任务或包裹、操作人、设备和仓库范围校验之后处理原键。第一次写入将业务内容摘要放入既有 `operation_requests.request_fingerprint`，与业务结果一起提交。收货以商品及有序分箱量为准，单箱简写与一箱等价。上架包含原箱、目标位及记录的推荐位偏离信息。拣货按原明细、商品、箱、条码、模式、数量和位置核对。复核核对扫描的条码。装箱区分商品与取货标签、行号、指定数量和自动分配或整行移出。原动作不变才返回原成功，同一动作换内容时返回 `409 REQUEST_BODY_CONFLICT`，不改变库存、进度、款项或打印任务。新的独立请求键仍走原流程。
+
+旧固定动作与旧带单号回执沿用原归属判断。旧收货按回执里的箱序及每箱数量核原任务、商品和条码。旧上架按当次唯一上架事件核对，不从现库位倒推。旧拣货及复核须有原扫码记录，取货标签同时核对来源盒和新标签。改单归还可能改量或清除原记录，不能把剩余量当成最初扫描量。旧装箱只在能核对本次添加的条码及明确增量时回放。旧移出只存剩余量，不能确认原移出量。依据不足时保留记录，仍可在原权限与保留期内通过 `GET /api/system/request-status/:key` 核对原结果。不会用重试内容回填旧记录。
+
+回归见 `tests/warehouse-work-receipt.test.js`、`tests/concurrency-guards.smoke.test.js` 和专用库的 `tests/pack-quota.smoke.test.js`、`tests/pack-remove-void-replay.smoke.test.js`。
+
 ## 调拨和原单历史的读取
 
 调出扫码后，箱子已归调入仓并在途。原仓的收货和销退历史保留箱号、初始数量和办理信息。越出当前范围或已删除的箱子不得补出现在的数量、状态和库位。在途箱可由有权账号看到在途状态和余量，不能把原库位当成当前库位。调回后按当前实物归属重新判断。打印记录始终按任务发生仓过滤，设备改仓后另核当前设备归属。
@@ -273,7 +281,7 @@
 - **箱贴补打 `print-label` 同样必须同事务**：controller 原用 **pool** 做 begin（自动提交）、业务在另一条连接、`complete` 又在 pool —— 既有「队列已提交、回执未落」的半成功窗口，又有「失败留 `PENDING` 把原 key 永久挡住」。现下沉到 `packages.service.printPackageLabel`：**范围 / 设备仓校验先于 begin/replay** → 锁 task → 锁 package 复查归属 → begin/replay → 入队（`conn`）→ `dispatchHint`（**同一 conn**）→ `complete`（`conn`）→ commit；任一环失败**整体回滚**。
 - **缺箱在 `begin` 之前明确 404**：不留回执行、不留队列行，**原 key 可直接重试**（不要为了「总是留痕」补一条 FAILED —— 那正是把重试永久挡死的写法）。
 - **资源级幂等键必须绑资源**：箱贴的打印幂等键由 `package_label:<requestKey>` 改为 **`package_label:<packageId>:<requestKey>`** —— 只带 requestKey 时，同一 key 用到另一只箱上会命中前一箱的**活跃 job**（`createRecord` 见同 key + 同仓 + 同 jobType 即原样返回），后一只箱**根本没进队**而调用方拿到「已入队」和**别人的** job。**不做截断**（截断引入隐式碰撞），超长由 `createRecord` 明确 400 并整体回滚。
-- **已确认回执在「写重放」与「查询回执」两个入口都要校验自洽**：`GET /api/system/request-status` 是前端恢复的实际入口，公共 hook 一看到 `status==='success'` 就清 pending 并当成功，之后再无校验点。`packages/packages.receipt-guard.js` 的 `assertPrintLabelReceiptConsistent` 对 `package.print-label` 的 `SUCCESS` 校验 `data.job` 的 `refType/refId` 与 `receipt.resourceId` 一致，不一致 **409 要求人工核对原打印**（**不自动补打**、**不改写历史行**）；`operationRequest` 的查询匹配语义不动。
+- **已确认回执在「写重放」与「查询回执」两个入口都要校验自洽**：`GET /api/system/request-status/:key` 是前端恢复的实际入口，公共 hook 一看到 `status==='success'` 就清 pending 并当成功，之后再无校验点。`packages/packages.receipt-guard.js` 的 `assertPrintLabelReceiptConsistent` 对 `package.print-label` 的 `SUCCESS` 校验 `data.job` 的 `refType/refId` 与 `receipt.resourceId` 一致，不一致 **409 要求人工核对原打印**（**不自动补打**、**不改写历史行**）；`operationRequest` 的查询匹配语义不动。
 - **`pack-done` 的状态规则必须排在幂等 `begin/replay` 之后**：原顺序下任务推进到 6 后**原 key 重放会被状态规则挡成 400**（与新 key 对旧状态**同一条文案**，合法重放拿不回原回执）。顺序固定为
   `锁任务 → 范围/设备仓 → 取消/改单闸 → begin/replay → 状态规则 → 打印闭环 → CAS`；**新 key 对已推进状态照旧 400**，两者必须**分别**断言。
 - 触发点：`tests/pack-done-replay.smoke.test.js`（8 项）。

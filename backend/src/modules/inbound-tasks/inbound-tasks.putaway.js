@@ -8,6 +8,7 @@ const { assertTaskCanPutaway } = require('./inbound-tasks.status')
 const { lockStatusRow, compareAndSetStatus } = require('../../utils/statusTransition')
 const { assertStatusAction } = require('../../constants/documentStatusRules')
 const { beginResourceOperationRequest, completeOperationRequest } = require('../../utils/operationRequest')
+const { putawayIntent } = require('../warehouse-tasks/warehouse-scan-intent')
 const { settlePurchaseOnAudit } = require('./inbound-tasks.settle')
 const { reduceExpectedBindings } = require('../../utils/expectedStock')
 const { assertInScope } = require('../../utils/warehouseScope')
@@ -119,6 +120,7 @@ async function putaway(taskId, { containerId, locationId, deviatedFromSuggestion
     const requestState = await beginResourceOperationRequest(conn, {
       requestKey,
       action: 'inbound.putaway',
+      intent: putawayIntent({ containerId, locationId, deviatedFromSuggestion, suggestedLocationCode }),
       userId: operator?.userId ?? null,
       resourceType: 'inbound_task',
       resourceId: taskId,

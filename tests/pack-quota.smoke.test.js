@@ -322,6 +322,14 @@ async function main() {
 
       const replay = await addByLabel(pkgId, t.picks[0].barcode, k)
       assert.ok(replay.ok, `同键重放应返回原结果：${replay.status} ${JSON.stringify(replay.data).slice(0, 220)}`)
+      for (const changed of [
+        await addByLabel(pkgId, t.picks[1].barcode, k),
+        await addByLabel(pkgId, t.picks[0].barcode, k, 1),
+        await addByLabel(pkgId, t.picks[0].barcode, k, Number(first.data.data.addedQty)),
+      ]) {
+        assert.equal(changed.status, 409, '原键不能换标签，也不能将自动分配改成指定数量')
+        assert.equal(changed.data?.code, 'REQUEST_BODY_CONFLICT')
+      }
       assert.equal(Number(replay.data.data.qty), Number(first.data.data.qty), '重放应返回原数量')
       const after = await pkgItems(pkgId)
       assert.equal(after.length, before.length, '重放不得新增行')

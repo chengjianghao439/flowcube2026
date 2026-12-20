@@ -24,6 +24,7 @@ const { findById, loadPurchasableCandidates } = require('./inbound-tasks.query')
 const { lockStatusRow, compareAndSetStatus } = require('../../utils/statusTransition')
 const { assertStatusAction } = require('../../constants/documentStatusRules')
 const { beginResourceOperationRequest, completeOperationRequest } = require('../../utils/operationRequest')
+const { receiveIntent } = require('../warehouse-tasks/warehouse-scan-intent')
 const { beginReprintIntent, completeReprintIntent } = require('../print-jobs/print-jobs.reprint-intent')
 const { beginInboundCreate, replayInboundCreate } = require('./inbound-tasks.create-receipt')
 const { normalizeEditItems, normalizeFreight } = require('./inbound-tasks.edit-rules')
@@ -318,6 +319,7 @@ async function receive(taskId, payload, { userId, requestKey, pdaWarehouseId, sc
     const requestState = await beginResourceOperationRequest(conn, {
       requestKey,
       action: 'inbound.receive',
+      intent: receiveIntent(productIdN, normalizedPackages),
       userId: userId || null,
       resourceType: 'inbound_task',
       resourceId: taskId,

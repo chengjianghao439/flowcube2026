@@ -3,6 +3,7 @@ const { assertTaskShipmentQuantity } = require('../sale/sale.shipping-quantity')
 const { assertQtyScale } = require('../../utils/qtyPrecision')
 const { roundQty } = require('../../utils/unitConversion')
 const { beginResourceOperationRequest, completeOperationRequest } = require('../../utils/operationRequest')
+const { addItemIntent, removeItemIntent } = require('../warehouse-tasks/warehouse-scan-intent')
 const { pool } = require('../../config/db')
 const AppError = require('../../utils/AppError')
 const printJobs = require('../print-jobs/print-jobs.service')
@@ -231,6 +232,7 @@ async function addItem(packageId, { productCode, labelBarcode, qty }, { requestK
       // base action：helper 会**无条件**再拼 `.resourceId`（`scopedAction = base.resourceId`），
       // 所以这里传 `package.add`，由 resourceId 绑定到具体箱子
       action: 'package.add',
+      intent: addItemIntent({ labelBarcode, productCode, qty }),
       userId: userId || null,
       resourceType: 'package',
       resourceId: packageId,
@@ -540,6 +542,7 @@ async function removeItem(packageId, { itemId, qty }, { requestKey, userId, scop
       requestKey,
       // base action：helper 会**无条件**再拼 `.resourceId`，所以这里传 `package.remove-item`
       action: 'package.remove-item',
+      intent: removeItemIntent({ itemId, qty }),
       userId: userId || null,
       resourceType: 'package',
       resourceId: packageId,

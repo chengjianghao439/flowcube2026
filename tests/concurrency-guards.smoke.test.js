@@ -134,6 +134,14 @@ async function scenarioInboundReceiveIdempotent(log, ctx, adminToken) {
   })
   const [a, b] = await Promise.all([request(), request()])
   log.assert('receive 并发重复提交均返回成功', a.ok && b.ok, `a=${a.status} b=${b.status}`)
+  const receive = body => ctx.http.post(`/api/inbound-tasks/${inboundTaskId}/receive`, {
+    token: adminToken, headers: ctx.pdaHeaders({ 'X-Request-Key': requestKey }),
+    json: { productId: Number(ctx.product.id), ...body },
+  })
+  const same = await receive({ qty: 4 })
+  log.assert('单箱简写与原分箱请求等价', same.ok && same.data.data.containerId === a.data.data.containerId)
+  const changed = await receive({ packages: [{ qty: 1 }, { qty: 3 }] })
+  log.assert('收货同键同总量改分箱不能回放成功', changed.status === 409 && changed.data?.code === 'REQUEST_BODY_CONFLICT')
   const containers = await dbQuery(
     ctx.pool,
     'SELECT id FROM inventory_containers WHERE inbound_task_id = ? AND deleted_at IS NULL',
@@ -147,6 +155,23 @@ async function scenarioInboundReceiveIdempotent(log, ctx, adminToken) {
     [containers[0]?.id || 0],
   )
   log.assert('重复 receive 只生成一个标签任务', jobs.length === 1, `count=${jobs.length}`)
+  const putawayKey = randomRef('putaway-idem')
+  const putaway = (containerId, locationId) => ctx.http.post(`/api/inbound-tasks/${inboundTaskId}/putaway`, {
+    token: adminToken, headers: ctx.pdaHeaders({ 'X-Request-Key': putawayKey }), json: { containerId, locationId },
+  })
+  const cid = Number(containers[0].id)
+  const dest = Number(ctx.location.id)
+  const first = await putaway(cid, dest)
+  log.assert('原上架及同键原箱重放成功', first.ok && (await putaway(cid, dest)).ok)
+  for (const [box, target] of [[cid + 1, dest], [cid, dest + 1]]) {
+    const conflict = await putaway(box, target)
+    log.assert('上架同键换箱或库位拒绝回放 ' + box + '/' + target, conflict.status === 409 && conflict.data?.code === 'REQUEST_BODY_CONFLICT')
+  }
+  // 历史回执无指纹。真实入库事件仍能证明原箱和原库位，不能从新请求补写历史。
+  await ctx.pool.query('UPDATE operation_requests SET request_fingerprint=NULL WHERE request_key=? AND action=?', [putawayKey, 'inbound.putaway.' + inboundTaskId])
+  log.assert('旧上架可核实原位置', (await putaway(cid, dest)).ok && (await putaway(cid, dest + 1)).status === 409)
+  const [old] = await dbQuery(ctx.pool, 'SELECT request_fingerprint FROM operation_requests WHERE request_key=?', [putawayKey])
+  log.assert('核对旧上架不补写回执', old.request_fingerprint === null)
 }
 
 async function scenarioInboundReceiveNoPrinterStillRecords(log, ctx, adminToken) {
@@ -453,7 +478,18 @@ async function scenarioInboundReceiveCrossTaskKeyReuse(log, ctx, adminToken) {
 async function scenarioScanLogCheckReplaySameTask(log, ctx, adminToken) {
   log.section('Scenario: 同单据同请求键仍走回执重放（复核扫码）')
   // fixture A 用来证明同单据重放
-  const a = await setupTaskWithLockedContainer(ctx, adminToken)
+  const pickKey = randomRef('pick-replay')
+  const a = await setupTaskWithLockedContainer(ctx, adminToken, pickKey)
+  const repick = updates => ctx.http.post('/api/scan-logs', {
+    token: adminToken, headers: ctx.pdaHeaders({ 'X-Request-Key': pickKey }),
+    json: { taskId: a.taskId, itemId: a.itemId, containerId: a.container.id, barcode: a.container.barcode,
+      productId: Number(ctx.product.id), qty: 1, scanMode: '整件', ...updates },
+  })
+  log.assert('同键原拣货请求仍返回成功', (await repick({})).ok)
+  for (const fields of [{ qty: 2 }, { barcode: a.container.barcode + 'X' }, { scanMode: '散件' }, { containerId: Number(a.container.id) + 1 }]) {
+    const changed = await repick(fields)
+    log.assert('拣货同键变更拒绝回放 ' + Object.keys(fields)[0], changed.status === 409 && changed.data?.code === 'REQUEST_BODY_CONFLICT')
+  }
   await advanceTaskToStage(ctx, adminToken, { taskId: a.taskId, container: a.container }, 'checking')
   const requestKey = randomRef('check-replay')
   const call = (taskId, container, key) => ctx.http.post('/api/scan-logs/check', {
@@ -464,6 +500,8 @@ async function scenarioScanLogCheckReplaySameTask(log, ctx, adminToken) {
   const first = await call(a.taskId, a.container, requestKey)
   log.assert('第一次复核扫码成功且任务收口', first.ok, `status=${first.status} body=${JSON.stringify(first.data).slice(0, 160)}`)
   const second = await call(a.taskId, a.container, requestKey)
+  const changed = await call(a.taskId, { barcode: a.container.barcode + 'X' }, requestKey)
+  log.assert('复核完成后同键换条码不得回原成功', changed.status === 409 && changed.data?.code === 'REQUEST_BODY_CONFLICT')
   log.assert('同单据同请求键重复提交仍返回成功（走重放而非重执行）',
     second.ok, `status=${second.status} body=${JSON.stringify(second.data).slice(0, 200)}`)
   log.assert('重放返回与首次完全相同的响应体',
@@ -530,7 +568,7 @@ async function scenarioScanLogCheckReplaySameTask(log, ctx, adminToken) {
 // 建单→占库→ship→PDA拣一个容器，返回 { taskId, container, itemId }。
 // 供下面「取消逆向归还」系列场景复用：这些场景都需要一个「已经拣了至少一个容器」的任务
 // 作为起点，才会触发新的取消分流分支（0容器仍走老的立即取消逻辑，不在这里覆盖）。
-async function setupTaskWithLockedContainer(ctx, token) {
+async function setupTaskWithLockedContainer(ctx, token, pickKey) {
   // 专门为本容器指定一个真实库位（locationId），不复用共享 product/warehouse 池子里
   // 其它场景（如 seedActiveContainer 默认调用）留下的无库位容器——取消逆向归还必须
   // 校验"扫回原库位"，容器没有库位这个前置条件本身就不成立，会跟真实生产路径（收货
@@ -552,7 +590,7 @@ async function setupTaskWithLockedContainer(ctx, token) {
     [seeded.containerId],
   )
   await ctx.http.post('/api/scan-logs', {
-    token, headers: ctx.pdaHeaders(),
+    token, headers: ctx.pdaHeaders(pickKey ? { 'X-Request-Key': pickKey } : {}),
     json: { taskId, itemId: itemRow.id, containerId: container.id, barcode: container.barcode, productId: Number(ctx.product.id), qty: 1, scanMode: '整件' },
   })
   return { taskId, itemId: itemRow.id, container, saleId }

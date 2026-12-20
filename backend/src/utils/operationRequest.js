@@ -41,18 +41,32 @@ async function getOperationRequest({ requestKey, action, userId, conn = pool, fo
   }
 }
 
-async function beginOperationRequest(conn, { requestKey, action, userId }) {
+// 只对声明了业务内容的资源动作启用。既有查询、创建类动作和未带键的旧客户端不变。
+async function assertReplayIntent(conn, row, binding) {
+  if (!binding) return
+  const sameResource = row.resource_type === binding.resourceType && Number(row.resource_id) === binding.resourceId
+  const matches = sameResource && row.responseData != null && (row.request_fingerprint != null
+    ? row.request_fingerprint === binding.fingerprint
+    : await binding.matchesLegacy?.(conn, row))
+  if (!matches) {
+    throw new AppError('无法确认与原操作内容一致，请查询原请求结果并核对实物，勿重复操作', 409, 'REQUEST_BODY_CONFLICT')
+  }
+}
+
+async function beginOperationRequest(conn, { requestKey, action, userId, binding }) {
   const key = normalizeRequestKey(requestKey)
   if (!key) return { enabled: false }
   const uid = userId != null ? Number(userId) : null
   const normalizedAction = String(action)
 
   try {
-    const [r] = await conn.query(
-      `INSERT INTO operation_requests (request_key, action, user_id, status)
-       VALUES (?, ?, ?, ?)`,
-      [key, normalizedAction, uid, STATUS.PENDING],
-    )
+    const args = [key, normalizedAction, uid, STATUS.PENDING]
+    const [r] = binding
+      ? await conn.query(
+        'INSERT INTO operation_requests (request_key, action, user_id, status, request_fingerprint) VALUES (?, ?, ?, ?, ?)',
+        [...args, binding.fingerprint],
+      )
+      : await conn.query('INSERT INTO operation_requests (request_key, action, user_id, status) VALUES (?, ?, ?, ?)', args)
     return {
       enabled: true,
       id: Number(r.insertId),
@@ -78,6 +92,7 @@ async function beginOperationRequest(conn, { requestKey, action, userId }) {
       throw new AppError('请求结果暂不可确认，请稍后重试', 409, 'REQUEST_IN_PROGRESS')
     }
     if (Number(existing.status) === STATUS.SUCCESS) {
+      await assertReplayIntent(conn, existing, binding)
       return {
         enabled: true,
         id: Number(existing.id),
@@ -144,7 +159,7 @@ async function failOperationRequest({ requestKey, action, userId, errorMessage, 
  * 成功且回执行的 resource_type/resource_id 都属于本单据才原样回放；否则明确 409。
  * resourceId 必须是正整数；调用方传入非正整数属编程错误，直接 500，不静默降级。
  */
-async function beginResourceOperationRequest(conn, { requestKey, action, userId, resourceType, resourceId }) {
+async function beginResourceOperationRequest(conn, { requestKey, action, userId, resourceType, resourceId, intent }) {
   const key = normalizeRequestKey(requestKey)
   if (!key) return { enabled: false }
 
@@ -155,12 +170,18 @@ async function beginResourceOperationRequest(conn, { requestKey, action, userId,
     throw new AppError(`资源级幂等要求正整数 resourceId（action=${baseAction}）`, 500)
   }
   const scopedAction = `${baseAction}.${numericResourceId}`
+  const binding = intent && {
+    resourceType, resourceId: numericResourceId,
+    fingerprint: creationFingerprint({ version: 1, action: scopedAction, body: intent.body }),
+    matchesLegacy: intent.matchesLegacy,
+  }
 
   const legacy = await getOperationRequest({ requestKey: key, action: baseAction, userId: uid, conn })
   if (legacy) {
     const sameResource = legacy.resource_type === String(resourceType)
       && Number(legacy.resource_id) === numericResourceId
     if (Number(legacy.status) === STATUS.SUCCESS && sameResource) {
+      await assertReplayIntent(conn, legacy, binding)
       return {
         enabled: true,
         id: Number(legacy.id),
@@ -186,7 +207,7 @@ async function beginResourceOperationRequest(conn, { requestKey, action, userId,
     )
   }
 
-  return beginOperationRequest(conn, { requestKey: key, action: scopedAction, userId: uid })
+  return beginOperationRequest(conn, { requestKey: key, action: scopedAction, userId: uid, binding })
 }
 
 async function getOperationRequestStatus({ requestKey, action, userId, receiptContext = null }) {

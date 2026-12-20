@@ -417,6 +417,7 @@ function fixture({ verified = true, photographed = true, waitBudget = false, leg
     '../../utils/AppError': AppError, './inbound-tasks.edit-rules': editRules,
   })
   const inbound = load('modules/inbound-tasks/inbound-tasks.command.js', {
+    '../warehouse-tasks/warehouse-scan-intent': require('../backend/src/modules/warehouse-tasks/warehouse-scan-intent'),
     '../fulfillment/fulfillment.refresh': { commitFulfillment }, '../../config/db': { pool: { getConnection: async () => conn } }, '../../utils/qtyPrecision': {}, '../../utils/AppError': AppError,
     '../../engine/containerEngine': {}, '../print-jobs/print-jobs.service': {}, './inbound-tasks.helpers': { ...sources, appendInboundEvent: async () => {} }, '../../config/env': {},
     '../../utils/warehouseScope': scope, './inbound-tasks.status': {}, './inbound-tasks.putaway': { tryFinishTask: async () => events.push('finish') }, './inbound-tasks.query': {},

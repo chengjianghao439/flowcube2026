@@ -5,6 +5,78 @@ const assert = require('node:assert/strict')
 const work = require('../backend/src/modules/warehouse-tasks/warehouse-work-receipt')
 const shortage = require('../backend/src/modules/warehouse-tasks/warehouse-shortage-receipt')
 const transfer = require('../backend/src/modules/transfer/transfer.work-receipt')
+const scans = require('../backend/src/modules/warehouse-tasks/warehouse-scan-intent')
+
+test('同一两位数量的计算噪声不改变原意图，真实超精度不得冒用原键', () => {
+  for (const make of [
+    qty => scans.receiveIntent(3, [{ qty }]),
+    qty => scans.pickIntent({ productId: 3, qty }, 1),
+    qty => scans.addItemIntent({ productCode: 'SKU', qty }),
+    qty => scans.removeItemIntent({ itemId: 6, qty }),
+  ]) {
+    assert.deepEqual(make(0.1 + 0.2).body, make(0.3).body)
+    assert.notDeepEqual(make(0.301).body, make(0.3).body)
+    assert.notDeepEqual(make(0.0001).body, make(0).body)
+  }
+})
+
+test('原商品分箱须与旧回执顺序、商品和容器逐一对应，不能根据总量推断', async () => {
+  const intent = scans.receiveIntent(5, [{ qty: 3 }, { qty: 4 }])
+  const boxes = [{ containerId: 11, containerCode: 'A', qty: 3 }, { containerId: 12, containerCode: 'B', qty: 4 }]
+  const check = (containers, rows) => intent.matchesLegacy({ async query(sql, params) {
+    assert.match(sql, /inbound_task_id=\? AND product_id=\?/)
+    assert.deepEqual(params, [[11, 12], 41, 5])
+    return [rows]
+  } }, { responseData: { containers }, resource_id: 41 })
+  const rows = [{ id: 12, barcode: 'B' }, { id: 11, barcode: 'A' }]
+  assert.equal(await check(boxes, rows), true)
+  assert.equal(await check(boxes, rows.slice(1)), false)
+  assert.equal(await check([...boxes].reverse(), rows), false)
+  assert.equal(await check([boxes[0], { ...boxes[1], containerId: 11 }], rows), false)
+})
+
+test('上架旧事件不唯一、缺字段、库位或偏离信息不同均不能证明原动作', async () => {
+  const body = { containerId: 2, locationId: 3, deviatedFromSuggestion: true, suggestedLocationCode: 'A1' }
+  const intent = scans.putawayIntent(body)
+  const row = { resource_id: 4, user_id: 5, responseData: { barcode: 'AA', locationCode: 'B1' } }
+  const event = { ...row.responseData, ...body }
+  const run = (...events) => intent.matchesLegacy({ async query(sql, params) {
+    assert.match(sql, /putaway_recorded/)
+    assert.deepEqual(params, [4, 5, 'AA'])
+    return [events.map(payload_json => ({ payload_json }))]
+  } }, row)
+  assert.equal(await run(event), true)
+  assert.equal(await run(JSON.stringify(event)), true)
+  for (const input of [[], [event, event], [null], ['{'], [{ ...event, locationId: 4 }], [{ ...event, suggestedLocationCode: 'C' }]]) {
+    assert.equal(await run(...input), false)
+  }
+})
+
+test('旧取货标签回执须同时核来源盒与新标签，归还改量或缺扫码行不能重放', async () => {
+  const body = { itemId: 6, containerId: 8, barcode: 'B1', productId: 3, qty: 2, scanMode: '散件' }
+  const picked = { source_container_id: 8, source_barcode: 'B1', container_id: 9, barcode: 'P1', qty: 2 }
+  const row = { resource_id: 41, user_id: 7, responseData: { id: 12, picked } }
+  const scan = { container_id: 9, source_container_id: 8, barcode: 'P1', qty: '2.00', scan_mode: '散件', location_code: null }
+  const run = (changes, value = scan) => scans.pickIntent({ ...body, ...changes }, 1).matchesLegacy({ async query(sql, params) {
+    assert.match(sql, /NOT EXISTS[\s\S]+sale_order_adjustment_container_returns/)
+    assert.deepEqual(params, [12, 41, 7, 1, 6, 3])
+    return [[value]]
+  } }, row)
+  assert.equal(await run({}), true)
+  assert.equal(await run({ barcode: 'P1' }), false)
+  assert.equal(await run({ containerId: 9 }), false)
+  assert.equal(await run({ qty: 1 }, { ...scan, qty: 1 }), false)
+  assert.equal(await run({}, null), false)
+})
+
+test('装箱只核本次增加量，移出后的剩余量不能证明原移出量', () => {
+  const row = { responseData: { productCode: 'A', addedQty: 2, qty: 5 } }
+  const check = fields => scans.addItemIntent(fields).matchesLegacy(null, row)
+  assert.equal(check({ productCode: 'A', qty: 2 }), true)
+  assert.equal(check({ productCode: 'A', qty: 5 }), false)
+  assert.equal(check({ labelBarcode: 'A', qty: 2 }), false)
+  assert.notDeepEqual(scans.removeItemIntent({ itemId: 1 }).body, scans.removeItemIntent({ itemId: 1, qty: 5 }).body)
+})
 
 // 资源编号 41，原作业仓 2。扫描记录、包裹和报缺记录的编号都可以和任务不同。
 const actions = [
