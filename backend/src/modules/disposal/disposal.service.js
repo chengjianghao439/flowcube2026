@@ -29,6 +29,7 @@ const { assertNotSelfApproval } = require('../../utils/selfApprove')
 const { normalizePagination } = require('../../utils/pagination')
 const { beginResourceOperationRequest, completeOperationRequest } = require('../../utils/operationRequest')
 const { replayDisposal } = require('./disposal.receipt')
+const { outboundScanIntent } = require('../warehouse-tasks/outbound-scan-intent')
 
 const STATUS = DOCUMENT_STATUS_RULES.inventoryDisposal.statuses
 const DISPOSE_TYPE_LABEL = { 1: '降价促销', 2: '退货供应商', 3: '报废' }
@@ -527,7 +528,10 @@ async function dispose(id, operator, scopeWarehouseIds = null, requestKey = null
     if (pdaWarehouseId != null && Number(pdaWarehouseId) !== Number(row.warehouse_id)) {
       throw new AppError('当前 PDA 设备绑定仓库与处置单仓库不一致，禁止跨仓报废', 403, 'PDA_WAREHOUSE_MISMATCH')
     }
-    request = await beginResourceOperationRequest(conn, { requestKey, action: 'disposal.dispose', userId: operator.userId, resourceType: 'inventory_disposal', resourceId: id })
+    request = await beginResourceOperationRequest(conn, {
+      requestKey, action: 'disposal.dispose', userId: operator.userId, resourceType: 'inventory_disposal',
+      resourceId: id, intent: outboundScanIntent(scans),
+    })
     if (request.replay) {
       const result = await replayDisposal(conn, request, id, scopeWarehouseIds)
       commitStarted = true

@@ -322,6 +322,18 @@ async function run() {
         json: { scans: [{ itemId, containerId: Number(c.id), qty: 4 }] },
       })
       assert.ok(replay.ok, `其他出库幂等重放失败: ${JSON.stringify(replay.data)}`)
+      const original = { itemId, containerId: Number(c.id), qty: 4 }
+      const again = scans => http.post(`/api/stock-outbound-orders/${orderId}/execute`, {
+        token, headers: { ...pdaHeaders(), 'X-Request-Key': reqKey }, json: { scans },
+      })
+      const parts = await again([{ ...original, qty: 1 }, { ...original, qty: 3 }])
+      assert.deepEqual(parts.data.data, pdaExec.data.data, '同明细与同来源箱多次扫描，应按实扣总量核对')
+      for (const change of [{ itemId: itemId + 1 }, { containerId: Number(c.id) + 1 }, { qty: 3 }, { qty: 4.001 }]) {
+        const changed = await again([{ ...original, ...change }])
+        assert.equal(changed.status, 409)
+        assert.equal(changed.data.code, 'REQUEST_BODY_CONFLICT')
+      }
+      assert.deepEqual((await again([original])).data.data, pdaExec.data.data)
       assert.equal(await getStockQty(pool, prod.id, warehouse.id), 6)
     }
     log.pass('§3 其他出库两段式闭环通过')
@@ -362,12 +374,19 @@ async function run() {
       })
       assert.equal(erpDispose.status, 403, `ERP 直接报废应被 403 拒绝，实得 ${erpDispose.status}`)
 
-      const pdaDispose = await http.post(`/api/disposals/${dispId}/dispose`, {
-        token,
-        headers: { ...pdaHeaders(), 'X-Request-Key': randomRef('disp-exec') },
-        json: { scans: [{ itemId: dispItemId, containerId: Number(c.id), qty: 3 }] },
+      const disposeKey = randomRef('disp-exec')
+      const dispose = (change = {}) => http.post(`/api/disposals/${dispId}/dispose`, {
+        token, headers: { ...pdaHeaders(), 'X-Request-Key': disposeKey },
+        json: { scans: [{ itemId: dispItemId, containerId: Number(c.id), qty: 3, ...change }] },
       })
+      const pdaDispose = await dispose()
       assert.ok(pdaDispose.ok, `PDA 执行报废失败: ${JSON.stringify(pdaDispose.data)}`)
+      for (const change of [{ itemId: dispItemId + 1 }, { containerId: Number(c.id) + 1 }, { qty: 2 }]) {
+        const conflict = await dispose(change)
+        assert.equal(conflict.status, 409)
+        assert.equal(conflict.data.code, 'REQUEST_BODY_CONFLICT')
+      }
+      assert.deepEqual((await dispose()).data.data, pdaDispose.data.data)
       assert.equal(await getStockQty(pool, prod.id, warehouse.id), 5)
     }
     log.pass('§4 报废单 PDA 扫码执行闭环通过')
