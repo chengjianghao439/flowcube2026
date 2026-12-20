@@ -47,6 +47,47 @@ module.exports = async function checkCaseReceipts({ pool, req, insert, scoped, s
   assert.equal(merged.totalQty, 8)
   await confirm(merged.newBarcode)
 
+  // 50 个 64 字条码加分隔符应同时保留在容器和流水，不能在原箱已扣清后因备注截断而失败。
+  const longProduct = await insert("INSERT INTO product_items (code,name,unit) VALUES (?,?,'个')", [ref+'CAP', ref+'合箱'])
+  const codes = Array.from({ length: 50 }, (_, i) => ('I' + ref + 'CAP' + String(i).padStart(2, '0')).padEnd(64, '0'))
+  assert.ok(codes.every(code => code.length === 64))
+  const seed = await pool.getConnection()
+  try {
+    await seed.beginTransaction()
+    await lockStockDimension(seed, longProduct, a)
+    await seed.query(
+      'INSERT INTO inventory_containers(barcode,container_type,product_id,warehouse_id,location_id,initial_qty,remaining_qty,status,unit) VALUES ?',
+      [codes.map(code => [code, 1, longProduct, a, locationId, 2, 2, 1, '个'])],
+    )
+    await syncStockFromContainers(seed, longProduct, a)
+    await seed.commit()
+  } catch (error) { await seed.rollback(); throw error } finally { seed.release() }
+  const [sources] = await pool.query('SELECT id,barcode FROM inventory_containers WHERE product_id=? ORDER BY id DESC', [longProduct])
+  const longIds = sources.map(s => Number(s.id))
+  assert.equal(longIds.length, 50)
+  const combined = await write('LONG', 'inventory.container.merge-cases.' + Math.min(...longIds), 'merge-cases', {
+    sourceContainerIds: longIds, printLabel: false,
+  })
+  assert.equal(combined.totalQty, 100)
+  const combinedText = '由 ' + sources.map(s => s.barcode).join('、') + ' 合并'
+  const [[longBox]] = await pool.query('SELECT remark FROM inventory_containers WHERE id=?', [combined.newContainerId])
+  const [log] = await pool.query('SELECT remark FROM inventory_logs WHERE container_id=? AND ref_type=?', [combined.newContainerId, 'container_merge'])
+  assert.equal(longBox.remark, combinedText)
+  assert.deepEqual(log.map(r => r.remark), [combinedText + '为 100'])
+  await confirm(combined.newBarcode)
+  const note = '现场复核'.repeat(125)
+  const cut = await write('NOTES', 'inventory.container.split-cases.' + combined.newContainerId, combined.newContainerId + '/split-cases',
+    { items: [40, 60], remark: note, printLabel: false })
+  const [parts] = await pool.query('SELECT remark FROM inventory_containers WHERE id IN (?)', [cut.created.map(part => part.containerId)])
+  assert.deepEqual(parts.map(part => part.remark), [note, note])
+  for (const part of cut.created) await confirm(part.barcode)
+  const [[balance]] = await pool.query(
+    'SELECT quantity, (SELECT SUM(remaining_qty) FROM inventory_containers WHERE product_id=? AND warehouse_id=? AND status=1 AND deleted_at IS NULL) AS active FROM inventory_stock WHERE product_id=? AND warehouse_id=?',
+    [longProduct, a, longProduct, a],
+  )
+  assert.equal(Number(balance.quantity), 100)
+  assert.equal(Number(balance.active), 100)
+
   // 合成历史配置和原始打印回执。没有发送打印指令，打印任务直接创建为终态。
   const snapshot = async (key, action, type, id, data) => {
     await insert('INSERT INTO operation_requests(request_key,action,user_id,status,response_json,resource_type,resource_id) VALUES(?,?,?,?,?,?,?)',
