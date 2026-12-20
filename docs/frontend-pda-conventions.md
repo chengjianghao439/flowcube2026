@@ -1133,6 +1133,8 @@ PDA Header、Stat、Section、Scanner、反馈与恢复提示消费共享 surfac
 
 独立客户/用户/发票/审批流表单使用 `useDialogDraftGuard`，既有原生表单捕获 change 和尚未 blur 的 input，程序回填走 markDirty；同步 pending 锁覆盖关闭和已经捕获的 selector 回调。打开/刷新、提交与迟到回调绑定草稿代次及当前活动页，失败保留输入，409 原复制/刷新流程保留。继续编辑返回原字段，放弃后重开才清草稿；不能凭控件 disabled 推断已打开 Portal 的回填也被阻止。
 
+抽屉 `SheetContent` 关闭时把焦点还给打开它的控件。连续切换抽屉时把原入口传给接替的弹层，保留已主动聚焦的其它控件。嵌套对话框先回到抽屉内的入口。测试覆盖严格模式下重复挂载、连续切换、键盘关闭和自定义焦点处理。
+
 受控 `DialogContent` 与直接使用 Radix 原语的 `AppDialog` 共用 `useDialogFocusReturn`。正常关闭回原打开操作，调用方显式 onCloseAutoFocus/preventDefault 优先。原目标已隐藏、失活、断开或禁用时不抢另一页焦点。日期输入与日历图标分开命名。展开日历时，合法输入按 Tab 进入首个可用按钮，无效输入按 Tab 收起面板，不能遮挡错误提示。Esc 先关日历并回输入，再关外层。点击其他控件或按 Shift+Tab 离开时不抢焦，关闭或离焦不重复提交未改的值。日历置于隐式标签时，选日和清除只生效一次，不能由标签再次激活输入框重开面板。
 
 嵌套 Radix 弹层必须共用 dismissable-layer 和 focus-scope 单例。frontend 的 npm overrides 锁定兼容实现，`radixSingletons.ts` 同时用于 Vite/Vitest dedupe；Vitest 对 Radix 包内联，使外部依赖也经过同一解析。不能只用 stopPropagation 修复重复 Escape，或去重到不识别当前组件属性的旧模块。改动后必须复验真实内外 Dialog/日历/Select/菜单的键盘与焦点，测试同步超时不作为业务失败。

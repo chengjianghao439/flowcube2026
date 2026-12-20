@@ -99,3 +99,13 @@ test('已有 DialogTrigger 的键盘焦点仍回到同一触发按钮', async ()
   </DialogContent></Dialog>))
   await click('标准打开'); await escape(); expect(document.activeElement).toBe(button('标准打开'))
 })
+
+test('受控浮层卸载时不覆盖用户已移向其他入口的焦点', async () => {
+  act(() => root.render(<Controlled />))
+  await click('独立打开')
+  act(() => { document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })) })
+  act(() => button('另一页操作').focus())
+  await settle()
+  expect(document.querySelector('[role="dialog"]')).toBeNull()
+  expect(document.activeElement).toBe(button('另一页操作'))
+})
