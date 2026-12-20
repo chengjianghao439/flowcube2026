@@ -80,6 +80,15 @@ test('未分配打印机的原始记录保留，详情说明当时没有可用�
   expect(state.rows[0].latestJob?.errorMessage).toBe('no printer available')
 })
 
+test('已分配任务过期后提示核对出纸，原失败原因留存', async () => {
+  render({ statusKey: 'timeout', printStateLabel: '超时待确认', errorMessage: 'no printer available', printerId: 7 })
+  const { dialog } = await openHistory()
+  expect(dialog.textContent).toContain('结果未确认')
+  expect(dialog.textContent).toContain('核对工作站队列和现场纸张')
+  expect(dialog.textContent).not.toMatch(/没有可用的打印机|no printer available/)
+  expect(state.rows[0].latestJob?.errorMessage).toBe('no printer available')
+})
+
 test('失败记录在弹窗显示原错误和关联业务', async () => {
   render({ requestPurpose: 'initial', requestedCopies: 1, refType: 'inventory_container', refId: 11, refCode: 'I-TEST', errorMessage: '标签渲染失败', statusKey: 'failed', acknowledgedAt: null })
   expect(host.textContent).toContain('打印失败')

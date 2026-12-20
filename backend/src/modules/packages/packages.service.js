@@ -63,9 +63,9 @@ async function listByTask(taskId, scopeWarehouseIds = null) {
   // 箱贴打印状态：PDA 打包页要能看出「为什么完成打包被拦」。此前打印未完成只在
   // 服务端校验里报错，页面什么都不显示，操作员只能反复点「完成打包并进入待出库」
   // （2026-09-17 验收 ISSUE-003）。
-  const { statusKey, printStateLabel } = require('../print-jobs/print-jobs.status')
+  const { statusKey, printStateLabel, deriveGenericBarcodeStatus } = require('../print-jobs/print-jobs.status')
   const [jobs] = await pool.query(
-    `SELECT j.id AS job_id, j.ref_id, j.status, j.error_message
+    `SELECT j.id AS job_id, j.ref_id, j.status, j.printer_id, j.error_message
        FROM print_jobs j
        INNER JOIN (
          SELECT ref_id, MAX(id) AS max_id
@@ -77,10 +77,13 @@ async function listByTask(taskId, scopeWarehouseIds = null) {
   )
   const jobMap = {}
   jobs.forEach(j => {
+    // 已分配任务的超时和未分配机器可能共用错误文本。只同步超时语义，保留打包页原状态契约。
+    const derived = deriveGenericBarcodeStatus(j)
+    const timeout = derived.statusKey === 'timeout'
     jobMap[j.ref_id] = {
       jobId: Number(j.job_id),
-      key: statusKey(j.status),
-      label: printStateLabel(j.status),
+      key: timeout ? derived.statusKey : statusKey(j.status),
+      label: timeout ? derived.printStateLabel : printStateLabel(j.status),
       errorMessage: j.error_message || null,
     }
   })

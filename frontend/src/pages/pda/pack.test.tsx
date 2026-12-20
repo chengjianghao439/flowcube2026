@@ -958,6 +958,19 @@ test.each([
   expect(container.textContent).not.toMatch(/no printer available|label render failed|print client went offline/)
 })
 
+test('已分配箱贴超时先提示现场核对，不能误报未分配打印机', async () => {
+  st.customPackages = [{
+    id: 8, barcode: 'L000008', status: 2, items: [],
+    printStatus: { key: 'timeout', label: '超时待确认', errorMessage: 'no printer available' },
+  }]
+  mount()
+  await flush()
+  await showDoneBox('L000008')
+  expect(container.textContent).toContain('打印回报超时，结果未确认')
+  expect(container.textContent).toContain('核对工作站队列和现场纸张')
+  expect(container.textContent).not.toMatch(/没有可用的打印机|no printer available/)
+})
+
 test('双页签装箱页：无进行中箱且有未装明细时自动新建一箱，并同时展示已装/未装明细', async () => {
   st.customPackages = []
   st.customTaskItems = [
