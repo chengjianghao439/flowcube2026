@@ -165,9 +165,13 @@ function logoFixture(legacy = '') {
         assert.match(sql, /OCTET_LENGTH\(value\)/)
         assert.doesNotMatch(sql, /SELECT value FROM sys_settings WHERE key_name='company_logo'/)
         const legacyVersion = values.get('company_logo') ? '' : null
+        const version = values.get('company_logo_version')
+        if (version && legacyVersion == null) {
+          assert.match(sql, /OCTET_LENGTH\(img\.value\)\s*>\s*0/)
+        }
         return [[{
           stamp: values.get('company_logo_updated_at'),
-          logo_version: values.get('company_logo_version') ?? legacyVersion,
+          logo_version: legacyVersion == null ? null : version ?? legacyVersion,
         }]]
       }
       if (sql.startsWith('SELECT value FROM')) {
@@ -221,7 +225,7 @@ function logoFixture(legacy = '') {
     }
     return controller.getLogoImage({ query }, res, err => { throw err })
   }
-  return { service, state, stamp, image }
+  return { service, state, stamp, image, values }
 }
 
 const logoUrl = bytes => 'data:image/png;base64,' + bytes.toString('base64')
@@ -262,6 +266,21 @@ test('公司标识替换后旧地址仍能显示，不把新图缓存在旧内�
   assert.equal(stale.headers['Cache-Control'], 'no-store')
   assert.equal(stale.headers['X-Content-Type-Options'], 'nosniff')
   assert.match(stale.headers['Content-Security-Policy'], /sandbox/)
+})
+
+test('公司标志图片为空时，残留版本号不能让页面继续使用已失效的图片地址', async () => {
+  for (const missing of ['', null]) {
+    const { service, values, image, stamp } = logoFixture()
+    const original = logoUrl(Buffer.from('89504e470d0a1a0a01', 'hex'))
+    await service.updateLogo(original)
+    const saved = await service.getLogo()
+    assert.match(saved.url, /&h=[a-f0-9]{64}$/)
+    values.set('company_logo', missing)
+    assert.deepEqual({ ...await service.getLogo() }, { url: '', updatedAt: stamp })
+    assert.equal((await image(saved.url)).code, 404)
+    await service.updateLogo(original)
+    assert.equal((await service.getLogo()).url, saved.url)
+  }
 })
 
 test('公司标识空图和旧版无摘要图保持兼容，拒绝空提交和版本写失败时整笔回滚', async () => {

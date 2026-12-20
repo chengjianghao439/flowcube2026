@@ -180,6 +180,7 @@ async function getLogo() {
             COALESCE(
               (SELECT NULLIF(v.value, '') FROM sys_settings v
                  JOIN sys_settings img ON img.key_name='company_logo' AND img.updated_at <= v.updated_at
+                   AND OCTET_LENGTH(img.value)>0
                 WHERE v.key_name='company_logo_version'),
               (SELECT '' FROM sys_settings WHERE key_name='company_logo' AND OCTET_LENGTH(value)>0)
             ) AS logo_version`
