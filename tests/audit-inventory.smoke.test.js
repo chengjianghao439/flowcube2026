@@ -269,6 +269,50 @@ async function main() {
     const [[count]] = await conn.query('SELECT COUNT(*) AS n FROM print_jobs WHERE warehouse_id=?', [wh])
     assert.equal(Number(count.n), 2)
   })
+  for (const version of ['current', 'legacy', 'legacy-with-id']) {
+    test(`销退收货、质检和上架原键核对原分箱、拒收和库位（${version}）`, async f => {
+      const taskId = await returnFixture(f)
+      const access = { pdaWarehouseId: wh, userId: 1 }
+      const item = { ...access, productId: f.productId }
+      const receive = { ...item, requestKey: unique('RET'), qty: 10 }
+      const qa = { ...item, requestKey: unique('QC'), passedPackages: [{ qty: 3 }, { qty: 5 }], rejectedQty: 2 }
+      const received = await rt.receive(conn, taskId, receive)
+      const checked = await rt.check(conn, taskId, qa)
+      const locationId = await insert('INSERT INTO warehouse_locations (warehouse_id,code,status) VALUES (?,?,1)', [wh, unique('L')])
+      const put = { ...access, requestKey: unique('PUT'), containerId: checked.containers[0].containerId, locationId,
+        deviatedFromSuggestion: true, suggestedLocationCode: 'R-02' }
+      const placed = await rt.putaway(conn, taskId, put)
+      const keys = [receive.requestKey, qa.requestKey, put.requestKey]
+      const [receipts] = await conn.query('SELECT request_fingerprint FROM operation_requests WHERE request_key IN (?)', [keys])
+      assert.equal(receipts.length, 3)
+      if (version === 'current') {
+        assert.ok(receipts.every(r => r.request_fingerprint))
+      } else {
+        await conn.query('UPDATE operation_requests SET request_fingerprint=NULL WHERE request_key IN (?)', [keys])
+        if (version === 'legacy') {
+          await conn.query("UPDATE operation_requests SET action=SUBSTRING_INDEX(action, '.', 2) WHERE request_key IN (?)", [keys])
+        }
+      }
+      const conflict = { statusCode: 409, code: 'REQUEST_BODY_CONFLICT' }
+      assert.deepEqual(await rt.receive(conn, taskId, { ...receive, qty: null, packages: [{ qty: 10 }] }), received)
+      await assert.rejects(rt.receive(conn, taskId, { ...receive, qty: 9 }), conflict)
+      await assert.rejects(rt.receive(conn, taskId, { ...receive, productId: f.productId + 1 }), conflict)
+      assert.deepEqual(await rt.check(conn, taskId, { ...qa, passedQty: 8, confirmDuplicate: true }), checked)
+      for (const change of [{ passedPackages: [...qa.passedPackages].reverse() }, { rejectedQty: 0 },
+        { passedQty: 7 }, { passedPackages: [{ qty: 3.001 }, { qty: 5 }] }, { productId: f.productId + 1 }]) {
+        await assert.rejects(rt.check(conn, taskId, { ...qa, ...change }), conflict)
+      }
+      assert.deepEqual(await rt.putaway(conn, taskId, put), placed)
+      for (const change of [{ containerId: checked.containers[1].containerId }, { locationId: locationId + 1 },
+        { deviatedFromSuggestion: false }, { suggestedLocationCode: 'R-01' }]) {
+        await assert.rejects(rt.putaway(conn, taskId, { ...put, ...change }), conflict)
+      }
+      const [[state]] = await conn.query('SELECT received_qty, checked_qty, rejected_qty, putaway_qty FROM return_task_items WHERE task_id=?', [taskId])
+      assert.deepEqual([+state.received_qty, +state.checked_qty, +state.rejected_qty, +state.putaway_qty], [10, 10, 2, 3])
+      const [[logs]] = await conn.query("SELECT COUNT(*) n FROM inventory_logs WHERE ref_type='return_task' AND ref_id=?", [taskId])
+      assert.equal(Number(logs.n), 1)
+    })
+  }
   test('F01 暂无打印机仍完成质检，返回未入队数量及合格分箱新条码', async f => {
     await conn.query('UPDATE printers SET status=0')
     const taskId = await returnFixture(f)

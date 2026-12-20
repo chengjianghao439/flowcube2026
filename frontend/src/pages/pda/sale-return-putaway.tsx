@@ -91,11 +91,17 @@ export default function PdaSaleReturnPutawayPage() {
       void refetch()
     },
     retryExecutor: (record, requestKey, config) => {
-      const body = record.metadata?.requestBody as { containerId?: number; locationId?: number } | undefined
-      if (!body?.containerId || !body.locationId || record.metadata?.taskId !== taskId) {
+      const body = record.metadata?.requestBody as Partial<Parameters<typeof putawayReturnApi>[1]> | undefined
+      if (!body?.containerId || !body.locationId || record.metadata?.taskId !== taskId
+        || (body.deviatedFromSuggestion && !body.suggestedLocationCode)) {
         throw new Error('原退货上架内容不完整，请核对后再重试')
       }
-      return putawayReturnApi(taskId, { containerId: body.containerId, locationId: body.locationId }, requestKey, config).then(r => r!)
+      return putawayReturnApi(taskId, {
+        containerId: body.containerId,
+        locationId: body.locationId,
+        deviatedFromSuggestion: body.deviatedFromSuggestion,
+        suggestedLocationCode: body.suggestedLocationCode,
+      }, requestKey, config).then(r => r!)
     },
   })
 

@@ -8,6 +8,7 @@ const { lockStatusRow, compareAndSetStatus } = require('../../utils/statusTransi
 const { beginResourceOperationRequest, completeOperationRequest } = require('../../utils/operationRequest')
 const { assertInScope } = require('../../utils/warehouseScope')
 const { queueReturnLabels } = require('./return-tasks.labels')
+const { receiveIntent, checkIntent, putawayIntent } = require('./return-tasks.intent')
 
 const PENDING_QA = 5
 const REJECTED = CONTAINER_STATUS.REJECTED
@@ -288,9 +289,13 @@ async function receive(conn, taskId, { productId, qty = null, packages = null, c
   })
   assertInScope(scopeWarehouseIds, taskRow.warehouse_id, '退货任务')
   assertPdaWarehouse(pdaWarehouseId, taskRow.warehouse_id)
+  const effectivePackages = Array.isArray(packages) && packages.length > 0
+    ? packages
+    : (qty != null ? [{ qty }] : [])
   const requestState = requestKey
     ? await beginResourceOperationRequest(conn, {
       requestKey, action: 'return.receive', userId,
+      intent: receiveIntent(productId, effectivePackages),
       resourceType: 'return_task', resourceId: taskId,
     })
     : { enabled: false }
@@ -306,9 +311,6 @@ async function receive(conn, taskId, { productId, qty = null, packages = null, c
   )
   if (!taskItems.length) throw new AppError('该商品不在退货任务中', 400)
 
-  const effectivePackages = Array.isArray(packages) && packages.length > 0
-    ? packages
-    : (qty != null ? [{ qty }] : [])
   if (!effectivePackages.length) throw new AppError('请填写收货数量', 400)
 
   await assertQtyPrecision(conn, effectivePackages.map((pkg, i) => ({
@@ -579,6 +581,7 @@ async function check(conn, taskId, { productId, passedQty = null, passedPackages
   const requestState = requestKey
     ? await beginResourceOperationRequest(conn, {
       requestKey, action: 'return.check', userId,
+      intent: checkIntent({ productId, passedPackages, passedQty, rejectedQty }),
       resourceType: 'return_task', resourceId: taskId,
     })
     : { enabled: false }
@@ -722,6 +725,7 @@ async function putaway(conn, taskId, { containerId, locationId, deviatedFromSugg
   const requestState = requestKey
     ? await beginResourceOperationRequest(conn, {
       requestKey, action: 'return.putaway', userId,
+      intent: putawayIntent({ containerId, locationId, deviatedFromSuggestion, suggestedLocationCode }),
       resourceType: 'return_task', resourceId: taskId,
     })
     : { enabled: false }

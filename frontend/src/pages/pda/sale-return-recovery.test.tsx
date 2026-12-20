@@ -22,6 +22,7 @@ const row = { id: 1, productId: 7, productCode: 'SKU7', productName: '铰链', u
 const order = (status: number) => ({ id: 31, taskNo: 'RT31', warehouseId: 2, status, submittedAt: '2026-09-04', items: [row, { ...row, id: 2, expectedQty: 3, receivedQty: 2 }] })
 let root: Root, host: HTMLDivElement, cache: QueryClient, status: number, detailFailed: boolean
 let requests: InternalAxiosRequestConfig[], receipt: object
+let suggestedCode: string | null
 const original = { adapter: api.defaults.adapter, baseURL: api.defaults.baseURL }
 const posts = () => requests.filter(r => r.method === 'post')
 const queries = () => requests.filter(r => r.url?.startsWith('/system/request-status/'))
@@ -34,6 +35,7 @@ beforeEach(() => {
   localStorage.clear(); sessionStorage.clear()
   useAuthStore.getState().login('local-fixture', null, { id: 1, roleId: 1, permissions: Object.values(PERMISSIONS) } as User)
   setApiClientBaseURL('/api')
+  suggestedCode = null
   requests = []; status = 2; detailFailed = false; receipt = { status: 'not_found', data: null, message: '' }
   api.defaults.adapter = async config => {
     requests.push(config)
@@ -41,6 +43,9 @@ beforeEach(() => {
     let data: object = receipt
     if (config.url === '/return-tasks/31') data = order(status)
     if (config.url === '/return-tasks/31/putaway-container') data = { taskId: 31, warehouseId: 2, status: 4, containerId: 17, barcode: 'I000017' }
+    if (config.url === '/return-tasks/31/putaway-suggestion') data = {
+      strategy: 'same_product', suggestions: suggestedCode ? [{ locationId: 9, locationCode: suggestedCode, containerCount: 2 }] : [],
+    }
     if (config.url === '/return-tasks/31/putaway-location') data = { warehouseId: 2, status: 1, id: 8, code: 'R000008' }
     return { config, data: { success: true, data }, status: 200, statusText: 'OK', headers: {} }
   }
@@ -166,6 +171,45 @@ test('质检添加一箱后可撤掉末尾空箱，保留先前录入的箱数',
   expect((getByRole(host, 'spinbutton', { name: '箱 1 数量' }) as HTMLInputElement).value).toBe('2')
   await click('确认质检并生成 1 张待打标签')
   expect(JSON.parse(posts()[0].data).passedPackages).toEqual([{ qty: 2 }])
+})
+
+test.each([true, false])('原键查无结果后按原内容重试退货上架，保留最初的偏离确认（偏离 %s）', async deviation => {
+  status = 4
+  if (deviation) suggestedCode = 'R000009'
+  await mount(PutawayPage)
+  const scan = async (barcode: string) => {
+    await act(async () => {
+      for (const key of [...barcode, 'Enter']) document.body.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true }))
+    })
+    await pause()
+  }
+  await scan('I000017')
+  await scan('R000008')
+  if (deviation) {
+    expect(posts()).toHaveLength(0)
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 400)) })
+    await scan('R000008')
+  }
+  expect(posts()).toHaveLength(1)
+  const initial = posts()[0]
+  const key = initial.headers.get('X-Request-Key')
+  expect(key).toEqual(expect.any(String))
+  expect(JSON.parse(initial.data)).toEqual({
+    containerId: 17, locationId: 8,
+    ...(deviation ? { deviatedFromSuggestion: true, suggestedLocationCode: 'R000009' } : {}),
+  })
+  suggestedCode = 'R000021'
+  await click('确认上次结果')
+  expect(posts()).toHaveLength(1)
+  await click('按原内容重试')
+  expect(posts()).toHaveLength(2)
+  expect(queries().every(r => r.url?.endsWith('/' + key))).toBe(true)
+  expect(posts()[1].headers.get('X-Request-Key')).toBe(key)
+  expect(JSON.parse(posts()[1].data)).toEqual(JSON.parse(initial.data))
+  receipt = { status: 'success', resourceType: 'return_task', resourceId: 31, data: { taskId: 31, containerId: 17, locationId: 8, status: 5 } }
+  await click('确认上次结果')
+  expect(readOwnedCriticalPending(1)).toHaveLength(0)
+  expect(posts()).toHaveLength(2)
 })
 
 test('退货上架固定写入端点，按原任务核对归属后解除阻断', async () => {

@@ -1901,7 +1901,7 @@ Android 在打开安装界面前核对下载包哈希（清单提供时）、包
 
 ### 2026-12-09 PDA 强闭环加固与全链路功能增强（#1 / #3 / #5 / #6 / #9）
 
-- **退货上架推荐库位（#1）**：`/pda/sale-return-putaway` 在质检完成进入上架阶段时调用 `GET /api/return-tasks/:id/putaway-suggestion` 展示同品推荐库位与空库位备选；偏离推荐库位时采用「首次提醒 + 300ms 后同码二次确认」防呆（复用 `PdaScanner` 的 `allowIntentionalRepeat`），并随上架提交记录偏离备注。
+- **退货上架推荐库位**。进入 `/pda/sale-return/:id/putaway` 后，扫描合格箱时通过 `GET /api/return-tasks/:id/putaway-suggestion` 读取推荐库位。偏离推荐库位时首次提醒，至少间隔 300 毫秒后再扫相同库位才确认。断网后先查原键。只有查无结果且仍可安全重试时，员工才可按原内容重试。原箱、目标库位、偏离确认和当时的推荐代码一起保留，不能按重连时的推荐重新计算。
 - **扫库位查货（#3）**：`/pda/inventory-query` 在「扫条码」模式下同时支持扫描库存/散件盒条码（查单件）与库位条码/编码（调用 `GET /api/inventory/query-by-location` 展示库位汇总及全部在库条码清单）。
 - **散件盒低水位与空盒补盒清单（#5）**：`/pda/plastic-box` 与 ERP `/plastic-boxes` 接入 `GET /api/plastic-boxes/replenish-alerts`（默认低水位阈值 `<= 5`，空盒优先），展示同仓有可用整件但散件盒已空或余量偏低的商品清单，PDA 端可一键进入「整件放入盒」或「整件拆出散件盒」补货，ERP 端提供「待补盒提醒」弹窗与可调阈值。
 - **按库位盘点与抓串位货（#6）**：ERP 新建盘点单新增「按库位抽盘（`scopeType='location'`）」多选仓库库位；PDA `/pda/stockcheck/:id` 支持「按商品 / 按库位」双模式（按库位抽盘默认进入按库位模式），扫描库位条码后逐个扫描在架条码并提交至 `POST /api/stockcheck/:id/locations/:locationId/scan`，扫入系统登记在其他库位的实物立即标黄「串位」提示并落库，ERP `CheckDetailDialog` 集中展示「串位货异常清单」；散件盒在两种模式下均保持「不预填账面数 + 强制清点手填实盘」闭环。
