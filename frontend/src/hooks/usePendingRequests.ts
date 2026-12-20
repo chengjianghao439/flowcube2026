@@ -3,6 +3,7 @@ import { useAuthStore } from '@/store/authStore'
 import { getApiClientBaseRevision, subscribeApiClientBaseURL } from '@/api/client'
 import { currentApiEndpoint } from '@/lib/apiEndpoint'
 import { outboundTarget, readOutboundBody } from '@/lib/pdaMiscOutboundRecovery'
+import { isShortageAction, readShortageBody } from '@/lib/pdaShortageRecovery'
 
 import { clearPendingSessionStorage, discardUnclaimedRequest, memoryUnclaimedRequests, readPendingStorage, saveOwnedPending, readOwnedCriticalPending, saveOwnedCriticalPending, removeOwnedCriticalPending, retainCriticalTerminal, readCriticalTerminal } from '@/lib/pendingRequestStorage'
 
@@ -65,6 +66,7 @@ function isRecord(value: unknown): value is PendingRequestRecord {
 }
 function validOwnedBinding(item: PendingRequestRecord) {
   if (!item.endpoint || typeof item.requestAction !== 'string') return false
+  if (isShortageAction(item.action)) return !!readShortageBody(item)
   if (outboundTarget(item.action)) return !!readOutboundBody(item)
   const receive = /^inbound\.receive\.([1-9]\d*)$/.exec(item.action)
   if (receive) return item.metadata?.taskId === Number(receive[1]) && [item.action, 'inbound.receive'].includes(item.requestAction)

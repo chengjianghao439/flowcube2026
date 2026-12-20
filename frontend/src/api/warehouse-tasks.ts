@@ -391,10 +391,13 @@ export const reportTaskShortageApi = (
   taskId: number,
   payload: { itemId: number; shortageQty?: number; reasonType: 'missing' | 'damaged' | 'not_found'; remark?: string },
   requestKey: string,
+  config?: AxiosRequestConfig,
 ) =>
   client.post<WarehouseTaskShortage>(`/warehouse-tasks/${taskId}/shortage-report`, payload, {
+    ...config,
+    automaticReplay: false,
     skipGlobalError: true,
-    headers: withRequestKeyHeaders(requestKey, { 'X-Client': 'pda' }),
+    headers: { ...config?.headers, ...withRequestKeyHeaders(requestKey, { 'X-Client': 'pda' }) },
   })
 
 export const convertShortagesToStockcheckDraftApi = (

@@ -12,6 +12,7 @@ import { criticalTerminalKey, readCriticalTerminal } from '@/lib/pendingRequestS
 import { assertPackageReceipt, isPackageReceiptRecord, isPackManagedAction, readPackageReceipt } from '@/lib/pdaPackRecovery'
 import { SURPLUS_REQUEST_VERSION } from '@/types/stockcheck'
 import { assertOutboundReceipt, outboundTarget, readOutboundBody } from '@/lib/pdaMiscOutboundRecovery'
+import { assertShortageReceipt, isShortageAction, readShortageBody } from '@/lib/pdaShortageRecovery'
 
 function isUncertain(e: unknown) {
   const error = e as { status?: number; code?: string | null; message?: string } | null
@@ -55,6 +56,7 @@ const resource = (record: PendingRequestRecord) => {
   return receive ? { type: 'inbound_task', id: Number(receive[1]), kind: 'receive' } : null
 }
 export function assertReceiptIdentity(record: PendingRequestRecord, receipt: OperationRequestStatus, origin: 'response' | 'lookup' = 'response') {
+  if (isShortageAction(record.action)) return assertShortageReceipt(record, receipt, origin === 'lookup')
   if (outboundTarget(record.action)) return assertOutboundReceipt(record, receipt, origin === 'lookup')
   if (isPackageReceiptRecord(record)) return assertPackageReceipt(record, receipt, origin === 'lookup')
   const expected = resource(record)
@@ -104,7 +106,7 @@ export function assertReceiptIdentity(record: PendingRequestRecord, receipt: Ope
 export const sameDeviceCode = (record: PendingRequestRecord) => !record.endpoint || record.deviceCode === deviceIdentity().deviceCode
 export const sameReceiptDevice = (record: PendingRequestRecord) => sameDeviceCode(record)
   && (!isPackManagedAction(record) || record.deviceWarehouseId == null || record.deviceWarehouseId === deviceIdentity().deviceWarehouseId)
-  && (!outboundTarget(record.action) || sameBoundWarehouse(record))
+  && (!(outboundTarget(record.action) || isShortageAction(record.action)) || sameBoundWarehouse(record))
 const sameDevice = (record: PendingRequestRecord) => sameDeviceCode(record) && (!record.endpoint || record.deviceWarehouseId === deviceIdentity().deviceWarehouseId)
 
 export const sameBoundWarehouse = (record: PendingRequestRecord) =>
@@ -171,6 +173,7 @@ export function useCriticalPdaAction<T>({ action, requestAction, label, onConfir
     const bindingGen = getDeviceBindingGeneration()
     if (record?.endpoint) {
       if (record.action !== action || record.requestAction !== statusAction) throw Error('原操作的单据定位不一致，请保留记录并核对')
+      if (isShortageAction(action) && !readShortageBody(record)) throw Error('原报缺记录缺少明细，请保留记录并核对')
       if (outboundTarget(action) && !readOutboundBody(record)) throw Error('原出库记录缺少定位信息，请保留记录并核对')
       const expected = resource(record)
       if (expected?.kind === 'adjustment' && (!Number.isSafeInteger(expected.id) || expected.id <= 0)) throw Error('原改单明细不完整，请人工核对')

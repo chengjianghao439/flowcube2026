@@ -13,7 +13,6 @@ import { CheckCircle2, CircleCheck } from 'lucide-react'
 import {
   getMySkuPickDetailApi,
   readyToShipApi,
-  reportTaskShortageApi,
   startPickingApi,
   type PdaSkuPickLine,
   type TaskStatus,
@@ -39,7 +38,8 @@ import { useNetworkStatus } from '@/hooks/useNetworkStatus'
 import { usePdaWriteAccess } from '@/hooks/usePdaWriteAccess'
 import { PERMISSIONS } from '@/lib/permission-codes'
 import { useCriticalPdaAction } from '@/hooks/useCriticalPdaAction'
-import { createRequestKey } from '@/lib/requestKey'
+import PreviousSkuShortages from '@/components/pda/PreviousSkuShortages'
+import { useShortageReport } from '@/components/pda/useShortageReport'
 import { qty as formatQty } from '@/lib/format'
 import { roundQuantity } from '@/lib/qtyStep'
 import { parseBarcode } from '@/utils/barcode'
@@ -253,11 +253,10 @@ export default function PdaPickingSkuPage() {
   const removePendingReadyTask = useCallback((taskId: number) => {
     setPendingReadyTasks(prev => prev.filter(t => t.taskId !== taskId))
   }, [])
-  const [shortageLine, setShortageLine] = useState<PdaSkuPickLine | null>(null)
+  const [shortageDraft, setShortageDraft] = useState<{ productId: number; line: PdaSkuPickLine } | null>(null)
+  const shortageLine = shortageDraft?.productId === productId ? shortageDraft.line : null
   const [shortageReason, setShortageReason] = useState<'missing' | 'damaged' | 'not_found'>('missing')
   const [shortageRemark, setShortageRemark] = useState('')
-  const [shortageSubmitting, setShortageSubmitting] = useState(false)
-  const shortageKeyRef = useRef(createRequestKey('shortage'))
   const lastScanRef = useRef<{ barcode: string; time: number } | null>(null)
   const scanInFlight = useRef(false)
   const exitTimersRef = useRef<Map<number, number>>(new Map())
@@ -373,6 +372,13 @@ export default function PdaPickingSkuPage() {
     await qc.invalidateQueries({ queryKey: ['pda-check-tasks'] })
     await qc.invalidateQueries({ queryKey: ['pda-pack-tasks'] })
   }, [productId, qc])
+
+  const shortageOptions = {
+    taskId: shortageLine?.taskId ?? activeTaskId, taskNo: shortageLine?.taskNo ?? activeLine?.taskNo,
+    skuProductId: productId, canPick, ok, err, refresh: invalidatePickingQueries,
+  }
+  const shortage = useShortageReport(shortageOptions)
+  const shortageNotice = <>{shortage.notice}<PreviousSkuShortages {...shortageOptions} /></>
 
   const notifyPickResult = useCallback((
     picked: { barcode: string; qty: number; source_remaining_after?: number; print: { queued: boolean; awaitingPrint?: boolean; unprintable: boolean; jobId?: number | null; reason: string | null } | null },
@@ -797,6 +803,7 @@ export default function PdaPickingSkuPage() {
         onAction={() => navigate('/pda/picking')}
       >
         {recoveryNotice}
+        {shortageNotice}
         {(lastPickedReceipt || pendingPrintJobIds.length > 0) && (
           <div className="w-full rounded-2xl border border-primary/30 bg-primary/5 p-3.5 text-left space-y-1.5">
             {lastPickedReceipt && (
@@ -854,6 +861,7 @@ export default function PdaPickingSkuPage() {
       <div role="region" aria-label="取货信息和待拣订单" className="min-h-0 flex-1 overflow-y-auto scroll-py-2">
         <div className="mx-auto max-w-md px-4 py-3.5 space-y-3.5">
           {recoveryNotice}
+          {shortageNotice}
           {pendingPrintJobIds.length > 0 ? (
             <div className="rounded-2xl border border-primary/30 bg-primary/5 p-3 space-y-2">
               <div className="flex items-center justify-between gap-2 text-xs">
@@ -962,10 +970,9 @@ export default function PdaPickingSkuPage() {
                       <span className="text-xs font-medium text-muted-foreground">取货信息</span>
                       {canPick && (
                         <PdaShortageButton
-                          disabled={busy}
+                          disabled={busy || shortage.blocked}
                           onClick={() => {
-                            shortageKeyRef.current = createRequestKey('shortage')
-                            setShortageLine(activeLine)
+                            setShortageDraft({ productId, line: activeLine })
                             setShortageReason('missing')
                             setShortageRemark('')
                           }}
@@ -1070,7 +1077,7 @@ export default function PdaPickingSkuPage() {
         </div>
       )}
 
-      {shortageLine && detail && (
+      {shortageLine && detail && canPick && !shortage.awaiting && detail.productId === productId && (
         <PdaShortageDialog
           idPrefix="pda-sku-shortage"
           orderNo={shortageLine.saleOrderNo || shortageLine.taskNo}
@@ -1081,35 +1088,21 @@ export default function PdaPickingSkuPage() {
           onReasonChange={setShortageReason}
           remark={shortageRemark}
           onRemarkChange={setShortageRemark}
-          submitting={shortageSubmitting}
-          onDismiss={() => setShortageLine(null)}
+          submitting={shortage.submitting}
+          onDismiss={() => setShortageDraft(null)}
           onSubmit={async () => {
             const qtyNum = Number(shortageLine.remaining)
             if (!Number.isFinite(qtyNum) || qtyNum <= 0) {
               err('当前商品已拣齐，无需上报短缺')
               return
             }
-            setShortageSubmitting(true)
-            try {
-              await reportTaskShortageApi(
-                shortageLine.taskId,
-                {
-                  itemId: shortageLine.itemId,
-                  shortageQty: qtyNum,
-                  reasonType: shortageReason,
-                  ...(shortageRemark.trim() ? { remark: shortageRemark.trim() } : {}),
-                },
-                shortageKeyRef.current,
-              )
-              shortageKeyRef.current = createRequestKey('shortage')
-              setShortageLine(null)
-              ok('已登记现场异常，等待负责人审查（不影响当前订单）')
-              await invalidatePickingQueries(shortageLine.taskId)
-            } catch (e: unknown) {
-              err(formatPdaActionError(e, '上报失败，请重试'))
-            } finally {
-              setShortageSubmitting(false)
-            }
+            const close = await shortage.submit(detail, {
+              itemId: shortageLine.itemId,
+              shortageQty: qtyNum,
+              reasonType: shortageReason,
+              ...(shortageRemark.trim() ? { remark: shortageRemark.trim() } : {}),
+            })
+            if (close) setShortageDraft(null)
           }}
         />
       )}

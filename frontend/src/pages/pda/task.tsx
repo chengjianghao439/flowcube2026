@@ -12,10 +12,10 @@ import { useNavigate, useParams } from 'react-router-dom'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   getTaskByIdApi, getPickSuggestionsApi,
-  readyToShipApi, reportTaskShortageApi,
+  readyToShipApi,
   type TaskStatus, type WarehouseTask, type WarehouseTaskCheckBarcode,
 } from '@/api/warehouse-tasks'
-import { createRequestKey } from '@/lib/requestKey'
+import { useShortageReport } from '@/components/pda/useShortageReport'
 import PdaLocationSuggestions from '@/components/pda/PdaLocationSuggestions'
 import PdaShortageDialog, { PdaShortageButton } from '@/components/pda/PdaShortageDialog'
 import { getContainerByBarcodeApi } from '@/api/inventory'
@@ -73,12 +73,13 @@ function reachedPostPickStatus(task: WarehouseTask) {
 }
 
 // ─── 子组件：商品拣货卡片 ──────────────────────────────────────────────────────
-function ProductCard({ item, pickedLogs, onReportShortage, onNavigate, scanning, canPick = true }: {
+function ProductCard({ item, pickedLogs, onReportShortage, onNavigate, scanning, shortageBlocked, canPick = true }: {
   item: PickSuggestionItem
   pickedLogs?: WarehouseTaskCheckBarcode[]
   onReportShortage?: (item: PickSuggestionItem) => void
   onNavigate: (to: string) => void
   scanning: boolean
+  shortageBlocked: boolean
   canPick?: boolean
 }) {
   const done = item.remaining <= 0
@@ -135,7 +136,7 @@ function ProductCard({ item, pickedLogs, onReportShortage, onNavigate, scanning,
           <div className="flex items-center justify-between gap-2">
             <span className="text-xs font-medium text-muted-foreground">取货信息</span>
             {onReportShortage && (
-              <PdaShortageButton disabled={scanning} onClick={() => onReportShortage(item)} />
+              <PdaShortageButton disabled={scanning || shortageBlocked} onClick={() => onReportShortage(item)} />
             )}
           </div>
         )}
@@ -188,10 +189,10 @@ export default function PdaTaskPage() {
   const [scanning, setScanning]   = useState(false)
   const [finished, setFinished] = useState<{ id: number; status?: TaskStatus } | null>(null)
   const [handoffTask, setHandoffTask] = useState<WarehouseTask | null>(null)
-  const [shortageItem, setShortageItem] = useState<PickSuggestionItem | null>(null)
+  const [shortageDraft, setShortageDraft] = useState<{ taskId: number; item: PickSuggestionItem } | null>(null)
+  const shortageItem = shortageDraft?.taskId === taskId ? shortageDraft.item : null
   const [shortageReason, setShortageReason] = useState<'missing' | 'damaged' | 'not_found'>('missing')
   const [shortageRemark, setShortageRemark] = useState('')
-  const [shortageSubmitting, setShortageSubmitting] = useState(false)
   const [wholeCaseSplitHint, setWholeCaseSplitHint] = useState<{ barcode: string; message: string } | null>(null)
   const [lastPickedReceipt, setLastPickedReceipt] = useState<{
     barcode: string
@@ -211,7 +212,6 @@ export default function PdaTaskPage() {
       return additions.length ? [...prev, ...additions] : prev
     })
   }, [])
-  const shortageKeyRef = useRef(createRequestKey('shortage'))
   const [scanResolution, setScanResolution] = useState<PdaScanResolution | null>(null)
   const [pendingScan, setPendingScan] = useState<{ requestKey: string; action: 'pick' | 'ready' } | null>(null)
   const currentTaskId = useRef(taskId)
@@ -353,6 +353,16 @@ export default function PdaTaskPage() {
     refetchInterval: (query) => {
       const current = query.state.data
       return isOnline && taskId > 0 && (!current || current.status === WT_STATUS.PICKING) ? 5_000 : false
+    },
+  })
+
+  const shortage = useShortageReport({
+    taskId, taskNo: task?.taskNo, canPick, ok, err,
+    refresh: async (id) => {
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ['pda-task', id] }),
+        qc.invalidateQueries({ queryKey: ['pda-suggestions', id] }),
+      ])
     },
   })
 
@@ -673,6 +683,7 @@ export default function PdaTaskPage() {
       onAction={() => navigate('/pda/picking')}
     >
       {recoveryNotice}
+      {shortage.notice}
       {lastPickedReceipt && (
         <div className="w-full rounded-2xl border border-primary/30 bg-primary/5 p-3.5 text-left space-y-1">
           <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
@@ -755,6 +766,7 @@ export default function PdaTaskPage() {
       <div className="flex-1 overflow-y-auto">
         <div className="max-w-md mx-auto px-4 py-4 space-y-3">
           {recoveryNotice}
+          {shortage.notice}
           {allAwaitingPickJobIds.length > 0 ? (
             <div className="rounded-2xl border border-primary/30 bg-primary/5 p-3 space-y-2">
               <div className="flex items-center justify-between gap-2 text-xs">
@@ -794,10 +806,10 @@ export default function PdaTaskPage() {
               pickedLogs={pickedLogsByItemId.get(item.id)}
               scanning={scanning || pickAction.submitBlocked || readyAction.submitBlocked}
               canPick={canPick}
+              shortageBlocked={shortage.blocked}
               onNavigate={(to) => navigate(to)}
               onReportShortage={canPick ? (target) => {
-                shortageKeyRef.current = createRequestKey('shortage')
-                setShortageItem(target)
+                setShortageDraft({ taskId, item: target })
                 setShortageReason('missing')
                 setShortageRemark('')
               } : undefined}
@@ -890,7 +902,7 @@ export default function PdaTaskPage() {
       )}
 
 
-      {shortageItem && (
+      {shortageItem && canPick && !shortage.awaiting && task?.id === taskId && (
         <PdaShortageDialog
           idPrefix="pda-shortage"
           orderNo={task?.saleOrderNo || task?.taskNo}
@@ -901,35 +913,21 @@ export default function PdaTaskPage() {
           onReasonChange={setShortageReason}
           remark={shortageRemark}
           onRemarkChange={setShortageRemark}
-          submitting={shortageSubmitting}
-          onDismiss={() => setShortageItem(null)}
+          submitting={shortage.submitting}
+          onDismiss={() => setShortageDraft(null)}
           onSubmit={async () => {
             const qtyNum = Number(shortageItem.remaining)
             if (!Number.isFinite(qtyNum) || qtyNum <= 0) {
               err('当前商品已拣齐，无需上报短缺')
               return
             }
-            setShortageSubmitting(true)
-            try {
-              await reportTaskShortageApi(
-                taskId,
-                {
-                  itemId: shortageItem.id,
-                  shortageQty: qtyNum,
-                  reasonType: shortageReason,
-                  ...(shortageRemark.trim() ? { remark: shortageRemark.trim() } : {}),
-                },
-                shortageKeyRef.current,
-              )
-              shortageKeyRef.current = createRequestKey('shortage')
-              setShortageItem(null)
-              ok('已登记现场异常，等待负责人审查（不影响当前订单）')
-              await qc.invalidateQueries({ queryKey: ['pda-task', taskId] })
-            } catch (e: unknown) {
-              err(formatPdaActionError(e, '上报失败，请重试'))
-            } finally {
-              setShortageSubmitting(false)
-            }
+            const close = await shortage.submit(shortageItem, {
+              itemId: shortageItem.id,
+              shortageQty: qtyNum,
+              reasonType: shortageReason,
+              ...(shortageRemark.trim() ? { remark: shortageRemark.trim() } : {}),
+            })
+            if (close) setShortageDraft(null)
           }}
         />
       )}
