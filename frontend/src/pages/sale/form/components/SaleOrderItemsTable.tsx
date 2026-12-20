@@ -106,6 +106,7 @@ export function SaleOrderItemsTable({
               <td className={cn('px-3 py-3 text-right', compact ? 'align-middle' : 'align-top')}>
                 <CustomerPriceHistoryHint
                   history={historyByProduct.get(item.productId)}
+                  currentUnit={item.entryUnit || item.unit || ''}
                   onSelect={(unitPrice) => updateItem(item._key, 'unitPrice', unitPrice)}
                 />
               </td>
