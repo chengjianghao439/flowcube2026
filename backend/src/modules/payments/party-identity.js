@@ -61,7 +61,15 @@ async function resolveReceiptParty(conn, { type, partyId = null, partyName, allo
     `SELECT IF(COUNT(DISTINCT party_id)=1,MIN(party_id),NULL) party_id
      FROM party_identity_names WHERE type=? AND BINARY party_name=BINARY ?`, [type,partyName],
   )
-  return row.party_id ? Number(row.party_id) : null
+  const resolved = row.party_id ? Number(row.party_id) : null
+  if (resolved != null && !allocations.length) {
+    // 旧名称也来自历史单据，不能过滤掉已删除的同名人后再猜归属。
+    // 先按原规则判定唯一性，再锁定该编号的当前档案，等待在途的删除完成。
+    const table = Number(type) === 2 ? 'sale_customers' : 'supply_suppliers'
+    const [[party]] = await conn.query(`SELECT id, deleted_at FROM ${table} WHERE id=? FOR SHARE`, [resolved])
+    if (party?.deleted_at != null) throw new AppError('该名称对应的往来单位已删除，请核对后重新选择', 400)
+  }
+  return resolved
 }
 async function assertAllocationParty(conn, recordId, receipt) {
   const expected = receipt.party_id == null ? null : Number(receipt.party_id)

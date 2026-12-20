@@ -76,6 +76,28 @@ const claim = amounts => ({ title: 'SYNTHETIC', items: amounts.map(amount => ({ 
 const invalidPrecision = e => e.statusCode === 400 && e.code === 'CASH_PRECISION_INVALID'
 // 模拟打开表单时存在、保存前已删除的主档。普通快照仍有旧值，当前读应拒绝新增。
 for (const [type, table] of [[1, 'supply_suppliers'], [2, 'sale_customers']]) {
+  test(table + ' 仅名称唯一匹配的新增预收预付必须锁定主档，保留停用及不明确归属', async () => {
+    const { resolveReceiptParty } = require('../backend/src/modules/payments/party-identity')
+    const party = { type, partyName: '合成旧名', allocations: [] }
+    function conn(id, deletedAt) {
+      return { query: async (sql, args) => {
+        if (sql.includes('FROM party_identity_names')) {
+          assert.deepEqual(args, [type, party.partyName])
+          return [[{ party_id: id }]]
+        }
+        assert.ok(id, '无匹配或重名时不猜测主档')
+        assert.deepEqual(args, [id])
+        assert.ok(sql.includes('FROM ' + table + ' WHERE id=?'))
+        assert.ok(sql.endsWith('FOR SHARE'))
+        return [[{ id, deleted_at: deletedAt, is_active: 0 }]]
+      } }
+    }
+    await assert.rejects(resolveReceiptParty(conn(8, '2026-01-20'), party),
+      e => e.statusCode === 400 && /已删除/.test(e.message) && /核对/.test(e.message))
+    assert.equal(await resolveReceiptParty(conn(8, null), party), 8)
+    assert.equal(await resolveReceiptParty(conn(null, null), party), null)
+  })
+
   test(table + ' 手工账款写入前锁定所选编号，删除先完成则不建账', async () => {
     const body = { ...manual(13.57), type, partyId: 8 }
     const gone = fixture({ type, partyDeleted: true })

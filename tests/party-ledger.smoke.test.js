@@ -68,6 +68,28 @@ test('往来明细：启用前结转与启用后逐笔变化', async t => {
       assert.equal(resolved, partyId)
       await assert.rejects(resolveReceiptParty(c, { type: 2, partyId: other.insertId, partyName: '往来回归客户', allocations: [{ recordId, amount: 1 }] }), /往来单位/)
     })
+    await t.test('旧客户端新收付款拒绝唯一已删往来，按原账核销仍沿用原归属', async () => {
+      const { resolveReceiptParty } = require('../backend/src/modules/payments/party-identity')
+      await c.query('SAVEPOINT name_only_receipts')
+      try {
+        for (const [type, table] of [[1, 'supply_suppliers'], [2, 'sale_customers']]) {
+          const [[{ partyName }]] = await c.query('SELECT UUID() AS partyName')
+          const [created] = await c.query(`INSERT INTO ${table}(code,name,is_active) VALUES(LEFT(UUID(),30),?,0)`, [partyName])
+          const input = { type, partyName }
+          assert.equal(await resolveReceiptParty(c, input), created.insertId)
+          await c.query(`UPDATE ${table} SET deleted_at=NOW() WHERE id=?`, [created.insertId])
+          await assert.rejects(resolveReceiptParty(c, input), /已删除.*核对/)
+          await c.query(`INSERT INTO ${table}(code,name) VALUES(LEFT(UUID(),30),?)`, [partyName])
+          assert.equal(await resolveReceiptParty(c, input), null)
+        }
+        await c.query('UPDATE sale_customers SET deleted_at=NOW() WHERE id=?', [partyId])
+        assert.equal(await resolveReceiptParty(c, {
+          type: 2, partyName: '往来回归客户', allocations: [{ recordId, amount: 1 }],
+        }), partyId)
+      } finally {
+        await c.query('ROLLBACK TO SAVEPOINT name_only_receipts')
+      }
+    })
     await t.test('事务回滚同时撤销明细', async () => {
       await c.query('SAVEPOINT ledger_check')
       await c.query('UPDATE payment_records SET total_amount=900 WHERE id=?', [recordId])
