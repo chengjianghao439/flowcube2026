@@ -5,6 +5,7 @@ const { moneyUnits, moneyText } = require('../../utils/decimalMoney')
 const { generateDailyCode } = require('../../utils/codeGenerator')
 const { SETTLEMENT_TYPE } = require('../../constants/settlementType')
 const { normalizePagination } = require('../../utils/pagination')
+const { withExportSnapshot, assertExportLimit, EXPORT_MAX_ROWS } = require('../../utils/exportRows')
 
 /**
  * 汇总对账单：把某往来方一段期间内的月结账款汇总成一张单，确认锁定后发对方核对，
@@ -477,7 +478,7 @@ async function findAll({
 }
 
 /** 详情：含明细（实时读账款当前余额，不用入单时的快照，便于看到已收多少） */
-async function readDetail(conn, id, trace) {
+async function readDetail(conn, id, { trace = false, forExport = false } = {}) {
   const [[row]] = await conn.query('SELECT * FROM reconciliation_statements WHERE id=? AND deleted_at IS NULL', [id])
   if (!row) throw new AppError('对账单不存在', 404)
   const traced = trace && Number(row.type) === 2
@@ -488,9 +489,11 @@ async function readDetail(conn, id, trace) {
        ${traced ? 'LEFT JOIN' : 'JOIN'} payment_records r ON r.id = i.record_id
        ${traced ? 'LEFT JOIN sale_orders so ON r.type = 2 AND so.id = r.order_id' : ''}
       WHERE i.statement_id = ?
-      ORDER BY r.created_at ASC, r.id ASC`,
-    [id],
+      ORDER BY r.created_at ASC, r.id ASC${forExport ? ' LIMIT ?' : ''}`,
+    forExport ? [id, EXPORT_MAX_ROWS + 1] : [id],
   )
+  // 多取一行只用于判定超限，不能截断后按部分金额生成正式对账单。
+  if (forExport) assertExportLimit(items.length)
   let sourceTrace
   if (traced) {
     const [entries] = await conn.query(
@@ -541,12 +544,13 @@ async function readDetail(conn, id, trace) {
   }
 }
 
-async function findById(id, { trace = false } = {}) {
-  if (!trace) return readDetail(pool, id, false)
+async function findById(id, { trace = false, forExport = false } = {}) {
+  if (forExport) return withExportSnapshot(pool, conn => readDetail(conn, id, { trace, forExport }))
+  if (!trace) return readDetail(pool, id)
   const conn = await pool.getConnection()
   try {
     await conn.query('START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY')
-    const data = await readDetail(conn, id, true)
+    const data = await readDetail(conn, id, { trace })
     await conn.commit()
     return data
   } catch (error) {

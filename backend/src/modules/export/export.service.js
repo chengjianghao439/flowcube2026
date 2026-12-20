@@ -623,7 +623,7 @@ async function getStatementsExportPayload(query) {
  * 返回 meta/items 交给 exportStatementXlsx 渲染，不走通用的「列+行」表格。
  */
 async function getStatementDetailExportPayload(id) {
-  const st = await statementsService.findById(id)
+  const st = await statementsService.findById(id, { forExport: true })
   const isPayable = Number(st.type) === 1
   return {
     meta: {

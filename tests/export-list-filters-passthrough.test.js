@@ -49,6 +49,55 @@ const exportService = require(path.resolve(__dirname, '../backend/src/modules/ex
 
 const { parseFilterKeys } = require('./helpers/exportFilterKeys')
 
+test('单张对账单按导出上限整单拒绝，抬头与明细共用快照，正常查看仍完整', async () => {
+  const { pool } = require(offlineDbPath)
+  const { EXPORT_MAX_ROWS } = require('../backend/src/utils/exportRows')
+  const statements = require('../backend/src/modules/payments/reconciliation-statements.service')
+  const original = { query: pool.query, getConnection: pool.getConnection }
+  const entries = Array.from({ length: EXPORT_MAX_ROWS }, (_, i) => ({
+    record_id: i + 1, type: 2, total_amount: '0.01', paid_amount: '0', balance: '0.01', status: 1,
+  }))
+  const snapshots = [], limits = []
+  async function read(sql, params) {
+    if (/FROM reconciliation_statements WHERE/.test(sql)) return [[{ id: 5, type: 2, status: 1, statement_no: 'ST5' }]]
+    assert.match(sql, /FROM reconciliation_statement_items i/)
+    assert.match(sql, /ORDER BY r\.created_at ASC, r\.id ASC/)
+    assert.equal(params[0], 5)
+    const limit = /LIMIT \?/.test(sql) ? params[1] : undefined
+    limits.push(limit)
+    return [entries.slice(0, limit)]
+  }
+  pool.query = read
+  pool.getConnection = async () => ({
+    async query(sql, params) {
+      if (sql.startsWith('SET TRANSACTION')) return
+      if (sql.startsWith('START TRANSACTION')) {
+        assert.match(sql, /CONSISTENT SNAPSHOT, READ ONLY/)
+        snapshots.push('begin')
+        return
+      }
+      snapshots.push('read')
+      return read(sql, params)
+    },
+    async commit() { snapshots.push('commit') },
+    async rollback() { snapshots.push('rollback') },
+    release() { snapshots.push('release') },
+  })
+  try {
+    const atLimit = await exportService.getStatementDetailExportPayload(5)
+    assert.equal(atLimit.meta.statementNo, 'ST5')
+    assert.equal(atLimit.items.length, EXPORT_MAX_ROWS)
+    assert.equal(atLimit.items.at(-1).recordId, EXPORT_MAX_ROWS)
+    entries.push({ ...entries[0], record_id: EXPORT_MAX_ROWS + 1 })
+    await assert.rejects(exportService.getStatementDetailExportPayload(5), { statusCode: 400, code: 'EXPORT_ROW_LIMIT_EXCEEDED' })
+    assert.equal((await statements.findById(5)).items.length, EXPORT_MAX_ROWS + 1)
+    assert.deepEqual(limits, [EXPORT_MAX_ROWS + 1, EXPORT_MAX_ROWS + 1, undefined])
+    assert.deepEqual(snapshots, ['begin', 'read', 'read', 'commit', 'release', 'begin', 'read', 'read', 'rollback', 'release'])
+  } finally {
+    Object.assign(pool, original)
+  }
+})
+
 test('筛选守卫覆盖首参解构、快照内解构和新增筛选，拒绝解析不全', () => {
   assert.deepEqual(parseFilterKeys(async function findAll({ page, pageSize, type, extra } = {}, conn = pool) {}), ['type', 'extra'])
   assert.deepEqual(parseFilterKeys(async function findAll(query = {}, conn = pool) {
