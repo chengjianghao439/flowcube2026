@@ -5,6 +5,7 @@ const sortingBinSvc = require('../sorting-bins/sorting-bins.service')
 const { WT_STATUS, WT_STATUS_NAME, isValidTransition, assertWarehouseTaskAction } = require('../../constants/warehouseTaskStatus')
 const { WT_EVENT, record: recordEvent } = require('./warehouse-task-events.service')
 const { beginResourceOperationRequest, completeOperationRequest } = require('../../utils/operationRequest')
+const { sortIntent, MAX_SORT_ITEMS } = require('./warehouse-sort-intent')
 const { logSideEffectFailure, assertTaskPickScanClosure, assertTaskScope } = require('./warehouse-tasks.helpers')
 const { roundQty } = require('../../utils/unitConversion')
 const { assertQtyPrecision } = require('../../utils/qtyPrecision')
@@ -257,6 +258,7 @@ async function sortTaskWithinTransaction(conn, id, sortedItems = null, { request
     userId: userId || null,
     resourceType: 'warehouse_task',
     resourceId: id,
+    intent: sortIntent(sortedItems),
   })
   if (requestState.replay) {
     return requestState.responseData
@@ -300,7 +302,7 @@ async function sortTaskWithinTransaction(conn, id, sortedItems = null, { request
 
   if (Array.isArray(sortedItems)) {
     if (!sortedItems.length) throw new AppError('分拣明细不能为空', 400)
-    if (sortedItems.length > 50) throw new AppError('分拣明细数量超出单次上限', 400)
+    if (sortedItems.length > MAX_SORT_ITEMS) throw new AppError('分拣明细数量超出单次上限', 400)
     // 支持边界（第一期）：每个请求只处理**一张取货码**。多于一张时**显式拒绝**，
     // 不依赖「PDA 一次只扫一张」这种隐含假设——批量取货码要先在事务内聚合记录再一次性
     // 批量写入，本期不做。边界记录见 docs/inventory-transaction-invariants.md 的分拣确认口径。

@@ -131,6 +131,38 @@ async function main() {
       json: { items },
     })
 
+  async function assertSortConflict(taskId, items, k) {
+    const denied = await sortDoneRaw(taskId, items, k)
+    assert.equal(denied.status, 409, '同键不能把其他分拣内容或无法核实的旧请求认成成功')
+    assert.equal(denied.data?.code, 'REQUEST_BODY_CONFLICT')
+    assert.ok(denied.data?.data == null)
+  }
+
+  async function checkSortHistory(taskId, items, currentKey, original) {
+    const base = 'warehouse.sort'
+    const scoped = `${base}.${taskId}`
+    const fixedKey = key('sort-fixed')
+    const scopedKey = key('sort-scoped')
+    // 只复制本次成功回执。旧的两种动作名都没有请求摘要，不能拿当前进度猜当时的实扫内容。
+    const added = await dbQuery(pool, `INSERT INTO operation_requests
+      (request_key, action, user_id, status, response_json, response_message, resource_type, resource_id, request_fingerprint)
+      SELECT copies.k, copies.act, r.user_id, r.status, r.response_json, r.response_message, r.resource_type, r.resource_id, NULL
+        FROM operation_requests r CROSS JOIN (SELECT ? AS k, ? AS act UNION ALL SELECT ?, ?) copies
+       WHERE r.request_key=? AND r.action=? AND r.status=1 AND r.resource_id=?`,
+    [fixedKey, base, scopedKey, scoped, currentKey, scoped, taskId])
+    assert.equal(added.affectedRows, 2)
+    for (const [k, action] of [[fixedKey, base], [scopedKey, scoped], [currentKey, scoped]]) {
+      if (k !== currentKey) await assertSortConflict(taskId, items, k)
+      const found = await http.get(`/api/system/request-status/${k}?action=${action}`, { token, headers: pdaHeaders() })
+      assert.equal(found.status, 200)
+      const receipt = found.data.data
+      assert.equal(receipt.status, 'success')
+      assert.equal(receipt.resourceType, 'warehouse_task')
+      assert.equal(receipt.resourceId, taskId)
+      assert.deepEqual(receipt.data, original)
+    }
+  }
+
   const checkScan = (taskId, barcode, k) =>
     http.post('/api/scan-logs/check', {
       token: ctx.reviewerToken,
@@ -253,6 +285,11 @@ async function main() {
       const replay = await sortDoneRaw(taskId, items, k)
       assert.ok(replay.ok, `原键重放应返回原成功结果（当前会被状态规则挡在 replay 之前）：${replay.status} ${JSON.stringify(replay.data).slice(0, 200)}`)
       assert.equal(Boolean(replay.data?.data?.allSorted), true, '重放应返回原回执 allSorted=true')
+      await assertSortConflict(taskId, [{ itemId, sortedQty: 119 }], k)
+      await assertSortConflict(taskId, [{ itemId, sortedQty: 119.999 }], k)
+      await assertSortConflict(taskId, [{ itemId: itemId + 1, sortedQty: 120 }], k)
+      await assertSortConflict(taskId, null, k)
+      await checkSortHistory(taskId, items, k, first.data.data)
       const after = await dbQuery(pool, 'SELECT sorted_qty FROM warehouse_task_items WHERE id=?', [itemId])
       assert.equal(Number(after[0].sorted_qty), Number(before[0].sorted_qty), '重放不得重复累加 sorted_qty')
     })
@@ -493,8 +530,11 @@ async function main() {
         Number((await dbQuery(pool, 'SELECT sorted_qty FROM warehouse_task_items WHERE id=?', [t.sale.itemId]))[0].sorted_qty)
 
       // A=150、C=0 ⇒ 只能写 50，任务不得推进
-      const nu = await sortDoneRaw(t.sale.taskId, null, key('nu1'))
+      const wholeTaskKey = key('nu1')
+      const nu = await sortDoneRaw(t.sale.taskId, null, wholeTaskKey)
       assert.ok(nu.ok, `整任务完成应成功：${nu.status} ${JSON.stringify(nu.data).slice(0, 220)}`)
+      assert.deepEqual((await sortDoneRaw(t.sale.taskId, null, wholeTaskKey)).data.data, nu.data.data)
+      await assertSortConflict(t.sale.taskId, [{ itemId: t.sale.itemId, sortedQty: 50 }], wholeTaskKey)
       assert.equal(await sortedOf(), 50, '未扫标签时整任务完成只能写 (picked−A)+C = 50，不得填满 200')
       let [st] = await dbQuery(pool, 'SELECT status FROM warehouse_tasks WHERE id=?', [t.sale.taskId])
       assert.notEqual(Number(st.status), 4, '标签未扫，整任务完成不得推进')
@@ -529,6 +569,15 @@ async function main() {
       assert.equal(Number((await dbQuery(pool, 'SELECT status FROM warehouse_tasks WHERE id=?', [t.sale.taskId]))[0].status), 3, '重放不得推进任务状态')
       assert.equal(await sortedOf(), 60, '重放不得重复累加 sorted_qty')
       assert.equal(await sbiCount(), 1, '重放不得新增作业记录')
+
+      const sameBin = [{ ...items[0], binCode: ` ${t.binCode.toLowerCase()} ` }]
+      const normalized = await sortDoneRaw(t.sale.taskId, sameBin, k)
+      assert.equal(normalized.status, 200)
+      assert.deepEqual(normalized.data.data, first.data.data)
+      await assertSortConflict(t.sale.taskId, [{ ...items[0], containerId: Number(t.picks[1].id) }], k)
+      await assertSortConflict(t.sale.taskId, [{ ...items[0], binCode: t.binCode + 'X' }], k)
+      await assertSortConflict(t.sale.taskId, [{ itemId: t.sale.itemId, sortedQty: 50, binCode: t.binCode }], k)
+      await checkSortHistory(t.sale.taskId, items, k, first.data.data)
 
       // ② 换新键重扫同一张取货码：由 uk_task_container 明确拒绝，不产生第二条记录
       const dup = await sortDoneRaw(t.sale.taskId, items, key('prog-dup'))
