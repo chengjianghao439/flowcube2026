@@ -82,7 +82,11 @@ export default function PdaTransferInPage() {
       }
       return scanInTransferApi(body.transferId, body.containerBarcode, body.locationId, key, config).then(r => r!)
     },
-    onConfirmed: async () => {
+    onConfirmed: async (data, { recovered }) => {
+      if (recovered && mounted.current && currentTransferId.current === data.transferId &&
+        currentOrderId.current === data.transferId && inboundEditOwnerCurrent(scanOwner)) {
+        ok(`已确认入库 ${data.containerBarcode}`, 2500)
+      }
       await qc.invalidateQueries({ queryKey: ['pda-transfer', transferId] })
       await qc.invalidateQueries({ queryKey: ['pda-transfers'] })
     },
@@ -217,7 +221,7 @@ export default function PdaTransferInPage() {
               void scanAction.confirmPending().then((status) => {
                 if (!status) return
                 if (status.status === 'pending') warn(status.message || '系统还未确认结果，请稍后再查')
-                if (status.status === 'not_found') warn(status.message || '未找到上次入库记录；请刷新后再决定是否重扫')
+                if (status.status === 'not_found') warn('暂未查到上次入库结果，请保留原记录，勿重复扫码')
                 if (status.status === 'failed') err(status.message || '上次入库未成功，请检查后重试')
               })
             }}
@@ -287,7 +291,7 @@ export default function PdaTransferInPage() {
         onBack={() => navigate('/pda/transfer')}
         right={<PdaRefreshButton loading={isFetching} onRefresh={() => refetch()} />}
       />
-      <PdaFlash flash={flash} />
+      <PdaFlash flash={flash?.type === 'warn' && scanAction.phase === 'failed' ? null : flash} />
 
       {canExecuteTransfer && <PdaFlowSteps steps={TRANSFER_IN_STEPS} currentId={currentContainer ? 'location' : 'container'} />}
 
@@ -464,6 +468,8 @@ export default function PdaTransferInPage() {
       {canExecuteTransfer ? (
         <PdaBottomBar>
           <PdaScanner
+            key={transferId}
+            resolution={scanAction.recoveryResolution}
             onScan={handleScan}
             placeholder={order.discrepancyStatus ? '差异审批中，暂停扫码入库' : currentContainer ? '扫描目标库位条码' : '扫描在途库存条码'}
             disabled={Boolean(order.discrepancyStatus) || submitMut.isPending || scanAction.submitBlocked || isError || order.id !== transferId || !inboundEditOwnerCurrent(scanOwner)}

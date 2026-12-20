@@ -17,9 +17,24 @@ import { reserveTerminalSlot } from '@/lib/criticalTerminalStorage'
 import type { PendingRequestRecord } from '@/hooks/usePendingRequests'
 import type { TransferOrder } from '@/api/transfer'
 import type { User } from '@/types'
+import type { PdaScanResolution } from '@/components/pda/PdaScanner'
 
-const scanner = vi.hoisted(() => ({ scan: null as null | ((raw: string) => void | Promise<void>), disabled: false }))
-vi.mock('@/components/pda/PdaScanner', () => ({ default: ({ onScan, disabled }: { onScan: (raw: string) => void | Promise<void>; disabled: boolean }) => { scanner.scan = onScan; scanner.disabled = disabled; return <button disabled={disabled}>合成扫码边界</button> } }))
+const scanner = vi.hoisted(() => ({
+  scan: null as null | ((raw: string) => void | Promise<void>), disabled: false,
+  resolution: null as PdaScanResolution | null,
+}))
+vi.mock('@/components/pda/PdaScanner', () => ({
+  default: ({ onScan, disabled, resolution }: {
+    onScan: (raw: string) => void | Promise<void>
+    disabled: boolean
+    resolution?: PdaScanResolution | null
+  }) => {
+    scanner.scan = onScan
+    scanner.disabled = disabled
+    scanner.resolution = resolution ?? null
+    return <button disabled={disabled}>合成扫码边界</button>
+  },
+}))
 vi.mock('@/hooks/useNetworkStatus', () => ({ useNetworkStatus: () => 'online' }))
 
 type Direction = 'In' | 'Out'
@@ -42,7 +57,7 @@ beforeEach(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
   Object.defineProperty(globalThis, 'crypto', { configurable: true, value: webcrypto })
   Object.defineProperty(navigator, 'locks', { configurable: true, value: { request: async (_name: string, options: unknown, run?: (lock: object) => unknown) => (typeof options === 'function' ? options : run!)({}) } })
-  localStorage.clear(); sessionStorage.clear(); scanner.scan = null; scanner.disabled = false
+  localStorage.clear(); sessionStorage.clear(); scanner.scan = null; scanner.disabled = false; scanner.resolution = null
   useAuthStore.getState().login('synthetic-memory', null, { id: 1, roleId: 1, permissions: Object.values(PERMISSIONS) } as User)
   setApiClientBaseURL('/api'); direction = 'In'; requests = []
   detail = async () => order(); receipt = async () => ({ status: 'not_found', data: null, message: '' }); location = async () => ({ id: 88, code: 'R88' })
@@ -198,6 +213,54 @@ test.each([['In', 'pending'], ['Out', 'pending'], ['In', '503'], ['Out', '503']]
   await act(async () => resolve(success(d))); await pause()
   expect(localStorage.getItem(pendingKey(d))).toBeNull(); expect(posts()).toHaveLength(0)
 })
+for (const d of ['In', 'Out'] as const) {
+  test.each(['accepted', 'rejected'] as const)(`调拨 ${d} 断网后仅由原请求明确结果 %s 解除扫码暂停`, async outcome => {
+    detail = async () => order(3)
+    await render(d)
+    await act(async () => scanner.scan!('I000001')); await pause()
+    if (d === 'In') { await act(async () => scanner.scan!('R88')); await pause() }
+    expect(posts()).toHaveLength(1)
+    const requestKey = posts()[0].headers.get('X-Request-Key')
+    expect(requestKey).toBeTruthy()
+    await click('确认上次结果')
+    expect(scanner.resolution).toBeNull()
+    expect(scanner.disabled).toBe(true)
+    const result = success(d)
+    for (const change of [{ transferId: 32 }, { containerBarcode: 'I000002' }]) {
+      receipt = async () => ({ ...result, data: { ...result.data, ...change } })
+      await click('确认上次结果')
+      expect(scanner.resolution).toBeNull()
+      expect(scanner.disabled).toBe(true)
+      expect(readOwnedCriticalPending(1)).toMatchObject([{ requestKey }])
+    }
+    // 第一箱的终态只属于其原键，第二箱的自动查询仍应等待第二份回执。
+    receipt = async () => {
+      if (statusCalls().at(-1)?.url !== `/system/request-status/${requestKey}`) {
+        return { status: 'not_found', data: null, message: '' }
+      }
+      return outcome === 'accepted' ? result : { status: 'failed', data: null, message: '原请求明确未执行' }
+    }
+    await click('确认上次结果')
+    expect(scanner.resolution).toEqual({ requestKey, outcome })
+    expect(host.textContent).not.toMatch(/网络中断，(入|出)库结果待确认|请刷新后再决定是否重扫|暂未查到上次/)
+    if (outcome === 'accepted') {
+      expect(host.textContent).toContain(`已确认${d === 'In' ? '入库' : '出库'} I000001`)
+    } else {
+      expect(host.textContent).toContain('原请求明确未执行')
+    }
+    expect(scanner.disabled).toBe(false)
+    expect(posts()).toHaveLength(1)
+    expect(readOwnedCriticalPending(1)).toHaveLength(0)
+    await act(async () => scanner.scan!('I000002')); await pause()
+    if (d === 'In') { await act(async () => scanner.scan!('R88')); await pause() }
+    expect(posts()).toHaveLength(2)
+    expect(posts()[1].headers.get('X-Request-Key')).not.toBe(requestKey)
+    expect(scanner.disabled).toBe(true)
+    expect(readOwnedCriticalPending(1)).toMatchObject([{ requestKey: posts()[1].headers.get('X-Request-Key') }])
+    expect(scanner.resolution?.requestKey).not.toBe(posts()[1].headers.get('X-Request-Key'))
+  })
+}
+
 test.each(['In', 'Out'] as const)('actual scan %s loses response, then terminal remount queries original key and blocks changed body', async d => {
   detail = async () => order(3); await render(d)
   await act(async () => scanner.scan!('I000001')); await pause()

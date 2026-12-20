@@ -64,7 +64,8 @@ export default function PdaTransferOutPage() {
       }
       return scanOutTransferApi(body.transferId, body.barcode, key, config).then(r => r!)
     },
-    onConfirmed: async () => {
+    onConfirmed: async (data, { recovered }) => {
+      if (recovered && currentOrder(data.transferId)) ok(`已确认出库 ${data.containerBarcode}`, 2500)
       await qc.invalidateQueries({ queryKey: ['pda-transfer', transferId] })
       await qc.invalidateQueries({ queryKey: ['pda-transfers'] })
     },
@@ -129,7 +130,7 @@ export default function PdaTransferOutPage() {
               void scanAction.confirmPending().then((status) => {
                 if (!status) return
                 if (status.status === 'pending') warn(status.message || '系统还未确认结果，请稍后再查')
-                if (status.status === 'not_found') warn(status.message || '未找到上次出库记录；请刷新后再决定是否重扫')
+                if (status.status === 'not_found') warn('暂未查到上次出库结果，请保留原记录，勿重复扫码')
                 if (status.status === 'failed') err(status.message || '上次出库未成功，请检查后重试')
               })
             }}
@@ -191,7 +192,7 @@ export default function PdaTransferOutPage() {
         onBack={() => navigate('/pda/transfer')}
         right={<PdaRefreshButton loading={isFetching} onRefresh={() => refetch()} />}
       />
-      <PdaFlash flash={flash} />
+      <PdaFlash flash={flash?.type === 'warn' && scanAction.phase === 'failed' ? null : flash} />
 
       <div className="flex-1 overflow-y-auto">
         <div className="max-w-md mx-auto px-4 py-3.5 space-y-3">
@@ -262,7 +263,8 @@ export default function PdaTransferOutPage() {
 
       {canExecuteTransfer ? (
         <PdaBottomBar>
-          <PdaScanner onScan={handleScan} placeholder="扫描调出仓库存条码" disabled={paused || scanMut.isPending || scanAction.submitBlocked || isError || !currentOrder(transferId)}
+          <PdaScanner key={transferId} resolution={scanAction.recoveryResolution}
+            onScan={handleScan} placeholder="扫描调出仓库存条码" disabled={paused || scanMut.isPending || scanAction.submitBlocked || isError || !currentOrder(transferId)}
             disabledReason={paused ? '到货差异处理中，请勿扫出' : undefined} busy={scanMut.isPending} allowManualEntry={false} />
         </PdaBottomBar>
       ) : (
