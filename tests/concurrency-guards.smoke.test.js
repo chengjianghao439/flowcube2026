@@ -853,14 +853,21 @@ async function scenarioCancelReverseReturnConcurrency(log, ctx, adminToken) {
     const { taskId, container, saleId } = await setupTaskWithLockedContainer(ctx, adminToken)
     await ctx.http.post(`/api/sale/${saleId}/cancel`, { token: adminToken })
     const requestKey = randomRef('idem-cancel-return')
-    const call = () => ctx.http.post('/api/scan-logs/cancel-return', {
+    const call = (changed = {}) => ctx.http.post('/api/scan-logs/cancel-return', {
       token: adminToken, headers: ctx.pdaHeaders({ 'X-Request-Key': requestKey }),
-      json: { taskId, containerId: container.id, barcode: container.barcode, locationId: Number(container.location_id) },
+      json: { taskId, containerId: container.id, barcode: container.barcode, locationId: Number(container.location_id), ...changed },
     })
     const r1 = await call()
     const r2 = await call()
     log.assert('第一次归还扫码成功', r1.ok && r1.data?.data?.finalized === true)
     log.assert('第二次(同requestKey)走replay返回相同记录id', r2.ok && r2.data?.data?.id === r1.data?.data?.id)
+    for (const change of [{ containerId: Number(container.id) + 1 }, { barcode: container.barcode + 'X' }, { locationId: Number(container.location_id) + 1 }]) {
+      const conflict = await call(change)
+      log.assert('拣货退回同键改动不能回放 ' + Object.keys(change)[0],
+        conflict.status === 409 && conflict.data?.code === 'REQUEST_BODY_CONFLICT')
+    }
+    const after = await call()
+    log.assert('拒绝改内容后仍可查原归还', after.ok && after.data?.data?.id === r1.data?.data?.id)
     const [scanCount] = await dbQuery(ctx.pool, 'SELECT COUNT(*) n FROM scan_logs WHERE task_id=? AND scan_purpose=3', [taskId])
     log.assert('scan_logs只有一条归还记录（未重复插入）', Number(scanCount.n) === 1)
   }
@@ -972,12 +979,21 @@ async function scenarioCancelReverseReturnPacking(log, ctx, adminToken) {
   })
   log.assert('拆箱确认条码不匹配应被拒绝', !wrongBarcode.ok && wrongBarcode.status === 400, `status=${wrongBarcode.status}`)
 
-  const boxScan = await ctx.http.post('/api/scan-logs/cancel-return/box', {
-    token: adminToken, headers: ctx.pdaHeaders(),
-    json: { taskId, packageId: sealedPkgId, barcode: sealedPkgBarcode },
+  const boxKey = randomRef('idem-cancel-box')
+  const openBox = (changed = {}) => ctx.http.post('/api/scan-logs/cancel-return/box', {
+    token: adminToken, headers: ctx.pdaHeaders({ 'X-Request-Key': boxKey }),
+    json: { taskId, packageId: sealedPkgId, barcode: sealedPkgBarcode, ...changed },
   })
+  const boxScan = await openBox()
   log.assert('拆箱确认成功且finalized=true（最后一项处理完）',
     boxScan.ok && boxScan.data?.data?.finalized === true, JSON.stringify(boxScan.data?.data))
+  for (const change of [{ packageId: sealedPkgId + 1 }, { barcode: sealedPkgBarcode + 'X' }]) {
+    const conflict = await openBox(change)
+    log.assert('退回拆箱同键改动不能回放 ' + Object.keys(change)[0],
+      conflict.status === 409 && conflict.data?.code === 'REQUEST_BODY_CONFLICT')
+  }
+  const repeated = await openBox()
+  log.assert('任务取消后原箱重放仍可查', repeated.ok && repeated.data?.data?.id === sealedPkgId && repeated.data.data.finalized)
 
   const [taskFinal] = await dbQuery(ctx.pool, 'SELECT status, cancel_requested_at FROM warehouse_tasks WHERE id=?', [taskId])
   log.assert('任务已真正变为已取消(8)', Number(taskFinal.status) === 8 && taskFinal.cancel_requested_at === null, JSON.stringify(taskFinal))

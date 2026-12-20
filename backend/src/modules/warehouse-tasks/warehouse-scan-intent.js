@@ -121,4 +121,37 @@ function removeItemIntent({ itemId, qty }) {
   return { body: { itemId, qty: quantity(qty) } }
 }
 
-module.exports = { receiveIntent, putawayIntent, pickIntent, checkIntent, addItemIntent, removeItemIntent }
+// 取消归还按写入时的精确条码匹配。旧扫码只记库位编码，不能用当前容器的位置反推。
+function cancelReturnIntent({ containerId, barcode, locationId }, warehouseId, purpose) {
+  return {
+    body: { containerId, barcode, locationId },
+    async matchesLegacy(conn, row) {
+      const scanId = row.responseData?.id
+      if (!scanId || !barcode) return false
+      const [[scan]] = await conn.query(
+        `SELECT s.barcode, s.location_code, l.code
+           FROM scan_logs s
+           JOIN warehouse_locations l ON l.id=? AND l.warehouse_id=? AND l.updated_at < s.scanned_at
+          WHERE s.id=? AND s.task_id=? AND s.operator_id <=> ? AND s.scan_purpose=? AND s.container_id=?`,
+        [locationId, warehouseId, scanId, row.resource_id, row.user_id, purpose, containerId],
+      )
+      return scan?.barcode === barcode && Boolean(scan.location_code) && scan.location_code === scan.code
+    },
+  }
+}
+
+function cancelBoxIntent({ packageId, barcode }) {
+  return {
+    body: { packageId, barcode },
+    async matchesLegacy(conn, row) {
+      if (!barcode || Number(row.responseData?.id) !== packageId) return false
+      const [[box]] = await conn.query(
+        'SELECT barcode FROM packages WHERE id=? AND warehouse_task_id=?',
+        [packageId, row.resource_id],
+      )
+      return box?.barcode === barcode
+    },
+  }
+}
+
+module.exports = { receiveIntent, putawayIntent, pickIntent, checkIntent, addItemIntent, removeItemIntent, cancelReturnIntent, cancelBoxIntent }
