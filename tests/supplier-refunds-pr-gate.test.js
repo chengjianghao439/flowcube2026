@@ -29,6 +29,7 @@ function original(f){
  return load('modules/returns/returns-purchase.service.js',{
   '../../config/db':{pool:{getConnection:async()=>f.conn}},'../purchase/purchase.cash-money':require('../backend/src/modules/purchase/purchase.cash-money'),'../../utils/cashMoney':require('../backend/src/utils/cashMoney'),'../../utils/AppError':AppError,'../../utils/qtyPrecision':{assertQtyPrecision:async()=>{}},
   '../../utils/statusTransition':transition,'../../constants/documentStatusRules':status,
+  '../../constants/purchaseOrderStatus':require('../backend/src/constants/purchaseOrderStatus'),
   './return-events.service':{RETURN_EVENT:{CONFIRMED:'confirmed',CANCELLED:'cancelled',CANCEL_REQUESTED:'cancelRequested'},record:async(_conn,event)=>{f.returnEvents.push(copy(event));f.events.push('return:event')}},
   '../../constants/warehouseTaskStatus':wt,'../../utils/requestContext':{getRequestId:()=>null},
   '../../utils/operationRequest':{},'./returns.helpers':{assertReturnPaymentHeadroom:async()=>f.events.push('AP:headroom')},

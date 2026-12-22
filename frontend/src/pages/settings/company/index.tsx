@@ -1,6 +1,6 @@
 import { useContext, useMemo, useState, useEffect, useRef } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import { Upload, Building2 } from 'lucide-react'
+import { Building2 } from 'lucide-react'
 import { getSettingsApi, updateSettingsApi, getLogoApi, uploadLogoApi, type SettingItem } from '@/api/settings'
 import { money } from '@/lib/format'
 import { toast } from '@/lib/toast'
@@ -370,7 +370,6 @@ export default function CompanyInfoPage() {
                     loading={upload.isPending}
                     onClick={() => fileRef.current?.click()}
                   >
-                    {!upload.isPending && <Upload className="size-3.5" aria-hidden="true" />}
                     {upload.isPending ? '上传中…' : (logo?.url ? '更换 Logo' : '上传 Logo')}
                   </Button>
                   {logo?.updatedAt && (

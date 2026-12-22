@@ -16,7 +16,7 @@ import SaleReturnFormPage from './index'
 
 // 来源、提交 API、payloadClient、Axios 拦截器与提示组件均使用真实实现。
 // 仅隔离本用例不会操作的主数据选择器，避免发出额外查询。
-vi.mock('@/components/finder', () => ({ CustomerFinder: () => null, ProductFinder: () => null }))
+vi.mock('@/components/finder', () => ({ CustomerFinder: () => null, ProductFinder: () => null, SaleSourceOrderFinder: () => null }))
 vi.mock('@/components/shared/WarehouseSelect', () => ({ WarehouseSelect: () => <span>仓一</span> }))
 vi.mock('@/hooks/useProductQtyPolicies', () => ({ useProductQtyPolicies: () => () => true }))
 
@@ -74,7 +74,7 @@ test.each([
     expect([...document.querySelectorAll('.fc-toast')].some(toast => toast.textContent?.includes(message))).toBe(true)
     expect(host.textContent).toContain('新建销售退货单')
     expect(host.textContent).not.toContain('已创建，可查看单据')
-    expect((host.querySelector('input[placeholder="输入原单号"]') as HTMLInputElement).value).toBe('SO80')
+    expect(host.querySelector('[data-entry-field="source"]')?.textContent).toContain('SO80')
     expect((host.querySelector('input[placeholder="数量"]') as HTMLInputElement).value).toBe('8')
     expect((host.querySelector('input[placeholder="单价"]') as HTMLInputElement).value).toBe('8.1234')
     expect(create.disabled).toBe(false)

@@ -3,7 +3,6 @@ import { RETURN_STATUS_OPTIONS } from './constants'
 import { useWorkspaceSearchParams, useWorkspacePath } from '@/hooks/useWorkspaceSearchParams'
 import { money } from '@/lib/format'
 import { returnNet } from './sale/form/returnSourcePresentation'
-import { RecordIdentity } from '@/components/shared/RecordIdentity'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
@@ -286,7 +285,7 @@ export default function ReturnsPage() {
   ].filter(Boolean) as { key: string; label: string; onRemove: () => void }[]
 
   const columns: TableColumn<RowType>[] = [
-    { key: 'returnNo', title: '退货单 / 创建时间', width: 240, render: (v, row) => <RecordIdentity title={String(v)} detail={formatDisplayDateTime(row.createdAt)} /> },
+    { key: 'returnNo', title: '退货单号', width: 156, minWidth: 148 },
     { key: partyKey, title: partyLabel, width: 140 },
     { key: 'warehouseName', title: '仓库', width: 140 },
     { key: 'totalAmount', title: '金额', width: 140, align: 'right', render: (v, row) => {
@@ -300,6 +299,7 @@ export default function ReturnsPage() {
       return <SoftStatusLabel label={(row as RowType).statusName} tone={tone} />
     } },
     { key: 'operatorName', title: '经办人', width: 112, minWidth: 112 },
+    { key: 'createdAt', title: '创建时间', width: 150, minWidth: 150, render: v => <span className="tabular-nums text-muted-foreground">{formatDisplayDateTime(String(v))}</span> },
     {
       key: 'remark', title: '备注', expandableText: true, width: 200,
       render: (v) => v
@@ -385,7 +385,7 @@ export default function ReturnsPage() {
       </div>
 
       {isError ? <QueryErrorState error={error} onRetry={() => void refetch()} /> : (
-        <DataTable fluid virtualized scrollLabel={type === 'purchase' ? '采购退货单表格' : '销售退货单表格'} columnStorageKey={`returns:${type}:v1`} columns={columns} data={(data?.list || []) as RowType[]} loading={isLoading} isFetching={isFetching} retainFocusedRow={!!(confirmState.open || printTarget)} onRowDoubleClick={goToDetail}
+        <DataTable fluid virtualized scrollLabel={type === 'purchase' ? '采购退货单表格' : '销售退货单表格'} columnStorageKey={`returns:${type}:v2`} columns={columns} data={(data?.list || []) as RowType[]} loading={isLoading} isFetching={isFetching} retainFocusedRow={!!(confirmState.open || printTarget)} onRowDoubleClick={goToDetail}
           emptyText={chips.length || statusFilter || effectiveStartDate || effectiveEndDate ? '没有符合条件的退货单' : '暂无退货单'} />
       )}
 

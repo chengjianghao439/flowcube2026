@@ -3,7 +3,7 @@ import { EmptyState } from '@/components/shared/EmptyState'
 import { QueryErrorState } from '@/components/shared/QueryErrorState'
 import { FilterCard } from '@/components/shared/FilterCard'
 import { useState } from 'react'
-import { Search, Package, History, Layers } from 'lucide-react'
+import { Package, History, Layers } from 'lucide-react'
 import PageHeader from '@/components/shared/PageHeader'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -145,7 +145,6 @@ export default function TracePage() {
           />
         </div>
         <Button onClick={() => void handleTrace()} loading={loading} disabled={loading}>
-          {!loading && <Search className="mr-2 h-4 w-4" aria-hidden="true" />}
           {loading ? '查询中…' : '查询'}
         </Button>
       </FilterCard>

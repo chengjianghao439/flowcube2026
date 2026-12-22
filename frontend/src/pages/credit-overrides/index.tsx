@@ -246,7 +246,7 @@ export default function CreditOverridesPage() {
   ].filter(Boolean) as { key: string; label: string; onRemove: () => void }[]
 
   const columns: TableColumn<CreditOverride>[] = [
-    { key: 'overrideNo', title: '申请单 / 创建时间', width: 230, render: (_, row) => <RecordIdentity title={row.overrideNo} detail={formatDisplayDateTime(row.createdAt)} /> },
+    { key: 'overrideNo', title: '申请单号', width: 156 },
     { key: 'saleOrderNo', title: '销售单', width: 140, render: v => <span className="text-doc-code">{String(v)}</span> },
     { key: 'customerName', title: '客户', width: 160 },
     { key: 'thisAmount', title: '本单净额', width: 120, align: 'right', render: v => <span className="tabular-nums">{money(v as number)}</span> },
@@ -266,6 +266,7 @@ export default function CreditOverridesPage() {
     },
     { key: 'reason', title: '申请原因', width: 220, render: (v, row) => <div className="space-y-1 py-1"><p className="whitespace-normal break-words">{String(v || '—')}</p>{row.rejectReason && <p className="whitespace-normal break-words text-xs text-destructive-ink">驳回：{row.rejectReason}</p>}</div> },
     { key: 'applicantName', title: '申请人', width: 100 },
+    { key: 'createdAt', title: '创建时间', width: 150, render: v => <span className="tabular-nums text-muted-foreground">{formatDisplayDateTime(String(v))}</span> },
     {
       key: 'id',
       title: '操作',
@@ -338,7 +339,7 @@ export default function CreditOverridesPage() {
       {isError ? (
         <QueryErrorState error={error} onRetry={() => void refetch()} title="超额放行申请读取失败" />
       ) : (
-        <DataTable fluid virtualized scrollLabel="超额放行申请表格" columnStorageKey="credit-overrides:v1" columns={columns} data={list} loading={isLoading} isFetching={isFetching} rowKey="id" emptyText="暂无超额放行申请" />
+        <DataTable fluid virtualized scrollLabel="超额放行申请表格" columnStorageKey="credit-overrides:v2" columns={columns} data={list} loading={isLoading} isFetching={isFetching} rowKey="id" emptyText="暂无超额放行申请" />
       )}
       {!isError && !isLoading && data && <ListSummary total={total} />}
 

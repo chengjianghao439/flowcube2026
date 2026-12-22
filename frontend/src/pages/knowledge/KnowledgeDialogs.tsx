@@ -1,10 +1,8 @@
 import { useId, useMemo, useRef, useState } from 'react'
 import {
   Check,
-  Download,
   FileSpreadsheet,
   FileText,
-  Pencil,
   Search,
   Upload,
   X,
@@ -526,7 +524,6 @@ export function KnowledgeImportDialog({
               className="shrink-0 bg-card"
               onClick={() => void downloadKnowledgeTemplateApi()}
             >
-              <Download className="h-3.5 w-3.5" aria-hidden="true" />
               下载模板 (.xlsx)
             </Button>
           </div>
@@ -622,7 +619,6 @@ export function KnowledgeDetailSheet({
                 className="h-8 shrink-0"
                 onClick={() => onEdit(detail)}
               >
-                <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
                 编辑
               </Button>
             )}

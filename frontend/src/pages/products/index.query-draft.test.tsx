@@ -65,12 +65,15 @@ function button(label: string, scope: ParentNode = host) {
 }
 async function click(label: string, scope: ParentNode = host) { await act(async () => button(label, scope).click()) }
 const keyword = () => dialog().querySelector<HTMLInputElement>('input[placeholder="请输入关键字…"]')!
-const category = () => dialog().querySelector<HTMLButtonElement>('button[aria-label="请选择分类"]')!
+const category = () => {
+  const label = [...dialog().querySelectorAll('label')].find(node => node.firstElementChild?.textContent === '分类')
+  return label?.querySelector<HTMLButtonElement>('button') ?? null
+}
 const selection = () => dialog().querySelector<HTMLButtonElement>('[role="combobox"]')!
 const prices = () => [...dialog().querySelectorAll<HTMLInputElement>('input[type="number"]')]
 function fields() {
   const supplier = [...dialog().querySelectorAll('label')].find(node => node.firstElementChild?.textContent === '供应商')!
-  return { keyword: keyword().value, category: category().textContent, status: selection().textContent, supplier: supplier.querySelector('button')!.textContent, minPrice: prices()[0].value, maxPrice: prices()[1].value }
+  return { keyword: keyword().value, category: category()!.textContent, status: selection().textContent, supplier: supplier.querySelector('button')!.textContent, minPrice: prices()[0].value, maxPrice: prices()[1].value }
 }
 async function type(input: HTMLInputElement, value: string) {
   await act(async () => {
@@ -85,9 +88,12 @@ async function select(label: string) {
   expect(option, `缺少选项 ${label}`).toBeTruthy(); await act(async () => option!.click()); await settleDisclosure()
 }
 async function selectCategory(label: string) {
-  await act(async () => category().dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })))
-  const menu = document.querySelector<HTMLElement>('[role="menu"]')!
-  await click(label, menu); await settleDisclosure()
+  await act(async () => category()!.click())
+  await settleDisclosure()
+  const dialogs = [...document.querySelectorAll<HTMLElement>('[role="dialog"]')]
+  const finder = dialogs.at(-1)!
+  await click(label, finder)
+  await settleDisclosure()
 }
 async function edit() {
   await type(keyword(), draft.keyword); await selectCategory(draft.category); await select(draft.status)

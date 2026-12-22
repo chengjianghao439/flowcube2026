@@ -1,4 +1,6 @@
 import { withRequestKeyHeaders } from '@/lib/requestKey'
+import { desktopLocalPrintRequestHeaders } from '@/lib/desktopLocalPrint'
+import type { PrintDispatchHint } from './racks'
 import { payloadClient as client } from './client'
 
 export type SortingBinPickStage = 'done' | 'partial' | 'not_started'
@@ -164,4 +166,37 @@ export const autoAssignSortingBinsApi = (requestKey: string) =>
     '/sorting-bins/auto-assign',
     {},
     { skipGlobalError: true, headers: withRequestKeyHeaders(requestKey, { 'X-Client': 'pda' }) },
+  )
+
+export interface SortingBinPrintLabelResult {
+  queued: boolean
+  jobId: number | null
+  printerCode: string | null
+  printerName: string | null
+  dispatchHint?: PrintDispatchHint | null
+  contentType?: string | null
+  content?: string | null
+}
+
+export interface SortingBinBatchPrintResult {
+  total: number
+  queuedCount: number
+  unprintableCount: number
+  jobIds: number[]
+  printerName: string | null
+  dispatchHint?: PrintDispatchHint | null
+}
+
+export const printSortingBinLabelApi = (id: number) =>
+  client.post<SortingBinPrintLabelResult>(
+    `/sorting-bins/${id}/print-label`,
+    {},
+    { headers: desktopLocalPrintRequestHeaders() },
+  )
+
+export const printSortingBinLabelsApi = (ids: number[]) =>
+  client.post<SortingBinBatchPrintResult>(
+    '/sorting-bins/print-labels',
+    { ids },
+    { headers: desktopLocalPrintRequestHeaders() },
   )

@@ -1,5 +1,4 @@
 import { OrderStatusFilter } from '@/components/shared/OrderStatusFilter'
-import { RecordIdentity } from '@/components/shared/RecordIdentity'
 /**
  * 物流运单列表页
  * 路由：/logistics
@@ -124,12 +123,14 @@ export default function LogisticsPage() {
   ].filter(Boolean) as { key: string; label: string; onRemove: () => void }[]
 
   const columns: TableColumn<LogisticsWaybill>[] = [
-    { key: 'waybillNo', title: '运单 / 创建时间', width: 230, render: (_, row) => <RecordIdentity title={row.waybillNo} detail={formatDisplayDateTime(row.createdAt)} /> },
-    { key: 'trackingNo', title: '快递单号 / 承运商', width: 250, render: (_, row) => <RecordIdentity title={row.trackingNo || '未录入快递单号'} detail={row.carrierName || '未指定承运商'} /> },
+    { key: 'waybillNo', title: '运单号', width: 156 },
+    { key: 'trackingNo', title: '快递单号', width: 168, render: v => (v as string) || <span className="text-muted-foreground">未录入</span> },
+    { key: 'carrierName', title: '承运商', width: 120, render: v => (v as string) || <span className="text-muted-foreground">未指定</span> },
     { key: 'saleOrderNo', title: '销售单', width: 140, render: v => v ? String(v) : <span className="text-muted-foreground">—</span> },
     { key: 'receiverName', title: '收件人', width: 100, render: v => (v as string | null) ?? <span className="text-muted-foreground">—</span> },
     { key: 'estFreight', title: '预估运费', width: 100, align: 'right', render: v => <span className="tabular-nums text-muted-foreground">{fmtMoney(v as number | null)}</span> },
     { key: 'status', title: '状态', width: 90, render: (_, r) => <SoftStatusLabel label={r.statusLabel} tone={r.statusTone} /> },
+    { key: 'createdAt', title: '创建时间', width: 150, render: v => <span className="tabular-nums text-muted-foreground">{formatDisplayDateTime(String(v))}</span> },
     {
       key: 'id', title: '操作', width: 130,
       render: (_, row) => {
@@ -215,7 +216,7 @@ export default function LogisticsPage() {
         <QueryErrorState error={error} onRetry={() => void refetch()} title="运单加载失败" />
       ) : (
         <>
-          <DataTable fluid virtualized scrollLabel="物流运单表格" columnStorageKey="logistics:v1"
+          <DataTable fluid virtualized scrollLabel="物流运单表格" columnStorageKey="logistics:v2"
             columns={columns}
             data={list}
             loading={isLoading}

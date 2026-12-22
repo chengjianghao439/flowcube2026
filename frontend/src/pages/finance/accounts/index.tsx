@@ -1,7 +1,6 @@
 import { useVisibleQuery } from '@/hooks/useVisibleQuery'
 import { ReportTable } from '@/components/shared/ReportTable'
 import { money } from '@/lib/format'
-import { RecordIdentity } from '@/components/shared/RecordIdentity'
 import { useContext, useId, useState, useEffect, useRef, useSyncExternalStore } from 'react'
 import { TabPathContext } from '@/components/layout/TabPathContext'
 import { useDirtyGuard } from '@/hooks/useDirtyGuard'
@@ -364,7 +363,8 @@ function AccountsContent({ owner }: { owner: string }) {
   }
 
   const columns: TableColumn<FinanceAccount>[] = [
-    { key: 'code', title: '账户 / 编码', width: 200, render: (_, r) => <RecordIdentity title={r.name || '—'} code={r.code} /> },
+    { key: 'code', title: '编码', width: 120 },
+    { key: 'name', title: '账户名称', width: 180, render: v => (v as string) || <span className="text-muted-foreground">—</span> },
     { key: 'type', title: '类型', width: 100, render: (_, row) => <SoftStatusLabel label={(row as FinanceAccount).typeName} tone="info" /> },
     { key: 'requireInvoice', title: '开票标记', width: 100, render: (_, row) => {
       const r = row as FinanceAccount
@@ -435,7 +435,7 @@ function AccountsContent({ owner }: { owner: string }) {
       <QueryChips chips={queryChips} onClearAll={() => setQuery(EMPTY_ACCT_QUERY)} />
 
       {isError ? <QueryErrorState title="资金账户加载失败" error={error} onRetry={() => void refetch()} /> :
-        <DataTable fluid virtualized scrollLabel="资金账户表格" columnStorageKey="finance-accounts" columns={columns} data={data?.list || []} loading={isLoading} isFetching={isFetching} retainFocusedRow={!!(formOpen || txAccount || adjustTarget || deleteTarget)} rowKey="id" />}
+        <DataTable fluid virtualized scrollLabel="资金账户表格" columnStorageKey="finance-accounts-v2" columns={columns} data={data?.list || []} loading={isLoading} isFetching={isFetching} retainFocusedRow={!!(formOpen || txAccount || adjustTarget || deleteTarget)} rowKey="id" />}
       {!isError && !isLoading && data && <ListSummary total={data.summary?.accountCount ?? data.list.length} unit="个" />}
 
       <AccountsQueryDialog open={queryOpen} initial={query} onClose={() => setQueryOpen(false)} onApply={setQuery} />

@@ -109,10 +109,11 @@ export const TEMPLATE_TYPES: { value: TemplateType; label: string }[] = [
   { value: 9, label: '散件盒标签 (画布)' },
   { value: 10, label: '库位条码标签 (画布)' },
   { value: 11, label: '取货标签 (画布)' },
+  { value: 12, label: '分拣格条码标签 (画布)' },
 ]
 
-export function isZplLabelType(t: number): t is 5 | 6 | 7 | 8 | 9 | 10 | 11 {
-  return t >= 5 && t <= 11
+export function isZplLabelType(t: number): t is 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 {
+  return t >= 5 && t <= 12
 }
 
 export function cloneDefaultLabelElements(t: number): TemplateElement[] {

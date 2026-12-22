@@ -58,6 +58,7 @@ function dataFor(path: string) {
   if (path === '/system/client-capabilities') return { schemaVersion: 1, printerAreas: true }
   if (path === '/categories/tree') return [category]
   if (path === '/products') return list([product])
+  if (path === '/kits') return list()
   if (path === '/products/3') return product
   if (path === '/carriers') return list([carrier])
   if (path === '/carriers/active') return [carrier]
@@ -194,14 +195,14 @@ test('只读库存隐藏导入和出库；盘点导航独立要求查看权限',
 
 test('商品编辑与申请改价只由商品更新权限授予', async () => {
   await draw(<ProductsPage />, '/products')
-  expect(queryByRole(host, 'button', { name: '编辑' })).toBeNull()
-  expect(queryByRole(host, 'button', { name: '更多操作' })).toBeNull()
+  expect(queryByRole(host, 'button', { name: `编辑 ${product.code}` })).toBeNull()
+  expect(queryByRole(host, 'button', { name: `更多操作 ${product.code}` })).toBeNull()
   await act(async () => authorize([P.PRODUCT_UPDATE]))
-  expect(getByRole(host, 'button', { name: '编辑' })).toBeTruthy()
-  await menu()
-  expect(getByRole(document.body, 'menuitem', { name: '申请改价' })).toBeTruthy()
-  expect(queryByRole(document.body, 'menuitem', { name: '删除' })).toBeNull()
-  expect(queryByRole(document.body, 'menuitem', { name: '打印标签' })).toBeNull()
+  expect(getByRole(host, 'button', { name: `编辑 ${product.code}` })).toBeTruthy()
+  await act(async () => { await userEvent.click(getByRole(host, 'button', { name: `更多操作 ${product.code}` })) })
+  expect(getByRole(document.body, 'menuitem', { name: `申请改价 ${product.code}` })).toBeTruthy()
+  expect(queryByRole(document.body, 'menuitem', { name: `删除 ${product.code}` })).toBeNull()
+  expect(queryByRole(document.body, 'menuitem', { name: `打印标签 ${product.code}` })).toBeNull()
 })
 
 test('商品详情只有查看权限时隐藏保存，撤权后保留资料查看', async () => {
@@ -501,7 +502,7 @@ test.each([true, false])('绑定打印机时自动处理本机信息，已有绑
     if (config.url === '/printers/bind-local') {
       expect(config.headers.get('X-Client-Id')).toBe('second-desktop')
       expect(config.headers.get('X-Print-Client-Credential')).toBe(credential)
-      expect(JSON.parse(config.data)).toEqual({ name: printer.name, type: 1, warehouseId: 31,
+      expect(JSON.parse(config.data)).toEqual({ name: printer.name, type: 1, printMode: 'driver', warehouseId: 31,
         uses: [{ type: 'container_label', areaIds: [2] }, { type: 'rack_label', areaIds: null }] })
     }
     return { data: { success: true, data: { credential } }, status: 200, statusText: 'OK', headers: {}, config }

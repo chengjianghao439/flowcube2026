@@ -1,7 +1,7 @@
 import { payloadClient as client } from './client'
 import { withRequestKeyHeaders } from '@/lib/requestKey'
 import type { PaginatedData } from '@/types'
-import type { SaleOrder, CreateSaleParams, UpdateSaleParams, AdjustSaleResult, ReservePreview, ReserveItemOverride, ShipItemRequest } from '@/types/sale'
+import type { SaleOrder, CreateSaleParams, UpdateSaleParams, AdjustSaleResult, ReservePreview, ReserveItemOverride, ReserveSplitRequest, ShipItemRequest } from '@/types/sale'
 import type { SalePackingList } from '@/types/packing-list'
 import type { SaleReorderSource } from '@/types/sale-reorder'
 import type { CommercialBody } from '@/types/sale-commercial'
@@ -28,8 +28,8 @@ export const createSaleApi     = (data: CreateSaleParams | CommercialBody, reque
   client.post<{ id: number; orderNo: string }>('/sale', data, config || requestKey ? { ...config, ...(requestKey ? { headers: { ...config?.headers, ...withRequestKeyHeaders(requestKey) } } : {}) } : undefined)
 export const updateSaleApi     = ({ id, ...data }: UpdateSaleParams, requestKey?: string) => client.put<null>(`/sale/${id}`, data, requestKey ? { headers: withRequestKeyHeaders(requestKey) } : undefined)
 export const adjustSaleApi     = ({ id, ...data }: UpdateSaleParams, requestKey?: string) => client.put<AdjustSaleResult>(`/sale/${id}/adjust`, data, requestKey ? { headers: withRequestKeyHeaders(requestKey) } : undefined)
-export const reserveSaleApi    = (id: number, items?: ReserveItemOverride[], requestKey?: string, config?: Parameters<typeof client.post>[2]) =>
-  client.post<null>(`/sale/${id}/reserve`, { ...(items?.length ? { items } : {}) }, { ...config, skipGlobalError: true, ...(requestKey ? { headers: withRequestKeyHeaders(requestKey, config?.headers as Record<string,string> | undefined) } : {}) })
+export const reserveSaleApi    = (id: number, items?: ReserveItemOverride[], requestKey?: string, config?: Parameters<typeof client.post>[2], splits?: ReserveSplitRequest[]) =>
+  client.post<null>(`/sale/${id}/reserve`, { ...(items?.length ? { items } : {}), ...(splits?.length ? { splits } : {}) }, { ...config, skipGlobalError: true, ...(requestKey ? { headers: withRequestKeyHeaders(requestKey, config?.headers as Record<string,string> | undefined) } : {}) })
 export interface RebindExpectedPurchaseParams {
   fromPurchaseOrderId: number
   toPurchaseOrderId: number
@@ -48,6 +48,7 @@ export const cancelSaleApi = (id: number, requestKey?: string, changeReason?: st
   client.post<null>(`/sale/${id}/cancel`, changeReason ? { changeReason } : {}, { ...config, skipGlobalError:true,
     ...(requestKey ? { headers:withRequestKeyHeaders(requestKey, config?.headers as Record<string,string> | undefined) } : {}) })
 export interface UpdateSaleDeliveryInfoParams {
+  shipDate?: string | null
   carrierId?: number | null
   shippingProduct?: string | null
   freightType?: number | null

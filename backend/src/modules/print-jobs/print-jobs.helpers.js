@@ -22,6 +22,7 @@ function fmt(row, { includeAckToken = false, includeContent = true, statusKey, p
       row.printer_name != null && String(row.printer_name).trim()
         ? String(row.printer_name).trim()
         : null,
+    ...(row.printer_print_mode != null ? { printMode: row.printer_print_mode } : {}),
     templateId: num(row.template_id),
     title: row.title,
     contentType: row.content_type,

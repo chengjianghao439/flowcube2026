@@ -11,7 +11,7 @@
 import { createPortal, flushSync } from 'react-dom'
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
-import { Download, Loader2, PackageCheck, Printer, X } from 'lucide-react'
+import { Loader2, PackageCheck } from 'lucide-react'
 import { useSectionActive } from '@/components/layout/SectionVisibilityContext'
 import { Button } from '@/components/ui/button'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
@@ -490,15 +490,12 @@ export function PackingListOverlay({
             disabled={!packingList}
             onClick={() => void handleExportExcel()}
           >
-            {!exporting && <Download className="size-3.5" aria-hidden="true" />}
             导出 Excel
           </Button>
           <Button type="button" size="sm" onClick={handlePrint} disabled={!canOutput || loadingLogo}>
-            <Printer className="size-3.5" aria-hidden="true" />
             打印清单
           </Button>
           <Button type="button" size="sm" variant="outline" onClick={onClose}>
-            <X className="size-3.5" aria-hidden="true" />
             关闭
           </Button>
         </div>

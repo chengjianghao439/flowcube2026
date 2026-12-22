@@ -2,14 +2,18 @@
 import { expect, test } from 'vitest'
 import { MERGED_PAGE_GROUPS } from './mergedPageGroups'
 import { buildWorkspaceTabRegistrationFromPath } from './workspaceRouteMeta'
-import { buildTopNavSections, resolveRoutePermission } from './routeDefinitions'
+import { ROUTE_ALIASES, buildTopNavSections, resolveRoutePermission } from './routeDefinitions'
 import { hasPermission } from '@/lib/permissions'
 import { PERMISSIONS } from '@/lib/permission-codes'
 
-test('已取消页内合并 Tab，所有原合并视图均作为独立路由与独立菜单项存在', () => {
+test('已取消页内合并 Tab，采购计划与补货彻底合并为单一路由 /procurement（/reports/replenishment 兼容跳转）', () => {
   expect(MERGED_PAGE_GROUPS).toHaveLength(0)
+  expect(ROUTE_ALIASES['/reports/replenishment']).toBe('/procurement')
+  expect(buildWorkspaceTabRegistrationFromPath('/reports/replenishment?warehouseId=3').key).toBe('/procurement')
+  expect(buildWorkspaceTabRegistrationFromPath('/procurement?warehouseId=3').key).toBe('/procurement')
+
   const paths = [
-    '/procurement', '/reports/replenishment',
+    '/procurement',
     '/payments/receivable', '/reports/reconciliation/receivable',
     '/payments/payable', '/reports/reconciliation/payable',
     '/finance/dashboard', '/finance/accounts', '/finance/transactions',
@@ -34,12 +38,13 @@ test('退役专业会计、固定资产与跨期补录路由，财务菜单保�
   }
 })
 
-test('原菜单权限保持原样，仅持报表查看权限时展示对应独立入口', () => {
-  const can = (permission: Parameters<typeof hasPermission>[1]) => hasPermission([PERMISSIONS.REPORT_VIEW], permission)
-  const purchase = buildTopNavSections(can).find(section => section.label === '采购')
-  expect(purchase?.kind).toBe('menu')
-  if (purchase?.kind !== 'menu') throw new Error('采购菜单缺失')
-  expect(purchase.children.map(item => [item.label, item.path])).toEqual([['补货建议', '/reports/replenishment']])
-  expect(resolveRoutePermission('/procurement')).toBe(PERMISSIONS.PROCUREMENT_PLAN_VIEW)
-  expect(resolveRoutePermission('/reports/replenishment')).toBe(PERMISSIONS.REPORT_VIEW)
+test('持报表权限或采购计划权限均可进入统一的「采购计划与补货」单一入口', () => {
+  for (const granted of [[PERMISSIONS.REPORT_VIEW], [PERMISSIONS.PROCUREMENT_PLAN_VIEW], [PERMISSIONS.REPORT_VIEW, PERMISSIONS.PROCUREMENT_PLAN_VIEW]]) {
+    const can = (permission: Parameters<typeof hasPermission>[1]) => hasPermission(granted, permission)
+    const purchase = buildTopNavSections(can).find(section => section.label === '采购')
+    expect(purchase?.kind).toBe('menu')
+    if (purchase?.kind !== 'menu') throw new Error('采购菜单缺失')
+    expect(purchase.children.map(item => [item.label, item.path])).toEqual([['采购计划与补货', '/procurement']])
+  }
+  expect(resolveRoutePermission('/procurement')).toEqual([PERMISSIONS.PROCUREMENT_PLAN_VIEW, PERMISSIONS.REPORT_VIEW])
 })

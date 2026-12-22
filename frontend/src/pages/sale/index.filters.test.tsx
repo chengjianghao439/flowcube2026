@@ -19,8 +19,6 @@ vi.mock('@/hooks/usePermission', () => ({ usePermission: () => ({ can: () => tru
 vi.mock('@/hooks/useWarehouses', () => ({ useWarehousesActive: () => ({ data: [] }) }))
 vi.mock('@/hooks/useUserOptions', () => ({ useUserOptions: () => ({ options: [] }), userOptionLabel: () => '' }))
 vi.mock('@/components/finder', () => ({ CustomerFinder: () => null, ProductFinder: () => null }))
-vi.mock('./components/ReserveAllocationDialog', () => ({ default: () => null }))
-vi.mock('./components/StockShortageDialog', () => ({ default: () => null }))
 vi.mock('./commercial/CommercialSalePage', () => ({ default: () => null, NewCommercialSale: ({ onDone }: { onDone: () => void }) => <button onClick={() => onDone()}>取消测试新建</button> }))
 vi.mock('@/pages/sale/RepeatSaleRecoveryPage', () => ({ RepeatSaleRecoveryEntry: () => null }))
 vi.mock('@/pages/supplier-refunds/RefundRecoveryPage', () => ({ RefundRecoveryEntry: () => null }))

@@ -3,6 +3,7 @@ import { useQuery } from '@tanstack/react-query'
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { Button } from '@/components/ui/button'
 import { QueryErrorState } from '@/components/shared/QueryErrorState'
+import { ReportTable } from '@/components/shared/ReportTable'
 import { SoftStatusLabel } from '@/components/shared/StatusBadge'
 import { getSupplierPerformanceApi } from '@/api/suppliers'
 import { money } from '@/lib/format'
@@ -94,31 +95,31 @@ export function SupplierPerformanceDialog({ supplier, onClose }: Props) {
                 <p className="rounded-md border border-dashed py-6 text-center text-sm text-muted-foreground">暂无已提交或已完成采购单</p>
               ) : (
                 <div className="max-h-64 overflow-auto rounded-md border">
-                  <table className="w-full text-sm">
-                    <thead className="sticky top-0 bg-muted/60 text-xs text-muted-foreground">
-                      <tr className="border-b">
-                        <th className="px-3 py-2 text-left font-medium">采购单号</th>
-                        <th className="px-3 py-2 text-left font-medium">下单日</th>
-                        <th className="px-3 py-2 text-left font-medium">预计到货</th>
-                        <th className="px-3 py-2 text-left font-medium">首次实收</th>
-                        <th className="px-3 py-2 text-left font-medium">履约判定</th>
-                        {canViewPurchase && <th className="px-3 py-2 text-right font-medium">订单金额</th>}
+                  <ReportTable className="fc-table-compact w-full text-sm">
+                    <thead className="sticky top-0 z-10">
+                      <tr>
+                        <th className="text-left">采购单号</th>
+                        <th className="text-left">下单日</th>
+                        <th className="text-left">预计到货</th>
+                        <th className="text-left">首次实收</th>
+                        <th className="text-left">履约判定</th>
+                        {canViewPurchase && <th className="text-right">订单金额</th>}
                       </tr>
                     </thead>
                     <tbody>
                       {data.recentOrders.map(po => (
-                        <tr key={po.id} className="border-b last:border-b-0">
-                          <td className="px-3 py-2 font-mono text-xs">
+                        <tr key={po.id}>
+                          <td className="font-mono text-xs">
                             {canViewPurchase ? (
                               <Button variant="link" size="sm" className="h-auto p-0 font-mono text-xs" onClick={() => openPurchase(po.id, po.orderNo)}>
                                 {po.orderNo}
                               </Button>
                             ) : po.orderNo}
                           </td>
-                          <td className="px-3 py-2 text-xs tabular-nums">{po.orderDate}</td>
-                          <td className="px-3 py-2 text-xs tabular-nums">{po.expectedDate || '—'}</td>
-                          <td className="px-3 py-2 text-xs tabular-nums">{po.firstArrivalDate || '未收货'}</td>
-                          <td className="px-3 py-2">
+                          <td className="text-xs tabular-nums">{po.orderDate}</td>
+                          <td className="text-xs tabular-nums">{po.expectedDate || '—'}</td>
+                          <td className="text-xs tabular-nums">{po.firstArrivalDate || '未收货'}</td>
+                          <td>
                             <div className="flex flex-wrap items-center gap-1">
                               {po.onTime === true && <SoftStatusLabel label="准时" tone="success" />}
                               {po.onTime === false && <SoftStatusLabel label={`延误 ${po.delayDays} 天`} tone="danger" />}
@@ -127,12 +128,12 @@ export function SupplierPerformanceDialog({ supplier, onClose }: Props) {
                             </div>
                           </td>
                           {canViewPurchase && (
-                            <td className="px-3 py-2 text-right text-xs font-medium tabular-nums">{po.totalAmount != null ? money(po.totalAmount) : '—'}</td>
+                            <td className="text-right text-xs font-medium tabular-nums">{po.totalAmount != null ? money(po.totalAmount) : '—'}</td>
                           )}
                         </tr>
                       ))}
                     </tbody>
-                  </table>
+                  </ReportTable>
                 </div>
               )}
             </div>

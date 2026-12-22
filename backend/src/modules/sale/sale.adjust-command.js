@@ -31,6 +31,8 @@ const { recordLockAcquisition, resetLockOrder } = require('../../utils/lockOrder
 const adjustSvc = require('../warehouse-tasks/warehouse-tasks.adjust')
 const { WT_EVENT, record: recordWtEvent } = require('../warehouse-tasks/warehouse-task-events.service')
 const { getNetOrderAmount, assertDiscountWithinTotal } = require('./sale.contracts')
+const { normalizeProduct } = require('../logistics/shipping-products')
+const { beijingTodayYmd } = require('../../utils/backendTime')
 const { assertEditBaseline } = require('./sale.edit-baseline')
 const { captureSaleSnapshot, assertChangeRequest, bindChangeRequest, normalizeReason } = require('../document-activity/document-change-audit')
 
@@ -108,7 +110,7 @@ async function syncExpectedBindingsAfterRebuild(conn, orderId) {
 }
 
 async function adjustReservedWithinTransaction(conn, {
-  orderRow, items, operator, requestState, previousDimensions, commercial = null, before, changeReason, requestFingerprint,
+  orderRow, items, headerUpdate = null, operator, requestState, previousDimensions, commercial = null, before, changeReason, requestFingerprint,
 }, helpers) {
   const { recordSaleChange, buildPricingEvents } = helpers
   const id = Number(orderRow.id)
@@ -178,7 +180,30 @@ async function adjustReservedWithinTransaction(conn, {
     })
   }
 
-  await conn.query('UPDATE sale_orders SET total_amount=? WHERE id=?', [total, id])
+  if (headerUpdate) {
+    await conn.query(
+      `UPDATE sale_orders
+          SET total_amount=?, ship_date=?, carrier_id=?, carrier=?, shipping_product=?, freight_type=?,
+              receiver_name=?, receiver_phone=?, receiver_address=?, is_urgent=?, remark=?
+        WHERE id=?`,
+      [
+        total,
+        headerUpdate.shipDate,
+        headerUpdate.carrierId,
+        headerUpdate.carrier,
+        headerUpdate.shippingProduct,
+        headerUpdate.freightType,
+        headerUpdate.receiverName,
+        headerUpdate.receiverPhone,
+        headerUpdate.receiverAddress,
+        headerUpdate.isUrgent ? 1 : 0,
+        headerUpdate.remark,
+        id,
+      ],
+    )
+  } else {
+    await conn.query('UPDATE sale_orders SET total_amount=? WHERE id=?', [total, id])
+  }
   const deliverySnapshot = await snapshotItemCommitments(conn, id)
   if (commercial) {
     await commercialStore.save(conn, id, Number(orderRow.commercial_revision) + 1, commercial)
@@ -582,7 +607,7 @@ async function executeAdjustmentWithConn(conn, id, input, helpers, { ownsTransac
   normalizeReason(changeReason)
   const orderRow = await lockStatusRow(conn, {
     table: 'sale_orders', id,
-    columns: 'id, order_no, status, task_id, task_no, warehouse_id, warehouse_name, customer_id, total_amount, discount_amount, commercial_model, commercial_revision, disposal_handling_link_id, carrier_id, carrier, freight_type, shipping_product, receiver_name, receiver_phone, receiver_address, remark',
+    columns: 'id, order_no, status, task_id, task_no, warehouse_id, warehouse_name, customer_id, total_amount, discount_amount, commercial_model, commercial_revision, disposal_handling_link_id, ship_date, is_urgent, carrier_id, carrier, freight_type, shipping_product, receiver_name, receiver_phone, receiver_address, remark',
     entityName: '销售单',
   })
   assertInScope(scopeWarehouseIds, orderRow.warehouse_id, '销售单')
@@ -605,23 +630,38 @@ async function executeAdjustmentWithConn(conn, id, input, helpers, { ownsTransac
   await assertEditBaseline(conn, orderRow, { commercialModel, expectedRevision, expectedEditFingerprint })
   handlingGuards.assertEditable(handlingLink)
   commercialStore.assertRevision(orderRow, { expectedRevision })
+  const isExecutionPhase = Number(orderRow.status) === SALE_STATUS.PICKING || Boolean(orderRow.task_id) || targetTaskId != null
   const carrierIdUnchanged = input.carrierId !== undefined && Number(input.carrierId ?? 0) === Number(orderRow.carrier_id ?? 0)
-  const fixed = {
-    customerId: 'customer_id',
-    warehouseId: 'warehouse_id',
-    carrierId: 'carrier_id',
-    ...(carrierIdUnchanged ? {} : { carrier: 'carrier' }),
-    freightType: 'freight_type',
-    shippingProduct: 'shipping_product',
-    receiverName: 'receiver_name',
-    receiverPhone: 'receiver_phone',
-    receiverAddress: 'receiver_address',
-    discountAmount: 'discount_amount',
-    ...(commercialModel === 'kit-v1' ? { remark: 'remark' } : {}),
-  }
+  // 未发送库房（占库期且无仓库任务）允许一并修改发货日期、快递、收货信息、加急与备注，仍锁定客户/仓库/折扣；
+  // 已发送库房（执行期）维持全表头只读，发货/物流修改走独立打印与运单校验接口。
+  const fixed = isExecutionPhase
+    ? {
+        customerId: 'customer_id',
+        warehouseId: 'warehouse_id',
+        carrierId: 'carrier_id',
+        ...(carrierIdUnchanged ? {} : { carrier: 'carrier' }),
+        freightType: 'freight_type',
+        shippingProduct: 'shipping_product',
+        receiverName: 'receiver_name',
+        receiverPhone: 'receiver_phone',
+        receiverAddress: 'receiver_address',
+        discountAmount: 'discount_amount',
+        ...(commercialModel === 'kit-v1' ? { remark: 'remark' } : {}),
+      }
+    : {
+        customerId: 'customer_id',
+        warehouseId: 'warehouse_id',
+        discountAmount: 'discount_amount',
+      }
   for (const [field, column] of Object.entries(fixed)) if (input[field] !== undefined && String(input[field] ?? '') !== String(orderRow[column] ?? '')) {
     if (['customerId', 'warehouseId', 'carrierId', 'freightType', 'discountAmount'].includes(field) && Number(input[field] ?? 0) === Number(orderRow[column] ?? 0)) continue
-    throw new AppError('改单仅能调整成交明细，客户、仓库和收货等订单信息须保持原值', 400, 'SALE_ADJUSTMENT_HEADER_READ_ONLY')
+    throw new AppError(
+      isExecutionPhase
+        ? '改单仅能调整成交明细，客户、仓库和收货等订单信息须保持原值'
+        : '占库期改单不能更换客户、默认仓库或整单折扣',
+      400,
+      'SALE_ADJUSTMENT_HEADER_READ_ONLY',
+    )
   }
   const before = await captureSaleSnapshot(conn, id, orderRow)
   const commercial = commercialModel === 'kit-v1' ? await commercialResolver.resolve(conn, { customerId: orderRow.customer_id, warehouseId: orderRow.warehouse_id, commercialGroups, scopeWarehouseIds }, await commercialStore.loadGroups(conn, id, { lock: true })) : null
@@ -629,7 +669,6 @@ async function executeAdjustmentWithConn(conn, id, input, helpers, { ownsTransac
   const previousDimensions = await captureDimensions(conn, 'sale', id)
   assertStatusAction('sale', 'adjust', orderRow.status)
   // 已发送到库房（执行期）的销售单严禁绕过 PDA 审批直接修改商品明细
-  const isExecutionPhase = Number(orderRow.status) === SALE_STATUS.PICKING || Boolean(orderRow.task_id) || targetTaskId != null
   if (isExecutionPhase && approvedByPdaRequest !== true) {
     throw new AppError(
       '订单已发送库房，修改商品需先提交改单申请并经 PDA 仓库同意后才可生效',
@@ -673,7 +712,43 @@ async function executeAdjustmentWithConn(conn, id, input, helpers, { ownsTransac
     throw new AppError('销售单已部分发货，明细已锁定，只能继续发剩余或取消剩余', 400)
   }
   if (!orderRow.task_id) {
-    return await adjustReservedWithinTransaction(conn, { orderRow, items, operator, requestState, previousDimensions, commercial, before, changeReason, requestFingerprint }, helpers)
+    let headerUpdate = null
+    if (!isExecutionPhase) {
+      const nextCarrierId = input.carrierId !== undefined
+        ? (input.carrierId == null ? null : Number(input.carrierId))
+        : (orderRow.carrier_id != null ? Number(orderRow.carrier_id) : null)
+      let nextCarrierName = orderRow.carrier || null
+      let nextShippingProduct = input.shippingProduct !== undefined ? (input.shippingProduct || null) : (orderRow.shipping_product || null)
+      if (nextCarrierId != null) {
+        const [[carrierRow]] = await conn.query(
+          'SELECT id, name, is_active, platform_code, shipping_product FROM carriers WHERE id = ? AND deleted_at IS NULL',
+          [nextCarrierId],
+        )
+        if (!carrierRow) throw new AppError('承运商不存在', 404)
+        if (!carrierRow.is_active) throw new AppError(`承运商「${carrierRow.name}」已停用，无法保存`, 400)
+        nextCarrierName = carrierRow.name
+        nextShippingProduct = normalizeProduct(carrierRow.platform_code, nextShippingProduct || carrierRow.shipping_product)
+      } else {
+        nextCarrierName = null
+        nextShippingProduct = null
+      }
+      const oldShipDate = orderRow.ship_date ? beijingTodayYmd(new Date(orderRow.ship_date)) : null
+      headerUpdate = {
+        shipDate: input.shipDate !== undefined ? (input.shipDate || null) : oldShipDate,
+        carrierId: nextCarrierId,
+        carrier: nextCarrierName,
+        shippingProduct: nextShippingProduct,
+        freightType: input.freightType !== undefined
+          ? (input.freightType == null ? null : Number(input.freightType))
+          : (orderRow.freight_type != null ? Number(orderRow.freight_type) : null),
+        receiverName: input.receiverName !== undefined ? (String(input.receiverName).trim() || null) : (orderRow.receiver_name || null),
+        receiverPhone: input.receiverPhone !== undefined ? (String(input.receiverPhone).trim() || null) : (orderRow.receiver_phone || null),
+        receiverAddress: input.receiverAddress !== undefined ? (String(input.receiverAddress).trim() || null) : (orderRow.receiver_address || null),
+        isUrgent: input.isUrgent !== undefined ? Boolean(input.isUrgent) : Boolean(orderRow.is_urgent),
+        remark: input.remark !== undefined ? (String(input.remark).trim() || null) : (orderRow.remark || null),
+      }
+    }
+    return await adjustReservedWithinTransaction(conn, { orderRow, items, headerUpdate, operator, requestState, previousDimensions, commercial, before, changeReason, requestFingerprint }, helpers)
   }
 
   const [executionTasks] = await conn.query(

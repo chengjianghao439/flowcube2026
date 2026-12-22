@@ -1,7 +1,7 @@
 import { Textarea } from '@/components/ui/textarea'
 import { TableScrollArea } from '@/components/shared/TableScrollArea'
 import { SaleEntryTable } from '../form/components/SaleEntryTable'
-import { Plus, Save, Trash2 } from 'lucide-react'
+import { Trash2 } from 'lucide-react'
 import { commercialWarehouseName } from './warehouseName'
 import { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent } from 'react'
 import { useNavigate } from 'react-router-dom'
@@ -28,11 +28,11 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { ConfirmDialog } from '@/components/shared/ConfirmDialog'
 import { ActionBar } from '@/components/shared/ActionBar'
+import { OrderEntrySummaryBar } from '@/components/shared/OrderEntrySummaryBar'
 import { SectionCard } from '@/components/shared/SectionCard'
 import { OrderFieldError } from '@/components/shared/OrderFieldError'
 import { OrderXiaomanGuard } from '@/components/shared/OrderXiaomanGuard'
 import { VirtualTableBody, VIRTUAL_TABLE_THRESHOLD } from '@/components/shared/VirtualTableBody'
-import { summarizeSaleQuantities } from '@/lib/salePresentation'
 import { commercialUnit } from '@/lib/saleCommercialDisplay'
 import { money } from '@/lib/format'
 import { toast } from '@/lib/toast'
@@ -103,7 +103,7 @@ export default function CommercialEditor({
     })
   }
   const [rows, setRows] = useState<CommercialDraftRow[]>(() => draftFromOrder(order)),
-    [picker, setPicker] = useState<'kit' | 'ordinary' | null>(null),
+    [pickerOpen, setPickerOpen] = useState(false),
     [error, setError] = useState(''),
     [reloading, setReloading] = useState(false),
     [discardOpen, setDiscardOpen] = useState(false),
@@ -152,6 +152,7 @@ export default function CommercialEditor({
     changeReason,
     customerId: h.customerId,
     warehouseId: h.warehouseId,
+    shipDate: h.shipDate,
     remark: h.remark,
     isUrgent: h.isUrgent,
     carrierId: h.carrierId,
@@ -196,15 +197,16 @@ export default function CommercialEditor({
           warehouseId: +h.warehouseId,
           warehouseName: h.warehouseName,
           discountAmount,
+          ...(h.shipDate ? { shipDate: h.shipDate } : (order?.shipDate ? { shipDate: null } : {})),
           ...(h.isUrgent ? { isUrgent: true } : (order?.isUrgent ? { isUrgent: false } : {})),
           commercialGroups,
-          remark: h.remark || undefined,
+          remark: h.remark || (order?.remark ? '' : undefined),
           carrierId: h.carrierId ? +h.carrierId : null,
           shippingProduct: h.shippingProduct || null,
           freightType: h.freightType ? +h.freightType : null,
-          receiverName: h.receiverName || undefined,
-          receiverPhone: h.receiverPhone || undefined,
-          receiverAddress: h.receiverAddress || undefined
+          receiverName: h.receiverName || (order?.receiverName ? '' : undefined),
+          receiverPhone: h.receiverPhone || (order?.receiverPhone ? '' : undefined),
+          receiverAddress: h.receiverAddress || (order?.receiverAddress ? '' : undefined)
         }
       }
     } catch (e) {
@@ -216,6 +218,7 @@ export default function CommercialEditor({
     h.warehouseId,
     h.warehouseName,
     h.discountAmount,
+    h.shipDate,
     h.isUrgent,
     h.remark,
     h.carrierId,
@@ -480,7 +483,7 @@ export default function CommercialEditor({
             value={row.quantity}
             disabled={!row.packagingExpressible || (row.input.kind === 'ordinary' && row.unit !== row.baseUnit)}
             onChange={(e) => update(row.input.lineKey, { quantity: e.target.value })}
-            className="h-9 w-full text-right tabular-nums"
+            className="ml-auto h-9 w-full max-w-24 text-right tabular-nums"
           />
           <OrderFieldError className="mt-1" id={quantityErrorId}>{quantityError}</OrderFieldError>
         </td>
@@ -529,7 +532,7 @@ export default function CommercialEditor({
                 input: { ...row.input, priceSource: 'manual' }
               })
             }
-            className="h-9 w-full text-right tabular-nums"
+            className="ml-auto h-9 w-full max-w-28 text-right tabular-nums"
           />
           <OrderFieldError className="mt-1" id={priceErrorId}>{priceError}</OrderFieldError>
         </td>
@@ -539,13 +542,13 @@ export default function CommercialEditor({
             onChange={event => update(row.input.lineKey, { input: { ...row.input, remark: event.target.value } })}
             className="h-9 w-full text-sm" />
         </td>
-        <td className="p-2">
+        <td className="p-2 text-center">
           <Button
             type="button"
             variant="ghost"
             size="sm"
             aria-label="删除商品行"
-            className="h-8 w-9 p-0 text-muted-foreground hover:text-destructive-ink"
+            className="h-7 w-7 rounded-md p-0 text-muted-foreground/70 hover:bg-destructive/10 hover:text-destructive-ink"
             onClick={() => {
               showQuantityError(row.input.lineKey, null)
               setRows((old) => old.filter((r) => r.input.lineKey !== row.input.lineKey))
@@ -580,7 +583,7 @@ export default function CommercialEditor({
             </Button>
             {can(permission) && (
               <Button disabled={locked || submittingRequest || (!ordinaryOnlySave && !valid && !canShowCreateErrors) || preview.loading || (!!reorder && !imported)} onClick={() => void save()}>
-                <Save className="mr-1.5 h-4 w-4" />{submittingRequest ? '提交申请中…' : (order ? (isExecutionAdjustmentRequest ? '提交改单申请' : (adjust ? '提交改单' : '保存修改')) : '保存草稿')}
+                {submittingRequest ? '提交申请中…' : (order ? (isExecutionAdjustmentRequest ? '提交改单申请' : (adjust ? '提交改单' : '保存修改')) : '保存草稿')}
               </Button>
             )}
           </>
@@ -651,8 +654,9 @@ export default function CommercialEditor({
           {...h}
           customerError={visibleIssues.some(issue => issue.target === 'party')}
           warehouseError={visibleIssues.some(issue => issue.target === 'warehouse')}
-          headerReadOnly={adjust || locked}
-          shippingProductDisabled={adjust || locked}
+          headerReadOnly={(adjust && !(order && [2, 6].includes(order.status) && !order.taskId)) || locked}
+          identityReadOnly={adjust && Boolean(order && [2, 6].includes(order.status) && !order.taskId)}
+          shippingProductDisabled={(adjust && !(order && [2, 6].includes(order.status) && !order.taskId)) || locked}
         />
         <OrderXiaomanGuard
           orderType="sale"
@@ -690,30 +694,45 @@ export default function CommercialEditor({
               })
           })}
         />
-        <SectionCard title="商品明细" compact noPadding actions={
-          <div data-entry-field="add" className="flex flex-wrap items-center gap-2">
-            <OrderFieldError>{visibleIssues.find(issue => issue.target === 'add')?.message}</OrderFieldError>
-            <Button
-              data-entry-add
-              size="sm"
-              className="gap-1.5"
-              variant="outline"
-              disabled={(!ordinaryOnlySave && !h.warehouseId) || !can(PERMISSIONS.PRODUCT_VIEW)}
-              onClick={() => { if (!h.warehouseId) { setValidationAttempted(true); return }; setPicker('ordinary') }}
-            >
-              <Plus className="h-4 w-4" />添加商品
-            </Button>
-            <Button
-              size="sm"
-              className="gap-1.5"
-              variant="outline"
-              disabled={!h.warehouseId || !can(PERMISSIONS.PRODUCT_VIEW)}
-              onClick={() => setPicker('kit')}
-            >
-              <Plus className="h-4 w-4" />添加套装
-            </Button>
-          </div>
-        }>
+        <SectionCard
+          title="商品明细"
+          compact
+          noPadding
+          actions={
+            <div data-entry-field="add" className="flex flex-wrap items-center gap-2">
+              <OrderFieldError>{visibleIssues.find(issue => issue.target === 'add')?.message}</OrderFieldError>
+              <Button
+                data-entry-add
+                size="sm"
+                variant="outline"
+                disabled={(!ordinaryOnlySave && !h.warehouseId) || !can(PERMISSIONS.PRODUCT_VIEW)}
+                onClick={() => { if (!h.warehouseId) { setValidationAttempted(true); return }; setPickerOpen(true) }}
+              >
+                添加商品
+              </Button>
+            </div>
+          }
+          footer={
+            <OrderEntrySummaryBar
+              embedded
+              rowCount={rows.length}
+              extraRight={
+                <div data-entry-field="discount">
+                  <label className="flex items-center gap-2">
+                    <span className="text-xs text-muted-foreground">折扣金额</span>
+                    <Input
+                      aria-label="折扣金额" disabled={adjust || locked} data-entry-input type="number" min="0" step="0.01" value={h.discountAmount}
+                      onChange={(e) => h.setDiscountAmount(e.target.value)} className="h-8 w-24 bg-background text-right text-sm tabular-nums"
+                    />
+                  </label>
+                  <OrderFieldError className="mt-1">{visibleIssues.find(issue => issue.target === 'discount')?.message || (showFieldErrors && bodyResult.error === '折扣金额须为非负数' ? bodyResult.error : null)}</OrderFieldError>
+                </div>
+              }
+              totalLabel="订单金额"
+              totalValue={shownPreview ? money(Math.max(0, shownPreview.amount - Number(h.discountAmount || 0))) : '—'}
+            />
+          }
+        >
           {!rows.length ? <div className="flex min-h-32 flex-col items-center justify-center gap-2 px-4 py-6 text-sm">
             <p className="text-muted-foreground">尚未添加商品</p>
           </div> : <TableScrollArea viewportRef={entryTableRef} data-sale-entry-items data-workspace-scroll tabIndex={0} aria-label="销售录入明细" className={`max-h-[min(60vh,36rem)] overflow-auto ${SALE_KIT_TABLE_CLASSES}`}>
@@ -726,22 +745,6 @@ export default function CommercialEditor({
           </TableScrollArea>}
         </SectionCard>
         {order && <label className="flex flex-wrap items-center gap-2 text-sm"><span className="text-muted-foreground">变更原因（选填）</span><Input value={changeReason} onChange={e => setChangeReason(e.target.value)} maxLength={500} className="h-9 min-w-48 flex-1" placeholder="本次改单或改价的说明" /></label>}
-        <SectionCard compact contentClassName="px-4 py-3"><div role="group" aria-label="金额汇总" className="flex flex-wrap items-start gap-x-6 gap-y-3 text-sm">
-          <div className="flex min-h-9 flex-wrap items-center gap-x-6 gap-y-2">
-            <p className="flex items-baseline gap-2"><span className="text-muted-foreground">明细</span><span className="tabular-nums">{rows.length} 行</span></p>
-            <p className="flex items-baseline gap-2"><span className="text-muted-foreground">基本数量</span><span className="tabular-nums">{shownPreview ? summarizeSaleQuantities(shownPreview.physicalItems).map(q => `${q.ordered} ${q.unit}`).join(' / ') || '—' : '—'}</span></p>
-          </div>
-          <div className="ml-auto flex flex-wrap items-start justify-end gap-x-6 gap-y-2">
-            <div data-entry-field="discount">
-              <label className="flex items-center gap-2"><span className="text-muted-foreground">折扣金额</span><Input
-                aria-label="折扣金额" disabled={adjust || locked} data-entry-input type="number" min="0" step="0.01" value={h.discountAmount}
-                onChange={(e) => h.setDiscountAmount(e.target.value)} className="h-9 w-28 text-right tabular-nums"
-              /></label>
-              <OrderFieldError className="mt-1">{visibleIssues.find(issue => issue.target === 'discount')?.message || (showFieldErrors && bodyResult.error === '折扣金额须为非负数' ? bodyResult.error : null)}</OrderFieldError>
-            </div>
-            <p className="flex items-baseline gap-3 pt-1.5"><span className="font-medium">订单金额</span><strong className="text-lg tabular-nums">{shownPreview ? money(Math.max(0, shownPreview.amount - Number(h.discountAmount || 0))) : '—'}</strong></p>
-          </div>
-        </div></SectionCard>
       </fieldset>
       {priceRequired && (
         <p role="alert" className="text-destructive-ink">
@@ -771,20 +774,20 @@ export default function CommercialEditor({
             }
           }}
         /></SectionVisibilityContext.Provider>
-      {picker && (
+      {pickerOpen && (
         <SectionVisibilityContext.Provider value={readable}><CommercialPicker
-          kind={picker}
+          kind="all"
           readGuard={{ epoch, isCurrent: mayInteract }}
           warehouseId={entryWarehouseId}
           owner={owner}
-          onClose={() => setPicker(null)}
+          onClose={() => setPickerOpen(false)}
           onSelect={(row) => {
             if (row.input.warehouseId !== Number(interaction.current.warehouseId)) return
             if (reorder && !reorder.source.isActiveCurrent()) return
             if (!mayInteract() || activity.current.generation !== renderGeneration) return
             assertKitReadOwner(owner)
             setRows((old) => [...old, row])
-            setPicker(null)
+            setPickerOpen(false)
           }}
         /></SectionVisibilityContext.Provider>
       )}

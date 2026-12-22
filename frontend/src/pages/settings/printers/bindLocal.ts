@@ -2,14 +2,17 @@ import { payloadClient as api } from '@/api/client'
 import { getEffectiveApiOrigin } from '@/config/api'
 import { createRequestKey, withRequestKeyHeaders } from '@/lib/requestKey'
 
+import type { PrinterPrintMode } from '@/hooks/usePrinters'
+
 export type PrinterUse = { type: string; areaIds: number[] | null }
 type LocalBinding = {
   printerId?: number
   warehouseId: number
   name: string
   type: number
+  printMode?: PrinterPrintMode
   uses: PrinterUse[]
-  expectedBinding?: { name: string; type: number; warehouseId: number | null; clientId: string | null; uses: PrinterUse[] }
+  expectedBinding?: { name: string; type: number; printMode?: PrinterPrintMode; warehouseId: number | null; clientId: string | null; uses: PrinterUse[] }
 }
 
 export async function bindLocal(input: LocalBinding, authorized: () => boolean) {

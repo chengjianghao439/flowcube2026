@@ -9,7 +9,7 @@ type ProductIdentity = {
 }
 export function ProductIdentityHeaders() { return <>{productIdentityHeaderCells()}</> }
 export function ProductIdentityCells({ product, nameContent, compact = false }: { product: ProductIdentity; nameContent?: ReactNode; compact?: boolean }) {
-  if (compact) return <td className="px-4 py-3"><ProductIdentitySummary product={product} name={nameContent} /></td>
+  if (compact) return <td className="px-4 py-2.5"><ProductIdentitySummary product={product} name={nameContent} /></td>
   const values = [product.productCode ?? product.code, product.articleNumber, product.spec, nameContent ?? product.productName ?? product.name, product.color]
   return <>{values.map((value, i) => <td key={fields[i]} className={`${widths[i]} px-3 py-3 break-words leading-6`}>{value == null || value === '' ? '—' : value}</td>)}</>
 }

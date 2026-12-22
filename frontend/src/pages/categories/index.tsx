@@ -9,7 +9,6 @@
  */
 
 import { useEffect, useId, useState } from 'react'
-import { Plus } from 'lucide-react'
 import DataTable from '@/components/shared/DataTable'
 import ListSummary from '@/components/shared/ListSummary'
 import TableActionsMenu from '@/components/shared/TableActionsMenu'
@@ -283,7 +282,7 @@ export default function CategoriesPage() {
         <div className="flex items-center gap-2">
           {canCreate && node.level < 4 && <Button type="button" size="sm" variant="ghost" title="新增子分类"
             className="h-8 px-2 text-xs text-primary hover:text-primary" onClick={() => handleAddChild(node)}>
-            <Plus aria-hidden />新增子分类
+            新增子分类
           </Button>}
           {(canUpdate || canDelete) && <TableActionsMenu
             primaryLabel={canUpdate ? '编辑' : '删除'}

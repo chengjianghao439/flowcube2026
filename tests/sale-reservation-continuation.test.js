@@ -36,6 +36,7 @@ function fixture({ status = 3, quantity = 10, reserved = 4, shipped = 4, allowDe
       if (sql.includes('SELECT warehouse_id FROM sale_order_items')) return [[{ warehouse_id: 2 }]]
       if (sql.includes('SELECT * FROM sale_order_items')) return [[item]]
       if (sql.includes('SELECT id FROM sale_order_events')) return [[]]
+      if (sql.includes('FROM sale_order_expected_bindings')) return [[]]
       if (sql.includes('FROM inventory_warehouses')) return [[{ id: 2, name: '合成仓', is_active: 1 }, { id: 3, name: '第二合成仓', is_active: 1 }]]
       if (sql.includes('UPDATE sale_order_items SET warehouse_id')) { item.warehouse_id = params[0]; return [{ affectedRows: 1 }] }
       if (sql.includes('UPDATE sale_order_items SET reserved_qty = reserved_qty +')) { item.reserved_qty += params[0]; return [{ affectedRows: 1 }] }

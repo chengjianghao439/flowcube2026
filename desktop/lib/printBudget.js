@@ -8,12 +8,13 @@ function validatePrintBudget(content, copies = 1) {
   return { content, copies }
 }
 async function submitBatch(opts, printCopy, batch) {
+  const extra = opts?.printMode !== undefined ? { printMode: opts.printMode } : {}
   if (batch.copies > 1 && printCopy && printCopy.supportsBatchCopies === true) {
-    await printCopy({ printerName: opts.printerName, content: batch.content, copies: batch.copies })
+    await printCopy({ printerName: opts.printerName, content: batch.content, copies: batch.copies, ...extra })
     return
   }
   for (let i = 0; i < batch.copies; i += 1) {
-    try { await printCopy({ printerName: opts.printerName, content: batch.content }) }
+    try { await printCopy({ printerName: opts.printerName, content: batch.content, ...extra }) }
     catch (e) { throw new Error(`${e?.message || 'RAW 打印失败'}；已提交 ${i} 份，当前份结果需核对，请人工核对后再补打`) }
   }
 }

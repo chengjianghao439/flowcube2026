@@ -9,7 +9,6 @@ import { OrderDetailSections } from '@/components/shared/OrderDetailSections'
 import { ConfirmDialog } from '@/components/shared/ConfirmDialog'
 import { money } from '@/lib/format'
 import { ReportTable } from '@/components/shared/ReportTable'
-import { RecordIdentity } from '@/components/shared/RecordIdentity'
 import { SummaryStrip } from '@/components/shared/SummaryStrip'
 import { useId, useState, useEffect, useRef } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
@@ -342,12 +341,11 @@ export default function ExpenseClaimsPage() {
   }
 
   const columns: TableColumn<ExpenseClaim>[] = [
-    { key: 'claimNo', title: '报销事由 / 单号', width: 204, render: (_, claim) => (
-      <RecordIdentity title={claim.title || '—'} code={
-        <button type="button" className="max-w-full whitespace-normal [overflow-wrap:anywhere] rounded text-left font-medium text-primary hover:underline focus-visible:outline focus-visible:outline-ring"
-          onClick={() => setDetailId(claim.id)}>{claim.claimNo}</button>
-      } />
+    { key: 'claimNo', title: '报销单号', width: 150, render: (_, claim) => (
+      <button type="button" className="max-w-full whitespace-normal [overflow-wrap:anywhere] rounded text-left font-medium text-primary hover:underline focus-visible:outline focus-visible:outline-ring"
+        onClick={() => setDetailId(claim.id)}>{claim.claimNo}</button>
     ) },
+    { key: 'title', title: '报销事由', width: 180, render: v => (v as string) || <span className="text-muted-foreground">—</span> },
     { key: 'applicantName', title: '申请人', width: 110 },
     { key: 'status', title: '状态', width: 100, render: (_, row) => {
       const c = row as ExpenseClaim
@@ -419,7 +417,7 @@ export default function ExpenseClaimsPage() {
       </div>
 
       {isError ? <QueryErrorState title="费用报销加载失败" error={error} onRetry={() => void refetch()} /> :
-        <DataTable fluid virtualized columns={columns} data={data?.list || []} loading={isLoading} isFetching={isFetching} retainFocusedRow={!!(formOpen || detailId != null || payTarget || rejectTarget)} rowKey="id" scrollLabel="费用报销表格" columnStorageKey="finance-expenses" />}
+        <DataTable fluid virtualized columns={columns} data={data?.list || []} loading={isLoading} isFetching={isFetching} retainFocusedRow={!!(formOpen || detailId != null || payTarget || rejectTarget)} rowKey="id" scrollLabel="费用报销表格" columnStorageKey="finance-expenses-v2" />}
 
       {!isError && !isLoading && data && <ListSummary total={total} unit="张" loaded={data.list.length} truncated={Boolean((data as { truncated?: boolean }).truncated)} />}
 

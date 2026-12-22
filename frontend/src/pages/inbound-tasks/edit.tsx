@@ -1,10 +1,12 @@
 import { TableScrollArea } from '@/components/shared/TableScrollArea'
 import { useContext, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
-import { Loader2, Save, ShoppingCart, Trash2 } from 'lucide-react'
+import { Loader2, Trash2 } from 'lucide-react'
 import { TabPathContext } from '@/components/layout/TabPathContext'
 import { ActionBar } from '@/components/shared/ActionBar'
+import { UnsavedBadge } from '@/components/shared/EditModeBadge'
 import { SectionCard } from '@/components/shared/SectionCard'
+import { OrderEntrySummaryBar } from '@/components/shared/OrderEntrySummaryBar'
 import { OrderFieldError } from '@/components/shared/OrderFieldError'
 import { QueryErrorState } from '@/components/shared/QueryErrorState'
 import { Button } from '@/components/ui/button'
@@ -167,10 +169,11 @@ export default function InboundTaskEditPage() {
       {recovery.canRetry && <Button variant="outline" size="sm" disabled={recovery.busy || !can(PERMISSIONS.INBOUND_ORDER_UPDATE)} onClick={async () => confirmed(await recovery.retry())}>按原请求重试</Button>}</div>
   </div> : null
   return <div ref={entryRef} className="desktop-inbound-form desktop-entry-controls flex flex-col gap-4">
-    <ActionBar title={baseline ? `编辑 ${baseline.context.task.taskNo}` : '编辑收货订单'}
-        description="核对收货草稿的来源与商品明细。" rightActions={<>
+    <ActionBar title={baseline ? `${baseline.context.task.taskNo} · 编辑` : '编辑收货订单'}
+        description="核对收货草稿的来源与商品明细。"
+        subtitle={<UnsavedBadge show={dirty} />} rightActions={<>
       <Button variant="outline" onClick={() => confirmDirtyLeave({ dirtyKeys: [path], willNavigate: true, proceed: closeTab })}>取消编辑</Button>
-      <Button className="gap-1.5" disabled={blocked || !draft} onClick={() => { void save() }}>{recovery.busy ? <Loader2 className="h-4 w-4 motion-safe:animate-spin" /> : <Save className="h-4 w-4" />}{recovery.busy ? '保存中…' : '保存修改'}</Button>
+      <Button className="gap-1.5" disabled={blocked || !draft} onClick={() => { void save() }}>{recovery.busy && <Loader2 className="h-4 w-4 motion-safe:animate-spin" />}{recovery.busy ? '保存中…' : '保存修改'}</Button>
     </>} />
     {recoveryPanel}
     {recovery.error && <p role="alert" className="text-sm text-destructive-ink">{recovery.error}</p>}
@@ -182,7 +185,7 @@ export default function InboundTaskEditPage() {
     {!id && <p role="alert" className="rounded-lg border border-destructive/30 bg-destructive/5 px-4 py-3 text-sm text-destructive-ink">收货订单编号无效</p>}
     {!draft && read.isLoading && <p className="p-6 text-sm text-muted-foreground">加载中…</p>}
     {draft && baseline && <div className="flex flex-col gap-4" hidden={!!read.error && [403, 404].includes(Number((read.error as { status?: number }).status))}>
-      <SectionCard title="订单信息" compact><div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
+      <SectionCard title="订单信息" compact contentClassName="px-4 py-3 [&_label]:text-xs [&_label]:font-medium [&_label]:text-foreground"><div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
         <div className="space-y-1.5"><label className="text-sm font-medium" htmlFor={`${prefix}-supplier`}>供应商</label><Input id={`${prefix}-supplier`} readOnly className="h-9 bg-muted/50 text-muted-foreground" value={baseline.context.task.supplierName ?? '—'} /></div>
         <div className="space-y-1.5"><label className="text-sm font-medium" htmlFor={`${prefix}-warehouse`}>仓库</label><Input id={`${prefix}-warehouse`} readOnly className="h-9 bg-muted/50 text-muted-foreground" value={baseline.context.task.warehouseName ?? '—'} /></div>
         <div data-entry-field="remark" className="space-y-1.5">
@@ -194,17 +197,29 @@ export default function InboundTaskEditPage() {
         <InboundFreightFields prefix={prefix} freightType={draft.freightType} freightAmount={draft.freightAmount} onTypeChange={freightType => patch({ freightType })}
           onAmountChange={freightAmount => patch({ freightAmount })} amountError={showErrors ? freight.error : null} disabled={blocked} />
       </div></SectionCard>
-      <SectionCard title="商品明细" compact actions={<div data-entry-field="add" className="flex flex-wrap items-center gap-2">
+      <SectionCard
+        title="商品明细"
+        compact
+        noPadding
+        actions={<div data-entry-field="add" className="flex flex-wrap items-center gap-2">
         <OrderFieldError id={errorId('add')}>{showErrors && addError}</OrderFieldError>
         <Button type="button" size="sm" variant="outline" aria-describedby={describedBy('add', addError)}
-          disabled={blocked} onClick={() => setPickerOpen(true)} className="gap-1.5"><ShoppingCart className="h-4 w-4" />选择商品</Button>
-      </div>}>
-        {!rows.length ? <div className="py-6 text-center text-sm text-muted-foreground">尚未选择商品，点击右上角「选择商品」挑选本次到货明细</div> : <>
+          disabled={blocked} onClick={() => setPickerOpen(true)}>选择商品</Button>
+      </div>}
+        footer={
+          <OrderEntrySummaryBar
+            embedded
+            ariaLabel="明细汇总"
+            rowCount={rows.length}
+          />
+        }
+      >
+        {!rows.length ? <div className="flex min-h-32 items-center justify-center px-4 py-6 text-center text-sm text-muted-foreground">尚未选择商品，点击右上角「选择商品」挑选本次到货明细</div> : (
           <TableScrollArea aria-label="收货商品录入" className="max-h-[60vh] overflow-auto" data-workspace-scroll>
             <InboundEntryTable showPrice={can(PERMISSIONS.PURCHASE_ORDER_VIEW)} data={rows} getRowKey={entry => entry.item.purchaseItemId} focusRowRef={focusRowRef} renderRow={({ item, qty, qtyInput, inboundItemId }, index) => {
               const field = `item-${item.purchaseItemId}-quantity`
               const quantityError = !blocked ? rejectedQuantities[item.purchaseItemId] ?? (showErrors ? rowIssues[index] : null) : null
-              return <tr key={item.purchaseItemId} data-inbound-item-id={inboundItemId} className="border-b border-border/40">
+              return <tr key={item.purchaseItemId} data-inbound-item-id={inboundItemId} className="border-b border-border/40 transition-colors hover:bg-muted/20">
                 <td><InboundProductIdentity item={item} /></td>
                 <td data-entry-field={field}>
                   <div className="flex min-w-0 flex-wrap items-center justify-end gap-x-2 gap-y-1">
@@ -217,7 +232,7 @@ export default function InboundTaskEditPage() {
                   <OrderFieldError id={errorId(field)} className="mt-1">{quantityError}</OrderFieldError>
                 </td>
                 <td className="font-mono text-xs">{item.purchaseOrderNo}</td><td className="text-muted-foreground">{item.warehouseName}</td>{can(PERMISSIONS.PURCHASE_ORDER_VIEW) && <td className="text-right tabular-nums">{item.unitPrice != null ? unitPrice(item.unitPrice) : '—'}</td>}
-                <td className="text-center"><Button type="button" variant="ghost" size="sm" className="h-8 w-8 p-0 text-muted-foreground hover:text-destructive-ink"
+                <td className="text-center"><Button type="button" variant="ghost" size="sm" className="h-7 w-7 rounded-md p-0 text-muted-foreground/70 hover:bg-destructive/10 hover:text-destructive-ink"
                   disabled={blocked} aria-label={`删除 ${item.purchaseOrderNo} ${item.productName}`} onClick={() => {
                     const selected = { ...draft.selected }
                     delete selected[item.purchaseItemId]
@@ -227,8 +242,7 @@ export default function InboundTaskEditPage() {
               </tr>
             }} />
           </TableScrollArea>
-          <div className="desktop-order-total border-t border-border px-3 py-2 text-sm tabular-nums text-muted-body">商品明细：{rows.length} 行</div>
-        </>}
+        )}
       </SectionCard>
       <PurchaseItemPickerDialog open={pickerOpen && !blocked} supplierId={baseline.context.supplierId} editTaskId={id!} readOwner={owner} canInteract={() => !blocked} initialSelection={draft.selected} onClose={() => setPickerOpen(false)} onConfirm={picked} />
     </div>}

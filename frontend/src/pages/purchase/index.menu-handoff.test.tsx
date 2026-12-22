@@ -38,6 +38,7 @@ afterEach(async () => { await act(async () => root.unmount()); host.remove() })
 const settle = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 15)) })
 
 test.each([
+  { status: 1, action: '提交', title: '提交采购单' },
   { status: 2, action: '撤回确认', title: '撤回确认' },
   { status: 5, action: '审批通过', title: '审批通过' },
   { status: 5, action: '驳回', title: '驳回采购单 PO-SYNTHETIC42' },

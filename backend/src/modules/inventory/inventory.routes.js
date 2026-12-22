@@ -43,7 +43,7 @@ router.post('/resync-stock',          requirePermission(PERMISSIONS.INVENTORY_AD
 router.get('/trace/:productId',       requirePermission(PERMISSIONS.INVENTORY_TRACE_VIEW), ctrl.trace)
 router.get('/overview',                requirePermission(PERMISSIONS.INVENTORY_VIEW), ctrl.overview)
 router.get('/reservations',            requirePermission(PERMISSIONS.INVENTORY_VIEW), ctrl.reservations)
-router.get('/replenishment',           requirePermission(PERMISSIONS.REPORT_VIEW), ctrl.replenishment)
+router.get('/replenishment',           requireAnyPermission([PERMISSIONS.REPORT_VIEW, PERMISSIONS.PROCUREMENT_PLAN_VIEW]), ctrl.replenishment)
 router.get('/stock-policies',          requirePermission(PERMISSIONS.INVENTORY_VIEW), ctrl.stockPolicies)
 router.put('/stock-policies',          requirePermission(PERMISSIONS.INVENTORY_ADJUST), validateBody(policiesSchema), ctrl.saveStockPolicies)
 router.get('/aging',                   requirePermission(PERMISSIONS.REPORT_VIEW), ctrl.inventoryAging)

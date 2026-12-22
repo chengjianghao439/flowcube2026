@@ -26,6 +26,18 @@ test('列表编辑仅独立UPDATE和后端可编辑草稿，保留独立任务�
   for (const update of [{ status: 2 }, { status: 1, submittedAt: '2026-10-09' }, { submittedAt: null, draftEditable: false }]) { fixture.row = { ...fixture.row, ...update } as InboundTask; await draw(); expect(edit()).toBeUndefined() }
 })
 
+test('列表接口返回摘要 items=[] 且 lineCount>0 时，详情下拉菜单仍展示编辑入口，0行或已有实收时隐藏', async () => {
+  fixture.row = { ...fixture.row, items: [], lineCount: 2, receivedQty: 0, putawayQty: 0 } as InboundTask
+  const { host, draw } = await setup()
+  const edit = () => [...host.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent === '编辑')
+  expect(edit()).toBeDefined()
+  for (const update of [{ lineCount: 0 }, { lineCount: 2, receivedQty: 1 }, { lineCount: 2, putawayQty: 1 }]) {
+    fixture.row = { ...fixture.row, ...update } as InboundTask
+    await draw()
+    expect(edit()).toBeUndefined()
+  }
+})
+
 test('独立收货草稿编辑权限在授权catalog中可单独勾选', () => { expect(PERMISSION_GROUPS.flatMap(group => group.items).filter(item => item.code === PERMISSIONS.INBOUND_ORDER_UPDATE)).toEqual([{ code: PERMISSIONS.INBOUND_ORDER_UPDATE, label: '编辑收货草稿' }]) })
 
 test('打印任务查看与补打权限分别控制收货列表入口', async () => {

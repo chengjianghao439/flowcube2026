@@ -275,7 +275,7 @@ function NavItemMenu(props: {
         <div
           ref={menu}
           id={`${id}-menu`}
-          className={cn('fc-topnav-menu absolute top-full z-50 min-w-[12rem] pt-1', alignEnd ? 'right-0' : 'left-0')}
+          className={cn('fc-topnav-menu absolute top-full z-50 w-max pt-1', alignEnd ? 'right-0' : 'left-0')}
           role="menu"
           aria-labelledby={id}
           hidden={!open}
@@ -292,7 +292,7 @@ function NavItemMenu(props: {
                 {showSectionLabels && section.label && (
                   <li
                     role="presentation"
-                    className="px-3 pb-1 pt-1.5 text-xs font-medium text-muted-foreground"
+                    className="whitespace-nowrap px-3.5 pb-1 pt-1.5 text-xs font-medium text-muted-foreground"
                   >
                     {section.label}
                   </li>
@@ -317,7 +317,7 @@ function NavItemMenu(props: {
                           openNavPath(item.path)
                         }}
                         className={cn(
-                          'block px-3 py-2 text-sm transition-colors focus-visible:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring',
+                          'block whitespace-nowrap px-3.5 py-2 text-sm transition-colors focus-visible:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring',
                           active
                             ? 'bg-accent font-medium text-accent-foreground'
                             : 'text-foreground hover:bg-muted'

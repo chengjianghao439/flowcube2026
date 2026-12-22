@@ -1,5 +1,4 @@
 import { useMemo, useState } from 'react'
-import { RefreshCw } from 'lucide-react'
 import TableActionsMenu from '@/components/shared/TableActionsMenu'
 import { usePermission } from '@/hooks/usePermission'
 import { approvalSource, approvalNavigationPath, pendingApprovalRowKey, pendingApprovalProgress, pendingApprovalTime, pendingApprovalAmountLabel, pendingApprovalAmount } from '@/lib/approvalBusiness'
@@ -117,8 +116,7 @@ export default function ApprovalPendingPage() {
         title="待我审批"
         description={!isError && data && !isFetching && data.truncated ? <span role="status">仅显示前 {list.length.toLocaleString()} 条，共 {total.toLocaleString()} 条，待办未全部读取；请先处理现有待办后刷新。</span> : '核对待办申请并进入原单处理。'}
         actions={
-          <Button variant="outline" disabled={isFetching} onClick={() => void refetch()} className="gap-1.5">
-            <RefreshCw className={`h-3.5 w-3.5 ${isFetching ? 'motion-safe:animate-spin' : ''}`} aria-hidden />
+          <Button variant="outline" disabled={isFetching} onClick={() => void refetch()}>
             {isFetching ? '刷新中…' : '刷新'}
           </Button>
         }

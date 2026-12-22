@@ -1,8 +1,23 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { payloadClient as apiClient } from '@/api/client'
 import { useSectionActive } from '@/components/layout/SectionVisibilityContext'
+import { triggerPrintPoll } from '@/lib/printQueue'
 
 const PRINTERS_QUERY_KEY = 'printers'
+
+export type PrinterPrintMode = 'driver' | 'zpl_raw' | 'tspl_raw'
+
+export const PRINT_MODE_LABELS: Record<PrinterPrintMode, string> = {
+  driver: '系统驱动（通用）',
+  zpl_raw: 'ZPL 直打',
+  tspl_raw: 'TSPL 直打',
+}
+
+export const PRINT_MODE_OPTIONS: ReadonlyArray<{ value: PrinterPrintMode; label: string; hint: string }> = [
+  { value: 'driver', label: '系统驱动（通用・推荐）', hint: '通过 Windows / 系统驱动打印 1-bit 高清标签，适配斑马、佳博、芯烨、汉印、得力、TSC 等已装驱动的打印机' },
+  { value: 'zpl_raw', label: 'ZPL 直打', hint: '以压缩分段 ZPL RAW 直发，适用于斑马及已开启 ZPL 仿真模式的热敏机' },
+  { value: 'tspl_raw', label: 'TSPL 直打', hint: '以 TSPL 位图指令 RAW 直发，适用于佳博、芯烨、汉印、TSC 等原生 TSPL 热敏机' },
+]
 
 export interface Printer {
   id: number
@@ -10,6 +25,7 @@ export interface Printer {
   code: string
   type: number
   typeName: string
+  printMode?: PrinterPrintMode
   description: string
   status: number
   warehouseId?: number | null
@@ -85,5 +101,28 @@ export function useUpdatePrinterClientAlias() {
     mutationFn: ({ clientId, aliasName }: { clientId: string; aliasName: string }) =>
       updatePrinterClientAliasApi(clientId, aliasName, { skipGlobalError: true }),
     onSuccess: () => qc.invalidateQueries({ queryKey: [PRINTERS_QUERY_KEY] }),
+  })
+}
+
+export function useUpdatePrinterMode() {
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: ({ id, printMode }: { id: number; printMode: PrinterPrintMode }) =>
+      apiClient.put<Printer>(`/printers/${id}`, { printMode }, { skipGlobalError: true }),
+    onSuccess: () => qc.invalidateQueries({ queryKey: [PRINTERS_QUERY_KEY] }),
+  })
+}
+
+export function useTestPrintPrinter() {
+  return useMutation({
+    mutationFn: (id: number) =>
+      apiClient.post<{ jobId: number; printerId: number; printerName: string; printMode: PrinterPrintMode; online: boolean }>(
+        `/printers/${id}/test-print`,
+        {},
+        { skipGlobalError: true },
+      ),
+    onSuccess: () => {
+      triggerPrintPoll()
+    },
   })
 }

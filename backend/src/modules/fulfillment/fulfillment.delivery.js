@@ -35,14 +35,29 @@ async function saleDelivery(conn, order, user) {
     WHERE ref_type='sale_order' AND ref_id=? AND status=1 GROUP BY product_id,warehouse_id`, [order.id])
   const stocks = await getStockProjections(conn, pairs)
   const budgets = new Map()
+  const stockSummary = new Map()
   for (const pair of pairs) {
     const key = `${pair.productId}:${pair.warehouseId}`
     const stock = stocks.get(key) || { quantity: 0, reserved: 0 }
     const own = Number(reserves.find(r => Number(r.product_id) === pair.productId && Number(r.warehouse_id) === pair.warehouseId)?.qty || 0)
     const ownBound = bindings.filter(b => Number(b.product_id) === pair.productId && Number(b.warehouse_id) === pair.warehouseId).reduce((n, b) => n + Number(b.qty), 0)
-    const allPhysicalReserved = quantity(stock.reserved - (expected.boundByPair.get(key) || 0))
+    const expectedQty = quantity(expected.byPair.get(key) || 0)
+    const boundExpected = quantity(expected.boundByPair.get(key) || 0)
+    const allPhysicalReserved = Math.max(0, quantity(stock.reserved - boundExpected))
+    const physicalAvailable = Math.max(0, quantity(stock.quantity - allPhysicalReserved))
+    const expectedAvailable = Math.max(0, quantity(expectedQty - boundExpected))
+    const pairSources = expected.items.filter(s => s.product_id === pair.productId && s.warehouse_id === pair.warehouseId)
+    const earliestExpectedDate = pairSources.map(s => dateOnly(s.expected_date)).filter(Boolean).sort()[0] || null
+    stockSummary.set(key, {
+      stockQty: quantity(stock.quantity),
+      expectedQty,
+      physicalAvailable,
+      expectedAvailable,
+      availableQty: Math.max(0, quantity(stock.quantity + expectedQty - stock.reserved)),
+      earliestExpectedDate,
+    })
     budgets.set(key, { physical: Math.min(stock.quantity, quantity(own - ownBound) + quantity(stock.quantity - allPhysicalReserved)),
-      sources: expected.items.filter(s => s.product_id === pair.productId && s.warehouse_id === pair.warehouseId).map(s => ({ ...s, remaining: s.burnable })) })
+      sources: pairSources.map(s => ({ ...s, remaining: s.burnable })) })
   }
   const [shipments] = await conn.query(`SELECT wti.product_id,wt.warehouse_id,MAX(wt.shipped_at) AS shipped_at
     FROM warehouse_tasks wt JOIN warehouse_task_items wti ON wti.task_id=wt.id
@@ -50,6 +65,7 @@ async function saleDelivery(conn, order, user) {
     GROUP BY wti.product_id,wt.warehouse_id`, [order.id])
   const canPurchase = can(user, definitions.purchase.view)
   const today = beijingTodayYmd()
+  const orderShipDate = dateOnly(order.ship_date)
   const items = rows.map(row => {
     const itemId = Number(row.id)
     const ownDate = dates.find(d => d.itemId === itemId)
@@ -58,10 +74,19 @@ async function saleDelivery(conn, order, user) {
     const processingDays = hasExplicitCommitment
       ? (ownDate ? ownDate.processingDays : head.processingDays)
       : defaultProcessingDays
-    const remaining = [4, 5].includes(Number(order.status)) ? 0 : quantity(Number(row.quantity) - Number(row.shipped_qty || 0))
-    const budget = budgets.get(`${row.product_id}:${row.delivery_warehouse_id}`)
+    const orderedQty = quantity(Number(row.quantity || 0))
+    const shippedQty = quantity(Number(row.shipped_qty || 0))
+    const isShipped = Number(order.status) === 4
+    const isCancelled = Number(order.status) === 5
+    const reservedQty = isCancelled ? 0 : isShipped ? orderedQty : quantity(Number(row.reserved_qty || 0))
+    const unreservedQty = (isShipped || isCancelled) ? 0 : Math.max(0, quantity(orderedQty - reservedQty))
+    const remaining = (isShipped || isCancelled) ? 0 : quantity(orderedQty - shippedQty)
+    const pairKey = `${row.product_id}:${row.delivery_warehouse_id}`
+    const budget = budgets.get(pairKey)
+    const pairStock = stockSummary.get(pairKey) || { stockQty: 0, expectedQty: 0, physicalAvailable: 0, expectedAvailable: 0, availableQty: 0, earliestExpectedDate: null }
     const bound = bindings.filter(b => Number(b.sale_order_item_id) === itemId)
     const boundQty = quantity(bound.reduce((n, b) => n + Number(b.qty), 0))
+    const boundExpectedDate = bound.map(b => dateOnly(b.expected_date)).filter(Boolean).sort()[0] || null
     const physical = Math.min(quantity(remaining - boundQty), budget.physical)
     budget.physical = quantity(budget.physical - physical)
     const sources = bound.map(b => {
@@ -96,6 +121,14 @@ async function saleDelivery(conn, order, user) {
     return { id: itemId, productId: Number(row.product_id), productCode: row.product_code, productName: row.product_name,
       articleNumber: row.article_number, spec: row.spec, color: row.color, unit: row.unit,
       warehouseId: Number(row.delivery_warehouse_id), warehouseName: row.delivery_warehouse_name,
+      orderedQty, shippedQty, reservedQty, unreservedQty,
+      stockQty: pairStock.stockQty,
+      expectedQty: pairStock.expectedQty,
+      physicalAvailable: pairStock.physicalAvailable,
+      expectedAvailable: pairStock.expectedAvailable,
+      availableQty: pairStock.availableQty,
+      earliestExpectedDate: pairStock.earliestExpectedDate,
+      boundExpectedDate,
       remaining, actualShipDate, deliveryOutcome, physical: quantity(physical), boundQty, sources, promisedDate, processingDays, ...estimate, delayed,
       state: !remaining ? '已结束' : estimate.shortage > 0 ? '供应未覆盖' : boundQty > 0 ? '依赖采购' : physical >= remaining ? (Number(row.reserved_qty || 0) > 0 ? '现货可安排' : '有货待占库') : '候选供应待确认' }
   })
@@ -107,7 +140,7 @@ async function saleDelivery(conn, order, user) {
     const [dispatch]=await conn.query('SELECT group_id,SUM(quantity) AS quantity FROM sale_dispatch_groups WHERE order_id=? AND confirmed_at IS NOT NULL GROUP BY group_id',[order.id])
     commercialGroups=require('../sale/sale.commercial-delivery').allocateCommercialDelivery(groups,new Map(dispatch.map(d=>[Number(d.group_id),Number(d.quantity)])),items,today)
   }
-  return { commitments: dates, items,...(commercialGroups?{commercialGroups}:{}),firstDate: knownFirst[0] || null,
+  return { shipDate: orderShipDate, commitments: dates, items,...(commercialGroups?{commercialGroups}:{}),firstDate: knownFirst[0] || null,
     allDate: open.length && open.every(i => i.allDate) ? open.map(i => i.allDate).sort().at(-1) : null }
 }
 async function purchaseImpacts(conn, id, user) {

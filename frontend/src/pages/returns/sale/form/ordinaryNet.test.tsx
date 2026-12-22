@@ -12,7 +12,18 @@ import { toast } from '@/lib/toast'
 const api = vi.hoisted(() => ({ source: vi.fn(), create: vi.fn(), detail: vi.fn(), defaults: { baseURL: '/a' } }))
 vi.mock('@/api/client', () => ({ default: { defaults: api.defaults } }))
 vi.mock('@/api/returns', () => ({ getSaleReturnSourceOrderApi: api.source, createSaleReturnApi: api.create, getSaleReturnDetailApi: api.detail, confirmSaleReturnApi: vi.fn(), cancelSaleReturnApi: vi.fn() }))
-vi.mock('@/components/finder', () => ({ CustomerFinder: () => null, ProductFinder: () => null }))
+let lastSaleSourceFinderProps: Record<string, unknown> | null = null
+vi.mock('@/components/finder', () => ({
+  CustomerFinder: ({ open, onClose, onConfirm }: { open: boolean; onClose: () => void; onConfirm: (v: unknown) => void }) => open
+    ? <button type="button" onClick={() => { onConfirm({ id: 1, code: 'C1', name: '原客户' }); onClose() }}>选客户 C1</button>
+    : null,
+  ProductFinder: () => null,
+  SaleSourceOrderFinder: (props: { open: boolean; onClose: () => void; onConfirm: (v: unknown) => void; customerId?: number | null; customerName?: string | null }) => {
+    lastSaleSourceFinderProps = props
+    if (!props.open) return null
+    return <button type="button" onClick={() => { props.onConfirm({ id: 80, orderNo: 'SO80', customerId: 1, customerName: '原客户', warehouseId: 1, warehouseName: '仓一', status: 4, statusName: '已出库', totalAmount: 121.23, returnableLineCount: 2, createdAt: '2026-10-01' }); props.onClose() }}>选原销售单 SO80</button>
+  },
+}))
 vi.mock('@/components/shared/WarehouseSelect', () => ({ WarehouseSelect: () => <span>仓一</span> }))
 // No event-history component is mounted by these independent form/detail tests.
 vi.mock('@/components/shared/OrderDetailSections', () => ({ OrderDetailSections: ({ children }: { children: React.ReactNode }) => <>{children}</> }))
@@ -73,7 +84,7 @@ test('ordinary source permits partial quantity and omission without guessing dis
     expect(api.create.mock.calls[1][1]).toBe(key); expect(key).toBeTruthy()
     expect(config).toMatchObject({ baseURL: '/a', _erpApiFallbackTried: true })
     expect((host.querySelector('[aria-label="退货数量"]') as HTMLInputElement).value).toBe('3.25')
-    expect((host.querySelector('input[placeholder="输入原单号"]') as HTMLInputElement).value).toBe('SO80')
+    expect(host.querySelector('[data-entry-field="source"]')?.textContent).toContain('SO80')
   })
 })
 test('manual sale return focuses the first required field and reports it beside the picker', async () => {
@@ -87,6 +98,32 @@ test('manual sale return focuses the first required field and reports it beside 
     expect(host.querySelector('.desktop-section-heading [role="alert"]')?.textContent).toBe('请添加至少一条退货明细')
     expect(toast.warning).not.toHaveBeenCalled()
     expect(api.create).not.toHaveBeenCalled()
+  })
+})
+test('未选客户且未关联原销售单时点添加商品标红聚焦客户；先选客户选单后点添加商品从原单明细挑选', async () => {
+  lastSaleSourceFinderProps = null
+  await mounted('/returns/sale/new', async host => {
+    await click(host, '添加商品')
+    const picker = [...host.querySelectorAll('button')].find(button => button.textContent?.includes('点击选择客户'))!
+    expect(document.activeElement).toBe(picker)
+    expect(picker.getAttribute('aria-invalid')).toBe('true')
+    expect(document.getElementById(picker.getAttribute('aria-describedby') ?? '')?.textContent).toBe('请先选择客户，或先关联原销售单')
+
+    await act(async () => picker.click()); await flush()
+    await click(host, '选客户 C1')
+    await click(host, '点击选择原销售单…')
+    expect(lastSaleSourceFinderProps).toMatchObject({ customerId: 1, customerName: '原客户' })
+    await click(host, '选原销售单 SO80')
+    expect(host.querySelectorAll('[aria-label="退货数量"]')).toHaveLength(0)
+    expect(host.textContent).toContain('已关联原销售单 SO80')
+    await click(host, '添加商品')
+    expect(document.body.textContent).toContain('选择退货商品')
+    expect(document.body.textContent).toContain('铰链')
+    const fillAll = [...document.body.querySelectorAll('button')].find(b => b.textContent?.trim() === '一键填满可退')!
+    await act(async () => fillAll.click()); await flush()
+    const ok = [...document.body.querySelectorAll('button')].find(b => b.textContent?.trim() === '确定')!
+    await act(async () => ok.click()); await flush()
+    expect(host.querySelectorAll('[aria-label="退货数量"]')).toHaveLength(2)
   })
 })
 test('ordinary partial quantity cannot exceed source remaining', async () => {

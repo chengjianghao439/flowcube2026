@@ -30,22 +30,26 @@ test.each(['purchase', 'inbound'] as const)('%s 表头沿销售可换行与单�
   expect(host.querySelector('thead .whitespace-nowrap')).toBeNull()
   expect(host.querySelector('th:last-child')!.classList.contains('!px-2')).toBe(false)
 })
-test.each(['purchase', 'inbound'] as const)('%s 最后操作列沿销售独立调宽与取消规则，输入不重建', variant => {
+test.each(['purchase', 'inbound'] as const)('%s 最右操作列不渲染外侧把手，内侧列独立调宽与取消规则正常且输入不重建', variant => {
   act(() => root.render(variants[variant]()))
   const cols = [...host.querySelectorAll('col')], original = cols.map(col => col.style.width)
-  cols.forEach((col, index) => vi.spyOn(col, 'getBoundingClientRect').mockReturnValue({ width: index === cols.length - 1 ? 80 : 200 } as DOMRect))
-  const input = host.querySelector('input'), handle = host.querySelector('[aria-label="调整操作列宽"]')!
+  cols.forEach((col, index) => vi.spyOn(col, 'getBoundingClientRect').mockReturnValue({ width: index === cols.length - 1 ? 160 : 200 } as DOMRect))
+  expect(host.querySelector('[aria-label="调整操作列宽"]')).toBeNull()
+  const input = host.querySelector('input')
+  const handle = host.querySelector(variant === 'purchase' ? '[aria-label="调整备注列宽"]' : '[aria-label="调整单价列宽"]')!
+  const targetIndex = cols.length - 2
+  const targetKey = variant === 'purchase' ? 'remark' : 'price'
   act(() => handle.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0, clientX: 600 })))
   act(() => window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })))
   act(() => window.dispatchEvent(new MouseEvent('mouseup', { clientX: 680 })))
   expect(cols.map(col => col.style.width)).toEqual(original)
   act(() => handle.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0, clientX: 600 })))
   act(() => window.dispatchEvent(new MouseEvent('mouseup', { clientX: 680 })))
-  expect(cols.map(col => col.style.width)).toEqual(cols.map((_, index) => index === cols.length - 1 ? '160px' : '200px'))
+  expect(cols.map(col => col.style.width)).toEqual(cols.map((_, index) => index === targetIndex ? '280px' : index === cols.length - 1 ? '80px' : '200px'))
   expect(host.querySelector('input')).toBe(input); expect(input!.value).toBe('3')
   const key = `flowcube:table-columns:${variant === 'purchase' ? 'purchase' : 'inbound'}-entry-items`
-  expect(JSON.parse(localStorage.getItem(key)!).widths.actions).toBe(160)
+  expect(JSON.parse(localStorage.getItem(key)!).widths[targetKey]).toBe(280)
   expect(localStorage.getItem('flowcube:table-columns:sale-entry-items')).toBeNull()
   act(() => root.render(<></>)); act(() => root.render(variants[variant]()))
-  expect(host.querySelector('col:last-child')!.getAttribute('style')).toContain('160px')
+  expect(host.querySelectorAll('col')[targetIndex]!.getAttribute('style')).toContain('280px')
 })

@@ -144,6 +144,12 @@ export default function InboundTasksPage() {
     navigate(path)
   }
 
+  function openPurchase(purchaseOrderId: number, purchaseOrderNo: string) {
+    const path = `/purchase/${purchaseOrderId}`
+    addTab({ key: path, title: purchaseOrderNo, path })
+    navigate(path)
+  }
+
   // 导出参数（与列表当前筛选保持一致）
   const exportParams = {
     ...(keyword ? { keyword } : {}),
@@ -215,7 +221,7 @@ export default function InboundTasksPage() {
   const columns: TableColumn<InboundTask>[] = [
     {
       key: 'taskNo',
-      title: '任务单号',
+      title: '收货单号',
       width: 142,
       minWidth: 142,
       noWrap: true,
@@ -223,6 +229,30 @@ export default function InboundTasksPage() {
         <button type="button" className="max-w-full whitespace-normal [overflow-wrap:anywhere] rounded text-left font-medium text-primary hover:underline focus-visible:outline focus-visible:outline-ring"
           onClick={() => openDetail(task)}>{task.taskNo}</button>
       ),
+    },
+    {
+      key: 'purchaseOrderNo',
+      title: '采购来源',
+      width: 144,
+      minWidth: 132,
+      noWrap: true,
+      render: (_, task) => {
+        if (task.purchaseOrderId && task.purchaseOrderNo && can(PERMISSIONS.PURCHASE_ORDER_VIEW)) {
+          return (
+            <button
+              type="button"
+              className="max-w-full whitespace-normal [overflow-wrap:anywhere] rounded text-left font-mono text-xs text-primary hover:underline focus-visible:outline focus-visible:outline-ring"
+              onClick={() => openPurchase(task.purchaseOrderId!, task.purchaseOrderNo!)}
+            >
+              {task.purchaseOrderNo}
+            </button>
+          )
+        }
+        if (task.purchaseOrderNo) {
+          return <span className="font-mono text-xs text-muted-foreground">{task.purchaseOrderNo}</span>
+        }
+        return <span className="text-muted-foreground">—</span>
+      },
     },
     {
       key: 'supplierName',
@@ -257,7 +287,7 @@ export default function InboundTasksPage() {
     },
     {
       key: 'operatorName',
-      title: '操作人',
+      title: '经办人',
       width: 90,
       minWidth: 90,
       noWrap: true,

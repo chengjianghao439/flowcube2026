@@ -13,6 +13,7 @@ const { getRequestId } = require('../../utils/requestContext')
 const { beginCreationOperationRequest, completeOperationRequest } = require('../../utils/operationRequest')
 const { genNo, adjustPaymentRecordForReturn, assertReturnPaymentHeadroom } = require('./returns.helpers')
 const { scopeFilter, assertInScope } = require('../../utils/warehouseScope')
+const { SALE_STATUS_NAME } = require('../../constants/saleOrderStatus')
 const { assertSaleDocumentInScope } = require('../../utils/saleDocumentScope')
 const { foldEntryItems } = require('../../utils/unitConversion')  // 多单位折算（文档03 Phase4a，退货按箱）
 const { normalizePagination } = require('../../utils/pagination')
@@ -21,6 +22,133 @@ const { normalizePagination } = require('../../utils/pagination')
 const SR_STATUS = { 1:'草稿', 2:'已确认', 3:'已执行', 4:'已取消' }
 
 const fmtSR = r => ({ ...(r.cash_policy===ordinaryReturnMoney.CASH_POLICY?{moneyPrecision:2,cashPolicy:r.cash_policy}:{}), ...(Number(r.has_commercial_source) === 1 ? { commercialModel: 'kit-v1' } : {}), id:r.id, returnNo:r.return_no, customerId:r.customer_id, customerName:r.customer_name, warehouseId:r.warehouse_id, warehouseName:r.warehouse_name, saleOrderId:r.sale_order_id||null, saleOrderNo:r.sale_order_no, status:r.status, statusName:SR_STATUS[r.status], totalAmount:Number(r.total_amount), remark:r.remark, operatorId:r.operator_id, operatorName:r.operator_name, executedAt:r.executed_at||null, createdAt:r.created_at })
+
+async function listSaleSourceOrders({
+  page = 1,
+  pageSize = 100,
+  keyword = '',
+  customerId = null,
+  warehouseId = null,
+  scopeWarehouseIds = null,
+} = {}) {
+  const { page: p, pageSize: ps, offset } = normalizePagination({
+    page,
+    pageSize: Math.min(200, Math.max(1, Number(pageSize) || 100)),
+  })
+
+  const whereParts = ['so.deleted_at IS NULL', 'so.status <> 5']
+  const whereParams = []
+  const sf = scopeFilter(scopeWarehouseIds, 'so.warehouse_id')
+  if (sf.sql) {
+    whereParts.push(sf.sql.replace(/^ AND /i, ''))
+    whereParams.push(...sf.params)
+  }
+  // 销售单整单口径：限仓账号不可看到含越仓明细的销售单（与 loadSaleSourceOrderByNo 逐行 assertInScope 一致）
+  if (Array.isArray(scopeWarehouseIds) && scopeWarehouseIds.length > 0) {
+    whereParts.push(
+      'NOT EXISTS (SELECT 1 FROM sale_order_items soi_scope WHERE soi_scope.order_id = so.id AND COALESCE(soi_scope.warehouse_id, so.warehouse_id) NOT IN (?))',
+    )
+    whereParams.push(scopeWarehouseIds)
+  }
+  if (customerId) {
+    whereParts.push('so.customer_id = ?')
+    whereParams.push(customerId)
+  }
+  if (warehouseId) {
+    whereParts.push(
+      '(so.warehouse_id = ? OR EXISTS (SELECT 1 FROM sale_order_items soi_wh WHERE soi_wh.order_id = so.id AND soi_wh.warehouse_id = ?))',
+    )
+    whereParams.push(warehouseId, warehouseId)
+  }
+  if (keyword) {
+    const like = `%${keyword}%`
+    whereParts.push(
+      '(so.order_no LIKE ? OR so.customer_name LIKE ? OR EXISTS (SELECT 1 FROM sale_order_items soi2 WHERE soi2.order_id = so.id AND (soi2.product_code LIKE ? OR soi2.product_name LIKE ? OR soi2.article_number LIKE ?)))',
+    )
+    whereParams.push(like, like, like, like, like)
+  }
+
+  const fromSql = `
+    FROM sale_orders so
+    INNER JOIN (
+      SELECT order_id, COUNT(*) AS returnable_line_count
+      FROM (
+        SELECT soi.order_id, soi.id AS line_id
+        FROM sale_order_items soi
+        INNER JOIN sale_orders so_ord ON so_ord.id = soi.order_id
+        INNER JOIN (
+          SELECT wt.sale_order_id, wt.warehouse_id, wti.product_id, SUM(wti.picked_qty) AS shipped_qty
+          FROM warehouse_task_items wti
+          INNER JOIN warehouse_tasks wt ON wt.id = wti.task_id
+          WHERE wt.status = 7 AND wt.deleted_at IS NULL AND wt.sale_order_id IS NOT NULL
+          GROUP BY wt.sale_order_id, wt.warehouse_id, wti.product_id
+          HAVING SUM(wti.picked_qty) > 0
+        ) ship ON ship.sale_order_id = soi.order_id
+              AND ship.product_id = soi.product_id
+              AND ship.warehouse_id = COALESCE(soi.warehouse_id, so_ord.warehouse_id)
+        LEFT JOIN (
+          SELECT sri.sale_item_id, SUM(sri.quantity) AS returned_qty
+          FROM sale_return_items sri
+          INNER JOIN sale_returns sr ON sr.id = sri.return_id
+          WHERE sr.deleted_at IS NULL AND sr.status <> 4 AND sri.sale_item_id IS NOT NULL
+          GROUP BY sri.sale_item_id
+        ) ret ON ret.sale_item_id = soi.id
+        WHERE (so_ord.commercial_model IS NULL OR so_ord.commercial_model <> 'kit-v1')
+          AND ROUND(ship.shipped_qty - COALESCE(ret.returned_qty, 0), 2) > 0
+
+        UNION ALL
+
+        SELECT g.order_id, m.id AS line_id
+        FROM sale_dispatch_component_money m
+        INNER JOIN sale_dispatch_groups d ON d.id = m.dispatch_group_id
+        INNER JOIN warehouse_tasks wt ON wt.id = d.task_id
+        INNER JOIN sale_commercial_groups g ON g.id = d.group_id
+        INNER JOIN sale_orders so_kit ON so_kit.id = g.order_id
+        LEFT JOIN (
+          SELECT sri.dispatch_component_id, SUM(sri.quantity) AS returned_qty
+          FROM sale_return_items sri
+          INNER JOIN sale_returns sr ON sr.id = sri.return_id
+          WHERE sr.deleted_at IS NULL AND sr.status <> 4 AND sri.dispatch_component_id IS NOT NULL
+          GROUP BY sri.dispatch_component_id
+        ) kret ON kret.dispatch_component_id = m.id
+        WHERE so_kit.commercial_model = 'kit-v1'
+          AND wt.status = 7 AND wt.deleted_at IS NULL AND d.confirmed_at IS NOT NULL
+          AND ROUND(m.source_qty - COALESCE(kret.returned_qty, 0), 2) > 0
+      ) eligible_lines
+      GROUP BY order_id
+    ) returnable ON returnable.order_id = so.id
+    WHERE ${whereParts.join(' AND ')}
+  `
+
+  const [[{ total }]] = await pool.query(`SELECT COUNT(*) AS total ${fromSql}`, whereParams)
+  const [rows] = await pool.query(
+    `SELECT so.id, so.order_no, so.customer_id, so.customer_name,
+            so.warehouse_id, so.warehouse_name, so.status, so.commercial_model,
+            so.total_amount, so.created_at, returnable.returnable_line_count
+     ${fromSql}
+     ORDER BY so.created_at DESC, so.id DESC
+     LIMIT ? OFFSET ?`,
+    [...whereParams, ps, offset],
+  )
+
+  return {
+    list: rows.map((r) => ({
+      id: Number(r.id),
+      orderNo: r.order_no,
+      customerId: Number(r.customer_id),
+      customerName: r.customer_name,
+      warehouseId: Number(r.warehouse_id),
+      warehouseName: r.warehouse_name,
+      status: Number(r.status),
+      statusName: SALE_STATUS_NAME[r.status] || String(r.status),
+      commercialModel: r.commercial_model || null,
+      totalAmount: Number(r.total_amount || 0),
+      returnableLineCount: Number(r.returnable_line_count || 0),
+      createdAt: r.created_at,
+    })),
+    pagination: { page: p, pageSize: ps, total: Number(total || 0) },
+  }
+}
 
 async function loadSaleSourceOrderByNo(orderNo, scopeWarehouseIds = null) {
   const [rows] = await pool.query(
@@ -919,5 +1047,6 @@ module.exports = {
   cancelSR,
   syncSaleReturnCompleted,
   syncSaleReturnReversedWithinTransaction,
+  listSaleSourceOrders,
   loadSaleSourceOrderByNo,
 }

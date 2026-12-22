@@ -3,7 +3,6 @@ import { useSectionActive } from '@/components/layout/SectionVisibilityContext'
 import type { KitReadOwner } from '@/api/kits'
 import { assertKitReadOwner } from '@/hooks/useKits'
 import { toast } from '@/lib/toast'
-import { RecordIdentity } from '@/components/shared/RecordIdentity'
 import { useState, useRef, useEffect, useMemo } from 'react'
 import { Users } from 'lucide-react'
 import { FinderModal } from './FinderModal'
@@ -23,16 +22,10 @@ export interface CustomerFinderProps {
 type Row = Customer & Record<string, unknown>
 
 const COLUMNS: FinderColumn<Row>[] = [
-  { key: 'name', title: '客户 / 编码', render: (_, row) => <RecordIdentity title={row.name} code={row.code} /> },
-  { key: 'contact', title: '联系人', width: 140 },
-  { key: 'phone', title: '联系电话', width: 180 },
-]
-
-const COMPACT_COLUMNS: FinderColumn<Row>[] = [
-  { key: 'code', title: '编码', width: 120, render: value => <span className="font-mono text-xs text-muted-foreground">{String(value ?? '—')}</span> },
-  { key: 'name', title: '客户名称' },
-  { key: 'contact', title: '联系人', width: 140 },
-  { key: 'phone', title: '联系电话', width: 160 },
+  { key: 'code', title: '编码', width: 112, render: value => <span className="font-mono text-xs text-muted-foreground">{value != null && value !== '' ? String(value) : '—'}</span> },
+  { key: 'name', title: '客户名称', width: 280, render: value => <span className="font-medium text-foreground">{value != null && value !== '' ? String(value) : '—'}</span> },
+  { key: 'contact', title: '联系人', width: 116, render: value => <span className="text-muted-foreground">{value != null && value !== '' ? String(value) : '—'}</span> },
+  { key: 'phone', title: '联系电话', width: 148, render: value => <span className="tabular-nums text-muted-foreground">{value != null && value !== '' ? String(value) : '—'}</span> },
 ]
 
 export function CustomerFinder({ open, onClose, onConfirm, readOwner, readGuard, compact = false }: CustomerFinderProps) {
@@ -104,12 +97,17 @@ export function CustomerFinder({ open, onClose, onConfirm, readOwner, readGuard,
   return (
     <FinderModal
       compact={compact}
+      entityName="客户"
       incomplete={compact && data?.truncated === true}
+      loadedCount={compact ? data?.list?.length : undefined}
+      totalCount={compact ? data?.pagination?.total : undefined}
+      recordLabel="条客户记录"
+      permissionErrorTitle={compact ? '没有客户查看权限' : undefined}
       open={visible}
       onClose={() => { if (!readGuard || current()) onClose() }}
       title={<span className="flex items-center gap-2"><Users className="h-4 w-4 text-primary" />选择客户</span>}
       dialogId="customer-finder"
-      columns={compact ? COMPACT_COLUMNS : COLUMNS}
+      columns={COLUMNS}
       data={visible ? rows : []}
       selected={selected}
       onSelect={row => { if (!readGuard || current()) setSelectedId(row.id) }}

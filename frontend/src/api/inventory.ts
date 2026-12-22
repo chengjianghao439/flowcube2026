@@ -569,6 +569,7 @@ export interface ReplenishmentItem extends ProcurementSupply {
   articleNumber: string | null
   spec: string | null
   color: string | null
+  allowDecimalQty?: boolean | null
   warehouseId: number
   warehouseName: string
   onHand: number
@@ -584,10 +585,40 @@ export interface ReplenishmentItem extends ProcurementSupply {
   adu: number
   leadTimeDays: number
   suggestReorderPoint: number
+  triggerSource?: 'both' | 'replenishment' | 'forecast' | null
+  replenishmentTriggered?: boolean
+  forecastTriggered?: boolean
+  replenishmentNetRequirement?: number
+  replenishmentSuggestQty?: number
+  forecastNetRequirement?: number
+  forecastSuggestQty?: number
+  forecastRawDemand?: number
+  otherWarehouseAvailable?: number
+  otherWarehouseStock?: Array<{
+    warehouseId: number
+    warehouseName: string
+    available: number
+    onHand: number
+  }>
+  coveredByOtherWarehouses?: boolean
 }
 
-export const getReplenishmentApi = async (p: { page?: number; pageSize?: number; keyword?: string; warehouseId?: number | null; categoryId?: number | null }) =>
-  apiClient.get<PaginatedData<ReplenishmentItem>>('/inventory/replenishment', { params: p })
+export interface ReplenishmentQueryParams {
+  page?: number
+  pageSize?: number
+  keyword?: string
+  productId?: number | null
+  warehouseId?: number | null
+  categoryId?: number | null
+  mode?: 'replenishment' | 'unified'
+  source?: 'all' | 'replenishment' | 'forecast'
+  window?: number
+  horizon?: number
+  forecastMethod?: 'sma' | 'wma'
+}
+
+export const getReplenishmentApi = async (p: ReplenishmentQueryParams) =>
+  apiClient.get<PaginatedData<ReplenishmentItem> & { params?: { window: number; horizon: number; defaultLeadTime: number; forecastMethod: 'sma' | 'wma' } }>('/inventory/replenishment', { params: p })
 
 /** 保存补货策略（warehouseId=0 表示通用默认）；采纳「建议补货点」时调用 */
 export const saveStockPoliciesApi = async (items: Array<{ productId: number; warehouseId: number; safetyStock?: number; reorderPoint?: number; targetStock?: number | null }>) =>

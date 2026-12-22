@@ -126,7 +126,7 @@ test('成功mock保存完成原标签并刷新可查看原单；不把旧body重
 test('800行原明细完整回填并保存末行，虚拟展示不裁掉载荷或来源ID', async () => {
   const original = context(); original.candidates = Array.from({ length: 800 }, (_, i) => candidate(i + 1000)); original.task.items = original.candidates.map((c, i) => ({ ...original.task.items![0], id: i + 2000, purchaseItemId: c.purchaseItemId, purchaseOrderId: c.purchaseOrderId, purchaseOrderNo: c.purchaseOrderNo }))
   state.contexts[21] = original; await render(); await click('保存修改'); const sent = state.put.mock.calls[0][1]
-  expect(sent.items).toHaveLength(800); expect(sent.items[799]).toEqual({ purchaseItemId: 1799, qty: 2 }); expect(view().textContent).toContain('商品明细：800 行')
+  expect(sent.items).toHaveLength(800); expect(sent.items[799]).toEqual({ purchaseItemId: 1799, qty: 2 }); expect(view().querySelector('[role="group"][aria-label="明细汇总"]')?.textContent).toContain('800 行')
 })
 
 test.each([2, 3, 4, 5] as const)('初始状态%s非草稿不开放编辑或保存', async status => {

@@ -1,6 +1,6 @@
 import { QueryErrorState } from '@/components/shared/QueryErrorState'
 import { useState, useId } from 'react'
-import { ArrowDown, ArrowRight, ArrowUp, Plus } from 'lucide-react'
+import { ArrowDown, ArrowRight, ArrowUp } from 'lucide-react'
 import { useQuery } from '@tanstack/react-query'
 import PageHeader from '@/components/shared/PageHeader'
 import DataTable from '@/components/shared/DataTable'
@@ -266,7 +266,7 @@ export default function ApprovalFlowsPage() {
             <div className="space-y-3">
               <div className="flex items-center justify-between">
                 <span className="text-sm font-medium leading-none">审批节点（按顺序逐级审批）</span>
-                <Button type="button" size="sm" variant="outline" onClick={addStep}><Plus className="mr-1.5 h-3.5 w-3.5" aria-hidden />添加节点</Button>
+                <Button type="button" size="sm" variant="outline" onClick={addStep}>添加节点</Button>
               </div>
               {form.steps.map((s, i) => (
                 <div key={i} className="fc-approval-step space-y-3">

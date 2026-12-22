@@ -1,6 +1,6 @@
 import { ProductIdentityDetails } from '@/components/shared/ProductIdentityCells'
 import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription } from '@/components/ui/sheet'
-import { ArrowUpRight, ChevronLeft, ChevronRight } from 'lucide-react'
+import { ChevronLeft, ChevronRight } from 'lucide-react'
 import { useSaleDetail } from '@/hooks/useSale'
 import { usePermission } from '@/hooks/usePermission'
 import { PERMISSIONS } from '@/lib/permission-codes'
@@ -237,7 +237,6 @@ export default function SaleOrderPreview({
               }}
             >
               完整详情
-              <ArrowUpRight className="h-4 w-4" />
             </Button>
             {[1, 6].includes(order.status) &&
               can(PERMISSIONS.SALE_ORDER_RESERVE) && (

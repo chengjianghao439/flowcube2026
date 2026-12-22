@@ -2,7 +2,6 @@ import { usePermission } from '@/hooks/usePermission'
 import { PERMISSIONS } from '@/lib/permission-codes'
 import TableActionsMenu, { type TableActionItem } from '@/components/shared/TableActionsMenu'
 import { usePartyLedger } from '@/hooks/usePartyLedger'
-import { RecordIdentity } from '@/components/shared/RecordIdentity'
 import { useState, useRef } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { Input } from '@/components/ui/input'
@@ -88,10 +87,11 @@ export default function SuppliersPage() {
   }
 
   const cols:TableColumn<Supplier>[] = [
-    { key:'name', title:'供应商 / 编码', width:260, render:(_,r)=><RecordIdentity title={r.name} code={r.code} /> },
+    { key:'code', title:'编码', width:120 },
+    { key:'name', title:'供应商名称', width:200 },
     { key:'contact', title:'联系人', width:100, render:v=>(v as string)||<span className="text-muted-foreground">—</span> },
     { key:'phone', title:'电话', width:130, render:v=>(v as string)||<span className="text-muted-foreground">—</span> },
-    { key:'email', title:'邮箱', render:v=>(v as string)||<span className="text-muted-foreground">—</span> },
+    { key:'address', title:'地址', render:v=>(v as string)||<span className="text-muted-foreground">—</span> },
     { key:'settlementType', title:'结算方式', width:110, render:(_,r)=>(
       <SoftStatusLabel
         label={r.settlementType === SETTLEMENT_TYPE.MONTHLY ? `月结 ${r.paymentTermsDays} 天` : r.settlementTypeName}
@@ -110,6 +110,7 @@ export default function SuppliersPage() {
       canEdit={can(PERMISSIONS.SUPPLIER_UPDATE)}
       canDelete={can(PERMISSIONS.SUPPLIER_DELETE)}
       columns={cols}
+      columnStorageKey="suppliers-v2"
       renderActions={(row, helpers) => {
         const actions: TableActionItem[] = [
           ...(can(PERMISSIONS.SUPPLIER_UPDATE) ? [{ label: '编辑', onClick: () => helpers.openEdit(row) }] : []),

@@ -233,7 +233,7 @@ test('purchase compact uses a neutral context, its own dialog settings and suppl
   expect((document.querySelector('[role="dialog"]') as HTMLElement).style.width).toBe('1080px')
   expect(document.body.textContent).toContain('受控供应商'); expect(document.body.textContent).not.toContain('价格 A')
   expect(Number.parseFloat(document.querySelector('table')!.style.minWidth)).toBeLessThanOrEqual(600)
-  expect(document.querySelectorAll('thead button[aria-label$="列宽"]')).toHaveLength(4)
+  expect(document.querySelectorAll('thead button[aria-label$="列宽"]')).toHaveLength(3)
   expect(document.body.textContent).not.toContain('选择商品后，在这里')
   expect(requests.every(request => request.baseURL === '/original/api' && request.automaticReplay === false)).toBe(true)
   await act(async () => row().dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })))

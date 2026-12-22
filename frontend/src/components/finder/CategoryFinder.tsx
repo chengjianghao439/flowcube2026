@@ -121,7 +121,7 @@ function CategoryTree({
 }
 
 export function CategoryFinder({ open, onClose, onConfirm, value, leafOnly = true, context }: CategoryFinderProps) {
-  const query = useCategoryTree(context ? { ...context, enabled: open && context.enabled } : undefined)
+  const query = useCategoryTree(context ? { ...context, enabled: open && context.enabled } : undefined, open ? undefined : false)
   function current() {
     if (!context) return true
     if (!open || !context.enabled) return false

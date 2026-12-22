@@ -304,14 +304,20 @@ export default function BarcodePrintQueryPage() {
       },
       {
         key: 'warehouseName',
-        title: '仓库 / 位置',
-        width: 148,
-        render: (_, row) => (
-          <div className="space-y-1 text-sm">
-            <div className="whitespace-normal [overflow-wrap:anywhere]" title={row.warehouseName ?? undefined}>{row.warehouseName ?? '—'}</div>
-            <div className="whitespace-normal [overflow-wrap:anywhere] text-xs text-muted-foreground" title={row.locationCode || row.extraInfo || undefined}>{row.locationCode || row.extraInfo || '—'}</div>
-          </div>
-        ),
+        title: '仓库',
+        width: 124,
+        render: (_, row) => <span className="whitespace-normal [overflow-wrap:anywhere]" title={row.warehouseName ?? undefined}>{row.warehouseName ?? '—'}</span>,
+      },
+      {
+        key: 'locationCode',
+        title: '位置',
+        width: 124,
+        render: (_, row) => {
+          const loc = row.locationCode || row.extraInfo
+          return loc
+            ? <span className="whitespace-normal [overflow-wrap:anywhere]" title={loc}>{loc}</span>
+            : <span className="text-muted-foreground">—</span>
+        },
       },
       {
         key: 'barcodeStatusKey',
@@ -342,26 +348,35 @@ export default function BarcodePrintQueryPage() {
       },
       {
         key: 'printer',
-        title: '打印机 / 记录',
-        width: 130,
+        title: '打印机',
+        width: 124,
         render: (_, row) => {
           const job = row.latestJob
-          return (
-            <div className="text-sm">
-              <div className="whitespace-normal [overflow-wrap:anywhere]" title={job?.printerName ?? job?.printerCode ?? undefined}>{job?.printerName ?? job?.printerCode ?? '—'}</div>
-              {job && <button
-                type="button"
-                aria-label={`查看打印记录 ${row.barcode}`}
-                aria-haspopup="dialog"
-                disabled={!canReadHistory}
-                className="rounded-sm py-0.5 text-xs text-primary hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
-                onClick={event => {
-                  historyTrigger.current = event.currentTarget
-                  setHistory({ category: row.category, recordId: row.recordId, barcode: row.barcode, job })
-                }}
-              >查看打印记录</button>}
-            </div>
-          )
+          const label = job?.printerName ?? job?.printerCode
+          return label
+            ? <span className="whitespace-normal [overflow-wrap:anywhere]" title={label}>{label}</span>
+            : <span className="text-muted-foreground">—</span>
+        },
+      },
+      {
+        key: 'printHistory',
+        title: '打印记录',
+        width: 108,
+        render: (_, row) => {
+          const job = row.latestJob
+          return job ? (
+            <button
+              type="button"
+              aria-label={`查看打印记录 ${row.barcode}`}
+              aria-haspopup="dialog"
+              disabled={!canReadHistory}
+              className="rounded-sm py-0.5 text-xs text-primary hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+              onClick={event => {
+                historyTrigger.current = event.currentTarget
+                setHistory({ category: row.category, recordId: row.recordId, barcode: row.barcode, job })
+              }}
+            >查看打印记录</button>
+          ) : <span className="text-muted-foreground">—</span>
         },
       },
       {

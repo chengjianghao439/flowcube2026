@@ -1,5 +1,5 @@
 import { useId, type ReactNode } from 'react'
-import { PackageOpen, Plus } from 'lucide-react'
+import { PackageOpen } from 'lucide-react'
 import { OrderFieldError } from '@/components/shared/OrderFieldError'
 import { SectionCard } from '@/components/shared/SectionCard'
 import { Button } from '@/components/ui/button'
@@ -17,8 +17,8 @@ export function SaleOrderItemsSection({ hasItems, onAdd, children, allowAdd = tr
   return (
     <SectionCard title="商品明细" compact noPadding={compact} actions={allowAdd ? <>
       <OrderFieldError id={errorId}>{addError}</OrderFieldError>
-      <Button data-entry-add data-entry-field="add" type="button" size="sm" variant="outline" onClick={onAdd} aria-describedby={addError ? errorId : undefined} className="gap-1.5">
-        <Plus className="h-4 w-4" />添加商品
+      <Button data-entry-add data-entry-field="add" type="button" size="sm" variant="outline" onClick={onAdd} aria-describedby={addError ? errorId : undefined}>
+        添加商品
       </Button></> : undefined
     }>
       {hasItems ? children : compact ? <div className="flex min-h-32 items-center justify-center px-4 py-6 text-sm text-muted-foreground">尚未添加商品</div> : (

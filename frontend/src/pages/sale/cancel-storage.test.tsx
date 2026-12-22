@@ -19,7 +19,7 @@ vi.mock('@/hooks/useWarehouses',()=>({useWarehousesActive:()=>({data:[]})}))
 vi.mock('@/hooks/useUserOptions',()=>({useUserOptions:()=>({options:[]}),userOptionLabel:()=>''}))
 vi.mock('@/components/finder',()=>({CustomerFinder:()=>null,ProductFinder:()=>null}))
 vi.mock('@/components/shared/OrderFulfillmentPanel',()=>({OrderFulfillmentPanel:()=>null}))
-vi.mock('./components/ReserveAllocationDialog',()=>({default:()=>null}))
+vi.mock('./components/SaleReservePanel',()=>({default:()=>null}))
 vi.mock('./components/StockShortageDialog',()=>({default:()=>null}))
 
 const order:SaleOrder={id:12,orderNo:'XS-SYN',customerId:1,customerName:'合成客户',warehouseId:1,warehouseName:'合成仓',status:1,statusName:'草稿',totalAmount:0,operatorId:1,operatorName:'合成人',createdAt:'2026-10-10',items:[]}

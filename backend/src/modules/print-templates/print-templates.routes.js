@@ -22,6 +22,7 @@ const previewPermissions = {
   9: PERMISSIONS.INVENTORY_VIEW, 10: PERMISSIONS.LOCATION_VIEW,
   // 取货标签（批 B2 type 11）：来源业务是拣货任务，预览需同时具备任务查看权限
   11: PERMISSIONS.WAREHOUSE_TASK_VIEW,
+  12: PERMISSIONS.SORTING_BIN_VIEW,
 }
 router.get('/preview-data', requirePermission(PERMISSIONS.PRINT_TEMPLATE_VIEW), (req, res, next) => {
   if (typeof req.query.type !== 'string' || !Object.hasOwn(previewPermissions, req.query.type)) {

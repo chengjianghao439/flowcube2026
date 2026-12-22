@@ -24,6 +24,7 @@ async function main() {
     1: P.SALE_ORDER_VIEW, 2: P.PURCHASE_ORDER_VIEW, 3: P.RETURN_ORDER_VIEW,
     5: P.RACK_VIEW, 6: P.INVENTORY_VIEW, 7: P.WAREHOUSE_TASK_VIEW, 8: P.PRODUCT_VIEW,
     9: P.INVENTORY_VIEW, 10: P.LOCATION_VIEW, 11: P.WAREHOUSE_TASK_VIEW,
+    12: P.SORTING_BIN_VIEW,
   }
   const sourcePermissions = Object.values(sourceByType)
   const types = Object.keys(sourceByType).map(Number)
@@ -55,7 +56,7 @@ async function main() {
     console.log('[PASS] 未登录访问返回401'); passed++
     // CI shares a test database across suites; empty-data assertions below use
     // this suite's new warehouse scope, independent of existing sale orders.
-    for (const type of ['', '0', '4', '04', '12', '1.5', 'abc', '1&type=2']) assert.equal((await get(type)).status, 400)
+    for (const type of ['', '0', '4', '04', '13', '1.5', 'abc', '1&type=2']) assert.equal((await get(type)).status, 400)
     console.log('[PASS] 非法、已停用与重复 type 返回400'); passed++
 
     const retired = { name: code, type: 4, paper_size: 'A4', layout_json: '{"elements":[]}', is_default: 0 }
@@ -132,11 +133,12 @@ async function main() {
       await insert('warehouse_task_items', { task_id: task, product_id: product, product_code: code, product_name: '真实商品', unit: '件', required_qty: 2.5 })
       const rack = await insert('warehouse_racks', { warehouse_id: warehouse, code: suffix, barcode: `RCK${suffix}`, name: '真实货架', zone: 'A', max_levels: 7, max_positions: 12, remark: '货架备注', ...(deleted ? { deleted_at: new Date() } : {}) })
       const location = await insert('warehouse_locations', { warehouse_id: warehouse, code: suffix, barcode: `R${suffix}`, zone: 'A', name: '真实库位', aisle: '01', rack: '02', level: '03', position: '04', remark: '库位备注', ...(deleted ? { deleted_at: new Date() } : {}) })
+      const sortingBin = deleted ? null : await insert('sorting_bins', { warehouse_id: warehouse, code: `BIN-${suffix}`, capacity: 12, remark: '分拣格备注' })
       const containers = []
       for (const prefix of ['I', 'B']) containers.push(await insert('inventory_containers', { warehouse_id: warehouse, product_id: product, location_id: location, barcode: `${prefix}${code}${suffix}`, initial_qty: 8, remaining_qty: 2.5, ...(deleted ? { deleted_at: new Date() } : {}) }))
       const box = await insert('packages', { barcode: `BOX${suffix}${product}`, warehouse_task_id: task, remark: '箱子备注' })
       await insert('package_items', { package_id: box, product_id: product, product_code: code, product_name: '历史名称', unit: '件', qty: 2.5 })
-      return { sale, purchase, ret, task, rack, box, location, containers }
+      return { sale, purchase, ret, task, rack, box, location, sortingBin, containers }
     }
     await fixture(w, 'OLD')
     const expected = await fixture(w, 'NEW')
@@ -172,6 +174,7 @@ async function main() {
           8: { product_code: code, product_name: '真实商品', spec: '规格A', unit: '件', price: '12.30' },
           9: { container_code: `B${code}NEW`, product_name: '真实商品', qty: '2.50' },
           10: { location_barcode: 'RNEW', location_code: 'NEW', zone: 'A', name: '真实库位' },
+          12: { bin_barcode: 'BIN-NEW', bin_code: 'BIN-NEW', capacity: '12', capacity_line: '容量 12 件', remark: '分拣格备注' },
         }
         const whVars = { warehouse_name: '预览可访问仓', warehouse_code: code }
         const extras = {
@@ -180,6 +183,7 @@ async function main() {
           7: { ...whVars, sale_order_no: `${code}-SNEW`, remark: '箱子备注' },
           8: { article_number: 'SUP-123', color: '蓝色' },
           10: { ...whVars, aisle: '01', rack: '02', level: '03', position: '04', remark: '库位备注' },
+          12: { ...whVars },
         }
         extras[9] = extras[6]
         expectedLabels[type] = { ...vars[type], ...extras[type] }

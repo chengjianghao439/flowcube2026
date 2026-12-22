@@ -8,6 +8,7 @@ const { getRequestId } = require('../../utils/requestContext')
 const { beginCreationOperationRequest, completeOperationRequest } = require('../../utils/operationRequest')
 const { genNo, assertReturnPaymentHeadroom } = require('./returns.helpers')
 const { scopeFilter, assertInScope } = require('../../utils/warehouseScope')
+const { PURCHASE_STATUS_NAME } = require('../../constants/purchaseOrderStatus')
 const { foldEntryItems } = require('../../utils/unitConversion')  // 多单位折算（文档03 Phase4a，退货按箱）
 const { normalizePagination } = require('../../utils/pagination')
 const { assertNoPendingRefund } = require('../refunds/supplier-refunds.pr-gate')
@@ -20,6 +21,106 @@ const cash = require('../../utils/cashMoney')
 const PR_STATUS = { 1:'草稿', 2:'已确认', 3:'已执行', 4:'已取消' }
 
 const fmtPR = r => ({ id:r.id, returnNo:r.return_no, supplierId:r.supplier_id, supplierName:r.supplier_name, warehouseId:r.warehouse_id, warehouseName:r.warehouse_name, purchaseOrderId:r.purchase_order_id||null, purchaseOrderNo:r.purchase_order_no, status:r.status, statusName:PR_STATUS[r.status], totalAmount:Number(r.total_amount), remark:r.remark, operatorId:r.operator_id, operatorName:r.operator_name, createdAt:r.created_at })
+
+async function listPurchaseSourceOrders({
+  page = 1,
+  pageSize = 100,
+  keyword = '',
+  supplierId = null,
+  warehouseId = null,
+  productId = null,
+  unit = null,
+  scopeWarehouseIds = null,
+} = {}) {
+  const { page: p, pageSize: ps, offset } = normalizePagination({ page, pageSize: Math.min(200, Math.max(1, Number(pageSize) || 100)) })
+  const itemParams = []
+  let itemWhere = 'ROUND(recv.received_qty - COALESCE(ret.returned_qty, 0), 2) > 0'
+  if (productId) {
+    itemWhere += ' AND poi.product_id = ?'
+    itemParams.push(productId)
+  }
+  if (unit) {
+    itemWhere += ' AND poi.unit = ?'
+    itemParams.push(unit)
+  }
+
+  const whereParts = ['po.deleted_at IS NULL', 'po.status <> 4']
+  const whereParams = []
+  const sf = scopeFilter(scopeWarehouseIds, 'po.warehouse_id')
+  if (sf.sql) {
+    whereParts.push(sf.sql.replace(/^ AND /i, ''))
+    whereParams.push(...sf.params)
+  }
+  if (supplierId) {
+    whereParts.push('po.supplier_id = ?')
+    whereParams.push(supplierId)
+  }
+  if (warehouseId) {
+    whereParts.push('po.warehouse_id = ?')
+    whereParams.push(warehouseId)
+  }
+  if (keyword) {
+    const like = `%${keyword}%`
+    whereParts.push(
+      '(po.order_no LIKE ? OR po.supplier_name LIKE ? OR EXISTS (SELECT 1 FROM purchase_order_items poi2 WHERE poi2.order_id = po.id AND (poi2.product_code LIKE ? OR poi2.product_name LIKE ? OR poi2.article_number LIKE ?)))',
+    )
+    whereParams.push(like, like, like, like, like)
+  }
+
+  const fromSql = `
+    FROM purchase_orders po
+    INNER JOIN (
+      SELECT poi.order_id, COUNT(*) AS returnable_line_count
+      FROM purchase_order_items poi
+      INNER JOIN (
+        SELECT iti.purchase_item_id, SUM(iti.received_qty) AS received_qty
+        FROM inbound_task_items iti
+        INNER JOIN inbound_tasks it ON it.id = iti.task_id
+        WHERE it.deleted_at IS NULL AND it.status IN (3, 4)
+        GROUP BY iti.purchase_item_id
+        HAVING SUM(iti.received_qty) > 0
+      ) recv ON recv.purchase_item_id = poi.id
+      LEFT JOIN (
+        SELECT pri.purchase_item_id, SUM(pri.quantity) AS returned_qty
+        FROM purchase_return_items pri
+        INNER JOIN purchase_returns pr ON pr.id = pri.return_id
+        WHERE pr.deleted_at IS NULL AND pr.status <> 4
+        GROUP BY pri.purchase_item_id
+      ) ret ON ret.purchase_item_id = poi.id
+      WHERE ${itemWhere}
+      GROUP BY poi.order_id
+    ) returnable ON returnable.order_id = po.id
+    WHERE ${whereParts.join(' AND ')}
+  `
+  const queryParams = [...itemParams, ...whereParams]
+  const [[{ total }]] = await pool.query(`SELECT COUNT(*) AS total ${fromSql}`, queryParams)
+  const [rows] = await pool.query(
+    `SELECT po.id, po.order_no, po.supplier_id, po.supplier_name,
+            po.warehouse_id, po.warehouse_name, po.status, po.total_amount,
+            po.created_at, returnable.returnable_line_count
+     ${fromSql}
+     ORDER BY po.created_at DESC, po.id DESC
+     LIMIT ? OFFSET ?`,
+    [...queryParams, ps, offset],
+  )
+
+  return {
+    list: rows.map((r) => ({
+      id: Number(r.id),
+      orderNo: r.order_no,
+      supplierId: Number(r.supplier_id),
+      supplierName: r.supplier_name,
+      warehouseId: Number(r.warehouse_id),
+      warehouseName: r.warehouse_name,
+      status: Number(r.status),
+      statusName: PURCHASE_STATUS_NAME[r.status] || String(r.status),
+      totalAmount: Number(r.total_amount || 0),
+      returnableLineCount: Number(r.returnable_line_count || 0),
+      createdAt: r.created_at,
+    })),
+    pagination: { page: p, pageSize: ps, total: Number(total || 0) },
+  }
+}
 
 async function loadPurchaseSourceOrderByNo(orderNo, scopeWarehouseIds = null) {
   const [rows] = await pool.query(
@@ -505,5 +606,6 @@ module.exports = {
   confirmPR,
   cancelPR,
   syncPurchaseReturnShipped,
+  listPurchaseSourceOrders,
   loadPurchaseSourceOrderByNo,
 }

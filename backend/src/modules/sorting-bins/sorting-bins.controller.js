@@ -1,6 +1,7 @@
 const { extractRequestKey } = require('../../utils/requestKey')
 const { getOperatorFromRequest } = require('../../utils/operator')
 const svc = require('./sorting-bins.service')
+const labelSvc = require('./sorting-bins.label')
 const { successResponse } = require('../../utils/response')
 
 const scopeOf = (req) => req.user?.warehouseIds ?? null
@@ -48,4 +49,62 @@ async function autoAssign(req, res, next) {
   }
 }
 
-module.exports = { scan, detail, listAllWarehouses, listByWarehouse, create, batchCreate, update, forceRelease, remove, autoAssign }
+async function printLabel(req, res, next) {
+  try {
+    const slim = await labelSvc.enqueuePrintLabel(Number(req.params.id), {
+      userId: req.user?.userId ?? req.user?.id ?? null,
+      scopeWarehouseIds: scopeOf(req),
+    })
+    if (!slim) {
+      return successResponse(
+        res,
+        { queued: false, jobId: null, printerCode: null, printerName: null },
+        '未绑定打印机',
+      )
+    }
+    const hint = slim.dispatchHint
+    const msg =
+      hint?.code === 'dispatched'
+        ? '已下发至打印工作站'
+        : hint?.code === 'no_print_client'
+          ? '打印客户端离线'
+          : hint?.code === 'queued_concurrency'
+            ? '任务排队中'
+            : '已加入打印队列'
+    return successResponse(
+      res,
+      {
+        queued: true,
+        jobId: slim.id,
+        printerCode: slim.printerCode,
+        printerName: slim.printerName,
+        dispatchHint: hint || null,
+        contentType: slim.contentType ?? null,
+        content: slim.content ?? null,
+      },
+      msg,
+    )
+  } catch (err) {
+    return next(err)
+  }
+}
+
+async function printLabels(req, res, next) {
+  try {
+    const result = await labelSvc.enqueueBatchPrintLabels(req.body.ids, {
+      userId: req.user?.userId ?? req.user?.id ?? null,
+      scopeWarehouseIds: scopeOf(req),
+    })
+    const msg =
+      result.queuedCount === 0
+        ? '未绑定可用标签打印机'
+        : result.unprintableCount > 0
+          ? `已提交 ${result.queuedCount} 个分拣格条码，${result.unprintableCount} 个因仓库未绑定打印机跳过`
+          : `已提交 ${result.queuedCount} 个分拣格条码打印`
+    return successResponse(res, result, msg)
+  } catch (err) {
+    return next(err)
+  }
+}
+
+module.exports = { scan, detail, listAllWarehouses, listByWarehouse, create, batchCreate, update, forceRelease, remove, autoAssign, printLabel, printLabels }

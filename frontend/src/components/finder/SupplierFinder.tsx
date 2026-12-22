@@ -1,4 +1,3 @@
-import { RecordIdentity } from '@/components/shared/RecordIdentity'
 import { useState, useRef, useEffect } from 'react'
 import { Truck } from 'lucide-react'
 import { FinderModal } from './FinderModal'
@@ -23,16 +22,10 @@ export interface SupplierFinderProps {
 type Row = Supplier & Record<string, unknown>
 
 const COLUMNS: FinderColumn<Row>[] = [
-  { key: 'name', title: '供应商 / 编码', render: (_, row) => <RecordIdentity title={row.name} code={row.code} /> },
-  { key: 'contact', title: '联系人', width: 140 },
-  { key: 'phone', title: '联系电话', width: 180 },
-]
-
-const COMPACT_COLUMNS: FinderColumn<Row>[] = [
-  { key: 'code', title: '编码', width: 120, render: value => <span className="font-mono text-xs text-muted-foreground">{String(value ?? '—')}</span> },
-  { key: 'name', title: '供应商名称' },
-  { key: 'contact', title: '联系人', width: 140 },
-  { key: 'phone', title: '联系电话', width: 160 },
+  { key: 'code', title: '编码', width: 112, render: value => <span className="font-mono text-xs text-muted-foreground">{value != null && value !== '' ? String(value) : '—'}</span> },
+  { key: 'name', title: '供应商名称', width: 280, render: value => <span className="font-medium text-foreground">{value != null && value !== '' ? String(value) : '—'}</span> },
+  { key: 'contact', title: '联系人', width: 116, render: value => <span className="text-muted-foreground">{value != null && value !== '' ? String(value) : '—'}</span> },
+  { key: 'phone', title: '联系电话', width: 148, render: value => <span className="tabular-nums text-muted-foreground">{value != null && value !== '' ? String(value) : '—'}</span> },
 ]
 
 export function SupplierFinder({ open, onClose, onConfirm, context: suppliedContext, compact = false, dialogId = 'supplier-finder' }: SupplierFinderProps) {
@@ -138,7 +131,7 @@ export function SupplierFinder({ open, onClose, onConfirm, context: suppliedCont
       recordLabel="条供应商记录"
       unavailableMessage={unavailableMessage}
       permissionErrorTitle={compact ? '没有供应商查看权限' : undefined}
-      columns={compact ? COMPACT_COLUMNS : COLUMNS}
+      columns={COLUMNS}
       data={rows}
       selected={selected}
       onSelect={row => { if (current()) setSelectedId(row.id) }}

@@ -896,3 +896,114 @@ body:has(.desktop-shell-sample) :is(.desktop-shell-sample,.fc-dialog,.fc-app-dia
 .desktop-workspace [data-pinned-edges][data-scroll-right] [data-column-key]:last-child {
   box-shadow:-1px 0 hsl(var(--border)), -7px 0 10px -7px hsl(var(--foreground)/.38);
 }
+
+/* 卡片带底部汇总 footer 时，取消表格最后一行底边避免与 footer 顶边双线重叠。 */
+.desktop-section-card:has(> .desktop-section-footer) table tbody > tr:last-child { border-bottom-color:transparent; }
+
+/* 表格行内输入框统一风格：仅作用于桌面端表格 tbody 行内输入（不影响表头卡片与弹窗表单）。
+   常态无框轻底融入单元格，悬停显细边，聚焦切白底主色框；保留错误态与禁用态语义。 */
+:is(.desktop-workspace,body:has(.desktop-shell-sample) :is(.fc-dialog,.fc-app-dialog)) table tbody :is(.fc-input:not([type="checkbox"]):not([type="radio"]):not([type="file"]):not(.fc-composite-input),.fc-date-picker > input) {
+  height:30px;
+  padding:0 10px;
+  border-radius:6px;
+  border:1px solid transparent;
+  background-color:hsl(var(--muted) / .52);
+  box-shadow:none;
+  font-size:13px;
+  transition:background-color 140ms ease-out, border-color 140ms ease-out, box-shadow 140ms ease-out;
+}
+:is(.desktop-workspace,body:has(.desktop-shell-sample) :is(.fc-dialog,.fc-app-dialog)) table tbody :is(.fc-input:not([type="checkbox"]):not([type="radio"]):not([type="file"]):not(.fc-composite-input),.fc-date-picker > input):hover:not(:disabled):not([readonly]):not([aria-invalid="true"]) {
+  background-color:hsl(var(--card));
+  border-color:color-mix(in srgb, hsl(var(--foreground)) 22%, hsl(var(--border)));
+}
+:is(.desktop-workspace,body:has(.desktop-shell-sample) :is(.fc-dialog,.fc-app-dialog)) table tbody :is(.fc-input:not([type="checkbox"]):not([type="radio"]):not([type="file"]):not(.fc-composite-input),.fc-date-picker > input):is(:focus,:focus-visible):not(:disabled):not([readonly]):not([aria-invalid="true"]) {
+  outline:none;
+  background-color:hsl(var(--card));
+  border-color:hsl(var(--primary) / .65);
+  box-shadow:0 0 0 2px hsl(var(--ring) / .16);
+}
+:is(.desktop-workspace,body:has(.desktop-shell-sample) :is(.fc-dialog,.fc-app-dialog)) table tbody :is(.fc-input:not([type="checkbox"]):not([type="radio"]):not([type="file"]):not(.fc-composite-input),.fc-date-picker > input)[aria-invalid="true"] {
+  border-color:hsl(var(--destructive) / .65);
+  background-color:hsl(var(--destructive) / .06);
+}
+:is(.desktop-workspace,body:has(.desktop-shell-sample) :is(.fc-dialog,.fc-app-dialog)) table tbody :is(.fc-input:not([type="checkbox"]):not([type="radio"]):not([type="file"]):not(.fc-composite-input),.fc-date-picker > input)[aria-invalid="true"]:is(:focus,:focus-visible) {
+  outline:none;
+  border-color:hsl(var(--destructive));
+  background-color:hsl(var(--card));
+  box-shadow:0 0 0 2px hsl(var(--destructive) / .18);
+}
+:is(.desktop-workspace,body:has(.desktop-shell-sample) :is(.fc-dialog,.fc-app-dialog)) table tbody :is(.fc-input:not([type="checkbox"]):not([type="radio"]):not([type="file"]):not(.fc-composite-input),.fc-date-picker > input):is(:disabled,[readonly]) {
+  background-color:hsl(var(--muted) / .35);
+  border-color:transparent;
+  opacity:.72;
+}
+:is(.desktop-workspace,body:has(.desktop-shell-sample) :is(.fc-dialog,.fc-app-dialog)) table tbody .fc-input[type="number"] {
+  appearance:textfield;
+  -moz-appearance:textfield;
+}
+:is(.desktop-workspace,body:has(.desktop-shell-sample) :is(.fc-dialog,.fc-app-dialog)) table tbody .fc-input[type="number"]::-webkit-inner-spin-button,
+:is(.desktop-workspace,body:has(.desktop-shell-sample) :is(.fc-dialog,.fc-app-dialog)) table tbody .fc-input[type="number"]::-webkit-outer-spin-button {
+  -webkit-appearance:none;
+  margin:0;
+}
+
+/* 表格行内带单位复合数量微调（如采购计划与补货、收货选品弹窗）：由外层容器承担底色与边态，内部 input 透明无边。 */
+:is(.desktop-workspace,body:has(.desktop-shell-sample) :is(.fc-dialog,.fc-app-dialog)) .fc-inline-qty {
+  display:inline-flex;
+  align-items:center;
+  justify-content:flex-end;
+  gap:4px;
+  height:30px;
+  padding:0 8px;
+  border-radius:6px;
+  border:1px solid transparent;
+  background-color:hsl(var(--muted) / .52);
+  cursor:text;
+  transition:background-color 140ms ease-out, border-color 140ms ease-out, box-shadow 140ms ease-out;
+}
+:is(.desktop-workspace,body:has(.desktop-shell-sample) :is(.fc-dialog,.fc-app-dialog)) .fc-inline-qty:hover:not([data-invalid="true"]) {
+  background-color:hsl(var(--card));
+  border-color:color-mix(in srgb, hsl(var(--foreground)) 22%, hsl(var(--border)));
+}
+:is(.desktop-workspace,body:has(.desktop-shell-sample) :is(.fc-dialog,.fc-app-dialog)) .fc-inline-qty:focus-within:not([data-invalid="true"]) {
+  background-color:hsl(var(--card));
+  border-color:hsl(var(--primary) / .65);
+  box-shadow:0 0 0 2px hsl(var(--ring) / .16);
+}
+:is(.desktop-workspace,body:has(.desktop-shell-sample) :is(.fc-dialog,.fc-app-dialog)) .fc-inline-qty[data-modified="true"]:not([data-invalid="true"]) {
+  background-color:hsl(var(--primary) / .06);
+  border-color:hsl(var(--primary) / .38);
+}
+:is(.desktop-workspace,body:has(.desktop-shell-sample) :is(.fc-dialog,.fc-app-dialog)) .fc-inline-qty[data-invalid="true"] {
+  border-color:hsl(var(--destructive) / .65);
+  background-color:hsl(var(--destructive) / .06);
+}
+:is(.desktop-workspace,body:has(.desktop-shell-sample) :is(.fc-dialog,.fc-app-dialog)) .fc-inline-qty[data-invalid="true"]:focus-within {
+  background-color:hsl(var(--card));
+  border-color:hsl(var(--destructive));
+  box-shadow:0 0 0 2px hsl(var(--destructive) / .18);
+}
+:is(.desktop-workspace,body:has(.desktop-shell-sample) :is(.fc-dialog,.fc-app-dialog)) table tbody .fc-inline-qty > .fc-input.fc-composite-input {
+  height:100%;
+  width:58px;
+  min-width:0;
+  padding:0;
+  border:0;
+  border-radius:0;
+  background-color:transparent;
+  box-shadow:none;
+  outline:none;
+  font-size:13px;
+  line-height:1;
+  text-align:right;
+}
+:is(.desktop-workspace,body:has(.desktop-shell-sample) :is(.fc-dialog,.fc-app-dialog)) table tbody .fc-inline-qty > .fc-input.fc-composite-input:is(:hover,:focus,:focus-visible) {
+  border:0;
+  background-color:transparent;
+  box-shadow:none;
+  outline:none;
+}
+@media (prefers-reduced-motion:reduce) {
+  :is(.desktop-workspace,body:has(.desktop-shell-sample) :is(.fc-dialog,.fc-app-dialog)) .fc-inline-qty,
+  :is(.desktop-workspace,body:has(.desktop-shell-sample) :is(.fc-dialog,.fc-app-dialog)) table tbody :is(.fc-input,.fc-date-picker > input) { transition:none !important; }
+}

@@ -186,7 +186,7 @@ test('收货订单的采购单号、备注和应到数量来自不同字段，�
 })
 
 test('仓库任务单退出模板，原有标签编号不顺延', () => {
-  expect(Object.keys(PRINT_DEFAULTS).map(Number)).toEqual([1, 2, 3, 5, 6, 7, 8, 9, 10, 11])
+  expect(Object.keys(PRINT_DEFAULTS).map(Number)).toEqual([1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12])
   expect(defaultPreviewElements(7).some(el => el.fieldKey === 'box_code')).toBe(true)
 })
 

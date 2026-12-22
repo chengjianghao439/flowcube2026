@@ -111,7 +111,7 @@ export function ReservationSnapshotRead({ item, owner, server, generation, draft
         <div role="region" data-table-scroll aria-label="预占来源明细" tabIndex={0} className="max-h-[44vh] overflow-auto rounded-md border focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
           onScroll={event => { const el = event.currentTarget; if (el.scrollHeight - el.scrollTop - el.clientHeight < 300) more() }}
           onKeyDown={event => { if (event.key === 'End') more() }}>
-          <ReportTable className="w-full text-sm"><thead className="sticky top-0 z-10 bg-background"><tr>
+          <ReportTable className="w-full text-sm"><thead className="sticky top-0 z-10"><tr>
             <th className="p-2 text-left font-medium">销售原单</th><th className="p-2 text-left font-medium">预占与绑定</th><th className="p-2 text-left font-medium">采购来源</th>
           </tr></thead>{rows.length >= VIRTUAL_TABLE_THRESHOLD
             ? <VirtualTableBody data={rows} columns={3} getRowKey={rowKey} renderRow={renderRow} preserveFocus />

@@ -61,55 +61,67 @@ vi.mock('@/components/finder', () => ({
   )
 }))
 vi.mock('./CommercialPicker', () => ({
-  default: ({ kind, onSelect }: { kind: string; onSelect: (r: unknown) => void }) => (
-    <div>
-      {(kind === 'kit' ? ['A', 'B'] : ['普通', '包装']).map((name) => (
-        <button
-          key={name}
-          onClick={() =>
-            onSelect({
-              input:
-                kind === 'kit'
-                  ? {
-                      kind: 'kit',
-                      lineKey: name,
-                      warehouseId: 1,
-                      kitVersionId: name === 'A' ? 19 : 20,
-                      quantity: 1,
-                      priceSource: 'manual',
-                      unitPrice: name === 'A' ? 100 : 200
-                    }
-                  : {
-                      kind: 'ordinary',
-                      lineKey: name,
-                      warehouseId: 1,
-                      productId: name === '普通' ? 11 : 12,
-                      entryUnit: '个',
-                      quantity: name === '包装' ? 2 : 1,
-                      priceSource: name === '包装' ? 'manual' : 'default',
-                      ...(name === '包装' ? { unitPrice: 12.3456 } : {})
-                    },
-              name,
-              code: name,
-              spec: 'M12', color: '银色', articleNumber: 'SUP-12', costPrice: 20,
-              unit: kind === 'kit' ? '套' : '个',
-              quantity: name === '包装' ? '2' : '1',
-              price: name === 'A' ? '100' : name === 'B' ? '200' : name === '包装' ? '12.3456' : '',
-              units: kind === 'ordinary' ? [{ unitName: '包', conversionRate: 10 }] : [],
-              ...(kind === 'kit' ? { components: [
-                { productId: 11, productCode: 'P11', productName: '共享铰链', spec: 'H-20', color: '本色', articleNumber: 'ART-11', baseQty: 1, unit: '个' },
-                { productId: 12, productCode: 'P12', productName: '螺钉', spec: 'M4×12', color: '黑色', articleNumber: 'ART-12', baseQty: 4, unit: '个' },
-              ] } : {}),
-              baseUnit: kind === 'ordinary' ? '个' : '套',
-              packagingExpressible: true
-            })
-          }
-        >
-          选{name}
-        </button>
-      ))}
-    </div>
-  )
+  default: ({ kind = 'all', onSelect }: { kind?: string; onSelect: (r: unknown) => void }) => {
+    const entries: Array<{ name: string; itemKind: 'ordinary' | 'kit' }> = kind === 'kit'
+      ? [{ name: 'A', itemKind: 'kit' }, { name: 'B', itemKind: 'kit' }]
+      : kind === 'ordinary'
+        ? [{ name: '普通', itemKind: 'ordinary' }, { name: '包装', itemKind: 'ordinary' }]
+        : [
+            { name: '普通', itemKind: 'ordinary' },
+            { name: '包装', itemKind: 'ordinary' },
+            { name: 'A', itemKind: 'kit' },
+            { name: 'B', itemKind: 'kit' },
+          ]
+    return (
+      <div>
+        {entries.map(({ name, itemKind }) => (
+          <button
+            key={name}
+            onClick={() =>
+              onSelect({
+                input:
+                  itemKind === 'kit'
+                    ? {
+                        kind: 'kit',
+                        lineKey: name,
+                        warehouseId: 1,
+                        kitVersionId: name === 'A' ? 19 : 20,
+                        quantity: 1,
+                        priceSource: 'manual',
+                        unitPrice: name === 'A' ? 100 : 200
+                      }
+                    : {
+                        kind: 'ordinary',
+                        lineKey: name,
+                        warehouseId: 1,
+                        productId: name === '普通' ? 11 : 12,
+                        entryUnit: '个',
+                        quantity: name === '包装' ? 2 : 1,
+                        priceSource: name === '包装' ? 'manual' : 'default',
+                        ...(name === '包装' ? { unitPrice: 12.3456 } : {})
+                      },
+                name,
+                code: name,
+                spec: 'M12', color: '银色', articleNumber: 'SUP-12', costPrice: 20,
+                unit: itemKind === 'kit' ? '套' : '个',
+                quantity: name === '包装' ? '2' : '1',
+                price: name === 'A' ? '100' : name === 'B' ? '200' : name === '包装' ? '12.3456' : '',
+                units: itemKind === 'ordinary' ? [{ unitName: '包', conversionRate: 10 }] : [],
+                ...(itemKind === 'kit' ? { components: [
+                  { productId: 11, productCode: 'P11', productName: '共享铰链', spec: 'H-20', color: '本色', articleNumber: 'ART-11', baseQty: 1, unit: '个' },
+                  { productId: 12, productCode: 'P12', productName: '螺钉', spec: 'M4×12', color: '黑色', articleNumber: 'ART-12', baseQty: 4, unit: '个' },
+                ] } : {}),
+                baseUnit: itemKind === 'ordinary' ? '个' : '套',
+                packagingExpressible: true
+              })
+            }
+          >
+            选{name}
+          </button>
+        ))}
+      </div>
+    )
+  }
 }))
 const owner = { baseURL: '/a', userId: 5, sessionGeneration: 10 }
 function fixturePreview(b: CommercialBody) {
@@ -250,9 +262,9 @@ test('mounted sharedcart A100 B200 ordinary30 and manual4 packaging uses server 
     await click('选择客户')
     await click('确认客户B')
     await click('选择仓库')
-    await click('添加套装')
+    await click('添加商品')
     await click('选A')
-    await click('添加套装')
+    await click('添加商品')
     await click('选B')
     await click('添加商品')
     await click('选普通')
@@ -289,7 +301,7 @@ test('kit unit follows authoritative preview after current master unit changes',
     await click('选择客户')
     await click('确认客户B')
     await click('选择仓库')
-    await click('添加套装')
+    await click('添加商品')
     await click('选A')
     const quantity = document.querySelector<HTMLInputElement>('input[aria-label="A数量"]')!
     const row = quantity.closest('tr')!
@@ -298,7 +310,7 @@ test('kit unit follows authoritative preview after current master unit changes',
 })
 test('成套录入直接显示全部配件，输入套数即时更新子量，保存仍只提交原成交组', async () => {
   await mount(async () => {
-    await click('选择客户'); await click('确认客户B'); await click('选择仓库'); await click('添加套装'); await click('选A')
+    await click('选择客户'); await click('确认客户B'); await click('选择仓库'); await click('添加商品'); await click('选A')
     const children = () => [...document.querySelectorAll('[data-sale-kit-line="component"]')].map(e => e.closest('tr')!)
     expect(children()).toHaveLength(2)
     expect(children().map(row => row.cells[1].textContent)).toEqual(['1', '4'])
@@ -661,7 +673,7 @@ test('standard new sale opens the shared editor and saves ordinary plus kit as s
     expect(document.body.textContent).toContain('新建销售单')
     await click('选择客户'); await click('确认客户B'); await click('选择仓库')
     await click('添加商品'); await click('选普通')
-    await click('添加套装'); await click('选A')
+    await click('添加商品'); await click('选A')
     expect(document.querySelectorAll('[data-sale-entry-items] tbody tr')).toHaveLength(4)
     expect(document.querySelectorAll('[data-sale-kit-line="component"]')).toHaveLength(2)
     await click('保存草稿')
@@ -702,7 +714,7 @@ test('shared new rows retain product identity, base quantity, below-cost hint an
 })
 test('配件子行在未选客户、报价后和临时无效套数时保留完整商品身份', async () => {
   await mount(async () => {
-    await click('选择仓库'); await click('添加套装'); await click('选A')
+    await click('选择仓库'); await click('添加商品'); await click('选A')
     const identities = () => [...document.querySelectorAll('[data-sale-kit-line="component"]')].map(row => row.textContent)
     const complete = ['P11共享铰链型号 H-20 · 颜色 本色 · 供应商型号 ART-11', 'P12螺钉型号 M4×12 · 颜色 黑色 · 供应商型号 ART-12']
     expect(identities()).toEqual(complete)
@@ -722,7 +734,7 @@ test('standard new customer change resets ordinary manual quote to the new custo
   await mount(async () => {
     await click('选择客户'); await click('确认客户B'); await click('选择仓库')
     await click('添加商品'); await click('选包装')
-    await click('添加套装'); await click('选A')
+    await click('添加商品'); await click('选A')
     await click('选择客户'); await click('确认客户C')
     expect(document.querySelector<HTMLInputElement>('input[aria-label="包装成交单价"]')?.value).toBe('10')
     expect(document.querySelector<HTMLInputElement>('input[aria-label="A成交单价"]')?.value).toBe('100')
@@ -900,7 +912,8 @@ test('成套编辑沿普通编辑标题、保存操作、商品列和汇总，�
     expect(buttons).toContain('取消编辑')
     expect(document.body.textContent).toContain('商品明细')
     expect([...document.querySelectorAll('th')].map(th => th.textContent)).toContain('单价 (¥)')
-    expect(document.body.textContent).toContain('基本数量')
+    expect(document.querySelector('[role="group"][aria-label="金额汇总"]')?.textContent).toContain('明细')
+    expect(document.querySelector('[role="group"][aria-label="金额汇总"]')?.textContent).not.toContain('基本数量')
     expect(document.body.textContent).not.toContain('基本量是否支持小数尚未核对')
     expect(document.body.textContent).not.toContain('可保存草稿；发货前仍需')
     expect(document.querySelector('button[aria-label="删除商品行"]')).not.toBeNull()
@@ -999,7 +1012,7 @@ test('legacy ordinary editor can add a kit without replacing original quantity, 
   const ordinary={id:80,orderNo:'XS-80',customerId:2,customerName:'客户B',warehouseId:1,warehouseName:'仓1',status:1,discountAmount:0,editFingerprint:'a'.repeat(64),items:[{id:91,productId:11,productCode:'P11',productName:'旧普通行',unit:'个',entryUnit:'个',entryQty:3,quantity:3,conversionRate:1,unitPrice:21.1234,amount:63.37,remark:'原备注',warehouseId:1}]} as SaleOrder
   await mount(async () => {
     expect((document.querySelector('input[aria-label="旧普通行成交单价"]') as HTMLInputElement).value).toBe('21.1234')
-    await click('添加套装');await click('选A')
+    await click('添加商品');await click('选A')
     await click('保存草稿')
     const operation=mocks.execute.mock.calls[0][0].operation
     expect(operation.action).toBe('update');expect(operation.id).toBe(80)

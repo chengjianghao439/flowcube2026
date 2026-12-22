@@ -84,7 +84,6 @@ const componentLoaders: Record<definitions.RouteComponentKey, RouteComponentLoad
   ReconciliationReceivablePage: () => import('@/pages/reports/reconciliation-receivable'),
   ProfitAnalysisPage: () => import('@/pages/reports/profit-analysis'),
   KpiPage: () => import('@/pages/reports/kpi'),
-  ReplenishmentPage: () => import('@/pages/reports/replenishment'),
   InventoryAgingPage: () => import('@/pages/reports/inventory-aging'),
   WavePerformancePage: () => import('@/pages/reports/wave-performance'),
   PdaAnomalyPage: () => import('@/pages/reports/pda-anomaly'),

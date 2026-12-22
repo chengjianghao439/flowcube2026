@@ -25,6 +25,6 @@ export function TableColumnResizeHandle<T extends object>({ column: col, layout 
     }}
     className="group/resize absolute inset-y-0 right-0 z-30 flex w-3 cursor-col-resize items-center justify-end touch-none hover:bg-primary/10 focus-visible:outline-none focus-visible:bg-primary/10 data-[resizing=true]:bg-primary/15"
   >
-    <span className="pointer-events-none h-full w-px bg-border group-hover/resize:w-0.5 group-hover/resize:bg-primary group-focus-visible/resize:w-0.5 group-focus-visible/resize:bg-primary group-data-[resizing=true]/resize:w-0.5 group-data-[resizing=true]/resize:bg-primary" />
+    <span className="pointer-events-none h-3.5 w-px rounded-full bg-border/75 transition-all group-hover/resize:h-full group-hover/resize:w-0.5 group-hover/resize:bg-primary group-focus-visible/resize:h-full group-focus-visible/resize:w-0.5 group-focus-visible/resize:bg-primary group-data-[resizing=true]/resize:h-full group-data-[resizing=true]/resize:w-0.5 group-data-[resizing=true]/resize:bg-primary" />
   </button>
 }
