@@ -2,7 +2,7 @@ import { useWorkspaceSearchParams } from '@/hooks/useWorkspaceSearchParams'
 import { money } from '@/lib/format'
 import { PURCHASE_STATUS_NAME } from '@/generated/status'
 import { OrderStatusFilter } from '@/components/shared/OrderStatusFilter'
-import { useEffect, useId, useMemo, useState } from 'react'
+import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { QueryChips } from '@/components/shared/QueryChips'
 import PageHeader from '@/components/shared/PageHeader'
@@ -26,6 +26,10 @@ import { downloadExport } from '@/lib/exportDownload'
 import { formatDisplayDateTime, formatDisplayDate, todayYmd, defaultRangeYmds } from '@/lib/dateTime'
 import { useWorkspaceStore } from '@/store/workspaceStore'
 import { toast } from '@/lib/toast'
+import { createInboundTaskApi } from '@/api/inbound-tasks'
+import { createRequestKey } from '@/lib/requestKey'
+import { isUncertainError } from '@/components/shared/payments/useIdempotentSubmit'
+import { queryClient } from '@/lib/queryClient'
 import { readStringParam, upsertSearchParams } from '@/lib/urlSearchParams'
 import PurchaseQueryDialog, { type PurchaseQueryValues } from './PurchaseQueryDialog'
 import type { PurchaseOrder } from '@/types/purchase'
@@ -125,7 +129,33 @@ export default function PurchasePage() {
   const canCreate = can(PERMISSIONS.PURCHASE_ORDER_CREATE)
   const canConfirm = can(PERMISSIONS.PURCHASE_ORDER_CONFIRM)
   const canCancel = can(PERMISSIONS.PURCHASE_ORDER_CANCEL)
+  const canCreateInbound = can(PERMISSIONS.INBOUND_ORDER_CREATE)
+  const [creatingInboundId, setCreatingInboundId] = useState<number | null>(null)
+  const inboundReqRef = useRef<{ poId: number; key: string } | null>(null)
   const { data: printDetail } = usePurchaseDetail(printId || 0)
+
+  async function handleQuickCreateInbound(order: PurchaseOrder) {
+    if (creatingInboundId != null) return
+    setCreatingInboundId(order.id)
+    const requestKey = inboundReqRef.current?.poId === order.id
+      ? inboundReqRef.current.key
+      : createRequestKey('inbound-from-po')
+    inboundReqRef.current = { poId: order.id, key: requestKey }
+    try {
+      const res = await createInboundTaskApi({ poId: order.id }, undefined, requestKey)
+      inboundReqRef.current = null
+      toast.success(`已创建收货订单 ${res.taskNo}`)
+      void queryClient.invalidateQueries({ queryKey: ['purchase'] })
+      void queryClient.invalidateQueries({ queryKey: ['inbound-tasks'] })
+      const path = `/inbound-tasks/${res.taskId}`
+      addTab({ key: path, path, title: res.taskNo })
+      navigate(path)
+    } catch (err) {
+      if (!isUncertainError(err)) inboundReqRef.current = null
+    } finally {
+      setCreatingInboundId(null)
+    }
+  }
 
   function updateParams(updates: Record<string, string | number | null | undefined>) {
     setSearchParams(upsertSearchParams(searchParams, updates))
@@ -231,6 +261,38 @@ export default function PurchasePage() {
       key: 'status', title: '状态', width: 100, minWidth: 100,
       render: (v, row) => <StatusBadge type="purchase" status={v as number} aria-label={(row as PurchaseOrder).statusName} />
     },
+    {
+      key: 'receiptProgress', title: '收货进度', width: 96, minWidth: 92, noWrap: true,
+      render: (_, row) => {
+        const po = row as PurchaseOrder
+        const ordered = Number(po.totalOrderedQty ?? 0)
+        const assigned = Number(po.totalAssignedQty ?? 0)
+        const received = Number(po.totalReceivedQty ?? 0)
+        const putaway = Number(po.totalPutawayQty ?? 0)
+        const avail = Number(po.availableToCreateQty ?? 0)
+        if (po.status === 1 || po.status === 4 || po.status === 5 || ordered <= 0) {
+          return <span className="text-muted-foreground">—</span>
+        }
+        if (po.status === 3) {
+          return po.closedReason === 'short_close'
+            ? <span className="text-xs font-medium text-muted-foreground">短装结案</span>
+            : <span className="text-xs font-medium text-success-ink">全部入库</span>
+        }
+        if (putaway >= ordered) {
+          return <span className="text-xs font-medium text-success-ink">全部入库</span>
+        }
+        if (received >= ordered) {
+          return <span className="text-xs font-medium text-info-ink">待上架</span>
+        }
+        if (received > 0 || putaway > 0) {
+          return <span className="text-xs font-medium text-info-ink">部分收货</span>
+        }
+        if (assigned > 0) {
+          return <span className="text-xs font-medium text-info-ink">{avail > 0 ? '部分建单' : '已建收货'}</span>
+        }
+        return <span className="text-xs font-medium text-warning-ink">待建收货</span>
+      },
+    },
     { key: 'totalAmount', title: '金额', width: 108, minWidth: 108, noWrap: true, align: 'right', render: (v) => <span className="font-medium tabular-nums">{money(Number(v))}</span> },
     {
       key: 'expectedDate', title: '预计到货日', width: 104, minWidth: 104, noWrap: true,
@@ -279,8 +341,19 @@ export default function PurchasePage() {
               }] : []),
               ...(r.status === 1 && canConfirm ? [{
                 label: '提交',
-                onClick: () => confirm.mutate(r.id),
+                afterMenuClose: true,
+                onClick: () => openConfirm(
+                  '提交采购单',
+                  `确认提交采购单 ${r.orderNo}？提交后将锁定草稿，按审批规则进入待审批或已提交状态。`,
+                  () => confirm.mutate(r.id, { onSettled: closeConfirm }),
+                  { confirmText: '确认提交' },
+                ),
                 disabled: confirm.isPending,
+              }] : []),
+              ...(r.status === 2 && canCreateInbound && (r.availableToCreateQty ?? 0) > 0 ? [{
+                label: creatingInboundId === r.id ? '创建收货单中…' : '新建收货订单',
+                onClick: () => { void handleQuickCreateInbound(r) },
+                disabled: creatingInboundId != null,
               }] : []),
               {
                 label: '打印',
@@ -410,7 +483,6 @@ export default function PurchasePage() {
         virtualized
         fluid
         scrollLabel="采购订单表格"
-        pinOrderEdges
         columnStorageKey="purchase:status-v3"
       />}
 

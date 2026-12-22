@@ -10,13 +10,13 @@ import { collectOrderIssues } from '@/lib/orderEntry'
 import { focusOrderEntryField } from '@/lib/orderEntryNavigation'
 import { useGridKeyboardNav } from '@/hooks/useGridKeyboardNav'
 import { OrderDetailSections } from '@/components/shared/OrderDetailSections'
+import { OrderEntrySummaryBar } from '@/components/shared/OrderEntrySummaryBar'
 import { PurchaseProductIdentity } from './PurchaseProductIdentity'
 import { PurchaseEntryTable } from './PurchaseEntryTable'
 import { useSupplierPriceHistory } from './useSupplierPriceHistory'
 import { CustomerPriceHistoryHint, type PriceHistoryHintItem } from '@/pages/sale/form/components/CustomerPriceHistoryHint'
 import { useProductQtyPolicies } from '@/hooks/useProductQtyPolicies'
 import { PurchaseQuantitySummary } from './PurchaseQuantitySummary'
-import { PurchaseOrderOverview } from './PurchaseOrderOverview'
 import { OrderFact, OrderFacts } from '@/components/shared/OrderFacts'
 import { groupPurchaseQuantities, purchaseDraftLineAmount, restorePurchaseEntryPrice, summarizePurchaseDraft } from './purchaseSummary'
 import { usePurchaseEditEntry } from './usePurchaseEditEntry'
@@ -39,9 +39,9 @@ import { useNavigate } from 'react-router-dom'
 import { getFulfillment, type PurchaseFulfillmentImpact } from '@/api/fulfillment'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import type { CreatePurchaseDemandLinkInput } from '@/types/purchase'
-import { Loader2, Plus, Save } from 'lucide-react'
+import { Loader2, Trash2 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
-import { EditModeBadge, UnsavedBadge } from '@/components/shared/EditModeBadge'
+import { UnsavedBadge } from '@/components/shared/EditModeBadge'
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -472,18 +472,18 @@ function FormView({ closeTab, tabPath, editOrder, copyOrder, onSaved, paused = f
     const productError = issues.get(`item-${item._key}-product`)
     const productErrorId = fieldId(`item-${item._key}-product-error`)
     const baseQty = !quantityError && item.entryUnit && item.entryUnit !== item.unit ? baseQtyOf(item) : null
-    return <tr key={item._key} className="border-b border-border/40">
+    return <tr key={item._key} className="border-b border-border/40 transition-colors hover:bg-muted/20">
       <td><PurchaseProductIdentity item={item} name={<button type="button" data-entry-field={`item-${item._key}-product`}
         aria-invalid={!!productError} aria-describedby={productError ? productErrorId : undefined}
         onClick={() => { setFinderItemKey(item._key); setFinderOpen(true) }}
         className="max-w-full text-left font-medium text-foreground underline-offset-2 hover:text-primary hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring [overflow-wrap:anywhere]">{item.productName || '选择商品'}</button>} />
         <OrderFieldError id={productErrorId} className="mt-1">{productError}</OrderFieldError>
       </td>
-      <td><Input type="text" inputMode={item.allowDecimal ? 'decimal' : 'numeric'} data-entry-input data-entry-field={`item-${item._key}-quantity`} data-grid-row={rowIndex} data-grid-col="quantity"
+      <td className="text-right"><Input type="text" inputMode={item.allowDecimal ? 'decimal' : 'numeric'} data-entry-input data-entry-field={`item-${item._key}-quantity`} data-grid-row={rowIndex} data-grid-col="quantity"
         aria-label={`${item.productName}数量`} aria-invalid={!!quantityError} aria-describedby={quantityError ? quantityErrorId : undefined}
         value={item.quantityInput} onChange={e => updateItem(item._key, 'quantityInput', e.target.value)}
-        className={cn(EDIT_CELL_CLASS, 'text-right tabular-nums', quantityError && 'border-destructive/60 bg-destructive/5')} />
-        <OrderFieldError id={quantityErrorId} className="mt-1">{quantityError}</OrderFieldError>
+        className={cn(EDIT_CELL_CLASS, 'ml-auto max-w-24 text-right tabular-nums', quantityError && 'border-destructive/60 bg-destructive/5')} />
+        <OrderFieldError id={quantityErrorId} className="mt-1 text-right">{quantityError}</OrderFieldError>
         {!quantityError && item.entryUnit && item.entryUnit !== item.unit && <div className="mt-0.5 text-right text-xs text-muted-foreground tabular-nums">{baseQty == null ? '换算待确认' : `= ${qty(baseQty)} ${item.unit}`}</div>}
       </td>
       <td>{item.units?.some(u => !u.isBase)
@@ -501,25 +501,37 @@ function FormView({ closeTab, tabPath, editOrder, copyOrder, onSaved, paused = f
           onSelect={(_price, historyItem) => handleSelectHistoryPrice(item, historyItem)}
         />
       </td>
-      <td><Input type="number" min="0" step="0.0001" data-entry-input data-entry-field={`item-${item._key}-price`} data-grid-row={rowIndex} data-grid-col="price"
+      <td className="text-right"><Input type="number" min="0" step="0.0001" data-entry-input data-entry-field={`item-${item._key}-price`} data-grid-row={rowIndex} data-grid-col="price"
         aria-label={`${item.productName}单价`} aria-invalid={!!priceError} aria-describedby={priceError ? priceErrorId : undefined}
-        value={Number.isFinite(item.unitPrice) ? item.unitPrice : ''} onChange={e => updateItem(item._key, 'unitPrice', e.target.value === '' ? Number.NaN : +e.target.value)} className={cn(EDIT_CELL_CLASS, 'text-right tabular-nums', priceError && 'border-destructive/60 bg-destructive/5')} />
-        <OrderFieldError id={priceErrorId} className="mt-1">{priceError}</OrderFieldError>
+        value={Number.isFinite(item.unitPrice) ? item.unitPrice : ''} onChange={e => updateItem(item._key, 'unitPrice', e.target.value === '' ? Number.NaN : +e.target.value)} className={cn(EDIT_CELL_CLASS, 'ml-auto max-w-28 text-right tabular-nums', priceError && 'border-destructive/60 bg-destructive/5')} />
+        <OrderFieldError id={priceErrorId} className="mt-1 text-right">{priceError}</OrderFieldError>
         {item.priceWarning && <p role="alert" className="mt-1 text-xs text-warning-ink">{item.priceWarning}；原行金额 {money(item.originalAmount)}</p>}
         {changedRate && <p role="alert" className="mt-1 text-xs text-warning-ink">换算已变化：当前 1 {item.entryUnit} = {currentRate} {item.unit}，保存按当前换算。</p>}
         {item.unitReadFailed && item.entryUnit !== item.unit && <p role="alert" className="mt-1 text-xs text-warning-ink">当前单位资料读取失败，请核对换算后再保存。</p>}
       </td>
       <td className="text-right font-medium tabular-nums">{money(purchaseDraftLineAmount(item.quantity, item.unitPrice))}</td>
-      <td className="text-center"><Button type="button" size="sm" variant="ghost" aria-label="删除该行商品" className="h-8 w-8 p-0 text-muted-foreground hover:text-destructive-ink" onClick={() => removeItem(item._key)}>✕</Button></td>
+      <td>
+        <Input
+          data-grid-row={rowIndex}
+          data-grid-col="remark"
+          aria-label={`${item.productName || '商品'}备注`}
+          maxLength={200}
+          value={item.remark}
+          placeholder="选填"
+          onChange={e => updateItem(item._key, 'remark', e.target.value)}
+          className="w-full text-sm"
+        />
+      </td>
+      <td className="text-center"><Button type="button" size="sm" variant="ghost" aria-label="删除该行商品" className="h-7 w-7 rounded-md p-0 text-muted-foreground/70 hover:bg-destructive/10 hover:text-destructive-ink" onClick={() => removeItem(item._key)}><Trash2 className="h-4 w-4" aria-hidden="true" /></Button></td>
     </tr>
   }
 
   return (
     <div ref={entryRef} data-order-entry onKeyDown={handleEntryKeyDown} className="desktop-purchase-form desktop-entry-controls flex min-w-0 flex-col gap-3">
       <ActionBar
-        title={isEdit ? '编辑采购单' : '新建采购单'}
+        title={isEdit ? `${editOrder.orderNo} · 编辑` : '新建采购单'}
         description="填写供应商、仓库与采购明细。"
-        subtitle={isEdit || isDirty ? <>{isEdit && <EditModeBadge />}<UnsavedBadge show={isDirty} /></> : undefined}
+        subtitle={<UnsavedBadge show={isDirty} />}
         rightActions={
           <>
             <Button variant="outline" disabled={submitting || submitLocked} onClick={() => requestLeave(() => isEdit ? onSaved?.() : closeTab())}>
@@ -532,17 +544,14 @@ function FormView({ closeTab, tabPath, editOrder, copyOrder, onSaved, paused = f
                   保存中…
                 </>
               ) : (
-                <>
-                  <Save className="h-4 w-4" />
-                  {isEdit ? '保存修改' : '保存草稿'}
-                </>
+                isEdit ? '保存修改' : '保存草稿'
               )}
             </Button>
           </>
         }
       />
 
-      <SectionCard title="订单信息" compact>
+      <SectionCard title="订单信息" compact contentClassName="px-4 py-3 [&_label]:text-xs [&_label]:font-medium [&_label]:text-foreground">
         <div className="grid grid-cols-1 items-start gap-4 sm:grid-cols-2 lg:grid-cols-4 [&>*]:min-w-0">
           <div data-entry-field="party" className="space-y-1.5">
             <Label htmlFor={fieldId('supplier')}>供应商 *</Label>
@@ -597,14 +606,14 @@ function FormView({ closeTab, tabPath, editOrder, copyOrder, onSaved, paused = f
           </div>
           <div className="space-y-1.5 sm:col-span-2 lg:col-span-4">
             <div className="flex flex-wrap items-center gap-3">
-              <label className="inline-flex cursor-pointer items-center gap-2 text-sm">
+              <label className="inline-flex cursor-pointer items-center gap-2">
                 <input
                   type="checkbox"
                   checked={taxIncluded}
                   onChange={e => setTaxIncluded(e.target.checked)}
                   className="h-4 w-4 accent-primary"
                 />
-                <span>采购报价含进项税</span>
+                <span className="text-sm font-normal">采购报价含进项税</span>
               </label>
               {taxIncluded && (
                 <div className="flex items-center gap-2">
@@ -650,30 +659,44 @@ function FormView({ closeTab, tabPath, editOrder, copyOrder, onSaved, paused = f
       <SectionCard
         title="商品明细"
         compact
+        noPadding
         actions={
           <div className="flex flex-wrap items-center gap-2">
             <OrderFieldError id={fieldId('add-error')}>{addError}</OrderFieldError>
             <Button data-entry-add data-entry-field="add" type="button" size="sm" variant="outline" onClick={addItem}
-              aria-describedby={addError ? fieldId('add-error') : undefined} className="gap-1.5">
-              <Plus className="h-4 w-4" />
+              aria-describedby={addError ? fieldId('add-error') : undefined}>
               添加商品
             </Button>
           </div>
         }
+        footer={
+          <OrderEntrySummaryBar
+            embedded
+            rowCount={items.length}
+            note={
+              <>
+                {summary.invalidLineCount > 0 && <span className="text-xs text-warning-ink">金额仅含有效明细</span>}
+                {parsedItems.some(it => it.productId > 0 && Number.isFinite(it.quantity) && it.quantity > 0 && baseQtyOf(it) == null) && (
+                  <span className="text-xs text-warning-ink">含换算待确认行</span>
+                )}
+              </>
+            }
+            totalLabel="采购金额"
+            totalValue={money(summary.amount)}
+          />
+        }
       >
-        {items.length === 0 ? <p className="py-6 text-center text-sm text-muted-foreground">暂无商品明细</p> : <>
+        {items.length === 0 ? (
+          <div className="flex min-h-32 items-center justify-center px-4 py-6 text-sm text-muted-foreground">尚未添加商品</div>
+        ) : (
           <TableScrollArea aria-label="采购商品录入" className="overflow-x-auto" data-table-scroll onKeyDown={handleGridKeyDown}>
             <PurchaseEntryTable rowCount={items.length + 1} stickyHeader={items.length >= VIRTUAL_TABLE_THRESHOLD}>
               {items.length >= VIRTUAL_TABLE_THRESHOLD
-                ? <VirtualTableBody data={parsedItems} columns={7} getRowKey={rowKey} renderRow={renderItem} onScrollToIndexReady={registerScroll} />
+                ? <VirtualTableBody data={parsedItems} columns={8} getRowKey={rowKey} renderRow={renderItem} onScrollToIndexReady={registerScroll} />
                 : <tbody>{parsedItems.map((item, idx) => renderItem(item, idx))}</tbody>}
             </PurchaseEntryTable>
           </TableScrollArea>
-          <div className="desktop-order-total flex flex-wrap items-center justify-between gap-3 border-t border-border px-3 py-2 text-sm">
-            <div className="min-w-0 space-y-1"><p className="text-muted-body">商品明细：{items.length} 行{summary.invalidLineCount > 0 && <span className="ml-2 text-warning-ink">金额仅含有效明细</span>}</p><PurchaseQuantitySummary groups={summary.quantityGroups} /></div>
-            <p className="tabular-nums"><span className="mr-3 text-muted-foreground">采购金额</span><strong>{money(summary.amount)}</strong></p>
-          </div>
-        </>}
+        )}
       </SectionCard>
 
       <ProductFinder
@@ -954,7 +977,6 @@ function DetailView({ purchaseId, closeTab, tabPath }: { purchaseId: number; clo
         }
       />
 
-      <PurchaseOrderOverview order={order} />
       <OrderDetailSections type="purchase" id={order.id}>
       <SectionCard title="基础信息" compact contentClassName="p-3">
         <OrderFacts>

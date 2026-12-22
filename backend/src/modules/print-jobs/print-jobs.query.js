@@ -48,7 +48,7 @@ async function listJobsByIds(ids, { includeAckToken = false } = {}) {
   const uniq = [...new Set(ids.map(Number).filter((n) => Number.isFinite(n) && n > 0))]
   if (!uniq.length) return []
   const [rows] = await pool.query(
-    `SELECT j.*, p.code AS printer_code, p.name AS printer_name
+    `SELECT j.*, p.code AS printer_code, p.name AS printer_name, p.print_mode AS printer_print_mode
      FROM print_jobs j
      LEFT JOIN printers p ON p.id = j.printer_id
      WHERE j.id IN (${uniq.map(() => '?').join(',')})

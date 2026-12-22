@@ -343,12 +343,20 @@ async function confirmSplitBarcode(req, res, next) {
 
 async function replenishment(req, res, next) {
   try {
+    const mode = req.query.mode === 'unified' ? 'unified' : 'replenishment'
+    const source = ['all', 'replenishment', 'forecast'].includes(req.query.source) ? req.query.source : 'all'
     const result = await svc.getReplenishment({
-      page:        +req.query.page     || 1,
-      pageSize:    +req.query.pageSize  || 20,
-      keyword:      req.query.keyword   || '',
-      warehouseId:  req.query.warehouseId ? +req.query.warehouseId : null,
-      categoryId:   req.query.categoryId  ? +req.query.categoryId  : null,
+      page:           +req.query.page     || 1,
+      pageSize:       +req.query.pageSize || 20,
+      keyword:         req.query.keyword  || '',
+      productId:       req.query.productId   ? +req.query.productId   : null,
+      warehouseId:     req.query.warehouseId ? +req.query.warehouseId : null,
+      categoryId:      req.query.categoryId  ? +req.query.categoryId  : null,
+      mode,
+      source,
+      window:          req.query.window ? +req.query.window : undefined,
+      horizon:         req.query.horizon ? +req.query.horizon : undefined,
+      forecastMethod:  req.query.forecastMethod === 'wma' ? 'wma' : 'sma',
       scopeWarehouseIds: req.user?.warehouseIds ?? null,
     })
     return successResponse(res, result, '查询成功')

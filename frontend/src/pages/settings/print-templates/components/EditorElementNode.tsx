@@ -197,7 +197,6 @@ export function ElementNode({ el, selected, preview, previewData, previewItems, 
     content = showData
       ? <span
           className={!isLabel && el.type === 'title' ? 'font-semibold text-neutral-900' : 'text-neutral-900'}
-          style={isLabel ? { fontFamily: "'Courier New', monospace" } : undefined}
         >
           {isLabel ? labelText(el, previewData) : isDocTitle ? documentTitle(el, previewData) : (
             <>

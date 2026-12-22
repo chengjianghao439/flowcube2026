@@ -7,8 +7,6 @@ import SalePage from './index'
 const state = vi.hoisted(() => ({ value: {} as Record<string, unknown> }))
 vi.mock('@/hooks/useSale', () => ({ useSaleList: () => state.value, useCancelSale: () => ({ isPending: false }), useDeleteSale: () => ({ isPending: false }) }))
 vi.mock('./SaleQueryDialog', () => ({ default: () => null }))
-vi.mock('./components/ReserveAllocationDialog', () => ({ default: () => null }))
-vi.mock('./components/StockShortageDialog', () => ({ default: () => null }))
 vi.mock('@/components/shared/DataTable', () => ({ default: () => <div>订单表格</div> }))
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
 test('sale collection limit is explicit, while an unread total is not shown as zero', () => {

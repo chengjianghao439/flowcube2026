@@ -29,6 +29,14 @@ vi.mock('@/components/finder', () => ({
     <button onClick={() => { onConfirm({ id: 2, name: '手工商品', code: 'M', unit: '件', salePrice: 4, costPrice: 4 }); onClose() }}>选手工商品</button>
     <button onClick={onClose}>取消选品</button>
   </> : null,
+  PurchaseSourceOrderFinder: ({ open, onConfirm, onClose }: { open: boolean; onConfirm: (v: unknown) => void; onClose: () => void }) => open ? <>
+    <button onClick={() => { onConfirm({ id: 81, orderNo: 'O81', supplierId: 1, supplierName: '原供应商', warehouseId: 1, warehouseName: '仓一', status: 3, statusName: '已完成', totalAmount: 80, returnableLineCount: 1, createdAt: '2026-10-01' }); onClose() }}>选原采购单 O81</button>
+    <button onClick={onClose}>取消选单</button>
+  </> : null,
+  SaleSourceOrderFinder: ({ open, onConfirm, onClose }: { open: boolean; onConfirm: (v: unknown) => void; onClose: () => void }) => open ? <>
+    <button onClick={() => { onConfirm({ id: 81, orderNo: 'O81', customerId: 1, customerName: '原客户', warehouseId: 1, warehouseName: '仓一', status: 4, statusName: '已出库', totalAmount: 80, returnableLineCount: 1, createdAt: '2026-10-01' }); onClose() }}>选原销售单 O81</button>
+    <button onClick={onClose}>取消选单</button>
+  </> : null,
 }))
 vi.mock('@/api/transfer', () => ({ getTransferDetailApi: mocks.detail, createTransferApi: vi.fn(), updateTransferApi: mocks.updateTransfer, confirmTransferApi: vi.fn(), cancelTransferApi: vi.fn() }))
 vi.mock('@/components/shared/WarehouseSelect', () => ({ WarehouseSelect: ({ onChange, disabled }: { onChange: (id: number, name: string) => void; disabled: boolean }) => <button disabled={disabled} onClick={() => onChange(2, '手工仓')}>选手工仓</button> }))
@@ -62,8 +70,19 @@ afterEach(() => {
 async function flush() { await act(async () => { await new Promise(r => setTimeout(r, 5)) }) }
 async function change(input: HTMLInputElement, value: string) { await act(async () => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, value); input.dispatchEvent(new Event('input', { bubbles: true })) }) }
 async function click(host: HTMLElement, label: string) {
-  const button = [...host.querySelectorAll('button')].find(b => b.textContent?.trim() === label)
+  const button = [...host.querySelectorAll('button')].find(b => b.textContent?.trim() === label || b.getAttribute('aria-label') === label)
   expect(button, label).toBeTruthy(); await act(async () => button!.click()); await flush()
+}
+function sourceControl(host: HTMLElement): HTMLElement {
+  return host.querySelector<HTMLButtonElement>('[data-entry-field="source"] button.fc-picker-trigger')!
+}
+function sourceValue(host: HTMLElement, kind: string): string {
+  const placeholder = kind === 'sale' ? '点击选择原销售单…' : '点击选择原采购单…'
+  const text = sourceControl(host).textContent?.trim() ?? ''
+  return text === placeholder ? '' : text.replace(/（载入中…）$/, '')
+}
+async function clickSourceClear(host: HTMLElement) {
+  await click(host, '清除选择')
 }
 async function page(kind: string, path: string, run: (host: HTMLElement, rerender: (path: string) => Promise<void>) => Promise<void>, direct = false) {
   const host = document.createElement('div'); document.body.append(host)
@@ -78,12 +97,20 @@ async function page(kind: string, path: string, run: (host: HTMLElement, rerende
 test.each(['sale', 'purchase', 'transfer'])('%s 取消新增选品不改明细或脏状态，取消换品保留已选行和数量', async kind => {
   const route = kind === 'transfer' ? '/transfer/new' : `/returns/${kind}/new`
   await page(kind, route, async host => {
-    const openFinder = () => click(host, kind === 'transfer' ? '添加商品' : '+ 添加商品')
+    const openFinder = () => click(host, '添加商品')
     const quantity = () => host.querySelector<HTMLInputElement>('input[placeholder="数量"]')
+    if (kind === 'purchase') {
+      await click(host, '点击选择供应商…')
+      await click(host, '选手工供应商')
+    } else if (kind === 'sale') {
+      await click(host, '点击选择客户…')
+      await click(host, '选手工客户')
+    }
     const original = host.textContent
+    const dirtyBeforeOpen = useDirtyGuardStore.getState().isTabDirty(route)
     await openFinder()
     expect(quantity()).toBeNull()
-    expect(useDirtyGuardStore.getState().isTabDirty(route)).toBe(false)
+    expect(useDirtyGuardStore.getState().isTabDirty(route)).toBe(dirtyBeforeOpen)
     await click(host, '取消选品')
     expect(host.textContent).toBe(original)
     await openFinder()
@@ -91,8 +118,8 @@ test.each(['sale', 'purchase', 'transfer'])('%s 取消新增选品不改明细�
     expect(host.querySelectorAll('input[placeholder="数量"]')).toHaveLength(1)
     expect(quantity()?.value).toBe('1')
     expect(useDirtyGuardStore.getState().isTabDirty(route)).toBe(true)
-    const table = quantity()!.closest('table')!
-    expect(table.closest('.desktop-section-body')?.querySelector('.desktop-order-total')?.textContent).toContain('1')
+    const summary = host.querySelector('[role="group"][aria-label="金额汇总"], [role="group"][aria-label="明细汇总"]')
+    expect(summary?.textContent).toContain('1 行')
     await change(quantity()!, '3')
     await click(host, '手工商品')
     await click(host, '取消选品')
@@ -201,11 +228,11 @@ test.each(['sale', 'purchase'])('%s source API id/no mismatches and failures nev
     mocks[kind as 'sale'].mockResolvedValueOnce(response)
     await page(kind, pathFor(kind), async host => {
       expect(host.textContent).toContain('来源身份不符'); expect(host.textContent).not.toContain('停用历史商品')
-      expect((host.querySelector('input[placeholder="输入原单号"]') as HTMLInputElement).value).toBe('O80')
+      expect(sourceValue(host, kind)).toBe('O80')
     })
   }
   mocks[kind as 'sale'].mockRejectedValueOnce(new Error('来源失败夹具'))
-  await page(kind, pathFor(kind), async host => { expect(host.textContent).toContain('来源失败夹具'); expect((host.querySelector('input[placeholder="输入原单号"]') as HTMLInputElement).value).toBe('O80') })
+  await page(kind, pathFor(kind), async host => { expect(host.textContent).toContain('来源失败夹具'); expect(sourceValue(host, kind)).toBe('O80') })
 })
 test.each(['sale', 'purchase'])('%s zero remaining comes from source API and cannot create', async kind => {
   mocks[kind as 'sale'].mockResolvedValueOnce({ ...source, items: [{ ...line, remainingQty: 0 }] })
@@ -241,19 +268,23 @@ test.each(['sale', 'purchase'])('%s late source response after clear, order swit
     mocks[kind as 'sale'].mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
     await page(kind, pathFor(kind), async host => {
       if (scenario === 'unmount') return
-      if (scenario === 'clear') await click(host, '清除')
+      if (scenario === 'clear') await clickSourceClear(host)
       if (scenario === 'switch') {
-        await click(host, '清除')
-        await change(host.querySelector('input[placeholder="输入原单号"]')!, 'O81')
+        await clickSourceClear(host)
         mocks[kind as 'sale'].mockResolvedValueOnce({ ...source, id: 81, orderNo: 'O81', items: [{ ...line, productName: '另一原商品' }] })
-        await click(host, '载入')
+        await click(host, kind === 'sale' ? '点击选择原销售单…' : '点击选择原采购单…')
+        await click(host, kind === 'sale' ? '选原销售单 O81' : '选原采购单 O81')
       }
       if (scenario === 'account') useAuthStore.setState({ sessionGeneration: useAuthStore.getState().sessionGeneration + 1 })
       if (scenario === 'server') setApiClientBaseURL('/b')
       await act(async () => finish(source)); await flush()
       expect(host.textContent).not.toContain('停用历史商品')
-      if (scenario === 'switch') expect(host.textContent).toContain('另一原商品')
-      if (scenario === 'clear') { expect((host.querySelector('input[placeholder="输入原单号"]') as HTMLInputElement).value).toBe(''); await flush(); expect(mocks[kind as 'sale'].mock.calls.filter(c => c[0] === 'O80')).toHaveLength(1) }
+      if (scenario === 'switch') {
+        expect(host.textContent).toContain(kind === 'sale' ? '已关联原销售单 O81' : '已关联原采购单 O81')
+        await click(host, '添加商品')
+        expect(document.body.textContent).toContain('另一原商品')
+      }
+      if (scenario === 'clear') { expect(sourceValue(host, kind)).toBe(''); await flush(); expect(mocks[kind as 'sale'].mock.calls.filter(c => c[0] === 'O80')).toHaveLength(1) }
     })
     if (scenario === 'unmount') { await act(async () => finish(source)); await flush() }
   }
@@ -317,7 +348,14 @@ test('kit auto source reads actual dispatch but never selects components; same k
 test.each(['sale', 'purchase'])('%s pending automatic source cannot overwrite added manual product and quantity', async kind => {
   let finish!: (value: unknown) => void; mocks[kind as 'sale'].mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
   await page(kind, pathFor(kind), async host => {
-    await click(host, '+ 添加商品'); await click(host, '选手工商品')
+    if (kind === 'purchase') {
+      await click(host, '点击选择供应商…')
+      await click(host, '选手工供应商')
+    } else if (kind === 'sale') {
+      await click(host, '点击选择客户…')
+      await click(host, '选手工客户')
+    }
+    await click(host, '添加商品'); await click(host, '选手工商品')
     await change(host.querySelector('input[placeholder="数量"]')!, '3')
     await act(async () => finish(source)); await flush()
     expect(host.textContent).toContain('手工商品'); expect(host.textContent).not.toContain('停用历史商品')
@@ -356,7 +394,7 @@ test('ordinary sales creation keeps source input frozen until original request f
   let finish!: (value: unknown) => void; mocks.create.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
   await page('sale', pathFor('sale'), async host => {
     await click(host, '创建退货单')
-    expect(host.querySelector('input[placeholder="输入原单号"]')!.matches(':disabled')).toBe(true)
+    expect(sourceControl(host).matches(':disabled')).toBe(true)
     await act(async () => finish({ id: 90, returnNo: 'R90' })); await flush()
   })
 })
@@ -374,11 +412,11 @@ test.each(['sale', 'purchase'])('%s carried source identity failure blocks manua
   mocks[kind as 'sale'].mockResolvedValueOnce({ ...source, id: 81 })
   await page(kind, pathFor(kind), async host => {
     await click(host, kind === 'sale' ? '点击选择客户…' : '点击选择供应商…'); await click(host, kind === 'sale' ? '选手工客户' : '选手工供应商')
-    await click(host, '选手工仓'); await click(host, '+ 添加商品'); await click(host, '选手工商品')
+    await click(host, '选手工仓'); await click(host, '添加商品'); await click(host, '选手工商品')
     await click(host, '创建退货单'); expect(mocks.create).not.toHaveBeenCalled()
-    const sourceInput = host.querySelector<HTMLInputElement>('[placeholder="输入原单号"]')!
-    const error = document.getElementById(sourceInput.getAttribute('aria-describedby') ?? '')
-    expect(document.activeElement).toBe(sourceInput)
+    const sourceField = sourceControl(host)
+    const error = document.getElementById(sourceField.getAttribute('aria-describedby') ?? '')
+    expect(document.activeElement).toBe(sourceField)
     expect(error?.getAttribute('role')).toBe('alert')
     expect(error?.textContent).toBe('请先载入并核对原单，或清除来源后按手工退货填写')
     expect(mocks.warning).not.toHaveBeenCalledWith('请先载入并核对原单，或清除来源后按手工退货填写')
@@ -393,9 +431,9 @@ test.each(['sale', 'purchase'])('%s sourceType alone remains an invalid partial 
 
 test.each(['sale', 'purchase'])('%s explicit source clear preserves the legacy manual flow without inventing original id/no', async kind => {
   await page(kind, pathFor(kind), async host => {
-    await click(host, '清除'); expect(host.textContent).toContain('旧系统退货')
+    await clickSourceClear(host); expect(host.textContent).toContain('旧系统退货')
     await click(host, kind === 'sale' ? '点击选择客户…' : '点击选择供应商…'); await click(host, kind === 'sale' ? '选手工客户' : '选手工供应商')
-    await click(host, '选手工仓'); await click(host, '+ 添加商品'); await click(host, '选手工商品')
+    await click(host, '选手工仓'); await click(host, '添加商品'); await click(host, '选手工商品')
     mocks.create.mockRejectedValueOnce({ status: 400 }); await click(host, '创建退货单')
     expect(mocks.create).toHaveBeenCalledTimes(1)
     expect(mocks.create.mock.calls[0][0][`${kind}OrderId`]).toBeUndefined(); expect(mocks.create.mock.calls[0][0][`${kind}OrderNo`]).toBeUndefined()
@@ -403,21 +441,18 @@ test.each(['sale', 'purchase'])('%s explicit source clear preserves the legacy m
   })
 })
 
-test.each(['sale', 'purchase'])('%s carried identity remains mandatory after whitespace or another source number is typed', async kind => {
-  for (const nextNo of ['O80 ', 'O81']) {
-    mocks[kind as 'sale'].mockResolvedValueOnce({ ...source, id: 81 })
-    await page(kind, pathFor(kind), async host => {
-      expect(host.textContent).toContain('来源身份不符')
-      await click(host, kind === 'sale' ? '点击选择客户…' : '点击选择供应商…'); await click(host, kind === 'sale' ? '选手工客户' : '选手工供应商')
-      await click(host, '选手工仓'); await click(host, '+ 添加商品'); await click(host, '选手工商品')
-      await change(host.querySelector('input[placeholder="输入原单号"]')!, nextNo)
-      mocks.create.mockRejectedValueOnce({ status: 400 }); await click(host, '创建退货单')
-      expect(mocks.create).not.toHaveBeenCalled()
-      mocks[kind as 'sale'].mockResolvedValueOnce({ ...source, id: 81, orderNo: nextNo.trim() })
-      await click(host, '载入'); expect(host.textContent).toContain('来源身份不符')
-      await click(host, '创建退货单'); expect(mocks.create).not.toHaveBeenCalled()
-    })
-  }
+test.each(['sale', 'purchase'])('%s carried identity remains mandatory after another source order is chosen', async kind => {
+  mocks[kind as 'sale'].mockResolvedValueOnce({ ...source, id: 81 })
+  await page(kind, pathFor(kind), async host => {
+    expect(host.textContent).toContain('来源身份不符')
+    await click(host, kind === 'sale' ? '点击选择客户…' : '点击选择供应商…'); await click(host, kind === 'sale' ? '选手工客户' : '选手工供应商')
+    await click(host, '选手工仓'); await click(host, '添加商品'); await click(host, '选手工商品')
+    mocks[kind as 'sale'].mockResolvedValueOnce({ ...source, id: 81, orderNo: 'O81' })
+    await act(async () => sourceControl(host).click()); await flush()
+    await click(host, kind === 'sale' ? '选原销售单 O81' : '选原采购单 O81')
+    expect(host.textContent).toContain('来源身份不符')
+    await click(host, '创建退货单'); expect(mocks.create).not.toHaveBeenCalled()
+  })
 })
 test.each([['sale', false, 'response'], ['purchase', false, 'response'], ['sale', true, 'response'], ['sale', false, 'invalidation'], ['purchase', false, 'invalidation'], ['sale', true, 'invalidation']] as const)('%s kit=%s background A creation at %s retains B and records A success without repeat submission', async (kind, kit, timing) => {
   const host = document.createElement('div'); document.body.append(host); const root = createRoot(host)
@@ -441,9 +476,9 @@ test.each([['sale', false, 'response'], ['purchase', false, 'response'], ['sale'
     expect(active().querySelector('input[placeholder="选填"]')).toBe(inputB); expect(inputB.value).toBe('B当前草稿')
     expect(useWorkspaceStore.getState().tabs.some(t => t.path === `/returns/${kind}/90`)).toBe(false)
     await open(a); expect(active().textContent).toContain('R90')
-    const clear = [...active().querySelectorAll('button')].find(button => button.textContent === '清除')!
+    const clear = active().querySelector<HTMLButtonElement>('[data-entry-field="source"] button[aria-label="清除选择"]')!
     expect(clear.matches(':disabled')).toBe(true); await act(async () => clear.click())
-    expect((active().querySelector('input[placeholder="输入原单号"]') as HTMLInputElement).value).toBe('O80')
+    expect(sourceValue(active(), kind)).toBe('O80')
     const create = [...active().querySelectorAll('button')].find(button => button.textContent === '创建退货单')!
     expect(create.disabled).toBe(true); await act(async () => create.click()); expect(mocks.create).toHaveBeenCalledTimes(1)
     expect(mocks.create.mock.calls[0][1]).toBe(originalKey)

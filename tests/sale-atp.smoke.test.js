@@ -78,12 +78,22 @@ async function main() {
     const preview = await http.get(`/api/sale/${saleId}/reserve-preview`, { token })
     const expectedReserveFingerprint = preview.data?.data?.reserveFingerprint
     log.assert('★ 从正式预览读取占库依据', /^[a-f0-9]{64}$/.test(expectedReserveFingerprint ?? ''), `status=${preview.status}`)
+    const previewWh = preview.data?.data?.items?.[0]?.warehouses?.find(w => Number(w.warehouseId) === Number(ctx.warehouse.id))
+    log.assert('★ 预览拆清现货可用与在途可占',
+      previewWh && Number(previewWh.physicalAvailable) === 0 && Number(previewWh.expectedAvailable) === 5 && Number(previewWh.available) === 5 && /^\d{4}-\d{2}-\d{2}$/.test(previewWh.earliestExpectedDate || ''),
+      JSON.stringify(previewWh))
     const json = { expectedReserveFingerprint, items: [{ id: itemId, warehouseId: ctx.warehouse.id, warehouseName: ctx.warehouse.name, qty: 5 }] }
     const rv = await http.post(reservePath, { token, headers, json })
     const replay = await http.post(reservePath, { token, headers, json })
     log.assert('原预览与请求键重放仍可返回原成功', replay.ok, `status=${replay.status}`)
     log.assert('★ 现货 0 也可占库（采购单预计量支撑）', rv.ok,
       `status=${rv.status} ${JSON.stringify(rv.data?.message || '')}`)
+
+    const fulfillment = await http.get(`/api/fulfillment/sale/${saleId}`, { token })
+    const fItem = fulfillment.data?.data?.delivery?.items?.[0]
+    log.assert('★ 查看态履约接口同步返回采购在途与绑定口径',
+      fItem && Number(fItem.expectedQty) === 5 && Number(fItem.physicalAvailable) === 0 && Number(fItem.expectedAvailable) === 0 && Number(fItem.boundQty) === 5 && /^\d{4}-\d{2}-\d{2}$/.test(fItem.boundExpectedDate || ''),
+      JSON.stringify(fItem))
 
     const [bind] = await dbQuery(pool,
       'SELECT COUNT(*) AS n FROM sale_order_expected_bindings WHERE purchase_order_id=? AND released_at IS NULL', [poId])
@@ -104,6 +114,89 @@ async function main() {
 
     const cx2 = await http.post(`/api/purchase/${poId}/cancel`, { token })
     log.assert('★ 解除绑定后采购单可取消', cx2.ok, `status=${cx2.status}`)
+
+    // ── 多仓分仓拆行占库（原子拆行 + 金额按分守恒 + 超可用拦截 + 同仓重复拦截）──
+    const wh2Code = `ATPW${Date.now().toString().slice(-6)}`
+    const [wh2Res] = await pool.query(
+      "INSERT INTO inventory_warehouses (code, name, is_active) VALUES (?, 'ATP分仓测试仓', 1)",
+      [wh2Code],
+    )
+    const wh2Id = Number(wh2Res.insertId)
+    const poSplit1No = `POATPS1${Date.now()}`
+    const poSplit2No = `POATPS2${Date.now()}`
+    const [poS1] = await pool.query(
+      `INSERT INTO purchase_orders (order_no, supplier_id, supplier_name, warehouse_id, warehouse_name, status, operator_id, operator_name, expected_date)
+       VALUES (?, 1, 'Smoke供应商', ?, ?, 2, 1, 'Smoke管理员', DATE_ADD(CURDATE(), INTERVAL 5 DAY))`,
+      [poSplit1No, ctx.warehouse.id, ctx.warehouse.name],
+    )
+    const [poS2] = await pool.query(
+      `INSERT INTO purchase_orders (order_no, supplier_id, supplier_name, warehouse_id, warehouse_name, status, operator_id, operator_name, expected_date)
+       VALUES (?, 1, 'Smoke供应商', ?, 'ATP分仓测试仓', 2, 1, 'Smoke管理员', DATE_ADD(CURDATE(), INTERVAL 6 DAY))`,
+      [poSplit2No, wh2Id],
+    )
+    await pool.query(
+      'INSERT INTO purchase_order_items (order_id, product_id, product_code, product_name, unit, quantity, unit_price, amount) VALUES ? ',
+      [[
+        [Number(poS1.insertId), productId, code, 'ATP测试商品', '个', 5, 10, 50],
+        [Number(poS2.insertId), productId, code, 'ATP测试商品', '个', 4, 10, 40],
+      ]],
+    )
+
+    const sale2Resp = await http.post('/api/sale', {
+      token,
+      json: {
+        customerId: ctx.customer.id, customerName: ctx.customer.name,
+        warehouseId: ctx.warehouse.id, warehouseName: ctx.warehouse.name,
+        items: [{ productId, productCode: code, productName: 'ATP测试商品', unit: '个', quantity: 7, unitPrice: 3.33 }],
+      },
+    })
+    const sale2Id = sale2Resp.data?.data?.id
+    const [item2Row] = await dbQuery(pool, 'SELECT id, amount FROM sale_order_items WHERE order_id=? AND product_id=?', [sale2Id, productId])
+    const item2Id = Number(item2Row.id)
+
+    const dupSplit = await http.post(`/api/sale/${sale2Id}/reserve`, {
+      token,
+      headers: { 'X-Request-Key': randomUUID() },
+      json: {
+        items: [{ id: item2Id, warehouseId: ctx.warehouse.id, warehouseName: ctx.warehouse.name, qty: 3 }],
+        splits: [{ sourceItemId: item2Id, warehouseId: ctx.warehouse.id, warehouseName: ctx.warehouse.name, qty: 4 }],
+      },
+    })
+    log.assert('★ 分仓重复同仓被拒绝', dupSplit.status === 400, `status=${dupSplit.status} ${dupSplit.data?.message || ''}`)
+
+    const overAvailSplit = await http.post(`/api/sale/${sale2Id}/reserve`, {
+      token,
+      headers: { 'X-Request-Key': randomUUID() },
+      json: {
+        items: [{ id: item2Id, warehouseId: ctx.warehouse.id, warehouseName: ctx.warehouse.name, qty: 2 }],
+        splits: [{ sourceItemId: item2Id, warehouseId: wh2Id, warehouseName: 'ATP分仓测试仓', qty: 5 }],
+      },
+    })
+    log.assert('★ 分仓超过目标仓可用库存被拒绝并回滚', overAvailSplit.status === 400 && overAvailSplit.data?.code === 'STOCK_SHORTAGE',
+      `status=${overAvailSplit.status} code=${overAvailSplit.data?.code}`)
+    const rowsAfterRollback = await dbQuery(pool, 'SELECT id FROM sale_order_items WHERE order_id=?', [sale2Id])
+    log.assert('超可用失败后未留下脏拆行', rowsAfterRollback.length === 1, `rows=${rowsAfterRollback.length}`)
+
+    const okSplit = await http.post(`/api/sale/${sale2Id}/reserve`, {
+      token,
+      headers: { 'X-Request-Key': randomUUID() },
+      json: {
+        items: [{ id: item2Id, warehouseId: ctx.warehouse.id, warehouseName: ctx.warehouse.name, qty: 3 }],
+        splits: [{ sourceItemId: item2Id, warehouseId: wh2Id, warehouseName: 'ATP分仓测试仓', qty: 4 }],
+      },
+    })
+    log.assert('★ 多仓分仓拆行占库成功', okSplit.ok, `status=${okSplit.status} ${okSplit.data?.message || ''}`)
+    const splitItems = await dbQuery(pool, 'SELECT warehouse_id, quantity, reserved_qty, amount FROM sale_order_items WHERE order_id=? ORDER BY id', [sale2Id])
+    const totalSplitAmount = Math.round(splitItems.reduce((s, r) => s + Number(r.amount), 0) * 100) / 100
+    log.assert('★ 拆出 2 行且数量与金额按分完全守恒',
+      splitItems.length === 2
+      && Number(splitItems[0].quantity) === 3 && Number(splitItems[0].reserved_qty) === 3
+      && Number(splitItems[1].warehouse_id) === wh2Id && Number(splitItems[1].quantity) === 4 && Number(splitItems[1].reserved_qty) === 4
+      && totalSplitAmount === Number(item2Row.amount),
+      JSON.stringify({ splitItems, origAmount: item2Row.amount, totalSplitAmount }))
+
+    const rl2 = await http.post(`/api/sale/${sale2Id}/release`, { token, json: {} })
+    log.assert('分仓订单释放占库成功', rl2.ok, `status=${rl2.status}`)
   } finally {
     // 清理测试数据（稳妥起见：按唯一 code 定位并清理，失败不阻塞主流程）
     try {
@@ -121,8 +214,10 @@ async function main() {
           await pool.query('DELETE FROM purchase_order_items WHERE order_id=?', [poi.order_id])
           await pool.query('DELETE FROM purchase_orders WHERE id=?', [poi.order_id])
         }
+        await pool.query('DELETE FROM inventory_stock WHERE product_id=?', [p.id])
         await pool.query('DELETE FROM product_items WHERE id=?', [p.id])
       }
+      await pool.query("DELETE FROM inventory_warehouses WHERE code LIKE 'ATPW%'")
     } catch (e) {
       log.assert('清理失败（不阻断）', false, e.message)
     }

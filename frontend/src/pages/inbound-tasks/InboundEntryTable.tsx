@@ -7,12 +7,12 @@ import { focusOrderEntryField } from '@/lib/orderEntryNavigation'
 import type { TableColumn } from '@/types'
 
 const pickerColumns: TableColumn<Record<string, unknown>>[] = [
-  { key: 'product', title: '商品', width: 34, minWidth: 220 },
-  { key: 'quantity', title: '本次数量', width: 15, minWidth: 144, align: 'right' },
-  { key: 'source', title: '采购来源', width: 18, minWidth: 140 },
-  { key: 'warehouse', title: '仓库', width: 9, minWidth: 70 },
-  { key: 'progress', title: '订单 / 已收 / 未收', width: 14, minWidth: 110, align: 'right' },
-  { key: 'price', title: '单价', width: 10, minWidth: 90, align: 'right' },
+  { key: 'product', title: '商品', width: 32, minWidth: 220 },
+  { key: 'quantity', title: '本次数量', width: 15, minWidth: 136, align: 'right' },
+  { key: 'source', title: '采购来源', width: 16, minWidth: 140 },
+  { key: 'warehouse', title: '仓库', width: 11, minWidth: 88 },
+  { key: 'progress', title: '剩余未收', width: 16, minWidth: 132, align: 'right' },
+  { key: 'price', title: '单价', width: 10, minWidth: 88, align: 'right' },
 ]
 const entryColumns: TableColumn<Record<string, unknown>>[] = [
   { key: 'product', title: '商品', width: 40, minWidth: 220 },
@@ -20,7 +20,7 @@ const entryColumns: TableColumn<Record<string, unknown>>[] = [
   { key: 'source', title: '采购来源', width: 18, minWidth: 140 },
   { key: 'warehouse', title: '仓库', width: 10, minWidth: 70 },
   { key: 'price', title: '单价', width: 12, minWidth: 90, align: 'right' },
-  { key: 'actions', title: '操作', width: 8, minWidth: 80, align: 'center' },
+  { key: 'actions', title: '操作', width: 6, minWidth: 80, align: 'center' },
 ]
 
 type RowElement = ReactElement<HTMLAttributes<HTMLTableRowElement> & RefAttributes<HTMLTableRowElement>>
@@ -58,7 +58,7 @@ export function InboundEntryTable<T>({ data, getRowKey, renderRow, picker = fals
   }, [active, cancelFocus, tableRef])
   return <table ref={layout.tableRef} aria-rowcount={data.length + 1} data-inbound-entry-table
     className="isolate table-fixed text-sm [&_td]:px-3 [&_td]:py-2 [&_td]:align-middle [&_td]:[overflow-wrap:anywhere]"
-    style={layout.usesPercent ? { width: '100%', minWidth: layout.percentMinWidth } : { width: layout.tableWidth, minWidth: layout.hasCustomWidths ? 0 : '100%' }}
+    style={layout.usesPercent ? { width: '100%', minWidth: layout.percentMinWidth } : { width: layout.tableWidth, minWidth: '100%' }}
     onKeyDown={event => {
       const input = event.target
       if (!(input instanceof HTMLInputElement) || !['Enter', 'ArrowDown', 'ArrowUp', ...(picker ? ['Tab'] : [])].includes(event.key)) return
@@ -76,7 +76,7 @@ export function InboundEntryTable<T>({ data, getRowKey, renderRow, picker = fals
       requestAnimationFrame(focus)
     }}>
     <colgroup ref={layout.colgroupRef}>{columns.map(col => <col key={String(col.key)} style={{ width: layout.usesPercent ? layout.getPercentColumnWidth(col) : layout.getColumnWidth(col) }} />)}</colgroup>
-    <thead data-resizable className="data-table-header sticky top-0 z-10"><tr>{columns.map(col => <TableColumnHeader key={String(col.key)} column={col} layout={layout} />)}</tr></thead>
+    <thead data-resizable className="data-table-header sticky top-0 z-10"><tr>{columns.map((col, index) => <TableColumnHeader key={String(col.key)} column={col} layout={layout} resizable={index < columns.length - 1} />)}</tr></thead>
     {data.length >= VIRTUAL_TABLE_THRESHOLD ? <VirtualTableBody data={data} columns={columns.length} getRowKey={getRowKey} renderRow={renderRow} preserveFocus onScrollToIndexReady={registerScroll} /> : <tbody>{data.map((row, index) => <Row key={getRowKey(row)} row={renderRow(row, index)} />)}</tbody>}
   </table>
 }

@@ -22,7 +22,7 @@ import { useWorkspaceStore } from '@/store/workspaceStore'
 import { defaultPreviewElements, scaleTemplateElements, hasDocumentContent } from '@/lib/printTemplatePreview'
 import { useDirtyGuard } from '@/hooks/useDirtyGuard'
 import {
-  Save, Eye, EyeOff, Loader2, RotateCcw,
+  Loader2,
   ZoomIn, ZoomOut, Undo2, Redo2, Copy,
   PanelLeft, PanelRight, Table2,
 } from 'lucide-react'
@@ -909,7 +909,7 @@ export default function PrintTemplateEditor() {
     placeholder="模板名称" className="h-9 w-44 text-sm" aria-label="模板名称"
   />
   const saveButton = canManage && <Button type="button" onClick={handleSave} disabled={!canSave} className="gap-1.5">
-    {isPending ? <Loader2 className="size-4 motion-safe:animate-spin" /> : <Save className="size-4" />}
+    {isPending && <Loader2 className="size-4 motion-safe:animate-spin" />}
     {isPending ? '保存中…' : '保存'}
   </Button>
   if (legacyBody !== null) {
@@ -973,10 +973,8 @@ export default function PrintTemplateEditor() {
           {canManage && <Button
             type="button"
             variant="outline"
-            className="gap-1.5"
             onClick={() => { setPreview(p => !p); setSelectedIds([]) }}
           >
-            {preview ? <EyeOff className="size-4" /> : <Eye className="size-4" />}
             {preview ? '退出预览' : '预览'}
           </Button>}
 
@@ -1078,8 +1076,7 @@ export default function PrintTemplateEditor() {
           )}
 
           {canManage && (
-            <Button type="button" variant="outline" size="sm" className="h-9 gap-1.5" onClick={restoreDefaultLayout}>
-              <RotateCcw className="size-3.5" />
+            <Button type="button" variant="outline" size="sm" className="h-9" onClick={restoreDefaultLayout}>
               恢复默认布局
             </Button>
           )}

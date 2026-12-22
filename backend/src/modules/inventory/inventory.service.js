@@ -127,23 +127,47 @@ async function getAvailabilityByProducts({ productIds, scopeWarehouseIds = null,
 
   // 销售占库预览：把「已提交采购单预计到货量」算进可用（ATP）。默认 false ⇒ 其它场景不引入。
   let expByPair = new Map()
+  let boundByPair = new Map()
+  const earliestExpectedByPair = new Map()
   if (includeExpected && rows.length) {
     const pairs = rows.map(r => ({ productId: r.product_id, warehouseId: r.warehouse_id }))
     const exp = await getExpectedStock(pool, pairs)
     expByPair = exp.byPair
+    boundByPair = exp.boundByPair
+    for (const item of exp.items) {
+      if (!(Number(item.burnable) > 0) || !item.expected_date) continue
+      const key = `${Number(item.product_id)}:${Number(item.warehouse_id)}`
+      const ymd = item.expected_date instanceof Date
+        ? `${item.expected_date.getFullYear()}-${String(item.expected_date.getMonth() + 1).padStart(2, '0')}-${String(item.expected_date.getDate()).padStart(2, '0')}`
+        : String(item.expected_date).slice(0, 10)
+      if (/^\d{4}-\d{2}-\d{2}$/.test(ymd) && (!earliestExpectedByPair.has(key) || ymd < earliestExpectedByPair.get(key))) {
+        earliestExpectedByPair.set(key, ymd)
+      }
+    }
   }
 
+  const r2 = n => Math.round(Number(n) * 100) / 100
   return rows.map(r => {
     const key = `${Number(r.product_id)}:${Number(r.warehouse_id)}`
+    const quantity = Number(r.quantity)
+    const reserved = Number(r.reserved)
     const expected = includeExpected ? (expByPair.get(key) ?? 0) : 0
+    const boundExpected = includeExpected ? (boundByPair.get(key) ?? 0) : 0
+    const physicalReserved = Math.max(0, r2(reserved - boundExpected))
+    const physicalAvailable = Math.max(0, r2(quantity - physicalReserved))
+    const expectedAvailable = includeExpected ? Math.max(0, r2(expected - boundExpected)) : 0
     return {
       productId: r.product_id,
       warehouseId: r.warehouse_id,
       warehouseName: r.warehouse_name,
-      quantity: Number(r.quantity),
-      reserved: Number(r.reserved),
+      quantity,
+      reserved,
       expected,
-      available: Math.max(0, Number(r.quantity) + expected - Number(r.reserved)),
+      boundExpected,
+      physicalAvailable,
+      expectedAvailable,
+      earliestExpectedDate: earliestExpectedByPair.get(key) ?? null,
+      available: Math.max(0, r2(quantity + expected - reserved)),
     }
   })
 }
@@ -1635,8 +1659,9 @@ async function confirmSplitContainerOp(...args) {
  */
 async function getReplenishment(options) {
   const { page, pageSize, offset } = normalizePagination(options)
-  const { list } = await require('./inventory.procurement').getSupplyRows({ ...options, mode: 'replenishment' })
-  return { list: list.slice(offset, offset + pageSize), pagination: { page, pageSize, total: list.length } }
+  const mode = options?.mode === 'unified' ? 'unified' : 'replenishment'
+  const { list, params } = await require('./inventory.procurement').getSupplyRows({ ...options, mode })
+  return { list: list.slice(offset, offset + pageSize), pagination: { page, pageSize, total: list.length }, params }
 }
 
 /** 读某商品的全部补货策略行（含 warehouse_id=0 通用默认），供策略维护界面用 */

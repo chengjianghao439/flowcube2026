@@ -27,7 +27,34 @@ export interface SaleReturnRefundOrder {
   createdAt: string
 }
 export interface SaleReturn extends CashMoneyProof { moneyModel?: 'ordinary-net-v1'; amountBasis?: 'estimated_net' | 'executed_net'; commercialModel?: 'kit-v1'; id:number; returnNo:string; customerId:number; customerName:string; warehouseId:number; warehouseName:string; saleOrderId?:number|null; saleOrderNo?:string; status:1|2|3|4; statusName:string; totalAmount:number; remark?:string; operatorName:string; executedAt?:string|null; createdAt:string; items?:ReturnItem[]; task?:ReturnLinkedTask|null; reverseTask?:SaleReturnReverseTask|null; refundOrders?:SaleReturnRefundOrder[] }
-export interface ReturnSourceOrderItem { dispatchComponentId?: number; commercialComponentId?: number; sourceQuantity?: number; sourceBudgetAmount?: number; sourceFinancialEstimate?: number; actualQualifiedQty?: number; actualRefundGross?: number; actualRefundAmount?: number; kind?: ReturnSourceLabels['kind']; kitCode?: string | null; kitName?: string | null; groupId?: number; lineKey?: string; taskId?: number; taskNo?: string | null; confirmedAt?: string | null; warehouseId?: number; warehouseName?: string | null; allowDecimalQty?: boolean | null; sourceItemId:number; productId:number; productCode:string; productName:string; articleNumber?:string|null; spec?:string|null; color?:string|null; unit:string; quantity:number; returnedQty:number; remainingQty:number; unitPrice:number; amount:number }
+export interface SaleReturnSourceOrderOption {
+  id: number
+  orderNo: string
+  customerId: number
+  customerName: string
+  warehouseId: number
+  warehouseName: string
+  status: number
+  statusName: string
+  commercialModel?: string | null
+  totalAmount: number
+  returnableLineCount: number
+  createdAt: string
+}
+export interface ReturnSourceOrderItem { dispatchComponentId?: number; commercialComponentId?: number; sourceQuantity?: number; sourceBudgetAmount?: number; sourceFinancialEstimate?: number; actualQualifiedQty?: number; actualRefundGross?: number; actualRefundAmount?: number; kind?: ReturnSourceLabels['kind']; kitCode?: string | null; kitName?: string | null; groupId?: number; lineKey?: string; taskId?: number; taskNo?: string | null; confirmedAt?: string | null; warehouseId?: number; warehouseName?: string | null; allowDecimalQty?: boolean | null; sourceItemId:number; productId:number; productCode:string; productName:string; articleNumber?:string|null; spec?:string|null; color?:string|null; unit:string; quantity:number; receivedQty?:number; shippedQty?:number; returnedQty:number; remainingQty:number; unitPrice:number; amount:number }
+export interface PurchaseReturnSourceOrderOption {
+  id: number
+  orderNo: string
+  supplierId: number
+  supplierName: string
+  warehouseId: number
+  warehouseName: string
+  status: number
+  statusName: string
+  totalAmount: number
+  returnableLineCount: number
+  createdAt: string
+}
 export interface PurchaseReturnSourceOrder { id:number; orderNo:string; supplierId:number; supplierName:string; warehouseId:number; warehouseName:string; items:ReturnSourceOrderItem[] }
 export interface SaleReturnSourceOrder extends CashMoneyProof { moneyModel?: 'ordinary-net-v1'; netAmountStatus?: 'save_to_determine'; commercialModel?: 'kit-v1'; commercialRevision?: number; id:number; orderNo:string; customerId:number; customerName:string; warehouseId:number; warehouseName:string; candidateWarehouses?: Array<{ warehouseId: number; warehouseName: string }>; items:ReturnSourceOrderItem[] }
 
@@ -59,6 +86,8 @@ export interface ReturnTask {
 
 export const getPurchaseReturnsApi  = (p:object) => client.get<PaginatedData<PurchaseReturn>>('/returns/purchase', {params:p, skipGlobalError:true})
 export const getPurchaseReturnDetailApi = (id:number) => client.get<PurchaseReturn>(`/returns/purchase/${id}`, { skipGlobalError: true })
+export const getPurchaseReturnSourceOrdersApi = (params: { keyword?: string; supplierId?: number; warehouseId?: number; productId?: number; unit?: string; page?: number; pageSize?: number }, config?: AxiosRequestConfig) =>
+  client.get<PaginatedData<PurchaseReturnSourceOrderOption>>('/returns/purchase/source-orders', { ...config, params: { ...config?.params, ...params } })
 export const getPurchaseReturnSourceOrderApi = (orderNo:string, config?: AxiosRequestConfig) => client.get<PurchaseReturnSourceOrder>('/returns/purchase/source-order', { ...config, params:{ ...config?.params, orderNo } })
 export const createPurchaseReturnApi= (d:object, requestKey?: string, config?: AxiosRequestConfig) =>
   client.post<{id:number; returnNo:string}>('/returns/purchase', d, { ...config, ...(requestKey ? { headers: { ...config?.headers, ...withRequestKeyHeaders(requestKey) } } : {}) })
@@ -68,6 +97,8 @@ interface PurchaseReturnCancelResult { pendingCancel: boolean; tasks: Array<{ id
 export const cancelPurchaseReturnApi = (id:number) => client.post<PurchaseReturnCancelResult | null>(`/returns/purchase/${id}/cancel`)
 export const getSaleReturnsApi       = (p:object) => client.get<PaginatedData<SaleReturn>>('/returns/sale', {params:p, skipGlobalError:true})
 export const getSaleReturnDetailApi  = (id:number, config?: AxiosRequestConfig) => client.get<SaleReturn>(`/returns/sale/${id}`, config)
+export const getSaleReturnSourceOrdersApi = (params: { keyword?: string; customerId?: number; warehouseId?: number; page?: number; pageSize?: number }, config?: AxiosRequestConfig) =>
+  client.get<PaginatedData<SaleReturnSourceOrderOption>>('/returns/sale/source-orders', { ...config, params: { ...config?.params, ...params } })
 export const getSaleReturnSourceOrderApi = (orderNo:string, config?: AxiosRequestConfig) => client.get<SaleReturnSourceOrder>('/returns/sale/source-order', { ...config, params:{ ...config?.params, orderNo } })
 export const createSaleReturnApi     = (d:object, requestKey?: string, config?: AxiosRequestConfig) =>
   client.post<{id:number; returnNo:string}>('/returns/sale', d, { ...config, ...(requestKey ? { headers: { ...config?.headers, ...withRequestKeyHeaders(requestKey) } } : {}) })

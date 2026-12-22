@@ -30,7 +30,14 @@ test('3A 契约：updateDeliveryInfoSchema 校验收货与物流字段，路由�
 
   const svcSrc = fs.readFileSync(path.join(ROOT, 'backend/src/modules/sale/sale.delivery-info.js'), 'utf8')
   assert.ok(svcSrc.includes('DELIVERY_INFO_WAYBILL_SUBMITTED'), '已提交快递平台的运单必须 409 拦截修改')
+  assert.ok(svcSrc.includes('DELIVERY_INFO_PRINT_LOCKED'), '已打印箱贴或运单必须 409 拦截修改发货与物流信息')
+  assert.ok(svcSrc.includes('getDeliveryInfoPrintLock'), '收货物流模块必须导出共用打印锁定检测')
+  assert.ok(svcSrc.includes("j.ref_type = 'package'") && svcSrc.includes("j.ref_type = 'waybill'"), '打印锁定须同时覆盖箱贴与运单打印记录')
   assert.ok(svcSrc.includes('FROM logistics_waybills') && svcSrc.includes('FOR UPDATE'), '修改收货物流必须锁定关联运单防竞态')
+
+  const adjustSrc = fs.readFileSync(path.join(ROOT, 'backend/src/modules/sale/sale.adjust-command.js'), 'utf8')
+  assert.ok(adjustSrc.includes('SALE_ADJUSTMENT_HEADER_READ_ONLY'), '改单仍须锁定禁止修改的表头字段')
+  assert.ok(adjustSrc.includes('headerUpdate') && adjustSrc.includes('SET total_amount=?, ship_date=?, carrier_id=?'), '未发送库房的占库期改单须支持同步更新发货与物流字段')
 })
 
 test('3B 契约：adjustSaleSchema 支持可选 targetTaskId 且单任务改单保护已出库量并批量更新', () => {

@@ -134,6 +134,7 @@ function fixture({ verified = true, photographed = true, waitBudget = false, leg
     '../refunds/supplier-refunds.pr-gate': { assertNoPendingRefund: async () => ({ received: false }) },
     '../../config/db': { pool: { getConnection: async () => conn } }, '../../utils/AppError': AppError,
     '../../utils/statusTransition': transition, '../../constants/documentStatusRules': status,
+    '../../constants/purchaseOrderStatus': require('../backend/src/constants/purchaseOrderStatus'),
     './return-events.service': returnEvents, './returns.shipment-command': shipment,
     '../../constants/warehouseTaskStatus': warehouseStatus, '../../utils/requestContext': { getRequestId: () => null }, '../../utils/operationRequest': request,
     './returns.helpers': returnHelpers,

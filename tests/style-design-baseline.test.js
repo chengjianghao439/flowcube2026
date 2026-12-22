@@ -83,3 +83,49 @@ test('筛选标签沿用主题的强调底色和文字色', () => {
   assert.match(chip, /background:\s*hsl\(var\(--accent\)\)/)
   assert.match(chip, /\bcolor:\s*hsl\(var\(--accent-foreground\)\)/)
 })
+
+function findDisallowedFontDeclarations(source) {
+  const forbidden = /\b(?:JetBrains\s+Mono|Courier\s+New|ui-monospace|SFMono-Regular|Menlo|monospace)\b/i
+  const hits = []
+  source.split('\n').forEach((line, index) => {
+    if (/^\s*(?:\/\/|\/\*|\*)/.test(line)) return
+    if (/(?:font-family|fontFamily|mono\s*:)/i.test(line) && forbidden.test(line)) {
+      hits.push(`L${index + 1}: ${line.trim()}`)
+    }
+  })
+  return hits
+}
+
+test('全站只允许一套主字体栈，禁止混用等宽或独立字体（含反例校验）', async () => {
+  const fs = require('node:fs')
+  const path = require('node:path')
+  const { pathToFileURL } = require('node:url')
+  const tailwind = (await import(pathToFileURL(path.join(__dirname, '../frontend/tailwind.config.js')).href)).default
+  const { sans, display, mono } = tailwind.theme.extend.fontFamily
+  assert.deepEqual(display, sans)
+  assert.deepEqual(mono, sans)
+
+  const indexCss = fs.readFileSync(path.join(__dirname, '../frontend/src/index.css'), 'utf8')
+  assert.match(indexCss, /--font-mono:\s*var\(--font-sans\)/)
+
+  const fontsCss = fs.readFileSync(path.join(__dirname, '../frontend/src/styles/fonts.css'), 'utf8')
+  assert.doesNotMatch(fontsCss, /JetBrains\s+Mono/i)
+
+  const violations = []
+  const walk = dir => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name)
+      if (entry.isDirectory()) walk(full)
+      else if (/\.(css|ts|tsx)$/.test(entry.name) && !/\.test\./.test(entry.name)) {
+        const hits = findDisallowedFontDeclarations(fs.readFileSync(full, 'utf8'))
+        if (hits.length) violations.push(`${path.relative(path.join(__dirname, '..'), full)} -> ${hits.join('; ')}`)
+      }
+    }
+  }
+  walk(path.join(__dirname, '../frontend/src'))
+  assert.deepEqual(violations, [])
+
+  // 反例：若代码或样式重新引入等宽字体，守卫必须命中报错
+  assert.ok(findDisallowedFontDeclarations('font-family: "JetBrains Mono", monospace;').length > 0)
+  assert.ok(findDisallowedFontDeclarations("style={{ fontFamily: \"'Courier New', monospace\" }}").length > 0)
+})

@@ -9,7 +9,7 @@ import { createPortal, flushSync } from 'react-dom'
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import { useSectionActive } from '@/components/layout/SectionVisibilityContext'
 import { useQuery } from '@tanstack/react-query'
-import { Printer, X, ChevronDown, Loader2 } from 'lucide-react'
+import { ChevronDown, Loader2 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { PrintPreviewZoomControls } from '@/components/shared/PrintPreviewZoomControls'
 import { getPrintCompanyInfoApi, getPrintTemplateListApi } from '@/api/print-templates'
@@ -318,11 +318,9 @@ export function OrderPrintOverlay({ templateType, title, data, items, onClose }:
 
         <div className="flex items-center gap-2">
           <Button type="button" size="sm" onClick={handlePrint} disabled={loading || !selected || waitingForHeader}>
-            <Printer className="mr-1.5 h-4 w-4" aria-hidden="true" />
             打印
           </Button>
           <Button type="button" size="sm" variant="outline" onClick={handleClose}>
-            <X className="mr-1.5 h-4 w-4" aria-hidden="true" />
             关闭
           </Button>
         </div>

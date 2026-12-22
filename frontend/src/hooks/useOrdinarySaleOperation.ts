@@ -7,16 +7,16 @@ import { PERMISSIONS } from '@/lib/permission-codes'
 import { createRequestKey } from '@/lib/requestKey'
 import { reserveTerminalSlot, completeTerminalSlot, cancelUnsentTerminalSlot, assertTerminalReadyForPost, matchingCompactTerminal, OPERATION_RETENTION_MS, OPERATION_CLOCK_MARGIN_MS, type TerminalReservation } from '@/lib/criticalTerminalStorage'
 import { captureInboundEditOwner, inboundEditOwnerCurrent, inboundEditConfig, subscribeInboundEdit, inboundEditRevision, type InboundEditOwner } from './useInboundTaskEditRecovery'
-import type { ReserveItemOverride, ShipItemRequest } from '@/types/sale'
+import type { ReserveItemOverride, ReserveSplitRequest, ShipItemRequest } from '@/types/sale'
 
 export type OrdinarySaleKind = 'reserve' | 'release' | 'ship'
-export type OrdinarySaleBody = { items?: ReserveItemOverride[] | ShipItemRequest[] }
+export type OrdinarySaleBody = { items?: ReserveItemOverride[] | ShipItemRequest[]; splits?: ReserveSplitRequest[] }
 interface OrdinarySaleQuery {
   version: 1; userId: number; baseURL: string; saleId: number; kind: OrdinarySaleKind; action: string
   path: string; method: 'post'; requestKey: string; createdAt: number; bodyHash: string
 }
 const REQUEST = 'flowcube-ordinary-sale-v1:request:', TERMINAL = 'flowcube-ordinary-sale-v1:terminal:'
-const listeners = new Set<() => void>(), activeDomains = new Set<string>()
+const listeners = new Set<() => void>(), activeDomains = new Set<string>(), initialSendingDomains = new Set<string>()
 let revision = 0
 const notify = () => { revision++; listeners.forEach(fn => fn()) }
 const subscribe = (fn: () => void) => { listeners.add(fn); return () => { listeners.delete(fn) } }
@@ -135,7 +135,10 @@ export function useOrdinarySaleOperation(saleId: number, active = true) {
     let received = false
     try {
       const body = original.body, config = inboundEditConfig(owner)
-      const result = r.kind === 'reserve' ? await reserveSaleApi(r.saleId, body.items as ReserveItemOverride[] | undefined, r.requestKey, config)
+      const result = r.kind === 'reserve'
+        ? (body.splits?.length
+          ? await reserveSaleApi(r.saleId, body.items as ReserveItemOverride[] | undefined, r.requestKey, config, body.splits)
+          : await reserveSaleApi(r.saleId, body.items as ReserveItemOverride[] | undefined, r.requestKey, config))
         : r.kind === 'release' ? await releaseSaleApi(r.saleId, body.items as ReserveItemOverride[] | undefined, r.requestKey, config)
           : await shipSaleApi(r.saleId, body.items as ShipItemRequest[] | undefined, r.requestKey, config)
       capture(r)
@@ -173,11 +176,18 @@ export function useOrdinarySaleOperation(saleId: number, active = true) {
     const original = JSON.parse(JSON.stringify(body)) as OrdinarySaleBody, bodyHash = await hash(original)
     capture(); mayWrite(kind)
     const r: OrdinarySaleQuery = {version:1,userId:owner.userId!,baseURL:owner.baseURL,saleId,kind,action:`sale.${kind}:${saleId}`,path:`/sale/${saleId}/${kind}`,method:'post',requestKey:createRequestKey(`sale-${kind}`),createdAt:Date.now(),bodyHash}
-    const reservation = await reserveTerminalSlot(terminalKey(r),r)
-    try { capture(); mayWrite(kind); save(r) }
-    catch (e) { await cancelUnsentTerminalSlot(terminalKey(r),r); throw e }
-    frozen.current={query:r,body:original}; observed.current=r
-    return send(r,reservation,true)
+    const lock = domain({...owner, saleId})
+    initialSendingDomains.add(lock)
+    try {
+      const reservation = await reserveTerminalSlot(terminalKey(r),r)
+      try { capture(); mayWrite(kind); save(r) }
+      catch (e) { await cancelUnsentTerminalSlot(terminalKey(r),r); throw e }
+      frozen.current={query:r,body:original}; observed.current=r
+      return await send(r,reservation,true)
+    } finally {
+      initialSendingDomains.delete(lock)
+      notify()
+    }
   })
   const recover = (retry: boolean) => perform(async () => {
     const r = readCurrent() ?? observed.current
@@ -190,8 +200,9 @@ export function useOrdinarySaleOperation(saleId: number, active = true) {
     mayWrite(r.kind); const reservation = await reserveTerminalSlot(terminalKey(r),r,true)
     return send(r,reservation,false)
   })
+  const sending = ownsOrder() && initialSendingDomains.has(domain({...owner, saleId}))
   const requiresLeaveProtection = !!pending || busy || !!storageError
-  return { pending, busy, error:storageError || error, storageBlocked:!!storageError, blocked:requiresLeaveProtection || !current(),
+  return { pending, busy, sending, error:storageError || error, storageBlocked:!!storageError, blocked:requiresLeaveProtection || !current(),
     requiresLeaveProtection,
     canRetry:!!pending && !!frozen.current && snapshot(frozen.current.query) === snapshot(pending) && current(),
     run, queryOriginal:()=>recover(false), retry:()=>recover(true) }

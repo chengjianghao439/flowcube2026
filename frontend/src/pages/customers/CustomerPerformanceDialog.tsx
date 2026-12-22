@@ -3,6 +3,7 @@ import { useQuery } from '@tanstack/react-query'
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { Button } from '@/components/ui/button'
 import { QueryErrorState } from '@/components/shared/QueryErrorState'
+import { ReportTable } from '@/components/shared/ReportTable'
 import { SoftStatusLabel } from '@/components/shared/StatusBadge'
 import { getCustomerPerformanceApi } from '@/api/customers'
 import { money } from '@/lib/format'
@@ -102,36 +103,36 @@ export function CustomerPerformanceDialog({ customer, onClose }: Props) {
                 <p className="rounded-md border border-dashed py-6 text-center text-sm text-muted-foreground">暂无有效销售订单</p>
               ) : (
                 <div className="max-h-64 overflow-auto rounded-md border">
-                  <table className="w-full text-sm">
-                    <thead className="sticky top-0 bg-muted/60 text-xs text-muted-foreground">
-                      <tr className="border-b">
-                        <th className="px-3 py-2 text-left font-medium">销售单号</th>
-                        <th className="px-3 py-2 text-left font-medium">下单日</th>
-                        <th className="px-3 py-2 text-left font-medium">订单状态</th>
-                        {canViewSale && <th className="px-3 py-2 text-right font-medium">折后净额</th>}
+                  <ReportTable className="fc-table-compact w-full text-sm">
+                    <thead className="sticky top-0 z-10">
+                      <tr>
+                        <th className="text-left">销售单号</th>
+                        <th className="text-left">下单日</th>
+                        <th className="text-left">订单状态</th>
+                        {canViewSale && <th className="text-right">折后净额</th>}
                       </tr>
                     </thead>
                     <tbody>
                       {data.recentOrders.map(so => {
                         const st = SALE_STATUS_LABEL[so.status] ?? { label: String(so.status), tone: 'draft' as const }
                         return (
-                          <tr key={so.id} className="border-b last:border-b-0">
-                            <td className="px-3 py-2 font-mono text-xs">
+                          <tr key={so.id}>
+                            <td className="font-mono text-xs">
                               {canViewSale ? (
                                 <Button variant="link" size="sm" className="h-auto p-0 font-mono text-xs" onClick={() => openSale(so.id, so.orderNo)}>
                                   {so.orderNo}
                                 </Button>
                               ) : so.orderNo}
                             </td>
-                            <td className="px-3 py-2 text-xs tabular-nums">{so.orderDate}</td>
-                            <td className="px-3 py-2">
+                            <td className="text-xs tabular-nums">{so.orderDate}</td>
+                            <td>
                               <div className="flex flex-wrap items-center gap-1">
                                 <SoftStatusLabel label={st.label} tone={st.tone} />
                                 {so.closedReason === 'partial_ship_close' && <SoftStatusLabel label="实发结案" tone="warning" />}
                               </div>
                             </td>
                             {canViewSale && (
-                              <td className="px-3 py-2 text-right text-xs font-medium tabular-nums">
+                              <td className="text-right text-xs font-medium tabular-nums">
                                 {so.netAmount != null ? money(so.netAmount) : '—'}
                               </td>
                             )}
@@ -139,7 +140,7 @@ export function CustomerPerformanceDialog({ customer, onClose }: Props) {
                         )
                       })}
                     </tbody>
-                  </table>
+                  </ReportTable>
                 </div>
               )}
             </div>

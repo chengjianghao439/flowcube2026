@@ -89,3 +89,54 @@ test('显示已处理记录，并继续限制仍存在的自动事项结案', as
   await act(async () => button('处理')!.click())
   expect(host.querySelector<HTMLOptionElement>('option[value="resolve"]')?.disabled).toBe(true)
 })
+
+test('销售单供需与交期仅展示发货日期与库存占用，不展示卡点与承诺表单', async () => {
+  vi.mocked(getFulfillment).mockResolvedValue({
+    type: 'sale',
+    id: 9,
+    canManage: true,
+    owners: [],
+    detectedCount: 2,
+    expectedDate: null,
+    commitments: [],
+    impacts: [],
+    issues: [{ ...delay, document_type: 'sale', document_id: 9 }],
+    delivery: {
+      shipDate: '2026-12-25',
+      commitments: [],
+      firstDate: '2026-12-23',
+      allDate: '2026-12-26',
+      items: [
+        {
+          id: 1, productId: 11, productCode: 'P000001', productName: '65W 快充头',
+          unit: '个', warehouseId: 1, warehouseName: '主仓',
+          orderedQty: 10, shippedQty: 0, reservedQty: 10, unreservedQty: 0,
+          stockQty: 50, availableQty: 20, remaining: 10, physical: 10, boundQty: 0, shortage: 0, unknownQuantity: 0,
+          promisedDate: '2026-12-25', processingDays: 1, firstDate: '2026-12-23', allDate: '2026-12-23', delayed: false, state: '现货可安排', sources: [],
+        },
+        {
+          id: 2, productId: 12, productCode: 'P000002', productName: 'Type-C 线',
+          unit: '条', warehouseId: 1, warehouseName: '主仓',
+          orderedQty: 10, shippedQty: 0, reservedQty: 4, unreservedQty: 6,
+          stockQty: 4, availableQty: 0, remaining: 10, physical: 4, boundQty: 0, shortage: 6, unknownQuantity: 0,
+          promisedDate: '2026-12-25', processingDays: 1, firstDate: '2026-12-23', allDate: null, delayed: true, state: '供应未覆盖', sources: [],
+        },
+      ],
+    },
+  })
+  await act(async () => root.render(
+    <QueryClientProvider client={queryClient}>
+      <OrderFulfillmentPanel type="sale" id={9} shipDate="2026-12-25" orderStatus={6} />
+    </QueryClientProvider>,
+  ))
+  await vi.waitFor(() => expect(host.textContent).toContain('发货日期与库存占用'))
+  expect(host.textContent).toContain('2026-12-25')
+  expect(host.textContent).toContain('50 个')
+  expect(host.textContent).toContain('20 个')
+  expect(host.textContent).toContain('已占齐')
+  expect(host.textContent).toContain('部分占用')
+  expect(host.textContent).not.toContain('卡点与待办')
+  expect(host.textContent).not.toContain('维护承诺交期')
+  expect(host.textContent).not.toContain('添加卡点')
+  expect(host.textContent).not.toContain('采购延期')
+})

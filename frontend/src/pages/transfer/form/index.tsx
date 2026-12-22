@@ -6,6 +6,7 @@ import { useActiveWorkspaceTab } from '@/hooks/useActiveWorkspaceTab'
 import { OrderFieldError } from '@/components/shared/OrderFieldError'
 import { focusOrderEntryField } from '@/lib/orderEntryNavigation'
 import { OrderDetailSections } from '@/components/shared/OrderDetailSections'
+import { OrderEntrySummaryBar } from '@/components/shared/OrderEntrySummaryBar'
 import { ProductIdentityCells } from '@/components/shared/ProductIdentityCells'
 import { productIdentityColumns } from '@/components/shared/productIdentityColumns'
 /**
@@ -21,9 +22,9 @@ import { productIdentityColumns } from '@/components/shared/productIdentityColum
 import { useContext, useId, useRef, useState, useMemo } from 'react'
 import { useNavigate, useLocation } from 'react-router-dom'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import { Loader2, Plus, Save, Trash2 } from 'lucide-react'
+import { Loader2, Trash2 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
-import { EditModeBadge, UnsavedBadge } from '@/components/shared/EditModeBadge'
+import { UnsavedBadge } from '@/components/shared/EditModeBadge'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { TabPathContext } from '@/components/layout/TabPathContext'
@@ -258,9 +259,9 @@ function FormView({ closeTab, tabPath, editOrder, onSaved }: {
     <div ref={entryRef} className="desktop-document-form desktop-entry-controls flex flex-col gap-3">
       {incomingDraft && <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border bg-muted/30 px-4 py-3 text-sm"><p>收到采购调拨建议：{incomingDraft.fromWarehouseName} → {incomingDraft.toWarehouseName}。{isDirty ? '当前有未保存内容，带入将替换当前表单。' : '核对后带入表单。'}</p><div className="flex gap-2"><Button size="sm" variant="outline" disabled={saving} onClick={() => setAppliedProcurementKey(incomingKey)}>保留当前表单</Button><Button size="sm" disabled={saving} onClick={applyProcurementDraft}>带入采购建议</Button></div></div>}
       <ActionBar
-        title={isEdit ? '编辑调拨单' : '新建调拨单'}
+        title={isEdit ? `${editOrder.orderNo} · 编辑` : '新建调拨单'}
         description="核对调出仓、调入仓与商品明细。"
-        subtitle={isEdit || isDirty ? <>{isEdit && <EditModeBadge />}<UnsavedBadge show={isDirty} /></> : undefined}
+        subtitle={<UnsavedBadge show={isDirty} />}
         rightActions={
           <>
             {isEdit && (
@@ -275,14 +276,14 @@ function FormView({ closeTab, tabPath, editOrder, onSaved }: {
               {saving ? (
                 <><Loader2 className="h-4 w-4 motion-safe:animate-spin" />保存中…</>
               ) : (
-                <><Save className="h-4 w-4" />{isEdit ? '保存修改' : '保存草稿'}</>
+                isEdit ? '保存修改' : '保存草稿'
               )}
             </Button>
           </>
         }
       />
 
-      <SectionCard title="调拨信息" compact>
+      <SectionCard title="调拨信息" compact contentClassName="px-4 py-3 [&_label]:text-xs [&_label]:font-medium [&_label]:text-foreground">
         <div className="desktop-form-fields desktop-transfer-fields grid grid-cols-1 gap-4 md:grid-cols-[14rem_14rem_minmax(0,1fr)]">
           <div data-entry-field="from" className="min-w-0 space-y-1.5">
             <Label htmlFor={`${fieldPrefix}-from`}>调出仓库 *</Label>
@@ -335,11 +336,20 @@ function FormView({ closeTab, tabPath, editOrder, onSaved }: {
         actions={
           <div data-entry-field="add" className="flex flex-wrap items-center gap-2">
             <OrderFieldError id={errorId('add')}>{addError}</OrderFieldError>
-            <Button type="button" size="sm" variant="outline" disabled={saving} onClick={addItem} className="gap-1.5"
+            <Button type="button" size="sm" variant="outline" disabled={saving} onClick={addItem}
               aria-describedby={addError ? errorId('add') : undefined}>
-              <Plus className="h-4 w-4" />添加商品
+              添加商品
             </Button>
           </div>
+        }
+        footer={
+          <OrderEntrySummaryBar
+            embedded
+            ariaLabel="明细汇总"
+            rowCount={items.length}
+            totalLabel="合计数量"
+            totalValue={totalQuantity}
+          />
         }
       >
         {items.length === 0 ? (
@@ -347,16 +357,15 @@ function FormView({ closeTab, tabPath, editOrder, onSaved }: {
             <p className="text-sm text-muted-foreground">暂无调拨明细</p>
           </div>
         ) : (
-          <>
           <div role="region" tabIndex={0} aria-label="调拨商品明细" className="overflow-x-auto focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">
-            <ResizableTable columns={[...productIdentityColumns({ compact: true }), { key: 'unit', title: '单位', width: 64, align: 'center' }, { key: 'quantity', title: '调拨数量', width: 96, align: 'right' }, { key: 'actions', title: '操作', width: 80 }]} columnStorageKey="transfer-entry-items" minWidth={760}>
+            <ResizableTable columns={[...productIdentityColumns({ compact: true }).map(col => ({ ...col, width: 520 })), { key: 'unit', title: '单位', width: 76, align: 'center' }, { key: 'quantity', title: '调拨数量', width: 120, align: 'right' }, { key: 'actions', title: '操作', width: 60, align: 'center' }]} columnStorageKey="transfer-entry-items" minWidth={720}>
               <tbody>
                 {items.map((item, index) => {
                   const productField = `item-${item._key}-product`
                   const quantityField = `item-${item._key}-quantity`
                   const productError = validationAttempted ? rowIssues[index].product : null
                   const quantityError = rejectedQuantities[item._key] ?? (validationAttempted ? rowIssues[index].quantity : null)
-                  return <tr key={item._key} className="border-b border-border/40">
+                  return <tr key={item._key} className="border-b border-border/40 transition-colors hover:bg-muted/20">
                     <ProductIdentityCells compact product={item} nameContent={<><button
                         type="button"
                         disabled={saving}
@@ -365,18 +374,18 @@ function FormView({ closeTab, tabPath, editOrder, onSaved }: {
                         aria-describedby={productError ? errorId(productField) : undefined}
                         onClick={() => { setFinderItemKey(item._key); setFinderOpen(true) }}
                         className={cn(
-                          'block w-full overflow-hidden rounded-md border border-border bg-background px-3 py-2 text-left text-sm transition-colors hover:border-primary hover:bg-muted/30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
-                          productError && 'border-destructive/60 bg-destructive/5',
+                          'max-w-full text-left font-medium text-foreground underline-offset-2 hover:text-primary hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring [overflow-wrap:anywhere]',
+                          productError && 'text-destructive-ink',
                         )}
                       >
                         {item.productName
-                          ? <span className="break-words font-medium">{item.productName}</span>
-                          : <span className="text-muted-foreground">点击选择商品…</span>}
+                          ? <span className="break-words">{item.productName}</span>
+                          : <span className="font-normal text-muted-foreground">点击选择商品…</span>}
                       </button><OrderFieldError id={errorId(productField)} className="mt-1">{productError}</OrderFieldError></>} />
 
                     <td className="py-2.5 text-center text-muted-body">{item.unit || '—'}</td>
 
-                    <td data-entry-field={quantityField} className="py-2.5">
+                    <td data-entry-field={quantityField} className="py-2.5 text-right">
                       <Input quantity
                         type="number"
                         disabled={saving}
@@ -389,9 +398,9 @@ function FormView({ closeTab, tabPath, editOrder, onSaved }: {
                         aria-label={`${item.productName}调拨数量`}
                         onQuantityError={error => reportQuantityError(item._key, error)}
                         onChange={(e: React.ChangeEvent<HTMLInputElement>) => updateItem(item._key, 'quantity', parsePositive(e.target.value))}
-                        className="text-right text-sm tabular-nums"
+                        className="ml-auto w-24 text-right text-sm tabular-nums"
                       />
-                      <OrderFieldError id={errorId(quantityField)} className="mt-1">{quantityError}</OrderFieldError>
+                      <OrderFieldError id={errorId(quantityField)} className="mt-1 text-right">{quantityError}</OrderFieldError>
                     </td>
 
                     <td className="py-2.5 text-center">
@@ -401,7 +410,7 @@ function FormView({ closeTab, tabPath, editOrder, onSaved }: {
                         variant="ghost"
                         aria-label="删除该行商品"
                         disabled={saving}
-                        className="h-8 w-9 p-0 text-muted-foreground hover:text-destructive-ink"
+                        className="h-7 w-7 rounded-md p-0 text-muted-foreground/70 hover:bg-destructive/10 hover:text-destructive-ink"
                         onClick={() => removeItem(item._key)}
                       >
                         <Trash2 className="h-4 w-4" aria-hidden />
@@ -412,12 +421,6 @@ function FormView({ closeTab, tabPath, editOrder, onSaved }: {
               </tbody>
             </ResizableTable>
           </div>
-
-          <div className="desktop-order-total flex flex-wrap items-center justify-end gap-x-6 gap-y-2 border-t px-4 py-3 text-sm">
-            <span className="mr-auto tabular-nums">商品种数：{items.length} 种</span>
-            <strong className="tabular-nums"><span className="mr-2 font-normal">合计数量</span>{totalQuantity}</strong>
-          </div>
-          </>
         )}
       </SectionCard>
 

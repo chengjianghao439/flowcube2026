@@ -13,6 +13,7 @@ const AppError = require('../../utils/AppError')
 const { WT_STATUS_NAME } = require('../../constants/warehouseTaskStatus')
 const { scansForSaleItem } = require('./sale.contracts')
 const { editFingerprint } = require('./sale.edit-baseline')
+const { getDeliveryInfoPrintLock } = require('./sale.delivery-info')
 
 function mapTimeline(rows, order, scopeWarehouseIds) {
   const base = rows.some(r => r.event_type === 'created') ? [] : [{
@@ -109,6 +110,14 @@ async function findSaleById(id, scopeWarehouseIds = null, closurePermissions = n
     assertInScope(scopeWarehouseIds, item.warehouse_id ?? order.warehouseId, '销售单')
   }
   const orderTaskIds = order.tasks.map(t => t.taskId)
+  if (Number(order.status) === 3 || orderTaskIds.length > 0) {
+    const printLock = await getDeliveryInfoPrintLock(pool, id)
+    order.deliveryInfoLocked = printLock.locked
+    order.deliveryInfoLockReason = printLock.reason
+  } else {
+    order.deliveryInfoLocked = false
+    order.deliveryInfoLockReason = null
+  }
   let scans = []
   if (orderTaskIds.length) {
     const [scanRows] = await pool.query(

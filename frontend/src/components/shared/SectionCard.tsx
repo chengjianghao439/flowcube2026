@@ -35,6 +35,8 @@ interface SectionCardProps {
   actions?: React.ReactNode
   /** Body 内容 */
   children: React.ReactNode
+  /** 卡片底部汇总/操作栏（与主体融为一体，带顶部细线与浅底色） */
+  footer?: React.ReactNode
   /**
    * 是否去掉 Body 内边距。
    * DataTable 等已自带内边距的组件推荐使用。
@@ -52,6 +54,7 @@ export function SectionCard({
   title,
   actions,
   children,
+  footer,
   noPadding = false,
   compact = false,
   className,
@@ -80,6 +83,16 @@ export function SectionCard({
       <div className={cn('desktop-section-body min-w-0', !noPadding && (compact ? 'p-4' : 'p-5'), contentClassName)}>
         {children}
       </div>
+
+      {/* Footer */}
+      {footer && (
+        <div className={cn(
+          'desktop-section-footer rounded-b-[inherit] border-t border-border/80 bg-muted/20',
+          compact ? 'px-4 py-3' : 'px-5 py-3.5',
+        )}>
+          {footer}
+        </div>
+      )}
     </div>
   )
 }

@@ -87,6 +87,6 @@ interface Window {
     getPrintClientCredential?: (origin: string) => Promise<string | null | { unreadable: true }>
     setPrintClientCredential?: (origin: string, credential: string) => Promise<{ persisted: boolean }>
     resetPrintClientIdentity?: () => Promise<{ clientId: string; hostname: string }>
-    printZpl?: (opts: { content: string; printerName: string; copies?: number }) => Promise<null>
+    printZpl?: (opts: { content: string; printerName: string; copies?: number; printMode?: 'driver' | 'zpl_raw' | 'tspl_raw' }) => Promise<null>
   }
 }

@@ -192,7 +192,7 @@ function renderLabel(input) {
     const chunk = bytes.subarray(y * stride, Math.min(y + rowsPerField, heightDots) * stride)
     fields.push(`^FO0,${y}^GFA,${chunk.length},${chunk.length},${stride},${chunk.toString('hex').toUpperCase()}^FS`)
   }
-  const zpl = `^XA^LH0,0^PW${widthDots}^LL${heightDots}${fields.join('')}^XZ`
+  const zpl = `^XA^FX FC_META:${widthMm}x${heightMm}@${dpi}^FS^LH0,0^PW${widthDots}^LL${heightDots}${fields.join('')}^XZ`
   let imageDataUrl
   if (preview) { ctx.putImageData(pixels, 0, 0); imageDataUrl = canvas.toDataURL('image/png') }
   return { widthMm, heightMm, widthDots, heightDots, dpi, zpl, imageDataUrl }

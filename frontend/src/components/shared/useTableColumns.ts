@@ -176,6 +176,8 @@ export function useTableColumns<T extends object>({columns, fluid, columnStorage
     return Object.fromEntries(orderedColumns.map((col, index) => [String(col.key), elements[index]?.getBoundingClientRect().width || getColumnWidth(col)]))
   }
 
+  const roundWidth = (value: number) => Math.round(value * 100) / 100
+
   const resizeWidth = (width: number, delta: number, input: 'mouse' | 'keyboard') => {
     // 拖回起点保留实测小数。窄列向左调整时不能被手动下限反向放大。
     if (delta === 0 || (delta < 0 && width <= MIN_MANUAL_WIDTH)) return width
@@ -183,12 +185,79 @@ export function useTableColumns<T extends object>({columns, fluid, columnStorage
     return Math.max(MIN_MANUAL_WIDTH, input === 'mouse' ? Math.round(target) : target)
   }
 
+  // 所有分隔线都在相邻两列之间：向右拖优先压缩右侧相邻列（最右侧列可借其左侧分隔线直接调窄），
+  // 向左拖在整表已贴合容器时把腾出的宽度交给右侧相邻列，避免 minWidth:100% 把其余列（尤其最右列）反拉变宽。
+  const computeResizedWidths = (
+    snapshot: Record<string, number>,
+    key: string,
+    rawDelta: number,
+    input: 'mouse' | 'keyboard',
+  ): Record<string, number> | null => {
+    if (rawDelta === 0) return null
+    const index = orderedColumns.findIndex(col => String(col.key) === key)
+    if (index < 0) return null
+    const leftWidth = snapshot[key]
+    const nextCol = orderedColumns[index + 1]
+    if (!nextCol) {
+      const target = resizeWidth(leftWidth, rawDelta, input)
+      return target === leftWidth ? null : { ...snapshot, [key]: target }
+    }
+    const nextKey = String(nextCol.key)
+    const rightWidth = snapshot[nextKey]
+    const isLastBoundary = index === orderedColumns.length - 2
+    const totalBefore = Object.values(snapshot).reduce((sum, width) => sum + width, isSelectEnabled ? 56 : 0)
+    const containerWidth = tableRef.current?.parentElement?.clientWidth || 0
+    const overflowBefore = containerWidth > 0 ? Math.max(0, totalBefore - containerWidth) : 0
+
+    if (rawDelta > 0) {
+      const rightMin = Math.min(MIN_MANUAL_WIDTH, rightWidth)
+      const rightSlack = Math.max(0, rightWidth - rightMin)
+      const rawTargetLeft = Math.max(MIN_MANUAL_WIDTH, input === 'mouse' ? Math.round(leftWidth + rawDelta) : leftWidth + rawDelta)
+      const desiredGrow = rawTargetLeft - leftWidth
+      if (desiredGrow <= 0) return null
+
+      if (isLastBoundary) {
+        // 末分隔线向右拖直接调窄最右侧列，到达最小宽后停止，避免把最右侧列挤出可视区。
+        const shrink = Math.min(desiredGrow, rightSlack)
+        if (shrink <= 0) return null
+        const nextLeft = roundWidth(leftWidth + shrink)
+        const nextRight = Math.max(rightMin, roundWidth(rightWidth - shrink))
+        if (nextLeft === leftWidth && nextRight === rightWidth) return null
+        return { ...snapshot, [key]: nextLeft, [nextKey]: nextRight }
+      }
+
+      // 非末分隔线向右拖优先向右侧列借宽；右侧列到最小宽后仍允许继续放宽本列。
+      const shrink = Math.min(desiredGrow, rightSlack)
+      const nextRight = Math.max(rightMin, roundWidth(rightWidth - shrink))
+      if (rawTargetLeft === leftWidth && nextRight === rightWidth) return null
+      return { ...snapshot, [key]: rawTargetLeft, [nextKey]: nextRight }
+    }
+
+    // 向左拖动：缩小左侧列（不反向放大原本已小于下限的窄列）
+    const leftMin = Math.min(MIN_MANUAL_WIDTH, leftWidth)
+    if (leftWidth <= leftMin) return null
+    const rawTargetLeft = Math.max(leftMin, input === 'mouse' ? Math.round(leftWidth + rawDelta) : leftWidth + rawDelta)
+    const actualShrink = leftWidth - rawTargetLeft
+    if (actualShrink <= 0) return null
+
+    if (isLastBoundary) {
+      // 末分隔线向左拖时把腾出的宽度还给最右侧列，保持最右侧列可双向调节且不回弹。
+      const nextRight = roundWidth(rightWidth + actualShrink)
+      return { ...snapshot, [key]: rawTargetLeft, [nextKey]: nextRight }
+    }
+
+    // 非末分隔线向左拖：若表格当前横向溢出，先收回溢出宽度；剩余部分交给右侧列以维持 100% 撑满。
+    const tableShrink = containerWidth > 0 ? Math.min(actualShrink, overflowBefore) : actualShrink
+    const giveToRight = actualShrink - tableShrink
+    const nextRight = giveToRight > 0 ? roundWidth(rightWidth + giveToRight) : rightWidth
+    return { ...snapshot, [key]: rawTargetLeft, [nextKey]: nextRight }
+  }
+
   const savePixelWidths = (widths: Record<string, number>, keyboardStep?: { key: string; delta: number }) => {
     if (keyboardStep) {
-      const { key, delta } = keyboardStep
-      const target = resizeWidth(widths[key], delta, 'keyboard')
-      if (target === widths[key]) return
-      widths = { ...widths, [key]: target }
+      const next = computeResizedWidths(widths, keyboardStep.key, keyboardStep.delta, 'keyboard')
+      if (!next) return
+      widths = next
     }
     persistLayout(allowReorder && columnOrder.length ? columnOrder : currentKeys, widths, 'px')
   }
@@ -210,23 +279,30 @@ export function useTableColumns<T extends object>({columns, fluid, columnStorage
     const previousCursor = document.body.style.cursor
     const previousUserSelect = document.body.style.userSelect
     const startX = event.clientX
-    let targetWidth = snapshot[key]
+    let nextWidths: Record<string, number> = snapshot
     let frame: number | null = null
     let changed = false
 
     // 只在动画帧中更新 colgroup/table；不会随鼠标移动重新执行所有行的 render。
+    // 拖动调窄时保持 minWidth=100%，始终撑满容器，避免右侧露出大片空白。
     const preview = () => {
       frame = null
-      table.style.minWidth = '0px'
-      table.style.width = `${Object.values(snapshot).reduce((sum, width) => sum + width, isSelectEnabled ? 56 : 0) + targetWidth - snapshot[key]}px`
+      table.style.minWidth = '100%'
+      table.style.width = `${Object.values(nextWidths).reduce((sum, width) => sum + width, isSelectEnabled ? 56 : 0)}px`
       colElements.forEach((element, index) => {
         const columnKey = String(orderedColumns[index].key)
-        element.style.width = `${columnKey === key ? targetWidth : snapshot[columnKey]}px`
+        element.style.width = `${nextWidths[columnKey]}px`
       })
     }
     const updateTarget = (clientX: number) => {
-      targetWidth = resizeWidth(snapshot[key], clientX - startX, 'mouse')
-      changed = targetWidth !== snapshot[key]
+      const computed = computeResizedWidths(snapshot, key, clientX - startX, 'mouse')
+      if (computed) {
+        nextWidths = computed
+        changed = true
+      } else {
+        nextWidths = snapshot
+        changed = false
+      }
     }
     const cleanup = () => {
       if (frame !== null) window.cancelAnimationFrame(frame)
@@ -253,7 +329,7 @@ export function useTableColumns<T extends object>({columns, fluid, columnStorage
     const handleUp = (upEvent: MouseEvent) => {
       updateTarget(upEvent.clientX)
       cleanup()
-      if (changed) savePixelWidths({ ...snapshot, [key]: targetWidth })
+      if (changed) savePixelWidths(nextWidths)
     }
     resizeCleanupRef.current = cleanup
     handle.dataset.resizing = 'true'

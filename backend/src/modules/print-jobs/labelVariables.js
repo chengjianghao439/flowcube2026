@@ -50,6 +50,10 @@ const SOURCES = {
       LEFT JOIN product_items p ON p.id = d.product_id
       ${WAREHOUSE_JOIN}`,
   },
+  12: {
+    select: `d.id, d.code, d.warehouse_id, d.capacity, d.remark, ${WAREHOUSE_SELECT}`,
+    from: `sorting_bins d ${WAREHOUSE_JOIN}`,
+  },
 }
 
 function pick(row, keys) {
@@ -72,7 +76,7 @@ async function readLabelVariables(type, { id = null, scopeWarehouseIds = null, c
   const source = SOURCES[type === 9 ? 6 : type]
   if (!source) return null
   const latest = id == null
-  const where = [type === 7 ? '1=1' : 'd.deleted_at IS NULL']
+  const where = [type === 7 || type === 12 ? '1=1' : 'd.deleted_at IS NULL']
   const params = []
   if (latest) {
     if (type === 5 || type === 10) where.push("d.barcode IS NOT NULL AND d.barcode<>''")
@@ -131,6 +135,15 @@ async function readLabelVariables(type, { id = null, scopeWarehouseIds = null, c
       container_code: row.container_code,
       qty: row.qty != null ? String(row.qty) : '',
       ...pick(row, ['product_name', 'product_code', 'unit', 'sale_order_no', 'customer_name']),
+      ...warehouse,
+    }
+  } else if (type === 12) {
+    vars = {
+      bin_barcode: row.code ?? '',
+      bin_code: row.code ?? '',
+      capacity: row.capacity != null ? String(row.capacity) : '',
+      capacity_line: row.capacity != null ? `容量 ${row.capacity} 件` : '容量不限',
+      remark: row.remark ?? '',
       ...warehouse,
     }
   } else {

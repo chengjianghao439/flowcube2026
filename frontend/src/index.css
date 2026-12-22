@@ -3,6 +3,7 @@
 /* 文字与实心按钮分开调色，沿用现有的 text-primary 和 hover:text-primary。 */
 @theme inline {
   --text-color-primary: hsl(var(--primary-ink));
+  --font-mono: var(--font-sans);
 }
 /* Light primitives are shared by the ERP shell, login, print and portals. */
 /* 保留暗色与 PDA 的既有基础令牌；浅色电脑端在独立条件内覆盖。 */
@@ -255,6 +256,9 @@ body:not(:has(.pda-root, :where(#pda-username))) button.fc-button:is(.bg-primary
   }
   body {
     @apply font-sans bg-background text-foreground;
+  }
+  code, pre, kbd, samp {
+    font-family: inherit;
   }
 
   /*
@@ -694,7 +698,8 @@ html {
   display: inline-flex;
   align-items: center;
   gap: 2px;
-  font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-family: inherit;
+  font-variant-numeric: tabular-nums;
   line-height: 1;
   white-space: nowrap;
 }

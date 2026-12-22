@@ -71,8 +71,9 @@ function ResizableReportTable({ children, className, style, head, rows, header, 
     const label = text(cell.props.children) || cell.props['aria-label'] || '选择'
     const parents = header.all.filter(p => p.row < leaf.row && p.start <= leaf.start && p.end > leaf.start).map(p => text(p.cell.props.children)).filter(Boolean)
     const title = [...parents, label].join(' · ')
-    const widthClass = cell.props.className?.match(/(?:^|\s)(?:min-)?w-(\d+)(?:\s|$)/)
-    return { key: `column-${index}-${title}`, title, width: widthClass ? Number(widthClass[1]) * 4 : Math.max(112, Math.min(240, label.length * 14 + 48)), align: cell.props.className?.includes('text-right') ? 'right' : cell.props.className?.includes('text-center') ? 'center' : 'left' }
+    const widthClass = cell.props.className?.match(/(?:^|\s)(?:min-)?w-(?:(\d+)|\[(\d+)px\])(?:\s|$)/)
+    const parsedWidth = widthClass ? (widthClass[2] ? Number(widthClass[2]) : Number(widthClass[1]) * 4) : null
+    return { key: `column-${index}-${title}`, title, width: parsedWidth ?? Math.max(112, Math.min(240, label.length * 14 + 48)), align: cell.props.className?.includes('text-right') ? 'right' : cell.props.className?.includes('text-center') ? 'center' : 'left' }
   })
   const layout = useTableColumns({ columns, fluid: false, isSelectEnabled: false, allowReorder: false })
   const renderedHead = cloneElement(head as ReactElement<HTMLAttributes<HTMLTableSectionElement> & { 'data-resizable'?: boolean }>, {
@@ -81,11 +82,11 @@ function ResizableReportTable({ children, className, style, head, rows, header, 
     const leafIndex = header.leaves.indexOf(position)
     if (leafIndex < 0) return cloneElement(position.cell, { key: position.cell.key ?? position.start, scope: 'colgroup', className: cn('fc-table-group-header', position.cell.props.className) })
     const cell = position.cell, column = columns[leafIndex]
-    return <TableColumnHeader {...cell.props} key={column.key} column={column} layout={layout}>
+    return <TableColumnHeader {...cell.props} key={column.key} column={column} layout={layout} resizable={leafIndex < header.leaves.length - 1}>
       <span className="min-w-0 flex-1 whitespace-normal [overflow-wrap:anywhere]" style={{ textAlign: column.align }}>{cell.props.children}</span>
     </TableColumnHeader>
   }))))
-  return <table {...props} ref={layout.tableRef} className={cn(base, 'table-fixed', className)} style={{ ...style, width: layout.hasCustomWidths ? layout.tableWidth : '100%', minWidth: layout.tableWidth }}>
+  return <table {...props} ref={layout.tableRef} className={cn(base, 'table-fixed', className)} style={{ ...style, width: layout.hasCustomWidths ? layout.tableWidth : '100%', minWidth: layout.hasCustomWidths ? '100%' : layout.tableWidth }}>
     {Children.map(children, child => isValidElement(child) && child.type === 'caption' ? child : null)}
     <colgroup ref={layout.colgroupRef}>{columns.map(column => <col key={column.key} style={{ width: layout.getColumnWidth(column) }} />)}</colgroup>
     {Children.map(children, child => isValidElement(child) && child.type === 'caption' ? null : isValidElement(child) && child.type === 'thead' ? renderedHead : child)}

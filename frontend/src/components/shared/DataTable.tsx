@@ -75,13 +75,12 @@ export default function DataTable<T extends object>({
   fluid = false, scrollLabel, pinOrderEdges = false,
 }: DataTableProps<T>) {
   const isSelectEnabled = !!(selectable || selectionMode)
-  const { orderedColumns, usesPercent, getColumnWidth, getPercentColumnWidth, percentMinWidth, colgroupRef, tableRef, tableWidth, hasCustomWidths, setDraggingKey, draggingKey, moveColumn, startResize, fitColumn, resizeCleanupRef, measureWidths, savePixelWidths } = useTableColumns({ columns, fluid, columnStorageKey, isSelectEnabled, fitData: virtualized ? data : undefined })
+  const { orderedColumns, usesPercent, getColumnWidth, getPercentColumnWidth, percentMinWidth, colgroupRef, tableRef, tableWidth, setDraggingKey, draggingKey, moveColumn, startResize, fitColumn, resizeCleanupRef, measureWidths, savePixelWidths } = useTableColumns({ columns, fluid, columnStorageKey, isSelectEnabled, fitData: virtualized ? data : undefined })
   const sectionActive = useSectionActive()
   const scrollHintId = useId()
-  const last = orderedColumns.at(-1)
-  const pinEdges = pinOrderEdges && !isSelectEnabled && orderedColumns[0]?.key === 'orderNo'
-    && !!last && isAction(String(last.key), last.title)
-  const { scrollRef, scrollable } = useTableScroll(pinEdges)
+  // 全站表格统一取消首尾列固定，横向滚动时整表随容器自然滑动。
+  void pinOrderEdges
+  const { scrollRef, scrollable } = useTableScroll(false)
   const titles = !scrollLabel && scrollable
     ? orderedColumns.map(column => column.title.trim()).filter(Boolean).slice(0, 2).join('、')
     : ''
@@ -236,7 +235,7 @@ export default function DataTable<T extends object>({
         role={scrollName ? 'region' : undefined} aria-label={scrollName}
         tabIndex={scrollable ? 0 : undefined}
         aria-describedby={scrollable ? scrollHintId : undefined}>
-        <table aria-rowcount={renderVirtual ? data.length + 1 : undefined} ref={tableRef} aria-busy={loading} className="table-fixed text-sm" style={usesPercent ? { width: '100%', minWidth: percentMinWidth } : { width: tableWidth, minWidth: hasCustomWidths ? 0 : '100%' }}>
+        <table aria-rowcount={renderVirtual ? data.length + 1 : undefined} ref={tableRef} aria-busy={loading} className="table-fixed text-sm" style={usesPercent ? { width: '100%', minWidth: percentMinWidth } : { width: tableWidth, minWidth: '100%' }}>
           <colgroup ref={colgroupRef}>
             {isSelectEnabled && <col style={{ width: 56 }} />}
             {orderedColumns.map(col => (
@@ -257,11 +256,12 @@ export default function DataTable<T extends object>({
                   />
                 </th>
               )}
-              {orderedColumns.map((col) => (
+              {orderedColumns.map((col, colIndex) => (
                 <TableColumnHeader
                   key={String(col.key)}
                   column={col}
                   layout={{ startResize, fitColumn, measureWidths, savePixelWidths }}
+                  resizable={colIndex < orderedColumns.length - 1}
                   aria-sort={sortKey === String(col.key) ? (sortDirection === 'asc' ? 'ascending' : 'descending') : undefined}
                   draggable
                   onDragStart={event => { if (resizeCleanupRef.current) event.preventDefault(); else setDraggingKey(String(col.key)) }}

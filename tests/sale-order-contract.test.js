@@ -71,10 +71,17 @@ test('销售明细有服务端上限，批量写入保持行顺序且每批不�
   assert.deepEqual(queries.flatMap(([, params]) => params[0].map(row => row[3])), items.map(item => item.productId))
 })
 
-test('占库契约拒绝旧直放标记，保留明细占库输入', () => {
+test('占库契约拒绝旧直放标记，保留明细占库与分仓拆行输入', () => {
   for (const confirmCreditOverride of [true,false]) assert.throws(()=>reserveSaleSchema.parse({confirmCreditOverride}))
-  const parsed = reserveSaleSchema.parse({items:[{id:3,warehouseId:9,warehouseName:'分仓',qty:1.25}]})
+  const parsed = reserveSaleSchema.parse({
+    items:[{id:3,warehouseId:9,warehouseName:'分仓',qty:1.25}],
+    splits:[{sourceItemId:3,warehouseId:10,warehouseName:'二号仓',qty:2.5}],
+  })
   assert.equal(parsed.items[0].qty,1.25)
+  assert.equal(parsed.splits[0].sourceItemId,3)
+  assert.equal(parsed.splits[0].qty,2.5)
+  assert.throws(() => reserveSaleSchema.parse({ splits: [{ sourceItemId: 3, warehouseId: 10, warehouseName: '二号仓', qty: 0 }] }))
+  assert.throws(() => reserveSaleSchema.parse({ splits: [{ sourceItemId: 3, warehouseId: 10, warehouseName: '二号仓', qty: 1.001 }] }), /2 位小数/)
 })
 
 test('发货契约支持按明细数量并兼容旧 itemIds', () => {

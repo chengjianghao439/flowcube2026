@@ -9,7 +9,7 @@ import { ApiClientError } from '@/api/client'
 import { createRequestKey } from '@/lib/requestKey'
 import { INVENTORY_STALE_TIME, queryKeys } from '@/lib/queryKeys'
 import { PERMISSIONS } from '@/lib/permission-codes'
-import type { CreateSaleParams, ReserveItemOverride, ShipItemRequest } from '@/types/sale'
+import type { CreateSaleParams, ReserveItemOverride, ReserveSplitRequest, ShipItemRequest } from '@/types/sale'
 import { captureKitReadOwner } from './useKits'
 import { useKitOperation } from './useKitOperation'
 import { useActiveWorkspaceTab } from './useActiveWorkspaceTab'
@@ -38,7 +38,7 @@ export const useCreateSale = () => {
   })
 }
 
-type ReserveVariables = {id:number;items?:ReserveItemOverride[];}
+type ReserveVariables = {id:number;items?:ReserveItemOverride[];splits?:ReserveSplitRequest[]}
 type ReleaseVariables = {id:number;items?:ReserveItemOverride[]}
 type ShipVariables = {id:number;items?:ShipItemRequest[]}
 const ordinaryEvents = {reserve:'sale_reserve',release:'sale_reserve',ship:'sale_ship'} as const
@@ -54,7 +54,7 @@ function useOrdinaryMutation<P extends {id:number}>(saleId:number | null | undef
   return {...mutation,recovery:{...write,queryOriginal:()=>recover(false),retry:()=>recover(true)}}
 }
 // 超额仅能走申请审批；保留原请求结果恢复，不提供直接授权重试。
-export const useReserveSale = (saleId?:number | null) => useOrdinaryMutation<ReserveVariables>(saleId,'reserve',v=>v.items?.length?{items:v.items}:{},e=>{
+export const useReserveSale = (saleId?:number | null) => useOrdinaryMutation<ReserveVariables>(saleId,'reserve',v=>({...(v.items?.length?{items:v.items}:{}),...(v.splits?.length?{splits:v.splits}:{})}),e=>{
   if(e instanceof ApiClientError && e.code==='STOCK_SHORTAGE')return
   if(e instanceof ApiClientError && e.code==='CREDIT_LIMIT_EXCEEDED'){
     toast.error('客户授信额度不足，请在超额放行申请中提交审批，批准后再占库')

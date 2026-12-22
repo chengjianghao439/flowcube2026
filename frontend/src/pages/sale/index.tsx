@@ -17,8 +17,6 @@ import { SaleRowActions } from './components/SaleRowActions'
 import SaleCancelDialog from './components/SaleCancelDialog'
 import SaleCancelRecoveryNotice from './components/SaleCancelRecoveryNotice'
 import { useDirtyGuard } from '@/hooks/useDirtyGuard'
-import StockShortageDialog, { type StockShortageItem } from './components/StockShortageDialog'
-import ReserveAllocationDialog from './components/ReserveAllocationDialog'
 import SaleQueryDialog, { type SaleQueryValues } from './SaleQueryDialog'
 import { useSaleList, useCancelSale, useDeleteSale } from '@/hooks/useSale'
 import { getSaleDetailApi } from '@/api/sale'
@@ -117,8 +115,6 @@ export default function SalePage() {
     endDate: effectiveEndDate || undefined,
   })
   const total = data?.pagination?.total ?? 0
-  const [shortageDialog, setShortageDialog] = useState<{ orderId: number; shortages: StockShortageItem[] } | null>(null)
-  const [reserveDialogOrderId, setReserveDialogOrderId] = useState<number | null>(null)
   const cancel        = useCancelSale('ordinary-sale-cancel:list')
   const [cancelOrder, setCancelOrder] = useState<SaleOrder | null>(null)
   const [cancelReason, setCancelReason] = useState('')
@@ -148,6 +144,13 @@ export default function SalePage() {
   function goToDetail(order: SaleOrder, edit = false) {
     const key = `/sale/${order.id}`
     const path = edit ? `${key}?edit=${order.status === 1 ? '1' : 'adjust'}` : key
+    addTab({ key, title: order.orderNo, path })
+    navigate(path)
+  }
+
+  function goToSupplyReserve(order: SaleOrder) {
+    const key = `/sale/${order.id}`
+    const path = `${key}?focus=fulfillment`
     addTab({ key, title: order.orderNo, path })
     navigate(path)
   }
@@ -248,12 +251,13 @@ export default function SalePage() {
     { key: 'totalAmount', title: '折后金额', width: 108, minWidth: 108, noWrap: true, align: 'right', render: (_, r) => <span className="font-medium tabular-nums">{money(Math.max(0, r.totalAmount - (r.discountAmount ?? 0)))}</span> },
     { key: 'receivableStatus', title: '回款状态', width: 100, minWidth: 100, render: (_, r) => { const rs = getReceivableStatus(r); return <SoftStatusLabel label={rs.label} tone={rs.tone} className="whitespace-nowrap" title={rs.dueDate ? `账期至 ${formatDisplayDate(rs.dueDate)}` : undefined} /> } },
     { key: 'warehouseName', title: '仓库', width: 112, minWidth: 112 },
+    { key: 'shipDate', title: '发货日期', width: 108, minWidth: 104, noWrap: true, render: v => <span className="tabular-nums">{v ? formatDisplayDate(v) : '—'}</span> },
     { key: 'operatorName', title: '经办人', width: 90, minWidth: 90, noWrap: true },
     { key: 'createdAt', title: '创建时间', width: 150, minWidth: 150, noWrap: true, render: v => <span className="tabular-nums">{formatDisplayDateTime(v)}</span> },
     { key: 'remark', title: '备注', expandableText: true, width: 92, minWidth: 80, render: v => (v as string) || '—' },
     { key:'id', title:'操作', width:144, minWidth:144, render:(_,r) => <SaleRowActions row={r} anyPending={cancel.isPending || deleteMutate.isPending || !!cancel.recovery?.blocked}
         onAsk={(title,desc,cb)=>openConfirm(title,desc,cb)}
-        onReserveSale={setReserveDialogOrderId} onCancelSale={()=>setCancelOrder(r)} onDeleteSale={id=>deleteMutate.mutate(id, { onSettled: closeConfirm })}
+        onReserveSale={() => goToSupplyReserve(r)} onCancelSale={()=>setCancelOrder(r)} onDeleteSale={id=>deleteMutate.mutate(id, { onSettled: closeConfirm })}
         onViewTask={()=>goToDetail(r)} onDetail={()=>goToDetail(r)} onEdit={()=>goToDetail(r, true)} onPrint={()=>handlePrint(r.id)}
         onPackingList={()=>setPackingListTarget({ orderId: r.id, orderNo: r.orderNo })} /> },
   ]
@@ -300,11 +304,10 @@ export default function SalePage() {
         data={data?.list ?? []}
         loading={isLoading}
         isFetching={isFetching}
-        retainFocusedRow={!!(confirmState.open || cancelOrder || printOrder || packingListTarget || shortageDialog || reserveDialogOrderId)}
+        retainFocusedRow={!!(confirmState.open || cancelOrder || printOrder || packingListTarget)}
         onRowDoubleClick={goToDetail}
         fluid
         scrollLabel="销售订单表格"
-        pinOrderEdges
         columnStorageKey="sale:classic-v5"
       />}
 
@@ -357,19 +360,6 @@ export default function SalePage() {
         resetValues={{ startDate: defaultRange.start, endDate: defaultRange.end }}
         onClose={() => setQueryOpen(false)}
         onApply={applyQuery}
-      />
-
-      <StockShortageDialog
-        open={!!shortageDialog}
-        onClose={() => setShortageDialog(null)}
-        shortages={shortageDialog?.shortages ?? []}
-      />
-
-      <ReserveAllocationDialog
-        open={!!reserveDialogOrderId}
-        orderId={reserveDialogOrderId}
-        onClose={() => setReserveDialogOrderId(null)}
-        onShortage={(orderId, shortages) => setShortageDialog({ orderId, shortages })}
       />
     </div>
   )

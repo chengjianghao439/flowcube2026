@@ -45,31 +45,7 @@ test('未单独命名的报表也可用键盘横移，按表头识别滚动区�
   expect(scroll.hasAttribute('data-scroll-right')).toBe(false)
 })
 
-test('订单表头用键盘调宽时，列名和手柄要在单号与操作列之间一起露出', () => {
-  vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(720)
-  vi.spyOn(HTMLElement.prototype, 'scrollWidth', 'get').mockReturnValue(1100)
-  vi.spyOn(HTMLElement.prototype, 'offsetWidth', 'get').mockReturnValue(120)
-  act(() => root!.render(<DataTable scrollLabel="采购" pinOrderEdges data={[]} columns={[
-    { key: 'orderNo', title: '单号' }, { key: 'amount', title: '金额' }, { key: 'actions', title: '操作' },
-  ]} />))
-  const pane = host.querySelector<HTMLElement>('[data-table-scroll]')!
-  const [first, amount, last] = [...pane.querySelectorAll('th')]
-  const rect = (left: number, width: number) => new DOMRect(left, 0, width, 38)
-  vi.spyOn(first, 'getBoundingClientRect').mockReturnValue(rect(20, 120))
-  vi.spyOn(last, 'getBoundingClientRect').mockReturnValue(rect(620, 120))
-  const pos = vi.spyOn(amount, 'getBoundingClientRect').mockReturnValue(rect(24, 120))
-  const handle = amount.querySelector('button')!
-  pane.scrollLeft = 260
-  handle.focus()
-  expect(pane.scrollLeft).toBe(144)
-  first.querySelector('button')!.focus()
-  expect(pane.scrollLeft).toBe(144)
-  pos.mockReturnValue(rect(580, 120))
-  handle.focus()
-  expect(pane.scrollLeft).toBe(224)
-})
-
-test('横向表格只在有剩余列的一侧标记边缘，固定首尾列和扩宽后仍然正确', () => {
+test('横向表格只在有剩余列的一侧标记边缘，不固定首尾列，扩宽后正确清除滚动状态', () => {
   let width = 800
   const resize = new Set<() => void>()
   vi.stubGlobal('ResizeObserver', class {
@@ -94,7 +70,7 @@ test('横向表格只在有剩余列的一侧标记边缘，固定首尾列和�
     expect(scroller.hasAttribute('data-scroll-right')).toBe(showRight)
   }
   expect(scroller.tabIndex).toBe(0)
-  expect(scroller.hasAttribute('data-pinned-edges')).toBe(true)
+  expect(scroller.hasAttribute('data-pinned-edges')).toBe(false)
   check(0, false, true)
   check(30, true, true)
   check(79.75, true, false)
@@ -276,24 +252,24 @@ test('长备注可就地展开完整内容，商品身份仍完整显示，双�
 
 test('多选框不参与业务列宽快照，拖拽后保留每列对应关系', () => {
   render(columns, true); measure([56, 240, 360, 180]); down(); up(320)
-  expect(widths()).toEqual([56, 260, 360, 180])
-  expect(JSON.parse(localStorage.getItem('flowcube:table-columns:resize-test')!).widths).toEqual({ name: 260, code: 360, actions: 180 })
+  expect(widths()).toEqual([56, 260, 340, 180])
+  expect(JSON.parse(localStorage.getItem('flowcube:table-columns:resize-test')!).widths).toEqual({ name: 260, code: 340, actions: 180 })
 })
-test('容器撑宽后拖动保持其他列实际宽度，松手不跳变', () => {
+test('容器撑宽后拖动按相邻分隔线联动，松手不跳变', () => {
   render(); measure([280, 300, 320]); down(); move(340)
-  expect(widths()).toEqual([320, 300, 320])
+  expect(widths()).toEqual([320, 260, 320])
   up(340)
-  expect(widths()).toEqual([320, 300, 320])
+  expect(widths()).toEqual([320, 260, 320])
 })
 test('父页面刷新但列定义未变时不重置正在拖动的宽度', () => {
   render(); measure([280, 300, 320]); down(); move(340)
   render(columns.map(c => ({ ...c })))
-  expect(widths()).toEqual([320, 300, 320])
+  expect(widths()).toEqual([320, 260, 320])
   up(340)
 })
-test('单列表格也可独立调整列宽', () => {
-  render(columns.slice(0, 1)); measure([400]); down(); up(360)
-  expect(widths()).toEqual([460])
+test('单列表格不渲染外侧列宽把手', () => {
+  render(columns.slice(0, 1))
+  expect(host.querySelector('[aria-label="调整名称列宽"]')).toBeNull()
 })
 test('拖拽时关闭表格会解除全局监听并恢复原鼠标状态', () => {
   render(); measure([280, 300, 320])
@@ -312,18 +288,18 @@ test('旧比例设置按原口径加载，手动调整转为像素且重新挂�
   act(() => root!.render(<DataTable columns={fluidColumns} data={[]} fluid columnStorageKey="resize-test" />))
   expect(host.querySelector('col')!.style.width).toBe('25%')
   measure([250, 350, 400]); down(); move(350)
-  expect(widths()).toEqual([300, 350, 400]); up(350)
+  expect(widths()).toEqual([300, 300, 400]); up(350)
   act(() => root!.unmount()); root = createRoot(host)
   act(() => root!.render(<DataTable columns={fluidColumns} data={[]} fluid columnStorageKey="resize-test" />))
-  expect(widths()).toEqual([300, 350, 400])
+  expect(widths()).toEqual([300, 300, 400])
 })
 
-test('放大不受相邻列限制，缩小只限制本列最小宽度', () => {
+test('放大优先向右侧借宽且不受相邻列限制，缩小限制本列最小宽度', () => {
   render(); measure([280, 300, 320]); down(); move(900); up(900)
-  expect(widths()).toEqual([880, 300, 320])
-  expect(host.querySelector('table')!.style.width).toBe('1500px')
-  measure([880, 300, 320]); down(); up(-900)
-  expect(widths()).toEqual([80, 300, 320])
+  expect(widths()).toEqual([880, 80, 320])
+  expect(host.querySelector('table')!.style.width).toBe('1280px')
+  measure([880, 80, 320]); down(); up(-900)
+  expect(widths()).toEqual([80, 80, 320])
 })
 
 
@@ -371,7 +347,7 @@ test('一帧内合并鼠标事件，取消后不执行遗留预览', () => {
     window.dispatchEvent(new MouseEvent('mousemove', { clientX: 340 }))
   })
   expect(frames.size).toBe(1)
-  flushFrames(); expect(widths()).toEqual([320, 300, 320])
+  flushFrames(); expect(widths()).toEqual([320, 260, 320])
   act(() => window.dispatchEvent(new MouseEvent('mousemove', { clientX: 360 })))
   act(() => window.dispatchEvent(new Event('blur')))
   expect(frames.size).toBe(0)
@@ -382,18 +358,46 @@ test('方向键可精确调整，存储不可用也不阻断交互', () => {
   render(); measure([280, 300, 320])
   vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new Error('Storage disabled') })
   act(() => host.querySelector('[aria-label="调整名称列宽"]')!.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', shiftKey: true, bubbles: true })))
-  expect(widths()).toEqual([320, 300, 320])
+  expect(widths()).toEqual([320, 260, 320])
 })
 
-test('操作列可独立拖动调整宽度并在重新挂载后保留', () => {
+test('最右侧列不提供右侧外边拖柄，拖动其左侧分隔线可双向调窄与调宽且不溢出', () => {
   render(); measure([280, 300, 180])
-  const handle = host.querySelector('[aria-label="调整操作列宽"]')
+  expect(host.querySelector('[aria-label="调整操作列宽"]')).toBeNull()
+  const handle = host.querySelector('[aria-label="调整编码列宽"]')
   expect(handle).not.toBeNull()
-  act(() => handle!.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, clientX: 700, button: 0 })))
-  move(760); up(760)
-  expect(widths()).toEqual([280, 300, 240])
+  // 向右拖 60px：编码加宽、操作列从 180 调窄到 120，总宽保持 760px 不产生横向滚动
+  act(() => handle!.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, clientX: 500, button: 0 })))
+  move(560); up(560)
+  expect(widths()).toEqual([280, 360, 120])
+  expect(host.querySelector('table')!.style.width).toBe('760px')
+  // 继续向右大幅拖动：最右列在 80px 最小宽处平滑止步，不把最右列挤出可视区
+  measure([280, 360, 120])
+  act(() => handle!.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, clientX: 500, button: 0 })))
+  move(700); up(700)
+  expect(widths()).toEqual([280, 400, 80])
+  expect(host.querySelector('table')!.style.width).toBe('760px')
+  // 向左拖 30px：把宽度还给最右列，支持双向微调
+  measure([280, 400, 80])
+  act(() => handle!.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, clientX: 500, button: 0 })))
+  move(470); up(470)
+  expect(widths()).toEqual([280, 370, 110])
   act(() => root!.unmount()); root = createRoot(host); render()
-  expect(widths()).toEqual([280, 300, 240])
+  expect(widths()).toEqual([280, 370, 110])
+})
+
+test('贴合容器宽度时向左调窄内侧列把空间交给右侧相邻列，不拉宽最右列；有溢出时先收回溢出', () => {
+  render()
+  const scroller = host.querySelector<HTMLElement>('[data-table-scroll]')!
+  vi.spyOn(scroller, 'clientWidth', 'get').mockReturnValue(760)
+  // 贴合容器（总宽 760 = 容器宽 760）：向左调窄名称 40px，空间交给编码，操作列维持 180 不被反拉变宽
+  measure([280, 300, 180]); down(); move(260); up(260)
+  expect(widths()).toEqual([240, 340, 180])
+  expect(host.querySelector('table')!.style.width).toBe('760px')
+  // 溢出状态（总宽 820，超出 60px）：向左调窄名称 80px，先收回 60px 溢出，再把剩余 20px 给编码
+  measure([340, 300, 180]); down(); move(220); up(220)
+  expect(widths()).toEqual([260, 320, 180])
+  expect(host.querySelector('table')!.style.width).toBe('760px')
 })
 
 test('操作列可拖到普通列之前，顺序和宽度一起保存', () => {
@@ -408,17 +412,18 @@ test('操作列可拖到普通列之前，顺序和宽度一起保存', () => {
   expect(Array.from(host.querySelectorAll('th span[title]'), el => el.textContent)).toEqual(['操作', '名称', '编码'])
 })
 
-test('以标题识别的操作列支持键盘调整且双击按钮不触发行双击', () => {
+test('操作列拖到最右前支持键盘调整，最右列无外侧拖柄且双击按钮不触发行双击', () => {
   const onAction = vi.fn(); const onRowDoubleClick = vi.fn()
   act(() => root!.render(<DataTable columns={[...columns.slice(0, 2), {
     key: 'id', title: '操作', width: 120,
     render: () => <button onClick={onAction}>编辑</button>,
   }]} data={[{ id: 1, name: '商品', code: 'P001' }]} onRowDoubleClick={onRowDoubleClick} />))
   measure([280, 300, 120])
-  const handle = host.querySelector('[aria-label="调整操作列宽"]')
+  expect(host.querySelector('[aria-label="调整操作列宽"]')).toBeNull()
+  const handle = host.querySelector('[aria-label="调整编码列宽"]')
   expect(handle).not.toBeNull()
   act(() => handle!.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true })))
-  expect(widths()).toEqual([280, 300, 130])
+  expect(widths()).toEqual([280, 310, 110])
   const button = host.querySelector('tbody button')!
   act(() => button.dispatchEvent(new MouseEvent('click', { bubbles: true })))
   act(() => button.dispatchEvent(new MouseEvent('dblclick', { bubbles: true })))

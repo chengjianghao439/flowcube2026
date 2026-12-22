@@ -96,6 +96,7 @@ export interface CommercialBody {
   commercialGroups: CommercialInput[]
   discountAmount?: number
   isUrgent?: boolean
+  shipDate?: string | null
   remark?: string
   shippingProduct?: string | null
   carrierId?: number | null

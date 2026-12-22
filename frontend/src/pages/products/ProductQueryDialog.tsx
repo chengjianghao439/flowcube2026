@@ -1,11 +1,24 @@
 import { QueryFormLayout } from '@/components/shared/QueryFormLayout'
-import { useEffect, useId, useState } from 'react'
+import { useEffect, useId, useMemo, useState } from 'react'
 import { QueryDialog } from '@/components/shared/QueryDialog'
 import { Input } from '@/components/ui/input'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
-import CategoryTreeSelect from '@/components/shared/CategoryTreeSelect'
-import { SupplierFinder } from '@/components/finder'
+import { CategoryFinder, SupplierFinder } from '@/components/finder'
 import { PickerField } from '@/components/shared/PickerField'
+import { useCategoryTree } from '@/hooks/useCategories'
+import type { Category } from '@/types/categories'
+
+function findCategoryName(nodes: Category[], id: number | null): string {
+  if (id == null) return ''
+  for (const node of nodes) {
+    if (node.id === id) return node.name
+    if (node.children?.length) {
+      const found = findCategoryName(node.children, id)
+      if (found) return found
+    }
+  }
+  return ''
+}
 
 /** 商品查询弹窗对外的筛选值（与 URL 参数一一对应） */
 export interface ProductQueryValues {
@@ -33,14 +46,31 @@ interface Props {
 
 export default function ProductQueryDialog({ open, initial, onClose, onApply }: Props) {
   const [draft, setDraft] = useState<ProductQueryValues>(EMPTY)
+  const [pickedCategory, setPickedCategory] = useState<{ id: number; name: string } | null>(null)
+  const [categoryOpen, setCategoryOpen] = useState(false)
   const [supplierOpen, setSupplierOpen] = useState(false)
+  const { data: categoryTree = [] } = useCategoryTree(undefined, open)
   const priceErrorId = useId()
   const minPrice = Number(draft.minPrice)
   const maxPrice = Number(draft.maxPrice)
   const priceInvalid = Boolean(draft.minPrice && draft.maxPrice && Number.isFinite(minPrice) && Number.isFinite(maxPrice) && minPrice > maxPrice)
   const apply = () => { if (!priceInvalid) onApply(draft) }
 
-  useEffect(() => { if (open) setDraft(initial) }, [open, initial])
+  useEffect(() => {
+    if (open) {
+      setDraft(initial)
+      setPickedCategory(null)
+    } else {
+      setCategoryOpen(false)
+      setSupplierOpen(false)
+    }
+  }, [open, initial])
+
+  const categoryName = useMemo(() => {
+    if (draft.categoryId == null) return ''
+    if (pickedCategory?.id === draft.categoryId) return pickedCategory.name
+    return findCategoryName(categoryTree, draft.categoryId)
+  }, [draft.categoryId, pickedCategory, categoryTree])
 
   return (
     <>
@@ -50,7 +80,7 @@ export default function ProductQueryDialog({ open, initial, onClose, onApply }: 
         title="查询商品"
         width={520}
         onClose={onClose}
-        onReset={() => setDraft(EMPTY)}
+        onReset={() => { setDraft(EMPTY); setPickedCategory(null) }}
         applyDisabled={priceInvalid}
         onApply={apply}
       >
@@ -66,16 +96,16 @@ export default function ProductQueryDialog({ open, initial, onClose, onApply }: 
             />
           </label>
 
-          <label className="flex flex-col gap-1 col-span-2">
-            <span className="text-xs font-medium text-muted-foreground">分类</span>
-            <CategoryTreeSelect
-              value={draft.categoryId}
-              onChange={(v: number | null) => setDraft(d => ({ ...d, categoryId: v }))}
-              emptyLabel="全部分类"
-              leafOnly
-              className="h-9 w-full"
+          <div className="col-span-2">
+            <PickerField
+              className="h-9"
+              label="分类"
+              placeholder="全部分类"
+              value={categoryName}
+              onOpen={() => setCategoryOpen(true)}
+              onClear={() => { setDraft(d => ({ ...d, categoryId: null })); setPickedCategory(null) }}
             />
-          </label>
+          </div>
 
           <label className="flex flex-col gap-1">
             <span className="text-xs font-medium text-muted-foreground">状态</span>
@@ -126,8 +156,16 @@ export default function ProductQueryDialog({ open, initial, onClose, onApply }: 
         </QueryFormLayout>
       </QueryDialog>
 
+      <CategoryFinder
+        open={open && categoryOpen}
+        value={draft.categoryId}
+        leafOnly
+        onClose={() => setCategoryOpen(false)}
+        onConfirm={c => { setDraft(d => ({ ...d, categoryId: c.id })); setPickedCategory(c) }}
+      />
+
       <SupplierFinder
-        open={supplierOpen}
+        open={open && supplierOpen}
         onClose={() => setSupplierOpen(false)}
         onConfirm={r => setDraft(d => ({ ...d, supplierId: r.id, supplierName: r.name }))}
       />

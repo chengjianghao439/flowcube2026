@@ -345,14 +345,14 @@ export function WorkspaceTabs() {
         </button>
 
         {menuOpen && (
-          <div id={menuId} role="menu" aria-label="标签操作" onKeyDown={handleMenuKeyDown} className="absolute right-0 top-9 z-50 w-32 overflow-hidden rounded-lg border border-border bg-popover py-1 shadow-lg">
+          <div id={menuId} role="menu" aria-label="标签操作" onKeyDown={handleMenuKeyDown} className="absolute right-0 top-9 z-50 w-max overflow-hidden rounded-lg border border-border bg-popover py-1 shadow-lg">
             <button
               type="button"
               role="menuitem"
               tabIndex={-1}
               ref={element => { menuItemsRef.current[0] = element }}
               onClick={handleCloseOthers}
-              className="flex w-full items-center px-3 py-1.5 text-xs text-foreground outline-none transition-colors hover:bg-muted focus-visible:bg-muted focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+              className="flex w-full items-center whitespace-nowrap px-3 py-1.5 text-xs text-foreground outline-none transition-colors hover:bg-muted focus-visible:bg-muted focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
             >
               关闭其他标签
             </button>
@@ -362,7 +362,7 @@ export function WorkspaceTabs() {
               tabIndex={-1}
               ref={element => { menuItemsRef.current[1] = element }}
               onClick={handleCloseAll}
-              className="flex w-full items-center px-3 py-1.5 text-xs text-destructive-ink outline-none transition-colors hover:bg-muted focus-visible:bg-muted focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+              className="flex w-full items-center whitespace-nowrap px-3 py-1.5 text-xs text-destructive-ink outline-none transition-colors hover:bg-muted focus-visible:bg-muted focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
             >
               关闭全部标签
             </button>

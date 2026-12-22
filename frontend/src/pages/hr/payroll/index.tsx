@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Calculator, CheckCircle2, Plus, UserPlus } from 'lucide-react'
 import PageHeader from '@/components/shared/PageHeader'
 import { SectionCard } from '@/components/shared/SectionCard'
 import { SoftStatusLabel } from '@/components/shared/StatusBadge'
@@ -230,11 +229,11 @@ export default function HrPayrollPage() {
             <Button size="sm" variant="outline" className="h-9" onClick={() => setRatesDialogOpen(true)}>
               社保比例
             </Button>
-            <Button size="sm" variant="outline" className="h-9 gap-1.5" onClick={() => { setEditingEmp(null); setEmpName(''); setEmpNo(''); setEmpDept(''); setEmpDialogOpen(true) }}>
-              <UserPlus className="h-4 w-4" aria-hidden="true" />新增员工
+            <Button size="sm" variant="outline" className="h-9" onClick={() => { setEditingEmp(null); setEmpName(''); setEmpNo(''); setEmpDept(''); setEmpDialogOpen(true) }}>
+              新增员工
             </Button>
-            <Button size="sm" className="h-9 gap-1.5" onClick={() => setPayrollDialogOpen(true)}>
-              <Plus className="h-4 w-4" aria-hidden="true" />新建工资单
+            <Button size="sm" className="h-9" onClick={() => setPayrollDialogOpen(true)}>
+              新建工资单
             </Button>
           </div>
         ) : undefined}
@@ -334,9 +333,8 @@ export default function HrPayrollPage() {
                   }}>批量保存</Button>
                 )}
                 {(detail.status === 1 || detail.status === 2) && (
-                  <Button size="sm" variant="outline" className="h-9 gap-1" disabled={calcPayroll.isPending}
+                  <Button size="sm" variant="outline" className="h-9" disabled={calcPayroll.isPending}
                     onClick={() => setConfirmCalcOpen(true)}>
-                    <Calculator className="h-3.5 w-3.5" aria-hidden="true" />
                     {calcPayroll.isPending ? '核算中…' : (detail.status === 1 ? '核算个税' : '重新核算')}
                   </Button>
                 )}
@@ -348,9 +346,8 @@ export default function HrPayrollPage() {
                 )}
                 {detail.accruedAt && <SoftStatusLabel label="已计提" tone="info" />}
                 {detail.status === 2 && (
-                  <Button size="sm" className="h-9 gap-1" disabled={payPayroll.isPending}
+                  <Button size="sm" className="h-9" disabled={payPayroll.isPending}
                     onClick={() => { setPayDate(todayYmd()); setPayAccountId(''); setConfirmPayId(detail.id) }}>
-                    <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
                     {payPayroll.isPending ? '发放中…' : '确认发放'}
                   </Button>
                 )}

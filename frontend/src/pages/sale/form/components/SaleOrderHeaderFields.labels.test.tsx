@@ -27,7 +27,7 @@ test('销售表头的每个可见字段标签对应具体控件，选择器不�
   cleanup = async () => { await act(async () => root.unmount()); host.remove() }
   const change = vi.fn()
   await act(async () => root.render(<MemoryRouter><SaleOrderHeaderFields customerId="" customerName="" customerError={false} setCustomerFinderOpen={change} warehouseId="" setWarehouseId={change} setWarehouseName={change} warehouseError={false} setWarehouseError={change} carrierId="" setCarrierId={change} carrierOptions={[]} shippingProduct="" setShippingProduct={change} freightType="" setFreightType={change} receiverName="" setReceiverName={change} receiverPhone="" setReceiverPhone={change} receiverAddress="" setReceiverAddress={change} remark="" setRemark={change} /></MemoryRouter>))
-  for (const name of ['客户', '出库仓库', '承运商', '运费方式', '收货人', '联系电话', '收货地址', '备注']) {
+  for (const name of ['客户', '出库仓库', '发货日期', '承运商', '运费方式', '收货人', '联系电话', '收货地址', '备注']) {
     const label = [...host.querySelectorAll('label')].find(node => node.textContent?.includes(name))!
     expect(label, name).toBeDefined(); expect(label.htmlFor, name).not.toBe('')
     expect(host.querySelector(`[id="${label.htmlFor}"]`), name).not.toBeNull()

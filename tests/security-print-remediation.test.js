@@ -296,7 +296,10 @@ test('Windows RAW 异步提交内置脚本，失败也清理专用标签目录',
   await assert.rejects(printer.printZpl({ printerName: '离线标签', content: '^XA^FDlabel^FS^XZ' }), /controlled spool timeout/)
   assert.ok(spool)
   assert.equal(fs.existsSync(path.dirname(spool)), false)
-  assert.deepEqual(require('../desktop/package.json').build.asarUnpack, ['lib/print-zpl-raw.ps1'])
+  assert.deepEqual(require('../desktop/package.json').build.asarUnpack, [
+    'lib/print-zpl-raw.ps1',
+    'lib/print-gdi-bitmap.ps1',
+  ])
 })
 
 test('两个并发 RAW 批次按整批串行，前者失败后后者可继续', async () => {

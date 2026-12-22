@@ -39,6 +39,8 @@ interface Props<T extends RowLike> {
   notice?: ReactNode
   /** 列表数据列（不含操作列，操作列自动追加） */
   columns: TableColumn<T>[]
+  /** 列布局存储键（默认 `base-crud-${queryKey[0]}`；列结构调整时可显式升版以重置旧缓存顺序） */
+  columnStorageKey?: string
   /** 列表查询：queryKey + queryFn */
   queryKey: readonly unknown[]
   listQuery: () => Promise<{ list?: T[] } | T[]>
@@ -92,7 +94,7 @@ interface Props<T extends RowLike> {
 
 export default function BaseCrudPage<T extends RowLike>(props: Props<T>) {
   const {
-    title, description, notice, columns: dataColumns, queryKey, listQuery, deleteApi, deleteMessage,
+    title, description, notice, columns: dataColumns, columnStorageKey, queryKey, listQuery, deleteApi, deleteMessage,
     renderForm, submitForm, saveSuccessMessage, formTitle, formWidthClass = 'max-w-md',
     renderRowExtra, renderActions, createLabel = '新建', canCreate = true, canEdit = true, canDelete = true, canSubmit, headerActions, renderToolbar,
     formIdentity, emptyText, emptyState, showActions = true, recordUnit,
@@ -209,7 +211,7 @@ export default function BaseCrudPage<T extends RowLike>(props: Props<T>) {
         <EmptyState variant="no-permission" description={`当前账号无权查看${title.replace(/管理$/, '')}。`} />
       ) : isError ? (
         <QueryErrorState error={error} onRetry={() => void refetch()} title={`${title}加载失败`} />
-      ) : <DataTable fluid virtualized scrollLabel={`${title}表格`} columnStorageKey={`base-crud-${queryKey[0]}`} columns={columns} data={list} loading={isLoading} isFetching={isFetching} rowKey="id" emptyState={emptyState ?? <EmptyState variant="no-data" title={emptyText ?? `暂无${title.replace(/管理$/, '')}`} description={emptyText ? undefined : renderToolbar ? '当前列表没有匹配记录，可使用上方查询核对筛选范围。' : canCreate ? `使用右上角「${createLabel}」添加记录。` : '当前没有可查看的记录。'} />} />}
+      ) : <DataTable fluid virtualized scrollLabel={`${title}表格`} columnStorageKey={columnStorageKey ?? `base-crud-${queryKey[0]}`} columns={columns} data={list} loading={isLoading} isFetching={isFetching} rowKey="id" emptyState={emptyState ?? <EmptyState variant="no-data" title={emptyText ?? `暂无${title.replace(/管理$/, '')}`} description={emptyText ? undefined : renderToolbar ? '当前列表没有匹配记录，可使用上方查询核对筛选范围。' : canCreate ? `使用右上角「${createLabel}」添加记录。` : '当前没有可查看的记录。'} />} />}
       {!isError && !isLoading && <ListSummary total={(data as { pagination?: { total?: number } } | undefined)?.pagination?.total ?? list.length} unit={recordUnit} />}
 
       <Dialog open={formOpen} onOpenChange={v => !v && closeDialog()}>

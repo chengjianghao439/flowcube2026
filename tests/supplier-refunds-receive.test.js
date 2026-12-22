@@ -232,6 +232,7 @@ function originalPR(f){
   return load('modules/returns/returns-purchase.service.js',{
     '../../config/db':{pool:{getConnection:async()=>f.conn}},'../purchase/purchase.cash-money':require('../backend/src/modules/purchase/purchase.cash-money'),'../../utils/cashMoney':require('../backend/src/utils/cashMoney'),'../../utils/AppError':AppError,
     '../../utils/statusTransition':transition,'../../constants/documentStatusRules':status,
+    '../../constants/purchaseOrderStatus':require('../backend/src/constants/purchaseOrderStatus'),
     './return-events.service':{RETURN_EVENT:{CANCELLED:'cancelled',CANCEL_REQUESTED:'cancelRequested'},record:async(conn,event)=>{assert.equal(conn,f.conn);assert.equal(event.payload.supplierRefundReceived,true);assert.match(event.description,/财务核对/)}},
     '../../constants/warehouseTaskStatus':wt,'../../utils/requestContext':{getRequestId:()=>null},'../../utils/operationRequest':{},
     './returns.helpers':{assertReturnPaymentHeadroom:async()=>{throw Error('cancel may not alter AP')}},

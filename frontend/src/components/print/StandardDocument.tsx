@@ -5,7 +5,7 @@ import type { TemplateElement } from '@/types/print-template'
 import { PartyPrintText } from './PartyPrintText'
 
 export const DOCUMENT_PX_PER_MM = 96 / 25.4
-export const documentTypeface = "Arial, 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif"
+export const documentTypeface = "'Inter', 'Noto Sans SC', -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif"
 
 /** 用公司的原始标识，宽版或方形都等比例放入预留区，加载失败不印破图图标。 */
 export function PrintLogo({ src, align = 'right' }: { src?: string; align?: TemplateElement['textAlign'] }) {

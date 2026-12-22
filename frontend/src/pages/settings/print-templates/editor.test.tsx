@@ -97,8 +97,8 @@ test('已有 A4 模板加载后按实际画布列宽缩放，手动重置不随�
   expect(mocks.save.mock.calls[0][0]).toMatchObject({ id: 10, type: 1, paperSize: 'A4', layout: { elements: [field] } })
 })
 
-test('可选模板只含三类单据及七类标签', () => {
-  expect(TEMPLATE_TYPES.map(option => option.value)).toEqual([1, 2, 3, 5, 6, 7, 8, 9, 10, 11])
+test('可选模板只含三类单据及八类标签', () => {
+  expect(TEMPLATE_TYPES.map(option => option.value)).toEqual([1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12])
 })
 
 test.each([2, 3] as const)('单据 %i 只提供业务中有来源的字段', async type => {
@@ -788,7 +788,7 @@ test('旧指令标签保留原纸型和正文，只传名称、类型及版本',
   expect(mocks.raster).not.toHaveBeenCalled()
 })
 
-test.each([5, 6, 7, 8, 9, 10, 11] as const)('标签 %i 切换窄纸缩放，整步撤销与重做保留自定义内容', async type => {
+test.each([5, 6, 7, 8, 9, 10, 11, 12] as const)('标签 %i 切换窄纸缩放，整步撤销与重做保留自定义内容', async type => {
   const elements = defaultPreviewElements(type)
   elements[0].label = '手调字段'
   mocks.detail.mockResolvedValue({ ...tpl, type, layout: { ...tpl.layout, elements } })

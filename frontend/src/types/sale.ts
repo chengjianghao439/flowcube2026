@@ -107,6 +107,10 @@ export interface SaleOrder {
   status: 1 | 2 | 3 | 4 | 5 | 6
   statusName: string
   isUrgent?: boolean
+  shipDate?: string | null
+  /** 已发送库房且已打印箱贴/面单或已提交直连运单时为 true，禁止直接修改发货与物流信息 */
+  deliveryInfoLocked?: boolean
+  deliveryInfoLockReason?: string | null
   warehouseTaskStatus?: number | null
   warehouseTaskStatusName?: string | null
   /** 非空表示仓库任务正在「拣货退回中」，已拣容器还没逐个扫码归还完，不算真正完成取消 */
@@ -204,6 +208,10 @@ export interface CreateSaleParams {
   /** 整单折扣金额（P2-4） */
   discountAmount?: number
   isUrgent?: boolean
+  shipDate?: string | null
+  /** 已发送库房且已打印箱贴/面单或已提交直连运单时为 true，禁止直接修改发货与物流信息 */
+  deliveryInfoLocked?: boolean
+  deliveryInfoLockReason?: string | null
   shippingProduct?: string | null
   carrierId?: number | null
   carrier?: string
@@ -228,17 +236,25 @@ export interface AdjustSaleResult {
 interface ReserveWarehouseOption {
   warehouseId: number
   warehouseName: string
+  /** 总可用库存（ATP = 现货可用 + 在途可占），占库上限。 */
   available: number
-  /** ACTIVE 容器现货。 */
+  /** ACTIVE 容器现货总数。 */
   quantity?: number
   /** 当前没有被其他任务整容器独占的 ACTIVE 容器现货；仅供拣货可执行性参考。 */
   pickableQuantity?: number
   /** 所有有效订单已预占数量。 */
   reserved?: number
+  /** 已提交采购未上架总数。 */
   expected?: number
+  /** 现货可用（已扣减现货预占，不含采购在途）。 */
+  physicalAvailable?: number
+  /** 在途可占（已提交采购未上架且未被其他单绑定）。 */
+  expectedAvailable?: number
+  /** 最早可占采购单预计到货日（YYYY-MM-DD）。 */
+  earliestExpectedDate?: string | null
 }
 
-/** 占库预览（GET /sale/:id/reserve-preview）：逐行商品 + 各仓可用量，供占库弹窗选仓库/数量 */
+/** 占库预览（GET /sale/:id/reserve-preview）：逐行商品 + 各仓可用量，供占库面板选仓库/数量 */
 interface ReservePreviewItem {
   allowDecimalQty?: boolean
   itemId: number
@@ -254,6 +270,10 @@ interface ReservePreviewItem {
   reservedQty: number
   /** 未占余量 = quantity - reservedQty */
   remainToReserve: number
+  /** 当前明细行已绑定的采购在途数量 */
+  boundQty?: number
+  /** 当前明细行已绑定采购最早预计到货日 */
+  boundExpectedDate?: string | null
   currentWarehouseId: number
   currentWarehouseName: string
   warehouses: ReserveWarehouseOption[]
@@ -280,6 +300,14 @@ export interface ReserveItemOverride {
   warehouseId: number
   warehouseName: string
   /** 本次要占的数量（可 < 需求，未传/0 表示不占该行） */
+  qty: number
+}
+
+/** POST /sale/:id/reserve 的分仓拆行占库：从原明细行拆出部分数量到另一仓库并占库 */
+export interface ReserveSplitRequest {
+  sourceItemId: number
+  warehouseId: number
+  warehouseName: string
   qty: number
 }
 

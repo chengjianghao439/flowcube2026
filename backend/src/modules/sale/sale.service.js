@@ -1,6 +1,6 @@
 const { autoAssignAfterCommit } = require('../warehouse-tasks/warehouse-tasks.sorting-bin')
 const { financialTarget, assertLegacyCut } = require('./sale.commercial-financial')
-const {cashNumber,sumCashCents,storedCashCents}=require('../../utils/cashMoney')
+const {cashNumber,sumCashCents,storedCashCents,ratioCents}=require('../../utils/cashMoney')
 const handlingGuards = require('../disposal/disposal.handling.target-guards')
 const commercialDispatch = require('./sale.commercial-dispatch')
 const commercialStore = require('./sale.commercial-store')
@@ -12,6 +12,7 @@ const { loadSalePresentation } = require('./sale.presentation')
 const { insertSaleItems } = require('./sale.items')
 const { appendSaleEvent } = require('./sale.events')
 const { fmt } = require('./sale.format')
+const { beijingTodayYmd } = require('../../utils/backendTime')
 const { syncPickingByWarehouseTaskWithinTransaction } = require('./sale.picking-sync')
 const { releaseBatches, canSupplementRelease } = require('./sale.release-batches')
 const { pool } = require('../../config/db')
@@ -332,7 +333,7 @@ async function findById(id, scopeWarehouseIds = null, closurePermissions = null)
   })
 }
 
-async function create({ customerId, warehouseId, remark, isUrgent = false,
+async function create({ customerId, warehouseId, shipDate, remark, isUrgent = false,
   carrierId, carrier, freightType, shippingProduct, receiverName, receiverPhone, receiverAddress, items, operator, requestKey, discountAmount, scopeWarehouseIds = null, commercialModel, commercialGroups, repeatCreate = false, disposalSource, disposalSourceAuthorized = false }) {
   if (disposalSource !== undefined && (commercialModel !== undefined || commercialGroups !== undefined || repeatCreate)) throw new AppError('处理来源不支持套单或重复开单组合', 400, 'DISPOSAL_HANDLING_INPUT_INVALID')
   commercialStore.assertRequestKey(commercialModel,requestKey)
@@ -344,7 +345,7 @@ async function create({ customerId, warehouseId, remark, isUrgent = false,
     for (const g of commercialGroups || []) assertInScope(scopeWarehouseIds,g.warehouseId || warehouseId,'销售单')
     // 创建类动作没有既有单据 ID 可绑，用**载荷指纹**充当作用域（2026-09-18 审计 [6] 收尾）：
     // 同一次创建的重试仍幂等，而把同一个键误用到另一次内容不同的创建上时不会再回放上一单的结果。
-    const creationPayload = { customerId, warehouseId, remark, ...(isUrgent ? { isUrgent: true } : {}), carrierId, carrier, freightType, shippingProduct, receiverName, receiverPhone, receiverAddress, items, discountAmount, commercialModel, commercialGroups,
+    const creationPayload = { customerId, warehouseId, ...(shipDate !== undefined ? { shipDate } : {}), remark, ...(isUrgent ? { isUrgent: true } : {}), carrierId, carrier, freightType, shippingProduct, receiverName, receiverPhone, receiverAddress, items, discountAmount, commercialModel, commercialGroups,
       ...(disposalSource !== undefined ? { disposalSource } : {}) }
     // Opt-in only: no source does not load/query the new domain or add fingerprint fields.
     const handling = disposalSource !== undefined ? require('../disposal/disposal.handling.targets') : null
@@ -389,9 +390,10 @@ async function create({ customerId, warehouseId, remark, isUrgent = false,
     const total = commercial ? commercial.total : cashNumber(sumCashCents(folded.map(i=>i.amount)))
     const discount = Math.max(0, Number(discountAmount) || 0)
     assertDiscountWithinTotal(discount, total)
+    const resolvedShipDate = shipDate === undefined ? beijingTodayYmd() : (shipDate || null)
     const [r] = await conn.query(
-      `INSERT INTO sale_orders (order_no,customer_id,customer_name,warehouse_id,warehouse_name,sale_date,total_amount,discount_amount,is_urgent,remark,carrier_id,carrier,freight_type,receiver_name,receiver_phone,receiver_address,shipping_product,operator_id,operator_name,cash_policy) VALUES (?,?,?,?,?,CURDATE(),?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-      [orderNo,customerId,customerName,warehouseId,warehouseName,total,discount,isUrgent ? 1 : 0,remark||null,carrierId||null,carrier||null,freightType||null,receiverName||null,receiverPhone||null,receiverAddress||null,shippingProduct,operator.userId,operator.realName,'cash-cents-v1']
+      `INSERT INTO sale_orders (order_no,customer_id,customer_name,warehouse_id,warehouse_name,sale_date,ship_date,total_amount,discount_amount,is_urgent,remark,carrier_id,carrier,freight_type,receiver_name,receiver_phone,receiver_address,shipping_product,operator_id,operator_name,cash_policy) VALUES (?,?,?,?,?,CURDATE(),?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+      [orderNo,customerId,customerName,warehouseId,warehouseName,resolvedShipDate,total,discount,isUrgent ? 1 : 0,remark||null,carrierId||null,carrier||null,freightType||null,receiverName||null,receiverPhone||null,receiverAddress||null,shippingProduct,operator.userId,operator.realName,'cash-cents-v1']
     )
     const orderId = r.insertId
     if (commercial) await commercialStore.save(conn,orderId,1,commercial)
@@ -421,13 +423,13 @@ async function create({ customerId, warehouseId, remark, isUrgent = false,
 }
 
 // 编辑草稿：仅在 status=1（草稿）时允许，整体替换明细行
-async function update(id, { customerId, warehouseId, remark, isUrgent,
+async function update(id, { customerId, warehouseId, shipDate, remark, isUrgent,
   carrierId, carrier, freightType, shippingProduct, receiverName, receiverPhone, receiverAddress, items, operator, scopeWarehouseIds = null, discountAmount, requestKey = null, commercialModel, commercialGroups, expectedRevision, expectedEditFingerprint, changeReason }) {
   normalizeReason(changeReason)
   const conn = await pool.getConnection()
   try {
     await conn.beginTransaction()
-    const orderRow = await lockStatusRow(conn, { table: 'sale_orders', id, columns: 'id, status, is_urgent, warehouse_id, commercial_model, commercial_revision, disposal_handling_link_id', entityName: '销售单' })
+    const orderRow = await lockStatusRow(conn, { table: 'sale_orders', id, columns: 'id, status, is_urgent, ship_date, warehouse_id, commercial_model, commercial_revision, disposal_handling_link_id', entityName: '销售单' })
     assertInScope(scopeWarehouseIds, orderRow.warehouse_id, '销售单')
     const handlingLink = await handlingGuards.readLink(conn, orderRow, 'sale_order', scopeWarehouseIds)
     commercialStore.assertModel(orderRow,{commercialModel,expectedRevision,expectedEditFingerprint},{allowEdit:true})
@@ -438,7 +440,7 @@ async function update(id, { customerId, warehouseId, remark, isUrgent,
     }
     for (const g of commercialGroups || []) assertInScope(scopeWarehouseIds,g.warehouseId || warehouseId,'销售单')
     const action = operationAction('update', id, { ...orderRow, commercial_model: commercialModel || orderRow.commercial_model })
-    const payload = { customerId, warehouseId, remark, ...(isUrgent !== undefined ? { isUrgent } : {}), carrierId, carrier, freightType, shippingProduct, receiverName, receiverPhone, receiverAddress, items, discountAmount, commercialModel, commercialGroups, ...(expectedEditFingerprint ? { expectedEditFingerprint } : {}), ...(changeReason !== undefined ? { changeReason } : {}) }
+    const payload = { customerId, warehouseId, ...(shipDate !== undefined ? { shipDate } : {}), remark, ...(isUrgent !== undefined ? { isUrgent } : {}), carrierId, carrier, freightType, shippingProduct, receiverName, receiverPhone, receiverAddress, items, discountAmount, commercialModel, commercialGroups, ...(expectedEditFingerprint ? { expectedEditFingerprint } : {}), ...(changeReason !== undefined ? { changeReason } : {}) }
     const requestFingerprint = await assertChangeRequest(conn, { requestKey, action, userId: operator?.userId, payload })
     const requestState = await beginCreationOperationRequest(conn, { requestKey, action, userId: operator?.userId ?? null, payload })
     await bindChangeRequest(conn, requestState, requestFingerprint)
@@ -465,9 +467,10 @@ async function update(id, { customerId, warehouseId, remark, isUrgent,
     assertDiscountWithinTotal(discount, total)
     const deliverySnapshot = await snapshotItemCommitments(conn, id)
     const nextUrgent = isUrgent === undefined ? (Number(orderRow.is_urgent) === 1 ? 1 : 0) : (isUrgent ? 1 : 0)
+    const nextShipDate = shipDate === undefined ? (orderRow.ship_date ? beijingTodayYmd(new Date(orderRow.ship_date)) : null) : (shipDate || null)
     await conn.query(
-      `UPDATE sale_orders SET customer_id=?,customer_name=?,warehouse_id=?,warehouse_name=?,total_amount=?,discount_amount=?,is_urgent=?,remark=?,carrier_id=?,carrier=?,freight_type=?,receiver_name=?,receiver_phone=?,receiver_address=?,shipping_product=? WHERE id=?`,
-      [customerId, customerName, warehouseId, warehouseName, total, discount, nextUrgent, remark||null, carrierId||null, carrier||null, freightType||null, receiverName||null, receiverPhone||null, receiverAddress||null, shippingProduct, id]
+      `UPDATE sale_orders SET customer_id=?,customer_name=?,warehouse_id=?,warehouse_name=?,ship_date=?,total_amount=?,discount_amount=?,is_urgent=?,remark=?,carrier_id=?,carrier=?,freight_type=?,receiver_name=?,receiver_phone=?,receiver_address=?,shipping_product=? WHERE id=?`,
+      [customerId, customerName, warehouseId, warehouseName, nextShipDate, total, discount, nextUrgent, remark||null, carrierId||null, carrier||null, freightType||null, receiverName||null, receiverPhone||null, receiverAddress||null, shippingProduct, id]
     )
     if (commercial) await commercialStore.save(conn,id,Number(orderRow.commercial_revision)+1,commercial)
     else {
@@ -604,9 +607,26 @@ async function getReservePreview(id, scopeWarehouseIds = null) {
     availByProduct.get(a.productId).push({
       warehouseId: a.warehouseId, warehouseName: a.warehouseName,
       available: a.available, expected: a.expected, quantity: a.quantity, reserved: a.reserved,
+      physicalAvailable: a.physicalAvailable,
+      expectedAvailable: a.expectedAvailable,
+      earliestExpectedDate: a.earliestExpectedDate ?? null,
       pickableQuantity: pickableByDimension.get(`${a.productId}:${a.warehouseId}`) || 0,
     })
   }
+  const [boundRows] = await pool.query(
+    `SELECT b.sale_order_item_id, SUM(b.qty) AS bound_qty, MIN(p.expected_date) AS earliest_date
+       FROM sale_order_expected_bindings b
+       JOIN purchase_orders p ON p.id = b.purchase_order_id
+      WHERE b.sale_order_id = ? AND b.released_at IS NULL AND p.deleted_at IS NULL AND p.status IN (2, 5)
+      GROUP BY b.sale_order_item_id`,
+    [id],
+  )
+  const boundByItemId = new Map(boundRows.map(row => {
+    const dt = row.earliest_date instanceof Date
+      ? `${row.earliest_date.getFullYear()}-${String(row.earliest_date.getMonth() + 1).padStart(2, '0')}-${String(row.earliest_date.getDate()).padStart(2, '0')}`
+      : (row.earliest_date ? String(row.earliest_date).slice(0, 10) : null)
+    return [Number(row.sale_order_item_id), { boundQty: Number(row.bound_qty || 0), boundExpectedDate: dt }]
+  }))
 
   // 信用预检（文档05：预检是提示不是判定——真正的拦截仍在 reserve 事务内做）。
   // 这里用非事务 pool 查未锁快照，口径与 creditExposure.getCustomerCreditUsed 相同：
@@ -654,6 +674,8 @@ async function getReservePreview(id, scopeWarehouseIds = null) {
       quantity: Number(item.quantity),
       reservedQty: item.reserved_qty != null ? Number(item.reserved_qty) : 0,
       remainToReserve: Math.max(0, Number(item.quantity) - (item.reserved_qty != null ? Number(item.reserved_qty) : 0)),
+      boundQty: boundByItemId.get(Number(item.id))?.boundQty ?? 0,
+      boundExpectedDate: boundByItemId.get(Number(item.id))?.boundExpectedDate ?? null,
       currentWarehouseId: item.warehouse_id != null ? Number(item.warehouse_id) : Number(orderRow.warehouse_id),
       currentWarehouseName: item.warehouse_name || orderRow.warehouse_name,
       warehouses: (availByProduct.get(item.product_id) || []).sort((a, b) => b.available - a.available),
@@ -670,7 +692,7 @@ async function getReservePreview(id, scopeWarehouseIds = null) {
 //
 // items: [{ id, warehouseId, warehouseName, qty }]（qty 为本次要占的数量，>0）
 // 先做一次全量可用量检查（不实际预占），把所有不足的商品一次性收集进错误明细。
-async function reserveStock(id, operator, items = [], { scopeWarehouseIds = null, requestKey = null, commercialModel, expectedRevision, expectedReserveFingerprint, expectedReservationEventId, releaseEventId, releaseProofVersion } = {}) {
+async function reserveStock(id, operator, items = [], { splits = [], scopeWarehouseIds = null, requestKey = null, commercialModel, expectedRevision, expectedReserveFingerprint, expectedReservationEventId, releaseEventId, releaseProofVersion } = {}) {
   const conn = await pool.getConnection()
   try {
     await conn.beginTransaction()
@@ -761,8 +783,15 @@ async function reserveStock(id, operator, items = [], { scopeWarehouseIds = null
     handlingGuards.assertSaleItems(handlingLink, allItemRows, orderRow)
     if (!allItemRows.length) throw new AppError('销售单无明细，无法占用库存', 400)
     const itemById = new Map(allItemRows.map(r => [Number(r.id), r]))
-    // 向后兼容：不传 items（旧客户端/测试）＝占满所有未占余量（等价于旧的整单占库）
-    const effectiveItems = items.length
+    const normalizedSplits = Array.isArray(splits) ? splits : []
+    if (normalizedSplits.length && orderRow.commercial_model === 'kit-v1') {
+      throw new AppError('含成套配件的销售单暂不支持分仓拆行占库', 400, 'RESERVE_SPLIT_NOT_ALLOWED')
+    }
+    if (normalizedSplits.length && releaseEventId != null) {
+      throw new AppError('原释放批次补占不支持同时分仓拆行', 400)
+    }
+    // 向后兼容：不传 items 且不传 splits（旧客户端/测试）＝占满所有未占余量（等价于旧的整单占库）
+    const effectiveItems = (items.length || normalizedSplits.length)
       ? items
       : allItemRows.map(r => ({ id: r.id, qty: Math.max(0, Number(r.quantity) - (Number(r.reserved_qty) || 0)) }))
     const reserveItems = []
@@ -801,11 +830,40 @@ async function reserveStock(id, operator, items = [], { scopeWarehouseIds = null
       selectedWarehouses.set(lineId, whId)
       reserveItems.push({ ...row, reserveQty: qty, warehouseId: whId })
     }
-    if (!reserveItems.length) throw new AppError('本次没有有效的占库数量', 400)
-    assertNoDuplicateSaleItemLines(allItemRows.map(row => ({
-      productId: row.product_id,
-      warehouseId: selectedWarehouses.get(Number(row.id)) ?? row.warehouse_id,
-    })), orderRow.warehouse_id)
+    const splitPlans = []
+    const splitQtyBySource = new Map()
+    for (const sp of normalizedSplits) {
+      const sourceId = Number(sp.sourceItemId)
+      const sourceRow = itemById.get(sourceId)
+      if (!sourceRow) throw new AppError(`分仓原明细行 ${sp.sourceItemId} 不存在`, 400)
+      const whId = Number(sp.warehouseId)
+      assertInScope(scopeWarehouseIds, whId, '销售单')
+      handlingGuards.assertWarehouse(handlingLink, whId)
+      const qty = Number(sp.qty)
+      if (!(qty > 0)) continue
+      splitQtyBySource.set(sourceId, round2((splitQtyBySource.get(sourceId) || 0) + qty))
+      splitPlans.push({ sourceId, sourceRow, warehouseId: whId, reserveQty: qty, product_id: sourceRow.product_id, product_name: sourceRow.product_name, unit: sourceRow.unit })
+    }
+    for (const [sourceId, totalSplitQty] of splitQtyBySource.entries()) {
+      const sourceRow = itemById.get(sourceId)
+      const sourceNewReserve = reserveItems.find(it => Number(it.id) === sourceId)?.reserveQty || 0
+      const remainOrderQty = round2(Number(sourceRow.quantity) - totalSplitQty)
+      const minRequired = round2(Number(sourceRow.reserved_qty || 0) + sourceNewReserve)
+      if (remainOrderQty <= 1e-6 || remainOrderQty < minRequired - 1e-6) {
+        throw new AppError(`商品「${sourceRow.product_name}」分仓拆出数量 ${totalSplitQty} 超出可拆余量`, 400)
+      }
+    }
+    if (!reserveItems.length && !splitPlans.length) throw new AppError('本次没有有效的占库数量', 400)
+    assertNoDuplicateSaleItemLines([
+      ...allItemRows.map(row => ({
+        productId: row.product_id,
+        warehouseId: selectedWarehouses.get(Number(row.id)) ?? row.warehouse_id,
+      })),
+      ...splitPlans.map(sp => ({
+        productId: sp.product_id,
+        warehouseId: sp.warehouseId,
+      })),
+    ], orderRow.warehouse_id)
     if (releaseEventId != null) {
       if (!requestState.id || !operator?.userId || !expectedReserveFingerprint || expectedReservationEventId == null || !items.length) {
         throw new AppError('请从原释放批次重新预览，再确认补占', 400)
@@ -821,19 +879,19 @@ async function reserveStock(id, operator, items = [], { scopeWarehouseIds = null
     }
     // 「只能整数」的商品不得按小数占库（迁移 254）。先校验两位精度，
     // 再检查商品整数策略；不依赖数据库舍入。
-    await assertQtyPrecision(conn, reserveItems.map((item, index) => ({
+    await assertQtyPrecision(conn, [...reserveItems, ...splitPlans].map((item, index) => ({
       productId: item.product_id,
       qty: item.reserveQty,
       label: `第 ${index + 1} 行占库数量`,
     })))
 
-    const reserveWarehouseIds = [...new Set(reserveItems.map(item => Number(item.warehouseId)))]
+    const reserveWarehouseIds = [...new Set([...reserveItems, ...splitPlans].map(item => Number(item.warehouseId)))]
     const [reserveWarehouses] = await conn.query(
       'SELECT id, name, is_active FROM inventory_warehouses WHERE id IN (?) AND deleted_at IS NULL',
       [reserveWarehouseIds],
     )
     const reserveWarehouseById = new Map(reserveWarehouses.map(row => [Number(row.id), row]))
-    for (const item of reserveItems) {
+    for (const item of [...reserveItems, ...splitPlans]) {
       const warehouse = reserveWarehouseById.get(Number(item.warehouseId))
       if (!warehouse) throw new AppError(`仓库 ${item.warehouseId} 不存在`, 404)
       if (!warehouse.is_active) throw new AppError(`仓库「${warehouse.name}」已停用，无法占库`, 400)
@@ -846,6 +904,79 @@ async function reserveStock(id, operator, items = [], { scopeWarehouseIds = null
         'UPDATE sale_order_items SET warehouse_id = ?, warehouse_name = ? WHERE id = ? AND order_id = ?',
         [it.warehouseId, it.warehouseName, it.id, id],
       )
+    }
+
+    // 同一商品分仓拆行：单事务内按分守恒拆出新明细行，再并入统一占库锁序与预占引擎。
+    if (splitPlans.length) {
+      const existingIds = allItemRows.map(r => Number(r.id))
+      const splitsBySource = new Map()
+      for (const sp of splitPlans) {
+        if (!splitsBySource.has(sp.sourceId)) splitsBySource.set(sp.sourceId, [])
+        splitsBySource.get(sp.sourceId).push(sp)
+      }
+      const toInsert = []
+      const resolveEntry = (row, qtyVal) => {
+        const rate = Number(row.conversion_rate || 1) || 1
+        if (rate > 1) {
+          const entryCandidate = round2(qtyVal / rate)
+          if (Math.abs(round2(entryCandidate * rate) - qtyVal) <= 1e-6) {
+            return { entryUnit: row.entry_unit || row.unit, entryQty: entryCandidate, conversionRate: rate }
+          }
+        }
+        return { entryUnit: row.unit, entryQty: qtyVal, conversionRate: 1 }
+      }
+      for (const [sourceId, children] of splitsBySource.entries()) {
+        const sourceRow = itemById.get(sourceId)
+        const origCents = storedCashCents(sourceRow.amount, `商品「${sourceRow.product_name}」原金额`)
+        const origQtyUnits = BigInt(Math.round(Number(sourceRow.quantity) * 100))
+        let allocatedCents = 0n
+        let totalSplitQty = 0
+        for (const child of children) {
+          const childQtyUnits = BigInt(Math.round(child.reserveQty * 100))
+          let childCents = ratioCents(origCents, childQtyUnits, origQtyUnits)
+          if (allocatedCents + childCents > origCents) childCents = origCents - allocatedCents
+          allocatedCents += childCents
+          totalSplitQty = round2(totalSplitQty + child.reserveQty)
+          const entry = resolveEntry(sourceRow, child.reserveQty)
+          toInsert.push({
+            warehouseId: child.warehouseId,
+            warehouseName: child.warehouseName,
+            productId: sourceRow.product_id,
+            productCode: sourceRow.product_code,
+            productName: sourceRow.product_name,
+            unit: sourceRow.unit,
+            entryUnit: entry.entryUnit,
+            articleNumber: sourceRow.article_number || null,
+            spec: sourceRow.spec || null,
+            color: sourceRow.color || null,
+            quantity: child.reserveQty,
+            entryQty: entry.entryQty,
+            conversionRate: entry.conversionRate,
+            unitPrice: Number(sourceRow.unit_price),
+            amount: cashNumber(childCents),
+            remark: sourceRow.remark || null,
+            allowDecimalQtySnapshot: sourceRow.allow_decimal_qty_snapshot ?? null,
+          })
+        }
+        const remainQty = round2(Number(sourceRow.quantity) - totalSplitQty)
+        const parentEntry = resolveEntry(sourceRow, remainQty)
+        const parentAmount = cashNumber(origCents - allocatedCents)
+        await conn.query(
+          'UPDATE sale_order_items SET quantity = ?, entry_unit = ?, entry_qty = ?, conversion_rate = ?, amount = ? WHERE id = ? AND order_id = ?',
+          [remainQty, parentEntry.entryUnit, parentEntry.entryQty, parentEntry.conversionRate, parentAmount, sourceId, id],
+        )
+      }
+      await insertSaleItems(conn, id, orderRow.warehouse_id, orderRow.warehouse_name, toInsert)
+      const [insertedRows] = await conn.query(
+        'SELECT * FROM sale_order_items WHERE order_id = ? AND id NOT IN (?) ORDER BY id',
+        [id, existingIds],
+      )
+      const insertedByKey = new Map(insertedRows.map(r => [`${Number(r.product_id)}:${Number(r.warehouse_id)}`, r]))
+      for (const sp of splitPlans) {
+        const created = insertedByKey.get(`${Number(sp.product_id)}:${Number(sp.warehouseId)}`)
+        if (!created) throw new AppError('分仓拆行写入失败，请重试', 500)
+        reserveItems.push({ ...created, reserveQty: sp.reserveQty, warehouseId: sp.warehouseId, warehouseName: sp.warehouseName })
+      }
     }
 
     // 可用量按本次要占的数量检查（分仓订单不同行可能在不同仓库）。

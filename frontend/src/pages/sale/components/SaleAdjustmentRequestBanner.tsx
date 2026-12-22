@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { AlertTriangle, CheckCircle2, Clock, RotateCcw, X, XCircle } from 'lucide-react'
+import { AlertTriangle, CheckCircle2, Clock, X, XCircle } from 'lucide-react'
 import {
   cancelSaleAdjustmentRequestApi,
   confirmSaleAdjustmentRequestApi,
@@ -134,7 +134,6 @@ export function SaleAdjustmentRequestBanner({
                 disabled={cancellingId === activeReq.id || confirmingId === activeReq.id}
                 onClick={() => void handleCancel(activeReq)}
               >
-                <RotateCcw className="h-3.5 w-3.5 mr-1" />
                 {cancellingId === activeReq.id ? '处理中…' : (isBlocked ? '终止改单并恢复原任务' : '撤回申请')}
               </Button>
             </div>

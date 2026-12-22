@@ -56,6 +56,17 @@ export interface FulfillmentDeliveryItem {
   unit: string
   warehouseId: number
   warehouseName: string
+  orderedQty?: number
+  shippedQty?: number
+  reservedQty?: number
+  unreservedQty?: number
+  stockQty?: number
+  expectedQty?: number
+  physicalAvailable?: number
+  expectedAvailable?: number
+  availableQty?: number
+  earliestExpectedDate?: string | null
+  boundExpectedDate?: string | null
   remaining: number
   physical: number
   boundQty: number
@@ -73,6 +84,7 @@ export interface FulfillmentDeliveryItem {
 }
 
 export interface FulfillmentDelivery {
+  shipDate?: string | null
   commitments: FulfillmentCommitment[]
   items: FulfillmentDeliveryItem[]
   firstDate: string | null

@@ -48,6 +48,8 @@ const ENTRY_ALLOWLIST = new Map([
     '塑料盒是可复用固定码，本页「打印条码」是重复打印（记录页也刻意不收录它）'],
   [`frontend/src/pages/pda/pack.tsx::printPackageLabelApi`,
     'PDA 打包页「重新入队打印」：箱贴未打印成功时补发，服务端强制箱贴成功才允许出库'],
+  [`frontend/src/pages/sorting-bins/index.tsx::printSortingBinLabelApi`,
+    '分拣格条码：分拣格管理页自己的固定格位条码入口，供 PDA 分拣与复核扫码，不在唯一码补打中心范围内'],
 ])
 
 /** D：这些页面属于"销售出货侧"，不得出现任何条码打印入口。 */

@@ -15,6 +15,7 @@ type ClaimedJob = {
   id: number
   printerId: number | null
   printerName: string | null
+  printMode?: 'driver' | 'zpl_raw' | 'tspl_raw' | null
   content: string
   contentType: string
   copies?: number
@@ -83,7 +84,11 @@ async function printClaimedJob(info: ClientInfo, job: ClaimedJob) {
   }
   try {
     const batch = preparePrintJobContent(content, job.copies)
-    await window.flowcubeDesktop!.printZpl!({ printerName, ...batch })
+    await window.flowcubeDesktop!.printZpl!({
+      printerName,
+      ...(job.printMode ? { printMode: job.printMode } : {}),
+      ...batch,
+    })
   } catch (e) {
     const message =
       e instanceof Error && e.message.trim()

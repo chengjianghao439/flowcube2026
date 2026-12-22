@@ -5,17 +5,16 @@ import { AlertTriangle } from 'lucide-react'
 
 export interface StockShortageItem { productId: number; productName: string; required: number; available: number }
 
-interface Props { open: boolean; onClose: () => void; shortages: StockShortageItem[]; onRequestPurchase?: () => void }
+interface Props { open: boolean; onClose: () => void; shortages: StockShortageItem[] }
 
 /**
- * 占库失败（可用库存不足）明细展示。
- * 占库弹窗本身已支持按数量占库，这里展示缺货明细并支持引导回占库弹窗调整数量或直接缺货发起采购。
+ * 占库失败（可用库存不足）明细展示，关闭后可在「供需与交期」页签调整占库数量。
  */
-export default function StockShortageDialog({ open, onClose, shortages, onRequestPurchase }: Props) {
+export default function StockShortageDialog({ open, onClose, shortages }: Props) {
   return (
     <Dialog open={open} onOpenChange={(next) => { if (!next) onClose() }}>
       <DialogContent className="fc-form-dialog max-h-[90dvh] w-[calc(100%-2rem)] max-w-xl">
-        <DialogHeader description="以下商品本次占库数量超过可用库存，可调整占库数量或直接发起采购补货："><DialogTitle className="flex items-center gap-2"><AlertTriangle className="h-5 w-5 text-destructive-ink" />可用库存不足</DialogTitle></DialogHeader>
+        <DialogHeader description="以下商品本次占库数量超过可用库存，请关闭后调整占库数量："><DialogTitle className="flex items-center gap-2"><AlertTriangle className="h-5 w-5 text-destructive-ink" />可用库存不足</DialogTitle></DialogHeader>
 
         <div className="fc-form-dialog-body">
           <div className="overflow-x-auto rounded-md border">
@@ -36,7 +35,6 @@ export default function StockShortageDialog({ open, onClose, shortages, onReques
           </div>
         </div>
         <DialogFooter>
-          {onRequestPurchase && <Button variant="outline" onClick={onRequestPurchase}>缺货发起采购</Button>}
           <Button onClick={onClose}>关闭，调整数量</Button>
         </DialogFooter>
       </DialogContent>

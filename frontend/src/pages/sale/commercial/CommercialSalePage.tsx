@@ -6,19 +6,15 @@ import { useRepeatSaleCreate } from '@/hooks/useRepeatSaleCreate'
 import { commercialWarehouseName } from './warehouseName'
 import { commercialUnit } from '@/lib/saleCommercialDisplay'
 import { useEffect, useRef, useState } from 'react'
-import { Flame, Pencil, Warehouse, X } from 'lucide-react'
-import KeepAliveSection from '@/components/shared/KeepAliveSection'
-import { OrderFulfillmentPanel } from '@/components/shared/OrderFulfillmentPanel'
-import { SaleOrderDetailTabs, type SaleDetailTab } from '../form/components/SaleOrderDetailTabs'
-import { DocumentActivityPanel } from '@/components/shared/DocumentActivityPanel'
-import { SaleOrderScanDetails, SaleOrderPackingDetails, SaleOrderPickingProgress } from '../form/components/SaleOrderWarehouseViews'
-import { SaleOrderInfoCard } from '../form/components/SaleOrderInfoCard'
-import { CommercialOrderItems } from './CommercialOrderItems'
+import { type SaleDetailTab } from '../form/components/SaleOrderDetailTabs'
+import { SaleOrderPickingProgress } from '../form/components/SaleOrderWarehouseViews'
+import { SaleOrderDetailShell } from '../form/components/SaleOrderDetailShell'
 import type { SaleOrder } from '@/types/sale'
 import type { CommercialAction, CommercialOperation, CommercialWriteConfirmation } from '@/types/sale-commercial'
 import type { KitReadOwner } from '@/api/kits'
 import { useCommercialWrite, readCommercialSaleOwned } from '@/hooks/useCommercialSale'
-import { useUpdateSaleUrgent } from '@/hooks/useSale'
+import { useUpdateSaleDeliveryInfo, useUpdateSaleUrgent } from '@/hooks/useSale'
+import DeliveryInfoDialog from '../components/DeliveryInfoDialog'
 import { assertKitReadOwner, captureKitReadOwner, useKitBackup } from '@/hooks/useKits'
 import { usePermission } from '@/hooks/usePermission'
 import { useDirtyGuard } from '@/hooks/useDirtyGuard'
@@ -27,7 +23,6 @@ import { PERMISSIONS } from '@/lib/permission-codes'
 import { getSaleWorkflowStatus } from '@/lib/saleWorkflowStatus'
 import { WT_STATUS_NAME } from '@/generated/status'
 import { toast } from '@/lib/toast'
-import { ActionBar } from '@/components/shared/ActionBar'
 import { Button } from '@/components/ui/button'
 import DataTable from '@/components/shared/DataTable'
 import { SoftStatusLabel } from '@/components/shared/StatusBadge'
@@ -35,7 +30,6 @@ import { ConfirmDialog } from '@/components/shared/ConfirmDialog'
 import { PrintPreviewOverlay } from '@/components/print/SaleOrderPrintTemplate'
 import { PackingListOverlay } from '@/components/print/PackingListOverlay'
 import { FulfillmentProgressCard } from '../form/components/FulfillmentProgressCard'
-import { SaleOrderOverview } from '../form/components/SaleOrderOverview'
 import { readSaleHandoff } from '../form/handoff'
 import CommercialEditor from './CommercialEditor'
 import { useSaleEditEntry } from '../form/useSaleEditEntry'
@@ -77,6 +71,7 @@ export default function CommercialSalePage({
     [shipOpen, setShipOpen] = useState(false),
     [printOpen, setPrintOpen] = useState(false),
     [packingListOpen, setPackingListOpen] = useState(false),
+    [deliveryDialogOpen, setDeliveryDialogOpen] = useState(false),
     [confirm, setConfirm] = useState<Exclude<CommercialAction, 'create' | 'update' | 'adjust' | 'ship'> | null>(null),
     [error, setError] = useState(''),
     [reloading, setReloading] = useState(false)
@@ -92,6 +87,7 @@ export default function CommercialSalePage({
   }, [tabPath, order.id])
   const { can } = usePermission(),
     write = useCommercialWrite(owner, `commercial-detail:${buildWorkspaceTabRegistrationFromPath(tabPath).key}`),
+    deliveryMutate = useUpdateSaleDeliveryInfo(order.id),
     mounted = useRef(true),
     readGeneration = useRef(0)
   useEffect(() => {
@@ -210,249 +206,268 @@ export default function CommercialSalePage({
     !order.executionAdjustmentBlocked &&
     !order.isMultiWarehouse &&
     !confirmed
-  return (
-    <div className="flex flex-col gap-2.5">
-      <ActionBar
-        title={order.orderNo}
-        description="查看销售明细、回款与仓库作业进度。"
-        subtitle={
-          <div className="flex flex-wrap items-center gap-1.5">
-            <SoftStatusLabel label={workflow.label} tone={workflow.tone} />
-            {order.isUrgent && <SoftStatusLabel label="加急" tone="danger" />}
-          </div>
-        }
-        rightActions={
-          <>
-            <ReturnSourceButton kind="sale" sourceId={order.id} sourceNo={order.orderNo} disabled={locked} />
-            <ReorderSourceButton sourceId={order.id} model="kit-v1" disabled={locked} />
-            {can(permission.cancel) && [1, 2, 3, 6].includes(order.status) && (
-              <Button variant="outline" className="text-destructive-ink border-destructive/30 hover:bg-destructive/5" disabled={locked || returning} onClick={() => setConfirm('cancel')}>
-                <X className="mr-1 h-4 w-4" />{confirmed ? '关闭剩余未发' : '取消订单'}
-              </Button>
-            )}
-            {can(permission.delete) && order.status === 5 && (
-              <Button variant="outline" className="text-destructive-ink border-destructive/30 hover:bg-destructive/5" disabled={locked} onClick={() => setConfirm('delete')}>
-                <X className="mr-1 h-4 w-4" />删除订单
-              </Button>
-            )}
-            {can(permission.reserve) && ([1, 6].includes(order.status) || (order.status === 3 && order.hasUnreservedItems)) && (
-              <Button variant="outline" disabled={locked || returning} onClick={() => setConfirm('reserve')}>
-                <Warehouse className="mr-1 h-4 w-4" />{order.status === 1 ? '占用库存' : '补占库存'}
-              </Button>
-            )}
-            {can(permission.release) && [2, 6].includes(order.status) && (
-              <Button variant="outline" disabled={locked || returning} onClick={() => setConfirm('release')}>
-                <Warehouse className="mr-1 h-4 w-4" />取消占库
-              </Button>
-            )}
-            {can(PERMISSIONS.SALE_ORDER_UPDATE) && [1, 2, 3, 6].includes(order.status) && (
-              <CommercialUrgentButton order={order} disabled={locked} onUpdated={() => void reload()} />
-            )}
-            <Button variant="outline" disabled={!ownerCurrent} onClick={() => setPrintOpen(true)}>
-              打印订单
-            </Button>
-            {(order.status === 4 || Boolean(order.tasks?.some(t => t.status === 7)) || (order.shippedTotalQty ?? 0) > 0) && (
-              <Button variant="outline" disabled={!ownerCurrent} onClick={() => setPackingListOpen(true)}>
-                发货清单
-              </Button>
-            )}
-            {can(permission.ship) && [2, 3, 6].includes(order.status) && (
-              <Button disabled={locked || returning} onClick={() => setShipOpen(true)}>
-                {order.status === 3 ? '继续发货' : '发起出库'}
-              </Button>
-            )}
-            {can(PERMISSIONS.SALE_ORDER_UPDATE) && (order.status === 1 || canAdjust) && (
-              <Button
-                variant="outline"
-                disabled={locked || returning}
-                onClick={() => setEditor({ baseline: order, adjust: order.status !== 1 })}
-              >
-                <Pencil className="mr-1 h-4 w-4" />{order.status === 1 ? '编辑' : '修改订单'}
-              </Button>
-            )}
-          </>
-        }
-      />
-      <SaleOrderOverview order={order} />
-      {(error || write.error || backup.error) && (
-        <p role="alert" className="text-destructive-ink">
-          {write.pending && (error || write.error || backup.error) === '操作失败，请稍后重试'
-            ? '原操作结果待确认，请先查询原操作结果'
-            : error || write.error || backup.error}
-        </p>
-      )}
-      {write.pending && (
-        <div role="status" className="space-y-2 rounded-md border border-warning/30 bg-warning/5 p-3 text-sm">
-          <p>原操作结果待确认，原单及请求已冻结；刷新不会自动提交，刷新后仅保留查询身份，不保存表单内容。</p>
-          <div className="flex flex-wrap gap-2">
-            <Button type="button" size="sm" variant="outline" disabled={write.busy} onClick={() => void write.queryOriginal().then(answer => {
-              if (answer?.queryOnly) toast.success('原操作结果已核实，请自行打开原单；当前草稿未修改')
-              else if (answer && write.canApplyConfirmation(answer)) void reload(false, answer)
-            })}>查询原操作结果</Button>
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              disabled={write.busy || !write.canRetry}
-              onClick={() =>
-                void write.retry().then((answer) => {
-                  if (answer && write.canApplyConfirmation(answer)) {
-                    setShipOpen(false)
-                    setConfirm(null)
-                    if (answer.plan.operation.action === 'delete') onClose()
-                    else void reload(false, answer)
-                  }
-                })
-              }
-            >
-              按原请求重试
-            </Button>
-          </div>
-        </div>
-      )}
-      {write.conflict && !write.pending && (
-        <div role="status" className="space-y-2 rounded-md border border-warning/30 bg-warning/5 p-3 text-sm">
-          <p>版本已变化，请先复制原单上下文，再显式重读核对。</p>
-          <div className="flex flex-wrap gap-2">
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              onClick={() => void backup.copy(JSON.stringify({ order, owner, shipQuantities, confirm, cancelReason }, null, 2))}
-            >
-              复制原单上下文
-            </Button>
-            <Button type="button" size="sm" variant="outline" disabled={!backup.copied || locked} onClick={() => void reload(true)}>
-              备份后重读订单
-            </Button>
-          </div>
-          {backup.text && (
-            <>
-              <Textarea readOnly aria-label="原单备份" value={backup.text} className="min-h-28 font-mono text-xs" />
-              <Button type="button" size="sm" onClick={() => backup.acknowledge(backup.text)}>已备份草稿</Button>
-            </>
-          )}
-        </div>
-      )}
-      {returning && (
-        <p className="rounded border border-warning/30 bg-warning/5 p-3 text-sm">
-          待仓库扫码归还或确认改单。已拣货品未扫码归还前，不视为预占释放，不允许再次派发；请沿下面原任务交接入口办理。
-        </p>
-      )}
-      {handoff === 'invalid' && <p role="alert">交接参数无效，请从原事项重新打开。</p>}
-      <SaleOrderDetailTabs value={detailTab} onChange={setDetailTab} />
-      <KeepAliveSection active={detailTab === 'info'} className="space-y-3">
-        <SaleOrderInfoCard order={order} />
-        <CommercialOrderItems order={order} />
-      </KeepAliveSection>
-      <KeepAliveSection active={detailTab === 'fulfillment'} className="space-y-3">
-        <OrderFulfillmentPanel type="sale" id={order.id} />
-      </KeepAliveSection>
-      <KeepAliveSection active={detailTab === 'progress'} className="space-y-3"><div className="card-base space-y-4 p-4">
-        {!ownerCurrent ? (
-          <p role="alert">读取来源已变化，原任务资料保留；请回原服务器核对后办理交接。</p>
-        ) : handoff === 'invalid' ? (
-          <p role="alert">交接参数无效，请从原事项重新打开。</p>
-        ) : (
-          <FulfillmentProgressCard order={order} targetTaskId={handoff ? handoff.taskId : undefined} />
-        )}
-        <SaleOrderPickingProgress order={order} />
-        {!!order.commercialDispatches?.length && <div data-sale-batches className="space-y-2">
-          <h2 className="text-sm font-semibold">发货批次</h2>
-          <DataTable virtualized rowKey="id" columns={[
-            { key: 'taskNo', title: '任务', width: 150, render: value => <span className="text-doc-code">{String(value)}</span> },
-            { key: 'productName', title: '商品', width: 260, render: value => <span className="whitespace-normal break-words">{String(value)}</span> },
-            { key: 'quantity', title: '数量', width: 100, align: 'right', render: value => <span className="tabular-nums">{String(value)}</span> },
-            { key: 'warehouse', title: '发货仓库', width: 130 },
-            { key: 'status', title: '状态', width: 100, render: (value, row) => {
-              const s = (row as { taskStatus?: number }).taskStatus
-              const tone = s === 5 ? 'success' : s === 6 ? 'danger' : s === 1 ? 'draft' : 'active'
-              return <SoftStatusLabel label={String(value)} tone={tone} />
-            } },
-            { key: 'result', title: '发货记录', width: 220 },
-          ]} data={order.commercialDispatches.map(f => {
-            const group = order.commercialGroups?.find(g => g.id === f.groupId)
-            return { id: f.dispatchGroupId, taskNo: f.taskNo, taskStatus: f.taskStatus, productName: group?.kitName ?? group?.components[0]?.productName ?? `原成交行 #${f.groupId}`,
-              quantity: `${f.quantity}${commercialUnit(group)}`, warehouse: commercialWarehouseName(order, f.warehouseId),
-              status: WT_STATUS_NAME[String(f.taskStatus) as keyof typeof WT_STATUS_NAME] ?? '未知状态',
-              result: [f.confirmedShipped ? '已确认实发' : f.outstanding ? '待完成' : '原批次（未确认）', !f.active && '已撤销批次', f.taskDeletedAt && '任务已删除'].filter(Boolean).join(' · ') }
-          })} />
-        </div>}
-        {!order.taskNo && !order.tasks?.length && !order.commercialDispatches?.length && <p className="py-8 text-center text-sm text-muted-foreground">尚未创建仓库任务，订单状态为 {workflow.label}</p>}
+  const showCancel = can(permission.cancel) && [1, 2, 3, 6].includes(order.status)
+  const showDelete = can(permission.delete) && order.status === 5
+  const showReserve = can(permission.reserve) && ([1, 6].includes(order.status) || (order.status === 3 && !!order.hasUnreservedItems))
+  const showShip = can(permission.ship) && [2, 3, 6].includes(order.status)
+  const canOpenPackingList = ownerCurrent && (order.status === 4 || Boolean(order.tasks?.some(t => t.status === 7)) || (order.shippedTotalQty ?? 0) > 0)
 
-            </div></KeepAliveSection>
-      <KeepAliveSection active={detailTab === 'scan'} className="space-y-3"><p className="text-xs text-muted-foreground">订单金额以成交明细为准。</p><SaleOrderScanDetails order={order} /></KeepAliveSection>
-      <KeepAliveSection active={detailTab === 'pack'} className="space-y-3">
-        <SaleOrderPackingDetails
-          order={order}
-          onOpenPackingList={
-            ownerCurrent && (order.status === 4 || Boolean(order.tasks?.some(t => t.status === 7)) || (order.shippedTotalQty ?? 0) > 0)
-              ? () => setPackingListOpen(true)
-              : undefined
-          }
-        />
-      </KeepAliveSection>
-      <KeepAliveSection active={detailTab === 'log'} className="space-y-3"><DocumentActivityPanel type="sale" id={order.id} view="log" readOwner={owner} /></KeepAliveSection>
-      <ConfirmDialog
-        open={!!confirm && confirm !== 'cancel'}
-        cancelText="返回订单"
-        variant={confirm === 'cancel' || confirm === 'delete' ? 'destructive' : 'default'}
-        title={
-          confirm === 'cancel'
-            ? confirmed
-              ? '关闭剩余未发'
-              : '取消订单'
-            : confirm === 'reserve'
-              ? '整单占库'
-              : confirm === 'release'
-                ? '释放整单占库'
-                : '删除订单'
-        }
-        description={
-          confirm === 'cancel'
-            ? confirmed
+  return (
+    <SaleOrderDetailShell
+      order={order}
+      detailTab={detailTab}
+      onDetailTabChange={setDetailTab}
+      activityReadOwner={owner}
+      saleSupplyActions={
+        showReserve ? (
+          <Button size="sm" disabled={locked || returning} onClick={() => setConfirm('reserve')}>
+            {order.status === 1 ? '占用库存' : '补占库存'}
+          </Button>
+        ) : undefined
+      }
+      onOpenPackingList={canOpenPackingList ? () => setPackingListOpen(true) : undefined}
+      scanNote={<p className="text-xs text-muted-foreground">订单金额以成交明细为准。</p>}
+      rightActions={
+        <>
+          {(showDelete || showCancel) && (
+            <div className="flex items-center gap-2 border-r border-border pr-2" role="group" aria-label="订单撤销操作">
+              {showDelete && (
+                <Button variant="outline" className="text-destructive-ink border-destructive/30 hover:bg-destructive/5" disabled={locked} onClick={() => setConfirm('delete')}>
+                  删除订单
+                </Button>
+              )}
+              {showCancel && (
+                <Button variant="outline" className="text-destructive-ink border-destructive/30 hover:bg-destructive/5" disabled={locked || returning} onClick={() => setConfirm('cancel')}>
+                  {confirmed ? '关闭剩余未发' : '取消订单'}
+                </Button>
+              )}
+            </div>
+          )}
+          <ReturnSourceButton kind="sale" sourceId={order.id} sourceNo={order.orderNo} disabled={locked} />
+          <ReorderSourceButton sourceId={order.id} model="kit-v1" disabled={locked} />
+          {can(permission.release) && [2, 6].includes(order.status) && (
+            <Button variant="outline" disabled={locked || returning} onClick={() => setConfirm('release')}>
+              取消占库
+            </Button>
+          )}
+          <Button variant="outline" disabled={!ownerCurrent} onClick={() => setPrintOpen(true)}>
+            打印订单
+          </Button>
+          {(order.status === 4 || Boolean(order.tasks?.some(t => t.status === 7)) || (order.shippedTotalQty ?? 0) > 0) && (
+            <Button variant="outline" disabled={!ownerCurrent} onClick={() => setPackingListOpen(true)}>
+              发货清单
+            </Button>
+          )}
+          {can(PERMISSIONS.SALE_ORDER_UPDATE) && [1, 2, 3, 6].includes(order.status) && (
+            <CommercialUrgentButton order={order} disabled={locked} onUpdated={() => void reload()} />
+          )}
+          {can(PERMISSIONS.SALE_ORDER_UPDATE) && [1, 2, 3, 6].includes(order.status) && (
+            <Button variant="outline" disabled={locked || deliveryMutate.isPending} onClick={() => setDeliveryDialogOpen(true)}>
+              修改发货信息
+            </Button>
+          )}
+          {can(PERMISSIONS.SALE_ORDER_UPDATE) && (order.status === 1 || canAdjust) && (
+            <Button
+              variant={showReserve || showShip ? 'outline' : 'default'}
+              disabled={locked || returning}
+              onClick={() => setEditor({ baseline: order, adjust: order.status !== 1 })}
+            >
+              {order.status === 1 ? '编辑' : '修改订单'}
+            </Button>
+          )}
+          {showReserve && (
+            <Button variant={showShip ? 'outline' : 'default'} disabled={locked || returning} onClick={() => setConfirm('reserve')}>
+              {order.status === 1 ? '占用库存' : '补占库存'}
+            </Button>
+          )}
+          {showShip && (
+            <Button disabled={locked || returning} onClick={() => setShipOpen(true)}>
+              {order.status === 3 ? '继续发货' : '发起出库'}
+            </Button>
+          )}
+        </>
+      }
+      afterActionBar={
+        <>
+          {(error || write.error || backup.error) && (
+            <p role="alert" className="text-destructive-ink">
+              {write.pending && (error || write.error || backup.error) === '操作失败，请稍后重试'
+                ? '原操作结果待确认，请先查询原操作结果'
+                : error || write.error || backup.error}
+            </p>
+          )}
+          {write.pending && (
+            <div role="status" className="space-y-2 rounded-md border border-warning/30 bg-warning/5 p-3 text-sm">
+              <p>原操作结果待确认，原单及请求已冻结；刷新不会自动提交，刷新后仅保留查询身份，不保存表单内容。</p>
+              <div className="flex flex-wrap gap-2">
+                <Button type="button" size="sm" variant="outline" disabled={write.busy} onClick={() => void write.queryOriginal().then(answer => {
+                  if (answer?.queryOnly) toast.success('原操作结果已核实，请自行打开原单；当前草稿未修改')
+                  else if (answer && write.canApplyConfirmation(answer)) void reload(false, answer)
+                })}>查询原操作结果</Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={write.busy || !write.canRetry}
+                  onClick={() =>
+                    void write.retry().then((answer) => {
+                      if (answer && write.canApplyConfirmation(answer)) {
+                        setShipOpen(false)
+                        setConfirm(null)
+                        if (answer.plan.operation.action === 'delete') onClose()
+                        else void reload(false, answer)
+                      }
+                    })
+                  }
+                >
+                  按原请求重试
+                </Button>
+              </div>
+            </div>
+          )}
+          {write.conflict && !write.pending && (
+            <div role="status" className="space-y-2 rounded-md border border-warning/30 bg-warning/5 p-3 text-sm">
+              <p>版本已变化，请先复制原单上下文，再显式重读核对。</p>
+              <div className="flex flex-wrap gap-2">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={() => void backup.copy(JSON.stringify({ order, owner, shipQuantities, confirm, cancelReason }, null, 2))}
+                >
+                  复制原单上下文
+                </Button>
+                <Button type="button" size="sm" variant="outline" disabled={!backup.copied || locked} onClick={() => void reload(true)}>
+                  备份后重读订单
+                </Button>
+              </div>
+              {backup.text && (
+                <>
+                  <Textarea readOnly aria-label="原单备份" value={backup.text} className="min-h-28 font-mono text-xs" />
+                  <Button type="button" size="sm" onClick={() => backup.acknowledge(backup.text)}>已备份草稿</Button>
+                </>
+              )}
+            </div>
+          )}
+          {returning && (
+            <p className="rounded border border-warning/30 bg-warning/5 p-3 text-sm">
+              待仓库扫码归还或确认改单。已拣货品未扫码归还前，不视为预占释放，不允许再次派发；请沿下面原任务交接入口办理。
+            </p>
+          )}
+          {handoff === 'invalid' && <p role="alert">交接参数无效，请从原事项重新打开。</p>}
+        </>
+      }
+      progressContent={
+        <>
+          {!ownerCurrent ? (
+            <p role="alert">读取来源已变化，原任务资料保留；请回原服务器核对后办理交接。</p>
+          ) : handoff === 'invalid' ? (
+            <p role="alert">交接参数无效，请从原事项重新打开。</p>
+          ) : (
+            <FulfillmentProgressCard order={order} targetTaskId={handoff ? handoff.taskId : undefined} />
+          )}
+          <SaleOrderPickingProgress order={order} />
+          {!!order.commercialDispatches?.length && (
+            <div data-sale-batches className="space-y-2">
+              <h2 className="text-sm font-semibold">发货批次</h2>
+              <DataTable virtualized rowKey="id" columns={[
+                { key: 'taskNo', title: '任务', width: 150, render: value => <span className="text-doc-code">{String(value)}</span> },
+                { key: 'productName', title: '商品', width: 260, render: value => <span className="whitespace-normal break-words">{String(value)}</span> },
+                { key: 'quantity', title: '数量', width: 100, align: 'right', render: value => <span className="tabular-nums">{String(value)}</span> },
+                { key: 'warehouse', title: '发货仓库', width: 130 },
+                { key: 'status', title: '状态', width: 100, render: (value, row) => {
+                  const s = (row as { taskStatus?: number }).taskStatus
+                  const tone = s === 5 ? 'success' : s === 6 ? 'danger' : s === 1 ? 'draft' : 'active'
+                  return <SoftStatusLabel label={String(value)} tone={tone} />
+                } },
+                { key: 'result', title: '发货记录', width: 220 },
+              ]} data={order.commercialDispatches.map(f => {
+                const group = order.commercialGroups?.find(g => g.id === f.groupId)
+                return { id: f.dispatchGroupId, taskNo: f.taskNo, taskStatus: f.taskStatus, productName: group?.kitName ?? group?.components[0]?.productName ?? `原成交行 #${f.groupId}`,
+                  quantity: `${f.quantity}${commercialUnit(group)}`, warehouse: commercialWarehouseName(order, f.warehouseId),
+                  status: WT_STATUS_NAME[String(f.taskStatus) as keyof typeof WT_STATUS_NAME] ?? '未知状态',
+                  result: [f.confirmedShipped ? '已确认实发' : f.outstanding ? '待完成' : '原批次（未确认）', !f.active && '已撤销批次', f.taskDeletedAt && '任务已删除'].filter(Boolean).join(' · ') }
+              })} />
+            </div>
+          )}
+          {!order.taskNo && !order.tasks?.length && !order.commercialDispatches?.length && (
+            <p className="py-8 text-center text-sm text-muted-foreground">尚未创建仓库任务，订单状态为 {workflow.label}</p>
+          )}
+        </>
+      }
+      dialogs={
+        <>
+          <ConfirmDialog
+            open={!!confirm && confirm !== 'cancel'}
+            cancelText="返回订单"
+            variant={confirm === 'cancel' || confirm === 'delete' ? 'destructive' : 'default'}
+            title={
+              confirm === 'cancel'
+                ? confirmed
+                  ? '关闭剩余未发'
+                  : '取消订单'
+                : confirm === 'reserve'
+                  ? '整单占库'
+                  : confirm === 'release'
+                    ? '释放整单占库'
+                    : '删除订单'
+            }
+            description={
+              confirm === 'cancel'
+                ? confirmed
+                  ? '按已确认的本单发货记录结案，保留原成交资料与已发生收入；已拣未发实物须先扫码归还，不能把待归还视为额度释放。'
+                  : '取消后保留原成交资料；已拣实物仍需仓库在原任务扫码归还，未归还不能再次派发。'
+                : confirm === 'reserve'
+                  ? '同款配件合并占库，系统核对仓库、库存与授信；现货不足须等齐完整套再安排发货。'
+                  : confirm === 'release'
+                    ? '释放未执行的整单预占，系统按当前状态独立校验。'
+                    : '删除已取消订单，历史关联按系统规则保留。'
+            }
+            loading={write.busy}
+            onCancel={() => {
+              if (!locked) setConfirm(null)
+            }}
+            onConfirm={() => {
+              if (confirm && !locked) void operation({ action: confirm, id: order.id, body: marker() })
+            }}
+          />
+          <SaleCancelDialog open={confirm === 'cancel'} title={confirmed ? '关闭剩余未发' : '取消订单'}
+            description={confirmed
               ? '按已确认的本单发货记录结案，保留原成交资料与已发生收入；已拣未发实物须先扫码归还，不能把待归还视为额度释放。'
-              : '取消后保留原成交资料；已拣实物仍需仓库在原任务扫码归还，未归还不能再次派发。'
-            : confirm === 'reserve'
-              ? '同款配件合并占库，系统核对仓库、库存与授信；现货不足须等齐完整套再安排发货。'
-              : confirm === 'release'
-                ? '释放未执行的整单预占，系统按当前状态独立校验。'
-                : '删除已取消订单，历史关联按系统规则保留。'
-        }
-        loading={write.busy}
-        onCancel={() => {
-          if (!locked) setConfirm(null)
-        }}
-        onConfirm={() => {
-          if (confirm && !locked) void operation({ action: confirm, id: order.id, body: marker() })
-        }}
-      />
-      <SaleCancelDialog open={confirm === 'cancel'} title={confirmed ? '关闭剩余未发' : '取消订单'}
-        description={confirmed
-          ? '按已确认的本单发货记录结案，保留原成交资料与已发生收入；已拣未发实物须先扫码归还，不能把待归还视为额度释放。'
-          : '取消后保留原成交资料；已拣实物仍需仓库在原任务扫码归还，未归还不能再次派发。'}
-        reason={cancelReason} onReasonChange={setCancelReason} loading={write.busy} frozen={locked && !write.busy}
-        error={write.error} onCancel={() => { if (!locked) {setConfirm(null);setCancelReason('')} }}
-        onConfirm={() => operation({action:'cancel',id:order.id,body:{...marker(),...(cancelReason.trim() ? {changeReason:cancelReason.trim()} : {})}})} />
-      {shipOpen && (
-        <CommercialShipDialog
-          order={order}
-          quantities={shipQuantities}
-          onChange={setShipQuantities}
-          locked={locked}
-          onClose={() => setShipOpen(false)}
-          onConfirm={(groups) => void operation({ action: 'ship', id: order.id, body: { ...marker(), groups } })}
-        />
-      )}
-      {printOpen && ownerCurrent && <PrintPreviewOverlay order={order} onClose={() => setPrintOpen(false)} />}
-      {packingListOpen && ownerCurrent && (
-        <PackingListOverlay
-          saleOrderId={order.id}
-          orderNo={order.orderNo}
-          onClose={() => setPackingListOpen(false)}
-        />
-      )}
-    </div>
+              : '取消后保留原成交资料；已拣实物仍需仓库在原任务扫码归还，未归还不能再次派发。'}
+            reason={cancelReason} onReasonChange={setCancelReason} loading={write.busy} frozen={locked && !write.busy}
+            error={write.error} onCancel={() => { if (!locked) {setConfirm(null);setCancelReason('')} }}
+            onConfirm={() => operation({action:'cancel',id:order.id,body:{...marker(),...(cancelReason.trim() ? {changeReason:cancelReason.trim()} : {})}})} />
+          {shipOpen && (
+            <CommercialShipDialog
+              order={order}
+              quantities={shipQuantities}
+              onChange={setShipQuantities}
+              locked={locked}
+              onClose={() => setShipOpen(false)}
+              onConfirm={(groups) => void operation({ action: 'ship', id: order.id, body: { ...marker(), groups } })}
+            />
+          )}
+          {printOpen && ownerCurrent && <PrintPreviewOverlay order={order} onClose={() => setPrintOpen(false)} />}
+          {packingListOpen && ownerCurrent && (
+            <PackingListOverlay
+              saleOrderId={order.id}
+              orderNo={order.orderNo}
+              onClose={() => setPackingListOpen(false)}
+            />
+          )}
+          <DeliveryInfoDialog
+            open={deliveryDialogOpen}
+            order={order}
+            loading={deliveryMutate.isPending}
+            onClose={() => setDeliveryDialogOpen(false)}
+            onConfirm={(payload) => {
+              deliveryMutate.mutate(payload, { onSuccess: () => { setDeliveryDialogOpen(false); void reload() } })
+            }}
+          />
+        </>
+      }
+    />
   )
 }
 
@@ -465,7 +480,7 @@ function CommercialUrgentButton({ order, disabled, onUpdated }: { order: SaleOrd
       disabled={disabled || urgentMutate.isPending}
       onClick={() => urgentMutate.mutate(!order.isUrgent, { onSuccess: () => onUpdated() })}
     >
-      <Flame className="mr-1 h-4 w-4" />{order.isUrgent ? '取消加急' : '设为加急'}
+      {order.isUrgent ? '取消加急' : '设为加急'}
     </Button>
   )
 }

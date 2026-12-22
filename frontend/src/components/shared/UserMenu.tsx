@@ -14,16 +14,12 @@ import {
   Moon,
   Monitor,
   Camera,
-  Trash2,
-  Pencil,
   SlidersHorizontal,
   Phone,
   Mail,
   Briefcase,
   Calendar,
   Package,
-  RefreshCw,
-  Download,
 } from 'lucide-react'
 import { useAuthStore } from '@/store/authStore'
 import { useDirtyGuardStore } from '@/store/dirtyGuardStore'
@@ -575,7 +571,6 @@ export default function UserMenu() {
                       disabled={profileBusy}
                       onClick={() => avatarInputRef.current?.click()}
                     >
-                      {!uploadAvatar.isPending && <Camera aria-hidden="true" className="size-3.5" />}
                       {uploadAvatar.isPending ? '上传中…' : (hasAvatar ? '更换头像' : '上传头像')}
                     </Button>
                     {hasAvatar && (
@@ -588,7 +583,6 @@ export default function UserMenu() {
                         onClick={() => setRemoveAvatarOpen(true)}
                         className="text-muted-foreground hover:text-destructive-ink"
                       >
-                        {!removeAvatar.isPending && <Trash2 aria-hidden="true" className="size-3.5" />}
                         {removeAvatar.isPending ? '移除中…' : '移除头像'}
                       </Button>
                     )}
@@ -610,7 +604,7 @@ export default function UserMenu() {
                     disabled={myInfoLoading || profileBusy}
                     onClick={startProfileEdit}
                   >
-                    <Pencil aria-hidden="true" className="size-3.5" />编辑资料
+                    编辑资料
                   </Button>
                 )}
               </div>
@@ -788,7 +782,7 @@ export default function UserMenu() {
               disabled={profileBusy}
               onClick={() => requestDiscardOrRun('open-password')}
             >
-              <KeyRound aria-hidden="true" className="size-3.5" />修改密码
+              修改密码
             </Button>
             <div className="flex items-center gap-2">
               {profileEditing ? (
@@ -911,11 +905,10 @@ export default function UserMenu() {
             <Button type="button" variant="outline" onClick={() => setVersionOpen(false)}>关闭</Button>
             {canOpenDesktopUpdater ? (
               <Button type="button" onClick={openDesktopUpdateCenter}>
-                <Download className="h-3.5 w-3.5" />查看更新
+                查看更新
               </Button>
             ) : (
               <Button type="button" disabled={checkingUpdate} onClick={() => void handleCheckVersionUpdate()}>
-                <RefreshCw className={`h-3.5 w-3.5 ${checkingUpdate ? 'motion-safe:animate-spin' : ''}`} />
                 {checkingUpdate ? '检查中…' : '检查更新'}
               </Button>
             )}

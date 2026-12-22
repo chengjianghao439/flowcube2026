@@ -55,7 +55,7 @@ export function continuationCss(documentNo?: string, rightInsetMm = 0) {
         content: "${documentNo}     ·     第 " counter(page) " 页  /  共 " counter(pages) " 页";
         padding-right: ${rightInsetMm}mm;
         vertical-align: middle;
-        font: 8.5pt Arial, "Microsoft YaHei", sans-serif;
+        font: 8.5pt "Inter", "Noto Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif;
         color: #505050;
       }
     }

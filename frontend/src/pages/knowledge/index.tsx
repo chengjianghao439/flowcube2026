@@ -5,16 +5,13 @@ import {
   BookOpen,
   ChevronDown,
   ChevronRight,
-  FileSpreadsheet,
   FileText,
   Folder,
   Globe,
   ClipboardCheck,
-  Plus,
   Search,
   Sparkles,
   Tag,
-  Upload,
   X,
 } from 'lucide-react'
 import { QueryChips } from '@/components/shared/QueryChips'
@@ -511,7 +508,6 @@ export default function KnowledgePage() {
                 </Button>
               ) : canManage ? (
                 <Button type="button" size="sm" onClick={openCreateEditor}>
-                  <Plus className="h-3.5 w-3.5" aria-hidden="true" />
                   新建知识
                 </Button>
               ) : undefined
@@ -744,7 +740,6 @@ export default function KnowledgePage() {
                   setImportOpen(true)
                 }}
               >
-                <FileSpreadsheet className="h-4 w-4" aria-hidden="true" />
                 按分类导入
               </Button>
               <Button
@@ -759,11 +754,9 @@ export default function KnowledgePage() {
                   setUploadOpen(true)
                 }}
               >
-                <Upload className="h-4 w-4" aria-hidden="true" />
                 上传资料
               </Button>
               <Button type="button" onClick={openCreateEditor}>
-                <Plus className="h-4 w-4" aria-hidden="true" />
                 新建知识
               </Button>
             </>

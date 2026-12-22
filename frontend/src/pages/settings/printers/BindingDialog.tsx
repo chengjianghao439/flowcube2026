@@ -10,7 +10,7 @@ import { Label } from '@/components/ui/label'
 import { QueryErrorState } from '@/components/shared/QueryErrorState'
 import { useAuthStore } from '@/store/authStore'
 import { normalizeSystemPrinterName } from '@/utils/printerName'
-import type { Printer } from '@/hooks/usePrinters'
+import { PRINT_MODE_OPTIONS, type Printer, type PrinterPrintMode } from '@/hooks/usePrinters'
 import { createRequestKey, withRequestKeyHeaders } from '@/lib/requestKey'
 import { toast } from '@/lib/toast'
 import type { WarehouseArea } from '@/hooks/useWarehouseAreas'
@@ -34,11 +34,13 @@ export default function BindingDialog({ printer, local, initial, areas, ownerKey
   const [selected, setSelected] = useState(printer?.warehouseId ?? 0)
   const [name, setName] = useState('')
   const [type, setType] = useState(printer?.type === 2 ? 2 : 1)
+  const initialPrintMode: PrinterPrintMode = printer?.printMode ?? 'driver'
+  const [printMode, setPrintMode] = useState<PrinterPrintMode>(initialPrintMode)
   const [busy, setBusy] = useState(false)
   const originalUses = useRef(initial)
   const usesChanged = JSON.stringify(uses) !== JSON.stringify(originalUses.current)
   useDirtyGuard(useContext(TabPathContext), busy || name !== '' || selected !== (printer?.warehouseId ?? 0)
-    || type !== (printer?.type === 2 ? 2 : 1) || usesChanged)
+    || type !== (printer?.type === 2 ? 2 : 1) || printMode !== initialPrintMode || usesChanged)
   const cache = useQueryClient()
   const mounted = useRef(false)
   const userId = useAuthStore(s => s.user?.id)
@@ -71,11 +73,13 @@ export default function BindingDialog({ printer, local, initial, areas, ownerKey
     try {
       if (!await confirm() || !authorized()) return
       const expectedBinding = printer ? {
-        name: printer.name, type: printer.type, clientId: printer.clientId ?? null,
+        name: printer.name, type: printer.type,
+        ...(printer.printMode ? { printMode: printer.printMode } : {}),
+        clientId: printer.clientId ?? null,
         warehouseId: printer.warehouseId ?? null, uses: originalUses.current,
       } : undefined
       const result = local
-        ? await bindLocal({ printerId: printer?.id, warehouseId, type, name: currentName, uses, expectedBinding }, authorized)
+        ? await bindLocal({ printerId: printer?.id, warehouseId, type, printMode, name: currentName, uses, expectedBinding }, authorized)
         : await api.put<{ warning?: string }>(`/printers/${printer!.id}/uses`, { uses, expectedBinding },
           { skipGlobalError: true, headers: withRequestKeyHeaders(createRequestKey('printer-uses')) })
       if (!authorized()) return
@@ -126,6 +130,18 @@ export default function BindingDialog({ printer, local, initial, areas, ownerKey
                 <SelectContent><SelectItem value="1">标签打印机</SelectItem><SelectItem value="2">面单打印机</SelectItem></SelectContent>
               </Select>
             </div>
+          </div>
+          <div className="space-y-2">
+            <Label htmlFor="printer-mode">打印模式</Label>
+            <Select value={printMode} disabled={busy} onValueChange={v => setPrintMode(v as PrinterPrintMode)}>
+              <SelectTrigger id="printer-mode" className="w-full"><SelectValue /></SelectTrigger>
+              <SelectContent>
+                {PRINT_MODE_OPTIONS.map(opt => <SelectItem key={opt.value} value={opt.value}>{opt.label}</SelectItem>)}
+              </SelectContent>
+            </Select>
+            <p className="text-xs text-muted-foreground">
+              {PRINT_MODE_OPTIONS.find(opt => opt.value === printMode)?.hint}
+            </p>
           </div>
         </>}
         <fieldset disabled={busy} className="space-y-3">
