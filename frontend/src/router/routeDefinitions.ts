@@ -795,7 +795,7 @@ export const routePatterns: RoutePatternEntry[] = [
     permission: PERMISSIONS.PURCHASE_ORDER_CREATE,
     componentKey: 'PurchaseFormPage',
     keepAlive: true,
-    tabIdentity: pathnameIdentity,
+    tabIdentity: { kind: 'query-keys', keys: ['copy'] },
     listPath: '/purchase',
   },
   {

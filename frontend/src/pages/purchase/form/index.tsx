@@ -151,19 +151,40 @@ const EDIT_CELL_CLASS =
 
 const PURCHASE_COPY_PREFIX = 'purchase-copy-draft:'
 
-function consumeCopyDraft(tabPath: string): Partial<PurchaseOrder> | undefined {
-  const qIdx = tabPath.indexOf('?')
-  if (qIdx < 0) return undefined
-  const key = new URLSearchParams(tabPath.slice(qIdx + 1)).get('copy')
-  if (!key || !key.startsWith(PURCHASE_COPY_PREFIX)) return undefined
+function readCopyDraft(key: string): Partial<PurchaseOrder> | undefined {
+  if (!key.startsWith(PURCHASE_COPY_PREFIX)) return undefined
   try {
     const raw = sessionStorage.getItem(key)
     if (!raw) return undefined
-    sessionStorage.removeItem(key)
-    return JSON.parse(raw) as Partial<PurchaseOrder>
+    const draft: Partial<PurchaseOrder> | null = JSON.parse(raw)
+    return Array.isArray(draft?.items) ? draft : undefined
   } catch {
     return undefined
   }
+}
+
+function clearCopyDraft(key: string) {
+  if (!key.startsWith(PURCHASE_COPY_PREFIX)) return
+  try { sessionStorage.removeItem(key) } catch { /* 暂存不可用时保留已经打开的表单 */ }
+}
+
+function CopiedPurchaseForm({ copyKey, tabPath, closeTab }: {
+  copyKey: string
+  tabPath: string
+  closeTab: (targetPath?: string) => void
+}) {
+  // 首次渲染可能因路由或组件加载而中断。只在表单成功挂载后消费本次交接。
+  const [draft] = useState(() => readCopyDraft(copyKey))
+  useEffect(() => {
+    if (draft) clearCopyDraft(copyKey)
+  }, [copyKey, draft])
+  if (!draft) return (
+    <div className="space-y-3">
+      <p role="alert" className="text-sm">未读取到复制内容，请从原采购单重新复制。</p>
+      <Button variant="outline" onClick={() => closeTab()}>返回采购列表</Button>
+    </div>
+  )
+  return <FormView closeTab={closeTab} tabPath={tabPath} copyOrder={draft} />
 }
 
 export default function PurchaseFormPage() {
@@ -172,19 +193,7 @@ export default function PurchaseFormPage() {
   const basePath = tabPath.split('?')[0]
   const isNew = basePath === '/purchase/new' || tabPath === ''
   const purchaseId = isNew ? null : Number(basePath.split('/').pop())
-  const copyParam = isNew ? (new URLSearchParams(tabPath.split('?')[1] || '').get('copy') ?? '') : ''
-  const [copySession, setCopySession] = useState<{ key: string; seq: number; order: Partial<PurchaseOrder> | undefined }>(() => ({
-    key: copyParam,
-    seq: 0,
-    order: isNew ? consumeCopyDraft(tabPath) : undefined,
-  }))
-  useEffect(() => {
-    if (!isNew || !copyParam || copyParam === copySession.key) return
-    const nextDraft = consumeCopyDraft(tabPath)
-    if (nextDraft) {
-      setCopySession(prev => ({ key: copyParam, seq: prev.seq + 1, order: nextDraft }))
-    }
-  }, [isNew, copyParam, copySession.key, tabPath])
+  const copyKeys = isNew ? new URLSearchParams(tabPath.split('?')[1] || '').getAll('copy') : []
 
   function closeTab(targetPath = '/purchase') {
     const { removeTab } = useWorkspaceStore.getState()
@@ -192,7 +201,11 @@ export default function PurchaseFormPage() {
     navigate(getWorkspaceListPath(targetPath))
   }
 
-  if (isNew) return <FormView key={`new-${copySession.seq}`} closeTab={closeTab} tabPath={tabPath} copyOrder={copySession.order} />
+  if (copyKeys.length) {
+    const copyKey = copyKeys.length === 1 ? copyKeys[0] : ''
+    return <CopiedPurchaseForm key={copyKey} copyKey={copyKey} closeTab={closeTab} tabPath={tabPath} />
+  }
+  if (isNew) return <FormView closeTab={closeTab} tabPath={tabPath} />
   return <DetailView key={purchaseId} purchaseId={purchaseId!} closeTab={closeTab} tabPath={tabPath} />
 }
 
@@ -974,7 +987,15 @@ function DetailView({ purchaseId, closeTab, tabPath }: { purchaseId: number; clo
                 }
                 const rawPath = `/purchase/new?copy=${encodeURIComponent(key)}`
                 const reg = buildWorkspaceTabRegistrationFromPath(rawPath)
-                useWorkspaceStore.getState().addTab({ ...reg, title: '复制采购单' })
+                const workspace = useWorkspaceStore.getState()
+                const taken = new Set(workspace.tabs.map(tab => tab.title))
+                const baseTitle = `复制 ${order.orderNo}`
+                let title = baseTitle
+                for (let n = 2; taken.has(title); n++) title = `${baseTitle}（${n}）`
+                if (!workspace.addTab({ ...reg, title })) {
+                  clearCopyDraft(key)
+                  return
+                }
                 navigate(reg.path)
               }}>
                 复制采购单

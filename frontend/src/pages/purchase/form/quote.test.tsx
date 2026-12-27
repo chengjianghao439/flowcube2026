@@ -1,10 +1,12 @@
 // @vitest-environment jsdom
-import { act } from 'react'
+import { act, StrictMode, Suspense } from 'react'
 import { createRoot } from 'react-dom/client'
 import { MemoryRouter } from 'react-router-dom'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import { TabPathContext } from '@/components/layout/TabPathContext'
 import { useDirtyGuardStore } from '@/store/dirtyGuardStore'
+import { buildWorkspaceTabRegistrationFromPath } from '@/router/workspaceRouteMeta'
+import { useWorkspaceStore } from '@/store/workspaceStore'
 import type { PurchaseOrder } from '@/types/purchase'
 import type { SupplierPurchasePriceHistoryItem } from '@/api/purchase'
 import { toast } from '@/lib/toast'
@@ -102,6 +104,107 @@ const unit = (value: string) => act(async () => {
 const type = (input: HTMLInputElement, value: string) => act(async () => {
   Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, value)
   input.dispatchEvent(new Event('input', { bubbles: true }))
+})
+
+test('采购复制在工作区完成挂载后才清理暂存，首次渲染中断可重新读取', async () => {
+  const key = 'purchase-copy-draft:interrupted'
+  const path = '/purchase/new?copy=' + encodeURIComponent(key)
+  sessionStorage.setItem(key, JSON.stringify(original()))
+  let pending = true
+  let release!: () => void
+  const gate = new Promise<void>(resolve => { release = resolve })
+  function Interrupt() {
+    if (pending) throw gate
+    return null
+  }
+  try {
+    await act(async () => root.render(
+      <StrictMode><MemoryRouter><TabPathContext.Provider value={path}>
+        <Suspense fallback={<p>载入中</p>}><Page /><Interrupt /></Suspense>
+      </TabPathContext.Provider></MemoryRouter></StrictMode>,
+    ))
+    expect(host.textContent).toContain('载入中')
+    expect(sessionStorage.getItem(key)).toBeTruthy()
+    pending = false
+    await act(async () => release())
+    expect(price()?.value).toBe('7')
+    expect(sessionStorage.getItem(key)).toBeNull()
+    expect(useDirtyGuardStore.getState().isTabDirty(path)).toBe(true)
+    expect(useDirtyGuardStore.getState().isTabDirty('/purchase/new')).toBe(false)
+  } finally {
+    pending = false
+    await act(async () => release())
+    sessionStorage.removeItem(key)
+  }
+})
+
+test('复制暂存已失效时不能误开空白单，其他暂存保持原样', async () => {
+  const key = 'purchase-copy-draft:absent-other'
+  try {
+    sessionStorage.setItem(key, JSON.stringify(original()))
+    await render('/purchase/new?copy=purchase-copy-draft%3Aabsent')
+    expect(host.textContent).toContain('重新复制')
+    expect(host.textContent).not.toContain('保存草稿')
+    expect(sessionStorage.getItem(key)).toBeTruthy()
+  } finally {
+    sessionStorage.removeItem(key)
+  }
+})
+
+test('普通新建和两次独立复制的草稿能同时保留，其他参数不拆标签', () => {
+  const store = useWorkspaceStore.getState()
+  const paths = ['/purchase/new', '/purchase/new?copy=purchase-copy-draft%3Afirst', '/purchase/new?copy=purchase-copy-draft%3Asecond']
+  try {
+    for (const path of paths) {
+      const reg = buildWorkspaceTabRegistrationFromPath(path)
+      expect(store.addTab({ ...reg, title: '合成采购' })).toBe(true)
+      expect(buildWorkspaceTabRegistrationFromPath(path + (path.includes('?') ? '&' : '?') + 'focus=rows').key).toBe(reg.key)
+    }
+    expect(useWorkspaceStore.getState().tabs.filter(t => t.path.startsWith('/purchase/new')).map(t => t.path)).toEqual(paths)
+    store.removeTab(buildWorkspaceTabRegistrationFromPath(paths[1]).key)
+    expect(useWorkspaceStore.getState().tabs.filter(t => t.path.startsWith('/purchase/new')).map(t => t.path)).toEqual([paths[0], paths[2]])
+  } finally {
+    useWorkspaceStore.setState(store)
+  }
+})
+
+test('两次复制同一张采购单时，工作区可通过标题区分副本', async () => {
+  state.order = original()
+  const store = useWorkspaceStore.getState()
+  const before = Object.keys(sessionStorage)
+  try {
+    await render('/purchase/1')
+    await click('复制采购单')
+    await click('复制采购单')
+    const drafts = useWorkspaceStore.getState().tabs.filter(t => t.path.startsWith('/purchase/new?copy='))
+    expect(drafts.map(t => t.title)).toEqual(['复制 PO1', '复制 PO1（2）'])
+    store.removeTab(drafts[0].key)
+    await click('复制采购单')
+    const titles = useWorkspaceStore.getState().tabs.filter(t => t.path.startsWith('/purchase/new?copy=')).map(t => t.title)
+    expect(new Set(titles).size).toBe(2)
+  } finally {
+    useWorkspaceStore.setState(store)
+    for (const key of Object.keys(sessionStorage)) {
+      if (!before.includes(key) && key.startsWith('purchase-copy-draft:')) sessionStorage.removeItem(key)
+    }
+  }
+})
+
+test('工作区拒绝建新标签时保留原单，不留下无人接收的复制暂存', async () => {
+  state.order = original()
+  const before = Object.keys(sessionStorage)
+  await render('/purchase/1')
+  const store = useWorkspaceStore.getState()
+  try {
+    useWorkspaceStore.setState({ addTab: () => false })
+    await click('复制采购单')
+    expect(Object.keys(sessionStorage)).toEqual(before)
+  } finally {
+    useWorkspaceStore.setState(store)
+    for (const key of Object.keys(sessionStorage)) {
+      if (!before.includes(key) && key.startsWith('purchase-copy-draft:')) sessionStorage.removeItem(key)
+    }
+  }
 })
 
 test.each(['新建', '复制', '编辑'])('%s按当前同名箱换算历史价，提示随改价替换，不弹全局旧金额', async mode => {
