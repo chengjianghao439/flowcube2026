@@ -7,6 +7,7 @@ const { beginOperationRequest, beginCreationOperationRequest, completeOperationR
 const { generateMasterCode } = require('../../utils/codeGenerator')
 const { getProcurementPlan } = require('../inventory/inventory.procurement')
 const purchaseService = require('../purchase/purchase.service')
+const { purchaseEntryQuote } = require('../purchase/purchase.price-history')
 const { lockPlanning, roundPurchase } = require('./procurement.planning')
 const { beijingTodayYmd } = require('../../utils/backendTime')
 const { getPolicy } = require('./procurement.policies')
@@ -363,14 +364,26 @@ async function convert(planId, { itemIds, target = 'purchase', operator, request
       // 先按可见仓筛选，再在每个商品内取最近有效采购基本单价。无历史时回退到成本价，
       // 避免转出 0 元草稿误提交绕过审批，同时保留供应商包装单位体验。
       const [historyRows] = await conn.query(
-        `SELECT poi.product_id, poi.unit_price
+        `SELECT poi.product_id, poi.unit_price, poi.unit
            FROM (
-             SELECT poi2.product_id, poi2.unit_price,
+             SELECT poi2.product_id, poi2.unit_price, poi2.unit,
                     ROW_NUMBER() OVER (PARTITION BY poi2.product_id ORDER BY po2.created_at DESC, po2.id DESC, poi2.id DESC) AS rn
                FROM purchase_order_items poi2
                JOIN purchase_orders po2 ON po2.id = poi2.order_id
-              WHERE po2.deleted_at IS NULL AND po2.supplier_id = ? AND po2.status NOT IN (1, 4)
-                AND poi2.product_id IN (?) AND poi2.unit_price > 0${historyScope.sql}
+               JOIN product_items catalog ON catalog.id = poi2.product_id AND catalog.deleted_at IS NULL
+              WHERE po2.deleted_at IS NULL AND po2.supplier_id = ? AND po2.status IN (2, 3)
+                AND poi2.product_id IN (?) AND poi2.unit_price > 0 AND poi2.quantity > 0${historyScope.sql}
+                AND CHAR_LENGTH(poi2.unit) > 0
+                AND poi2.unit NOT REGEXP '^[[:space:]]|[[:space:]]$'
+                AND CAST(poi2.unit AS BINARY) = CAST(catalog.unit AS BINARY)
+                AND CASE WHEN poi2.entry_unit IS NULL OR CHAR_LENGTH(poi2.entry_unit) = 0
+                           OR CAST(poi2.entry_unit AS BINARY) = CAST(poi2.unit AS BINARY)
+                      THEN COALESCE(poi2.conversion_rate, 1) = 1
+                           AND (poi2.entry_qty IS NULL OR poi2.entry_qty = poi2.quantity)
+                      ELSE poi2.entry_unit NOT REGEXP '^[[:space:]]|[[:space:]]$'
+                           AND poi2.conversion_rate > 1 AND poi2.conversion_rate = FLOOR(poi2.conversion_rate)
+                           AND poi2.entry_qty > 0 AND poi2.entry_qty * poi2.conversion_rate = poi2.quantity
+                    END
            ) poi
           WHERE poi.rn = 1`,
         [supplierId, groupProductIds, ...historyScope.params],
@@ -386,7 +399,7 @@ async function convert(planId, { itemIds, target = 'purchase', operator, request
           WHERE pol.supplier_id = ? AND pol.product_id IN (?)`,
         [supplierId, groupProductIds],
       )
-      const histPriceMap = new Map(historyRows.map(r => [Number(r.product_id), Number(r.unit_price)]))
+      const histPriceMap = new Map(historyRows.map(r => [Number(r.product_id), r]))
       const prodMap = new Map(productRows.map(r => [Number(r.id), r]))
       const policyMap = new Map(policyRows.map(r => [Number(r.product_id), r]))
 
@@ -400,12 +413,14 @@ async function convert(planId, { itemIds, target = 'purchase', operator, request
       const poItems = groupItems.map((it) => {
         const pid = Number(it.product_id)
         const prod = prodMap.get(pid)
-        const basePrice = histPriceMap.get(pid) ?? (Number(prod?.cost_price) > 0 ? Number(prod.cost_price) : 0)
+        const hist = histPriceMap.get(pid)
+        const fallback = Number(prod?.cost_price) > 0 ? prod.cost_price : 0
+        const basePrice = hist && hist.unit === it.unit ? hist.unit_price : fallback
         const pol = policyMap.get(pid)
         const baseQty = Number(it.adjusted_qty)
         let entryUnit = it.unit
         let qty = baseQty
-        let unitPrice = basePrice
+        let unitPrice = Number(basePrice)
         if (pol?.entry_unit && pol.entry_unit !== it.unit && Number(pol.conversion_rate) > 0) {
           const rate = Number(pol.conversion_rate)
           const rawEntryQty = baseQty / rate
@@ -415,7 +430,7 @@ async function convert(planId, { itemIds, target = 'purchase', operator, request
           if (roundedEntryQty > 0 && validScale && Math.abs(roundedEntryQty * rate - baseQty) < 1e-6) {
             entryUnit = pol.entry_unit
             qty = roundedEntryQty
-            unitPrice = Math.round(basePrice * rate * 10000) / 10000
+            unitPrice = purchaseEntryQuote(basePrice, pol.conversion_rate)
           }
         }
         return {

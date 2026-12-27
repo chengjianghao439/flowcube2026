@@ -229,3 +229,57 @@ test('real DB: fully bound expected purchase still covers demand and retains unk
     await pool.query('UPDATE product_items SET deleted_at=NOW() WHERE id=?', [productId])
   }
 })
+
+test('备货计划从当前基本单位可核实的已下单、完成报价取价，跳过待审批和错误换算', async () => {
+  const prefix = 'QP' + crypto.randomBytes(5).toString('hex')
+  const warehouseId = await insert('INSERT INTO inventory_warehouses(code,name) VALUES(?,?)', [prefix, prefix])
+  const supplierId = await insert('INSERT INTO supply_suppliers(code,name) VALUES(?,?)', [prefix, prefix])
+  const operator = { userId: 1, realName: '合成采购', roleId: 1, warehouseIds: [warehouseId] }
+  const sale = await insert('INSERT INTO sale_orders(order_no,customer_id,customer_name,warehouse_id,warehouse_name,operator_id,operator_name) VALUES(?,1,?,?,?,1,?)',
+    [prefix, prefix, warehouseId, prefix, prefix])
+  const products = []
+  for (const [index, unit] of ['件', '包', '件', '件'].entries()) {
+    const code = prefix + index
+    const id = await insert('INSERT INTO product_items(code,name,unit,supplier_id,cost_price) VALUES(?,?,?,?,7)',
+      [code, code, unit, supplierId])
+    products.push(id)
+    await insert('INSERT INTO sale_order_items(order_id,product_id,product_code,product_name,unit,quantity,warehouse_id) VALUES(?,?,?,?,?,24,?)',
+      [sale, id, code, code, unit, warehouseId])
+  }
+  const [first, changed, pendingOnly, boxed] = products
+  await insert("INSERT INTO product_units(product_id,unit_name,conversion_rate) VALUES(?,'箱',12)", [boxed])
+  await policies.savePolicy({ productId: boxed, supplierId, entryUnit: '箱', packMultiple: 1, minimumOrderQty: 0 })
+  let index = 0
+  const quote = async (product, status, price, entryUnit = '件', rate = 1, qty = 1) => {
+    const amount = Number((qty * price).toFixed(2))
+    const order = await insert('INSERT INTO purchase_orders(order_no,supplier_id,supplier_name,warehouse_id,warehouse_name,status,operator_id,operator_name,total_amount) VALUES(?,?,?,?,?,?,1,?,?)',
+      [prefix + '-' + ++index, supplierId, prefix, warehouseId, prefix, status, prefix, amount])
+    await insert(`INSERT INTO purchase_order_items(order_id,product_id,product_code,product_name,unit,entry_unit,entry_qty,conversion_rate,quantity,unit_price,amount)
+        VALUES(?,?,?,?,'件',?,1,?,?,?,?)`, [order, product, prefix, prefix, entryUnit, rate, qty, price, amount])
+  }
+  await quote(first, 2, 10)
+  await quote(first, 5, 90)
+  await quote(first, 3, 52, '箱', 2, 3)
+  await quote(first, 3, 62, '箱', 1)
+  await quote(changed, 3, 65)
+  await quote(pendingOnly, 5, 91)
+  await quote(boxed, 3, 1.1876375, '箱', 8, 8)
+  const options = { scopeWarehouseIds: [warehouseId], operator }
+  const made = await plan.generatePlan({ ...options, requestKey: prefix + '-plan' })
+  const { items } = await plan.getPlan(made.id, [warehouseId])
+  assert.equal(items.length, 4)
+  const input = { ...options, itemIds: items.map(i => i.id), requestKey: prefix + '-convert' }
+  const { createdOrders } = await plan.convert(made.id, input)
+  assert.equal(createdOrders.length, 1)
+  assert.deepEqual((await plan.convert(made.id, input)).createdOrders, createdOrders)
+  const [rows] = await pool.query('SELECT product_id,unit,entry_unit,entry_qty,unit_price,amount FROM purchase_order_items WHERE order_id=? ORDER BY product_id', [createdOrders[0].purchaseOrderId])
+  assert.deepEqual(rows.map(r => [Number(r.product_id), r.unit, r.entry_unit, Number(r.unit_price)]), [
+    [first, '件', '件', 10], [changed, '包', '包', 7], [pendingOnly, '件', '件', 7], [boxed, '件', '箱', 1.18764167],
+  ])
+  assert.equal(Number(rows[3].entry_qty), 2)
+  assert.equal(Number(rows[3].amount), 28.50)
+  const { findSupplierPriceHistory } = require('../backend/src/modules/purchase/purchase.price-history')
+  const history = await findSupplierPriceHistory({ supplierId, productId: first, limit: 10, scopeWarehouseIds: [warehouseId] })
+  assert.deepEqual(history.map(r => [r.baseUnitPrice, r.conversionVerified]), [[62, false], [52, false], [10, true]])
+  assert.deepEqual(await findSupplierPriceHistory({ supplierId, productId: pendingOnly }), [])
+})
