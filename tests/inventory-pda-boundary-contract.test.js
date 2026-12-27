@@ -17,6 +17,37 @@ const { loader } = require('./helpers/offlineModuleLoader')
 
 const ROOT = path.resolve(__dirname, '..')
 
+test('已迁移的八类库存动作在读写连接前拒绝，并指向实际存在的作业入口', async () => {
+  let touched = 0
+  const forbidden = new Proxy({}, { get() { touched += 1; throw new Error('不应读写数据库') } })
+  const load = loader(new Map([
+    [path.join(ROOT, 'backend/src/config/db.js'), { pool: forbidden }],
+  ]))
+  const { MOVE_TYPE, moveStock } = load(path.join(ROOT, 'backend/src/engine/inventoryEngine.js'))
+  const cases = [
+    ['PURCHASE_IN', 'inbound-tasks', 'receive', /PDA.*收货.*上架/],
+    ['TRANSFER_OUT', 'transfer', 'scanOut', /源仓.*PDA.*扫出/],
+    ['TRANSFER_IN', 'transfer', 'scanIn', /目标仓.*PDA.*扫入/],
+    ['STOCKCHECK', 'stockcheck', 'submit', /盘点/],
+    ['PURCHASE_RET', 'warehouse-tasks', 'ship', /出库/],
+    ['SALE_RET', 'return-tasks', 'receive', /收货.*质检.*上架/],
+    ['MANUAL_IN', 'inbound-tasks', 'putaway', /手动入库已关闭.*PDA.*收货.*上架/],
+    ['MANUAL_OUT', 'stock-outbound', 'executeByPda', /其他出库.*PDA/],
+  ]
+  for (const [name, target, action, hint] of cases) {
+    const service = load(path.join(ROOT, 'backend/src/modules', target, target + '.service.js'))
+    assert.equal(typeof service[action], 'function', target + '.' + action)
+    await assert.rejects(moveStock(forbidden, { moveType: MOVE_TYPE[name], qty: 1 }), error => {
+      assert.equal(error.statusCode, 500)
+      assert.ok(error.message.includes(target + '.service.' + action + '()'), error.message)
+      assert.match(error.message, hint)
+      assert.match(error.message, /禁止直接调用 moveStock\(\)/)
+      return true
+    })
+    assert.equal(touched, 0)
+  }
+})
+
 test('已停用手动入库和调整在连接池繁忙时仍然拒绝，内部出库继续经过事务入口', async () => {
   let acquired = 0
   const saturated = new Error('busy')
