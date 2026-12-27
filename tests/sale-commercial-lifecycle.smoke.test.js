@@ -227,6 +227,31 @@ async function main() {
       console.log('[PASS] current saved physical warehouses including zero rows authorize kit and ordinary create replay; denied replay leaves the order unchanged and restored scope returns the original receipt')
       return
     }
+    if (!process.env.KIT_TEST_SLICE) {
+      // 相同的前 80 位不能使不同的长键合并。保留原来短键的全流程测试。
+      const prefix = (randomUUID() + randomUUID() + randomUUID()).slice(0, 80)
+      const keys = [prefix, prefix + 'x', prefix.padEnd(100, 'x'), prefix.padEnd(128, 'x'), prefix.padEnd(128, 'y')]
+      const ids = new Set()
+      for (const requestKey of keys) {
+        const saved = await http('/sale', body, { key: requestKey, expect: 201 })
+        fixture.sales.push(saved.id)
+        ids.add(saved.id)
+        assert.deepEqual(await http('/sale', body, { key: requestKey, expect: 201 }), saved)
+        const receipt = await http(`/system/request-status/${requestKey}?action=sale.create`, undefined, { method: 'GET' })
+        assert.equal(receipt.status, 'success')
+        assert.equal(Number(receipt.resourceId), Number(saved.id))
+      }
+      assert.equal(ids.size, keys.length)
+      const tooLong = prefix.padEnd(129, 'x')
+      await http('/sale', body, { key: tooLong, expect: 400 })
+      const receipts = await q(
+        "SELECT request_key,resource_id FROM operation_requests WHERE request_key IN (?) AND action LIKE 'sale.create.%' AND status=1",
+        [[...keys, tooLong]],
+      )
+      assert.equal(receipts.length, keys.length)
+      assert.deepEqual(new Set(receipts.map(r => r.request_key)), new Set(keys))
+      assert.deepEqual(new Set(receipts.map(r => Number(r.resource_id))), ids)
+    }
     const key = randomUUID()
     const create=()=>svc.create({...body,operator:{userId:fixture.userId,realName:ref},requestKey:key})
     const sale = await create(); fixture.sales.push(sale.id)

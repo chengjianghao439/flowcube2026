@@ -260,3 +260,23 @@ test('分仓价格来源只新增可空 JSON，不回填旧行，遇到同名异
     } finally { await conn.end() }
   }
 })
+
+test('共用请求回执容纳 128 字符并保留完整键、动作和人员唯一索引', async () => {
+  const mysql = require('../backend/node_modules/mysql2/promise')
+  const conn = await mysql.createConnection(validateTestEnvironment())
+  try {
+    const [[col]] = await conn.query(
+      `SELECT CHARACTER_MAXIMUM_LENGTH n, COLLATION_NAME collationName, IS_NULLABLE nullable
+         FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE()
+          AND TABLE_NAME='operation_requests' AND COLUMN_NAME='request_key'`)
+    assert.ok(Number(col.n) >= 128)
+    assert.equal(col.collationName, 'utf8mb4_unicode_ci')
+    assert.equal(col.nullable, 'NO')
+    const [idx] = await conn.query(
+      `SELECT COLUMN_NAME c, SUB_PART prefix, NON_UNIQUE nu, IS_VISIBLE visible
+         FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=DATABASE()
+          AND TABLE_NAME='operation_requests' AND INDEX_NAME='uk_operation_requests_key' ORDER BY SEQ_IN_INDEX`)
+    assert.deepEqual(idx.map(row => [row.c, row.prefix, Number(row.nu), row.visible]),
+      ['request_key', 'action', 'user_id'].map(c => [c, null, 0, 'YES']))
+  } finally { await conn.end() }
+})
