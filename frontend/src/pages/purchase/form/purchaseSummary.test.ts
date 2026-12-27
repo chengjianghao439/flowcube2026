@@ -158,3 +158,53 @@ describe('采购编辑录入价恢复', () => {
     expect(restorePurchaseEntryPrice({ unit: '个', unitPrice: 1, quantity: 1 })).toMatchObject({ entryUnitPrice: 1, verified: false })
   })
 })
+
+describe('采购预览与保存口径一致', () => {
+  it('允许两位小数的商品参与行金额与完整草稿合计，整数和原始输入限制不变', () => {
+    const decimal = row({ quantity: 1.5, unitPrice: 10, allowDecimal: true })
+    const items = [decimal, row({ quantity: 2, unitPrice: 8, allowDecimal: false })]
+    expect(purchaseDraftLineAmount(1.5, 10, decimal)).toBe(15)
+    expect(summarizePurchaseDraft(items)).toMatchObject({ amount: 31, validLineCount: 2, invalidLineCount: 0 })
+    expect(groupPurchaseQuantities(items)[0]?.quantity).toBe(3.5)
+    expect(purchaseDraftLineAmount(0.01, 1.5, decimal)).toBe(0.02)
+    for (const invalid of [0, -1, Number.NaN, 0.001, 1.501, Number.MAX_VALUE]) {
+      expect(purchaseDraftLineAmount(invalid, 10, decimal)).toBeNull()
+    }
+    expect(purchaseDraftLineAmount(1.5, 10, row({ allowDecimal: false }))).toBeNull()
+    expect(purchaseDraftLineAmount(1.5, 10)).toBeNull()
+  })
+
+  it('整单按每行折成基本单位的八位单价和两位数量取分，保留零价和半分', () => {
+    const box = row({ entryUnit: '箱', conversionRate: 3, unitPrice: 0.355 })
+    expect(purchaseDraftLineAmount(1, 1.005)).toBe(1.01)
+    expect(purchaseDraftLineAmount(3, 0.335)).toBe(1.01)
+    expect(purchaseDraftLineAmount(1, 0.355, box)).toBe(0.35)
+    expect(purchaseDraftLineAmount(1, 0.355, { ...box, units: [{ unitName: '箱', conversionRate: 5 }] })).toBe(0.36)
+    expect(purchaseDraftLineAmount(1, 0, box)).toBe(0)
+    expect(purchaseDraftLineAmount(500_000, 0.00000001)).toBe(0.01)
+    expect(summarizePurchaseDraft([row({ unitPrice: 1.005 }), box, row({ unitPrice: 0 })])).toMatchObject({
+      amount: 1.36, validLineCount: 3, invalidLineCount: 0,
+    })
+  })
+
+  it('换算不明、折后超精度、无法安全传输的金额均不伪装为有效值', () => {
+    for (const conversionRate of [undefined, 0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+      const item = row({ entryUnit: '箱', conversionRate })
+      expect(purchaseDraftLineAmount(1, 10, item)).toBeNull()
+      expect(summarizePurchaseDraft([item])).toMatchObject({ validLineCount: 0, invalidLineCount: 1 })
+    }
+    expect(purchaseDraftLineAmount(0.01, 10, row({ allowDecimal: true, entryUnit: '箱', conversionRate: 1.5 }))).toBeNull()
+    expect(purchaseDraftLineAmount(1, Number.MAX_VALUE)).toBeNull()
+    expect(summarizePurchaseDraft([row({ unitPrice: 50_000_000_000_000 }), row({ unitPrice: 50_000_000_000_000 })]).amount).toBeNull()
+  })
+
+  it('只核验可复现原单基本价、数量与金额的四位报价，报价不从分金额倒推', () => {
+    const basic = { unit: '个', unitPrice: 1.005, quantity: 1, amount: 1.01 }
+    const box = { unit: '个', entryUnit: '箱', conversionRate: 3, entryQty: 1, quantity: 3, unitPrice: 0.11833333, amount: 0.35 }
+    expect(restorePurchaseEntryPrice(basic)).toEqual({ entryUnitPrice: 1.005, verified: true, warning: null })
+    expect(restorePurchaseEntryPrice(box)).toEqual({ entryUnitPrice: 0.355, verified: true, warning: null })
+    for (const old of [{ ...basic, amount: 1 }, { ...box, amount: 0.36 }, { ...box, quantity: 4 }]) {
+      expect(restorePurchaseEntryPrice(old).verified).toBe(false)
+    }
+  })
+})

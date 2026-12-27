@@ -9,6 +9,7 @@ interface PurchaseQuantityItem {
   unit: string
   entryUnit?: string | null
   quantity: number
+  allowDecimal?: boolean
   entryQty?: number | null
   /** An explicitly supplied snapshot takes precedence over current unit metadata. */
   conversionRate?: number | null
@@ -56,7 +57,6 @@ interface PurchaseEntryPriceRestoration {
   warning: string | null
 }
 
-const round2 = (value: number) => Math.round(value * 100) / 100
 const round4 = (value: number) => Math.round(value * 10_000) / 10_000
 const round8 = (value: number) => Math.round(value * 100_000_000) / 100_000_000
 const validProduct = (productId: number) => Number.isSafeInteger(productId) && productId > 0
@@ -87,7 +87,7 @@ export function groupPurchaseQuantities(items: readonly PurchaseQuantityItem[], 
       ? item.quantity
       : item.entryQty ?? (entryUnit === baseUnit ? item.quantity : null)
     if (rawQty != null && (!Number.isFinite(rawQty) || rawQty <= 0 || !hasQuantityPrecision(rawQty))) return
-    if (mode === 'draft' && !Number.isSafeInteger(rawQty)) return
+    if (mode === 'draft' && !validDraftQuantity(rawQty, item.allowDecimal)) return
     const rate = displayRate(item, entryUnit, baseUnit, mode)
     const relationship = rate ?? `unknown:${item._key ?? item.id ?? index}`
     const key = JSON.stringify([item.productId, entryUnit, baseUnit, relationship])
@@ -111,25 +111,66 @@ export function groupPurchaseQuantities(items: readonly PurchaseQuantityItem[], 
   return [...groups.values()]
 }
 
-/** Mirror purchase foldEntryItems: round each entry-quantity × entry-price to cents first. */
-export function purchaseDraftLineAmount(quantity: number, unitPrice: number): number | null {
-  if (!Number.isSafeInteger(quantity) || quantity <= 0 || !Number.isFinite(unitPrice) || unitPrice < 0) return null
-  const cents = Math.round(quantity * unitPrice * 100)
-  return Number.isSafeInteger(cents) ? cents / 100 : null
+function validDraftQuantity(value: number | null, allowDecimal = false): value is number {
+  return value != null && value > 0 && (allowDecimal || Number.isSafeInteger(value))
+    && hasQuantityPrecision(value) && Number.isSafeInteger(Math.round(value * 100))
+}
+
+/** 只解析已折算的非负数。按十进制原值取整数，避免二进制乘法吞掉半分。 */
+function decimalUnits(value: number, scale: 2 | 8): bigint | null {
+  if (!Number.isFinite(value) || value < 0) return null
+  const [mantissa, exponent = '0'] = String(value).split('e')
+  const [whole, fraction = ''] = mantissa.split('.')
+  const zeros = scale + Number(exponent) - fraction.length
+  return zeros < 0 ? null : BigInt(whole + fraction + '0'.repeat(zeros))
+}
+
+function amountFromCents(cents: bigint): number | null {
+  if (cents > BigInt(Number.MAX_SAFE_INTEGER)) return null
+  const value = Number(cents) / 100
+  return decimalUnits(value, 2) === cents ? value : null
+}
+
+/** 对照 preparePurchaseItems 的最终金额，折成基本单位后按两位数量、八位单价逐行取分。 */
+function foldedCents(entryQty: number, quote: number, rate: number, allowDecimal: boolean): bigint | null {
+  if (!validDraftQuantity(entryQty, allowDecimal) || !Number.isFinite(quote) || quote < 0) return null
+  const baseQty = entryQty * rate
+  if (!validDraftQuantity(baseQty, allowDecimal)) return null
+  const quantity = decimalUnits(roundQuantity(baseQty), 2)
+  const price = decimalUnits(round8(quote / rate), 8)
+  if (quantity == null || price == null) return null
+  return (quantity * price + 50_000_000n) / 100_000_000n
+}
+
+function draftLineCents(quantity: number, unitPrice: number, item?: PurchaseQuantityItem): bigint | null {
+  let rate = 1
+  if (item?.entryUnit && item.entryUnit !== item.unit) {
+    // 新建与修改都按当前换算保存。尚无当前资料时仅使用明确的原单快照。
+    const current = item.units?.find(unit => unit.unitName === item.entryUnit)
+    const resolved = current ? current.conversionRate : item.conversionRate
+    if (!validRate(resolved)) return null
+    rate = resolved
+  }
+  return foldedCents(quantity, unitPrice, rate, item?.allowDecimal === true)
+}
+
+export function purchaseDraftLineAmount(quantity: number, unitPrice: number, item?: PurchaseQuantityItem): number | null {
+  const cents = draftLineCents(quantity, unitPrice, item)
+  return cents == null ? null : amountFromCents(cents)
 }
 
 /** Always receives the complete draft, independent of the virtual table's mounted rows. */
 export function summarizePurchaseDraft(items: readonly PurchaseDraftSummaryItem[]): PurchaseDraftSummary {
   const validItems: PurchaseDraftSummaryItem[] = []
-  let totalCents = 0
+  let totalCents = 0n
   items.forEach(item => {
-    const amount = purchaseDraftLineAmount(item.quantity, item.unitPrice)
-    if (!validProduct(item.productId) || !item.unit.trim() || amount == null) return
+    const cents = draftLineCents(item.quantity, item.unitPrice, item)
+    if (!validProduct(item.productId) || !item.unit.trim() || cents == null || amountFromCents(cents) == null) return
     validItems.push(item)
-    totalCents += Math.round(amount * 100)
+    totalCents += cents
   })
   return {
-    amount: Number.isSafeInteger(totalCents) ? totalCents / 100 : null,
+    amount: amountFromCents(totalCents),
     validLineCount: validItems.length,
     invalidLineCount: items.length - validItems.length,
     quantityGroups: groupPurchaseQuantities(validItems),
@@ -154,13 +195,13 @@ export function restorePurchaseEntryPrice(item: PurchaseSavedPriceInput): Purcha
   if (!Number.isFinite(candidate) || !Number.isSafeInteger(Math.round(candidate * 10_000))) return fail(null, '原单单价超出可可靠回显范围，请核对录入单价')
   const entryQty = item.entryQty ?? (auxiliary ? null : item.quantity)
   if (entryQty == null || !Number.isFinite(entryQty) || entryQty <= 0) return fail(candidate, '原单录入数量不完整，请核对录入单价')
-  const savedAmount = item.amount
-  if (savedAmount == null || !Number.isFinite(savedAmount) || savedAmount < 0 || round2(entryQty * candidate) !== savedAmount) {
+  const cents = foldedCents(entryQty, candidate, rate, true)
+  if (item.amount == null || cents == null || roundQuantity(entryQty * rate) !== item.quantity || amountFromCents(cents) !== item.amount) {
     return fail(candidate, '录入单价候选与原单金额无法核对，请核对后再保存')
   }
   if (!auxiliary && candidate !== item.unitPrice) return fail(candidate, '原单报价超出四位精度，请核对录入单价')
   if (auxiliary) {
-    const matches = (quote: number) => quote >= 0 && round8(quote / rate) === item.unitPrice && round2(entryQty * quote) === savedAmount
+    const matches = (quote: number) => quote >= 0 && round8(quote / rate) === item.unitPrice
     if (!matches(candidate)) return fail(candidate, '原单基本单价无法还原四位录入报价，请核对后再保存')
     if (matches(round4(candidate + 0.0001)) || (candidate >= 0.0001 && matches(round4(candidate - 0.0001)))) {
       return fail(candidate, '原单换算信息无法唯一还原录入报价，请核对后再保存')

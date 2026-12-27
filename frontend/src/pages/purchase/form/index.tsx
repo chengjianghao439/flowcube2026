@@ -114,9 +114,8 @@ function unitRateOf(item: Pick<DraftItem, 'unit' | 'units' | 'conversionRate'>, 
 
 /** 录入单位下的数量折算成基本单位量（仅前端呈现；权威折算在后端）。 */
 function baseQtyOf(item: ParsedDraftItem): number | null {
-  const u = (item.units || []).find(x => x.unitName === (item.entryUnit || item.unit))
-  const rate = (item.entryUnit || item.unit) === item.unit ? 1 : item.conversionRate ?? (u ? Number(u.conversionRate) : null)
-  if (rate == null || !Number.isFinite(rate) || rate <= 0) return null
+  const rate = unitRateOf(item, item.entryUnit || item.unit)
+  if (rate == null) return null
   return roundQuantity(item.quantity * rate)
 }
 
@@ -216,17 +215,20 @@ function FormView({ closeTab, tabPath, editOrder, copyOrder, onSaved, onEditConf
     () => (copyOrder as (Partial<PurchaseOrder> & { demandLinks?: CreatePurchaseDemandLinkInput[] }) | undefined)?.demandLinks,
   )
   const [remark, setRemark] = useState(seedOrder?.remark ?? '')
-  const [items, setItems] = useState<DraftItem[]>(
-    (seedOrder?.items ?? []).map((it, idx) => ({
-      _key: idx, productId: it.productId, productCode: it.productCode, productName: it.productName,
-      unit: it.unit, entryUnit: it.entryUnit ?? it.unit, units: [], conversionRate: it.conversionRate,
-      // 保留历史换算快照与四位录入报价；金额只有两位，不能 amount/entryQty 反推报价。
-      quantityInput: String(it.entryQty ?? it.quantity),
-      unitPrice: restorePurchaseEntryPrice(it).verified ? restorePurchaseEntryPrice(it).entryUnitPrice! : Number.NaN,
-      priceWarning: restorePurchaseEntryPrice(it).warning, originalAmount: it.amount,
-      remark: it.remark ?? '',
-      articleNumber: it.articleNumber ?? null, spec: it.spec ?? null, color: it.color ?? null,
-    })),
+  const [items, setItems] = useState<DraftItem[]>(() =>
+    (seedOrder?.items ?? []).map((it, idx) => {
+      // 新开表单时逐行核对一次原报价。编辑期间不再从旧快照重复还原。
+      const price = restorePurchaseEntryPrice(it)
+      return {
+        _key: idx, productId: it.productId, productCode: it.productCode, productName: it.productName,
+        unit: it.unit, entryUnit: it.entryUnit ?? it.unit, units: [], conversionRate: it.conversionRate,
+        quantityInput: String(it.entryQty ?? it.quantity),
+        unitPrice: price.verified && price.entryUnitPrice != null ? price.entryUnitPrice : Number.NaN,
+        priceWarning: price.warning, originalAmount: it.amount,
+        remark: it.remark ?? '',
+        articleNumber: it.articleNumber ?? null, spec: it.spec ?? null, color: it.color ?? null,
+      }
+    }),
   )
   const [counter, setCounter] = useState(seedOrder?.items?.length ?? 0)
   const [finderOpen, setFinderOpen] = useState(false)
@@ -256,9 +258,9 @@ function FormView({ closeTab, tabPath, editOrder, copyOrder, onSaved, onEditConf
   const dirtyKey = buildWorkspaceTabRegistrationFromPath(tabPath).key
   useDirtyGuard(dirtyKey, isDirty)
 
-  // 编辑态：为每个明细行商品拉多计量单位，供单位下拉回显（新建态在 handleFinderConfirm 里拉）
+  // 编辑和复制辅助单位行时核对当前换算。新选商品在 handleFinderConfirm 里拉取。
   useEffect(() => {
-    const src = editOrder?.items ?? []
+    const src = editOrder?.items ?? copyOrder?.items?.filter(i => i.entryUnit && i.entryUnit !== i.unit) ?? []
     const productIds = [...new Set(src.filter(i => i.productId > 0).map(i => i.productId))]
     if (!productIds.length) return
     let cancelled = false
@@ -270,7 +272,7 @@ function FormView({ closeTab, tabPath, editOrder, copyOrder, onSaved, onEditConf
       setItems(prev => prev.map(i => (map.has(i.productId) ? { ...i, units: map.get(i.productId)!.units, unitReadFailed: map.get(i.productId)!.failed } : i)))
     })
     return () => { cancelled = true }
-  }, [editOrder])
+  }, [editOrder, copyOrder])
 
   function requestLeave(proceed: () => void) {
     confirmDirtyLeave({
@@ -519,7 +521,7 @@ function FormView({ closeTab, tabPath, editOrder, copyOrder, onSaved, onEditConf
         {changedRate && <p role="alert" className="mt-1 text-xs text-warning-ink">换算已变化：当前 1 {item.entryUnit} = {currentRate} {item.unit}，保存按当前换算。</p>}
         {item.unitReadFailed && item.entryUnit !== item.unit && <p role="alert" className="mt-1 text-xs text-warning-ink">当前单位资料读取失败，请核对换算后再保存。</p>}
       </td>
-      <td className="text-right font-medium tabular-nums">{money(purchaseDraftLineAmount(item.quantity, item.unitPrice))}</td>
+      <td className="text-right font-medium tabular-nums">{money(purchaseDraftLineAmount(item.quantity, item.unitPrice, item))}</td>
       <td>
         <Input
           data-grid-row={rowIndex}
