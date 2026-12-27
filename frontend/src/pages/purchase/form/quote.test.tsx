@@ -1,0 +1,368 @@
+// @vitest-environment jsdom
+import { act } from 'react'
+import { createRoot } from 'react-dom/client'
+import { MemoryRouter } from 'react-router-dom'
+import { afterEach, beforeEach, expect, test, vi } from 'vitest'
+import { TabPathContext } from '@/components/layout/TabPathContext'
+import { useDirtyGuardStore } from '@/store/dirtyGuardStore'
+import type { PurchaseOrder } from '@/types/purchase'
+import type { SupplierPurchasePriceHistoryItem } from '@/api/purchase'
+import { toast } from '@/lib/toast'
+import Page from './index'
+
+const state = vi.hoisted(() => ({
+  order: undefined as PurchaseOrder | undefined, product: vi.fn(), history: vi.fn(),
+  update: vi.fn(), create: vi.fn(), allowed: true,
+}))
+vi.mock('@/api/products', () => ({ getProductApi: state.product }))
+vi.mock('@/api/purchase', () => ({ getSupplierPriceHistoryApi: state.history }))
+vi.mock('@/api/fulfillment', () => ({ getFulfillment: async () => ({ impacts: [] }) }))
+vi.mock('@/hooks/useProductQtyPolicies', () => ({ useProductQtyPolicies: () => () => true }))
+vi.mock('@/hooks/usePermission', () => ({ usePermission: () => ({ can: () => state.allowed }) }))
+vi.mock('@/hooks/useActiveWorkspaceTab', () => ({ useActiveWorkspaceTab: () => true }))
+vi.mock('@/hooks/usePurchase', () => ({
+  usePurchaseDetail: () => ({ data: state.order, isLoading: false }),
+  useUpdatePurchase: () => ({ mutateAsync: state.update, isPending: false }),
+  useCreatePurchase: () => ({ mutateAsync: state.create, isPending: false }),
+  ...Object.fromEntries(['useConfirmPurchase', 'useWithdrawConfirmPurchase', 'useApprovePurchase', 'useRejectPurchase', 'useCancelPurchase', 'useClosePurchase', 'useUpdatePurchaseExpectedDate'].map(k => [k, () => ({ isPending: false })])),
+}))
+vi.mock('@/components/shared/OrderDetailSections', () => ({ OrderDetailSections: ({ children }: { children: React.ReactNode }) => <>{children}</> }))
+vi.mock('@/components/shared/WarehouseSelect', () => ({ WarehouseSelect: () => <button>仓库</button> }))
+vi.mock('@/components/shared/OrderEntryUnitSelect', () => ({
+  OrderEntryUnitSelect: ({ value, onChange, units }: { value: string; onChange: (s: string) => void; units: { unitName: string }[] }) =>
+    <select data-quote-unit value={value} onChange={e => onChange(e.target.value)}>{units.map(u => <option key={u.unitName}>{u.unitName}</option>)}</select>,
+}))
+vi.mock('@/components/finder', () => ({
+  SupplierFinder: ({ open, onClose, onConfirm }: { open: boolean; onClose: () => void; onConfirm: (s: unknown) => void }) =>
+    open ? <button onClick={() => { onConfirm({ id: 2, name: '乙供应商' }); onClose() }}>选择乙供应商</button> : null,
+  ProductFinder: ({ open, onClose, onConfirm }: { open: boolean; onClose: () => void; onConfirm: (p: unknown) => void }) =>
+    open ? <button onClick={() => { onConfirm({ id: 11, code: 'Q11', name: '演示品', unit: '件', costPrice: 7 }); onClose() }}>选择演示品</button> : null,
+}))
+
+Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
+let host: HTMLDivElement, root: ReturnType<typeof createRoot>
+const product = (rate = 24, unit = '件') => ({ id: 11, unit, units: [
+  { unitName: unit, conversionRate: 1, isBase: true }, { unitName: '箱', conversionRate: rate, isBase: false },
+] })
+const quote = (changes: Partial<SupplierPurchasePriceHistoryItem> = {}): SupplierPurchasePriceHistoryItem => ({
+  orderId: 2, orderNo: 'PO2', orderDate: '2026-01-01', unit: '箱', baseUnit: '件', conversionRate: 12,
+  baseUnitPrice: 10, unitPrice: 120, quantity: 1, conversionVerified: true, ...changes,
+})
+const original = (): PurchaseOrder => ({
+  id: 1, orderNo: 'PO1', status: 1, statusName: '草稿', editFingerprint: 'a'.repeat(64),
+  supplierId: 1, supplierName: '甲供应商', warehouseId: 1, warehouseName: '演示仓', totalAmount: 7,
+  operatorId: 1, operatorName: '经办', createdAt: '2026-01-01',
+  items: [{ id: 1, productId: 11, productCode: 'Q11', productName: '演示品', unit: '件', quantity: 1, unitPrice: 7, amount: 7 }],
+})
+beforeEach(() => {
+  vi.resetAllMocks()
+  state.order = undefined
+  state.allowed = true
+  state.product.mockResolvedValue(product())
+  state.history.mockResolvedValue([quote()])
+  state.update.mockRejectedValue(new Error('演示保存被拒绝'))
+  vi.spyOn(toast, 'warning')
+  host = document.createElement('div')
+  document.body.append(host)
+  root = createRoot(host)
+})
+afterEach(async () => {
+  await act(async () => root.unmount())
+  host.remove()
+  useDirtyGuardStore.setState({ dirtyTabs: {}, pendingConfirm: null })
+  expect(state.create).not.toHaveBeenCalled()
+  vi.restoreAllMocks()
+})
+const render = (path: string) => act(async () => root.render(<MemoryRouter><TabPathContext.Provider value={path}><Page /></TabPathContext.Provider></MemoryRouter>))
+const click = (text: string) => act(async () => [...host.querySelectorAll('button')].find(b => b.textContent === text)!.click())
+async function open(mode = '编辑', order = original()) {
+  if (mode === '新建') {
+    await render('/purchase/new')
+    await click('点击选择供应商…')
+    await click('选择乙供应商')
+    await click('添加商品')
+    await click('选择演示品')
+  } else if (mode === '复制') {
+    sessionStorage.setItem('purchase-copy-draft:quote', JSON.stringify(order))
+    await render('/purchase/new?copy=purchase-copy-draft%3Aquote')
+  } else {
+    state.order = order
+    await render('/purchase/1')
+    await click('编辑')
+  }
+}
+const price = () => host.querySelectorAll<HTMLInputElement>('input[data-entry-input]')[1]
+const historyCell = () => price().closest('td')!.previousElementSibling as HTMLTableCellElement
+const take = () => act(async () => historyCell().querySelector('button')!.click())
+const unit = (value: string) => act(async () => {
+  const select = host.querySelector<HTMLSelectElement>('[data-quote-unit]')!
+  select.value = value
+  select.dispatchEvent(new Event('change', { bubbles: true }))
+})
+const type = (input: HTMLInputElement, value: string) => act(async () => {
+  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, value)
+  input.dispatchEvent(new Event('input', { bubbles: true }))
+})
+
+test.each(['新建', '复制', '编辑'])('%s按当前同名箱换算历史价，提示随改价替换，不弹全局旧金额', async mode => {
+  await open(mode)
+  expect(price().value).toBe('7')
+  await unit('箱')
+  expect(price().value).toBe('168')
+  expect(host.textContent).toContain('¥168')
+  await take()
+  expect(price().value).toBe('240')
+  expect(host.textContent).toContain('24 件')
+  expect(host.textContent).not.toContain('¥168')
+  expect(toast.warning).not.toHaveBeenCalled()
+  await type(price(), '2.4')
+  expect(host.textContent).not.toContain('¥240')
+  await unit('件')
+  expect(price().value).toBe('0.1')
+  expect(state.update).not.toHaveBeenCalled()
+})
+
+test.each([true, false])('按八位基本价只舍入一次，先换箱为 %s', async boxFirst => {
+  state.product.mockResolvedValue(product(12))
+  state.history.mockResolvedValue([quote({ unitPrice: 9.5011, conversionRate: 8, baseUnitPrice: 1.1876375 })])
+  await open()
+  if (boxFirst) await unit('箱')
+  await take()
+  if (!boxFirst) {
+    expect(price().value).toBe('1.1876')
+    await unit('箱')
+  }
+  expect(price().value).toBe('14.2517')
+  await unit('件')
+  await unit('箱')
+  expect(price().value).toBe('14.2517')
+  await click('保存修改')
+  expect(state.update).toHaveBeenCalledTimes(1)
+  const item = state.update.mock.calls[0][0].data.items[0]
+  expect(item).toMatchObject({ unitPrice: 14.2517, unit: '件', entryUnit: '箱' })
+  expect(item).not.toHaveProperty('quoteState')
+  expect(item).not.toHaveProperty('conversionRate')
+  expect(Object.keys(item).sort()).toEqual(['articleNumber', 'color', 'entryUnit', 'productCode', 'productId', 'productName', 'quantity', 'remark', 'spec', 'unit', 'unitPrice'].sort())
+})
+
+test.each([
+  { conversionVerified: false, unitPrice: 0, conversionRate: 0 },
+  { conversionVerified: undefined }, { baseUnit: '包' }, { baseUnit: '' }, { unit: '' },
+  { conversionRate: 1 }, { conversionRate: undefined }, { conversionRate: 1.25 },
+  { baseUnitPrice: 0 }, { baseUnitPrice: undefined }, { baseUnitPrice: Number.NaN },
+])('无可信历史依据只留核对信息 %j', async values => {
+  state.history.mockResolvedValue([quote(values)])
+  await open()
+  expect(historyCell().querySelector('button')).toBeNull()
+  expect(historyCell().textContent).toContain('仅供核对')
+  expect(historyCell().textContent).not.toContain('¥0/')
+  expect(price().value).toBe('7')
+})
+
+test.each(['编辑', '复制'])('%s商品基本单位已变，保留原显示并提示重选，原备注仍可改', async mode => {
+  const before = original()
+  state.product.mockResolvedValue(product(24, '包'))
+  await open(mode, before)
+  expect(price().value).toBe('7')
+  expect(host.textContent).toContain('基本单位已变')
+  expect(host.textContent).toContain('重新选择商品')
+  expect(historyCell().querySelector('button')).toBeNull()
+  expect(host.querySelector('[data-quote-unit]')).toBeNull()
+  if (mode === '编辑') {
+    expect(Object.keys(useDirtyGuardStore.getState().dirtyTabs)).toHaveLength(0)
+    await type(host.querySelector<HTMLInputElement>('input[placeholder="选填"]')!, '留存')
+    await click('保存修改')
+    expect(state.update.mock.calls[0][0].data.items[0]).toMatchObject({ unitPrice: 7, unit: '件', quantity: 1 })
+  }
+  expect(before.items![0].unit).toBe('件')
+})
+
+test('当前商品资料读取失败，手工价不被替换', async () => {
+  state.product.mockRejectedValue(new Error('无当前资料'))
+  await open()
+  expect(historyCell().querySelector('button')).toBeNull()
+  expect(historyCell().textContent).toContain('仅供核对')
+  expect(price().value).toBe('7')
+})
+
+test('切换供应商清除选价依据及换算提示，后续按人工价换单位', async () => {
+  state.history.mockResolvedValueOnce([quote({ unitPrice: 9.5011, conversionRate: 8, baseUnitPrice: 1.1876375 })]).mockResolvedValue([])
+  await open()
+  await take()
+  expect(price().value).toBe('1.1876')
+  await click('甲供应商')
+  await click('选择乙供应商')
+  expect(historyCell().querySelector('button')).toBeNull()
+  await unit('箱')
+  expect(price().value).toBe('28.5024')
+})
+
+test('同一商品重选，原先迟到的资料不能替换最新换算', async () => {
+  let resolve!: (value: ReturnType<typeof product>) => void
+  state.product.mockReturnValueOnce(new Promise(r => { resolve = r }))
+  await open()
+  await click('演示品')
+  await click('选择演示品')
+  await act(async () => resolve(product(12)))
+  await unit('箱')
+  expect(price().value).toBe('168')
+  await take()
+  expect(price().value).toBe('240')
+})
+
+test('无采购查看权限不发取价请求', async () => {
+  state.allowed = false
+  await open('复制')
+  expect(state.history).not.toHaveBeenCalled()
+  expect(historyCell().querySelector('button')).toBeNull()
+})
+
+test.each([12000, 16000])('原基本价为 0.05916667，按当前写入算法每箱 %s 件存在多个报价，仅读', async rate => {
+  state.product.mockResolvedValue(product(rate))
+  state.history.mockResolvedValue([quote({ conversionRate: 6, unitPrice: 0.355, baseUnitPrice: 0.05916667 })])
+  await open()
+  await unit('箱')
+  expect(historyCell().querySelector('button')).toBeNull()
+  expect(historyCell().textContent).toContain('¥0.355/箱')
+  expect(historyCell().textContent).toContain('仅供核对')
+  await unit('件')
+  await take()
+  expect(price().value).toBe('0.0592')
+})
+
+test('当前大换算使两种四位报价同样还原，不能由历史价自动填入', async () => {
+  state.product.mockResolvedValue(product(30000))
+  await open()
+  await unit('箱')
+  expect(historyCell().querySelector('button')).toBeNull()
+  expect(historyCell().textContent).toContain('仅供核对')
+  expect(price().value).toBe('210000')
+})
+
+test('报价核实前不提供可点击旧价，核实后不主动覆盖原输入', async () => {
+  let resolve!: (value: ReturnType<typeof product>) => void
+  state.product.mockReturnValueOnce(new Promise(r => { resolve = r }))
+  await open()
+  expect(historyCell().querySelector('button')).toBeNull()
+  await type(price(), '2.02')
+  await act(async () => resolve(product()))
+  expect(price().value).toBe('2.02')
+  await take()
+  expect(price().value).toBe('10')
+})
+
+test('历史基本价和现单位相同，保留四位原价并明确是主动使用', async () => {
+  state.history.mockResolvedValueOnce([quote({ unit: '件', unitPrice: 1.2345, conversionRate: 1, baseUnitPrice: 1.2345 })])
+  await open()
+  expect(price().value).toBe('7')
+  expect(historyCell().querySelector('button')?.title).toContain('PO2')
+  await take()
+  expect(price().value).toBe('1.2345')
+})
+
+test('未变换算先点历史价再换箱，旧价能复核且不会重复舍入', async () => {
+  state.product.mockResolvedValue(product(3))
+  state.history.mockResolvedValue([quote({ conversionRate: 3, unitPrice: 0.355, baseUnitPrice: 0.11833333 })])
+  await open()
+  await take()
+  expect(price().value).toBe('0.1183')
+  await unit('箱')
+  expect(price().value).toBe('0.355')
+})
+
+test('历史自动换算到多解单位时原价不直接沿用，显示重新核对提示', async () => {
+  state.product.mockResolvedValue(product(30000))
+  await open()
+  await take()
+  expect(price().value).toBe('10')
+  await unit('箱')
+  expect(price().value).toBe('')
+  expect(host.textContent).toContain('手工')
+})
+
+test('仅供核对时仍展示可核实的原单报价、日期和单号，不当作当前报价', async () => {
+  state.history.mockResolvedValue([quote({ baseUnit: '个' })])
+  await open()
+  expect(historyCell().querySelector('button')).toBeNull()
+  expect(historyCell().textContent).toContain('¥120/箱')
+  const title = historyCell().querySelector<HTMLElement>('[title]')?.title
+  expect(title).toContain('PO2')
+  expect(title).toContain('2026-01-01')
+})
+
+test('原箱四位报价有多解，按原基本价预计的原箱数字不冒充精确原价', async () => {
+  state.history.mockResolvedValue([quote({ conversionRate: 30000, unitPrice: 300000 })])
+  await open()
+  expect(historyCell().textContent).toContain('按原基本价折算')
+  await take()
+  expect(price().value).toBe('10')
+})
+
+test.each([0, 1, 1.5])('当前辅助率 %s 不能回退到 1 使用历史价', async rate => {
+  state.product.mockResolvedValue(product(rate))
+  await open()
+  await unit('箱')
+  expect(historyCell().querySelector('button')).toBeNull()
+  expect(historyCell().textContent).toContain('仅供核对')
+})
+
+test.each(['success', 'failed'])('重选同商品后前一次选品的迟到结果 %s 不改最新单位', async status => {
+  let resolve!: (value: ReturnType<typeof product>) => void, reject!: (reason: Error) => void
+  state.product.mockReturnValueOnce(new Promise((ok, fail) => { resolve = ok; reject = fail }))
+  await open('新建')
+  await click('演示品')
+  await click('选择演示品')
+  await act(async () => {
+    if (status === 'success') resolve(product(12))
+    else reject(new Error('旧响应'))
+  })
+  await unit('箱')
+  expect(price().value).toBe('168')
+  await take()
+  expect(price().value).toBe('240')
+})
+
+test('两行同品的手工输入不相互干扰，改行价清除该行提示', async () => {
+  await open()
+  await click('添加商品')
+  await click('选择演示品')
+  await unit('箱')
+  await take()
+  const inputs = host.querySelectorAll<HTMLInputElement>('input[data-entry-input]')
+  expect(inputs[1].value).toBe('240')
+  expect(inputs[3].value).toBe('7')
+  await type(inputs[3], '18')
+  expect(inputs[1].closest('tr')?.textContent).toContain('¥240')
+  expect(inputs[3].closest('tr')?.textContent).not.toContain('¥240')
+  await type(inputs[1], '22')
+  expect(host.textContent).not.toContain('¥240')
+})
+
+test('资料迟到时不把旧基本单位的辅助单位挂到同名新商品，重新选择后才可点价', async () => {
+  state.product.mockResolvedValueOnce(product(12, '包'))
+  await open()
+  expect(host.textContent).toContain('基本单位已变')
+  expect(historyCell().querySelector('button')).toBeNull()
+  await click('演示品')
+  await click('选择演示品')
+  expect(host.textContent).not.toContain('基本单位已变')
+  await take()
+  expect(price().value).toBe('10')
+})
+
+test.each([
+  ['2.5499', '0.1062'],
+  ['2.55', '0.1063'],
+  ['2.5501', '0.1063'],
+  ['2.4', '0.1'],
+  ['3', '0.125'],
+])('人工录入每箱 %s 元，24 件一箱，换件后四位为 %s 元', async (input, output) => {
+  await open()
+  await unit('箱')
+  await type(price(), input)
+  await unit('件')
+  expect(price().value).toBe(output)
+  expect(host.textContent).toContain('¥' + output + '/件')
+  expect(toast.warning).not.toHaveBeenCalled()
+  expect(state.update).not.toHaveBeenCalled()
+})

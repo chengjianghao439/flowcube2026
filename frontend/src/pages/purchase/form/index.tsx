@@ -14,11 +14,13 @@ import { OrderEntrySummaryBar } from '@/components/shared/OrderEntrySummaryBar'
 import { PurchaseProductIdentity } from './PurchaseProductIdentity'
 import { PurchaseEntryTable } from './PurchaseEntryTable'
 import { useSupplierPriceHistory } from './useSupplierPriceHistory'
-import { CustomerPriceHistoryHint, type PriceHistoryHintItem } from '@/pages/sale/form/components/CustomerPriceHistoryHint'
+import { CustomerPriceHistoryHint } from '@/pages/sale/form/components/CustomerPriceHistoryHint'
+import { purchaseQuote, type QuoteState } from './purchaseQuote'
+import type { SupplierPurchasePriceHistoryItem } from '@/api/purchase'
 import { useProductQtyPolicies } from '@/hooks/useProductQtyPolicies'
 import { PurchaseQuantitySummary } from './PurchaseQuantitySummary'
 import { OrderFact, OrderFacts } from '@/components/shared/OrderFacts'
-import { groupPurchaseQuantities, purchaseDraftLineAmount, restorePurchaseEntryPrice, summarizePurchaseDraft } from './purchaseSummary'
+import { convertPurchaseEntryPrice, groupPurchaseQuantities, purchaseDraftLineAmount, restorePurchaseEntryPrice, summarizePurchaseDraft } from './purchaseSummary'
 import { usePurchaseEditEntry } from './usePurchaseEditEntry'
 import { VirtualTableBody, VIRTUAL_TABLE_THRESHOLD } from '@/components/shared/VirtualTableBody'
 import { buildWorkspaceTabRegistrationFromPath } from '@/router/workspaceRouteMeta'
@@ -95,6 +97,25 @@ interface DraftItem extends Omit<PurchaseOrderItem, 'id' | 'amount' | 'quantity'
   priceWarning?: string | null
   originalAmount?: number
   unitReadFailed?: boolean
+  quoteState?: QuoteState
+}
+
+async function loadPurchaseUnits(id: number) {
+  try {
+    const product = await getProductApi(id)
+    if (product && (product.id == null || product.id === id)) {
+      return { units: product.units ?? [], currentBase: product.unit, failed: false }
+    }
+  } catch { /* 表单保留原输入，历史报价暂不可用。 */ }
+  return { units: [], currentBase: undefined, failed: true }
+}
+
+function withPurchaseUnits(item: DraftItem, data: Awaited<ReturnType<typeof loadPurchaseUnits>>): DraftItem {
+  const changed = data.currentBase && data.currentBase !== item.unit
+  return {
+    ...item, units: changed ? [] : data.units, unitReadFailed: data.failed,
+    quoteState: { ...item.quoteState, currentBase: data.currentBase },
+  }
 }
 
 type ParsedDraftItem = DraftItem & { quantity: number }
@@ -231,6 +252,7 @@ function FormView({ closeTab, tabPath, editOrder, copyOrder, onSaved, onEditConf
     }),
   )
   const [counter, setCounter] = useState(seedOrder?.items?.length ?? 0)
+  const unitReadId = useRef(0)
   const [finderOpen, setFinderOpen] = useState(false)
   const [finderItemKey, setFinderItemKey] = useState<number | null>(null)
   const [supplierFinderOpen, setSupplierFinderOpen] = useState(false)
@@ -250,7 +272,7 @@ function FormView({ closeTab, tabPath, editOrder, copyOrder, onSaved, onEditConf
   useEffect(() => () => { focusEpoch.current++ }, [])
   // 编辑态：初始值本就非空，"是否非空"不能代表"是否改过"；改成与编辑开始时的快照比较
   // 明细行只比对用户可改字段（units 是多计量单位投影，编辑态由接口异步回填）
-  const dirtyComparable = () => JSON.stringify({ supplierId, warehouseId, expectedDate, taxIncluded, taxRate: taxIncluded ? taxRate : '0', remark, items: dirtyItems(items.map(({ priceWarning: _warning, originalAmount: _amount, unitReadFailed: _unitError, ...item }) => item)) })
+  const dirtyComparable = () => JSON.stringify({ supplierId, warehouseId, expectedDate, taxIncluded, taxRate: taxIncluded ? taxRate : '0', remark, items: dirtyItems(items.map(({ priceWarning: _warning, originalAmount: _amount, unitReadFailed: _unitError, quoteState: _quote, ...item }) => item)) })
   const editSnapshotRef = useRef(isEdit ? dirtyComparable() : null)
   const isDirty = isEdit
     ? dirtyComparable() !== editSnapshotRef.current
@@ -258,18 +280,19 @@ function FormView({ closeTab, tabPath, editOrder, copyOrder, onSaved, onEditConf
   const dirtyKey = buildWorkspaceTabRegistrationFromPath(tabPath).key
   useDirtyGuard(dirtyKey, isDirty)
 
-  // 编辑和复制辅助单位行时核对当前换算。新选商品在 handleFinderConfirm 里拉取。
+  // 编辑与复制都核对当前基本单位。仅更新仍来自原单的行，不覆盖之后重新选择的同一商品。
   useEffect(() => {
-    const src = editOrder?.items ?? copyOrder?.items?.filter(i => i.entryUnit && i.entryUnit !== i.unit) ?? []
+    const src = editOrder?.items ?? copyOrder?.items ?? []
     const productIds = [...new Set(src.filter(i => i.productId > 0).map(i => i.productId))]
     if (!productIds.length) return
     let cancelled = false
-    Promise.all(productIds.map(pid =>
-      getProductApi(pid).then(p => [pid, { units: p?.units ?? [], failed: false }] as const).catch(() => [pid, { units: [] as ProductUnit[], failed: true }] as const),
-    )).then(pairs => {
+    Promise.all(productIds.map(async pid => [pid, await loadPurchaseUnits(pid)] as const)).then(pairs => {
       if (cancelled) return
-      const map = new Map<number, { units: ProductUnit[]; failed: boolean }>(pairs)
-      setItems(prev => prev.map(i => (map.has(i.productId) ? { ...i, units: map.get(i.productId)!.units, unitReadFailed: map.get(i.productId)!.failed } : i)))
+      const map = new Map(pairs)
+      setItems(prev => prev.map(i => {
+        const data = map.get(i.productId)
+        return data && !i.quoteState?.readId ? withPurchaseUnits(i, data) : i
+      }))
     })
     return () => { cancelled = true }
   }, [editOrder, copyOrder])
@@ -318,47 +341,42 @@ function FormView({ closeTab, tabPath, editOrder, copyOrder, onSaved, onEditConf
 
   const removeItem = (k: number) => setItems(p => p.filter(i => i._key !== k))
   const updateItem = (k: number, field: string, val: string | number) => {
-    let unitPriceAdjustedMessage: string | null = null
     setItems(p => p.map(i => {
       if (i._key !== k) return i
       if (field === 'entryUnit' && typeof val === 'string') {
         const oldUnit = i.entryUnit || i.unit
         const oldRate = unitRateOf(i, oldUnit)
         const nextRate = val === i.unit ? 1 : (i.units?.find(u => u.unitName === val)?.conversionRate ?? null)
-        let nextPrice = i.unitPrice
+        const next = { ...i, entryUnit: val, conversionRate: nextRate ?? undefined }
+        const source = i.quoteState?.source
+        if (source) return applyQuotedPrice(next, source)
         if (Number.isFinite(i.unitPrice) && i.unitPrice > 0 && oldRate && nextRate && oldRate !== nextRate) {
-          nextPrice = Math.round(i.unitPrice * (nextRate / oldRate) * 10000) / 10000
-          unitPriceAdjustedMessage = `已将「${i.productName || '商品'}」单价从 ${oldUnit} 同步折算为 ${val}（¥${nextPrice}），请核对`
+          const unitPrice = convertPurchaseEntryPrice(i.unitPrice, oldRate, nextRate)
+          const notice = `换算后单价为 ¥${unitPrice}/${val}，请核对`
+          return { ...next, unitPrice, quoteState: { ...i.quoteState, notice } }
         }
-        return { ...i, entryUnit: val, conversionRate: nextRate ?? undefined, unitPrice: nextPrice }
+        return { ...next, quoteState: { ...i.quoteState, notice: undefined } }
       }
-      return { ...i, [field]: val, ...(field === 'unitPrice' ? { priceWarning: null } : {}) }
+      if (field === 'unitPrice') return {
+        ...i, unitPrice: Number(val), priceWarning: null,
+        quoteState: { ...i.quoteState, source: undefined, notice: undefined },
+      }
+      return { ...i, [field]: val }
     }))
-    if (unitPriceAdjustedMessage) toast.warning(unitPriceAdjustedMessage)
   }
 
-  function handleSelectHistoryPrice(item: ParsedDraftItem, historyItem: PriceHistoryHintItem) {
-    const currentUnit = item.entryUnit || item.unit
-    if (!historyItem.unit || historyItem.unit === currentUnit) {
-      updateItem(item._key, 'unitPrice', historyItem.unitPrice)
-      return
+  function applyQuotedPrice(item: DraftItem, source: SupplierPurchasePriceHistoryItem): DraftItem {
+    const { price, notice } = purchaseQuote(item, source)
+    return {
+      ...item, unitPrice: price ?? Number.NaN, priceWarning: null,
+      quoteState: { ...item.quoteState, source, notice: price == null ? notice + '，请手工输入单价' : notice },
     }
-    const currentRate = unitRateOf(item, currentUnit)
-    const basePrice = historyItem.baseUnitPrice != null && historyItem.baseUnitPrice > 0
-      ? historyItem.baseUnitPrice
-      : (historyItem.conversionRate && historyItem.conversionRate > 0 ? historyItem.unitPrice / historyItem.conversionRate : null)
-    if (currentRate && basePrice != null) {
-      const converted = Math.round(basePrice * currentRate * 10000) / 10000
-      updateItem(item._key, 'unitPrice', converted)
-      toast.warning(`历史价为 ¥${historyItem.unitPrice}/${historyItem.unit}，已按当前单位「${currentUnit}」折算为 ¥${converted}`)
-      return
-    }
-    toast.warning(`历史价单位为「${historyItem.unit}」，与当前录入单位「${currentUnit}」不一致且无法自动换算，请核对单位后再填价`)
   }
 
   function handleFinderConfirm(product: ProductFinderResult) {
     if (finderItemKey === null) return
     const k = finderItemKey
+    const readId = ++unitReadId.current
     pendingFocus.current = `item-${k}-quantity`
     setItems(prev => {
       const replacement = {
@@ -368,7 +386,7 @@ function FormView({ closeTab, tabPath, editOrder, copyOrder, onSaved, onEditConf
               productName: product.name,
               unit: product.unit,
               entryUnit: product.unit,   // 默认按基本单位录入；有辅助单位时可在单位下拉切换
-              conversionRate: 1, priceWarning: null, originalAmount: undefined, unitReadFailed: false,
+              conversionRate: 1, priceWarning: null, originalAmount: undefined, unitReadFailed: false, quoteState: { readId },
               units: [],
               unitPrice: product.costPrice ?? 0,
               articleNumber: product.articleNumber,
@@ -378,15 +396,17 @@ function FormView({ closeTab, tabPath, editOrder, copyOrder, onSaved, onEditConf
       return prev.some(i => i._key === k) ? prev.map(i => i._key === k ? replacement : i) : [...prev, replacement]
     })
     // 拉该商品多计量单位，供单位下拉（无辅助单位则只保留基本单位、下拉不出现）
-    getProductApi(product.id)
-      .then(full => {
-        const units = full?.units ?? []
-        setItems(prev => prev.map(i => (i._key === k && i.productId === product.id ? { ...i, units, unitReadFailed: false } : i)))
-      })
-      .catch(() => { setItems(prev => prev.map(i => i._key === k && i.productId === product.id ? { ...i, unitReadFailed: true } : i)) })
+    void loadPurchaseUnits(product.id).then(data => {
+      setItems(prev => prev.map(i => i._key === k && i.productId === product.id && i.quoteState?.readId === readId
+        ? withPurchaseUnits(i, data) : i))
+    })
   }
 
   function handleSupplierConfirm(result: FinderResult) {
+    if (supplierId !== String(result.id)) {
+      setItems(cur => cur.map(i => i.quoteState?.source
+        ? { ...i, quoteState: { ...i.quoteState, source: undefined, notice: undefined } } : i))
+    }
     setSupplierId(String(result.id))
     setSupplierName(result.name)
   }
@@ -430,7 +450,7 @@ function FormView({ closeTab, tabPath, editOrder, copyOrder, onSaved, onEditConf
       taxRate: parsedTaxRate,
       remark: remark || undefined,
       ...(filteredDemandLinks?.length ? { demandLinks: filteredDemandLinks } : {}),
-      items: parsedItems.map(({ _key, units, priceWarning, originalAmount, unitReadFailed, conversionRate, quantityInput, allowDecimal: _allowDecimal, ...rest }) => rest),
+      items: parsedItems.map(({ _key, units, priceWarning, originalAmount, unitReadFailed, quoteState, conversionRate, quantityInput, allowDecimal: _allowDecimal, ...rest }) => rest),
     }
     try {
       setSubmitLocked(true)
@@ -473,6 +493,10 @@ function FormView({ closeTab, tabPath, editOrder, copyOrder, onSaved, onEditConf
 
   const handleGridKeyDown = useGridKeyboardNav({ enter: false })
   function renderItem(item: ParsedDraftItem & { allowDecimal: boolean }, rowIndex: number) {
+    const baseChanged = item.quoteState?.currentBase && item.quoteState.currentBase !== item.unit
+    const history = historyByProduct.get(item.productId)
+    const latest = history?.[0]
+    const offer = latest && purchaseQuote(item, latest)
     const currentRate = item.units?.find(u => u.unitName === item.entryUnit)?.conversionRate
     const changedRate = item.entryUnit !== item.unit && item.conversionRate != null && currentRate != null && currentRate !== item.conversionRate
     const quantityError = Number.isNaN(item.quantity)
@@ -490,6 +514,8 @@ function FormView({ closeTab, tabPath, editOrder, copyOrder, onSaved, onEditConf
         onClick={() => { setFinderItemKey(item._key); setFinderOpen(true) }}
         className="max-w-full text-left font-medium text-foreground underline-offset-2 hover:text-primary hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring [overflow-wrap:anywhere]">{item.productName || '选择商品'}</button>} />
         <OrderFieldError id={productErrorId} className="mt-1">{productError}</OrderFieldError>
+        {baseChanged && <p role="alert" className="mt-1 text-xs text-warning-ink">基本单位已变，原为「{item.unit}」，当前为「{item.quoteState?.currentBase}」。{isEdit ? '如需变更本行，请重新选择商品。' : '请重新选择商品。'}</p>}
+        {item.quoteState?.notice && <p role="status" className="mt-1 text-xs text-warning-ink [overflow-wrap:anywhere]">{item.quoteState.notice}</p>}
       </td>
       <td className="text-right"><Input type="text" inputMode={item.allowDecimal ? 'decimal' : 'numeric'} data-entry-input data-entry-field={`item-${item._key}-quantity`} data-grid-row={rowIndex} data-grid-col="quantity"
         aria-label={`${item.productName}数量`} aria-invalid={!!quantityError} aria-describedby={quantityError ? quantityErrorId : undefined}
@@ -506,12 +532,26 @@ function FormView({ closeTab, tabPath, editOrder, copyOrder, onSaved, onEditConf
           onChange={value => updateItem(item._key, 'entryUnit', value)}
         /> : <span className="text-muted-body">{item.entryUnit || item.unit}</span>}</td>
       <td className="text-right">
-        <CustomerPriceHistoryHint
-          history={historyByProduct.get(item.productId)}
-          disabled={paused}
-          showUnit
-          onSelect={(_price, historyItem) => handleSelectHistoryPrice(item, historyItem)}
-        />
+        {latest && offer?.price === null ? (
+          <div className="whitespace-normal text-xs text-muted-foreground [overflow-wrap:anywhere]" title={latest.orderNo + ' · ' + latest.orderDate}>
+            {offer.reference}
+            <p className="text-warning-ink">仅供核对，{offer.notice}</p>
+          </div>
+        ) : (
+          <>
+            <CustomerPriceHistoryHint
+              history={history}
+              disabled={paused}
+              showUnit
+              onSelect={() => {
+                if (!latest || paused) return
+                setItems(prev => prev.map(i => i._key === item._key && i.productId === item.productId
+                  && i.quoteState?.readId === item.quoteState?.readId ? applyQuotedPrice(i, latest) : i))
+              }}
+            />
+            {offer?.derived && <p className="whitespace-normal text-xs text-muted-foreground">按原基本价折算</p>}
+          </>
+        )}
       </td>
       <td className="text-right"><Input type="number" min="0" step="0.0001" data-entry-input data-entry-field={`item-${item._key}-price`} data-grid-row={rowIndex} data-grid-col="price"
         aria-label={`${item.productName}单价`} aria-invalid={!!priceError} aria-describedby={priceError ? priceErrorId : undefined}

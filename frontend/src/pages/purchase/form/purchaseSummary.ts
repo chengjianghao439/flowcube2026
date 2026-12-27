@@ -117,12 +117,27 @@ function validDraftQuantity(value: number | null, allowDecimal = false): value i
 }
 
 /** 只解析已折算的非负数。按十进制原值取整数，避免二进制乘法吞掉半分。 */
-function decimalUnits(value: number, scale: 2 | 8): bigint | null {
+export function decimalUnits(value: number, scale: 2 | 4 | 8): bigint | null {
   if (!Number.isFinite(value) || value < 0) return null
   const [mantissa, exponent = '0'] = String(value).split('e')
   const [whole, fraction = ''] = mantissa.split('.')
   const zeros = scale + Number(exponent) - fraction.length
   return zeros < 0 ? null : BigInt(whole + fraction + '0'.repeat(zeros))
+}
+
+/** 已录入四位以内的有效单价换单位，按有理数直接半入到四位，避免先求浮点换算比。 */
+export function convertPurchaseEntryPrice(price: number, from: number, to: number): number {
+  const ticks = decimalUnits(price, 4)
+  if (ticks != null && Number.isSafeInteger(from) && from > 0 && Number.isSafeInteger(to) && to > 0) {
+    const divisor = BigInt(from)
+    const rounded = (ticks * BigInt(to) + divisor / 2n) / divisor
+    if (rounded <= BigInt(Number.MAX_SAFE_INTEGER)) {
+      const value = Number(rounded) / 10000
+      if (decimalUnits(value, 4) === rounded) return value
+    }
+  }
+  // 不改变旧异常输入的兼容行为，也不改变后续单价校验。
+  return Math.round(price * (to / from) * 10000) / 10000
 }
 
 function amountFromCents(cents: bigint): number | null {

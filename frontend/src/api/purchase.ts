@@ -36,6 +36,8 @@ export interface SupplierPurchasePriceHistoryItem {
   orderNo: string
   orderDate: string
   unitPrice: number
+  /** 旧版接口无此标记时只读。 */
+  conversionVerified?: boolean
   baseUnitPrice?: number
   baseUnit?: string
   conversionRate?: number
