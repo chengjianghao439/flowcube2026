@@ -118,38 +118,79 @@ test('原基本价保留八位精度，按现行包装换算一次并在四位�
   assert.equal(purchaseEntryQuote('10.00000000', '24.000000'), 240)
 })
 
-test('旧版报价在原仓域与最近条数内复核现行基本单位、包装及原四位单价', async () => {
+test('同单同商品多行逐条校验，单行换算异常不能冲掉同单其余报价', async () => {
+  const rows = ['9.00000000', '9.00005000', '8.01000000', '999999999999.99999999', '7.02000000'].flatMap((price, index) => {
+    const line = String(9007199254741000n - BigInt(index))
+    const item = {
+      order_id: 9, order_no: 'PO-9', history_line: line, item_id: Number(line),
+      unit: '件', current_unit: '件', entry_unit: '箱', quantity: 24, entry_qty: 1, conversion_rate: 24,
+      unit_price: price, current_entry_active: 1,
+    }
+    return [
+      { ...item, choice_id: 8, current_entry_unit: '件', current_entry_base: 1, current_entry_rate: 1 },
+      { ...item, choice_id: 9, current_entry_unit: '箱', current_entry_base: 0, current_entry_rate: 24 },
+    ]
+  })
+  const result = await findSupplierPriceHistory({ supplierId: 3, productId: 9, limit: 5, legacyOnly: true }, {
+    async query(sql) {
+      assert.match(sql, /CAST\(recent\.item_id AS CHAR\) AS history_line/)
+      assert.match(sql, /u\.id AS choice_id/)
+      return [rows]
+    },
+  })
+  assert.deepEqual(result.map(row => row.unitPrice), [216, 192.24, 168.48])
+  assert.ok(result.every(row => !('history_line' in row) && !('choice_id' in row) && !('choices' in row)))
+})
+
+test('旧版报价在原仓域和最近条数内复核所有可选单位及原四位单价', async () => {
   const common = {
     order_id: 15, order_no: 'PO-15', unit: '件', unit_price: '1.18763750', quantity: '24.00',
     entry_unit: '箱', entry_qty: '3.00', conversion_rate: '8.000000', current_unit: '件',
     current_entry_unit: '箱', current_entry_rate: '8.000000', current_entry_base: 0,
   }
   const request = { supplierId: 5, productId: 12, scopeWarehouseIds: [4, 9], limit: 1 }
-  const asOld = async (delta = {}) => {
+  const primary = { choice_id: 1, current_entry_unit: '件', current_entry_rate: 1, current_entry_base: 1, current_entry_active: 1 }
+  const asOld = async (delta = {}, extra = []) => {
     let calls = 0
     const rows = await findSupplierPriceHistory({ ...request, legacyOnly: true }, {
       async query(sql, values) {
         calls += 1
-        assert.deepEqual(values, [5, 12, 2, 3, 4, 9, 1])
+        assert.deepEqual(values, [5, 12, 2, 3, 4, 9, 1, 12])
         assert.match(sql, /ORDER BY po\.created_at DESC, po\.id DESC, poi\.id DESC\s+LIMIT \?\) recent/)
         assert.match(sql, /LEFT JOIN product_items p ON p\.id = recent\.product_id AND p\.deleted_at IS NULL AND p\.is_active = 1/)
-        assert.match(sql, /LEFT JOIN product_units u ON u\.product_id = p\.id AND u\.unit_name = recent\.entry_unit AND u\.is_active = 1/)
+        // 旧端单位列表仍会包含停用的单位。必须连同它们一起核实，不能只查原包装。
+        assert.match(sql, /FROM product_units WHERE product_id = \? ORDER BY id LIMIT 12\) u ON u\.product_id = p\.id/)
+        assert.match(sql, /u\.is_active AS current_entry_active/)
         assert.match(sql, /ORDER BY recent\.created_at DESC, recent\.order_id DESC, recent\.item_id DESC/)
-        return [[{ ...common, ...delta }]]
+        const source = { ...common, item_id: 71, history_line: '71', current_entry_active: 1, ...delta }
+        const units = source.current_entry_unit === null
+          ? [{ choice_id: null }]
+          : [primary, { choice_id: 2 }, ...extra]
+        return [units.map(unit => ({ ...source, ...unit }))]
       },
     })
     assert.equal(calls, 1)
     return rows
   }
-  const [valid] = await asOld()
-  assert.equal(valid.unitPrice, 9.5011)
+  // 9.5011/箱可直接复原，但先折件价再换回箱为 9.5008。新版仍可读到 9.5011。
+  assert.deepEqual(await asOld(), [])
+  const exactPack = { unit_price: '1.18760000' }
+  const [valid] = await asOld(exactPack)
+  assert.equal(valid.unitPrice, 9.5008)
   assert.equal(valid.conversionVerified, true)
   assert.equal('current_unit' in valid, false)
   const basic = { entry_unit: null, entry_qty: null, conversion_rate: null, unit_price: '1.23450000',
     current_entry_rate: null, current_entry_unit: null, current_entry_base: null }
   assert.equal((await asOld(basic))[0].unitPrice, 1.2345)
   assert.equal((await asOld({ ...basic, entry_unit: '件', conversion_rate: '1.000000' }))[0].unitPrice, 1.2345)
+  const other = { choice_id: 3, current_entry_unit: '包', current_entry_rate: 24, current_entry_base: 0, current_entry_active: 1 }
+  assert.equal((await asOld(exactPack, [other])).length, 1)
+  for (const change of [
+    { current_entry_active: 0 }, { current_entry_active: null }, { current_entry_rate: 1.5 },
+    { current_entry_rate: 0 }, { current_entry_base: 1 }, { current_entry_unit: '包 ' }, { current_entry_unit: '箱' },
+  ]) assert.deepEqual(await asOld(exactPack, [{ ...other, ...change }]), [], JSON.stringify(change))
   for (const delta of [
+    { current_entry_active: 0 },
     { current_unit: null }, { current_unit: '包' }, { current_unit: '箱' }, { current_unit: '件 ' },
     { current_entry_unit: '装' }, { current_entry_unit: '箱 ' }, { current_entry_rate: 12 },
     { current_entry_base: 1 }, { current_entry_base: null }, { current_entry_rate: null },
@@ -158,8 +199,13 @@ test('旧版报价在原仓域与最近条数内复核现行基本单位、包�
     { ...basic, unit_price: '1.23456789' },
     { conversion_rate: 25000, current_entry_rate: 25000, unit_price: '0.10000000', quantity: '25000.00', entry_qty: 1 },
   ]) {
-    assert.deepEqual(await asOld(delta), [], JSON.stringify(delta))
+    assert.deepEqual(await asOld({ ...exactPack, ...delta }), [], JSON.stringify(delta))
   }
+  const pairs = { ...exactPack, unit_price: '100000000.00000000', conversion_rate: 7, current_entry_rate: 7, quantity: '21.00' }
+  assert.equal((await asOld(pairs))[0].unitPrice, 700000000)
+  // 逐个点选均准确，旧页由 7 倍切到 2500 倍却多 0.0001。
+  assert.deepEqual(await asOld(pairs, [{ ...other, current_entry_rate: 2500 }]), [])
+  assert.deepEqual(await asOld({ ...exactPack, unit_price: '0.10000000' }, [{ ...other, current_entry_rate: 20000 }]), [])
   const db = { async query(sql) {
     assert.doesNotMatch(sql, /JOIN product_units/)
     return [[{ ...common, conversion_rate: 1 }, { ...common, current_entry_rate: 12 }]]
