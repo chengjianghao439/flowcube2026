@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 // Real dialog, warehouse choices, hooks and API client; closed synthetic HTTP.
+import { waitForReact } from '@/test/waitForReact'
 import { act } from 'react'
 import { getByRole } from '@testing-library/dom'
 import { chooseSelectOption } from '@/test/chooseSelectOption'
@@ -70,8 +71,8 @@ test('申请人只从本单预览选择仓库并正常提交，仍不请求目�
  await act(async()=>fillBtn.click())
  const button=[...document.querySelectorAll<HTMLButtonElement>('button')].find(b=>b.textContent?.trim()==='保存')!
  expect(button.disabled).toBe(false);await act(async()=>button.click())
- await vi.waitFor(()=>expect(calls.filter(c=>c.method==='POST'),JSON.stringify(toasts.error.mock.calls)).toHaveLength(1))
- await vi.waitFor(()=>expect(toasts.success).toHaveBeenCalledWith('库存已占用'))
+ await waitForReact(()=>expect(calls.filter(c=>c.method==='POST'),JSON.stringify(toasts.error.mock.calls)).toHaveLength(1))
+ await waitForReact(()=>expect(toasts.success).toHaveBeenCalledWith('库存已占用'))
  expect(calls.find(c=>c.method==='POST')).toEqual({method:'POST',path:'/api/sale/7/reserve',body:{items:[{id:17,warehouseId:2,warehouseName:'合成第二仓',qty:2}]}})
  expect(calls.filter(c=>c.method==='GET').every(c=>c.path==='/api/sale/7/reserve-preview'||c.path==='/api/fulfillment/sale/7')).toBe(true)
  expect(toasts.error).not.toHaveBeenCalled()
@@ -85,7 +86,7 @@ test('已有预占仍锁定原仓，程序变更事件也不能把补占请求�
  const fillBtn=[...document.querySelectorAll<HTMLButtonElement>('button')].find(b=>b.textContent?.trim()==='一键全占')!
  await act(async()=>fillBtn.click())
  const button=[...document.querySelectorAll<HTMLButtonElement>('button')].find(b=>b.textContent?.trim()==='保存')!
- expect(button.disabled).toBe(false);await act(async()=>button.click());await vi.waitFor(()=>expect(toasts.success).toHaveBeenCalledWith('库存已占用'))
+ expect(button.disabled).toBe(false);await act(async()=>button.click());await waitForReact(()=>expect(toasts.success).toHaveBeenCalledWith('库存已占用'))
  expect(calls.find(c=>c.method==='POST')).toEqual({method:'POST',path:'/api/sale/7/reserve',body:{items:[{id:17,warehouseId:1,warehouseName:'合成仓库',qty:1}]}})
  expect(calls.filter(c=>c.method==='GET').every(c=>c.path==='/api/sale/7/reserve-preview'||c.path==='/api/fulfillment/sale/7')).toBe(true)
 })

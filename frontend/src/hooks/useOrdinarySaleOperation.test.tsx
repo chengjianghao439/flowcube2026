@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { waitForReact } from '@/test/waitForReact'
 import {act} from 'react'
 import {createRoot,type Root} from 'react-dom/client'
 import {beforeEach,afterEach,expect,test,vi} from 'vitest'
@@ -30,7 +31,7 @@ test('ship GET rawDTO null/空/重复WT/partial漂移不确认',async()=>{await 
 test('成功终态旧pending副本：not_found也只能查询',async()=>{await mount();await fail('reserve');const k=saved()[0],raw=localStorage.getItem(k)!;api.receipt.mockResolvedValue(success('reserve'));await act(async()=>{await write.queryOriginal()});localStorage.setItem(k,raw);await mount();api.receipt.mockResolvedValue({status:'not_found'});await act(async()=>{await write.retry()});expect(api.reserve).toHaveBeenCalledOnce();expect(saved()).toHaveLength(1)})
 test('存储/锁能力失败均在发送前拒绝',async()=>{await mount();const set=Storage.prototype.setItem;vi.spyOn(Storage.prototype,'setItem').mockImplementation(function(this:Storage,k,v){if(k.startsWith('flowcube-ordinary-sale-v1:request:'))throw new DOMException('quota','QuotaExceededError');return set.call(this,k,v)});await act(async()=>{await expect(write.run('reserve',body('reserve'))).rejects.toBeTruthy()});expect(api.reserve).not.toHaveBeenCalled();vi.restoreAllMocks();Object.defineProperty(navigator,'locks',{configurable:true,value:undefined});await act(async()=>{await expect(write.run('reserve',body('reserve'))).rejects.toThrow('安全保存')});expect(api.reserve).not.toHaveBeenCalled()})
 test('七天后原键仅查询，mounted not_found不POST',async()=>{const now=Date.now();vi.spyOn(Date,'now').mockReturnValue(now);await mount();await fail('reserve');vi.mocked(Date.now).mockReturnValue(now+7*86400000);api.receipt.mockResolvedValue({status:'not_found'});await act(async()=>{await expect(write.retry()).rejects.toThrow('安全重试时限')});expect(api.reserve).toHaveBeenCalledOnce()})
-test('换账号/服务器/错SO阻迟到结果，原记录留下',async()=>{await mount();let resolve!:(v:null)=>void;api.reserve.mockImplementation(()=>new Promise(r=>{resolve=r}));let operation!:Promise<unknown>;await act(async()=>{operation=write.run('reserve',body('reserve')).catch(e=>e)});await vi.waitFor(()=>expect(api.reserve).toHaveBeenCalledOnce());await act(async()=>useAuthStore.getState().login('other-synthetic',null,user(10)));await act(async()=>{resolve(null);await operation});expect(saved()).toHaveLength(1);await act(async()=>{await expect(write.queryOriginal()).rejects.toThrow('账号')});expect(api.receipt).not.toHaveBeenCalled();await act(async()=>root.unmount());root=createRoot(host);useAuthStore.getState().login('synthetic',null,user());await mount();setApiClientBaseURL('http://other-synthetic.invalid/api');await act(async()=>{await expect(write.queryOriginal()).rejects.toThrow('服务器')});expect(api.receipt).not.toHaveBeenCalled();await mount(8);await act(async()=>{await expect(write.run('ship',body('ship'))).rejects.toBeTruthy()});expect(api.ship).not.toHaveBeenCalled()})
+test('换账号/服务器/错SO阻迟到结果，原记录留下',async()=>{await mount();let resolve!:(v:null)=>void;api.reserve.mockImplementation(()=>new Promise(r=>{resolve=r}));let operation!:Promise<unknown>;await act(async()=>{operation=write.run('reserve',body('reserve')).catch(e=>e)});await waitForReact(()=>expect(api.reserve).toHaveBeenCalledOnce());await act(async()=>useAuthStore.getState().login('other-synthetic',null,user(10)));await act(async()=>{resolve(null);await operation});expect(saved()).toHaveLength(1);await act(async()=>{await expect(write.queryOriginal()).rejects.toThrow('账号')});expect(api.receipt).not.toHaveBeenCalled();await act(async()=>root.unmount());root=createRoot(host);useAuthStore.getState().login('synthetic',null,user());await mount();await act(async()=>{setApiClientBaseURL('http://other-synthetic.invalid/api')});await act(async()=>{await expect(write.queryOriginal()).rejects.toThrow('服务器')});expect(api.receipt).not.toHaveBeenCalled();await mount(8);await act(async()=>{await expect(write.run('ship',body('ship'))).rejects.toBeTruthy()});expect(api.ship).not.toHaveBeenCalled()})
 
 test('初次409通用CONFLICT不能宣称未执行，继续保留原身份',async()=>{await mount();api.reserve.mockRejectedValue({status:409,code:'CONFLICT',message:'上次提交结果仍待确认'});await act(async()=>{await expect(write.run('reserve',body('reserve'))).rejects.toBeTruthy()});expect(saved()).toHaveLength(1);expect(write.blocked).toBe(true);expect(write.canRetry).toBe(true)})
 
@@ -47,7 +48,7 @@ test('列表发起占库后已持久确认成功，已打开的详情随之解�
   })
   expect(detail.pending).toMatchObject({ requestKey: originalKey('reserve') })
   await act(async () => { resolve(null); await operation })
-  await vi.waitFor(() => expect(detail.blocked).toBe(false))
+  await waitForReact(() => expect(detail.blocked).toBe(false))
   expect(detail.pending).toBeNull()
   expect(api.receipt).not.toHaveBeenCalled()
 })
@@ -107,7 +108,7 @@ test('隐藏详情仍看见列表为同一订单发起及确认的原操作', as
 
   api.receipt.mockResolvedValue(success('reserve'))
   await act(async () => { await write.queryOriginal() })
-  await vi.waitFor(() => expect(detail.requiresLeaveProtection).toBe(false))
+  await waitForReact(() => expect(detail.requiresLeaveProtection).toBe(false))
   expect(api.receipt).toHaveBeenCalledOnce()
 })
 
@@ -211,4 +212,29 @@ test('事件编号仅用于占库查询，不能代替释放回执或第一次 P
   api.receipt.mockResolvedValue({ ...success('release'), data })
   await act(async () => { await expect(write.queryOriginal()).rejects.toBeTruthy() })
   expect(saved()).toHaveLength(1)
+})
+
+test.each(['reserve', 'release'] as const)('首次 %s 明确拒绝旧占用后允许重新核对，未知结果仍按原依据恢复', async kind => {
+  await mount()
+  const before = { expectedReserveFingerprint: 'c'.repeat(64), expectedReservationEventId: 0 }
+  const original = { ...body(kind), ...before }
+  const conflict = { status: 409, code: 'SALE_RESERVATION_PREVIEW_CONFLICT' }
+  api[kind].mockRejectedValueOnce(conflict).mockRejectedValueOnce({ status: 0 }).mockRejectedValueOnce(conflict)
+  await act(async () => { await expect(write.run(kind, original)).rejects.toMatchObject(conflict) })
+  expect(saved()).toHaveLength(0)
+  await act(async () => { await expect(write.run(kind, original)).rejects.toBeTruthy() })
+  expect(saved()).toHaveLength(1)
+  expect(localStorage.getItem(saved()[0])).not.toContain(before.expectedReserveFingerprint)
+  original.expectedReservationEventId = 12
+  original.expectedReserveFingerprint = 'a'.repeat(64)
+  api.receipt.mockResolvedValue({ status: 'not_found' })
+  await act(async () => { await expect(write.retry()).rejects.toMatchObject(conflict) })
+  const [, second, retry] = api[kind].mock.calls
+  expect(retry[2]).toEqual(second[2])
+  expect(retry[2]).not.toBe(originalKey(kind))
+  const position = kind === 'reserve' ? 5 : 4
+  expect(second[position]).toEqual(before)
+  expect(retry[position]).toEqual(before)
+  expect(saved()).toHaveLength(1)
+  expect(write.blocked).toBe(true)
 })

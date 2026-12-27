@@ -258,6 +258,12 @@ interface ReserveWarehouseOption {
   earliestExpectedDate?: string | null
 }
 
+/** 仅用于本次提交与原键重试，事件号为 0 表示尚无占用记录。 */
+export interface ReserveBasis {
+  expectedReserveFingerprint: string
+  expectedReservationEventId?: number
+}
+
 /** 占库预览（GET /sale/:id/reserve-preview）：逐行商品 + 各仓可用量，供占库面板选仓库/数量 */
 interface ReservePreviewItem {
   allowDecimalQty?: boolean
@@ -284,6 +290,8 @@ interface ReservePreviewItem {
 }
 export interface ReservePreview {
   orderId: number
+  reserveFingerprint?: string
+  reservationEventId?: number
   /** 普通销售已冻结成交依据，只允许按原行原仓补占。 */
   warehouseChangesLocked?: boolean
   warehouseId: number

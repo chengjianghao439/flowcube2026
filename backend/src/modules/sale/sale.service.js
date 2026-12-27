@@ -1142,13 +1142,14 @@ async function reserveStock(id, operator, items = [], { splits = [], scopeWareho
 
 // 按订单真实生效的明细与数量核对。旧 itemIds 只选择行集合；空数组与不传相同。
 // 派单和释放都由订单明细确定仓库，不能根据后来变化的数量倒推当时的整单含义。
-async function bindOrdinarySaleAction(conn, requestState, orderRow, action, items, itemIds = null) {
+async function bindOrdinarySaleAction(conn, requestState, orderRow, action, items, itemIds = null, preview = null) {
   if (!requestState.enabled || orderRow.commercial_model === 'kit-v1') return
   const lines = (Array.isArray(items) ? items : []).map(row => [Number(row.id), Number(row.qty)])
     .sort((left, right) => left[0] - right[0])
   const ids = Array.isArray(itemIds) ? [...new Set(itemIds.map(Number))].sort((a, b) => a - b) : []
   await bindChangeRequest(conn, requestState, creationFingerprint({
     action, version: 1, orderId: Number(orderRow.id), items: lines, itemIds: ids,
+    ...(preview ? { preview } : {}),
   }))
 }
 
@@ -1390,17 +1391,28 @@ async function releaseStock(id, operator, items = null, scopeWarehouseIds = null
     const handlingLink = await handlingGuards.readLink(conn, orderRow, 'sale_order', scopeWarehouseIds)
     commercialStore.assertModel(orderRow,commercialInput)
     commercialStore.assertRequestKey(orderRow.commercial_model,requestKey)
-    const [authRows] = await conn.query('SELECT warehouse_id FROM sale_order_items WHERE order_id=?',[id])
+    const { expectedReserveFingerprint, expectedReservationEventId } = commercialInput
+    const preview = orderRow.commercial_model !== 'kit-v1' && (expectedReserveFingerprint || expectedReservationEventId != null)
+      ? { expectedReserveFingerprint: expectedReserveFingerprint ?? null, expectedReservationEventId: expectedReservationEventId ?? null }
+      : null
+    const [authRows] = await conn.query(preview
+      ? 'SELECT * FROM sale_order_items WHERE order_id=? ORDER BY id FOR SHARE'
+      : 'SELECT warehouse_id FROM sale_order_items WHERE order_id=?', [id])
     for (const r of authRows) assertInScope(scopeWarehouseIds,r.warehouse_id ?? orderRow.warehouse_id,'销售单')
     const requestState = await beginOperationRequest(conn, {
       requestKey,
       action: operationAction('release', id, orderRow),
       userId: operator?.userId ?? null,
     })
-    await bindOrdinarySaleAction(conn, requestState, orderRow, 'sale.release', items)
+    await bindOrdinarySaleAction(conn, requestState, orderRow, 'sale.release', items, null, preview)
     if (requestState.replay) {
       await conn.rollback()
       return requestState.responseData ?? null
+    }
+    // 先按现有范围查原回执。已办成的释放本身就会改变占用，不再拿新状态否定原结果。
+    if (preview && ((expectedReserveFingerprint && editFingerprint(orderRow, authRows) !== expectedReserveFingerprint)
+      || (expectedReservationEventId != null && await latestReservationEventId(conn, id, true) !== expectedReservationEventId))) {
+      throw new AppError('原占用已变化，请重新核对销售单后再释放', 409, 'SALE_RESERVATION_PREVIEW_CONFLICT')
     }
     commercialStore.assertRevision(orderRow,commercialInput)
     const isPicking = Number(orderRow.status) === SALE_STATUS.PICKING

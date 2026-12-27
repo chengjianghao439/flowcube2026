@@ -419,3 +419,59 @@ test('无摘要旧回执保持原样，套单空正文重放及原释放批次�
   await assert.rejects(batch.svc.reserveStock(9, actor, items, { ...options, releaseEventId: 7 }), { code: 'SALE_RESERVATION_PREVIEW_CONFLICT' })
   await assert.rejects(batch.svc.reserveStock(9, actor, items, { ...options, releaseEventId: 8, splits }), { statusCode: 400 })
 })
+
+const preview = f => ({
+  expectedReserveFingerprint: require('../backend/src/modules/sale/sale.edit-baseline').editFingerprint(f.order, [f.item]),
+  expectedReservationEventId: 0,
+})
+const releaseFrom = (f, basis, scope = [2]) =>
+  f.svc.releaseStock(9, actor, [{ id: 19, qty: 2 }], scope, options.requestKey, basis)
+
+test('普通释放接收预览依据，非法依据在校验阶段拒绝，旧正文不补默认字段', () => {
+  const { ordinaryReleaseSaleSchema: schema } = require('../backend/src/modules/sale/sale.contracts')
+  const basis = preview(fixture())
+  const input = { items: [{ id: 19, qty: 2 }] }
+  assert.deepEqual(schema.parse(input), input)
+  assert.deepEqual(schema.parse({ ...input, ...basis }), { ...input, ...basis })
+  for (const extra of [
+    { expectedReserveFingerprint: 'invalid' }, { expectedReservationEventId: -1 },
+    { expectedReservationEventId: 0.1 }, { expectedReservationEventId: '0' },
+  ]) assert.equal(schema.safeParse({ ...input, ...extra }).success, false)
+})
+
+test('普通释放锁单后重新比对原占用和事件，旧数量、换仓、事件变更均不释放', async () => {
+  for (const change of ['qty', 'warehouse', 'event']) {
+    const f = fixture({ status: 2 })
+    const basis = preview(f)
+    if (change === 'qty') f.item.reserved_qty++
+    if (change === 'warehouse') f.item.warehouse_id = 3
+    if (change === 'event') basis.expectedReservationEventId = 9
+    await assert.rejects(releaseFrom(f, basis, [2, 3]), { statusCode: 409, code: 'SALE_RESERVATION_PREVIEW_CONFLICT' })
+    assert.ok(f.calls.includes('rollback') && !f.calls.includes('partial-release'))
+    assert.equal(f.fingerprint(), null)
+    assert.equal(f.events.length, 0)
+  }
+})
+
+test('普通释放回放先核范围和原依据，成功后同键可查，篡改或遗漏预览拒绝', async () => {
+  const first = fixture({ status: 2 })
+  const basis = preview(first)
+  await releaseFrom(first, basis)
+  assert.equal(first.item.reserved_qty, 2)
+  assert.ok(first.calls.some(sql => /FROM sale_order_events.*FOR SHARE/s.test(sql)))
+  const seen = { replay: true, receiptFingerprint: first.fingerprint(), status: 4 }
+  assert.match(seen.receiptFingerprint, /^[a-f0-9]{16}$/)
+  const replay = fixture(seen)
+  await releaseFrom(replay, basis)
+  assert.ok(!replay.calls.includes('partial-release'))
+  assert.ok(!replay.calls.some(sql => sql.includes('FROM sale_order_events')))
+  await assert.rejects(releaseFrom(fixture(seen), basis, [3]), { code: 'WAREHOUSE_SCOPE_DENIED' })
+  for (const invalid of [{}, { ...basis, expectedReservationEventId: 1 }, { ...basis, expectedReserveFingerprint: 'e'.repeat(64) }]) {
+    await assert.rejects(releaseFrom(fixture(seen), invalid), { statusCode: 409, code: 'CHANGE_REQUEST_CONFLICT' })
+  }
+  const old = fixture({ status: 2 })
+  await releaseFrom(old, {})
+  assert.equal(old.fingerprint(), requests.creationFingerprint({
+    action: 'sale.release', version: 1, orderId: 9, items: [[19, 2]], itemIds: [],
+  }))
+})

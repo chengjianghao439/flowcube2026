@@ -88,11 +88,15 @@ const ordinaryReserveSaleSchema = z.object({
   })).max(200).optional(),
 })
 
-const ordinaryReleaseSaleSchema = z.object({
+const releaseItemsSchema = z.object({
   items: z.array(z.object({
     id: z.number().int().positive(),
     qty: positiveQty,
   })).optional(),
+})
+const ordinaryReleaseSaleSchema = releaseItemsSchema.extend({
+  expectedReserveFingerprint: ordinaryReserveSaleSchema.shape.expectedReserveFingerprint,
+  expectedReservationEventId: ordinaryReserveSaleSchema.shape.expectedReservationEventId,
 })
 
 const ordinaryShipSaleSchema = z.object({
@@ -127,7 +131,7 @@ const updateUrgentSchema = z.object({
   isUrgent: z.boolean(),
 })
 const reserveSaleSchema=modelSchema(ordinaryReserveSaleSchema,ordinaryReserveSaleSchema.extend(commercialMarker).strict())
-const releaseSaleSchema=modelSchema(ordinaryReleaseSaleSchema,ordinaryReleaseSaleSchema.extend(commercialMarker).strict())
+const releaseSaleSchema=modelSchema(ordinaryReleaseSaleSchema,releaseItemsSchema.extend(commercialMarker).strict())
 const shipSaleSchema=modelSchema(ordinaryShipSaleSchema,z.object({...commercialMarker,groups:z.array(z.object({groupId:z.number().int().positive(),qty:positiveQty}).strict()).min(1).max(200)}).strict())
 const commercialActionSchema=modelSchema(z.object({changeReason:z.string().max(500).optional().nullable()}).default({}),z.object({...commercialMarker,changeReason:z.string().max(500).optional().nullable()}).strict())
 const rebindExpectedSchema = z.object({

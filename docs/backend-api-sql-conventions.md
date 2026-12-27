@@ -866,3 +866,9 @@ Excel 日期单元格将 mysql2 的北京时间业务时刻转换为 UTC 分量�
 
 - **服务端过滤与向后兼容分页**：`GET /api/inbound-tasks` 新增可选 `submittedOnly=1`（列表与 `COUNT(*)` 共同过滤 `t.submitted_at IS NOT NULL`，ERP 默认仍含草稿）；`GET /api/warehouse-tasks/my` 与 `GET /api/inventory/containers/pending-confirm` 在传入 `page`/`pageSize` 时返回 `{ list, total, page, pageSize }`（待确认新码另带 `awaitingPrintTotal`，拣货排序补 `wt.id DESC` 唯一键防翻页重漏），无参调用仍兼容原裸数组返回。
 - **补盒 SQL、单位汇总与退货出库锁定码**：`plastic-boxes.service.js` `findReplenishAlerts` 移除不存在列 `barcode_confirmed`，改为复用 `status`、`transfer_order_id IS NULL` 与非 legacy 条件；`warehouse-tasks.query.js` 的 `findAll` 与 `listReturnOutPending` 单次分组返回 `unitTotals`，`findById` 补返回 `lockedBarcodes` 供深链退货出库执行与队列同等的实物条码核对。实库专项回归入口为 `npm run smoke:pda-audit-20261209`（`tests/pda-audit-20261209.smoke.test.js`）。
+
+### 普通销售占用调整的版本校验
+
+`POST /api/sale/:id/reserve` 和 `POST /api/sale/:id/release` 可携带 `expectedReserveFingerprint` 和 `expectedReservationEventId`。前者使用预览的 `reserveFingerprint`，后者使用 `reservationEventId`，包括尚无事件时的 0。整单已占齐或仅能释放时，先对齐订单详情和履约明细，用详情的 `editFingerprint` 作为 `expectedReserveFingerprint`。
+
+锁定销售单后先检查单头和全部明细的仓库范围，核对原键内容，已有成功回执仍返回原结果。新操作在事务内核对本单版本和本次提交的最近事件，失效返回 `409 SALE_RESERVATION_PREVIEW_CONFLICT`，不改变实际预占。携带依据的普通释放将依据纳入原键校验，不带依据的历史请求沿用原有内容摘要。套单释放沿原单据版本校验。

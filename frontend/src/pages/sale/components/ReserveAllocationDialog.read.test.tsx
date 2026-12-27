@@ -312,3 +312,124 @@ test('查看态切换编辑态后自由输入占用数量，点取消恢复只�
   await act(async () => button('取消').click())
   expect(document.querySelector('input[type="number"]')).toBeNull()
 })
+
+function peerPreview(...reserved: number[]): ReservePreview {
+  return {
+    ...preview,
+    items: reserved.map((reservedQty, n) => ({
+      ...preview.items[0], itemId: 17 + n, productId: 27 + n, productName: '合成商品' + (n + 1),
+      quantity: 20, reservedQty, remainToReserve: 20 - reservedQty,
+      warehouses: preview.items[0].warehouses.map(w => ({ ...w, available: 20 })),
+    })),
+  }
+}
+function peerInputs() { return [...host.querySelectorAll<HTMLInputElement>('input[type="number"]')] }
+function peerValues() { return peerInputs().map(i => Number(i.value)) }
+async function peerType(n: number, target: number) {
+  const field = peerInputs()[n]
+  expect(field.disabled).toBe(false)
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(field, String(target))
+    field.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+}
+async function peerMount(...values: number[]) {
+  client.defaults.adapter = (async config => {
+    validateRead(config)
+    return success(config, peerPreview(...values))
+  }) satisfies AxiosAdapter
+  await act(async () => root.render(
+    <MemoryRouter><QueryClientProvider client={qc}>
+      <SaleReservePanel orderId={7} canRelease canReserve defaultEditing onShortage={vi.fn()} />
+    </QueryClientProvider></MemoryRouter>,
+  ))
+  await until(() => expect(peerValues()).toEqual(values))
+}
+async function peerRefresh(...values: number[]) {
+  await act(async () => { qc.setQueryData(['sale-reserve-preview', 7], peerPreview(...values)) })
+}
+
+test.each([10, 3])('同事把未编辑行从 6 改为 %i 后，该行不得生成反向调整', async value => {
+  await peerMount(6)
+  await peerRefresh(value)
+  await until(() => expect(peerValues()).toEqual([value]))
+  expect(button('保存').disabled).toBe(true)
+  expect(button('核对最新占用')).toBeUndefined()
+})
+
+test.each([[8, 10], [3, 2], [10, 7]])('目标 %i 与同事的新占用 %i 冲突时保留草稿，手工核对只重置受影响行', async (target, latest) => {
+  await peerMount(6, 6)
+  await peerType(0, target)
+  await peerType(1, 9)
+  await peerRefresh(latest, 6)
+  await until(() => expect(button('核对最新占用')).toBeDefined())
+  expect(peerValues()).toEqual([target, 9])
+  expect(button('保存').disabled).toBe(true)
+  expect(button('一键全占').disabled).toBe(true)
+  await act(async () => button('核对最新占用').click())
+  await until(() => expect(peerValues()).toEqual([latest, 9]))
+  expect(button('保存').disabled).toBe(false)
+  expect(reads).toEqual(['/sale/7/reserve-preview'])
+})
+
+test('同事已达到输入目标，后续刷新跟随最新占用，不再产生隐式释放', async () => {
+  await peerMount(6)
+  await peerType(0, 8)
+  await peerRefresh(8)
+  await until(() => expect(button('保存').disabled).toBe(true))
+  await peerRefresh(10)
+  await until(() => expect(peerValues()).toEqual([10]))
+  expect(button('保存').disabled).toBe(true)
+})
+
+test('输入整行目标和分仓目标均不能冒充已经占齐', async () => {
+  await peerMount(6)
+  await peerType(0, 20)
+  expect(host.querySelector('tbody')?.textContent).toContain('部分占用')
+  expect(host.querySelector('tbody')?.textContent).not.toContain('已占齐')
+  expect(host.querySelector('tbody')?.textContent).toContain('目标量')
+  await peerType(0, 6)
+  await act(async () => button('分仓').click())
+  expect(peerValues()).toEqual([6, 14])
+  expect(host.querySelector('[data-split-row]')?.textContent).toContain('待保存')
+  expect(host.querySelector('tbody')?.textContent).not.toContain('已占齐')
+})
+
+test.each([false, true])('整单已满只读履约源，已有释放草稿为 %s 时同事先释放不得转成增占', async dirty => {
+  const delivery = (reservedQty: number) => ({
+    delivery: { items: [{
+      id: 17, productId: 27, productCode: 'SYNTHETIC-P', productName: '合成商品', unit: '个',
+      warehouseId: 1, warehouseName: '合成仓库', orderedQty: 20, shippedQty: 0,
+      reservedQty, unreservedQty: 20 - reservedQty, stockQty: 40, availableQty: 20, remaining: 20,
+      physical: 20, boundQty: 0, shortage: 0, sources: [],
+    }] },
+  })
+  client.defaults.adapter = (async config => {
+    reads.push(String(config.url))
+    expect(config.method).toBe('get')
+    expect(config.url).toBe('/fulfillment/sale/7')
+    return { status: 200, statusText: 'OK', headers: {}, config, data: { success: true, data: delivery(20) } }
+  }) satisfies AxiosAdapter
+  await act(async () => root.render(
+    <MemoryRouter><QueryClientProvider client={qc}>
+      <SaleReservePanel orderId={7} order={{
+        id: 7, orderNo: 'SYNTHETIC-SALE', customerId: 3, customerName: '合成客户',
+        warehouseId: 1, warehouseName: '合成仓库', status: 2, statusName: '已占库',
+        totalAmount: 200, operatorId: 9, operatorName: '合成员工', createdAt: '', items: [],
+      }} canRelease canReserve defaultEditing onShortage={vi.fn()} />
+    </QueryClientProvider></MemoryRouter>,
+  ))
+  await until(() => expect(peerValues()).toEqual([20]))
+  if (dirty) await peerType(0, 18)
+  await act(async () => { qc.setQueryData(['fulfillment', 'sale', 7], delivery(16)) })
+  if (dirty) {
+    await until(() => expect(button('核对最新占用')).toBeDefined())
+    expect(peerValues()).toEqual([18])
+    expect(button('保存').disabled).toBe(true)
+    await act(async () => button('核对最新占用').click())
+  }
+  await until(() => expect(peerValues()).toEqual([16]))
+  expect(button('保存').disabled).toBe(true)
+  expect(button('一键全占')).toBeUndefined()
+  expect(reads).toEqual(['/fulfillment/sale/7'])
+})

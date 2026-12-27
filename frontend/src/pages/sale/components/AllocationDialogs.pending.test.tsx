@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { waitForReact } from '@/test/waitForReact'
 import { act, useState } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { QueryClient, QueryClientProvider, useMutation } from '@tanstack/react-query'
@@ -60,17 +61,17 @@ test('供需页内占库在同一帧重复点击只发一次，pending 冻结输
   expect(fixture.reserve).toHaveBeenCalledTimes(1)
   const expectedPayload = { id: 7, items: [{ id: 17, warehouseId: 1, warehouseName: '合成仓库', qty: 1.25 }] }
   expect(fixture.reserve.mock.calls[0][0]).toEqual(expectedPayload)
-  await vi.waitFor(() => expect(button('保存中…')?.disabled).toBe(true))
+  await waitForReact(() => expect(button('保存中…')?.disabled).toBe(true))
   expect(quantity().disabled).toBe(true)
   expect(button('取消').disabled).toBe(true)
   await act(async () => reject(new Error('本批模拟失败')))
-  await vi.waitFor(() => expect(quantity().disabled).toBe(false))
+  await waitForReact(() => expect(quantity().disabled).toBe(false))
   expect(quantity().value).toBe('1.25')
   await act(async () => button('保存').click())
   expect(fixture.reserve).toHaveBeenCalledTimes(2)
   expect(fixture.reserve.mock.calls[1][0]).toEqual(expectedPayload)
   await act(async () => reject(new Error('本批再次模拟失败')))
-  await vi.waitFor(() => expect(quantity().disabled).toBe(false))
+  await waitForReact(() => expect(quantity().disabled).toBe(false))
 })
 
 test.each(samples)('$name 在同一帧重复点击只发一次，pending 禁止关闭和改载荷；失败仍保留输入', async sample => {
@@ -90,7 +91,7 @@ test.each(samples)('$name 在同一帧重复点击只发一次，pending 禁止�
   expect(sample.submit()).toHaveBeenCalledTimes(1)
   const expectedPayload = sample.name === '出库' ? [{ id: 17, qty: 1.25 }] : { id: 7, items: [{ id: 17, warehouseId: 1, warehouseName: '合成仓库', qty: 1.25 }] }
   expect(sample.submit().mock.calls[0][0]).toEqual(expectedPayload)
-  await vi.waitFor(() => expect(button(sample.pending)?.disabled).toBe(true))
+  await waitForReact(() => expect(button(sample.pending)?.disabled).toBe(true))
   expect(quantity().disabled).toBe(true)
   expect([...document.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')].every(field => field.disabled)).toBe(true)
   expect(document.querySelector<HTMLSelectElement>('select')?.disabled ?? true).toBe(true)
@@ -98,14 +99,14 @@ test.each(samples)('$name 在同一帧重复点击只发一次，pending 禁止�
   expect(close).not.toHaveBeenCalled()
   expect(quantity().value).toBe('1.25')
   await act(async () => reject(new Error('本批模拟失败')))
-  await vi.waitFor(() => expect(quantity().disabled).toBe(false))
+  await waitForReact(() => expect(quantity().disabled).toBe(false))
   expect(quantity().value).toBe('1.25')
   // 失败释放本次交互锁，原输入能再次确认，不生成另一份数量载荷。
   await act(async () => button(sample.action).click())
   expect(sample.submit()).toHaveBeenCalledTimes(2)
   expect(sample.submit().mock.calls[1][0]).toEqual(expectedPayload)
   await act(async () => reject(new Error('本批再次模拟失败')))
-  await vi.waitFor(() => expect(quantity().disabled).toBe(false))
+  await waitForReact(() => expect(quantity().disabled).toBe(false))
   await act(async () => button('取消').click()); expect(close).toHaveBeenCalledOnce()
 })
 
@@ -119,7 +120,7 @@ test.each(samples)('$name 已进入 pending 后数量、选择与关闭入口均
   sample.submit().mockImplementation(() => new Promise(() => {}))
   const close = vi.fn(); await mount(sample.render(close))
   await act(async () => button(sample.action).click())
-  await vi.waitFor(() => expect(button(sample.pending)?.disabled).toBe(true))
+  await waitForReact(() => expect(button(sample.pending)?.disabled).toBe(true))
   await escape(); await act(async () => { button('取消').click(); button('关闭').click() })
   expect(close).not.toHaveBeenCalled()
   expect(quantity().disabled).toBe(true)

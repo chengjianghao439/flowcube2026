@@ -10,7 +10,7 @@ import { createRequestKey } from '@/lib/requestKey'
 import { showOrderChangeError, useOrderChangeKey } from './useOrderChangeKey'
 import { INVENTORY_STALE_TIME, queryKeys } from '@/lib/queryKeys'
 import { PERMISSIONS } from '@/lib/permission-codes'
-import type { CreateSaleParams, ReserveItemOverride, ReserveSplitRequest, ShipItemRequest } from '@/types/sale'
+import type { CreateSaleParams, ReserveBasis, ReserveItemOverride, ReserveSplitRequest, ShipItemRequest } from '@/types/sale'
 import { captureKitReadOwner } from './useKits'
 import { useKitOperation } from './useKitOperation'
 import { useActiveWorkspaceTab } from './useActiveWorkspaceTab'
@@ -60,8 +60,8 @@ export const useCreateSale = () => {
   })
 }
 
-type ReserveVariables = {id:number;items?:ReserveItemOverride[];splits?:ReserveSplitRequest[]}
-type ReleaseVariables = {id:number;items?:ReserveItemOverride[]}
+type ReserveVariables = {id:number;basis?:ReserveBasis;items?:ReserveItemOverride[];splits?:ReserveSplitRequest[]}
+type ReleaseVariables = {id:number;basis?:ReserveBasis;items?:ReserveItemOverride[]}
 type ShipVariables = {id:number;items?:ShipItemRequest[]}
 const ordinaryEvents = {reserve:'sale_reserve',release:'sale_reserve',ship:'sale_ship'} as const
 const ordinaryMessages = {reserve:'库存已占用',release:'库存已释放',ship:'已发起出库'} as const
@@ -109,7 +109,10 @@ function useOrdinaryMutation<P extends { id: number }>(
 }
 
 function useReleaseMutation(writer: SaleWriter) {
-  return useOrdinaryMutation<ReleaseVariables>(writer, 'release', v => v.items?.length ? { items: v.items } : {})
+  return useOrdinaryMutation<ReleaseVariables>(writer, 'release', v => ({
+    ...(v.items?.length ? { items: v.items } : {}),
+    ...v.basis,
+  }))
 }
 
 export function useSaleAllocation(saleId: number) {
@@ -119,6 +122,7 @@ export function useSaleAllocation(saleId: number) {
   const reserve = useOrdinaryMutation<ReserveVariables>(writer, 'reserve', v => ({
     ...(v.items?.length ? { items: v.items } : {}),
     ...(v.splits?.length ? { splits: v.splits } : {}),
+    ...v.basis,
   }), e => {
     if (e instanceof ApiClientError && e.code === 'STOCK_SHORTAGE') return
     if (e instanceof ApiClientError && e.code === 'CREDIT_LIMIT_EXCEEDED') {
