@@ -1,5 +1,6 @@
 // 确定性安全策略与通用 R2 业务写入执行闸门：
 // 负责权限复核、仓域复核、预检与新鲜度哈希、稳定 X-Request-Key 幂等执行、RESULT_UNKNOWN 断网回执恢复与写后回查。
+import { claimsUnverifiedWrite } from './write-claims.js';
 import { config } from './config.js';
 import { checkToolAuthorization, denialReply, isWarehouseInActorScope } from './perms.js';
 import { computePreflightHash, extractWarehouseIdsDeep, redactSensitiveText, redactSensitiveValue, stableStringify } from './guards.js';
@@ -466,13 +467,22 @@ export async function recoverProposal({ store, client, actor, proposalId, regist
   assertToolActionAuthorized(actor, proposal.toolName, proposal.args);
   assertActorWarehouseSnapshot(actor, proposal.warehouseIdsSnapshot, proposal.args);
   const status = proposalStatus(proposal);
+  const started = Date.now();
+  const auditRecovery = fields => store.recordToolAudit({
+    sessionId: proposal.sessionId, proposalId: proposal.id, userId: actor.id,
+    userName: actor.realName || actor.username, toolName: tool.name,
+    riskTier: 'R2', durationMs: Math.max(0, Date.now() - started), ...fields,
+  });
   const retryVerification = status === 'succeeded' && tool.verify && !verificationMatches(proposal, tool);
   if (retryVerification && (!tool.resolveDocumentId || tool.resolveDocumentId(proposal.result, proposal.args))) {
     const verification = await verifyResult(tool, client, proposal.result, proposal, actor, proposal);
-    const updated = await store.withProposalLock(proposal.id, actor.id, (latest, update) => {
-      if (latest.status !== 'succeeded' || verificationMatches(latest, tool)) return latest;
-      return update({ verification: { ...verification, ...(latest.verification?.recoveredFromReceipt ? { recoveredFromReceipt: true } : {}) } });
+    const { updated, verifiedNow } = await store.withProposalLock(proposal.id, actor.id, async (latest, update) => {
+      if (latest.status !== 'succeeded' || verificationMatches(latest, tool)) return { updated: latest, verifiedNow: false };
+      const updated = await update({ verification: { ...verification, ...(latest.verification?.recoveredFromReceipt ? { recoveredFromReceipt: true } : {}) } });
+      return { updated, verifiedNow: verificationMatches(updated, tool) };
     });
+    // 锁内只认领一次真实变化。锁外补记，保留最初失败和原回执记录。
+    if (verifiedNow) await auditRecovery({ status: 'ok' });
     return { status: updated.status, proposal: updated, recovered: true };
   }
   if (status === 'failed' || (status === 'succeeded' && !retryVerification)) {
@@ -518,22 +528,23 @@ export async function recoverProposal({ store, client, actor, proposalId, regist
     patch = { status: 'result_unknown', error };
   }
   // HTTP 查询在锁外完成。迟到的结果不能覆盖其他查询已经证实的终态。
-  let recordedSuccess = false;
   const outcome = await store.withProposalLock(proposal.id, actor.id, async (latest, update) => {
     const current = proposalStatus(latest);
     if (current === 'failed' || (current === 'succeeded' && (!retryVerification || verificationMatches(latest, tool) || patch.status !== 'succeeded'))) {
       return { status: current, proposal: latest, recovered: true, alreadyDone: true };
     }
     const updated = await update(patch);
-    recordedSuccess = updated.status === 'succeeded';
     return { status: updated.status, proposal: updated, recovered: updated.status !== 'result_unknown', error: updated.error };
   });
-  if (recordedSuccess) {
-    await store.recordToolAudit({
-      sessionId: proposal.sessionId, proposalId: proposal.id, userId: actor.id,
-      userName: actor.realName || actor.username, toolName: tool.name,
-      riskTier: 'R2', status: 'recovered', durationMs: 0,
+  if (!outcome.alreadyDone && outcome.status === 'succeeded') {
+    await auditRecovery({
+      status: 'recovered', durationMs: 0,
+      ...(!verificationMatches(outcome.proposal, tool)
+        ? { errorCode: 'VERIFICATION_INCOMPLETE', errorMessage: '已查到原回执，原单详情仍待核实。' }
+        : {}),
     });
+  } else if (!outcome.alreadyDone && outcome.status === 'failed') {
+    await auditRecovery({ status: 'error', errorCode: 'ORIGINAL_FAILED', errorMessage: '原请求已确认失败。' });
   }
   return outcome;
 }
@@ -576,15 +587,12 @@ export async function rejectProposal({ store, actor, proposalId, reason = '' }) 
 export function verifyResponseGrounding({ content, hasSucceededWrite = false }) {
   const text = String(content || '');
   if (!text.trim()) return { ok: true };
-  if (!hasSucceededWrite) {
-    const falseExec = /(?:我(?:刚才|刚)|(?<!是否|如果|若)已(?:经)?)(?:(?:帮|替|为)[您你])?\s*(?:成功)?(?:创建|新建|生成|登记|保存|核销|退款|审批通过|提交审批|下发|占库|预占|发货|出库|取消订单|删除)(?!了?(?:预览|确认卡|待确认))/;
-    if (falseExec.test(text)) {
-      return {
-        ok: false,
-        reason: 'FALSE_WRITE_CLAIM',
-        safeNote: '本轮没有已确认成功的写入结果，请以操作卡片和原单回执为准。',
-      };
-    }
+  if (!hasSucceededWrite && claimsUnverifiedWrite(text)) {
+    return {
+      ok: false,
+      reason: 'FALSE_WRITE_CLAIM',
+      safeNote: '本轮没有已确认成功的写入结果，请以操作卡片和原单回执为准。',
+    };
   }
   return { ok: true };
 }

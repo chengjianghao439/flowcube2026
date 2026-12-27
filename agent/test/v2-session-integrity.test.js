@@ -1095,3 +1095,111 @@ for (const phase of ['工具回执前', '工具回执后']) {
     });
   }
 }
+
+async function lateReceiptScenario() {
+  const c = await context();
+  c.client.post = async (_path, _body, { requestKey }) => {
+    c.writes.push(requestKey);
+    throw Object.assign(new Error('模拟原回复丢失'), { status: 503 });
+  };
+  assert.equal((await c.action('approve', c.cards[0], false)).status, 'result_unknown');
+  const secondArgs = { ...args, warehouseId: 2 };
+  const call = { id: 'second', function: { name: 'stockcheck__create_draft', arguments: JSON.stringify(secondArgs) } };
+  await c.store.appendMessage(c.session.id, actor.id, { role: 'user', content: '另外下发第二仓的盘点' });
+  const msg = await c.store.appendMessage(c.session.id, actor.id, { role: 'assistant', toolCalls: [call] });
+  const next = await createR2Proposal({ store: c.store, client: c.client, actor, tool, args: secondArgs,
+    sessionId: c.session.id, messageId: msg.id, toolCallId: call.id });
+  await c.store.updateSession(c.session.id, actor.id, { status: 'awaiting_approval' });
+  return { ...c, next };
+}
+
+test('旧卡晚到时列表和详情不再提示待确认，原键重查不重复写入', async () => {
+  const c = await lateReceiptScenario();
+  await c.action('reject', c.next, false);
+  assert.equal(await c.status(), 'awaiting_approval');
+  assert.equal((await c.action('recover')).proposal.verification.verified, true);
+  await c.action('recover');
+  const detail = await c.store.getSession(c.session.id, actor.id);
+  const [list] = await c.store.listSessions(actor.id);
+  for (const row of [detail, list]) {
+    assert.equal(row.pendingProposals, 0);
+    assert.equal(row.status, 'idle');
+  }
+  assert.deepEqual(c.writes, [c.cards[0].requestKey]);
+  assert.equal((await c.results()).length, 2);
+  assert.equal(c.runs.length, 0);
+});
+
+test('旧卡在新授权复核期间完成，读取列表不抢占新一轮续跑', async t => {
+  configuredModel(t);
+  const c = await lateReceiptScenario();
+  let recovered = false;
+  const runtime = createAgentRuntime({
+    store: c.store, fastLlmCall: async () => null,
+    llmCall: async ({ messages }) => {
+      c.runs.push(messages.findLast(m => m.role === 'user')?.content);
+      return { content: '已核对', toolCalls: [] };
+    },
+  });
+  await runtime.dispatch({ method: 'POST', actor, client: c.client,
+    pathname: '/proposals/' + c.next.id + '/reject', body: { revision: c.next.revision, resume: true },
+    refreshActor: async () => {
+      if (!recovered) {
+        recovered = true;
+        await c.action('recover');
+        await c.store.listSessions(actor.id);
+        await c.store.getSession(c.session.id, actor.id);
+      }
+      return actor;
+    },
+  });
+  assert.ok(recovered);
+  assert.deepEqual(c.runs, ['另外下发第二仓的盘点']);
+  assert.deepEqual(c.writes, [c.cards[0].requestKey]);
+  assert.equal((await c.results()).length, 2);
+});
+
+test('旧卡读状态时保留待确认、执行中、未明及旧版中断，不能只看待办数量', async () => {
+  const c = await context();
+  for (const status of ['pending_confirm', 'confirmed', 'executing', 'verifying', 'result_unknown', 'failed']) {
+    await c.store.updateProposal(c.cards[0].id, actor.id, { status,
+      error: status === 'failed' ? { code: 'REQUEST_IN_PROGRESS' } : null });
+    const row = await c.store.getSession(c.session.id, actor.id);
+    assert.equal(row.status, 'awaiting_approval', status);
+    assert.equal(row.pendingProposals, ['pending_confirm', 'result_unknown', 'failed'].includes(status) ? 1 : 0);
+  }
+  await c.store.updateProposal(c.cards[0].id, actor.id, { status: 'failed', error: { kind: 'receipt_failure' } });
+  assert.equal(await c.status(), 'idle');
+  await c.store.updateSession(c.session.id, actor.id, { status: 'running' });
+  assert.equal(await c.status(), 'running');
+});
+
+test('旧卡在 MySQL 列表和详情采用相同展示规则，读取不改调度状态', async () => {
+  const require = createRequire(import.meta.url);
+  const path = require.resolve('../../backend/src/config/db');
+  const before = require.cache[path];
+  try {
+    require.cache[path] = { exports: { pool: null } };
+    const { createMysqlSessionStore } = require('../../backend/src/modules/assistant/session-store.mysql');
+    for (const [status, pending, active, expected] of [
+      ['awaiting_approval', '0', 0, 'idle'], ['awaiting_approval', 1, 0, 'awaiting_approval'],
+      ['awaiting_approval', 0, 1, 'awaiting_approval'], ['running', 0, 0, 'running'],
+    ]) {
+      const store = createMysqlSessionStore({ query: async sql => {
+        assert.match(sql, /^\s*SELECT/);
+        assert.match(sql, /p\.session_id = s\.id AND p\.user_id = s\.user_id\s+AND p\.status IN \('confirmed', 'executing', 'verifying'\)/);
+        assert.match(sql, /AS has_active_execution/);
+        assert.match(sql, /REQUEST_IN_PROGRESS/);
+        return [[{ id: 'fixture', user_id: actor.id, status, pending_proposals: pending, has_active_execution: active }]];
+      } });
+      for (const row of [await store.getSession('fixture', actor.id), ...(await store.listSessions(actor.id))]) {
+        assert.equal(row.status, expected);
+        assert.equal(row.pendingProposals, Number(pending));
+        assert.equal('has_active_execution' in row, false);
+      }
+    }
+  } finally {
+    if (before) require.cache[path] = before;
+    else delete require.cache[path];
+  }
+});

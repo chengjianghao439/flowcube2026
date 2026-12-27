@@ -31,13 +31,21 @@ function toMysqlDateTime(value) {
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
 }
 
+// 只在读取待审批会话时补看执行中卡片。调度继续使用会话行锁内的原始状态。
+const ACTIVE_EXECUTION_SQL = `CASE WHEN s.status = 'awaiting_approval' THEN EXISTS (
+  SELECT 1 FROM ai_action_proposals p
+   WHERE p.session_id = s.id AND p.user_id = s.user_id
+     AND p.status IN ('confirmed', 'executing', 'verifying')
+) ELSE 0 END AS has_active_execution`
+
 function mapSession(row) {
   if (!row) return null
   return {
     id: row.id,
     userId: Number(row.user_id),
     title: row.title || '新对话',
-    status: row.status || 'idle',
+    status: row.status === 'awaiting_approval' && Number(row.pending_proposals) === 0 && Number(row.has_active_execution) === 0
+      ? 'idle' : row.status || 'idle',
     summaryText: row.summary_text || null,
     summaryThroughSeq: Number(row.summary_through_seq || 0),
     activeContext: parseJson(row.active_context_json, null),
@@ -133,7 +141,8 @@ function createMysqlSessionStore(dbPool = pool, heldSession = null) {
         `SELECT s.*,
                 (SELECT COUNT(*) FROM ai_action_proposals p
                   WHERE p.session_id = s.id AND p.user_id = s.user_id
-                    AND (p.status = 'pending_confirm' OR ${LEGACY_OR_RESULT_UNKNOWN_SQL})) AS pending_proposals
+                    AND (p.status = 'pending_confirm' OR ${LEGACY_OR_RESULT_UNKNOWN_SQL})) AS pending_proposals,
+                ${ACTIVE_EXECUTION_SQL}
            FROM ai_sessions s
           WHERE s.id = ? AND s.user_id = ? AND s.deleted_at IS NULL
           LIMIT 1`,
@@ -159,7 +168,8 @@ function createMysqlSessionStore(dbPool = pool, heldSession = null) {
                 s.last_message_at, s.created_at, s.updated_at,
                 (SELECT COUNT(*) FROM ai_action_proposals p
                   WHERE p.session_id = s.id AND p.user_id = s.user_id
-                    AND (p.status = 'pending_confirm' OR ${LEGACY_OR_RESULT_UNKNOWN_SQL})) AS pending_proposals
+                    AND (p.status = 'pending_confirm' OR ${LEGACY_OR_RESULT_UNKNOWN_SQL})) AS pending_proposals,
+                ${ACTIVE_EXECUTION_SQL}
            FROM ai_sessions s
           WHERE s.user_id = ? AND s.deleted_at IS NULL${keywordClause}
           ORDER BY s.last_message_at DESC, s.created_at DESC

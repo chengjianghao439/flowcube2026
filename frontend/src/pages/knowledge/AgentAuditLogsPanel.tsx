@@ -34,11 +34,8 @@ const STATUS_BADGE: Record<string, { label: string; tone: StatusTone }> = {
   error: { label: '报错', tone: 'danger' },
 }
 
-function formatTokens(n: number): string {
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`
-  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`
-  return String(n)
-}
+const formatTokens = new Intl.NumberFormat('zh-CN').format
+const metricHeading = 'text-xs text-muted-foreground text-balance break-keep lg:max-xl:min-h-8'
 
 export function AgentAuditLogsPanel({ enabled }: { enabled: boolean }) {
   const queryClient = useQueryClient()
@@ -123,7 +120,7 @@ export function AgentAuditLogsPanel({ enabled }: { enabled: boolean }) {
     <div className="space-y-4">
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
         <div className="rounded-lg border border-border bg-card p-3">
-          <div className="text-xs text-muted-foreground">近 {days} 天工具调用 · 成功率</div>
+          <div className={metricHeading}>近 {days} 天工具调用 · 成功率</div>
           <div className="flex items-baseline gap-2 mt-0.5">
             <span className="text-lg font-semibold tabular-nums text-foreground">{kpi.totalCalls}</span>
             <span className="text-xs font-medium text-success-ink tabular-nums">{kpi.successRate}</span>
@@ -134,23 +131,24 @@ export function AgentAuditLogsPanel({ enabled }: { enabled: boolean }) {
         </div>
 
         <div className="rounded-lg border border-border bg-card p-3">
-          <div className="text-xs text-muted-foreground">工具响应耗时（均值 / P95）</div>
+          <div className={metricHeading}>工具响应耗时（均值 / P95）</div>
           <div className="text-lg font-semibold tabular-nums text-foreground mt-0.5">
             {kpi.avgMs} ms
             <span className="text-xs font-normal text-muted-foreground ml-1.5">/ P95 {kpi.p95Ms} ms</span>
           </div>
         </div>
 
-        <div className="rounded-lg border border-border bg-card p-3">
-          <div className="text-xs text-muted-foreground">近 {days} 天 Token 消耗</div>
-          <div className="text-lg font-semibold tabular-nums text-foreground mt-0.5">{formatTokens(kpi.totalTokens)}</div>
-          <div className="text-xs text-muted-foreground mt-0.5 tabular-nums">
+        <div className="min-w-0 rounded-lg border border-border bg-card p-3 [overflow-wrap:anywhere]">
+          <div className={metricHeading}>近 {days} 天有更新的会话 · 历史累计 Token</div>
+          <span className="sr-only">自会话创建以来共 {kpi.totalTokens} 个 Token，输入 {kpi.inputTokens} 个，输出 {kpi.outputTokens} 个。</span>
+          <div aria-hidden="true" className="text-lg font-semibold tabular-nums text-foreground mt-0.5">{formatTokens(kpi.totalTokens)}</div>
+          <div aria-hidden="true" className="text-xs text-muted-foreground mt-0.5 tabular-nums">
             输入 {formatTokens(kpi.inputTokens)} · 输出 {formatTokens(kpi.outputTokens)}
           </div>
         </div>
 
         <div className="rounded-lg border border-border bg-card p-3">
-          <div className="text-xs text-muted-foreground">权限拦截 / 异常报错</div>
+          <div className={metricHeading}>权限拦截 / 异常报错</div>
           <div className="text-lg font-semibold tabular-nums mt-0.5">
             <span className="text-warning-ink">{kpi.deniedCount}</span>
             <span className="text-muted-foreground mx-1">/</span>

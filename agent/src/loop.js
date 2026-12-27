@@ -12,6 +12,7 @@ import {
 } from './context.js';
 import { checkToolAuthorization, denialReply } from './perms.js';
 import { redactSensitiveText, redactSensitiveValue, stableStringify } from './guards.js';
+import { streamablePrefix } from './write-claims.js';
 import { createR2Proposal, verifyResponseGrounding } from './policy.js';
 import {
   collectInheritedContextProvenance,
@@ -354,14 +355,10 @@ export async function runAgentLoop({
       let pendingText = '';
       const flushText = (final = false) => {
         if (!pendingText || mixedResult) return;
-        let end = pendingText.length;
-        if (!final && !wroteBusinessData) {
-          const sentenceStart = Math.max(...['。', '！', '？', '\n'].map(ch => pendingText.lastIndexOf(ch))) + 1;
-          const candidate = pendingText.slice(sentenceStart).search(/[我已]/);
-          if (candidate >= 0) end = sentenceStart + candidate;
-        }
+        const end = final || wroteBusinessData ? pendingText.length : streamablePrefix(pendingText);
         if (end) {
-          const prefix = streamedTextThisStep.slice(0, -pendingText.length).slice(-2);
+          // 分片可能从“创建”或“提交”才开始暂存，保留本句的单据名称与条件词。
+          const prefix = streamedTextThisStep.slice(0, -pendingText.length).slice(-64).split(/[。！？\n]/u).at(-1);
           emit('text_delta', { delta: grounded(pendingText.slice(0, end), prefix) });
         }
         pendingText = pendingText.slice(end);

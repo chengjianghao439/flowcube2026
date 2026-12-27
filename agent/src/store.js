@@ -74,12 +74,16 @@ export function createMemorySessionStore() {
       const s = sessions.get(sessionId);
       if (!s || s.deletedAt || s.userId !== Number(userId)) return null;
       let pendingProposals = 0;
+      let active = false;
       for (const p of proposals.values()) {
-        if (p.sessionId === s.id && p.userId === s.userId && ['pending_confirm', 'result_unknown'].includes(proposalStatus(p))) {
-          pendingProposals++;
-        }
+        if (p.sessionId !== s.id || p.userId !== s.userId) continue;
+        const status = proposalStatus(p);
+        if (status === 'pending_confirm' || status === 'result_unknown') pendingProposals++;
+        if (['confirmed', 'executing', 'verifying'].includes(status)) active = true;
       }
-      return { ...clone(s), pendingProposals };
+      // 仅修正读取结果。旧回执完成时，新一轮可能仍在授权复核，不能抢走它的续跑机会。
+      const status = s.status === 'awaiting_approval' && !pendingProposals && !active ? 'idle' : s.status;
+      return { ...clone(s), status, pendingProposals };
     },
 
     async listSessions(userId, { keyword = '', limit = 40, offset = 0 } = {}) {

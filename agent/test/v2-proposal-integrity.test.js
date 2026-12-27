@@ -422,3 +422,66 @@ test('历史销售单号冲突导致核验和导出失效，恢复只读正确�
   assert.equal(reads, 1);
   assert.doesNotMatch(JSON.stringify(await detail()), /OTHER-7/);
 });
+
+test('原单复核成功仅记录实际转换，保留初次失败和原键恢复记录', async () => {
+  for (const lost of [false, true]) for (const concurrent of [1, 4]) {
+    let posts = 0, receipts = 0, reads = 0;
+    let available = false;
+    const ctx = await setup({
+      async get(path) {
+        if (path.includes('/warehouses/')) return [warehouse];
+        assert.equal(path, '/api/stockcheck/7');
+        reads++;
+        if (!available) throw new Error('模拟详情不可用');
+        return { id: 7, checkNo: 'MOCK-7' };
+      },
+      async post() {
+        posts++;
+        if (lost) throw Object.assign(new Error('模拟回包丢失'), { status: 503 });
+        return { id: 7 };
+      },
+      async requestStatus(key, action) {
+        assert.equal(key, ctx.proposal.requestKey);
+        assert.equal(action, 'stockcheck.create');
+        receipts++;
+        return { status: 'success', resourceId: 7, data: { id: 7 } };
+      },
+    });
+    const history = async () => {
+      const events = await ctx.store.listToolAuditLogs({ sessionId: ctx.sessionId });
+      assert.ok(events.every(e => e.proposalId === ctx.proposalId && e.userId === actor.id && e.toolName === tool.name));
+      return events.reverse().map(e => [e.status, e.errorCode || null]);
+    };
+    await approveProposal(ctx);
+    if (lost) await recoverProposal(ctx);
+    assert.equal((await recoverProposal(ctx)).proposal.verification.verified, false);
+    const before = await history();
+    assert.deepEqual(before, lost
+      ? [['proposed', null], ['error', 'RESULT_UNKNOWN'], ['recovered', 'VERIFICATION_INCOMPLETE']]
+      : [['proposed', null], ['error', 'VERIFICATION_INCOMPLETE']]);
+    available = true;
+    const results = await Promise.all(Array.from({ length: concurrent }, () => recoverProposal(ctx)));
+    assert.ok(results.every(r => r.proposal.verification.verified));
+    const count = reads;
+    assert.equal((await recoverProposal(ctx)).alreadyDone, true);
+    assert.equal(reads, count);
+    assert.deepEqual(await history(), [...before, ['ok', null]]);
+    assert.equal(posts, 1);
+    assert.equal(receipts, Number(lost));
+  }
+});
+
+test('原单复核中并发确认原请求失败，保留初次异常且只补一次失败结论', async () => {
+  const ctx = await setup({
+    async get() { return [warehouse]; },
+    async post() { throw Object.assign(new Error('模拟丢失响应'), { status: 503 }); },
+    async requestStatus() { return { status: 'failed', message: '合成业务内容不进入审计' }; },
+  });
+  assert.equal((await approveProposal(ctx)).status, 'result_unknown');
+  const results = await Promise.all([recoverProposal(ctx), recoverProposal(ctx)]);
+  assert.ok(results.every(r => r.status === 'failed'));
+  await recoverProposal(ctx);
+  const history = await ctx.store.listToolAuditLogs({ sessionId: ctx.sessionId });
+  assert.deepEqual(history.map(e => e.errorCode || e.status), ['ORIGINAL_FAILED', 'RESULT_UNKNOWN', 'proposed']);
+  assert.doesNotMatch(JSON.stringify(history), /合成业务内容/);
+});
