@@ -169,7 +169,7 @@ async function listPlans({ page = 1, pageSize = 20, keyword = '', status = null,
     params.push(...scope.params)
   }
   const where = conds.join(' AND ')
-  const { pageSize: ps, offset } = normalizePagination({ page, pageSize })
+  const { page: p, pageSize: ps, offset } = normalizePagination({ page, pageSize })
   const visibleCount = scope.sql
     ? `, (SELECT COUNT(*) FROM procurement_plan_items ppi WHERE ppi.plan_id=pp.id${scope.sql}) AS visible_item_count`
     : ''
@@ -178,7 +178,7 @@ async function listPlans({ page = 1, pageSize = 20, keyword = '', status = null,
     [...scope.params, ...params, ps, offset],
   )
   const [[{ total }]] = await pool.query(`SELECT COUNT(*) AS total FROM procurement_plans pp WHERE ${where}`, params)
-  return { list: rows.map(fmtPlan), pagination: { page: Number(page), pageSize: ps, total: Number(total) } }
+  return { list: rows.map(fmtPlan), pagination: { page: p, pageSize: ps, total: Number(total) } }
 }
 
 async function getPlan(id, scopeWarehouseIds = null, { canSale = false } = {}) {

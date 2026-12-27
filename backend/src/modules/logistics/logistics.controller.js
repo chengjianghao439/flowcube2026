@@ -18,8 +18,7 @@ function parseWaybillId(raw) {
 const list = async (req, res, next) => {
   try {
     return successResponse(res, await svc.listWaybills({
-      page: +req.query.page || 1,
-      pageSize: +req.query.pageSize || 20,
+      ...require('../../utils/pagination').listPagination(req.query),
       keyword: req.query.keyword || '',
       status: req.query.status ?? null,
       startDate: req.query.startDate || '',
@@ -66,8 +65,7 @@ const voidOne = async (req, res, next) => {
 const listBills = async (req, res, next) => {
   try {
     return successResponse(res, await freight.listFreightBills({
-      page: +req.query.page || 1,
-      pageSize: +req.query.pageSize || 20,
+      ...require('../../utils/pagination').listPagination(req.query),
       carrierId: req.query.carrierId || null,
       billPeriod: req.query.billPeriod || '',
       reconciled: req.query.reconciled ?? null,
@@ -87,8 +85,7 @@ const importBills = async (req, res, next) => {
 const listSettlements = async (req, res, next) => {
   try {
     return successResponse(res, await freight.listSettlements({
-      page: +req.query.page || 1,
-      pageSize: +req.query.pageSize || 20,
+      ...require('../../utils/pagination').listPagination(req.query),
       carrierId: req.query.carrierId || null,
       billPeriod: req.query.billPeriod || '',
     }))

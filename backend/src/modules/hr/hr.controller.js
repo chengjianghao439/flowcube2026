@@ -7,12 +7,12 @@ const { getOperatorFromRequest } = require('../../utils/operator')
 const op = req => getOperatorFromRequest(req)
 const cid = req => req.companyId || 1
 
-const employeeList = async (req, res, next) => { try { return successResponse(res, await svc.listEmployees({ page: +req.query.page || 1, pageSize: +req.query.pageSize || 20, keyword: req.query.keyword || '', companyId: cid(req) }), '查询成功') } catch (e) { next(e) } }
+const employeeList = async (req, res, next) => { try { return successResponse(res, await svc.listEmployees({ ...require('../../utils/pagination').listPagination(req.query), keyword: req.query.keyword || '', companyId: cid(req) }), '查询成功') } catch (e) { next(e) } }
 const employeeCreate = async (req, res, next) => { try { return successResponse(res, await svc.createEmployee(req.body, op(req), cid(req)), '创建成功', 201) } catch (e) { next(e) } }
 const employeeUpdate = async (req, res, next) => { try { return successResponse(res, await svc.updateEmployee(+req.params.id, req.body, op(req), cid(req)), '更新成功') } catch (e) { next(e) } }
 const socialRatesGet = async (req, res, next) => { try { return successResponse(res, await svc.getSocialRates({ year: req.query.year, companyId: cid(req) }), '查询成功') } catch (e) { next(e) } }
 const socialRatesSave = async (req, res, next) => { try { return successResponse(res, await svc.upsertSocialRates(req.body, op(req), cid(req)), '社保公积金比例已保存') } catch (e) { next(e) } }
-const payrollList = async (req, res, next) => { try { return successResponse(res, await svc.listPayrolls({ page: +req.query.page || 1, pageSize: +req.query.pageSize || 20, period: req.query.period || '', companyId: cid(req) }), '查询成功') } catch (e) { next(e) } }
+const payrollList = async (req, res, next) => { try { return successResponse(res, await svc.listPayrolls({ ...require('../../utils/pagination').listPagination(req.query), period: req.query.period || '', companyId: cid(req) }), '查询成功') } catch (e) { next(e) } }
 const payrollCreate = async (req, res, next) => { try { return successResponse(res, await svc.createPayroll(req.body, op(req), cid(req)), '创建成功', 201) } catch (e) { next(e) } }
 const payrollGet = async (req, res, next) => { try { return successResponse(res, await svc.getPayroll(+req.params.id, cid(req)), '查询成功') } catch (e) { next(e) } }
 const payrollLineUpdate = async (req, res, next) => {

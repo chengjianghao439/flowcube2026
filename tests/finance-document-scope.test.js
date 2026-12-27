@@ -236,7 +236,13 @@ test('反向移除本人回执scope门，既定越仓反例立即无法拒绝', 
 })
 test('信用controller只用认证用户仓范围，不接受query/body自称scope', async () => {
   const calls = [], service = { async findAll(...a) { calls.push(['list', ...a]); return {} }, async findById(...a) { calls.push(['detail', ...a]); return {} }, async create(...a) { calls.push(['create', ...a]); return {} } }
-  const ctrl = load('modules/credit-overrides/credit-overrides.controller.js', { '../../utils/requestKey':require('../backend/src/utils/requestKey'), './credit-overrides.service': service, '../../utils/response': { successResponse() {} }, '../../utils/operator': { getOperatorFromRequest: () => actor } })
+  const ctrl = load('modules/credit-overrides/credit-overrides.controller.js', {
+    '../../utils/requestKey': require('../backend/src/utils/requestKey'),
+    '../../utils/pagination': require('../backend/src/utils/pagination'),
+    './credit-overrides.service': service,
+    '../../utils/response': { successResponse() {} },
+    '../../utils/operator': { getOperatorFromRequest: () => actor },
+  })
   for (const warehouseIds of [[1], [], null]) {
     await ctrl.list({ query: { scopeWarehouseIds: null }, user: { warehouseIds } }, {}, e => { throw e })
     await ctrl.detail({ params: { id: 31 }, user: { warehouseIds } }, {}, e => { throw e })
@@ -244,6 +250,11 @@ test('信用controller只用认证用户仓范围，不接受query/body自称sco
     assert.deepEqual(calls.at(-3)[1].scopeWarehouseIds, warehouseIds)
     assert.deepEqual(calls.at(-2)[2], warehouseIds)
     assert.deepEqual(calls.at(-1)[3], warehouseIds)
+    const previous = calls.length
+    await assert.rejects(ctrl.list({
+      query: { pageSize: ['1', '2'], scopeWarehouseIds: null }, user: { warehouseIds },
+    }, {}, e => { throw e }), e => e.statusCode === 400 && e.message === '分页参数无效')
+    assert.equal(calls.length, previous)
   }
 })
 test('既有credit submit/cancel本人门、自批门未被scope修复替代', async () => {

@@ -163,6 +163,10 @@ function listFixture(source) {
       calls.push({ sql, params })
       assert.match(sql, /^\s*(SELECT|WITH|SHOW)\b/i)
       if (/LIMIT\s+\?\s+OFFSET\s+\?/i.test(sql)) return [[]]
+      if (source === 'portal/portal.controller' && sql.startsWith('SELECT id, name FROM sale_customers')) {
+        assert.deepEqual(params, [413])
+        return [[{ id: 413, name: '合成客户' }]]
+      }
       if (sql.includes('AS quantity_unit')) return [[{ quantity_unit: '件', matched_rows: 750, total_on_hand: 800, total_reserved: 50 }]]
       if (sql.includes('AS total_on_hand')) return [[{ total_skus: 4, total_on_hand: 800, total_reserved: 50 }]]
       if (/\bAS\s+total\b/i.test(sql)) return [[{ total: 750 }]]
@@ -180,6 +184,10 @@ function listFixture(source) {
 const listServices = [
   ['carriers/carriers.service', 'findAll'],
   ['customers/customers.service', 'findAll'],
+  ['credit-overrides/credit-overrides.service', 'findAll'],
+  ['hr/hr.service', 'listEmployees', 'listPayrolls'],
+  ['procurement/procurement.service', 'listPlans'],
+  ['warehouse-tasks/warehouse-tasks.service', 'listShortagesPaged'],
   ['disposal/disposal.service', 'getSuggestions', 'findAll'],
   ['inbound-tasks/inbound-tasks.query', 'findAll'],
   ['inventory/inventory.service', 'getStock', 'getLogs', 'getOverview'],
@@ -242,13 +250,15 @@ const parseListQuery = createRequire(path.join(root, 'backend/package.json'))('e
 const controllerMethods = {
   findAll: 'list', getSuggestions: 'suggestions', getStock: 'stock', getLogs: 'logs', getOverview: 'overview',
   findForFinder: 'finder', findAllPR: 'listPR', findAllSR: 'listSR',
+  listEmployees: 'employeeList', listPayrolls: 'payrollList', listPlans: 'list', listShortagesPaged: 'listShortages',
 }
 
 function listRequest(source, handler, pda) {
   const { calls, service: controller } = listFixture(source)
   async function request(raw) {
     calls.length = 0
-    const req = { query: parseListQuery(raw), user: { userId: 712, warehouseIds: [6, 7] }, pda }
+    const query = parseListQuery(source === 'portal/portal.controller' ? 'customerId=413&' + raw : raw)
+    const req = { query, user: { userId: 712, warehouseIds: [6, 7] }, pda }
     const res = {
       status(code) { this.statusCode = code; return this },
       json(data) { this.body = JSON.parse(JSON.stringify(data)) },
@@ -256,24 +266,45 @@ function listRequest(source, handler, pda) {
     await controller[handler](req, res, err => { throw err })
     assert.equal(res.statusCode, 200)
     assert.equal(res.body.success, true)
+    if (source === 'stock-outbound/stock-outbound.controller') {
+      const { list, page, pageSize, total } = res.body.data
+      assert.ok(Array.isArray(list))
+      return { page, pageSize, total }
+    }
     return res.body.data.pagination
   }
   return { calls, request }
 }
 
-for (const [source, ...methods] of listServices) {
-  const controller = source.replace(/\.(service|query)$/, '.controller').replace(/returns-(purchase|sale)\./, 'returns.')
-  for (const method of methods) {
-    const handler = controllerMethods[method]
+const listControllers = listServices.map(([source, ...methods]) => [
+  source.replace(/\.(service|query)$/, '.controller').replace(/returns-(purchase|sale)\./, 'returns.'),
+  ...methods.map(method => controllerMethods[method]),
+])
+for (const [controller, ...handlers] of [
+  ...listControllers,
+  ['portal/portal.controller', 'statements'],
+  ['stock-outbound/stock-outbound.controller', 'list'],
+  ['logistics/logistics.controller', 'list', 'listBills', 'listSettlements'],
+]) {
+  const strict = controller === 'logistics/logistics.controller'
+  for (const handler of handlers) {
     const label = controller + '.' + handler
-    test(label + ' 保留缺省页长、空串、零、负整数与页长上限', async () => {
+    test(label + ' 保留缺省页长、空串、零、负整数处理与页长上限', async () => {
       const { calls, request } = listRequest(controller, handler)
       const fallback = { suggestions: 50, finder: 15 }[handler] ?? 20
       // 操作日志原来仅未传时用 30，显式传 0 或空串仍由普通分页回落到 20。
-      const defaultSize = source === 'oplogs/oplogs.service' ? 30 : fallback
+      const defaultSize = controller === 'oplogs/oplogs.controller' ? 30 : fallback
+      const negative = [['page=-3&pageSize=-2', 1, 1], ['page=-3&pageSize=7', 1, 7], ['page=2&pageSize=-2', 2, 1]]
+      // 运单、运费账单和结算的服务要求正整数，不提前把负数改成 1。
+      if (strict) {
+        for (const [query] of negative) {
+          await assert.rejects(request(query), invalidPageError, query)
+          assert.equal(calls.length, 0, query)
+        }
+      }
       for (const [query, page, pageSize] of [
         ['', 1, defaultSize], ['page=&pageSize=', 1, fallback], ['page=%20&pageSize=%20', 1, fallback],
-        ['page=0&pageSize=0', 1, fallback], ['page=-3&pageSize=-2', 1, 1],
+        ['page=0&pageSize=0', 1, fallback], ...(strict ? [] : negative),
         ['page=%2002%20&pageSize=015', 2, 15], ['page=2&pageSize=99999', 2, 500],
       ]) {
         assert.deepEqual(await request(query), { page, pageSize, total: 750 }, query)
@@ -283,7 +314,7 @@ for (const [source, ...methods] of listServices) {
       }
     })
 
-    test(label + ' 拒绝小数、杂字符、重复参数、数组和无效范围，拒绝时不查询', async () => {
+    test(label + ' 拒绝小数、杂字符、重复参数和数组，偏移溢出不查分页数据', async () => {
       const { calls, request } = listRequest(controller, handler)
       for (const field of ['page', 'pageSize']) {
         for (const suffix of ['=2.5', '=x', '=2x', '=1e309', '=9007199254740992', '=2&' + field + '=3', '[]=2', '[id]=2']) {
@@ -292,9 +323,60 @@ for (const [source, ...methods] of listServices) {
           assert.equal(calls.length, 0, query)
         }
       }
+      // 页码自身合法、偏移量溢出。门户会先读客户身份，不能进入对账单查询。
+      await assert.rejects(request('page=9007199254740991&pageSize=500'), invalidPageError)
+      assert.equal(calls.length, controller === 'portal/portal.controller' ? 1 : 0)
+      if (calls.length) assert.match(calls[0].sql, /^SELECT id, name FROM sale_customers/)
     })
   }
 }
+
+test('PDA 设备管理沿用兼容分页，有限整数归一、作用域和 SQL 取值保持一致', async () => {
+  // 对应 audit-remediation-pda.smoke.test.js 的 200 约定。设备管理有自己的整数转换规则。
+  const { request, calls } = listRequest('pda-devices/pda-devices.controller', 'list')
+  for (const [query, page, pageSize] of [
+    ['', 1, 20], ['page=1&pageSize=1000000', 1, 500], ['page=-2&pageSize=-1', 1, 1],
+    ['page=1.5&pageSize=2.5', 1, 2], ['page=2.9&pageSize=3.5', 2, 3],
+    ['page=Infinity&pageSize=Infinity', 1, 20], ['page=invalid&pageSize=invalid', 1, 20],
+    ['page=1&page=2&pageSize=2&pageSize=3', 1, 20], ['page=9007199254740992&pageSize=4', 1, 4],
+  ]) {
+    assert.deepEqual(await request(query + '&scopeWarehouseIds[]=8'), { page, pageSize, total: 750 }, query)
+    assert.equal(calls.length, 2)
+    for (const { params } of calls) assert.deepEqual(params.filter(Array.isArray), [[6, 7]])
+    assert.deepEqual(calls[0].params.slice(-2), [pageSize, (page - 1) * pageSize])
+  }
+  await assert.rejects(request('page=9007199254740991&pageSize=500'), invalidPageError)
+  assert.equal(calls.length, 0)
+})
+
+test('分页仅取页码和页长，列表和总数保留原仓库范围及业务筛选', async () => {
+  for (const [source, handler, expected] of [
+    ['credit-overrides/credit-overrides.controller', 'list', [6, 7]],
+    ['procurement/procurement.controller', 'list', [6, 7]],
+    ['logistics/logistics.controller', 'list', [6, 7]],
+    ['stock-outbound/stock-outbound.controller', 'list', [6]],
+    ['warehouse-tasks/warehouse-tasks.controller', 'listShortages', [6]],
+  ]) {
+    const { calls, request } = listRequest(source, handler, { warehouseId: 6 })
+    await request('page=2&pageSize=15&scopeWarehouseIds[]=8&warehouseIds[]=8&keyword=ABC')
+    const filtered = calls.filter(q => /LIMIT|AS total\b/.test(q.sql))
+    assert.equal(filtered.length, 2, source)
+    for (const { params } of filtered) {
+      const scopes = params.filter(Array.isArray)
+      assert.ok(scopes.length > 0 && params.includes('%ABC%'), source)
+      for (const scope of scopes) assert.deepEqual(scope, expected, source)
+    }
+  }
+})
+
+test('其他出库的 PDA 待处理队列仍用 100 条默认值和 200 条上限，保留设备仓交集', async () => {
+  const { request, calls } = listRequest('stock-outbound/stock-outbound.controller', 'pending', { warehouseId: 6 })
+  for (const [query, page, pageSize] of [['', 1, 100], ['page=2&pageSize=500', 2, 200]]) {
+    assert.deepEqual(await request(query), { page, pageSize, total: 750 })
+    assert.equal(calls.length, 2)
+    for (const { params } of calls) assert.deepEqual(params.filter(Array.isArray), [[6]])
+  }
+})
 
 test('普通分页不透传查询中的仓库授权，保留账号与 PDA 交集和显式筛选', async () => {
   const { calls, request } = listRequest('racks/racks.controller', 'list', { warehouseId: 6 })
