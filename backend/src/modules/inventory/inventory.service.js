@@ -131,6 +131,7 @@ async function getAvailabilityByProducts({ productIds, scopeWarehouseIds = null,
   let boundByPair = new Map()
   const earliestExpectedByPair = new Map()
   if (includeExpected && rows.length) {
+    const { beijingTodayYmd } = require('../../utils/backendTime')
     const pairs = rows.map(r => ({ productId: r.product_id, warehouseId: r.warehouse_id }))
     const exp = await getExpectedStock(pool, pairs)
     expByPair = exp.byPair
@@ -139,7 +140,7 @@ async function getAvailabilityByProducts({ productIds, scopeWarehouseIds = null,
       if (!(Number(item.burnable) > 0) || !item.expected_date) continue
       const key = `${Number(item.product_id)}:${Number(item.warehouse_id)}`
       const ymd = item.expected_date instanceof Date
-        ? `${item.expected_date.getFullYear()}-${String(item.expected_date.getMonth() + 1).padStart(2, '0')}-${String(item.expected_date.getDate()).padStart(2, '0')}`
+        ? beijingTodayYmd(item.expected_date)
         : String(item.expected_date).slice(0, 10)
       if (/^\d{4}-\d{2}-\d{2}$/.test(ymd) && (!earliestExpectedByPair.has(key) || ymd < earliestExpectedByPair.get(key))) {
         earliestExpectedByPair.set(key, ymd)

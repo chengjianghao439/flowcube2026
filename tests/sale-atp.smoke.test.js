@@ -75,6 +75,27 @@ async function main() {
     const [unreserved] = await dbQuery(pool, 'SELECT reserved_qty FROM sale_order_items WHERE id=?', [itemId])
     log.assert('失效预览零预占', Number(unreserved.reserved_qty) === 0, `reserved=${unreserved.reserved_qty}`)
 
+    // 只对本脚本的串行只读请求切换 Node 进程时区，数据库连接和业务日期仍为 +08:00。
+    const [poDay] = await dbQuery(pool, 'SELECT CAST(expected_date AS CHAR) AS ymd FROM purchase_orders WHERE id=?', [poId])
+    async function checkPreviewDate(bound) {
+      const saved = process.env.TZ
+      try {
+        for (const zone of ['Asia/Shanghai', 'UTC']) {
+          process.env.TZ = zone
+          const result = await http.get(`/api/sale/${saleId}/reserve-preview`, { token })
+          const line = result.data?.data?.items?.find(item => Number(item.itemId) === itemId)
+          const wh = line?.warehouses?.find(w => Number(w.warehouseId) === Number(ctx.warehouse.id))
+          const actual = bound ? line?.boundExpectedDate : wh?.earliestExpectedDate
+          log.assert(`${zone} ${bound ? '已绑定' : '可占'}采购交期和原始日期相同`,
+            result.ok && /^\d{4}-\d{2}-\d{2}$/.test(poDay.ymd) && actual === poDay.ymd,
+            `status=${result.status} expected=${poDay.ymd} actual=${actual}`)
+        }
+      } finally {
+        if (saved === undefined) delete process.env.TZ
+        else process.env.TZ = saved
+      }
+    }
+    await checkPreviewDate(false)
     const preview = await http.get(`/api/sale/${saleId}/reserve-preview`, { token })
     const expectedReserveFingerprint = preview.data?.data?.reserveFingerprint
     log.assert('★ 从正式预览读取占库依据', /^[a-f0-9]{64}$/.test(expectedReserveFingerprint ?? ''), `status=${preview.status}`)
@@ -95,6 +116,7 @@ async function main() {
       fItem && Number(fItem.expectedQty) === 5 && Number(fItem.physicalAvailable) === 0 && Number(fItem.expectedAvailable) === 0 && Number(fItem.boundQty) === 5 && /^\d{4}-\d{2}-\d{2}$/.test(fItem.boundExpectedDate || ''),
       JSON.stringify(fItem))
 
+    log.assert('履约与采购原日期相同', fItem?.boundExpectedDate === poDay.ymd)
     const [bind] = await dbQuery(pool,
       'SELECT COUNT(*) AS n FROM sale_order_expected_bindings WHERE purchase_order_id=? AND released_at IS NULL', [poId])
     log.assert('★ 超出现货部分已记录采购单绑定', Number(bind.n) > 0, `bindings=${bind.n}`)
@@ -111,6 +133,16 @@ async function main() {
     const [bind2] = await dbQuery(pool,
       'SELECT COUNT(*) AS n FROM sale_order_expected_bindings WHERE purchase_order_id=? AND released_at IS NULL', [poId])
     log.assert('★ 释放后绑定作废', Number(bind2.n) === 0, `bindings=${bind2.n}`)
+
+    // 已占满时不开放补占预览，单独建立部分绑定，核对交期后按原流程释放。
+    const partial = await http.post(reservePath, {
+      token, headers: { 'X-Request-Key': randomUUID() },
+      json: { items: [{ id: itemId, warehouseId: ctx.warehouse.id, warehouseName: ctx.warehouse.name, qty: 2 }] },
+    })
+    log.assert('部分占用在途量', partial.ok, `status=${partial.status}`)
+    await checkPreviewDate(true)
+    const clear = await http.post(`/api/sale/${saleId}/release`, { token, json: { items: [{ id: itemId, qty: 2 }] } })
+    log.assert('释放部分绑定后仍可取消采购', clear.ok, `status=${clear.status}`)
 
     const cx2 = await http.post(`/api/purchase/${poId}/cancel`, { token })
     log.assert('★ 解除绑定后采购单可取消', cx2.ok, `status=${cx2.status}`)

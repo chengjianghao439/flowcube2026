@@ -655,7 +655,7 @@ async function getReservePreview(id, scopeWarehouseIds = null) {
   )
   const boundByItemId = new Map(boundRows.map(row => {
     const dt = row.earliest_date instanceof Date
-      ? `${row.earliest_date.getFullYear()}-${String(row.earliest_date.getMonth() + 1).padStart(2, '0')}-${String(row.earliest_date.getDate()).padStart(2, '0')}`
+      ? beijingTodayYmd(row.earliest_date)
       : (row.earliest_date ? String(row.earliest_date).slice(0, 10) : null)
     return [Number(row.sale_order_item_id), { boundQty: Number(row.bound_qty || 0), boundExpectedDate: dt }]
   }))
