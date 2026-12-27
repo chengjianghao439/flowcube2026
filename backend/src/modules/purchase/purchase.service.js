@@ -21,6 +21,7 @@ const { PURCHASE_STATUS_NAME: STATUS } = require('../../constants/purchaseOrderS
 const { EFFECTIVE_ASSIGNED_QTY_SQL } = require('../inbound-tasks/inbound-tasks.short-receipt')
 const { assertPurchaseCloseReceipt } = require('./purchase.close-receipt')
 const { editHeadColumns, editFingerprint, assertEditBaseline } = require('./purchase.edit-baseline')
+const { unchangedDraftRows, lockOrderUnits } = require('./purchase.unit-guard')
 
 function receiptQuantityFields(row) {
   const ordered = Number(row.total_ordered_qty || 0), received = Number(row.total_received_qty || 0)
@@ -360,36 +361,42 @@ function purchaseLineKey({ productId, unit, entryUnit, quantity, entryQty, conve
     Number(entryQty ?? quantity), Number(conversionRate ?? 1), Number(unitPrice)])
 }
 
-async function preparePurchaseItems(conn, items, previous = []) {
+async function preparePurchaseItems(conn, items, previous = [], fromPlan = false) {
   if (!items.length) return []
   const ids = [...new Set(items.map(item => Number(item.productId)))].sort((a, b) => a - b)
   const [products] = await conn.query(
-    'SELECT id, is_active FROM product_items WHERE id IN (?) AND deleted_at IS NULL ORDER BY id FOR SHARE', [ids],
+    'SELECT id, is_active, name, unit, allow_decimal_qty FROM product_items WHERE id IN (?) AND deleted_at IS NULL ORDER BY id FOR SHARE', [ids],
   )
-  const activeById = new Map(products.map(p => [Number(p.id), Number(p.is_active) === 1]))
+  const byId = new Map(products.map(p => [Number(p.id), p]))
   const inactiveError = id => new AppError(`商品 ${id} 已停用，无法新增或变更采购明细`, 400)
   for (const id of ids) {
-    if (!activeById.has(id)) throw new AppError(`商品 ${id} 不存在`, 404)
-    if (!activeById.get(id) && !previous.length) throw inactiveError(id)
+    if (!byId.has(id)) throw new AppError(`商品 ${id} 不存在`, 404)
+    if (Number(byId.get(id).is_active) !== 1 && !previous.length) throw inactiveError(id)
   }
+  const retained = unchangedDraftRows(items, previous, byId, fromPlan)
   const remainingByLine = new Map()
   for (const row of previous) {
-    if (activeById.get(Number(row.product_id)) !== false) continue
+    const product = byId.get(Number(row.product_id))
+    if (!product || Number(product.is_active) === 1) continue
     const key = purchaseLineKey({
       productId: row.product_id, unit: row.unit, entryUnit: row.entry_unit, quantity: row.quantity,
       entryQty: row.entry_qty, conversionRate: row.conversion_rate, unitPrice: row.unit_price,
     })
     remainingByLine.set(key, (remainingByLine.get(key) || 0) + 1)
   }
-  const folded = await foldEntryItems(conn, items)
-  return folded.map(item => {
-    if (!activeById.get(Number(item.productId))) {
+  const toFold = retained.size ? items.filter((_, index) => !retained.has(index)) : items
+  const folded = await foldEntryItems(conn, toFold)
+  let next = 0
+  return items.map((_, index) => {
+    const original = retained.get(index)
+    const item = original ?? folded[next++]
+    if (Number(byId.get(Number(item.productId)).is_active) !== 1) {
       const key = purchaseLineKey(item)
       const left = remainingByLine.get(key) || 0
       if (!left) throw inactiveError(item.productId)
       remainingByLine.set(key, left - 1)
     }
-    return { ...item, amount: cash.cashNumber(cash.productCents(item.quantity, item.unitPrice)) }
+    return original ?? { ...item, amount: cash.cashNumber(cash.productCents(item.quantity, item.unitPrice)) }
   })
 }
 
@@ -413,7 +420,7 @@ async function createWithinTransaction(conn, { supplierId, supplierName, warehou
   const resolvedSupplierName = supplierRow.name || supplierName
   const resolvedWarehouseName = warehouseRow.name || warehouseName
   const orderNo = await genOrderNo(conn)
-  const folded = await preparePurchaseItems(conn, items)
+  const folded = await preparePurchaseItems(conn, items, [], sourcePlanId != null)
   const total=cash.cashNumber(cash.sumCashCents(folded.map(i=>i.amount)))
   const taxIncludedFlag = taxIncluded ? 1 : 0
   const normalizedTaxRate = taxIncludedFlag ? Math.max(0, Math.min(1, Number(taxRate) || 0)) : 0
@@ -688,10 +695,7 @@ async function confirm(id, operator, scopeWarehouseIds = null) {
     const orderRow = await lockStatusRow(conn, { table: 'purchase_orders', id, columns: 'id, status, warehouse_id, total_amount, operator_id', entityName: '采购单' })
     assertInScope(scopeWarehouseIds, orderRow.warehouse_id, '采购单')
     const rule = assertStatusAction('purchase', 'confirm', orderRow.status)
-    const [itemPrices] = await conn.query(
-      'SELECT product_name, unit_price FROM purchase_order_items WHERE order_id = ?',
-      [id],
-    )
+    const itemPrices = await lockOrderUnits(conn, id)
     if (!itemPrices.length) throw new AppError('采购单无明细，无法提交', 400)
     const zeroItems = itemPrices.filter(i => !(Number(i.unit_price) > 0))
     if (zeroItems.length) {
@@ -806,6 +810,7 @@ async function approve(id, operator, scopeWarehouseIds = null) {
     assertInScope(scopeWarehouseIds, orderRow.warehouse_id, '采购单')
     const rule = assertStatusAction('purchase', 'approve', orderRow.status)
     await assertNotSelfApproval(orderRow.operator_id, operator?.userId, '不能审批自己提交的采购单，请由他人审批')
+    await lockOrderUnits(conn, id)
     await conn.query(
       'UPDATE purchase_orders SET approved_by=?, approved_by_name=?, approved_at=NOW(), reject_reason=NULL WHERE id=?',
       [operator?.userId ?? null, operator?.realName ?? null, id],

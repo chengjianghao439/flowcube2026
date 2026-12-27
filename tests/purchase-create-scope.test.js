@@ -13,6 +13,8 @@ function load(relative, deps, transform = source => source) {
     if(name==='../../utils/cashMoney')return require('../backend/src/utils/cashMoney')
     if(name==='./purchase.cash-money')return require('../backend/src/modules/purchase/purchase.cash-money')
     if(name==='./purchase.edit-baseline')return require('../backend/src/modules/purchase/purchase.edit-baseline')
+    if (name === '../purchase/purchase.price-history') return require('../backend/src/modules/purchase/purchase.price-history')
+    if (name === './purchase.unit-guard') return require('../backend/src/modules/purchase/purchase.unit-guard')
     throw Error(`未 stub 依赖 ${name}`)
   } }, { filename })
   return module.exports
@@ -470,4 +472,22 @@ test('反向验证：移除实际采购回执范围门，既定403断言会自�
   await assert.rejects(async () => {
     await assert.rejects(mutant.assertPurchaseCreateReceipt(f.db, successReceipt, [9], { matchedAction: 'purchase.create' }), e => e.statusCode === 403)
   }, e => e.code === 'ERR_ASSERTION' && /Missing expected rejection/.test(e.message))
+})
+
+test('采购新建、计划转单在锁内复核商品基本单位，旧回执仍可读取', async () => {
+  const products = [{ id: 5, unit: '包', is_active: 1 }]
+  for (const plan of [false, true]) {
+    const f = fixture({ products })
+    const input = { ...body, scopeWarehouseIds: [8] }
+    const write = plan ? f.service.createWithinTransaction(f.conn, { ...input, sourcePlanId: 7 }) : f.service.create(input)
+    await assert.rejects(write, { statusCode: 409, code: plan ? 'PROCUREMENT_BASE_UNIT_CHANGED' : 'PURCHASE_BASE_UNIT_CHANGED' })
+    const checks = f.queries.filter(q => q.sql.includes('FROM product_items'))
+    assert.equal(checks.length, 1)
+    assert.match(checks[0].sql, /\bunit\b.*FOR SHARE/)
+    assert.ok(!f.events.some(e => ['head', 'item', 'receipt', 'commit'].includes(e)))
+    if (!plan) assert.deepEqual(f.events.slice(-2), ['rollback', 'release'])
+  }
+  const replay = fixture({ products, replay: true })
+  assert.equal((await replay.service.create({ ...body, scopeWarehouseIds: [8] })).id, 81)
+  assert.ok(!replay.queries.some(q => q.sql.includes('FROM product_items')))
 })

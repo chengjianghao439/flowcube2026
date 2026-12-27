@@ -105,6 +105,7 @@ function convertFixture({ sourceWarehouse = 8, poWarehouse = 8, missingSource = 
   const svc = load('modules/procurement/procurement.service.js', {
     '../../config/db': { pool: { async getConnection() { return conn } } }, '../../utils/AppError': AppError, '../../utils/warehouseScope': scope, '../../utils/statusTransition': {}, '../../constants/documentStatusRules': {},
     '../../utils/operationRequest': { async beginOperationRequest() { events.push('request'); return { id: 31, replay: true, responseData: original } } }, '../../utils/codeGenerator': {}, '../inventory/inventory.procurement': {}, '../purchase/purchase.service': {},
+    '../purchase/purchase.price-history': { purchaseEntryQuote() { assert.fail('原有计划状态检查及回放不应折算新报价') } },
     './procurement.planning': { async lockPlanning() { events.push('planning') } }, '../../utils/backendTime': {}, './procurement.policies': {}, '../../utils/pagination': {}, '../../utils/qtyPrecision': {}, './procurement.convert-receipt': helper,
   })
   return { svc, conn, helper, calls, params, events }

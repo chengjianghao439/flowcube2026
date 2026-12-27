@@ -16,6 +16,7 @@ function load(file, deps) {
     if(name==='../purchase/purchase.cash-money'||name==='./purchase.cash-money')return require('../backend/src/modules/purchase/purchase.cash-money')
     if(name==='../../utils/cashMoney')return require('../backend/src/utils/cashMoney')
     if(name==='./purchase.edit-baseline')return require('../backend/src/modules/purchase/purchase.edit-baseline')
+    if (name === './purchase.unit-guard') return require('../backend/src/modules/purchase/purchase.unit-guard')
     unknown.push(`require ${file}: ${name}`); throw Error(`Unstubbed require ${file}: ${name}`)
   } }, { filename })
   return module.exports
@@ -932,4 +933,56 @@ test('隔离库的只读查询使用外层同级快照和独立保存点，保�
   await beginFixture('READ COMMITTED')
   await assert.rejects(withReadSnapshot(pool, db => db.query(sql, [71])), /REPEATABLE READ/)
   assert.deepEqual(calls.slice(beforeRC), ['SET TRANSACTION ISOLATION LEVEL READ COMMITTED', 'outer begin'])
+})
+
+test('原基本单位已变，旧草稿只保留逐笔可核实的原行。换算快照不被现行换算覆盖', async () => {
+  const before = { ...originalItem, product_code: 'P5', product_name: '合成商品', conversion_rate: 8, quantity: 16, unit_price: 0.61725, amount: 9.88 }
+  const products = [{ id: 5, name: '合成商品', is_active: 1, unit: '包' }]
+  const f = draftProductFixture(products, [before])
+  const saved = await f.edit([draftLine], { remark: '只改整单备注' })
+  assert.deepEqual(Array.from(saved.items, i => [i.unit, i.entryUnit, i.quantity, i.conversionRate, i.unitPrice, i.amount]),
+    [['个', '箱', 16, 8, 0.61725, 9.88]])
+  for (const change of [{ quantity: 3 }, { unitPrice: 4.9381 }, { unit: '件' }, { remark: '改原行' },
+    { spec: '改规格' }, { productCode: 'P6' }, { productName: '改名' }, { entryUnit: '个' }, null]) {
+    const dup = draftProductFixture(products, [before])
+    await assert.rejects(dup.edit(change ? [{ ...draftLine, ...change }] : [draftLine, draftLine]),
+      { statusCode: 409, code: 'PURCHASE_BASE_UNIT_CHANGED' })
+    assert.deepEqual(dup.writes, [])
+  }
+  const selected = draftProductFixture(products, [before])
+  const current = await selected.edit([{ ...draftLine, unit: '包', entryUnit: '包' }])
+  assert.equal(current.items[0].unit, '包')
+  assert.equal(current.items[0].quantity, 2)
+})
+
+test('基本单位变化后，箱价相差 0.0001 元也可能折成相同八位基本价，不得误报改价成功', async () => {
+  const row = { ...originalItem, product_code: 'P5', product_name: '合成商品', quantity: 100000, entry_qty: 1,
+    conversion_rate: 100000, unit_price: '0.00009500', amount: 9.50 }
+  const products = [{ id: 5, name: '合成商品', is_active: 1, unit: '包' }]
+  const f = draftProductFixture(products, [row])
+  await assert.rejects(f.edit([{ ...draftLine, quantity: 1, unitPrice: 9.5001 }]),
+    { code: 'PURCHASE_BASE_UNIT_CHANGED', statusCode: 409 })
+  assert.deepEqual(f.writes, [])
+  const original = await f.edit([{ ...draftLine, quantity: 1, unitPrice: 9.50 }], { remark: '仅整单备注' })
+  assert.equal(original.items[0].amount, 9.50)
+})
+
+test('采购提交锁单验仓后核当前基本单位，不能用旧快照送审或免审', async () => {
+  for (const threshold of ['0', '100']) {
+    const f = approvalFixture({ threshold })
+    const query = f.conn.query
+    let checked = false
+    f.conn.query = async (sql, args) => {
+      if (sql.includes('FROM purchase_order_items')) {
+        assert.match(sql, /JOIN product_items .*FOR SHARE/s)
+        checked = true
+        return [[{ unit_price: 1, unit: '件', current_unit: '包' }]]
+      }
+      return query(sql, args)
+    }
+    await assert.rejects(f.purchase.confirm(10, operator, [8]), { code: 'PURCHASE_BASE_UNIT_CHANGED', statusCode: 409 })
+    assert.equal(checked, true)
+    assert.deepEqual(f.changes, [])
+    assert.deepEqual(f.events, ['begin:RR', 'PO:X', 'rollback', 'release'])
+  }
 })

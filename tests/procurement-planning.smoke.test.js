@@ -283,3 +283,47 @@ test('备货计划从当前基本单位可核实的已下单、完成报价取�
   assert.deepEqual(history.map(r => [r.baseUnitPrice, r.conversionVerified]), [[62, false], [52, false], [10, true]])
   assert.deepEqual(await findSupplierPriceHistory({ supplierId, productId: pendingOnly }), [])
 })
+
+test('旧基本单位阻止本次所有选中行转单，排除问题行后保留成功回放，待审单允许驳回', async () => {
+  const code = 'UX' + crypto.randomBytes(5).toString('hex')
+  const w = await insert('INSERT INTO inventory_warehouses(code,name) VALUES(?,?)', [code, code])
+  const operator = { userId: 1, realName: '合成采购', roleId: 1, warehouseIds: [w] }
+  const options = { scopeWarehouseIds: [w], operator }
+  const sale = await insert('INSERT INTO sale_orders(order_no,customer_id,customer_name,warehouse_id,warehouse_name,operator_id,operator_name) VALUES(?,1,?,?,?,1,?)',
+    [code, code, w, code, code])
+  for (const suffix of ['A', 'B']) {
+    const name = code + suffix
+    const supplier = await insert('INSERT INTO supply_suppliers(code,name) VALUES(?,?)', [name, name])
+    const product = await insert("INSERT INTO product_items(code,name,unit,supplier_id,cost_price) VALUES(?,?,'件',?,10)", [name, name, supplier])
+    await insert("INSERT INTO sale_order_items(order_id,product_id,product_code,product_name,unit,quantity,warehouse_id) VALUES(?,?,?,?,'件',10,?)", [sale, product, name, name, w])
+  }
+  const { id } = await plan.generatePlan({ ...options, requestKey: code + '-plan' })
+  const { items } = await plan.getPlan(id, [w])
+  assert.equal(items.length, 2)
+  const [keep, stale] = items.sort((a, b) => a.id - b.id)
+  const input = { ...options, itemIds: items.map(r => r.id), requestKey: code + '-both' }
+  const pending = await insert(`INSERT INTO purchase_orders(order_no,supplier_id,supplier_name,warehouse_id,warehouse_name,status,operator_id,operator_name,total_amount,need_approval)
+    VALUES(?,?,?,?,?,5,1,?,100,1)`, [code + '-old', stale.supplierId, code, w, code, code])
+  await insert("INSERT INTO purchase_order_items(order_id,product_id,product_code,product_name,unit,quantity,unit_price,amount) VALUES(?,?,?,?,'件',10,10,100)",
+    [pending, stale.productId, code, code])
+  const rename = productId => pool.query("UPDATE product_items SET unit='包' WHERE id=? AND unit='件'", [productId])
+  // 待审批订单在供给测算中已占 10 件，按原规则同步增加需求，单独验证单位变化。
+  await pool.query('UPDATE sale_order_items SET quantity=20 WHERE order_id=? AND product_id=?', [sale, stale.productId])
+  await rename(stale.productId)
+  await assert.rejects(plan.convert(id, input), { code: 'PROCUREMENT_BASE_UNIT_CHANGED', statusCode: 409 })
+  const [[orders]] = await pool.query('SELECT COUNT(*) n FROM purchase_orders WHERE source_plan_id=?', [id])
+  const [[lines]] = await pool.query('SELECT COUNT(*) n FROM procurement_plan_items WHERE plan_id=? AND status=1 AND purchase_order_id IS NULL', [id])
+  assert.equal(Number(orders.n), 0)
+  assert.equal(Number(lines.n), 2)
+  const valid = { ...input, itemIds: [keep.id], requestKey: code + '-one' }
+  const result = await plan.convert(id, valid)
+  assert.equal(result.createdOrders.length, 1)
+  await rename(keep.productId)
+  assert.deepEqual((await plan.convert(id, valid)).createdOrders, result.createdOrders)
+  const draft = result.createdOrders[0].purchaseOrderId
+  await assert.rejects(purchase.confirm(draft, operator, [w]), { code: 'PURCHASE_BASE_UNIT_CHANGED', statusCode: 409 })
+  const reviewer = { ...operator, userId: 2, realName: '合成审批' }
+  await assert.rejects(purchase.approve(pending, reviewer, [w]), { code: 'PURCHASE_BASE_UNIT_CHANGED', statusCode: 409 })
+  assert.equal((await purchase.reject(pending, { reason: '核实单位' }, reviewer, [w])).status, 1)
+  await purchase.cancel(draft, operator, [w])
+})
