@@ -361,8 +361,8 @@ function FormView({ tabPath, tabKey, handling }: { tabPath: string; tabKey: stri
       setItems(nextItems)
       if (handling) toast.success('已载入原采购单，请明确选择对应的可退行')
       else if (!returnableSourceItems.length) toast.warning('该原单已无剩余可退数量')
-      else if (!autoFillItems) toast.success(`已关联原采购单 ${source.orderNo}，请点击「添加商品」选择退货明细`)
-      else toast.success('已载入原单真实明细与成交价')
+      // 手选原单时，空明细已有选货指引，不再用上一步提示覆盖商品选择框。
+      else if (autoFillItems) toast.success('已载入原单真实明细与成交价')
     } catch (e) { if (mounted.current && serial === sourceSerial.current && (!handling || handlingCurrent())) setSourceError(e instanceof Error ? e.message : '来源读取失败，输入已保留') }
     finally { if (mounted.current && serial === sourceSerial.current && (!handling || handlingCurrent())) setLoadingSource(false) }
   }

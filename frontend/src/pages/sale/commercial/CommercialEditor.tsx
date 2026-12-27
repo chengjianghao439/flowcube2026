@@ -56,6 +56,11 @@ import { CommercialItemIdentity } from './CommercialItemIdentity'
 import { componentDisplayQuantity, SALE_KIT_TABLE_CLASSES } from './commercialPresentation'
 
 type DisplayRow = { row: CommercialDraftRow; key: string; component?: CommercialComponent }
+
+function entryDisabled(row: CommercialDraftRow, field: 'quantity' | 'price') {
+  return (row.input.kind === 'ordinary' && row.unit !== row.baseUnit) || (field === 'quantity' && !row.packagingExpressible)
+}
+
 export default function CommercialEditor({
   order,
   owner,
@@ -285,9 +290,10 @@ export default function CommercialEditor({
       const currentField = input.closest<HTMLElement>('[data-entry-field]')?.dataset.entryField
       const matched = currentField && /^item-(.+)-(quantity|price)$/.exec(currentField)
       if (matched) {
-        const [, lineKey, kind] = matched
+        const lineKey = matched[1]
+        const kind = matched[2] === 'quantity' ? 'quantity' : 'price'
         const colFields = rows
-          .filter(r => kind === 'price' || r.packagingExpressible)
+          .filter(r => !entryDisabled(r, kind))
           .map(r => `item-${r.input.lineKey}-${kind}`)
         const colIdx = colFields.indexOf(`item-${lineKey}-${kind}`)
         const nextTarget = colIdx >= 0 ? colFields[colIdx + (event.key === 'ArrowUp' ? -1 : 1)] : undefined
@@ -303,9 +309,9 @@ export default function CommercialEditor({
     const outside = [...(entryRef.current?.querySelectorAll<HTMLInputElement>('input[data-entry-input]:not(:disabled)') ?? [])].filter(element => !table.contains(element) && !element.closest('[hidden]'))
     const before = outside.filter(element => element.compareDocumentPosition(table) & Node.DOCUMENT_POSITION_FOLLOWING)
     const after = outside.filter(element => !before.includes(element))
-    const fields: (HTMLInputElement | string)[] = [...before, ...rows.flatMap(row => [
-      ...(row.packagingExpressible ? [`item-${row.input.lineKey}-quantity`] : []), `item-${row.input.lineKey}-price`,
-    ]), ...after]
+    const fields: (HTMLInputElement | string)[] = [...before, ...rows.flatMap(row =>
+      (['quantity', 'price'] as const).filter(kind => !entryDisabled(row, kind)).map(kind => `item-${row.input.lineKey}-${kind}`)
+    ), ...after]
     const current = table.contains(input) ? input.closest<HTMLElement>('[data-entry-field]')?.dataset.entryField : input
     const index = fields.findIndex(field => field === current)
     if (index < 0) { handleEntryKeyDown(event); return }
@@ -481,7 +487,7 @@ export default function CommercialEditor({
             step={integerQuantity ? 1 : 0.01}
             min={integerQuantity ? 1 : 0.01}
             value={row.quantity}
-            disabled={!row.packagingExpressible || (row.input.kind === 'ordinary' && row.unit !== row.baseUnit)}
+            disabled={entryDisabled(row, 'quantity')}
             onChange={(e) => update(row.input.lineKey, { quantity: e.target.value })}
             className="ml-auto h-9 w-full max-w-24 text-right tabular-nums"
           />
@@ -511,7 +517,7 @@ export default function CommercialEditor({
             aria-invalid={!!priceError}
             aria-describedby={priceError ? priceErrorId : undefined}
             ref={input => consumePendingFocus(`item-${row.input.lineKey}-price`, input)}
-            disabled={row.input.kind === 'ordinary' && row.unit !== row.baseUnit}
+            disabled={entryDisabled(row, 'price')}
             aria-label={`${row.name}成交单价`}
             type="number"
             step="0.0001"
