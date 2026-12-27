@@ -10,10 +10,10 @@ const { splitSqlStatements } = require('../backend/src/database/sqlStatements')
 const filename = '086_add_missing_indexes.sql'
 const migrationSource = path.resolve(__dirname, '../backend/src/database/migrate.js')
 
-function loadMigrator() {
+function loadMigrator(file = filename) {
   const module = { exports: {} }
   const mocks = {
-    fs: { readdirSync: () => [filename], readFileSync: () => 'ALTER TABLE fixture ADD INDEX idx_fixture (id);' },
+    fs: { readdirSync: () => [file], readFileSync: () => 'ALTER TABLE fixture ADD INDEX idx_fixture (id);' },
     path, 'mysql2/promise': {}, './sqlStatements': { splitSqlStatements }, '../config/env': { env: {} },
   }
   vm.runInNewContext(fs.readFileSync(migrationSource, 'utf8'), {
@@ -96,4 +96,77 @@ test('a durable receipt permits cleanup of the stale attempt without applying th
   f.state.applied = true
   await loadMigrator()({ connection: f.connect() })
   assert.equal(f.state.marker, null)
+})
+
+const remarkFile = '359_container_merge_remark_capacity.sql'
+
+function remarkGuardFixture(value) {
+  const f = fixture()
+  const connection = f.connect()
+  const execute = connection.query.bind(connection)
+  const calls = []
+  connection.query = async (sql, params) => {
+    calls.push(sql)
+    if (/FROM information_schema\.COLUMNS/i.test(sql)) {
+      assert.match(sql, /^\s*SELECT COUNT\(\*\) AS lossyComments/)
+      assert.match(sql, /TABLE_SCHEMA = DATABASE\(\) AND COLUMN_NAME = 'remark'/)
+      assert.match(sql, /TABLE_NAME = 'inventory_containers' AND CHARACTER_MAXIMUM_LENGTH = 200\s+AND COLUMN_COMMENT = '' AND OCTET_LENGTH\(COLUMN_COMMENT\) <> 0/)
+      assert.match(sql, /TABLE_NAME = 'inventory_logs' AND CHARACTER_MAXIMUM_LENGTH = 500\s+AND COLUMN_COMMENT = '备注' AND CAST\(COLUMN_COMMENT AS BINARY\) <> CAST\('备注' AS BINARY\)/)
+      if (value instanceof Error) throw value
+      return [value === undefined ? [] : [{ lossyComments: value }]]
+    }
+    return execute(sql, params)
+  }
+  return { ...f, connection, calls, at: fragment => calls.findIndex(sql => sql.includes(fragment)) }
+}
+
+test('359 在迁移锁内检查注释，计数明确为零才登记尝试、执行并记录成功', async () => {
+  for (const zero of [0, '0']) {
+    const f = remarkGuardFixture(zero)
+    const run = loadMigrator(remarkFile)
+    await run({ connection: f.connection })
+    const order = ['GET_LOCK(', 'SELECT id FROM db_migrations', 'AS lossyComments',
+      'INSERT INTO db_migration_attempts', 'ALTER TABLE fixture', 'INSERT INTO db_migrations', 'RELEASE_LOCK(']
+    const positions = order.map(f.at)
+    assert.ok(positions.every((v, i) => v >= 0 && (i === 0 || positions[i - 1] < v)))
+    assert.equal(f.state.applied, true)
+    assert.equal(f.state.marker, null)
+    await run({ connection: f.connection })
+    assert.equal(f.calls.filter(sql => sql.includes('AS lossyComments')).length, 1)
+    assert.equal(f.calls.filter(sql => sql.includes('ALTER TABLE fixture')).length, 1)
+  }
+})
+
+test('359 注释可能被改写或查询结果不明确时保留原状，并释放迁移锁', async () => {
+  const queryError = new Error('读取列定义失败')
+  for (const value of [1, '1', 2, null, undefined, '', queryError]) {
+    const f = remarkGuardFixture(value)
+    await assert.rejects(loadMigrator(remarkFile)({ connection: f.connection }),
+      error => value === queryError ? error === queryError :
+        error.code === 'MIGRATION_PREFLIGHT_FAILED' && /359.*注释/.test(error.message))
+    assert.equal(f.at('INSERT INTO db_migration_attempts'), -1)
+    assert.equal(f.at('ALTER TABLE fixture'), -1)
+    assert.equal(f.at('INSERT INTO db_migrations'), -1)
+    assert.equal(f.state.marker, null)
+    assert.equal(f.state.applied, false)
+    assert.ok(f.at('RELEASE_LOCK(') > f.at('AS lossyComments') && f.at('AS lossyComments') >= 0)
+  }
+})
+
+test('359 的既有尝试标记先按原恢复流程处理，其他迁移不触发注释判断', async () => {
+  for (const applied of [false, true]) {
+    const f = remarkGuardFixture(1)
+    f.state.marker = remarkFile
+    f.state.applied = applied
+    const task = loadMigrator(remarkFile)({ connection: f.connection })
+    if (applied) await task
+    else await assert.rejects(task, { code: 'MIGRATION_ATTEMPT_UNRECONCILED' })
+    assert.equal(f.state.marker, applied ? null : remarkFile)
+    assert.equal(f.at('AS lossyComments'), -1)
+    assert.equal(f.at('ALTER TABLE fixture'), -1)
+  }
+  const f = remarkGuardFixture(1)
+  await loadMigrator()({ connection: f.connection })
+  assert.equal(f.at('AS lossyComments'), -1)
+  assert.equal(f.state.applied, true)
 })
