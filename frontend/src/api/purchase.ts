@@ -51,6 +51,6 @@ export const getSupplierPriceHistoryApi = (
   limit = 1,
   signal?: AbortSignal,
 ) => client.get<SupplierPurchasePriceHistoryItem[]>('/purchase/supplier-price-history', {
-  params: { supplierId, productId, limit },
+  params: { supplierId, productId, limit, quoteEvidence: 1 },
   signal,
 })

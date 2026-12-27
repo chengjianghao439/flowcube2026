@@ -17,5 +17,14 @@ const reject = async(req,res,next)=>{ try{const r=await svc.reject(+req.params.i
 const cancel = async(req,res,next)=>{ try{await svc.cancel(+req.params.id, getOperatorFromRequest(req),req.user?.warehouseIds??null,{canSale:canViewSale(req)});return successResponse(res,null,'已取消')}catch(e){next(e)} }
 const close  = async(req,res,next)=>{ try{const data=await svc.closeRemaining(+req.params.id, getOperatorFromRequest(req),req.user?.warehouseIds??null,{requestKey:req.get('X-Request-Key'),canSale:canViewSale(req)});return successResponse(res,data,'已明确结束剩余采购，未收部分不再收货')}catch(e){next(e)} }
 const updateExpectedDate = async(req,res,next)=>{ try{const data=await svc.updateExpectedDate(+req.params.id, req.body.expectedDate, getOperatorFromRequest(req), req.user?.warehouseIds??null, { reason: req.body.reason || '', requestKey: extractRequestKey(req) });return successResponse(res,data,'预计到货日已更新')}catch(e){next(e)} }
-const supplierPriceHistory = async(req,res,next)=>{ try{return successResponse(res,await findSupplierPriceHistory({supplierId:req.query.supplierId,productId:req.query.productId,limit:req.query.limit,scopeWarehouseIds:req.user?.warehouseIds??null}),'查询成功')}catch(e){next(e)} }
+const supplierPriceHistory = async (req, res, next) => {
+  try {
+    const { supplierId, productId, limit, quoteEvidence } = req.query
+    const rows = await findSupplierPriceHistory({
+      supplierId, productId, limit, scopeWarehouseIds: req.user?.warehouseIds ?? null,
+      legacyOnly: quoteEvidence !== '1',
+    })
+    return successResponse(res, rows, '查询成功')
+  } catch (e) { next(e) }
+}
 module.exports = { list, detail, create, update, confirm, withdrawConfirm, approve, reject, cancel, close, updateExpectedDate, supplierPriceHistory }

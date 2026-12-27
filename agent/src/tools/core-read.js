@@ -702,7 +702,7 @@ export function createCoreReadTools(registry) {
       domain: 'analytics',
       tier: 'core',
       riskTier: 'R0',
-      description: '查询经营报表与画像：sale_trade（销售统计与客户分布）、purchase_trade（采购统计与供应商分布）、profit_analysis（毛利/利润/库存价值/滞销商品）、purchase_price_trend（商品采购月度均价波动）、supplier_price_history（供应商历史成交价）、customer_profile（客户交易画像与共享备注）、supplier_profile（供应商画像与交期/备注）、dashboard_briefing（当日经营简报汇总）。',
+      description: '查询经营报表与画像：sale_trade（销售统计与客户分布）、purchase_trade（采购统计与供应商分布）、profit_analysis（毛利/利润/库存价值/滞销商品）、purchase_price_trend（商品采购月度均价波动）、supplier_price_history（供应商历史采购价，conversionVerified 非真时仅供核对，不能将占位零价当成交价。unitPrice 为按历史基本价及原单位折算的参考价）、customer_profile（客户交易画像与共享备注）、supplier_profile（供应商画像与交期/备注）、dashboard_briefing（当日经营简报汇总）。',
       parameters: {
         type: 'object',
         properties: {
@@ -738,7 +738,7 @@ export function createCoreReadTools(registry) {
           return { action, data: await client.get(`/api/reports/purchase-price-trend?${qs({ productId, startDate, endDate })}`), asOf: new Date().toISOString() };
         }
         if (action === 'supplier_price_history') {
-          return { action, data: await client.get(`/api/purchase/supplier-price-history?${qs({ supplierId, productId, limit: Math.min(Number(limit) || 5, 20) })}`), asOf: new Date().toISOString() };
+          return { action, data: await client.get(`/api/purchase/supplier-price-history?${qs({ supplierId, productId, limit: Math.min(Number(limit) || 5, 20), quoteEvidence: 1 })}`), asOf: new Date().toISOString() };
         }
         if (action === 'customer_profile') {
           if (!customerId) throw new Error('customer_profile 需要提供 customerId');

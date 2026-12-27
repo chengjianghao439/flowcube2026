@@ -27,7 +27,8 @@ export async function loadOrderProduct(client, productId) {
   }
   const flag = Object.hasOwn(product, 'allowDecimalQty') ? product.allowDecimalQty : product.allow_decimal_qty;
   // 与 products.service 和 qtyPrecision 的显式 NULL 兼容。无字段时不擅自放开小数。
-  return { ...product, unit: product.unit || '个', allowDecimalQty: flag === null || Number(flag) === 1 };
+  // 兼容展示的默认单位不能作为采购历史报价的匹配依据。
+  return { ...product, detailUnit: product.unit, unit: product.unit || '个', allowDecimalQty: flag === null || Number(flag) === 1 };
 }
 
 // 创建必须取得可核对的原单 ID。占库修改已有订单，成功时允许返回空 data。
