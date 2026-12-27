@@ -70,6 +70,10 @@ describe('SaleSourceOrderFinder', () => {
       undefined,
     )
     expect(document.body.textContent).toContain('客户：客户1')
+    expect(document.body.textContent).toContain('订单仓库')
+    expect(document.body.textContent).toContain('全单可退项')
+    expect(document.body.textContent).not.toContain('出库仓库')
+    expect(row(1)?.textContent).toContain('一号示范仓')
     expect(document.body.textContent).toContain('SO202612220001')
     expect(document.body.textContent).toContain('2 项')
     expect(document.body.textContent).toContain('共 2 个销售单')

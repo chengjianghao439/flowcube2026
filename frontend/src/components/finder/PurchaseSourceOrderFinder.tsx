@@ -26,10 +26,10 @@ type Row = PurchaseReturnSourceOrderOption & Record<string, unknown>
 
 const COLUMNS: FinderColumn<Row>[] = [
   { key: 'orderNo', title: '采购单号', width: 152, render: value => <span className="font-mono text-xs font-medium text-foreground">{value != null && value !== '' ? String(value) : '—'}</span> },
-  { key: 'supplierName', title: '供应商', width: 210, render: value => <span className="font-medium text-foreground">{value != null && value !== '' ? String(value) : '—'}</span> },
+  { key: 'supplierName', title: '供应商', width: 190, render: value => <span className="font-medium text-foreground">{value != null && value !== '' ? String(value) : '—'}</span> },
   { key: 'warehouseName', title: '入库仓库', width: 120, render: value => <span className="text-muted-foreground">{value != null && value !== '' ? String(value) : '—'}</span> },
   { key: 'returnableLineCount', title: '可退项', width: 76, align: 'right', render: value => <span className="tabular-nums text-muted-foreground">{Number(value || 0)} 项</span> },
-  { key: 'createdAt', title: '下单日期', width: 104, render: value => <span className="tabular-nums text-muted-foreground">{formatDisplayDate(value)}</span> },
+  { key: 'createdAt', title: '下单日期', width: 124, render: value => <span className="tabular-nums text-muted-foreground">{formatDisplayDate(value)}</span> },
 ]
 
 export function PurchaseSourceOrderFinder({
