@@ -4,7 +4,7 @@ const AppError = require('../../utils/AppError')
 
 // 系统商品标签印的是编码，P 开头的编码未必等于商品主键。
 // 一行同时命中自身编码与条码仍只算一个商品，停用档案不能从歧义判断中消失。
-async function findProductForScan(db, code) {
+async function findExactProductForScan(db, code) {
   const [matches] = await db.query(
     `SELECT id, code, name, barcode, unit, article_number, spec, color, is_active
        FROM product_items
@@ -15,9 +15,14 @@ async function findProductForScan(db, code) {
   if (matches.length > 1) {
     throw new AppError('该编码或条码对应多个商品，请核对商品档案后重试', 409, 'PRODUCT_BARCODE_AMBIGUOUS')
   }
-  if (matches.length) return matches[0]
+  return matches[0] || null
+}
 
-  const legacy = /^(?:P|PRD)(\d+)$/i.exec(code)
+async function findProductForScan(db, code, { allowBareId = false } = {}) {
+  const exact = await findExactProductForScan(db, code)
+  if (exact) return exact
+
+  const legacy = /^(?:P|PRD)(\d+)$/i.exec(code) || (allowBareId && /^([1-9]\d*)$/.exec(code))
   if (!legacy || !Number.isSafeInteger(Number(legacy[1]))) return null
   const [[row]] = await db.query(
     `SELECT id, code, name, barcode, unit, article_number, spec, color, is_active
@@ -27,4 +32,4 @@ async function findProductForScan(db, code) {
   return row || null
 }
 
-module.exports = { findProductForScan }
+module.exports = { findExactProductForScan, findProductForScan }

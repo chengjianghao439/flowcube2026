@@ -7,6 +7,7 @@ const { generateDailyCode } = require('../../utils/codeGenerator')
 const { lockStatusRow, compareAndSetStatus } = require('../../utils/statusTransition')
 const { beginResourceOperationRequest, completeOperationRequest } = require('../../utils/operationRequest')
 const { assertInScope } = require('../../utils/warehouseScope')
+const { findExactProductForScan } = require('../products/products.scan')
 const { queueReturnLabels } = require('./return-tasks.labels')
 const { receiveIntent, checkIntent, putawayIntent } = require('./return-tasks.intent')
 
@@ -982,6 +983,51 @@ function fmtItem(row) {
   }
 }
 
+// 收货和质检仅能选择本单商品。精确标签在单外时不得改按本单货号或旧编号选货。
+async function findProductForTask(taskId, barcode, phase, { pdaWarehouseId = null, scopeWarehouseIds = null } = {}) {
+  const [[task]] = await pool.query(
+    'SELECT id, warehouse_id, return_type, submitted_at, status FROM return_tasks WHERE id = ? AND deleted_at IS NULL',
+    [taskId],
+  )
+  if (!task) throw new AppError('退货任务不存在', 404)
+  assertInScope(scopeWarehouseIds, task.warehouse_id, '退货任务')
+  assertPdaWarehouse(pdaWarehouseId, task.warehouse_id)
+  const ready = phase === 'receive'
+    ? [RT_STATUS.PENDING_RECEIVE, RT_STATUS.RECEIVING].includes(Number(task.status))
+    : phase === 'check' && Number(task.status) === RT_STATUS.PENDING_CHECK
+  if (!task.submitted_at || task.return_type !== 'sale' || !ready) {
+    throw new AppError('退货任务已变化，请刷新后核对当前环节', 409, 'RETURN_TASK_PHASE_CHANGED')
+  }
+
+  const code = String(barcode).trim()
+  const exact = await findExactProductForScan(pool, code)
+  const [items] = await pool.query(
+    `SELECT DISTINCT i.product_id, i.product_code, p.article_number
+       FROM return_task_items i
+       JOIN product_items p ON p.id = i.product_id AND p.deleted_at IS NULL
+       JOIN return_tasks t ON t.id = i.task_id AND t.deleted_at IS NULL
+      WHERE i.task_id = ? AND t.warehouse_id = ? AND t.status = ? AND t.submitted_at IS NOT NULL`,
+    [taskId, task.warehouse_id, task.status],
+  )
+  const belongs = id => items.some(row => Number(row.product_id) === id)
+  const unknown = () => new AppError('这件货不在本退货单，请核对条码或点选商品', 404, 'RETURN_PRODUCT_NOT_FOUND')
+  if (exact && !belongs(Number(exact.id))) throw unknown()
+  const upper = code.toUpperCase()
+  const matches = value => value && String(value).trim().toUpperCase() === upper
+  const candidates = new Set(items.filter(row => matches(row.product_code)).map(row => Number(row.product_id)))
+  if (exact) candidates.add(Number(exact.id))
+  if (!candidates.size) {
+    for (const row of items) if (matches(row.article_number)) candidates.add(Number(row.product_id))
+  }
+  if (!candidates.size) {
+    const legacy = /^(?:P|PRD)?(\d+)$/i.exec(code)
+    if (legacy && Number.isSafeInteger(Number(legacy[1])) && belongs(Number(legacy[1]))) candidates.add(Number(legacy[1]))
+  }
+  if (!candidates.size) throw unknown()
+  if (candidates.size > 1) throw new AppError('该标签对应多个商品，请核对后点选商品', 409, 'PRODUCT_BARCODE_AMBIGUOUS')
+  return { taskId, phase, productId: [...candidates][0] }
+}
+
 /** 扫码查询只读校验；真正写入仍在 putaway 的事务内重新核对归属与状态。 */
 async function findPutawayTask(taskId, { pdaWarehouseId = null, scopeWarehouseIds = null } = {}) {
   const [[task]] = await pool.query(
@@ -1093,6 +1139,6 @@ async function getPutawaySuggestion(taskId, containerId, access = {}) {
 
 module.exports = {
   RT_STATUS, RT_STATUS_NAME, isValidTransition, voidUnpostedReturnContainers,
-  findPutawayContainer, findPutawayLocation, getPutawaySuggestion,
+  findProductForTask, findPutawayContainer, findPutawayLocation, getPutawaySuggestion,
   findPdaTasks, findById, create, submit, submitWithinTransaction, receive, check, putaway, cancel,
 }
