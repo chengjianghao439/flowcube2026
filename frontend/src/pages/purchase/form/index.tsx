@@ -24,7 +24,6 @@ import { convertPurchaseEntryPrice, groupPurchaseQuantities, purchaseDraftLineAm
 import { usePurchaseEditEntry } from './usePurchaseEditEntry'
 import { VirtualTableBody, VIRTUAL_TABLE_THRESHOLD } from '@/components/shared/VirtualTableBody'
 import { buildWorkspaceTabRegistrationFromPath } from '@/router/workspaceRouteMeta'
-import { isUncertainError } from '@/components/shared/payments/useIdempotentSubmit'
 /**
  * PurchaseFormPage — 采购单新建 / 查看页面（独立路由）
  *
@@ -80,8 +79,7 @@ import {
   useClosePurchase,
   useUpdatePurchaseExpectedDate,
 } from '@/hooks/usePurchase'
-import { createInboundTaskApi } from '@/api/inbound-tasks'
-import { createRequestKey } from '@/lib/requestKey'
+import { useQuickInbound } from '../useQuickInbound'
 import { usePermission } from '@/hooks/usePermission'
 import { PERMISSIONS } from '@/lib/permission-codes'
 import type { PurchaseOrder, PurchaseOrderItem } from '@/types/purchase'
@@ -810,7 +808,7 @@ function DetailView({ purchaseId, closeTab, tabPath }: { purchaseId: number; clo
   const cancelMutate  = useCancelPurchase()
   const closePurchase = useClosePurchase()
   const updateExpectedDateMutate = useUpdatePurchaseExpectedDate()
-  const [creatingInbound, setCreatingInbound] = useState(false)
+  const inbound = useQuickInbound(isActiveTab ? purchaseId : null, order ? [order] : [], navigate)
   const [expectedDateDialogOpen, setExpectedDateDialogOpen] = useState(false)
   const [nextExpectedDate, setNextExpectedDate] = useState('')
   const [expectedDateReason, setExpectedDateReason] = useState('')
@@ -861,7 +859,6 @@ function DetailView({ purchaseId, closeTab, tabPath }: { purchaseId: number; clo
   const rejectReasonId = useId()
   const [rejectOpen, setRejectOpen] = useState(false)
   const [rejectReason, setRejectReason] = useState('')
-  const inboundReqRef = useRef<{ poId: number; key: string } | null>(null)
 
   function ask(
     title: string, description: string,
@@ -899,32 +896,10 @@ function DetailView({ purchaseId, closeTab, tabPath }: { purchaseId: number; clo
   const hasActiveInboundTask = (order.inboundTasks ?? []).some(t => t.status !== 5)
   const canWithdrawConfirm = (order.status === 2 || order.status === 5) && !hasActiveInboundTask && can(PERMISSIONS.PURCHASE_ORDER_CONFIRM)
   const canCancel = [1, 2, 5].includes(order.status) && can(PERMISSIONS.PURCHASE_ORDER_CANCEL)
-  const canCreateInbound = order.status === 2 && can(PERMISSIONS.INBOUND_ORDER_CREATE) && (order.availableToCreateQty ?? 0) > 0
   const canCloseRemaining = order.status === 2 && !!order.canCloseRemaining && can(PERMISSIONS.PURCHASE_ORDER_CONFIRM)
   const canAdjustExpectedDate = order.status === 2 && can(PERMISSIONS.PURCHASE_ORDER_CONFIRM)
-  const isPending = confirmMutate.isPending || withdrawConfirmMutate.isPending || cancelMutate.isPending || approveMutate.isPending || rejectMutate.isPending || creatingInbound || closePurchase.isPending || updateExpectedDateMutate.isPending
+  const isPending = confirmMutate.isPending || withdrawConfirmMutate.isPending || cancelMutate.isPending || approveMutate.isPending || rejectMutate.isPending || inbound.busy || closePurchase.isPending || updateExpectedDateMutate.isPending
 
-  async function handleQuickCreateInbound() {
-    if (!order || creatingInbound) return
-    setCreatingInbound(true)
-    const requestKey = inboundReqRef.current?.poId === order.id
-      ? inboundReqRef.current.key
-      : createRequestKey('inbound-from-po')
-    inboundReqRef.current = { poId: order.id, key: requestKey }
-    try {
-      const res = await createInboundTaskApi({ poId: order.id }, undefined, requestKey)
-      inboundReqRef.current = null
-      toast.success(`已创建收货订单 ${res.taskNo}`)
-      const path = `/inbound-tasks/${res.taskId}`
-      useWorkspaceStore.getState().addTab({ key: path, path, title: res.taskNo })
-      navigate(path)
-    } catch (err) {
-      if (!isUncertainError(err)) inboundReqRef.current = null
-      // 全局拦截器已提示原因（如已有未完结任务），引导用户按需手动合单建单
-    } finally {
-      setCreatingInbound(false)
-    }
-  }
   const editPaused = !!editing && (accessUnavailable || !canEdit || order.status !== 1)
   const pauseReason = status === 403 ? '没有权限查看采购单' : status === 404 ? '采购单不存在或已删除' : !canEdit ? '当前没有采购编辑权限' : '采购单已不是草稿，无法继续编辑'
 
@@ -1001,11 +976,11 @@ function DetailView({ purchaseId, closeTab, tabPath }: { purchaseId: number; clo
                 复制采购单
               </Button>
             )}
-            {canCreateInbound && (
-              <Button disabled={isPending} onClick={() => { void handleQuickCreateInbound() }}>
-                {creatingInbound ? '创建中…' : '新建收货订单'}
+            {inbound.actions(order).map(action => (
+              <Button key={action.label} disabled={isPending || action.disabled} onClick={action.onClick}>
+                {action.label}
               </Button>
-            )}
+            ))}
             {canCloseRemaining && (
               <Button variant="outline" disabled={isPending}
                 onClick={() => ask('结束剩余采购', '将把当前采购单标记为已完成（短装结案），剩余未收部分不再收货。已入库部分的应付不受影响。', 'default', () => {

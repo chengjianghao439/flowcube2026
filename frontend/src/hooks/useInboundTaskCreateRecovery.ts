@@ -7,7 +7,7 @@ import { useAuthStore } from '@/store/authStore'
 import { hasPermission } from '@/lib/permissions'
 import { PERMISSIONS } from '@/lib/permission-codes'
 import { createRequestKey } from '@/lib/requestKey'
-import type { CreateInboundTaskParams, CreateInboundTaskResult, PickedPurchaseItem } from '@/types/inbound-tasks'
+import type { CreateInboundTaskFromPoParams, CreateInboundTaskParams, CreateInboundTaskResult, PickedPurchaseItem } from '@/types/inbound-tasks'
 
 const PREFIX = 'flowcube-inbound-create-v1:request:', TERMINAL_PREFIX = 'flowcube-inbound-create-v1:terminal:', TTL = 7 * 86400000
 const listeners = new Set<() => void>(), flights = new Set<string>()
@@ -35,7 +35,7 @@ function stable(value: unknown): string {
   const row = value as Record<string, unknown>
   return `{${Object.keys(row).filter(k => row[k] !== undefined).sort().map(k => JSON.stringify(k) + ':' + stable(row[k])).join(',')}}`
 }
-export async function inboundCreateFingerprint(body: CreateInboundTaskParams): Promise<string> {
+export async function inboundCreateFingerprint(body: CreateInboundTaskParams | CreateInboundTaskFromPoParams): Promise<string> {
   const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(stable(body)))
   return [...new Uint8Array(bytes)].map(n => n.toString(16).padStart(2, '0')).join('')
 }
@@ -47,7 +47,7 @@ export interface InboundCreateRecord {
 }
 const keyFor = (r: Pick<InboundCreateRecord, 'userId' | 'baseURL' | 'requestKey'>) => PREFIX + encodeURIComponent(JSON.stringify([r.userId, r.baseURL, r.requestKey]))
 const sameOwner = (r: InboundCreateRecord, o: InboundEditOwner) => r.userId === o.userId && r.baseURL === o.baseURL
-function validResult(value: unknown, record: InboundCreateRecord): value is InboundCreateResult {
+export function validInboundCreateResult(value: unknown, record: Pick<InboundCreateRecord, 'warehouseId' | 'fingerprint'>): value is InboundCreateResult {
   return object(value) && positive(value.taskId) && typeof value.taskNo === 'string' && !!value.taskNo.trim() && value.warehouseId === record.warehouseId && value.requestFingerprint === record.fingerprint
 }
 function validRecord(r: unknown): r is InboundCreateRecord {
@@ -57,7 +57,7 @@ function validRecord(r: unknown): r is InboundCreateRecord {
     && validInboundCreateBody(r.body) && typeof r.requestKey === 'string' && /^[\w-]{1,100}$/.test(r.requestKey) && typeof r.fingerprint === 'string' && /^[a-f0-9]{64}$/.test(r.fingerprint)
     && positive(r.warehouseId) && typeof r.createdAt === 'number' && Number.isSafeInteger(r.createdAt) && ['pending', 'confirmed', 'failed'].includes(String(r.phase))
     && Array.isArray(r.displayRows) && (r.displayRows.length === 0 || r.displayRows.length === body.items.length && r.displayRows.every((v, i) => object(v) && object(v.item) && v.item.purchaseItemId === body.items[i].purchaseItemId && v.qty === body.items[i].qty && v.item.warehouseId === r.warehouseId))
-    && (r.phase !== 'confirmed' || validResult(r.result, r as unknown as InboundCreateRecord))
+    && (r.phase !== 'confirmed' || validInboundCreateResult(r.result, r as unknown as InboundCreateRecord))
 }
 const immutable = (r: InboundCreateRecord) => stable({ ...r, phase: 'pending', result: undefined })
 const terminalKey = (r: InboundCreateRecord) => TERMINAL_PREFIX + keyFor(r).slice(PREFIX.length)
@@ -172,7 +172,7 @@ export function useInboundTaskCreateRecovery(active = true) {
     let received = false
     try {
       const data = await createInboundTaskApi(r.body, inboundEditConfig(o), r.requestKey)
-      if (!validResult(data, r)) throw Error('创建结果与原提交内容或仓库不一致，请查询原结果')
+      if (!validInboundCreateResult(data, r)) throw Error('创建结果与原提交内容或仓库不一致，请查询原结果')
       if (!owns(r, o)) return null
       received = true
       return finish(r, data, o)
@@ -216,7 +216,7 @@ export function useInboundTaskCreateRecovery(active = true) {
       const receipt = await getOperationRequestStatusApi(r.requestKey, r.action, { ...inboundEditConfig(o), params: { warehouseId: r.warehouseId, requestFingerprint: r.fingerprint } })
       if (!owns(r, o)) return null
       if (receipt.status === 'success') {
-        if (receipt.resourceType !== 'inbound_task' || !validResult(receipt.data, r) || receipt.resourceId !== receipt.data.taskId) throw Error('原结果与本次创建请求不一致，请保留原请求')
+        if (receipt.resourceType !== 'inbound_task' || !validInboundCreateResult(receipt.data, r) || receipt.resourceId !== receipt.data.taskId) throw Error('原结果与本次创建请求不一致，请保留原请求')
         return finish(r, receipt.data, o)
       }
       // 没有单据绑定的通用failed不能证明创建未执行；只信首发事务回滚证明或成功回执。

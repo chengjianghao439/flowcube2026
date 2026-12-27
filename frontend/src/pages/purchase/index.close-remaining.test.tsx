@@ -128,7 +128,7 @@ test.each([
 test('hidden page and changed server cannot dispatch original reads or new writes', async () => {
   seed(); await render(false); await click(host, '查询原提交结果')
   expect(io.get.mock.calls.filter(c => c[0].startsWith('/system/'))).toHaveLength(0)
-  await render(true); io.defaults.baseURL = '/b'; await click(host, '查询原提交结果')
+  await render(true); await act(async () => { io.defaults.baseURL = '/b'; await click(host, '查询原提交结果') })
   expect(io.get.mock.calls.filter(c => c[0].startsWith('/system/'))).toHaveLength(0); expect(io.post).not.toHaveBeenCalled(); expect(pending()).toBeTruthy()
 })
 test('account change during pending read cannot apply result or remove original identity', async () => {

@@ -26,10 +26,8 @@ import { downloadExport } from '@/lib/exportDownload'
 import { formatDisplayDateTime, formatDisplayDate, todayYmd, defaultRangeYmds } from '@/lib/dateTime'
 import { useWorkspaceStore } from '@/store/workspaceStore'
 import { toast } from '@/lib/toast'
-import { createInboundTaskApi } from '@/api/inbound-tasks'
-import { createRequestKey } from '@/lib/requestKey'
-import { isUncertainError } from '@/components/shared/payments/useIdempotentSubmit'
-import { queryClient } from '@/lib/queryClient'
+import { useQuickInbound } from './useQuickInbound'
+import { useActiveWorkspaceTab } from '@/hooks/useActiveWorkspaceTab'
 import { readStringParam, upsertSearchParams } from '@/lib/urlSearchParams'
 import PurchaseQueryDialog, { type PurchaseQueryValues } from './PurchaseQueryDialog'
 import type { PurchaseOrder } from '@/types/purchase'
@@ -41,6 +39,7 @@ const STATUS_LABELS: Record<string, string> = PURCHASE_STATUS_NAME
 const DEFAULT_RANGE_DAYS = 7
 
 type PurchaseListProps = {
+  active: boolean
   searchParams: URLSearchParams
   navigate: (path: string) => void
   setSearchParams: ReturnType<typeof useWorkspaceSearchParams>[1]
@@ -56,10 +55,11 @@ export default function PurchasePage() {
     navigate: (path: string) => router.current.navigate(path),
     setSearchParams: (...args: Parameters<typeof setSearchParams>) => router.current.setSearchParams(...args),
   }), [])
-  return <PurchaseList searchParams={searchParams} {...actions} />
+  const active = useActiveWorkspaceTab()
+  return <PurchaseList active={active} searchParams={searchParams} {...actions} />
 }
 
-const PurchaseList = memo(function PurchaseList({ searchParams, navigate, setSearchParams }: PurchaseListProps) {
+const PurchaseList = memo(function PurchaseList({ active, searchParams, navigate, setSearchParams }: PurchaseListProps) {
   const addTab = useWorkspaceStore(state => state.addTab)
 
   const [queryOpen, setQueryOpen] = useState(false)
@@ -146,33 +146,8 @@ const PurchaseList = memo(function PurchaseList({ searchParams, navigate, setSea
   const canCreate = can(PERMISSIONS.PURCHASE_ORDER_CREATE)
   const canConfirm = can(PERMISSIONS.PURCHASE_ORDER_CONFIRM)
   const canCancel = can(PERMISSIONS.PURCHASE_ORDER_CANCEL)
-  const canCreateInbound = can(PERMISSIONS.INBOUND_ORDER_CREATE)
-  const [creatingInboundId, setCreatingInboundId] = useState<number | null>(null)
-  const inboundReqRef = useRef<{ poId: number; key: string } | null>(null)
+  const inbound = useQuickInbound(active ? searchParams.toString() : null, data?.list ?? [], navigate)
   const { data: printDetail } = usePurchaseDetail(printId || 0)
-
-  async function handleQuickCreateInbound(order: PurchaseOrder) {
-    if (creatingInboundId != null) return
-    setCreatingInboundId(order.id)
-    const requestKey = inboundReqRef.current?.poId === order.id
-      ? inboundReqRef.current.key
-      : createRequestKey('inbound-from-po')
-    inboundReqRef.current = { poId: order.id, key: requestKey }
-    try {
-      const res = await createInboundTaskApi({ poId: order.id }, undefined, requestKey)
-      inboundReqRef.current = null
-      toast.success(`已创建收货订单 ${res.taskNo}`)
-      void queryClient.invalidateQueries({ queryKey: ['purchase'] })
-      void queryClient.invalidateQueries({ queryKey: ['inbound-tasks'] })
-      const path = `/inbound-tasks/${res.taskId}`
-      addTab({ key: path, path, title: res.taskNo })
-      navigate(path)
-    } catch (err) {
-      if (!isUncertainError(err)) inboundReqRef.current = null
-    } finally {
-      setCreatingInboundId(null)
-    }
-  }
 
   function updateParams(updates: Record<string, string | number | null | undefined>) {
     setSearchParams(upsertSearchParams(searchParams, updates))
@@ -367,11 +342,7 @@ const PurchaseList = memo(function PurchaseList({ searchParams, navigate, setSea
                 ),
                 disabled: confirm.isPending,
               }] : []),
-              ...(r.status === 2 && canCreateInbound && (r.availableToCreateQty ?? 0) > 0 ? [{
-                label: creatingInboundId === r.id ? '创建收货单中…' : '新建收货订单',
-                onClick: () => { void handleQuickCreateInbound(r) },
-                disabled: creatingInboundId != null,
-              }] : []),
+              ...inbound.actions(r),
               {
                 label: '打印',
                 afterMenuClose: true,
