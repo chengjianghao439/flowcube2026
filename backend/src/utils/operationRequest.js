@@ -45,12 +45,17 @@ async function getOperationRequest({ requestKey, action, userId, conn = pool, fo
 async function assertReplayIntent(conn, row, binding) {
   if (!binding) return
   const sameResource = row.resource_type === binding.resourceType && Number(row.resource_id) === binding.resourceId
-  const matches = sameResource && row.responseData != null && (row.request_fingerprint != null
-    ? row.request_fingerprint === binding.fingerprint
-    : await binding.matchesLegacy?.(conn, row))
-  if (!matches) {
-    throw new AppError('无法确认与原操作内容一致，请查询原请求结果并核对实物，勿重复操作', 409, 'REQUEST_BODY_CONFLICT')
+  if (sameResource && row.responseData != null) {
+    if (row.request_fingerprint == null) {
+      if (await binding.matchesLegacy?.(conn, row)) return
+    } else {
+      const digest = binding.replayFingerprint ? binding.replayFingerprint(row.responseData) : binding.fingerprint
+      if (row.request_fingerprint === digest) return
+      // 旧摘要也必须精确相等，并另行验证当时没纳入的字段。未知摘要不能按无摘要重试处理。
+      if (row.request_fingerprint === binding.previousFingerprint && await binding.matchesPrevious?.(conn, row)) return
+    }
   }
+  throw new AppError('无法确认与原操作内容一致，请查询原请求结果并核对实物，勿重复操作', 409, 'REQUEST_BODY_CONFLICT')
 }
 
 async function beginOperationRequest(conn, { requestKey, action, userId, binding }) {
@@ -170,9 +175,14 @@ async function beginResourceOperationRequest(conn, { requestKey, action, userId,
     throw new AppError(`资源级幂等要求正整数 resourceId（action=${baseAction}）`, 500)
   }
   const scopedAction = `${baseAction}.${numericResourceId}`
+  const fingerprint = body => creationFingerprint({ version: 1, action: scopedAction, body })
   const binding = intent && {
     resourceType, resourceId: numericResourceId,
-    fingerprint: creationFingerprint({ version: 1, action: scopedAction, body: intent.body }),
+    fingerprint: fingerprint(intent.body),
+    // 有些选项仅在首笔生成特定产物时才生效。重试必须按原结果计算同一份摘要，不依赖当前余额。
+    replayFingerprint: intent.replayBody ? data => fingerprint(intent.replayBody(data)) : null,
+    previousFingerprint: intent.previousBody ? fingerprint(intent.previousBody) : null,
+    matchesPrevious: intent.matchesPrevious,
     matchesLegacy: intent.matchesLegacy,
   }
 

@@ -116,7 +116,35 @@ module.exports = async function checkCaseReceipts({ pool, req, insert, scoped, s
     assert.equal(Number(state.quantity), Number(state.active))
     return state
   }
+  for (const suffix of ['CUT', 'JOIN']) {
+    const row = rows.find(x => x.key === ref + suffix)
+    const id = Number(row.action.split('.').pop())
+    await snapshot(row.key + 'fixed', row.action.slice(0, row.action.lastIndexOf('.')), 'inventory_container', id, row.data)
+    await snapshot(row.key + 'old', row.action, 'inventory_container', id, row.data)
+  }
+  const changedLocation = await insert('INSERT INTO warehouse_locations(warehouse_id,code,name) VALUES(?,?,?)', [a, ref+'M', ref+'M'])
   const before = await facts()
+  for (const [suffix, path, original, same, changes] of [
+    ['CUT', sourceId + '/split-cases', split, { items: [3, 5], remark: '自 ' + split.sourceBarcode + ' 拆箱' },
+      [{ remark: '  ' }, { items: [5, 3] }]],
+    ['JOIN', 'merge-cases', merged, { sourceContainerIds: ids, printLabel: true },
+      [{ locationId: changedLocation }, { remark: '改后' }, { sourceContainerIds: ids.slice().reverse() }]],
+  ]) {
+    const row = rows.find(x => x.key === ref + suffix)
+    for (const style of ['new', 'fixed', 'old']) {
+      const key = style === 'new' ? row.key : row.key + style
+      const send = body => req('POST', '/api/inventory/containers/' + path, scoped, body, scopedA, { 'X-Request-Key': key })
+      const retry = await send(same)
+      assert.equal(retry.status, 200, suffix + style + ' ' + retry.body.message)
+      assert.deepEqual(retry.body.data, original)
+      for (const delta of changes) {
+        const denied = await send({ ...same, ...delta })
+        assert.equal(denied.status, 409, suffix + style + ' ' + Object.keys(delta))
+        assert.ok(!denied.body.data)
+        assert.equal(denied.body.code, style !== 'new' && delta.items ? 'WAREHOUSE_WORK_RECEIPT_INVALID' : 'REQUEST_BODY_CONFLICT')
+      }
+    }
+  }
   const changed = await req('POST', '/api/inventory/containers/batch-move', scoped,
     { locationId, containerIds: [merged.newContainerId] }, scopedA, { 'X-Request-Key': rows[0].key })
   assert.equal(changed.status, 409)

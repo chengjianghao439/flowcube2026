@@ -145,6 +145,25 @@ async function main() {
        WHERE r.request_key=? AND r.action=? AND r.status=1 AND r.resource_id=? AND r.request_fingerprint IS NOT NULL`,
     [fixed, base, scopedOld, scoped, currentKey, scoped, id])
     assert.equal(added.affectedRows, 2)
+    const trials = [[currentKey, scoped], [fixed, base], [scopedOld, scoped]]
+    if (base === 'inventory.container.split' && original.newContainerId !== original.targetContainerId) {
+      const { creationFingerprint } = require('../backend/src/utils/operationRequest')
+      for (const qty of [same.qty, same.qty + 1]) {
+        const older = key('prior')
+        const digest = creationFingerprint({ version: 1, action: scoped, body: { qty, targetContainerId: null } })
+        const saved = await dbQuery(pool, `INSERT INTO operation_requests
+          (request_key, action, user_id, status, response_json, response_message, resource_type, resource_id, request_fingerprint)
+          SELECT ?, action, user_id, status, response_json, response_message, resource_type, resource_id, ?
+          FROM operation_requests WHERE request_key=? AND action=? AND resource_id=?`, [older, digest, currentKey, scoped, id])
+        assert.equal(saved.affectedRows, 1)
+        if (qty === same.qty) trials.push([older, scoped])
+        else {
+          const mismatch = await post(same, older)
+          assert.equal(mismatch.status, 409)
+          assert.equal(mismatch.data.code, 'REQUEST_BODY_CONFLICT')
+        }
+      }
+    }
     const facts = async () => ({
       stock: await stockQty(),
       containers: await dbQuery(pool, 'SELECT id,status,remaining_qty FROM inventory_containers WHERE product_id=? ORDER BY id', [product.id]),
@@ -152,7 +171,7 @@ async function main() {
       print: await dbQuery(pool, 'SELECT COUNT(*) n FROM print_jobs'),
     })
     const before = await facts()
-    for (const [k, action] of [[currentKey, scoped], [fixed, base], [scopedOld, scoped]]) {
+    for (const [k, action] of trials) {
       const expectConflict = async body => {
         const denied = await post(body, k)
         assert.equal(denied.status, 409)
@@ -237,8 +256,17 @@ async function main() {
       assert.equal(confirmed.length, 1)
       assert.equal(confirmed[0].status, 200)
       await checkReplays({
-        ...split, currentKey: newKey, original: made.data.data, same: { qty: 3, printLabel: true },
-        changed: [{ qty: 4 }, { qty: 3, targetContainerId: made.data.data.newContainerId }],
+        ...split, currentKey: newKey, original: made.data.data, same: { qty: 3, printLabel: false, remark: '' },
+        changed: [{ qty: 4 }, { qty: 3, targetContainerId: made.data.data.newContainerId },
+          { qty: 3, printLabel: true }, { qty: 3, remark: '另一个箱贴备注' }],
+      })
+      const labeledKey = key('label')
+      const labeledBody = { qty: 2, printLabel: true, remark: '  核对  ' }
+      const labeled = await splitReq(box, labeledBody, labeledKey)
+      assert.equal(labeled.status, 200)
+      await checkReplays({
+        ...split, currentKey: labeledKey, original: labeled.data.data, same: labeledBody,
+        changed: [{ ...labeledBody, printLabel: false }, { ...labeledBody, remark: '核对' }],
       })
       const r = key('ordered')
       const repacked = await repackReq(box, { items: [2, 3] }, r)

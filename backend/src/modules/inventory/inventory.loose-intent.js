@@ -3,6 +3,7 @@
 const { hasTooManyDecimals } = require('../../utils/qtyPrecision')
 const { roundQty } = require('../../utils/unitConversion')
 const { assertPlasticBoxReceipt } = require('../plastic-boxes/plastic-boxes.receipt')
+const { matchSplitOutputs } = require('./inventory.case-intent')
 
 // 与首执相同，只消除浮点运算噪声，不能将超精度的重试舍入成已成功的数量。
 const amount = value => hasTooManyDecimals(value) ? null : roundQty(value)
@@ -22,20 +23,34 @@ async function uniqueTransfer(conn, data, qty) {
   return rows.length === 1 && Number(rows[0].quantity) === qty
 }
 
-function splitIntent(qty, targetContainerId) {
+function splitIntent({ source, qty, targetContainerId, printLabel, remark }) {
   const target = Number(targetContainerId)
-  const body = { qty: amount(qty), targetContainerId: targetContainerId == null ? null : Number.isSafeInteger(target) ? target : 0 }
+  const quantity = amount(qty)
+  const destination = targetContainerId == null ? null : Number.isSafeInteger(target) ? target : 0
+  const effective = (barcode, hasRemainder) => ({
+    qty: quantity,
+    targetContainerId: destination,
+    ...(destination == null ? { printLabel, boxRemark: remark || `自 ${barcode} 拆分` } : {}),
+    ...(hasRemainder ? { remainderRemark: remark || `自 ${barcode} 拆分余量` } : {}),
+  })
+  const remainder = Number(source.container_type) === 1 && roundQty(Number(source.remaining_qty) - quantity) > 0
+  const replayBody = data => effective(data.sourceBarcode, data.remainderContainerId != null)
   return {
-    body,
+    body: effective(source.barcode, remainder),
+    replayBody,
+    previousBody: { qty: quantity, targetContainerId: destination },
+    matchesPrevious: (conn, { responseData: data }) => (data.targetContainerId ?? null) === destination
+      && matchSplitOutputs(conn, data, replayBody(data)),
     async matchesLegacy(conn, { responseData: data }) {
+      const body = replayBody(data)
       if (!(body.qty > 0) || (data.targetContainerId ?? null) !== body.targetContainerId) return false
       if (body.targetContainerId == null && data.pendingConfirmContainers != null) {
         if (!Array.isArray(data.pendingConfirmContainers)) return false
         const boxes = data.pendingConfirmContainers.filter(c => c?.containerId === data.newContainerId)
-        return boxes.length === 1 && boxes[0].barcode === data.newBarcode && boxes[0].containerKind === 'plastic_box'
-          && boxes[0].isRemainder === false && boxes[0].qty === body.qty
-      }
-      return uniqueTransfer(conn, data, body.qty)
+        if (boxes.length !== 1 || boxes[0].barcode !== data.newBarcode || boxes[0].containerKind !== 'plastic_box'
+          || boxes[0].isRemainder !== false || boxes[0].qty !== body.qty) return false
+      } else if (!await uniqueTransfer(conn, data, body.qty)) return false
+      return matchSplitOutputs(conn, data, body)
     },
   }
 }

@@ -6,6 +6,73 @@ const work = require('../backend/src/modules/warehouse-tasks/warehouse-work-rece
 const shortage = require('../backend/src/modules/warehouse-tasks/warehouse-shortage-receipt')
 const transfer = require('../backend/src/modules/transfer/transfer.work-receipt')
 const scans = require('../backend/src/modules/warehouse-tasks/warehouse-scan-intent')
+const { splitIntent } = require('../backend/src/modules/inventory/inventory.loose-intent')
+
+test('旧拆分初打失败且专属记录缺失时，不把标签选项误判为关闭', async () => {
+  const data = {
+    sourceContainerId: 41, sourceBarcode: 'B41', productId: 33, warehouseId: 2,
+    newContainerId: 48, newBarcode: 'B48', printJobId: null, printJobIds: [], noPrinterCount: 1, renderFailedCount: 0,
+    pendingConfirmContainers: [{ containerId: 48, barcode: 'B48', qty: 2, containerKind: 'plastic_box', isRemainder: false }],
+  }
+  const created = {
+    id: 48, barcode: 'B48', parent_id: 41, product_id: 33, source_type: 'container_split',
+    source_ref_type: 'container_split', source_ref_id: 41, remark: '自 B41 拆分',
+  }
+  const run = async (printLabel, rows, jobs, copy = data) => {
+    const intent = splitIntent({ source: { barcode: 'B41', remaining_qty: 0, container_type: 2 }, qty: 2, printLabel })
+    const conn = { async query(sql, params) {
+      assert.match(sql, /FOR SHARE NOWAIT$/)
+      if (sql.includes('FROM inventory_containers')) {
+        assert.deepEqual(params, [[48]])
+        if (rows === 'busy') throw Object.assign(new Error('busy'), { code: 'ER_LOCK_NOWAIT' })
+        return [rows]
+      }
+      assert.match(sql, /FROM print_jobs.*job_unique_key=.*request_purpose='initial'/)
+      assert.deepEqual(params, ['split_cnt_48', 48, 'B48', 2])
+      return [jobs]
+    } }
+    return intent.matchesLegacy(conn, { responseData: copy })
+  }
+  for (const flag of [true, false]) {
+    assert.equal(await run(flag, [created], []), false)
+    assert.equal(await run(flag, [created], [{ id: 3 }]), flag)
+    assert.equal(await run(flag, [created], [], { ...data, noPrinterCount: 0 }), !flag)
+  }
+  for (const change of [{ parent_id: 2 }, { barcode: 'B99' }, { source_ref_id: 42 }, { product_id: 4 }, { remark: '手写' }]) {
+    assert.equal(await run(true, [{ ...created, ...change }], [{ id: 3 }]), false)
+  }
+  await assert.rejects(run(true, 'busy'), { statusCode: 409, code: 'REQUEST_IN_PROGRESS' })
+})
+
+test('散件拆分只比较首笔实际产生的盒、余量箱和标签，后续余额不参与重试', () => {
+  const make = (opts, type = 1, remaining = 8) => splitIntent({
+    source: { container_type: type, remaining_qty: remaining, barcode: 'I41' },
+    qty: 3, printLabel: false, ...opts,
+  })
+  const receipt = { sourceBarcode: 'I41', remainderContainerId: 46 }
+  const first = make({}).body
+  assert.deepEqual(first, make({}, 1, 0).replayBody(receipt))
+  assert.notDeepEqual(first, make({ printLabel: true }, 1, 0).replayBody(receipt))
+  assert.notDeepEqual(first, make({ remark: '自 I41 拆分' }, 1, 0).replayBody(receipt))
+  assert.deepEqual(make({}, 1, 3).body, make({ remark: '自 I41 拆分' }, 1, 0).replayBody({ sourceBarcode: 'I41' }))
+  const dest = { targetContainerId: 81 }
+  assert.deepEqual(make(dest).body, make({ ...dest, printLabel: true, remark: '自 I41 拆分余量' }).replayBody(receipt))
+  assert.notDeepEqual(make(dest).body, make({ ...dest, remark: ' ' }).replayBody(receipt))
+  assert.deepEqual(make(dest, 2).body, make({ ...dest, printLabel: true, remark: ' ' }, 2, 0).replayBody({ sourceBarcode: 'B41' }))
+})
+
+test('合箱显式位置按来源集合核对，默认位置保留首箱，隐含备注按实际顺序生成', () => {
+  const { mergeCasesIntent } = require('../backend/src/modules/inventory/inventory.case-intent')
+  const locked = [41, 42, 43].map(id => ({ id, barcode: 'I' + id }))
+  const make = (ids, locationId, remark) => mergeCasesIntent(ids, locked, locationId, remark).body
+  const original = [42, 41, 43], other = [41, 42, 43]
+  assert.deepEqual(make(original, 5, '相同'), make(other, 5, '相同'))
+  assert.notDeepEqual(make(original, 5), make(other, 5))
+  assert.deepEqual(make(original, 5), make(other, 5, '由 I42、I41、I43 合并'))
+  assert.notDeepEqual(make(original, 5, '相同'), make(original, 6, '相同'))
+  assert.notDeepEqual(make(original, null, '相同'), make(other, null, '相同'))
+  assert.deepEqual(make(original, null, '相同'), make([42, 43, 41], null, '相同'))
+})
 
 test('同一两位数量的计算噪声不改变原意图，真实超精度不得冒用原键', () => {
   for (const make of [
@@ -302,6 +369,7 @@ function replayFunction(action, warehouseId, data) {
     },
   }
   const fn = runInNewContext('(' + body + ')', {
+    ...require('../backend/src/modules/inventory/inventory.case-intent'),
     require: createRequire(filename), AppError, assertInScope, pool: { async getConnection() { return conn } },
     lockStockDimension: async () => {}, requireSplitDeviceWarehouse() {}, expandSplitCaseQtys: opts => opts.items,
     async beginResourceOperationRequest(_conn, input) {

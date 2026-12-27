@@ -14,6 +14,7 @@ const { beginResourceOperationRequest, completeOperationRequest } = require('../
 const { enqueueContainerLabelJob } = require('../print-jobs/print-jobs.service')
 const { assertSplitReceipt, requireSplitDeviceWarehouse } = require('./inventory.split-receipt')
 const { splitIntent } = require('./inventory.loose-intent')
+const { splitCasesIntent, mergeCasesIntent } = require('./inventory.case-intent')
 
 function isLooseBoxBarcode(barcode) {
   return String(barcode || '').trim().toUpperCase().startsWith('B')
@@ -45,14 +46,14 @@ async function splitContainerOp(containerId, { qty, remark, printLabel, targetCo
     assertInScope(scopeWarehouseIds, dim.warehouse_id, '库存容器')
     // 维度→容器，按锁后当前读核范围，避免等锁期间调拨改变仓库。
     await lockStockDimension(conn, dim.product_id, dim.warehouse_id)
-    const [[source]] = await conn.query('SELECT id, barcode, product_id, warehouse_id, remaining_qty FROM inventory_containers WHERE id=? AND deleted_at IS NULL FOR UPDATE', [containerId])
+    const [[source]] = await conn.query('SELECT id, barcode, container_type, product_id, warehouse_id, remaining_qty FROM inventory_containers WHERE id=? AND deleted_at IS NULL FOR UPDATE', [containerId])
     if (!source) throw new AppError('库存条码不存在', 404)
     if (Number(source.product_id) !== Number(dim.product_id) || Number(source.warehouse_id) !== Number(dim.warehouse_id)) throw new AppError('库存条码所属仓库已变，请重新扫码', 409)
     assertInScope(scopeWarehouseIds, source.warehouse_id, '库存容器')
     if (pdaWarehouseId != null && Number(pdaWarehouseId) !== Number(source.warehouse_id)) throw new AppError('该库存条码不属于当前PDA绑定仓库', 403)
     const state = await beginResourceOperationRequest(conn, {
       requestKey, action: 'inventory.container.split', userId, resourceType: 'inventory_container', resourceId: containerId,
-      intent: splitIntent(qty, targetContainerId),
+      intent: splitIntent({ source, qty, targetContainerId, printLabel: shouldPrintNewBox, remark }),
     })
     requestState = state
     if (state.replay) {
@@ -174,6 +175,7 @@ async function splitContainerToCasesOp(
       userId,
       resourceType: 'inventory_container',
       resourceId: containerId,
+      intent: splitCasesIntent(source, qtys, remark),
     })
     if (state.replay) {
       await require('./inventory.case-receipt').assertReplay(conn, state, scopeWarehouseIds, {
@@ -275,7 +277,7 @@ async function mergeContainersToCasesOp(
     await lockStockDimension(conn, productId, warehouseId)
 
     const [locked] = await conn.query(
-      'SELECT id, product_id, warehouse_id FROM inventory_containers WHERE id IN (?) AND deleted_at IS NULL ORDER BY id ASC FOR UPDATE',
+      'SELECT id, barcode, product_id, warehouse_id FROM inventory_containers WHERE id IN (?) AND deleted_at IS NULL ORDER BY id ASC FOR UPDATE',
       [sortedIds],
     )
     if (locked.length !== sortedIds.length) throw new AppError('库存条码状态已变化，请重新扫码', 409)
@@ -296,6 +298,7 @@ async function mergeContainersToCasesOp(
       userId,
       resourceType: 'inventory_container',
       resourceId,
+      intent: mergeCasesIntent(orderedIds, locked, locationId, remark),
     })
     if (state.replay) {
       await require('./inventory.case-receipt').assertReplay(conn, state, scopeWarehouseIds, {
