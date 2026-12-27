@@ -14,7 +14,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import { getFulfillment } from '@/api/fulfillment'
 import { ApiClientError } from '@/api/client'
-import { useSaleReservePreview, useReserveSale, useReleaseSale } from '@/hooks/useSale'
+import { useSaleReservePreview, useSaleAllocation } from '@/hooks/useSale'
 import { queryKeys } from '@/lib/queryKeys'
 import { money, qty } from '@/lib/format'
 import { formatDisplayDate } from '@/lib/dateTime'
@@ -161,6 +161,7 @@ export default function SaleReservePanel({
   const qc = useQueryClient()
   const [editing, setEditing] = useState(defaultEditing)
   const [saving, setSaving] = useState(false)
+  const [releasedFor, setReleasedFor] = useState<number | null>(null)
   const [editRows, setEditRows] = useState<Record<number, EditRowState>>({})
   const [splitsByItem, setSplitsByItem] = useState<Record<number, SplitDraft[]>>({})
   const editSource = useRef<string | null>(null)
@@ -181,10 +182,9 @@ export default function SaleReservePanel({
   })
 
   const previewQuery = useSaleReservePreview(orderId, active && canFetchPreview)
-  const reserve = useReserveSale(orderId)
-  const release = useReleaseSale(orderId)
+  const { reserve, release } = useSaleAllocation(orderId)
   const busy = reserve.isPending || release.isPending || saving
-  const recoveryBlocked = !!reserve.recovery?.blocked || !!release.recovery?.blocked
+  const recoveryBlocked = !!reserve.recovery?.blocked
   const frozen = busy || recoveryBlocked
 
   useEffect(() => {
@@ -337,7 +337,7 @@ export default function SaleReservePanel({
     : (fulfillmentQuery.isLoading || fulfillmentQuery.isError)
 
   useEffect(() => {
-    if (!active || !editing || readUnavailable || submitting.current || reserve.recovery?.pending || release.recovery?.pending) return
+    if (!active || !editing || saving || readUnavailable || submitting.current || reserve.recovery?.pending) return
     // 其他人发出首批后，旧分仓草稿不再适用于这份占库预览。
     const sourceKey = `${orderId}:${canFetchPreview ? 'preview' : 'fulfillment'}:${warehouseChangesLocked}`
     const sameSource = editSource.current === sourceKey
@@ -351,7 +351,7 @@ export default function SaleReservePanel({
     ))
     if (!sameSource) setSplitsByItem({})
     editSource.current = sourceKey
-  }, [active, editing, readUnavailable, orderId, canFetchPreview, warehouseChangesLocked, unifiedRows, reserve.recovery?.pending, release.recovery?.pending])
+  }, [active, editing, saving, readUnavailable, orderId, canFetchPreview, warehouseChangesLocked, unifiedRows, reserve.recovery?.pending])
 
   function getEditState(row: UnifiedSupplyRow): EditRowState {
     return editRows[row.itemId] ?? { warehouseId: row.currentWarehouseId, targetQty: row.reservedQty }
@@ -546,6 +546,7 @@ export default function SaleReservePanel({
   function cancelEdit() {
     if (submitting.current || frozen) return
     editSource.current = null
+    setReleasedFor(null)
     setEditRows({})
     setSplitsByItem({})
     setEditing(false)
@@ -581,9 +582,11 @@ export default function SaleReservePanel({
     if (!orderId || readUnavailable || isFetching || submitting.current || frozen || hasValidationErrors || !hasChanges) return
     submitting.current = true
     setSaving(true)
+    let released = false
     try {
       if (changes.toRelease.length > 0) {
         await release.mutateAsync({ id: orderId, items: changes.toRelease })
+        released = true
       }
       if (changes.toReserve.length > 0 || changes.toSplits.length > 0) {
         await reserve.mutateAsync({
@@ -592,6 +595,8 @@ export default function SaleReservePanel({
           ...(changes.toSplits.length > 0 ? { splits: changes.toSplits } : {}),
         })
       }
+      released = false
+      setReleasedFor(null)
       // 退出编辑态前先同步刷新订单与履约缓存，避免切回查看态瞬间闪回旧数量/旧状态再跳变。
       await Promise.all([
         qc.refetchQueries({ queryKey: queryKeys.sale.detail(orderId), type: 'active' }).catch(() => undefined),
@@ -607,7 +612,16 @@ export default function SaleReservePanel({
       setEditing(false)
       onSaved?.()
     } catch (e: unknown) {
-      if (e instanceof ApiClientError && e.code === 'SALE_ADJUSTMENT_FROZEN_SOURCE_CONFLICT') {
+      if (released) {
+        // 已释放的行改用服务器当前值。保留未完成的分仓输入，但不能用释放前的预览再算一次差量。
+        setReleasedFor(orderId)
+        setEditRows(previous => {
+          const next = { ...previous }
+          for (const item of changes.toRelease) delete next[item.id]
+          return next
+        })
+        await qc.invalidateQueries({ queryKey: queryKeys.sale.reservePreview(orderId), exact: true })
+      } else if (e instanceof ApiClientError && e.code === 'SALE_ADJUSTMENT_FROZEN_SOURCE_CONFLICT') {
         void previewQuery.refetch()
       }
       if (e instanceof ApiClientError && e.code === 'STOCK_SHORTAGE') {
@@ -699,11 +713,7 @@ export default function SaleReservePanel({
     )
   }
 
-  const activeRecovery = reserve.recovery?.storageBlocked || reserve.recovery?.pending?.kind === 'reserve'
-    ? reserve.recovery
-    : release.recovery?.pending?.kind === 'release'
-      ? release.recovery
-      : undefined
+  const activeRecovery = reserve.recovery?.pending?.kind === 'ship' ? undefined : reserve.recovery
 
   return (
     <div data-sale-reserve-panel aria-busy={busy} className="space-y-3">
@@ -711,6 +721,7 @@ export default function SaleReservePanel({
         recovery={activeRecovery}
         onConfirmed={() => {
           editSource.current = null
+          setReleasedFor(null)
           setSplitsByItem({})
           setEditing(false)
           onSaved?.()
@@ -765,6 +776,14 @@ export default function SaleReservePanel({
           {isLoading && unifiedRows.length === 0 && (
             <p data-reserve-status role="status" className="px-4 py-6 text-sm text-muted-foreground">
               加载商品与库存信息…
+            </p>
+          )}
+
+          {editing && releasedFor === orderId && (
+            <p role="status" className="border-b border-warning/30 bg-warning/5 px-4 py-2.5 text-sm text-warning-ink">
+              已释放调减的库存占用。{activeRecovery?.pending || activeRecovery?.storageBlocked
+                ? '新增占用结果待确认，请先查询原操作。'
+                : '请核对最新可用量，再调整未完成的占用。'}
             </p>
           )}
 

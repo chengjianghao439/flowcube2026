@@ -112,12 +112,50 @@ const fulfillmentPayload = {
 
 let previewOverride: typeof multiWhPreview & { warehouseChangesLocked?: boolean } = multiWhPreview
 let freezeOnSubmit = false
+let mixedFailure: 'shortage' | 'refresh-failure' | 'uncertain' | 'peer' | 'release-failure' | 'frozen' | null = null
+let failNextRefresh = false
 
 const transport = async (input: RequestInfo | URL, init?: RequestInit) => {
   const req = input instanceof Request ? input : new Request(input, init)
   const path = new URL(req.url).pathname
   const text = await req.clone().text()
   calls.push({ method: req.method, path, ...(text ? { body: JSON.parse(text) } : {}) })
+  if (req.method === 'GET' && path === '/api/sale/31/reserve-preview' && failNextRefresh) {
+    return new Response(JSON.stringify({ success: false, message: '暂时无法读取' }), { status: 500, headers: { 'Content-Type': 'application/json' } })
+  }
+  if (mixedFailure && req.method === 'POST') {
+    if (path === '/api/sale/31/release') {
+      if (mixedFailure === 'release-failure') {
+        return new Response(JSON.stringify({ success: false, message: '释放数量已变化' }),
+          { status: 400, headers: { 'Content-Type': 'application/json' } })
+      }
+      const released = Number(JSON.parse(text).items[0].qty)
+      const row = previewOverride.items[0]
+      previewOverride = { ...previewOverride, items: [{
+        ...row, reservedQty: row.reservedQty - released, remainToReserve: row.remainToReserve + released,
+      }] }
+      return new Response(JSON.stringify({ success: true, data: null }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+    }
+    if (path === '/api/sale/31/reserve') {
+      const row = previewOverride.items[0]
+      if (mixedFailure === 'frozen') {
+        previewOverride = { ...previewOverride, warehouseChangesLocked: true }
+        return new Response(JSON.stringify({ success: false, message: '首批已发货', code: 'SALE_ADJUSTMENT_FROZEN_SOURCE_CONFLICT' }),
+          { status: 409, headers: { 'Content-Type': 'application/json' } })
+      }
+      const additional = mixedFailure === 'peer' ? 2 : 0
+      previewOverride = { ...previewOverride, items: [{
+        ...row, reservedQty: row.reservedQty + additional, remainToReserve: row.remainToReserve - additional,
+        warehouses: row.warehouses.map(w => w.warehouseId === 2 ? { ...w, available: 8, expectedAvailable: 0, expected: 0 } : w),
+      }] }
+      failNextRefresh = mixedFailure === 'refresh-failure'
+      const uncertain = mixedFailure === 'uncertain'
+      mixedFailure = null
+      if (uncertain) throw new TypeError('连接中断')
+      return new Response(JSON.stringify({ success: false, code: 'STOCK_SHORTAGE', message: '测试缺货', data: { shortages: [] } }),
+        { status: 400, headers: { 'Content-Type': 'application/json' } })
+    }
+  }
   let data: unknown = null
   if (req.method === 'GET' && path === '/api/sale/31/reserve-preview') data = previewOverride
   else if (req.method === 'GET' && path === '/api/fulfillment/sale/31') data = fulfillmentPayload
@@ -144,6 +182,8 @@ beforeEach(() => {
   calls.length = 0
   previewOverride = multiWhPreview
   freezeOnSubmit = false
+  mixedFailure = null
+  failNextRefresh = false
   Object.values(toasts).forEach(fn => fn.mockClear())
   setApiClientBaseURL('http://reserve-split.test/api')
   api.defaults.adapter = 'fetch'
@@ -271,6 +311,75 @@ test('编辑时首发冻结，保存明确拒绝后重新读取，旧分仓不�
   const requests = calls.filter(c => c.method === 'POST')
   expect(requests).toHaveLength(2)
   expect(requests[1].body).toEqual({ items: [{ id: 301, warehouseId: 1, warehouseName: '一号华南仓', qty: 6 }] })
+})
+
+test.each(['shortage', 'refresh-failure', 'uncertain', 'peer', 'release-failure', 'frozen'] as const)('释放和分仓连续办理遇到 %s，避免漏办和重复释放', async mode => {
+  const onShortage = vi.fn()
+  mixedFailure = mode
+  previewOverride = { ...multiWhPreview, items: [{ ...multiWhPreview.items[0], reservedQty: 6, remainToReserve: 14 }] }
+  await act(async () => root.render(
+    <MemoryRouter><QueryClientProvider client={qc}>
+      <SaleReservePanel orderId={31} canRelease canReserve defaultEditing onShortage={onShortage} />
+    </QueryClientProvider></MemoryRouter>,
+  ))
+  const btn = (title: string) => [...host.querySelectorAll('button')].find(b => b.textContent?.trim() === title)
+  const writes = () => calls.filter(c => c.method === 'POST').map(c => c.path.split('/').pop())
+  await vi.waitFor(() => expect(btn('分仓')).toBeTruthy())
+  await act(async () => btn('分仓')!.click())
+  const inputs = () => [...host.querySelectorAll<HTMLInputElement>('input[type="number"]')]
+  await act(async () => setInputValue(inputs()[0], '3'))
+  expect(inputs()[1].value).toBe('14')
+  await act(async () => btn('保存')!.click())
+  if (mode === 'release-failure') {
+    await vi.waitFor(() => expect(toasts.error).toHaveBeenCalledWith('释放数量已变化'))
+    expect(writes()).toEqual(['release'])
+    expect(previewOverride.items[0].reservedQty).toBe(6)
+    expect(inputs().map(i => i.value)).toEqual(['3', '14'])
+    expect(host.textContent).not.toContain('已释放调减')
+    expect(onShortage).not.toHaveBeenCalled()
+    return
+  }
+  await vi.waitFor(() => expect(writes()).toEqual(['release', 'reserve']))
+  const latest = mode === 'peer' ? 5 : 3
+  await vi.waitFor(() => expect(previewOverride.items[0].reservedQty).toBe(latest))
+  if (mode === 'frozen') {
+    await vi.waitFor(() => expect(host.textContent).toContain('只能按原明细在原仓补占'))
+    expect(host.textContent).toContain('已释放调减')
+    expect(inputs().map(i => i.value)).toEqual(['3'])
+    expect(btn('分仓')).toBeUndefined()
+    expect(btn('保存')?.disabled).toBe(true)
+    expect(onShortage).not.toHaveBeenCalled()
+    return
+  }
+  if (mode === 'uncertain') {
+    await vi.waitFor(() => expect(host.textContent).toContain('占库结果待确认'))
+    expect(onShortage).not.toHaveBeenCalled()
+    expect(btn('保存')?.disabled).toBe(true)
+    expect(host.textContent).toContain('已释放')
+    return
+  }
+  await vi.waitFor(() => expect(onShortage).toHaveBeenCalledOnce())
+  if (mode === 'refresh-failure') {
+    await vi.waitFor(() => expect(host.textContent).toContain('加载失败'))
+    expect(btn('保存')?.disabled).toBe(true)
+    expect(inputs()).toHaveLength(0)
+    failNextRefresh = false
+    await act(async () => btn('重试')!.click())
+  }
+  await vi.waitFor(() => expect(host.textContent).toContain('已释放'))
+  await vi.waitFor(() => expect(inputs().map(i => i.value)).toEqual([String(latest), '14']))
+  expect(btn('保存')?.disabled).toBe(true)
+  await act(async () => btn('保存')!.click())
+  expect(writes()).toEqual(['release', 'reserve'])
+  await act(async () => setInputValue(inputs()[1], '8'))
+  expect(btn('保存')?.disabled).toBe(false)
+  await act(async () => btn('保存')!.click())
+  await vi.waitFor(() => expect(toasts.success).toHaveBeenCalledWith('库存已占用'))
+  expect(writes()).toEqual(['release', 'reserve', 'reserve'])
+  expect(calls.filter(c => c.method === 'POST').at(-1)?.body).toEqual({
+    splits: [{ sourceItemId: 301, warehouseId: 2, warehouseName: '二号华东仓', qty: 8 }],
+  })
+  expect(previewOverride.items[0].reservedQty).toBe(latest)
 })
 
 test('已有部分预占的原行锁定原仓，但仍可通过+分仓把未占余量分到其他仓库并仅提交splits', async () => {

@@ -13,7 +13,10 @@ const fixture = vi.hoisted(() => ({ reserve: vi.fn(), release: vi.fn(), ship: vi
 // 只隔离 API 与数量策略；保留真实 Mutation pending、Dialog、Input 及组件交互。
 vi.mock('@/hooks/useSale', () => ({
   useSaleReservePreview: () => ({ data: fixture.preview, isLoading: false }),
-  useReserveSale: () => useMutation({ mutationFn: fixture.reserve }),
+  useSaleAllocation: () => ({
+    reserve: useMutation({ mutationFn: fixture.reserve }),
+    release: useMutation({ mutationFn: fixture.release }),
+  }),
   useReleaseSale: () => useMutation({ mutationFn: fixture.release }),
 }))
 vi.mock('@/hooks/useProductQtyPolicies', () => ({ useProductQtyPolicies: () => () => true }))

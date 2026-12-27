@@ -65,33 +65,83 @@ type ReleaseVariables = {id:number;items?:ReserveItemOverride[]}
 type ShipVariables = {id:number;items?:ShipItemRequest[]}
 const ordinaryEvents = {reserve:'sale_reserve',release:'sale_reserve',ship:'sale_ship'} as const
 const ordinaryMessages = {reserve:'库存已占用',release:'库存已释放',ship:'已发起出库'} as const
-function useOrdinaryMutation<P extends {id:number}>(saleId:number | null | undefined, kind:OrdinarySaleKind, body:(v:P)=>OrdinarySaleBody, onError?:(e:unknown,v:P)=>void) {
-  const invalidate=useInvalidate(), active=useActiveWorkspaceTab(), write=useOrdinarySaleOperation(saleId ?? 0,active)
-  const mutation=useMutation({
-    mutationFn:async(v:P)=>{if(v.id!==saleId)throw Error('当前订单已变化，请回原单核对');return (await write.run(kind,body(v))).data},
-    onSuccess:()=>{invalidate(ordinaryEvents[kind]);toast.success(ordinaryMessages[kind])},
-    onError:(e:unknown,v:P)=>{if(onError)onError(e,v);else toast.error(e instanceof Error?e.message:'原操作结果待确认，请查询')},
-  })
-  async function recover(retry:boolean){const answer=await(retry?write.retry():write.queryOriginal());if(answer.status==='success' && 'query' in answer){invalidate(ordinaryEvents[answer.query.kind]);toast.success('原操作已确认成功，请核对原订单')}return answer}
-  return {...mutation,recovery:{...write,queryOriginal:()=>recover(false),retry:()=>recover(true)}}
+function useSaleWriter(saleId?: number | null) {
+  const invalidate = useInvalidate()
+  const active = useActiveWorkspaceTab()
+  const write = useOrdinarySaleOperation(saleId ?? 0, active)
+  async function recover(retry: boolean) {
+    const answer = await (retry ? write.retry() : write.queryOriginal())
+    if (answer.status === 'success' && 'query' in answer) {
+      invalidate(ordinaryEvents[answer.query.kind])
+      toast.success('原操作已确认成功，请核对原订单')
+    }
+    return answer
+  }
+  return {
+    saleId, invalidate,
+    recovery: { ...write, queryOriginal: () => recover(false), retry: () => recover(true) },
+  }
 }
-// 超额仅能走申请审批；保留原请求结果恢复，不提供直接授权重试。
-export const useReserveSale = (saleId?:number | null) => useOrdinaryMutation<ReserveVariables>(saleId,'reserve',v=>({...(v.items?.length?{items:v.items}:{}),...(v.splits?.length?{splits:v.splits}:{})}),e=>{
-  if(e instanceof ApiClientError && e.code==='STOCK_SHORTAGE')return
-  if(e instanceof ApiClientError && e.code==='CREDIT_LIMIT_EXCEEDED'){
-    toast.error('客户授信额度不足，请在超额放行申请中提交审批，批准后再占库')
-    return
-  }
-  toast.error(e instanceof Error?e.message:'占库结果待确认，请查询原操作')
-})
-export const useReleaseSale = (saleId?:number | null) => useOrdinaryMutation<ReleaseVariables>(saleId,'release',v=>v.items?.length?{items:v.items}:{})
-export const useShipSale = (saleId?:number | null) => useOrdinaryMutation<ShipVariables>(saleId,'ship',v=>v.items?.length?{items:v.items}:{},e=>{
-  if(e instanceof ApiClientError && e.code==='CREDIT_LIMIT_EXCEEDED'){
-    toast.error(e.message || '客户授信额度不足，无法发送库房。请先收款或在超额放行申请中提交审批，批准后再发送库房')
-    return
-  }
-  toast.error(e instanceof Error?e.message:'发起出库结果待确认，请查询原操作')
-})
+
+type SaleWriter = ReturnType<typeof useSaleWriter>
+
+function useOrdinaryMutation<P extends { id: number }>(
+  { saleId, invalidate, recovery }: SaleWriter,
+  kind: OrdinarySaleKind,
+  body: (v: P) => OrdinarySaleBody,
+  onError?: (e: unknown, v: P) => void,
+) {
+  const mutation = useMutation({
+    mutationFn: async (v: P) => {
+      if (v.id !== saleId) throw Error('当前订单已变化，请回原单核对')
+      return (await recovery.run(kind, body(v))).data
+    },
+    onSuccess: () => {
+      invalidate(ordinaryEvents[kind])
+      toast.success(ordinaryMessages[kind])
+    },
+    onError: (e: unknown, v: P) => {
+      if (onError) onError(e, v)
+      else toast.error(e instanceof Error ? e.message : '原操作结果待确认，请查询')
+    },
+  })
+  return { ...mutation, recovery }
+}
+
+function useReleaseMutation(writer: SaleWriter) {
+  return useOrdinaryMutation<ReleaseVariables>(writer, 'release', v => v.items?.length ? { items: v.items } : {})
+}
+
+export function useSaleAllocation(saleId: number) {
+  // 先释放后占库的两步共用同一订单的待确认记录，仍然分别生成请求键。
+  const writer = useSaleWriter(saleId)
+  const release = useReleaseMutation(writer)
+  const reserve = useOrdinaryMutation<ReserveVariables>(writer, 'reserve', v => ({
+    ...(v.items?.length ? { items: v.items } : {}),
+    ...(v.splits?.length ? { splits: v.splits } : {}),
+  }), e => {
+    if (e instanceof ApiClientError && e.code === 'STOCK_SHORTAGE') return
+    if (e instanceof ApiClientError && e.code === 'CREDIT_LIMIT_EXCEEDED') {
+      toast.error('客户授信额度不足，请在超额放行申请中提交审批，批准后再占库')
+      return
+    }
+    toast.error(e instanceof Error ? e.message : '占库结果待确认，请查询原操作')
+  })
+  return { reserve, release }
+}
+
+export const useReleaseSale = (saleId?: number | null) => useReleaseMutation(useSaleWriter(saleId))
+
+export function useShipSale(saleId?: number | null) {
+  const writer = useSaleWriter(saleId)
+  return useOrdinaryMutation<ShipVariables>(writer, 'ship', v => v.items?.length ? { items: v.items } : {}, e => {
+    if (e instanceof ApiClientError && e.code === 'CREDIT_LIMIT_EXCEEDED') {
+      toast.error(e.message || '客户授信额度不足，无法发送库房。请先收款或在超额放行申请中提交审批，批准后再发送库房')
+      return
+    }
+    toast.error(e instanceof Error ? e.message : '发起出库结果待确认，请查询原操作')
+  })
+}
 
 export const useCancelSale = (scope?: string) => {
   const invalidate = useInvalidate()
