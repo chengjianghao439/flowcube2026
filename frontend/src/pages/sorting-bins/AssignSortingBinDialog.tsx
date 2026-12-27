@@ -90,7 +90,7 @@ export default function AssignSortingBinDialog({ open, onClose, warehouseId, tas
         {query.isFetching && <span role="status">正在加载待分配任务… </span>}
         {pending && !query.isFetching && rows.length === 0 && <span role="status">{taskId ? '已刷新：该任务已不符合补分配条件或不在可访问范围内，请返回订单刷新进度。' : '当前筛选范围内没有待分配任务。'} </span>}
         {pending && !query.isFetching && !taskId && pending.truncated && <span role="status">{`仅显示前 ${rows.length.toLocaleString()} 条，共 ${total.toLocaleString()} 条，候选未全部读取；请缩小仓库范围或处理后重新打开。`} </span>}
-        仅列出拣货中或待分拣、尚未占格且无取消或改单挂起的任务。系统从任务所属仓库选择空闲格。
+        仅列出拣货中或待分拣、尚未占格且无取消或改单挂起的任务。系统从任务所属仓库选择空闲格。首尾有空白的旧格号不参与分配。
       </>}><DialogTitle>补分配分拣格</DialogTitle></DialogHeader>
 
       <div data-workspace-scroll className="fc-form-dialog-body space-y-4">

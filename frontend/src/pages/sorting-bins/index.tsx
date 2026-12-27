@@ -2,7 +2,7 @@
  * 分拣格管理页
  * 路由：/sorting-bins
  */
-import { useContext, useEffect, useState, type ReactNode } from 'react'
+import { useContext, useEffect, useRef, useState, type ReactNode } from 'react'
 import PageHeader from '@/components/shared/PageHeader'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 
@@ -16,7 +16,7 @@ import { WarehouseSelect } from '@/components/shared/WarehouseSelect'
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '@/components/ui/dialog'
 import {
   getSortingBinsApi, createSortingBinApi, batchCreateSortingBinsApi,
-  releaseSortingBinApi, deleteSortingBinApi, updateSortingBinApi,
+  deleteSortingBinApi, updateSortingBinApi,
   printSortingBinLabelApi, printSortingBinLabelsApi,
 } from '@/api/sorting-bins'
 import type { SortingBin } from '@/api/sorting-bins'
@@ -34,6 +34,8 @@ import AssignSortingBinDialog from './AssignSortingBinDialog'
 import { TabPathContext } from '@/components/layout/TabPathContext'
 import { useSectionActive } from '@/components/layout/SectionVisibilityContext'
 import { readSortingBinHandoff } from './handoff'
+import { createRelease, releaseAndCheck, ReleaseUnconfirmed, type ReleaseTarget } from './release'
+import { canAssignSortingBin, needsBinCodeReview } from '@/lib/sortingBinCode'
 
 // ─── 批量创建弹窗 ─────────────────────────────────────────────────────────────
 function BatchDialog({ open, onClose, onSuccess }: { open: boolean; onClose: () => void; onSuccess: () => void }) {
@@ -275,8 +277,10 @@ function SortingBinsManagementPage({ notice }: { notice?: ReactNode }) {
   // BaseCrudPage 负责加载，这里只观察当前筛选的同一份缓存。
   const current = useQuery({ queryKey, queryFn: listQuery, enabled: false })
   const listReady = current.isSuccess && !current.isPlaceholderData && current.fetchStatus === 'idle'
+  const codeReviews = (current.data ?? []).filter(bin => needsBinCodeReview(bin.code)).length
   const canPrintList = listReady && (current.data?.length ?? 0) > 0
-  const [releaseTarget, setReleaseTarget] = useState<SortingBin | null>(null)
+  const [releaseTarget, setReleaseTarget] = useState<ReleaseTarget | null>(null)
+  const uncertainReleases = useRef(new Map<string, ReleaseTarget>())
   const [assignOpen, setAssignOpen] = useState(false)
   const [form, setForm] = useState({ code: '', warehouseId: '', remark: '', capacity: '' })
 
@@ -321,9 +325,34 @@ function SortingBinsManagementPage({ notice }: { notice?: ReactNode }) {
     qc.invalidateQueries({ queryKey: ['sorting-bins'] })
   }
 
+  function confirmRelease(row: SortingBin) {
+    try {
+      const target = createRelease(row)
+      setReleaseTarget(uncertainReleases.current.get(target.slot) ?? target)
+    } catch (error) {
+      toast.error((error as Error).message)
+      invalidate()
+    }
+  }
   const releaseMut = useMutation({
-    mutationFn: (id: number) => releaseSortingBinApi(id),
-    onSuccess: () => { toast.success('分拣格已释放'); setReleaseTarget(null); invalidate() },
+    mutationFn: releaseAndCheck,
+    retry: false,
+    onSuccess: (data, target) => {
+      uncertainReleases.current.delete(target.slot)
+      if (target.isCurrent()) toast.success(data.replayed ? '已核对原释放结果，未重复释放' : '分拣格已释放')
+    },
+    onError: (error, target) => {
+      if (!target.isCurrent()) return
+      if (error instanceof ReleaseUnconfirmed) uncertainReleases.current.set(target.slot, target)
+      toast.error(error.message || '释放失败，请刷新核对')
+    },
+    onSettled: (_data, _error, target) => {
+      setReleaseTarget(current => current?.key === target.key ? null : current)
+      if (!target.isCurrent()) return
+      invalidate()
+      void qc.invalidateQueries({ queryKey: ['sorting-bin-pending'] })
+      void qc.invalidateQueries({ queryKey: ['sale'] })
+    },
   })
 
   const printLabelMut = useMutation({
@@ -350,7 +379,10 @@ function SortingBinsManagementPage({ notice }: { notice?: ReactNode }) {
 
   const columns: TableColumn<SortingBin>[] = [
     { key: 'code',          title: '分拣格编号', width: 200,
-      render: (v) => <span className="text-doc-code-strong">{v as string}</span> },
+      render: (v) => <span className="text-doc-code-strong">
+        {v as string}
+        {needsBinCodeReview(v as string) && <span className="ml-2 text-xs text-warning-ink">编号待核对</span>}
+      </span> },
     { key: 'warehouseName', title: '仓库', width: 140 },
     { key: 'status',        title: '状态', width: 80,
       render: (v) => <SoftStatusLabel label={SORTING_BIN_STATUS_LABEL[v as number]} tone={SORTING_BIN_STATUS_TONE[v as number] ?? 'draft'} /> },
@@ -368,7 +400,13 @@ function SortingBinsManagementPage({ notice }: { notice?: ReactNode }) {
     <>
       <BaseCrudPage<SortingBin>
         title="分拣格管理"
-      description="核对分拣格位置、占用与关联任务。" notice={notice}
+        description="核对分拣格位置、占用与关联任务。"
+        notice={codeReviews > 0 ? <>
+          {notice}
+          <p className="text-sm text-warning-ink" role="status">
+            当前列表可分配 {(current.data ?? []).filter(canAssignSortingBin).length} 格。{codeReviews} 个格号为空或首尾有空白，不可分配，请核对原编号和标签。
+          </p>
+        </> : notice}
         canCreate={can(PERMISSIONS.SORTING_BIN_MANAGE)}
       canEdit={can(PERMISSIONS.SORTING_BIN_MANAGE)}
       canDelete={can(PERMISSIONS.SORTING_BIN_MANAGE)}
@@ -406,7 +444,8 @@ function SortingBinsManagementPage({ notice }: { notice?: ReactNode }) {
               primaryLabel="释放"
               rowLabel={row.code}
               primaryVariant="outline"
-              onPrimaryClick={() => setReleaseTarget(row)}
+              primaryDisabled={releaseMut.isPending}
+              onPrimaryClick={() => confirmRelease(row)}
               items={[
                 { label: '打印条码', disabled: printLabelMut.isPending, onClick: () => printLabelMut.mutate(row.id) },
                 { label: '编辑', afterMenuClose: true, onClick: () => helpers.openEdit(row) },
@@ -496,11 +535,13 @@ function SortingBinsManagementPage({ notice }: { notice?: ReactNode }) {
       <ConfirmDialog
         open={!!releaseTarget}
         title="强制释放分拣格"
-        description={`确认释放 ${releaseTarget?.code}？当前关联任务将解除绑定。`}
+        description={releaseTarget
+          ? `确认释放分拣格 ${releaseTarget.code}？仅解除任务 ${releaseTarget.taskNo} 的占用。已有分拣进度时不能手工释放。`
+          : ''}
         confirmText="确认释放"
         loading={releaseMut.isPending}
-        onConfirm={() => { releaseMut.mutate(releaseTarget!.id) }}
-        onCancel={() => setReleaseTarget(null)}
+        onConfirm={() => { if (releaseTarget && !releaseMut.isPending) releaseMut.mutate(releaseTarget) }}
+        onCancel={() => { if (!releaseMut.isPending) setReleaseTarget(null) }}
       />
     </>
   )

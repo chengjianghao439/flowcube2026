@@ -22,6 +22,7 @@ const resources = {
   'warehouse.ship': ['warehouse_task', 'taskId'],
   'warehouse.sort': ['warehouse_task', 'taskId'],
   'warehouse.assignSortingBin': ['warehouse_task', 'taskId'],
+  'warehouse.releaseSortingBin': ['sorting_bin', 'binId'],
   'warehouse.autoAssignSortingBins': ['warehouse', 'warehouseId'],
   'stock_outbound.create': ['stock_outbound_order', 'id'],
   'stock_outbound.execute': ['stock_outbound_order', 'id'],
@@ -94,6 +95,20 @@ async function assertWorkReceipt(db, receipt, scopeIds, context = {}) {
   if (!action) return
   const [type, field] = resources[action]
   const id = assertResource(receipt, context, action, type, field, action === 'stock_outbound.create')
+  if (type === 'sorting_bin') {
+    // 释放后空格可删除，原任务仍能证明当时的仓库。绝不按格号查后来重建的格。
+    if (positiveId(receipt.data?.binId) !== id) throw invalid()
+    const taskId = positiveId(receipt.data?.taskId)
+    const [[original]] = await db.query(
+      `SELECT wt.warehouse_id, sb.warehouse_id AS bin_warehouse_id
+         FROM warehouse_tasks wt LEFT JOIN sorting_bins sb ON sb.id=?
+        WHERE wt.id=? AND wt.deleted_at IS NULL`,
+      [id, taskId],
+    )
+    if (original?.bin_warehouse_id != null && Number(original.warehouse_id) !== Number(original.bin_warehouse_id)) throw invalid()
+    assertWarehouse(original?.warehouse_id, receipt.data, scopeIds, context)
+    return
+  }
   const [[row]] = await db.query(queries[type], [id])
   if (type === 'stock_init_item' && receipt.data?.batchId != null
     && positiveId(receipt.data.batchId) !== positiveId(row?.batch_id)) throw invalid()

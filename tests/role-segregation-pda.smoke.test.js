@@ -464,7 +464,9 @@ async function run() {
       assert.equal(assigned.current_task_id, waiting.id)
 
       // 主管释放后，下一张销售单不能绕开原队列抢到空格。
-      const released = await http.post(`/api/sorting-bins/${bin.insertId}/release`, { token: adminToken, json: {} })
+      const released = await http.post(`/api/sorting-bins/${bin.insertId}/release`, {
+        token: adminToken, headers: { 'X-Request-Key': randomRef('bin-release') }, json: { expectedTaskId: waiting.id },
+      })
       assert.ok(released.ok)
       assert.equal((await taskFor(waitingSale)).sorting_bin_id, null)
       const newestSale = await dispatch()

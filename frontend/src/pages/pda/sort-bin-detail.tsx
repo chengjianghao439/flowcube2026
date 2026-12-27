@@ -12,6 +12,7 @@ import { useNavigate, useParams } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import { CheckCircle2, ClipboardList, Clock, User } from 'lucide-react'
 import { getSortingBinDetailApi } from '@/api/sorting-bins'
+import { BIN_CODE_NOTICE, needsBinCodeReview } from '@/lib/sortingBinCode'
 import PdaHeader, { PdaRefreshButton } from '@/components/pda/PdaHeader'
 import PdaCard from '@/components/pda/PdaCard'
 import PdaBottomBar from '@/components/pda/PdaBottomBar'
@@ -55,6 +56,7 @@ export default function PdaSortBinDetailPage() {
   })
 
   const bin = data?.bin
+  const reviewCode = bin && needsBinCodeReview(bin.code)
   const task = data?.task
   const summary = data?.summary
   const unpickedItems = (data?.orderItems ?? []).filter(i => Number(i.unpickedQty || 0) > 0)
@@ -69,7 +71,7 @@ export default function PdaSortBinDetailPage() {
     <div className="flex min-h-screen flex-col bg-background">
       <PdaHeader
         title={bin ? `分拣格 ${bin.code}` : '分拣格明细'}
-        subtitle={task ? (task.customerName || task.taskNo) : (bin ? '空闲' : undefined)}
+        subtitle={task ? (task.customerName || task.taskNo) : (reviewCode ? '格号待核对' : bin ? '空闲' : undefined)}
         backLabel="← 分拣复核"
         onBack={() => navigate('/pda/sort')}
         progress={task && summary && summary.totalRequired > 0 ? {
@@ -85,11 +87,14 @@ export default function PdaSortBinDetailPage() {
           {isLoading && <PdaLoading className="h-32" />}
           {isError && <PdaQueryError onRetry={() => { void refetch() }} />}
 
+          {!isLoading && !isError && reviewCode && (
+            <p role="status" className="text-sm text-warning-ink">{BIN_CODE_NOTICE}该格暂不参与新分配。</p>
+          )}
           {!isLoading && !isError && data && !task && (
             <PdaEmptyCard
               icon={<ClipboardList className="h-12 w-12 text-muted-foreground" />}
-              title={`分拣格 ${bin?.code ?? ''} 当前空闲`}
-              description="有待分拣订单分配到该格后，可在此查看未取货、待入格（含拣货人）与已入格货品"
+              title={reviewCode ? '格号待核对' : `分拣格 ${bin?.code ?? ''} 当前空闲`}
+              description={reviewCode ? '请联系主管核对格位与现场标签，避免与其他格号混用。' : '有待分拣订单分配到该格后，可在此查看未取货、待入格（含拣货人）与已入格货品'}
             />
           )}
 

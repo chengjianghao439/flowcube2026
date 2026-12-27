@@ -31,7 +31,17 @@ const detail = async(req,res,next)=>{ try{const data=await svc.getBinDetail(+req
 const create = async(req,res,next)=>{ try{const data=await svc.create(req.body,scopeOf(req));return successResponse(res,data,'分拣格已创建')}catch(e){next(e)} }
 const batchCreate = async(req,res,next)=>{ try{const data=await svc.batchCreate(req.body,scopeOf(req));return successResponse(res,data,`已创建 ${data.length} 个分拣格`)}catch(e){next(e)} }
 const update = async(req,res,next)=>{ try{await svc.update(+req.params.id,req.body,scopeOf(req));return successResponse(res,null,'已更新')}catch(e){next(e)} }
-const forceRelease = async(req,res,next)=>{ try{await svc.forceRelease(+req.params.id,scopeOf(req));return successResponse(res,null,'分拣格已释放')}catch(e){next(e)} }
+async function forceRelease(req, res, next) {
+  try {
+    const data = await svc.forceRelease(Number(req.params.id), {
+      scopeWarehouseIds: effectiveScopeOf(req),
+      expectedTaskId: req.body?.expectedTaskId,
+      requestKey: extractRequestKey(req),
+      userId: req.user.userId,
+    })
+    return successResponse(res, data, data.replayed ? '已查到原释放结果，本次没有解除新的占用' : '分拣格已释放')
+  } catch (error) { next(error) }
+}
 const remove = async(req,res,next)=>{ try{await svc.remove(+req.params.id,scopeOf(req));return successResponse(res,null,'已删除')}catch(e){next(e)} }
 async function autoAssign(req, res, next) {
   try {

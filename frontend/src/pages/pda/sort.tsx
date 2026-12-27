@@ -14,6 +14,7 @@ import { useNavigate, useSearchParams } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import { autoAssignSortingBinsApi, getSortingBinsApi, scanProductForSortApi } from '@/api/sorting-bins'
 import type { SortingBin } from '@/api/sorting-bins'
+import { BIN_CODE_NOTICE, canAssignSortingBin, needsBinCodeReview } from '@/lib/sortingBinCode'
 import { getPendingSortingBinTasksApi, getTaskByIdApi, sortDoneApi } from '@/api/warehouse-tasks'
 import PdaHeader, { PdaRefreshButton } from '@/components/pda/PdaHeader'
 import PdaCard from '@/components/pda/PdaCard'
@@ -156,8 +157,8 @@ export default function PdaSortPage() {
     queryKey: ['pda-sort-awaiting-bin'],
     queryFn: () => (
       typeof getPendingSortingBinTasksApi === 'function'
-        ? getPendingSortingBinTasksApi({ page: 1, pageSize: 100 }).then(r => r?.list ?? [])
-        : Promise.resolve([])
+        ? getPendingSortingBinTasksApi({ page: 1, pageSize: 100 })
+        : Promise.resolve(null)
     ),
     staleTime: 0,
     refetchOnMount: 'always',
@@ -166,7 +167,10 @@ export default function PdaSortPage() {
     refetchInterval: sortAction.networkStatus === 'online' ? 15_000 : false,
     retry: false,
   })
-  const awaitingBinTasks = Array.isArray(awaitingBinQuery.data) ? awaitingBinQuery.data : []
+  const awaitingBinTasks = Array.isArray(awaitingBinQuery.data?.list) ? awaitingBinQuery.data.list : []
+  const queueTotal = Number(awaitingBinQuery.data?.pagination?.total)
+  const awaitingBinTotal = Number.isSafeInteger(queueTotal) && queueTotal >= awaitingBinTasks.length
+    ? queueTotal : awaitingBinTasks.length
 
   async function handleProductScan(raw: string): Promise<PdaScanOutcome> {
     // 待确认期间冻结：不能再扫新的商品/取货码，否则会把「原目标」换掉、与冻结记录不一致
@@ -188,6 +192,10 @@ export default function PdaSortPage() {
       }
       if (!result.sortingBinCode) { err(`任务 ${result.taskNo} 当前暂无空闲分拣格，打包释放空格后系统将自动分配，请稍后刷新重试`); return 'rejected' }
       const binCode = result.sortingBinCode
+      if (needsBinCodeReview(binCode)) {
+        err(`任务 ${result.taskNo} 的${BIN_CODE_NOTICE}`)
+        return 'rejected'
+      }
       const isPickCode = Boolean(result.isPickCode)
       const resolvedQty = isPickCode ? Number(result.qty ?? 0) : Number(result.sortableQty ?? result.pickedQty ?? 0)
       if (!isPickCode && !(resolvedQty > 0)) {
@@ -283,7 +291,8 @@ export default function PdaSortPage() {
   }
 
   const occupiedBins = (bins ?? []).filter(b => b.status === 2)
-  const freeBins     = (bins ?? []).filter(b => b.status === 1)
+  const freeBins = (bins ?? []).filter(canAssignSortingBin)
+  const reviewCount = (bins ?? []).filter(bin => needsBinCodeReview(bin.code)).length
   const lastAttempt = useRef<{ queue: string; updatedAt: number; key: string; pending: boolean } | null>(null)
   const [failedQueue, setFailedQueue] = useState('')
   const queue = awaitingBinTasks.length && freeBins.length
@@ -474,16 +483,19 @@ export default function PdaSortPage() {
           <PdaCard padding="sm" className="border-warning/40 bg-warning/10 space-y-2">
             <div className="flex items-center justify-between gap-2">
               <p className="text-xs font-semibold text-warning-ink">
-                {freeBins.length ? '等待分配分拣格' : '等待空闲分拣格'}（{awaitingBinTasks.length} 单）
+                {freeBins.length ? '等待分配分拣格' : '等待空闲分拣格'}（{awaitingBinTotal} 单）
               </p>
               <SoftStatusLabel label="排队中" tone="warning" />
             </div>
             <p className="text-xs text-foreground/80">
-              {!freeBins.length ? '当前没有空闲分拣格，释放空格后系统将自动分配。'
+              {!freeBins.length ? '当前没有可分配的格位，有可用格位后系统将自动分配。'
                 : !canSort ? '可查看排队进度，等待仓库作业员补分。'
                   : failedQueue === queue ? '补分失败，点刷新重试，也可等待系统自动重试。'
                     : '系统将按顺序分配空格，请稍候。'}
             </p>
+            {awaitingBinTotal > awaitingBinTasks.length && (
+              <p className="text-xs text-muted-foreground">仅显示前 {awaitingBinTasks.length} 单</p>
+            )}
             <div className="space-y-1.5">
               {awaitingBinTasks.map(t => (
                 <div key={t.id} className="flex items-center justify-between gap-2 rounded-lg border border-warning/30 bg-background/80 px-2.5 py-1.5 text-xs">
@@ -509,7 +521,7 @@ export default function PdaSortPage() {
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between gap-2">
                   <p className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">分拣格状态 · 点占用格看明细</p>
-                  <span className="text-xs tabular-nums text-muted-foreground">空闲 {freeBins.length}</span>
+                  <span className="text-xs tabular-nums text-muted-foreground">可分配 {freeBins.length}</span>
                 </div>
                 <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs tabular-nums">
                   <span className="inline-flex items-center gap-1 text-success-ink">
@@ -526,13 +538,16 @@ export default function PdaSortPage() {
                   </span>
                 </div>
               </div>
+              {reviewCount > 0 && (
+                <p role="status" className="text-xs text-warning-ink">{reviewCount} 个{BIN_CODE_NOTICE}这些格位不参与新分配。</p>
+              )}
               <div className="grid grid-cols-3 gap-2">
                 {(bins ?? []).map((bin: SortingBin) => {
                   if (bin.status !== 2) {
                     return (
                       <div key={bin.id} className="min-w-0 rounded-xl border border-border bg-card p-3 text-center">
                         <p className="font-mono text-lg font-black text-muted-foreground [overflow-wrap:anywhere]">{bin.code}</p>
-                        <PdaOverviewText className="mt-0.5">空闲</PdaOverviewText>
+                        <PdaOverviewText className="mt-0.5">{canAssignSortingBin(bin) ? '空闲' : '待核对'}</PdaOverviewText>
                       </div>
                     )
                   }
@@ -564,6 +579,7 @@ export default function PdaSortPage() {
                         </span>
                       )}
                       <p className={`font-mono text-lg font-black [overflow-wrap:anywhere] ${codeTone}`}>{bin.code}</p>
+                      {needsBinCodeReview(bin.code) && <p className="text-xs text-warning-ink">格号待核对</p>}
                       <PdaOverviewText className="mt-0.5 text-foreground/80">
                         {bin.customerName ?? bin.currentTaskNo ?? '占用中'}
                       </PdaOverviewText>

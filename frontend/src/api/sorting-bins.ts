@@ -156,8 +156,11 @@ export const batchCreateSortingBinsApi = (data: { warehouseId: number; prefix: s
 export const updateSortingBinApi = (id: number, data: { remark?: string; capacity?: number | null }) =>
   client.patch(`/sorting-bins/${id}`, data)
 
-export const releaseSortingBinApi = (id: number) =>
-  client.post(`/sorting-bins/${id}/release`)
+export type SortingBinRelease = { binId: number; taskId: number; replayed?: boolean }
+export const releaseSortingBinApi = (id: number, expectedTaskId: number, requestKey: string) =>
+  client.post<SortingBinRelease>(`/sorting-bins/${id}/release`, { expectedTaskId }, {
+    headers: withRequestKeyHeaders(requestKey), skipGlobalError: true,
+  })
 
 export const deleteSortingBinApi = (id: number) =>
   client.delete(`/sorting-bins/${id}`)

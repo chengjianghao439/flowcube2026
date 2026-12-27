@@ -16,6 +16,7 @@ import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 
 const state = vi.hoisted(() => ({
   submitBlocked: false,
+  binCode: 'A01',
   blockedReason: null as string | null,
   pendingRecord: null as Record<string, unknown> | null,
   onConfirmed: null as null | ((data: unknown, ctx: { recovered: boolean }) => Promise<void>),
@@ -59,7 +60,7 @@ vi.mock('@/api/sorting-bins', () => ({
   scanProductForSortApi: async () => ({
     productCode: 'P1', productName: '测试商品', unit: '个',
     requiredQty: 10, pickedQty: 10, itemId: 9, taskId: 42, taskNo: 'WT001',
-    customerName: '测试客户', warehouseId: 1, sortingBinId: 7, sortingBinCode: 'A01',
+    customerName: '测试客户', warehouseId: 1, sortingBinId: 7, sortingBinCode: state.binCode,
     taskItemCount: 1, sortableQty: 10,
   }),
 }))
@@ -108,6 +109,7 @@ const cancelButton = () =>
 
 beforeEach(() => {
   state.submitBlocked = false
+  state.binCode = 'A01'
   state.blockedReason = null
   state.pendingRecord = null
   state.onConfirmed = null
@@ -182,4 +184,12 @@ test('非恢复路径（正常提交）不在 onConfirmed 里重复提示，避�
     await state.onConfirmed!({ allSorted: true }, { recovered: false })
   })
   expect(state.feedback).toHaveLength(0)
+})
+
+test('已占用的旧异常格在获取分拣目标时提示核对，不把打印码当作普通格', async () => {
+  state.binCode = ' A01'
+  mount()
+  await act(async () => { state.scannerOnScan?.('P-CODE-1') })
+  expect(state.feedback.at(-1)?.text).toMatch(/WT001.*核对/)
+  expect(cancelButton()).toBeFalsy()
 })

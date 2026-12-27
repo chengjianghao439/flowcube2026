@@ -87,7 +87,14 @@ router.post('/:id/print-label',
 )
 
 // POST /api/sorting-bins/:id/release
-router.post('/:id/release', requirePermission(PERMISSIONS.SORTING_BIN_MANAGE), ctrl.forceRelease)
+router.post('/:id/release',
+  pdaSessionOptional(),
+  requirePermission(PERMISSIONS.SORTING_BIN_MANAGE),
+  validatePositiveIntParam('id', '分拣格编号'),
+  // 缺少任务的旧客户端由服务给出专门的刷新提示。
+  validateBody(z.object({ expectedTaskId: z.number().int().positive().optional() }).optional()),
+  ctrl.forceRelease,
+)
 
 // DELETE /api/sorting-bins/:id
 router.delete('/:id', requirePermission(PERMISSIONS.SORTING_BIN_MANAGE), ctrl.remove)

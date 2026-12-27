@@ -6,6 +6,7 @@ const { lockStatusRow } = require('../../utils/statusTransition')
 const { beginResourceOperationRequest, completeOperationRequest } = require('../../utils/operationRequest')
 const { WT_STATUS, WT_STATUS_NAME } = require('../../constants/warehouseTaskStatus')
 const sortingBins = require('../sorting-bins/sorting-bins.service')
+const { ASSIGNABLE_CODE_SQL } = require('../sorting-bins/sorting-bins.code')
 const { WT_EVENT, record: recordEvent } = require('./warehouse-task-events.service')
 const { logSideEffectFailure } = require('./warehouse-tasks.helpers')
 
@@ -105,7 +106,8 @@ async function assignQueuedBins(conn, warehouseId, { source, userId = null, oper
   )
   if (!tasks.length) return []
   const [bins] = await conn.query(
-    'SELECT id,code FROM sorting_bins WHERE warehouse_id=? AND status=1 AND current_task_id IS NULL ORDER BY id LIMIT ? FOR UPDATE',
+    `SELECT id,code FROM sorting_bins WHERE warehouse_id=? AND status=1 AND current_task_id IS NULL
+       AND ${ASSIGNABLE_CODE_SQL} ORDER BY id LIMIT ? FOR UPDATE`,
     [warehouseId, tasks.length],
   )
   if (!bins.length) return []
@@ -180,7 +182,8 @@ async function autoAssignAfterCommit(warehouseIds, source) {
   let available
   try {
     const [rows] = await pool.query(
-      'SELECT DISTINCT warehouse_id FROM sorting_bins WHERE warehouse_id IN (?) AND status=1 AND current_task_id IS NULL',
+      `SELECT DISTINCT warehouse_id FROM sorting_bins WHERE warehouse_id IN (?) AND status=1 AND current_task_id IS NULL
+         AND ${ASSIGNABLE_CODE_SQL}`,
       [ids],
     )
     available = new Set(rows.map(row => Number(row.warehouse_id)))

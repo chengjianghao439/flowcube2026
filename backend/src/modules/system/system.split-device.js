@@ -28,6 +28,13 @@ async function ensureSplitReceiptDevice(req, res, action) {
     await new Promise((resolve, reject) => optional(req, res, error => error ? reject(error) : resolve()))
     req.splitDeviceChecked = true
   }
+  // 完整动作和宽前缀回查均按实际匹配的释放动作复核当前管理权限。
+  if (/^warehouse\.releaseSortingBin(?:[.:]|$)/.test(String(action))) {
+    const { requirePermission } = require('../../middleware/auth')
+    const { PERMISSIONS } = require('../../constants/permissions')
+    const check = requirePermission(PERMISSIONS.SORTING_BIN_MANAGE)
+    await new Promise((resolve, reject) => check(req, res, err => err ? reject(err) : resolve()))
+  }
   // 前置设备校验已完成也要返回命中的资源校验器，不能让完整动作跳过复核。
   return workGuard(action)
 }

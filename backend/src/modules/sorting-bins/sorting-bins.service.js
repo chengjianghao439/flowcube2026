@@ -4,7 +4,8 @@
  */
 const { pool } = require('../../config/db')
 const AppError = require('../../utils/AppError')
-const { assertSortingBinCode } = require('./sorting-bins.code')
+const { assertSortingBinCode, ASSIGNABLE_CODE_SQL } = require('./sorting-bins.code')
+const { beginResourceOperationRequest, completeOperationRequest } = require('../../utils/operationRequest')
 const { withTransaction } = require('../../utils/tx')
 const { lockWarehouseReferences } = require('../warehouses/warehouse-references')
 const { assertInScope, scopeFilter } = require('../../utils/warehouseScope')
@@ -529,7 +530,8 @@ async function remove(id, scopeWarehouseIds = null) {
  */
 async function assignToTask(conn, { warehouseId, taskId }) {
   const [[bin]] = await conn.query(
-    'SELECT id, code FROM sorting_bins WHERE warehouse_id=? AND status=1 AND current_task_id IS NULL ORDER BY id ASC LIMIT 1 FOR UPDATE',
+    `SELECT id, code FROM sorting_bins WHERE warehouse_id=? AND status=1 AND current_task_id IS NULL
+       AND ${ASSIGNABLE_CODE_SQL} ORDER BY id ASC LIMIT 1 FOR UPDATE`,
     [warehouseId],
   )
   if (!bin) return null  // 无空闲格，不强制（允许无分拣格运作）
@@ -582,42 +584,63 @@ async function releaseByTask(conn, taskId) {
   )
 }
 
-/**
- * 强制释放（管理员手动释放）
- */
-async function forceRelease(id, scopeWarehouseIds = null) {
-  // 先读取任务 ID，再依照任务→分拣格的统一锁序获取行锁；锁后复查绑定，
-  // 避免读取期间旧任务释放、别的任务占用同一格时把新绑定误清空。
-  for (let attempt = 0; attempt < 3; attempt += 1) {
-    const [[snapshot]] = await pool.query('SELECT warehouse_id,current_task_id FROM sorting_bins WHERE id=?', [id])
-    if (!snapshot) throw new AppError('分拣格不存在', 404)
-    assertInScope(scopeWarehouseIds, snapshot.warehouse_id, '分拣格')
-    const conn = await pool.getConnection()
-    try {
-      await conn.beginTransaction()
-      if (snapshot.current_task_id) {
-        await conn.query('SELECT id FROM warehouse_tasks WHERE id=? FOR UPDATE', [snapshot.current_task_id])
-      }
-      const [[bin]] = await conn.query('SELECT warehouse_id,current_task_id FROM sorting_bins WHERE id=? FOR UPDATE', [id])
-      if (!bin) throw new AppError('分拣格不存在', 404)
-      assertInScope(scopeWarehouseIds, bin.warehouse_id, '分拣格')
-      if (Number(bin.current_task_id || 0) !== Number(snapshot.current_task_id || 0)) {
-        await conn.rollback()
-        continue
-      }
-      if (bin.current_task_id) {
-        await conn.query(
-          'UPDATE warehouse_tasks SET sorting_bin_id=NULL, sorting_bin_code=NULL WHERE id=? AND sorting_bin_id=?',
-          [bin.current_task_id, id],
-        )
-      }
-      await conn.query('UPDATE sorting_bins SET status=1,current_task_id=NULL WHERE id=?', [id])
-      await conn.commit()
-      return
-    } catch (error) { await conn.rollback(); throw error }
-    finally { conn.release() }
+// 主管手工释放只作用于确认时看到的任务。打包、取消和归还由原事务调用 releaseByTask。
+async function forceRelease(id, { expectedTaskId, requestKey, userId, scopeWarehouseIds }) {
+  if (!Number.isSafeInteger(expectedTaskId) || expectedTaskId <= 0) {
+    throw new AppError('未能核对原占用任务，请刷新后再释放分拣格', 400, 'SORTING_BIN_RELEASE_TARGET_REQUIRED')
   }
-  throw new AppError('分拣格占用状态已变化，请刷新后重试', 409, 'SORTING_BIN_RELEASE_CONFLICT')
+  if (!requestKey) throw new AppError('请提供稳定的请求键后重试', 400, 'REQUEST_KEY_REQUIRED')
+  const conflict = () => new AppError('分拣格占用任务已变化，请刷新后重新核对', 409, 'SORTING_BIN_RELEASE_CONFLICT')
+  return withTransaction(async conn => {
+    // 与分拣、补分、取消和打包同序。绝不在重试时改用后来占格的任务。
+    const [[task]] = await conn.query(
+      'SELECT warehouse_id, status, sorting_bin_id FROM warehouse_tasks WHERE id=? AND deleted_at IS NULL FOR UPDATE',
+      [expectedTaskId],
+    )
+    if (!task) throw conflict()
+    assertInScope(scopeWarehouseIds, task.warehouse_id, '仓库任务')
+    const [[bin]] = await conn.query(
+      'SELECT warehouse_id, status, current_task_id FROM sorting_bins WHERE id=? FOR UPDATE', [id],
+    )
+    if (bin) {
+      assertInScope(scopeWarehouseIds, bin.warehouse_id, '分拣格')
+      if (Number(task.warehouse_id) !== Number(bin.warehouse_id)) throw conflict()
+    }
+    const resource = { resourceType: 'sorting_bin', resourceId: id }
+    const state = await beginResourceOperationRequest(conn, {
+      ...resource, action: 'warehouse.releaseSortingBin', requestKey, userId, intent: { body: { expectedTaskId } },
+    })
+    // 已释放的空格可能已删除或重新分配。原任务仍是本次操作的仓库依据。
+    if (state.replay) {
+      const original = state.responseData
+      if (original?.taskId !== expectedTaskId || original.binId !== id) throw conflict()
+      return { ...original, replayed: true }
+    }
+    if (!bin || Number(bin.status) !== 2 || Number(bin.current_task_id) !== expectedTaskId ||
+        Number(task.sorting_bin_id) !== id) throw conflict()
+    if (![WT_STATUS.SHIPPED, WT_STATUS.CANCELLED].includes(Number(task.status))) {
+      const [[progress]] = await conn.query(
+        'SELECT EXISTS(SELECT 1 FROM warehouse_task_items WHERE task_id=? AND sorted_qty>0) AS has_sorted,' +
+        ' EXISTS(SELECT 1 FROM sorting_bin_items WHERE task_id=?) AS has_records',
+        [expectedTaskId, expectedTaskId],
+      )
+      if (Number(progress.has_sorted) || Number(progress.has_records)) {
+        throw new AppError('该任务已有分拣进度，不能手工释放。请核对格内实物，按任务流程处理', 409, 'SORTING_BIN_RELEASE_IN_PROGRESS')
+      }
+    }
+    const [unlinked] = await conn.query(
+      'UPDATE warehouse_tasks SET sorting_bin_id=NULL, sorting_bin_code=NULL WHERE id=? AND sorting_bin_id=?',
+      [expectedTaskId, id],
+    )
+    const [released] = await conn.query(
+      'UPDATE sorting_bins SET status=1,current_task_id=NULL WHERE id=? AND status=2 AND current_task_id=?',
+      [id, expectedTaskId],
+    )
+    if (unlinked.affectedRows !== 1 || released.affectedRows !== 1) throw conflict()
+    const data = { binId: id, taskId: expectedTaskId }
+    await completeOperationRequest(conn, state, { ...resource, data, message: '分拣格已释放' })
+    return data
+  })
 }
 
 /**
