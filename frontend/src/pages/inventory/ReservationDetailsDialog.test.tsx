@@ -18,7 +18,7 @@ vi.mock('@/hooks/useWarehouses', () => ({ useWarehousesActive: () => ({ data: []
 vi.mock('@/hooks/useCategories', () => ({ useCategoryTree: () => ({ data: [] }) }))
 vi.mock('@/hooks/useProductQtyPolicies', () => ({ useProductQtyPolicies: () => () => true }))
 vi.mock('@/components/shared/ContainerDrawer', () => ({ default: () => null }))
-vi.mock('@/components/finder', () => ({ ProductFinder: () => null }))
+vi.mock('@/components/finder', () => ({ ProductFinder: () => null, CategoryFinder: () => null }))
 vi.mock('@/components/ui/dialog', async importOriginal => ({ ...await importOriginal<typeof import('@/components/ui/dialog')>(), Dialog: ({ open, children }: { open: boolean; children: React.ReactNode }) => open ? <div role="dialog">{children}</div> : null, DialogHeader: ({ children, description }: { children: React.ReactNode; description?: React.ReactNode }) => <div>{children}<div className="fc-dialog-caption">{description}</div></div>, ...Object.fromEntries(['Content', 'Title', 'Footer', 'Description'].map(k => [`Dialog${k}`, ({ children, className }: { children: React.ReactNode; className?: string }) => <div className={className}>{children}</div>])) }))
 const item = { productId: 7, warehouseId: 8, productName: '商品A', warehouseName: '仓库A', unit: '件' }
 function result(productId = 7, warehouseId = 8, orderNo = 'SO-当前') {

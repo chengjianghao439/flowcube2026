@@ -112,6 +112,7 @@ function saleCreateFixture({ replay = false, warehouse = 8, line = 8, returned =
   }
   const receipt = 'modules/returns/returns.create-receipt.js'
   const service = load('modules/returns/returns-sale.service.js', {
+    '../../constants/saleOrderStatus': require('../backend/src/constants/saleOrderStatus'),
     '../../config/db': { pool }, '../../utils/AppError': AppError, '../../utils/cashMoney': require('../backend/src/utils/cashMoney'),
     '../../utils/warehouseScope': returnScope, '../../utils/requestContext': { getRequestId() { return null } },
     '../../utils/statusTransition': {}, '../../constants/documentStatusRules': {}, '../../utils/saleDocumentScope': {}, '../../utils/pagination': {},

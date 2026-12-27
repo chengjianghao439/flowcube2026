@@ -112,7 +112,8 @@ function SupplierRefundWorkspace() {
     const total = list.data?.pagination.total ?? 0;
     const columns: TableColumn<SupplierRefund>[] = [
       { key: 'refund_no', title: '退款单号', width: 260, render: (_, r) => <Button variant="link" className="h-auto whitespace-normal px-0 text-left text-doc-code" disabled={!scope.current() || !list.ready} onClick={event => { if (scope.current()) { selectedTrigger.current = event.currentTarget; setSelected(r.id); } }}>{r.refund_no}</Button> },
-      { key: 'supplier_name', title: '供应商 / 仓库', width: 240, render: (_, r) => <div className="space-y-1"><p>{r.supplier_name || '原单未记录供应商名称'}</p><p className="text-xs text-muted-foreground">{r.warehouse_name || `原仓库 #${r.warehouse_id}`}</p></div> },
+      { key: 'supplier_name', title: '供应商', width: 160, render: (_, r) => r.supplier_name || '原单未记录供应商名称' },
+      { key: 'warehouse_name', title: '仓库', width: 140, render: (_, r) => r.warehouse_name || `原仓库 #${r.warehouse_id}` },
       { key: 'purchase_return_no', title: '关联原单', width: 200, render: (_, r) => <div className="space-y-1 text-xs"><p>采购退货 <span className="text-doc-code">{r.purchase_return_no || `#${r.purchase_return_id}`}</span></p><p className="text-muted-foreground">采购 <span className="text-doc-code">{r.purchase_order_no || `#${r.purchase_order_id}`}</span></p></div> },
       { key: 'amount', title: '退款金额', width: 130, align: 'right', render: v => <span className="tabular-nums">{refundCashLabel(v)}</span> },
       { key: 'refund_date', title: '真实银行回款日', width: 150, render: v => <span className="tabular-nums">{String(v || '—')}</span> },
@@ -137,7 +138,7 @@ function SupplierRefundWorkspace() {
         </div>
       )}
       {readable && (list.isError ? <QueryErrorState error={list.error} title="供应商退款加载失败" onRetry={list.retry} /> : (
-        <DataTable fluid virtualized scrollLabel="供应商退款表格" columnStorageKey="supplier-refunds" preserveFocus
+        <DataTable fluid virtualized scrollLabel="供应商退款表格" columnStorageKey="supplier-refunds:v2" preserveFocus
           retainFocusedRow={selected !== null} columns={columns} data={rows} rowKey="id" loading={!list.ready}
           emptyText={status && list.data?.truncated ? '已加载的退款单中没有匹配项' : '当前条件下没有供应商退款单'} />
       ))}

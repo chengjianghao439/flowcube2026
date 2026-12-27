@@ -17,7 +17,7 @@ vi.mock('@/hooks/useActiveWorkspaceTab', async () => {
   return { useActiveWorkspaceTab: () => useLocation().pathname === '/inventory' }
 })
 vi.mock('@/hooks/useProductQtyPolicies', () => ({ useProductQtyPolicies: () => () => false }))
-vi.mock('@/components/finder', () => ({ ProductFinder: () => null }))
+vi.mock('@/components/finder', () => ({ ProductFinder: () => null, CategoryFinder: () => null }))
 vi.mock('@/components/shared/WarehouseSelect', () => ({ WarehouseSelect: () => <span>合成原仓</span> }))
 vi.mock('@/components/shared/DatePicker', () => ({ DatePicker: ({ value, onChange }: { value: string; onChange: (value: string) => void }) => <input type="date" value={value} onChange={e => onChange(e.target.value)} /> }))
 vi.mock('@/components/shared/ContainerDrawer', () => ({ default: () => null }))

@@ -24,13 +24,13 @@ const scroll = 'space-y-1'
 export function ListLowStock() {
   const { data, isLoading, error, refetch } = useLowStock(10)
   const { can } = usePermission()
-  const canReplenish = can(PERMISSIONS.REPORT_VIEW)
+  const canReplenish = can([PERMISSIONS.PROCUREMENT_PLAN_VIEW, PERMISSIONS.REPORT_VIEW])
   const navigate = useNavigate()
   const addTab = useWorkspaceStore(s => s.addTab)
   function openReplenishment(code: string, name: string) {
     if (!canReplenish) return
-    const path = `/reports/replenishment?keyword=${encodeURIComponent(code || name)}`
-    if (addTab({ key: path, title: '补货建议', path })) navigate(path)
+    const path = `/procurement?keyword=${encodeURIComponent(code || name)}`
+    if (addTab({ key: path, title: '采购计划与补货', path })) navigate(path)
   }
   return (
     <WidgetShell loading={isLoading} error={error} onRetry={() => void refetch()} title="低库存预警" icon={AlertTriangle} tone="danger" scrollBody

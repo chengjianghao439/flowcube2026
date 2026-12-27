@@ -1,6 +1,6 @@
 /** Focus only; selection stays with each picker's guarded current result. */
 export function moveFinderFocus<T>(event: React.KeyboardEvent<HTMLElement>, rows: T[], index: number,
-  keyOf: (row: T) => number, scrollToIndex?: ((index: number) => void) | null,
+  keyOf: (row: T) => string | number, scrollToIndex?: ((index: number) => void) | null,
   disabled: (row: T) => boolean = () => false): void {
   if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key) || !rows.length) return
   event.preventDefault()

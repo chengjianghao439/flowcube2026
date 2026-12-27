@@ -21,6 +21,7 @@ const TYPE_NAME = {
   9: '散件盒标签(ZPL)',
   10: '库位条码标签(ZPL)',
   11: '取货标签(ZPL)',
+  12: '分拣格条码标签(ZPL)',
 }
 
 function checkedType(type) {

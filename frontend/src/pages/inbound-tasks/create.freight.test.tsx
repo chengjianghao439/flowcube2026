@@ -39,6 +39,18 @@ test('首次创建将缺失供应商和明细标在表单内，修正后聚焦�
   expect(state.save).not.toHaveBeenCalled()
 })
 
+test('未选供应商时点选择商品保持可点并标红聚焦供应商', async () => {
+  await render()
+  const add = [...host.querySelectorAll('button')].find(button => button.textContent?.trim() === '选择商品')!
+  expect(add.disabled).toBe(false)
+  await click('选择商品')
+  const supplier = input('供应商 *')
+  expect(document.activeElement).toBe(supplier)
+  expect(supplier.getAttribute('aria-invalid')).toBe('true')
+  expect(document.getElementById(supplier.getAttribute('aria-describedby')!)?.textContent).toBe('请先选择供应商')
+  expect(host.textContent).not.toContain('确定来源')
+})
+
 test('超过可建单数量显示在对应明细，并阻止保存旧数量', async () => {
   await chosen()
   const quantity = host.querySelector<HTMLInputElement>('[data-purchase-item-id="41"]')!

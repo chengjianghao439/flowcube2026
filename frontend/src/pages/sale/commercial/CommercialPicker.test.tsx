@@ -25,7 +25,7 @@ const kit = {
   disabledReasons: [], standaloneCompleteSetsByCurrentStock: 2
 }
 let host: HTMLDivElement, root: Root, owner: ReturnType<typeof captureKitReadOwner>
-let active: boolean, interactive: boolean, epoch: number, kind: 'kit' | 'ordinary'
+let active: boolean, interactive: boolean, epoch: number, kind: 'all' | 'kit' | 'ordinary'
 const selected = vi.fn(), closed = vi.fn(), requests: InternalAxiosRequestConfig[] = []
 const releases: (() => void)[] = []
 let respond: (config: InternalAxiosRequestConfig) => Promise<unknown>
@@ -307,7 +307,7 @@ test.each(['ordinary', 'kit'] as const)('%s picker has only eight data columns a
   expect(table.querySelectorAll('col')).toHaveLength(8)
   expect(row().cells).toHaveLength(8)
   expect(row().cells[0].textContent).toBe(pickerKind === 'kit' ? kit.code : product.code)
-  expect(table.querySelectorAll('thead button[aria-label$="列宽"]')).toHaveLength(8)
+  expect(table.querySelectorAll('thead button[aria-label$="列宽"]')).toHaveLength(7)
   expect(table.querySelectorAll('tbody button')).toHaveLength(0)
   expect(table.querySelector('[data-selection-column]')).toBeNull()
   expect(document.body.textContent).not.toContain('双击')
@@ -333,4 +333,31 @@ test('an unavailable kit cannot be chosen by double click or the footer', async 
   await doubleClickRow()
   expect(selected).not.toHaveBeenCalled()
   expect(button('确认选择').disabled).toBe(true)
+})
+
+test('unified all mode mixes ordinary and kit items in one container with type filter and composite keys', async () => {
+  kind = 'all'
+  const collidingProduct = { ...product, id: 1, code: 'P000001', name: '普通单品1' }
+  respond = async config => {
+    if (config.url === '/categories/tree') return categories
+    if (config.url === '/products/1') return collidingProduct
+    if (config.url === '/products/finder') return page([collidingProduct])
+    if (config.url === '/kits/finder') return page([kit])
+    return page([])
+  }
+  await draw()
+  await vi.waitFor(() => expect(document.querySelectorAll('tbody tr[aria-selected]')).toHaveLength(2))
+  expect(document.body.textContent).toContain('P000001')
+  expect(document.body.textContent).toContain('K000001')
+  expect(document.body.textContent).toContain('普通')
+  expect(document.body.textContent).toContain('成套')
+  // 按类型切换到成套配件，仅展示成套并支持双击选择
+  await click('成套配件')
+  await vi.waitFor(() => expect(document.querySelectorAll('tbody tr[aria-selected]')).toHaveLength(1))
+  expect(row().textContent).toContain('K000001')
+  await doubleClickRow()
+  await vi.waitFor(() => expect(selected).toHaveBeenCalledWith(expect.objectContaining({
+    code: 'K000001',
+    input: expect.objectContaining({ kind: 'kit', kitVersionId: 7 }),
+  })))
 })

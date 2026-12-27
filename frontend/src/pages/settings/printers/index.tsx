@@ -15,6 +15,8 @@ import { useDirtyGuard } from '@/hooks/useDirtyGuard'
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import { Button } from '@/components/ui/button'
+import { Label } from '@/components/ui/label'
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { ConfirmDialog } from '@/components/shared/ConfirmDialog'
 import { toast } from '@/lib/toast'
 import { isElectronRuntime } from '@/lib/platform'
@@ -24,11 +26,16 @@ import { SoftStatusLabel } from '@/components/shared/StatusBadge'
 import { activeTone } from '@/lib/statusTone'
 import type { TableColumn } from '@/types'
 import {
+  PRINT_MODE_LABELS,
+  PRINT_MODE_OPTIONS,
   usePrinters,
   useDeletePrinter,
   useTogglePrinterStatus,
   useUpdatePrinterClientAlias,
+  useUpdatePrinterMode,
+  useTestPrintPrinter,
   type Printer,
+  type PrinterPrintMode,
 } from '@/hooks/usePrinters'
 const TYPE_LABEL: Record<number, string> = { 1: '标签打印机', 2: '面单打印机', 3: 'A4打印机' }
 
@@ -67,15 +74,22 @@ function PrinterList({ capabilities }: { capabilities: ReturnType<typeof useClie
   const routesFor = (p: Printer) => (bindingQuery.data ?? []).filter(row => row.printer_id === p.id)
   const del = useDeletePrinter()
   const toggleStatus = useTogglePrinterStatus()
+  const updateMode = useUpdatePrinterMode()
+  const testPrint = useTestPrintPrinter()
   const [deleteTarget, setDeleteTarget] = useState<Printer | null>(null)
   const [rename, setRename] = useState<{ clientId: string; hostname: string; name: string; initialName: string } | null>(null)
+  const [modeDialog, setModeDialog] = useState<{ printer: Printer; mode: PrinterPrintMode; initialMode: PrinterPrintMode } | null>(null)
 
   const isDesktop = isElectronRuntime()
   const canUseSystemPrinters =
     isDesktop && typeof window.flowcubeDesktop?.getSystemPrinters === 'function'
 
   const aliasMutation = useUpdatePrinterClientAlias()
-  useDirtyGuard(useContext(TabPathContext), !!rename && canManagePrinters && (aliasMutation.isPending || rename.name !== rename.initialName))
+  useDirtyGuard(
+    useContext(TabPathContext),
+    (!!rename && canManagePrinters && (aliasMutation.isPending || rename.name !== rename.initialName))
+      || (!!modeDialog && canManagePrinters && (updateMode.isPending || modeDialog.mode !== modeDialog.initialMode)),
+  )
 
   function getDeviceName(p: Printer): string {
     return p.clientAliasName || p.clientHostname || p.clientId || '—'
@@ -89,11 +103,40 @@ function PrinterList({ capabilities }: { capabilities: ReturnType<typeof useClie
     })
   }
 
+  function savePrintMode() {
+    if (!modeDialog || !managePermissionRef.current || updateMode.isPending) return
+    updateMode.mutate({ id: modeDialog.printer.id, printMode: modeDialog.mode }, {
+      onSuccess: () => {
+        toast.success(`已切换为「${PRINT_MODE_LABELS[modeDialog.mode]}」`)
+        setModeDialog(null)
+      },
+      onError: (e: unknown) => toast.error(e instanceof Error ? e.message : '更新打印模式失败'),
+    })
+  }
+
+  function triggerTestPrint(p: Printer) {
+    if (!managePermissionRef.current || testPrint.isPending) return
+    testPrint.mutate(p.id, {
+      onSuccess: (res) => {
+        const modeText = PRINT_MODE_LABELS[res.printMode] ?? res.printMode
+        if (res.online) {
+          toast.success(`测试标签已提交（${modeText}），请观察打印机出纸`)
+        } else {
+          toast.warning(`测试标签已入队（${modeText}），当前所属电脑离线，上线后将自动出纸`)
+        }
+      },
+      onError: (e: unknown) => toast.error(e instanceof Error ? e.message : '测试打印提交失败'),
+    })
+  }
+
   const cols: TableColumn<Printer>[] = [
-    { key: 'name', title: '打印机', width: 170, render: (_, p) => (
-      <div className="break-all"><div className="font-medium">{p.name}</div>
-        <div className="text-helper">{TYPE_LABEL[p.type]} {p.description}</div></div>
-    ) },
+    { key: 'name', title: '打印机', width: 190, render: (_, p) => {
+      const modeLabel = p.type === 3 ? null : PRINT_MODE_LABELS[p.printMode ?? 'driver']
+      return (
+        <div className="break-all"><div className="font-medium">{p.name}</div>
+          <div className="text-helper">{[TYPE_LABEL[p.type], modeLabel, p.description].filter(Boolean).join(' · ')}</div></div>
+      )
+    } },
     { key: 'warehouseName', title: '所属仓库', width: 120, render: (_, p) => p.warehouseName || (p.warehouseId ? `仓库 #${p.warehouseId}` : '—') },
     {
       key: 'clientId', title: '所属电脑', width: 168,
@@ -123,6 +166,12 @@ function PrinterList({ capabilities }: { capabilities: ReturnType<typeof useClie
     { key: 'id', title: '操作', width: 120, render: (_, p) => canManagePrinters ? (
       <TableActionsMenu primaryVariant="outline" primaryLabel="绑定用途" menuDisabled={false} primaryDisabled={!ready || opening || !p.clientId || !p.warehouseId || p.type === 3}
         rowLabel={p.name} onPrimaryClick={() => void openBinding(p, false)} items={[
+          ...(p.type !== 3 && p.clientId ? [{ label: '测试打印', disabled: p.status !== 1 || testPrint.isPending, onClick: () => triggerTestPrint(p) }] : []),
+          ...(p.type !== 3 ? [{ label: '打印模式', afterMenuClose: true, onClick: () => {
+            if (!managePermissionRef.current) return
+            const cur = p.printMode ?? 'driver'
+            setModeDialog({ printer: p, mode: cur, initialMode: cur })
+          } }] : []),
           ...(p.clientId ? [{ label: '修改电脑名称', afterMenuClose: true, onClick: () => {
             if (managePermissionRef.current && p.clientId) setRename({ clientId: p.clientId, hostname: p.clientHostname || p.clientId, name: p.clientAliasName ?? '', initialName: p.clientAliasName ?? '' })
           } }] : []),
@@ -171,6 +220,34 @@ function PrinterList({ capabilities }: { capabilities: ReturnType<typeof useClie
             <DialogFooter>
               <Button variant="outline" disabled={aliasMutation.isPending} onClick={() => setRename(null)}>取消</Button>
               <Button type="submit" form="rename-printer-computer" loading={aliasMutation.isPending}>保存</Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
+      )}
+      {modeDialog && canManagePrinters && (
+        <Dialog open onOpenChange={open => { if (!open && !updateMode.isPending) setModeDialog(null) }}>
+          <DialogContent className="fc-form-dialog sm:max-w-md">
+            <DialogHeader description={[modeDialog.printer.name, modeDialog.printer.warehouseName].filter(Boolean).join(' · ')}>
+              <DialogTitle>切换打印模式</DialogTitle>
+            </DialogHeader>
+            <div className="fc-form-dialog-body space-y-3">
+              <div className="space-y-2">
+                <Label htmlFor="switch-printer-mode">打印模式</Label>
+                <Select value={modeDialog.mode} disabled={updateMode.isPending}
+                  onValueChange={v => setModeDialog(cur => cur ? { ...cur, mode: v as PrinterPrintMode } : null)}>
+                  <SelectTrigger id="switch-printer-mode" className="w-full"><SelectValue /></SelectTrigger>
+                  <SelectContent>
+                    {PRINT_MODE_OPTIONS.map(opt => <SelectItem key={opt.value} value={opt.value}>{opt.label}</SelectItem>)}
+                  </SelectContent>
+                </Select>
+                <p className="text-xs text-muted-foreground">
+                  {PRINT_MODE_OPTIONS.find(opt => opt.value === modeDialog.mode)?.hint}
+                </p>
+              </div>
+            </div>
+            <DialogFooter>
+              <Button type="button" variant="outline" disabled={updateMode.isPending} onClick={() => setModeDialog(null)}>取消</Button>
+              <Button type="button" loading={updateMode.isPending} onClick={savePrintMode}>保存</Button>
             </DialogFooter>
           </DialogContent>
         </Dialog>

@@ -8,6 +8,10 @@
 
 ---
 
+## 多模式打印和任务有效期
+
+工作站在领取任务的原连接读取打印模式。驱动位图、原生 ZPL 和 TSPL 都要携带同一次领取的送印确认。Windows 的位图与 RAW 脚本在每一份送入系统前再次确认，其他平台逐份提交前也要确认。已过期、工作站失联或确认失败时停止后续份数，保留已提交份数供人工核对。不得因驱动超时、临时文件清理失败或结果未明而换模式重发。回归在 `tests/security-print-remediation.test.js` 和 `frontend/src/components/desktop/DesktopPrintClientBridge.test.tsx`，模拟提交不能证明现场实际出纸。
+
 ## 箱贴的当前状态和历史结果
 
 桌面 RAW 打印完成后只清理本次创建的标签临时目录。遇到临时文件占用等错误，分别等待 50、100 毫秒后再试清理，最多三次。清理失败的目录可能残留，客户端本机仅记录固定告警，不记录路径和内容。投递成功仍按成功上报，驱动报错仍保留原错误。清理失败本身不会再次送印。回归见 `tests/security-print-remediation.test.js`。
@@ -73,6 +77,12 @@ Windows RAW 标签提交按份检查写入字节数、[结束打印页](https://
 商品本身无仓库归属。自动选仓时只统计账号可见、打印机启用且电脑凭据有效的商品标签绑定。另一仓只有停用占位时可选唯一可用仓。两仓均有有效设备时，即使只有一台在线，也不自动选仓。
 
 在连接打印机的电脑上打开「设置 → 打印机管理 → 绑定打印机」。同一电脑可绑定多台，同名设备按电脑区分。同一台共享网络打印机只选一台电脑负责出纸，搬机用原记录的「重新绑定到本机」。每个用途独立选择全部或多个区域。全部区域自动覆盖新增区域。按区拆分时先让一台覆盖全部，再添加其他设备并收窄原范围。
+
+迁移 356 为 `printers` 新增 `print_mode`（默认 `driver`），支持按设备独立选择打印模式：
+- `driver`（系统驱动通用，默认）：桌面端将 1-bit 标签位图按真实毫米尺寸、0 边距、最近邻无缩放交给 Windows GDI（`print-gdi-bitmap.ps1`）或 CUPS 系统驱动输出，适配斑马、佳博、芯烨、汉印、得力、快麦、TSC 等所有已安装系统驱动的打印机；纯指令 ZPL（如电子面单或手写 ZPL 模板）自动回退 ZPL RAW。
+- `zpl_raw`（ZPL 直打）：桌面端将光栅标签切分为 64 行短条带并进行 ZPL-II 标准 ASCII RLE 压缩，指令间和末尾补齐 `\r\n` 换行后经 RAW 发送，兼容真斑马及小缓冲 ZPL 仿真机。
+- `tspl_raw`（TSPL 直打）：将同一 1-bit 位图按 TSPL `BITMAP` 极性（`0=黑, 1=白`）编码后经 RAW 发送；遇到纯 ZPL 指令明确报错提示，不静默发送。
+「设置 → 打印机管理」支持随时切换打印模式并通过 `POST /api/printers/:id/test-print` 发起测试打印核对出纸；「分拣格管理」支持单格（`POST /api/sorting-bins/:id/print-label`）与批量（`POST /api/sorting-bins/print-labels`）打印 75×50mm Code128 分拣格条码（自动按本仓 `location_label` → `rack_label` → `container_label` → `inventory_label` 选机，供 PDA 分拣/复核扫码）。回归见 `npm run test:print`（`tests/label-multi-mode-print.test.js`、`tests/sorting-bin-print-label.test.js`），实际出纸与扫码清晰度仍需在 Windows 真机现场验收。
 
 升级后仓内分配优先于公司级默认。旧桌面尝试把已分区或已有其他设备负责的用途改为公司级默认时会被拒绝。升级桌面端后在「打印机管理」核对设备、用途和区域。PDA 按库位打印盘盈标签时只取该库位的任务，按商品操作时汇总该商品各库位的任务。
 

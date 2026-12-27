@@ -10,7 +10,7 @@ import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import { webcrypto } from 'node:crypto'
 import api, { getApiClientBaseURL, setApiClientBaseURL } from '@/api/client'
 import { useAuthStore } from '@/store/authStore'
-import Dialog from './ReserveAllocationDialog'
+import SaleReservePanel from './SaleReservePanel'
 
 const toasts=vi.hoisted(()=>({error:vi.fn(),success:vi.fn(),warning:vi.fn()}))
 vi.mock('@/lib/toast',()=>({toast:toasts}))
@@ -25,6 +25,7 @@ const transport=async(input:RequestInfo|URL,init?:RequestInit)=>{
  const text=await r.clone().text();calls.push({method:r.method,path,...(text?{body:JSON.parse(text)}:{})})
  let data:unknown,status=200
  if(r.method==='GET'&&path==='/api/sale/7/reserve-preview'){status=denyPreview?403:200;data=partial?{...preview,items:preview.items.map(i=>({...i,reservedQty:1,remainToReserve:1}))}:preview}
+ else if(r.method==='GET'&&path==='/api/fulfillment/sale/7'){data={document:{type:'sale',id:7,no:'SL0007',status:2,shipDate:'2026-12-25',promisedDate:'2026-12-25',estimatedDate:null,processingDays:0,etaSource:'stock',dateOverride:null,items:preview.items.map(i=>({itemId:i.itemId,productId:i.productId,productCode:i.productCode,productName:i.productName,unit:i.unit,orderedQty:i.quantity,shippedQty:0,reservedQty:i.quantity,unreservedQty:0,stockQty:2,availableQty:0,warehouseId:i.currentWarehouseId,warehouseName:i.currentWarehouseName,gapQty:0,promisedDate:'2026-12-25',estimatedDate:null,etaSource:'stock',dateOverride:null,sources:[]}))},issues:[],commitments:[],candidates:[],summary:{openCount:0,blockingCount:0,overdueCount:0,unassignedCount:0}}}
  else if(r.method==='GET'&&path==='/api/warehouses/active'){status=mayViewWarehouses?200:403;data=[{id:1,name:'合成仓库'}]}
  else if(r.method==='POST'&&path==='/api/sale/7/reserve')data=null
  else{unexpected.push(`${r.method} ${path}`);throw Error('未登记的网络调用')}
@@ -47,7 +48,7 @@ afterEach(async()=>{
  useAuthStore.setState(oldAuth);setApiClientBaseURL(oldBase);if(oldLocks)Object.defineProperty(navigator,'locks',oldLocks);else Reflect.deleteProperty(navigator,'locks')
  vi.restoreAllMocks();vi.unstubAllGlobals();localStorage.clear();sessionStorage.clear();expect(unexpected).toEqual([])
 })
-async function mount(){await act(async()=>root.render(<MemoryRouter><QueryClientProvider client={qc}><Dialog open orderId={7} onClose={vi.fn()} onShortage={vi.fn()}/></QueryClientProvider></MemoryRouter>))}
+async function mount(){await act(async()=>root.render(<MemoryRouter><QueryClientProvider client={qc}><SaleReservePanel orderId={7} defaultEditing onShortage={vi.fn()}/></QueryClientProvider></MemoryRouter>))}
 async function flush(){await act(async()=>{await new Promise(r=>setTimeout(r,15))})}
 test.each([false,true])('申请人目录查看权%s：占库仅用本单预览，不请求额外仓库或审批接口',async mayView=>{
  mayViewWarehouses=mayView;await mount()
@@ -59,31 +60,34 @@ test('真实预览权限错误仍显示并封住写入，不能静默吞掉403',
  denyPreview=true;await mount();await vi.waitFor(async()=>{await flush();expect(document.body.textContent).toContain('无操作权限')})
  expect(toasts.error).toHaveBeenCalledWith('无操作权限')
  expect(document.querySelector('input[type="number"]')).toBeNull()
- const button=[...document.querySelectorAll<HTMLButtonElement>('button')].find(b=>b.textContent?.includes('确认占用'))!
+ const button=[...document.querySelectorAll<HTMLButtonElement>('button')].find(b=>b.textContent?.trim()==='保存')!
  expect(button.disabled).toBe(true);expect(calls).toEqual([{method:'GET',path:'/api/sale/7/reserve-preview'}])
 })
 test('申请人只从本单预览选择仓库并正常提交，仍不请求目录或审批接口',async()=>{
  await mount();await vi.waitFor(async()=>{await flush();expect(warehouseTrigger().tagName).toBe('BUTTON')})
  await chooseWarehouse('合成第二仓')
- const button=[...document.querySelectorAll<HTMLButtonElement>('button')].find(b=>b.textContent?.trim()==='确认占用')!
+ const fillBtn=[...document.querySelectorAll<HTMLButtonElement>('button')].find(b=>b.textContent?.trim()==='一键全占')!
+ await act(async()=>fillBtn.click())
+ const button=[...document.querySelectorAll<HTMLButtonElement>('button')].find(b=>b.textContent?.trim()==='保存')!
  expect(button.disabled).toBe(false);await act(async()=>button.click())
  await vi.waitFor(()=>expect(calls.filter(c=>c.method==='POST'),JSON.stringify(toasts.error.mock.calls)).toHaveLength(1))
  await vi.waitFor(()=>expect(toasts.success).toHaveBeenCalledWith('库存已占用'))
  expect(calls.find(c=>c.method==='POST')).toEqual({method:'POST',path:'/api/sale/7/reserve',body:{items:[{id:17,warehouseId:2,warehouseName:'合成第二仓',qty:2}]}})
- expect(calls.filter(c=>c.method==='GET').every(c=>c.path==='/api/sale/7/reserve-preview')).toBe(true)
+ expect(calls.filter(c=>c.method==='GET').every(c=>c.path==='/api/sale/7/reserve-preview'||c.path==='/api/fulfillment/sale/7')).toBe(true)
  expect(toasts.error).not.toHaveBeenCalled()
 })
 test('已有预占仍锁定原仓，程序变更事件也不能把补占请求换到另一仓',async()=>{
  partial=true;await mount();await vi.waitFor(async()=>{await flush();expect(warehouseTrigger().tagName).toBe('BUTTON')})
- expect(document.body.textContent).toContain('已占 1 / 2')
  expect(document.body.textContent).toContain('已有预占，释放后可换仓')
  const trigger=warehouseTrigger();expect(trigger.disabled).toBe(true)
  await act(async()=>trigger.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowDown',bubbles:true})))
  expect(document.querySelector('[role="listbox"]')).toBeNull()
- const button=[...document.querySelectorAll<HTMLButtonElement>('button')].find(b=>b.textContent?.trim()==='确认占用')!
+ const fillBtn=[...document.querySelectorAll<HTMLButtonElement>('button')].find(b=>b.textContent?.trim()==='一键全占')!
+ await act(async()=>fillBtn.click())
+ const button=[...document.querySelectorAll<HTMLButtonElement>('button')].find(b=>b.textContent?.trim()==='保存')!
  expect(button.disabled).toBe(false);await act(async()=>button.click());await vi.waitFor(()=>expect(toasts.success).toHaveBeenCalledWith('库存已占用'))
  expect(calls.find(c=>c.method==='POST')).toEqual({method:'POST',path:'/api/sale/7/reserve',body:{items:[{id:17,warehouseId:1,warehouseName:'合成仓库',qty:1}]}})
- expect(calls.filter(c=>c.method==='GET').every(c=>c.path==='/api/sale/7/reserve-preview')).toBe(true)
+ expect(calls.filter(c=>c.method==='GET').every(c=>c.path==='/api/sale/7/reserve-preview'||c.path==='/api/fulfillment/sale/7')).toBe(true)
 })
 
 function warehouseTrigger() {

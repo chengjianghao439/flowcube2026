@@ -114,4 +114,12 @@ export const PRINT_DEFAULTS: Record<TemplateType, TemplateElement[]> = {
     {"id":"lb11_sale_order_no","type":"text","fieldKey":"sale_order_no","label":"销售单号","x":3,"y":28,"width":69,"height":4,"fontSize":10,"fontHeightMm":3.1,"fontWeight":"normal","textAlign":"left","border":false,"printStyle":"detail","showLabel":true},
     {"id":"lb11_labelTitle","type":"title","fieldKey":"labelTitle","label":"取货","x":3,"y":2,"width":15.5,"height":6.5,"fontSize":10,"fontHeightMm":3.4,"fontWeight":"normal","textAlign":"center","border":false,"printStyle":"badge","showLabel":false},
   ],
+  12: [
+    {"id":"lb12_bc","type":"barcode","fieldKey":"bin_barcode","label":"分拣格条码","x":2,"y":33,"width":71,"height":15,"fontSize":10,"fontWeight":"normal","textAlign":"center","border":false,"barcodeSymbology":"code128","barcodeHRI":true},
+    {"id":"lb12_bin_code","type":"text","fieldKey":"bin_code","label":"分拣格编号","x":3,"y":10,"width":69,"height":10.5,"fontSize":10,"fontHeightMm":8.5,"fontWeight":"normal","textAlign":"left","border":false,"printStyle":"headline","showLabel":false},
+    {"id":"lb12_warehouse_name","type":"text","fieldKey":"warehouse_name","label":"仓库","x":20,"y":2,"width":52,"height":6.5,"fontSize":10,"fontHeightMm":3.5,"fontWeight":"normal","textAlign":"right","border":false,"printStyle":"detail","showLabel":false},
+    {"id":"lb12_capacity_line","type":"text","fieldKey":"capacity_line","label":"容量","x":3,"y":22,"width":26,"height":8.5,"fontSize":10,"fontHeightMm":3.5,"fontWeight":"normal","textAlign":"left","border":false,"printStyle":"detail","showLabel":false},
+    {"id":"lb12_remark","type":"text","fieldKey":"remark","label":"备注","x":30,"y":22,"width":42,"height":8.5,"fontSize":10,"fontHeightMm":3.5,"fontWeight":"normal","textAlign":"right","border":false,"printStyle":"detail","showLabel":false},
+    {"id":"lb12_labelTitle","type":"title","fieldKey":"labelTitle","label":"分拣格","x":3,"y":2,"width":15.5,"height":6.5,"fontSize":10,"fontHeightMm":3.4,"fontWeight":"normal","textAlign":"center","border":false,"printStyle":"badge","showLabel":false},
+  ],
 }

@@ -47,7 +47,7 @@ test('资料列表沿自己的Tab查询有界取齐；只读账号查看但不�
   await mount(async host => {
     expect(host.textContent).toContain('成套配件'); expect(host.textContent).toContain('铰链套')
     const headers = [...host.querySelectorAll('thead th')].map(header => header.textContent?.trim())
-    expect(headers).toEqual(['成套配件', '分类 / 供应商', '单位', '进价', '价格A', '组件数', '状态', '操作'])
+    expect(headers).toEqual(['编码', '配件名称', '规格', '分类', '供应商', '单位', '进价', '价格A', '组件数', '状态', '操作'])
     for (const value of ['五金配件', '配件供应商', 'K7', 'H-10', '银色', 'SUP-H10']) expect(host.textContent).toContain(value)
     await click('查询')
     const input = document.querySelector<HTMLInputElement>('[role="dialog"] input[name="keyword"]')!

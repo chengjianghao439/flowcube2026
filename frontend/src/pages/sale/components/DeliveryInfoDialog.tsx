@@ -6,6 +6,8 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
+import { DatePicker } from '@/components/shared/DatePicker'
+import { formatDisplayDate } from '@/lib/dateTime'
 import { getCarriersActiveApi } from '@/api/carriers'
 import type { SaleOrder } from '@/types/sale'
 import type { UpdateSaleDeliveryInfoParams } from '@/api/sale'
@@ -29,6 +31,7 @@ const FREIGHT_OPTIONS = [
 ]
 
 export default function DeliveryInfoDialog({ open, order, loading, onClose, onConfirm }: DeliveryInfoDialogProps) {
+  const [shipDate, setShipDate] = useState('')
   const [carrierId, setCarrierId] = useState<string>(NONE_VALUE)
   const [freightType, setFreightType] = useState<string>(NONE_VALUE)
   const [receiverName, setReceiverName] = useState('')
@@ -45,21 +48,25 @@ export default function DeliveryInfoDialog({ open, order, loading, onClose, onCo
 
   useEffect(() => {
     if (!open) return
+    setShipDate(order.shipDate ? formatDisplayDate(order.shipDate, '') : '')
     setCarrierId(order.carrierId != null ? String(order.carrierId) : NONE_VALUE)
     setFreightType(order.freightType != null ? String(order.freightType) : NONE_VALUE)
     setReceiverName(order.receiverName ?? '')
     setReceiverPhone(order.receiverPhone ?? '')
     setReceiverAddress(order.receiverAddress ?? '')
     setChangeReason('')
-  }, [open, order.carrierId, order.freightType, order.receiverAddress, order.receiverName, order.receiverPhone])
+  }, [open, order.shipDate, order.carrierId, order.freightType, order.receiverAddress, order.receiverName, order.receiverPhone])
 
+  const locked = Boolean(order.deliveryInfoLocked)
+  const formDisabled = loading || locked
   const carriers = carriersQuery.data ?? []
   const hasCurrentCarrier = carrierId !== NONE_VALUE && carriers.some((c) => String(c.id) === carrierId)
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault()
-    if (loading) return
+    if (formDisabled) return
     onConfirm({
+      shipDate: shipDate || null,
       carrierId: carrierId !== NONE_VALUE ? Number(carrierId) : null,
       freightType: freightType !== NONE_VALUE ? Number(freightType) : null,
       receiverName: receiverName.trim(),
@@ -76,19 +83,36 @@ export default function DeliveryInfoDialog({ open, order, loading, onClose, onCo
         onEscapeKeyDown={(e) => { if (loading) e.preventDefault() }}
         className="fc-form-dialog max-h-[88dvh] w-[min(94vw,560px)] max-w-none"
       >
-        <DialogHeader description="不影响商品明细、单价、库存与预占；若存在已提交快递平台的直连运单，须先在物流管理页作废原运单。">
+        <DialogHeader description="可修改发货日期、承运商、运费方式及收货信息，不影响商品明细、单价、库存与预占；若已打印箱贴/面单或已提交直连运单，须先作废后再改。">
           <DialogTitle className="flex items-center gap-2">
             <Truck className="h-5 w-5 text-primary" />
-            修改收货与物流信息
+            修改发货与收货信息
           </DialogTitle>
         </DialogHeader>
 
         <div className="fc-form-dialog-body">
+          {locked && (
+            <div role="alert" className="mb-3 rounded-md border border-warning/40 bg-warning/10 px-3 py-2 text-xs leading-5 text-warning-ink">
+              {order.deliveryInfoLockReason || '该订单已打印箱贴或运单，不能直接修改发货与物流信息；请先作废对应箱贴或运单后再改。'}
+            </div>
+          )}
           <form id={FORM_ID} onSubmit={handleSubmit} className="desktop-entry-controls space-y-4 text-sm">
+            <fieldset disabled={formDisabled} className="space-y-4">
+            <div className="space-y-1.5">
+              <Label htmlFor="delivery-ship-date">发货日期</Label>
+              <DatePicker
+                id="delivery-ship-date"
+                value={shipDate}
+                onChange={setShipDate}
+                placeholder="选择发货日期"
+                disabled={formDisabled}
+              />
+            </div>
+
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
               <div className="space-y-1.5">
                 <Label htmlFor="delivery-carrier">承运商</Label>
-                <Select value={carrierId} onValueChange={setCarrierId} disabled={loading}>
+                <Select value={carrierId} onValueChange={setCarrierId} disabled={formDisabled}>
                   <SelectTrigger id="delivery-carrier" className="h-9">
                     <SelectValue placeholder="不指定承运商" />
                   </SelectTrigger>
@@ -109,7 +133,7 @@ export default function DeliveryInfoDialog({ open, order, loading, onClose, onCo
 
               <div className="space-y-1.5">
                 <Label htmlFor="delivery-freight">运费方式</Label>
-                <Select value={freightType} onValueChange={setFreightType} disabled={loading}>
+                <Select value={freightType} onValueChange={setFreightType} disabled={formDisabled}>
                   <SelectTrigger id="delivery-freight" className="h-9">
                     <SelectValue placeholder="未指定" />
                   </SelectTrigger>
@@ -168,15 +192,16 @@ export default function DeliveryInfoDialog({ open, order, loading, onClose, onCo
                 onChange={(e) => setChangeReason(e.target.value)}
                 maxLength={200}
                 placeholder="如：客户临时变更收货地址/物流"
-                disabled={loading}
+                disabled={formDisabled}
               />
             </div>
+            </fieldset>
           </form>
         </div>
 
         <DialogFooter>
           <Button type="button" variant="outline" onClick={onClose} disabled={loading}>取消</Button>
-          <Button type="submit" form={FORM_ID} disabled={loading}>{loading ? '保存中…' : '保存修改'}</Button>
+          <Button type="submit" form={FORM_ID} disabled={formDisabled}>{loading ? '保存中…' : '保存修改'}</Button>
         </DialogFooter>
       </DialogContent>
     </Dialog>

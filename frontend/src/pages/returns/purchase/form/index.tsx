@@ -14,6 +14,7 @@ import { SupplierRefundSourceButton } from '@/pages/supplier-refunds/SupplierRef
 import { SUPPLIER_REFUND_STATUS_NAME } from '@/generated/status'
 import { money } from '@/lib/format'
 import { OrderDetailSections } from '@/components/shared/OrderDetailSections'
+import { OrderEntrySummaryBar } from '@/components/shared/OrderEntrySummaryBar'
 import { QueryErrorState, QueryRefreshError } from '@/components/shared/QueryErrorState'
 import { ProductIdentityCells } from '@/components/shared/ProductIdentityCells'
 import { productIdentityColumns } from '@/components/shared/productIdentityColumns'
@@ -33,7 +34,7 @@ import { useContext } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
 import { buildWorkspaceTabRegistrationFromPath } from '@/router/workspaceRouteMeta'
 import { readReturnSourceHandoff, type ReturnSourceHandoff } from '@/pages/returns/sourceHandoff'
-import { Loader2, Save, X } from 'lucide-react'
+import { Loader2, Trash2 } from 'lucide-react'
 import { ActionBar } from '@/components/shared/ActionBar'
 import { TabPathContext } from '@/components/layout/TabPathContext'
 import { UnsavedBadge } from '@/components/shared/EditModeBadge'
@@ -45,7 +46,8 @@ import { SectionCard } from '@/components/shared/SectionCard'
 import { OrderFact, OrderFacts } from '@/components/shared/OrderFacts'
 import { ConfirmDialog } from '@/components/shared/ConfirmDialog'
 import { StatusBadge } from '@/components/shared/StatusBadge'
-import { SupplierFinder, ProductFinder } from '@/components/finder'
+import { SupplierFinder, ProductFinder, PurchaseSourceOrderFinder } from '@/components/finder'
+import { PurchaseReturnSourceItemDialog, type PurchaseReturnSourceItemSelection } from './PurchaseReturnSourceItemDialog'
 import { PickerField } from '@/components/shared/PickerField'
 import { OrderFieldError } from '@/components/shared/OrderFieldError'
 import { focusOrderEntryField } from '@/lib/orderEntryNavigation'
@@ -63,7 +65,7 @@ import {
   createPurchaseReturnApi, confirmPurchaseReturnApi, cancelPurchaseReturnApi,
   getPurchaseReturnSourceOrderApi, getPurchaseReturnDetailApi,
 } from '@/api/returns'
-import type { PurchaseReturn, PurchaseReturnSourceOrder, ReturnItem } from '@/api/returns'
+import type { PurchaseReturn, PurchaseReturnSourceOrder, PurchaseReturnSourceOrderOption, ReturnItem } from '@/api/returns'
 import type { FinderResult } from '@/types/finder'
 import type { ProductFinderResult, ProductUnit } from '@/types/products'
 import { getProductApi } from '@/api/products'
@@ -142,6 +144,7 @@ function FormView({ tabPath, tabKey, handling }: { tabPath: string; tabKey: stri
   useEffect(() => { mounted.current = true; return () => { mounted.current = false } }, [])
 
   const [supplierFinderOpen, setSupplierFinderOpen] = useState(false)
+  const [sourceFinderOpen, setSourceFinderOpen] = useState(false)
   const [supplier, setSupplier] = useState<FinderResult | null>(null)
   const [warehouseId, setWarehouseId] = useState<string>('')
   const [warehouseName, setWarehouseName] = useState('')
@@ -156,6 +159,7 @@ function FormView({ tabPath, tabKey, handling }: { tabPath: string; tabKey: stri
     // Cancel only this opt-in read's progress; keep the PO text, selected rows and employee inputs.
     sourceSerial.current++
     setLoadingSource(false)
+    setSourceFinderOpen(false)
   }, [handlingActivityGeneration])
   const [boundSource, setBoundSource] = useState<PurchaseReturnSourceOrder | null>(null)
   const [submitting, setSubmitting] = useState(false)
@@ -172,6 +176,7 @@ function FormView({ tabPath, tabKey, handling }: { tabPath: string; tabKey: stri
   const allowDecimalOf = useProductQtyPolicies(handling && (!handling.source.current || handling.write.blocked) ? [] : items.map(i => i.productId), handling ? { owner: handling.source.owner, isCurrent: () => handlingCurrent() && mayHandle(P.PRODUCT_VIEW) } : undefined)
   const [counter, setCounter] = useState(0)
   const [finderOpen, setFinderOpen] = useState(false)
+  const [sourceItemDialogOpen, setSourceItemDialogOpen] = useState(false)
   const [finderItemKey, setFinderItemKey] = useState<number | null>(null)
 
   const formRef = useRef<HTMLDivElement>(null)
@@ -205,9 +210,42 @@ function FormView({ tabPath, tabKey, handling }: { tabPath: string; tabKey: stri
   })
 
   function addItem() {
-    if (locked || submitting || handling || boundSource) return
+    if (locked || submitting || handling) return
+    if (boundSource) {
+      if (noReturnableSourceItems) return
+      setSourceItemDialogOpen(true)
+      return
+    }
+    if (!supplier) {
+      setEntryError('supplier', '请先选择供应商，或先关联原采购单')
+      focusOrderEntryField(formRef.current, 'supplier')
+      return
+    }
     setFinderItemKey(null)
     setFinderOpen(true)
+  }
+
+  function handleSourceItemsConfirm(selectedRows: PurchaseReturnSourceItemSelection[]) {
+    if (locked || submitting || handling || !boundSource) return
+    const nextItems: DraftItem[] = selectedRows.map(({ item, quantity }, index) => ({
+      _key: index + 1,
+      sourceItemId: item.sourceItemId,
+      productId: item.productId,
+      productCode: item.productCode,
+      productName: item.productName,
+      articleNumber: item.articleNumber ?? null,
+      spec: item.spec ?? null,
+      color: item.color ?? null,
+      unit: item.unit,
+      quantity,
+      unitPrice: item.unitPrice,
+      originalQty: item.quantity,
+      returnedQty: item.returnedQty,
+      remainingQty: item.remainingQty,
+    }))
+    setCounter(nextItems.length + 1)
+    setItems(nextItems)
+    setEntryErrors({})
   }
   function removeItem(key: number) {
     if (handling) return
@@ -252,7 +290,7 @@ function FormView({ tabPath, tabKey, handling }: { tabPath: string; tabKey: stri
   const clearSourceBinding = () => {
     if (handling || createdReturnRef.current || locked || submitting) return
     handoffActive.current = false
-    sourceSerial.current++; currentOrderNo.current = ''; setLoadingSource(false); setSourceError('')
+    sourceSerial.current++; currentOrderNo.current = ''; setLoadingSource(false); setSourceError(''); setSourceFinderOpen(false); setSourceItemDialogOpen(false)
     setBoundSource(null)
     setEntryErrors({})
     setOrderNo('')
@@ -261,13 +299,24 @@ function FormView({ tabPath, tabKey, handling }: { tabPath: string; tabKey: stri
     setItems([])
   }
 
-  async function loadSourceOrder(number = orderNo, carried?: ReturnSourceHandoff) {
+  function handleSourceOrderSelect(picked: PurchaseReturnSourceOrderOption) {
+    if (sourceLockedRef.current || (handling && (!handlingCurrent() || !handling.source.data || boundSource))) return
+    const nextNo = picked.orderNo.trim()
+    if (!nextNo) return
+    setOrderNo(nextNo)
+    setSourceError('')
+    setEntryError('source')
+    void loadSourceOrder(nextNo, undefined, { autoFillItems: false })
+  }
+
+  async function loadSourceOrder(number = orderNo, carried?: ReturnSourceHandoff, options?: { autoFillItems?: boolean }) {
     if (sourceLockedRef.current || (handling && (!handlingCurrent() || !handling.source.data || boundSource))) return
     const trimmed = number.trim()
     const expected = carried ?? (handoffActive.current && handoff && handoff !== 'invalid' ? handoff : undefined)
+    const autoFillItems = options?.autoFillItems ?? true
     const draftAtRead = sourceDraftRef.current
     if (!trimmed) {
-      setEntryError('source', '请先填写关联原单号')
+      setEntryError('source', '请先选择关联原采购单')
       focusOrderEntryField(formRef.current, 'source')
       return
     }
@@ -290,8 +339,8 @@ function FormView({ tabPath, tabKey, handling }: { tabPath: string; tabKey: stri
       setSupplier({ id: source.supplierId, code: '', name: source.supplierName })
       setWarehouseId(String(source.warehouseId)); setWarehouseName(source.warehouseName)
       setEntryErrors({})
-      const nextItems: DraftItem[] = (handling ? [] : source.items)
-        .filter(item => item.remainingQty > 0)
+      const returnableSourceItems = source.items.filter(item => item.remainingQty > 0)
+      const nextItems: DraftItem[] = (handling || !autoFillItems ? [] : returnableSourceItems)
         .map((item, index) => ({
           _key: index + 1,
           sourceItemId: item.sourceItemId,
@@ -311,7 +360,8 @@ function FormView({ tabPath, tabKey, handling }: { tabPath: string; tabKey: stri
       setCounter(nextItems.length + 1)
       setItems(nextItems)
       if (handling) toast.success('已载入原采购单，请明确选择对应的可退行')
-      else if (!nextItems.length) toast.warning('该原单已无剩余可退数量')
+      else if (!returnableSourceItems.length) toast.warning('该原单已无剩余可退数量')
+      else if (!autoFillItems) toast.success(`已关联原采购单 ${source.orderNo}，请点击「添加商品」选择退货明细`)
       else toast.success('已载入原单真实明细与成交价')
     } catch (e) { if (mounted.current && serial === sourceSerial.current && (!handling || handlingCurrent())) setSourceError(e instanceof Error ? e.message : '来源读取失败，输入已保留') }
     finally { if (mounted.current && serial === sourceSerial.current && (!handling || handlingCurrent())) setLoadingSource(false) }
@@ -350,8 +400,8 @@ function FormView({ tabPath, tabKey, handling }: { tabPath: string; tabKey: stri
       if (!supplier) errors.supplier = '请选择供应商'
       if (!warehouseId) errors.warehouse = '请选择仓库'
       if (!selectedItems.length) {
-        const target = items.length ? `item-${items[0]._key}-quantity` : boundSource ? 'details' : 'add'
-        errors[target] = boundSource ? '请填写至少一条正数退货明细' : '请添加至少一条退货明细'
+        const target = items.length ? `item-${items[0]._key}-quantity` : boundSource ? (noReturnableSourceItems ? 'details' : 'add') : 'add'
+        errors[target] = boundSource ? (items.length ? '请填写至少一条正数退货明细' : '请点击「添加商品」选择退货明细') : '请添加至少一条退货明细'
       }
       for (const item of selectedItems) {
         const quantityField = `item-${item._key}-quantity`
@@ -403,11 +453,11 @@ function FormView({ tabPath, tabKey, handling }: { tabPath: string; tabKey: stri
     <div ref={formRef} className="desktop-document-form desktop-entry-controls flex flex-col gap-3">
       <ActionBar
         title="新建采购退货单"
-        description={`${handling ? `处理来源：${handling.source.data?.source.productName ?? '核对中'}；可关联基本量 ${handling.source.data?.source.budget.availableQuantity ?? '—'}。请填写准确采购单并明确选择原采购行。` : ''}${boundSource ? `已锚定原单 ${boundSource.orderNo}。商品、单位和原成交价只读；可按行填写本次退货数量，填 0 或移除表示本次不退，数量不得超过剩余可退量。` : '本系统原单请填写单号并载入；无本系统原单的旧系统退货，可手工选择供应商、仓库与商品填写。'}`}
+        description={`${handling ? `处理来源：${handling.source.data?.source.productName ?? '核对中'}；可关联基本量 ${handling.source.data?.source.budget.availableQuantity ?? '—'}。请选择准确采购单并明确选择原采购行。` : ''}${boundSource ? `已锚定原单 ${boundSource.orderNo}。商品、单位和原成交价只读；可按行填写本次退货数量，填 0 或移除表示本次不退，数量不得超过剩余可退量。` : '本系统原单请点击选择原采购单；无本系统原单的旧系统退货，可手工选择供应商、仓库与商品填写。'}`}
         subtitle={<UnsavedBadge show={isDirty} />}
         rightActions={
           <Button onClick={handleSubmit} disabled={submitting || locked || loadingSource || noReturnableSourceItems} className="gap-1.5">
-            {submitting ? (<><Loader2 className="h-4 w-4 motion-safe:animate-spin" />创建中…</>) : (<><Save className="h-4 w-4" />创建退货单</>)}
+            {submitting ? (<><Loader2 className="h-4 w-4 motion-safe:animate-spin" />创建中…</>) : '创建退货单'}
           </Button>
         }
       />
@@ -436,7 +486,7 @@ function FormView({ tabPath, tabKey, handling }: { tabPath: string; tabKey: stri
       {createdReturn && <div role="status" className="rounded-md border border-success/30 bg-success/5 p-3 space-y-2 text-sm"><p>退货单 {createdReturn.returnNo} 已创建，可查看单据。</p><Button variant="outline" disabled={!ownerCurrent} onClick={() => openCreatedReturn(createdReturn)}>查看已创建退货单</Button></div>}
       {(sourceError || !ownerCurrent) && <p role="alert" className="rounded-md border border-destructive/30 bg-destructive/5 p-3 text-sm text-destructive-ink">{sourceError || '登录或服务器已变化，草稿保留'}</p>}
       <fieldset disabled={locked || submitting} className="contents">
-      <SectionCard title="退货信息" compact>
+      <SectionCard title="退货信息" compact contentClassName="px-4 py-3 [&_label]:text-xs [&_label]:font-medium [&_label]:text-foreground">
         <div className="desktop-form-fields flex flex-wrap items-start gap-4">
           <div data-entry-field="supplier" className="w-[272px] shrink-0 space-y-1.5">
             <Label htmlFor={`${errorPrefix}-field-supplier`}>供应商 *</Label>
@@ -468,29 +518,36 @@ function FormView({ tabPath, tabKey, handling }: { tabPath: string; tabKey: stri
             <OrderFieldError id={errorId('warehouse')}>{entryErrors.warehouse}</OrderFieldError>
           </div>
           <div data-entry-field="source" className="w-64 shrink-0 space-y-1.5">
-            <Label htmlFor={`${errorPrefix}-field-source`}>关联原采购单号</Label>
+            <Label htmlFor={`${errorPrefix}-field-source`}>关联原采购单</Label>
             <div className="flex items-center gap-1">
-              <Input
-                id={`${errorPrefix}-field-source`}
-                value={orderNo}
-                aria-invalid={!!entryErrors.source}
-                aria-describedby={errorId('source')}
-                onChange={(e: React.ChangeEvent<HTMLInputElement>) => {
-                  if (handling && !handlingCurrent()) return
-                  const next = e.target.value
-                  sourceSerial.current++; currentOrderNo.current = next; setLoadingSource(false); setSourceError('')
-                  setOrderNo(next)
-                  if (boundSource && next.trim() !== boundSource.orderNo) { setBoundSource(null); setItems([]); setEntryErrors({}) }
-                  else setEntryError('source')
-                }}
-                placeholder="输入原单号"
-                disabled={locked || submitting || (!!handling && !!boundSource)}
-              />
-              {!handling && !boundSource && (orderNo || sourceError) && <Button type="button" variant="ghost" size="sm" onClick={clearSourceBinding}>清除</Button>}
-              {boundSource ? (
-                <Button type="button" variant="ghost" size="sm" disabled={!!handling} onClick={clearSourceBinding}>清除</Button>
-              ) : (
-                <Button type="button" variant="outline" size="sm" onClick={() => void loadSourceOrder()} disabled={loadingSource || !orderNo.trim()}>
+              <div className="min-w-0 flex-1">
+                <PickerField
+                  id={`${errorPrefix}-field-source`}
+                  value={loadingSource && orderNo ? `${orderNo}（载入中…）` : orderNo}
+                  placeholder="点击选择原采购单…"
+                  disabled={locked || submitting || (!!handling && !!boundSource)}
+                  onOpen={() => {
+                    if (loadingSource) return
+                    if (handling && !handlingCurrent()) return
+                    setSourceFinderOpen(true)
+                  }}
+                  onClear={!handling && (boundSource || orderNo) ? clearSourceBinding : undefined}
+                  aria-invalid={!!entryErrors.source}
+                  aria-describedby={errorId('source')}
+                  className={cn(entryErrors.source && 'border-destructive/60 bg-destructive/5')}
+                />
+              </div>
+              {!handling && !boundSource && !orderNo && sourceError && (
+                <Button type="button" variant="ghost" size="sm" onClick={clearSourceBinding}>清除</Button>
+              )}
+              {!boundSource && orderNo.trim() && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => void loadSourceOrder()}
+                  disabled={loadingSource || locked || submitting}
+                >
                   {loadingSource ? '载入中…' : '载入'}
                 </Button>
               )}
@@ -509,34 +566,47 @@ function FormView({ tabPath, tabKey, handling }: { tabPath: string; tabKey: stri
         title="退货明细"
         compact
         noPadding
-        actions={!boundSource && !handling ? (
-          <div data-entry-field="add" className="space-y-1">
-            <Button type="button" size="sm" variant="outline" aria-describedby={errorId('add')} onClick={addItem} className="gap-1.5">+ 添加商品</Button>
+        actions={!handling && (!boundSource || !noReturnableSourceItems) ? (
+          <div data-entry-field="add" className="flex flex-wrap items-center gap-2">
             <OrderFieldError id={errorId('add')}>{entryErrors.add}</OrderFieldError>
+            <Button type="button" size="sm" variant="outline" aria-describedby={errorId('add')} onClick={addItem}>添加商品</Button>
           </div>
         ) : undefined}
+        footer={
+          <OrderEntrySummaryBar
+            embedded
+            rowCount={items.length}
+            totalLabel="退货金额"
+            totalValue={money(total)}
+          />
+        }
       >
         {items.length === 0 ? (
           <div data-entry-field="details" className="flex min-h-32 flex-col items-center justify-center gap-2 px-4 py-6 text-center">
             {boundSource ? (
               <>
-                <p className="text-sm text-muted-foreground">{noReturnableSourceItems ? '原采购单暂无剩余可退数量。' : '请先选择本次退货的原采购行。'}</p>
+                <p className="text-sm text-muted-foreground">
+                  {noReturnableSourceItems
+                    ? '原采购单暂无剩余可退数量。'
+                    : handling
+                      ? '请先选择本次退货的原采购行。'
+                      : `已关联原采购单 ${boundSource.orderNo}，请点击右上角「添加商品」查看订单明细并选择退货商品。`}
+                </p>
                 <OrderFieldError>{entryErrors.details}</OrderFieldError>
                 <ReturnToSourceOrder kind="purchase" sourceId={boundSource.id} sourceNo={boundSource.orderNo} />
               </>
-            ) : <p className="text-sm text-muted-foreground">{handling ? '请载入原采购单并选择准确的来源。' : '请载入原采购单或添加本次退货的商品。'}</p>}
+            ) : <p className="text-sm text-muted-foreground">{handling ? '请载入原采购单并选择准确的来源。' : '请先选择原采购单，或直接添加本次退货的商品。'}</p>}
           </div>
         ) : (
-          <>
           <div role="region" tabIndex={0} aria-label="采购退货商品明细" className="overflow-x-auto focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">
-            <ResizableTable columns={[...productIdentityColumns({ compact: true }), { key: 'unit', title: '单位', width: 64, align: 'center' }, { key: 'quantity', title: '数量', width: 80, align: 'right' }, { key: 'unitPrice', title: '单价 (¥)', width: 96, align: 'right' }, { key: 'amount', title: '金额', width: 112, align: 'right' }, { key: 'actions', title: '操作', width: 80 }]} columnStorageKey="purchase-return-entry-items" minWidth={900}>
+            <ResizableTable columns={[...productIdentityColumns({ compact: true }).map(col => ({ ...col, width: 440 })), { key: 'unit', title: '单位', width: 72, align: 'center' }, { key: 'quantity', title: '数量', width: 112, align: 'right' }, { key: 'unitPrice', title: '单价 (¥)', width: 120, align: 'right' }, { key: 'amount', title: '金额', width: 112, align: 'right' }, { key: 'actions', title: '操作', width: 60, align: 'center' }]} columnStorageKey="purchase-return-entry-items" minWidth={820}>
               <tbody>
                 {items.map((item, index) => {
                   const productField = `item-${item._key}-product`
                   const quantityField = `item-${item._key}-quantity`
                   return (
                     <Fragment key={item._key}>
-                      <tr className={cn('border-border/40', (item.originalQty == null && item.returnedQty == null) && 'border-b')}>
+                      <tr className={cn('border-border/40 transition-colors hover:bg-muted/20', (item.originalQty == null && item.returnedQty == null) && 'border-b')}>
                         <ProductIdentityCells compact product={item} nameContent={
                           <div data-entry-field={productField} className="space-y-1">
                             <button
@@ -547,13 +617,13 @@ function FormView({ tabPath, tabKey, handling }: { tabPath: string; tabKey: stri
                               onClick={() => { setFinderItemKey(item._key); setFinderOpen(true) }}
                               onDoubleClick={() => { setFinderOpen(false); setFinderItemKey(null); navigate('/products') }}
                               className={cn(
-                                'block w-full overflow-hidden rounded-md border border-border bg-background px-3 py-2 text-left text-sm transition-colors hover:border-primary hover:bg-muted/30 disabled:cursor-not-allowed disabled:opacity-70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
-                                entryErrors[productField] && 'border-destructive/60 bg-destructive/5',
+                                'max-w-full text-left font-medium text-foreground underline-offset-2 hover:text-primary hover:underline disabled:cursor-default disabled:no-underline disabled:hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring [overflow-wrap:anywhere]',
+                                entryErrors[productField] && 'text-destructive-ink',
                               )}
                             >
                               {item.productName
-                                ? <span className="break-words font-medium">{item.productName}</span>
-                                : <span className="text-muted-foreground">点击选择商品…</span>}
+                                ? <span className="break-words">{item.productName}</span>
+                                : <span className="font-normal text-muted-foreground">点击选择商品…</span>}
                             </button>
                             <OrderFieldError id={errorId(productField)}>{entryErrors[productField]}</OrderFieldError>
                           </div>
@@ -568,7 +638,7 @@ function FormView({ tabPath, tabKey, handling }: { tabPath: string; tabKey: stri
                             />
                           ) : ((item.entryUnit && item.entryUnit !== item.unit) ? item.entryUnit : (item.unit || '—'))}
                         </td>
-                        <td data-entry-field={quantityField} className="py-2.5 pr-2">
+                        <td data-entry-field={quantityField} className="py-2.5 text-right">
                           <Input quantity
                             aria-invalid={!!entryErrors[quantityField]}
                             aria-describedby={errorId(quantityField)}
@@ -577,27 +647,27 @@ function FormView({ tabPath, tabKey, handling }: { tabPath: string; tabKey: stri
                             aria-label={`第 ${index + 1} 行退货数量`}
                             value={item.quantity}
                             onChange={(e: React.ChangeEvent<HTMLInputElement>) => updateItem(item._key, 'quantity', +e.target.value)}
-                            className="text-right text-sm tabular-nums"
+                            className="ml-auto w-24 text-right text-sm tabular-nums"
                           />
-                          <OrderFieldError id={errorId(quantityField)} className="mt-1">{entryErrors[quantityField]}</OrderFieldError>
+                          <OrderFieldError id={errorId(quantityField)} className="mt-1 text-right">{entryErrors[quantityField]}</OrderFieldError>
                           {item.entryUnit && item.entryUnit !== item.unit && (() => {
                             const rate = Number((item.units || []).find(u => u.unitName === item.entryUnit)?.conversionRate ?? 1)
                             return <p className="mt-1 text-right text-xs text-muted-foreground tabular-nums">= {(item.quantity * rate).toLocaleString()} {item.unit}</p>
                           })()}
                         </td>
-                        <td className="py-2.5">
+                        <td className="py-2.5 text-right">
                           <Input
                             type="number" min="0" step="0.01" placeholder="单价"
                             aria-label={`第 ${index + 1} 行退货单价`}
                             value={item.unitPrice}
                             disabled={!!boundSource}
                             onChange={(e: React.ChangeEvent<HTMLInputElement>) => updateItem(item._key, 'unitPrice', +e.target.value)}
-                            className="text-right text-sm tabular-nums"
+                            className="ml-auto w-28 text-right text-sm tabular-nums"
                           />
                         </td>
                         <td className="py-2.5 text-right font-medium tabular-nums">{money(item.quantity * item.unitPrice)}</td>
                         <td className="py-2.5 text-center">
-                          <Button type="button" size="sm" variant="ghost" disabled={!!handling} aria-label={`移除第 ${index + 1} 行退货明细`} className="h-8 w-9 p-0 text-muted-foreground hover:text-destructive-ink" onClick={() => removeItem(item._key)}>✕</Button>
+                          <Button type="button" size="sm" variant="ghost" disabled={!!handling} aria-label={`移除第 ${index + 1} 行退货明细`} className="h-7 w-7 rounded-md p-0 text-muted-foreground/70 hover:bg-destructive/10 hover:text-destructive-ink" onClick={() => removeItem(item._key)}><Trash2 className="h-4 w-4" aria-hidden="true" /></Button>
                         </td>
                       </tr>
                       {(item.originalQty != null || item.returnedQty != null) && (
@@ -613,11 +683,6 @@ function FormView({ tabPath, tabKey, handling }: { tabPath: string; tabKey: stri
               </tbody>
             </ResizableTable>
           </div>
-          <div className="desktop-order-total flex flex-wrap items-center justify-end gap-x-6 gap-y-2 border-t px-4 py-3 text-sm">
-            <span className="mr-auto tabular-nums">商品明细：{items.length} 行</span>
-            <strong className="tabular-nums"><span className="mr-2 font-normal">合计金额</span>{money(total)}</strong>
-          </div>
-          </>
         )}
       </SectionCard>
 
@@ -633,6 +698,28 @@ function FormView({ tabPath, tabKey, handling }: { tabPath: string; tabKey: stri
         open={supplierFinderOpen && !boundSource && !locked && !submitting}
         onClose={() => setSupplierFinderOpen(false)}
         onConfirm={handleSupplierConfirm}
+      />}
+      <PurchaseSourceOrderFinder
+        open={sourceFinderOpen && !locked && !submitting && !loadingSource && !(handling && !!boundSource)}
+        onClose={() => setSourceFinderOpen(false)}
+        onConfirm={handleSourceOrderSelect}
+        supplierId={!handling && !boundSource ? (supplier?.id ?? null) : null}
+        supplierName={!handling && !boundSource ? (supplier?.name ?? null) : null}
+        warehouseId={handling?.source.data?.source.warehouseId ?? null}
+        productId={handling?.source.data?.source.productId ?? null}
+        unit={handling?.source.data?.source.unit ?? null}
+        readConfig={handling ? handlingConfig(handling.source.owner) : commercialReadConfig(owner)}
+        readKey={handling ? `${handling.source.owner.epoch}:${handling.source.activityGeneration}` : `${owner.baseURL ?? ''}:${owner.sessionGeneration}`}
+        isCurrent={handling ? handlingCurrent : () => {
+          try { assertKitReadOwner(owner); return !sourceLockedRef.current } catch { return false }
+        }}
+      />
+      {!handling && <PurchaseReturnSourceItemDialog
+        open={sourceItemDialogOpen && !!boundSource && !locked && !submitting}
+        source={boundSource}
+        initialQuantities={Object.fromEntries(items.filter(i => i.sourceItemId != null && i.quantity > 0).map(i => [i.sourceItemId!, i.quantity]))}
+        onConfirm={handleSourceItemsConfirm}
+        onClose={() => setSourceItemDialogOpen(false)}
       />}
       <div className="h-4" />
     </div>
@@ -782,7 +869,7 @@ function DetailView({ returnId }: { returnId: number; closeTab: () => void; tabP
             {canCancel && (ret.status === 1 || ret.status === 2) && (
               <div role="group" aria-label="退货撤销操作" className="flex items-center gap-2 border-r border-border pr-2">
                 <Button variant="outline" className="border-destructive/30 text-destructive-ink hover:bg-destructive/5" disabled={pending} onClick={() => setCancelOpen(true)}>
-                  <X className="h-4 w-4 mr-1" />取消
+                  取消
                 </Button>
               </div>
             )}

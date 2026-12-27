@@ -1,6 +1,5 @@
 // @vitest-environment jsdom
-// Real page, query cache, API and collector; only fetch/lookup fixtures.
-// All business writes and unknown transport requests are forbidden.
+// Real unified procurement-replenishment page, query cache and API transport; strict synthetic GET fixtures only.
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { MemoryRouter, useLocation } from 'react-router-dom'
@@ -14,16 +13,21 @@ import { disposeWorkspaceHistoryGuard } from '@/router/workspaceHistoryGuard'
 import { HOME_TAB, useWorkspaceStore } from '@/store/workspaceStore'
 
 vi.mock('@/hooks/usePermission', () => ({ usePermission: () => ({ can: () => true }) }))
-vi.mock('@/hooks/useWarehouses', () => ({ useWarehousesActive: () => ({ data: [] }) }))
-vi.mock('@/hooks/useUserOptions', () => ({ useUserOptions: () => ({ options: [] }), userOptionLabel: () => '' }))
-vi.mock('@/components/shared/DatePicker', () => ({ DatePicker: ({ value, onChange }: { value: string; onChange: (value: string) => void }) => <input type="date" value={value} onChange={event => onChange(event.target.value)} /> }))
+vi.mock('@/hooks/useWarehouses', () => ({ useWarehousesActive: () => ({ data: [{ id: 10, name: '合成仓A' }, { id: 11, name: '合成仓B' }] }) }))
+vi.mock('@/hooks/useCategories', () => ({ useCategoryTree: () => ({ data: [] }) }))
+vi.mock('@/components/finder', () => ({
+  ProductFinder: ({ open, onConfirm, onClose }: { open: boolean; onConfirm: (r: { id: number; code: string; name: string }) => void; onClose: () => void }) =>
+    open ? <div>
+      <button type="button" onClick={() => { onConfirm({ id: 1, code: 'P-SYN-1', name: '合成商品1' }); onClose() }}>选商品1</button>
+      <button type="button" onClick={() => { onConfirm({ id: 2, code: 'P-SYN-2', name: '合成商品2' }); onClose() }}>选商品2</button>
+    </div> : null,
+  CategoryFinder: () => null,
+}))
 vi.mock('@/lib/toast', () => ({ toast: { error: vi.fn(), success: vi.fn(), warning: vi.fn() } }))
 
-type Spec = { id: 'PLAN' | 'REQ'; path: string; key: string; api: string; code: string; empty: string }
-const specs: Spec[] = [
-  { id: 'PLAN', path: '/procurement', key: 'procurement-plans', api: '/api/procurement/plans', code: 'PLAN-SYN-', empty: '暂无数据' },
-]
-const LIST_PATH = "/procurement"
+const LIST_PATH = '/procurement'
+const API_PATH = '/api/inventory/replenishment'
+const EMPTY_TEXT = '暂无待补货商品'
 
 vi.mock('@/router/routeRegistry', async original => ({
   ...await original<typeof import('@/router/routeRegistry')>(),
@@ -37,31 +41,75 @@ const oldAdapter = apiClient.defaults.adapter, oldEnv = apiClient.defaults.env
 const transport = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
   const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url)
   const method = (typeof input === 'object' && 'method' in input ? input.method : init?.method) || 'GET'
-  if (method !== 'GET' || !specs.some(spec => spec.api === url.pathname)) {
+  if (method !== 'GET' || url.pathname !== API_PATH) {
     unexpected.push(`${method} ${url.pathname}`)
     return failure(403)
   }
   requests.push(url)
   return respond(url)
 })
+
 function row(id: number) {
-  return { id, code: `PLAN-SYN-${id}`, name: `合成计划${id}`, forecastWindow: 30, horizonDays: 30, itemCount: 1, status: 1, statusName: '草稿', operatorName: '合成生成人', createdAt: '2026-10-14 08:00:00' }
+  return {
+    id: `${id}-10`,
+    productId: id,
+    productCode: `P-SYN-${id}`,
+    productName: `合成商品${id}`,
+    unit: '个',
+    allowDecimalQty: false,
+    articleNumber: null,
+    spec: null,
+    color: null,
+    warehouseId: 10,
+    warehouseName: '合成仓',
+    supplierId: 9,
+    supplierName: '合成供应商',
+    onHand: 2,
+    reserved: 0,
+    available: 2,
+    inTransit: 0,
+    safetyStock: 10,
+    reorderPoint: 15,
+    targetStock: 25,
+    confirmedDemand: 0,
+    provisionalCoverage: 0,
+    netRequirement: 30,
+    suggestQty: 30,
+    adu: 1.5,
+    leadTimeDays: 5,
+    suggestReorderPoint: 18,
+    triggerSource: 'both' as const,
+    replenishmentTriggered: true,
+    forecastTriggered: true,
+    replenishmentNetRequirement: 23,
+    replenishmentSuggestQty: 23,
+    forecastNetRequirement: 30,
+    forecastSuggestQty: 30,
+    transferCandidates: [],
+  }
 }
-function batch(url: URL, total: number) {
-  const page = Number(url.searchParams.get('page') || 1), pageSize = Number(url.searchParams.get('pageSize') || 200)
-  const from = (page - 1) * pageSize
+
+function batch(total: number) {
+  const list = Array.from({ length: total }, (_, index) => row(index + 1))
   return new Response(JSON.stringify({ success: true, data: {
-    list: Array.from({ length: Math.max(0, Math.min(pageSize, total - from)) }, (_, index) => row(from + index + 1)),
-    pagination: { page, pageSize, total },
+    list,
+    pagination: { page: 1, pageSize: 500, total },
   } }), { status: 200, headers: { 'Content-Type': 'application/json' } })
 }
+
 function failure(status = 503) {
-  return new Response(JSON.stringify({ success: false, code: status === 403 ? 'WAREHOUSE_SCOPE_DENIED' : 'SYNTHETIC_READ_FAILURE', message: status === 403 ? '当前列表范围拒绝' : '合成列表读取中断' }), { status, headers: { 'Content-Type': 'application/json' } })
+  return new Response(JSON.stringify({
+    success: false,
+    code: status === 403 ? 'WAREHOUSE_SCOPE_DENIED' : 'SYNTHETIC_READ_FAILURE',
+    message: status === 403 ? '当前列表范围拒绝' : '合成列表读取中断',
+  }), { status, headers: { 'Content-Type': 'application/json' } })
 }
+
 function Harness() {
   const location = useLocation()
   return <><output data-location>{location.pathname}{location.search}</output><WorkspaceTabs /><KeepAliveOutlet /></>
 }
+
 function button(label: string, scope: ParentNode = document.body) {
   return [...scope.querySelectorAll<HTMLButtonElement>('button')].find(item => item.textContent?.trim() === label)
 }
@@ -75,13 +123,14 @@ async function change(element: HTMLInputElement, value: string) {
     element.dispatchEvent(new Event('input', { bubbles: true }))
   })
 }
-const cache = (spec: Spec) => query.getQueryCache().find({ queryKey: [spec.key], exact: false })
+const cache = () => query.getQueryCache().find({ queryKey: ['replenishment'], exact: false })
 async function wait(assertion: () => void) {
   await vi.waitFor(async () => { await act(async () => { await new Promise(resolve => setTimeout(resolve, 5)) }); assertion() })
 }
-async function mount(spec: Spec) {
-  await act(async () => root.render(<QueryClientProvider client={query}><MemoryRouter initialEntries={[spec.path]}><Harness /></MemoryRouter></QueryClientProvider>))
+async function mount() {
+  await act(async () => root.render(<QueryClientProvider client={query}><MemoryRouter initialEntries={[LIST_PATH]}><Harness /></MemoryRouter></QueryClientProvider>))
 }
+
 beforeEach(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
   localStorage.clear(); requests.length = 0; unexpected.length = 0; transport.mockClear()
@@ -89,18 +138,11 @@ beforeEach(() => {
   setApiClientBaseURL('http://plan.fixture.invalid/api')
   apiClient.defaults.adapter = 'fetch'; apiClient.defaults.env = { ...oldEnv, fetch: transport }
   vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} })
-  vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockImplementation(function (this: HTMLElement) { return this.matches('[data-workspace-scroll]') ? 480 : this.tagName === 'TR' ? 48 : 0 })
-  vi.spyOn(HTMLElement.prototype, 'offsetWidth', 'get').mockReturnValue(800)
-  vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
-    const scroll = this.closest<HTMLElement>('[data-workspace-scroll]')
-    const height = this.matches('[data-workspace-scroll]') ? 480 : this.tagName === 'TR' ? 48 : 0
-    const top = this === scroll ? 0 : -(scroll?.scrollTop || 0)
-    return { height, width: 800, top, left: 0, bottom: top + height, right: 800, x: 0, y: top, toJSON() {} }
-  })
   Element.prototype.scrollIntoView = vi.fn()
   host = document.createElement('div'); document.body.append(host); root = createRoot(host)
   query = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0, staleTime: Infinity } } })
 })
+
 afterEach(async () => {
   await act(async () => root.unmount()); host.remove(); query.clear(); disposeWorkspaceHistoryGuard()
   apiClient.defaults.adapter = oldAdapter; apiClient.defaults.env = oldEnv; setApiClientBaseURL('/api')
@@ -108,106 +150,99 @@ afterEach(async () => {
   expect(unexpected).toEqual([])
 })
 
-for (const spec of specs) {
-  test(`${spec.id}-R01 first failure is explicit and retryable, never successful emptiness`, async () => {
-    respond = () => failure(); await mount(spec); await wait(() => expect(cache(spec)?.state.status).toBe('error'))
-    const text = host.textContent || ''
-    expect(!!button('重试')).toBe(true); expect(text.includes(spec.empty)).toBe(false)
-  })
-  test(`${spec.id}-R02 continuation failure rejects the partial batch and keeps a visible retry`, async () => {
-    respond = url => Number(url.searchParams.get('page')) === 2 ? failure() : batch(url, 201)
-    await mount(spec); await wait(() => expect(cache(spec)?.state.status).toBe('error'))
-    expect(requests).toHaveLength(2); expect(cache(spec)?.state.data).toBeUndefined()
-    expect(!!button('重试')).toBe(true); expect(host.textContent?.includes(spec.empty)).toBe(false)
-  })
-  test(`${spec.id}-R03 cached 403 hides old scoped data and old detail navigation`, async () => {
-    respond = url => batch(url, 1); await mount(spec); await wait(() => expect(cache(spec)?.state.status).toBe('success'))
-    respond = () => failure(403)
-    await act(async () => { await query.invalidateQueries({ queryKey: [spec.key] }) })
-    await wait(() => expect(cache(spec)?.state.status).toBe('error'))
-    const staleRow = host.querySelector('tbody tr')
-    const staleVisible = host.textContent?.includes(`${spec.code}1`)
-    const detail = spec.id === 'PLAN' ? button('查看', host) : null
-    if (detail) await act(async () => detail.click())
-    if (spec.id === 'REQ' && staleRow) await act(async () => staleRow.dispatchEvent(new MouseEvent('dblclick', { bubbles: true })))
-    expect(staleVisible).toBe(false); expect(!!staleRow).toBe(false)
-  })
-  test(`${spec.id}-R04 actual collector completes exactly 5000 without claiming truncation`, async () => {
-    respond = url => batch(url, 5000); await mount(spec); await wait(() => expect(cache(spec)?.state.status).toBe('success'))
-    const data = cache(spec)?.state.data as { list: unknown[]; truncated: boolean }
-    expect(requests).toHaveLength(25); expect(data.list).toHaveLength(5000); expect(data.truncated).toBe(false)
-    expect(host.textContent).not.toMatch(/上一页|下一页/)
-  }, 20000)
-  test(`${spec.id}-R05 actual collector stops at 5000 of 5001 and page discloses incomplete counts`, async () => {
-    respond = url => batch(url, 5001); await mount(spec); await wait(() => expect(cache(spec)?.state.status).toBe('success'))
-    const data = cache(spec)?.state.data as { list: unknown[]; truncated: boolean }
-    expect(requests).toHaveLength(25); expect(data.list).toHaveLength(5000); expect(data.truncated).toBe(true)
-    const status = [...host.querySelectorAll('[role="status"]')].map(node => node.textContent).join(' ')
-    expect(/5,?000.*5,?001/.test(status) && /缩小|未全部|未取齐|截断/.test(status)).toBe(true)
-    expect(host.querySelector('.desktop-page-description')?.textContent).toContain('请缩小查询范围')
-    expect(host.querySelectorAll('.desktop-page-description')).toHaveLength(1)
-  }, 20000)
-  test(`${spec.id}-R06 a successful complete empty response keeps its existing empty view`, async () => {
-    respond = url => batch(url, 0); await mount(spec); await wait(() => expect(cache(spec)?.state.status).toBe('success'))
-    expect(host.textContent?.includes(spec.empty)).toBe(true); expect(!!button('重试')).toBe(false)
-  })
-  test(`${spec.id}-R07 real retry retains applied query rather than using a new search draft`, async () => {
-    respond = () => failure(); await mount(spec); await wait(() => expect(cache(spec)?.state.status).toBe('error'))
-    if (spec.id === 'PLAN') {
-      await click('查询')
-      const dialog = document.querySelector('[role="dialog"]')!
-      await change(dialog.querySelector('input')!, 'PLAN-APPLIED'); await click('查询', dialog)
-      await wait(() => expect(query.getQueryCache().find({ queryKey: [spec.key, 'PLAN-APPLIED'] })?.state.status).toBe('error'))
-      await click('查询')
-      const draft = document.querySelector<HTMLInputElement>('[role="dialog"] input')!
-      await change(draft, 'PLAN-UNAPPLIED')
-      await act(async () => { await query.invalidateQueries({ queryKey: [spec.key] }) })
-      expect(requests.at(-1)?.searchParams.get('keyword')).toBe('PLAN-APPLIED')
-      expect(draft.value).toBe('PLAN-UNAPPLIED')
-      await click('取消', document.querySelector('[role="dialog"]')!)
-    }
-    expect(!!button('重试')).toBe(true)
-    respond = url => batch(url, 1); await click('重试')
-    await wait(() => expect(host.textContent?.includes(`${spec.code}1`)).toBe(true))
-    const params = Object.fromEntries(requests.at(-1)!.searchParams)
-    if (spec.id === 'PLAN') expect(params.keyword).toBe('PLAN-APPLIED')
-    else expect(params).toMatchObject({ keyword: 'PR-APPLIED', status: '1', warehouseId: '8', applicantId: '7', startDate: '2026-10-01', endDate: '2026-10-14' })
-  })
-  test.each([200, 503])(`${spec.id}-R08 an open local dialog draft survives a list read settling with %i`, async status => {
-    let release!: (response: Response) => void
-    respond = () => new Promise(resolve => { release = resolve }); await mount(spec)
-    await wait(() => expect(release).toBeTypeOf('function'))
-    await click(spec.id === 'PLAN' ? '生成计划' : '查询')
-    if (spec.id === 'PLAN') expect(document.querySelector('.fc-dialog-caption')?.textContent).toContain('已有计划和采购草稿会先行抵扣')
-    const selector = spec.id === 'PLAN' ? 'input[placeholder="默认按生成时间"]' : 'input[placeholder="请输入关键字…"]'
-    const input = document.querySelector<HTMLInputElement>(`[role="dialog"] ${selector}`)!
-    await act(async () => input.focus())
-    await change(input, '尚未应用的本地草稿')
-    expect(input.value).toBe('尚未应用的本地草稿')
-    await act(async () => release(status === 200 ? batch(requests[0], 1) : failure(status)))
-    await wait(() => expect(cache(spec)?.state.status).toBe(status === 200 ? 'success' : 'error'))
-    expect(input.value).toBe('尚未应用的本地草稿'); expect(document.activeElement).toBe(input)
-  })
-  test(`${spec.id}-R09 bounded mounting, last-row navigation and return retain the original list query`, async () => {
-    respond = url => batch(url, 5000); await mount(spec); await wait(() => expect(cache(spec)?.state.status).toBe('success'))
-    expect(host.querySelectorAll('tbody tr:not([aria-hidden])').length).toBeLessThan(50)
-    const scroll = host.querySelector<HTMLElement>('[data-workspace-scroll]')!
-    const firstView = spec.id === 'PLAN' ? button('查看', host)! : null
-    if (firstView) await act(async () => firstView.focus())
-    await act(async () => { scroll.scrollTop = 5000 * 48 - 480; scroll.dispatchEvent(new Event('scroll')) })
-    await wait(() => expect(host.textContent?.includes(`${spec.code}5000`)).toBe(true))
-    if (firstView) { expect(firstView.isConnected).toBe(true); expect(document.activeElement).toBe(firstView) }
-    const last = [...host.querySelectorAll('tbody tr')].find(item => item.textContent?.includes(`${spec.code}5000`))!
-    if (spec.id === 'PLAN') await click('查看', last)
-    else await act(async () => last.dispatchEvent(new MouseEvent('dblclick', { bubbles: true })))
-    await wait(() => expect(host.querySelector('[data-location]')?.textContent).toBe(`${spec.path.split('?')[0]}/5000`))
-    const detailTab = host.querySelector<HTMLButtonElement>('[role="tab"][aria-selected="true"]')!
-    await act(async () => detailTab.dispatchEvent(new KeyboardEvent('keydown', { key: 'Delete', bubbles: true })))
-    await wait(() => expect(host.querySelector('[data-location]')?.textContent?.split('?')[0]).toBe(spec.path.split('?')[0]))
-    expect(Object.fromEntries(new URLSearchParams(host.querySelector('[data-location]')!.textContent!.split('?')[1]))).toEqual(Object.fromEntries(new URLSearchParams(spec.path.split('?')[1])))
-    expect(scroll.scrollTop).toBeGreaterThan(230000); expect(host.textContent?.includes(`${spec.code}5000`)).toBe(true)
-    expect(host.querySelectorAll('tbody tr:not([aria-hidden])').length).toBeLessThan(50)
-    expect(requests).toHaveLength(25)
-  }, 20000)
+test('PROC-R01 首次读取失败明确提示并可重试，不误显示空态', async () => {
+  respond = () => failure(); await mount(); await wait(() => expect(cache()?.state.status).toBe('error'))
+  const text = host.textContent || ''
+  expect(!!button('重试')).toBe(true); expect(text.includes(EMPTY_TEXT)).toBe(false)
+})
 
-}
+test('PROC-R02 刷新遇到 403 立即隐藏旧数据并显示无权限提示', async () => {
+  respond = () => batch(1); await mount(); await wait(() => expect(cache()?.state.status).toBe('success'))
+  expect(host.textContent).toContain('合成商品1')
+  respond = () => failure(403)
+  await act(async () => { await query.invalidateQueries({ queryKey: ['replenishment'] }) })
+  await wait(() => expect(cache()?.state.status).toBe('error'))
+  expect(host.textContent?.includes('合成商品1')).toBe(false)
+  expect(host.querySelector('tbody tr')).toBeNull()
+})
+
+test('PROC-R03 正常空结果保留空状态且不显示重试', async () => {
+  respond = () => batch(0); await mount(); await wait(() => expect(cache()?.state.status).toBe('success'))
+  expect(host.textContent?.includes(EMPTY_TEXT)).toBe(true); expect(!!button('重试')).toBe(false)
+})
+
+test('PROC-R04 重试沿用已应用条件，不被弹窗内未应用草稿污染', async () => {
+  respond = () => failure(); await mount(); await wait(() => expect(cache()?.state.status).toBe('error'))
+  await click('查询')
+  const dialog = document.querySelector('[role="dialog"]')!
+  await click('选择商品', dialog); await click('选商品1', document.body)
+  await click('查询', dialog)
+  await wait(() => expect(requests.at(-1)?.searchParams.get('productId')).toBe('1'))
+  await click('查询')
+  const dialog2 = document.querySelector('[role="dialog"]')!
+  await click('合成商品1 (P-SYN-1)', dialog2); await click('选商品2', document.body)
+  await act(async () => { await query.invalidateQueries({ queryKey: ['replenishment'] }) })
+  expect(requests.at(-1)?.searchParams.get('productId')).toBe('1')
+  expect(dialog2.textContent).toContain('合成商品2 (P-SYN-2)')
+  await click('取消', dialog2)
+  respond = () => batch(1); await click('重试')
+  await wait(() => expect(host.textContent).toContain('合成商品1'))
+  expect(requests.at(-1)?.searchParams.get('productId')).toBe('1')
+})
+
+test('PROC-R05 精简表格展示现货/需求/未到货/补货点/建议补货，支持行内微调采购量自动勾选', async () => {
+  respond = () => batch(1); await mount(); await wait(() => expect(cache()?.state.status).toBe('success'))
+  const qtyInput = host.querySelector<HTMLInputElement>('input[aria-label="合成商品1 建议补货"]')!
+  expect(qtyInput.value).toBe('30')
+  await change(qtyInput, '45')
+  const checkbox = host.querySelector<HTMLInputElement>('input[aria-label="选择 合成商品1"]')!
+  expect(checkbox.checked).toBe(true)
+  expect(button('生成采购单草稿（已选 1 项）')).toBeTruthy()
+})
+
+test('PROC-R06 无默认供应商跳转商品档案、纯水位需求显示破折号且支持表头排序', async () => {
+  respond = () => new Response(JSON.stringify({
+    success: true,
+    data: {
+      list: [
+        { ...row(1), supplierId: null, supplierName: null, available: 6, grossDemand: 0, confirmedDemand: 0, triggerSource: 'replenishment', targetStock: 60, suggestQty: 54 },
+        { ...row(2), available: 20, grossDemand: 80, suggestQty: 60 },
+      ],
+      pagination: { page: 1, pageSize: 200, total: 2 },
+    },
+  }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+  await mount()
+  await wait(() => expect(cache()?.state.status).toBe('success'))
+  // 纯水位需求为 0 显示 — 且带目标库存提示
+  const dash = host.querySelector<HTMLElement>('span[title="按目标库存 60 补齐"]')
+  expect(dash?.textContent).toBe('—')
+  // 点击现货表头排序（首次升序，二次降序）
+  const sortAvail = host.querySelector<HTMLButtonElement>('button[aria-label="按现货排序"]')!
+  await act(async () => sortAvail.click())
+  await act(async () => sortAvail.click())
+  const firstRowText = host.querySelector('tbody tr')?.textContent || ''
+  expect(firstRowText).toContain('合成商品2')
+  // 点击未设默认供应商直达商品档案
+  await click('未设默认供应商', host)
+  expect(host.querySelector('[data-location]')?.textContent).toBe('/products/1')
+})
+
+test('PROC-R07 超过 5000 条取数上限时明确提示截断并建议缩小范围', async () => {
+  respond = (url) => {
+    const page = Number(url.searchParams.get('page') || 1)
+    const pageSize = Number(url.searchParams.get('pageSize') || 200)
+    const from = (page - 1) * pageSize
+    const count = Math.max(0, Math.min(pageSize, 5001 - from))
+    return new Response(JSON.stringify({
+      success: true,
+      data: {
+        list: Array.from({ length: count }, (_, idx) => row(from + idx + 1)),
+        pagination: { page, pageSize, total: 5001 },
+      },
+    }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+  }
+  await mount()
+  await wait(() => expect(cache()?.state.status).toBe('success'))
+  expect(requests).toHaveLength(25)
+  expect(host.querySelector('[role="status"]')?.textContent).toContain('5,000 / 共 5,001 项')
+}, 20000)

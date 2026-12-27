@@ -3,16 +3,17 @@ import { ProductPriceHistory } from './ProductPriceHistory'
 import { ProductSupplyOverviewSection } from './ProductSupplyOverviewSection'
 import { SectionCard } from '@/components/shared/SectionCard'
 /**
- * ProductFormPage — 商品新建 / 编辑页面（独立路由）
+ * ProductFormPage — 统一商品新建 / 编辑页面（普通商品 + 成套配件同容器）
  *
  * 路由：
- *   /products/new    → 新建模式
- *   /products/:id    → 编辑模式
+ *   /products/new         → 新建模式（页内切换 普通商品 P / 成套配件 K）
+ *   /products/:id         → 普通商品编辑模式
+ *   /products/kit/:id     → 成套配件编辑模式
  */
 
-import { useState, useContext, useEffect, useId, useRef } from 'react'
-import { useNavigate } from 'react-router-dom'
-import { Loader2, Save } from 'lucide-react'
+import { useState, useContext, useEffect, useId, useRef, type ReactNode } from 'react'
+import { useLocation, useNavigate } from 'react-router-dom'
+import { Loader2 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -29,6 +30,7 @@ import { useGlobalPolicyWriteCapability } from '@/hooks/useGlobalPolicyWriteCapa
 import { PERMISSIONS } from '@/lib/permission-codes'
 import { ActionBar } from '@/components/shared/ActionBar'
 import { EditModeBadge, UnsavedBadge } from '@/components/shared/EditModeBadge'
+import { SoftStatusLabel } from '@/components/shared/StatusBadge'
 import { useProduct, useCreateProduct, useUpdateProduct } from '@/hooks/useProducts'
 import { LimitedInput } from '@/components/shared/LimitedInput'
 import { getSettingsApi } from '@/api/settings'
@@ -37,6 +39,7 @@ import { CategoryFinder, SupplierFinder } from '@/components/finder'
 import { PickerField } from '@/components/shared/PickerField'
 import { EmptyState } from '@/components/shared/EmptyState'
 import { QueryErrorState } from '@/components/shared/QueryErrorState'
+import KitEditor from '@/pages/kits/KitEditor'
 import type { FinderResult } from '@/types/finder'
 
 const DEFAULT_RATES = { A: 10, B: 20, C: 30, D: 40 }
@@ -52,11 +55,109 @@ function Section({ title, children }: { title: string; children: React.ReactNode
   return <SectionCard title={title} compact>{children}</SectionCard>
 }
 
+type ProductFormKind = 'ordinary' | 'kit'
+
+function ProductKindSwitcher({ value, onChange }: { value: ProductFormKind; onChange: (next: ProductFormKind) => void }) {
+  const options: { value: ProductFormKind; label: string; hint: string }[] = [
+    { value: 'ordinary', label: '普通商品', hint: 'P 编码 · 独立库存与采购' },
+    { value: 'kit', label: '成套配件', hint: 'K 编码 · 固定组件组合销售' },
+  ]
+  return (
+    <Section title="商品类型">
+      <div className="flex flex-wrap gap-3" role="radiogroup" aria-label="商品类型">
+        {options.map(option => {
+          const active = value === option.value
+          return (
+            <button
+              key={option.value}
+              type="button"
+              role="radio"
+              aria-checked={active}
+              onClick={() => onChange(option.value)}
+              className={`flex flex-col items-start rounded-lg border px-4 py-2.5 text-left transition-colors ${
+                active
+                  ? 'border-primary bg-primary/5 text-foreground shadow-xs'
+                  : 'border-border bg-background text-muted-foreground hover:border-muted-foreground/40 hover:text-foreground'
+              }`}
+            >
+              <span className="text-sm font-medium">{option.label}</span>
+              <span className="mt-0.5 text-xs text-muted-foreground">{option.hint}</span>
+            </button>
+          )
+        })}
+      </div>
+    </Section>
+  )
+}
+
 export default function ProductFormPage() {
-  const fieldId = useId()
   const tabPath = useContext(TabPathContext) || ''
-  const isNew = tabPath === '/products/new'
-  const editId = isNew ? null : Number(tabPath.split('/').pop())
+  const location = useLocation()
+  const navigate = useNavigate()
+  const { can } = usePermission()
+  const effectivePath = tabPath || `${location.pathname}${location.search}`
+  const [pathname, rawSearch = ''] = effectivePath.split('?')
+  const isNew = pathname === '/products/new'
+  const isKitEdit = /^\/products\/kit\/\d+$/.test(pathname)
+  const kitEditId = isKitEdit ? Number(pathname.split('/').pop()) : null
+  const editId = !isNew && !isKitEdit ? Number(pathname.split('/').pop()) || null : null
+  const initialKind: ProductFormKind = new URLSearchParams(rawSearch).get('type') === 'kit' ? 'kit' : 'ordinary'
+  const [productKind, setProductKind] = useState<ProductFormKind>(initialKind)
+
+  function closeTab() {
+    const { removeTab: rmTab } = useWorkspaceStore.getState()
+    if (tabPath) rmTab(tabPath)
+    navigate(getWorkspaceListPath('/products'))
+  }
+
+  if (isKitEdit && kitEditId) {
+    if (!can(PERMISSIONS.PRODUCT_VIEW)) {
+      return <EmptyState variant="no-permission" title="无权查看商品" />
+    }
+    return <KitEditor key={`kit-${kitEditId}`} mode="page" id={kitEditId} onClose={closeTab} />
+  }
+
+  if (isNew && productKind === 'kit') {
+    if (!can(PERMISSIONS.PRODUCT_CREATE)) {
+      return <EmptyState variant="no-permission" title="无权新增商品" />
+    }
+    return (
+      <KitEditor
+        key="kit-new"
+        mode="page"
+        id="new"
+        headerExtra={<ProductKindSwitcher value={productKind} onChange={setProductKind} />}
+        onClose={closeTab}
+        onSaved={() => closeTab()}
+      />
+    )
+  }
+
+  return (
+    <OrdinaryProductForm
+      tabPath={tabPath}
+      isNew={isNew}
+      editId={editId}
+      closeTab={closeTab}
+      headerExtra={isNew ? <ProductKindSwitcher value={productKind} onChange={setProductKind} /> : undefined}
+    />
+  )
+}
+
+function OrdinaryProductForm({
+  tabPath,
+  isNew,
+  editId,
+  closeTab,
+  headerExtra,
+}: {
+  tabPath: string
+  isNew: boolean
+  editId: number | null
+  closeTab: () => void
+  headerExtra?: ReactNode
+}) {
+  const fieldId = useId()
   const isEdit = !!editId
   const { can } = usePermission()
   const canOpen = can(isNew ? PERMISSIONS.PRODUCT_CREATE : PERMISSIONS.PRODUCT_VIEW)
@@ -256,12 +357,6 @@ export default function ProductFormPage() {
     }
   }
 
-  function closeTab() {
-    const { removeTab: rmTab } = useWorkspaceStore.getState()
-    rmTab(tabPath)
-    navigate(getWorkspaceListPath('/products'))
-  }
-
   function handleBackToList() {
     confirmDirtyLeave({
       isDirty: isDirty || (canOpen && canSave && !!changeReason.trim()),
@@ -328,6 +423,7 @@ export default function ProductFormPage() {
         description={canSave ? '维护商品规格、单位与价格。' : '当前账号只能查看商品资料。'}
         subtitle={isEdit || isDirty ? (
           <>
+            {isEdit && <SoftStatusLabel label="普通商品" tone="draft" />}
             {isEdit && canSave && <EditModeBadge />}
             {isEdit && product
               ? <span className="text-sm text-muted-foreground">编码：<code className="font-mono">{product.code}</code></span>
@@ -343,11 +439,13 @@ export default function ProductFormPage() {
             {canSave && <Button onClick={handleSubmit} disabled={submitting || !form.name} className="gap-1.5">
               {submitting
                 ? <><Loader2 className="h-4 w-4 motion-safe:animate-spin" aria-hidden="true" />保存中…</>
-                : <><Save className="h-4 w-4" aria-hidden="true" />{isEdit ? '保存修改' : '保存'}</>}
+                : (isEdit ? '保存修改' : '保存')}
             </Button>}
           </>
         }
       />
+
+      {headerExtra}
 
       <Section title="基本信息">
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-x-6 gap-y-4">

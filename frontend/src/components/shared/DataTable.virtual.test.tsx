@@ -94,7 +94,8 @@ test('适应列宽仍考虑屏幕外的长文本', () => {
     return { height: this === host ? 480 : this.tagName === 'TR' ? 48 : 0, width: 100, top: 0, left: 0, bottom: 0, right: 100, x: 0, y: 0, toJSON() {} }
   })
   vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({ measureText: (text: string) => ({ width: text.length * 8 }) } as CanvasRenderingContext2D)
-  render(true, rows.map((row, index) => index === 999 ? { ...row, name: 'W'.repeat(100) } : row))
+  const twoCols = [...columns, { key: 'id', title: '编号', width: 100 }]
+  act(() => root.render(<SectionVisibilityContext.Provider value={true}><DataTable columns={twoCols} data={rows.map((row, index) => index === 999 ? { ...row, name: 'W'.repeat(100) } : row)} virtualized /></SectionVisibilityContext.Provider>))
   act(() => host.querySelector('[aria-label="调整名称列宽"]')!.dispatchEvent(new MouseEvent('dblclick', {bubbles:true})))
   expect(host.querySelector('col')!.style.width).toBe('800px')
 })

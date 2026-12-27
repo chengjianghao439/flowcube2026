@@ -3,6 +3,7 @@ import { useQuery } from '@tanstack/react-query'
 import { useNavigate } from 'react-router-dom'
 import { LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip } from 'recharts'
 import { SoftStatusLabel } from '@/components/shared/StatusBadge'
+import { ReportTable } from '@/components/shared/ReportTable'
 import { ChartContainer } from '@/components/shared/ChartContainer'
 import { ChartTooltipContent } from '@/components/shared/ChartPresentation'
 import { chartGrid, CHART_TONES, axisTick, money as chartMoney } from '@/components/dashboard/chartTheme'
@@ -102,36 +103,36 @@ function ProductSupplyOverviewBody({ productId, unit }: { productId: number; uni
             <p className="text-xs text-muted-foreground">授权仓库内暂无库存、在途或待发需求。</p>
           ) : (
             <div className="overflow-x-auto rounded-md border border-border">
-              <table className="w-full text-xs">
-                <thead className="bg-muted/40 text-muted-foreground">
+              <ReportTable className="fc-table-compact w-full text-xs">
+                <thead>
                   <tr>
-                    <th className="px-3 py-2 text-left font-medium">仓库</th>
-                    <th className="px-3 py-2 text-right font-medium">在库</th>
-                    <th className="px-3 py-2 text-right font-medium">已预占</th>
-                    <th className="px-3 py-2 text-right font-medium">可用</th>
-                    <th className="px-3 py-2 text-right font-medium">采购在途</th>
-                    <th className="px-3 py-2 text-right font-medium">调拨在途</th>
-                    <th className="px-3 py-2 text-right font-medium">销退待上架</th>
-                    <th className="px-3 py-2 text-right font-medium">待发销售</th>
-                    <th className="px-3 py-2 text-right font-medium">采退待发</th>
+                    <th className="text-left">仓库</th>
+                    <th className="text-right">在库</th>
+                    <th className="text-right">已预占</th>
+                    <th className="text-right">可用</th>
+                    <th className="text-right">采购在途</th>
+                    <th className="text-right">调拨在途</th>
+                    <th className="text-right">销退待上架</th>
+                    <th className="text-right">待发销售</th>
+                    <th className="text-right">采退待发</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-border">
+                <tbody>
                   {byWarehouse.map(w => (
-                    <tr key={w.warehouseId} className="hover:bg-muted/20">
-                      <td className="px-3 py-2 font-medium">{w.warehouseName}</td>
-                      <td className="px-3 py-2 text-right tabular-nums">{formatQty(w.onHand)}</td>
-                      <td className="px-3 py-2 text-right tabular-nums">{formatQty(w.reserved)}</td>
-                      <td className="px-3 py-2 text-right tabular-nums font-medium">{formatQty(w.available)}</td>
-                      <td className="px-3 py-2 text-right tabular-nums text-primary">{formatQty(w.poInTransit)}</td>
-                      <td className="px-3 py-2 text-right tabular-nums">{formatQty(w.transferInTransit)}</td>
-                      <td className="px-3 py-2 text-right tabular-nums">{formatQty(w.returnPendingPutaway)}</td>
-                      <td className="px-3 py-2 text-right tabular-nums text-warning-ink">{perms.canSale ? formatQty(w.saleDemand) : '—'}</td>
-                      <td className="px-3 py-2 text-right tabular-nums">{formatQty(w.purchaseReturnDemand)}</td>
+                    <tr key={w.warehouseId}>
+                      <td className="font-medium">{w.warehouseName}</td>
+                      <td className="text-right tabular-nums">{formatQty(w.onHand)}</td>
+                      <td className="text-right tabular-nums">{formatQty(w.reserved)}</td>
+                      <td className="text-right tabular-nums font-medium">{formatQty(w.available)}</td>
+                      <td className="text-right tabular-nums text-primary">{formatQty(w.poInTransit)}</td>
+                      <td className="text-right tabular-nums">{formatQty(w.transferInTransit)}</td>
+                      <td className="text-right tabular-nums">{formatQty(w.returnPendingPutaway)}</td>
+                      <td className="text-right tabular-nums text-warning-ink">{perms.canSale ? formatQty(w.saleDemand) : '—'}</td>
+                      <td className="text-right tabular-nums">{formatQty(w.purchaseReturnDemand)}</td>
                     </tr>
                   ))}
                 </tbody>
-              </table>
+              </ReportTable>
             </div>
           )}
         </div>

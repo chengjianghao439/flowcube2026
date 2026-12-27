@@ -1,5 +1,4 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react'
-import { Plus } from 'lucide-react'
 import PageHeader from '@/components/shared/PageHeader'
 import DataTable from '@/components/shared/DataTable'
 import ListSummary from '@/components/shared/ListSummary'
@@ -280,7 +279,7 @@ export default function DepartmentsPage() {
                 className="h-8 px-2 text-xs text-primary hover:text-primary"
                 onClick={() => openCreate(row.id)}
               >
-                <Plus aria-hidden />新增子部门
+                新增子部门
               </Button>
             )}
             {(canUpdate || canDelete) && <TableActionsMenu

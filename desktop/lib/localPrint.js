@@ -1,13 +1,20 @@
 /**
- * ERP 桌面端本机 ZPL：打印机名校验在 main.js（getPrintersAsync，与「打印机管理」同源）
- * - Windows：WinSpool RAW（print-zpl-raw.ps1）
- * - macOS / Linux：lp -d <队列> -o raw
+ * ERP 桌面端本机标签：打印机名校验在 main.js（getPrintersAsync，与「打印机管理」同源）
+ * - Windows：驱动位图或 WinSpool RAW
+ * - macOS / Linux：CUPS 位图或 RAW
  */
 const fs = require('fs')
 const path = require('path')
 const os = require('os')
 const { execFile } = require('child_process')
 const { setTimeout: delay } = require('node:timers/promises')
+const {
+  normalizePrintMode,
+  parseRasterZpl,
+  buildOptimizedZpl,
+  build1BppBmp,
+  buildTsplBuffer,
+} = require('./labelPayload')
 
 function powershellExe() {
   const root = process.env.SystemRoot || process.env.windir
@@ -25,7 +32,7 @@ function stripUtf8Bom(s) {
 
 const RAW_TIMEOUT_MS = 30_000
 
-// RAW 已提交时，清理失败不能把成功改报为失败；驱动异常也应保留原始原因。
+// 任务已提交时，清理失败不能把成功改报为失败；驱动异常也应保留原始原因。
 // 只重试本次 mkdtemp 创建的目录，绝不重新调用打印指令。
 async function removeLabelDirectory(dir) {
   for (const waitMs of [0, 50, 100]) {
@@ -44,11 +51,11 @@ async function removeLabelDirectory(dir) {
   }
 }
 
-async function withLabelFile(content, check, submit) {
+async function withTempFile(filename, content, check, submit) {
   const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'fc_desktop_zpl_'))
   try {
     await fs.promises.chmod(dir, 0o700)
-    const file = path.join(dir, 'label.zpl')
+    const file = path.join(dir, filename)
     await fs.promises.writeFile(file, content, { flag: 'wx', mode: 0o600 })
     await check?.()
     await submit(file)
@@ -57,9 +64,17 @@ async function withLabelFile(content, check, submit) {
   }
 }
 
-async function printZplViaLp(queue, content, check) {
-  await withLabelFile(content, check, file => new Promise((resolve, reject) => {
-    execFile('lp', ['-d', queue, '-o', 'raw', file], { timeout: RAW_TIMEOUT_MS }, error => {
+async function submitLp(queue, content, check, raster) {
+  const options = ['-d', queue, '-o']
+  if (raster) {
+    const wStr = Number.isInteger(raster.widthMm) ? String(raster.widthMm) : raster.widthMm.toFixed(1)
+    const hStr = Number.isInteger(raster.heightMm) ? String(raster.heightMm) : raster.heightMm.toFixed(1)
+    options.push('media=Custom.' + wStr + 'x' + hStr + 'mm', '-o', 'fit-to-page=false')
+  } else {
+    options.push('raw')
+  }
+  await withTempFile(raster ? 'label.bmp' : 'label.raw', content, check, file => new Promise((resolve, reject) => {
+    execFile('lp', [...options, file], { timeout: RAW_TIMEOUT_MS }, error => {
       if (!error) return resolve()
       if (error.killed || error.code === 'ETIMEDOUT') return reject(new Error('本机打印进程超时或被中断'))
       reject(error)
@@ -86,7 +101,7 @@ function bufferForWindowsRaw(stringContent) {
   return Buffer.from(stringContent, 'utf8')
 }
 
-// 同一 PowerShell 进程中的每份都是一个独立 RAW 作业。在下一份开始前确认，
+// 同一 PowerShell 进程中的每份都是一个独立作业。在下一份开始前确认，
 // 不终止已送交驱动的本份。管道中只有固定标记和 0/1，不传凭据或标签内容。
 function watchPrintRequests(child, check) {
   const decoder = new TextDecoder('utf-8')
@@ -104,16 +119,19 @@ function watchPrintRequests(child, check) {
   })
 }
 
-async function printZplWindowsRaw(printerName, payload, copies = 1, check) {
+async function submitWindows(printerName, payload, copies, check, raster) {
   const directory = __dirname.replace(/([\\/])app\.asar(?=[\\/])/, '$1app.asar.unpacked')
-  const script = path.join(directory, 'print-zpl-raw.ps1')
+  const script = path.join(directory, raster ? 'print-gdi-bitmap.ps1' : 'print-zpl-raw.ps1')
   await fs.promises.access(script, fs.constants.R_OK)
   const count = Math.max(1, Math.min(100, Math.trunc(Number(copies) || 1)))
-  const timeoutMs = Math.min(180_000, RAW_TIMEOUT_MS + (count - 1) * 1500)
-  await withLabelFile(payload, check, file => new Promise((resolve, reject) => {
+  const timeoutMs = Math.min(180_000, RAW_TIMEOUT_MS + (count - 1) * (raster ? 2000 : 1500))
+  await withTempFile(raster ? 'label.bmp' : 'label.raw', payload, check, file => new Promise((resolve, reject) => {
+    const source = raster
+      ? ['-BmpPath', file, '-WidthMm', String(raster.widthMm), '-HeightMm', String(raster.heightMm)]
+      : ['-ZplPath', file]
     const child = execFile(powershellExe(), [
       '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', script,
-      '-ZplPath', file, '-Copies', String(count), ...(check ? ['-CheckBeforeSend'] : []),
+      ...source, '-Copies', String(count), ...(check ? ['-CheckBeforeSend'] : []),
     ], {
       timeout: timeoutMs, maxBuffer: 1024 * 1024, windowsHide: true, encoding: 'buffer',
       env: { ...process.env, FC_PRINTER_NAME: printerName },
@@ -124,43 +142,95 @@ async function printZplWindowsRaw(printerName, payload, copies = 1, check) {
       }
       const output = decodeWindowsProcessOutput(stdout).replace(/^FC_CHECK\r?$/gm, '').trim()
       const detail = decodeWindowsProcessOutput(stderr) || output || error.message
-      reject(new Error(detail.trim() || 'Windows RAW 打印失败，请核对驱动和打印机队列'))
+      const fallback = raster
+        ? 'Windows 驱动打印失败，请核对打印机驱动、纸张尺寸或切换打印模式'
+        : 'Windows RAW 打印失败，请核对驱动和打印机队列'
+      reject(new Error(detail.trim() || fallback))
     })
     if (check) watchPrintRequests(child, check)
   }))
 }
 
 /**
- * @param {{ content: string, printerName: string, copies?: number }} opts
+ * @param {{ content: string, printerName: string, copies?: number, printMode?: 'driver'|'zpl_raw'|'tspl_raw' }} opts
  */
 async function printZpl(opts, check) {
-  let content = stripUtf8Bom(String(opts?.content ?? '').trim())
-  if (!content) throw new Error('ZPL 内容为空')
+  const content = stripUtf8Bom(String(opts?.content ?? '').trim())
+  if (!content) throw new Error('打印内容为空')
   const printerName = String(opts?.printerName ?? '').trim()
   if (!printerName) {
     throw new Error('缺少打印机名称。请在「设置 → 打印机管理」点击「绑定打印机」，选择本机打印机和用途。')
   }
   const isZpl = content.includes('^XA') && content.includes('^XZ')
   if (!isZpl) {
-    throw new Error('RAW 格式异常：须为 ZPL（^XA…^XZ），请检查模板或打印机指令集设置')
+    throw new Error('标签格式异常：须为 ZPL（^XA…^XZ），请检查模板配置')
   }
   const copies = Math.max(1, Math.min(100, Math.trunc(Number(opts?.copies) || 1)))
-  const kind = 'ZPL'
+  const mode = normalizePrintMode(opts?.printMode)
+  const raster = parseRasterZpl(content)
   const platform = os.platform()
-  const winPayload = platform === 'win32' ? bufferForWindowsRaw(content) : null
-  try {
-    const n = winPayload ? winPayload.length : Buffer.byteLength(content, 'utf8')
-    console.log(`[FlowCube RAW] ${kind} ${n} bytes x${copies} → ${printerName}`)
-  } catch {
-    /* 忽略 */
+
+  // 1. 通用系统驱动打印（默认）：对光栅标签通过 OS 驱动输出精确 1-bit 位图，通吃各品牌打印机；
+  //    纯指令 ZPL（如第三方快递面单或手写 ZPL 模板）自动回退 ZPL RAW 直发。
+  if (mode === 'driver' && raster) {
+    const bmpBuffer = build1BppBmp(raster)
+    try {
+      console.log(`[FlowCube GDI] BMP ${raster.widthMm}x${raster.heightMm}mm@${raster.dpi}dpi (${bmpBuffer.length} bytes) x${copies} → ${printerName}`)
+    } catch { /* 忽略 */ }
+    if (platform === 'win32') {
+      await submitWindows(printerName, bmpBuffer, copies, check, raster)
+      return
+    }
+    try {
+      for (let i = 0; i < copies; i += 1) {
+        await submitLp(printerName, bmpBuffer, check, raster)
+      }
+      return
+    } catch (err) {
+      const msg = err && err.message ? String(err.message) : String(err)
+      throw new Error(msg.trim() || '系统驱动打印失败，请核对打印机队列或切换打印模式')
+    }
   }
+
+  // 2. TSPL RAW 直打
+  if (mode === 'tspl_raw') {
+    if (!raster) {
+      throw new Error('当前任务为纯 ZPL 指令（如电子面单或手写 ZPL 模板），不支持 TSPL 直打；请将该打印机切换为「系统驱动（通用）」或「ZPL 直打」')
+    }
+    const tsplSingle = buildTsplBuffer(raster, { copies: 1 })
+    try {
+      console.log(`[FlowCube RAW] TSPL ${tsplSingle.length} bytes x${copies} → ${printerName}`)
+    } catch { /* 忽略 */ }
+    if (platform === 'win32') {
+      await submitWindows(printerName, tsplSingle, copies, check)
+      return
+    }
+    try {
+      for (let i = 0; i < copies; i += 1) {
+        await submitLp(printerName, tsplSingle, check)
+      }
+      return
+    } catch (err) {
+      const msg = err && err.message ? String(err.message) : String(err)
+      throw new Error(msg.trim() || 'CUPS lp TSPL 打印失败，请确认队列名正确且接受 raw 作业')
+    }
+  }
+
+  // 3. ZPL RAW 直打（及 driver 模式下纯 ZPL 指令自动回退）：
+  //    光栅标签自动转为分条带 + ZPL-II ASCII RLE 压缩 + \r\n 换行，兼顾真斑马与国产 ZPL 仿真机；
+  //    外部原生 ZPL（如快递面单或手写模板）原样透传，避免改动第三方原始载荷。
+  const zplWire = raster ? buildOptimizedZpl(raster) : content
+  const payload = bufferForWindowsRaw(zplWire)
+  try {
+    console.log(`[FlowCube RAW] ZPL ${payload.length} bytes (orig ${Buffer.byteLength(content, 'utf8')}) x${copies} → ${printerName}`)
+  } catch { /* 忽略 */ }
   if (platform === 'win32') {
-    await printZplWindowsRaw(printerName, winPayload || Buffer.from(content, 'utf8'), copies, check)
+    await submitWindows(printerName, payload, copies, check)
     return
   }
   try {
     for (let i = 0; i < copies; i += 1) {
-      await printZplViaLp(printerName, content, check)
+      await submitLp(printerName, payload, check)
     }
   } catch (err) {
     const msg = err && err.message ? String(err.message) : String(err)

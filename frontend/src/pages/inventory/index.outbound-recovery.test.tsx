@@ -32,6 +32,7 @@ vi.mock('@/hooks/useInvalidate', () => ({ useInvalidate: () => vi.fn() }))
 vi.mock('@/components/finder', () => ({
   ProductFinder: ({ open, onConfirm }: { open: boolean; onConfirm: (p: unknown) => void }) =>
     open ? <button onClick={() => onConfirm({ id: 3, name: '合成原商品' })}>选中合成商品</button> : null,
+  CategoryFinder: () => null,
 }))
 vi.mock('@/components/shared/WarehouseSelect', () => ({
   WarehouseSelect: ({ onChange, disabled }: { onChange: (id: number, name: string) => void; disabled: boolean }) =>

@@ -81,14 +81,14 @@ export function FinderTable<T extends Record<string, unknown>>({
                 }
               }}
               className={cn(
-                'cursor-pointer border-b text-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primary',
-                isSelected ? 'bg-accent text-accent-foreground' : 'hover:bg-muted/40',
+                'cursor-pointer border-b border-border/50 text-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring',
+                isSelected ? 'bg-primary/[0.08]' : 'hover:bg-muted/40',
               )}
             >
-              {columns.map(col => {
+              {columns.map((col, colIndex) => {
                 const raw = row[col.key]
                 return (
-                  <td role="gridcell" key={col.key} className={cn('min-w-0 break-words px-4 py-3 leading-5', alignClass(col.align))}>
+                  <td role="gridcell" key={col.key} className={cn('min-w-0 break-words px-4 py-2.5 leading-5', alignClass(col.align), colIndex === 0 && isSelected && 'shadow-[inset_3px_0_0_hsl(var(--primary))]')}>
                     {col.render
                       ? col.render(raw, row)
                       : raw != null && raw !== '' ? String(raw) : '—'}

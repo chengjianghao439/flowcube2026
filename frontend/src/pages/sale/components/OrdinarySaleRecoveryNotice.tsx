@@ -2,7 +2,7 @@ import { Button } from '@/components/ui/button'
 import type { useShipSale } from '@/hooks/useSale'
 export type OrdinarySaleRecovery = ReturnType<typeof useShipSale>['recovery']
 export default function OrdinarySaleRecoveryNotice({ recovery, onConfirmed }: { recovery?:OrdinarySaleRecovery; onConfirmed?:()=>void }) {
-  if (!recovery?.pending && !recovery?.storageBlocked) return null
+  if ((!recovery?.pending && !recovery?.storageBlocked) || (recovery?.sending && !recovery?.storageBlocked)) return null
   const labels={reserve:'占库',release:'释放占库',ship:'发起出库'}
   async function recover(retry:boolean) {
     try { const answer=await(retry?recovery!.retry():recovery!.queryOriginal());if(answer.status==='success' && 'queryOnly' in answer && !answer.queryOnly)onConfirmed?.() }

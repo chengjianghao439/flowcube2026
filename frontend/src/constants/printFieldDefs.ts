@@ -151,6 +151,15 @@ export const LABEL_FIELD_DEFS_BY_TYPE: Record<number, PrintFieldDef[]> = {
     { key: 'product_code', label: '商品编码', type: 'text', defaultW: 72, defaultH: 7 },
     { key: 'unit', label: '单位', type: 'text', defaultW: 24, defaultH: 6 },
   ],
+  12: [
+    { key: 'bin_barcode', label: '分拣格条码', type: 'barcode', defaultW: 71, defaultH: 15 },
+    { key: 'bin_code', label: '分拣格编号', type: 'text', defaultW: 69, defaultH: 10 },
+    { key: 'warehouse_name', label: '仓库名称', type: 'text', defaultW: 52, defaultH: 7 },
+    { key: 'warehouse_code', label: '仓库编码', type: 'text', defaultW: 52, defaultH: 7 },
+    { key: 'capacity_line', label: '容量说明', type: 'text', defaultW: 36, defaultH: 7 },
+    { key: 'capacity', label: '容量阈值', type: 'text', defaultW: 24, defaultH: 7 },
+    { key: 'remark', label: '备注', type: 'text', defaultW: 69, defaultH: 8 },
+  ],
 }
 
 /** 单据明细表格列选项（type 1–3），key 与后端商品行字段一致 */
@@ -187,6 +196,7 @@ export const LABEL_PREVIEW_SAMPLE: Record<number, Record<string, string>> = {
   9: { container_code: 'B000456', product_name: '零散商品', qty: '12', product_code: 'SP0001', article_number: 'JH-1001', spec: '500g', color: '蓝色', unit: '件', warehouse_name: '主仓库', warehouse_code: 'WH001', location_code: 'A01-01-0101' },
   10: { location_barcode: 'R000001', location_code: 'A01-01-0101', zone: 'A区', name: '主通道货架-1', warehouse_name: '主仓库', warehouse_code: 'WH001', aisle: '01', rack: '01', level: '1', position: '1', remark: '靠近入口' },
   11: { container_code: 'I000789', product_name: '零散商品', qty: '150', sale_order_no: 'SO202609010001', customer_name: '某某客户', product_code: 'SP0001', unit: '件' },
+  12: { bin_barcode: 'A01', bin_code: 'A01', warehouse_name: '主仓库', warehouse_code: 'WH001', capacity: '20', capacity_line: '容量 20 件', remark: '打包台左侧' },
 }
 
 /** 仅供模板画布排版。公司、往来单位与收货资料不能带入业务单打印。 */

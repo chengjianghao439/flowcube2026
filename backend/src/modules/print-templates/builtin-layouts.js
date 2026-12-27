@@ -3,7 +3,7 @@
 // 出厂模板以毫米为单位。每次生成新对象，编辑器、数据库种子和无模板时的热敏标签共用同一套字段。
 // 修改时同步生成前端副本，已发出的 SQL 快照只能另加条件式迁移。
 const documentTitles = { 1: '销售订单', 2: '采购订单', 3: '退货单' }
-const labelTitles = { 5: '货架', 6: '库存', 7: '箱贴', 8: '商品', 9: '散件盒', 10: '库位', 11: '取货' }
+const labelTitles = { 5: '货架', 6: '库存', 7: '箱贴', 8: '商品', 9: '散件盒', 10: '库位', 11: '取货', 12: '分拣格' }
 
 // 停用旧编号 4，不能顺延既有标签的类型。
 const templateTypes = Object.freeze([...Object.keys(documentTitles), ...Object.keys(labelTitles)].map(Number))
@@ -64,7 +64,7 @@ function documentLayout(type) {
 function labelLayout(type) {
   const title = labelTitles[type]
   const code = { 5: 'rack_barcode', 6: 'container_code', 7: 'box_code', 8: 'product_code',
-    9: 'container_code', 10: 'location_barcode', 11: 'container_code' }[type]
+    9: 'container_code', 10: 'location_barcode', 11: 'container_code', 12: 'bin_barcode' }[type]
   const text = (fieldKey, label, x, y, width, height, fontHeightMm, textAlign = 'left', printStyle = 'detail', showLabel = false) => ({
     id: `lb${type}_${fieldKey}`, type: 'text', fieldKey, label, x, y, width, height,
     fontSize: 10, fontHeightMm, fontWeight: 'normal', textAlign, border: false, printStyle, showLabel,
@@ -76,12 +76,21 @@ function labelLayout(type) {
   }]
   const header = (key, caption, size = 3.5) => text(key, caption, 20, 2, 52, 6.5, size, 'right')
   const lead = (key, caption, size = 5) => text(key, caption, 3, 10, 69, 10.5, size, 'left', 'headline')
-  if (type === 5 || type === 10) {
+  if (type === 5 || type === 10 || type === 12) {
     elements.push(
-      type === 5 ? lead('rack_code', '货架编码', 8.5) : lead('location_code', '库位编码', 8),
+      type === 5 ? lead('rack_code', '货架编码', 8.5)
+        : type === 10 ? lead('location_code', '库位编码', 8)
+          : lead('bin_code', '分拣格编号', 8.5),
       header('warehouse_name', '仓库'),
-      text('zone', '库区', 3, 22, 22, 8.5, 3.8),
-      text('name', '名称', 26, 22, 46, 8.5, 3.5, 'right'),
+      ...(type === 12
+        ? [
+          text('capacity_line', '容量', 3, 22, 26, 8.5, 3.5),
+          text('remark', '备注', 30, 22, 42, 8.5, 3.5, 'right'),
+        ]
+        : [
+          text('zone', '库区', 3, 22, 22, 8.5, 3.8),
+          text('name', '名称', 26, 22, 46, 8.5, 3.5, 'right'),
+        ]),
     )
   } else if (type === 7) {
     elements.push(

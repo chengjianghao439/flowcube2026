@@ -1,6 +1,5 @@
 import { useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Plus } from 'lucide-react'
 import {
   createGlobalExperienceApi,
   deleteExperienceApi,
@@ -12,6 +11,7 @@ import {
 import { ConfirmDialog } from '@/components/shared/ConfirmDialog'
 import { EmptyState } from '@/components/shared/EmptyState'
 import { QueryErrorState } from '@/components/shared/QueryErrorState'
+import { ReportTable } from '@/components/shared/ReportTable'
 import { SoftStatusLabel } from '@/components/shared/StatusBadge'
 import TableActionsMenu, { type TableActionItem } from '@/components/shared/TableActionsMenu'
 import { Button } from '@/components/ui/button'
@@ -212,7 +212,6 @@ export function KnowledgeExperiencesPanel({ enabled, canManage }: Props) {
             disabled={!newExpLesson.trim() || createGlobalExpMutation.isPending}
             className="h-9"
           >
-            <Plus className="h-3.5 w-3.5" />
             新增全局经验
           </Button>
         </form>
@@ -235,7 +234,7 @@ export function KnowledgeExperiencesPanel({ enabled, canManage }: Props) {
           </div>
         ) : (
           <div className="desktop-table overflow-x-auto rounded-[10px] border border-border bg-card">
-            <table className="fc-report-table w-full min-w-[640px] border-collapse text-left">
+            <ReportTable className="w-full min-w-[640px] border-collapse text-left">
               <thead>
                 <tr>
                   <th className="w-44">触发关键词</th>
@@ -295,7 +294,7 @@ export function KnowledgeExperiencesPanel({ enabled, canManage }: Props) {
                   )
                 })}
               </tbody>
-            </table>
+            </ReportTable>
           </div>
         )}
       </section>

@@ -67,13 +67,11 @@ export default function InventoryAgingPage() {
     { key: 'totalQty', title: '合计', width: 74, align: 'right', render: v => <span className="tabular-nums font-medium">{fmtQty(v)}</span> },
     { key: 'avgAgeDays', title: '平均存放时长', width: 105, align: 'right', render: v => <span className="tabular-nums">{Number(v)} 天</span> },
     { key: 'totalValue', title: '金额', width: 110, align: 'right', render: v => <span className="tabular-nums">{money(Number(v))}</span> },
-    { key: 'lastOutboundAt', title: '最后出库 / 滞销', width: 166, render: (v, r) => (
-      <div className="space-y-1">
-        <div className="tabular-nums">{formatDisplayDateTime(v)}</div>
-        {r.isStale
-          ? <SoftStatusLabel label={r.daysSinceOutbound == null ? '从未出库' : `${r.daysSinceOutbound} 天未出库`} tone="danger" />
-          : <div className="text-xs text-muted-foreground">正常</div>}
-      </div>
+    { key: 'lastOutboundAt', title: '最后出库', width: 150, render: v => <span className="tabular-nums">{formatDisplayDateTime(v)}</span> },
+    { key: 'isStale', title: '滞销状态', width: 124, render: (_, r) => (
+      r.isStale
+        ? <SoftStatusLabel label={r.daysSinceOutbound == null ? '从未出库' : `${r.daysSinceOutbound} 天未出库`} tone="danger" />
+        : <span className="text-xs text-muted-foreground">正常</span>
     ) },
   ]
 

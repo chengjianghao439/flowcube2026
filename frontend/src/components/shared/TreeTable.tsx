@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react'
-import { ChevronDown, ChevronRight, ChevronsDownUp, ChevronsUpDown } from 'lucide-react'
+import { ChevronDown, ChevronRight } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { FilterCard } from './FilterCard'
@@ -18,10 +18,10 @@ export function TreeTableFilters({ label, value, onChange, searching, expandAll,
     {value && <Button type="button" size="sm" variant="ghost" onClick={() => onChange('')}>重置</Button>}
     <div role="group" aria-label="层级显示" className="ml-auto flex flex-wrap items-center gap-2">
       <Button type="button" size="sm" variant="outline" disabled={searching} onClick={expandAll}>
-        <ChevronsUpDown aria-hidden />全部展开
+        全部展开
       </Button>
       <Button type="button" size="sm" variant="outline" disabled={searching} onClick={collapseAll}>
-        <ChevronsDownUp aria-hidden />全部收起
+        全部收起
       </Button>
     </div>
   </FilterCard>

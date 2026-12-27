@@ -1,4 +1,4 @@
-import { Sun, Moon, Monitor, Sparkles, RotateCcw, RefreshCw, Laptop } from 'lucide-react'
+import { Sun, Moon, Monitor, Sparkles, Laptop } from 'lucide-react'
 import PageHeader from '@/components/shared/PageHeader'
 import { Button } from '@/components/ui/button'
 import { Switch } from '@/components/ui/switch'
@@ -124,7 +124,6 @@ export default function SettingsPage() {
                       toast.success('小满悬浮球已恢复到默认位置')
                     }}
                   >
-                    <RotateCcw className="size-3.5" aria-hidden="true" />
                     恢复默认位置
                   </Button>
                 </div>
@@ -161,7 +160,6 @@ export default function SettingsPage() {
                     size="sm"
                     onClick={openDesktopUpdateCenter}
                   >
-                    <RefreshCw className="size-3.5" aria-hidden="true" />
                     检查更新
                   </Button>
                 )}

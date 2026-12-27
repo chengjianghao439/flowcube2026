@@ -122,9 +122,15 @@ test('已经打开的交接收到重复参数后拒绝任务定位并回本单�
   expect(tab('订单信息').getAttribute('aria-pressed')).toBe('true')
 })
 
-test.each([true, false])('原普通销售发起退货按共享创建权限导航：%s', allowed => {
+test.each([true, false])('已发货普通销售发起退货按共享创建权限导航，未发货草稿不显示：%s', allowed => {
   useAuthStore.setState({ token: 'fixture', user: { id: 5, roleId: 5, permissions: allowed ? [PERMISSIONS.RETURN_ORDER_CREATE] : [] } as never })
   useWorkspaceStore.setState({ tabs: [HOME_TAB], activeKey: HOME_TAB.key })
+  // 未发货草稿不展示多余的「发起退货」按钮
+  render()
+  expect([...host.querySelectorAll('button')].find(b => b.textContent === '发起退货')).toBeUndefined()
+
+  // 已发货订单按创建退货权限展示并导航
+  client.setQueryData(['sale', 12], { ...order, status: 4, statusName: '已出库', shippedTotalQty: 2 })
   render()
   const button = [...host.querySelectorAll('button')].find(b => b.textContent === '发起退货')
   if (!allowed) { expect(button).toBeUndefined(); return }
@@ -133,6 +139,7 @@ test.each([true, false])('原普通销售发起退货按共享创建权限导航
   expect(host.querySelector('[data-route]')?.textContent).toBe('/returns/sale/new?sourceId=12&sourceNo=XS-12')
 })
 test('原单退货入口达到标签上限先提示，不驱逐现有草稿', () => {
+  client.setQueryData(['sale', 12], { ...order, status: 4, statusName: '已出库', shippedTotalQty: 2 })
   useAuthStore.setState({ token: 'fixture', user: { id: 5, roleId: 5, permissions: [PERMISSIONS.RETURN_ORDER_CREATE] } as never })
   const tabs = [HOME_TAB, ...Array.from({ length: MAX_WORKSPACE_TABS - 1 }, (_, i) => ({ key: `/sale/${i + 1}`, path: `/sale/${i + 1}`, title: '草稿', closable: true }))]
   useWorkspaceStore.setState({ tabs, activeKey: '/sale/12' }); render()
@@ -142,11 +149,12 @@ test('原单退货入口达到标签上限先提示，不驱逐现有草稿', ()
   expect(useWorkspaceStore.getState().activeKey).toBe('/sale/12')
 })
 
-test.each([false, true])('普通详情与成套沿同一现有权限显示编辑、取消、占库：%s', allowed => {
+test.each([false, true])('普通详情顶部按权限精简展示编辑与取消，不再重复堆叠占用库存按钮：%s', allowed => {
   useAuthStore.setState({ token: 'fixture', user: { id: 5, roleId: 5, permissions: allowed ? [PERMISSIONS.SALE_ORDER_VIEW, PERMISSIONS.SALE_ORDER_UPDATE, PERMISSIONS.SALE_ORDER_CANCEL, PERMISSIONS.SALE_ORDER_RESERVE] : [PERMISSIONS.SALE_ORDER_VIEW] } as never })
   render()
   const labels = [...host.querySelectorAll('button')].map(button => button.textContent)
-  for (const label of ['编辑', '取消订单', '占用库存']) expect(labels.includes(label)).toBe(allowed)
+  for (const label of ['编辑', '取消订单']) expect(labels.includes(label)).toBe(allowed)
+  expect(labels).not.toContain('占用库存')
   expect(labels).not.toContain('读取最新订单')
   expect(labels).not.toContain('刷新订单')
 })

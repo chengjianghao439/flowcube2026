@@ -35,6 +35,7 @@ const pdaSplitTitle = (() => {
 // 合并页标签已取消，核对 MERGED_PAGE_GROUPS 保持为空，避免夹具与真实路由漂移。
 const mergedSource = fs.readFileSync(path.join(root, 'frontend/src/router/mergedPageGroups.ts'), 'utf8')
 assert.match(mergedSource, /export const MERGED_PAGE_GROUPS:\s*(?:readonly\s+)?MergedPageGroup\[\]\s*=\s*\[\]/, '合并页注册状态变化时须同步夹具读取器')
+assert.equal(redirects['/reports/replenishment'], '/procurement')
 const descriptions = {}
 for (const [file, routes] of [
   ['reports/ReconciliationView.tsx', ['/reports/reconciliation/payable', '/reports/reconciliation/receivable']],

@@ -43,6 +43,8 @@ interface FinderModalProps<T extends Record<string, unknown>> {
   recordLabel?: string
   unavailableMessage?: string
   permissionErrorTitle?: string
+  toolbarStatus?: string
+  description?: string
 }
 
 export function FinderModal<T extends Record<string, unknown>>({
@@ -53,7 +55,7 @@ export function FinderModal<T extends Record<string, unknown>>({
   selectedLabel, compact = false, incomplete = false,
   allowIncompleteSelection = false,
   entityName = '客户', loadedCount, totalCount, recordLabel,
-  unavailableMessage, permissionErrorTitle,
+  unavailableMessage, permissionErrorTitle, toolbarStatus, description,
 }: FinderModalProps<T>) {
   const searchInput = useRef<HTMLInputElement>(null)
   // 唯一判据：数据未加载/未出错，且选中行仍在当前列表（由调用方派生保证）。
@@ -67,7 +69,7 @@ export function FinderModal<T extends Record<string, unknown>>({
     <AppDialog descriptionInHeader description={unavailableMessage || (incomplete && !isLoading && !isError) ? <>
         {unavailableMessage && <span role="status">{unavailableMessage} </span>}
         {incomplete && !isLoading && !isError && <span role="alert">{loadedCount != null && totalCount != null ? `已读取 ${loadedCount.toLocaleString()} / ${totalCount.toLocaleString()} ${recordLabel ?? `条${entityName}记录`}。` : '结果超过查询上限，'}{allowIncompleteSelection ? '请缩小搜索范围以查看其余结果。' : '请缩小搜索范围后选择。'}</span>}
-      </> : `按名称或编码查找${entityName}；单击选择，双击直接填入。`}
+      </> : (description ?? `按名称或编码查找${entityName}；单击选择，双击直接填入。`)}
       open={open}
       captureFocusOnOpen
       onOpenAutoFocus={event => {
@@ -77,28 +79,56 @@ export function FinderModal<T extends Record<string, unknown>>({
       }}
       onOpenChange={v => !v && onClose()}
       dialogId={dialogId}
-      defaultWidth={960}
-      defaultHeight={560}
-      minWidth={640}
-      minHeight={420}
+      defaultWidth={760}
+      defaultHeight={520}
+      minWidth={580}
+      minHeight={400}
       title={title}
+      footer={
+        <div className="flex w-full items-center justify-between gap-4">
+          <div className="min-w-0 flex-1 text-sm text-muted-foreground">
+            {selected && selectedLabel ? (
+              <span className="inline-flex max-w-full items-center gap-2">
+                <span aria-hidden="true" className="h-1.5 w-1.5 shrink-0 rounded-full bg-primary" />
+                <span className="shrink-0 text-xs text-muted-foreground">已选：</span>
+                <span className="break-words font-medium text-foreground" title={selectedLabel(selected)}>{selectedLabel(selected)}</span>
+              </span>
+            ) : (
+              !isLoading && !isError && !incomplete && !unavailableMessage
+                ? <span className="text-xs tabular-nums">共 {data.length} 个{entityName}</span>
+                : null
+            )}
+          </div>
+          <div className="flex shrink-0 gap-2">
+            <Button variant="outline" onClick={onClose}>取消</Button>
+            <Button disabled={!canConfirm} onClick={() => { if (canConfirm && selected) onConfirm(selected) }}>确认选择</Button>
+          </div>
+        </div>
+      }
     >
       <div className="flex h-full flex-col overflow-hidden">
 
         {/* ── Search ──────────────────────────────────────────────── */}
-        <div className={compact ? "shrink-0 border-b px-4 py-3" : "shrink-0 border-b px-6 py-4"}>
+        <div className="flex shrink-0 items-center justify-between gap-3 border-b bg-muted/20 px-5 py-3">
           <FinderSearch
             value={keyword}
             onChange={onKeywordChange}
             placeholder={searchPlaceholder}
             inputRef={searchInput}
           />
+          {!unavailableMessage && !isError && (
+            <span className="shrink-0 text-xs tabular-nums text-muted-foreground">
+              {isLoading ? '正在查询…' : (toolbarStatus ?? `启用${entityName}`)}
+            </span>
+          )}
         </div>
 
         {/* ── Table body (scrollable) ──────────────────────────────── */}
         <div data-table-scroll className="min-h-0 flex-1 overflow-auto">
           {unavailableMessage ? null : isError ? (
-            <QueryErrorState error={error} onRetry={() => onRetry?.()} title={forbidden && permissionErrorTitle ? permissionErrorTitle : '加载失败'} compact />
+            <div className="p-5">
+              <QueryErrorState error={error} onRetry={() => onRetry?.()} title={forbidden && permissionErrorTitle ? permissionErrorTitle : '加载失败'} compact />
+            </div>
           ) : compact ? (
             <FinderDataTable columns={columns} data={data} selected={selected}
               onSelect={row => { if (canConfirmRow) onSelect(row) }}
@@ -113,29 +143,9 @@ export function FinderModal<T extends Record<string, unknown>>({
               onDoubleClickRow={row => { if (canConfirmRow) onConfirm(row) }}
               getRowKey={getRowKey}
               isLoading={isLoading}
+              emptyText={keyword.trim() ? `没有匹配的${entityName}` : undefined}
             />
           )}
-        </div>
-
-
-        {/* ── Footer ──────────────────────────────────────────────── */}
-        <div className={compact ? "shrink-0 border-t px-4 py-3" : "shrink-0 border-t bg-muted/20 px-6 py-4"}>
-          <div className="flex items-center justify-between gap-5">
-            <div className="min-w-0 flex-1 text-sm text-muted-foreground">
-              {selected && selectedLabel ? (
-                <span className="flex items-center gap-2">
-                  <span className="font-medium text-foreground">已选：</span>
-                  <span className="break-words leading-5" title={selectedLabel(selected)}>{selectedLabel(selected)}</span>
-                </span>
-              ) : (
-                compact ? (!isLoading && !isError && !incomplete && !unavailableMessage ? `共 ${data.length} 个${entityName}` : '') : ''
-              )}
-            </div>
-            <div className="flex shrink-0 gap-2">
-              <Button variant="outline" onClick={onClose}>取消</Button>
-              <Button disabled={!canConfirm} onClick={() => { if (canConfirm && selected) onConfirm(selected) }}>确认选择</Button>
-            </div>
-          </div>
         </div>
 
       </div>

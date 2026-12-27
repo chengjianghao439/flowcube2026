@@ -1,6 +1,5 @@
 import { useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Plus } from 'lucide-react'
 import {
   createKnowledgeAliasApi,
   deleteKnowledgeAliasApi,
@@ -9,6 +8,7 @@ import {
 import { ConfirmDialog } from '@/components/shared/ConfirmDialog'
 import { EmptyState } from '@/components/shared/EmptyState'
 import { QueryErrorState } from '@/components/shared/QueryErrorState'
+import { ReportTable } from '@/components/shared/ReportTable'
 import { SoftStatusLabel } from '@/components/shared/StatusBadge'
 import TableActionsMenu from '@/components/shared/TableActionsMenu'
 import { Button } from '@/components/ui/button'
@@ -133,7 +133,6 @@ export function KnowledgeAliasesPanel({
             disabled={!aliasTerm.trim() || !canonicalTerm.trim() || createAliasMutation.isPending}
             className="h-9"
           >
-            <Plus className="h-3.5 w-3.5" />
             新增映射
           </Button>
         </form>
@@ -161,7 +160,7 @@ export function KnowledgeAliasesPanel({
         </div>
       ) : (
         <div className="desktop-table overflow-x-auto rounded-[10px] border border-border bg-card">
-          <table className="fc-report-table w-full min-w-[640px] border-collapse text-left">
+          <ReportTable className="w-full min-w-[640px] border-collapse text-left">
             <thead>
               <tr>
                 <th>行业简称 / 口语</th>
@@ -207,7 +206,7 @@ export function KnowledgeAliasesPanel({
                 </tr>
               ))}
             </tbody>
-          </table>
+          </ReportTable>
         </div>
       )}
 

@@ -30,7 +30,8 @@ function resize(end: 'mouseup' | 'Escape') {
 }
 test('复用共享拖动，只保存列宽；取消不覆盖原布局，重挂载恢复宽度且行输入保持', () => {
   render()
-  expect(host.querySelectorAll('[aria-label^="调整"][aria-label$="列宽"]')).toHaveLength(8)
+  expect(host.querySelectorAll('[aria-label^="调整"][aria-label$="列宽"]')).toHaveLength(7)
+  expect(host.querySelector('[aria-label="调整操作列宽"]')).toBeNull()
   resize('Escape')
   expect(localStorage.getItem(storageKey)).toBeNull()
   expect(document.body.style.cursor).toBe('')

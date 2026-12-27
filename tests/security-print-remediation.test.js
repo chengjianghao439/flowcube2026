@@ -358,7 +358,10 @@ test('Windows RAW 异步提交内置脚本，失败也清理专用标签目录',
   await assert.rejects(printer.printZpl({ printerName: '离线标签', content: '^XA^FDlabel^FS^XZ' }), /controlled spool timeout/)
   assert.ok(spool)
   assert.equal(fs.existsSync(path.dirname(spool)), false)
-  assert.deepEqual(require('../desktop/package.json').build.asarUnpack, ['lib/print-zpl-raw.ps1'])
+  assert.deepEqual(require('../desktop/package.json').build.asarUnpack, [
+    'lib/print-zpl-raw.ps1',
+    'lib/print-gdi-bitmap.ps1',
+  ])
 })
 
 test('Windows RAW 只结束已启动的页面与作业，结束故障不能漏报或覆盖首因', () => {
@@ -700,4 +703,65 @@ test('Windows 单份子进程超时不擅自报告零份，也不重启打印', 
   await assert.rejects(printBoundedBatch({ content: '^XA^XZ', copies: 1 }, print),
     e => /份数不明.*核对/.test(e.message) && !/已提交 0 份/.test(e.message))
   assert.equal(calls, 1)
+})
+
+test('领取按原连接读取当前打印模式、原内容和回执，未要求时不返回令牌', async () => {
+  const reader = load('backend/src/modules/print-jobs/print-jobs.query.js', dbStub({
+    query: async () => assert.fail('领取时不能再借另一条连接'),
+  }))
+  for (const mode of ['driver', 'zpl_raw', 'tspl_raw', null]) {
+    const exec = { query: async (sql, params) => {
+      assert.match(sql, /p\.print_mode AS printer_print_mode/)
+      assert.deepEqual(params, [7])
+      return [[{ id: 7, status: 1, printer_print_mode: mode, content: '^XA^XZ', ack_token: 'synthetic' }]]
+    } }
+    for (const includeAckToken of [true, false]) {
+      const [result] = await reader.listJobsByIds([7, 7], { includeAckToken, exec })
+      assert.equal(result.content, '^XA^XZ')
+      assert.equal(result.printMode, mode ?? undefined)
+      assert.equal(result.ackToken, includeAckToken ? 'synthetic' : undefined)
+    }
+  }
+})
+
+test('系统驱动和两种 RAW 都在第二份前复核，停止后不换模式或重发', async () => {
+  const { EventEmitter } = require('node:events')
+  const { printBoundedBatch } = require('../desktop/lib/printBudget')
+  const content = '^XA^PW8^LL2^FO0,0^GFA,2,2,1,80FF^FS^XZ'
+  for (const platform of ['win32', 'linux']) {
+    for (const printMode of ['driver', 'zpl_raw', 'tspl_raw']) {
+      let starts = 0, sent = 0, cleaned = 0
+      const { printZpl } = load('desktop/lib/localPrint.js', {
+        os: { tmpdir: () => 'mock', platform: () => platform },
+        fs: { constants: fs.constants, promises: { access: async () => {}, mkdtemp: async () => 'mock', chmod: async () => {},
+          writeFile: async (_file, payload) => {
+            const head = payload.toString('ascii', 0, 2)
+            assert.equal(head, { driver: 'BM', zpl_raw: '^X', tspl_raw: 'SI' }[printMode])
+          },
+          rm: async () => { cleaned++ } } },
+        child_process: { execFile: (_cmd, args, _options, done) => {
+          starts++
+          if (platform === 'linux') { sent++; return done(null) }
+          assert.ok(args.includes('-CheckBeforeSend'))
+          assert.ok(args.includes(printMode === 'driver' ? '-BmpPath' : '-ZplPath'))
+          assert.equal(args[args.indexOf('-Copies') + 1], '3')
+          const stdout = new EventEmitter()
+          const ask = () => stdout.emit('data', Buffer.from('FC_CHECK\r\n'))
+          const stdin = Object.assign(new EventEmitter(), { write(data) {
+            if (data.trim() === '1' && ++sent < 3) return queueMicrotask(ask)
+            if (sent === 3) return done(null)
+            done(Error('stopped'), null, Buffer.from('已提交 ' + sent + ' 份，请人工核对'))
+          } })
+          queueMicrotask(ask)
+          return { stdin, stdout }
+        } },
+      })
+      await assert.rejects(printBoundedBatch({ content, printMode, printerName: 'mock', copies: 3 }, printZpl,
+        async () => { if (sent) throw Error('送印确认失效') }), /已提交 1 份.*核对/)
+      assert.deepEqual([starts, sent, cleaned], [1, 1, 1])
+    }
+  }
+  const gdi = fs.readFileSync(path.join(ROOT, 'desktop/lib/print-gdi-bitmap.ps1'))
+  assert.equal(gdi.subarray(0, 3).toString('hex'), 'efbbbf')
+  assert.match(gdi.toString(), /for \(\$i = 0;[\s\S]*?\$CheckBeforeSend[\s\S]*?FC_CHECK[\s\S]*?\[Console\]::Out\.Flush\(\)[\s\S]*?\[Console\]::In\.ReadLine\(\)[\s\S]*?exit [1-9][\s\S]*?\$doc\.Print\(\)/)
 })

@@ -24,7 +24,7 @@ SET @check_remark = IF(
         AND COLUMN_NAME = 'remark'
     ),
   'SELECT 1',
-  'SELECT `__flowcube_check_inventory_remark_columns_before_widening__` FROM (SELECT 1 AS ok) AS migration_358'
+  'SELECT `__flowcube_check_inventory_remark_columns_before_widening__` FROM (SELECT 1 AS ok) AS migration_359'
 );
 PREPARE remark_stmt FROM @check_remark;
 EXECUTE remark_stmt;

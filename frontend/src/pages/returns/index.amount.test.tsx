@@ -56,10 +56,11 @@ test('普通销售与采购退货保持原两位金额格式', async () => {
   }
 })
 
-test.each(['/returns/sale', '/returns/purchase'])('退货列表 %s 单号列统一显示创建时间', async path => {
+test.each(['/returns/sale', '/returns/purchase'])('退货列表 %s 退货单号与创建时间独立分列显示', async path => {
   await page(path, [{ id: 1, returnNo: 'R1', totalAmount: 0, status: 1, createdAt: '2026-11-12 09:30:00' }], host => {
-    expect(host.querySelector('thead th')?.textContent).toContain('退货单 / 创建时间')
-    expect(host.querySelector('tbody td')?.textContent).toContain('R1')
-    expect(host.querySelector('tbody td')?.textContent).toContain('09:30')
+    expect(host.querySelector('thead th[data-column-key="returnNo"]')?.textContent).toContain('退货单号')
+    expect(host.querySelector('thead th[data-column-key="createdAt"]')?.textContent).toContain('创建时间')
+    expect(host.querySelector('tbody td[data-column-key="returnNo"]')?.textContent).toContain('R1')
+    expect(host.querySelector('tbody td[data-column-key="createdAt"]')?.textContent).toContain('09:30')
   })
 })

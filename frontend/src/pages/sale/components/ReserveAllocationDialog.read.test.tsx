@@ -9,7 +9,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { AxiosError, CanceledError, type AxiosAdapter } from 'axios'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import client, { ApiClientError } from '@/api/client'
-import ReserveAllocationDialog from './ReserveAllocationDialog'
+import SaleReservePanel from './SaleReservePanel'
 import type { ReservePreview } from '@/types/sale'
 
 vi.mock('@/hooks/useProductQtyPolicies', () => ({ useProductQtyPolicies: () => () => true }))
@@ -83,10 +83,10 @@ async function cleanupFixture() {
 }
 afterEach(cleanupFixture)
 
-async function mount() { await act(async () => root.render(<MemoryRouter><QueryClientProvider client={qc}><ReserveAllocationDialog open orderId={7} onClose={vi.fn()} onShortage={vi.fn()} /></QueryClientProvider></MemoryRouter>)) }
+async function mount() { await act(async () => root.render(<MemoryRouter><QueryClientProvider client={qc}><SaleReservePanel orderId={7} shipDate="2026-12-25" defaultEditing onShortage={vi.fn()} /></QueryClientProvider></MemoryRouter>)) }
 const button = (name: string) => [...document.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent?.trim() === name)!
 
-test('首次单行占库仅显示待占、可用及可拣提示，库存构成和占后量展开再看', async () => {
+test('供需编辑态展示七列（商品信息/发货仓库/订单数量/库存总数/可用数量/占用库存数量/状态），可展开库存构成并一键全占', async () => {
   const item = {
     ...preview.items[0], quantity: 46, remainToReserve: 46,
     warehouses: [{ warehouseId: 1, warehouseName: '合成仓库', available: 45, quantity: 40, reserved: 5, expected: 10, pickableQuantity: 20 }],
@@ -96,42 +96,46 @@ test('首次单行占库仅显示待占、可用及可拣提示，库存构成�
     return success(config, { ...preview, items: [item] })
   }) satisfies AxiosAdapter
   await mount()
-  await until(() => expect(document.querySelector<HTMLInputElement>('input[type="number"]')?.value).toBe('45'))
-  expect(document.querySelector('.fc-dialog-caption')).toBeNull()
+  await until(() => expect(document.querySelector<HTMLInputElement>('input[type="number"]')?.value).toBe('0'))
+  expect(document.querySelector('[data-reserve-status]')).toBeNull()
+  const headers = [...document.querySelectorAll<HTMLElement>('table thead th')].map(th => th.textContent?.trim())
+  expect(headers).toEqual(['商品信息', '发货仓库', '订单数量', '库存总数', '可用数量', '占用库存数量', '状态'])
   const text = document.body.textContent!
-  for (const redundant of ['商品明细', '订单总量', '已占数量', '待占数量', '本仓最多可占', '占后剩余', '已选 ']) {
-    expect(text).not.toContain(redundant)
-  }
+  expect(text).toContain('2026-12-25')
   expect(text).toContain('可拣 20')
-  expect(text).toContain('本次占用 45 个')
-  expect(button('确认占用').disabled).toBe(false)
+  expect(button('保存').disabled).toBe(true)
+
+  await act(async () => button('一键全占').click())
+  expect(document.querySelector<HTMLInputElement>('input[type="number"]')?.value).toBe('45')
+  expect(button('保存').disabled).toBe(false)
 
   const details = getByRole(document.body, 'button', { name: /查看合成商品库存参考/ })
-  expect(details.textContent).toBe('45 个')
+  expect(details.textContent).toBe('35 个')
+  expect(text).toContain('+ 在途可占 10')
   await act(async () => details.click())
   const stock = getByRole(document.body, 'dialog', { name: '合成商品库存参考' })
-  expect([...stock.querySelectorAll('dd')].map(value => value.textContent)).toEqual(['40 个', '5 个', '10 个', '20 个', '0 个'])
+  expect([...stock.querySelectorAll('dd')].map(value => value.textContent)).toEqual(['40 个', '5 个', '35 个', '10 个', '10 个', '20 个', '45 个', '0 个'])
   expect(stock.textContent).toContain('可能无法立即拣货')
 })
 
-test('多行仅显示一次勾选计数，保留已占明细和不同单位合计', async () => {
+test('多行编辑初始显示各自当前已占数量，修改任意行后即可保存', async () => {
   const first = { ...preview.items[0], reservedQty: 1, remainToReserve: 1 }
-  const second = { ...preview.items[0], itemId: 18, productId: 28, productName: '合成箱装', unit: '箱' }
+  const second = { ...preview.items[0], itemId: 18, productId: 28, productName: '合成箱装', unit: '箱', reservedQty: 0, remainToReserve: 2 }
   client.defaults.adapter = (async config => {
     validateRead(config)
     return success(config, { ...preview, items: [first, second] })
   }) satisfies AxiosAdapter
   await mount()
-  await until(() => expect(document.querySelector('.fc-dialog-footer')?.textContent).toContain('本次占用 1 个 / 2 箱'))
-  expect(document.body.textContent).toContain('已占 1 / 2')
-  expect(document.querySelector('.fc-dialog-footer')?.textContent).toContain('已选 2/2 项')
+  await until(() => expect(document.querySelectorAll<HTMLInputElement>('input[type="number"]')).toHaveLength(2))
+  const inputs = [...document.querySelectorAll<HTMLInputElement>('input[type="number"]')]
+  expect(inputs.map(i => i.value)).toEqual(['1', '0'])
+  expect(button('保存').disabled).toBe(true)
 
-  const checkbox = getByRole(document.body, 'checkbox', { name: /选择 合成箱装/ })
-  await act(async () => checkbox.click())
-  const footer = document.querySelector('.fc-dialog-footer')?.textContent
-  expect(footer).toContain('本次占用 1 个')
-  expect(footer).toContain('已选 1/2 项')
-  expect(footer).not.toContain('2 箱')
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(inputs[1], '2')
+    inputs[1].dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  expect(button('保存').disabled).toBe(false)
 })
 
 test.each([
@@ -139,7 +143,7 @@ test.each([
   { available: 45.75, allowDecimalQty: false, expectedQty: '45' },
   { available: 45.75, allowDecimalQty: true, expectedQty: '45.75' },
   { available: 0, allowDecimalQty: false, expectedQty: '0' },
-])('初次打开只建议本仓可合法占用的量 %#', async ({ available, allowDecimalQty, expectedQty }) => {
+])('一键全占只填入本仓可合法占用的最大量 %#', async ({ available, allowDecimalQty, expectedQty }) => {
   client.defaults.adapter = (async config => {
     validateRead(config)
     return success(config, { ...preview, items: preview.items.map(item => ({
@@ -148,9 +152,11 @@ test.each([
     })) })
   }) satisfies AxiosAdapter
   await mount()
-  await until(() => expect(document.querySelector<HTMLInputElement>('input[type="number"]')?.value).toBe(expectedQty))
-  expect(button('确认占用').disabled).toBe(expectedQty === '0')
-  expect(document.body.textContent?.includes('本仓暂无可占量')).toBe(expectedQty === '0')
+  await until(() => expect(document.querySelector<HTMLInputElement>('input[type="number"]')).toBeTruthy())
+  await act(async () => button('一键全占').click())
+  expect(document.querySelector<HTMLInputElement>('input[type="number"]')?.value).toBe(expectedQty)
+  expect(button('保存').disabled).toBe(expectedQty === '0')
+  expect(document.body.textContent?.includes('本仓暂无可增占量')).toBe(expectedQty === '0')
 })
 
 function validateRead(config: Parameters<AxiosAdapter>[0]) { expect(config.method).toBe('get'); expect(config.url).toBe('/sale/7/reserve-preview'); reads.push(String(config.url)) }
@@ -162,26 +168,26 @@ test('预览失败显示真实错误/重试，不冒充空表与0量，不提供
   await mount()
   await until(() => expect(pendingReads.size).toBeGreaterThan(0))
   expect(reads).toEqual(['/sale/7/reserve-preview'])
-  expect(document.querySelector('.fc-dialog-caption')?.textContent).toContain('加载商品与库存信息')
+  expect(document.querySelector('[data-reserve-status]')?.textContent).toContain('加载商品与库存信息')
   expect(document.body.textContent?.split('加载商品与库存信息')).toHaveLength(2)
-  expect(document.body.textContent).not.toContain('核对商品身份，按明细选择发货仓库和本次占库数量')
   expect(document.body.textContent).not.toContain('加载失败')
-  expect(button('确认占用').disabled).toBe(true)
+  expect(button('保存').disabled).toBe(true)
   await act(async () => releaseReads())
   await until(() => expect(document.body.textContent).toContain('加载失败'))
   expect(document.body.textContent).toContain('加载失败')
   // 真实 API client 将 ERR_NETWORK 统一为现行员工可读错误。
   expect(document.body.textContent).toContain('无法连接服务器')
-  expect(document.body.textContent).not.toContain('没有可占用库存的商品明细')
+  expect(document.body.textContent).not.toContain('暂无商品明细')
   expect(document.body.textContent).not.toContain('0 行')
-  expect(document.querySelector('[role="dialog"] table')).toBeNull()
-  expect(button('确认占用').disabled).toBe(true)
+  expect(document.querySelector('[data-sale-reserve-panel] table')).toBeNull()
+  expect(button('保存').disabled).toBe(true)
   fail = false; await act(async () => button('重试').click())
-  await until(() => expect(document.querySelector<HTMLInputElement>('input[type="number"]')?.value).toBe('2'))
+  await until(() => expect(document.querySelector<HTMLInputElement>('input[type="number"]')?.value).toBe('0'))
   expect(reads).toEqual(['/sale/7/reserve-preview', '/sale/7/reserve-preview'])
   expect(document.body.textContent).not.toContain('加载失败')
+  await act(async () => button('一键全占').click())
   expect(document.querySelector<HTMLInputElement>('input[type="number"]')?.value).toBe('2')
-  expect(button('确认占用').disabled).toBe(false)
+  expect(button('保存').disabled).toBe(false)
 })
 
 test('缓存读取失败封住表格，重试成功后保留原数量/仓库选择并按新来源校验', async () => {
@@ -197,12 +203,12 @@ test('缓存读取失败封住表格，重试成功后保留原数量/仓库选�
   await act(async () => reject(new AxiosError('本批刷新失败', 'ERR_NETWORK')))
   await until(() => expect(document.body.textContent).toContain('加载失败'))
   expect(document.body.textContent).toContain('加载失败')
-  expect(document.querySelector('[role="dialog"] table')).toBeNull()
+  expect(document.querySelector('[data-sale-reserve-panel] table')).toBeNull()
   retry = true; await act(async () => button('重试').click())
   await until(() => expect(document.querySelector<HTMLInputElement>('input[type="number"]')?.value).toBe('1.25'))
   expect(document.querySelector<HTMLInputElement>('input[type="number"]')!.value).toBe('1.25')
   expect(warehouseTrigger().textContent).toContain('第二仓库')
-  expect(button('确认占用').disabled).toBe(true)
+  expect(button('保存').disabled).toBe(true)
   const field = document.querySelector<HTMLInputElement>('input[type="number"]')!
   expect(document.getElementById(field.getAttribute('aria-describedby')!)?.textContent).toBe('本仓最多可占 1 个')
 })
@@ -211,7 +217,7 @@ test('占库仓库标签关联这一商品行的真实选择控件', async () =>
   client.defaults.adapter = (async config => { validateRead(config); return success(config, { ...preview, credit: { customerId: 1, creditLimit: 100, used: 90, thisOrder: 30, willExceed: true, overAmount: 20 } }) }) satisfies AxiosAdapter
   await mount()
   await until(() => expect(warehouseTrigger().tagName).toBe('BUTTON'))
-  const caption = document.querySelector('.fc-dialog-caption')!
+  const caption = document.querySelector('[data-reserve-credit]')!
   expect(caption.textContent).toContain('额度 ¥100.00，已用 ¥90.00，本单 ¥30.00，超出约 ¥20.00')
   expect(caption.textContent).toContain('超额占库须先取得有效批准；原批准失效时可重新发起')
   expect(caption.querySelector('a')?.getAttribute('href')).toBe('#/credit-overrides')
@@ -223,11 +229,11 @@ test('占库仓库标签关联这一商品行的真实选择控件', async () =>
 test('首次正在读取不展示0量/空分配表', async () => {
   client.defaults.adapter = (async config => { validateRead(config); return await new Promise((_resolve, reject) => { releasePendingRead = () => reject(new CanceledError('synthetic fixture cleanup')) }) }) satisfies AxiosAdapter
   await mount()
-  expect(document.querySelector('.fc-dialog-caption')?.textContent).toContain('加载商品与库存信息')
+  expect(document.querySelector('[data-reserve-status]')?.textContent).toContain('加载商品与库存信息')
   expect(document.body.textContent?.split('加载商品与库存信息')).toHaveLength(2)
   expect(document.body.textContent).not.toContain('核对商品身份，按明细选择发货仓库和本次占库数量')
   expect(document.body.textContent).not.toContain('0 行')
-  expect(document.querySelector('[role="dialog"] table')).toBeNull()
+  expect(document.querySelector('[data-sale-reserve-panel] table')).toBeNull()
 })
 
 
@@ -272,3 +278,37 @@ function warehouseTrigger() {
 async function chooseWarehouse(name: string) {
   await chooseSelectOption(warehouseTrigger(), name)
 }
+
+test('查看态切换编辑态后自由输入占用数量，点取消恢复只读', async () => {
+  client.defaults.adapter = (async config => {
+    if (config.url === '/fulfillment/sale/7') {
+      return {
+        status: 200, statusText: 'OK', headers: {}, config,
+        data: {
+          success: true,
+          data: {
+            type: 'sale', id: 7, canManage: false, owners: [], detectedCount: 0, expectedDate: null, commitments: [], impacts: [], issues: [],
+            delivery: {
+              shipDate: '2026-12-25', commitments: [], firstDate: null, allDate: null,
+              items: [{ id: 17, productId: 27, productCode: 'SYNTHETIC-P', productName: '合成商品', unit: '个', warehouseId: 1, warehouseName: '合成仓库', orderedQty: 2, shippedQty: 0, reservedQty: 0, unreservedQty: 2, stockQty: 10, availableQty: 2, remaining: 2, physical: 2, boundQty: 0, shortage: 0, unknownQuantity: 0, promisedDate: null, processingDays: 1, firstDate: null, allDate: null, delayed: false, state: '有货待占库', sources: [] }],
+            },
+          },
+        },
+      }
+    }
+    validateRead(config)
+    return success(config)
+  }) satisfies AxiosAdapter
+  await act(async () => root.render(
+    <MemoryRouter><QueryClientProvider client={qc}>
+      <SaleReservePanel orderId={7} shipDate="2026-12-25" onShortage={vi.fn()} />
+    </QueryClientProvider></MemoryRouter>,
+  ))
+  await until(() => expect(document.body.textContent).toContain('10 个'))
+  expect(document.querySelector('input[type="number"]')).toBeNull()
+  expect(button('编辑')).toBeTruthy()
+  await act(async () => button('编辑').click())
+  await until(() => expect(document.querySelector<HTMLInputElement>('input[type="number"]')?.value).toBe('0'))
+  await act(async () => button('取消').click())
+  expect(document.querySelector('input[type="number"]')).toBeNull()
+})

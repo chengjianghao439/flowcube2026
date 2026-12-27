@@ -1,6 +1,5 @@
 import { usePermission } from '@/hooks/usePermission'
 import { PERMISSIONS } from '@/lib/permission-codes'
-import { RecordIdentity } from '@/components/shared/RecordIdentity'
 /**
  * 承运商管理页
  * 路由：/carriers
@@ -67,7 +66,8 @@ export default function CarriersPage() {
   }
 
   const columns: TableColumn<Carrier>[] = [
-    { key: 'name', title: '承运商 / 编号', width: 260, render: (_, row) => <RecordIdentity title={row.name} code={row.code} /> },
+    { key: 'code', title: '编号', width: 120 },
+    { key: 'name', title: '承运商名称', width: 180 },
     { key: 'platformCode', title: '对接平台', width: 130, render: v => WAYBILL_PLATFORM_ALL.find(o => o.value === v)?.label || '未设置' },
     { key: 'monthlyAccount', title: '月结账号', width: 160, render: v => (v as string) || '未填写' },
     { key: 'accountBinding', title: '快递账号', width: 130, render: (_, row) => (!row.platformCode || ['sf', 'deppon'].includes(row.platformCode)) && can(PERMISSIONS.CARRIER_VIEW) ? <Button variant="link" className="px-0" onClick={() => navigate(`/carrier-accounts?carrierId=${row.id}`)}>{can(PERMISSIONS.CARRIER_UPDATE) ? '管理月结账号' : '查看月结账号'}</Button> : '—' },
@@ -90,6 +90,7 @@ export default function CarriersPage() {
       canEdit={can(PERMISSIONS.CARRIER_UPDATE)}
       canDelete={can(PERMISSIONS.CARRIER_DELETE)}
       columns={columns}
+      columnStorageKey="carriers-v2"
       queryKey={['carriers', { page, pageSize: 20, keyword }]}
       listQuery={() => getCarriersApi({ keyword, page, pageSize: 20 })}
       recordUnit="个"

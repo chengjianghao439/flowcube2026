@@ -34,7 +34,6 @@ export function SaleOrderSummaryCard({
       <div role="group" aria-label="金额汇总" className="flex flex-wrap items-start gap-x-6 gap-y-3 text-sm">
         <div className="flex min-h-9 flex-wrap items-center gap-x-6 gap-y-2">
           <p className="flex items-baseline gap-2"><span className="text-muted-foreground">明细</span><span className="tabular-nums">{filled.length} 行</span></p>
-          <p className="flex items-baseline gap-2"><span className="text-muted-foreground">基本数量</span><span className="tabular-nums">{quantities.map(q => `${q.ordered} ${q.unit}`).join(' / ') || '—'}</span></p>
         </div>
         <div className="ml-auto flex flex-wrap items-start justify-end gap-x-6 gap-y-2">
           <div data-entry-field="discount">

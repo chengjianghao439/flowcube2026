@@ -10,10 +10,13 @@ export interface ProductIdentitySummaryValue {
 export function ProductIdentitySummary({ product, name, details }: { product: ProductIdentitySummaryValue; name?: ReactNode; details?: ReactNode }) {
   const code = product.productCode ?? product.code
   const metadata = [product.spec && `型号 ${product.spec}`, product.color && `颜色 ${product.color}`].filter(Boolean).join(' · ')
-  return <div className="min-w-0 space-y-1 whitespace-normal [overflow-wrap:anywhere]">
-    <div className="font-medium leading-5">{code && <span className="mr-2 font-mono text-xs text-muted-foreground">{code}</span>}{name ?? product.productName ?? product.name ?? '—'}</div>
+  return <div className="min-w-0 space-y-0.5 whitespace-normal [overflow-wrap:anywhere]">
+    <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 font-medium leading-5">
+      {code && <span className="shrink-0 font-mono text-xs text-muted-foreground">{code}</span>}
+      <div className="min-w-0 flex-1">{name ?? product.productName ?? product.name ?? '—'}</div>
+    </div>
     {(metadata || product.articleNumber) && (
-      <div className="text-xs leading-5 text-muted-foreground">
+      <div className="text-xs leading-4 text-muted-foreground/85">
         {details ?? <>
           {metadata}
           {metadata && product.articleNumber && ' · '}

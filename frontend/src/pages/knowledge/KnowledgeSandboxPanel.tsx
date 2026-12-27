@@ -66,7 +66,6 @@ export function KnowledgeSandboxPanel({ enabled, selectedCategoryId, onOpenDetai
           )}
         </div>
         <Button type="submit" disabled={!sandboxQuery.trim() || sandboxSearchQuery.isFetching} className="h-9">
-          <Search className="h-3.5 w-3.5" />
           {sandboxSearchQuery.isFetching ? '检索中…' : '测试检索'}
         </Button>
       </form>

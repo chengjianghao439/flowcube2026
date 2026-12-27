@@ -15,10 +15,10 @@ interface ResizableTableProps extends TableHTMLAttributes<HTMLTableElement> {
 export function ResizableTable({ columns, columnStorageKey, minWidth = 0, stickyHeader = false, className, style, children, ...props }: ResizableTableProps) {
   const layout = useTableColumns({ columns, columnStorageKey, fluid: false, isSelectEnabled: false, allowReorder: false })
   return <table {...props} ref={layout.tableRef} className={cn('fc-resizable-table isolate table-fixed text-sm', className)}
-    style={{ ...style, width: layout.hasCustomWidths ? layout.tableWidth : '100%', minWidth: layout.hasCustomWidths ? layout.tableWidth : Math.max(minWidth, layout.tableWidth) }}>
+    style={{ ...style, width: layout.hasCustomWidths ? layout.tableWidth : '100%', minWidth: layout.hasCustomWidths ? '100%' : Math.max(minWidth, layout.tableWidth) }}>
     <colgroup ref={layout.colgroupRef}>{columns.map(column => <col key={String(column.key)} style={{ width: layout.getColumnWidth(column) }} />)}</colgroup>
     <thead data-resizable className={cn('data-table-header', stickyHeader && 'sticky top-0 z-10')}><tr role={props.role === 'grid' ? 'row' : undefined}>
-      {columns.map(column => <TableColumnHeader key={String(column.key)} column={column} layout={layout} title={column.headerTitle} role={props.role === 'grid' ? 'columnheader' : undefined} />)}
+      {columns.map((column, index) => <TableColumnHeader key={String(column.key)} column={column} layout={layout} resizable={index < columns.length - 1} title={column.headerTitle} role={props.role === 'grid' ? 'columnheader' : undefined} />)}
     </tr></thead>
     {children}
   </table>

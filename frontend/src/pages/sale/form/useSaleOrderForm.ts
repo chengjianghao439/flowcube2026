@@ -14,6 +14,7 @@ import type { FinderResult } from '@/types/finder'
 import type { DraftItem } from './validate'
 import type { Customer } from '@/types/customers'
 import { reorderConfig } from '@/lib/saleReorder'
+import { beijingYmd, formatDisplayDate } from '@/lib/dateTime'
 import { useSectionActive } from '@/components/layout/SectionVisibilityContext'
 
 /** CreateView / EditView 共用的表单状态与操作逻辑；传 order 则从已有订单初始化（编辑），不传则从空白开始（新建）。 */
@@ -39,6 +40,8 @@ export function useSaleOrderForm(tabPath: string, order?: NonNullable<ReturnType
   const [receiverAddress, setReceiverAddress] = useState(order?.receiverAddress ?? '')
   const [discountAmount,  setDiscountAmount]  = useState(order?.discountAmount ? String(order.discountAmount) : '')
   const [isUrgent,        setIsUrgent]        = useState(Boolean(order?.isUrgent))
+  const initialShipDateRef = useRef(order ? (order.shipDate ? formatDisplayDate(order.shipDate, '') : '') : beijingYmd())
+  const [shipDate,        setShipDate]        = useState(initialShipDateRef.current)
   const counterRef    = useRef((order?.items ?? []).length)
   const quantityRefs  = useRef<Map<number, HTMLInputElement>>(new Map())
   const mkEmpty = (): DraftItem => ({ _key: ++counterRef.current, productId: 0, productCode: '', productName: '', articleNumber: null, spec: null, color: null, unit: '', entryUnit: '', units: [], quantity: 1, unitPrice: 0, remark: '', priceSource: 'default', priceExplanation: { kind: 'default' }, resolvedPrice: null, resolvedPriceLevel: null, costPrice: null })
@@ -108,13 +111,13 @@ export function useSaleOrderForm(tabPath: string, order?: NonNullable<ReturnType
   // 新建态没有快照可比，沿用"任意字段非空即算改过"。
   // 明细行只比对用户可改字段：units（多计量单位）由接口异步回填，见 dirtyItems；价格解释也不是用户可改字段。
   const dirtyComparable = () => JSON.stringify({
-    customerId, warehouseId, remark, isUrgent, carrierId, shippingProduct, freightType,
+    customerId, warehouseId, shipDate, remark, isUrgent, carrierId, shippingProduct, freightType,
     receiverName, receiverPhone, receiverAddress, discountAmount, items: dirtyItems(items.map(({ priceExplanation: _priceExplanation, ...item }) => item)),
   })
   const editSnapshotRef = useRef(order ? dirtyComparable() : null)
   const isDirty = order
     ? dirtyComparable() !== editSnapshotRef.current
-    : !!(customerId || warehouseId || remark || isUrgent || carrierId || receiverName || items.length)
+    : !!(customerId || warehouseId || shipDate !== initialShipDateRef.current || remark || isUrgent || carrierId || receiverName || items.length)
   useDirtyGuard(tabPath, isDirty)
 
   // 添加商品：新增一行并立即弹出选品对话框，与采购单/调拨单/退货单一致
@@ -263,7 +266,7 @@ export function useSaleOrderForm(tabPath: string, order?: NonNullable<ReturnType
     warehouseId, setWarehouseId, warehouseName, setWarehouseName,
     remark, setRemark, carrierId, setCarrierId, shippingProduct, setShippingProduct, freightType, setFreightType,
     receiverName, setReceiverName, receiverPhone, setReceiverPhone, receiverAddress, setReceiverAddress,
-    discountAmount, setDiscountAmount, isUrgent, setIsUrgent, total, discount, discountedTotal,
+    discountAmount, setDiscountAmount, isUrgent, setIsUrgent, shipDate, setShipDate, total, discount, discountedTotal,
     quantityRefs, carrierOptions,
     carrierLoading: carrierQuery.isLoading,
     carrierError: carrierQuery.isError || carrierQuery.isPaused,

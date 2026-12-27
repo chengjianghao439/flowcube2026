@@ -68,6 +68,22 @@ router.patch('/:id',
   ctrl.update,
 )
 
+// POST /api/sorting-bins/print-labels — 批量打印分拣格条码
+router.post('/print-labels',
+  requirePermission(PERMISSIONS.SORTING_BIN_MANAGE),
+  validateBody(z.object({
+    ids: z.array(z.number().int().positive()).min(1, '请至少选择一个分拣格').max(100, '单次最多打印 100 个分拣格'),
+  }).strict()),
+  ctrl.printLabels,
+)
+
+// POST /api/sorting-bins/:id/print-label — 打印单个分拣格条码
+router.post('/:id/print-label',
+  requirePermission(PERMISSIONS.SORTING_BIN_MANAGE),
+  validatePositiveIntParam('id', '分拣格编号'),
+  ctrl.printLabel,
+)
+
 // POST /api/sorting-bins/:id/release
 router.post('/:id/release', requirePermission(PERMISSIONS.SORTING_BIN_MANAGE), ctrl.forceRelease)
 

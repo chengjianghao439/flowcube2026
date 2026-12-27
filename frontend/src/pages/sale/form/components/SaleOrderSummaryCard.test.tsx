@@ -22,7 +22,7 @@ it('紧凑金额条汇总全部200行并保留原折扣与低进价风险', () =
   const html = renderToStaticMarkup(<SaleOrderSummaryCard compact items={items} total={1200} discount={20} discountedTotal={1180} discountAmount="20" editableDiscount={false} warningText="存在低于进价的销售行，请核对" />)
   expect(html).toContain('aria-label="金额汇总"')
   expect(html).toContain('200 行')
-  expect(html).toContain('400 个')
+  expect(html).not.toContain('400 个')
   expect(html).not.toContain('商品金额')
   expect(html).not.toContain('¥1,200.00')
   expect(html).toContain('¥1,180.00')

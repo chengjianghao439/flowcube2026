@@ -1,6 +1,5 @@
 import { useEffect, useId, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Calculator, CheckCircle2, Plus, UserPlus } from 'lucide-react'
 import PageHeader from '@/components/shared/PageHeader'
 import { SectionCard } from '@/components/shared/SectionCard'
 import { SoftStatusLabel } from '@/components/shared/StatusBadge'
@@ -351,11 +350,11 @@ function PayrollWorkspace({ companyId, canManage, canViewAccounts }: { companyId
             }}>
               社保比例
             </Button>
-            <Button size="sm" variant="outline" className="h-9 gap-1.5" onClick={() => { setEditingEmp(null); setEmpName(''); setEmpNo(''); setEmpDept(''); setEmpDialogOpen(true) }}>
-              <UserPlus className="h-4 w-4" aria-hidden="true" />新增员工
+            <Button size="sm" variant="outline" className="h-9" onClick={() => { setEditingEmp(null); setEmpName(''); setEmpNo(''); setEmpDept(''); setEmpDialogOpen(true) }}>
+              新增员工
             </Button>
-            <Button size="sm" className="h-9 gap-1.5" onClick={() => setPayrollDialogOpen(true)}>
-              <Plus className="h-4 w-4" aria-hidden="true" />新建工资单
+            <Button size="sm" className="h-9" onClick={() => setPayrollDialogOpen(true)}>
+              新建工资单
             </Button>
           </div>
         ) : undefined}
@@ -468,9 +467,8 @@ function PayrollWorkspace({ companyId, canManage, canViewAccounts }: { companyId
                   }}>{batchSaveMut.isPending ? '保存中…' : '批量保存'}</Button>
                 )}
                 {(detail.status === 1 || detail.status === 2) && (
-                  <Button size="sm" variant="outline" className="h-9 gap-1" disabled={!canCalculate}
+                  <Button size="sm" variant="outline" className="h-9" disabled={!canCalculate}
                     onClick={() => setConfirmCalcOpen(true)}>
-                    <Calculator className="h-3.5 w-3.5" aria-hidden="true" />
                     {calcPayroll.isPending ? '核算中…' : (detail.status === 1 ? '核算个税' : '重新核算')}
                   </Button>
                 )}
@@ -483,9 +481,8 @@ function PayrollWorkspace({ companyId, canManage, canViewAccounts }: { companyId
                 {detail.accruedAt && <SoftStatusLabel label="已计提" tone="info" />}
                 {detail.status === 2 && !canViewAccounts && <span className="text-xs text-muted-foreground">请先获取资金账户查看权限，才能选择发薪账户。</span>}
                 {detail.status === 2 && (
-                  <Button size="sm" className="h-9 gap-1" disabled={busy || !canViewAccounts}
+                  <Button size="sm" className="h-9" disabled={busy || !canViewAccounts}
                     onClick={() => { setPayDate(todayYmd()); setPayAccountId(''); setConfirmPayId(detail.id) }}>
-                    <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
                     {payPayroll.isPending ? '发放中…' : '确认发放'}
                   </Button>
                 )}

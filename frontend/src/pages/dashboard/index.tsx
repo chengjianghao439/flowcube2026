@@ -1,6 +1,6 @@
 import { Suspense, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
-  Pencil, X, GripVertical, Plus, Minus, LayoutGrid, Check, Sparkles, ArrowUp, ArrowDown,
+  X, GripVertical, Plus, Minus, LayoutGrid, Check, Sparkles, ArrowUp, ArrowDown,
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { IconButton } from '@/components/shared/IconButton'
@@ -285,7 +285,7 @@ export default function DashboardPage() {
           <p className="text-sm text-muted-foreground">
             {editing ? '还没有显示任何小组件，点「组件库」添加' : previewing ? '当前没有可用卡片' : '仪表盘为空，点右上角「编辑仪表盘」添加小组件'}
           </p>
-          {layoutMode === 'view' && <Button size="sm" variant="outline" onClick={() => startEdit()}><Pencil className="h-3.5 w-3.5" /> 编辑仪表盘</Button>}
+          {layoutMode === 'view' && <Button size="sm" variant="outline" onClick={() => startEdit()}>编辑仪表盘</Button>}
         </div>
       ) : editing ? (
         <div ref={editorGrid} className="grid grid-cols-1 items-start gap-4 sm:grid-cols-2 lg:grid-cols-4">

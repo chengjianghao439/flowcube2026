@@ -55,11 +55,13 @@ const INVALIDATION_MAP = {
   /** 编辑草稿：仅影响销售单本身 */
   sale_update: [
     ['sale'],
+    ['fulfillment'],
   ],
 
   /** 占用库存：预占量增加，影响销售单状态与库存可用量 */
   sale_reserve: [
     ['sale'],
+    ['fulfillment'],
     ['inventory-stock'],
     ['inventory-overview'],
   ],
@@ -75,6 +77,7 @@ const INVALIDATION_MAP = {
   /** 直接出库（无仓库任务路径）：库存/账款同时变化 */
   sale_ship: [
     ['sale'],
+    ['fulfillment'],
     ['warehouse-tasks'],
     ['warehouse-tasks-stats'],
     ['inventory-stock'],
@@ -96,6 +99,7 @@ const INVALIDATION_MAP = {
   /** 取消销售单：释放预占，可用库存增加 */
   sale_cancel: [
     ['sale'],
+    ['fulfillment'],
     ['warehouse-tasks'],
     ['warehouse-tasks-stats'],
     ['inventory-stock'],

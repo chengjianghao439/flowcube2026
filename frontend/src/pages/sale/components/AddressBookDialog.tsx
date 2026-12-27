@@ -1,7 +1,7 @@
 import { assertKitReadOwner } from '@/hooks/useKits'
 import type { KitReadOwner } from '@/api/kits'
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { Star, Pencil, Trash2, Plus, MapPin } from 'lucide-react'
+import { Star, Pencil, Trash2, MapPin } from 'lucide-react'
 import { AppDialog } from '@/components/shared/AppDialog'
 import { Button } from '@/components/ui/button'
 import { LimitedInput } from '@/components/shared/LimitedInput'
@@ -188,8 +188,8 @@ export default function AddressBookDialog({ open, onOpenChange, customerId, cust
           <div className="flex shrink-0 items-center justify-between">
             <p className="text-sm tabular-nums text-muted-foreground">共 <span className="font-medium text-foreground">{addresses.length}</span> 个地址 · 双击填入订单</p>
             {canWrite && !adding && (
-              <Button type="button" size="sm" className="gap-1.5" onClick={startAdd}>
-                <Plus className="h-4 w-4" />新增地址
+              <Button type="button" size="sm" onClick={startAdd}>
+                新增地址
               </Button>
             )}
           </div>
@@ -264,7 +264,7 @@ export default function AddressBookDialog({ open, onOpenChange, customerId, cust
                   {canWrite ? '还没有常用地址，新增或粘贴一段地址即可' : '该客户还没有常用地址'}
                 </p>
                 {canWrite && (
-                  <Button type="button" size="sm" className="gap-1.5" onClick={startAdd}><Plus className="h-4 w-4" />新增地址</Button>
+                  <Button type="button" size="sm" onClick={startAdd}>新增地址</Button>
                 )}
               </div>
             )

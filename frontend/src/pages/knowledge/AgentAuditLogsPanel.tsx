@@ -3,10 +3,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   Activity,
   CheckCircle2,
-  Filter,
-  RefreshCw,
   ShieldAlert,
-  Sparkles,
   ThumbsDown,
   XCircle,
 } from 'lucide-react'
@@ -242,7 +239,6 @@ export function AgentAuditLogsPanel({ enabled }: { enabled: boolean }) {
                       className="h-7 text-xs"
                       onClick={() => setSessionFilter(fb.conversationId || '')}
                     >
-                      <Filter className="h-3 w-3 mr-1" aria-hidden="true" />
                       查对话轨迹
                     </Button>
                   )}
@@ -259,7 +255,6 @@ export function AgentAuditLogsPanel({ enabled }: { enabled: boolean }) {
                       lessonContent: fb.correctionNote || undefined,
                     })}
                   >
-                    <Sparkles className="h-3 w-3 mr-1" aria-hidden="true" />
                     {reviewMutation.isPending && reviewMutation.variables?.id === fb.id && reviewMutation.variables?.action === 'adopt_global'
                       ? '采纳中…'
                       : '采纳为全局经验'}
@@ -326,8 +321,7 @@ export function AgentAuditLogsPanel({ enabled }: { enabled: boolean }) {
           disabled={auditQuery.isFetching}
           className="h-9"
         >
-          <RefreshCw className={`h-3.5 w-3.5 mr-1.5 ${auditQuery.isFetching ? 'motion-safe:animate-spin' : ''}`} aria-hidden="true" />
-          刷新
+          {auditQuery.isFetching ? '刷新中…' : '刷新'}
         </Button>
       </div>
 

@@ -7,7 +7,7 @@
  */
 
 import { Component, type ReactNode, type ErrorInfo } from 'react'
-import { AlertTriangle, RefreshCw } from 'lucide-react'
+import { AlertTriangle } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { reportReactRenderError } from '@/lib/errorReporting'
 
@@ -62,7 +62,6 @@ export default class TabErrorBoundary extends Component<Props, State> {
               </p>
             </div>
             <Button type="button" variant="outline" onClick={this.handleRetry}>
-              <RefreshCw aria-hidden="true" className="h-3.5 w-3.5" />
               重新加载
             </Button>
           </div>

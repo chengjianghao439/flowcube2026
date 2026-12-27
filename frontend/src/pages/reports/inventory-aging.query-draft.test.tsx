@@ -162,8 +162,10 @@ test('明确从未出库的记录也进入滞销口径，库龄单独从本仓�
   await ready()
   expect(document.body.textContent).toContain('从未出库的库存纳入滞销')
   expect(document.body.textContent).toContain('自入库本仓起算')
-  const outbound = [...host.querySelectorAll('tbody td[data-column-key="lastOutboundAt"] > div > div')]
-    .map(cell => [...cell.children].map(field => field.textContent))
+  const outbound = [...host.querySelectorAll('tbody tr')].map(tr => [
+    tr.querySelector('td[data-column-key="lastOutboundAt"]')?.textContent,
+    tr.querySelector('td[data-column-key="isStale"]')?.textContent,
+  ])
   expect(outbound).toEqual([
     ['—', '从未出库'],
     ['2026-08-11 00:00', '91 天未出库'],

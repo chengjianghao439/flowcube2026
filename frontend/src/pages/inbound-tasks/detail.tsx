@@ -25,7 +25,7 @@ import { getFulfillment, type InboundWaitingSale } from '@/api/fulfillment'
 import { ActionBar } from '@/components/shared/ActionBar'
 import { SectionCard } from '@/components/shared/SectionCard'
 import { OrderFact, OrderFacts } from '@/components/shared/OrderFacts'
-import { CircleDollarSign, PackageCheck, Printer, Send, Undo2, X, type LucideIcon } from 'lucide-react'
+import { CircleDollarSign, PackageCheck, Printer, type LucideIcon } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { TabPathContext } from '@/components/layout/TabPathContext'
 import { useWorkspaceStore } from '@/store/workspaceStore'
@@ -176,7 +176,7 @@ export default function InboundTaskDetailPage() {
                     disabled={cancelMut.isPending}
                     onClick={() => setCancelConfirmOpen(true)}
                   >
-                    <X className="mr-1 h-4 w-4" />取消任务
+                    取消任务
                   </Button>
                 )}
                 {canVoidReceipt && (
@@ -186,7 +186,7 @@ export default function InboundTaskDetailPage() {
                     disabled={voidReceiptMut.isPending}
                     onClick={() => setVoidConfirmOpen(true)}
                   >
-                    <Undo2 className="mr-1 h-4 w-4" />撤回收货
+                    撤回收货
                   </Button>
                 )}
               </div>
@@ -204,7 +204,7 @@ export default function InboundTaskDetailPage() {
                 结束本次收货
               </Button>
             )}
-            {canPrint && <Button variant="outline" disabled={!!error} onClick={() => setPrintOpen(true)}><Printer className="mr-1 h-4 w-4" />打印</Button>}
+            {canPrint && <Button variant="outline" disabled={!!error} onClick={() => setPrintOpen(true)}>打印</Button>}
             {canSubmit && (
               <Button
                 onClick={() => {
@@ -222,7 +222,7 @@ export default function InboundTaskDetailPage() {
                 }}
                 disabled={submitMut.isPending}
               >
-                <Send className="mr-1 h-4 w-4" />{submitMut.isPending ? '提交中…' : '提交到 PDA'}
+                {submitMut.isPending ? '提交中…' : '提交到 PDA'}
               </Button>
             )}
           </>

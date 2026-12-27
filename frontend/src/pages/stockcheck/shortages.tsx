@@ -303,18 +303,21 @@ export default function PickShortagesPage() {
       ),
     },
     {
+      key: 'reportedByName',
+      title: '上报人',
+      width: 100,
+      minWidth: 88,
+      render: (_, row) => row.reportedByName || '仓管员',
+    },
+    {
       key: 'remark',
-      title: '上报人 / 说明',
+      title: '说明',
       width: 168,
-      minWidth: 124,
-      render: (_, row) => (
-        <div className="space-y-0.5 text-xs">
-          <div className="font-medium text-foreground">{row.reportedByName || '仓管员'}</div>
-          <p className="break-words text-muted-foreground" title={row.remark || undefined}>
-            {row.remark || '—'}
-          </p>
-        </div>
-      ),
+      minWidth: 120,
+      expandableText: true,
+      render: (_, row) => row.remark
+        ? <span className="break-words text-muted-foreground" title={row.remark}>{row.remark}</span>
+        : <span className="text-muted-foreground">—</span>,
     },
     {
       key: 'status',
@@ -443,7 +446,7 @@ export default function PickShortagesPage() {
           virtualized
           preserveFocus
           retainFocusedRow={detailId !== null || batchOpen}
-          columnStorageKey="stockcheck-shortages-v2"
+          columnStorageKey="stockcheck-shortages-v3"
           scrollLabel="拣货异常记录表格"
           selectionMode={canCreateCheck && hasSelectableRows ? 'multiple' : undefined}
           selectableCheck={(row) => row.status === 1}

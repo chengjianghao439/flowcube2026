@@ -20,7 +20,7 @@ vi.mock('@/hooks/useActiveWorkspaceTab', () => ({ useActiveWorkspaceTab: () => f
 vi.mock('@/hooks/usePermission', () => ({ usePermission: () => ({ can: () => true }) }))
 vi.mock('@/components/shared/ContainerDrawer', () => ({ default: () => null }))
 vi.mock('./ReservationDetailsDialog', () => ({ default: () => null }))
-vi.mock('@/components/finder', () => ({ ProductFinder: () => null }))
+vi.mock('@/components/finder', () => ({ ProductFinder: () => null, CategoryFinder: () => null }))
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
 
 const row = (id: number, unit: string, onHand: number, reserved = 0): InventoryOverviewItem => ({ id, productId: id, productCode: `G-${id}`, productName: `商品${id}`, unit, warehouseId: 8, warehouseName: '合成仓库', articleNumber: null, spec: null, color: null, categoryId: null, categoryPath: '', onHand, reserved, available: Math.max(0, onHand - reserved), updatedAt: null })

@@ -6,7 +6,7 @@
  */
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
-import { Camera, Download, ZoomIn } from 'lucide-react'
+import { Camera, ZoomIn } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import {
   Dialog,
@@ -161,7 +161,6 @@ export default function ShipPhotosGallery({ taskId, taskNo, warehouseName }: Shi
                       href={blobUrls[activePhoto.id]}
                       download={`${taskNo || `task-${taskId}`}-photo-${activePhoto.id}.jpg`}
                     >
-                      <Download className="size-3.5" aria-hidden="true" />
                       下载原图
                     </a>
                   </Button>

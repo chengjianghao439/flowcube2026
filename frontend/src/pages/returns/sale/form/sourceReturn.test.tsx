@@ -26,7 +26,11 @@ vi.mock('@/api/returns', () => ({
 }))
 vi.mock('@/components/finder', () => ({
   CustomerFinder: () => null,
-  ProductFinder: () => null
+  ProductFinder: () => null,
+  SaleSourceOrderFinder: ({ open, onClose, onConfirm }: { open: boolean; onClose: () => void; onConfirm: (v: unknown) => void }) => open ? <>
+    <button type="button" onClick={() => { onConfirm({ id: 80, orderNo: 'SO80', customerId: 1, customerName: '测试', warehouseId: 1, warehouseName: '仓一', status: 4, statusName: '已出库', totalAmount: 80, returnableLineCount: 1, createdAt: '2026-10-01' }); onClose() }}>选原销售单 SO80</button>
+    <button type="button" onClick={() => { onConfirm({ id: 81, orderNo: 'SO81', customerId: 1, customerName: '测试', warehouseId: 1, warehouseName: '仓一', status: 4, statusName: '已出库', totalAmount: 80, returnableLineCount: 1, createdAt: '2026-10-01' }); onClose() }}>选原销售单 SO81</button>
+  </> : null,
 }))
 vi.mock('@/components/shared/WarehouseSelect', () => ({
   WarehouseSelect: () => <span>warehouse</span>
@@ -132,7 +136,7 @@ async function renderPage(
 }
 async function click(host: HTMLElement, text: string) {
   const b = [...host.querySelectorAll('button')].find(
-    (b) => b.textContent === text
+    (b) => b.textContent?.trim() === text || b.getAttribute('aria-label') === text
   )
   expect(b, text).toBeTruthy()
   await act(async () => {
@@ -140,16 +144,11 @@ async function click(host: HTMLElement, text: string) {
     await new Promise((r) => setTimeout(r, 5))
   })
 }
-async function bind(host: HTMLElement) {
-  const input = host.querySelector('input[placeholder="输入原单号"]')!
-  await act(async () => {
-    Object.getOwnPropertyDescriptor(
-      HTMLInputElement.prototype,
-      'value'
-    )!.set!.call(input, 'SO80')
-    input.dispatchEvent(new Event('input', { bubbles: true }))
-  })
-  await click(host, '载入')
+async function bind(host: HTMLElement, orderNo: 'SO80' | 'SO81' = 'SO80') {
+  const trigger = host.querySelector<HTMLButtonElement>('[data-entry-field="source"] button.fc-picker-trigger')!
+  expect(trigger).toBeTruthy()
+  await act(async () => { trigger.click(); await new Promise((r) => setTimeout(r, 5)) })
+  await click(host, `选原销售单 ${orderNo}`)
 }
 const factDraft = {
   id: 90,
@@ -421,22 +420,15 @@ test('source read arriving after order-number change cannot bind another draft',
       })
   )
   await renderPage('/returns/sale/new', async (host) => {
-    await bind(host)
-    const input = host.querySelector('input[placeholder="输入原单号"]')!
-    await act(async () => {
-      Object.getOwnPropertyDescriptor(
-        HTMLInputElement.prototype,
-        'value'
-      )!.set!.call(input, 'SO81')
-      input.dispatchEvent(new Event('input', { bubbles: true }))
-    })
+    await bind(host, 'SO80')
+    await click(host, '清除选择')
     mocks.source.mockResolvedValue({
       ...source,
       id: 81,
       orderNo: 'SO81',
       items: [{ ...component, kitName: '套B', taskNo: 'WT81' }]
     })
-    await click(host, '载入')
+    await bind(host, 'SO81')
     await act(async () => {
       finish(source)
       await new Promise((r) => setTimeout(r, 5))
@@ -449,7 +441,7 @@ test('source read arriving after order-number change cannot bind another draft',
     )
   })
 })
-test('ordinary source still automatically fills original remaining quantity and has no commercial marker', async () => {
+test('ordinary source picker lets employee pick remaining quantity from source item dialog with no commercial marker', async () => {
   mocks.source.mockResolvedValue({
     ...source,
     commercialModel: undefined,
@@ -470,7 +462,11 @@ test('ordinary source still automatically fills original remaining quantity and 
   })
   mocks.create.mockRejectedValue({ status: 400 })
   await renderPage('/returns/sale/new', async (host) => {
-    await bind(host)
+    await bind(host, 'SO80')
+    expect(host.querySelectorAll('input[aria-label="退货数量"]')).toHaveLength(0)
+    await click(host, '添加商品')
+    await click(document.body, '一键填满可退')
+    await click(document.body, '确定')
     expect(
       (host.querySelector('input[aria-label="退货数量"]') as HTMLInputElement)
         .value
@@ -529,9 +525,7 @@ test('known409 keeps editable draft but source clear/reload requires precise bac
     await click(host, '选择 WT70 · 套A · 铰链')
     await click(host, '创建退货单')
     expect(
-      [...host.querySelectorAll('button')].find(
-        (b) => b.textContent === '清除'
-      )!.disabled
+      host.querySelector<HTMLButtonElement>('[data-entry-field="source"] button[aria-label="清除选择"]')!.disabled
     ).toBe(true)
     expect(
       [...host.querySelectorAll('button')].find(

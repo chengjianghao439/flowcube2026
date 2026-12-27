@@ -74,8 +74,10 @@ export default function AssignSortingBinDialog({ open, onClose, warehouseId, tas
   eligibleIds.current = new Set(canAssign ? rows.map(task => task.id) : [])
   const total = pending?.pagination.total ?? 0
   const columns: TableColumn<PendingSortingBinTask>[] = [
-    { key: 'taskNo', title: '任务', render: (_, task) => <div><p className="font-medium">{task.taskNo}</p><p className="text-xs text-muted-foreground">{task.statusName}</p></div> },
-    { key: 'warehouseName', title: '仓库 / 客户', render: (_, task) => <div>{task.warehouseName}<p className="text-xs text-muted-foreground">{task.customerName}</p></div> },
+    { key: 'taskNo', title: '任务单号', width: 150 },
+    { key: 'statusName', title: '状态', width: 96 },
+    { key: 'warehouseName', title: '仓库', width: 120 },
+    { key: 'customerName', title: '客户', width: 140 },
     { key: 'id', title: '操作', width: 108, render: (_, task) => {
       const rowPending = mutation.isPending && mutation.variables === task.id
       return <Button size="sm" loading={rowPending} disabled={!canAssign} onClick={() => { if (eligibleIds.current.has(task.id)) mutation.mutate(task.id) }}>{rowPending ? '分配中…' : '补分配'}</Button>

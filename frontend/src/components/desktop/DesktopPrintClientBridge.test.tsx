@@ -555,3 +555,12 @@ test('领取响应迟到超过有效时长，连首份也不能发给本地打�
   expect(print).not.toHaveBeenCalled()
   expect(reports('complete')).toHaveLength(0)
 })
+
+test.each(['driver', 'zpl_raw', 'tspl_raw'])('领取的 %s 模式与原任务送印确认一起交给本机', async printMode => {
+  const content = '^XA^PW8^LL2^FO0,0^GFA,2,2,1,80FF^FS^XZ'
+  await run({ printMode, content, copies: 2 })
+  expect(print).toHaveBeenCalledExactlyOnceWith({ printerName: job.printerName, printMode, content, copies: 2 }, expect.any(Function))
+  expect(reports('complete')).toHaveLength(1)
+  expect(reports('complete')[0].body).toEqual({ ackToken: job.ackToken })
+  expect(reports('fail')).toHaveLength(0)
+})

@@ -49,4 +49,7 @@ const bindLocal = async (req, res, next) => {
 const setUses = async (req, res, next) => {
   try { return successResponse(res, await svc.setUses(Number(req.params.id), req.body.uses, scopeOf(req), configRequest(req), req.body.expectedBinding)) } catch (e) { next(e) }
 }
-module.exports = { bindLocal, setUses, list, detail, create, update, remove, listOnlineClients, listAllClients, updateClientAlias, heartbeatClient, registrationWarehouses, registerClient, revokeClient }
+const testPrint = async (req, res, next) => {
+  try { return successResponse(res, await svc.testPrint(Number(req.params.id), { userId: req.user?.id ?? null, scopeWarehouseIds: scopeOf(req) }), '测试标签已提交打印') } catch (e) { next(e) }
+}
+module.exports = { bindLocal, setUses, testPrint, list, detail, create, update, remove, listOnlineClients, listAllClients, updateClientAlias, heartbeatClient, registrationWarehouses, registerClient, revokeClient }

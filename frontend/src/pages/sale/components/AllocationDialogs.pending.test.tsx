@@ -3,7 +3,7 @@ import { act, useState } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { QueryClient, QueryClientProvider, useMutation } from '@tanstack/react-query'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
-import ReserveAllocationDialog from './ReserveAllocationDialog'
+import SaleReservePanel from './SaleReservePanel'
 import ReleaseAllocationDialog from './ReleaseAllocationDialog'
 import ShipSelectDialog from './ShipSelectDialog'
 import StockShortageDialog from './StockShortageDialog'
@@ -40,10 +40,35 @@ function ShipHost({ close }: { close: () => void }) {
   return <ShipSelectDialog open order={order} onClose={close} loading={loading} onConfirm={items => { setLoading(true); fixture.ship(items).then(() => setLoading(false), () => setLoading(false)) }} />
 }
 const samples = [
-  { name: '占库', action: '确认占用', pending: '占用中…', submit: () => fixture.reserve, render: (close: () => void) => <ReserveAllocationDialog open orderId={7} onClose={close} onShortage={vi.fn()} /> },
   { name: '释放', action: '释放选中 1 项', pending: '释放中…', submit: () => fixture.release, render: (close: () => void) => <ReleaseAllocationDialog open orderId={7} items={[item]} onClose={close} /> },
   { name: '出库', action: '确认发起出库', pending: '发起中…', submit: () => fixture.ship, render: (close: () => void) => <ShipHost close={close} /> },
 ]
+
+test('供需页内占库在同一帧重复点击只发一次，pending 冻结输入并校验两位小数，失败保留输入', async () => {
+  let reject!: (e: Error) => void
+  fixture.reserve.mockImplementation(() => new Promise((_resolve, fail) => { reject = fail }))
+  await mount(<SaleReservePanel orderId={7} defaultEditing onShortage={vi.fn()} />)
+  await type('0.001')
+  expect(document.body.textContent).toMatch(/最多(?:保留)?\s*(?:两|2)\s*位小数/)
+  expect(document.body.textContent).not.toMatch(/四位|4\s*位小数/)
+  await type('1.25')
+  const confirm = button('保存')
+  await act(async () => { confirm.click(); confirm.click() })
+  expect(fixture.reserve).toHaveBeenCalledTimes(1)
+  const expectedPayload = { id: 7, items: [{ id: 17, warehouseId: 1, warehouseName: '合成仓库', qty: 1.25 }] }
+  expect(fixture.reserve.mock.calls[0][0]).toEqual(expectedPayload)
+  await vi.waitFor(() => expect(button('保存中…')?.disabled).toBe(true))
+  expect(quantity().disabled).toBe(true)
+  expect(button('取消').disabled).toBe(true)
+  await act(async () => reject(new Error('本批模拟失败')))
+  await vi.waitFor(() => expect(quantity().disabled).toBe(false))
+  expect(quantity().value).toBe('1.25')
+  await act(async () => button('保存').click())
+  expect(fixture.reserve).toHaveBeenCalledTimes(2)
+  expect(fixture.reserve.mock.calls[1][0]).toEqual(expectedPayload)
+  await act(async () => reject(new Error('本批再次模拟失败')))
+  await vi.waitFor(() => expect(quantity().disabled).toBe(false))
+})
 
 test.each(samples)('$name 在同一帧重复点击只发一次，pending 禁止关闭和改载荷；失败仍保留输入', async sample => {
   let reject!: (e: Error) => void

@@ -18,7 +18,7 @@ function TestView() {
   const [value, setValue] = useState('未筛选')
   return <div data-view={ownPath} data-active={String(active)}>
     <PageHeader title="原页标题" description="核对当前视图的记录。" actions={<button onClick={() => setValue('已筛选')}>查询</button>} />
-    <p>{value}</p>
+    <p data-state>{value}</p>
   </div>
 }
 vi.mock('@/pages/reports', () => ({ default: TestView }))
@@ -65,12 +65,12 @@ test('原合并路由直接挂载各自独立页面，不渲染合并标签栏',
   expect(view('/reports/kpi').getAttribute('data-active')).toBe('true')
 })
 
-test('只有报表权限时补货建议独立挂载，不挂载采购计划', async () => {
+test('采购计划与补货统一单页直接挂载，不渲染合并标签栏', async () => {
   useAuthStore.setState({ user: { roleId: 5, permissions: [PERMISSIONS.REPORT_VIEW] } as never })
-  await render('/reports/replenishment')
-  expect(host.querySelector('[data-view="/reports/replenishment"]')).toBeTruthy()
+  await render('/procurement?keyword=PLAN')
+  expect(host.querySelector('[data-view="/procurement?keyword=PLAN"]')).toBeTruthy()
   expect(host.querySelector('[data-page-group]')).toBeNull()
-  expect(host.querySelector('[data-view="/procurement"]')).toBeNull()
+  expect(host.querySelector('nav[aria-label*="视图"]')).toBeNull()
 })
 
 test('现结账款与月结对账各自独立挂载，不互相包裹', async () => {

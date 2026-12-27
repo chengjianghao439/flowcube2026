@@ -176,6 +176,31 @@ test('占库改单：改明细仍能提交，且载荷归属原客户', async ()
   expect(payload.items[0].quantity).toBe(4)
 })
 
+test('未发送库房的占库改单：客户仍锁定，但发货/收货/备注可直接修改并随改单提交', async () => {
+  render()
+  await act(async () => { button('修改订单').click() })
+  await settleEditor()
+
+  expect(partyButton().disabled).toBe(true)
+  const receiverInput = host.querySelector<HTMLInputElement>('input[placeholder="请输入收货人或部门"]')!
+  const remarkInput = host.querySelector<HTMLInputElement>('input[placeholder="选填"]')!
+  expect(receiverInput.disabled).toBe(false)
+  expect(remarkInput.disabled).toBe(false)
+
+  await act(async () => {
+    setInput(receiverInput, '李四')
+    setInput(remarkInput, '改后新备注')
+  })
+  await settleEditor()
+
+  await act(async () => { button('提交改单').click() })
+  expect(mocks.adjustSaleApi).toHaveBeenCalledTimes(1)
+  const payload = mocks.adjustSaleApi.mock.calls[0][0] as { customerId: number; receiverName?: string; remark?: string }
+  expect(payload.customerId).toBe(1)
+  expect(payload.receiverName).toBe('李四')
+  expect(payload.remark).toBe('改后新备注')
+})
+
 test('草稿编辑（正向对照）：客户按钮仍可打开选择器', async () => {
   client.setQueryData(['sale', 12], makeOrder(1))
   render()

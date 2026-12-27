@@ -7,9 +7,9 @@ const { resolveLayout } = require('../backend/src/modules/print-jobs/labelGeomet
 const { decodeLabelZpl } = require('./helpers/decodeLabelZpl')
 const { validateDocumentLayout } = require('../backend/src/modules/print-templates/document-layout')
 
-const keys = { 5: 'rack_barcode', 6: 'container_code', 7: 'box_code', 8: 'product_code', 9: 'container_code', 10: 'location_barcode', 11: 'container_code' }
+const keys = { 5: 'rack_barcode', 6: 'container_code', 7: 'box_code', 8: 'product_code', 9: 'container_code', 10: 'location_barcode', 11: 'container_code', 12: 'bin_barcode' }
 
-test('七种热敏标签共用同一默认版式，条码在 203 和 300 DPI 都能从打印内容解码', () => {
+test('八种热敏标签共用同一默认版式，条码在 203 和 300 DPI 都能从打印内容解码', () => {
   for (const [id, key] of Object.entries(keys)) {
     const type = Number(id)
     const layout = defaultLabelLayout(type)
@@ -21,6 +21,7 @@ test('七种热敏标签共用同一默认版式，条码在 203 和 300 DPI 都
     const code = `L${id}260814001283`
     const data = { [key]: code, product_name: '不锈钢缓冲铰链 110°', qty: '10.25', unit: '件',
       warehouse_name: '一号仓', task_no: 'WT26081409', rack_code: 'A-03', location_code: 'A-03-01-02',
+      bin_code: 'A01', capacity_line: '容量 20 件', remark: '打包台左侧',
       customer_name: '北宁家具', sale_order_no: 'SL26081415', spec: 'S-110', zone: '五金区', name: '主通道' }
     for (const dpi of [203, 300]) {
       const out = renderLabel({ layout: { ...layout, dpi }, data })
@@ -97,10 +98,10 @@ test('库存与取货默认标签仅精简数量末尾的零，不重写品号',
   }
 })
 
-test('三种单据和七种标签的默认字段均在纸内、不互相遮挡，保留原值字段', () => {
+test('三种单据和八种标签的默认字段均在纸内、不互相遮挡，保留原值字段', () => {
   const { builtinLayout } = require('../backend/src/modules/print-templates/builtin-layouts')
   assert.throws(() => builtinLayout(4), /未知打印模板类型/)
-  for (const type of [1, 2, 3, 5, 6, 7, 8, 9, 10, 11]) {
+  for (const type of [1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12]) {
     const layout = builtinLayout(type)
     const { elements } = layout
     assert.equal(new Set(elements.map(e => e.id)).size, elements.length)

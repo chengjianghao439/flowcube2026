@@ -9,4 +9,4 @@ export interface KitDefinition extends KitProductProfile, KitTierPrices { id: nu
 interface KitComponentInput { productId: number; baseQty: number; amountWeight?: number }
 export interface CreateKitInput extends Omit<KitProductProfile, 'categoryName' | 'supplierName'>, KitTierPrices { code?: string; name: string; isActive: boolean; referenceUnitPrice?: number; components: KitComponentInput[] }
 export type UpdateKitInput = Partial<CreateKitInput> & { revision: number }
-export interface KitListParams { page: number; pageSize: number; keyword: string }
+export interface KitListParams { page: number; pageSize: number; keyword: string; categoryId?: number | null }

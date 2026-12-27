@@ -13,12 +13,14 @@ import { usePermission } from '@/hooks/usePermission'
 import { PERMISSIONS } from '@/lib/permission-codes'
 import { confirmDirtyLeave } from '@/lib/unsavedChanges'
 import { SectionCard } from '@/components/shared/SectionCard'
+import { OrderEntrySummaryBar } from '@/components/shared/OrderEntrySummaryBar'
 import { useContext, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { Loader2, Save, Send, ShoppingCart, Trash2 } from 'lucide-react'
+import { Loader2, Trash2 } from 'lucide-react'
 import { useQueryClient } from '@tanstack/react-query'
 import { submitInboundTaskApi } from '@/api/inbound-tasks'
 import { ActionBar } from '@/components/shared/ActionBar'
+import { UnsavedBadge } from '@/components/shared/EditModeBadge'
 import { TabPathContext } from '@/components/layout/TabPathContext'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -220,6 +222,7 @@ export default function InboundTaskCreatePage() {
       <ActionBar
         title="新建收货订单"
         description="填写收货来源、仓库与商品明细。"
+        subtitle={<UnsavedBadge show={formDirty.current} />}
         rightActions={
           <>
 
@@ -232,12 +235,7 @@ export default function InboundTaskCreatePage() {
                       <Loader2 className="h-4 w-4 motion-safe:animate-spin" />
                       创建中…
                     </>
-                  ) : (
-                    <>
-                      <Save className="h-4 w-4" />
-                      创建收货订单
-                    </>
-                  )}
+                  ) : '创建收货订单'}
                 </Button>
                 {canSubmitToPda && (
                   <Button onClick={() => { void submit(true) }} disabled={blocked || submittingToPda} className="gap-1.5">
@@ -246,12 +244,7 @@ export default function InboundTaskCreatePage() {
                         <Loader2 className="h-4 w-4 motion-safe:animate-spin" />
                         提交中…
                       </>
-                    ) : (
-                      <>
-                        <Send className="h-4 w-4" />
-                        创建并提交到 PDA
-                      </>
-                    )}
+                    ) : '创建并提交到 PDA'}
                   </Button>
                 )}
               </>
@@ -266,7 +259,7 @@ export default function InboundTaskCreatePage() {
           {createInbound.canRetry && <Button variant="outline" size="sm" disabled={createInbound.busy || !can(PERMISSIONS.INBOUND_ORDER_CREATE)} onClick={async () => confirmed(await createInbound.retry())}>按原请求重试</Button>}</div>
       </div>}
       {createInbound.error && <p role="alert" className="text-sm text-destructive-ink">{createInbound.error}</p>}
-      <SectionCard title="订单信息" compact>
+      <SectionCard title="订单信息" compact contentClassName="px-4 py-3 [&_label]:text-xs [&_label]:font-medium [&_label]:text-foreground">
         <div className="desktop-inbound-create-fields grid grid-cols-1 gap-4 md:grid-cols-2">
           <div data-entry-field="supplier" className="space-y-1.5">
             <label htmlFor={`${fieldPrefix}-supplier`} className="text-sm font-medium">供应商 <span className="text-destructive-ink">*</span></label>
@@ -288,49 +281,64 @@ export default function InboundTaskCreatePage() {
         </div>
       </SectionCard>
 
-      <SectionCard title="商品明细" compact actions={<div data-entry-field="add" className="flex flex-wrap items-center gap-2">
+      <SectionCard
+        title="商品明细"
+        compact
+        noPadding
+        actions={<div data-entry-field="add" className="flex flex-wrap items-center gap-2">
         <OrderFieldError id={errorId('add')}>{showErrors && supplier && addError}</OrderFieldError>
         <Button type="button" size="sm" variant="outline" aria-describedby={supplier ? describedBy('add', addError) : undefined}
-          disabled={blocked || !supplier} onClick={() => { if (!blocked) setPickerOpen(true) }} className="gap-1.5"><ShoppingCart className="h-4 w-4" />选择商品</Button>
-      </div>}>
-          {selectedRows.length === 0 && (
-            <div className="py-6 text-center text-sm text-muted-foreground">
+          disabled={blocked} onClick={() => {
+            if (blocked) return
+            if (!supplier) {
+              setValidationAttempted(true)
+              focusOrderEntryField(entryRef.current, 'supplier')
+              return
+            }
+            setPickerOpen(true)
+          }}>选择商品</Button>
+      </div>}
+        footer={
+          <OrderEntrySummaryBar
+            embedded
+            ariaLabel="明细汇总"
+            rowCount={selectedRows.length}
+          />
+        }
+      >
+          {selectedRows.length === 0 ? (
+            <div className="flex min-h-32 items-center justify-center px-4 py-6 text-center text-sm text-muted-foreground">
               {supplier ? '尚未选择商品，点击右上角「选择商品」挑选本次到货明细' : '请先选择供应商，再挑选本次到货商品'}
             </div>
-          )}
-
-          {selectedRows.length > 0 && (
-            <>
-              <TableScrollArea aria-label="收货商品录入" className="max-h-[60vh] overflow-auto" data-workspace-scroll>
-                <InboundEntryTable showPrice={showPrice} data={selectedRows} getRowKey={entry => entry.item.purchaseItemId} focusRowRef={focusRowRef} renderRow={({ item, qty, qtyInput }, index) => {
-                  const quantityField = `item-${item.purchaseItemId}-quantity`
-                  const warehouseField = `item-${item.purchaseItemId}-warehouse`
-                  const quantityError = !blocked ? rejectedQuantities[item.purchaseItemId] ?? (showErrors ? rowIssues[index].quantity : null) : null
-                  const warehouseError = showErrors ? rowIssues[index].warehouse : null
-                  return <tr key={item.purchaseItemId} className="border-b border-border/40">
-                    <td><InboundProductIdentity item={item} /></td>
-                    <td data-entry-field={quantityField}>
-                      <div className="flex min-w-0 flex-wrap items-center justify-end gap-x-2 gap-y-1">
-                        <Input quantity inputMode="decimal" className="h-9 min-w-12 max-w-24 flex-1 text-right tabular-nums" placeholder="0" disabled={blocked}
-                          value={qtyInput ?? String(qty)} data-purchase-item-id={item.purchaseItemId} aria-label={`${item.purchaseOrderNo} ${item.productName}本次到货数量`}
-                          aria-invalid={!!quantityError} aria-describedby={quantityError ? errorId(quantityField) : undefined}
-                          onQuantityError={error => reportQuantityError(item.purchaseItemId, error)}
-                          onChange={event => setLineQty(item.purchaseItemId, item.remainingQty, event.target.value)} />
-                        <span className="min-w-0 text-muted-body [overflow-wrap:anywhere]">{item.unit || '单位未提供'}</span>
-                      </div>
-                      <OrderFieldError id={errorId(quantityField)} className="mt-1">{quantityError}</OrderFieldError>
-                    </td>
-                    <td className="font-mono text-xs">{item.purchaseOrderNo}</td>
-                    <td className="text-muted-foreground">{item.warehouseName}<OrderFieldError id={warehouseError ? errorId(warehouseField) : undefined} className="mt-1">{warehouseError}</OrderFieldError></td>
-                    {showPrice && <td className="text-right tabular-nums">{item.unitPrice != null ? unitPrice(item.unitPrice) : '—'}</td>}
-                    <td className="text-center"><Button type="button" variant="ghost" size="sm" data-entry-field={warehouseField}
-                      aria-describedby={warehouseError ? errorId(warehouseField) : undefined} className="h-8 w-8 p-0 text-muted-foreground hover:text-destructive-ink"
-                      disabled={blocked} aria-label={`删除 ${item.purchaseOrderNo} ${item.productName}`} onClick={() => removeLine(item.purchaseItemId)}><Trash2 className="h-4 w-4" aria-hidden /></Button></td>
-                  </tr>
-                }} />
-              </TableScrollArea>
-              <div className="desktop-order-total border-t border-border px-3 py-2 text-sm tabular-nums text-muted-body">商品明细：{selectedRows.length} 行</div>
-            </>
+          ) : (
+            <TableScrollArea aria-label="收货商品录入" className="max-h-[60vh] overflow-auto" data-workspace-scroll>
+              <InboundEntryTable showPrice={showPrice} data={selectedRows} getRowKey={entry => entry.item.purchaseItemId} focusRowRef={focusRowRef} renderRow={({ item, qty, qtyInput }, index) => {
+                const quantityField = `item-${item.purchaseItemId}-quantity`
+                const warehouseField = `item-${item.purchaseItemId}-warehouse`
+                const quantityError = !blocked ? rejectedQuantities[item.purchaseItemId] ?? (showErrors ? rowIssues[index].quantity : null) : null
+                const warehouseError = showErrors ? rowIssues[index].warehouse : null
+                return <tr key={item.purchaseItemId} className="border-b border-border/40 transition-colors hover:bg-muted/20">
+                  <td><InboundProductIdentity item={item} /></td>
+                  <td data-entry-field={quantityField}>
+                    <div className="flex min-w-0 flex-wrap items-center justify-end gap-x-2 gap-y-1">
+                      <Input quantity inputMode="decimal" className="h-9 min-w-12 max-w-24 flex-1 text-right tabular-nums" placeholder="0" disabled={blocked}
+                        value={qtyInput ?? String(qty)} data-purchase-item-id={item.purchaseItemId} aria-label={`${item.purchaseOrderNo} ${item.productName}本次到货数量`}
+                        aria-invalid={!!quantityError} aria-describedby={quantityError ? errorId(quantityField) : undefined}
+                        onQuantityError={error => reportQuantityError(item.purchaseItemId, error)}
+                        onChange={event => setLineQty(item.purchaseItemId, item.remainingQty, event.target.value)} />
+                      <span className="min-w-0 text-muted-body [overflow-wrap:anywhere]">{item.unit || '单位未提供'}</span>
+                    </div>
+                    <OrderFieldError id={errorId(quantityField)} className="mt-1">{quantityError}</OrderFieldError>
+                  </td>
+                  <td className="font-mono text-xs">{item.purchaseOrderNo}</td>
+                  <td className="text-muted-foreground">{item.warehouseName}<OrderFieldError id={warehouseError ? errorId(warehouseField) : undefined} className="mt-1">{warehouseError}</OrderFieldError></td>
+                  {showPrice && <td className="text-right tabular-nums">{item.unitPrice != null ? unitPrice(item.unitPrice) : '—'}</td>}
+                  <td className="text-center"><Button type="button" variant="ghost" size="sm" data-entry-field={warehouseField}
+                    aria-describedby={warehouseError ? errorId(warehouseField) : undefined} className="h-7 w-7 rounded-md p-0 text-muted-foreground/70 hover:bg-destructive/10 hover:text-destructive-ink"
+                    disabled={blocked} aria-label={`删除 ${item.purchaseOrderNo} ${item.productName}`} onClick={() => removeLine(item.purchaseItemId)}><Trash2 className="h-4 w-4" aria-hidden /></Button></td>
+                </tr>
+              }} />
+            </TableScrollArea>
           )}
       </SectionCard>
 

@@ -15,6 +15,7 @@ type ClaimedJob = {
   id: number
   printerId: number | null
   printerName: string | null
+  printMode?: 'driver' | 'zpl_raw' | 'tspl_raw' | null
   content: string
   contentType: string
   copies?: number
@@ -115,7 +116,11 @@ async function printClaimedJob(info: ClientInfo, job: ClaimedJob, canSubmit: () 
   try {
     const batch = preparePrintJobContent(content, job.copies)
     if (!canSubmit()) throw new Error('打印任务已过期或工作站连接已失效，请人工核对后再补打')
-    await window.flowcubeDesktop!.printZpl!({ printerName, ...batch }, canSubmit)
+    await window.flowcubeDesktop!.printZpl!({
+      printerName,
+      ...(job.printMode ? { printMode: job.printMode } : {}),
+      ...batch,
+    }, canSubmit)
   } catch (e) {
     const message =
       e instanceof Error && e.message.trim()

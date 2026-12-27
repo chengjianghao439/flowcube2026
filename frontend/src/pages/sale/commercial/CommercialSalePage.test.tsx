@@ -163,8 +163,12 @@ test('混合详情与普通订单共用标签和基础信息布局，成交量�
     expect([...host.querySelectorAll('button[aria-pressed]')].map(button => button.textContent)).toEqual(['订单信息', '供需与交期', '作业进度', '拣货明细', '装箱进度', '操作记录'])
     expect(host.textContent).toContain('基础信息')
     expect([...host.querySelectorAll('button')].some(b => b.textContent === '读取最新订单' || b.textContent === '刷新订单')).toBe(false)
-    expect(host.textContent).toContain('收货人：验收收货人')
-    expect(host.textContent).toContain('备注：保留原备注')
+    const infoFacts = new Map([...host.querySelectorAll('dl > div')].map(div => [
+      div.querySelector('dt')?.textContent?.trim(),
+      div.querySelector('dd')?.textContent?.trim(),
+    ]))
+    expect(infoFacts.get('收货人')).toBe('验收收货人')
+    expect(infoFacts.get('备注')).toBe('保留原备注')
     const table = host.querySelector('[data-sale-detail-items] table')!
     expect([...table.querySelectorAll('th')].map(th => th.textContent?.replace(/调整.*列宽/g, ''))).toEqual(['商品', '单位', '数量', '单价', '金额', '履约数量', '备注'])
     for (const fact of ['套A', '成套', 'P-LONG', '长商品名称完整值', '完整规格', '供应商型号', '本色', '1.25', '¥28.75']) expect(table.textContent).toContain(fact)
@@ -575,7 +579,8 @@ test('成套操作记录沿原完整记录入口而不是仅显示订单时间�
     await click('操作记录')
     await flush()
     expect(host.textContent).toContain('原单操作记录')
-    expect(host.textContent).toContain('事项 / 说明')
+    expect(host.textContent).toContain('事项')
+    expect(host.textContent).toContain('说明')
     expect(host.textContent).toContain('操作人')
     expect(mocks.activity.mock.calls[0].slice(0, 2)).toEqual(['sale', 80])
     expect(mocks.activity.mock.calls[0][3]).toEqual(owner)

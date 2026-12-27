@@ -133,7 +133,7 @@ test('已经保存的像素列宽 80/90/128 不受比例表默认下限影响，
   render(weightedColumns([25, 35, 40]), true)
   expect(colWidths()).toEqual(['56px', '80px', '90px', '128px'])
   expect(table().style.width).toBe('354px')
-  expect(table().style.minWidth).toBe('0')
+  expect(table().style.minWidth).toBe('100%')
   expect(localStorage.getItem(storageKey)).toBe(saved)
 })
 
@@ -158,7 +158,7 @@ test('比例模式拖动取消恢复可读下限，提交后以测量像素保�
   act(() => window.dispatchEvent(new MouseEvent('mousemove', { clientX: 280 })))
   expect(frame).toBeDefined()
   act(() => frame!(0))
-  expect(table().style.minWidth).toBe('0px')
+  expect(table().style.minWidth).toBe('100%')
   expect(colWidths()).toEqual(['56px', '80px', '140px', '160px'])
   act(() => window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })))
   expect(table().style.minWidth).toBe('440px')
@@ -167,7 +167,7 @@ test('比例模式拖动取消恢复可读下限，提交后以测量像素保�
   act(() => handle.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, clientX: 300, button: 0 })))
   act(() => window.dispatchEvent(new MouseEvent('mouseup', { clientX: 280 })))
   expect(colWidths()).toEqual(['56px', '80px', '140px', '160px'])
-  expect(table().style.minWidth).toBe('0')
+  expect(table().style.minWidth).toBe('100%')
   expect(JSON.parse(localStorage.getItem(storageKey)!)).toEqual({ order: ['identity', 'field1', 'field2'], widths: { identity: 80, field1: 140, field2: 160 }, widthUnit: 'px' })
 })
 
@@ -295,17 +295,17 @@ function renderNarrowColumn(measured = 62) {
 }
 
 test.each([
-  [299, 299, 62],
-  [328, 300, 90],
-  [328, 299, 90],
-])('62px 列从 300 拖到 %i、在 %i 松手，左拖不放大，拖回不保存', (moveX, endX, previewWidth) => {
+  [299, 299, 62, 138],
+  [328, 300, 90, 110],
+  [328, 299, 90, 110],
+])('62px 列从 300 拖到 %i、在 %i 松手，左拖不放大，右拖同步调窄邻列，拖回不保存', (moveX, endX, previewWidth, nextPreviewWidth) => {
   const handle = renderNarrowColumn()
   let frame: FrameRequestCallback | undefined
   vi.spyOn(window, 'requestAnimationFrame').mockImplementation(callback => { frame = callback; return 1 })
   act(() => handle.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, clientX: 300 })))
   act(() => window.dispatchEvent(new MouseEvent('mousemove', { clientX: moveX })))
   act(() => frame!(0))
-  expect.soft(colWidths()).toEqual([`${previewWidth}px`, '138px'])
+  expect.soft(colWidths()).toEqual([`${previewWidth}px`, `${nextPreviewWidth}px`])
   act(() => window.dispatchEvent(new MouseEvent('mouseup', { clientX: endX })))
   expect(localStorage.getItem(storageKey)).toBeNull()
   expect(colWidths()).toEqual(['31%', '69%'])
@@ -319,7 +319,7 @@ test.each([62, 80])('%ipx 列按左方向键不放大、不写入像素记忆', 
   expect(colWidths()).toEqual(['31%', '69%'])
 })
 
-test.each(['鼠标', '方向键'])('62px 列用%s向右微调仍遵守 80px 手动下限，邻列宽度不变', input => {
+test.each(['鼠标', '方向键'])('62px 列用%s向右微调仍遵守 80px 手动下限，并同步调窄右侧邻列', input => {
   const handle = renderNarrowColumn()
   if (input === '鼠标') {
     act(() => handle.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, clientX: 300 })))
@@ -327,9 +327,9 @@ test.each(['鼠标', '方向键'])('62px 列用%s向右微调仍遵守 80px 手�
   } else {
     act(() => handle.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true })))
   }
-  expect(colWidths()).toEqual(['80px', '138px'])
+  expect(colWidths()).toEqual(['80px', '120px'])
   expect(JSON.parse(localStorage.getItem(storageKey)!)).toEqual({
-    order: ['identity', 'field1'], widths: { identity: 80, field1: 138 }, widthUnit: 'px',
+    order: ['identity', 'field1'], widths: { identity: 80, field1: 120 }, widthUnit: 'px',
   })
 })
 

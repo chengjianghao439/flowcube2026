@@ -34,12 +34,26 @@ const salePhoneRule = z.string()
   .optional()
   .or(z.literal(''))
 
+function isValidYmd(v) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(v)) return false
+  const [y, m, d] = v.split('-').map(Number)
+  const dt = new Date(Date.UTC(y, m - 1, d))
+  return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d
+}
+
+const saleShipDateRule = z.union([
+  z.null(),
+  z.literal(''),
+  z.string().refine(isValidYmd, '发货日期格式应为有效的 YYYY-MM-DD'),
+]).optional()
+
 const ordinaryCreateSaleSchema = z.object({
   expectedEditFingerprint: z.string().regex(/^[a-f0-9]{64}$/).optional(),
   customerId: z.number().int().positive('请选择客户'),
   customerName: z.string(),
   warehouseId: z.number().int().positive('请选择仓库'),
   warehouseName: z.string(),
+  shipDate: saleShipDateRule,
   discountAmount: z.number().nonnegative('折扣金额不能为负').optional(),
   isUrgent: z.boolean().optional(),
   remark: z.string().max(200).optional(),
@@ -66,6 +80,12 @@ const ordinaryReserveSaleSchema = z.object({
     warehouseName: z.string(),
     qty: positiveQty,
   })).optional(),
+  splits: z.array(z.object({
+    sourceItemId: z.number().int().positive(),
+    warehouseId: z.number().int().positive(),
+    warehouseName: z.string(),
+    qty: positiveQty,
+  })).max(200).optional(),
 })
 
 const ordinaryReleaseSaleSchema = z.object({
@@ -94,6 +114,7 @@ function modelSchema(ordinary,commercial){return z.any().transform((raw,ctx)=>{i
 const createSaleSchema=modelSchema(ordinaryCreateSaleSchema.extend({disposalSource:require('../disposal/disposal.handling.contracts').disposalSourceSchema.optional()}),commercialCreateSaleSchema)
 const adjustSaleSchema=modelSchema(ordinaryCreateSaleSchema.extend({targetTaskId:z.number().int().positive('目标仓库任务无效').optional()}),commercialCreateSaleSchema)
 const updateDeliveryInfoSchema = z.object({
+  shipDate: saleShipDateRule,
   carrierId: z.number().int().positive().optional().nullable(),
   shippingProduct: z.string().max(32).optional().nullable(),
   freightType: z.number().int().min(1).max(3).optional().nullable(),

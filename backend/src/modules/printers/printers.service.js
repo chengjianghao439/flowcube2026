@@ -6,6 +6,7 @@ const { requireClientIdentity, hashCredential, SAFE_CLIENT_ID } = require('./pri
 
 const { lockWarehouse, checkCoverage } = require('../printer-bindings/coverage')
 const { bindLocal, setUses, assertIdle, assertUniqueName } = require('./local-bindings')
+const { normalizePrintMode, printModeLabel } = require('./print-mode')
 
 const TYPE_NAME = { 1: '标签打印机', 2: '面单打印机', 3: 'A4打印机' }
 
@@ -19,6 +20,7 @@ function fmt(row) {
     online: Boolean(row.online),
     warehouseId: row.warehouse_id != null ? Number(row.warehouse_id) : null,
     typeName:    TYPE_NAME[row.type] || '其他',
+    printMode:   normalizePrintMode(row.print_mode),
     description: row.description,
     status:      row.status,
     source:      row.source,
@@ -98,6 +100,7 @@ async function create({
   name,
   code,
   type,
+  printMode,
   description,
   warehouseId,
   source,
@@ -107,6 +110,7 @@ async function create({
   if (!nameNorm) throw new AppError('名称不能为空', 400)
   if (!code) throw new AppError('编码不能为空', 400)
   if (!type) throw new AppError('类型不能为空', 400)
+  const mode = normalizePrintMode(printMode, { strict: printMode !== undefined })
   const wh =
     warehouseId != null && warehouseId !== '' && Number.isFinite(Number(warehouseId))
       ? Number(warehouseId)
@@ -127,8 +131,8 @@ async function create({
       await assertUniqueName(conn, clientIdVal, nameNorm)
     }
     const [r] = await conn.query(
-      'INSERT INTO printers (name, code, type, warehouse_id, description, source, client_id) VALUES (?,?,?,?,?,?,?)',
-      [nameNorm, finalCode, type, wh, description || null, src, clientIdVal],
+      'INSERT INTO printers (name, code, type, print_mode, warehouse_id, description, source, client_id) VALUES (?,?,?,?,?,?,?,?)',
+      [nameNorm, finalCode, type, mode, wh, description || null, src, clientIdVal],
     )
     id = r.insertId
     await conn.commit()
@@ -145,6 +149,7 @@ async function assertClientForPrinter(clientId, warehouseId, scopeWarehouseIds, 
 
 async function update(id, input, scopeWarehouseIds = null) {
   if (input.status !== undefined && ![0, 1].includes(Number(input.status))) throw new AppError('打印机状态只能是 0(停用) 或 1(启用)', 400)
+  const requestedPrintMode = input.printMode === undefined ? undefined : normalizePrintMode(input.printMode, { strict: true })
   let warning = null
   const conn = await pool.getConnection()
   try {
@@ -172,8 +177,9 @@ async function update(id, input, scopeWarehouseIds = null) {
         if (binding) throw new AppError('请在打印机管理中重新绑定该打印机', 409)
       }
     }
-    await conn.query('UPDATE printers SET name=?, code=?, type=?, description=?, status=?, client_id=?, warehouse_id=? WHERE id=?', [
+    await conn.query('UPDATE printers SET name=?, code=?, type=?, print_mode=?, description=?, status=?, client_id=?, warehouse_id=? WHERE id=?', [
       name, input.code ?? row.code, input.type ?? row.type,
+      requestedPrintMode ?? normalizePrintMode(row.print_mode),
       input.description === undefined ? row.description : input.description || null,
       input.status === undefined ? row.status : Number(input.status), clientId, wh, id,
     ])
@@ -283,4 +289,68 @@ async function updateClientAlias(clientId, aliasName, scopeWarehouseIds = null) 
   return { clientId, aliasName: aliasName || null }
 }
 
-module.exports = { bindLocal, setUses, findAll, findById, create, update, remove, heartbeatClient, markOfflineClients, listOnlineClients, listAllClients, updateClientAlias, registerClient, revokeClient, registrationWarehouses }
+function beijingNowLabel(date = new Date()) {
+  const d = new Date(date.getTime() + 8 * 3600 * 1000)
+  const pad = n => String(n).padStart(2, '0')
+  return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())} ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}:${pad(d.getUTCSeconds())}`
+}
+
+async function testPrint(id, { userId = null, scopeWarehouseIds = null } = {}) {
+  const printer = await findById(id, scopeWarehouseIds)
+  if (printer.status !== 1) throw new AppError('该打印机已停用，请先启用后再测试打印', 400, 'PRINTER_DISABLED')
+  if (!printer.clientId) throw new AppError('该打印机未绑定电脑，请先在连接打印机的电脑上完成绑定', 400, 'PRINTER_NOT_BOUND')
+  if (printer.type === 3) throw new AppError('A4 打印机不使用标签队列，请到单据页面进行预览打印测试', 400, 'PRINTER_TEST_UNSUPPORTED')
+
+  const { renderLabelAsync } = require('../print-jobs/labelRasterService')
+  const printJobsCommand = require('../print-jobs/print-jobs.command')
+  const modeText = printModeLabel(printer.printMode)
+  const barcode = `TEST-${printer.id}`
+  const layout = {
+    canvasWidthMm: 75,
+    canvasHeightMm: 50,
+    dpi: 203,
+    elements: [
+      { id: 'tp_badge', type: 'title', fieldKey: 'labelTitle', label: '测试', x: 3, y: 2, width: 15.5, height: 6.5, fontSize: 10, fontHeightMm: 3.4, textAlign: 'center', printStyle: 'badge', showLabel: false },
+      { id: 'tp_mode', type: 'text', fieldKey: 'modeLine', label: '模式', x: 20, y: 2, width: 52, height: 6.5, fontSize: 10, fontHeightMm: 3.3, textAlign: 'right', printStyle: 'detail', showLabel: false },
+      { id: 'tp_name', type: 'text', fieldKey: 'printerName', label: '打印机', x: 3, y: 10, width: 69, height: 10.5, fontSize: 10, fontHeightMm: 5.2, textAlign: 'left', printStyle: 'headline', showLabel: false },
+      { id: 'tp_meta', type: 'text', fieldKey: 'metaLine', label: '信息', x: 3, y: 21.5, width: 69, height: 5, fontSize: 10, fontHeightMm: 3.2, textAlign: 'left', printStyle: 'detail', showLabel: false },
+      { id: 'tp_time', type: 'text', fieldKey: 'printedAt', label: '时间', x: 3, y: 27, width: 69, height: 4.5, fontSize: 10, fontHeightMm: 3.1, textAlign: 'left', printStyle: 'detail', showLabel: false },
+      { id: 'tp_bc', type: 'barcode', fieldKey: 'testCode', label: '测试条码', x: 2, y: 33, width: 71, height: 15, fontSize: 10, textAlign: 'center', barcodeSymbology: 'code128', barcodeHRI: true },
+    ],
+  }
+  const rendered = await renderLabelAsync({
+    layout,
+    paperSize: 'thermal75',
+    preview: false,
+    data: {
+      labelTitle: '测试',
+      modeLine: `${modeText} · 75×50mm`,
+      printerName: printer.name,
+      metaLine: [printer.warehouseName, printer.clientDisplayName].filter(Boolean).join(' · ') || printer.code,
+      printedAt: `极序 Flow · ${beijingNowLabel()}`,
+      testCode: barcode,
+    },
+  })
+  const job = await printJobsCommand.create({
+    printerId: printer.id,
+    warehouseId: printer.warehouseId,
+    jobType: printer.type === 2 ? 'waybill' : 'container_label',
+    title: `测试打印 · ${printer.name}`,
+    contentType: 'zpl',
+    content: rendered.zpl,
+    copies: 1,
+    priority: 1,
+    dispatchReason: 'test_print',
+    createdBy: userId,
+    scopeWarehouseIds,
+  })
+  return {
+    jobId: job.id,
+    printerId: printer.id,
+    printerName: printer.name,
+    printMode: printer.printMode,
+    online: printer.online,
+  }
+}
+
+module.exports = { bindLocal, setUses, findAll, findById, create, update, remove, testPrint, heartbeatClient, markOfflineClients, listOnlineClients, listAllClients, updateClientAlias, registerClient, revokeClient, registrationWarehouses }

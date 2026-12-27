@@ -9,6 +9,9 @@ vi.mock('@/hooks/useProducts', () => ({
   useProducts: () => ({ data: {list:[{id:1,code:'P1',name:'连接器',articleNumber:'SUP-01',spec:'M6',color:'黑',isActive:false,searchMatch:'供应商型号'}],pagination:{total:1}}, isLoading:false }),
   useDeleteProduct: () => ({mutate:vi.fn()}),
 }))
+vi.mock('@/hooks/useKits', () => ({
+  useKits: () => ({ data: { list: [], pagination: { total: 0 } }, isLoading: false, isFetching: false, isError: false, refetch: vi.fn(), readOwner: { baseURL: '/api', sessionGeneration: 1, userId: null } }),
+}))
 vi.mock('@/hooks/useCategories', () => ({useCategoryTree:()=>({data:[]})}))
 vi.mock('@/hooks/useSuppliers', () => ({useSuppliers:()=>({data:{list:[]}})}))
 vi.mock('@/hooks/usePermission', () => ({usePermission:()=>({can:()=>false})}))

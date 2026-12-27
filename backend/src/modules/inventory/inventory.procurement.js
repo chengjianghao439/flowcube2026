@@ -41,7 +41,7 @@ async function getCoverage(conn, pairs, { excludePlanItemIds = [] } = {}) {
 
 /** Shared supply netting for plan and replenishment. SQL/transport batches remain bounded. */
 async function getSupplyRows(options = {}, conn = pool) {
-  const { keyword = '', warehouseId = null, categoryId = null, scopeWarehouseIds = null, mode = 'plan', includeCovered = true, includeDraftSales = true } = options
+  const { keyword = '', productId = null, warehouseId = null, categoryId = null, scopeWarehouseIds = null, mode = 'plan', source = 'all', includeCovered = true, includeDraftSales = true } = options
   const N = Math.min(365, Math.max(1, Number(options.window) || (mode === 'replenishment' ? 90 : 30)))
   const P = Math.min(365, Math.max(1, Number(options.horizon) || 30))
   const defLead = Math.min(365, Math.max(0, Number(options.defaultLeadTime ?? 7)))
@@ -50,12 +50,13 @@ async function getSupplyRows(options = {}, conn = pool) {
   const where = ['p.deleted_at IS NULL', 'p.is_active=1', 'w.deleted_at IS NULL', 'w.is_active=1']
   const filterParams = []
   if (keyword) { where.push('(p.code LIKE ? OR p.name LIKE ?)'); filterParams.push(`%${keyword}%`, `%${keyword}%`) }
+  if (productId) { where.push('p.id=?'); filterParams.push(Number(productId)) }
   if (categoryId) { where.push('p.category_id=?'); filterParams.push(categoryId) }
   // Read all authorized source warehouses so transfer candidates protect their own demand.
   const scope = scopeFilter(scopeWarehouseIds, 'd.warehouse_id')
   const list = []
   for (let offset = 0; ; offset += 500) {
-    const [rows] = await conn.query(`SELECT d.product_id,d.warehouse_id,p.code AS product_code,p.name AS product_name,p.unit,p.cost_price,p.article_number,p.spec,p.color,w.name AS warehouse_name,
+    const [rows] = await conn.query(`SELECT d.product_id,d.warehouse_id,p.code AS product_code,p.name AS product_name,p.unit,p.cost_price,p.article_number,p.spec,p.color,p.allow_decimal_qty,w.name AS warehouse_name,
       COALESCE(sold.total_sold,0) AS total_sold,COALESCE(sold.recent_sold,0) AS recent_sold,
       COALESCE(demand.firm_sale_demand,0) AS firm_sale_demand,COALESCE(demand.confirmed_demand,0) AS confirmed_demand,COALESCE(demand.draft_demand,0) AS draft_demand,demand.earliest_demand_date,
       COALESCE(sp.safety_stock,df.safety_stock,0) AS safety_stock,
@@ -129,7 +130,7 @@ async function getSupplyRows(options = {}, conn = pool) {
       const totalConfirmedDemand = roundQty(baseSaleDemand + purchaseReturnDemand + transferOutDemand)
       const data = {
         id: `${r.product_id}-${r.warehouse_id}`, productId: Number(r.product_id), warehouseId: Number(r.warehouse_id), productCode: r.product_code, productName: r.product_name,
-        unit: r.unit, costPrice: Number(r.cost_price || 0), articleNumber: r.article_number || null, spec: r.spec || null, color: r.color || null, warehouseName: r.warehouse_name,
+        unit: r.unit, costPrice: Number(r.cost_price || 0), articleNumber: r.article_number || null, spec: r.spec || null, color: r.color || null, allowDecimalQty: r.allow_decimal_qty == null ? true : Number(r.allow_decimal_qty) === 1, warehouseName: r.warehouse_name,
         supplierId: r.supplier_id == null ? null : Number(r.supplier_id), supplierName: r.supplier_name || null, earliestDemandDate: demandDate, expectedArrivals,
         arrivalUnconfirmedQty: roundQty(expectedArrivals.filter(a => !a.expectedDate).reduce((sum, a) => sum + a.quantity, 0)),
         lateSupplyQty: demandDate ? roundQty(expectedArrivals.filter(a => a.expectedDate && a.expectedDate > demandDate).reduce((sum, a) => sum + a.quantity, 0)) : 0,
@@ -142,25 +143,104 @@ async function getSupplyRows(options = {}, conn = pool) {
         packMultiple: roundQty(Number(r.pack_multiple) * conversionRate), minimumOrderQty: roundQty(Number(r.minimum_order_qty) * conversionRate), entryUnit, conversionRate,
         ...coverage.get(key),
       }
-      // A replenishment target already includes safety stock: add target once, never target+safety.
-      const calculation = calculateSupply({ ...data, forecastDemand, confirmedDemand: totalConfirmedDemand, safetyStock: mode === 'replenishment' ? policyTarget : safetyStock })
       const availableAfterDemand = stock.quantity + data.inTransit - Math.max(totalConfirmedDemand, stock.reserved)
-      const triggered = mode !== 'replenishment' || availableAfterDemand < data.reorderPoint || availableAfterDemand < 0
-      list.push({ ...data, ...calculation, triggered, sourceForecastDemand: roundQty(adu * (leadTimeDays + P)) })
+      if (mode === 'unified') {
+        const effectivePack = data.packMultiple > 0 ? data.packMultiple : (!data.allowDecimalQty ? 1 : 0)
+        const replenishmentTriggered = availableAfterDemand < data.reorderPoint || availableAfterDemand < 0
+        const replenishmentCalc = calculateSupply({ ...data, packMultiple: effectivePack, forecastDemand: 0, confirmedDemand: totalConfirmedDemand, safetyStock: policyTarget })
+        const forecastRawDemand = roundQty(adu * (leadTimeDays + P))
+        const forecastCalc = calculateSupply({ ...data, packMultiple: effectivePack, forecastDemand: forecastRawDemand, confirmedDemand: totalConfirmedDemand, safetyStock })
+        const hasDemand = calc => (includeCovered ? calc.physicalNet > 0 : calc.netRequirement > 0)
+        const replenishmentActive = replenishmentTriggered && hasDemand(replenishmentCalc)
+        const forecastActive = hasDemand(forecastCalc) && (forecastRawDemand > 0 || !replenishmentActive)
+        const triggerSource = replenishmentActive && forecastActive
+          ? 'both'
+          : replenishmentActive
+            ? 'replenishment'
+            : forecastActive
+              ? 'forecast'
+              : null
+        const matchesSource = source === 'replenishment'
+          ? replenishmentActive
+          : source === 'forecast'
+            ? forecastActive
+            : Boolean(triggerSource)
+        let activeCalc = forecastCalc
+        if (source === 'replenishment') {
+          activeCalc = replenishmentCalc
+        } else if (source === 'forecast') {
+          activeCalc = forecastCalc
+        } else if (triggerSource === 'replenishment') {
+          activeCalc = replenishmentCalc
+        } else if (triggerSource === 'both') {
+          activeCalc = replenishmentCalc.suggestQty > forecastCalc.suggestQty
+            || (replenishmentCalc.suggestQty === forecastCalc.suggestQty && replenishmentCalc.netRequirement > forecastCalc.netRequirement)
+            ? replenishmentCalc
+            : forecastCalc
+        }
+        list.push({
+          ...data,
+          ...activeCalc,
+          triggered: matchesSource,
+          triggerSource,
+          replenishmentTriggered: replenishmentActive,
+          forecastTriggered: forecastActive,
+          replenishmentNetRequirement: replenishmentActive ? replenishmentCalc.netRequirement : 0,
+          replenishmentSuggestQty: replenishmentActive ? replenishmentCalc.suggestQty : 0,
+          forecastNetRequirement: forecastActive ? forecastCalc.netRequirement : 0,
+          forecastSuggestQty: forecastActive ? forecastCalc.suggestQty : 0,
+          forecastRawDemand,
+          sourceForecastDemand: forecastRawDemand,
+        })
+      } else {
+        // A replenishment target already includes safety stock: add target once, never target+safety.
+        const calculation = calculateSupply({ ...data, forecastDemand, confirmedDemand: totalConfirmedDemand, safetyStock: mode === 'replenishment' ? policyTarget : safetyStock })
+        const triggered = mode !== 'replenishment' || availableAfterDemand < data.reorderPoint || availableAfterDemand < 0
+        list.push({ ...data, ...calculation, triggered, sourceForecastDemand: roundQty(adu * (leadTimeDays + P)) })
+      }
     }
     if (rows.length < 500) break
   }
   const byProduct = new Map()
+  const stockByProduct = new Map()
   for (const row of list) {
+    if (row.available > 0) {
+      if (!stockByProduct.has(row.productId)) stockByProduct.set(row.productId, [])
+      stockByProduct.get(row.productId).push({
+        warehouseId: row.warehouseId,
+        warehouseName: row.warehouseName,
+        available: roundQty(row.available),
+        onHand: roundQty(row.onHand),
+      })
+    }
     const surplus = transferSurplus({ ...row, forecastDemand: row.sourceForecastDemand, safetyStock: Math.max(row.safetyStock, row.targetStock) })
     if (surplus > 0) {
       if (!byProduct.has(row.productId)) byProduct.set(row.productId, [])
       byProduct.get(row.productId).push({ warehouseId: row.warehouseId, warehouseName: row.warehouseName, quantity: surplus, arrivalCondition: '需人工确认出库、运输和上架时间；确认前不抵扣采购需求', expectedArrival: null })
     }
   }
+  const urgencyTier = r => {
+    if (r.coveredByOtherWarehouses) return 3
+    if (r.available <= 0 || r.available < r.confirmedDemand) return 0
+    if (r.replenishmentTriggered) return 1
+    return 2
+  }
   const output = list.filter(r => (!warehouseId || r.warehouseId === Number(warehouseId)) && r.triggered && (options.includeAll || (includeCovered ? r.physicalNet > 0 : r.netRequirement > 0)))
-    .map(r => ({ ...r, transferCandidates: (byProduct.get(r.productId) || []).filter(c => c.warehouseId !== r.warehouseId).map(c => ({ ...c, quantity: Math.min(c.quantity, r.netRequirement) })).filter(c => c.quantity > 0) }))
-    .sort((a, b) => b.netRequirement - a.netRequirement || a.productId - b.productId || a.warehouseId - b.warehouseId)
+    .map(r => {
+      const otherWarehouseStock = (stockByProduct.get(r.productId) || [])
+        .filter(w => w.warehouseId !== r.warehouseId)
+        .sort((a, b) => b.available - a.available || a.warehouseId - b.warehouseId)
+      const otherWarehouseAvailable = roundQty(otherWarehouseStock.reduce((sum, w) => sum + w.available, 0))
+      const coveredByOtherWarehouses = Boolean(r.netRequirement > 0 && otherWarehouseAvailable >= r.netRequirement)
+      return {
+        ...r,
+        otherWarehouseAvailable,
+        otherWarehouseStock,
+        coveredByOtherWarehouses,
+        transferCandidates: (byProduct.get(r.productId) || []).filter(c => c.warehouseId !== r.warehouseId).map(c => ({ ...c, quantity: Math.min(c.quantity, r.netRequirement) })).filter(c => c.quantity > 0),
+      }
+    })
+    .sort((a, b) => (mode === 'unified' ? urgencyTier(a) - urgencyTier(b) : 0) || b.netRequirement - a.netRequirement || a.productId - b.productId || a.warehouseId - b.warehouseId)
   return { list: output, params: { window: N, horizon: P, defaultLeadTime: defLead, forecastMethod: method } }
 }
 

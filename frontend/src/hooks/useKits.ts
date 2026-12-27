@@ -24,7 +24,7 @@ export async function readKitOwned(id: number, owner: KitReadOwner) {
   if (result.id !== id) throw new Error('返回资料不属于原配件，当前草稿已保留')
   return result
 }
-export function useKits(params: KitListParams) {
+export function useKits(params: KitListParams, enabled = true) {
   const [readOwner] = useState(captureKitReadOwner)
   const query = useVisibleQuery({
     queryKey: ['kits', 'list', readOwner.baseURL, readOwner.userId, readOwner.sessionGeneration, params],
@@ -34,6 +34,7 @@ export function useKits(params: KitListParams) {
       assertKitReadOwner(readOwner)
       return result
     },
+    enabled,
   })
   return { ...query, readOwner }
 }

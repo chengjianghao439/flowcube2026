@@ -17,8 +17,10 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '
 import {
   getSortingBinsApi, createSortingBinApi, batchCreateSortingBinsApi,
   releaseSortingBinApi, deleteSortingBinApi, updateSortingBinApi,
+  printSortingBinLabelApi, printSortingBinLabelsApi,
 } from '@/api/sorting-bins'
 import type { SortingBin } from '@/api/sorting-bins'
+import { printQueueFeedback, triggerPrintPoll } from '@/lib/printQueue'
 import type { TableColumn } from '@/types'
 import TableActionsMenu from '@/components/shared/TableActionsMenu'
 import SortingBinQueryDialog, { type SortingBinQueryValues } from './SortingBinQueryDialog'
@@ -83,6 +85,109 @@ function BatchDialog({ open, onClose, onSuccess }: { open: boolean; onClose: () 
   )
 }
 
+// ─── 批量打印分拣格条码弹窗 ───────────────────────────────────────────────────
+function BatchPrintDialog({
+  open,
+  bins,
+  onClose,
+}: {
+  open: boolean
+  bins: SortingBin[]
+  onClose: () => void
+}) {
+  const [selectedIds, setSelectedIds] = useState<number[]>([])
+
+  useEffect(() => {
+    if (open) setSelectedIds(bins.slice(0, 100).map((b) => b.id))
+  }, [open, bins])
+
+  const mut = useMutation({
+    mutationFn: () => printSortingBinLabelsApi(selectedIds),
+    onSuccess: (res) => {
+      if (!res) return
+      if (res.queuedCount === 0) {
+        toast.warning('未绑定可用标签打印机，请先在「设置 → 打印机管理」绑定')
+        return
+      }
+      triggerPrintPoll()
+      const fb = printQueueFeedback(res.dispatchHint)
+      if (res.unprintableCount > 0) {
+        toast.warning(`已提交 ${res.queuedCount} 个分拣格条码，${res.unprintableCount} 个因仓库未绑定打印机跳过`)
+      } else if (fb.level === 'warning') {
+        toast.warning(`已提交 ${res.queuedCount} 个分拣格条码（${fb.message}）`)
+      } else {
+        toast.success(`已提交 ${res.queuedCount} 个分拣格条码打印`)
+      }
+      onClose()
+    },
+    onError: (e: unknown) => toast.error(e instanceof Error ? e.message : '批量打印失败'),
+  })
+
+  const capped = bins.slice(0, 100)
+  const allSelected = capped.length > 0 && selectedIds.length === capped.length
+
+  function toggleOne(id: number) {
+    setSelectedIds((prev) => (prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]))
+  }
+
+  return (
+    <Dialog open={open} onOpenChange={(next) => { if (!next && !mut.isPending) onClose() }}>
+      <DialogContent className="fc-form-dialog max-w-2xl">
+        <DialogHeader description="按当前列表勾选需要贴格的分拣格，将生成 75×50mm Code128 条码供 PDA 分拣与复核扫码。">
+          <DialogTitle>批量打印分拣格条码</DialogTitle>
+        </DialogHeader>
+        <div className="fc-form-dialog-body space-y-3">
+          <div className="flex items-center justify-between text-sm">
+            <span className="text-muted-foreground">
+              已选 <span className="font-medium text-foreground tabular-nums">{selectedIds.length}</span> / {capped.length} 个
+              {bins.length > 100 ? '（单次最多 100 个，可先按仓库筛选）' : ''}
+            </span>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={mut.isPending || capped.length === 0}
+              onClick={() => setSelectedIds(allSelected ? [] : capped.map((b) => b.id))}
+            >
+              {allSelected ? '全部取消' : '全选'}
+            </Button>
+          </div>
+          {capped.length === 0 ? (
+            <p className="py-6 text-center text-sm text-muted-foreground">当前筛选下暂无可打印的分拣格</p>
+          ) : (
+            <div className="grid max-h-72 grid-cols-2 gap-2 overflow-y-auto rounded-lg border p-2 sm:grid-cols-4">
+              {capped.map((b) => {
+                const active = selectedIds.includes(b.id)
+                return (
+                  <Button
+                    key={b.id}
+                    type="button"
+                    size="sm"
+                    variant={active ? 'default' : 'outline'}
+                    aria-pressed={active}
+                    disabled={mut.isPending}
+                    className="h-auto min-h-8 justify-between py-1.5 font-mono"
+                    onClick={() => toggleOne(b.id)}
+                  >
+                    <span className="break-words">{b.code}</span>
+                    {b.warehouseName && <span className="ml-1 break-words text-xs opacity-75">{b.warehouseName}</span>}
+                  </Button>
+                )
+              })}
+            </div>
+          )}
+        </div>
+        <DialogFooter>
+          <Button variant="outline" onClick={onClose} disabled={mut.isPending}>取消</Button>
+          <Button loading={mut.isPending} disabled={selectedIds.length === 0 || mut.isPending} onClick={() => mut.mutate()}>
+            {mut.isPending ? '提交中…' : `确认打印（${selectedIds.length}）`}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  )
+}
+
 // ─── 主页面 ───────────────────────────────────────────────────────────────────
 export default function SortingBinsPage() {
   const { can } = usePermission()
@@ -120,6 +225,8 @@ function SortingBinsManagementPage({ notice }: { notice?: ReactNode }) {
   const [warehouseName, setWarehouseName] = useState('')
   const [queryOpen, setQueryOpen] = useState(false)
   const [batchOpen, setBatchOpen] = useState(false)
+  const [batchPrintOpen, setBatchPrintOpen] = useState(false)
+  const [loadedBins, setLoadedBins] = useState<SortingBin[]>([])
   const [releaseTarget, setReleaseTarget] = useState<SortingBin | null>(null)
   const [assignOpen, setAssignOpen] = useState(false)
   const [form, setForm] = useState({ code: '', warehouseId: '', remark: '', capacity: '' })
@@ -170,6 +277,22 @@ function SortingBinsManagementPage({ notice }: { notice?: ReactNode }) {
     onSuccess: () => { toast.success('分拣格已释放'); setReleaseTarget(null); invalidate() },
   })
 
+  const printLabelMut = useMutation({
+    mutationFn: (id: number) => printSortingBinLabelApi(id),
+    onSuccess: (d) => {
+      if (!d) return
+      if (!d.queued) {
+        toast.warning('未绑定打印机或离线')
+        return
+      }
+      triggerPrintPoll()
+      const fb = printQueueFeedback(d.dispatchHint)
+      if (fb.level === 'warning') toast.warning(fb.message)
+      else toast.success(fb.message)
+    },
+    onError: (e: unknown) => toast.error(e instanceof Error ? e.message : '打印失败'),
+  })
+
   const columns: TableColumn<SortingBin>[] = [
     { key: 'code',          title: '分拣格编号', width: 200,
       render: (v) => <span className="text-doc-code-strong">{v as string}</span> },
@@ -200,7 +323,11 @@ function SortingBinsManagementPage({ notice }: { notice?: ReactNode }) {
           keyword,
           status: statusFilter ? +statusFilter : undefined,
           warehouseId: warehouseFilter ?? undefined,
-        }).then(r => r ?? [])}
+        }).then((r) => {
+          const list = r ?? []
+          setLoadedBins(list)
+          return list
+        })}
         deleteApi={(id) => deleteSortingBinApi(id)}
         deleteMessage="确认删除该分拣格？"
         createLabel="新建分拣格"
@@ -217,6 +344,7 @@ function SortingBinsManagementPage({ notice }: { notice?: ReactNode }) {
             }).catch(e => toast.error((e as Error).message))}>导出 Excel</Button>
             <Button variant="outline" onClick={() => setQueryOpen(true)}>查询</Button>
             {can(PERMISSIONS.WAREHOUSE_TASK_ASSIGN) && <Button variant="outline" onClick={() => setAssignOpen(true)}>补分配分拣格</Button>}
+            {can(PERMISSIONS.SORTING_BIN_MANAGE) && <Button variant="outline" disabled={loadedBins.length === 0} onClick={() => setBatchPrintOpen(true)}>批量打印条码</Button>}
             {can(PERMISSIONS.SORTING_BIN_MANAGE) && <Button variant="outline" onClick={() => setBatchOpen(true)}>批量创建</Button>}
           </>
         }
@@ -229,17 +357,22 @@ function SortingBinsManagementPage({ notice }: { notice?: ReactNode }) {
               primaryVariant="outline"
               onPrimaryClick={() => setReleaseTarget(row)}
               items={[
+                { label: '打印条码', disabled: printLabelMut.isPending, onClick: () => printLabelMut.mutate(row.id) },
                 { label: '编辑', afterMenuClose: true, onClick: () => helpers.openEdit(row) },
                 { label: '删除', destructive: true, afterMenuClose: true, onClick: () => helpers.openDelete(row) },
               ]}
             />
           ) : (
             <TableActionsMenu
-              primaryLabel="编辑"
+              primaryLabel="打印条码"
               rowLabel={row.code}
               primaryVariant="outline"
-              onPrimaryClick={() => helpers.openEdit(row)}
-              items={[{ label: '删除', destructive: true, afterMenuClose: true, onClick: () => helpers.openDelete(row) }]}
+              primaryDisabled={printLabelMut.isPending}
+              onPrimaryClick={() => printLabelMut.mutate(row.id)}
+              items={[
+                { label: '编辑', afterMenuClose: true, onClick: () => helpers.openEdit(row) },
+                { label: '删除', destructive: true, afterMenuClose: true, onClick: () => helpers.openDelete(row) },
+              ]}
             />
           )
         )}
@@ -281,6 +414,10 @@ function SortingBinsManagementPage({ notice }: { notice?: ReactNode }) {
       />
 
       <BatchDialog open={batchOpen} onClose={() => setBatchOpen(false)} onSuccess={invalidate} />
+
+      {can(PERMISSIONS.SORTING_BIN_MANAGE) && (
+        <BatchPrintDialog open={batchPrintOpen} bins={loadedBins} onClose={() => setBatchPrintOpen(false)} />
+      )}
 
       {can(PERMISSIONS.WAREHOUSE_TASK_ASSIGN) && <AssignSortingBinDialog
         open={assignOpen}
