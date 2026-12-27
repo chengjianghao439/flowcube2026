@@ -162,7 +162,7 @@
 
 ## 2026-12-07 批次 3：未出库收货物流变更、单任务改单与 PDA 拣货报缺（`codex/fulfillment-batch1-credit-waybill`）
 
-- **未出库独立修改收货与物流信息（`PUT /api/sale/:id/delivery-info`）**：`sale.delivery-info.js` 允许状态 `1/2/3/6` 销售单在不改动客户、仓库、商品明细、单价与库存预占的前提下独立更新收货人/电话/地址、承运商、运费方式与快递产品；锁关联非作废 `logistics_waybills` 同步核对——已提交直连平台或取号中的运单返回 `409 DELIVERY_INFO_WAYBILL_SUBMITTED` 要求先在物流页作废，未提交运单同事务刷新快照（切为非直连时自动作废原未提交直连运单）。ERP 销售详情页新增「改收货/物流」弹窗，原明细改单继续保持 `headerReadOnly`。
+- **未出库独立修改收货与物流信息（`PUT /api/sale/:id/delivery-info`）**：`sale.delivery-info.js` 允许状态 `1/2/3/6` 销售单在不改动客户、仓库、商品明细、单价与库存预占的前提下独立更新收货人/电话/地址、承运商、运费方式与快递产品；锁关联非作废 `logistics_waybills` 同步核对——已提交直连平台或取号中的运单返回 `409 DELIVERY_INFO_WAYBILL_SUBMITTED`。取号中只能等待结果，结果不明须先核实，已提交的直连运单须确认快递平台已取消后按物流页原规则作废。菜单显示锁定，弹窗区分运单与箱贴、面单打印原因。未提交运单同事务刷新快照（切为非直连时自动作废原未提交直连运单）。ERP 销售详情页新增「改收货/物流」弹窗，原明细改单继续保持 `headerReadOnly`。
 - **多仓/分批订单单任务级执行期改单**。通过 `POST /api/sale/:id/adjustment-requests` 传 `targetTaskId`，按本页「执行期单任务改单的数量、金额与申请回放」核对。严禁削减已出库量（`SALE_ADJUSTMENT_BELOW_SHIPPED`），沿用三层吸收（未拣→拆箱→归还库位）与增额授信校验，仅挂起目标任务。
 - **PDA 拣货现场报缺/破损异常上报与处置闭环**：迁移 `321_warehouse_task_shortage_reports.sql` 新增 `warehouse_task_shortages` 表与 `warehouse_tasks.shortage_reported_at`；PDA 拣货页（`pda/task.tsx`）可上报实物短缺/破损/库位无货并挂起任务（阻断 `ready` / `ship` 推进，返回 `409 WAREHOUSE_TASK_SHORTAGE_PENDING`）及推送站内通知；销售/主管在 ERP 销售详情处置条一键「已补货恢复拣货（`resume`）」或「同意按实拣短发（`short_ship`，同步减量并精准释放缺口预占）」。回归接入 `npm run test:sale-order-contract` 与 `frontend/src/pages/pda/task.test.tsx`。
 

@@ -83,7 +83,7 @@ export default function DeliveryInfoDialog({ open, order, loading, onClose, onCo
         onEscapeKeyDown={(e) => { if (loading) e.preventDefault() }}
         className="fc-form-dialog max-h-[88dvh] w-[min(94vw,560px)] max-w-none"
       >
-        <DialogHeader description="可修改发货日期、承运商、运费方式及收货信息，不影响商品明细、单价、库存与预占；若已打印箱贴/面单或已提交直连运单，须先作废后再改。">
+        <DialogHeader description={locked ? '发货信息已锁定，请查看下方原因。' : '可修改发货日期、承运商、运费方式和收货信息，不影响商品明细、单价、库存与预占。'}>
           <DialogTitle className="flex items-center gap-2">
             <Truck className="h-5 w-5 text-primary" />
             修改发货与收货信息
@@ -93,7 +93,7 @@ export default function DeliveryInfoDialog({ open, order, loading, onClose, onCo
         <div className="fc-form-dialog-body">
           {locked && (
             <div role="alert" className="mb-3 rounded-md border border-warning/40 bg-warning/10 px-3 py-2 text-xs leading-5 text-warning-ink">
-              {order.deliveryInfoLockReason || '该订单已打印箱贴或运单，不能直接修改发货与物流信息；请先作废对应箱贴或运单后再改。'}
+              {order.deliveryInfoLockReason || '请核对物流运单、箱贴和面单状态。'}
             </div>
           )}
           <form id={FORM_ID} onSubmit={handleSubmit} className="desktop-entry-controls space-y-4 text-sm">

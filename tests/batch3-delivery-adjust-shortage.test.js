@@ -283,3 +283,75 @@ test('首发后改单按全部原行预算计算用信，未改单仓的金额�
   await historical.submit(3)
   assert.equal(historical.creditAmounts[0],undefined)
 })
+
+function deliveryFixture(status, printed, directRequest = null) {
+  const filename = path.join(ROOT, 'backend/src/modules/sale/sale.delivery-info.js')
+  const load = createRequire(filename)
+  const mod = { exports: {} }
+  const calls = []
+  const conn = {
+    async query(sql) {
+      calls.push(sql)
+      if (sql.includes('FROM sale_order_items')) return [[{ warehouse_id: 7 }]]
+      if (sql.includes('FROM logistics_waybills')) return [[{
+        id: 5, waybill_no: 'WB5', status, platform_code: 'sf', direct_request: directRequest,
+      }]]
+      if (sql.includes("j.ref_type = 'waybill'")) return [printed === 'waybill' ? [{ waybill_no: 'WB5' }] : []]
+      if (sql.includes("j.ref_type = 'package'")) return [printed === 'package' ? [{ barcode: 'PKG9' }] : []]
+      assert.fail(sql)
+    },
+    async beginTransaction() { calls.push('begin') },
+    async rollback() { calls.push('rollback') },
+    release() { calls.push('release') },
+  }
+  const mocks = {
+    '../../config/db': { pool: { getConnection: async () => conn } },
+    '../../utils/statusTransition': { lockStatusRow: async () => ({ id: 9, status: 3, warehouse_id: 7 }) },
+    '../../utils/operationRequest': { beginOperationRequest: async () => ({ replay: false }) },
+    '../logistics/shipping-products': {}, './sale.events': {},
+    '../document-activity/document-change-audit': {
+      captureSaleSnapshot: async () => ({}), normalizeReason: v => v,
+      assertChangeRequest: async () => null, bindChangeRequest: async () => {},
+    },
+  }
+  const resolve = key => {
+    if (Object.hasOwn(mocks, key)) return mocks[key]
+    assert.ok(['../../utils/AppError', '../../utils/warehouseScope', '../../constants/saleOrderStatus',
+      '../logistics/logistics.direct', './sale.contracts', '../../utils/backendTime'].includes(key), key)
+    return load(key)
+  }
+  vm.runInNewContext(fs.readFileSync(filename, 'utf8'), { module: mod, exports: mod.exports, require: resolve }, { filename })
+  return { conn, calls, ...mod.exports }
+}
+
+for (const [status, printed, request, reason] of [
+  [2, null, null, /WB5.*正在取号.*等待/],
+  ['2', null, '{}', /WB5.*正在取号.*等待/],
+  [3, null, null, /WB5.*快递平台.*作废/],
+  [6, null, null, /WB5.*核实.*作废/],
+  [4, null, '{}', /WB5.*快递平台.*作废/],
+  [1, 'waybill', null, /运单 WB5.*打印/],
+  [1, 'package', null, /箱贴 PKG9.*打印/],
+  [1, null, null, null],
+  [4, null, null, null],
+]) {
+  test('发货信息详情和修改按真实锁因提示 ' + [status, printed, request].join('/'), async () => {
+    const { conn, calls, getDeliveryInfoPrintLock, updateDeliveryInfo } = deliveryFixture(status, printed, request)
+    const result = await getDeliveryInfoPrintLock(conn, 9)
+    assert.equal(result.locked, Boolean(reason))
+    assert.ok(calls.every(sql => !sql.includes('FOR UPDATE')))
+    if (!reason) {
+      assert.equal(result.code, null)
+      assert.equal(result.reason, null)
+      return
+    }
+    assert.equal(result.code, printed ? 'DELIVERY_INFO_PRINT_LOCKED' : 'DELIVERY_INFO_WAYBILL_SUBMITTED')
+    assert.match(result.reason, reason)
+    if (Number(status) === 2) assert.doesNotMatch(result.reason, /作废|打印/)
+    await assert.rejects(updateDeliveryInfo(9, { scopeWarehouseIds: [7] }), {
+      statusCode: 409, code: result.code, message: result.reason,
+    })
+    assert.ok(calls.some(sql => sql.includes('FROM logistics_waybills') && sql.includes('FOR UPDATE')))
+    assert.deepEqual(calls.slice(-2), ['rollback', 'release'])
+  })
+}
