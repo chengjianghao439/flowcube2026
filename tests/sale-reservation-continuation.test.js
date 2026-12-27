@@ -113,6 +113,9 @@ function fixture({ receiptFingerprint = null, responseData = null, status = 3, q
     './sale.contracts': { getNetOrderAmount: (total, discount) => total - discount, saleOperationAction: (action, id) => `sale.${action}:${id}` },
     './sale.edit-baseline': require('../backend/src/modules/sale/sale.edit-baseline'),
     './sale.events': require('../backend/src/modules/sale/sale.events'),
+    './sale.items': require('../backend/src/modules/sale/sale.items'),
+    './sale.shipping-quantity': require('../backend/src/modules/sale/sale.shipping-quantity'),
+    '../../utils/cashMoney': require('../backend/src/utils/cashMoney'),
     '../inventory/inventory.service': { getAvailabilityByProducts: async () => { calls.push('availability'); return [] } },
   }
   const mod = { exports: {} }
@@ -474,4 +477,59 @@ test('普通释放回放先核范围和原依据，成功后同键可查，篡�
   assert.equal(old.fingerprint(), requests.creationFingerprint({
     action: 'sale.release', version: 1, orderId: 9, items: [[19, 2]], itemIds: [],
   }))
+})
+
+test('旧箱分仓和再次分仓保留首次报价来源，金额与录入规则独立守恒', async () => {
+  const split = async (rate, inherited) => {
+    const f = fixture({ status: 6, quantity: rate, reserved: 1, shipped: 0 })
+    Object.assign(f.item, { unit_price: 2.5, amount: rate * 2.5, dispatched_qty: 0,
+      entry_unit: inherited ? '个' : '箱', entry_qty: inherited ? rate : 1, conversion_rate: inherited ? 1 : rate,
+      split_price_origin: inherited ?? null })
+    f.order.total_amount = f.item.amount
+    const original = f.conn.query
+    let child
+    f.conn.query = async (sql, args) => {
+      if (sql.startsWith('UPDATE sale_order_items SET quantity = ')) {
+        const columns = sql.split(' SET ')[1].split(' WHERE ')[0].split(', ').map(pair => pair.split(' = ')[0])
+        assert.equal(columns.length + 2, args.length)
+        assert.deepEqual([...args].slice(-2), [19, 9])
+        columns.forEach((name, index) => { f.item[name] = args[index] })
+        return [{ affectedRows: 1 }]
+      }
+      if (sql.startsWith('INSERT INTO sale_order_items (')) {
+        const fields = sql.match(/\(([^)]+)\)/)[1].split(',')
+        assert.equal(args[0].length, 1)
+        assert.equal(fields.length, args[0][0].length)
+        child = { id: 20, reserved_qty: 0, ...Object.fromEntries(fields.map((name, i) => [name, args[0][0][i]])) }
+        return [{ insertId: 20 }]
+      }
+      if (sql.includes('SELECT * FROM sale_order_items') && sql.includes('id NOT IN')) return [[child]]
+      if (sql.includes('UPDATE sale_order_items SET reserved_qty = reserved_qty +') && args[1] === 20) {
+        child.reserved_qty += args[0]
+        return [{ affectedRows: 1 }]
+      }
+      return original(sql, args)
+    }
+    await f.svc.reserveStock(9, actor, [], { requestKey: 'split', scopeWarehouseIds: [2, 3],
+      splits: [{ sourceItemId: 19, warehouseId: 3, warehouseName: '第二合成仓', qty: 1 }] })
+    assert.ok(f.calls.includes('commit'))
+    assert.equal(f.reserves.length, 1)
+    assert.equal(f.item.quantity, rate - 1)
+    assert.equal(child.quantity, 1)
+    assert.equal(child.reserved_qty, 1)
+    assert.equal(f.item.amount + child.amount, rate * 2.5)
+    assert.equal(f.item.unit_price, 2.5)
+    assert.equal(child.unit_price, 2.5)
+    assert.equal(child.entry_unit, rate === 10 ? '箱' : '个')
+    assert.equal(child.entry_qty, rate === 10 ? 0.1 : 1)
+    assert.equal(f.item.entry_unit, child.entry_unit)
+    assert.equal(f.item.conversion_rate, rate === 10 ? 10 : 1)
+    assert.ok(f.item.split_price_origin)
+    assert.deepEqual(JSON.parse(child.split_price_origin), JSON.parse(f.item.split_price_origin))
+    return JSON.parse(child.split_price_origin)
+  }
+  const root = await split(12)
+  assert.deepEqual(root, { sourceItemId: 19, unit: '个', entryUnit: '箱', quantity: 12, entryQty: 1, conversionRate: 12 })
+  assert.deepEqual(await split(11, root), root)
+  assert.equal((await split(10)).conversionRate, 10)
 })

@@ -91,3 +91,37 @@ test('销售派发及出库回写只调用同连接的领域命令', () => {
     }
   }
 })
+
+test('同商品多仓独立报价、仅改数量、原价换仓与真正改价', () => {
+  const { splitPriceOrigin } = require('../backend/src/modules/sale/sale.shipping-quantity')
+  const old = { id: 9, product_id: 1, warehouse_id: 2, unit: '件', entry_unit: '箱', quantity: 12, entry_qty: 1,
+    conversion_rate: 12, unit_price: 2.5, amount: 30 }
+  const origin = splitPriceOrigin(old)
+  const converted = { ...old, entry_unit: '件', quantity: 11, entry_qty: 11, conversion_rate: 1, amount: 27.5, split_price_origin: JSON.parse(origin) }
+  const direct = { ...converted, id: 10, warehouse_id: 3, split_price_origin: null }
+  const line = { ...base, unit: '件', entryUnit: '件', quantity: 11, unitPrice: 2.5, splitPriceOrigin: null }
+  const result = normalizeFixedSaleItems([line, { ...line, warehouseId: 3 }, { ...line, warehouseId: 4 }], [converted, direct])
+  assert.deepEqual(result.map(row => row.splitPriceOrigin), [origin, null, null])
+  assert.equal(normalizeFixedSaleItems([{ ...line, quantity: 7 }], [converted])[0].splitPriceOrigin, origin)
+  assert.equal(normalizeFixedSaleItems([{ ...line, warehouseId: 4 }], [converted])[0].splitPriceOrigin, origin)
+  assert.equal(normalizeFixedSaleItems([{ ...line, unitPrice: 2.5001 }], [converted])[0].splitPriceOrigin, null)
+  assert.equal(normalizeFixedSaleItems([{ ...line, splitPriceOrigin: origin }])[0].splitPriceOrigin, null)
+  assert.equal(splitPriceOrigin(direct), null)
+  assert.equal(splitPriceOrigin({ ...direct, entry_unit: null, entry_qty: null }), null)
+  assert.ok(splitPriceOrigin({ ...direct, entry_unit: '箱' }))
+  assert.ok(splitPriceOrigin({ ...direct, conversion_rate: 2 }))
+  assert.ok(splitPriceOrigin({ ...direct, entry_qty: 1 }))
+})
+
+test('同一商品多仓换仓按原报价分别保留来源，同价独立行优先已有仓', () => {
+  const saved = [2, 3, 4].map((warehouse_id, i) => ({
+    id: i + 10, product_id: 1, warehouse_id, unit: '件', entry_unit: '件', conversion_rate: 1, entry_qty: 6,
+    quantity: 6, unit_price: i === 1 ? 1.2234 : 1.2235, split_price_origin: i === 2 ? null : { sourceItemId: i + 10 },
+  }))
+  const inputs = [[5, 1.2234], [4, 1.2235], [6, 1.2235], [7, 1.2233]].map(([warehouseId, unitPrice]) => ({
+    ...base, warehouseId, unitPrice, unit: '件', entryUnit: '件', quantity: 5,
+  }))
+  const result = normalizeFixedSaleItems(inputs, saved)
+  assert.deepEqual(result.map(item => JSON.parse(item.splitPriceOrigin)?.sourceItemId ?? null), [11, null, 10, null])
+  assert.deepEqual(result.map(item => item.unitPrice), inputs.map(item => item.unitPrice))
+})

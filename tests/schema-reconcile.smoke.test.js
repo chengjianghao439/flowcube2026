@@ -222,3 +222,41 @@ test('手工账款与其他出库的往来引用可保留历史有符号数和�
     } finally { await conn.end() }
   }
 })
+
+test('分仓价格来源只新增可空 JSON，不回填旧行，遇到同名异义字段应停止', async () => {
+  const mysql = require('../backend/node_modules/mysql2/promise')
+  const conn = await mysql.createConnection({ ...validateTestEnvironment(), multipleStatements: true })
+  const name = 'sale_order_items_' + require('node:crypto').randomBytes(5).toString('hex')
+  let created = false
+  try {
+    const note = '分仓前非直接报价的原录入依据，仅供历史价排除'
+    const shape = async table => {
+      const [rows] = await conn.query(
+        `SELECT DATA_TYPE ty,IS_NULLABLE n,COLUMN_DEFAULT d,COLUMN_COMMENT note,EXTRA e
+           FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=? AND COLUMN_NAME='split_price_origin'`,
+        [table])
+      return rows
+    }
+    const expected = [{ ty: 'json', n: 'YES', d: null, note, e: '' }]
+    assert.deepEqual(await shape('sale_order_items'), expected)
+    const migration = require('node:fs').readFileSync(path.resolve(__dirname, '../backend/src/database/361_sale_item_split_price_origin.sql'), 'utf8')
+    const fixture = migration.replace(/\bsale_order_items\b/g, name)
+    assert.doesNotMatch(fixture, /\bsale_order_items\b/)
+    await conn.query('CREATE TABLE ?? (id INT PRIMARY KEY, amount DECIMAL(10,2)) ENGINE=InnoDB', [name])
+    created = true
+    await conn.query('INSERT INTO ?? VALUES (1, 12.34)', [name])
+    await conn.query(fixture)
+    assert.deepEqual(await shape(name), expected)
+    await conn.query(`INSERT INTO ?? VALUES (2, 15.00, JSON_OBJECT('sourceItemId', 1))`, [name])
+    await conn.query(fixture)
+    const [rows] = await conn.query(`SELECT id, amount, split_price_origin->>'$.sourceItemId' sourceId FROM ?? ORDER BY id`, [name])
+    assert.deepEqual(rows.map(r => [r.id, Number(r.amount), r.sourceId]), [[1, 12.34, null], [2, 15, '1']])
+    await conn.query("ALTER TABLE ?? MODIFY split_price_origin JSON NULL COMMENT '自定义用途'", [name])
+    await assert.rejects(conn.query(fixture), /__flowcube_check_sale_split_price_origin__/)
+    assert.equal((await shape(name))[0].note, '自定义用途')
+  } finally {
+    try {
+      if (created) await conn.query('DROP TABLE ??', [name])
+    } finally { await conn.end() }
+  }
+})

@@ -26,7 +26,7 @@ const { lockExpectedPurchaseOrders, rebindExpectedBindingWithinTx } = require('.
 const { getAvailabilityByProducts } = require('../inventory/inventory.service')
 const { generateDailyCode } = require('../../utils/codeGenerator')
 const { round2 } = require('../../utils/unitConversion')  // 金额仍保留原精度
-const { normalizeFixedSaleItems, originalSaleItems, legacyPreviewGroups } = require('./sale.shipping-quantity')
+const { normalizeFixedSaleItems, originalSaleItems, legacyPreviewGroups, splitPriceOrigin } = require('./sale.shipping-quantity')
 const { assertQtyPrecision, loadQtyPolicies } = require('../../utils/qtyPrecision')  // 商品级数量精度开关（迁移 254）
 const { lockStatusRow, compareAndSetStatus } = require('../../utils/statusTransition')
 const { getSaleCreditExposure } = require('../../utils/creditExposure')
@@ -992,6 +992,7 @@ async function reserveStock(id, operator, items = [], { splits = [], scopeWareho
       }
       for (const [sourceId, children] of splitsBySource.entries()) {
         const sourceRow = itemById.get(sourceId)
+        const quoteOrigin = splitPriceOrigin(sourceRow)
         const origCents = storedCashCents(sourceRow.amount, `商品「${sourceRow.product_name}」原金额`)
         const origQtyUnits = BigInt(Math.round(Number(sourceRow.quantity) * 100))
         let allocatedCents = 0n
@@ -1011,6 +1012,7 @@ async function reserveStock(id, operator, items = [], { splits = [], scopeWareho
             productName: sourceRow.product_name,
             unit: sourceRow.unit,
             entryUnit: entry.entryUnit,
+            splitPriceOrigin: quoteOrigin,
             articleNumber: sourceRow.article_number || null,
             spec: sourceRow.spec || null,
             color: sourceRow.color || null,
@@ -1027,8 +1029,8 @@ async function reserveStock(id, operator, items = [], { splits = [], scopeWareho
         const parentEntry = resolveEntry(sourceRow, remainQty)
         const parentAmount = cashNumber(origCents - allocatedCents)
         await conn.query(
-          'UPDATE sale_order_items SET quantity = ?, entry_unit = ?, entry_qty = ?, conversion_rate = ?, amount = ? WHERE id = ? AND order_id = ?',
-          [remainQty, parentEntry.entryUnit, parentEntry.entryQty, parentEntry.conversionRate, parentAmount, sourceId, id],
+          'UPDATE sale_order_items SET quantity = ?, entry_unit = ?, entry_qty = ?, conversion_rate = ?, amount = ?, split_price_origin = ? WHERE id = ? AND order_id = ?',
+          [remainQty, parentEntry.entryUnit, parentEntry.entryQty, parentEntry.conversionRate, parentAmount, quoteOrigin, sourceId, id],
         )
       }
       await insertSaleItems(conn, id, orderRow.warehouse_id, orderRow.warehouse_name, toInsert)

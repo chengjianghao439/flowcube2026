@@ -57,3 +57,84 @@ test('the draft unit contract detects removal of the actual duplicate-row unit a
  const f=fixture({retained:false,unit:'组',quantity:1,amount:10});await m.exports.save(f.conn,1,2,f.resolved)
  assert.throws(()=>assert.equal(f.record.unit,'组'),{code:'ERR_ASSERTION'});assert.equal(f.record.unit,'件')
 })
+
+test('首次转套单只排除继承的原普通行，保留相同商品的独立普通报价', async () => {
+  const old = { ...original, unit: '件', entry_unit: '件', entry_qty: 6, conversion_rate: 1, unit_price: 2.5, amount: 15,
+    split_price_origin: { sourceItemId: 15, unit: '件', entryUnit: '箱', entryQty: 1, conversionRate: 12, quantity: 12 } }
+  const f = fixture({ old, retained: false, amount: 15 })
+  const source = { ...f.resolved.groups[0], priceSource: 'manual', lineKey: 'ordinary:7', unitPrice: 2.5 }
+  f.resolved.groups = [source, { ...source, lineKey: 'independent' }]
+  const query = f.conn.query
+  f.conn.query = async (sql, args) => {
+    if (sql.startsWith('SELECT id,line_key')) return [[{ id: 31, line_key: 'ordinary:7' }, { id: 32, line_key: 'independent' }]]
+    return query(sql, args)
+  }
+  await save(f.conn, 1, 1, f.resolved)
+  const groups = f.writes.find(c => c.sql.startsWith('INSERT INTO sale_commercial_groups')).args[0]
+  assert.equal(JSON.parse(groups[0].at(-1)).splitPriceConverted, true)
+  assert.equal(JSON.parse(groups[1].at(-1)).splitPriceConverted, undefined)
+})
+
+function testResolver() {
+  const filename = path.join(path.dirname(file), 'sale.commercial-resolver.js')
+  const mod = { exports: {} }
+  vm.runInNewContext(fs.readFileSync(filename, 'utf8'), { module: mod, require: name =>
+    name === '../kits/kits.service' ? { loadVersions: async (_, ids) => { assert.equal(ids.length, 0); return new Map() } } : real(name) }, { filename })
+  return mod.exports.resolve
+}
+
+function convertedGroupFixture() {
+  const old = { ...original, unit: '件', entry_unit: '件', entry_qty: 6, conversion_rate: 1, unit_price: '2.49999999', amount: 15,
+    split_price_origin: { sourceItemId: 15, unit: '件', entryUnit: '箱', entryQty: 1, conversionRate: 12, quantity: 12 } }
+  const f = fixture({ old, retained: false, amount: 15 })
+  const query = f.conn.query
+  f.conn.query = async (sql, args) => {
+    if (sql.includes(' FROM sale_customers ')) return [[{ id: 1, name: '测试客户', is_active: 1, price_level: 'A' }]]
+    if (sql.includes(' FROM inventory_warehouses ')) return [args[0].map(id => ({ id, name: '仓' + id, is_active: 1 }))]
+    if (sql.includes(' FROM product_items ')) return [args[0].map(id => ({ id, code: 'P' + id, name: '货' + id, unit: '件', is_active: 1, allow_decimal_qty: 0, sale_price_a: 2.5 }))]
+    if (sql.startsWith('SELECT id,product_id')) return [[{ id: 7, product_id: 11, warehouse_id: 2 }, { id: 8, product_id: 11, warehouse_id: 3 }]]
+    if (sql.startsWith('SELECT id,line_key')) return [[{ id: 31, line_key: 'ordinary:7' }, { id: 32, line_key: 'independent' }]]
+    return query(sql, args)
+  }
+  const line = { kind: 'ordinary', lineKey: 'ordinary:7', productId: 11, warehouseId: 2, priceSource: 'manual', entryUnit: '件', quantity: 6, unitPrice: 2.5 }
+  const resolve = testResolver()
+  const run = (inputs, prior = []) => resolve(f.conn, { customerId: 1, warehouseId: 2, commercialGroups: inputs }, prior)
+  return { ...f, line, run }
+}
+
+test('原分仓行在首次转为混合单时已换仓，仍保留来源且不污染同商品同价的独立普通组', async () => {
+  const f = convertedGroupFixture()
+  const result = await f.run([{ ...f.line, warehouseId: 3 }, { ...f.line, lineKey: 'independent' }])
+  assert.equal(result.total, 30)
+  await save(f.conn, 1, 1, result)
+  const groups = f.writes.find(c => c.sql.startsWith('INSERT INTO sale_commercial_groups')).args[0]
+  assert.equal(JSON.parse(groups[0].at(-1)).splitPriceConverted, true)
+  assert.equal(JSON.parse(groups[1].at(-1)).splitPriceConverted, undefined)
+  const components = f.writes.find(c => c.sql.startsWith('INSERT INTO sale_commercial_components')).args[0]
+  assert.equal(components[0][1], 8)
+  assert.equal(components[1][1], 7)
+})
+
+for (const [label, change, marked, retained] of [
+  ['仅减量', { quantity: 5 }, true, true],
+  ['再次增量', { quantity: 7 }, true, false],
+  ['再次换仓', { warehouseId: 3 }, true, false],
+  ['实际改价', { unitPrice: 2.5001 }, false, false],
+  ['切换为现价', { priceSource: 'default', unitPrice: undefined }, false, false],
+  ['复用行号但更换商品', { productId: 12 }, false, false],
+  ['新增加独立普通组', { lineKey: 'independent' }, false, false],
+]) test('成套单重算后分仓价格来源范围 ' + label, async () => {
+  const f = convertedGroupFixture()
+  const source = (await f.run([f.line])).groups[0]
+  source.metadata.splitPriceConverted = true
+  source.id = 31
+  const result = await f.run([{ ...f.line, ...change }], [source])
+  const g = result.groups[0]
+  assert.equal(!!g.retained, retained)
+  assert.equal(g.metadata.splitPriceConverted, marked || undefined)
+  assert.equal(g.unitPrice, change.unitPrice ?? 2.5)
+  assert.equal(result.total, (change.quantity ?? 6) * 2.5)
+  assert.equal(result.items[0].quantity, change.quantity ?? 6)
+  assert.equal(result.items[0].conversionRate, 1)
+  assert.equal(result.items[0].warehouseId, change.warehouseId ?? 2)
+})

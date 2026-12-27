@@ -20,7 +20,7 @@ const { partialReleaseByProduct } = require('../../engine/reservationEngine')
 const { lockStockDimensions } = require('../../engine/containerEngine')
 const { generateDailyCode } = require('../../utils/codeGenerator')
 const { round2 } = require('../../utils/unitConversion')
-const { normalizeFixedSaleItems, originalSaleItems } = require('./sale.shipping-quantity')
+const { normalizeFixedSaleItems, originalSaleItems, sameSplitPrice } = require('./sale.shipping-quantity')
 const { assertFrozenAdjustment, CASH_POLICY } = require('./sale.ordinary-return-money')
 const { projectedAmounts } = require('./sale.frozen-amounts')
 const { lockStatusRow, compareAndSetStatus } = require('../../utils/statusTransition')
@@ -221,12 +221,12 @@ async function adjustReservedWithinTransaction(conn, {
         id, whId, whName, item.productId, item.productCode, item.productName,
         item.unit, item.entryUnit, item.articleNumber || null, item.spec || null, item.color || null,
         item.quantity, item.entryQty, item.conversionRate, item.unitPrice, item.amount, item.remark || null,
-        item.allowDecimalQtySnapshot, reservedQty, 0,
+        item.allowDecimalQtySnapshot, reservedQty, 0, item.splitPriceOrigin ?? null,
       ]
     })
     if (insertRows.length) {
       await conn.query(
-        'INSERT INTO sale_order_items (order_id,warehouse_id,warehouse_name,product_id,product_code,product_name,unit,entry_unit,article_number,spec,color,quantity,entry_qty,conversion_rate,unit_price,amount,remark,allow_decimal_qty_snapshot,reserved_qty,dispatched_qty) VALUES ?',
+        'INSERT INTO sale_order_items (order_id,warehouse_id,warehouse_name,product_id,product_code,product_name,unit,entry_unit,article_number,spec,color,quantity,entry_qty,conversion_rate,unit_price,amount,remark,allow_decimal_qty_snapshot,reserved_qty,dispatched_qty,split_price_origin) VALUES ?',
         [insertRows],
       )
     }
@@ -482,6 +482,13 @@ async function adjustSingleTaskWithinTransaction(conn, {
         WHERE order_id = ? AND id IN (?)`,
       [...qtyParams, ...entryParams, ...priceParams, ...amountParams, ...dispParams, ...dispFlagParams, ...remarkParams, id, ids],
     )
+  }
+  // 任务内同一行改数量仍沿用原报价。实际改价才可作为新的普通报价。
+  const prices = new Map(nextTaskWhUpdates.map(update => [update.id, update.unitPrice]))
+  const repriced = saleItemRows.filter(row => row.split_price_origin != null && prices.has(Number(row.id))
+    && !sameSplitPrice(row, prices.get(Number(row.id)))).map(row => Number(row.id))
+  if (repriced.length) {
+    await conn.query('UPDATE sale_order_items SET split_price_origin=NULL WHERE order_id=? AND id IN (?)', [id, repriced])
   }
   if (nextTaskWhInserts.length) {
     await conn.query(
@@ -848,10 +855,10 @@ async function executeAdjustmentWithConn(conn, id, input, helpers, { ownsTransac
       id, keptWarehouseId, keptWarehouseName, item.productId, item.productCode, item.productName,
       item.unit, item.entryUnit, item.articleNumber || null, item.spec || null, item.color || null,
       item.quantity, item.entryQty, item.conversionRate, item.unitPrice, item.amount, item.remark || null,
-      item.allowDecimalQtySnapshot, 1, item.quantity, item.quantity,
+      item.allowDecimalQtySnapshot, 1, item.quantity, item.quantity, item.splitPriceOrigin ?? null,
     ])
     await conn.query(
-      'INSERT INTO sale_order_items (order_id,warehouse_id,warehouse_name,product_id,product_code,product_name,unit,entry_unit,article_number,spec,color,quantity,entry_qty,conversion_rate,unit_price,amount,remark,allow_decimal_qty_snapshot,dispatched,reserved_qty,dispatched_qty) VALUES ?',
+      'INSERT INTO sale_order_items (order_id,warehouse_id,warehouse_name,product_id,product_code,product_name,unit,entry_unit,article_number,spec,color,quantity,entry_qty,conversion_rate,unit_price,amount,remark,allow_decimal_qty_snapshot,dispatched,reserved_qty,dispatched_qty,split_price_origin) VALUES ?',
       [itemRows],
     )
   }

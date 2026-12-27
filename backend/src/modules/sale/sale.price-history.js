@@ -74,10 +74,12 @@ async function findCustomerPriceHistory({ customerId, productId, limit = 3, scop
         AND CAST(TRIM(soi.unit) AS BINARY) = CAST(TRIM(p.unit) AS BINARY)
         AND (
           (so.commercial_model IS NULL
+            AND soi.split_price_origin IS NULL
             AND COALESCE(soi.conversion_rate, 1) = 1
             AND COALESCE(soi.entry_qty, soi.quantity) = soi.quantity
             AND CAST(TRIM(COALESCE(soi.entry_unit, soi.unit)) AS BINARY) = CAST(TRIM(p.unit) AS BINARY))
           OR (g.id IS NOT NULL AND c.base_qty = 1
+            AND g.metadata_json->'$.splitPriceConverted' IS NULL
             AND CAST(TRIM(c.unit) AS BINARY) = CAST(TRIM(p.unit) AS BINARY)
             AND CAST(TRIM(g.metadata_json->>'$.entry.entryUnit') AS BINARY) = CAST(TRIM(p.unit) AS BINARY)
             AND g.metadata_json->'$.entry.conversionRate' = 1)

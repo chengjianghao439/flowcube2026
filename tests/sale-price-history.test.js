@@ -66,3 +66,15 @@ test('带仓库范围查询排除草稿与已取消单据，并按最近成交�
     { orderId: 9, orderNo: 'SL20261120001', orderDate: '2026-11-20', unitPrice: 120, quantity: 5, unit: '件' },
   ])
 })
+
+test('分仓折算价分别按普通行与商业普通组排除，排在历史价截取之前', async () => {
+  const db = { query: async (sql, params) => {
+    const beforeLimit = sql.split('ORDER BY')[0]
+    assert.match(beforeLimit, /so\.commercial_model IS NULL\s+AND soi\.split_price_origin IS NULL/)
+    assert.match(beforeLimit, /g\.id IS NOT NULL[\s\S]+g\.metadata_json->'\$\.splitPriceConverted' IS NULL/)
+    assert.ok(sql.includes('LIMIT ?'))
+    assert.equal(params.at(-1), 3)
+    return [[]]
+  } }
+  assert.deepEqual(await findCustomerPriceHistory({ customerId: 1, productId: 2 }, db), [])
+})
