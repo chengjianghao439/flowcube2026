@@ -18,17 +18,46 @@ const { assertQtyPrecision } = require('../backend/src/utils/qtyPrecision')
 const file = path.resolve(__dirname, '../backend/src/modules/sale/sale.service.js')
 const source = () => fs.readFileSync(file, 'utf8')
 
-function fixture({ status = 3, quantity = 10, reserved = 4, shipped = 4, ledger, allowDecimal = 0, pending = false, fault = false, replay = false, creditLimit = null, creditUsed = 0, frozenNet = null, code = source() } = {}) {
+// 使用真实内容摘要和主键绑定器，仅模拟持久化的 SQL 行。
+function loadReceiptModule(relative, mocks) {
+  const filename = path.resolve(__dirname, '../backend/src', relative)
+  const mod = { exports: {} }
+  vm.runInNewContext(fs.readFileSync(filename, 'utf8'), { module: mod, require: name => {
+    assert.ok(Object.hasOwn(mocks, name), name)
+    return mocks[name]
+  } }, { filename })
+  return mod.exports
+}
+const requests = loadReceiptModule('utils/operationRequest.js', {
+  'node:crypto': require('node:crypto'), './AppError': AppError, '../config/db': {}, './runtimeLifecycle': {},
+})
+const changeAudit = loadReceiptModule('modules/document-activity/document-change-audit.js', {
+  'node:crypto': require('node:crypto'), '../../utils/AppError': AppError, '../../utils/operationRequest': requests,
+})
+
+function fixture({ receiptFingerprint = null, responseData = null, status = 3, quantity = 10, reserved = 4, shipped = 4, ledger, allowDecimal = 0, pending = false, fault = false, replay = false, creditLimit = null, creditUsed = 0, frozenNet = null, code = source() } = {}) {
   const order = { id: 9, order_no: '合成续量单', status, customer_id: 5, warehouse_id: 2, total_amount: 200, discount_amount: 0 }
   const item = { id: 19, order_id: 9, product_id: 7, product_name: '合成商品', warehouse_id: 2, unit: '个', quantity, reserved_qty: reserved, dispatched_qty: reserved, shipped_qty: shipped }
   const calls = [], reserves = [], events = []
+  let fingerprint = receiptFingerprint
   const initial = JSON.stringify({ order, item })
   const conn = {
     async beginTransaction() { calls.push('begin') },
-    async rollback() { calls.push('rollback'); const old = JSON.parse(initial); Object.assign(order, old.order); Object.assign(item, old.item) },
+    async rollback() { calls.push('rollback'); fingerprint = receiptFingerprint; const old = JSON.parse(initial); Object.assign(order, old.order); Object.assign(item, old.item) },
     release() { calls.push('release') },
     async query(sql, params = []) {
       calls.push(sql)
+      if (sql === 'SELECT id,request_fingerprint FROM operation_requests WHERE id=? FOR SHARE') {
+        assert.deepEqual([...params], [1])
+        return [[{ id: 1, request_fingerprint: fingerprint }]]
+      }
+      if (sql === 'UPDATE operation_requests SET request_fingerprint=? WHERE id=?') {
+        assert.equal(params[1], 1)
+        assert.match(params[0], /^[a-f0-9]{16}$/)
+        fingerprint = params[0]
+        return [{ affectedRows: 1 }]
+      }
+      if (sql === 'SELECT payload_json FROM document_operation_events WHERE business_event_key=?') return [[]]
       if (sql.includes('FROM product_items')) return [[{ id: 7, name: item.product_name, allow_decimal_qty: allowDecimal }]]
       if (sql.includes('FROM sale_orders') && sql.startsWith('SELECT')) return [[order]]
       if (sql.includes('FROM sale_ordinary_return_bases')) {
@@ -73,7 +102,8 @@ function fixture({ status = 3, quantity = 10, reserved = 4, shipped = 4, ledger,
     '../../constants/settlementType': require('../backend/src/constants/settlementType'),
     '../../utils/creditExposure': { getSaleCreditExposure: async (_conn, customerId, orderId, nominalNet) => { assert.equal(customerId, 5); assert.equal(orderId, 9); return { used: creditUsed, thisAmount: frozenNet ?? nominalNet } }, hasCreditOverridePermission: async () => false },
     '../credit-overrides/credit-overrides.service': { hasApprovedOverride: async () => null },
-    '../../utils/operationRequest': { beginOperationRequest: async () => { calls.push('key'); return { enabled: true, id: 1, replay, responseData: null } }, completeOperationRequest: async () => { calls.push('receipt'); if (fault) throw new Error('合成回执写失败') } },
+    '../document-activity/document-change-audit': changeAudit,
+    '../../utils/operationRequest': { creationFingerprint: requests.creationFingerprint, beginOperationRequest: async () => { calls.push('key'); return { enabled: true, id: 1, replay, responseData } }, completeOperationRequest: async () => { calls.push('receipt'); if (fault) throw new Error('合成回执写失败') } },
     '../../utils/expectedStock': { lockExpectedPurchaseOrders: async () => calls.push('PO-X') },
     '../../engine/containerEngine': { getStockProjection: async () => ({ available: 10 }) },
     '../../engine/reservationEngine': {
@@ -87,7 +117,7 @@ function fixture({ status = 3, quantity = 10, reserved = 4, shipped = 4, ledger,
   }
   const mod = { exports: {} }
   vm.runInNewContext(code, { module: mod, require: name => mocks[name] || {} }, { filename: file })
-  return { svc: mod.exports, order, item, conn, calls, reserves, events }
+  return { svc: mod.exports, order, item, conn, calls, reserves, events, fingerprint: () => fingerprint }
 }
 const actor = { userId: 1, roleId: 5 }
 const options = { requestKey: 'original-synthetic-key', scopeWarehouseIds: [2, 3] }
@@ -308,4 +338,84 @@ test('执行中减量后的补占预检和实占均按冻结金额，原折扣�
   assert.equal(credit.overAmount,0.10)
   await assert.rejects(reserve(f),{code:'CREDIT_LIMIT_EXCEEDED'})
   assert.equal(f.reserves.length,0)
+})
+
+test('普通占库只在成功事务留下摘要，原键同内容跨阶段重放，改正文拒绝', async () => {
+  const first = fixture()
+  await reserve(first)
+  const saved = first.fingerprint()
+  assert.match(saved, /^[a-f0-9]{16}$/)
+  const seen = { replay: true, receiptFingerprint: saved, responseData: { reservationEventId: 11 }, status: 4, pending: true }
+  const replay = fixture(seen)
+  await replay.svc.reserveStock(9, actor, [{ id: 19, warehouseId: 2, warehouseName: '名称改变', qty: 6 }], options)
+  assert.equal(replay.fingerprint(), saved)
+  assert.equal(replay.reserves.length, 0)
+  assert.ok(!replay.calls.some(sql => sql.includes('FROM sale_customers') || sql.startsWith('UPDATE operation_requests')))
+  for (const [items, changes] of [
+    [[], {}],
+    [[{ id: 19, warehouseId: 2, qty: 5 }], {}],
+    [[{ id: 20, warehouseId: 2, qty: 6 }], {}],
+    [[{ id: 19, warehouseId: 3, qty: 6 }], {}],
+    [[{ id: 19, warehouseId: 2, qty: 6 }], { expectedReservationEventId: 7 }],
+    [[{ id: 19, warehouseId: 2, qty: 6 }], { expectedReserveFingerprint: 'f'.repeat(64) }],
+    [[{ id: 19, warehouseId: 2, qty: 6 }], { splits: [{ sourceItemId: 19, warehouseId: 3, qty: 1 }] }],
+  ]) {
+    const f = fixture(seen)
+    await assert.rejects(f.svc.reserveStock(9, actor, items, { ...options, ...changes }), { statusCode: 409, code: 'CHANGE_REQUEST_CONFLICT' })
+    assert.equal(f.fingerprint(), saved)
+    assert.equal(f.reserves.length, 0)
+    assert.ok(!f.calls.includes('commit'))
+  }
+  const failed = fixture({ fault: true })
+  await assert.rejects(reserve(failed), /合成回执写失败/)
+  assert.equal(failed.fingerprint(), null)
+})
+
+test('按原行量与有序分仓核对原键，拒绝只改拆出量、来源、目标、顺序及省略拆行', async () => {
+  const items = [{ id: 19, warehouseId: 2, qty: 1 }, { id: 20, warehouseId: 2, qty: 1 }]
+  const splits = [{ sourceItemId: 19, warehouseId: 3, qty: 2 }, { sourceItemId: 19, warehouseId: 4, qty: 1 }]
+  const receiptFingerprint = requests.creationFingerprint({
+    action: 'sale.reserve', version: 1, orderId: 9, items: [[19, 2, 1], [20, 2, 1]], splits: [[19, 3, 2], [19, 4, 1]],
+    expectedReserveFingerprint: null, expectedReservationEventId: null,
+  })
+  const seen = { replay: true, receiptFingerprint, responseData: { reservationEventId: 11 }, status: 4 }
+  const apply = (f, parts, rows = items) => f.svc.reserveStock(9, actor, rows, { ...options, scopeWarehouseIds: [2, 3, 4], splits: parts })
+  await apply(fixture(seen), splits, items.slice().reverse())
+  for (const parts of [
+    [], splits.slice().reverse(), splits.slice(1), [{ ...splits[0], qty: 3 }, splits[1]],
+    [{ ...splits[0], sourceItemId: 20 }, splits[1]], [{ ...splits[0], warehouseId: 2 }, splits[1]],
+  ]) {
+    const f = fixture(seen)
+    await assert.rejects(apply(f, parts), { statusCode: 409, code: 'CHANGE_REQUEST_CONFLICT' })
+    assert.equal(f.reserves.length, 0)
+    assert.equal(f.fingerprint(), receiptFingerprint)
+  }
+  await assert.rejects(apply(fixture(seen), splits, []), { code: 'CHANGE_REQUEST_CONFLICT' })
+  for (const legacy of [false, true]) {
+    const f = fixture(legacy ? { replay: true } : seen)
+    await assert.rejects(f.svc.reserveStock(9, actor, items, { ...options, splits }), { code: 'WAREHOUSE_SCOPE_DENIED' })
+    assert.ok(!f.calls.includes('key'))
+  }
+})
+
+test('无摘要旧回执保持原样，套单空正文重放及原释放批次保留各自契约', async () => {
+  for (const responseData of [null, { reservationEventId: 11 }]) {
+    const f = fixture({ replay: true, status: 4, responseData })
+    await f.svc.reserveStock(9, actor, [], options)
+    assert.equal(f.fingerprint(), null)
+    assert.ok(!f.calls.some(sql => sql.startsWith('UPDATE operation_requests')))
+  }
+  const kit = fixture({ replay: true, status: 4, responseData: { reservationEventId: 11 } })
+  kit.order.commercial_model = 'kit-v1'
+  const marker = { ...options, commercialModel: 'kit-v1', expectedRevision: 1 }
+  const splits = [{ sourceItemId: 19, warehouseId: 3, qty: 1 }]
+  await kit.svc.reserveStock(9, actor, [], marker)
+  kit.order.commercial_model = 'kit-v1'
+  await assert.rejects(kit.svc.reserveStock(9, actor, [], { ...marker, splits }), { code: 'RESERVE_SPLIT_NOT_ALLOWED' })
+  const ack = { releaseEventId: 8, reservationEventId: 11, reserved: [{ itemId: 19, warehouseId: 2, qty: 3, unit: '个' }] }
+  const batch = fixture({ replay: true, status: 4, responseData: ack })
+  const items = [{ id: 19, warehouseId: 2, qty: 3 }]
+  await batch.svc.reserveStock(9, actor, items, { ...options, releaseEventId: 8 })
+  await assert.rejects(batch.svc.reserveStock(9, actor, items, { ...options, releaseEventId: 7 }), { code: 'SALE_RESERVATION_PREVIEW_CONFLICT' })
+  await assert.rejects(batch.svc.reserveStock(9, actor, items, { ...options, releaseEventId: 8, splits }), { statusCode: 400 })
 })

@@ -680,3 +680,11 @@ PDA 拆分、塑料盒放货与还原必须明确设备身份并有有效非空�
 占库预览用 `warehouseChangesLocked` 提示仓库是否锁定，页面隐藏换仓和分仓入口。销售单锁内再次核对最新依据，拒绝时返回 `409 SALE_ADJUSTMENT_FROZEN_SOURCE_CONFLICT`。首次明确拒绝后重新加载预览，旧分仓草稿不能带入下一次提交。上次响应不明的重试即使遇到冲突也保留原键待查。禁止为了补占重写成交依据、历史账款或授信算法。
 
 自动回归见 `sale-reservation-continuation.test.js`、`SaleReservePanel.split-expected.test.tsx` 和 `useOrdinarySaleOperation.test.tsx`。
+
+### 普通占库原键核对
+
+普通销售首次成功占库时，服务在同一事务内将本次请求内容摘要绑定到原操作记录。原行依据明细编号、仓库与数量核对，拆出行还要保留来源、目标仓和提交顺序，避免改变分摊顺序。仓库名称由服务端读取。更换预览依据也不视为原请求。重放先核对当前单头、明细和指定仓权限。原键绑定过不同内容时返回 `409 CHANGE_REQUEST_CONFLICT`，保留原成功记录。
+
+原先无摘要的回执不改写。成套销售仍兼容原键空内容确认，原释放批次补占继续单独核对原批次及逐行数量。两者都不接受拆行。普通占库首次成功响应继续为空。原键查询只在动作、单据和资源均匹配时兼容旧空结果或只含有效正整数 `reservationEventId` 的成功结果。释放、首次提交或额外字段不得借此确认。异常后先查原操作，不能用新请求自动补做。
+
+回归见 `sale-reservation-continuation.test.js`、`sale-atp.smoke.test.js`、`useOrdinarySaleOperation.test.tsx`。

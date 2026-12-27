@@ -37,7 +37,7 @@ const { assertStatusAction } = require('../../constants/documentStatusRules')
 const { SALE_STATUS, SALE_STATUS_NAME } = require('../../constants/saleOrderStatus')
 const { SETTLEMENT_TYPE } = require('../../constants/settlementType')
 const { WT_STATUS_TERMINAL } = require('../../constants/warehouseTaskStatus')
-const { beginOperationRequest, beginCreationOperationRequest, completeOperationRequest } = require('../../utils/operationRequest')
+const { beginOperationRequest, beginCreationOperationRequest, completeOperationRequest, creationFingerprint } = require('../../utils/operationRequest')
 const {
   getNetOrderAmount,
   calculateDiscountApplied,
@@ -741,12 +741,37 @@ async function reserveStock(id, operator, items = [], { splits = [], scopeWareho
     // 固定走不含可变仓库的 order_id 索引（迁移086），避免覆盖索引 gap S 与另一单改仓、客户 X 成环。
     const [authRows] = await conn.query('SELECT warehouse_id FROM sale_order_items FORCE INDEX (idx_order_id) WHERE order_id=? FOR SHARE',[id])
     for (const r of authRows) assertInScope(scopeWarehouseIds,r.warehouse_id ?? orderRow.warehouse_id,'销售单')
+    const normalizedSplits = Array.isArray(splits) ? splits : []
+    // 重放同样核对本次指定的仓库。原单行可能已调整，不能只看目前保存的仓。
+    for (const line of [...items, ...normalizedSplits]) assertInScope(scopeWarehouseIds, line.warehouseId, '销售单')
+    if (normalizedSplits.length && orderRow.commercial_model === 'kit-v1') {
+      throw new AppError('含成套配件的销售单暂不支持分仓拆行占库', 400, 'RESERVE_SPLIT_NOT_ALLOWED')
+    }
+    if (normalizedSplits.length && releaseEventId != null) {
+      throw new AppError('原释放批次补占不支持同时分仓拆行', 400)
+    }
     const requestState = await beginOperationRequest(conn, {
       requestKey,
       action: operationAction('reserve', id, orderRow),
       userId: operator?.userId ?? null,
     })
+    // 套单沿用已有原键空正文确认，原释放批次仍按回执中的批次及逐行数量核对。
+    // 重放按主键当前读。新请求在校验通过后才绑定，不能在授信客户行锁之前建立普通读快照。
+    let reserveIntent
+    if (requestState.enabled && orderRow.commercial_model !== 'kit-v1'
+        && releaseEventId == null && requestState.responseData?.releaseEventId == null) {
+      reserveIntent = creationFingerprint({
+        action: 'sale.reserve', version: 1, orderId: Number(id),
+        items: items.map(row => [Number(row.id), row.warehouseId == null ? null : Number(row.warehouseId), Number(row.qty)])
+          .sort((left, right) => left[0] - right[0]),
+        // 分拆按提交顺序分配剩余金额，仓库名称则由服务端读取。
+        splits: normalizedSplits.map(row => [Number(row.sourceItemId), Number(row.warehouseId), Number(row.qty)]),
+        expectedReserveFingerprint: expectedReserveFingerprint ?? null,
+        expectedReservationEventId: expectedReservationEventId ?? null,
+      })
+    }
     if (requestState.replay) {
+      if (reserveIntent) await bindChangeRequest(conn, requestState, reserveIntent)
       const ack = requestState.responseData
       if (releaseEventId != null || ack?.releaseEventId != null) {
         const saved = ack?.reserved
@@ -820,13 +845,6 @@ async function reserveStock(id, operator, items = [], { splits = [], scopeWareho
     if (!allItemRows.length) throw new AppError('销售单无明细，无法占用库存', 400)
     await assertExecutionReservations(conn, orderRow, allItemRows)
     const itemById = new Map(allItemRows.map(r => [Number(r.id), r]))
-    const normalizedSplits = Array.isArray(splits) ? splits : []
-    if (normalizedSplits.length && orderRow.commercial_model === 'kit-v1') {
-      throw new AppError('含成套配件的销售单暂不支持分仓拆行占库', 400, 'RESERVE_SPLIT_NOT_ALLOWED')
-    }
-    if (normalizedSplits.length && releaseEventId != null) {
-      throw new AppError('原释放批次补占不支持同时分仓拆行', 400)
-    }
     // 向后兼容：不传 items 且不传 splits（旧客户端/测试）＝占满所有未占余量（等价于旧的整单占库）
     const effectiveItems = (items.length || normalizedSplits.length)
       ? items
@@ -944,6 +962,7 @@ async function reserveStock(id, operator, items = [], { splits = [], scopeWareho
       item.warehouseName = warehouse.name
     }
 
+    if (reserveIntent) await bindChangeRequest(conn, requestState, reserveIntent)
     // 写回每行仓库（分仓发货：占库时选定发货仓库）
     for (const it of reserveItems) {
       await conn.query(

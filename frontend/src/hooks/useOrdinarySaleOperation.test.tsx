@@ -126,3 +126,89 @@ test('首次冻结冲突允许重新核对补占，原结果不明后重试冲�
   expect(api.reserve.mock.calls.at(-1)![2]).toBe(original)
   expect(saved()).toHaveLength(1)
 })
+
+const splitBody = (): OrdinarySaleBody => ({
+  items: [{ id: 17, warehouseId: 1, warehouseName: '甲仓', qty: 3 }],
+  splits: [{ sourceItemId: 17, warehouseId: 2, warehouseName: '乙仓', qty: 4 }],
+})
+
+test('普通占库响应丢失，事件编号回执经原单校验后解除冻结，不重发拆行', async () => {
+  await mount()
+  api.reserve.mockRejectedValue({ status: 0 })
+  await act(async () => { await expect(write.run('reserve', splitBody())).rejects.toBeTruthy() })
+  expect(saved()).toHaveLength(1)
+  const key = originalKey('reserve')
+  api.receipt.mockResolvedValue({ ...success('reserve'), data: { reservationEventId: 81 } })
+  await act(async () => { expect((await write.retry()).status).toBe('success') })
+  expect(api.receipt.mock.calls[0].slice(0, 2)).toEqual([key, 'sale.reserve:7'])
+  expect(api.reserve).toHaveBeenCalledOnce()
+  expect(saved()).toHaveLength(0)
+  expect(write.blocked).toBe(false)
+})
+
+test('占库重试始终沿用原键、原行与分仓量，重试的明确拒绝仍不能证明首笔失败', async () => {
+  await mount()
+  const original = splitBody()
+  api.reserve.mockRejectedValueOnce({ status: 0 }).mockRejectedValueOnce({ status: 409, code: 'SALE_ADJUSTMENT_FROZEN_SOURCE_CONFLICT' })
+  await act(async () => { await expect(write.run('reserve', original)).rejects.toBeTruthy() })
+  original.items![0].qty = 1
+  original.splits![0].qty = 2
+  api.receipt.mockResolvedValue({ status: 'not_found' })
+  await act(async () => { await expect(write.retry()).rejects.toBeTruthy() })
+  expect(api.reserve).toHaveBeenCalledTimes(2)
+  const [, items, key, , splits] = api.reserve.mock.calls[1]
+  expect(key).toBe(originalKey('reserve'))
+  expect(items).toEqual(splitBody().items)
+  expect(splits).toEqual(splitBody().splits)
+  expect(saved()).toHaveLength(1)
+  expect(write.blocked).toBe(true)
+})
+
+test('首次明确拒绝冻结后改仓允许改回原仓，内容冲突和不确定结果仍冻结', async () => {
+  await mount()
+  const rejected = { status: 409, code: 'SALE_ADJUSTMENT_FROZEN_SOURCE_CONFLICT' }
+  api.reserve.mockRejectedValueOnce(rejected).mockRejectedValueOnce({ status: 409, code: 'CHANGE_REQUEST_CONFLICT' })
+  await act(async () => { await expect(write.run('reserve', splitBody())).rejects.toBeTruthy() })
+  expect(saved()).toHaveLength(0)
+  expect(write.blocked).toBe(false)
+  await act(async () => { await expect(write.run('reserve', body('reserve'))).rejects.toBeTruthy() })
+  expect(api.reserve).toHaveBeenCalledTimes(2)
+  expect(api.reserve.mock.calls[1][2]).not.toBe(originalKey('reserve'))
+  expect(saved()).toHaveLength(1)
+  expect(write.blocked).toBe(true)
+})
+
+test('占库回执缺字段、混入批次、错单、错类型、非正整数均不确认，旧空回执可确认', async () => {
+  await mount()
+  await fail('reserve')
+  const ack = { reservationEventId: 81 }
+  for (const receipt of [
+    ...[{}, { id: 81 }, { ...ack, releaseEventId: 8 }, { ...ack, extra: true },
+      ...[0, -1, 1.5, '81', Number.MAX_SAFE_INTEGER + 1].map(reservationEventId => ({ reservationEventId })),
+    ].map(data => ({ ...success('reserve'), data })),
+    { ...success('reserve', 8), data: ack },
+    { ...success('reserve'), resourceType: 'warehouse_task', data: ack },
+  ]) {
+    api.receipt.mockResolvedValue(receipt)
+    await act(async () => { await expect(write.retry()).rejects.toBeTruthy() })
+    expect(saved()).toHaveLength(1)
+  }
+  api.receipt.mockResolvedValue(success('reserve'))
+  await act(async () => { expect((await write.queryOriginal()).status).toBe('success') })
+  expect(saved()).toHaveLength(0)
+  expect(api.reserve).toHaveBeenCalledOnce()
+})
+
+test('事件编号仅用于占库查询，不能代替释放回执或第一次 POST 的正常响应', async () => {
+  await mount()
+  const data = { reservationEventId: 81 }
+  api.reserve.mockResolvedValue(data)
+  await act(async () => { await expect(write.run('reserve', body('reserve'))).rejects.toBeTruthy() })
+  expect(saved()).toHaveLength(1)
+  api.receipt.mockResolvedValue(success('reserve'))
+  await act(async () => { await write.queryOriginal() })
+  await fail('release')
+  api.receipt.mockResolvedValue({ ...success('release'), data })
+  await act(async () => { await expect(write.queryOriginal()).rejects.toBeTruthy() })
+  expect(saved()).toHaveLength(1)
+})

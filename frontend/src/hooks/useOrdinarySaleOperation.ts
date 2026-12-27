@@ -59,6 +59,10 @@ async function hash(body: OrdinarySaleBody) {
 }
 const permission = (kind: OrdinarySaleKind) => kind === 'reserve' ? PERMISSIONS.SALE_ORDER_RESERVE : kind === 'release' ? PERMISSIONS.SALE_ORDER_RELEASE : PERMISSIONS.SALE_ORDER_SHIP
 function validOrdinarySaleResult(kind: OrdinarySaleKind, result: unknown, fromReceipt: boolean) {
+  // 普通占库 POST 仍返回 null。按原键查询时，新回执只多一个已经服务端核实的占库事件编号。
+  if (kind === 'reserve' && fromReceipt && result !== null) {
+    return object(result) && Object.keys(result).length === 1 && positive(result.reservationEventId)
+  }
   if (kind !== 'ship') return result === null
   if (!fromReceipt && result === null) return true // Ordinary initial POST intentionally returns null.
   return object(result) && Array.isArray(result.tasks) && result.tasks.length > 0

@@ -177,14 +177,25 @@ async function main() {
     const rowsAfterRollback = await dbQuery(pool, 'SELECT id FROM sale_order_items WHERE order_id=?', [sale2Id])
     log.assert('超可用失败后未留下脏拆行', rowsAfterRollback.length === 1, `rows=${rowsAfterRollback.length}`)
 
-    const okSplit = await http.post(`/api/sale/${sale2Id}/reserve`, {
-      token,
-      headers: { 'X-Request-Key': randomUUID() },
-      json: {
-        items: [{ id: item2Id, warehouseId: ctx.warehouse.id, warehouseName: ctx.warehouse.name, qty: 3 }],
-        splits: [{ sourceItemId: item2Id, warehouseId: wh2Id, warehouseName: 'ATP分仓测试仓', qty: 4 }],
-      },
-    })
+    const splitHeaders = { 'X-Request-Key': randomUUID() }
+    const splitBody = {
+      items: [{ id: item2Id, warehouseId: ctx.warehouse.id, warehouseName: ctx.warehouse.name, qty: 3 }],
+      splits: [{ sourceItemId: item2Id, warehouseId: wh2Id, warehouseName: 'ATP分仓测试仓', qty: 4 }],
+    }
+    const sendSplit = json => http.post(`/api/sale/${sale2Id}/reserve`, { token, headers: splitHeaders, json })
+    const okSplit = await sendSplit(splitBody)
+    const repeatedSplit = await sendSplit(splitBody)
+    log.assert('原键原分仓请求仍可重放', repeatedSplit.ok, `status=${repeatedSplit.status}`)
+    for (const changed of [
+      { ...splitBody, splits: [{ ...splitBody.splits[0], qty: 3 }] },
+      { ...splitBody, items: [{ ...splitBody.items[0], qty: 2 }] },
+      { items: splitBody.items },
+      { splits: splitBody.splits },
+    ]) {
+      const denied = await sendSplit(changed)
+      log.assert('原键改拆行或原行内容必须明确冲突', denied.status === 409 && denied.data?.code === 'CHANGE_REQUEST_CONFLICT',
+        `status=${denied.status} code=${denied.data?.code}`)
+    }
     log.assert('★ 多仓分仓拆行占库成功', okSplit.ok, `status=${okSplit.status} ${okSplit.data?.message || ''}`)
     const splitItems = await dbQuery(pool, 'SELECT warehouse_id, quantity, reserved_qty, amount FROM sale_order_items WHERE order_id=? ORDER BY id', [sale2Id])
     const totalSplitAmount = Math.round(splitItems.reduce((s, r) => s + Number(r.amount), 0) * 100) / 100
