@@ -886,3 +886,9 @@ Excel 日期单元格将 mysql2 的北京时间业务时刻转换为 UTC 分量�
 迁移 362 将 `operation_requests.request_key` 的已知 80 字符列扩至 128，避免套件销售等已受理的合法长键在写回执时失败。保持字符集、排序规则和 `(request_key, action, user_id)` 全列唯一索引。各接口的长度限制、动作区分、作用域、原键恢复和触发器规则不变。前 80 个字符相同、末尾不同的有效键仍为两次独立提交。
 
 升级前核实列定义、行格式、索引、外键和索引容量。不满足条件时，`__flowcube_check_operation_request_key_before_widening__` 提醒停下核对。原列至少为 128 且其余约束一致时不缩短。仅允许指定的原地扩宽方式。即使采用 `LOCK=NONE`，也要核实元数据锁等待、备份可恢复和升级窗口。存在未确认的迁移尝试时应按恢复手册处理。
+
+### 期初和其他出库的仓库、商品编号
+
+迁移 363 将 `stock_init_batches.warehouse_id`、`stock_init_items.product_id`、`stock_outbound_orders.warehouse_id`、`stock_outbound_order_items.product_id` 从有符号 INT 扩为有符号 BIGINT。保留非空限制、原注释、既有值及批次商品唯一索引，避免合法的仓库或商品编号超过 2147483647 后期初无法建行、其他出库无法保存。该变更不增加可执行作业的角色和仓库范围，也不改变数量、余额或容器。
+
+四表会先共同核对列、引擎、唯一索引和相关外键。异常时报 `__flowcube_check_stock_link_columns_before_widening__`，应停下核实。仅对仍为 INT 的列逐表执行 `ALGORITHM=COPY, LOCK=SHARED`，期间会复制表并阻塞写入。升级前按表大小核实临时空间、复制延迟、停写窗口和可恢复的备份。各表 DDL 独立提交，若中断须保存现场，按恢复手册处理未完成标记、复核四表后再继续。不得用直接缩列回退，旧版恢复须核对兼容性和升级后新增单据。

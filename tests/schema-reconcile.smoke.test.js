@@ -280,3 +280,58 @@ test('共用请求回执容纳 128 字符并保留完整键、动作和人员唯
       ['request_key', 'action', 'user_id'].map(c => [c, null, 0, 'YES']))
   } finally { await conn.end() }
 })
+
+test('期初与其他出库四处仓库和商品引用一起预检，原值、注释和批次商品唯一性保留', async () => {
+  const mysql = require('../backend/node_modules/mysql2/promise')
+  const conn = await mysql.createConnection({ ...validateTestEnvironment(), multipleStatements: true })
+  const suffix = require('node:crypto').randomBytes(5).toString('hex')
+  const tables = ['stock_init_batches', 'stock_init_items', 'stock_outbound_orders', 'stock_outbound_order_items']
+  const names = tables.map(table => table + '_' + suffix)
+  const columns = ['warehouse_id', 'product_id', 'warehouse_id', 'product_id']
+  const notes = ['所属仓库 ID', '', '出库仓库 ID', '']
+  const created = []
+  const shape = async (list, type) => {
+    const [rows] = await conn.query(
+      `SELECT TABLE_NAME t, COLUMN_NAME c, COLUMN_TYPE ty, IS_NULLABLE n, COLUMN_DEFAULT d, COLUMN_COMMENT note
+         FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE()
+          AND TABLE_NAME IN (?) AND COLUMN_NAME IN ('product_id','warehouse_id') ORDER BY FIELD(TABLE_NAME, ?)`, [list, list])
+    assert.deepEqual(rows.map(r => [r.t, r.c, r.ty, r.n, r.d, r.note]),
+      list.map((name, i) => [name, columns[i], type, 'NO', null, notes[i]]))
+    const [idx] = await conn.query(
+      `SELECT COLUMN_NAME c, NON_UNIQUE nu, SUB_PART prefix, IS_VISIBLE visible
+         FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?
+          AND INDEX_NAME='uk_sii_batch_product' ORDER BY SEQ_IN_INDEX`, [list[1]])
+    assert.deepEqual(idx.map(r => [r.c, Number(r.nu), r.prefix, r.visible]),
+      [['batch_id', 0, null, 'YES'], ['product_id', 0, null, 'YES']])
+  }
+  try {
+    await shape(tables, 'bigint')
+    const migration = require('node:fs').readFileSync(path.resolve(__dirname, '../backend/src/database/363_stock_reference_id_capacity.sql'), 'utf8')
+    const fixture = migration.replace(/\b(stock_init_batches|stock_init_items|stock_outbound_orders|stock_outbound_order_items)\b/g, t => names[tables.indexOf(t)])
+    assert.doesNotMatch(fixture, /\b(stock_init_batches|stock_init_items|stock_outbound_orders|stock_outbound_order_items)\b/)
+    for (const [i, table] of names.entries()) {
+      const unique = i === 1 ? ', UNIQUE KEY uk_sii_batch_product (batch_id,product_id)' : ''
+      await conn.query(`CREATE TABLE ?? (batch_id INT NOT NULL, ?? INT NOT NULL COMMENT ?${unique}) ENGINE=InnoDB`,
+        [table, columns[i], notes[i]])
+      created.push(table)
+      await conn.query('INSERT INTO ?? VALUES (1,-2147483648),(1,2147483647)', [table])
+    }
+    await conn.query("ALTER TABLE ?? MODIFY product_id INT NOT NULL COMMENT '其他用途'", [names[3]])
+    await assert.rejects(conn.query(fixture), /__flowcube_check_stock_link_columns_before_widening__/)
+    await conn.query('ALTER TABLE ?? MODIFY product_id INT NOT NULL', [names[3]])
+    await shape(names, 'int')
+    await conn.query(fixture)
+    for (const table of names) await conn.query('INSERT INTO ?? VALUES (1,2147483648)', [table])
+    await conn.query(fixture)
+    await shape(names, 'bigint')
+    await assert.rejects(conn.query('INSERT INTO ?? VALUES (1,2147483648)', [names[1]]), { code: 'ER_DUP_ENTRY' })
+    for (const [i, table] of names.entries()) {
+      const [rows] = await conn.query('SELECT ?? AS v FROM ?? ORDER BY v', [columns[i], table])
+      assert.deepEqual(rows.map(row => row.v), [-2147483648, 2147483647, 2147483648])
+    }
+  } finally {
+    try {
+      for (const table of created) await conn.query('DROP TABLE ??', [table])
+    } finally { await conn.end() }
+  }
+})
