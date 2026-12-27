@@ -14,6 +14,7 @@ const { beginCreationOperationRequest, completeOperationRequest } = require('../
 const { genNo, adjustPaymentRecordForReturn, assertReturnPaymentHeadroom } = require('./returns.helpers')
 const { scopeFilter, assertInScope } = require('../../utils/warehouseScope')
 const { SALE_STATUS_NAME } = require('../../constants/saleOrderStatus')
+const { withReadSnapshot } = require('../../utils/readSnapshot')
 const { assertSaleDocumentInScope } = require('../../utils/saleDocumentScope')
 const { foldEntryItems } = require('../../utils/unitConversion')  // 多单位折算（文档03 Phase4a，退货按箱）
 const { normalizePagination } = require('../../utils/pagination')
@@ -151,7 +152,11 @@ async function listSaleSourceOrders({
 }
 
 async function loadSaleSourceOrderByNo(orderNo, scopeWarehouseIds = null) {
-  const [rows] = await pool.query(
+  return withReadSnapshot(pool, conn => readSaleSource(conn, orderNo, scopeWarehouseIds))
+}
+
+async function readSaleSource(conn, orderNo, scopeWarehouseIds) {
+  const [rows] = await conn.query(
     'SELECT * FROM sale_orders WHERE order_no=? AND deleted_at IS NULL LIMIT 1',
     [orderNo],
   )
@@ -161,8 +166,23 @@ async function loadSaleSourceOrderByNo(orderNo, scopeWarehouseIds = null) {
   // 与 sale 模块和 fulfillment.access 的既有约定一致。
   assertInScope(scopeWarehouseIds, rows[0].warehouse_id, '销售单')
   const order = rows[0]
-  if (order.commercial_model === 'kit-v1') return { id:Number(order.id),orderNo:order.order_no,customerId:Number(order.customer_id),customerName:order.customer_name,warehouseId:Number(order.warehouse_id),warehouseName:order.warehouse_name,commercialModel:order.commercial_model,commercialRevision:Number(order.commercial_revision),...(order.cash_policy===ordinaryReturnMoney.CASH_POLICY?{moneyPrecision:2,cashPolicy:order.cash_policy}:{}),items:await commercialReturns.loadView(pool,order,scopeWarehouseIds) }
-  const [items] = await pool.query(
+  if (order.commercial_model === 'kit-v1') {
+    // 已发运组不包含尚未发出的行，不能单靠发运明细判断整单权限。
+    await assertSaleDocumentInScope(conn, scopeWarehouseIds, order.id)
+    return {
+      id: Number(order.id),
+      orderNo: order.order_no,
+      customerId: Number(order.customer_id),
+      customerName: order.customer_name,
+      warehouseId: Number(order.warehouse_id),
+      warehouseName: order.warehouse_name,
+      commercialModel: order.commercial_model,
+      commercialRevision: Number(order.commercial_revision),
+      ...(order.cash_policy === ordinaryReturnMoney.CASH_POLICY ? { moneyPrecision: 2, cashPolicy: order.cash_policy } : {}),
+      items: await commercialReturns.loadView(conn, order, scopeWarehouseIds),
+    }
+  }
+  const [items] = await conn.query(
     `SELECT soi.*, p.allow_decimal_qty,
             COALESCE(soi.warehouse_id, ?) AS resolved_warehouse_id,
             COALESCE(NULLIF(soi.warehouse_name, ''), w.name, ?) AS resolved_warehouse_name,
@@ -219,7 +239,7 @@ async function loadSaleSourceOrderByNo(orderNo, scopeWarehouseIds = null) {
       warehouseId: wid,
       warehouseName: wname,
     })),
-    ...(await ordinaryReturnMoney.sourceMetadata(pool,order.id)),
+    ...(await ordinaryReturnMoney.sourceMetadata(conn, order.id)),
     items: items.map((row) => {
       const shippedQty = Number(row.shipped_qty || 0)
       const returnedQty = Number(row.returned_qty || 0)

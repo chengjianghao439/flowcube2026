@@ -1,3 +1,4 @@
+const { withReadSnapshot: withExportSnapshot } = require('./readSnapshot')
 const AppError = require('./AppError')
 
 const EXPORT_MAX_ROWS = 10000
@@ -26,29 +27,6 @@ async function collectExportRows(findPage, query = {}) {
     assertExportLimit(list.length)
     if (list.length === total) return { list }
     if (!result.list.length || list.length > total) throw new AppError('导出期间数据发生变化，请重新导出', 409, 'EXPORT_DATA_CHANGED')
-  }
-}
-
-/** 汇总和明细共用同一个只读快照。读完即释放连接，再生成文件。 */
-async function withExportSnapshot(pool, read) {
-  const conn = await pool.getConnection()
-  let reusable = true
-  try {
-    await conn.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ')
-    await conn.query('START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY')
-    const result = await read(conn)
-    await conn.commit()
-    return result
-  } catch (error) {
-    try {
-      await conn.rollback()
-    } catch {
-      reusable = false
-      conn.destroy()
-    }
-    throw error
-  } finally {
-    if (reusable) conn.release()
   }
 }
 

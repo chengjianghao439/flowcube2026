@@ -903,3 +903,33 @@ for (const frozen of [false, true]) {
       ['PO:X', 'POI', 'source', 'commit'])
   })
 }
+
+test('隔离库的只读查询使用外层同级快照和独立保存点，保留原准备数据及回滚', async () => {
+  const { createAuditInventoryTransaction } = require('./helpers/auditInventoryTransaction')
+  const { withReadSnapshot } = require('../backend/src/utils/readSnapshot')
+  const calls = []
+  const raw = {
+    async beginTransaction() { calls.push('outer begin') },
+    async query(sql) { calls.push(sql); return [[{ id: 71 }]] },
+  }
+  const { serviceConn, beginFixture } = createAuditInventoryTransaction(raw)
+  const pool = { getConnection: async () => serviceConn }
+  await beginFixture('REPEATABLE READ')
+  const sql = 'SELECT id FROM sale_orders WHERE id=?'
+  const [[row]] = await withReadSnapshot(pool, db => db.query(sql, [71]))
+  assert.equal(row.id, 71)
+  await assert.rejects(withReadSnapshot(pool, db => db.query('UPDATE sale_orders SET status=1')), /read-only/)
+  assert.deepEqual(calls, [
+    'SET TRANSACTION ISOLATION LEVEL REPEATABLE READ', 'outer begin',
+    'SAVEPOINT service_transaction', sql, 'RELEASE SAVEPOINT service_transaction',
+    'SAVEPOINT service_transaction', 'ROLLBACK TO SAVEPOINT service_transaction', 'RELEASE SAVEPOINT service_transaction',
+  ])
+  await assert.rejects(async () => serviceConn.query('START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY'), /requires.*isolation/)
+  for (const suffix of [' FOR UPDATE', ' FOR SHARE', ' LOCK IN SHARE MODE', '; UPDATE sale_orders SET status=1']) {
+    await assert.rejects(withReadSnapshot(pool, db => db.query(sql + suffix, [71])), /read-only/)
+  }
+  const beforeRC = calls.length
+  await beginFixture('READ COMMITTED')
+  await assert.rejects(withReadSnapshot(pool, db => db.query(sql, [71])), /REPEATABLE READ/)
+  assert.deepEqual(calls.slice(beforeRC), ['SET TRANSACTION ISOLATION LEVEL READ COMMITTED', 'outer begin'])
+})

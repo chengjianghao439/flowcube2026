@@ -99,3 +99,88 @@ test('listSaleSourceOrders enforces whole-order warehouse scope, ordinary+kit re
     else delete require.cache[dbPath]
   }
 })
+
+async function sourceCase({ scope, lines, failRollback = false }) {
+  const calls = []
+  const head = { id: 71, order_no: 'T71', warehouse_id: 1, customer_id: 8, commercial_model: 'kit-v1', commercial_revision: 3 }
+  async function read(sql, params) {
+    if (sql.includes('FROM sale_orders WHERE order_no=?')) {
+      assert.deepEqual(params, ['T71'])
+      calls.push('header')
+      return [[head]]
+    }
+    assert.deepEqual(params, [71])
+    if (sql.includes('FROM sale_orders WHERE id=?')) { calls.push('scope'); return [[head]] }
+    if (sql.includes('FROM sale_order_items WHERE order_id=?')) {
+      calls.push('all-lines')
+      return [lines.map(warehouse_id => ({ warehouse_id }))]
+    }
+    if (sql.includes('FROM sale_dispatch_component_money')) calls.push('money')
+    else if (sql.includes('FROM sale_return_items')) calls.push('returned')
+    else if (sql.includes('FROM sale_commercial_refund_receipts')) calls.push('refunded')
+    else assert.fail('未建模的来源查询 ' + sql)
+    return [[]]
+  }
+  const connection = {
+    async query(sql, args) {
+      if (/^(SET TRANSACTION|START TRANSACTION)/.test(sql)) { calls.push(sql); return [[]] }
+      return read(sql, args)
+    },
+    async commit() { calls.push('commit') },
+    async rollback() { calls.push('rollback'); if (failRollback) throw Error('rollback failed') },
+    destroy() { calls.push('destroy') },
+    release() { calls.push('release') },
+  }
+  const pool = {
+    async getConnection() { calls.push('acquire'); return connection },
+    async query(...args) { calls.push('outside'); return read(...args) },
+  }
+  const originalDb = require.cache[dbPath]
+  const originalService = require.cache[servicePath]
+  delete require.cache[servicePath]
+  require.cache[dbPath] = { id: dbPath, filename: dbPath, loaded: true, exports: { pool } }
+  try {
+    const service = require(servicePath)
+    const result = await service.loadSaleSourceOrderByNo('T71', scope)
+    return { calls, result }
+  } catch (error) {
+    return { calls, error }
+  } finally {
+    if (originalDb) require.cache[dbPath] = originalDb
+    else delete require.cache[dbPath]
+    if (originalService) require.cache[servicePath] = originalService
+    else delete require.cache[servicePath]
+  }
+}
+
+const startSource = ['acquire', 'SET TRANSACTION ISOLATION LEVEL REPEATABLE READ', 'START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY', 'header']
+
+test('销退按号读取含套件销售单，未发出的异仓行也先于成交依据检查', async () => {
+  for (const failRollback of [false, true]) {
+    const { calls, result, error } = await sourceCase({ scope: [1], lines: [1, null, 2], failRollback })
+    assert.equal(result, undefined)
+    assert.equal(error?.code, 'WAREHOUSE_SCOPE_DENIED')
+    assert.equal(error?.statusCode, 403)
+    assert.deepEqual(calls, [...startSource, 'scope', 'all-lines', 'rollback', failRollback ? 'destroy' : 'release'])
+  }
+})
+
+test('销退整单可见时，空行仓归头仓，成交及可退依据使用同一只读快照', async () => {
+  for (const scope of [[1, 2], null]) {
+    const { calls, result, error } = await sourceCase({ scope, lines: [null, 2] })
+    assert.ifError(error)
+    assert.equal(result.id, 71)
+    assert.equal(result.commercialRevision, 3)
+    assert.deepEqual(result.items, [])
+    assert.deepEqual(calls, [...startSource, ...(scope ? ['scope', 'all-lines'] : []), 'money', 'returned', 'refunded', 'commit', 'release'])
+  }
+})
+
+test('空仓范围或仅有行仓权限时，原单头仓不可见，也不读明细', async () => {
+  for (const scope of [[], [2]]) {
+    const { calls, result, error } = await sourceCase({ scope, lines: [2] })
+    assert.equal(result, undefined)
+    assert.equal(error?.code, 'WAREHOUSE_SCOPE_DENIED')
+    assert.deepEqual(calls, [...startSource, 'rollback', 'release'])
+  }
+})

@@ -973,3 +973,9 @@ FIN01补正：结账完整性采购builder在来源断言前，仅取本期业�
 
 - **库房现场作业资格（`pda.warehouse.execute`）**：所有涉及物理容器、库存或调拨在途状态变动的 PDA 写路由均改由 `requirePdaExecution` / `requireAnyPdaExecution` 校验，**系统管理员（`role_id=1`）在有效绑仓 PDA 会话上拥有最大权限**，其他非库房岗位必须同时显式拥有 `pda.warehouse.execute` 与对应作业执行权限。
 - **期初审批权独立拆分（`stock.init.approve`，迁移 `339`）与 `erpOnly` 双重端别校验**：期初核实差异的 ERP 审批、驳回与撤回批准拆出独立权限 `stock.init.approve`；ERP 审批入口（期初审批/驳回/撤回批准/取消、调拨差异审批/驳回、销售改单生效确认）均挂载 `erpOnly`，同时拦截 `X-Client: pda` / `X-PDA-Session` 请求头及 PDA 端登录签发（含 refresh 延续）的 JWT `clientType: 'pda'` 声明；保留同人具权可自审策略（不做双人同账号互斥）。
+
+### 销售退货按单号查原单
+
+按销售单号读取退货来源时，整单范围覆盖头仓、全部保存行和已发运组。空行仓沿用头仓。成套配件单和混合单即使只有本仓发出，仍要检查其他仓尚未发出的明细。通过范围检查后才读取可退数量和成交依据。已保存的销售退货单仍按退货仓检查，原退货记录的查询范围不变。
+
+原单头、明细、范围和退货依据共用同一只读快照，避免并发改单时拼接两版数据。复用原导出快照的事务实现，保留导出入口与超限处理。回归见 `sale-return-source-orders.test.js`、`audit-2026-12-02-regressions.test.js` 和 `export-rows.test.js`。
