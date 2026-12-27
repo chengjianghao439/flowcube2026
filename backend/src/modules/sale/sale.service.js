@@ -1140,6 +1140,18 @@ async function reserveStock(id, operator, items = [], { splits = [], scopeWareho
   finally { conn.release() }
 }
 
+// 按订单真实生效的明细与数量核对。旧 itemIds 只选择行集合；空数组与不传相同。
+// 派单和释放都由订单明细确定仓库，不能根据后来变化的数量倒推当时的整单含义。
+async function bindOrdinarySaleAction(conn, requestState, orderRow, action, items, itemIds = null) {
+  if (!requestState.enabled || orderRow.commercial_model === 'kit-v1') return
+  const lines = (Array.isArray(items) ? items : []).map(row => [Number(row.id), Number(row.qty)])
+    .sort((left, right) => left[0] - right[0])
+  const ids = Array.isArray(itemIds) ? [...new Set(itemIds.map(Number))].sort((a, b) => a - b) : []
+  await bindChangeRequest(conn, requestState, creationFingerprint({
+    action, version: 1, orderId: Number(orderRow.id), items: lines, itemIds: ids,
+  }))
+}
+
 // ② 发起出库：按明细行的发货仓库分组，每个仓库创建一个仓库任务，不扣减库存，
 // 订单进入拣货中（status=3）。单仓订单 = 只有一组 = 一个任务（与旧行为一致）。
 // sale_orders.task_id/task_no 记录"最近创建的任务"（兼容旧字段，主查询走 sale_order_id 反查）。
@@ -1166,6 +1178,7 @@ async function ship(id, operator, { itemIds = null, items = null, scopeWarehouse
       action: operationAction('ship', id, orderRow),
       userId: operator?.userId ?? null,
     })
+    await bindOrdinarySaleAction(conn, requestState, orderRow, 'sale.ship', items, itemIds)
     if (requestState.replay) {
       await conn.rollback()
       return requestState.responseData ?? null
@@ -1384,6 +1397,7 @@ async function releaseStock(id, operator, items = null, scopeWarehouseIds = null
       action: operationAction('release', id, orderRow),
       userId: operator?.userId ?? null,
     })
+    await bindOrdinarySaleAction(conn, requestState, orderRow, 'sale.release', items)
     if (requestState.replay) {
       await conn.rollback()
       return requestState.responseData ?? null

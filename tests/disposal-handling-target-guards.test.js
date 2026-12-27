@@ -54,7 +54,7 @@ function fixture(options = {}) {
     task: { id: 21, task_no: 'WT21', task_type: 'sale_out', sale_order_id: 81, return_id: null, warehouse_id: 8, status: 6, cancel_requested_at: null, adjustment_requested_at: null, deleted_at: null },
     taskItem: { id: 601, task_id: 21, product_id: 3, product_name: '商品3', unit: '个', required_qty: 2, picked_qty: 2 },
     extraItems: options.hiddenExtra ? [{ id: 502, order_id: 81, product_id: 4, product_name: '额外商品', warehouse_id: 8, unit: '个', quantity: 1, reserved_qty: options.hiddenExtra === 'unreserved' ? 0 : 1, dispatched_qty: options.hiddenExtra === 'unreserved' ? 0 : 1 }] : [],
-    durableEvents: [], changeEvents: [], requestFingerprint: null, genericDone: false,
+    durableEvents: [], changeEvents: [], requestFingerprint: options.saved ?? null, genericDone: false,
     receivable: { id: 91, total_amount: (options.shipped || 0) * 2, paid_amount: 0, balance: (options.shipped || 0) * 2 },
   }
   let backup
@@ -76,6 +76,7 @@ function fixture(options = {}) {
       if (sql.startsWith('SELECT id,request_fingerprint FROM operation_requests WHERE request_key=')) return [[]]
       if (sql === 'SELECT id,request_fingerprint FROM operation_requests WHERE id=? FOR SHARE') { assert.equal(Number(args[0]), 1); return [[{ id: 1, request_fingerprint: state.requestFingerprint }]] }
       if (sql === 'UPDATE operation_requests SET request_fingerprint=? WHERE id=?') { assert.equal(Number(args[1]), 1); assert.match(args[0], /^[a-f0-9]{16}$/); state.requestFingerprint = args[0]; return [{ affectedRows: 1 }] }
+      if (sql === 'SELECT payload_json FROM document_operation_events WHERE business_event_key=?') { assert.equal(args[0], 'request.1'); return [[]] }
       if (sql.startsWith('INSERT INTO document_operation_events')) { assert.equal(args[0], 'sale'); assert.equal(Number(args[1]), 81); state.changeEvents.push(JSON.parse(args[7])); return [{ insertId: state.changeEvents.length }] }
       if (/^SELECT \* FROM sale_ordinary_return_bases WHERE order_id=\?(?: FOR SHARE| FOR UPDATE)?$/.test(sql)) { assert.equal(Number(args[0]), 81); return [[structuredClone(state.moneyBasis)]] }
       if (sql.startsWith('SELECT sr.id,sr.sale_order_id,sr.ordinary_net_basis_order_id,sri.id AS return_item_id,r.id AS receipt_id FROM sale_returns sr ')) { assert.equal(Number(args[0]), 81); assert.ok(sql.endsWith('FOR SHARE')); return [[]] }
@@ -148,7 +149,19 @@ function fixture(options = {}) {
       throw Error(`Unstubbed SQL: ${sql}`)
     },
   }
-  const operation = { beginOperationRequest: async c => { assert.equal(c, conn); calls.push('request'); return options.replay ? { replay: true, responseData: { taskId: 21, status: 7, original: true } } : { enabled: true, id: 1 } }, completeOperationRequest: async c => { assert.equal(c, conn); if (options.receiptFail) throw new AppError('receipt failed', 409, 'FIXTURE_RECEIPT_FAIL'); state.genericDone = true } }
+  const operation = {
+    beginOperationRequest: async c => {
+      assert.equal(c, conn)
+      calls.push('request')
+      if (options.boundReplay) return { enabled: true, id: 1, replay: true, responseData: options.original }
+      return options.replay ? { replay: true, responseData: { taskId: 21, status: 7, original: true } } : { enabled: true, id: 1 }
+    },
+    completeOperationRequest: async c => {
+      assert.equal(c, conn)
+      if (options.receiptFail) throw new AppError('receipt failed', 409, 'FIXTURE_RECEIPT_FAIL')
+      state.genericDone = true
+    },
+  }
   operation.creationFingerprint = auditRequests.creationFingerprint
   operation.beginCreationOperationRequest = operation.beginOperationRequest; operation.beginResourceOperationRequest = operation.beginOperationRequest
   const common = { '../../utils/cashMoney': require('../backend/src/utils/cashMoney'), '../../utils/lockOrder': require('../backend/src/utils/lockOrder'), './sale.shipping-quantity': require('../backend/src/modules/sale/sale.shipping-quantity'), '../../config/db': { pool: { getConnection: async () => conn, query: (...args) => conn.query(...args) } }, '../../utils/AppError': AppError, '../../utils/warehouseScope': scope, '../../utils/qtyPrecision': qty, '../../utils/statusTransition': transition, '../../constants/documentStatusRules': docRules, '../../constants/warehouseTaskStatus': wtRules, '../../utils/unitConversion': units, '../../utils/operationRequest': operation, '../../utils/pagination': {}, '../../utils/codeGenerator': {}, '../disposal/disposal.handling.target-guards': guards, './disposal.handling.target-guards': guards }
@@ -294,4 +307,71 @@ test('linked sole fully dispatched line retains original no-eligible 400 and rep
   const r = fixture({ status: 4, replay: true }); r.state.item = null
   const ack = await r.sale.ship(81, actor, { scopeWarehouseIds: [8], requestKey: 'key' }); assert.equal(ack.original, true)
   assert.ok(r.sqls.filter(sql => sql.includes('FROM sale_order_items')).every(sql => sql.startsWith('SELECT warehouse_id FROM'))); assert.equal(r.tasksCreated.length, 0)
+})
+
+// 普通销售按行、旧按编号及整单的内容必须分开核对，重放时明细可能已全部履行。
+const sendBoundSale = (f, action, body, warehouses = [8]) => action === 'release'
+  ? f.sale.releaseStock(81, actor, body.items, warehouses, 'key', body)
+  : f.sale.ship(81, actor, { ...body, scopeWarehouseIds: warehouses, requestKey: 'key' })
+
+for (const [action, shape, body, equivalent, conflicts] of [
+  ['release', '按量', { items: [{ id: 501, qty: 2 }] }, { items: [{ id: 501, qty: 2, warehouseName: '仓8' }] },
+    [{ items: [{ id: 501, qty: 3 }] }, { items: [{ id: 502, qty: 2 }] }, {}]],
+  ['release', '整单', {}, { items: [] }, [{ items: [{ id: 501, qty: 2 }] }]],
+  ['ship', '按量', { items: [{ id: 501, qty: 2 }] }, { items: [{ id: 501, qty: 2 }], itemIds: [] },
+    [{ items: [{ id: 501, qty: 3 }] }, { items: [{ id: 502, qty: 2 }] }, { itemIds: [501] }, {}]],
+  ['ship', '旧编号', { itemIds: [501] }, { itemIds: [501, 501], items: [] },
+    [{ itemIds: [502] }, { items: [{ id: 501, qty: 10 }] }, {}]],
+  ['ship', '整单', {}, { items: [], itemIds: [] }, [{ itemIds: [501] }, { items: [{ id: 501, qty: 2 }] }]],
+]) test('普通销售 ' + action + ' ' + shape + ' 同键核对原内容、兼容等价输入和原回执', async () => {
+  const first = fixture({ status: 2, reserved: 10, unlinked: true })
+  await sendBoundSale(first, action, body)
+  assert.equal(first.calls.filter(value => value === 'commit').length, 1)
+  const saved = first.state.requestFingerprint
+  const original = action === 'ship'
+    ? { tasks: [{ taskId: 21, taskNo: 'WT21', warehouseName: '仓8' }], partial: shape === '按量', remaining: shape === '按量' ? 1 : 0 }
+    : null
+  const seen = { status: 4, unlinked: true, boundReplay: true, saved, original }
+  const untouched = f => {
+    assert.equal(f.calls.filter(v => v === 'commit' || v === 'release-stock').length, 0)
+    assert.equal(f.tasksCreated.length, 0)
+    assert.ok(!f.sqls.some(sql => /^(INSERT|UPDATE|DELETE) /.test(sql)))
+    assert.ok(f.sqls.filter(sql => sql.includes('FROM sale_order_items')).every(sql => sql.startsWith('SELECT warehouse_id FROM')))
+  }
+  for (const replayBody of [body, equivalent]) {
+    const f = fixture(seen)
+    assert.deepEqual(await sendBoundSale(f, action, replayBody), original)
+    untouched(f)
+  }
+  for (const conflict of conflicts) {
+    const f = fixture(seen)
+    await assert.rejects(sendBoundSale(f, action, conflict), e => e.statusCode === 409 && e.code === 'CHANGE_REQUEST_CONFLICT')
+    untouched(f)
+  }
+  assert.match(saved, /^[a-f0-9]{16}$/)
+  for (const input of [body, conflicts[0]]) {
+    const f = fixture(seen)
+    await assert.rejects(sendBoundSale(f, action, input, [9]), e => e.statusCode === 403)
+    assert.ok(!f.calls.includes('request'))
+    untouched(f)
+  }
+  const old = fixture({ ...seen, saved: null })
+  assert.deepEqual(await sendBoundSale(old, action, body), original)
+  assert.equal(old.state.requestFingerprint, null)
+  untouched(old)
+  const kit = fixture({ ...seen, saved: null })
+  kit.state.head.commercial_model = 'kit-v1'
+  kit.state.head.commercial_revision = 2
+  assert.deepEqual(await sendBoundSale(kit, action, { commercialModel: 'kit-v1', expectedRevision: 1,
+    ...(action === 'ship' ? { groups: [{ groupId: 21, qty: 1 }] } : {}) }), original)
+  assert.ok(!kit.sqls.some(sql => sql.includes('request_fingerprint')))
+  untouched(kit)
+})
+
+for (const action of ['release', 'ship']) test('普通销售 ' + action + ' 回执写入失败时摘要随业务回滚', async () => {
+  const f = fixture({ status: 2, reserved: 10, unlinked: true, receiptFail: true })
+  await assert.rejects(sendBoundSale(f, action, { items: [{ id: 501, qty: 2 }] }), e => e.code === 'FIXTURE_RECEIPT_FAIL')
+  assert.equal(f.state.requestFingerprint, null)
+  assert.ok(f.calls.includes('rollback'))
+  assert.ok(!f.calls.includes('commit'))
 })
