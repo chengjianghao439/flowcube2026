@@ -13,7 +13,10 @@ export interface PurchasePriceWarning {
 }
 export const createPurchaseApi = (data: CreatePurchaseParams, requestKey?: string) =>
   client.post<{ id: number; orderNo: string; priceWarnings?: PurchasePriceWarning[] }>('/purchase', data, requestKey ? { headers: withRequestKeyHeaders(requestKey) } : undefined)
-export const updatePurchaseApi = (id: number, data: CreatePurchaseParams) => client.put<PurchaseOrder & { priceWarnings?: PurchasePriceWarning[] }>(`/purchase/${id}`, data)
+export const updatePurchaseApi = (id: number, data: CreatePurchaseParams) =>
+  client.put<PurchaseOrder & { priceWarnings?: PurchasePriceWarning[] }>(`/purchase/${id}`, data,
+    data.expectedEditFingerprint ? { inlineConflictCode: 'PURCHASE_EDIT_BASELINE_CONFLICT' } : undefined,
+  )
 export const confirmPurchaseApi = (id: number) => client.post<{ needApproval: boolean }>(`/purchase/${id}/confirm`)
 export const withdrawConfirmPurchaseApi = (id: number) => client.post<null>(`/purchase/${id}/withdraw-confirm`)
 export const approvePurchaseApi = (id: number) => client.post<null>(`/purchase/${id}/approve`)
