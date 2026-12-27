@@ -16,6 +16,7 @@ import {
   type TaskStatus, type WarehouseTask, type WarehouseTaskCheckBarcode,
 } from '@/api/warehouse-tasks'
 import { useShortageReport } from '@/components/pda/useShortageReport'
+import { usePickRescanNotice } from '@/components/pda/usePickRescanNotice'
 import PdaLocationSuggestions from '@/components/pda/PdaLocationSuggestions'
 import PdaShortageDialog, { PdaShortageButton } from '@/components/pda/PdaShortageDialog'
 import { getContainerByBarcodeApi } from '@/api/inventory'
@@ -599,6 +600,7 @@ export default function PdaTaskPage() {
     : items.reduce((s, i) => roundQuantity(s + i.pickedQty), 0))
   const allItemsPicked = items.length > 0 && items.every(i => i.remaining <= 0)
   const canManualReady = allItemsPicked && task?.status === WT_STATUS.PICKING
+  const rescan = usePickRescanNotice(taskId, canPick && isPickingStatus && !allItemsPicked && finished?.id !== taskId)
 
   const handleManualReady = useCallback(async () => {
     if (scanInFlight.current || pickAction.submitBlocked || readyAction.submitBlocked) return
@@ -684,6 +686,7 @@ export default function PdaTaskPage() {
     >
       {recoveryNotice}
       {shortage.notice}
+      {rescan.notice}
       {lastPickedReceipt && (
         <div className="w-full rounded-2xl border border-primary/30 bg-primary/5 p-3.5 text-left space-y-1">
           <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
@@ -767,6 +770,7 @@ export default function PdaTaskPage() {
         <div className="max-w-md mx-auto px-4 py-4 space-y-3">
           {recoveryNotice}
           {shortage.notice}
+          {!isPickingStatus && rescan.notice}
           {allAwaitingPickJobIds.length > 0 ? (
             <div className="rounded-2xl border border-primary/30 bg-primary/5 p-3 space-y-2">
               <div className="flex items-center justify-between gap-2 text-xs">
@@ -873,6 +877,7 @@ export default function PdaTaskPage() {
       */}
       {!isPickingStatus ? null : canPick ? (
         <PdaBottomBar>
+          {rescan.notice}
           {canManualReady && (
             <Button
               size="pda"
@@ -885,6 +890,7 @@ export default function PdaTaskPage() {
           )}
           <PdaScanner
             onScan={handleScan}
+            onBusyContainerScan={rescan.onBusyScan}
             resolution={pendingScan && (pendingScan.action === 'pick' ? pickAction : readyAction).phase === 'failed'
               ? { requestKey: pendingScan.requestKey, outcome: 'rejected' } : scanResolution}
             placeholder="扫描库存条码"

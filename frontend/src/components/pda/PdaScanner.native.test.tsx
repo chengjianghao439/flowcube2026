@@ -86,6 +86,182 @@ function keyboardSession() {
   return { onScan, onStaleInput, show, keys }
 }
 
+// 一次真实键盘流。忙时的结束回车也不能触发当前聚焦的按钮。
+function typeKeys(code: string, target: Element = document.body, enter = true) {
+  for (const key of code) target.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }))
+  return enter && !target.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
+}
+
+async function busyScanner() {
+  vi.useFakeTimers()
+  let finish!: () => void
+  const onScan = vi.fn<(code: string) => Promise<'accepted'>>().mockResolvedValue('accepted')
+    .mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve('accepted') }))
+  const onBusyScan = vi.fn(), onDuplicate = vi.fn(), onStaleInput = vi.fn()
+  const show = (target: string) => act(async () => {
+    root.render(<PdaScanner scanTarget={target} onScan={onScan} onBusyContainerScan={onBusyScan}
+      onDuplicate={onDuplicate} onStaleInput={onStaleInput} />)
+  })
+  await show('a')
+  return { onScan, onBusyScan, onDuplicate, onStaleInput, show, finish: () => act(async () => finish()) }
+}
+
+test.each(['广播', '键盘'])('首箱还在处理时收到另一箱的%s，只报漏扫，允许立即重扫', async source => {
+  const { onScan, onBusyScan, onDuplicate, finish } = await busyScanner()
+  const button = host.querySelector('button')!
+  await act(async () => {
+    native.listener?.({ barcode: 'I000123' })
+    if (source === '广播') native.listener?.({ barcode: 'I000124' })
+    else expect(typeKeys('I000124', button)).toBe(true)
+  })
+  expect(onBusyScan.mock.calls).toEqual([[]])
+  expect(onDuplicate).not.toHaveBeenCalled()
+  await finish()
+  expect(onScan.mock.calls).toEqual([['I000123']])
+  await act(async () => { typeKeys('I000124') })
+  expect(onScan.mock.calls).toEqual([['I000123'], ['I000124']])
+  expect(onBusyScan).toHaveBeenCalledTimes(1)
+})
+
+test.each([true, false])('忙时开始的键盘流跨过就绪边界不自动提交，带回车 %s', async enter => {
+  const { onScan, onBusyScan, finish } = await busyScanner()
+  await act(async () => { typeKeys('I000123') })
+  await act(async () => { typeKeys('I00', document.body, false) })
+  await finish()
+  await act(async () => {
+    typeKeys('0124', document.body, enter)
+    vi.advanceTimersByTime(210)
+  })
+  expect(onScan.mock.calls).toEqual([['I000123']])
+  expect(onBusyScan.mock.calls).toEqual([[]])
+  await act(async () => { typeKeys('I000124') })
+  expect(onScan.mock.calls).toEqual([['I000123'], ['I000124']])
+})
+
+test.each(['I000123', 'I000124'])('首箱广播后键盘串 %s 跨自动换单，区分回声和忙时漏扫', async code => {
+  const { onScan, onBusyScan, onStaleInput, show, finish } = await busyScanner()
+  await act(async () => {
+    native.listener?.({ barcode: 'I000123' })
+    typeKeys(code.slice(0, 3), document.body, false)
+  })
+  await show('b')
+  await finish()
+  await act(async () => { typeKeys(code.slice(3)) })
+  expect(onScan.mock.calls).toEqual([['I000123']])
+  expect(onStaleInput).not.toHaveBeenCalled()
+  expect(onBusyScan).toHaveBeenCalledTimes(code === 'I000123' ? 0 : 1)
+})
+
+test('忙时漏扫的广播与键盘串配对，尾码不另提交或重复提醒', async () => {
+  const { onScan, onBusyScan, finish } = await busyScanner()
+  await act(async () => {
+    typeKeys('I000123')
+    typeKeys('CNT0', document.body, false)
+    native.listener?.({ barcode: 'CNT000124' })
+  })
+  await finish()
+  await act(async () => { typeKeys('00124') })
+  expect(onScan.mock.calls).toEqual([['I000123']])
+  expect(onBusyScan.mock.calls).toEqual([[]])
+  await act(async () => { typeKeys('CNT000124') })
+  expect(onScan.mock.calls).toEqual([['I000123'], ['CNT000124']])
+})
+
+test('原生整码后的键盘同码晚到，沿用回声保护，不把中途停顿当作下一箱', async () => {
+  const { onScan, onBusyScan, finish } = await busyScanner()
+  await act(async () => {
+    native.listener?.({ barcode: 'I000123' })
+    typeKeys('I00', document.body, false)
+  })
+  await finish()
+  await act(async () => {
+    vi.advanceTimersByTime(80)
+    typeKeys('0123')
+  })
+  expect(onScan.mock.calls).toEqual([['I000123']])
+  expect(onBusyScan).not.toHaveBeenCalled()
+})
+
+test.each(['广播', '键盘'])('忙时无回车的箱码和下一次独立%s扫码分开处理', async source => {
+  const { onScan, onBusyScan, finish } = await busyScanner()
+  await act(async () => {
+    typeKeys('I000123')
+    typeKeys('B000124', document.body, false)
+  })
+  await finish()
+  await act(async () => {
+    vi.advanceTimersByTime(65)
+    if (source === '广播') native.listener?.({ barcode: 'I000125' })
+    else typeKeys('I000125')
+  })
+  expect(onScan.mock.calls).toEqual([['I000123'], ['I000125']])
+  expect(onBusyScan.mock.calls).toEqual([[]])
+})
+
+test('同箱重复和双通道回声、短码、输入框、弹窗暂停均不报漏扫', async () => {
+  const { onScan, onBusyScan, onDuplicate, finish } = await busyScanner()
+  await act(async () => { native.listener?.({ barcode: 'I000123' }) })
+  await act(async () => {
+    typeKeys('I000123')
+    native.listener?.({ barcode: 'I000123' })
+    native.listener?.({ barcode: '  9  ' })
+    native.listener?.({ barcode: 'P000987' })
+    typeKeys('R001234')
+    typeKeys('I0')
+    const input = document.createElement('input')
+    host.append(input)
+    expect(typeKeys('I000124', input)).toBe(false)
+    input.remove()
+    const dialog = document.createElement('div')
+    dialog.dataset.pdaScanPaused = 'true'
+    host.append(dialog)
+    typeKeys('I000124')
+    native.listener?.({ barcode: 'I000124' })
+    dialog.remove()
+  })
+  await finish()
+  await act(async () => { vi.advanceTimersByTime(210) })
+  expect(onBusyScan).not.toHaveBeenCalled()
+  expect(onDuplicate).not.toHaveBeenCalled()
+  expect(onScan.mock.calls).toEqual([['I000123']])
+  await act(async () => { native.listener?.({ barcode: 'I000123' }) })
+  expect(onDuplicate).toHaveBeenCalledExactlyOnceWith('I000123')
+})
+
+test('未开始硬件扫码的禁用、页面忙碌和待确认均不触发漏扫指引', async () => {
+  const onScan = vi.fn(async () => ({ kind: 'pending' as const, requestKey: 'scan-1' }))
+  const onBusyScan = vi.fn()
+  for (const disabled of [true, false]) {
+    await act(async () => root.render(<PdaScanner onScan={onScan} onBusyContainerScan={onBusyScan} disabled={disabled} busy={disabled} />))
+    if (!disabled) await act(async () => { typeKeys('I000123') })
+    await act(async () => {
+      typeKeys('I000124')
+      native.listener?.({ barcode: 'I000125' })
+    })
+  }
+  expect(onBusyScan).not.toHaveBeenCalled()
+  expect(onScan.mock.calls).toEqual([['I000123']])
+})
+
+test('手输提交中不触发硬件连扫指引，原输入不被覆盖', async () => {
+  const { onScan, onBusyScan, finish } = await busyScanner()
+  await act(async () => { host.querySelector('button')!.click() })
+  const input = host.querySelector('input')!
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, 'I000123')
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  await act(async () => {
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
+    native.listener?.({ barcode: 'I000124' })
+    typeKeys('I000125')
+  })
+  expect(input.value).toBe('I000123')
+  await finish()
+  expect(onScan.mock.calls).toEqual([['I000123']])
+  expect(onBusyScan).not.toHaveBeenCalled()
+})
+
 test.each([
   { mode: '首字符后切换', first: 'I', rest: '000123', back: false, timer: false },
   { mode: '回车前切换', first: 'I000123', rest: '', back: false, timer: false },

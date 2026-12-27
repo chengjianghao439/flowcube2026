@@ -1958,3 +1958,9 @@ Android 在打开安装界面前核对下载包哈希（清单提供时）、包
 - **同仓只读查看与执行权限解耦**：`frontend/src/router/pdaRoutes.tsx` 与 `frontend/src/pages/pda/index.tsx` 允许具备 `pda.warehouse.execute` 且持有对应 `*.view` 权限的同仓仓员只读打开本仓所有任务列表与详情页（后端对应读接口 `my-sku/:productId`、`pick-suggestions`、`pick-route`、`return-out-pending`、`sorting-bin-pending`、`putaway-suggestion` 放行 `*.view`）；写操作区域由 `frontend/src/hooks/usePdaWriteAccess.ts` 按具体执行权限门控（系统管理员 `roleId=1` 拥有最大权限，其他岗位严格校验 `pda.warehouse.execute` + 写权限）。特别守卫 `/pda/pack/:id` 的自动建箱 `useEffect`：无 `warehouse.task.pack` 时严禁自动 `POST /api/packages`。
 - **换班接续刷新新鲜度与待补分拣格可见**：全部 PDA 详情页查询统一声明 `refetchOnMount: 'always'`、`refetchOnWindowFocus: true`、`refetchOnReconnect: true`（关键作业页配合 10–15s 在线轮询，满足 `test:frontend-polling-contract`）；`/pda/sort` 新增「待主管补分配分拣格」只读提示卡，消除 `status=3` 无格任务的 PDA 盲区；`/pda/stock-init` 展示待 ERP 审批（`status=5`）只读状态与漂移提示。
 - **多 PDA 同仓接续**。盘点、期初、其他出库、拣货与分拣依靠正式表与轮询接续。盘点与期初保存绑定打开明细时的版本，后台刷新不得把新版本套到旧输入。盘点跨库位扫码保留打开时的逐箱版本和零盘状态。期初出现冲突时保留本机输入，手动加载最新记录后重新核实。只有复扫前后版本都匹配才沿用编辑内容。若有新上架箱，不自动套用上一轮整品零实盘确认。
+
+### 拣货处理中连续扫码
+
+按单和按商品拣货在上一次硬件扫码处理期间收到不同的完整库存码时，提示操作员核对已拣记录，等页面就绪再补扫遗漏的箱。首箱成功、自动切换行和任务完成都保留提示。已完成时只提示核对实物。点击“已核对”只收起本页提示。
+
+未受理的码不排队、不进入防重记录、不持久化、不自动提交。忙时开始输入的键盘串即使在恢复就绪后才收到结束键，也不能单独提交尾部。同箱重复、广播与键盘的同码回声、弹窗暂停和手输沿用原保护。回归覆盖 `PdaScanner.native.test.tsx`、`task.test.tsx` 和 `picking-sku.test.tsx`。

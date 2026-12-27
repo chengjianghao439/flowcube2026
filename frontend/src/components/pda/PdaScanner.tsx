@@ -15,6 +15,7 @@ import { useRef, useState, useCallback, useEffect, useLayoutEffect } from 'react
 import { isComposingKey } from '@/lib/pdaInput'
 import { Loader2, Keyboard, ScanLine, PauseCircle } from 'lucide-react'
 import { usePdaScanner } from '@/hooks/usePdaScanner'
+import { parseBarcode } from '@/utils/barcode'
 
 const MANUAL_REPEAT_WINDOW_MS = 1000
 
@@ -42,6 +43,8 @@ interface PdaScannerProps {
   allowManualEntry?: boolean
   /** 同一条码 1 秒内重复扫描时触发（可选，比如弹提示告诉用户"重复扫码"）；不传则静默丢弃 */
   onDuplicate?: (barcode: string) => void
+  /** 拣货扫码处理中另扫了库存码，只通知核对，不保留或自动补交条码。 */
+  onBusyContainerScan?: () => void
   /** 仅偏离库位二次确认时允许短时间内的第二次同源实扫 */
   allowIntentionalRepeat?: boolean
 }
@@ -59,6 +62,7 @@ export default function PdaScanner({
   disabledReason = '扫码已暂停，请先处理当前提示',
   allowManualEntry = true,
   onDuplicate,
+  onBusyContainerScan,
   allowIntentionalRepeat = false,
 }: PdaScannerProps) {
   const manualInputRef = useRef<HTMLInputElement>(null)
@@ -71,7 +75,7 @@ export default function PdaScanner({
   const current = useRef({ disabled, resolution })
   current.current = { disabled, resolution }
   const mounted = useRef(true)
-  const flight = useRef(false)
+  const flight = useRef<'hardware' | 'manual' | null>(null)
   const lastManualScan = useRef<{ barcode: string; time: number } | null>(null)
   const manualEpoch = useRef(0)
   const manualOpen = useRef(false)
@@ -168,14 +172,14 @@ export default function PdaScanner({
       }
       lastManualScan.current = { barcode: code, time: now }
     }
-    flight.current = true
+    flight.current = source
     const epoch = manualEpoch.current
     if (focusTimer.current) clearTimeout(focusTimer.current)
     setProcessing(true)
     let result: void | PdaScanOutcome
     try { result = await onScan(code) }
     catch { result = 'rejected' } // 页面负责可见业务原因；拒绝不能被吞成成功或未处理Promise。
-    finally { flight.current = false; if (mounted.current) setProcessing(false) }
+    finally { flight.current = null; if (mounted.current) setProcessing(false) }
     if (!mounted.current || epoch !== manualEpoch.current || result === 'ignored') return
     if (typeof result === 'object' && result.kind === 'pending') {
       pending.current = { requestKey: result.requestKey, epoch, manual: source === 'manual' }
@@ -199,6 +203,10 @@ export default function PdaScanner({
     scanTarget,
     onStaleInput,
     canAccept: () => !current.current.disabled && !flight.current && !pending.current,
+    busyScan: onBusyContainerScan && {
+      active: () => flight.current === 'hardware' && !manualOpen.current,
+      onMissed: code => { if (parseBarcode(code).type === 'container') onBusyContainerScan() },
+    },
     onDuplicate,
     allowIntentionalRepeat,
   })

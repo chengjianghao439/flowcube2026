@@ -40,6 +40,7 @@ import { PERMISSIONS } from '@/lib/permission-codes'
 import { useCriticalPdaAction } from '@/hooks/useCriticalPdaAction'
 import PreviousSkuShortages from '@/components/pda/PreviousSkuShortages'
 import { useShortageReport } from '@/components/pda/useShortageReport'
+import { usePickRescanNotice } from '@/components/pda/usePickRescanNotice'
 import { qty as formatQty } from '@/lib/format'
 import { roundQuantity } from '@/lib/qtyStep'
 import { parseBarcode } from '@/utils/barcode'
@@ -334,6 +335,7 @@ export default function PdaPickingSkuPage() {
     if (!pendingLines.length) return null
     return pendingLines.find(l => l.itemId === selectedItemId) ?? pendingLines[0]
   }, [pendingLines, selectedItemId])
+  const rescan = usePickRescanNotice(productId, canPick && !!activeLine)
 
   const displayEntries = useMemo(() => {
     const entries: Array<{
@@ -805,6 +807,7 @@ export default function PdaPickingSkuPage() {
         {shortage.flash?.type === 'err' && <PdaFlash flash={shortage.flash} inline />}
         {recoveryNotice}
         {shortageNotice}
+        {rescan.notice}
         {(lastPickedReceipt || pendingPrintJobIds.length > 0) && (
           <div className="w-full rounded-2xl border border-primary/30 bg-primary/5 p-3.5 text-left space-y-1.5">
             {lastPickedReceipt && (
@@ -1043,6 +1046,7 @@ export default function PdaPickingSkuPage() {
 
       {canPick ? (
         <PdaBottomBar>
+          {rescan.notice}
           {activeLine && detail && (
             <div className="flex items-center justify-between gap-2 text-xs tabular-nums">
               <span className="min-w-0 text-muted-foreground [overflow-wrap:anywhere]">
@@ -1059,6 +1063,7 @@ export default function PdaPickingSkuPage() {
           )}
           <PdaScanner
             onScan={handleScan}
+            onBusyContainerScan={rescan.onBusyScan}
             scanTarget={activeLine ? `${activeLine.warehouseId}:${activeLine.taskId}:${activeLine.itemId}` : undefined}
             onStaleInput={() => warn('订单已切换，请核对后重新扫码或输入')}
             resolution={pendingScan && (pendingScan.action === 'pick' ? pickAction : readyAction).phase === 'failed'

@@ -232,6 +232,32 @@ test('待拣订单在扣除扫码栏的独立区域内滚动，键盘浏览不�
   expect(host.textContent).toContain('当前扫入：SL20261208002')
 })
 
+test('按商品拣货忙时连扫，自动切到下一单仍提示核对，补扫必须由员工发起', async () => {
+  await mount()
+  await act(async () => { buttonByText('SL20261208003').click() })
+  let finish!: () => void
+  api.submitScan.mockReturnValueOnce(new Promise<void>(resolve => { finish = resolve }))
+  await gunScan('I000002')
+  await gunScan('I000001')
+  expect(host.textContent).toContain('有扫码未计入')
+  api.detail.mockResolvedValue({ ...DETAIL, totalPicked: 10, totalRemaining: 10, lines: [DETAIL.lines[0]] })
+  await act(async () => finish())
+  await settle()
+  expect(host.textContent).toContain('SL20261208002')
+  expect(host.textContent).toContain('有扫码未计入')
+  expect(host.textContent).toContain('补扫')
+  expect(api.submitScan).toHaveBeenCalledTimes(1)
+  await act(async () => { buttonByText('已核对').click() })
+  expect(host.textContent).not.toContain('有扫码未计入')
+  expect(api.submitScan).toHaveBeenCalledTimes(1)
+  await gunScan('I000001')
+  expect(api.submitScan).toHaveBeenCalledTimes(2)
+  expect(api.submitScan).toHaveBeenLastCalledWith(
+    expect.objectContaining({ taskId: 1, itemId: 101, barcode: 'I000001' }), 'sku-stable-key',
+  )
+  expect(api.logError).not.toHaveBeenCalled()
+})
+
 test('点击切换待拣订单后，扫码会落账到选中的订单行并在整单拣齐时自动推进', async () => {
   await mount()
   await act(async () => { buttonByText('SL20261208003').click() })
