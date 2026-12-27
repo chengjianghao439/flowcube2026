@@ -1,5 +1,5 @@
-import { useEffect, useId, useRef, useState } from 'react'
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { useEffect, useId, useRef, useState, useSyncExternalStore } from 'react'
+import { onlineManager, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import PageHeader from '@/components/shared/PageHeader'
 import { SectionCard } from '@/components/shared/SectionCard'
 import { SoftStatusLabel } from '@/components/shared/StatusBadge'
@@ -41,6 +41,7 @@ import {
   type HrEmployee,
   type HrPayroll,
   type HrSocialRate,
+  type HrSocialRateUpdate,
 } from '@/api/hr'
 import { getActiveAccountsApi } from '@/api/finance'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
@@ -57,6 +58,18 @@ const rateFields = [
   ['baseMin', '基数下限'], ['baseMax', '基数上限'],
 ] as const
 type RateField = typeof rateFields[number][0]
+type RateDraft = { source: HrSocialRate; edits: Partial<Record<RateField, string>> }
+const subscribeOnline = (listener: () => void) => onlineManager.subscribe(listener)
+const readOnline = () => onlineManager.isOnline()
+
+function matchesRateScope(rates: HrSocialRate | undefined, year: string, companyId: number): rates is HrSocialRate {
+  return rates?.year === year && rates.companyId === companyId
+}
+
+function hasRateRevision(rates: HrSocialRate | undefined): rates is HrSocialRate & { revision: string } {
+  return !!rates && typeof rates.revision === 'string' && /^[0-9a-f]{64}$/.test(rates.revision)
+}
+
 type GrossLine = { lineId: number; gross: number }
 
 class PayAccessChanged extends Error {}
@@ -121,7 +134,8 @@ function PayrollWorkspace({ companyId, canManage, canViewAccounts }: { companyId
   const [editingEmp, setEditingEmp] = useState<HrEmployee | null>(null)
   const [ratesDialogOpen, setRatesDialogOpen] = useState(false)
   const [rateYear, setRateYear] = useState(() => todayYmd().slice(0, 4))
-  const [rateDraft, setRateDraft] = useState<Partial<Record<RateField, string>>>({})
+  const [rateDraft, setRateDraft] = useState<RateDraft | null>(null)
+  const [rereadingRates, setRereadingRates] = useState(false)
   const [payrollDialogOpen, setPayrollDialogOpen] = useState(false)
   const [empName, setEmpName] = useState('')
   const [empNo, setEmpNo] = useState('')
@@ -173,9 +187,11 @@ function PayrollWorkspace({ companyId, canManage, canViewAccounts }: { companyId
     enabled: ratesDialogOpen && hasYear,
     staleTime: 0,
   })
-  const rates = socialRatesQuery.data
-  const ratesMatch = rates?.year === rateYear && (rates.companyId == null || rates.companyId === companyId)
-  const rateValue = (field: RateField) => rateDraft[field] ?? (ratesMatch ? String(rates[field]) : '')
+  // 首次改动即保留当时的六项和版本。网络重连后的查询不得把别人的新值混入本次编辑。
+  const latestRates = socialRatesQuery.data
+  const rates = rateDraft?.source ?? latestRates
+  const ratesMatch = matchesRateScope(rates, rateYear, companyId)
+  const rateValue = (field: RateField) => rateDraft?.edits[field] ?? (ratesMatch ? String(rates[field]) : '')
   const ratesValid = ratesMatch && rateFields.every(([field]) => {
     const text = rateValue(field)
     const value = Number(text)
@@ -184,7 +200,6 @@ function PayrollWorkspace({ companyId, canManage, canViewAccounts }: { companyId
     return text.trim() !== '' && Number.isFinite(value) && value >= 0 && (!ratio || value <= 1)
       && Math.abs(scaled - Math.round(scaled)) < 0.00001
   })
-  const ratesReady = ratesMatch && !socialRatesQuery.isFetching && !socialRatesQuery.isError
   const accountsReady = payDialogOpen && accountsQuery.isSuccess && accountsQuery.fetchStatus === 'idle'
   const activeAccounts = accountsReady ? accountsQuery.data : []
   const selectedAccount = activeAccounts.find(account => String(account.id) === payAccountId)
@@ -224,14 +239,44 @@ function PayrollWorkspace({ companyId, canManage, canViewAccounts }: { companyId
     onSuccess: () => { toast.success('员工在职状态已更新'); void qc.invalidateQueries({ queryKey: ['hr-employees'] }) },
   })
   const saveRateMut = useMutation({
-    mutationFn: (input: HrSocialRate) => upsertHrSocialRateApi(input),
+    mutationFn: async (input: HrSocialRateUpdate) => {
+      if (useCompanyStore.getState().companyId !== companyId) throw new Error('账套已变化，请重新核对。')
+      const saved = await upsertHrSocialRateApi(input)
+      if (!matchesRateScope(saved, input.values.year, companyId) || !hasRateRevision(saved)) {
+        throw new Error('保存结果无法核实，请重新打开核对。')
+      }
+    },
     onSuccess: (_, input) => {
+      void qc.invalidateQueries({ queryKey: ['hr-social-rates', companyId, input.values.year], refetchType: 'none' })
+      if (useCompanyStore.getState().companyId !== companyId) return
       toast.success('社保公积金比例已保存')
       setRatesDialogOpen(false)
-      void qc.invalidateQueries({ queryKey: ['hr-social-rates', companyId, input.year], refetchType: 'none' })
     },
-    onError: (e: Error) => toast.error(e.message || '保存失败'),
+    onError: (e: Error & { code?: string }) => {
+      if (e.code !== 'HR_RATE_REVISION_CONFLICT' && useCompanyStore.getState().companyId === companyId) {
+        toast.error(e.message || '保存失败')
+      }
+    },
   })
+  const online = useSyncExternalStore(subscribeOnline, readOnline)
+  const ratesBusy = saveRateMut.isPending || rereadingRates
+  const rateConflict = saveRateMut.error?.code === 'HR_RATE_REVISION_CONFLICT'
+    || (rateDraft && (!matchesRateScope(latestRates, rateYear, companyId) || latestRates.revision !== rates?.revision))
+  const ratesReady = online && !ratesBusy && ratesMatch && hasRateRevision(rates) && !rateConflict
+    && socialRatesQuery.fetchStatus === 'idle' && socialRatesQuery.isSuccess
+  const rereadRates = async () => {
+    if (!readOnline()) return
+    setRereadingRates(true)
+    try {
+      const result = await socialRatesQuery.refetch()
+      if (result.isSuccess && matchesRateScope(result.data, rateYear, companyId) && hasRateRevision(result.data)) {
+        setRateDraft(null)
+        saveRateMut.reset()
+      }
+    } finally {
+      setRereadingRates(false)
+    }
+  }
   const batchSaveMut = useMutation({
     mutationFn: async ({ payrollId, lines }: { payrollId: number; lines: GrossLine[] }) => {
       const result = await batchUpdateHrPayrollLinesApi(payrollId, lines)
@@ -345,7 +390,8 @@ function PayrollWorkspace({ companyId, canManage, canViewAccounts }: { companyId
           <div className="flex items-center gap-2">
             <Button size="sm" variant="outline" className="h-9" onClick={() => {
               setRateYear(todayYmd().slice(0, 4))
-              setRateDraft({})
+              setRateDraft(null)
+              saveRateMut.reset()
               setRatesDialogOpen(true)
             }}>
               社保比例
@@ -717,7 +763,7 @@ function PayrollWorkspace({ companyId, canManage, canViewAccounts }: { companyId
       <AppDialog
         dialogId="hr-social-rates"
         open={ratesDialogOpen}
-        onOpenChange={open => { if (!open && saveRateMut.isPending) return; setRatesDialogOpen(open) }}
+        onOpenChange={open => { if (!open && ratesBusy) return; setRatesDialogOpen(open) }}
         title="社保公积金比例配置"
         formDialog
         sizeToContent
@@ -725,16 +771,21 @@ function PayrollWorkspace({ companyId, canManage, canViewAccounts }: { companyId
         defaultWidth={520}
         footer={
           <>
-            <Button variant="outline" disabled={saveRateMut.isPending} onClick={() => setRatesDialogOpen(false)}>取消</Button>
-            <Button disabled={!canManage || saveRateMut.isPending || !ratesReady || !ratesValid} onClick={() => {
+            <Button variant="outline" disabled={ratesBusy} onClick={() => setRatesDialogOpen(false)}>取消</Button>
+            <Button disabled={!canManage || !ratesReady || !ratesValid} onClick={() => {
+              if (!ratesReady || !hasRateRevision(rates) || !readOnline()) return
+              if (!rateDraft) setRateDraft({ source: rates, edits: {} })
               saveRateMut.mutate({
-                year: rateYear,
-                socialCompanyRate: Number(rateValue('socialCompanyRate')),
-                socialPersonalRate: Number(rateValue('socialPersonalRate')),
-                fundCompanyRate: Number(rateValue('fundCompanyRate')),
-                fundPersonalRate: Number(rateValue('fundPersonalRate')),
-                baseMin: Number(rateValue('baseMin')),
-                baseMax: Number(rateValue('baseMax')),
+                expectedRevision: rates.revision,
+                values: {
+                  year: rateYear,
+                  socialCompanyRate: Number(rateValue('socialCompanyRate')),
+                  socialPersonalRate: Number(rateValue('socialPersonalRate')),
+                  fundCompanyRate: Number(rateValue('fundCompanyRate')),
+                  fundPersonalRate: Number(rateValue('fundPersonalRate')),
+                  baseMin: Number(rateValue('baseMin')),
+                  baseMax: Number(rateValue('baseMax')),
+                },
               })
             }}>
               {saveRateMut.isPending ? '保存中…' : '保存比例'}
@@ -745,23 +796,41 @@ function PayrollWorkspace({ companyId, canManage, canViewAccounts }: { companyId
         <div className="space-y-3 text-sm">
           <label className="block space-y-1">
             <span>适用年度（YYYY）</span>
-            <Input className="h-8" value={rateYear} disabled={saveRateMut.isPending} inputMode="numeric" onChange={e => {
-              setRateYear(e.target.value.replace(/\D/g, '').slice(0, 4))
-              setRateDraft({})
+            <Input className="h-8" value={rateYear} disabled={ratesBusy} inputMode="numeric" onChange={e => {
+              const year = e.target.value.replace(/\D/g, '').slice(0, 4)
+              if (year === rateYear) return
+              setRateYear(year)
+              setRateDraft(null)
+              saveRateMut.reset()
             }} />
           </label>
+          {hasYear && !online && <p role="status" className="text-muted-foreground">网络已暂停，请恢复连接后核对本年度配置。</p>}
           {!hasYear ? (
             <p className="text-muted-foreground">请输入四位年度。</p>
-          ) : socialRatesQuery.isError ? (
+          ) : !rateDraft && socialRatesQuery.isPaused ? null
+            : !rateDraft && socialRatesQuery.isError ? (
             <QueryErrorState title="社保公积金比例加载失败" error={socialRatesQuery.error} onRetry={() => void socialRatesQuery.refetch()} compact />
-          ) : socialRatesQuery.isFetching ? (
+          ) : !rateDraft && socialRatesQuery.isFetching ? (
             <p role="status" className="text-muted-foreground">正在加载 {rateYear} 年的比例…</p>
           ) : !ratesMatch ? (
             <p role="alert" className="text-destructive-ink">费率与当前年度或账套不符，请重新打开核对。</p>
           ) : (
             <>
+              {!hasRateRevision(rates) ? (
+                <p role="alert" className="text-destructive-ink">当前服务未提供配置版本，请更新服务后再保存。</p>
+              ) : (rateConflict || socialRatesQuery.isError) && (
+                <div className="space-y-2">
+                  <p role="alert" className="text-destructive-ink">
+                    {socialRatesQuery.isError ? '未能读取最新配置，已保留本次输入。' : '本年度配置已变化，请重新核对。'}
+                    重新读取会放弃本次输入，替换为已保存的六项数值。
+                  </p>
+                  <Button variant="outline" size="sm" disabled={!online || ratesBusy || socialRatesQuery.isFetching} onClick={() => void rereadRates()}>
+                    {rereadingRates ? '读取中…' : '重新读取'}
+                  </Button>
+                </div>
+              )}
               <p className="text-muted-foreground">
-                {rates.id == null && rateFields.every(([field]) => rates[field] === 0) ? '本年度尚未配置，核算时按零费率处理。' : ''}
+                {!rateConflict && rates.id == null && rateFields.every(([field]) => rates[field] === 0) ? '本年度尚未配置，核算时按零费率处理。' : ''}
                 比例用小数填写，例如 0.1 表示 10%。基数上限为 0 时不限上限。
               </p>
               <div className="grid grid-cols-2 gap-3">
@@ -772,10 +841,10 @@ function PayrollWorkspace({ companyId, canManage, canViewAccounts }: { companyId
                       className="h-8 text-right tabular-nums" type="number" min={0}
                       max={field.endsWith('Rate') ? 1 : undefined}
                       step={field.endsWith('Rate') ? '0.0001' : '0.01'}
-                      value={rateValue(field)} disabled={saveRateMut.isPending}
+                      value={rateValue(field)} disabled={ratesBusy || !hasRateRevision(rates)}
                       onChange={e => {
                         const value = e.target.value
-                        setRateDraft(prev => ({ ...prev, [field]: value }))
+                        setRateDraft(prev => ({ source: prev?.source ?? rates, edits: { ...prev?.edits, [field]: value } }))
                       }}
                     />
                   </label>

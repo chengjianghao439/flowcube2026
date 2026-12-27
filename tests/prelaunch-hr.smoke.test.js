@@ -18,6 +18,52 @@ async function createTestFundAccount(companyId, code, name, openingBalance = 100
   )
   return r.insertId
 }
+async function verifyRateRevision(ctx, token, companyId) {
+  async function request(year, body, status, code) {
+    const r = await fetch(`${ctx.baseUrl}/api/hr/social-rates${body ? '' : '?year=' + year}`, {
+      method: body ? 'PUT' : 'GET',
+      headers: { Authorization: `Bearer ${token}`, 'X-Company-Id': String(companyId), 'Content-Type': 'application/json' },
+      body: body && JSON.stringify(body),
+    })
+    const result = await r.json()
+    assert.equal(r.status, status)
+    if (code) assert.equal(result.code, code)
+    return result.data
+  }
+  const read = year => request(year, undefined, 200)
+  const zero = { year: '2031', socialCompanyRate: 0, socialPersonalRate: 0, fundCompanyRate: 0, fundPersonalRate: 0, baseMin: 0, baseMax: 0 }
+  const empty = await read(zero.year)
+  assert.match(empty.revision, /^[0-9a-f]{64}$/)
+  assert.equal(empty.companyId, companyId)
+  assert.equal(empty.id, undefined)
+  const next = { ...zero, year: '2032', socialCompanyRate: 0.1276, baseMax: 23456.78 }
+  const save = (body, status = 200, code) => request(null, body, status, code)
+  const conflict = 'HR_RATE_REVISION_CONFLICT'
+  const legacy = 'HR_RATE_REVISION_REQUIRED'
+  const create = { values: zero, expectedRevision: empty.revision }
+  for (const bad of [{ values: zero }, { ...zero, ...create }, { ...zero, expectedRevision: empty.revision },
+    { ...create, values: { ...zero, fundCompanyRate: 1.1 } }, { ...create, expectedRevision: null }]) {
+    await save(bad, 400)
+  }
+  assert.deepEqual(await read(zero.year), empty)
+  await save({ ...create, values: next }, 409, conflict)
+  const initial = await save(create)
+  assert.ok(initial.id > 0)
+  assert.notEqual(initial.revision, empty.revision)
+  await save(create, 409, conflict)
+  await save(zero, 409, legacy)
+  const first = await save(next)
+  assert.deepEqual(await read(next.year), first)
+  await save({ ...next, baseMax: 0 }, 409, legacy)
+  assert.deepEqual(await read(next.year), first)
+  const change = { expectedRevision: initial.revision, values: { ...zero, fundPersonalRate: 0.0789 } }
+  const saved = await save(change)
+  assert.equal(saved.fundPersonalRate, 0.0789)
+  assert.notEqual(saved.revision, initial.revision)
+  await save({ ...change, values: { ...zero, baseMin: 3200 } }, 409, conflict)
+  assert.deepEqual(await read(zero.year), saved)
+}
+
 async function main() {
   const ctx = await prepareSmokeContext()
   const stamp = Date.now()
@@ -47,6 +93,7 @@ async function main() {
       const httpLine = (await hr.getPayroll(httpPayroll.id, companyId)).lines[0]
       const saved = await request('PATCH', `${httpPayroll.id}/lines/${httpLine.id}`, { gross: 123 }, token, companyId, `hr-http-${stamp}`)
       assert.equal(saved.status, 200); assert.equal((await saved.json()).data.gross, 123)
+      await test('同账套费率区分空年和全零，阻止旧页覆盖、跨年和过时保存', () => verifyRateRevision(ctx, token, companyId))
     })
     await test('未录入工资不能核算，事务不生成个税或汇总', async () => {
       await assert.rejects(hr.calculatePayroll(payroll.id, op, companyId), /录入/)

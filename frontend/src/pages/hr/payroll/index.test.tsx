@@ -42,6 +42,7 @@ describe('HrPayrollPage', () => {
     vi.clearAllMocks()
     vi.mocked(hrApi.getHrPayrollDetailApi).mockReset()
     vi.mocked(hrApi.getHrSocialRatesApi).mockReset()
+    vi.mocked(hrApi.upsertHrSocialRateApi).mockReset()
     vi.mocked(hrApi.batchUpdateHrPayrollLinesApi).mockReset()
     useAuthStore.getState().login('test', null, {
       id: 1,
@@ -125,18 +126,20 @@ describe('HrPayrollPage', () => {
     await act(async () => option!.click())
     await settle()
   }
-  const rates = {
+  const field = (label: string) => [...document.body.querySelectorAll('label')].find(el => el.textContent?.includes(label))!.querySelector('input')!
+  const rateValues = {
     year: todayYmd().slice(0, 4), socialCompanyRate: 0.235, socialPersonalRate: 0.04,
     fundCompanyRate: 0.036, fundPersonalRate: 0.031, baseMin: 3200, baseMax: 28500,
   }
+  const rates = { ...rateValues, companyId: 1, revision: 'a'.repeat(64) }
 
   it('按适用年度回填已保存的费率和基数，切换年份只提交目标年度', async () => {
-    const next = { ...rates, year: String(Number(rates.year) + 1), socialPersonalRate: 0.0625 }
+    const values = { ...rateValues, year: String(Number(rates.year) + 1), socialPersonalRate: 0.0625 }
+    const next = { ...values, companyId: 1, revision: 'b'.repeat(64) }
     vi.mocked(hrApi.getHrSocialRatesApi).mockImplementation(async year => year === next.year ? next : rates)
     vi.mocked(hrApi.upsertHrSocialRateApi).mockResolvedValue(next)
     await mount()
     await click(findButton('社保比例'))
-    const field = (label: string) => [...document.body.querySelectorAll('label')].find(el => el.textContent?.includes(label))!.querySelector('input')!
     expect(hrApi.getHrSocialRatesApi).toHaveBeenCalledWith(rates.year)
     expect(field('个人社保总比例').value).toBe('0.04')
     expect(field('基数下限').value).toBe('3200')
@@ -148,7 +151,89 @@ describe('HrPayrollPage', () => {
     expect(findButton('保存比例')?.disabled).toBe(true)
     await fill(field('单位社保总比例'), '0.235')
     await click(findButton('保存比例'))
-    expect(hrApi.upsertHrSocialRateApi).toHaveBeenCalledWith(next)
+    expect(hrApi.upsertHrSocialRateApi).toHaveBeenCalledWith({ values, expectedRevision: next.revision })
+  })
+
+  it('已在编辑时后台重取保留全部原值和输入，主动重新读取后才用最新版本', async () => {
+    const fresh = { ...rates, baseMin: 5500, revision: 'c'.repeat(64) }
+    vi.mocked(hrApi.getHrSocialRatesApi).mockResolvedValueOnce(rates).mockResolvedValue(fresh)
+    vi.mocked(hrApi.upsertHrSocialRateApi).mockResolvedValue({ ...fresh, baseMax: 30000, revision: 'd'.repeat(64) })
+    await mount()
+    await click(findButton('社保比例'))
+    await fill(field('基数上限'), '29999')
+    await act(async () => { await qc.invalidateQueries({ queryKey: ['hr-social-rates'] }) })
+    await settle()
+    expect(field('基数下限').value).toBe('3200')
+    expect(field('基数上限').value).toBe('29999')
+    expect(findButton('保存比例')?.disabled).toBe(true)
+    expect(document.body.textContent).toContain('重新读取会放弃本次输入')
+    expect(hrApi.upsertHrSocialRateApi).not.toHaveBeenCalled()
+    await click(findButton('重新读取'))
+    expect(field('基数下限').value).toBe('5500')
+    expect(field('基数上限').value).toBe('28500')
+    await fill(field('基数上限'), '30000')
+    await click(findButton('保存比例'))
+    expect(hrApi.upsertHrSocialRateApi).toHaveBeenCalledWith({
+      values: { ...rateValues, baseMin: 5500, baseMax: 30000 }, expectedRevision: fresh.revision,
+    })
+  })
+
+  it('保存时发现版本冲突，保留输入，重读成功前禁止重发', async () => {
+    vi.mocked(hrApi.getHrSocialRatesApi).mockResolvedValueOnce(rates).mockRejectedValueOnce(new Error('合成读回异常'))
+      .mockResolvedValue({ ...rates, baseMin: 5500, revision: 'f'.repeat(64) })
+    vi.mocked(hrApi.upsertHrSocialRateApi).mockRejectedValueOnce(
+      Object.assign(new Error('请重新读取后核对'), { status: 409, code: 'HR_RATE_REVISION_CONFLICT' }))
+    await mount()
+    await click(findButton('社保比例'))
+    await fill(field('个人社保总比例'), '0.05')
+    await click(findButton('保存比例'))
+    expect(field('个人社保总比例').value).toBe('0.05')
+    expect(findButton('保存比例')?.disabled).toBe(true)
+    await click(findButton('重新读取'))
+    expect(field('个人社保总比例').value).toBe('0.05')
+    expect(findButton('保存比例')?.disabled).toBe(true)
+    expect(hrApi.upsertHrSocialRateApi).toHaveBeenCalledTimes(1)
+    expect(document.body.textContent).toContain('未能读取最新配置，已保留本次输入')
+    await click(findButton('重新读取'))
+    expect(field('个人社保总比例').value).toBe('0.04')
+    expect(field('基数下限').value).toBe('5500')
+    expect(findButton('保存比例')?.disabled).toBe(false)
+  })
+
+  it.each([
+    [{ ...rates, revision: undefined }, '请更新'],
+    [{ ...rates, companyId: 2 }, '账套不符'],
+    [{ ...rates, year: '2020' }, '年度'],
+  ] as const)('费率响应缺少版本或不属于本次查询时阻止提交 %#', async (response, message) => {
+    vi.mocked(hrApi.getHrSocialRatesApi).mockResolvedValue(response)
+    await mount()
+    await click(findButton('社保比例'))
+    expect(findButton('保存比例')?.disabled).toBe(true)
+    expect(document.body.textContent).toContain(message)
+    expect(hrApi.upsertHrSocialRateApi).not.toHaveBeenCalled()
+  })
+
+  it('断网时保留编辑内容并暂停费率保存，恢复后先核对当前年度', async () => {
+    const online = onlineManager.isOnline()
+    vi.mocked(hrApi.getHrSocialRatesApi).mockResolvedValueOnce(rates)
+      .mockResolvedValue({ ...rates, baseMin: 4800, revision: 'e'.repeat(64) })
+    try {
+      await mount()
+      await click(findButton('社保比例'))
+      await fill(field('基数上限'), '29999')
+      await act(async () => onlineManager.setOnline(false))
+      expect(findButton('保存比例')?.disabled).toBe(true)
+      expect(document.body.textContent).toContain('恢复连接')
+      await act(async () => onlineManager.setOnline(true))
+      await settle()
+      expect(field('基数下限').value).toBe('3200')
+      expect(field('基数上限').value).toBe('29999')
+      expect(findButton('保存比例')?.disabled).toBe(true)
+      expect(findButton('重新读取')).toBeTruthy()
+      expect(hrApi.upsertHrSocialRateApi).not.toHaveBeenCalled()
+    } finally {
+      await act(async () => onlineManager.setOnline(online))
+    }
   })
 
   it('费率加载失败不能用默认值覆盖原配置，切账套关闭原弹窗', async () => {

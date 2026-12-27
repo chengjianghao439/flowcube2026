@@ -29,9 +29,7 @@ export interface HrPayroll {
   createdAt: string
 }
 
-export interface HrSocialRate {
-  id?: number
-  companyId?: number
+export interface HrSocialRateValues {
   year: string
   socialCompanyRate: number
   socialPersonalRate: number
@@ -39,6 +37,17 @@ export interface HrSocialRate {
   fundPersonalRate: number
   baseMin: number
   baseMax: number
+}
+
+export interface HrSocialRate extends HrSocialRateValues {
+  id?: number
+  companyId: number
+  revision?: string // 旧服务无版本，仍可查看
+}
+
+export interface HrSocialRateUpdate {
+  values: HrSocialRateValues
+  expectedRevision: string
 }
 
 export interface HrPayrollLine {
@@ -78,8 +87,10 @@ export const updateHrEmployeeApi = (id: number, body: Partial<{
   isActive: boolean
 }>) => client.put<unknown>(`/hr/employees/${id}`, body)
 
-export const getHrSocialRatesApi = (year: string) => client.get<HrSocialRate>('/hr/social-rates', { params: { year } })
-export const upsertHrSocialRateApi = (body: HrSocialRate) => client.put<HrSocialRate>('/hr/social-rates', body)
+export const getHrSocialRatesApi = (year: string) =>
+  client.get<HrSocialRate>('/hr/social-rates', { params: { year }, skipGlobalError: true })
+export const upsertHrSocialRateApi = (body: HrSocialRateUpdate) =>
+  client.put<HrSocialRate>('/hr/social-rates', body, { skipGlobalError: true })
 
 export const getHrPayrollsApi = (params?: { page?: number; pageSize?: number; period?: string }) =>
   client.get<PaginatedData<HrPayroll>>('/hr/payrolls', { params })

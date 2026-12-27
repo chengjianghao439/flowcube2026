@@ -30,7 +30,7 @@ const paySchema = z.object({
   paidDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
   accountId: z.coerce.number().int().positive('请选择发放工资的资金账户'),
 })
-const socialRatesSchema = z.object({
+const socialRateValues = z.object({
   year: z.string().regex(/^\d{4}$/, '年度格式应为 YYYY'),
   socialCompanyRate: z.number().min(0).max(1),
   socialPersonalRate: z.number().min(0).max(1),
@@ -39,6 +39,11 @@ const socialRatesSchema = z.object({
   baseMin: z.number().min(0),
   baseMax: z.number().min(0),
 })
+// 旧服务会剥掉平铺请求中的额外字段。新页使用独立外层，不能被当作旧版首次录入。
+const socialRatesSchema = z.union([
+  z.strictObject({ values: socialRateValues.strict(), expectedRevision: z.string().regex(/^[0-9a-f]{64}$/) }),
+  socialRateValues.extend({ values: z.never().optional(), expectedRevision: z.never().optional() }),
+])
 
 router.use(authMiddleware)
 router.use(companyScope)
