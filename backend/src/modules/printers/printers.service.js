@@ -96,6 +96,19 @@ async function allocateUniqueCodeGlobally(baseCode) {
   }
 }
 
+function printerWarehouseId(value) {
+  if (value == null || value === '') return null
+  const id = typeof value === 'string' ? Number(value) : value
+  if (!Number.isSafeInteger(id) || id <= 0) throw new AppError('仓库编号无效', 400)
+  return id
+}
+
+// 改仓同时保护旧仓的用途和新仓的存活状态。两个方向都先锁较小编号。
+async function lockPrinterWarehouses(conn, previous, next, scope) {
+  const ids = [...new Set([previous, next].filter(id => id != null).map(Number))].sort((a, b) => a - b)
+  for (const id of ids) await lockWarehouse(conn, id, scope)
+}
+
 async function create({
   name,
   code,
@@ -111,10 +124,7 @@ async function create({
   if (!code) throw new AppError('编码不能为空', 400)
   if (!type) throw new AppError('类型不能为空', 400)
   const mode = normalizePrintMode(printMode, { strict: printMode !== undefined })
-  const wh =
-    warehouseId != null && warehouseId !== '' && Number.isFinite(Number(warehouseId))
-      ? Number(warehouseId)
-      : null
+  const wh = printerWarehouseId(warehouseId)
   assertBoundWarehouseInScope(scopeWarehouseIds, wh, '打印机')
   // 兜底 'manual' 而非 null：printers.source 在历史库中为 NOT NULL DEFAULT 'manual'，
   // 显式传 NULL 不会回落到列默认值，会直接报错 —— 桌面端「从本机添加」不传 source，正会踩到。
@@ -126,6 +136,7 @@ async function create({
   let id
   try {
     await conn.beginTransaction()
+    if (wh != null) await lockWarehouse(conn, wh, scopeWarehouseIds)
     if (clientIdVal) {
       await assertClientForPrinter(clientIdVal, wh, scopeWarehouseIds, conn)
       await assertUniqueName(conn, clientIdVal, nameNorm)
@@ -157,19 +168,19 @@ async function update(id, input, scopeWarehouseIds = null) {
     const [[row]] = await conn.query('SELECT * FROM printers WHERE id=? FOR UPDATE', [id])
     if (!row) throw new AppError('打印机不存在', 404)
     assertBoundWarehouseInScope(scopeWarehouseIds, row.warehouse_id, '打印机')
-    const wh = input.warehouseId === undefined ? row.warehouse_id : input.warehouseId == null || input.warehouseId === '' ? null : Number(input.warehouseId)
-    if (wh != null && (!Number.isSafeInteger(wh) || wh <= 0)) throw new AppError('仓库编号无效', 400)
+    const wh = printerWarehouseId(input.warehouseId === undefined ? row.warehouse_id : input.warehouseId)
     assertBoundWarehouseInScope(scopeWarehouseIds, wh, '打印机')
     const name = input.name === undefined ? row.name : normalizePrinterName(input.name)
     if (!name) throw new AppError('名称不能为空', 400)
     const clientId = input.clientId === undefined ? row.client_id : String(input.clientId || '').trim() || null
-    // Status/description edits must still work for retired or legacy stations. Only a
-    // new association (including moving its warehouse) needs a live credential.
-    if (clientId && (clientId !== row.client_id || Number(wh) !== Number(row.warehouse_id))) await assertClientForPrinter(clientId, wh, scopeWarehouseIds, conn)
-    const changed = clientId !== row.client_id || wh !== row.warehouse_id || name !== row.name || (input.type ?? row.type) !== row.type
+    const previousWarehouseId = row.warehouse_id == null ? null : Number(row.warehouse_id)
+    const associationChanged = clientId !== row.client_id || wh !== previousWarehouseId
+    const changed = associationChanged || name !== row.name || (input.type ?? row.type) !== row.type
     const disabling = input.status === 0 && row.status === 1
     if (changed || disabling) {
-      await lockWarehouse(conn, row.warehouse_id, scopeWarehouseIds)
+      await lockPrinterWarehouses(conn, previousWarehouseId, wh, scopeWarehouseIds)
+      // 只有新关联需要有效工作站，保留旧工作站停用和编辑说明的入口。
+      if (clientId && associationChanged) await assertClientForPrinter(clientId, wh, scopeWarehouseIds, conn)
       await assertIdle(conn, id)
       if (changed) {
         if (clientId) await assertUniqueName(conn, clientId, name, id)

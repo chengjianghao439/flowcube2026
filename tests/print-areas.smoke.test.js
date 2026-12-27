@@ -291,6 +291,34 @@ test('分区绑定、同名设备、整批领取和断线保护', async t => {
       await pool.query('DELETE FROM inventory_warehouses WHERE id=?', [warehouseId])
     } finally { await pool.end() }
   })
+  await t.test('虚拟打印机新建与改仓核对目标存在性，保留停用仓和无仓旧值', async sub => {
+    const [old] = await pool.query('INSERT INTO inventory_warehouses(name, code, deleted_at) VALUES (?,?,NOW())', ['已删仓', key + 'x'])
+    const [off] = await pool.query('INSERT INTO inventory_warehouses(name, code, is_active) VALUES (?,?,0)', ['停用仓', key + 'y'])
+    const targets = [old.insertId, off.insertId]
+    const codes = [key + 'm', key + 'n', key + 'o']
+    const created = []
+    sub.after(async () => {
+      if (created.length) await pool.query('DELETE FROM printers WHERE id IN (?)', [created])
+      await pool.query('DELETE FROM inventory_warehouses WHERE id IN (?)', [targets])
+    })
+    const input = { name: '合成虚拟机', code: codes[0], type: 1, warehouseId: old.insertId }
+    const all = [warehouseId, ...targets]
+    await assert.rejects(printers.create(input, scope), { code: 'WAREHOUSE_SCOPE_DENIED' })
+    await assert.rejects(printers.create(input, all), { statusCode: 404 })
+    const item = await printers.create({ ...input, warehouseId: String(warehouseId) }, scope)
+    created.push(item.id)
+    assert.equal(item.warehouseId, warehouseId)
+    await assert.rejects(printers.update(item.id, { warehouseId: old.insertId }, all), { statusCode: 404 })
+    assert.equal((await printers.findById(item.id, scope)).warehouseId, warehouseId)
+    assert.equal((await printers.update(item.id, { warehouseId: off.insertId }, all)).warehouseId, off.insertId)
+    assert.equal((await printers.update(item.id, { warehouseId: '', description: '保留兼容' })).warehouseId, null)
+    for (const [i, value] of [null, ''].entries()) {
+      const global = await printers.create({ ...input, code: codes[i + 1], warehouseId: value })
+      created.push(global.id)
+      assert.equal(global.warehouseId, null)
+      await assert.rejects(printers.update(global.id, { warehouseId }, scope), { code: 'WAREHOUSE_SCOPE_DENIED' })
+    }
+  })
   const [a, b] = await Promise.all(clients.map(clientId => provisionTestPrintClient(pool, { warehouseId, clientId })))
   const area = name => areas.save({ warehouseId, name, status: 1 }, scope)
   const east = await area('东区')

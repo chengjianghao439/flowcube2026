@@ -765,3 +765,65 @@ test('系统驱动和两种 RAW 都在第二份前复核，停止后不换模式
   assert.equal(gdi.subarray(0, 3).toString('hex'), 'efbbbf')
   assert.match(gdi.toString(), /for \(\$i = 0;[\s\S]*?\$CheckBeforeSend[\s\S]*?FC_CHECK[\s\S]*?\[Console\]::Out\.Flush\(\)[\s\S]*?\[Console\]::In\.ReadLine\(\)[\s\S]*?exit [1-9][\s\S]*?\$doc\.Print\(\)/)
 })
+
+test('手工打印机新建和换仓在写入前按仓库编号顺序锁存活主档', async () => {
+  const build = (source, { gone, busy, bound } = {}) => {
+    const row = { id: 7, warehouse_id: source, name: '合成打印机', code: 'P', type: 1, status: 1, client_id: null }
+    const events = []
+    const conn = {
+      beginTransaction: async () => events.push('begin'), commit: async () => events.push('commit'),
+      rollback: async () => events.push('rollback'), release: () => events.push('release'),
+      async query(sql, params) {
+        if (sql.includes('FROM inventory_warehouses')) {
+          assert.match(sql, /deleted_at IS NULL FOR UPDATE/)
+          events.push(params[0])
+          return [params[0] === gone ? [] : [{ id: params[0] }]]
+        }
+        if (sql.includes('FROM printers')) return [[row]]
+        if (sql.includes('FROM print_jobs')) return [busy ? [{ id: 9 }] : []]
+        if (sql.includes('FROM printer_bindings')) return [bound ? [{ id: 8 }] : []]
+        assert.match(sql, /^(INSERT INTO|UPDATE) printers/)
+        row.warehouse_id = params[sql.startsWith('INSERT') ? 4 : 7]
+        events.push('write')
+        return [{ insertId: 7, affectedRows: 1 }]
+      },
+    }
+    const pool = { getConnection: async () => conn, query: async sql => [sql.includes('WHERE code=') ? [] : [row]] }
+    const svc = load('backend/src/modules/printers/printers.service.js', dbStub(pool))
+    return {
+      events, move: (warehouseId, scope) => svc.update(7, { warehouseId }, scope),
+      create: (warehouseId, scope) => svc.create({ name: row.name, code: row.code, type: row.type, warehouseId }, scope),
+    }
+  }
+  for (const [from, to, locks] of [[9, 2, [2, 9]], [2, 9, [2, 9]], [null, 2, [2]], [9, '', [9]]]) {
+    const f = build(from)
+    assert.equal((await f.move(to)).warehouseId, to === '' ? null : to)
+    assert.deepEqual(f.events, ['begin', ...locks, 'write', 'commit', 'release'])
+  }
+  const creating = build(null)
+  assert.equal((await creating.create('9', [9])).warehouseId, 9)
+  assert.deepEqual(creating.events, ['begin', 9, 'write', 'commit', 'release'])
+  for (const method of ['create', 'move']) {
+    const f = build(2, { gone: 9 })
+    await assert.rejects(f[method](9, [2, 9]), { statusCode: 404 })
+    assert.deepEqual(f.events, ['begin', ...(method === 'move' ? [2] : []), 9, 'rollback', 'release'])
+    const denied = build(2)
+    await assert.rejects(denied[method](9, [2]), { code: 'WAREHOUSE_SCOPE_DENIED' })
+    assert.ok(!denied.events.includes(9) && !denied.events.includes('write'))
+  }
+  for (const state of [{ busy: true }, { bound: true }]) {
+    const f = build(2, state)
+    await assert.rejects(f.move(9), { statusCode: 409 })
+    assert.deepEqual(f.events, ['begin', 2, 9, 'rollback', 'release'])
+  }
+})
+
+test('手工打印机不能将无效仓库静默改为不限仓', async () => {
+  const service = load('backend/src/modules/printers/printers.service.js', dbStub({
+    query: async () => assert.fail('不应分配打印机编码'),
+    getConnection: async () => assert.fail('不应开始绑定'),
+  }))
+  for (const warehouseId of [0, '0', 'abc', 1.1, true, [1], {}, Number.MAX_SAFE_INTEGER + 1]) {
+    await assert.rejects(service.create({ name: '合成', type: 1, code: 'P', warehouseId }), { statusCode: 400 })
+  }
+})
