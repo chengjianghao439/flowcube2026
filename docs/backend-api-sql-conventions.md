@@ -872,3 +872,11 @@ Excel 日期单元格将 mysql2 的北京时间业务时刻转换为 UTC 分量�
 `POST /api/sale/:id/reserve` 和 `POST /api/sale/:id/release` 可携带 `expectedReserveFingerprint` 和 `expectedReservationEventId`。前者使用预览的 `reserveFingerprint`，后者使用 `reservationEventId`，包括尚无事件时的 0。整单已占齐或仅能释放时，先对齐订单详情和履约明细，用详情的 `editFingerprint` 作为 `expectedReserveFingerprint`。
 
 锁定销售单后先检查单头和全部明细的仓库范围，核对原键内容，已有成功回执仍返回原结果。新操作在事务内核对本单版本和本次提交的最近事件，失效返回 `409 SALE_RESERVATION_PREVIEW_CONFLICT`，不改变实际预占。携带依据的普通释放将依据纳入原键校验，不带依据的历史请求沿用原有内容摘要。套单释放沿原单据版本校验。
+
+### 往来编号容量
+
+迁移 360 将 `payment_records.party_id` 和 `stock_outbound_order_items.supplier_id` 从有符号 INT 扩为有符号 BIGINT。保留历史空值、负数、注释和索引，业务接口仍只接受有效的安全整数编号。核销、记账和出库流程不变。
+
+- 先核对两张表、引用列、往来索引及双向外键。遇到 `__flowcube_check_party_link_columns_before_widening__` 先查明结构差异，禁止直接绕过预检。
+- 整数改型需要复制表。预留临时空间和暂停写入的维护窗口，备份并验证恢复后再升级。允许一张表已扩宽后的重跑。写入大编号后直接缩回 INT 会丢失数据，恢复应使用已验证备份并核对后续写入。
+- `smoke:audit-remediation-20260924` 对账列定义和合成边界行，并验证第二表不兼容时第一表保持原状。

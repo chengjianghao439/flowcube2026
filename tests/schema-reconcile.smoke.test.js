@@ -171,3 +171,54 @@ test('快照迁移预检拒绝生成列，并在两种反斜杠模式下保留�
     } finally { await conn.end() }
   }
 })
+
+test('手工账款与其他出库的往来引用可保留历史有符号数和大编号', async () => {
+  const mysql = require('../backend/node_modules/mysql2/promise')
+  const conn = await mysql.createConnection({ ...validateTestEnvironment(), multipleStatements: true })
+  const suffix = require('node:crypto').randomBytes(5).toString('hex')
+  const tables = ['payment_records', 'stock_outbound_order_items']
+  const names = tables.map(table => table + '_' + suffix)
+  const created = []
+  try {
+    const [columns] = await conn.query(
+      `SELECT TABLE_NAME t,COLUMN_NAME c,COLUMN_TYPE ty,IS_NULLABLE n,COLUMN_DEFAULT d,COLUMN_COMMENT note
+         FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE()
+          AND (TABLE_NAME,COLUMN_NAME) IN (('payment_records','party_id'),('stock_outbound_order_items','supplier_id'))
+        ORDER BY TABLE_NAME`)
+    assert.deepEqual(columns.map(r => [r.t, r.c, r.ty, r.n, r.d, r.note]), [
+      [tables[0], 'party_id', 'bigint', 'YES', null, '往来单位 ID（供应商/客户）'],
+      [tables[1], 'supplier_id', 'bigint', 'YES', null, ''],
+    ])
+    const sql = require('node:fs').readFileSync(path.resolve(__dirname, '../backend/src/database/360_party_link_capacity.sql'), 'utf8')
+    const fixture = sql.replace(/\bpayment_records\b/g, names[0]).replace(/\bstock_outbound_order_items\b/g, names[1])
+    assert.doesNotMatch(fixture, /\b(payment_records|stock_outbound_order_items)\b/)
+    await conn.query("CREATE TABLE ?? (id INT PRIMARY KEY, type INT, party_id INT NULL COMMENT '往来单位 ID（供应商/客户）', KEY idx_payment_records_party(type,party_id)) ENGINE=InnoDB", [names[0]])
+    created.push(names[0])
+    await conn.query("CREATE TABLE ?? (id INT PRIMARY KEY, supplier_id INT NULL COMMENT '自定义') ENGINE=InnoDB", [names[1]])
+    created.push(names[1])
+    const [pay, draft] = names
+    await conn.query('INSERT INTO ?? VALUES (1,1,NULL),(2,1,-2147483648),(3,2,2147483647)', [pay])
+    await conn.query('INSERT INTO ?? VALUES (1,NULL),(2,-2147483648),(3,2147483647)', [draft])
+    const shape = async () => {
+      const [rows] = await conn.query(
+        "SELECT COLUMN_TYPE ty FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN (?) AND COLUMN_NAME IN ('party_id','supplier_id') ORDER BY TABLE_NAME", [names])
+      return rows.map(r => r.ty)
+    }
+    await assert.rejects(conn.query(fixture), /__flowcube_check_party_link_columns_before_widening__/)
+    assert.deepEqual(await shape(), ['int', 'int'])
+    await conn.query('ALTER TABLE ?? MODIFY supplier_id INT NULL DEFAULT NULL', [draft])
+    await conn.query(fixture)
+    await conn.query('INSERT INTO ?? VALUES (4,1,2147483648)', [pay])
+    await conn.query('INSERT INTO ?? VALUES (4,2147483648)', [draft])
+    await conn.query(fixture)
+    assert.deepEqual(await shape(), ['bigint', 'bigint'])
+    for (const [table, column] of [[pay, 'party_id'], [draft, 'supplier_id']]) {
+      const [values] = await conn.query('SELECT ?? AS v FROM ?? ORDER BY id', [column, table])
+      assert.deepEqual(values.map(row => row.v), [null, -2147483648, 2147483647, 2147483648])
+    }
+  } finally {
+    try {
+      for (const table of created) await conn.query('DROP TABLE ??', [table])
+    } finally { await conn.end() }
+  }
+})
