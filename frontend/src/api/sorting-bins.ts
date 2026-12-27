@@ -1,3 +1,4 @@
+import { submitLabelIssue } from '@/lib/printReprintIntent'
 import { withRequestKeyHeaders } from '@/lib/requestKey'
 import { desktopLocalPrintRequestHeaders } from '@/lib/desktopLocalPrint'
 import type { PrintDispatchHint } from './racks'
@@ -169,6 +170,7 @@ export const autoAssignSortingBinsApi = (requestKey: string) =>
   )
 
 export interface SortingBinPrintLabelResult {
+  replayed?: boolean
   queued: boolean
   jobId: number | null
   printerCode: string | null
@@ -179,6 +181,7 @@ export interface SortingBinPrintLabelResult {
 }
 
 export interface SortingBinBatchPrintResult {
+  replayed?: boolean
   total: number
   queuedCount: number
   unprintableCount: number
@@ -188,15 +191,22 @@ export interface SortingBinBatchPrintResult {
 }
 
 export const printSortingBinLabelApi = (id: number) =>
-  client.post<SortingBinPrintLabelResult>(
-    `/sorting-bins/${id}/print-label`,
-    {},
-    { headers: desktopLocalPrintRequestHeaders() },
-  )
+  submitLabelIssue<SortingBinPrintLabelResult>('print.sortingBin', [id], (key, config) =>
+    client.post<SortingBinPrintLabelResult>('/sorting-bins/' + id + '/print-label', {}, {
+      ...config, headers: withRequestKeyHeaders(key, desktopLocalPrintRequestHeaders()),
+    }), result => result.queued === true
+      ? Number.isSafeInteger(result.jobId) && Number(result.jobId) > 0
+      : result.queued === false && result.jobId === null)
 
-export const printSortingBinLabelsApi = (ids: number[]) =>
-  client.post<SortingBinBatchPrintResult>(
-    '/sorting-bins/print-labels',
-    { ids },
-    { headers: desktopLocalPrintRequestHeaders() },
-  )
+export const printSortingBinLabelsApi = (ids: number[]) => {
+  const original = [...ids]
+  return submitLabelIssue<SortingBinBatchPrintResult>('print.sortingBins', original, (key, config) =>
+    client.post<SortingBinBatchPrintResult>('/sorting-bins/print-labels', { ids: original }, {
+      ...config, headers: withRequestKeyHeaders(key, desktopLocalPrintRequestHeaders()),
+    }), result => result.total === new Set(original).size
+      && Array.isArray(result.jobIds) && result.jobIds.length === result.queuedCount
+      && result.jobIds.every(id => Number.isSafeInteger(id) && id > 0)
+      && result.queuedCount === new Set(result.jobIds).size
+      && Number.isSafeInteger(result.unprintableCount) && result.unprintableCount >= 0
+      && result.total === result.queuedCount + result.unprintableCount)
+}

@@ -72,7 +72,12 @@ test('分拣格单格与批量打印：依次按仓回退选机、校验仓库�
   const labelSvc = loadWithStubs('backend/src/modules/sorting-bins/sorting-bins.label.js', {
     '../../config/db': {
       pool: {
-        query: async (_sql, [ids]) => [rows.filter((r) => ids.includes(r.id))],
+        async getConnection() {
+          return {
+            query: async (_sql, [ids]) => [rows.filter((r) => ids.includes(r.id))],
+            async beginTransaction() {}, async commit() {}, async rollback() {}, release() {},
+          }
+        },
       },
     },
     '../../utils/warehouseScope': scope,
@@ -101,7 +106,7 @@ test('分拣格单格与批量打印：依次按仓回退选机、校验仓库�
       },
     },
     '../print-jobs/print-jobs.command': {
-      create: async (payload) => {
+      createWithinTransaction: async (_conn, payload) => {
         seq += 1
         const job = { id: seq, printerCode: 'P-88', printerName: '一号仓标签机', ...payload }
         createdJobs.push(job)
@@ -147,6 +152,8 @@ test('分拣格单格与批量打印：依次按仓回退选机、校验仓库�
   assert.equal(batch.queuedCount, 2)
   assert.equal(batch.unprintableCount, 1)
   assert.equal(batch.jobIds.length, 2)
+  assert.ok(createdJobs[1].dispatchBatch)
+  assert.equal(createdJobs[1].dispatchBatch, createdJobs[2].dispatchBatch)
 
   // 6) 批量打印：包含越权仓库格位整批拒绝
   await assert.rejects(

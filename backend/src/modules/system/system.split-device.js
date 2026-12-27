@@ -8,6 +8,7 @@ const workReceipts = [
   require('../transfer/transfer.work-receipt'),
   require('../inventory/inventory.case-receipt'),
   require('../print-jobs/print-jobs.raw-receipt'),
+  require('../print-jobs/print-jobs.issue'),
   require('../printer-bindings/config-receipt'),
 ]
 const workGuard = action => workReceipts.find(domain => domain.isWorkAction(action))?.assertWorkReceipt

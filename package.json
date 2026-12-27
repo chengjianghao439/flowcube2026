@@ -34,7 +34,7 @@
     "test:export-filters": "node --test tests/export-list-filters-passthrough.test.js",
     "test:development-visibility": "node --test tests/oplogs-development-visibility.test.js tests/users-development-visibility.test.js",
     "test:label": "node scripts/generate-print-defaults.cjs --check && node tests/label-geometry.test.js && node tests/label-zpl.test.js && node tests/label-geometry-frontend.test.js && node --test tests/label-raster.test.js tests/print-defaults.test.js",
-    "test:print": "node tests/print-policy.test.js && node tests/print-status.test.js && node --test tests/retention-reprint-contract.test.js tests/print-reroute-pager.test.js tests/label-multi-mode-print.test.js tests/sorting-bin-print-label.test.js",
+    "test:print": "node tests/print-policy.test.js && node tests/print-status.test.js && node --test tests/retention-reprint-contract.test.js tests/print-reroute-pager.test.js tests/label-multi-mode-print.test.js tests/sorting-bin-print-label.test.js tests/print-issue.test.js tests/print-issue-client.test.js tests/print-bin-selection.test.js",
     "test:print-barcode-void": "node --test tests/print-barcode-void-guard.test.js",
     "test:print-purge": "node tests/print-jobs-purge.test.js",
     "smoke:retention-reprint-owned": "bash scripts/repair-smoke-ephemeral.sh --retention-reprint",

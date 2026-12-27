@@ -416,15 +416,28 @@ async function fail(id, { ackToken, errorMessage } = {}, scopeWarehouseIds = nul
   return findById(id, scopeWarehouseIds)
 }
 
-async function retry(id, scopeWarehouseIds = null) {
+async function retry(id, scopeWarehouseIds = null, context = {}) {
   const conn = await pool.getConnection()
   try {
     await conn.query('SET TRANSACTION ISOLATION LEVEL READ COMMITTED')
     await conn.beginTransaction()
-    const [job] = await lockPrintJobs(conn, [id], scopeWarehouseIds)
+    let intent
+    if (context.requestKey) {
+      const { beginIssue, RETRY } = require('./print-jobs.issue')
+      intent = await beginIssue(conn, RETRY, [id], { ...context, scopeWarehouseIds })
+    }
+    const [job] = await lockPrintJobs(conn, [id], scopeWarehouseIds, null, { readSortingBin: !intent?.replay })
     if (!job) throw new AppError('打印任务不存在', 404, 'PRINT_JOB_NOT_FOUND')
+    if (intent?.replay) {
+      await conn.commit()
+      return { ...intent.replay, replayed: true }
+    }
     if (job.status !== STATUS.FAILED || job.dispatch_reason === SUPERSEDED || (job.current && job.current.id !== job.id)) {
       throw new AppError('打印任务状态或来源已变化，无法重试', 409, 'PRINT_JOB_STATE_CONFLICT')
+    }
+    if (job.ref_type === 'sorting_bin' && job.sortingBinCode != null) {
+      // 旧任务的 ref_code 已经去过空白，不能依赖它证明原格号可扫码。
+      require('../sorting-bins/sorting-bins.code').assertSortingBinCode(job.sortingBinCode)
     }
     const { source } = job
     if (job.error_message === CONTAINER_VOID_MESSAGE || (job.ref_type === 'inventory_container' &&
@@ -461,6 +474,7 @@ async function retry(id, scopeWarehouseIds = null) {
     )
     await retireReplacedJobs(conn, [job.current])
     const result = await findById(id, scopeWarehouseIds, conn)
+    if (intent) await intent.finish([{ id, warehouseId: result.warehouseId, jobId: id }])
     await conn.commit()
     if (job.ref_type === 'inventory_container' && source?.inbound_task_id) {
       try { require('../fulfillment/fulfillment.refresh').notifyFulfillment('inbound', Number(source.inbound_task_id)) } catch {}

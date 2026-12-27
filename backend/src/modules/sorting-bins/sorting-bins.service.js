@@ -4,6 +4,7 @@
  */
 const { pool } = require('../../config/db')
 const AppError = require('../../utils/AppError')
+const { assertSortingBinCode } = require('./sorting-bins.code')
 const { withTransaction } = require('../../utils/tx')
 const { lockWarehouseReferences } = require('../warehouses/warehouse-references')
 const { assertInScope, scopeFilter } = require('../../utils/warehouseScope')
@@ -435,6 +436,7 @@ async function findAllWarehouses({ keyword = '', status = null, warehouseId = nu
 async function create({ code, warehouseId, remark }, scopeWarehouseIds = null) {
   assertInScope(scopeWarehouseIds, warehouseId, '分拣格')
   if (!code || !warehouseId) throw new AppError('编号和仓库不能为空', 400)
+  assertSortingBinCode(code)
   const [[exist]] = await pool.query(
     'SELECT id FROM sorting_bins WHERE warehouse_id=? AND code=?',
     [warehouseId, code],
@@ -459,6 +461,8 @@ async function create({ code, warehouseId, remark }, scopeWarehouseIds = null) {
 async function batchCreate({ warehouseId, prefix, from, to }, scopeWarehouseIds = null) {
   assertInScope(scopeWarehouseIds, warehouseId, '分拣格')
   if (from > to || to - from > 99) throw new AppError('序号范围无效（最多100个）', 400)
+  // 首位取决于前缀，末位始终是序号。不要把前缀末尾的中间空格误判为格号尾空格。
+  assertSortingBinCode(prefix + String(from).padStart(2, '0'))
   const created = []
   const conn = await pool.getConnection()
   try {

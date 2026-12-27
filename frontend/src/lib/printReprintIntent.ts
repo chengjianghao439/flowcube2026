@@ -1,7 +1,7 @@
 import apiClient from '@/api/client'
 import { getOperationRequestStatusApi } from '@/api/operation-requests'
 import { useAuthStore } from '@/store/authStore'
-interface Intent { version: 2; key: string; body: string; userId: number; baseURL: string; createdAt: number; phase: 'pending' | 'confirmed'; result?: unknown }
+interface Intent { version: 2; key: string; body: string; userId: number; baseURL: string; createdAt: number; phase: 'pending' | 'confirmed'; result?: unknown; issueProtocolAtSubmit?: 0 | 1 }
 type Config = { baseURL: string; _erpApiFallbackTried: boolean; _authSessionGeneration: number; skipGlobalError: boolean }
 const TTL = 7 * 86400000, listeners = new Set<() => void>(), flights = new Map<string, Promise<unknown>>()
 let revision = 0
@@ -39,7 +39,7 @@ export function listReprintIntents() {
 }
 function receiptMetadata(value: unknown) {
   // 回执只持久保留身份/任务元数据，不把物流标签内容、认证令牌或其它正文落盘。
-  const row = value as Record<string, unknown>, keys = ['queued', 'category', 'recordId', 'requestId', 'id', 'jobId', 'taskId', 'mode', 'count', 'jobIds', 'failedJobIds', 'containerIds', 'noPrinterCount']
+  const row = value as Record<string, unknown>, keys = ['queued', 'category', 'recordId', 'requestId', 'id', 'jobId', 'taskId', 'mode', 'count', 'jobIds', 'failedJobIds', 'containerIds', 'noPrinterCount', 'total', 'queuedCount', 'unprintableCount', 'printerId', 'printMode']
   return Object.fromEntries(keys.filter(k => row[k] !== undefined).map(k => [k, row[k]]))
 }
 function persist(resource: string, r: Intent) {
@@ -48,7 +48,45 @@ function persist(resource: string, r: Intent) {
   if (localStorage.getItem(storageKey(resource)) !== value) throw Error('无法保存补打意图，本次不能提交')
   notify()
 }
+type LabelIssue = 'print.sortingBin' | 'print.sortingBins' | 'print.printerTest'
+const issueAction = (resource: string) =>
+  /^issue:(print\.(?:sortingBin|sortingBins|printerTest)):[1-9]\d*(?:,[1-9]\d*)*$/.exec(resource)?.[1]
+
+// 一次明确点击产生一次意图。上次结果未知时，先核对原键；用户确认收到结果后再点，才用新键。
+export async function submitLabelIssue<T extends { replayed?: boolean }>(
+  action: LabelIssue, sourceIds: number[], send: (key: string, config: Config) => Promise<T>, validate: (data: T) => boolean,
+): Promise<T | null> {
+  if (!sourceIds.length || sourceIds.length > (action === 'print.sortingBins' ? 100 : 1)
+      || sourceIds.some(id => !Number.isSafeInteger(id) || id <= 0)) throw Error('请核对打印来源')
+  const ids = [...new Set(sourceIds)].sort((a, b) => a - b)
+  const resource = 'issue:' + action + ':' + ids.join(',')
+  const previous = getReprintIntent(resource)
+  const owner = reprintOwnerIdentity()
+  let posted = false
+  let value: T | null
+  try {
+    value = await submitReprintIntent<T>(resource, { action, ids }, (key, config) => {
+      posted = true
+      return send(key, config)
+    }, validate, {
+      newIntent: previous?.phase === 'confirmed',
+      expectedKey: previous?.key, expectedOwner: owner,
+    })
+  } catch (error) {
+    if (owner !== reprintOwnerIdentity()) return null
+    if (!posted && previous?.phase !== 'pending') throw error
+    const reason = error instanceof Error ? error.message : ''
+    if (reason.includes('打印队列') && reason.includes('现场纸张')) throw error
+    throw new Error((reason ? reason + '。' : '') + '无法确认原打印结果，已保留原记录，请核对打印队列和现场纸张，勿重复提交')
+  }
+  if (!value || owner !== reprintOwnerIdentity()) return null
+  if (!validate(value)) throw Error('打印结果无法确认，请核对原请求与现场纸张')
+  return posted ? value : { ...value, replayed: true }
+}
+
 const actionFor = (resource: string) => {
+  const issue = issueAction(resource)
+  if (issue) return issue
   const m = /^(?:barcode:(?:inbound|outbound|logistics):|inbound:)([1-9]\d*)$/.exec(resource)
   if (!m) throw Error('补打来源身份无效')
   return `${resource.startsWith('barcode:') ? 'print.barcodeReprint' : 'inbound.reprint'}.${m[1]}`
@@ -87,18 +125,51 @@ export async function submitReprintIntent<T>(resource: string, payload: unknown,
         const receipt = status.data as { version?: number; action?: string; result?: T; fingerprint?: string }
         const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(body))
         const fingerprint = [...new Uint8Array(bytes)].map(n => n.toString(16).padStart(2, '0')).join('')
-        if (receipt.version !== 1 || receipt.action !== actionFor(resource) || receipt.fingerprint !== fingerprint || receipt.result == null || !validate(receipt.result)) throw Error('补打返回结果无法确认，请保留原键并核对')
+        if (!receipt || receipt.version !== 1 || receipt.action !== actionFor(resource) || receipt.fingerprint !== fingerprint || receipt.result == null || !validate(receipt.result)) throw Error('补打返回结果无法确认，请保留原键并核对')
         if (!currentOwner() || read(resource, o)?.key !== intent.key) return null
         persist(resource, { ...intent, phase: 'confirmed', result: receiptMetadata(receipt.result) })
         return receipt.result
       }
       if (status.status !== 'not_found') throw Error('原补打结果尚待确认，请核对原请求和现场纸张')
+      if (issueAction(resource) && (intent.issueProtocolAtSubmit !== 1 || status.printIssueVersion !== 1
+        || status.data != null || status.resourceId != null || status.resourceType != null)) {
+        throw Error('无法确认原打印结果，已保留原记录，请核对打印队列和现场纸张，勿重复提交')
+      }
       if (options.queryOnly) throw Error('原补打结果暂无法查到，结果未知；请核对有效来源和现场纸张，勿重复补打')
       if (!intent.createdAt || Date.now() < intent.createdAt || Date.now() - intent.createdAt >= TTL - 120000) throw Error('原补打意图已过期，结果未知；禁止按旧意图重建。核对后如需另补，请明确选择另补一份')
     } else {
       if (options.queryOnly) throw Error('原补打意图已变化，请重新核对')
       const createdAt = Date.now()
       intent = { version: 2, key: `reprint-v2-${createdAt}-${crypto.randomUUID()}`, body, userId: o.userId!, baseURL: o.baseURL, createdAt, phase: 'pending' }
+      const issue = issueAction(resource)
+      if (issue) {
+        // 服务可能在两次点击间升级。仅凭当前查无无法排除旧端已入队。首次声明能力与原键一并保存。
+        const priorKey = read(resource, o)?.key ?? null
+        const checkUnused = async (key: string) => {
+          const probe = await getOperationRequestStatusApi(key, issue, config).catch(() => null)
+          if (!currentOwner() || (read(resource, o)?.key ?? null) !== priorKey) return null
+          if (probe?.status !== 'not_found' || probe.data != null || probe.resourceId != null || probe.resourceType != null) {
+            throw Error('无法确认打印回执服务，本次未提交，请核对打印队列和现场纸张')
+          }
+          return probe
+        }
+        const probe = await checkUnused(intent.key)
+        if (!probe) return null
+        intent.issueProtocolAtSubmit = probe.printIssueVersion === 1 ? 1 : 0
+        // 只在首次保存和投递前校时，避免电脑时间偏差使新键立刻失效。待核对的原键永不换时。
+        const serverTime = probe.printIssueTimeMs
+        if (intent.issueProtocolAtSubmit && serverTime != null &&
+            (!Number.isSafeInteger(serverTime) || !/^\d{13}$/.test(String(serverTime)))) {
+          throw Error('请核对打印服务时间，本次未提交')
+        }
+        if (intent.issueProtocolAtSubmit && serverTime != null && Math.abs(serverTime - createdAt) > 30000) {
+          intent.key = `reprint-v2-${serverTime}-${crypto.randomUUID()}`
+          const final = await checkUnused(intent.key)
+          if (!final) return null
+          if (final.printIssueVersion !== 1 || final.printIssueTimeMs == null || !Number.isSafeInteger(final.printIssueTimeMs)
+              || Math.abs(final.printIssueTimeMs - serverTime) > 30000) throw Error('请核对打印服务时间，本次未提交')
+        }
+      }
       persist(resource, intent)
     }
     if (!currentOwner() || read(resource, o)?.key !== intent.key) return null

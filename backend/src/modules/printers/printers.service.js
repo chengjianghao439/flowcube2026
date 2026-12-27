@@ -56,15 +56,15 @@ async function findAll({ type, scopeWarehouseIds = null } = {}) {
   return rows.map(fmt)
 }
 
-async function findById(id, scopeWarehouseIds = null) {
-  const [[row]] = await pool.query(
+async function findById(id, scopeWarehouseIds = null, exec = pool, lock = false) {
+  const [[row]] = await exec.query(
     `SELECT p.*, w.name AS warehouse_name,
             pc.last_seen >= DATE_SUB(NOW(),INTERVAL 30 SECOND) AND pc.revoked_at IS NULL AND pc.credential_hash IS NOT NULL AS online,
             pc.alias_name AS client_alias_name, pc.hostname AS client_hostname
      FROM printers p
      LEFT JOIN inventory_warehouses w ON w.id=p.warehouse_id
      LEFT JOIN print_clients pc ON pc.client_id = p.client_id
-     WHERE p.id=?`,
+     WHERE p.id=?${lock ? ' FOR SHARE OF p' : ''}`,
     [id],
   )
   if (!row) throw new AppError('打印机不存在', 404)
@@ -306,8 +306,19 @@ function beijingNowLabel(date = new Date()) {
   return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())} ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}:${pad(d.getUTCSeconds())}`
 }
 
-async function testPrint(id, { userId = null, scopeWarehouseIds = null } = {}) {
-  const printer = await findById(id, scopeWarehouseIds)
+async function testPrint(id, options = {}) {
+  if (!options.requestKey) return queueTestPrint(id, options)
+  const { withTransaction } = require('../../utils/tx')
+  const { beginIssue, TEST } = require('../print-jobs/print-jobs.issue')
+  return withTransaction(async conn => {
+    const intent = await beginIssue(conn, TEST, [id], options)
+    if (intent.replay) return { ...intent.replay, replayed: true }
+    return queueTestPrint(id, options, conn, intent)
+  }, { pool })
+}
+
+async function queueTestPrint(id, { userId = null, scopeWarehouseIds = null }, conn, intent) {
+  const printer = await findById(id, scopeWarehouseIds, conn, !!conn)
   if (printer.status !== 1) throw new AppError('该打印机已停用，请先启用后再测试打印', 400, 'PRINTER_DISABLED')
   if (!printer.clientId) throw new AppError('该打印机未绑定电脑，请先在连接打印机的电脑上完成绑定', 400, 'PRINTER_NOT_BOUND')
   if (printer.type === 3) throw new AppError('A4 打印机不使用标签队列，请到单据页面进行预览打印测试', 400, 'PRINTER_TEST_UNSUPPORTED')
@@ -342,7 +353,7 @@ async function testPrint(id, { userId = null, scopeWarehouseIds = null } = {}) {
       testCode: barcode,
     },
   })
-  const job = await printJobsCommand.create({
+  const payload = {
     printerId: printer.id,
     warehouseId: printer.warehouseId,
     jobType: printer.type === 2 ? 'waybill' : 'container_label',
@@ -354,7 +365,9 @@ async function testPrint(id, { userId = null, scopeWarehouseIds = null } = {}) {
     dispatchReason: 'test_print',
     createdBy: userId,
     scopeWarehouseIds,
-  })
+  }
+  const job = conn ? await printJobsCommand.createWithinTransaction(conn, payload) : await printJobsCommand.create(payload)
+  if (intent) await intent.finish([{ id, warehouseId: printer.warehouseId, jobId: Number(job.id) }], printer.printMode)
   return {
     jobId: job.id,
     printerId: printer.id,

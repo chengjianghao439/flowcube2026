@@ -118,11 +118,16 @@ function PrinterList({ capabilities }: { capabilities: ReturnType<typeof useClie
     if (!managePermissionRef.current || testPrint.isPending) return
     testPrint.mutate(p.id, {
       onSuccess: (res) => {
+        if (!res) return
+        if (res.replayed) {
+          toast.warning('已查到原测试任务，本次没有再次送印，请核对队列和出纸情况')
+          return
+        }
         const modeText = PRINT_MODE_LABELS[res.printMode] ?? res.printMode
         if (res.online) {
           toast.success(`测试标签已提交（${modeText}），请观察打印机出纸`)
         } else {
-          toast.warning(`测试标签已入队（${modeText}），当前所属电脑离线，上线后将自动出纸`)
+          toast.warning(`测试标签已入队（${modeText}），所属电脑离线，请在上线后核对队列和出纸情况`)
         }
       },
       onError: (e: unknown) => toast.error(e instanceof Error ? e.message : '测试打印提交失败'),

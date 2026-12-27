@@ -53,13 +53,14 @@ async function printLabel(req, res, next) {
   try {
     const slim = await labelSvc.enqueuePrintLabel(Number(req.params.id), {
       userId: req.user?.userId ?? req.user?.id ?? null,
-      scopeWarehouseIds: scopeOf(req),
+      requestKey: extractRequestKey(req),
+      scopeWarehouseIds: effectiveScopeOf(req),
     })
-    if (!slim) {
+    if (!slim || slim.queued === false) {
       return successResponse(
         res,
-        { queued: false, jobId: null, printerCode: null, printerName: null },
-        '未绑定打印机',
+        { queued: false, jobId: null, printerCode: null, printerName: null, ...(slim?.replayed ? { replayed: true } : {}) },
+        slim?.replayed ? '原请求未入队，本次未送印' : '未绑定打印机',
       )
     }
     const hint = slim.dispatchHint
@@ -75,6 +76,7 @@ async function printLabel(req, res, next) {
       res,
       {
         queued: true,
+        ...(slim.replayed ? { replayed: true } : {}),
         jobId: slim.id,
         printerCode: slim.printerCode,
         printerName: slim.printerName,
@@ -82,7 +84,7 @@ async function printLabel(req, res, next) {
         contentType: slim.contentType ?? null,
         content: slim.content ?? null,
       },
-      msg,
+      slim.replayed ? '已查到原打印任务，本次未重复送印' : msg,
     )
   } catch (err) {
     return next(err)
@@ -93,7 +95,8 @@ async function printLabels(req, res, next) {
   try {
     const result = await labelSvc.enqueueBatchPrintLabels(req.body.ids, {
       userId: req.user?.userId ?? req.user?.id ?? null,
-      scopeWarehouseIds: scopeOf(req),
+      requestKey: extractRequestKey(req),
+      scopeWarehouseIds: effectiveScopeOf(req),
     })
     const msg =
       result.queuedCount === 0
@@ -101,7 +104,7 @@ async function printLabels(req, res, next) {
         : result.unprintableCount > 0
           ? `已提交 ${result.queuedCount} 个分拣格条码，${result.unprintableCount} 个因仓库未绑定打印机跳过`
           : `已提交 ${result.queuedCount} 个分拣格条码打印`
-    return successResponse(res, result, msg)
+    return successResponse(res, result, result.replayed ? '已查到原批次，本次未重复送印' : msg)
   } catch (err) {
     return next(err)
   }

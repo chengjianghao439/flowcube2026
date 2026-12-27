@@ -154,6 +154,10 @@ const requestStatus = async (req, res, next) => {
       if (kinds.size) data.refundRequestVersion = 1
     }
     const assertWorkReceipt = await require('./system.split-device').ensureSplitReceiptDevice(req, res, receiptContext.matchedAction)
+    // 只进入四种打印动作。宽前缀用实际命中动作，查无时仅明确动作可声明协议。
+    if (/^print\.(?:sortingBins?|printerTest|jobRetry)$/.test(receiptContext.matchedAction ?? receiptContext.requestedAction)) {
+      await require('../print-jobs/print-jobs.issue').checkProtocol(req, res, receiptContext, data)
+    }
     if (String(receiptContext.matchedAction ?? '').startsWith('stockcheck.')
       && require('../stockcheck/stockcheck.work-receipt').isStockcheckWorkAction(receiptContext.matchedAction)) {
       const { requirePermission } = require('../../middleware/auth')
