@@ -446,7 +446,7 @@ C2仓库执行归还接点：`POST /scan-logs/cancel-return` 的kit分支用SO X
 
 普通列表控制器通过 `listPagination` 读取解析器给出的原始 `page`、`pageSize`，不要先用 `parseInt` 截断、按真值回退或转成字符串。重复键、数组、对象、小数和非法数值返回 400。兼容能转换为安全整数的数字字符串、原有空值和零值回退，保留商品选择、报废建议、操作日志各自的默认页长。其余查询字段逐项处理，授权范围始终来自当前身份。
 
-员工、工资、授信特批、客户门户对账单、采购计划、其他出库、仓库报缺和物流的运单、运费账单、结算列表也按原值校验。采购计划响应使用 SQL 实际采用的页码。物流三张列表保留服务层正整数约束。PDA 设备管理保留原来的有限整数转换，其他出库的 PDA 待处理队列默认每页 100 条、上限 200 条。详见 `tests/security-scope-reconciliation-pagination.test.js` 和 `tests/finance-document-scope.test.js`。
+员工、工资、授信特批、客户门户对账单、采购计划、其他出库、仓库报缺和物流的运单、运费账单、结算列表也按原值校验。采购计划响应使用 SQL 实际采用的页码。物流三张列表和库龄保留服务层正整数约束。补货页先校验原分页输入，仍按授权仓读取补货候选并在排序后分页。采购退货和销售退货选择原单时，`page`、`pageSize` 只接受单个正整数，拒绝数组、重复键和非整数。省略时默认第一页、每页 100 条，页长超过 200 返回 400。PDA 设备管理保留原来的有限整数转换，其他出库的 PDA 待处理队列默认每页 100 条、上限 200 条。详见 `tests/security-scope-reconciliation-pagination.test.js` 和 `tests/finance-document-scope.test.js`。
 
 普通列表用 `normalizePagination` 的同一份结果生成 SQL 的偏移量、行数和响应的 `pagination.page`、`pagination.pageSize`。省略和零值沿用第一页、每页 20 条的默认值，负整数归到 1，单次最多取 500 行。传入工具的非整数、非有限值、不安全整数和计算溢出的偏移量在执行分页 SQL 前返回 400。各接口原有参数解析仍有差异，不能用响应中的行数推测总数。打印列表和三类条码查询维持 `PRINT_PAGINATION_INVALID`，对账和其他专用列表保留更严的限制。
 

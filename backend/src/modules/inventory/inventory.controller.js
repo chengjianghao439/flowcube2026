@@ -345,8 +345,7 @@ async function replenishment(req, res, next) {
     const mode = req.query.mode === 'unified' ? 'unified' : 'replenishment'
     const source = ['all', 'replenishment', 'forecast'].includes(req.query.source) ? req.query.source : 'all'
     const result = await svc.getReplenishment({
-      page:           +req.query.page     || 1,
-      pageSize:       +req.query.pageSize || 20,
+      ...require('../../utils/pagination').listPagination(req.query),
       keyword:         req.query.keyword  || '',
       productId:       req.query.productId   ? +req.query.productId   : null,
       warehouseId:     req.query.warehouseId ? +req.query.warehouseId : null,
@@ -381,8 +380,7 @@ async function saveStockPolicies(req, res, next) {
 async function inventoryAging(req, res, next) {
   try {
     const result = await aging.getInventoryAging({
-      page: +req.query.page || 1,
-      pageSize: +req.query.pageSize || 20,
+      ...require('../../utils/pagination').listPagination(req.query),
       keyword: req.query.keyword || '',
       warehouseId: req.query.warehouseId ? +req.query.warehouseId : null,
       staleDays: req.query.staleDays ? +req.query.staleDays : 90,

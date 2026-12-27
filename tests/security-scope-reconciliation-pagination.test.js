@@ -282,12 +282,13 @@ const listControllers = listServices.map(([source, ...methods]) => [
 ])
 for (const [controller, ...handlers] of [
   ...listControllers,
+  ['inventory/inventory.controller', 'inventoryAging', 'replenishment'],
   ['portal/portal.controller', 'statements'],
   ['stock-outbound/stock-outbound.controller', 'list'],
   ['logistics/logistics.controller', 'list', 'listBills', 'listSettlements'],
 ]) {
-  const strict = controller === 'logistics/logistics.controller'
   for (const handler of handlers) {
+    const strict = controller === 'logistics/logistics.controller' || handler === 'inventoryAging'
     const label = controller + '.' + handler
     test(label + ' 保留缺省页长、空串、零、负整数处理与页长上限', async () => {
       const { calls, request } = listRequest(controller, handler)
@@ -295,7 +296,7 @@ for (const [controller, ...handlers] of [
       // 操作日志原来仅未传时用 30，显式传 0 或空串仍由普通分页回落到 20。
       const defaultSize = controller === 'oplogs/oplogs.controller' ? 30 : fallback
       const negative = [['page=-3&pageSize=-2', 1, 1], ['page=-3&pageSize=7', 1, 7], ['page=2&pageSize=-2', 2, 1]]
-      // 运单、运费账单和结算的服务要求正整数，不提前把负数改成 1。
+      // 库龄、运单、运费账单和结算的服务要求正整数，不提前把负数改成 1。
       if (strict) {
         for (const [query] of negative) {
           await assert.rejects(request(query), invalidPageError, query)
@@ -307,6 +308,14 @@ for (const [controller, ...handlers] of [
         ['page=0&pageSize=0', 1, fallback], ...(strict ? [] : negative),
         ['page=%2002%20&pageSize=015', 2, 15], ['page=2&pageSize=99999', 2, 500],
       ]) {
+        if (handler === 'replenishment') {
+          // 按批读取可见仓的补货候选，排序后内存分页。空候选时只查一次，90 天是补货模式的默认值。
+          assert.deepEqual(await request(query), { page, pageSize, total: 0 }, query)
+          assert.equal(calls.length, 1)
+          assert.match(calls[0].sql, /LIMIT 500 OFFSET \?/)
+          assert.deepEqual(calls[0].params, [90, 45, 90, [6, 7], 0])
+          continue
+        }
         assert.deepEqual(await request(query), { page, pageSize, total: 750 }, query)
         const reads = calls.filter(q => /LIMIT\s+\?\s+OFFSET\s+\?/i.test(q.sql))
         assert.equal(reads.length, 1)
@@ -330,6 +339,14 @@ for (const [controller, ...handlers] of [
     })
   }
 }
+
+test('统一补货分页保留预测模式、关键词与授权仓范围', async () => {
+  const { calls, request } = listRequest('inventory/inventory.controller', 'replenishment')
+  const page = await request('page=2&pageSize=11&mode=unified&keyword=ABC&scopeWarehouseIds[]=8')
+  assert.deepEqual(page, { page: 2, pageSize: 11, total: 0 })
+  assert.equal(calls.length, 1)
+  assert.deepEqual(calls[0].params, [30, 15, 30, '%ABC%', '%ABC%', [6, 7], 0])
+})
 
 test('PDA 设备管理沿用兼容分页，有限整数归一、作用域和 SQL 取值保持一致', async () => {
   // 对应 audit-remediation-pda.smoke.test.js 的 200 约定。设备管理有自己的整数转换规则。

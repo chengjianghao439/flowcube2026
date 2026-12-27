@@ -9,21 +9,25 @@ const vParams=s=>(req,res,next)=>{const r=s.safeParse(req.params);if(!r.success)
 const vQuery=s=>(req,res,next)=>{const r=s.safeParse(req.query);if(!r.success)return res.status(400).json({success:false,message:r.error.issues.map(e=>e.message).join('；'),data:null});req.query=r.data;next()}
 const idParam=z.object({id:z.coerce.number().int().positive('id 必须为正整数')})
 const sourceOrderQuery=z.object({orderNo:z.string().trim().min(1,'原单号不能为空')})
+// 先校验单值，再按既有规则转换。Number(['2']) 会把数组误当成页码。
+const sourcePageInput = z.union([z.string(), z.number()])
+const sourcePagination = {
+  page: sourcePageInput.pipe(z.coerce.number().int().positive()).optional(),
+  pageSize: sourcePageInput.pipe(z.coerce.number().int().positive().max(200)).optional(),
+}
 const purchaseSourceOrdersQuery=z.object({
   keyword:z.string().trim().max(100).optional(),
   supplierId:z.coerce.number().int().positive().optional(),
   warehouseId:z.coerce.number().int().positive().optional(),
   productId:z.coerce.number().int().positive().optional(),
   unit:z.string().trim().min(1).max(30).optional(),
-  page:z.coerce.number().int().positive().optional(),
-  pageSize:z.coerce.number().int().positive().max(200).optional(),
+  ...sourcePagination,
 })
 const saleSourceOrdersQuery=z.object({
   keyword:z.string().trim().max(100).optional(),
   customerId:z.coerce.number().int().positive().optional(),
   warehouseId:z.coerce.number().int().positive().optional(),
-  page:z.coerce.number().int().positive().optional(),
-  pageSize:z.coerce.number().int().positive().max(200).optional(),
+  ...sourcePagination,
 })
 const saleReturnListQuery=z.object({saleOrderNo:z.string().trim().min(1).max(50).optional()}).passthrough()
 const itemSchema=z.object({sourceItemId:z.number().int().positive().optional(),productId:z.number().int().positive(),productCode:z.string(),productName:z.string(),articleNumber:z.string().optional().nullable(),spec:z.string().optional().nullable(),color:z.string().optional().nullable(),unit:z.string(),entryUnit:z.string().optional(),quantity:z.number().positive(),unitPrice:z.number().nonnegative()})
