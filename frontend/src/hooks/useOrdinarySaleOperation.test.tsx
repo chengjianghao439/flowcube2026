@@ -110,3 +110,19 @@ test('隐藏详情仍看见列表为同一订单发起及确认的原操作', as
   await vi.waitFor(() => expect(detail.requiresLeaveProtection).toBe(false))
   expect(api.receipt).toHaveBeenCalledOnce()
 })
+
+test('首次冻结冲突允许重新核对补占，原结果不明后重试冲突仍保留原键', async () => {
+  await mount()
+  const conflict = { status: 409, code: 'SALE_ADJUSTMENT_FROZEN_SOURCE_CONFLICT' }
+  api.reserve.mockRejectedValue(conflict)
+  await act(async () => { await expect(write.run('reserve', body('reserve'))).rejects.toMatchObject(conflict) })
+  expect(saved()).toHaveLength(0)
+  await fail('reserve')
+  const original = api.reserve.mock.calls.at(-1)![2]
+  expect(original).not.toBe(originalKey('reserve'))
+  api.receipt.mockResolvedValue({ status: 'not_found' })
+  api.reserve.mockRejectedValue(conflict)
+  await act(async () => { await expect(write.retry()).rejects.toMatchObject(conflict) })
+  expect(api.reserve.mock.calls.at(-1)![2]).toBe(original)
+  expect(saved()).toHaveLength(1)
+})

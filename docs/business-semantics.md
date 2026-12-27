@@ -672,3 +672,11 @@ PDA 拆分、塑料盒放货与还原必须明确设备身份并有有效非空�
 - **调拨在途到货差异闭环**：存在在途容器时禁止 ERP 直接 `force-close`（`409 TRANSFER_IN_TRANSIT_DISCREPANCY_REQUIRED`），须经调入仓 PDA 登记到货差异 → ERP 审批 → 调入仓 PDA 执行损耗核销（置 `VOID` 且同事务置 `has_transfer_history = 1`）。
   - 调入仓登记成功后，同单暂停新的扫码出库和入库，审批通过待核销期间仍暂停（`409 TRANSFER_DISCREPANCY_LOCKED`）。登记和扫码共用调拨单行锁，先出库的箱纳入登记时的在途清单。原操作成功的回执仍可在原有权限和设备范围内重放，不重复扣库。ERP 驳回后恢复扫码，核销结案后不再续发。源仓 PDA 可查看进度并核对上次结果。回归见 `tests/round2-transfer.smoke.test.js` 及 PDA 调拨测试。
   - 调拨出入库重试须匹配原单、箱码和入库时的目标库位。新入库回执带 `locationId`，PDA 同时核对本地请求与返回的库位。旧入库回执不改写，服务端按同单、同人、同箱的唯一入库事件核对商品、数量和当次库位，不能用后来移库后的库位替代。内容冲突或旧事件不足以确认时返回 `409 TRANSFER_SCAN_REQUEST_MISMATCH`，仍可查询本人原结果核对实物。
+
+### 首批发货后的原仓补占
+
+普通销售单已存在冻结成交依据时，保留原行在原发货仓补占，禁止新增拆行或将尚未预占的行改到其他仓。未冻结时仍可按可用量分仓。原行已有预占时，直接换仓仍按 `RESERVE_WAREHOUSE_CHANGE_NOT_ALLOWED` 拒绝。成套配件、原释放批次和待仓库确认的限制保持原样。
+
+占库预览用 `warehouseChangesLocked` 提示仓库是否锁定，页面隐藏换仓和分仓入口。销售单锁内再次核对最新依据，拒绝时返回 `409 SALE_ADJUSTMENT_FROZEN_SOURCE_CONFLICT`。首次明确拒绝后重新加载预览，旧分仓草稿不能带入下一次提交。上次响应不明的重试即使遇到冲突也保留原键待查。禁止为了补占重写成交依据、历史账款或授信算法。
+
+自动回归见 `sale-reservation-continuation.test.js`、`SaleReservePanel.split-expected.test.tsx` 和 `useOrdinarySaleOperation.test.tsx`。

@@ -31,6 +31,11 @@ function fixture({ status = 3, quantity = 10, reserved = 4, shipped = 4, ledger,
       calls.push(sql)
       if (sql.includes('FROM product_items')) return [[{ id: 7, name: item.product_name, allow_decimal_qty: allowDecimal }]]
       if (sql.includes('FROM sale_orders') && sql.startsWith('SELECT')) return [[order]]
+      if (sql.includes('FROM sale_ordinary_return_bases')) {
+        assert.deepEqual([...params], [9])
+        assert.match(sql, /FOR SHARE/)
+        return [order.has_frozen_source ? [{ order_id: 9 }] : []]
+      }
       if (sql.includes('FROM sale_customers')) return [[{ id: 5, credit_limit: creditLimit }]]
       if (sql.includes('FROM warehouse_tasks')) return [pending ? [{ id: 30 }] : []]
       if (sql.includes('SELECT warehouse_id FROM sale_order_items')) return [[{ warehouse_id: 2 }]]
@@ -60,6 +65,7 @@ function fixture({ status = 3, quantity = 10, reserved = 4, shipped = 4, ledger,
     '../../config/db': { pool: { getConnection: async () => conn, query: (...args) => conn.query(...args) } },
     '../../utils/warehouseScope': { assertInScope },
     '../../utils/AppError': AppError,
+    '../../utils/unitConversion': require('../backend/src/utils/unitConversion'),
     '../../utils/qtyPrecision': { assertQtyPrecision, loadQtyPolicies: async () => new Map([[7, { allowDecimal: allowDecimal === 1 }]]) },
     '../../utils/statusTransition': { lockStatusRow: async current => { assert.equal(current, conn); calls.push('SO-X'); return order }, compareAndSetStatus: async (current, args) => { assert.equal(current, conn); assert.ok(args.fromStatus.includes(order.status)); order.status = args.toStatus; calls.push(`status:${args.toStatus}`) } },
     '../../constants/documentStatusRules': rules,
@@ -86,6 +92,38 @@ function fixture({ status = 3, quantity = 10, reserved = 4, shipped = 4, ledger,
 const actor = { userId: 1, roleId: 5 }
 const options = { requestKey: 'original-synthetic-key', scopeWarehouseIds: [2, 3] }
 const reserve = (f, qty = 6, warehouseId = 2) => f.svc.reserveStock(9, actor, [{ id: 19, qty, warehouseId }], options)
+
+test('冻结后的补占预览只给出仓库限制，不返回成交依据', async () => {
+  for (const locked of [false, true]) {
+    const f = fixture()
+    f.order.has_frozen_source = Number(locked)
+    const preview = await f.svc.getReservePreview(9, [2])
+    assert.equal(preview.warehouseChangesLocked, locked)
+    assert.equal(Object.hasOwn(preview, 'source_snapshot'), false)
+    assert.equal(Object.hasOwn(preview, 'has_frozen_source'), false)
+  }
+})
+test('占库预览后首发已冻结，原行原仓可补占，拒绝拆行及未占行改仓', async () => {
+  for (const split of [false, true]) {
+    const f = fixture({ reserved: split ? 4 : 0, shipped: split ? 4 : 0 })
+    f.order.has_frozen_source = 1
+    const attempt = split
+      ? f.svc.reserveStock(9, actor, [], { ...options, splits: [{ sourceItemId: 19, warehouseId: 3, qty: 2 }] })
+      : reserve(f, 2, 3)
+    await assert.rejects(attempt, { statusCode: 409, code: 'SALE_ADJUSTMENT_FROZEN_SOURCE_CONFLICT' })
+    assert.equal(f.item.warehouse_id, 2)
+    assert.equal(f.reserves.length + f.events.length, 0)
+    assert.equal(f.calls.some(sql => /^(INSERT|UPDATE|DELETE) /.test(sql)), false)
+    assert.ok(f.calls.includes('rollback'))
+  }
+  const same = fixture()
+  same.order.has_frozen_source = 1
+  await reserve(same)
+  assert.equal(same.item.reserved_qty, 10)
+  const open = fixture({ reserved: 0, shipped: 0 })
+  await reserve(open, 2, 3)
+  assert.equal(open.item.warehouse_id, 3)
+})
 
 test('执行中首批已发4后可补6，累计已占10且仍为执行中3', async () => {
   const f = fixture()

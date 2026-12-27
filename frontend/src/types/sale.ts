@@ -284,6 +284,8 @@ interface ReservePreviewItem {
 }
 export interface ReservePreview {
   orderId: number
+  /** 普通销售已冻结成交依据，只允许按原行原仓补占。 */
+  warehouseChangesLocked?: boolean
   warehouseId: number
   warehouseName: string
   items: ReservePreviewItem[]

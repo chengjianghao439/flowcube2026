@@ -598,7 +598,8 @@ async function assertExecutionReservations(db, orderRow, rows) {
 // 占库前按明细列出可用量，供占库弹窗逐行选仓库。
 async function getReservePreview(id, scopeWarehouseIds = null) {
   const [[orderRow]] = await pool.query(
-    'SELECT * FROM sale_orders WHERE id = ? AND deleted_at IS NULL', [id],
+    `SELECT so.*, EXISTS (SELECT 1 FROM sale_ordinary_return_bases b WHERE b.order_id = so.id) AS has_frozen_source
+       FROM sale_orders so WHERE so.id = ? AND so.deleted_at IS NULL`, [id],
   )
   if (!orderRow) throw new AppError('销售单不存在', 404)
   assertInScope(scopeWarehouseIds, orderRow.warehouse_id, '销售单')
@@ -687,6 +688,7 @@ async function getReservePreview(id, scopeWarehouseIds = null) {
   const qtyPolicies = await loadQtyPolicies(pool, itemRows.map(item => item.product_id))
   return {
     orderId: orderRow.id,
+    warehouseChangesLocked: Number(orderRow.has_frozen_source) === 1,
     warehouseId: Number(orderRow.warehouse_id),
     warehouseName: orderRow.warehouse_name,
     commercialModel: orderRow.commercial_model ?? null,
@@ -889,6 +891,15 @@ async function reserveStock(id, operator, items = [], { splits = [], scopeWareho
       }
     }
     if (!reserveItems.length && !splitPlans.length) throw new AppError('本次没有有效的占库数量', 400)
+    // 首发冻结后原明细 ID 与仓库共同确定成交依据。旧页面仍可能按发货前的预览提交。
+    // 已持有销售单锁，只在实际拆行或换仓时读取最新依据，保留同仓补占和原键回放。
+    const changesWarehouse = reserveItems.some(row => row.warehouseId !== Number(row.warehouse_id ?? orderRow.warehouse_id))
+    if (splitPlans.length || changesWarehouse) {
+      const [[basis]] = await conn.query('SELECT order_id FROM sale_ordinary_return_bases WHERE order_id = ? FOR SHARE', [id])
+      if (basis) {
+        throw new AppError('首批已发货，只能按原明细在原仓补占。请核对最新明细后再保存', 409, 'SALE_ADJUSTMENT_FROZEN_SOURCE_CONFLICT')
+      }
+    }
     assertNoDuplicateSaleItemLines([
       ...allItemRows.map(row => ({
         productId: row.product_id,

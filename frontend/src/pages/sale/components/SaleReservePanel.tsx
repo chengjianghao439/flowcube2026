@@ -18,6 +18,7 @@ import { useSaleReservePreview, useReserveSale, useReleaseSale } from '@/hooks/u
 import { queryKeys } from '@/lib/queryKeys'
 import { money, qty } from '@/lib/format'
 import { formatDisplayDate } from '@/lib/dateTime'
+import { hasFrozenSaleAmount } from '@/lib/saleCommercialDisplay'
 import { qtyStep, roundQuantity } from '@/lib/qtyStep'
 import { cn } from '@/lib/utils'
 import { clampAllocationQty, isAllocationQtyValid } from './saleAllocation'
@@ -170,7 +171,6 @@ export default function SaleReservePanel({
   const canFetchPreview = editing && canReserve && (orderStatus === undefined || [1, 3, 6].includes(orderStatus))
   const canEdit = (canReserve && (orderStatus === undefined || [1, 3, 6].includes(orderStatus)))
     || (canRelease && orderStatus !== undefined && [2, 3, 6].includes(orderStatus))
-  const supportsSplit = canFetchPreview && order?.commercialModel !== 'kit-v1'
 
   const fulfillmentQuery = useQuery({
     queryKey: ['fulfillment', 'sale', orderId],
@@ -196,6 +196,8 @@ export default function SaleReservePanel({
 
   const preview = canFetchPreview ? previewQuery.data : undefined
   const credit = preview?.credit ?? null
+  const warehouseChangesLocked = preview?.warehouseChangesLocked === true || (!!order && hasFrozenSaleAmount(order))
+  const supportsSplit = canFetchPreview && !warehouseChangesLocked && order?.commercialModel !== 'kit-v1'
 
   const orderItemById = useMemo(
     () => new Map((order?.items ?? []).map(it => [Number(it.id), it])),
@@ -336,7 +338,8 @@ export default function SaleReservePanel({
 
   useEffect(() => {
     if (!active || !editing || readUnavailable || submitting.current || reserve.recovery?.pending || release.recovery?.pending) return
-    const sourceKey = `${orderId}:${canFetchPreview ? 'preview' : 'fulfillment'}`
+    // 其他人发出首批后，旧分仓草稿不再适用于这份占库预览。
+    const sourceKey = `${orderId}:${canFetchPreview ? 'preview' : 'fulfillment'}:${warehouseChangesLocked}`
     const sameSource = editSource.current === sourceKey
     setEditRows(previous => Object.fromEntries(
       unifiedRows.map(row => [
@@ -348,7 +351,7 @@ export default function SaleReservePanel({
     ))
     if (!sameSource) setSplitsByItem({})
     editSource.current = sourceKey
-  }, [active, editing, readUnavailable, orderId, canFetchPreview, unifiedRows, reserve.recovery?.pending, release.recovery?.pending])
+  }, [active, editing, readUnavailable, orderId, canFetchPreview, warehouseChangesLocked, unifiedRows, reserve.recovery?.pending, release.recovery?.pending])
 
   function getEditState(row: UnifiedSupplyRow): EditRowState {
     return editRows[row.itemId] ?? { warehouseId: row.currentWarehouseId, targetQty: row.reservedQty }
@@ -604,6 +607,9 @@ export default function SaleReservePanel({
       setEditing(false)
       onSaved?.()
     } catch (e: unknown) {
+      if (e instanceof ApiClientError && e.code === 'SALE_ADJUSTMENT_FROZEN_SOURCE_CONFLICT') {
+        void previewQuery.refetch()
+      }
       if (e instanceof ApiClientError && e.code === 'STOCK_SHORTAGE') {
         const shortages = (e.data as { shortages?: StockShortageItem[] } | null)?.shortages ?? []
         onShortage(orderId, shortages)
@@ -762,6 +768,12 @@ export default function SaleReservePanel({
             </p>
           )}
 
+          {canFetchPreview && !readUnavailable && warehouseChangesLocked && (
+            <p role="status" className="border-b border-border/60 bg-muted/30 px-4 py-2.5 text-sm">
+              首批已发货，只能按原明细在原仓补占，不能拆行或换仓。请核对最新数量。
+            </p>
+          )}
+
           {editing && !readUnavailable && credit?.willExceed && (
             <div data-reserve-credit role="status" className="border-b border-warning/30 bg-warning/5 px-4 py-2.5 text-xs leading-5 tabular-nums text-warning-ink">
               客户授信将超额：额度 {money(credit.creditLimit)}，已用 {money(credit.used)}，本单 {money(credit.thisOrder)}，超出约 {money(credit.overAmount)}。
@@ -814,7 +826,7 @@ export default function SaleReservePanel({
                     const rowEditable = editInteractive && (maxVal > minVal || (canReserve && row.remainToReserve > 0) || (canRelease && row.reservedQty > row.dispatchedQty))
                     const usedWhOther = usedWarehousesForProduct(row.productId, { itemId: row.itemId })
                     const selectableWarehouses = row.warehouses.filter(w => w.warehouseId === state.warehouseId || !usedWhOther.has(w.warehouseId))
-                    const showWarehouseSelect = editInteractive && canFetchPreview && (row.warehouses.length > 1)
+                    const showWarehouseSelect = editInteractive && canFetchPreview && !warehouseChangesLocked && (row.warehouses.length > 1)
                     const usedWhAll = usedWarehousesForProduct(row.productId)
                     const canAddSplit = editInteractive && supportsSplit && row.remainToReserve > 0 && row.warehouses.some(w => !usedWhAll.has(w.warehouseId))
 
@@ -886,7 +898,7 @@ export default function SaleReservePanel({
                                     </Button>
                                   )}
                                 </div>
-                                {editInteractive && hasReservation && row.warehouses.length > 0 && (
+                                {editInteractive && !warehouseChangesLocked && hasReservation && row.warehouses.length > 0 && (
                                   <p className="text-xs text-muted-foreground">已有预占，释放后可换仓</p>
                                 )}
                               </div>

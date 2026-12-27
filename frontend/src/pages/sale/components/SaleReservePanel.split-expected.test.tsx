@@ -110,7 +110,8 @@ const fulfillmentPayload = {
   canManage: true,
 }
 
-let previewOverride: typeof multiWhPreview = multiWhPreview
+let previewOverride: typeof multiWhPreview & { warehouseChangesLocked?: boolean } = multiWhPreview
+let freezeOnSubmit = false
 
 const transport = async (input: RequestInfo | URL, init?: RequestInit) => {
   const req = input instanceof Request ? input : new Request(input, init)
@@ -120,7 +121,15 @@ const transport = async (input: RequestInfo | URL, init?: RequestInit) => {
   let data: unknown = null
   if (req.method === 'GET' && path === '/api/sale/31/reserve-preview') data = previewOverride
   else if (req.method === 'GET' && path === '/api/fulfillment/sale/31') data = fulfillmentPayload
-  else if (req.method === 'POST' && path === '/api/sale/31/reserve') data = null
+  else if (req.method === 'POST' && path === '/api/sale/31/reserve') {
+    if (freezeOnSubmit) {
+      freezeOnSubmit = false
+      previewOverride = { ...multiWhPreview, warehouseChangesLocked: true }
+      return new Response(JSON.stringify({ success: false, message: '首批已发货', code: 'SALE_ADJUSTMENT_FROZEN_SOURCE_CONFLICT' }),
+        { status: 409, headers: { 'Content-Type': 'application/json' } })
+    }
+    data = null
+  }
   else throw new Error(`未登记的请求: ${req.method} ${path}`)
   return new Response(JSON.stringify({ success: true, data }), { status: 200, headers: { 'Content-Type': 'application/json' } })
 }
@@ -134,6 +143,7 @@ beforeEach(() => {
   localStorage.clear(); sessionStorage.clear()
   calls.length = 0
   previewOverride = multiWhPreview
+  freezeOnSubmit = false
   Object.values(toasts).forEach(fn => fn.mockClear())
   setApiClientBaseURL('http://reserve-split.test/api')
   api.defaults.adapter = 'fetch'
@@ -211,6 +221,56 @@ test('编辑态支持点击+分仓拆出多仓占用，且超出现货但未超�
       splits: [{ sourceItemId: 301, warehouseId: 2, warehouseName: '二号华东仓', qty: 14 }],
     },
   })
+})
+
+test('冻结成交后禁止分仓和未占行换仓，仍可一键补占原仓', async () => {
+  previewOverride = { ...multiWhPreview, warehouseChangesLocked: true }
+  await act(async () => root.render(
+    <MemoryRouter><QueryClientProvider client={qc}>
+      <SaleReservePanel orderId={31} defaultEditing onShortage={vi.fn()} />
+    </QueryClientProvider></MemoryRouter>,
+  ))
+  await vi.waitFor(() => expect(host.querySelector('input[type="number"]')).toBeTruthy())
+  expect(host.textContent).toContain('只能按原明细在原仓补占')
+  expect(host.textContent).not.toContain('释放后可换仓')
+  expect(host.querySelector('[aria-label="氮化镓快充头发货仓库"]')).toBeNull()
+  const button = (title: string) => [...host.querySelectorAll('button')].find(b => b.textContent?.trim() === title)
+  expect(button('分仓')).toBeUndefined()
+  await act(async () => button('一键全占')!.click())
+  await act(async () => button('保存')!.click())
+  await vi.waitFor(() => expect(toasts.success).toHaveBeenCalledWith('库存已占用'))
+  expect(calls.filter(c => c.method === 'POST')).toEqual([{
+    method: 'POST', path: '/api/sale/31/reserve',
+    body: { items: [{ id: 301, warehouseId: 1, warehouseName: '一号华南仓', qty: 6 }] },
+  }])
+})
+
+test('编辑时首发冻结，保存明确拒绝后重新读取，旧分仓不能带入原仓补占', async () => {
+  freezeOnSubmit = true
+  await act(async () => root.render(
+    <MemoryRouter><QueryClientProvider client={qc}>
+      <SaleReservePanel orderId={31} defaultEditing onShortage={vi.fn()} />
+    </QueryClientProvider></MemoryRouter>,
+  ))
+  const button = (title: string) => [...host.querySelectorAll('button')].find(b => b.textContent?.trim() === title)
+  await vi.waitFor(() => expect(button('分仓')).toBeTruthy())
+  const mainInput = host.querySelector<HTMLInputElement>('input[aria-label="氮化镓快充头占用库存数量"]')!
+  await act(async () => setInputValue(mainInput, '6'))
+  await act(async () => button('分仓')!.click())
+  expect(host.querySelectorAll('input[type="number"]')).toHaveLength(2)
+  await act(async () => button('保存')!.click())
+  await vi.waitFor(() => expect(host.textContent).toContain('只能按原明细在原仓补占'))
+  await vi.waitFor(() => expect(host.querySelectorAll('input[type="number"]')).toHaveLength(1))
+  expect(button('分仓')).toBeUndefined()
+  expect(button('保存')?.disabled).toBe(true)
+  expect(calls.filter(c => c.method === 'POST')).toHaveLength(1)
+  expect(toasts.success).not.toHaveBeenCalled()
+  await act(async () => button('一键全占')!.click())
+  await act(async () => button('保存')!.click())
+  await vi.waitFor(() => expect(toasts.success).toHaveBeenCalledWith('库存已占用'))
+  const requests = calls.filter(c => c.method === 'POST')
+  expect(requests).toHaveLength(2)
+  expect(requests[1].body).toEqual({ items: [{ id: 301, warehouseId: 1, warehouseName: '一号华南仓', qty: 6 }] })
 })
 
 test('已有部分预占的原行锁定原仓，但仍可通过+分仓把未占余量分到其他仓库并仅提交splits', async () => {
