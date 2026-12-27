@@ -7,7 +7,7 @@ const AppError = require('../../utils/AppError')
 const { assertSortingBinCode } = require('./sorting-bins.code')
 const { assertBoundWarehouseInScope } = require('../../utils/warehouseScope')
 const { renderLabelAsync } = require('../print-jobs/labelRasterService')
-const { getLabelZplFromDefaultTemplate } = require('../print-jobs/labelZplTemplate')
+const { createDefaultLabelRenderer } = require('../print-jobs/labelZplTemplate')
 const { defaultLabelLayout } = require('../print-jobs/labelRasterDefaults')
 const { resolvePrinterForJob } = require('../print-jobs/print-dispatch')
 const printJobsCommand = require('../print-jobs/print-jobs.command')
@@ -54,10 +54,10 @@ async function resolvePrinterForSortingBin(warehouseId, scopeWarehouseIds = null
   return { printerId: null, dispatchReason: null, jobType: 'location_label' }
 }
 
-async function renderSortingBinLabel(bin, conn = pool) {
+async function renderSortingBinLabel(bin, conn = pool, renderDefault = createDefaultLabelRenderer(SORTING_BIN_TEMPLATE_TYPE, conn)) {
   assertSortingBinCode(bin.code)
   const vars = sortingBinLabelVariables(bin)
-  const fromTemplate = await getLabelZplFromDefaultTemplate(SORTING_BIN_TEMPLATE_TYPE, vars, conn)
+  const fromTemplate = await renderDefault(vars)
   if (fromTemplate) return fromTemplate
   const rendered = await renderLabelAsync({
     layout: buildSortingBinLabelLayout(),
@@ -121,13 +121,14 @@ async function issueLabels(ids, batch, context) {
     // 同一仓本次选一次。离线可排队，无机只计未绑定。渲染、写入或回执异常均不留部分新任务。
     const routes = new Map()
     const prepared = []
+    const renderDefault = createDefaultLabelRenderer(SORTING_BIN_TEMPLATE_TYPE, conn)
     for (const bin of bins) {
       if (!routes.has(bin.warehouseId)) {
         const route = await resolvePrinterForSortingBin(bin.warehouseId, scopeWarehouseIds, conn)
         routes.set(bin.warehouseId, { ...route, dispatchBatch: batch && route.printerId ? randomUUID() : null })
       }
       const route = routes.get(bin.warehouseId)
-      const content = route.printerId ? await renderSortingBinLabel(bin, conn) : null
+      const content = route.printerId ? await renderSortingBinLabel(bin, conn, renderDefault) : null
       prepared.push({ bin, route, content })
     }
 

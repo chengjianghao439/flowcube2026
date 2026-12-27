@@ -158,14 +158,24 @@ function fixture(fault = '', schedule = null) {
   }
   const moduleDeps = { ...deps, '../print-jobs/print-jobs.issue': issue, '../print-jobs/print-jobs.command': command,
     '../print-jobs/labelRasterService': { renderLabelAsync: render } }
-  const label = load('modules/sorting-bins/sorting-bins.label', {
-    ...moduleDeps, '../print-jobs/labelRasterDefaults': {}, './sorting-bins.code': codePolicy,
-    '../print-jobs/labelZplTemplate': { async getLabelZplFromDefaultTemplate(type, vars, db) {
+  const templates = load('modules/print-jobs/labelZplTemplate', {
+    '../../config/db': { pool: {} },
+    './labelRasterService': { renderLabelAsync: render },
+    '../print-templates/print-templates.service': { async findDefaultLabel(type, db) {
       assert.equal(db, conn)
       assert.equal(type, 12)
+      trace.push('template')
+      return { layout: { format: 'zpl', body: '手写模板' } }
+    } },
+    './labelZpl': { applyZplTemplate(body, vars) {
+      assert.equal(body, '手写模板')
       if (vars.bin_barcode.includes('中文')) throw new AppError('模拟制码失败', 400, 'LABEL_RENDER_INVALID')
       return '合成内容' + vars.bin_barcode
     } },
+  })
+  const label = load('modules/sorting-bins/sorting-bins.label', {
+    ...moduleDeps, '../print-jobs/labelRasterDefaults': {}, './sorting-bins.code': codePolicy,
+    '../print-jobs/labelZplTemplate': templates,
     '../print-jobs/print-dispatch': { async resolvePrinterForJob(input) {
       assert.equal(input.conn, conn)
       trace.push([input.warehouseId, input.jobType])
@@ -263,8 +273,11 @@ test('两仓分别按原用途回退选机并同仓同批，缺机计数保留',
   assert.equal(f.jobs[0].dispatch_batch, f.jobs[1].dispatch_batch)
   assert.notEqual(f.jobs[1].dispatch_batch, f.jobs[2].dispatch_batch)
   assert.equal(f.trace.filter(row => row[0] === 11 && row[1] === 'location_label').length, 1)
+  assert.equal(f.trace.filter(row => row === 'template').length, 1)
+  assert.deepEqual(f.jobs.map(j => j.content), ['合成内容A01', '合成内容A02', '合成内容B01'])
   assert.equal(await f.one(4, f.opts), null)
   assert.deepEqual(await f.one(4, f.opts), { queued: false, jobId: null, replayed: true })
+  assert.equal(f.trace.filter(row => row === 'template').length, 1)
   assert.equal(f.jobs.length, 3)
 })
 
@@ -567,6 +580,8 @@ test('同一请求内 100 个唯一格号全数入队，101 格拒绝，反序�
   assert.equal(f.jobs.length,0)
   const first=await f.batch(ids.slice(0,100),f.opts)
   assert.equal(first.queuedCount,100)
+  assert.equal(f.trace.filter(row => row === 'template').length,1)
+  assert.equal(new Set(f.jobs.map(j => j.content)).size,100)
   assert.equal(new Set(first.jobIds).size,100)
   assert.equal(new Set(f.jobs.map(j=>j.dispatch_batch)).size,1)
   const replay=await f.batch(ids.slice(0,100).reverse(),f.opts)

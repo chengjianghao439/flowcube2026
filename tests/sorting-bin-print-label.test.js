@@ -67,6 +67,7 @@ test('分拣格单格与批量打印：依次按仓回退选机、校验仓库�
   ]
   const resolvedCalls = []
   const createdJobs = []
+  let reads = 0
   let seq = 100
 
   const labelSvc = loadWithStubs('backend/src/modules/sorting-bins/sorting-bins.label.js', {
@@ -84,17 +85,19 @@ test('分拣格单格与批量打印：依次按仓回退选机、校验仓库�
     '../print-jobs/labelRasterService': {
       renderLabelAsync: async (input) => renderLabel(input),
     },
-    '../print-jobs/labelZplTemplate': {
-      getLabelZplFromDefaultTemplate: async (type, vars) => {
+    '../print-jobs/labelZplTemplate': loadWithStubs('backend/src/modules/print-jobs/labelZplTemplate.js', {
+      '../../config/db': { pool: {} },
+      './labelRasterService': { renderLabelAsync: async (input) => renderLabel(input) },
+      '../print-templates/print-templates.service': { async findDefaultLabel(type, conn) {
         assert.equal(type, 12)
-        return renderLabel({
+        assert.equal(typeof conn.query, 'function')
+        reads++
+        return {
           layout: require('../backend/src/modules/print-jobs/labelRasterDefaults').defaultLabelLayout(12),
           paperSize: 'thermal75',
-          preview: false,
-          data: vars,
-        }).zpl
-      },
-    },
+        }
+      } },
+    }),
     '../print-jobs/print-dispatch': {
       resolvePrinterForJob: async ({ warehouseId, jobType }) => {
         resolvedCalls.push({ warehouseId, jobType })
@@ -154,10 +157,13 @@ test('分拣格单格与批量打印：依次按仓回退选机、校验仓库�
   assert.equal(batch.jobIds.length, 2)
   assert.ok(createdJobs[1].dispatchBatch)
   assert.equal(createdJobs[1].dispatchBatch, createdJobs[2].dispatchBatch)
+  assert.equal(reads, 2, '单格及下一批各自读取一次，未绑定的仓不查模板')
+  assert.notEqual(createdJobs[1].content, createdJobs[2].content)
 
   // 6) 批量打印：包含越权仓库格位整批拒绝
   await assert.rejects(
     labelSvc.enqueueBatchPrintLabels([1, 3], { userId: 5, scopeWarehouseIds: [1] }),
     (e) => e.code === 'WAREHOUSE_SCOPE_DENIED',
   )
+  assert.equal(reads, 2)
 })
