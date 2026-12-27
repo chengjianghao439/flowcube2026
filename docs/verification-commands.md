@@ -26,6 +26,8 @@
 |---|---|
 | 库存、状态、并发主链路 | `smoke:mainline`、`smoke:concurrency-guards`、`smoke:p0-regression`、`smoke:p1-regression`、`smoke:fulfillment-credit`、`test:integration` |
 | 销售改单、预计库存 | `smoke:sale-adjustment`、`smoke:atp` |
+| 销售草稿主档、发货日期、往来单位名称与销售导出净额 | `test:sale-reorder-source`、`test:party-profile` |
+| PDA 扫码异常与取消日志 | `test:pda-audit-log-api` |
 | 财务、发票 | `smoke:finance`、`test:accounting`、`test:loop-closure-guards` |
 | 退款、处置、授信 | `smoke:refund-orders`、`smoke:disposal`、`smoke:credit-outbound` |
 | 权限、设备 | `test:permissions`、`smoke:warehouse-scope`、`smoke:pda-device-session` |

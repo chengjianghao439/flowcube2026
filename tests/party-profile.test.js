@@ -670,7 +670,7 @@ test('master/order/credit/party exports preserve full names and opt into wrappin
   const profile = { id: 1, code: 'TEST', ...full, customerName: full.name, partyName: full.name, totalAmount: 7, settlementTypeName: '月结', paymentTermsDays: 60, leadTimeDays: 7, isActive: true, creditLimit: 0 }
   const stubs = {
     '../../config/db': { pool: {
-      query: async () => [[{ customer_name: full.name, supplier_name: full.name, party_name: full.name }]],
+      query: async () => [[{ customer_name: full.name, supplier_name: full.name, party_name: full.name, total_amount: '7.0000', discount_amount: '0.20' }]],
       getConnection: async () => ({ query: async () => {}, commit: async () => {}, release() {} }),
     } },
     '../../utils/warehouseScope': { scopeFilter: () => ({ sql: '', params: [] }), transferScopeFilter: noop },
@@ -678,6 +678,8 @@ test('master/order/credit/party exports preserve full names and opt into wrappin
   for (const match of source.matchAll(/require\('([^']+)'\)/g)) {
     if (match[1].startsWith('../') && !match[1].startsWith('../../')) stubs[match[1]] = { findAll: async () => ({ list: [profile], pagination: { total: 1 } }) }
   }
+  stubs['../sale/sale.list-order'] = require('../backend/src/modules/sale/sale.list-order')
+  stubs['../sale/sale.frozen-amounts'] = require('../backend/src/modules/sale/sale.frozen-amounts')
   stubs['../reports/reports.service'] = { reconciliationReport: async () => ({ type: 2, list: [profile], pagination: { total: 1 } }) }
   const side = { buckets: [], topParties: [{ ...profile, amount: 7, overdueAmount: 3 }] }
   stubs['../payments/payment-aging.service'] = { aging: async () => ({ receivable: side, payable: side }) }
@@ -691,6 +693,7 @@ test('master/order/credit/party exports preserve full names and opt into wrappin
     const payload = await service[name]({})
     const key = name === 'getSaleExportPayload' ? 'customer_name' : 'supplier_name'
     assert.equal(payload.rows[0][key], full.name); assert.equal(payload.columns.find(c => c.key === key).wrapText, true)
+    if (name === 'getSaleExportPayload') assert.equal(payload.rows[0].net_amount, 6.8)
   }
   const credit = await service.getCreditOverridesExportPayload({})
   assert.equal(credit.rows[0].customer_name, full.name)

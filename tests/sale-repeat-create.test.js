@@ -115,6 +115,7 @@ function draftMasterFixture({ disabled, replay = false } = {}) {
     '../../config/db': { pool: { getConnection: async () => conn } },
     '../../utils/AppError': AppError,
     '../../utils/cashMoney': require('../backend/src/utils/cashMoney'),
+    '../../utils/backendTime': { beijingTodayYmd: () => '2027-01-02' },
     '../../utils/warehouseScope': realScope,
     '../../utils/statusTransition': { lockStatusRow: async () => order },
     '../../constants/documentStatusRules': require('../backend/src/constants/documentStatusRules'),
@@ -166,7 +167,11 @@ for (const method of ['create', 'update']) {
     const header = f.writes[0].params
     assert.equal(header[method === 'create' ? 2 : 1], '客户')
     assert.equal(header[method === 'create' ? 4 : 3], '主仓')
-    assert.equal(header[method === 'create' ? 10 : 9], '承运商')
+    // 新建时 sale_date 取数据库当天，ship_date 使用北京时间。更新不补写缺失的原日期。
+    const shipDateIndex = method === 'create' ? 5 : 4
+    assert.equal(header[shipDateIndex], method === 'create' ? '2027-01-02' : null)
+    assert.equal(header[shipDateIndex + 5], 12)
+    assert.equal(header[shipDateIndex + 6], '承运商')
     const row = f.writes.find(x => x.sql.startsWith('INSERT INTO sale_order_items')).params[0][0]
     assert.equal(row[2], '行仓')
     assert.equal(row[5], '商品')
