@@ -53,6 +53,11 @@ const deps = {
     seen.posts.push([...ids]);return seen.reply??{queuedCount:ids.length,unprintableCount:0}
   }},
   './constants':{},'./handoff':{readSortingBinHandoff:empty},
+  './release':{
+    createRelease:()=>assert.fail('打印选格不应创建释放请求'),
+    releaseAndCheck:()=>assert.fail('打印选格不应释放分拣格'),
+    ReleaseUnconfirmed:class extends Error {},
+  },
   './AssignSortingBinDialog':{default:empty},
   './SortingBinQueryDialog':{default:({open,onApply})=>open?h('div',{},...[1,2,3,4].map(warehouseId=>h('button',{key:warehouseId,onClick:()=>onApply({
     warehouseId,warehouseName:'仓'+warehouseId,status:'',keyword:'',
@@ -72,6 +77,7 @@ function component(live){
   return module.exports
 }
 const {queryClient:client}=component('frontend/src/lib/queryClient.ts')
+deps['@/lib/sortingBinCode']=component('frontend/src/lib/sortingBinCode.ts')
 deps['@/components/shared/BaseCrudPage']=component('frontend/src/components/shared/BaseCrudPage.tsx')
 const page=component('frontend/src/pages/sorting-bins/index.tsx').default
 const container=document.querySelector('main')

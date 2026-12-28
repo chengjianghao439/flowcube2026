@@ -1473,3 +1473,7 @@ bash scripts/with-dev-env.sh npm --prefix frontend run test:unit -- src/lib/pdaC
 ## 设计清单中的登录提示页
 
 `node scripts/design-audit/inventory.mjs --routes` 只输出清单。`/no-access` 继承无路径父级的 ERP 登录守卫，用户已登录即可访问。未登录会转到登录页。该入口与游客页面、需要恢复原请求的页面分开统计。`npm run test:contract-scanners` 核对三类入口和误分类反例。清单反映路由声明，实际跳转和页面显示需另作浏览器验收。
+
+## 分拣格建档和打印回归
+
+`npm run test:print` 的离线测试加载页面实际使用的格号校验。分拣格建档和打标签不得申请、提交或完成释放格位的回执。测试保留严格依赖清单，错误调用释放路径时直接失败。

@@ -24,9 +24,9 @@ test.each([
         <AgentAuditLogsPanel enabled={false} />
       </QueryClientProvider>,
     )
-    expect(html).toContain('近 7 天有更新的会话 · 历史累计 Token')
+    expect(html).toContain('近 7 天有更新的对话 · 历史累计 Token')
     expect(html).not.toContain('近 7 天 Token 消耗')
-    expect(html).toContain(`<span class="sr-only">自会话创建以来共 ${input + output} 个 Token，输入 ${input} 个，输出 ${output} 个。</span>`)
+    expect(html).toContain(`<span class="sr-only">自对话创建以来共 ${input + output} 个 Token，输入 ${input} 个，输出 ${output} 个。</span>`)
     expect(html).toMatch(new RegExp(`<div[^>]*aria-hidden="true"[^>]*>${totalText}</div>`))
     expect(html).toMatch(new RegExp(`<div[^>]*aria-hidden="true"[^>]*>输入 ${inputText} · 输出 ${outputText}</div>`))
   } finally {

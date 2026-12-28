@@ -139,8 +139,8 @@ export function AgentAuditLogsPanel({ enabled }: { enabled: boolean }) {
         </div>
 
         <div className="min-w-0 rounded-lg border border-border bg-card p-3 [overflow-wrap:anywhere]">
-          <div className={metricHeading}>近 {days} 天有更新的会话 · 历史累计 Token</div>
-          <span className="sr-only">自会话创建以来共 {kpi.totalTokens} 个 Token，输入 {kpi.inputTokens} 个，输出 {kpi.outputTokens} 个。</span>
+          <div className={metricHeading}>近 {days} 天有更新的对话 · 历史累计 Token</div>
+          <span className="sr-only">自对话创建以来共 {kpi.totalTokens} 个 Token，输入 {kpi.inputTokens} 个，输出 {kpi.outputTokens} 个。</span>
           <div aria-hidden="true" className="text-lg font-semibold tabular-nums text-foreground mt-0.5">{formatTokens(kpi.totalTokens)}</div>
           <div aria-hidden="true" className="text-xs text-muted-foreground mt-0.5 tabular-nums">
             输入 {formatTokens(kpi.inputTokens)} · 输出 {formatTokens(kpi.outputTokens)}

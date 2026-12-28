@@ -4,7 +4,8 @@ import { TabPathContext } from '@/components/layout/TabPathContext'
 import { useContext } from 'react'
 import { OrderStatusFilter } from '@/components/shared/OrderStatusFilter'
 import { useEffect, useMemo, useState } from 'react'
-import { useNavigate, useSearchParams } from 'react-router-dom'
+import { useActiveWorkspaceTab } from '@/hooks/useActiveWorkspaceTab'
+import { useLocation, useNavigate, useSearchParams } from 'react-router-dom'
 import { QueryChips } from '@/components/shared/QueryChips'
 import { downloadExport } from '@/lib/exportDownload'
 import PageHeader from '@/components/shared/PageHeader'
@@ -128,11 +129,15 @@ export default function SalePage() {
     setSearchParams(upsertSearchParams(searchParams, updates))
   }
 
+  const activeTab = useActiveWorkspaceTab()
+  const { hash } = useLocation()
   // 首次打开：把默认窗口写进 URL（便于分享与回看）。这只是让 URL 反映筛选，
   // 真正的筛选兜底在构造查询处——所以即使这个 effect 没跑（页签已挂载），范围也一致。
   useEffect(() => {
     if (!startDate && !endDate && searchParams.get('range') !== 'all') {
-      setSearchParams(upsertSearchParams(searchParams, { startDate: defaultRange.start, endDate: defaultRange.end }), { replace: true })
+      if (!activeTab) return
+      const params = upsertSearchParams(searchParams, { startDate: defaultRange.start, endDate: defaultRange.end })
+      navigate({ search: params.toString(), hash }, { replace: true })
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])

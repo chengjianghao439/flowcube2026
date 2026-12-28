@@ -492,6 +492,10 @@ function codesFixture() {
   const pool = {query,async getConnection(){return conn}}
   const svc=load('modules/sorting-bins/sorting-bins.service',{
     '../../config/db': {pool}, '../../utils/AppError': AppError, '../../utils/tx':tx, '../../utils/warehouseScope':scope,
+    '../../utils/operationRequest':{
+      beginResourceOperationRequest:()=>assert.fail('建格不应申请释放回执'),
+      completeOperationRequest:()=>assert.fail('建格不应完成释放回执'),
+    },
     '../../constants/warehouseTaskStatus':{}, '../../utils/unitConversion':{}, '../../engine/containerEngine':{},
     '../warehouse-tasks/warehouse-tasks.sorting-bin':{autoAssignAfterCommit:async()=>captures.push('assign')},
     '../warehouses/warehouse-references':{lockWarehouseReferences:async()=>captures.push('lock')},

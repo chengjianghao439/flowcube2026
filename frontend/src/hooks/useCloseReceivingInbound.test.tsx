@@ -5,10 +5,14 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import { useCloseReceivingInbound } from './useInboundTasks'
 import { useAuthStore } from '@/store/authStore'
-const api = vi.hoisted(() => ({ close: vi.fn(), query: vi.fn(), invalidate: vi.fn(), defaults: { baseURL: 'http://local-a/api' } }))
+import { setApiClientBaseURL } from '@/api/clientBase'
+const api = vi.hoisted(() => ({ close: vi.fn(), query: vi.fn(), invalidate: vi.fn() }))
 vi.mock('@/api/inbound-tasks', () => ({ closeReceivingInboundApi: api.close }))
 vi.mock('@/api/operation-requests', () => ({ getOperationRequestStatusApi: api.query }))
-vi.mock('@/api/client', () => ({ default: { defaults: api.defaults } }))
+vi.mock('@/api/client', async () => {
+  const base = await import('@/api/clientBase')
+  return { ...base, default: base.apiClient }
+})
 vi.mock('@/hooks/useInvalidate', () => ({ useInvalidate: () => api.invalidate }))
 vi.mock('@/lib/toast', () => ({ toast: { success: vi.fn(), warning: vi.fn(), error: vi.fn() } }))
 let host: HTMLDivElement, root: Root, hook: ReturnType<typeof useCloseReceivingInbound>
@@ -19,17 +23,17 @@ async function mount() {
 }
 beforeEach(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
-  vi.resetAllMocks(); api.defaults.baseURL = 'http://local-a/api'
+  vi.resetAllMocks(); setApiClientBaseURL('http://local-a/api')
   useAuthStore.setState({ sessionGeneration: 11, user: { id: 5, roleId: 1 } as never, token: 'fixture', isAuthenticated: true })
 })
-afterEach(async () => { await act(async () => root?.unmount()); host?.remove() })
+afterEach(async () => { await act(async () => root?.unmount()); host?.remove(); setApiClientBaseURL('/api') })
 test('超时保留原任务/key/action/端点，not_found仍未知，同键显式重试', async () => {
   api.close.mockRejectedValueOnce({ status: 504 }).mockResolvedValueOnce({ taskId: 7, status: 4 })
   api.query.mockResolvedValue({ status: 'not_found' })
   await mount(); await act(async () => { await hook.submit(7) })
   expect(hook.pendingRecord?.taskId).toBe(7)
   const original = api.close.mock.calls[0]
-  api.defaults.baseURL = 'http://local-b/api'
+  setApiClientBaseURL('http://local-b/api')
   await act(async () => { await hook.check() })
   expect(api.query).toHaveBeenCalledWith(original[2], 'inbound.closeReceiving.7', expect.objectContaining({ baseURL: 'http://local-a/api', _erpApiFallbackTried: true }))
   expect(hook.pendingRecord?.taskId).toBe(7)
@@ -73,7 +77,7 @@ test('切换端点后的原成功不刷新或关闭新服务器视图', async ()
   api.close.mockImplementation(() => new Promise(r => { resolve = r }))
   await mount(); let pending!: ReturnType<typeof hook.submit>
   await act(async () => { pending = hook.submit(7) })
-  api.defaults.baseURL = 'http://local-b/api'
+  setApiClientBaseURL('http://local-b/api')
   await act(async () => { resolve({ taskId: 7, status: 4 }); expect(await pending).toBeNull() })
   expect(api.invalidate).not.toHaveBeenCalled()
   expect(hook.pendingRecord).toBeNull()

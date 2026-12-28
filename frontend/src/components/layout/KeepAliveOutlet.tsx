@@ -148,7 +148,7 @@ export function KeepAliveOutlet() {
     const tabRegistration = buildWorkspaceTabRegistration(location.pathname, location.search)
 
     if (path !== tabRegistration.path) {
-      navigate(tabRegistration.path, { replace: true })
+      navigate(tabRegistration.path + location.hash, { replace: true })
       return
     }
 
@@ -172,7 +172,7 @@ export function KeepAliveOutlet() {
       const workspace = useWorkspaceStore.getState()
       navigate(workspace.tabs.find(tab => tab.key === workspace.activeKey)?.path ?? HOME_TAB.path, { replace: true })
     }
-  }, [location.pathname, location.search, navigate, syncFromLocation, accessDenied])
+  }, [location.pathname, location.search, location.hash, navigate, syncFromLocation, accessDenied])
 
   if (accessDenied) return null
   if (normalizedCurrentPath !== '/' && normalizedCurrentPath !== '/dashboard' && !isRegisteredErpRoute(normalizedCurrentPath)) {

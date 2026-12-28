@@ -149,7 +149,7 @@ export async function submitReprintIntent<T>(resource: string, payload: unknown,
           const probe = await getOperationRequestStatusApi(key, issue, config).catch(() => null)
           if (!currentOwner() || (read(resource, o)?.key ?? null) !== priorKey) return null
           if (probe?.status !== 'not_found' || probe.data != null || probe.resourceId != null || probe.resourceType != null) {
-            throw Error('无法确认打印回执服务，本次未提交，请核对打印队列和现场纸张')
+            throw Error('无法确认打印请求的状态，本次未提交，请核对打印队列和现场纸张')
           }
           return probe
         }

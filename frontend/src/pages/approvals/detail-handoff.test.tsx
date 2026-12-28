@@ -16,9 +16,9 @@ import clientApi from '@/api/client'
 import { OrderActivityDialog } from '@/components/shared/OrderActivityDialog'
 import KeepAliveSection from '@/components/shared/KeepAliveSection'
 const api = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn(), credit: vi.fn(), creditList: vi.fn(), disposal: vi.fn(), expense: vi.fn(), expenseList: vi.fn(), expenseApprove: vi.fn() }))
-vi.mock('@/api/client', () => {
-  const defaults = { baseURL: '/api' }
-  return { default: { defaults }, getApiClientBaseURL: () => defaults.baseURL, subscribeApiClientBaseURL: () => () => {}, payloadClient: { get: api.get, post: api.post } }
+vi.mock('@/api/client', async () => {
+  const base = await import('@/api/clientBase')
+  return { ...base, default: base.apiClient, payloadClient: { get: api.get, post: api.post } }
 })
 vi.mock('@/api/credit-overrides', () => ({ getCreditOverrideApi: api.credit }))
 vi.mock('@/hooks/useCreditOverrides', () => ({ useCreditOverrides: api.creditList, ...Object.fromEntries(['Create', 'Submit', 'Cancel', 'Approve', 'Reject'].map(k => [`use${k}CreditOverride`, () => ({ mutate: vi.fn() })])) }))
@@ -42,7 +42,7 @@ const cases = [
   { path: '/finance/expenses', Page: ExpensePage, call: api.expense, data: { id: 91, claimNo: 'EC-原单', status: 2, items: [] } },
 ]
 beforeEach(() => { Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true }); useAuthStore.setState({ token: 'offline-fixture', sessionGeneration: 1, user: { id: 7, username: 'tester', realName: '测试', roleId: 1, roleName: '测试' } }); api.get.mockReset().mockImplementation((url: string) => Promise.resolve(url === '/disposals/handling-sources' ? {list:[],summary:{total:0},pagination:{page:1,pageSize:20,total:0}} : url === '/price-change' ? { list: [], pagination: { total: 0 } } : { id: 91, requestNo: 'PCR-原单', status: 1 })); [api.credit, api.disposal, api.expense].forEach(fn => fn.mockReset()); api.creditList.mockReset().mockReturnValue({ data: { list: [], pagination: { total: 0 } } }); api.expenseList.mockReset().mockResolvedValue({ list: [], pagination: { total: 0 } }); client = new QueryClient({ defaultOptions: { queries: { retry: false } } }); host = document.createElement('div'); document.body.append(host); root = createRoot(host) })
-afterEach(() => { act(() => root.unmount()); client.clear(); host.remove() })
+afterEach(() => { act(() => root.unmount()); client.clear(); host.remove(); clientApi.defaults.baseURL = '/api' })
 function LocationSync({ to }: { to: string }) { const navigate = useNavigate(); useEffect(() => { navigate(to) }, [navigate, to]); return null }
 async function render(path: string, Page: React.ComponentType, location = path) { act(() => root.render(<QueryClientProvider client={client}><MemoryRouter initialEntries={[location]}><LocationSync to={location} /><TabPathContext.Provider value={path}><Page /></TabPathContext.Provider></MemoryRouter></QueryClientProvider>)); await act(async () => { await new Promise(done => setTimeout(done, 35)) }); await act(async () => { await new Promise(done => setTimeout(done, 35)) }) }
 function KeptPage({ path, Page }: { path: string; Page: React.ComponentType }) {
@@ -86,7 +86,6 @@ test.each(['账号', '权限', '服务器'])('在途读取期间%s变化，旧�
   else act(() => useAuthStore.setState({ ...(change === '账号' ? { sessionGeneration: 2 } : {}), user: { id: change === '账号' ? 8 : 7, username: 'other', realName: '其他', roleId: 5, roleName: '测试', permissions: [] } }))
   await act(async () => { resolve({ id: 91, overrideNo: '过期原单' }); await new Promise(done => setTimeout(done, 35)) })
   expect(host.querySelector('[data-detail-id]')).toBeNull(); expect(host.textContent).not.toContain('过期原单')
-  clientApi.defaults.baseURL = '/api'
 })
 test('已打开处置驳回草稿接收B时保留A及原因，先关闭后再定位B', async () => {
   api.disposal.mockImplementation((id: number) => Promise.resolve({ id, disposalNo: id === 91 ? 'DP-A' : 'DP-B', status: 2, items: [] }))

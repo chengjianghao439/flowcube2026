@@ -32,7 +32,7 @@ let host: HTMLDivElement, root: Root, cache: QueryClient, navigate: NavigateFunc
 const dateRange = { startDate: '2026-10-08', endDate: '2026-10-08' }
 const extra = { keyword: 'SO', remark: '合成', status: '1', operatorId: '7', operatorName: '经办人', productId: '8', productCode: 'P8', productName: '商品', customerId: '9', customerName: '客户', warehouseId: '10', warehouseName: '仓' }
 const appliedPath = `/sale?${new URLSearchParams({ ...dateRange, ...extra })}`
-function Harness() { const location = useLocation(); navigate = useNavigate(); return <><output data-location>{location.pathname + location.search}</output><TopNav /><WorkspaceTabs /><KeepAliveOutlet /></> }
+function Harness() { const location = useLocation(); navigate = useNavigate(); return <><output data-location data-fragment={location.hash}>{location.pathname + location.search}</output><TopNav /><WorkspaceTabs /><KeepAliveOutlet /></> }
 const settle = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 30)) })
 const button = (name: string) => {
   const matches = (b: HTMLButtonElement) => b.getAttribute('aria-label') === name || b.textContent?.trim() === name
@@ -57,6 +57,20 @@ beforeEach(() => {
   host = document.createElement('div'); document.body.append(host); root = createRoot(host)
 })
 afterEach(async () => { await act(async () => root.unmount()); cache.clear(); host.remove(); vi.unstubAllGlobals(); disposeWorkspaceHistoryGuard(); useWorkspaceStore.setState({ tabs: [HOME_TAB], activeKey: HOME_TAB.key }) })
+
+test('直达销售补默认日期时保留查询和页内定位', async () => {
+  await render('/sale?keyword=SO#order-list')
+  expect(current().get('keyword')).toBe('SO')
+  expect(current().get('startDate')).toBe(defaultRangeYmds(7).start)
+  expect(current().get('endDate')).toBe(defaultRangeYmds(7).end)
+  expect(host.querySelector('[data-location]')?.getAttribute('data-fragment')).toBe('#order-list')
+})
+
+test('工作区规范查询顺序保留页内定位，全部日期不补写', async () => {
+  await render('/sale?range=all&keyword=SO#entry')
+  expect(host.querySelector('[data-location]')?.textContent).toBe('/sale?keyword=SO&range=all')
+  expect(host.querySelector('[data-location]')?.getAttribute('data-fragment')).toBe('#entry')
+})
 
 test('工作区重复切换及浏览器后退保留所有已应用条件，隐藏列表不发默认请求', async () => {
   await render(); retained()
