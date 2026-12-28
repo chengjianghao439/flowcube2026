@@ -1469,3 +1469,7 @@ bash scripts/with-dev-env.sh npm --prefix frontend run test:unit -- src/lib/pdaC
 5. 禁止机器人自动合并或发版。按授权人工核对最新提交的测试及安全门禁，同批变更仍须组合验证。升级合入后随正常版本发布，合并不触发正式发布。逐项核实过期、重复或已被兼容修复取代的申请，核对分支头、独有改动及其他引用后关闭，按发布收尾规则清理。申请仍对应有效问题时保留并记录原因，不能只凭年龄或测试失败删除。
 
 前端 Vite 6 的开发服务器需核对[安全公告 GHSA-p4f5-76q4-ffq7](https://github.com/advisories/GHSA-p4f5-76q4-ffq7)。在前端目录按锁文件安装后，用 `npm ls vite` 核实实际版本。该公告在 6.x 的修复版本为 6.4.6。升级后复测前端单元测试、桌面与 PDA 两种构建。
+
+## 设计清单中的登录提示页
+
+`node scripts/design-audit/inventory.mjs --routes` 只输出清单。`/no-access` 继承无路径父级的 ERP 登录守卫，用户已登录即可访问。未登录会转到登录页。该入口与游客页面、需要恢复原请求的页面分开统计。`npm run test:contract-scanners` 核对三类入口和误分类反例。清单反映路由声明，实际跳转和页面显示需另作浏览器验收。

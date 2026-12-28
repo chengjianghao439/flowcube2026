@@ -258,7 +258,7 @@ for (const arrayName of ['routeRegistry', 'routePatterns', 'authenticationRoutes
   }
 }
 function scanJsxRoutes(info, mode) {
-  function walk(node, prefix = '') {
+  function walk(node, prefix = '', protectedParent = false) {
     if (ts.isJsxElement(node) && tagName(node.openingElement) === 'Route' || ts.isJsxSelfClosingElement(node) && tagName(node) === 'Route') {
       const opening = ts.isJsxElement(node) ? node.openingElement : node
       const attrs = jsxAttrs(opening)
@@ -266,6 +266,8 @@ function scanJsxRoutes(info, mode) {
       const current = attrs.path ? (attrs.path.startsWith('/') ? attrs.path : attrs.path === '*' && !prefix ? '*' : `${prefix}/${attrs.path}`) : attrs.index ? prefix : prefix
       const elementAttr = opening.attributes.properties.find(attr => ts.isJsxAttribute(attr) && attr.name.text === 'element')
       const tags = elementAttr ? jsxTags(elementAttr) : []
+      // 无可用入口的提示页嵌在无 path 的登录守卫下，与三个原请求恢复页的用途不同。
+      const requiresErpLogin = protectedParent || tags.some(tag => tagName(tag) === 'ErpProtectedRoute')
       const component = tags.find(tag => info.lazy.has(tagName(tag)))
       const navigate = tags.find(tag => tagName(tag) === 'Navigate')
       const checkRedirect = tags.some(tag => tagName(tag) === 'PdaCheckRedirect')
@@ -283,16 +285,20 @@ function scanJsxRoutes(info, mode) {
           PdaIndexPage: 'PDA 工作台', PdaLoginPage: 'PDA 登录', PdaBindPage: '设备绑定', PdaSettingsPage: 'PDA 设置',
           LandingPage: '官网入口', LoginPage: '系统登录', NoAccessPage: '暂无可访问页面', ForbiddenPage: '无访问权限',
         })[componentKey] ?? (erpFallback ? '未知页面（页面不存在）' : aliasTarget ? `跳转 → ${aliasTarget}` : componentKey)
+        const protectedNotice = mode === 'public' && current === noAccess && requiresErpLogin
         const kind = aliasTarget ? (current === '*' ? 'fallback' : 'alias')
-          : mode === 'PDA' ? (current.includes(':') ? 'dynamic' : 'static') : 'public'
+          : mode === 'PDA' ? (current.includes(':') ? 'dynamic' : 'static')
+            : protectedNotice ? 'static' : 'public'
         addRoute({
           route: current, page, component: componentKey, source, kind, routeEvidence: where(opening), aliasTarget,
           entryCondition: erpFallback
             ? `未登录由 ErpProtectedRoute 转 /login，已登录且可进入工作区时由 KeepAliveOutlet 显示页面不存在。末尾 Navigate 声明指向 ${aliasTarget}`
-            : landing ? '无 hash 且非 file 协议显示官网；已有 hash 由 LandingGate 转系统登录' : undefined,
+            : protectedNotice
+              ? '未登录由 ErpProtectedRoute 转 /login。已登录可直接访问。登录时没有可用来源页和默认入口则进入此页。'
+              : landing ? '无 hash 且非 file 协议显示官网；已有 hash 由 LandingGate 转系统登录' : undefined,
           permission: permissionAttrs?.required ?? (mode === 'PDA'
             ? current === '/pda/login' ? '游客；设备缓存水合闸门' : 'PDA 登录、设备绑定/会话守卫'
-            : '游客/公开路由；见路由父守卫'),
+            : protectedNotice ? 'ERP 已登录，无额外业务权限要求' : '游客/公开路由；见路由父守卫'),
           navigation: {
             hidden: !nav, declaration: nav,
             mode: nav ? nav.more ? 'PDA 更多功能（按权限过滤）' : 'PDA 常用作业（按权限过滤）'
@@ -300,10 +306,10 @@ function scanJsxRoutes(info, mode) {
           },
         })
       }
-      if (ts.isJsxElement(node)) for (const child of node.children) walk(child, current)
+      if (ts.isJsxElement(node)) for (const child of node.children) walk(child, current, requiresErpLogin)
       return
     }
-    ts.forEachChild(node, child => walk(child, prefix))
+    ts.forEachChild(node, child => walk(child, prefix, protectedParent))
   }
   walk(info.sf)
 }

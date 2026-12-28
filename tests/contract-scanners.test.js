@@ -95,6 +95,17 @@ test('设计清单按实际的懒加载、仓库子页、PDA 参数和兼容跳�
   assert.equal(entries.get('/racks').source, 'frontend/src/pages/racks/index.tsx')
   assert.equal(entries.get('/no-access').source, 'frontend/src/pages/no-access/index.tsx')
   assert.equal(entries.has('ERP_NO_ACCESS_PATH'), false)
+  const notice = entries.get('/no-access')
+  assert.equal(notice.kind, 'static')
+  assert.match(notice.permission, /ERP 已登录/)
+  assert.doesNotMatch(notice.permission, /游客|公开/)
+  assert.match(notice.entryCondition, /未登录.*ErpProtectedRoute.*\/login/)
+  assert.match(notice.entryCondition, /已登录可直接访问/)
+  assert.match(notice.entryCondition, /没有可用来源页和默认入口/)
+  for (const path of ['/', '/login', '/403']) assert.equal(entries.get(path).kind, 'public')
+  for (const path of ['/sale/create-recovery', '/disposals/recovery', '/supplier-refunds/recovery']) {
+    assert.equal(entries.get(path).kind, 'authentication')
+  }
   assert.equal(entries.get('/pda/check/:id').kind, 'alias')
   assert.equal(entries.get('/pda/check').aliasTarget, '/pda/sort?mode=check')
   const unknown = entries.get('*')
