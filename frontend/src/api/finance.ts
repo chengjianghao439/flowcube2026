@@ -77,7 +77,9 @@ export interface AccountConsistency {
 }
 
 export const checkAccountsConsistencyApi = (signal?: AbortSignal) =>
-  client.get<AccountConsistency>('/finance/accounts/consistency', { signal, automaticReplay: false, skipGlobalError: true })
+  client.get<AccountConsistency>('/finance/accounts/consistency', {
+    params: { resultFormat: 'counts' }, signal, automaticReplay: false, skipGlobalError: true,
+  })
 
 export const createFundTransferApi = (d: { fromAccountId: number; toAccountId: number; amount: number; happenedAt?: string; remark?: string }, requestKey: string) =>
   client.post<{ transferNo: string; amount: number; outTransactionId: number; inTransactionId: number }>('/finance/transfers', fundBody(d), fundConfig(requestKey))

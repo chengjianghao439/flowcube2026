@@ -1,4 +1,5 @@
 const svc = require('./finance-accounts.service')
+const AppError = require('../../utils/AppError')
 const expenseSvc = require('./expense-claims.service')
 const dashboardSvc = require('./finance-dashboard.service')
 const { successResponse } = require('../../utils/response')
@@ -19,7 +20,15 @@ const adjust = async (req, res, next) => {
   } catch (error) { next(error) }
 }
 const transactions = async(req,res,next)=>{ try{return successResponse(res,await svc.findTransactions({...req.query,accountId:req.params.id?+req.params.id:req.query.accountId}),'查询成功')}catch(e){next(e)} }
-const consistency = async(req,res,next)=>{ try{return successResponse(res,await svc.checkConsistency(),'检查完成')}catch(e){next(e)} }
+const consistency = async (req, res, next) => {
+  try {
+    // 旧端会按半分阈值重算，既漏历史尾差也无法区分空账户。只向能读服务端计数的客户端返回结果。
+    if (req.query.resultFormat !== 'counts') {
+      throw new AppError('请更新客户端或刷新网页后重新执行余额自检。', 409, 'ACCOUNT_CONSISTENCY_CLIENT_UPDATE_REQUIRED')
+    }
+    return successResponse(res, await svc.checkConsistency(), '检查完成')
+  } catch (error) { next(error) }
+}
 const transferCreate = async(req,res,next)=>{ try{return successResponse(res,await svc.createTransfer(req.body,getOperatorFromRequest(req),extractRequestKey(req)),'内部资金互转已完成',201)}catch(e){next(e)} }
 const otherTxnCreate = async(req,res,next)=>{ try{return successResponse(res,await svc.createOtherTransaction(req.body,getOperatorFromRequest(req),extractRequestKey(req)),'其他资金收支已记账',201)}catch(e){next(e)} }
 

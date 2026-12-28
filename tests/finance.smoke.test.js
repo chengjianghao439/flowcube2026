@@ -85,6 +85,9 @@ async function getAccount(pool, id) {
   return r
 }
 
+const consistencyEndpoint = '/api/finance/accounts/consistency'
+const consistencyCounts = consistencyEndpoint + '?resultFormat=counts'
+
 async function scenarioFundCreation({ http, pool, warehouseToken, warehouseUser }, log, token, userId, secondToken) {
   log.section('资金开户、内部互转和其他收支的原请求与账实')
   const { creationFingerprint } = require('../backend/src/utils/operationRequest')
@@ -224,7 +227,17 @@ async function scenarioFundCreation({ http, pool, warehouseToken, warehouseUser 
       opened.status === 201 && movement.status === 201 && row.balance === expected)
     largeAccounts.push(accountId)
   }
-  const afterCents = await http.get('/api/finance/accounts/consistency', { token })
+  for (const query of ['', '?resultFormat=legacy', '?resultFormat=counts&resultFormat=legacy']) {
+    const old = await http.get(consistencyEndpoint + query, { token })
+    log.assert('余额自检拒绝未明确支持服务端计数的请求 ' + (query || '旧页面'),
+      old.status === 409 && old.data.code === 'ACCOUNT_CONSISTENCY_CLIENT_UPDATE_REQUIRED'
+      && old.data.data == null && /更新客户端/.test(old.data.message))
+  }
+  for (const url of [consistencyEndpoint, consistencyCounts]) {
+    log.assert('自检先校验登录和查看权 ' + url, (await http.get(url, {})).status === 401
+      && (await http.get(url, { token: warehouseToken })).status === 403)
+  }
+  const afterCents = await http.get(consistencyCounts, { token })
   log.assert('余额自检不会把大额账户的分位加减当作账实差异', afterCents.ok
     && afterCents.data.data.checked >= largeAccounts.length
     && !afterCents.data.data.mismatches.some(r => largeAccounts.includes(r.id)))
@@ -280,21 +293,21 @@ async function scenarioAccountProjection(ctx, log, token) {
   log.assert('流水 balance_after 与账户余额一致',
     money(txns[0].balance_after) === 1300, `balance_after=${txns[0]?.balance_after}`)
 
-  const consistency = await http.get('/api/finance/accounts/consistency', { token })
+  const consistency = await http.get(consistencyCounts, { token })
   log.assert('账户一致性检查无差异',
     consistency.ok && Number(consistency.data?.data?.mismatchCount) === 0,
     JSON.stringify(consistency.data?.data || null))
 
   // 仅改本测试账户的投影。自检仍须识别小于一分的历史差异，不能放宽阈值。
   await pool.query('UPDATE finance_accounts SET current_balance=1300.0001 WHERE id=?', [accountId])
-  const fractional = await http.get('/api/finance/accounts/consistency', { token })
+  const fractional = await http.get(consistencyCounts, { token })
   log.assert('自检能识别四位金额最小单位的差异', fractional.ok && fractional.data.data.mismatches.some(
     r => r.id === accountId && r.recorded === 1300.0001 && r.expected === 1300,
   ))
   // ★ 投影的硬证明：把缓存列篡改成错值，再走一笔真实业务，余额必须被全量重算回来。
   // 若实现是「读余额→加减→写回」，错值会被继承下去（1300→9999→10299）。
   await pool.query('UPDATE finance_accounts SET current_balance=9999 WHERE id=?', [accountId])
-  const tampered = await http.get('/api/finance/accounts/consistency', { token })
+  const tampered = await http.get(consistencyCounts, { token })
   log.assert('篡改余额后一致性检查能报出差异',
     Number(tampered.data?.data?.mismatchCount) >= 1,
     JSON.stringify(tampered.data?.data?.mismatches || null))
@@ -1476,7 +1489,7 @@ async function scenarioReturnCredit(ctx, log, userId, approverId) {
 async function scenarioFinalConsistency(ctx, log, token) {
   log.section('收尾：全部账户余额与流水一致')
   const { http } = ctx
-  const res = await http.get('/api/finance/accounts/consistency', { token })
+  const res = await http.get(consistencyCounts, { token })
   log.assert('★ 跑完全部财务动作后账户无一漂移',
     res.ok && Number(res.data?.data?.mismatchCount) === 0,
     JSON.stringify(res.data?.data?.mismatches || null))
