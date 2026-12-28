@@ -157,10 +157,14 @@ export function useCriticalPdaAction<T>({ action, requestAction, label, onConfir
   const [recoveryResolution, setRecoveryResolution] = useState<{
     requestKey: string; outcome: 'accepted' | 'rejected'
   } | null>(null)
+  // 同步互斥由 view.busy 保证。浏览器可能在待确认界面已渲染后才释放写锁，
+  // 所以还需用状态通知自动核对重新判断当前账号、设备、仓库和原记录。
+  const [writeLockPending, setWriteLockPending] = useState(false)
   const activeView = useRef({ ownerKey, epoch: renderOwner.epoch, busy: false, autoConfirmed: '' })
   if (activeView.current.ownerKey !== ownerKey || activeView.current.epoch !== renderOwner.epoch) {
     activeView.current = { ownerKey, epoch: renderOwner.epoch, busy: false, autoConfirmed: '' }
     setRecoveryResolution(null)
+    setWriteLockPending(false)
     setConfirming(false)
     setPhase('idle')
     setPhaseMessage(null)
@@ -263,14 +267,14 @@ export function useCriticalPdaAction<T>({ action, requestAction, label, onConfir
       view.autoConfirmed = ''
       return
     }
-    if (!active || !pendingRecord || phase === 'submitting' || view.busy) return
+    if (!active || !pendingRecord || phase === 'submitting' || writeLockPending || view.busy) return
     if (pendingRecord.unverifiedOwner) {
       if (lastUnverifiedQuery.current === pendingRecord.requestKey) return
       lastUnverifiedQuery.current = pendingRecord.requestKey
     } else if (view.autoConfirmed === pendingRecord.requestKey) return
     view.autoConfirmed = pendingRecord.requestKey
     void confirmPending()
-  }, [active, networkStatus, pendingRecord, phase, confirmPending, view])
+  }, [active, networkStatus, pendingRecord, phase, confirmPending, view, writeLockPending])
   const blockedReason = useMemo(() => {
     if (storageError) return '原作业记录读取失败，请保留记录并核对，暂勿提交。'
     if (outsideWarehouse && candidate?.action.startsWith('stockcheck.') && !candidate.endpoint) return `旧版盘点核对码 ${legacyStockcheckCode(candidate)}，请前往「待确认操作」人工核对。`
@@ -293,6 +297,7 @@ export function useCriticalPdaAction<T>({ action, requestAction, label, onConfir
     if (activeClaims.has(claimId)) throw Error(`${label}结果待确认，请先确认后再重试`)
     if (!navigator.locks?.request) throw Error('此客户端无法安全保存原操作，请使用支持本地恢复的客户端')
     activeClaims.add(claimId); view.busy = true
+    setWriteLockPending(true)
     try { return await navigator.locks.request(`flowcube-pda:${claimId}`, { ifAvailable: true }, async lock => {
       if (!lock) throw Error('另一窗口正在提交原操作，请先等待并查询原结果')
       if (!initial.current()) throw Error('登录状态或服务器已变化，请重新核对原操作')
@@ -332,7 +337,11 @@ export function useCriticalPdaAction<T>({ action, requestAction, label, onConfir
         observed.current.delete(ownerKey); setPhase('failed'); setPhaseMessage(null); setLastErrorMessage((e as Error).message || `${label}未执行，请检查后重试。`)
         throw e
       }
-    }) } finally { view.busy = false; activeClaims.delete(claimId) }
+    }) } finally {
+      view.busy = false
+      activeClaims.delete(claimId)
+      if (mounted.current && activeView.current === view) setWriteLockPending(false)
+    }
   }, [action, capture, claimPending, label, networkStatus, onConfirmed, outsideWarehouse, ownerKey, pendingRecord, removePending, requireBoundWarehouse, statusAction, view])
   // 旧版平铺登记可能已经由不保存回执的服务执行，升级后查无回执也不能重发。
   const canRetry = !!retryExecutor && !!pendingRecord?.endpoint && !!pendingRecord.requestFingerprint

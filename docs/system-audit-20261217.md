@@ -180,4 +180,6 @@
 - [安全检查](https://github.com/chengjianghao439/flowcube2026/actions/runs/52300466386/job/161745800357)发现复核记录缺项。用 GitHub 生成的合并结果 `03f4b97b50137618a92f376af4d0ea3a2ff88741` 建立干净副本，核对两个父提交与主线检查器。补齐五项说明后通过，原正文、逐项缺失或重复、提交不符共 12 个反例均被拦截。保留原测试入口，未改工作流、发布脚本或分支保护。
 - [岗位与空库测试](https://github.com/chengjianghao439/flowcube2026/actions/runs/52300465972/job/161745800626)发现首批打印模板并发新增会耗尽死锁重试。独立 MySQL 8.0.46 用四个连接复测旧版 30 轮，虽最终返回成功，数据库记录了 90 次死锁。新增断言后，旧版 3 轮均失败。修复后连续 60 轮零死锁，核对同名冲突、不同类型首选项和禁止删除最后一张模板。另测等待超时、提交失败、解锁断连和连接回收。
 
+[第二轮前端分片](https://github.com/chengjianghao439/flowcube2026/actions/runs/52301860291/job/161750458526)在 `43506c65265870b94916410bd43cb8c59e9a1c5e` 发现盘盈中断后可能漏查回执。通过控制本机锁晚于待确认页面渲染释放，复现页面停留在“结果待确认”。修复后只查询原键，不重复登记。另验跨仓期间不取旧结果，回到原仓恢复核对。PDA 相关 56 个测试文件共 814 项通过。第一轮失败的岗位与空库套件在该提交上 [59 项通过](https://github.com/chengjianghao439/flowcube2026/actions/runs/52301860291/job/161750458060)，[安全扫描](https://github.com/chengjianghao439/flowcube2026/actions/runs/52301860242)及[离线预检](https://github.com/chengjianghao439/flowcube2026/actions/runs/52301921254)通过。
+
 本次只做代码集成与验证。最新 CI 结果见 PR 对应提交，不包含正式签名、发版、生产迁移或现场验收。

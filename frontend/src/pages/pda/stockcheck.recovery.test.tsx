@@ -1039,6 +1039,78 @@ test('盘盈连点只发一次，丢失响应后刷新按原键和原内容重�
   expect(api.surplus.mock.calls[2][3]).not.toBe(record.requestKey)
 })
 
+function holdWriteLockAfterCallback() {
+  const request = navigator.locks.request
+  let release!: () => void
+  const held = new Promise<void>(resolve => { release = resolve })
+  let waiting = false
+  Object.defineProperty(navigator, 'locks', { configurable: true, value: {
+    request: async (name: string, ...args: unknown[]) => {
+      const result = await Reflect.apply(request, navigator.locks, [name, ...args])
+      if (name.startsWith('flowcube-pda:')) {
+        waiting = true
+        await held
+      }
+      return result
+    },
+  } })
+  return { release, waiting: () => waiting }
+}
+
+test('本机锁晚于页面刷新释放，换仓时不能取原仓回执，回到原仓后按原键恢复', async () => {
+  const lock = holdWriteLockAfterCallback()
+  let action!: ReturnType<typeof useCriticalPdaAction>
+  function Writer() {
+    action = useCriticalPdaAction({ action: 'stockcheck.surplus.11', label: '盘盈', requireBoundWarehouse: true })
+    return null
+  }
+  await act(async () => { root.render(<Writer />) })
+  const post = vi.fn().mockRejectedValueOnce(Error('响应中断'))
+  let result!: ReturnType<typeof action.run>
+  await act(async () => {
+    result = action.run(post, { checkId: 11, itemId: 7, requestBody: { locationId: 10, qty: 1 }, surplusRequestVersion: 1 })
+  })
+  try {
+    await until(() => expect(lock.waiting()).toBe(true))
+    await act(async () => { await deviceSession(2); root.render(<Writer />) })
+    expect(action.pendingRecord).toBeNull()
+  } finally {
+    await act(async () => { lock.release(); await result })
+  }
+  expect(api.receipt).not.toHaveBeenCalled()
+  const [record] = saved()
+  expect(record.deviceWarehouseId).toBe(1)
+  await act(async () => { await deviceSession(1); root.render(<Writer />) })
+  await until(() => expect(api.receipt).toHaveBeenCalledWith(record.requestKey, record.requestAction, expect.anything()))
+  expect(api.receipt).toHaveBeenCalledOnce()
+  expect(post).toHaveBeenCalledOnce()
+  expect(saved()).toEqual([record])
+})
+
+test('盘盈响应中断时本机锁晚于页面刷新释放，仍自动核对一次原回执且不重复写入', async () => {
+  const { waiting, release } = holdWriteLockAfterCallback()
+  api.surplus.mockRejectedValueOnce(Error('响应中断'))
+  api.receipt.mockResolvedValue({ ...approved, data: { ...surplusResult, itemId: 8 } })
+  await mount()
+  await until(() => expect(host.textContent).toContain('测试商品'))
+  await click('按库位')
+  await click('A01')
+  const confirm = await enterSurplus()
+  await act(async () => { confirm.click() })
+  try {
+    await until(() => expect(waiting()).toBe(true))
+    expect(api.receipt).not.toHaveBeenCalled()
+    expect(saved()).toHaveLength(1)
+  } finally {
+    await act(async () => { release() })
+  }
+  await until(() => expect(host.textContent).toContain('不一致'))
+  expect(api.receipt).toHaveBeenCalledOnce()
+  expect(api.receipt).toHaveBeenCalledWith(saved()[0].requestKey, 'stockcheck.surplus.11', expect.anything())
+  expect(api.surplus).toHaveBeenCalledOnce()
+  expect(button('提交库位').disabled).toBe(true)
+})
+
 test('盘盈回执的明细、库位或数量不符时保留原记录，核对成功后沿用原打印任务', async () => {
   api.surplus.mockRejectedValueOnce(Error('响应中断'))
   api.receipt.mockResolvedValue({ ...approved, data: { ...surplusResult, itemId: 8 } })
