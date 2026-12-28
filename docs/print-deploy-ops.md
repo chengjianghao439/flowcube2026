@@ -543,3 +543,7 @@ Windows RAW 打印直接运行安装包 `app.asar.unpacked/lib/print-zpl-raw.ps1
 ### 依赖变更验收
 
 [依赖管理](verification-commands.md#依赖管理)规定月度审核、安全修复和打印专项。桌面打包下载器的 Electron、Undici 精确版本与下载回归同步修改。MySQL 认证公钥通过已确认的容器取得，操作见 [部署说明](DEPLOY.md#mysql-首次认证与重连)。
+
+## 桌面构建下载器依赖
+
+`desktop/build-support/builder-downloader.cjs` 直接使用 `@electron/get`、`undici`、`http-proxy-agent` 和 `https-proxy-agent`。四项均在桌面端开发依赖中直接声明。安装后用 `npm run test:builder-download-compat` 核对清单、锁定版本及本地下载与重试。修改版本时同时核对 `overrides` 和构建器的兼容补丁。

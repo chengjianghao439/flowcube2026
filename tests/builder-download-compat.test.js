@@ -332,6 +332,16 @@ test('installed app-builder-lib retries real 503, rejects 404, and preserves cac
   assert.equal(missingHits, 1);
 });
 
+test('构建下载器直接使用的包需要显式声明并与安装锁一致', async () => {
+  const pkg = JSON.parse(await fs.readFile(path.join(desktop, 'package.json')));
+  const lock = JSON.parse(await fs.readFile(path.join(desktop, 'package-lock.json')));
+  for (const name of ['@electron/get', 'undici', 'http-proxy-agent', 'https-proxy-agent']) {
+    const version = lock.packages['node_modules/' + name].version;
+    assert.equal(pkg.devDependencies[name], version, name);
+    assert.equal(lock.packages[''].devDependencies[name], version, name);
+  }
+});
+
 test('postinstall, pinned get/undici and minimum Node contract are configured', async () => {
   const pkg = JSON.parse(await fs.readFile(path.join(desktop, 'package.json')));
   assert.equal(pkg.scripts.postinstall, 'node build-support/patch-builder-download.cjs');
