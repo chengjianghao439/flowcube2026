@@ -32,6 +32,7 @@ import { OrderEntrySummaryBar } from '@/components/shared/OrderEntrySummaryBar'
 import { SectionCard } from '@/components/shared/SectionCard'
 import { OrderFieldError } from '@/components/shared/OrderFieldError'
 import { OrderXiaomanGuard } from '@/components/shared/OrderXiaomanGuard'
+import type { OrderHabitCheckItemInput } from '@/api/assistant'
 import { VirtualTableBody, VIRTUAL_TABLE_THRESHOLD } from '@/components/shared/VirtualTableBody'
 import { commercialUnit } from '@/lib/saleCommercialDisplay'
 import { money } from '@/lib/format'
@@ -671,11 +672,20 @@ export default function CommercialEditor({
           partyId={h.customerId}
           warehouseId={h.warehouseId}
           carrier={h.carrierOptions.find(c => String(c.id) === String(h.carrierId))?.name}
-          items={rows.flatMap((r): { productId: number; productName?: string; quantity?: number | string; unitPrice?: number | string; warehouseId?: number }[] => {
+          items={rows.flatMap((r): OrderHabitCheckItemInput[] => {
             const resolved = resolvedByKey.get(r.input.lineKey)
             if (r.input.kind === 'ordinary') {
-              const priceVal = r.input.priceSource === 'manual' ? r.price : (resolved?.unitPrice ?? r.price)
+              const unit = r.baseUnit || resolved?.components[0]?.unit || r.components?.[0]?.unit || r.unit
+              const entryUnit = r.input.entryUnit || r.unit || unit
+              const entry = resolved?.metadata.entry ?? r.saved?.metadata.entry
+              const snapshot = entry?.entryUnit === entryUnit ? entry : undefined
+              const priceVal = r.input.priceSource === 'manual' ? r.price
+                : (snapshot?.entryUnitPrice ?? (entryUnit === unit ? resolved?.unitPrice : undefined) ?? r.price)
               return [{
+                kind: 'ordinary',
+                unit,
+                entryUnit,
+                conversionRate: snapshot?.conversionRate ?? (entryUnit === unit ? 1 : 0),
                 productId: r.input.productId,
                 productName: r.name,
                 quantity: r.quantity,
@@ -692,6 +702,8 @@ export default function CommercialEditor({
                 const compAmt = comp.allocatedAmount ?? comp.amount
                 const compUnitPrice = compQty > 0 && compAmt != null ? Math.round((compAmt / compQty) * 10000) / 10000 : undefined
                 return {
+                  kind: 'kit' as const,
+                  unit: comp.unit,
                   productId: comp.productId,
                   productName: comp.productName,
                   quantity: compQty,

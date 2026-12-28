@@ -871,6 +871,10 @@ export function createCoreReadTools(registry) {
               type: 'object',
               properties: {
                 productId: { type: 'integer' },
+                unit: { type: 'string', description: '商品档案的基本单位，不清楚时先查询，不能猜测' },
+                entryUnit: { type: 'string', description: '数量和单价对应的录入单位，默认同基本单位' },
+                conversionRate: { type: 'number', description: '每个录入单位包含的基本数量，由服务端核对' },
+                kind: { type: 'string', enum: ['ordinary', 'kit'], description: '套装组件用 kit，不按普通商品比价' },
                 qty: { type: 'number' },
                 unitPrice: { type: 'number' },
               },

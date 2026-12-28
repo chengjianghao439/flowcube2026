@@ -85,7 +85,14 @@ async function main() {
     const rej = await createPo(pool, { supplier, warehouse, product, amount: 900, operator: maker })
     createdIds.push(rej.id)
     await svc.confirm(rej.id, maker)
+    const { loadComparableHistory } = require('../backend/src/modules/assistant/order-check-history')
+    const readPrice = async () => {
+      const prices = await loadComparableHistory(pool, true, supplier.id, [product.id], [warehouse.id])
+      return Number(prices.get(Number(product.id))?.lastUnitPrice)
+    }
+    log.assert('小满跳过较新的待审批价，保留最近已下单的原价', await readPrice() === 300)
     await svc.reject(rej.id, { reason: '价格偏高' }, approver)
+    log.assert('驳回的草稿不改变巡检基准', await readPrice() === 300)
     const [r5] = await dbQuery(pool, 'SELECT status, reject_reason FROM purchase_orders WHERE id=?', [rej.id])
     log.assert('★ 驳回 → 草稿(1) + 驳回原因', Number(r5.status) === 1 && r5.reject_reason === '价格偏高',
       `status=${r5.status} reason=${r5.reject_reason}`)

@@ -135,7 +135,10 @@ export function createPurchaseWriteTools() {
           orderType: 'purchase',
           partyId: Number(args.supplierId),
           warehouseId: Number(args.warehouseId),
-          items: resolvedLines.map(l => ({ productId: l.productId, qty: l.qty, unitPrice: l.unitPrice })),
+          items: resolvedLines.map(l => ({
+            productId: l.productId, qty: l.qty, unitPrice: l.unitPrice,
+            kind: 'ordinary', unit: l.unit, entryUnit: l.unit, conversionRate: 1,
+          })),
         }).catch(() => ({ alerts: [] }));
 
         const payload = {

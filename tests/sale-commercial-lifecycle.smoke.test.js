@@ -350,6 +350,21 @@ async function main() {
     const ordinaryHistory = await historyFor(fixture.products[0])
     assert.deepEqual(ordinaryHistory.map(row => [row.orderId, row.quantity, row.unitPrice]), [[sale.id, 1, 30]])
     assert.deepEqual(await historyFor(fixture.products[1]), [])
+    const { loadComparableHistory } = require('../backend/src/modules/assistant/order-check-history')
+    const visibleWarehouses = [...new Set([body.warehouseId, fixture.warehouseId])]
+    const priceRows = await loadComparableHistory(pool, false, fixture.customerId, fixture.products, visibleWarehouses)
+    const mixed = priceRows.get(fixture.products[0])
+    assert.equal(Number(mixed.lastUnitPrice), 30, '巡检使用同物料普通组原价')
+    assert.equal(mixed.avgQtyPerOrder, 1, '套装组件不能增加普通商品的历史数量')
+    assert.equal(priceRows.has(fixture.products[1]), false, '纯套装组件没有普通历史价')
+    const outside = await loadComparableHistory(pool, false, fixture.customerId, fixture.products, [])
+    assert.equal(outside.size, 0, '无授权仓不得读取巡检历史')
+    if (body.warehouseId !== fixture.warehouseId) {
+      for (const id of visibleWarehouses) {
+        const partial = await loadComparableHistory(pool, false, fixture.customerId, fixture.products, [id])
+        assert.equal(partial.size, 0, '只覆盖表头或只覆盖明细仓时不能读取混合单')
+      }
+    }
     await assert.rejects(svc.ship(sale.id,operator(),{commercialModel:'kit-v1',expectedRevision:1,groups:detail.commercialGroups.filter(g=>g.kind==='kit').map(g=>({groupId:g.id,qty:1})),requestKey:randomUUID()}))
     const dispatchKey=randomUUID(),a=detail.commercialGroups[0]
     await svc.ship(sale.id,operator(),{commercialModel:'kit-v1',expectedRevision:1,groups:[{groupId:a.id,qty:1}],requestKey:dispatchKey})

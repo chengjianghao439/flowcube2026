@@ -186,8 +186,9 @@ function orderPriceAlerts(orderType, unitPrice, { last = 10, average = 10, cost 
       topProducts: [{ productId: 1, orderCount: 2, lastUnitPrice: last, avgUnitPrice: average }],
       notes: [{ id: 2, content: '满 90 元包邮', structuredValue: { minFreeShippingAmount: 90 } }],
     },
-    items: [{ productId: 1, qty: 3, unitPrice }],
-    productsMeta: new Map([[1, { name: '合成商品', avgCost: cost }]]),
+    items: [{ productId: 1, qty: 3, unitPrice, unit: '件' }],
+    comparableById: new Map([[1, { unit: '件', orderCount: 2, lastUnitPrice: last, avgUnitPrice: average }]]),
+    productsMeta: new Map([[1, { name: '合成商品', unit: '件', avgCost: cost }]]),
     allowCostAlert,
   })
   return Object.fromEntries(alerts.map(alert => [alert.code, alert]))
@@ -265,4 +266,54 @@ test('loadPromptContextForActor 返回记忆与经验且小满 2.0 context.js �
   })
   assert.ok(prompt.includes('<untrusted_data source="user_memories">'))
   assert.ok(prompt.includes('默认总仓'))
+})
+
+test('巡检原价按十进制包含正负 15% 边界，未进位的原价不能先收至分', () => {
+  for (const type of ['sale', 'purchase']) {
+    const check = (base, current) => orderPriceAlerts(type, current, { last: base }).PRICE_DEVIATION
+    assert.equal(check('1.23450000', 1.415), undefined)
+    assert.match(check('1.23450000', 1.0482).title, /偏低 15%/)
+    assert.match(check('0.00490000', 0.0088).detail, /0\.0049/)
+    assert.match(check('1.00000000', 1.15).title, /偏高 15%/)
+    assert.match(check('1.00000000', 0.85).title, /偏低 15%/)
+    assert.equal(check(1, 1.14999999), undefined)
+    assert.equal(check(1, 0.85000001), undefined)
+  }
+})
+
+test('仅用可比普通成交，按基本单位合并数量并检查成本，缺依据不猜测', () => {
+  const { evaluateOrderHabits } = require('../backend/src/modules/assistant/order-habit-rules')
+  const box = { productId: 9, quantity: 1, unitPrice: 120, unit: '件', entryUnit: '箱', conversionRate: 12 }
+  const each = { productId: 9, quantity: 12, unitPrice: 10, unit: '件' }
+  const valid = { orderCount: 2, lastUnitPrice: '10.00000000', avgUnitPrice: 10, avgQtyPerOrder: 12, unit: '件' }
+  const check = (items, reference = valid, allowCostAlert = true, orderType = 'sale') => {
+    const { alerts } = evaluateOrderHabits({
+      orderType, items, allowCostAlert,
+      profile: { summary: { orderCount: 3 }, topProducts: [{ ...valid, productId: 9, lastUnitPrice: 99 }] },
+      comparableById: new Map(reference ? [[9, reference]] : []),
+      productsMeta: new Map([[9, { unit: '件', avgCost: '9.50000000', units: [
+        { name: '件', rate: 1, base: true, active: true },
+        { name: '箱', rate: 12, base: false, active: true },
+      ] }]]),
+    })
+    return Object.fromEntries(alerts.map(a => [a.code, a]))
+  }
+  for (const kind of ['sale', 'purchase']) {
+    assert.deepEqual(check([box], valid, true, kind), {})
+    assert.match(check([box, box, each], valid, true, kind).QTY_DEVIATION.detail, /36件/)
+    assert.match(check([{ ...box, unitPrice: 138 }], valid, true, kind).PRICE_DEVIATION.title, /偏高 15%/)
+    assert.equal(check([{ ...box, unitPrice: 137.9999 }], valid, true, kind).PRICE_DEVIATION, undefined)
+    assert.match(check([{ ...box, unitPrice: 102 }], valid, true, kind).PRICE_DEVIATION.title, /偏低 15%/)
+  }
+  assert.match(check([{ ...box, unitPrice: 113 }]).BELOW_COST.detail, /9\.41666667.*9\.50/)
+  assert.equal(check([{ ...box, unitPrice: 114 }]).BELOW_COST, undefined)
+  assert.equal(check([{ ...box, unitPrice: 113 }], valid, false).BELOW_COST, undefined)
+  assert.equal(check([{ ...box, unitPrice: 113 }], valid, true, 'purchase').BELOW_COST, undefined)
+  for (const item of [{ ...box, unit: '包' }, { ...box, conversionRate: 24 }, { ...box, entryUnit: '托' },
+    { ...box, entryUnit: undefined, unit: undefined }, { ...box, entryUnit: ' 箱' }]) {
+    assert.deepEqual(Object.keys(check([item])), ['UNIT_UNVERIFIED'])
+  }
+  assert.deepEqual(Object.keys(check([each], null)), ['NO_COMPARABLE_PRICE'])
+  assert.deepEqual(Object.keys(check([{ ...box, kind: 'kit', unitPrice: 1 }])), ['KIT_PRICE_EXCLUDED'])
+  assert.ok(check([{ ...each, unitPrice: 0 }]).ZERO_QTY_OR_PRICE)
 })

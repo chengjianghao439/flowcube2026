@@ -304,6 +304,10 @@ function CreateView({ closeTab, tabPath, reorder, handling }: { closeTab: () => 
         items={items.map(it => ({
           productId: it.productId,
           productName: it.productName,
+          kind: 'ordinary',
+          unit: it.unit,
+          entryUnit: it.entryUnit || it.unit,
+          conversionRate: it.conversionRate ?? (it.entryUnit && it.entryUnit !== it.unit ? 0 : 1),
           quantity: it.quantity,
           unitPrice: it.unitPrice,
         }))}

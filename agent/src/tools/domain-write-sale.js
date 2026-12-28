@@ -168,7 +168,10 @@ export function createSaleWriteTools() {
           partyId: Number(args.customerId),
           warehouseId: args.warehouseId ? Number(args.warehouseId) : undefined,
           carrier: carrier?.name,
-          items: resolvedLines.map(l => ({ productId: l.productId, qty: l.qty, unitPrice: l.unitPrice })),
+          items: resolvedLines.map(l => ({
+            productId: l.productId, qty: l.qty, unitPrice: l.unitPrice,
+            kind: 'ordinary', unit: l.unit, entryUnit: l.unit, conversionRate: 1,
+          })),
         }).catch(() => ({ alerts: [] }));
 
         const defaultWhId = args.warehouseId ? Number(args.warehouseId) : (resolvedLines[0]?.warehouseId ?? Number(warehouses[0]?.id || 0));

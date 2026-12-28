@@ -650,6 +650,10 @@ export interface OrderHabitAlert {
 }
 
 export interface OrderHabitCheckItemInput {
+  kind?: 'ordinary' | 'kit'
+  unit?: string
+  entryUnit?: string
+  conversionRate?: number
   productId?: number | null
   productName?: string
   quantity?: number | string | null

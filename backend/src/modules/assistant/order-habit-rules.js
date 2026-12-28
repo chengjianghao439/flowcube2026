@@ -1,5 +1,7 @@
 'use strict'
 
+const { decimalUnits, halfUp } = require('../accounting/voucher-sale-money')
+
 /**
  * 纯函数：往来对象习惯结构化提示提取 & 人工做单/草稿防错巡检核心（无数据库/环境变量依赖，便于单测）。
  */
@@ -54,7 +56,54 @@ function extractStructuredHints(content) {
   return Object.keys(out).length ? out : null
 }
 
-function evaluateOrderHabits({ orderType, profile, warehouseId, carrier, items = [], productsMeta = new Map(), allowCostAlert = false }) {
+// 录入单位只描述本行，换算以商品档案为准。旧调用缺少单位时不能把箱价猜成件价。
+function entryRate(item, meta) {
+  const base = meta?.unit
+  if (!base || base.trim() !== base || item.unit !== base) return null
+  const entry = item.entryUnit ?? base
+  if (!entry || typeof entry !== 'string' || entry.trim() !== entry) return null
+  const choices = meta.units || []
+  const matches = choices.filter(u => u.name === entry)
+  const bases = choices.filter(u => u.base)
+  if (bases.length && (bases.length !== 1 || bases[0].name !== base || bases[0].rate !== 1 || !bases[0].active)) return null
+  if (matches.length > 1 || (matches.length && (!matches[0].active || matches[0].base !== (entry === base)))) return null
+  const rate = entry === base ? 1 : matches[0]?.rate
+  if (!Number.isSafeInteger(rate) || (entry !== base && rate <= 1)) return null
+  if (item.conversionRate != null && Number(item.conversionRate) !== rate) return null
+  return rate
+}
+
+function scaledPrice(value) {
+  // 限制自由录入字符串的长度，不将无效值当作零价。
+  if (!['string', 'number'].includes(typeof value) || String(value).length > 40) return null
+  try {
+    return decimalUnits(value, 8)
+  } catch (err) {
+    if (err.code === 'ACCT_SALE_DECIMAL_INVALID') return null
+    throw err
+  }
+}
+
+// 左侧为整包装录入价，右侧为基本价乘包装件数。只在显示百分比时舍入。
+function priceDifference(item, reference) {
+  const base = scaledPrice(reference)
+  if (!base || !item.price || !item.rate) return null
+  const expected = base * BigInt(item.rate)
+  const delta = item.price - expected
+  const absolute = delta < 0n ? -delta : delta
+  return {
+    lower: delta < 0n,
+    deviates: absolute * 100n >= expected * 15n,
+    percent: halfUp(absolute * 100n, expected),
+  }
+}
+
+function comparisonPrice(item, label) {
+  if (item.rate === 1) return label + fmtUnitPrice(item.unitPrice)
+  return `${label}每${item.entryUnit} ${fmtUnitPrice(item.unitPrice)}，折合每${item.unit} ${fmtUnitPrice(item.unitPrice / item.rate)}`
+}
+
+function evaluateOrderHabits({ orderType, profile, warehouseId, carrier, items = [], productsMeta = new Map(), comparableById = new Map(), allowCostAlert = false }) {
   const isPurchase = orderType === 'purchase'
   const partyLabel = isPurchase ? '供应商' : '客户'
   const partyName = isPurchase ? (profile?.supplier?.name || '') : (profile?.customer?.name || '')
@@ -72,6 +121,11 @@ function evaluateOrderHabits({ orderType, profile, warehouseId, carrier, items =
   const normalizedItems = (Array.isArray(items) ? items : [])
     .map((it, idx) => ({
       index: idx,
+      kit: it?.kind === 'kit',
+      unit: it?.unit,
+      entryUnit: it?.entryUnit,
+      conversionRate: it?.conversionRate,
+      price: scaledPrice(it?.unitPrice),
       productId: positiveInt(it?.productId),
       productName: String(it?.productName || '').trim(),
       qty: Number(it?.quantity ?? it?.qty ?? 0),
@@ -82,11 +136,15 @@ function evaluateOrderHabits({ orderType, profile, warehouseId, carrier, items =
 
   // 1. 基础录入异常检测（允许同一商品多行重复录入，不报重复行警告；仅提示数量或单价为 0）
   const totalQtyByProduct = new Map()
+  const uncertainQty = new Set()
   for (const item of normalizedItems) {
     const meta = productsMeta.get(item.productId)
     const name = item.productName || meta?.name || `商品#${item.productId}`
-    if (Number.isFinite(item.qty) && item.qty > 0) {
-      totalQtyByProduct.set(item.productId, (totalQtyByProduct.get(item.productId) || 0) + item.qty)
+    item.rate = item.kit ? null : entryRate(item, meta)
+    if (!item.kit && !item.rate) uncertainQty.add(item.productId)
+    if (item.rate && Number.isFinite(item.qty) && item.qty > 0) {
+      const quantity = Math.round(item.qty * 100) * item.rate
+      totalQtyByProduct.set(item.productId, (totalQtyByProduct.get(item.productId) || 0) + quantity)
     }
 
     if (Number.isFinite(item.qty) && item.qty <= 0) {
@@ -100,7 +158,7 @@ function evaluateOrderHabits({ orderType, profile, warehouseId, carrier, items =
         detail: '请核对录入数量，避免保存无效明细行。',
       })
     }
-    if (item.unitPrice !== null && Number.isFinite(item.unitPrice) && item.unitPrice === 0) {
+    if (!item.kit && item.unitPrice !== null && Number.isFinite(item.unitPrice) && item.unitPrice === 0) {
       pushAlert({
         id: `zero-price-${item.productId}-${item.index}`,
         code: 'ZERO_QTY_OR_PRICE',
@@ -136,13 +194,32 @@ function evaluateOrderHabits({ orderType, profile, warehouseId, carrier, items =
   // 3. 逐行检查：数量异常 / 单价偏离 / 低于成本 / 首次购买提醒
   for (const item of normalizedItems) {
     const meta = productsMeta.get(item.productId)
-    const hist = topById.get(item.productId)
-    const name = item.productName || hist?.productName || meta?.name || `商品#${item.productId}`
-    const unit = hist?.unit || meta?.unit || ''
-
+    const prior = comparableById.get(item.productId)
+    const name = item.productName || meta?.name || topById.get(item.productId)?.productName || `商品#${item.productId}`
+    const unit = meta?.unit
+    if (item.kit || !item.rate) {
+      pushAlert({
+        id: `unit-${item.productId}-${item.index}`,
+        code: item.kit ? 'KIT_PRICE_EXCLUDED' : 'UNIT_UNVERIFIED',
+        level: 'info', productId: item.productId, lineIndex: item.index,
+        title: item.kit ? `「${name}」为套装组件` : `请核对「${name}」的录入单位`,
+        detail: item.kit ? '组件分摊价不用于普通商品比价，请核对整套报价。'
+          : '基本单位或包装换算无法核实，暂不比较数量、单价和成本。请刷新商品资料后核对。',
+      })
+      continue
+    }
+    const hist = prior?.unit === unit ? prior : null
+    if (item.unitPrice > 0 && (!hist || item.price == null)) {
+      pushAlert({
+        id: `price-missing-${item.productId}`, code: 'NO_COMPARABLE_PRICE',
+        level: 'info', productId: item.productId, lineIndex: item.index,
+        title: `请核对「${name}」的单价`,
+        detail: item.price == null ? '本次录入单价精度无法核实。' : '暂无同一基本单位下可核实的有效普通成交价，本次未做历史比价。',
+      })
+    }
     if (hist) {
       const avgQty = Number(hist.avgQtyPerOrder ?? hist.avgQty ?? 0)
-      const combinedQty = totalQtyByProduct.get(item.productId) ?? item.qty
+      const combinedQty = uncertainQty.has(item.productId) ? 0 : (totalQtyByProduct.get(item.productId) || 0) / 100
       if (hist.orderCount >= 2 && avgQty > 0 && combinedQty > 0) {
         if (combinedQty >= avgQty * 3) {
           pushAlert({
@@ -167,28 +244,26 @@ function evaluateOrderHabits({ orderType, profile, warehouseId, carrier, items =
         }
       }
 
-      const lastPrice = Number(hist.lastUnitPrice ?? hist.lastPrice ?? 0)
-      const baselinePrice = lastPrice > 0 ? lastPrice : Number(hist.avgUnitPrice ?? 0)
-      if (item.unitPrice != null && item.unitPrice > 0 && baselinePrice > 0) {
-        const diffRatio = (item.unitPrice - baselinePrice) / baselinePrice
-        if (Math.abs(diffRatio) >= 0.15) {
-          const dir = diffRatio > 0 ? '偏高' : '偏低'
-          const pct = Math.round(Math.abs(diffRatio) * 100)
-          const reference = lastPrice > 0
-            ? `上次${isPurchase ? '采购价' : '成交价'}为 ${fmtUnitPrice(lastPrice)}${hist.avgUnitPrice ? `（均价 ${fmtUnitPrice(hist.avgUnitPrice)}）` : ''}`
-            : `历史均价为 ${fmtUnitPrice(baselinePrice)}`
-          pushAlert({
-            id: `price-dev-${item.productId}`,
-            code: 'PRICE_DEVIATION',
-            level: 'warning',
-            productId: item.productId,
-            lineIndex: item.index,
-            title: `「${name}」单价较历史${dir} ${pct}%`,
-            detail: `${partyName}${reference}，本次录入 ${fmtUnitPrice(item.unitPrice)}，请核对单价。`,
-          })
-        }
+      const lastPrice = hist.lastUnitPrice
+      const baselinePrice = lastPrice > 0 ? lastPrice : hist.avgUnitPrice
+      const difference = priceDifference(item, baselinePrice)
+      if (difference?.deviates) {
+        const dir = difference.lower ? '偏低' : '偏高'
+        const pct = difference.percent
+        const reference = lastPrice > 0
+          ? `上次${isPurchase ? '采购价' : '成交价'}为 ${fmtUnitPrice(lastPrice)}${hist.avgUnitPrice ? `（均价 ${fmtUnitPrice(hist.avgUnitPrice)}）` : ''}`
+          : `历史均价为 ${fmtUnitPrice(baselinePrice)}`
+        pushAlert({
+          id: `price-dev-${item.productId}`,
+          code: 'PRICE_DEVIATION',
+          level: 'warning',
+          productId: item.productId,
+          lineIndex: item.index,
+          title: `「${name}」单价较历史${dir} ${pct}%`,
+          detail: `${partyName}${reference}，${comparisonPrice(item, '本次录入 ')}，请核对单价。`,
+        })
       }
-    } else if (orderCount >= 2) {
+    } else if (orderCount >= 2 && !topById.has(item.productId)) {
       const sameCategoryFav = meta?.categoryId != null
         ? topProducts.find(p => p.categoryId != null && Number(p.categoryId) === Number(meta.categoryId))
         : null
@@ -207,7 +282,7 @@ function evaluateOrderHabits({ orderType, profile, warehouseId, carrier, items =
 
     if (!isPurchase && allowCostAlert && item.unitPrice != null && item.unitPrice > 0) {
       const refCost = meta?.avgCost > 0 ? meta.avgCost : (meta?.costPrice > 0 ? meta.costPrice : 0)
-      if (refCost > 0 && item.unitPrice < refCost) {
+      if (priceDifference(item, refCost)?.lower) {
         pushAlert({
           id: `below-cost-${item.productId}`,
           code: 'BELOW_COST',
@@ -215,7 +290,7 @@ function evaluateOrderHabits({ orderType, profile, warehouseId, carrier, items =
           productId: item.productId,
           lineIndex: item.index,
           title: `「${name}」售价低于参考成本`,
-          detail: `当前单价 ${fmtUnitPrice(item.unitPrice)} 低于参考成本 ${fmtUnitPrice(refCost)}，请核对是否为特价或录错单价。`,
+          detail: `${comparisonPrice(item, '当前单价 ')} 低于参考成本 ${fmtUnitPrice(refCost)}，请核对是否为特价或录错单价。`,
         })
       }
     }
@@ -286,14 +361,15 @@ function evaluateOrderHabits({ orderType, profile, warehouseId, carrier, items =
       })
       continue
     }
-    if (sv.minOrderQty > 0 && normalizedItems.length === 1 && normalizedItems[0].qty > 0 && normalizedItems[0].qty < sv.minOrderQty) {
+    const soleQty = normalizedItems.length === 1 ? totalQtyByProduct.get(normalizedItems[0].productId) / 100 : 0
+    if (sv.minOrderQty > 0 && soleQty > 0 && soleQty < sv.minOrderQty) {
       pushAlert({
         id: `note-moq-${note.id}`,
         code: 'MOQ_BELOW',
         level: 'warning',
         noteId: note.id,
         title: `当前数量低于备注起订量（${fmtQty(sv.minOrderQty)}）`,
-        detail: `${partyLabel}备注「${note.content}」，当前录入数量为 ${fmtQty(normalizedItems[0].qty)}。`,
+        detail: `${partyLabel}备注「${note.content}」，当前数量为 ${fmtQty(soleQty)}${normalizedItems[0].unit}。`,
       })
       continue
     }

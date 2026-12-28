@@ -196,6 +196,11 @@ test('Wave1: sale.create_draft / purchase.create_draft / order.habit_check 均�
   }, actor);
 
   assert.equal(capturedOrderChecks.length, 3);
+  for (const check of capturedOrderChecks.slice(0, 2)) {
+    assert.equal(check.items[0].unit, '个');
+    assert.equal(check.items[0].entryUnit, '个');
+    assert.equal(check.items[0].conversionRate, 1);
+  }
   assert.equal(capturedOrderChecks[0].partyId, 12);
   assert.equal(capturedOrderChecks[0].carrier, '顺丰');
   assert.equal(capturedOrderChecks[0].customerId, undefined);
@@ -408,6 +413,7 @@ function orderCheckFixture({ failFirst = false } = {}) {
       if (name === '../../config/db') return { pool: {} };
       if (name === '../reports/reports.profile') return { getCustomerProfile: profile, getSupplierProfile: profile };
       if (name === './order-habit-rules') return require('../../backend/src/modules/assistant/order-habit-rules');
+      if (name === './order-check-history') return { loadComparableHistory: () => { throw Error('空行不得读取历史'); } };
       throw Error('未声明的依赖 ' + name);
     },
   }, { filename: source });

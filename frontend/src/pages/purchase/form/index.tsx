@@ -720,6 +720,10 @@ function FormView({ closeTab, tabPath, editOrder, copyOrder, onSaved, onEditConf
         items={parsedItems.map(it => ({
           productId: it.productId,
           productName: it.productName,
+          kind: 'ordinary',
+          unit: it.unit,
+          entryUnit: it.entryUnit || it.unit,
+          conversionRate: it.conversionRate ?? (it.entryUnit && it.entryUnit !== it.unit ? 0 : 1),
           quantity: Number.isFinite(it.quantity) ? it.quantity : 0,
           unitPrice: Number.isFinite(it.unitPrice) ? it.unitPrice : undefined,
         }))}
