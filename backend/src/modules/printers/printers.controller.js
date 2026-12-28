@@ -1,3 +1,5 @@
+const { extractRequestKey } = require('../../utils/requestKey')
+const { effectiveWarehouseScope } = require('../../utils/warehouseScope')
 const { configRequest } = require('../printer-bindings/config-request')
 const svc = require('./printers.service')
 const { successResponse } = require('../../utils/response')
@@ -50,6 +52,13 @@ const setUses = async (req, res, next) => {
   try { return successResponse(res, await svc.setUses(Number(req.params.id), req.body.uses, scopeOf(req), configRequest(req), req.body.expectedBinding)) } catch (e) { next(e) }
 }
 const testPrint = async (req, res, next) => {
-  try { return successResponse(res, await svc.testPrint(Number(req.params.id), { userId: req.user?.id ?? null, scopeWarehouseIds: scopeOf(req) }), '测试标签已提交打印') } catch (e) { next(e) }
+  try {
+    const result = await svc.testPrint(Number(req.params.id), {
+      userId: req.user?.userId ?? req.user?.id ?? null,
+      requestKey: extractRequestKey(req),
+      scopeWarehouseIds: effectiveWarehouseScope(scopeOf(req), req.pda?.warehouseId),
+    })
+    return successResponse(res, result, result.replayed ? '已查到原测试任务，未重复提交' : '测试标签已提交打印')
+  } catch (e) { next(e) }
 }
 module.exports = { bindLocal, setUses, testPrint, list, detail, create, update, remove, listOnlineClients, listAllClients, updateClientAlias, heartbeatClient, registrationWarehouses, registerClient, revokeClient }

@@ -110,9 +110,225 @@ for (const kind of ['customers', 'suppliers']) {
   })
 }
 
-function importer() {
+// 真实删除服务和事务封装，替身只模拟锁等待前后可见的引用，不连接数据库。
+function deletionFixture(kind, { reference, pending = false, missing = false, failWrite = false } = {}) {
+  const master = { customers: 'sale_customers', suppliers: 'supply_suppliers', warehouses: 'inventory_warehouses' }[kind]
+  const events = []
+  let locked = false
+  async function query(sql, params, inTransaction) {
+    assert.deepEqual(params, sql.includes('OR to_warehouse_id=?') ? [8, 8] : [8])
+    if (sql.includes('FROM ' + master + ' WHERE')) {
+      assert.match(sql, /deleted_at IS NULL/)
+      locked = inTransaction && /FOR UPDATE$/.test(sql)
+      events.push(locked ? 'lock' : 'read')
+      return [missing ? [] : [{ id: 8 }]]
+    }
+    const table = sql.match(/^SELECT 1 FROM (\w+) WHERE /)?.[1]
+    if (table) {
+      events.push(table)
+      if (table === 'sale_order_items') assert.match(sql, /WHERE warehouse_id=\? LIMIT 1/)
+      if (table === 'stock_init_batches') assert.match(sql, /WHERE warehouse_id=\? AND status IN \(1, 2, 5, 6\) AND deleted_at IS NULL LIMIT 1$/)
+      if (kind === 'suppliers') {
+        if (table === 'payment_records' || table === 'payment_receipts') assert.match(sql, / WHERE type=1 AND party_id=\? LIMIT 1$/)
+        else if (table === 'kit_definitions' || table === 'product_items') assert.match(sql, / WHERE supplier_id=\? AND deleted_at IS NULL LIMIT 1$/)
+        else assert.match(sql, / WHERE supplier_id=\? LIMIT 1$/)
+      }
+      return [table === reference && (!pending || locked && inTransaction) ? [{ found: 1 }] : []]
+    }
+    assert.ok(sql.startsWith('UPDATE ' + master + ' SET deleted_at'))
+    assert.match(sql, /WHERE id\s*=\s*\? AND deleted_at IS NULL/)
+    events.push(inTransaction ? 'write' : 'outside')
+    if (failWrite) throw new Error('模拟写入失败')
+    return [{ affectedRows: 1 }]
+  }
+  const conn = {
+    beginTransaction: async () => events.push('begin'),
+    query: (sql, params) => query(sql, params, true),
+    commit: async () => events.push('commit'),
+    rollback: async () => events.push('rollback'),
+    release: () => events.push('release'),
+  }
+  const pool = { getConnection: async () => conn, query: (sql, params) => query(sql, params, false) }
+  const service = load('backend/src/modules/' + kind + '/' + kind + '.service.js', {
+    '../../config/db': { pool }, '../../utils/codeGenerator': { generateMasterCode: noop },
+  })
+  return { remove: (scope = [8]) => service.softDelete(8, scope), events }
+}
+
+for (const [kind, reference] of [
+  ['customers', 'sale_orders'], ['suppliers', 'purchase_orders'], ['warehouses', 'sale_orders'],
+  ['warehouses', 'sale_order_items'], ['warehouses', 'purchase_orders'], ['warehouses', 'stock_init_batches'],
+]) {
+  test(kind + ' 删除等待前笔业务提交后能看到 ' + reference + ' 引用', async () => {
+    const f = deletionFixture(kind, { reference, pending: true })
+    await assert.rejects(f.remove(), e => e.statusCode === 409 && /禁止删除/.test(e.message))
+    assert.deepEqual(f.events.slice(0, 2), ['begin', 'lock'])
+    assert.deepEqual(f.events.slice(-3), [reference, 'rollback', 'release'])
+  })
+}
+test('仅销售行引用的仓库也禁止删除，越仓调用仍受原仓范围限制', async () => {
+  const linked = deletionFixture('warehouses', { reference: 'sale_order_items' })
+  await assert.rejects(linked.remove(), e => e.statusCode === 409)
+  const denied = deletionFixture('warehouses')
+  await assert.rejects(denied.remove([9]), e => e.statusCode === 403 && e.code === 'WAREHOUSE_SCOPE_DENIED')
+  assert.deepEqual(denied.events, ['begin', 'lock', 'rollback', 'release'])
+})
+for (const kind of ['customers', 'suppliers', 'warehouses']) {
+  test(kind + ' 未引用可软删，原行已删及写入失败时回滚释放', async () => {
+    const unused = deletionFixture(kind)
+    await unused.remove()
+    assert.deepEqual(unused.events.slice(0, 2), ['begin', 'lock'])
+    assert.deepEqual(unused.events.slice(-3), ['write', 'commit', 'release'])
+    const missing = deletionFixture(kind, { missing: true })
+    await assert.rejects(missing.remove(), e => e.statusCode === 404)
+    assert.deepEqual(missing.events, ['begin', 'lock', 'rollback', 'release'])
+    const failed = deletionFixture(kind, { failWrite: true })
+    await assert.rejects(failed.remove(), /模拟写入失败/)
+    assert.deepEqual(failed.events.slice(-3), ['write', 'rollback', 'release'])
+  })
+}
+
+// 归属按供应商编号判断。已结清的应付或付款、已停用但未删除的套件也保留引用。
+for (const [reference, reason] of [
+  ['product_items', '商品默认供应商'], ['purchase_orders', '采购订单'],
+  ['purchase_returns', '采购退货单'], ['supplier_refund_orders', '供应商退款单'],
+  ['procurement_plan_items', '采购计划明细'], ['supplier_product_purchase_policies', '供应商采购包装策略'],
+  ['inventory_logs', '库存流水'], ['payment_records', '应付账款'],
+  ['payment_receipts', '付款'], ['kit_definitions', '套件'],
+]) {
+  test('供应商删除在主档锁内检查 ' + reference + ' 的最新引用', async () => {
+    const f = deletionFixture('suppliers', { reference, pending: true })
+    await assert.rejects(f.remove(), e => e.statusCode === 409 && e.message.includes(reason) && e.message.includes('请改为停用'))
+    assert.deepEqual(f.events.slice(0, 2), ['begin', 'lock'])
+    assert.deepEqual(f.events.slice(-3), [reference, 'rollback', 'release'])
+    assert.ok(!f.events.includes('write') && !f.events.includes('outside'))
+  })
+}
+
+// 真实保存入口，模拟已在表单打开后删除的目标 8。停用但未删的档案仍沿用原规则。
+function bindingFixture(kind, { missing = false, replay = false, duplicate = false } = {}) {
+  const events = [], locks = []
+  const product = { id: 4, supplier_id: '7', revision: 1, cost_price: 2, allow_decimal_qty: 1 }
+  const draft = { id: 4, status: 1, from_warehouse_id: '7', to_warehouse_id: '3' }
+  const receipt = async () => ({ replay, responseData: { id: 4 } })
+  async function query(sql, params, inTransaction) {
+    if (/FROM (supply_suppliers|inventory_warehouses) WHERE/.test(sql)) {
+      assert.ok(inTransaction && events[0] === 'begin')
+      assert.match(sql, /deleted_at IS NULL/)
+      assert.match(sql, /FOR SHARE$/)
+      assert.doesNotMatch(sql, /is_active/)
+      if (kind === 'products') assert.match(sql, /FROM supply_suppliers WHERE id\s*=\s*\?/)
+      else assert.match(sql, /FROM inventory_warehouses WHERE id IN \(\?\).*ORDER BY id FOR SHARE/)
+      const ids = params.flat()
+      locks.push(ids)
+      events.push('lock')
+      return [ids.filter(id => !missing || id !== 8).map(id => ({ id, is_active: 0 }))]
+    }
+    if (sql.includes('FROM product_categories')) return [[{ id: 1 }]]
+    if (sql.includes('FROM product_items')) {
+      if (sql.includes('FOR UPDATE')) {
+        events.push('product')
+        return [[sql.includes('supplier_id') ? product : { ...product, supplier_id: undefined }]]
+      }
+      return [[product]]
+    }
+    if (sql.includes('FROM transfer_orders')) return [[draft]]
+    if (/FROM transfer_(order_items|discrepancies)/.test(sql)) return [[]]
+    if (sql.includes('FROM warehouse_racks r')) return [[{ id: 4, warehouse_id: 8 }]]
+    if (sql.includes('FROM warehouse_racks WHERE')) return [[]]
+    if (sql.includes('FROM sorting_bins WHERE')) return [duplicate ? [{ id: 4 }] : []]
+    if (/^\s*(INSERT|UPDATE|DELETE)/.test(sql)) {
+      events.push(inTransaction ? 'write' : 'outside')
+      return [{ insertId: 4, affectedRows: 1 }]
+    }
+    throw new Error('未预期的查询 ' + sql)
+  }
+  const conn = {
+    beginTransaction: async () => events.push('begin'), rollback: async () => events.push('rollback'),
+    commit: async () => events.push('commit'), release: () => events.push('release'),
+    query: (sql, params) => query(sql, params, true),
+  }
+  const pool = { getConnection: async () => conn, query: (sql, params) => query(sql, params, false) }
+  const service = load('backend/src/modules/' + kind + '/' + kind + '.service.js', {
+    '../../config/db': { pool }, '../../utils/warehouseScope': load('backend/src/utils/warehouseScope.js', { '../config/db': { pool } }),
+    '../../utils/operationRequest': { beginCreationOperationRequest: receipt, beginOperationRequest: receipt, completeOperationRequest: noop },
+    '../../utils/codeGenerator': { generateMasterCode: () => 'P', generateDailyCode: () => 'TR' },
+    '../../utils/priceLevels': { loadPriceRates: noop, computeTierPrices: () => ({}) },
+    '../document-activity/document-change-audit': { assertChangeRequest: noop, normalizeReason: noop, bindChangeRequest: noop },
+    '../inventory/inventoryProjection': {}, '../../utils/expectedStock': {}, '../../utils/qtyPrecision': { assertQtyPrecision: noop },
+    '../../engine/inventoryEngine': {}, '../../engine/containerEngine': {}, './transfer-requests': {},
+    '../../utils/statusTransition': { lockStatusRow: async () => { events.push('draft'); return draft } },
+    './transfer-events.service': { TRANSFER_EVENT: {}, record: noop },
+    '../fulfillment/fulfillment.refresh': { commitFulfillment: c => c.commit(), captureDimensions: noop },
+    './areas': { forRack: async () => { events.push('area'); return { id: null, name: '' } } },
+    '../warehouse-tasks/warehouse-tasks.sorting-bin': { autoAssignAfterCommit: async () => events.push('assign') },
+  })
+  return { service, events, locks }
+}
+const newProduct = { name: '合成商品', categoryId: 1, unit: '件', supplierId: 8, costPrice: 2, revision: 1, isActive: true }
+const transferDraft = { fromWarehouseId: 8, toWarehouseId: 3, operator: { userId: 1 }, items: [{ productId: 4, quantity: 1 }] }
+const bins = { warehouseId: 8, prefix: 'Q', from: 1, to: 2 }
+for (const [kind, action, save, ids] of [
+  ['products', '创建', s => s.create(newProduct), [8]],
+  ['products', '更换供应商', s => s.update(4, newProduct), [8]],
+  ['racks', '创建', s => s.create({ warehouseId: 8, code: 'Q' }), [8]],
+  ['sorting-bins', '创建', s => s.create({ warehouseId: 8, code: 'Q' }), [8]],
+  ['sorting-bins', '批建', s => s.batchCreate(bins), [8]],
+  ['transfer', '创建调出', s => s.create(transferDraft), [3, 8]],
+  ['transfer', '创建调入', s => s.create({ ...transferDraft, fromWarehouseId: 3, toWarehouseId: 8 }), [3, 8]],
+  ['transfer', '更换调出', s => s.update(4, transferDraft), [8]],
+  ['transfer', '更换调入', s => s.update(4, { ...transferDraft, fromWarehouseId: 7, toWarehouseId: 8 }), [8]],
+]) {
+  test(kind + ' ' + action + ' 仅在同事务锁住新引用后才写，目标消失则回滚', async () => {
+    const gone = bindingFixture(kind, { missing: true })
+    await assert.rejects(save(gone.service), { statusCode: 404 })
+    assert.deepEqual(gone.locks, [ids])
+    assert.deepEqual(gone.events.slice(-2), ['rollback', 'release'])
+    assert.ok(!gone.events.some(x => ['write', 'outside', 'assign', 'commit', 'area'].includes(x)))
+    const kept = bindingFixture(kind)
+    await save(kept.service)
+    assert.deepEqual(kept.locks, [ids])
+    assert.ok(!kept.events.includes('outside') && kept.events.indexOf('lock') < kept.events.indexOf('write'))
+    if (kind === 'racks') assert.ok(kept.events.indexOf('lock') < kept.events.indexOf('area'))
+    assert.deepEqual(kept.events.slice(kept.events.indexOf('commit')),
+      kind === 'sorting-bins' ? ['commit', 'release', 'assign'] : ['commit', 'release'])
+  })
+}
+test('保留原档案、内部无供应商与旧键回放不新增绑定，也不因旧档案缺失而重写', async () => {
+  for (const [kind, save] of [
+    ['products', s => s.update(4, { ...newProduct, supplierId: 7 })],
+    ['products', s => s.create({ ...newProduct, supplierId: null })],
+    ['products', s => s.update(4, { ...newProduct, supplierId: undefined })],
+    ['transfer', s => s.update(4, { ...transferDraft, fromWarehouseId: 7 })],
+  ]) {
+    const f = bindingFixture(kind, { missing: true })
+    await save(f.service)
+    assert.deepEqual(f.locks, [])
+    assert.ok(f.events.includes('commit'))
+  }
+  for (const kind of ['products', 'transfer']) {
+    const f = bindingFixture(kind, { missing: true, replay: true })
+    const result = kind === 'products' ? await f.service.update(4, newProduct) : await f.service.create(transferDraft)
+    assert.equal(result.id, 4)
+    assert.deepEqual(f.locks, [])
+    assert.deepEqual(f.events, kind === 'products' ? ['begin', 'product', 'rollback', 'release'] : ['begin', 'rollback', 'release'])
+  }
+})
+test('版本冲突和调拨范围仍优先处理，分拣格全部重号时不新增也不触发分配', async () => {
+  const item = bindingFixture('products', { missing: true })
+  await assert.rejects(item.service.update(4, { ...newProduct, revision: 2 }), { code: 'PRODUCT_VERSION_CONFLICT' })
+  assert.deepEqual(item.locks, [])
+  const move = bindingFixture('transfer', { missing: true })
+  await assert.rejects(move.service.update(4, { ...transferDraft, scopeWarehouseIds: [7] }), { code: 'WAREHOUSE_SCOPE_DENIED' })
+  assert.deepEqual(move.locks, [])
+  const full = bindingFixture('sorting-bins', { missing: true, duplicate: true })
+  assert.deepEqual(await full.service.batchCreate(bins), [])
+  assert.deepEqual(full.events.filter(x => ['assign', 'write', 'outside'].includes(x)), [])
+})
+
+function importer(importPool) {
   const calls = []; const names = new Set(); const generatedCodes = []
-  const pool = { query: async (sql, values) => {
+  const pool = importPool ?? { query: async (sql, values) => {
     calls.push({ sql, values })
     if (sql.startsWith('SELECT id')) return [sql.includes('name=?') && names.has(values[0]) ? [{ id: 1 }] : []]
     if (sql.includes('INSERT INTO')) names.add(values[1])
@@ -139,6 +355,53 @@ async function xlsx(rows) {
   const workbook = new ExcelJS.Workbook()
   workbook.addWorksheet('资料导入').addRows(rows)
   return Buffer.from(await workbook.xlsx.writeBuffer())
+}
+for (const [format, encode] of [['CSV', csv], ['XLSX', xlsx]]) {
+  test(`商品 ${format} 导入逐行锁住预读的供应商编号，删除后跳过该行，保留空值与停用档案`, async () => {
+    const events = []
+    const f = importer({
+      async query(sql) {
+        assert.equal(sql, 'SELECT id, code, name FROM supply_suppliers WHERE deleted_at IS NULL')
+        events.push('map')
+        return [[{ id: 11, name: '旧供方', code: 'S11' }, { id: 12, name: '保留', code: 'S12' }]]
+      },
+      async getConnection() {
+        return {
+          async beginTransaction() { events.push('begin') },
+          async query(sql, args) {
+            if (sql === 'SELECT id FROM supply_suppliers WHERE id=? AND deleted_at IS NULL FOR SHARE') {
+              events.push(`supplier:${args[0]}:codes:${f.generatedCodes.length}`)
+              return [args[0] === 12 ? [{ id: 12, is_active: 0 }] : []]
+            }
+            if (sql.startsWith('INSERT INTO product_items')) {
+              events.push('item:' + args[4])
+              return [{ insertId: 45 }]
+            }
+            assert.match(sql, /^INSERT INTO product_units/)
+            events.push('unit')
+            return [{}]
+          },
+          async commit() { events.push('commit') },
+          async rollback() { events.push('rollback') },
+          release() { events.push('release') },
+        }
+      },
+    })
+    const row = (supplier, code) => [code, '件', '型号', '原色', '', 1, 2, '', '', '', '', supplier, code]
+    const fileBuffer = await encode([
+      ['商品名称', '单位', '型号', '颜色', '货号', '进价', '价格A', '价格B', '价格C', '价格D', '分类', '供应商', '条码'],
+      row('', 'P1'), row('旧供方', 'P2'), row('S12', 'P3'), row('S11', 'P4'),
+    ])
+    const { data } = await f.service.importProducts({ fileBuffer })
+    assert.deepEqual(data, { success: 2, skip: 0, errors: ['第3行：供应商「旧供方」不存在', '第5行：供应商「S11」不存在'] })
+    assert.deepEqual(events, [
+      'map', 'begin', 'item:null', 'unit', 'commit', 'release',
+      'begin', 'supplier:11:codes:2', 'rollback', 'release',
+      'begin', 'supplier:12:codes:2', 'item:12', 'unit', 'commit', 'release',
+      'begin', 'supplier:11:codes:4', 'rollback', 'release',
+    ])
+    assert.equal(f.generatedCodes.length, 4)
+  })
 }
 for (const kind of ['Customers', 'Suppliers']) {
   const supplier = kind === 'Suppliers'
@@ -407,7 +670,7 @@ test('master/order/credit/party exports preserve full names and opt into wrappin
   const profile = { id: 1, code: 'TEST', ...full, customerName: full.name, partyName: full.name, totalAmount: 7, settlementTypeName: '月结', paymentTermsDays: 60, leadTimeDays: 7, isActive: true, creditLimit: 0 }
   const stubs = {
     '../../config/db': { pool: {
-      query: async () => [[{ customer_name: full.name, supplier_name: full.name, party_name: full.name }]],
+      query: async () => [[{ customer_name: full.name, supplier_name: full.name, party_name: full.name, total_amount: '7.0000', discount_amount: '0.20' }]],
       getConnection: async () => ({ query: async () => {}, commit: async () => {}, release() {} }),
     } },
     '../../utils/warehouseScope': { scopeFilter: () => ({ sql: '', params: [] }), transferScopeFilter: noop },
@@ -415,6 +678,8 @@ test('master/order/credit/party exports preserve full names and opt into wrappin
   for (const match of source.matchAll(/require\('([^']+)'\)/g)) {
     if (match[1].startsWith('../') && !match[1].startsWith('../../')) stubs[match[1]] = { findAll: async () => ({ list: [profile], pagination: { total: 1 } }) }
   }
+  stubs['../sale/sale.list-order'] = require('../backend/src/modules/sale/sale.list-order')
+  stubs['../sale/sale.frozen-amounts'] = require('../backend/src/modules/sale/sale.frozen-amounts')
   stubs['../reports/reports.service'] = { reconciliationReport: async () => ({ type: 2, list: [profile], pagination: { total: 1 } }) }
   const side = { buckets: [], topParties: [{ ...profile, amount: 7, overdueAmount: 3 }] }
   stubs['../payments/payment-aging.service'] = { aging: async () => ({ receivable: side, payable: side }) }
@@ -428,6 +693,7 @@ test('master/order/credit/party exports preserve full names and opt into wrappin
     const payload = await service[name]({})
     const key = name === 'getSaleExportPayload' ? 'customer_name' : 'supplier_name'
     assert.equal(payload.rows[0][key], full.name); assert.equal(payload.columns.find(c => c.key === key).wrapText, true)
+    if (name === 'getSaleExportPayload') assert.equal(payload.rows[0].net_amount, 6.8)
   }
   const credit = await service.getCreditOverridesExportPayload({})
   assert.equal(credit.rows[0].customer_name, full.name)

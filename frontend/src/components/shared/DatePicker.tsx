@@ -5,6 +5,7 @@ import { Calendar } from '@/components/ui/calendar'
 import { Popover, PopoverAnchor, PopoverContent } from '@/components/ui/popover'
 import { cn } from '@/lib/utils'
 import { useSectionActive } from '@/components/layout/SectionVisibilityContext'
+import { DatePickerResetContext } from './DatePickerResetContext'
 
 const DATE_FMT = 'yyyy-MM-dd'
 const INVALID_DATE_MESSAGE = '请输入有效日期，格式为 YYYY-MM-DD。'
@@ -64,6 +65,7 @@ export function DatePicker({ id, 'aria-label': ariaLabel, 'aria-invalid': invali
   const { wrapper: wrapperLayoutClass, input: inputClass } = splitPickerClasses(className)
   const [open, setOpen] = React.useState(false)
   const inputRef = React.useRef<HTMLInputElement>(null)
+  const menuRef = React.useRef<HTMLDivElement>(null)
   const errorId = React.useId()
   const skipFocusOpen = React.useRef(false)
   const interactedOutside = React.useRef(false)
@@ -72,6 +74,7 @@ export function DatePicker({ id, 'aria-label': ariaLabel, 'aria-invalid': invali
   current.current = { active, disabled }
   const [text, setText] = React.useState(value)
   const [showError, setShowError] = React.useState(false)
+  const resetCount = React.useContext(DatePickerResetContext)
   const selected = parseStrict(value)
   const minDate = parseStrict(min)
   const maxDate = parseStrict(max)
@@ -81,7 +84,7 @@ export function DatePicker({ id, 'aria-label': ariaLabel, 'aria-invalid': invali
     setText(value)
     setShowError(false)
     inputRef.current?.setCustomValidity('')
-  }, [value])
+  }, [value, resetCount])
 
   function acceptValue(next: string) {
     setText(next)
@@ -91,6 +94,7 @@ export function DatePicker({ id, 'aria-label': ariaLabel, 'aria-invalid': invali
   }
 
   function commitText() {
+    if (text === value && !showError) return
     const trimmed = text.trim()
     const parsed = parseTyped(trimmed)
     if (trimmed && !parsed) {
@@ -125,7 +129,22 @@ export function DatePicker({ id, 'aria-label': ariaLabel, 'aria-invalid': invali
             onBlur={commitText}
             onInvalid={() => setShowError(true)}
             onKeyDown={e => {
-              if ((e.key === 'ArrowDown' || (e.altKey && e.key === 'ArrowDown')) && !open && !disabled) {
+              if (e.key === 'Tab' && open && !e.altKey && !e.ctrlKey && !e.metaKey) {
+                if (e.currentTarget.validity.customError) {
+                  // 不把 Tab 留在正在退出的面板里，原文和内联提示保留在输入框旁。
+                  interactedOutside.current = true
+                  setShowError(true)
+                  setOpen(false)
+                } else if (!e.shiftKey) {
+                  const first = menuRef.current?.querySelector<HTMLButtonElement>('button:not(:disabled):not([tabindex="-1"])')
+                  if (first) {
+                    e.preventDefault()
+                    first.focus()
+                  }
+                }
+                return
+              }
+              if (e.key === 'ArrowDown' && !open && !disabled) {
                 e.preventDefault()
                 setOpen(true)
                 return
@@ -166,10 +185,14 @@ export function DatePicker({ id, 'aria-label': ariaLabel, 'aria-invalid': invali
           </button>
         </div>
       </PopoverAnchor>
-      <PopoverContent aria-label="选择日期" className="fc-date-menu w-auto p-0" align="start"
+      <PopoverContent ref={menuRef} hidden={!open} aria-label="选择日期" className="fc-date-menu w-auto p-0" align="start"
+        onClick={event => {
+          // 选日会移除按钮。隐式 label 的默认点击若继续转给输入框，会立即重开日历。
+          if (event.currentTarget.closest('label')) event.preventDefault()
+        }}
         onOpenAutoFocus={event => { event.preventDefault(); interactedOutside.current = false }}
         onFocusOutside={event => { if (event.target === inputRef.current) event.preventDefault() }}
-        onInteractOutside={() => { interactedOutside.current = true }}
+        onInteractOutside={event => { if (!event.defaultPrevented) interactedOutside.current = true }}
         onEscapeKeyDown={event => { event.preventDefault(); event.stopPropagation(); setOpen(false) }}
         onCloseAutoFocus={event => {
           if (interactedOutside.current) return

@@ -7,10 +7,10 @@ import { PERMISSIONS } from '@/lib/permission-codes'
 import { createRequestKey } from '@/lib/requestKey'
 import { reserveTerminalSlot, completeTerminalSlot, cancelUnsentTerminalSlot, assertTerminalReadyForPost, matchingCompactTerminal, OPERATION_RETENTION_MS, OPERATION_CLOCK_MARGIN_MS, type TerminalReservation } from '@/lib/criticalTerminalStorage'
 import { captureInboundEditOwner, inboundEditOwnerCurrent, inboundEditConfig, subscribeInboundEdit, inboundEditRevision, type InboundEditOwner } from './useInboundTaskEditRecovery'
-import type { ReserveItemOverride, ReserveSplitRequest, ShipItemRequest } from '@/types/sale'
+import type { ReserveBasis, ReserveItemOverride, ReserveSplitRequest, ShipItemRequest } from '@/types/sale'
 
 export type OrdinarySaleKind = 'reserve' | 'release' | 'ship'
-export type OrdinarySaleBody = { items?: ReserveItemOverride[] | ShipItemRequest[]; splits?: ReserveSplitRequest[] }
+export type OrdinarySaleBody = Partial<ReserveBasis> & { items?: ReserveItemOverride[] | ShipItemRequest[]; splits?: ReserveSplitRequest[] }
 interface OrdinarySaleQuery {
   version: 1; userId: number; baseURL: string; saleId: number; kind: OrdinarySaleKind; action: string
   path: string; method: 'post'; requestKey: string; createdAt: number; bodyHash: string
@@ -59,6 +59,10 @@ async function hash(body: OrdinarySaleBody) {
 }
 const permission = (kind: OrdinarySaleKind) => kind === 'reserve' ? PERMISSIONS.SALE_ORDER_RESERVE : kind === 'release' ? PERMISSIONS.SALE_ORDER_RELEASE : PERMISSIONS.SALE_ORDER_SHIP
 function validOrdinarySaleResult(kind: OrdinarySaleKind, result: unknown, fromReceipt: boolean) {
+  // 普通占库 POST 仍返回 null。按原键查询时，新回执只多一个已经服务端核实的占库事件编号。
+  if (kind === 'reserve' && fromReceipt && result !== null) {
+    return object(result) && Object.keys(result).length === 1 && positive(result.reservationEventId)
+  }
   if (kind !== 'ship') return result === null
   if (!fromReceipt && result === null) return true // Ordinary initial POST intentionally returns null.
   return object(result) && Array.isArray(result.tasks) && result.tasks.length > 0
@@ -135,11 +139,16 @@ export function useOrdinarySaleOperation(saleId: number, active = true) {
     let received = false
     try {
       const body = original.body, config = inboundEditConfig(owner)
+      const args = [r.saleId, body.items as ReserveItemOverride[] | undefined, r.requestKey, config] as const
+      const basis = body.expectedReserveFingerprint ? {
+        expectedReserveFingerprint: body.expectedReserveFingerprint,
+        expectedReservationEventId: body.expectedReservationEventId,
+      } : undefined
       const result = r.kind === 'reserve'
-        ? (body.splits?.length
-          ? await reserveSaleApi(r.saleId, body.items as ReserveItemOverride[] | undefined, r.requestKey, config, body.splits)
-          : await reserveSaleApi(r.saleId, body.items as ReserveItemOverride[] | undefined, r.requestKey, config))
-        : r.kind === 'release' ? await releaseSaleApi(r.saleId, body.items as ReserveItemOverride[] | undefined, r.requestKey, config)
+        ? (basis ? await reserveSaleApi(...args, body.splits, basis)
+          : body.splits?.length ? await reserveSaleApi(...args, body.splits) : await reserveSaleApi(...args))
+        : r.kind === 'release'
+          ? (basis ? await releaseSaleApi(...args, basis) : await releaseSaleApi(...args))
           : await shipSaleApi(r.saleId, body.items as ShipItemRequest[] | undefined, r.requestKey, config)
       capture(r)
       if (!validOrdinarySaleResult(r.kind, result, false)) throw Error('原操作结果内容无法核对，请查询原结果')
@@ -151,7 +160,9 @@ export function useOrdinarySaleOperation(saleId: number, active = true) {
       // Only a first, definitive rejection ends a request. A retry's 4xx cannot prove the original did not commit.
       if (!received && first && typeof failure.status === 'number' && failure.status >= 400 && failure.status < 500 && failure.status !== 408
         && failure.code !== 'REQUEST_IN_PROGRESS' && !failure.data?.uncertain
-        && (failure.status !== 409 || ['CREDIT_LIMIT_EXCEEDED','CREDIT_APPROVAL_INVALID','SALE_RESERVATION_EXECUTION_PENDING'].includes(failure.code ?? ''))) await finish(r,'failed',null)
+        && (failure.status !== 409 || ['CREDIT_LIMIT_EXCEEDED','CREDIT_APPROVAL_INVALID','SALE_RESERVATION_EXECUTION_PENDING'].includes(failure.code ?? '')
+          || (r.kind !== 'ship' && failure.code === 'SALE_RESERVATION_PREVIEW_CONFLICT')
+          || (r.kind === 'reserve' && failure.code === 'SALE_ADJUSTMENT_FROZEN_SOURCE_CONFLICT'))) await finish(r,'failed',null)
       throw e
     }
   }

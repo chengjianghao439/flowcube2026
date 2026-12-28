@@ -79,7 +79,7 @@ function ContainerRow({ c }: { c: InventoryQueryContainer }) {
           <span className="min-w-0 text-doc-code font-medium text-foreground [overflow-wrap:anywhere]">{c.barcode}</span>
           <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-xs text-muted-foreground">
             {c.containerKind === 'plastic_box' ? '散件盒' : c.individual ? '单件' : '库存'}
-            {c.containerStatus === 'waiting_putaway' ? ' · 待上架' : ''}
+            {c.containerStatus === 'waiting_putaway' && (c.inTransit ? ' · 调拨在途' : ' · 待上架')}
           </span>
         </div>
         <PdaProductIdentity code={c.productCode} name={c.productName} view="detail" />

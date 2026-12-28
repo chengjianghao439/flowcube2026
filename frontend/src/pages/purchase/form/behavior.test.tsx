@@ -10,16 +10,23 @@ import type { PurchaseOrder } from '@/types/purchase'
 import type { ProductFinderResult } from '@/types/products'
 import { PERMISSIONS as P } from '@/lib/permission-codes'
 
-const state = vi.hoisted(() => ({ order: undefined as PurchaseOrder | undefined, error: null as unknown, allowed: null as Set<string> | null, refetch: vi.fn(), write: vi.fn(), update: vi.fn() }))
+const state = vi.hoisted(() => ({ allowDecimal: false, boxRate: 0, order: undefined as PurchaseOrder | undefined, error: null as unknown, allowed: null as Set<string> | null, refetch: vi.fn(), write: vi.fn(), update: vi.fn() }))
 vi.mock('@/hooks/usePurchase', () => ({
   usePurchaseDetail: () => ({ data: state.order, isLoading: false, isError: !!state.error, error: state.error, refetch: state.refetch }),
   useUpdatePurchase: () => ({ mutateAsync: state.update, isPending: false }),
   ...Object.fromEntries(['useCreatePurchase', 'useConfirmPurchase', 'useWithdrawConfirmPurchase', 'useApprovePurchase', 'useRejectPurchase', 'useCancelPurchase', 'useClosePurchase', 'useUpdatePurchaseExpectedDate'].map(k => [k, () => ({ mutate: state.write, mutateAsync: state.write, isPending: false })])),
 }))
-vi.mock('@/hooks/useProductQtyPolicies', () => ({ useProductQtyPolicies: () => () => false }))
+vi.mock('@/hooks/useProductQtyPolicies', () => ({ useProductQtyPolicies: () => () => state.allowDecimal }))
 vi.mock('@/hooks/usePermission', () => ({ usePermission: () => ({ can: (code: string) => state.allowed == null || state.allowed.has(code) }) }))
 vi.mock('@/hooks/useActiveWorkspaceTab', () => ({ useActiveWorkspaceTab: () => true }))
-vi.mock('@/api/products', () => ({ getProductApi: async () => ({ units: [] }) }))
+vi.mock('@/api/products', () => ({ getProductApi: async () => ({
+  units: state.boxRate ? [
+    { unitName: '个', conversionRate: 1, isBase: true },
+    { unitName: '箱', conversionRate: state.boxRate, isBase: false },
+  ] : [],
+}) }))
+vi.mock('@/api/purchase', () => ({ getSupplierPriceHistoryApi: async () => [] }))
+vi.mock('@/api/fulfillment', () => ({ getFulfillment: async () => ({ impacts: [] }) }))
 vi.mock('@/components/shared/OrderDetailSections', () => ({ OrderDetailSections: ({ children }: { children: React.ReactNode }) => <>{children}</> }))
 vi.mock('@/components/shared/WarehouseSelect', () => ({ WarehouseSelect: () => <button>选择仓库</button> }))
 vi.mock('@/components/finder', () => ({
@@ -28,14 +35,56 @@ vi.mock('@/components/finder', () => ({
 }))
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
 let host: HTMLDivElement, root: ReturnType<typeof createRoot>
-beforeEach(() => { state.order = undefined; state.error = null; state.allowed = null; vi.clearAllMocks(); host = document.createElement('div'); document.body.append(host); root = createRoot(host) })
+beforeEach(() => { state.allowDecimal = false; state.boxRate = 0; state.order = undefined; state.error = null; state.allowed = null; vi.clearAllMocks(); host = document.createElement('div'); document.body.append(host); root = createRoot(host) })
 afterEach(async () => { await act(async () => root.unmount()); host.remove(); useDirtyGuardStore.setState({ dirtyTabs: {}, pendingConfirm: null }); expect(state.write).not.toHaveBeenCalled(); vi.unstubAllGlobals() })
 const render = async (path = '/purchase/new') => act(async () => root.render(<MemoryRouter><TabPathContext.Provider value={path}><Page /></TabPathContext.Provider></MemoryRouter>))
 const button = (text: string) => [...document.querySelectorAll('button')].find(b => b.textContent === text)!
 const click = async (text: string) => act(async () => button(text).click())
 const numbers = () => host.querySelectorAll<HTMLInputElement>('input[data-entry-input]')
 const setValue = (input: HTMLInputElement, value: string) => act(() => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, value); input.dispatchEvent(new Event('input', { bubbles: true })) })
-const order = (): PurchaseOrder => ({ id: 12, orderNo: 'PO12', status: 1, statusName: '草稿', supplierId: 1, supplierName: '供应商', warehouseId: 1, warehouseName: '仓库', totalAmount: 2.55, operatorId: 1, operatorName: '经办人', createdAt: '2026-10-09', items: [{ id: 1, productId: 11, productCode: 'P11', productName: '标准商品', unit: '个', quantity: 1, unitPrice: 2.55, amount: 2.55 }] })
+const order = (): PurchaseOrder => ({ id: 12, orderNo: 'PO12', status: 1, statusName: '草稿', editFingerprint: 'a'.repeat(64), supplierId: 1, supplierName: '供应商', warehouseId: 1, warehouseName: '仓库', totalAmount: 2.55, operatorId: 1, operatorName: '经办人', createdAt: '2026-10-09', items: [{ id: 1, productId: 11, productCode: 'P11', productName: '标准商品', unit: '个', quantity: 1, unitPrice: 2.55, amount: 2.55 }] })
+
+test('采购后台刷新后仍按进入编辑时的版本提交。冲突保留已填值并阻止继续覆盖', async () => {
+  state.order = order()
+  await render('/purchase/12'); await click('编辑')
+  setValue(numbers()[0], '9')
+  state.order = { ...order(), editFingerprint: 'b'.repeat(64), remark: '另一人更新' }
+  await render('/purchase/12')
+  expect(numbers()[0].value).toBe('9')
+  state.update.mockRejectedValueOnce({ status: 409, code: 'PURCHASE_EDIT_BASELINE_CONFLICT' })
+  await click('保存修改')
+  expect(state.update).toHaveBeenCalledWith({ id: 12, data: expect.objectContaining({
+    expectedEditFingerprint: 'a'.repeat(64), items: [expect.objectContaining({ quantity: 9 })],
+  }) })
+  expect(numbers()[0].value).toBe('9')
+  expect(host.querySelector('[role="alert"]')?.textContent).toContain('本次未保存')
+  expect(state.refetch).toHaveBeenCalledTimes(1)
+  await render('/purchase/12?edit=1')
+  expect(numbers()[0].value).toBe('9')
+  expect(button('保存修改').disabled).toBe(true)
+  await click('取消编辑')
+  expect(useDirtyGuardStore.getState().pendingConfirm).not.toBeNull()
+  expect(state.update).toHaveBeenCalledTimes(1)
+})
+
+test('采购取消后重开使用新版本，不沿用上次编辑依据', async () => {
+  state.order = order()
+  await render('/purchase/12?edit=1')
+  state.order = { ...order(), editFingerprint: 'b'.repeat(64) }
+  await render('/purchase/12')
+  await click('取消编辑'); await click('编辑')
+  setValue(numbers()[0], '7'); await click('保存修改')
+  expect(state.update).toHaveBeenCalledWith({ id: 12, data: expect.objectContaining({ expectedEditFingerprint: 'b'.repeat(64) }) })
+})
+
+test.each([undefined, '', ' ', 'x'.repeat(64), ['a'.repeat(64)]].map(value => ({ value })))('采购缺少合法版本 $value 时不降级成旧客户端保存', async ({ value }) => {
+  state.order = { ...order(), editFingerprint: value as string | undefined }
+  await render('/purchase/12'); await click('编辑')
+  expect(button('保存修改').disabled).toBe(true)
+  expect(host.querySelector('[role="alert"]')?.textContent).toContain('版本')
+  await click('保存修改')
+  expect(state.update).not.toHaveBeenCalled()
+})
 
 test('新增选择器取消前后均不插入草稿空行或虚增数量', async () => {
   await render(); await click('添加商品'); expect(numbers()).toHaveLength(0)
@@ -308,7 +357,10 @@ test('保存采购单跳转到虚拟列表外的第一条错误明细', async ()
     await click('编辑')
     expect(target()).toBeNull()
     await click('保存修改')
-    await act(async () => { await new Promise(resolve => setTimeout(resolve, 80)) })
+    // 滚动、虚拟行挂载和聚焦分帧发生。每帧都让 React 提交更新，按表单的重试上限观察。
+    for (let frame = 0; frame < 30 && document.activeElement !== target(); frame++) {
+      await act(async () => { await new Promise(requestAnimationFrame) })
+    }
     expect(target()?.getAttribute('aria-invalid')).toBe('true')
     expect(document.activeElement).toBe(target())
     expect(host.scrollTop).toBeGreaterThan(9000)
@@ -326,4 +378,83 @@ test('空采购明细仍显示整单0行与原总额，金额口径不由明细�
   expect(summary.textContent).toContain('0 行')
   expect(summary.textContent).toContain('¥17.89')
   expect(host.textContent).toContain('暂无商品明细')
+})
+
+function expectDraftMoney(amount: string) {
+  expect(host.querySelector('[data-purchase-entry-table] tbody tr td:nth-child(6)')?.textContent).toBe(amount)
+  expect(host.querySelector('[aria-label="金额汇总"] strong')?.textContent).toBe(amount)
+  expect(host.textContent).not.toContain('金额仅含有效明细')
+}
+
+test('新建采购允许小数的行与页尾同步，超精度原文保留，半分按每行取整', async () => {
+  state.allowDecimal = true
+  await render(); await click('添加商品'); await click('选择标准商品')
+  const [quantity, price] = numbers()
+  setValue(quantity, '1.50'); setValue(price, '10')
+  expect(quantity.getAttribute('aria-invalid')).toBe('false')
+  expectDraftMoney('¥15.00')
+  setValue(quantity, '1.50000000000000000001')
+  expect(quantity.value).toBe('1.50000000000000000001')
+  expect(quantity.getAttribute('aria-invalid')).toBe('true')
+  expect(host.textContent).toContain('金额仅含有效明细')
+  setValue(quantity, '1'); setValue(price, '1.005')
+  expectDraftMoney('¥1.01')
+})
+
+test.each([
+  { quantity: 1.5, unitPrice: 10, amount: 15, inputPrice: '10', rate: 1 },
+  { quantity: 1, unitPrice: 1.005, amount: 1.01, inputPrice: '1.005', rate: 1 },
+  { quantity: 3, unitPrice: 0.11833333, amount: 0.35, inputPrice: '0.355', rate: 3 },
+])('编辑含税采购正确回显 $amount 元，保持录入价、数量、税率和版本', async ({ quantity, unitPrice, amount, inputPrice, rate }) => {
+  state.allowDecimal = true
+  state.boxRate = rate > 1 ? rate : 0
+  const entryQty = quantity / rate, entryUnit = rate === 1 ? '个' : '箱'
+  const item = { ...order().items![0], quantity, unitPrice, amount, entryUnit, entryQty, conversionRate: rate }
+  state.order = { ...order(), totalAmount: amount, taxIncluded: true, taxRate: 0.13, items: [item] }
+  await render('/purchase/12'); await click('编辑')
+  expect(numbers()[1].value).toBe(inputPrice)
+  expectDraftMoney('¥' + amount.toFixed(2))
+  await click('保存修改')
+  expect(state.update).toHaveBeenCalledTimes(1)
+  const { data } = state.update.mock.calls[0][0]
+  expect(data).toMatchObject({ expectedEditFingerprint: 'a'.repeat(64), taxIncluded: true, taxRate: 0.13,
+    items: [{ quantity: entryQty, unitPrice: Number(inputPrice), entryUnit }] })
+  for (const field of ['amount', 'allowDecimal', 'quantityInput', 'conversionRate', 'units']) expect(data.items[0]).not.toHaveProperty(field)
+  expect(data).not.toHaveProperty('totalAmount')
+})
+
+test('复制带辅助单位的采购行保留原报价，依折算后的基本单位金额预览', async () => {
+  const item = { ...order().items![0], quantity: 3, entryQty: 1, entryUnit: '箱', conversionRate: 3, amount: 0.35, unitPrice: 0.11833333 }
+  sessionStorage.setItem('purchase-copy-draft:preview', JSON.stringify({ ...order(), items: [item], totalAmount: 0.35 }))
+  await render('/purchase/new?copy=purchase-copy-draft%3Apreview')
+  expect(numbers()[1].value).toBe('0.355')
+  expectDraftMoney('¥0.35')
+})
+
+test('已收货旧单仍展示原金额，换算后不符不改写历史单据', async () => {
+  const item = { ...order().items![0], quantity: 3, entryQty: 1, entryUnit: '箱', conversionRate: 3, amount: 0.36, unitPrice: 0.11833333, receivedQty: 3 }
+  state.order = { ...order(), status: 3, items: [item], totalAmount: 0.36 }
+  await render('/purchase/12')
+  expect(host.querySelector('[aria-label="采购商品明细汇总"]')?.textContent).toContain('¥0.36')
+  expect(button('编辑')).toBeUndefined()
+  expect(state.update).not.toHaveBeenCalled()
+})
+
+test.each(['编辑', '复制'])('%s采购旧箱换算变化，录入价保留且预览与当前换算一致', async mode => {
+  state.boxRate = 5
+  const item = { ...order().items![0], quantity: 3, entryQty: 1, entryUnit: '箱', conversionRate: 3, amount: 0.35, unitPrice: 0.11833333 }
+  const original = { ...order(), items: [item], totalAmount: 0.35 }
+  if (mode === '编辑') {
+    state.order = original
+    await render('/purchase/12'); await click('编辑')
+  } else {
+    sessionStorage.setItem('purchase-copy-draft:changed', JSON.stringify(original))
+    await render('/purchase/new?copy=purchase-copy-draft%3Achanged')
+  }
+  expect(numbers()[1].value).toBe('0.355')
+  expect(numbers()[0].closest('td')?.textContent).toContain('= 5 个')
+  expect(host.textContent).toContain('换算已变化')
+  expectDraftMoney('¥0.36')
+  expect(original.items[0]).toMatchObject({ quantity: 3, amount: 0.35, conversionRate: 3 })
+  expect(state.update).not.toHaveBeenCalled()
 })

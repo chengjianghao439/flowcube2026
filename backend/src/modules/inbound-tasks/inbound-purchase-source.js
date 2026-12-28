@@ -46,22 +46,41 @@ async function assertPurchaseOrdersOpen(conn, taskId, actionLabel = '收货', { 
     if (currentIds.length !== ids.length || currentIds.some((id, index) => id !== ids[index])) throw invalidSource()
     return
   }
-  const [rows] = await conn.query(`SELECT ${SOURCE_COLUMNS} FROM inbound_task_items i
+  const [rows] = await conn.query(`SELECT ${SOURCE_COLUMNS},t.warehouse_id AS task_warehouse_id
+    FROM inbound_task_items i JOIN inbound_tasks t ON t.id=i.task_id
     LEFT JOIN purchase_order_items p ON p.id=i.purchase_item_id
     WHERE i.task_id=? ORDER BY i.purchase_order_id,i.id`, [taskId])
-  for (const id of validateSourceItems(rows)) await assertPurchaseOrderOpen(conn, id, actionLabel)
+  const ids = validateSourceItems(rows)
+  const taskWarehouseId = rows[0].task_warehouse_id
+  if (!validId(taskWarehouseId) || (warehouseId != null && Number(warehouseId) !== Number(taskWarehouseId))) throw invalidSource()
+  for (const id of ids) await assertPurchaseOrderOpen(conn, id, actionLabel, { scopeWarehouseIds, warehouseId: taskWarehouseId })
 }
 
 // 重算必须先证明来源完整，不能用空 JOIN 汇总的 0 冲掉历史应付。
 // 仓库/采购业务仍负责原有锁顺序和事务，本校验不新增容器写入或库存维度锁。
 async function assertPurchaseSettlementSources(conn, purchaseOrderId) {
-  const [rows] = await conn.query(`SELECT ${SOURCE_COLUMNS} FROM inbound_task_items i
+  // 按行声明的采购单和实际 POI 双向追溯。分开走采购单与采购明细索引，
+  // 不把跨表 OR 放在整张收货明细上。混单不以任务头代替行来源。
+  const [rows] = await conn.query(`SELECT ${SOURCE_COLUMNS},
+      t.warehouse_id AS task_warehouse_id,po.warehouse_id AS source_warehouse_id
+    FROM (
+      SELECT i.id FROM inbound_task_items i
+        WHERE i.purchase_order_id=?
+      UNION ALL
+      SELECT i.id FROM inbound_task_items i JOIN inbound_tasks t ON t.id=i.task_id
+        WHERE i.purchase_order_id IS NULL AND t.purchase_order_id=?
+      UNION ALL
+      SELECT i.id FROM purchase_order_items p JOIN inbound_task_items i ON i.purchase_item_id=p.id
+        WHERE p.order_id=? AND (i.purchase_order_id IS NULL OR i.purchase_order_id<>p.order_id)
+    ) linked
+    JOIN inbound_task_items i ON i.id=linked.id
     JOIN inbound_tasks t ON t.id=i.task_id
     LEFT JOIN purchase_order_items p ON p.id=i.purchase_item_id
-    WHERE t.deleted_at IS NULL AND t.status<>5
-      AND (i.purchase_order_id=? OR (i.purchase_order_id IS NULL AND t.purchase_order_id=?))`,
-  [purchaseOrderId, purchaseOrderId])
+    LEFT JOIN purchase_orders po ON po.id=p.order_id AND po.deleted_at IS NULL
+    WHERE t.deleted_at IS NULL AND t.status<>5`, [purchaseOrderId, purchaseOrderId, purchaseOrderId])
   if (rows.length) validateSourceItems(rows)
+  if (rows.some(row => !validId(row.source_warehouse_id)
+    || Number(row.source_warehouse_id) !== Number(row.task_warehouse_id))) throw invalidSource()
   const [[legacy]] = await conn.query(`SELECT id FROM inventory_containers
     WHERE source_ref_type='purchase_order' AND source_ref_id=? AND deleted_at IS NULL
       AND status<>3 AND inbound_task_item_id IS NULL LIMIT 1`, [purchaseOrderId])

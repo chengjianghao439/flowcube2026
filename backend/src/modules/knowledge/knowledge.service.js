@@ -13,6 +13,7 @@ const AppError = require('../../utils/AppError')
 const { safeJsonParse } = require('../../utils/safeJsonParse')
 const {
   chunkMarkdownText,
+  detectExtension,
   parseUploadedFile,
   parseCategoryImportWorkbook,
   buildCategoryImportTemplateBuffer,
@@ -62,6 +63,11 @@ function buildCategoryIndex(categories) {
     return [...out]
   }
   return { byId, fullPathLabel, ancestorIdsOf, descendantIdsOf }
+}
+
+// 请求操作人由 getOperatorFromRequest 生成，兼容服务调用原有的 id、name。
+function operatorValues(operator) {
+  return [operator.operatorId ?? operator.id ?? null, operator.operatorName ?? operator.name ?? '']
 }
 
 function normalizeTags(tags) {
@@ -310,8 +316,8 @@ async function createMarkdownDocument({ title, docType = 'product_knowledge', sc
         Buffer.byteLength(cleanBody, 'utf8'),
         cleanBody,
         JSON.stringify(cleanTags),
-        operator.id || null, operator.name || '',
-        operator.id || null, operator.name || '',
+        ...operatorValues(operator),
+        ...operatorValues(operator),
       ],
     )
     const docId = res.insertId
@@ -362,8 +368,8 @@ async function uploadDocumentFile({ file, title, docType = 'product_knowledge', 
         parsed.parseError,
         parsed.parseStatus === 'ready' ? 1 : 0,
         JSON.stringify(cleanTags),
-        operator.id || null, operator.name || '',
-        operator.id || null, operator.name || '',
+        ...operatorValues(operator),
+        ...operatorValues(operator),
       ],
     )
     const docId = res.insertId
@@ -412,7 +418,8 @@ async function updateDocument(id, { title, docType, scopeType, categoryIds, summ
     }
 
     const nextSummary = summary != null ? String(summary).slice(0, 500) : existing.summary
-    const nextTags = tags !== undefined ? JSON.stringify(normalizeTags(tags)) : existing.tags_json
+    // 缺省时直接保留原列，避免 mysql2 将解码后的 JSON 数组作为 SQL 值列表展开。
+    const nextTags = tags === undefined ? null : JSON.stringify(normalizeTags(tags))
     const nextActive = isActive !== undefined ? (isActive ? 1 : 0) : existing.is_active
     const nextVersion = Number(existing.version || 1) + 1
 
@@ -420,11 +427,11 @@ async function updateDocument(id, { title, docType, scopeType, categoryIds, summ
       `UPDATE ai_kb_documents
           SET doc_type = ?, scope_type = ?, title = ?, summary = ?, raw_markdown = ?,
               parse_status = 'ready', parse_error = NULL, version = ?, is_active = ?,
-              tags_json = ?, updated_by = ?, updated_by_name = ?
+              tags_json = COALESCE(CAST(? AS JSON), tags_json), updated_by = ?, updated_by_name = ?
         WHERE id = ?`,
       [
         nextDocType, nextScopeType, nextTitle.slice(0, 200), nextSummary, nextBody,
-        nextVersion, nextActive, nextTags, operator.id || null, operator.name || '', id,
+        nextVersion, nextActive, nextTags, ...operatorValues(operator), id,
       ],
     )
 
@@ -454,7 +461,7 @@ async function setDocumentStatus(id, isActive, operator) {
   }
   await pool.query(
     'UPDATE ai_kb_documents SET is_active = ?, updated_by = ?, updated_by_name = ? WHERE id = ? AND deleted_at IS NULL',
-    [isActive ? 1 : 0, operator.id || null, operator.name || '', id],
+    [isActive ? 1 : 0, ...operatorValues(operator), id],
   )
   return { id, isActive: Boolean(isActive) }
 }
@@ -462,7 +469,7 @@ async function setDocumentStatus(id, isActive, operator) {
 async function deleteDocument(id, operator) {
   const [res] = await pool.query(
     'UPDATE ai_kb_documents SET deleted_at = NOW(), is_active = 0, updated_by = ?, updated_by_name = ? WHERE id = ? AND deleted_at IS NULL',
-    [operator.id || null, operator.name || '', id],
+    [...operatorValues(operator), id],
   )
   if (!res.affectedRows) throw new AppError('知识文档不存在', 404, 'KB_DOC_NOT_FOUND')
   return { id }
@@ -478,6 +485,7 @@ async function importByCategories(file, operator, { signal = null } = {}) {
   const originalName = Buffer.from(file.originalname || 'import.xlsx', 'latin1').toString('utf8')
   const categories = await loadAllCategories()
   const { validEntries, errors } = await parseCategoryImportWorkbook(originalName, file.buffer, categories, { signal })
+  const fileExt = detectExtension(originalName)
 
   if (!validEntries.length) {
     return { importedCount: 0, errorCount: errors.length, errors }
@@ -497,16 +505,17 @@ async function importByCategories(file, operator, { signal = null } = {}) {
            (doc_type, scope_type, title, summary, source_filename, file_ext, file_size,
             raw_markdown, parse_status, version, is_active, tags_json,
             created_by, created_by_name, updated_by, updated_by_name)
-         VALUES (?, ?, ?, ?, ?, 'xlsx', ?, ?, 'ready', 1, 1, ?, ?, ?, ?, ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'ready', 1, 1, ?, ?, ?, ?, ?)`,
         [
           entry.docType, entry.scopeType, entry.title,
           entry.rawMarkdown.slice(0, 160),
           originalName.slice(0, 255),
+          fileExt,
           Buffer.byteLength(entry.rawMarkdown, 'utf8'),
           entry.rawMarkdown,
           JSON.stringify(entry.tags),
-          operator.id || null, operator.name || '',
-          operator.id || null, operator.name || '',
+          ...operatorValues(operator),
+          ...operatorValues(operator),
         ],
       )
       await syncDocumentCategories(conn, res.insertId, boundCats)
@@ -567,10 +576,11 @@ async function createAlias({ aliasTerm, canonicalTerm, categoryId = null, docume
   if (categoryId != null) {
     await validateAndFetchCategories(pool, [categoryId])
   }
+  const [createdBy] = operatorValues(operator)
   const [res] = await pool.query(
     `INSERT INTO ai_kb_aliases (alias_term, canonical_term, category_id, document_id, notes, is_active, created_by)
      VALUES (?, ?, ?, ?, ?, 1, ?)`,
-    [alias.slice(0, 120), canonical.slice(0, 150), categoryId || null, documentId || null, String(notes || '').slice(0, 300), operator.id || null],
+    [alias.slice(0, 120), canonical.slice(0, 150), categoryId || null, documentId || null, String(notes || '').slice(0, 300), createdBy],
   )
   return { id: res.insertId }
 }

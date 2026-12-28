@@ -134,11 +134,12 @@ async function readAuditReport(filters = {}) {
     '../warehouse-tasks/warehouse-tasks.service': {}, '../warehouse-tasks/warehouse-task-events.service': {},
     '../warehouse-tasks/warehouse-tasks.helpers': {}, '../../utils/operationRequest': {},
     '../warehouse-tasks/warehouse-tasks.sorting-bin': { autoAssignAfterCommit() { assert.fail('audit reports are read only') } },
+    '../warehouse-tasks/warehouse-scan-intent': require('../backend/src/modules/warehouse-tasks/warehouse-scan-intent'),
     '../warehouse-tasks/strategies/pick-strategies': require('../backend/src/modules/warehouse-tasks/strategies/pick-strategies'),
     '../../utils/logger': { warn(...args) { warnings.push(args) } },
   }
   const file = path.join(root, 'backend/src/modules/scan-logs/scan-logs.service.js')
-  vm.runInNewContext(fs.readFileSync(file, 'utf8'), { module, require(name) { assert.ok(Object.hasOwn(deps, name)); return deps[name] } }, { filename: file })
+  vm.runInNewContext(fs.readFileSync(file, 'utf8'), { module, require(name) { assert.ok(Object.hasOwn(deps, name), 'unexpected scan-log dependency ' + name); return deps[name] } }, { filename: file })
   const result = normalize(await module.exports.getAnomalyReport(filters))
   assert.equal(warnings.length, 0, 'missing-table/query degradation must not masquerade as visible preserved history')
   return result

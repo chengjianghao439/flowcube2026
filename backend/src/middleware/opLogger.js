@@ -57,23 +57,34 @@ const MODULE_MAP = {
   '/api/departments': 'departments', '/api/customer-addresses': 'customer-addresses',
   '/api/procurement': 'procurement', '/api/logistics': 'logistics',
   '/api/plastic-boxes': 'plastic-boxes', '/api/pda-devices': 'pda-devices',
-  '/api/system': 'system',
+  '/api/system': 'system', '/api/assistant': 'assistant',
+  '/api/kits': 'kits', '/api/stock-outbound-orders': 'stock-outbound-orders',
+  '/api/supplier-refunds': 'supplier-refunds', '/api/return-tasks': 'return-tasks',
+  '/api/fulfillment': 'fulfillment', '/api/price-change': 'price-change',
+  '/api/knowledge': 'knowledge', '/api/portal': 'portal',
+  '/api/document-activity': 'document-activity',
 }
 
 function getModule(path) {
-  for (const [prefix, mod] of Object.entries(MODULE_MAP)) {
-    if (path.startsWith(prefix)) return mod
-  }
-  return 'system'
+  // 使用可信挂载前缀，按完整路径段匹配，防止 /api/pda 吞掉 /api/pda-devices。
+  const prefix = /^\/api\/[^/]+/i.exec(path)?.[0].toLowerCase()
+  return MODULE_MAP[prefix] || 'system'
+}
+
+function printPollKind(method, path) {
+  // Express 允许大小写变化和一个尾斜杠。只识别这两个 POST 路由，审计仍使用原路径。
+  if (method !== 'POST') return null
+  if (/^\/api\/printers\/client-heartbeat\/?$/i.test(path)) return 'heartbeat'
+  if (/^\/api\/print-jobs\/claim-client\/?$/i.test(path)) return 'claim'
+  return null
 }
 
 function shouldRecordOperation(method, path, statusCode, body) {
   // 桌面端周期性轮询不是用户操作；异常和实际领取仍留痕。
   const success = statusCode >= 200 && statusCode < 300 && body?.success === true
-  if (!success || method !== 'POST') return true
-  if (path === '/api/printers/client-heartbeat') return false
-  if (path === '/api/print-jobs/claim-client' && Array.isArray(body.data) && body.data.length === 0) return false
-  return true
+  if (!success) return true
+  const kind = printPollKind(method, path)
+  return kind !== 'heartbeat' && !(kind === 'claim' && Array.isArray(body.data) && body.data.length === 0)
 }
 
 function opLogger(req, res, next) {
@@ -81,6 +92,9 @@ function opLogger(req, res, next) {
   req.operationLogStarted = true
 
   const requestPath = (req.originalUrl || req.path).split('?')[0]
+  const moduleName = getModule(req.baseUrl || requestPath)
+  const logPath = req.operationLogPaths?.audit || requestPath
+  const diagnostic = req.operationLogPaths?.diagnostic || requestPath
   // 登录和退出由认证控制器在验证后设置 operationActor；其他路由使用认证中间件身份。
   const actor = () => req.operationActor || req.user
   const userId = () => actor()?.userId ?? null
@@ -88,7 +102,9 @@ function opLogger(req, res, next) {
   // 资金表单包含银行资料，入库前排除整个正文，同时覆盖平铺格式、版本封装和校验失败。
   const fundForm = (req.method === 'POST' && /^\/api\/finance\/(accounts|transfers|other-transactions)\/?$/i.test(requestPath))
     || (req.method === 'PUT' && /^\/api\/finance\/accounts\/[^/]+\/?$/i.test(requestPath))
-  const safe = fundForm ? null : sanitizeBody(req.body)
+  // 旧客户端上报可能包含完整地址和渲染堆栈。操作审计只留身份、动作及结果。
+  const errorReport = req.method === 'POST' && /^\/api\/system\/error-report\/?$/i.test(requestPath)
+  const safe = fundForm || errorReport ? null : sanitizeBody(req.body)
   const bodyStr = safe && Object.keys(safe).length
     ? JSON.stringify(safe).substring(0, 500)
     : null
@@ -103,13 +119,13 @@ function opLogger(req, res, next) {
     }
   }
   // 高频打印客户端轮询保持原有免记录语义；实际领取结果由打印任务自身留痕。
-  if (requestPath === '/api/printers/client-heartbeat' || requestPath === '/api/print-jobs/claim-client') {
+  if (printPollKind(req.method, requestPath)) {
     res.json = function (body) {
       if (!shouldRecordOperation(req.method, requestPath, res.statusCode, body)) return originalJson(body)
       pool.query(
         `INSERT INTO operation_logs (user_id,user_name,action,method,path,module,request_body,status_code,ip) VALUES (?,?,?,?,?,?,?,?,?)`,
-        [userId(), userName(), `${req.method} ${requestPath}`, req.method, requestPath, getModule(requestPath), bodyStr, res.statusCode, ip],
-      ).catch(error => logger.error('写入打印轮询日志失败', error, { path: requestPath }, 'OPLOG'))
+        [userId(), userName(), `${req.method} ${logPath}`, req.method, logPath, moduleName, bodyStr, res.statusCode, ip],
+      ).catch(error => logger.error('写入打印轮询日志失败', error, { path: diagnostic }, 'OPLOG'))
         .finally(() => deliver(() => originalJson(body)))
       return res
     }
@@ -119,15 +135,14 @@ function opLogger(req, res, next) {
   // 请求进入业务路由前先持久化意图。业务提交后即使进程退出，待确认记录仍可追查。
   pool.query(
     `INSERT INTO operation_logs (user_id,user_name,action,method,path,module,request_body,status_code,ip) VALUES (?,?,?,?,?,?,?,?,?)`,
-    [userId(), userName(), `${req.method} ${requestPath}`, req.method, requestPath, getModule(requestPath), bodyStr, null, ip],
+    [userId(), userName(), `${req.method} ${logPath}`, req.method, logPath, moduleName, bodyStr, null, ip],
   ).then(([logged]) => {
   req.operationLogId = Number(logged.insertId)
   let jsonDispatch = false
-  const finalize = (body, send) => {
-    const operation = resolveOperation(req.method, requestPath, res.statusCode, body)
-    const statusCode = res.statusCode
+  const complete = (statusCode, body) => {
+    const operation = resolveOperation(req.method, requestPath, statusCode, body)
     const needsEventInsert = Boolean(operation && req.documentChangeHandled !== true)
-    ;(async () => {
+    return (async () => {
       const conn = await pool.getConnection()
       try {
         if (!needsEventInsert) {
@@ -157,8 +172,13 @@ function opLogger(req, res, next) {
         conn.release()
       }
     })().catch(error => {
-      logger.error('完成操作日志失败，保留待确认记录', error, { path: req.path, method: req.method }, 'OPLOG')
-    }).finally(() => deliver(send))
+      logger.error('完成操作日志失败，保留待确认记录', error, { path: diagnostic, method: req.method }, 'OPLOG')
+    })
+  }
+  // 流响应由控制器在明确的终态事件后补记，不拦截通用 end，也不将中断当作确认成功。
+  req.completeStreamLog = statusCode => complete(statusCode, null)
+  const finalize = (body, send) => {
+    complete(res.statusCode, body).finally(() => deliver(send))
     return res
   }
   res.json = function (body) {

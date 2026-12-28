@@ -1,6 +1,8 @@
 const { assertQtyPrecision } = require('../../utils/qtyPrecision')
+const { createHash } = require('node:crypto')
 const ExcelJS = require('exceljs')
 const { parseBudgetedRows } = require('./importBudget')
+const { priceListRowId, priceListSalePrice, PRICE_LIST_OVERFLOW } = require('../price-lists/price-list-values')
 const { pool } = require('../../config/db')
 const AppError = require('../../utils/AppError')
 const { generateMasterCode } = require('../../utils/codeGenerator')
@@ -29,9 +31,10 @@ function parseImportedSettlementType(value) {
 
 async function buildWorkbookBuffer(sheets) {
   const workbook = new ExcelJS.Workbook()
-  sheets.forEach(({ name, rows, widths }) => {
+  sheets.forEach(({ name, rows, widths, textColumns = [] }) => {
     const ws = workbook.addWorksheet(name)
     if (Array.isArray(widths)) ws.columns = widths.map((width) => ({ width }))
+    for (const column of textColumns) ws.getColumn(column).numFmt = '@'
     rows.forEach((row) => ws.addRow(row))
   })
   return workbook.xlsx.writeBuffer()
@@ -183,6 +186,11 @@ async function importProducts({ fileBuffer }) {
       // 取号、写商品与写基准单位必须在同一事务内完成，遇撞号换号重试一次（对齐 products.service.js）
       conn = await pool.getConnection()
       await conn.beginTransaction()
+      // 整表预读与逐行写入之间可能换档。只锁本行原编号，不能改挂同名新供应商。
+      if (supplierId != null) {
+        const [[supplier]] = await conn.query('SELECT id FROM supply_suppliers WHERE id=? AND deleted_at IS NULL FOR SHARE', [supplierId])
+        if (!supplier) throw new AppError(`供应商「${supplierKey}」不存在`, 400)
+      }
       let insertId = null
       for (let attempt = 0; attempt < 2 && insertId == null; attempt += 1) {
         const code = await generateMasterCode(conn, 'P', 'product_items')
@@ -309,7 +317,7 @@ async function importSingleStockRow({
     }
 
     const [[warehouse]] = await connection.query(
-      'SELECT id, name FROM inventory_warehouses WHERE id=? AND deleted_at IS NULL AND is_active=1',
+      'SELECT id, name FROM inventory_warehouses WHERE id=? AND deleted_at IS NULL AND is_active=1 FOR SHARE',
       [+warehouseId],
     )
     if (!warehouse) {
@@ -636,86 +644,154 @@ async function buildPriceListTemplate() {
   ]
   return {
     filename: '价格表明细导入模板.xlsx',
-    buffer: await buildWorkbookBuffer([{ name: '价格表明细', rows, widths: [12, 24, 12] }]),
+    buffer: await buildWorkbookBuffer([{ name: '价格表明细', rows, widths: [12, 24, 12], textColumns: [2] }]),
   }
 }
 
-async function importPriceListItems({ fileBuffer }) {
-  const rows = await readSheetRows(fileBuffer, { entity: 'priceListItems' })
-  const dataRows = rows.slice(1).filter((row) => row[0] || row[1])
-  if (!dataRows.length) throw new AppError('文件无数据行', 400)
-
-  // 按 (list_id, product_code) 去重：重复行以后写为准
+// 整份文件是一项导入操作，可跨多个价格表。首行是表头，重复商品沿用最后一行。
+function priceImportRows(rows) {
   const merged = new Map()
-  for (const row of dataRows) {
-    const key = `${String(row[0]).trim()}|${String(row[1]).trim()}`
-    merged.set(key, row)
-  }
-  const listIds = new Set()
-  for (const row of merged.values()) listIds.add(String(row[0]).trim())
+  const blank = value => value == null || (typeof value === 'string' && !value.trim())
+  const formula = value => value?.formula === true || (typeof value === 'string' && value.trimStart().startsWith('='))
+  rows.slice(1).forEach((row, i) => {
+    if (row.every(blank)) return
+    const [id, code, raw] = row
+    const listId = typeof id === 'number' || typeof id === 'string' ? String(id).trim() : ''
+    const productCode = typeof code === 'string' ? code.trim() : ''
+    const validId = priceListRowId(listId) != null
+    const price = priceListSalePrice(raw)
+    let error
+    if (row.some(formula)) error = 'formula'
+    else if ([id, code, raw].some(blank)) error = 'required'
+    else if (!validId) error = 'id'
+    else if (!productCode) error = 'code'
+    else if (price == null) error = 'price'
+    // 编码列被 Excel 转成数字时，无法判断原值是 1 还是 0001，不能猜测或与文本行合并。
+    // 身份明确时保留错误末行，避免回退写入较早的售价。
+    const key = validId && productCode && !formula(code) ? JSON.stringify([listId, productCode]) : i
+    merged.set(key, { listId, productCode, price, error, line: i + 2 })
+  })
+  if (!merged.size) throw new AppError('文件无数据行', 400)
+  return [...merged.values()]
+}
 
-  // 预载价格表与商品（一次查询，避免逐行 N+1；不存在/停用的商品跳过并留痕）
-  const listWhere = [...listIds].filter(Boolean)
-  const validListIds = new Set()
-  if (listWhere.length) {
-    const placeholders = listWhere.map(() => '?').join(',')
-    const [lists] = await pool.query(
-      `SELECT id FROM price_lists WHERE deleted_at IS NULL AND id IN (${placeholders})`,
-      listWhere,
+// 回执只保存失败行位置和原因类别。只有通过上传鉴权且内容一致的原文件才能还原原提示。
+function priceImportResult(rows, receipt) {
+  const invalid = () => new AppError('导入结果暂不可确认，请核对原操作', 409, 'CHANGE_REQUEST_UNCONFIRMED')
+  if (!Number.isInteger(receipt?.success) || receipt.success < 0 || !Array.isArray(receipt.errors)
+    || receipt.success + receipt.errors.length !== rows.length) throw invalid()
+  let previous = -1
+  const errors = receipt.errors.map(entry => {
+    if (!Array.isArray(entry) || entry.length !== 2 || !Number.isInteger(entry[0]) || entry[0] <= previous || !rows[entry[0]]) throw invalid()
+    previous = entry[0]
+    const row = rows[entry[0]]
+    const label = `第${row.line}行：`
+    switch (entry[1]) {
+      case 'required': return label + '价格表ID、商品编码、销售价为必填'
+      case 'formula': return label + '不支持公式，请粘贴为值'
+      case 'id': return label + '价格表ID须为有效的正整数'
+      case 'code': return label + '商品编码请使用文本格式，核对原始编码后重新填写'
+      case 'list': return label + `价格表 ${row.listId} 不存在或已删除`
+      case 'product': return label + `商品编码"${row.productCode}"不存在`
+      case 'price': return label + '销售价无效'
+      case 'range': return label + '导入失败（数据格式或约束不符）'
+      default: throw invalid()
+    }
+  })
+  const success = receipt.success
+  return { data: { success, errors }, message: `导入完成：成功${success}条${errors.length ? `，失败${errors.length}条` : ''}` }
+}
+
+async function preparePriceImport(conn, rows) {
+  const valid = rows.filter(row => !row.error)
+  const ids = [...new Set(valid.map(row => Number(row.listId)))].sort((a, b) => a - b)
+  const [lists] = ids.length ? await conn.query(
+    'SELECT id FROM price_lists WHERE id IN (?) AND deleted_at IS NULL ORDER BY id FOR UPDATE', [ids],
+  ) : [[]]
+  const allowed = new Set(lists.map(row => String(row.id)))
+  const codes = [...new Set(valid.filter(row => allowed.has(row.listId)).map(row => row.productCode)
+    .filter(code => code && Array.from(code).length <= 50))]
+  const [products] = codes.length ? await conn.query(
+    'SELECT code, id, name, unit FROM product_items WHERE code IN (?) AND deleted_at IS NULL ORDER BY id FOR SHARE', [codes],
+  ) : [[]]
+  const byCode = new Map(products.map(p => [String(p.code), p]))
+  const values = [], errors = []
+  rows.forEach(({ listId, productCode, price, error }, i) => {
+    const product = byCode.get(productCode)
+    if (error) errors.push([i, error])
+    else if (!allowed.has(listId)) errors.push([i, 'list'])
+    else if (!product) errors.push([i, 'product'])
+    // DECIMAL(12,4) 四舍五入后溢出的行仍单独报错，不使同批有效行写入失败。
+    else if (price >= PRICE_LIST_OVERFLOW) errors.push([i, 'range'])
+    else values.push([Number(listId), product.id, product.code, product.name, product.unit, price])
+  })
+  values.sort((a, b) => a[0] - b[0] || a[1] - b[1])
+  return { values, receipt: { success: values.length, errors } }
+}
+
+async function readPriceItems(conn, keys) {
+  // 父行已按序锁定，与覆盖编辑互斥。只读取导入命中的键，未导入的商品不参与增量比较。
+  const [items] = await conn.query(
+    'SELECT id,list_id,product_id,product_code,product_name,unit,sale_price FROM price_list_items WHERE (list_id,product_id) IN (?)',
+    [keys],
+  )
+  return Map.groupBy(items, row => Number(row.list_id))
+}
+
+async function applyPriceImport(conn, values, operator, requestState) {
+  if (!values.length) return
+  const { appendChangeAudits } = require('../document-activity/document-change-audit')
+  const keys = values.map(([listId, productId]) => [listId, productId])
+  const before = await readPriceItems(conn, keys)
+  for (let start = 0; start < values.length; start += 100) {
+    await conn.query(
+      'INSERT INTO price_list_items (list_id,product_id,product_code,product_name,unit,sale_price) VALUES ? ON DUPLICATE KEY UPDATE sale_price = VALUES(sale_price)',
+      [values.slice(start, start + 100)],
     )
-    lists.forEach(l => validListIds.add(String(l.id)))
   }
-  const [products] = await pool.query('SELECT code, id, name, unit FROM product_items WHERE deleted_at IS NULL')
-  const productByCode = new Map()
-  products.forEach(p => productByCode.set(String(p.code), p))
+  const after = await readPriceItems(conn, keys)
+  const listIds = new Set(keys.map(([id]) => id))
+  await appendChangeAudits(conn, [...listIds].map(documentId => ({
+    documentType: 'price-list', documentId, title: '导入价格表明细', operator, requestState,
+    before: before.get(documentId), after: after.get(documentId), context: { phase: 'price_list_import' },
+  })))
+}
 
-  let success = 0
-  const errors = []
-
-  for (const row of merged.values()) {
-    const [listIdRaw, productCodeRaw, priceRaw] = row
-    const listId = String(listIdRaw ?? '').trim()
-    const productCode = String(productCodeRaw ?? '').trim()
-    const lineNo = dataRows.indexOf(row) + 2
-    const label = `第${lineNo}行`
-
-    if (!listId || !productCode || priceRaw === '' || priceRaw === null || priceRaw === undefined) {
-      errors.push(`${label}：价格表ID、商品编码、销售价为必填`)
-      continue
-    }
-    if (!validListIds.has(listId)) {
-      errors.push(`${label}：价格表 ${listId} 不存在或已删除`)
-      continue
-    }
-    const product = productByCode.get(productCode)
-    if (!product) {
-      errors.push(`${label}：商品编码"${productCode}"不存在`)
-      continue
-    }
-    const price = Number(priceRaw)
-    if (!Number.isFinite(price) || price < 0) {
-      errors.push(`${label}：销售价无效`)
-      continue
-    }
-
-    try {
-      await pool.query(
-        `INSERT INTO price_list_items (list_id,product_id,product_code,product_name,unit,sale_price)
-         VALUES (?,?,?,?,?,?)
-         ON DUPLICATE KEY UPDATE sale_price = VALUES(sale_price)`,
-        [Number(listId), product.id, product.code, product.name, product.unit, price],
-      )
-      success += 1
-    } catch (error) {
-      // 错误脱敏（与 importProducts/importCustomers 一致）：MySQL 原始 message 含表名/唯一键名/字段值，
-      // 回显会泄露 schema 细节（审计 2026-08-30）
-      errors.push(`${label}：${error instanceof AppError ? error.message : '导入失败（数据格式或约束不符）'}`)
-    }
+async function importPriceListItems({ fileBuffer, operator = null, requestKey = null }) {
+  const { beginOperationRequest, completeOperationRequest } = require('../../utils/operationRequest')
+  const { bindChangeRequest } = require('../document-activity/document-change-audit')
+  if (requestKey?.length > 80) throw new AppError('请求标识过长，请核对原操作', 400, 'REQUEST_KEY_INVALID')
+  if (requestKey && !(Number.isSafeInteger(Number(operator?.userId)) && Number(operator.userId) > 0)) {
+    throw new AppError('请重新登录后再导入价格表', 401)
   }
-
-  return {
-    data: { success, errors },
-    message: `导入完成：成功${success}条${errors.length ? `，失败${errors.length}条` : ''}`,
+  const rows = priceImportRows(await readSheetRows(fileBuffer, { entity: 'priceListItems', preserveRowNumbers: true }))
+  // 沿用变更回执的 16 位指纹，按上传原字节区分文件和行次序。
+  const fingerprint = requestKey ? createHash('sha256').update(fileBuffer).digest('hex').slice(0, 16) : null
+  const conn = await pool.getConnection()
+  try {
+    await conn.beginTransaction()
+    const state = await beginOperationRequest(conn, { requestKey, action: 'price-list.import', userId: operator?.userId })
+    if (state.enabled) {
+      await bindChangeRequest(conn, state, fingerprint)
+      if (state.replay) {
+        const result = priceImportResult(rows, state.responseData)
+        await conn.rollback()
+        operator.changeAuditHandled = true
+        return result
+      }
+    }
+    const { values, receipt } = await preparePriceImport(conn, rows)
+    await applyPriceImport(conn, values, operator, state)
+    const result = priceImportResult(rows, receipt)
+    await completeOperationRequest(conn, state, { data: receipt, message: result.message })
+    await conn.commit()
+    if (operator) operator.changeAuditHandled = true
+    return result
+  } catch (error) {
+    await conn.rollback()
+    throw error
+  } finally {
+    conn.release()
   }
 }
 

@@ -22,7 +22,7 @@ import { QueryFormLayout } from '@/components/shared/QueryFormLayout'
 import ListSummary from '@/components/shared/ListSummary'
 import TableActionsMenu, { type TableActionItem } from '@/components/shared/TableActionsMenu'
 import { QueryChips, type QueryChip } from '@/components/shared/QueryChips'
-import { formatDisplayDate, todayYmd } from '@/lib/dateTime'
+import { formatDisplayDate, formatDisplayDateTime, todayYmd } from '@/lib/dateTime'
 import { createRequestKey } from '@/lib/requestKey'
 import { isReversedDateRange } from '@/lib/dateRange'
 import { Button } from '@/components/ui/button'
@@ -37,16 +37,16 @@ import { toast } from '@/lib/toast'
 import { downloadExport } from '@/lib/exportDownload'
 import { usePermission } from '@/hooks/usePermission'
 import { PERMISSIONS } from '@/lib/permission-codes'
+import { ApiClientError } from '@/api/client'
 import { EditModeBadge } from '@/components/shared/EditModeBadge'
-import { getActiveAccountsApi } from '@/api/finance'
 import {
   getExpenseClaimsApi, getExpenseClaimApi, createExpenseClaimApi, updateExpenseClaimApi,
   submitExpenseClaimApi, withdrawExpenseClaimApi, cancelExpenseClaimApi,
-  approveExpenseClaimApi, rejectExpenseClaimApi, payExpenseClaimApi,
+  approveExpenseClaimApi, rejectExpenseClaimApi,
   getExpenseCategoriesApi, type ExpenseClaim, type ExpenseClaimItem,
 } from '@/api/finance'
 import { UncertainSubmitNotice } from '@/components/shared/payments/UncertainSubmitNotice'
-import { useIdempotentSubmit } from '@/components/shared/payments/useIdempotentSubmit'
+import { useExpensePayment } from './useExpensePayment'
 import type { TableColumn } from '@/types'
 
 const STATUS_OPTIONS = [
@@ -135,6 +135,7 @@ export default function ExpenseClaimsPage() {
   const canUpdate = can(PERMISSIONS.FINANCE_EXPENSE_UPDATE)
   const canApprove = can(PERMISSIONS.FINANCE_EXPENSE_APPROVE)
   const canPay = can(PERMISSIONS.FINANCE_EXPENSE_PAY)
+  const canReadAccounts = can(PERMISSIONS.FINANCE_ACCOUNT_VIEW)
 
   const [query, setQuery] = useState(defaultExpenseQuery)
   const [queryOpen, setQueryOpen] = useState(false)
@@ -150,22 +151,21 @@ export default function ExpenseClaimsPage() {
   const [loadingEdit, setLoadingEdit] = useState(false)
   const editRequest = useRef({ generation: 0 }).current
   const [detailId, setDetailId] = useState<number | null>(null)
-  const [payTarget, setPayTarget] = useState<ExpenseClaim | null>(null)
-  const [payAccount, setPayAccount] = useState('')
-  const [payOverdraftConfirmed, setPayOverdraftConfirmed] = useState(false)
+  const active = useActiveWorkspaceTab()
+  const payment = useExpensePayment(invalidate, active)
+  const { target: payTarget, accounts, selected: selectedPayAcc } = payment
+  const [confirmedBalance, setConfirmedBalance] = useState<number | null>(null)
+  const payOverdraftConfirmed = confirmedBalance != null && confirmedBalance === selectedPayAcc?.currentBalance
   const [rejectTarget, setRejectTarget] = useState<ExpenseClaim | null>(null)
   const rejectScope = useRef('')
   const [rejectReason, setRejectReason] = useState('')
   const handoff = useApprovalDetailHandoff('/finance/expenses', PERMISSIONS.FINANCE_EXPENSE_VIEW, getExpenseClaimApi,
     formOpen || loadingEdit || queryOpen || !!payTarget || !!rejectTarget || detailId != null, true)
   const scope = useApprovalReadScope()
-  const active = useActiveWorkspaceTab()
   useEffect(() => {
     setLoadingEdit(false)
     return () => { editRequest.generation++ }
   }, [active, scope.key, editRequest])
-
-  const guard = useIdempotentSubmit({ action: 'expense.pay', prefix: 'expense-pay' })
 
   const PAGE_SIZE = 20
   const appliedFilters = Object.fromEntries<string>(Object.entries(query).filter(([, value]) => value !== ''))
@@ -190,15 +190,17 @@ export default function ExpenseClaimsPage() {
     queryKey: ['expense-categories', 'active'],
     queryFn: () => getExpenseCategoriesApi(true),
   })
-  const { data: accounts } = useQuery({
-    queryKey: ['finance-accounts', 'active'],
-    queryFn: () => getActiveAccountsApi(),
-    enabled: !!payTarget,
-  })
   const manualDetail = useQuery({
     queryKey: ['expense-claim', scope.key, detailId],
-    queryFn: async () => {
-      const result = await getExpenseClaimApi(detailId!)
+    queryFn: async context => {
+      const result = await getExpenseClaimApi(detailId!).catch(error => {
+        if (error instanceof ApiClientError && (error.status === 401 || error.status === 403)
+          && !context.signal.aborted && scope.isCurrent()) {
+          // 不能把权限拒绝当成普通刷新失败，也不能在下一次网络失败时恢复旧明细。
+          qc.setQueryData(context.queryKey, null, { updatedAt: 0 })
+        }
+        throw error
+      })
       if (!scope.isCurrent() || result?.id !== detailId) throw new Error('原单读取失败，请重新核对')
       return result
     },
@@ -212,7 +214,7 @@ export default function ExpenseClaimsPage() {
     (handoff.open ? handoff.ready : manualDetail.isSuccess && !manualDetail.isFetching && !manualDetail.isPaused && detail.id === detailId)
   const closeDetail = () => { if (handoff.open) handoff.close(); else setDetailId(null) }
 
-  const invalidate = () => {
+  function invalidate() {
     qc.invalidateQueries({ queryKey: ['expense-claims'] })
     qc.invalidateQueries({ queryKey: ['expense-claim'] })
     qc.invalidateQueries({ queryKey: ['approval-pending'] })
@@ -260,25 +262,6 @@ export default function ExpenseClaimsPage() {
     open: formOpen, identity: editingId ?? 'new',
     dirty: baseline !== JSON.stringify({ title, remark, items }),
     pending: saveMut.isPending, onClose: () => setFormOpen(false),
-  })
-  const payMut = useMutation({
-    mutationFn: ({ id }: { id: number }) => {
-      if (!currentPermission.current(PERMISSIONS.FINANCE_EXPENSE_PAY)) throw new Error('没有报销付款权限')
-      guard.remember(`报销付款 ${money(payTarget?.totalAmount ?? 0)} · ${payTarget?.claimNo ?? ''}`, `expense.pay.${id}`)
-      return payExpenseClaimApi(id, { accountId: Number(payAccount) }, guard.keyRef.current, { skipGlobalError: true })
-    },
-    onSuccess: () => {
-      guard.settle()
-      setPayTarget(null)
-      setPayOverdraftConfirmed(false)
-      invalidate()
-      toast.success('付款完成，已记入账户流水')
-    },
-    onError: (e) => {
-      const kind = guard.classify(e)
-      if (kind === 'uncertain') return
-      toast.error(e instanceof Error ? e.message : '付款失败')
-    },
   })
   const rejectMut = useMutation({
     mutationFn: ({ id, reason, owner }: { id: number; reason: string; owner: string }) => {
@@ -371,7 +354,10 @@ export default function ExpenseClaimsPage() {
         }
       }
       if (c.status === 3) {
-        if (canPay) menu.push({ label: '付款', afterMenuClose: true, onClick: () => { setPayTarget(c); setPayAccount(''); setPayOverdraftConfirmed(false) } })
+        if (canPay) menu.push({
+          label: canReadAccounts ? '付款' : '付款（需查看资金账户）', disabled: !canReadAccounts,
+          afterMenuClose: true, onClick: () => { setConfirmedBalance(null); payment.open(c) },
+        })
         if (canCreate) menu.push({ label: '撤回为草稿', onClick: () => void act(PERMISSIONS.FINANCE_EXPENSE_CREATE, () => withdrawExpenseClaimApi(c.id), '已撤回为草稿') })
       }
       if (canCreate && [1, 2, 5].includes(c.status)) {
@@ -389,6 +375,15 @@ export default function ExpenseClaimsPage() {
   ]
 
   const summary = data?.summary
+  const paymentNotice = (row: (typeof payment.pending)[number]) => {
+    const visible = !isError && data?.list.find(c => c.id === row.target)
+    const label = visible ? visible.claimNo : formatDisplayDateTime(new Date(row.createdAt))
+    return (
+      <UncertainSubmitNotice key={row.requestKey} visible pending={payment.checking || payment.paying}
+        message={`报销付款（${label}）结果待确认。请先查询上次结果，不要重新登记。`}
+        onCheck={() => payment.check(row)} />
+    )
+  }
 
   return (
     <div className="space-y-4">
@@ -512,7 +507,7 @@ export default function ExpenseClaimsPage() {
             申请人如需继续报销，请补齐资料后新建报销单。
           </> : '核对报销明细、审批与付款进度。'}><DialogTitle>报销单 — <span className="text-doc-code-strong">{detail?.claimNo}</span></DialogTitle></DialogHeader>
           <div className="fc-form-dialog-body space-y-4">
-            <OrderDetailSections type="expense" id={shownDetailId || 0}>
+            <OrderDetailSections type="expense" id={detail?.id ?? 0}>
               {!handoff.open && manualDetail.isLoading && !detail ? (
                 <div className="py-8 text-center text-sm text-muted-foreground" role="status">正在加载报销明细…</div>
               ) : !handoff.open && manualDetail.isError && !detail ? (
@@ -576,11 +571,10 @@ export default function ExpenseClaimsPage() {
 
       {/* 付款 */}
       {(() => {
-        const selectedPayAcc = (accounts ?? []).find(a => String(a.id) === payAccount)
         const payWouldOverdraft = Boolean(payTarget && selectedPayAcc && payTarget.totalAmount > selectedPayAcc.currentBalance + 1e-6)
-        const closePayDialog = () => { setPayTarget(null); setPayOverdraftConfirmed(false) }
+        const closePayDialog = () => { payment.close(); setConfirmedBalance(null) }
         return (
-          <Dialog open={!!payTarget && canPay} onOpenChange={v => { if (!v && !payMut.isPending) closePayDialog() }}>
+          <Dialog open={!!payTarget} onOpenChange={v => { if (!v && !payment.paying) closePayDialog() }}>
             <DialogContent className="fc-form-dialog">
               <DialogHeader description={<>{<>
                 将从所选账户支出 <span className="font-semibold text-foreground tabular-nums">{payTarget ? money(payTarget.totalAmount) : ''}</span>，
@@ -589,15 +583,22 @@ export default function ExpenseClaimsPage() {
               <div className="fc-form-dialog-body space-y-4 desktop-entry-controls">
                 <div className="space-y-1">
                   <Label htmlFor={`${fieldId}-pay-account`}>付款账户 *</Label>
-                  <Select value={payAccount} disabled={payMut.isPending} onValueChange={v => { setPayAccount(v); setPayOverdraftConfirmed(false) }}>
+                  <Select value={selectedPayAcc ? String(selectedPayAcc.id) : ''} disabled={payment.paying || !!payment.bound || payment.loading || payment.accountError}
+                    onValueChange={v => { payment.select(v); setConfirmedBalance(null) }}>
                     <SelectTrigger id={`${fieldId}-pay-account`} className="h-9"><SelectValue placeholder="请选择账户" /></SelectTrigger>
                     <SelectContent>
-                      {(accounts ?? []).map(a => (
+                      {accounts.map(a => (
                         <SelectItem key={a.id} value={String(a.id)}>{a.name}（余额 {money(a.currentBalance)}）</SelectItem>
                       ))}
                     </SelectContent>
                   </Select>
                 </div>
+                {payment.accountError && <p role="alert">无法读取付款账户，请检查权限后重新打开。</p>}
+                {payment.storageError && <p role="alert">无法保存或读取本地付款核对记录，请检查本地存储后重试。</p>}
+                {payment.bound && !payment.paying && paymentNotice(payment.bound)}
+                {payment.bound && payment.retryReady && !selectedPayAcc && !payment.loading && (
+                  <p role="alert">找不到原付款账户或报销信息已变化，请联系财务核对。</p>
+                )}
                 {payOverdraftConfirmed && payWouldOverdraft && selectedPayAcc && payTarget && (
                   <div role="alert" className="space-y-1 rounded-md border border-destructive/30 bg-destructive/5 p-3 text-sm text-destructive-ink">
                     <p className="font-medium">账户余额不足</p>
@@ -608,20 +609,21 @@ export default function ExpenseClaimsPage() {
                 )}
               </div>
               <DialogFooter>
-                <Button variant="outline" disabled={payMut.isPending} onClick={closePayDialog}>取消</Button>
+                <Button variant="outline" disabled={payment.paying} onClick={closePayDialog}>取消</Button>
                 <Button
                   variant={payOverdraftConfirmed && payWouldOverdraft ? 'destructive' : 'default'}
-                  disabled={!payAccount || payMut.isPending}
+                  disabled={!payment.canSubmit}
                   onClick={() => {
                     // 报销付款恒为账户支出，透支前在弹窗内二次确认（后端仍允许，属软性提示）
-                    if (payWouldOverdraft && !payOverdraftConfirmed) {
-                      setPayOverdraftConfirmed(true)
+                    if (payWouldOverdraft && !payOverdraftConfirmed && selectedPayAcc) {
+                      setConfirmedBalance(selectedPayAcc.currentBalance)
                       return
                     }
-                    if (payTarget) payMut.mutate({ id: payTarget.id })
+                    payment.pay()
                   }}
                 >
-                  {payMut.isPending ? '付款中…' : (payOverdraftConfirmed && payWouldOverdraft ? '仍然付款' : '确认付款')}
+                  {payment.paying ? '付款中…' : payOverdraftConfirmed && payWouldOverdraft ? '仍然付款'
+                    : payment.bound && payment.retryReady ? '按原账户重试' : '确认付款'}
                 </Button>
               </DialogFooter>
             </DialogContent>
@@ -629,17 +631,7 @@ export default function ExpenseClaimsPage() {
         )
       })()}
 
-      {/* 「结果未确认」提示条：提交超时/断网时钱可能已经出账，唯一能确定成没成的办法是查回执 */}
-      <UncertainSubmitNotice
-        visible={guard.uncertain}
-        pending={guard.checkMut.isPending}
-        what={guard.lastLabelRef.current ?? undefined}
-        onCheck={() => guard.checkLastResult(() => {
-          invalidate()
-          toast.success('上次提交的报销付款已成功，无需重复付款')
-          setPayTarget(null)
-        })}
-      />
+      {payment.pending.filter(row => row.target !== payTarget?.id).map(paymentNotice)}
 
       {/* 驳回 */}
       <Dialog open={!!rejectTarget && canApprove && rejectScope.current === scope.key} onOpenChange={v => !v && !rejectMut.isPending && setRejectTarget(null)}>

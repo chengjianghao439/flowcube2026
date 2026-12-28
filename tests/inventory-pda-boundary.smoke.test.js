@@ -21,7 +21,6 @@
 const assert = require('node:assert/strict')
 const ExcelJS = require('../backend/node_modules/exceljs')
 const {
-  createLogger,
   prepareSmokeContext,
   dbQuery,
   login,
@@ -135,6 +134,40 @@ async function getStockQty(pool, productId, warehouseId) {
   return rows[0] ? Number(rows[0].quantity) : 0
 }
 
+// 只拦本次期初请求写入回执的时点，不替换任何 SQL 结果。另一连接按真实 PDA 入口上架后再继续。
+async function completeDuringPutaway(key, complete, putaway) {
+  const { pool } = require('../backend/src/config/db')
+  const acquire = pool.getConnection
+  let calls = 0
+  pool.getConnection = async function (...args) {
+    const conn = await acquire.apply(this, args)
+    return new Proxy(conn, {
+      get(target, name) {
+        if (name !== 'query') {
+          const value = target[name]
+          return typeof value === 'function' ? value.bind(target) : value
+        }
+        return async (sql, values, ...rest) => {
+          const result = await target.query(sql, values, ...rest)
+          if (values?.[0] === key && /INSERT INTO operation_requests\b/i.test(sql)) {
+            calls++
+            pool.getConnection = acquire
+            await putaway()
+          }
+          return result
+        }
+      },
+    })
+  }
+  try {
+    const response = await complete()
+    assert.equal(calls, 1, '必须在期初领取原键后、锁库存前完成上架')
+    return response
+  } finally {
+    pool.getConnection = acquire
+  }
+}
+
 async function createBoundPdaHeaders(pool, warehouseId, label, userId) {
   const code = randomRef(`PDA-${label}`).slice(0, 32)
   const secret = 'smoke-pda-secret'
@@ -150,6 +183,69 @@ async function createBoundPdaHeaders(pool, warehouseId, label, userId) {
     userId,
   })
   return (extra = {}) => ({ 'X-Client': 'pda', 'X-PDA-Session': sess.sessionToken, ...extra })
+}
+
+async function assertInitVerifyReceipts(ctx, token, key, original, body) {
+  const { http, pool, pdaHeaders } = ctx
+  const { batchId, itemId } = original
+  const action = 'stock_init.verify'
+  const scoped = `${action}.${itemId}`
+  const url = `/api/import/stock-batches/${batchId}/items/${itemId}/verify`
+  const post = (k, json) => http.post(url, {
+    token, headers: { ...pdaHeaders(), 'X-Request-Key': k }, json,
+  })
+  const conflict = async (k, json) => {
+    const r = await post(k, json)
+    assert.equal(r.status, 409, '不能把不同核实内容或无法核实的旧回执当作本次保存成功')
+    assert.equal(r.data.code, 'REQUEST_BODY_CONFLICT')
+    assert.ok(r.data.data == null)
+  }
+  const count = body.existingScans[0]
+  const label = body.newContainers[0]
+  const redistributed = {
+    existingScans: [{ ...count, qty: count.qty - 1 }],
+    newContainers: [{ ...label, qty: label.qty + 1 }],
+  }
+  await conflict(key, redistributed)
+  await conflict(key, { ...body, existingScans: [{ ...count, qty: count.qty + 0.001 }] })
+  await conflict(key, { ...body, existingScans: [{ ...count, reverified: true }] })
+  await conflict(key, { ...body, newContainers: [{ ...label, qty: 1 }, { ...label, qty: 1 }] })
+  await conflict(key, { ...body, keepScanIds: [] })
+  await conflict(key, { ...body, existingScans: [], missingScans: [{ containerId: count.containerId, reason: '实物缺失' }] })
+  await conflict(key, { confirmZero: true, zeroReason: '现场重新核对' })
+
+  // 仅在本测试库复制成功结果。总量和建标清单不足以证明原有每箱实盘数、缺失原因与保留方式。
+  const fixedKey = randomRef('init-fixed')
+  const scopedKey = randomRef('init-scoped')
+  const copied = await dbQuery(pool, `INSERT INTO operation_requests
+    (request_key, action, user_id, status, response_json, response_message, resource_type, resource_id, request_fingerprint)
+    SELECT c.k, c.act, r.user_id, r.status, r.response_json, r.response_message, r.resource_type, r.resource_id, NULL
+      FROM operation_requests r CROSS JOIN (SELECT ? AS k, ? AS act UNION ALL SELECT ?, ?) c
+     WHERE r.request_key=? AND r.action=? AND r.status=1 AND r.resource_id=? AND r.request_fingerprint IS NOT NULL`,
+  [fixedKey, action, scopedKey, scoped, key, scoped, itemId])
+  assert.equal(copied.affectedRows, 2)
+  for (const k of [key, fixedKey, scopedKey]) {
+    if (k !== key) {
+      await conflict(k, body)
+      await conflict(k, redistributed)
+    }
+    for (const query of [action, scoped]) {
+      const found = await http.get(`/api/system/request-status/${k}?action=${query}`, { token, headers: pdaHeaders() })
+      assert.equal(found.status, 200)
+      const receipt = found.data.data
+      assert.equal(receipt.status, 'success')
+      assert.equal(receipt.resourceType, 'stock_init_item')
+      assert.equal(receipt.resourceId, itemId)
+      assert.deepEqual(receipt.data, original)
+    }
+  }
+  const retry = await post(key, {
+    ...body, confirmZero: false, zeroReason: null, missingScans: [],
+    existingScans: [{ ...count, qty: 6.000000000000001 }],
+    newContainers: [{ ...label, qty: 2.0000000000000004 }],
+  })
+  assert.equal(retry.status, 200)
+  assert.deepEqual(retry.data.data, original)
 }
 
 async function run() {
@@ -288,6 +384,18 @@ async function run() {
         json: { scans: [{ itemId, containerId: Number(c.id), qty: 4 }] },
       })
       assert.ok(replay.ok, `其他出库幂等重放失败: ${JSON.stringify(replay.data)}`)
+      const original = { itemId, containerId: Number(c.id), qty: 4 }
+      const again = scans => http.post(`/api/stock-outbound-orders/${orderId}/execute`, {
+        token, headers: { ...pdaHeaders(), 'X-Request-Key': reqKey }, json: { scans },
+      })
+      const parts = await again([{ ...original, qty: 1 }, { ...original, qty: 3 }])
+      assert.deepEqual(parts.data.data, pdaExec.data.data, '同明细与同来源箱多次扫描，应按实扣总量核对')
+      for (const change of [{ itemId: itemId + 1 }, { containerId: Number(c.id) + 1 }, { qty: 3 }, { qty: 4.001 }]) {
+        const changed = await again([{ ...original, ...change }])
+        assert.equal(changed.status, 409)
+        assert.equal(changed.data.code, 'REQUEST_BODY_CONFLICT')
+      }
+      assert.deepEqual((await again([original])).data.data, pdaExec.data.data)
       assert.equal(await getStockQty(pool, prod.id, warehouse.id), 6)
     }
     log.pass('§3 其他出库两段式闭环通过')
@@ -328,12 +436,19 @@ async function run() {
       })
       assert.equal(erpDispose.status, 403, `ERP 直接报废应被 403 拒绝，实得 ${erpDispose.status}`)
 
-      const pdaDispose = await http.post(`/api/disposals/${dispId}/dispose`, {
-        token,
-        headers: { ...pdaHeaders(), 'X-Request-Key': randomRef('disp-exec') },
-        json: { scans: [{ itemId: dispItemId, containerId: Number(c.id), qty: 3 }] },
+      const disposeKey = randomRef('disp-exec')
+      const dispose = (change = {}) => http.post(`/api/disposals/${dispId}/dispose`, {
+        token, headers: { ...pdaHeaders(), 'X-Request-Key': disposeKey },
+        json: { scans: [{ itemId: dispItemId, containerId: Number(c.id), qty: 3, ...change }] },
       })
+      const pdaDispose = await dispose()
       assert.ok(pdaDispose.ok, `PDA 执行报废失败: ${JSON.stringify(pdaDispose.data)}`)
+      for (const change of [{ itemId: dispItemId + 1 }, { containerId: Number(c.id) + 1 }, { qty: 2 }]) {
+        const conflict = await dispose(change)
+        assert.equal(conflict.status, 409)
+        assert.equal(conflict.data.code, 'REQUEST_BODY_CONFLICT')
+      }
+      assert.deepEqual((await dispose()).data.data, pdaDispose.data.data)
       assert.equal(await getStockQty(pool, prod.id, warehouse.id), 5)
     }
     log.pass('§4 报废单 PDA 扫码执行闭环通过')
@@ -522,8 +637,8 @@ async function run() {
 
     // ── §7 期初库存导入暂存 → PDA 核实生效 ──
     log.step('§7 验证期初库存导入仅落暂存批，经 PDA 核实复扫后生效')
-    {
-      const prod = await createTestProduct(pool, 'INIT')
+    for (const concurrent of [false, true]) {
+      const prod = await createTestProduct(pool, concurrent ? 'INIT-RACE' : 'INIT')
       const wb = new ExcelJS.Workbook()
       const ws = wb.addWorksheet('库存初始化')
       ws.addRow(['商品编码*（需已存在）', '仓库ID*', '库存数量*'])
@@ -556,7 +671,7 @@ async function run() {
       assert.ok(pendingRes.ok, `查询期初待核批失败: ${JSON.stringify(pendingRes.data)}`)
       const batch = (pendingRes.data.data || []).find(b => b.items?.some(i => Number(i.productId) === Number(prod.id)))
       assert.ok(batch, '未找到刚生成的期初待核批')
-      firstBatchId = batch.id
+      if (!concurrent) firstBatchId = batch.id
 
       const detailRes = await http.get(`/api/import/stock-batches/${batch.id}`, {
         token,
@@ -604,13 +719,32 @@ async function run() {
       })
       assert.ok(erpAppRes.ok, `ERP 确认期初差异失败: ${JSON.stringify(erpAppRes.data)}`)
 
-      const completeRes = await http.post(`/api/import/stock-batches/${batch.id}/complete`, {
+      const key = randomRef('init-complete')
+      const complete = () => http.post(`/api/import/stock-batches/${batch.id}/complete`, {
         token,
-        headers: { ...pdaHeaders(), 'X-Request-Key': randomRef('init-complete') },
+        headers: { ...pdaHeaders(), 'X-Request-Key': key },
         json: {},
       })
+      const inbound = concurrent && await seedStockViaInbound(ctx, token, { product: prod, qtyList: [7] })
+      const completeRes = !concurrent ? await complete() : await completeDuringPutaway(key, complete, async () => {
+        const put = await http.post(`/api/inbound-tasks/${inbound.taskId}/putaway`, {
+          token, headers: pdaHeaders(), json: { containerId: Number(inbound.containers[0].id), locationId: location.id },
+        })
+        assert.equal(put.status, 200)
+        assert.equal(await getStockQty(pool, prod.id, warehouse.id), 7)
+      })
       assert.ok(completeRes.ok, `PDA 完成期初核实入账失败: ${JSON.stringify(completeRes.data)}`)
-      assert.equal(await getStockQty(pool, prod.id, warehouse.id), 12)
+      const before = concurrent ? 7 : 0
+      assert.equal(await getStockQty(pool, prod.id, warehouse.id), before + 12)
+      const replay = await complete()
+      assert.equal(replay.status, 200)
+      assert.deepEqual(replay.data.data, completeRes.data.data)
+      const [logs] = await pool.query(
+        'SELECT before_qty, quantity, after_qty FROM inventory_logs WHERE product_id=? AND warehouse_id=? AND ref_type=? AND ref_id=?',
+        [prod.id, warehouse.id, 'import', batch.id],
+      )
+      assert.deepEqual(logs.map(r => [+r.before_qty, +r.quantity, +r.after_qty]), [[before, 12, before + 12]],
+        '期初流水只计本批净增，不重复计算已提交的同期采购入库')
     }
     log.pass('§7 期初库存导入两段式核实生效通过')
 
@@ -826,6 +960,10 @@ async function run() {
       })
       assert.equal(wrongBatch.status, 409, '同键回执不能跨批次读取')
       assert.equal(wrongBatch.data.code, 'STOCK_INIT_BATCH_MISMATCH')
+      await assertInitVerifyReceipts(ctx, token, verifyKey, vOk1.data.data, {
+        existingScans: [{ containerId: Number(boxA.id), qty: 6 }],
+        newContainers: [{ locationId: location.id, qty: 2 }],
+      })
 
       // 关键 P0 场景：在核实完成后、落账之前，另行上架一个新箱 B（4 件）
       const { containers: [boxB] } = await seedStockViaInbound(ctx, token, {

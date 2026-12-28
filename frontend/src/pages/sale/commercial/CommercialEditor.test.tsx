@@ -228,7 +228,7 @@ async function change(label: string, value: string) {
   })
   await flush()
 }
-async function mount(run: () => Promise<void>, order?: SaleOrder, adjust = false, onDone: () => void = () => {}, unified = false) {
+async function mount(run: () => Promise<void>, order?: SaleOrder, adjust = false, onDone: () => void = () => {}, unified = false, ordinaryOnlySave = false) {
   const host = document.createElement('div')
   document.body.append(host)
   const root = createRoot(host),
@@ -243,6 +243,7 @@ async function mount(run: () => Promise<void>, order?: SaleOrder, adjust = false
               owner={owner}
               tabPath={order ? `/sale/${order.id}` : '/sale/new-kit'}
               adjust={adjust}
+              ordinaryOnlySave={ordinaryOnlySave}
               onDone={onDone}
             />}
           </MemoryRouter>
@@ -1099,4 +1100,103 @@ test('改单保留成交折扣只读，草稿编辑可调整折扣', async () =>
   await mount(async () => {
     expect(document.querySelector<HTMLInputElement>('input[aria-label="折扣金额"]')?.disabled).toBe(false)
   }, order, false)
+})
+
+function keyboardOrder(model: 'ordinary' | 'kit-v1', count: number, boxed: boolean): SaleOrder {
+  const items = Array.from({ length: count }, (_, index) => {
+    const box = boxed && index > 0 && index < count - 1
+    return {
+      id: 100 + index, productId: 11 + index, productCode: 'P' + index, productName: '货品' + (index + 1),
+      warehouseId: 1, unit: '件', entryUnit: box ? '箱' : '件', conversionRate: box ? 12 : 1, entryQty: 2,
+      quantity: box ? 24 : 2, unitPrice: 1.25, amount: box ? 30 : 2.5, allowDecimalQty: false,
+    }
+  })
+  const draft = { ...order, status: 1 as const, editFingerprint: 'a'.repeat(64) }
+  if (model === 'ordinary') return { ...draft, commercialModel: undefined, commercialGroups: undefined, items } as SaleOrder
+  const groups = items.map((item, i) => {
+    const lineKey = 'line-' + i
+    const price = item.unitPrice * item.conversionRate
+    return { ...group, id: i + 1, warehouseId: 1, lineKey, quantity: item.quantity, originalQty: item.quantity, targetQty: item.quantity,
+      amount: item.amount, originalAmount: item.amount, unitPrice: item.unitPrice,
+      metadata: {
+        input: { kind: 'ordinary', productId: item.productId, lineKey, warehouseId: 1, quantity: 2, entryUnit: item.entryUnit, priceSource: 'manual', unitPrice: price },
+        entry: { entryUnit: item.entryUnit, conversionRate: item.conversionRate, entryQty: 2, entryUnitPrice: price },
+      },
+      components: [{ productId: item.productId, productName: item.productName, productCode: item.productCode, unit: item.unit, baseQty: 1 }],
+    }
+  }) as CommercialGroup[]
+  return { ...draft, commercialGroups: groups }
+}
+const entryControl = (name: string) => document.querySelector<HTMLInputElement>('input[aria-label="' + name + '"]')
+async function keyFrom(from: string, key: string, to: string, shift: KeyboardEventInit = {}, handled = true) {
+  const input = entryControl(from)!
+  const event = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...shift })
+  await act(async () => { input.focus(); input.dispatchEvent(event) })
+  expect(event.defaultPrevented, from + ' ' + key).toBe(handled)
+  expect(document.activeElement?.getAttribute('aria-label'), from + ' ' + key).toBe(to)
+}
+
+test.each(['ordinary', 'kit-v1'] as const)('%s 编辑按键跳过整行只读的旧箱单位，基本单位照常逐行移动', async model => {
+  for (const boxed of [false, true]) {
+    const next = boxed ? '货品3' : '货品2', previous = boxed ? '货品1' : '货品2'
+    await mount(async () => {
+      const boxPrice = entryControl('货品2成交单价')!, boxQty = entryControl('货品2数量')!
+      expect(boxQty.disabled).toBe(boxed); expect(boxPrice.disabled).toBe(boxed)
+      await keyFrom('货品1数量', 'Enter', '货品1成交单价')
+      await keyFrom('货品1成交单价', 'Enter', next + '数量')
+      await keyFrom('货品3数量', 'Enter', previous + '成交单价', { shiftKey: true })
+      await keyFrom('货品1数量', 'ArrowDown', next + '数量')
+      await keyFrom('货品1成交单价', 'ArrowDown', next + '成交单价')
+      await keyFrom('货品3数量', 'ArrowUp', previous + '数量')
+      await keyFrom('货品3成交单价', 'ArrowUp', previous + '成交单价')
+      await keyFrom('货品1数量', 'ArrowUp', '货品1数量', {}, false)
+      await keyFrom('货品3成交单价', 'ArrowDown', '货品3成交单价', {}, false)
+      await keyFrom('货品3成交单价', 'Enter', '折扣金额')
+      await keyFrom('折扣金额', 'Enter', '货品3成交单价', { shiftKey: true })
+      for (const option of [{ ctrlKey: true }, { altKey: true }, { metaKey: true }, { isComposing: true }]) {
+        await keyFrom('货品1成交单价', 'Enter', '货品1成交单价', option, false)
+      }
+      await keyFrom('货品1数量', 'Tab', '货品1数量', {}, false)
+      expect(boxQty.value).toBe('2'); expect(boxPrice.value).toBe(boxed ? '15' : '1.25')
+      expect(mocks.execute).not.toHaveBeenCalled()
+    }, keyboardOrder(model, 3, boxed), false, undefined, false, model === 'ordinary')
+  }
+})
+
+test('仅数量无法按原精度还原时，仍可定位同一行可编辑的价格', async () => {
+  const draft = keyboardOrder('ordinary', 3, false)
+  draft.items![1].entryQty = 1.001
+  await mount(async () => {
+    expect(entryControl('货品2数量')!.disabled).toBe(true)
+    expect(entryControl('货品2成交单价')!.disabled).toBe(false)
+    await keyFrom('货品1成交单价', 'Enter', '货品2成交单价')
+    await keyFrom('货品1数量', 'ArrowDown', '货品3数量')
+    await keyFrom('货品3成交单价', 'ArrowUp', '货品2成交单价')
+    expect(mocks.execute).not.toHaveBeenCalled()
+  }, draft, false, undefined, false, true)
+})
+
+test('编辑两百行时跨过屏幕外只读行，双向聚焦到可录主行', async () => {
+  vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockReturnValue(480)
+  vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(480)
+  vi.spyOn(HTMLElement.prototype, 'scrollHeight', 'get').mockReturnValue(200 * 48)
+  vi.spyOn(HTMLElement.prototype, 'offsetWidth', 'get').mockReturnValue(1200)
+  vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+    const viewport = document.querySelector<HTMLElement>('[aria-label="销售录入明细"]')
+    const height = this === viewport ? 480 : this.tagName === 'TR' ? 48 : 0
+    return { height, width: 1200, top: this === viewport ? 0 : -(viewport?.scrollTop ?? 0), left: 0, bottom: height, right: 1200, x: 0, y: 0, toJSON() {} }
+  })
+  vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} })
+  try {
+    await mount(async () => {
+      const scroll = document.querySelector<HTMLElement>('[aria-label="销售录入明细"]')!
+      scroll.scrollTo = vi.fn((o: ScrollToOptions) => { scroll.scrollTop = o.top ?? 0; scroll.dispatchEvent(new Event('scroll')) }) as typeof scroll.scrollTo
+      expect(entryControl('货品200数量')).toBeNull()
+      await keyFrom('货品1成交单价', 'Enter', '货品200数量')
+      await act(async () => { await new Promise(resolve => setTimeout(resolve, 40)) })
+      expect(entryControl('货品1数量')).toBeNull()
+      await keyFrom('货品200数量', 'Enter', '货品1成交单价', { shiftKey: true })
+      expect(mocks.execute).not.toHaveBeenCalled()
+    }, keyboardOrder('ordinary', 200, true), false, undefined, false, true)
+  } finally { vi.restoreAllMocks(); vi.unstubAllGlobals() }
 })

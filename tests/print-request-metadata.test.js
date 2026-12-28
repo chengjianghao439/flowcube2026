@@ -46,7 +46,13 @@ function fixture() {
       if (/UPDATE print_jobs/.test(sql)) { const id = /retry_count=0/.test(sql) ? params[2] : params[1]; const j = state.jobs.get(id); if (j) { j.status = params[0]; if (/acknowledged_at=NOW/.test(sql)) j.acknowledged_at = '2026-10-10 08:01:00' } return [{ affectedRows: j ? 1 : 0 }] }
       if (/TIMESTAMPDIFF\(MICROSECOND/.test(sql)) return [[]]
       if (/FROM printers/.test(sql)) return [state.printer ? [{ id: 3, code: 'TEST-P', status: 1, warehouse_id: 4 }] : []]
-      if (/FROM inventory_containers c/.test(sql)) return [[{ id: params[0], barcode: 'I-SYNTHETIC', remaining_qty: 2, warehouse_id: 4, product_id: 5, container_status: 1, has_print_job: 1, source_ref_type: state.pick ? 'plastic_box_pick' : 'inbound_task', locked_by_task_id: 9 }]]
+      if (/FROM inventory_containers c/.test(sql)) {
+        if (!state.pick) {
+          assert.match(sql, /j\.warehouse_id IN \(\?\)/)
+          assert.deepEqual(Array.from(params[0]), [4])
+        }
+        return [[{ id: params.at(-1), barcode: 'I-SYNTHETIC', remaining_qty: 2, warehouse_id: 4, product_id: 5, container_status: 1, has_print_job: 1, source_ref_type: state.pick ? 'plastic_box_pick' : 'inbound_task', locked_by_task_id: 9 }]]
+      }
       if (/SELECT name FROM product_items/.test(sql)) return [[{ name: '测试商品' }]]
       if (/FROM scan_logs sl/.test(sql)) return [[{ id: 91, task_id: 9, task_status: 3 }]]
       if (/SELECT warehouse_task_id FROM packages/.test(sql)) return [[{ warehouse_task_id: 9 }]]
@@ -70,7 +76,7 @@ function fixture() {
     [path.join(printDir, 'labelRasterService.js'), { renderLabelAsync: async () => { throw new Error('unexpected renderer') } }],
     [path.join(printDir, 'labelRasterDefaults.js'), { defaultLabelLayout: () => ({}) }],
     [path.join(printDir, 'print-jobs.dispatch.js'), { getDispatchHintForJob: async () => null }],
-    [path.join(printDir, 'print-jobs.reprint-source.js'), { lockContainerReprintSource: async () => ({ id: 11, warehouse_id: 4 }), identity: row => ({ id: row.id }) }],
+    [path.join(printDir, 'print-jobs.reprint-source.js'), { lockContainerReprintSource: async () => ({ id: 11, warehouse_id: 4, source_ref_type: state.pick ? 'plastic_box_pick' : 'inbound_task' }), identity: row => ({ id: row.id }) }],
     // Reprint intent protocol has its own real-module suite. Here we isolate only its I/O
     // to exercise the existing centre branches and assert metadata does not rewrite replay.
     [path.join(printDir, 'print-jobs.reprint-intent.js'), { beginReprintIntent: async () => state.stored ? { replay: true, result: state.stored } : { id: 51 }, completeReprintIntent: async (_c, _i, data) => { state.stored = data.result } }],
@@ -180,11 +186,14 @@ test('latest read-only DTO includes persisted facts for all categories with fixe
   for (const category of ['inbound', 'outbound', 'logistics']) {
     const f = fixture(), sqls = []
     const row = { id: 31, record_id: 11, print_job_id: 31, status: 2, print_status: 2, container_status: 1, valid_origin: 1, remaining_qty: 2, barcode: 'TEST', copies: 3, request_purpose: 'reprint', created_by: 7, created_by_name: '原姓名快照', source_print_job_id: 30, acknowledged_at: '2026-10-10 08:01:00', ref_type: 'waybill', ref_id: 9, ref_code: 'TEST', created_at: '2026-10-10 08:00:00', print_created_at: '2026-10-10 08:00:00' }
+    row.source_warehouse_id = 4
     f.overrides.set(path.join(root, 'backend/src/config/db.js'), { pool: { query: async (sql, params) => { sqls.push({ sql, params }); return /SELECT COUNT\(\*\) AS total/.test(sql) ? [[{ total: 1 }]] : [[row]] } } })
     const query = loader(f.overrides)(path.join(printDir, 'print-jobs.query.js'))
     const result = await query.findBarcodeRecords({ category, scopeWarehouseIds: [4], page: 1, pageSize: 100 })
     const job = result.list[0].latestJob
     assert.equal(job.requestPurpose, 'reprint'); assert.equal(job.createdById, 7); assert.equal(job.createdByName, '原姓名快照'); assert.equal(job.requestedCopies, 3); assert.equal(job.sourcePrintJobId, 30); assert.equal(job.acknowledgedAt, row.acknowledged_at)
+    assert.match(sqls[0].sql, /src\.warehouse_id AS source_warehouse_id/)
+    assert.match(sqls[0].sql, /src\.id=j\.source_print_job_id/)
     assert.equal(sqls.length, 2); assert.doesNotMatch(sqls[0].sql, /JOIN sys_users/); assert.match(sqls[0].sql, /j\.request_purpose/); assert.match(sqls[0].sql, /j\.created_by_name/)
     const alias = { inbound: 'c', outbound: 'wt', logistics: 'j' }[category]
     for (const q of sqls) assert.ok(q.sql.includes(`${alias}.warehouse_id IN (?)`))

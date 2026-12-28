@@ -55,6 +55,30 @@ beforeEach(async () => {
 afterEach(() => vi.unstubAllGlobals())
 
 test.each([
+  [409, 'PURCHASE_EDIT_BASELINE_CONFLICT', true, false],
+  [409, 'PURCHASE_EDIT_BASELINE_CONFLICT', false, true],
+  [409, 'REQUEST_BODY_CONFLICT', true, true],
+  [400, 'BUSINESS_ERROR', true, true],
+  [403, 'FORBIDDEN', true, true],
+  [500, 'PURCHASE_EDIT_BASELINE_CONFLICT', true, true],
+] as const)('采购保存 %i %s 带明细版本 %s 时，全局提示为 %s', async (status, code, bound, global) => {
+  const { toast } = await import('@/lib/toast')
+  const { default: api } = await import('./client')
+  const { updatePurchaseApi } = await import('./purchase')
+  const adapter = vi.fn(async (config: InternalAxiosRequestConfig) => {
+    throw new AxiosError('采购保存失败', 'ERR_BAD_REQUEST', config, undefined,
+      { data: { message: '合成保存失败', code }, status, statusText: 'Error', config, headers: {} })
+  })
+  api.defaults.adapter = adapter
+  await expect(updatePurchaseApi(9, {
+    ...(bound ? { expectedEditFingerprint: 'a'.repeat(64) } : {}),
+    supplierId: 1, supplierName: '合成供应商', warehouseId: 2, warehouseName: '测试仓', items: [],
+  })).rejects.toMatchObject({ status, code })
+  expect(adapter).toHaveBeenCalledTimes(1)
+  expect(toast.error).toHaveBeenCalledTimes(global ? 1 : 0)
+})
+
+test.each([
   ['browser', '/api'],
   ['desktop file origin', 'https://erp.example.test/api'],
   ['PDA localhost origin', 'https://pda.example.test/api'],

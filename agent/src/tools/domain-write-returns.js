@@ -1,6 +1,6 @@
 import { validateQty, amountCents, formatYuan, computePreflightHash } from '../guards.js';
 import { qs } from './core-read.js';
-import { collectWarehouseIds, assertCleanResult } from './domain-write-shared.js';
+import { collectWarehouseIds, assertCleanResult, documentVerification } from './domain-write-shared.js';
 
 export function createReturnsWriteTools() {
   return [
@@ -318,6 +318,7 @@ export function createReturnsWriteTools() {
           { label: '原销售单', value: src?.orderNo || `#${args.saleOrderId}` },
           { label: '客户', value: payload.customerName },
           { label: '退货入库仓', value: whName },
+          ...(payload.remark ? [{ label: '备注', value: payload.remark }] : []),
         ];
         if (isOrdinaryNet) {
           summaryFields.push({ label: '原价小计（参考）', value: `¥${formatYuan(totalCents)}` });
@@ -336,20 +337,20 @@ export function createReturnsWriteTools() {
             netAmountStatus: src?.netAmountStatus || null,
             summaryFields,
             table: {
-              columns: isOrdinaryNet
-                ? [
-                    { key: 'productName', label: '商品' },
-                    { key: 'quantity', label: '退货量', align: 'right' },
-                    { key: 'unitPrice', label: '原单单价(参考)', align: 'right' },
-                    { key: 'lineReferenceAmountYuan', label: '原价小计(参考)', align: 'right' },
-                    { key: 'lineAmountYuan', label: '净冲减金额', align: 'right' },
-                  ]
-                : [
-                    { key: 'productName', label: '商品' },
-                    { key: 'quantity', label: '退货量', align: 'right' },
-                    { key: 'unitPrice', label: '单价(元)', align: 'right' },
-                    { key: 'lineAmountYuan', label: '小计(元)', align: 'right' },
-                  ],
+              columns: [
+                { key: 'productName', label: '商品' },
+                { key: 'productCode', label: '商品编码' },
+                { key: 'sourceItemId', label: '原销售明细编号' },
+                ...(isKit ? [
+                  { key: 'dispatchComponentId', label: '出库批次组件编号' },
+                  { key: 'commercialComponentId', label: '商业组件编号' },
+                ] : []),
+                { key: 'quantity', label: '退货量', align: 'right' },
+                { key: 'unit', label: '单位' },
+                { key: 'unitPrice', label: isOrdinaryNet ? '原单单价(参考)' : '单价(元)', align: 'right' },
+                ...(isOrdinaryNet ? [{ key: 'lineReferenceAmountYuan', label: '原价小计(参考)', align: 'right' }] : []),
+                { key: 'lineAmountYuan', label: isOrdinaryNet ? '净冲减金额' : '小计(元)', align: 'right' },
+              ],
               rows,
             },
             alerts: returnAlerts,
@@ -357,6 +358,7 @@ export function createReturnsWriteTools() {
           warehouseIdsSnapshot: collectWarehouseIds(args.warehouseId, src?.warehouseId, rows.map(r => r.warehouseId)),
           preflightHash: computePreflightHash({
             saleOrderId: payload.saleOrderId,
+            remark: payload.remark || '',
             warehouseId: payload.warehouseId,
             commercialModel: isKit ? 'kit-v1' : null,
             expectedRevision: isKit ? expectedRevision : null,
@@ -370,20 +372,7 @@ export function createReturnsWriteTools() {
       async execute(client, _args, requestKey, preflightData) {
         return client.post('/api/returns/sale', preflightData.payload, { requestKey });
       },
-      async verify(client, execResult) {
-        const id = execResult?.id;
-        if (!id) return { verified: false, reason: '返回缺少退货单 ID' };
-        const doc = await client.get(`/api/returns/sale/${id}`);
-        return {
-          verified: true,
-          id: doc?.id ?? id,
-          returnNo: doc?.returnNo ?? null,
-          status: doc?.status ?? null,
-          totalAmount: doc?.totalAmount ?? null,
-          cashPolicy: doc?.cashPolicy ?? null,
-          route: `/returns/sale/${id}`,
-        };
-      },
+      ...documentVerification({ endpoint: '/api/returns/sale', route: id => '/returns/sale/' + id, numberField: 'returnNo', fields: ['totalAmount', 'cashPolicy'] }),
     },
   ];
 }

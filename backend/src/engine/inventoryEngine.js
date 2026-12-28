@@ -5,16 +5,16 @@
  *
  * 所有库存变动类型均已迁移至容器路径，inventory_stock 仅作缓存：
  *
- *   PURCHASE_IN   → purchase.service.receive()       createContainer + sync
+ *   PURCHASE_IN   → 入库任务，本仓 PDA 收货并上架
  *   SALE_OUT      → moveStock()（本函数，路径B）       deductFromContainers + sync
  *   TASK_OUT      → moveStock()（本函数，路径B）       deductFromContainers + sync
- *   TRANSFER_OUT  → transfer.service.execute()        transferContainers
- *   TRANSFER_IN   → transfer.service.execute()        transferContainers
+ *   TRANSFER_OUT  → transfer.service.scanOut()       源仓 PDA 扫出
+ *   TRANSFER_IN   → transfer.service.scanIn()        目标仓 PDA 扫入
  *   STOCKCHECK    → stockcheck.service.submit()       adjustContainersForStockcheck
  *   PURCHASE_RET  → warehouse-tasks.service.ship()（PDA出库，isPurchaseReturn）moveStock
  *   SALE_RET      → return-tasks.service（PDA收货建容器+质检+上架）        createContainer/syncStockFromContainers
- *   MANUAL_IN     → inventory.service.changeStock()   adjustContainerStock
- *   MANUAL_OUT    → inventory.service.changeStock()   adjustContainerStock
+ *   MANUAL_IN     → 手动入库已关闭，按入库任务收货上架
+ *   MANUAL_OUT    → ERP 其他出库申请，本仓 PDA 扫描来源箱码
  *   DISPOSAL      → disposal.service.dispose()        adjustContainerStock
  *
  * moveStock() 只负责 SALE_OUT + TASK_OUT 两条容器出库路径。
@@ -37,16 +37,16 @@ const { deductFromContainers, deductFromTaskLockedContainers, syncStockFromConta
  * 变动类型常量（对应 inventory_logs.move_type）
  */
 const MOVE_TYPE = {
-  PURCHASE_IN:  1,   // → purchase.service（容器引擎）
+  PURCHASE_IN:  1,   // → inbound-tasks.service
   SALE_OUT:     2,   // → moveStock 路径B
   STOCKCHECK:   3,   // → stockcheck.service（容器引擎）
   TRANSFER_OUT: 4,   // → transfer.service（容器引擎）
   TRANSFER_IN:  5,   // → transfer.service（容器引擎）
-  PURCHASE_RET: 6,   // → returns-purchase.service（容器引擎）
-  SALE_RET:     7,   // → returns-sale.service（容器引擎）
+  PURCHASE_RET: 6,   // → warehouse-tasks.service.ship
+  SALE_RET:     7,   // → return-tasks.service
   TASK_OUT:     8,   // → moveStock 路径B
-  MANUAL_IN:    9,   // → inventory.service（容器引擎）
-  MANUAL_OUT:   10,  // → inventory.service（容器引擎）
+  MANUAL_IN:    9,   // 手动入库已关闭
+  MANUAL_OUT:   10,  // → stock-outbound.service.executeByPda
   RECEIPT_VOID: 11,  // → inbound-tasks.void.js（撤回收货，容器引擎）
   // 容器拆分/并货：库存总量不变，只是货在容器之间转移，所以写 type=3（调整）而非 1/2。
   // 全站按 type 统计的地方（dashboard:49、reports.query:124/806、inventory.aging:73）都只看
@@ -79,14 +79,14 @@ const MIGRATED_TYPES = new Set([
 ])
 
 const MIGRATED_GUIDE = {
-  [MOVE_TYPE.PURCHASE_IN]:  'purchase.service.receive()（createContainer + sync）',
-  [MOVE_TYPE.TRANSFER_OUT]: 'transfer.service.execute()（transferContainers）',
-  [MOVE_TYPE.TRANSFER_IN]:  'transfer.service.execute()（transferContainers）',
-  [MOVE_TYPE.STOCKCHECK]:   'stockcheck.service.submit()（adjustContainersForStockcheck）',
-  [MOVE_TYPE.PURCHASE_RET]: 'warehouse-tasks.service.ship()（PDA出库，moveStock）',
-  [MOVE_TYPE.SALE_RET]:     'return-tasks.service（PDA收货/质检/上架，createContainer）',
-  [MOVE_TYPE.MANUAL_IN]:    'inventory.service.changeStock()（adjustContainerStock）',
-  [MOVE_TYPE.MANUAL_OUT]:   'inventory.service.changeStock()（adjustContainerStock）',
+  [MOVE_TYPE.PURCHASE_IN]:  '请在本仓 PDA 按入库任务收货并上架（inbound-tasks.service.receive()、inbound-tasks.service.putaway()）',
+  [MOVE_TYPE.TRANSFER_OUT]: '请在源仓 PDA 按调拨单扫出（transfer.service.scanOut()）',
+  [MOVE_TYPE.TRANSFER_IN]:  '请在目标仓 PDA 按调拨单扫入（transfer.service.scanIn()）',
+  [MOVE_TYPE.STOCKCHECK]:   '请在本仓 PDA 按盘点流程落账（stockcheck.service.submit()）',
+  [MOVE_TYPE.PURCHASE_RET]: '请在本仓 PDA 按采购退货任务出库（warehouse-tasks.service.ship()）',
+  [MOVE_TYPE.SALE_RET]:     '请在本仓 PDA 按销退任务收货、质检和上架（return-tasks.service.receive()、check()、putaway()）',
+  [MOVE_TYPE.MANUAL_IN]:    '手动入库已关闭，请在本仓 PDA 按入库任务收货并上架（inbound-tasks.service.receive()、inbound-tasks.service.putaway()）',
+  [MOVE_TYPE.MANUAL_OUT]:   '请在 ERP 创建其他出库申请，再由本仓 PDA 扫描来源箱码出库（stock-outbound.service.executeByPda()）',
 }
 
 async function assertOutboundPhysicalAvailable(conn, { productId,productName,warehouseId,qty,reservationRefType,reservationRefId }) {
@@ -168,10 +168,10 @@ async function moveStock(conn, {
 }) {
   // ── 拦截所有已迁移类型，防止误调用 ─────────────────────────────────────────
   if (MIGRATED_TYPES.has(moveType)) {
-    const guide = MIGRATED_GUIDE[moveType] ?? '对应的 service 方法'
+    const guide = MIGRATED_GUIDE[moveType] ?? '请核对对应的仓库作业流程'
     throw new AppError(
-      `moveType=${moveType}（${MOVE_TYPE_LABEL[moveType]}）已迁移至库存条码路径，` +
-      `请通过 ${guide} 处理，禁止直接调用 moveStock()`,
+      `moveType=${moveType}（${MOVE_TYPE_LABEL[moveType]}）已迁移至库存条码路径。` +
+      `${guide}。禁止直接调用 moveStock()`,
       500
     )
   }

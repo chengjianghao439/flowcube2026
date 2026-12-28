@@ -1,25 +1,47 @@
 import { useVisibleQuery } from './useVisibleQuery'
 import { useWarehouseHandoffQuery } from './useWarehouseHandoffQuery'
-import { useId, useRef, useState } from 'react'
-import { useQuery, useMutation } from '@tanstack/react-query'
+import { useEffect, useId, useRef, useState } from 'react'
+import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { getSaleListApi, getSaleDetailApi, getSaleReservePreviewApi, createSaleApi, cancelSaleApi, deleteSaleApi, updateSaleDeliveryInfoApi, updateSaleUrgentApi, type UpdateSaleDeliveryInfoParams } from '@/api/sale'
 import { useInvalidate } from '@/hooks/useInvalidate'
 import { toast } from '@/lib/toast'
 import { ApiClientError } from '@/api/client'
 import { createRequestKey } from '@/lib/requestKey'
+import { showOrderChangeError, useOrderChangeKey } from './useOrderChangeKey'
 import { INVENTORY_STALE_TIME, queryKeys } from '@/lib/queryKeys'
 import { PERMISSIONS } from '@/lib/permission-codes'
-import type { CreateSaleParams, ReserveItemOverride, ReserveSplitRequest, ShipItemRequest } from '@/types/sale'
+import type { CreateSaleParams, ReserveBasis, ReserveItemOverride, ReserveSplitRequest, ShipItemRequest } from '@/types/sale'
 import { captureKitReadOwner } from './useKits'
 import { useKitOperation } from './useKitOperation'
 import { useActiveWorkspaceTab } from './useActiveWorkspaceTab'
 import { commercialReadConfig } from '@/api/sale-commercial'
 import { useAuthStore } from '@/store/authStore'
+import { useCompanyStore } from '@/store/companyStore'
 import { hasPermission } from '@/lib/permissions'
 import { useOrdinarySaleOperation, type OrdinarySaleBody, type OrdinarySaleKind } from './useOrdinarySaleOperation'
 
 export const useSaleList   = (params: object, summary = false) => useVisibleQuery({ queryKey: queryKeys.sale.list(params, summary), queryFn: ({ signal }) => getSaleListApi(params, summary, signal) })
-export const useSaleDetail = (id: number, visible = true) => useWarehouseHandoffQuery({ queryKey: queryKeys.sale.detail(id), queryFn: () => getSaleDetailApi(id), enabled: !!id }, visible)
+export function useSaleDetail(id: number, visible = true) {
+  const qc = useQueryClient()
+  const companyId = useCompanyStore(s => s.companyId)
+  const canViewInvoices = useAuthStore(s => hasPermission(s.user?.permissions, PERMISSIONS.INVOICE_VIEW, s.user?.roleId))
+  useEffect(() => {
+    if (!canViewInvoices) qc.removeQueries({ queryKey: ['sale', id, 'company'] })
+  }, [canViewInvoices, id, qc])
+  const query = useWarehouseHandoffQuery({
+    queryKey: queryKeys.sale.scopedDetail(id, companyId, canViewInvoices),
+    queryFn: async ({ signal }) => {
+      const order = canViewInvoices ? await getSaleDetailApi(id, { signal, _companyScopeId: companyId }) : await getSaleDetailApi(id)
+      return canViewInvoices || !order?.invoices?.length ? order : { ...order, invoices: [] }
+    },
+    enabled: !!id,
+  }, visible)
+  // 范围收窄后的刷新拒绝不能继续暴露旧单。临时离线仍保留原销售查看体验。
+  const reason = query.error ?? query.failureReason
+  if (reason && typeof reason === 'object' && 'status' in reason && [401, 403, 404].includes(Number(reason.status))) return { ...query, data: undefined }
+  if (!canViewInvoices && query.data?.invoices?.length) return { ...query, data: { ...query.data, invoices: [] } }
+  return query
+}
 // 占库分仓弹窗打开时才拉取，避免为每个草稿行都请求一次；ATP/可用量属强实时数据，staleTime 固定 0
 export const useSaleReservePreview = (id: number, enabled: boolean) =>
   useQuery({ queryKey: queryKeys.sale.reservePreview(id), queryFn: () => getSaleReservePreviewApi(id), enabled: enabled && !!id, staleTime: INVENTORY_STALE_TIME })
@@ -38,38 +60,92 @@ export const useCreateSale = () => {
   })
 }
 
-type ReserveVariables = {id:number;items?:ReserveItemOverride[];splits?:ReserveSplitRequest[]}
-type ReleaseVariables = {id:number;items?:ReserveItemOverride[]}
+type ReserveVariables = {id:number;basis?:ReserveBasis;items?:ReserveItemOverride[];splits?:ReserveSplitRequest[]}
+type ReleaseVariables = {id:number;basis?:ReserveBasis;items?:ReserveItemOverride[]}
 type ShipVariables = {id:number;items?:ShipItemRequest[]}
 const ordinaryEvents = {reserve:'sale_reserve',release:'sale_reserve',ship:'sale_ship'} as const
 const ordinaryMessages = {reserve:'库存已占用',release:'库存已释放',ship:'已发起出库'} as const
-function useOrdinaryMutation<P extends {id:number}>(saleId:number | null | undefined, kind:OrdinarySaleKind, body:(v:P)=>OrdinarySaleBody, onError?:(e:unknown,v:P)=>void) {
-  const invalidate=useInvalidate(), active=useActiveWorkspaceTab(), write=useOrdinarySaleOperation(saleId ?? 0,active)
-  const mutation=useMutation({
-    mutationFn:async(v:P)=>{if(v.id!==saleId)throw Error('当前订单已变化，请回原单核对');return (await write.run(kind,body(v))).data},
-    onSuccess:()=>{invalidate(ordinaryEvents[kind]);toast.success(ordinaryMessages[kind])},
-    onError:(e:unknown,v:P)=>{if(onError)onError(e,v);else toast.error(e instanceof Error?e.message:'原操作结果待确认，请查询')},
-  })
-  async function recover(retry:boolean){const answer=await(retry?write.retry():write.queryOriginal());if(answer.status==='success' && 'query' in answer){invalidate(ordinaryEvents[answer.query.kind]);toast.success('原操作已确认成功，请核对原订单')}return answer}
-  return {...mutation,recovery:{...write,queryOriginal:()=>recover(false),retry:()=>recover(true)}}
+function useSaleWriter(saleId?: number | null) {
+  const invalidate = useInvalidate()
+  const active = useActiveWorkspaceTab()
+  const write = useOrdinarySaleOperation(saleId ?? 0, active)
+  async function recover(retry: boolean) {
+    const answer = await (retry ? write.retry() : write.queryOriginal())
+    if (answer.status === 'success' && 'query' in answer) {
+      invalidate(ordinaryEvents[answer.query.kind])
+      toast.success('原操作已确认成功，请核对原订单')
+    }
+    return answer
+  }
+  return {
+    saleId, invalidate,
+    recovery: { ...write, queryOriginal: () => recover(false), retry: () => recover(true) },
+  }
 }
-// 超额仅能走申请审批；保留原请求结果恢复，不提供直接授权重试。
-export const useReserveSale = (saleId?:number | null) => useOrdinaryMutation<ReserveVariables>(saleId,'reserve',v=>({...(v.items?.length?{items:v.items}:{}),...(v.splits?.length?{splits:v.splits}:{})}),e=>{
-  if(e instanceof ApiClientError && e.code==='STOCK_SHORTAGE')return
-  if(e instanceof ApiClientError && e.code==='CREDIT_LIMIT_EXCEEDED'){
-    toast.error('客户授信额度不足，请在超额放行申请中提交审批，批准后再占库')
-    return
-  }
-  toast.error(e instanceof Error?e.message:'占库结果待确认，请查询原操作')
-})
-export const useReleaseSale = (saleId?:number | null) => useOrdinaryMutation<ReleaseVariables>(saleId,'release',v=>v.items?.length?{items:v.items}:{})
-export const useShipSale = (saleId?:number | null) => useOrdinaryMutation<ShipVariables>(saleId,'ship',v=>v.items?.length?{items:v.items}:{},e=>{
-  if(e instanceof ApiClientError && e.code==='CREDIT_LIMIT_EXCEEDED'){
-    toast.error(e.message || '客户授信额度不足，无法发送库房。请先收款或在超额放行申请中提交审批，批准后再发送库房')
-    return
-  }
-  toast.error(e instanceof Error?e.message:'发起出库结果待确认，请查询原操作')
-})
+
+type SaleWriter = ReturnType<typeof useSaleWriter>
+
+function useOrdinaryMutation<P extends { id: number }>(
+  { saleId, invalidate, recovery }: SaleWriter,
+  kind: OrdinarySaleKind,
+  body: (v: P) => OrdinarySaleBody,
+  onError?: (e: unknown, v: P) => void,
+) {
+  const mutation = useMutation({
+    mutationFn: async (v: P) => {
+      if (v.id !== saleId) throw Error('当前订单已变化，请回原单核对')
+      return (await recovery.run(kind, body(v))).data
+    },
+    onSuccess: () => {
+      invalidate(ordinaryEvents[kind])
+      toast.success(ordinaryMessages[kind])
+    },
+    onError: (e: unknown, v: P) => {
+      if (onError) onError(e, v)
+      else toast.error(e instanceof Error ? e.message : '原操作结果待确认，请查询')
+    },
+  })
+  return { ...mutation, recovery }
+}
+
+function useReleaseMutation(writer: SaleWriter) {
+  return useOrdinaryMutation<ReleaseVariables>(writer, 'release', v => ({
+    ...(v.items?.length ? { items: v.items } : {}),
+    ...v.basis,
+  }))
+}
+
+export function useSaleAllocation(saleId: number) {
+  // 先释放后占库的两步共用同一订单的待确认记录，仍然分别生成请求键。
+  const writer = useSaleWriter(saleId)
+  const release = useReleaseMutation(writer)
+  const reserve = useOrdinaryMutation<ReserveVariables>(writer, 'reserve', v => ({
+    ...(v.items?.length ? { items: v.items } : {}),
+    ...(v.splits?.length ? { splits: v.splits } : {}),
+    ...v.basis,
+  }), e => {
+    if (e instanceof ApiClientError && e.code === 'STOCK_SHORTAGE') return
+    if (e instanceof ApiClientError && e.code === 'CREDIT_LIMIT_EXCEEDED') {
+      toast.error('客户授信额度不足，请在超额放行申请中提交审批，批准后再占库')
+      return
+    }
+    toast.error(e instanceof Error ? e.message : '占库结果待确认，请查询原操作')
+  })
+  return { reserve, release }
+}
+
+export const useReleaseSale = (saleId?: number | null) => useReleaseMutation(useSaleWriter(saleId))
+
+export function useShipSale(saleId?: number | null) {
+  const writer = useSaleWriter(saleId)
+  return useOrdinaryMutation<ShipVariables>(writer, 'ship', v => v.items?.length ? { items: v.items } : {}, e => {
+    if (e instanceof ApiClientError && e.code === 'CREDIT_LIMIT_EXCEEDED') {
+      toast.error(e.message || '客户授信额度不足，无法发送库房。请先收款或在超额放行申请中提交审批，批准后再发送库房')
+      return
+    }
+    toast.error(e instanceof Error ? e.message : '发起出库结果待确认，请查询原操作')
+  })
+}
 
 export const useCancelSale = (scope?: string) => {
   const invalidate = useInvalidate()
@@ -127,19 +203,19 @@ export const useUpdateSaleDeliveryInfo = (saleId?: number | null) => {
 
 export const useUpdateSaleUrgent = (saleId?: number | null) => {
   const invalidate = useInvalidate()
+  const submit = useOrderChangeKey('sale-urgent')
+  const scope = `${useId()}:${saleId}`
   return useMutation({
     mutationFn: (isUrgent: boolean) => {
       if (!saleId) throw new Error('销售单无效')
-      return updateSaleUrgentApi(saleId, isUrgent)
+      return submit(saleId, [isUrgent], key => updateSaleUrgentApi(saleId, isUrgent, key))
     },
     onSuccess: (res) => {
       invalidate('sale_update')
       const suffix = res?.syncedTaskCount ? `（已同步 ${res.syncedTaskCount} 个进行中仓库任务）` : ''
-      toast.success(`${res?.isUrgent ? '已设为加急订单' : '已取消加急'}${suffix}`)
+      toast.success(`${res?.isUrgent ? '设置加急' : '取消加急'}已确认${suffix}`, undefined, scope)
     },
-    onError: (e: unknown) => {
-      toast.error(e instanceof Error ? e.message : '修改加急状态失败')
-    },
+    onError: (error) => showOrderChangeError(error, '修改加急状态', scope),
   })
 }
 

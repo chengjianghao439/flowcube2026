@@ -69,7 +69,7 @@ async function stock(req, res, next) {
     }
     const result = await svc.getStock({
       productIds,
-      page: +req.query.page||1, pageSize: +req.query.pageSize||20,
+      ...require('../../utils/pagination').listPagination(req.query),
       keyword: req.query.keyword||'',
       warehouseId: req.query.warehouseId ? +req.query.warehouseId : null,
       scopeWarehouseIds: req.user?.warehouseIds ?? null,
@@ -81,7 +81,7 @@ async function stock(req, res, next) {
 async function logs(req, res, next) {
   try {
     const result = await svc.getLogs({
-      page: +req.query.page||1, pageSize: +req.query.pageSize||20,
+      ...require('../../utils/pagination').listPagination(req.query),
       type: req.query.type ? +req.query.type : null,
       productId: req.query.productId ? +req.query.productId : null,
       warehouseId: req.query.warehouseId ? +req.query.warehouseId : null,
@@ -141,8 +141,7 @@ async function containerLogs(req, res, next) {
 async function overview(req, res, next) {
   try {
     const result = await svc.getOverview({
-      page:        +req.query.page        || 1,
-      pageSize:    +req.query.pageSize    || 20,
+      ...require('../../utils/pagination').listPagination(req.query),
       keyword:      req.query.keyword     || '',
       warehouseId:  req.query.warehouseId ? +req.query.warehouseId : null,
       categoryId:   req.query.categoryId  ? +req.query.categoryId  : null,
@@ -346,8 +345,7 @@ async function replenishment(req, res, next) {
     const mode = req.query.mode === 'unified' ? 'unified' : 'replenishment'
     const source = ['all', 'replenishment', 'forecast'].includes(req.query.source) ? req.query.source : 'all'
     const result = await svc.getReplenishment({
-      page:           +req.query.page     || 1,
-      pageSize:       +req.query.pageSize || 20,
+      ...require('../../utils/pagination').listPagination(req.query),
       keyword:         req.query.keyword  || '',
       productId:       req.query.productId   ? +req.query.productId   : null,
       warehouseId:     req.query.warehouseId ? +req.query.warehouseId : null,
@@ -382,8 +380,7 @@ async function saveStockPolicies(req, res, next) {
 async function inventoryAging(req, res, next) {
   try {
     const result = await aging.getInventoryAging({
-      page: +req.query.page || 1,
-      pageSize: +req.query.pageSize || 20,
+      ...require('../../utils/pagination').listPagination(req.query),
       keyword: req.query.keyword || '',
       warehouseId: req.query.warehouseId ? +req.query.warehouseId : null,
       staleDays: req.query.staleDays ? +req.query.staleDays : 90,

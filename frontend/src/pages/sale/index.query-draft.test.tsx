@@ -64,7 +64,7 @@ function button(label: string, scope: ParentNode = host) {
   expect(found, `缺少按钮 ${label}`).toBeTruthy(); return found!
 }
 async function click(label: string, scope: ParentNode = host) { await act(async () => button(label, scope).click()) }
-const keyword = () => dialog().querySelector<HTMLInputElement>('input[placeholder="销售单号…"]')!
+const keyword = () => dialog().querySelector<HTMLInputElement>('input[placeholder="输入单号或客户名称"]')!
 const dates = () => [...dialog().querySelectorAll<HTMLInputElement>('input[placeholder="yyyy-mm-dd"]')]
 function field(label: string) { return [...dialog().querySelectorAll('label')].find(node => node.firstElementChild?.textContent === label)! }
 const selected = (label: string) => field(label).querySelector<HTMLButtonElement>('[role="combobox"]')!

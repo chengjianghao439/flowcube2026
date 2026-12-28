@@ -6,6 +6,7 @@ import { Input } from '@/components/ui/input'
 import { SoftStatusLabel } from '@/components/shared/StatusBadge'
 import {
   getErpStockInitBatchesApi,
+  cancelStockInitBatchApi,
   approveStockInitBatchApi,
   rejectStockInitBatchApi,
   revokeStockInitApprovalApi,
@@ -21,10 +22,35 @@ interface Props {
   onClose: () => void
 }
 
+function CancelDeletedBatch({ batch, busy, onConfirm }: {
+  batch: StockInitBatch
+  busy: boolean
+  onConfirm: () => void
+}) {
+  const [confirming, setConfirming] = useState(false)
+  if (!confirming) {
+    return <Button size="sm" variant="outline" disabled={busy} onClick={() => setConfirming(true)}>取消批次</Button>
+  }
+  return (
+    <div className="w-full space-y-2 rounded-md border border-destructive/30 bg-destructive/5 p-3">
+      <p className="text-sm [overflow-wrap:anywhere]">
+        确认取消 {batch.warehouseName} 的期初批次 {batch.batchNo}？取消后，本批新建的待上架条码将作废，已有库存不变。此操作无法撤销。
+      </p>
+      <div className="flex flex-wrap justify-end gap-2">
+        <Button size="sm" variant="outline" disabled={busy} onClick={() => setConfirming(false)}>保留批次</Button>
+        <Button size="sm" variant="destructive" disabled={busy} onClick={() => { setConfirming(false); onConfirm() }}>
+          确认取消批次
+        </Button>
+      </div>
+    </div>
+  )
+}
+
 export function StockInitApprovalDialog({ open, onClose }: Props) {
   const qc = useQueryClient()
   const { can } = usePermission()
   const canApprove = can(PERMISSIONS.STOCK_INIT_APPROVE)
+  const canCancel = canApprove || can(PERMISSIONS.IMPORT_STOCK_EXECUTE)
   const [busyId, setBusyId] = useState<number | null>(null)
   const [actionMode, setActionMode] = useState<{ batchId: number; kind: 'reject' | 'revoke' } | null>(null)
   const [reasonInput, setReasonInput] = useState('')
@@ -37,8 +63,22 @@ export function StockInitApprovalDialog({ open, onClose }: Props) {
 
   const batches: StockInitBatch[] = query.data ?? []
 
+  async function handleCancel(batch: StockInitBatch) {
+    if (!canCancel || !batch.warehouseDeleted || busyId !== null || query.isError || query.isFetching) return
+    setBusyId(batch.id)
+    try {
+      await cancelStockInitBatchApi(batch.id)
+      toast.success(`期初批次 ${batch.batchNo} 已取消`)
+    } catch (e) {
+      toast.error(`${(e as Error)?.message || '未收到取消结果'}，请核对批次状态`)
+    } finally {
+      await query.refetch()
+      setBusyId(null)
+    }
+  }
+
   async function handleApprove(batch: StockInitBatch) {
-    if (!canApprove) return
+    if (!canApprove || batch.warehouseDeleted) return
     setBusyId(batch.id)
     try {
       await approveStockInitBatchApi(batch.id)
@@ -55,7 +95,7 @@ export function StockInitApprovalDialog({ open, onClose }: Props) {
   }
 
   async function handleRejectOrRevoke(batch: StockInitBatch, kind: 'reject' | 'revoke') {
-    if (!canApprove) return
+    if (!canApprove || batch.warehouseDeleted) return
     const reason = reasonInput.trim()
     if (kind === 'reject' && !reason) {
       toast.error('请填写驳回重核原因')
@@ -86,7 +126,7 @@ export function StockInitApprovalDialog({ open, onClose }: Props) {
         <DialogHeader>
           <DialogTitle>期初核实批次确认</DialogTitle>
           <DialogDescription>
-            审核 PDA 逐箱核实、单箱数量变动与缺失/建标差异；ERP 确认通过后仅授权本仓 PDA 执行落账，本操作不直接修改库存。
+            核对实盘数量、缺失箱和新建条码。ERP 批准后，由本仓 PDA 执行落账。
           </DialogDescription>
         </DialogHeader>
 
@@ -106,7 +146,7 @@ export function StockInitApprovalDialog({ open, onClose }: Props) {
             const isPendingApproval = batch.status === 5
             const isApprovedWaitingPda = batch.status === 6
             const hasAnyDrift = batch.items.some(it => (it.driftedBoxes?.length ?? 0) > 0)
-            const activeAction = actionMode?.batchId === batch.id ? actionMode.kind : null
+            const activeAction = !batch.warehouseDeleted && canApprove && actionMode?.batchId === batch.id ? actionMode.kind : null
             return (
               <div key={batch.id} className="rounded-lg border border-border p-4 space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -118,12 +158,24 @@ export function StockInitApprovalDialog({ open, onClose }: Props) {
                       tone={isPendingApproval ? 'warning' : (isApprovedWaitingPda ? 'success' : 'info')}
                     />
                   </div>
-                  {canApprove && isPendingApproval && (
+                  {batch.warehouseDeleted && (
+                    <div className="flex w-full flex-wrap items-center justify-between gap-2">
+                      <p className="text-sm text-warning-ink">仓库已删除，批次不能继续办理。</p>
+                      {open && canCancel && !query.isError && [1, 2, 5, 6].includes(batch.status) && (
+                        <CancelDeletedBatch
+                          batch={batch}
+                          busy={busyId !== null || query.isFetching}
+                          onConfirm={() => { void handleCancel(batch) }}
+                        />
+                      )}
+                    </div>
+                  )}
+                  {!batch.warehouseDeleted && canApprove && isPendingApproval && (
                     <div className="flex items-center gap-2">
                       <Button
                         size="sm"
                         variant="outline"
-                        disabled={busyId === batch.id}
+                        disabled={busyId !== null}
                         onClick={() => {
                           setActionMode(activeAction === 'reject' ? null : { batchId: batch.id, kind: 'reject' })
                           setReasonInput('')
@@ -133,18 +185,18 @@ export function StockInitApprovalDialog({ open, onClose }: Props) {
                       </Button>
                       <Button
                         size="sm"
-                        disabled={busyId === batch.id}
+                        disabled={busyId !== null}
                         onClick={() => { void handleApprove(batch) }}
                       >
                         {busyId === batch.id ? '处理中…' : '确认通过'}
                       </Button>
                     </div>
                   )}
-                  {canApprove && isApprovedWaitingPda && (
+                  {!batch.warehouseDeleted && canApprove && isApprovedWaitingPda && (
                     <Button
                       size="sm"
                       variant="outline"
-                      disabled={busyId === batch.id}
+                      disabled={busyId !== null}
                       onClick={() => {
                         setActionMode(activeAction === 'revoke' ? null : { batchId: batch.id, kind: 'revoke' })
                         setReasonInput(hasAnyDrift ? '原箱在批准后发生拆箱或数量变动，撤回批准退回 PDA 重核' : '')
@@ -155,7 +207,7 @@ export function StockInitApprovalDialog({ open, onClose }: Props) {
                   )}
                 </div>
 
-                {isApprovedWaitingPda && hasAnyDrift && (
+                {!batch.warehouseDeleted && isApprovedWaitingPda && hasAnyDrift && (
                   <div className="rounded-md border border-warning/40 bg-warning/10 px-3 py-2 text-xs text-warning-ink">
                     检测到本批次已有原箱在批准后发生拆箱、扣减或移出，PDA 直接落账将被拦截；请点击「撤回批准并退回重核」，保留原核实记录并让仓员复扫变动箱。
                   </div>
@@ -172,7 +224,7 @@ export function StockInitApprovalDialog({ open, onClose }: Props) {
                     <Button
                       size="sm"
                       variant="destructive"
-                      disabled={busyId === batch.id}
+                      disabled={busyId !== null}
                       onClick={() => { void handleRejectOrRevoke(batch, activeAction) }}
                     >
                       {activeAction === 'reject' ? '提交驳回' : '确认撤回并退回重核'}

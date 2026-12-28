@@ -10,7 +10,7 @@ const { queryTaskDirectWaybillSummary } = require('../logistics/logistics.direct
 const { fmt, optionalTaskDetailQuery } = require('./warehouse-tasks.helpers')
 
 async function findAll({ page=1, pageSize=20, keyword='', status=null, warehouseId=null, scopeWarehouseIds=null }) {
-  const { pageSize: ps, offset } = normalizePagination({ page, pageSize })
+  const { page: currentPage, pageSize: ps, offset } = normalizePagination({ page, pageSize })
   const conds = ['deleted_at IS NULL']
   const params = []
   if (keyword) {
@@ -80,7 +80,7 @@ async function findAll({ page=1, pageSize=20, keyword='', status=null, warehouse
         ...agg,
       }
     }),
-    pagination: { page, pageSize: ps, total },
+    pagination: { page: currentPage, pageSize: ps, total },
   }
 }
 

@@ -19,7 +19,7 @@ function narrowWarehouseScope(scopeWarehouseIds, requestedWarehouseId) {
 }
 
 async function findAll({ page=1, pageSize=20, keyword='', status=null, warehouseId=null, scopeWarehouseIds=null }) {
-  const { pageSize: ps, offset } = normalizePagination({ page, pageSize }), like=`%${keyword}%`
+  const { page: currentPage, pageSize: ps, offset } = normalizePagination({ page, pageSize }), like=`%${keyword}%`
   const hasStatus = status !== null && status !== undefined && status !== '' && Number.isFinite(Number(status))
   let cond=hasStatus?'AND status=?':''
   const effectiveScope = narrowWarehouseScope(scopeWarehouseIds, warehouseId)
@@ -31,7 +31,7 @@ async function findAll({ page=1, pageSize=20, keyword='', status=null, warehouse
   const cntExtra=base
   const [rows] = await pool.query(`SELECT * FROM inventory_checks WHERE deleted_at IS NULL AND (check_no LIKE ? OR warehouse_name LIKE ?) ${cond} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`,extra)
   const [[{total}]] = await pool.query(`SELECT COUNT(*) AS total FROM inventory_checks WHERE deleted_at IS NULL AND (check_no LIKE ? OR warehouse_name LIKE ?) ${cond}`,cntExtra)
-  return { list:rows.map(fmt), pagination:{page,pageSize:ps,total} }
+  return { list:rows.map(fmt), pagination: { page: currentPage, pageSize: ps, total } }
 }
 
 async function findById(id, scopeWarehouseIds = null) {

@@ -51,7 +51,7 @@ export default function PrintRequestDetails({ job, hasNewerJob, allowReprint }: 
         </div>)}
         {job.errorMessage && <div className="min-w-0 space-y-0.5 sm:col-span-2">
           <dt className="text-xs text-muted-foreground">错误</dt>
-          <dd className="whitespace-pre-wrap text-destructive-ink [overflow-wrap:anywhere]">{formatPrintIssue(job.errorMessage)}</dd>
+          <dd className="whitespace-pre-wrap text-destructive-ink [overflow-wrap:anywhere]">{formatPrintIssue(job.errorMessage, job.statusKey)}</dd>
         </div>}
       </dl>
       <p className="border-t pt-3 text-xs leading-5 text-muted-foreground">

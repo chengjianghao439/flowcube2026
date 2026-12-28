@@ -4,7 +4,7 @@ import { qty as formatQty } from '@/lib/format'
  * PDA 调拨 · 调入仓扫码入库 — 路由 /pda/transfer-in/:id
  * 两步：扫在途库存条码 → 扫目标库位 → POST /transfer/:id/scan-in（容器落库位、翻在库）。
  */
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import { ArrowDownToLine, ArrowRight, CircleAlert, CircleCheck, Hourglass, MapPin } from 'lucide-react'
 import { roundQuantity } from '@/lib/qtyStep'
 import { useNavigate, useParams } from 'react-router-dom'
@@ -52,6 +52,7 @@ export default function PdaTransferInPage() {
 
   // 两步扫码：先扫容器，再扫库位
   const [pendingContainer, setPendingContainer] = useState<string | null>(null)
+  const discrepancyFormId = useId()
   const [discFormOpen, setDiscFormOpen] = useState(false)
   const [discReason, setDiscReason] = useState('')
   const [discResponsibleWhId, setDiscResponsibleWhId] = useState<number | null>(null)
@@ -81,7 +82,11 @@ export default function PdaTransferInPage() {
       }
       return scanInTransferApi(body.transferId, body.containerBarcode, body.locationId, key, config).then(r => r!)
     },
-    onConfirmed: async () => {
+    onConfirmed: async (data, { recovered }) => {
+      if (recovered && mounted.current && currentTransferId.current === data.transferId &&
+        currentOrderId.current === data.transferId && inboundEditOwnerCurrent(scanOwner)) {
+        ok(`已确认入库 ${data.containerBarcode}`, 2500)
+      }
       await qc.invalidateQueries({ queryKey: ['pda-transfer', transferId] })
       await qc.invalidateQueries({ queryKey: ['pda-transfers'] })
     },
@@ -216,7 +221,7 @@ export default function PdaTransferInPage() {
               void scanAction.confirmPending().then((status) => {
                 if (!status) return
                 if (status.status === 'pending') warn(status.message || '系统还未确认结果，请稍后再查')
-                if (status.status === 'not_found') warn(status.message || '未找到上次入库记录；请刷新后再决定是否重扫')
+                if (status.status === 'not_found') warn('暂未查到上次入库结果，请保留原记录，勿重复扫码')
                 if (status.status === 'failed') err(status.message || '上次入库未成功，请检查后重试')
               })
             }}
@@ -286,7 +291,7 @@ export default function PdaTransferInPage() {
         onBack={() => navigate('/pda/transfer')}
         right={<PdaRefreshButton loading={isFetching} onRefresh={() => refetch()} />}
       />
-      <PdaFlash flash={flash} />
+      <PdaFlash flash={flash?.type === 'warn' && scanAction.phase === 'failed' ? null : flash} />
 
       {canExecuteTransfer && <PdaFlowSteps steps={TRANSFER_IN_STEPS} currentId={currentContainer ? 'location' : 'container'} />}
 
@@ -412,14 +417,16 @@ export default function PdaTransferInPage() {
                 </div>
                 <button
                   type="button"
+                  aria-expanded={discFormOpen}
+                  aria-controls={discFormOpen ? discrepancyFormId : undefined}
                   onClick={() => setDiscFormOpen(v => !v)}
-                  className="shrink-0 rounded-xl border border-border px-3 py-1.5 text-xs font-medium text-foreground"
+                  className="min-h-11 shrink-0 rounded-xl border border-border px-3 py-1.5 text-xs font-medium text-foreground"
                 >
                   {discFormOpen ? '收起' : '登记差异'}
                 </button>
               </div>
               {discFormOpen && (
-                <div className="space-y-2 pt-1 border-t border-border">
+                <div id={discrepancyFormId} className="space-y-2 pt-1 border-t border-border">
                   <div className="text-[11px] text-muted-foreground break-all">
                     未入库在途条码：{order.inTransitContainers?.map(c => `${c.barcode}×${c.qty}`).join('、')}
                   </div>
@@ -427,7 +434,7 @@ export default function PdaTransferInPage() {
                     aria-label="责任仓库"
                     value={discResponsibleWhId ?? ''}
                     onChange={e => setDiscResponsibleWhId(e.target.value ? Number(e.target.value) : null)}
-                    className="w-full min-h-10 rounded-xl border border-input bg-background px-3 text-xs"
+                    className="w-full min-h-11 rounded-xl border border-input bg-background px-3 text-xs"
                   >
                     <option value="">责任仓库（可选）</option>
                     <option value={order.fromWarehouseId}>调出仓：{order.fromWarehouseName}</option>
@@ -436,6 +443,8 @@ export default function PdaTransferInPage() {
                   <textarea
                     rows={2}
                     maxLength={300}
+                    aria-label="差异原因"
+                    required
                     placeholder="填写差异/损耗原因（必填，提交 ERP 审批）"
                     value={discReason}
                     onChange={e => setDiscReason(e.target.value)}
@@ -445,7 +454,7 @@ export default function PdaTransferInPage() {
                     type="button"
                     disabled={reportDiscMut.isPending || !discReason.trim()}
                     onClick={() => reportDiscMut.mutate()}
-                    className="w-full min-h-10 rounded-xl bg-primary px-4 text-xs font-semibold text-primary-foreground disabled:opacity-50"
+                    className="w-full min-h-11 rounded-xl bg-primary px-4 text-xs font-semibold text-primary-foreground disabled:opacity-50"
                   >
                     {reportDiscMut.isPending ? '提交中…' : '提交到货差异待 ERP 审批'}
                   </button>
@@ -459,6 +468,8 @@ export default function PdaTransferInPage() {
       {canExecuteTransfer ? (
         <PdaBottomBar>
           <PdaScanner
+            key={transferId}
+            resolution={scanAction.recoveryResolution}
             onScan={handleScan}
             placeholder={order.discrepancyStatus ? '差异审批中，暂停扫码入库' : currentContainer ? '扫描目标库位条码' : '扫描在途库存条码'}
             disabled={Boolean(order.discrepancyStatus) || submitMut.isPending || scanAction.submitBlocked || isError || order.id !== transferId || !inboundEditOwnerCurrent(scanOwner)}

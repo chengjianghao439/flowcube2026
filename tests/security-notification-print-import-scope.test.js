@@ -25,7 +25,7 @@ function loader(overrides) {
   }
   return load
 }
-function notificationFixture() {
+function notificationFixture({ stockAlerts = false } = {}) {
   const calls = []
   const aliases = ['failedPrintJobs', 'inboundPrintFailures', 'overdueInboundPutaway', 'outboundPrintFailures', 'staleWavePicking', 'staleWaveSorting', 'logisticsPrintFailures']
   const pool = { async query(sql, params = []) {
@@ -34,6 +34,7 @@ function notificationFixture() {
     const scope = params.find(Array.isArray)
     const visible = /AND 1=0/.test(sql) ? [] : /warehouse_id IN \(\?\)/.test(sql) ? [22, 11].filter(id => scope.includes(id)) : [22, 11]
     if (aliases.includes(alias)) return [[{ [alias]: visible.length }]]
+    if (stockAlerts && alias === 'staleCount') return [[{ staleCount: 3 }]]
     if (/AS taskId/.test(sql)) return [visible.map(id => ({ taskId: id * 10 }))]
     if (/AS waveId/.test(sql)) return [visible.map(id => ({ waveId: id * 10, waveNo: 'SYNTHETIC-' + id }))]
     if (alias === 'pendingTransfer') {
@@ -47,6 +48,7 @@ function notificationFixture() {
     [path.join(backend, 'config/db.js'), { pool }],
     [path.join(backend, 'utils/inboundThresholds.js'), { getInboundClosureThresholds: async () => ({ printTimeoutMinutes: 10, putawayTimeoutHours: 24 }) }],
     [path.join(backend, 'engine/containerEngine.js'), { CONTAINER_STATUS: { PENDING_PUTAWAY: 4 } }],
+    ...(stockAlerts ? [[path.join(backend, 'utils/supplyDemandProjection.js'), { countLowStockWithInTransit: async () => 2 }]] : []),
   ]))
   return { calls, aliases, build: load(path.join(backend, 'modules/notifications/notifications.service.js')).buildNotifications }
 }
@@ -62,16 +64,39 @@ for (const [label, scope, expected, target] of [['A仓', [11], 1, 110], ['B仓',
     }
     assert.equal(result.counts.unpaidPayable, 7); assert.equal(result.counts.overdueReceivable, 7)
     assert.equal(result.counts.pendingTransfer, scope?.length === 0 ? 0 : 1)
-    for (const q of f.calls.filter(q => /COUNT\(\*\) AS (inboundPrintFailures|overdueInboundPutaway|outboundPrintFailures|staleWavePicking|staleWaveSorting)/.test(q.sql))) {
-      const table = q.sql.match(/FROM (\w+)(?:\s+j)?/)[1]
-      const targetQ = f.calls.find(r => r !== q && r.sql.includes('FROM ' + table) && /AS (taskId|waveId)/.test(r.sql) && (table !== 'print_jobs' || r.sql.includes(q.sql.includes("'inventory_container'") ? "'inventory_container'" : "'package'")))
-      assert.ok(targetQ, table)
-      const authorization = sql => sql.match(/AND (?:(?:j\.)?warehouse_id IN \(\?\)|1=0)/)?.[0] ?? ''
-      assert.equal(authorization(q.sql), authorization(targetQ.sql), 'COUNT/target must share warehouse authorization; original target-link predicates stay intact')
+    // 排除同一来源后续成功的子查询也含 'package'。要按主查询、来源和状态唯一配对。
+    const sources = {
+      inboundPrintFailures: /FROM print_jobs j\s+INNER JOIN inventory_containers c[^\n]+j\.ref_type = 'inventory_container'/,
+      overdueInboundPutaway: /FROM inventory_containers c\s+INNER JOIN inbound_tasks t/,
+      outboundPrintFailures: /FROM print_jobs j\s+INNER JOIN packages p[^\n]+j\.ref_type = 'package'/,
+      staleWavePicking: /FROM picking_waves\s+WHERE status = 2/,
+      staleWaveSorting: /FROM picking_waves\s+WHERE status = 3/,
+    }
+    for (const [alias, source] of Object.entries(sources)) {
+      const counts = f.calls.filter(r => r.sql.includes('COUNT(*) AS ' + alias) && source.test(r.sql))
+      const targets = f.calls.filter(r => /AS (taskId|waveId)/.test(r.sql) && source.test(r.sql))
+      assert.equal(counts.length, 1, alias)
+      assert.equal(targets.length, 1, alias)
+      const [q] = counts, [targetQ] = targets
+      const authorization = sql => sql.match(/AND (?:(?:\w+\.)?warehouse_id IN \(\?\)|1=0)/g) || []
+      assert.deepEqual(authorization(q.sql), authorization(targetQ.sql), 'COUNT/target must share warehouse authorization; original target-link predicates stay intact')
       assert.deepEqual(q.params, targetQ.params)
     }
   })
 }
+test('通知按实际岗位取数，只给具有目的页权限的用户报表或批次链接', async () => {
+  const { PERMISSIONS: P } = require('../backend/src/constants/permissions')
+  for (const extras of [[], [P.PICKING_WAVE_VIEW, P.REPORT_VIEW]]) {
+    const f = notificationFixture({ stockAlerts: true })
+    const result = await f.build([11], null, { roleId: 2, permissions: [P.INBOUND_ORDER_VIEW, P.INVENTORY_VIEW, P.PRINT_JOB_VIEW, ...extras] })
+    const link = code => result.items.find(item => item.code === code)?.path
+    assert.ok(f.calls.some(q => q.sql.includes('AS pendingInbound')))
+    assert.ok(f.calls.some(q => q.sql.includes('AS overdueInboundPutaway') && q.sql.includes('transfer_order_id IS NULL')))
+    assert.equal(link('OUTBOUND_PRINT_FAILED'), extras.length ? '/picking-waves?waveId=110&focus=print-closure' : '/settings/barcode-print-query?category=outbound&status=failed')
+    assert.equal(link('LOW_STOCK'), extras.length ? '/reports/replenishment' : '/inventory')
+    assert.equal(link('STALE_STOCK'), extras.length ? '/reports/inventory-aging' : '/inventory')
+  }
+})
 function importFixture() {
   const calls = []
   const pool = { async query(sql, params = []) {
@@ -216,4 +241,145 @@ test('raw拒绝客户端业务/请求人元数据；预算在正文指纹及数�
   for (const body of [{ ...f.body, refId: 9 }, { ...f.body, createdById: 99 }]) await assert.rejects(f.send(body), { statusCode: 400 })
   await assert.rejects(f.send({ ...f.body, content: 'x'.repeat(1024 * 1024 + 1) }), { code: 'PRINT_CONTENT_BUDGET_EXCEEDED' })
   assert.equal(f.state.jobs.size, 0)
+})
+
+// 只在本模块的上下文里启用缓存与合成时钟，不改变测试进程环境。
+function cachedNotifications(target = 'pendingPurchase', failFirst = false) {
+  const ready = Promise.withResolvers(), gate = Promise.withResolvers()
+  let now = 1_700_000_000_000, reads = 0
+  const scopes = []
+  const pool = { async query(sql, params = []) {
+    const alias = sql.match(/COUNT\(\*\) AS (\w+)/)?.[1]
+    if (alias !== target) return alias ? [[{ [alias]: 0 }]] : [[]]
+    const seq = ++reads
+    scopes.push(Array.from(params.find(Array.isArray) || []))
+    if (seq === 1) {
+      ready.resolve()
+      await gate.promise
+      if (failFirst) throw Error('模拟计数失败')
+    }
+    return [[{ [alias]: seq === 1 ? 8 : 3 }]]
+  } }
+  const file = path.join(backend, 'modules/notifications/notifications.service.js')
+  const load = loader(new Map([
+    [path.join(backend, 'config/db.js'), { pool }],
+    [path.join(backend, 'utils/inboundThresholds.js'), { getInboundClosureThresholds: async () => ({ printTimeoutMinutes: 10, putawayTimeoutHours: 24 }) }],
+    [path.join(backend, 'engine/containerEngine.js'), { CONTAINER_STATUS: {} }],
+    [path.join(backend, 'engine/approvalEngine.js'), { countPendingTasks: async (_db, { userId }) => userId }],
+    [path.join(backend, 'utils/supplyDemandProjection.js'), { countLowStockWithInTransit: async () => 0 }],
+  ]))
+  const vm = require('node:vm')
+  const clock = { now: () => now }
+  const cacheModule = { exports: {} }
+  const helper = path.join(backend, 'utils/cachedRead.js')
+  vm.runInNewContext(fs.readFileSync(helper, 'utf8'), { module: cacheModule, Date: clock }, { filename: helper })
+  const context = {
+    module: { exports: {} },
+    require: name => name === '../../utils/cachedRead' ? cacheModule.exports : load(require.resolve(path.resolve(path.dirname(file), name))),
+    process: { env: { NODE_ENV: 'cache-fixture' }, execArgv: [] },
+  }
+  vm.runInNewContext(fs.readFileSync(file, 'utf8'), context, { filename: file })
+  const permitted = target === 'pendingPurchase' ? 'purchase.order.view' : 'inventory.view'
+  const run = async (userId = 72, scope = [6, 7], permissions = [permitted]) => {
+    const result = await context.module.exports.buildNotifications(scope, userId, { roleId: 7, permissions })
+    return result.counts[target]
+  }
+  return { run, scopes, ready: ready.promise, release: gate.resolve, advance: ms => { now += ms }, reads: () => reads }
+}
+
+test('通知并发冷读仅复用同用户、同仓库范围与相同有效权限，不跨空仓和全部仓', async () => {
+  const f = cachedNotifications()
+  const initial = f.run()
+  await f.ready
+  const same = Array.from({ length: 5 }, () => f.run(72, [7, 6]))
+  const isolated = [f.run(73), f.run(72, [6]), f.run(72, []), f.run(72, null), f.run(72, [6, 7], [])]
+  await new Promise(resolve => setImmediate(resolve))
+  f.release()
+  assert.deepEqual(await Promise.all([initial, ...same]), Array(6).fill(8))
+  assert.deepEqual(await Promise.all(isolated), [3, 3, 3, 3, 0])
+  assert.equal(f.reads(), 5)
+  assert.equal(await f.run(), 8)
+  f.advance(30_000)
+  assert.equal(await f.run(), 3)
+  assert.equal(f.reads(), 6)
+})
+
+for (const [target, ttl] of [['pendingPurchase', 30_000], ['staleCount', 300_000]]) {
+  const user = target === 'staleCount' ? 73 : 72
+  test(target + ' 在有效期内合并并发失败、释放占位，后续可重新冷读', async () => {
+    const f = cachedNotifications(target, true)
+    const first = f.run()
+    await f.ready
+    const second = f.run(user, [7, 6])
+    await new Promise(resolve => setImmediate(resolve))
+    f.release()
+    const results = await Promise.allSettled([first, second])
+    assert.deepEqual(results.map(x => x.status), ['rejected', 'rejected'])
+    assert.equal(f.reads(), 1)
+    assert.equal(await f.run(), 3)
+    assert.equal(f.reads(), 2)
+  })
+  for (const expiry of ['到期', '容量清空']) {
+    test(target + ' ' + expiry + '后不等待旧请求，迟到成功或失败均不覆盖新值', async () => {
+      for (const fail of [false, true]) {
+        const f = cachedNotifications(target, fail)
+        const first = f.run()
+        await f.ready
+        if (expiry === '到期') f.advance(ttl)
+        else {
+          const count = target === 'staleCount' ? 105 : 205
+          for (let i = 1; i <= count; i++) await f.run(1000 + i, [1000 + i])
+        }
+        const before = f.reads()
+        const renewed = f.run(user, [7, 6])
+        await new Promise(resolve => setImmediate(resolve))
+        const beforeRelease = f.reads()
+        f.release()
+        if (fail) await assert.rejects(first, /模拟计数失败/)
+        else assert.equal(await first, 8)
+        assert.equal(beforeRelease, before + 1)
+        assert.equal(await renewed, 3)
+        assert.equal(await f.run(target === 'staleCount' ? 74 : 72), 3)
+        assert.equal(f.reads(), beforeRelease)
+      }
+    })
+  }
+}
+
+test('共享读取遇到同步异常也释放占位，进行中与已完成结果共同受容量约束', async () => {
+  const { cachedRead } = require('../backend/src/utils/cachedRead')
+  const cache = new Map()
+  const read = (key, load) => cachedRead(cache, key, 30_000, 2, load)
+  let starts = 0
+  const bad = () => { starts++; throw Error('模拟同步异常') }
+  const rejected = await Promise.allSettled([read('a', bad), read('a', bad)])
+  assert.deepEqual(rejected.map(x => x.status), ['rejected', 'rejected'])
+  assert.equal(starts, 1)
+  assert.equal(cache.size, 0)
+  assert.equal(await read('a', () => 3), 3)
+  const held = Promise.withResolvers()
+  const pending = read('b', () => held.promise)
+  assert.equal(cache.size, 2)
+  assert.equal(await read('c', () => 5), 5)
+  assert.ok(cache.size <= 2)
+  assert.equal(cache.has('b'), false)
+  const renewed = read('b', () => 6)
+  held.resolve(4)
+  assert.equal(await pending, 4)
+  assert.equal(await renewed, 6)
+  assert.equal(await read('b', () => 7), 6)
+  assert.ok(cache.size <= 2)
+})
+
+test('通知查询参数与缓存键使用同一份仓库范围快照', async () => {
+  const f = cachedNotifications()
+  const scope = [6]
+  const pending = f.run(72, scope)
+  scope.push(7)
+  await f.ready
+  f.release()
+  await pending
+  assert.deepEqual(f.scopes, [[6]])
+  assert.equal(await f.run(72, [6]), 8)
+  assert.equal(await f.run(72, scope), 3)
 })

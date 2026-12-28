@@ -1,6 +1,7 @@
 const { beginManualStockRequest } = require('./manual-stock-request')
 const { pool } = require('../../config/db')
 const { scopeFilter, assertInScope, transferScopeFilter } = require('../../utils/warehouseScope')
+const { filterInboundPurchaseRows, filterContainerInboundSources } = require('../inbound-tasks/inbound-purchase-visibility')
 const AppError = require('../../utils/AppError')
 const { MOVE_TYPE, MOVE_TYPE_LABEL, writeInventoryLog } = require('../../engine/inventoryEngine')
 const { adjustContainerStock, SOURCE_TYPE } = require('../../engine/containerEngine')
@@ -19,7 +20,7 @@ const { assertQtyPrecisionWith } = require('../../utils/qtyPrecision')  // 商�
  * - 不应用于关键业务判定
  */
 async function getStockSnapshotForDisplay({ page=1, pageSize=20, keyword='', warehouseId=null, productIds=null, scopeWarehouseIds=null }) {
-  const { pageSize: ps, offset } = normalizePagination({ page, pageSize })
+  const { page: currentPage, pageSize: ps, offset } = normalizePagination({ page, pageSize })
   const like = `%${keyword}%`
   const scope = scopeFilter(scopeWarehouseIds, 'dims.warehouse_id')
   const whFilter = (warehouseId ? 'AND dims.warehouse_id=?' : '') + scope.sql
@@ -94,7 +95,7 @@ async function getStockSnapshotForDisplay({ page=1, pageSize=20, keyword='', war
         warehouseId: r.warehouse_id, warehouseName: r.warehouse_name,
       }
     }),
-    pagination: { page, pageSize: ps, total },
+    pagination: { page: currentPage, pageSize: ps, total },
   }
 }
 
@@ -130,6 +131,7 @@ async function getAvailabilityByProducts({ productIds, scopeWarehouseIds = null,
   let boundByPair = new Map()
   const earliestExpectedByPair = new Map()
   if (includeExpected && rows.length) {
+    const { beijingTodayYmd } = require('../../utils/backendTime')
     const pairs = rows.map(r => ({ productId: r.product_id, warehouseId: r.warehouse_id }))
     const exp = await getExpectedStock(pool, pairs)
     expByPair = exp.byPair
@@ -138,7 +140,7 @@ async function getAvailabilityByProducts({ productIds, scopeWarehouseIds = null,
       if (!(Number(item.burnable) > 0) || !item.expected_date) continue
       const key = `${Number(item.product_id)}:${Number(item.warehouse_id)}`
       const ymd = item.expected_date instanceof Date
-        ? `${item.expected_date.getFullYear()}-${String(item.expected_date.getMonth() + 1).padStart(2, '0')}-${String(item.expected_date.getDate()).padStart(2, '0')}`
+        ? beijingTodayYmd(item.expected_date)
         : String(item.expected_date).slice(0, 10)
       if (/^\d{4}-\d{2}-\d{2}$/.test(ymd) && (!earliestExpectedByPair.has(key) || ymd < earliestExpectedByPair.get(key))) {
         earliestExpectedByPair.set(key, ymd)
@@ -175,7 +177,7 @@ async function getAvailabilityByProducts({ productIds, scopeWarehouseIds = null,
 // ─── 流水记录 ─────────────────────────────────────────────────────────────────
 
 async function getLogs({ page=1, pageSize=20, type=null, productId=null, warehouseId=null, startDate=null, endDate=null, scopeWarehouseIds=null }) {
-  const { pageSize: ps, offset } = normalizePagination({ page, pageSize })
+  const { page: currentPage, pageSize: ps, offset } = normalizePagination({ page, pageSize })
   const conditions = ['1=1']
   const params = []
   if (type) { conditions.push('l.type=?'); params.push(type) }
@@ -219,7 +221,7 @@ async function getLogs({ page=1, pageSize=20, type=null, productId=null, warehou
       logSourceRefId: r.log_source_ref_id != null ? Number(r.log_source_ref_id) : null,
       createdAt: r.created_at,
     })),
-    pagination: { page, pageSize: ps, total },
+    pagination: { page: currentPage, pageSize: ps, total },
   }
 }
 
@@ -232,10 +234,10 @@ async function getLogs({ page=1, pageSize=20, type=null, productId=null, warehou
 // 所有路径均通过 containerEngine 完成，inventory_stock 仅作缓存写入
 
 async function changeStock({ type, productId, warehouseId, supplierId, quantity, unitPrice, remark, operator, requestKey = null, scopeWarehouseIds = null }) {
+  if (type !== 2) throw new AppError(type === 1 ? '手动入库已关闭：请通过入库任务收货上架' : '库存调整已关闭：请通过盘点单处理', 403)
   const conn = await pool.getConnection()
   try {
     await conn.beginTransaction()
-    if (type !== 2) throw new AppError(type === 1 ? '手动入库已关闭：请通过入库任务收货上架' : '库存调整已关闭：请通过盘点单处理', 403)
     assertInScope(scopeWarehouseIds, warehouseId, '出库仓库')
     const requestState = await beginManualStockRequest(conn, {
       requestKey, userId: operator?.userId ?? null,
@@ -338,6 +340,7 @@ async function changeStock({ type, productId, warehouseId, supplierId, quantity,
 // ─── 库存总览（含分类路径、汇总统计、分页） ───────────────────────────────────
 
 async function getOverview({ page=1, pageSize=20, keyword='', warehouseId=null, categoryId=null, scopeWarehouseIds=null }) {
+  const { page: currentPage, pageSize: ps, offset } = normalizePagination({ page, pageSize })
   const inventoryDisplayProjectionSql = getInventoryDisplayProjectionSql()
   // 1. 加载所有分类，用于路径重建和后代展开
   const [catRows] = await pool.query(
@@ -404,7 +407,7 @@ async function getOverview({ page=1, pageSize=20, keyword='', warehouseId=null, 
   // 分单位统计来自同一条只读 SQL，不能由多批明细拼成一个假定同步的全局数量。
   // CAST AS BINARY 保留单位的精确身份，不按数据库默认不区分大小写的排序规则合并别名。
   // 首批携带全局统计，续批由现有 collectAllRecords 保留首批字段，避免重复聚合。
-  const unitRows = Number(page) === 1 ? (await pool.query(
+  const unitRows = currentPage === 1 ? (await pool.query(
     `SELECT MIN(p.unit) AS quantity_unit, COUNT(*) AS matched_rows,
        COALESCE(SUM(ip.quantity), 0) AS total_on_hand,
        COALESCE(SUM(ip.reserved), 0) AS total_reserved
@@ -417,7 +420,6 @@ async function getOverview({ page=1, pageSize=20, keyword='', warehouseId=null, 
   ))[0] : null
 
   // 5. 分页列表
-  const { pageSize: ps, offset } = normalizePagination({ page, pageSize })
   const [rows] = await pool.query(
     `SELECT
        -((ip.product_id * 1000000) + ip.warehouse_id) AS id,
@@ -498,7 +500,7 @@ async function getOverview({ page=1, pageSize=20, keyword='', warehouseId=null, 
         updatedAt:    r.updated_at,
       }
     }),
-    pagination: { page, pageSize: ps, total },
+    pagination: { page: currentPage, pageSize: ps, total },
   }
 }
 
@@ -528,7 +530,7 @@ async function getContainers({ productId, warehouseId, includeLegacy = false, sc
        c.id, c.barcode,
        c.container_type, c.initial_qty, c.remaining_qty,
        c.source_type, c.source_ref_id,
-       c.source_ref_type, c.source_ref_no,
+       c.source_ref_type, c.source_ref_no, c.inbound_task_id,
        c.is_legacy,
        c.unit, c.remark,
        c.created_at,
@@ -542,7 +544,8 @@ async function getContainers({ productId, warehouseId, includeLegacy = false, sc
     [...params, ...scope.params],
   )
 
-  return rows.map(r => ({
+  const visible = await filterContainerInboundSources(pool, scopeWarehouseIds, rows)
+  return visible.map(r => ({
     id:           r.id,
     barcode:      r.barcode,
     initialQty:   Number(r.initial_qty),
@@ -604,24 +607,69 @@ async function getContainerLogs(containerId, scopeWarehouseIds = null) {
   }))
 }
 
+// 旧入口用 IMP{文件ID}，期初用 INIT-{文件ID}-{仓ID}。仅拒绝已知格式的明确矛盾，
+// 保留旧导入有文件 ID 但无号或自定义旧号的记录。
+function isImportFile(row) {
+  if (row.sourceRefType !== 'import' || /^INIT-[1-9]\d*-[1-9]\d*$/.test(row.sourceRefNo)) return false
+  const match = /^IMP([1-9]\d*)$/.exec(row.sourceRefNo)
+  return !match || match[1] === String(row.sourceRefId)
+}
+
+// 期初与旧导入的 ID 来自不同表。期初还须逐箱核对建标记录，不能复用同批其他箱的证明。
+function traceDocumentKey(row) {
+  if (row.sourceType === 'import' && !isImportFile(row)) return `import:box:${row.containerId}`
+  return `${row.sourceType || 'unknown'}:${row.sourceRefId ?? 'null'}`
+}
+
+async function resolveStockInitDocuments(boxes, productId, scopeWarehouseIds, result) {
+  const scope = scopeFilter(scopeWarehouseIds, 'b.warehouse_id')
+  const batchIds = [...new Set(Array.from(boxes.values(), r => Number(r.sourceRefId)))]
+  const [rows] = await pool.query(
+    `SELECT b.id, b.batch_no, s.container_id, s.barcode
+       FROM stock_init_batches b
+       JOIN stock_init_items i ON i.batch_id = b.id AND i.product_id = ?
+       JOIN stock_init_scans s ON s.batch_id = b.id AND s.item_id = i.id
+      WHERE b.id IN (?) AND b.status = 3 AND b.deleted_at IS NULL
+        AND s.container_id IN (?) AND s.entry_type = 'new_container' AND s.label_confirmed_at IS NOT NULL${scope.sql}`,
+    [productId, batchIds, [...boxes.keys()], ...scope.params],
+  )
+  for (const r of rows) {
+    const box = boxes.get(Number(r.container_id))
+    if (!box || Number(box.sourceRefId) !== Number(r.id) || box.sourceRefNo !== r.batch_no || box.barcode !== r.barcode) continue
+    result.set(traceDocumentKey(box), { kind: 'stock_init', id: r.id, no: r.batch_no })
+  }
+}
+
 /**
  * 批量解析容器来源文档（避免 N+1 查询）
  */
-async function resolveSourceDocumentsBatch(items, scopeWarehouseIds = null) {
+async function resolveSourceDocumentsBatch(items, productId, scopeWarehouseIds) {
   const result = new Map()
   if (!items.length) return result
 
-  // 按 sourceType 分组收集 ID
-  const byType = new Map()
-  for (const { sourceType, sourceRefId } of items) {
+  const byType = new Map(), initBoxes = new Map()
+  for (const item of items) {
+    const { sourceType, sourceRefId, sourceRefType } = item
     const rid = Number(sourceRefId)
     if (!Number.isFinite(rid) || rid <= 0 || !sourceType) continue
+    if (sourceType === 'import' && !isImportFile(item)) {
+      if (sourceRefType === 'stock_init' && item.sourceRefNo) initBoxes.set(Number(item.containerId), item)
+      continue
+    }
     if (!byType.has(sourceType)) byType.set(sourceType, new Set())
     byType.get(sourceType).add(rid)
   }
 
+  if (initBoxes.size) {
+    try {
+      await resolveStockInitDocuments(initBoxes, productId, scopeWarehouseIds, result)
+    } catch (e) {
+      if (e.code !== 'ER_NO_SUCH_TABLE') throw e
+    }
+  }
+
   const queries = {
-    inbound_task: 'SELECT id, task_no, status, purchase_order_no, warehouse_name FROM inbound_tasks WHERE id IN (?) AND deleted_at IS NULL',
+    inbound_task: 'SELECT id, task_no, status, purchase_order_id, purchase_order_no, warehouse_name FROM inbound_tasks WHERE id IN (?) AND deleted_at IS NULL',
     stockcheck: 'SELECT id, check_no, status, warehouse_name FROM inventory_checks WHERE id IN (?) AND deleted_at IS NULL',
     transfer: 'SELECT id, order_no, status, from_warehouse_name, to_warehouse_name FROM transfer_orders WHERE id IN (?) AND deleted_at IS NULL',
     import: 'SELECT id, file_name, row_count, created_at FROM inventory_import_batches WHERE id IN (?)',
@@ -647,7 +695,8 @@ async function resolveSourceDocumentsBatch(items, scopeWarehouseIds = null) {
     try {
       const idList = [...ids]
       const [rows] = await pool.query(sql + scope.sql, [idList, ...scope.params])
-      for (const r of rows) {
+      const visible = sourceType === 'inbound_task' ? await filterInboundPurchaseRows(pool, scopeWarehouseIds, rows) : rows
+      for (const r of visible) {
         const key = `${sourceType}:${r.id}`
         result.set(key, rowMappers[sourceType](r))
       }
@@ -724,8 +773,8 @@ async function traceByProductId(productId, {
     params.push(Number(sourceRefId))
   }
 
-  const [rows] = await pool.query(
-    `SELECT c.id AS containerId, c.barcode, c.source_type AS sourceType, c.source_ref_id AS sourceRefId,
+  const [raw] = await pool.query(
+    `SELECT c.id AS containerId, c.barcode, c.inbound_task_id, c.source_type AS sourceType, c.source_ref_id AS sourceRefId,
             c.source_ref_no AS sourceRefNo, c.source_ref_type AS sourceRefType,
             c.warehouse_id AS warehouseId, w.name AS warehouseName,
             c.remaining_qty AS remainingQty, c.created_at AS createdAt,
@@ -737,9 +786,14 @@ async function traceByProductId(productId, {
     [...params, ...scope.params],
   )
 
+  // 未指定来源时保留调入实物。按具体来源筛选时不可借被隐藏的 ID 命中，汇总与链路共用结果。
+  const visible = await filterContainerInboundSources(pool, scopeWarehouseIds, raw)
+  const rows = sourceRefId != null && sourceRefId !== '' ? visible.filter(r => r.sourceRefId != null) : visible
   const summaryMap = new Map()
   for (const r of rows) {
-    const k = `${r.sourceType || 'unknown'}:${r.sourceRefId ?? 'null'}`
+    const k = r.sourceType === 'import'
+      ? JSON.stringify([r.sourceType, r.sourceRefType, r.sourceRefId, r.sourceRefNo])
+      : traceDocumentKey(r)
     const prev = summaryMap.get(k) || {
       sourceType: r.sourceType,
       sourceRefId: r.sourceRefId,
@@ -753,20 +807,9 @@ async function traceByProductId(productId, {
   }
 
   const chains = []
-  // 按来源类型分组，批量解析文档（避免 N+1）
-  const grouped = new Map()
+  const docMap = await resolveSourceDocumentsBatch(rows, productId, scopeWarehouseIds)
   for (const r of rows) {
-    const st = r.sourceType || 'unknown'
-    const sri = r.sourceRefId ?? 'null'
-    if (!r.sourceRefId || !Number.isFinite(Number(r.sourceRefId))) continue
-    const key = `${st}:${sri}`
-    if (!grouped.has(key)) grouped.set(key, { sourceType: st, sourceRefId: sri })
-  }
-  const docMap = await resolveSourceDocumentsBatch([...grouped.values()], scopeWarehouseIds)
-
-  for (const r of rows) {
-    const key = `${r.sourceType || 'unknown'}:${r.sourceRefId ?? 'null'}`
-    const doc = docMap.get(key) || null
+    const doc = docMap.get(traceDocumentKey(r)) || null
     chains.push({
       container: {
         containerId: r.containerId,
@@ -957,10 +1000,10 @@ async function resyncStock({ scopeWarehouseIds = null } = {}) {
 }
 
 async function getContainerByBarcode(barcode, scopeWarehouseIds = null) {
-  const [[row]] = await pool.query(
+  const [[raw]] = await pool.query(
     `SELECT c.id, c.barcode, c.container_type, c.product_id, c.warehouse_id, c.location_id,
             c.remaining_qty, c.initial_qty, c.unit, c.status, c.inbound_task_id, c.transfer_order_id,
-            c.source_type, c.source_ref_id, c.is_legacy,
+            c.source_type, c.source_ref_id, c.source_ref_type, c.source_ref_no, c.is_legacy,
             c.locked_by_task_id, p.allow_decimal_qty,
             p.code AS product_code, p.name AS product_name, p.barcode AS product_barcode, p.article_number, p.spec, p.color,
             w.name AS warehouse_name,
@@ -975,8 +1018,9 @@ async function getContainerByBarcode(barcode, scopeWarehouseIds = null) {
        AND (c.status IN (1, 4) OR (c.status = 2 AND (c.container_type = 2 OR c.barcode LIKE 'B%')))`,
     [barcode],
   )
-  if (!row) throw new AppError('该条码无法识别（已拆箱、已出库或已作废），请核对并扫描最新有效条码', 404, 'BARCODE_UNRECOGNIZED')
-  assertInScope(scopeWarehouseIds, row.warehouse_id, '库存条码')
+  if (!raw) throw new AppError('该条码无法识别（已拆箱、已出库或已作废），请核对并扫描最新有效条码', 404, 'BARCODE_UNRECOGNIZED')
+  assertInScope(scopeWarehouseIds, raw.warehouse_id, '库存条码')
+  const [row] = await filterContainerInboundSources(pool, scopeWarehouseIds, [raw])
   return {
     containerId:   row.id,
     barcode:       row.barcode,
@@ -1021,9 +1065,9 @@ async function queryByBarcode(barcode, { scopeWarehouseIds = null } = {}) {
   const scope = scopeFilter(scopeWarehouseIds, 'c.warehouse_id')
   const [rows] = await pool.query(
     `SELECT c.id, c.barcode, c.container_type, c.product_id, c.warehouse_id, c.location_id,
-            c.remaining_qty, c.initial_qty, c.unit, c.status, c.inbound_task_id,
+            c.remaining_qty, c.initial_qty, c.unit, c.status, c.inbound_task_id, c.transfer_order_id,
             c.remark,
-            c.source_type, c.source_ref_id, c.is_legacy,
+            c.source_type, c.source_ref_id, c.source_ref_type, c.source_ref_no, c.is_legacy,
             c.locked_by_task_id,
             p.code AS product_code, p.name AS product_name, p.barcode AS product_barcode, p.article_number, p.spec, p.color,
             w.name AS warehouse_name,
@@ -1043,7 +1087,8 @@ async function queryByBarcode(barcode, { scopeWarehouseIds = null } = {}) {
   if (!rows.length) throw new AppError('该条码无法识别（已拆箱、已出库或已作废），请核对并扫描最新有效条码', 404, 'INVENTORY_BARCODE_NOT_FOUND')
   const { loadProductBindingsMap } = require('../racks/rack-bindings.service')
   const bindingsMap = await loadProductBindingsMap(pool, rows.map(r => r.product_id), scopeWarehouseIds)
-  return rows.map(r => {
+  const visible = await filterContainerInboundSources(pool, scopeWarehouseIds, rows)
+  return visible.map(r => {
     const productBindings = (bindingsMap.get(Number(r.product_id)) || [])
       .filter(b => Number(b.warehouseId) === Number(r.warehouse_id))
       .map(b => ({
@@ -1069,6 +1114,7 @@ async function queryByBarcode(barcode, { scopeWarehouseIds = null } = {}) {
       unit:          r.unit,
       containerKind: Number(r.container_type) === 2 || /^B/i.test(String(r.barcode || '')) ? 'plastic_box' : 'inventory',
       containerStatus: Number(r.status) === 4 ? 'waiting_putaway' : Number(r.status) === 2 ? 'empty' : 'stored',
+      inTransit:     Number(r.status) === 4 && r.transfer_order_id != null,
       individual:    Number(r.container_type) === 1 && Number(r.initial_qty) === 1,
       lockedByTaskId: r.locked_by_task_id != null ? Number(r.locked_by_task_id) : null,
       lockedByTaskNo: r.locked_task_no || null,
@@ -1091,6 +1137,7 @@ async function queryByLocation(code, { scopeWarehouseIds = null } = {}) {
   const [rows] = await pool.query(
     `SELECT c.id, c.barcode, c.container_type, c.product_id, c.warehouse_id, c.location_id,
             c.remaining_qty, c.initial_qty, c.unit, c.status, c.remark, c.is_legacy,
+            c.inbound_task_id, c.source_type, c.source_ref_type, c.source_ref_id, c.source_ref_no,
             c.locked_by_task_id,
             p.code AS product_code, p.name AS product_name, p.article_number, p.spec, p.color,
             w.name AS warehouse_name,
@@ -1104,7 +1151,8 @@ async function queryByLocation(code, { scopeWarehouseIds = null } = {}) {
       ORDER BY c.container_type DESC, p.code ASC, c.id ASC`,
     [loc.id, loc.warehouseId],
   )
-  const containers = rows.map(r => ({
+  const visible = await filterContainerInboundSources(pool, scopeWarehouseIds, rows)
+  const containers = visible.map(r => ({
     containerId: r.id,
     barcode: r.barcode,
     productId: r.product_id,
@@ -1217,6 +1265,7 @@ async function queryByRack(code, { scopeWarehouseIds = null, pdaWarehouseId = nu
   const [rows] = await pool.query(
     `SELECT c.id, c.barcode, c.container_type, c.product_id, c.warehouse_id, c.location_id,
             c.remaining_qty, c.initial_qty, c.unit, c.status, c.remark, c.is_legacy,
+            c.inbound_task_id, c.source_type, c.source_ref_type, c.source_ref_id, c.source_ref_no,
             c.locked_by_task_id,
             p.code AS product_code, p.name AS product_name, p.article_number, p.spec, p.color,
             w.name AS warehouse_name,
@@ -1234,7 +1283,10 @@ async function queryByRack(code, { scopeWarehouseIds = null, pdaWarehouseId = nu
       LIMIT 200`,
     [resolved.warehouseId, String(rack.code || '').trim()],
   )
-  const containers = rows.map(r => ({
+  // 此入口的账号范围和设备仓分开传递。resolveTarget 已核对交集，来源展示沿用该设备仓。
+  const sourceScope = pdaWarehouseId == null ? scopeWarehouseIds : [Number(resolved.warehouseId)]
+  const visible = await filterContainerInboundSources(pool, sourceScope, rows)
+  const containers = visible.map(r => ({
     containerId: r.id,
     barcode: r.barcode,
     productId: r.product_id,
@@ -1477,25 +1529,7 @@ async function assignContainerLocation(containerId, locationId, scopeWarehouseId
 async function getProductByBarcode(barcode) {
   const code = String(barcode || '').trim()
   if (!code) throw new AppError('请扫描商品条码', 400)
-  let [[row]] = await pool.query(
-    `SELECT id, code, name, barcode, unit, article_number, spec, color
-       FROM product_items
-      WHERE deleted_at IS NULL AND (barcode = ? OR code = ?)
-      LIMIT 1`,
-    [code, code],
-  )
-  if (!row) {
-    const m = /^(?:P|PRD)(\d+)$/i.exec(code)
-    if (m) {
-      ;[[row]] = await pool.query(
-        `SELECT id, code, name, barcode, unit, article_number, spec, color
-           FROM product_items
-          WHERE deleted_at IS NULL AND id = ?
-          LIMIT 1`,
-        [Number(m[1])],
-      )
-    }
-  }
+  const row = await require('../products/products.scan').findProductForScan(pool, code)
   if (!row) {
     throw new AppError('未找到对应的商品条码，请核对商品标签后重试', 404, 'PRODUCT_BARCODE_NOT_FOUND')
   }
@@ -1560,6 +1594,13 @@ async function assignContainersLocationBatch(
       userId,
     })
     if (reqState.replay) {
+      await require('./inventory.case-receipt').assertReplay(conn, reqState, scopeWarehouseIds, {
+        requestedAction: 'inventory.batch-move.' + locationId, pdaWarehouseId, sourceIds: uniqueIds,
+      })
+      // 原仓、设备与来源集合通过后，明确填写的商品也须与已锁定的原箱相符。
+      if (productId != null && rows.some(c => Number(c.product_id) !== Number(productId))) {
+        throw new AppError('商品与原移库条码不符，请查询原请求结果并核对实物，勿重复操作', 409, 'REQUEST_BODY_CONFLICT')
+      }
       await conn.rollback()
       return reqState.responseData
     }

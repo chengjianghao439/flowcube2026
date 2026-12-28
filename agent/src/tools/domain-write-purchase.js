@@ -1,6 +1,38 @@
 import { validateQty, amountCents, formatYuan, computePreflightHash } from '../guards.js';
 import { qs } from './core-read.js';
-import { collectWarehouseIds, assertCleanResult } from './domain-write-shared.js';
+import { collectWarehouseIds, assertCleanResult, documentVerification, loadOrderProduct } from './domain-write-shared.js';
+
+// 复核历史包装时用原换算。草稿按基本单位计价，不能把旧箱价除以今天的装箱量。
+function verifiedBasicPrice(history, unit) {
+  if (history?.conversionVerified !== true || typeof unit !== 'string' || !unit || unit !== unit.trim() || history.baseUnit !== unit) return null;
+  const { unit: entry, conversionRate: rate, baseUnitPrice: base } = history;
+  if (typeof entry !== 'string' || !entry || entry !== entry.trim()
+    || !Number.isSafeInteger(rate) || !Number.isSafeInteger(rate * 100) || (entry === unit ? rate !== 1 : rate <= 1)
+    || !Number.isFinite(base) || base <= 0 || Number(base.toFixed(8)) !== base) return null;
+  // amountCents 按十进制相乘再半入，乘 100 后得到四位报价，避免先将基本价舍入到分。
+  try {
+    if (amountCents(base, 100 * rate) / 10000 !== history.unitPrice) return null;
+    const price = amountCents(base, 100) / 10000;
+    return price > 0 ? price : null;
+  } catch {
+    return null;
+  }
+}
+
+function packagingAlert(prod, quote) {
+  if (quote.unit === quote.baseUnit) return null;
+  const matches = (Array.isArray(prod.units) ? prod.units : [])
+    .filter(u => u && (u.unitName ?? u.unit_name ?? u.unit) === quote.unit);
+  const rate = matches.length === 1 && !matches[0].isBase
+    ? Number(matches[0].conversionRate ?? matches[0].conversion_rate) : null;
+  if (rate === quote.conversionRate) return null;
+  const now = Number.isSafeInteger(rate) && rate > 1 ? '现为 ' + rate + ' ' + quote.baseUnit : '当前包装换算无法核实';
+  return {
+    severity: 'warning',
+    title: '请核对采购包装换算',
+    detail: `${prod.name || `商品#${prod.id}`} 原来每${quote.unit}有 ${quote.conversionRate} ${quote.baseUnit}，${now}。本次按历史基本价建议，请核对单价。`,
+  };
+}
 
 export function createPurchaseWriteTools() {
   return [
@@ -14,7 +46,7 @@ export function createPurchaseWriteTools() {
       requires: 'purchase.order.create',
       idempotencyAction: 'purchase.create',
       keywords: ['采购单', '采购草稿', '补货下单', '进货'],
-      description: '准备新建采购订单草稿（仅保存草稿，不自动确认或审批；采购数量必须为正整数）。未指定单价时自动参考供应商最近成交价或商品采购价。',
+      description: '准备新建采购订单草稿（仅保存草稿，不自动确认或审批）。按商品基本单位和数量精度填写，仅在员工明确指定单价时填写 unitPrice。否则按可核实的供应商历史基本价建议，无法核实时参考商品默认进价。',
       parameters: {
         type: 'object',
         properties: {
@@ -28,7 +60,7 @@ export function createPurchaseWriteTools() {
               type: 'object',
               properties: {
                 productId: { type: 'integer' },
-                qty: { type: 'integer', description: '正整数' },
+                qty: { type: 'number', description: '正数，仅允许小数的商品可填至多两位小数' },
                 unitPrice: { type: 'number', description: '可选采购单价' },
                 remark: { type: 'string' },
               },
@@ -51,40 +83,35 @@ export function createPurchaseWriteTools() {
         const priceAlerts = [];
         let totalCents = 0;
         for (const item of args.items) {
-          const prod = await client.get(`/api/products/${Number(item.productId)}`);
-          assertCleanResult(validateQty(item.qty, { allowDecimal: false, label: `${prod?.name || item.productId} 采购数量` }));
-          const prodUnit = String(prod?.unit || '个').trim();
+          const prod = await loadOrderProduct(client, item.productId);
+          assertCleanResult(validateQty(item.qty, { allowDecimal: prod.allowDecimalQty, label: `${prod.name || item.productId} 采购数量` }));
+          const prodUnit = prod.detailUnit;
           let unitPrice = item.unitPrice;
           let priceSource = '指定采购价';
           if (unitPrice == null) {
-            const hist = await client.get(`/api/purchase/supplier-price-history?${qs({ supplierId: args.supplierId, productId: item.productId, limit: 1 })}`).catch(() => []);
-            const first = Array.isArray(hist) ? hist[0] : hist?.list?.[0];
-            if (first?.unitPrice != null && Number.isFinite(Number(first.unitPrice))) {
-              const histUnit = String(first.unit || '').trim();
-              if (!histUnit || histUnit === prodUnit) {
-                unitPrice = Number(first.unitPrice);
-                priceSource = '该供应商最近成交价';
-              } else {
-                // 历史成交价单位与下单基本单位不同（如 100元/箱 vs 个），有换算系数则折算，否则绝不直接套用
-                const unitList = Array.isArray(prod?.units) ? prod.units : [];
-                const matchedUnit = unitList.find(u => String(u?.unitName ?? u?.unit_name ?? u?.unit ?? '').trim() === histUnit);
-                const rate = Number(matchedUnit?.conversionRate ?? matchedUnit?.conversion_rate ?? 0);
-                if (Number.isFinite(rate) && rate > 0) {
-                  unitPrice = Math.round((Number(first.unitPrice) / rate) * 10000) / 10000;
-                  priceSource = `该供应商最近成交价（${histUnit}折算为${prodUnit}）`;
-                } else {
-                  unitPrice = Number(prod?.purchasePrice ?? prod?.costPrice ?? prod?.purchase_price ?? 0);
-                  priceSource = '商品默认进价';
-                  priceAlerts.push({
-                    severity: 'warning',
-                    title: '历史采购价单位不一致，未直接套用',
-                    detail: `${prod?.name || `商品#${item.productId}`} 最近成交价为 ¥${first.unitPrice}/${histUnit}，与当前下单单位「${prodUnit}」不同且无换算关系，已回退默认进价，请核对单价。`,
-                  });
-                }
-              }
+            const hist = await client.get(`/api/purchase/supplier-price-history?${qs({
+              supplierId: args.supplierId, productId: item.productId, limit: 1, quoteEvidence: 1,
+            })}`).catch(() => null);
+            const records = Array.isArray(hist) ? hist : hist?.list;
+            const first = Array.isArray(records) ? records[0] : null;
+            const price = verifiedBasicPrice(first, prodUnit);
+            if (price != null) {
+              unitPrice = price;
+              priceSource = '供应商历史基本价';
+              const alert = packagingAlert(prod, first);
+              if (alert) priceAlerts.push(alert);
             } else {
               unitPrice = Number(prod?.purchasePrice ?? prod?.costPrice ?? prod?.purchase_price ?? 0);
               priceSource = '商品默认进价';
+              if (!Array.isArray(records) || records.length) {
+                const previousUnit = first?.baseUnit || first?.unit;
+                const mismatch = previousUnit && previousUnit !== prodUnit;
+                priceAlerts.push({
+                  severity: 'warning',
+                  title: mismatch ? '历史采购价单位不一致' : '历史采购价无法核实',
+                  detail: `${prod.name || `商品#${item.productId}`} 已回退到商品默认进价，请核对单价。`,
+                });
+              }
             }
           }
           const c = amountCents(unitPrice, item.qty);
@@ -108,7 +135,10 @@ export function createPurchaseWriteTools() {
           orderType: 'purchase',
           partyId: Number(args.supplierId),
           warehouseId: Number(args.warehouseId),
-          items: resolvedLines.map(l => ({ productId: l.productId, qty: l.qty, unitPrice: l.unitPrice })),
+          items: resolvedLines.map(l => ({
+            productId: l.productId, qty: l.qty, unitPrice: l.unitPrice,
+            kind: 'ordinary', unit: l.unit, entryUnit: l.unit, conversionRate: 1,
+          })),
         }).catch(() => ({ alerts: [] }));
 
         const payload = {
@@ -138,19 +168,24 @@ export function createPurchaseWriteTools() {
             summaryFields: [
               { label: '供应商', value: supplier?.name || `#${args.supplierId}` },
               { label: '入库仓库', value: whName },
+              ...(payload.expectedDate ? [{ label: '预计到货日期', value: payload.expectedDate }] : []),
+              ...(payload.remark ? [{ label: '备注', value: payload.remark }] : []),
               { label: '商品行数', value: `${resolvedLines.length} 行` },
               { label: '预计采购总额', value: `¥${formatYuan(totalCents)}`, emphasis: true },
             ],
             table: {
               columns: [
                 { key: 'productName', label: '商品' },
+                { key: 'productCode', label: '商品编码' },
                 { key: 'spec', label: '规格' },
                 { key: 'qty', label: '采购量', align: 'right' },
+                { key: 'unit', label: '单位' },
                 { key: 'unitPrice', label: '单价(元)', align: 'right' },
                 { key: 'lineAmountYuan', label: '小计(元)', align: 'right' },
                 { key: 'priceSource', label: '价格来源' },
+                ...(resolvedLines.some(l => l.remark) ? [{ key: 'remark', label: '明细备注' }] : []),
               ],
-              rows: resolvedLines,
+              rows: resolvedLines.map((line, index) => ({ ...line, productCode: payload.items[index].productCode })),
             },
             alerts: [
               ...priceAlerts,
@@ -192,23 +227,13 @@ export function createPurchaseWriteTools() {
             }],
           },
           warehouseIdsSnapshot: collectWarehouseIds(args.warehouseId),
-          preflightHash: computePreflightHash({
-            supplierId: payload.supplierId,
-            warehouseId: payload.warehouseId,
-            totalCents,
-            items: payload.items,
-          }),
+          preflightHash: computePreflightHash({ payload, totalCents, previewVersion: 2 }),
         };
       },
       async execute(client, _args, requestKey, preflightData) {
         return client.post('/api/purchase/', preflightData.payload, { requestKey });
       },
-      async verify(client, execResult) {
-        const id = execResult?.id;
-        if (!id) return { verified: false, reason: '返回缺少采购单 ID' };
-        const doc = await client.get(`/api/purchase/${id}`);
-        return { verified: true, id: doc?.id ?? id, orderNo: doc?.orderNo ?? null, status: doc?.status ?? null, route: `/purchase/${id}` };
-      },
+      ...documentVerification({ endpoint: '/api/purchase', route: id => '/purchase/' + id }),
     },
   ];
 }

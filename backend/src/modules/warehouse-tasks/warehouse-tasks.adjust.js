@@ -11,6 +11,7 @@ const { logSideEffectFailure, assertTaskScope } = require('./warehouse-tasks.hel
 const { scopeFilter } = require('../../utils/warehouseScope')
 const { actor, readAdjustmentHandoff } = require('./warehouse-tasks.handoff')
 const { roundQty } = require('../../utils/unitConversion')
+const { releaseAdjustmentReservation } = require('./warehouse-tasks.adjust-reservation')
 
 const QTY_EPS = 1e-6
 
@@ -467,7 +468,7 @@ async function getAdjustmentDetail(adjustmentId, scopeWarehouseIds = null) {
 async function lockAdjustmentSale(conn, entryId, isContainerReturn) {
   const entryTable = isContainerReturn ? 'sale_order_adjustment_container_returns' : 'sale_order_adjustment_package_voids'
   const [[sale]] = await conn.query(
-    `SELECT so.id, so.status, so.task_id FROM sale_orders so
+    `SELECT so.id, so.status, so.task_id, so.warehouse_id, so.commercial_model FROM sale_orders so
      JOIN sale_order_adjustments a ON a.sale_order_id=so.id
      JOIN sale_order_adjustment_items i ON i.adjustment_id=a.id
      JOIN ${entryTable} e ON e.adjustment_item_id=i.id
@@ -652,59 +653,6 @@ async function confirmContainerReturn(returnId, { targetLocationId = null, reque
   finally { conn.release() }
 }
 
-async function releaseAdjustmentReservation(conn, { adj, item, sale, task, taskItem }) {
-  const invalid = () => new AppError('当前预占与原改单、任务数量不一致，请核对后再确认', 409, 'ADJUSTMENT_RETURN_RESERVATION_MISMATCH')
-  const target = Number(item.new_required_qty)
-  const expected = roundQty(target + Number(item.pending_return_qty))
-  if (Number(sale.id) !== Number(adj.sale_order_id) || !task || Number(task.sale_order_id) !== Number(sale.id) || !taskItem
-    || Number(taskItem.required_qty) !== target || Number(taskItem.picked_qty) !== expected) throw invalid()
-
-  const warehouseId = Number(task.warehouse_id)
-  await lockStockDimension(conn, item.product_id, warehouseId)
-  const [ledger] = await conn.query(
-    `SELECT qty,status FROM stock_reservations WHERE ref_type='sale_order' AND ref_id=?
-     AND product_id=? AND warehouse_id=? AND status IN (1,2) ORDER BY id FOR UPDATE`,
-    [sale.id, item.product_id, warehouseId],
-  )
-  const active = roundQty(ledger.reduce((sum, row) => sum + (Number(row.status) === 1 ? Number(row.qty) : 0), 0))
-  if (active !== expected) {
-    // 旧版本跨层减量只登记实拣归还，整笔改前预占仍在账本内。仅在旧层差额和来源均可证时补释。
-    const old = Number(item.old_required_qty)
-    if (active !== old || old <= expected || Number(sale.status) !== 3 || Number(sale.task_id) !== Number(adj.warehouse_task_id)
-      || ledger.some(row => Number(row.status) === 2)) throw invalid()
-    const [tasks] = await conn.query(
-      `SELECT id, status, cancel_requested_at, adjustment_requested_at FROM warehouse_tasks
-       WHERE sale_order_id=? AND (deleted_at IS NULL OR status=7)`, [sale.id],
-    )
-    if (tasks.length !== 1 || Number(tasks[0].id) !== Number(adj.warehouse_task_id)
-      || !tasks[0].adjustment_requested_at || tasks[0].cancel_requested_at
-      || Number(tasks[0].status) < 2 || Number(tasks[0].status) > 6) throw invalid()
-
-    const [lines] = await conn.query(
-      'SELECT product_id,warehouse_id,quantity,dispatched_qty,reserved_qty,shipped_qty FROM sale_order_items WHERE order_id=?', [sale.id],
-    )
-    if (lines.some(line => Number(line.warehouse_id) !== warehouseId || Number(line.shipped_qty) !== 0
-      || Number(line.quantity) !== Number(line.dispatched_qty))) throw invalid()
-    const own = lines.filter(line => Number(line.product_id) === Number(item.product_id))
-    // 普通单删行时目标为零，套单保留零目标的历史物料行。
-    if ((target > 0 && !own.length) || own.length > 1
-      || own.some(line => Number(line.quantity) !== target || Number(line.reserved_qty) !== active)) throw invalid()
-
-    const [[balance]] = await conn.query(
-      `SELECT s.reserved,
-              (SELECT COALESCE(SUM(r.qty),0) FROM stock_reservations r WHERE r.product_id=s.product_id
-               AND r.warehouse_id=s.warehouse_id AND r.status=1) AS ledger,
-              (SELECT COALESCE(SUM(b.qty),0) FROM sale_order_expected_bindings b WHERE b.sale_order_id=?
-               AND b.product_id=s.product_id AND b.warehouse_id=s.warehouse_id AND b.released_at IS NULL) AS bound
-         FROM inventory_stock s WHERE s.product_id=? AND s.warehouse_id=?`, [sale.id, item.product_id, warehouseId],
-    )
-    if (!balance || Number(balance.reserved) !== Number(balance.ledger) || Number(balance.bound) > active) throw invalid()
-  }
-  await partialReleaseByProduct(conn, {
-    refType: 'sale_order', refId: sale.id, productId: item.product_id, warehouseId, qty: roundQty(active - target),
-  })
-}
-
 /**
  * 逐 adjustment_item 检查其待确认项是否清零：若清零，把该 product 的
  * picked_qty/sorted_qty 降到 new_required_qty，并按 pendingReturnQty 部分释放预占，
@@ -760,12 +708,12 @@ async function checkAdjustmentClearedAndFinalize(conn, adjustmentId, { operator,
       [Number(item.new_required_qty), Number(item.new_required_qty), adj.warehouse_task_id, item.product_id],
     )
     await conn.query(
-      `UPDATE sale_order_items soi SET reserved_qty = (
+      `UPDATE sale_order_items soi SET reserved_qty = COALESCE(soi.shipped_qty, 0) + (
          SELECT COALESCE(SUM(sr.qty), 0) FROM stock_reservations sr
          WHERE sr.ref_type='sale_order' AND sr.ref_id=soi.order_id
-           AND sr.product_id=soi.product_id AND sr.warehouse_id=soi.warehouse_id AND sr.status=1
-       ) WHERE soi.order_id=? AND soi.product_id=? AND soi.warehouse_id=?`,
-      [adj.sale_order_id, item.product_id, Number(taskRow.warehouse_id)],
+           AND sr.product_id=soi.product_id AND sr.warehouse_id=? AND sr.status=1
+       ) WHERE soi.order_id=? AND soi.product_id=? AND COALESCE(soi.warehouse_id, ?)=?`,
+      [taskRow.warehouse_id, adj.sale_order_id, item.product_id, sale.warehouse_id, taskRow.warehouse_id],
     )
     // 已归还容器对应的原容器（可能是被拆分的原容器，也可能是整只被归还的容器本身）
     // 同步下调拣货扫码记录，见 reducePickScanLogForContainer 顶部说明。

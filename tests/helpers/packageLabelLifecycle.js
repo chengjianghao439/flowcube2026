@@ -157,6 +157,29 @@ module.exports = async function checkPackageLabels({ check, ctx, code, printerId
         await complete(await claim(extra.data.job.id))
       })
     }
+    await check('已领取箱贴超时后打包页和打印记录均提示待核对，旧回报不再生效', async () => {
+      const b = await prepare()
+      const { printJobId: id } = await b.finish()
+      await release(id)
+      const claimed = await claim(id)
+      assert.ok(claimed)
+      const view = async () => (await boxes.listByTask(b.taskId, scope)).find(row => row.id === b.id).printStatus
+      assert.equal((await view()).key, 'printing')
+      const [expired] = await pool.query(
+        'UPDATE print_jobs SET expires_at=DATE_SUB(NOW(), INTERVAL 2 SECOND) WHERE id=? AND status=1 AND printer_id=?',
+        [id, printerId],
+      )
+      assert.equal(expired.affectedRows, 1)
+      await require('../../backend/src/modules/print-jobs/print-jobs.dispatch').expireStaleJobs()
+      const latest = (await b.records()).latestJob
+      assert.equal(latest.statusKey, 'timeout')
+      assert.deepEqual(await view(), {
+        jobId: id, key: 'timeout', label: latest.printStateLabel, errorMessage: 'no printer available',
+      })
+      await assert.rejects(complete(claimed), { code: 'PRINT_JOB_STATE_CONFLICT' })
+      assert.equal(await claim(id), undefined)
+      assert.equal((await b.history()).length, 1)
+    })
     for (const stage of ['held', 'pending', 'claimed', 'failed']) {
       await check(`开箱时 ${stage} 的旧箱贴不能重试、释放或占用新版任务`, async () => {
         const b = await prepare()
@@ -350,6 +373,21 @@ module.exports = async function checkPackageLabels({ check, ctx, code, printerId
       assert.equal(detail.printSummary.successCount, 0)
       assert.equal(detail.printSummary.noJobCount, 1)
       assert.ok(detail.waybillPrintJobIds.includes(first.id))
+    })
+    await check('本仓箱子仅有他仓箱贴记录时，补打中心不凭隐藏记录新建任务', async () => {
+      const b = await prepare()
+      const { printJobId: id } = await b.finish()
+      assert.notEqual(warehouseId, ctx.warehouse.id)
+      await pool.query('UPDATE print_jobs SET warehouse_id=?,status=2 WHERE id=?', [ctx.warehouse.id, id])
+      const original = await b.history()
+      assert.equal(await b.records(), undefined)
+      await assert.rejects(b.reprint(), { code: 'PRINT_BARCODE_NO_PRINT_RECORD' })
+      assert.deepEqual(await b.history(), original)
+      await pool.query('UPDATE print_jobs SET warehouse_id=? WHERE id=?', [warehouseId, id])
+      assert.equal((await b.records()).latestJob.id, id)
+      const fresh = await b.reprint()
+      assert.notEqual(fresh.id, id)
+      await complete(await claim(fresh.id))
     })
     await check('不限仓账号在 PDA 封箱和单箱补打只分配本仓设备，电脑仍兼容无仓旧机', async () => {
       const b = await prepare()

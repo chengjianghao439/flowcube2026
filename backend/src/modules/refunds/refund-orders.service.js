@@ -73,7 +73,7 @@ const fmt = r => ({
 })
 
 async function findAll({ page = 1, pageSize = 20, keyword = '', saleOrderNo = '', status = null, startDate = null, endDate = null, scopeWarehouseIds = null } = {}) {
-  const { pageSize: ps, offset } = normalizePagination({ page, pageSize })
+  const { page: currentPage, pageSize: ps, offset } = normalizePagination({ page, pageSize })
   const conds = ['ro.deleted_at IS NULL']
   const params = []
   if (keyword) { conds.push('(ro.refund_no LIKE ? OR ro.sale_order_no LIKE ? OR ro.customer_name LIKE ?)'); const k = `%${keyword}%`; params.push(k, k, k) }
@@ -94,7 +94,7 @@ async function findAll({ page = 1, pageSize = 20, keyword = '', saleOrderNo = ''
       ORDER BY ro.created_at DESC, ro.id DESC LIMIT ? OFFSET ?`,
     [...params, ps, offset],
   )
-  return { list: rows.map(fmt), pagination: { page, pageSize: ps, total: Number(total) } }
+  return { list: rows.map(fmt), pagination: { page: currentPage, pageSize: ps, total: Number(total) } }
 }
 
 async function readRefund(db, id, scopeWarehouseIds, trace) {
@@ -180,7 +180,7 @@ async function create(d, operator, scopeWarehouseIds = null, requestKey = null) 
         FOR UPDATE`,
       [condParam],
     )
-    if (!sale) throw new AppError('关联销售单不存在', 404)
+    if (!sale) throw new AppError('关联销售单不存在', 404, 'REFUND_SALE_NOT_FOUND')
     await assertSaleDocumentInScope(conn, scopeWarehouseIds, sale.sale_order_id, { entityName: '退款单', currentRead: true })
     if (!Number.isInteger(accountId) || accountId <= 0) {
       throw new AppError('请选择退款资金账户（退款必须落地资金流水与会计凭证）', 400, 'REFUND_ACCOUNT_REQUIRED')

@@ -496,6 +496,177 @@ test('R1: GET /sessions、PATCH /sessions/:id/title 与 loop done 均脱敏旧�
   }
 });
 
+test('finance.query 筛选按原动作透传创建日、汇款日与核销状态，撤权不发请求', async () => {
+  const tool = registry.get('finance.query');
+  const both = { startDate: '2024-02-01', endDate: '2024-02-29' };
+  const party = { partyType: 'supplier', partyId: 41, status: '2' };
+  const supplierQuery = { type: '1', partyId: '41', status: '2' };
+  const actions = [
+    ['unsettled_payments', '/api/payments/', 'payment.view', party, { ...supplierQuery, status: 'unsettled' }],
+    ['payment_records', '/api/payments/', 'payment.view', party, supplierQuery],
+    ['statements', '/api/payments/statements', 'payment.view', party, supplierQuery],
+    ['refunds', '/api/refunds', 'refund.order.view', { status: '2' }, { status: '2' }],
+    ['receipts', '/api/payments/receipts', 'payment.view', { ...party, partyName: '合成方' }, { ...supplierQuery, partyName: '合成方' }],
+  ];
+  for (const [action, endpoint, permission, args, expected] of actions) {
+    const calls = [];
+    const data = { list: [{ id: 7 }], pagination: { total: 5 } };
+    const client = { async get(path) {
+      const url = new URL(path, 'http://fixture.invalid');
+      calls.push([url.pathname, Object.fromEntries(url.searchParams)]);
+      return data;
+    } };
+    const run = (params, perm = permission) => tool.run(client, { action, ...params },
+      makeActor({ warehouseIds: [6], permissions: ['assistant.use', perm] }));
+    const wrong = permission === 'payment.view' ? 'refund.order.view' : 'payment.view';
+    await assert.rejects(() => run({ ...args, ...both }, wrong), { status: 403, code: 'PERMISSION_DENIED' });
+    assert.equal(calls.length, 0);
+    await run({});
+    const defaults = action === 'unsettled_payments' ? { type: '2', status: 'unsettled' } : {};
+    assert.deepEqual(calls.pop(), [endpoint, { ...defaults, page: '1', pageSize: '30' }], action);
+    for (const dates of [both, { startDate: both.startDate }, { endDate: both.endDate }, {}]) {
+      const page = { page: 2, pageSize: 150, keyword: '单号 + 甲' };
+      const result = await run({ ...args, ...dates, ...page });
+      assert.deepEqual(result.data, data);
+      assert.deepEqual(calls.pop(), [endpoint,
+        { ...expected, ...dates, page: '2', pageSize: '100', keyword: page.keyword }], action);
+    }
+    assert.equal(calls.length, 0);
+  }
+  assert.match(tool.description, /账款创建日/);
+  assert.match(tool.description, /对账单创建日/);
+  assert.match(tool.description, /退款单创建日/);
+  assert.match(tool.description, /汇款日/);
+});
+
+test('finance.query 新增的创建日筛选拒绝非法或倒序日期，不重试无条件查询', async () => {
+  const tool = registry.get('finance.query');
+  const actor = makeActor({ permissions: ['assistant.use', 'payment.view', 'refund.order.view'] });
+  let calls = 0;
+  const client = { async get() { calls++; } };
+  for (const action of ['unsettled_payments', 'statements', 'refunds']) {
+    for (const invalid of [
+      { startDate: '2023-02-29' }, { endDate: '2024-13-01' }, { startDate: '2024-01-31T16:00:00Z' },
+      { startDate: '2024-03-01', endDate: '2024-02-29' },
+    ]) {
+      await assert.rejects(() => tool.run(client, { action, ...invalid }, actor), { status: 400 });
+    }
+  }
+  assert.equal(calls, 0);
+});
+
+test('finance.query 收付款单状态须为核销阶段，错误条件不能退回查全部', async () => {
+  const tool = registry.get('finance.query');
+  const actor = makeActor({ permissions: ['assistant.use', 'payment.view'] });
+  const seen = [];
+  const client = { async get(path) { seen.push(new URL(path, 'http://fixture.invalid').searchParams.get('status')); } };
+  const run = status => tool.run(client, { action: 'receipts', status }, actor);
+  for (const valid of ['1', '2', '3', '']) await run(valid);
+  for (const invalid of ['0', '4', '已核销', '2.1', '1,2']) {
+    await assert.rejects(() => run(invalid), { status: 400 });
+  }
+  assert.deepEqual(seen, ['1', '2', '3', null]);
+  assert.match(tool.parameters.properties.status.description, /1.*待核销.*2.*部分核销.*3.*已核销/);
+});
+
+test('XMS-19: 供应商退款只按阶段分页，不把不支持的条件改成全量查询', async () => {
+  const tool = registry.get('finance.query');
+  const actor = makeActor({ warehouseIds: [6], permissions: [
+    'assistant.use', 'supplier.refund.view', 'purchase.order.view', 'return.order.view', 'payment.view',
+  ] });
+  const calls = [];
+  const client = { async get(path) {
+    const url = new URL(path, 'http://fixture.invalid');
+    assert.equal(url.pathname, '/api/supplier-refunds');
+    const q = Object.fromEntries(url.searchParams);
+    calls.push(q);
+    return { list: [{ id: 88, status: Number(q.status || 3) }], total: 101, page: Number(q.page), pageSize: Number(q.pageSize) };
+  } };
+  const run = (args, who = actor) => tool.run(client, { action: 'supplier_refunds', ...args }, who);
+  await run({});
+  await run({ keyword: '', startDate: '', endDate: '', status: '' });
+  assert.deepEqual(calls, [{ page: '1', pageSize: '30' }, { page: '1', pageSize: '30' }]);
+  for (const status of ['1', '2', '3', '4']) {
+    const result = await run({ status, partyType: 'supplier', page: 2, pageSize: 200 });
+    assert.deepEqual(calls.at(-1), { status, page: '2', pageSize: '100' });
+    assert.equal(result.data.total, 101);
+    assert.equal(result.data.list[0].status, Number(status));
+  }
+  for (const params of [
+    { keyword: '合成单位' }, { startDate: '2026-01-01' }, { endDate: '2026-01-31' },
+    { partyId: 42 }, { partyName: '合成单位' }, { partyType: 'customer' }, { topLimit: 5 },
+    { status: '0' }, { status: '5' }, { status: '1,2' }, { status: '已收退款' }, { status: ['3'] },
+  ]) await assert.rejects(() => run({ status: '2', ...params }), { status: 400 });
+  await assert.rejects(() => run({ status: '3', keyword: '合成' },
+    { ...actor, permissions: actor.permissions.filter(p => p !== 'supplier.refund.view') }),
+  { status: 403, code: 'PERMISSION_DENIED' });
+  assert.equal(calls.length, 6);
+  assert.match(tool.parameters.properties.status.description, /supplier_refunds.*1.*草稿.*2.*待收退款.*3.*已收退款.*4.*已取消/);
+});
+
+test('XMS-19: 供应商退款不能展示与指定阶段不符的旧回包，保留原服务拒绝', async () => {
+  const tool = registry.get('finance.query');
+  const actor = makeActor({ permissions: ['assistant.use', 'supplier.refund.view'] });
+  const args = { action: 'supplier_refunds', status: '3' };
+  const run = get => tool.run({ get }, args, actor);
+  await assert.rejects(() => run(async () => ({ list: [{ status: 3 }, { status: 1 }], total: 2 })), /阶段/);
+  await assert.rejects(() => run(async () => ({ list: [{ status: [3] }], total: 1 })), /阶段/);
+  await assert.rejects(() => run(async () => ({ total: 0 })), /阶段/);
+  const forbidden = Object.assign(new Error('原单查看权已撤销'), { status: 403 });
+  await assert.rejects(() => run(async () => { throw forbidden; }), error => error === forbidden);
+  assert.deepEqual((await run(async () => ({ list: [], total: 0 }))).data.list, []);
+});
+
+test('XMS-13: 发票台账只按开票日传单边或双边范围，保留当前账套、分页、红冲状态和查看权', async () => {
+  const tool = registry.get('accounting.query');
+  const actor = makeActor({ companyId: 3, permissions: ['assistant.use', 'invoice.view'] });
+  const calls = [];
+  const client = {
+    companyId: 3,
+    async get(path, options) {
+      const url = new URL(path, 'http://fixture.invalid');
+      calls.push([url.pathname, Object.fromEntries(url.searchParams), options.companyId]);
+      return { list: [{ invoiceDate: '2024-02-28T16:00:00.000Z', statusName: '已红冲' }], pagination: { total: 2 } };
+    },
+  };
+  const query = (args, who = actor) => tool.run(client, { action: 'invoices', ...args }, who);
+  await query({});
+  const range = { startDate: '2024-02-01', endDate: '2024-02-29' };
+  const output = await query({ ...range, keyword: '合成方', companyId: 4, page: 2, pageSize: 1 });
+  await query({ startDate: '2024-02-29' });
+  await query({ endDate: '2024-02-29' });
+  await assert.rejects(() => query(range, { ...actor, permissions: ['assistant.use', 'invoice.manage'] }));
+  const base = '/api/accounting/invoices';
+  const defaults = { page: '1', pageSize: '30' };
+  assert.deepEqual(calls, [
+    [base, defaults, 3],
+    [base, { ...range, keyword: '合成方', page: '2', pageSize: '1' }, 4],
+    [base, { ...defaults, startDate: '2024-02-29' }, 3],
+    [base, { ...defaults, endDate: '2024-02-29' }, 3],
+  ]);
+  assert.equal(output.companyId, 4);
+  assert.equal(output.data.list[0].invoiceDate, '2024-02-28T16:00:00.000Z');
+  assert.equal(output.data.list[0].statusName, '已红冲');
+  assert.equal(output.data.pagination.total, 2);
+  for (const field of ['startDate', 'endDate']) {
+    assert.match(tool.parameters.properties[field].description, /开票日.*YYYY-MM-DD/);
+  }
+  assert.match(tool.description, /红冲/);
+  assert.match(tool.description, /当前页/);
+  assert.match(tool.description, /invoiceDate.*北京时间/);
+  const invalidCalls = [];
+  const invalidClient = {
+    ...client,
+    async get(path) {
+      invalidCalls.push(new URL(path, 'http://fixture.invalid').searchParams.get('startDate'));
+      throw new Error('INVALID_INVOICE_DATE_RANGE');
+    },
+  };
+  await assert.rejects(() => tool.run(invalidClient, { action: 'invoices', startDate: '2023-02-29' }, actor),
+    /INVALID_INVOICE_DATE_RANGE/);
+  assert.deepEqual(invalidCalls, ['2023-02-29']);
+});
+
 // ─── R2: accounting.query & operations.extended_query 账套回标一致 ─────────────
 test('R2: accounting.query 与账套级 operations.extended_query 省略 companyId 时按请求账套返回且显式参数一致', async () => {
   const actor = makeActor({ companyId: 2, permissions: ['assistant.use', 'invoice.view', 'hr.payroll.view'] });

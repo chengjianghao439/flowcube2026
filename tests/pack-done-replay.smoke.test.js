@@ -210,11 +210,44 @@ async function main() {
       return recv.containerId
     }
 
-    const createBox = (taskId, requestKey) => http.post('/api/packages', {
+    const createBox = (taskId, requestKey, remark) => http.post('/api/packages', {
       token,
       headers: pdaHeaders(requestKey ? { 'X-Request-Key': requestKey } : {}),
-      json: { warehouseTaskId: taskId },
+      json: { warehouseTaskId: taskId, remark },
     })
+
+    async function checkCreateRemark(taskId, createKey, original, note) {
+      const scoped = `package.create.${taskId}`
+      const conflict = async (k, remark) => {
+        const r = await createBox(taskId, k, remark)
+        assert.equal(r.status, 409, '换备注不能冒用原建箱结果')
+        assert.equal(r.data.code, 'REQUEST_BODY_CONFLICT')
+        assert.ok(r.data.data == null)
+      }
+      await conflict(createKey, '其他包装要求')
+      // 建箱从引入请求键起就使用带任务编号的动作。老结果不带备注，按原箱核对，不能要求箱子仍未封箱。
+      const oldKey = key('legacy-create')
+      const copied = await q(`INSERT INTO operation_requests
+        (request_key, action, user_id, status, response_json, response_message, resource_type, resource_id)
+        SELECT ?, action, user_id, status, response_json, response_message, resource_type, resource_id
+          FROM operation_requests WHERE request_key=? AND action=? AND status=1 AND resource_id=? AND request_fingerprint IS NOT NULL`,
+      [oldKey, createKey, scoped, taskId])
+      assert.equal(copied.affectedRows, 1)
+      for (const k of [createKey, oldKey]) {
+        assert.deepEqual(must(await createBox(taskId, k, note), '原备注重放'), original)
+        await conflict(k, note == null ? '加防护层' : undefined)
+        await conflict(k, note == null ? '' : note.trim())
+        for (const action of ['package.create', scoped]) {
+          const r = must(await http.get(`/api/system/request-status/${k}?action=${action}`, { token, headers: pdaHeaders() }), '查原建箱回执')
+          assert.deepEqual(r.data, original)
+        }
+      }
+      const boxes = await q('SELECT id, barcode, remark FROM packages WHERE warehouse_task_id=?', [taskId])
+      assert.equal(boxes.length, 1)
+      assert.equal(Number(boxes[0].id), original.id)
+      assert.equal(boxes[0].barcode, original.barcode)
+      assert.equal(boxes[0].remark, note ?? null)
+    }
 
     /** 造一个到「待打包(5) + 已装箱 + 箱已 finish（产生箱贴 job）」的任务 */
     async function packedTask(qty, openBox = async taskId => must(await createBox(taskId), '建箱')) {
@@ -350,6 +383,21 @@ async function main() {
       must(await packDoneReq(t.taskId, key('packdone')), '完成打包')
       assert.equal(must(await createBox(t.taskId, createKey), '推进后仍能取原箱').id, t.pkgId)
       assert.equal((await createBox(t.taskId, key('create-box-new'))).status, 400)
+      await checkCreateRemark(t.taskId, createKey, must(await createBox(t.taskId, createKey), '原建箱记录'))
+    })
+
+    await check('有备注的箱子封箱后仍按原样核对备注，同键不得改写或删除', async () => {
+      const createKey = key('create-box-note')
+      const note = '  玻璃件单独隔离  '
+      let original
+      const t = await packedTask(10, async taskId => {
+        original = must(await createBox(taskId, createKey, note), '建箱并保留备注')
+        return original
+      })
+      await checkCreateRemark(t.taskId, createKey, original, note)
+      await consumePackageLabelJob(t.printJobId)
+      must(await packDoneReq(t.taskId, key('packdone')), '完成打包')
+      assert.deepEqual(must(await createBox(t.taskId, createKey, note), '完成后取原箱'), original)
     })
 
     // ══ P1【正确语义】原 key 重放 ⇒ 200 且回原回执 ══════════════════════════

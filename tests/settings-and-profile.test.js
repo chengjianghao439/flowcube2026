@@ -91,6 +91,7 @@ test('settings.service.updateMany 忽略停用项、校验邮箱/加价率/默�
     { key_name: 'code_prefix_sale', type: 'text' },
     { key_name: 'low_stock_threshold', type: 'number' },
     { key_name: 'company_logo', type: 'image' },
+    { key_name: 'company_logo_version', type: 'text' },
   ]
   const writes = []
   const query = async (sql, params) => {
@@ -140,9 +141,165 @@ test('settings.service.updateMany 忽略停用项、校验邮箱/加价率/默�
     err => err.code === 'SETTINGS_KEY_SPECIAL',
   )
   await assert.rejects(
+    () => service.updateMany({ company_logo_version: 'other' }),
+    err => err.code === 'SETTINGS_KEY_SPECIAL',
+  )
+  await assert.rejects(
     () => service.updateMany({ unknown_evil_key: '1' }),
     err => err.code === 'SETTINGS_KEY_NOT_ALLOWED',
   )
+})
+
+function logoFixture(legacy = '') {
+  const stamp = '20261225153000'
+  const values = new Map([['company_logo', legacy], ['company_logo_updated_at', legacy ? stamp : '']])
+  const state = { failVersion: false, bodyReads: 0, releases: 0, rollbacks: 0 }
+  let writes
+  const pool = {
+    async query(sql) {
+      if (sql.startsWith('SELECT key_name FROM')) {
+        const key = sql.match(/key_name='(\w+)'/)[1]
+        return [values.has(key) ? [{ key_name: key }] : []]
+      }
+      if (sql.includes('AS logo_version')) {
+        assert.match(sql, /OCTET_LENGTH\(value\)/)
+        assert.doesNotMatch(sql, /SELECT value FROM sys_settings WHERE key_name='company_logo'/)
+        const legacyVersion = values.get('company_logo') ? '' : null
+        const version = values.get('company_logo_version')
+        if (version && legacyVersion == null) {
+          assert.match(sql, /OCTET_LENGTH\(img\.value\)\s*>\s*0/)
+        }
+        return [[{
+          stamp: values.get('company_logo_updated_at'),
+          logo_version: legacyVersion == null ? null : version ?? legacyVersion,
+        }]]
+      }
+      if (sql.startsWith('SELECT value FROM')) {
+        state.bodyReads++
+        return [[{ value: values.get('company_logo') }]]
+      }
+      if (sql.includes('WHERE key_name IN')) {
+        const rows = []
+        for (const [key_name, value] of values) {
+          if (!sql.includes("'" + key_name + "'")) continue
+          if (key_name === 'company_logo') state.bodyReads++
+          rows.push({ key_name, value })
+        }
+        return [rows]
+      }
+      if (sql.includes('FROM sys_settings ORDER BY')) {
+        return [Array.from(values, ([key_name, value]) => ({ key_name, value }))]
+      }
+      throw new Error('未知公司标识查询')
+    },
+    async getConnection() {
+      return {
+        async beginTransaction() { writes = new Map() },
+        async query(sql, args) {
+          if (/^UPDATE sys_settings SET value=/.test(sql)) {
+            writes.set(args[1], args[0])
+          } else if (sql.includes('INSERT INTO sys_settings') && sql.includes('company_logo_version')) {
+            assert.match(sql, /ON DUPLICATE KEY UPDATE/i)
+            if (state.failVersion) throw new Error('模拟版本写入失败')
+            writes.set('company_logo_version', args[0])
+          } else throw new Error('未知公司标识写入')
+        },
+        async commit() { for (const [k, v] of writes) values.set(k, v) },
+        async rollback() { writes.clear(); state.rollbacks++ },
+        release() { state.releases++ },
+      }
+    },
+  }
+  const service = loadModule('backend/src/modules/settings/settings.service.js', {
+    '../../config/db': { pool },
+    '../../utils/imageUpload': { ...imageUpload, buildBeijingTimestamp: () => stamp },
+  })
+  const controller = loadModule('backend/src/modules/settings/settings.controller.js', { './settings.service': service })
+  async function image(url) {
+    const headers = {}
+    const query = Object.fromEntries(new URL(url, 'http://127.0.0.1').searchParams)
+    const res = {
+      set(k, v) { headers[k] = v },
+      send(bytes) { return { headers, bytes } },
+      status(code) { return { json: data => ({ code, data }) } },
+    }
+    return controller.getLogoImage({ query }, res, err => { throw err })
+  }
+  return { service, state, stamp, image, values }
+}
+
+const logoUrl = bytes => 'data:image/png;base64,' + bytes.toString('base64')
+
+test('公司标识同秒、同类型、同长度更换，元数据按内容更新且不取图片正文', async () => {
+  const { service, state, stamp } = logoFixture()
+  const a = Buffer.from('89504e470d0a1a0a0100', 'hex')
+  const b = Buffer.from('89504e470d0a1a0a0101', 'hex')
+  await service.updateLogo(logoUrl(a))
+  const first = await service.getLogo()
+  await service.updateLogo(logoUrl(b))
+  const second = await service.getLogo()
+  assert.equal(first.updatedAt, stamp)
+  assert.equal(second.updatedAt, stamp)
+  assert.notEqual(first.url, second.url)
+  const hash = require('node:crypto').createHash('sha256').update(b).digest('hex')
+  assert.equal(second.url, '/api/settings/logo/image?v=' + stamp + '&h=' + hash)
+  assert.deepEqual(Object.keys(second).sort(), ['updatedAt', 'url'])
+  assert.equal(state.bodyReads, 0)
+  assert.equal((await service.getAll()).map.company_logo_version, undefined)
+  await service.updateLogo(logoUrl(a))
+  assert.equal((await service.getLogo()).url, first.url)
+  assert.equal(await service.getLogoImage(), logoUrl(a))
+})
+
+test('公司标识替换后旧地址仍能显示，不把新图缓存在旧内容地址下', async () => {
+  const { service, image } = logoFixture()
+  const a = Buffer.from('89504e470d0a1a0a01', 'hex')
+  const b = Buffer.from('89504e470d0a1a0a02', 'hex')
+  await service.updateLogo(logoUrl(a))
+  const first = await service.getLogo()
+  await service.updateLogo(logoUrl(b))
+  const current = await image((await service.getLogo()).url)
+  const stale = await image(first.url)
+  assert.deepEqual(current.bytes, b)
+  assert.deepEqual(stale.bytes, b)
+  assert.match(current.headers['Cache-Control'], /max-age=3600/)
+  assert.equal(stale.headers['Cache-Control'], 'no-store')
+  assert.equal(stale.headers['X-Content-Type-Options'], 'nosniff')
+  assert.match(stale.headers['Content-Security-Policy'], /sandbox/)
+})
+
+test('公司标志图片为空时，残留版本号不能让页面继续使用已失效的图片地址', async () => {
+  for (const missing of ['', null]) {
+    const { service, values, image, stamp } = logoFixture()
+    const original = logoUrl(Buffer.from('89504e470d0a1a0a01', 'hex'))
+    await service.updateLogo(original)
+    const saved = await service.getLogo()
+    assert.match(saved.url, /&h=[a-f0-9]{64}$/)
+    values.set('company_logo', missing)
+    assert.deepEqual({ ...await service.getLogo() }, { url: '', updatedAt: stamp })
+    assert.equal((await image(saved.url)).code, 404)
+    await service.updateLogo(original)
+    assert.equal((await service.getLogo()).url, saved.url)
+  }
+})
+
+test('公司标识空图和旧版无摘要图保持兼容，拒绝空提交和版本写失败时整笔回滚', async () => {
+  const empty = logoFixture()
+  assert.equal((await empty.service.getLogo()).url, '')
+  assert.equal((await empty.image('/api/settings/logo/image')).code, 404)
+  const a = Buffer.from('89504e470d0a1a0a01', 'hex')
+  const { service, image, stamp, state } = logoFixture(logoUrl(a))
+  const legacy = await service.getLogo()
+  assert.equal(legacy.url, '/api/settings/logo/image?v=' + stamp)
+  assert.deepEqual((await image(legacy.url)).bytes, a)
+  assert.deepEqual((await image('/api/settings/logo/image')).bytes, a)
+  await assert.rejects(service.updateLogo(''), { code: 'LOGO_INVALID' })
+  state.failVersion = true
+  await assert.rejects(service.updateLogo(logoUrl(Buffer.from('89504e470d0a1a0a02', 'hex'))), /模拟版本写入失败/)
+  assert.equal(state.rollbacks, 1)
+  assert.equal(state.releases, 1)
+  assert.equal((await service.getLogo()).url, legacy.url)
+  assert.equal(await service.getLogoImage(), logoUrl(a))
 })
 
 test('users.routes PUT /me 严格拒绝提权字段并放行合法个人资料', () => {

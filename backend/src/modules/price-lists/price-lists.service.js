@@ -3,6 +3,7 @@ const AppError = require('../../utils/AppError')
 const { appendChangeAudit, assertChangeRequest, bindChangeRequest, normalizeReason } = require('../document-activity/document-change-audit')
 const { beginOperationRequest, completeOperationRequest } = require('../../utils/operationRequest')
 const { priceLevelLabel } = require('../../utils/priceLevels')
+const { priceListRowId, priceListSalePrice, PRICE_LIST_OVERFLOW } = require('./price-list-values')
 const { assertSqlIdentifier } = require('../../utils/sqlIdentifier')
 
 const findAll = async () => {
@@ -62,6 +63,7 @@ const create = async (name, remark) => {
 }
 
 const updateItems = async (listId, items, { operator = null, changeReason = null, requestKey = null } = {}) => {
+  if (priceListRowId(listId) == null) throw new AppError('价格表编号无效', 400, 'INVALID_ID')
   normalizeReason(changeReason)
   const conn = await pool.getConnection()
   try {
@@ -76,16 +78,14 @@ const updateItems = async (listId, items, { operator = null, changeReason = null
     const [before] = await conn.query('SELECT * FROM price_list_items WHERE list_id=? ORDER BY id FOR UPDATE', [listId])
     if (!Array.isArray(items)) throw new AppError('价格表明细格式无效', 400)
     const byProductId = new Map()
-    for (const item of items) {
-      if (!item || typeof item !== 'object') throw new AppError('价格表明细项格式无效', 400)
-      const productId = Number(item.productId)
-      if (!Number.isInteger(productId) || productId <= 0) continue
-      if (item.salePrice === '' || item.salePrice == null) continue
-      const salePrice = Number(item.salePrice)
-      if (!Number.isFinite(salePrice) || salePrice < 0) {
-        throw new AppError('价格表售价必须为大于等于 0 的有效数字', 400)
+    for (const [index, item] of items.entries()) {
+      const productId = priceListRowId(item?.productId)
+      if (productId == null) throw new AppError('价格表第 ' + (index + 1) + ' 行商品编号无效', 400)
+      const salePrice = priceListSalePrice(item.salePrice)
+      if (salePrice == null || salePrice >= PRICE_LIST_OVERFLOW) {
+        throw new AppError('价格表第 ' + (index + 1) + ' 行售价无效，请填写 0 至 99999999.9999 的数字', 400)
       }
-      byProductId.set(productId, { ...item, productId, salePrice })
+      byProductId.set(productId, { productId, salePrice })
     }
     const validItems = Array.from(byProductId.values())
     if (validItems.length) {

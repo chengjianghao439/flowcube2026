@@ -22,15 +22,30 @@
     "semver": "^7.8.6"
   },
   "devDependencies": {
+    "@electron/get": "5.1.0",
     "electron": "44.12.2",
     "electron-builder": "26.15.3",
-    "undici": "7.30.5"
+    "http-proxy-agent": "7.0.2",
+    "https-proxy-agent": "7.0.6",
+    "undici": "7.30.5",
+    "temp": "file:build-support/installer-temp"
   },
   "overrides": {
     "@electron/get": "5.1.0",
     "cross-spawn": "^7.1.2",
     "plist": "^5.0.1",
-    "tar": "^8.0.5"
+    "tar": "^8.0.5",
+    "@electron/asar": "4.3.4",
+    "electron-winstaller": {
+      "temp": "$temp"
+    },
+    "app-builder-lib": {
+      "minimatch@^10.2.5": "11.0.28",
+      "semver@~7.7.3": "$semver"
+    },
+    "@electron/universal": {
+      "minimatch@^9.0.3": "11.0.28"
+    }
   },
   "build": {
     "appId": "com.flowcube.erp",

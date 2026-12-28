@@ -11,6 +11,7 @@ const { pool } = require('../backend/src/config/db')
 const { createLogger } = require('./helpers/smokeTestKit')
 const reports = require('../backend/src/modules/reports/reports.service')
 const scans = require('../backend/src/modules/scan-logs/scan-logs.service')
+const { assign } = require('../backend/src/modules/warehouse-tasks/warehouse-tasks.command')
 const logger = require('../backend/src/utils/logger')
 const { beijingTodayYmd } = require('../backend/src/utils/backendTime')
 const { PERMISSIONS } = require('../backend/src/constants/permissions')
@@ -207,6 +208,39 @@ async function main() {
     log.assert('真实 HTTP PDA 日期和用户仓库范围传到服务', httpStats.body.data?.[0]?.errorCount === 12 && httpStats.body.data?.[0]?.scanCount === 2 && httpAnomaly.body.data?.summary.totalErrors === 12 && httpAnomaly.body.data?.summary.totalUndos === 2)
     log.assert('真实 HTTP PDA 任务详情允许同仓、拒绝跨仓', (await request(users[0], `${scanUrl}/task/${a}`)).status === 200 && (await request(users[0], `${scanUrl}/task/${b}`)).status === 403)
 
+    // 在分配请求已读到旧状态后，用同一专属夹具提交另一次操作。每次先验证正常重复分配。
+    const assignee = { userId: users[0], userName: mark }
+    const replacement = { userId: users[1], userName: mark + 'B' }
+    for (const mutation of [
+      { status: WT_STATUS.CANCELLED }, { status: WT_STATUS.SHIPPED },
+      { warehouse_id: warehouses[1] }, { deleted_at: today },
+    ]) {
+      const id = await addTask(warehouses[0], today, WT_STATUS.PENDING)
+      const scope = [warehouses[0]]
+      await assert.rejects(assign(id, assignee, [warehouses[1]]), { code: 'WAREHOUSE_SCOPE_DENIED' })
+      await assign(id, assignee, scope)
+      await assign(id, assignee, scope)
+      const original = pool.query
+      let changed = false
+      pool.query = async function (sql, params) {
+        if (!changed && /^UPDATE warehouse_tasks\s+SET assigned_to/i.test(sql.trim())) {
+          changed = true
+          const [updated] = await original.call(pool, 'UPDATE warehouse_tasks SET ? WHERE id=?', [mutation, id])
+          assert.equal(updated.affectedRows, 1)
+        }
+        return original.call(pool, sql, params)
+      }
+      try {
+        await assert.rejects(assign(id, replacement, scope), { statusCode: 409, code: 'WAREHOUSE_TASK_ASSIGN_STATUS_CONFLICT' })
+      } finally {
+        pool.query = original
+      }
+      assert.equal(changed, true)
+      const [[row]] = await pool.query('SELECT assigned_to,assigned_name FROM warehouse_tasks WHERE id=?', [id])
+      log.assert(`分配操作员写入前任务变化时保留原分配（${Object.keys(mutation)[0]}）`,
+        Number(row.assigned_to) === assignee.userId && row.assigned_name === assignee.userName)
+      if (mutation.status) await assert.rejects(assign(id, replacement, scope), { statusCode: 400 })
+    }
   } finally {
     if (server) await new Promise(resolve => server.close(resolve))
     logger.warn = originalWarn

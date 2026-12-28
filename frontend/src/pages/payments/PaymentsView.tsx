@@ -16,7 +16,8 @@ import { ReceiptPanel, type ReceiptPanelHandle } from '@/components/shared/Recei
 import { PaymentQueryDialog, PaymentQueryBar } from '@/components/shared/PaymentQueryDialog'
 import { EMPTY_PAYMENT_QUERY, type PaymentQueryValues } from '@/components/shared/paymentQuery'
 import { getPaymentsApi, batchConfirmPaymentsApi } from '@/api/payments'
-import { useMutation, useQueryClient } from '@tanstack/react-query'
+import { confirmationAmount, confirmationFor, usePaymentConfirmation } from '@/components/shared/payments/usePaymentConfirmation'
+import { usePaymentViewInvalidation } from '@/components/shared/payments/usePaymentViewInvalidation'
 import type { PaymentRecord } from '@/api/payments'
 import { IMMEDIATE_SETTLEMENT_TYPES } from '@/generated/status'
 import type { TableColumn } from '@/types'
@@ -94,15 +95,8 @@ export default function PaymentsView({ type }: { type: PaymentType }) {
   // 手工应付（无单据应付）的录入弹窗，仅应付页有
   const [createOpen, setCreateOpen] = useState(false)
   const { can } = usePermission()
-  const qc = useQueryClient()
-  const batchConfirmMut = useMutation({
-    mutationFn: (ids: number[]) => batchConfirmPaymentsApi(ids),
-    onSuccess: (res) => {
-      toast.success(`批量确认完成：已确认 ${res.confirmed} 笔`)
-      qc.invalidateQueries({ queryKey: ['payments'] })
-    },
-    onError: (e: Error) => toast.error(e.message || '批量确认失败'),
-  })
+  const invalidatePaymentViews = usePaymentViewInvalidation()
+  const batch = usePaymentConfirmation(isPayable && active && tab === 'records', JSON.stringify(query))
   // 核销 tab 的动作按钮挪到本页 PageHeader（与「按单登记」tab 对齐），通过 ref 触发面板内部动作
   const receiptRef = useRef<ReceiptPanelHandle>(null)
   const [filterSlot, setFilterSlot] = useState<HTMLDivElement | null>(null)
@@ -128,11 +122,33 @@ export default function PaymentsView({ type }: { type: PaymentType }) {
   }
 
   const { data, isLoading, isFetching, isPaused, isError, error, refetch } = useVisibleQuery({
-    queryKey: ['payments', { type, query }],
-    queryFn: () => getPaymentsApi({ ...exportParams, page: 1, pageSize: PAGE_SIZE, settlementTypes: IMMEDIATE_SCOPE }),
-    enabled: active && tab === 'records',
+    queryKey: ['payments', { type, query }, ...batch.scope],
+    queryFn: () => getPaymentsApi({ ...exportParams, page: 1, pageSize: PAGE_SIZE, settlementTypes: IMMEDIATE_SCOPE,
+      ...(batch.allowed ? { includeConfirmation: '1' } : {}) }),
+    enabled: active && tab === 'records' && can(PERMISSIONS.PAYMENT_VIEW),
   })
   const total = data?.pagination?.total ?? 0
+  const candidates = batch.allowed && !isError ? data?.list.filter(row => row.confirmStatus === 0) ?? [] : []
+  const previews = candidates.flatMap(row => {
+    const preview = confirmationFor(row)
+    return preview ? [{ id: row.id, ...preview }] : []
+  })
+  const incomplete = previews.length !== candidates.length || new Set(previews.map(p => p.id)).size !== candidates.length
+  const ready = previews.length > 0 && !incomplete && !isFetching && !isPaused && !batch.pending
+  function confirmBatch() {
+    if (!ready) return
+    batch.confirm({
+      submit: async config => {
+        const result = await batchConfirmPaymentsApi(previews, config)
+        if (result?.requested !== previews.length || !Number.isSafeInteger(result.confirmed)
+          || result.confirmed < 0 || result.confirmed > result.requested) throw new Error('批量确认结果与原账款不符，请刷新核对')
+        const skipped = result.requested - result.confirmed
+        return `已确认 ${result.confirmed} 笔应付${skipped ? `，跳过 ${skipped} 笔` : ''}`
+      },
+      completed: invalidatePaymentViews,
+      refresh: invalidatePaymentViews,
+    })
+  }
 
   /** 筛选/搜索变化一律回到第一页 */
   const applyQuery = (q: PaymentQueryValues) => { setQuery(q); }
@@ -140,7 +156,7 @@ export default function PaymentsView({ type }: { type: PaymentType }) {
   const columns: TableColumn<PaymentRecord>[] = [
     { key: 'orderNo', title: '关联单号', width: 160, render: (_, row) => <FinanceOrderLink {...row} enabled={active && tab === 'records' && row.type === type && !isFetching && !isPaused && !isError} /> },
     { key: 'partyName', title: copy.party, width: 140 },
-    { key: 'totalAmount', title: '总金额', width: 100, align: 'right', render: (v) => <span className="tabular-nums">{money(Number(v))}</span> },
+    { key: 'totalAmount', title: '总金额', width: 100, align: 'right', render: (_, row) => <span className="tabular-nums">{confirmationAmount(row)}</span> },
     { key: 'paidAmount', title: copy.amountCol, width: 100, align: 'right', render: (v) => <span className="tabular-nums text-success-ink">{money(Number(v))}</span> },
     { key: 'balance', title: '余额', width: 100, align: 'right', render: (v) => <span className={`tabular-nums ${Number(v) > 0 ? 'font-medium text-destructive-ink' : 'text-muted-foreground'}`}>{money(Number(v))}</span> },
     { key: 'status', title: '状态', width: 130, render: (v, row) => {
@@ -189,12 +205,9 @@ export default function PaymentsView({ type }: { type: PaymentType }) {
               导出 Excel
             </Button>
             <Button variant="outline" onClick={() => setQueryOpen(true)}>查询</Button>
-            {isPayable && can(PERMISSIONS.PAYMENT_CONFIRM) && (data?.list ?? []).some(r => r.confirmStatus === 0) && (
-              <Button variant="outline" disabled={batchConfirmMut.isPending} onClick={() => {
-                const ids = (data?.list ?? []).filter(r => r.confirmStatus === 0).map(r => r.id)
-                if (ids.length) batchConfirmMut.mutate(ids)
-              }}>
-                {batchConfirmMut.isPending ? '确认中…' : '一键确认本页应付'}
+            {candidates.length > 0 && (
+              <Button variant="outline" disabled={!ready} onClick={confirmBatch}>
+                {batch.pending ? '确认中…' : '一键确认本页应付'}
               </Button>
             )}
             {isPayable && can(PERMISSIONS.PAYMENT_CREATE) && (
@@ -231,6 +244,7 @@ export default function PaymentsView({ type }: { type: PaymentType }) {
           <section aria-label="现结账款" className="space-y-4">
           {isPayable && <h2 className="text-base font-semibold">现结账款</h2>}
 
+          {incomplete && !isFetching && <p role="alert" className="text-sm text-destructive-ink">部分应付缺少可核对的结算明细，请刷新后重试。若仍无法确认，请联系管理员检查服务版本。</p>}
           {isPayable && !isError && !isLoading && data && <SummaryStrip items={[{ label: '现结余额', value: money(data.summary.balance) }]} />}
           {isError ? <QueryErrorState error={error} onRetry={() => void refetch()} /> : <DataTable fluid virtualized columnStorageKey={`payments-${type}`} scrollLabel="账款表格" columns={columns} data={data?.list || []} loading={isLoading} isFetching={isFetching} />}
 

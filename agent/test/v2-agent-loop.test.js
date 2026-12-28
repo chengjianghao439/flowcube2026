@@ -10,36 +10,52 @@ const SUPER_ACTOR = {
   permissions: [], warehouseIds: null, unrestrictedWarehouseScope: true, isSuper: true,
 };
 
-test('统一 Agent Loop：并行只读工具 + tools.discover 动态解锁 + 遇错自主修正', async () => {
+// 替身模型只按工具回执作答。分发、权限、并行调度、会话和审计均走真实运行时。
+async function checkParallelReads({ reserved, invoiceAmount, expectedReply }) {
   const store = createMemorySessionStore();
   let inFlight = 0;
   let maxInFlight = 0;
   let step = 0;
-  const seenToolNamesPerStep = [];
-
+  const requests = [];
   const mockClient = {
-    async get(path) {
+    companyId: 3,
+    async get(path, opts) {
       if (path.startsWith('/api/assistant/context')) return { memoryItems: ['默认发主仓'], experienceItems: [] };
+      const url = new URL(path, 'http://fixture.invalid');
+      requests.push({ path: url.pathname, query: Object.fromEntries(url.searchParams), companyId: opts?.companyId });
       inFlight += 1;
-      if (inFlight > maxInFlight) maxInFlight = inFlight;
-      await new Promise(r => setTimeout(r, 15));
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await new Promise(resolve => setImmediate(resolve));
       inFlight -= 1;
-      if (path.startsWith('/api/search/')) return [{ type: 'product', id: 101, name: '缓冲铰链' }];
-      if (path.startsWith('/api/inventory/query-by-product')) return { productId: 101, productName: '缓冲铰链', containers: [{ remainingQty: 80 }] };
-      if (path.startsWith('/api/inventory/reservations')) return [{ quantity: 20 }];
-      if (path.startsWith('/api/accounting/periods')) return [{ period: '202611', status: 1 }];
-      return { list: [] };
+      if (url.pathname === '/api/search/') return [{ type: 'product', id: 101, name: '缓冲铰链' }];
+      if (url.pathname === '/api/inventory/query-by-product') {
+        return { productId: 101, productName: '缓冲铰链', containers: [{ warehouseId: 7, remainingQty: 80 }] };
+      }
+      if (url.pathname === '/api/inventory/reservations') {
+        return { productId: 101, warehouseId: 7, summary: { reserved, expected: 0, atp: 80 - reserved },
+          list: [], pagination: { page: 1, pageSize: 20, total: 0 } };
+      }
+      if (url.pathname === '/api/accounting/invoices') {
+        if (invoiceAmount == null) throw Object.assign(new Error('无权读取发票'), { status: 403, code: 'PERMISSION_DENIED' });
+        return { list: [{ invoiceNo: 'FP-101', amountWithTax: invoiceAmount }], pagination: { total: 1 } };
+      }
+      throw new Error('未预期的请求 ' + path);
     },
   };
 
-  const llmCall = async ({ tools }) => {
+  const llmCall = async ({ tools, messages }) => {
     step += 1;
-    seenToolNamesPerStep.push(tools.map(t => t.function.name));
+    const accounting = tools.find(t => t.function.name === 'accounting__query');
+    const receipt = (id) => {
+      const rows = messages.filter(m => m.role === 'tool' && m.tool_call_id === id);
+      assert.equal(rows.length, 1, '每个调用应有一份对应回执 ' + id);
+      return JSON.parse(rows[0].content);
+    };
     if (step === 1) {
-      // 第一步：并行检索 + 查库存 + 解锁会计工具
+      assert.equal(accounting, undefined);
       return {
         content: '',
-        reasoningContent: '先查商品与库存，同时解锁会计工具检查期间状态',
+        reasoningContent: '先查商品与库存，同时解锁发票查询',
         toolCalls: [
           { id: 'c1', function: { name: 'erp__search', arguments: '{"keyword":"缓冲铰链"}' } },
           { id: 'c2', function: { name: 'inventory__inspect', arguments: '{"action":"product_stock","productId":101}' } },
@@ -47,45 +63,99 @@ test('统一 Agent Loop：并行只读工具 + tools.discover 动态解锁 + 遇
         ],
       };
     }
+    assert.ok(accounting, 'discover 后下一轮应自动暴露 accounting__query');
     if (step === 2) {
-      // 第二步：accounting__query 已动态解锁！故意先传错参数测试遇错自恢复，再调正确参数
-      assert.ok(seenToolNamesPerStep[1].includes('accounting__query'), 'discover 后下一轮应自动暴露 accounting__query');
-      return {
-        content: '',
-        toolCalls: [
-          { id: 'c4', function: { name: 'accounting__query', arguments: '{"action":"periods"}' } },
-        ],
-      };
+      assert.ok(receipt('c3').data.unlocked.some(t => t.name === 'accounting.query'));
+      assert.ok(accounting.function.parameters.properties.action.enum.includes('invoices'));
+      return { content: '', toolCalls: [
+        { id: 'c4', function: { name: accounting.function.name, arguments: '{"action":' } },
+      ] };
     }
+    if (step === 3) {
+      const error = receipt('c4');
+      assert.equal(error.ok, false);
+      assert.equal(error.code, 'INVALID_TOOL_ARGS');
+      assert.equal(requests.some(r => r.path === '/api/accounting/invoices'), false);
+      return { content: '', toolCalls: [
+        { id: 'c5', function: { name: accounting.function.name, arguments: '{"action":"invoices","keyword":"FP-101"}' } },
+      ] };
+    }
+    assert.equal(step, 4);
+    const search = receipt('c1');
+    const stock = receipt('c2');
+    const invoices = receipt('c5');
+    assert.ok(search.ok && stock.ok);
+    const product = search.data.hits[0];
+    assert.equal(product.id, stock.data.productId);
+    const name = /^<untrusted_data source="tool:erp\.search:name">([^<>]+)<\/untrusted_data>$/.exec(product.name);
+    assert.ok(name, '商品名应作为不可信数据提供');
+    const { onHand, reservedQty, available } = stock.data;
+    const invoice = invoices.ok ? invoices.data.data.list[0] : null;
+    const detail = invoice ? `发票 ${invoice.invoiceNo} 价税合计 ${invoice.amountWithTax} 元。` : '发票未能核实。';
     return {
-      content: '已核查完毕：缓冲铰链现存 80、预占 20、可用 60；202611 会计期间处于开放状态。',
+      content: `${name[1]}现存 ${onHand}，预占 ${reservedQty}，可用 ${available}。${detail}`,
       toolCalls: [],
       usage: { inputTokens: 800, outputTokens: 120, totalTokens: 920 },
     };
   };
 
-  const runtime = createAgentRuntime({ store, llmCall, fastLlmCall: async () => ({ content: '铰链库存与账期核查' }) });
+  const title = Promise.withResolvers();
+  const runtime = createAgentRuntime({ store, llmCall, fastLlmCall: () => title.promise });
   const events = [];
   const res = await runtime.dispatch({
     method: 'POST',
     pathname: '/chat',
-    body: { message: '查下缓冲铰链库存，顺便看下本月会计期间有没有结账' },
+    body: { message: '核查商品 101 缓冲铰链的库存，再查发票 FP-101 的价税合计' },
     actor: SUPER_ACTOR,
     client: mockClient,
     emit: (type, payload) => events.push({ type, payload }),
   });
 
-  assert.ok(maxInFlight >= 2, `同轮只读工具应并行执行，实际最大并发 ${maxInFlight}`);
+  assert.ok(maxInFlight >= 2, '同轮只读工具应并行执行，实际最大并发 ' + maxInFlight);
+  assert.equal(step, 4);
+  assert.deepEqual(requests.map(r => r.path).sort(), [
+    '/api/accounting/invoices', '/api/inventory/query-by-product', '/api/inventory/reservations', '/api/search/',
+  ]);
+  assert.equal(requests.find(r => r.path === '/api/search/').query.q, '缓冲铰链');
+  assert.equal(requests.find(r => r.path === '/api/inventory/query-by-product').query.productId, '101');
+  assert.deepEqual(requests.find(r => r.path === '/api/inventory/reservations').query, { productId: '101', warehouseId: '7' });
+  const invoiceRequest = requests.find(r => r.path === '/api/accounting/invoices');
+  assert.equal(invoiceRequest.companyId, 3);
+  assert.equal(invoiceRequest.query.keyword, 'FP-101');
+  assert.equal(res.message.content, expectedReply);
   assert.match(res.message.content, /现存 80/);
-  // 首轮 done 不阻塞等待标题生成（先落即时兜底标题），后台异步精炼
+  const audit = await store.listToolAuditLogs({ userId: SUPER_ACTOR.id, sessionId: res.session.id });
+  assert.equal(audit.length, 5);
+  assert.deepEqual(audit.filter(row => row.toolName !== 'accounting.query' && row.status === 'ok')
+    .map(row => row.toolName).sort(), ['erp.search', 'inventory.inspect', 'tools.discover']);
+  const finalStatus = invoiceAmount == null ? 'denied' : 'ok';
+  assert.deepEqual(audit.filter(row => row.toolName === 'accounting.query').reverse()
+    .map(row => [row.status, row.errorCode, row.redactedArgs?.action]), [
+    ['error', 'INVALID_TOOL_ARGS', undefined],
+    [finalStatus, invoiceAmount == null ? 'PERMISSION_DENIED' : null, 'invoices'],
+  ]);
+  assert.deepEqual(events.filter(e => e.type === 'tool_start').map(e => e.payload.toolCallId).sort(),
+    ['c1', 'c2', 'c3', 'c4', 'c5']);
+  assert.deepEqual(events.filter(e => e.type === 'tool_result').map(e => [e.payload.toolCallId, e.payload.status]).sort(),
+    [['c1', 'ok'], ['c2', 'ok'], ['c3', 'ok'], ['c4', 'error'], ['c5', finalStatus]]);
+  assert.deepEqual(events.filter(e => e.type === 'done').map(e => e.payload.data.message.content), [expectedReply]);
+  // done 应先带即时标题返回，无需等待后台标题生成。
   assert.ok(res.session.title.length > 0);
-  await new Promise(r => setTimeout(r, 10));
+  assert.notEqual(res.session.title, '铰链库存与发票核查');
+  title.resolve({ content: '铰链库存与发票核查' });
+  await new Promise(resolve => setImmediate(resolve));
   const refreshedSession = await store.getSession(res.session.id, SUPER_ACTOR.id);
-  assert.equal(refreshedSession.title, '铰链库存与账期核查');
+  assert.equal(refreshedSession.title, '铰链库存与发票核查');
   assert.equal(res.session.totalInputTokens, 800);
-  assert.ok(events.some(e => e.type === 'tool_start'));
-  assert.ok(events.some(e => e.type === 'done'));
-});
+}
+
+test('统一 Agent Loop：并行只读、动态解锁、根据错误回执修正发票查询并核对答案', () =>
+  checkParallelReads({ reserved: 20, invoiceAmount: 56.78,
+    expectedReply: '缓冲铰链现存 80，预占 20，可用 60。发票 FP-101 价税合计 56.78 元。' }));
+
+test('修正参数后遇权限拒绝，发票无成功回执，库存采用本次预占结果', () =>
+  checkParallelReads({ reserved: 22.5, invoiceAmount: null,
+    expectedReply: '缓冲铰链现存 80，预占 22.5，可用 57.5。发票未能核实。' }));
 
 test('端到端 Pause-Approve-Resume 闭环：模型发起 R2 写入→挂起确认卡→确认后落库回查并自动续跑交付', async () => {
   const store = createMemorySessionStore();

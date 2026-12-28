@@ -13,11 +13,12 @@ import { Label } from '@/components/ui/label'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import TableActionsMenu, { type TableActionItem } from '@/components/shared/TableActionsMenu'
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '@/components/ui/dialog'
-import { getEntriesApi, convertExcessToAdvanceApi, createPaymentAdjustmentApi, voidManualPaymentApi } from '@/api/payments'
+import { getEntriesApi, voidManualPaymentApi } from '@/api/payments'
 import type { PaymentRecord, PaymentEntry } from '@/api/payments'
 import { RegisterPaymentDialog } from '@/components/shared/payments/RegisterPaymentDialog'
 import { SettlementConfirmDialog } from '@/components/shared/payments/SettlementConfirmDialog'
-import { useIdempotentSubmit } from '@/components/shared/payments/useIdempotentSubmit'
+import { usePaymentRecordRecovery } from '@/components/shared/payments/usePaymentRecordRecovery'
+import { UncertainSubmitNotice } from '@/components/shared/payments/UncertainSubmitNotice'
 import { queryKeys } from '@/lib/queryKeys'
 import { toast } from '@/lib/toast'
 
@@ -42,16 +43,6 @@ export function usePaymentActions(type: 1 | 2) {
   const [payOpen, setPayOpen] = useState(false)
   const [entriesOpen, setEntriesOpen] = useState(false)
   const [confirmOpen, setConfirmOpen] = useState(false)
-  const [adjustOpen, setAdjustOpen] = useState(false)
-  const [adjustType, setAdjustType] = useState<'bad_debt' | 'discount' | 'rounding'>('discount')
-  const [adjustAmount, setAdjustAmount] = useState('')
-  const [adjustReason, setAdjustReason] = useState('')
-  const [convertOpen, setConvertOpen] = useState(false)
-  const [convertRemark, setConvertRemark] = useState('')
-
-  const convertSubmit = useIdempotentSubmit({ action: 'payment.excess.convert', prefix: 'convert-excess' })
-  const adjustSubmit = useIdempotentSubmit({ action: 'payment.adjust', prefix: 'pay-adjust' })
-
   const invalidateAll = () => {
     qc.invalidateQueries({ queryKey: queryKeys.payments.all })
     qc.invalidateQueries({ queryKey: queryKeys.payments.receipts })
@@ -64,39 +55,13 @@ export function usePaymentActions(type: 1 | 2) {
     qc.invalidateQueries({ queryKey: ['finance-accounts'] })
     qc.invalidateQueries({ queryKey: ['finance-account-transactions'] })
   }
-  const convertMut = useMutation({
-    mutationFn: () => convertExcessToAdvanceApi(selected!.id, { remark: convertRemark.trim() || undefined }, convertSubmit.keyRef.current),
-    onSuccess: (res) => {
-      convertSubmit.settle()
-      toast.success(`已转为${isPayable ? '供应商预付' : '客户预收'}余额 ${res.receiptNo}（${money(res.amount)}）`)
-      setConvertOpen(false)
-      setConvertRemark('')
-      invalidateAll()
-    },
-    onError: (e: Error) => {
-      const outcome = convertSubmit.classify(e)
-      toast.error(outcome === 'uncertain' ? '网络超时或响应异常，原请求键已保留，重试将自动幂等防重' : (e.message || '转换失败'))
-    },
-  })
-  const adjustMut = useMutation({
-    mutationFn: () => createPaymentAdjustmentApi(selected!.id, {
-      adjustType,
-      amount: Number(adjustAmount),
-      reason: adjustReason.trim(),
-    }, adjustSubmit.keyRef.current),
-    onSuccess: (res) => {
-      adjustSubmit.settle()
-      toast.success(`账款调整单 ${res.adjustNo} 已生效`)
-      setAdjustOpen(false)
-      setAdjustAmount('')
-      setAdjustReason('')
-      invalidateAll()
-    },
-    onError: (e: Error) => {
-      const outcome = adjustSubmit.classify(e)
-      toast.error(outcome === 'uncertain' ? '网络超时或响应异常，原请求键已保留，重试将自动幂等防重' : (e.message || '调整失败'))
-    },
-  })
+  const recovery = usePaymentRecordRecovery(type, invalidateAll)
+  const { editor, locked, busy } = recovery
+  const notices = recovery.notices.length > 0 && (
+    <div className="max-h-36 shrink-0 space-y-1 overflow-y-auto">
+      {recovery.notices.map(({ slot, ...notice }) => <UncertainSubmitNotice key={slot} visible {...notice} />)}
+    </div>
+  )
   const voidMut = useMutation({
     mutationFn: (id: number) => voidManualPaymentApi(id),
     onSuccess: () => { toast.success('手工账款已作废'); invalidateAll() },
@@ -117,20 +82,14 @@ export function usePaymentActions(type: 1 | 2) {
       list.push({
         label: isPayable ? '超付转预付余额' : '溢收转预收余额',
         afterMenuClose: true,
-        onClick: () => {
-          if (selected?.id !== r.id && !convertSubmit.isUncertain()) convertSubmit.settle()
-          setSelected(r); setConvertRemark(''); setConvertOpen(true)
-        },
+        onClick: () => recovery.open('convert', r),
       })
     }
     if (r.balance > 0 && can(PERMISSIONS.PAYMENT_CONFIRM)) {
       list.push({
         label: '坏账/折让调整',
         afterMenuClose: true,
-        onClick: () => {
-          if (selected?.id !== r.id && !adjustSubmit.isUncertain()) adjustSubmit.settle()
-          setSelected(r); setAdjustType('discount'); setAdjustAmount(String(r.balance)); setAdjustReason(''); setAdjustOpen(true)
-        },
+        onClick: () => recovery.open('adjust', r),
       })
     }
     if (!r.orderId && r.paidAmount === 0 && can(PERMISSIONS.PAYMENT_CONFIRM)) {
@@ -210,57 +169,61 @@ export function usePaymentActions(type: 1 | 2) {
         </DialogContent>
       </Dialog>
 
+      {!editor && notices}
       {/* 退货溢收/超付转预收/预付余额 */}
-      <Dialog open={convertOpen && !!selected} onOpenChange={v => { if (!v && !convertMut.isPending) setConvertOpen(false) }}>
+      <Dialog open={editor?.kind === 'convert'} onOpenChange={v => { if (!v) recovery.close() }}>
         <DialogContent className="fc-form-dialog max-w-md">
           <DialogHeader description="零现金流转换：将退货产生的多收/多付金额转为可用预收/预付单，后续可在核销页抵扣其他订单。">
             <DialogTitle>{isPayable ? '超付转供应商预付余额' : '溢收转客户预收余额'}</DialogTitle>
           </DialogHeader>
           <div className="fc-form-dialog-body space-y-3 py-2 text-sm">
-            <div>单号：<span className="font-mono">{selected?.orderNo}</span>（可转信用余额 <span className="font-semibold text-primary tabular-nums">{money(selected?.excessPaidAmount ?? 0)}</span>）</div>
+            {notices}
+            <div>单号：<span className="font-mono">{editor?.row.orderNo}</span>（可转信用余额 <span className="font-semibold text-primary tabular-nums">{money(editor?.row.excessPaidAmount ?? 0)}</span>）</div>
+            <div>本次确认转换金额 {money(Number(editor?.form.amount))}</div>
             <div className="space-y-1">
               <Label>备注</Label>
-              <Input value={convertRemark} onChange={e => setConvertRemark(e.target.value)} placeholder="选填，如：退货溢收留抵下批货款" />
+              <Input disabled={locked} value={editor?.form.note ?? ''} onChange={e => recovery.edit({ note: e.target.value })} placeholder="选填，如：退货溢收留抵下批货款" />
             </div>
           </div>
           <DialogFooter>
-            <Button variant="outline" disabled={convertMut.isPending} onClick={() => setConvertOpen(false)}>取消</Button>
-            <Button disabled={convertMut.isPending} onClick={() => convertMut.mutate()}>{convertMut.isPending ? '转换中…' : '确认转换'}</Button>
+            <Button variant="outline" disabled={busy} onClick={recovery.close}>取消</Button>
+            <Button disabled={recovery.disabled} onClick={recovery.submit}>{busy ? '转换中…' : '确认转换'}</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
 
       {/* 坏账核销 / 商业折让 / 尾差清零 */}
-      <Dialog open={adjustOpen && !!selected} onOpenChange={v => { if (!v && !adjustMut.isPending) setAdjustOpen(false) }}>
+      <Dialog open={editor?.kind === 'adjust'} onOpenChange={v => { if (!v) recovery.close() }}>
         <DialogContent className="fc-form-dialog max-w-md">
-          <DialogHeader description="非现金减免账款余额并自动生成对应总账调整凭证（6701 坏账 / 6603 折让 / 6301 尾差）。">
-            <DialogTitle>账款调整 — {selected?.orderNo}</DialogTitle>
+          <DialogHeader description="按确认金额减免账款余额并生成调整单，不发生现金收付。">
+            <DialogTitle>账款调整 — {editor?.row.orderNo}</DialogTitle>
           </DialogHeader>
           <div className="fc-form-dialog-body space-y-3 py-2">
+            {notices}
             <div className="space-y-1">
               <Label>调整类型 *</Label>
-              <Select value={adjustType} onValueChange={v => setAdjustType(v as 'bad_debt' | 'discount' | 'rounding')}>
+              <Select disabled={locked} value={editor?.form.adjustType ?? 'discount'} onValueChange={v => recovery.edit({ adjustType: v as 'bad_debt' | 'discount' | 'rounding' })}>
                 <SelectTrigger className="h-9"><SelectValue /></SelectTrigger>
                 <SelectContent>
-                  <SelectItem value="discount">商业折让/抹零（6603）</SelectItem>
-                  <SelectItem value="bad_debt">坏账核销（6701）</SelectItem>
-                  <SelectItem value="rounding">尾差清零转营业外（6301）</SelectItem>
+                  <SelectItem value="discount">商业折让/抹零</SelectItem>
+                  <SelectItem value="bad_debt">坏账核销</SelectItem>
+                  <SelectItem value="rounding">尾差清零转营业外</SelectItem>
                 </SelectContent>
               </Select>
             </div>
             <div className="space-y-1">
-              <Label>调整金额（当前余额 {money(selected?.balance ?? 0)}）*</Label>
-              <Input type="number" step="0.01" className="text-right tabular-nums" value={adjustAmount} onChange={e => setAdjustAmount(e.target.value)} />
+              <Label>调整金额（当前余额 {money(editor?.row.balance ?? 0)}）*</Label>
+              <Input type="number" step="0.01" className="text-right tabular-nums" disabled={locked} value={editor?.form.amount ?? ''} onChange={e => recovery.edit({ amount: e.target.value })} />
             </div>
             <div className="space-y-1">
               <Label>调整原因 *</Label>
-              <Input value={adjustReason} onChange={e => setAdjustReason(e.target.value)} placeholder="请填写审批依据与原因" />
+              <Input disabled={locked} value={editor?.form.note ?? ''} onChange={e => recovery.edit({ note: e.target.value })} placeholder="请填写审批依据与原因" />
             </div>
           </div>
           <DialogFooter>
-            <Button variant="outline" disabled={adjustMut.isPending} onClick={() => setAdjustOpen(false)}>取消</Button>
-            <Button disabled={adjustMut.isPending || !(Number(adjustAmount) > 0) || !adjustReason.trim()} onClick={() => adjustMut.mutate()}>
-              {adjustMut.isPending ? '提交中…' : '确认调整'}
+            <Button variant="outline" disabled={busy} onClick={recovery.close}>取消</Button>
+            <Button disabled={recovery.disabled || !(Number(editor?.form.amount) > 0) || !editor?.form.note.trim()} onClick={recovery.submit}>
+              {busy ? '提交中…' : '确认调整'}
             </Button>
           </DialogFooter>
         </DialogContent>

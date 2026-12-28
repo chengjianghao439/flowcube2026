@@ -5,7 +5,8 @@ param(
   [Parameter(Mandatory = $true)][string]$BmpPath,
   [Parameter(Mandatory = $true)][double]$WidthMm,
   [Parameter(Mandatory = $true)][double]$HeightMm,
-  [int]$Copies = 1
+  [int]$Copies = 1,
+  [switch]$CheckBeforeSend
 )
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
@@ -81,13 +82,21 @@ try {
         $e.HasMorePages = $false
       }
       $doc.add_PrintPage($handler)
+      if ($CheckBeforeSend) {
+        [Console]::Out.WriteLine('FC_CHECK')
+        [Console]::Out.Flush()
+        if ([Console]::In.ReadLine() -ne '1') {
+          [Console]::Error.WriteLine("送印确认失效，已提交 $i 份，剩余份数未送印，请人工核对后再补打")
+          exit 7
+        }
+      }
       $doc.Print()
     } catch {
-      $msg = $_.Exception.Message
+      $msg = $_.Exception.GetBaseException().Message
       if ($Copies -gt 1) {
-        Write-Error "$msg；已提交 $i 份，当前份结果需核对，请人工核对后再补打"
+        [Console]::Error.WriteLine("$msg；已提交 $i 份，当前份结果需核对，请人工核对后再补打")
       } else {
-        Write-Error $msg
+        [Console]::Error.WriteLine("$msg；当前份结果需核对，请人工核对后再补打")
       }
       exit 5
     } finally {

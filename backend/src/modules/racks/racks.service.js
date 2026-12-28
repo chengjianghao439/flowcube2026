@@ -1,6 +1,8 @@
 const { pool } = require('../../config/db')
 const { forRack } = require('./areas')
+const { findProductForScan } = require('../products/products.scan')
 const AppError = require('../../utils/AppError')
+const { lockWarehouseReferences } = require('../warehouses/warehouse-references')
 const { normalizePagination } = require('../../utils/pagination')
 const { assertInScope, scopeFilter } = require('../../utils/warehouseScope')
 
@@ -28,7 +30,7 @@ function makeRackBarcode(id) {
 
 async function findAll({ page = 1, pageSize = 20, keyword = '', warehouseId = null, zone = null, scopeWarehouseIds = null }) {
   // clamp：防止 pageSize=99999 全表拉取（此前手写 offset 无上限）
-  const { pageSize: ps, offset } = normalizePagination({ page, pageSize })
+  const { page: currentPage, pageSize: ps, offset } = normalizePagination({ page, pageSize })
   const like = `%${keyword}%`
   const conds = ['r.deleted_at IS NULL', '(r.code LIKE ? OR r.name LIKE ? OR r.zone LIKE ?)']
   const params = [like, like, like]
@@ -51,7 +53,7 @@ async function findAll({ page = 1, pageSize = 20, keyword = '', warehouseId = nu
     `SELECT COUNT(*) AS total FROM warehouse_racks r WHERE ${where}`,
     whereParams,
   )
-  return { list: rows.map(fmt), pagination: { page, pageSize: ps, total } }
+  return { list: rows.map(fmt), pagination: { page: currentPage, pageSize: ps, total } }
 }
 
 async function findActive(warehouseId, scopeWarehouseIds = null) {
@@ -98,6 +100,7 @@ async function create(data, scopeWarehouseIds = null) {
   let newId
   try {
     await conn.beginTransaction()
+    await lockWarehouseReferences(conn, [warehouseId])
     const area = await forRack(conn, warehouseId, data)
     const [result] = await conn.query(
       `INSERT INTO warehouse_racks (warehouse_id, zone, area_id, code, name, max_levels, max_positions, remark)
@@ -249,25 +252,6 @@ async function scanHint({ warehouseId, rackCode, scanRaw, excludeRackId = null }
     return { kind: 'ok', message: '条码可用；保存后将自动生成 H 条码' }
   }
 
-  const prd = /^(?:P|PRD)(\d+)$/i.exec(raw)
-  if (prd) {
-    const pid = Number(prd[1])
-    const [[cnt]] = await pool.query(
-      `SELECT COUNT(*) AS c FROM inventory_containers c
-       JOIN warehouse_locations wl ON wl.id = c.location_id AND wl.deleted_at IS NULL
-       WHERE c.warehouse_id = ? AND c.product_id = ? AND c.status = 1 AND c.deleted_at IS NULL
-         AND c.remaining_qty > 0 AND wl.rack IS NOT NULL AND TRIM(wl.rack) = ?`,
-      [wid, pid, code],
-    )
-    if (Number(cnt.c) > 0) {
-      return {
-        kind:    'binding',
-        message: `该产品在货架编码「${code}」相关库位仍有在库库存，保存前请确认；若删除旧货架需先移库`,
-      }
-    }
-    return { kind: 'ok', message: '未发现该商品在此货架维度上的在库容器' }
-  }
-
   const cntM = /^(?:I|B|CNT)(\d+)$/i.exec(raw)
   if (cntM) {
     const [[c]] = await pool.query(
@@ -288,13 +272,10 @@ async function scanHint({ warehouseId, rackCode, scanRaw, excludeRackId = null }
         message: `容器 ${c.barcode} 所在库位货架字段为「${String(c.rack).trim()}」，与当前编码 ${code} 不一致`,
       }
     }
-    return { kind: 'ok', message: '未找到该容器或暂无库位货架信息' }
+    if (c) return { kind: 'ok', message: '未找到该容器或暂无库位货架信息' }
   }
 
-  const [[prod]] = await pool.query(
-    'SELECT id, code, name FROM product_items WHERE (code = ? OR CAST(id AS CHAR) = ?) AND deleted_at IS NULL LIMIT 1',
-    [raw, raw],
-  )
+  const prod = await findProductForScan(pool, raw, { allowBareId: true })
   if (prod) {
     const [[c2]] = await pool.query(
       `SELECT COUNT(*) AS c FROM inventory_containers c
@@ -309,8 +290,10 @@ async function scanHint({ warehouseId, rackCode, scanRaw, excludeRackId = null }
         message: `商品「${prod.name}」在货架「${code}」相关库位仍有在库，若需调整库存请先移库`,
       }
     }
+    return { kind: 'ok', message: '未发现该商品在此货架维度上的在库容器' }
   }
 
+  if (cntM) return { kind: 'ok', message: '未找到该容器或暂无库位货架信息' }
   return { kind: 'ok', message: '未识别为 H/P/I 等条码或仓库内商品编码，无额外绑定提示' }
 }
 

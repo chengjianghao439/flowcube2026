@@ -332,6 +332,34 @@ try{
  await test('D3-non-inbound-normal-label-still-allowed',async()=>{const z=await c.receive('non-inbound');await c.pool.query("UPDATE inventory_containers SET inbound_task_id=NULL,inbound_task_item_id=NULL,source_ref_type='manual',source_type='manual',source_ref_id=NULL WHERE id=?",[z.containerId]);const ack=await c.request('POST','/print-jobs/barcodes/reprint',{category:'inbound',recordId:z.containerId},{key:reprintKey()});assert.equal(ack.status,200);const recovery=await c.request('POST','/print-jobs/barcodes/reprint',{category:'inbound',recordId:z.containerId,recovery:true},{key:reprintKey()});assert.equal(recovery.status,409);return{z,ack,recovery,fixture:'合成非收货来源行，有历史；不代表覆盖全部其它来源生命周期'}})
  await test('D3-recovery-still-bounded-by-source-and-scope',async()=>{const z=await c.receive('bounded-recovery');await c.pool.query('UPDATE print_jobs SET status=2,updated_at=DATE_SUB(NOW(),INTERVAL 31 DAY) WHERE ref_type=? AND ref_id=?',['inventory_container',z.containerId]);await c.req('backend/src/modules/print-jobs/print-jobs.dispatch').purgeFinishedJobs();const p={category:'inbound',recordId:z.containerId},normal=await c.request('POST','/print-jobs/barcodes/reprint',p,{key:reprintKey()});assert.equal(normal.status,400);assert.equal(normal.data.code,'PRINT_BARCODE_NO_PRINT_RECORD');const svc=c.req('backend/src/modules/print-jobs/print-jobs.service'),scoped=await svc.findBarcodeRecords({category:'inbound',keyword:z.barcode,recovery:true,scopeWarehouseIds:[c.b.id]});assert.equal(scoped.list.length,0);await assert.rejects(svc.reprintBarcodeRecord({...p,recovery:true,createdBy:c.userId,requestKey:reprintKey(),scopeWarehouseIds:[c.b.id]}),{code:'WAREHOUSE_SCOPE_DENIED'});const empty=await c.request('GET','/print-jobs/barcodes?category=inbound&recovery=1');assert.equal(empty.status,400);const fake=await c.request('POST','/print-jobs/barcodes/reprint',{category:'inbound',recordId:999999,recovery:true},{key:reprintKey()});assert.equal(fake.status,404);await c.pool.query('UPDATE inbound_tasks SET deleted_at=NOW() WHERE id=?',[z.taskId]);const hidden=await c.ok('GET',`/print-jobs/barcodes?category=inbound&recovery=1&keyword=${z.barcode}`);assert.equal(hidden.list.length,0);return{z,normal,scoped,empty,fake,hidden}})
  await test('D2-cleaned-legacy-key-cannot-recreate',async()=>{const z=await c.receive('legacy-key'),p={category:'inbound',recordId:z.containerId},fresh=reprintKey(),legacy=crypto.randomUUID(),first=await c.ok('POST','/print-jobs/barcodes/reprint',p,{key:fresh});await c.apiPool.query('UPDATE operation_requests SET request_key=? WHERE request_key=?',[legacy,fresh]);assert.deepEqual(await c.ok('POST','/print-jobs/barcodes/reprint',p,{key:legacy}),first);await c.apiPool.query('UPDATE operation_requests SET created_at=DATE_SUB(NOW(),INTERVAL 8 DAY) WHERE request_key=?',[legacy]);await c.req('backend/src/utils/operationRequest').cleanupExpiredRequests();const after=await c.request('POST','/print-jobs/barcodes/reprint',p,{key:legacy});assert.equal(after.status,409);assert.equal(after.data.code,'PRINT_REPRINT_INTENT_UNKNOWN');return{first,after}})
+ await test('center-reprint-and-recovery-use-the-correct-history', async () => {
+   const z = await c.receive('bound-history')
+   const params = ['inventory_container', z.containerId]
+   const svc = c.req('backend/src/modules/print-jobs/print-jobs.service')
+   const invoke = (recovery, requestKey = reprintKey()) => svc.reprintBarcodeRecord({
+     category: 'inbound', recordId: z.containerId, recovery, createdBy: c.userId, requestKey, scopeWarehouseIds: [c.a.id],
+   })
+   const count = async () => Number((await c.one('SELECT COUNT(*) n FROM print_jobs WHERE ref_type=? AND ref_id=?', params)).n)
+   const initial = await count()
+   assert.ok(initial > 0)
+   await c.pool.query('UPDATE print_jobs SET warehouse_id=?,status=2 WHERE ref_type=? AND ref_id=?', [c.b.id, ...params])
+   await assert.rejects(invoke(false), { code: 'PRINT_BARCODE_NO_PRINT_RECORD' })
+   await assert.rejects(invoke(true), { code: 'PRINT_RECOVERY_HISTORY_EXISTS' })
+   assert.equal(await count(), initial)
+   await c.pool.query('UPDATE print_jobs SET warehouse_id=? WHERE ref_type=? AND ref_id=?', [c.a.id, ...params])
+   await assert.rejects(invoke(true), { code: 'PRINT_RECOVERY_HISTORY_EXISTS' })
+   await c.pool.query('UPDATE print_jobs SET updated_at=DATE_SUB(NOW(),INTERVAL 31 DAY) WHERE ref_type=? AND ref_id=?', params)
+   await c.req('backend/src/modules/print-jobs/print-jobs.dispatch').purgeFinishedJobs()
+   assert.equal(await count(), 0)
+   const key = reprintKey()
+   const restored = await invoke(true, key)
+   assert.equal(await count(), 1)
+   const replay = await invoke(true, key)
+   assert.equal(replay.requestId, restored.requestId)
+   await assert.rejects(invoke(true), { code: 'PRINT_RECOVERY_HISTORY_EXISTS' })
+   assert.equal(await count(), 1)
+   return { initial, recovered: 1, replayed: true }
+ })
  await test('D3-center-detail-and-void-concurrency-lock-order', async () => {
    const rounds = []
    for (let i = 0; i < 3; i++) {

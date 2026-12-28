@@ -8,7 +8,7 @@ const vm = require('node:vm')
 
 const ROOT = path.resolve(__dirname, '..')
 
-function loadBuildDiffSnapshot() {
+function loadBuildDiffSnapshot(name = 'buildDiffSnapshot') {
   const filename = path.join(ROOT, 'backend/src/modules/sale/sale.adjustment-requests.js')
   const src = fs.readFileSync(filename, 'utf8')
   const mod = { exports: {} }
@@ -19,6 +19,7 @@ function loadBuildDiffSnapshot() {
     '../../config/db': { pool: {} },
     '../../utils/AppError': AppError,
     '../../utils/warehouseScope': { assertInScope: stub, scopeFilter: stub },
+    '../../utils/saleDocumentScope': require('../backend/src/utils/saleDocumentScope'),
     '../../utils/statusTransition': { lockStatusRow: stub },
     '../../utils/codeGenerator': { generateDailyCode: stub },
     '../../utils/unitConversion': unitConversion,
@@ -61,7 +62,7 @@ function loadBuildDiffSnapshot() {
     Promise,
     JSON,
   }, { filename })
-  return mod.exports.buildDiffSnapshot
+  return mod.exports[name]
 }
 
 test('改单申请差异快照：准确识别增量、减量、新增、删除与改价并忽略未变行', () => {
@@ -90,6 +91,22 @@ test('改单申请差异快照：准确识别增量、减量、新增、删除�
       { pid: 5, oldQty: 0, newQty: 4, delta: 4, type: 'add' },
     ],
   )
+})
+
+test('单任务确认拒绝旧的反向数量、差额或整单金额，商品显示名变化不影响真实差异', () => {
+  const build = loadBuildDiffSnapshot()
+  const verify = loadBuildDiffSnapshot('assertApprovedTaskChange')
+  const rows = [{ product_id: 1, product_name: '原名', quantity: 4, unit_price: 10 }]
+  const items = [{ productId: 1, productName: '新名', quantity: 5, unitPrice: 10 }]
+  const totals = { oldTotal: 100, newTotal: 110 }
+  const snapshot = build(rows, items, totals)
+  const line = snapshot.items[0]
+  verify({ ...snapshot, items: [{ ...line, productName: '旧名' }] }, rows, items, totals)
+  for (const old of [null, {}, { ...snapshot, newTotal: 50 }, { ...snapshot, items: [] },
+    ...[{ oldQty: 10, delta: -5, changeType: 'decrease' }, { newQty: 6 }, { delta: -1 },
+      { changeType: 'decrease' }, { newPrice: 12 }, { productId: 2 }].map(patch => ({ ...snapshot, items: [{ ...line, ...patch }] }))]) {
+    assert.throws(() => verify(old, rows, items, totals), { statusCode: 409, code: 'SALE_ADJUSTMENT_SNAPSHOT_CHANGED' })
+  }
 })
 
 test('契约守卫：执行期改单严禁绕过 PDA 现场回报与 ERP 确认，且路由具备完整权限与 PDA 会话门禁', () => {

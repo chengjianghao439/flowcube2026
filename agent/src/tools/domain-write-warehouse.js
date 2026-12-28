@@ -1,5 +1,5 @@
 import { validateQty, computePreflightHash } from '../guards.js';
-import { collectWarehouseIds, assertCleanResult } from './domain-write-shared.js';
+import { collectWarehouseIds, assertCleanResult, documentVerification, loadOrderProduct } from './domain-write-shared.js';
 
 export function createWarehouseWriteTools() {
   return [
@@ -37,13 +37,16 @@ export function createWarehouseWriteTools() {
         if (Number(args.fromWarehouseId) === Number(args.toWarehouseId)) {
           throw Object.assign(new Error('调出仓库与调入仓库不能相同'), { status: 400 });
         }
+        if (!Array.isArray(args.items) || !args.items.length) {
+          throw Object.assign(new Error('调拨草稿至少需要一行商品明细'), { status: 400, code: 'INVALID_ITEMS' });
+        }
         const warehousesRes = await client.get('/api/warehouses/?page=1&pageSize=100').catch(() => []);
         const warehouses = Array.isArray(warehousesRes) ? warehousesRes : (warehousesRes?.list ?? []);
         const whName = id => warehouses.find(w => Number(w.id) === Number(id))?.name || `仓库#${id}`;
         const rows = [];
         for (const i of args.items || []) {
-          assertCleanResult(validateQty(i.quantity, { allowDecimal: true, label: `商品#${i.productId} 调拨量` }));
-          const p = await client.get(`/api/products/${Number(i.productId)}`).catch(() => null);
+          const p = await loadOrderProduct(client, i.productId);
+          assertCleanResult(validateQty(i.quantity, { allowDecimal: p.allowDecimalQty, label: `商品#${i.productId} 调拨量` }));
           rows.push({
             productId: Number(i.productId),
             productCode: p?.code || `P${i.productId}`,
@@ -74,52 +77,64 @@ export function createWarehouseWriteTools() {
             summaryFields: [
               { label: '调出仓', value: whName(payload.fromWarehouseId) },
               { label: '调入仓', value: whName(payload.toWarehouseId) },
+              ...(payload.remark ? [{ label: '备注', value: payload.remark }] : []),
               { label: '商品行数', value: `${rows.length} 行` },
             ],
             table: {
               columns: [
                 { key: 'productName', label: '商品' },
+                { key: 'productCode', label: '商品编码' },
                 { key: 'quantity', label: '调拨数量', align: 'right' },
+                { key: 'unit', label: '单位' },
               ],
               rows,
             },
             alerts: [],
           },
           warehouseIdsSnapshot: collectWarehouseIds(payload.fromWarehouseId, payload.toWarehouseId),
-          preflightHash: computePreflightHash(payload),
+          preflightHash: computePreflightHash({ payload, previewVersion: 2 }),
         };
       },
       async execute(client, _args, requestKey, preflightData) {
         return client.post('/api/transfer/', preflightData.payload, { requestKey });
       },
-      async verify(client, execResult) {
-        const id = execResult?.id;
-        if (!id) return { verified: false, reason: '返回缺少调拨单 ID' };
-        const doc = await client.get(`/api/transfer/${id}`);
-        return { verified: true, id: doc?.id ?? id, orderNo: doc?.orderNo ?? execResult?.orderNo ?? null, status: doc?.status ?? null, route: `/transfer/${id}` };
-      },
+      ...documentVerification({ endpoint: '/api/transfer', route: id => '/transfer/' + id }),
     },
 
     {
       name: 'stockcheck.create_draft',
-      label: '新建盘点单草稿',
+      label: '下发盘点任务到 PDA',
       domain: 'warehouse',
       tier: 'extended',
       riskTier: 'R2',
       requires: 'stockcheck.create',
       idempotencyAction: 'stockcheck.create',
       keywords: ['盘点', '新建盘点单', '库存盘点'],
-      description: '准备新建仓库盘点单草稿（实际扫码盘点在 PDA 执行）。',
+      description: '仅在员工明确要求下发时准备盘点任务。确认后直接进入进行中并下发本仓 PDA。普通盘点不支持只存草稿，要求保存草稿或意愿不明时先说明并询问，不调用本工具。',
       parameters: {
         type: 'object',
         properties: {
           warehouseId: { type: 'integer' },
+          issueToPda: { type: 'boolean', enum: [true], description: '员工已明确要求下发盘点任务时才可为 true' },
           remark: { type: 'string' },
-          productIds: { type: 'array', items: { type: 'integer' }, description: '可选指定盘点商品 ID 列表' },
+          productIds: { type: 'array', minItems: 1, items: { type: 'integer', minimum: 1 }, description: '抽盘必须指定商品 ID，全仓盘点时省略' },
         },
-        required: ['warehouseId'],
+        required: ['warehouseId', 'issueToPda'],
+      },
+      validateProposalArgs(args) {
+        if (args.issueToPda !== true) {
+          throw Object.assign(new Error('普通盘点无法单独保存草稿。请先问清是否要下发到本仓 PDA。'), {
+            status: 400, code: 'STOCKCHECK_ISSUE_REQUIRED',
+          });
+        }
       },
       async preflight(client, args) {
+        if (args.productIds !== undefined && (!Array.isArray(args.productIds) || !args.productIds.length
+          || args.productIds.some(id => !Number.isSafeInteger(id) || id < 1))) {
+          throw Object.assign(new Error('请列出抽盘商品，范围不明时无法下发盘点。'), {
+            status: 400, code: 'STOCKCHECK_PRODUCT_SCOPE_REQUIRED',
+          });
+        }
         const warehousesRes = await client.get('/api/warehouses/?page=1&pageSize=100').catch(() => []);
         const warehouses = Array.isArray(warehousesRes) ? warehousesRes : (warehousesRes?.list ?? []);
         const whName = warehouses.find(w => Number(w.id) === Number(args.warehouseId))?.name || `仓库#${args.warehouseId}`;
@@ -132,27 +147,29 @@ export function createWarehouseWriteTools() {
         return {
           payload,
           preview: {
-            title: `新建盘点单草稿 · ${whName}`,
-            actionLabel: '确认创建盘点草稿',
+            title: `下发盘点任务 · ${whName}`,
+            actionLabel: '确认下发至 PDA',
+            issueToPda: true,
             summaryFields: [
               { label: '盘点仓库', value: whName },
-              { label: '盘点范围', value: payload.productIds ? `指定 ${payload.productIds.length} 个商品` : '全仓 / 默认范围' },
+              { label: '盘点范围', value: payload.productIds ? `抽盘商品编号 ${payload.productIds.join('、')}` : '全仓盘点' },
+              ...(payload.remark ? [{ label: '备注', value: payload.remark }] : []),
             ],
-            alerts: [],
+            alerts: [{
+              severity: 'warning',
+              title: '确认后立即下发',
+              detail: '盘点任务将进入“进行中”，本仓人员可在 PDA 上扫码盘点。普通盘点无法只存草稿。',
+            }],
           },
           warehouseIdsSnapshot: collectWarehouseIds(payload.warehouseId),
-          preflightHash: computePreflightHash(payload),
+          // 旧卡标为草稿，必须先刷新为明确的下发预览并再次核对。
+          preflightHash: computePreflightHash({ payload, issueToPda: true }),
         };
       },
       async execute(client, _args, requestKey, preflightData) {
         return client.post('/api/stockcheck/', preflightData.payload, { requestKey });
       },
-      async verify(client, execResult) {
-        const id = execResult?.id;
-        if (!id) return { verified: false, reason: '返回缺少盘点单 ID' };
-        const doc = await client.get(`/api/stockcheck/${id}`);
-        return { verified: true, id: doc?.id ?? id, checkNo: doc?.checkNo ?? null, status: doc?.status ?? null, route: '/stockcheck' };
-      },
+      ...documentVerification({ endpoint: '/api/stockcheck', route: '/stockcheck', numberField: 'checkNo' }),
     },
   ];
 }

@@ -1,6 +1,51 @@
 import { validateQty, amountCents, formatYuan, computePreflightHash } from '../guards.js';
+import { evaluateToolActionAuthorization } from './action-permissions.js';
 import { qs } from './core-read.js';
-import { collectWarehouseIds, assertCleanResult } from './domain-write-shared.js';
+import { collectWarehouseIds, assertCleanResult, documentVerification, loadOrderProduct } from './domain-write-shared.js';
+
+// 销售服务按编号从有效档案回填名称。预览与确认时均重新读取完整列表，不能在关键词搜索的某一页判定唯一。
+async function resolveSaleCarrier(client, { carrierId, carrierName }, actor) {
+  const hasName = carrierName != null && carrierName !== '';
+  if (carrierId == null && !hasName) return null;
+  const selectionError = reason => Object.assign(new Error(`承运商${reason}，请核对并选择有效的档案编号。`), {
+    status: 400, code: 'CARRIER_SELECTION_REQUIRED',
+  });
+  const forbidden = () => Object.assign(new Error('缺少查看承运商档案的权限，请由有权员工核对并选择档案编号。'), {
+    status: 403, code: 'PERMISSION_DENIED',
+  });
+  const unavailable = () => Object.assign(new Error('暂时无法完整核对承运商，请稍后再试并选择有效的档案编号。'), {
+    status: 409, code: 'CARRIER_LIST_UNAVAILABLE',
+  });
+  if (!evaluateToolActionAuthorization(actor, 'sale.create_draft', { carrierId, carrierName }).allowed) throw forbidden();
+  if (carrierId != null && (!Number.isSafeInteger(carrierId) || carrierId <= 0)) throw selectionError('编号无效');
+  if (hasName && (typeof carrierName !== 'string' || !carrierName.trim())) throw selectionError('名称无效');
+
+  let active;
+  try {
+    active = await client.get('/api/carriers/active');
+  } catch (err) {
+    if (err?.name === 'AbortError' || client.signal?.aborted || err?.status === 401) throw err;
+    if (err?.status === 403 || err?.kind === 'auth') throw forbidden();
+    throw unavailable();
+  }
+  const byId = new Map();
+  if (!Array.isArray(active)) throw unavailable();
+  for (const row of active) {
+    if (!Number.isSafeInteger(row?.id) || row.id <= 0 || byId.has(row.id)
+      || typeof row.name !== 'string' || !row.name.trim()
+      || (row.isActive !== undefined && row.isActive !== true && row.isActive !== 1)) throw unavailable();
+    byId.set(row.id, row);
+  }
+  if (carrierId != null) {
+    const selected = byId.get(carrierId);
+    if (!selected) throw selectionError('编号未匹配到有效档案');
+    if (hasName && selected.name !== carrierName) throw selectionError('名称与编号不符');
+    return selected;
+  }
+  const matches = active.filter(row => row.name === carrierName);
+  if (matches.length !== 1) throw selectionError(matches.length ? '存在同名有效档案' : '全名未匹配到有效档案');
+  return matches[0];
+}
 
 export function createSaleWriteTools() {
   return [
@@ -20,7 +65,8 @@ export function createSaleWriteTools() {
         properties: {
           customerId: { type: 'integer', description: '客户 ID' },
           warehouseId: { type: 'integer', description: '默认发货仓库 ID' },
-          carrierName: { type: 'string', description: '可选承运商名称' },
+          carrierId: { type: 'integer', minimum: 1, description: '承运商档案 ID，重名时须由员工明确选择，禁止猜测' },
+          carrierName: { type: 'string', description: '可选承运商全名，未传编号时须与有效档案唯一精确匹配' },
           remark: { type: 'string', description: '可选备注' },
           items: {
             type: 'array',
@@ -44,6 +90,7 @@ export function createSaleWriteTools() {
         if (!Array.isArray(args?.items) || !args.items.length || args.items.length > 30) {
           throw Object.assign(new Error('销售草稿必须包含 1 至 30 行商品明细'), { status: 400, code: 'INVALID_ITEMS' });
         }
+        const carrier = await resolveSaleCarrier(client, args, actor);
         const customer = await client.get(`/api/customers/${Number(args.customerId)}`);
         const warehousesRes = await client.get('/api/warehouses/?page=1&pageSize=100').catch(() => []);
         const warehouses = Array.isArray(warehousesRes) ? warehousesRes : (warehousesRes?.list ?? []);
@@ -53,8 +100,8 @@ export function createSaleWriteTools() {
         let totalCents = 0;
         const warehouseIds = [];
         for (const item of args.items) {
-          const prod = await client.get(`/api/products/${Number(item.productId)}`);
-          assertCleanResult(validateQty(item.qty, { allowDecimal: Boolean(prod?.allowDecimalQty ?? prod?.allow_decimal_qty ?? false), label: `${prod?.name || item.productId} 数量` }));
+          const prod = await loadOrderProduct(client, item.productId);
+          assertCleanResult(validateQty(item.qty, { allowDecimal: prod.allowDecimalQty, label: `${prod.name || item.productId} 数量` }));
           let unitPrice = item.unitPrice;
           let priceSource = '指定单价';
           if (unitPrice == null) {
@@ -120,8 +167,11 @@ export function createSaleWriteTools() {
           orderType: 'sale',
           partyId: Number(args.customerId),
           warehouseId: args.warehouseId ? Number(args.warehouseId) : undefined,
-          carrier: args.carrierName || undefined,
-          items: resolvedLines.map(l => ({ productId: l.productId, qty: l.qty, unitPrice: l.unitPrice })),
+          carrier: carrier?.name,
+          items: resolvedLines.map(l => ({
+            productId: l.productId, qty: l.qty, unitPrice: l.unitPrice,
+            kind: 'ordinary', unit: l.unit, entryUnit: l.unit, conversionRate: 1,
+          })),
         }).catch(() => ({ alerts: [] }));
 
         const defaultWhId = args.warehouseId ? Number(args.warehouseId) : (resolvedLines[0]?.warehouseId ?? Number(warehouses[0]?.id || 0));
@@ -135,7 +185,7 @@ export function createSaleWriteTools() {
           customerName: customer?.name || `客户#${args.customerId}`,
           warehouseId: defaultWhId,
           warehouseName: defaultWhName,
-          ...(args.carrierName ? { carrier: args.carrierName } : {}),
+          ...(carrier ? { carrierId: carrier.id, carrier: carrier.name } : {}),
           ...(args.remark ? { remark: args.remark } : {}),
           items: resolvedLines.map(l => ({
             productId: l.productId,
@@ -151,25 +201,35 @@ export function createSaleWriteTools() {
           })),
         };
 
+        const warehouseSummary = [...new Set(payload.items.map(item => item.warehouseName))].join('、');
         const preview = {
           title: `新建销售订单草稿 · ${customer?.name || `客户#${args.customerId}`}`,
           actionLabel: '确认创建销售草稿',
           summaryFields: [
             { label: '客户', value: customer?.name || `#${args.customerId}` },
-            { label: '发货仓库', value: args.warehouseId ? (whMap.get(Number(args.warehouseId)) || `#${args.warehouseId}`) : '按行指定/默认' },
+            { label: '发货仓库', value: warehouseSummary },
+            ...(carrier ? [{ label: '承运商', value: `${payload.carrier}（档案编号 ${payload.carrierId}）` }] : []),
+            ...(payload.remark ? [{ label: '备注', value: payload.remark }] : []),
             { label: '商品行数', value: `${resolvedLines.length} 行` },
             { label: '预计总额', value: `¥${formatYuan(totalCents)}`, emphasis: true },
           ],
           table: {
             columns: [
               { key: 'productName', label: '商品' },
+              { key: 'productCode', label: '商品编码' },
               { key: 'spec', label: '规格' },
               { key: 'qty', label: '数量', align: 'right' },
+              { key: 'unit', label: '单位' },
+              { key: 'warehouseName', label: '发货仓库' },
               { key: 'unitPrice', label: '单价(元)', align: 'right' },
               { key: 'lineAmountYuan', label: '小计(元)', align: 'right' },
               { key: 'priceSource', label: '价格来源' },
+              ...(resolvedLines.some(l => l.remark) ? [{ key: 'remark', label: '明细备注' }] : []),
             ],
-            rows: resolvedLines,
+            rows: resolvedLines.map((line, index) => ({
+              ...line, productCode: payload.items[index].productCode,
+              warehouseId: payload.items[index].warehouseId, warehouseName: payload.items[index].warehouseName,
+            })),
           },
           alerts: (habitRes?.alerts || []).map(a => ({
             severity: a.severity === 'warning' ? 'warning' : 'info',
@@ -190,7 +250,7 @@ export function createSaleWriteTools() {
             remark: payload.remark || '',
             counterpartyLabel: '客户',
             counterpartyName: customer?.name || '',
-            warehouseName: args.warehouseId ? (whMap.get(Number(args.warehouseId)) || '') : '',
+            warehouseName: warehouseSummary,
             lines: resolvedLines.map(l => ({
               productCode: l.productCode,
               productName: l.productName,
@@ -213,30 +273,14 @@ export function createSaleWriteTools() {
           preview,
           exportModel,
           warehouseIdsSnapshot: collectWarehouseIds(defaultWhId, args.warehouseId, warehouseIds),
-          preflightHash: computePreflightHash({
-            customerId: payload.customerId,
-            warehouseId: payload.warehouseId ?? null,
-            totalCents,
-            lines: resolvedLines.map(l => ({ productId: l.productId, qty: l.qty, unitPrice: l.unitPrice, warehouseId: l.warehouseId })),
-          }),
+          // 旧卡未展示备注、商品编码等信息，即使写入内容相同也需先刷新再确认。
+          preflightHash: computePreflightHash({ payload, totalCents, previewVersion: 2 }),
         };
       },
       async execute(client, _args, requestKey, preflightData) {
         return client.post('/api/sale/', preflightData.payload, { requestKey });
       },
-      async verify(client, execResult) {
-        const id = execResult?.id ?? execResult?.order?.id;
-        if (!id) return { verified: false, reason: '返回结果缺少订单 ID' };
-        const doc = await client.get(`/api/sale/${id}`);
-        return {
-          verified: true,
-          id: doc?.id ?? id,
-          orderNo: doc?.orderNo ?? execResult?.orderNo ?? null,
-          status: doc?.status ?? null,
-          totalAmount: doc?.totalAmount ?? null,
-          route: `/sale/${id}`,
-        };
-      },
+      ...documentVerification({ endpoint: '/api/sale', route: id => '/sale/' + id, nestedOrder: true, fields: ['totalAmount'] }),
     },
 
     {
@@ -351,6 +395,8 @@ export function createSaleWriteTools() {
             previewRows.push({
               itemId,
               productId: Number(simItem?.productId ?? 0),
+              productCode: simItem?.productCode || '',
+              unit: simItem?.unit || '',
               productName: simItem?.productName || `明细行#${itemId}`,
               warehouseId: whId,
               warehouseName: whName,
@@ -390,6 +436,8 @@ export function createSaleWriteTools() {
             previewRows.push({
               itemId,
               productId: Number(simItem.productId ?? 0),
+              productCode: simItem.productCode || '',
+              unit: simItem.unit || '',
               productName: simItem.productName || `商品#${simItem.productId}`,
               warehouseId: whId,
               warehouseName: whName,
@@ -462,6 +510,9 @@ export function createSaleWriteTools() {
           table: previewRows.length ? {
             columns: [
               { key: 'productName', label: '商品' },
+              { key: 'productCode', label: '商品编码' },
+              { key: 'itemId', label: '销售明细编号' },
+              { key: 'unit', label: '单位' },
               { key: 'warehouseName', label: '占库仓库' },
               { key: 'requestQty', label: '待占余量', align: 'right' },
               { key: 'availableQty', label: '该仓可用', align: 'right' },
@@ -483,17 +534,17 @@ export function createSaleWriteTools() {
             expectedRevision: isKit ? expectedRevision : null,
             reserveFingerprint: sim?.reserveFingerprint ?? null,
             reservationEventId: sim?.reservationEventId ?? null,
-            rows: previewRows.map(r => [r.itemId, r.warehouseId, r.requestQty, r.availableQty, r.reserveQty, r.shortageQty]),
+            rows: previewRows.map(r => [
+              r.itemId, r.productId, r.productCode, r.productName, r.unit, r.warehouseId, r.warehouseName,
+              r.requestQty, r.availableQty, r.reserveQty, r.shortageQty,
+            ]),
           }),
         };
       },
       async execute(client, args, requestKey, preflightData) {
         return client.post(`/api/sale/${Number(args.saleOrderId)}/reserve`, preflightData.payload, { requestKey });
       },
-      async verify(client, _execResult, args) {
-        const doc = await client.get(`/api/sale/${Number(args.saleOrderId)}`);
-        return { verified: true, id: doc?.id, orderNo: doc?.orderNo, status: doc?.status, route: `/sale/${doc?.id}` };
-      },
+      ...documentVerification({ endpoint: '/api/sale', route: id => '/sale/' + id, existingOrder: true }),
     },
   ];
 }

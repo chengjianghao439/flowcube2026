@@ -62,6 +62,7 @@ test('Plan converted明细真实service不可编辑；删除该守卫负向断�
     const svc = load('modules/procurement/procurement.service.js', {
       '../../config/db': { pool: { async getConnection() { return conn } } }, '../../utils/AppError': AppError, '../../utils/warehouseScope': scope,
       '../../utils/statusTransition': { async lockStatusRow() { return { id: 21, status: 2 } } }, '../../constants/documentStatusRules': { assertStatusAction() {} }, '../../utils/operationRequest': {}, '../../utils/codeGenerator': {}, '../inventory/inventory.procurement': {}, '../purchase/purchase.service': {},
+      '../purchase/purchase.price-history': { purchaseEntryQuote() { assert.fail('原有计划状态检查及回放不应折算新报价') } },
       './procurement.planning': { async lockPlanning() {} }, '../../utils/backendTime': {}, './procurement.policies': {}, '../../utils/pagination': {}, '../../utils/qtyPrecision': { assertQtyScale() {}, async assertQtyPrecision() {} },
     }, source => {
       // The unrelated refresh GET is a read fixture; the mutation removes only

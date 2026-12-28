@@ -16,6 +16,7 @@ function load(relative, deps, transform = source => source) {
   } }, { filename })
   return module.exports
 }
+require('./helpers/finance-operation-receipt-checks')(load)
 const warehouseScope = load('utils/warehouseScope.js', { '../config/db': {}, './AppError': AppError })
 const helperPath = path.join(base, 'utils/saleDocumentScope.js')
 const saleScope = fs.existsSync(helperPath) ? load('utils/saleDocumentScope.js', { './AppError': AppError, './warehouseScope': warehouseScope, './sqlIdentifier': require('../backend/src/utils/sqlIdentifier') }) : {}
@@ -73,7 +74,7 @@ function fixture({ lines = [1, 2], header = 1, replay = false, status = 1, missi
   const creditActions = load('modules/credit-overrides/credit-overrides.actions.js',{'../../config/db':{pool},'../../utils/AppError':AppError,'../../engine/approvalEngine':{},'../../utils/saleDocumentScope':saleScope,'../../utils/operationRequest':{},'./credit-overrides.policy':creditPolicy})
   const creditSvc = load('modules/credit-overrides/credit-overrides.service.js', {
     '../../config/db': { pool }, '../../utils/AppError': AppError, '../../utils/codeGenerator': { async generateDailyCode() { events.push('number'); return 'CO31' } },
-    '../../utils/creditExposure': { async getCustomerCreditUsed() { return 0 } }, '../sale/sale.contracts': { getNetOrderAmount: (total, discount) => total - discount, isApprovedOverrideApplicable: () => true },
+    '../../utils/creditExposure': { async getSaleCreditExposure(_conn, _customerId, _orderId, thisAmount) { return { used: 0, thisAmount } } }, '../sale/sale.contracts': { getNetOrderAmount: (total, discount) => total - discount, isApprovedOverrideApplicable: () => true },
     '../../constants/documentStatusRules': rules, '../../utils/statusTransition': statusTransition,
     '../../utils/pagination': { normalizePagination: ({ page = 1, pageSize = 20 }) => ({ page, pageSize, offset: (page - 1) * pageSize }) },
     '../../utils/saleDocumentScope': saleScope,
@@ -176,6 +177,29 @@ test('数量0的保存外仓行也拒绝，写事务用当前共享读，详情�
   assert.equal(auth.length, 2); assert.ok(auth.every(q => /FOR SHARE$/.test(q.sql)))
 })
 const receipt = { status: 'success', resourceType: 'refund_order', resourceId: 21, data: { id: 21, refundNo: 'RF21', amount: 10 } }
+test('退款创建回执按实际命中动作核对申请编号、退款号与全部销售行仓，兼容旧固定键', async () => {
+  for (const matchedAction of ['refund.order.create', 'refund.order.create.1234567890123456', 'refund.order.create.aa00112233445566']) {
+    const context = { matchedAction, requestedAction: 'refund' }
+    const f = fixture()
+    await assert.rejects(receiptModule().assertRefundReceipt(f.db, receipt, [1], context), denied)
+    await receiptModule().assertRefundReceipt(f.db, receipt, [1,2], context)
+    assert.ok(f.queries.every(q => /^SELECT/.test(q.sql)))
+    for (const changed of [{ resourceId: 20 }, { resourceType: 'sale_order' }, { data: { id: 21, refundNo: 'OTHER' } }, { status: 'pending' }]) {
+      await assert.rejects(receiptModule().assertRefundReceipt(f.db, { ...receipt, ...changed }, [1,2], context),
+        e => e.code === 'REFUND_RECEIPT_INVALID')
+    }
+  }
+})
+test('退款执行回执不可借用同键其他单据的身份或结果', async () => {
+  const f = fixture()
+  for (const [requestedAction, matchedAction] of [
+    ['refund.execute.22', 'refund.execute'], ['refund.execute.22', 'refund.execute.21'],
+    ['refund.order.create', 'refund.execute.21'], ['refund.execute.21', 'refund.order.create'],
+  ]) {
+    await assert.rejects(receiptModule().assertRefundReceipt(f.db, receipt, [1,2], { requestedAction, matchedAction }),
+      e => e.code === 'REFUND_RECEIPT_INVALID')
+  }
+})
 const receiptModule = transform => load('modules/refunds/refund-orders.scope.js', { '../../utils/AppError': AppError, '../../utils/saleDocumentScope': saleScope }, transform)
 test('本人退款GET实际命中action核原资源与全SO范围，exact/base/宽prefix仍同范围且只读', async () => {
   for (const requestedAction of ['refund.execute.21', 'refund.execute', 'refund']) {
@@ -212,7 +236,13 @@ test('反向移除本人回执scope门，既定越仓反例立即无法拒绝', 
 })
 test('信用controller只用认证用户仓范围，不接受query/body自称scope', async () => {
   const calls = [], service = { async findAll(...a) { calls.push(['list', ...a]); return {} }, async findById(...a) { calls.push(['detail', ...a]); return {} }, async create(...a) { calls.push(['create', ...a]); return {} } }
-  const ctrl = load('modules/credit-overrides/credit-overrides.controller.js', { '../../utils/requestKey':require('../backend/src/utils/requestKey'), './credit-overrides.service': service, '../../utils/response': { successResponse() {} }, '../../utils/operator': { getOperatorFromRequest: () => actor } })
+  const ctrl = load('modules/credit-overrides/credit-overrides.controller.js', {
+    '../../utils/requestKey': require('../backend/src/utils/requestKey'),
+    '../../utils/pagination': require('../backend/src/utils/pagination'),
+    './credit-overrides.service': service,
+    '../../utils/response': { successResponse() {} },
+    '../../utils/operator': { getOperatorFromRequest: () => actor },
+  })
   for (const warehouseIds of [[1], [], null]) {
     await ctrl.list({ query: { scopeWarehouseIds: null }, user: { warehouseIds } }, {}, e => { throw e })
     await ctrl.detail({ params: { id: 31 }, user: { warehouseIds } }, {}, e => { throw e })
@@ -220,6 +250,11 @@ test('信用controller只用认证用户仓范围，不接受query/body自称sco
     assert.deepEqual(calls.at(-3)[1].scopeWarehouseIds, warehouseIds)
     assert.deepEqual(calls.at(-2)[2], warehouseIds)
     assert.deepEqual(calls.at(-1)[3], warehouseIds)
+    const previous = calls.length
+    await assert.rejects(ctrl.list({
+      query: { pageSize: ['1', '2'], scopeWarehouseIds: null }, user: { warehouseIds },
+    }, {}, e => { throw e }), e => e.statusCode === 400 && e.message === '分页参数无效')
+    assert.equal(calls.length, previous)
   }
 })
 test('既有credit submit/cancel本人门、自批门未被scope修复替代', async () => {

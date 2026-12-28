@@ -14,15 +14,16 @@ import { OrderEntrySummaryBar } from '@/components/shared/OrderEntrySummaryBar'
 import { PurchaseProductIdentity } from './PurchaseProductIdentity'
 import { PurchaseEntryTable } from './PurchaseEntryTable'
 import { useSupplierPriceHistory } from './useSupplierPriceHistory'
-import { CustomerPriceHistoryHint, type PriceHistoryHintItem } from '@/pages/sale/form/components/CustomerPriceHistoryHint'
+import { CustomerPriceHistoryHint } from '@/pages/sale/form/components/CustomerPriceHistoryHint'
+import { purchaseQuote, type QuoteState } from './purchaseQuote'
+import type { SupplierPurchasePriceHistoryItem } from '@/api/purchase'
 import { useProductQtyPolicies } from '@/hooks/useProductQtyPolicies'
 import { PurchaseQuantitySummary } from './PurchaseQuantitySummary'
 import { OrderFact, OrderFacts } from '@/components/shared/OrderFacts'
-import { groupPurchaseQuantities, purchaseDraftLineAmount, restorePurchaseEntryPrice, summarizePurchaseDraft } from './purchaseSummary'
+import { convertPurchaseEntryPrice, groupPurchaseQuantities, purchaseDraftLineAmount, restorePurchaseEntryPrice, summarizePurchaseDraft } from './purchaseSummary'
 import { usePurchaseEditEntry } from './usePurchaseEditEntry'
 import { VirtualTableBody, VIRTUAL_TABLE_THRESHOLD } from '@/components/shared/VirtualTableBody'
 import { buildWorkspaceTabRegistrationFromPath } from '@/router/workspaceRouteMeta'
-import { isUncertainError } from '@/components/shared/payments/useIdempotentSubmit'
 /**
  * PurchaseFormPage — 采购单新建 / 查看页面（独立路由）
  *
@@ -78,8 +79,7 @@ import {
   useClosePurchase,
   useUpdatePurchaseExpectedDate,
 } from '@/hooks/usePurchase'
-import { createInboundTaskApi } from '@/api/inbound-tasks'
-import { createRequestKey } from '@/lib/requestKey'
+import { useQuickInbound } from '../useQuickInbound'
 import { usePermission } from '@/hooks/usePermission'
 import { PERMISSIONS } from '@/lib/permission-codes'
 import type { PurchaseOrder, PurchaseOrderItem } from '@/types/purchase'
@@ -95,6 +95,25 @@ interface DraftItem extends Omit<PurchaseOrderItem, 'id' | 'amount' | 'quantity'
   priceWarning?: string | null
   originalAmount?: number
   unitReadFailed?: boolean
+  quoteState?: QuoteState
+}
+
+async function loadPurchaseUnits(id: number) {
+  try {
+    const product = await getProductApi(id)
+    if (product && (product.id == null || product.id === id)) {
+      return { units: product.units ?? [], currentBase: product.unit, failed: false }
+    }
+  } catch { /* 表单保留原输入，历史报价暂不可用。 */ }
+  return { units: [], currentBase: undefined, failed: true }
+}
+
+function withPurchaseUnits(item: DraftItem, data: Awaited<ReturnType<typeof loadPurchaseUnits>>): DraftItem {
+  const changed = data.currentBase && data.currentBase !== item.unit
+  return {
+    ...item, units: changed ? [] : data.units, unitReadFailed: data.failed,
+    quoteState: { ...item.quoteState, currentBase: data.currentBase },
+  }
 }
 
 type ParsedDraftItem = DraftItem & { quantity: number }
@@ -114,9 +133,8 @@ function unitRateOf(item: Pick<DraftItem, 'unit' | 'units' | 'conversionRate'>, 
 
 /** 录入单位下的数量折算成基本单位量（仅前端呈现；权威折算在后端）。 */
 function baseQtyOf(item: ParsedDraftItem): number | null {
-  const u = (item.units || []).find(x => x.unitName === (item.entryUnit || item.unit))
-  const rate = (item.entryUnit || item.unit) === item.unit ? 1 : item.conversionRate ?? (u ? Number(u.conversionRate) : null)
-  if (rate == null || !Number.isFinite(rate) || rate <= 0) return null
+  const rate = unitRateOf(item, item.entryUnit || item.unit)
+  if (rate == null) return null
   return roundQuantity(item.quantity * rate)
 }
 
@@ -131,19 +149,40 @@ const EDIT_CELL_CLASS =
 
 const PURCHASE_COPY_PREFIX = 'purchase-copy-draft:'
 
-function consumeCopyDraft(tabPath: string): Partial<PurchaseOrder> | undefined {
-  const qIdx = tabPath.indexOf('?')
-  if (qIdx < 0) return undefined
-  const key = new URLSearchParams(tabPath.slice(qIdx + 1)).get('copy')
-  if (!key || !key.startsWith(PURCHASE_COPY_PREFIX)) return undefined
+function readCopyDraft(key: string): Partial<PurchaseOrder> | undefined {
+  if (!key.startsWith(PURCHASE_COPY_PREFIX)) return undefined
   try {
     const raw = sessionStorage.getItem(key)
     if (!raw) return undefined
-    sessionStorage.removeItem(key)
-    return JSON.parse(raw) as Partial<PurchaseOrder>
+    const draft: Partial<PurchaseOrder> | null = JSON.parse(raw)
+    return Array.isArray(draft?.items) ? draft : undefined
   } catch {
     return undefined
   }
+}
+
+function clearCopyDraft(key: string) {
+  if (!key.startsWith(PURCHASE_COPY_PREFIX)) return
+  try { sessionStorage.removeItem(key) } catch { /* 暂存不可用时保留已经打开的表单 */ }
+}
+
+function CopiedPurchaseForm({ copyKey, tabPath, closeTab }: {
+  copyKey: string
+  tabPath: string
+  closeTab: (targetPath?: string) => void
+}) {
+  // 首次渲染可能因路由或组件加载而中断。只在表单成功挂载后消费本次交接。
+  const [draft] = useState(() => readCopyDraft(copyKey))
+  useEffect(() => {
+    if (draft) clearCopyDraft(copyKey)
+  }, [copyKey, draft])
+  if (!draft) return (
+    <div className="space-y-3">
+      <p role="alert" className="text-sm">未读取到复制内容，请从原采购单重新复制。</p>
+      <Button variant="outline" onClick={() => closeTab()}>返回采购列表</Button>
+    </div>
+  )
+  return <FormView closeTab={closeTab} tabPath={tabPath} copyOrder={draft} />
 }
 
 export default function PurchaseFormPage() {
@@ -152,19 +191,7 @@ export default function PurchaseFormPage() {
   const basePath = tabPath.split('?')[0]
   const isNew = basePath === '/purchase/new' || tabPath === ''
   const purchaseId = isNew ? null : Number(basePath.split('/').pop())
-  const copyParam = isNew ? (new URLSearchParams(tabPath.split('?')[1] || '').get('copy') ?? '') : ''
-  const [copySession, setCopySession] = useState<{ key: string; seq: number; order: Partial<PurchaseOrder> | undefined }>(() => ({
-    key: copyParam,
-    seq: 0,
-    order: isNew ? consumeCopyDraft(tabPath) : undefined,
-  }))
-  useEffect(() => {
-    if (!isNew || !copyParam || copyParam === copySession.key) return
-    const nextDraft = consumeCopyDraft(tabPath)
-    if (nextDraft) {
-      setCopySession(prev => ({ key: copyParam, seq: prev.seq + 1, order: nextDraft }))
-    }
-  }, [isNew, copyParam, copySession.key, tabPath])
+  const copyKeys = isNew ? new URLSearchParams(tabPath.split('?')[1] || '').getAll('copy') : []
 
   function closeTab(targetPath = '/purchase') {
     const { removeTab } = useWorkspaceStore.getState()
@@ -172,16 +199,21 @@ export default function PurchaseFormPage() {
     navigate(getWorkspaceListPath(targetPath))
   }
 
-  if (isNew) return <FormView key={`new-${copySession.seq}`} closeTab={closeTab} tabPath={tabPath} copyOrder={copySession.order} />
-  return <DetailView purchaseId={purchaseId!} closeTab={closeTab} tabPath={tabPath} />
+  if (copyKeys.length) {
+    const copyKey = copyKeys.length === 1 ? copyKeys[0] : ''
+    return <CopiedPurchaseForm key={copyKey} copyKey={copyKey} closeTab={closeTab} tabPath={tabPath} />
+  }
+  if (isNew) return <FormView closeTab={closeTab} tabPath={tabPath} />
+  return <DetailView key={purchaseId} purchaseId={purchaseId!} closeTab={closeTab} tabPath={tabPath} />
 }
 
-function FormView({ closeTab, tabPath, editOrder, copyOrder, onSaved, paused = false }: {
+function FormView({ closeTab, tabPath, editOrder, copyOrder, onSaved, onEditConflict, paused = false }: {
   closeTab: (targetPath?: string) => void
   tabPath: string
   editOrder?: PurchaseOrder
   copyOrder?: Partial<PurchaseOrder>
   onSaved?: () => void
+  onEditConflict?: () => void
   paused?: boolean
 }) {
   const navigate = useNavigate()
@@ -189,6 +221,9 @@ function FormView({ closeTab, tabPath, editOrder, copyOrder, onSaved, paused = f
   const createMutate = useCreatePurchase()
   const updateMutate = useUpdatePurchase()
   const isEdit = !!editOrder
+  const [editConflict, setEditConflict] = useState(false)
+  const missingVersion = isEdit && (typeof editOrder.editFingerprint !== 'string' || !/^[a-f0-9]{64}$/.test(editOrder.editFingerprint))
+  const editBlocked = missingVersion || editConflict
   const seedOrder = editOrder ?? copyOrder
   const submitting = createMutate.isPending || updateMutate.isPending
   const formId = useId()
@@ -212,19 +247,23 @@ function FormView({ closeTab, tabPath, editOrder, copyOrder, onSaved, paused = f
     () => (copyOrder as (Partial<PurchaseOrder> & { demandLinks?: CreatePurchaseDemandLinkInput[] }) | undefined)?.demandLinks,
   )
   const [remark, setRemark] = useState(seedOrder?.remark ?? '')
-  const [items, setItems] = useState<DraftItem[]>(
-    (seedOrder?.items ?? []).map((it, idx) => ({
-      _key: idx, productId: it.productId, productCode: it.productCode, productName: it.productName,
-      unit: it.unit, entryUnit: it.entryUnit ?? it.unit, units: [], conversionRate: it.conversionRate,
-      // 保留历史换算快照与四位录入报价；金额只有两位，不能 amount/entryQty 反推报价。
-      quantityInput: String(it.entryQty ?? it.quantity),
-      unitPrice: restorePurchaseEntryPrice(it).verified ? restorePurchaseEntryPrice(it).entryUnitPrice! : Number.NaN,
-      priceWarning: restorePurchaseEntryPrice(it).warning, originalAmount: it.amount,
-      remark: it.remark ?? '',
-      articleNumber: it.articleNumber ?? null, spec: it.spec ?? null, color: it.color ?? null,
-    })),
+  const [items, setItems] = useState<DraftItem[]>(() =>
+    (seedOrder?.items ?? []).map((it, idx) => {
+      // 新开表单时逐行核对一次原报价。编辑期间不再从旧快照重复还原。
+      const price = restorePurchaseEntryPrice(it)
+      return {
+        _key: idx, productId: it.productId, productCode: it.productCode, productName: it.productName,
+        unit: it.unit, entryUnit: it.entryUnit ?? it.unit, units: [], conversionRate: it.conversionRate,
+        quantityInput: String(it.entryQty ?? it.quantity),
+        unitPrice: price.verified && price.entryUnitPrice != null ? price.entryUnitPrice : Number.NaN,
+        priceWarning: price.warning, originalAmount: it.amount,
+        remark: it.remark ?? '',
+        articleNumber: it.articleNumber ?? null, spec: it.spec ?? null, color: it.color ?? null,
+      }
+    }),
   )
   const [counter, setCounter] = useState(seedOrder?.items?.length ?? 0)
+  const unitReadId = useRef(0)
   const [finderOpen, setFinderOpen] = useState(false)
   const [finderItemKey, setFinderItemKey] = useState<number | null>(null)
   const [supplierFinderOpen, setSupplierFinderOpen] = useState(false)
@@ -244,7 +283,7 @@ function FormView({ closeTab, tabPath, editOrder, copyOrder, onSaved, paused = f
   useEffect(() => () => { focusEpoch.current++ }, [])
   // 编辑态：初始值本就非空，"是否非空"不能代表"是否改过"；改成与编辑开始时的快照比较
   // 明细行只比对用户可改字段（units 是多计量单位投影，编辑态由接口异步回填）
-  const dirtyComparable = () => JSON.stringify({ supplierId, warehouseId, expectedDate, taxIncluded, taxRate: taxIncluded ? taxRate : '0', remark, items: dirtyItems(items.map(({ priceWarning: _warning, originalAmount: _amount, unitReadFailed: _unitError, ...item }) => item)) })
+  const dirtyComparable = () => JSON.stringify({ supplierId, warehouseId, expectedDate, taxIncluded, taxRate: taxIncluded ? taxRate : '0', remark, items: dirtyItems(items.map(({ priceWarning: _warning, originalAmount: _amount, unitReadFailed: _unitError, quoteState: _quote, ...item }) => item)) })
   const editSnapshotRef = useRef(isEdit ? dirtyComparable() : null)
   const isDirty = isEdit
     ? dirtyComparable() !== editSnapshotRef.current
@@ -252,21 +291,22 @@ function FormView({ closeTab, tabPath, editOrder, copyOrder, onSaved, paused = f
   const dirtyKey = buildWorkspaceTabRegistrationFromPath(tabPath).key
   useDirtyGuard(dirtyKey, isDirty)
 
-  // 编辑态：为每个明细行商品拉多计量单位，供单位下拉回显（新建态在 handleFinderConfirm 里拉）
+  // 编辑与复制都核对当前基本单位。仅更新仍来自原单的行，不覆盖之后重新选择的同一商品。
   useEffect(() => {
-    const src = editOrder?.items ?? []
+    const src = editOrder?.items ?? copyOrder?.items ?? []
     const productIds = [...new Set(src.filter(i => i.productId > 0).map(i => i.productId))]
     if (!productIds.length) return
     let cancelled = false
-    Promise.all(productIds.map(pid =>
-      getProductApi(pid).then(p => [pid, { units: p?.units ?? [], failed: false }] as const).catch(() => [pid, { units: [] as ProductUnit[], failed: true }] as const),
-    )).then(pairs => {
+    Promise.all(productIds.map(async pid => [pid, await loadPurchaseUnits(pid)] as const)).then(pairs => {
       if (cancelled) return
-      const map = new Map<number, { units: ProductUnit[]; failed: boolean }>(pairs)
-      setItems(prev => prev.map(i => (map.has(i.productId) ? { ...i, units: map.get(i.productId)!.units, unitReadFailed: map.get(i.productId)!.failed } : i)))
+      const map = new Map(pairs)
+      setItems(prev => prev.map(i => {
+        const data = map.get(i.productId)
+        return data && !i.quoteState?.readId ? withPurchaseUnits(i, data) : i
+      }))
     })
     return () => { cancelled = true }
-  }, [editOrder])
+  }, [editOrder, copyOrder])
 
   function requestLeave(proceed: () => void) {
     confirmDirtyLeave({
@@ -312,47 +352,42 @@ function FormView({ closeTab, tabPath, editOrder, copyOrder, onSaved, paused = f
 
   const removeItem = (k: number) => setItems(p => p.filter(i => i._key !== k))
   const updateItem = (k: number, field: string, val: string | number) => {
-    let unitPriceAdjustedMessage: string | null = null
     setItems(p => p.map(i => {
       if (i._key !== k) return i
       if (field === 'entryUnit' && typeof val === 'string') {
         const oldUnit = i.entryUnit || i.unit
         const oldRate = unitRateOf(i, oldUnit)
         const nextRate = val === i.unit ? 1 : (i.units?.find(u => u.unitName === val)?.conversionRate ?? null)
-        let nextPrice = i.unitPrice
+        const next = { ...i, entryUnit: val, conversionRate: nextRate ?? undefined }
+        const source = i.quoteState?.source
+        if (source) return applyQuotedPrice(next, source)
         if (Number.isFinite(i.unitPrice) && i.unitPrice > 0 && oldRate && nextRate && oldRate !== nextRate) {
-          nextPrice = Math.round(i.unitPrice * (nextRate / oldRate) * 10000) / 10000
-          unitPriceAdjustedMessage = `已将「${i.productName || '商品'}」单价从 ${oldUnit} 同步折算为 ${val}（¥${nextPrice}），请核对`
+          const unitPrice = convertPurchaseEntryPrice(i.unitPrice, oldRate, nextRate)
+          const notice = `换算后单价为 ¥${unitPrice}/${val}，请核对`
+          return { ...next, unitPrice, quoteState: { ...i.quoteState, notice } }
         }
-        return { ...i, entryUnit: val, conversionRate: nextRate ?? undefined, unitPrice: nextPrice }
+        return { ...next, quoteState: { ...i.quoteState, notice: undefined } }
       }
-      return { ...i, [field]: val, ...(field === 'unitPrice' ? { priceWarning: null } : {}) }
+      if (field === 'unitPrice') return {
+        ...i, unitPrice: Number(val), priceWarning: null,
+        quoteState: { ...i.quoteState, source: undefined, notice: undefined },
+      }
+      return { ...i, [field]: val }
     }))
-    if (unitPriceAdjustedMessage) toast.warning(unitPriceAdjustedMessage)
   }
 
-  function handleSelectHistoryPrice(item: ParsedDraftItem, historyItem: PriceHistoryHintItem) {
-    const currentUnit = item.entryUnit || item.unit
-    if (!historyItem.unit || historyItem.unit === currentUnit) {
-      updateItem(item._key, 'unitPrice', historyItem.unitPrice)
-      return
+  function applyQuotedPrice(item: DraftItem, source: SupplierPurchasePriceHistoryItem): DraftItem {
+    const { price, notice } = purchaseQuote(item, source)
+    return {
+      ...item, unitPrice: price ?? Number.NaN, priceWarning: null,
+      quoteState: { ...item.quoteState, source, notice: price == null ? notice + '，请手工输入单价' : notice },
     }
-    const currentRate = unitRateOf(item, currentUnit)
-    const basePrice = historyItem.baseUnitPrice != null && historyItem.baseUnitPrice > 0
-      ? historyItem.baseUnitPrice
-      : (historyItem.conversionRate && historyItem.conversionRate > 0 ? historyItem.unitPrice / historyItem.conversionRate : null)
-    if (currentRate && basePrice != null) {
-      const converted = Math.round(basePrice * currentRate * 10000) / 10000
-      updateItem(item._key, 'unitPrice', converted)
-      toast.warning(`历史价为 ¥${historyItem.unitPrice}/${historyItem.unit}，已按当前单位「${currentUnit}」折算为 ¥${converted}`)
-      return
-    }
-    toast.warning(`历史价单位为「${historyItem.unit}」，与当前录入单位「${currentUnit}」不一致且无法自动换算，请核对单位后再填价`)
   }
 
   function handleFinderConfirm(product: ProductFinderResult) {
     if (finderItemKey === null) return
     const k = finderItemKey
+    const readId = ++unitReadId.current
     pendingFocus.current = `item-${k}-quantity`
     setItems(prev => {
       const replacement = {
@@ -362,7 +397,7 @@ function FormView({ closeTab, tabPath, editOrder, copyOrder, onSaved, paused = f
               productName: product.name,
               unit: product.unit,
               entryUnit: product.unit,   // 默认按基本单位录入；有辅助单位时可在单位下拉切换
-              conversionRate: 1, priceWarning: null, originalAmount: undefined, unitReadFailed: false,
+              conversionRate: 1, priceWarning: null, originalAmount: undefined, unitReadFailed: false, quoteState: { readId },
               units: [],
               unitPrice: product.costPrice ?? 0,
               articleNumber: product.articleNumber,
@@ -372,15 +407,17 @@ function FormView({ closeTab, tabPath, editOrder, copyOrder, onSaved, paused = f
       return prev.some(i => i._key === k) ? prev.map(i => i._key === k ? replacement : i) : [...prev, replacement]
     })
     // 拉该商品多计量单位，供单位下拉（无辅助单位则只保留基本单位、下拉不出现）
-    getProductApi(product.id)
-      .then(full => {
-        const units = full?.units ?? []
-        setItems(prev => prev.map(i => (i._key === k && i.productId === product.id ? { ...i, units, unitReadFailed: false } : i)))
-      })
-      .catch(() => { setItems(prev => prev.map(i => i._key === k && i.productId === product.id ? { ...i, unitReadFailed: true } : i)) })
+    void loadPurchaseUnits(product.id).then(data => {
+      setItems(prev => prev.map(i => i._key === k && i.productId === product.id && i.quoteState?.readId === readId
+        ? withPurchaseUnits(i, data) : i))
+    })
   }
 
   function handleSupplierConfirm(result: FinderResult) {
+    if (supplierId !== String(result.id)) {
+      setItems(cur => cur.map(i => i.quoteState?.source
+        ? { ...i, quoteState: { ...i.quoteState, source: undefined, notice: undefined } } : i))
+    }
     setSupplierId(String(result.id))
     setSupplierName(result.name)
   }
@@ -399,7 +436,7 @@ function FormView({ closeTab, tabPath, editOrder, copyOrder, onSaved, paused = f
   const addError = issues.get('add')
 
   async function handleSubmit() {
-    if (submitLocked || submitting || paused) return
+    if (submitLocked || submitting || paused || editBlocked) return
     setValidationAttempted(true)
     const headerIssue = allIssues.find(issue => issue.target === 'party' || issue.target === 'warehouse')
     const target = headerIssue?.target ?? (invalidExpectedDate ? 'expected-date' : allIssues[0]?.target)
@@ -424,12 +461,14 @@ function FormView({ closeTab, tabPath, editOrder, copyOrder, onSaved, paused = f
       taxRate: parsedTaxRate,
       remark: remark || undefined,
       ...(filteredDemandLinks?.length ? { demandLinks: filteredDemandLinks } : {}),
-      items: parsedItems.map(({ _key, units, priceWarning, originalAmount, unitReadFailed, conversionRate, quantityInput, allowDecimal: _allowDecimal, ...rest }) => rest),
+      items: parsedItems.map(({ _key, units, priceWarning, originalAmount, unitReadFailed, quoteState, conversionRate, quantityInput, allowDecimal: _allowDecimal, ...rest }) => rest),
     }
     try {
       setSubmitLocked(true)
       if (isEdit && editOrder) {
-        const saved = await updateMutate.mutateAsync({ id: editOrder.id, data: payload })
+        const saved = await updateMutate.mutateAsync({
+          id: editOrder.id, data: { ...payload, expectedEditFingerprint: editOrder.editFingerprint },
+        })
         toast.success('已保存')
         if (saved?.priceWarnings?.length) {
           const summaryText = saved.priceWarnings.slice(0, 2).map(w => `${w.productName}（偏离近${w.count}次均价 ¥${w.avgPrice} 达 ${w.deviationPct > 0 ? '+' : ''}${w.deviationPct}%）`).join('；')
@@ -446,7 +485,11 @@ function FormView({ closeTab, tabPath, editOrder, copyOrder, onSaved, paused = f
         }
         closeTab(id ? `/purchase/${id}` : '/purchase')
       }
-    } catch (_) {
+    } catch (error) {
+      if (isEdit && (error as { code?: string })?.code === 'PURCHASE_EDIT_BASELINE_CONFLICT') {
+        setEditConflict(true)
+        onEditConflict?.()
+      }
     } finally {
       setSubmitLocked(false)
     }
@@ -461,6 +504,10 @@ function FormView({ closeTab, tabPath, editOrder, copyOrder, onSaved, paused = f
 
   const handleGridKeyDown = useGridKeyboardNav({ enter: false })
   function renderItem(item: ParsedDraftItem & { allowDecimal: boolean }, rowIndex: number) {
+    const baseChanged = item.quoteState?.currentBase && item.quoteState.currentBase !== item.unit
+    const history = historyByProduct.get(item.productId)
+    const latest = history?.[0]
+    const offer = latest && purchaseQuote(item, latest)
     const currentRate = item.units?.find(u => u.unitName === item.entryUnit)?.conversionRate
     const changedRate = item.entryUnit !== item.unit && item.conversionRate != null && currentRate != null && currentRate !== item.conversionRate
     const quantityError = Number.isNaN(item.quantity)
@@ -478,6 +525,8 @@ function FormView({ closeTab, tabPath, editOrder, copyOrder, onSaved, paused = f
         onClick={() => { setFinderItemKey(item._key); setFinderOpen(true) }}
         className="max-w-full text-left font-medium text-foreground underline-offset-2 hover:text-primary hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring [overflow-wrap:anywhere]">{item.productName || '选择商品'}</button>} />
         <OrderFieldError id={productErrorId} className="mt-1">{productError}</OrderFieldError>
+        {baseChanged && <p role="alert" className="mt-1 text-xs text-warning-ink">基本单位已变，原为「{item.unit}」，当前为「{item.quoteState?.currentBase}」。{isEdit ? '如需变更本行，请重新选择商品。' : '请重新选择商品。'}</p>}
+        {item.quoteState?.notice && <p role="status" className="mt-1 text-xs text-warning-ink [overflow-wrap:anywhere]">{item.quoteState.notice}</p>}
       </td>
       <td className="text-right"><Input type="text" inputMode={item.allowDecimal ? 'decimal' : 'numeric'} data-entry-input data-entry-field={`item-${item._key}-quantity`} data-grid-row={rowIndex} data-grid-col="quantity"
         aria-label={`${item.productName}数量`} aria-invalid={!!quantityError} aria-describedby={quantityError ? quantityErrorId : undefined}
@@ -494,12 +543,26 @@ function FormView({ closeTab, tabPath, editOrder, copyOrder, onSaved, paused = f
           onChange={value => updateItem(item._key, 'entryUnit', value)}
         /> : <span className="text-muted-body">{item.entryUnit || item.unit}</span>}</td>
       <td className="text-right">
-        <CustomerPriceHistoryHint
-          history={historyByProduct.get(item.productId)}
-          disabled={paused}
-          showUnit
-          onSelect={(_price, historyItem) => handleSelectHistoryPrice(item, historyItem)}
-        />
+        {latest && offer?.price === null ? (
+          <div className="whitespace-normal text-xs text-muted-foreground [overflow-wrap:anywhere]" title={latest.orderNo + ' · ' + latest.orderDate}>
+            {offer.reference}
+            <p className="text-warning-ink">仅供核对，{offer.notice}</p>
+          </div>
+        ) : (
+          <>
+            <CustomerPriceHistoryHint
+              history={history}
+              disabled={paused}
+              showUnit
+              onSelect={() => {
+                if (!latest || paused) return
+                setItems(prev => prev.map(i => i._key === item._key && i.productId === item.productId
+                  && i.quoteState?.readId === item.quoteState?.readId ? applyQuotedPrice(i, latest) : i))
+              }}
+            />
+            {offer?.derived && <p className="whitespace-normal text-xs text-muted-foreground">按原基本价折算</p>}
+          </>
+        )}
       </td>
       <td className="text-right"><Input type="number" min="0" step="0.0001" data-entry-input data-entry-field={`item-${item._key}-price`} data-grid-row={rowIndex} data-grid-col="price"
         aria-label={`${item.productName}单价`} aria-invalid={!!priceError} aria-describedby={priceError ? priceErrorId : undefined}
@@ -509,7 +572,7 @@ function FormView({ closeTab, tabPath, editOrder, copyOrder, onSaved, paused = f
         {changedRate && <p role="alert" className="mt-1 text-xs text-warning-ink">换算已变化：当前 1 {item.entryUnit} = {currentRate} {item.unit}，保存按当前换算。</p>}
         {item.unitReadFailed && item.entryUnit !== item.unit && <p role="alert" className="mt-1 text-xs text-warning-ink">当前单位资料读取失败，请核对换算后再保存。</p>}
       </td>
-      <td className="text-right font-medium tabular-nums">{money(purchaseDraftLineAmount(item.quantity, item.unitPrice))}</td>
+      <td className="text-right font-medium tabular-nums">{money(purchaseDraftLineAmount(item.quantity, item.unitPrice, item))}</td>
       <td>
         <Input
           data-grid-row={rowIndex}
@@ -537,7 +600,7 @@ function FormView({ closeTab, tabPath, editOrder, copyOrder, onSaved, paused = f
             <Button variant="outline" disabled={submitting || submitLocked} onClick={() => requestLeave(() => isEdit ? onSaved?.() : closeTab())}>
               {isEdit ? '取消编辑' : '取消'}
             </Button>
-            <Button onClick={handleSubmit} disabled={submitting || submitLocked || paused} className="gap-1.5">
+            <Button onClick={handleSubmit} disabled={submitting || submitLocked || paused || editBlocked} className="gap-1.5">
               {submitting || submitLocked ? (
                 <>
                   <Loader2 className="h-4 w-4 motion-safe:animate-spin" />
@@ -551,6 +614,12 @@ function FormView({ closeTab, tabPath, editOrder, copyOrder, onSaved, paused = f
         }
       />
 
+      {editBlocked && (
+        <div role="alert" className="rounded-md border border-warning/30 bg-warning/5 px-3 py-2 text-sm">
+          {missingVersion ? '未读取到采购单版本，暂时无法保存。' : '采购单已更新，本次未保存。'}
+          请先复制需要保留的内容，再取消编辑，重新读取最新采购单后核对。
+        </div>
+      )}
       <SectionCard title="订单信息" compact contentClassName="px-4 py-3 [&_label]:text-xs [&_label]:font-medium [&_label]:text-foreground">
         <div className="grid grid-cols-1 items-start gap-4 sm:grid-cols-2 lg:grid-cols-4 [&>*]:min-w-0">
           <div data-entry-field="party" className="space-y-1.5">
@@ -651,6 +720,10 @@ function FormView({ closeTab, tabPath, editOrder, copyOrder, onSaved, paused = f
         items={parsedItems.map(it => ({
           productId: it.productId,
           productName: it.productName,
+          kind: 'ordinary',
+          unit: it.unit,
+          entryUnit: it.entryUnit || it.unit,
+          conversionRate: it.conversionRate ?? (it.entryUnit && it.entryUnit !== it.unit ? 0 : 1),
           quantity: Number.isFinite(it.quantity) ? it.quantity : 0,
           unitPrice: Number.isFinite(it.unitPrice) ? it.unitPrice : undefined,
         }))}
@@ -739,7 +812,7 @@ function DetailView({ purchaseId, closeTab, tabPath }: { purchaseId: number; clo
   const cancelMutate  = useCancelPurchase()
   const closePurchase = useClosePurchase()
   const updateExpectedDateMutate = useUpdatePurchaseExpectedDate()
-  const [creatingInbound, setCreatingInbound] = useState(false)
+  const inbound = useQuickInbound(isActiveTab ? purchaseId : null, order ? [order] : [], navigate)
   const [expectedDateDialogOpen, setExpectedDateDialogOpen] = useState(false)
   const [nextExpectedDate, setNextExpectedDate] = useState('')
   const [expectedDateReason, setExpectedDateReason] = useState('')
@@ -770,8 +843,12 @@ function DetailView({ purchaseId, closeTab, tabPath }: { purchaseId: number; clo
   }
   const canApprove = can(PERMISSIONS.PURCHASE_ORDER_APPROVE)
   const canEdit = can(PERMISSIONS.PURCHASE_ORDER_CREATE)
-  const [editing, setEditing] = useState(false)
-  usePurchaseEditEntry(tabPath, !!order && !isLoading && !isFetching && !error, () => { if (order?.status === 1 && canEdit) setEditing(true) })
+  // 轮询仍用于判断状态和权限。编辑内容与提交版本始终来自打开时的同一次详情读取。
+  const [editing, setEditing] = useState<PurchaseOrder | null>(null)
+  function startEdit() {
+    if (order?.status === 1 && canEdit) setEditing(current => current ?? order)
+  }
+  usePurchaseEditEntry(tabPath, !!order && !isLoading && !isFetching && !error, startEdit)
 
   const [confirmState, setConfirmState] = useState<{
     open: boolean
@@ -786,7 +863,6 @@ function DetailView({ purchaseId, closeTab, tabPath }: { purchaseId: number; clo
   const rejectReasonId = useId()
   const [rejectOpen, setRejectOpen] = useState(false)
   const [rejectReason, setRejectReason] = useState('')
-  const inboundReqRef = useRef<{ poId: number; key: string } | null>(null)
 
   function ask(
     title: string, description: string,
@@ -824,33 +900,11 @@ function DetailView({ purchaseId, closeTab, tabPath }: { purchaseId: number; clo
   const hasActiveInboundTask = (order.inboundTasks ?? []).some(t => t.status !== 5)
   const canWithdrawConfirm = (order.status === 2 || order.status === 5) && !hasActiveInboundTask && can(PERMISSIONS.PURCHASE_ORDER_CONFIRM)
   const canCancel = [1, 2, 5].includes(order.status) && can(PERMISSIONS.PURCHASE_ORDER_CANCEL)
-  const canCreateInbound = order.status === 2 && can(PERMISSIONS.INBOUND_ORDER_CREATE) && (order.availableToCreateQty ?? 0) > 0
   const canCloseRemaining = order.status === 2 && !!order.canCloseRemaining && can(PERMISSIONS.PURCHASE_ORDER_CONFIRM)
   const canAdjustExpectedDate = order.status === 2 && can(PERMISSIONS.PURCHASE_ORDER_CONFIRM)
-  const isPending = confirmMutate.isPending || withdrawConfirmMutate.isPending || cancelMutate.isPending || approveMutate.isPending || rejectMutate.isPending || creatingInbound || closePurchase.isPending || updateExpectedDateMutate.isPending
+  const isPending = confirmMutate.isPending || withdrawConfirmMutate.isPending || cancelMutate.isPending || approveMutate.isPending || rejectMutate.isPending || inbound.busy || closePurchase.isPending || updateExpectedDateMutate.isPending
 
-  async function handleQuickCreateInbound() {
-    if (!order || creatingInbound) return
-    setCreatingInbound(true)
-    const requestKey = inboundReqRef.current?.poId === order.id
-      ? inboundReqRef.current.key
-      : createRequestKey('inbound-from-po')
-    inboundReqRef.current = { poId: order.id, key: requestKey }
-    try {
-      const res = await createInboundTaskApi({ poId: order.id }, undefined, requestKey)
-      inboundReqRef.current = null
-      toast.success(`已创建收货订单 ${res.taskNo}`)
-      const path = `/inbound-tasks/${res.taskId}`
-      useWorkspaceStore.getState().addTab({ key: path, path, title: res.taskNo })
-      navigate(path)
-    } catch (err) {
-      if (!isUncertainError(err)) inboundReqRef.current = null
-      // 全局拦截器已提示原因（如已有未完结任务），引导用户按需手动合单建单
-    } finally {
-      setCreatingInbound(false)
-    }
-  }
-  const editPaused = editing && (accessUnavailable || !canEdit || order.status !== 1)
+  const editPaused = !!editing && (accessUnavailable || !canEdit || order.status !== 1)
   const pauseReason = status === 403 ? '没有权限查看采购单' : status === 404 ? '采购单不存在或已删除' : !canEdit ? '当前没有采购编辑权限' : '采购单已不是草稿，无法继续编辑'
 
   return (
@@ -864,7 +918,8 @@ function DetailView({ purchaseId, closeTab, tabPath }: { purchaseId: number; clo
         <Button size="sm" variant="outline" onClick={() => { void refetch() }}>重试</Button>
       </div>
       <div hidden={editPaused} className="flex min-w-0 flex-col gap-3">
-      {editing ? <FormView editOrder={order} closeTab={closeTab} tabPath={tabPath} paused={editPaused} onSaved={() => setEditing(false)} /> : <>
+      {editing ? <FormView editOrder={editing} closeTab={closeTab} tabPath={tabPath} paused={editPaused}
+        onEditConflict={() => { void refetch() }} onSaved={() => setEditing(null)} /> : <>
       <ActionBar
         title={order.orderNo}
         description="核对采购明细、金额与收货进度。"
@@ -911,17 +966,25 @@ function DetailView({ purchaseId, closeTab, tabPath }: { purchaseId: number; clo
                 }
                 const rawPath = `/purchase/new?copy=${encodeURIComponent(key)}`
                 const reg = buildWorkspaceTabRegistrationFromPath(rawPath)
-                useWorkspaceStore.getState().addTab({ ...reg, title: '复制采购单' })
+                const workspace = useWorkspaceStore.getState()
+                const taken = new Set(workspace.tabs.map(tab => tab.title))
+                const baseTitle = `复制 ${order.orderNo}`
+                let title = baseTitle
+                for (let n = 2; taken.has(title); n++) title = `${baseTitle}（${n}）`
+                if (!workspace.addTab({ ...reg, title })) {
+                  clearCopyDraft(key)
+                  return
+                }
                 navigate(reg.path)
               }}>
                 复制采购单
               </Button>
             )}
-            {canCreateInbound && (
-              <Button disabled={isPending} onClick={() => { void handleQuickCreateInbound() }}>
-                {creatingInbound ? '创建中…' : '新建收货订单'}
+            {inbound.actions(order).map(action => (
+              <Button key={action.label} disabled={isPending || action.disabled} onClick={action.onClick}>
+                {action.label}
               </Button>
-            )}
+            ))}
             {canCloseRemaining && (
               <Button variant="outline" disabled={isPending}
                 onClick={() => ask('结束剩余采购', '将把当前采购单标记为已完成（短装结案），剩余未收部分不再收货。已入库部分的应付不受影响。', 'default', () => {
@@ -941,7 +1004,7 @@ function DetailView({ purchaseId, closeTab, tabPath }: { purchaseId: number; clo
               </Button>
             )}
             {order.status === 1 && canEdit && (
-              <Button variant={canConfirm ? 'outline' : 'default'} disabled={isPending} onClick={() => setEditing(true)}>
+              <Button variant={canConfirm ? 'outline' : 'default'} disabled={isPending} onClick={startEdit}>
                 编辑
               </Button>
             )}
@@ -1270,7 +1333,6 @@ function DetailView({ purchaseId, closeTab, tabPath }: { purchaseId: number; clo
                 { id: order.id, expectedDate: nextExpectedDate.trim() || null, reason: expectedDateReason.trim() || undefined },
                 {
                   onSuccess: () => {
-                    toast.success('预计到货日已更新')
                     setExpectedDateDialogOpen(false)
                     setFulfillmentTick(t => t + 1)
                     void refetch()

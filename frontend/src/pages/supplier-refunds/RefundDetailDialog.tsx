@@ -16,13 +16,28 @@ import { SUPPLIER_REFUND_ACTION_RULES, SUPPLIER_REFUND_STATUS_NAME } from '@/gen
 import type { SupplierRefund } from '@/types/supplier-refund';
 import { createRequestKey } from '@/lib/requestKey';
 import { RefundRecoveryPanel } from './RecoveryPanel';
-function RefundAction({ kind, row, scope, ready }: {
+// 标签暂时隐藏会卸载 DialogContent。说明只留在当前单据、当前授权的详情内。
+function useActionDraft(identity: string) {
+    const [source, setSource] = useState(identity);
+    const [open, setOpen] = useState(false), [reason, setReason] = useState('');
+    // 只清除过期的表单输入，原动作及结果核对仍由 RefundAction 管理。
+    if (source !== identity) {
+        setSource(identity);
+        setOpen(false);
+        setReason('');
+    }
+    return { open, setOpen, reason, setReason };
+}
+
+function RefundAction({ kind, row, scope, ready, draft }: {
     kind: 'confirm' | 'receive' | 'cancel';
     row: SupplierRefund;
     scope: ReturnType<typeof useSupplierRefundRead>;
     ready: boolean;
+    draft: ReturnType<typeof useActionDraft>;
 }) {
-    const [open, setOpen] = useState(false), [reason, setReason] = useState(''), [operationUuid] = useState(() => crypto.randomUUID()), [requestKey] = useState(() => createRequestKey('supplier-' + kind));
+    const { open, setOpen, reason, setReason } = draft;
+    const [operationUuid] = useState(() => crypto.randomUUID()), [requestKey] = useState(() => createRequestKey('supplier-' + kind));
     const right = kind === 'confirm' ? P.SUPPLIER_REFUND_CONFIRM : kind === 'receive' ? P.SUPPLIER_REFUND_RECEIVE : P.SUPPLIER_REFUND_CREATE;
     const allowed = () => scope.current() && ready && mayRefund(right) && SUPPLIER_REFUND_ACTION_RULES[kind].from.some(s => s === row.status) && (kind !== 'confirm' || row.confirmAllowed === true) && (kind === 'cancel' || refundCashMoney(row.amount) !== null && (row.allocations || []).every(a => refundCashMoney(a.amount) !== null));
     const write = useSupplierRefundOperation(`supplier-refund:${row.id}:${kind}`, scope.active, allowed);
@@ -59,17 +74,21 @@ function RefundAction({ kind, row, scope, ready }: {
       {write.result && <p role="status" className="mt-2 rounded-md border border-success/30 bg-success/5 px-3 py-2 text-sm text-success-ink">{kind === 'receive' ? '原回款已登记' : kind === 'confirm' ? '原退款单已确认，尚未收款' : '原退款单已取消'}</p>}
     </section>;
 }
-export default function RefundDetailDialog({ row, ready, error, onRetry, onClose }: {
+export default function RefundDetailDialog({ row, visible, ready, error, onRetry, onClose }: {
     row: SupplierRefund;
+    visible: boolean;
     ready: boolean;
     error?: unknown;
     onRetry?: () => void;
     onClose: () => void;
 }) {
     const scope = useSupplierRefundRead();
+    const identity = JSON.stringify([row.id, row.status, row.source_fingerprint, row.warehouse_id, row.purchase_return_id,
+        row.purchase_order_id, row.payment_record_id, row.supplier_id, row.income_account_id, row.amount, row.refund_date]);
+    const drafts = { confirm: useActionDraft(identity), receive: useActionDraft(identity), cancel: useActionDraft(identity) };
     const navigate = useNavigate();
     const status = SUPPLIER_REFUND_STATUS_NAME[row.status];
-    return <Dialog open={scope.active} onOpenChange={v => { if (!v && scope.current()) onClose(); }}>
+    return <Dialog open={visible && scope.active} onOpenChange={v => { if (!v && scope.current()) onClose(); }}>
       <DialogContent className="fc-form-dialog sm:max-w-3xl">
         <DialogHeader description={<>{!error && !ready && <span role="status">详情重新核对中，已有输入保留，写动作暂停。 </span>}{scope.error && <span role="alert">{scope.error} </span>}{refundCashMoney(row.amount) === null && <span role="alert">历史退款含不足一分的尾差，请先核对；确认与登记暂停，原结果查询和可用取消动作保留。 </span>}退款与实物退货独立：此处不出库、不回冲退货数量，不登记负付款。</>}><DialogTitle>供应商退款 <span className="text-doc-code">{row.refund_no}</span></DialogTitle></DialogHeader>
         <div className="fc-form-dialog-body space-y-4">
@@ -90,7 +109,7 @@ export default function RefundDetailDialog({ row, ready, error, onRetry, onClose
             { key: 'amount', title: '退款金额', align: 'right', width: 150, render: v => <span className="tabular-nums">{refundCashLabel(v)}</span> },
           ]} /></section>
           {ready && row.status === 1 && !row.confirmAllowed && <p role="status" className="text-sm text-muted-foreground">{row.confirmUnavailableReason || '暂不能确认冻结，请核对当前权限和原退款单状态。'}</p>}
-          <div className="flex flex-wrap gap-2">{(['confirm', 'receive', 'cancel'] as const).map(kind => <RefundAction key={kind} kind={kind} row={row} scope={scope} ready={ready} />)}</div>
+          <div className="flex flex-wrap gap-2">{(['confirm', 'receive', 'cancel'] as const).map(kind => <RefundAction key={kind} kind={kind} row={row} scope={scope} ready={ready} draft={drafts[kind]} />)}</div>
           {row.status === 3 && <section className="space-y-2 border-t border-border pt-4 text-sm"><p>实际回款事实已保存，资金流水 <span className="font-mono tabular-nums">#{row.fund_transaction_id}</span>。</p></section>}
         </div>
         <DialogFooter>

@@ -37,6 +37,7 @@ const {
 // 写错的话计数恒为 0、断言就变成「0 === 0」的空转假绿。
 const { MOVE_TYPE } = require('../backend/src/engine/inventoryEngine')
 const { CONTAINER_STATUS } = require('../backend/src/engine/containerEngine')
+const { prepareInboundActivityChecks } = require('./helpers/inbound-activity-checks')
 
 const QTY = 10
 const PRICE = 500          // 10 × 500 = 5000
@@ -255,6 +256,7 @@ async function main() {
   const ctx = await prepareSmokeContext()
   const { pool, http, warehouse, location, supplier } = ctx
   const cleanup = { productIds: [], poIds: [], transferIds: [], secondWarehouses: [], deviceCodes: [] }
+  const activityCleanup = []
   let step = 'init'
   let second = null
 
@@ -518,6 +520,9 @@ async function main() {
     if (dBoxes.length !== 1) throw new Error(`§D 前置不成立：期望 1 个 ACTIVE 容器，实得 ${dBoxes.length}`)
     const dBoxId = Number(dBoxes[0].id)
     const dBarcode = dBoxes[0].barcode
+    const activity = await prepareInboundActivityChecks(ctx, {
+      warehouseId: sourceWarehouse.id, second, taskId: D.taskId, boxId: dBoxId, barcode: dBarcode, quantity: QTY, cleanup: activityCleanup,
+    })
 
     step = 'D:transfer-out'
     const dTransfer1 = await createTransfer(http, token, {
@@ -534,6 +539,10 @@ async function main() {
     })
     log.assert('前置：第一程调入（A→B）扫码成功', dIn1.ok, JSON.stringify(dIn1.data).slice(0, 160))
 
+    step = 'D:activity-in-second'
+    const arrived = await activity.afterArrival()
+    log.assert('原仓历史仍可读，异仓余量、库位、改仓设备和打印任务分别核权',
+      arrived.origin.remaining == null && arrived.origin.printCount === 2 && arrived.both.printCount === 4)
     step = 'D:transfer-back'
     const dTransfer2 = await createTransfer(http, token, {
       fromWarehouse: secondWarehouse, toWarehouse: sourceWarehouse,
@@ -549,6 +558,10 @@ async function main() {
     })
     log.assert('前置：第二程调入（B→A）扫码成功', dIn2.ok, JSON.stringify(dIn2.data).slice(0, 160))
 
+    step = 'D:activity-in-origin'
+    const returned = await activity.afterReturn()
+    log.assert('调回后原仓余量恢复可见，打印历史仍按任务仓归属',
+      Number(returned.origin.remaining) === QTY && returned.origin.printCount === 2 && returned.both.printCount === 4)
     const back = await containerOf(pool, dBoxId)
     console.log(`\n[往返调拨完成后] 容器#${dBoxId} 仓库=${back.warehouse_id} 状态=${back.status} `
       + `数量=${back.remaining_qty}/${back.initial_qty} 调拨单=${back.transfer_order_id}`)
@@ -955,6 +968,7 @@ async function main() {
     const safe = async (label, sql, params) => {
       try { await pool.query(sql, params) } catch (e) { console.error(`[清理告警] ${label}: ${e.message}`) }
     }
+    for (const dispose of activityCleanup) await dispose()
     for (const transferId of cleanup.transferIds) {
       await safe('transfer_order_events', 'DELETE FROM transfer_order_events WHERE transfer_order_id=?', [transferId])
       await safe('transfer_order_items', 'DELETE FROM transfer_order_items WHERE order_id=?', [transferId])

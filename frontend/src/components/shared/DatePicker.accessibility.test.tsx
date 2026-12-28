@@ -94,6 +94,66 @@ test('非法日期在失焦后保留并关联原因，修正后才提交新值',
   expect(change).toHaveBeenCalledExactlyOnceWith('2026-02-28')
 })
 
+test('输入未变时 Tab 能直接进入查询日历，退出时回原输入且不触发查询', async () => {
+  const change = vi.fn()
+  act(() => root.render(<AppDialog open onOpenChange={vi.fn()} dialogId="date-tab" title="查询条件">
+    <input aria-label="单号" />
+    <DatePicker aria-label="创建日期" value="2026-10-08" onChange={change} />
+  </AppDialog>))
+  const input = getByRole(document.body, 'textbox', { name: '创建日期' })
+  act(() => input.focus())
+  const tab = new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true })
+  act(() => { input.dispatchEvent(tab) })
+  expect(document.activeElement).toBe(getByRole(document.body, 'button', { name: '合成日历日' }))
+  act(() => { fireEvent.keyDown(document.activeElement!, { key: 'Escape' }) })
+  await until(() => document.querySelectorAll('[role="dialog"]').length === 1 && document.activeElement === input)
+  expect(change).not.toHaveBeenCalled()
+})
+
+test('非法日期按 Tab 不进入遮住错误的日历，也不拦截离开输入的键盘操作', async () => {
+  const change = vi.fn()
+  act(() => root.render(<><DatePicker aria-label="创建日期" value="2024-02-29" onChange={change} /><button>下一项</button></>))
+  const input = host.querySelector('input')!
+  act(() => {
+    input.focus()
+    fireEvent.change(input, { target: { value: '2025-02-29' } })
+  })
+  const tab = new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true })
+  act(() => { input.dispatchEvent(tab) })
+  expect(tab.defaultPrevented).toBe(false)
+  await until(() => !document.querySelector('[role="dialog"]'))
+  const next = getByRole(host, 'button', { name: '下一项' })
+  act(() => next.focus())
+  expect(input.value).toBe('2025-02-29')
+  expect(document.activeElement).toBe(next)
+  expect(getByRole(host, 'alert').id).toBe(input.getAttribute('aria-describedby'))
+  expect(change).not.toHaveBeenCalled()
+})
+
+test('隐式标签下日历按钮不再激活输入框，保留选择和关闭行为', async () => {
+  const change = vi.fn()
+  act(() => root.render(<label>日期<DatePicker value="2026-10-08" onChange={change} /></label>))
+  const input = host.querySelector('input')!
+  act(() => input.focus())
+  const day = getByRole(host, 'button', { name: '合成日历日' })
+  const clear = getByRole(host, 'button', { name: '清除' })
+  act(() => {
+    day.focus()
+    expect(fireEvent.click(day)).toBe(false)
+    clear.focus()
+    expect(fireEvent.click(clear)).toBe(false)
+  })
+  expect(change.mock.calls).toEqual([['']])
+  await until(() => !host.querySelector('[role="dialog"]') && document.activeElement === input)
+})
+
+test('独立日历按钮不会阻止外层无关的默认事件', () => {
+  act(() => root.render(<DatePicker aria-label="日期" value="" onChange={vi.fn()} />))
+  act(() => host.querySelector('input')!.focus())
+  const day = getByRole(host, 'button', { name: '合成日历日' })
+  act(() => { expect(fireEvent.click(day)).toBe(true) })
+})
+
 test('非法日期按 Enter 保留输入焦点且不触发表单默认提交', () => {
   const change = vi.fn()
   act(() => root.render(<form><DatePicker aria-label="报表日期" value="2026-10-08" onChange={change} /><button>查询</button></form>))

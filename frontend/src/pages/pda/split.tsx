@@ -44,7 +44,7 @@ import { usePdaRole } from '@/hooks/usePdaRole'
 import { PERMISSIONS } from '@/lib/permission-codes'
 import { plasticReadContext, usePdaPlasticReadGuard } from '@/hooks/usePdaPlasticReadGuard'
 import { usePdaSplitRecovery } from '@/hooks/usePdaSplitRecovery'
-import { formatPdaActionError, formatPdaInventoryError } from '@/utils/displayFormatters'
+import { formatPdaActionError, formatPdaInventoryError, PDA_TRANSFER_IN_TRANSIT } from '@/utils/displayFormatters'
 import { isComposingKey, pdaQuantityInput } from '@/lib/pdaInput'
 import { quantityInputError, roundQuantity } from '@/lib/qtyStep'
 
@@ -214,7 +214,9 @@ export default function PdaSplitPage({ fixedMode, active = true, onBack, onWorkS
     mutationFn: async ({ bc, owner }: { bc: string; owner: ReturnType<typeof captureRead> }) => {
       const d = await getContainerByBarcodeApi(bc, owner.config)
       if (!owner.current()) return null
-      if (d.containerStatus === 'waiting_putaway') throw new Error('待上架库存条码不能操作')
+      if (d.containerStatus === 'waiting_putaway') {
+        throw new Error(d.transferOrderId != null ? PDA_TRANSFER_IN_TRANSIT : '待上架库存条码不能操作')
+      }
       if (d.lockedByTaskId) throw new Error(`该条码已被拣货任务 ${d.lockedByTaskNo ?? `#${d.lockedByTaskId}`} 锁定，不能操作`)
       const isBox = d.containerKind === 'plastic_box'
       if (fixedMode && (fixedMode === 'repack') !== isBox) throw new Error(fixedMode === 'repack' ? '本动作须扫散件盒B码，不能扫整件库存码' : '本动作须扫整件库存I码，不能扫散件盒')

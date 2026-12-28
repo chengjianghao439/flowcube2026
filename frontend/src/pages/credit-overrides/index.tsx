@@ -11,6 +11,7 @@ import { ConfirmDialog } from '@/components/shared/ConfirmDialog'
 import { UnsavedBadge } from '@/components/shared/EditModeBadge'
 import { useDialogDraftGuard } from '@/hooks/useDialogDraftGuard'
 import { money } from '@/lib/format'
+import { saleOrderNetAmount } from '@/lib/saleCommercialDisplay'
 import { RecordIdentity } from '@/components/shared/RecordIdentity'
 import { useContext, useEffect, useMemo, useRef, useState } from 'react'
 import { TabPathContext } from '@/components/layout/TabPathContext'
@@ -47,7 +48,7 @@ import type { TableColumn } from '@/types'
 /** 发起申请弹窗：按销售单号/客户搜索草稿销售单，选中后发起 */
 function CreateDialog({ open, onClose, source, onCreated }: { open: boolean; onClose: () => void; source: CreditOverride | null; onCreated: (no: string) => void }) {
   const [kw, setKw] = useState('')
-  const [sales, setSales] = useState<Array<{ id: number; orderNo: string; customerName: string; totalAmount: number }>>([])
+  const [sales, setSales] = useState<Array<{ id: number; orderNo: string; customerName: string; netAmount: number }>>([])
   const [picked, setPicked] = useState<number | null>(null)
   const [reason, setReason] = useState('')
   const searchSerial = useRef(0)
@@ -58,7 +59,7 @@ function CreateDialog({ open, onClose, source, onCreated }: { open: boolean; onC
   useEffect(() => {
     if (!open) return
     setKw(source?.saleOrderNo || '')
-    setSales(source ? [{id:source.saleOrderId,orderNo:source.saleOrderNo,customerName:source.currentCustomerName || source.customerName,totalAmount:source.currentOrderAmount ?? source.thisAmount}] : [])
+    setSales(source ? [{id:source.saleOrderId,orderNo:source.saleOrderNo,customerName:source.currentCustomerName || source.customerName,netAmount:source.currentOrderAmount ?? source.thisAmount}] : [])
     setPicked(source?.saleOrderId || null)
     setReason('')
   },[open,source])
@@ -70,7 +71,9 @@ function CreateDialog({ open, onClose, source, onCreated }: { open: boolean; onC
     try {
       const r = await getSaleListApi({ page: 1, pageSize: 10, keyword: kw }, true)
       if (serial !== searchSerial.current || !draft.canEdit()) return
-      setSales(r.list.filter(s=>[1,2,3,6].includes(s.status)))
+      setSales(r.list.filter(s => [1, 2, 3, 6].includes(s.status)).map(s => ({
+        id: s.id, orderNo: s.orderNo, customerName: s.customerName, netAmount: saleOrderNetAmount(s),
+      })))
       setPicked(null)
     } catch {
       // 接口拦截器已提示读取失败，保留表单和上次结果供用户重试。
@@ -100,7 +103,7 @@ function CreateDialog({ open, onClose, source, onCreated }: { open: boolean; onC
     <Dialog open={open} onOpenChange={value => { if (!value) draft.requestClose() }}>
       <DialogContent ref={draft.contentRef} onFocusCapture={draft.rememberFocus} className="fc-form-dialog flex max-h-[90dvh] w-[calc(100%-2rem)] max-w-2xl flex-col">
         <DialogHeader description={pickedSale ? <>
-          选中 <span className="font-medium">{pickedSale.orderNo}</span>（{pickedSale.customerName}，{money(pickedSale.totalAmount)}）。
+          选中 <span className="font-medium">{pickedSale.orderNo}</span>（{pickedSale.customerName}，本单净额 {money(pickedSale.netAmount)}）。
           提交后系统会校验该客户授信是否超限，并保存当时的额度、已用额度与超出金额。
           {source ? ' 旧申请与审批记录保留。新申请按当前销售单重新核对，创建后仍须提交审批。' : ' 创建后在列表中提交审批。'}
         </> : source ? '旧申请与审批记录保留。新申请按当前销售单重新核对，创建后仍须提交审批。' : '选择销售单并说明超额原因，创建后在列表中提交审批。'}>
@@ -122,7 +125,7 @@ function CreateDialog({ open, onClose, source, onCreated }: { open: boolean; onC
                     <th className="px-3 py-1.5 font-medium"><span className="sr-only">选择</span></th>
                     <th className="px-3 py-1.5 font-medium">单号</th>
                     <th className="px-3 py-1.5 font-medium">客户</th>
-                    <th className="px-3 py-1.5 text-right font-medium">金额</th>
+                    <th className="px-3 py-1.5 text-right font-medium">本单净额</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -133,7 +136,7 @@ function CreateDialog({ open, onClose, source, onCreated }: { open: boolean; onC
                       </td>
                       <td className="px-3 py-1.5 text-doc-code">{s.orderNo}</td>
                       <td className="px-3 py-1.5">{s.customerName}</td>
-                      <td className="px-3 py-1.5 text-right tabular-nums">{money(s.totalAmount)}</td>
+                      <td className="px-3 py-1.5 text-right tabular-nums">{money(s.netAmount)}</td>
                     </tr>
                   ))}
                 </tbody>

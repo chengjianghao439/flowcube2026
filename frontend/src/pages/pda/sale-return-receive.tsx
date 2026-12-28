@@ -1,4 +1,4 @@
-import { useState, useCallback } from 'react'
+import { useState, useCallback, useLayoutEffect, useRef } from 'react'
 import { useParams, useNavigate } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import {
@@ -27,11 +27,10 @@ import { usePdaWriteAccess } from '@/hooks/usePdaWriteAccess'
 import { PERMISSIONS } from '@/lib/permission-codes'
 import { useNetworkStatus } from '@/hooks/useNetworkStatus'
 import { useCriticalPdaAction } from '@/hooks/useCriticalPdaAction'
-import { getReturnTaskByIdApi, receiveReturnApi, checkReturnApi, type ReturnTaskActionResult, type ReturnTaskItem } from '@/api/returns'
+import { getReturnTaskByIdApi, getReturnScanProductApi, receiveReturnApi, checkReturnApi, type ReturnTaskActionResult, type ReturnTaskItem } from '@/api/returns'
 import { pdaQuantityInput } from '@/lib/pdaInput'
 import { Input } from '@/components/ui/input'
 import { Button } from '@/components/ui/button'
-import { parseBarcode } from '@/utils/barcode'
 import { useProductQtyPolicies } from '@/hooks/useProductQtyPolicies'
 import { qty as formatQty } from '@/lib/format'
 import { quantityInputError, roundQuantity } from '@/lib/qtyStep'
@@ -166,8 +165,17 @@ function SaleReturnReceive({ taskId }: { taskId: number }) {
   const actions = [receiveAction, checkAction]
   const locked = actions.some(action => action.submitBlocked || action.phase !== 'idle')
 
+  const lookup = useRef<AbortController | null>(null)
+  const cancelLookup = useCallback(() => {
+    lookup.current?.abort()
+    lookup.current = null
+  }, [])
+  // 点选、权限或任务变化、离页后，旧扫码结果不能切换商品或清除已经填写的数量。
+  useLayoutEffect(() => cancelLookup, [cancelLookup, task, locked, canExecuteReturn, isError])
+
   const selectProduct = useCallback((id: number) => {
     if (locked || !taskPhase) return
+    cancelLookup()
     const item = groupedItems[id]
     setProductId(id)
     setReceiveQtyStr('')
@@ -178,34 +186,49 @@ function SaleReturnReceive({ taskId }: { taskId: number }) {
     setBatchPerBox(defaultBoxFill(item?.boxRate))
     setDraftPhase(taskPhase)
     setDuplicateArmed(null)
-  }, [locked, taskPhase, groupedItems])
+  }, [locked, taskPhase, groupedItems, cancelLookup])
 
-  const handleScan = useCallback((raw: string): PdaScanOutcome => {
+  const handleScan = useCallback(async (raw: string): Promise<PdaScanOutcome> => {
     const trimmed = raw.trim()
-    if (!trimmed || locked || !taskPhase) return 'ignored'
-    const upper = trimmed.toUpperCase()
-    const parsed = parseBarcode(trimmed)
-    const product =
-      productList.find(p => p.productCode.toUpperCase() === upper)
-      || productList.find(p => p.productBarcode && p.productBarcode.trim().toUpperCase() === upper)
-      || productList.find(p => p.articleNumber && p.articleNumber.trim().toUpperCase() === upper)
-      || productList.find(p => parsed?.type === 'product' && p.productId === Number(parsed.id))
-      || (/^\d+$/.test(trimmed) ? productList.find(p => p.productId === Number(trimmed)) : undefined)
-    if (!product) {
-      err('这件货不在本退货单，请核对条码或点选商品')
+    if (!trimmed || !canExecuteReturn || locked || !taskPhase || lookup.current) return 'ignored'
+    const request = new AbortController()
+    lookup.current = request
+    const phase = taskPhase === 'check' ? 'check' : 'receive'
+    try {
+      const match = await getReturnScanProductApi(taskId, trimmed, phase, request.signal)
+      if (request.signal.aborted) return 'ignored'
+      const product = productList.find(p => p.productId === match?.productId)
+      if (!product || match.taskId !== taskId || match.phase !== phase) {
+        err('无法核对本单商品，请重扫或点选商品')
+        return 'rejected'
+      }
+      const targetTotal = taskPhase === 'check' ? product.totalReceived : product.totalExpected
+      const doneTotal = taskPhase === 'check' ? product.totalChecked : product.totalReceived
+      if (roundQuantity(targetTotal - doneTotal) <= 0) {
+        warn(`${product.productName} 已${taskPhase === 'check' ? '质检完成' : '收齐'}，无需重复操作`)
+        return 'rejected'
+      }
+      lookup.current = null
+      ok(`${product.productName} ${product.productCode}`)
+      selectProduct(product.productId)
+      return 'accepted'
+    } catch (error) {
+      if (request.signal.aborted) return 'ignored'
+      const code = (error as { code?: string })?.code
+      if (code === 'RETURN_TASK_PHASE_CHANGED') {
+        err('退货任务已变化，请刷新后核对当前环节')
+      } else if (code === 'PRODUCT_BARCODE_AMBIGUOUS') {
+        err('该标签对应多个商品，请核对后点选商品')
+      } else if (code === 'RETURN_PRODUCT_NOT_FOUND') {
+        err('这件货不在本退货单，请核对条码或点选商品')
+      } else {
+        err('无法核对本单商品，请重扫或点选商品')
+      }
       return 'rejected'
+    } finally {
+      if (lookup.current === request) lookup.current = null
     }
-    const targetTotal = taskPhase === 'check' ? product.totalReceived : product.totalExpected
-    const doneTotal = taskPhase === 'check' ? product.totalChecked : product.totalReceived
-    const rem = Math.max(0, roundQuantity(targetTotal - doneTotal))
-    if (rem <= 0) {
-      warn(`${product.productName} 已${taskPhase === 'check' ? '质检完成' : '收齐'}，无需重复操作`)
-      return 'rejected'
-    }
-    ok(`${product.productName} ${product.productCode}`)
-    selectProduct(product.productId)
-    return 'accepted'
-  }, [productList, err, ok, warn, locked, selectProduct, taskPhase])
+  }, [productList, err, ok, warn, locked, selectProduct, taskPhase, taskId, canExecuteReturn])
 
   const notices = actions.map((action, index) => {
     const currentPhase = index === 0 ? 'qty' : 'check'

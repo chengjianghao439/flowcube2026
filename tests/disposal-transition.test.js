@@ -20,6 +20,7 @@ const pure = file => load(file, { './AppError': AppError, './sqlIdentifier': req
 const status = load('constants/documentStatusRules.js', { '../utils/AppError': AppError })
 const scope = load('utils/warehouseScope.js', { '../config/db': {}, './AppError': AppError })
 const precision = pure('utils/qtyPrecision.js')
+const scanIntent = load('modules/warehouse-tasks/outbound-scan-intent.js', { '../../utils/qtyPrecision': precision })
 const handlingGuards = load('modules/disposal/disposal.handling.target-guards.js', { '../../utils/AppError': AppError, '../../utils/warehouseScope': scope, '../../utils/qtyPrecision': precision })
 const transition = pure('utils/statusTransition.js')
 const normalizePagination = pure('utils/pagination.js').normalizePagination
@@ -100,7 +101,7 @@ function fixture({ items = [item()], state = 3, replay = false, failStock = fals
   }
   const requests = load('utils/operationRequest.js', { './runtimeLifecycle': { lifecycle: require('../backend/src/utils/runtimeLifecycle').createRuntimeLifecycle() }, '../config/db': {}, './AppError': AppError })
   const deps = {
-    './disposal.handling.target-guards': handlingGuards,
+    '../warehouse-tasks/outbound-scan-intent': scanIntent, './disposal.handling.target-guards': handlingGuards,
     '../../config/db': { pool: { getConnection: async () => conn } }, '../../utils/AppError': AppError,
     '../../utils/qtyPrecision': precision, '../../utils/unitConversion': units, '../../utils/warehouseScope': scope, '../../utils/statusTransition': transition,
     '../../constants/documentStatusRules': status, '../../utils/pagination': { normalizePagination },
@@ -182,7 +183,7 @@ test('scrap stock/ledger/log/CAS/receipt share one connection and commit, rollba
 })
 test('suggestion basic-unit reference is independent of container qty, stock/reserved/reference quantities distinct', async () => {
   const queries = [], pool = { async query(sql) { queries.push(sql); if (sql.includes('COUNT(*)')) return [[{ total: 1 }]]; return [[{ product_id: 3, warehouse_id: 8, unit_value: /MAX\(c.remaining_qty \*/.test(sql) ? 150 : 5, total_qty: 18, on_hand_qty: 30, reserved_qty: 12, total_value: 150, valuation_basis: 'avg_cost' }]] } }
-  const service = load('modules/disposal/disposal.service.js', { './disposal.handling.target-guards': handlingGuards, '../../config/db': { pool }, '../../utils/AppError': AppError, '../../utils/qtyPrecision': precision, '../../utils/unitConversion': units, '../../utils/warehouseScope': scope, '../../utils/statusTransition': transition, '../../constants/documentStatusRules': status, '../../utils/pagination': { normalizePagination }, '../../utils/selfApprove': {}, '../../utils/codeGenerator': {}, '../../engine/inventoryEngine': {}, '../../engine/containerEngine': {}, '../../utils/operationRequest': {}, './disposal.receipt': {} })
+  const service = load('modules/disposal/disposal.service.js', { '../warehouse-tasks/outbound-scan-intent': scanIntent, './disposal.handling.target-guards': handlingGuards, '../../config/db': { pool }, '../../utils/AppError': AppError, '../../utils/qtyPrecision': precision, '../../utils/unitConversion': units, '../../utils/warehouseScope': scope, '../../utils/statusTransition': transition, '../../constants/documentStatusRules': status, '../../utils/pagination': { normalizePagination }, '../../utils/selfApprove': {}, '../../utils/codeGenerator': {}, '../../engine/inventoryEngine': {}, '../../engine/containerEngine': {}, '../../utils/operationRequest': {}, './disposal.receipt': {} })
   const r = await service.getSuggestions({ warehouseId: 8, scopeWarehouseIds: [8] }); assert.equal(r.list[0].unitValue, 5); assert.equal(r.list[0].totalQty, 18); assert.equal(r.list[0].onHandQty, 30); assert.equal(r.list[0].reservedQty, 12); assert.equal(r.list[0].totalValue, 150); assert.equal(r.list[0].valuationBasis, 'avg_cost'); assert.equal(queries.length, 2)
   for (const sql of queries) {
     assert.match(sql, /HAVING \(SUM\(c\.remaining_qty\) - COALESCE\(MAX\(st\.reserved\), 0\)\) > 0\s+AND \(MAX\(lo\.last_outbound_at\) IS NULL OR DATEDIFF\(NOW\(\), MAX\(lo\.last_outbound_at\)\) > \?\)/)
@@ -211,7 +212,7 @@ test('write replay verifies actual stored resource/action via current read after
   assert.ok(current.sqls.some(q => q.sql.includes('operation_requests') && /FOR SHARE|FOR UPDATE/.test(q.sql)))
   for (const options of [{ receiptType: 'sale_order' }, { receiptId: 12 }, { receiptAction: 'disposal.dispose.12' }]) await assert.rejects(fixture({ ...options, replay: true, state: 4 }).service.dispose(11, operator, [8], 'original', execution), e => e.code === 'DISPOSAL_RECEIPT_INVALID')
 })
-function systemReceipt(receipt, context, warehouses = [8], head = { id: 11, warehouse_id: 8, disposal_no: 'DP11' }) {
+function systemReceipt(receipt, context, warehouses = [8], head = { id: 11, warehouse_id: 8, disposal_no: 'DP11' }, pda = null) {
   let sent, error, reads = 0
   const pool = { query: async () => { reads++; return head ? [[head]] : [[]] } }
   const deps = { '../../utils/AppError': AppError, '../../utils/response': { successResponse: (_r, data) => { sent = data } }, '../../utils/operationRequest': { getScopedOperationRequestStatus: async options => { options.receiptContext.matchedAction = context.matchedAction; return receipt } }, '../packages/packages.receipt-guard': { assertPrintLabelReceiptConsistent() {} }, '../../utils/logger': {}, './system.split-device': { ensureSplitReceiptDevice() {} }, '../inventory/inventory.split-receipt': { assertSplitReceipt() {} }, '../sale/sale.commercial-receipts': { assertReceiptScope() {} }, '../../config/db': { pool } }
@@ -220,11 +221,29 @@ function systemReceipt(receipt, context, warehouses = [8], head = { id: 11, ware
   deps['../inbound-tasks/inbound-tasks.edit-receipt'] = load('modules/inbound-tasks/inbound-tasks.edit-receipt.js', { '../../utils/AppError': AppError, '../../utils/warehouseScope': scope })
   deps['../print-jobs/print-jobs.reprint-intent'] = load('modules/print-jobs/print-jobs.reprint-intent.js', { crypto: require('node:crypto'), '../../utils/AppError': AppError, '../../utils/warehouseScope': scope, '../../utils/operationRequest': {}, './print-jobs.reprint-source': {} })
   if (fs.existsSync(path.join(base, 'modules/disposal/disposal.receipt.js'))) deps['../disposal/disposal.receipt'] = load('modules/disposal/disposal.receipt.js', { '../../utils/AppError': AppError, '../../utils/warehouseScope': scope })
+  deps['../../utils/warehouseScope'] = scope
   const controller = load('modules/system/system.controller.js', deps)
-  return controller.requestStatus({ params: { key: 'original' }, query: { action: context.requestedAction }, user: { userId: 9, warehouseIds: warehouses } }, {}, e => { error = e }).then(() => ({ sent, error, reads }))
+  return controller.requestStatus({ params: { key: 'original' }, query: { action: context.requestedAction }, user: { userId: 9, warehouseIds: warehouses }, pda }, {}, e => { error = e }).then(() => ({ sent, error, reads }))
 }
 const receipt = { status: 'success', resourceType: 'inventory_disposal', resourceId: 11, data: original }
 const receiptContext = { requestedAction: 'disposal.dispose.11', matchedAction: 'disposal.dispose.11' }
+test('双仓与不限仓本人查询报废结果也须与设备作业仓一致，ERP 原仓可查', async () => {
+  for (const warehouses of [[8, 9], null]) {
+    for (const requestedAction of ['disposal.dispose', 'disposal.dispose.11']) {
+      const context = { ...receiptContext, requestedAction }
+      for (const pda of [{ warehouseId: 9 }, { warehouseId: null }]) {
+        const r = await systemReceipt(receipt, context, warehouses, undefined, pda)
+        assert.equal(r.error?.code, 'WAREHOUSE_SCOPE_DENIED')
+        assert.equal(r.sent, undefined)
+      }
+      for (const pda of [null, { warehouseId: 8 }]) {
+        const r = await systemReceipt(receipt, context, warehouses, undefined, pda)
+        assert.equal(r.error, undefined)
+        assert.deepEqual(clean(r.sent), receipt)
+      }
+    }
+  }
+})
 test('own status matched disposal domain rejects cross resource/wide prefix/missing head/current scope', async () => {
   for (const [value, context, warehouses, head] of [[{ ...receipt, resourceId: 12 }, receiptContext], [{ ...receipt, resourceType: 'sale_order' }, receiptContext], [receipt, { ...receiptContext, requestedAction: 'disposal' }], [receipt, { ...receiptContext, matchedAction: 'disposal.dispose.12' }], [receipt, receiptContext, []], [receipt, receiptContext, [8], null]]) {
     const r = await systemReceipt(value, context, warehouses, head); assert.ok(r.error, 'domain guard must reject instead of sending success'); assert.equal(r.sent, undefined)
@@ -252,7 +271,7 @@ test('来源报废参考价读取已核范围内的一个商品，以保存同�
   let price = { unit_value: '10.0000', valuation_basis: 'avg_cost' }
   const pool = { async query(sql, args) { calls.push({ sql, args }); return [price ? [price] : []] } }
   const service = load('modules/disposal/disposal.service.js', {
-    './disposal.handling.target-guards': handlingGuards, '../../config/db': { pool }, '../../utils/AppError': AppError,
+    '../warehouse-tasks/outbound-scan-intent': scanIntent, './disposal.handling.target-guards': handlingGuards, '../../config/db': { pool }, '../../utils/AppError': AppError,
     '../../utils/qtyPrecision': precision, '../../utils/unitConversion': units, '../../utils/warehouseScope': scope, '../../utils/statusTransition': transition,
     '../../constants/documentStatusRules': status, '../../utils/pagination': { normalizePagination }, '../../utils/selfApprove': {},
     '../../utils/codeGenerator': {}, '../../engine/inventoryEngine': {}, '../../engine/containerEngine': {}, '../../utils/operationRequest': {}, './disposal.receipt': {},
@@ -264,4 +283,26 @@ test('来源报废参考价读取已核范围内的一个商品，以保存同�
   assert.deepEqual(clean(await service.getScrapValuation(3)), { unitValue: 0, basis: 'none' })
   price = null
   assert.equal(await service.getScrapValuation(3), null)
+})
+
+test('无指纹的整单扫码须核本人、完整实扣及资源身份，缺少证据不能借用成功结果', async () => {
+  const a = { itemId: 2, containerId: 9, qty: 0.3 }
+  const b = { itemId: 1, containerId: 9, qty: 2 }
+  const intent = scanIntent.outboundScanIntent([b, { ...a, qty: 0.1 }, { ...a, qty: 0.2 }])
+  const scans = [a, b].map(s => ({ ...s, scanned_by: 9 }))
+  for (const [type, table] of [['inventory_disposal', 'inventory_disposal_scans'], ['stock_outbound_order', 'stock_outbound_order_scans']]) {
+    const row = { resource_type: type, resource_id: 11, user_id: 9, responseData: { id: 11 } }
+    const replay = (saved, change = {}) => intent.matchesLegacy({ query: async (sql, args) => {
+      assert.ok(sql.includes('FROM ' + table + ' WHERE ') && sql.endsWith('FOR SHARE'))
+      assert.deepEqual(clean(args), [11])
+      return [saved]
+    } }, { ...row, ...change })
+    assert.equal(await replay(scans), true)
+    assert.equal(await replay(scans, { responseData: { id: 12 } }), false)
+    assert.equal(await replay([]), false)
+    assert.equal(await replay(scans.slice(1)), false)
+    for (const delta of [{ scanned_by: 8 }, { containerId: 10 }, { itemId: 3 }, { qty: 0.31 }, { qty: 0.301 }]) {
+      assert.equal(await replay([{ ...scans[0], ...delta }, scans[1]]), false)
+    }
+  }
 })

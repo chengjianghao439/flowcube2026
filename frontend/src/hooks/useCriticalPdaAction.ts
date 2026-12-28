@@ -11,6 +11,8 @@ import { reserveTerminalSlot, matchingCompactTerminal, cancelUnsentTerminalSlot,
 import { criticalTerminalKey, readCriticalTerminal } from '@/lib/pendingRequestStorage'
 import { assertPackageReceipt, isPackageReceiptRecord, isPackManagedAction, readPackageReceipt } from '@/lib/pdaPackRecovery'
 import { SURPLUS_REQUEST_VERSION } from '@/types/stockcheck'
+import { assertOutboundReceipt, outboundTarget, readOutboundBody } from '@/lib/pdaMiscOutboundRecovery'
+import { assertShortageFailure, assertShortageReceipt, isShortageAction, readShortageBody } from '@/lib/pdaShortageRecovery'
 
 function isUncertain(e: unknown) {
   const error = e as { status?: number; code?: string | null; message?: string } | null
@@ -44,6 +46,8 @@ const resource = (record: PendingRequestRecord) => {
   }
   if (record.action === 'package.create') return { type: 'warehouse_task', id: Number(record.metadata?.taskId), kind: 'packageCreate' }
   const receive = /^inbound\.receive\.([1-9]\d*)$/.exec(record.action)
+  const transfer = /^transfer\.scan(?:Out|In)\.([1-9]\d*)$/.exec(record.action)
+  if (transfer) return { type: 'transfer_order', id: Number(transfer[1]), kind: 'transfer' }
   const returnTask = /^return\.(?:receive|check|putaway)\.([1-9]\d*)$/.exec(record.action)
   if (returnTask) return { type: 'return_task', id: Number(returnTask[1]), kind: 'returnTask' }
   const count = /^stockcheck\.(scan|loc-scan|surplus)\.([1-9]\d*)$/.exec(record.action)
@@ -52,10 +56,24 @@ const resource = (record: PendingRequestRecord) => {
   return receive ? { type: 'inbound_task', id: Number(receive[1]), kind: 'receive' } : null
 }
 export function assertReceiptIdentity(record: PendingRequestRecord, receipt: OperationRequestStatus, origin: 'response' | 'lookup' = 'response') {
+  if (isShortageAction(record.action)) return assertShortageReceipt(record, receipt, origin === 'lookup')
+  if (outboundTarget(record.action)) return assertOutboundReceipt(record, receipt, origin === 'lookup')
   if (isPackageReceiptRecord(record)) return assertPackageReceipt(record, receipt, origin === 'lookup')
   const expected = resource(record)
   if (!expected) return
   if (receipt.resourceType != null && receipt.resourceType !== expected.type || receipt.resourceId != null && receipt.resourceId !== expected.id) throw Error('返回结果与原单据不一致，请保留原记录并核对')
+  if (receipt.status === 'success' && expected.kind === 'transfer') {
+    const data = receipt.data as { transferId?: unknown; containerBarcode?: unknown; locationId?: unknown } | null
+    const barcode = record.metadata?.barcode
+    if (data?.transferId !== expected.id || (typeof barcode === 'string' && barcode.trim() &&
+      (typeof data.containerBarcode !== 'string' || data.containerBarcode.trim().toUpperCase() !== barcode.trim().toUpperCase()))) {
+      throw Error('返回结果与原调拨单或箱码不一致，请保留原记录并核对')
+    }
+    const body = record.metadata?.requestBody as { locationId?: unknown } | undefined
+    if (data.locationId !== undefined && body?.locationId !== undefined && data.locationId !== body.locationId) {
+      throw Error('返回结果与原调拨库位不一致，请保留原记录并核对')
+    }
+  }
   if (receipt.status === 'success' && expected.kind === 'returnTask') {
     const data = receipt.data as { taskId?: unknown } | null
     if (data?.taskId !== expected.id) throw Error('返回结果与原退货任务不一致，请保留原记录并核对')
@@ -88,6 +106,7 @@ export function assertReceiptIdentity(record: PendingRequestRecord, receipt: Ope
 export const sameDeviceCode = (record: PendingRequestRecord) => !record.endpoint || record.deviceCode === deviceIdentity().deviceCode
 export const sameReceiptDevice = (record: PendingRequestRecord) => sameDeviceCode(record)
   && (!isPackManagedAction(record) || record.deviceWarehouseId == null || record.deviceWarehouseId === deviceIdentity().deviceWarehouseId)
+  && (!(outboundTarget(record.action) || isShortageAction(record.action)) || sameBoundWarehouse(record))
 const sameDevice = (record: PendingRequestRecord) => sameDeviceCode(record) && (!record.endpoint || record.deviceWarehouseId === deviceIdentity().deviceWarehouseId)
 
 export const sameBoundWarehouse = (record: PendingRequestRecord) =>
@@ -104,9 +123,10 @@ type ServerStateResult<T> = { effective: true; data?: T; message?: string } | { 
 type ResolveServerState<T> = (ctx: { record: PendingRequestRecord; operationStatus?: OperationRequestStatus | null; error?: unknown }) => Promise<ServerStateResult<T> | null | undefined>
 type RecoveryExecutor<T> = (record: PendingRequestRecord, requestKey: string, config: AxiosRequestConfig) => Promise<T>
 
-export function useCriticalPdaAction<T>({ action, requestAction, label, onConfirmed, active = true, retryExecutor, requireBoundWarehouse = false }: {
+export function useCriticalPdaAction<T>({ action, requestAction, label, onConfirmed, onRejected, active = true, retryExecutor, requireBoundWarehouse = false }: {
   action: string; requestAction?: string; label: string
   onConfirmed?: (data: T, ctx: ConfirmContext) => void | Promise<void>
+  onRejected?: (message: string) => void | Promise<void>
   /** 兼容调用点类型；业务当前进度不再用来确认原请求。 */
   resolveServerState?: ResolveServerState<T>
   retryExecutor?: RecoveryExecutor<T>
@@ -133,9 +153,18 @@ export function useCriticalPdaAction<T>({ action, requestAction, label, onConfir
   const lostRecord = matches[0] ? null : pendingRecord
   const [confirming, setConfirming] = useState(false), [phase, setPhase] = useState<CriticalPdaActionPhase>('idle')
   const [phaseMessage, setPhaseMessage] = useState<string | null>(null), [lastErrorMessage, setLastErrorMessage] = useState<string | null>(null)
+  // 恢复时由已核实的终态通知等待原键的扫码组件。查无记录、暂时离线和单据进度变化都不能解锁。
+  const [recoveryResolution, setRecoveryResolution] = useState<{
+    requestKey: string; outcome: 'accepted' | 'rejected'
+  } | null>(null)
+  // 同步互斥由 view.busy 保证。浏览器可能在待确认界面已渲染后才释放写锁，
+  // 所以还需用状态通知自动核对重新判断当前账号、设备、仓库和原记录。
+  const [writeLockPending, setWriteLockPending] = useState(false)
   const activeView = useRef({ ownerKey, epoch: renderOwner.epoch, busy: false, autoConfirmed: '' })
   if (activeView.current.ownerKey !== ownerKey || activeView.current.epoch !== renderOwner.epoch) {
     activeView.current = { ownerKey, epoch: renderOwner.epoch, busy: false, autoConfirmed: '' }
+    setRecoveryResolution(null)
+    setWriteLockPending(false)
     setConfirming(false)
     setPhase('idle')
     setPhaseMessage(null)
@@ -149,6 +178,8 @@ export function useCriticalPdaAction<T>({ action, requestAction, label, onConfir
     const bindingGen = getDeviceBindingGeneration()
     if (record?.endpoint) {
       if (record.action !== action || record.requestAction !== statusAction) throw Error('原操作的单据定位不一致，请保留记录并核对')
+      if (isShortageAction(action) && !readShortageBody(record)) throw Error('原报缺记录缺少明细，请保留记录并核对')
+      if (outboundTarget(action) && !readOutboundBody(record)) throw Error('原出库记录缺少定位信息，请保留记录并核对')
       const expected = resource(record)
       if (expected?.kind === 'adjustment' && (!Number.isSafeInteger(expected.id) || expected.id <= 0)) throw Error('原改单明细不完整，请人工核对')
       if (expected?.kind === 'receive' && record.metadata?.taskId !== expected.id) throw Error('原收货单定位不一致，请保留记录并核对')
@@ -176,10 +207,12 @@ export function useCriticalPdaAction<T>({ action, requestAction, label, onConfir
     assertReceiptIdentity(record, { status, data, message: '' })
     if (await removePending(action, record.requestKey, status, data, record) === false) return
     observed.current.delete(ownerKey)
+    setRecoveryResolution({ requestKey: record.requestKey, outcome: status === 'success' ? 'accepted' : 'rejected' })
     setPhase(status === 'success' ? 'idle' : 'failed'); setPhaseMessage(null)
     setLastErrorMessage(status === 'failed' ? message || `${record.label}未执行，可检查原输入后重新提交。` : null)
     if (status === 'success') await onConfirmed?.(data as T, { recovered: true, requestKey: record.requestKey })
-  }, [action, discardUnclaimed, onConfirmed, ownerKey, removePending])
+    else await onRejected?.(message || '原操作未执行')
+  }, [action, discardUnclaimed, onConfirmed, onRejected, ownerKey, removePending])
   const renderUserId = renderOwner.userId
   useEffect(() => {
     if (!lostRecord || !active || renderUserId == null || !sameReceiptDevice(lostRecord)) return
@@ -190,6 +223,7 @@ export function useCriticalPdaAction<T>({ action, requestAction, label, onConfir
       if (terminal.compact) { setPhase('pending'); setPhaseMessage('原操作已确认，请查询原结果详情；暂勿重新提交。'); return }
       assertReceiptIdentity(lostRecord, { status: terminal.status, data: terminal.data, message: '' })
       observed.current.delete(ownerKey)
+      setRecoveryResolution({ requestKey: lostRecord.requestKey, outcome: terminal.status === 'success' ? 'accepted' : 'rejected' })
       setPhase(terminal.status === 'success' ? 'idle' : 'failed'); setPhaseMessage(null)
       if (terminal.status === 'success') void onConfirmed?.(terminal.data as T, { recovered: true, requestKey: lostRecord.requestKey })
       else setLastErrorMessage('已确认原操作未执行，可核对原输入后重新提交。')
@@ -205,6 +239,10 @@ export function useCriticalPdaAction<T>({ action, requestAction, label, onConfir
       : await getOperationRequestStatusApi(record.requestKey, receiptAction(record), captured.config)
     if (!captured.current()) return null
     if (!isPackage) assertReceiptIdentity(record, status, 'lookup')
+    if (status.status === 'failed' && isShortageAction(record.action)) {
+      await assertShortageFailure(record, status, bodyFingerprint)
+      if (!captured.current()) return null
+    }
     if (status.status === 'success' || status.status === 'failed') await finish(record, status.status, status.data, status.message)
     else {
       setPhase('pending'); setLastErrorMessage(null)
@@ -229,14 +267,14 @@ export function useCriticalPdaAction<T>({ action, requestAction, label, onConfir
       view.autoConfirmed = ''
       return
     }
-    if (!active || !pendingRecord || phase === 'submitting' || view.busy) return
+    if (!active || !pendingRecord || phase === 'submitting' || writeLockPending || view.busy) return
     if (pendingRecord.unverifiedOwner) {
       if (lastUnverifiedQuery.current === pendingRecord.requestKey) return
       lastUnverifiedQuery.current = pendingRecord.requestKey
     } else if (view.autoConfirmed === pendingRecord.requestKey) return
     view.autoConfirmed = pendingRecord.requestKey
     void confirmPending()
-  }, [active, networkStatus, pendingRecord, phase, confirmPending, view])
+  }, [active, networkStatus, pendingRecord, phase, confirmPending, view, writeLockPending])
   const blockedReason = useMemo(() => {
     if (storageError) return '原作业记录读取失败，请保留记录并核对，暂勿提交。'
     if (outsideWarehouse && candidate?.action.startsWith('stockcheck.') && !candidate.endpoint) return `旧版盘点核对码 ${legacyStockcheckCode(candidate)}，请前往「待确认操作」人工核对。`
@@ -259,6 +297,7 @@ export function useCriticalPdaAction<T>({ action, requestAction, label, onConfir
     if (activeClaims.has(claimId)) throw Error(`${label}结果待确认，请先确认后再重试`)
     if (!navigator.locks?.request) throw Error('此客户端无法安全保存原操作，请使用支持本地恢复的客户端')
     activeClaims.add(claimId); view.busy = true
+    setWriteLockPending(true)
     try { return await navigator.locks.request(`flowcube-pda:${claimId}`, { ifAvailable: true }, async lock => {
       if (!lock) throw Error('另一窗口正在提交原操作，请先等待并查询原结果')
       if (!initial.current()) throw Error('登录状态或服务器已变化，请重新核对原操作')
@@ -298,7 +337,11 @@ export function useCriticalPdaAction<T>({ action, requestAction, label, onConfir
         observed.current.delete(ownerKey); setPhase('failed'); setPhaseMessage(null); setLastErrorMessage((e as Error).message || `${label}未执行，请检查后重试。`)
         throw e
       }
-    }) } finally { view.busy = false; activeClaims.delete(claimId) }
+    }) } finally {
+      view.busy = false
+      activeClaims.delete(claimId)
+      if (mounted.current && activeView.current === view) setWriteLockPending(false)
+    }
   }, [action, capture, claimPending, label, networkStatus, onConfirmed, outsideWarehouse, ownerKey, pendingRecord, removePending, requireBoundWarehouse, statusAction, view])
   // 旧版平铺登记可能已经由不保存回执的服务执行，升级后查无回执也不能重发。
   const canRetry = !!retryExecutor && !!pendingRecord?.endpoint && !!pendingRecord.requestFingerprint
@@ -326,6 +369,10 @@ export function useCriticalPdaAction<T>({ action, requestAction, label, onConfir
         if (captured.current()) { setPhase('pending'); setPhaseMessage(`原操作仍待确认。${(e as Error).message || '请继续查询原结果。'}`) }
         // 盘盈预检拒绝会写失败回执。只凭原键查询的终态解除阻断，不能把重发时的错误当作原结果。
         const error = e as { status?: number; code?: string } | null
+        if (captured.current() && isShortageAction(pendingRecord.action) &&
+          error?.status === 400 && error.code === 'SHORTAGE_QTY_INVALID') {
+          return await query(pendingRecord, captured)
+        }
         if (captured.current() && resource(pendingRecord)?.kind === 'stockcheckSurplus' &&
           (error?.status === 400 || error?.status === 404 || (error?.status === 409 && error.code?.startsWith('STOCKCHECK_SCOPE_')))) {
           return await query(pendingRecord, captured)
@@ -335,7 +382,7 @@ export function useCriticalPdaAction<T>({ action, requestAction, label, onConfir
     } finally { view.busy = false; if (mounted.current && activeView.current === view) setConfirming(false) }
   }, [canRetry, capture, finish, matches.length, networkStatus, pendingRecord, query, retryExecutor, view])
   return { networkStatus, pendingRecord, confirming, phase, phaseMessage, lastErrorMessage, blockedReason, submitBlocked: Boolean(blockedReason), run, confirmPending, retryPending,
-    canRetry,
+    canRetry, recoveryResolution,
     clearPending: () => {
       // 新记录只能由原回执或首发明确拒绝结束；人工猜测未生效不能换键。
       if (pendingRecord?.unverifiedOwner) { discardUnclaimed(action, pendingRecord.requestKey); void removePending(action, pendingRecord.requestKey) }

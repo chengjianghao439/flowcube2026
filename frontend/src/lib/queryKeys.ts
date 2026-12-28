@@ -23,6 +23,8 @@ export const queryKeys = {
     all: ['sale'] as const,
     list: (params: object, summary = false) => ['sale', params, summary] as const,
     detail: (id: number) => ['sale', id] as const,
+    scopedDetail: (id: number, companyId: number, canViewInvoices: boolean) =>
+      canViewInvoices ? ['sale', id, 'company', companyId, true] as const : ['sale', id] as const,
     reservePreview: (id: number) => ['sale-reserve-preview', id] as const,
   },
   purchase: {

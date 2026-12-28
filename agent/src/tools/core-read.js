@@ -16,6 +16,24 @@ export const qs = obj => new URLSearchParams(
 
 const clampPageSize = (v, def = 20, max = 50) => Math.min(Math.max(Number(v) || def, 1), max);
 
+function financeCreatedRange(startDate, endDate) {
+  const day = value => {
+    if (value == null || (typeof value === 'string' && !value.trim())) return undefined;
+    const text = typeof value === 'string' ? value.trim() : '';
+    const [year, month, date] = text.split('-').map(Number);
+    if (!/^[1-9]\d{3}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])$/.test(text)
+      || date > new Date(Date.UTC(year, month, 0)).getUTCDate()) {
+      throw Object.assign(new Error('请用 YYYY-MM-DD 提供有效的创建日期'), { status: 400 });
+    }
+    return text;
+  };
+  const start = day(startDate), end = day(endDate);
+  if (start && end && start > end) {
+    throw Object.assign(new Error('创建起始日期不得晚于结束日期'), { status: 400 });
+  }
+  return { startDate: start, endDate: end };
+}
+
 export function createCoreReadTools(registry) {
   return [
     {
@@ -178,11 +196,12 @@ export function createCoreReadTools(registry) {
         assertToolActionAuthorized(actor, 'erp.get_document', { docType });
         const detail = await client.get(meta.path(Number(id)));
         let activity = null;
+        let activityUnavailable = false;
         if (includeActivity && meta.activityType) {
           try {
             activity = await client.get(`/api/document-activity/${meta.activityType}/${Number(id)}`);
           } catch {
-            activity = null;
+            activityUnavailable = true;
           }
         }
         return {
@@ -190,7 +209,7 @@ export function createCoreReadTools(registry) {
           id: Number(id),
           route: meta.route ? meta.route(Number(id)) : null,
           detail,
-          ...(includeActivity ? { activity } : {}),
+          ...(includeActivity ? { activity, activityUnavailable: activityUnavailable || !meta.activityType } : {}),
           asOf: new Date().toISOString(),
         };
       },
@@ -284,40 +303,49 @@ export function createCoreReadTools(registry) {
         if (action === 'product_stock') {
           if (!productId) throw new Error('product_stock 需要提供 productId');
           const data = await client.get(`/api/inventory/query-by-product?${qs({ productId, warehouseId })}`);
-          const containers = data?.containers ?? [];
-          const onHand = containers.reduce((s, x) => s + Number(x.remainingQty || 0), 0);
+          const containers = Array.isArray(data) && !data.length ? data : data?.containers;
+          if (!Array.isArray(containers)) throw reservationReadError();
+          const onHand = containers.reduce((s, x) => s + stockQuantity(x?.remainingQty), 0);
           // /api/inventory/reservations 要求单个合法正整数 warehouseId；未指定仓库时按在库容器涉及仓库并行查询
           const targetWhIds = warehouseId != null
             ? [Number(warehouseId)]
-            : [...new Set(containers.map(c => Number(c.warehouseId ?? c.warehouse_id)).filter(n => Number.isSafeInteger(n) && n > 0))];
+            : [...new Set(containers.map(c => Number(c.warehouseId ?? c.warehouse_id)))];
+          if (targetWhIds.some(id => !Number.isSafeInteger(id) || id < 1)) throw reservationReadError();
           const resvSettled = await Promise.allSettled(
-            targetWhIds.map(wid => client.get(`/api/inventory/reservations?${qs({ productId, warehouseId: wid })}`)),
+            targetWhIds.map(async wid => client.get(`/api/inventory/reservations?${qs({ productId, warehouseId: wid })}`)),
           );
+          const failed = resvSettled.find(r => r.status === 'rejected' && [401, 403].includes(r.reason?.status))
+            ?? resvSettled.find(r => r.status === 'rejected');
+          if (failed) throw reservationReadError(failed.reason);
           const reservations = [];
+          const atpWarehouseIds = [];
           let reservedQty = 0;
           let expectedQty = 0;
           let atpQty = 0;
-          let hasAtpSummary = false;
-          for (const r of resvSettled) {
-            if (r.status === 'fulfilled') {
-              const items = Array.isArray(r.value) ? r.value : (r.value?.list ?? []);
-              reservations.push(...items);
-              const summary = r.value && !Array.isArray(r.value) ? r.value.summary : null;
-              if (summary && summary.reserved != null) {
-                reservedQty += Number(summary.reserved || 0);
-                if (summary.expected != null) expectedQty += Number(summary.expected || 0);
-                if (summary.atp != null) {
-                  atpQty += Number(summary.atp || 0);
-                  hasAtpSummary = true;
-                }
-              } else {
-                reservedQty += items.reduce(
-                  (s, item) => s + Number(item.reservationQuantity ?? item.quantity ?? item.reservedQty ?? 0),
-                  0,
-                );
+          for (const [i, { value }] of resvSettled.entries()) {
+            const items = Array.isArray(value) ? value : value?.list;
+            if ((value?.productId != null && Number(value.productId) !== Number(productId))
+              || (value?.warehouseId != null && Number(value.warehouseId) !== targetWhIds[i])) {
+              throw reservationReadError();
+            }
+            if (value?.summary !== undefined) {
+              const summary = value.summary;
+              reservedQty += stockQuantity(summary?.reserved);
+              if (summary.atp != null && summary.expected != null) {
+                expectedQty += stockQuantity(summary.expected);
+                atpQty += stockQuantity(summary.atp);
+                atpWarehouseIds.push(targetWhIds[i]);
+              }
+            } else {
+              // 旧接口返回完整数组或无分页的 list。分页明细受原单权限过滤，不能替代汇总。
+              if (!Array.isArray(items) || value.pagination != null || value.total != null) throw reservationReadError();
+              for (const item of items) {
+                reservedQty += stockQuantity(item?.reservationQuantity ?? item?.quantity ?? item?.reservedQty);
               }
             }
+            if (Array.isArray(items)) reservations.push(...items);
           }
+          const partialAtp = atpWarehouseIds.length > 0 && atpWarehouseIds.length < targetWhIds.length;
           reservedQty = Number(reservedQty.toFixed(2));
           expectedQty = Number(expectedQty.toFixed(2));
           return {
@@ -326,11 +354,15 @@ export function createCoreReadTools(registry) {
             productName: data?.productName ?? null,
             unit: data?.unit ?? null,
             warehouseId: warehouseId ?? null,
+            // 合计涉及的仓库可能不在前 50 个展示容器中。
+            warehouseIds: targetWhIds,
             onHand,
             reservedQty,
             available: Math.max(0, Number((onHand - reservedQty).toFixed(2))),
-            ...(hasAtpSummary ? { expectedQty, atp: Math.max(0, Number(atpQty.toFixed(2))) } : {}),
-            basis: 'ACTIVE容器实存合计；列表可用=max(0, 现存-预占)',
+            ...(atpWarehouseIds.length ? { expectedQty, atp: Math.max(0, Number(atpQty.toFixed(2))) } : {}),
+            ...(partialAtp ? { atpWarehouseIds } : {}),
+            basis: 'ACTIVE容器实存合计；列表可用=max(0, 现存-预占)'
+              + (partialAtp ? '。预计量和可承诺量仅汇总部分仓库，不能代表全部仓库。' : ''),
             containers: containers.slice(0, 50),
             reservations: reservations.slice(0, 30),
             asOf: new Date().toISOString(),
@@ -343,7 +375,7 @@ export function createCoreReadTools(registry) {
           }
           const data = await client.get(`/api/inventory/containers?${qs({ productId, warehouseId, barcode, page, pageSize })}`);
           const list = Array.isArray(data) ? data : (data?.list ?? []);
-          return { action, containers: list, total: Number(data?.total ?? list.length), asOf: new Date().toISOString() };
+          return { action, containers: list, total: Number(data?.pagination?.total ?? data?.total ?? list.length), asOf: new Date().toISOString() };
         }
         if (action === 'reservations') {
           if (!productId || !warehouseId) {
@@ -441,7 +473,7 @@ export function createCoreReadTools(registry) {
         return {
           domain,
           list,
-          total: Number(data?.total ?? list.length),
+          total: Number(data?.pagination?.total ?? data?.total ?? list.length),
           statusCounts: data?.statusCounts ?? null,
           asOf: new Date().toISOString(),
         };
@@ -546,7 +578,7 @@ export function createCoreReadTools(registry) {
       domain: 'finance',
       tier: 'core',
       riskTier: 'R0',
-      description: '查询财务资金与往来：party_ledger（往来台账，严格区分 customer 应收 vs supplier 应付）、unsettled_payments（未结应收/应付明细）、payment_records（账款记录列表）、receipts（收款单列表）、statements（月结对账单列表）、statement_candidates（月结候选账款）、aging（应收/应付账龄与逾期排行）、refunds（客户退款单）、supplier_refunds（供应商退款单）、expense_claims（报销单）。',
+      description: '查询往来账款，customer 为客户应收，supplier 为供应商应付。party_ledger 按往来事件发生日，unsettled_payments（当前未结）、payment_records（账款）、statement_candidates（月结候选）按账款创建日，receipts（收付款单）按汇款日，statements 按对账单创建日，对账期间另看单据，refunds 按客户退款单创建日，实际退款日另看单据，expense_claims 按报销单创建日。aging 查账龄与逾期排行，supplier_refunds 查供应商退款单。日期按北京时间。',
       parameters: {
         type: 'object',
         properties: {
@@ -558,9 +590,9 @@ export function createCoreReadTools(registry) {
           partyId: { type: 'integer' },
           partyName: { type: 'string', description: 'statement_candidates 可传往来方名称（缺省时若提供 partyId+partyType 会自动查询）' },
           keyword: { type: 'string' },
-          status: { type: 'string' },
-          startDate: { type: 'string' },
-          endDate: { type: 'string' },
+          status: { type: 'string', description: 'receipts 可传 1 待核销、2 部分核销、3 已核销。supplier_refunds 仅支持阶段和分页，1 草稿、2 待收退款、3 已收退款、4 已取消。以上省略状态查全部阶段。unsettled_payments 固定为未结。' },
+          startDate: { type: 'string', description: '起始日（含当天），YYYY-MM-DD，可单独传入' },
+          endDate: { type: 'string', description: '结束日（含当天），YYYY-MM-DD，可单独传入' },
           topLimit: { type: 'integer' },
           page: { type: 'integer' },
           pageSize: { type: 'integer' },
@@ -578,7 +610,8 @@ export function createCoreReadTools(registry) {
           return { action, partyType, partyId, data, asOf: new Date().toISOString() };
         }
         if (action === 'unsettled_payments') {
-          const data = await client.get(`/api/payments/?${qs({ type: typeNum ?? 2, partyId, status: 'unsettled', keyword, page, pageSize })}`);
+          const dates = financeCreatedRange(startDate, endDate);
+          const data = await client.get(`/api/payments/?${qs({ type: typeNum ?? 2, partyId, status: 'unsettled', keyword, ...dates, page, pageSize })}`);
           return { action, data, asOf: new Date().toISOString() };
         }
         if (action === 'payment_records') {
@@ -586,11 +619,16 @@ export function createCoreReadTools(registry) {
           return { action, data, asOf: new Date().toISOString() };
         }
         if (action === 'receipts') {
-          const data = await client.get(`/api/payments/receipts?${qs({ type: typeNum, partyId, partyName, keyword, startDate, endDate, page, pageSize })}`);
+          const stage = typeof status === 'string' ? status.trim() : status;
+          if (stage != null && stage !== '' && !['1', '2', '3', 1, 2, 3].includes(stage)) {
+            throw Object.assign(new Error('收付款单状态请传 1 待核销、2 部分核销或 3 已核销'), { status: 400 });
+          }
+          const data = await client.get(`/api/payments/receipts?${qs({ type: typeNum, partyId, partyName, keyword, status: stage, startDate, endDate, page, pageSize })}`);
           return { action, data, asOf: new Date().toISOString() };
         }
         if (action === 'statements') {
-          const data = await client.get(`/api/payments/statements?${qs({ type: typeNum, partyId, keyword, status, page, pageSize })}`);
+          const dates = financeCreatedRange(startDate, endDate);
+          const data = await client.get(`/api/payments/statements?${qs({ type: typeNum, partyId, keyword, status, ...dates, page, pageSize })}`);
           return { action, data, asOf: new Date().toISOString() };
         }
         if (action === 'statement_candidates') {
@@ -611,11 +649,27 @@ export function createCoreReadTools(registry) {
           return { action, data, asOf: new Date().toISOString() };
         }
         if (action === 'refunds') {
-          const data = await client.get(`/api/refunds?${qs({ keyword, status, page, pageSize })}`);
+          const dates = financeCreatedRange(startDate, endDate);
+          const data = await client.get(`/api/refunds?${qs({ keyword, status, ...dates, page, pageSize })}`);
           return { action, data, asOf: new Date().toISOString() };
         }
         if (action === 'supplier_refunds') {
-          const data = await client.get(`/api/supplier-refunds?${qs({ keyword, status, page, pageSize })}`);
+          const unsupported = Object.entries(args).some(([field, value]) =>
+            !['action', 'status', 'page', 'pageSize'].includes(field)
+            && !(field === 'partyType' && value === 'supplier')
+            && value != null && !(typeof value === 'string' && !value.trim()));
+          if (unsupported) {
+            throw Object.assign(new Error('供应商退款单仅支持按业务阶段和分页查询，暂不支持关键字、日期或指定往来方等条件。'), { status: 400 });
+          }
+          const stage = typeof status === 'string' ? status.trim() : status;
+          if (stage != null && stage !== '' && !['1', '2', '3', '4', 1, 2, 3, 4].includes(stage)) {
+            throw Object.assign(new Error('供应商退款阶段请传 1 草稿、2 待收退款、3 已收退款或 4 已取消'), { status: 400 });
+          }
+          const data = await client.get(`/api/supplier-refunds?${qs({ status: stage, page, pageSize })}`);
+          if (stage && (!Array.isArray(data?.list) || data.list.some(row =>
+            row?.status !== Number(stage) && row?.status !== String(stage)))) {
+            throw new Error('返回的供应商退款单与筛选阶段不符，请在供应商退款页核对。');
+          }
           return { action, data, asOf: new Date().toISOString() };
         }
         if (action === 'expense_claims') {
@@ -648,7 +702,7 @@ export function createCoreReadTools(registry) {
       domain: 'analytics',
       tier: 'core',
       riskTier: 'R0',
-      description: '查询经营报表与画像：sale_trade（销售统计与客户分布）、purchase_trade（采购统计与供应商分布）、profit_analysis（毛利/利润/库存价值/滞销商品）、purchase_price_trend（商品采购月度均价波动）、supplier_price_history（供应商历史成交价）、customer_profile（客户交易画像与共享备注）、supplier_profile（供应商画像与交期/备注）、dashboard_briefing（当日经营简报汇总）。',
+      description: '查询经营报表与画像：sale_trade（销售统计与客户分布）、purchase_trade（采购统计与供应商分布）、profit_analysis（毛利/利润/库存价值/滞销商品）、purchase_price_trend（商品采购月度均价波动）、supplier_price_history（供应商历史采购价，conversionVerified 非真时仅供核对，不能将占位零价当成交价。unitPrice 为按历史基本价及原单位折算的参考价）、customer_profile（客户交易画像与共享备注）、supplier_profile（供应商画像与交期/备注）、dashboard_briefing（当日经营简报汇总）。',
       parameters: {
         type: 'object',
         properties: {
@@ -684,7 +738,7 @@ export function createCoreReadTools(registry) {
           return { action, data: await client.get(`/api/reports/purchase-price-trend?${qs({ productId, startDate, endDate })}`), asOf: new Date().toISOString() };
         }
         if (action === 'supplier_price_history') {
-          return { action, data: await client.get(`/api/purchase/supplier-price-history?${qs({ supplierId, productId, limit: Math.min(Number(limit) || 5, 20) })}`), asOf: new Date().toISOString() };
+          return { action, data: await client.get(`/api/purchase/supplier-price-history?${qs({ supplierId, productId, limit: Math.min(Number(limit) || 5, 20), quoteEvidence: 1 })}`), asOf: new Date().toISOString() };
         }
         if (action === 'customer_profile') {
           if (!customerId) throw new Error('customer_profile 需要提供 customerId');
@@ -817,6 +871,10 @@ export function createCoreReadTools(registry) {
               type: 'object',
               properties: {
                 productId: { type: 'integer' },
+                unit: { type: 'string', description: '商品档案的基本单位，不清楚时先查询，不能猜测' },
+                entryUnit: { type: 'string', description: '数量和单价对应的录入单位，默认同基本单位' },
+                conversionRate: { type: 'number', description: '每个录入单位包含的基本数量，由服务端核对' },
+                kind: { type: 'string', enum: ['ordinary', 'kit'], description: '套装组件用 kit，不按普通商品比价' },
                 qty: { type: 'number' },
                 unitPrice: { type: 'number' },
               },
@@ -885,4 +943,22 @@ export function createCoreReadTools(registry) {
       },
     },
   ];
+}
+
+function reservationReadError(reason) {
+  if (reason?.name === 'AbortError') return reason;
+  const status = reason?.status || 502;
+  const denied = status === 401 || status === 403;
+  const message = denied ? '当前登录或仓库权限不允许核查预占，请刷新权限后重试。'
+    : '库存预占读取不完整，暂时无法核实可用量和可承诺量，请重新查询。';
+  // 只带回上游状态和错误码，不把某一仓的原始错误、单据或部分查询结果送入回复。
+  const code = /^[A-Z0-9_]{1,64}$/.test(reason?.code) ? reason.code
+    : denied ? 'PERMISSION_DENIED' : 'INVENTORY_RESERVATIONS_INCOMPLETE';
+  return Object.assign(new Error(message), { status, code });
+}
+
+function stockQuantity(raw) {
+  const n = typeof raw === 'string' && raw.trim() ? Number(raw) : raw;
+  if (!Number.isFinite(n) || n < 0) throw reservationReadError();
+  return n;
 }

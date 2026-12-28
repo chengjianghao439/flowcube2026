@@ -328,7 +328,7 @@ test('上架页展示本单进度与待上架条码清单', async () => {
   })
 })
 
-test('无任务 ID 进入 /pda/putaway 展示待上架收货单，并支持盲扫待上架条码直达任务', async () => {
+async function mountPutawayList() {
   api.task.mockResolvedValue({ ...TASK, status: 3 })
   host = document.createElement('div')
   document.body.appendChild(host)
@@ -341,6 +341,7 @@ test('无任务 ID 进入 /pda/putaway 展示待上架收货单，并支持盲�
           <Routes>
             <Route path="/pda/putaway" element={<Page />} />
             <Route path="/pda/putaway/:id" element={<Page />} />
+            <Route path="/pda/sale-return/:id/putaway" element={<div>退货上架详情</div>} />
           </Routes>
         </MemoryRouter>
       </QueryClientProvider>,
@@ -349,6 +350,31 @@ test('无任务 ID 进入 /pda/putaway 展示待上架收货单，并支持盲�
   await vi.waitFor(() => {
     expect(host.textContent).toContain('IT20260902015')
   })
+}
+
+test.each([
+  { inboundTaskId: 1979 },
+  { sourceType: 'return', sourceRefId: 902 },
+  {},
+])('调拨在途不按原入库来源跳转 %j', async source => {
+  await mountPutawayList()
+  api.container.mockResolvedValueOnce({ ...source, containerId: 917, transferOrderId: 12, containerStatus: 'waiting_putaway' })
+  await scan('I000917')
+  await vi.waitFor(() => expect(host.textContent).toContain('调拨在途'))
+  expect(host.textContent).toContain('IT20260902015')
+  expect(api.task).not.toHaveBeenCalled()
+  expect(api.putaway).not.toHaveBeenCalled()
+})
+
+test('普通退货待上架仍进入对应退货任务', async () => {
+  await mountPutawayList()
+  api.container.mockResolvedValueOnce({ sourceType: 'return', sourceRefId: 902, transferOrderId: null, containerStatus: 'waiting_putaway' })
+  await scan('I000917')
+  await vi.waitFor(() => expect(host.textContent).toContain('退货上架详情'))
+})
+
+test('无任务 ID 进入 /pda/putaway 展示待上架收货单，并支持盲扫待上架条码直达任务', async () => {
+  await mountPutawayList()
 
   await scan('I000917')
   await vi.waitFor(() => {

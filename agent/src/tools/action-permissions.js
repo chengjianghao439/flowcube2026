@@ -1,14 +1,15 @@
-// 小满多动作只读工具的单一权限真源（R1）：
+// 小满工具按动作或参数附加的权限规则：
 // 工具在线执行（core-read.js / domain-read.js）与历史回放脱敏（access.js）共用本文件，
 // 防止两处工具名或子动作权限漂移导致撤权后旧业务明细继续暴露或进入模型上下文。
 import { denialReply, hasAnyPerm, hasPerm } from '../perms.js';
+import { extractWarehouseIdsDeep } from '../guards.js';
 
 export const DOC_ENDPOINT_MAP = {
-  sale: { path: id => `/api/sale/${id}`, perm: 'sale.order.view', activityType: 'sale_order', route: id => `/sale/${id}` },
-  purchase: { path: id => `/api/purchase/${id}`, perm: 'purchase.order.view', activityType: 'purchase_order', route: id => `/purchase/${id}` },
-  sale_return: { path: id => `/api/returns/sale/${id}`, perm: 'return.order.view', activityType: 'sale_return', route: id => `/returns/sale/${id}` },
-  purchase_return: { path: id => `/api/returns/purchase/${id}`, perm: 'return.order.view', activityType: 'purchase_return', route: id => `/returns/purchase/${id}` },
-  transfer: { path: id => `/api/transfer/${id}`, perm: 'transfer.order.view', activityType: 'transfer_order', route: id => `/transfer/${id}` },
+  sale: { path: id => `/api/sale/${id}`, perm: 'sale.order.view', activityType: 'sale', route: id => `/sale/${id}` },
+  purchase: { path: id => `/api/purchase/${id}`, perm: 'purchase.order.view', activityType: 'purchase', route: id => `/purchase/${id}` },
+  sale_return: { path: id => `/api/returns/sale/${id}`, perm: 'return.order.view', activityType: 'sale-return', route: id => `/returns/sale/${id}` },
+  purchase_return: { path: id => `/api/returns/purchase/${id}`, perm: 'return.order.view', activityType: 'purchase-return', route: id => `/returns/purchase/${id}` },
+  transfer: { path: id => `/api/transfer/${id}`, perm: 'transfer.order.view', activityType: 'transfer', route: id => `/transfer/${id}` },
   stockcheck: { path: id => `/api/stockcheck/${id}`, perm: 'stockcheck.view', activityType: 'stockcheck', route: () => '/stockcheck' },
   receipt: { path: id => `/api/payments/receipts/${id}`, perm: 'payment.view', route: () => '/payments/receivable' },
   statement: { path: id => `/api/payments/statements/${id}`, perm: 'payment.view', route: () => '/payments/receivable' },
@@ -311,6 +312,10 @@ export const MULTI_ACTION_TOOL_AUTH_RESOLVERS = {
     const resource = argsObj?.resource ?? contentObj?.data?.resource ?? contentObj?.resource;
     return resource ? MASTER_RESOURCE_PERMS[String(resource)] || null : null;
   },
+  // 只有指定承运商的销售草稿需要核对有效档案，未指定时保持原有销售权限。
+  'sale.create_draft': ({ carrierId, carrierName }) => (
+    carrierId != null || carrierName ? MASTER_RESOURCE_PERMS.carriers : null
+  ),
   'inventory.inspect': (argsObj, contentObj) => {
     const action = argsObj?.action ?? contentObj?.data?.action ?? contentObj?.action;
     return action ? INVENTORY_ACTION_PERMS[String(action)] || { all: ['inventory.view'] } : { all: ['inventory.view'] };
@@ -415,6 +420,56 @@ export function snapshotActorWarehouseScope(actor) {
   return ids;
 }
 
+// 只有服务确实用 warehouseId 限定整份结果时才能按该仓授权。
+// 返回数组代表完整来源，'scope' 表示依赖当时整个可见范围，null 表示无附加仓域要求。
+// 旧记录复核也走此处。不得用当前仓库范围或重新查询的结果推断过去的来源。
+export function toolWarehouseSource(toolName, args, payload) {
+  const data = payload?.data ?? payload;
+  const action = args?.action ?? data?.action;
+  const resource = args?.resource ?? data?.resource;
+  const id = Number(args?.warehouseId);
+  const selected = Number.isSafeInteger(id) && id > 0 ? [id] : null;
+  if (toolName === 'warehouse.ops_query') {
+    if (selected && ['task_stats', 'warehouse_tasks', 'inbound_tasks', 'sorting_bin_pending'].includes(action)) return selected;
+    return 'scope';
+  }
+  if (toolName === 'inventory.inspect') {
+    if (action === 'product_stock') {
+      if (selected) return selected;
+      if (Array.isArray(data?.warehouseIds) && data.warehouseIds.length) return data.warehouseIds;
+      // 旧版先合计后截取 50 行。只有未达截断点且逐行能核实仓号时才可据此判断。
+      const rows = data?.containers;
+      if (Array.isArray(rows) && rows.length > 0 && rows.length < 50 && !data._containers_truncated
+        && rows.every(row => extractWarehouseIdsDeep(row).length)) return extractWarehouseIdsDeep(rows);
+    }
+    if (selected && ['reservations', 'logs', 'aging', 'stock_overview'].includes(action)) return selected;
+    return 'scope';
+  }
+  if (toolName === 'master.list' && resource === 'warehouses') {
+    const result = data?.data;
+    const rows = Array.isArray(result) ? result : result?.list;
+    if (Array.isArray(rows) && rows.length && !data._data_truncated
+      && Number(result.pagination?.total ?? result.total ?? rows.length) === rows.length) {
+      const ids = rows.map(row => Number(row?.id));
+      if (ids.every(wid => Number.isSafeInteger(wid) && wid > 0)) return ids;
+    }
+    return 'scope';
+  }
+  if (toolName === 'erp.get_document') {
+    const type = args?.docType ?? data?.docType;
+    if (['expense_claim', 'receipt', 'statement'].includes(type)) return null;
+    const ids = extractWarehouseIdsDeep(data);
+    return ids.length && !payload?.truncated && !args?.includeActivity ? ids : 'scope';
+  }
+  // 销售列表只有头仓，状态统计还包括其他页。仓库筛选不能证明行仓都相同。
+  if (['orders.query', 'analytics.query', 'accounting.query', 'order.habit_check', 'sale.reserve_preview'].includes(toolName)
+    || (toolName === 'finance.query' && ['refunds', 'supplier_refunds'].includes(action))
+    || (toolName === 'operations.extended_query' && ['disposals', 'picking_waves', 'credit_overrides'].includes(resource))) {
+    return 'scope';
+  }
+  return null;
+}
+
 /**
  * 在工具执行完成后，采集本次结果实际依赖的业务权限清单与仓库范围快照（供历史回放与跨轮回答继承）。
  */
@@ -475,11 +530,9 @@ export function collectToolExecutionAuthMeta({ toolName, tool = null, argsObj = 
         expenseSelfOnlyUserId = Number(actor.id);
       }
     }
-  } else if (toolName === 'analytics.query') {
-    const action = argsObj?.action ?? payload?.data?.action ?? payload?.action;
-    if (action === 'dashboard_briefing') {
-      warehouseScopeSnapshot = snapshotActorWarehouseScope(actor);
-    }
+  } else {
+    const source = toolWarehouseSource(toolName, argsObj, payload);
+    warehouseScopeSnapshot = source === 'scope' ? snapshotActorWarehouseScope(actor) : source;
   }
 
   return {

@@ -63,6 +63,16 @@ const putaway = withTx(
 )
 const cancel = async(req,res,next)=>{ try{const op=getOperatorFromRequest(req);await svc.cancel(+req.params.id,op,{ scopeWarehouseIds: req.user?.warehouseIds??null });return successResponse(res,null,'已取消')}catch(e){next(e)} }
 
+const scanProduct = async (req, res, next) => {
+  try {
+    res.set('Cache-Control', 'no-store')
+    const data = await svc.findProductForTask(+req.params.id, req.query.barcode, req.query.phase, {
+      pdaWarehouseId: req.pda?.warehouseId ?? null,
+      scopeWarehouseIds: req.user?.warehouseIds ?? null,
+    })
+    return successResponse(res, data)
+  } catch (e) { next(e) }
+}
 const putawayContainer = async (req, res, next) => {
   try {
     const data = await svc.findPutawayContainer(+req.params.id, req.query.barcode, {
@@ -91,4 +101,4 @@ const putawaySuggestion = async (req, res, next) => {
   } catch (e) { next(e) }
 }
 
-module.exports = { pdaList, detail, submit, receive, check, putaway, putawayContainer, putawayLocation, putawaySuggestion, cancel }
+module.exports = { pdaList, detail, submit, receive, check, putaway, scanProduct, putawayContainer, putawayLocation, putawaySuggestion, cancel }

@@ -50,17 +50,70 @@ add('sale_receivable_projection', `SELECT x.* FROM (SELECT o.id,o.order_no,p.id 
     WHERE s.status=3 AND s.deleted_at IS NULL GROUP BY s.sale_order_id)r ON r.sale_order_id=o.id
   LEFT JOIN payment_records p ON p.type=2 AND p.order_id=o.id)x
   WHERE ABS(COALESCE(recorded_amount,0)-expected_amount)>0.01`, 'review_source_completeness')
-add('purchase_payable_projection', `SELECT x.* FROM (SELECT o.id,o.order_no,p.id payment_id,p.total_amount recorded_amount,
-  GREATEST(0,COALESCE(i.gross,0)-COALESCE(r.amount,0)) expected_amount FROM purchase_orders o
-  LEFT JOIN (SELECT ti.purchase_order_id,SUM(ti.putaway_qty*pi.unit_price) gross FROM inbound_tasks t
-    JOIN inbound_task_items ti ON ti.task_id=t.id JOIN purchase_order_items pi ON pi.id=ti.purchase_item_id
-    WHERE t.deleted_at IS NULL AND t.status<>5 AND t.audit_status=1 GROUP BY ti.purchase_order_id)i ON i.purchase_order_id=o.id
-  LEFT JOIN (SELECT purchase_order_id,SUM(total_amount) amount FROM purchase_returns WHERE status=3 AND deleted_at IS NULL GROUP BY purchase_order_id)r ON r.purchase_order_id=o.id
-  LEFT JOIN payment_records p ON p.type=1 AND p.order_id=o.id)x
-  WHERE ABS(COALESCE(recorded_amount,0)-expected_amount)>0.01`, 'review_source_completeness')
-add('inbound_purchase_link', `SELECT t.id,t.task_no,i.id item_id,t.purchase_order_id header_purchase_id,i.purchase_order_id,i.purchase_item_id
-  FROM inbound_tasks t JOIN inbound_task_items i ON i.task_id=t.id LEFT JOIN purchase_order_items p ON p.id=i.purchase_item_id
-  WHERE t.deleted_at IS NULL AND (i.purchase_order_id IS NULL OR i.purchase_item_id IS NULL OR p.id IS NULL OR p.order_id<>i.purchase_order_id OR p.product_id<>i.product_id)`)
+// 混单按行验证。旧检查的缺行、错单、错品仍覆盖历史任务。新增的采购头与仓库核对只约束有效任务。
+const inboundPurchaseLink = `SELECT t.id,t.task_no,i.id item_id,t.purchase_order_id header_purchase_id,
+    i.purchase_order_id,i.purchase_item_id,p.order_id item_purchase_id,t.status task_status
+  FROM inbound_tasks t JOIN inbound_task_items i ON i.task_id=t.id
+  LEFT JOIN purchase_order_items p ON p.id=i.purchase_item_id
+  LEFT JOIN purchase_orders o ON o.id=i.purchase_order_id
+  WHERE t.deleted_at IS NULL AND (
+    i.purchase_order_id IS NULL OR i.purchase_item_id IS NULL OR p.id IS NULL
+    OR p.order_id<>i.purchase_order_id OR p.product_id<>i.product_id
+    OR (t.status<>5 AND (o.id IS NULL OR o.deleted_at IS NOT NULL OR o.warehouse_id<>t.warehouse_id)))`
+
+// 保留旧单号核对。无源历史仅有文本号时不反推原采购。按退货头计数，多条异常行只报一次。
+const purchaseReturnSource = `SELECT r.id,r.return_no,r.purchase_order_id source_id,r.purchase_order_no source_no,r.status
+  FROM purchase_returns r LEFT JOIN purchase_orders o ON o.id=r.purchase_order_id
+  WHERE r.deleted_at IS NULL AND (
+    (r.purchase_order_id IS NOT NULL AND (o.id IS NULL OR o.order_no<>r.purchase_order_no))
+    OR (r.status<>4 AND (
+      (r.purchase_order_id IS NOT NULL AND (
+        o.deleted_at IS NOT NULL OR o.supplier_id<>r.supplier_id OR o.warehouse_id<>r.warehouse_id))
+      OR EXISTS (SELECT 1 FROM purchase_return_items i LEFT JOIN purchase_order_items p ON p.id=i.purchase_item_id
+        WHERE i.return_id=r.id AND (
+          (r.purchase_order_id IS NULL AND i.purchase_item_id IS NOT NULL)
+          OR (r.purchase_order_id IS NOT NULL AND (p.id IS NULL OR p.order_id<>r.purchase_order_id OR p.product_id<>i.product_id))))
+    )))`
+
+// 与收货结算的来源检查一致。原始量价只用于筛出疑点，不能代替冻结预算的分摊或补齐历史凭据。
+// 先按来源汇总，UNION 将多条异常证据归到一张原单，避免每张差异单都遍历收货和采购退货明细。
+// 原大于一分的异常全部保留。仅在旧口径整分且来源明确时，把刚好一分的差额也作为异常。
+add('purchase_payable_projection', `WITH bad_inbound AS (
+    SELECT DISTINCT b.purchase_order_id,b.item_purchase_id,b.header_purchase_id
+    FROM (${inboundPurchaseLink}) b WHERE b.task_status<>5
+  ), bad_return AS (
+    SELECT DISTINCT r.id,r.source_id FROM (${purchaseReturnSource}) r WHERE r.status=3
+  ), review_orders AS (
+    SELECT purchase_order_id id FROM bad_inbound
+    UNION SELECT item_purchase_id FROM bad_inbound
+    UNION SELECT header_purchase_id FROM bad_inbound WHERE purchase_order_id IS NULL
+    UNION SELECT source_ref_id FROM inventory_containers WHERE source_ref_type='purchase_order'
+      AND deleted_at IS NULL AND status<>3 AND inbound_task_item_id IS NULL
+    UNION SELECT source_id FROM bad_return
+    UNION SELECT pi.order_id FROM bad_return r JOIN purchase_return_items ri ON ri.return_id=r.id
+      JOIN purchase_order_items pi ON pi.id=ri.purchase_item_id
+  )
+  SELECT d.id,d.order_no,d.payment_id,d.recorded_amount,
+    CASE WHEN d.review_reason IS NULL THEN d.projected END expected_amount,d.review_reason
+  FROM (
+    SELECT x.*,CASE
+      WHEN x.frozen=1 THEN 'frozen_cash_basis'
+      WHEN x.deleted_at IS NOT NULL OR bad.id IS NOT NULL THEN 'source_identity'
+      WHEN x.gross<>ROUND(x.gross,2) OR x.credit<>ROUND(x.credit,2)
+        OR x.recorded_amount<>ROUND(x.recorded_amount,2) THEN 'legacy_precision'
+      ELSE NULL END review_reason
+    FROM (SELECT o.id,o.order_no,o.deleted_at,o.cash_basis IS NOT NULL frozen,p.id payment_id,p.total_amount recorded_amount,
+      COALESCE(i.gross,0) gross,COALESCE(r.amount,0) credit,
+      GREATEST(0,COALESCE(i.gross,0)-COALESCE(r.amount,0)) projected FROM purchase_orders o
+      LEFT JOIN (SELECT ti.purchase_order_id,SUM(ti.putaway_qty*pi.unit_price) gross FROM inbound_tasks t
+        JOIN inbound_task_items ti ON ti.task_id=t.id JOIN purchase_order_items pi ON pi.id=ti.purchase_item_id
+        WHERE t.deleted_at IS NULL AND t.status<>5 AND t.audit_status=1 GROUP BY ti.purchase_order_id)i ON i.purchase_order_id=o.id
+      LEFT JOIN (SELECT purchase_order_id,SUM(total_amount) amount FROM purchase_returns WHERE status=3 AND deleted_at IS NULL GROUP BY purchase_order_id)r ON r.purchase_order_id=o.id
+      LEFT JOIN payment_records p ON p.type=1 AND p.order_id=o.id)x
+    LEFT JOIN review_orders bad ON bad.id=x.id
+    WHERE ABS(COALESCE(x.recorded_amount,0)-x.projected)>=0.01
+  )d WHERE d.review_reason IS NULL OR ABS(COALESCE(d.recorded_amount,0)-d.projected)>0.01`, 'review_source_completeness')
+add('inbound_purchase_link', inboundPurchaseLink)
 add('inbound_completed_projection', `SELECT t.id,t.task_no,t.status,t.audit_status,i.id item_id,i.received_qty,i.putaway_qty
   FROM inbound_tasks t JOIN inbound_task_items i ON i.task_id=t.id WHERE t.deleted_at IS NULL AND t.status=4
   AND (t.audit_status<>1 OR ABS(i.received_qty-i.putaway_qty)>0.0001)`, 'review_legacy_completion')
@@ -75,9 +128,10 @@ add('legacy_purchase_receiving_overlap', `SELECT t.id,t.task_no,o.id purchase_id
     AND c.product_id=i.product_id AND c.warehouse_id=t.warehouse_id AND c.deleted_at IS NULL
   WHERE t.deleted_at IS NULL AND t.status IN (2,3) AND i.received_qty>i.putaway_qty`, 'review_possible_duplicate_receipt')
 add('inbound_quantities', `SELECT id,task_id,received_qty,putaway_qty FROM inbound_task_items WHERE received_qty<0 OR putaway_qty<0 OR putaway_qty>received_qty+0.0001`)
-for (const kind of ['sale', 'purchase']) add(`${kind}_return_source`, `SELECT r.id,r.return_no,r.${kind}_order_id source_id,r.${kind}_order_no source_no
-  FROM ${kind}_returns r LEFT JOIN ${kind}_orders o ON o.id=r.${kind}_order_id
-  WHERE r.deleted_at IS NULL AND r.${kind}_order_id IS NOT NULL AND (o.id IS NULL OR o.order_no<>r.${kind}_order_no)`)
+add('sale_return_source', `SELECT r.id,r.return_no,r.sale_order_id source_id,r.sale_order_no source_no
+  FROM sale_returns r LEFT JOIN sale_orders o ON o.id=r.sale_order_id
+  WHERE r.deleted_at IS NULL AND r.sale_order_id IS NOT NULL AND (o.id IS NULL OR o.order_no<>r.sale_order_no)`)
+add('purchase_return_source', purchaseReturnSource)
 add('return_quantities', `SELECT id,task_id,received_qty,checked_qty,rejected_qty,putaway_qty FROM return_task_items
   WHERE received_qty<0 OR checked_qty<0 OR rejected_qty<0 OR putaway_qty<0 OR checked_qty>received_qty+0.0001
     OR rejected_qty>checked_qty+0.0001 OR putaway_qty>checked_qty-rejected_qty+0.0001`)
@@ -113,7 +167,7 @@ add('inventory_reserved_projection', `SELECT d.product_id,d.warehouse_id,COALESC
 add('reservation_source_identity', `SELECT r.id,r.ref_id,r.ref_no,o.order_no FROM stock_reservations r LEFT JOIN sale_orders o ON o.id=r.ref_id
   WHERE r.ref_type='sale_order' AND (o.id IS NULL OR r.ref_no<>o.order_no)`, 'review_historical_snapshot')
 add('active_reservation_state', `SELECT r.id,r.ref_id,r.ref_no,o.status,o.deleted_at FROM stock_reservations r LEFT JOIN sale_orders o ON o.id=r.ref_id
-  WHERE r.ref_type='sale_order' AND r.status=1 AND (o.id IS NULL OR o.deleted_at IS NOT NULL OR o.status IN (1,4))`)
+  WHERE r.ref_type='sale_order' AND r.status=1 AND (o.id IS NULL OR o.deleted_at IS NOT NULL OR o.status IN (1,4,5))`)
 add('container_quantities', `SELECT id,barcode,status,initial_qty,remaining_qty FROM inventory_containers WHERE deleted_at IS NULL AND (remaining_qty<0 OR remaining_qty>initial_qty+0.0001)`)
 // 2026-09-17 验收新增：孤儿容器与锁泄漏。全库只有 1 个外键、4 个触发器，
 // 引用完整性几乎完全靠应用层，物理删除脚本一旦介入就会留下这类脏数据
@@ -124,10 +178,11 @@ add('container_product_orphan', `SELECT c.id,c.barcode,c.product_id,c.status,c.r
 add('container_warehouse_orphan', `SELECT c.id,c.barcode,c.warehouse_id,c.status,c.remaining_qty FROM inventory_containers c
   LEFT JOIN inventory_warehouses w ON w.id=c.warehouse_id
   WHERE c.deleted_at IS NULL AND w.id IS NULL AND c.remaining_qty<>0`)
-// 已完结任务（已出库 7 / 已取消 8）不应再持有容器锁，否则这部分实物永远无法被其他单据选中。
+// 缺失、软删或已完结（已出库 7 / 已取消 8）的任务不应再锁定有余量的实物。
 add('task_lock_leak', `SELECT c.id,c.barcode,c.remaining_qty,c.locked_by_task_id,t.task_no,t.status FROM inventory_containers c
-  JOIN warehouse_tasks t ON t.id=c.locked_by_task_id
-  WHERE c.deleted_at IS NULL AND c.remaining_qty>0 AND t.status IN (7,8)`)
+  LEFT JOIN warehouse_tasks t ON t.id=c.locked_by_task_id
+  WHERE c.deleted_at IS NULL AND c.remaining_qty>0 AND c.locked_by_task_id IS NOT NULL
+    AND (t.id IS NULL OR t.deleted_at IS NOT NULL OR t.status IN (7,8))`)
 add('transfer_quantities', `SELECT id,order_id,quantity,deducted_qty,received_qty FROM transfer_order_items
   WHERE quantity<0 OR deducted_qty<0 OR received_qty<0 OR deducted_qty>quantity+0.0001 OR received_qty>deducted_qty+0.0001`)
 add('stockcheck_arithmetic', `SELECT id,check_id,book_qty,actual_qty,diff_qty FROM inventory_check_items

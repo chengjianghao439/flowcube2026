@@ -1,20 +1,36 @@
 // @vitest-environment jsdom
+import { stubFinanceStorage } from '@/test/financeStorage'
 import { act } from 'react'
+import { createHash, randomUUID } from 'node:crypto'
 import { createRoot } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { onlineManager, QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { RegisterPaymentDialog } from './RegisterPaymentDialog'
 import { useAuthStore } from '@/store/authStore'
 
-beforeEach(() => useAuthStore.setState({ user: { roleId: 5, permissions: ['payment.execute'] } as never }))
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
+
+beforeEach(() => {
+  localStorage.clear()
+  useAuthStore.setState({ user: { id: 31, roleId: 5, permissions: ['payment.execute', 'finance.account.view'] } as never })
+  stubFinanceStorage()
+  vi.stubGlobal('crypto', { randomUUID, subtle: {
+    digest: async (_algorithm: string, input: Uint8Array) => Uint8Array.from(createHash('sha256').update(input).digest()).buffer,
+  } })
+})
+afterEach(() => {
+  vi.unstubAllGlobals()
+  localStorage.clear()
+  useAuthStore.setState({ user: null })
+})
 
 const fixture = vi.hoisted(() => ({
   statusCalls: [] as Array<{ key: string; action: string }>,
   payCalls: [] as Array<{ id: number; requestKey: string; body: Record<string, unknown> }>,
   toasts: [] as string[],
   failWith: null as unknown,
+  receiptStatus: 'success' as 'success' | 'failed' | 'pending' | 'not_found',
   balance: 1000,
   pendingConfirm: null as null | (() => void),
 }))
@@ -49,13 +65,15 @@ vi.mock('@/api/payments', () => ({
   payApi: async (id: number, d: object, requestKey: string) => {
     fixture.payCalls.push({ id, requestKey, body: d as Record<string, unknown> })
     if (fixture.failWith) throw fixture.failWith
-    return { ok: true }
+    return { entryId: 80, newPaid: 60, newBalance: 40, status: 2 }
   },
 }))
 vi.mock('@/api/operation-requests', () => ({
   getOperationRequestStatusApi: async (key: string, action: string) => {
     fixture.statusCalls.push({ key, action })
-    return { status: 'success', data: null, message: '' }
+    const resourceId = Number(action.split('.').at(-1))
+    return { status: fixture.receiptStatus, resourceType: 'payment_record', resourceId, message: '',
+      data: fixture.receiptStatus === 'success' ? { entryId: 80, newPaid: 60, newBalance: 40, status: 2 } : null }
   },
 }))
 
@@ -104,6 +122,203 @@ afterEach(() => {
   qc.clear()
   fixture.statusCalls.length = 0; fixture.payCalls.length = 0; fixture.toasts.length = 0
   fixture.failWith = null; closeCount = 0; fixture.balance = 1000; fixture.pendingConfirm = null
+  fixture.receiptStatus = 'success'
+})
+
+async function fillPayment(amount = '20') {
+  await act(async () => {
+    const select = document.querySelector<HTMLSelectElement>('select')!
+    select.value = '1'
+    select.dispatchEvent(new Event('change', { bubbles: true }))
+  })
+  await setAmount(amount)
+}
+
+const lost = { code: 'NETWORK_ERROR' }
+async function register(failure: unknown) {
+  fixture.failWith = failure
+  await act(async () => button('确认登记').click())
+}
+
+it('查询确认成功后再开原单，不带入已记账的金额和资金账户', async () => {
+  const { root, rerender } = await mount(REC(1, 'AP-A-1'))
+  try {
+    await fillPayment()
+    await register(lost)
+    await act(async () => button('查询上次结果').click())
+    expect(closeCount).toBe(1)
+    await rerender(REC(1, 'AP-A-1'))
+    expect(numInput().value).toBe('')
+    await setAmount('20')
+    await register(null)
+    expect(fixture.payCalls).toHaveLength(1)
+    await fillPayment()
+    await register(null)
+    expect(fixture.payCalls).toHaveLength(2)
+    expect(fixture.payCalls[1].requestKey).not.toBe(fixture.payCalls[0].requestKey)
+  } finally { await act(async () => root.unmount()) }
+})
+
+it.each([401, 403, 409, 503])('登记已提交但断线，重试收到 %s 仍保留原键和核对入口', async status => {
+  const { root } = await mount(REC(1, 'AP-A-1'))
+  try {
+    await fillPayment()
+    await register(lost)
+    const original = fixture.payCalls[0]
+    await register({ status })
+    expect(button('查询上次结果')).toBeTruthy()
+    expect(closeCount).toBe(0)
+    await register(null)
+    expect(fixture.payCalls).toEqual([original, original, original])
+    expect(closeCount).toBe(1)
+  } finally { await act(async () => root.unmount()) }
+})
+
+it('未确认时拒绝改金额套用原键，查无回执继续保留，明确失败才可按新键提交', async () => {
+  const { root } = await mount(REC(1, 'AP-A-1'))
+  try {
+    await fillPayment()
+    await register(lost)
+    const firstKey = fixture.payCalls[0].requestKey
+    await setAmount('15')
+    await register(null)
+    expect(fixture.payCalls).toHaveLength(1)
+    fixture.receiptStatus = 'not_found'
+    await act(async () => button('查询上次结果').click())
+    await register(null)
+    expect(fixture.payCalls).toHaveLength(1)
+    fixture.receiptStatus = 'failed'
+    await act(async () => button('查询上次结果').click())
+    expect(fixture.statusCalls).toEqual(Array.from({ length: 2 }, () => ({ key: firstKey, action: 'payment.record.pay.1' })))
+    await register(null)
+    expect(fixture.payCalls).toHaveLength(2)
+    expect(fixture.payCalls[1].requestKey).not.toBe(firstKey)
+    expect(fixture.payCalls[1].body.amount).toBe(15)
+  } finally { await act(async () => root.unmount()) }
+})
+
+it('切到账款 B 仍核本单余额，B 成功后回到 A 仍查原键和原单号', async () => {
+  const { root, rerender } = await mount(REC(1, 'AP-A-1'))
+  try {
+    await fillPayment()
+    await register(lost)
+    const firstKey = fixture.payCalls[0].requestKey
+    await rerender(REC(2, 'AP-B-2'))
+    expect(numInput().value).toBe('')
+    await register(null)
+    expect(fixture.payCalls).toHaveLength(1)
+    await fillPayment('70')
+    await register(null)
+    expect(fixture.payCalls).toHaveLength(1)
+    await setAmount('10')
+    await register(null)
+    expect(fixture.payCalls.map(p => p.id)).toEqual([1, 2])
+    await rerender(REC(1, 'AP-A-1'))
+    expect(document.body.textContent).toContain('没有收到')
+    await act(async () => button('查询上次结果').click())
+    expect(fixture.statusCalls).toEqual([{ key: firstKey, action: 'payment.record.pay.1' }])
+    expect(fixture.toasts.at(-1)).toContain('AP-A-1')
+  } finally { await act(async () => root.unmount()) }
+})
+
+it('透支确认挂起时经历撤权和重新授权，或窗口已卸载，旧确认不能继续付款', async () => {
+  fixture.balance = 0
+  const { root } = await mount(REC(1, 'AP-A-1'))
+  await fillPayment()
+  await register(null)
+  const stale = fixture.pendingConfirm!
+  await act(async () => useAuthStore.setState({ user: { id: 31, roleId: 5, permissions: ['payment.view'] } as never }))
+  await act(async () => useAuthStore.setState({ user: { id: 31, roleId: 5, permissions: ['payment.execute', 'finance.account.view'] } as never }))
+  await act(async () => stale())
+  expect(fixture.payCalls).toHaveLength(0)
+  await register(null)
+  const afterRenew = fixture.pendingConfirm!
+  expect(afterRenew).not.toBe(stale)
+  await act(async () => root.unmount())
+  await act(async () => afterRenew())
+  expect(fixture.payCalls).toHaveLength(0)
+})
+
+it('连按登记同单只发送一次，重试收到拒绝时仍可查询原单', async () => {
+  const { root } = await mount(REC(1, 'AP-A-1'))
+  try {
+    await fillPayment()
+    fixture.failWith = lost
+    await act(async () => {
+      const form = document.querySelector('form')!
+      for (let i = 0; i < 2; i++) form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+    })
+    expect(fixture.payCalls).toHaveLength(1)
+    await register({ status: 403 })
+    await act(async () => button('查询上次结果').click())
+    expect(fixture.statusCalls).toEqual([{ key: fixture.payCalls[0].requestKey, action: 'payment.record.pay.1' }])
+    expect(closeCount).toBe(1)
+  } finally { await act(async () => root.unmount()) }
+})
+
+it('原单未确认时离线重试不排队到切单复联后才发，核对仍指向原单', async () => {
+  const { root, rerender } = await mount(REC(1, 'AP-A-1'))
+  try {
+    await fillPayment()
+    await register(lost)
+    await act(async () => onlineManager.setOnline(false))
+    await register(lost)
+    const beforeReconnect = fixture.payCalls.length
+    await rerender(REC(2, 'AP-B-2'))
+    await act(async () => {
+      onlineManager.setOnline(true)
+      await new Promise(resolve => setTimeout(resolve, 0))
+    })
+    expect(fixture.payCalls).toHaveLength(beforeReconnect)
+    await act(async () => button('查询上次结果').click())
+    expect(fixture.statusCalls).toEqual([{ key: fixture.payCalls[0].requestKey, action: 'payment.record.pay.1' }])
+    expect(closeCount).toBe(0)
+  } finally {
+    await act(async () => { onlineManager.setOnline(true); root.unmount() })
+  }
+})
+
+it.each([
+  { reason: '明确未发出', failure: new Error('本次请求未发出'), uncertain: false },
+  { reason: '未收到回复', failure: lost, uncertain: true },
+])('离线时第一笔付款$reason，不能在切到另一账款后因恢复网络自动发出', async ({ failure, uncertain }) => {
+  const { root, rerender } = await mount(REC(1, 'AP-A-1'))
+  try {
+    await fillPayment()
+    await act(async () => onlineManager.setOnline(false))
+    // 网络状态本身不能替代实际调用结果。
+    await register(failure)
+    expect(Boolean(button('查询上次结果'))).toBe(uncertain)
+    const beforeReconnect = fixture.payCalls.length
+    expect(beforeReconnect).toBe(1)
+    fixture.failWith = null
+    await rerender(REC(2, 'AP-B-2'))
+    await act(async () => {
+      onlineManager.setOnline(true)
+      await new Promise(resolve => setTimeout(resolve, 0))
+    })
+    expect(fixture.payCalls).toHaveLength(beforeReconnect)
+    expect(closeCount).toBe(0)
+  } finally {
+    await act(async () => { onlineManager.setOnline(true); root.unmount() })
+  }
+})
+
+it('同一透支确认回调只发一次，跨账款迟到的成功不关闭 B 或清空新输入', async () => {
+  fixture.balance = 0
+  const { root, rerender } = await mount(REC(1, 'AP-A-1'))
+  try {
+    await fillPayment()
+    await register(null)
+    const confirm = fixture.pendingConfirm!
+    await rerender(REC(2, 'AP-B-2'))
+    await setAmount('13')
+    await act(async () => { confirm(); confirm() })
+    expect(fixture.payCalls).toHaveLength(1)
+    expect(fixture.payCalls[0]).toMatchObject({ id: 1, body: { amount: 20 } })
+    expect(closeCount).toBe(0)
+    expect(numInput().value).toBe('13')
+  } finally { await act(async () => root.unmount()) }
 })
 
 it('余额不足确认已打开时撤权，原确认回调不能发送付款请求', async () => {
@@ -117,7 +332,7 @@ it('余额不足确认已打开时撤权，原确认回调不能发送付款请�
   await setAmount('7')
   await act(async () => button('确认登记').click())
   expect(fixture.pendingConfirm).toBeTypeOf('function')
-  await act(async () => useAuthStore.setState({ user: { roleId: 5, permissions: ['payment.view'] } as never }))
+  await act(async () => useAuthStore.setState({ user: { id: 31, roleId: 5, permissions: ['payment.view'] } as never }))
   await act(async () => { fixture.pendingConfirm?.(); await Promise.resolve() })
   expect(fixture.payCalls).toHaveLength(0)
   expect(document.querySelector('button[type="submit"]')).toBeNull()

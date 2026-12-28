@@ -4,6 +4,30 @@ const { getScopedOperationRequestStatus } = require('../../utils/operationReques
 const { assertPackageWorkReceipt, assertCreatePackageReceipt } = require('../packages/packages.receipt-guard')
 const logger = require('../../utils/logger')
 
+// 客户端可用旧动作或前缀查回，这里只按服务端实际命中的动作选择原单校验。
+async function checkDocumentReceipt(req, res, data, context) {
+  const action = String(context.matchedAction ?? '')
+  let domain
+  if (action.startsWith('sale.urgent:') || action.startsWith('purchase.expectedDate:')) {
+    domain = require('../document-activity/order-change-receipt')
+  } else if (action.startsWith('sale.')) domain = require('../sale/sale.ordinary-receipt')
+  else if (action.startsWith('credit.')) domain = require('../credit-overrides/credit-overrides.receipt')
+  else if (action.startsWith('procurement.plan.generate')) domain = require('../procurement/procurement.generate-receipt')
+  else if (action.startsWith('fulfillment.')) domain = require('../fulfillment/fulfillment.receipt')
+  if (!domain?.isDocumentAction(action)) return
+  const purchaseDate = action.startsWith('purchase.expectedDate:')
+  if (action.startsWith('sale.delivery-info:') || action.startsWith('sale.urgent:') || purchaseDate) {
+    // 按实际命中的原单，复核本人的查看或对应修改权限。仓库范围另行核对。
+    const { requireAnyPermission } = require('../../middleware/auth')
+    const { PERMISSIONS } = require('../../constants/permissions')
+    const check = requireAnyPermission(purchaseDate
+      ? [PERMISSIONS.PURCHASE_ORDER_VIEW, PERMISSIONS.PURCHASE_ORDER_CONFIRM]
+      : [PERMISSIONS.SALE_ORDER_VIEW, PERMISSIONS.SALE_ORDER_UPDATE])
+    await new Promise((resolve, reject) => check(req, res, err => err ? reject(err) : resolve()))
+  }
+  await domain.assertDocumentReceipt(require('../../config/db').pool, data, req.user?.warehouseIds ?? null, context)
+}
+
 const runtimeStats = async (req, res, next) => {
   if (req.user?.roleId !== 1) return next(new AppError('仅系统管理员可查看运行统计', 403, 'PERMISSION_DENIED'))
   try {
@@ -51,6 +75,28 @@ const requestStatus = async (req, res, next) => {
       userId: req.user?.userId ?? null,
       receiptContext,
     })
+    if ([receiptContext.requestedAction, receiptContext.matchedAction].some(action => /^invoice\.(create|status)(?:[.:]|$)/.test(String(action ?? '')))) {
+      const { requirePermission } = require('../../middleware/auth')
+      const { PERMISSIONS } = require('../../constants/permissions')
+      const { companyIdOf } = require('../../middleware/companyScope')
+      await new Promise((resolve, reject) => requirePermission(PERMISSIONS.INVOICE_VIEW)(req, res, e => e ? reject(e) : resolve()))
+      if (data.status === 'success') {
+        const { readInvoice } = require('../accounting/accounting.invoice-scope')
+        const statusId = /^invoice\.status[.:]([1-9]\d*)$/.exec(receiptContext.matchedAction ?? '')
+        if (data.resourceType !== 'fin_invoice' || !Number.isSafeInteger(data.resourceId) || data.resourceId <= 0 ||
+            (statusId && Number(statusId[1]) !== data.resourceId) ||
+            (data.data?.id != null && Number(data.data.id) !== data.resourceId)) {
+          throw new AppError('发票处理结果与原单不符，请核对原操作', 409, 'INVOICE_REQUEST_MISMATCH')
+        }
+        await readInvoice(require('../../config/db').pool, data.resourceId, companyIdOf(req), req.user?.warehouseIds, { receipt: true })
+      }
+      // 客户端须区分能确认原键的服务与旧版无此协议的 not_found，防止重复登记。
+      data.invoiceRequestVersion = 1
+    }
+    if (/^(?:finance|payment|expense|hr)\./.test(receiptContext.matchedAction ?? '')
+      || /^expense\.pay(?:[.:]|$)/.test(String(receiptContext.requestedAction ?? '').trim())) {
+      await require('../finance/finance-operation-receipt').assertFinanceOperationReceipt(req, res, data, receiptContext)
+    }
     const fund = /^finance\.(account|transfer|other)\.create(?:\.[a-f0-9]{16})?$/.exec(receiptContext.matchedAction ?? receiptContext.requestedAction)
     if (fund) {
       const { requirePermission } = require('../../middleware/auth')
@@ -80,6 +126,9 @@ const requestStatus = async (req, res, next) => {
     if (/^purchase\.create(?:\.[a-f0-9]{16})?$/.test(String(receiptContext.matchedAction ?? ''))) {
       await require('../purchase/purchase.create-receipt').assertPurchaseCreateReceipt(require('../../config/db').pool, data, req.user?.warehouseIds ?? null, receiptContext)
     }
+    if (/^(purchase|sale)Return\.create(?:[.:]|$)/.test(String(receiptContext.matchedAction ?? ''))) {
+      await require('../returns/returns.create-receipt').assertReturnCreateReceipt(require('../../config/db').pool, data, req.user?.warehouseIds ?? null, receiptContext)
+    }
     if (/^transfer\.create(?:\.[a-f0-9]{16})?$/.test(String(receiptContext.matchedAction ?? ''))) {
       await require('../transfer/transfer.create-receipt').assertTransferCreateReceipt(require('../../config/db').pool, data, req.user?.warehouseIds ?? null, receiptContext)
     }
@@ -90,10 +139,25 @@ const requestStatus = async (req, res, next) => {
       await require('../procurement/procurement.convert-receipt').assertConvertReceipt(require('../../config/db').pool, data, req.user?.warehouseIds ?? null, receiptContext)
     }
     if (String(receiptContext.matchedAction ?? '').startsWith('purchase.requisition.')) throw new AppError('采购申请功能已移除', 410)
-    if (/^refund\.execute(?:\.[1-9]\d*)?$/.test(String(receiptContext.matchedAction ?? ''))) {
-      await require('../refunds/refund-orders.scope').assertRefundReceipt(require('../../config/db').pool, data, req.user?.warehouseIds ?? null, receiptContext)
+    const refundActions = [receiptContext.requestedAction, receiptContext.matchedAction]
+    if (refundActions.some(action => String(action ?? '').trim().startsWith('refund.'))) {
+      const { assertRefundReceipt, receiptKind } = require('../refunds/refund-orders.scope')
+      const kinds = new Set(refundActions.map(receiptKind).filter(Boolean))
+      for (const kind of kinds) {
+        const { requirePermission } = require('../../middleware/auth')
+        const { PERMISSIONS } = require('../../constants/permissions')
+        const permission = kind === 'create' ? PERMISSIONS.REFUND_ORDER_CREATE : PERMISSIONS.REFUND_ORDER_EXECUTE
+        await new Promise((resolve, reject) => requirePermission(permission)(req, res, e => e ? reject(e) : resolve()))
+      }
+      await assertRefundReceipt(require('../../config/db').pool, data, req.user?.warehouseIds ?? null, receiptContext)
+      // 仅支持原键核对的动作可声明版本。旧服务的 not_found 不能用作重新发起退款的依据。
+      if (kinds.size) data.refundRequestVersion = 1
     }
-    await require('./system.split-device').ensureSplitReceiptDevice(req, res, receiptContext.matchedAction)
+    const assertWorkReceipt = await require('./system.split-device').ensureSplitReceiptDevice(req, res, receiptContext.matchedAction)
+    // 只进入四种打印动作。宽前缀用实际命中动作，查无时仅明确动作可声明协议。
+    if (/^print\.(?:sortingBins?|printerTest|jobRetry)$/.test(receiptContext.matchedAction ?? receiptContext.requestedAction)) {
+      await require('../print-jobs/print-jobs.issue').checkProtocol(req, res, receiptContext, data)
+    }
     if (String(receiptContext.matchedAction ?? '').startsWith('stockcheck.')
       && require('../stockcheck/stockcheck.work-receipt').isStockcheckWorkAction(receiptContext.matchedAction)) {
       const { requirePermission } = require('../../middleware/auth')
@@ -109,9 +173,6 @@ const requestStatus = async (req, res, next) => {
         data, receiptContext.matchedAction, { scopeWarehouseIds: req.user?.warehouseIds ?? null, pdaWarehouseId: req.pda?.warehouseId ?? null })
     }
     await require('../inventory/inventory.split-receipt').assertSplitReceipt(require('../../config/db').pool, data, req.user?.warehouseIds ?? null, { ...receiptContext, isPda: Boolean(req.pda), pdaWarehouseId: req.pda?.warehouseId ?? null })
-    if (/^inventory\.batch-move(?:\.[1-9]\d*)?$/.test(String(receiptContext.matchedAction ?? '')) && data?.data?.warehouseId != null) {
-      require('../../utils/warehouseScope').assertInScope(req.user?.warehouseIds ?? null, data.data.warehouseId, '库内移库')
-    }
     if ([receiptContext.requestedAction, receiptContext.matchedAction].some(action => /^plastic_box\.(fill|repack)(?:\.[1-9]\d*)?$/.test(String(action ?? '')))) {
       await require('../plastic-boxes/plastic-boxes.receipt').assertPlasticBoxReceipt(require('../../config/db').pool, data, req.user?.warehouseIds ?? null, { ...receiptContext, isPda: Boolean(req.pda), pdaWarehouseId: req.pda?.warehouseId ?? null })
     }
@@ -121,6 +182,13 @@ const requestStatus = async (req, res, next) => {
     await require('../inbound-tasks/inbound-tasks.create-receipt').assertInboundCreateReceipt(require('../../config/db').pool, data, req.user?.warehouseIds ?? null, receiptContext)
     await require('../inbound-tasks/inbound-tasks.edit-receipt').assertInboundEditReceipt(require('../../config/db').pool, data, req.user?.warehouseIds ?? null, receiptContext)
     await require('../sale/sale.commercial-receipts').assertReceiptScope(require('../../config/db').pool,data,req.user?.warehouseIds ?? null,receiptContext)
+    // 无权访问的套单先依原单范围拒绝，不能用错绑与否区分隐藏任务。
+    await checkDocumentReceipt(req, res, data, receiptContext)
+    if (assertWorkReceipt) {
+      await assertWorkReceipt(require('../../config/db').pool, data, req.user?.warehouseIds ?? null, {
+        ...receiptContext, isPda: Boolean(req.pda), pdaWarehouseId: req.pda?.warehouseId ?? null,
+      })
+    }
     if (/^sale\.(reserve|release|ship):/.test(String(receiptContext.matchedAction ?? ''))) {
       await require('../sale/sale.ordinary-receipt').assertOrdinarySaleReceipt(require('../../config/db').pool, data, req.user?.warehouseIds ?? null, receiptContext)
     }
@@ -128,7 +196,10 @@ const requestStatus = async (req, res, next) => {
       await require('../sale/sale.ordinary-receipt').assertReserveEvent(require('../../config/db').pool, data)
     }
     if ([receiptContext.requestedAction, receiptContext.matchedAction].some(action => String(action ?? '').startsWith('disposal.dispose'))) {
-      await require('../disposal/disposal.receipt').assertDisposalReceipt(require('../../config/db').pool, data, req.user?.warehouseIds ?? null, receiptContext)
+      const scope = req.pda
+        ? require('../../utils/warehouseScope').effectiveWarehouseScope(req.user?.warehouseIds, req.pda.warehouseId ?? 0)
+        : req.user?.warehouseIds ?? null
+      await require('../disposal/disposal.receipt').assertDisposalReceipt(require('../../config/db').pool, data, scope, receiptContext)
     }
     if (receiptContext.matchedAction?.startsWith('package.')) {
       await assertPackageWorkReceipt(require('../../config/db').pool, data, receiptContext, req, res)
@@ -145,17 +216,34 @@ const requestStatus = async (req, res, next) => {
   } catch (e) { next(e) }
 }
 
+// 同时接受新版的页面路径和旧版桌面、PDA、浏览器的完整地址。
+function reportedPage(value) {
+  if (typeof value !== 'string' || !value) return ''
+  let path = value.startsWith('#/') ? value.slice(1) : value
+  if (!path.startsWith('/')) {
+    try {
+      const url = new URL(value)
+      path = url.hash.startsWith('#/') ? url.hash.slice(1) : /^https?:$/.test(url.protocol) ? url.pathname : '/'
+    } catch { return '/' }
+  }
+  const { diagnosticPath } = require('../../utils/diagnosticPath')
+  const safe = diagnosticPath({ path })
+  if (safe === '/403') return safe
+  if (safe.startsWith('/assistant/')) return '/assistant'
+  const pda = safe.match(/^\/pda(?:\/[a-z][a-z-]*)?(?:\/(?:bin|sku))?(?=\/|$)/)
+  if (pda) return pda[0]
+  return safe.match(/^\/[a-z][a-z-]*(?:\/[a-z][a-z-]*){0,2}(?=\/|$)/)?.[0].slice(0, 500) || '/'
+}
+
 /**
  * 前端错误上报（P2-12 错误追踪）：GlobalErrorBoundary 捕获 render 错误时调用。
  * 用 logger.error 记录 → 配置了 LOKI_URL 时自动进 Loki（与后端错误同一检索源）。
- * 只记一条 warn 级日志，绝不抛错影响响应。
- *
- * 加固（2026-08-22）：url 剥查询串（防 query 里的敏感参数进日志）；stack 截断+脱敏字符。
+ * 地址只保留页面位置，堆栈沿用原有截断和字符清理。
  */
 const reportError = async (req, res, next) => {
   try {
     const { message, stack, componentStack, url } = req.body || {}
-    const safeUrl = String(url || '').split('?')[0].slice(0, 500)
+    const safeUrl = reportedPage(url)
     const sanitize = s => String(s || '').replace(/[^\x20-\x7E一-龥]/g, '?').slice(0, 2000)
     logger.error('[frontend-error] ' + String(message || '未知前端错误').slice(0, 500),
       { url: safeUrl, stack: sanitize(stack), componentStack: sanitize(componentStack) },

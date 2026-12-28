@@ -143,7 +143,9 @@ async function fail(req, res, next) {
 
 async function retry(req, res, next) {
   try {
-    return successResponse(res, await svc.retry(+req.params.id, effectiveScopeOf(req)))
+    return successResponse(res, await svc.retry(+req.params.id, effectiveScopeOf(req), {
+      requestKey: extractRequestKey(req), userId: req.user?.userId ?? req.user?.id ?? null,
+    }))
   } catch (e) {
     next(e)
   }

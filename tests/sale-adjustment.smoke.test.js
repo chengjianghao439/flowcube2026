@@ -85,7 +85,7 @@ async function pickContainer(ctx, token, { taskId, itemId, container, product, q
 }
 
 // 提交改单：占库期(2/6)直调 PUT /sale/:id/adjust；执行期(3)必须走「提交改单申请 → PDA 仓库同意」两步正式链路
-async function requestAdjustment(ctx, token, saleId, newItems, extraHeaders = {}) {
+async function requestAdjustment(ctx, token, saleId, newItems, extraHeaders = {}, targetTaskId = null) {
   const detail = await ctx.http.get(`/api/sale/${saleId}`, { token })
   const order = detail.data.data
   const body = {
@@ -95,6 +95,7 @@ async function requestAdjustment(ctx, token, saleId, newItems, extraHeaders = {}
     warehouseName: order.warehouseName,
     remark: order.remark || '',
     items: newItems,
+    ...(targetTaskId == null ? {} : { targetTaskId, changeReason: '分批实物归还' }),
   }
   if (Number(order.status) !== 3 && !order.taskId) {
     return ctx.http.put(`/api/sale/${saleId}/adjust`, { token, headers: extraHeaders, json: body })
@@ -470,6 +471,92 @@ async function scenarioCrossLayerPartialPicks(log, ctx, token) {
   log.assert('改单余量完成拣货、分拣、复核、装箱和出库，实存15、有效预占及绑定归零',
     stages.every(r => r.ok) && done.quantity === 15 && done.reserved === 0 && done.ledger === 0 && done.bound === 0,
     JSON.stringify({ stages: stages.map(r => r.data?.message), done }))
+  const card = await http.get(`/api/sale/${saleId}`, { token })
+  const page = await http.get(`/api/sale?keyword=${encodeURIComponent(card.data?.data?.orderNo || '')}`, { token })
+  const listed = page.data?.data?.list?.find(row => Number(row.id) === saleId)
+  const amountsOnly = row => row?.frozenNetAmount === 30 && row.shippedNetAmount === 30 && row.unshippedNetAmount === 0
+    && !Object.hasOwn(row, '_frozenAmount') && !Object.hasOwn(row, 'source_snapshot')
+  log.assert('改单余量出库后列表、详情一致展示应计与已发30元，未发归零且不下发原始成交快照',
+    card.ok && page.ok && amountsOnly(card.data.data) && amountsOnly(listed),
+    JSON.stringify({ detailStatus: card.status, listStatus: page.status, listed: Boolean(listed) }))
+}
+
+async function scenarioSharedReservation(log, ctx, token, mode) {
+  log.section(`同仓同品分批预占：${mode}`)
+  const { pool, http, warehouse, location } = ctx
+  const product = { code: randomRef('ADJ-H'), name: '分批实物归还', unit: '个' }
+  const [created] = await pool.query('INSERT INTO product_items (code,name,unit,sale_price_a) VALUES (?,?,?,10)', [product.code, product.name, product.unit])
+  product.id = Number(created.insertId)
+  const seed = qty => seedActiveContainer(pool, { product, warehouse, qty, locationId: location.id })
+  const first = await seed(4)
+  const second = await seed(2)
+  const sale = await createSaleOrder(http, token, { customer: ctx.customer, warehouse, product, quantity: 6 })
+  const saleId = Number(sale.data.data.id)
+  const base = `/api/sale/${saleId}`
+  const must = response => {
+    if (!response.ok) throw new Error(`分批归还夹具失败 ${response.status} ${response.data?.code || ''}`)
+    return response.data.data
+  }
+  must(await http.post(base + '/reserve', { token }))
+  const [line] = await dbQuery(pool, 'SELECT id FROM sale_order_items WHERE order_id=?', [saleId])
+  async function dispatch(qty, container) {
+    must(await http.post(base + '/ship', { token, json: { items: [{ id: Number(line.id), qty }] } }))
+    const [task] = await dbQuery(pool, 'SELECT task_id FROM sale_orders WHERE id=?', [saleId])
+    const taskId = Number(task.task_id)
+    const [item] = await dbQuery(pool, 'SELECT id FROM warehouse_task_items WHERE task_id=?', [taskId])
+    if (container) await pickContainer(ctx, token, { taskId, itemId: Number(item.id), container, product, qty })
+    return taskId
+  }
+  const both = mode === '两批均待归还'
+  const sibling = mode === '另有未派预占' ? null : await dispatch(2, both ? second : null)
+  const target = await dispatch(4, first)
+  async function adjust(taskId, qty) {
+    const adj = must(await requestAdjustment(ctx, token, saleId, itemsFrom(product, qty), {}, taskId))
+    const detail = must(await http.get(`/api/warehouse-tasks/adjustments/${adj.adjustmentId}`, { token }))
+    const ret = detail.items[0].containerReturns[0]
+    const headers = ctx.pdaHeaders({ 'X-Request-Key': randomRef('confirm-return') })
+    return () => http.post(`/api/warehouse-tasks/adjustments/container-returns/${ret.id}/confirm`,
+      { token, headers, json: { targetLocationId: Number(location.id) } })
+  }
+  const confirm = await adjust(target, 3)
+  const confirmOther = both ? await adjust(sibling, 1) : null
+  const snapshot = async () => {
+    const [s] = await dbQuery(pool, `SELECT i.quantity, i.reserved_qty, i.dispatched_qty, s.reserved,
+      (SELECT COALESCE(SUM(qty),0) FROM stock_reservations WHERE ref_id=i.order_id AND ref_type='sale_order' AND status=1) AS ledger,
+      (SELECT COUNT(*) FROM warehouse_tasks WHERE sale_order_id=i.order_id AND adjustment_requested_at IS NOT NULL) AS waiting,
+      (SELECT COUNT(*) FROM inventory_containers WHERE product_id=i.product_id AND locked_by_task_id=?) AS locked,
+      (SELECT picked_qty FROM warehouse_task_items WHERE task_id=? AND product_id=i.product_id) AS picked
+      FROM sale_order_items i JOIN inventory_stock s ON s.product_id=i.product_id AND s.warehouse_id=i.warehouse_id WHERE i.id=?`, [target, target, line.id])
+    return Object.fromEntries(Object.entries(s).map(([k, v]) => [k, Number(v)]))
+  }
+  const agrees = (s, n) => s.reserved_qty === n && s.ledger === n && s.reserved === n
+  const pending = await snapshot()
+  log.assert('归还前原预占不减，任务与占用可核对', agrees(pending, 6) && pending.waiting === (both ? 2 : 1)
+    && pending.locked === 2 && pending.picked === 4, JSON.stringify(pending))
+  // 模拟旧单缺失一件累计预占的矛盾，恢复夹具前不得解锁、清队列或部分释放。
+  await pool.query('UPDATE sale_order_items SET reserved_qty=5 WHERE id=?', [line.id])
+  try {
+    const denied = await confirm()
+    const s = await snapshot()
+    log.assert('预占证据不符时完整回滚，不吞掉另一份预占',
+      denied.status === 409 && denied.data.code === 'ADJUSTMENT_RETURN_RESERVATION_MISMATCH'
+      && JSON.stringify(s) === JSON.stringify({ ...pending, reserved_qty: 5 }), JSON.stringify(s))
+  } finally {
+    await pool.query('UPDATE sale_order_items SET reserved_qty=6 WHERE id=?', [line.id])
+  }
+  const response = await confirm()
+  const state = await snapshot()
+  log.assert('只释放本任务一件，保留另一份预占和锁，重放不重复释放',
+    response.ok && response.data.data.finalized && agrees(state, 5) && state.picked === 3 && state.locked === 1
+    && state.waiting === (both ? 1 : 0) && state.quantity === (both ? 4 : 5) && state.dispatched_qty === (both ? 4 : sibling ? 5 : 3)
+    && (await confirm()).ok && JSON.stringify(state) === JSON.stringify(await snapshot()),
+    JSON.stringify({ status: response.status, code: response.data.code, state }))
+  if (confirmOther) {
+    const next = await confirmOther()
+    const final = await snapshot()
+    log.assert('另一任务也能单独完成归还且没有额外释放',
+      next.ok && agrees(final, 4) && final.waiting === 0 && final.locked === 1 && final.picked === 3, JSON.stringify(final))
+  }
 }
 
 async function scenarioLegacyPendingReservation(log, ctx, token, extra) {
@@ -942,6 +1029,7 @@ async function scenarioIntegrity(log, ctx, token) {
   log.assert('同仓多任务禁止执行期改单', multi.status === 409, JSON.stringify(multi.data))
   const [sum] = await dbQuery(ctx.pool, 'SELECT SUM(required_qty) AS qty FROM warehouse_task_items WHERE task_id IN (SELECT id FROM warehouse_tasks WHERE sale_order_id=?)', [splitId])
   log.assert('拒绝改单后任务合计仍为10', Number(sum.qty) === 10, JSON.stringify(sum))
+  await scenarioTargetTaskApproval(log, ctx, token, splitId, id)
 
   const creditId = await create()
   const [creditRow] = await dbQuery(ctx.pool, 'SELECT id FROM sale_order_items WHERE order_id=?', [creditId])
@@ -959,6 +1047,74 @@ async function scenarioIntegrity(log, ctx, token) {
   } finally {
     await ctx.pool.query('UPDATE sale_customers SET credit_limit=NULL WHERE id=?', [ctx.customer.id])
   }
+}
+
+async function scenarioTargetTaskApproval(log, ctx, token, saleId, otherSaleId) {
+  const [target] = await dbQuery(ctx.pool,
+    `SELECT wt.id FROM warehouse_tasks wt JOIN warehouse_task_items wti ON wti.task_id = wt.id
+      WHERE wt.sale_order_id = ? AND wti.required_qty = 4`, [saleId])
+  const targetTaskId = Number(target.id)
+  const base = `/api/sale/${saleId}/adjustment-requests`
+  const submit = qty => ctx.http.post(base, {
+    token, headers: { 'X-Request-Key': randomRef('task-create') },
+    json: {
+      customerId: Number(ctx.customer.id), customerName: ctx.customer.name,
+      warehouseId: Number(ctx.warehouse.id), warehouseName: ctx.warehouse.name,
+      targetTaskId, items: itemsFrom(ctx.product, qty), changeReason: '只调整四件的子任务',
+    },
+  })
+  const report = reqId => ctx.http.post(`/api/warehouse-tasks/adjustment-requests/${reqId}/report-intercept`, {
+    token, headers: ctx.pdaHeaders({ 'X-Request-Key': randomRef('task-report') }), json: { interceptable: true },
+  })
+  const confirm = (reqId, key) => ctx.http.post(`${base}/${reqId}/confirm`, {
+    token, headers: { 'X-Request-Key': key }, json: {},
+  })
+  const unchanged = await submit(4)
+  log.assert('分批订单只比较目标任务，4→4 无需申请', unchanged.data?.code === 'SALE_ADJUSTMENT_NO_CHANGES', JSON.stringify(unchanged.data))
+
+  const first = await submit(5)
+  const firstId = Number(first.data?.data?.id)
+  const diff = first.data?.data?.diffSnapshot
+  log.assert('4+6 单独增加第一批，申请显示 4→5，整单 100→110',
+    first.ok && diff?.oldTotal === 100 && diff?.newTotal === 110 && diff?.items?.length === 1
+    && diff.items[0].oldQty === 4 && diff.items[0].newQty === 5 && diff.items[0].delta === 1,
+    JSON.stringify(first.data))
+  if (!first.ok) return
+  // 还原修复前已经写入的反向差异，确认时必须整笔回滚并允许撤回。
+  await ctx.pool.query(
+    'UPDATE sale_order_adjustment_requests SET diff_snapshot_json=? WHERE id=? AND sale_order_id=?',
+    [JSON.stringify({ ...diff, newTotal: 50, items: [{ ...diff.items[0], oldQty: 10, delta: -5, changeType: 'decrease' }] }), firstId, saleId],
+  )
+  log.assert('现场只回报截停，不直接变更订单', (await report(firstId)).ok)
+  const stale = await confirm(firstId, randomRef('task-stale'))
+  const [frozen] = await dbQuery(ctx.pool,
+    `SELECT r.status, wt.adjustment_requested_at, so.total_amount FROM sale_order_adjustment_requests r
+       JOIN warehouse_tasks wt ON wt.id = r.warehouse_task_id JOIN sale_orders so ON so.id = r.sale_order_id WHERE r.id=?`, [firstId])
+  log.assert('旧减量申请不能实际增量，原申请与挂起状态保留',
+    stale.status === 409 && stale.data?.code === 'SALE_ADJUSTMENT_SNAPSHOT_CHANGED'
+    && Number(frozen.status) === 5 && frozen.adjustment_requested_at && Number(frozen.total_amount) === 100, JSON.stringify(stale.data))
+  const cancelKey = randomRef('task-cancel')
+  const cancel = id => ctx.http.post(`/api/sale/${id}/adjustment-requests/${firstId}/cancel`, {
+    token, headers: { 'X-Request-Key': cancelKey }, json: {},
+  })
+  log.assert('原单撤回后可重复查询同键回执', (await cancel(saleId)).ok && (await cancel(saleId)).ok)
+  log.assert('其他销售单不能使用本次撤回回执', (await cancel(otherSaleId)).status === 404)
+
+  const second = await submit(5)
+  const secondId = Number(second.data?.data?.id)
+  log.assert('重新申请后可重新核查', second.ok && (await report(secondId)).ok)
+  const key = randomRef('task-confirm')
+  const result = await confirm(secondId, key)
+  const replay = await confirm(secondId, key)
+  log.assert('有效申请只生效一次，原确认回执可重放', result.ok && replay.ok && replay.data?.data?.id === secondId, JSON.stringify(result.data))
+  const [final] = await dbQuery(ctx.pool,
+    `SELECT so.total_amount, soi.quantity, soi.dispatched_qty, soi.reserved_qty, (
+        SELECT SUM(wti.required_qty) FROM warehouse_task_items wti JOIN warehouse_tasks wt ON wt.id = wti.task_id
+        WHERE wt.sale_order_id = so.id
+      ) AS required_qty FROM sale_orders so JOIN sale_order_items soi ON soi.order_id = so.id WHERE so.id=?`, [saleId])
+  log.assert('两批改单后的整单金额 110，数量、已派、预占和任务合计均为 11',
+    Number(final.total_amount) === 110 && [final.quantity, final.dispatched_qty, final.reserved_qty, final.required_qty].every(qty => Number(qty) === 11),
+    JSON.stringify(final))
 }
 
 // ── 场景 0：执行期改单必须经 PDA 仓库同意（防绕过 + 挂起 + 拒绝恢复 + 撤回恢复） ──
@@ -1081,6 +1237,9 @@ async function main() {
     await scenarioSaleReturnQualifiedQty(log, ctx, token)
     await scenarioDiscountGuard(log, ctx, token)
     await scenarioIntegrity(log, ctx, token)
+    for (const mode of ['另有未派预占', '另有活动任务', '两批均待归还']) {
+      await scenarioSharedReservation(log, ctx, token, mode)
+    }
   } catch (error) {
     log.assert('销售改单烟雾测试无未捕获异常', false, error?.stack || error?.message || String(error))
   } finally {

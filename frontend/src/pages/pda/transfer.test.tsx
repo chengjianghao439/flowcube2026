@@ -60,6 +60,39 @@ test.each(['In', 'Out'])('scan%s keeps ambiguous container state pending and que
 })
 
 
+test('到货差异展开和收起保留触控尺寸，表单控件可识别且空原因不可提交', async () => {
+  state.record = {}
+  const original = state.order
+  const withRemainder = { ...original, inTransitContainers: [{ barcode: 'T31', qty: 5 }] }
+  state.order = withRemainder
+  try {
+    await act(async () => root.render(
+      <QueryClientProvider client={qc}><MemoryRouter initialEntries={['/transfer/31']}>
+        <Routes><Route path="/transfer/:id" element={<TransferIn />} /></Routes>
+      </MemoryRouter></QueryClientProvider>
+    ))
+    const toggle = Array.from(host.querySelectorAll('button')).find(b => b.textContent === '登记差异')!
+    expect(toggle.classList.contains('min-h-11')).toBe(true)
+    expect(toggle.getAttribute('aria-expanded')).toBe('false')
+    await act(async () => toggle.click())
+    expect(toggle.textContent).toBe('收起')
+    expect(toggle.getAttribute('aria-expanded')).toBe('true')
+    const form = document.getElementById(toggle.getAttribute('aria-controls')!)!
+    expect(form.textContent).toContain('T31')
+    expect(form.querySelector('select[aria-label="责任仓库"]')?.classList.contains('min-h-11')).toBe(true)
+    expect(form.querySelector<HTMLTextAreaElement>('textarea[aria-label="差异原因"]')?.required).toBe(true)
+    const submit = form.querySelector('button')!
+    expect(submit.classList.contains('min-h-11')).toBe(true)
+    expect(submit.disabled).toBe(true)
+    await act(async () => toggle.click())
+    expect(toggle.getAttribute('aria-expanded')).toBe('false')
+    expect(form.isConnected).toBe(false)
+    expect(state.remove).not.toHaveBeenCalled()
+  } finally {
+    state.order = original
+  }
+})
+
 function LocationProbe() { return <span data-testid="location">{useLocation().pathname}</span> }
 function listOrder(status: TransferOrder['status'], quantities: Array<[number, number]>): TransferOrder {
   return { id: 31, orderNo: 'TR31', status, statusName: '测试状态', fromWarehouseId: 1, fromWarehouseName: '源仓', toWarehouseId: 2, toWarehouseName: '目标仓', operatorName: '测试', createdAt: '2026-09-05',
@@ -72,6 +105,16 @@ async function renderList(order: TransferOrder) {
 }
 const outboundButtons = () => Array.from(host.querySelectorAll('button')).filter(b => b.textContent?.includes('去出库'))
 const inboundButtons = () => Array.from(host.querySelectorAll('button')).filter(b => b.textContent?.includes('去入库'))
+
+test.each([1, 2] as const)('到货差异阶段 %s 仍能打开源仓进度，但不引导继续出库', async discrepancyStatus => {
+  await renderList({ ...listOrder(3, [[10, 5]]), discrepancyStatus })
+  expect(host.textContent).toContain('暂停出库')
+  expect(outboundButtons()).toHaveLength(0)
+  const progress = Array.from(host.querySelectorAll('button')).find(b => b.textContent?.includes('查看调出进度'))
+  expect(progress).toBeTruthy()
+  await act(async () => progress!.click())
+  expect(host.querySelector('[data-testid="location"]')?.textContent).toBe('/pda/transfer-out/31')
+})
 
 test('调拨只读账号仍可查看两仓进度，操作不写成去出库或去入库', async () => {
   useAuthStore.getState().login('synthetic', null, { id: 8, roleId: 9, permissions: ['pda.warehouse.execute', 'transfer.order.view'] } as User)

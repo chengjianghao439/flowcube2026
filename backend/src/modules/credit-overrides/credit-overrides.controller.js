@@ -8,8 +8,7 @@ const op = req => getOperatorFromRequest(req)
 const list = async (req, res, next) => {
   try {
     return successResponse(res, await svc.findAll({
-      page: +req.query.page || 1,
-      pageSize: +req.query.pageSize || 20,
+      ...require('../../utils/pagination').listPagination(req.query),
       status: req.query.status || '',
       keyword: req.query.keyword || '',
       saleOrderId: req.query.saleOrderId || '',

@@ -171,3 +171,207 @@ test('快照迁移预检拒绝生成列，并在两种反斜杠模式下保留�
     } finally { await conn.end() }
   }
 })
+
+test('手工账款与其他出库的往来引用可保留历史有符号数和大编号', async () => {
+  const mysql = require('../backend/node_modules/mysql2/promise')
+  const conn = await mysql.createConnection({ ...validateTestEnvironment(), multipleStatements: true })
+  const suffix = require('node:crypto').randomBytes(5).toString('hex')
+  const tables = ['payment_records', 'stock_outbound_order_items']
+  const names = tables.map(table => table + '_' + suffix)
+  const created = []
+  try {
+    const [columns] = await conn.query(
+      `SELECT TABLE_NAME t,COLUMN_NAME c,COLUMN_TYPE ty,IS_NULLABLE n,COLUMN_DEFAULT d,COLUMN_COMMENT note
+         FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE()
+          AND (TABLE_NAME,COLUMN_NAME) IN (('payment_records','party_id'),('stock_outbound_order_items','supplier_id'))
+        ORDER BY TABLE_NAME`)
+    assert.deepEqual(columns.map(r => [r.t, r.c, r.ty, r.n, r.d, r.note]), [
+      [tables[0], 'party_id', 'bigint', 'YES', null, '往来单位 ID（供应商/客户）'],
+      [tables[1], 'supplier_id', 'bigint', 'YES', null, ''],
+    ])
+    const sql = require('node:fs').readFileSync(path.resolve(__dirname, '../backend/src/database/360_party_link_capacity.sql'), 'utf8')
+    const fixture = sql.replace(/\bpayment_records\b/g, names[0]).replace(/\bstock_outbound_order_items\b/g, names[1])
+    assert.doesNotMatch(fixture, /\b(payment_records|stock_outbound_order_items)\b/)
+    await conn.query("CREATE TABLE ?? (id INT PRIMARY KEY, type INT, party_id INT NULL COMMENT '往来单位 ID（供应商/客户）', KEY idx_payment_records_party(type,party_id)) ENGINE=InnoDB", [names[0]])
+    created.push(names[0])
+    await conn.query("CREATE TABLE ?? (id INT PRIMARY KEY, supplier_id INT NULL COMMENT '自定义') ENGINE=InnoDB", [names[1]])
+    created.push(names[1])
+    const [pay, draft] = names
+    await conn.query('INSERT INTO ?? VALUES (1,1,NULL),(2,1,-2147483648),(3,2,2147483647)', [pay])
+    await conn.query('INSERT INTO ?? VALUES (1,NULL),(2,-2147483648),(3,2147483647)', [draft])
+    const shape = async () => {
+      const [rows] = await conn.query(
+        "SELECT COLUMN_TYPE ty FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN (?) AND COLUMN_NAME IN ('party_id','supplier_id') ORDER BY TABLE_NAME", [names])
+      return rows.map(r => r.ty)
+    }
+    await assert.rejects(conn.query(fixture), /__flowcube_check_party_link_columns_before_widening__/)
+    assert.deepEqual(await shape(), ['int', 'int'])
+    await conn.query('ALTER TABLE ?? MODIFY supplier_id INT NULL DEFAULT NULL', [draft])
+    await conn.query(fixture)
+    await conn.query('INSERT INTO ?? VALUES (4,1,2147483648)', [pay])
+    await conn.query('INSERT INTO ?? VALUES (4,2147483648)', [draft])
+    await conn.query(fixture)
+    assert.deepEqual(await shape(), ['bigint', 'bigint'])
+    for (const [table, column] of [[pay, 'party_id'], [draft, 'supplier_id']]) {
+      const [values] = await conn.query('SELECT ?? AS v FROM ?? ORDER BY id', [column, table])
+      assert.deepEqual(values.map(row => row.v), [null, -2147483648, 2147483647, 2147483648])
+    }
+  } finally {
+    try {
+      for (const table of created) await conn.query('DROP TABLE ??', [table])
+    } finally { await conn.end() }
+  }
+})
+
+test('分仓价格来源只新增可空 JSON，不回填旧行，遇到同名异义字段应停止', async () => {
+  const mysql = require('../backend/node_modules/mysql2/promise')
+  const conn = await mysql.createConnection({ ...validateTestEnvironment(), multipleStatements: true })
+  const name = 'sale_order_items_' + require('node:crypto').randomBytes(5).toString('hex')
+  let created = false
+  try {
+    const note = '分仓前非直接报价的原录入依据，仅供历史价排除'
+    const shape = async table => {
+      const [rows] = await conn.query(
+        `SELECT DATA_TYPE ty,IS_NULLABLE n,COLUMN_DEFAULT d,COLUMN_COMMENT note,EXTRA e
+           FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=? AND COLUMN_NAME='split_price_origin'`,
+        [table])
+      return rows
+    }
+    const expected = [{ ty: 'json', n: 'YES', d: null, note, e: '' }]
+    assert.deepEqual(await shape('sale_order_items'), expected)
+    const migration = require('node:fs').readFileSync(path.resolve(__dirname, '../backend/src/database/361_sale_item_split_price_origin.sql'), 'utf8')
+    const fixture = migration.replace(/\bsale_order_items\b/g, name)
+    assert.doesNotMatch(fixture, /\bsale_order_items\b/)
+    await conn.query('CREATE TABLE ?? (id INT PRIMARY KEY, amount DECIMAL(10,2)) ENGINE=InnoDB', [name])
+    created = true
+    await conn.query('INSERT INTO ?? VALUES (1, 12.34)', [name])
+    await conn.query(fixture)
+    assert.deepEqual(await shape(name), expected)
+    await conn.query(`INSERT INTO ?? VALUES (2, 15.00, JSON_OBJECT('sourceItemId', 1))`, [name])
+    await conn.query(fixture)
+    const [rows] = await conn.query(`SELECT id, amount, split_price_origin->>'$.sourceItemId' sourceId FROM ?? ORDER BY id`, [name])
+    assert.deepEqual(rows.map(r => [r.id, Number(r.amount), r.sourceId]), [[1, 12.34, null], [2, 15, '1']])
+    await conn.query("ALTER TABLE ?? MODIFY split_price_origin JSON NULL COMMENT '自定义用途'", [name])
+    await assert.rejects(conn.query(fixture), /__flowcube_check_sale_split_price_origin__/)
+    assert.equal((await shape(name))[0].note, '自定义用途')
+  } finally {
+    try {
+      if (created) await conn.query('DROP TABLE ??', [name])
+    } finally { await conn.end() }
+  }
+})
+
+test('共用请求回执容纳 128 字符并保留完整键、动作和人员唯一索引', async () => {
+  const mysql = require('../backend/node_modules/mysql2/promise')
+  const conn = await mysql.createConnection(validateTestEnvironment())
+  try {
+    const [[col]] = await conn.query(
+      `SELECT CHARACTER_MAXIMUM_LENGTH n, COLLATION_NAME collationName, IS_NULLABLE nullable
+         FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE()
+          AND TABLE_NAME='operation_requests' AND COLUMN_NAME='request_key'`)
+    assert.ok(Number(col.n) >= 128)
+    assert.equal(col.collationName, 'utf8mb4_unicode_ci')
+    assert.equal(col.nullable, 'NO')
+    const [idx] = await conn.query(
+      `SELECT COLUMN_NAME c, SUB_PART prefix, NON_UNIQUE nu, IS_VISIBLE visible
+         FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=DATABASE()
+          AND TABLE_NAME='operation_requests' AND INDEX_NAME='uk_operation_requests_key' ORDER BY SEQ_IN_INDEX`)
+    assert.deepEqual(idx.map(row => [row.c, row.prefix, Number(row.nu), row.visible]),
+      ['request_key', 'action', 'user_id'].map(c => [c, null, 0, 'YES']))
+  } finally { await conn.end() }
+})
+
+test('期初与其他出库四处仓库和商品引用一起预检，原值、注释和批次商品唯一性保留', async () => {
+  const mysql = require('../backend/node_modules/mysql2/promise')
+  const conn = await mysql.createConnection({ ...validateTestEnvironment(), multipleStatements: true })
+  const suffix = require('node:crypto').randomBytes(5).toString('hex')
+  const tables = ['stock_init_batches', 'stock_init_items', 'stock_outbound_orders', 'stock_outbound_order_items']
+  const names = tables.map(table => table + '_' + suffix)
+  const columns = ['warehouse_id', 'product_id', 'warehouse_id', 'product_id']
+  const notes = ['所属仓库 ID', '', '出库仓库 ID', '']
+  const created = []
+  const shape = async (list, type) => {
+    const [rows] = await conn.query(
+      `SELECT TABLE_NAME t, COLUMN_NAME c, COLUMN_TYPE ty, IS_NULLABLE n, COLUMN_DEFAULT d, COLUMN_COMMENT note
+         FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE()
+          AND TABLE_NAME IN (?) AND COLUMN_NAME IN ('product_id','warehouse_id') ORDER BY FIELD(TABLE_NAME, ?)`, [list, list])
+    assert.deepEqual(rows.map(r => [r.t, r.c, r.ty, r.n, r.d, r.note]),
+      list.map((name, i) => [name, columns[i], type, 'NO', null, notes[i]]))
+    const [idx] = await conn.query(
+      `SELECT COLUMN_NAME c, NON_UNIQUE nu, SUB_PART prefix, IS_VISIBLE visible
+         FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?
+          AND INDEX_NAME='uk_sii_batch_product' ORDER BY SEQ_IN_INDEX`, [list[1]])
+    assert.deepEqual(idx.map(r => [r.c, Number(r.nu), r.prefix, r.visible]),
+      [['batch_id', 0, null, 'YES'], ['product_id', 0, null, 'YES']])
+  }
+  try {
+    await shape(tables, 'bigint')
+    const migration = require('node:fs').readFileSync(path.resolve(__dirname, '../backend/src/database/363_stock_reference_id_capacity.sql'), 'utf8')
+    const fixture = migration.replace(/\b(stock_init_batches|stock_init_items|stock_outbound_orders|stock_outbound_order_items)\b/g, t => names[tables.indexOf(t)])
+    assert.doesNotMatch(fixture, /\b(stock_init_batches|stock_init_items|stock_outbound_orders|stock_outbound_order_items)\b/)
+    for (const [i, table] of names.entries()) {
+      const unique = i === 1 ? ', UNIQUE KEY uk_sii_batch_product (batch_id,product_id)' : ''
+      await conn.query(`CREATE TABLE ?? (batch_id INT NOT NULL, ?? INT NOT NULL COMMENT ?${unique}) ENGINE=InnoDB`,
+        [table, columns[i], notes[i]])
+      created.push(table)
+      await conn.query('INSERT INTO ?? VALUES (1,-2147483648),(1,2147483647)', [table])
+    }
+    await conn.query("ALTER TABLE ?? MODIFY product_id INT NOT NULL COMMENT '其他用途'", [names[3]])
+    await assert.rejects(conn.query(fixture), /__flowcube_check_stock_link_columns_before_widening__/)
+    await conn.query('ALTER TABLE ?? MODIFY product_id INT NOT NULL', [names[3]])
+    await shape(names, 'int')
+    await conn.query(fixture)
+    for (const table of names) await conn.query('INSERT INTO ?? VALUES (1,2147483648)', [table])
+    await conn.query(fixture)
+    await shape(names, 'bigint')
+    await assert.rejects(conn.query('INSERT INTO ?? VALUES (1,2147483648)', [names[1]]), { code: 'ER_DUP_ENTRY' })
+    for (const [i, table] of names.entries()) {
+      const [rows] = await conn.query('SELECT ?? AS v FROM ?? ORDER BY v', [columns[i], table])
+      assert.deepEqual(rows.map(row => row.v), [-2147483648, 2147483647, 2147483648])
+    }
+  } finally {
+    try {
+      for (const table of created) await conn.query('DROP TABLE ??', [table])
+    } finally { await conn.end() }
+  }
+})
+
+test('364 只删除完全重复的时间索引，重跑不变，异常结构原样保留', async () => {
+  const conn = await require('../backend/node_modules/mysql2/promise').createConnection({
+    ...validateTestEnvironment(), multipleStatements: true,
+  })
+  const table = 'event_time_' + require('node:crypto').randomBytes(6).toString('hex')
+  const sql = require('node:fs').readFileSync(path.resolve(__dirname, '../backend/src/database/364_warehouse_event_created_index.sql'), 'utf8')
+  const fixture = sql.replaceAll('warehouse_task_events', table)
+  const indexes = async tbl => {
+    const [rows] = await conn.query(
+      'SELECT INDEX_NAME idx, COLUMN_NAME col, NON_UNIQUE nu, IS_VISIBLE vis, COLLATION dir FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=? AND INDEX_NAME IN (?,?) ORDER BY INDEX_NAME, SEQ_IN_INDEX',
+      [tbl, 'idx_created_at', 'idx_wt_events_created_at'])
+    return rows.map(row => [row.idx, row.col, Number(row.nu), row.vis, row.dir])
+  }
+  const wanted = [['idx_created_at', 'created_at', 1, 'YES', 'A']]
+  let created = false
+  try {
+    assert.deepEqual(await indexes('warehouse_task_events'), wanted)
+    await conn.query('CREATE TABLE ?? (id INT PRIMARY KEY, created_at DATETIME NOT NULL, INDEX idx_created_at(created_at)) ENGINE=InnoDB', [table])
+    created = true
+    await conn.query("INSERT INTO ?? VALUES (1,'2026-01-01'),(2,'2026-01-01')", [table])
+    for (const definition of ['(created_at,id)', '(created_at DESC)', '(id)', "(created_at) COMMENT 'local'", '(created_at) INVISIBLE']) {
+      await conn.query('ALTER TABLE ?? ADD INDEX idx_wt_events_created_at ' + definition, [table])
+      const original = await indexes(table)
+      await assert.rejects(conn.query(fixture), /__warehouse_event_time_index_shape_364__/)
+      assert.deepEqual(await indexes(table), original)
+      await conn.query('ALTER TABLE ?? DROP INDEX idx_wt_events_created_at', [table])
+    }
+    await conn.query('ALTER TABLE ?? DROP INDEX idx_created_at, ADD INDEX idx_wt_events_created_at(created_at)', [table])
+    await assert.rejects(conn.query(fixture), /__warehouse_event_time_index_shape_364__/)
+    await conn.query('ALTER TABLE ?? ADD INDEX idx_created_at(created_at)', [table])
+    await conn.query(fixture)
+    await conn.query(fixture)
+    assert.deepEqual(await indexes(table), wanted)
+    const [rows] = await conn.query('SELECT id FROM ?? FORCE INDEX(idx_created_at) ORDER BY created_at,id', [table])
+    assert.deepEqual(rows.map(row => row.id), [1, 2])
+  } finally {
+    try { if (created) await conn.query('DROP TABLE ??', [table]) } finally { await conn.end() }
+  }
+})

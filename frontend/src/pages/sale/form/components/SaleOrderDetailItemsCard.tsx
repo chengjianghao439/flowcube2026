@@ -4,7 +4,7 @@ import DataTable from '@/components/shared/DataTable'
 import { SectionCard } from '@/components/shared/SectionCard'
 import { money, qty, unitPrice } from '@/lib/format'
 import { cn } from '@/lib/utils'
-import { commercialUnit } from '@/lib/saleCommercialDisplay'
+import { commercialUnit, hasFrozenSaleAmount, saleOrderNetAmount, saleOrderShipmentAmounts } from '@/lib/saleCommercialDisplay'
 import { CommercialItemIdentity } from '../../commercial/CommercialItemIdentity'
 import { componentDisplayQuantity, SALE_KIT_TABLE_CLASSES } from '../../commercial/commercialPresentation'
 import { commercialWarehouseName } from '../../commercial/warehouseName'
@@ -26,7 +26,6 @@ export interface SaleOrderDetailItemsCardProps {
 export function SaleOrderDetailItemsCard({ order }: SaleOrderDetailItemsCardProps) {
   const isCommercial = order.commercialModel === 'kit-v1' || Boolean(order.commercialGroups?.length)
   const discountAmount = Number(order.discountAmount ?? 0)
-  const netTotal = Math.max(0, Number(order.totalAmount) - discountAmount)
 
   if (isCommercial) {
     const groups = order.commercialGroups ?? []
@@ -142,13 +141,15 @@ export function SaleOrderDetailItemsCard({ order }: SaleOrderDetailItemsCardProp
           <div className="desktop-order-total flex flex-wrap items-center justify-end gap-x-6 gap-y-2 border-t px-4 py-3 text-sm">
             <span className="mr-auto tabular-nums"><span className="text-muted-foreground">明细</span> {groups.length} 行</span>
             <span className="tabular-nums"><span className="mr-2 text-muted-foreground">折扣金额</span>{discountAmount > 0 ? money(-discountAmount) : money(0)}</span>
-            <strong className="tabular-nums"><span className="mr-2 font-normal">订单金额</span>{money(netTotal)}</strong>
+            <strong className="tabular-nums"><span className="mr-2 font-normal">订单金额</span>{money(Math.max(0, Number(order.totalAmount) - discountAmount))}</strong>
           </div>
         </div>
       </SectionCard>
     )
   }
 
+  const frozen = hasFrozenSaleAmount(order)
+  const shipment = saleOrderShipmentAmounts(order)
   const ordinaryColumns: TableColumn<SaleOrderItem>[] = [
     {
       key: 'productName',
@@ -248,8 +249,17 @@ export function SaleOrderDetailItemsCard({ order }: SaleOrderDetailItemsCardProp
         </TableScrollArea>
         <div className="desktop-order-total flex flex-wrap items-center justify-end gap-x-6 gap-y-2 border-t px-4 py-3 text-sm">
           <span className="mr-auto tabular-nums"><span className="text-muted-foreground">明细</span> {order.items?.length ?? 0} 行</span>
-          <span className="tabular-nums"><span className="mr-2 text-muted-foreground">折扣金额</span>{discountAmount > 0 ? money(-discountAmount) : money(0)}</span>
-          <strong className="tabular-nums"><span className="mr-2 font-normal">订单金额</span>{money(netTotal)}</strong>
+          {frozen ? <>
+            <span className="tabular-nums"><span className="mr-2 text-muted-foreground">商品金额</span>{money(order.totalAmount)}</span>
+            <span className="tabular-nums"><span className="mr-2 text-muted-foreground">原折扣</span>{money(order.discountAmount ?? 0)}</span>
+            {shipment && <>
+              <span className="tabular-nums"><span className="mr-2 text-muted-foreground">已发净额</span>{money(shipment.shipped)}</span>
+              <span className="tabular-nums"><span className="mr-2 text-muted-foreground">未发净额</span>{money(shipment.unshipped)}</span>
+            </>}
+          </> : (
+            <span className="tabular-nums"><span className="mr-2 text-muted-foreground">折扣金额</span>{Number(order.discountAmount ?? 0) > 0 ? money(-Number(order.discountAmount)) : money(0)}</span>
+          )}
+          <strong className="tabular-nums"><span className="mr-2 font-normal">{frozen ? '成交净额' : '订单金额'}</span>{money(saleOrderNetAmount(order))}</strong>
         </div>
       </div>
     </SectionCard>

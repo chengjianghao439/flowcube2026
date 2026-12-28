@@ -6,7 +6,7 @@ const { assertQtyPrecision, assertQtyScale, assertQtyPrecisionWith } = require('
 const { round8, roundQty } = require('../../utils/unitConversion')
 const { loadVersions, disabledReasons, definitionView } = require('../kits/kits.service')
 const { assertPrice, assertPositiveQty, amountFromPriceQuantity, allocateCents } = require('../kits/kits.composition')
-const { normalizeFixedSaleItems } = require('./sale.shipping-quantity')
+const { normalizeFixedSaleItems, sameSplitPrice } = require('./sale.shipping-quantity')
 const { projectCommercialCumulative } = require('./sale.commercial-money.math')
 function identity(input) {
   const { quantity, remark, ...rest } = input
@@ -130,6 +130,11 @@ async function resolve(conn, { customerId, warehouseId, commercialGroups, scopeW
     const components = g.kind === 'kit' ? g.version.components : [{ productId: Number(g.productId), baseQty: 1, sortNo: 0, referencePrice: g.referencePrice, amountWeight: '1.000000' }]
     const amounts = g.kind === 'kit' ? allocateCents(gross, components) : [gross]
     const group = { lineKey: g.lineKey, kind: g.kind, warehouseId: g.warehouseId, kitVersionId: g.kitVersionId || null, kitCode: g.master?.code || null, kitName: g.master?.name || null, originalQty: entry?.quantity ?? g.quantity, targetQty: entry?.quantity ?? g.quantity, unitPrice: entry?.unitPrice ?? g.price, priceSource: g.priceSource || (g.kind === 'kit' ? 'kit_default' : 'default'), grossAmount: gross, metadata: { quantityPolicies: Object.fromEntries(components.map(c => [c.productId, products.get(c.productId).allow_decimal_qty == null || Number(products.get(c.productId).allow_decimal_qty) === 1 ? 1 : 0])), quote:{referenceUnitPrice:g.referencePrice,resolvedPriceSource:g.resolvedPriceSource,resolvedPriceLevel:g.resolvedPriceLevel,priceListId:g.priceListId},...(g.kind==='kit'?{kitUnit:g.master.unit||'套',kitIdentity:{spec:g.master.spec||'',color:g.master.color||'',articleNumber:g.master.article_number||''}}:{}),referenceSnapshotAt:g.version?.referenceSnapshotAt ?? null,versionCreatedAt:g.version?.createdAt ?? null,referenceBasisExplanation:g.version?.referenceBasisExplanation ?? null,priceCustomerId:Number(customerId), input: fresh.find(f => f.lineKey === g.lineKey), entry: entry ? { entryUnit: entry.entryUnit, entryQty: entry.entryQty, conversionRate: entry.conversionRate, entryUnitPrice: entry.entryUnitPrice } : null }, components: components.map((c,n) => { const p = products.get(c.productId); return { ...c, requiredQty: g.kind === 'kit' ? roundQty(c.baseQty*g.quantity) : entry.quantity, allocatedAmount: amounts[n], productCode:p.code,productName:p.name,unit:p.unit,articleNumber:p.article_number,spec:p.spec,color:p.color } }) }
+    // 增量或换仓需重新展开组件；同一普通组继续使用原折算价时保留其来源限制。
+    const prior = oldByKey.get(g.lineKey)
+    if (group.kind === 'ordinary' && group.priceSource === 'manual' && prior?.kind === 'ordinary'
+        && prior.metadata?.splitPriceConverted === true && prior.components[0].productId === group.components[0].productId
+        && sameSplitPrice(prior, group.unitPrice)) group.metadata.splitPriceConverted = true
     return [g.lineKey, group]
   }))
   const result = materialize(commercialGroups.map(g => keep.get(g.lineKey) || freshByKey.get(g.lineKey)), products, warehouses)

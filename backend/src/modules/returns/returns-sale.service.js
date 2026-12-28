@@ -14,6 +14,7 @@ const { beginCreationOperationRequest, completeOperationRequest } = require('../
 const { genNo, adjustPaymentRecordForReturn, assertReturnPaymentHeadroom } = require('./returns.helpers')
 const { scopeFilter, assertInScope } = require('../../utils/warehouseScope')
 const { SALE_STATUS_NAME } = require('../../constants/saleOrderStatus')
+const { withReadSnapshot } = require('../../utils/readSnapshot')
 const { assertSaleDocumentInScope } = require('../../utils/saleDocumentScope')
 const { foldEntryItems } = require('../../utils/unitConversion')  // 多单位折算（文档03 Phase4a，退货按箱）
 const { normalizePagination } = require('../../utils/pagination')
@@ -151,7 +152,11 @@ async function listSaleSourceOrders({
 }
 
 async function loadSaleSourceOrderByNo(orderNo, scopeWarehouseIds = null) {
-  const [rows] = await pool.query(
+  return withReadSnapshot(pool, conn => readSaleSource(conn, orderNo, scopeWarehouseIds))
+}
+
+async function readSaleSource(conn, orderNo, scopeWarehouseIds) {
+  const [rows] = await conn.query(
     'SELECT * FROM sale_orders WHERE order_no=? AND deleted_at IS NULL LIMIT 1',
     [orderNo],
   )
@@ -161,8 +166,23 @@ async function loadSaleSourceOrderByNo(orderNo, scopeWarehouseIds = null) {
   // 与 sale 模块和 fulfillment.access 的既有约定一致。
   assertInScope(scopeWarehouseIds, rows[0].warehouse_id, '销售单')
   const order = rows[0]
-  if (order.commercial_model === 'kit-v1') return { id:Number(order.id),orderNo:order.order_no,customerId:Number(order.customer_id),customerName:order.customer_name,warehouseId:Number(order.warehouse_id),warehouseName:order.warehouse_name,commercialModel:order.commercial_model,commercialRevision:Number(order.commercial_revision),...(order.cash_policy===ordinaryReturnMoney.CASH_POLICY?{moneyPrecision:2,cashPolicy:order.cash_policy}:{}),items:await commercialReturns.loadView(pool,order,scopeWarehouseIds) }
-  const [items] = await pool.query(
+  if (order.commercial_model === 'kit-v1') {
+    // 已发运组不包含尚未发出的行，不能单靠发运明细判断整单权限。
+    await assertSaleDocumentInScope(conn, scopeWarehouseIds, order.id)
+    return {
+      id: Number(order.id),
+      orderNo: order.order_no,
+      customerId: Number(order.customer_id),
+      customerName: order.customer_name,
+      warehouseId: Number(order.warehouse_id),
+      warehouseName: order.warehouse_name,
+      commercialModel: order.commercial_model,
+      commercialRevision: Number(order.commercial_revision),
+      ...(order.cash_policy === ordinaryReturnMoney.CASH_POLICY ? { moneyPrecision: 2, cashPolicy: order.cash_policy } : {}),
+      items: await commercialReturns.loadView(conn, order, scopeWarehouseIds),
+    }
+  }
+  const [items] = await conn.query(
     `SELECT soi.*, p.allow_decimal_qty,
             COALESCE(soi.warehouse_id, ?) AS resolved_warehouse_id,
             COALESCE(NULLIF(soi.warehouse_name, ''), w.name, ?) AS resolved_warehouse_name,
@@ -219,7 +239,7 @@ async function loadSaleSourceOrderByNo(orderNo, scopeWarehouseIds = null) {
       warehouseId: wid,
       warehouseName: wname,
     })),
-    ...(await ordinaryReturnMoney.sourceMetadata(pool,order.id)),
+    ...(await ordinaryReturnMoney.sourceMetadata(conn, order.id)),
     items: items.map((row) => {
       const shippedQty = Number(row.shipped_qty || 0)
       const returnedQty = Number(row.returned_qty || 0)
@@ -313,7 +333,7 @@ async function validateSaleReturnItems(conn, saleOrderId, items, returnWarehouse
 }
 
 async function findAllSR({ page=1, pageSize=20, keyword='', saleOrderNo='', status=null, productId=null, customerId=null, warehouseId=null, operatorId=null, startDate=null, endDate=null, remark=null, scopeWarehouseIds=null }) {
-  const { pageSize: ps, offset } = normalizePagination({ page, pageSize }), like=`%${keyword}%`
+  const { page: currentPage, pageSize: ps, offset } = normalizePagination({ page, pageSize }), like=`%${keyword}%`
   const params=[like,like]
   let whereExtra=''
   if (saleOrderNo) {
@@ -340,7 +360,7 @@ async function findAllSR({ page=1, pageSize=20, keyword='', saleOrderNo='', stat
     if(r.ordinary_net_basis_order_id!=null&&Number(r.has_ordinary_net_source)!==1)throw new AppError('退货净额来源标记需核对',409,'SALE_RETURN_NET_BASIS_REQUIRED')
     return {...fmtSR(r), ...(saleOrderNo && !r.sale_order_no ? { saleOrderNo } : {}),
       ...(Number(r.has_ordinary_net_source)===1?{moneyModel:'ordinary-net-v1',amountBasis:Number(r.status)===3?'executed_net':'estimated_net',...(r.cash_policy===ordinaryReturnMoney.CASH_POLICY?{moneyPrecision:2,cashPolicy:r.cash_policy}:{})}:{})}
-  }), pagination:{page,pageSize:ps,total} }
+  }), pagination: { page: currentPage, pageSize: ps, total } }
 }
 
 async function findByIdSR(id, scopeWarehouseIds = null, includeExecution = false, { canViewRefunds = true } = {}) {
@@ -353,22 +373,25 @@ async function findByIdSR(id, scopeWarehouseIds = null, includeExecution = false
   const [items]=await pool.query('SELECT * FROM sale_return_items WHERE return_id=?',[id])
   const sources=items.some(r=>r.dispatch_component_id!=null) ? await commercialReturns.savedSources(pool,id) : new Map()
   ret.items=items.map(r=>({dispatchComponentId:r.dispatch_component_id==null?null:Number(r.dispatch_component_id),commercialComponentId:r.commercial_component_id==null?null:Number(r.commercial_component_id),...(r.dispatch_component_id==null?{}:{source:sources.get(Number(r.id))||null}),id:r.id,sourceItemId:r.sale_item_id||null,productId:r.product_id,productCode:r.product_code,productName:r.product_name,articleNumber:r.article_number||null,spec:r.spec||null,color:r.color||null,unit:r.unit,entryUnit:r.entry_unit||r.unit,quantity:Number(r.quantity),entryQty:r.entry_qty!=null?Number(r.entry_qty):Number(r.quantity),conversionRate:Number(r.conversion_rate),unitPrice:Number(r.unit_price),amount:Number(r.amount)}))
+  const taskScope = scopeFilter(scopeWarehouseIds, 'warehouse_id')
+  const containerScope = scopeFilter(scopeWarehouseIds, 'c.warehouse_id')
   const [[task]]=await pool.query(
-    "SELECT id, task_no, status FROM return_tasks WHERE return_id=? AND return_type='sale' AND deleted_at IS NULL ORDER BY id DESC LIMIT 1",
-    [id],
+    `SELECT id, task_no, status FROM return_tasks WHERE return_id=? AND return_type='sale' AND deleted_at IS NULL${taskScope.sql} ORDER BY id DESC LIMIT 1`,
+    [id, ...taskScope.params],
   )
   if (task) {
     const [[{ rejectedQty }]] = await pool.query(
       'SELECT COALESCE(SUM(rejected_qty),0) AS rejectedQty FROM return_task_items WHERE task_id=?',
       [task.id],
     )
+    // rejectedQty 是历史质检数，实物清单只展示当前可见、未删除的隔离箱。
     const [rejectedContainers] = await pool.query(
       `SELECT c.id, c.barcode, c.remaining_qty, c.product_id, p.name AS product_name
        FROM inventory_containers c
        LEFT JOIN product_items p ON p.id = c.product_id
-       WHERE c.source_ref_type = 'sale_return' AND c.source_ref_id = ? AND c.status = ?
+       WHERE c.source_ref_type = 'sale_return' AND c.source_ref_id = ? AND c.status = ? AND c.deleted_at IS NULL${containerScope.sql}
        ORDER BY c.id`,
-      [task.id, CONTAINER_STATUS.REJECTED],
+      [task.id, CONTAINER_STATUS.REJECTED, ...containerScope.params],
     )
     ret.task = {
       id: Number(task.id), taskNo: task.task_no, status: Number(task.status), statusName: RT_STATUS_NAME[Number(task.status)] || '未知',
@@ -412,9 +435,9 @@ async function findByIdSR(id, scopeWarehouseIds = null, includeExecution = false
   // 否则用户只看到「取消没生效」，无从知道货还在仓库里等着出。
   const [[reverseTask]] = await pool.query(
     `SELECT id, task_no, status, shipped_at, created_at FROM warehouse_tasks
-      WHERE task_type = 'sale_return_out' AND return_id = ? AND deleted_at IS NULL
+      WHERE task_type = 'sale_return_out' AND return_id = ? AND deleted_at IS NULL${taskScope.sql}
       ORDER BY id DESC LIMIT 1`,
-    [id],
+    [id, ...taskScope.params],
   )
   if (reverseTask) {
     const { WT_STATUS_NAME } = require('../../constants/warehouseTaskStatus')
@@ -422,9 +445,9 @@ async function findByIdSR(id, scopeWarehouseIds = null, includeExecution = false
       `SELECT c.id, c.barcode, c.remaining_qty, c.product_id, p.name AS product_name
          FROM inventory_containers c
          LEFT JOIN product_items p ON p.id = c.product_id
-        WHERE c.locked_by_task_id = ? AND c.status = ? AND c.deleted_at IS NULL
+        WHERE c.locked_by_task_id = ? AND c.status = ? AND c.deleted_at IS NULL${containerScope.sql}
         ORDER BY c.id`,
-      [reverseTask.id, CONTAINER_STATUS.ACTIVE],
+      [reverseTask.id, CONTAINER_STATUS.ACTIVE, ...containerScope.params],
     )
     ret.reverseTask = {
       id: Number(reverseTask.id),
@@ -487,12 +510,18 @@ async function createSR({ customerId, customerName, warehouseId, warehouseName, 
   try {
     await conn.beginTransaction()
     const [[modelOrder]]=saleOrderId || saleOrderNo ? await conn.query('SELECT * FROM sale_orders WHERE '+(saleOrderId?'id=?':'order_no=?')+' AND deleted_at IS NULL '+(commercialModel==='kit-v1'?'FOR UPDATE':'FOR SHARE'),[saleOrderId||saleOrderNo]) : [[]]
+    const orderWarehouseIds = new Set()
     if(modelOrder){
       assertInScope(scopeWarehouseIds,modelOrder.warehouse_id,'销售单')
       commercialStore.assertModel(modelOrder,{commercialModel,expectedRevision})
       commercialStore.assertRequestKey(modelOrder.commercial_model,requestKey)
-      const [scopeRows]=await conn.query('SELECT warehouse_id FROM sale_order_items WHERE order_id=?',[modelOrder.id])
-      for(const r of scopeRows)assertInScope(scopeWarehouseIds,r.warehouse_id ?? modelOrder.warehouse_id,'销售单')
+      orderWarehouseIds.add(Number(modelOrder.warehouse_id))
+      const [scopeRows] = await conn.query('SELECT warehouse_id FROM sale_order_items WHERE order_id=?', [modelOrder.id])
+      for (const row of scopeRows) {
+        const lineWarehouse = row.warehouse_id ?? modelOrder.warehouse_id
+        assertInScope(scopeWarehouseIds, lineWarehouse, '销售单')
+        orderWarehouseIds.add(Number(lineWarehouse))
+      }
     } else if(commercialModel)throw new AppError('套内配件退货必须选择原销售单',400,'SALE_RETURN_SOURCE_REQUIRED')
     const requestState = await beginCreationOperationRequest(conn, {
       requestKey,
@@ -501,51 +530,34 @@ async function createSR({ customerId, customerName, warehouseId, warehouseName, 
       payload: { customerId, customerName, warehouseId, warehouseName, saleOrderId, saleOrderNo, remark, items, commercialModel },
     })
     if (requestState.replay) {
+      await require('./returns.create-receipt').assertReturnCreateReplay(conn, requestState, 'sale_return', scopeWarehouseIds)
       await conn.rollback()
       return requestState.responseData
     }
     if(modelOrder)commercialStore.assertRevision(modelOrder,{expectedRevision})
-    let resolvedSaleOrderId = saleOrderId || null
-    let sourceOrder = null
-    let orderWarehouseIds = null
-    if (!resolvedSaleOrderId && saleOrderNo) {
-      sourceOrder = await loadSaleSourceOrderByNo(saleOrderNo)
-      resolvedSaleOrderId = sourceOrder.id
-      orderWarehouseIds = new Set(
-        [sourceOrder.warehouseId, ...(sourceOrder.candidateWarehouses || []).map(w => w.warehouseId)]
-          .map(Number)
-          .filter(Number.isFinite),
-      )
-    } else if (resolvedSaleOrderId) {
-      const [rows] = await conn.query(
-        'SELECT id, order_no, customer_id, warehouse_id FROM sale_orders WHERE id=? AND deleted_at IS NULL LIMIT 1',
-        [resolvedSaleOrderId],
-      )
-      if (!rows[0]) throw new AppError('关联销售单不存在', 404)
-      const [itemWhRows] = await conn.query(
-        'SELECT DISTINCT COALESCE(warehouse_id, ?) AS warehouse_id FROM sale_order_items WHERE order_id=?',
-        [rows[0].warehouse_id, resolvedSaleOrderId],
-      )
-      sourceOrder = {
-        id: Number(rows[0].id),
-        orderNo: rows[0].order_no,
-        customerId: Number(rows[0].customer_id),
-        warehouseId: Number(rows[0].warehouse_id),
-      }
-      orderWarehouseIds = new Set(
-        [rows[0].warehouse_id, ...itemWhRows.map(r => r.warehouse_id)]
-          .map(Number)
-          .filter(Number.isFinite),
-      )
+    // 两种入口都已锁定并验过同一来源，不另借连接按单号重查整单。
+    if ((saleOrderId || saleOrderNo) && !modelOrder) throw new AppError('关联销售单不存在', 404)
+    const resolvedSaleOrderId = modelOrder?.id ?? null
+    const resolvedSaleOrderNo = modelOrder?.order_no ?? null
+    if (!modelOrder && items.some(item => item.sourceItemId != null)) {
+      throw new AppError('来源明细缺少准确原销售单，请先核对', 409, 'SALE_RETURN_SOURCE_INVALID')
     }
-    const resolvedSaleOrderNo = saleOrderNo || sourceOrder?.orderNo || null
-    if (sourceOrder) {
-      if (Number(sourceOrder.customerId) !== Number(customerId)) {
+    if (modelOrder) {
+      if (saleOrderId && saleOrderNo && saleOrderNo !== resolvedSaleOrderNo) {
+        throw new AppError('原销售单号与来源不一致', 409, 'SALE_RETURN_SOURCE_INVALID')
+      }
+      if (Number(modelOrder.customer_id) !== Number(customerId)) {
         throw new AppError('销售退货客户必须与原销售单一致', 400)
       }
-      if (modelOrder?.commercial_model !== 'kit-v1' && orderWarehouseIds && !orderWarehouseIds.has(Number(warehouseId))) {
+      if (modelOrder.commercial_model !== 'kit-v1' && !orderWarehouseIds.has(Number(warehouseId))) {
         throw new AppError('销售退货仓库必须属于原销售单的发货仓库', 400)
       }
+    } else {
+      // 手工退货没有原单保护引用。沿用销售的客户、仓库锁序，兼容已停用档案。
+      const [[customer]] = await conn.query('SELECT id FROM sale_customers WHERE id=? AND deleted_at IS NULL FOR SHARE', [customerId])
+      if (!customer) throw new AppError('客户不存在', 404)
+      const [[warehouse]] = await conn.query('SELECT id FROM inventory_warehouses WHERE id=? AND deleted_at IS NULL FOR SHARE', [warehouseId])
+      if (!warehouse) throw new AppError('仓库不存在', 404)
     }
     // 多单位折算（文档03 Phase4a）：入参 quantity/unitPrice 恒为录入单位口径，折算成基本单位后
     // 再校验/落库。有源退货前端锁死数量/单价（entryUnit=基本单位→rate 1，等价旧行为）；
@@ -720,16 +732,22 @@ async function cancelSR(id, operator = null, scopeWarehouseIds = null) {
         ORDER BY id FOR UPDATE`,
       [id],
     )
+    // 原箱可能已调走、耗尽，甚至不再存在。按上架明细判断是否必须返货，
+    // 仍保留原箱兜底，防止历史明细缺失时把已入库的退货误作未收货。
     const [[inbound]] = await conn.query(
-      `SELECT COUNT(*) AS cnt, COALESCE(SUM(c.remaining_qty), 0) AS qty
-         FROM inventory_containers c
-         JOIN return_tasks rt ON rt.id = c.source_ref_id
-        WHERE rt.return_id = ? AND rt.return_type = 'sale'
-          AND c.source_ref_type = 'sale_return'
-          AND c.status = ? AND c.deleted_at IS NULL`,
-      [id, CONTAINER_STATUS.ACTIVE],
+      `SELECT EXISTS (
+         SELECT 1 FROM return_tasks rt JOIN return_task_items i ON i.task_id = rt.id
+          WHERE rt.return_id = ? AND rt.return_type = 'sale' AND rt.deleted_at IS NULL
+            AND i.putaway_qty > 0
+       ) OR EXISTS (
+         SELECT 1 FROM inventory_containers c JOIN return_tasks rt ON rt.id = c.source_ref_id
+          WHERE rt.return_id = ? AND rt.return_type = 'sale'
+            AND c.source_ref_type = 'sale_return' AND c.deleted_at IS NULL
+            AND (c.status = ? OR c.transfer_order_id IS NOT NULL)
+       ) AS needs_reverse`,
+      [id, id, CONTAINER_STATUS.ACTIVE],
     )
-    if (Number(inbound.cnt) > 0) {
+    if (Number(inbound.needs_reverse)) {
       const reverse = await enterSaleReturnReverse(conn, { retRow, operator, linkedTasks })
       await conn.commit()
       return reverse
@@ -837,29 +855,6 @@ async function enterSaleReturnReverse(conn, { retRow, operator, linkedTasks }) {
     // 也没有必要——退货单最终会转为已取消，任务 5 只是"当时确实完成过入库"的历史记录。
   }
 
-  // 未上架的容器不可能再上架了，当场作废（PENDING_QA=5 / PENDING_PUTAWAY=4）。不这么做它们会
-  // 永久卡在待上架：任务已不是 4，putaway() 的前置条件再也不满足，货实收而系统里永远找不到。
-  // 这些容器从未计入库存（不是 ACTIVE），作废不需要回滚任何数量。
-  const taskIds = linkedTasks.map(t => Number(t.id))
-  if (taskIds.length) {
-    const [voidContainers] = await conn.query(
-      `SELECT id FROM inventory_containers
-        WHERE source_ref_type = 'sale_return' AND source_ref_id IN (?)
-          AND status IN (?, ?, ?) AND deleted_at IS NULL
-        ORDER BY id FOR UPDATE`,
-      [taskIds, CONTAINER_STATUS.PENDING_QA, CONTAINER_STATUS.PENDING_PUTAWAY, CONTAINER_STATUS.REJECTED],
-    )
-    if (voidContainers.length) {
-      const voidContainerIds = voidContainers.map(c => Number(c.id))
-      await conn.query(
-        'UPDATE inventory_containers SET status = ? WHERE id IN (?)',
-        [CONTAINER_STATUS.VOID, voidContainerIds],
-      )
-      const { voidPendingPrintJobsForContainers } = require('../print-jobs/print-jobs.dispatch')
-      await voidPendingPrintJobsForContainers(conn, voidContainerIds)
-    }
-  }
-
   // 返货明细按「实际入库量」生成（per 退货明细行的 putaway_qty 汇总）。只取 qty>0 的行：
   // 没入库的明细退回不了任何东西。行级关联到 sale_return_items 行，出库按该行取退货单价。
   const [items] = await conn.query(
@@ -884,56 +879,7 @@ async function enterSaleReturnReverse(conn, { retRow, operator, linkedTasks }) {
     )
   }
 
-  // ── 可返量与明细口径核对（2026-09-26 一致性审查 · 任务 1 第二期）────────────────
-  // required_qty 不能直接照抄历史 rti.putaway_qty：这批货上架后就是普通可用库存，之后可能被
-  // 别的销售出库按 FIFO 扣走一部分。若按历史量建单而容器里不够，拣货扫码会因「超过库存条码
-  // 可用数量」永远填不满，任务卡死在拣货中——退货单既取消不了、货也退不回去。
-  // 反过来「按现有量静默少退」同样不行：客户少拿回货而单据照旧取消，差额无人知晓、日后必成纠纷。
-  // 返货的语义是原样退回，货不全说明物理前提已被破坏，这里停下来让人核查（报错逐商品列出差额）。
-  //
-  // 口径必须与预锁容器完全一致：都取「ACTIVE 且 remaining_qty > 0」（零量容器不可扫，不进集合）。
-  const [available] = await conn.query(
-    `SELECT c.product_id, COALESCE(SUM(c.remaining_qty), 0) AS qty
-       FROM inventory_containers c
-       JOIN return_tasks rt ON rt.id = c.source_ref_id AND rt.return_type = 'sale'
-      WHERE rt.return_id = ? AND c.source_ref_type = 'sale_return'
-        AND c.status = ? AND c.deleted_at IS NULL AND c.remaining_qty > 0
-      GROUP BY c.product_id`,
-    [retRow.id, CONTAINER_STATUS.ACTIVE],
-  )
-  const RATIO = 100  // 按分比较，避开 DECIMAL 浮点尾差（同 assertTaskPackagingClosure）
-  const availByProduct = new Map(available.map(r => [Number(r.product_id), Math.round(Number(r.qty) * RATIO)]))
-  const expectByProduct = new Map()
-  const productNameById = new Map()
-  for (const it of items) {
-    const pid = Number(it.product_id)
-    expectByProduct.set(pid, (expectByProduct.get(pid) || 0) + Math.round(Number(it.qty) * RATIO))
-    productNameById.set(pid, it.product_name)
-  }
-  const stockChanged = []
-  for (const pid of new Set([...expectByProduct.keys(), ...availByProduct.keys()])) {
-    const expected = expectByProduct.get(pid) || 0
-    const avail = availByProduct.get(pid) || 0
-    if (expected !== avail) {
-      stockChanged.push({
-        productId: pid,
-        productName: productNameById.get(pid) || `商品#${pid}`,
-        expected: expected / RATIO,
-        available: avail / RATIO,
-      })
-    }
-  }
-  if (stockChanged.length) {
-    throw new AppError(
-      '退货单已入库的货与账面不符，无法生成返货出库单：'
-      + stockChanged.map(m => `「${m.productName}」应返 ${m.expected}，当前在库 ${m.available}`).join('；')
-      + '。这批货可能已被其它出库或库存调整动用，请先核查该批退货库存条码的去向，再重新取消退货单',
-      409,
-      'SALE_RETURN_REVERSE_STOCK_CHANGED',
-      { mismatches: stockChanged },
-    )
-  }
-
+  // 可返量由建单侧在原仓库存维度和原箱加锁后核对，避免等锁时库存变化。
   const { taskId, taskNo } = await commandSvc.createForSaleReturnReverse({
     returnId: Number(retRow.id),
     returnNo: retRow.return_no,
@@ -953,6 +899,8 @@ async function enterSaleReturnReverse(conn, { retRow, operator, linkedTasks }) {
     })),
     conn,
   })
+
+  await returnTasksSvc.voidUnpostedReturnContainers(conn, linkedTasks.map(t => Number(t.id)), retRow.warehouse_id)
 
   await recordReturnEvent(conn, {
     returnType: 'sale',

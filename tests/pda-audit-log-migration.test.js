@@ -36,6 +36,7 @@ function auditFixture(fail = false) {
     '../warehouse-tasks/warehouse-tasks.sorting-bin': { autoAssignAfterCommit() { throw Error('审计日志不得分配分拣格') } },
     '../warehouse-tasks/warehouse-tasks.service': {}, '../warehouse-tasks/warehouse-task-events.service': {},
     '../warehouse-tasks/warehouse-tasks.helpers': {}, '../../utils/operationRequest': {},
+    '../warehouse-tasks/warehouse-scan-intent': require('../backend/src/modules/warehouse-tasks/warehouse-scan-intent'),
     '../warehouse-tasks/strategies/pick-strategies': require('../backend/src/modules/warehouse-tasks/strategies/pick-strategies'),
     '../../utils/logger': { warn(...args) { warnings.push(args) } },
   }

@@ -347,6 +347,13 @@ async function main() {
       assert.ok(ok1.ok, `前置：合法移出失败：${ok1.status} ${JSON.stringify(ok1.data).slice(0, 200)}`)
       assert.equal(await lineQtyOf(t.itemLineId), 140, '前置：应剩 140')
 
+      for (const body of [{ itemId: t.itemLineId, qty: 11 }, { itemId: t.itemLineId }, { itemId: t.itemLineId + 1, qty: 10 }]) {
+        const conflict = await removeReq(t.pkgId, body, k)
+        assert.equal(conflict.status, 409)
+        assert.equal(conflict.data?.code, 'REQUEST_BODY_CONFLICT')
+      }
+      assert.deepEqual((await removeReq(t.pkgId, { itemId: t.itemLineId, qty: 10 }, k)).data.data, ok1.data.data)
+      assert.equal(await lineQtyOf(t.itemLineId), 140, '改量、移出整行及换行均不能影响原装箱数')
       const r2 = await removeReq(t.pkgId, { itemId: t.itemLineId, qty: 10 }, k, pda2Headers())
       console.log(`[INFO] remove 越权同键重放=${r2.status} ${JSON.stringify(r2.data).slice(0, 200)}`)
       assert.equal(r2.status, 403, `remove 越权重放应 403（不得拿到原回执），实际 ${r2.status}`)

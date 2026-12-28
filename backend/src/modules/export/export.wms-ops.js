@@ -353,7 +353,7 @@ async function getSortingBinsExportPayload(query = {}) {
 
 /** 商品档案导出 */
 async function getProductsExportPayload(query = {}) {
-  const { list } = await collectExportRows(productsService.findAll, query)
+  const list = await productsService.findForExport(query)
   const rows = list.map((p) => ({
     code: p.code || '',
     sku_code: p.skuCode || '',

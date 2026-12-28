@@ -1,5 +1,5 @@
 const { createHash } = require('node:crypto')
-const { withTransaction } = require('../../utils/tx')
+const { withTransaction, runTransactionOnConnection } = require('../../utils/tx')
 const { pool } = require('../../config/db')
 const AppError = require('../../utils/AppError')
 const { validateLabelInput } = require('../print-jobs/labelRasterValidation')
@@ -166,6 +166,36 @@ async function assignDefault(conn, type, id) {
   await conn.query('UPDATE print_templates SET is_default=(id=?) WHERE type=? AND is_default<>(id=?)', [id, type, id])
 }
 
+// 空表没有可串行锁定的行，不同类型也会竞争同一个索引空隙。新增先按库互斥，
+// 取得锁后才开启事务，提交或回滚后在原连接解锁，避免多个进程同时首建。
+async function createWithLock(write) {
+  const conn = await pool.getConnection()
+  let reusable = false
+  try {
+    const [[lock]] = await conn.query(
+      `SELECT lockName, GET_LOCK(lockName, 10) AS acquired
+         FROM (SELECT CONCAT('flowcube:template:', LEFT(SHA2(LOWER(DATABASE()), 256), 46)) AS lockName) target`,
+    )
+    if (lock?.acquired !== 1 || !lock.lockName) {
+      reusable = lock?.acquired === 0
+      throw new AppError('打印模板正在保存，请稍后重试', 503, 'PRINT_TEMPLATE_BUSY')
+    }
+    try {
+      return await runTransactionOnConnection(conn, write)
+    } finally {
+      try {
+        const [[result]] = await conn.query('SELECT RELEASE_LOCK(?) AS released', [lock.lockName])
+        reusable = result?.released === 1
+      } catch {
+        // 不覆盖原业务异常，也不把已提交的新增报成失败。销毁连接以清除状态不明的会话锁。
+      }
+    }
+  } finally {
+    if (reusable) conn.release()
+    else conn.destroy()
+  }
+}
+
 // 同类型的新增、编辑、切换和删除按相同顺序锁定。先在锁内确定正在使用的模板，再修改时间戳。
 async function withTemplates({ type, id }, action) {
   const write = async conn => {
@@ -181,13 +211,14 @@ async function withTemplates({ type, id }, action) {
     const selected = effectiveDefault(rows)
     return action({ conn, type, rows, current, selected })
   }
-  // 空表上并发首建时，两个事务都可能先锁到同一个空隙。仅重试 MySQL 已确定回滚的创建，
+  if (id != null) return withTransaction(write, { pool })
+  // 仍保留与旧服务并行时的保护。仅重试 MySQL 已确定回滚的创建，
   // 重新读取同类模板并核对名称和默认项。超时、断连或提交结果未知时不重发。
   for (let attempt = 0; ; attempt++) {
     try {
-      return await withTransaction(write, { pool })
+      return await createWithLock(write)
     } catch (error) {
-      if (id != null || error.code !== 'ER_LOCK_DEADLOCK' || attempt >= 2) throw error
+      if (error.code !== 'ER_LOCK_DEADLOCK' || attempt >= 2) throw error
     }
   }
 }

@@ -13,6 +13,7 @@ const AppError = require('../../utils/AppError')
 const { WT_STATUS_NAME } = require('../../constants/warehouseTaskStatus')
 const { scansForSaleItem } = require('./sale.contracts')
 const { editFingerprint } = require('./sale.edit-baseline')
+const { frozenAmountColumns, frozenAmountJoin, viewFrozenAmounts } = require('./sale.frozen-amounts')
 const { getDeliveryInfoPrintLock } = require('./sale.delivery-info')
 
 function mapTimeline(rows, order, scopeWarehouseIds) {
@@ -66,8 +67,9 @@ async function findSaleById(id, scopeWarehouseIds = null, closurePermissions = n
     paymentJoin,
   } = ctx
   const [rows] = await pool.query(
-    `SELECT so.*, c.name AS carrier_name, ${warehouseTaskProjection}, ${itemAggProjection}, ${paymentProjection}
+    `SELECT so.*, c.name AS carrier_name, ${warehouseTaskProjection}, ${itemAggProjection}, ${paymentProjection}, ${frozenAmountColumns()}
      FROM sale_orders so
+     ${frozenAmountJoin()}
      LEFT JOIN carriers c ON c.id = so.carrier_id AND c.deleted_at IS NULL
      ${latestWarehouseTaskJoin}
      ${singleOrderItemAggJoin}
@@ -77,7 +79,7 @@ async function findSaleById(id, scopeWarehouseIds = null, closurePermissions = n
   )
   if (!rows[0]) throw new AppError('销售单不存在', 404)
   assertInScope(scopeWarehouseIds, rows[0].warehouse_id, '销售单')
-  const order = { ...fmt(rows[0]), ...(await loadSalePresentation(pool, [Number(id)])).get(Number(id)) }
+  const order = { ...fmt(rows[0]), ...viewFrozenAmounts(rows[0]), ...(await loadSalePresentation(pool, [Number(id)])).get(Number(id)) }
 
   const [taskRows] = await pool.query(
     `SELECT id, task_no, warehouse_id, warehouse_name, status, priority, sorting_bin_id, sorting_bin_code,
@@ -252,15 +254,16 @@ async function findSaleById(id, scopeWarehouseIds = null, closurePermissions = n
     order.saleReturns = []
   }
   if (canViewInvoices) {
+    const scope = require('../accounting/accounting.invoice-scope').invoiceVisibility(scopeWarehouseIds)
     const [invoiceRows] = await pool.query(
       `SELECT id, invoice_no, status, amount_with_tax,
               DATE_FORMAT(invoice_date, '%Y-%m-%d') AS invoice_date
          FROM fin_invoices
-        WHERE invoice_type = 2 AND deleted_at IS NULL
+        WHERE invoice_type = 2 AND deleted_at IS NULL AND company_id = ? AND ${scope.sql}
           AND (source_type IS NULL OR source_type = 'sale_order')
           AND (source_id = ? OR (source_id IS NULL AND source_no = ?))
         ORDER BY id DESC`,
-      [id, order.orderNo],
+      [closurePermissions?.companyId ?? 1, ...scope.params, id, order.orderNo],
     )
     order.invoices = invoiceRows.map(r => ({
       id: Number(r.id),

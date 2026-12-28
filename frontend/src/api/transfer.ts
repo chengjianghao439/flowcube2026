@@ -39,7 +39,7 @@ export const rejectTransferDiscrepancyApi = (id:number, reason:string) =>
   client.post<{ discrepancyId:number; transferId:number; discrepancyStatus:number }>(`/transfer/${id}/discrepancy/reject`, { reason })
 
 // ── PDA 调拨执行（仅 PDA：后端校验 X-Client: pda + 设备会话）──
-export interface TransferScanResult { transferId:number; containerBarcode:string; productId:number; productName?:string; qty:number; completed?:boolean }
+export interface TransferScanResult { transferId:number; containerBarcode:string; productId:number; productName?:string; qty:number; locationId?:number; completed?:boolean }
 export const scanOutTransferApi = (id:number, containerBarcode:string, requestKey?:string, config?:AxiosRequestConfig) =>
   client.post<TransferScanResult>(`/transfer/${id}/scan-out`, { containerBarcode }, {
     ...config,

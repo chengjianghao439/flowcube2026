@@ -49,6 +49,7 @@ function fixture({ movedMember = false, movedRecord = false, paid = 20, projecti
     unknown.push(`SQL ${sql}`); throw Error(`Unexpected SQL ${sql}`)
   } }
   const statements = load('modules/payments/reconciliation-statements.service.js', {
+    '../../utils/exportRows': require('../backend/src/utils/exportRows'),
     '../../config/db': {}, '../../utils/AppError': AppError, '../../utils/cashMoney': require('../backend/src/utils/cashMoney'),
     '../../utils/codeGenerator': {}, '../../utils/decimalMoney': require('../backend/src/utils/decimalMoney'), '../../constants/settlementType': { SETTLEMENT_TYPE: { MONTHLY: 2 } }, '../../utils/pagination': {},
   })
@@ -59,6 +60,154 @@ function fixture({ movedMember = false, movedRecord = false, paid = 20, projecti
   })
   return { conn, helpers, statements, events, updates, sqls, statementBindings }
 }
+const returnScope = load('utils/warehouseScope.js', { '../config/db': {}, './AppError': AppError })
+function saleCreateFixture({ replay = false, warehouse = 8, line = 8, returned = 0, unavailable = false, missingMaster, poolFactory } = {}) {
+  const events = [], writes = []
+  const order = { id: 10, order_no: 'SO10', customer_id: 3, warehouse_id: 8 }
+  const conn = {
+    beginTransaction: async () => events.push('begin'), rollback: async () => events.push('rollback'),
+    commit: async () => events.push('commit'), release: () => events.push('release'),
+    async query(sql, args) {
+      if (sql.includes('FROM operation_requests')) {
+        assert.match(sql, /WHERE id=\? FOR SHARE$/)
+        assert.equal(args[0], 45)
+        return [[{ resource_type: 'sale_return', resource_id: 11 }]]
+      }
+      if (sql.includes('FROM sale_returns r')) {
+        assert.match(sql, /WHERE r.id=\? FOR SHARE NOWAIT$/)
+        assert.equal(args[0], 11)
+        if (unavailable) throw Object.assign(Error('busy'), { code: 'ER_LOCK_NOWAIT' })
+        return [[{ id: 11, return_no: 'SR11', warehouse_id: warehouse, source_id: 10, order_id: 10, order_warehouse_id: 8, item_warehouse_id: line }]]
+      }
+      const table = /^SELECT id FROM (sale_customers|inventory_warehouses) WHERE id=\? AND deleted_at IS NULL FOR SHARE$/.exec(sql)?.[1]
+      if (table) {
+        assert.equal(writes.length, 0)
+        assert.equal(args[0], table === 'sale_customers' ? 3 : 8)
+        events.push(table)
+        return [table === missingMaster ? [] : [{ id: args[0], is_active: 0 }]]
+      }
+      if (sql.startsWith('SELECT * FROM sale_orders')) {
+        assert.match(sql, /FOR SHARE$/)
+        events.push('SO')
+        return [args[0] === (sql.includes('order_no=?') ? order.order_no : order.id) ? [order] : []]
+      }
+      if (sql.startsWith('SELECT warehouse_id FROM sale_order_items')) return [[{ warehouse_id: line }]]
+      if (sql.startsWith('SELECT id FROM sale_order_items')) {
+        assert.match(sql, /FOR UPDATE$/)
+        events.push('SOI')
+        return [[{ id: 101 }]]
+      }
+      if (sql.startsWith('SELECT soi.id,')) return [[{ id: 101, product_id: 4, unit_price: 8, shipped_qty: 2, resolved_warehouse_id: line }]]
+      if (sql.startsWith('SELECT sri.sale_item_id,')) {
+        assert.match(sql, /FOR SHARE$/)
+        return [[{ sale_item_id: 101, quantity: returned }]]
+      }
+      if (sql.startsWith('INSERT INTO sale_return')) { writes.push(args); return [{ insertId: 11 }] }
+      unknown.push(sql); throw Error('unexpected SQL')
+    },
+  }
+  const pool = poolFactory ? poolFactory(conn) : {
+    getConnection: async () => conn,
+    async query() { throw Error('POOL_REENTRY: 销退事务不得重复借连接') },
+  }
+  const receipt = 'modules/returns/returns.create-receipt.js'
+  const service = load('modules/returns/returns-sale.service.js', {
+    '../../utils/readSnapshot': require('../backend/src/utils/readSnapshot'),
+    '../../constants/saleOrderStatus': require('../backend/src/constants/saleOrderStatus'),
+    '../../config/db': { pool }, '../../utils/AppError': AppError, '../../utils/cashMoney': require('../backend/src/utils/cashMoney'),
+    '../../utils/warehouseScope': returnScope, '../../utils/requestContext': { getRequestId() { return null } },
+    '../../utils/statusTransition': {}, '../../constants/documentStatusRules': {}, '../../utils/saleDocumentScope': {}, '../../utils/pagination': {},
+    '../sale/sale.commercial-store': { assertModel() {}, assertRequestKey() {}, assertRevision() {} }, '../sale/sale.commercial-returns': {},
+    '../sale/sale.ordinary-return-money': { async prepareCreate() { return null } },
+    '../return-tasks/return-tasks.service': {}, '../../engine/containerEngine': {},
+    './return-events.service': { RETURN_EVENT: {}, record: async db => assert.equal(db, conn) },
+    './returns.helpers': { genNo: async () => 'SR11' },
+    '../../utils/unitConversion': { foldEntryItems: async (_db, items) => items.map(i => ({ ...i, entryQty: i.quantity, conversionRate: 1 })) },
+    './returns.create-receipt': load(receipt, { '../../utils/AppError': AppError, '../../utils/warehouseScope': returnScope }),
+    '../../utils/operationRequest': {
+      async beginCreationOperationRequest(db, { action }) {
+        assert.equal(db, conn); assert.equal(action, 'saleReturn.create')
+        return { id: 45, replay, responseData: { id: 11, returnNo: 'SR11' } }
+      },
+      async completeOperationRequest(db, _state, result) {
+        assert.equal(db, conn); assert.equal(result.resourceType, 'sale_return'); assert.equal(result.resourceId, 11)
+      },
+    },
+  })
+  const create = options => service.createSR({
+    operator: { userId: 7, realName: '合成' }, requestKey: 'same-key', customerId: 3, warehouseId: 8, scopeWarehouseIds: [8],
+    items: [{ productId: 4, sourceItemId: 101, quantity: 2, unitPrice: 99 }], ...options,
+  })
+  return { create, events, writes }
+}
+test('销退只给原单号、只给 ID 和两者一致均复用同一连接，保留来源锁与原价', async () => {
+  const { boundPoolAcquisition } = require('../backend/src/utils/boundedPool')
+  for (const source of [{ saleOrderNo: 'SO10' }, { saleOrderId: 10 }, { saleOrderId: 10, saleOrderNo: 'SO10' }]) {
+    let acquisitions = 0
+    const f = saleCreateFixture({ poolFactory: conn => boundPoolAcquisition({
+      async getConnection() {
+        assert.equal(++acquisitions, 1, '锁定原销售单后不得重复借连接')
+        return conn
+      },
+    }, { warnCooldownMs: Infinity }) })
+    assert.deepEqual({ ...await f.create(source) }, { id: 11, returnNo: 'SR11' })
+    assert.equal(acquisitions, 1)
+    assert.deepEqual(f.events, ['begin', 'SO', 'SOI', 'commit', 'release'])
+    assert.deepEqual(Array.from(f.writes[0]).slice(5, 8), [10, 'SO10', 16])
+    assert.equal(f.writes[1][0][0][13], 8)
+  }
+})
+test('销退双填冲突、来源消失、明细越仓、已占完额度均不落单', async () => {
+  for (const [options, source, expected] of [
+    [{}, { saleOrderId: 10, saleOrderNo: 'SO99' }, 'SALE_RETURN_SOURCE_INVALID'],
+    [{}, { saleOrderNo: 'SO99' }, 404],
+    [{ line: 9 }, { saleOrderNo: 'SO10' }, 'WAREHOUSE_SCOPE_DENIED'],
+    [{ returned: 2 }, { saleOrderNo: 'SO10' }, 409],
+  ]) {
+    const f = saleCreateFixture(options)
+    await assert.rejects(f.create(source), e => (e.code || e.statusCode) === expected)
+    assert.deepEqual(f.events.slice(-2), ['rollback', 'release'])
+    assert.equal(f.writes.length, 0)
+  }
+})
+test('普通销退允许完整无源，拒绝脱离原单的来源行，历史同键优先保留已知结果', async () => {
+  const manual = saleCreateFixture()
+  const item = { productId: 4, quantity: 2, unitPrice: 99 }
+  assert.deepEqual({ ...await manual.create({ items: [item] }) }, { id: 11, returnNo: 'SR11' })
+  assert.deepEqual(Array.from(manual.writes[0]).slice(5, 8), [null, null, 198])
+  assert.equal(manual.writes[1][0][0][1], null)
+  assert.deepEqual(manual.events, ['begin', 'sale_customers', 'inventory_warehouses', 'commit', 'release'])
+  const orphan = saleCreateFixture()
+  await assert.rejects(orphan.create({ items: [item, { ...item, sourceItemId: 101 }] }), { code: 'SALE_RETURN_SOURCE_INVALID', statusCode: 409 })
+  assert.deepEqual(orphan.events, ['begin', 'rollback', 'release'])
+  assert.equal(orphan.writes.length, 0)
+  const history = saleCreateFixture({ replay: true })
+  assert.deepEqual({ ...await history.create({}) }, { id: 11, returnNo: 'SR11' })
+  assert.equal(history.writes.length, 0)
+})
+test('手工销退客户或仓库已删除时拒绝新建，原仓域校验先行', async () => {
+  const items = [{ productId: 4, quantity: 2, unitPrice: 99 }]
+  for (const missingMaster of ['sale_customers', 'inventory_warehouses']) {
+    const f = saleCreateFixture({ missingMaster })
+    await assert.rejects(f.create({ items }), {
+      statusCode: 404, message: missingMaster === 'sale_customers' ? '客户不存在' : '仓库不存在',
+    })
+    assert.deepEqual(f.events.slice(-2), ['rollback', 'release'])
+    assert.equal(f.writes.length, 0)
+  }
+  const outside = saleCreateFixture()
+  await assert.rejects(outside.create({ warehouseId: 9, items }), { code: 'WAREHOUSE_SCOPE_DENIED' })
+  assert.deepEqual(outside.events, [])
+})
+test('销退旧键按已存退单和原销售单全仓核验，锁忙需原键重试', async () => {
+  for (const [options, expected] of [[{}, null], [{ warehouse: 9 }, 'WAREHOUSE_SCOPE_DENIED'], [{ line: 9 }, 'WAREHOUSE_SCOPE_DENIED'], [{ unavailable: true }, 'REQUEST_IN_PROGRESS']]) {
+    const f = saleCreateFixture({ replay: true, ...options })
+    if (expected) await assert.rejects(f.create({}), e => e.code === expected)
+    else assert.deepEqual({ ...await f.create({}) }, { id: 11, returnNo: 'SR11' })
+    assert.deepEqual(f.events, ['begin', 'rollback', 'release'])
+    assert.equal(f.writes.length, 0)
+  }
+})
 const input = { recordType: 1, orderId: 10, orderNo: 'PO10', returnNo: 'PR11', returnType: 'purchase', amount: 10, operator: { userId: 9 } }
 test('return adjustment locks all statements ascending before current AP; original money and event preserved', async () => {
   const f = fixture()

@@ -4,7 +4,7 @@ const { commitFulfillment } = require('../fulfillment/fulfillment.refresh')
 const { pool } = require('../../config/db')
 const AppError = require('../../utils/AppError')
 const { assertInScope } = require('../../utils/warehouseScope')
-const { unlockContainersByTask, lockStockDimension, CONTAINER_STATUS } = require('../../engine/containerEngine')
+const { unlockContainersByTask, lockStockDimensions, CONTAINER_STATUS } = require('../../engine/containerEngine')
 const { lockStatusRow, compareAndSetStatus } = require('../../utils/statusTransition')
 const sortingBinSvc = require('../sorting-bins/sorting-bins.service')
 const {
@@ -103,7 +103,7 @@ async function createForSaleReturnReverse({ returnId, returnNo, customerName, wa
     ])],
   )
 
-  await lockContainersForSaleReturnReverse(conn, { taskId, returnId })
+  await lockContainersForSaleReturnReverse(conn, { taskId, returnId, warehouseId, items })
 
   try {
     await recordEvent(conn, {
@@ -120,6 +120,38 @@ async function createForSaleReturnReverse({ returnId, returnNo, customerName, wa
   return { taskId, taskNo }
 }
 
+// 必须退还原箱的全量实物。按百分之一件逐商品核对锁后的可返量，缺少全部原箱也要拒绝。
+function assertSaleReturnReverseStock(items, containers) {
+  const quantities = new Map()
+  function totals(productId) {
+    if (!quantities.has(productId)) {
+      quantities.set(productId, { productId, productName: `商品#${productId}`, expected: 0, available: 0 })
+    }
+    return quantities.get(productId)
+  }
+  for (const item of items) {
+    const row = totals(Number(item.productId))
+    if (item.productName) row.productName = item.productName
+    row.expected += Math.round(Number(item.quantity) * 100)
+  }
+  for (const container of containers) {
+    totals(Number(container.product_id)).available += Math.round(Number(container.remaining_qty) * 100)
+  }
+  const mismatches = Array.from(quantities.values())
+    .filter(row => row.expected !== row.available)
+    .map(row => ({ ...row, expected: row.expected / 100, available: row.available / 100 }))
+  if (mismatches.length) {
+    throw new AppError(
+      '退货单已入库的货与账面不符，无法生成返货出库单：'
+      + mismatches.map(m => `「${m.productName}」应返 ${m.expected}，当前在库 ${m.available}`).join('；')
+      + '。这批货可能已调拨、出库或调整，请先核查原仓退货库存条码的去向，再重新取消退货单',
+      409,
+      'SALE_RETURN_REVERSE_STOCK_CHANGED',
+      { mismatches },
+    )
+  }
+}
+
 /**
  * 把某退货单已入库（ACTIVE）的容器全部预锁给返货任务。
  *
@@ -130,32 +162,23 @@ async function createForSaleReturnReverse({ returnId, returnNo, customerName, wa
  * 调用方须已把该退货单的 return_tasks 置为 REVERSING——冷冻容器集合，避免锁容器过程中
  * 又有新容器被上架进来（putaway 要求任务状态=4，置 REVERSING 后即被堵住）。
  */
-async function lockContainersForSaleReturnReverse(conn, { taskId, returnId }) {
-  const [dimensions] = await conn.query(
-    `SELECT DISTINCT c.product_id, c.warehouse_id
-       FROM inventory_containers c
-       JOIN return_tasks rt ON rt.id = c.source_ref_id AND rt.return_type = 'sale'
-      WHERE rt.return_id = ? AND c.source_ref_type = ?
-        AND c.status = ? AND c.deleted_at IS NULL AND c.remaining_qty > 0
-      ORDER BY c.product_id, c.warehouse_id`,
-    [returnId, SALE_RETURN_CONTAINER_SOURCE, CONTAINER_STATUS.ACTIVE],
-  )
-  for (const dim of dimensions) {
-    await lockStockDimension(conn, Number(dim.product_id), Number(dim.warehouse_id))
-  }
+async function lockContainersForSaleReturnReverse(conn, { taskId, returnId, warehouseId, items }) {
+  // 用历史上架明细确定所有应锁的原仓维度，不能按可能已移至别仓的原箱选仓。
+  const productIds = [...new Set(items.map(item => Number(item.productId)))]
+  await lockStockDimensions(conn, productIds.map(productId => ({ product_id: productId, warehouse_id: warehouseId })))
 
-  // remaining_qty > 0 与「建单前的可返量核对」同一口径：0 量的容器扫不动（扫码侧会以
-  // 「库存不足」拒绝），锁进来就是给自己埋一个永远拣不完的任务。口径不一致时两道关会打架。
   const [containers] = await conn.query(
-    `SELECT c.id, c.locked_by_task_id
+    `SELECT c.id, c.product_id, c.remaining_qty, c.locked_by_task_id
        FROM inventory_containers c
-       JOIN return_tasks rt ON rt.id = c.source_ref_id AND rt.return_type = 'sale'
+       JOIN return_tasks rt ON rt.id = c.source_ref_id AND rt.return_type = 'sale' AND rt.deleted_at IS NULL
       WHERE rt.return_id = ? AND c.source_ref_type = ?
+        AND c.warehouse_id = ? AND c.transfer_order_id IS NULL
         AND c.status = ? AND c.deleted_at IS NULL AND c.remaining_qty > 0
       ORDER BY c.id
       FOR UPDATE`,
-    [returnId, SALE_RETURN_CONTAINER_SOURCE, CONTAINER_STATUS.ACTIVE],
+    [returnId, SALE_RETURN_CONTAINER_SOURCE, warehouseId, CONTAINER_STATUS.ACTIVE],
   )
+  assertSaleReturnReverseStock(items, containers)
   // 已被别的任务锁走的容器不让返货任务假装拥有：若照锁不误，出库时本任务锁定容器不足会
   // 卡在待出库，而现场那批货其实在别人手里，仓库无从判断该找谁。这里直接拒绝并说明原因。
   const busy = containers.filter(c => c.locked_by_task_id != null)
@@ -168,7 +191,6 @@ async function lockContainersForSaleReturnReverse(conn, { taskId, returnId }) {
       { containerIds: busy.map(c => Number(c.id)), count: busy.length },
     )
   }
-  if (containers.length === 0) return []
   const ids = containers.map(c => Number(c.id))
   await conn.query(
     'UPDATE inventory_containers SET locked_by_task_id = ?, locked_at = NOW() WHERE id IN (?)',
@@ -182,8 +204,17 @@ async function lockContainersForSaleReturnReverse(conn, { taskId, returnId }) {
  */
 async function assign(id, { userId, userName }, scopeWarehouseIds = null) {
   const task = await findById(id, scopeWarehouseIds)
-  assertWarehouseTaskAction('assign', task.status)
-  await pool.query('UPDATE warehouse_tasks SET assigned_to=?, assigned_name=? WHERE id=?', [userId, userName, id])
+  const rule = assertWarehouseTaskAction('assign', task.status)
+  // 读取权限与分配写入之间，ERP 可能已经取消任务，或 PDA 已经出库。
+  const [result] = await pool.query(
+    `UPDATE warehouse_tasks
+     SET assigned_to=?, assigned_name=?
+     WHERE id=? AND deleted_at IS NULL AND warehouse_id <=> ? AND status IN (?)`,
+    [userId, userName, id, task.warehouseId, rule.allowed],
+  )
+  if (result.affectedRows !== 1) {
+    throw new AppError('任务状态或仓库已变化，请刷新后重试', 409, 'WAREHOUSE_TASK_ASSIGN_STATUS_CONFLICT')
+  }
 }
 
 /**

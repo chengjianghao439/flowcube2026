@@ -101,6 +101,21 @@ async function refund(pr, entry, amount, { date = ctx.today, allocations } = {})
   assert.equal(query.status, 'success'); assert.deepEqual(query.data, ack)
   return { ...ack, body, key }
 }
+// 本套件独占仓库中的有效原单。筛选应在分页前完成，列表和总数使用相同条件。
+async function checkRefundListStage(rf, status) {
+  const ids = (await ctx.rows(
+    'SELECT id FROM supplier_refund_orders WHERE company_id=1 AND warehouse_id=? AND status=? ORDER BY id DESC',
+    [ctx.warehouse.id, status],
+  )).map(row => Number(row.id))
+  assert.ok(ids.includes(Number(rf.id)))
+  const url = '/supplier-refunds?status=' + status + '&pageSize=1'
+  for (const page of new Set([1, 2, ids.indexOf(Number(rf.id)) + 1])) {
+    const result = await ctx.ok('GET', url + '&page=' + page)
+    assert.equal(result.total, ids.length)
+    assert.deepEqual([result.page, result.pageSize], [page, 1])
+    assert.deepEqual(result.list.map(row => [Number(row.id), row.status]), ids.slice(page - 1, page).map(id => [id, status]))
+  }
+}
 async function confirmRefund(rf) {
   const body = { operationUuid: randomUUID() }, key = randomUUID()
   rejected(await ctx.post(`/supplier-refunds/${rf.id}/confirm`, body, { key }), 403, 'SELF_APPROVAL_FORBIDDEN')
@@ -345,11 +360,20 @@ test('本轮真实事务与API验收', { concurrency: false }, async t => {
     assert.equal(receiptProof.out.bizNo, original.receipts.find(row => Number(row.id) === Number(receipt.receipt_id)).receipt_no)
     assert.equal(Number(receiptProof.out.bizId), Number(receipt.receipt_id))
     const rf = await refund(pr, firstReceipt, '30.1200')
+    await checkRefundListStage(rf, 1)
     const before = await funds(purchase)
     await confirmRefund(rf)
+    await checkRefundListStage(rf, 2)
     assert.deepEqual(await funds(purchase), before, '确认只占额度，不收钱')
     rejected(await ctx.post(`/returns/purchase/${pr.id}/confirm`, {}, { user: 'approver' }), 409, 'SUPPLIER_REFUND_PENDING')
     const got = await receive(rf)
+    await checkRefundListStage(rf, 3)
+    for (const query of ['status=0', 'status=5', 'status=2&status=3']) {
+      rejected(await ctx.get('/supplier-refunds?' + query), 400, 'SUPPLIER_REFUND_INPUT_INVALID')
+    }
+    const hidden = must(await ctx.get('/supplier-refunds?status=3', { user: 'scoped' }))
+    assert.deepEqual([hidden.total, hidden.list], [0, []])
+    rejected(await ctx.get('/supplier-refunds?status=3', { user: 'denied' }), 403, 'SUPPLIER_REFUND_AUTH_DENIED')
     const after = await assertReceived(purchase, rf, got, before, original)
     assert.equal(after.ap.paid_amount, '69.8800')
     assert.equal(after.ap.balance, '30.1200')
@@ -448,6 +472,7 @@ test('本轮真实事务与API验收', { concurrency: false }, async t => {
     assert.equal(current.reserved, '30.0000')
     assert.equal((await funds(purchase)).incoming.length, 0)
     await ctx.ok('POST', `/supplier-refunds/${winner.id}/cancel`, { operationUuid: randomUUID() })
+    await checkRefundListStage(winner, 4)
     assert.equal((await ctx.one('SELECT budget_state FROM supplier_refund_allocations WHERE refund_id=?', [winner.id])).budget_state, 'released')
     await ctx.ok('POST', `/supplier-refunds/${loser.id}/confirm`, attempts[loserIndex].body, { key: attempts[loserIndex].key, user: 'approver' })
     const body = { operationUuid: randomUUID() }, key = randomUUID(), before = await funds(purchase), original = await originalPayments(purchase)
@@ -477,5 +502,72 @@ test('本轮真实事务与API验收', { concurrency: false }, async t => {
     const balance = await ctx.one(`SELECT a.current_balance,a.opening_balance,COALESCE(SUM(CASE WHEN t.direction=1 THEN t.amount ELSE -t.amount END),0) AS delta
       FROM finance_accounts a LEFT JOIN finance_account_transactions t ON t.account_id=a.id WHERE a.id=? GROUP BY a.id`, [ctx.income.id])
     assert.equal(units4(balance.current_balance), units4(balance.opening_balance) + units4(balance.delta))
+  })
+
+  await t.test('分批首发 6，改单将余 4 减为 3，不能再占首批 6 件，完结后 8 件可供另单', async () => {
+    const { product, containers } = await ctx.purchase({ quantity: 17, packages: [6, 3, 8] })
+    const create = async qty => {
+      const sale = await ctx.ok('POST', '/sale', ctx.saleBody(product, qty))
+      ctx.remember('sales', sale.id)
+      return sale.id
+    }
+    const id = await create(10)
+    const path = '/sale/' + id
+    const line = await ctx.one('SELECT id FROM sale_order_items WHERE order_id=?', [id])
+    const dispatch = async qty => {
+      await ctx.ok('POST', path + '/ship', { items: [{ id: Number(line.id), qty }] })
+      return Number((await ctx.one('SELECT task_id FROM sale_orders WHERE id=?', [id])).task_id)
+    }
+    await ctx.ok('POST', path + '/reserve', {})
+    const firstTaskId = await dispatch(6)
+    const targetTaskId = await dispatch(4)
+    const adjustPath = path + '/adjustment-requests'
+    const change = qty => ctx.saleBody(product, qty, { targetTaskId, changeReason: '调整未发任务数量' })
+    const report = request => ctx.ok('POST', '/warehouse-tasks/adjustment-requests/' + request + '/report-intercept',
+      { interceptable: true }, { user: 'operator' })
+    const priceCheck = change(3)
+    priceCheck.items[0].unitPrice = 9.98
+    const priceRequest = await ctx.ok('POST', adjustPath, priceCheck)
+    assert.equal(priceRequest.diffSnapshot.newTotal, 89.82)
+    await ctx.ok('POST', adjustPath + '/' + priceRequest.id + '/cancel', {})
+    // 首发前允许申请加一件，另一任务随后先出库，确认时必须重新核对。
+    const { id: beforeShip } = await ctx.ok('POST', adjustPath, change(5))
+    await report(beforeShip)
+    await ctx.shipTask(firstTaskId, containers[0])
+    const frozen = () => ctx.one('SELECT * FROM sale_ordinary_return_bases WHERE order_id=?', [id])
+    const original = await frozen()
+    const getTask = () => ctx.one('SELECT status, adjustment_requested_at FROM warehouse_tasks WHERE id=?', [targetTaskId])
+    const waiting = await getTask()
+    assert.ok(waiting.adjustment_requested_at)
+    rejected(await ctx.post(adjustPath + '/' + beforeShip + '/confirm', {}), 409, 'SALE_ADJUSTMENT_FROZEN_SOURCE_CONFLICT')
+    assert.deepEqual(await getTask(), waiting)
+    await ctx.ok('POST', adjustPath + '/' + beforeShip + '/cancel', {})
+    const reprice = change(3)
+    reprice.items[0].unitPrice = 19
+    for (const rejectedChange of [change(5), reprice]) {
+      rejected(await ctx.post(adjustPath, rejectedChange), 409, 'SALE_ADJUSTMENT_FROZEN_SOURCE_CONFLICT')
+      assert.equal((await getTask()).adjustment_requested_at, null)
+      assert.equal(Number((await ctx.one('SELECT COUNT(*) AS n FROM sale_order_adjustment_requests WHERE sale_order_id=?', [id])).n), 2)
+    }
+    for (const qty of [3, 4, 3]) {
+      const { id: request } = await ctx.ok('POST', adjustPath, change(qty))
+      await report(request)
+      await ctx.ok('POST', adjustPath + '/' + request + '/confirm', {})
+    }
+    assert.deepEqual(await frozen(), original)
+    const ledger = async () => Number((await ctx.one(
+      "SELECT COALESCE(SUM(qty),0) AS held FROM stock_reservations WHERE ref_type='sale_order' AND ref_id=? AND status=1", [id])).held)
+    const [item] = (await ctx.ok('GET', path + '/reserve-preview')).items
+    assert.deepEqual([item.quantity, item.reservedQty, item.remainToReserve, await ledger()], [9, 9, 0, 3])
+    rejected(await ctx.post(path + '/reserve', { items: [{ id: Number(line.id), qty: 6 }] }), 400)
+    assert.equal(await ledger(), 3)
+    await ctx.shipTask(targetTaskId, containers[1])
+    const final = await ctx.one('SELECT quantity,shipped_qty,reserved_qty FROM sale_order_items WHERE id=?', [line.id])
+    assert.deepEqual([Number(final.quantity), Number(final.shipped_qty), Number(final.reserved_qty)], [9, 9, 9])
+    assert.equal(await ledger(), 0)
+    assert.equal(await ctx.stock(product.id), 8)
+    const other = await create(8)
+    await ctx.ok('POST', '/sale/' + other + '/reserve', {})
+    assert.equal(Number((await ctx.one('SELECT reserved_qty FROM sale_order_items WHERE order_id=?', [other])).reserved_qty), 8)
   })
 })

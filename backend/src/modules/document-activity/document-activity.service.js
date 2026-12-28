@@ -146,7 +146,41 @@ async function loadRelatedOperations(related) {
   }
   return events
 }
-async function loadBusinessEvents(type, id, doc) {
+// 销退收货和返货出库来自不同任务表，数字 ID 可能相同。先分来源再核任务，不能凭同号放行。
+async function visibleReturnEvents(rows, type, id, doc, user, progress) {
+  const parsed = rows.map(row => {
+    const payload = parsePayload(row.payload_json)
+    const reverse = type === 'sale-return' && (row.event_type === 'RETURN_REVERSE_REQUESTED'
+      || (row.event_type === 'RETURN_CANCELLED' && payload?.inventoryDirection === 'out'))
+    return { row, payload, reverse }
+  })
+  let reverseTasks = []
+  if (parsed.some(event => event.reverse)) {
+    const { scopeFilter } = require('../../utils/warehouseScope')
+    const scope = scopeFilter(user?.warehouseIds, 'warehouse_id')
+    ;[reverseTasks] = await pool.query(
+      "SELECT id,task_no FROM warehouse_tasks WHERE task_type='sale_return_out' AND return_id=? AND deleted_at IS NULL" + scope.sql,
+      [id, ...scope.params],
+    )
+  }
+  const byId = tasks => new Map(tasks.map(t => [Number(t.id), t.task_no]))
+  const normal = byId(progress.returnTasks || [])
+  const outgoing = byId(reverseTasks)
+  return parsed.filter(({ row, payload, reverse }) => {
+    if (row.return_no && doc.returnNo && row.return_no !== doc.returnNo) return false
+    // 单据级事件及没有任务关联的旧历史保留。坏引用不能降级成无关联记录。
+    if (row.payload_json == null) return true
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return false
+    if (!Object.hasOwn(payload, 'taskId') && !Object.hasOwn(payload, 'taskNo')) return true
+    const direction = type === 'purchase-return' || reverse ? 'out' : 'in'
+    if (payload.inventoryDirection != null && payload.inventoryDirection !== direction) return false
+    const tasks = reverse ? outgoing : normal
+    const taskId = typeof payload.taskId === 'string' && /^[1-9]\d*$/.test(payload.taskId) ? Number(payload.taskId) : payload.taskId
+    return validId(taskId) && tasks.has(taskId) && (payload.taskNo == null || payload.taskNo === tasks.get(taskId))
+  }).map(event => event.row)
+}
+
+async function loadBusinessEvents(type, id, doc, user, returnProgress) {
   if (type === 'product') {
     const [rows] = await pool.query('SELECT * FROM product_price_history WHERE product_id=? ORDER BY id DESC', [id])
     return rows.map(row => ({ id:`price-history-${row.id}`,priceHistoryId:Number(row.id),title:'历史商品改价',description:`${row.price_type}：${row.old_price == null ? '未记录' : Number(row.old_price).toFixed(4)} → ${row.new_price == null ? '未记录' : Number(row.new_price).toFixed(4)}${row.remark ? `；${row.remark}` : ''}`,createdAt:row.created_at,createdByName:row.change_source === 'approval' ? null : row.operator_name,source:row.change_source === 'approval' ? '商品价格历史（原操作人角色未留存）' : '商品价格历史' }))
@@ -157,23 +191,25 @@ async function loadBusinessEvents(type, id, doc) {
     ;[rows] = await pool.query('SELECT * FROM transfer_order_events WHERE transfer_order_id=? ORDER BY id DESC', [id])
   } else if (type === 'purchase-return' || type === 'sale-return') {
     ;[rows] = await pool.query('SELECT * FROM return_order_events WHERE return_type=? AND return_id=? ORDER BY id DESC', [type === 'sale-return' ? 'sale' : 'purchase', id])
+    rows = await visibleReturnEvents(rows, type, id, doc, user, returnProgress)
   }
   return rows.map(e => ({ id: `business-${e.id}`, title: e.title, description: e.description, createdByName: e.created_by_name, createdAt: e.created_at, source: '业务事件' }))
 }
 async function getActivity(type, id, user) {
   // Authorization and data scope must finish before any event/quantity read.
   let doc = await loadDocument(type, id, user)
+  const returnProgress = type === 'sale-return' || type === 'purchase-return' ? await buildProgress(type, id, doc, user) : null
   const [rawOperations, rawBusinessEvents] = await Promise.all([
-    loadOperations(type, id), loadBusinessEvents(type, id, doc),
+    loadOperations(type, id), loadBusinessEvents(type, id, doc, user, returnProgress),
   ])
   const scoped = type === 'sale' ? await scopeSaleHistory(id,doc,rawOperations,rawBusinessEvents,user.warehouseIds) : { doc,operations:rawOperations,businessEvents:rawBusinessEvents }
   doc = scoped.doc
   const { operations,businessEvents } = scoped
-  const progress = await buildProgress(type, id, doc, user)
+  const progress = returnProgress || await buildProgress(type, id, doc, user)
   let related = []
   if (type === 'sale-return') {
-    const [tasks] = await pool.query("SELECT id FROM return_tasks WHERE return_type='sale' AND return_id=?", [id])
-    related = tasks.map(t => ['return-task', t.id])
+    // 关联操作和旧路径沿用进度页核过的可见任务，不再按退货单重新放大范围。
+    related = (progress.taskIds || []).map(taskId => ['return-task', taskId])
   } else if (['purchase-return','sale','wave'].includes(type)) related = (progress.taskIds || []).map(taskId=>['warehouse-task',taskId])
   let relatedEvents = await loadRelatedOperations(related)
   if (type === 'sale' && relatedEvents.length) {

@@ -2,7 +2,8 @@
 import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, expect, test, vi } from 'vitest'
-import { getByRole } from '@testing-library/dom'
+import { fireEvent, getByRole } from '@testing-library/dom'
+import { DatePicker } from './DatePicker'
 import RefundQueryDialog from '@/pages/refunds/RefundQueryDialog'
 import { PaymentQueryDialog } from './PaymentQueryDialog'
 import { EMPTY_PAYMENT_QUERY } from './paymentQuery'
@@ -27,6 +28,46 @@ test('refund查询与其他查询一致：打开直达文本条件，不自动�
   expect(apply).not.toHaveBeenCalled()
   act(() => getByRole(document.body, 'button', { name:'取消' }).click())
   expect(close).toHaveBeenCalledTimes(1)
+})
+
+function invalidDateQuery() {
+  const apply = vi.fn()
+  const reset = vi.fn()
+  draw(<QueryDialog open dialogId="guard-invalid-date" title="日期查询"
+    onReset={reset} onApply={apply} onClose={vi.fn()}>
+    <input aria-label="关键字" onKeyDown={e => { if (e.key === 'Enter') apply() }} />
+    <DatePicker aria-label="开始日期" value="2024-02-29" onChange={vi.fn()} />
+  </QueryDialog>)
+  const input = getByRole(document.body, 'textbox', { name: '开始日期' }) as HTMLInputElement
+  act(() => { fireEvent.change(input, { target: { value: '2025-02-29' } }); fireEvent.focusOut(input) })
+  expect(input.validity.customError).toBe(true)
+  return { input, apply, reset }
+}
+
+test.each(['按钮', '回车'])('日期无效时不通过%s应用旧日期，保留原文和提示', method => {
+  const { input, apply } = invalidDateQuery()
+  act(() => {
+    if (method === '按钮') getByRole(document.body, 'button', { name: '查询' }).click()
+    else fireEvent.keyDown(getByRole(document.body, 'textbox', { name: '关键字' }), { key: 'Enter' })
+  })
+  expect(apply).not.toHaveBeenCalled()
+  expect(input.value).toBe('2025-02-29')
+  expect(input.getAttribute('aria-invalid')).toBe('true')
+  expect(document.activeElement).toBe(input)
+  expect(getByRole(document.body, 'alert').textContent).toContain('有效日期')
+})
+
+test('重置值与原日期相同时也清除尚未应用的错误文本和校验', () => {
+  const { input, apply, reset } = invalidDateQuery()
+  act(() => getByRole(document.body, 'button', { name: '重置' }).click())
+  expect(reset).toHaveBeenCalledOnce()
+  expect(apply).not.toHaveBeenCalled()
+  expect(input.value).toBe('2024-02-29')
+  expect(input.validity.valid).toBe(true)
+  expect(input.hasAttribute('aria-invalid')).toBe(false)
+  expect(document.querySelector('[role="alert"]')).toBeNull()
+  act(() => getByRole(document.body, 'button', { name: '查询' }).click())
+  expect(apply).toHaveBeenCalledOnce()
 })
 
 test('账款查询的字段有明确名称；清空只改变草稿，查询沿原值应用并关闭', () => {

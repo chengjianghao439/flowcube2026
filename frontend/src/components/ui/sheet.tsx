@@ -1,5 +1,6 @@
 "use client"
 
+import { useDialogFocusReturn } from '@/hooks/useDialogFocusReturn'
 import { useVisibleDisclosure } from '@/hooks/useVisibleDisclosure'
 import * as React from "react"
 import * as SheetPrimitive from "@radix-ui/react-dialog"
@@ -8,9 +9,15 @@ import { X } from "lucide-react"
 
 import { cn } from "@/lib/utils"
 
+const SheetState = React.createContext({ open: false, modal: true })
+
 function Sheet(props: React.ComponentProps<typeof SheetPrimitive.Root>) {
   const disclosure = useVisibleDisclosure(props)
-  return <SheetPrimitive.Root {...props} {...disclosure} />
+  return (
+    <SheetState.Provider value={{ open: disclosure.open, modal: props.modal !== false }}>
+      <SheetPrimitive.Root {...props} {...disclosure} />
+    </SheetState.Provider>
+  )
 }
 
 const SheetPortal = SheetPrimitive.Portal
@@ -58,22 +65,43 @@ interface SheetContentProps
 const SheetContent = React.forwardRef<
   React.ElementRef<typeof SheetPrimitive.Content>,
   SheetContentProps
->(({ side = "right", className, children, closeLabel = "关闭", ...props }, ref) => (
-  <SheetPortal>
-    <SheetOverlay />
-    <SheetPrimitive.Content
-      ref={ref}
-      className={cn("fc-sheet", sheetVariants({ side }), className)}
-      {...props}
-    >
-      {children}
-      <SheetPrimitive.Close className="absolute right-4 top-4 rounded-[6px] p-1 text-muted-foreground opacity-80 ring-offset-background transition-colors hover:bg-muted hover:text-foreground hover:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:pointer-events-none data-[state=open]:bg-secondary">
-        <X className="h-4 w-4" />
-        <span className="sr-only">{closeLabel}</span>
-      </SheetPrimitive.Close>
-    </SheetPrimitive.Content>
-  </SheetPortal>
-))
+>(({ side = "right", className, children, closeLabel = "关闭", onOpenAutoFocus, onCloseAutoFocus, onInteractOutside, ...props }, ref) => {
+  const { open, modal } = React.useContext(SheetState)
+  const outside = React.useRef(false)
+  const focusReturn = useDialogFocusReturn({
+    captureOpen: open,
+    forwardOnClose: true,
+    onOpenAutoFocus(event) {
+      outside.current = false
+      onOpenAutoFocus?.(event)
+    },
+    onCloseAutoFocus(event) {
+      onCloseAutoFocus?.(event)
+      if (outside.current) event.preventDefault()
+    },
+  })
+  return (
+    <SheetPortal>
+      <SheetOverlay />
+      <SheetPrimitive.Content
+        ref={ref}
+        className={cn("fc-sheet", sheetVariants({ side }), className)}
+        {...props}
+        {...focusReturn}
+        onInteractOutside={event => {
+          onInteractOutside?.(event)
+          if (!modal && !event.defaultPrevented) outside.current = true
+        }}
+      >
+        {children}
+        <SheetPrimitive.Close className="absolute right-4 top-4 rounded-[6px] p-1 text-muted-foreground opacity-80 ring-offset-background transition-colors hover:bg-muted hover:text-foreground hover:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:pointer-events-none data-[state=open]:bg-secondary">
+          <X className="h-4 w-4" />
+          <span className="sr-only">{closeLabel}</span>
+        </SheetPrimitive.Close>
+      </SheetPrimitive.Content>
+    </SheetPortal>
+  )
+})
 SheetContent.displayName = SheetPrimitive.Content.displayName
 
 const SheetHeader = ({

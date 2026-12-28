@@ -40,6 +40,52 @@ test('valid templates and settlement text preserve the existing first-sheet cont
     assert.equal(parsed.length, 2)
   }
 })
+test('价表 CSV 的商品编码和售价保留原始文本和行号，普通导入沿用原类型', async () => {
+  const csv = Buffer.from('价表,编码,售价\n2,1,0\n2,"0001","   "\n\n2,12345678901234567890,true\n2,2026-02-03,12.3400\n')
+  const rows = await parseBudgetedRows(csv, { entity: 'priceListItems', preserveRowNumbers: true })
+  assert.deepEqual(rows[1], ['2', '1', '0'])
+  assert.deepEqual(rows[2], ['2', '0001', '   '])
+  assert.deepEqual(rows[4], ['2', '12345678901234567890', 'true'])
+  assert.deepEqual(rows[5], ['2', '2026-02-03', '12.3400'])
+  const stock = await parseBudgetedRows(Buffer.from('商品,仓库,数量\nSKU,2,12.5\n'), { entity: 'stock' })
+  assert.deepEqual(stock[1], ['SKU', 2, 12.5])
+})
+test('价表 XLSX 保留数值和文本的区别，任何列的公式都不能拿缓存当原值', async () => {
+  const wb = new ExcelJS.Workbook()
+  const sheet = wb.addWorksheet('价格表明细')
+  sheet.addRows([
+    ['价格表ID*', '商品编码*', '销售价*'],
+    [2, '0001', 0],
+    [2, '12345678901234567890', '12.3400'],
+    [2, 1, true],
+    [{ formula: '1+1', result: 2 }, { formula: '"SKU"', result: 'SKU' }, { formula: '2+3', result: 71.5 }],
+    [2, new Date('2026-02-03T00:00:00Z'), { formula: '2+3' }],
+  ])
+  sheet.getCell('B4').numFmt = '0000'
+  sheet.getCell('C8').value = 0
+  const rows = await parseBudgetedRows(Buffer.from(await wb.xlsx.writeBuffer()), { entity: 'priceListItems', preserveRowNumbers: true })
+  assert.deepEqual(rows[1], [2, '0001', 0])
+  assert.deepEqual(rows[2], [2, '12345678901234567890', '12.3400'])
+  assert.deepEqual(rows[3], [2, 1, true])
+  for (const cell of [...rows[4], rows[5][2]]) assert.deepEqual(cell, { formula: true })
+  assert.ok(rows[5][1] instanceof Date)
+  assert.equal(rows[7][2], 0)
+})
+test('下载的价格表模板将编码列预设为文本，不改变三列表头和其他列类型', async () => {
+  const template = await service.buildPriceListTemplate()
+  const wb = new ExcelJS.Workbook()
+  await wb.xlsx.load(template.buffer)
+  const sheet = wb.worksheets[0]
+  assert.deepEqual(sheet.getRow(1).values.slice(1), ['价格表ID*', '商品编码*', '销售价*'])
+  assert.equal(sheet.getColumn(2).numFmt, '@')
+  assert.notEqual(sheet.getColumn(1).numFmt, '@')
+  assert.notEqual(sheet.getColumn(3).numFmt, '@')
+})
+test('价表专属解析仍在进入事务前拒绝超行、超列和超长文本', async () => {
+  for (const csv of ['价表,编码,售价\n' + '1,A,2\n'.repeat(1001), '价格表,编码,售价\n2,A,0,x', '价格表,编码,售价\n2,' + '0'.repeat(2049) + ',0']) {
+    await rejectedWithoutWrites(() => service.importPriceListItems({ fileBuffer: Buffer.from(csv) }))
+  }
+})
 test('CSV record strings, rows, and columns accept their precise boundaries', async () => {
   const text = 'x'.repeat(2048)
   const csv = 'code,name\n' + Array.from({ length: 1000 }, (_, i) => `C${i},${i ? 'fixture' : text}`).join('\n')
@@ -117,6 +163,30 @@ test('HTTP admission rejects before allocation and releases both completed and a
   } finally { for (const release of releases) release(); await new Promise(resolve => server.close(resolve)) }
 })
 
+test('知识解析同步启动失败不占名额，恢复后仍限制两个真实解析进程', async () => {
+  const fs = require('node:fs'), path = require('node:path'), vm = require('node:vm')
+  const childProcess = require('node:child_process'), { createRequire } = require('node:module')
+  const filename = require.resolve('../backend/src/modules/knowledge/knowledge.parser')
+  const localRequire = createRequire(filename), isolated = { exports: {} }
+  let attempts = 0
+  function fork(...args) {
+    attempts++
+    if (attempts <= 2) throw new Error('synthetic synchronous fork failure')
+    return childProcess.fork(...args)
+  }
+  vm.runInNewContext(fs.readFileSync(filename, 'utf8'), {
+    require: id => id === 'node:child_process' ? { fork } : localRequire(id),
+    module: isolated, __dirname: path.dirname(filename), Buffer, process, setTimeout, clearTimeout,
+  }, { filename })
+  const parser = isolated.exports
+  const data = await parser.buildCategoryImportTemplateBuffer([{ id: 1, name: '样例', level: 1, path: '', status: 1 }])
+  const parse = () => parser.parseUploadedFile('small.xlsx', data)
+  for (let i = 0; i < 2; i++) await assert.rejects(parse(), /synthetic synchronous fork failure/)
+  const results = await Promise.allSettled([parse(), parse(), parse()])
+  assert.deepEqual(results.map(r => r.value?.parseStatus || r.reason?.code), ['ready', 'ready', 'KB_PARSE_BUSY'])
+  assert.equal(attempts, 4)
+  assert.equal((await parse()).parseStatus, 'ready')
+})
 test('knowledge parser parses valid XLSX in isolated worker and rejects high-ratio ZIP bombs before inflation', async () => {
   const kbParser = require('../backend/src/modules/knowledge/knowledge.parser')
   const categories = [{ id: 1, name: '百隆', level: 1, path: '', status: 1 }]

@@ -1,7 +1,9 @@
 const { pool } = require('../../config/db')
+const { withTransaction } = require('../../utils/tx')
 const AppError = require('../../utils/AppError')
 const { generateMasterCode } = require('../../utils/codeGenerator')
 const { getCustomerCreditUsed } = require('../../utils/creditExposure')
+const { frozenAmountJoin, frozenAmountColumns, viewFrozenAmounts } = require('../sale/sale.frozen-amounts')
 const { normalizePagination } = require('../../utils/pagination')
 const { normalizePartyProfile } = require('../../utils/partyProfile')
 const { scopeFilter } = require('../../utils/warehouseScope')
@@ -43,7 +45,7 @@ const fmt = r => ({
   createdAt:r.created_at,
 })
 
-async function assertCustomerDeletable(id) {
+async function assertCustomerDeletable(conn, id) {
   const checks = [
     { sql: 'SELECT 1 FROM sale_orders WHERE customer_id=? LIMIT 1', label: '销售订单' },
     { sql: 'SELECT 1 FROM sale_returns WHERE customer_id=? LIMIT 1', label: '销售退货单' },
@@ -53,7 +55,7 @@ async function assertCustomerDeletable(id) {
     { sql: 'SELECT 1 FROM sale_credit_overrides WHERE customer_id=? AND deleted_at IS NULL LIMIT 1', label: '超额授信申请' },
   ]
   for (const check of checks) {
-    const [rows] = await pool.query(check.sql, [id])
+    const [rows] = await conn.query(check.sql, [id])
     if (rows[0]) {
       throw new AppError(`客户已被${check.label}引用，禁止删除；请改为停用`, 409)
     }
@@ -62,11 +64,11 @@ async function assertCustomerDeletable(id) {
 
 async function findAll({ page=1, pageSize=20, keyword='' }) {
   // clamp：防止 pageSize=99999 全表拉取（此前手写 offset 无上限）
-  const { pageSize: ps, offset } = normalizePagination({ page, pageSize })
+  const { page: currentPage, pageSize: ps, offset } = normalizePagination({ page, pageSize })
   const like=`%${keyword}%`
   const [rows] = await pool.query(`SELECT * FROM sale_customers WHERE deleted_at IS NULL AND (code LIKE ? OR name LIKE ?) ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`,[like,like,ps,offset])
   const [[{total}]] = await pool.query(`SELECT COUNT(*) AS total FROM sale_customers WHERE deleted_at IS NULL AND (code LIKE ? OR name LIKE ?)`,[like,like])
-  return { list:rows.map(fmt), pagination:{page,pageSize:ps,total} }
+  return { list:rows.map(fmt), pagination: { page: currentPage, pageSize: ps, total } }
 }
 async function findAllActive() {
   const [rows] = await pool.query('SELECT id,code,name,price_level FROM sale_customers WHERE deleted_at IS NULL AND is_active=1 ORDER BY name ASC')
@@ -115,9 +117,13 @@ async function update(id,{name,contact,phone,email,address,remark,isActive,settl
   } catch (e) { await conn.rollback(); throw e } finally { conn.release() }
 }
 async function softDelete(id) {
-  await findById(id)
-  await assertCustomerDeletable(id)
-  await pool.query('UPDATE sale_customers SET deleted_at=NOW() WHERE id=? AND deleted_at IS NULL',[id])
+  return withTransaction(async conn => {
+    // 先等持有主档共享锁的草稿提交，再建立引用查询的读快照。
+    const [[row]] = await conn.query('SELECT id FROM sale_customers WHERE id=? AND deleted_at IS NULL FOR UPDATE', [id])
+    if (!row) throw new AppError('客户不存在', 404)
+    await assertCustomerDeletable(conn, id)
+    await conn.query('UPDATE sale_customers SET deleted_at=NOW() WHERE id=? AND deleted_at IS NULL', [id])
+  }, { pool })
 }
 /** 客户用信情况：额度 / 已用授信 / 可用 / 用信率（%）。creditLimit=null 表示未启用信控 */
 async function getCustomerCredit(id) {
@@ -166,8 +172,9 @@ async function getPerformance(id, scopeWarehouseIds = null) {
               ) THEN 'partial_ship_closed'
               ELSE so.closed_reason
             END AS closed_reason,
-            GREATEST(0, so.total_amount - COALESCE(so.discount_amount, 0)) AS net_amount
-       FROM sale_orders so
+            GREATEST(0, so.total_amount - COALESCE(so.discount_amount, 0)) AS net_amount,
+            ${frozenAmountColumns('so', { adjustedOnly: true })}
+       FROM sale_orders so ${frozenAmountJoin()}
       WHERE so.customer_id = ? AND so.deleted_at IS NULL AND so.status IN (2, 3, 4, 6)${soScope.sql}
       ORDER BY so.created_at DESC, so.id DESC`,
     [id, ...soScope.params],
@@ -202,7 +209,8 @@ async function getPerformance(id, scopeWarehouseIds = null) {
   for (const r of soRows) {
     const status = Number(r.status)
     const closedReason = r.closed_reason || null
-    const netAmount = Math.round(Number(r.net_amount || 0) * 100) / 100
+    const netAmount = viewFrozenAmounts(r, { adjustedOnly: true }).frozenNetAmount
+      ?? Math.round(Number(r.net_amount || 0) * 100) / 100
     totalOrderAmount += netAmount
     if (status === 4) completedCount += 1
     if (closedReason === 'partial_ship_closed' || closedReason === 'partial_ship_close') partialCloseCount += 1

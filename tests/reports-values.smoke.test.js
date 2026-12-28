@@ -21,6 +21,7 @@
  * 利润库存按专属仓库及日期做精确断言，finally 清理本次夹具。
  */
 
+const { isDeepStrictEqual } = require('node:util')
 const {
   createLogger,
   prepareSmokeContext,
@@ -38,6 +39,119 @@ function cnYmd(d) {
   const t = new Date(d.getTime() + 8 * 3600000) // 转 +08:00 表示
   const pad = (n) => String(n).padStart(2, '0')
   return `${t.getUTCFullYear()}-${pad(t.getUTCMonth() + 1)}-${pad(t.getUTCDate())}`
+}
+
+// 只构造报表读取的事实。出库、质检和退货结算另由业务链回归覆盖。
+async function verifyReturnRevenue({ pool, customer, warehouse, product, order, day, log, near }) {
+  const [[line]] = await pool.query('SELECT id, product_code FROM sale_order_items WHERE order_id=?', [order])
+  const ref = randomRef('PRRT')
+  const policy = 'cash-cents-v1'
+  const params = { startDate: day, endDate: day, scopeWarehouseIds: [warehouse] }
+  let returnId, taskId
+  try {
+    await pool.query('UPDATE sale_orders SET cash_policy=? WHERE id=?', [policy, order])
+    await pool.query('UPDATE sale_order_items SET shipped_qty=10 WHERE id=?', [line.id])
+    const source = { version: 2, items: [{ id: line.id, productId: product, warehouseId: warehouse,
+      quantity: '10.00', unitPrice: '20.00000000', amount: '200.00', unit: '个' }] }
+    await pool.query(`INSERT INTO sale_ordinary_return_bases
+      (order_id,gross_basis,discount_basis,net_basis,source_snapshot,basis_origin)
+      VALUES (?,200,3,197,?,'first_real_ship')`, [order, JSON.stringify(source)])
+    const [ret] = await pool.query(`INSERT INTO sale_returns
+      (return_no,customer_id,customer_name,warehouse_id,warehouse_name,sale_order_id,status,executed_at,
+       total_amount,operator_id,operator_name,ordinary_net_basis_order_id,cash_policy)
+      VALUES (?,?,?,?,'利润同名仓',?,3,NOW(),19.70,1,'报表测试员',?,?)`,
+    [ref, customer.id, customer.name, warehouse, order, order, policy])
+    returnId = ret.insertId
+    const [item] = await pool.query(`INSERT INTO sale_return_items
+      (return_id,sale_item_id,product_id,product_code,product_name,unit,quantity,unit_price,amount)
+      VALUES (?,?,?,?,'利润商品','个',2,20,39.40)`, [returnId, line.id, product, line.product_code])
+    const [task] = await pool.query(`INSERT INTO return_tasks
+      (task_no,return_type,return_id,return_no,warehouse_id,status) VALUES (?,'sale',?,?,?,4)`,
+    [randomRef('PRQA'), returnId, ref, warehouse])
+    taskId = task.insertId
+    const [qa] = await pool.query(`INSERT INTO return_task_items
+      (task_id,return_item_id,product_id,product_code,product_name,unit,expected_qty,received_qty,checked_qty,rejected_qty,putaway_qty)
+      VALUES (?,?,?,?,'利润商品','个',2,2,2,1,1)`, [taskId, item.insertId, product, line.product_code])
+    const assertRevenue = async label => {
+      const data = await reportsSvc.profitAnalysis(params)
+      const sku = data.products.find(r => r.id === product)
+      log.assert(label, near(data.summary.saleAmount, 177.30) && near(sku?.revenueAmount, 177.30)
+        && near(sku?.totalQty, 9) && near(sku?.costAmount, 90) && near(sku?.grossProfit, 87.30),
+      JSON.stringify({ revenue: sku?.revenueAmount, profit: sku?.grossProfit, qty: sku?.totalQty }))
+    }
+    await assertRevenue('仅有分位策略和意图，未存执行证明的申请金额仍按合格量折算')
+    const proof = { version: 2, cashPolicy: policy, shipped: [{ id: line.id, quantity: '10.00' }],
+      priorQualified: [{ id: line.id, quantity: '0.00' }], priorFinancial: '0.00' }
+    await pool.query(`INSERT INTO sale_ordinary_return_receipts
+      (order_id,return_item_id,return_task_item_id,qualified_qty,gross_amount,financial_amount,cash_execution_basis)
+      VALUES (?,?,?,1,20,19.70,?)`, [order, item.insertId, qa.insertId, JSON.stringify(proof)])
+    await pool.query('UPDATE sale_return_items SET amount=19.70 WHERE id=?', [item.insertId])
+    await assertRevenue('退两件合格一件，已执行的19.70元不得再次折半，商品利润与订单一致')
+  } finally {
+    await pool.query('DELETE FROM sale_ordinary_return_receipts WHERE order_id=?', [order])
+    if (taskId) {
+      await pool.query('DELETE FROM return_task_items WHERE task_id=?', [taskId])
+      await pool.query('DELETE FROM return_tasks WHERE id=?', [taskId])
+    }
+    if (returnId) {
+      await pool.query('DELETE FROM sale_return_items WHERE return_id=?', [returnId])
+      await pool.query('DELETE FROM sale_returns WHERE id=?', [returnId])
+    }
+    await pool.query('DELETE FROM sale_ordinary_return_bases WHERE order_id=?', [order])
+  }
+}
+
+async function verifyAdjustedSale({ pool, warehouse, product, order, day, log, near }) {
+  const customers = require('../backend/src/modules/customers/customers.service')
+  const dashboard = require('../backend/src/modules/dashboard/dashboard.service')
+  const [[line]] = await pool.query('SELECT id FROM sale_order_items WHERE order_id=?', [order])
+  const [customer] = await pool.query("INSERT INTO sale_customers (code,name,credit_limit) VALUES (?,'折扣测试',177.20)",
+    [randomRef('FR')])
+  const id = customer.insertId
+  try {
+    // 10 件折 3 元，首发 6 件后改为 9 件。原价与原折扣仍在单头，实际每件 19.70 元。
+    await pool.query("UPDATE sale_orders SET customer_id=?,customer_name='折扣测试',sale_date=?,cash_policy='cash-cents-v1' WHERE id=?",
+      [id, day, order])
+    await pool.query('UPDATE sale_order_items SET shipped_qty=6 WHERE id=?', [line.id])
+    const source = { version: 2, items: [{ id: line.id, productId: product, warehouseId: warehouse,
+      quantity: '10.00', unitPrice: '20.00000000', amount: '200.00', unit: '个' }] }
+    await pool.query(`INSERT INTO sale_ordinary_return_bases
+      (order_id,gross_basis,discount_basis,net_basis,source_snapshot,basis_origin)
+      VALUES (?,200,3,197,?,'first_real_ship')`, [order, JSON.stringify(source)])
+    await pool.query(`INSERT INTO payment_records (type,order_id,order_no,party_name,total_amount,paid_amount,balance,status)
+      SELECT 2,id,order_no,customer_name,118.20,0,118.20,1 FROM sale_orders WHERE id=?`, [order])
+    const history = await customers.getPerformance(id, [warehouse])
+    log.assert('客户履约汇总及最近订单都用当前原行预算的成交净额', near(history.totalOrderAmount, 177.30)
+      && near(history.recentOrders[0]?.netAmount, 177.30) && near(history.unpaidReceivableAmount, 118.20))
+    const warning = await dashboard.getCreditWarning({ page: 1, pageSize: 100 })
+    const hit = warning.list.find(row => row.customerId === id)
+    log.assert('未发用信59.10与已发118.20合计177.30，先按实际用信筛出超限客户再分页', hit?.over && near(hit.used, 177.30))
+    const check = async (label, net, cost) => {
+      const scopeWarehouseIds = [warehouse]
+      const p = await reportsSvc.profitAnalysis({ startDate: day, endDate: day, scopeWarehouseIds })
+      const k = await reportsSvc.kpiMetrics({ period: day.slice(0, 7), months: 1, scopeWarehouseIds })
+      await compareKpiReport(log, label, { period: day.slice(0, 7), months: 2, scopeWarehouseIds })
+      const sku = p.products.find(row => row.id === product)
+      log.assert(label + '利润汇总、订单、商品按同一份已发预算计算',
+        near(p.summary.saleAmount, net) && near(p.saleOrders[0]?.totalAmount, net) && near(sku?.revenueAmount, net)
+        && near(sku?.costAmount, cost) && near(sku?.grossProfit, net - cost))
+      log.assert(label + '按业务月计算的指标、趋势和分仓金额一致',
+        near(k.metrics.find(row => row.key === 'gmv')?.current, net) && near(k.trend[0]?.gmv, net)
+        && near(k.byWarehouse[0]?.gmv, net) && near(k.byWarehouse[0]?.grossProfit, net - cost))
+      log.assert(label + '接口不返回冻结快照和内部列', !/source_snapshot|_frozenAmount|gross_basis/.test(
+        JSON.stringify([history, warning, p, k])))
+    }
+    await check('分批改单后', 118.20, 60)
+    await pool.query('UPDATE sale_order_items SET shipped_qty=9 WHERE id=?', [line.id])
+    await pool.query('UPDATE sale_orders SET status=4 WHERE id=?', [order])
+    await check('整单交付后', 177.30, 90)
+  } finally {
+    await pool.query('DELETE FROM payment_records WHERE type=2 AND order_id=?', [order])
+    await pool.query('DELETE FROM sale_ordinary_return_bases WHERE order_id=?', [order])
+    await pool.query('DELETE FROM sale_order_items WHERE order_id=?', [order])
+    await pool.query('DELETE FROM sale_orders WHERE id=?', [order])
+    await pool.query('DELETE FROM sale_customers WHERE id=?', [id])
+  }
 }
 
 // 利润库存用专属仓库做精确断言；每次只清理本函数创建的 ID。
@@ -95,6 +209,13 @@ async function verifyProfitAnalysis(ctx, log) {
     await addOrder(900, 0, [[0, 1, 900, 3]], { date: '2040-06-14' })
     await addOrder(900, 0, [[0, 1, 900, 3]], { status: 5 })
     const params = { startDate: day, endDate: day, scopeWarehouseIds: [a] }
+    for (const invalid of [{ startDate: '2041-02-29' }, { endDate: '0999-12-31' }, { endDate: '2040-06-14' }]) {
+      let error
+      try { await reportsSvc.profitAnalysis({ ...params, ...invalid }) } catch (e) { error = e }
+      log.assert('利润报表拒绝不可能、越界或倒序日期', error?.statusCode === 400 && error?.code === 'INVALID_PROFIT_DATE_RANGE')
+    }
+    const throughEnd = await reportsSvc.profitAnalysis({ ...params, endDate: '9999-12-31' })
+    log.assert('利润报表包含 MySQL 最后一天，开始日期之前的订单仍排除', near(throughEnd.summary.saleAmount, 540))
     const saleStats = await reportsSvc.saleStats(params)
     log.assert('销售统计按整单明细仓限定，月和客户金额均排除混仓单', near(saleStats.byMonth[0]?.totalAmount, 600)
       && near(saleStats.byCustomer[0]?.totalAmount, 600))
@@ -127,6 +248,80 @@ async function verifyProfitAnalysis(ctx, log) {
     const { getProfitAnalysisExportPayload } = require('../backend/src/modules/export/export.service')
     const exported = await getProfitAnalysisExportPayload(params)
     log.assert('导出复用折后毛利与授权仓库存口径', exported.sheets[0].rows.some(r => r.totalAmount === '270.00' && r.grossProfit === '240.00') && exported.sheets[2].rows.length === 30 && exported.sheets[3].rows.every(r => r.currentQty === '1.00'))
+    const adjustedDay = '2040-07-17'
+    await verifyAdjustedSale({ pool, warehouse: a, product: products[4], day: adjustedDay, log, near,
+      order: await addOrder(180, 3, [[4, 9, 180, 10]], { date: adjustedDay, status: 3 }) })
+    const returnDay = '2040-06-17'
+    await verifyReturnRevenue({ pool, customer, warehouse: a, product: products[3], day: returnDay, log, near,
+      order: await addOrder(200, 3, [[3, 10, 200, 10]], { date: returnDay }) })
+
+    // 全部同额同刻，订单取 ID 降序，商品取 ID 升序。第 21 行须进总额、不能串榜。
+    const rankDay = '2040-06-18', ranked = []
+    for (let i = 0; i < 21; i++) {
+      ranked.push(await addOrder(20.1111, 0, [[i, 1, 20.1111, 1.0049]], { date: rankDay }))
+    }
+    await addOrder(999, 0, [[21, 1, 999, 1]], { date: rankDay, status: 3 })
+    const reportQueries = require('../backend/src/modules/reports/reports.query')
+    const rankParams = { startDate: rankDay, endDate: rankDay, scopeWarehouseIds: [a] }
+    const raw = await reportQueries.fetchProfitAnalysisRows(rankParams)
+    log.assert('利润双榜分别截取 20 条，未发货单不入榜，同额排序保留各自的方向',
+      isDeepStrictEqual(raw.saleRows.map(r => r.id), ranked.slice(1).reverse())
+      && isDeepStrictEqual(raw.productRows.map(r => r.id), products.slice(0, 20)))
+    log.assert('利润汇总覆盖截断前的 21 笔四位金额，日期和 DECIMAL 保持原驱动类型',
+      near(raw.summaryRow.saleAmount, 422.3331) && near(raw.summaryRow.costAmount, 21.1029)
+      && raw.saleRows.every(r => r.created_at instanceof Date && typeof r.total_amount === 'string' && near(r.gross_profit, 19.1062))
+      && raw.productRows.every(r => typeof r.revenue_amount === 'string' && near(r.gross_profit, 19.1062)))
+    const manyItemsDay = '2040-06-19'
+    await addOrder(300, 30, items, { date: manyItemsDay })
+    const manyItems = await reportsSvc.profitAnalysis({ ...params, startDate: manyItemsDay, endDate: manyItemsDay })
+    log.assert('一笔多商品的两榜不互相扩大', manyItems.saleOrders.length === 1 && manyItems.products.length === 2)
+    const noSale = await reportsSvc.profitAnalysis({ ...params, startDate: '2040-06-20', endDate: '2040-06-20' })
+    log.assert('无成交时两榜没有空行，库存独立展示', noSale.saleOrders.length === 0 && noSale.products.length === 0
+      && noSale.summary.saleAmount === 0 && noSale.summary.costAmount === 0 && noSale.stockValue.length === 30)
+
+    // 同一商品两行部分出库。折扣除法在计算税率之前不落列，商品分摊则读取已物化的订单净额。
+    const fineDay = '2040-06-21'
+    const addFineOrder = async () => {
+      const id = await addOrder(31.8517, 0.9911, [[0, 2.5, 25.2778, 0.9901], [0, 1, 6.574, 0]], { date: fineDay, status: 3 })
+      await pool.query(`UPDATE sale_order_items
+        SET unit_price=IF(quantity=2.5,10.1111,6.574), shipped_qty=IF(quantity=2.5,1.25,0.25)
+        WHERE order_id=?`, [id])
+      return id
+    }
+    const fineId = await addFineOrder()
+    const [invoice] = await pool.query(`INSERT INTO fin_invoices
+      (company_id,invoice_type,invoice_no,party_name,amount_no_tax,tax_rate,tax_amount,amount_with_tax,invoice_date,status,source_type,source_id,source_no)
+      SELECT 1,2,?,customer_name,10,0.13,1.30,11.30,DATE(created_at),1,'sale_order',id,order_no FROM sale_orders WHERE id=?`,
+    [randomRef('PRTX'), fineId])
+    try {
+      const fine = await reportQueries.fetchProfitAnalysisRows({ ...params, startDate: fineDay, endDate: fineDay })
+      log.assert('部分出库销项税分摊保留原始比例的全部 16 位小数',
+        fine.saleRows.length === 1 && fine.saleRows[0].tax_excl_ratio === '0.9580793471740848')
+      log.assert('商品金额按原订单净额分摊，不带入中间折扣除法的尾数', fine.productRows.length === 1
+        && fine.productRows[0].revenue_amount === '13.25566239792500000000'
+        && fine.productRows[0].gross_profit === '12.01803739792500000000')
+
+      // 每单折后金额都有未保留的尾数。若直接累加除法余数，汇总末位会从 0 变成 1。
+      const second = await addFineOrder()
+      await pool.query("UPDATE sale_orders SET sale_date='2040-08-01' WHERE id IN (?)", [[fineId, second]])
+      const kpiInput = { period: '2040-08', offsetPeriods: -1, months: 1, scopeWarehouseIds: [a] }
+      const subtotals = []
+      await reportQueries.fetchKpiRows(kpiInput, {
+        async query(sql, values) {
+          const result = await pool.query(sql, values)
+          for (const row of result[0]) if (Number(row.orderCount) === 2 && row.gmv !== undefined) subtotals.push(row)
+          return result
+        },
+      })
+      log.assert('KPI 按单保留分税精度，含税和未开票两笔按原始金额汇总',
+        subtotals.length === 1 && subtotals[0].gmv === '27.091324795850' && subtotals[0].cost === '2.475250')
+      const kpi = await compareKpiReport(log, '两笔部分出库销售按业务月汇总', kpiInput)
+      log.assert('KPI 卡片、趋势、分仓在订单金额汇总后再按分舍入',
+        [kpi.current, kpi.trend[0], kpi.byWarehouse[0]].every(v =>
+          v?.orderCount === 2 && v.gmv === 27.09 && v.grossProfit === 24.62))
+    } finally {
+      await pool.query("DELETE FROM fin_invoices WHERE id=? AND source_type='sale_order' AND source_id=?", [invoice.insertId, fineId])
+    }
   } finally {
     if (orders.length) {
       await pool.query('DELETE FROM sale_order_items WHERE order_id IN (?)', [orders])
@@ -139,6 +334,18 @@ async function verifyProfitAnalysis(ctx, log) {
     }
     if (warehouses.length) await pool.query('DELETE FROM inventory_warehouses WHERE id IN (?)', [warehouses])
   }
+}
+
+// 原有三个独立入口作为基准，逐字段比较计算结果、数组顺序及对外字段集合。
+async function compareKpiReport(log, label, input) {
+  const queries = require('../backend/src/modules/reports/reports.query')
+  const actual = await queries.fetchKpiReportRows(input)
+  const comparison = await queries.fetchKpiRows(input)
+  const trend = await queries.fetchKpiTrendRows(input)
+  const byWarehouse = await queries.fetchKpiByWarehouseRows(input)
+  log.assert('KPI 联合查询与三个独立入口一致，' + label,
+    isDeepStrictEqual(actual, { ...comparison, trend, byWarehouse }))
+  return actual
 }
 
 async function verifyKpiMetrics(ctx, log) {
@@ -273,6 +480,36 @@ async function verifyKpiMetrics(ctx, log) {
     reportPool.query = function(sql, args) { sqlCalls.push({ sql, args }); return originalQuery.call(this, sql, args) }
     try { await queries.fetchKpiTrendRows(params) } finally { reportPool.query = originalQuery }
     log.assert('KPI 趋势销售/回款SQL均在数据库按下月首日截断', sqlCalls.length === 2 && sqlCalls.every(({sql,args}) => /(?:sale_date|payment_date)\s*<\s*\?/.test(sql) && args.includes('2040-03-01')))
+
+    // 新增合成月份在既有检查之后构造。仓库 b 已软删除，历史单及同额排序仍按头仓 ID 保留。
+    await pool.query('UPDATE product_items SET cost_price=0, avg_cost=0 WHERE id=?', [products[1]])
+    const july = await addOrder('2040-07-01', 20, 2, { costs: [null, null], quantity: 1, itemWh: null })
+    await addOrder('2040-07-31', 20, 2, { wh: b, name: '历史仓名', costs: [3, 0], quantity: 1 })
+    await addReceipt(july, [['2040-08-31', 11.11]])
+    for (const wh of [a, b]) await addOrder('2040-10-01', 20, 0, { wh, costs: [1.0049, 0], quantity: 1 })
+
+    const compareReport = (label, input) => compareKpiReport(log, label, input)
+    const julyParams = { period: '2040-07', months: 2, offsetPeriods: 0, scopeWarehouseIds: [a, b] }
+    const same = await compareReport('当期自比及成本缺失', julyParams)
+    log.assert('KPI 自比两期均含估算与缺失成本，空行仓仍随头仓计入', near(same.current.gmv, 36)
+      && near(same.current.grossProfit, 31) && near(same.current.estimatedCostAmount, 2)
+      && same.current.missingCostLineCount === 1 && isDeepStrictEqual(same.current, same.previous))
+    log.assert('KPI 同额分仓按 ID 升序，软删仓仍按现有名称显示', same.byWarehouse.length === 2
+      && same.byWarehouse[0]?.warehouseId === a && same.byWarehouse[1]?.warehouseId === b
+      && same.byWarehouse.every(row => row.warehouseName === 'KPI同名仓' && near(row.gmv, 18)))
+    const onlyReceipt = await compareReport('空月、仅到账、窗口首月', { ...julyParams, period: '2040-09', months: 3, offsetPeriods: -2 })
+    log.assert('KPI 仅到账月保留回款，空月不造仓库，比较月保留成本信息', onlyReceipt.current.orderCount === 0
+      && onlyReceipt.byWarehouse.length === 0 && near(onlyReceipt.trend[1]?.received, 11.11)
+      && onlyReceipt.trend[1]?.orderCount === 0 && onlyReceipt.previous.missingCostLineCount === 1)
+    const exact = await compareReport('四位成本及窗外负偏移', { ...julyParams, period: '2040-10', months: 1, offsetPeriods: -3 })
+    log.assert('KPI 月毛利从原始成本计算，不累加舍入后的分仓', near(exact.current.grossProfit, 37.99)
+      && exact.byWarehouse.length === 2 && exact.byWarehouse.every(row => near(row.grossProfit, 19)))
+    await compareReport('正偏移至仅到账月', { ...julyParams, offsetPeriods: 1 })
+    await compareReport('跨年及窗口内比较', params)
+    await compareReport('混仓受限', { ...params, scopeWarehouseIds: [a, b] })
+    await compareReport('混仓均授权', { ...params, scopeWarehouseIds: warehouses })
+    await compareReport('无归属到账与已删来源', { ...params, scopeWarehouseIds: null })
+    await compareReport('无仓范围', { ...params, scopeWarehouseIds: [] })
   } finally {
     if (records.length) { await pool.query('DELETE FROM payment_entries WHERE record_id IN (?)', [records]); await pool.query('DELETE FROM payment_records WHERE id IN (?)', [records]) }
     if (orders.length) { await pool.query('DELETE FROM sale_order_items WHERE order_id IN (?)', [orders]); await pool.query('DELETE FROM sale_orders WHERE id IN (?)', [orders]) }

@@ -1,3 +1,4 @@
+const { withReadSnapshot: withExportSnapshot } = require('./readSnapshot')
 const AppError = require('./AppError')
 
 const EXPORT_MAX_ROWS = 10000
@@ -29,27 +30,8 @@ async function collectExportRows(findPage, query = {}) {
   }
 }
 
-/** Export every bounded page through the same read-only snapshot. */
 async function collectSnapshotExportRows(pool, findPage, query) {
-  const conn = await pool.getConnection()
-  let reusable = true
-  try {
-    await conn.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ')
-    await conn.query('START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY')
-    const result = await collectExportRows(options => findPage(options, conn), query)
-    await conn.commit()
-    return result
-  } catch (error) {
-    try {
-      await conn.rollback()
-    } catch {
-      reusable = false
-      conn.destroy()
-    }
-    throw error
-  } finally {
-    if (reusable) conn.release()
-  }
+  return withExportSnapshot(pool, conn => collectExportRows(options => findPage(options, conn), query))
 }
 
-module.exports = { collectExportRows, collectSnapshotExportRows, assertExportLimit, EXPORT_MAX_ROWS }
+module.exports = { collectExportRows, collectSnapshotExportRows, withExportSnapshot, assertExportLimit, EXPORT_MAX_ROWS }

@@ -6,6 +6,7 @@ const { createContainer, CONTAINER_STATUS, SOURCE_TYPE } = require('../../engine
 const REPACK_MAX_BOXES = 100
 const { normalizePagination } = require('../../utils/pagination')
 const { assertInScope, scopeFilter } = require('../../utils/warehouseScope')
+const { fillIntent, repackIntent } = require('../inventory/inventory.loose-intent')
 
 function requireDeviceWarehouse(isPda, warehouseId) {
   if (isPda && (warehouseId == null || !Number.isSafeInteger(Number(warehouseId)) || Number(warehouseId) <= 0)) {
@@ -51,7 +52,7 @@ async function findAll({ page = 1, pageSize = 20, keyword, warehouseId, productI
   const where = `WHERE ${conditions.join(' AND ')}${scope.sql}`
   params.push(...scope.params)
   // clamp：防止 pageSize=99999 全表拉取（此前手写 offset 无上限）
-  const { pageSize: ps, offset } = normalizePagination({ page, pageSize })
+  const { page: currentPage, pageSize: ps, offset } = normalizePagination({ page, pageSize })
 
   const [[{ total }]] = await pool.query(`SELECT COUNT(*) AS total FROM inventory_containers c LEFT JOIN product_items p ON p.id = c.product_id ${where}`, params)
   const [rows] = await pool.query(
@@ -67,7 +68,7 @@ async function findAll({ page = 1, pageSize = 20, keyword, warehouseId, productI
 
   return {
     list: rows.map(fmt),
-    pagination: { page, pageSize: ps, total: Number(total) },
+    pagination: { page: currentPage, pageSize: ps, total: Number(total) },
   }
 }
 
@@ -172,6 +173,7 @@ async function fill(id, { sourceContainerId, expectedSourceQty, requestKey }, { 
       userId,
       resourceType: 'inventory_container',
       resourceId: boxId,
+      intent: fillIntent({ warehouseId: box.warehouse_id, scopeWarehouseIds, isPda, pdaWarehouseId }, srcId, expectedSourceQty),
     })
     if (requestState.replay) {
       await assertReplayBoxScope(conn, boxId, scopeWarehouseIds, pdaWarehouseId)
@@ -286,12 +288,14 @@ async function repack(id, { perBoxQty, boxCount, items, requestKey }, { userId =
     if (!boxDim) throw new AppError('散件盒不存在', 404)
     assertBoxScope(boxDim, scopeWarehouseIds, pdaWarehouseId)
 
+    const rawList = hasItems ? itemsList : Array.from({ length: boxTotal }, () => quickQty)
     const requestState = await beginResourceOperationRequest(conn, {
       requestKey,
       action: 'plastic_box.repack',
       userId,
       resourceType: 'inventory_container',
       resourceId: boxId,
+      intent: repackIntent({ warehouseId: boxDim.warehouse_id, scopeWarehouseIds, isPda, pdaWarehouseId }, rawList),
     })
     if (requestState.replay) {
       await assertReplayBoxScope(conn, boxId, scopeWarehouseIds, pdaWarehouseId)
@@ -300,7 +304,6 @@ async function repack(id, { perBoxQty, boxCount, items, requestKey }, { userId =
     }
 
     // 精度：先用**原始输入**校验两位小数与商品小数策略，再 roundQty——不得先取整后校验
-    const rawList = hasItems ? itemsList : Array.from({ length: boxTotal }, () => quickQty)
     await assertQtyPrecision(conn, rawList.map((q) => ({ productId: boxDim.product_id, qty: q, label: '每箱数量' })))
     const qtys = rawList.map((q) => roundQty(Number(q)))
     if (qtys.some((q) => !Number.isFinite(q) || q <= 0)) throw new AppError('每箱数量须大于 0', 400)

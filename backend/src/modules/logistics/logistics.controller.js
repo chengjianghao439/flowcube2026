@@ -18,8 +18,7 @@ function parseWaybillId(raw) {
 const list = async (req, res, next) => {
   try {
     return successResponse(res, await svc.listWaybills({
-      page: +req.query.page || 1,
-      pageSize: +req.query.pageSize || 20,
+      ...require('../../utils/pagination').listPagination(req.query),
       keyword: req.query.keyword || '',
       status: req.query.status ?? null,
       startDate: req.query.startDate || '',
@@ -66,8 +65,7 @@ const voidOne = async (req, res, next) => {
 const listBills = async (req, res, next) => {
   try {
     return successResponse(res, await freight.listFreightBills({
-      page: +req.query.page || 1,
-      pageSize: +req.query.pageSize || 20,
+      ...require('../../utils/pagination').listPagination(req.query),
       carrierId: req.query.carrierId || null,
       billPeriod: req.query.billPeriod || '',
       reconciled: req.query.reconciled ?? null,
@@ -78,13 +76,16 @@ const createBill = async (req, res, next) => {
   try { return successResponse(res, await freight.createFreightBill(req.body), '已录入运费账单', 201) } catch (e) { next(e) }
 }
 const importBills = async (req, res, next) => {
-  try { return successResponse(res, await freight.importFreightBills(req.body), '批量导入运费账单完成', 201) } catch (e) { next(e) }
+  try {
+    const { carrierId, billPeriod, items } = req.body
+    const bills = items.map(row => ({ ...row, carrierId, billPeriod: row.billPeriod || billPeriod }))
+    return successResponse(res, await freight.importFreightBills(bills), '批量导入运费账单完成', 201)
+  } catch (e) { next(e) }
 }
 const listSettlements = async (req, res, next) => {
   try {
     return successResponse(res, await freight.listSettlements({
-      page: +req.query.page || 1,
-      pageSize: +req.query.pageSize || 20,
+      ...require('../../utils/pagination').listPagination(req.query),
       carrierId: req.query.carrierId || null,
       billPeriod: req.query.billPeriod || '',
     }))

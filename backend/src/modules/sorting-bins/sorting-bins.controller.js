@@ -31,7 +31,17 @@ const detail = async(req,res,next)=>{ try{const data=await svc.getBinDetail(+req
 const create = async(req,res,next)=>{ try{const data=await svc.create(req.body,scopeOf(req));return successResponse(res,data,'分拣格已创建')}catch(e){next(e)} }
 const batchCreate = async(req,res,next)=>{ try{const data=await svc.batchCreate(req.body,scopeOf(req));return successResponse(res,data,`已创建 ${data.length} 个分拣格`)}catch(e){next(e)} }
 const update = async(req,res,next)=>{ try{await svc.update(+req.params.id,req.body,scopeOf(req));return successResponse(res,null,'已更新')}catch(e){next(e)} }
-const forceRelease = async(req,res,next)=>{ try{await svc.forceRelease(+req.params.id,scopeOf(req));return successResponse(res,null,'分拣格已释放')}catch(e){next(e)} }
+async function forceRelease(req, res, next) {
+  try {
+    const data = await svc.forceRelease(Number(req.params.id), {
+      scopeWarehouseIds: effectiveScopeOf(req),
+      expectedTaskId: req.body?.expectedTaskId,
+      requestKey: extractRequestKey(req),
+      userId: req.user.userId,
+    })
+    return successResponse(res, data, data.replayed ? '已查到原释放结果，本次没有解除新的占用' : '分拣格已释放')
+  } catch (error) { next(error) }
+}
 const remove = async(req,res,next)=>{ try{await svc.remove(+req.params.id,scopeOf(req));return successResponse(res,null,'已删除')}catch(e){next(e)} }
 async function autoAssign(req, res, next) {
   try {
@@ -53,13 +63,14 @@ async function printLabel(req, res, next) {
   try {
     const slim = await labelSvc.enqueuePrintLabel(Number(req.params.id), {
       userId: req.user?.userId ?? req.user?.id ?? null,
-      scopeWarehouseIds: scopeOf(req),
+      requestKey: extractRequestKey(req),
+      scopeWarehouseIds: effectiveScopeOf(req),
     })
-    if (!slim) {
+    if (!slim || slim.queued === false) {
       return successResponse(
         res,
-        { queued: false, jobId: null, printerCode: null, printerName: null },
-        '未绑定打印机',
+        { queued: false, jobId: null, printerCode: null, printerName: null, ...(slim?.replayed ? { replayed: true } : {}) },
+        slim?.replayed ? '原请求未入队，本次未送印' : '未绑定打印机',
       )
     }
     const hint = slim.dispatchHint
@@ -75,6 +86,7 @@ async function printLabel(req, res, next) {
       res,
       {
         queued: true,
+        ...(slim.replayed ? { replayed: true } : {}),
         jobId: slim.id,
         printerCode: slim.printerCode,
         printerName: slim.printerName,
@@ -82,7 +94,7 @@ async function printLabel(req, res, next) {
         contentType: slim.contentType ?? null,
         content: slim.content ?? null,
       },
-      msg,
+      slim.replayed ? '已查到原打印任务，本次未重复送印' : msg,
     )
   } catch (err) {
     return next(err)
@@ -93,7 +105,8 @@ async function printLabels(req, res, next) {
   try {
     const result = await labelSvc.enqueueBatchPrintLabels(req.body.ids, {
       userId: req.user?.userId ?? req.user?.id ?? null,
-      scopeWarehouseIds: scopeOf(req),
+      requestKey: extractRequestKey(req),
+      scopeWarehouseIds: effectiveScopeOf(req),
     })
     const msg =
       result.queuedCount === 0
@@ -101,7 +114,7 @@ async function printLabels(req, res, next) {
         : result.unprintableCount > 0
           ? `已提交 ${result.queuedCount} 个分拣格条码，${result.unprintableCount} 个因仓库未绑定打印机跳过`
           : `已提交 ${result.queuedCount} 个分拣格条码打印`
-    return successResponse(res, result, msg)
+    return successResponse(res, result, result.replayed ? '已查到原批次，本次未重复送印' : msg)
   } catch (err) {
     return next(err)
   }

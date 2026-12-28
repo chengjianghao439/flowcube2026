@@ -32,6 +32,7 @@ import { OrderEntrySummaryBar } from '@/components/shared/OrderEntrySummaryBar'
 import { SectionCard } from '@/components/shared/SectionCard'
 import { OrderFieldError } from '@/components/shared/OrderFieldError'
 import { OrderXiaomanGuard } from '@/components/shared/OrderXiaomanGuard'
+import type { OrderHabitCheckItemInput } from '@/api/assistant'
 import { VirtualTableBody, VIRTUAL_TABLE_THRESHOLD } from '@/components/shared/VirtualTableBody'
 import { commercialUnit } from '@/lib/saleCommercialDisplay'
 import { money } from '@/lib/format'
@@ -56,6 +57,11 @@ import { CommercialItemIdentity } from './CommercialItemIdentity'
 import { componentDisplayQuantity, SALE_KIT_TABLE_CLASSES } from './commercialPresentation'
 
 type DisplayRow = { row: CommercialDraftRow; key: string; component?: CommercialComponent }
+
+function entryDisabled(row: CommercialDraftRow, field: 'quantity' | 'price') {
+  return (row.input.kind === 'ordinary' && row.unit !== row.baseUnit) || (field === 'quantity' && !row.packagingExpressible)
+}
+
 export default function CommercialEditor({
   order,
   owner,
@@ -285,9 +291,10 @@ export default function CommercialEditor({
       const currentField = input.closest<HTMLElement>('[data-entry-field]')?.dataset.entryField
       const matched = currentField && /^item-(.+)-(quantity|price)$/.exec(currentField)
       if (matched) {
-        const [, lineKey, kind] = matched
+        const lineKey = matched[1]
+        const kind = matched[2] === 'quantity' ? 'quantity' : 'price'
         const colFields = rows
-          .filter(r => kind === 'price' || r.packagingExpressible)
+          .filter(r => !entryDisabled(r, kind))
           .map(r => `item-${r.input.lineKey}-${kind}`)
         const colIdx = colFields.indexOf(`item-${lineKey}-${kind}`)
         const nextTarget = colIdx >= 0 ? colFields[colIdx + (event.key === 'ArrowUp' ? -1 : 1)] : undefined
@@ -303,9 +310,9 @@ export default function CommercialEditor({
     const outside = [...(entryRef.current?.querySelectorAll<HTMLInputElement>('input[data-entry-input]:not(:disabled)') ?? [])].filter(element => !table.contains(element) && !element.closest('[hidden]'))
     const before = outside.filter(element => element.compareDocumentPosition(table) & Node.DOCUMENT_POSITION_FOLLOWING)
     const after = outside.filter(element => !before.includes(element))
-    const fields: (HTMLInputElement | string)[] = [...before, ...rows.flatMap(row => [
-      ...(row.packagingExpressible ? [`item-${row.input.lineKey}-quantity`] : []), `item-${row.input.lineKey}-price`,
-    ]), ...after]
+    const fields: (HTMLInputElement | string)[] = [...before, ...rows.flatMap(row =>
+      (['quantity', 'price'] as const).filter(kind => !entryDisabled(row, kind)).map(kind => `item-${row.input.lineKey}-${kind}`)
+    ), ...after]
     const current = table.contains(input) ? input.closest<HTMLElement>('[data-entry-field]')?.dataset.entryField : input
     const index = fields.findIndex(field => field === current)
     if (index < 0) { handleEntryKeyDown(event); return }
@@ -481,7 +488,7 @@ export default function CommercialEditor({
             step={integerQuantity ? 1 : 0.01}
             min={integerQuantity ? 1 : 0.01}
             value={row.quantity}
-            disabled={!row.packagingExpressible || (row.input.kind === 'ordinary' && row.unit !== row.baseUnit)}
+            disabled={entryDisabled(row, 'quantity')}
             onChange={(e) => update(row.input.lineKey, { quantity: e.target.value })}
             className="ml-auto h-9 w-full max-w-24 text-right tabular-nums"
           />
@@ -494,6 +501,7 @@ export default function CommercialEditor({
           {row.input.kind === 'ordinary' ? (
             <CustomerPriceHistoryHint
               history={historyByProduct.get(row.input.productId)}
+              currentUnit={row.unit || ''}
               disabled={locked || row.unit !== row.baseUnit}
               onSelect={(unitPrice) => update(row.input.lineKey, {
                 price: String(unitPrice),
@@ -510,7 +518,7 @@ export default function CommercialEditor({
             aria-invalid={!!priceError}
             aria-describedby={priceError ? priceErrorId : undefined}
             ref={input => consumePendingFocus(`item-${row.input.lineKey}-price`, input)}
-            disabled={row.input.kind === 'ordinary' && row.unit !== row.baseUnit}
+            disabled={entryDisabled(row, 'price')}
             aria-label={`${row.name}成交单价`}
             type="number"
             step="0.0001"
@@ -664,11 +672,20 @@ export default function CommercialEditor({
           partyId={h.customerId}
           warehouseId={h.warehouseId}
           carrier={h.carrierOptions.find(c => String(c.id) === String(h.carrierId))?.name}
-          items={rows.flatMap((r): { productId: number; productName?: string; quantity?: number | string; unitPrice?: number | string; warehouseId?: number }[] => {
+          items={rows.flatMap((r): OrderHabitCheckItemInput[] => {
             const resolved = resolvedByKey.get(r.input.lineKey)
             if (r.input.kind === 'ordinary') {
-              const priceVal = r.input.priceSource === 'manual' ? r.price : (resolved?.unitPrice ?? r.price)
+              const unit = r.baseUnit || resolved?.components[0]?.unit || r.components?.[0]?.unit || r.unit
+              const entryUnit = r.input.entryUnit || r.unit || unit
+              const entry = resolved?.metadata.entry ?? r.saved?.metadata.entry
+              const snapshot = entry?.entryUnit === entryUnit ? entry : undefined
+              const priceVal = r.input.priceSource === 'manual' ? r.price
+                : (snapshot?.entryUnitPrice ?? (entryUnit === unit ? resolved?.unitPrice : undefined) ?? r.price)
               return [{
+                kind: 'ordinary',
+                unit,
+                entryUnit,
+                conversionRate: snapshot?.conversionRate ?? (entryUnit === unit ? 1 : 0),
                 productId: r.input.productId,
                 productName: r.name,
                 quantity: r.quantity,
@@ -685,6 +702,8 @@ export default function CommercialEditor({
                 const compAmt = comp.allocatedAmount ?? comp.amount
                 const compUnitPrice = compQty > 0 && compAmt != null ? Math.round((compAmt / compQty) * 10000) / 10000 : undefined
                 return {
+                  kind: 'kit' as const,
+                  unit: comp.unit,
                   productId: comp.productId,
                   productName: comp.productName,
                   quantity: compQty,

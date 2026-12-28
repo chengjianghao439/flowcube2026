@@ -128,7 +128,7 @@ export default function SuppliersPage() {
       ) : <EmptyState variant="no-data" title="暂无供应商" description="当前可查看的范围内还没有供应商记录。" />}
       recordUnit="个"
       deleteApi={(id) => deleteSupplierApi(id, { skipGlobalError: true })}
-      deleteMessage="供应商被采购、退货或库存流水引用后不能删除；如需停用，请编辑并取消启用。"
+      deleteMessage="供应商有应付账款或付款记录时，即使已结清也不能删除。商品、套件（含已停用）、采购单、采购计划、包装策略、退货单、退款单或库存流水仍在引用时也不能删除。如需停用，请编辑并取消启用。"
       createLabel="新增供应商"
       headerActions={
         <>

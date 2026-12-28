@@ -56,13 +56,15 @@ export function WorkspaceTabs() {
   // 新标签注册后和窗口缩放后都核对可见范围。
   useEffect(() => {
     const strip = stripRef.current
-    const target = tabRefs.current.get(activeKey)
+    // 关闭按钮在标题右侧，滚动时须让整个标签组进入可视区。
+    const target = tabRefs.current.get(activeKey)?.parentElement
     if (!activeTabPresent || !strip || !target) return
     const reveal = () => target.scrollIntoView?.({ block: 'nearest', inline: 'nearest' })
     reveal()
     if (typeof ResizeObserver === 'undefined') return
     const observer = new ResizeObserver(reveal)
     observer.observe(strip)
+    observer.observe(target)
     return () => observer.disconnect()
   }, [activeKey, activeTabPresent])
 

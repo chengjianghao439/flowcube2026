@@ -16,8 +16,8 @@ module.exports = {
   kpiMetrics: metrics.kpiMetrics,
   avgCostReconciliation: metrics.avgCostReconciliation,
   purchasePriceTrend: metrics.purchasePriceTrend,
-  querySaleTrade: trade.querySaleTrade,
-  queryPurchaseTrade: trade.queryPurchaseTrade,
+  querySaleTrade: (query, options) => trade.querySaleTrade(query, { ...options, consistent: true }),
+  queryPurchaseTrade: (query, options) => trade.queryPurchaseTrade(query, { ...options, consistent: true }),
   getCustomerProfile: profile.getCustomerProfile,
   getSupplierProfile: profile.getSupplierProfile,
 }

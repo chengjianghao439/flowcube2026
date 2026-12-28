@@ -117,6 +117,23 @@ test('只读查看空格与排队任务，刷新不触发补分', async () => {
   expect(host.textContent).toContain('WT091')
 })
 
+test('排队标题显示本仓总数，首批明细截断有提示，刷新回一页时撤下提示', async () => {
+  const list = Array.from({ length: 100 }, (_, i) => ({ id: i + 1, warehouseId: 7, taskNo: 'WT-' + (i + 1) }))
+  api.bins.mockResolvedValue([])
+  api.queue.mockResolvedValue({ list, pagination: { page: 1, pageSize: 100, total: 101 } })
+  await mount()
+  expect(host.textContent).toContain('等待空闲分拣格（101 单）')
+  expect(host.textContent).toContain('仅显示前 100 单')
+  expect(host.textContent).toContain('WT-100')
+  expect(api.queue).toHaveBeenCalledTimes(1)
+  api.queue.mockResolvedValue({ list, pagination: { page: 1, pageSize: 100, total: 100 } })
+  await act(async () => button('刷新')!.click())
+  await settle()
+  expect(host.textContent).toContain('等待空闲分拣格（100 单）')
+  expect(host.textContent).not.toContain('仅显示前')
+  expect(api.assign).not.toHaveBeenCalled()
+})
+
 test('补分断网后保留排队单，手动刷新和轮询重试沿用原键，成功后停止', async () => {
   setWaitingTask()
   api.assign.mockRejectedValueOnce(new Error('超时')).mockRejectedValueOnce(new Error('超时')).mockImplementationOnce(async () => {
@@ -149,4 +166,20 @@ test('补分成功后刷新仍读到同一批数据时，不循环提交', async
   await settle()
   expect(api.queue).toHaveBeenCalledTimes(2)
   expect(api.assign).toHaveBeenCalledOnce()
+})
+
+test('自动补分跳过首尾空白的旧编号，内部空格仍是正常空位', async () => {
+  setWaitingTask()
+  const legacy = [{ id: 5, warehouseId: 7, code: '\u3000C05', status: 1 }]
+  api.bins.mockResolvedValue(legacy)
+  await mount()
+  await settle()
+  expect(host.textContent).toContain('可分配 0')
+  expect(host.textContent).toContain('核对')
+  expect(api.assign).not.toHaveBeenCalled()
+  api.bins.mockResolvedValue([...legacy, { id: 6, warehouseId: 7, code: 'C 06', status: 1 }])
+  await act(async () => button('刷新')!.click())
+  await settle()
+  expect(host.textContent).toContain('可分配 1')
+  expect(api.assign).toHaveBeenCalledTimes(1)
 })

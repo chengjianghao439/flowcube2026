@@ -5,8 +5,7 @@ async function list(req, res, next) {
   try {
     const { page, pageSize, keyword } = req.query
     const result = await warehousesService.findAll({
-      page: parseInt(page) || 1,
-      pageSize: parseInt(pageSize) || 20,
+      ...require('../../utils/pagination').listPagination({ page, pageSize }),
       keyword: keyword || '',
       scopeWarehouseIds: req.user?.warehouseIds ?? null,
     })

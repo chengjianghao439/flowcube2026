@@ -9,6 +9,8 @@ import SaleFormPage from './form'
 import { TabPathContext } from '@/components/layout/TabPathContext'
 import { useAuthStore } from '@/store/authStore'
 import { KIT_QUERY_KEY } from '@/lib/kitOperationRecovery'
+import { queryKeys } from '@/lib/queryKeys'
+import { useCompanyStore } from '@/store/companyStore'
 import type { SaleOrder } from '@/types/sale'
 
 const api=vi.hoisted(()=>({post:vi.fn(),cancel:vi.fn(),query:vi.fn(),list:vi.fn()}))
@@ -35,6 +37,7 @@ test.each(['/sale','/sale/12'].flatMap(path=>[false,true].map(badJson=>({path,ba
   const host=document.createElement('div'),root=createRoot(host)
   const cache=new QueryClient({defaultOptions:{queries:{staleTime:Infinity,retry:false},mutations:{retry:false}}})
   cache.setQueryData(['sale',12],order)
+  cache.setQueryData(queryKeys.sale.scopedDetail(12,useCompanyStore.getState().companyId,true),order)
   cache.setQueryDefaults(['sale'],{queryFn:async()=>({list:[order],pagination:{total:1}})})
   document.body.append(host)
   try {

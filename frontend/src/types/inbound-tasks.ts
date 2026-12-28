@@ -77,7 +77,7 @@ interface InboundRecentPrintJob {
   productId: number | null
   productCode: string | null
   productName: string | null
-  qty: number
+  qty: number | null
   createdAt: string
   updatedAt: string
 }

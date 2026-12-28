@@ -1,4 +1,5 @@
 const { pool } = require('../../config/db')
+const { withTransaction } = require('../../utils/tx')
 const { assertInScope, scopeFilter } = require('../../utils/warehouseScope')
 const AppError = require('../../utils/AppError')
 const { generateMasterCode } = require('../../utils/codeGenerator')
@@ -22,13 +23,14 @@ function formatRow(row) {
   }
 }
 
-async function assertWarehouseDeletable(id) {
+async function assertWarehouseDeletable(conn, id) {
   const checks = [
     'SELECT 1 FROM warehouse_locations WHERE warehouse_id=? LIMIT 1',
     'SELECT 1 FROM warehouse_racks WHERE warehouse_id=? LIMIT 1',
     'SELECT 1 FROM sorting_bins WHERE warehouse_id=? LIMIT 1',
     'SELECT 1 FROM printers WHERE warehouse_id=? LIMIT 1',
     'SELECT 1 FROM sale_orders WHERE warehouse_id=? LIMIT 1',
+    'SELECT 1 FROM sale_order_items WHERE warehouse_id=? LIMIT 1',
     'SELECT 1 FROM purchase_orders WHERE warehouse_id=? LIMIT 1',
     'SELECT 1 FROM warehouse_tasks WHERE warehouse_id=? LIMIT 1',
     'SELECT 1 FROM inbound_tasks WHERE warehouse_id=? LIMIT 1',
@@ -36,13 +38,14 @@ async function assertWarehouseDeletable(id) {
     'SELECT 1 FROM sale_returns WHERE warehouse_id=? LIMIT 1',
     'SELECT 1 FROM transfer_orders WHERE from_warehouse_id=? OR to_warehouse_id=? LIMIT 1',
     'SELECT 1 FROM inventory_checks WHERE warehouse_id=? LIMIT 1',
+    'SELECT 1 FROM stock_init_batches WHERE warehouse_id=? AND status IN (1, 2, 5, 6) AND deleted_at IS NULL LIMIT 1',
     'SELECT 1 FROM inventory_containers WHERE warehouse_id=? LIMIT 1',
     'SELECT 1 FROM inventory_stock WHERE warehouse_id=? LIMIT 1',
     'SELECT 1 FROM inventory_logs WHERE warehouse_id=? LIMIT 1',
   ]
   for (const sql of checks) {
     const params = sql.includes('OR to_warehouse_id=?') ? [id, id] : [id]
-    const [rows] = await pool.query(sql, params)
+    const [rows] = await conn.query(sql, params)
     if (rows[0]) {
       throw new AppError('仓库已被库位、库存、任务或业务单据引用，禁止删除；请改为停用', 409)
     }
@@ -51,7 +54,7 @@ async function assertWarehouseDeletable(id) {
 
 async function findAll({ page = 1, pageSize = 20, keyword = '', scopeWarehouseIds = null }) {
   // clamp：防止 pageSize=99999 全表拉取（此前手写 offset 无上限）
-  const { pageSize: ps, offset } = normalizePagination({ page, pageSize })
+  const { page: currentPage, pageSize: ps, offset } = normalizePagination({ page, pageSize })
   const like = `%${keyword}%`
   const scope = scopeFilter(scopeWarehouseIds, 'id')
 
@@ -68,7 +71,7 @@ async function findAll({ page = 1, pageSize = 20, keyword = '', scopeWarehouseId
     [like, like, ...scope.params],
   )
 
-  return { list: rows.map(formatRow), pagination: { page, pageSize: ps, total } }
+  return { list: rows.map(formatRow), pagination: { page: currentPage, pageSize: ps, total } }
 }
 
 async function findAllActive(scopeWarehouseIds = null) {
@@ -111,12 +114,14 @@ async function update(id, { name, type, manager, phone, address, remark, isActiv
 }
 
 async function softDelete(id, scopeWarehouseIds = null) {
-  await findById(id, scopeWarehouseIds)
-  await assertWarehouseDeletable(id)
-  await pool.query(
-    'UPDATE inventory_warehouses SET deleted_at = NOW() WHERE id = ? AND deleted_at IS NULL',
-    [id],
-  )
+  return withTransaction(async conn => {
+    // 先等持有主档共享锁的草稿提交，再建立引用查询的读快照。
+    const [[row]] = await conn.query('SELECT id FROM inventory_warehouses WHERE id=? AND deleted_at IS NULL FOR UPDATE', [id])
+    if (!row) throw new AppError('仓库不存在', 404)
+    assertInScope(scopeWarehouseIds, row.id, '仓库')
+    await assertWarehouseDeletable(conn, id)
+    await conn.query('UPDATE inventory_warehouses SET deleted_at=NOW() WHERE id=? AND deleted_at IS NULL', [id])
+  }, { pool })
 }
 
 module.exports = { findAll, findAllActive, findById, create, update, softDelete }

@@ -18,6 +18,7 @@ const row={id:42,accountId:42,code:'SYN42',name:'KEEP账户',status:1,statusName
 beforeEach(()=>{
  clearReadFixtures();routes.values={'/finance/accounts':AccountsPage,'/finance/transactions':TransactionsPage,'/finance/expenses':ExpensesPage,'/logistics/freight-reconciliation':FreightPage}
  readData.set('finance.getAccountsApi',{...paged(row),summary:{totalBalance:1,accountCount:1}})
+ readData.set('finance.getFinanceAccountApi',{...row,currentBalance:1})
  readData.set('finance.getAccountTransactionsApi',{...paged({...row,bizType:6,direction:1}),summary:{inAmount:1,outAmount:0}})
  readData.set('finance.getSupplierRefundTraceApi',{id:42,refund_no:'SYN42',status:3,amount:'1.0000',refund_date:'2026-10-08',fund_transaction_id:42,voucher_id:null,voucher_generate_error:null})
  readData.set('finance.getExpenseClaimsApi',paged(row));readData.set('finance.getExpenseClaimApi',row)

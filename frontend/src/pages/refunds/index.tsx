@@ -24,7 +24,9 @@ import { SoftStatusLabel } from '@/components/shared/StatusBadge'
 import type { StatusTone } from '@/lib/statusTone'
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '@/components/ui/dialog'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
-import { useRefundList, useCreateRefund } from '@/hooks/useRefund'
+import { useRefundList, useCreateRefund, useRefundEpoch } from '@/hooks/useRefund'
+import { UncertainSubmitNotice } from '@/components/shared/payments/UncertainSubmitNotice'
+import { useSectionActive } from '@/components/layout/SectionVisibilityContext'
 import { getActiveAccountsApi } from '@/api/finance'
 import { usePermission } from '@/hooks/usePermission'
 import { PERMISSIONS } from '@/lib/permission-codes'
@@ -49,6 +51,14 @@ const QUICK_STATUSES = [
 ]
 
 export default function RefundsPage() {
+  const { can } = usePermission()
+  const epoch = useRefundEpoch()
+  const original = useRef(epoch)
+  if (!can(PERMISSIONS.REFUND_ORDER_VIEW)) return <p role="alert">当前账号没有查看退款单的权限。</p>
+  return <RefundWorkspace key={epoch} ignoreInitialSearch={epoch !== original.current} />
+}
+
+function RefundWorkspace({ ignoreInitialSearch }: { ignoreInitialSearch: boolean }) {
   const location = useLocation()
   const navigate = useNavigate()
   const tabPath = useContext(TabPathContext)
@@ -66,7 +76,7 @@ export default function RefundsPage() {
   const { can } = usePermission()
   const canCreate = can(PERMISSIONS.REFUND_ORDER_CREATE)
   const canViewSale = can(PERMISSIONS.SALE_ORDER_VIEW)
-  const consumedSearchRef = useRef('')
+  const consumedSearchRef = useRef(ignoreInitialSearch ? rawSearch : '')
 
   useEffect(() => {
     if (!rawSearch || consumedSearchRef.current === rawSearch) return
@@ -217,15 +227,28 @@ export default function RefundsPage() {
 /** 新建退款单弹窗：销售单号 → 金额 → 退款账户 → 日期 */
 function CreateRefundDialog({ open, initialSaleOrderNo = '', initialAmount = '', onClose }: { open: boolean; initialSaleOrderNo?: string; initialAmount?: string; onClose: () => void }) {
   const { can } = usePermission()
+  const epoch = useRefundEpoch()
+  const active = useSectionActive()
   const fieldId = useId()
   const formRef = useRef<HTMLDivElement>(null)
   const canViewAccounts = can(PERMISSIONS.FINANCE_ACCOUNT_VIEW)
-  const { data: accounts } = useQuery({
-    queryKey: ['finance-accounts-active'],
-    queryFn: getActiveAccountsApi,
-    enabled: open && canViewAccounts,
+  const accountsQuery = useQuery({
+    queryKey: ['finance-accounts-active', 'refund', epoch],
+    queryFn: ({ signal }) => getActiveAccountsApi({ signal }),
+    enabled: active && open && canViewAccounts,
+    staleTime: 0,
+    gcTime: 0,
   })
-  const create = useCreateRefund()
+  const accounts = canViewAccounts && accountsQuery.isSuccess && accountsQuery.fetchStatus === 'idle' ? accountsQuery.data : undefined
+  const visible = open && active
+  const previous = useRef({ visible })
+  if (previous.current.visible !== visible) previous.current = { visible }
+  const context = previous.current
+  const create = useCreateRefund(() => context.visible && context === previous.current, () => {
+    reset()
+    onClose()
+    toast.warning('其他窗口已处理原退款，请查看列表核对。')
+  })
   const [saleOrderNo, setSaleOrderNo] = useState('')
   const [amount, setAmount] = useState('')
   const [accountId, setAccountId] = useState('')
@@ -244,23 +267,29 @@ function CreateRefundDialog({ open, initialSaleOrderNo = '', initialAmount = '',
   const missingSale = !saleOrderNo.trim()
   const amountIssue = !Number.isFinite(amt) || amt <= 0 ? '退款金额必须大于 0'
     : quantityInputError(amount) ? '退款金额最多保留两位小数' : ''
-  const missingAccount = !accountId
+  const missingAccount = !accounts?.some(a => String(a.id) === accountId)
+  const busy = submitting || create.isPending || create.check.isPending
+  const bound = create.records?.find(row => row.requestKey === create.bound)
+  const canRetry = !!create.retryTarget && (!bound || create.retryTarget === bound.target)
   const saleError = validationAttempted && missingSale ? '请输入销售单号' : ''
   const amountError = validationAttempted ? amountIssue : ''
   const accountError = validationAttempted && missingAccount ? '请选择退款资金账户' : ''
 
   function reset() {
+    create.dismiss()
     setSaleOrderNo(''); setAmount(''); setAccountId(''); setRefundDate(todayYmd()); setRemark('')
     setValidationAttempted(false)
   }
 
   async function handleCreate() {
-    if (submitting || create.isPending) return
+    if (busy || !active || !canViewAccounts || !create.records) return
     setValidationAttempted(true)
     if (missingSale || amountIssue || missingAccount) {
       focusOrderEntryField(formRef.current, missingSale ? 'sale' : amountIssue ? 'amount' : 'account')
       return
     }
+    const invalid = formRef.current?.querySelector<HTMLInputElement>('input:invalid')
+    if (invalid) { invalid.reportValidity(); return }
     try {
       setSubmitting(true)
       await create.mutateAsync({
@@ -274,33 +303,46 @@ function CreateRefundDialog({ open, initialSaleOrderNo = '', initialAmount = '',
       reset()
       onClose()
     } catch {
-      // 全局拦截器已提示（如 REFUND_EXCEED_PAID）
+      // 由退款操作提示，保留录入及待核对记录。
     } finally {
       setSubmitting(false)
     }
   }
 
   return (
-    <Dialog open={open} onOpenChange={(next) => { if (!next && !submitting && !create.isPending) { reset(); onClose() } }}>
+    <Dialog open={open && active} onOpenChange={(next) => { if (!next && !busy) { reset(); onClose() } }}>
       <DialogContent className="fc-form-dialog sm:max-w-2xl">
         <DialogHeader description="系统按单号反查该销售单已收金额，退款不能超过已收金额"><DialogTitle>新建退款单</DialogTitle></DialogHeader>
         <div className="fc-form-dialog-body space-y-4">
+          {!create.records && <p role="alert">无法读取本地退款核对记录，请先核对退款单和本地存储。</p>}
+          {!submitting && create.records?.map(row => (
+            <UncertainSubmitNotice
+              key={row.requestKey} visible pending={create.check.isPending}
+              message={`${formatDisplayDateTime(new Date(row.createdAt).toISOString())} 创建的退款单没有收到确定答复，可能已占用可退额度。请先核对原单。`}
+              onCheck={() => create.check.mutate(row, {
+                onSuccess: result => {
+                  toast.success(`退款草稿已创建（${result.refundNo || result.id}），无需重复创建。`)
+                  if (create.bound === row.requestKey || !saleOrderNo.trim()) { reset(); onClose() }
+                },
+              })}
+            />
+          ))}
           <div ref={formRef} className="space-y-4 py-2">
             <div className="space-y-1" data-entry-field="sale">
               <Label htmlFor={`${fieldId}-sale`}>销售单号 *</Label>
-              <Input id={`${fieldId}-sale`} value={saleOrderNo} onChange={(e: React.ChangeEvent<HTMLInputElement>) => setSaleOrderNo(e.target.value)} placeholder="输入销售单号" className="font-mono"
+              <Input id={`${fieldId}-sale`} value={saleOrderNo} disabled={busy} onChange={(e: React.ChangeEvent<HTMLInputElement>) => setSaleOrderNo(e.target.value)} placeholder="输入销售单号" className="font-mono"
                 aria-invalid={!!saleError} aria-describedby={saleError ? `${fieldId}-sale-error` : undefined} />
               <OrderFieldError id={`${fieldId}-sale-error`}>{saleError}</OrderFieldError>
             </div>
             <div className="space-y-1" data-entry-field="amount">
               <Label htmlFor={`${fieldId}-amount`}>退款金额 *</Label>
-              <Input id={`${fieldId}-amount`} type="number" min="0" step="0.01" value={amount} onChange={(e: React.ChangeEvent<HTMLInputElement>) => setAmount(e.target.value)} className="text-right tabular-nums"
+              <Input id={`${fieldId}-amount`} type="number" min="0" step="0.01" value={amount} disabled={busy} onChange={(e: React.ChangeEvent<HTMLInputElement>) => setAmount(e.target.value)} className="text-right tabular-nums"
                 aria-invalid={!!amountError} aria-describedby={amountError ? `${fieldId}-amount-error` : undefined} />
               <OrderFieldError id={`${fieldId}-amount-error`}>{amountError}</OrderFieldError>
             </div>
             <div className="space-y-1" data-entry-field="account">
               <Label htmlFor={`${fieldId}-account`}>退款账户</Label>
-              <Select value={accountId || '__none__'} onValueChange={(v) => setAccountId(v === '__none__' ? '' : v)} disabled={!canViewAccounts}>
+              <Select value={missingAccount ? '__none__' : accountId} onValueChange={(v) => setAccountId(v === '__none__' ? '' : v)} disabled={!accounts || busy}>
                 <SelectTrigger id={`${fieldId}-account`} className="h-9 w-full" aria-invalid={!!accountError} aria-describedby={accountError ? `${fieldId}-account-error` : undefined}>
                   <SelectValue placeholder={canViewAccounts ? '请选择退款资金账户（必填）' : '缺少资金账户查看权限'} />
                 </SelectTrigger>
@@ -315,21 +357,27 @@ function CreateRefundDialog({ open, initialSaleOrderNo = '', initialAmount = '',
               {canViewAccounts && accounts && accounts.length === 0 && (
                 <p className="text-xs text-warning-ink">暂无可用资金账户，请先在资金账户管理中启用主账套账户。</p>
               )}
+              {canViewAccounts && accountsQuery.isError && (
+                <QueryErrorState compact title="退款账户加载失败" error={accountsQuery.error} onRetry={() => void accountsQuery.refetch()} />
+              )}
+              {canViewAccounts && accountsQuery.isPaused && <p role="status">网络已暂停，请恢复连接后核对退款账户。</p>}
               <OrderFieldError id={`${fieldId}-account-error`}>{accountError}</OrderFieldError>
             </div>
             <div className="space-y-1">
               <Label htmlFor={`${fieldId}-date`}>退款日期</Label>
-              <DatePicker id={`${fieldId}-date`} value={refundDate} onChange={setRefundDate} />
+              <DatePicker id={`${fieldId}-date`} value={refundDate} disabled={busy} onChange={setRefundDate} />
             </div>
             <div className="space-y-1">
               <Label htmlFor={`${fieldId}-remark`}>备注</Label>
-              <Input id={`${fieldId}-remark`} value={remark} onChange={(e: React.ChangeEvent<HTMLInputElement>) => setRemark(e.target.value)} />
+              <Input id={`${fieldId}-remark`} value={remark} disabled={busy} onChange={(e: React.ChangeEvent<HTMLInputElement>) => setRemark(e.target.value)} />
             </div>
           </div>
         </div>
         <DialogFooter>
-          <Button type="button" variant="outline" onClick={() => { reset(); onClose() }} disabled={submitting || create.isPending}>取消</Button>
-          <Button onClick={handleCreate} disabled={submitting || create.isPending}>{submitting || create.isPending ? '创建中…' : '创建退款单'}</Button>
+          <Button type="button" variant="outline" onClick={() => { reset(); onClose() }} disabled={busy}>取消</Button>
+          <Button onClick={handleCreate} disabled={busy || !canViewAccounts || !create.records || !!bound && !canRetry}>
+            {submitting || create.isPending ? '创建中…' : canRetry ? '按原内容重试' : '创建退款单'}
+          </Button>
         </DialogFooter>
       </DialogContent>
     </Dialog>

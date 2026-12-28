@@ -6,6 +6,7 @@ const { generateMasterCode } = require('../../utils/codeGenerator')
 const { loadPriceRates, computeTierPrices } = require('../../utils/priceLevels')
 const { getInventoryDisplayProjectionSql } = require('../inventory/inventoryProjection')
 const { normalizePagination } = require('../../utils/pagination')
+const { withExportSnapshot, assertExportLimit, EXPORT_MAX_ROWS } = require('../../utils/exportRows')
 const { assertInScope, scopeFilter } = require('../../utils/warehouseScope')
 const { getExpectedStock } = require('../../utils/expectedStock')
 const { beijingTodayYmd } = require('../../utils/backendTime')
@@ -16,6 +17,13 @@ async function ensureCategoryExists(categoryId) {
   if (!categoryId) throw new AppError('请选择商品分类', 400)
   const [[row]] = await pool.query('SELECT id FROM product_categories WHERE id=? AND deleted_at IS NULL AND status=1', [categoryId])
   if (!row) throw new AppError('商品分类不存在或已停用', 400)
+}
+
+// 路由要求选择供应商，内部无供应商的旧调用仍可保留空值。
+async function lockNewSupplier(conn, supplierId, previousId = null) {
+  if (supplierId == null || supplierId === '' || (previousId != null && Number(previousId) === Number(supplierId))) return
+  const [[supplier]] = await conn.query('SELECT id FROM supply_suppliers WHERE id=? AND deleted_at IS NULL FOR SHARE', [supplierId])
+  if (!supplier) throw new AppError('供应商不存在', 404)
 }
 
 async function ensureBarcodeUnique(barcode, currentId = null) {
@@ -130,7 +138,7 @@ async function findForFinder({ page = 1, pageSize = 20, keyword = '', categoryId
   // 若不校验范围，限仓用户只要换一个 warehouseId 就能枚举任意仓库的可用量
   // （2026-09-18 审计 P2）。传 null 表示不限仓，与既有约定一致。
   assertInScope(scopeWarehouseIds, warehouseId, '仓库')
-  const { pageSize: ps, offset } = normalizePagination({ page, pageSize })
+  const { page: currentPage, pageSize: ps, offset } = normalizePagination({ page, pageSize })
   const inventoryDisplayProjectionSql = getInventoryDisplayProjectionSql()
   // 1. 先取所有分类，用于路径拼接 + 子孙 ID 展开
   const [catRows] = await pool.query(
@@ -239,7 +247,7 @@ async function findForFinder({ page = 1, pageSize = 20, keyword = '', categoryId
         earliestExpectedDate: key ? (earliestDateMap.get(key) || null) : null,
       }
     }),
-    pagination: { page, pageSize: ps, total },
+    pagination: { page: currentPage, pageSize: ps, total },
   }
 }
 
@@ -313,9 +321,7 @@ async function assertProductDeletable(id) {
   }
 }
 
-async function findAll({ page=1, pageSize=20, keyword='', categoryId=null, status='', supplierId=null, minPrice=null, maxPrice=null }) {
-  // clamp：防止 pageSize=99999 全表拉取（此前手写 offset 无上限）
-  const { pageSize: ps, offset } = normalizePagination({ page, pageSize })
+function productListQuery({ keyword, categoryId, status, supplierId, minPrice, maxPrice }) {
   const conds = ['p.deleted_at IS NULL']
   const params = []
   const search = productSearch(keyword, 'p')
@@ -331,12 +337,19 @@ async function findAll({ page=1, pageSize=20, keyword='', categoryId=null, statu
   if (minPrice != null && minPrice !== '') { conds.push(`${priceExpr} >= ?`); params.push(Number(minPrice)) }
   if (maxPrice != null && maxPrice !== '') { conds.push(`${priceExpr} <= ?`); params.push(Number(maxPrice)) }
   const where = conds.join(' AND ')
+  const source = `FROM product_items p LEFT JOIN product_categories c ON p.category_id=c.id
+     LEFT JOIN supply_suppliers s ON p.supplier_id=s.id
+     WHERE ${where} ORDER BY ${search.keyword ? 'search_rank ASC, ' : ''}p.created_at DESC, p.id DESC`
+  return { search, params, where, source }
+}
 
+async function findAll({ page=1, pageSize=20, keyword='', categoryId=null, status='', supplierId=null, minPrice=null, maxPrice=null } = {}) {
+  // clamp：防止 pageSize=99999 全表拉取（此前手写 offset 无上限）
+  const { page: currentPage, pageSize: ps, offset } = normalizePagination({ page, pageSize })
+  const { search, params, where, source } = productListQuery({ keyword, categoryId, status, supplierId, minPrice, maxPrice })
   const [rows] = await pool.query(
     `SELECT p.*, c.name AS category_name, s.name AS supplier_name${search.select}
-     FROM product_items p LEFT JOIN product_categories c ON p.category_id=c.id
-     LEFT JOIN supply_suppliers s ON p.supplier_id=s.id
-     WHERE ${where} ORDER BY ${search.keyword ? 'search_rank ASC, ' : ''}p.created_at DESC, p.id DESC LIMIT ? OFFSET ?`,
+     ${source} LIMIT ? OFFSET ?`,
     [...search.selectParams, ...params, ps, offset],
   )
 
@@ -357,7 +370,37 @@ async function findAll({ page=1, pageSize=20, keyword='', categoryId=null, statu
     for (const u of uRows) (byProduct[u.product_id] ||= []).push({ unitName: u.unit_name, conversionRate: Number(u.conversion_rate), isBase: Number(u.is_base) === 1 })
     list.forEach(p => { p.units = byProduct[p.id] || [] })
   }
-  return { list, pagination: { page, pageSize, total } }
+  return { list, pagination: { page: currentPage, pageSize: ps, total } }
+}
+
+// 导出只取主单位与表格所需字段。计数和明细共用只读快照，超限时不读取明细。
+async function findForExport(query = {}) {
+  const { search, params, where, source } = productListQuery(query)
+  const limit = EXPORT_MAX_ROWS + 1
+  const records = await withExportSnapshot(pool, async conn => {
+    const [[count]] = await conn.query(
+      `SELECT COUNT(*) AS total FROM (SELECT p.id FROM product_items p WHERE ${where} LIMIT ?) AS bounded`,
+      [...params, limit],
+    )
+    const total = Number(count?.total)
+    assertExportLimit(total)
+    if (!Number.isSafeInteger(total) || total < 0) {
+      throw new AppError('导出期间数据发生变化，请重新导出', 409, 'EXPORT_DATA_CHANGED')
+    }
+    const [rows] = await conn.query(
+      `SELECT p.id, p.code, p.sku_code, p.name, p.unit, p.article_number, p.spec, p.color, p.barcode,
+              p.cost_price, p.sale_price, p.sale_price_a, p.sale_price_b, p.sale_price_c, p.sale_price_d,
+              p.is_active, p.remark, c.name AS category_name, s.name AS supplier_name${search.select}
+         ${source} LIMIT ?`,
+      [...search.selectParams, ...params, limit],
+    )
+    assertExportLimit(rows.length)
+    if (rows.length !== total || new Set(rows.map(row => String(row.id))).size !== total) {
+      throw new AppError('导出期间数据发生变化，请重新导出', 409, 'EXPORT_DATA_CHANGED')
+    }
+    return rows
+  })
+  return records.map(fmtProduct)
 }
 
 async function findAllActive() {
@@ -404,6 +447,7 @@ async function create({ name, categoryId, supplierId, unit, spec, color, barcode
   const conn = await pool.getConnection()
   try {
     await conn.beginTransaction()
+    await lockNewSupplier(conn, supplierId)
     // 编码/条码用「全局最大 +1」生成，本身带并发窗口（两个事务能读到同一个 MAX）。
     // 数据库级的兜底是迁移 252 加的活跃编码唯一键 `uk_product_items_code_active`；
     // 真正的撞号在这里换号重试一次，而不是把「数据已存在，请勿重复提交」这种与真实原因
@@ -466,7 +510,7 @@ async function update(id, { name, categoryId, supplierId, unit, spec, color, bar
     // 并发两次手工改价会各自以同一个旧价写历史（旧价链断裂），继承字段也会沿用陈旧值；
     // 行锁同时把「手工改价」与「审批通过改价」串行化（两者锁同一商品行）。
     const [[current]] = await conn.query(
-      `SELECT id, code, name, cost_price, sale_price, sale_price_a, sale_price_b, sale_price_c, sale_price_d, allow_decimal_qty, revision
+      `SELECT id, code, name, supplier_id, cost_price, sale_price, sale_price_a, sale_price_b, sale_price_c, sale_price_d, allow_decimal_qty, revision
          FROM product_items WHERE id=? AND deleted_at IS NULL FOR UPDATE`, [id],
     )
     if (!current) throw new AppError('商品不存在', 404)
@@ -493,6 +537,7 @@ async function update(id, { name, categoryId, supplierId, unit, spec, color, bar
     // 老客户端不带这个字段时保持原值（取**锁内**值），不能把「没传」当成「关闭小数」。
     // 注意 NULL 的既定语义是**默认允许小数**（迁移 254）——这里读的是裸列，
     // 不能写成 `Number(col) ? 1 : 0`（NULL 会被当成 0 而关掉小数，属回归）。
+    await lockNewSupplier(conn, supplierId, current.supplier_id)
     const allowDecimalFlag = allowDecimalQty === undefined
       ? (current.allow_decimal_qty == null || Number(current.allow_decimal_qty) === 1 ? 1 : 0)
       : (allowDecimalQty ? 1 : 0)
@@ -722,7 +767,7 @@ async function getSupplyOverview(id, { scopeWarehouseIds = null, canPurchase = f
 
 module.exports = {
   findQtyPolicies,
-  findAll, findAllActive, findById, create, update, softDelete,
+  findAll, findForExport, findAllActive, findById, create, update, softDelete,
   enqueueLabel,
   findForFinder,
   getSupplyOverview,

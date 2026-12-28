@@ -26,6 +26,7 @@ export function PackBottomActions({
   createPending,
   onScan,
   onDuplicateScan,
+  onStaleInput,
   onFinishBox,
   onFinalize,
   onCreateBox,
@@ -51,6 +52,7 @@ export function PackBottomActions({
   createPending: boolean
   onScan: (raw: string) => Promise<PdaScanOutcome>
   onDuplicateScan: () => void
+  onStaleInput: () => void
   onFinishBox: (pkgId: number) => void
   onFinalize: () => void
   onCreateBox: () => void
@@ -89,6 +91,8 @@ export function PackBottomActions({
             )}
             <PdaScanner
               onScan={onScan}
+              scanTarget={`${taskDetail.warehouseId}:${taskDetail.id}:${openBox.id}`}
+              onStaleInput={onStaleInput}
               placeholder={`扫码装入 ${openBox.barcode}`}
               busy={addSubmitting}
               disabled={anySubmitBlocked || onlineBlocked || pkgLoading || pkgError}
@@ -111,6 +115,8 @@ export function PackBottomActions({
         taskDetail.status === WT_STATUS.PACKING && remainingTotalQty > 0 ? (
           <PdaScanner
             onScan={onScan}
+            scanTarget={`${taskDetail.warehouseId}:${taskDetail.id}:${selectedDoneBox.id}`}
+            onStaleInput={onStaleInput}
             placeholder={`扫码补装 ${selectedDoneBox.barcode}`}
             busy={addSubmitting}
             disabled={anySubmitBlocked || onlineBlocked || pkgLoading || pkgError}

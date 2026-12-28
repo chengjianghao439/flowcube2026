@@ -5,7 +5,7 @@
  * 从 sale.service.js 拆出以降低主服务复杂度，保持原有状态机、单头只读、锁序与幂等契约 100% 一致。
  */
 
-const { cashNumber, sumCashCents, roundCashCents } = require('../../utils/cashMoney')
+const { cashNumber, sumCashCents, productCents } = require('../../utils/cashMoney')
 const handlingGuards = require('../disposal/disposal.handling.target-guards')
 const commercialDispatch = require('./sale.commercial-dispatch')
 const commercialStore = require('./sale.commercial-store')
@@ -20,7 +20,9 @@ const { partialReleaseByProduct } = require('../../engine/reservationEngine')
 const { lockStockDimensions } = require('../../engine/containerEngine')
 const { generateDailyCode } = require('../../utils/codeGenerator')
 const { round2 } = require('../../utils/unitConversion')
-const { normalizeFixedSaleItems, originalSaleItems } = require('./sale.shipping-quantity')
+const { normalizeFixedSaleItems, originalSaleItems, sameSplitPrice } = require('./sale.shipping-quantity')
+const { assertFrozenAdjustment, CASH_POLICY } = require('./sale.ordinary-return-money')
+const { projectedAmounts } = require('./sale.frozen-amounts')
 const { lockStatusRow, compareAndSetStatus } = require('../../utils/statusTransition')
 const { getCustomerCreditUsed } = require('../../utils/creditExposure')
 const { assertStatusAction } = require('../../constants/documentStatusRules')
@@ -36,10 +38,10 @@ const { beijingTodayYmd } = require('../../utils/backendTime')
 const { assertEditBaseline } = require('./sale.edit-baseline')
 const { captureSaleSnapshot, assertChangeRequest, bindChangeRequest, normalizeReason } = require('../document-activity/document-change-audit')
 
-async function assertCreditForAdjustedOrder(conn, { orderRow, newTotal }) {
+async function assertCreditForAdjustedOrder(conn, { orderRow, newTotal, frozenAmounts }) {
   const id = Number(orderRow.id)
-  const oldNet = getNetOrderAmount(orderRow.total_amount, orderRow.discount_amount)
-  const newNet = getNetOrderAmount(newTotal, orderRow.discount_amount)
+  const oldNet = frozenAmounts?.before ?? getNetOrderAmount(orderRow.total_amount, orderRow.discount_amount)
+  const newNet = frozenAmounts?.after ?? getNetOrderAmount(newTotal, orderRow.discount_amount)
   if (!(newNet > oldNet + 1e-6)) return
   recordLockAcquisition(conn, 'inventory', 'customer')
   const [[cust]] = await conn.query(
@@ -219,12 +221,12 @@ async function adjustReservedWithinTransaction(conn, {
         id, whId, whName, item.productId, item.productCode, item.productName,
         item.unit, item.entryUnit, item.articleNumber || null, item.spec || null, item.color || null,
         item.quantity, item.entryQty, item.conversionRate, item.unitPrice, item.amount, item.remark || null,
-        item.allowDecimalQtySnapshot, reservedQty, 0,
+        item.allowDecimalQtySnapshot, reservedQty, 0, item.splitPriceOrigin ?? null,
       ]
     })
     if (insertRows.length) {
       await conn.query(
-        'INSERT INTO sale_order_items (order_id,warehouse_id,warehouse_name,product_id,product_code,product_name,unit,entry_unit,article_number,spec,color,quantity,entry_qty,conversion_rate,unit_price,amount,remark,allow_decimal_qty_snapshot,reserved_qty,dispatched_qty) VALUES ?',
+        'INSERT INTO sale_order_items (order_id,warehouse_id,warehouse_name,product_id,product_code,product_name,unit,entry_unit,article_number,spec,color,quantity,entry_qty,conversion_rate,unit_price,amount,remark,allow_decimal_qty_snapshot,reserved_qty,dispatched_qty,split_price_origin) VALUES ?',
         [insertRows],
       )
     }
@@ -261,47 +263,14 @@ async function adjustReservedWithinTransaction(conn, {
   return result
 }
 
-async function adjustSingleTaskWithinTransaction(conn, {
-  orderRow, targetTaskId, items, operator, requestState, previousDimensions, before, changeReason, requestFingerprint, scopeWarehouseIds = null, ownsTransaction = true,
-}, helpers) {
-  const { recordSaleChange, buildPricingEvents } = helpers
+// 单任务只改变本任务数量。整单金额还要包含已发部分、同仓其他任务及其他仓库的行。
+function planSingleTaskAdjustment({ orderRow, taskRow, folded, taskItemRows, saleItemRows }) {
   const id = Number(orderRow.id)
-  if (!items || !items.length) throw new AppError('至少需要一条商品明细', 400)
-
-  const taskRow = await lockStatusRow(conn, {
-    table: 'warehouse_tasks',
-    id: Number(targetTaskId),
-    columns: 'id, task_no, sale_order_id, warehouse_id, warehouse_name, status, cancel_requested_at, adjustment_requested_at',
-    entityName: '仓库任务',
-  })
-  if (Number(taskRow.sale_order_id) !== id) {
-    throw new AppError('目标仓库任务不属于当前销售单', 400, 'SALE_ADJUSTMENT_TASK_MISMATCH')
-  }
-  assertInScope(scopeWarehouseIds, taskRow.warehouse_id, '仓库任务')
-  if (taskRow.cancel_requested_at) throw new AppError('该任务正在拣货退回中，暂不能改单', 409)
-  if (taskRow.adjustment_requested_at) throw new AppError('该任务已有改单在等待仓库确认，请先处理完成', 409)
-  if (!WT_STATUS_ACTIVE.includes(Number(taskRow.status))) {
-    throw new AppError('当前仓库任务状态不支持改单', 400)
-  }
-
   const taskWhId = Number(taskRow.warehouse_id)
   const taskWhName = taskRow.warehouse_name || orderRow.warehouse_name
-  const folded = normalizeFixedSaleItems(items, await originalSaleItems(conn, id))
   if (folded.some(it => it.warehouseId != null && Number(it.warehouseId) !== taskWhId)) {
     throw new AppError('单任务级改单须保持目标仓库任务所属仓库，不可跨仓调整', 400, 'SALE_ADJUSTMENT_WAREHOUSE_READ_ONLY')
   }
-
-  const [taskItemRows] = await conn.query(
-    `SELECT id, product_id, product_code, product_name, unit, article_number, spec, color, required_qty, picked_qty
-       FROM warehouse_task_items
-      WHERE task_id = ?
-      ORDER BY id ASC FOR UPDATE`,
-    [taskRow.id],
-  )
-  const [saleItemRows] = await conn.query(
-    'SELECT * FROM sale_order_items WHERE order_id = ? ORDER BY id ASC FOR UPDATE',
-    [id],
-  )
 
   const oldTaskQtyByProduct = new Map()
   const taskMetaByProduct = new Map()
@@ -375,11 +344,13 @@ async function adjustSingleTaskWithinTransaction(conn, {
         nextTaskWhDeletes.push(Number(saleRow.id))
       } else {
         const unitPrice = foldedItem ? Number(foldedItem.unitPrice) : Number(saleRow.unit_price)
-        const nextAmount = cashNumber(roundCashCents(nextQty * unitPrice))
+        const nextAmount = cashNumber(productCents(nextQty, unitPrice))
         const convRate = Number(saleRow.conversion_rate || 1) || 1
         const nextEntryQty = round2(nextQty / convRate)
         nextTaskWhUpdates.push({
           id: Number(saleRow.id),
+          productId: pid,
+          warehouseId: taskWhId,
           quantity: nextQty,
           entryQty: nextEntryQty,
           unitPrice,
@@ -405,8 +376,69 @@ async function adjustSingleTaskWithinTransaction(conn, {
     ...otherSaleRows.map(r => Number(r.amount || 0)),
     ...taskWhAmounts,
   ]))
+  const oldTaskRows = Array.from(oldTaskQtyByProduct, ([productId, quantity]) => ({
+    ...saleRowByProduct.get(productId), product_id: productId, quantity, warehouse_id: taskWhId,
+  }))
+  return {
+    total, oldTaskRows, taskWhId, allProductIds, foldedByProduct, taskMetaByProduct,
+    oldTaskQtyByProduct, newTaskQtyByProduct, nextTaskWhUpdates, nextTaskWhInserts, nextTaskWhDeletes,
+  }
+}
+
+async function assertTaskPlanCanShip(conn, orderRow, saleItemRows, plan) {
+  if (orderRow.commercial_model === 'kit-v1' || !saleItemRows.some(row => Number(row.shipped_qty) > 0)) return
+  const basis = await assertFrozenAdjustment(conn, orderRow.id, plan.nextTaskWhUpdates, plan.nextTaskWhInserts.length > 0)
+  if (!basis || basis.cashPolicy !== CASH_POLICY || orderRow.cash_policy !== CASH_POLICY) return
+  const changes = new Map(plan.nextTaskWhUpdates.map(row => [row.id, row.quantity]))
+  const removed = new Set(plan.nextTaskWhDeletes)
+  const next = saleItemRows.filter(row => !removed.has(Number(row.id))).map(row => ({
+    ...row, quantity: changes.get(Number(row.id)) ?? row.quantity,
+  }))
+  const net = rows => cashNumber(projectedAmounts(basis, rows, orderRow.warehouse_id).targetCents)
+  return { before: net(saleItemRows), after: net(next) }
+}
+
+async function adjustSingleTaskWithinTransaction(conn, {
+  orderRow, targetTaskId, items, operator, requestState, previousDimensions, before, changeReason, requestFingerprint, scopeWarehouseIds = null, ownsTransaction = true,
+}, helpers) {
+  const { recordSaleChange, buildPricingEvents } = helpers
+  const id = Number(orderRow.id)
+  if (!items || !items.length) throw new AppError('至少需要一条商品明细', 400)
+
+  const taskRow = await lockStatusRow(conn, {
+    table: 'warehouse_tasks',
+    id: Number(targetTaskId),
+    columns: 'id, task_no, sale_order_id, warehouse_id, warehouse_name, status, cancel_requested_at, adjustment_requested_at',
+    entityName: '仓库任务',
+  })
+  if (Number(taskRow.sale_order_id) !== id) {
+    throw new AppError('目标仓库任务不属于当前销售单', 400, 'SALE_ADJUSTMENT_TASK_MISMATCH')
+  }
+  assertInScope(scopeWarehouseIds, taskRow.warehouse_id, '仓库任务')
+  if (taskRow.cancel_requested_at) throw new AppError('该任务正在拣货退回中，暂不能改单', 409)
+  if (taskRow.adjustment_requested_at) throw new AppError('该任务已有改单在等待仓库确认，请先处理完成', 409)
+  if (!WT_STATUS_ACTIVE.includes(Number(taskRow.status))) {
+    throw new AppError('当前仓库任务状态不支持改单', 400)
+  }
+
+  const [taskItemRows] = await conn.query(
+    `SELECT id, product_id, product_code, product_name, unit, article_number, spec, color, required_qty, picked_qty
+       FROM warehouse_task_items
+      WHERE task_id = ?
+      ORDER BY id ASC FOR UPDATE`,
+    [taskRow.id],
+  )
+  const saleItemRows = await originalSaleItems(conn, id)
+  const folded = normalizeFixedSaleItems(items, saleItemRows)
+  const plan = planSingleTaskAdjustment({ orderRow, taskRow, folded, taskItemRows, saleItemRows })
+  const {
+    total, oldTaskRows, taskWhId, allProductIds, foldedByProduct, taskMetaByProduct,
+    oldTaskQtyByProduct, newTaskQtyByProduct, nextTaskWhUpdates, nextTaskWhInserts, nextTaskWhDeletes,
+  } = plan
+  helpers.verifyTaskChange(oldTaskRows, folded, { oldTotal: orderRow.total_amount, newTotal: total })
+  const frozenAmounts = await assertTaskPlanCanShip(conn, orderRow, saleItemRows, plan)
   assertDiscountWithinTotal(orderRow.discount_amount, total)
-  await assertCreditForAdjustedOrder(conn, { orderRow, newTotal: total, operator })
+  await assertCreditForAdjustedOrder(conn, { orderRow, newTotal: total, frozenAmounts, operator })
 
   await conn.query('UPDATE sale_orders SET total_amount = ? WHERE id = ?', [total, id])
   if (nextTaskWhDeletes.length) {
@@ -450,6 +482,13 @@ async function adjustSingleTaskWithinTransaction(conn, {
         WHERE order_id = ? AND id IN (?)`,
       [...qtyParams, ...entryParams, ...priceParams, ...amountParams, ...dispParams, ...dispFlagParams, ...remarkParams, id, ids],
     )
+  }
+  // 任务内同一行改数量仍沿用原报价。实际改价才可作为新的普通报价。
+  const prices = new Map(nextTaskWhUpdates.map(update => [update.id, update.unitPrice]))
+  const repriced = saleItemRows.filter(row => row.split_price_origin != null && prices.has(Number(row.id))
+    && !sameSplitPrice(row, prices.get(Number(row.id)))).map(row => Number(row.id))
+  if (repriced.length) {
+    await conn.query('UPDATE sale_order_items SET split_price_origin=NULL WHERE order_id=? AND id IN (?)', [id, repriced])
   }
   if (nextTaskWhInserts.length) {
     await conn.query(
@@ -495,12 +534,12 @@ async function adjustSingleTaskWithinTransaction(conn, {
 
   await syncExpectedBindingsAfterRebuild(conn, id)
   await conn.query(
-    `UPDATE sale_order_items soi SET reserved_qty = (
+    `UPDATE sale_order_items soi SET reserved_qty = COALESCE(soi.shipped_qty, 0) + (
        SELECT COALESCE(SUM(sr.qty), 0) FROM stock_reservations sr
        WHERE sr.ref_type='sale_order' AND sr.ref_id=soi.order_id
-         AND sr.product_id=soi.product_id AND sr.warehouse_id=soi.warehouse_id AND sr.status=1
+         AND sr.product_id=soi.product_id AND sr.warehouse_id=COALESCE(soi.warehouse_id, ?) AND sr.status=1
      ) WHERE soi.order_id=?`,
-    [id],
+    [orderRow.warehouse_id, id],
   )
 
   if (!descriptors.length) {
@@ -607,7 +646,7 @@ async function executeAdjustmentWithConn(conn, id, input, helpers, { ownsTransac
   normalizeReason(changeReason)
   const orderRow = await lockStatusRow(conn, {
     table: 'sale_orders', id,
-    columns: 'id, order_no, status, task_id, task_no, warehouse_id, warehouse_name, customer_id, total_amount, discount_amount, commercial_model, commercial_revision, disposal_handling_link_id, ship_date, is_urgent, carrier_id, carrier, freight_type, shipping_product, receiver_name, receiver_phone, receiver_address, remark',
+    columns: 'id, order_no, status, task_id, task_no, warehouse_id, warehouse_name, customer_id, total_amount, discount_amount, cash_policy, commercial_model, commercial_revision, disposal_handling_link_id, ship_date, is_urgent, carrier_id, carrier, freight_type, shipping_product, receiver_name, receiver_phone, receiver_address, remark',
     entityName: '销售单',
   })
   assertInScope(scopeWarehouseIds, orderRow.warehouse_id, '销售单')
@@ -816,10 +855,10 @@ async function executeAdjustmentWithConn(conn, id, input, helpers, { ownsTransac
       id, keptWarehouseId, keptWarehouseName, item.productId, item.productCode, item.productName,
       item.unit, item.entryUnit, item.articleNumber || null, item.spec || null, item.color || null,
       item.quantity, item.entryQty, item.conversionRate, item.unitPrice, item.amount, item.remark || null,
-      item.allowDecimalQtySnapshot, 1, item.quantity, item.quantity,
+      item.allowDecimalQtySnapshot, 1, item.quantity, item.quantity, item.splitPriceOrigin ?? null,
     ])
     await conn.query(
-      'INSERT INTO sale_order_items (order_id,warehouse_id,warehouse_name,product_id,product_code,product_name,unit,entry_unit,article_number,spec,color,quantity,entry_qty,conversion_rate,unit_price,amount,remark,allow_decimal_qty_snapshot,dispatched,reserved_qty,dispatched_qty) VALUES ?',
+      'INSERT INTO sale_order_items (order_id,warehouse_id,warehouse_name,product_id,product_code,product_name,unit,entry_unit,article_number,spec,color,quantity,entry_qty,conversion_rate,unit_price,amount,remark,allow_decimal_qty_snapshot,dispatched,reserved_qty,dispatched_qty,split_price_origin) VALUES ?',
       [itemRows],
     )
   }
@@ -996,6 +1035,8 @@ async function requestAdjustment(id, input, helpers) {
 }
 
 module.exports = {
+  planSingleTaskAdjustment,
+  assertTaskPlanCanShip,
   assertCreditForAdjustedOrder,
   syncExpectedBindingsAfterRebuild,
   adjustReservedWithinTransaction,

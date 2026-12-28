@@ -413,7 +413,7 @@ export function DoneBoxDetail({
           <div className="space-y-2 border-t border-border/60 pt-3">
             {pkg.printStatus?.errorMessage && (
               <p className="rounded-xl bg-destructive/10 px-3 py-2 text-xs text-destructive-ink [overflow-wrap:anywhere]">
-                箱贴异常：{formatPrintIssue(pkg.printStatus.errorMessage)}
+                箱贴异常：{formatPrintIssue(pkg.printStatus.errorMessage, pkg.printStatus.key)}
               </p>
             )}
             {pkg.printStatus?.key === 'awaiting_print' ? (

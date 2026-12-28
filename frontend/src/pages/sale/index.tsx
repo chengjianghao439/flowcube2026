@@ -1,9 +1,11 @@
 import { money } from '@/lib/format'
+import { saleOrderNetAmount } from '@/lib/saleCommercialDisplay'
 import { TabPathContext } from '@/components/layout/TabPathContext'
 import { useContext } from 'react'
 import { OrderStatusFilter } from '@/components/shared/OrderStatusFilter'
 import { useEffect, useMemo, useState } from 'react'
-import { useNavigate, useSearchParams } from 'react-router-dom'
+import { useActiveWorkspaceTab } from '@/hooks/useActiveWorkspaceTab'
+import { useLocation, useNavigate, useSearchParams } from 'react-router-dom'
 import { QueryChips } from '@/components/shared/QueryChips'
 import { downloadExport } from '@/lib/exportDownload'
 import PageHeader from '@/components/shared/PageHeader'
@@ -127,11 +129,15 @@ export default function SalePage() {
     setSearchParams(upsertSearchParams(searchParams, updates))
   }
 
+  const activeTab = useActiveWorkspaceTab()
+  const { hash } = useLocation()
   // 首次打开：把默认窗口写进 URL（便于分享与回看）。这只是让 URL 反映筛选，
   // 真正的筛选兜底在构造查询处——所以即使这个 effect 没跑（页签已挂载），范围也一致。
   useEffect(() => {
     if (!startDate && !endDate && searchParams.get('range') !== 'all') {
-      setSearchParams(upsertSearchParams(searchParams, { startDate: defaultRange.start, endDate: defaultRange.end }), { replace: true })
+      if (!activeTab) return
+      const params = upsertSearchParams(searchParams, { startDate: defaultRange.start, endDate: defaultRange.end })
+      navigate({ search: params.toString(), hash }, { replace: true })
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
@@ -228,7 +234,7 @@ export default function SalePage() {
   // 当前生效筛选摘要（可逐项移除）
   const chips = [
     focus && {key:'focus',label:'优先待办排序',onRemove:()=>updateParams({focus:null,page:1})},
-    keyword && { key: 'keyword', label: `单号：${keyword}`, onRemove: () => updateParams({ keyword: null, page: 1 }) },
+    keyword && { key: 'keyword', label: `单号或客户名称：${keyword}`, onRemove: () => updateParams({ keyword: null, page: 1 }) },
     remark && { key: 'remark', label: `备注：${remark}`, onRemove: () => updateParams({ remark: null, page: 1 }) },
     operatorId && { key: 'operator', label: `经办人：${operatorName || operatorId}`, onRemove: () => updateParams({ operatorId: null, operatorName: null, page: 1 }) },
     statusFilter && !QUICK_STATUSES.some(item => item.value === statusFilter) && { key: 'status', label: `状态：${STATUS_LABELS[statusFilter] ?? statusFilter}`, onRemove: () => updateParams({ status: null, page: 1 }) },
@@ -248,7 +254,7 @@ export default function SalePage() {
     ) },
     { key: 'customerName', title: '客户', width: 124, minWidth: 112 },
     { key: 'status', title: '状态', width: 104, minWidth: 104, render: (_, r) => { const ws = getSaleWorkflowStatus(r); return <SoftStatusLabel label={ws.label} tone={ws.tone} title={ws.detail} onClick={r.taskNo && r.taskId ? () => goToDetail(r) : undefined} /> } },
-    { key: 'totalAmount', title: '折后金额', width: 108, minWidth: 108, noWrap: true, align: 'right', render: (_, r) => <span className="font-medium tabular-nums">{money(Math.max(0, r.totalAmount - (r.discountAmount ?? 0)))}</span> },
+    { key: 'totalAmount', title: '折后金额', width: 108, minWidth: 108, noWrap: true, align: 'right', render: (_, r) => <span className="font-medium tabular-nums">{money(saleOrderNetAmount(r))}</span> },
     { key: 'receivableStatus', title: '回款状态', width: 100, minWidth: 100, render: (_, r) => { const rs = getReceivableStatus(r); return <SoftStatusLabel label={rs.label} tone={rs.tone} className="whitespace-nowrap" title={rs.dueDate ? `账期至 ${formatDisplayDate(rs.dueDate)}` : undefined} /> } },
     { key: 'warehouseName', title: '仓库', width: 112, minWidth: 112 },
     { key: 'shipDate', title: '发货日期', width: 108, minWidth: 104, noWrap: true, render: v => <span className="tabular-nums">{v ? formatDisplayDate(v) : '—'}</span> },

@@ -49,6 +49,10 @@ export function OrderXiaomanGuard({
       .map(it => ({
         productId: Number(it.productId),
         productName: String(it.productName || ''),
+        kind: it.kind,
+        unit: it.unit,
+        entryUnit: it.entryUnit,
+        conversionRate: it.conversionRate,
         quantity: it.quantity === '' || it.quantity == null ? null : Number(it.quantity),
         unitPrice: it.unitPrice === '' || it.unitPrice == null ? null : Number(it.unitPrice),
         ...(Number(it.warehouseId) > 0 ? { warehouseId: Number(it.warehouseId) } : {}),

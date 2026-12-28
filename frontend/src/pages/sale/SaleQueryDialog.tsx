@@ -87,9 +87,9 @@ export default function SaleQueryDialog({ open, initial, resetValues, onClose, o
         <div className="grid content-start grid-cols-1 gap-x-5 gap-y-3 overflow-y-auto px-5 py-4 sm:grid-cols-2">
           <p className="col-span-full text-sm font-semibold">订单条件</p>
           <label className="flex flex-col gap-1">
-            <span className="text-xs font-medium text-muted-foreground">单号</span>
+            <span className="text-xs font-medium text-muted-foreground">单号或客户名称</span>
             <Input
-              placeholder="销售单号…"
+              placeholder="输入单号或客户名称"
               value={draft.keyword}
               onChange={(e: React.ChangeEvent<HTMLInputElement>) => set('keyword', e.target.value)}
               onKeyDown={(e: React.KeyboardEvent) => { if (e.key === 'Enter') apply() }}

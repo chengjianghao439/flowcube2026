@@ -5,7 +5,7 @@
  * 销售退货单「中间态取消」守卫 —— 回归测试
  * （2026-09-26 一致性审查 · 任务卡 任务 1 第一期 → 第二期返货出库）
  *
- * 被守卫的行为：销售退货单已有合格品上架入库（存在 ACTIVE 容器）时，
+ * 被守卫的行为：销售退货单已有合格品上架入库（包括后来调走或耗尽的箱）时，
  *   不允许直接取消，也不得产生
  *   「库存已增加 + 应收未冲减 + 单据已取消」这一自相矛盾且无法追溯的状态。
  *
@@ -17,16 +17,17 @@
  *   从未生成（凭证引擎取数条件是 sr.status = 3）——所以返货出库在会计上必须
  *   「什么都不做」：不碰 payment_records、不生成收入/成本。
  *
- * 三段场景（真实 HTTP 链路 + 独立测试库）：
+ * 场景（真实 HTTP 链路 + 调拨服务 + 独立测试库）：
  *   §A 部分明细已上架 → 取消 → 受理为 202：生成返货出库单、退货任务冻结为 REVERSING(7)、
  *      未上架容器作废，且库存/应收/单据状态一律不变
  *   §B 返货出库闭环：拣货扫码 → 待出库(6) → 出库 → 库存实减、应收与凭证零变化、
  *      同商品另一批分毫未动 → 退货单自动取消(4)、退货任务收口为已取消(6)
  *   §C 一条完全未收货的退货单 → 取消 → 必须成功（不能把正常取消一起堵掉）
+ *   §D 同商品分次退货，已上架的原箱被其他销售出库完全耗尽，取消须拒绝并保留单据。
+ *   §E 无源与历史未冻结净额的退货单，质检和上架须在锁任务前先锁本退货单。
  *
  * 运行：
- *   set -a; source ~/.config/flowcube/operations20260912-test.env; set +a
- *   node tests/sale-return-cancel-guard.smoke.test.js
+ *   npm run dev:test-db -- smoke:audit-20260926
  */
 
 const assert = require('node:assert/strict')
@@ -331,7 +332,7 @@ async function shipSale(ctx, token, { product, seed, qty }) {
 /** 建销售退货单并确认，返回 { srId, srTaskId } */
 async function createReturnOrder(ctx, token, { product, saleId, saleOrderNo, qty }) {
   const { pool, http, warehouse, customer } = ctx
-  const [soi] = await dbQuery(pool, 'SELECT id, unit_price FROM sale_order_items WHERE order_id=? LIMIT 1', [saleId])
+  const [soi] = saleId ? await dbQuery(pool, 'SELECT id, unit_price FROM sale_order_items WHERE order_id=? LIMIT 1', [saleId]) : []
   const srCreate = await http.post('/api/returns/sale', {
     token,
     json: {
@@ -340,8 +341,8 @@ async function createReturnOrder(ctx, token, { product, saleId, saleOrderNo, qty
       saleOrderId: saleId, saleOrderNo,
       remark: randomRef('guard-sr'),
       items: [{
-        sourceItemId: Number(soi.id), productId: Number(product.id), productCode: product.code,
-        productName: product.name, unit: product.unit, quantity: qty, unitPrice: Number(soi.unit_price),
+        sourceItemId: saleId ? Number(soi.id) : undefined, productId: Number(product.id), productCode: product.code,
+        productName: product.name, unit: product.unit, quantity: qty, unitPrice: saleId ? Number(soi.unit_price) : UNIT_PRICE,
       }],
     },
   })
@@ -383,11 +384,152 @@ async function receiveAndCheck(ctx, token, { product, srTaskId, qty }) {
   return containers
 }
 
+async function assertCancellationBlocked(ctx, token, ret, saleId) {
+  const { pool, http } = ctx
+  const snapshot = async () => ({
+    sr: await saleReturnStatus(pool, ret.srId),
+    task: await returnTaskStatus(pool, ret.srTaskId),
+    reverse: await reverseTaskOf(pool, ret.srId),
+    ar: await receivableOf(pool, saleId),
+    boxes: await dbQuery(pool, `SELECT id, warehouse_id, status, remaining_qty, transfer_order_id, locked_by_task_id
+      FROM inventory_containers WHERE source_ref_type='sale_return' AND source_ref_id=? ORDER BY id`, [ret.srTaskId]),
+    items: await dbQuery(pool, 'SELECT id, putaway_qty FROM return_task_items WHERE task_id=? ORDER BY id', [ret.srTaskId]),
+    events: await dbQuery(pool, "SELECT id FROM return_order_events WHERE return_id=? AND return_type='sale' ORDER BY id", [ret.srId]),
+  })
+  const before = await snapshot()
+  assert.deepEqual([before.sr, before.task, before.reverse], [2, RT_STATUS.PENDING_PUTAWAY, null])
+  assert.ok(before.items.some(i => Number(i.putaway_qty) > 0))
+  const cancel = await http.post(`/api/returns/sale/${ret.srId}/cancel`, { token })
+  assert.equal(cancel.status, 409, '已上架箱不在原仓，禁止直接取消或创建无法履行的返货任务')
+  assert.equal(cancel.data.code, 'SALE_RETURN_REVERSE_STOCK_CHANGED')
+  assert.deepEqual(await snapshot(), before, '拒绝取消须回滚退货单、实物、任务、事件和账款')
+}
+
+async function checkReturnTransferIsolation(ctx, token, cleanup, { ret, saleId, product, box }) {
+  const { pool, http, warehouse, location, warehouseUser } = ctx
+  const transfer = require('../backend/src/modules/transfer/transfer.service')
+  const name = randomRef('SR-WH')
+  const [other] = await pool.query('INSERT INTO inventory_warehouses (code, name) VALUES (?,?)', [name, name])
+  cleanup.otherWarehouse = other.insertId
+  const [loc] = await pool.query('INSERT INTO warehouse_locations (warehouse_id, code, name) VALUES (?,?,?)',
+    [other.insertId, randomRef('SR-LOC'), name])
+  cleanup.otherLocation = loc.insertId
+  const home = { id: Number(warehouse.id), name: warehouse.name, location: Number(location.id) }
+  const away = { id: other.insertId, name, location: loc.insertId }
+  const operator = { userId: warehouseUser.id, realName: '合成仓员' }
+  const scopeWarehouseIds = [home.id, away.id]
+  const containerBarcode = box.barcode
+  const initial = await stockQty(pool, product.id, home.id)
+  for (const [from, to] of [[home, away], [away, home]]) {
+    // 通过真实调拨服务构造在途和异仓状态。被测退货接口全部走 HTTP。
+    const { id } = await transfer.create({
+      fromWarehouseId: from.id, fromWarehouseName: from.name, toWarehouseId: to.id, toWarehouseName: to.name,
+      operator, scopeWarehouseIds, requestKey: randomRef('SR-CREATE'),
+      items: [{ productId: product.id, productCode: product.code, productName: product.name, unit: product.unit, quantity: box.qty }],
+    })
+    cleanup.transferIds.push(id)
+    await transfer.confirm(id, operator, scopeWarehouseIds)
+    await transfer.scanOut(id, { containerBarcode }, operator, randomRef('SR-OUT'), [from.id], from.id)
+    await assertCancellationBlocked(ctx, token, ret, saleId)
+    const base = `/api/return-tasks/${ret.srTaskId}`
+    const auth = { token, headers: ctx.pdaHeaders() }
+    const detail = await http.get(base, auth)
+    assert.equal(detail.status, 200)
+    assert.equal(detail.data.data.pendingPutawayContainers.length, 1)
+    assert.ok(!detail.data.data.pendingPutawayContainers.some(c => c.id === box.id))
+    if (to === home) {
+      const lookup = await http.get(`${base}/putaway-container?barcode=${encodeURIComponent(containerBarcode)}`, auth)
+      assert.equal(lookup.status, 409, '调回原仓的在途箱不能被误扫为第二次退货上架')
+      const retry = await http.post(`${base}/putaway`, {
+        token, headers: ctx.pdaHeaders({ 'X-Request-Key': randomRef('SR-WRONG') }),
+        json: { containerId: box.id, locationId: home.location },
+      })
+      assert.equal(retry.status, 409)
+      assert.equal(await saleReturnStatus(pool, ret.srId), 2)
+      assert.equal(await pendingPutawayQty(pool, ret.srTaskId), SALE_QTY - box.qty)
+    }
+    const received = await transfer.scanIn(id, { containerBarcode, locationId: to.location }, operator,
+      randomRef('SR-IN'), [to.id], to.id)
+    assert.equal(received.completed, true)
+    if (to === away) await assertCancellationBlocked(ctx, token, ret, saleId)
+  }
+  assert.deepEqual(await stockQty(pool, product.id, home.id), initial)
+  assert.equal(Number((await stockQty(pool, product.id, away.id)).quantity), 0)
+}
+
+async function checkCompletionLockOrder(ctx, token, cleanup, product, neighborId) {
+  const { pool, warehouse, location, customer, warehouseUser, http } = ctx
+  const rt = require('../backend/src/modules/return-tasks/return-tasks.service')
+  const args = { productId: product.id, pdaWarehouseId: warehouse.id, scopeWarehouseIds: [warehouse.id], userId: warehouseUser.id }
+  const missing = []
+  for (const legacy of [false, true]) {
+    const qty = legacy ? 2 : 1
+    const { srId, srTaskId } = await createReturnOrder(ctx, token, { product, qty })
+    cleanup.srIds.push(srId)
+    cleanup.srTaskIds.push(srTaskId)
+    if (legacy) {
+      // 合成一张没有折扣、也没有冻结净额记录的旧销售单。仅连接本用例新建的退货单。
+      const no = randomRef('LEGACY')
+      const [sale] = await pool.query(
+        `INSERT INTO sale_orders (order_no,customer_id,customer_name,warehouse_id,warehouse_name,status,operator_id,operator_name)
+         VALUES (?,?,?,?,?,4,?,'合成仓员')`, [no, customer.id, customer.name, warehouse.id, warehouse.name, warehouseUser.id])
+      cleanup.saleIds.push(sale.insertId)
+      await pool.query('UPDATE sale_returns SET sale_order_id=?,sale_order_no=? WHERE id=?', [sale.insertId, no, srId])
+    }
+    const submit = (action, body) => http.post(`/api/return-tasks/${srTaskId}/${action}`, {
+      token, headers: ctx.pdaHeaders({ 'X-Request-Key': randomRef('guard-lock') }), json: { productId: product.id, ...body },
+    })
+    assert.equal((await submit('receive', { qty })).status, 200)
+    for (const stage of ['check', 'putaway']) {
+      const checked = stage === 'putaway' ? await submit('check', { passedPackages: Array.from({ length: qty }, () => ({ qty: 1 })) }) : null
+      if (checked) assert.equal(checked.status, 200)
+      const worker = await pool.getConnection()
+      let inspected = false
+      try {
+        await worker.beginTransaction()
+        const tx = { query: async (sql, params) => {
+          const result = await worker.query(sql, params)
+          if (!/FROM return_tasks WHERE id\s*=.*FOR UPDATE/i.test(sql)) return result
+          inspected = true
+          // ERP 取消先锁原单。PDA 此时已拿到任务锁，若 ERP 还能抢到原单，两者就能互等。
+          const erp = await pool.getConnection()
+          try {
+            await erp.beginTransaction()
+            const lock = id => erp.query('SELECT id FROM sale_returns WHERE id=? FOR UPDATE NOWAIT', [id])
+            assert.equal((await lock(neighborId))[0].length, 1, '不能连带锁住相邻退货单')
+            try {
+              assert.equal((await lock(srId))[0].length, 1)
+              missing.push(`${legacy ? '无冻结依据旧单' : '无源单'}-${stage}`)
+            } catch (e) {
+              if (e.errno !== 3572) throw e // ER_LOCK_NOWAIT
+            }
+          } finally {
+            await erp.rollback()
+            erp.release()
+          }
+          return result
+        } }
+        if (checked) {
+          await rt.putaway(tx, srTaskId, { ...args, containerId: checked.data.data.containers[0].containerId, locationId: location.id })
+        } else {
+          await rt.check(tx, srTaskId, { ...args, passedQty: 0, rejectedQty: qty })
+        }
+        assert.equal(inspected, true)
+      } finally {
+        await worker.rollback()
+        worker.release()
+      }
+    }
+    neighborId = srId
+  }
+  assert.deepEqual(missing, [], '锁任务时必须已持有对应销售退货单锁')
+}
+
 async function main() {
   const log = createLogger()
   const ctx = await prepareSmokeContext()
   const { pool, http, warehouse, location, printer } = ctx
-  const cleanup = { productIds: [], saleIds: [], srIds: [], srTaskIds: [], taskIds: [], printerBindings: [] }
+  const cleanup = { productIds: [], saleIds: [], srIds: [], srTaskIds: [], taskIds: [], printerBindings: [], transferIds: [] }
   let step = 'init'
 
   try {
@@ -426,9 +568,9 @@ async function main() {
     await seedActiveContainer(pool, { product, warehouse, qty: SEED_QTY - SALE_QTY - 1, locationId: location.id })
 
     // ══════════════════════════════════════════════════════════
-    // §A 部分明细已上架 → 取消必须被拒（本任务的核心守卫）
+    // §A 已上架箱调走或在途时拒绝取消，回到原仓后可以按原样返货
     // ══════════════════════════════════════════════════════════
-    log.section('§A 部分上架后取消退货单 → 必须 409，且库存/应收/状态不变')
+    log.section('§A 部分上架后调拨往返，核实在途保护与原仓返货')
     step = 'A:ship'
     const saleA = await shipSale(ctx, token, { product, seed: seedA, qty: SALE_QTY })
     cleanup.saleIds.push(saleA.saleId)
@@ -465,6 +607,10 @@ async function main() {
       activeOnReturn(midContainers).length > 0 && midStock > SEED_QTY - SALE_QTY,
       `ACTIVE=${activeOnReturn(midContainers).length} 库存=${midStock}`)
 
+    step = 'A:transfer-before-cancel'
+    await checkReturnTransferIsolation(ctx, token, cleanup, {
+      ret: retA, saleId: saleA.saleId, product, box: activeOnReturn(midContainers)[0],
+    })
     step = 'A:cancel'
     const cancelA = await http.post(`/api/returns/sale/${retA.srId}/cancel`, { token })
     console.log(`\n[取消请求] HTTP ${cancelA.status} ${JSON.stringify(cancelA.data).slice(0, 240)}`)
@@ -476,6 +622,10 @@ async function main() {
     log.assert('★ 返回 pendingReverse 与返货出库单号',
       reverseA.pendingReverse === true && !!reverseA.taskNo,
       JSON.stringify(cancelA.data).slice(0, 240))
+    const repeatCancel = await http.post(`/api/returns/sale/${retA.srId}/cancel`, { token })
+    assert.equal(repeatCancel.status, 202)
+    assert.equal(repeatCancel.data.data.alreadyRequested, true)
+    assert.equal(repeatCancel.data.data.taskId, reverseA.taskId)
 
     const afterStatusA = await saleReturnStatus(pool, retA.srId)
     const afterStockA = Number((await stockQty(pool, product.id, warehouse.id)).quantity)
@@ -676,6 +826,40 @@ async function main() {
     log.assert('★ 事件文案与实际一致（明确"无合格品上架"）',
       !!eventsC[0] && String(eventsC[0].description).includes('无合格品上架'),
       eventsC[0] ? eventsC[0].description : '(无事件)')
+
+    step = 'D:partial-receipt'
+    log.section('§D 分次退货判重、同键恢复和已上架箱耗尽保护')
+    const retD = await createReturnOrder(ctx, token, {
+      product, saleId: saleA.saleId, saleOrderNo: saleA.orderNo, qty: SALE_QTY,
+    })
+    cleanup.srIds.push(retD.srId)
+    cleanup.srTaskIds.push(retD.srTaskId)
+    const path = `/api/return-tasks/${retD.srTaskId}`
+    const submit = (action, body, key = randomRef('guard-return')) => http.post(`${path}/${action}`, {
+      token, headers: ctx.pdaHeaders({ 'X-Request-Key': key }), json: { productId: product.id, ...body },
+    })
+    const keys = [randomRef('receive'), randomRef('receive')]
+    const first = await Promise.all(keys.map(key => submit('receive', { qty: 1 }, key)))
+    const winner = first.findIndex(r => r.status === 200)
+    assert.deepEqual(first.map(r => r.status).sort(), [200, 409], '同批并发收货须提示重复')
+    assert.equal(first[1 - winner].data.code, 'DUPLICATE_SCAN_CONFIRM_REQUIRED')
+    assert.deepEqual((await submit('receive', { qty: 1 }, keys[winner])).data.data, first[winner].data.data)
+    assert.equal((await submit('receive', { qty: 1, confirmDuplicate: true })).status, 200)
+    assert.equal((await submit('receive', { qty: 2 })).status, 200, '不同总量不是同一批')
+    assert.equal((await submit('receive', { packages: [{ qty: 2 }, { qty: 4 }] })).data.data.status, 3)
+    const check = await submit('check', { passedPackages: [{ qty: 5 }, { qty: 5 }] })
+    assert.equal(check.status, 200)
+    const [seed] = check.data.data.containers
+    assert.equal((await submit('putaway', { containerId: seed.containerId, locationId: Number(location.id) })).status, 200)
+    step = 'D:consumed'
+    const resale = await shipSale(ctx, token, { product, seed, qty: 5 })
+    cleanup.saleIds.push(resale.saleId)
+    cleanup.taskIds.push(resale.taskId)
+    assert.equal((await containerOf(pool, seed.containerId)).remaining_qty, 0)
+    await assertCancellationBlocked(ctx, token, retD, saleA.saleId)
+    assert.equal(await pendingPutawayQty(pool, retD.srTaskId), 5)
+    step = 'E:completion-lock-order'
+    await checkCompletionLockOrder(ctx, token, cleanup, product, retD.srId)
   } catch (e) {
     console.error(`\n[中止于 step=${step}] ${e.message}`)
     console.error(e.stack)
@@ -692,6 +876,11 @@ async function main() {
     // 共享库若有并发任务在此刻替换了同一 (warehouse, print_type) 绑定，按条件删会删到别人的行。
     for (const bindingId of cleanup.printerBindings) {
       await safe('printer_bindings', 'DELETE FROM printer_bindings WHERE id=?', [bindingId])
+    }
+    for (const transferId of cleanup.transferIds) {
+      await safe('transfer_order_events', 'DELETE FROM transfer_order_events WHERE transfer_order_id=?', [transferId])
+      await safe('transfer_order_items', 'DELETE FROM transfer_order_items WHERE order_id=?', [transferId])
+      await safe('transfer_orders', 'DELETE FROM transfer_orders WHERE id=?', [transferId])
     }
     for (const srTaskId of cleanup.srTaskIds) {
       await safe('return_task_items', 'DELETE FROM return_task_items WHERE task_id=?', [srTaskId])
@@ -720,6 +909,8 @@ async function main() {
       await safe('inventory_stock', 'DELETE FROM inventory_stock WHERE product_id=?', [pid])
       await safe('product_items', 'DELETE FROM product_items WHERE id=?', [pid])
     }
+    if (cleanup.otherLocation) await safe('warehouse_locations', 'DELETE FROM warehouse_locations WHERE id=?', [cleanup.otherLocation])
+    if (cleanup.otherWarehouse) await safe('inventory_warehouses', 'DELETE FROM inventory_warehouses WHERE id=?', [cleanup.otherWarehouse])
     await ctx.close()
     // 全局单例池（backend/src/config/db）自己收尾：app/service 查询过一次就会留住事件循环
     // （mysql2 socket 不 unref），断言全绿、退出码已定，进程却吊着不退。

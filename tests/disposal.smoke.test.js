@@ -122,6 +122,14 @@ async function scenarioFullFlow(ctx, log, token) {
   log.assert('库存扣减 20→15', after === 15, `after=${after}`)
   const replay = await http.post(`/api/disposals/${disposalId}/dispose`, { token, headers: ctx.pdaHeaders({ 'X-Request-Key': `disposal-smoke-${disposalId}` }), json: disposeJson })
   log.assert('原键终态回放原回执', replay.status === 200 && replay.data?.data?.id === disposalId, `status=${replay.status}`)
+  const statusPath = `/api/system/request-status/disposal-smoke-${disposalId}?action=disposal.dispose`
+  for (const suffix of ['', '.' + disposalId]) {
+    const actor = ctx.warehouseToken
+    const ack = await http.get(statusPath + suffix, { token: actor, headers: ctx.pdaHeaders() })
+    log.assert('同仓处置人员带票据查回原单', ack.status === 200 && ack.data?.data?.data?.id === disposalId)
+    const noTicket = await http.get(statusPath + suffix, { token: actor, headers: { 'X-Client': 'pda' } })
+    log.assert('PDA 缺少票据不能拿处置单号和金额', noTicket.status === 403 && !noTicket.data?.data)
+  }
   log.assert('原键回放未二次扣量', await currentOnHand(pool, product.id, warehouse.id) === 15)
 
   // 6. 库存缓存与容器一致（不变量 1）

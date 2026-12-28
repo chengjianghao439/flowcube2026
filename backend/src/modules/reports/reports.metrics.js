@@ -1,4 +1,5 @@
 const { getInboundClosureThresholds } = require('../../utils/inboundThresholds')
+const { beijingTodayYmd } = require('../../utils/backendTime')
 const AppError = require('../../utils/AppError')
 const { WT_STATUS_ACTIVE, WT_STATUS_NAME } = require('../../constants/warehouseTaskStatus')
 const {
@@ -19,10 +20,7 @@ const {
   fetchRoleWorkbenchRows,
   fetchReconciliationRows,
   fetchProfitAnalysisRows,
-  normalizeKpiParams,
-  fetchKpiRows,
-  fetchKpiTrendRows,
-  fetchKpiByWarehouseRows,
+  fetchKpiReportRows,
   fetchPurchasePriceTrend,
 } = require('./reports.query')
 
@@ -39,7 +37,7 @@ async function saleStats(params) {
   const { byMonth, byCustomer, byProduct } = await fetchSaleStatsRows(params)
   return {
     byMonth: byMonth.map(r => ({ month: r.month, orderCount: +r.order_count, totalAmount: +r.total_amount, shippedAmount: +r.shipped_amount })),
-    byCustomer: byCustomer.map(r => ({ customerName: r.customer_name, orderCount: +r.order_count, totalAmount: +r.total_amount })),
+    byCustomer: byCustomer.map(r => ({ customerId: r.customer_id != null ? Number(r.customer_id) : undefined, customerName: r.customer_name, orderCount: +r.order_count, totalAmount: +r.total_amount })),
     byProduct: byProduct.map(r => ({ productCode: r.product_code, productName: r.product_name, articleNumber: r.article_number || null, spec: r.spec || null, color: r.color || null, totalQty: +r.total_qty, totalAmount: +r.total_amount })),
   }
 }
@@ -73,11 +71,9 @@ async function pdaPerformance(scopeWarehouseIds = null) {
     topOperator: operators[0] || null,
     operators,
     daily: daily.map(d => ({
-      // 注意：mysql2 在 timezone=+08:00 下把 DATE 解析成「北京当地午夜」的 Date，
-      // toISOString().slice(0,10) 会整体回退一天（UTC 前一日）。按本地字段取，
-      // 与 excelExport.ymd 同一口径（TZ=Asia/Shanghai 下 getFullYear 即北京日期）。
+      // mysql2 将 DATE 解析为北京午夜，按业务时区取日，避免宿主时区使日期回退。
       date: d.date instanceof Date && !Number.isNaN(d.date.getTime())
-        ? `${d.date.getFullYear()}-${String(d.date.getMonth() + 1).padStart(2, '0')}-${String(d.date.getDate()).padStart(2, '0')}`
+        ? beijingTodayYmd(d.date)
         : String(d.date),
       scanCount: Number(d.scan_count),
       pickQty: Number(d.pick_qty),
@@ -404,10 +400,7 @@ async function profitAnalysis(params = {}) {
 
 /** 经营 KPI：销售净额/毛利/回款/订单数/客单 + 对比期 + 月度趋势 + 当月分仓。gmv key 保持兼容。 */
 async function kpiMetrics(params = {}) {
-  const normalized = normalizeKpiParams(params)
-  const { period, prevPeriod, current, previous } = await fetchKpiRows(normalized)
-  const trend = await fetchKpiTrendRows(normalized)
-  const byWarehouse = await fetchKpiByWarehouseRows(normalized)
+  const { period, prevPeriod, current, previous, trend, byWarehouse } = await fetchKpiReportRows(params)
   // 环比变化率（%）：上期为负时按绝对值作分母；上期为 0 时返回 null（同为0则0）
   const pct = (cur, prev) => {
     const c = Number(cur) || 0

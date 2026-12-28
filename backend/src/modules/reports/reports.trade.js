@@ -1,8 +1,10 @@
 'use strict'
+const { createdRange } = require('./reports.created-range')
 const { pool } = require('../../config/db')
 const { scopeFilter } = require('../../utils/warehouseScope')
 const { saleDocumentScopeFilter } = require('../../utils/saleDocumentScope')
-const { assertExportLimit, EXPORT_MAX_ROWS } = require('../../utils/exportRows')
+const { assertExportLimit, EXPORT_MAX_ROWS, withExportSnapshot } = require('../../utils/exportRows')
+const AppError = require('../../utils/AppError')
 const { beijingTodayYmd } = require('../../utils/backendTime')
 
 function positiveInt(v) {
@@ -10,10 +12,10 @@ function positiveInt(v) {
   return Number.isSafeInteger(n) && n > 0 ? n : null
 }
 
-function normalizeYmd(v) {
-  if (!v) return null
-  const s = String(v).trim()
-  return /^\d{4}-\d{2}-\d{2}$/.test(s) ? s : null
+function addTradeDates(clauses, params, query) {
+  const dates = createdRange(query, 'trade')
+  clauses.push(...dates.clauses)
+  params.push(...dates.params)
 }
 
 function roundQty(v) {
@@ -72,16 +74,7 @@ function buildSaleTradeWhere(query = {}) {
     params.push(warehouseId)
   }
 
-  const startDate = normalizeYmd(query.startDate)
-  if (startDate) {
-    clauses.push('o.created_at >= ?')
-    params.push(`${startDate} 00:00:00`)
-  }
-  const endDate = normalizeYmd(query.endDate)
-  if (endDate) {
-    clauses.push('o.created_at < DATE_ADD(?, INTERVAL 1 DAY)')
-    params.push(endDate)
-  }
+  addTradeDates(clauses, params, query)
 
   const keyword = String(query.keyword || '').trim()
   if (keyword) {
@@ -130,16 +123,7 @@ function buildPurchaseTradeWhere(query = {}) {
     params.push(warehouseId)
   }
 
-  const startDate = normalizeYmd(query.startDate)
-  if (startDate) {
-    clauses.push('o.created_at >= ?')
-    params.push(`${startDate} 00:00:00`)
-  }
-  const endDate = normalizeYmd(query.endDate)
-  if (endDate) {
-    clauses.push('o.created_at < DATE_ADD(?, INTERVAL 1 DAY)')
-    params.push(endDate)
-  }
+  addTradeDates(clauses, params, query)
 
   const keyword = String(query.keyword || '').trim()
   if (keyword) {
@@ -151,11 +135,31 @@ function buildPurchaseTradeWhere(query = {}) {
   return { whereSql: clauses.join(' AND '), params }
 }
 
-async function querySaleTrade(query = {}, { forExport = false } = {}) {
-  const { whereSql, params } = buildSaleTradeWhere(query)
-  const detailLimit = forExport ? EXPORT_MAX_ROWS + 1 : Math.min(Math.max(Number(query.limit) || 50, 1), 200)
+function runTradeQuery(read, filter, limit, { forExport = false, consistent = false }) {
+  if (forExport) return withExportSnapshot(pool, conn => read(conn, filter, EXPORT_MAX_ROWS + 1, true))
+  if (limit != null && (!['string', 'number'].includes(typeof limit) || !Number.isSafeInteger(Number(limit)))) {
+    throw new AppError('预览明细条数应为整数', 400, 'INVALID_TRADE_LIMIT')
+  }
+  const load = conn => read(conn, filter, Math.min(Math.max(Number(limit) || 50, 1), 200), false)
+  // 普通限量查询支持直接读取。对外报表要求汇总、排名和明细在同一时点。
+  return consistent ? withExportSnapshot(pool, load) : load(pool)
+}
 
-  const [[summaryRow]] = await pool.query(
+function assertTradeRows(summaryRow, detailRows) {
+  const count = Number(summaryRow?.line_count)
+  assertExportLimit(count)
+  if (detailRows) assertExportLimit(detailRows.length)
+  if (!Number.isSafeInteger(count) || count < 0 || (detailRows && count !== detailRows.length)) {
+    throw new AppError('导出期间数据发生变化，请重新导出', 409, 'EXPORT_DATA_CHANGED')
+  }
+}
+
+async function querySaleTrade(query = {}, options = {}) {
+  return runTradeQuery(readSaleTrade, buildSaleTradeWhere(query), query.limit, options)
+}
+
+async function readSaleTrade(conn, { whereSql, params }, detailLimit, forExport) {
+  const [[summaryRow]] = await conn.query(
     `SELECT
        COUNT(DISTINCT o.id) AS order_count,
        COUNT(*) AS line_count,
@@ -171,7 +175,8 @@ async function querySaleTrade(query = {}, { forExport = false } = {}) {
     params,
   )
 
-  const [byPartyRows] = await pool.query(
+  if (forExport) assertTradeRows(summaryRow)
+  const [byPartyRows] = await conn.query(
     `SELECT
        o.customer_id AS party_id,
        o.customer_name AS party_name,
@@ -189,7 +194,7 @@ async function querySaleTrade(query = {}, { forExport = false } = {}) {
     [...params, forExport ? EXPORT_MAX_ROWS : 30],
   )
 
-  const [byProductRows] = await pool.query(
+  const [byProductRows] = await conn.query(
     `SELECT
        soi.product_id,
        soi.product_code,
@@ -209,7 +214,7 @@ async function querySaleTrade(query = {}, { forExport = false } = {}) {
     [...params, forExport ? EXPORT_MAX_ROWS : 30],
   )
 
-  const [byDayRows] = await pool.query(
+  const [byDayRows] = await conn.query(
     `SELECT
        DATE_FORMAT(COALESCE(o.sale_date, DATE(o.created_at)), '%Y-%m-%d') AS day,
        COUNT(DISTINCT o.id) AS order_count,
@@ -225,7 +230,7 @@ async function querySaleTrade(query = {}, { forExport = false } = {}) {
     [...params, forExport ? EXPORT_MAX_ROWS : 90],
   )
 
-  const [byMonthRows] = await pool.query(
+  const [byMonthRows] = await conn.query(
     `SELECT
        DATE_FORMAT(COALESCE(o.sale_date, DATE(o.created_at)), '%Y-%m') AS month,
        COUNT(DISTINCT o.id) AS order_count,
@@ -241,7 +246,7 @@ async function querySaleTrade(query = {}, { forExport = false } = {}) {
     [...params, forExport ? EXPORT_MAX_ROWS : 36],
   )
 
-  const [detailRows] = await pool.query(
+  const [detailRows] = await conn.query(
     `SELECT
        o.id AS order_id,
        o.order_no,
@@ -270,7 +275,7 @@ async function querySaleTrade(query = {}, { forExport = false } = {}) {
     [...params, detailLimit],
   )
 
-  if (forExport) assertExportLimit(detailRows.length)
+  if (forExport) assertTradeRows(summaryRow, detailRows)
 
   return {
     direction: 'sale',
@@ -342,11 +347,12 @@ async function querySaleTrade(query = {}, { forExport = false } = {}) {
   }
 }
 
-async function queryPurchaseTrade(query = {}, { forExport = false } = {}) {
-  const { whereSql, params } = buildPurchaseTradeWhere(query)
-  const detailLimit = forExport ? EXPORT_MAX_ROWS + 1 : Math.min(Math.max(Number(query.limit) || 50, 1), 200)
+async function queryPurchaseTrade(query = {}, options = {}) {
+  return runTradeQuery(readPurchaseTrade, buildPurchaseTradeWhere(query), query.limit, options)
+}
 
-  const [[summaryRow]] = await pool.query(
+async function readPurchaseTrade(conn, { whereSql, params }, detailLimit, forExport) {
+  const [[summaryRow]] = await conn.query(
     `SELECT
        COUNT(DISTINCT o.id) AS order_count,
        COUNT(*) AS line_count,
@@ -362,7 +368,8 @@ async function queryPurchaseTrade(query = {}, { forExport = false } = {}) {
     params,
   )
 
-  const [byPartyRows] = await pool.query(
+  if (forExport) assertTradeRows(summaryRow)
+  const [byPartyRows] = await conn.query(
     `SELECT
        o.supplier_id AS party_id,
        o.supplier_name AS party_name,
@@ -380,7 +387,7 @@ async function queryPurchaseTrade(query = {}, { forExport = false } = {}) {
     [...params, forExport ? EXPORT_MAX_ROWS : 30],
   )
 
-  const [byProductRows] = await pool.query(
+  const [byProductRows] = await conn.query(
     `SELECT
        poi.product_id,
        poi.product_code,
@@ -400,7 +407,7 @@ async function queryPurchaseTrade(query = {}, { forExport = false } = {}) {
     [...params, forExport ? EXPORT_MAX_ROWS : 30],
   )
 
-  const [byDayRows] = await pool.query(
+  const [byDayRows] = await conn.query(
     `SELECT
        DATE_FORMAT(o.created_at, '%Y-%m-%d') AS day,
        COUNT(DISTINCT o.id) AS order_count,
@@ -416,7 +423,7 @@ async function queryPurchaseTrade(query = {}, { forExport = false } = {}) {
     [...params, forExport ? EXPORT_MAX_ROWS : 90],
   )
 
-  const [byMonthRows] = await pool.query(
+  const [byMonthRows] = await conn.query(
     `SELECT
        DATE_FORMAT(o.created_at, '%Y-%m') AS month,
        COUNT(DISTINCT o.id) AS order_count,
@@ -432,7 +439,7 @@ async function queryPurchaseTrade(query = {}, { forExport = false } = {}) {
     [...params, forExport ? EXPORT_MAX_ROWS : 36],
   )
 
-  const [detailRows] = await pool.query(
+  const [detailRows] = await conn.query(
     `SELECT
        o.id AS order_id,
        o.order_no,
@@ -461,7 +468,7 @@ async function queryPurchaseTrade(query = {}, { forExport = false } = {}) {
     [...params, detailLimit],
   )
 
-  if (forExport) assertExportLimit(detailRows.length)
+  if (forExport) assertTradeRows(summaryRow, detailRows)
 
   return {
     direction: 'purchase',

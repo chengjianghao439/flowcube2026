@@ -44,6 +44,8 @@ export function VirtualTableBody<T>({ data, columns, getRowKey, renderRow, onScr
     overscan: 8,
     scrollMargin: margin,
     initialOffset: () => lastOffset.current,
+    // 键盘跨行定位用 scrollToIndex，新行 ref 测量时不可再次强制同步提交。
+    useFlushSync: !onScrollToIndexReady,
     measureElement: element => element.getBoundingClientRect().height,
   })
 

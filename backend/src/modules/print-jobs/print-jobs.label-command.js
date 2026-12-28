@@ -1,6 +1,6 @@
 const { randomUUID } = require('node:crypto')
 const { lockContainerReprintSource, identity } = require('./print-jobs.reprint-source')
-const { assertBoundWarehouseInScope } = require('../../utils/warehouseScope')
+const { assertBoundWarehouseInScope, scopeFilter } = require('../../utils/warehouseScope')
 const { pool } = require('../../config/db')
 const { CONTAINER_STATUS } = require('../../engine/containerEngine')
 const { WT_STATUS } = require('../../constants/warehouseTaskStatus')
@@ -588,9 +588,12 @@ async function enqueueProductLabelJob(payload) {
   }
 }
 
-async function reprintInboundBarcode(recordId, { createdBy = null, scopeWarehouseIds = null, conn, requestId, recovery = false } = {}) {
+async function reprintInboundBarcode(recordId, { createdBy = null, scopeWarehouseIds = null, conn, requestId, recovery = false, source } = {}) {
   const id = Number(recordId)
   if (!Number.isFinite(id) || id <= 0) throw new AppError('入库条码不存在', 404, 'PRINT_BARCODE_RECORD_NOT_FOUND')
+    // 收货补打要求可见历史。无收货来源的容器允许换仓后按现仓新打，旧任务仅用于判存在，不读取其内容。
+    const fromReceipt = source.inbound_task_id != null || source.source_ref_type === 'inbound_task'
+    const historyScope = scopeFilter(fromReceipt && !recovery ? scopeWarehouseIds : null, 'j.warehouse_id')
     // 状态校验与入队必须原子：否则会出现「读到时 ACTIVE → 撤回收货提交 → 这里才入队」，
     // 为已作废容器建出打印任务，而任务一旦入队就会被客户端照常领取、打出 qty=0 的作废标签。
     // 收货来源已由外层按任务→容器锁定；本函数复读已持有的容器锁，不取库存维度锁。
@@ -598,11 +601,11 @@ async function reprintInboundBarcode(recordId, { createdBy = null, scopeWarehous
     const [[row]] = await conn.query(
       `SELECT c.id, c.barcode, c.remaining_qty, c.warehouse_id, c.product_id,
               c.status AS container_status, c.container_type, c.source_ref_type, c.locked_by_task_id,
-              EXISTS(SELECT 1 FROM print_jobs j WHERE j.ref_type = 'inventory_container' AND j.ref_id = c.id) AS has_print_job
+              EXISTS(SELECT 1 FROM print_jobs j WHERE j.ref_type = 'inventory_container' AND j.ref_id = c.id${historyScope.sql}) AS has_print_job
        FROM inventory_containers c
        WHERE c.id = ? AND c.deleted_at IS NULL
        FOR UPDATE`,
-      [id],
+      [...historyScope.params, id],
     )
     if (!row) throw new AppError('入库条码不存在', 404, 'PRINT_BARCODE_RECORD_NOT_FOUND')
     assertBoundWarehouseInScope(scopeWarehouseIds, row.warehouse_id, '入库条码')
@@ -621,6 +624,9 @@ async function reprintInboundBarcode(recordId, { createdBy = null, scopeWarehous
     // 业务边界（2026-09-27）：**只收紧 VOID**；EMPTY/待上架/待质检/拒收仍有实物，补打是正当需求。
     if (Number(row.container_status) === CONTAINER_STATUS.VOID) {
       throw new AppError('该库存条码已作废，不能再补打（货已撤回，重新收货会生成新条码）', 400, 'PRINT_BARCODE_CONTAINER_VOID')
+    }
+    if (recovery && Number(row.has_print_job)) {
+      throw new AppError('该条码不符合恢复条件，请刷新打印记录后核对，避免重复打印', 409, 'PRINT_RECOVERY_HISTORY_EXISTS')
     }
     // 按**来源用途**分派：散件盒取货生成的取货码必须补打**取货标签（pick_label / type 11）**，
     // 不能落回容器标签 `container_label`/type 6——那会把取货码打成库存标签，语义与版面都不对。
@@ -717,7 +723,8 @@ async function reprintInboundBarcode(recordId, { createdBy = null, scopeWarehous
 }
 
 async function reprintOutboundBarcode(recordId, { createdBy, scopeWarehouseIds, conn, requestId, packageStatus }) {
-  const [[existing]] = await conn.query(`SELECT id FROM print_jobs WHERE ${PACKAGE_LABEL_SQL} AND ref_id = ? LIMIT 1`, [recordId])
+  const history = scopeFilter(scopeWarehouseIds, 'warehouse_id')
+  const [[existing]] = await conn.query(`SELECT id FROM print_jobs WHERE ${PACKAGE_LABEL_SQL} AND ref_id = ?${history.sql} LIMIT 1`, [recordId, ...history.params])
   if (!existing) throw new AppError('该箱贴没有打印记录，无法补打', 400, 'PRINT_BARCODE_NO_PRINT_RECORD')
   assertPackageSealed(packageStatus)
   return enqueuePackageLabelJob({ conn, packageId: recordId, createdBy, scopeWarehouseIds, requestPurpose: 'reprint', jobUniqueKey: `manual_reprint:${requestId}:${recordId}` })
@@ -809,7 +816,7 @@ async function reprintBarcodeRecord({ category, recordId, createdBy = null, scop
     const intent = await beginReprintIntent(conn, { requestKey, userId: createdBy, action: 'print.barcodeReprint', resourceId: id, payload: { category: type, recordId: id, ...(recovery ? { recovery: true } : {}) }, scopeWarehouseIds, sourceIdentities: type === 'inbound' ? [identity(source)] : [] })
     if (intent.replay) { await conn.commit(); return intent.result }
     const execute = { inbound: reprintInboundBarcode, outbound: reprintOutboundBarcode, logistics: reprintLogisticsBarcode }[type]
-    const job = await execute(id, { createdBy, scopeWarehouseIds, conn, requestId: intent.id, recovery, currentJob: source.current, packageStatus: source.packageStatus })
+    const job = await execute(id, { createdBy, scopeWarehouseIds, conn, requestId: intent.id, recovery, source, currentJob: source.current, packageStatus: source.packageStatus })
     const dispatchHint = job && !job.unprintable ? await getDispatchHintForJob(job.printerCode, job.id, conn) : null
     const result = job && !job.unprintable ? { queued: true, ...job, dispatchHint, category: type, recordId: id, requestId: intent.id }
       : { queued: false, ...(job?.renderFailed ? { renderFailed: true } : {}), jobId: job ? Number(job.id) : null, printerCode: null, printerName: null, dispatchHint: null, category: type, recordId: id, requestId: intent.id }

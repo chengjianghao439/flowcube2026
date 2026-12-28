@@ -382,3 +382,116 @@ test('多箱合并整件（多 I → 1 I，不依赖散件盒）：合并后原�
     (e) => e.statusCode === 400 && e.message.includes('普通整件库存条码'),
   )
 })
+
+function loadSkuPickDetail(query) {
+  const filename = path.join(ROOT, 'backend/src/modules/warehouse-tasks/warehouse-tasks.pick.js')
+  const mocks = {
+    './warehouse-tasks.sorting-bin': {},
+    '../../config/db': { pool: { query } },
+    '../../utils/AppError': AppError,
+    '../../utils/statusTransition': {},
+    '../../constants/warehouseTaskStatus': require('../backend/src/constants/warehouseTaskStatus'),
+    './warehouse-task-events.service': {},
+    '../../utils/operationRequest': {},
+    './warehouse-tasks.helpers': {},
+    './warehouse-tasks.query': {},
+    './pick-suggestions': { planPickSuggestions },
+  }
+  const mod = { exports: {} }
+  vm.runInNewContext(fs.readFileSync(filename, 'utf8'), {
+    module: mod,
+    require(id) {
+      if (!Object.hasOwn(mocks, id)) throw new Error('Unexpected import ' + id)
+      return mocks[id]
+    },
+  }, { filename })
+  return mod.exports.getMySkuPickDetail
+}
+
+async function readSkuPool(rows, boxes, holders, scope) {
+  const queries = []
+  const detail = loadSkuPickDetail(async (sql, raw) => {
+    const q = sql.replace(/\s+/g, ' ').trim()
+    const args = JSON.parse(JSON.stringify(raw))
+    queries.push({ q, args })
+    if (q.includes('FROM warehouse_task_items wti')) {
+      assert.match(q, /wt\.status IN \(1,2\) AND wt\.deleted_at IS NULL AND wt\.cancel_requested_at IS NULL AND wt\.adjustment_requested_at IS NULL AND wt\.warehouse_id IN \(\?\)/)
+      assert.deepEqual(args, [7, scope])
+      return [rows]
+    }
+    if (q.includes('FROM warehouse_task_items')) {
+      assert.match(q, /WHERE task_id IN \(\?\) GROUP BY task_id/)
+      return [args[0].map(taskId => ({ taskId, totalRequired: 9, totalPicked: 3 }))]
+    }
+    const [productIds, w] = args
+    assert.deepEqual(productIds, [7])
+    assert.ok(scope.includes(w))
+    assert.match(q, /c\.warehouse_id = \?/)
+    assert.match(q, /c\.status = 1 AND c\.deleted_at IS NULL/)
+    assert.match(q, /c\.remaining_qty > 0/)
+    if (q.includes('LEFT JOIN warehouse_locations')) {
+      assert.match(q, /ORDER BY loc\.zone ASC, loc\.aisle ASC, loc\.rack ASC, loc\.level ASC, loc\.position ASC, c\.created_at ASC, c\.id ASC/)
+      const local = boxes.filter(b => b.w === w)
+      if (q.includes('c.locked_by_task_id IN (?)')) {
+        const pending = rows.filter(r => r.warehouseId === w && r.taskType === 'sale_return_out' && r.requiredQty > r.pickedQty)
+        assert.deepEqual([...args[2]].sort(), [...new Set(pending.map(r => r.taskId))].sort())
+        return [local.filter(b => args[2].includes(b.lockedByTaskId))]
+      }
+      if (q.includes('c.locked_by_task_id IS NULL')) return [local.filter(b => b.lockedByTaskId == null)]
+      assert.match(q, /c\.locked_by_task_id = \?/)
+      return [local.filter(b => b.lockedByTaskId === args[2])]
+    }
+    assert.match(q, /JOIN warehouse_tasks wt ON wt\.id = c\.locked_by_task_id/)
+    assert.match(q, /wt\.warehouse_id = \?/)
+    assert.match(q, /wt\.deleted_at IS NULL AND wt\.status NOT IN \(\?, \?\)/)
+    assert.match(q, /GROUP BY c\.product_id, wt\.id, wt\.task_no ORDER BY c\.product_id, wt\.id/)
+    assert.equal(args[2], w)
+    const exclude = q.includes('c.locked_by_task_id <> ?') ? args[3] : null
+    const limit = q.endsWith('LIMIT ?') ? args.at(-1) : Number(q.match(/LIMIT (\d+)$/)[1])
+    return [holders.filter(r => r.w === w && r.taskId !== exclude).slice(0, limit)]
+  })
+  const result = await detail(7, scope)
+  return { data: JSON.parse(JSON.stringify(result)), queries }
+}
+
+test('同一仓库同 SKU 的待拣、已齐、无推荐查询次数不随 1/10/100 个任务增长', async () => {
+  for (const n of [1, 10, 100]) {
+    const rows = Array.from({ length: n }, (_, i) => ({
+      taskId: i + 1, itemId: i + 1, productId: 7, warehouseId: 1, status: 2, requiredQty: 3, pickedQty: 0,
+    }))
+    const box = { containerId: 7, productId: 7, remainingQty: 3, containerType: 1, w: 1, lockedByTaskId: null }
+    const free = await readSkuPool(rows, [box], [], [1])
+    assert.equal(free.queries.length, 3)
+    assert.equal(free.data.lines.length, n)
+    assert.ok(free.data.lines.every(l => l.suggestions[0].containerId === 7 && l.taskTotalRequired === 9 && l.taskTotalPicked === 3))
+    const holders = [1, 2, 3, 4, 5].map(taskId => ({ productId: 7, taskId, taskNo: 'T' + taskId, w: 1, containerCount: 2, quantity: 3.5 }))
+    const blocked = await readSkuPool(rows, [], holders, [1])
+    assert.equal(blocked.queries.length, 4)
+    for (const line of blocked.data.lines) {
+      assert.deepEqual(line.blockedByTasks.map(r => r.taskId), holders.map(r => r.taskId).filter(id => id !== line.taskId).slice(0, 3))
+      assert.ok(line.blockedByTasks.every(r => r.containerCount === 2 && r.quantity === 3.5))
+    }
+    const done = await readSkuPool(rows.map(r => ({ ...r, pickedQty: 3 })), [box], [], [1])
+    assert.equal(done.queries.length, 2)
+    assert.ok(done.data.lines.every(l => !l.remaining && !l.suggestions.length && !l.blockedByTasks.length))
+  }
+})
+
+test('同 SKU 按仓保留普通箱、返出预锁箱和库位顺序，已齐返出不取箱', async () => {
+  const rows = [1, 2, 3, 4, 5, 6].map(taskId => ({
+    taskId, itemId: taskId, productId: 7, warehouseId: taskId === 4 ? 2 : 1, status: 2,
+    taskType: [2, 3, 5, 6].includes(taskId) ? 'sale_return_out' : 'sale_out',
+    requiredQty: 3, pickedQty: taskId === 6 ? 3 : 0,
+  }))
+  const boxes = [[1, null, 10, 'A'], [1, 1, 11, 'A'], [1, 2, 12, 'A'], [1, 2, 13, 'B'],
+    [1, 3, 14, 'A'], [2, null, 20, 'C'], [1, 6, 30, 'D'], [1, 99, 31, 'E']]
+    .map(([w, lockedByTaskId, containerId, locationCode]) => ({
+      w, lockedByTaskId, containerId, locationCode, productId: 7, remainingQty: 3, containerType: 1,
+    }))
+  const { data, queries } = await readSkuPool(rows, boxes, [], [1, 2])
+  assert.equal(queries.length, 6)
+  assert.deepEqual(data.lines.map(l => l.taskId), [1, 2, 3, 4, 5, 6])
+  assert.deepEqual(data.lines.map(l => l.suggestions.map(s => s.containerId)), [[10], [12, 13], [14], [20], [], []])
+  assert.ok(data.lines[1].suggestions.every(s => s.recommended && !s.locked))
+  assert.deepEqual(data.lines[1].locationSummaries.map(s => s.locationCode), ['A', 'B'])
+})

@@ -4,7 +4,7 @@
  */
 
 import { formatDisplayDateTime, formatDisplayDate } from '@/lib/dateTime'
-import { commercialPrintRows } from '@/lib/saleCommercialDisplay'
+import { commercialPrintRows, hasFrozenSaleAmount, saleOrderNetAmount } from '@/lib/saleCommercialDisplay'
 import { money, unitPrice } from '@/lib/format'
 import type { PrintItem } from '@/components/print/TemplateRenderer'
 import type { SaleOrder } from '@/types/sale'
@@ -30,7 +30,8 @@ export function mapSaleOrderToPrint(order: SaleOrder): { data: Record<string, st
       receiverAddress: order.receiverAddress ?? '',
       totalAmount:     money(order.totalAmount),
       discountAmount:  money(order.discountAmount ?? 0),
-      netAmount:       money(Math.max(0, order.totalAmount - (order.discountAmount ?? 0))),
+      netAmount:       money(saleOrderNetAmount(order)),
+      ...(hasFrozenSaleAmount(order) ? { saleAmountBasis: 'frozen' } : {}),
       remark:          order.remark ?? '',
       operator:        order.operatorName ?? '',
       printDate:       formatDisplayDateTime(new Date()),

@@ -19,6 +19,7 @@ const {
   assertSaleReturnReverseContainerOwned,
 } = require('../warehouse-tasks/strategies/pick-strategies')
 const { beginResourceOperationRequest, completeOperationRequest } = require('../../utils/operationRequest')
+const { pickIntent, checkIntent, cancelReturnIntent, cancelBoxIntent } = require('../warehouse-tasks/warehouse-scan-intent')
 const logger = require('../../utils/logger')
 
 const fmt = r => ({
@@ -90,6 +91,7 @@ async function createScanLog({
     const requestState = await beginResourceOperationRequest(conn, {
       requestKey,
       action: 'scan-log.pick',
+      intent: pickIntent({ itemId, containerId, barcode, productId, qty, scanMode, locationCode }, SCAN_PURPOSE.PICK),
       userId: operatorId || null,
       resourceType: 'warehouse_task',
       resourceId: taskId,
@@ -357,6 +359,7 @@ async function createCheckScanLog({
     const requestState = await beginResourceOperationRequest(conn, {
       requestKey,
       action: 'scan-log.check',
+      intent: checkIntent(barcode, SCAN_PURPOSE.CHECK),
       userId: operatorId || null,
       resourceType: 'warehouse_task',
       resourceId: taskId,
@@ -522,6 +525,7 @@ async function createCancelReturnScanLog({
     const requestState = await beginResourceOperationRequest(conn, {
       requestKey,
       action: 'scan-log.cancel-return',
+      intent: cancelReturnIntent({ containerId, barcode, locationId }, taskRow.warehouse_id, SCAN_PURPOSE.CANCEL_RETURN),
       userId: operatorId || null,
       resourceType: 'warehouse_task',
       resourceId: taskId,
@@ -665,6 +669,7 @@ async function createCancelReturnBoxScanLog({
     const requestState = await beginResourceOperationRequest(conn, {
       requestKey,
       action: 'scan-log.cancel-return-box',
+      intent: cancelBoxIntent({ packageId, barcode }),
       userId: operatorId || null,
       resourceType: 'warehouse_task',
       resourceId: taskId,

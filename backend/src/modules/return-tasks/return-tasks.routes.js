@@ -77,6 +77,15 @@ router.post('/:id/check',
 // PDA 扫码查询使用退货执行权限，避免依赖 ERP 库存/库位管理权限。
 const zLookupParams = z.object({ id: z.coerce.number().int().positive() })
 const zLookupQuery = z.object({ barcode: z.string().trim().min(1).max(100) })
+router.get('/:id/scan-product',
+  pdaSessionRequired(),
+  requirePermission(PERMISSIONS.RETURN_ORDER_VIEW),
+  requirePdaExecution(PERMISSIONS.RETURN_ORDER_EXECUTE),
+  pdaOnly,
+  validateParams(zLookupParams),
+  validateQuery(zLookupQuery.extend({ phase: z.enum(['receive', 'check']) })),
+  ctrl.scanProduct,
+)
 router.get('/:id/putaway-container',
   pdaSessionRequired(),
   requirePermission(PERMISSIONS.RETURN_ORDER_EXECUTE),

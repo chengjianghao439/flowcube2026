@@ -476,6 +476,9 @@ test('R5(Backend): 普通销售单退货来源查询回传明细行级 warehouse
   const returnsSaleSvc = loadModuleInVm('backend/src/modules/returns/returns-sale.service.js', {
     '../../config/db': {
       pool: {
+        async getConnection() {
+          return { query: this.query, commit: async () => {}, rollback: async () => {}, release() {} }
+        },
         async query(sql) {
           if (sql.includes('FROM sale_orders WHERE order_no=?')) {
             return [[{

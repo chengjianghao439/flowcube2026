@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { act } from 'react'
 import { createRoot } from 'react-dom/client'
-import { MemoryRouter } from 'react-router-dom'
+import { MemoryRouter, useLocation } from 'react-router-dom'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { expect, test, vi } from 'vitest'
 import ReturnsPage from './index'
@@ -13,6 +13,11 @@ vi.mock('@/api/returns', () => ({ getSaleReturnsApi: mocks.list, getPurchaseRetu
 vi.mock('./ReturnQueryDialog', () => ({ default: () => null }))
 vi.mock('@/components/print/OrderPrintOverlay', () => ({ OrderPrintOverlay: () => null }))
 
+function Position() {
+  const { search, hash } = useLocation()
+  return <output data-search={search} data-fragment={hash} />
+}
+
 async function page(path: string, rows: object[], check: (host: HTMLElement) => void) {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
   mocks.list.mockResolvedValue({ list: rows, pagination: { total: rows.length } })
@@ -21,7 +26,7 @@ async function page(path: string, rows: object[], check: (host: HTMLElement) => 
   const root = createRoot(host)
   const cache = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   try {
-    await act(async () => root.render(<QueryClientProvider client={cache}><MemoryRouter initialEntries={[path]}><ReturnsPage /></MemoryRouter></QueryClientProvider>))
+    await act(async () => root.render(<QueryClientProvider client={cache}><MemoryRouter initialEntries={[path]}><Position /><ReturnsPage /></MemoryRouter></QueryClientProvider>))
     await act(async () => { await new Promise(r => setTimeout(r, 20)) })
     check(host)
   } finally {
@@ -30,6 +35,17 @@ async function page(path: string, rows: object[], check: (host: HTMLElement) => 
     host.remove()
   }
 }
+
+test.each(['/returns/sale', '/returns/purchase'])('%s 补默认日期保留来源和页内定位', async path => {
+  await page(path + '?keyword=RT#return-list', [], host => {
+    const output = host.querySelector('output[data-search]')!
+    const params = new URLSearchParams(output.getAttribute('data-search')!)
+    expect(params.get('keyword')).toBe('RT')
+    expect(params.get('startDate')).toBeTruthy()
+    expect(params.get('endDate')).toBeTruthy()
+    expect(output.getAttribute('data-fragment')).toBe('#return-list')
+  })
+})
 
 test('来源退货列表直接显示本单四位净额，按状态解释预计与实际，不把半分钱显示成一分钱', async () => {
   await page('/returns/sale', [

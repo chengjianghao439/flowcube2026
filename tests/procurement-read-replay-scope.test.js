@@ -38,6 +38,7 @@ function inbound({ taskWarehouse = 8, containerWarehouse = 8, taskExists = true,
     throw Error(`Unstubbed SQL ${sql}`)
   } }
   const query = load('modules/inbound-tasks/inbound-tasks.query.js', {
+    './inbound-purchase-visibility': require('../backend/src/modules/inbound-tasks/inbound-purchase-visibility'),
     '../../config/db': { pool }, '../../utils/AppError': AppError, '../../utils/logger': {}, '../../engine/containerEngine': { CONTAINER_STATUS: { ACTIVE: 1, PENDING_PUTAWAY: 4 } },
     '../../utils/inboundThresholds': {}, '../../utils/warehouseScope': scope, '../../utils/pagination': {},
     './inbound-tasks.short-receipt': shortReceipt, './inbound-tasks.helpers': { fmtContainer: row => ({ id: row.id, barcode: row.barcode, warehouseId: row.warehouse_id }) }, './inbound-tasks.status': status, '../print-jobs/print-jobs.status': printStatus,
@@ -104,6 +105,7 @@ function convertFixture({ sourceWarehouse = 8, poWarehouse = 8, missingSource = 
   const svc = load('modules/procurement/procurement.service.js', {
     '../../config/db': { pool: { async getConnection() { return conn } } }, '../../utils/AppError': AppError, '../../utils/warehouseScope': scope, '../../utils/statusTransition': {}, '../../constants/documentStatusRules': {},
     '../../utils/operationRequest': { async beginOperationRequest() { events.push('request'); return { id: 31, replay: true, responseData: original } } }, '../../utils/codeGenerator': {}, '../inventory/inventory.procurement': {}, '../purchase/purchase.service': {},
+    '../purchase/purchase.price-history': { purchaseEntryQuote() { assert.fail('原有计划状态检查及回放不应折算新报价') } },
     './procurement.planning': { async lockPlanning() { events.push('planning') } }, '../../utils/backendTime': {}, './procurement.policies': {}, '../../utils/pagination': {}, '../../utils/qtyPrecision': {}, './procurement.convert-receipt': helper,
   })
   return { svc, conn, helper, calls, params, events }

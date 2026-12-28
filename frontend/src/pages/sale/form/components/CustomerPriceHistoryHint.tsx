@@ -8,6 +8,7 @@ export interface PriceHistoryHintItem extends CustomerSalePriceHistoryItem {
 
 interface CustomerPriceHistoryHintProps {
   history?: PriceHistoryHintItem[]
+  currentUnit?: string
   disabled?: boolean
   showUnit?: boolean
   onSelect: (unitPrice: number, item: PriceHistoryHintItem) => void
@@ -16,9 +17,12 @@ interface CustomerPriceHistoryHintProps {
 /**
  * 在明细「历史价」独立列中展示最近一次成交价，点击一键填入单价。
  */
-export function CustomerPriceHistoryHint({ history, disabled = false, showUnit = false, onSelect }: CustomerPriceHistoryHintProps) {
+export function CustomerPriceHistoryHint({ history, currentUnit, disabled = false, showUnit = false, onSelect }: CustomerPriceHistoryHintProps) {
   const latest = history?.[0]
-  if (!latest) return <span className="text-muted-foreground">—</span>
+  // 采购另有按包装单位换算的回填逻辑，销售必须在当前行同单位下使用。
+  if (!latest || (currentUnit !== undefined && (!currentUnit.trim() || currentUnit.trim() !== latest.unit?.trim()))) {
+    return <span className="text-muted-foreground">—</span>
+  }
   return (
     <button
       type="button"

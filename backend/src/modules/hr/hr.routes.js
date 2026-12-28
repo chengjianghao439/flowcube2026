@@ -22,15 +22,15 @@ const lineIdSchema = idSchema.extend({ lineId: z.coerce.number().int().positive(
 const lineSchema = z.object({ gross: z.number().finite().min(0).max(999999999.99).refine(v => Math.abs(v * 100 - Math.round(v * 100)) < 0.00001, '工资最多两位小数') }).strict()
 const batchLinesSchema = z.object({
   lines: z.array(z.object({
-    lineId: z.number().int().positive(),
-    gross: z.number().finite().min(0).max(999999999.99),
+    lineId: z.number().int().positive().safe(),
+    gross: lineSchema.shape.gross,
   })).min(1),
 })
 const paySchema = z.object({
   paidDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
   accountId: z.coerce.number().int().positive('请选择发放工资的资金账户'),
 })
-const socialRatesSchema = z.object({
+const socialRateValues = z.object({
   year: z.string().regex(/^\d{4}$/, '年度格式应为 YYYY'),
   socialCompanyRate: z.number().min(0).max(1),
   socialPersonalRate: z.number().min(0).max(1),
@@ -39,6 +39,17 @@ const socialRatesSchema = z.object({
   baseMin: z.number().min(0),
   baseMax: z.number().min(0),
 })
+// 数字序列化无法完整覆盖 DECIMAL(16,2)，只在带版本的新请求中接收固定两位的十进制原文。
+const exactBase = z.union([
+  z.number().min(0).refine(n => /^\d{1,14}(?:\.\d{1,2})?$/.test(String(n))),
+  z.string().regex(/^(?:0|[1-9]\d{0,13})\.\d{2}$/),
+])
+const rateUpdateValues = socialRateValues.extend({ baseMin: exactBase, baseMax: exactBase }).strict()
+// 旧服务会剥掉平铺请求中的额外字段。新页使用独立外层，不能被当作旧版首次录入。
+const socialRatesSchema = z.union([
+  z.strictObject({ values: rateUpdateValues, expectedRevision: z.string().regex(/^[0-9a-f]{64}$/) }),
+  socialRateValues.extend({ values: z.never().optional(), expectedRevision: z.never().optional() }),
+])
 
 router.use(authMiddleware)
 router.use(companyScope)

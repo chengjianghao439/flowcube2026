@@ -1,24 +1,35 @@
 import type { KitReadOwner } from '@/api/kits'
+import type { CustomerAddressGuard } from './useCustomerAddresses'
 import { assertKitReadOwner } from './useKits'
 import { commercialReadConfig } from '@/api/sale-commercial'
 import { useQuery, useMutation, useQueryClient, keepPreviousData } from '@tanstack/react-query'
 import { getCustomersApi, createCustomerApi, updateCustomerApi, deleteCustomerApi } from '@/api/customers'
-import type { CreateCustomerParams, UpdateCustomerParams } from '@/types/customers'
+import type { PaginatedData } from '@/types'
+import type { CreateCustomerParams, Customer, UpdateCustomerParams } from '@/types/customers'
 import { toast } from '@/lib/toast'
-export const useCustomers = (params: object, keepPrevious = false, readOwner?: KitReadOwner, readCurrent?: () => boolean, readSignal?: AbortSignal, enabled = true) => useQuery({
-  queryKey: readOwner ? ['customers', params, readOwner.baseURL, readOwner.userId, readOwner.sessionGeneration] : ['customers', params],
-  enabled: enabled && (!readCurrent || readCurrent()),
-  subscribed: enabled && (!readCurrent || readCurrent()),
-  queryFn: async () => {
-    if (readCurrent && !readCurrent()) throw Error("当前读取已暂停")
-    if (!readOwner) return getCustomersApi(params).then(r => r!)
-    assertKitReadOwner(readOwner)
-    const data = await getCustomersApi(params, { ...commercialReadConfig(readOwner), signal: readSignal })
-    assertKitReadOwner(readOwner)
-    if (readCurrent && !readCurrent()) throw Error("当前读取已暂停")
-    return data
-  }, placeholderData: keepPrevious ? keepPreviousData : undefined
-})
+export const useCustomers = (params: object, keepPrevious = false, readOwner?: KitReadOwner, guard?: CustomerAddressGuard, enabled = true) => {
+  const key = readOwner ? ['customers', params, readOwner.baseURL, readOwner.userId, readOwner.sessionGeneration] : ['customers', params]
+  const active = enabled && (!guard || guard.isCurrent())
+  return useQuery<PaginatedData<Customer>>({
+    queryKey: guard ? [...key, 'finder', guard.epoch] : key,
+    enabled: active,
+    subscribed: active,
+    queryFn: async context => {
+      if (guard && !guard.isCurrent()) throw Error('当前读取已暂停')
+      if (!readOwner && !guard) return getCustomersApi(params).then(r => r!)
+      if (readOwner) assertKitReadOwner(readOwner)
+      // 由本次查询提供信号，严格模式重新订阅也不会复用已取消的请求。
+      const data = await getCustomersApi(params, {
+        ...(readOwner && commercialReadConfig(readOwner)),
+        signal: guard ? context.signal : undefined,
+      })
+      if (readOwner) assertKitReadOwner(readOwner)
+      if (guard && !guard.isCurrent()) throw Error('当前读取已暂停')
+      return data
+    },
+    placeholderData: keepPrevious ? keepPreviousData : undefined,
+  })
+}
 export const useCreateCustomer = () => {
   const qc=useQueryClient()
   return useMutation({

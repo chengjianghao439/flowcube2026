@@ -28,14 +28,14 @@ const ROUNDS = Number(process.env.PPH_ROUNDS || 6)
 async function main() {
   const log = createLogger()
   const ctx = await prepareSmokeContext()
-  const { http, pool } = ctx
+  const { http, pool, supplier } = ctx
   const created = []          // 本轮自建商品（含软删的），收尾按 ID 全清
   let token = null
 
-  // 分类：优先复用库中已有；**零分类的新隔离库**则自建一个（只建一次）并记录，finally 按 ID 删除
+  // 只复用可选分类。没有可选分类时自建一个，finally 按 ID 清理。
   let createdCategoryId = null
   const categoryId = async () => {
-    const [cat] = await dbQuery(pool, 'SELECT id FROM product_categories ORDER BY id LIMIT 1')
+    const [cat] = await dbQuery(pool, 'SELECT id FROM product_categories WHERE deleted_at IS NULL AND status=1 ORDER BY id LIMIT 1')
     if (cat) return cat.id
     if (createdCategoryId == null) {
       const [ins] = await pool.query(
@@ -62,7 +62,7 @@ async function main() {
 
   // PUT 的 zod 要求 supplierId / spec / color 必填（缺任一项都会被 400 挡下）
   const editPayload = (p, cost, revision) => ({
-    name: `价格历史回归-${p.id}`, categoryId: p.categoryId, supplierId: 1,
+    name: `价格历史回归-${p.id}`, categoryId: p.categoryId, supplierId: supplier.id,
     spec: '标准', color: '常规', unit: '件', costPrice: cost,
     salePriceA: cost, salePriceB: cost, salePriceC: cost, salePriceD: cost, isActive: true,
     // 迁移 264：普通更新必须回传「读取时看到的」revision（模拟编辑页拿到详情后提交）

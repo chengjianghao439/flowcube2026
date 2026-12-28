@@ -43,7 +43,7 @@ async function claimClientJobs({ identity, limit = 3, scopeWarehouseIds = null }
   )
   if (!clientPrecheck) throw new AppError('打印工作站认证已失效', 401, 'PRINT_CLIENT_CREDENTIAL_INVALID')
 
-  // 两次查询共用条件，锁内重新读取电脑、打印机及任务的当前归属。
+  // 预检、锁内领取和提交后复核共用仓库及设备条件。
   const claimable = `FROM print_jobs j
      INNER JOIN printers p ON p.id = j.printer_id
      INNER JOIN print_clients pc ON pc.client_id = p.client_id
@@ -53,11 +53,13 @@ async function claimClientJobs({ identity, limit = 3, scopeWarehouseIds = null }
        AND p.status = 1
        AND p.client_id = ? AND ${SAME_WAREHOUSE}
        ${scope.sql} ${printerScope.sql} ${clientScope.sql}`
-  const params = [STATUS.PENDING, cid, ...scope.params, ...printerScope.params, ...clientScope.params]
+  const deviceParams = [cid, ...scope.params, ...printerScope.params, ...clientScope.params]
+  const params = [STATUS.PENDING, ...deviceParams]
   const [[pendingHint]] = await pool.query(`SELECT j.id ${claimable} LIMIT 1`, params)
   if (!pendingHint) return []
 
   const conn = await pool.getConnection()
+  let committed = false
   try {
     await conn.beginTransaction()
     const [[client]] = await conn.query(
@@ -106,16 +108,33 @@ async function claimClientJobs({ identity, limit = 3, scopeWarehouseIds = null }
       if (result.affectedRows) claimed.push(job)
     }
 
-    await conn.commit()
-
-    const jobs = await listJobsByIds(claimed.map((job) => job.id), { includeAckToken: true })
+    // 只占用本次领取连接。内容读取或组装异常时，整批仍可回滚为待领取。
+    const claimedIds = claimed.map(job => job.id)
+    const jobs = await listJobsByIds(claimedIds, { includeAckToken: true, exec: conn })
     const tokenMap = new Map(claimed.map((job) => [job.id, job.ackToken]))
-    return jobs.filter(job => !job.packageLabelInvalidatedAt).map((job) => ({
-      ...job,
-      ackToken: tokenMap.get(Number(job.id)) || job.ackToken || null,
-    }))
+    if (jobs.length !== claimed.length || new Set(jobs.map(job => job.id)).size !== claimed.length ||
+        jobs.some(job => job.status !== STATUS.PRINTING || job.packageLabelInvalidatedAt ||
+          !job.ackToken || tokenMap.get(job.id) !== job.ackToken)) {
+      throw new AppError('打印任务状态或确认令牌已变化，请刷新后重试', 409, 'PRINT_JOB_STATE_CONFLICT')
+    }
+
+    await conn.commit()
+    committed = true
+    if (!jobs.length) return []
+    // 释放行锁后箱贴可能已作废或领取已失效。只复核归属和令牌，不再读取大块打印内容。
+    const [current] = await conn.query(
+      `SELECT j.id, j.ack_token ${claimable}
+       AND j.id IN (?) AND j.claimed_client_id = ? AND j.claimed_credential_hash = ?
+       AND pc.credential_hash = ? AND pc.revoked_at IS NULL`,
+      [STATUS.PRINTING, ...deviceParams, claimedIds, cid, credentialHash, credentialHash],
+    )
+    const valid = new Map(current.map(row => [Number(row.id), row.ack_token]))
+    // 仅附上本服务的离线回收时长。领取期限仍以本次 dispatchedAt、expiresAt 为准。
+    const offlineSeconds = clientOfflineReclaimSeconds()
+    return jobs.filter(job => valid.get(job.id) === job.ackToken)
+      .map(job => ({ ...job, clientOfflineReclaimSeconds: offlineSeconds }))
   } catch (e) {
-    await conn.rollback()
+    if (!committed) await conn.rollback()
     throw e
   } finally {
     conn.release()

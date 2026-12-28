@@ -49,6 +49,8 @@ test('提交后只批量预查一次空格，按原顺序独立补分，一个�
   assert.equal(lookups.length, 1)
   assert.deepEqual(lookups[0].params, [[2, 5, 8]])
   assert.match(lookups[0].sql, /warehouse_id IN \(\?\) AND status=1 AND current_task_id IS NULL/)
+  const { ASSIGNABLE_CODE_SQL } = require('../backend/src/modules/sorting-bins/sorting-bins.code')
+  assert.ok(ASSIGNABLE_CODE_SQL && lookups[0].sql.includes(ASSIGNABLE_CODE_SQL), '预查不能把旧异常编号计为空位')
   assert.deepEqual(events, ['begin', 2, 'rollback', 'release', 'begin', 8, 'commit', 'release'])
   assert.deepEqual(failures.map(f => f.meta), [{ warehouseId: 2, source: 'test' }])
 })
@@ -61,4 +63,18 @@ test('空格预查异常只记录一次，不改变已提交的业务结果', as
   assert.equal(failures.length, 1)
   assert.equal(failures[0].error, error)
   assert.deepEqual(failures[0].meta, { warehouseIds: [1, 2], source: 'test' })
+})
+
+test('数据库格号边界与扫码和打印的 trim 规则一致，内部空格不参与边界判断', () => {
+  const { assertSortingBinCode, ASSIGNABLE_CODE_SQL } = require('../backend/src/modules/sorting-bins/sorting-bins.code')
+  const spaces = Array.from({ length: 0x10000 }, (_, i) => String.fromCharCode(i)).filter(ch => !ch.trim())
+  const encoded = spaces.map(ch => Buffer.from(ch).toString('hex').toUpperCase()).sort()
+  const sets = Array.from(ASSIGNABLE_CODE_SQL.matchAll(/NOT IN \(([^)]+)\)/g), match =>
+    Array.from(match[1].matchAll(/'([A-F0-9]*)'/g), item => item[1]).sort())
+  assert.deepEqual(sets, [['', ...encoded], ['', ...encoded]])
+  for (const space of spaces) {
+    assert.throws(() => assertSortingBinCode(space + 'A'), { code: 'SORTING_BIN_CODE_AMBIGUOUS' })
+    assert.throws(() => assertSortingBinCode('A' + space), { code: 'SORTING_BIN_CODE_AMBIGUOUS' })
+  }
+  assert.equal(assertSortingBinCode('A 02'), 'A 02')
 })

@@ -8,9 +8,11 @@ import {
   buildModelMessages,
   compactToolResultForModel,
   maybeCompactSession,
+  selectArchivedReceipts,
 } from './context.js';
 import { checkToolAuthorization, denialReply } from './perms.js';
-import { redactSensitiveValue } from './guards.js';
+import { redactSensitiveText, redactSensitiveValue, stableStringify } from './guards.js';
+import { streamablePrefix } from './write-claims.js';
 import { createR2Proposal, verifyResponseGrounding } from './policy.js';
 import {
   collectInheritedContextProvenance,
@@ -25,22 +27,14 @@ import { restoreToolName } from './tools/registry.js';
 
 function parseToolArgs(rawArgs) {
   if (!rawArgs) return { ok: true, value: {} };
-  if (typeof rawArgs === 'object') return { ok: true, value: rawArgs };
+  if (typeof rawArgs === 'object' && !Array.isArray(rawArgs)) return { ok: true, value: rawArgs };
   try {
     const parsed = JSON.parse(String(rawArgs));
     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return { ok: true, value: parsed };
     return { ok: false, error: '工具参数必须是 JSON 对象' };
-  } catch (err) {
-    return { ok: false, error: `工具参数 JSON 解析失败：${err.message}` };
+  } catch {
+    return { ok: false, error: '工具参数 JSON 解析失败，请检查参数格式。' };
   }
-}
-
-function canonicalJson(val) {
-  if (val === null || val === undefined) return 'null';
-  if (typeof val !== 'object') return JSON.stringify(val);
-  if (Array.isArray(val)) return `[${val.map(canonicalJson).join(',')}]`;
-  const keys = Object.keys(val).sort();
-  return `{${keys.map(k => `${JSON.stringify(k)}:${canonicalJson(val[k])}`).join(',')}}`;
 }
 
 const NON_CACHEABLE_R0_TOOLS = new Set(['tools.discover']);
@@ -94,24 +88,74 @@ async function maybeGenerateTitle({ store, session, userText, fastLlmCall, signa
       ],
     });
     const title = (res?.content || '').trim().replace(/^["'「《]+|["'」》]+$/g, '').slice(0, 36) || fallback;
-    await store.updateSession(session.id, session.userId, { title });
+    await store.updateSession(session.id, session.userId, {
+      title, addInputTokens: res?.usage?.inputTokens, addOutputTokens: res?.usage?.outputTokens,
+    });
   } catch {
     await store.updateSession(session.id, session.userId, { title: fallback }).catch(() => {});
   }
 }
 
-export async function loadAllMessagesSince(store, sessionId, userId, startAfterSeq = 0, { pageSize = 500, maxPages = 50 } = {}) {
+const historyIncomplete = () => Object.assign(new Error('对话记录未能完整加载，已暂停处理。请重新打开会话核对最新消息。'), {
+  status: 409, code: 'SESSION_HISTORY_INCOMPLETE',
+});
+
+export async function loadAllMessagesSince(store, sessionId, userId, startAfterSeq = 0, {
+  pageSize = 500, maxPages, signal, summaryThroughSeq = 0,
+} = {}) {
   const all = [];
+  const size = Math.min(1000, Math.max(1, Math.trunc(Number(pageSize)) || 500));
   let cursor = Math.max(0, Number(startAfterSeq) || 0);
-  for (let page = 0; page < maxPages; page++) {
-    const batch = await store.listMessages(sessionId, userId, { afterSeq: cursor, limit: pageSize });
-    if (!Array.isArray(batch) || !batch.length) break;
-    all.push(...batch);
-    const lastSeq = Number(batch[batch.length - 1]?.seq || 0);
-    if (batch.length < pageSize || lastSeq <= cursor) break;
-    cursor = lastSeq;
+  let ceiling;
+  // 按用户和会话的单调序号续读。遇长会话时以当前尾序号封顶，避免追逐并发追加的消息。
+  for (let page = 0; ; page++) {
+    signal?.throwIfAborted();
+    const probe = maxPages != null && page >= maxPages;
+    const batch = await store.listMessages(sessionId, userId, { afterSeq: cursor, limit: probe ? 1 : size });
+    if (!Array.isArray(batch) || (probe && batch.length)) throw historyIncomplete();
+    for (const row of batch) {
+      const seq = Number(row?.seq);
+      if (!Number.isSafeInteger(seq) || seq <= cursor) throw historyIncomplete();
+      if (ceiling != null && seq > ceiling) {
+        if (cursor !== ceiling) throw historyIncomplete();
+        break;
+      }
+      cursor = seq;
+      // 摘要之前只丢弃不再发给模型的正文和推理。权限来源、原工具参数和回执必须保留。
+      all.push(seq <= summaryThroughSeq && row.role !== 'tool'
+        ? { ...row, content: '', reasoningContent: null, uiBlocks: [] }
+        : row);
+    }
+    if (batch.length < size || (ceiling != null && cursor >= ceiling)) break;
+    if (!page && store.getLastMessageSeq) {
+      ceiling = Number(await store.getLastMessageSeq(sessionId, userId));
+      if (!Number.isSafeInteger(ceiling) || ceiling < cursor) throw historyIncomplete();
+      if (ceiling === cursor) break;
+    }
   }
+  if (ceiling != null && cursor !== ceiling) throw historyIncomplete();
   return all;
+}
+
+// 批量结果以原消息的写工具调用为总数，不能只统计已生成的卡片。
+function approvalReport(approval, source, registry) {
+  if (source?.redacted) return { complete: false, summary: '当前权限已变化，请查看仍可访问的操作卡片。' };
+  const { statuses } = approval;
+  const requested = source?.toolCalls?.filter(tc =>
+    registry.get(restoreToolName(tc?.function?.name || ''))?.riskTier === 'R2').length || 0;
+  const total = Math.max(requested, statuses.length);
+  const succeeded = statuses.filter(s => s === 'succeeded').length;
+  const failed = statuses.filter(s => s === 'failed').length;
+  const cancelled = statuses.filter(s => s === 'rejected').length;
+  const unsubmitted = total - statuses.length;
+  const complete = succeeded > 0 && succeeded === total;
+  const summary = total > 1 && !complete
+    ? ['本批共 ' + total + ' 项', '成功 ' + succeeded + ' 项',
+      failed && '失败 ' + failed + ' 项', cancelled && '已取消 ' + cancelled + ' 项',
+      unsubmitted && '未提交 ' + unsubmitted + ' 项']
+      .filter(Boolean).join('，') + '。请核对操作卡片和预检提示。' + (succeeded ? '不要重复提交已成功的操作。' : '')
+    : null;
+  return { complete, summary };
 }
 
 /**
@@ -124,7 +168,8 @@ export async function runAgentLoop({
   session,
   registry,
   triggerText = '',
-  hasSucceededWrite = false,
+  approval = null,
+  assertCurrentInput = null,
   llmCall = streamModelCompletion,
   fastLlmCall = callFastModel,
   emit = () => {},
@@ -132,7 +177,7 @@ export async function runAgentLoop({
   maxSteps = config.maxSteps,
   maxConcurrentTools = config.maxConcurrentTools,
 }) {
-  let currentSession = await store.updateSession(session.id, actor.id, { status: 'running' });
+  let currentSession = assertCurrentInput ? session : await store.updateSession(session.id, actor.id, { status: 'running' });
   const unlockedTools = new Set(Array.isArray(currentSession.unlockedTools) ? currentSession.unlockedTools : []);
   const unlockTools = (names = []) => {
     for (const n of names) unlockedTools.add(n);
@@ -178,8 +223,25 @@ export async function runAgentLoop({
       ...extra,
     };
   };
+  // 同一请求内的历史消息只追加。每步仍按当前提案、权限和仓库重新判定。
+  const history = [];
+  const loadHistory = async () => {
+    const tail = await loadAllMessagesSince(store, currentSession.id, actor.id, history.at(-1)?.seq ?? 0, {
+      signal, summaryThroughSeq: currentSession.summaryThroughSeq,
+    });
+    for (const msg of tail) history.push(msg);
+    const through = Number(currentSession.summaryThroughSeq || 0);
+    if (through > 0 && !history.findLast(m => m.role === 'user' && Number(m.seq) > through)) throw historyIncomplete();
+    return history;
+  };
   const readCache = new Map(); // 单轮只读工具短期去重缓存（写操作后清空）
-  let wroteBusinessData = Boolean(hasSucceededWrite);
+  let wroteBusinessData = false;
+  let mixedResult = null;
+  const grounded = (content, prefix = '') => {
+    if (mixedResult) return mixedResult;
+    const check = verifyResponseGrounding({ content: prefix + content, hasSucceededWrite: wroteBusinessData });
+    return check.ok ? content : check.safeNote;
+  };
   let lastAssistantMessage = null;
   let pausedProposals = [];
   let streamedTextThisStep = '';
@@ -203,9 +265,11 @@ export async function runAgentLoop({
       }
 
       const [allPersistedMessages, sessionProposals] = await Promise.all([
-        loadAllMessagesSince(store, currentSession.id, actor.id, 0),
+        loadHistory(),
         store.listSessionProposals(currentSession.id, actor.id),
       ]);
+      // 旧服务若在读取上下文时失联，恢复后不能把后来的指令作为本轮内容送入模型。
+      assertCurrentInput?.(allPersistedMessages.findLast(m => m.role === 'user')?.id);
       const liveView = await sanitizeSessionForLiveAccessAsync({
         actor,
         session: currentSession,
@@ -215,6 +279,20 @@ export async function runAgentLoop({
         client,
       });
       const persistedMessages = liveView.messages.filter(m => Number(m.seq || 0) > Number(currentSession.summaryThroughSeq || 0));
+      const sources = new Map(liveView.messages.filter(m => m.role === 'assistant' && m.toolCalls?.length).map(m => [m.id, m]));
+      if (approval) {
+        const report = approvalReport(approval, sources.get(approval.messageId), registry);
+        wroteBusinessData = report.complete;
+        mixedResult = report.summary;
+      }
+      const modelProposals = liveView.proposals.map((card, index) => {
+        const source = sources.get(card.messageId);
+        const redacted = card.redacted || source?.redacted;
+        return {
+          ...card, toolCallId: sessionProposals[index].toolCallId, sourceSeq: source?.seq, redacted,
+          warehouseIdsSnapshot: redacted ? [] : sessionProposals[index].warehouseIdsSnapshot,
+        };
+      });
       let activeSummaryText = liveView.session?.summaryText || null;
       const { specs, names } = registry.getActiveToolSpecs(actor, [...unlockedTools]);
       let systemPrompt = buildSystemPrompt({
@@ -231,6 +309,7 @@ export async function runAgentLoop({
         store,
         session: { ...currentSession, summaryText: activeSummaryText },
         persistedMessages,
+        proposals: modelProposals,
         systemPrompt,
         toolSpecs: specs,
         fastLlmCall,
@@ -249,9 +328,12 @@ export async function runAgentLoop({
         });
       }
 
+      const receiptSources = selectArchivedReceipts(modelProposals, persistedMessages, currentSession.summaryThroughSeq);
       const modelMessages = buildModelMessages({
         systemPrompt,
+        archived: receiptSources,
         persistedMessages,
+        proposals: modelProposals,
         summaryThroughSeq: currentSession.summaryThroughSeq,
         toolSpecs: specs,
       });
@@ -262,50 +344,65 @@ export async function runAgentLoop({
       });
       latestInheritedProvenance = {
         ...inheritedNow,
+        contextTurnSeqs: [...new Set([...inheritedNow.contextTurnSeqs, ...receiptSources.map(p => p.sourceSeq)])],
         usedSummaryThroughSeq: activeSummaryText ? Number(currentSession.summaryThroughSeq || 0) : 0,
       };
 
       emit('step_status', { label: step === 0 ? '正在规划执行方案…' : '正在整理分析结果…' });
       streamedTextThisStep = '';
       streamedReasoningThisStep = '';
+      // 只暂存可能含写入声明的句尾，避免分片绕过事实检查，普通正文继续实时显示。
+      let pendingText = '';
+      const flushText = (final = false) => {
+        if (!pendingText || mixedResult) return;
+        const end = final || wroteBusinessData ? pendingText.length : streamablePrefix(pendingText);
+        if (end) {
+          // 分片可能从“创建”或“提交”才开始暂存，保留本句的单据名称与条件词。
+          const prefix = streamedTextThisStep.slice(0, -pendingText.length).slice(-64).split(/[。！？\n]/u).at(-1);
+          emit('text_delta', { delta: grounded(pendingText.slice(0, end), prefix) });
+        }
+        pendingText = pendingText.slice(end);
+      };
       const completion = await llmCall({
         messages: modelMessages,
         tools: specs,
         signal,
         onReasoningDelta: delta => {
+          if (mixedResult) return;
           streamedReasoningThisStep += delta;
           emit('reasoning_delta', { delta });
         },
         onTextDelta: delta => {
           streamedTextThisStep += delta;
-          emit('text_delta', { delta });
+          pendingText += delta;
+          flushText();
         },
       });
+      if (signal?.aborted) throw Object.assign(new Error('已停止当前生成'), { name: 'AbortError' });
+      flushText(true);
       streamedTextThisStep = '';
       streamedReasoningThisStep = '';
 
-      if (completion.usage) {
+      if (completion?.usage) {
         currentSession = await store.updateSession(currentSession.id, actor.id, {
           addInputTokens: completion.usage.inputTokens,
           addOutputTokens: completion.usage.outputTokens,
         });
       }
 
-      const toolCalls = Array.isArray(completion.toolCalls) ? completion.toolCalls : [];
+      const toolCalls = Array.isArray(completion?.toolCalls) ? completion.toolCalls : [];
+      // 同一批回执有不同终态，模型仍可自主查证、修正和提出新预览。完成情况由卡片逐项汇总。
+      const safeText = mixedResult && toolCalls.length ? '' : grounded(String(completion?.content || '').trim());
 
       // 无工具调用：说明模型已准备交付最终回答
       if (!toolCalls.length) {
-        let finalText = String(completion.content || '').trim();
-        const check = verifyResponseGrounding({ content: finalText, hasSucceededWrite: wroteBusinessData });
-        if (!check.ok && check.safeNote) {
-          finalText += check.safeNote;
-          emit('text_delta', { delta: check.safeNote });
-        }
+        if (mixedResult) emit('text_delta', { delta: mixedResult });
+        if (!safeText) throw Object.assign(new Error('没有收到有效回复，请稍后重试。'), { code: 'MODEL_EMPTY_RESPONSE', status: 502 });
 
         lastAssistantMessage = await store.appendMessage(currentSession.id, actor.id, {
           role: 'assistant',
-          content: finalText || '已完成核查，如还需要进一步处理请告诉我。',
-          reasoningContent: completion.reasoningContent || null,
+          content: safeText,
+          reasoningContent: mixedResult ? null : completion.reasoningContent || null,
           uiBlocks: accumulatedUiBlocks,
           metadata: buildAssistantProvenanceMeta({
             steps: step + 1,
@@ -322,8 +419,8 @@ export async function runAgentLoop({
       // 有工具调用：先持久化本步 assistant tool_calls 消息
       const assistantStepMsg = await store.appendMessage(currentSession.id, actor.id, {
         role: 'assistant',
-        content: completion.content || '',
-        reasoningContent: completion.reasoningContent || null,
+        content: safeText,
+        reasoningContent: mixedResult ? null : completion.reasoningContent || null,
         toolCalls,
         metadata: buildAssistantProvenanceMeta({ toolStep: true }),
       });
@@ -369,6 +466,7 @@ export async function runAgentLoop({
           let errorMessage = null;
           let uiBlocks = [];
           let cacheHit = false;
+          let sameStepSource = null;
 
           if (!tool) {
             status = 'error';
@@ -391,34 +489,32 @@ export async function runAgentLoop({
                 payload = { ok: false, code: errorCode, error: errorMessage };
               } else {
                 const isCacheableR0 = tool.riskTier === 'R0' && !NON_CACHEABLE_R0_TOOLS.has(toolName);
-                const cacheKey = isCacheableR0 ? `${toolName}::${canonicalJson(parsed.value)}` : null;
-                if (cacheKey && readCache.has(cacheKey)) {
-                  cacheHit = true;
-                  const cached = readCache.get(cacheKey);
-                  payload = {
-                    ok: true,
-                    data: cached.data,
+                const cacheKey = isCacheableR0 ? `${toolName}::${stableStringify(parsed.value)}` : null;
+                let entry = cacheKey && readCache.get(cacheKey);
+                cacheHit = Boolean(entry);
+                try {
+                  if (!entry) {
+                    entry = {
+                      step, toolCallId: tc.id,
+                      pending: Promise.resolve(tool.run(client, parsed.value, actor, { unlockTools, sessionId: currentSession.id })),
+                    };
+                    if (cacheKey) readCache.set(cacheKey, entry);
+                  }
+                  const data = await entry.pending;
+                  if (cacheHit && entry.step === step) sameStepSource = entry.toolCallId;
+                  payload = cacheHit ? {
+                    ok: true, data,
                     _cached: true,
                     _note: '本轮此前已查过相同参数，直接复用结果；请勿重复调用该只读工具，直接基于已有结果推进。',
-                  };
-                } else {
-                  try {
-                    const data = await tool.run(client, parsed.value, actor, { unlockTools, sessionId: currentSession.id });
-                    payload = { ok: true, data };
-                    if (cacheKey) {
-                      readCache.set(cacheKey, { data });
-                    } else if (tool.riskTier !== 'R0') {
-                      readCache.clear();
-                    }
-                    if (typeof tool.toUiBlocks === 'function') {
-                      uiBlocks = tool.toUiBlocks(data, parsed.value) || [];
-                    }
-                  } catch (err) {
-                    status = err?.status === 403 ? 'denied' : 'error';
-                    errorCode = err?.code || 'TOOL_EXECUTION_ERROR';
-                    errorMessage = err?.message || '工具调用失败';
-                    payload = { ok: false, code: errorCode, error: errorMessage, data: err?.data ?? null };
-                  }
+                  } : { ok: true, data };
+                  if (tool.riskTier !== 'R0') readCache.clear();
+                  if (!cacheHit && typeof tool.toUiBlocks === 'function') uiBlocks = tool.toUiBlocks(data, parsed.value) || [];
+                } catch (err) {
+                  if (cacheKey && readCache.get(cacheKey) === entry) readCache.delete(cacheKey);
+                  status = err?.status === 403 ? 'denied' : 'error';
+                  errorCode = err?.code || 'TOOL_EXECUTION_ERROR';
+                  errorMessage = redactSensitiveText(err?.message || '工具调用失败');
+                  payload = { ok: false, code: errorCode, error: errorMessage, data: redactSensitiveValue(err?.data ?? null) };
                 }
               }
             }
@@ -455,7 +551,7 @@ export async function runAgentLoop({
             emit('ui_block', block);
           }
 
-          return { tc, toolName, payload, status, durationMs, cached: cacheHit, args: parseToolArgs(tc?.function?.arguments).value };
+          return { tc, toolName, payload, status, durationMs, cached: cacheHit, sameStepSource, args: parseToolArgs(tc?.function?.arguments).value };
         });
 
         for (const r of autoResults) {
@@ -471,11 +567,15 @@ export async function runAgentLoop({
           });
           for (const perm of authMeta.requiredPermissions) turnRequiredPermissions.add(perm);
           if (authMeta.warehouseScopeSnapshot) turnWarehouseScopeSnapshots.push(authMeta.warehouseScopeSnapshot);
+          // 同一步骤内首项保留完整数据，重复项只引用首项。权限与仓库快照仍由完整结果提取。
+          const modelPayload = r.sameStepSource
+            ? { ok: true, _cached: true, _sameAsToolCallId: r.sameStepSource, _note: '同批相同查询，结果见首项。' }
+            : r.payload;
           await store.appendMessage(currentSession.id, actor.id, {
             role: 'tool',
             toolCallId: r.tc.id,
             toolName: r.toolName,
-            content: compactToolResultForModel(r.toolName, r.payload),
+            content: compactToolResultForModel(r.toolName, modelPayload),
             metadata: {
               toolName: r.toolName,
               warehouseIds: whIds,
@@ -489,6 +589,7 @@ export async function runAgentLoop({
       }
 
       // 2) 遇到 R2 写入工具：支持同轮多提案批量挂起（最多 5 项），全部完成确定性预检并生成确认卡
+      const preflightIssues = [];
       if (r2Calls.length > 0) {
         const batch = r2Calls.slice(0, 5);
         const overflow = r2Calls.slice(5);
@@ -499,16 +600,32 @@ export async function runAgentLoop({
         });
 
         const createdThisTurn = [];
+        const reportIssue = async (item, err, audit) => {
+          const code = err?.code || 'PREFLIGHT_FAILED';
+          const error = redactSensitiveText(err?.message || '写入前核验未通过');
+          const status = err?.status === 403 ? 'denied' : 'error';
+          preflightIssues.push(item.tool.label + '，' + error);
+          if (audit) {
+            await store.recordToolAudit({
+              sessionId: currentSession.id, userId: actor.id, userName: actor.realName || actor.username,
+              toolName: item.toolName, riskTier: 'R2', status, durationMs: 0, errorCode: code, errorMessage: error,
+              redactedArgs: redactSensitiveValue(parseToolArgs(item.tc?.function?.arguments).value),
+            });
+          }
+          emit('tool_result', {
+            toolCallId: item.tc.id, toolName: item.toolName, label: item.tool.label, status, durationMs: 0, error,
+          });
+          await store.appendMessage(currentSession.id, actor.id, {
+            role: 'tool', toolCallId: item.tc.id, toolName: item.toolName,
+            content: JSON.stringify({ ok: false, code, error, data: redactSensitiveValue(err?.data ?? null) }),
+          });
+          markResponded(item.tc.id);
+        };
         for (const item of batch) {
+          if (signal?.aborted) throw Object.assign(new Error('已停止当前生成'), { name: 'AbortError' });
           const parsed = parseToolArgs(item.tc?.function?.arguments);
           if (!parsed.ok) {
-            await store.appendMessage(currentSession.id, actor.id, {
-              role: 'tool',
-              toolCallId: item.tc.id,
-              toolName: item.toolName,
-              content: JSON.stringify({ ok: false, code: 'INVALID_TOOL_ARGS', error: parsed.error }),
-            });
-            markResponded(item.tc.id);
+            await reportIssue(item, { code: 'INVALID_TOOL_ARGS', message: parsed.error }, true);
             continue;
           }
           try {
@@ -519,6 +636,7 @@ export async function runAgentLoop({
               sessionId: currentSession.id,
               messageId: assistantStepMsg.id,
               toolCallId: item.tc.id,
+              previousInBatch: createdThisTurn,
               tool: item.tool,
               args: parsed.value,
             });
@@ -526,47 +644,21 @@ export async function runAgentLoop({
             markResponded(item.tc.id); // 挂起提案将由人工确认/拒绝流回补对应 tool 消息
             emit('proposal_created', { proposal: sanitizeProposalWithLiveAccess(actor, proposal, registry) });
           } catch (err) {
-            const errPayload = {
-              ok: false,
-              code: err?.code || 'PREFLIGHT_FAILED',
-              error: err?.message || '写入前核验未通过',
-              data: err?.data ?? null,
-            };
-            emit('tool_result', {
-              toolCallId: item.tc.id,
-              toolName: item.toolName,
-              label: item.tool.label,
-              status: err?.status === 403 ? 'denied' : 'error',
-              durationMs: 0,
-              error: errPayload.error,
-            });
-            await store.appendMessage(currentSession.id, actor.id, {
-              role: 'tool',
-              toolCallId: item.tc.id,
-              toolName: item.toolName,
-              content: JSON.stringify(errPayload),
-            });
-            markResponded(item.tc.id);
+            if (err?.name === 'AbortError' || signal?.aborted || err?.code === 'SESSION_RUN_SUPERSEDED') throw err;
+            await reportIssue(item, err, false); // policy 已记录预检失败
           }
         }
 
         for (const extra of overflow) {
-          await store.appendMessage(currentSession.id, actor.id, {
-            role: 'tool',
-            toolCallId: extra.tc.id,
-            toolName: extra.toolName,
-            content: JSON.stringify({ ok: false, code: 'BATCH_LIMIT', error: '单轮最多同时生成 5 项待确认提案，请先确认前 5 项后再继续' }),
-          });
-          markResponded(extra.tc.id);
+          await reportIssue(extra, { code: 'BATCH_LIMIT', message: '每轮最多预检 5 项，请分批办理。' }, true);
         }
 
         if (createdThisTurn.length > 0) {
           pausedProposals = createdThisTurn;
-          if (!String(assistantStepMsg.content || '').trim()) {
+          if (preflightIssues.length || !String(assistantStepMsg.content || '').trim()) {
             const titles = createdThisTurn.map(p => `「${p.preview?.title || p.toolName}」`).join('、');
-            const guideText = createdThisTurn.length === 1
-              ? `已根据核实结果为您准备好 ${titles} 待确认预览，请核对下方卡片明细后点击确认；如需修改数量、价格或仓库，可直接回复调整意见。`
-              : `已根据核实结果为您并行准备好 ${createdThisTurn.length} 项待确认预览（${titles}），请逐项核对后确认，或点击「一键全部确认」。`;
+            const guideText = `已生成 ${createdThisTurn.length} 项待确认预览（${titles}），请逐项核对后确认。`
+              + (preflightIssues.length ? `另有 ${preflightIssues.length} 项未生成预览。\n${[...new Set(preflightIssues)].join('\n')}` : '');
             emit('text_delta', { delta: guideText });
             lastAssistantMessage = await store.appendMessage(currentSession.id, actor.id, {
               role: 'assistant',
@@ -584,13 +676,14 @@ export async function runAgentLoop({
           });
           break;
         }
-        // 本轮全部 R2 均预检失败 → 将错误交还模型，进入下一步由模型自主修正或向用户说明
-        continue;
+        // 全部预检失败时，若仍有步数则交还模型修正，否则走统一收尾。
       }
 
       // 步数耗尽兜底
       if (step === maxSteps - 1) {
-        const capReply = '我已完成多轮实时核查，但本次目标步骤较多，为避免超时已暂告一段落。你可以告诉我“继续”以接着推进剩余步骤。';
+        const capReply = preflightIssues.length
+          ? `本步预检未通过，未提交这些操作。请核对以下问题后再试。\n${[...new Set(preflightIssues)].join('\n')}`
+          : '本轮已达到处理步数上限，任务尚未完成。请核对已返回的结果，或回复“继续”处理剩余步骤。';
         emit('text_delta', { delta: capReply });
         lastAssistantMessage = await store.appendMessage(currentSession.id, actor.id, {
           role: 'assistant',
@@ -611,7 +704,7 @@ export async function runAgentLoop({
       session: rawLatestSession,
       store,
       toolRegistry: registry,
-      loadMessages: loadAllMessagesSince,
+      loadMessages: loadHistory,
       client,
     });
     const sanitizedProposals = pausedProposals.map(p => sanitizeProposalWithLiveAccess(actor, p, registry));
@@ -636,6 +729,7 @@ export async function runAgentLoop({
     }
     return result;
   } catch (err) {
+    if (err?.code === 'SESSION_RUN_SUPERSEDED') throw err;
     // 1) 为中途中断遗留的 tool_calls 补齐中断占位回执，确保会话历史永不触发协议 400
     for (const pending of unrespondedToolCalls) {
       await store.appendMessage(currentSession.id, actor.id, {
@@ -654,7 +748,7 @@ export async function runAgentLoop({
     if (isAborted && streamedTextThisStep.trim()) {
       await store.appendMessage(currentSession.id, actor.id, {
         role: 'assistant',
-        content: `${streamedTextThisStep.trim()}\n\n> （已应要求停止继续生成）`,
+          content: `${grounded(streamedTextThisStep.trim())}\n\n> （已应要求停止继续生成）`,
         reasoningContent: streamedReasoningThisStep || null,
         uiBlocks: accumulatedUiBlocks,
         metadata: buildAssistantProvenanceMeta({ aborted: true, toolCount: executedTraces.length }),

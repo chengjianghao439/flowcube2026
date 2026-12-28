@@ -2,6 +2,7 @@ import { payloadClient as client } from './client'
 import { withRequestKeyHeaders } from '@/lib/requestKey'
 import type { PaginatedData } from '@/types'
 import type { RefundOrder, CreateRefundParams } from '@/types/refund'
+import type { AxiosRequestConfig } from 'axios'
 
 export const getRefundListApi = (params: object) =>
   client.get<PaginatedData<RefundOrder>>('/refunds', { params })
@@ -9,8 +10,10 @@ export const getRefundListApi = (params: object) =>
 export const getRefundDetailApi = (id: number) =>
   client.get<RefundOrder>(`/refunds/${id}`)
 
-export const createRefundApi = (data: CreateRefundParams) =>
-  client.post<{ id: number; refundNo: string }>('/refunds', data)
+export const createRefundApi = (data: CreateRefundParams, requestKey: string, config?: AxiosRequestConfig) =>
+  client.post<{ id: number; refundNo: string }>('/refunds', data, {
+    ...config, automaticReplay: false, headers: withRequestKeyHeaders(requestKey),
+  })
 
 export const submitRefundApi = (id: number) =>
   client.post<null>(`/refunds/${id}/submit`)
@@ -21,12 +24,12 @@ export const submitRefundApi = (id: number) =>
 export const executeRefundApi = (
   id: number,
   requestKey?: string,
-  config?: { skipGlobalError?: boolean },
+  config?: AxiosRequestConfig,
 ) =>
   client.post<{ id: number; refundNo: string; amount: number }>(
     `/refunds/${id}/execute`,
     undefined,
-    requestKey ? { ...config, headers: withRequestKeyHeaders(requestKey) } : config,
+    { ...config, automaticReplay: false, ...(requestKey && { headers: withRequestKeyHeaders(requestKey) }) },
   )
 
 export const cancelRefundApi = (id: number) =>

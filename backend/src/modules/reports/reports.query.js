@@ -7,6 +7,7 @@ const { SETTLEMENT_SCOPE_COLUMN, isValidSettlementType } = require('../../consta
 const { getInventoryDisplayProjectionSql } = require('../inventory/inventoryProjection')
 const { saleDocumentScopeFilter } = require('../../utils/saleDocumentScope')
 const { scopeFilter } = require('../../utils/warehouseScope')
+const { filterInboundPurchaseRows } = require('../inbound-tasks/inbound-purchase-visibility')
 const { beijingTodayYmd } = require('../../utils/backendTime')
 const logger = require('../../utils/logger')
 const AppError = require('../../utils/AppError')
@@ -96,7 +97,7 @@ async function fetchSaleStatsRows({ startDate, endDate, scopeWarehouseIds = null
   )
 
   const byCustomer = await fetchMany(
-    `SELECT o.customer_name,
+    `SELECT o.customer_id, o.customer_name,
             COUNT(*) AS order_count,
             SUM(o.total_amount) AS total_amount
      FROM sale_orders o
@@ -501,7 +502,7 @@ async function fetchRoleWorkbenchRows({ thresholds, scopeWarehouseIds = null, ba
     fetchMany(
       `SELECT t.id,
               t.task_no AS title,
-              CONCAT(COALESCE(t.supplier_name, '未知供应商'), ' · ', COALESCE(t.purchase_order_no, '混合采购')) AS subtitle,
+              t.supplier_name, t.purchase_order_id, t.purchase_order_no,
               CONCAT('/inbound-tasks/', t.id) AS path,
               CASE WHEN t.status = 1 THEN '待收货' ELSE '收货中' END AS badge,
               CONCAT('创建于 ', DATE_FORMAT(t.created_at, '%m-%d %H:%i')) AS hint,
@@ -633,9 +634,15 @@ async function fetchRoleWorkbenchRows({ thresholds, scopeWarehouseIds = null, ba
       oWh.params,
     ),
   ])
+  const pending = await filterInboundPurchaseRows(pool, scopeWarehouseIds, pendingReceiveRows)
   return {
     pendingReceiveCount,
-    pendingReceiveRows,
+    pendingReceiveRows: pending.map(({ supplier_name, purchase_order_no, ...row }, index) => {
+      const source = pendingReceiveRows[index]
+      const label = purchase_order_no ?? (source.purchase_order_id == null && source.purchase_order_no == null ? '混合采购' : null)
+      const supplier = supplier_name ?? '未知供应商'
+      return { ...row, subtitle: label ? `${supplier} · ${label}` : supplier }
+    }),
     waitingPutawayCount,
     waitingPutawayRows,
     printFailureCount,
@@ -833,6 +840,7 @@ module.exports = {
   fetchReconciliationRows,
   fetchProfitAnalysisRows: lazyKpiProfit("fetchProfitAnalysisRows"),
   normalizeKpiParams: lazyKpiProfit("normalizeKpiParams"),
+  fetchKpiReportRows: lazyKpiProfit("fetchKpiReportRows"),
   fetchKpiRows: lazyKpiProfit("fetchKpiRows"),
   fetchKpiTrendRows: lazyKpiProfit("fetchKpiTrendRows"),
   fetchKpiByWarehouseRows: lazyKpiProfit("fetchKpiByWarehouseRows"),

@@ -45,6 +45,7 @@ function createFixture(query, { taskWarehouse = 8 } = {}) {
     '../../engine/containerEngine': {}, '../../constants/warehouseTaskStatus': {},
     '../warehouse-tasks/warehouse-tasks.sorting-bin': { autoAssignAfterCommit() { throw Error('审计日志不得分配分拣格') } },
     '../warehouse-tasks/warehouse-tasks.service': {}, '../warehouse-tasks/warehouse-task-events.service': {},
+    '../warehouse-tasks/warehouse-scan-intent': require('../../backend/src/modules/warehouse-tasks/warehouse-scan-intent'),
     '../warehouse-tasks/warehouse-tasks.helpers': require('./offlineWarehouseChecks'), '../../utils/operationRequest': {}, '../../utils/logger': logger,
     '../warehouse-tasks/strategies/pick-strategies': require('../../backend/src/modules/warehouse-tasks/strategies/pick-strategies'),
   })
@@ -60,6 +61,7 @@ function createFixture(query, { taskWarehouse = 8 } = {}) {
     '../../utils/route': require('../../backend/src/utils/route'),
   })
   const errorHandler = load('backend/src/middleware/errorHandler.js', {
+    '../utils/diagnosticPath': require('../../backend/src/utils/diagnosticPath'),
     '../utils/AppError': AppError, multer: require('../../backend/node_modules/multer'), '../utils/logger': logger,
     '../utils/response': require('../../backend/src/utils/response'), '../config/env': { env: { NODE_ENV: 'test', SENTRY_DSN: '' } },
     '../utils/errorTracking': { initializeErrorTracking: noop, captureUnexpectedError: noop },

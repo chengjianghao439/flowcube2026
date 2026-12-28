@@ -304,6 +304,10 @@ function CreateView({ closeTab, tabPath, reorder, handling }: { closeTab: () => 
         items={items.map(it => ({
           productId: it.productId,
           productName: it.productName,
+          kind: 'ordinary',
+          unit: it.unit,
+          entryUnit: it.entryUnit || it.unit,
+          conversionRate: it.conversionRate ?? (it.entryUnit && it.entryUnit !== it.unit ? 0 : 1),
           quantity: it.quantity,
           unitPrice: it.unitPrice,
         }))}
@@ -477,7 +481,7 @@ function DetailView({ saleId, closeTab, tabPath }: { saleId: number; tabPath: st
   const showReturnAction = order.status === 4 || (order.shippedTotalQty ?? 0) > 0
   const showUrgentAction = can(PERMISSIONS.SALE_ORDER_UPDATE) && [1, 2, 3, 6].includes(order.status)
   // 未发送库房（草稿/占库期）可直接点「编辑/修改订单」修改发货与物流信息；
-  // 仅已发送库房（执行期）单独提供「修改发货信息」（未打印箱贴/面单时可改，已打印则拦截）。
+  // 仅已发送库房（执行期）单独提供「修改发货信息」，锁定时在弹窗查看运单或打印原因。
   const showDeliveryAction = can(PERMISSIONS.SALE_ORDER_UPDATE) && order.status === 3
   const showReleaseAction = can(PERMISSIONS.SALE_ORDER_RELEASE) && (order.status === 2 || order.status === 6)
 
@@ -561,7 +565,7 @@ function DetailView({ saleId, closeTab, tabPath }: { saleId: number; tabPath: st
                   disabled={deliveryMutate.isPending}
                   onSelect={() => setDeliveryDialogOpen(true)}
                 >
-                  {order.deliveryInfoLocked ? '修改发货信息（已打印锁定）' : '修改发货信息'}
+                  {order.deliveryInfoLocked ? '修改发货信息（已锁定）' : '修改发货信息'}
                 </DropdownMenuItem>
               )}
               {showUrgentAction && (

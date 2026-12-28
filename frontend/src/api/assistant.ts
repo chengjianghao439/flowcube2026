@@ -142,6 +142,7 @@ async function streamAssistantEndpoint<T>(
   callbacks: AgentStreamCallbacks = {},
   signal?: AbortSignal,
 ): Promise<T> {
+  if (signal?.aborted) throw new DOMException('请求已中止', 'AbortError')
   const origin = captureAssistantContext()
   const token = useAuthStore.getState().token
 
@@ -157,30 +158,38 @@ async function streamAssistantEndpoint<T>(
   let contextDriftErr: Error | null = null
   let idleTimer: ReturnType<typeof setTimeout> | null = null
   let activeReader: ReadableStreamDefaultReader<Uint8Array> | null = null
+  let stopWaitingForBody: (() => void) | undefined
+  const onAbort = () => {
+    if (ctrl.signal.aborted) return
+    ctrl.abort()
+    void activeReader?.cancel().catch(() => {})
+    stopWaitingForBody?.()
+  }
   const resetIdle = () => {
     if (idleTimer) clearTimeout(idleTimer)
     idleTimer = setTimeout(() => {
       timedOut = true
-      ctrl.abort()
+      onAbort()
     }, STREAM_IDLE_TIMEOUT_MS)
   }
-  const checkDrift = (): Error | null => {
-    if (!contextDriftErr) {
-      contextDriftErr = getAssistantContextDriftError(origin)
-    }
+  const checkInterruption = (): Error | null => {
+    contextDriftErr ??= getAssistantContextDriftError(origin)
     if (contextDriftErr) {
-      ctrl.abort()
-      void activeReader?.cancel().catch(() => {})
+      onAbort()
+      return contextDriftErr
     }
-    return contextDriftErr
+    return ctrl.signal.aborted ? new DOMException('请求已中止', 'AbortError') : null
   }
-  const onAbort = () => ctrl.abort()
+  const assertActive = () => {
+    const interruption = checkInterruption()
+    if (interruption) throw interruption
+  }
   signal?.addEventListener('abort', onAbort, { once: true })
   const unsubCompany = typeof useCompanyStore.subscribe === 'function'
-    ? useCompanyStore.subscribe(() => { checkDrift() })
+    ? useCompanyStore.subscribe(() => { checkInterruption() })
     : null
   const unsubAuth = typeof useAuthStore.subscribe === 'function'
-    ? useAuthStore.subscribe(() => { checkDrift() })
+    ? useAuthStore.subscribe(() => { checkInterruption() })
     : null
   resetIdle()
 
@@ -197,16 +206,22 @@ async function streamAssistantEndpoint<T>(
       signal: ctrl.signal,
     })
 
-    if (res.status === 401 || res.status === 404) {
-      assertAssistantContextUnchanged(origin)
-      const fallbackPath = path.replace(/-stream$/, '').replace(/\/turns\/stream$/, '/turns')
-      return assistantJson<T>('POST', fallbackPath, body, undefined, signal, 90000, origin)
+    const interruption = checkInterruption()
+    if (interruption) {
+      void res.body?.cancel().catch(() => {})
+      throw interruption
     }
 
-    const driftBeforeRead = checkDrift()
-    if (driftBeforeRead) {
-      void res.body?.cancel?.().catch(() => {})
-      throw driftBeforeRead
+    if (res.status === 401 || res.status === 404) {
+      if (res.body) {
+        // 先释放旧响应再回退。若释放挂起，用户取消、身份切换和原空闲超时仍能中断等待。
+        const stopped = new Promise<void>(resolve => { stopWaitingForBody = resolve })
+        await Promise.race([res.body.cancel().catch(() => {}), stopped])
+        stopWaitingForBody = undefined
+        assertActive()
+      }
+      const fallbackPath = path.replace(/-stream$/, '').replace(/\/turns\/stream$/, '/turns')
+      return assistantJson<T>('POST', fallbackPath, body, undefined, signal, 90000, origin)
     }
 
     const contentType = String(res.headers.get('content-type') || '').toLowerCase()
@@ -220,7 +235,7 @@ async function streamAssistantEndpoint<T>(
         code = parsed?.code
         data = parsed?.data
       } catch { /* ignore */ }
-      assertAssistantContextUnchanged(origin)
+      assertActive()
       throw new AssistantRequestError(msg, res.status, code, data)
     }
 
@@ -231,14 +246,13 @@ async function streamAssistantEndpoint<T>(
     let eventName = 'message'
     let dataLines: string[] = []
     let finalData: T | null = null
-    let streamErr: AssistantRequestError | null = null
 
-    const dispatchEvent = (evt: string, rawData: string): boolean => {
-      if (checkDrift()) return false
-      if (!rawData) return true
+    const dispatchEvent = (evt: string, rawData: string) => {
+      assertActive()
+      if (!rawData) return
       let parsed: Record<string, unknown>
-      try { parsed = JSON.parse(rawData) as Record<string, unknown> } catch { return true }
-      if (checkDrift()) return false
+      try { parsed = JSON.parse(rawData) as Record<string, unknown> } catch { return }
+      assertActive()
 
       if (evt === 'step_status' || evt === 'status') {
         callbacks.onStepStatus?.(String(parsed.label || ''))
@@ -275,22 +289,20 @@ async function streamAssistantEndpoint<T>(
           finalData = parsed.data as T
         }
       } else if (evt === 'error') {
-        streamErr = new AssistantRequestError(
+        // 服务端把 error 标记为终态，不能再等待连接关闭而让超时掩盖原始错误。
+        throw new AssistantRequestError(
           String(parsed.message || '小满处理异常，请稍后重试'),
           Number(parsed.status || 500),
           parsed.code ? String(parsed.code) : undefined,
           parsed.data,
         )
       }
-      return true
     }
 
     while (true) {
-      const driftBeforeChunk = checkDrift()
-      if (driftBeforeChunk) throw driftBeforeChunk
+      assertActive()
       const { value, done } = await reader.read()
-      const driftAfterChunk = checkDrift()
-      if (driftAfterChunk) throw driftAfterChunk
+      assertActive()
       if (done) break
       resetIdle()
       buffer += decoder.decode(value, { stream: true })
@@ -299,9 +311,8 @@ async function streamAssistantEndpoint<T>(
       for (const rawLine of lines) {
         if (rawLine === '') {
           if (dataLines.length) {
-            const ok = dispatchEvent(eventName, dataLines.join('\n'))
+            dispatchEvent(eventName, dataLines.join('\n'))
             dataLines = []
-            if (!ok) throw checkDrift()!
           }
           eventName = 'message'
           continue
@@ -315,17 +326,16 @@ async function streamAssistantEndpoint<T>(
       }
     }
     if (dataLines.length) {
-      const ok = dispatchEvent(eventName, dataLines.join('\n'))
-      if (!ok) throw checkDrift()!
+      dispatchEvent(eventName, dataLines.join('\n'))
     }
 
-    assertAssistantContextUnchanged(origin)
-    if (streamErr) throw streamErr
+    assertActive()
     if (finalData === null) {
       throw new AssistantRequestError('流式响应提前中断，请刷新查看对话状态。', 502, 'STREAM_INCOMPLETE')
     }
     return finalData
   } catch (err) {
+    if (activeReader) onAbort()
     const drift = contextDriftErr ?? getAssistantContextDriftError(origin)
     if (drift) throw drift
     if (timedOut) {
@@ -337,6 +347,7 @@ async function streamAssistantEndpoint<T>(
     unsubAuth?.()
     if (idleTimer) clearTimeout(idleTimer)
     signal?.removeEventListener('abort', onAbort)
+    activeReader?.releaseLock()
   }
 }
 
@@ -639,6 +650,10 @@ export interface OrderHabitAlert {
 }
 
 export interface OrderHabitCheckItemInput {
+  kind?: 'ordinary' | 'kit'
+  unit?: string
+  entryUnit?: string
+  conversionRate?: number
   productId?: number | null
   productName?: string
   quantity?: number | string | null

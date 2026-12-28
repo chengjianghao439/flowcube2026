@@ -1,7 +1,7 @@
 const { pool } = require('../../config/db')
 const AppError = require('../../utils/AppError')
 const { generateDailyCode } = require('../../utils/codeGenerator')
-const { getCustomerCreditUsed } = require('../../utils/creditExposure')
+const { getSaleCreditExposure } = require('../../utils/creditExposure')
 const { getNetOrderAmount } = require('../sale/sale.contracts')
 const { assertStatusAction } = require('../../constants/documentStatusRules')
 const { compareAndSetStatus } = require('../../utils/statusTransition')
@@ -73,8 +73,9 @@ async function create({ saleOrderId, reason, expiresAt }, operator, scopeWarehou
     if (inProgress) throw new AppError(`该销售单已有${Number(inProgress.status)===1?'草稿':'待审批'}申请 ${inProgress.override_no}，请先查看或处理该申请`,409,'CREDIT_OVERRIDE_DUPLICATE')
 
     // 快照信用口径（占库校验同款：未清应收 + 在途敞口）。本单尚为草稿(1)不占用信用。
-    const used = await getCustomerCreditUsed(conn, Number(order.customer_id), { excludeSaleOrderId: order.id })
-    const thisAmount = getNetOrderAmount(order.total_amount, order.discount_amount)
+    const { used, thisAmount } = await getSaleCreditExposure(
+      conn, Number(order.customer_id), order.id, getNetOrderAmount(order.total_amount, order.discount_amount),
+    )
     const limit = Number(customer.credit_limit)
     const overAmount = Math.max(0, Math.round((used + thisAmount - limit) * 100) / 100)
     if (overAmount <= 0) {

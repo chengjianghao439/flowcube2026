@@ -1,4 +1,4 @@
-// ESLint 9 flat config（backend 是 CommonJS，所以这里用 require/module.exports）
+// ESLint flat config（版本见 backend/package.json 和锁文件，本包用 CommonJS）
 //
 // 之前 package.json 里写着 "lint": "eslint src/"，但 eslint 根本没装、也没有配置文件，
 // 这条命令一直是必失败的。2026-07-27 补齐。

@@ -1,16 +1,37 @@
 // @vitest-environment jsdom
+import { stubFinanceStorage } from '@/test/financeStorage'
 import { act } from 'react'
+import { createHash, randomUUID } from 'node:crypto'
 import { createRoot } from 'react-dom/client'
-import { afterEach, expect, it, vi } from 'vitest'
+import { useAuthStore } from '@/store/authStore'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { SettleReceiptDialog } from './SettleReceiptDialog'
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
 
+beforeEach(() => {
+  localStorage.clear()
+  useAuthStore.setState({ user: { id: 31, roleId: 5, permissions: ['payment.execute'] } as never })
+  stubFinanceStorage()
+  vi.stubGlobal('crypto', { randomUUID, subtle: {
+    digest: async (_algorithm: string, input: Uint8Array) => Uint8Array.from(createHash('sha256').update(input).digest()).buffer,
+  } })
+})
+afterEach(() => {
+  vi.unstubAllGlobals()
+  localStorage.clear()
+  useAuthStore.setState({ user: null })
+})
+
 const fixture = vi.hoisted(() => ({
   /** 回执查询实际收到的 (requestKey, action)——本文件断言的就是这里的 action */
   statusCalls: [] as Array<{ key: string; action: string }>,
   settleCalls: [] as Array<{ id: number; requestKey: string }>,
+  createCalls: [] as Array<{ amount: number; requestKey: string }>,
+  deferConfirm: false,
+  confirm: null as null | (() => void),
+  allowed: true,
   receiptStatus: 'success' as 'pending' | 'success' | 'failed' | 'not_found',
   /** 非 null 时提交抛该错误（模拟超时/断网这类「结果未确认」） */
   failWith: null as unknown,
@@ -34,14 +55,17 @@ vi.mock('@/components/shared/AppDialog', () => ({
 }))
 vi.mock('@/components/finder/CustomerFinder', () => ({ CustomerFinder: () => null }))
 vi.mock('@/components/finder/SupplierFinder', () => ({ SupplierFinder: () => null }))
-vi.mock('@/hooks/usePermission', () => ({ usePermission: () => ({ can: () => true }) }))
+vi.mock('@/hooks/usePermission', () => ({ usePermission: () => ({ can: () => fixture.allowed }) }))
 vi.mock('@/hooks/useActiveWorkspaceTab', () => ({ useActiveWorkspaceTab: () => true }))
 vi.mock('@/components/shared/DatePicker', () => ({ DatePicker: ({ value }: { value: string }) => <input value={value} readOnly /> }))
 vi.mock('@/lib/toast', () => ({
   toast: { success: (m: string) => fixture.toasts.push(m), error: vi.fn(), warning: vi.fn() },
 }))
 // 继续核销不动账户、不弹余额确认；这里仍兜底直接执行，避免测试卡在确认框
-vi.mock('@/lib/confirm', () => ({ confirmAction: ({ onConfirm }: { onConfirm?: () => void }) => onConfirm?.() }))
+vi.mock('@/lib/confirm', () => ({ confirmAction: ({ onConfirm }: { onConfirm: () => void }) => {
+  if (fixture.deferConfirm) fixture.confirm = onConfirm
+  else onConfirm()
+} }))
 vi.mock('@/components/ui/select', () => {
   const SelectItem = (_props: { value: string; children?: React.ReactNode }) => null
   ;(SelectItem as unknown as { __isSelectItem?: boolean }).__isSelectItem = true
@@ -78,17 +102,27 @@ vi.mock('@/api/finance', () => ({
 vi.mock('@/api/payments', () => ({
   getPaymentsApi: fixture.payments,
   getStatementsApi: fixture.statements,
-  createReceiptApi: async () => ({ id: 1, receiptNo: 'PY-NEW', settledAmount: 0, balance: 0 }),
+  createReceiptApi: async ({ amount }: { amount: number }, requestKey: string) => {
+    fixture.createCalls.push({ amount, requestKey })
+    if (fixture.failWith) throw fixture.failWith
+    return { id: 1, receiptNo: 'PY-NEW', amount, settledAmount: 0, balance: amount }
+  },
   settleReceiptApi: async (id: number, _alloc: unknown, requestKey: string) => {
     fixture.settleCalls.push({ id, requestKey })
     if (fixture.failWith) throw fixture.failWith
-    return { id, receiptNo: 'PY20260929077', settledAmount: 0, balance: 0 }
+    return { id, receiptNo: 'PY202609290' + id, settledAmount: 20, balance: 10 }
   },
 }))
 vi.mock('@/api/operation-requests', () => ({
   getOperationRequestStatusApi: async (key: string, action: string) => {
     fixture.statusCalls.push({ key, action })
-    const payload = { status: fixture.receiptStatus, data: null, message: '来自回执查询' }
+    const create = action === 'payment.receipt.create'
+    const id = create ? 1 : Number(action.split('.').at(-1))
+    const data = create
+      ? { id, receiptNo: 'PY-NEW', amount: fixture.createCalls.at(-1)?.amount, settledAmount: 0, balance: 20 }
+      : { id, receiptNo: 'PY202609290' + id, settledAmount: 20, balance: 10 }
+    const payload = { status: fixture.receiptStatus, data: fixture.receiptStatus === 'success' ? data : null,
+      resourceType: 'payment_receipt', resourceId: id, message: '来自回执查询' }
     if (fixture.deferStatus) {
       return await new Promise(res => { fixture.statusResolver = () => res(payload) })
     }
@@ -162,6 +196,106 @@ afterEach(() => {
   fixture.toasts.length = 0; closeCount = 0
   fixture.receiptStatus = 'success'; fixture.failWith = null
   fixture.deferStatus = false; fixture.statusResolver = null
+  fixture.createCalls.length = 0
+  fixture.deferConfirm = false; fixture.confirm = null; fixture.allowed = true
+})
+
+const lost = { code: 'NETWORK_ERROR' }
+async function submitAllocation(host: HTMLElement, failure: unknown) {
+  fixture.failWith = failure
+  await act(async () => button(host, '确认核销').click())
+}
+
+it('A、B 两单都丢响应后，切回 A 先查 A，B 的权限拒绝不清 A，核清 A 后 B 保留原键', async () => {
+  const { host, root, rerender } = await mount(RECEIPT_A)
+  try {
+    await allocateFull(host)
+    await submitAllocation(host, lost)
+    await rerender(RECEIPT_B)
+    await allocateFull(host)
+    await submitAllocation(host, lost)
+    await submitAllocation(host, { status: 403 })
+    const [a, b] = fixture.settleCalls
+    await rerender(RECEIPT_A)
+    expect(host.textContent).toContain('没有收到')
+    await act(async () => button(host, '查询上次结果').click())
+    expect(fixture.statusCalls[0]).toEqual({ action: 'payment.receipt.settle.77', key: a.requestKey })
+    await rerender(RECEIPT_B)
+    expect(host.textContent).toContain('没有收到')
+    await allocateFull(host)
+    await submitAllocation(host, null)
+    expect(fixture.settleCalls).toEqual([a, b, b, b])
+  } finally { await act(async () => root.unmount()) }
+})
+
+it('同一汇款单在途查到失败也不能丢后续重试，核销金额改动不得按旧键提交', async () => {
+  const { host, root } = await mount(RECEIPT_A)
+  try {
+    await allocateFull(host)
+    await submitAllocation(host, lost)
+    const [first] = fixture.settleCalls
+    fixture.deferStatus = true
+    fixture.receiptStatus = 'failed'
+    await act(async () => button(host, '查询上次结果').click())
+    await submitAllocation(host, { status: 409 })
+    await act(async () => { fixture.statusResolver!(); await Promise.resolve() })
+    await setField(allocInput(host), '15')
+    await submitAllocation(host, null)
+    expect(fixture.settleCalls).toEqual([first, first])
+    expect(host.textContent).toContain('没有收到')
+    await setField(allocInput(host), '20.00')
+    await submitAllocation(host, null)
+    expect(fixture.settleCalls).toEqual([first, first, first])
+  } finally { await act(async () => root.unmount()) }
+})
+
+async function fillNewReceipt(host: HTMLElement) {
+  await setField(field(host, '输入供应商名称'), '验收测试供应商')
+  await setField(host.querySelector<HTMLInputElement>('input[id$="-amount"]')!, '20')
+  await act(async () => {
+    const select = Array.from(host.querySelectorAll('select')).find(s => s.querySelector('option[value="1"]'))!
+    select.value = '1'
+    select.dispatchEvent(new Event('change', { bubbles: true }))
+  })
+}
+
+it('新建汇款断线后重试被拒，改金额不能再建另一张，原正文仍使用原键', async () => {
+  const { host, root } = await mount(null)
+  try {
+    await fillNewReceipt(host)
+    const submit = async (failure: unknown) => {
+      fixture.failWith = failure
+      await act(async () => button(host, '仅登记不核销').click())
+    }
+    await submit(lost)
+    await submit({ status: 403 })
+    const [original] = fixture.createCalls
+    expect(original.amount).toBe(20)
+    await setField(host.querySelector<HTMLInputElement>('input[id$="-amount"]')!, '30')
+    await submit(null)
+    expect(fixture.createCalls).toEqual([original, original])
+    await setField(host.querySelector<HTMLInputElement>('input[id$="-amount"]')!, '20.00')
+    await submit(null)
+    expect(fixture.createCalls).toEqual([original, original, original])
+  } finally { await act(async () => root.unmount()) }
+})
+
+it.each([true, false])('透支确认挂起后切换汇款单，只在仍获权时处理原新建单一次，授权为 %s', async allowed => {
+  fixture.deferConfirm = true
+  const { host, root, rerender } = await mount(null)
+  try {
+    await fillNewReceipt(host)
+    await act(async () => button(host, '仅登记不核销').click())
+    expect(fixture.confirm).toBeTypeOf('function')
+    fixture.allowed = allowed
+    await rerender(RECEIPT_B)
+    await allocateFull(host)
+    await act(async () => { fixture.confirm!(); fixture.confirm!() })
+    expect(fixture.settleCalls).toHaveLength(0)
+    expect(fixture.createCalls.map(c => c.amount)).toEqual(allowed ? [20] : [])
+    expect(closeCount).toBe(0)
+    expect(allocInput(host).value).toBe('20.00')
+  } finally { await act(async () => root.unmount()) }
 })
 
 it.each(['empty', 'error'])('资金账户查询 %s 时显示相应原因并阻止登记', async state => {
@@ -200,7 +334,11 @@ it('候选请求失败可重试，待确认的应付说明为尚无符合条件�
   try {
     await vi.waitFor(() => expect(host.textContent).toContain('待核销明细读取失败'))
     expect(host.textContent).not.toContain('当前没有符合条件')
-    await act(async () => button(host, '重试').click())
+    await act(async () => {
+      button(host, '重试').click()
+      // 与首次挂载一致，等待 React Query 发送异步更新，再读取实际 DOM。
+      await new Promise(resolve => setTimeout(resolve, 0))
+    })
     await vi.waitFor(() => expect(host.textContent).toContain('待确认账款请先确认结算'))
     expect(host.textContent).not.toContain('AP-待确认')
   } finally {

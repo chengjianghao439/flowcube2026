@@ -9,7 +9,7 @@
  *
  * 页面模拟关键操作钩子，封箱与补打使用真实回执查询逻辑。另有恢复测试覆盖钩子本身。
  */
-import { act, useState } from 'react'
+import { act, useState, type ComponentProps } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
@@ -48,6 +48,7 @@ const st = vi.hoisted(() => ({
   pendingRecords: [] as PackFixture[],
   feedback: [] as { kind: string; text: string }[],
   scannerDisabled: false,
+  renderScanner: false,
   scannerOnScan: null as null | ((code: string) => void),
   onConfirmed: null as null | ((d: unknown, c: { recovered: boolean }) => Promise<void>),
   /** 任务状态：C4 要证明页面**不拿它**判「本次完成打包」 */
@@ -227,13 +228,16 @@ vi.mock('@/api/operation-requests', () => ({
     return st.opStatus ?? { status: 'success', data: { addedQty: 20, qty: 60, unit: '个' }, resourceId: 8 }
   },
 }))
-vi.mock('@/components/pda/PdaScanner', () => ({
-  default: (props: { disabled?: boolean; onScan?: (code: string) => void }) => {
-    st.scannerDisabled = props.disabled ?? false
-    st.scannerOnScan = props.onScan ?? null
-    return null
-  },
-}))
+vi.mock('@/components/pda/PdaScanner', async importOriginal => {
+  const { default: Scanner } = await importOriginal<typeof import('@/components/pda/PdaScanner')>()
+  return {
+    default: (props: ComponentProps<typeof Scanner>) => {
+      st.scannerDisabled = props.disabled ?? false
+      st.scannerOnScan = props.onScan
+      return st.renderScanner ? <Scanner {...props} /> : null
+    },
+  }
+})
 
 import { useAuthStore } from '@/store/authStore'
 import PdaPackPage from './pack'
@@ -280,6 +284,7 @@ beforeEach(() => {
   st.pendingRecords = []
   st.feedback = []
   st.scannerDisabled = false
+  st.renderScanner = false
   st.scannerOnScan = null
   st.onConfirmed = null
   st.taskStatus = 5
@@ -953,6 +958,19 @@ test.each([
   expect(container.textContent).not.toMatch(/no printer available|label render failed|print client went offline/)
 })
 
+test('已分配箱贴超时先提示现场核对，不能误报未分配打印机', async () => {
+  st.customPackages = [{
+    id: 8, barcode: 'L000008', status: 2, items: [],
+    printStatus: { key: 'timeout', label: '超时待确认', errorMessage: 'no printer available' },
+  }]
+  mount()
+  await flush()
+  await showDoneBox('L000008')
+  expect(container.textContent).toContain('打印回报超时，结果未确认')
+  expect(container.textContent).toContain('核对工作站队列和现场纸张')
+  expect(container.textContent).not.toMatch(/没有可用的打印机|no printer available/)
+})
+
 test('双页签装箱页：无进行中箱且有未装明细时自动新建一箱，并同时展示已装/未装明细', async () => {
   st.customPackages = []
   st.customTaskItems = [
@@ -1062,4 +1080,41 @@ test('已装箱页可点进完成箱查看明细、扫码补装、删除明细�
   await act(async () => { st.scannerOnScan!('I000012') })
   await flush()
   expect(st.addCalls).toContainEqual({ pkgId: 10, payload: { labelBarcode: 'I000012' } })
+})
+
+test.each(['I000077', 'P000005'])('同事封箱并打开新箱后，旧手输 %s 不自动转入新箱', async code => {
+  st.renderScanner = true
+  st.customTaskItems = [{ id: 1, productId: 101, productCode: 'P000005', productName: '测试商品', unit: '箱', requiredQty: 4, checkedQty: 4 }]
+  const item = { id: 2, productId: 101, productCode: 'P000005', productName: '测试商品', unit: '箱', qty: 1 }
+  const old = { id: 8, barcode: 'L000008', status: 1, items: [item] }
+  st.customPackages = [old]
+  mount()
+  await flush()
+  const button = (text: string) => [...container.querySelectorAll('button')].find(node => node.textContent === text)
+  await act(async () => { button('手动输入')!.click() })
+  const input = container.querySelector<HTMLInputElement>('[data-scanner-manual]')!
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, code)
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  const refresh = async () => {
+    await act(async () => { await client.refetchQueries({ queryKey: ['pda-packages', 42] }) })
+    await flush()
+  }
+  st.customPackages = [{ ...old, items: [{ ...item, qty: 2 }] }]
+  await refresh()
+  expect(input.isConnected).toBe(true)
+  expect(input.value).toBe(code)
+  st.customPackages = [{ ...old, status: 2, items: [{ ...item, qty: 2 }] }, { id: 9, barcode: 'L000009', status: 1, items: [] }]
+  await refresh()
+  await act(async () => { button('确认')?.click() })
+  expect(st.addCalls).toEqual([])
+  expect(container.querySelector('[data-scanner-manual]')).toBeNull()
+  expect(container.textContent).toContain('扫码装入 L000009')
+  expect(st.feedback).toContainEqual({ kind: 'warn', text: expect.stringMatching(/箱.*重新扫/) })
+  await act(async () => {
+    for (const key of [...code, 'Enter']) document.body.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true }))
+  })
+  await flush()
+  expect(st.addCalls).toEqual([{ pkgId: 9, payload: code === 'I000077' ? { labelBarcode: code } : { productCode: code, qty: 1 } }])
 })

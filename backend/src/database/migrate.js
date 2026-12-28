@@ -181,6 +181,24 @@ function createMigrationConnection() {
   })
 }
 
+// 保留 359 的 SQL 原文，补查普通等号会忽略、扩宽时会被覆盖的注释差异。
+async function checkInventoryRemarkComments(conn) {
+  const [[row]] = await conn.query(`
+    SELECT COUNT(*) AS lossyComments
+      FROM information_schema.COLUMNS
+     WHERE TABLE_SCHEMA = DATABASE() AND COLUMN_NAME = 'remark' AND DATA_TYPE = 'varchar'
+       AND ((TABLE_NAME = 'inventory_containers' AND CHARACTER_MAXIMUM_LENGTH = 200
+             AND COLUMN_COMMENT = '' AND OCTET_LENGTH(COLUMN_COMMENT) <> 0)
+         OR (TABLE_NAME = 'inventory_logs' AND CHARACTER_MAXIMUM_LENGTH = 500
+             AND COLUMN_COMMENT = '备注' AND CAST(COLUMN_COMMENT AS BINARY) <> CAST('备注' AS BINARY)))
+  `)
+  if (![0, '0'].includes(row?.lossyComments)) {
+    throw Object.assign(new Error('迁移 359 无法确认库存备注列注释完全一致，请核对原始列定义。'), {
+      code: 'MIGRATION_PREFLIGHT_FAILED',
+    })
+  }
+}
+
 async function migrateDatabase(conn, files, through, ownsConnection) {
   // 先确保迁移记录表存在
   await conn.query(`
@@ -232,6 +250,7 @@ async function migrateDatabase(conn, files, through, ownsConnection) {
       'SELECT id FROM db_migrations WHERE filename=?', [file]
     )
     if (existing) continue
+    if (file === '359_container_merge_remark_capacity.sql') await checkInventoryRemarkComments(conn)
 
     const sql = fs.readFileSync(path.join(__dirname, file), 'utf8')
     // 逐条执行：整文件当一条多语句发送时，非末条 CREATE TRIGGER 的函数体会把

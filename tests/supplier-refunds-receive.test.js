@@ -16,6 +16,89 @@ async function receive(f,options={}) {
 function funds(f){return f.data.finance_account_transactions.filter(row=>row.biz_type===6)}
 function receivedAck(f){return {id:61,refundNo:f.data.supplier_refund_orders[0].refund_no,status:3,fundTransactionId:71,amount:'4.0000',message:'回款已登记'}}
 
+function returned(d){
+  d.purchase_returns[0].status=3
+  Object.assign(d.payment_records[0],{paid_amount:'30.0000',total_amount:'24.0000',balance:'0.0000',status:3})
+  d.payment_entries[0].amount=d.finance_account_transactions[0].amount='30.0000'
+  d.party_ledger_events.push({type:1,party_id:4,order_id:10,record_id:31,document_no:'PR11',event_type:'RETURN',delta:'-6.0000'})
+}
+function converted(d,amount,paid){
+  d.payment_entries.push({id:22,record_id:31,amount:'-'+amount,method:'excess_to_advance'})
+  d.payment_records[0].paid_amount=paid
+}
+async function secondInstallment(f){
+  const service=f.module('service'),raw=input(4)
+  raw.amount=raw.allocations[0].amount='2.0000'
+  const {id}=await service.create(raw,f.options)
+  await service.confirm(id,{operationUuid:uuid(5)},f.options)
+  return ()=>service.receive(id,{operationUuid:uuid(6)},f.options)
+}
+test('已付 30 退 6 分两次收到 4 和 2，余额始终为零，重复回执不重复收款',async()=>{
+  const f=await prepared({mutate:returned})
+  const first=await receive(f)
+  assert.deepEqual(copy(first),receivedAck(f))
+  assert.equal(f.data.payment_records[0].paid_amount,'26.0000')
+  assert.equal(f.data.payment_records[0].balance,'0.0000')
+  assert.equal(f.data.payment_records[0].status,3)
+  const receiveRest=await secondInstallment(f)
+  await receiveRest()
+  assert.deepEqual(copy(await receive(f)),copy(first))
+  assert.equal(f.data.payment_records[0].paid_amount,'24.0000')
+  assert.equal(f.data.payment_records[0].balance,'0.0000')
+  assert.equal(f.data.finance_accounts[1].current_balance,'6.0000')
+  assert.equal(funds(f).length,2)
+  assert.equal(f.data.party_ledger_events.filter(r=>r.event_type==='SUPPLIER_REFUND_IN').length,2)
+  assert.equal(f.data.payment_entries.length,1)
+})
+for(const defect of ['unexecuted','unproven','otherRecord','wrongAmount','multiple','negativeBalance','positiveBalance','missingCredit','status','converted','apOwner','creditOwner']){
+  test('异常或已转预付的应付信用余额拒绝分次回款 '+defect,async()=>{
+    const f=await prepared({mutate:returned}),d=f.data
+    if(defect==='unexecuted')d.purchase_returns[0].status=2
+    if(defect==='unproven')d.party_ledger_events=[]
+    if(defect==='otherRecord')d.party_ledger_events[0].record_id++
+    if(defect==='apOwner')d.payment_records[0].party_id=5
+    if(defect==='creditOwner')d.party_ledger_events[0].party_id=5
+    if(defect==='wrongAmount')d.party_ledger_events[0].delta='-6.0100'
+    if(defect==='multiple')d.party_ledger_events.push(copy(d.party_ledger_events[0]))
+    if(defect==='negativeBalance')Object.assign(d.payment_records[0],{balance:'-0.0100',paid_amount:'28.0000'})
+    if(defect==='positiveBalance')d.payment_records[0].balance='0.0100'
+    if(defect==='missingCredit')d.payment_records[0].total_amount='23.9900'
+    if(defect==='status')d.payment_records[0].status=2
+    if(defect==='converted')converted(d,'6.0000','24.0000')
+    const before=f.snapshot()
+    await assert.rejects(receive(f),e=>e.code==='SUPPLIER_REFUND_BUDGET_EXCEEDED')
+    assert.deepEqual(f.data,before)
+  })
+}
+test('先收 4 后将余款 2 转预付，已确认的第二笔拒收且不影响第一笔回执',async()=>{
+  const f=await prepared({mutate:returned}),first=await receive(f)
+  const receiveRest=await secondInstallment(f)
+  converted(f.data,'2.0000','24.0000')
+  const before=f.snapshot()
+  await assert.rejects(receiveRest(),e=>e.code==='SUPPLIER_REFUND_BUDGET_EXCEEDED')
+  assert.deepEqual(copy(await receive(f)),copy(first))
+  assert.deepEqual(f.data,before)
+})
+test('先转预付 2 可收其余 4，不能再次收 2',async()=>{
+  const f=await prepared({mutate:returned})
+  converted(f.data,'2.0000','28.0000')
+  await receive(f)
+  const receiveRest=await secondInstallment(f)
+  const before=f.snapshot()
+  await assert.rejects(receiveRest(),e=>e.code==='SUPPLIER_REFUND_BUDGET_EXCEEDED')
+  assert.deepEqual(f.data,before)
+})
+test('多张已执行退货共用同笔应付，分别核实往来冲减和已收预算',async()=>{
+  const f=await prepared({mutate:returned}),d=f.data
+  d.purchase_returns.push({...d.purchase_returns[0],id:12,return_no:'PR12',total_amount:'3.0000'})
+  d.party_ledger_events.push({...d.party_ledger_events[0],document_no:'PR12',delta:'-3.0000'})
+  d.payment_records[0].total_amount='21.0000'
+  converted(d,'3.0000','27.0000')
+  await receive(f)
+  assert.equal(f.data.payment_records[0].balance,'0.0000')
+  assert.equal(f.data.payment_records[0].paid_amount,'23.0000')
+})
+
 test('F2 actual wrapper writes one IN, AP paid, ledger, event and permanent identical ACK',async()=>{
   const f=await prepared(),before=f.snapshot(),result=await receive(f)
   assert.deepEqual(copy(result),receivedAck(f))

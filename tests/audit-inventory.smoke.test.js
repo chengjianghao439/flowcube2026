@@ -102,6 +102,56 @@ async function main() {
   }
   const tests = []
   const test = (name, run, isolation = 'REPEATABLE READ') => tests.push({ name, run, isolation })
+  test('首次上架仅建立一次库存维度，后续上架先锁已有行，再锁条码、汇总及原行回写', async f => {
+    const first = await f.container(7, ce.CONTAINER_STATUS.PENDING_PUTAWAY)
+    const second = await f.container(3, ce.CONTAINER_STATUS.PENDING_PUTAWAY)
+    const steps = []
+    const traced = { query(sql, params) {
+      if (/INSERT INTO inventory_stock/i.test(sql)) steps.push('insert')
+      if (/SELECT quantity FROM inventory_stock.*FOR UPDATE/i.test(sql)) steps.push('lock')
+      if (/FROM inventory_containers WHERE id=\?.*FOR UPDATE/i.test(sql)) steps.push('container')
+      if (/SUM\(remaining_qty\)/i.test(sql)) {
+        assert.match(sql, /product_id=\? AND warehouse_id=\? AND status=1 AND deleted_at IS NULL\s+FOR UPDATE/i)
+        assert.deepEqual(params, [f.productId, wh])
+        steps.push('sum')
+      }
+      if (/^UPDATE inventory_stock SET quantity/i.test(sql)) {
+        assert.deepEqual(params.slice(1), [f.productId, wh])
+        steps.push('update')
+      }
+      return conn.query(sql, params)
+    } }
+    assert.equal(await ce.promotePendingContainerToActive(traced, first, f.productId, wh), 7)
+    assert.deepEqual(steps, ['insert', 'lock', 'container', 'sum', 'update'])
+    steps.length = 0
+    await f.reserve(await f.sale(2), 2)
+    assert.equal(await ce.promotePendingContainerToActive(traced, second, f.productId, wh), 10)
+    assert.deepEqual(steps, ['lock', 'container', 'sum', 'update'])
+    const [[stock]] = await conn.query('SELECT quantity, reserved FROM inventory_stock WHERE product_id=? AND warehouse_id=?', [f.productId, wh])
+    assert.deepEqual([Number(stock.quantity), Number(stock.reserved)], [10, 2])
+  })
+  test('已锁库存同步不能错用连接或维度，也不能吞掉原行消失，同量重算允许影响零行', async f => {
+    // 无前置维度锁的校准入口仍能首次建行。
+    assert.equal(await ce.syncStockFromContainers(conn, f.productId, wh), 0)
+    let rereads = 0
+    const traced = { async query(sql, params) {
+      const result = await conn.query(sql, params)
+      if (/^UPDATE inventory_stock SET quantity/i.test(sql)) result[0].affectedRows = 0
+      if (/SELECT quantity FROM inventory_stock.*FOR UPDATE/i.test(sql)) rereads++
+      return result
+    } }
+    const held = await ce.lockStockDimension(traced, f.productId, wh)
+    rereads = 0
+    assert.equal(await ce.syncStockFromContainers(traced, f.productId, wh, held), 0)
+    assert.equal(rereads, 1)
+    for (const args of [[conn, f.productId, wh], [traced, f.productId + 1, wh], [traced, f.productId, wh + 1]]) {
+      await assert.rejects(ce.syncStockFromContainers(...args, held), { code: 'STOCK_DIMENSION_CHANGED' })
+    }
+    await conn.query('DELETE FROM inventory_stock WHERE product_id=? AND warehouse_id=?', [f.productId, wh])
+    await assert.rejects(ce.syncStockFromContainers(traced, f.productId, wh, held), { code: 'STOCK_DIMENSION_CHANGED' })
+    const [[missing]] = await conn.query('SELECT COUNT(*) n FROM inventory_stock WHERE product_id=? AND warehouse_id=?', [f.productId, wh])
+    assert.equal(missing.n, 0)
+  })
   for (const [passed, rejected] of [[1, 1], [5, 0], [0, 5], [0.1, 0.2]]) {
     test(`F01 部分质检 ${passed}/${rejected} 保留未检量并可继续`, async f => {
       const taskId = await insert(`INSERT INTO return_tasks (task_no,return_type,return_id,return_no,warehouse_id,warehouse_name,status)
@@ -128,6 +178,60 @@ async function main() {
       VALUES (?,?,?,'库存回归','个',10)`, [taskId, f.productId, f.code])
     return taskId
   }
+  test('退货收货按整批箱数和总量提示重复，不拼接相邻批次或把单箱当成整批', async f => {
+    const taskId = await returnFixture(f)
+    const receive = (quantities, extra = {}) => rt.receive(conn, taskId, {
+      pdaWarehouseId: wh, productId: f.productId, packages: quantities.map(qty => ({ qty })), ...extra,
+    })
+    const operation = { requestKey: unique('RC'), userId: 1 }
+    const first = await receive([0.1, 0.2], operation)
+    assert.deepEqual(await receive([0.1, 0.2], operation), first, '同键回放')
+    await assert.rejects(receive([0.15, 0.15]), { code: 'DUPLICATE_SCAN_CONFIRM_REQUIRED' })
+    assert.equal((await receive([0.3])).receivedQty, 0.3, '同总量、不同箱数')
+    assert.equal((await receive([0.2])).receivedQty, 0.2, '上批其中一箱的数量不能当作整批')
+    assert.equal((await receive([0.2, 0.3])).receivedQty, 0.5, '两次单箱收货不能拼成一个双箱批次')
+    await assert.rejects(receive([0.3]), { code: 'DUPLICATE_SCAN_CONFIRM_REQUIRED' })
+    await assert.rejects(receive([0.15, 0.15]), { code: 'DUPLICATE_SCAN_CONFIRM_REQUIRED' })
+    await receive([0.3], { confirmDuplicate: true })
+    const [[item]] = await conn.query('SELECT received_qty FROM return_task_items WHERE task_id=?', [taskId])
+    assert.equal(Number(item.received_qty), 1.6)
+    const [[boxes]] = await conn.query("SELECT COUNT(*) n FROM inventory_containers WHERE source_ref_type='sale_return' AND source_ref_id=?", [taskId])
+    assert.equal(Number(boxes.n), 7)
+  })
+  test('退货质检同一商品多次提交按每批合格与不合格分布、箱数判断重复', async f => {
+    const taskId = await returnFixture(f)
+    const item = { pdaWarehouseId: wh, productId: f.productId }
+    await rt.receive(conn, taskId, { ...item, qty: 10 })
+    const check = (passed, rejectedQty, extra = {}) => rt.check(conn, taskId, {
+      ...item, passedPackages: passed.map(qty => ({ qty })), rejectedQty, ...extra,
+    })
+    await check([1], 1)
+    await assert.rejects(check([1], 1), { code: 'DUPLICATE_SCAN_CONFIRM_REQUIRED' })
+    await check([2], 0)
+    await check([0.5, 0.5], 1)
+    await assert.rejects(check([1], 1), { code: 'DUPLICATE_SCAN_CONFIRM_REQUIRED' })
+    await assert.rejects(check([0.4, 0.6], 1), { code: 'DUPLICATE_SCAN_CONFIRM_REQUIRED' })
+    await check([1], 1, { confirmDuplicate: true })
+    const [[result]] = await conn.query('SELECT checked_qty, rejected_qty FROM return_task_items WHERE task_id=?', [taskId])
+    assert.deepEqual([Number(result.checked_qty), Number(result.rejected_qty)], [8, 3])
+  })
+  test('无批次事件的旧收货和旧质检仍防重复，超过 30 秒正常放行', async f => {
+    for (const quality of [false, true]) {
+      const taskId = await returnFixture(f)
+      const item = { pdaWarehouseId: wh, productId: f.productId }
+      const source = { sourceRefType: 'sale_return', sourceRefId: taskId }
+      await conn.query('UPDATE return_tasks SET status=? WHERE id=?', [quality ? 3 : 2, taskId])
+      await conn.query('UPDATE return_task_items SET received_qty=?, checked_qty=? WHERE task_id=?', [quality ? 10 : 2, quality ? 2 : 0, taskId])
+      if (quality) await f.container(8, ce.CONTAINER_STATUS.PENDING_QA, source)
+      const previous = await f.container(2, quality ? ce.CONTAINER_STATUS.PENDING_PUTAWAY : ce.CONTAINER_STATUS.PENDING_QA, source)
+      const submit = qty => quality ? rt.check(conn, taskId, { ...item, passedQty: qty }) : rt.receive(conn, taskId, { ...item, qty })
+      await assert.rejects(submit(2), { code: 'DUPLICATE_SCAN_CONFIRM_REQUIRED' })
+      await submit(1)
+      await assert.rejects(submit(2), { code: 'DUPLICATE_SCAN_CONFIRM_REQUIRED' })
+      await conn.query('UPDATE inventory_containers SET created_at=DATE_SUB(NOW(), INTERVAL 31 SECOND) WHERE id=?', [previous])
+      await submit(2)
+    }
+  })
   async function labelPrinter() {
     const code = unique('PR')
     await require('./helpers/printClientIdentity').provisionTestPrintClient(conn, { clientId: code, warehouseId: wh })
@@ -165,6 +269,50 @@ async function main() {
     const [[count]] = await conn.query('SELECT COUNT(*) AS n FROM print_jobs WHERE warehouse_id=?', [wh])
     assert.equal(Number(count.n), 2)
   })
+  for (const version of ['current', 'legacy', 'legacy-with-id']) {
+    test(`销退收货、质检和上架原键核对原分箱、拒收和库位（${version}）`, async f => {
+      const taskId = await returnFixture(f)
+      const access = { pdaWarehouseId: wh, userId: 1 }
+      const item = { ...access, productId: f.productId }
+      const receive = { ...item, requestKey: unique('RET'), qty: 10 }
+      const qa = { ...item, requestKey: unique('QC'), passedPackages: [{ qty: 3 }, { qty: 5 }], rejectedQty: 2 }
+      const received = await rt.receive(conn, taskId, receive)
+      const checked = await rt.check(conn, taskId, qa)
+      const locationId = await insert('INSERT INTO warehouse_locations (warehouse_id,code,status) VALUES (?,?,1)', [wh, unique('L')])
+      const put = { ...access, requestKey: unique('PUT'), containerId: checked.containers[0].containerId, locationId,
+        deviatedFromSuggestion: true, suggestedLocationCode: 'R-02' }
+      const placed = await rt.putaway(conn, taskId, put)
+      const keys = [receive.requestKey, qa.requestKey, put.requestKey]
+      const [receipts] = await conn.query('SELECT request_fingerprint FROM operation_requests WHERE request_key IN (?)', [keys])
+      assert.equal(receipts.length, 3)
+      if (version === 'current') {
+        assert.ok(receipts.every(r => r.request_fingerprint))
+      } else {
+        await conn.query('UPDATE operation_requests SET request_fingerprint=NULL WHERE request_key IN (?)', [keys])
+        if (version === 'legacy') {
+          await conn.query("UPDATE operation_requests SET action=SUBSTRING_INDEX(action, '.', 2) WHERE request_key IN (?)", [keys])
+        }
+      }
+      const conflict = { statusCode: 409, code: 'REQUEST_BODY_CONFLICT' }
+      assert.deepEqual(await rt.receive(conn, taskId, { ...receive, qty: null, packages: [{ qty: 10 }] }), received)
+      await assert.rejects(rt.receive(conn, taskId, { ...receive, qty: 9 }), conflict)
+      await assert.rejects(rt.receive(conn, taskId, { ...receive, productId: f.productId + 1 }), conflict)
+      assert.deepEqual(await rt.check(conn, taskId, { ...qa, passedQty: 8, confirmDuplicate: true }), checked)
+      for (const change of [{ passedPackages: [...qa.passedPackages].reverse() }, { rejectedQty: 0 },
+        { passedQty: 7 }, { passedPackages: [{ qty: 3.001 }, { qty: 5 }] }, { productId: f.productId + 1 }]) {
+        await assert.rejects(rt.check(conn, taskId, { ...qa, ...change }), conflict)
+      }
+      assert.deepEqual(await rt.putaway(conn, taskId, put), placed)
+      for (const change of [{ containerId: checked.containers[1].containerId }, { locationId: locationId + 1 },
+        { deviatedFromSuggestion: false }, { suggestedLocationCode: 'R-01' }]) {
+        await assert.rejects(rt.putaway(conn, taskId, { ...put, ...change }), conflict)
+      }
+      const [[state]] = await conn.query('SELECT received_qty, checked_qty, rejected_qty, putaway_qty FROM return_task_items WHERE task_id=?', [taskId])
+      assert.deepEqual([+state.received_qty, +state.checked_qty, +state.rejected_qty, +state.putaway_qty], [10, 10, 2, 3])
+      const [[logs]] = await conn.query("SELECT COUNT(*) n FROM inventory_logs WHERE ref_type='return_task' AND ref_id=?", [taskId])
+      assert.equal(Number(logs.n), 1)
+    })
+  }
   test('F01 暂无打印机仍完成质检，返回未入队数量及合格分箱新条码', async f => {
     await conn.query('UPDATE printers SET status=0')
     const taskId = await returnFixture(f)
@@ -442,6 +590,37 @@ async function main() {
     await conn.query('DELETE FROM product_items WHERE id=?', [f.productId])
     await conn.query('DELETE FROM inventory_warehouses WHERE id=?', [wh])
   }
+  test('改单拆分使用锁定的当前结余，拆出与拆入两条流水不能沿用上架前快照', async f => {
+    const source = await f.container(4)
+    const arrival = await f.container(7, ce.CONTAINER_STATUS.PENDING_PUTAWAY)
+    await conn.query('UPDATE inventory_containers SET locked_by_task_id=31 WHERE id=?', [source])
+    const other = await mysql.createConnection(databaseOptions)
+    try {
+      await conn.commit()
+      await other.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ')
+      await other.beginTransaction()
+      const [[old]] = await other.query('SELECT quantity FROM inventory_stock WHERE product_id=? AND warehouse_id=?', [f.productId, wh])
+      assert.equal(Number(old.quantity), 4)
+      await conn.beginTransaction()
+      assert.equal(await ce.promotePendingContainerToActive(conn, arrival, f.productId, wh), 11)
+      await conn.commit()
+
+      const target = await ce.splitTaskLockedContainerForReturn(other, { taskId: 31, containerId: source, qty: 1 })
+      const [logs] = await other.query(
+        `SELECT container_id, before_qty, quantity, after_qty FROM inventory_logs
+         WHERE product_id=? AND warehouse_id=? AND ref_type='container_split' AND ref_id=? ORDER BY id`,
+        [f.productId, wh, source],
+      )
+      assert.deepEqual(logs.map(r => [+r.container_id, +r.before_qty, +r.quantity, +r.after_qty]),
+        [[source, 11, 1, 11], [target.containerId, 11, 1, 11]])
+    } finally {
+      await other.rollback()
+      await other.end()
+      await conn.rollback()
+      await conn.query('DELETE FROM inventory_containers WHERE product_id=? AND id IN (?)', [f.productId, [source, arrival]])
+      await cleanCommittedFixture(f)
+    }
+  })
   test('F05 并发预占在旧事务快照下也不能超配', async f => {
     const a = await f.sale(6), b = await f.sale(6)
     await conn.commit()

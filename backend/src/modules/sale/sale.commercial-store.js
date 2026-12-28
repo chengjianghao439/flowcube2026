@@ -1,5 +1,6 @@
 'use strict'
 const { assertModel, assertRevision } = require('./sale.edit-baseline')
+const { sameSplitPrice } = require('./sale.shipping-quantity')
 const AppError = require('../../utils/AppError')
 const { snapshot } = require('./sale.commercial-resolver')
 const { projectCommercialCumulative } = require('./sale.commercial-money.math')
@@ -69,7 +70,15 @@ async function save(conn, orderId, revision, resolved) {
     const cases = keep.map(() => 'WHEN ? THEN ?').join(' ')
     await conn.query(`UPDATE sale_commercial_groups SET target_qty=CASE id ${cases} ELSE target_qty END,metadata_json=CASE id ${cases} ELSE metadata_json END WHERE id IN (?)`, [...keep.flatMap(g => [g.id,g.targetQty]), ...keep.flatMap(g => [g.id,JSON.stringify(g.metadata)]), keep.map(g => g.id)])
   }
-  const fresh = resolved.groups.filter(g => !g.retained)
+  // 同次转单可能换仓；只认原单稳定行号，不借用目标仓的独立成交价。
+  const convertedSource = Number(revision) === 1 ? new Map(old.map(r => ['ordinary:' + r.id, r])) : null
+  const fresh = resolved.groups.filter(g => !g.retained).map(group => {
+    if (!convertedSource || group.kind !== 'ordinary' || group.priceSource !== 'manual') return group
+    const row = convertedSource.get(group.lineKey)
+    if (row?.split_price_origin == null || Number(row.product_id) !== group.components[0].productId
+        || !sameSplitPrice(row, group.unitPrice)) return group
+    return { ...group, metadata: { ...group.metadata, splitPriceConverted: true } }
+  })
   if (fresh.length) await conn.query('INSERT INTO sale_commercial_groups (order_id,line_key,snapshot_revision,kind,warehouse_id,kit_version_id,kit_code,kit_name,original_qty,target_qty,unit_price,price_source,gross_amount,metadata_json) VALUES ?', [fresh.map(g => [orderId,g.lineKey,revision,g.kind,g.warehouseId,g.kitVersionId,g.kitCode,g.kitName,g.originalQty,g.targetQty,g.unitPrice,g.priceSource,g.grossAmount,JSON.stringify(g.metadata)])])
   const [created] = fresh.length ? await conn.query('SELECT id,line_key FROM sale_commercial_groups WHERE order_id=? AND snapshot_revision=?', [orderId,revision]) : [[]]
   const groupIds = new Map(created.map(g => [g.line_key, Number(g.id)]))

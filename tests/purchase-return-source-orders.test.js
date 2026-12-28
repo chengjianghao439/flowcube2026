@@ -101,3 +101,57 @@ test('listPurchaseSourceOrders enforces returnable-only SQL, warehouse scope, fi
     else delete require.cache[dbPath]
   }
 })
+
+function returnSelector(kind) {
+  const local = require('node:module').createRequire(routesPath)
+  const { z } = local('zod')
+  const parse = local('express/lib/utils').compileQueryParser('extended')
+  let validate
+  const router = {
+    use() {}, post() {},
+    get(route, _permission, check) { if (route === '/' + kind + '/source-orders') validate = check },
+  }
+  const dependencies = {
+    express: { Router: () => router },
+    zod: { z },
+    './returns.controller': {},
+    '../../middleware/auth': { requirePermission: () => () => {} },
+    '../../constants/permissions': { PERMISSIONS: {} },
+    '../../utils/route': { validateBody: () => () => {} },
+    '../disposal/disposal.handling.contracts': { disposalSourceSchema: z.unknown() },
+    './returns.contracts': { saleReturnSchema: z.unknown() },
+  }
+  require('node:vm').runInNewContext(fs.readFileSync(routesPath, 'utf8'), { module: {}, require(name) {
+    assert.ok(Object.hasOwn(dependencies, name), name)
+    return dependencies[name]
+  } }, { filename: routesPath })
+  assert.equal(typeof validate, 'function')
+  return raw => {
+    const req = { query: parse(raw) }
+    let status
+    const res = { status(code) { status = code; return this }, json(body) { assert.equal(body.success, false); assert.equal(body.data, null) } }
+    validate(req, res, () => { status = 200 })
+    return { status, query: req.query }
+  }
+}
+
+for (const kind of ['purchase', 'sale']) {
+  test(kind + ' 退货来源保留默认分页、正整数和原页长上限', () => {
+    const read = returnSelector(kind)
+    assert.equal(read('').status, 200)
+    const valid = read('page=2&pageSize=200&warehouseId=8')
+    assert.equal(valid.status, 200)
+    assert.equal(valid.query.page, 2)
+    assert.equal(valid.query.pageSize, 200)
+    assert.equal(valid.query.warehouseId, 8)
+    assert.equal(read('page=1.0&pageSize=5.0').status, 200)
+    assert.equal(read('pageSize=201').status, 400)
+  })
+  for (const key of ['page', 'pageSize']) {
+    test(kind + ' 退货来源 ' + key + ' 只接受单一正整数', () => {
+      const read = returnSelector(kind)
+      const rejected = ['=', '=0', '=-1', '=1.5', '=abc', '=2&' + key + '=2', '%5B%5D=2', '%5B0%5D=2']
+      assert.deepEqual(rejected.filter(suffix => read(key + suffix).status !== 400), [])
+    })
+  }
+}

@@ -1,4 +1,5 @@
 'use strict'
+require('./warehouse-work-receipt.test.js')
 const { test } = require('node:test')
 const assert = require('node:assert/strict')
 const fs = require('node:fs')
@@ -20,6 +21,56 @@ function load(file, mocks) {
 }
 function scope(pool) { return load('backend/src/utils/warehouseScope.js', { '../config/db': { pool } }) }
 function tx(query) { return { query, beginTransaction: async () => {}, commit: async () => {}, rollback: async () => {}, release() {} } }
+
+function returnReadFixture(t) {
+  const { db, pool: fixture } = require('./helpers/changeRecordsActivityScope').activityPrintFixture(t)
+  const pool = { query: (sql, params) => sql.includes('FROM return_task_items rti') ? [[]] : fixture.query(sql, params) }
+  db.function('NOW', () => '2026-12-18 12:00:00')
+  db.exec(`
+    UPDATE inventory_containers SET warehouse_id=8 WHERE id=2;
+    UPDATE print_jobs SET status=4 WHERE id IN (45,46);
+    INSERT INTO inventory_containers(id,barcode,warehouse_id,source_ref_type,source_ref_id,remaining_qty,status,deleted_at,transfer_order_id) VALUES
+      (11,'OWN',8,'sale_return',12,1,6,NULL,NULL),(12,'OTHER',9,'sale_return',12,2,6,NULL,NULL),
+      (13,'REMOVED',8,'sale_return',12,3,6,1,NULL),(14,'ON-ROUTE',8,'sale_return',12,4,4,NULL,77),
+      (15,'WAITING',8,'sale_return',12,5,4,NULL,NULL);
+    INSERT INTO print_jobs(id,warehouse_id,ref_id,ref_type,status) VALUES
+      (51,8,13,'inventory_container',4),(52,8,14,'inventory_container',4),(53,8,15,'inventory_container',4);
+  `)
+  const conn = tx(pool.query)
+  const service = load('backend/src/modules/return-tasks/return-tasks.service.js', {
+    '../../config/db': { pool: { ...pool, getConnection: async () => conn } }, '../../utils/warehouseScope': scope(pool),
+    '../../engine/containerEngine': { CONTAINER_STATUS: { REJECTED: 6, PENDING_PUTAWAY: 4 } },
+    '../../utils/codeGenerator': {}, './return-tasks.labels': {},
+    '../../utils/statusTransition': { lockStatusRow: async () => ({ id: 12, warehouse_id: 8, status: 1 }) },
+    '../../utils/operationRequest': {}, '../../utils/unitConversion': {}, '../../utils/qtyPrecision': {},
+  })
+  const controller = load('backend/src/modules/return-tasks/return-tasks.controller.js', {
+    '../../config/db': { pool }, './return-tasks.service': service, '../../utils/response': { successResponse: (_res, data) => data },
+  })
+  const detail = (warehouseIds, warehouseId) => controller.detail({ params: { id: 12 }, user: { warehouseIds }, pda: { warehouseId } }, null, e => { throw e })
+  return { detail, service, db, conn }
+}
+
+test('PDA 退货详情只按任务仓显示现存隔离箱、待上架箱和待打印任务', async t => {
+  const { detail } = returnReadFixture(t)
+  for (const ids of [[8],[8,9],null]) {
+    const result = await detail(ids, 8)
+    assert.deepEqual(Array.from(result.rejectedContainers, c => c.barcode), ['OWN'])
+    assert.deepEqual(Array.from(result.pendingPutawayContainers, c => c.barcode), ['WAITING'])
+    assert.deepEqual(Array.from(result.awaitingPrintJobIds), [45,53])
+  }
+  await assert.rejects(detail([8,9], 9), { statusCode: 403 })
+  await assert.rejects(detail([9], 8), { statusCode: 403 })
+})
+
+test('退货任务提交后沿用原账号范围回读，提交后改仓不能返回错仓任务', async t => {
+  const { service, db, conn } = returnReadFixture(t)
+  db.exec('ALTER TABLE return_tasks ADD COLUMN submitted_at; ALTER TABLE return_tasks ADD COLUMN submitted_by; ALTER TABLE return_tasks ADD COLUMN submitted_by_name')
+  const operator = { userId: 7, realName: '测试' }
+  assert.equal((await service.submit(12, operator, [8])).warehouseId, 8)
+  conn.commit = async () => db.exec('UPDATE return_tasks SET warehouse_id=9')
+  await assert.rejects(service.submit(12, operator, [8]), { statusCode: 403 })
+})
 function returns(task = { id: 1, warehouse_id: 2, status: 3 }) {
   const calls = [], pool = { query: async (sql, params) => { if(sql==='SELECT warehouse_id FROM return_tasks WHERE id=? AND deleted_at IS NULL'){calls.push('scope:peek');assert.equal(params[0],task.id);return [[{warehouse_id:task.warehouse_id}]]}calls.push({ sql, params }); return [[]] } }
   const svc = load('backend/src/modules/return-tasks/return-tasks.service.js', {

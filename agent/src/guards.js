@@ -1,6 +1,47 @@
 // 确定性安全与数值守卫：精度防线、整数分算术、新鲜度哈希、凭据脱敏与精确计算引擎。
 import { createHash } from 'node:crypto';
 
+const WAREHOUSE_KEYS = new Set([
+  'warehouseId',
+  'warehouse_id',
+  'fromWarehouseId',
+  'from_warehouse_id',
+  'toWarehouseId',
+  'to_warehouse_id',
+  'currentWarehouseId',
+  'current_warehouse_id',
+  'sourceWarehouseId',
+  'targetWarehouseId',
+]);
+
+const WAREHOUSE_LIST_KEYS = new Set(['warehouseIds', 'warehouse_ids', 'warehouseIdsSnapshot']);
+
+// 对已解析的工具结果遍历全部来源。展示会裁剪行数和文本，授权依据必须在此之前留全。
+export function extractWarehouseIdsDeep(input) {
+  const ids = new Set();
+  const seen = new Set();
+  const add = value => {
+    const id = Number(value);
+    if (Number.isSafeInteger(id) && id > 0) ids.add(id);
+  };
+  const pending = [input];
+  while (pending.length) {
+    const node = pending.pop();
+    if (!node || typeof node !== 'object' || seen.has(node)) continue;
+    seen.add(node);
+    if (Array.isArray(node)) {
+      for (let i = node.length - 1; i >= 0; i--) pending.push(node[i]);
+      continue;
+    }
+    for (const [key, value] of Object.entries(node)) {
+      if (WAREHOUSE_KEYS.has(key)) add(value);
+      else if (WAREHOUSE_LIST_KEYS.has(key) && Array.isArray(value)) value.forEach(add);
+      else if (value && typeof value === 'object') pending.push(value);
+    }
+  }
+  return [...ids];
+}
+
 export function validateQty(qty, { allowDecimal = true, label = '数量' } = {}) {
   const n = Number(qty);
   if (!Number.isFinite(n) || n <= 0) {
@@ -137,13 +178,14 @@ export function redactSensitiveText(input) {
 }
 
 export function redactSensitiveValue(value, depth = 0) {
-  if (depth > 8 || value == null) return value;
+  if (value == null) return value;
+  if (depth > 8) return '[已省略深层字段]';
   if (typeof value === 'string') return redactSensitiveText(value);
   if (Array.isArray(value)) return value.slice(0, 100).map(v => redactSensitiveValue(v, depth + 1));
   if (typeof value === 'object') {
     const out = {};
     for (const [k, v] of Object.entries(value)) {
-      if (/^(?:password|passwd|token|apiKey|secret|authorization|cookie)$/i.test(k)) {
+      if (/^(?:password|passwd|(?:access[_-]?|refresh[_-]?)?token|api[_-]?key|secret|authorization|cookie)$/i.test(k)) {
         out[k] = '[REDACTED]';
       } else {
         out[k] = redactSensitiveValue(v, depth + 1);

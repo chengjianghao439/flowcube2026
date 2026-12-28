@@ -1,4 +1,5 @@
 const { pool } = require('../../config/db')
+const { withTransaction } = require('../../utils/tx')
 const AppError = require('../../utils/AppError')
 
 // 每客户常用地址软上限，防止无节制堆积
@@ -28,83 +29,69 @@ async function findByCustomer(customerId) {
   return rows.map(fmt)
 }
 
-// 取单条并校验存在（写操作前用），返回原始行
-async function findRowOr404(id) {
-  const [rows] = await pool.query('SELECT * FROM sale_customer_addresses WHERE id=? AND deleted_at IS NULL', [id])
-  if (!rows[0]) throw new AppError('地址不存在', 404)
-  return rows[0]
+// 以同一客户行为串行化入口。先锁客户，再锁地址，避免两笔设默认各自持有不同的地址行。
+async function lockCustomer(conn, customerId) {
+  const [[customer]] = await conn.query('SELECT id FROM sale_customers WHERE id=? AND deleted_at IS NULL FOR UPDATE', [customerId])
+  if (!customer) throw new AppError('客户不存在', 404)
+}
+
+async function withAddress(id, write) {
+  const [[owner]] = await pool.query('SELECT customer_id FROM sale_customer_addresses WHERE id=? AND deleted_at IS NULL', [id])
+  if (!owner) throw new AppError('地址不存在', 404)
+  const customerId = owner.customer_id
+  return withTransaction(async conn => {
+    await lockCustomer(conn, customerId)
+    const [[current]] = await conn.query(
+      'SELECT id FROM sale_customer_addresses WHERE id=? AND customer_id=? AND deleted_at IS NULL FOR UPDATE', [id, customerId],
+    )
+    if (!current) throw new AppError('地址不存在', 404)
+    return write(conn, customerId)
+  })
+}
+
+function clearDefault(conn, customerId) {
+  return conn.query(
+    'UPDATE sale_customer_addresses SET is_default=0 WHERE customer_id=? AND is_default=1 AND deleted_at IS NULL', [customerId],
+  )
 }
 
 async function create({ customerId, receiverName, receiverPhone, receiverAddress, isDefault }) {
-  await assertCustomerExists(customerId)
-  const [[{ cnt }]] = await pool.query(
-    'SELECT COUNT(*) AS cnt FROM sale_customer_addresses WHERE customer_id=? AND deleted_at IS NULL',
-    [customerId],
-  )
-  if (cnt >= MAX_ADDRESSES_PER_CUSTOMER) throw new AppError('常用地址过多，请先删除部分', 400)
-
-  const conn = await pool.getConnection()
-  try {
-    await conn.beginTransaction()
-    if (isDefault) {
-      await conn.query('UPDATE sale_customer_addresses SET is_default=0 WHERE customer_id=? AND deleted_at IS NULL', [customerId])
-    }
+  return withTransaction(async conn => {
+    await lockCustomer(conn, customerId)
+    const [[{ cnt }]] = await conn.query(
+      'SELECT COUNT(*) AS cnt FROM sale_customer_addresses WHERE customer_id=? AND deleted_at IS NULL', [customerId],
+    )
+    if (cnt >= MAX_ADDRESSES_PER_CUSTOMER) throw new AppError('常用地址过多，请先删除部分', 400)
+    if (isDefault) await clearDefault(conn, customerId)
     const [r] = await conn.query(
       'INSERT INTO sale_customer_addresses (customer_id, receiver_name, receiver_phone, receiver_address, is_default) VALUES (?,?,?,?,?)',
       [customerId, receiverName || null, receiverPhone || null, receiverAddress, isDefault ? 1 : 0],
     )
-    await conn.commit()
     return { id: r.insertId }
-  } catch (e) {
-    await conn.rollback()
-    throw e
-  } finally {
-    conn.release()
-  }
+  })
 }
 
 async function update(id, { receiverName, receiverPhone, receiverAddress, isDefault }) {
-  const row = await findRowOr404(id)
-  const conn = await pool.getConnection()
-  try {
-    await conn.beginTransaction()
-    // 锁住该地址行，避免与并发的设默认/删除交叉
-    await conn.query('SELECT id FROM sale_customer_addresses WHERE id=? FOR UPDATE', [id])
-    if (isDefault) {
-      await conn.query('UPDATE sale_customer_addresses SET is_default=0 WHERE customer_id=? AND deleted_at IS NULL', [row.customer_id])
-    }
+  return withAddress(id, async (conn, customerId) => {
+    if (isDefault) await clearDefault(conn, customerId)
     await conn.query(
       'UPDATE sale_customer_addresses SET receiver_name=?, receiver_phone=?, receiver_address=?, is_default=? WHERE id=? AND deleted_at IS NULL',
       [receiverName || null, receiverPhone || null, receiverAddress, isDefault ? 1 : 0, id],
     )
-    await conn.commit()
-  } catch (e) {
-    await conn.rollback()
-    throw e
-  } finally {
-    conn.release()
-  }
+  })
 }
 
 async function setDefault(id) {
-  const row = await findRowOr404(id)
-  const conn = await pool.getConnection()
-  try {
-    await conn.beginTransaction()
-    await conn.query('UPDATE sale_customer_addresses SET is_default=0 WHERE customer_id=? AND deleted_at IS NULL', [row.customer_id])
+  return withAddress(id, async (conn, customerId) => {
+    await clearDefault(conn, customerId)
     await conn.query('UPDATE sale_customer_addresses SET is_default=1 WHERE id=? AND deleted_at IS NULL', [id])
-    await conn.commit()
-  } catch (e) {
-    await conn.rollback()
-    throw e
-  } finally {
-    conn.release()
-  }
+  })
 }
 
 async function softDelete(id) {
-  await findRowOr404(id)
-  await pool.query('UPDATE sale_customer_addresses SET deleted_at=NOW() WHERE id=? AND deleted_at IS NULL', [id])
+  return withAddress(id, async conn => {
+    await conn.query('UPDATE sale_customer_addresses SET deleted_at=NOW() WHERE id=? AND deleted_at IS NULL', [id])
+  })
 }
 
 module.exports = { findByCustomer, create, update, setDefault, softDelete }

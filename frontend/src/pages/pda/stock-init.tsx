@@ -110,6 +110,8 @@ export default function PdaStockInitPage() {
     : null
 
   // 当前编辑内容只绑定打开时的版本。轮询发现新记录时提示核对，不能把新版本套到旧输入上。
+  const canProcess = canExecute && !!batch && !batch.warehouseDeleted
+  const editable = canProcess && (batch.status === 1 || batch.status === 2)
   const latestItem = batch?.items.find(i => i.id === activeItem?.id)
   const refreshNotice = reloadReason ?? (activeItem && !activeItem.formalVersion
     ? '缺少期初核实版本，请刷新明细。'
@@ -178,7 +180,7 @@ export default function PdaStockInitPage() {
   }
 
   const handleItemScan = async (raw: string): Promise<PdaScanOutcome> => {
-    if (!batch || !activeItem || busy || refreshNotice) return 'ignored'
+    if (!editable || !activeItem || activeItem.batchId !== batch.id || busy || refreshNotice) return 'ignored'
     const code = raw.trim().toUpperCase()
     if (!code) return 'rejected'
     setBusy(true)
@@ -270,7 +272,7 @@ export default function PdaStockInitPage() {
   }
 
   const confirmMarkMissing = () => {
-    if (!missingTarget || !batch || !activeItem) return
+    if (!missingTarget || !editable || !activeItem || activeItem.batchId !== batch.id) return
     const reason = missingReasonInput.trim()
     if (!reason) {
       err('请填写缺失/盘亏原因')
@@ -310,7 +312,7 @@ export default function PdaStockInitPage() {
   }
 
   const handleSaveItemVerify = async () => {
-    if (!batch || !activeItem || busy || (refreshNotice && !verifyKey)) return
+    if (!editable || !activeItem || activeItem.batchId !== batch.id || busy || (refreshNotice && !verifyKey)) return
     const parsedExisting: Array<{ containerId: number; qty: number; reverified?: boolean }> = []
     for (const s of existingScans) {
       const q = parseStrictQty(s.qtyInput, { allowZero: true })
@@ -389,7 +391,7 @@ export default function PdaStockInitPage() {
   }
 
   const handleRequestApproval = async () => {
-    if (!batch || busy) return
+    if (!editable || busy) return
     setBusy(true)
     try {
       await requestStockInitApprovalApi(batch.id)
@@ -406,7 +408,7 @@ export default function PdaStockInitPage() {
   }
 
   const handleCompleteBatch = async () => {
-    if (!batch || busy) return
+    if (!canProcess || batch.status !== 6 || busy) return
     if (!completeKeyRef.current) {
       completeKeyRef.current = createRequestKey(`stock_init.${batch.id}`)
     }
@@ -426,8 +428,7 @@ export default function PdaStockInitPage() {
     }
   }
 
-  if (batch && activeItem) {
-    const editable = canExecute && (batch.status === 1 || batch.status === 2)
+  if (batch && activeItem?.batchId === batch.id) {
     const persistedPrintIds = keptNewScans
       .map(s => s.printJobId)
       .filter((id): id is number => id != null && id > 0)
@@ -451,13 +452,16 @@ export default function PdaStockInitPage() {
     return (
       <div className="flex min-h-screen flex-1 flex-col bg-background">
         <PdaHeader
-          title="期初逐箱核实"
+          title={batch.warehouseDeleted ? '期初核实记录' : '期初逐箱核实'}
           subtitle={activeItem.productName}
           onBack={() => { if (!busy) setActiveItem(null) }}
           right={<PdaRefreshButton loading={query.isFetching} onRefresh={() => { void query.refetch() }} />}
         />
         <PdaFlash flash={flash} />
-        {refreshNotice && (
+        {batch.warehouseDeleted && (
+          <p className="mx-auto w-full max-w-md px-4 pt-3 text-sm text-warning-ink">仓库已删除，仅可查看原核实记录。</p>
+        )}
+        {!batch.warehouseDeleted && refreshNotice && (
           <div role="alert" className="mx-auto w-full max-w-md space-y-2 border-b border-warning/40 bg-warning/10 px-4 py-3 text-xs text-warning-ink">
             <p className="font-semibold">{refreshNotice}</p>
             <p>本页输入仍保留，加载后将以最新记录替换。</p>
@@ -476,9 +480,16 @@ export default function PdaStockInitPage() {
             <p className="text-muted-foreground tabular-nums">
               导入目标：{formatQty(activeItem.targetQty)} {activeItem.unit} · 原账面数据：{formatQty(activeItem.bookQtySnapshot)} {activeItem.unit}
             </p>
+            {!editable && (
+              <p className="font-medium tabular-nums">
+                {activeItem.verifiedQty == null
+                  ? '尚无实核数量'
+                  : `实核 ${formatQty(activeItem.verifiedQty)} ${activeItem.unit}${activeItem.zeroConfirmed ? '（零实盘）' : ''}`}
+              </p>
+            )}
           </div>
 
-          {!refreshNotice && allPrintJobIds.length > 0 && (
+          {!batch.warehouseDeleted && !refreshNotice && allPrintJobIds.length > 0 && (
             <PdaManualPrintButton jobIds={allPrintJobIds} label="打印新建期初条码标签" />
           )}
 
@@ -490,7 +501,7 @@ export default function PdaStockInitPage() {
                   {d.barcode}（原核 {formatQty(d.expectedQty)} · {d.reason}）
                 </p>
               ))}
-              <p className="text-muted-foreground">请按下方最新本仓在库条码清单重新扫码或登记缺失。</p>
+              {editable && <p className="text-muted-foreground">请按下方最新本仓在库条码清单重新扫码或登记缺失。</p>}
             </div>
           )}
 
@@ -516,7 +527,7 @@ export default function PdaStockInitPage() {
                             <p className="mt-0.5 text-[11px] text-warning-ink tabular-nums">
                               上次参考：原账面 {formatQty(driftedBox.expectedQty)}
                               {prevScan ? (prevScan.entryType === 'missing' ? ` · 上次登记缺失（${prevScan.missingReason || '缺失'}）` : ` · 上次实盘 ${formatQty(prevScan.qty)}`) : ''}
-                              {' → '}现已变动，请重新扫码或登记缺失
+                              {editable ? ' → 现已变动，请重新扫码或登记缺失' : ' → 已变动'}
                             </p>
                           )}
                         </div>
@@ -750,7 +761,7 @@ export default function PdaStockInitPage() {
           </PdaBottomBar>
         )}
 
-        {missingTarget && (
+        {editable && missingTarget && (
           <PdaDialog
             title={`登记条码 ${missingTarget.barcode} 缺失`}
             description={`账面余量 ${formatQty(missingTarget.remainingQty)} ${activeItem.unit}。登记缺失后将按 0 实盘提报 ERP 确认审批，不会未经审批直接核销。`}
@@ -786,7 +797,7 @@ export default function PdaStockInitPage() {
     return (
       <div className="flex min-h-screen flex-1 flex-col bg-background">
         <PdaHeader
-          title={canExecute ? '期初核实' : '期初进度'}
+          title={canProcess ? '期初核实' : '期初进度'}
           subtitle={batch.batchNo}
           onBack={() => { completeKeyRef.current = null; setSelectedBatchId(null) }}
           right={<PdaRefreshButton loading={query.isFetching} onRefresh={() => { void query.refetch() }} />}
@@ -802,14 +813,17 @@ export default function PdaStockInitPage() {
               />
             </div>
             <p className="text-muted-foreground">{batch.warehouseName} · 已核 {batch.verifiedItemCount}/{batch.itemCount} 项</p>
-            {isAwaitingErp && (
+            {batch.warehouseDeleted && (
+              <p className="font-medium text-warning-ink">仓库已删除，仅可查看进度。如需取消批次，请联系 ERP 操作员。</p>
+            )}
+            {!batch.warehouseDeleted && isAwaitingErp && (
               <p className="text-warning-ink font-medium">已提交 ERP 差异确认，请等待电脑端 ERP 审核通过后由 PDA 执行落账</p>
             )}
-            {batch.approvedByName && isApproved && (
+            {!batch.warehouseDeleted && batch.approvedByName && isApproved && (
               <p className="text-success-ink font-medium">ERP 已确认（{batch.approvedByName}），可执行期初落账</p>
             )}
           </div>
-          {driftedCount > 0 && (
+          {!batch.warehouseDeleted && driftedCount > 0 && (
             <div role="alert" className="flex items-start gap-2 rounded-2xl border border-warning/40 bg-warning/10 px-3.5 py-2.5 text-xs text-warning-ink">
               <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
               <span>
@@ -858,7 +872,7 @@ export default function PdaStockInitPage() {
             )
           })}
         </div>
-        {canExecute && !isAwaitingErp && (
+        {(editable || (canProcess && isApproved)) && (
           <PdaBottomBar>
             {isApproved ? (
               <Button
@@ -916,16 +930,22 @@ export default function PdaStockInitPage() {
             key={b.id}
             code={b.batchNo}
             title={b.mode === 'opening' ? '期初建账核实' : '导入盘差核实'}
-            meta={[b.warehouseName, b.createdByName ? `导入人：${b.createdByName}` : null].filter(Boolean).join(' · ')}
+            meta={[b.warehouseName, b.warehouseDeleted ? '仓库已删除' : null, b.createdByName ? `导入人：${b.createdByName}` : null].filter(Boolean).join(' · ')}
             badges={<SoftStatusLabel label={b.statusName} tone={b.status === 6 ? 'success' : (b.status === 5 ? 'warning' : 'info')} />}
-            actionLabel={b.status === 6 ? (canExecute ? '执行落账 →' : '查看进度 →') : (b.status === 5 ? '等待 ERP 确认 →' : (canExecute ? '去核实 →' : '查看进度 →'))}
+            actionLabel={b.warehouseDeleted || !canExecute ? '查看进度 →'
+              : b.status === 6 ? '执行落账 →' : b.status === 5 ? '等待 ERP 确认 →' : '去核实 →'}
             progress={{
               summary: `已核 ${b.verifiedItemCount} / ${b.itemCount} 种商品`,
               pct: b.itemCount > 0 ? Math.round((b.verifiedItemCount / b.itemCount) * 100) : 0,
               barTone: b.status === 6 || b.verifiedItemCount >= b.itemCount ? 'success' : 'primary',
             }}
             time={b.createdAt}
-            onClick={() => { completeKeyRef.current = null; setSelectedBatchId(b.id) }}
+            onClick={() => {
+              // 原批次可能由其他设备处理完成或由 ERP 取消，旧明细不能带入下一批。
+              completeKeyRef.current = null
+              setActiveItem(null)
+              setSelectedBatchId(b.id)
+            }}
           />
         ))}
       </div>

@@ -4,11 +4,11 @@ const { extractRequestKey } = require('../../utils/requestKey')
 const { getOperatorFromRequest } = require('../../utils/operator')
 
 // 商品选择中心
-const finder = async (req,res,next) => { try { return successResponse(res, await svc.findForFinder({ page:+req.query.page||1, pageSize:+req.query.pageSize||15, keyword:req.query.keyword||'', categoryId:req.query.categoryId?+req.query.categoryId:null, warehouseId:req.query.warehouseId?+req.query.warehouseId:null, scopeWarehouseIds:req.user?.warehouseIds??null }), '查询成功') } catch(e){next(e)} }
+const finder = async (req,res,next) => { try { return successResponse(res, await svc.findForFinder({ ...require('../../utils/pagination').listPagination(req.query, 15), keyword:req.query.keyword||'', categoryId:req.query.categoryId?+req.query.categoryId:null, warehouseId:req.query.warehouseId?+req.query.warehouseId:null, scopeWarehouseIds:req.user?.warehouseIds??null }), '查询成功') } catch(e){next(e)} }
 
 // 商品
 const list       = async (req,res,next) => { try { return successResponse(res, await svc.findAll({
-  page:+req.query.page||1, pageSize:+req.query.pageSize||20, keyword:req.query.keyword||'',
+  ...require('../../utils/pagination').listPagination(req.query), keyword:req.query.keyword||'',
   categoryId:req.query.categoryId?+req.query.categoryId:null,
   status:req.query.status||'',
   supplierId:req.query.supplierId?+req.query.supplierId:null,

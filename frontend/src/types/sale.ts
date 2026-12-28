@@ -140,8 +140,12 @@ export interface SaleOrder {
   receivableSettlementType?: 1 | 2 | null
   saleDate?: string
   totalAmount: number
-  /** 整单折扣金额（P2-4），应收 = 原值 − 折扣 */
+  /** 原折扣输入。首发后调量时，实际成交净额由冻结预算确定。 */
   discountAmount?: number
+  /** 普通销售单按原成交依据计算的当前净额，含已发与未发两部分。 */
+  frozenNetAmount?: number
+  shippedNetAmount?: number
+  unshippedNetAmount?: number
   remark?: string
   taskId?: number | null
   taskNo?: string | null
@@ -254,6 +258,12 @@ interface ReserveWarehouseOption {
   earliestExpectedDate?: string | null
 }
 
+/** 仅用于本次提交与原键重试，事件号为 0 表示尚无占用记录。 */
+export interface ReserveBasis {
+  expectedReserveFingerprint: string
+  expectedReservationEventId?: number
+}
+
 /** 占库预览（GET /sale/:id/reserve-preview）：逐行商品 + 各仓可用量，供占库面板选仓库/数量 */
 interface ReservePreviewItem {
   allowDecimalQty?: boolean
@@ -280,6 +290,10 @@ interface ReservePreviewItem {
 }
 export interface ReservePreview {
   orderId: number
+  reserveFingerprint?: string
+  reservationEventId?: number
+  /** 普通销售已冻结成交依据，只允许按原行原仓补占。 */
+  warehouseChangesLocked?: boolean
   warehouseId: number
   warehouseName: string
   items: ReservePreviewItem[]

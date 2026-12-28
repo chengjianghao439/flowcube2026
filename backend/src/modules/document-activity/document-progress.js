@@ -10,22 +10,36 @@ const productSql = 'i.product_code AS productCode,i.product_name AS productName,
 function section(group, title, columns, rows, description) {
   return { group, title, columns: columns.map(([key, label]) => ({ key, label, format: /At$|Time$/.test(key) ? 'date' : undefined })), rows, description }
 }
-async function containerSections(condition, params, taskStatus) {
+async function containerSections(condition, params, taskStatus, scopeWarehouseIds) {
+  const current = scopeFilter(scopeWarehouseIds, 'c.warehouse_id')
+  const jobs = scopeFilter(scopeWarehouseIds, 'j.warehouse_id')
+  const printers = scopeFilter(scopeWarehouseIds, 'pr.warehouse_id')
+  // 来源单能证明初始数量，不能证明用户能看调拨后的现存实物。
   const [containers] = await pool.query(
     `SELECT c.id,c.barcode,p.code AS productCode,p.name AS productName,c.unit,
       p.article_number AS articleNumber,p.spec,p.color,c.initial_qty AS initialQty,c.remaining_qty AS remainingQty,
-      c.status,l.code AS locationCode,c.created_at AS createdAt
+      c.status,l.code AS locationCode,c.created_at AS createdAt,c.transfer_order_id,
+      CASE WHEN c.deleted_at IS NULL${current.sql} THEN 1 ELSE 0 END AS current_visible
      FROM inventory_containers c LEFT JOIN product_items p ON p.id=c.product_id
-     LEFT JOIN warehouse_locations l ON l.id=c.location_id WHERE ${condition} ORDER BY c.id`, params)
+     LEFT JOIN warehouse_locations l ON l.id=c.location_id AND l.warehouse_id=c.warehouse_id AND l.deleted_at IS NULL
+     WHERE ${condition} ORDER BY c.id`, [...current.params, ...params])
   const states = { 1: '在库', 2: '已用尽', 3: '已作废', 4: '待上架', 5: '待质检', 6: '不合格隔离' }
+  const rows = containers.map(({ current_visible, transfer_order_id, ...row }) => {
+    if (!Number(current_visible)) return { ...row, remainingQty: null, status: null, locationCode: null, state: '历史记录' }
+    return { ...row, state: transfer_order_id != null ? '调拨在途' : states[row.status] || '未知' }
+  })
   const thresholds = await getInboundClosureThresholds()
+  // 历史打印归任务发生仓。即使箱子又调回来，也不能借原单读出他仓打印或已改仓的设备信息。
   const [prints] = await pool.query(
-    `SELECT j.id,c.barcode,j.status AS print_status,j.updated_at AS print_updated_at,j.error_message,j.printer_id,
+    `SELECT j.id,c.barcode,j.status AS print_status,j.updated_at AS print_updated_at,pr.id AS printer_id,
+      CASE WHEN j.printer_id IS NULL OR pr.id IS NOT NULL THEN j.error_message END AS error_message,
       pr.name AS printerName,j.created_at AS createdAt,j.updated_at AS updatedAt,j.dispatch_reason AS reason
-     FROM inventory_containers c LEFT JOIN print_jobs j ON j.ref_type='inventory_container' AND j.ref_id=c.id
-     LEFT JOIN printers pr ON pr.id=j.printer_id WHERE ${condition} ORDER BY c.id,j.id DESC`, params)
+     FROM inventory_containers c LEFT JOIN print_jobs j ON j.ref_type='inventory_container' AND j.ref_id=c.id${jobs.sql}
+     LEFT JOIN printers pr ON pr.id=j.printer_id${printers.sql}
+     WHERE ${condition} AND (j.id IS NOT NULL OR (c.deleted_at IS NULL${current.sql})) ORDER BY c.id,j.id DESC`,
+    [...jobs.params, ...printers.params, ...params, ...current.params])
   return [
-    section('containers', '容器与库位', [['barcode', '条码'], ...identity, ['initialQty', '初始数量'], ['remainingQty', '当前余量'], ['state', '容器状态'], ['locationCode', '当前库位']], containers.map(c => ({ ...c, state: states[c.status] || '未知' })), '容器余量与库位为当前值，可能已被后续出库或调拨改变。'),
+    section('containers', '容器与库位', [['barcode', '条码'], ...identity, ['initialQty', '初始数量'], ['remainingQty', '当前余量'], ['state', '容器状态'], ['locationCode', '当前库位']], rows, '初始数量来自原办理记录。当前余量和库位仅显示有权查看的现存容器。'),
     section('print', '条码打印记录', [['barcode', '条码'], ['id', '打印任务'], ['state', '打印状态'], ['printerName', '打印机'], ['reason', '派发原因'], ['createdAt', '创建时间'], ['updatedAt', '更新时间'], ['error_message', '异常说明']], prints.map(p => ({ ...p, reason: p.reason ? getInboundPrintDispatchReasonLabel(p.reason) : null, state: deriveInboundBarcodeStatus({ ...p, inbound_task_status: taskStatus }, thresholds).printStateLabel }))),
   ]
 }
@@ -58,14 +72,18 @@ async function warehouseTaskSections(taskIds, scopeWarehouseIds, authorizedAudit
     events: events.map(e => ({ id: `warehouse-${e.id}`, title: titles[e.event_type] || '仓库作业记录', description: e.task_no, createdByName: e.operator_name, createdAt: e.created_at, source: '仓库业务事件' })),
   }
 }
-async function packageSections(taskIds) {
+async function packageSections(taskIds, scopeWarehouseIds) {
   if (!taskIds.length) return []
+  const jobs = scopeFilter(scopeWarehouseIds, 'j.warehouse_id')
+  const printers = scopeFilter(scopeWarehouseIds, 'pr.warehouse_id')
   const [rows] = await pool.query(
-    `SELECT p.id,p.barcode,p.status AS packageStatus,t.task_no AS taskNo,j.id AS jobId,j.status AS print_status,j.updated_at AS print_updated_at,j.printer_id,j.package_label_invalidated_at,
-      j.error_message,pr.name AS printerName,j.created_at AS createdAt,j.updated_at AS updatedAt
+    `SELECT p.id,p.barcode,p.status AS packageStatus,t.task_no AS taskNo,j.id AS jobId,j.status AS print_status,j.updated_at AS print_updated_at,pr.id AS printer_id,j.package_label_invalidated_at,
+      CASE WHEN j.printer_id IS NULL OR pr.id IS NOT NULL THEN j.error_message END AS error_message,
+      pr.name AS printerName,j.created_at AS createdAt,j.updated_at AS updatedAt
      FROM packages p JOIN warehouse_tasks t ON t.id=p.warehouse_task_id
-     LEFT JOIN print_jobs j ON j.ref_type='package' AND j.ref_id=p.id AND (j.job_type='package_label' OR j.job_type IS NULL)
-     LEFT JOIN printers pr ON pr.id=j.printer_id WHERE p.warehouse_task_id IN (?) ORDER BY p.id,j.id DESC`, [taskIds])
+     LEFT JOIN print_jobs j ON j.ref_type='package' AND j.ref_id=p.id AND (j.job_type='package_label' OR j.job_type IS NULL)${jobs.sql}
+     LEFT JOIN printers pr ON pr.id=j.printer_id${printers.sql}
+     WHERE p.warehouse_task_id IN (?) ORDER BY p.id,j.id DESC`, [...jobs.params, ...printers.params, taskIds])
   const [items] = await pool.query(
     `SELECT i.id,p.barcode,p.status AS packageStatus,i.product_code AS productCode,i.product_name AS productName,i.unit,
       i.article_number AS articleNumber,i.spec,i.color,i.qty FROM package_items i JOIN packages p ON p.id=i.package_id
@@ -78,23 +96,30 @@ async function buildProgress(type, id, doc, user) {
   const events = []
   const items = doc.items || []
   let taskIds = []
+  let returnTasks = []
   if (['purchase-return','sale','wave'].includes(type)) {
     if (type === 'purchase-return') {
-      const [tasks] = await pool.query("SELECT id FROM warehouse_tasks WHERE task_type='purchase_return' AND return_id=? ORDER BY id", [id])
-      taskIds = tasks.map(task=>Number(task.id))
+      const scope = scopeFilter(user?.warehouseIds, 'warehouse_id')
+      const [tasks] = await pool.query(
+        "SELECT id,task_no FROM warehouse_tasks WHERE task_type='purchase_return' AND return_id=? AND deleted_at IS NULL" + scope.sql + ' ORDER BY id',
+        [id, ...scope.params],
+      )
+      returnTasks = tasks
+      taskIds = tasks.map(task => Number(task.id))
     } else taskIds = (doc.tasks || []).map(task=>Number(task.taskId))
     // Authorize before every task summary, body, scan, package or related operation is projected.
-    if (taskIds.length && !doc.activityTaskAccessChecked) {
+    if (taskIds.length && type !== 'purchase-return' && !doc.activityTaskAccessChecked) {
       const scope = scopeFilter(user?.warehouseIds ?? null,'wt.warehouse_id')
       const [visible] = await pool.query(`SELECT wt.id FROM warehouse_tasks wt WHERE wt.id IN (?) AND wt.deleted_at IS NULL${scope.sql}`, [taskIds,...scope.params])
       taskIds = visible.map(task=>Number(task.id))
     }
   }
   if (type === 'purchase') {
+    const scope = scopeFilter(user?.warehouseIds, 't.warehouse_id')
     const [counts] = await pool.query(
       `SELECT i.purchase_item_id AS id,SUM(i.received_qty) AS receivedQty,SUM(i.putaway_qty) AS putawayQty
        FROM inbound_task_items i JOIN inbound_tasks t ON t.id=i.task_id
-       WHERE i.purchase_order_id=? AND t.status<>5 AND t.deleted_at IS NULL GROUP BY i.purchase_item_id`, [id])
+       WHERE i.purchase_order_id=? AND t.status<>5 AND t.deleted_at IS NULL${scope.sql} GROUP BY i.purchase_item_id`, [id, ...scope.params])
     const byId = new Map(counts.map(r => [Number(r.id), r]))
     sections.push(section('progress', '逐商品收货与上架', [...identity, ['quantity', '采购数量'], ['receivedQty', '已收数量'], ['remainingQty', '未收数量'], ['overQty', '超收数量'], ['putawayQty', '已上架数量']], items.map(i => {
       const c = byId.get(Number(i.id)) || {}
@@ -103,20 +128,32 @@ async function buildProgress(type, id, doc, user) {
     sections.push(section('progress', '关联收货订单', [['taskNo', '收货单号'], ['state', '当前状态']], (doc.inboundTasks || []).map(t => ({ ...t, state: t.receiptStatus?.label || ({ 1: '待收货', 2: '收货中', 3: '待上架', 4: '已完成', 5: '已取消' })[t.status] }))))
   }
   if (type === 'inbound') {
-    sections.push(section('progress', '收货 → 上架', [...identity, ['orderedQty', '应到数量'], ['receivedQty', '已收数量'], ['putawayQty', '已上架数量'], ['waitingQty', '未上架数量']], items.map(i => ({ ...i, waitingQty: Math.max(0, difference(i.receivedQty, i.putawayQty)) }))))
-    sections.push(...await containerSections('c.inbound_task_id=?', [id], doc.status))
+    // 活动按收货权限开放，不能把详情中按采购权限单独处理的价格或来源字段随行透传。
+    const columns = [...identity, ['orderedQty', '应到数量'], ['receivedQty', '已收数量'], ['putawayQty', '已上架数量'], ['waitingQty', '未上架数量']]
+    const rows = items.map(item => ({
+      ...Object.fromEntries(identity.map(([key]) => [key, item[key]])),
+      orderedQty: item.orderedQty, receivedQty: item.receivedQty, putawayQty: item.putawayQty,
+      waitingQty: Math.max(0, difference(item.receivedQty, item.putawayQty)),
+    }))
+    sections.push(section('progress', '收货 → 上架', columns, rows))
+    sections.push(...await containerSections('c.inbound_task_id=?', [id], doc.status, user?.warehouseIds))
   }
   if (type === 'sale-return') {
-    const [tasks] = await pool.query("SELECT id,task_no,status FROM return_tasks WHERE return_type='sale' AND return_id=? ORDER BY id", [id])
-    if (tasks.length) {
-      const ids = tasks.map(t => t.id)
+    const scope = scopeFilter(user?.warehouseIds, 'warehouse_id')
+    const [tasks] = await pool.query(
+      "SELECT id,task_no FROM return_tasks WHERE return_type='sale' AND return_id=? AND deleted_at IS NULL" + scope.sql + ' ORDER BY id',
+      [id, ...scope.params],
+    )
+    returnTasks = tasks
+    taskIds = tasks.map(t => Number(t.id))
+    if (taskIds.length) {
       const [rows] = await pool.query(
         `SELECT i.id,${productSql},t.task_no AS taskNo,t.status AS taskStatus,i.expected_qty AS expectedQty,i.received_qty AS receivedQty,
           i.checked_qty AS checkedQty,i.rejected_qty AS rejectedQty,i.putaway_qty AS putawayQty
          FROM return_task_items i JOIN return_tasks t ON t.id=i.task_id LEFT JOIN product_items p ON p.id=i.product_id
-         WHERE i.task_id IN (?) ORDER BY t.id,i.id`, [ids])
+         WHERE i.task_id IN (?) ORDER BY t.id,i.id`, [taskIds])
       sections.push(section('progress', '收货 → 质检 → 上架', [['taskNo', '退货任务'], ['taskState', '任务状态'], ...identity, ['expectedQty', '应退数量'], ['receivedQty', '已收数量'], ['passedQty', '质检合格'], ['rejectedQty', '拒收数量'], ['uncheckedQty', '待检数量'], ['putawayQty', '已上架数量']], rows.map(r => ({ ...r, taskState: ({ 1: '待收货', 2: '收货中', 3: '待质检', 4: '待上架', 5: '已完成', 6: '已取消' })[r.taskStatus] || '未知', passedQty: difference(r.checkedQty, r.rejectedQty), uncheckedQty: difference(r.receivedQty, r.checkedQty) }))))
-      sections.push(...await containerSections("c.source_ref_type='sale_return' AND c.source_ref_id IN (?)", [ids]))
+      sections.push(...await containerSections("c.source_ref_type='sale_return' AND c.source_ref_id IN (?)", [taskIds], undefined, user?.warehouseIds))
     }
   }
   if (type === 'wave') {
@@ -129,22 +166,26 @@ async function buildProgress(type, id, doc, user) {
     const taskData = await warehouseTaskSections(taskIds, user?.warehouseIds ?? null, doc.activityAuditIds)
     sections.push(...taskData.sections)
     events.push(...taskData.events)
-    if (type !== 'purchase-return') sections.push(...await packageSections(taskIds))
+    if (type !== 'purchase-return') sections.push(...await packageSections(taskIds, user?.warehouseIds))
   }
   if (type === 'transfer') {
+    // 旧版 force_close 可能含运输损耗。现行短发结案已收齐所有发出数量，未发计划不计损耗。
     const forceClosed = doc.closedReason === 'force_close'
+    const lossClosed = doc.closedReason === 'discrepancy_closed'
+      || (forceClosed && items.some(item => difference(item.deductedQty, item.receivedQty) > 0))
     const columns = [...identity, ['quantity', '计划数量'], ['deductedQty', '已调出'], ['inTransitQty', '在途数量'], ['receivedQty', '已调入']]
-    if (forceClosed) columns.push(['transportLossQty', '运输损耗'])
+    if (lossClosed) columns.push(['transportLossQty', '运输损耗'])
     const progressRows = items.map(item => {
       const notReceived = Math.max(0, difference(item.deductedQty, item.receivedQty))
       return {
         ...item,
-        inTransitQty: Number(doc.status) === 3 && !forceClosed ? notReceived : 0,
-        transportLossQty: forceClosed ? notReceived : 0,
+        inTransitQty: Number(doc.status) === 3 && !forceClosed && !lossClosed ? notReceived : 0,
+        transportLossQty: lossClosed ? notReceived : 0,
       }
     })
     sections.push(section('progress', '调出 → 在途 → 调入', columns, progressRows,
-      forceClosed ? '该调拨单已异常了结，未调入的货物已按运输损耗核销。' : undefined))
+      lossClosed ? '已调出但未调入的货物已按运输损耗核销。'
+        : forceClosed ? '已发货物全部收齐，剩余未发计划已短发结案。' : undefined))
     const [scans] = await pool.query("SELECT id,title,payload_json,created_by_name AS operatorName,created_at AS scannedAt FROM transfer_order_events WHERE transfer_order_id=? AND event_type IN ('TRANSFER_SCAN_OUT','TRANSFER_SCAN_IN') ORDER BY id DESC", [id])
     sections.push(section('scan', '调出与调入扫码记录', [['title', '操作'], ['barcode', '容器条码'], ['qty', '数量'], ['locationId', '调入库位 ID'], ['operatorName', '操作人'], ['scannedAt', '时间']], scans.map(r => {
       let payload = r.payload_json
@@ -183,6 +224,6 @@ async function buildProgress(type, id, doc, user) {
     const tracks = await require('../logistics/logistics.service').getTrackEvents(id, { warehouseIds: user.warehouseIds ?? null })
     sections.push(section('progress', '物流轨迹', [['eventTime', '时间'], ['description', '轨迹说明'], ['location', '位置']], tracks))
   }
-  return { sections, events, taskIds }
+  return { sections, events, taskIds, returnTasks }
 }
 module.exports = { buildProgress, difference }

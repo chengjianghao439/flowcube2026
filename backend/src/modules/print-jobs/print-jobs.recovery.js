@@ -45,7 +45,7 @@ async function retireReplacedJobs(conn, queued) {
 
 // 普通释放、明确重试与面单补打先定位来源，再锁业务对象，最后锁打印任务并复核身份。
 // 不可先锁旧打印记录再等容器，否则会和补打、撤收反向等待。
-async function lockPrintJobs(conn, ids, scopeWarehouseIds, pdaWarehouseId = null) {
+async function lockPrintJobs(conn, ids, scopeWarehouseIds, pdaWarehouseId = null, { readSortingBin = false } = {}) {
   const [peek] = await conn.query(
     'SELECT id,ref_type,ref_id,job_type,warehouse_id FROM print_jobs WHERE id IN (?)', [ids])
   if (!peek.length) return []
@@ -81,6 +81,10 @@ async function lockPrintJobs(conn, ids, scopeWarehouseIds, pdaWarehouseId = null
     }
     assertBoundWarehouseInScope(scopeWarehouseIds, task.warehouse_id, '箱贴来源')
   }
+  // 仅明确新重试时读取原格号。先锁来源，再锁打印历史，已有排队任务与原回执不受影响。
+  const bins = readSortingBin ? sourceIds('sorting_bin') : []
+  const [binRows] = bins.length ? await conn.query(
+    'SELECT id,code,warehouse_id FROM sorting_bins WHERE id IN (?) ORDER BY id FOR SHARE', [bins]) : [[]]
   const current = await lockCurrentJobs(conn, peek)
   const [rows] = await conn.query(
     `SELECT id,printer_id,job_type,warehouse_id,status,content_type,content,error_message,
@@ -93,6 +97,16 @@ async function lockPrintJobs(conn, ids, scopeWarehouseIds, pdaWarehouseId = null
     // 仅在确认来源之后归一早期箱贴的用途，避免按通用商品标签放行。
     row.job_type = printJobType(row)
     row.current = current(row)
+    if (readSortingBin && row.ref_type === 'sorting_bin') {
+      const bin = binRows.find(b => Number(b.id) === Number(row.ref_id))
+      if (bin) {
+        assertBoundWarehouseInScope(scopeWarehouseIds, bin.warehouse_id, '分拣格')
+        if (Number(bin.warehouse_id) !== Number(row.warehouse_id)) {
+          throw new AppError('分拣格所在仓库与打印任务不一致', 403, 'PRINT_WAREHOUSE_MISMATCH')
+        }
+        row.sortingBinCode = bin.code
+      }
+    }
     if (row.ref_type === 'inventory_container') {
       row.source = containerRows.find(c => c.id === row.ref_id)
       if (row.source) {

@@ -20,11 +20,26 @@ const ALLOWED_STATUSES = [
   SALE_STATUS.PARTIAL_RESERVED,
 ]
 
+function waybillLockReason(wb) {
+  const status = Number(wb.status)
+  if (status === WB_STATUS.FETCHING) {
+    return `运单 ${wb.waybill_no} 正在取号，请等待取号结果，再到物流管理页核对。`
+  }
+  if (!isDirect(wb.platform_code)) return null
+  if (status === WB_STATUS.UNKNOWN) {
+    return `运单 ${wb.waybill_no} 的下单结果待核实。请先在物流管理页核实，确认快递平台已取消后再作废原运单。`
+  }
+  if (wb.direct_request || status === WB_STATUS.FETCHED) {
+    return `运单 ${wb.waybill_no} 已提交快递平台。请确认平台已取消，再到物流管理页作废原运单后修改。`
+  }
+  return null
+}
+
 /**
  * 独立修改销售单未出库阶段的收货与物流信息（不改动客户、仓库、商品明细、单价与金额）。
  *
  * 运单保护：
- * - 若关联存在已提交快递平台的直连运单（direct_request 非空或 status IN (3,6)），拒绝修改并提示先在物流管理页作废原运单；
+ * - 若关联存在已提交快递平台的直连运单（direct_request 非空或 status IN (3,6)），拒绝修改。取号中须等待，结果未知须先核实；
  * - 若仅存在尚未提交平台的运单（status IN (1,4) 且 direct_request 为空），同事务同步刷新运单快照（若切换为非直连则作废原未提交直连运单）。
  */
 /**
@@ -40,13 +55,12 @@ async function getDeliveryInfoPrintLock(conn, saleOrderId, { lock = false } = {}
     [saleOrderId, WB_STATUS.VOID],
   )
   for (const wb of waybills) {
-    const wbStatus = Number(wb.status)
-    const submittedDirect = isDirect(wb.platform_code) && (Boolean(wb.direct_request) || [WB_STATUS.FETCHED, WB_STATUS.UNKNOWN].includes(wbStatus))
-    if (submittedDirect || wbStatus === WB_STATUS.FETCHING) {
+    const reason = waybillLockReason(wb)
+    if (reason) {
       return {
         locked: true,
         code: 'DELIVERY_INFO_WAYBILL_SUBMITTED',
-        reason: `运单 ${wb.waybill_no} 已提交快递平台或正在取号中，请先在物流管理页作废原运单后再修改收货与物流信息`,
+        reason,
       }
     }
   }
@@ -202,14 +216,9 @@ async function updateDeliveryInfo(id, input) {
     let syncedWaybillCount = 0
     let voidedWaybillCount = 0
     for (const wb of waybills) {
-      const wbStatus = Number(wb.status)
-      const submittedDirect = isDirect(wb.platform_code) && (Boolean(wb.direct_request) || [WB_STATUS.FETCHED, WB_STATUS.UNKNOWN].includes(wbStatus))
-      if (submittedDirect || wbStatus === WB_STATUS.FETCHING) {
-        throw new AppError(
-          `运单 ${wb.waybill_no} 已提交快递平台或正在取号中，请先在物流管理页作废原运单后再修改收货与物流信息`,
-          409,
-          'DELIVERY_INFO_WAYBILL_SUBMITTED',
-        )
+      const reason = waybillLockReason(wb)
+      if (reason) {
+        throw new AppError(reason, 409, 'DELIVERY_INFO_WAYBILL_SUBMITTED')
       }
       if (isDirect(wb.platform_code) && !isDirect(nextPlatformCode)) {
         await conn.query(

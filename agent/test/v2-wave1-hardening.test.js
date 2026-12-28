@@ -1,5 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { runInNewContext } from 'node:vm';
 import { buildModelMessages, buildSystemPrompt, estimateMessagesTokens } from '../src/context.js';
 import { FlowClient } from '../src/flow.js';
 import { approveProposal, createR2Proposal } from '../src/policy.js';
@@ -141,6 +144,7 @@ test('Wave1: sale.create_draft / purchase.create_draft / order.habit_check 均�
   const capturedOrderChecks = [];
   const client = {
     async get(path) {
+      if (path === '/api/carriers/active') return [{ id: 78, code: 'TEST78', name: '顺丰' }];
       if (path.startsWith('/api/customers/')) return { id: 12, name: '测试客户' };
       if (path.startsWith('/api/suppliers/')) return { id: 34, name: '测试供应商' };
       if (path.startsWith('/api/warehouses/')) return { items: [{ id: 1, name: '主仓' }] };
@@ -168,6 +172,8 @@ test('Wave1: sale.create_draft / purchase.create_draft / order.habit_check 均�
 
   assert.equal(sale.exportModel.sections[0].title, '销售订单');
   assert.equal(sale.exportModel.sections[0].remark, '按箱分装');
+  assert.equal(sale.payload.carrierId, 78);
+  assert.equal(sale.payload.carrier, '顺丰');
 
   const purchase = await registry.get('purchase.create_draft').preflight(client, {
     supplierId: 34,
@@ -190,6 +196,11 @@ test('Wave1: sale.create_draft / purchase.create_draft / order.habit_check 均�
   }, actor);
 
   assert.equal(capturedOrderChecks.length, 3);
+  for (const check of capturedOrderChecks.slice(0, 2)) {
+    assert.equal(check.items[0].unit, '个');
+    assert.equal(check.items[0].entryUnit, '个');
+    assert.equal(check.items[0].conversionRate, 1);
+  }
   assert.equal(capturedOrderChecks[0].partyId, 12);
   assert.equal(capturedOrderChecks[0].carrier, '顺丰');
   assert.equal(capturedOrderChecks[0].customerId, undefined);
@@ -370,4 +381,246 @@ test('Round2-PR1: buildModelMessages 跨过 proposalGuide 收集紧随其后的�
   assert.equal(parsed.result.orderNo, 'SO20261204001');
   // proposalGuide 纯 UI 引导消息不应夹在 tool_calls 和 tool 之间
   assert.equal(built.filter(m => m.role === 'assistant').length, 1);
+});
+
+function orderCheckFixture({ failFirst = false } = {}) {
+  const require = createRequire(import.meta.url);
+  const source = require.resolve('../../backend/src/modules/assistant/order-check.service');
+  const ready = Promise.withResolvers(), gate = Promise.withResolvers();
+  let reads = 0, now = 1_700_000_000_000;
+  const scopes = [];
+  async function profile(id, options) {
+    scopes.push(Array.from(options.scopeWarehouseIds || []));
+    const seq = ++reads;
+    assert.equal(options.skipLastOrder, true);
+    assert.equal(options.skipReturnSummary, true);
+    if (seq === 1) {
+      ready.resolve();
+      await gate.promise;
+      if (failFirst) throw Error('模拟档案失败');
+    }
+    return { notes: seq === 1 ? [{ id, content: '合成旧备注', structuredValue: { avoidCarrier: '合成快递' } }] : [] };
+  }
+  const helper = require.resolve('../../backend/src/utils/cachedRead');
+  const cacheModule = { exports: {} };
+  runInNewContext(readFileSync(helper, 'utf8'), { module: cacheModule, Date: { now: () => now } }, { filename: helper });
+  const mod = { exports: {} };
+  runInNewContext(readFileSync(source, 'utf8'), {
+    module: mod,
+    process: { env: { NODE_ENV: 'cache-fixture' } },
+    require(name) {
+      if (name === '../../utils/cachedRead') return cacheModule.exports;
+      if (name === '../../config/db') return { pool: {} };
+      if (name === '../reports/reports.profile') return { getCustomerProfile: profile, getSupplierProfile: profile };
+      if (name === './order-habit-rules') return require('../../backend/src/modules/assistant/order-habit-rules');
+      if (name === './order-check-history') return { loadComparableHistory: () => { throw Error('空行不得读取历史'); } };
+      throw Error('未声明的依赖 ' + name);
+    },
+  }, { filename: source });
+  const run = (orderType = 'sale', partyId = 62, actor = {}) => mod.exports.checkOrderAgainstHabits(
+    { orderType, partyId, carrier: '合成快递' }, makeActor({ warehouseIds: [6, 7], ...actor }),
+  );
+  return { run, scopes, ready: ready.promise, release: gate.resolve, reads: () => reads, advance: ms => { now += ms }, invalidate: mod.exports.invalidateOrderCheckCache };
+}
+
+for (const [kind, type] of [['customer', 'sale'], ['supplier', 'purchase']]) {
+  test('往来习惯停用后原查询不能覆盖或继续复用，新查询按仓库与单据类型隔离 ' + kind, async () => {
+    for (const failFirst of [false, true]) {
+      const f = orderCheckFixture({ failFirst });
+      const first = f.run(type);
+      await f.ready;
+      const other = type === 'sale' ? 'purchase' : 'sale';
+      await f.run(other);
+      await f.run(type, 621);
+      f.invalidate(kind, 62);
+      const renewed = f.run(type);
+      await new Promise(resolve => setImmediate(resolve));
+      const refreshed = f.reads();
+      f.release();
+      if (failFirst) await assert.rejects(first, /模拟档案失败/);
+      else assert.equal((await first).notes.length, 1);
+      assert.equal(refreshed, 4);
+      assert.equal((await renewed).notes.length, 0);
+      const warm = await f.run(type, 62, { warehouseIds: [7, 6] });
+      assert.equal(warm.notes.length, 0);
+      assert.equal(warm.alerts.length, 0);
+      await f.run(other);
+      await f.run(type, 621);
+      assert.equal(f.reads(), 4);
+      await f.run(type, 62, { warehouseIds: [7] });
+      assert.equal(f.reads(), 5);
+      f.invalidate(kind);
+      await f.run(type, 62, { warehouseIds: [7] });
+      await f.run(type, 621);
+      await f.run(other);
+      assert.equal(f.reads(), 7);
+    }
+  });
+}
+
+test('档案合并冷读前先检查权限，失败后能重试，缓存过期不复用未完成的旧请求', async () => {
+  const f = orderCheckFixture({ failFirst: true });
+  const first = f.run();
+  await f.ready;
+  const same = f.run('sale', 62, { warehouseIds: [7, 6] });
+  const revoked = f.run('sale', 62, { permissions: ['sale.order.view'] });
+  await new Promise(resolve => setImmediate(resolve));
+  f.release();
+  const outcomes = await Promise.allSettled([first, same, revoked]);
+  assert.deepEqual(outcomes.map(x => x.status), ['rejected', 'rejected', 'fulfilled']);
+  assert.equal(outcomes[2].value.notes.length, 0);
+  assert.equal(f.reads(), 1);
+  await f.run();
+  assert.equal(f.reads(), 2);
+
+  const g = orderCheckFixture();
+  const old = g.run();
+  await g.ready;
+  g.advance(60_000);
+  const latest = g.run();
+  await new Promise(resolve => setImmediate(resolve));
+  g.release();
+  assert.equal((await old).notes.length, 1);
+  assert.equal((await latest).notes.length, 0);
+  assert.equal((await g.run()).notes.length, 0);
+  assert.equal(g.reads(), 2);
+});
+
+test('读档案的仓库范围在生成缓存键时确定，不随之后的调用参数变化', async () => {
+  const f = orderCheckFixture();
+  const warehouseIds = [6];
+  const pending = f.run('sale', 62, { warehouseIds });
+  warehouseIds.push(7);
+  await f.ready;
+  f.release();
+  await pending;
+  assert.deepEqual(f.scopes, [[6]]);
+  await f.run('sale', 62, { warehouseIds: [6] });
+  assert.equal(f.reads(), 1);
+  await f.run('sale', 62, { warehouseIds });
+  assert.equal(f.reads(), 2);
+});
+
+const stockActor = makeActor({ permissions: ['assistant.use', 'inventory.view'], warehouseIds: [1, 2] });
+const stockArgs = { action: 'product_stock', productId: 10 };
+const queryStock = (client, args = stockArgs) => registry.get('inventory.inspect').run(client, args, stockActor);
+function stockClient(readReservations) {
+  return {
+    async get(url) {
+      if (url.startsWith('/api/assistant/context')) return { memoryItems: [], experienceItems: [] };
+      const warehouseId = Number(new URL(url, 'http://fixture.invalid').searchParams.get('warehouseId'));
+      if (url.startsWith('/api/inventory/query-by-product?')) {
+        const containers = [{ warehouseId: 1, remainingQty: 100 }, { warehouseId: 2, remainingQty: 50 }];
+        return { productId: 10, containers: containers.filter(row => !warehouseId || row.warehouseId === warehouseId) };
+      }
+      assert.ok(url.startsWith('/api/inventory/reservations?'));
+      return readReservations(warehouseId);
+    },
+  };
+}
+
+test('查预占失败不把该仓当零预占，权限错误优先且不带回部分仓的明细', async () => {
+  for (const warehouseId of [undefined, 2]) {
+    for (const status of [403, 503]) {
+      const code = status === 403 ? 'WAREHOUSE_SCOPE_DENIED' : 'SERVICE_UNAVAILABLE';
+      const client = stockClient(id => {
+        if (id === 1) return { summary: { reserved: 80, expected: 0, atp: 20 }, list: [{ orderNo: '其他仓合成单' }] };
+        throw Object.assign(new Error('上游含合成单号'), { status, code, data: { customerName: '上游合成名称' } });
+      });
+      await assert.rejects(queryStock(client, { ...stockArgs, warehouseId }), error => {
+        assert.equal(error.status, status);
+        assert.equal(error.code, code);
+        assert.equal(error.data, undefined);
+        assert.doesNotMatch(error.message, /合成/);
+        return true;
+      });
+    }
+  }
+  const both = stockClient(id => { throw Object.assign(new Error('模拟故障'), { status: id === 1 ? 503 : 403 }); });
+  await assert.rejects(queryStock(both), err => err.status === 403);
+});
+
+test('查预占区分完整旧明细、合法零与缺失汇总，混合返回明确 ATP 覆盖仓库', async () => {
+  const empty = await queryStock(stockClient(id => ({ summary: { reserved: 0, expected: 0, atp: id === 1 ? 100 : 50 }, list: [] })));
+  assert.deepEqual([empty.reservedQty, empty.available, empty.atp], [0, 150, 150]);
+  const legacy = await queryStock(stockClient(id => id === 1 ? [] : { list: [{ quantity: '0.25' }] }));
+  assert.deepEqual([legacy.reservedQty, legacy.available, legacy.atp], [0.25, 149.75, undefined]);
+  const mixed = await queryStock(stockClient(id => id === 1
+    ? { summary: { reserved: 80, expected: 10, atp: 30 }, list: [] }
+    : { list: [{ reservationQuantity: 20 }] }));
+  assert.deepEqual([mixed.reservedQty, mixed.available, mixed.expectedQty, mixed.atp], [100, 50, 10, 30]);
+  assert.deepEqual(mixed.atpWarehouseIds, [1]);
+  assert.match(mixed.basis, /仅.*汇总/);
+  for (const invalid of [
+    null, undefined, {}, { summary: { reserved: '' }, list: [] }, { summary: {}, list: [] },
+    { summary: { reserved: null }, list: [] }, { summary: { reserved: false }, list: [] },
+    { summary: { reserved: '非法' } }, { list: [{}] }, { list: [], pagination: { page: 1, pageSize: 20, total: 1 } },
+    { productId: 11, warehouseId: 2, summary: { reserved: 0 } },
+    { productId: 10, warehouseId: 1, summary: { reserved: 0 } },
+  ]) {
+    await assert.rejects(queryStock(stockClient(() => invalid), { ...stockArgs, warehouseId: 2 }),
+      error => error.code === 'INVENTORY_RESERVATIONS_INCOMPLETE');
+  }
+});
+
+test('查预占以授权后的汇总为准，空容器和有在途无现存的商品保持原口径', async () => {
+  const client = { async get(url) {
+    if (url.startsWith('/api/inventory/query-by-product?')) return [];
+    return { productId: 10, warehouseId: 2, summary: { reserved: 3, expected: 5, atp: 2 }, list: [], pagination: { total: 0 } };
+  } };
+  const current = await queryStock(client, { ...stockArgs, warehouseId: 2 });
+  assert.deepEqual([current.onHand, current.reservedQty, current.available, current.expectedQty, current.atp], [0, 3, 0, 5, 2]);
+  const empty = await queryStock(client);
+  assert.deepEqual([empty.onHand, empty.available, empty.warehouseIds], [0, 0, []]);
+});
+
+test('仓库预占不完整时写失败审计且不缓存错误值，同一轮可重新核查', async () => {
+  const { createAgentRuntime } = await import('../src/runtime.js');
+  const store = createMemorySessionStore();
+  let attempts = 0, step = 0;
+  const client = stockClient(id => {
+    if (id === 2 && ++attempts === 1) throw Object.assign(new Error('模拟服务故障'), { status: 503 });
+    const available = id === 1 ? 20 : 30;
+    return { summary: { reserved: id === 1 ? 80 : 20, expected: 0, atp: available }, list: [] };
+  });
+  const llmCall = async ({ messages }) => {
+    step++;
+    const tool = messages.findLast(m => m.role === 'tool');
+    if (step === 2) {
+      assert.equal(JSON.parse(tool.content).ok, false);
+      assert.doesNotMatch(tool.content, /onHand|reservedQty|available|atp|remainingQty/);
+    }
+    if (step < 3) return { content: '', toolCalls: [
+      { id: 'stock-' + step, type: 'function', function: { name: 'inventory__inspect', arguments: JSON.stringify(stockArgs) } },
+    ] };
+    const result = JSON.parse(tool.content);
+    assert.equal(result.ok, true);
+    assert.deepEqual([result.data.reservedQty, result.data.available, result.data.atp], [100, 50, 50]);
+    return { content: '已重新核实库存。', toolCalls: [] };
+  };
+  const runtime = createAgentRuntime({ store, llmCall, fastLlmCall: async () => ({ content: '核查库存' }) });
+  await runtime.dispatch({ method: 'POST', pathname: '/chat', body: { message: '核实商品库存' }, actor: stockActor, client });
+  assert.equal(attempts, 2);
+  const logs = await store.listToolAuditLogs({ userId: stockActor.id, toolName: 'inventory.inspect' });
+  assert.deepEqual(logs.map(log => log.status).sort(), ['error', 'ok']);
+});
+
+test('库存来源读取不能把缺失响应当成空仓，也不应漏掉无法核实的仓', async () => {
+  for (const data of [
+    null, {}, { containers: [{ warehouseId: 1 }] },
+    { containers: [{ warehouseId: 1, remainingQty: 8 }, { remainingQty: 6 }] },
+  ]) {
+    const client = { async get(url) {
+      return url.startsWith('/api/inventory/query-by-product?') ? data : { summary: { reserved: 0 } };
+    } };
+    await assert.rejects(queryStock(client), error => error.code === 'INVENTORY_RESERVATIONS_INCOMPLETE');
+  }
+  const failure = Object.assign(new Error('合成异常'), { status: 403, data: { name: '合成记录' } });
+  const client = { get(url) {
+    if (url.startsWith('/api/inventory/query-by-product?')) return { containers: [{ warehouseId: 1, remainingQty: 8 }] };
+    throw failure;
+  } };
+  await assert.rejects(queryStock(client), err => err.status === 403 && err.code === 'PERMISSION_DENIED' && err.data === undefined);
+  const stopped = Object.assign(new Error('请求已取消'), { name: 'AbortError' });
+  await assert.rejects(queryStock(stockClient(() => { throw stopped })), err => err === stopped);
 });

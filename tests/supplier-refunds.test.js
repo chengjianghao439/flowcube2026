@@ -120,6 +120,55 @@ test('list count/page share snapshot and full PO/PR/RF warehouse authorization b
  const empty=await f.module('service').findAll({},9);assert.equal(empty.total,0);assert.equal(empty.list.length,0)
  for(const query of [{page:''},{page:['1','2']},{pageSize:201}])await assert.rejects(f.module('service').findAll(query,9),e=>e.statusCode===400)
 })
+test('XMS-19 按退款阶段先筛完整授权的原单，再分页并返回同一范围的总数',async()=>{
+ const f=fixture();await create(f)
+ const base=f.data.supplier_refund_orders[0]
+ const add=(id,status,fields={})=>f.data.supplier_refund_orders.push({...base,id,status,...fields})
+ add(62,2);add(63,3);add(64,2);add(65,4);add(66,1)
+ add(67,2,{warehouse_id:99});add(68,2,{company_id:2})
+ f.data.purchase_orders.push({...f.data.purchase_orders[0],id:20,warehouse_id:99})
+ f.data.purchase_returns.push({...f.data.purchase_returns[0],id:21,purchase_order_id:20,warehouse_id:99})
+ add(69,2,{warehouse_id:99,purchase_order_id:20,purchase_return_id:21})
+ const find=query=>f.module('service').findAll(query,9)
+ const check=async(query,expected,total=expected.length)=>{
+   const start=f.queries.length
+   const page=await find(query)
+   assert.deepEqual(copy(page.list).map(row=>row.id),expected)
+   assert.equal(page.total,total)
+   const reads=f.queries.slice(start).filter(q=>q.sql.includes(' FROM supplier_refund_orders rf JOIN '))
+   assert.equal(reads.length,2)
+   assert.equal(reads[0].sql.split(' WHERE ')[1],reads[1].sql.split(' WHERE ')[1].split(' ORDER BY ')[0])
+   assert.deepEqual(reads[0].args,reads[1].args.slice(0,-2))
+   if(query.status){
+     assert.match(reads[0].sql,/rf\.status\s*=\s*\?/)
+     assert.equal(reads[0].args.at(-1),Number(query.status))
+   }
+ }
+ await check({},[66,65,64,63,62,61])
+ await check({status:''},[66,65,64,63,62,61])
+ await check({status:'1'},[66,61])
+ await check({status:'2',page:'1',pageSize:'1'},[64],2)
+ await check({status:'2',page:'2',pageSize:'1'},[62],2)
+ await check({status:'2',page:'3',pageSize:'1'},[],2)
+ await check({status:3},[63])
+ await check({status:'4'},[65])
+ f.data.user_warehouse_scope[0].warehouse_id=99
+ await check({status:'2'},[69])
+ await check({status:4},[])
+ f.data.user_warehouse_scope=[]
+ await check({status:2},[69,64,62])
+ f.data.sys_role_permissions=f.data.sys_role_permissions.filter(r=>r.permission!=='payment.view')
+ await assert.rejects(find({status:'2'}),e=>e.statusCode===403&&e.code==='SUPPLIER_REFUND_AUTH_DENIED')
+})
+test('XMS-19 无效阶段不降级成全量，重复参数与数组均拒绝',async()=>{
+ const f=fixture();await create(f)
+ for(const status of ['0','5','1.5','已收到','02',['1'],['2','2'],{},false]){
+   const start=f.queries.length
+   await assert.rejects(f.module('service').findAll({status},9),e=>e.statusCode===400&&e.code==='SUPPLIER_REFUND_INPUT_INVALID')
+   assert.equal(f.queries.slice(start).some(q=>q.sql.includes(' FROM supplier_refund_orders rf JOIN ')),false)
+   assert.equal(f.events.at(-1),'release')
+ }
+})
 for (const kind of ['list','detail']) test(`RF ${kind} presents original document snapshots without reading current masters`, async () => {
  const f=fixture();f.data.purchase_returns[0].supplier_name='原单供应商长名称';f.data.purchase_returns[0].warehouse_name='原单仓库';await create(f)
  const before=f.snapshot(),start=f.queries.length

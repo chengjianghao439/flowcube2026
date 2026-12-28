@@ -332,6 +332,16 @@ test('installed app-builder-lib retries real 503, rejects 404, and preserves cac
   assert.equal(missingHits, 1);
 });
 
+test('构建下载器直接使用的包需要显式声明并与安装锁一致', async () => {
+  const pkg = JSON.parse(await fs.readFile(path.join(desktop, 'package.json')));
+  const lock = JSON.parse(await fs.readFile(path.join(desktop, 'package-lock.json')));
+  for (const name of ['@electron/get', 'undici', 'http-proxy-agent', 'https-proxy-agent']) {
+    const version = lock.packages['node_modules/' + name].version;
+    assert.equal(pkg.devDependencies[name], version, name);
+    assert.equal(lock.packages[''].devDependencies[name], version, name);
+  }
+});
+
 test('postinstall, pinned get/undici and minimum Node contract are configured', async () => {
   const pkg = JSON.parse(await fs.readFile(path.join(desktop, 'package.json')));
   assert.equal(pkg.scripts.postinstall, 'node build-support/patch-builder-download.cjs');
@@ -341,4 +351,144 @@ test('postinstall, pinned get/undici and minimum Node contract are configured', 
   assert.equal(pkg.devDependencies.electron, '44.12.2');
   assert.equal(pkg.devDependencies['electron-builder'], '26.15.3');
   assert.equal(pkg.build.win.signExecutable, false);
+});
+
+test('前端和桌面工具的锁文件不能重新引入受影响的 minimatch 或 semver', () => {
+  const semver = desktopRequire('semver');
+  // GHSA-g3hv-75wg-m249、GHSA-c859-jr93-m5j4、GHSA-rfgr-cjwv-66j6。
+  const affected = {
+    minimatch: '>=7.0.0 <11.0.8',
+    semver: '<5.7.3 || >=6.0.0 <6.3.2 || >=7.0.0 <7.8.6',
+  };
+  function findings(packages) {
+    return Object.entries(packages).filter(([key, entry]) => {
+      const name = key.split('node_modules/').pop();
+      return Object.hasOwn(affected, name) && semver.satisfies(entry.version, affected[name]);
+    }).map(([key, entry]) => key + '@' + entry.version);
+  }
+  for (const [name, version] of [['minimatch', '9.0.9'], ['minimatch', '10.2.6'], ['minimatch', '11.0.7'], ['semver', '7.7.4']]) {
+    const key = 'node_modules/tool/node_modules/' + name;
+    assert.deepEqual(findings({ [key]: { version } }), [key + '@' + version]);
+  }
+  const issues = ['frontend', 'desktop'].flatMap(dir =>
+    findings(require('../' + dir + '/package-lock.json').packages).map(item => dir + '/' + item));
+  assert.deepEqual(issues, []);
+});
+
+test('打包文件筛选保留打印脚本与构建标识，排除开发文件和不匹配的单架构文件', async t => {
+  const { FileMatcher } = desktopRequire('app-builder-lib/out/fileMatcher');
+  const pkg = desktopRequire('./package.json');
+  const filter = new FileMatcher(desktop, desktop, value => value, pkg.build.files).createFilter();
+  for (const name of ['main.js', 'preload.js', '.git-build-sha', ...pkg.build.asarUnpack]) {
+    assert.equal(filter(path.join(desktop, name), { isDirectory: () => false }), true, name);
+  }
+  for (const name of ['build-support/patch-builder-download.cjs', 'lib/print.ps1.bak', 'lib/test.log']) {
+    assert.equal(filter(path.join(desktop, name), { isDirectory: () => false }), false, name);
+  }
+
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'flowcube-universal-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const asar = desktopRequire('@electron/asar');
+  const { mergeASARs } = desktopRequire('@electron/universal/dist/cjs/asar-utils');
+  const options = { x64AsarPath: path.join(dir, 'x64.asar'), arm64AsarPath: path.join(dir, 'arm64.asar'),
+    outputAsarPath: path.join(dir, 'merged.asar') };
+  for (const arch of ['x64', 'arm64']) {
+    const src = path.join(dir, arch);
+    await fs.mkdir(src);
+    await fs.writeFile(path.join(src, 'common.txt'), '两端共用');
+    if (arch === 'arm64') await fs.writeFile(path.join(src, 'arm64.txt'), '独立资源');
+    await asar.createPackage(src, options[arch + 'AsarPath']);
+  }
+  await assert.rejects(mergeASARs({ ...options, singleArchFiles: 'x64.*' }), /not covered by allowList/);
+  await mergeASARs({ ...options, singleArchFiles: 'arm64.*' });
+  assert.equal(asar.extractFile(options.outputAsarPath, 'arm64.txt').toString(), '独立资源');
+  assert.equal(asar.extractFile(options.outputAsarPath, 'common.txt').toString(), '两端共用');
+});
+
+test('打包器的 ASAR 写入与 Windows 安装器读取相容，打包临时目录在子进程退出后清理', async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'flowcube-asar-test-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const src = path.join(dir, 'app');
+  const file = path.join(src, 'package.json');
+  const resourcePath = path.join(dir, 'out');
+  await fs.mkdir(src);
+  await fs.mkdir(resourcePath);
+  const body = JSON.stringify({ name: 'flow-test', description: '中文标签', version: '1.0.0' });
+  await fs.writeFile(file, body);
+  const { AsarPackager } = desktopRequire('app-builder-lib/out/asar/asarUtil');
+  const packager = new AsarPackager({ info: { getWorkspaceRoot: async () => dir } },
+    { resourcePath, defaultDestination: resourcePath, options: {} });
+  await packager.pack([{ src, destination: resourcePath, files: [file], metadata: new Map([[file, await fs.stat(file)]]) }]);
+  const installer = createRequire(desktopRequire.resolve('electron-winstaller'));
+  assert.equal(installer('@electron/asar').extractFile(path.join(resourcePath, 'app.asar'), 'package.json').toString(), body);
+  const tmp = path.join(dir, 'tmp');
+  await fs.mkdir(tmp);
+  const helper = desktopRequire.resolve('electron-winstaller/lib/temp-utils');
+  const code = `
+    const assert = require('node:assert/strict');
+    const fs = require('node:fs');
+    const path = require('node:path');
+    const { createTempDir } = require(process.argv[1]);
+    (async () => {
+      const [a, b] = await Promise.all([createTempDir('si-'), createTempDir('si-')]);
+      assert.notEqual(a, b);
+      for (const dir of [a, b]) {
+        assert.equal(path.dirname(path.dirname(dir)), fs.realpathSync(process.env.APP_BUILDER_TMP_DIR));
+        fs.writeFileSync(path.join(dir, 'fixture'), 'ok');
+      }
+      await assert.rejects(createTempDir('../invalid'), /无效/);
+    })().catch(e => { console.error(e); process.exitCode = 1; });
+  `;
+  execFileSync(process.execPath, ['-e', code, helper], {
+    timeout: 15000, env: { ...process.env, APP_BUILDER_TMP_DIR: tmp, TMP_DIR_MANAGER_ENSURE_REMOVED_ON_EXIT: 'true' },
+  });
+  assert.deepEqual(await fs.readdir(tmp), []);
+  assert.equal(await fs.readFile(file, 'utf8'), body);
+});
+
+test('NSIS 原生编译须用 Windows x64，拒绝本机交叉编译和 Wine 环境', () => {
+  const { checkHost } = require('../scripts/verify-windows-nsis.cjs');
+  const host = { platform: 'win32', arch: 'x64', type: 'Windows_NT', machine: 'x86_64', env: {} };
+  assert.doesNotThrow(() => checkHost(host));
+  for (const delta of [
+    { platform: 'darwin' }, { platform: 'linux' }, { type: 'Linux' }, { arch: 'ia32' }, { machine: 'arm64' },
+    { env: { WINEPREFIX: '/tmp/wine' } }, { env: { WINELOADER: 'wine' } },
+  ]) assert.throws(() => checkHost({ ...host, ...delta }), /Windows x64/);
+});
+
+test('NSIS 必须在 PE 清单中声明 v3.04，拒绝旧环境标记和附加的同名文本', () => {
+  const { verifyInstaller } = require('../scripts/verify-windows-nsis.cjs');
+  const { NtExecutable, NtExecutableResource } = desktopRequire('resedit');
+  function sample(version, type = 24) {
+    const exe = NtExecutable.createEmpty(false, false);
+    const resources = NtExecutableResource.from(exe);
+    const xml = '<assembly><description>Nullsoft Install System ' + version + '</description></assembly>';
+    resources.entries.push({ type, id: 1, lang: 1033, codepage: 65001, bin: Uint8Array.from(Buffer.from(xml)).buffer });
+    resources.outputResource(exe);
+    return Buffer.from(exe.generate());
+  }
+  assert.doesNotThrow(() => verifyInstaller(sample('v3.04')));
+  const appended = Buffer.from('Nullsoft Install System v3.04');
+  for (const version of ['v27-Nov-2019.cvs', 'v3.11', 'v3.040', 'v3x04', 'v3.04-beta']) {
+    assert.throws(() => verifyInstaller(Buffer.concat([sample(version), appended])), /NSIS v3\.04/);
+  }
+  assert.throws(() => verifyInstaller(sample('v3.04', 10)), /NSIS v3\.04/);
+  assert.throws(() => verifyInstaller(appended));
+});
+
+test('NSIS 解包前核对归档，不接管已有目录或执行未知编译器', async t => {
+  const { prepareCompiler, probeCompiler } = require('../scripts/verify-windows-nsis.cjs');
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'flowcube-nsis-guard-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const archive = path.join(dir, 'nsis.7z');
+  const dest = path.join(dir, 'tools');
+  await fs.writeFile(archive, 'unverified');
+  assert.throws(() => prepareCompiler(archive, dest), /SHA256 mismatch/);
+  await assert.rejects(fs.access(dest), { code: 'ENOENT' });
+  await fs.mkdir(path.join(dest, 'Bin'), { recursive: true });
+  const fake = path.join(dest, 'Bin', 'makensis.exe');
+  await fs.writeFile(fake, 'not the approved compiler');
+  assert.throws(() => prepareCompiler(archive, dest), /工具目录已存在/);
+  assert.throws(() => probeCompiler(dest), /编译器摘要/);
+  assert.equal(await fs.readFile(fake, 'utf8'), 'not the approved compiler');
 });

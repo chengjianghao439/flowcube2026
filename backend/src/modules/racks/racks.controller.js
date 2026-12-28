@@ -15,8 +15,7 @@ async function list(req, res, next) {
   try {
     const { page, pageSize, keyword, warehouseId, zone } = req.query
     const result = await racksService.findAll({
-      page:        parseInt(page)     || 1,
-      pageSize:    parseInt(pageSize) || 20,
+      ...require('../../utils/pagination').listPagination({ page, pageSize }),
       keyword:     keyword            || '',
       warehouseId: warehouseId ? parseInt(warehouseId) : null,
       zone:        zone               || null,

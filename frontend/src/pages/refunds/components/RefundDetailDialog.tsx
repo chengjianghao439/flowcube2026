@@ -1,7 +1,6 @@
 import { money } from '@/lib/format'
 import { OrderDetailSections } from '@/components/shared/OrderDetailSections'
 import { useEffect, useRef, useState } from 'react'
-import { useQueryClient } from '@tanstack/react-query'
 import { useWorkspaceStore } from '@/store/workspaceStore'
 import { toast } from '@/lib/toast'
 import { Button } from '@/components/ui/button'
@@ -10,12 +9,11 @@ import { SoftStatusLabel } from '@/components/shared/StatusBadge'
 import { QueryErrorState } from '@/components/shared/QueryErrorState'
 import { useSectionActive } from '@/components/layout/SectionVisibilityContext'
 import type { StatusTone } from '@/lib/statusTone'
-import { useRefundDetail, useSubmitRefund, useExecuteRefund, useCancelRefund, invalidateFinance } from '@/hooks/useRefund'
+import { useRefundDetail, useSubmitRefund, useExecuteRefund, useCancelRefund, useRefundEpoch } from '@/hooks/useRefund'
 import { usePermission } from '@/hooks/usePermission'
 import { PERMISSIONS } from '@/lib/permission-codes'
 import { formatDisplayDate, formatDisplayDateTime } from '@/lib/dateTime'
 import { UncertainSubmitNotice } from '@/components/shared/payments/UncertainSubmitNotice'
-import { useIdempotentSubmit } from '@/components/shared/payments/useIdempotentSubmit'
 
 interface Props { open: boolean; onClose: () => void; id: number | null }
 
@@ -24,7 +22,14 @@ const STATUS_TONE: Record<number, StatusTone> = {
 }
 
 
-export default function RefundDetailDialog({ open, onClose, id }: Props) {
+export default function RefundDetailDialog(props: Props) {
+  const epoch = useRefundEpoch()
+  const { can } = usePermission()
+  if (!can(PERMISSIONS.REFUND_ORDER_VIEW)) return null
+  return <RefundDetail key={epoch} {...props} />
+}
+
+function RefundDetail({ open, onClose, id }: Props) {
   const addTab = useWorkspaceStore(s => s.addTab)
   const { data: refund, isLoading, isFetching, isError, isPaused, error, refetch, dataUpdatedAt } = useRefundDetail(id || 0)
   const sectionActive = useSectionActive()
@@ -44,9 +49,13 @@ export default function RefundDetailDialog({ open, onClose, id }: Props) {
   const isCurrentRead = () => mountedRef.current && readRef.current.ready && readRef.current.generation === readGeneration
   useEffect(() => { mountedRef.current = true; return () => { mountedRef.current = false } }, [])
   const submit = useSubmitRefund()
-  const execute = useExecuteRefund()
+  const execute = useExecuteRefund(isCurrentRead, target => {
+    if (open && target === String(id)) {
+      onClose()
+      toast.warning('其他窗口已处理这张退款单，请重新打开核对。')
+    }
+  })
   const cancel = useCancelRefund()
-  const qc = useQueryClient()
   const { can } = usePermission()
   const [actionLocked, setActionLocked] = useState(false)
   const [pendingConfirm, setPendingConfirm] = useState<{ kind: 'cancel' | 'submit' | 'execute'; generation: number } | null>(null)
@@ -57,15 +66,12 @@ export default function RefundDetailDialog({ open, onClose, id }: Props) {
   const lockRef = useRef(false)
   const lock = () => { lockRef.current = true; setActionLocked(true) }
   const unlock = () => { lockRef.current = false; setActionLocked(false) }
-  const guard = useIdempotentSubmit({ action: 'refund.execute', prefix: 'refund-execute' })
-
-  // 本次提交指向哪一张退款单（切单会换 id）。用来：① 把退款单 id 绑进「查询上次结果」的 action，
-  // 使服务端能精确定位本笔（否则同键多条时前缀解析不唯一 ⇒ not_found）；
-  // ② 查询完成时判断「提交的那一张」是否仍是「当前正在看的这一张」，避免关掉另一张的详情。
-  const submittedTargetIdRef = useRef<number | null>(null)
-  const submittedRefundNoRef = useRef<string | null>(null)
-  const currentTargetIdRef = useRef<number | null>(null)
-  currentTargetIdRef.current = id ?? null
+  const mayExecute = can(PERMISSIONS.REFUND_ORDER_EXECUTE)
+  const unresolved = execute.records?.find(row => row.target === String(id))
+  const pending = unresolved ?? execute.records?.at(-1)
+  const canRetry = !!unresolved && execute.retryTarget === unresolved.target
+  const currentTarget = useRef(id)
+  currentTarget.current = open && sectionActive ? id : null
 
   /** 确认/取消这类动作：错误提示交给全局拦截器，这里吞掉异常以免留下未处理的 rejection */
   async function run(fn: () => Promise<unknown>, successMsg: string) {
@@ -73,6 +79,7 @@ export default function RefundDetailDialog({ open, onClose, id }: Props) {
     try {
       lock()
       await fn()
+      if (!mountedRef.current || currentTarget.current !== id) return
       toast.success(successMsg)
       setPendingConfirm(null)
       onClose()
@@ -84,24 +91,16 @@ export default function RefundDetailDialog({ open, onClose, id }: Props) {
   }
 
   async function runExecute() {
-    if (lockRef.current || !refund || !isCurrentRead()) return
+    if (lockRef.current || !refund || !isCurrentRead() || !mayExecute || (unresolved && !canRetry)) return
     try {
       lock()
-      submittedTargetIdRef.current = refund.id
-      submittedRefundNoRef.current = refund.refundNo ?? null
-      guard.remember(
-        `退款 ${money(refund.amount)} · ${formatDisplayDate(refund.refundDate)} · ${refund.customerName} · ${refund.refundNo}`,
-        `refund.execute.${refund.id}`,
-      )
-      await execute.mutateAsync({ id: refund.id, requestKey: guard.keyRef.current })
-      guard.settle()
-      toast.success('退款已完成')
       setPendingConfirm(null)
+      await execute.mutateAsync(refund.id)
+      if (!mountedRef.current || currentTarget.current !== refund.id) return
+      toast.success('退款已完成')
       onClose()
-    } catch (e) {
-      const kind = guard.classify(e)
-      if (kind === 'uncertain') return
-      toast.error(e instanceof Error ? e.message : '执行退款失败')
+    } catch {
+      // 由退款操作显示具体原因，未确认记录继续保留。
     } finally {
       unlock()
     }
@@ -111,8 +110,8 @@ export default function RefundDetailDialog({ open, onClose, id }: Props) {
   const isDraft = status === 1
   const isConfirmed = status === 2
   const canSubmit = readReady && isDraft && can(PERMISSIONS.REFUND_ORDER_CREATE)
-  const canExecute = readReady && isConfirmed && can(PERMISSIONS.REFUND_ORDER_EXECUTE)
-  const canCancel = readReady && (isDraft || isConfirmed) && can(PERMISSIONS.REFUND_ORDER_CREATE)
+  const canExecute = readReady && isConfirmed && mayExecute && !!execute.records && (!unresolved || canRetry)
+  const canCancel = readReady && !unresolved && (isDraft || isConfirmed) && can(PERMISSIONS.REFUND_ORDER_CREATE)
 
   return (
     <>
@@ -125,23 +124,22 @@ export default function RefundDetailDialog({ open, onClose, id }: Props) {
           </DialogTitle>
         </DialogHeader>
         <div className="fc-form-dialog-body space-y-4">
-          <UncertainSubmitNotice
-            visible={guard.uncertain}
-            pending={guard.checkMut.isPending}
-            what={guard.lastLabelRef.current ?? undefined}
-            onCheck={() => {
-              // 点查询这一刻拍「在确认哪一张」的快照（同核销/付款范式），避免回调里现读被后来的提交覆盖
-              const queriedRefundId = submittedTargetIdRef.current
-              const queriedRefundNo = submittedRefundNoRef.current
-              return guard.checkLastResult(() => {
-                invalidateFinance(qc)
-                // 点出被确认的是哪一张，避免在另一张的详情里只报「已成功」被误读
-                toast.success(`上次提交的退款已执行成功，无需重复执行${queriedRefundNo ? `（${queriedRefundNo}）` : ''}`)
-                // 只有「查询指向的那一张」正是「现在打开的这张」时才关详情；已切到另一张则保留
-                if (queriedRefundId === currentTargetIdRef.current) onClose()
-              })
-            }}
-          />
+          {mayExecute && !execute.records && <p role="alert">无法读取本地核对记录，请先核对退款单和资金流水。</p>}
+          {readReady && mayExecute && pending && !execute.isPending && (
+            <UncertainSubmitNotice
+              visible
+              pending={execute.check.isPending}
+              what={unresolved ? refund?.refundNo : `退款单 ID ${pending.target}`}
+              onCheck={() => execute.check.mutate(pending, {
+                onSuccess: result => {
+                  if (!mountedRef.current) return
+                  const label = result.refundNo
+                  toast.success(`上次提交的退款已执行成功，无需重复执行（${label}）`)
+                  if (result.id === currentTarget.current) onClose()
+                },
+              })}
+            />
+          )}
           <OrderDetailSections type="refund" id={id || 0}>
 
           {isError ? <QueryErrorState compact error={error} onRetry={() => void refetch()} /> : <>
@@ -223,8 +221,8 @@ export default function RefundDetailDialog({ open, onClose, id }: Props) {
                 </Button>
               )}
               {canExecute && (
-                <Button type="button" variant="destructive" onClick={() => setPendingConfirm({ kind: 'execute', generation: readGeneration })} disabled={execute.isPending || actionLocked}>
-                  {execute.isPending ? '执行中…' : '执行退款'}
+                <Button type="button" variant="destructive" onClick={() => setPendingConfirm({ kind: 'execute', generation: readGeneration })} disabled={execute.isPending || execute.check.isPending || actionLocked}>
+                  {execute.isPending ? '执行中…' : canRetry ? '按原请求重试' : '执行退款'}
                 </Button>
               )}
             </>

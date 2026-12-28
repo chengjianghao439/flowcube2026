@@ -16,7 +16,7 @@ import { useWorkspaceStore, HOME_TAB, MAX_WORKSPACE_TABS } from '@/store/workspa
 import { useDirtyGuardStore } from '@/store/dirtyGuardStore'
 import { buildWorkspaceTabRegistrationFromPath } from '@/router/workspaceRouteMeta'
 import { disposeWorkspaceHistoryGuard } from '@/router/workspaceHistoryGuard'
-const mocks = vi.hoisted(() => ({ sale: vi.fn(), purchase: vi.fn(), detail: vi.fn(), create: vi.fn(), updateTransfer: vi.fn(), query: vi.fn(), warning: vi.fn() }))
+const mocks = vi.hoisted(() => ({ sale: vi.fn(), purchase: vi.fn(), detail: vi.fn(), create: vi.fn(), updateTransfer: vi.fn(), query: vi.fn(), warning: vi.fn(), success: vi.fn() }))
 vi.mock('@/api/client', async importOriginal => ({ ...await importOriginal<typeof import('@/api/client')>() }))
 const originalAdapter = apiClient.defaults.adapter, originalBaseURL = apiClient.defaults.baseURL
 const unknownRequests: string[] = []
@@ -42,7 +42,7 @@ vi.mock('@/api/transfer', () => ({ getTransferDetailApi: mocks.detail, createTra
 vi.mock('@/components/shared/WarehouseSelect', () => ({ WarehouseSelect: ({ onChange, disabled }: { onChange: (id: number, name: string) => void; disabled: boolean }) => <button disabled={disabled} onClick={() => onChange(2, '手工仓')}>选手工仓</button> }))
 vi.mock('@/api/products', () => ({ getProductApi: () => Promise.resolve({ units: [] }) }))
 vi.mock('@/hooks/useProductQtyPolicies', () => ({ useProductQtyPolicies: () => () => true }))
-vi.mock('@/lib/toast', () => ({ toast: { success: vi.fn(), warning: mocks.warning, error: vi.fn() } }))
+vi.mock('@/lib/toast', () => ({ toast: { success: mocks.success, warning: mocks.warning, error: vi.fn() } }))
 vi.mock('@/router/routeRegistry', async importOriginal => {
   const actual = await importOriginal<typeof import('@/router/routeRegistry')>()
   return { ...actual, resolveRouteComponent: (path: string) => path.startsWith('/returns/sale/') ? SaleReturnFormPage : path.startsWith('/returns/purchase/') ? PurchaseReturnFormPage : null }
@@ -512,4 +512,46 @@ test.each([['sale', false], ['purchase', false], ['sale', true]] as const)('%s k
     await open(b); expect(active().querySelector('input[placeholder="选填"]')).toBe(inputB); expect(inputB.value).toBe('最旧但未保存的B')
     expect(useDirtyGuardStore.getState().isTabDirty(b)).toBe(true)
   } finally { act(() => root.unmount()); cache.clear(); host.remove(); disposeWorkspaceHistoryGuard() }
+})
+
+test.each(['sale', 'purchase'] as const)('%s 手选原单后页内指引保留，进入商品选择不重复弹出上一步提示', async kind => {
+  const label = kind === 'sale' ? '原销售单' : '原采购单'
+  mocks[kind].mockResolvedValueOnce({ ...source, id: 81, orderNo: 'O81' })
+  await page(kind, '/returns/' + kind + '/new', async host => {
+    await click(host, '点击选择' + label + '…')
+    await click(host, '选' + label + ' O81')
+    const hint = () => host.querySelector('[data-entry-field="details"]')?.textContent
+    expect(hint()).toContain('已关联' + label + ' O81')
+    expect(hint()).toContain('添加商品')
+    await click(host, '添加商品')
+    const dialog = document.body.querySelector<HTMLElement>('[role="dialog"]')!
+    expect(dialog.textContent).toContain('选择退货商品')
+    const input = dialog.querySelector<HTMLInputElement>('input[aria-label="搜索' + label + '商品"]')!
+    await act(async () => input.focus())
+    expect(document.activeElement).toBe(input)
+    expect(mocks.success).not.toHaveBeenCalled()
+    await click(dialog, '取消')
+    expect(hint()).toContain('添加商品')
+    expect(mocks.create).not.toHaveBeenCalled()
+  })
+})
+
+test.each(['sale', 'purchase'] as const)('%s 来源交接自动载入原明细仍提示完成', async kind => {
+  await page(kind, pathFor(kind), async host => {
+    expect(host.textContent).toContain('停用历史商品')
+    expect(mocks.success).toHaveBeenCalledWith('已载入原单真实明细与成交价')
+    expect(mocks.create).not.toHaveBeenCalled()
+  })
+})
+
+test('套件交接仍提示按实发来源选配件，不引导普通商品选择', async () => {
+  const item = { ...line, kind: 'kit', dispatchComponentId: 40, commercialComponentId: 50, groupId: 60, lineKey: 'A',
+    taskId: 70, taskNo: 'WT70', warehouseId: 1, warehouseName: '仓一', kitCode: 'K01', kitName: '合成套装' }
+  mocks.sale.mockResolvedValueOnce({ ...source, commercialModel: 'kit-v1', commercialRevision: 1, items: [item] })
+  await page('sale', pathFor('sale'), async host => {
+    expect(mocks.success).toHaveBeenCalledWith('已载入原实发来源，请明确选择本次退回的配件')
+    expect(host.textContent).toContain('请从原成交行选择本次退回的商品')
+    expect(host.querySelector('button[title*="WT70"]')?.getAttribute('title')).toContain('合成套装')
+    expect(mocks.create).not.toHaveBeenCalled()
+  })
 })

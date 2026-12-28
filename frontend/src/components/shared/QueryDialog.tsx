@@ -1,5 +1,6 @@
-import { useRef, type ReactNode } from 'react'
+import { useRef, useState, type ReactNode } from 'react'
 import { AppDialog } from './AppDialog'
+import { DatePickerResetContext } from './DatePickerResetContext'
 import { Button } from '@/components/ui/button'
 
 interface QueryDialogProps {
@@ -22,6 +23,19 @@ interface QueryDialogProps {
 export function QueryDialog({ open, dialogId, title, description, width = 520, children, onClose, onReset, onApply,
   applyDisabled = false, resetLabel = '重置', onOpenAutoFocus, onCloseAutoFocus }: QueryDialogProps) {
   const bodyRef = useRef<HTMLDivElement>(null)
+  const [dateReset, setDateReset] = useState(0)
+  function reset() {
+    onReset()
+    setDateReset(n => n + 1)
+  }
+  function datesValid() {
+    // 日期的非法原文不会覆盖父组件里上一次合法的值，应用条件前必须核对实际输入。
+    const field = bodyRef.current?.querySelector<HTMLInputElement>('.fc-date-picker input:invalid')
+    if (!field) return true
+    field.checkValidity()
+    field.focus()
+    return false
+  }
   function focusCondition(event: Event) {
     onOpenAutoFocus?.(event)
     if (event.defaultPrevented) return
@@ -44,10 +58,10 @@ export function QueryDialog({ open, dialogId, title, description, width = 520, c
       onOpenChange={next => { if (!next) onClose() }}
       onOpenAutoFocus={focusCondition} onCloseAutoFocus={onCloseAutoFocus}
       footer={<div className="fc-query-dialog-actions flex flex-wrap items-center justify-between gap-2">
-        <Button variant="ghost" onClick={onReset}>{resetLabel}</Button>
+        <Button variant="ghost" onClick={reset}>{resetLabel}</Button>
         <div className="flex items-center gap-2">
           <Button variant="outline" onClick={onClose}>取消</Button>
-          <Button onClick={onApply} disabled={applyDisabled}>查询</Button>
+          <Button onClick={() => { if (datesValid()) onApply() }} disabled={applyDisabled}>查询</Button>
         </div>
       </div>}
     >
@@ -55,9 +69,19 @@ export function QueryDialog({ open, dialogId, title, description, width = 520, c
         onKeyDownCapture={event => {
           if (event.key !== 'Enter' || !(event.target instanceof HTMLInputElement)) return
           // 保留输入法原生选字，并阻止下层字段把这次回车当作查询。
-          if (event.nativeEvent.isComposing || event.keyCode === 229 || event.repeat) event.stopPropagation()
+          if (event.nativeEvent.isComposing || event.keyCode === 229 || event.repeat) {
+            event.stopPropagation()
+            return
+          }
+          // 无效输入框自身的回车由 DatePicker 收起日历并展示原因。
+          if (!event.target.matches('.fc-date-picker input:invalid') && !datesValid()) {
+            event.preventDefault()
+            event.stopPropagation()
+          }
         }}
-      >{children}</div>
+      >
+        <DatePickerResetContext.Provider value={dateReset}>{children}</DatePickerResetContext.Provider>
+      </div>
     </AppDialog>
   )
 }

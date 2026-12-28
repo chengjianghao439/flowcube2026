@@ -12,6 +12,7 @@ const api = vi.hoisted(() => ({
   start: vi.fn(),
   ready: vi.fn(),
   reportShortage: vi.fn(),
+  feedback: vi.fn(),
   container: vi.fn(),
   submitScan: vi.fn(),
   logError: vi.fn(),
@@ -31,7 +32,7 @@ vi.mock('@/hooks/useOfflineScan', () => ({
   useOfflineScan: () => ({ submitScan: api.submitScan, logError: api.logError, logUndo: vi.fn() }),
 }))
 vi.mock('@/hooks/usePdaFeedback', () => ({
-  usePdaFeedback: () => ({ flash: null, ok: api.ok, err: api.err, warn: api.warn }),
+  usePdaFeedback: () => ({ flash: api.feedback() ?? null, ok: api.ok, err: api.err, warn: api.warn }),
 }))
 vi.mock('@/hooks/useCriticalPdaAction', () => ({
   useCriticalPdaAction: () => ({
@@ -231,6 +232,32 @@ test('待拣订单在扣除扫码栏的独立区域内滚动，键盘浏览不�
   expect(host.textContent).toContain('当前扫入：SL20261208002')
 })
 
+test('按商品拣货忙时连扫，自动切到下一单仍提示核对，补扫必须由员工发起', async () => {
+  await mount()
+  await act(async () => { buttonByText('SL20261208003').click() })
+  let finish!: () => void
+  api.submitScan.mockReturnValueOnce(new Promise<void>(resolve => { finish = resolve }))
+  await gunScan('I000002')
+  await gunScan('I000001')
+  expect(host.textContent).toContain('有扫码未计入')
+  api.detail.mockResolvedValue({ ...DETAIL, totalPicked: 10, totalRemaining: 10, lines: [DETAIL.lines[0]] })
+  await act(async () => finish())
+  await settle()
+  expect(host.textContent).toContain('SL20261208002')
+  expect(host.textContent).toContain('有扫码未计入')
+  expect(host.textContent).toContain('补扫')
+  expect(api.submitScan).toHaveBeenCalledTimes(1)
+  await act(async () => { buttonByText('已核对').click() })
+  expect(host.textContent).not.toContain('有扫码未计入')
+  expect(api.submitScan).toHaveBeenCalledTimes(1)
+  await gunScan('I000001')
+  expect(api.submitScan).toHaveBeenCalledTimes(2)
+  expect(api.submitScan).toHaveBeenLastCalledWith(
+    expect.objectContaining({ taskId: 1, itemId: 101, barcode: 'I000001' }), 'sku-stable-key',
+  )
+  expect(api.logError).not.toHaveBeenCalled()
+})
+
 test('点击切换待拣订单后，扫码会落账到选中的订单行并在整单拣齐时自动推进', async () => {
   await mount()
   await act(async () => { buttonByText('SL20261208003').click() })
@@ -294,6 +321,17 @@ test('扫到其他商品条码时拦截并提示核对实物', async () => {
   expect(api.err).toHaveBeenCalledWith(expect.stringContaining('不是当前商品 P000001'))
 })
 
+test('同事已拣齐时，完成页仍告知上次报缺没有登记', async () => {
+  const msg = '报缺未登记。该商品已拣齐，无需登记短缺异常'
+  api.feedback.mockReturnValue({ type: 'err', msg })
+  api.detail.mockResolvedValueOnce({ ...DETAIL, totalRequired: 0, totalPicked: 0, totalRemaining: 0, lines: [] })
+  await mount()
+  expect(host.textContent).toContain('本商品已全部拣齐')
+  expect(host.textContent?.split(msg)).toHaveLength(2)
+  expect(host.textContent).not.toContain('可重新提交')
+  expect(host.textContent).not.toContain('报缺/破损')
+})
+
 test('本商品所有订单均已拣齐时展示完成页并支持返回商品列表', async () => {
   api.detail.mockResolvedValueOnce({
     ...DETAIL,
@@ -306,4 +344,42 @@ test('本商品所有订单均已拣齐时展示完成页并支持返回商品�
   expect(host.textContent).toContain('本商品已全部拣齐')
   await act(async () => { buttonByText('返回商品列表').click() })
   expect(host.textContent).toContain('当前路径：/pda/picking')
+})
+
+test.each(['拣齐', '退出任务池', '主动改选'] as const)('%s 切换扫入订单，不将未确认的同商品箱码带到下一单', async change => {
+  // 同仓、同商品，两个订单都能拣这一箱，不能依赖后端商品校验发现输错单。
+  const second = { ...DETAIL.lines[1], suggestions: DETAIL.lines[0].suggestions }
+  api.detail.mockResolvedValue({ ...DETAIL, lines: [DETAIL.lines[0], second] })
+  await mount()
+  await act(async () => { buttonByText(second.saleOrderNo!).click() })
+  await act(async () => { buttonByText('手动输入').click() })
+  const input = host.querySelector<HTMLInputElement>('[data-scanner-manual]')!
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, 'I000001')
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  const refresh = async (lines: PdaSkuPickDetail['lines']) => {
+    api.detail.mockResolvedValue({ ...DETAIL, lines })
+    await act(async () => { await qc.refetchQueries({ queryKey: ['pda-sku-pick-detail', DETAIL.productId] }) })
+    await settle()
+  }
+  await refresh([DETAIL.lines[0], { ...second, pickedQty: 2, remaining: 8, taskTotalPicked: 2 }])
+  expect(input.isConnected).toBe(true)
+  expect(input.value).toBe('I000001')
+  expect(api.warn).not.toHaveBeenCalled()
+  if (change === '主动改选') {
+    await act(async () => { buttonByText(DETAIL.lines[0].saleOrderNo!).click() })
+  } else {
+    await refresh(change === '拣齐'
+      ? [DETAIL.lines[0], { ...second, pickedQty: 10, remaining: 0, taskTotalPicked: 10 }]
+      : [DETAIL.lines[0]])
+  }
+  expect(host.textContent).toContain('当前扫入：SL20261208002')
+  await act(async () => { input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })) })
+  expect(api.submitScan).not.toHaveBeenCalled()
+  expect(host.querySelector('[data-scanner-manual]')).toBeNull()
+  expect(api.warn).toHaveBeenCalledWith(expect.stringMatching(/订单.*重新扫/))
+  await gunScan('I000001')
+  expect(api.submitScan).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({ taskId: 1, itemId: 101, barcode: 'I000001', qty: 6 }), 'sku-stable-key')
 })

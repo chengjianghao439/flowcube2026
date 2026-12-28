@@ -109,7 +109,11 @@ async function downloadPriceListTemplate(req, res, next) {
 async function importPriceListItems(req, res, next) {
   try {
     if (!req.file) throw new AppError('请上传文件', 400)
-    const result = await importService.importPriceListItems({ fileBuffer: req.file.buffer })
+    const operator = getOperatorFromRequest(req)
+    const result = await importService.importPriceListItems({
+      fileBuffer: req.file.buffer, operator, requestKey: extractRequestKey(req),
+    })
+    req.documentChangeHandled = operator.changeAuditHandled === true
     return successResponse(res, result.data, result.message)
   } catch (error) {
     next(error)

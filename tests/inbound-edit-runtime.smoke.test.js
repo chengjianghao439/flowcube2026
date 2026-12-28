@@ -27,6 +27,38 @@ async function unchanged(id, context, body, options) {
   return response
 }
 
+test('历史错仓占量不能用于候选浏览、建单或编辑，取消占量后可以原量编辑', async () => {
+  const po = await ctx.purchase({ warehouse: ctx.otherWarehouse })
+  const local = await ctx.draft(po, 5), remote = await ctx.draft(po, 7)
+  const scoped = { user: 'scoped' }
+  const read = path => ctx.ok('GET', path, undefined, scoped)
+  const base = `/inbound-tasks/${local.taskId}`
+  const candidates = `/inbound-tasks/purchase-items?supplierId=${po.supplier.id}&purchaseItemIds=${po.itemId}`
+  const editList = `${base}/edit-purchase-items?purchaseItemIds=${po.itemId}`
+  assert.equal(list(await read(candidates))[0].remainingQty, 88)
+  await ctx.pool.query('UPDATE inbound_tasks SET warehouse_id=? WHERE id=?', [ctx.warehouse.id, remote.taskId])
+  const otherBefore = await ctx.taskFacts(remote.taskId)
+  assert.deepEqual(list(await read(candidates)), [])
+  assert.deepEqual(list(await read(editList)), [])
+  assert.equal(list(await ctx.ok('GET', candidates))[0].remainingQty, 88, '双仓人员能核对实占')
+  const context = await read(`${base}/edit-context`)
+  assert.equal(context.candidates[0].sourceAvailable, false)
+  assert.equal(context.candidates[0].assignedQty, null)
+  assert.equal(context.candidates[0].remainingQty, 0)
+  const items = [{ purchaseItemId: po.itemId, qty: 6 }]
+  await unchanged(local.taskId, context, ctx.body(context, items), scoped)
+  const key = randomUUID()
+  reject(await ctx.request('POST', '/inbound-tasks', ctx.createBody(items), { ...scoped, key }), 400)
+  assert.deepEqual(await ctx.receipt(key), [])
+  assert.deepEqual(await ctx.taskFacts(remote.taskId), otherBefore)
+  await ctx.pool.query('UPDATE inbound_tasks SET status=5 WHERE id=?', [remote.taskId])
+  const refreshed = await read(`${base}/edit-context`)
+  assert.equal(list(await read(candidates))[0].remainingQty, 95)
+  assert.equal(list(await read(editList))[0].remainingQty, 100)
+  must(await ctx.edit(local.taskId, ctx.body(refreshed, items), scoped))
+  assert.equal(list(await read(candidates))[0].remainingQty, 94)
+})
+
 test('真实HTTP权限、仓库范围和当前权限前置', async () => {
   const po = await ctx.purchase(), draft = await ctx.draft(po), context = await ctx.context(draft.taskId)
   for (const user of ['viewer', 'denied']) {

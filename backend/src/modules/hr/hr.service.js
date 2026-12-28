@@ -1,4 +1,6 @@
+const { createHash } = require('node:crypto')
 const { pool } = require('../../config/db')
+const { withTransaction } = require('../../utils/tx')
 const AppError = require('../../utils/AppError')
 const { generateDailyCode } = require('../../utils/codeGenerator')
 const { calcMonthlyTax, netPay } = require('./hr.tax')
@@ -41,7 +43,8 @@ function fmtEmp(r) {
   return {
     id: Number(r.id), empNo: r.emp_no, name: r.name,
     idCardNo: r.id_card_no, departmentId: r.department_id != null ? Number(r.department_id) : null,
-    departmentName: r.department_name, hireDate: r.hire_date, status: Number(r.status), isActive: !!r.is_active,
+    departmentName: r.department_name, hireDate: r.hire_date instanceof Date ? beijingTodayYmd(r.hire_date) : r.hire_date,
+    status: Number(r.status), isActive: !!r.is_active,
   }
 }
 
@@ -95,43 +98,82 @@ async function updateEmployee(id, { name, idCardNo, departmentId, departmentName
   } catch (e) { await conn.rollback(); throw e } finally { conn.release() }
 }
 
-async function getSocialRates({ year, companyId = 1 } = {}) {
-  const cid = Number(companyId) || 1
-  const y = String(year || beijingTodayYmd().slice(0, 4))
-  const [[row]] = await pool.query('SELECT * FROM hr_social_rates WHERE company_id=? AND year=?', [cid, y])
+// 版本仅表示本账套、本年度的原值。用库内 DECIMAL 文本核对，未建与已建全零分开。
+function rateRevision(cid, year, row) {
+  const snapshot = row ? [row.id, row.social_company_rate, row.social_personal_rate,
+    row.fund_company_rate, row.fund_personal_rate, row.base_min, row.base_max] : null
+  return createHash('sha256').update(JSON.stringify([cid, year, snapshot])).digest('hex')
+}
+
+async function readSocialRates(db, cid, y, forUpdate = false) {
+  const [[row]] = await db.query(
+    `SELECT id, year, social_company_rate, social_personal_rate, fund_company_rate, fund_personal_rate,
+            base_min, base_max FROM hr_social_rates WHERE company_id=? AND year=?${forUpdate ? ' FOR UPDATE' : ''}`,
+    [cid, y],
+  )
   if (!row) {
-    return { year: y, companyId: cid, socialCompanyRate: 0, socialPersonalRate: 0, fundCompanyRate: 0, fundPersonalRate: 0, baseMin: 0, baseMax: 0 }
+    return { year: y, companyId: cid, revision: rateRevision(cid, y, null),
+      socialCompanyRate: 0, socialPersonalRate: 0, fundCompanyRate: 0, fundPersonalRate: 0,
+      baseMin: 0, baseMax: 0, baseMinText: '0.00', baseMaxText: '0.00' }
   }
   return {
     id: Number(row.id),
     year: row.year,
     companyId: cid,
+    revision: rateRevision(cid, row.year, row),
     socialCompanyRate: Number(row.social_company_rate),
     socialPersonalRate: Number(row.social_personal_rate),
     fundCompanyRate: Number(row.fund_company_rate),
     fundPersonalRate: Number(row.fund_personal_rate),
     baseMin: Number(row.base_min),
     baseMax: Number(row.base_max),
+    baseMinText: String(row.base_min),
+    baseMaxText: String(row.base_max),
   }
 }
 
-async function upsertSocialRates({ year, socialCompanyRate = 0, socialPersonalRate = 0, fundCompanyRate = 0, fundPersonalRate = 0, baseMin = 0, baseMax = 0 }, operator, companyId = 1) {
+async function getSocialRates({ year, companyId = 1 } = {}) {
+  return readSocialRates(pool, Number(companyId) || 1, String(year || beijingTodayYmd().slice(0, 4)))
+}
+
+function rateConflict() {
+  return new AppError('本年度的社保公积金比例已变化，请重新读取并核对后再保存。', 409, 'HR_RATE_REVISION_CONFLICT')
+}
+
+async function upsertSocialRates(input, operator, companyId = 1) {
+  const { values, expectedRevision } = input
+  const { year, socialCompanyRate, socialPersonalRate, fundCompanyRate, fundPersonalRate, baseMin, baseMax } = values ?? input
   const cid = Number(companyId) || 1
   const y = String(year || '').trim()
   if (!/^\d{4}$/.test(y)) throw new AppError('年度格式应为 YYYY', 400)
-  await pool.query(
-    `INSERT INTO hr_social_rates (company_id, year, social_company_rate, social_personal_rate, fund_company_rate, fund_personal_rate, base_min, base_max)
-     VALUES (?,?,?,?,?,?,?,?)
-     ON DUPLICATE KEY UPDATE
-       social_company_rate=VALUES(social_company_rate),
-       social_personal_rate=VALUES(social_personal_rate),
-       fund_company_rate=VALUES(fund_company_rate),
-       fund_personal_rate=VALUES(fund_personal_rate),
-       base_min=VALUES(base_min),
-       base_max=VALUES(base_max)`,
-    [cid, y, Number(socialCompanyRate) || 0, Number(socialPersonalRate) || 0, Number(fundCompanyRate) || 0, Number(fundPersonalRate) || 0, Number(baseMin) || 0, Number(baseMax) || 0],
-  )
-  return getSocialRates({ year: y, companyId: cid })
+  const fields = [socialCompanyRate, socialPersonalRate, fundCompanyRate, fundPersonalRate, baseMin, baseMax]
+  return withTransaction(async conn => {
+    // 先锁账套，与持有账套写锁的核算、发放互斥。不同年度之间仍可同时保存。
+    await conn.query('SELECT id FROM acct_companies WHERE id = ? FOR SHARE', [cid])
+    if (!values || expectedRevision === rateRevision(cid, y, null)) {
+      // 空年直接竞争唯一键，避免同时在空区间加锁。旧页无原值依据，仅允许这一条路径。
+      try {
+        await conn.query(
+          `INSERT INTO hr_social_rates (company_id, year, social_company_rate, social_personal_rate,
+             fund_company_rate, fund_personal_rate, base_min, base_max) VALUES (?,?,?,?,?,?,?,?)`,
+          [cid, y, ...fields],
+        )
+      } catch (error) {
+        if (error.code !== 'ER_DUP_ENTRY') throw error
+        if (!values) throw new AppError('本年度已有配置，请更新客户端后重新读取并核对。', 409, 'HR_RATE_REVISION_REQUIRED')
+        throw rateConflict()
+      }
+    } else {
+      const current = await readSocialRates(conn, cid, y, true)
+      if (current.id == null || current.revision !== expectedRevision) throw rateConflict()
+      await conn.query(
+        `UPDATE hr_social_rates SET social_company_rate=?, social_personal_rate=?, fund_company_rate=?,
+           fund_personal_rate=?, base_min=?, base_max=? WHERE company_id=? AND year=?`,
+        [...fields, cid, y],
+      )
+    }
+    return readSocialRates(conn, cid, y)
+  })
 }
 
 // ── 工资单 ────────────────────────────────────────────────────────────
@@ -340,7 +382,15 @@ async function calculatePayroll(id, operator, companyId = 1) {
 /** 批量保存草稿工资明细应发额（单事务，避免逐行保存） */
 async function batchUpdatePayrollLines(id, lines = [], operator, companyId = 1) {
   if (!Array.isArray(lines) || !lines.length) throw new AppError('请提供工资明细', 400)
-  for (const item of lines) validateGross(Number(item.gross))
+  const ids = new Set()
+  const updates = lines.map(item => {
+    const lineId = item?.lineId
+    if (!Number.isSafeInteger(lineId) || lineId < 1 || ids.has(lineId)) {
+      throw new AppError('工资明细编号无效或重复，请核对后重新保存', 400)
+    }
+    ids.add(lineId)
+    return { lineId, detail: { grossEntered: true, gross: validateGross(item.gross) } }
+  })
   const cid = Number(companyId) || 1
   const conn = await pool.getConnection()
   try {
@@ -349,19 +399,26 @@ async function batchUpdatePayrollLines(id, lines = [], operator, companyId = 1) 
     if (!payroll) throw new AppError('工资单不存在', 404)
     if (Number(payroll.status) !== 1) throw new AppError('仅草稿工资单可修改应发工资', 409)
     await assertNoCalculatedSuccessor(conn, cid, payroll.period)
-    let updated = 0
-    for (const item of lines) {
-      const gross = validateGross(Number(item.gross))
-      const [r] = await conn.query(
-        `UPDATE hr_payroll_lines l JOIN hr_employees e ON e.id=l.employee_id AND e.company_id=?
-            SET l.gross=?, l.detail_json=?
-          WHERE l.id=? AND l.payroll_id=?`,
-        [cid, gross, JSON.stringify({ grossEntered: true, gross }), Number(item.lineId), Number(id)],
-      )
-      updated += r.affectedRows
-    }
+    // 锁定本账套、本单的全部目标后再更新。重复保存相同金额也算成功，不依赖驱动的变更行数。
+    const [locked] = await conn.query(
+      `SELECT l.id FROM hr_payroll_lines l JOIN hr_employees e ON e.id=l.employee_id AND e.company_id=?
+       WHERE l.payroll_id=? AND l.id IN (?) ORDER BY l.id FOR UPDATE`,
+      [cid, Number(id), [...ids]],
+    )
+    if (locked.length !== ids.size) throw new AppError('工资明细不存在或不属于本单，整批未保存', 404)
+    await conn.query(
+      `UPDATE hr_payroll_lines l JOIN hr_employees e ON e.id=l.employee_id AND e.company_id=?
+       JOIN JSON_TABLE(?, '$[*]' COLUMNS (
+         line_id BIGINT UNSIGNED PATH '$.lineId' ERROR ON EMPTY ERROR ON ERROR,
+         gross DECIMAL(16,2) PATH '$.detail.gross' ERROR ON EMPTY ERROR ON ERROR,
+         detail JSON PATH '$.detail' ERROR ON EMPTY ERROR ON ERROR
+       )) AS inputs ON inputs.line_id=l.id
+       SET l.gross=inputs.gross, l.detail_json=inputs.detail
+       WHERE l.payroll_id=?`,
+      [cid, JSON.stringify(updates), Number(id)],
+    )
     await conn.commit()
-    return { payrollId: Number(id), updated }
+    return { payrollId: Number(id), updated: locked.length }
   } catch (e) { await conn.rollback(); throw e } finally { conn.release() }
 }
 
@@ -386,7 +443,10 @@ async function accruePayroll(id, operator, companyId = 1) {
     const gross = Number(payroll.total_gross)
     const sc = Number(payroll.total_social_company)
     const sp = round2(lines.reduce((sum, line) => sum + Number(line.social_personal), 0))
-    await conn.query('UPDATE hr_payrolls SET accrued_at=NOW() WHERE id=?', [Number(id)])
+    await conn.query(
+      'UPDATE hr_payrolls SET accrued_at=COALESCE(accrued_at, NOW()) WHERE id=? AND company_id=?',
+      [Number(id), cid],
+    )
     await conn.commit()
     return { id: Number(id), period, accrueDate, accrualVoucherId: null, gross, socialCompany: sc, socialPersonal: sp }
   } catch (e) { await conn.rollback(); throw e } finally { conn.release() }

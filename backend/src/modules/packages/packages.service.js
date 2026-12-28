@@ -3,6 +3,7 @@ const { assertTaskShipmentQuantity } = require('../sale/sale.shipping-quantity')
 const { assertQtyScale } = require('../../utils/qtyPrecision')
 const { roundQty } = require('../../utils/unitConversion')
 const { beginResourceOperationRequest, completeOperationRequest } = require('../../utils/operationRequest')
+const { addItemIntent, removeItemIntent } = require('../warehouse-tasks/warehouse-scan-intent')
 const { pool } = require('../../config/db')
 const AppError = require('../../utils/AppError')
 const printJobs = require('../print-jobs/print-jobs.service')
@@ -63,9 +64,9 @@ async function listByTask(taskId, scopeWarehouseIds = null) {
   // 箱贴打印状态：PDA 打包页要能看出「为什么完成打包被拦」。此前打印未完成只在
   // 服务端校验里报错，页面什么都不显示，操作员只能反复点「完成打包并进入待出库」
   // （2026-09-17 验收 ISSUE-003）。
-  const { statusKey, printStateLabel } = require('../print-jobs/print-jobs.status')
+  const { statusKey, printStateLabel, deriveGenericBarcodeStatus } = require('../print-jobs/print-jobs.status')
   const [jobs] = await pool.query(
-    `SELECT j.id AS job_id, j.ref_id, j.status, j.error_message
+    `SELECT j.id AS job_id, j.ref_id, j.status, j.printer_id, j.error_message
        FROM print_jobs j
        INNER JOIN (
          SELECT ref_id, MAX(id) AS max_id
@@ -77,10 +78,13 @@ async function listByTask(taskId, scopeWarehouseIds = null) {
   )
   const jobMap = {}
   jobs.forEach(j => {
+    // 已分配任务的超时和未分配机器可能共用错误文本。只同步超时语义，保留打包页原状态契约。
+    const derived = deriveGenericBarcodeStatus(j)
+    const timeout = derived.statusKey === 'timeout'
     jobMap[j.ref_id] = {
       jobId: Number(j.job_id),
-      key: statusKey(j.status),
-      label: printStateLabel(j.status),
+      key: timeout ? derived.statusKey : statusKey(j.status),
+      label: timeout ? derived.printStateLabel : printStateLabel(j.status),
       errorMessage: j.error_message || null,
     }
   })
@@ -99,6 +103,23 @@ async function listByTask(taskId, scopeWarehouseIds = null) {
   }))
 }
 
+// 历史建箱回执不含备注。任务已锁，只按原任务、箱号和条码核对建箱时保存的原文。
+// 封箱、作废或任务推进不会改变备注，不能依当前状态或箱内明细推断建箱请求。
+function createPackageIntent(taskId, remark) {
+  return {
+    body: { remark },
+    async matchesLegacy(conn, { action, responseData: data }) {
+      if (action !== `${CREATE_PACKAGE_ACTION}.${taskId}` || data.warehouseTaskId !== Number(taskId)
+        || !Number.isSafeInteger(data.id) || data.id <= 0 || !/^L\d+$/.test(data.barcode)) return false
+      const [[box]] = await conn.query(
+        'SELECT barcode, remark FROM packages WHERE id=? AND warehouse_task_id=? FOR SHARE',
+        [data.id, taskId],
+      )
+      return box?.barcode === data.barcode && box.remark === remark
+    },
+  }
+}
+
 // ─── 创建新物流条码（L + 6位 ID）───────────────────────────────────────────────
 async function createPackage(taskId, remark = null, scopeWarehouseIds = null, pdaWarehouseId = null, { requestKey, userId } = {}) {
   const conn = await pool.getConnection()
@@ -114,6 +135,7 @@ async function createPackage(taskId, remark = null, scopeWarehouseIds = null, pd
     const requestState = requestKey ? await beginResourceOperationRequest(conn, {
       requestKey, action: CREATE_PACKAGE_ACTION, userId,
       resourceType: 'warehouse_task', resourceId: taskId,
+      intent: createPackageIntent(taskId, remark),
     }) : null
     if (requestState?.replay) {
       await conn.commit()
@@ -228,6 +250,7 @@ async function addItem(packageId, { productCode, labelBarcode, qty }, { requestK
       // base action：helper 会**无条件**再拼 `.resourceId`（`scopedAction = base.resourceId`），
       // 所以这里传 `package.add`，由 resourceId 绑定到具体箱子
       action: 'package.add',
+      intent: addItemIntent({ labelBarcode, productCode, qty }),
       userId: userId || null,
       resourceType: 'package',
       resourceId: packageId,
@@ -537,6 +560,7 @@ async function removeItem(packageId, { itemId, qty }, { requestKey, userId, scop
       requestKey,
       // base action：helper 会**无条件**再拼 `.resourceId`，所以这里传 `package.remove-item`
       action: 'package.remove-item',
+      intent: removeItemIntent({ itemId, qty }),
       userId: userId || null,
       resourceType: 'package',
       resourceId: packageId,

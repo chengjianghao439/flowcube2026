@@ -74,8 +74,10 @@ test('P0-4: 采购单提交时拦截含 0 元单价明细（400 PURCHASE_ZERO_PR
   const file = path.resolve(__dirname, '../backend/src/modules/purchase/purchase.service.js')
   const conn = {
     async query(sql) {
-      if (sql.includes('SELECT product_name, unit_price FROM purchase_order_items')) {
-        return [[{ product_name: '零价测试商品', unit_price: '0.0000' }]]
+      if (sql.includes('FROM purchase_order_items i')) {
+        assert.match(sql, /SELECT i\.product_name, i\.unit_price, i\.unit, p\.unit AS current_unit/)
+        assert.match(sql, /LEFT JOIN product_items p ON p\.id=i\.product_id[\s\S]*WHERE i\.order_id = \?[\s\S]*FOR SHARE$/)
+        return [[{ product_name: '零价测试商品', unit_price: '0.0000', unit: '件', current_unit: '件' }]]
       }
       throw new Error('Unexpected SQL after zero-price guard: ' + sql)
     },
@@ -94,6 +96,7 @@ test('P0-4: 采购单提交时拦截含 0 元单价明细（400 PURCHASE_ZERO_PR
       if (id.endsWith('/warehouseScope')) return { assertInScope: () => {}, scopeFilter: () => ({ sql: '', params: [] }) }
       if (id.endsWith('/documentStatusRules')) return { assertStatusAction: () => ({ from: [1], to: 2 }) }
       if (id.endsWith('/purchaseOrderStatus')) return { PURCHASE_STATUS_NAME: { 1: '草稿' } }
+      if (id === './purchase.unit-guard') return require('../backend/src/modules/purchase/purchase.unit-guard')
       return new Proxy({}, { get: () => async () => {} })
     },
   }, { filename: file })

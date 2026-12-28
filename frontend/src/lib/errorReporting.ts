@@ -1,6 +1,8 @@
 import type { ErrorInfo } from 'react'
 import apiClient from '@/api/client'
 import { useAuthStore } from '@/store/authStore'
+import { isRegisteredErpRoute, ROUTE_ALIASES } from '@/router/routeDefinitions'
+import { getHashRouterWindowLocation } from '@/router/hashLocation'
 
 const SENTRY_DSN = (import.meta.env.VITE_SENTRY_DSN as string | undefined) || ''
 const SENTRY_ENABLED = SENTRY_DSN.length > 0
@@ -8,6 +10,18 @@ const SENTRY_ENABLED = SENTRY_DSN.length > 0
 export interface RenderErrorContext {
   boundary: 'global' | 'tab' | 'pda'
   label?: string
+}
+
+// 只发页面位置，避免上传查询条件、会话编号、单据主键和桌面端本机路径。
+function reportPage() {
+  if (typeof window === 'undefined') return ''
+  const pathname = getHashRouterWindowLocation().pathname.split('#', 1)[0]
+  const path = ROUTE_ALIASES[pathname] ?? pathname
+  if (['/login', '/403', '/no-access'].includes(path)) return path
+  if (path.startsWith('/assistant/')) return '/assistant'
+  const pda = path.match(/^\/pda(?:\/[a-z][a-z-]*)?(?:\/(?:bin|sku))?(?=\/|$)/)
+  if (pda) return pda[0]
+  return isRegisteredErpRoute(path) ? path.split(/\/\d+(?:\/|$)/, 1)[0] : '/'
 }
 
 /**
@@ -46,7 +60,7 @@ export function reportReactRenderError(
       message,
       stack: error?.stack || '',
       componentStack: info?.componentStack || '',
-      url: typeof window !== 'undefined' ? window.location.href : '',
+      url: reportPage(),
     }, { skipGlobalError: true }).catch(() => { /* 忽略上报失败 */ })
   } catch { /* 忽略 */ }
 }

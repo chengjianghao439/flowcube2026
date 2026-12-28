@@ -308,3 +308,217 @@ test('限定仓库且没有可见明细的采购计划不返回历史', async ()
   })
   await assert.rejects(registry.loadDocument('plan', 1, { warehouseIds: [3] }), /无权查看/)
 })
+
+function progressReader(pool) {
+  return load('backend/src/modules/document-activity/document-progress.js', {
+    '../../config/db': { pool },
+    '../print-jobs/print-jobs.status': {
+      deriveInboundBarcodeStatus: () => ({ printStateLabel: '已打印' }),
+      deriveGenericBarcodeStatus: () => ({ printStateLabel: '已打印' }),
+    },
+    '../warehouse-tasks/warehouse-tasks.handoff': { readTaskHandoffs: async () => ({ rows: [], confirmations: [] }) },
+    '../inbound-tasks/inbound-tasks.status': {},
+    '../../utils/inboundThresholds': { getInboundClosureThresholds: async () => ({}) },
+    '../../engine/inventoryEngine': { MOVE_TYPE: {} },
+    '../../utils/warehouseScope': require('../backend/src/utils/warehouseScope'),
+  })
+}
+
+test('调拨进度按实际核销、短发收齐和旧版损耗分别展示，未发计划不计为运输损耗', async () => {
+  const { buildProgress } = progressReader({ query: async () => [[]] })
+  async function progress(closedReason, receivedQty) {
+    const { sections } = await buildProgress('transfer', 9, {
+      status: closedReason ? 4 : 3, closedReason, items: [{ quantity: 10, deductedQty: 6, receivedQty }],
+    }, {})
+    return sections[0]
+  }
+  const short = await progress('force_close', 6)
+  assert.match(short.description, /短发/)
+  assert.doesNotMatch(short.description, /运输损耗核销/)
+  assert.equal(short.rows[0].transportLossQty, 0)
+  assert.equal(short.columns.some(c => c.key === 'transportLossQty'), false)
+  for (const reason of ['discrepancy_closed', 'force_close']) {
+    const loss = await progress(reason, 1)
+    assert.equal(loss.rows[0].transportLossQty, 5)
+    assert.equal(loss.rows[0].inTransitQty, 0)
+    assert.ok(loss.columns.some(c => c.key === 'transportLossQty'))
+    assert.match(loss.description, /损耗/)
+  }
+  const open = await progress(null, 1)
+  assert.equal(open.rows[0].transportLossQty, 0)
+  assert.equal(open.rows[0].inTransitQty, 5)
+})
+
+test('销退活动只读一次可见任务，关联记录、历史路径和收货明细使用相同任务号', async () => {
+  const calls = []
+  const pool = { async query(sql, params) {
+    if (sql.includes('FROM return_tasks WHERE')) {
+      calls.push([sql, params])
+      assert.match(sql, /deleted_at IS NULL/)
+      assert.match(sql, /warehouse_id IN \(\?\)/)
+      assert.deepEqual(Array.from(params[1]), [8])
+      return [[{ id: 11, task_no: 'RT11', status: 5 }]]
+    }
+    if (sql.includes('FROM return_task_items')) assert.deepEqual(Array.from(params[0]), [11])
+    if (sql.includes('FROM return_order_events')) return [[
+      { id: 1, title: '原始历史' },
+      { id: 2, title: '本仓收货', payload_json: { taskId: '11', taskNo: 'RT11' } },
+      { id: 3, title: '他仓收货', payload_json: { taskId: 12 } },
+      { id: 4, title: '错任务号', payload_json: { taskId: 11, taskNo: 'RT12' } },
+      { id: 5, title: '错任务类型', event_type: 'RETURN_REVERSE_REQUESTED', payload_json: { taskId: 11, inventoryDirection: 'out' } },
+      { id: 6, title: '本仓返货', event_type: 'RETURN_REVERSE_REQUESTED', payload_json: { taskId: 15, taskNo: 'OUT15', inventoryDirection: 'out' } },
+      { id: 7, title: '错出入方向', event_type: 'RETURN_RECEIVE_RECORDED', payload_json: { taskId: 15, inventoryDirection: 'out' } },
+      { id: 8, title: '损坏任务号', payload_json: { taskId: [11] } },
+      { id: 9, title: '旧单据事件', payload_json: { source: 'legacy' } },
+      { id: 10, title: '只有错任务号', payload_json: { taskNo: 'RT12' } },
+    ]]
+    if (sql.includes('FROM warehouse_tasks')) {
+      assert.match(sql, /sale_return_out/)
+      assert.match(sql, /return_id\s*=\s*\?/)
+      assert.match(sql, /deleted_at IS NULL/)
+      assert.match(sql, /warehouse_id IN \(\?\)/)
+      return [[{ id: 15, task_no: 'OUT15' }]]
+    }
+    if (sql.includes('e.document_id IN')) {
+      assert.equal(params[0], 'return-task')
+      assert.deepEqual(Array.from(params[1]), [11])
+      return [[{ id: 44, document_type: 'return-task', document_id: 11, title: '可见的退货操作' }]]
+    }
+    if (sql.includes('FROM operation_logs') && params[0].startsWith('/api/return-tasks/')) {
+      assert.deepEqual(Array.from(params), ['/api/return-tasks/11', '/api/return-tasks/11/%'])
+    }
+    return [[]]
+  } }
+  const activity = load('backend/src/modules/document-activity/document-activity.service.js', {
+    '../../config/db': { pool },
+    './document-registry': { loadDocument: async () => ({ id: 1, warehouseId: 8 }) },
+    '../../utils/warehouseScope': require('../backend/src/utils/warehouseScope'),
+    './document-operation': require('../backend/src/modules/document-activity/document-operation'),
+    './document-change-audit': { parsePayload: value => value ?? null },
+    './document-progress': progressReader(pool),
+    '../fulfillment/fulfillment.service': { events: async () => [] },
+  })
+  const result = await activity.getActivity('sale-return', 1, { warehouseIds: [8] })
+  assert.equal(calls.length, 1)
+  assert.deepEqual(Array.from(result.events, e => e.title).sort(), ['可见的退货操作','本仓收货','原始历史','旧单据事件','本仓返货'].sort())
+  assert.deepEqual(Array.from(result.events.filter(e => e.source === '操作记录'), e => e.title), ['可见的退货操作'])
+})
+
+test('采退业务事件沿用进度已核仓库任务，不回流跨仓任务摘要或人员', async () => {
+  const pool = { async query(sql) {
+    if (sql.includes('FROM return_order_events')) return [[
+      { id: 1, title: '采退原始单据' },
+      { id: 2, title: '采退本仓作业', payload_json: { taskId: 21, taskNo: 'W21', inventoryDirection: 'out' } },
+      { id: 3, title: '他仓作业', created_by_name: '他仓人员', payload_json: { taskId: 22, taskNo: 'W22' } },
+      { id: 4, title: '错误方向', payload_json: { taskId: 21, inventoryDirection: 'in' } },
+    ]]
+    if (sql.includes('FROM warehouse_tasks')) {
+      return [sql.includes('warehouse_id IN') ? [{ id: 21, task_no: 'W21' }] : [{ id: 21, task_no: 'W21' }, { id: 22, task_no: 'W22' }]]
+    }
+    return [[]]
+  } }
+  const service = load('backend/src/modules/document-activity/document-activity.service.js', {
+    '../../config/db': { pool },
+    './document-registry': { loadDocument: async () => ({ id: 1, warehouseId: 8 }) },
+    './document-operation': require('../backend/src/modules/document-activity/document-operation'),
+    './document-change-audit': { parsePayload: value => value ?? null },
+    './document-progress': progressReader(pool),
+    '../fulfillment/fulfillment.service': { events: async () => [] },
+  })
+  const result = await service.getActivity('purchase-return', 1, { warehouseIds: [8] })
+  assert.deepEqual(Array.from(result.events, e => e.title).sort(), ['采退原始单据','采退本仓作业'].sort())
+  assert.doesNotMatch(JSON.stringify(result), /他仓|错误方向/)
+})
+
+test('收货进度只传展示列，不能通过活动读取采购单价、原单行或内部备注', async () => {
+  const { buildProgress } = progressReader({ query: async () => [[]] })
+  const product = { productCode: 'P', articleNumber: 'A', spec: 'S', productName: '商品', color: '白', unit: '件' }
+  const item = { ...product, orderedQty: 4, receivedQty: 3.1, putawayQty: 1.2, purchaseItemId: 9, unitPrice: 32, remark: '采购备注', unexpected: '未来字段' }
+  const { sections } = await buildProgress('inbound', 11, { status: 3, items: [item] }, { warehouseIds: [8] })
+  const progress = sections.find(s => s.group === 'progress')
+  assert.deepEqual({ ...progress.rows[0] }, { ...product, orderedQty: 4, receivedQty: 3.1, putawayQty: 1.2, waitingQty: 1.9 })
+  assert.deepEqual(Object.keys(progress.rows[0]).sort(), Array.from(progress.columns, c => c.key).sort())
+})
+
+for (const [type, id] of [['inbound', 11], ['sale-return', 13]]) {
+  test(`${type} 原办理记录、现存实物和打印历史分别核仓，往返调拨不能带出他仓记录`, async t => {
+    const { db, pool } = require('./helpers/changeRecordsActivityScope').activityPrintFixture(t)
+    const { buildProgress } = progressReader(pool)
+    async function activity(warehouseIds) {
+      const { sections } = await buildProgress(type, id, { status: 4 }, { warehouseIds })
+      const box = sections.find(s => s.group === 'containers').rows[0]
+      const jobs = sections.find(s => s.group === 'print').rows
+      return { box, jobs }
+    }
+    function checkMasked({ box, jobs }) {
+      assert.equal(box.initialQty, 10)
+      assert.equal(box.remainingQty, null)
+      assert.equal(box.status, null)
+      assert.equal(box.state, '历史记录')
+      assert.equal(box.locationCode, null)
+      assert.ok(jobs.some(j => j.printerName === '机-A'))
+      assert.deepEqual(Array.from(jobs, j => j.id), type === 'inbound' ? [42,41,40] : [45])
+      assert.doesNotMatch(JSON.stringify(jobs), /机-B|ERR-|39/)
+    }
+    checkMasked(await activity([8]))
+    for (const all of [[8,9], null]) {
+      const { box, jobs } = await activity(all)
+      assert.equal(box.remainingQty, 7)
+      assert.equal(box.locationCode, 'LOC-B')
+      assert.ok(jobs.some(j => j.printerName === '机-B' && j.error_message === 'ERR-OTHER'))
+    }
+    db.exec('UPDATE inventory_containers SET location_id=NULL, status=4, transfer_order_id=98')
+    checkMasked(await activity([8]))
+    const outgoing = (await activity([8,9])).box
+    assert.equal(outgoing.state, '调拨在途')
+    assert.equal(outgoing.status, 4)
+    assert.equal(outgoing.locationCode, null)
+    assert.equal(outgoing.remainingQty, 7)
+    db.exec('UPDATE inventory_containers SET warehouse_id=8, location_id=NULL, status=4, transfer_order_id=99')
+    assert.equal((await activity([8])).box.state, '调拨在途')
+    db.exec('UPDATE inventory_containers SET location_id=28, status=1, transfer_order_id=NULL')
+    const returned = await activity([8])
+    assert.equal(returned.box.remainingQty, 7)
+    assert.equal(returned.box.locationCode, 'LOC-A')
+    assert.doesNotMatch(JSON.stringify(returned.jobs), /机-B|ERR-|39/)
+    db.exec('UPDATE inventory_containers SET location_id=29')
+    assert.equal((await activity([8])).box.locationCode, null)
+    db.exec('UPDATE inventory_containers SET deleted_at=1')
+    checkMasked(await activity([8]))
+  })
+}
+
+test('装箱活动保留本仓包裹及标签记录，打印机改仓后隐藏其标识及错误详情', async t => {
+  const { pool } = require('./helpers/changeRecordsActivityScope').activityPrintFixture(t)
+  const { buildProgress } = progressReader(pool)
+  async function labels(warehouseIds) {
+    const doc = { tasks: [{ taskId: 14 }], activityTaskAccessChecked: true }
+    const { sections } = await buildProgress('sale', 1, doc, { warehouseIds })
+    return sections.find(s => s.title === '装箱与箱贴打印').rows
+  }
+  const rows = await labels([8])
+  assert.deepEqual(Array.from(rows, r => r.jobId), [47])
+  assert.equal(rows[0].barcode, 'PK')
+  assert.equal(rows[0].printer_id, null)
+  assert.equal(rows[0].printerName, null)
+  assert.equal(rows[0].error_message, null)
+  const all = await labels(null)
+  assert.deepEqual(Array.from(all, r => r.jobId), [48,47])
+  assert.equal(all[1].error_message, 'ERR-B')
+})
+
+test('采购活动逐行补数只汇总可见仓有效收货，软删和已取消任务不计入', async t => {
+  const { pool } = require('./helpers/changeRecordsActivityScope').activityPurchaseFixture(t)
+  const { buildProgress } = progressReader(pool)
+  async function line(warehouseIds) {
+    const doc = { items: [{ id: 32, quantity: 15 }] }
+    return (await buildProgress('purchase', 31, doc, { warehouseIds })).sections[0].rows[0]
+  }
+  const a = await line([8])
+  assert.equal(a.receivedQty, 4)
+  assert.equal(a.putawayQty, 4)
+  assert.equal(a.remainingQty, 11)
+  const all = await line(null)
+  assert.equal(all.receivedQty, 7)
+  assert.equal(all.putawayQty, 5)
+})

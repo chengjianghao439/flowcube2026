@@ -31,6 +31,7 @@ function domain() {
     calls.push({ sql, params })
     if (/^\s*(INSERT|UPDATE|DELETE)/.test(sql)) { writes.push({ sql, params }); return [{ affectedRows: 1, insertId: 41 }] }
     if (sql.includes('FROM product_categories')) return [[{ id: 1 }]]
+    if (sql === 'SELECT id FROM supply_suppliers WHERE id=? AND deleted_at IS NULL FOR SHARE' && params[0] === 2) return [[{ id: 2 }]]
     if (sql.includes('FROM inventory_cycle_rules')) return [[]]
     if (sql.includes('FROM product_stock_policies')) return [[{ product_id: 7, warehouse_id: 0, safety_stock: 1, reorder_point: 2, target_stock: null }]]
     if (sql.includes('FROM product_items')) return [[{ id: 7, name: '合成商品', code: 'SYN7', unit: '个', allow_decimal_qty: 0, revision: 1, cost_price: 5, sale_price_a: 10 }]]
@@ -41,6 +42,7 @@ function domain() {
   const scopes = load('backend/src/utils/warehouseScope.js', { '../config/db': { pool } })
   const common = { '../../config/db': { pool }, '../../utils/warehouseScope': scopes }
   const inventory = load('backend/src/modules/inventory/inventory.service.js', {
+    '../inbound-tasks/inbound-purchase-visibility': require('../backend/src/modules/inbound-tasks/inbound-purchase-visibility'),
     ...common, './manual-stock-request': {}, '../../engine/inventoryEngine': {}, '../../engine/containerEngine': {}, './inventoryProjection': {}, '../../utils/pagination': {}, '../../utils/expectedStock': {}, '../../utils/operationRequest': {}, '../../utils/supplyDemandProjection': {}, '../fulfillment/fulfillment.refresh': { notifyFulfillment: () => {} },
   })
   const cycle = load('backend/src/modules/stockcheck/stockcheck.cycle.js', {
@@ -48,6 +50,7 @@ function domain() {
   })
   const products = load('backend/src/modules/products/products.service.js', {
     ...common,
+    '../../utils/exportRows': require('../backend/src/utils/exportRows'),
     '../document-activity/document-change-audit': { normalizeReason: () => {}, assertChangeRequest: async () => 'proof', bindChangeRequest: async () => {} },
     '../../utils/operationRequest': { beginOperationRequest: async () => ({ replay: true, responseData: { updated: true } }) },
     '../../utils/codeGenerator': { generateMasterCode: async () => 'SYN-NEW' },

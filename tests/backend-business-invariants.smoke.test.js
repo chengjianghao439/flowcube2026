@@ -29,6 +29,7 @@ test('有效价格表导入按最后一行覆盖，停用和删除均回退客�
   const [product] = await pool.query("INSERT INTO product_items(code,name,unit,sale_price_a) VALUES (?,?,'个',25)", [prefix, prefix])
   const [customer] = await pool.query('INSERT INTO sale_customers(code,name,price_list_id,price_list_name) VALUES (?,?,?,?)', [prefix, prefix, list.insertId, prefix])
   t.after(async () => {
+    await pool.query("DELETE FROM document_operation_events WHERE document_type='price-list' AND document_id=?", [list.insertId])
     await pool.query('DELETE FROM price_list_items WHERE list_id=?', [list.insertId])
     await pool.query('DELETE FROM sale_customers WHERE id=?', [customer.insertId])
     await pool.query('DELETE FROM price_lists WHERE id=?', [list.insertId])
@@ -250,4 +251,51 @@ test('有打印机和内容的任务仅允许有效来源重试', async t => {
   await assert.rejects(command.retry(job.insertId, [1]), { code: 'PRINT_BARCODE_CONTAINER_VOID' })
   const [[row]] = await pool.query('SELECT status FROM print_jobs WHERE id=?', [job.insertId])
   assert.equal(row.status, 3)
+})
+
+test('价格表多表增量导入只记实际差异，重试不覆盖后续改价，并发异体只接受一份文件', async t => {
+  const [a] = await pool.query('INSERT INTO price_lists(name) VALUES (?)', [prefix + 'A'])
+  const [b] = await pool.query('INSERT INTO price_lists(name) VALUES (?)', [prefix + 'B'])
+  const ids = [a.insertId, b.insertId]
+  const keys = [randomUUID(), randomUUID(), randomUUID()]
+  const operator = { userId: 78001, realName: '合成导入人' }
+  const code = prefix + 'IMP'
+  const [p] = await pool.query("INSERT INTO product_items(code,name,unit,sale_price_a) VALUES (?,?,'件',25)", [code, code])
+  t.after(async () => {
+    await pool.query("DELETE FROM document_operation_events WHERE document_type='price-list' AND document_id IN (?)", [ids])
+    await pool.query('DELETE FROM operation_requests WHERE user_id=? AND request_key IN (?)', [operator.userId, keys])
+    await pool.query('DELETE FROM price_list_items WHERE list_id IN (?)', [ids])
+    await pool.query('DELETE FROM price_lists WHERE id IN (?)', [ids])
+    await pool.query('DELETE FROM product_items WHERE id=?', [p.insertId])
+  })
+  const rows = [[b.insertId,code,12],[a.insertId,code,18],[a.insertId,code,'3.99997'],[a.insertId,code + 'M',1]]
+  const send = (key, input = rows) => imports.importPriceListItems({
+    operator: { ...operator }, requestKey: key,
+    fileBuffer: Buffer.from(['表,商品,单价', ...input.map(row => row.join(','))].join('\n')),
+  })
+  const price = async id => (await prices.findItems(id)).find(row => +row.productId === +p.insertId).salePrice
+  const events = async () => (await pool.query(
+    "SELECT document_id, created_by, payload_json FROM document_operation_events WHERE document_type='price-list' AND document_id IN (?) AND payload_version=1 ORDER BY id", [ids]))[0]
+  const [first, replay] = await Promise.all([send(keys[0]), send(keys[0])])
+  assert.deepEqual(first, replay)
+  assert.equal(first.data.success, 2)
+  assert.match(first.data.errors[0], /^第5行.*不存在/)
+  assert.equal(await price(a.insertId), 4)
+  assert.equal(await price(b.insertId), 12)
+  const saved = await events()
+  assert.equal(saved.length, 2)
+  assert.ok(saved.every(row => +row.created_by === operator.userId))
+  const payload = saved.find(row => +row.document_id === +a.insertId).payload_json
+  assert.equal((typeof payload === 'string' ? JSON.parse(payload) : payload).rows[0].after.unitPrice, '4.0000')
+  await send(keys[1])
+  assert.equal((await events()).length, 2)
+  await prices.updateItems(a.insertId, [{ productId: p.insertId, salePrice: 26 }])
+  assert.deepEqual(await send(keys[0]), first)
+  assert.equal(await price(a.insertId), 26)
+  await assert.rejects(send(keys[0], [...rows].reverse()), err => err.statusCode === 409 && err.code === 'CHANGE_REQUEST_CONFLICT')
+  const pair = await Promise.allSettled([send(keys[2], [[a.insertId,code,30]]), send(keys[2], [[a.insertId,code,31]])])
+  assert.equal(pair.filter(result => result.status === 'fulfilled').length, 1)
+  assert.equal(pair.find(result => result.status === 'rejected').reason.code, 'CHANGE_REQUEST_CONFLICT')
+  assert.equal(await price(a.insertId), pair[0].status === 'fulfilled' ? 30 : 31)
+  assert.equal((await events()).length, 4)
 })

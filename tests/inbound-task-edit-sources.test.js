@@ -52,7 +52,8 @@ test('自身排除三个分配聚合，原supplier/warehouse/scope后绑定且de
   await f.query.loadPurchasableCandidates(f.conn, { supplierId: 5, warehouseId: 2, purchaseItemIds: [31, 32], excludeTaskId: 42, scopeWarehouseIds: [2] })
   const call = f.calls[0]
   assert.equal((call.sql.match(/OR it.id = \?/g) || []).length, 3)
-  assert.deepEqual(JSON.parse(JSON.stringify(call.params)), [42, 42, 42, 5, 31, 32, [2], 2])
+  assert.deepEqual(JSON.parse(JSON.stringify(call.params)), [42, 42, 42, 5, 31, 32, [2], 2, [2]])
+  assert.match(call.sql, /HAVING MAX\(CASE[\s\S]*it\.warehouse_id IN \(\?\)/)
   assert.match(call.sql, /po.status = 2/); assert.match(call.sql, /po.warehouse_id = \?/)
 })
 test('closure批量统计逐条执行和legacy容器，不因正负执行抵消而可编辑', async () => {

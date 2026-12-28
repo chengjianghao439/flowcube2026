@@ -3,6 +3,8 @@
 const { randomUUID } = require('node:crypto')
 const { pool } = require('../../config/db')
 const AppError = require('../../utils/AppError')
+const { withTransaction } = require('../../utils/tx')
+const logger = require('../../utils/logger')
 const { LEGACY_OR_RESULT_UNKNOWN_SQL, ALIASED_PROTECTED_PROPOSAL_SQL } = require('./proposal-status-sql')
 
 function parseJson(value, fallback = null) {
@@ -29,13 +31,21 @@ function toMysqlDateTime(value) {
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
 }
 
+// 只在读取待审批会话时补看执行中卡片。调度继续使用会话行锁内的原始状态。
+const ACTIVE_EXECUTION_SQL = `CASE WHEN s.status = 'awaiting_approval' THEN EXISTS (
+  SELECT 1 FROM ai_action_proposals p
+   WHERE p.session_id = s.id AND p.user_id = s.user_id
+     AND p.status IN ('confirmed', 'executing', 'verifying')
+) ELSE 0 END AS has_active_execution`
+
 function mapSession(row) {
   if (!row) return null
   return {
     id: row.id,
     userId: Number(row.user_id),
     title: row.title || '新对话',
-    status: row.status || 'idle',
+    status: row.status === 'awaiting_approval' && Number(row.pending_proposals) === 0 && Number(row.has_active_execution) === 0
+      ? 'idle' : row.status || 'idle',
     summaryText: row.summary_text || null,
     summaryThroughSeq: Number(row.summary_through_seq || 0),
     activeContext: parseJson(row.active_context_json, null),
@@ -96,8 +106,25 @@ function mapProposal(row) {
   }
 }
 
-function createMysqlSessionStore(dbPool = pool) {
+function createMysqlSessionStore(dbPool = pool, heldSession = null) {
+  const transact = fn => withTransaction(fn, { pool: dbPool, conn: heldSession?.conn })
+
   return {
+    // 只供短暂的会话判断和同连接落库。模型调用、预检和业务请求一律在回调外。
+    async withSessionRunLock(sessionId, userId, handler) {
+      return transact(async conn => {
+        const [rows] = await conn.query(
+          `SELECT id, status, TIMESTAMPDIFF(SECOND, updated_at, NOW()) AS quiet_seconds
+             FROM ai_sessions WHERE id = ? AND user_id = ? AND deleted_at IS NULL FOR UPDATE`,
+          [sessionId, Number(userId)],
+        )
+        const row = rows[0]
+        if (!row) throw new AppError('对话不存在或无权访问', 404, 'SESSION_NOT_FOUND')
+        const locked = createMysqlSessionStore(conn, { conn, sessionId, userId: Number(userId) })
+        return handler(locked, { status: row.status, quietSeconds: Number(row.quiet_seconds) })
+      })
+    },
+
     async createSession({ userId, title = '新对话', activeContext = null }) {
       const id = randomUUID()
       const safeTitle = String(title || '新对话').trim().slice(0, 160) || '新对话'
@@ -114,7 +141,8 @@ function createMysqlSessionStore(dbPool = pool) {
         `SELECT s.*,
                 (SELECT COUNT(*) FROM ai_action_proposals p
                   WHERE p.session_id = s.id AND p.user_id = s.user_id
-                    AND (p.status = 'pending_confirm' OR ${LEGACY_OR_RESULT_UNKNOWN_SQL})) AS pending_proposals
+                    AND (p.status = 'pending_confirm' OR ${LEGACY_OR_RESULT_UNKNOWN_SQL})) AS pending_proposals,
+                ${ACTIVE_EXECUTION_SQL}
            FROM ai_sessions s
           WHERE s.id = ? AND s.user_id = ? AND s.deleted_at IS NULL
           LIMIT 1`,
@@ -140,7 +168,8 @@ function createMysqlSessionStore(dbPool = pool) {
                 s.last_message_at, s.created_at, s.updated_at,
                 (SELECT COUNT(*) FROM ai_action_proposals p
                   WHERE p.session_id = s.id AND p.user_id = s.user_id
-                    AND (p.status = 'pending_confirm' OR ${LEGACY_OR_RESULT_UNKNOWN_SQL})) AS pending_proposals
+                    AND (p.status = 'pending_confirm' OR ${LEGACY_OR_RESULT_UNKNOWN_SQL})) AS pending_proposals,
+                ${ACTIVE_EXECUTION_SQL}
            FROM ai_sessions s
           WHERE s.user_id = ? AND s.deleted_at IS NULL${keywordClause}
           ORDER BY s.last_message_at DESC, s.created_at DESC
@@ -160,6 +189,7 @@ function createMysqlSessionStore(dbPool = pool) {
       if (patch.status !== undefined) {
         setClauses.push('status = ?')
         params.push(patch.status)
+        if (patch.status === 'running') setClauses.push('updated_at = NOW()')
       }
       if (patch.summaryText !== undefined) {
         setClauses.push('summary_text = ?')
@@ -241,15 +271,25 @@ function createMysqlSessionStore(dbPool = pool) {
     },
 
     async appendMessage(sessionId, userId, msg) {
-      const conn = await dbPool.getConnection()
-      let committed = false
-      try {
-        await conn.beginTransaction()
-        const [sessionRows] = await conn.query(
-          `SELECT id FROM ai_sessions WHERE id = ? AND user_id = ? AND deleted_at IS NULL FOR UPDATE`,
-          [sessionId, Number(userId)],
-        )
-        if (!sessionRows.length) throw new AppError('对话不存在', 404, 'SESSION_NOT_FOUND')
+      return transact(async conn => {
+        if (!heldSession || heldSession.sessionId !== sessionId || heldSession.userId !== Number(userId)) {
+          const [sessionRows] = await conn.query(
+            `SELECT id FROM ai_sessions WHERE id = ? AND user_id = ? AND deleted_at IS NULL FOR UPDATE`,
+            [sessionId, Number(userId)],
+          )
+          if (!sessionRows.length) throw new AppError('对话不存在', 404, 'SESSION_NOT_FOUND')
+        }
+        // 与插入共用会话行锁，避免并发回查重复回灌。不同轮次可复用 tool_call_id。
+        if (msg.role === 'tool' && msg.toolCallId && msg.metadata?.proposalId) {
+          const [existing] = await conn.query(
+            `SELECT id FROM ai_session_messages
+              WHERE session_id = ? AND user_id = ? AND role = 'tool' AND tool_call_id = ?
+                AND JSON_UNQUOTE(JSON_EXTRACT(metadata_json, '$.proposalId')) = ?
+              LIMIT 1`,
+            [sessionId, Number(userId), msg.toolCallId, msg.metadata.proposalId],
+          )
+          if (existing.length) return null
+        }
         const [seqRows] = await conn.query(
           `SELECT COALESCE(MAX(seq), 0) AS max_seq FROM ai_session_messages WHERE session_id = ?`,
           [sessionId],
@@ -279,17 +319,8 @@ function createMysqlSessionStore(dbPool = pool) {
         )
         // 复用同一事务连接回读刚插入的消息，避免 commit 后向连接池二次借连接在满池时死等/报错且触发无效回滚
         const [rows] = await conn.query(`SELECT * FROM ai_session_messages WHERE id = ?`, [ins.insertId])
-        await conn.commit()
-        committed = true
         return mapMessage(rows[0])
-      } catch (err) {
-        if (!committed) {
-          await conn.rollback()
-        }
-        throw err
-      } finally {
-        conn.release()
-      }
+      })
     },
 
     async listMessages(sessionId, userId, { afterSeq = 0, limit = 500 } = {}) {
@@ -302,6 +333,26 @@ function createMysqlSessionStore(dbPool = pool) {
         [sessionId, Number(userId), Number(afterSeq || 0), safeLimit],
       )
       return rows.map(mapMessage)
+    },
+
+    async getLastMessageSeq(sessionId, userId) {
+      const [rows] = await dbPool.query(
+        `SELECT seq FROM ai_session_messages
+          WHERE session_id = ? AND user_id = ?
+          ORDER BY seq DESC LIMIT 1`,
+        [sessionId, Number(userId)],
+      )
+      return Number(rows[0]?.seq ?? 0)
+    },
+
+    async getLatestUserMessage(sessionId, userId) {
+      const [rows] = await dbPool.query(
+        `SELECT id, content FROM ai_session_messages
+          WHERE session_id = ? AND user_id = ? AND role = 'user'
+          ORDER BY seq DESC LIMIT 1`,
+        [sessionId, Number(userId)],
+      )
+      return rows.length ? { id: Number(rows[0].id), content: rows[0].content } : null
     },
 
     async createProposal(data) {
@@ -341,10 +392,11 @@ function createMysqlSessionStore(dbPool = pool) {
       return mapProposal(rows[0])
     },
 
-    async listSessionProposals(sessionId, userId) {
+    async listSessionProposals(sessionId, userId, { pendingOnly = false } = {}) {
       const [rows] = await dbPool.query(
         `SELECT * FROM ai_action_proposals
           WHERE session_id = ? AND user_id = ?
+            ${pendingOnly ? "AND status = 'pending_confirm'" : ''}
           ORDER BY created_at ASC`,
         [sessionId, Number(userId)],
       )
@@ -364,9 +416,7 @@ function createMysqlSessionStore(dbPool = pool) {
       if (!metaRows.length) throw new AppError('待确认操作不存在或无权访问', 404, 'PROPOSAL_NOT_FOUND')
       const sessionId = metaRows[0].session_id
 
-      const conn = await dbPool.getConnection()
-      try {
-        await conn.beginTransaction()
+      return transact(async conn => {
         const [sessionRows] = await conn.query(
           `SELECT id, deleted_at FROM ai_sessions WHERE id = ? AND user_id = ? FOR UPDATE`,
           [sessionId, Number(userId)],
@@ -387,6 +437,7 @@ function createMysqlSessionStore(dbPool = pool) {
           if (patch.preview !== undefined) { setClauses.push('preview_json = ?'); params.push(toJsonParam(patch.preview)) }
           if (patch.exportModel !== undefined) { setClauses.push('export_model_json = ?'); params.push(toJsonParam(patch.exportModel)) }
           if (patch.preflightHash !== undefined) { setClauses.push('preflight_hash = ?'); params.push(patch.preflightHash) }
+          if (patch.warehouseIdsSnapshot !== undefined) { setClauses.push('warehouse_ids_snapshot_json = ?'); params.push(toJsonParam(patch.warehouseIdsSnapshot)) }
           if (patch.expiresAt !== undefined) { setClauses.push('expires_at = ?'); params.push(toMysqlDateTime(patch.expiresAt)) }
           if (patch.result !== undefined) { setClauses.push('result_json = ?'); params.push(toJsonParam(patch.result)) }
           if (patch.verification !== undefined) { setClauses.push('verification_json = ?'); params.push(toJsonParam(patch.verification)) }
@@ -403,15 +454,8 @@ function createMysqlSessionStore(dbPool = pool) {
           )
           return { ...mapProposal(nextRows[0]), sessionDeleted }
         }
-        const out = await handler(current, update)
-        await conn.commit()
-        return out
-      } catch (err) {
-        await conn.rollback()
-        throw err
-      } finally {
-        conn.release()
-      }
+        return handler(current, update)
+      })
     },
 
     async updateProposal(proposalId, userId, patch) {
@@ -438,8 +482,14 @@ function createMysqlSessionStore(dbPool = pool) {
             entry.errorMessage ? String(entry.errorMessage).slice(0, 400) : null,
           ],
         )
-      } catch {
-        // 审计写入失败不阻断主业务，但调用方仍可通过日志观测
+      } catch (error) {
+        // 不阻塞主业务。驱动的异常文本可能含完整 SQL 和用户输入，只记录定位所需的标识。
+        logger.warn('小满工具审计写入失败', {
+          sessionId: entry.sessionId ?? null,
+          proposalId: entry.proposalId ?? null,
+          userId: Number(entry.userId || 0),
+          dbCode: /^[A-Z0-9_]{1,64}$/.test(error?.code) ? error.code : 'UNKNOWN',
+        }, 'Assistant')
       }
     },
 

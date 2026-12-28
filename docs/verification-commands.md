@@ -2,6 +2,12 @@
 
 ## 当前验收入口
 
+退货来源查询和导出使用同一只读快照工具。已有测试事务时，审计测试连接仅在外层为 `REPEATABLE READ` 时将快照映射到保存点，仅接受非锁定查询，失败时回滚到保存点。该适配只用于保留隔离测试的准备数据，真实快照的开启和提交需另用无外层事务的独立库验证。
+
+`npm run test:purchase-return-lock-budget` 的退货账款锁序测试加载真实月结服务和 `exportRows` 工具。未声明的依赖和额外 SQL 仍会让测试失败。导出上限另由月结导出专项验证。
+
+在独立测试库执行 `npm run smoke:audit-2026-09-18` 时，发票跨账套用例的外层事务在开始前选择 `READ COMMITTED`，与发票写入服务要求一致。保留原有隔离级别检查和保存点回滚。跨账套查询、两种动作名的红冲及删除均核对 404 和原票不变。同一张票在所属账套使用 `redFlush` 可完成红冲。其他用例的隔离级别不变。
+
 先读[常用命令与本地环境](#常用命令与本地环境)和[独立测试库](#独立测试库)。用 Node 22，从仓库根目录运行。机器检查以对应包的 `package.json` 为准，远端执行范围核对 `.github/workflows/test.yml`。带日期的过程记录按当时功能理解。
 
 | 场景 | 从这里开始 | 发现这些情况时暂停交付 |
@@ -22,6 +28,8 @@
 |---|---|
 | 库存、状态、并发主链路 | `smoke:mainline`、`smoke:concurrency-guards`、`smoke:p0-regression`、`smoke:p1-regression`、`smoke:fulfillment-credit`、`test:integration` |
 | 销售改单、预计库存 | `smoke:sale-adjustment`、`smoke:atp` |
+| 销售草稿主档、发货日期、往来单位名称与销售导出净额 | `test:sale-reorder-source`、`test:party-profile` |
+| PDA 扫码异常与取消日志 | `test:pda-audit-log-api` |
 | 财务、发票 | `smoke:finance`、`test:accounting`、`test:loop-closure-guards` |
 | 退款、处置、授信 | `smoke:refund-orders`、`smoke:disposal`、`smoke:credit-outbound` |
 | 权限、设备 | `test:permissions`、`smoke:warehouse-scope`、`smoke:pda-device-session` |
@@ -36,6 +44,10 @@
 - `npm run test:frontend-unit` 覆盖出库换单、拣货退回、按商品拣货时的键盘焦点与选单、分岗只读、收货录入、原打印批次、刷新失败、字段名称、日历翻月、表格列宽、固定列间的键盘焦点、商品型号换行、已有 A4 打印模板首次自适应与手动缩放后保存的纸张和坐标、画布键盘单选与 Shift 点击多选、滚动与深浅色。前端类型检查使用 `frontend/node_modules/.bin/tsc -p frontend/tsconfig.app.json --noEmit`。
 - `npm run test:style-compat` 含小屏标题、步骤、禁用按钮与重试热区，以及电脑端不可用按钮、选择框和窄窗口大额汇总的浏览器检查。这两组测试分别沿用 `.github/workflows/test.yml` 的前端单测和浏览器样式作业。
 - 另在隔离环境按[界面修复计划](superpowers/plans/2026-12-13-ui-delivery.md)核对实际入口、同仓岗位、浅深色与缩短视口。比较同一业务状态与窗口，键盘导航、触控范围和恢复重试须实际操作。按商品拣货时用键盘逐行聚焦，核对当前行可见、扫码对象不变。录入设备名称前后及清空时，核对登记按钮的颜色与可用状态。小窗口检查首尾固定列、无固定列、单据明细与库存总览，按方向键后再滚到末列，确认阴影随可滚动方向变化。固定列场景用 Tab 与 Shift+Tab 双向经过各个表头。打开已有 A4 模板确认纸面没有被两侧挡住，依次重置、调整窗口、恢复适应。长图表在切换到短区间后复核 Tab 顺序。现场确认 Windows 客户端、PDA 软键盘与扫描头、相机、声振和实体出纸。
+
+## 发票连续操作专项
+
+在 frontend 下运行 `npx --no-install vitest run src/hooks/useInvoices src/hooks/useSale src/lib/companyScope src/lib/queryKeys src/pages/accounting/invoices src/pages/sale`，核对原税额、清空备注、同键重试、断线刷新、跨窗口、撤权及账套、服务器切换。实库用 `npm run dev:test-db -- smoke:security-scan-remediation` 及 `npm run dev:test-db -- smoke:invoice-quota smoke:finance`。另模拟创建或红冲已提交但回包丢失，刷新后查询原操作，核对台账、回执及写请求次数。
 
 ## 资金操作专项
 
@@ -102,9 +114,11 @@
 
 ### 仓库作业回归要点
 
+回执范围先跑 `npm run test:security-scan-remediation`，其中 `document-read-receipt.test.js` 和 `warehouse-work-receipt.test.js` 核对单据读取与作业操作的回执归属，再用 `npm run dev:test-db -- smoke:security-scan-remediation`。仓库作业测试用真实认证和 SQL 创建 27 类合成回执，分别核对同仓、错误设备、撤仓、恢复及原资源不符。另跑 `smoke:round2-transfer` 和 `smoke:warehouse-ops` 验证业务写入，不能把直接构造回执当作实机扫码。
+
 - `node --test tests/stockcheck-transaction-lifecycle.test.js` 随 `npm run test:confirmed-audit` 执行。它通过实际盘点入口核对列表、总数和 PDA 任务的范围及参数、账面排除条件、正式版本、回放与失败后的连接收尾。拆分模块时须让测试替身沿真实依赖生效，禁止加载真实数据库连接。
 - `npm --prefix frontend run test:unit -- src/pages/pda/stockcheck.scan-ui.test.tsx src/pages/pda/stockcheck.recovery.test.tsx src/pages/pda/stockcheck-versions.test.ts` 检查扫码、冲突后保留本机输入、两种模式的待核对记录及跨仓隔离。
-- `npm run smoke:warehouse-masterdata` 先按仓创建同名区域，再验证货架不能选用异仓的同名区域。`npm run smoke:mainline` 为合成标签机临时绑定商品条码用途并按 ID 释放。`npm run smoke:audit-remediation` 独立校验跨仓新任务被拒，以及同一台电脑也无法领取、回报旧异仓任务。`npm run smoke:print-queue` 覆盖打印任务各 ID 路由的非法编号。
+- `npm run smoke:warehouse-masterdata` 先按仓创建同名区域，再验证货架不能选用异仓的同名区域。分拣格在真实绑定后验证旧页缺少原任务返回 400，带原任务和请求键的越仓操作返回 403，原绑定保持。授权释放后核对双向解绑与同键回放，按本轮格位、用户和请求键清理回执。`npm run smoke:mainline` 为合成标签机临时绑定商品条码用途并按 ID 释放。`npm run smoke:audit-remediation` 独立校验跨仓新任务被拒，以及同一台电脑也无法领取、回报旧异仓任务。`npm run smoke:print-queue` 覆盖打印任务各 ID 路由的非法编号。
 - `npm run test:query-loop` 与 `npm run test:sorting-bin-handoff` 一起检查分拣格补分。多个仓只预查一次空格，空队列不查库，单仓失败后继续处理其他仓。销售或仓库取消任务后，只能在持有事务的一方完成提交和释放连接后补分。
 - `npm run test:security-scan-remediation` 包含期初库存同键续传。原批次处于待核实状态时可补齐失败行。核实中、已完成、已取消、待 ERP 确认、已确认待落账均须保留原批次，失败行不能计为成功。
 - `npm run smoke:security-scan-remediation` 与 `npm run smoke:audit-remediation` 分开验证非复核员建箱、复核员设备仓不匹配、盘点跨仓、设备缺仓和越权改仓。测试要检查具体错误码或持久化结果，避免只凭 HTTP 403 判断拒绝原因。
@@ -143,6 +157,7 @@
 - 只读路径禁止 N+1；无扫码行的明细必须按 0 拒绝（fail-open 风险）→ `npm run test:query-loop`、`npm run test:warehouse-scan-closure`
 - 验收手册中的脚本名、所属包及直接运行的测试文件由 `npm run test:agents-md-guard` 核对。动态矩阵项另对照工作流。
 - 进销存资金按分、订单金额尾差、账款相关锁序见 `npm run test:accounting`、`npm run test:finance-lock-order` 和 [金额口径](cash-cents-policy.md)。
+- 财务回归的隔离加载器按文件列明依赖。月结查询和供应商退款用例复用实际导出上限模块，退货仓库范围用例复用实际请求内容比对模块。未声明的依赖仍应报错，数据库连接只由各自夹具提供。
 - 全仓默认策略写须原管理权限及当前不限仓；普通折扣退货同源净额累计，短装只结束本次任务，明确结束剩余采购才取消余量 → `npm run test:security-scan-remediation`、`npm run test:accounting`、`npm run test:inbound-edit`（详见对应财务、库存与业务主题文档）。
 - `logger.info/warn` 参数顺序必须是 `(msg, meta, module_)`，meta 是对象 → `npm run test:logger-args-order`
 - 前端业务日期一律走 `lib/dateTime.ts`/`lib/dateRange.ts`，禁止自拼 `getFullYear` 等 → `npm run test:frontend-date-source`
@@ -205,6 +220,8 @@
 
 ## 小满接入与回归
 
+日志与断线用 `npm run test:oplog`、`npm run test:round2-runtime`、`npm run test:agent`，以及在 frontend 下执行 `npx --no-install vitest run src/utils/operationLogFormatters.test.ts`。覆盖模块映射、查询参数和标识符脱敏、流式成功与错误终帧、未收到终帧就断开。联调需逐笔对照流事件和操作日志，HTTP 200 不能单独证明业务成功。
+
 当前入口为 `agent/src/tools/domain-write.js`。改动写入工具时，用下方现行套件核对工具顺序、原键、销售占库预览后指纹变化、撤销操作权限或仓库范围、首次确认进行中再次点击，以及完成后的重复确认。用合成数据离线执行，模型调用与客户环境另验。
 
 `npm run test:agent` 运行 `agent/test/*.test.js`。从 `v2-agent-loop.test.js` 核对会话续办和批量确认，从 `v2-security-and-policy.test.js`、`v2-r2-zod-contract.test.js` 和 `v2-wave1-hardening.test.js` 核对权限、参数、提案预检及响应。测试使用合成数据。真实模型、客户数据、打印和实物操作需另行验收。
@@ -213,7 +230,9 @@
 
 2026-10-26 以来的历史评测设计可从 `git show 46a04fd8:docs/verification-commands.md` 的“小满接入与回归”查阅。复验跨班交接、续办、部分核销、改归或撤权时，按现行权限准备合成单据，逐笔核对原单、剩余金额、实际写入次数和回执。旧报告不代表现行套件仍逐项覆盖。
 
-`npm --prefix frontend run test:unit -- src/components/agent/AgentWorkspace.test.tsx src/router/assistant.test.ts` 验证实际大页面、当前用户任务恢复、候选选择、改量唯一预览、账户选择、两段确认、旧版本回读、未知结果、读取失败与登录会话隔离；这些文件也由 Tests CI 原前端全量单测入口覆盖。前端另执行 lint、`./frontend/node_modules/.bin/tsc -p frontend/tsconfig.app.json --noEmit` 和 build；路由/KeepAlive/登录落地需补相关回归，UI 约定由 `test:frontend-conventions` 校验。真实模型、本地 API/GUI 和未验范围见 `local-preview-acceptance.md`。
+运行 `npm --prefix frontend run test:unit -- src/components/agent src/components/shared/XiaomanDesktopPet.test.tsx src/router/assistant.test.ts`，核对导航、授权、会话切换与迟到回调、长记录滚动和焦点、确认卡与部分失败、原单核验及桌面入口。流式会话与登录切换另跑 `src/api/assistant.stream.test.ts`。前端另执行 lint、`./frontend/node_modules/.bin/tsc -p frontend/tsconfig.app.json --noEmit` 和 build。UI 约定由 `test:frontend-conventions` 校验。本地 API 和浏览器验收见[本地预览与验收](local-preview-acceptance.md)。
+
+`node agent/eval/run-offline-eval.mjs` 使用合成输入与模拟模型，核对工具参数、授权、动作与回执。另用 `npm run test:agent` 中的 `v2-loop-integrity.test.js`、`v2-proposal-integrity.test.js`、`v2-session-integrity.test.js` 复查中断、版本、权限、上下文压缩和多次恢复。离线结果不衡量真实模型的自由语言理解、延迟或计费。
 
 `npm --prefix frontend run test:unit -- src/api/assistant.test.ts src/api/client.refresh.test.ts` 使用真实 Axios 与合成 adapter，核对浏览器相对 API、Electron 绝对 API、原确认同服务器续期、网络失败不改址重放、换服务器/换用户的迟到结果及旧服务器401不续期或登出。组件另覆盖传输状态0进入原任务恢复。修改共享续期边界后须运行前端全量单测；样式沿既有 `src/lib/textWrapping.test.ts`，不能新增标题截断豁免。
 
@@ -237,6 +256,8 @@
 新增API契约与独占实库job均接Tests CI；原293迁移与其他门禁不回退。失败红例与本轮通过结果分别保存，不用上一轮PR绿灯代替此轮最终SHA CI。
 
 ### PDA 293 专项
+
+异常报表的离线夹具和实库迁移夹具均显式加载真实的 `warehouse-scan-intent` 模块。新增扫码依赖时同步核对两处清单，未知依赖应明确报错。实库仍通过同一测试连接比较迁移前后的旧记录和报表，任何查询降级都应使测试失败。
 
 PDA 日志的接口和迁移离线契约在安装前端锁定 YAML 解析器的静态任务运行。两项共用部署资源守卫的工作流解析，继续以缺命令和错分派入口作反例。
 
@@ -329,6 +350,12 @@ npm run test:permissions
 
 `npm run audit:business-consistency` 使用显式数据库环境变量执行只读跨模块一致性检查，输出全量异常计数及每项最多 100 条样本；退出码 0=未检出、2=存在待核对项、1=执行错误。报告中的推算金额依赖来源字段完整性，不能直接用作自动修复指令。2026-09-17 起新增 `container_product_orphan`、`container_warehouse_orphan`、`task_lock_leak` 三项检查（孤儿容器与已完结任务仍持有容器锁），共 41 项，见 `docs/acceptance-2026-09-17.md`。`test:legacy-receivable-repair` 为定向修复守卫单测；`smoke:legacy-receivable-repair` 必须使用已迁移的回环独立 `flowcube_repair20260908_test` 库，串行执行真实事务/回滚/幂等及扫描口径回归。定向修复脚本默认只读，生产 apply 要求预检摘要一致和私有备份路径，具体范围见 `docs/production-receivable-audit-2026-09-08.md`。
 
+同一份只读报告需要交叉看来源和金额。收货混单按明细检查采购头、商品与实际作业仓，采购退货核对原供方、仓库和明细归属。即使金额一致，也要查看 `inbound_purchase_link`、`purchase_return_source`。取消销售单的残留预占、缺失或已软删任务仍持有实物锁分别见 `active_reservation_state`、`task_lock_leak`。
+
+一致性扫描的实库反例由 `tests/audit-business-consistency.smoke.test.js` 统一从已核验的连接执行。入口和归属检查置于所有写入夹具之前，辅助函数只接收入口传入的连接。修改夹具时须同时复跑 `npm run test:repair-smoke-instance-guard` 的结构与反例检查、`npm run repair:smoke-ephemeral` 的实库验证。
+
+`purchase_payable_projection` 保留原先大于一分的疑点。仅旧单整分、未发现来源冲突时也报告恰好一分差异。缺应付按零比较，未发现差额不代表已验证冻结分摊。若 `expected_amount` 为空，按 `review_reason` 人工核对冻结计价依据（`frozen_cash_basis`）、原单来源（`source_identity`）或历史精度（`legacy_precision`），不可按空值补零。回归在 `npm run repair:smoke-ephemeral` 的专属库执行，含混单、旧单、分摊、批量差异计数与样本上限。
+
 `npm run test:purchase-repair` 检查空采购来源、错行归属和定向修复守卫，已加入 Tests CI 配置；`npm run smoke:purchase-repair` 在同一专用 `flowcube_repair20260908_test` 库验证事务回滚、幂等、库存/应付不变和规范化后真实应付重算，必须与应收专项串行运行。生产只执行已授权的定向修复脚本，不执行这些测试。
 
 固定库名的采购/应收修复专项含全表清理，原有同名测试库存在未确认数据时不得复用。可在任务专属 MySQL 临时实例的随机回环端口创建同名库，完整迁移后串行执行；随机口令**只传给本批临时容器与迁移/smoke 进程，不写入归属文件、仓库文件或日志；容器退出时删除**；0600 归属文件只含容器/卷/端口/实例身份与 runner 进程身份，**不含任何口令**；结束清理并验证本任务容器、数据卷和归属文件。不得放宽测试库守卫或清理原实例来迁就脚本。补证见 `docs/module-followup-2026-09-12.md`。**2026-09-29 越界事故后该约定已由机械门禁落实**：一键 runner `npm run repair:smoke-ephemeral` 显式新建本批数据卷与容器（同名资源已存在即拒绝复用）、建库（不 `IF NOT EXISTS`）、落 0600 归属文件、迁移后**串行**跑两条 smoke；清理只按精确容器 ID/卷名操作本批资源并复核确已退出，**清理标记只在容器与卷的 label 归属确认之后才置位**（`docker volume create` 对已存在卷幂等，未确认归属时保留现场、不删除）。两条 smoke 与复合命令内的 `audit-business-consistency.smoke.test.js` 在**任何写入之前**调用归属门（`tests/helpers/repairInstanceOwnership.js`），只认机械证据：0600 归属文件 + 非共享/长期实例端口 + 容器/卷的 `docker inspect`/`volume inspect`（存活、ID、本批 label、端口映射、卷挂载）+ 同一次运行时间窗 + **runner 进程实时存活且启动身份一致** + 实例实时 `@@server_uuid`；**不认**库名后缀、`CREATE DATABASE IF NOT EXISTS`、单个可自填 env 或「表为空」。未过门即在写入前失败，`try/finally` 的 `cleanup` 不会执行（只关连接）。契约与反向验证 `npm run test:repair-smoke-instance-guard`（纯逻辑、不连库，含 runner 行为 stub，已接 Tests CI 的 static job）。细节见 `docs/incident-repair-db-2026-09-29.md` §8。
@@ -392,7 +419,7 @@ npm run test:permissions
 
 导出格式回归：`npm run test:export`（static job 与 `test:upload` 同一步执行）——校验 xlsx 导出的日期列写成日期单元格并带 `yyyy-mm-dd` / `yyyy-mm-dd hh:mm` 数字格式（2026-09-16 起），不连数据库。
 
-列表导出筛选透传回归：`npm run test:export-filters`（static job，2026-09-27 新增）——从每个列表接口 `findAll` 的函数签名解析出它支持的筛选键，断言对应的导出函数把其中**每一个**都原样透传，纯离线（stub `findAll`，不连数据库）。判定依据是「列表接口支持什么」而非「导出实现里写了什么」。同时 `smoke:prelaunch-scope-export` 的导出循环补了同一断言（真实服务 + 真实库）。背景：对账单与收付款单导出曾只透传 `type/status/keyword`，页面筛了往来方/单号/日期/金额却拿到全量；旧循环恰好只断言了 `keyword`（当时唯一被正确透传的参数），故缺陷长期不可见。
+列表导出筛选透传回归：`npm run test:export-filters`（static job，2026-09-27 新增）——由 `tests/helpers/exportFilterKeys.js` 从 `findAll` 的首参或函数体内对同一查询入参的解构读取筛选键，断言导出把**每一个**都原样透传。`page`、`pageSize` 由导出分页注入，`includeConfirmation` 只控制应付审批预览。新增查询字段未纳入解构、解析结果为空或未知写法均须显式复核。静态套件覆盖反例，纯离线（stub `findAll`，不连数据库）。判定依据是「列表接口支持什么」而非「导出实现里写了什么」。`smoke:prelaunch-scope-export` 在独立库调用导出服务，503 条场景替换列表取数方法，逐页核对两次请求的每个筛选值，并检验超限拒绝。背景：对账单与收付款单导出曾只透传 `type/status/keyword`，页面筛了往来方/单号/日期/金额却拿到全量；旧循环恰好只断言了 `keyword`（当时唯一被正确透传的参数），故缺陷长期不可见。
 
 
 发布页面脚本回归由 `npm run test:browser-smoke` 执行。先用 `npm ci --prefix scripts/browser-smoke --ignore-scripts` 安装锁定依赖，再用 `npm --prefix scripts/browser-smoke run install:chromium` 安装匹配浏览器。测试使用真实 Chromium 和随机回环端口夹具，覆盖 ERP/PDA、受限权限、错页、对账重定向失败及进程退出。旧地址由共用路由注册提供，实际 HashRouter 保留查询参数的行为由前端路由测试覆盖。此套件在 Tests CI 的 `browser-smoke-runtime` 中使用本地合成数据。
@@ -449,6 +476,8 @@ AST 文案和数量覆盖守卫依赖 frontend 的 TypeScript，必须在安装�
 
 `npm run smoke:product-price-history-integrity`（独立回环测试库，Tests CI 报表冒烟段，**紧邻上条**）：**商品手工改价的一致性**——① **并发**两次手工改同一商品 ⇒ `product_price_history` 必须是**连贯链**（同一 `price_type` 上每条的 `old_price` = 上一条的 `new_price`），且商品当前值 = 链尾 `new_price`（根因是 `products.update` 曾在事务外读快照）；② `allowDecimalQty` **未传**时保持原值，其中 `allow_decimal_qty IS NULL` 的既定语义是**默认允许小数**（迁移 254），不得在读裸列时当成 0；③ 对**已软删**商品改价必须**明确失败**，且**不写**单位 / 库存策略 / 价格历史等任何脏数据。运行需显式隔离库 + 回环（同本文件测试库约定），命令见本文件开头的环境要求。
 
+连续执行时，`smoke:product-price-history-integrity` 使用当前测试上下文准备的未删除供应商，只复用有效的商品分类。供应商 1 不存在或已删除时仍须验证同版本并发仅一人成功，冲突方重新读取并改价，且价格历史连贯。
+
 **上述三条商品价格相关套件（`smoke:product-price-version-guard`、`smoke:price-change-history`、`smoke:product-price-history-integrity`）自备分类种子**：在**零分类**的全新隔离库上直接可跑——优先复用库中已有分类，**没有则自建一条**并在 `finally` 按 ID 删除（保留他人数据），跑完复查**自建分类残留为 0**。它们**不依赖**「库里预先存在商品分类」这一环境前提（2026-09-29 修复：此前依赖首条分类，CI 新库无分类即失败）。
 
 ### 2026-09-29 批 A 塑料盒作业流（放货 / 混批 / 还原整件）
@@ -469,7 +498,7 @@ Tests CI 的 `regression-plastic-box` job 使用独立 MySQL 8 service（**映�
 
 ### 2026-09-29 批 B3a：取货码分拣 / 复核下游链
 
-`npm run smoke:pick-code-downstream`（`tests/pick-code-downstream.smoke.test.js`，**20 项检查**）：与前两批同一专库/回环约定，在同一 CI job `regression-plastic-box`（**3307 service**）内**顺序执行**，不另造 job。
+`npm run smoke:pick-code-downstream`（`tests/pick-code-downstream.smoke.test.js`，**21 项检查**，含异常上报原键核对）：与前两批同一专库/回环约定，在同一 CI job `regression-plastic-box`（**3307 service**）内**顺序执行**，不另造 job。
 覆盖：扫取货码**精确定位**自身任务/明细/格位与 PICK 有效量、**不回落他 SKU**；旧商品码路径原键重放与新取货码路径原键重放（**完成 3→4 后**与**进度中任务仍 3**两种）均返回原回执且不重复推进、不新增作业记录；取货码经真实 `sort-done` 推进 3→4 并落一条 `sorting_bin_items`；连续两张取货码 `sorted_qty` 为**两者之和**；**混合来源两种顺序**（旧50→标60→标90 / 标60→标90→旧50）逐步累加不覆盖且**未扫完标签不得完成**；**反向**（未扫标签时旧码上限为 `picked − A`）与**整任务完成（`items=null`）按份额写**；他任务取货码、放错格、**多张取货码**、**三位小数**均拒绝且零副作用；复核真实扫码闭合到 `checking→packing`、同键重放与新键重复的行为；**范围 / 设备仓校验覆盖重放**（分拣与复核各一组，**service 直调**，沿用批 A 口径）。
 **证据边界**：`scope`/设备仓的两组断言走 **service 直调**，不得统称「HTTP 全链」；**未被覆盖**：`uk_task_container` 的真实并发冲突、分拣格抢锁期间被改配、多张取货码的批量写入路径（本期显式拒绝）、GUI、物理打印。
 **未验**：GUI（分拣页取货码提示、待确认定位展示、恢复文案）、物理打印、取货码容器的「取消归还 → 再拣」生命周期（属 B4）。
@@ -1443,4 +1472,28 @@ bash scripts/with-dev-env.sh npm --prefix frontend run test:unit -- src/lib/pdaC
 4. 打印依赖跑 `test:label`、`test:print`、`smoke:print-queue`、`smoke:print-template-preview`，检查中文、条码、Logo 和纸张尺寸，实际出纸单独验收。库存和数据库用独立实例验证首次连接、迁移和重连，跑 `smoke:mainline`、`smoke:concurrency-guards` 和相关业务回归。桌面下载与安装包依赖跑 `test:builder-download-compat` 并核实 Windows 构建。命令均用 `npm run`，本地数据库回归遵照本页独立测试库规则。
 5. 禁止机器人自动合并或发版。按授权人工核对最新提交的测试及安全门禁，同批变更仍须组合验证。升级合入后随正常版本发布，合并不触发正式发布。逐项核实过期、重复或已被兼容修复取代的申请，核对分支头、独有改动及其他引用后关闭，按发布收尾规则清理。申请仍对应有效问题时保留并记录原因，不能只凭年龄或测试失败删除。
 
+### 导入、测试环境与打包依赖的兼容复核
+
+- 导入进程直接使用 `jszip/lib/crc32`、`saxes` 和 `fast-csv`，在后端生产依赖中声明。ExcelJS 复用 fast-csv 5，归档辅助库使用提供同步展开接口的 glob 15。仅对这两个调用方单独指定版本。检查两个归档入口、中文 CSV 和 XLSX 往返，另跑 `test:export`、`smoke:masterdata-import` 及打印回归。
+- 前端测试环境使用 jsdom 27，移除已弃用的编码模块。空值异常需同时核对原始事件与页面隔离日志，交接链接按完整 href 属性取值，PDA 返回按钮明确读屏名称。运行全部前端单测和两端构建。axios、es-toolkit 等沿用原版本范围，随锁文件复核。
+- 桌面打包器保持 26.15.3 及其下载校验。ASAR 4 替换旧版依赖的通配链。Windows 安装器仅调用 `temp.track()` 和回调式 `mkdir`，本地开发依赖将这两项委托给打包器的 temp-file。安装器升级时核对其调用面，再决定能否移除此适配。运行 `test:builder-download-compat`，核对真实写入与解包、临时目录隔离和退出清理。另验 Windows 构建、打印脚本解包和客户端安装。
+- 前端在原版本范围内更新 typescript-eslint 至 8.77.0。桌面保留 electron-builder 26.15.3 和下载补丁，仅为 app-builder-lib 的 minimatch 10、@electron/universal 的 minimatch 9 指定 11.0.28。app-builder-lib 的 semver 7.7 复用桌面端现有的 7.8.6。保留其他工具使用的旧版接口，不全局替换。上游支持修复版后，复核安装结果再移除对应覆盖。
+- 核对 [minimatch 匹配开销](https://github.com/advisories/GHSA-g3hv-75wg-m249)、[转义结果](https://github.com/advisories/GHSA-c859-jr93-m5j4) 和 [semver 范围解析](https://github.com/advisories/GHSA-rfgr-cjwv-66j6) 的修复范围。`test:builder-download-compat` 同时检查前端和桌面端的嵌套锁定版本、真实打包文件筛选、打印脚本和单架构资源合并的允许与拒绝。不要仅凭审计结果判断依赖兼容。
+- 更新后三端分别执行 `npm ci`、`npm ls --all`、`npm audit` 和 `npm audit --omit=dev`。回退须同时恢复同批清单、锁文件、适配和验证变更，在独立目录重新安装并重跑上述测试，不跨批拼接锁文件。
+
+**Windows NSIS 独立复验**
+
+1. 在干净的原生 Windows x64 环境使用 Node 22，确保能调用 `7z.exe`。在仓库根目录运行 `npm --prefix frontend ci`、`npm --prefix desktop ci` 和 `npm run test:builder-download-compat`。从 [electron-builder 官方归档](https://github.com/electron-userland/electron-builder-binaries/releases/download/nsis-3.0.4.1/nsis-3.0.4.1.7z) 取得固定的 3.0.4.1 包。
+2. 在 PowerShell 中把 `$archive` 和 `$dir` 分别设为归档绝对路径和一个尚不存在的工具目录绝对路径。执行 `node scripts/verify-windows-nsis.cjs prepare "$archive" "$dir"`。命令在解包前核对归档，再核对编译器摘要与版本，并编译空脚本验证默认插件能正常加载。任一步失败都停止，保留错误记录。
+3. 仅在上述命令成功后，在同一临时会话设 `$env:ELECTRON_BUILDER_NSIS_DIR = $dir`。沿用项目的构建前检查，使用隔离测试来源及一次性更新验证公钥，运行 `npm --prefix desktop run dist:win -- --publish never`。不得以其他平台生成的标记替代 v3.04。
+4. 运行 `node scripts/verify-windows-nsis.cjs check "<安装器路径>"` 核对安装器自身的 PE 应用清单并记录摘要。该步骤单独通过只说明清单匹配。另在全新的隔离 Windows 环境试装，核对安装退出码、安装目录与 `win-unpacked` 的逐文件摘要、应用图标及打印脚本。正式签名、升级与实体打印仍须独立验收。
+
 前端 Vite 6 的开发服务器需核对[安全公告 GHSA-p4f5-76q4-ffq7](https://github.com/advisories/GHSA-p4f5-76q4-ffq7)。在前端目录按锁文件安装后，用 `npm ls vite` 核实实际版本。该公告在 6.x 的修复版本为 6.4.6。升级后复测前端单元测试、桌面与 PDA 两种构建。
+
+## 设计清单中的登录提示页
+
+`node scripts/design-audit/inventory.mjs --routes` 只输出清单。`/no-access` 继承无路径父级的 ERP 登录守卫，用户已登录即可访问。未登录会转到登录页。该入口与游客页面、需要恢复原请求的页面分开统计。`npm run test:contract-scanners` 核对三类入口和误分类反例。清单反映路由声明，实际跳转和页面显示需另作浏览器验收。
+
+## 分拣格建档和打印回归
+
+`npm run test:print` 的离线测试加载页面实际使用的格号校验。分拣格建档和打标签不得申请、提交或完成释放格位的回执。测试保留严格依赖清单，错误调用释放路径时直接失败。

@@ -39,12 +39,15 @@ const createSchema = z.object({
   demandLinks: z.array(demandLinkSchema).max(200).optional(),
   items: z.array(itemSchema).min(1, '至少添加一条明细'),
 })
+const updateSchema = createSchema.extend({
+  expectedEditFingerprint: z.string().regex(/^[a-f0-9]{64}$/, '采购单版本无效，请重新读取').optional(),
+})
 router.use(authMiddleware)
 router.get('/',             requirePermission(PERMISSIONS.PURCHASE_ORDER_VIEW), ctrl.list)
 router.get('/supplier-price-history', requirePermission(PERMISSIONS.PURCHASE_ORDER_VIEW), ctrl.supplierPriceHistory)
 router.get('/:id',          requirePermission(PERMISSIONS.PURCHASE_ORDER_VIEW), checkId, ctrl.detail)
 router.post('/',            requirePermission(PERMISSIONS.PURCHASE_ORDER_CREATE), validateBody(createSchema), ctrl.create)
-router.put('/:id',          requirePermission(PERMISSIONS.PURCHASE_ORDER_CREATE), checkId, validateBody(createSchema), ctrl.update)
+router.put('/:id',          requirePermission(PERMISSIONS.PURCHASE_ORDER_CREATE), checkId, validateBody(updateSchema), ctrl.update)
 router.post('/:id/confirm', requirePermission(PERMISSIONS.PURCHASE_ORDER_CONFIRM), checkId, ctrl.confirm)
 router.post('/:id/withdraw-confirm', requirePermission(PERMISSIONS.PURCHASE_ORDER_CONFIRM), checkId, ctrl.withdrawConfirm)
 // 采购审批（审计 4.7）：审批是内控点，需 purchase.order.approve 权限（默认只有超管有）

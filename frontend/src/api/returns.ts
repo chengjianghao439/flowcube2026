@@ -141,6 +141,11 @@ export const checkReturnApi = (
   client.post<ReturnTaskActionResult>(`/return-tasks/${id}/check`, data,
     { ...config, headers: { ...config?.headers, 'X-Client': 'pda', ...(requestKey ? withRequestKeyHeaders(requestKey) : {}) }, skipGlobalError: true })
 
+export const getReturnScanProductApi = (id: number, barcode: string, phase: 'receive' | 'check', signal: AbortSignal) =>
+  client.get<{ taskId: number; phase: 'receive' | 'check'; productId: number }>(`/return-tasks/${id}/scan-product`, {
+    params: { barcode, phase }, headers: { 'X-Client': 'pda' }, skipGlobalError: true, signal,
+  })
+
 interface ReturnPutawayContainer {
   containerId: number; barcode: string; taskId: number; warehouseId: number; status: number
 }

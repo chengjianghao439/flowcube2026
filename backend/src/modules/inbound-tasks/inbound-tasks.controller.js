@@ -62,7 +62,7 @@ const list = async (req, res, next) => {
   try {
     const { page = 1, pageSize = 20, keyword = '', status, productId, warehouseId, operatorId, startDate, endDate, remark, supplierId, submittedOnly } = req.query
     const data = await svc.findAll({
-      page: +page, pageSize: +pageSize, keyword,
+      ...require('../../utils/pagination').listPagination({ page, pageSize }), keyword,
       status: normalizeStatusParam(status),
       productId: productId ? +productId : null,
       warehouseId: warehouseId ? +warehouseId : null,

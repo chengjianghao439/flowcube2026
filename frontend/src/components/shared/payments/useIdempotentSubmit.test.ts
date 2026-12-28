@@ -1,11 +1,11 @@
 import { describe, expect, test } from 'vitest'
 import { ApiClientError } from '@/api/client'
-import { isUncertainError, receiptDecision } from './useIdempotentSubmit'
+import { isUncertainError, receiptDecision, retainPaymentAttempt } from './useIdempotentSubmit'
 
 /**
  * 请求键轮换规则的边界测试（2026-09-26 一致性审查 · 任务 7）。
  *
- * `receiptDecision` 是**两处调用方共用**的判定：付款/核销/退款三入口（useIdempotentSubmit.checkLastResult）
+ * `receiptDecision` 是**两处调用方共用**的判定：登记和核销入口（usePaymentSubmission）
  * 与新建手工应付（CreateManualPayableDialog.checkMut）。边界只有一条：什么时候允许换请求键。
  * 判错的代价不对称——把「可能已经做成」当成「确定没做成」并换键，就是重复付款/重复核销。
  */
@@ -33,6 +33,17 @@ describe('receiptDecision：只有服务端明确写下失败行才允许换键'
   test('四种回执里只有 success/failed 换键', () => {
     const rotating = (['pending', 'success', 'failed', 'not_found'] as const).filter(s => receiptDecision(s).rotateKey)
     expect(rotating).toEqual(['success', 'failed'])
+  })
+})
+
+describe('登记与核销的原提交是否仍需核对', () => {
+  test.each([400, 401, 403, 409])('明确 %s 只能说明本次请求被拒', status => {
+    const rejected = new ApiClientError({ status, message: '本次提交被拒绝' })
+    expect(retainPaymentAttempt(false, rejected)).toBe(false)
+    expect(retainPaymentAttempt(true, rejected)).toBe(true)
+  })
+  test('服务器仍在处理的明确提示需要保留请求键', () => {
+    expect(retainPaymentAttempt(false, { status: 409, code: 'REQUEST_IN_PROGRESS' })).toBe(true)
   })
 })
 

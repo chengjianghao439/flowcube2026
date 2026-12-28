@@ -1,7 +1,9 @@
 // @vitest-environment jsdom
 import { act } from 'react'
 import { createRoot } from 'react-dom/client'
-import { afterEach, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { useAuthStore } from '@/store/authStore'
+import { PERMISSIONS } from '@/lib/permission-codes'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import RefundDetailDialog from './RefundDetailDialog'
 
@@ -11,6 +13,9 @@ const fixture = vi.hoisted(() => ({
   statusCalls: [] as Array<{ key: string; action: string }>,
   execCalls: [] as Array<{ id: number; requestKey: string }>,
   receiptStatus: 'success' as 'pending' | 'success' | 'failed' | 'not_found',
+  receiptVersion: undefined as number | undefined,
+  receiptId: null as number | null,
+  delay: null as Promise<void> | null,
   failWith: null as unknown,
   toasts: [] as string[],
 }))
@@ -18,7 +23,6 @@ const fixture = vi.hoisted(() => ({
 vi.mock('@/components/shared/OrderDetailSections', () => ({ OrderDetailSections: ({ children }: { children?: React.ReactNode }) => <div>{children}</div> }))
 vi.mock('@/components/shared/StatusBadge', () => ({ SoftStatusLabel: ({ label }: { label: string }) => <span>{label}</span> }))
 vi.mock('@/components/shared/payments/BackfillRequestDialog', () => ({ BackfillRequestDialog: () => null }))
-vi.mock('@/hooks/usePermission', () => ({ usePermission: () => ({ can: () => true }) }))
 vi.mock('@/lib/toast', () => ({ toast: { success: (m: string) => fixture.toasts.push(m), error: vi.fn(), warning: vi.fn() } }))
 vi.mock('@/api/refund', () => ({
   getRefundListApi: async () => ({ list: [] }),
@@ -31,13 +35,16 @@ vi.mock('@/api/refund', () => ({
   executeRefundApi: async (id: number, requestKey: string) => {
     fixture.execCalls.push({ id, requestKey })
     if (fixture.failWith) throw fixture.failWith
-    return { id }
+    return { id, refundNo: `RF-${id}`, amount: 1 }
   },
 }))
 vi.mock('@/api/operation-requests', () => ({
   getOperationRequestStatusApi: async (key: string, action: string) => {
     fixture.statusCalls.push({ key, action })
-    return { status: fixture.receiptStatus, data: null, message: '' }
+    if (fixture.delay) await fixture.delay
+    const id = fixture.receiptId ?? Number(action.split('.').at(-1))
+    return { status: fixture.receiptStatus, data: { id, refundNo: `RF-${id}`, amount: 1 }, resourceType: 'refund_order', resourceId: id,
+      refundRequestVersion: fixture.receiptVersion, message: '' }
   },
 }))
 
@@ -67,13 +74,25 @@ async function mount(id: number) {
 const button = (text: string) =>
   Array.from(document.querySelectorAll('button')).find(b => b.textContent?.includes(text))!
 
+const permissions = [PERMISSIONS.REFUND_ORDER_VIEW, PERMISSIONS.REFUND_ORDER_CREATE, PERMISSIONS.REFUND_ORDER_EXECUTE]
+beforeEach(() => {
+  // 切换退款单时只等待本单回执。模拟原生锁即时授予，备用锁时序由窗口锁测试覆盖。
+  const request = async (_slot: string, _opts: object, work: (lock: object) => unknown) => work({})
+  vi.stubGlobal('navigator', Object.assign(Object.create(navigator), { locks: { request } }))
+  useAuthStore.getState().login('test', null, { id: 54, username: 'fixture', realName: '合成', roleId: 5, roleName: '财务', permissions })
+})
+
 afterEach(() => {
   // Radix Portal 会往 body 追加节点；失败时也要卸载，避免污染下一例
-  roots.splice(0).forEach(r => { try { r.unmount() } catch { /* 已卸载 */ } })
+  act(() => { roots.splice(0).forEach(r => r.unmount()) })
+  vi.unstubAllGlobals()
   hosts.splice(0).forEach(h => h.remove())
   qc.clear()
+  useAuthStore.getState().logout()
+  localStorage.clear()
   fixture.statusCalls.length = 0; fixture.execCalls.length = 0; fixture.toasts.length = 0
   fixture.receiptStatus = 'success'; fixture.failWith = null; closeCount = 0
+  fixture.receiptVersion = undefined; fixture.receiptId = null; fixture.delay = null
 })
 
 it('★ 退款「查询上次结果」要按本次退款单 ID 定位；切到另一张后查询上一张成功不得关掉当前详情', async () => {
@@ -121,5 +140,95 @@ it('★ 同键先 A 后 B 都未确认，再查最后一张 B：action/label/toa
   expect(fixture.statusCalls.at(-1)!.action).toBe('refund.execute.8')
   expect(fixture.toasts.some(t => t.includes('RF-8'))).toBe(true)
   expect(closeCount).toBe(1)
+  await rerender(7)
+  expect(document.body.textContent).toContain('查询上次结果')
+  await act(async () => button('查询上次结果').click())
+  expect(fixture.statusCalls.at(-1)).toEqual({ action: 'refund.execute.7', key: fixture.execCalls[0].requestKey })
+  expect(closeCount).toBe(2)
+  await act(async () => root.unmount())
+})
+
+it.each([false, true])('撤回执行权限后旧确认失效，立即恢复权限 %s 也必须重新确认', async restored => {
+  const { root } = await mount(7)
+  await act(async () => button('执行退款').click())
+  const old = button('确认执行退款')
+  expect(old).toBeTruthy()
+  await act(async () => {
+    useAuthStore.getState().updateUser({ permissions: [PERMISSIONS.REFUND_ORDER_VIEW] })
+    if (restored) useAuthStore.getState().updateUser({ permissions })
+  })
+  expect(button('确认执行退款')).toBeUndefined()
+  await act(async () => old.click())
+  expect(fixture.execCalls).toHaveLength(0)
+  await act(async () => root.unmount())
+})
+
+it('执行断线后关闭并重开，旧服务查无记录也不能换键或直接重提', async () => {
+  fixture.failWith = Object.assign(new Error('合成断线'), { code: 'NETWORK_ERROR' })
+  const first = await mount(7)
+  await act(async () => button('执行退款').click())
+  await act(async () => button('确认执行退款').click())
+  await act(async () => first.root.unmount())
+  const recovered = await mount(7)
+  expect(button('查询上次结果')).toBeTruthy()
+  fixture.receiptStatus = 'not_found'
+  await act(async () => button('查询上次结果').click())
+  expect(fixture.statusCalls.at(-1)).toEqual({ action: 'refund.execute.7', key: fixture.execCalls[0].requestKey })
+  expect(button('查询上次结果')).toBeTruthy()
+  expect(button('执行退款')?.disabled ?? true).toBe(true)
+  expect(fixture.execCalls).toHaveLength(1)
+  await act(async () => recovered.root.unmount())
+})
+
+it.each(['原单', '切单', '切换后返回', '撤权后重授'])('原键执行重试中等待回执时，%s 仅允许仍在原确认上下文的请求出账', async mode => {
+  const { root, rerender } = await mount(7)
+  fixture.failWith = Object.assign(new Error('合成断线'), { code: 'NETWORK_ERROR' })
+  await act(async () => button('执行退款').click())
+  await act(async () => button('确认执行退款').click())
+  fixture.receiptVersion = 1
+  fixture.receiptStatus = 'not_found'
+  await act(async () => button('查询上次结果').click())
+  await vi.waitFor(async () => {
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 5)) })
+    expect(button('按原请求重试')?.disabled).toBe(false)
+  })
+  await act(async () => button('按原请求重试').click())
+  let finish!: () => void
+  fixture.delay = new Promise(resolve => { finish = resolve })
+  fixture.failWith = null
+  await act(async () => button('确认执行退款').click())
+  expect(fixture.statusCalls).toHaveLength(2)
+  if (mode.startsWith('切')) {
+    await rerender(8)
+    if (mode === '切换后返回') await rerender(7)
+  }
+  if (mode === '撤权后重授') await act(async () => {
+    useAuthStore.getState().updateUser({ permissions: [PERMISSIONS.REFUND_ORDER_VIEW] })
+    useAuthStore.getState().updateUser({ permissions })
+  })
+  await act(async () => finish())
+  if (mode === '原单') {
+    expect(fixture.execCalls).toEqual([fixture.execCalls[0], fixture.execCalls[0]])
+    expect(closeCount).toBe(1)
+  } else {
+    expect(fixture.execCalls).toHaveLength(1)
+    expect(closeCount).toBe(0)
+    await rerender(7)
+    expect(button('查询上次结果')).toBeTruthy()
+  }
+  await act(async () => root.unmount())
+})
+
+it('回执指向另一张退款单时不报告当前单成功，也不丢核对入口', async () => {
+  const { root } = await mount(7)
+  fixture.failWith = Object.assign(new Error('合成断线'), { code: 'NETWORK_ERROR' })
+  await act(async () => button('执行退款').click())
+  await act(async () => button('确认执行退款').click())
+  fixture.receiptId = 8
+  fixture.receiptVersion = 1
+  await act(async () => button('查询上次结果').click())
+  expect(closeCount).toBe(0)
+  expect(button('查询上次结果')).toBeTruthy()
+  expect(fixture.toasts).toHaveLength(0)
   await act(async () => root.unmount())
 })

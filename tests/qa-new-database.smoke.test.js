@@ -189,7 +189,23 @@ test('无模板的空库并发保存首批模板，只有一个默认且不能�
   await executeMigrationStatements(conn, fs.readFileSync(path.join(root, 'backend/src/database', file), 'utf8'), file)
   const db = mysql.createPool({ ...validateTestEnvironment(), database: name, connectionLimit: 4 })
   try {
-    const templates = printModule('modules/print-templates/print-templates.service.js', db)
+    // 记录事务内部死锁，避免创建重试成功掩盖首批保存的并发冲突。
+    let deadlocks = 0
+    const templates = printModule('modules/print-templates/print-templates.service.js', {
+      async getConnection() {
+        const client = await db.getConnection()
+        const query = client.query.bind(client)
+        client.query = async (...args) => {
+          try { return await query(...args) }
+          catch (error) {
+            if (error.code === 'ER_LOCK_DEADLOCK') deadlocks++
+            throw error
+          }
+        }
+        return client
+      },
+      query: db.query.bind(db),
+    })
     const clients = await Promise.all(Array.from({ length: 4 }, () => db.getConnection()))
     clients.forEach(c => c.release())
     const results = await Promise.allSettled(clients.map((_, i) =>
@@ -202,6 +218,16 @@ test('无模板的空库并发保存首批模板，只有一个默认且不能�
     for (const row of rows) if (!row.is_default) await templates.remove(row.id)
     await assert.rejects(templates.remove(selected.id), err => err.code === 'PRINT_TEMPLATE_LAST_REQUIRED')
     assert.equal((await templates.findById(selected.id)).isDefault, true)
+    const mixed = await Promise.allSettled([8, 8, 9, 9].map(type =>
+      templates.create({ type, name: '同名模板', layout: builtinLayout(type) })))
+    for (const pair of [mixed.slice(0, 2), mixed.slice(2)]) {
+      assert.equal(pair.filter(r => r.status === 'fulfilled').length, 1)
+      assert.equal(pair.find(r => r.status === 'rejected').reason.code, 'PRINT_TEMPLATE_NAME_CONFLICT')
+    }
+    const [defaults] = await db.query('SELECT type,id FROM print_templates WHERE is_default=1 ORDER BY type')
+    assert.deepEqual(defaults.map(row => row.type), [8, 9])
+    assert.equal(defaults[0].id, selected.id)
+    assert.equal(deadlocks, 0, '首批保存不应依赖死锁重试')
   } finally { await db.end() }
 }))
 

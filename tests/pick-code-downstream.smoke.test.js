@@ -124,12 +124,103 @@ async function main() {
     return http.put(`/api/warehouse-tasks/${taskId}/ready`, { token, headers: pdaHeaders() })
   }
 
+  async function checkDismissReceipt(shortageId, note, expected) {
+    const action = 'warehouse.shortage-dismiss'
+    const scoped = `${action}.${shortageId}`
+    const post = (k, remark) => http.post(`/api/warehouse-tasks/shortages/${shortageId}/dismiss`, {
+      token, headers: { 'X-Request-Key': k }, json: { remark },
+    })
+    const conflict = async (k, remark) => {
+      const r = await post(k, remark)
+      assert.equal(r.status, 409)
+      assert.equal(r.data.code, 'REQUEST_BODY_CONFLICT')
+      assert.ok(r.data.data == null)
+    }
+    const currentKey = key('dismiss')
+    const first = await post(currentKey, note)
+    assert.equal(first.status, 200)
+    const original = first.data.data
+    assert.equal(original.status, 3)
+    assert.equal(original.resolutionRemark, expected)
+    await conflict(currentKey, '复核结论已变更')
+
+    for (const [k, label] of [[currentKey, scoped], [key('dismiss-fixed'), action], [key('dismiss-scoped'), scoped]]) {
+      if (k !== currentKey) {
+        const added = await dbQuery(pool, `INSERT INTO operation_requests
+          (request_key, action, user_id, status, response_json, response_message, resource_type, resource_id)
+          SELECT ?, ?, user_id, status, response_json, response_message, resource_type, resource_id
+            FROM operation_requests WHERE request_key=? AND action=? AND status=1 AND resource_id=? AND request_fingerprint IS NOT NULL`,
+        [k, label, currentKey, scoped, shortageId])
+        assert.equal(added.affectedRows, 1)
+      }
+      for (const equivalent of [note, ` ${expected} `, ...(note == null ? [null, ''] : [])]) {
+        const r = await post(k, equivalent)
+        assert.equal(r.status, 200)
+        assert.deepEqual(r.data.data, original)
+      }
+      await conflict(k, '   ')
+      await conflict(k, note == null ? '实物已找回' : undefined)
+      const found = await http.get(`/api/system/request-status/${k}?action=${label}`, { token })
+      assert.equal(found.status, 200)
+      assert.deepEqual(found.data.data.data, original)
+    }
+    // 旧结果缺关闭意见字段时不能猜成默认值，保留已存的本人查询结果。
+    const incompleteKey = key('dismiss-unknown')
+    const copied = await dbQuery(pool, `INSERT INTO operation_requests
+      (request_key, action, user_id, status, response_json, response_message, resource_type, resource_id)
+      SELECT ?, action, user_id, status, JSON_REMOVE(response_json, '$.resolutionRemark'), response_message, resource_type, resource_id
+        FROM operation_requests WHERE request_key=? AND action=? AND status=1 AND resource_id=?`,
+    [incompleteKey, currentKey, scoped, shortageId])
+    assert.equal(copied.affectedRows, 1)
+    await conflict(incompleteKey, note)
+    const legacy = await http.get(`/api/system/request-status/${incompleteKey}?action=${scoped}`, { token })
+    const snapshot = { ...original }
+    delete snapshot.resolutionRemark
+    assert.equal(legacy.status, 200)
+    assert.deepEqual(legacy.data.data.data, snapshot)
+    const [closed] = await dbQuery(pool, 'SELECT status, resolution_remark FROM warehouse_task_shortages WHERE id=?', [shortageId])
+    assert.equal(Number(closed.status), 3)
+    assert.equal(closed.resolution_remark, expected)
+  }
+
   const sortDoneRaw = (taskId, items, k) =>
     http.put(`/api/warehouse-tasks/${taskId}/sort-done`, {
       token,
       headers: { ...pdaHeaders(), ...(k ? { 'X-Request-Key': k } : {}) },
       json: { items },
     })
+
+  async function assertSortConflict(taskId, items, k) {
+    const denied = await sortDoneRaw(taskId, items, k)
+    assert.equal(denied.status, 409, '同键不能把其他分拣内容或无法核实的旧请求认成成功')
+    assert.equal(denied.data?.code, 'REQUEST_BODY_CONFLICT')
+    assert.ok(denied.data?.data == null)
+  }
+
+  async function checkSortHistory(taskId, items, currentKey, original) {
+    const base = 'warehouse.sort'
+    const scoped = `${base}.${taskId}`
+    const fixedKey = key('sort-fixed')
+    const scopedKey = key('sort-scoped')
+    // 只复制本次成功回执。旧的两种动作名都没有请求摘要，不能拿当前进度猜当时的实扫内容。
+    const added = await dbQuery(pool, `INSERT INTO operation_requests
+      (request_key, action, user_id, status, response_json, response_message, resource_type, resource_id, request_fingerprint)
+      SELECT copies.k, copies.act, r.user_id, r.status, r.response_json, r.response_message, r.resource_type, r.resource_id, NULL
+        FROM operation_requests r CROSS JOIN (SELECT ? AS k, ? AS act UNION ALL SELECT ?, ?) copies
+       WHERE r.request_key=? AND r.action=? AND r.status=1 AND r.resource_id=?`,
+    [fixedKey, base, scopedKey, scoped, currentKey, scoped, taskId])
+    assert.equal(added.affectedRows, 2)
+    for (const [k, action] of [[fixedKey, base], [scopedKey, scoped], [currentKey, scoped]]) {
+      if (k !== currentKey) await assertSortConflict(taskId, items, k)
+      const found = await http.get(`/api/system/request-status/${k}?action=${action}`, { token, headers: pdaHeaders() })
+      assert.equal(found.status, 200)
+      const receipt = found.data.data
+      assert.equal(receipt.status, 'success')
+      assert.equal(receipt.resourceType, 'warehouse_task')
+      assert.equal(receipt.resourceId, taskId)
+      assert.deepEqual(receipt.data, original)
+    }
+  }
 
   const checkScan = (taskId, barcode, k) =>
     http.post('/api/scan-logs/check', {
@@ -237,6 +328,140 @@ async function main() {
       assert.equal(Number(d.qty), 150, '取货码的 PICK 有效量应为 150')
     })
 
+    await check('拣货异常按原行、未拣量、原因和备注核对，继续拣货后仍可查回', async () => {
+      const whole = await makeWholeContainer(6)
+      const [{ barcode }] = await dbQuery(pool, 'SELECT barcode FROM inventory_containers WHERE id=?', [whole])
+      const { taskId, itemId } = await saleToTask(6)
+      const base = 'warehouse.shortage-report'
+      const scoped = `${base}.${taskId}`
+      const report = (k, json) => http.post(`/api/warehouse-tasks/${taskId}/shortage-report`, {
+        token: ctx.warehouseToken, headers: pdaHeaders({ 'X-Request-Key': k }), json,
+      })
+      const accepted = async (k, json) => {
+        const response = await report(k, json)
+        assert.equal(response.status, 201)
+        return response.data.data
+      }
+      const conflict = async (k, json) => {
+        const response = await report(k, json)
+        assert.equal(response.status, 409)
+        assert.equal(response.data.code, 'REQUEST_BODY_CONFLICT')
+        assert.ok(response.data.data == null)
+      }
+      const k = key('shortage'), partialKey = key('partial')
+      const body = { itemId, remark: '  待复查  ' }
+      const original = await accepted(k, body)
+      assert.equal(original.shortageQty, 6)
+      assert.equal(original.remark, '待复查')
+      const partial = await accepted(partialKey, { itemId, shortageQty: 2, reasonType: 'damaged', remark: '   ' })
+      assert.equal(partial.shortageQty, 2)
+      assert.equal(partial.remark, null)
+      await conflict(k, { ...body, shortageQty: 6.001 })
+      await conflict(k, { ...body, itemId: itemId + 1 })
+      await conflict(k, { ...body, remark: '待 复查' })
+      await conflict(k, { ...body, reasonType: 'not_found' })
+      assert.ok((await pickScan(taskId, itemId, whole, barcode, 6, key('short-pick'))).ok)
+      assert.ok((await readyApi(taskId)).ok)
+      await conflict(partialKey, { itemId, reasonType: 'damaged' })
+      assert.deepEqual(await accepted(partialKey, { itemId, shortageQty: 2, reasonType: 'damaged' }), partial)
+
+      // 两种旧动作均以原始回执中的应拣、已拣和异常数量为准。
+      for (const [rk, action] of [[k, scoped], [key('short-fixed'), base], [key('short-scoped'), scoped]]) {
+        if (rk !== k) {
+          const added = await dbQuery(pool, `INSERT INTO operation_requests
+            (request_key, action, user_id, status, response_json, response_message, resource_type, resource_id)
+            SELECT ?, ?, user_id, status, response_json, response_message, resource_type, resource_id
+              FROM operation_requests WHERE request_key=? AND action=? AND user_id=? AND status=1 AND resource_id=?`,
+          [rk, action, k, scoped, ctx.warehouseUser.id, taskId])
+          assert.equal(added.affectedRows, 1)
+        }
+        assert.deepEqual(await accepted(rk, body), original)
+        assert.deepEqual(await accepted(rk, { itemId, shortageQty: 6, reasonType: 'missing', remark: '待复查' }), original)
+        await conflict(rk, { ...body, shortageQty: 5 })
+        await conflict(rk, { itemId })
+        const found = await http.get(`/api/system/request-status/${rk}?action=${action}`, {
+          token: ctx.warehouseToken, headers: pdaHeaders(),
+        })
+        assert.equal(found.status, 200)
+        assert.deepEqual(found.data.data.data, original)
+      }
+      const rows = await dbQuery(pool, 'SELECT id FROM warehouse_task_shortages WHERE task_id=? ORDER BY id', [taskId])
+      assert.deepEqual(rows.map(r => Number(r.id)), [original.id, partial.id])
+      await checkDismissReceipt(original.id, '  实物找回  ', '实物找回')
+      await checkDismissReceipt(partial.id, undefined, '核实无误，无需盘点')
+      assert.deepEqual(await accepted(k, body), original, '关闭异常不改变上报时的原回执')
+    })
+
+    await check('同仓先拣后报缺数量不足仅留下原键失败回执，换键按新余量可登记一次', async () => {
+      for (const picked of [2, 4]) {
+        const box = await makeWholeContainer(picked)
+        if (picked < 4) await makeWholeContainer(4 - picked)
+        const [{ barcode }] = await dbQuery(pool, 'SELECT barcode FROM inventory_containers WHERE id=?', [box])
+        const { taskId, itemId } = await saleToTask(4)
+        const k = key('offline-shortage')
+        const action = 'warehouse.shortage-report.' + taskId
+        const input = { itemId, shortageQty: 4, reasonType: 'missing', remark: '现场缺货' }
+        const report = (requestKey, json = input) => http.post('/api/warehouse-tasks/' + taskId + '/shortage-report', {
+          token: ctx.warehouseToken, headers: pdaHeaders({ 'X-Request-Key': requestKey }), json,
+        })
+        const get = async (requested = action, actor = ctx.warehouseToken, headers = pdaHeaders()) => {
+          const result = await http.get('/api/system/request-status/' + k + '?action=' + requested, { token: actor, headers })
+          assert.equal(result.status, 200)
+          return result.data.data
+        }
+        const snapshot = async () => ({
+          scans: await dbQuery(pool, 'SELECT id,operator_id,container_id,qty FROM scan_logs WHERE task_id=? ORDER BY id', [taskId]),
+          item: await dbQuery(pool, 'SELECT picked_qty,required_qty FROM warehouse_task_items WHERE id=?', [itemId]),
+          box: await dbQuery(pool, 'SELECT locked_by_task_id,remaining_qty,status FROM inventory_containers WHERE id=?', [box]),
+        })
+        assert.equal((await get()).status, 'not_found')
+        // 强制使用另一名有拣货权的登录人与其本人会话，避免测试桥接到登记人。
+        const peer = await http.post('/api/scan-logs', {
+          token, headers: ctx.adminPdaHeaders({ 'X-Request-Key': key('peer-pick') }),
+          json: { taskId, itemId, containerId: box, barcode, productId: Number(product.id), qty: picked, scanMode: '整件' },
+        })
+        assert.equal(peer.status, 201)
+        const before = await snapshot()
+        assert.equal(before.scans.length, 1)
+        assert.notEqual(Number(before.scans[0].operator_id), Number(ctx.warehouseUser.id))
+        assert.equal(Number(before.item[0].picked_qty), picked)
+        assert.equal(Number(before.box[0].remaining_qty), picked)
+        assert.equal(Number(before.box[0].locked_by_task_id), taskId)
+        const denied = await report(k)
+        assert.equal(denied.status, 400)
+        assert.equal(denied.data.code, 'SHORTAGE_QTY_INVALID')
+        const failure = await get()
+        assert.equal(failure.status, 'failed')
+        assert.equal(failure.resourceType, 'warehouse_task')
+        assert.equal(failure.resourceId, taskId)
+        assert.equal(failure.data, null)
+        assert.match(failure.message, /未登记/)
+        assert.match(failure.message, picked === 4 ? /已拣齐/ : /未拣余量 2/)
+        const fingerprint = require('node:crypto').createHash('sha256').update(JSON.stringify([
+          'warehouse.shortage-report.v1', taskId, Number(warehouse.id), itemId, Number(product.id), 4, 'missing', '现场缺货',
+        ])).digest('hex').slice(0, 16)
+        assert.equal(failure.shortageFailureFingerprint, fingerprint)
+        assert.deepEqual(await get('warehouse.shortage-report'), failure)
+        assert.equal((await get(action, token, ctx.adminPdaHeaders())).status, 'not_found')
+        const fixed = { ...input, shortageQty: 2 }
+        assert.equal((await report(k)).status, 409)
+        assert.equal((await report(k, fixed)).status, 409)
+        assert.deepEqual(await get(), failure)
+        const count = async () => (await dbQuery(pool, 'SELECT id FROM warehouse_task_shortages WHERE task_id=?', [taskId])).length
+        assert.equal(await count(), 0)
+        if (picked < 4) {
+          const next = key('updated-shortage')
+          const success = await report(next, fixed)
+          assert.equal(success.status, 201)
+          assert.equal(success.data.data.shortageQty, 2)
+          assert.deepEqual((await report(next, fixed)).data.data, success.data.data)
+          assert.equal(await count(), 1)
+          assert.deepEqual(await get(), failure)
+        }
+        assert.deepEqual(await snapshot(), before)
+      }
+    })
+
     // ── B3a-R2 分拣原键重放（状态规则 vs replay 的先后）────────────────────
     await check('分拣原键重放①：纯旧商品码路径，完成(3→4)后重放返回原回执且不重复推进', async () => {
       // 必须用**真的**纯旧商品码任务（整件 I 直接拣，A=0）。扫盒生成的取货码会让
@@ -253,6 +478,11 @@ async function main() {
       const replay = await sortDoneRaw(taskId, items, k)
       assert.ok(replay.ok, `原键重放应返回原成功结果（当前会被状态规则挡在 replay 之前）：${replay.status} ${JSON.stringify(replay.data).slice(0, 200)}`)
       assert.equal(Boolean(replay.data?.data?.allSorted), true, '重放应返回原回执 allSorted=true')
+      await assertSortConflict(taskId, [{ itemId, sortedQty: 119 }], k)
+      await assertSortConflict(taskId, [{ itemId, sortedQty: 119.999 }], k)
+      await assertSortConflict(taskId, [{ itemId: itemId + 1, sortedQty: 120 }], k)
+      await assertSortConflict(taskId, null, k)
+      await checkSortHistory(taskId, items, k, first.data.data)
       const after = await dbQuery(pool, 'SELECT sorted_qty FROM warehouse_task_items WHERE id=?', [itemId])
       assert.equal(Number(after[0].sorted_qty), Number(before[0].sorted_qty), '重放不得重复累加 sorted_qty')
     })
@@ -493,8 +723,11 @@ async function main() {
         Number((await dbQuery(pool, 'SELECT sorted_qty FROM warehouse_task_items WHERE id=?', [t.sale.itemId]))[0].sorted_qty)
 
       // A=150、C=0 ⇒ 只能写 50，任务不得推进
-      const nu = await sortDoneRaw(t.sale.taskId, null, key('nu1'))
+      const wholeTaskKey = key('nu1')
+      const nu = await sortDoneRaw(t.sale.taskId, null, wholeTaskKey)
       assert.ok(nu.ok, `整任务完成应成功：${nu.status} ${JSON.stringify(nu.data).slice(0, 220)}`)
+      assert.deepEqual((await sortDoneRaw(t.sale.taskId, null, wholeTaskKey)).data.data, nu.data.data)
+      await assertSortConflict(t.sale.taskId, [{ itemId: t.sale.itemId, sortedQty: 50 }], wholeTaskKey)
       assert.equal(await sortedOf(), 50, '未扫标签时整任务完成只能写 (picked−A)+C = 50，不得填满 200')
       let [st] = await dbQuery(pool, 'SELECT status FROM warehouse_tasks WHERE id=?', [t.sale.taskId])
       assert.notEqual(Number(st.status), 4, '标签未扫，整任务完成不得推进')
@@ -529,6 +762,15 @@ async function main() {
       assert.equal(Number((await dbQuery(pool, 'SELECT status FROM warehouse_tasks WHERE id=?', [t.sale.taskId]))[0].status), 3, '重放不得推进任务状态')
       assert.equal(await sortedOf(), 60, '重放不得重复累加 sorted_qty')
       assert.equal(await sbiCount(), 1, '重放不得新增作业记录')
+
+      const sameBin = [{ ...items[0], binCode: ` ${t.binCode.toLowerCase()} ` }]
+      const normalized = await sortDoneRaw(t.sale.taskId, sameBin, k)
+      assert.equal(normalized.status, 200)
+      assert.deepEqual(normalized.data.data, first.data.data)
+      await assertSortConflict(t.sale.taskId, [{ ...items[0], containerId: Number(t.picks[1].id) }], k)
+      await assertSortConflict(t.sale.taskId, [{ ...items[0], binCode: t.binCode + 'X' }], k)
+      await assertSortConflict(t.sale.taskId, [{ itemId: t.sale.itemId, sortedQty: 50, binCode: t.binCode }], k)
+      await checkSortHistory(t.sale.taskId, items, k, first.data.data)
 
       // ② 换新键重扫同一张取货码：由 uk_task_container 明确拒绝，不产生第二条记录
       const dup = await sortDoneRaw(t.sale.taskId, items, key('prog-dup'))

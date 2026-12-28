@@ -1,0 +1,9 @@
+{
+  "name": "@flowcube/installer-temp",
+  "private": true,
+  "version": "1.0.0",
+  "main": "index.cjs",
+  "dependencies": {
+    "temp-file": "3.4.0"
+  }
+}

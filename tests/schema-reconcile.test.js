@@ -25,14 +25,15 @@ const proofTriggers = proofTables.map(tbl => ({ tbl, name: 'trg_' + tbl + '_batc
   body: 'SET NEW.batch_proof_revision = OLD.batch_proof_revision + IF(NEW.status <> OLD.status, 1, 0)' }))
 
 async function reconcile({ index = operationIndex, column = projectionColumn, through292 = true, through301 = false,
-  columns = proofColumns, triggers = proofTriggers } = {}) {
+  columns = proofColumns, triggers = proofTriggers, eventIndexes } = {}) {
   const diagnostics = []
   const files = ['064_create_operation_requests.sql', '292_cash_cents_execution_proofs.sql', '301_batch_receipt_proof_revision.sql']
+  if (eventIndexes) files.unshift('364_warehouse_event_created_index.sql')
   const conn = {
     async query(sql) {
-      if (sql.includes('FROM db_migrations')) return [files.slice(0, through301 ? 3 : through292 ? 2 : 1).map(filename => ({ filename }))]
+      if (sql.includes('FROM db_migrations')) return [files.slice(0, eventIndexes ? files.length : through301 ? 3 : through292 ? 2 : 1).map(filename => ({ filename }))]
       if (sql.includes('information_schema.tables')) return [[{ table_name: 'operation_requests' }, { table_name: 'payment_records' }]]
-      if (sql.includes('information_schema.STATISTICS')) return [[...existingIndexes, ...index ? [index] : []]]
+      if (sql.includes('information_schema.STATISTICS')) return [[...existingIndexes, ...(eventIndexes || []), ...index ? [index] : []]]
       if (sql.includes('information_schema.COLUMNS')) return [sql.includes('batch_proof_revision') ? columns : column ? [column] : []]
       if (sql.includes('information_schema.TRIGGERS')) return [triggers]
       assert.fail(sql)
@@ -89,4 +90,16 @@ test('strict schema requires all three batch proof revision columns and before-u
     ? { ...row, body: 'SET NEW.batch_proof_revision = OLD.batch_proof_revision' } : row) })
   assert.equal(broken.code, 1)
   assert.match(broken.diagnostics, /trg_sale_order_events_batch_proof/)
+})
+
+test('364 后要求保留仓库任务事件的单列时间索引，拒绝重复、不可见或异形索引', async () => {
+  const kept = { tbl: 'warehouse_task_events', idx: 'idx_created_at', nonUnique: 1, cols: 'created_at', plainAscending: 1 }
+  const other = { ...kept, idx: 'idx_wt_events_created_at' }
+  assert.equal((await reconcile({ eventIndexes: [kept] })).code, 0)
+  for (const eventIndexes of [[], [other], [kept, other], [{ ...kept, nonUnique: 0 }],
+    [{ ...kept, cols: 'created_at,task_id' }], [{ ...kept, plainAscending: 0 }]]) {
+    const result = await reconcile({ eventIndexes })
+    assert.equal(result.code, 1)
+    assert.match(result.diagnostics, /warehouse_task_events/)
+  }
 })

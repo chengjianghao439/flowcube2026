@@ -108,6 +108,22 @@ async function readBasis(conn, orderId, lock = '') {
   const [[row]] = await conn.query(`SELECT * FROM sale_ordinary_return_bases WHERE order_id=?${lock}`, [orderId])
   return row ? parseSnapshot(row) : null
 }
+// 与出库使用同一份原成交依据。调用方已按销售单、任务、销售明细顺序加锁。
+// 这里只提前检查后续出库一定会拒绝的变更，不为旧单生成依据，也不分配或改写金额。
+async function assertFrozenAdjustment(conn, orderId, updates, hasInserts) {
+  const basis = await readBasis(conn, orderId, ' FOR SHARE')
+  if (!basis) return
+  const sources = new Map(basis.snapshot.items.map(item => [item.id, item]))
+  if (hasInserts || updates.some(line => {
+    const source = sources.get(line.id)
+    return !source || source.productId !== line.productId || source.warehouseId !== line.warehouseId
+      || decimalUnits(line.unitPrice, 8) !== decimalUnits(source.unitPrice, 8)
+      || decimalUnits(line.quantity, 2) > decimalUnits(source.quantity, 2)
+  })) {
+    throw new AppError('首批已发货，请沿用原商品、仓库和单价，累计数量不能超过原成交量。新增需求请另开销售单', 409, 'SALE_ADJUSTMENT_FROZEN_SOURCE_CONFLICT')
+  }
+  return basis
+}
 async function assertLegacyProof(conn, orderId) {
   const [closed] = await conn.query("SELECT id FROM sale_order_events WHERE sale_order_id=? AND event_type='partial_ship_closed' LIMIT 1 FOR SHARE", [orderId])
   if (closed.length) review('旧单已关闭剩余，缺少关闭前的冻结成交依据')
@@ -490,4 +506,4 @@ async function voucherAmounts(conn) {
 }
 
 module.exports = { CASH_POLICY,validateActualReceipts,shipmentCashTarget,sourceMetadata,closedMoney,priorReceivable,assertReceivableRow,cashBasis,projectCash,cashTarget,vector,vectorData,shareFor,REVIEW, deriveBasis, parseSnapshot, cumulativeNet, receivableTotal, project, prepareShipment, prepareCreate,
-  lockReturn, estimateReturn, complete, orderMoney, currentShippedGross, voucherAmounts, assertCloseRemainder }
+  lockReturn, estimateReturn, complete, orderMoney, currentShippedGross, voucherAmounts, assertCloseRemainder, assertFrozenAdjustment }

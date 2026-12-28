@@ -6,9 +6,9 @@
  * - 报废出库：消费 ERP 已批准的 inventory_disposal_orders（status=3，纯报废）
  * 防止仓员现场拿 A 箱、系统却按 FIFO 扣 B 箱。
  */
-import { useMemo, useState } from 'react'
+import { useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { useInfiniteQuery, useQueryClient } from '@tanstack/react-query'
+import { useInfiniteQuery } from '@tanstack/react-query'
 import { PackageMinus, Trash2 } from 'lucide-react'
 import PdaHeader, { PdaRefreshButton } from '@/components/pda/PdaHeader'
 import PdaSegmentedControl from '@/components/pda/PdaSegmentedControl'
@@ -29,15 +29,19 @@ import { PERMISSIONS } from '@/lib/permission-codes'
 import { getContainerByBarcodeApi } from '@/api/inventory'
 import {
   getPendingStockOutboundOrdersApi,
-  executeStockOutboundOrderApi,
   type StockOutboundOrder,
 } from '@/api/stock-outbound'
 import {
   getPendingPdaDisposalsApi,
-  disposeDisposalApi,
   type PendingPdaDisposal,
 } from '@/api/disposal'
-import { createRequestKey } from '@/lib/requestKey'
+import { useAuthStore } from '@/store/authStore'
+import { usePendingRequests } from '@/hooks/usePendingRequests'
+import { sameBoundWarehouse } from '@/hooks/useCriticalPdaAction'
+import { getDeviceBindingGeneration, subscribeDeviceBinding } from '@/lib/pdaDeviceBinding'
+import { getApiClientBaseRevision, subscribeApiClientBaseURL } from '@/api/client'
+import { outboundAction, outboundTarget, readOutboundBody } from '@/lib/pdaMiscOutboundRecovery'
+import { useMiscOutboundExecution, type OutboundDone } from './useMiscOutboundExecution'
 import { qty as formatQty } from '@/lib/format'
 import { pdaQuantityInput } from '@/lib/pdaInput'
 import { quantityInputError, roundQuantity } from '@/lib/qtyStep'
@@ -88,11 +92,34 @@ function scanQtyError(s: ScannedBoxEntry) {
 }
 
 export default function PdaMiscOutboundPage() {
+  const session = useAuthStore(state => state.sessionGeneration)
+  const binding = useSyncExternalStore(subscribeDeviceBinding, getDeviceBindingGeneration, getDeviceBindingGeneration)
+  const endpoint = useSyncExternalStore(subscribeApiClientBaseURL, getApiClientBaseRevision, getApiClientBaseRevision)
+  return <OutboundPage key={`${session}:${binding}:${endpoint}`} />
+}
+
+function PendingOutbound({ action, canExecute, onDone, onError }: {
+  action: string; canExecute: boolean; onDone: (result: OutboundDone) => void; onError: (message: string) => void
+}) {
+  return useMiscOutboundExecution(action, canExecute, onDone, onError).notice
+}
+
+function OutboundResult({ result, onClose, label }: { result: OutboundDone; onClose: () => void; label: string }) {
+  return (
+    <div className="rounded-2xl border border-success/40 bg-success/10 p-4 space-y-3">
+      <p className="text-sm font-semibold text-success-ink">{result.message}</p>
+      {result.jobIds.length > 0 && <PdaManualPrintButton jobIds={result.jobIds} label="打印扣减后余量新标签" />}
+      <Button type="button" size="pda" className="w-full" onClick={onClose}>{label}</Button>
+    </div>
+  )
+}
+
+function OutboundPage() {
   const navigate = useNavigate()
-  const qc = useQueryClient()
+  const { records, storageError } = usePendingRequests()
   const isOnline = useNetworkStatus() === 'online'
   const { can } = usePdaRole()
-  const { flash, ok, err, warn } = usePdaFeedback()
+  const { flash, ok, err, warn, clear } = usePdaFeedback()
 
   const canExecuteOther = can(PERMISSIONS.STOCK_OUTBOUND_EXECUTE)
   const canExecuteDisposal = can(PERMISSIONS.INVENTORY_DISPOSAL_EXECUTE)
@@ -102,14 +129,37 @@ export default function PdaMiscOutboundPage() {
   const [selected, setSelected] = useState<SelectedDoc | null>(null)
   const [scans, setScans] = useState<ScannedBoxEntry[]>([])
   const [scanBusy, setScanBusy] = useState(false)
-  const [submitting, setSubmitting] = useState(false)
-  const [requestKey, setRequestKey] = useState<string>('')
-  const [donePrintJobIds, setDonePrintJobIds] = useState<number[]>([])
-  const [doneMessage, setDoneMessage] = useState<string | null>(null)
-
+  const [posting, setPosting] = useState(false)
+  const [completed, setCompleted] = useState<OutboundDone[]>([])
   const canExecuteSelected = selected
     ? (selected.mode === 'other' ? canExecuteOther : canExecuteDisposal)
     : false
+  const action = selected ? outboundAction(selected.mode, selected.id) : ''
+  const done = completed.find(item => item.action === action)
+  const onDone = (result: OutboundDone) => {
+    setCompleted(prev => [...prev.filter(item => item.action !== result.action), result])
+    ok(result.message)
+  }
+  const feedback = flash?.type === 'ok' && completed.some(result => result.message === flash.msg) ? null : flash
+  const dismiss = (key: string) => setCompleted(prev => prev.filter(item => item.action !== key))
+  const task = useMiscOutboundExecution(action, canExecuteSelected, onDone, err)
+  const submitting = posting || task.submitting
+  const locked = submitting || scanBusy || task.blocked
+  const reading = useRef(false)
+  const submittingNow = useRef(false)
+  const closeOrder = () => {
+    if (reading.current || submittingNow.current || submitting) {
+      warn('正在处理，请稍候再返回')
+      return
+    }
+    dismiss(action)
+    clear()
+    setSelected(null)
+    setScans([])
+  }
+  // 已执行的单据可能已不在待办中。恢复只依赖原记录，一单待确认不阻塞其他单。
+  const pending = [...new Set(records.filter(record => sameBoundWarehouse(record) && readOutboundBody(record))
+    .map(record => record.action))]
 
   const otherQuery = useInfiniteQuery({
     queryKey: ['pda-stock-outbound-pending'],
@@ -202,9 +252,6 @@ export default function PdaMiscOutboundPage() {
       })),
     })
     setScans([])
-    setRequestKey(createRequestKey(`stock_outbound.${order.id}`))
-    setDonePrintJobIds([])
-    setDoneMessage(null)
   }
 
   const openDisposalOrder = (doc: PendingPdaDisposal) => {
@@ -226,9 +273,6 @@ export default function PdaMiscOutboundPage() {
       })),
     })
     setScans([])
-    setRequestKey(createRequestKey(`disposal.${doc.id}`))
-    setDonePrintJobIds([])
-    setDoneMessage(null)
   }
 
   // 保留原始输入，清空、超量或精度不合法时不沿用旧值，也不自动截到箱内余量。
@@ -259,13 +303,14 @@ export default function PdaMiscOutboundPage() {
   }, [selected, scannedQtyByItem, errors])
 
   const handleScanContainer = async (raw: string): Promise<PdaScanOutcome> => {
-    if (!selected || scanBusy || submitting || errors.size) return 'ignored'
+    if (!selected || !canExecuteSelected || done || locked || reading.current || submittingNow.current || errors.size) return 'ignored'
     const code = raw.trim().toUpperCase()
     if (!code) return 'rejected'
     if (scans.some(s => s.barcode.toUpperCase() === code)) {
       warn(`条码 ${code} 已在待扣清单中，可直接调整本箱扣减数量`)
       return 'ignored'
     }
+    reading.current = true
     setScanBusy(true)
     try {
       const c = await getContainerByBarcodeApi(code)
@@ -314,6 +359,7 @@ export default function PdaMiscOutboundPage() {
       err(formatPdaActionError(e, '识别库存条码失败，请核对后重扫'))
       return 'rejected'
     } finally {
+      reading.current = false
       setScanBusy(false)
     }
   }
@@ -327,30 +373,21 @@ export default function PdaMiscOutboundPage() {
   }
 
   const handleSubmit = async () => {
-    if (!selected || !allItemsMatched || submitting || scanBusy) return
-    setSubmitting(true)
-    const key = requestKey || createRequestKey(`${selected.mode}.${selected.id}`)
-    if (!requestKey) setRequestKey(key)
-    const payload = scans.map(s => ({ itemId: s.itemId, containerId: s.containerId, qty: Number(s.qtyInput) }))
+    if (!selected || !canExecuteSelected || !allItemsMatched || done || locked || reading.current || submittingNow.current) return
+    submittingNow.current = true
+    clear()
+    setPosting(true)
     try {
-      if (selected.mode === 'other') {
-        const res = await executeStockOutboundOrderApi(selected.id, payload, key)
-        setDonePrintJobIds(res.printJobIds ?? [])
-        setDoneMessage(`其他出库 ${res.orderNo} 已按实扫来源箱完成扣减`)
-        ok('其他出库已完成')
-        void qc.invalidateQueries({ queryKey: ['pda-stock-outbound-pending'] })
-      } else {
-        const res = await disposeDisposalApi(selected.id, key, undefined, payload)
-        setDonePrintJobIds(res.printJobIds ?? [])
-        setDoneMessage(`报废单 ${res.disposalNo} 已按实扫来源箱完成报废扣减`)
-        ok('报废出库已完成')
-        void qc.invalidateQueries({ queryKey: ['pda-disposal-pending'] })
-      }
-      void qc.invalidateQueries({ queryKey: ['pda-todo-counts'] })
+      await task.submit({
+        docNo: selected.docNo, warehouseId: selected.warehouseId,
+        scans: scans.map(s => ({ itemId: s.itemId, containerId: s.containerId, qty: Number(s.qtyInput) })),
+        barcodes: scans.map(s => s.barcode),
+      })
     } catch (e: unknown) {
       err(formatPdaActionError(e, '提交扫码出库失败，请核对后重试'))
     } finally {
-      setSubmitting(false)
+      submittingNow.current = false
+      setPosting(false)
     }
   }
 
@@ -361,9 +398,9 @@ export default function PdaMiscOutboundPage() {
         <PdaHeader
           title={selected.mode === 'other' ? '其他出库扫码' : '报废出库扫码'}
           subtitle={selected.docNo}
-          onBack={() => { setSelected(null); setScans([]); setDoneMessage(null); setDonePrintJobIds([]) }}
+          onBack={closeOrder}
         />
-        <PdaFlash flash={flash} />
+        <PdaFlash flash={feedback} />
         <div className="mx-auto w-full max-w-md flex-1 space-y-3 px-4 py-4">
           <div className="rounded-2xl border border-border bg-card p-3.5 text-xs space-y-1">
             <div className="flex items-center justify-between gap-2">
@@ -376,23 +413,11 @@ export default function PdaMiscOutboundPage() {
             <p className="text-muted-foreground">{selected.warehouseName}{selected.remark ? ` · ${selected.remark}` : ''}</p>
           </div>
 
-          {doneMessage ? (
-            <div className="rounded-2xl border border-success/40 bg-success/10 p-4 space-y-3">
-              <p className="text-sm font-semibold text-success-ink">{doneMessage}</p>
-              {donePrintJobIds.length > 0 && (
-                <PdaManualPrintButton jobIds={donePrintJobIds} label="打印扣减后余量新标签" />
-              )}
-              <Button
-                type="button"
-                size="pda"
-                className="w-full"
-                onClick={() => { setSelected(null); setScans([]); setDoneMessage(null); setDonePrintJobIds([]) }}
-              >
-                返回待办列表
-              </Button>
-            </div>
-          ) : (
+          {done ? (
+            <OutboundResult result={done} onClose={closeOrder} label="返回待办列表" />
+          ) : task.hasOriginal ? task.notice : (
             <>
+              {task.notice}
               <PdaSection title="应扣商品明细">
                 <div className="divide-y divide-border/60 p-3 space-y-2">
                   {selected.items.map(item => {
@@ -434,7 +459,7 @@ export default function PdaMiscOutboundPage() {
                               <Input
                                 {...pdaQuantityInput(s.allowDecimal)}
                                 min={s.allowDecimal ? 0.01 : 1}
-                                disabled={submitting || scanBusy}
+                                disabled={locked}
                                 aria-invalid={errors.has(s.containerId)}
                                 aria-describedby={errors.has(s.containerId) ? `scan-error-${s.containerId}` : undefined}
                                 max={s.containerRemaining}
@@ -444,7 +469,7 @@ export default function PdaMiscOutboundPage() {
                                 aria-label={`${s.barcode} 扣减数量`}
                               />
                               <Button type="button" size="sm" variant="ghost" className="min-h-11 min-w-11 px-2"
-                                disabled={submitting || scanBusy} onClick={() => removeScan(s)}>
+                                disabled={locked} onClick={() => removeScan(s)}>
                                 移除
                               </Button>
                             </div>
@@ -468,13 +493,13 @@ export default function PdaMiscOutboundPage() {
           )}
         </div>
 
-        {!doneMessage && canExecuteSelected && (
+        {!done && canExecuteSelected && !task.blocked && (
           <PdaBottomBar>
             <Button
               type="button"
               size="pda"
               className="w-full"
-              disabled={!allItemsMatched || submitting || scanBusy}
+              disabled={!allItemsMatched || locked}
               onClick={() => { void handleSubmit() }}
             >
               {submitting
@@ -491,7 +516,7 @@ export default function PdaMiscOutboundPage() {
               onScan={handleScanContainer}
               placeholder="扫描来源库存条码（I… / B…）"
               busy={scanBusy || submitting}
-              disabled={scanBusy || submitting || errors.size > 0}
+              disabled={locked || errors.size > 0}
               disabledReason={errors.size ? '请先修正扣减数量' : undefined}
             />
           </PdaBottomBar>
@@ -520,9 +545,17 @@ export default function PdaMiscOutboundPage() {
           />
         }
       />
-      <PdaFlash flash={flash} />
+      <PdaFlash flash={feedback} />
 
       <div className="max-w-md mx-auto px-4 pt-3 pb-[max(1.5rem,var(--pda-padding-bottom,0px))] space-y-3">
+        {storageError && <p role="alert" className="text-sm text-destructive">原操作记录读取失败，请保留记录并核对，暂勿提交。</p>}
+        {completed.map(result => (
+          <OutboundResult key={result.action} result={result} onClose={() => dismiss(result.action)} label="我已知晓" />
+        ))}
+        {pending.map(key => (
+          <PendingOutbound key={key} action={key}
+            canExecute={outboundTarget(key)?.scrap ? canExecuteDisposal : canExecuteOther} onDone={onDone} onError={err} />
+        ))}
         {canOther && canDisposal && (
           <PdaSegmentedControl
             value={mode}

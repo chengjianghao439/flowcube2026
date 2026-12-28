@@ -1,3 +1,5 @@
+import { submitLabelIssue } from '@/lib/printReprintIntent'
+import { withRequestKeyHeaders } from '@/lib/requestKey'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { payloadClient as apiClient } from '@/api/client'
 import { useSectionActive } from '@/components/layout/SectionVisibilityContext'
@@ -113,16 +115,24 @@ export function useUpdatePrinterMode() {
   })
 }
 
+interface TestPrintResult {
+  jobId: number
+  printerId: number
+  printMode: PrinterPrintMode
+  online?: boolean
+  replayed?: boolean
+}
+
 export function useTestPrintPrinter() {
   return useMutation({
     mutationFn: (id: number) =>
-      apiClient.post<{ jobId: number; printerId: number; printerName: string; printMode: PrinterPrintMode; online: boolean }>(
-        `/printers/${id}/test-print`,
-        {},
-        { skipGlobalError: true },
-      ),
-    onSuccess: () => {
-      triggerPrintPoll()
+      submitLabelIssue<TestPrintResult>('print.printerTest', [id], (key, config) =>
+        apiClient.post<TestPrintResult>('/printers/' + id + '/test-print', {}, {
+          ...config, headers: withRequestKeyHeaders(key),
+        }), result => result.printerId === id && Number.isSafeInteger(result.jobId) && result.jobId > 0
+          && Object.hasOwn(PRINT_MODE_LABELS, result.printMode)),
+    onSuccess: result => {
+      if (result && !result.replayed) triggerPrintPoll()
     },
   })
 }

@@ -61,6 +61,38 @@ const policyInput = { productId: 7, supplierId: 8, entryUnit: '个', packMultipl
 const decimalsError = error => error.code === 'QTY_DECIMALS_EXCEEDED'
 const integerError = error => error.code === 'QTY_INTEGER_REQUIRED'
 
+test('包装策略先锁计划再核对启用供应商，主档删除先完成时不写策略', async () => {
+  for (const deleted of [true, false]) {
+    const ctx = context(), events = []
+    const query = ctx.conn.query.bind(ctx.conn)
+    ctx.conn.query = async (sql, params) => {
+      if (sql.includes('FROM supply_suppliers')) {
+        assert.match(sql, /WHERE id=\? AND is_active=1 AND deleted_at IS NULL/)
+        assert.deepEqual([...params], [8])
+        events.push('supplier')
+        if (deleted && sql.endsWith('FOR SHARE')) return [[]]
+      }
+      return query(sql, params)
+    }
+    ctx.conn.beginTransaction = async () => events.push('begin')
+    ctx.conn.rollback = async () => events.push('rollback')
+    ctx.conn.commit = async () => events.push('commit')
+    ctx.conn.release = () => events.push('release')
+    const service = load('backend/src/modules/procurement/procurement.policies.js', {
+      ...ctx.mocks, './procurement.planning': { lockPlanning: async conn => {
+        assert.equal(conn, ctx.conn)
+        events.push('planning')
+      } },
+    })
+    const save = service.savePolicy({ ...policyInput, packMultiple: 2 })
+    if (deleted) await assert.rejects(save, e => e.statusCode === 400 && e.message === '供应商不存在或已停用')
+    else await save
+    assert.equal(ctx.writes.length, deleted ? 0 : 1)
+    assert.deepEqual(events, ['begin', 'planning', 'supplier', deleted ? 'rollback' : 'commit', 'release'])
+  }
+})
+
+
 test('purchase policy rejects each raw overprecision field without writes', async () => {
   for (const field of ['packMultiple', 'minimumOrderQty']) {
     const ctx = context()
@@ -117,15 +149,103 @@ test('stock settings preserve decimals, omitted fields and zero clear behavior',
   assert.match(ctx.writes[1].sql, /^DELETE/)
 })
 
-function planService(ctx) {
+function planService(ctx, extra = {}) {
   return load('backend/src/modules/procurement/procurement.service.js', {
     ...ctx.mocks,
     './procurement.planning': { lockPlanning: async () => {} },
     '../../utils/statusTransition': { lockStatusRow: async () => ({ id: 1, status: 1 }) },
     '../../constants/documentStatusRules': { assertStatusAction: noop },
     '../../utils/warehouseScope': { assertInScope: noop },
+    ...extra,
   }, '\ngetPlan = async () => ({ id: 1 })\n')
 }
+function planGeneration({ suppliers = [19, 7, null, 19], missing = false, replay = false } = {}) {
+  const ctx = context()
+  const events = []
+  const list = suppliers.map((supplierId, i) => ({ productId: i + 1, warehouseId: 1, supplierId, suggestedQty: 3 }))
+  const query = ctx.conn.query
+  ctx.conn.query = async (sql, args) => {
+    if (sql.includes('allow_decimal_qty')) {
+      assert.match(sql, /ORDER BY id FOR SHARE$/)
+      events.push('products')
+      return [list.map(row => ({ id: row.productId, allow_decimal_qty: 0 }))]
+    }
+    if (sql.includes('FROM supply_suppliers')) {
+      assert.match(sql, /WHERE id IN \(\?\) AND deleted_at IS NULL ORDER BY id FOR SHARE$/)
+      assert.deepEqual([...args[0]], [7, 19])
+      events.push('suppliers')
+      return [missing ? [{ id: 7 }] : [{ id: 7 }, { id: 19 }]]
+    }
+    if (sql.startsWith('SELECT id, product_id, warehouse_id')) return [list.map(row => ({
+      id: row.productId, product_id: row.productId, warehouse_id: row.warehouseId,
+    }))]
+    if (sql.startsWith('SELECT soi.order_id')) return [[]]
+    if (/^INSERT/.test(sql)) {
+      await query(sql, args)
+      return [{ insertId: 21 }]
+    }
+    throw Error('Unexpected plan query: ' + sql)
+  }
+  ctx.conn.rollback = async () => events.push('rollback')
+  ctx.conn.commit = async () => events.push('commit')
+  ctx.conn.release = () => events.push('release')
+  const svc = planService(ctx, {
+    './procurement.planning': { lockPlanning: async conn => { assert.equal(conn, ctx.conn); events.push('planning') } },
+    '../../utils/operationRequest': {
+      beginCreationOperationRequest: async () => ({ replay, responseData: { id: 24 } }),
+      completeOperationRequest: async () => events.push('receipt'),
+    },
+    './procurement.generate-receipt': { assertGenerateReplay: async () => events.push('scope') },
+    '../inventory/inventory.procurement': { getProcurementPlan: async () => ({ list, params: {} }) },
+    '../../utils/codeGenerator': { generateMasterCode: async () => { events.push('number'); return 'PLAN' } },
+  })
+  return { events, writes: ctx.writes, save: () => svc.generatePlan({ operator: { userId: 1 } }) }
+}
+
+test('备货计划批量锁定快照供应商一次，保留多商品顺序与未指定行', async () => {
+  const f = planGeneration()
+  assert.equal((await f.save()).id, 21)
+  assert.deepEqual(f.events, ['planning', 'products', 'suppliers', 'number', 'receipt', 'commit', 'release'])
+  assert.deepEqual(Array.from(f.writes[1].params[0], row => row[7]), [19, 7, null, 19])
+  const empty = planGeneration({ suppliers: [null] })
+  await empty.save()
+  assert.deepEqual(empty.events, ['planning', 'products', 'number', 'receipt', 'commit', 'release'])
+})
+test('备货快照有一家供应商消失则整批不取号、不写头行或预测，旧回执仍按原范围查回', async () => {
+  const f = planGeneration({ missing: true })
+  await assert.rejects(f.save(), { statusCode: 404 })
+  assert.equal(f.writes.length, 0)
+  assert.deepEqual(f.events, ['planning', 'products', 'suppliers', 'rollback', 'release'])
+  const replay = planGeneration({ missing: true, replay: true })
+  assert.equal((await replay.save()).id, 24)
+  assert.equal(replay.writes.length, 0)
+  assert.deepEqual(replay.events, ['planning', 'scope', 'rollback', 'release'])
+})
+test('手工改备货供应商按编号当前读，保留停用校验与解除关联', async () => {
+  for (const mode of ['deleted', 'inactive', 'active', 'clear']) {
+    const ctx = context()
+    const query = ctx.conn.query
+    const selected = []
+    ctx.conn.query = async (sql, args) => {
+      if (!sql.includes('FROM supply_suppliers')) return query(sql, args)
+      assert.match(sql, /WHERE id = \? AND deleted_at IS NULL FOR SHARE$/)
+      selected.push(args[0])
+      return [mode === 'deleted' ? [] : [{ id: 8, name: '合成供方', is_active: mode !== 'inactive', lead_time_days: 2 }]]
+    }
+    const service = planService(ctx, { '../../utils/backendTime': require('../backend/src/utils/backendTime') })
+    const save = service.updatePlanItem(1, 9, { supplierId: mode === 'clear' ? null : 8 })
+    if (mode === 'deleted' || mode === 'inactive') {
+      await assert.rejects(save, { statusCode: mode === 'deleted' ? 404 : 400 })
+      assert.equal(ctx.writes.length, 0)
+    } else {
+      await save
+      assert.equal(ctx.writes.length, 1)
+      if (mode === 'clear') assert.match(ctx.writes[0].sql, /supplier_id = NULL, supplier_name = NULL/)
+      else assert.deepEqual(Array.from(ctx.writes[0].params).slice(0, 3), [8, '合成供方', 2])
+    }
+    assert.deepEqual(selected, mode === 'clear' ? [] : [8])
+  }
+})
 test('plan adjusted quantity rejects overprecision and fractional integer products', async () => {
   for (const [qty, allowDecimal, predicate] of [[1.005, true, decimalsError], [1.5, false, integerError]]) {
     const ctx = context({ allowDecimal })

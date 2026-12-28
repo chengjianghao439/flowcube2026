@@ -39,15 +39,21 @@ function normalizePrintPagination({ page, pageSize }) {
   if (![page, pageSize].every(v => (typeof v === 'number' || typeof v === 'string') && Number.isSafeInteger(Number(v)) && Number(v) > 0)) {
     throw new AppError('分页参数须为有限的正整数', 400, 'PRINT_PAGINATION_INVALID')
   }
-  const paging = normalizePagination({ page, pageSize })
-  if (!Number.isSafeInteger(paging.offset)) throw new AppError('分页范围超过安全限制', 400, 'PRINT_PAGINATION_INVALID')
-  return paging
+  try {
+    return normalizePagination({ page, pageSize })
+  } catch (err) {
+    // 页码与页长已校验，通用分页仍可能因计算偏移量溢出而拒绝。保留打印接口的错误码。
+    if (err instanceof AppError && err.statusCode === 400) {
+      throw new AppError('分页范围超过安全限制', 400, 'PRINT_PAGINATION_INVALID')
+    }
+    throw err
+  }
 }
 
-async function listJobsByIds(ids, { includeAckToken = false } = {}) {
+async function listJobsByIds(ids, { includeAckToken = false, exec = pool } = {}) {
   const uniq = [...new Set(ids.map(Number).filter((n) => Number.isFinite(n) && n > 0))]
   if (!uniq.length) return []
-  const [rows] = await pool.query(
+  const [rows] = await exec.query(
     `SELECT j.*, p.code AS printer_code, p.name AS printer_name, p.print_mode AS printer_print_mode
      FROM print_jobs j
      LEFT JOIN printers p ON p.id = j.printer_id
@@ -62,12 +68,34 @@ async function listJobsByIds(ids, { includeAckToken = false } = {}) {
   }))
 }
 
+// 任务仓是历史事实。当前设备和补打来源还需各自验仓，原始状态仍按实际派发事实计算。
+function visibleJobRow(row, scopeWarehouseIds) {
+  if (!Array.isArray(scopeWarehouseIds)) return row
+  const visible = id => id != null && scopeWarehouseIds.includes(Number(id))
+  const hidePrinter = row.printer_id != null && !visible(row.printer_warehouse_id)
+  const hideSource = row.source_print_job_id != null && !visible(row.source_warehouse_id)
+  if (!hidePrinter && !hideSource) return row
+  return {
+    ...row,
+    ...(hidePrinter ? { printer_id: null, printer_code: null, printer_name: null, error_message: null, dispatch_reason: null } : {}),
+    ...(hideSource ? { source_print_job_id: null } : {}),
+  }
+}
+
 async function findAll({ printerId, status, page = 1, pageSize = 50, scopeWarehouseIds = null } = {}) {
   const paging = normalizePrintPagination({ page, pageSize })
   page = paging.page; pageSize = paging.pageSize
   const conds = ['1=1']
   const params = []
-  if (printerId) { conds.push('j.printer_id=?'); params.push(printerId) }
+  if (printerId) {
+    conds.push('j.printer_id=?')
+    params.push(printerId)
+    const device = scopeFilter(scopeWarehouseIds, 'target.warehouse_id')
+    if (device.sql) {
+      conds.push(`EXISTS (SELECT 1 FROM printers target WHERE target.id=j.printer_id${device.sql})`)
+      params.push(...device.params)
+    }
+  }
   if (status !== undefined && status !== null) { conds.push('j.status=?'); params.push(status) }
   // Metadata and detail both carry warehouse permissions. Content is fetched only
   // for one detail or the small authenticated claim batch, never 500 list rows.
@@ -83,15 +111,17 @@ async function findAll({ printerId, status, page = 1, pageSize = 50, scopeWareho
             j.expires_at, j.acknowledged_at, j.job_unique_key, j.dispatch_reason, j.package_label_invalidated_at,
             j.ref_type, j.ref_id, j.ref_code, j.dispatched_at, j.created_by, j.created_at,
             j.request_purpose, j.reprint_reason, j.created_by_name, j.source_print_job_id,
-            p.code AS printer_code, p.name AS printer_name
+            p.code AS printer_code, p.name AS printer_name,
+            p.warehouse_id AS printer_warehouse_id, src.warehouse_id AS source_warehouse_id
      FROM print_jobs j
      LEFT JOIN printers p ON p.id = j.printer_id
+     LEFT JOIN print_jobs src ON src.id=j.source_print_job_id
      ${where} ORDER BY j.priority DESC, j.id DESC LIMIT ? OFFSET ?`,
     [...params, pageSize, offset],
   )
   const [[{ total }]] = await pool.query(`SELECT COUNT(*) AS total FROM print_jobs j ${where}`, params)
   return {
-    list: rows.map((row) => fmt(row, {
+    list: rows.map((row) => fmt(visibleJobRow(row, scopeWarehouseIds), {
       includeContent: false,
       statusKey: statusKey(row.status),
       printStateLabel: printStateLabel(row.status),
@@ -103,20 +133,22 @@ async function findAll({ printerId, status, page = 1, pageSize = 50, scopeWareho
 // `exec` 可选：默认 pool（旧调用不变）。**调用方在同一事务内读刚写入的打印任务时必须传 conn** ——
 // 否则 pool 的另一条连接看不到未提交行，`findByIdWithExecutor` 会直接抛 `PRINT_JOB_NOT_FOUND` 404。
 async function findById(id, scopeWarehouseIds = null, exec = pool) {
-  const job = await findByIdWithExecutor(exec, id)
+  const job = await findByIdWithExecutor(exec, id, scopeWarehouseIds)
   assertBoundWarehouseInScope(scopeWarehouseIds, job.warehouseId, '打印任务')
   return job
 }
 
-async function findByIdWithExecutor(exec, id) {
+async function findByIdWithExecutor(exec, id, scopeWarehouseIds = null) {
   const [[row]] = await exec.query(
-    `SELECT j.*, p.code AS printer_code, p.name AS printer_name
+    `SELECT j.*, p.code AS printer_code, p.name AS printer_name,
+            p.warehouse_id AS printer_warehouse_id, src.warehouse_id AS source_warehouse_id
      FROM print_jobs j LEFT JOIN printers p ON p.id = j.printer_id
+     LEFT JOIN print_jobs src ON src.id=j.source_print_job_id
      WHERE j.id=?`,
     [id],
   )
   if (!row) throw new AppError('打印任务不存在', 404, 'PRINT_JOB_NOT_FOUND')
-  return fmt(row, {
+  return fmt(visibleJobRow(row, scopeWarehouseIds), {
     statusKey: statusKey(row.status),
     printStateLabel: printStateLabel(row.status),
   })
@@ -304,6 +336,8 @@ async function findInboundBarcodeRecords({ keyword = '', status, page = 1, pageS
     AND (IFNULL(c.source_ref_type,'') <> 'inbound_task' OR c.source_ref_id = c.inbound_task_id)
     AND (SELECT COUNT(*) FROM inbound_task_items i WHERE i.task_id=c.inbound_task_id AND i.product_id=c.product_id
       AND (c.inbound_task_item_id IS NULL OR i.id=c.inbound_task_item_id)) = 1)`
+  // 普通查询先限仓再取最新。恢复必须确认全系统从未登记过任务，避免把看不到的任务当作未打印。
+  const jobScope = scopeFilter(recovery ? null : scopeWarehouseIds, 'warehouse_id')
   const historySql = recovery
     ? `AND pj.id IS NULL AND c.source_ref_type='inbound_task' AND c.status <> ${CONTAINER_STATUS.VOID} AND ${validOriginSql}`
     : 'AND pj.id IS NOT NULL'
@@ -346,25 +380,28 @@ async function findInboundBarcodeRecords({ keyword = '', status, page = 1, pageS
         pj.dispatch_reason,
         pj.request_purpose, pj.reprint_reason, pj.created_by, pj.created_by_name, pj.copies,
         pj.acknowledged_at, pj.source_print_job_id, pj.ref_type, pj.ref_id, pj.ref_code,
+        pj.printer_warehouse_id, pj.source_warehouse_id,
         pj.printer_code,
         pj.printer_name
      FROM inventory_containers c
      LEFT JOIN product_items p ON p.id = c.product_id
      LEFT JOIN inbound_tasks t ON t.id = c.inbound_task_id
      LEFT JOIN inventory_warehouses w ON w.id = c.warehouse_id
-     LEFT JOIN warehouse_locations loc ON loc.id = c.location_id
+     LEFT JOIN warehouse_locations loc ON loc.id = c.location_id AND loc.warehouse_id = c.warehouse_id AND loc.deleted_at IS NULL
      LEFT JOIN (
        SELECT j.id, j.ref_id, j.status, j.error_message, j.printer_id,
               j.created_at, j.updated_at, j.dispatch_reason,
               j.request_purpose, j.reprint_reason, j.created_by, j.created_by_name, j.copies,
               j.acknowledged_at, j.source_print_job_id, j.ref_type, j.ref_code,
-              pr.code AS printer_code, pr.name AS printer_name
+              pr.code AS printer_code, pr.name AS printer_name,
+              pr.warehouse_id AS printer_warehouse_id, src.warehouse_id AS source_warehouse_id
        FROM print_jobs j
        LEFT JOIN printers pr ON pr.id = j.printer_id
+       LEFT JOIN print_jobs src ON src.id=j.source_print_job_id
        INNER JOIN (
          SELECT ref_id, MAX(id) AS max_id
          FROM print_jobs
-         WHERE ref_type = 'inventory_container'
+         WHERE ref_type = 'inventory_container'${jobScope.sql}
          GROUP BY ref_id
        ) latest ON latest.max_id = j.id
      ) pj ON pj.ref_id = c.id
@@ -382,12 +419,13 @@ async function findInboundBarcodeRecords({ keyword = '', status, page = 1, pageS
        ${statusClause.sql}
      ORDER BY c.id DESC
      LIMIT ? OFFSET ?`,
-    [...inboundFilterParams, like, like, like, like, ...statusClause.params, pageSize, offset],
+    [...jobScope.params, ...inboundFilterParams, like, like, like, like, ...statusClause.params, pageSize, offset],
   )
 
-  const mapped = rows.map((row) => {
-    const derived = deriveInboundBarcodeStatus(row, thresholds)    // 行级业务状态（作废/取消/正常）
-    const jobResult = deriveInboundPrintJobResult(row, thresholds) // 最近打印任务**自身**的结果
+  const mapped = rows.map((raw) => {
+    const row = visibleJobRow(raw, scopeWarehouseIds)
+    const derived = deriveInboundBarcodeStatus(raw, thresholds)    // 行级业务状态（作废/取消/正常）
+    const jobResult = deriveInboundPrintJobResult(raw, thresholds) // 最近打印任务**自身**的结果
     return {
       category: 'inbound',
       recordId: Number(row.record_id),
@@ -444,7 +482,7 @@ async function findInboundBarcodeRecords({ keyword = '', status, page = 1, pageS
        INNER JOIN (
          SELECT ref_id, MAX(id) AS max_id
          FROM print_jobs
-         WHERE ref_type = 'inventory_container'
+         WHERE ref_type = 'inventory_container'${jobScope.sql}
          GROUP BY ref_id
        ) latest ON latest.max_id = j.id
      ) pj ON pj.ref_id = c.id
@@ -460,7 +498,7 @@ async function findInboundBarcodeRecords({ keyword = '', status, page = 1, pageS
        ${historySql}
        AND IFNULL(c.source_ref_type, '') <> 'plastic_box_create'
        ${statusClause.sql}`,
-    [...inboundFilterParams, like, like, like, like, ...statusClause.params],
+    [...jobScope.params, ...inboundFilterParams, like, like, like, like, ...statusClause.params],
   )
   return {
     list: mapped,
@@ -470,6 +508,7 @@ async function findInboundBarcodeRecords({ keyword = '', status, page = 1, pageS
 
 async function findOutboundBarcodeRecords({ keyword = '', status, page = 1, pageSize = 20, scopeWarehouseIds = null } = {}) {
   const outboundScope = warehouseScopePredicate(scopeWarehouseIds, 'wt.warehouse_id')
+  const jobScope = scopeFilter(scopeWarehouseIds, 'warehouse_id')
   const like = `%${normalizeBarcodeQueryKeyword(keyword)}%`
   const offset = (page - 1) * pageSize
   const statusClause = status === 'voided'
@@ -504,6 +543,7 @@ async function findOutboundBarcodeRecords({ keyword = '', status, page = 1, page
         pj.dispatch_reason,
         pj.request_purpose, pj.reprint_reason, pj.created_by, pj.created_by_name, pj.copies,
         pj.acknowledged_at, pj.source_print_job_id, pj.ref_type, pj.ref_id, pj.ref_code,
+        pj.printer_warehouse_id, pj.source_warehouse_id,
         pj.printer_code,
         pj.printer_name
      FROM packages p
@@ -520,13 +560,15 @@ async function findOutboundBarcodeRecords({ keyword = '', status, page = 1, page
               j.created_at, j.updated_at, j.dispatch_reason,
               j.request_purpose, j.reprint_reason, j.created_by, j.created_by_name, j.copies,
               j.acknowledged_at, j.source_print_job_id, j.ref_type, j.ref_code,
-              pr.code AS printer_code, pr.name AS printer_name
+              pr.code AS printer_code, pr.name AS printer_name,
+              pr.warehouse_id AS printer_warehouse_id, src.warehouse_id AS source_warehouse_id
        FROM print_jobs j
        LEFT JOIN printers pr ON pr.id = j.printer_id
+       LEFT JOIN print_jobs src ON src.id=j.source_print_job_id
        INNER JOIN (
          SELECT ref_id, MAX(id) AS max_id
          FROM print_jobs
-         WHERE ${PACKAGE_LABEL_SQL}
+         WHERE ${PACKAGE_LABEL_SQL}${jobScope.sql}
          GROUP BY ref_id
        ) latest ON latest.max_id = j.id
      ) pj ON pj.ref_id = p.id
@@ -539,10 +581,11 @@ async function findOutboundBarcodeRecords({ keyword = '', status, page = 1, page
        ${statusClause.sql}
      ORDER BY p.id DESC
      LIMIT ? OFFSET ?`,
-    [...outboundScope.params, like, like, like, ...statusClause.params, pageSize, offset],
+    [...jobScope.params, ...outboundScope.params, like, like, like, ...statusClause.params, pageSize, offset],
   )
-  const mapped = rows.map((row) => {
-    const derived = deriveGenericBarcodeStatus(row)
+  const mapped = rows.map((raw) => {
+    const row = visibleJobRow(raw, scopeWarehouseIds)
+    const derived = deriveGenericBarcodeStatus(raw)
     const packageStatus = Number(row.package_status)
     const voidReason = packageLabelBlockReason(packageStatus, row.package_label_invalidated_at)
     return {
@@ -596,7 +639,7 @@ async function findOutboundBarcodeRecords({ keyword = '', status, page = 1, page
        INNER JOIN (
          SELECT ref_id, MAX(id) AS max_id
          FROM print_jobs
-         WHERE ${PACKAGE_LABEL_SQL}
+         WHERE ${PACKAGE_LABEL_SQL}${jobScope.sql}
          GROUP BY ref_id
        ) latest ON latest.max_id = j.id
      ) pj ON pj.ref_id = p.id
@@ -607,7 +650,7 @@ async function findOutboundBarcodeRecords({ keyword = '', status, page = 1, page
        )
        AND pj.id IS NOT NULL
        ${statusClause.sql}`,
-    [...outboundScope.params, like, like, like, ...statusClause.params],
+    [...jobScope.params, ...outboundScope.params, like, like, like, ...statusClause.params],
   )
 
   return {
@@ -625,9 +668,11 @@ async function findLogisticsBarcodeRecords({ keyword = '', status, page = 1, pag
     `SELECT j.id, j.printer_id, j.status, j.error_message, j.dispatch_reason,
             j.created_at, j.updated_at, j.ref_type, j.ref_id, j.ref_code, j.title, j.copies,
             j.request_purpose, j.reprint_reason, j.created_by, j.created_by_name, j.acknowledged_at, j.source_print_job_id,
-            p.code AS printer_code, p.name AS printer_name
+            p.code AS printer_code, p.name AS printer_name,
+            p.warehouse_id AS printer_warehouse_id, src.warehouse_id AS source_warehouse_id
      FROM print_jobs j
      LEFT JOIN printers p ON p.id = j.printer_id
+     LEFT JOIN print_jobs src ON src.id=j.source_print_job_id
      WHERE ${logisticsScope.sql ? logisticsScope.sql + ' AND ' : ''}(j.ref_type = 'waybill' OR j.job_type = 'waybill')
        AND (
          IFNULL(j.ref_code, '') LIKE ?
@@ -638,8 +683,9 @@ async function findLogisticsBarcodeRecords({ keyword = '', status, page = 1, pag
      LIMIT ? OFFSET ?`,
     [...logisticsScope.params, like, like, ...statusClause.params, pageSize, offset],
   )
-  const mapped = rows.map((row) => {
-    const derived = deriveGenericBarcodeStatus(row)
+  const mapped = rows.map((raw) => {
+    const row = visibleJobRow(raw, scopeWarehouseIds)
+    const derived = deriveGenericBarcodeStatus(raw)
     return {
       category: 'logistics',
       recordId: Number(row.id),

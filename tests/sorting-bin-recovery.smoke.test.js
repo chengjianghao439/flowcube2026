@@ -59,6 +59,12 @@ async function main() {
     const makeTask = (suffix, warehouseId = whA, status = WT_STATUS.PICKING, extra = {}) => insert('warehouse_tasks', {
       task_no: `${mark}${suffix}`, warehouse_id: warehouseId, warehouse_name: `${mark}${warehouseId}`, customer_name: mark, status, ...extra,
     })
+    // 合成遗留编号。查询和手工、自动挑格都不得把这些记录视为可分配。
+    const legacy = []
+    for (const edge of [' ', '\t', '\u00a0', '\u3000', '\ufeff', '\u2029']) {
+      legacy.push(await insert('sorting_bins', { code: edge + mark + legacy.length, warehouse_id: whA }))
+      legacy.push(await insert('sorting_bins', { code: mark + legacy.length + edge, warehouse_id: whA }))
+    }
     const bin1 = await insert('sorting_bins', { code: `${mark}B1`, warehouse_id: whA })
     const bin2 = await insert('sorting_bins', { code: `${mark}B2`, warehouse_id: whA })
     const foreignBin = await insert('sorting_bins', { code: `${mark}B3`, warehouse_id: whB })
@@ -75,6 +81,7 @@ async function main() {
     const app = express()
     app.use(express.json())
     app.use('/api/warehouse-tasks', require('../backend/src/modules/warehouse-tasks/warehouse-tasks.routes'))
+    app.use('/api/system', require('../backend/src/modules/system/system.routes'))
     app.use('/api/sorting-bins', require('../backend/src/modules/sorting-bins/sorting-bins.routes'))
     app.use(require('../backend/src/middleware/errorHandler'))
     server = await new Promise(resolve => { const s = app.listen(0, '127.0.0.1', () => resolve(s)) })
@@ -140,7 +147,20 @@ async function main() {
     assert.equal(Number(events), 1, 'replay does not duplicate task event')
     assert.equal((await assign(task2, `${mark}-none`)).status, 409, 'no free bin returns controlled conflict')
 
-    const release = await request(`/sorting-bins/${bin1}/release`, { method: 'POST', body: {} })
+    const releaseBin = (expectedTaskId, key, userId = actor, binId = bin1) => request(`/sorting-bins/${binId}/release`, {
+      method: 'POST', key, userId, body: { expectedTaskId },
+    })
+    const releaseKey = mark + '-release'
+    const oldPage = await releaseBin(undefined, releaseKey)
+    assert.equal(oldPage.status, 400)
+    assert.match(oldPage.payload.message, /刷新/)
+    for (const invalid of [0, -1, 1.2, true, String(task1)]) {
+      assert.equal((await releaseBin(invalid, releaseKey)).status, 400)
+    }
+    assert.equal((await releaseBin(task1)).payload.code, 'REQUEST_KEY_REQUIRED')
+    assert.equal((await releaseBin(task1, releaseKey, reader)).status, 403)
+    assert.equal((await row('sorting_bins', bin1)).current_task_id, task1)
+    const release = await releaseBin(task1, releaseKey)
     assert.equal(release.status, 200, 'supervisor can release an assigned bin')
     assert.deepEqual([(await row('warehouse_tasks', task1)).sorting_bin_id, (await row('warehouse_tasks', task1)).sorting_bin_code], [null, null])
     assert.deepEqual([(await row('sorting_bins', bin1)).status, (await row('sorting_bins', bin1)).current_task_id], [1, null])
@@ -148,7 +168,39 @@ async function main() {
     const differentTaskSameKey = await assign(task2, `${mark}-first`)
     assert.equal(differentTaskSameKey.status, 200, 'same key on a different task is a distinct operation')
     assert.equal(differentTaskSameKey.payload.data.taskId, task2)
-    await request(`/sorting-bins/${bin1}/release`, { method: 'POST', body: {} })
+    const [again, stale, changed] = await Promise.all([
+      releaseBin(task1, releaseKey),
+      releaseBin(task1, mark + '-other-release'),
+      releaseBin(task2, releaseKey),
+    ])
+    assert.deepEqual(again.payload.data, { binId: bin1, taskId: task1, replayed: true })
+    assert.equal(stale.status, 409)
+    assert.equal(stale.payload.code, 'SORTING_BIN_RELEASE_CONFLICT')
+    assert.equal(changed.status, 409)
+    assert.equal(changed.payload.code, 'REQUEST_BODY_CONFLICT')
+    const ack = await request(`/system/request-status/${releaseKey}?action=warehouse.releaseSortingBin.${bin1}`)
+    assert.equal(ack.status, 200)
+    assert.deepEqual(ack.payload.data.data, { binId: bin1, taskId: task1 })
+    // 已有成功回执也要独立复查当前权限，包含基名查询、带资源的全名查询和原键重试。
+    const cannotReplay = async () => {
+      for (const action of ['warehouse.releaseSortingBin', `warehouse.releaseSortingBin.${bin1}`]) {
+        const receipt = await request(`/system/request-status/${releaseKey}?action=${action}`)
+        assert.equal(receipt.status, 403)
+      }
+      assert.equal((await releaseBin(task1, releaseKey)).status, 403)
+    }
+    await pool.query('DELETE FROM sys_role_permissions WHERE role_id=? AND permission=?', [roles[0], PERMISSIONS.SORTING_BIN_MANAGE])
+    await cannotReplay()
+    await pool.query('INSERT INTO sys_role_permissions (role_id,permission) VALUES (?,?)', [roles[0], PERMISSIONS.SORTING_BIN_MANAGE])
+    await pool.query('INSERT INTO user_warehouse_scope (user_id,warehouse_id) VALUES (?,?)', [actor, whB])
+    await cannotReplay()
+    await pool.query('DELETE FROM user_warehouse_scope WHERE user_id=? AND warehouse_id=?', [actor, whB])
+    const restored = await request(`/system/request-status/${releaseKey}?action=warehouse.releaseSortingBin`)
+    assert.equal(restored.status, 200)
+    assert.deepEqual(restored.payload.data.data, { binId: bin1, taskId: task1 })
+    assert.equal((await row('sorting_bins', bin1)).current_task_id, task2)
+    assert.equal((await row('warehouse_tasks', task2)).sorting_bin_id, bin1)
+    assert.equal((await releaseBin(task2, mark + '-second')).status, 200)
 
     const competing = await Promise.all([assign(task1, `${mark}-race-1`), assign(task2, `${mark}-race-2`)])
     assert.deepEqual(competing.map(result => result.status).sort(), [200, 409], 'one free bin cannot be assigned twice')
@@ -156,7 +208,7 @@ async function main() {
     assert.equal(bound.length, 1)
     assert.equal(Number(bound[0].sorting_bin_id), bin1)
     assert.equal(Number((await row('sorting_bins', bin1)).current_task_id), Number(bound[0].id), 'bidirectional binding remains consistent after race')
-    await request(`/sorting-bins/${bin1}/release`, { method: 'POST', body: {} })
+    assert.equal((await releaseBin(Number(bound[0].id), mark + '-winner')).status, 200)
     const autoFirst = await auto(mark + '-auto')
     assert.equal(autoFirst.status, 200)
     assert.deepEqual(autoFirst.payload.data, { assignedCount: 1 }, '回执仅含数量，不留任务号和格码')
@@ -180,6 +232,24 @@ async function main() {
     for (const bin of batch.payload.data) remember('sorting_bins', bin.id)
     assert.equal((await row('sorting_bins', batch.payload.data[0].id)).current_task_id, urgent, '同阶段加急优先')
     assert.equal((await row('sorting_bins', batch.payload.data[1].id)).current_task_id, younger)
+    for (const id of legacy) {
+      const untouched = await row('sorting_bins', id)
+      assert.equal(untouched.current_task_id, null)
+      assert.notEqual(untouched.code, untouched.code.trim())
+    }
+    // 任务数量与分拣明细各自足以证明已发生实际分拣。
+    await insert('warehouse_task_items', {
+      task_id: task2, product_id: task2, product_code: mark, product_name: mark,
+      unit: '件', required_qty: 4, picked_qty: 4, sorted_qty: 2,
+    })
+    await insert('sorting_bin_items', { bin_id: bin1, task_id: task1, container_id: task1, product_id: task1, qty: 1 })
+    for (const [taskId, binId] of [[task2, bin1], [task1, nextBin]]) {
+      const denied = await releaseBin(taskId, mark + '-progress-' + taskId, actor, binId)
+      assert.equal(denied.status, 409)
+      assert.equal(denied.payload.code, 'SORTING_BIN_RELEASE_IN_PROGRESS')
+      assert.equal((await row('warehouse_tasks', taskId)).sorting_bin_id, binId)
+      assert.equal((await row('sorting_bins', binId)).current_task_id, taskId)
+    }
     console.log('[sorting-bin-recovery] PASS permissions, scope, states, replay, release, and real HTTP contention')
   } finally {
     if (server) await new Promise(resolve => server.close(resolve))
@@ -188,6 +258,9 @@ async function main() {
       if (ids('warehouse_tasks').length) {
         await pool.query('DELETE FROM warehouse_task_events WHERE task_id IN (?)', [ids('warehouse_tasks')])
         await pool.query('DELETE FROM operation_requests WHERE resource_type=? AND resource_id IN (?)', ['warehouse_task', ids('warehouse_tasks')])
+      }
+      if (ids('sorting_bins').length && ids('sys_users').length) {
+        await pool.query("DELETE FROM operation_requests WHERE resource_type='sorting_bin' AND resource_id IN (?) AND user_id IN (?)", [ids('sorting_bins'), ids('sys_users')])
       }
       if (ids('inventory_warehouses').length) {
         await pool.query("DELETE FROM operation_requests WHERE resource_type='warehouse' AND resource_id IN (?) AND user_id IN (?)", [ids('inventory_warehouses'), ids('sys_users')])
@@ -198,7 +271,7 @@ async function main() {
       }
       if (ids('pda_device_sessions').length) await pool.query('DELETE FROM pda_device_sessions WHERE id IN (?)', [ids('pda_device_sessions')])
       if (ids('sys_roles').length) await pool.query('DELETE FROM sys_role_permissions WHERE role_id IN (?)', [ids('sys_roles')])
-      for (const table of ['warehouse_tasks', 'sorting_bins', 'pda_devices', 'inventory_warehouses', 'sys_users', 'sys_roles']) {
+      for (const table of ['sorting_bin_items', 'warehouse_task_items', 'warehouse_tasks', 'sorting_bins', 'pda_devices', 'inventory_warehouses', 'sys_users', 'sys_roles']) {
         for (const id of ids(table)) await pool.query(`DELETE FROM ${table} WHERE id=?`, [id])
         if (ids(table).length) {
           const [[{ count }]] = await pool.query(`SELECT COUNT(*) AS count FROM ${table} WHERE id IN (?)`, [ids(table)])

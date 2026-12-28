@@ -227,6 +227,31 @@ async function main() {
       console.log('[PASS] current saved physical warehouses including zero rows authorize kit and ordinary create replay; denied replay leaves the order unchanged and restored scope returns the original receipt')
       return
     }
+    if (!process.env.KIT_TEST_SLICE) {
+      // 相同的前 80 位不能使不同的长键合并。保留原来短键的全流程测试。
+      const prefix = (randomUUID() + randomUUID() + randomUUID()).slice(0, 80)
+      const keys = [prefix, prefix + 'x', prefix.padEnd(100, 'x'), prefix.padEnd(128, 'x'), prefix.padEnd(128, 'y')]
+      const ids = new Set()
+      for (const requestKey of keys) {
+        const saved = await http('/sale', body, { key: requestKey, expect: 201 })
+        fixture.sales.push(saved.id)
+        ids.add(saved.id)
+        assert.deepEqual(await http('/sale', body, { key: requestKey, expect: 201 }), saved)
+        const receipt = await http(`/system/request-status/${requestKey}?action=sale.create`, undefined, { method: 'GET' })
+        assert.equal(receipt.status, 'success')
+        assert.equal(Number(receipt.resourceId), Number(saved.id))
+      }
+      assert.equal(ids.size, keys.length)
+      const tooLong = prefix.padEnd(129, 'x')
+      await http('/sale', body, { key: tooLong, expect: 400 })
+      const receipts = await q(
+        "SELECT request_key,resource_id FROM operation_requests WHERE request_key IN (?) AND action LIKE 'sale.create.%' AND status=1",
+        [[...keys, tooLong]],
+      )
+      assert.equal(receipts.length, keys.length)
+      assert.deepEqual(new Set(receipts.map(r => r.request_key)), new Set(keys))
+      assert.deepEqual(new Set(receipts.map(r => Number(r.resource_id))), ids)
+    }
     const key = randomUUID()
     const create=()=>svc.create({...body,operator:{userId:fixture.userId,realName:ref},requestKey:key})
     const sale = await create(); fixture.sales.push(sale.id)
@@ -320,6 +345,26 @@ async function main() {
     const reserveKey=randomUUID()
     await svc.reserveStock(sale.id,operator(),items.map(i=>({id:i.id,warehouseId:fixture.warehouseId,qty:i.productId===fixture.products[0]?1:8})),{commercialModel:'kit-v1',expectedRevision:1,requestKey:reserveKey})
     await svc.reserveStock(sale.id,operator(),[],{commercialModel:'kit-v1',expectedRevision:1,requestKey:reserveKey})
+    // 同一物料在两个套装与普通行共用物理明细，历史价只能取普通行。纯配件不能占据最近一笔。
+    const historyFor = productId => http(`/sale/customer-price-history?customerId=${fixture.customerId}&productId=${productId}&limit=1`, undefined, { method: 'GET' })
+    const ordinaryHistory = await historyFor(fixture.products[0])
+    assert.deepEqual(ordinaryHistory.map(row => [row.orderId, row.quantity, row.unitPrice]), [[sale.id, 1, 30]])
+    assert.deepEqual(await historyFor(fixture.products[1]), [])
+    const { loadComparableHistory } = require('../backend/src/modules/assistant/order-check-history')
+    const visibleWarehouses = [...new Set([body.warehouseId, fixture.warehouseId])]
+    const priceRows = await loadComparableHistory(pool, false, fixture.customerId, fixture.products, visibleWarehouses)
+    const mixed = priceRows.get(fixture.products[0])
+    assert.equal(Number(mixed.lastUnitPrice), 30, '巡检使用同物料普通组原价')
+    assert.equal(mixed.avgQtyPerOrder, 1, '套装组件不能增加普通商品的历史数量')
+    assert.equal(priceRows.has(fixture.products[1]), false, '纯套装组件没有普通历史价')
+    const outside = await loadComparableHistory(pool, false, fixture.customerId, fixture.products, [])
+    assert.equal(outside.size, 0, '无授权仓不得读取巡检历史')
+    if (body.warehouseId !== fixture.warehouseId) {
+      for (const id of visibleWarehouses) {
+        const partial = await loadComparableHistory(pool, false, fixture.customerId, fixture.products, [id])
+        assert.equal(partial.size, 0, '只覆盖表头或只覆盖明细仓时不能读取混合单')
+      }
+    }
     await assert.rejects(svc.ship(sale.id,operator(),{commercialModel:'kit-v1',expectedRevision:1,groups:detail.commercialGroups.filter(g=>g.kind==='kit').map(g=>({groupId:g.id,qty:1})),requestKey:randomUUID()}))
     const dispatchKey=randomUUID(),a=detail.commercialGroups[0]
     await svc.ship(sale.id,operator(),{commercialModel:'kit-v1',expectedRevision:1,groups:[{groupId:a.id,qty:1}],requestKey:dispatchKey})
@@ -529,7 +574,17 @@ async function main() {
     const [centAR]=await q('SELECT id FROM payment_records WHERE type=2 AND order_id=?',[centSale.id])
     fixture.account=await http('/finance/accounts',{name:ref,type:2,openingBalance:0},{expect:201})
     const today=require('../backend/src/utils/backendTime').beijingTodayYmd()
-    await http('/payments/receipts',{type:2,partyName:ref,amount:0.01,paymentDate:today,accountId:fixture.account.id,allocations:[{recordId:Number(centAR.id),amount:0.01}]},{expect:201})
+    // 此客户使用月结默认值，两条一分退货链都要经真实对账、确认和核销。
+    async function collectMonthlyCent(recordId) {
+      const party = { type: 2, partyName: ref, partyId: fixture.customerId }
+      const statement = await http('/payments/statements', { ...party, recordIds: [recordId] }, { expect: 201 })
+      await http(`/payments/statements/${statement.id}/confirm`, {})
+      const paid = await http('/payments/receipts', { ...party, amount: 0.01, paymentDate: today,
+        accountId: fixture.account.id, allocations: [{ statementId: statement.id, amount: 0.01 }] }, { expect: 201 })
+      const [entry] = await q('SELECT record_id,statement_id,amount FROM payment_entries WHERE receipt_id=?', [paid.id])
+      assert.deepEqual([Number(entry.record_id), Number(entry.statement_id), Number(entry.amount)], [recordId, statement.id, 0.01])
+    }
+    await collectMonthlyCent(Number(centAR.id))
     let paidCent=true
     const centSource=(await sourceRead(centSale.orderNo)).items[0]
     async function prepareCentReturn(){
@@ -678,7 +733,7 @@ async function main() {
     const discountedSR=await sourceCreate({customerId:fixture.customerId,customerName:ref,warehouseId:fixture.warehouseId,warehouseName:ref,saleOrderId:discounted.id,saleOrderNo:discounted.orderNo,commercialModel:'kit-v1',expectedRevision:closeTail?2:1,items:discountedSources.items.map(i=>({...i,quantity:i.remainingQty})),operator:operator(),requestKey:randomUUID()})
     if(closeTail){
       const [tailAR]=await q('SELECT id FROM payment_records WHERE type=2 AND order_id=?',[discounted.id])
-      await http('/payments/receipts',{type:2,partyName:ref,amount:.01,paymentDate:today,accountId:fixture.account.id,allocations:[{recordId:Number(tailAR.id),amount:.01}]},{expect:201})
+      await collectMonthlyCent(Number(tailAR.id))
       const tailRefund=await http('/refunds',{saleOrderId:discounted.id,amount:.01,accountId:fixture.account.id,refundDate:today,remark:ref})
       await q('UPDATE sys_users SET allow_self_approve=1 WHERE id=?',[fixture.userId])
       try{

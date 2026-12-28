@@ -56,15 +56,15 @@ async function findAll({ type, scopeWarehouseIds = null } = {}) {
   return rows.map(fmt)
 }
 
-async function findById(id, scopeWarehouseIds = null) {
-  const [[row]] = await pool.query(
+async function findById(id, scopeWarehouseIds = null, exec = pool, lock = false) {
+  const [[row]] = await exec.query(
     `SELECT p.*, w.name AS warehouse_name,
             pc.last_seen >= DATE_SUB(NOW(),INTERVAL 30 SECOND) AND pc.revoked_at IS NULL AND pc.credential_hash IS NOT NULL AS online,
             pc.alias_name AS client_alias_name, pc.hostname AS client_hostname
      FROM printers p
      LEFT JOIN inventory_warehouses w ON w.id=p.warehouse_id
      LEFT JOIN print_clients pc ON pc.client_id = p.client_id
-     WHERE p.id=?`,
+     WHERE p.id=?${lock ? ' FOR SHARE OF p' : ''}`,
     [id],
   )
   if (!row) throw new AppError('打印机不存在', 404)
@@ -96,6 +96,19 @@ async function allocateUniqueCodeGlobally(baseCode) {
   }
 }
 
+function printerWarehouseId(value) {
+  if (value == null || value === '') return null
+  const id = typeof value === 'string' ? Number(value) : value
+  if (!Number.isSafeInteger(id) || id <= 0) throw new AppError('仓库编号无效', 400)
+  return id
+}
+
+// 改仓同时保护旧仓的用途和新仓的存活状态。两个方向都先锁较小编号。
+async function lockPrinterWarehouses(conn, previous, next, scope) {
+  const ids = [...new Set([previous, next].filter(id => id != null).map(Number))].sort((a, b) => a - b)
+  for (const id of ids) await lockWarehouse(conn, id, scope)
+}
+
 async function create({
   name,
   code,
@@ -111,10 +124,7 @@ async function create({
   if (!code) throw new AppError('编码不能为空', 400)
   if (!type) throw new AppError('类型不能为空', 400)
   const mode = normalizePrintMode(printMode, { strict: printMode !== undefined })
-  const wh =
-    warehouseId != null && warehouseId !== '' && Number.isFinite(Number(warehouseId))
-      ? Number(warehouseId)
-      : null
+  const wh = printerWarehouseId(warehouseId)
   assertBoundWarehouseInScope(scopeWarehouseIds, wh, '打印机')
   // 兜底 'manual' 而非 null：printers.source 在历史库中为 NOT NULL DEFAULT 'manual'，
   // 显式传 NULL 不会回落到列默认值，会直接报错 —— 桌面端「从本机添加」不传 source，正会踩到。
@@ -126,6 +136,7 @@ async function create({
   let id
   try {
     await conn.beginTransaction()
+    if (wh != null) await lockWarehouse(conn, wh, scopeWarehouseIds)
     if (clientIdVal) {
       await assertClientForPrinter(clientIdVal, wh, scopeWarehouseIds, conn)
       await assertUniqueName(conn, clientIdVal, nameNorm)
@@ -157,19 +168,19 @@ async function update(id, input, scopeWarehouseIds = null) {
     const [[row]] = await conn.query('SELECT * FROM printers WHERE id=? FOR UPDATE', [id])
     if (!row) throw new AppError('打印机不存在', 404)
     assertBoundWarehouseInScope(scopeWarehouseIds, row.warehouse_id, '打印机')
-    const wh = input.warehouseId === undefined ? row.warehouse_id : input.warehouseId == null || input.warehouseId === '' ? null : Number(input.warehouseId)
-    if (wh != null && (!Number.isSafeInteger(wh) || wh <= 0)) throw new AppError('仓库编号无效', 400)
+    const wh = printerWarehouseId(input.warehouseId === undefined ? row.warehouse_id : input.warehouseId)
     assertBoundWarehouseInScope(scopeWarehouseIds, wh, '打印机')
     const name = input.name === undefined ? row.name : normalizePrinterName(input.name)
     if (!name) throw new AppError('名称不能为空', 400)
     const clientId = input.clientId === undefined ? row.client_id : String(input.clientId || '').trim() || null
-    // Status/description edits must still work for retired or legacy stations. Only a
-    // new association (including moving its warehouse) needs a live credential.
-    if (clientId && (clientId !== row.client_id || Number(wh) !== Number(row.warehouse_id))) await assertClientForPrinter(clientId, wh, scopeWarehouseIds, conn)
-    const changed = clientId !== row.client_id || wh !== row.warehouse_id || name !== row.name || (input.type ?? row.type) !== row.type
+    const previousWarehouseId = row.warehouse_id == null ? null : Number(row.warehouse_id)
+    const associationChanged = clientId !== row.client_id || wh !== previousWarehouseId
+    const changed = associationChanged || name !== row.name || (input.type ?? row.type) !== row.type
     const disabling = input.status === 0 && row.status === 1
     if (changed || disabling) {
-      await lockWarehouse(conn, row.warehouse_id, scopeWarehouseIds)
+      await lockPrinterWarehouses(conn, previousWarehouseId, wh, scopeWarehouseIds)
+      // 只有新关联需要有效工作站，保留旧工作站停用和编辑说明的入口。
+      if (clientId && associationChanged) await assertClientForPrinter(clientId, wh, scopeWarehouseIds, conn)
       await assertIdle(conn, id)
       if (changed) {
         if (clientId) await assertUniqueName(conn, clientId, name, id)
@@ -295,8 +306,19 @@ function beijingNowLabel(date = new Date()) {
   return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())} ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}:${pad(d.getUTCSeconds())}`
 }
 
-async function testPrint(id, { userId = null, scopeWarehouseIds = null } = {}) {
-  const printer = await findById(id, scopeWarehouseIds)
+async function testPrint(id, options = {}) {
+  if (!options.requestKey) return queueTestPrint(id, options)
+  const { withTransaction } = require('../../utils/tx')
+  const { beginIssue, TEST } = require('../print-jobs/print-jobs.issue')
+  return withTransaction(async conn => {
+    const intent = await beginIssue(conn, TEST, [id], options)
+    if (intent.replay) return { ...intent.replay, replayed: true }
+    return queueTestPrint(id, options, conn, intent)
+  }, { pool })
+}
+
+async function queueTestPrint(id, { userId = null, scopeWarehouseIds = null }, conn, intent) {
+  const printer = await findById(id, scopeWarehouseIds, conn, !!conn)
   if (printer.status !== 1) throw new AppError('该打印机已停用，请先启用后再测试打印', 400, 'PRINTER_DISABLED')
   if (!printer.clientId) throw new AppError('该打印机未绑定电脑，请先在连接打印机的电脑上完成绑定', 400, 'PRINTER_NOT_BOUND')
   if (printer.type === 3) throw new AppError('A4 打印机不使用标签队列，请到单据页面进行预览打印测试', 400, 'PRINTER_TEST_UNSUPPORTED')
@@ -331,7 +353,7 @@ async function testPrint(id, { userId = null, scopeWarehouseIds = null } = {}) {
       testCode: barcode,
     },
   })
-  const job = await printJobsCommand.create({
+  const payload = {
     printerId: printer.id,
     warehouseId: printer.warehouseId,
     jobType: printer.type === 2 ? 'waybill' : 'container_label',
@@ -343,7 +365,9 @@ async function testPrint(id, { userId = null, scopeWarehouseIds = null } = {}) {
     dispatchReason: 'test_print',
     createdBy: userId,
     scopeWarehouseIds,
-  })
+  }
+  const job = conn ? await printJobsCommand.createWithinTransaction(conn, payload) : await printJobsCommand.create(payload)
+  if (intent) await intent.finish([{ id, warehouseId: printer.warehouseId, jobId: Number(job.id) }], printer.printMode)
   return {
     jobId: job.id,
     printerId: printer.id,

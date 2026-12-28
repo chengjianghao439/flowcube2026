@@ -18,7 +18,7 @@ async function savePolicy({ productId, supplierId, entryUnit, packMultiple = 0, 
   try {
     await conn.beginTransaction()
     await lockPlanning(conn)
-    const [[supplier]] = await conn.query('SELECT id FROM supply_suppliers WHERE id=? AND is_active=1 AND deleted_at IS NULL', [supplierId])
+    const [[supplier]] = await conn.query('SELECT id FROM supply_suppliers WHERE id=? AND is_active=1 AND deleted_at IS NULL FOR SHARE', [supplierId])
     if (!supplier) throw new AppError('供应商不存在或已停用', 400)
     const policy = await getPolicy(productId, supplierId, conn)
     const rate = await resolveConversionRate(conn, productId, entryUnit, policy.baseUnit)

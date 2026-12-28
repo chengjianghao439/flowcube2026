@@ -10,7 +10,7 @@ import Page from './index'
 import KeepAliveSection from '@/components/shared/KeepAliveSection'
 import api, { getApiClientBaseURL, setApiClientBaseURL } from '@/api/client'
 
-vi.mock('@/hooks/usePermission', () => ({ usePermission: () => ({ can: () => false }) }))
+vi.mock('@/hooks/usePermission', () => ({ usePermission: () => ({ can: (permission: string) => permission === 'refund.order.view' }) }))
 vi.mock('@/lib/toast', () => ({ toast: { error: vi.fn(), success: vi.fn(), warning: vi.fn() } }))
 
 const spec = { path: '/refunds?keep=1', api: '/api/refunds', key: 'refund-orders', urlFilters: false }
@@ -72,6 +72,7 @@ async function date(index: number, value: string) {
 async function seedApplied() {
   await draw()
   await vi.waitFor(async () => { await flush(); expect(query().state.status).toBe('success') })
+  expect(host.textContent).not.toContain('新建退款单')
   await click('查询')
   await input(keyword(), 'APPLIED')
   await date(0, '2026-10-01'); await date(1, '2026-10-15')

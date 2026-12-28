@@ -106,10 +106,15 @@ router.get('/party-ledger', requirePermission(PERMISSIONS.PAYMENT_VIEW), ctrl.le
 router.get('/aging', requirePermission(PERMISSIONS.PAYMENT_VIEW), ctrl.aging)
 
 // 账款调整单列表与批量确认应付（静态路径注册在 /:id 之前）
+const confirmationPreview = z.object({
+  totalAmount: z.string().regex(/^-?\d{1,20}\.\d{4}$/),
+  version: z.string().regex(/^[a-f0-9]{64}$/),
+}).strict()
 router.get('/adjustments', requirePermission(PERMISSIONS.PAYMENT_VIEW), ctrl.listAdjustments)
 router.post('/batch-confirm', requirePermission(PERMISSIONS.PAYMENT_CONFIRM), validateBody(z.object({
   ids: z.array(z.number().int().positive()).min(1, '请至少选择一笔应付账款'),
-})), ctrl.batchConfirm)
+  expectedConfirmations: z.array(confirmationPreview.extend({ id: originalId })).min(1).optional(),
+}).strict()), ctrl.batchConfirm)
 
 // 列表（含合计）
 router.get('/', requirePermission(PERMISSIONS.PAYMENT_VIEW), ctrl.list)
@@ -140,7 +145,9 @@ router.post('/:id/pay', requirePermission(PERMISSIONS.PAYMENT_EXECUTE), vParams(
 router.get('/:id/entries', requirePermission(PERMISSIONS.PAYMENT_VIEW), vParams(idParam), ctrl.entries)
 
 // 应付结算财务确认（确认后才允许登记付款；金额重算改变会自动打回待确认）
-router.post('/:id/confirm', requirePermission(PERMISSIONS.PAYMENT_CONFIRM), vParams(idParam), ctrl.confirm)
+router.post('/:id/confirm', requirePermission(PERMISSIONS.PAYMENT_CONFIRM), vParams(idParam), validateBody(z.object({
+  expectedConfirmation: confirmationPreview.optional(),
+}).strict().default({})), ctrl.confirm)
 
 // 应付结算明细对照（确认页展示：实际上架量×采购单价 + 退货冲减）
 router.get('/:id/settlement-detail', requirePermission(PERMISSIONS.PAYMENT_VIEW), vParams(idParam), ctrl.settlementDetail)

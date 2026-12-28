@@ -2,6 +2,7 @@ const AppError = require('../utils/AppError')
 const { MulterError } = require('multer')
 const logger   = require('../utils/logger')
 const { errorResponse } = require('../utils/response')
+const { diagnosticPath } = require('../utils/diagnosticPath')
 const { env } = require('../config/env')
 const { initializeErrorTracking, captureUnexpectedError } = require('../utils/errorTracking')
 initializeErrorTracking({ dsn: env.SENTRY_DSN, environment: env.NODE_ENV })
@@ -13,9 +14,11 @@ initializeErrorTracking({ dsn: env.SENTRY_DSN, environment: env.NODE_ENV })
 // Express 按「形参个数是否为 4」识别错误中间件：next 必须留在签名里，删掉它就静默变成普通中间件、错误再也进不来
 // eslint-disable-next-line no-unused-vars
 function errorHandler(err, req, res, next) {
-  const path   = req.originalUrl || req.path
+  const path   = diagnosticPath(req)
   const userId = req.user?.userId ?? '-'
-  const refNo  = req.body?.orderNo || req.body?.ref_no || req.params?.id || ''
+  // 路由参数在此可能已经解码。保留单号与数字主键，避免把私有路径标识重新写进诊断日志。
+  const id = req.params?.id
+  const refNo  = req.body?.orderNo || req.body?.ref_no || (/^\d+$/.test(String(id)) ? id : '')
   const requestId = req.requestId || null
 
   // 单文件上传的字段/文件数量/大小限制属于预期输入错误，不能记作服务器异常。
@@ -47,7 +50,10 @@ function errorHandler(err, req, res, next) {
     // ISSUE-003 / ISSUE-016：现场反复刷新永远无效）。保留 message 保真，
     // 调用方仍可自行生成 code（如 AppError 第三参数）。
     const errorCode = err.code || null
-    logger.warn(`[AppError] ${err.message}`, { path, userId, refNo, requestId, code: errorCode, statusCode: err.statusCode }, 'ERR')
+    // 业务提示可能包含箱码、商品名等私有信息。诊断按动作和错误码定位，原文只用于响应。
+    logger.warn('[AppError] 业务操作未完成', {
+      method: req.method, path, userId, refNo, requestId, code: errorCode, statusCode: err.statusCode,
+    }, 'ERR')
     return errorResponse(res, err.message, err.statusCode, err.data ?? null, errorCode)
   }
 
@@ -81,8 +87,12 @@ function errorHandler(err, req, res, next) {
 
   // ── Zod 校验错误 ─────────────────────────────────────────────────────────
   if (err.name === 'ZodError') {
-    const message = (err.issues ?? err.errors).map((e) => e.message).join('；')
-    logger.warn(`[ZodError] ${message}`, { path, userId, requestId, code: 'VALIDATION_ERROR' }, 'VALID')
+    const issues = err.issues ?? err.errors
+    const message = issues.map((e) => e.message).join('；')
+    // 严格模式的校验文案会带出提交的未知字段名。
+    logger.warn('[ZodError] 请求校验失败', {
+      method: req.method, path, userId, requestId, code: 'VALIDATION_ERROR', statusCode: 400, issueCount: issues.length,
+    }, 'VALID')
     return errorResponse(res, message, 400, null, 'VALIDATION_ERROR')
   }
 

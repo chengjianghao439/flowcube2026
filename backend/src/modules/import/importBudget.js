@@ -79,7 +79,7 @@ async function parseBudgetedRows(buffer, { entity, preserveSettlementLexeme = fa
       // A failed spawn emits error/close without exit. Both events share the
       // idempotent completion; live workers still release only after termination.
       worker.once('close', finish)
-      worker.send({ buffer, entries, shape, limits: LIMITS, preserveSettlementLexeme, preserveRowNumbers }, sendError => { if (sendError) { error ||= invalidFile(); worker.kill('SIGKILL') } })
+      worker.send({ buffer, entries, entity, shape, limits: LIMITS, preserveSettlementLexeme, preserveRowNumbers }, sendError => { if (sendError) { error ||= invalidFile(); worker.kill('SIGKILL') } })
     })
   } finally { parsing-- }
 }

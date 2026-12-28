@@ -5,13 +5,15 @@ const AppError = require('../../utils/AppError')
 const { lockStatusRow } = require('../../utils/statusTransition')
 const { scopeFilter, assertInScope } = require('../../utils/warehouseScope')
 const { normalizePagination } = require('../../utils/pagination')
-const { assertQtyPrecision } = require('../../utils/qtyPrecision')
+const { assertQtyPrecision, hasTooManyDecimals } = require('../../utils/qtyPrecision')
 const { roundQty } = require('../../utils/unitConversion')
 const { WT_STATUS } = require('../../constants/warehouseTaskStatus')
 const {
+  STATUS,
   beginCreationOperationRequest,
   beginResourceOperationRequest,
   completeOperationRequest,
+  creationFingerprint,
 } = require('../../utils/operationRequest')
 const stockcheckSvc = require('../stockcheck/stockcheck.service')
 const { WT_EVENT, record: recordEvent } = require('./warehouse-task-events.service')
@@ -105,6 +107,18 @@ const BASE_SELECT = `
     LEFT JOIN inventory_checks ic ON ic.id = s.stockcheck_id AND ic.deleted_at IS NULL
 `
 
+// 省略数量表示登记当时的未拣余量。上报后仍能继续拣货，不能再用当前进度补算。
+function matchesShortageReport(data, task, { itemId, shortageQty, reason, remark, userId }) {
+  if (!Number.isSafeInteger(data?.id) || data.id <= 0 || data.taskId !== Number(task.id)
+    || data.warehouseId !== Number(task.warehouse_id) || data.reportedBy !== (userId == null ? null : Number(userId))
+    || data.taskItemId !== Number(itemId) || data.reasonType !== reason || data.remark !== (remark || null)
+    || !Number.isFinite(data.requiredQty) || !Number.isFinite(data.pickedQty)) return false
+
+  const remaining = roundQty(data.requiredQty - data.pickedQty)
+  const qty = shortageQty == null ? remaining : Number(shortageQty)
+  return qty > 0 && !hasTooManyDecimals(qty) && roundQty(qty) === data.shortageQty && data.shortageQty <= remaining
+}
+
 /**
  * PDA 拣货现场登记实物短缺/破损异常：
  * 只落一条待审查记录供仓库负责人核查并转为盘点草稿，不挂起任务、不影响销售单流转。
@@ -120,6 +134,7 @@ async function reportShortage(taskId, {
   pdaWarehouseId = null,
 } = {}) {
   const conn = await pool.getConnection()
+  let refusal
   try {
     await conn.beginTransaction()
     const taskRow = await lockStatusRow(conn, {
@@ -130,6 +145,8 @@ async function reportShortage(taskId, {
     })
     assertTaskScope(taskRow, { scopeWarehouseIds, pdaWarehouseId })
 
+    const normalizedReason = Object.prototype.hasOwnProperty.call(REASON_LABEL, reasonType) ? reasonType : 'missing'
+    const trimmedRemark = remark ? String(remark).trim().slice(0, 200) : null
     const requestState = await beginResourceOperationRequest(conn, {
       requestKey,
       action: 'warehouse.shortage-report',
@@ -138,6 +155,11 @@ async function reportShortage(taskId, {
       resourceId: Number(taskId),
     })
     if (requestState.replay) {
+      if (!matchesShortageReport(requestState.responseData, taskRow, {
+        itemId, shortageQty, reason: normalizedReason, remark: trimmedRemark, userId: operator?.userId,
+      })) {
+        throw new AppError('无法确认与原拣货异常的明细、数量、原因和备注一致，请查询原上报结果', 409, 'REQUEST_BODY_CONFLICT')
+      }
       await conn.rollback()
       return requestState.responseData
     }
@@ -156,19 +178,29 @@ async function reportShortage(taskId, {
     )
     if (!itemRow) throw new AppError('任务明细不存在', 404)
 
+    // 同事可能在断网期间先拣货。只给本次新占键、已锁定任务和明细的明确数量拒绝留下终态。
+    if (requestState.enabled) await conn.query('SAVEPOINT before_shortage')
+    const invalidQuantity = message => {
+      const error = new AppError(message, 400, 'SHORTAGE_QTY_INVALID')
+      if (requestState.enabled) {
+        const fingerprint = creationFingerprint([
+          'warehouse.shortage-report.v1', Number(taskRow.id), Number(taskRow.warehouse_id),
+          Number(itemRow.id), Number(itemRow.product_id), shortageQty, normalizedReason, trimmedRemark || null,
+        ])
+        refusal = { error, fingerprint, requestId: requestState.id }
+      }
+      return error
+    }
     const remaining = roundQty(Number(itemRow.required_qty) - Number(itemRow.picked_qty))
     if (!(remaining > 0)) {
-      throw new AppError('该商品已拣齐，无需登记短缺异常', 400, 'SHORTAGE_QTY_INVALID')
+      throw invalidQuantity('该商品已拣齐，无需登记短缺异常')
     }
     const effectiveQty = shortageQty != null ? Number(shortageQty) : remaining
     await assertQtyPrecision(conn, [{ productId: itemRow.product_id, qty: effectiveQty, label: '未拣数量' }])
     const qty = roundQty(effectiveQty)
     if (!(qty > 0) || qty > remaining + 1e-6) {
-      throw new AppError(`异常数量须大于 0 且不超过当前未拣余量 ${remaining}`, 400, 'SHORTAGE_QTY_INVALID')
+      throw invalidQuantity(`异常数量须大于 0 且不超过当前未拣余量 ${remaining}`)
     }
-
-    const normalizedReason = Object.prototype.hasOwnProperty.call(REASON_LABEL, reasonType) ? reasonType : 'missing'
-    const trimmedRemark = remark ? String(remark).trim().slice(0, 200) : null
 
     const [ins] = await conn.query(
       `INSERT INTO warehouse_task_shortages
@@ -217,7 +249,22 @@ async function reportShortage(taskId, {
     await conn.commit()
     return payload
   } catch (e) {
-    await conn.rollback()
+    if (refusal && e === refusal.error) {
+      try {
+        await conn.query('ROLLBACK TO SAVEPOINT before_shortage')
+        const [updated] = await conn.query(
+          `UPDATE operation_requests SET status=?, error_message=?, resource_type=?, resource_id=?, request_fingerprint=?
+           WHERE id=? AND status=?`,
+          [STATUS.FAILED, '报缺未登记。' + e.message, 'warehouse_task', Number(taskId),
+            refusal.fingerprint, refusal.requestId, STATUS.PENDING],
+        )
+        if (updated.affectedRows !== 1) throw new AppError('报缺结果暂时无法确认，请查询原请求', 500)
+        await conn.commit()
+      } catch (failure) {
+        await conn.rollback()
+        throw failure
+      }
+    } else await conn.rollback()
     throw e
   } finally {
     conn.release()
@@ -511,12 +558,27 @@ async function dismissShortage(shortageId, {
     if (!row) throw new AppError('异常记录不存在', 404)
     assertInScope(scopeWarehouseIds, row.warehouse_id, '拣货异常')
 
+    // 保留既有空值处理。纯空格修剪后实际写入空串，缺省或空串则使用默认意见。
+    const trimmedRemark = remark ? String(remark).trim().slice(0, 200) : '核实无误，无需盘点'
+    const userId = operator?.userId ?? null
     const requestState = await beginResourceOperationRequest(conn, {
       requestKey,
       action: 'warehouse.shortage-dismiss',
-      userId: operator?.userId ?? null,
+      userId,
       resourceType: 'warehouse_task_shortage',
       resourceId: Number(shortageId),
+      intent: {
+        body: { remark: trimmedRemark },
+        matchesLegacy(_conn, { responseData: data }) {
+          if (data.id !== Number(shortageId) || data.taskId !== Number(row.task_id)
+            || data.warehouseId !== Number(row.warehouse_id) || data.status !== SHORTAGE_STATUS.DISMISSED
+            || data.resolvedBy !== (userId == null ? null : Number(userId))) return false
+          if (trimmedRemark) return data.resolutionRemark === trimmedRemark
+          // fmtShortage 把空串展示为 null。只在原关闭行能证明空串时兼容，不能用缺字段代替。
+          return data.resolutionRemark === null && row.resolution_remark === ''
+            && Number(row.status) === SHORTAGE_STATUS.DISMISSED && Number(row.resolved_by) === Number(userId)
+        },
+      },
     })
     if (requestState.replay) {
       await conn.rollback()
@@ -527,7 +589,6 @@ async function dismissShortage(shortageId, {
       throw new AppError('该异常记录已处理，请勿重复操作', 409, 'SHORTAGE_ALREADY_HANDLED')
     }
 
-    const trimmedRemark = remark ? String(remark).trim().slice(0, 200) : '核实无误，无需盘点'
     await conn.query(
       `UPDATE warehouse_task_shortages
           SET status = ?,

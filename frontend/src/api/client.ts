@@ -193,6 +193,8 @@ declare module 'axios' {
      */
     listMode?: 'summary' | 'paged'
     skipGlobalError?: boolean
+    /** 表单已在原处提示的特定 409 业务码。保留错误返回及其他全局提示。 */
+    inlineConflictCode?: string
     /** 资源恢复请求显式由员工重试：禁地址fallback、认证/设备自动重放。默认其它调用保持。 */
     automaticReplay?: false
     /** ERP API fallback 已尝试过，避免循环重试 */
@@ -540,7 +542,8 @@ apiClient.interceptors.response.use(
     }
 
     // skipGlobalError: true 时由调用方自行处理，不触发全局 toast
-    if (!error.config?.skipGlobalError) {
+    const inlineConflict = status === 409 && !!businessCode && error.config?.inlineConflictCode === businessCode
+    if (!error.config?.skipGlobalError && !inlineConflict) {
       if ((status === 429 || normalizedCode === 'PRINT_QUOTA_EXCEEDED') && payload && typeof payload === 'object') {
         toast.error(formatPrintQuotaToast(displayMessage, payload))
       } else {

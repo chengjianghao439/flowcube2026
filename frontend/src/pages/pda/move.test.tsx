@@ -190,6 +190,82 @@ test('库内移库三步双扫闭环：移前扫商品码与全部库存码 → 
   expect(host.textContent).toContain('B-02-03')
 })
 
+test('先扫箱后扫另一商品的编码，即使数字后缀等于本品编号也不能核验', async () => {
+  await mountPage()
+  await scan('I000301')
+  api.productByBarcode.mockResolvedValueOnce({ productId: 12, productCode: 'P000011' })
+  await scan('P000011')
+  expect(host.textContent).toContain('待扫商品码')
+  expect(host.textContent).toContain('不符')
+  expect(api.batchMove).not.toHaveBeenCalled()
+})
+
+async function scanBoxAtDestination() {
+  await mountPage()
+  await scan('6901234567890')
+  await scan('I000301')
+  await clickButton('下一步：扫目标库位')
+  await scan('B-02-03')
+  await scan('I000301')
+  expect(host.textContent).toContain('1 / 2')
+}
+
+test('到达目标位，最后扫错商品不能自动移库，重新核对正确后才提交一次', async () => {
+  await scanBoxAtDestination()
+  api.productByBarcode.mockResolvedValueOnce({ productId: 12, productCode: 'P000011' })
+  await scan('P000011')
+  expect(api.batchMove).not.toHaveBeenCalled()
+  expect(host.textContent).toContain('1 / 2')
+  await scan('6901234567890')
+  expect(api.batchMove).toHaveBeenCalledTimes(1)
+})
+
+test('移后查码期间离开页面，迟到的成功结果不能触发自动移库', async () => {
+  await scanBoxAtDestination()
+  let finish!: () => void
+  api.productByBarcode.mockImplementationOnce(() => new Promise(resolve => {
+    finish = () => resolve({ productId: 11 })
+  }))
+  await scan('P000011')
+  expect(api.batchMove).not.toHaveBeenCalled()
+  await act(async () => root!.unmount())
+  root = null
+  await act(async () => finish())
+  expect(api.batchMove).not.toHaveBeenCalled()
+})
+
+test('旧版页面保存的本地核验不能代替重新查码，保留已扫箱和目标位', async () => {
+  await mountPage()
+  await scan('I000301')
+  await scan('6901234567890')
+  await clickButton('下一步：扫目标库位')
+  await scan('B-02-03')
+  await scan('P000011')
+  expect(host.textContent).toContain('1 / 2')
+  await act(async () => root!.unmount())
+  root = null
+  host.remove()
+  const key = Object.keys(sessionStorage).find(k => k.startsWith('pda_move_draft_v1:'))!
+  const previous = JSON.parse(sessionStorage.getItem(key)!)
+  delete previous.productCheckedOnline
+  sessionStorage.setItem(key, JSON.stringify(previous))
+  await mountPage()
+  expect(host.textContent).toContain('B-02-03')
+  await scan('I000301')
+  expect(api.batchMove).not.toHaveBeenCalled()
+  expect(host.textContent).toContain('1 / 2')
+  await scan('6901234567890')
+  expect(api.batchMove).toHaveBeenCalledTimes(1)
+})
+
+test('调拨在途的箱子不能移库，也不指向普通扫码上架', async () => {
+  await mountPage()
+  api.container.mockResolvedValueOnce({ containerId: 305, barcode: 'I000305', containerStatus: 'waiting_putaway', transferOrderId: 19 })
+  await scan('I000305')
+  expect(host.textContent).toContain('调拨在途')
+  expect(host.textContent).not.toContain('完成首次上架')
+})
+
 test('移前先扫库存条码未扫商品条码时不可进入下一步，且拒绝待上架、已锁定或异商品条码', async () => {
   await mountPage()
   api.container.mockResolvedValueOnce({

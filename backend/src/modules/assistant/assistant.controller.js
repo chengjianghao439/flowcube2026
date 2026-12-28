@@ -82,9 +82,17 @@ function createSseBridge(res) {
     res.write(': ping\n\n')
   }, 15_000)
 
+  // SSE 在发送首帧前已固定 HTTP 200。操作日志记录流的终态，单据结果仍以逐卡回执为准。
+  let terminalStatus = null
   const writeEvent = (event, payload) => {
-    if (closed || res.writableEnded || res.destroyed) return
+    if (terminalStatus != null || closed || res.writableEnded || res.destroyed) return
     res.write(`event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`)
+    if (event === 'done' || event === 'error') {
+      const code = Number(payload?.status)
+      terminalStatus = event === 'done' && payload?.success !== false
+        ? 200
+        : Number.isInteger(code) && code >= 400 && code < 600 ? code : 500
+    }
   }
 
   let offDrain = () => {}
@@ -97,7 +105,7 @@ function createSseBridge(res) {
 
   // 订阅服务排空信号：发布重启时主动通知前端并中止 SSE 与下游工具调用，避免挂死 25s 被强杀
   offDrain = lifecycle.onDrain(() => {
-    writeEvent('error', { code: 'SERVER_RESTARTING', message: '系统正在升级重启，请稍后重试' })
+    writeEvent('error', { status: 503, code: 'SERVER_RESTARTING', message: '系统正在升级重启，请稍后重试' })
     closed = true
     abortController.abort(new Error('SERVER_DRAINING'))
     cleanup()
@@ -107,7 +115,7 @@ function createSseBridge(res) {
     signal: abortController.signal,
     writeEvent,
     cleanup,
-    isClosed: () => closed,
+    get terminalStatus() { return terminalStatus },
   }
 }
 
@@ -131,32 +139,24 @@ function createAssistantController(activeService = service, {
 
   const handleStream = (method, pathname) => async (req, res) => {
     const sse = createSseBridge(res)
-    let doneSent = false
-    const emit = (event, payload) => {
-      if (event === 'done') doneSent = true
-      sse.writeEvent(event, payload)
-    }
     try {
       const data = await activeService.dispatch(req, {
         method,
         pathname: typeof pathname === 'function' ? pathname(req) : pathname,
-        emit,
+        emit: sse.writeEvent,
         signal: sse.signal,
       })
-      if (!doneSent) {
-        sse.writeEvent('done', { success: true, data })
-      }
+      sse.writeEvent('done', { success: true, data })
     } catch (error) {
-      if (!sse.isClosed()) {
-        sse.writeEvent('error', {
-          message: error?.message || '小满暂时连不上，请稍后重试。',
-          status: Number(error?.statusCode || error?.status || 500),
-          code: error?.code || 'ASSISTANT_ERROR',
-          data: error?.data ?? null,
-        })
-      }
+      sse.writeEvent('error', {
+        message: error?.message || '小满暂时连不上，请稍后重试。',
+        status: Number(error?.statusCode || error?.status || 500),
+        code: error?.code || 'ASSISTANT_ERROR',
+        data: error?.data ?? null,
+      })
     } finally {
       sse.cleanup()
+      if (sse.terminalStatus != null) await req.completeStreamLog?.(sse.terminalStatus)
     }
   }
 

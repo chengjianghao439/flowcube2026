@@ -65,7 +65,7 @@ function assertCanGrantSelfApprove(operator, value) {
 
 async function findAll({ page = 1, pageSize = 20, keyword = '', hideDevelopment = false }) {
   // clamp：防止 pageSize=99999 全表拉取（此前手写 offset 无上限）
-  const { pageSize: ps, offset } = normalizePagination({ page, pageSize })
+  const { page: currentPage, pageSize: ps, offset } = normalizePagination({ page, pageSize })
   const like = `%${keyword}%`
   const where = `u.deleted_at IS NULL AND (u.username LIKE ? OR u.real_name LIKE ?)
     ${hideDevelopment ? "AND u.username NOT REGEXP '^(codex_|smoke_|esc_|pc_)' AND LOWER(u.username) <> 'cua_pda_test'" : ''}`
@@ -99,7 +99,7 @@ async function findAll({ page = 1, pageSize = 20, keyword = '', hideDevelopment 
       departmentName: u.department_name || null,
       createdAt: u.created_at,
     })),
-    pagination: { page, pageSize: ps, total },
+    pagination: { page: currentPage, pageSize: ps, total },
   }
 }
 

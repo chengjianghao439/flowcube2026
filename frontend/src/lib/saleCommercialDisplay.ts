@@ -1,5 +1,29 @@
 import { unitPrice as formatUnitPrice } from '@/lib/format'
+import type { SaleOrder } from '@/types/sale'
 import type { CommercialGroup, CommercialPrintItem } from '@/types/sale-commercial'
+
+type SaleAmounts = Pick<SaleOrder, 'commercialModel' | 'totalAmount' | 'discountAmount'
+  | 'frozenNetAmount' | 'shippedNetAmount' | 'unshippedNetAmount'>
+
+const validAmount = (amount: unknown): amount is number =>
+  typeof amount === 'number' && Number.isFinite(amount) && amount >= 0
+
+/** 历史单和成套单仍按原单头展示。冻结净额有效时，即使为零也以服务端为准。 */
+export function hasFrozenSaleAmount(order: SaleAmounts): order is SaleAmounts & { frozenNetAmount: number } {
+  return order.commercialModel !== 'kit-v1' && validAmount(order.frozenNetAmount)
+}
+
+export function saleOrderNetAmount(order: SaleAmounts): number {
+  return hasFrozenSaleAmount(order) ? order.frozenNetAmount : Math.max(0, order.totalAmount - (order.discountAmount ?? 0))
+}
+
+/** 只展示完整且能闭合的已发、未发数据。退货与回款会改变应收，不能从应收反推。 */
+export function saleOrderShipmentAmounts(order: SaleAmounts) {
+  const { shippedNetAmount: shipped, unshippedNetAmount: unshipped } = order
+  if (!hasFrozenSaleAmount(order) || !validAmount(shipped) || !validAmount(unshipped)) return null
+  if (Math.round(shipped * 100) + Math.round(unshipped * 100) !== Math.round(saleOrderNetAmount(order) * 100)) return null
+  return { shipped, unshipped }
+}
 
 export function commercialUnit(group?: CommercialGroup): string {
   return group?.kind === 'kit' ? (group.metadata.kitUnit || '套') : (group?.components[0]?.unit ?? '')

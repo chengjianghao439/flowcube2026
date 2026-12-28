@@ -3,7 +3,7 @@ const { pool } = require('../../config/db')
 const { normalizePagination } = require('../../utils/pagination')
 
 const findAll = async ({ page, pageSize, keyword, module: mod, startDate = '', endDate = '', hideDevelopment = false, hidePrintPolling = false }) => {
-  const { pageSize: ps, offset } = normalizePagination({ page, pageSize })
+  const { page: currentPage, pageSize: ps, offset } = normalizePagination({ page, pageSize })
   const conds = []
   const params = []
   const cntParams = []
@@ -46,7 +46,7 @@ const findAll = async ({ page, pageSize, keyword, module: mod, startDate = '', e
     path: r.path, module: r.module, requestBody: r.request_body,
     statusCode: r.status_code, ip: r.ip, createdAt: r.created_at
   }))
-  return { list, pagination: { page, pageSize: ps, total } }
+  return { list, pagination: { page: currentPage, pageSize: ps, total } }
 }
 
 /**

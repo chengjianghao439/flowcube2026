@@ -248,3 +248,19 @@ test('空闲分拣格展示空闲提示页', async () => {
   await mount('/pda/sort/bin/2')
   expect(host.textContent).toContain('分拣格 S10 当前空闲')
 })
+
+test('首尾空白旧格显示核对提醒，空格不能提示等待分配', async () => {
+  api.detail.mockResolvedValueOnce({ ...BIN_DETAIL, bin: { ...BIN_LIST[3], code: 'S10 ' }, task: null })
+  await mount('/pda/sort/bin/2')
+  expect(host.textContent).toContain('核对')
+  expect(host.textContent).not.toContain('当前空闲')
+  expect(host.textContent).not.toContain('分配到该格')
+})
+
+test('旧格有占用时仍可查看原单与进度', async () => {
+  api.detail.mockResolvedValueOnce({ ...BIN_DETAIL, bin: { ...BIN_LIST[0], code: ' S01' } })
+  await mount('/pda/sort/bin/1')
+  expect(host.textContent).toContain('核对')
+  expect(host.textContent).toContain(BIN_DETAIL.task!.taskNo)
+  expect(host.textContent).toContain('待入格 1')
+})

@@ -71,8 +71,12 @@ export function formatBackendCode(code: unknown, fallback = '操作失败，请�
 }
 
 // 翻译服务端的固定原因，保留设备回报的具体故障。失败原因不代表可以重新出纸。
-export function formatPrintIssue(message: string): string {
+export function formatPrintIssue(message: string, statusKey?: PrintStatusKey | null): string {
   const raw = message.trim()
+  // 任务过期和未分配打印机共用旧错误文本。按记录的派生状态区分，保留原始故障。
+  if (raw === 'no printer available' && statusKey === 'timeout') {
+    return '打印回报超时，结果未确认，请先核对工作站队列和现场纸张'
+  }
   if (raw === 'no printer available') return '没有可用的打印机'
   if (raw === 'print client went offline') return '打印电脑已离线，请核对现场是否已出纸'
   if (raw === 'container voided') return '库存条码已作废'
@@ -108,6 +112,7 @@ export function formatPdaActionError(error: unknown, fallback = '操作失败，
 }
 
 export const PDA_INVENTORY_NOT_FOUND = '未找到可用的库存条码，请核对条码后重试'
+export const PDA_TRANSFER_IN_TRANSIT = '调拨在途，请到「调拨执行」入库'
 
 /** 仅统一两条库存读取接口的已知未命中；权限、网络和其它中文原因保持。 */
 export function formatPdaInventoryError(error: unknown, fallback = '条码查询失败'): string {

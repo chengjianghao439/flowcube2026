@@ -16,6 +16,7 @@ export default function PdaCriticalActionNotice({
   blockedReason,
   pendingRecord,
   confirming,
+  confirmDisabled = false,
   phase,
   phaseMessage,
   lastErrorMessage,
@@ -28,6 +29,7 @@ export default function PdaCriticalActionNotice({
   blockedReason: string | null
   pendingRecord?: PendingRequestRecord | null
   confirming?: boolean
+  confirmDisabled?: boolean
   phase?: CriticalPdaActionPhase
   phaseMessage?: string | null
   lastErrorMessage?: string | null
@@ -120,7 +122,7 @@ export default function PdaCriticalActionNotice({
       </div>
       {pendingRecord ? (
         <div className="flex flex-wrap gap-2">
-          <Button type="button" size="lg" className="px-3 flex-1" onClick={onConfirm} disabled={confirming}>
+          <Button type="button" size="lg" className="px-3 flex-1" onClick={onConfirm} disabled={confirming || confirmDisabled}>
             {confirming ? '确认中…' : '确认上次结果'}
           </Button>
           {onRetry && <Button type="button" size="lg" variant="outline" className="px-3 flex-1" onClick={onRetry} disabled={confirming || submitting}>按原内容重试</Button>}

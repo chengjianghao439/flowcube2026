@@ -30,6 +30,32 @@ const calc = (f, id) => hr.calculatePayroll(id, op, f.cid)
 const pay = (f, id) => hr.payPayroll(id, { paidDate: '2026-09-05', accountId: f.accountId }, op, f.cid)
 async function main() {
   try {
+    await test('重复计提和发薪均保留首次计提时间，不产生额外资金流水', async () => {
+      const f = await fixture('保留计提时间')
+      const id = await draft(f, '202601', 15000)
+      const accrue = (company = f.cid) => hr.accruePayroll(id, op, company)
+      const timestamp = async () => (await pool.query(
+        "SELECT DATE_FORMAT(accrued_at, '%Y-%m-%d %H:%i:%s') AS stamped FROM hr_payrolls WHERE id=? AND company_id=?",
+        [id, f.cid],
+      ))[0][0].stamped
+      await assert.rejects(accrue(), { statusCode: 400 })
+      assert.equal(await timestamp(), null)
+      const calculated = await calc(f, id)
+      await assert.rejects(accrue(f.cid + 1), { statusCode: 404 })
+      const first = await accrue()
+      assert.ok(await timestamp())
+      // 在专用合成单内模拟曾经计提，避免按机器时钟等待下一秒。
+      const previous = '2026-01-31 16:30:01'
+      await pool.query('UPDATE hr_payrolls SET accrued_at=? WHERE id=? AND company_id=?', [previous, id, f.cid])
+      assert.deepEqual(await accrue(), first)
+      assert.equal(await timestamp(), previous)
+      await pay(f, id)
+      assert.equal(await timestamp(), previous)
+      assert.deepEqual(await accrue(), first)
+      assert.equal(await timestamp(), previous)
+      const [rows] = await pool.query('SELECT biz_id, amount FROM finance_account_transactions WHERE account_id=? AND biz_type=8', [f.accountId])
+      assert.deepEqual(rows.map(r => [Number(r.biz_id), Number(r.amount)]), [[id, calculated.totalNet]])
+    })
     await test('零收入扣除余额由一月完整延续到二月', async () => {
       const f = await fixture('累计扣除'), jan = await draft(f, '202601', 0), feb = await draft(f, '202602', 10000)
       await calc(f, jan); assert.equal((await calc(f, feb)).totalTax, 0)

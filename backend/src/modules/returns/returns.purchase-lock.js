@@ -63,4 +63,42 @@ async function provePurchaseReturnCash(conn,context){
   return context
 }
 
-module.exports = { peekPurchaseReturn, lockPurchaseReturn, provePurchaseReturnCash }
+// 查源、开单、确认和出库共用同一快照的收退量与来源校验。只读，不反锁收货任务。
+// COUNT 对不上时返回 NULL 表示错链，空集仍为 0。不可按操作者仓库过滤后再相减，
+// 否则既可能虚增实收，也可能少扣已退。另从单头反查错挂到别单明细的活动记录。
+async function readPurchaseReturnSources(conn, purchaseOrderId) {
+  const [rows] = await conn.query(
+    `SELECT poi.*,
+       (SELECT CASE WHEN COUNT(*)=COUNT(CASE WHEN iti.purchase_order_id=poi.order_id
+                         AND iti.product_id=poi.product_id AND it.warehouse_id=po.warehouse_id THEN 1 END)
+                    THEN COALESCE(SUM(iti.received_qty),0) END
+          FROM inbound_task_items iti JOIN inbound_tasks it ON it.id=iti.task_id
+         WHERE iti.purchase_item_id=poi.id AND it.deleted_at IS NULL AND it.status IN (3,4)
+       ) AS received_qty,
+       (SELECT CASE WHEN COUNT(*)=COUNT(CASE WHEN pr.purchase_order_id=poi.order_id
+                         AND pri.product_id=poi.product_id AND pr.warehouse_id=po.warehouse_id
+                         AND pr.supplier_id=po.supplier_id
+                         AND (pr.purchase_order_no IS NULL OR pr.purchase_order_no='' OR pr.purchase_order_no=po.order_no)
+                         THEN 1 END)
+                    THEN COALESCE(SUM(pri.quantity),0) END
+          FROM purchase_return_items pri JOIN purchase_returns pr ON pr.id=pri.return_id
+         WHERE pri.purchase_item_id=poi.id AND pr.deleted_at IS NULL AND pr.status<>4
+       ) AS returned_qty,
+       EXISTS(SELECT 1 FROM inbound_task_items i JOIN inbound_tasks t ON t.id=i.task_id
+          LEFT JOIN purchase_order_items p ON p.id=i.purchase_item_id AND p.order_id=i.purchase_order_id
+         WHERE i.purchase_order_id=? AND t.deleted_at IS NULL AND t.status IN (3,4) AND p.id IS NULL
+       ) AS invalid_inbound_item,
+       EXISTS(SELECT 1 FROM purchase_returns r JOIN purchase_return_items i ON i.return_id=r.id
+          LEFT JOIN purchase_order_items p ON p.id=i.purchase_item_id AND p.order_id=r.purchase_order_id
+         WHERE r.purchase_order_id=? AND r.deleted_at IS NULL AND r.status<>4 AND p.id IS NULL
+       ) AS invalid_return_item
+       FROM purchase_order_items poi JOIN purchase_orders po ON po.id=poi.order_id AND po.deleted_at IS NULL
+      WHERE poi.order_id=? ORDER BY poi.id`,
+    [purchaseOrderId, purchaseOrderId, purchaseOrderId],
+  )
+  if (rows.some(row => row.received_qty == null || row.returned_qty == null
+    || Number(row.invalid_inbound_item) || Number(row.invalid_return_item))) throw invalidSource()
+  return rows
+}
+
+module.exports = { peekPurchaseReturn, lockPurchaseReturn, provePurchaseReturnCash, readPurchaseReturnSources }

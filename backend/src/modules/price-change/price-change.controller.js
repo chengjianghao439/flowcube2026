@@ -9,8 +9,7 @@ const list = async (req, res, next) => {
     // 非超管：只看自己的申请
     const isAdmin = Number(req.user?.roleId) === 1
     const result = await svc.findAll({
-      page: +q.page || 1,
-      pageSize: +q.pageSize || 20,
+      ...require('../../utils/pagination').listPagination(q),
       keyword: q.keyword || '',
       status: q.status ? +q.status : null,
       productId: q.productId ? +q.productId : null,

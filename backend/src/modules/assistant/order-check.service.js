@@ -5,8 +5,10 @@
  */
 
 const { pool } = require('../../config/db')
+const { cachedRead } = require('../../utils/cachedRead')
 const { getCustomerProfile, getSupplierProfile } = require('../reports/reports.profile')
 const { evaluateOrderHabits } = require('./order-habit-rules')
+const { loadComparableHistory } = require('./order-check-history')
 
 function positiveInt(v) {
   const n = Number(v)
@@ -23,20 +25,26 @@ async function loadProductsMeta(productIds) {
   const ids = [...new Set(productIds.map(positiveInt).filter(Boolean))]
   if (!ids.length) return new Map()
   const [rows] = await pool.query(
-    `SELECT id, code, name, category_id, cost_price, avg_cost, unit
-       FROM product_items
-      WHERE id IN (${ids.map(() => '?').join(',')}) AND deleted_at IS NULL`,
+    `SELECT p.id, p.code, p.name, p.category_id, p.cost_price, p.avg_cost, p.unit,
+            u.unit_name, u.conversion_rate, u.is_active, u.is_base
+       FROM product_items p LEFT JOIN product_units u ON u.product_id = p.id
+      WHERE p.id IN (${ids.map(() => '?').join(',')}) AND p.deleted_at IS NULL`,
     ids,
   )
-  return new Map(rows.map(r => [Number(r.id), {
-    id: Number(r.id),
-    code: r.code || '',
-    name: r.name || '',
-    categoryId: r.category_id != null ? Number(r.category_id) : null,
-    costPrice: r.cost_price != null ? Number(r.cost_price) : null,
-    avgCost: r.avg_cost != null ? Number(r.avg_cost) : null,
-    unit: r.unit || '',
-  }]))
+  const products = new Map()
+  for (const row of rows) {
+    const id = Number(row.id)
+    if (!products.has(id)) products.set(id, {
+      id, code: row.code || '', name: row.name || '', unit: row.unit || '', units: [],
+      categoryId: row.category_id == null ? null : Number(row.category_id),
+      costPrice: row.cost_price, avgCost: row.avg_cost,
+    })
+    if (row.unit_name != null) products.get(id).units.push({
+      name: row.unit_name, rate: Number(row.conversion_rate),
+      base: Number(row.is_base) === 1, active: Number(row.is_active) === 1,
+    })
+  }
+  return products
 }
 
 const PROFILE_CACHE_TTL_MS = 60_000
@@ -70,34 +78,22 @@ async function checkOrderAgainstHabits({ orderType, partyId, warehouseId, carrie
   const productIds = (Array.isArray(items) ? items : []).map(it => it?.productId).filter(Boolean)
 
   const useCache = process.env.NODE_ENV !== 'test'
+  const scope = Array.isArray(actor?.warehouseIds) ? [...actor.warehouseIds] : actor?.warehouseIds ?? null
   const loadProfile = async () => {
     if (!canRead || !cleanPartyId) return null
-    const key = profileCacheKey(isPurchase ? 'purchase' : 'sale', cleanPartyId, actor?.warehouseIds ?? null)
-    if (useCache) {
-      const hit = profileCache.get(key)
-      if (hit && Date.now() - hit.at < PROFILE_CACHE_TTL_MS) return hit.value
+    const key = profileCacheKey(isPurchase ? 'purchase' : 'sale', cleanPartyId, scope)
+    const fetchProfile = isPurchase ? getSupplierProfile : getCustomerProfile
+    const options = {
+      scopeWarehouseIds: scope,
+      permissions: [...perms],
+      isSuper: Boolean(actor?.isSuper),
+      skipLastOrder: true,
+      skipReturnSummary: true,
     }
+    const load = () => fetchProfile(cleanPartyId, options)
     try {
-      const value = isPurchase
-        ? await getSupplierProfile(cleanPartyId, {
-            scopeWarehouseIds: actor?.warehouseIds ?? null,
-            permissions: actor?.permissions || [],
-            isSuper: Boolean(actor?.isSuper),
-            skipLastOrder: true,
-            skipReturnSummary: true,
-          })
-        : await getCustomerProfile(cleanPartyId, {
-            scopeWarehouseIds: actor?.warehouseIds ?? null,
-            permissions: actor?.permissions || [],
-            isSuper: Boolean(actor?.isSuper),
-            skipLastOrder: true,
-            skipReturnSummary: true,
-          })
-      if (useCache) {
-        if (profileCache.size > 300) profileCache.clear()
-        profileCache.set(key, { value, at: Date.now() })
-      }
-      return value
+      // 权限先于缓存。停用或修改备注时，失效操作也会移除正在读取的档案。
+      return await (useCache ? cachedRead(profileCache, key, PROFILE_CACHE_TTL_MS, 300, load) : load())
     } catch (err) {
       if (err?.statusCode !== 404) throw err
       return null
@@ -109,7 +105,12 @@ async function checkOrderAgainstHabits({ orderType, partyId, warehouseId, carrie
     loadProfile(),
   ])
 
+  // 不把本次商品的价格和换算放入往来单位画像缓存。权限不足、档案不存在时不查成交明细。
+  const comparableById = profile && productsMeta.size
+    ? await loadComparableHistory(pool, isPurchase, cleanPartyId, [...productsMeta.keys()], scope)
+    : new Map()
   const { alerts, notes } = evaluateOrderHabits({
+    comparableById,
     orderType: isPurchase ? 'purchase' : 'sale',
     profile,
     warehouseId,

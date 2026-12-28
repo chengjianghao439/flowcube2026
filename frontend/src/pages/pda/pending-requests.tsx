@@ -43,9 +43,17 @@ import { splitEndpoint } from '@/lib/pdaSplitRecovery'
 import { listOwnedPdaKitQueries, type KitQueryRecord } from '@/lib/kitOperationRecovery'
 import { formatDisplayDateTime } from '@/lib/dateTime'
 import { formatPdaActionError } from '@/utils/displayFormatters'
+import { outboundTarget, readOutboundBody } from '@/lib/pdaMiscOutboundRecovery'
+import { assertShortageFailure, isShortageAction, readShortageBody } from '@/lib/pdaShortageRecovery'
 
 function resolveTargetRoute(record: PendingRequestRecord): string | null {
   const action = record.action
+  if (isShortageAction(action)) {
+    const original = readShortageBody(record)
+    if (!original) return null
+    return original.fromSku ? `/pda/picking/sku/${original.productId}` : `/pda/task/${original.taskId}`
+  }
+  if (outboundTarget(action)) return '/pda/misc-outbound'
   const taskId = Number(record.metadata?.taskId ?? 0)
   const checkId = Number(record.metadata?.checkId ?? 0)
 
@@ -117,6 +125,16 @@ export function resolveQuerySpec(record: PendingRequestRecord): {
   expectedTaskId?: number
   blockedMessage?: string
 } {
+  if (isShortageAction(record.action)) {
+    return readShortageBody(record)
+      ? { queryAction: record.action }
+      : { queryAction: '', blockedMessage: '原报缺记录缺少明细，请保留记录并核对' }
+  }
+  if (outboundTarget(record.action)) {
+    return readOutboundBody(record)
+      ? { queryAction: record.action }
+      : { queryAction: '', blockedMessage: '原出库记录缺少定位信息，请保留记录并核对' }
+  }
   const mAdj = /^warehouse\.adjustment-(void|return)\.(\d+)$/.exec(record.action)
   if (mAdj) {
     const id = Number(mAdj[1] === 'return' ? record.metadata?.returnId : record.metadata?.voidId)
@@ -165,6 +183,10 @@ export default function PdaPendingRequestsPage() {
   const canClearLegacyCheck = () => canViewCheck && canUpdateCheck && getDeviceCredential()?.deviceCode && getDeviceSession()?.warehouseId
   const hiddenCheck = (record: PendingRequestRecord) => record.action.startsWith('stockcheck.')
     && (!canViewCheck || !sameBoundWarehouse(record))
+  const canPick = usePdaWriteAccess(PERMISSIONS.WAREHOUSE_TASK_PICK)
+  const hiddenShortage = (record: PendingRequestRecord) => isShortageAction(record.action)
+    && (!canPick || !sameBoundWarehouse(record))
+  const hiddenOutbound = (record: PendingRequestRecord) => !!outboundTarget(record.action) && !sameBoundWarehouse(record)
   const splitRecovery = usePdaSplitRecovery({ active: false })
   const splitRecords = splitRecovery.records.filter(r => r.endpoint === splitEndpoint())
   const [kitRecords, setKitRecords] = useState<KitQueryRecord[]>(() => listOwnedPdaKitQueries())
@@ -184,7 +206,7 @@ export default function PdaPendingRequestsPage() {
   const totalCount = records.length + splitRecords.length + kitRecords.length
 
   async function handleCheck(record: PendingRequestRecord) {
-    if (checkingKey !== null || hiddenCheck(record)) return
+    if (checkingKey !== null || hiddenCheck(record) || hiddenOutbound(record) || hiddenShortage(record)) return
     if (networkStatus !== 'online') {
       warn('当前网络未恢复，请先等待网络恢复后再查询')
       return
@@ -208,6 +230,8 @@ export default function PdaPendingRequestsPage() {
     const resultLabel = stockcheck ? '盘点' : record.label
     const sameOwner = () => inboundEditOwnerCurrent(owner) && sameReceiptDevice(record)
       && (!stockcheck || (bindingGen === getDeviceBindingGeneration() && !hiddenCheck(record)))
+      && (!outboundTarget(record.action) || bindingGen === getDeviceBindingGeneration())
+      && (!isShortageAction(record.action) || (bindingGen === getDeviceBindingGeneration() && !hiddenShortage(record)))
     const isStillCurrent = () => sameOwner() && (!isPendingCurrent || isPendingCurrent(record))
 
     setCheckingKey(record.requestKey)
@@ -241,6 +265,11 @@ export default function PdaPendingRequestsPage() {
         return
       }
       if (status.status === 'failed') {
+        const shortage = isShortageAction(record.action)
+        if (shortage) {
+          await assertShortageFailure(record, status, bodyFingerprint)
+          if (!isStillCurrent()) return
+        }
         if (record.unverifiedOwner) discardUnclaimed(record.action, record.requestKey)
         const removed = await removePending(record.action, record.requestKey, 'failed', undefined, record)
         if (!sameOwner()) return
@@ -248,7 +277,10 @@ export default function PdaPendingRequestsPage() {
           warn('原记录状态已变化，请刷新核对后再继续')
           return
         }
-        warn(`「${resultLabel}」确认未生效，可返回原页面重新提交`)
+        if (shortage) {
+          await qc.invalidateQueries()
+          if (sameOwner()) warn(status.message || '报缺未登记，请核对最新余量')
+        } else warn(`「${resultLabel}」确认未生效，可返回原页面重新提交`)
         return
       }
       if (status.status === 'pending') {
@@ -332,6 +364,12 @@ export default function PdaPendingRequestsPage() {
           />
         ) : (
           records.map(record => {
+            if (hiddenShortage(record)) {
+              return <PdaCard key={record.requestKey} className="text-sm text-muted-foreground">报缺结果待确认，请在原设备和原仓库使用有拣货权限的账号核对。</PdaCard>
+            }
+            if (hiddenOutbound(record)) {
+              return <PdaCard key={record.requestKey} className="text-sm text-muted-foreground">出库结果待确认，请在原设备和原仓库核对。</PdaCard>
+            }
             if (isPackManagedAction(record) && !sameReceiptDevice(record)) {
               return (
                 <PdaCard key={`hidden-pack:${record.action}:${record.requestKey}`} className="text-sm text-muted-foreground">

@@ -20,7 +20,7 @@ async function generate(req, res, next) {
 async function list(req, res, next) {
   try {
     return successResponse(res, await svc.listPlans({
-      page: +req.query.page || 1, pageSize: +req.query.pageSize || 20,
+      ...require('../../utils/pagination').listPagination(req.query),
       keyword: req.query.keyword || '', status: req.query.status ? +req.query.status : null, scopeWarehouseIds: scope(req),
     }), '查询成功')
   } catch (e) { next(e) }

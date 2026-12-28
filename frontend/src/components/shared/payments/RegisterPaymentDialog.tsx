@@ -1,8 +1,7 @@
 import { money } from '@/lib/format'
-import { useId, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useState } from 'react'
 import { usePermission } from '@/hooks/usePermission'
 import { PERMISSIONS } from '@/lib/permission-codes'
-import { useMutation } from '@tanstack/react-query'
 import { useVisibleQuery } from '@/hooks/useVisibleQuery'
 import { AppDialog } from '@/components/shared/AppDialog'
 import { Button } from '@/components/ui/button'
@@ -18,11 +17,10 @@ import { toast } from '@/lib/toast'
 import { confirmAction } from '@/lib/confirm'
 import { usePaymentViewInvalidation } from './usePaymentViewInvalidation'
 import { UncertainSubmitNotice } from './UncertainSubmitNotice'
-import { useIdempotentSubmit } from './useIdempotentSubmit'
+import { usePaymentSubmission } from './useIdempotentSubmit'
+import { submissionConfig, useSubmissionWindow } from './paymentSubmissionStorage'
 
 import { cashCents } from './cashCent'
-
-const FORM_ID = 'payment-register-form'
 
 interface Props {
   open: boolean
@@ -40,12 +38,18 @@ interface Props {
  * 因此仍是一份实现 + type 分支，只是从 usePaymentActions 的内联弹窗拆成独立组件，
  * 外壳换成可拖拽、带尺寸记忆的 AppDialog 工作区弹窗（2026-09-18 弹窗重构）。
  */
-export function RegisterPaymentDialog({ open, onClose, type, record }: Props) {
-  const idPrefix = useId()
+export function RegisterPaymentDialog(props: Props) {
+  const session = useSubmissionWindow(props.open, props.onClose)
+  return <RegisterPaymentForm key={session.key + ':' + props.type} {...props} open={session.open}
+    record={session.open ? props.record : null} />
+}
+
+function RegisterPaymentForm({ open, onClose, type, record }: Props) {
+  const idPrefix = useId(), formId = idPrefix + '-payment-register-form'
   const { can } = usePermission()
   const canExecute = can(PERMISSIONS.PAYMENT_EXECUTE)
-  const permissionRef = useRef(canExecute)
-  permissionRef.current = canExecute
+  const canCheck = canExecute || can(PERMISSIONS.PAYMENT_VIEW)
+  const canViewAccounts = can(PERMISSIONS.FINANCE_ACCOUNT_VIEW)
   const isPayable = type === 1
   const actionLabel = isPayable ? '登记付款' : '登记收款'
   const partyLabel = isPayable ? '供应商' : '客户'
@@ -60,72 +64,82 @@ export function RegisterPaymentDialog({ open, onClose, type, record }: Props) {
   const [payRemark, setPayRemark] = useState('')
   const [payAccountId, setPayAccountId] = useState('')
 
+  // 切换目标或本单已确认成功后清空。查到另一单的成功不能改写当前草稿。
+  const resetPayment = useCallback(() => {
+    setPayAmount('')
+    setPayDate(todayYmd())
+    setPayMethod('转账')
+    setPayRemark('')
+    setPayAccountId('')
+  }, [])
+  useEffect(resetPayment, [record?.id, type, resetPayment])
+
   // 收/付款账户下拉：仅在弹窗打开时拉取启用账户
-  const { data: activeAccounts, isPending: accountsPending, isError: accountsError, refetch: refetchAccounts } = useVisibleQuery({
+  const { data: accountRows, isPending: accountsPending, isError: accountsError, refetch: refetchAccounts } = useVisibleQuery({
     queryKey: ['finance-accounts', 'active'],
     queryFn: () => getActiveAccountsApi().then(r => r || []),
-    enabled: open,
+    enabled: open && canCheck && canViewAccounts,
   })
-  const guard = useIdempotentSubmit({ action: 'payment.record.pay', prefix: 'payment-pay' })
+  const activeAccounts = canViewAccounts && !accountsError ? accountRows ?? [] : []
+  const selected = activeAccounts.find(a => String(a.id) === payAccountId)
+  const guard = usePaymentSubmission({
+    action: `payment.record.pay.${record?.id}`,
+    prefix: 'payment-pay',
+    content: JSON.stringify([payAmount, payDate, payMethod, payAccountId, payRemark]),
+    open, type, allowed: open && canExecute && canViewAccounts, canCheck,
+    onSuccess: (_, sameTarget, label) => {
+      invalidatePaymentViews()
+      toast.success(sameTarget ? `${actionLabel}成功` : `已登记（${label}）`)
+      if (!sameTarget) return
+      resetPayment()
+      onClose()
+    },
+    onRecovered: (sameTarget, label) => {
+      invalidatePaymentViews()
+      toast.success(`上次提交已成功，无需重复登记（${label}）`)
+      if (!sameTarget) return
+      resetPayment()
+      onClose()
+    },
+  })
 
-  // 本次提交指向哪一笔账款（切行会换 record）。用来：① 把 recordId 绑进「查询上次结果」的
-  // action，使服务端能精确定位本笔（否则同键多条时前缀解析不唯一 ⇒ not_found）；
-  // ② 查询完成时判断「提交的那一笔」是否仍是「当前正在看的这一笔」，避免关掉另一笔的弹窗。
-  const submittedRecordIdRef = useRef<number | null>(null)
-  const submittedOrderNoRef = useRef<string | null>(null)
-  const currentRecordIdRef = useRef<number | null>(null)
-  currentRecordIdRef.current = record?.id ?? null
+  const restore = guard.restore
+  useEffect(() => {
+    if (!open || !canExecute) return
+    const saved = restore()
+    if (saved === null) { resetPayment(); return }
+    if (!saved) return
+    const body = JSON.parse(saved)
+    setPayAmount(String(body.amount))
+    setPayAccountId(String(body.accountId))
+    setPayDate(body.paymentDate)
+    setPayMethod(body.method)
+    setPayRemark(body.remark ?? '')
+  }, [canExecute, open, restore, resetPayment])
 
   const buildBody = () => ({
     amount: +payAmount, paymentDate: payDate, method: payMethod,
     accountId: +payAccountId, remark: payRemark || undefined,
   })
 
-  const payMut = useMutation({
-    mutationFn: ({ id, d, orderNo, amountText, dateText }: {
-      id: number; d: object
-      orderNo?: string; amountText?: string; dateText?: string
-    }) => {
-      if (!permissionRef.current) throw new Error('没有登记收付款权限')
-      submittedRecordIdRef.current = id
-      submittedOrderNoRef.current = orderNo ?? null
-      guard.remember(
-        `${actionLabel} ${money(+(amountText ?? '0'))} · ${dateText ?? ''} · ${orderNo ?? ''}`,
-        `payment.record.pay.${id}`,
-      )
-      return payApi(id, d, guard.keyRef.current, { skipGlobalError: true })
-    },
-    onSuccess: () => {
-      guard.settle()
-      onClose()
-      setPayAmount(''); setPayRemark(''); setPayAccountId('')
-      invalidatePaymentViews()
-      toast.success(`${actionLabel}成功`)
-    },
-    onError: (e) => {
-      const kind = guard.classify(e)
-      if (kind === 'uncertain') return
-      toast.error(e instanceof Error ? e.message : '登记失败')
-    },
-  })
-
   const handlePay = async (e: React.FormEvent) => {
     e.preventDefault()
-    if (!permissionRef.current || !record || !payAmount) return
+    if (!canExecute || !record || !payAmount) return
     const cents = cashCents(payAmount)
     if (cents == null || cents <= 0n) { toast.error('金额须大于零且最多两位小数'); return }
-    if (!guard.uncertain && (balanceCents == null || cents > balanceCents)) { toast.error(legacyBalance ? '历史余额含不足一分的尾差，请先核对' : '登记金额不能超过本笔余额'); return }
-    if (!payAccountId) { toast.error('请选择资金账户'); return }
-    const doPay = () => payMut.mutate({
-      id: record.id, d: buildBody(),
-      orderNo: record.orderNo, amountText: payAmount, dateText: payDate,
-    })
+    if (!guard.retrying && (balanceCents == null || cents > balanceCents)) { toast.error(legacyBalance ? '历史余额含不足一分的尾差，请先核对' : '登记金额不能超过本笔余额'); return }
+    if (!selected) { toast.error('请选择资金账户'); return }
+    const body = buildBody()
+    const doPay = guard.prepare(
+      body, `${actionLabel} ${money(body.amount)} · ${payDate} · ${record.orderNo ?? ''}`,
+      key => payApi(record.id, body, key, submissionConfig),
+    )
+    if (!doPay) return
     // 付款(应付)从账户支出，透支前二次确认——后端仍允许「先记账后到账」，此处只做软性提示
-    const acc = (activeAccounts || []).find(a => String(a.id) === payAccountId)
-    if (isPayable && acc && +payAmount > acc.currentBalance + 1e-6) {
+    if (isPayable && +payAmount > selected.currentBalance + 1e-6) {
       confirmAction({
         title: '账户余额不足',
-        description: `账户「${acc.name}」当前余额 ${money(acc.currentBalance)}，本次付款 ${money(Number(payAmount))} 将形成负余额。确认继续？`,
+        description: `账户「${selected.name}」当前余额 ${money(selected.currentBalance)}，本次付款 ${money(Number(payAmount))} 将形成负余额。确认继续？`,
         variant: 'destructive',
         confirmText: '仍然付款',
         onConfirm: doPay,
@@ -137,9 +151,14 @@ export function RegisterPaymentDialog({ open, onClose, type, record }: Props) {
 
   return (
     <>
+    {!open && guard.notices.length > 0 && (
+        <div className="max-h-36 shrink-0 space-y-1 overflow-y-auto">
+          {guard.notices.map(({ slot, ...notice }) => <UncertainSubmitNotice key={slot} {...notice} />)}
+        </div>
+      )}
     <AppDialog formDialog descriptionInHeader
       description={legacyBalance ? <span className="text-warning-ink">历史余额含不足一分的尾差，请先核对</span> : "核对原账款、资金账户、实际日期与金额。"}
-      open={open}
+      open={open && canCheck}
       onOpenChange={v => { if (!v) onClose() }}
       dialogId="payment-register"
       title={actionLabel}
@@ -150,33 +169,13 @@ export function RegisterPaymentDialog({ open, onClose, type, record }: Props) {
       footer={
         <div className="flex justify-end gap-2">
           <Button type="button" variant="outline" onClick={onClose}>取消</Button>
-          {canExecute && <Button type="submit" form={FORM_ID} disabled={payMut.isPending || (legacyBalance && !guard.uncertain)}>{payMut.isPending ? '提交中…' : '确认登记'}</Button>}
+          {canExecute && <Button type="submit" form={formId} disabled={!canViewAccounts || accountsError || !!guard.blocked || guard.isPending || (legacyBalance && !guard.retrying)}>{guard.isPending ? '提交中…' : '确认登记'}</Button>}
         </div>
       }
     >
-      <form id={FORM_ID} onSubmit={handlePay} className="min-h-full">
-        {guard.uncertain && (
-          <div className="mb-4">
-            <UncertainSubmitNotice
-              visible={guard.uncertain}
-              pending={guard.checkMut.isPending}
-              what={guard.lastLabelRef.current ?? undefined}
-              onCheck={() => {
-                // 点查询这一刻给「在确认哪一笔」拍快照（继续核销那处同范式）：回调里现读 ref 会被后来的提交覆盖
-                const queriedRecordId = submittedRecordIdRef.current
-                const queriedOrderNo = submittedOrderNoRef.current
-                return guard.checkLastResult(() => {
-                  invalidatePaymentViews()
-                  // 成功提示必须点出被确认的是哪一笔，否则在另一笔的界面上只报「已成功」会被误读
-                  toast.success(`上次提交的付款已成功，无需重复登记${queriedOrderNo ? `（账款 ${queriedOrderNo}）` : ''}`)
-                  // 只有「查询指向的那一笔」正是「现在正在看的这一笔」时才关窗；
-                  // 用户已切到另一笔时保留当前弹窗（否则会把另一笔的界面一起关掉）。
-                  if (queriedRecordId === currentRecordIdRef.current) onClose()
-                })
-              }}
-            />
-          </div>
-        )}
+      <form id={formId} onSubmit={handlePay} className="min-h-full">
+        {guard.blocked && <p role="alert" className="mb-3 text-sm text-warning-ink">{guard.blocked}</p>}
+        {guard.notice && <div className="mb-4"><UncertainSubmitNotice {...guard.notice} /></div>}
         {record && (
           <div className="mb-4 space-y-1 text-sm text-muted-foreground">
             <p>关联单号：<span className="text-doc-code-strong">{record.orderNo}</span> &nbsp;·&nbsp; {partyLabel}：{record.partyName}</p>
@@ -185,15 +184,15 @@ export function RegisterPaymentDialog({ open, onClose, type, record }: Props) {
         )}
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
           <div className="space-y-1 sm:col-span-2"><Label htmlFor={`${idPrefix}-account`}>资金账户 *</Label>
-            <Select value={payAccountId} onValueChange={setPayAccountId} disabled={accountsError}>
+            <Select value={selected ? payAccountId : ''} onValueChange={setPayAccountId} disabled={!activeAccounts.length}>
               <SelectTrigger id={`${idPrefix}-account`} className="h-9 w-full"><SelectValue placeholder={accountsPending ? '正在加载资金账户…' : `选择${isPayable ? '付款' : '收款'}账户`} /></SelectTrigger>
               <SelectContent>
-                {(activeAccounts || []).map(a => (
+                {activeAccounts.map(a => (
                   <SelectItem key={a.id} value={String(a.id)}>{a.name}（{money(a.currentBalance)}）</SelectItem>
                 ))}
               </SelectContent>
             </Select>
-            {accountsError && (
+            {!canViewAccounts ? <p role="alert" className="text-helper">当前账号无账户查看权限，请联系管理员。</p> : accountsError && (
               <div className="flex flex-wrap items-center gap-2">
                 <p role="alert" className="text-xs text-destructive-ink">资金账户读取失败，请重试。</p>
                 <Button type="button" size="sm" variant="outline" onClick={() => void refetchAccounts()}>重读账户</Button>

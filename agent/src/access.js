@@ -9,22 +9,11 @@ import {
   WAREHOUSE_SCOPED_SEARCH_TYPES,
   collectToolExecutionAuthMeta,
   evaluateToolActionAuthorization,
+  toolWarehouseSource,
 } from './tools/action-permissions.js';
 
-const WAREHOUSE_KEYS = new Set([
-  'warehouseId',
-  'warehouse_id',
-  'fromWarehouseId',
-  'from_warehouse_id',
-  'toWarehouseId',
-  'to_warehouse_id',
-  'currentWarehouseId',
-  'current_warehouse_id',
-  'sourceWarehouseId',
-  'targetWarehouseId',
-]);
-
-const WAREHOUSE_LIST_KEYS = new Set(['warehouseIds', 'warehouse_ids', 'warehouseIdsSnapshot']);
+import { extractWarehouseIdsDeep } from './guards.js';
+export { extractWarehouseIdsDeep };
 
 function safeJsonParse(raw) {
   if (!raw) return null;
@@ -36,32 +25,25 @@ function safeJsonParse(raw) {
   }
 }
 
-export function extractWarehouseIdsDeep(input, maxDepth = 6) {
-  const ids = new Set();
-  const seen = new Set();
-  const visit = (node, depth) => {
-    if (!node || typeof node !== 'object' || depth > maxDepth || seen.has(node)) return;
-    seen.add(node);
-    if (Array.isArray(node)) {
-      for (let i = 0; i < node.length && i < 200; i++) visit(node[i], depth + 1);
-      return;
-    }
-    for (const [key, val] of Object.entries(node)) {
-      if (WAREHOUSE_KEYS.has(key)) {
-        const n = Number(val);
-        if (Number.isSafeInteger(n) && n > 0) ids.add(n);
-      } else if (WAREHOUSE_LIST_KEYS.has(key) && Array.isArray(val)) {
-        for (const item of val) {
-          const n = Number(item);
-          if (Number.isSafeInteger(n) && n > 0) ids.add(n);
-        }
-      } else if (val && typeof val === 'object') {
-        visit(val, depth + 1);
+// 模型给出的工具调用编号可跨轮复用。按顺序关联每条结果，后续同号调用不能改写旧消息的来源。
+function indexToolResults(messages) {
+  const latest = new Map();
+  const byMessage = new Map();
+  for (const msg of messages) {
+    if (msg?.role === 'assistant' && Array.isArray(msg.toolCalls)) {
+      for (const tc of msg.toolCalls) {
+        if (!tc?.id) continue;
+        latest.set(tc.id, {
+          messageId: msg.id,
+          toolName: restoreToolName(tc?.function?.name || ''),
+          argsObj: safeJsonParse(tc?.function?.arguments) || {},
+        });
       }
+    } else if (msg?.role === 'tool' && msg.toolCallId) {
+      byMessage.set(msg, latest.get(msg.toolCallId));
     }
-  };
-  visit(input, 0);
-  return [...ids];
+  }
+  return byMessage;
 }
 
 function checkActionPermissions(actor, toolName, argsObj, contentObj) {
@@ -100,7 +82,7 @@ export function evaluateProposalLiveAccess(actor, proposal, toolRegistry) {
 export function sanitizeProposalWithLiveAccess(actor, proposal, toolRegistry) {
   if (!proposal) return null;
   const access = evaluateProposalLiveAccess(actor, proposal, toolRegistry);
-  if (access.allowed) return sanitizeProposalForClient(proposal);
+  if (access.allowed) return sanitizeProposalForClient(proposal, toolRegistry.get(proposal.toolName));
   const base = sanitizeProposalForClient(proposal);
   return {
     ...base,
@@ -116,6 +98,7 @@ export function sanitizeProposalWithLiveAccess(actor, proposal, toolRegistry) {
     },
     result: null,
     verification: null,
+    error: null,
     exportable: false,
     redacted: true,
   };
@@ -272,14 +255,14 @@ function evaluateToolCallOrMessageAccess({ actor, toolName, argsObj, contentObj,
       }
     }
   }
-  // 兼容旧版经营简报记录（缺 warehouseScopeSnapshot）：限仓用户按最小权限隐藏
-  if (toolName === 'analytics.query' && contentObj) {
-    const action = argsObj?.action ?? contentObj?.data?.action ?? contentObj?.action;
-    if (action === 'dashboard_briefing' && !isUnrestrictedWarehouseActor(actor) && snapshots.length === 0) {
+  // 只有真实工具结果需要检查旧版来源，尚未返回结果的 assistant 调用本身没有快照。
+  if (toolName && contentObj && !isUnrestrictedWarehouseActor(actor) && !metadata?.warehouseScopeSnapshot) {
+    const source = toolWarehouseSource(toolName, argsObj, contentObj);
+    if (source === 'scope' || !isWarehouseScopeSnapshotCovered(actor, source)) {
       return {
         allowed: false,
         code: 'WAREHOUSE_SCOPE_DENIED',
-        message: '历史经营简报缺少原仓库范围依据，已按当前授权范围隐藏',
+        message: '当前授权无法覆盖历史业务结果的完整仓库范围，已隐藏原明细',
       };
     }
   }
@@ -303,6 +286,13 @@ function filterUiBlocksForActor(actor, uiBlocks) {
   return filtered;
 }
 
+// 原始审计留存不改。被遮盖的对话副本只保留关联提案及渲染状态所需的字段。
+function redactedMetadata(meta) {
+  if (!meta) return null;
+  const keys = ['proposalId', 'proposalIds', 'proposalGuide', 'toolName', 'recovered', 'steps', 'toolCount'];
+  return Object.fromEntries(keys.filter(key => meta[key] !== undefined).map(key => [key, meta[key]]));
+}
+
 const REDACTED_ASSISTANT_PLACEHOLDER = '（历史业务明细已隐藏：当前账号业务权限或仓库范围已变更，仅保留操作状态记录。）';
 
 /**
@@ -314,7 +304,8 @@ export function sanitizeSessionForLiveAccess({ actor, session, messages = [], pr
   const messageList = Array.isArray(messages) ? messages : [];
 
   const proposalAccessById = new Map();
-  const proposalByToolCallId = new Map();
+  const proposalById = new Map();
+  const proposalByCall = new Map();
   const proposalsByMessageId = new Map();
   let anyProposalDenied = false;
 
@@ -322,7 +313,8 @@ export function sanitizeSessionForLiveAccess({ actor, session, messages = [], pr
     const access = evaluateProposalLiveAccess(actor, p, toolRegistry);
     proposalAccessById.set(p.id, access);
     if (!access.allowed) anyProposalDenied = true;
-    if (p.toolCallId) proposalByToolCallId.set(p.toolCallId, p);
+    proposalById.set(p.id, p);
+    if (p.toolCallId) proposalByCall.set((p.messageId ?? '') + ':' + p.toolCallId, p);
     if (p.messageId != null) {
       const arr = proposalsByMessageId.get(Number(p.messageId)) || [];
       arr.push(p);
@@ -331,19 +323,8 @@ export function sanitizeSessionForLiveAccess({ actor, session, messages = [], pr
     return sanitizeProposalWithLiveAccess(actor, p, toolRegistry);
   });
 
-  // 建立 toolCallId -> { toolName, argsObj } 索引，便于检查 tool 消息对应的原始入参
-  const toolCallInfoById = new Map();
-  for (const msg of messageList) {
-    if (msg?.role === 'assistant' && Array.isArray(msg.toolCalls)) {
-      for (const tc of msg.toolCalls) {
-        if (!tc?.id) continue;
-        toolCallInfoById.set(tc.id, {
-          toolName: restoreToolName(tc?.function?.name || ''),
-          argsObj: safeJsonParse(tc?.function?.arguments) || {},
-        });
-      }
-    }
-  }
+  const cardsById = new Map(sanitizedProposals.map(p => [p.id, p]));
+  const callByToolMessage = indexToolResults(messageList);
 
   // 按 user 消息分轮（turn），只要同一轮存在任意失权的工具调用、工具结果或提案，
   // 该轮中助手写出的正文、推理过程、表格块与工具入参一并脱敏，避免经正文或续聊泄露。
@@ -382,7 +363,7 @@ export function sanitizeSessionForLiveAccess({ actor, session, messages = [], pr
           for (const tc of msg.toolCalls) {
             const tcName = restoreToolName(tc?.function?.name || '');
             const tcArgs = safeJsonParse(tc?.function?.arguments) || {};
-            const linkedProp = tc?.id ? proposalByToolCallId.get(tc.id) : null;
+            const linkedProp = tc?.id ? proposalByCall.get(msg.id + ':' + tc.id) ?? proposalByCall.get(':' + tc.id) : null;
             const access = evaluateToolCallOrMessageAccess({
               actor,
               toolName: tcName,
@@ -441,15 +422,16 @@ export function sanitizeSessionForLiveAccess({ actor, session, messages = [], pr
           turnDenied = true;
         }
       } else if (msg?.role === 'tool') {
-        const tcInfo = msg.toolCallId ? toolCallInfoById.get(msg.toolCallId) : null;
-        const linkedProp = msg.toolCallId ? proposalByToolCallId.get(msg.toolCallId) : null;
+        const tcInfo = callByToolMessage.get(msg);
+        const linkedProp = proposalById.get(msg.metadata?.proposalId)
+          ?? proposalByCall.get(tcInfo?.messageId + ':' + msg.toolCallId) ?? proposalByCall.get(':' + msg.toolCallId);
         const contentObj = safeJsonParse(msg.content);
         const msgKey = msg.id != null ? `id:${msg.id}` : `seq:${msg.seq ?? ''}:tc:${msg.toolCallId ?? ''}`;
         const liveRecheckVerdict = liveRecheckVerdicts instanceof Map ? (liveRecheckVerdicts.get(msgKey) ?? null) : null;
         const access = evaluateToolCallOrMessageAccess({
           actor,
           toolName: msg.toolName || tcInfo?.toolName || null,
-          argsObj: tcInfo?.argsObj || null,
+          argsObj: linkedProp?.args ?? tcInfo?.argsObj ?? null,
           contentObj,
           metadata: msg.metadata,
           linkedProposal: linkedProp,
@@ -479,6 +461,7 @@ export function sanitizeSessionForLiveAccess({ actor, session, messages = [], pr
       if (turnDenied && msg?.role === 'tool') {
         sanitizedMessages.push({
           ...msg,
+          metadata: redactedMetadata(msg.metadata),
           content: JSON.stringify({
             redacted: true,
             status: 'redacted',
@@ -486,6 +469,13 @@ export function sanitizeSessionForLiveAccess({ actor, session, messages = [], pr
           }),
           redacted: true,
         });
+      } else if (msg?.role === 'tool' && msg.metadata?.proposalId) {
+        // 旧工具消息是审计历史，不修改原始记录。只在可见副本中用当前核验替换冲突快照。
+        const card = cardsById.get(msg.metadata.proposalId);
+        const body = safeJsonParse(msg.content);
+        sanitizedMessages.push(card?.status === 'succeeded' && body?.status === 'succeeded'
+          ? { ...msg, content: JSON.stringify({ ...body, result: card.result, verification: card.verification }) }
+          : msg);
       } else if (turnDenied && msg?.role === 'assistant') {
         const safeToolCalls = Array.isArray(msg.toolCalls)
           ? msg.toolCalls.map(tc => (
@@ -496,6 +486,7 @@ export function sanitizeSessionForLiveAccess({ actor, session, messages = [], pr
           : msg.toolCalls;
         sanitizedMessages.push({
           ...msg,
+          metadata: redactedMetadata(msg.metadata),
           content: REDACTED_ASSISTANT_PLACEHOLDER,
           reasoningContent: null,
           toolCalls: safeToolCalls,
@@ -546,18 +537,7 @@ async function recheckLegacySearchMessages({ actor, messages = [], client = null
     return verdicts;
   }
 
-  const toolCallInfoById = new Map();
-  for (const msg of messages) {
-    if (msg?.role === 'assistant' && Array.isArray(msg.toolCalls)) {
-      for (const tc of msg.toolCalls) {
-        if (!tc?.id) continue;
-        toolCallInfoById.set(tc.id, {
-          toolName: restoreToolName(tc?.function?.name || ''),
-          argsObj: safeJsonParse(tc?.function?.arguments) || {},
-        });
-      }
-    }
-  }
+  const callByToolMessage = indexToolResults(messages);
 
   const docCheckCache = new Map();
   const verifySingleHit = async (hit, checkWarehouse, checkExpenseSelf) => {
@@ -602,7 +582,7 @@ async function recheckLegacySearchMessages({ actor, messages = [], client = null
 
   for (const msg of messages) {
     if (msg?.role !== 'tool') continue;
-    const tcInfo = msg.toolCallId ? toolCallInfoById.get(msg.toolCallId) : null;
+    const tcInfo = callByToolMessage.get(msg);
     const toolName = msg.toolName || tcInfo?.toolName || null;
     if (toolName !== 'erp.search') continue;
     const contentObj = safeJsonParse(msg.content);
@@ -707,19 +687,7 @@ export function collectInheritedContextProvenance({ liveMessages = [], toolRegis
   const scopeSnapshots = [];
   const contextTurnSeqs = new Set();
 
-  const toolCallInfoById = new Map();
-  for (const msg of liveMessages) {
-    if (msg?.redacted) continue;
-    if (msg?.role === 'assistant' && Array.isArray(msg.toolCalls)) {
-      for (const tc of msg.toolCalls) {
-        if (!tc?.id) continue;
-        toolCallInfoById.set(tc.id, {
-          toolName: restoreToolName(tc?.function?.name || ''),
-          argsObj: safeJsonParse(tc?.function?.arguments) || {},
-        });
-      }
-    }
-  }
+  const callByToolMessage = indexToolResults(liveMessages);
 
   for (const msg of liveMessages) {
     if (!msg || msg.redacted) continue;
@@ -746,7 +714,7 @@ export function collectInheritedContextProvenance({ liveMessages = [], toolRegis
     }
 
     if (msg.role === 'tool') {
-      const tcInfo = msg.toolCallId ? toolCallInfoById.get(msg.toolCallId) : null;
+      const tcInfo = callByToolMessage.get(msg);
       const toolName = msg.toolName || tcInfo?.toolName || null;
       const contentObj = safeJsonParse(msg.content);
       if (toolName) {
@@ -760,7 +728,7 @@ export function collectInheritedContextProvenance({ liveMessages = [], toolRegis
           actor,
         });
         for (const p of authMeta.requiredPermissions) requiredPermissions.add(p);
-        if (authMeta.warehouseScopeSnapshot) scopeSnapshots.push(authMeta.warehouseScopeSnapshot);
+        if (!meta.warehouseScopeSnapshot && authMeta.warehouseScopeSnapshot) scopeSnapshots.push(authMeta.warehouseScopeSnapshot);
       }
       for (const wid of extractWarehouseIdsDeep({ args: tcInfo?.argsObj, content: contentObj })) {
         warehouseIds.add(wid);

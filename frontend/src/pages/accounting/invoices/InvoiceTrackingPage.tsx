@@ -1,5 +1,6 @@
-import { useMemo, useState, useEffect, useId, useCallback } from 'react'
+import { useMemo, useState, useEffect, useId, useCallback, useSyncExternalStore } from 'react'
 import { useNavigate } from 'react-router-dom'
+import { useQueryClient } from '@tanstack/react-query'
 import { amount } from '@/lib/format'
 import PageHeader from '@/components/shared/PageHeader'
 import { SummaryStrip } from '@/components/shared/SummaryStrip'
@@ -17,8 +18,12 @@ import { Label } from '@/components/ui/label'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '@/components/ui/dialog'
 import { toast } from '@/lib/toast'
-import { formatDisplayDate, todayYmd } from '@/lib/dateTime'
+import { getApiClientBaseRevision, subscribeApiClientBaseURL } from '@/api/client'
+import { formatDisplayDate, formatDisplayDateTime, todayYmd } from '@/lib/dateTime'
 import { usePermission } from '@/hooks/usePermission'
+import { useCompanyStore } from '@/store/companyStore'
+import { useAuthStore } from '@/store/authStore'
+import { UncertainSubmitNotice } from '@/components/shared/payments/UncertainSubmitNotice'
 import { PERMISSIONS } from '@/lib/permission-codes'
 import {
   useOrderInvoiceTracking, useSetOrderInvoiceExempt,
@@ -32,6 +37,29 @@ import type {
 const PAGE_SIZE = 50
 const TAX_RATES = [0.13, 0.09, 0.06, 0.03, 0.01, 0]
 const round2 = (n: number) => Math.round((Number(n) || 0) * 100) / 100
+const formatRate = (rate: number) => `${round2(rate * 100)}%`
+type CreateRequest = ReturnType<typeof useCreateInvoice>
+
+function InvoiceNotice({ request, label, onConfirmed }: {
+  request: Pick<CreateRequest, 'records' | 'current' | 'check' | 'isPending'>
+  label: string
+  onConfirmed?: () => void
+}) {
+  if (request.isPending) return null
+  if (!request.records) return <p role="alert">无法读取本机发票核对记录，请检查存储并核对发票台账。</p>
+  const shown = onConfirmed ? (request.current ? [request.current] : []) : request.records
+  return <>{shown.map(row =>
+    <UncertainSubmitNotice key={row.requestKey}
+      visible
+      pending={request.check.isPending}
+      message={`${formatDisplayDateTime(new Date(row.createdAt))} 的${label}结果待确认。请先查询上次结果，核对前请勿重复提交这笔操作。`}
+      onCheck={() => request.check.mutate(row.requestKey, {
+        onSuccess: () => { toast.success(`上次${label}已完成`); onConfirmed?.() },
+        onError: e => toast.error(e.message || '暂时无法核对，请稍后再试'),
+      })}
+    />
+  )}</>
+}
 
 type WorkbenchTab = 'sale' | 'purchase' | 'ledger'
 
@@ -54,16 +82,19 @@ function QuickRegisterDialog({
   open,
   direction,
   orders,
+  request,
   onClose,
 }: {
   open: boolean
   direction: 'sale' | 'purchase'
   orders: OrderInvoiceTrackingRow[]
+  request: CreateRequest
   onClose: () => void
 }) {
   const idPrefix = useId()
   const isSale = direction === 'sale'
-  const { mutate: createInvoice, isPending } = useCreateInvoice()
+  const { mutate: createInvoice } = request
+  const isPending = request.isPending || request.check.isPending
 
   const [allocMap, setAllocMap] = useState<Record<number, string>>({})
   const [singleAmount, setSingleAmount] = useState('')
@@ -166,6 +197,7 @@ function QuickRegisterDialog({
         </DialogHeader>
 
         <div className="fc-form-dialog-body space-y-3 py-1">
+          <InvoiceNotice request={request} label="登记发票" onConfirmed={onClose} />
           {orders.length === 1 ? (
             <div className="space-y-1">
               <Label htmlFor={`${idPrefix}-amt`}>{isSale ? '本次开票金额 *' : '本次收票金额 *'}</Label>
@@ -253,7 +285,7 @@ function QuickRegisterDialog({
         <DialogFooter>
           <Button variant="outline" disabled={isPending} onClick={onClose}>取消</Button>
           <Button disabled={isPending || withTax <= 0} onClick={handleSubmit}>
-            {isPending ? '保存中…' : '确认登记'}
+            {isPending ? '处理中…' : request.current ? '核对并按原内容重试' : '确认登记'}
           </Button>
         </DialogFooter>
       </DialogContent>
@@ -266,17 +298,19 @@ function LedgerEditDialog({
   open,
   invoiceType,
   edit,
+  request,
   onClose,
 }: {
   open: boolean
   invoiceType: 1 | 2
   edit: Invoice | null
+  request: CreateRequest
   onClose: () => void
 }) {
   const idPrefix = useId()
-  const { mutate: createInv, isPending: creating } = useCreateInvoice()
+  const { mutate: createInv } = request
   const { mutate: updateInv, isPending: updating } = useUpdateInvoice()
-  const isPending = creating || updating
+  const isPending = updating || (!edit && (request.isPending || request.check.isPending))
 
   const [partyName, setPartyName] = useState('')
   const [withTaxStr, setWithTaxStr] = useState('')
@@ -291,7 +325,7 @@ function LedgerEditDialog({
     if (edit) {
       setPartyName(edit.partyName)
       setWithTaxStr(String(edit.amountWithTax))
-      setTaxRate(TAX_RATES.map(String).includes(String(edit.taxRate)) ? String(edit.taxRate) : '0.13')
+      setTaxRate(String(edit.taxRate))
       setInvoiceDate(formatDisplayDate(edit.invoiceDate, '') || todayYmd())
       setInvoiceNo(edit.invoiceNo || '')
       setSourceNo(edit.sourceNo || '')
@@ -309,8 +343,11 @@ function LedgerEditDialog({
 
   const withTax = round2(Number(withTaxStr) || 0)
   const rate = Number(taxRate) || 0
-  const taxAmount = round2(withTax - withTax / (1 + rate))
-  const noTax = round2(withTax - taxAmount)
+  const rates = edit && !TAX_RATES.includes(edit.taxRate) ? [edit.taxRate, ...TAX_RATES] : TAX_RATES
+  // 原票可能逐行舍入，修改备注或票号时不能重新按整票倒算。
+  const original = edit && rate === edit.taxRate && withTax === edit.amountWithTax ? edit : null
+  const taxAmount = original?.taxAmount ?? round2(withTax - withTax / (1 + rate))
+  const noTax = original?.amountNoTax ?? round2(withTax - taxAmount)
 
   function submit() {
     if (!partyName.trim()) { toast.error(`请填写${invoiceType === 2 ? '客户' : '供应商'}名称`); return }
@@ -325,7 +362,8 @@ function LedgerEditDialog({
       amountWithTax: withTax,
       invoiceDate,
       sourceNo: sourceNo.trim() || null,
-      remark: remark.trim() || null,
+      // 旧服务将 null 解释为沿用原备注，清空原内容需要明确传空串。
+      remark: remark.trim() || (edit?.remark ? '' : null),
       ...(edit ? { revision: edit.revision } : {}),
     }
     if (edit) {
@@ -342,6 +380,7 @@ function LedgerEditDialog({
           <DialogTitle>{edit ? '编辑发票记录' : (invoiceType === 2 ? '手动登记销项发票' : '手动登记进项发票')}</DialogTitle>
         </DialogHeader>
         <div className="fc-form-dialog-body space-y-3 py-1">
+          {!edit && <InvoiceNotice request={request} label="登记发票" onConfirmed={onClose} />}
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div className="space-y-1">
               <Label htmlFor={`${idPrefix}-party`}>{invoiceType === 2 ? '客户名称 *' : '供应商名称 *'}</Label>
@@ -360,7 +399,7 @@ function LedgerEditDialog({
               <Select value={taxRate} onValueChange={setTaxRate}>
                 <SelectTrigger id={`${idPrefix}-rate`} className="h-9"><SelectValue /></SelectTrigger>
                 <SelectContent>
-                  {TAX_RATES.map(r => <SelectItem key={r} value={String(r)}>{(r * 100).toFixed(0)}%</SelectItem>)}
+                  {rates.map(r => <SelectItem key={r} value={String(r)}>{formatRate(r)}</SelectItem>)}
                 </SelectContent>
               </Select>
             </div>
@@ -381,7 +420,7 @@ function LedgerEditDialog({
         <DialogFooter>
           <Button variant="outline" disabled={isPending} onClick={onClose}>取消</Button>
           <Button disabled={isPending || !partyName.trim() || withTax === 0} onClick={submit}>
-            {isPending ? '保存中…' : '保存'}
+            {isPending ? '处理中…' : !edit && request.current ? '核对并按原内容重试' : '保存'}
           </Button>
         </DialogFooter>
       </DialogContent>
@@ -391,6 +430,23 @@ function LedgerEditDialog({
 
 // ─── 主页面：采购/销售发票开票跟踪工作台 ───────────────────────────────────────
 export default function InvoiceTrackingPage() {
+  const qc = useQueryClient()
+  const companyId = useCompanyStore(s => s.companyId)
+  const session = useAuthStore(s => s.sessionGeneration)
+  const endpoint = useSyncExternalStore(subscribeApiClientBaseURL, getApiClientBaseRevision)
+  const userId = useAuthStore(s => s.user?.id)
+  const { can } = usePermission()
+  const canView = can(PERMISSIONS.INVOICE_VIEW)
+  useEffect(() => {
+    if (canView) return
+    qc.removeQueries({ queryKey: ['acct-invoices'] })
+    qc.removeQueries({ queryKey: ['acct-invoice-order-tracking'] })
+  }, [canView, qc])
+  if (!canView) return null
+  return <InvoiceWorkspace key={`${endpoint}:${companyId}:${userId}:${session}:${can(PERMISSIONS.INVOICE_MANAGE)}`} />
+}
+
+function InvoiceWorkspace() {
   const navigate = useNavigate()
   const { can } = usePermission()
   const canManage = can(PERMISSIONS.INVOICE_MANAGE)
@@ -437,7 +493,15 @@ export default function InvoiceTrackingPage() {
       ? { invoiceType: ledgerType, keyword: ledgerKeyword.trim() || undefined, page: 1, pageSize: PAGE_SIZE }
       : { invoiceType: ledgerType, page: 1, pageSize: 1 },
   )
-  const { mutate: changeStatus, isPending: redFlushing } = useChangeInvoiceStatus()
+  const creation = useCreateInvoice(() => {
+    setRegisterOrders([])
+    setSelectedIds([])
+    if (!ledgerEditTarget) setLedgerEditOpen(false)
+  })
+  const statusChange = useChangeInvoiceStatus(() => {
+    if (redFlushTarget?.id === statusChange.current?.invoiceId) setRedFlushTarget(null)
+  })
+  const { mutate: changeStatus, isPending: redFlushing } = statusChange
   const { mutate: deleteInvoice, isPending: deleting } = useDeleteInvoice()
 
   const trackingData = trackingQuery.data
@@ -620,7 +684,7 @@ export default function InvoiceTrackingPage() {
     { key: 'partyName', title: ledgerType === 2 ? '客户' : '供应商', minWidth: 140, render: (_v, r) => <span className="whitespace-normal [overflow-wrap:anywhere]">{r.partyName}</span> },
     { key: 'sourceNo', title: '关联单号', width: 160, render: (_v, r) => <span className="font-mono text-xs">{r.sourceNo || '—'}</span> },
     { key: 'amountWithTax', title: '价税合计', width: 120, align: 'right', render: (_v, r) => <span className="tabular-nums font-medium">¥{amount(r.amountWithTax)}</span> },
-    { key: 'taxRate', title: '税率', width: 72, align: 'right', render: (_v, r) => <span className="tabular-nums">{(r.taxRate * 100).toFixed(0)}%</span> },
+    { key: 'taxRate', title: '税率', width: 72, align: 'right', render: (_v, r) => <span className="tabular-nums">{formatRate(r.taxRate)}</span> },
     { key: 'taxAmount', title: '税额', width: 100, align: 'right', render: (_v, r) => <span className="tabular-nums text-muted-foreground">¥{amount(r.taxAmount)}</span> },
     { key: 'invoiceDate', title: '开票日期', width: 118, render: (_v, r) => <span className="tabular-nums">{formatDisplayDate(r.invoiceDate, '')}</span> },
     { key: 'status', title: '状态', width: 88, render: (_v, r) => {
@@ -677,6 +741,9 @@ export default function InvoiceTrackingPage() {
           </div>
         }
       />
+
+      {!registerOrders.length && !ledgerEditOpen && <InvoiceNotice request={creation} label="登记发票" />}
+      <InvoiceNotice request={statusChange} label="发票状态变更" />
 
       {/* 顶部三视图切换 */}
       <div className="fc-underline-tabs" role="tablist" aria-label="发票视图">
@@ -836,17 +903,19 @@ export default function InvoiceTrackingPage() {
       )}
 
       <QuickRegisterDialog
+        request={creation}
         open={registerOrders.length > 0}
         direction={direction}
         orders={registerOrders}
-        onClose={() => { setRegisterOrders([]); setSelectedIds([]) }}
+        onClose={() => { creation.dismiss(); setRegisterOrders([]); setSelectedIds([]) }}
       />
 
       <LedgerEditDialog
+        request={creation}
         open={ledgerEditOpen}
         invoiceType={ledgerEditTarget ? (ledgerEditTarget.invoiceType as 1 | 2) : ledgerType}
         edit={ledgerEditTarget}
-        onClose={() => { setLedgerEditOpen(false); setLedgerEditTarget(null) }}
+        onClose={() => { creation.dismiss(); setLedgerEditOpen(false); setLedgerEditTarget(null) }}
       />
 
       <ConfirmDialog
@@ -854,12 +923,13 @@ export default function InvoiceTrackingPage() {
         variant="destructive"
         title={`作废/红冲发票「${redFlushTarget?.invoiceNo || `#${redFlushTarget?.id}`}」`}
         description="确认后该发票将标记为已红冲，对应订单的已开/收票金额将自动扣回。"
-        confirmText="确认红冲"
-        loading={redFlushing}
+        confirmText={redFlushTarget && statusChange.current?.invoiceId === redFlushTarget.id ? '核对后按原操作重试' : '确认红冲'}
+        loading={redFlushing || statusChange.check.isPending}
         onConfirm={() => {
           if (!redFlushTarget) return
-          changeStatus({ id: redFlushTarget.id, action: 'redFlush' }, {
+          changeStatus({ id: redFlushTarget.id, invoiceType: redFlushTarget.invoiceType, action: 'redFlush' }, {
             onSuccess: () => { toast.success('已红冲'); setRedFlushTarget(null) },
+            onError: () => setRedFlushTarget(null),
           })
         }}
         onCancel={() => setRedFlushTarget(null)}

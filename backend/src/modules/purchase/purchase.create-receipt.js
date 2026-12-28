@@ -10,6 +10,22 @@ function positiveId(value) {
   return Number.isSafeInteger(id) && id > 0 ? id : null
 }
 
+// 每次重放只处理本次从回执解析出的副本。旧回执无来源时，限仓用户仍能核对建单结果。
+function filterPriceWarnings(data, scopeWarehouseIds) {
+  const sources = data._priceWarningSources
+  delete data._priceWarningSources
+  if (!Array.isArray(scopeWarehouseIds) || data.priceWarnings == null) return
+  const visible = new Set(scopeWarehouseIds.map(Number))
+  const warnings = Array.isArray(data.priceWarnings) ? data.priceWarnings.filter(warning => {
+    const product = positiveId(warning?.productId)
+    const ids = product && sources?.[product]
+    return Array.isArray(ids) && ids.length === positiveId(warning.count) && ids.length <= 3
+      && ids.every(id => visible.has(positiveId(id)))
+  }) : []
+  if (warnings.length) data.priceWarnings = warnings
+  else delete data.priceWarnings
+}
+
 // POST replay uses the original transaction and a current shared read; public
 // receipt lookup stays read-only and does not grant purchase VIEW or write rights.
 async function assertPurchaseCreateResult(db, receipt, scopeWarehouseIds, { lock = false } = {}) {
@@ -18,6 +34,7 @@ async function assertPurchaseCreateResult(db, receipt, scopeWarehouseIds, { lock
   const [[order]] = await db.query('SELECT id,warehouse_id FROM purchase_orders WHERE id=?' + (lock ? ' FOR SHARE' : ''), [id])
   if (positiveId(order?.id) !== id || !positiveId(order?.warehouse_id)) throw invalid()
   assertInScope(scopeWarehouseIds, order.warehouse_id, '采购单')
+  filterPriceWarnings(receipt.data, scopeWarehouseIds)
 }
 
 async function assertPurchaseCreateReceipt(db, receipt, scopeWarehouseIds, context = {}) {

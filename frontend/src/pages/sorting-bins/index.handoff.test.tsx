@@ -58,3 +58,13 @@ test('已有分拣格表单草稿在缓存页接收 A/B 交接时仍保留', asy
   expect(state.pending).toHaveBeenLastCalledWith({ taskId: 91, warehouseId: 8, page: 1, pageSize: 20 })
   expect(state.post).not.toHaveBeenCalled()
 })
+
+test('旧编号保留可查，清楚标明不能分配', async () => {
+  state.view = true
+  state.manage = true
+  state.bins.mockResolvedValue([{ id: 2, warehouseId: 1, status: 1, code: ' A02', warehouseName: '二仓' }])
+  await render('/sorting-bins')
+  expect(host.textContent).toContain('A02')
+  expect(host.textContent).toContain('不可分配')
+  expect(host.textContent).toContain('核对')
+})

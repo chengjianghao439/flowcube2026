@@ -18,6 +18,68 @@ async function createTestFundAccount(companyId, code, name, openingBalance = 100
   )
   return r.insertId
 }
+async function verifyRateRevision(ctx, token, companyId) {
+  async function request(year, body, status, code) {
+    const r = await fetch(`${ctx.baseUrl}/api/hr/social-rates${body ? '' : '?year=' + year}`, {
+      method: body ? 'PUT' : 'GET',
+      headers: { Authorization: `Bearer ${token}`, 'X-Company-Id': String(companyId), 'Content-Type': 'application/json' },
+      body: body && JSON.stringify(body),
+    })
+    const result = await r.json()
+    assert.equal(r.status, status)
+    if (code) assert.equal(result.code, code)
+    return result.data
+  }
+  const read = year => request(year, undefined, 200)
+  const zero = { year: '2031', socialCompanyRate: 0, socialPersonalRate: 0, fundCompanyRate: 0, fundPersonalRate: 0, baseMin: 0, baseMax: 0 }
+  const empty = await read(zero.year)
+  assert.match(empty.revision, /^[0-9a-f]{64}$/)
+  assert.equal(empty.companyId, companyId)
+  assert.equal(empty.id, undefined)
+  const next = { ...zero, year: '2032', socialCompanyRate: 0.1276, baseMax: 23456.78 }
+  const save = (body, status = 200, code) => request(null, body, status, code)
+  const conflict = 'HR_RATE_REVISION_CONFLICT'
+  const legacy = 'HR_RATE_REVISION_REQUIRED'
+  const create = { values: zero, expectedRevision: empty.revision }
+  for (const bad of [{ values: zero }, { ...zero, ...create }, { ...zero, expectedRevision: empty.revision },
+    { ...create, values: { ...zero, fundCompanyRate: 1.1 } }, { ...create, expectedRevision: null }]) {
+    await save(bad, 400)
+  }
+  assert.deepEqual(await read(zero.year), empty)
+  await save({ ...create, values: next }, 409, conflict)
+  const initial = await save(create)
+  assert.ok(initial.id > 0)
+  assert.notEqual(initial.revision, empty.revision)
+  await save(create, 409, conflict)
+  await save(zero, 409, legacy)
+  const first = await save(next)
+  assert.deepEqual(await read(next.year), first)
+  await save({ ...next, baseMax: 0 }, 409, legacy)
+  assert.deepEqual(await read(next.year), first)
+  const change = { expectedRevision: initial.revision, values: { ...zero, fundPersonalRate: 0.0789 } }
+  const saved = await save(change)
+  assert.equal(saved.fundPersonalRate, 0.0789)
+  assert.notEqual(saved.revision, initial.revision)
+  await save({ ...change, values: { ...zero, baseMin: 3200 } }, 409, conflict)
+  assert.deepEqual(await read(zero.year), saved)
+  const year = '2033'
+  const original = await read(year)
+  const big = { ...zero, year, baseMin: '70368744177664.01', baseMax: '99999999999999.99' }
+  const draft = values => ({ expectedRevision: original.revision, values })
+  for (const baseMin of ['-1.00', '0.011', '100000000000000.00', ' ', 'NaN']) {
+    await save(draft({ ...big, baseMin }), 400)
+  }
+  await save(big, 400) // 旧页面只收数值，沿用原校验
+  const created = await save(draft(big))
+  assert.equal(created.baseMinText, big.baseMin)
+  assert.equal(created.baseMaxText, big.baseMax)
+  const updated = await save({ values: { ...big, fundCompanyRate: 0.1234 }, expectedRevision: created.revision })
+  assert.equal(updated.fundCompanyRate, 0.1234)
+  assert.deepEqual(updated, await read(year))
+  const [[row]] = await pool.query('SELECT base_min,base_max FROM hr_social_rates WHERE company_id=? AND year=?', [companyId, year])
+  assert.deepEqual([row.base_min, row.base_max], [big.baseMin, big.baseMax])
+}
+
 async function main() {
   const ctx = await prepareSmokeContext()
   const stamp = Date.now()
@@ -47,6 +109,7 @@ async function main() {
       const httpLine = (await hr.getPayroll(httpPayroll.id, companyId)).lines[0]
       const saved = await request('PATCH', `${httpPayroll.id}/lines/${httpLine.id}`, { gross: 123 }, token, companyId, `hr-http-${stamp}`)
       assert.equal(saved.status, 200); assert.equal((await saved.json()).data.gross, 123)
+      await test('同账套费率区分空年和全零，阻止旧页覆盖、跨年和过时保存', () => verifyRateRevision(ctx, token, companyId))
     })
     await test('未录入工资不能核算，事务不生成个税或汇总', async () => {
       await assert.rejects(hr.calculatePayroll(payroll.id, op, companyId), /录入/)
@@ -58,6 +121,42 @@ async function main() {
       await assert.rejects(hr.updatePayrollLine(payroll.id, line.id, { gross: 100 }, op, companyId + 1), e => e.statusCode === 404)
       for (const gross of [undefined, null, '', '100', -1, 0.001, Infinity, NaN]) await assert.rejects(hr.updatePayrollLine(payroll.id, line.id, { gross }, op, companyId), /工资/)
       await assert.rejects(hr.updatePayrollLine(payroll.id, line.id + 100000, { gross: 1 }, op, companyId), e => e.statusCode === 404)
+    })
+    const batchCompany = await createTestCompany(`PHB${stamp}`, '批量录入工资回归')
+    const batchCid = batchCompany.id
+    createdCompanies.push(batchCid)
+    await hr.createEmployee({ name: '合成员工甲', empNo: `HA${stamp}`, hireDate: '2026-03-01' }, op, batchCid)
+    await hr.createEmployee({ name: '合成员工乙', empNo: `HB${stamp}` }, op, batchCid)
+    await test('员工入职业务日按北京时间回显，不提前至前月，空入职日保留', async () => {
+      const { list } = await hr.listEmployees({ companyId: batchCid })
+      assert.deepEqual(list.map(row => row.hireDate), ['2026-03-01', null])
+    })
+    await test('批量工资只接受本单不重复的明细，错误时整批保持原值，显式零和同值重试可保存', async () => {
+      const cid = batchCid
+      const current = await hr.createPayroll({ period: '202603' }, op, cid)
+      const other = await hr.createPayroll({ period: '202604' }, op, cid)
+      const [a, b] = (await hr.getPayroll(current.id, cid)).lines
+      const another = (await hr.getPayroll(other.id, cid)).lines[0]
+      const batch = rows => hr.batchUpdatePayrollLines(current.id, rows, op, cid)
+      const gross = async () => (await hr.getPayroll(current.id, cid)).lines.map(row => row.gross)
+      const valid = [{ lineId: b.id, gross: 0 }, { lineId: a.id, gross: 9600.25 }]
+      for (let i = 0; i < 2; i++) {
+        assert.deepEqual(await batch(valid), { payrollId: current.id, updated: 2 })
+        assert.deepEqual(await gross(), [9600.25, 0])
+      }
+      for (const wrongId of [line.id, another.id, a.id + 1000000]) {
+        await assert.rejects(batch([{ lineId: a.id, gross: 1 }, { lineId: wrongId, gross: 2 }]), e => e.statusCode === 404)
+        assert.deepEqual(await gross(), [9600.25, 0])
+      }
+      await assert.rejects(batch([{ lineId: a.id, gross: 1 }, { lineId: a.id, gross: 2 }]), e => e.statusCode === 400)
+      for (const amount of [null, '', false, '0', 0.001]) {
+        await assert.rejects(batch([{ lineId: a.id, gross: amount }]), e => e.statusCode === 400)
+      }
+      assert.deepEqual(await gross(), [9600.25, 0])
+      assert.equal((await hr.getPayroll(other.id, cid)).lines[0].gross, null)
+      assert.equal((await hr.getPayroll(payroll.id, companyId)).lines[0].gross, null)
+      await hr.calculatePayroll(current.id, op, cid)
+      await assert.rejects(batch(valid), e => e.statusCode === 409)
     })
     await test('显式零工资可以录入及核算，重复绝对值写入不累加', async () => {
       await hr.updatePayrollLine(payroll.id, line.id, { gross: 0 }, op, companyId)

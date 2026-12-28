@@ -8,6 +8,7 @@ const { assertTaskCanPutaway } = require('./inbound-tasks.status')
 const { lockStatusRow, compareAndSetStatus } = require('../../utils/statusTransition')
 const { assertStatusAction } = require('../../constants/documentStatusRules')
 const { beginResourceOperationRequest, completeOperationRequest } = require('../../utils/operationRequest')
+const { putawayIntent } = require('../warehouse-tasks/warehouse-scan-intent')
 const { settlePurchaseOnAudit } = require('./inbound-tasks.settle')
 const { reduceExpectedBindings } = require('../../utils/expectedStock')
 const { assertInScope } = require('../../utils/warehouseScope')
@@ -119,6 +120,7 @@ async function putaway(taskId, { containerId, locationId, deviatedFromSuggestion
     const requestState = await beginResourceOperationRequest(conn, {
       requestKey,
       action: 'inbound.putaway',
+      intent: putawayIntent({ containerId, locationId, deviatedFromSuggestion, suggestedLocationCode }),
       userId: operator?.userId ?? null,
       resourceType: 'inbound_task',
       resourceId: taskId,
@@ -145,7 +147,7 @@ async function putaway(taskId, { containerId, locationId, deviatedFromSuggestion
     // This path also updates avg_cost: take the product X lock before any
     // policy S/stock/container locks, avoiding concurrent S-to-X upgrades.
     await conn.query('SELECT id FROM product_items WHERE id=? FOR UPDATE',[cRef.product_id])
-    await lockStockDimension(conn, cRef.product_id, cRef.warehouse_id)
+    const stockLock = await lockStockDimension(conn, cRef.product_id, cRef.warehouse_id, { locateExisting: true })
 
     const [[c]] = await conn.query(
       `SELECT c.*, t.task_no, t.purchase_order_id
@@ -156,6 +158,9 @@ async function putaway(taskId, { containerId, locationId, deviatedFromSuggestion
     )
     if (!c) throw new AppError('库存条码不存在', 404)
     assertPutawayOwnership(c, taskId, taskRow.warehouse_id, scopeWarehouseIds)
+    if (Number(c.product_id) !== Number(cRef.product_id)) {
+      throw new AppError('上架商品已变化，请刷新后重试', 409, 'STOCK_DIMENSION_CHANGED')
+    }
     if (Number(c.status) !== CONTAINER_STATUS.PENDING_PUTAWAY) {
       throw new AppError('库存条码须为待上架状态', 400)
     }
@@ -196,7 +201,7 @@ async function putaway(taskId, { containerId, locationId, deviatedFromSuggestion
     )
 
     const qty = Number(c.remaining_qty)
-    const afterQty = await syncStockFromContainers(conn, c.product_id, c.warehouse_id)
+    const afterQty = await syncStockFromContainers(conn, c.product_id, c.warehouse_id, stockLock)
     const beforeQty = afterQty - qty
 
     // 原箱来源贡献同时决定上架明细、预计绑定兑现、入库单价与移动加权成本。

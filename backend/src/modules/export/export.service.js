@@ -7,6 +7,7 @@ const paymentsService = require('../payments/payments.service')
 const receiptsService = require('../payments/payment-receipts.service')
 const statementsService = require('../payments/reconciliation-statements.service')
 const { scopeFilter, transferScopeFilter } = require('../../utils/warehouseScope')
+const { inboundPurchaseFilter, filterInboundPurchaseRows } = require('../inbound-tasks/inbound-purchase-visibility')
 const agingService = require('../payments/payment-aging.service')
 const creditOverridesService = require('../credit-overrides/credit-overrides.service')
 const logisticsService = require('../logistics/logistics.service')
@@ -81,12 +82,28 @@ async function getPurchaseExportPayload(query) {
   })
 }
 
+function saleExportRows(rows) {
+  const { viewFrozenAmounts } = require('../sale/sale.frozen-amounts')
+  const { moneyUnits, moneyText } = require('../../utils/decimalMoney')
+  const { cashNumber, roundCashCents } = require('../../utils/cashMoney')
+  return rows.map(({ discount_amount, _frozenAmount, ...columns }) => {
+    const { frozenNetAmount } = viewFrozenAmounts({ _frozenAmount })
+    if (frozenNetAmount != null) return { ...columns, net_amount: frozenNetAmount }
+    // 旧单可能保存四位金额，只对新增展示列在相减后一次取分，不修改原金额或账款。
+    const units = moneyUnits(columns.total_amount) - moneyUnits(discount_amount ?? 0)
+    return { ...columns, net_amount: units > 0n ? cashNumber(roundCashCents(moneyText(units))) : 0 }
+  })
+}
+
 async function getSaleExportPayload(query) {
   const { startDate, endDate, status, productId, keyword, customerId, warehouseId, remark, operatorId, scopeWarehouseIds } = query
+  const { frozenAmountJoin, frozenAmountColumns } = require('../sale/sale.frozen-amounts')
+  const { pendingWhere, orderSql } = require('../sale/sale.list-order').saleListOrder(query.focus, 'o')
   let sql = `SELECT o.order_no,o.customer_name,o.warehouse_name,
     CASE o.status WHEN 1 THEN '草稿' WHEN 2 THEN '已占库' WHEN 3 THEN '执行中' WHEN 4 THEN '已出库' WHEN 5 THEN '已取消' WHEN 6 THEN '部分占库' END AS status_name,
-    o.total_amount,o.sale_date,o.operator_name,DATE_FORMAT(o.created_at,'%Y-%m-%d %H:%i') AS created_at,o.remark
-    FROM sale_orders o WHERE o.deleted_at IS NULL`
+    o.total_amount,o.sale_date,o.operator_name,DATE_FORMAT(o.created_at,'%Y-%m-%d %H:%i') AS created_at,o.remark,
+    o.discount_amount,${frozenAmountColumns('o')}
+    FROM sale_orders o ${frozenAmountJoin('o')} WHERE o.deleted_at IS NULL`
   const params = []
   const sc = scopeFilter(scopeWarehouseIds, 'o.warehouse_id')
   sql += sc.sql
@@ -95,10 +112,11 @@ async function getSaleExportPayload(query) {
     sql += ' AND NOT EXISTS (SELECT 1 FROM sale_order_items si WHERE si.order_id=o.id AND si.warehouse_id NOT IN (?))'
     params.push(scopeWarehouseIds)
   }
-  if (query.focus === 'pending') sql += ' AND (o.status IN (1,2,3,6) OR EXISTS (SELECT 1 FROM warehouse_tasks wt WHERE wt.sale_order_id=o.id AND wt.deleted_at IS NULL AND (wt.cancel_requested_at IS NOT NULL OR wt.adjustment_requested_at IS NOT NULL)))'
+  sql += pendingWhere
   if (keyword) {
-    sql += ' AND o.order_no LIKE ?'
-    params.push(`%${keyword}%`)
+    const like = `%${keyword}%`
+    sql += ' AND (o.order_no LIKE ? OR o.customer_name LIKE ?)'
+    params.push(like, like)
   }
   if (remark) { sql += ' AND o.remark LIKE ?'; params.push(`%${remark}%`) }
   if (Number(operatorId)) { sql += ' AND o.operator_id = ?'; params.push(Number(operatorId)) }
@@ -111,8 +129,9 @@ async function getSaleExportPayload(query) {
   if (warehouseId) { sql += ' AND o.warehouse_id=?'; params.push(+warehouseId) }
   if (startDate) { sql += ' AND o.created_at >= ?'; params.push(`${startDate} 00:00:00`) }
   if (endDate) { sql += ' AND o.created_at < DATE_ADD(?, INTERVAL 1 DAY)'; params.push(endDate) }
-  sql += ' ORDER BY o.created_at DESC LIMIT 10001'
+  sql += ` ORDER BY ${orderSql} LIMIT 10001`
   const [rows] = await pool.query(sql, params)
+  assertExportLimit(rows.length)
   return buildExportPayload({
     filenamePrefix: '销售单列表',
     sheetName: '销售单',
@@ -126,8 +145,9 @@ async function getSaleExportPayload(query) {
       { header: '经办人', key: 'operator_name', width: 12 },
       { header: '创建时间', key: 'created_at', width: 20 },
       { header: '备注', key: 'remark', width: 24 },
+      { header: '折后金额', key: 'net_amount', width: 14 },
     ],
-    rows,
+    rows: saleExportRows(rows),
   })
 }
 
@@ -197,6 +217,7 @@ async function getInboundTasksExportPayload(query) {
   const { keyword, status, productId, warehouseId, operatorId, startDate, endDate, remark, supplierId, scopeWarehouseIds } = query
   let sql = `SELECT
     t.task_no,
+    t.purchase_order_id,
     t.purchase_order_no,
     t.supplier_name,
     t.warehouse_name,
@@ -210,14 +231,9 @@ async function getInboundTasksExportPayload(query) {
   const sc = scopeFilter(scopeWarehouseIds, 't.warehouse_id')
   sql += sc.sql
   params.push(...sc.params)
-  if (keyword) {
-    sql += ' AND (t.task_no LIKE ? OR t.purchase_order_no LIKE ?)'
-    params.push(`%${keyword}%`, `%${keyword}%`)
-  }
-  if (supplierId) {
-    sql += ' AND EXISTS (SELECT 1 FROM inbound_task_items iti JOIN purchase_orders po ON po.id = iti.purchase_order_id WHERE iti.task_id = t.id AND po.supplier_id = ?)'
-    params.push(+supplierId)
-  }
+  const purchase = inboundPurchaseFilter({ keyword, supplierId, scopeWarehouseIds })
+  if (purchase.conds.length) sql += ' AND ' + purchase.conds.join(' AND ')
+  params.push(...purchase.params)
   if (remark) { sql += ' AND t.remark LIKE ?'; params.push(`%${remark}%`) }
   if (status) { sql += ' AND t.status=?'; params.push(+status) }
   if (productId) {
@@ -230,6 +246,7 @@ async function getInboundTasksExportPayload(query) {
   if (endDate) { sql += ' AND t.created_at<DATE_ADD(?, INTERVAL 1 DAY)'; params.push(endDate) }
   sql += ' ORDER BY t.created_at DESC LIMIT 10001'
   const [rows] = await pool.query(sql, params)
+  if (rows.length > EXPORT_MAX_ROWS) assertExportLimit(rows.length)
   return buildExportPayload({
     filenamePrefix: '收货订单',
     sheetName: '收货订单',
@@ -243,7 +260,7 @@ async function getInboundTasksExportPayload(query) {
       { header: '创建时间', key: 'created_at', width: 20 },
       { header: '备注', key: 'remark', width: 24 },
     ],
-    rows,
+    rows: await filterInboundPurchaseRows(pool, scopeWarehouseIds, rows),
   })
 }
 
@@ -625,7 +642,7 @@ async function getStatementsExportPayload(query) {
  * 返回 meta/items 交给 exportStatementXlsx 渲染，不走通用的「列+行」表格。
  */
 async function getStatementDetailExportPayload(id) {
-  const st = await statementsService.findById(id)
+  const st = await statementsService.findById(id, { forExport: true })
   const isPayable = Number(st.type) === 1
   return {
     meta: {

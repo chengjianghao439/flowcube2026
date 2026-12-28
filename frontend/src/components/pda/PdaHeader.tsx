@@ -58,6 +58,7 @@ export default function PdaHeader({
             <button
               type="button"
               onClick={onBack}
+              aria-label={backLabel}
               className="-ml-1.5 flex min-h-11 min-w-11 items-center gap-0.5 rounded-lg pl-1 pr-2 text-sm font-medium text-muted-foreground hover:text-foreground active:bg-muted/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring transition-colors motion-reduce:transition-none whitespace-nowrap"
             >
               <ChevronLeft className="h-4 w-4 shrink-0" aria-hidden="true" />

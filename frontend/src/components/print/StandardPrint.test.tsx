@@ -6,7 +6,8 @@ import { fileURLToPath } from 'node:url'
 import { dirname, resolve } from 'node:path'
 import { createRoot } from 'react-dom/client'
 import { expect, test, vi } from 'vitest'
-import { mapReturnOrderToPrint, mapInboundTaskToPrint, mapPurchaseOrderToPrint } from '@/lib/orderPrintData'
+import type { SaleOrder } from '@/types/sale'
+import { mapSaleOrderToPrint, mapReturnOrderToPrint, mapInboundTaskToPrint, mapPurchaseOrderToPrint } from '@/lib/orderPrintData'
 import { resolveLayout } from '@/lib/labelGeometry'
 import type { PurchaseOrder } from '@/types/purchase'
 import { defaultPreviewElements } from '@/lib/printTemplatePreview'
@@ -256,4 +257,18 @@ test('销售退货打印沿用详情的预计和实际净冲减口径，历史�
   const done = mapReturnOrderToPrint({ ...order, totalAmount: 0.01, amountBasis: 'executed_net', status: 3, cashPolicy: 'cash-cents-v1', moneyPrecision: 2 })
   expect(done.data.totalAmount).toBe('¥0.01')
   expect(page(3, done.data).textContent).toContain('实际净冲减')
+})
+
+test('分批调量的标准销售单区分原折扣与成交净额，保留自定义标签和模板', () => {
+  const data = mapSaleOrderToPrint({ totalAmount: 180, discountAmount: 3, frozenNetAmount: 177.30,
+    shippedNetAmount: 118.20, unshippedNetAmount: 59.10, items: [] } as unknown as SaleOrder).data
+  const before = JSON.stringify(PRINT_DEFAULTS[1])
+  const sale = page(1, data)
+  for (const part of ['商品金额', '¥180.00', '原折扣', '¥3.00', '成交净额', '¥177.30']) {
+    expect(sale.textContent).toContain(part)
+  }
+  expect(sale.textContent).not.toContain('¥177.00')
+  const custom = PRINT_DEFAULTS[1].map(el => el.fieldKey === 'netAmount' ? { ...el, label: '双方确认净额' } : el)
+  expect(page(1, data, custom).textContent).toContain('双方确认净额')
+  expect(JSON.stringify(PRINT_DEFAULTS[1])).toBe(before)
 })

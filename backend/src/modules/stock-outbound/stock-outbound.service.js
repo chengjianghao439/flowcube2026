@@ -7,6 +7,7 @@ const { scopeFilter, assertInScope } = require('../../utils/warehouseScope')
 const { normalizePagination } = require('../../utils/pagination')
 const { lockStatusRow, compareAndSetStatus } = require('../../utils/statusTransition')
 const { beginCreationOperationRequest, beginResourceOperationRequest, completeOperationRequest } = require('../../utils/operationRequest')
+const { outboundScanIntent } = require('../warehouse-tasks/outbound-scan-intent')
 const { MOVE_TYPE, writeInventoryLog } = require('../../engine/inventoryEngine')
 const { deductFromSpecificContainers, getStockProjection, lockStockDimension, SOURCE_TYPE } = require('../../engine/containerEngine')
 
@@ -367,6 +368,7 @@ async function executeByPda(id, { scans, operator, requestKey, scopeWarehouseIds
       userId: operator?.userId ?? null,
       resourceType: 'stock_outbound_order',
       resourceId: id,
+      intent: outboundScanIntent(scans),
     })
     if (requestState.replay) {
       await conn.commit()

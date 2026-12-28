@@ -2,6 +2,7 @@ const { pool } = require('../../config/db')
 const AppError = require('../../utils/AppError')
 const { assertSqlIdentifier, assertSqlColumnList } = require('../../utils/sqlIdentifier')
 const { PRODUCT_SEARCH_FIELDS, productSearch } = require('../products/productSearch')
+const { filterInboundPurchaseRows } = require('../inbound-tasks/inbound-purchase-visibility')
 
 /**
  * 全局搜索（跨单据 + 基础资料）。
@@ -92,6 +93,9 @@ async function searchGlobal(rawQuery, scopeWarehouseIds = null, options = {}) {
     if (ent.type === 'invoice') {
       conds.push('company_id = ?')
       params.push(Number.isSafeInteger(Number(companyId)) && Number(companyId) > 0 ? Number(companyId) : 1)
+      const scope = require('../accounting/accounting.invoice-scope').invoiceVisibility(scopeWarehouseIds)
+      conds.push(scope.sql)
+      params.push(...scope.params)
     }
     if (Array.isArray(scopeWarehouseIds) && ['sale', 'refund', 'creditOverride'].includes(ent.type)) {
       if (!scopeWarehouseIds.length) conds.push('1=0')
@@ -108,6 +112,7 @@ async function searchGlobal(rawQuery, scopeWarehouseIds = null, options = {}) {
     const fields = DETAIL_FIELDS[ent.type]
     const master = MASTER_TYPES.has(ent.type)
     const columns = [...new Set([...fields.map(([field]) => field), ...(master ? ['name'] : [])])]
+    if (ent.type === 'inbound') columns.push('purchase_order_id')
     // 表名/列名全部来自本文件的 ENTITIES / DETAIL_FIELDS 常量注册表；校验是为了
     // 万一将来注册表改由配置或外部数据生成时仍然拦住注入（2026-09-18 收口）。
     assertSqlIdentifier(ent.table, 'ent.table')
@@ -118,7 +123,8 @@ async function searchGlobal(rawQuery, scopeWarehouseIds = null, options = {}) {
       `SELECT id, ${ent.noField} AS no_val, ${ent.subtitleField} AS subtitle, ${columns.join(', ')}${search?.select || ''}
        FROM ${ent.table} WHERE ${conds.join(' AND ')} ORDER BY id DESC LIMIT ${PAGE_SIZE + 1}`, [...(search?.selectParams || []), ...params],
     )
-    const visible = rows.slice(0, PAGE_SIZE)
+    const page = rows.slice(0, PAGE_SIZE)
+    const visible = ent.type === 'inbound' ? await filterInboundPurchaseRows(pool, scopeWarehouseIds, page) : page
     return {
       type: ent.type,
       cursor: rows.length > PAGE_SIZE ? Number(visible[visible.length - 1].id) : null,

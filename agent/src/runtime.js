@@ -4,9 +4,10 @@ import { registry } from './tools.js';
 import { createMemorySessionStore } from './store.js';
 import { isModelConfigured, streamModelCompletion, callFastModel } from './llm.js';
 import { runAgentLoop, loadAllMessagesSince } from './loop.js';
-import { approveProposal, rejectProposal, recoverProposal } from './policy.js';
+import { approveProposal, rejectProposal, recoverProposal, isAwaitingResult, verificationMatches } from './policy.js';
 import {
   evaluateProposalLiveAccess,
+  isWarehouseScopeSnapshotCovered,
   sanitizeProposalWithLiveAccess,
   sanitizeSessionForLiveAccessAsync,
   stripSessionSummaryForOverview,
@@ -14,6 +15,7 @@ import {
 export { FlowClient, FlowError } from './flow.js';
 
 const failure = (status, code, message) => Object.assign(new Error(message), { status, code });
+const discardEvent = () => {};
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export function buildHealth() {
@@ -34,143 +36,286 @@ export function createAgentRuntime({
   llmCall = streamModelCompletion,
   fastLlmCall = callFastModel,
 } = {}) {
-  const activeRuns = new Set(); // 防止同一会话并发双跑
+  // 同一次员工输入的全部续跑共享消息编号。服务失联后允许新输入接手，
+  // 每次写入时仍在同一把短锁内核实归属，迟到的旧进程不能替新一轮收尾。
+  async function runClaimed({ session, input, actor, client, emit, signal, approval, rejected = [] }) {
+    const scoped = Object.create(store);
+    let settled = false;
+    let renewing = false;
+    const assertCurrentInput = id => {
+      if (id !== input.id) {
+        settled = true;
+        throw failure(409, 'SESSION_RUN_SUPERSEDED', '会话已有新的处理进度，请刷新查看。');
+      }
+    };
+    const write = (apply, backgroundTitle = false) => store.withSessionRunLock(session.id, actor.id, async (locked, state) => {
+      const closed = settled || state.status !== 'running';
+      const current = backgroundTitle || !closed ? await locked.getLatestUserMessage(session.id, actor.id) : null;
+      assertCurrentInput(current?.id);
+      return apply(locked);
+    });
+    scoped.appendMessage = (id, userId, msg) => write(locked => locked.appendMessage(id, userId, msg));
+    scoped.createProposal = data => write(locked => locked.createProposal(data));
+    scoped.updateSession = async (id, userId, patch) => {
+      const backgroundTitle = settled && patch.title !== undefined
+        && Object.keys(patch).every(key => ['title', 'addInputTokens', 'addOutputTokens'].includes(key));
+      const saved = await write(locked => locked.updateSession(id, userId, patch), backgroundTitle);
+      if (patch.status && patch.status !== 'running') settled = true;
+      return saved;
+    };
+    // 五分钟是失联恢复窗口，不限制长任务时长。续期不跨调用持有连接。
+    const timer = setInterval(async () => {
+      if (settled || renewing) return;
+      renewing = true;
+      try {
+        await scoped.updateSession(session.id, actor.id, { status: 'running' });
+      } catch (err) {
+        if (err?.code === 'SESSION_RUN_SUPERSEDED' || err?.code === 'SESSION_NOT_FOUND') clearInterval(timer);
+        // 短暂断线允许恢复，下一次写入仍须重新核对归属。
+      } finally {
+        renewing = false;
+      }
+    }, 60_000);
+    timer.unref?.();
+    try {
+      for (const p of rejected) {
+        emit('proposal_updated', { proposal: sanitizeProposalWithLiveAccess(actor, p, toolRegistry), status: 'rejected' });
+      }
+      return await runAgentLoop({
+        store: scoped, client, actor, session, registry: toolRegistry, assertCurrentInput,
+        triggerText: String(input.content || '').trim(), approval, llmCall, fastLlmCall, emit, signal,
+      });
+    } finally {
+      clearInterval(timer);
+      if (!settled) await scoped.updateSession(session.id, actor.id, { status: 'idle' }).catch(() => {});
+    }
+  }
 
   async function runTurn({ sessionId, message, activeContext, actor, client, emit, signal }) {
     const text = String(message || '').trim();
     if (!text || text.length > 8000) throw failure(400, 'INVALID_MESSAGE', '请输入 1 至 8000 字的目标或问题');
+    if (sessionId && !UUID_RE.test(sessionId)) throw failure(400, 'INVALID_SESSION_ID', '会话编号格式无效');
+    const id = sessionId || (await store.createSession({ userId: actor.id, activeContext: activeContext || null })).id;
 
-    let session = null;
-    if (sessionId) {
-      if (!UUID_RE.test(sessionId)) throw failure(400, 'INVALID_SESSION_ID', '会话编号格式无效');
-      session = await store.getSession(sessionId, actor.id);
-      if (!session) throw failure(404, 'SESSION_NOT_FOUND', '会话不存在或无权访问');
-    } else {
-      session = await store.createSession({ userId: actor.id, activeContext: activeContext || null });
-    }
-
-    const runKey = `${actor.id}:${session.id}`;
-    if (activeRuns.has(runKey)) {
-      throw failure(409, 'SESSION_BUSY', '当前会话上一轮仍在处理中，请稍候');
-    }
-    activeRuns.add(runKey);
-    try {
-      if (activeContext !== undefined) {
-        session = await store.updateSession(session.id, actor.id, { activeContext });
+    const claim = await store.withSessionRunLock(id, actor.id, async (locked, state) => {
+      if (state.status === 'running' && (!Number.isFinite(state.quietSeconds) || state.quietSeconds < 300)) {
+        throw failure(409, 'SESSION_BUSY', '当前会话上一轮仍在处理中，请稍候');
       }
-      // 如果会话有挂起的 pending_confirm 提案而用户改口继续发消息，自动把未确认提案标为已取消并告知模型
-      const existingProposals = await store.listSessionProposals(session.id, actor.id);
-      for (const p of existingProposals) {
-        if (p.status === 'pending_confirm') {
-          await rejectProposal({ store, actor, proposalId: p.id, reason: '用户发起了新的补充或修改说明' });
-          if (p.toolCallId) {
-            await store.appendMessage(session.id, actor.id, {
-              role: 'tool',
-              toolCallId: p.toolCallId,
-              toolName: p.toolName,
-              content: JSON.stringify({
-                ok: false,
-                status: 'rejected_by_new_input',
-                note: '员工未直接确认该提案，而是发出了新的指令或修改意见，请结合下一条用户消息重新规划。',
-              }),
-              metadata: { proposalId: p.id, toolName: p.toolName, warehouseIds: p.warehouseIdsSnapshot || [] },
-            });
-          }
+      // 旧卡取消、工具回执和员工新指令顺序入库。未受理的输入不改变会话或卡片。
+      const rejected = [];
+      const pending = await locked.listSessionProposals(id, actor.id, { pendingOnly: true });
+      for (const p of pending) {
+        if (p.status !== 'pending_confirm') continue;
+        rejected.push(await rejectProposal({ store: locked, actor, proposalId: p.id, reason: '用户发起了新的补充或修改说明' }));
+        if (p.toolCallId) {
+          await locked.appendMessage(id, actor.id, {
+            role: 'tool',
+            toolCallId: p.toolCallId,
+            toolName: p.toolName,
+            content: JSON.stringify({
+              ok: false,
+              status: 'rejected_by_new_input',
+              note: '员工未直接确认该提案，而是发出了新的指令或修改意见，请结合下一条用户消息重新规划。',
+            }),
+            metadata: { proposalId: p.id, toolName: p.toolName, warehouseIds: p.warehouseIdsSnapshot || [] },
+          });
         }
       }
-
-      await store.appendMessage(session.id, actor.id, {
-        role: 'user',
-        content: text,
-        metadata: activeContext ? { activeContext } : null,
+      const input = await locked.appendMessage(id, actor.id, {
+        role: 'user', content: text, metadata: activeContext ? { activeContext } : null,
       });
+      const session = await locked.updateSession(id, actor.id, { status: 'running', activeContext });
+      return { session, input, rejected };
+    });
+    return runClaimed({ ...claim, actor, client, emit, signal });
+  }
 
-      return await runAgentLoop({
-        store,
-        client,
-        actor,
-        session,
-        registry: toolRegistry,
-        triggerText: text,
-        llmCall,
-        fastLlmCall,
-        emit,
-        signal,
+  // 即使关闭模型续跑或客户端已经断开，确定的工具结果仍须写回。存储层在会话锁内去重。
+  async function recordOutcome({ proposal, status, recovered = false, alreadyDone = false }, actor) {
+    if (!['succeeded', 'failed', 'rejected'].includes(status) || !proposal?.sessionId) return false;
+    if (!proposal.toolCallId) return false;
+    const payload = status === 'succeeded'
+      ? { ok: true, status, result: proposal.result, verification: sanitizeProposalWithLiveAccess(actor, proposal, toolRegistry).verification }
+      : status === 'rejected'
+        ? { ok: false, status, reason: proposal.error?.message || '员工取消了该项写入操作' }
+        : { ok: false, status, error: proposal.error };
+    const appended = await store.appendMessage(proposal.sessionId, actor.id, {
+      role: 'tool',
+      toolCallId: proposal.toolCallId,
+      toolName: proposal.toolName,
+      content: JSON.stringify({ ...payload, ...(recovered ? { recovered: true } : {}) }),
+      metadata: {
+        proposalId: proposal.id, toolName: proposal.toolName, warehouseIds: proposal.warehouseIdsSnapshot || [],
+        ...(recovered ? { recovered: true } : {}),
+      },
+    });
+    // 重放可能先补齐缺失的工具回执，但不能代替首次确认结束或领取续跑。
+    // 真正确认成功或失败的请求仍可竞争同一轮续跑，由会话行锁保证最多一次。
+    return !alreadyDone && (Boolean(appended) || status !== 'rejected');
+  }
+
+  async function finishOutcomes({ proposal, resume, actor, client, emit, signal }) {
+    if (!proposal?.sessionId) return null;
+    const id = proposal.sessionId;
+    try {
+      const claim = await store.withSessionRunLock(id, actor.id, async (locked, state) => {
+        if (state.status !== 'awaiting_approval') return null;
+        const cards = await locked.listSessionProposals(id, actor.id);
+        if (cards.some(p => p.status === 'pending_confirm' || isAwaitingResult(p))) return null;
+        const input = await locked.getLatestUserMessage(id, actor.id);
+        // 旧卡延迟回执不能重启已结束的轮次，也不能领走新一轮的续跑机会。
+        if (proposal.messageId != null && (input?.id > proposal.messageId || cards.some(p => p.messageId > proposal.messageId))) return null;
+        const siblings = cards.filter(p => proposal.messageId == null ? p.id === proposal.id : p.messageId === proposal.messageId);
+        if (!input || !resume || signal?.aborted || !isModelConfigured()
+          || siblings.some(p => !evaluateProposalLiveAccess(actor, p, toolRegistry).allowed
+            || (p.status === 'succeeded' && !verificationMatches(p, toolRegistry.get(p.toolName))))) {
+          await locked.updateSession(id, actor.id, { status: 'idle' });
+          return null;
+        }
+        const session = await locked.updateSession(id, actor.id, { status: 'running' });
+        return { session, input, approval: { messageId: proposal.messageId, statuses: siblings.map(p => p.status) } };
       });
-    } finally {
-      activeRuns.delete(runKey);
-    }
-  }
-
-  async function hasSiblingPendingProposals(proposal, actorId) {
-    if (!proposal?.sessionId) return false;
-    const all = await store.listSessionProposals(proposal.sessionId, actorId);
-    return all.some(p => p.id !== proposal.id && p.status === 'pending_confirm' && (proposal.messageId == null || p.messageId === proposal.messageId));
-  }
-
-  async function hasRecordedToolMessage(sessionId, actorId, toolCallId) {
-    if (!sessionId || !toolCallId) return false;
-    const recent = await store.listMessages(sessionId, actorId, { limit: 120 });
-    return recent.some(m => m.role === 'tool' && m.toolCallId === toolCallId);
-  }
-
-  async function findLatestUserTriggerText(sessionId, actorId) {
-    if (!sessionId) return '';
-    const recent = await store.listMessages(sessionId, actorId, { limit: 40 });
-    for (let i = recent.length - 1; i >= 0; i -= 1) {
-      if (recent[i]?.role === 'user' && String(recent[i].content || '').trim()) {
-        return String(recent[i].content).trim();
-      }
-    }
-    return '';
-  }
-
-  async function continueAfterProposal({ proposal, outcomePayload, hasSucceededWrite, actor, client, emit, signal }) {
-    const session = await store.getSession(proposal.sessionId, actor.id);
-    if (!session) return null;
-    if (proposal.toolCallId) {
-      const alreadyLogged = await hasRecordedToolMessage(session.id, actor.id, proposal.toolCallId);
-      if (alreadyLogged) return null;
-      await store.appendMessage(session.id, actor.id, {
-        role: 'tool',
-        toolCallId: proposal.toolCallId,
-        toolName: proposal.toolName,
-        content: JSON.stringify(outcomePayload),
-        metadata: { proposalId: proposal.id, toolName: proposal.toolName, warehouseIds: proposal.warehouseIdsSnapshot || [] },
+      if (!claim) return null;
+      return await runClaimed({
+        ...claim, actor, client, signal,
+        // SSE 的最终 done 由外层控制器发出，保留 proposal / results 及 continued。
+        emit(event, payload) { if (event !== 'done') emit(event, payload); },
       });
-    }
-    // 同批次仍有其他待确认提案时，先等待全部确认/取消后再统一唤醒续跑
-    if (await hasSiblingPendingProposals(proposal, actor.id)) {
+    } catch {
+      // 业务结果独立存储；自动续跑失败不得掩盖已经返回的真实结果。
       return null;
     }
-    const runKey = `${actor.id}:${session.id}`;
-    if (activeRuns.has(runKey)) return null;
-    activeRuns.add(runKey);
-    try {
-      const triggerText = await findLatestUserTriggerText(session.id, actor.id);
-      return await runAgentLoop({
-        store,
-        client,
-        actor,
-        session,
-        registry: toolRegistry,
-        triggerText,
-        hasSucceededWrite,
-        llmCall,
-        fastLlmCall,
-        emit,
-        signal,
+  }
+
+  function visibleOutcome({ proposal, status }, actor) {
+    const card = sanitizeProposalWithLiveAccess(actor, proposal, toolRegistry);
+    if (card.redacted && (status === 'succeeded' || isAwaitingResult(proposal))) {
+      card.preview.alerts.push({
+        severity: 'warning',
+        title: status === 'succeeded' ? '原操作已完成，请勿重复办理' : '原操作结果待核对，请勿重复办理',
+        detail: '权限恢复后请通过原确认卡核对结果。',
       });
-    } finally {
-      activeRuns.delete(runKey);
     }
+    return { status, proposal: card, error: card.error || null };
+  }
+
+  // 单卡和批次共用同一收尾顺序。原始回执先落库，前端更新帧和最终响应分别按当时授权生成。
+  async function handleDecisions({ action, items, deferred, body, actor, client, emit, signal, refreshActor }) {
+    const batch = Boolean(deferred);
+    const outcomes = [];
+    let current = actor;
+    let lastProposal = null;
+    let resume = false;
+    try {
+      for (const item of items) {
+        if (batch && (signal?.aborted || client.signal?.aborted)) break;
+        const params = {
+          store, client, actor: current, proposalId: item.proposalId, revision: item.revision,
+          registry: toolRegistry, signal, refreshActor,
+        };
+        let outcome;
+        try {
+          if (action === 'reject') {
+            const proposal = await rejectProposal({ store, actor, proposalId: item.proposalId, reason: body?.reason || '' });
+            outcome = { status: 'rejected', proposal };
+          } else if (action === 'recover') {
+            outcome = await recoverProposal(params);
+          } else {
+            // 未显示重复提醒的旧客户端保留后续重复卡，不代替员工决定是否另做一笔。
+            outcome = deferred?.has(item.proposalId)
+              ? { status: 'pending_confirm', proposal: deferred.get(item.proposalId) }
+              : await approveProposal(params);
+          }
+        } catch (err) {
+          if (!batch || err?.code !== 'ORIGINAL_RESULT_PENDING') throw err;
+          const pending = await store.getProposal(item.proposalId, actor.id);
+          if (pending?.status !== 'pending_confirm') throw err;
+          outcome = { status: pending.status, proposal: { ...pending, error: { code: err.code, message: err.message } } };
+        }
+        outcomes.push(outcome);
+        const recorded = await recordOutcome(outcome, actor);
+        if (recorded || (!batch && !outcome.proposal.toolCallId)) {
+          lastProposal = outcome.proposal;
+          resume = action !== 'recover' && recorded && body?.resume !== false && isModelConfigured() && !signal?.aborted;
+        }
+        if (item === items.at(-1) && !resume) {
+          // 原卡回查和不续跑的最后一张卡在会话收尾后复核一次即可。
+          await finishOutcomes({ proposal: lastProposal, resume: false, actor, client, emit, signal });
+          lastProposal = null;
+        }
+        if (refreshActor) current = await refreshActor();
+        const { proposal, status } = visibleOutcome(outcome, current);
+        emit('proposal_updated', { proposal, status });
+      }
+    } catch (error) {
+      // 已写回的结果不能因会话失效、后续卡被拒或授权查询失败而丢失，也不能再交给模型续跑。
+      await finishOutcomes({ proposal: lastProposal, resume: false, actor, client, emit, signal });
+      if (refreshActor && error?.proposal) {
+        // 版本冲突等异常附卡没有原始参数，必须回到本人原卡裁决。
+        const raw = await store.getProposal(error.proposal.id, actor.id);
+        const latest = await refreshActor();
+        if (!raw || !evaluateProposalLiveAccess(latest, raw, toolRegistry).allowed) delete error.proposal;
+      }
+      throw error;
+    }
+
+    // 续跑文字可能引用客户、单号等明细。仅审批后的续跑暂存这些帧，普通对话的增量推送保持原样。
+    const frames = [];
+    let continued = null;
+    if (lastProposal) {
+      continued = await finishOutcomes({
+        proposal: lastProposal, resume, actor: current, client, signal,
+        emit: refreshActor && emit !== discardEvent ? (name, data) => frames.push([name, data]) : emit,
+      });
+      if (refreshActor) {
+        const latest = await refreshActor();
+        const covered = latest.isSuper || (!current.isSuper
+          && current.permissions.every(code => latest.permissions.includes(code))
+          && isWarehouseScopeSnapshotCovered(latest, current.warehouseIds ?? 'ALL'));
+        if (!covered) continued = null;
+        else for (const [name, data] of frames) emit(name, data);
+        current = latest;
+      }
+    }
+    const results = outcomes.map(outcome => visibleOutcome(outcome, current));
+    if (batch) return { results, continued };
+    if (action === 'recover') return { ...results[0], recovered: outcomes[0].recovered };
+    return { ...results[0], continued };
+  }
+
+  async function validateBatch(items, actor) {
+    const seen = new Set();
+    const deferred = new Map();
+    let sessionId;
+    for (const item of items) {
+      const id = String(item?.proposalId || '');
+      if (!UUID_RE.test(id)) throw failure(400, 'INVALID_PROPOSAL_ID', '提案编号格式无效');
+      if (seen.has(id)) throw failure(400, 'INVALID_BATCH', '同一张确认卡只能提交一次');
+      seen.add(id);
+      const proposal = await store.getProposal(id, actor.id);
+      if (!proposal) throw failure(404, 'PROPOSAL_NOT_FOUND', '待确认操作不存在或无权访问');
+      const access = evaluateProposalLiveAccess(actor, proposal, toolRegistry);
+      if (!access.allowed) throw failure(403, access.code, access.message);
+      if (sessionId && sessionId !== proposal.sessionId) throw failure(400, 'INVALID_BATCH', '只能批量确认同一对话内的操作');
+      sessionId = proposal.sessionId;
+      if (proposal.status === 'pending_confirm' && Number(item.revision) !== Number(proposal.revision)) {
+        throw failure(409, 'PREVIEW_REVISION_CONFLICT', '预览已更新，请核对最新版本后再确认');
+      }
+      if (proposal.status === 'pending_confirm' && proposal.preview?.similarInBatch && item.acknowledgeRepeat !== true) {
+        deferred.set(id, proposal);
+      }
+      if (['rejected', 'failed'].includes(proposal.status) && !isAwaitingResult(proposal)) {
+        throw failure(409, 'PROPOSAL_ALREADY_CLOSED', '请选择仍待确认的操作');
+      }
+    }
+    return deferred;
   }
 
   return {
     store,
     registry: toolRegistry,
 
-    async dispatch({ method, pathname, query = {}, body = {}, actor, client, emit = () => {}, signal }) {
+    async dispatch({ method, pathname, query = {}, body = {}, actor, client, emit = discardEvent, signal, refreshActor }) {
       if (!actor?.id || !actor?.username) throw failure(401, 'AUTH_REQUIRED', '请先登录极序 Flow');
 
       if (method === 'GET' && pathname === '/health') {
@@ -231,7 +376,7 @@ export function createAgentRuntime({
           const session = await store.getSession(sid, actor.id);
           if (!session) throw failure(404, 'SESSION_NOT_FOUND', '会话不存在或无权访问');
           const [messages, proposals] = await Promise.all([
-            loadAllMessagesSince(store, sid, actor.id, 0),
+            loadAllMessagesSince(store, sid, actor.id, 0, { signal }),
             store.listSessionProposals(sid, actor.id),
           ]);
           const liveView = await sanitizeSessionForLiveAccessAsync({
@@ -275,81 +420,8 @@ export function createAgentRuntime({
         if (!items.length || items.length > 10) {
           throw failure(400, 'INVALID_BATCH', '批量确认需提供 1 至 10 项待确认提案');
         }
-        const results = [];
-        let lastProposal = null;
-        let anySucceeded = false;
-        for (const item of items) {
-          const pid = String(item?.proposalId || '');
-          if (!UUID_RE.test(pid)) throw failure(400, 'INVALID_PROPOSAL_ID', '提案编号格式无效');
-          const outcome = await approveProposal({
-            store,
-            client,
-            actor,
-            proposalId: pid,
-            revision: item?.revision,
-            registry: toolRegistry,
-          });
-          const card = sanitizeProposalWithLiveAccess(actor, outcome.proposal, toolRegistry);
-          emit('proposal_updated', { proposal: card, status: outcome.status });
-          results.push({ status: outcome.status, proposal: card, error: outcome.error || null });
-          if ((outcome.status === 'succeeded' || outcome.status === 'failed') && !outcome.alreadyDone) {
-            if (outcome.proposal.toolCallId) {
-              const alreadyLogged = await hasRecordedToolMessage(outcome.proposal.sessionId, actor.id, outcome.proposal.toolCallId);
-              if (!alreadyLogged) {
-                lastProposal = outcome.proposal;
-                if (outcome.status === 'succeeded') anySucceeded = true;
-                const payload = outcome.status === 'succeeded'
-                  ? { ok: true, status: 'succeeded', result: outcome.proposal.result, verification: outcome.proposal.verification }
-                  : { ok: false, status: 'failed', error: outcome.error || outcome.proposal.error };
-                await store.appendMessage(outcome.proposal.sessionId, actor.id, {
-                  role: 'tool',
-                  toolCallId: outcome.proposal.toolCallId,
-                  toolName: outcome.proposal.toolName,
-                  content: JSON.stringify(payload),
-                  metadata: {
-                    proposalId: outcome.proposal.id,
-                    toolName: outcome.proposal.toolName,
-                    warehouseIds: outcome.proposal.warehouseIdsSnapshot || [],
-                  },
-                });
-              }
-            } else {
-              lastProposal = outcome.proposal;
-              if (outcome.status === 'succeeded') anySucceeded = true;
-            }
-          }
-        }
-        let continued = null;
-        if (body?.resume !== false && lastProposal && !(await hasSiblingPendingProposals(lastProposal, actor.id)) && isModelConfigured()) {
-          const session = await store.getSession(lastProposal.sessionId, actor.id);
-          if (session) {
-            const runKey = `${actor.id}:${session.id}`;
-            if (!activeRuns.has(runKey)) {
-              activeRuns.add(runKey);
-              try {
-                const triggerText = await findLatestUserTriggerText(session.id, actor.id);
-                continued = await runAgentLoop({
-                  store,
-                  client,
-                  actor,
-                  session,
-                  registry: toolRegistry,
-                  triggerText,
-                  hasSucceededWrite: anySucceeded,
-                  llmCall,
-                  fastLlmCall,
-                  emit,
-                  signal,
-                });
-              } catch {
-                continued = null;
-              } finally {
-                activeRuns.delete(runKey);
-              }
-            }
-          }
-        }
-        return { results, continued };
+        const deferred = await validateBatch(items, actor);
+        return handleDecisions({ action: 'approve', items, deferred, body, actor, client, emit, signal, refreshActor });
       }
 
       // ─── 通用 R2 提案审批 / 拒绝 / 断网恢复 / 导出 ────────────────────────────
@@ -367,110 +439,25 @@ export function createAgentRuntime({
           if (!['pending_confirm', 'succeeded'].includes(proposal.status)) {
             throw failure(409, 'PROPOSAL_EXPORT_NOT_READY', '当前提案状态不支持导出');
           }
+          if (proposal.status === 'succeeded' && !verificationMatches(proposal, toolRegistry.get(proposal.toolName))) {
+            throw failure(409, 'PROPOSAL_EXPORT_NOT_READY', '请先重新核验原单，核对单据编号后再导出。');
+          }
           return {
+            ...proposal.exportModel,
             taskId: proposal.id,
             revision: proposal.revision,
             state: proposal.status,
             builtAt: proposal.updatedAt,
             expiresAt: proposal.expiresAt,
-            orderNo: proposal.verification?.orderNo || proposal.result?.orderNo || null,
-            ...proposal.exportModel,
+            orderNo: proposal.status === 'succeeded'
+              ? proposal.verification.orderNo || proposal.result?.orderNo || proposal.result?.order?.orderNo || null
+              : null,
           };
         }
 
-        if (method === 'POST' && action === 'approve') {
-          const outcome = await approveProposal({
-            store,
-            client,
-            actor,
-            proposalId: pid,
-            revision: body?.revision,
-            registry: toolRegistry,
-          });
-          const card = sanitizeProposalWithLiveAccess(actor, outcome.proposal, toolRegistry);
-          emit('proposal_updated', { proposal: card, status: outcome.status });
-
-          if (outcome.status === 'refreshed' || outcome.status === 'result_unknown') {
-            return { status: outcome.status, proposal: card, error: outcome.error || null, continued: null };
-          }
-          // 确认执行成功或确定性失败 → 若本次首次落定且调用方要求续跑（默认 true），自动回灌工具回执唤醒 Agent Loop
-          let continued = null;
-          if (!outcome.alreadyDone && body?.resume !== false && outcome.proposal.toolCallId && isModelConfigured()) {
-            const payload = outcome.status === 'succeeded'
-              ? { ok: true, status: 'succeeded', result: outcome.proposal.result, verification: outcome.proposal.verification }
-              : { ok: false, status: 'failed', error: outcome.error || outcome.proposal.error };
-            try {
-              continued = await continueAfterProposal({
-                proposal: outcome.proposal,
-                outcomePayload: payload,
-                hasSucceededWrite: outcome.status === 'succeeded',
-                actor,
-                client,
-                emit,
-                signal,
-              });
-            } catch {
-              // 写入本身已落库并验证，续跑摘要失败绝不回滚或掩盖成功事实
-              continued = null;
-            }
-          }
-          return { status: outcome.status, proposal: card, error: outcome.error || null, continued };
-        }
-
-        if (method === 'POST' && action === 'reject') {
-          const rejected = await rejectProposal({ store, actor, proposalId: pid, reason: body?.reason || '' });
-          const card = sanitizeProposalWithLiveAccess(actor, rejected, toolRegistry);
-          emit('proposal_updated', { proposal: card, status: 'rejected' });
-          let continued = null;
-          if (body?.resume !== false && rejected.toolCallId && isModelConfigured()) {
-            try {
-              continued = await continueAfterProposal({
-                proposal: rejected,
-                outcomePayload: { ok: false, status: 'rejected', reason: body?.reason || '员工取消了该项写入操作' },
-                hasSucceededWrite: false,
-                actor,
-                client,
-                emit,
-                signal,
-              });
-            } catch {
-              continued = null;
-            }
-          }
-          return { status: 'rejected', proposal: card, continued };
-        }
-
-        if (method === 'POST' && action === 'recover') {
-          const outcome = await recoverProposal({ store, client, actor, proposalId: pid, registry: toolRegistry });
-          const card = sanitizeProposalWithLiveAccess(actor, outcome.proposal, toolRegistry);
-          emit('proposal_updated', { proposal: card, status: outcome.status });
-          // 恢复到明确终态后补写 tool 回执并复位会话状态，避免后续对话误判为 aborted 导致重复提交
-          if (outcome.recovered && (outcome.status === 'succeeded' || outcome.status === 'failed') && outcome.proposal?.sessionId) {
-            if (outcome.proposal.toolCallId) {
-              const alreadyLogged = await hasRecordedToolMessage(outcome.proposal.sessionId, actor.id, outcome.proposal.toolCallId);
-              if (!alreadyLogged) {
-                const payload = outcome.status === 'succeeded'
-                  ? { ok: true, status: 'succeeded', recovered: true, result: outcome.proposal.result, verification: outcome.proposal.verification }
-                  : { ok: false, status: 'failed', recovered: true, error: outcome.error || outcome.proposal.error };
-                await store.appendMessage(outcome.proposal.sessionId, actor.id, {
-                  role: 'tool',
-                  toolCallId: outcome.proposal.toolCallId,
-                  toolName: outcome.proposal.toolName,
-                  content: JSON.stringify(payload),
-                  metadata: {
-                    proposalId: outcome.proposal.id,
-                    toolName: outcome.proposal.toolName,
-                    recovered: true,
-                    warehouseIds: outcome.proposal.warehouseIdsSnapshot || [],
-                  },
-                });
-              }
-            }
-            if (!(await hasSiblingPendingProposals(outcome.proposal, actor.id))) {
-              await store.updateSession(outcome.proposal.sessionId, actor.id, { status: 'idle' });
-            }
-          }
-          return { status: outcome.status, proposal: card, recovered: outcome.recovered, error: outcome.error || null };
+        if (method === 'POST' && ['approve', 'reject', 'recover'].includes(action)) {
+          const items = [{ proposalId: pid, revision: body?.revision }];
+          return handleDecisions({ action, items, body, actor, client, emit, signal, refreshActor });
         }
       }
 

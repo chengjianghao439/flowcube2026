@@ -21,7 +21,9 @@ test('全局搜索忽略旧客户端日期参数，保留限仓条件及查询�
     if (name === '../../constants/permissions') return require('../backend/src/constants/permissions')
     if (name === '../../utils/AppError') return require('../backend/src/utils/AppError')
     if (name === '../../utils/sqlIdentifier') return require('../backend/src/utils/sqlIdentifier')
+    if (name === '../accounting/accounting.invoice-scope') return require('../backend/src/modules/accounting/accounting.invoice-scope')
     if (name === '../products/productSearch') return require('../backend/src/modules/products/productSearch')
+    if (name === '../inbound-tasks/inbound-purchase-visibility') return require('../backend/src/modules/inbound-tasks/inbound-purchase-visibility')
     if(name!=='../../config/db') unknownImports.push(name)
     assert.equal(name, '../../config/db')
     return { pool: { query: checkedQuery(async (sql, params) => { queries.push({ sql, params }); return [[]] }) } }
@@ -44,7 +46,9 @@ function loadService(query) {
     if (name === '../../constants/permissions') return require('../backend/src/constants/permissions')
     if (name === '../../utils/AppError') return require('../backend/src/utils/AppError')
     if (name === '../../utils/sqlIdentifier') return require('../backend/src/utils/sqlIdentifier')
+    if (name === '../accounting/accounting.invoice-scope') return require('../backend/src/modules/accounting/accounting.invoice-scope')
     if (name === '../products/productSearch') return require('../backend/src/modules/products/productSearch')
+    if (name === '../inbound-tasks/inbound-purchase-visibility') return require('../backend/src/modules/inbound-tasks/inbound-purchase-visibility')
     if(name!=='../../config/db') unknownImports.push(name)
     assert.equal(name, '../../config/db')
     return { pool: { query: checkedQuery(query) } }

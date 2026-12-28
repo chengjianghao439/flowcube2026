@@ -1,3 +1,4 @@
+const { getCreditWarningRows } = require('../../utils/creditExposure')
 const { normalizePagination } = require('../../utils/pagination')
 const { pool } = require('../../config/db')
 const { getInventoryDisplayProjectionSql } = require('../inventory/inventoryProjection')
@@ -183,45 +184,14 @@ async function saveLayout(userId, layout) {
 
 /**
  * 授信预警（文档05 Phase2）：统计超限客户与占用率，供 dashboard 看板磁贴。
- * 口径与 creditExposure 一致：已用 = 未清应收(A) + 在途敞口(B)；占用率 = used/credit_limit。
+ * 口径与 creditExposure 一致：已用 = 未清应收(A) + 在途敞口(B) − 未核销预收(C)；占用率 = used/credit_limit。
  * 超限客户 = 占用率 > 1；高风险 = 占用率 >= 0.9。
  */
 async function getCreditWarning(pagination = null) {
-  // 与 creditExposure.js 严格同口径：已用 = 未清应收(含手工应收) + 未发在途净额 − 客户未核销预收余额
-  const [rows] = await pool.query(
-    `SELECT c.id, c.name, c.credit_limit,
-            GREATEST(0, COALESCE(a.used_receivable, 0) + COALESCE(b.open_exposure, 0) - COALESCE(adv.advance_credit, 0)) AS used
-     FROM sale_customers c
-     LEFT JOIN (
-        SELECT COALESCE(so.customer_id, pr.party_id) AS customer_id, SUM(pr.balance) AS used_receivable
-        FROM payment_records pr LEFT JOIN sale_orders so ON so.id=pr.order_id
-        WHERE pr.type=2 AND pr.status IN (1,2) AND COALESCE(so.customer_id, pr.party_id) IS NOT NULL
-        GROUP BY COALESCE(so.customer_id, pr.party_id)
-     ) a ON a.customer_id = c.id
-     LEFT JOIN (
-        SELECT so.customer_id, SUM(
-          CASE WHEN so.total_amount > 0 THEN GREATEST(0,
-            (so.total_amount - COALESCE(so.discount_amount,0))
-            * COALESCE((SELECT SUM(GREATEST(0, soi.quantity - soi.shipped_qty) * soi.unit_price)
-                          FROM sale_order_items soi WHERE soi.order_id = so.id), 0)
-            / so.total_amount) ELSE 0 END
-        ) AS open_exposure
-        FROM sale_orders so
-        WHERE so.status IN (2,3,6) AND so.deleted_at IS NULL
-        GROUP BY so.customer_id
-     ) b ON b.customer_id = c.id
-     LEFT JOIN (
-        SELECT party_id AS customer_id, SUM(balance) AS advance_credit
-        FROM payment_receipts
-        WHERE type=2 AND deleted_at IS NULL AND balance > 0 AND party_id IS NOT NULL
-        GROUP BY party_id
-     ) adv ON adv.customer_id = c.id
-     WHERE c.deleted_at IS NULL AND c.credit_limit IS NOT NULL AND c.credit_limit > 0
-     HAVING used > 0`,
-  )
+  const rows = await getCreditWarningRows(pool)
   const list = rows.map(r => {
     const limit = Number(r.credit_limit)
-    const used = Math.round(Number(r.used) * 10000) / 10000
+    const used = r.used
     return {
       customerId: Number(r.id),
       customerName: r.name,
@@ -230,7 +200,7 @@ async function getCreditWarning(pagination = null) {
       usageRate: Math.round((used / limit) * 10000) / 10000,
       over: used > limit,
     }
-  }).sort((a, b) => b.usageRate - a.usageRate)
+  }).sort((a, b) => b.usageRate - a.usageRate || a.customerId - b.customerId)
 
   if (pagination) {
     const { page, pageSize, offset } = normalizePagination(pagination)

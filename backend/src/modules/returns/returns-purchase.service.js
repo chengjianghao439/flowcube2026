@@ -12,7 +12,7 @@ const { PURCHASE_STATUS_NAME } = require('../../constants/purchaseOrderStatus')
 const { foldEntryItems } = require('../../utils/unitConversion')  // 多单位折算（文档03 Phase4a，退货按箱）
 const { normalizePagination } = require('../../utils/pagination')
 const { assertNoPendingRefund } = require('../refunds/supplier-refunds.pr-gate')
-const { peekPurchaseReturn, lockPurchaseReturn, provePurchaseReturnCash } = require('./returns.purchase-lock')
+const { peekPurchaseReturn, lockPurchaseReturn, provePurchaseReturnCash, readPurchaseReturnSources } = require('./returns.purchase-lock')
 const purchaseCash = require('../purchase/purchase.cash-money')
 const cash = require('../../utils/cashMoney')
 
@@ -132,29 +132,7 @@ async function loadPurchaseSourceOrderByNo(orderNo, scopeWarehouseIds = null) {
   // （2026-09-18 审计 P2：此前限仓用户可用别仓单号读出完整单据）
   assertInScope(scopeWarehouseIds, rows[0].warehouse_id, '采购单')
   const order = rows[0]
-  const [items] = await pool.query(
-    `SELECT poi.*,
-            COALESCE((
-              SELECT SUM(iti.received_qty)
-              FROM inbound_task_items iti
-              JOIN inbound_tasks it ON it.id = iti.task_id
-              WHERE iti.purchase_item_id = poi.id
-                AND it.deleted_at IS NULL
-                AND it.status IN (3, 4)
-            ), 0) AS received_qty,
-            COALESCE((
-              SELECT SUM(pri.quantity)
-              FROM purchase_return_items pri
-              INNER JOIN purchase_returns pr ON pr.id = pri.return_id
-              WHERE pri.purchase_item_id = poi.id
-                AND pr.deleted_at IS NULL
-                AND pr.status <> 4
-            ), 0) AS returned_qty
-       FROM purchase_order_items poi
-      WHERE poi.order_id=?
-      ORDER BY poi.id`,
-    [order.id],
-  )
+  const items = await readPurchaseReturnSources(pool, order.id)
   return {
     id: Number(order.id),
     orderNo: order.order_no,
@@ -190,28 +168,7 @@ async function validatePurchaseReturnItems(conn, purchaseOrderId, items, expecte
   // 锁住该采购单下的明细行：不加锁时，并发创建多张退货单会各自读到同一份"还有余量"的
   // 过期快照，都校验通过，合计超出实际已收货量退货（金额/库存双重超退）。
   await conn.query('SELECT id FROM purchase_order_items WHERE order_id = ? FOR UPDATE', [purchaseOrderId])
-  const [rows] = await conn.query(
-    `SELECT poi.id, poi.order_id, poi.product_id, poi.quantity, poi.unit_price, poi.unit, poi.amount,
-            COALESCE((
-              SELECT SUM(iti.received_qty)
-              FROM inbound_task_items iti
-              JOIN inbound_tasks it ON it.id = iti.task_id
-              WHERE iti.purchase_item_id = poi.id
-                AND it.deleted_at IS NULL
-                AND it.status IN (3, 4)
-            ), 0) AS received_qty,
-            COALESCE((
-              SELECT SUM(pri.quantity)
-              FROM purchase_return_items pri
-              INNER JOIN purchase_returns pr ON pr.id = pri.return_id
-              WHERE pri.purchase_item_id = poi.id
-                AND pr.deleted_at IS NULL
-                AND pr.status <> 4
-            ), 0) AS returned_qty
-       FROM purchase_order_items poi
-      WHERE poi.order_id = ?`,
-    [purchaseOrderId],
-  )
+  const rows = await readPurchaseReturnSources(conn, purchaseOrderId)
   const sourceByItemId = new Map(rows.map((row) => [Number(row.id), row]))
   const requestedQtyBySource = new Map()
   for (const item of items) {
@@ -242,7 +199,7 @@ async function validatePurchaseReturnItems(conn, purchaseOrderId, items, expecte
 }
 
 async function findAllPR({ page=1, pageSize=20, keyword='', status=null, productId=null, supplierId=null, warehouseId=null, operatorId=null, startDate=null, endDate=null, remark=null, scopeWarehouseIds=null }) {
-  const { pageSize: ps, offset } = normalizePagination({ page, pageSize }), like=`%${keyword}%`
+  const { page: currentPage, pageSize: ps, offset } = normalizePagination({ page, pageSize }), like=`%${keyword}%`
   const params=[like,like]
   let whereExtra=''
   if (status) { whereExtra += ' AND status=?'; params.push(status) }
@@ -261,7 +218,7 @@ async function findAllPR({ page=1, pageSize=20, keyword='', status=null, product
   const where = `deleted_at IS NULL AND (return_no LIKE ? OR supplier_name LIKE ?) ${whereExtra}`
   const [rows]=await pool.query(`SELECT * FROM purchase_returns WHERE ${where} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`,[...params,ps,offset])
   const [[{total}]]=await pool.query(`SELECT COUNT(*) AS total FROM purchase_returns WHERE ${where}`,params)
-  return { list:rows.map(fmtPR), pagination:{page,pageSize:ps,total} }
+  return { list:rows.map(fmtPR), pagination: { page: currentPage, pageSize: ps, total } }
 }
 
 async function findByIdPR(id, scopeWarehouseIds = null) {
@@ -271,9 +228,10 @@ async function findByIdPR(id, scopeWarehouseIds = null) {
   const ret=fmtPR(rows[0])
   const [items]=await pool.query('SELECT * FROM purchase_return_items WHERE return_id=?',[id])
   ret.items=items.map(r=>({id:r.id,sourceItemId:r.purchase_item_id||null,productId:r.product_id,productCode:r.product_code,productName:r.product_name,articleNumber:r.article_number||null,spec:r.spec||null,color:r.color||null,unit:r.unit,entryUnit:r.entry_unit||r.unit,quantity:Number(r.quantity),entryQty:r.entry_qty!=null?Number(r.entry_qty):Number(r.quantity),conversionRate:Number(r.conversion_rate),unitPrice:Number(r.unit_price),amount:Number(r.amount)}))
+  const taskScope = scopeFilter(scopeWarehouseIds, 'warehouse_id')
   const [[task]]=await pool.query(
-    "SELECT id, task_no, status FROM warehouse_tasks WHERE return_id=? AND task_type='purchase_return' AND deleted_at IS NULL ORDER BY id DESC LIMIT 1",
-    [id],
+    `SELECT id, task_no, status FROM warehouse_tasks WHERE return_id=? AND task_type='purchase_return' AND deleted_at IS NULL${taskScope.sql} ORDER BY id DESC LIMIT 1`,
+    [id, ...taskScope.params],
   )
   ret.task = task ? { id: Number(task.id), taskNo: task.task_no, status: Number(task.status), statusName: WT_STATUS_NAME[Number(task.status)] || '未知' } : null
   const [refundRows] = await pool.query(
@@ -313,6 +271,7 @@ async function createPR({ supplierId, supplierName, warehouseId, warehouseName, 
     })
     if (requestState.replay) {
       if (handling) throw new AppError('原通用结果缺少永久来源关联，请人工核对', 409, 'DISPOSAL_HANDLING_RECEIPT_INVALID')
+      await require('./returns.create-receipt').assertReturnCreateReplay(conn, requestState, 'purchase_return', scopeWarehouseIds)
       await conn.rollback()
       return requestState.responseData
     }
@@ -347,6 +306,13 @@ async function createPR({ supplierId, supplierName, warehouseId, warehouseName, 
     const folded = await foldEntryItems(conn, items)
     if (!resolvedPurchaseOrderId && folded.some(item => item.sourceItemId != null)) throw new AppError('来源明细缺少准确原采购单，请先核对', 409, 'PURCHASE_RETURN_SOURCE_INVALID')
     if (handling && (!resolvedPurchaseOrderId || folded.length !== 1 || !folded[0].sourceItemId)) throw new AppError('关联退货须绑定准确原采购单及明细', 409, 'PURCHASE_RETURN_SOURCE_INVALID')
+    // 手工退货没有原单保护引用。沿用采购的商品、仓库、供应商锁序，只校验未删除。
+    if (!sourceOrder) {
+      const [[warehouse]] = await conn.query('SELECT id FROM inventory_warehouses WHERE id=? AND deleted_at IS NULL FOR SHARE', [warehouseId])
+      if (!warehouse) throw new AppError('仓库不存在', 404)
+      const [[supplier]] = await conn.query('SELECT id FROM supply_suppliers WHERE id=? AND deleted_at IS NULL FOR SHARE', [supplierId])
+      if (!supplier) throw new AppError('供应商不存在', 404)
+    }
     const sourceItems = await validatePurchaseReturnItems(conn, resolvedPurchaseOrderId, folded, handlingContext?.source.unit ?? null)
     if (handling) await handling.validateItems(conn, handlingContext, folded, warehouseId)
     const returnNo=await genNo(conn,'PR','purchase_returns','return_no')
@@ -424,6 +390,7 @@ async function confirmPR(id, operator = null, scopeWarehouseIds = null) {
     // PO S / PR X are held; this must be the first non-locking read in this transaction.
     const refundState = retRow.purchase_order_id ? await assertNoPendingRefund(conn, Number(retRow.id)) : { received: false }
     const rule = assertStatusAction('purchaseReturn', 'confirm', retRow.status)
+    if (lockedReturn.po) await readPurchaseReturnSources(conn, lockedReturn.po.id)
     await provePurchaseReturnCash(conn,lockedReturn)
     // 负余额前置拦截：已付供应商金额 > 退货冲减后应付总额时，不让退货单走到出库末端才抛 409
     // 回滚、卡在中间态。采购退货全额出库，预判额与末端冲减额一致；末端 FOR UPDATE 仍兜底。

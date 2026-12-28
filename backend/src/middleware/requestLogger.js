@@ -15,11 +15,15 @@ const logger = require('../utils/logger')
 const { randomUUID } = require('crypto')
 const { runWithRequestContext } = require('../utils/requestContext')
 const { recordRequest } = require('../utils/runtimeStats')
+const { diagnosticPath } = require('../utils/diagnosticPath')
 
 function requestLogger(req, res, next) {
   const requestId = String(req.headers['x-request-id'] || randomUUID())
   const method = req.method
-  const path = req.originalUrl || req.path
+  const path = diagnosticPath(req)
+  if (method !== 'GET' && method !== 'HEAD') {
+    req.operationLogPaths = { diagnostic: path, audit: diagnosticPath(req, { operation: true }) }
+  }
   const ip = req.ip || req.socket?.remoteAddress || null
   const userAgent = req.headers['user-agent'] || null
 

@@ -21,22 +21,24 @@ export const getInvoicesApi = async (params: InvoiceQuery = {}) => {
   return apiClient.get<{ list: Invoice[]; pagination: { page: number; pageSize: number; total: number } }>(`${IBASE}${qs ? `?${qs}` : ''}`)
 }
 
-export const createInvoiceApi = async (d: CreateInvoiceParams, requestKey?: string) =>
+type InvoiceConfig = Parameters<typeof apiClient.post>[2]
+
+export const createInvoiceApi = async (d: CreateInvoiceParams, requestKey?: string, config?: InvoiceConfig) =>
   apiClient.post<{ id: number }>(
     `${IBASE}`,
     d,
-    requestKey ? { headers: withRequestKeyHeaders(requestKey) } : undefined,
+    requestKey ? { ...config, headers: { ...config?.headers, ...withRequestKeyHeaders(requestKey) } } : config,
   )
 
 export const updateInvoiceApi = async (id: number, d: Partial<CreateInvoiceParams>) => {
   await apiClient.put(`${IBASE}/${id}`, d)
 }
 
-export const changeInvoiceStatusApi = async (id: number, action: 'certify' | 'deduct' | 'redFlush', requestKey?: string) =>
+export const changeInvoiceStatusApi = async (id: number, action: 'certify' | 'deduct' | 'redFlush', requestKey?: string, config?: InvoiceConfig) =>
   apiClient.post<{ status: number }>(
     `${IBASE}/${id}/status`,
     { action },
-    requestKey ? { headers: withRequestKeyHeaders(requestKey) } : undefined,
+    requestKey ? { ...config, headers: { ...config?.headers, ...withRequestKeyHeaders(requestKey) } } : config,
   )
 
 export interface OrderInvoiceTrackingQuery {

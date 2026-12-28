@@ -2,9 +2,9 @@
  * 分拣格管理页
  * 路由：/sorting-bins
  */
-import { useContext, useEffect, useState, type ReactNode } from 'react'
+import { useContext, useEffect, useRef, useState, type ReactNode } from 'react'
 import PageHeader from '@/components/shared/PageHeader'
-import { useMutation, useQueryClient } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 
 import { toast } from '@/lib/toast'
 import { ConfirmDialog } from '@/components/shared/ConfirmDialog'
@@ -16,7 +16,7 @@ import { WarehouseSelect } from '@/components/shared/WarehouseSelect'
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '@/components/ui/dialog'
 import {
   getSortingBinsApi, createSortingBinApi, batchCreateSortingBinsApi,
-  releaseSortingBinApi, deleteSortingBinApi, updateSortingBinApi,
+  deleteSortingBinApi, updateSortingBinApi,
   printSortingBinLabelApi, printSortingBinLabelsApi,
 } from '@/api/sorting-bins'
 import type { SortingBin } from '@/api/sorting-bins'
@@ -34,6 +34,8 @@ import AssignSortingBinDialog from './AssignSortingBinDialog'
 import { TabPathContext } from '@/components/layout/TabPathContext'
 import { useSectionActive } from '@/components/layout/SectionVisibilityContext'
 import { readSortingBinHandoff } from './handoff'
+import { createRelease, releaseAndCheck, ReleaseUnconfirmed, type ReleaseTarget } from './release'
+import { canAssignSortingBin, needsBinCodeReview } from '@/lib/sortingBinCode'
 
 // ─── 批量创建弹窗 ─────────────────────────────────────────────────────────────
 function BatchDialog({ open, onClose, onSuccess }: { open: boolean; onClose: () => void; onSuccess: () => void }) {
@@ -86,27 +88,63 @@ function BatchDialog({ open, onClose, onSuccess }: { open: boolean; onClose: () 
 }
 
 // ─── 批量打印分拣格条码弹窗 ───────────────────────────────────────────────────
+function currentPrintList(
+  latest: {status: string; fetchStatus: string; isInvalidated: boolean; data?: SortingBin[]} | undefined,
+  shown: SortingBin[] | undefined,
+) {
+  return !!shown && latest?.status === 'success' && !latest.isInvalidated
+    && latest.fetchStatus === 'idle' && latest.data === shown
+}
+
+function retainPrintSelection(selected: SortingBin[], bins: SortingBin[]) {
+  const live = new Map(bins.slice(0, 100).map(b => [b.id, b]))
+  return selected.filter(b => {
+    const row = live.get(b.id)
+    return row != null && row.warehouseId === b.warehouseId && row.code === b.code
+  })
+}
+
+function confirmedPrintIds(selected: SortingBin[], bins: SortingBin[], isCurrent: boolean) {
+  const remaining = retainPrintSelection(selected, bins)
+  if (!isCurrent || !remaining.length || remaining.length !== selected.length) {
+    throw new Error('分拣格列表已变化，请刷新列表并核对勾选后重新确认')
+  }
+  return remaining.map(b => b.id)
+}
+
 function BatchPrintDialog({
-  open,
   bins,
+  ready,
+  failed,
+  isCurrent,
   onClose,
 }: {
-  open: boolean
   bins: SortingBin[]
+  ready: boolean
+  failed: boolean
+  isCurrent: () => boolean
   onClose: () => void
 }) {
-  const [selectedIds, setSelectedIds] = useState<number[]>([])
-
-  useEffect(() => {
-    if (open) setSelectedIds(bins.slice(0, 100).map((b) => b.id))
-  }, [open, bins])
-
+  const capped = bins.slice(0, 100)
+  const [selection, setSelection] = useState(() => capped)
+  // 保留仍在当前列表中的原选择。不重选取消过的格，新格或变化后的编号须重新勾选。
+  const retained = retainPrintSelection(selection, capped)
+  if (ready && retained.length < selection.length) setSelection(retained)
+  const selectedIds = retained.map(b => b.id)
   const mut = useMutation({
-    mutationFn: () => printSortingBinLabelsApi(selectedIds),
+    mutationFn: (chosen: SortingBin[]) =>
+      printSortingBinLabelsApi(confirmedPrintIds(chosen, bins, ready && isCurrent())),
     onSuccess: (res) => {
       if (!res) return
       if (res.queuedCount === 0) {
-        toast.warning('未绑定可用标签打印机，请先在「设置 → 打印机管理」绑定')
+        toast.warning(res.replayed
+          ? '原批次未入队，本次没有送印。请核对打印机绑定，确认后重新提交'
+          : '未绑定可用标签打印机，请先在「设置 → 打印机管理」绑定')
+        return
+      }
+      if (res.replayed) {
+        toast.warning('已查到原批次，本次没有重新送印。已入队 ' + res.queuedCount + ' 格，跳过 ' + res.unprintableCount + ' 格，请核对出纸情况')
+        onClose()
         return
       }
       triggerPrintPoll()
@@ -123,15 +161,14 @@ function BatchPrintDialog({
     onError: (e: unknown) => toast.error(e instanceof Error ? e.message : '批量打印失败'),
   })
 
-  const capped = bins.slice(0, 100)
   const allSelected = capped.length > 0 && selectedIds.length === capped.length
 
-  function toggleOne(id: number) {
-    setSelectedIds((prev) => (prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]))
+  function toggleOne(bin: SortingBin) {
+    setSelection(prev => prev.some(b => b.id === bin.id) ? prev.filter(b => b.id !== bin.id) : [...prev, bin])
   }
 
   return (
-    <Dialog open={open} onOpenChange={(next) => { if (!next && !mut.isPending) onClose() }}>
+    <Dialog open onOpenChange={(next) => { if (!next && !mut.isPending) onClose() }}>
       <DialogContent className="fc-form-dialog max-w-2xl">
         <DialogHeader description="按当前列表勾选需要贴格的分拣格，将生成 75×50mm Code128 条码供 PDA 分拣与复核扫码。">
           <DialogTitle>批量打印分拣格条码</DialogTitle>
@@ -139,23 +176,28 @@ function BatchPrintDialog({
         <div className="fc-form-dialog-body space-y-3">
           <div className="flex items-center justify-between text-sm">
             <span className="text-muted-foreground">
-              已选 <span className="font-medium text-foreground tabular-nums">{selectedIds.length}</span> / {capped.length} 个
+              已选 <span aria-live="polite" className="font-medium text-foreground tabular-nums">{selectedIds.length}</span> / {capped.length} 个
               {bins.length > 100 ? '（单次最多 100 个，可先按仓库筛选）' : ''}
             </span>
             <Button
               type="button"
               size="sm"
               variant="outline"
-              disabled={mut.isPending || capped.length === 0}
-              onClick={() => setSelectedIds(allSelected ? [] : capped.map((b) => b.id))}
+              disabled={!ready || mut.isPending || capped.length === 0}
+              onClick={() => setSelection(allSelected ? [] : capped)}
             >
               {allSelected ? '全部取消' : '全选'}
             </Button>
           </div>
+          {!ready && (
+            <p role="status" className="text-sm text-muted-foreground">
+              {failed ? '分拣格列表读取失败，请关闭后重新查询' : '正在核对最新格位，请稍候'}
+            </p>
+          )}
           {capped.length === 0 ? (
             <p className="py-6 text-center text-sm text-muted-foreground">当前筛选下暂无可打印的分拣格</p>
           ) : (
-            <div className="grid max-h-72 grid-cols-2 gap-2 overflow-y-auto rounded-lg border p-2 sm:grid-cols-4">
+            <div className="grid min-w-0 max-h-72 grid-cols-1 gap-2 overflow-y-auto rounded-lg border p-2 sm:grid-cols-2">
               {capped.map((b) => {
                 const active = selectedIds.includes(b.id)
                 return (
@@ -165,12 +207,12 @@ function BatchPrintDialog({
                     size="sm"
                     variant={active ? 'default' : 'outline'}
                     aria-pressed={active}
-                    disabled={mut.isPending}
-                    className="h-auto min-h-8 justify-between py-1.5 font-mono"
-                    onClick={() => toggleOne(b.id)}
+                    disabled={!ready || mut.isPending}
+                    className="h-auto min-h-11 w-full min-w-0 flex-col items-start gap-1 whitespace-normal px-3 py-2 text-left"
+                    onClick={() => toggleOne(b)}
                   >
-                    <span className="break-words">{b.code}</span>
-                    {b.warehouseName && <span className="ml-1 break-words text-xs opacity-75">{b.warehouseName}</span>}
+                    <span className="min-w-0 w-full break-all font-mono">{b.code}</span>
+                    {b.warehouseName && <span className="min-w-0 w-full text-xs [overflow-wrap:anywhere]">{b.warehouseName}</span>}
                   </Button>
                 )
               })}
@@ -179,7 +221,7 @@ function BatchPrintDialog({
         </div>
         <DialogFooter>
           <Button variant="outline" onClick={onClose} disabled={mut.isPending}>取消</Button>
-          <Button loading={mut.isPending} disabled={selectedIds.length === 0 || mut.isPending} onClick={() => mut.mutate()}>
+          <Button loading={mut.isPending} disabled={!ready || selectedIds.length === 0 || mut.isPending} onClick={() => mut.mutate(retained)}>
             {mut.isPending ? '提交中…' : `确认打印（${selectedIds.length}）`}
           </Button>
         </DialogFooter>
@@ -226,8 +268,19 @@ function SortingBinsManagementPage({ notice }: { notice?: ReactNode }) {
   const [queryOpen, setQueryOpen] = useState(false)
   const [batchOpen, setBatchOpen] = useState(false)
   const [batchPrintOpen, setBatchPrintOpen] = useState(false)
-  const [loadedBins, setLoadedBins] = useState<SortingBin[]>([])
-  const [releaseTarget, setReleaseTarget] = useState<SortingBin | null>(null)
+  const queryKey = ['sorting-bins', keyword, statusFilter, warehouseFilter] as const
+  const listQuery = () => getSortingBinsApi({
+    keyword,
+    status: statusFilter ? +statusFilter : undefined,
+    warehouseId: warehouseFilter ?? undefined,
+  }).then((rows) => rows ?? [])
+  // BaseCrudPage 负责加载，这里只观察当前筛选的同一份缓存。
+  const current = useQuery({ queryKey, queryFn: listQuery, enabled: false })
+  const listReady = current.isSuccess && !current.isPlaceholderData && current.fetchStatus === 'idle'
+  const codeReviews = (current.data ?? []).filter(bin => needsBinCodeReview(bin.code)).length
+  const canPrintList = listReady && (current.data?.length ?? 0) > 0
+  const [releaseTarget, setReleaseTarget] = useState<ReleaseTarget | null>(null)
+  const uncertainReleases = useRef(new Map<string, ReleaseTarget>())
   const [assignOpen, setAssignOpen] = useState(false)
   const [form, setForm] = useState({ code: '', warehouseId: '', remark: '', capacity: '' })
 
@@ -272,9 +325,34 @@ function SortingBinsManagementPage({ notice }: { notice?: ReactNode }) {
     qc.invalidateQueries({ queryKey: ['sorting-bins'] })
   }
 
+  function confirmRelease(row: SortingBin) {
+    try {
+      const target = createRelease(row)
+      setReleaseTarget(uncertainReleases.current.get(target.slot) ?? target)
+    } catch (error) {
+      toast.error((error as Error).message)
+      invalidate()
+    }
+  }
   const releaseMut = useMutation({
-    mutationFn: (id: number) => releaseSortingBinApi(id),
-    onSuccess: () => { toast.success('分拣格已释放'); setReleaseTarget(null); invalidate() },
+    mutationFn: releaseAndCheck,
+    retry: false,
+    onSuccess: (data, target) => {
+      uncertainReleases.current.delete(target.slot)
+      if (target.isCurrent()) toast.success(data.replayed ? '已核对原释放结果，未重复释放' : '分拣格已释放')
+    },
+    onError: (error, target) => {
+      if (!target.isCurrent()) return
+      if (error instanceof ReleaseUnconfirmed) uncertainReleases.current.set(target.slot, target)
+      toast.error(error.message || '释放失败，请刷新核对')
+    },
+    onSettled: (_data, _error, target) => {
+      setReleaseTarget(current => current?.key === target.key ? null : current)
+      if (!target.isCurrent()) return
+      invalidate()
+      void qc.invalidateQueries({ queryKey: ['sorting-bin-pending'] })
+      void qc.invalidateQueries({ queryKey: ['sale'] })
+    },
   })
 
   const printLabelMut = useMutation({
@@ -282,7 +360,13 @@ function SortingBinsManagementPage({ notice }: { notice?: ReactNode }) {
     onSuccess: (d) => {
       if (!d) return
       if (!d.queued) {
-        toast.warning('未绑定打印机或离线')
+        toast.warning(d.replayed
+          ? '原请求未入队，本次没有送印。请核对打印机绑定，确认后重新提交'
+          : '未绑定可用标签打印机')
+        return
+      }
+      if (d.replayed) {
+        toast.warning('已查到原分拣格任务，本次没有重新送印，请核对队列和出纸情况')
         return
       }
       triggerPrintPoll()
@@ -295,7 +379,10 @@ function SortingBinsManagementPage({ notice }: { notice?: ReactNode }) {
 
   const columns: TableColumn<SortingBin>[] = [
     { key: 'code',          title: '分拣格编号', width: 200,
-      render: (v) => <span className="text-doc-code-strong">{v as string}</span> },
+      render: (v) => <span className="text-doc-code-strong">
+        {v as string}
+        {needsBinCodeReview(v as string) && <span className="ml-2 text-xs text-warning-ink">编号待核对</span>}
+      </span> },
     { key: 'warehouseName', title: '仓库', width: 140 },
     { key: 'status',        title: '状态', width: 80,
       render: (v) => <SoftStatusLabel label={SORTING_BIN_STATUS_LABEL[v as number]} tone={SORTING_BIN_STATUS_TONE[v as number] ?? 'draft'} /> },
@@ -313,21 +400,19 @@ function SortingBinsManagementPage({ notice }: { notice?: ReactNode }) {
     <>
       <BaseCrudPage<SortingBin>
         title="分拣格管理"
-      description="核对分拣格位置、占用与关联任务。" notice={notice}
+        description="核对分拣格位置、占用与关联任务。"
+        notice={codeReviews > 0 ? <>
+          {notice}
+          <p className="text-sm text-warning-ink" role="status">
+            当前列表可分配 {(current.data ?? []).filter(canAssignSortingBin).length} 格。{codeReviews} 个格号为空或首尾有空白，不可分配，请核对原编号和标签。
+          </p>
+        </> : notice}
         canCreate={can(PERMISSIONS.SORTING_BIN_MANAGE)}
       canEdit={can(PERMISSIONS.SORTING_BIN_MANAGE)}
       canDelete={can(PERMISSIONS.SORTING_BIN_MANAGE)}
       columns={columns}
-        queryKey={['sorting-bins', keyword, statusFilter, warehouseFilter]}
-        listQuery={() => getSortingBinsApi({
-          keyword,
-          status: statusFilter ? +statusFilter : undefined,
-          warehouseId: warehouseFilter ?? undefined,
-        }).then((r) => {
-          const list = r ?? []
-          setLoadedBins(list)
-          return list
-        })}
+        queryKey={queryKey}
+        listQuery={listQuery}
         deleteApi={(id) => deleteSortingBinApi(id)}
         deleteMessage="确认删除该分拣格？"
         createLabel="新建分拣格"
@@ -344,7 +429,11 @@ function SortingBinsManagementPage({ notice }: { notice?: ReactNode }) {
             }).catch(e => toast.error((e as Error).message))}>导出 Excel</Button>
             <Button variant="outline" onClick={() => setQueryOpen(true)}>查询</Button>
             {can(PERMISSIONS.WAREHOUSE_TASK_ASSIGN) && <Button variant="outline" onClick={() => setAssignOpen(true)}>补分配分拣格</Button>}
-            {can(PERMISSIONS.SORTING_BIN_MANAGE) && <Button variant="outline" disabled={loadedBins.length === 0} onClick={() => setBatchPrintOpen(true)}>批量打印条码</Button>}
+            {can(PERMISSIONS.SORTING_BIN_MANAGE) && (
+              <Button variant="outline" disabled={!canPrintList} onClick={() => {
+                if (canPrintList) setBatchPrintOpen(true)
+              }}>批量打印条码</Button>
+            )}
             {can(PERMISSIONS.SORTING_BIN_MANAGE) && <Button variant="outline" onClick={() => setBatchOpen(true)}>批量创建</Button>}
           </>
         }
@@ -355,7 +444,8 @@ function SortingBinsManagementPage({ notice }: { notice?: ReactNode }) {
               primaryLabel="释放"
               rowLabel={row.code}
               primaryVariant="outline"
-              onPrimaryClick={() => setReleaseTarget(row)}
+              primaryDisabled={releaseMut.isPending}
+              onPrimaryClick={() => confirmRelease(row)}
               items={[
                 { label: '打印条码', disabled: printLabelMut.isPending, onClick: () => printLabelMut.mutate(row.id) },
                 { label: '编辑', afterMenuClose: true, onClick: () => helpers.openEdit(row) },
@@ -415,8 +505,17 @@ function SortingBinsManagementPage({ notice }: { notice?: ReactNode }) {
 
       <BatchDialog open={batchOpen} onClose={() => setBatchOpen(false)} onSuccess={invalidate} />
 
-      {can(PERMISSIONS.SORTING_BIN_MANAGE) && (
-        <BatchPrintDialog open={batchPrintOpen} bins={loadedBins} onClose={() => setBatchPrintOpen(false)} />
+      {can(PERMISSIONS.SORTING_BIN_MANAGE) && batchPrintOpen && (
+        <BatchPrintDialog
+          bins={current.data ?? []}
+          ready={listReady}
+          failed={current.isError}
+          isCurrent={() => {
+            const latest = qc.getQueryState<SortingBin[]>(queryKey)
+            return currentPrintList(latest, current.data)
+          }}
+          onClose={() => setBatchPrintOpen(false)}
+        />
       )}
 
       {can(PERMISSIONS.WAREHOUSE_TASK_ASSIGN) && <AssignSortingBinDialog
@@ -436,11 +535,13 @@ function SortingBinsManagementPage({ notice }: { notice?: ReactNode }) {
       <ConfirmDialog
         open={!!releaseTarget}
         title="强制释放分拣格"
-        description={`确认释放 ${releaseTarget?.code}？当前关联任务将解除绑定。`}
+        description={releaseTarget
+          ? `确认释放分拣格 ${releaseTarget.code}？仅解除任务 ${releaseTarget.taskNo} 的占用。已有分拣进度时不能手工释放。`
+          : ''}
         confirmText="确认释放"
         loading={releaseMut.isPending}
-        onConfirm={() => { releaseMut.mutate(releaseTarget!.id) }}
-        onCancel={() => setReleaseTarget(null)}
+        onConfirm={() => { if (releaseTarget && !releaseMut.isPending) releaseMut.mutate(releaseTarget) }}
+        onCancel={() => { if (!releaseMut.isPending) setReleaseTarget(null) }}
       />
     </>
   )

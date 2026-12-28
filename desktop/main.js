@@ -297,15 +297,68 @@ handleRenderer('flowcube:get-print-client-credential', async (_event, origin) =>
 handleRenderer('flowcube:set-print-client-credential', async (_event, origin, credential) => getPrintClientIdentity().setCredential(origin, credential))
 handleRenderer('flowcube:reset-print-client-identity', async () => getPrintClientIdentity().reset())
 
+// 只给准备阶段设置超时。设备已接受的作业必须等待原回执，不能因本地超时再次送印。
+async function waitForPrintPreparation(task, limit, message) {
+  let timer
+  const wall = Date.now()
+  const start = performance.now()
+  try {
+    const result = await Promise.race([
+      task,
+      new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(message)), limit) }),
+    ])
+    if (Math.max(Date.now() - wall, performance.now() - start) >= limit) throw new Error(message)
+    return result
+  } finally { clearTimeout(timer) }
+}
+
+// 渲染进程重载后，旧页面的本机任务不得复用新页面从头计数的调用序号。
+const printDocuments = new WeakMap()
+let printEpoch = 0
+let printCheckSequence = 0
+const printChecks = new Map()
+onRenderer('flowcube:print-checked', (event, request, ready) => {
+  const check = printChecks.get(request)
+  if (check && check.sender === event.sender && check.frame === event.senderFrame) check.finish(ready === true)
+})
+
+function beforePrintSubmission(event, ticket) {
+  const epoch = printEpoch
+  const sender = event.sender
+  const frame = event.senderFrame
+  const invalid = '打印任务已过期或工作站连接已变化，请人工核对后再补打'
+  const originalDocument = printDocuments.get(sender)
+  const current = () => epoch === printEpoch && originalDocument === printDocuments.get(sender)
+    && rendererGuard.isTrusted({ sender, senderFrame: frame })
+  return async () => {
+    if (!current()) throw new Error(invalid)
+    if (ticket == null) return // 兼容旧版本单参数的本机调用
+    if (!Number.isSafeInteger(ticket) || ticket < 1) throw new Error(invalid)
+    const request = ++printCheckSequence
+    try {
+      const reply = new Promise(resolve => {
+        printChecks.set(request, { sender, frame, finish: resolve })
+        sender.send('flowcube:print-check', ticket, request)
+      })
+      if (!await waitForPrintPreparation(reply, 5_000, '送印确认超时，请人工核对后再补打') || !current()) {
+        throw new Error(invalid)
+      }
+    } finally { printChecks.delete(request) }
+  }
+}
+
 /** 本机直连：按打印机名称 RAW 出 ZPL（Windows WinSpool / macOS·Linux lp） */
-handleRenderer('flowcube:print-zpl', async (event, opts) => {
+handleRenderer('flowcube:print-zpl', async (event, opts, ticket) => {
   try {
     const o = opts && typeof opts === 'object' ? { ...opts } : {}
     validatePrintBudget(o.content, o.copies)
+    const check = beforePrintSubmission(event, ticket)
     if (o.printerName != null) {
-      o.printerName = await resolveCanonicalPrinterNameForRaw(event, o.printerName)
+      o.printerName = await waitForPrintPreparation(
+        resolveCanonicalPrinterNameForRaw(event, o.printerName), 60_000, '本机打印机查询超时，请人工核对后再补打',
+      )
     }
-    await printBoundedBatch(o, printZpl)
+    await printBoundedBatch(o, printZpl, check)
     return null
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e)
@@ -630,6 +683,7 @@ function manageWindowLifecycle(win, url) {
     })
   }
   wc.on('render-process-gone', (_event, details) => {
+    printDocuments.set(wc, {})
     dirtyTabTitles.delete(win)
     if (details?.reason === 'clean-exit' || closing()) return
     log.error('[FlowCube] 渲染进程异常退出:', details)
@@ -642,6 +696,7 @@ function manageWindowLifecycle(win, url) {
   })
   // 主文档提交后旧页面已经离开。HashRouter 的页内切换不会触发 did-navigate。
   wc.on('did-navigate', (_event, targetUrl) => {
+    printDocuments.set(wc, {})
     revision++
     dirtyTabTitles.delete(win)
     if (rendererGuard.allowsNavigation(wc, targetUrl)) {
@@ -824,7 +879,10 @@ app.on('before-quit', event => {
 })
 
 if (powerMonitor && typeof powerMonitor.on === 'function') {
+  powerMonitor.on('suspend', () => { printEpoch++ })
+  powerMonitor.on('resume', () => { printEpoch++ })
   powerMonitor.on('shutdown', () => {
+    printEpoch++
     prepareSystemShutdown()
   })
 }

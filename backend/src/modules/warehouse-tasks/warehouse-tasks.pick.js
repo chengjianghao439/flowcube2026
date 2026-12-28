@@ -265,9 +265,20 @@ async function readyToShip(id, { requestKey, userId, scopeWarehouseIds = null, p
  */
 async function _fetchContainersForProducts(productIds, warehouseId, taskId, opts = {}) {
   if (!productIds.length) return {}
-  const lockClause = opts.onlyLockedByTask
-    ? 'AND c.locked_by_task_id = ?'
-    : 'AND (c.locked_by_task_id IS NULL OR c.locked_by_task_id = ?)'
+  const params = [productIds, warehouseId]
+  let lockClause
+  if (opts.lockedTaskIds) {
+    if (!opts.lockedTaskIds.length) return {}
+    lockClause = 'AND c.locked_by_task_id IN (?)'
+    params.push(opts.lockedTaskIds)
+  } else if (opts.onlyUnlocked) {
+    lockClause = 'AND c.locked_by_task_id IS NULL'
+  } else {
+    lockClause = opts.onlyLockedByTask
+      ? 'AND c.locked_by_task_id = ?'
+      : 'AND (c.locked_by_task_id IS NULL OR c.locked_by_task_id = ?)'
+    params.push(taskId)
+  }
   const [containers] = await pool.query(
     `SELECT c.id AS containerId, c.barcode, c.container_type AS containerType, c.remaining_qty AS remainingQty,
             c.product_id AS productId,
@@ -285,7 +296,7 @@ async function _fetchContainersForProducts(productIds, warehouseId, taskId, opts
      ORDER BY
        loc.zone ASC, loc.aisle ASC, loc.rack ASC, loc.level ASC, loc.position ASC,
        c.created_at ASC, c.id ASC`,
-    [productIds, warehouseId, taskId],
+    params,
   )
   const grouped = {}
   for (const c of containers) {
@@ -296,25 +307,29 @@ async function _fetchContainersForProducts(productIds, warehouseId, taskId, opts
 }
 
 /** 当前任务没有可拣容器时，说明同仓哪些任务独占了相关 ACTIVE 容器。 */
-async function _fetchBlockingTasks(productIds, warehouseId, taskId) {
+async function _fetchBlockingTasks(productIds, warehouseId, taskId, { singleSkuBatch = false } = {}) {
   if (!productIds.length) return {}
+  // 单一 SKU 的多任务共用阻塞列表。按任务编号取前 4，逐行排除自己后仍可保留前 3。
+  const filter = singleSkuBatch ? 'c.locked_by_task_id IS NOT NULL' : 'c.locked_by_task_id <> ?'
+  const limit = singleSkuBatch ? 4 : 3
   const [rows] = await pool.query(
     `SELECT c.product_id AS productId, wt.id AS taskId, wt.task_no AS taskNo,
             COUNT(*) AS containerCount, SUM(c.remaining_qty) AS quantity
        FROM inventory_containers c
        JOIN warehouse_tasks wt ON wt.id = c.locked_by_task_id
       WHERE c.product_id IN (?) AND c.warehouse_id = ? AND wt.warehouse_id = ?
-        AND c.locked_by_task_id <> ? AND c.status = 1 AND c.deleted_at IS NULL
+        AND ${filter} AND c.status = 1 AND c.deleted_at IS NULL
         AND c.remaining_qty > 0 AND wt.deleted_at IS NULL AND wt.status NOT IN (?, ?)
       GROUP BY c.product_id, wt.id, wt.task_no
       ORDER BY c.product_id, wt.id
-      LIMIT 200`,
-    [productIds, warehouseId, warehouseId, taskId, WT_STATUS.SHIPPED, WT_STATUS.CANCELLED],
+      LIMIT ?`,
+    [productIds, warehouseId, warehouseId, ...(singleSkuBatch ? [] : [taskId]),
+      WT_STATUS.SHIPPED, WT_STATUS.CANCELLED, singleSkuBatch ? 4 : 200],
   )
   const grouped = {}
   for (const row of rows) {
     const entries = grouped[row.productId] || (grouped[row.productId] = [])
-    if (entries.length < 3) entries.push({
+    if (entries.length < limit) entries.push({
       taskId: Number(row.taskId), taskNo: row.taskNo,
       containerCount: Number(row.containerCount), quantity: Number(row.quantity),
     })
@@ -460,6 +475,52 @@ async function getPickRoute(taskId, scopeWarehouseIds = null) {
   }
 }
 
+// 只汇集已通过任务范围筛选、仍有待拣量的行。每个仓单独查，保留原库位和 FIFO 顺序。
+async function _populateSkuPlans(productId, lines) {
+  const pendingByWarehouse = new Map()
+  for (const line of lines) {
+    if (line.remaining <= 0) continue
+    if (!pendingByWarehouse.has(line.warehouseId)) pendingByWarehouse.set(line.warehouseId, [])
+    pendingByWarehouse.get(line.warehouseId).push(line)
+  }
+  await Promise.all(Array.from(pendingByWarehouse, async ([warehouseId, pending]) => {
+    const reverseIds = new Set()
+    let needsUnlocked = false
+    for (const line of pending) {
+      if (line.taskType === 'sale_return_out') reverseIds.add(line.taskId)
+      else needsUnlocked = true
+    }
+    const [free, locked] = await Promise.all([
+      needsUnlocked ? _fetchContainersForProducts([productId], warehouseId, null, { onlyUnlocked: true }) : {},
+      reverseIds.size ? _fetchContainersForProducts([productId], warehouseId, null, { lockedTaskIds: [...reverseIds] }) : {},
+    ])
+    const byTask = new Map()
+    for (const box of locked[productId] || []) {
+      const id = Number(box.lockedByTaskId)
+      if (!byTask.has(id)) byTask.set(id, [])
+      byTask.get(id).push(box)
+    }
+    const empty = []
+    for (const line of pending) {
+      const isSaleReturnReverse = line.taskType === 'sale_return_out'
+      const containers = isSaleReturnReverse ? byTask.get(line.taskId) : free[productId]
+      const plan = planPickSuggestions({
+        containers: containers || [], remaining: line.remaining, taskId: line.taskId, isSaleReturnReverse,
+      })
+      line.suggestions = plan.suggestions
+      line.pickPlanSummary = plan.pickPlanSummary
+      line.locationSummaries = plan.locationSummaries || []
+      if (!line.suggestions.length) empty.push(line)
+    }
+    if (!empty.length) return
+    const singleSkuBatch = empty.some(line => line.taskId !== empty[0].taskId)
+    const blocked = await _fetchBlockingTasks([productId], warehouseId, empty[0].taskId, { singleSkuBatch })
+    for (const line of empty) {
+      line.blockedByTasks = (blocked[productId] || []).filter(task => task.taskId !== line.taskId).slice(0, 3)
+    }
+  }))
+}
+
 /**
  * 按商品（SKU）聚合当前待拣任务明细与推荐库位：
  * 用于 PDA「商品列表」直接进入按商品拣货视图，无需先跳入单个订单任务页。
@@ -537,36 +598,12 @@ async function getMySkuPickDetail(productId, scopeWarehouseIds = null) {
     totalPicked: Number(t.totalPicked),
   }]))
 
-  const lines = await Promise.all(rows.map(async (r) => {
+  const lines = rows.map(r => {
     const taskId = Number(r.taskId)
     const warehouseId = Number(r.warehouseId)
     const requiredQty = Number(r.requiredQty)
     const pickedQty = Number(r.pickedQty)
     const remaining = Math.max(0, Math.round((requiredQty - pickedQty) * 100) / 100)
-    const isSaleReturnReverse = r.taskType === 'sale_return_out'
-    let suggestions = []
-    let blockedByTasks = []
-    let pickPlanSummary = { unmatchedQty: 0, oversizedCaseCount: 0, minOversizedCaseQty: null }
-    let locationSummaries = []
-    if (remaining > 0) {
-      const grouped = await _fetchContainersForProducts([pid], warehouseId, taskId, {
-        onlyLockedByTask: isSaleReturnReverse,
-      })
-      const rawContainers = grouped[pid] || []
-      const plan = planPickSuggestions({
-        containers: rawContainers,
-        remaining,
-        taskId,
-        isSaleReturnReverse,
-      })
-      suggestions = plan.suggestions
-      pickPlanSummary = plan.pickPlanSummary
-      locationSummaries = plan.locationSummaries || []
-      if (!suggestions.length) {
-        const blocked = await _fetchBlockingTasks([pid], warehouseId, taskId)
-        blockedByTasks = blocked[pid] || []
-      }
-    }
     const totals = taskTotalById.get(taskId) || { totalRequired: requiredQty, totalPicked: pickedQty }
     return {
       taskId,
@@ -587,12 +624,13 @@ async function getMySkuPickDetail(productId, scopeWarehouseIds = null) {
       allowDecimalQty: r.allowDecimalQtySnapshot == null ? true : Number(r.allowDecimalQtySnapshot) === 1,
       taskTotalRequired: totals.totalRequired,
       taskTotalPicked: totals.totalPicked,
-      suggestions,
-      blockedByTasks,
-      pickPlanSummary,
-      locationSummaries,
+      suggestions: [],
+      blockedByTasks: [],
+      pickPlanSummary: { unmatchedQty: 0, oversizedCaseCount: 0, minOversizedCaseQty: null },
+      locationSummaries: [],
     }
-  }))
+  })
+  await _populateSkuPlans(pid, lines)
 
   const first = rows[0]
   const totalRequired = Math.round(lines.reduce((s, l) => s + l.requiredQty, 0) * 100) / 100

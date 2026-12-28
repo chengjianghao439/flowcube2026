@@ -9,6 +9,7 @@ export function createMemorySessionStore() {
   const messages = new Map(); // sessionId -> Message[]
   const proposals = new Map(); // proposalId -> Proposal
   const proposalLocks = new Set();
+  const heldSession = Symbol('heldSession');
   const sessionLockQueues = new Map(); // sessionId -> Promise chain
   const audits = [];
   let nextMsgId = 1;
@@ -56,16 +57,33 @@ export function createMemorySessionStore() {
       return this.getSession(session.id, userId);
     },
 
+    async withSessionRunLock(sessionId, userId, handler) {
+      return runWithSessionLock(sessionId, async () => {
+        const s = sessions.get(sessionId);
+        if (!s || s.deletedAt || s.userId !== Number(userId)) throw failure(404, 'SESSION_NOT_FOUND', '会话不存在或无权访问');
+        const locked = Object.create(this);
+        locked[heldSession] = sessionId;
+        return handler(locked, {
+          status: s.status,
+          quietSeconds: Math.floor((Date.now() - Date.parse(s.updatedAt)) / 1000),
+        });
+      });
+    },
+
     async getSession(sessionId, userId) {
       const s = sessions.get(sessionId);
       if (!s || s.deletedAt || s.userId !== Number(userId)) return null;
       let pendingProposals = 0;
+      let active = false;
       for (const p of proposals.values()) {
-        if (p.sessionId === s.id && p.userId === s.userId && ['pending_confirm', 'result_unknown'].includes(proposalStatus(p))) {
-          pendingProposals++;
-        }
+        if (p.sessionId !== s.id || p.userId !== s.userId) continue;
+        const status = proposalStatus(p);
+        if (status === 'pending_confirm' || status === 'result_unknown') pendingProposals++;
+        if (['confirmed', 'executing', 'verifying'].includes(status)) active = true;
       }
-      return { ...clone(s), pendingProposals };
+      // 仅修正读取结果。旧回执完成时，新一轮可能仍在授权复核，不能抢走它的续跑机会。
+      const status = s.status === 'awaiting_approval' && !pendingProposals && !active ? 'idle' : s.status;
+      return { ...clone(s), status, pendingProposals };
     },
 
     async listSessions(userId, { keyword = '', limit = 40, offset = 0 } = {}) {
@@ -119,6 +137,9 @@ export function createMemorySessionStore() {
       const s = sessions.get(sessionId);
       if (!s || s.deletedAt || s.userId !== Number(userId)) throw failure(404, 'SESSION_NOT_FOUND', '会话不存在');
       const list = messages.get(sessionId) || [];
+      if (msg.role === 'tool' && msg.toolCallId && msg.metadata?.proposalId && list.some(m =>
+        m.role === 'tool' && m.userId === Number(userId) && m.toolCallId === msg.toolCallId
+        && m.metadata?.proposalId === msg.metadata.proposalId)) return null;
       const now = new Date().toISOString();
       const row = {
         id: nextMsgId++,
@@ -144,10 +165,16 @@ export function createMemorySessionStore() {
 
     async listMessages(sessionId, userId, { afterSeq = 0, limit = 500 } = {}) {
       const list = messages.get(sessionId) || [];
-      return list
-        .filter(m => m.userId === Number(userId) && m.seq > Number(afterSeq || 0))
-        .slice(0, limit)
+      // 内存消息每个会话从 1 连续编号，无需每次分页都重扫旧消息。
+      const start = Math.max(0, Number(afterSeq) || 0);
+      return list.slice(start, start + Number(limit))
+        .filter(m => m.userId === Number(userId) && m.seq > start)
         .map(clone);
+    },
+
+    async getLatestUserMessage(sessionId, userId) {
+      const row = messages.get(sessionId)?.findLast(m => m.userId === Number(userId) && m.role === 'user');
+      return row ? { id: row.id, content: row.content } : null;
     },
 
     async createProposal(data) {
@@ -187,9 +214,9 @@ export function createMemorySessionStore() {
       return clone(p);
     },
 
-    async listSessionProposals(sessionId, userId) {
+    async listSessionProposals(sessionId, userId, { pendingOnly = false } = {}) {
       return [...proposals.values()]
-        .filter(p => p.sessionId === sessionId && p.userId === Number(userId))
+        .filter(p => p.sessionId === sessionId && p.userId === Number(userId) && (!pendingOnly || p.status === 'pending_confirm'))
         .sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)))
         .map(clone);
     },
@@ -197,7 +224,7 @@ export function createMemorySessionStore() {
     async withProposalLock(proposalId, userId, handler) {
       const p = proposals.get(proposalId);
       if (!p || p.userId !== Number(userId)) throw failure(404, 'PROPOSAL_NOT_FOUND', '待确认操作不存在或无权访问');
-      return runWithSessionLock(p.sessionId, async () => {
+      const perform = async () => {
         if (proposalLocks.has(proposalId)) {
           throw failure(409, 'PROPOSAL_BUSY', '该操作正在执行中，请稍候查看结果');
         }
@@ -215,6 +242,7 @@ export function createMemorySessionStore() {
             if (patch.preview !== undefined) currentProposal.preview = clone(patch.preview);
             if (patch.exportModel !== undefined) currentProposal.exportModel = clone(patch.exportModel);
             if (patch.preflightHash !== undefined) currentProposal.preflightHash = patch.preflightHash;
+            if (patch.warehouseIdsSnapshot !== undefined) currentProposal.warehouseIdsSnapshot = clone(patch.warehouseIdsSnapshot);
             if (patch.expiresAt !== undefined) currentProposal.expiresAt = patch.expiresAt instanceof Date ? patch.expiresAt.toISOString() : String(patch.expiresAt);
             if (patch.result !== undefined) currentProposal.result = clone(patch.result);
             if (patch.verification !== undefined) currentProposal.verification = clone(patch.verification);
@@ -226,7 +254,8 @@ export function createMemorySessionStore() {
         } finally {
           proposalLocks.delete(proposalId);
         }
-      });
+      };
+      return this[heldSession] === p.sessionId ? perform() : runWithSessionLock(p.sessionId, perform);
     },
 
     async updateProposal(proposalId, userId, patch) {
