@@ -353,6 +353,58 @@ test('postinstall, pinned get/undici and minimum Node contract are configured', 
   assert.equal(pkg.build.win.signExecutable, false);
 });
 
+test('前端和桌面工具的锁文件不能重新引入受影响的 minimatch 或 semver', () => {
+  const semver = desktopRequire('semver');
+  // GHSA-g3hv-75wg-m249、GHSA-c859-jr93-m5j4、GHSA-rfgr-cjwv-66j6。
+  const affected = {
+    minimatch: '>=7.0.0 <11.0.8',
+    semver: '<5.7.3 || >=6.0.0 <6.3.2 || >=7.0.0 <7.8.6',
+  };
+  function findings(packages) {
+    return Object.entries(packages).filter(([key, entry]) => {
+      const name = key.split('node_modules/').pop();
+      return Object.hasOwn(affected, name) && semver.satisfies(entry.version, affected[name]);
+    }).map(([key, entry]) => key + '@' + entry.version);
+  }
+  for (const [name, version] of [['minimatch', '9.0.9'], ['minimatch', '10.2.6'], ['minimatch', '11.0.7'], ['semver', '7.7.4']]) {
+    const key = 'node_modules/tool/node_modules/' + name;
+    assert.deepEqual(findings({ [key]: { version } }), [key + '@' + version]);
+  }
+  const issues = ['frontend', 'desktop'].flatMap(dir =>
+    findings(require('../' + dir + '/package-lock.json').packages).map(item => dir + '/' + item));
+  assert.deepEqual(issues, []);
+});
+
+test('打包文件筛选保留打印脚本与构建标识，排除开发文件和不匹配的单架构文件', async t => {
+  const { FileMatcher } = desktopRequire('app-builder-lib/out/fileMatcher');
+  const pkg = desktopRequire('./package.json');
+  const filter = new FileMatcher(desktop, desktop, value => value, pkg.build.files).createFilter();
+  for (const name of ['main.js', 'preload.js', '.git-build-sha', ...pkg.build.asarUnpack]) {
+    assert.equal(filter(path.join(desktop, name), { isDirectory: () => false }), true, name);
+  }
+  for (const name of ['build-support/patch-builder-download.cjs', 'lib/print.ps1.bak', 'lib/test.log']) {
+    assert.equal(filter(path.join(desktop, name), { isDirectory: () => false }), false, name);
+  }
+
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'flowcube-universal-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const asar = desktopRequire('@electron/asar');
+  const { mergeASARs } = desktopRequire('@electron/universal/dist/cjs/asar-utils');
+  const options = { x64AsarPath: path.join(dir, 'x64.asar'), arm64AsarPath: path.join(dir, 'arm64.asar'),
+    outputAsarPath: path.join(dir, 'merged.asar') };
+  for (const arch of ['x64', 'arm64']) {
+    const src = path.join(dir, arch);
+    await fs.mkdir(src);
+    await fs.writeFile(path.join(src, 'common.txt'), '两端共用');
+    if (arch === 'arm64') await fs.writeFile(path.join(src, 'arm64.txt'), '独立资源');
+    await asar.createPackage(src, options[arch + 'AsarPath']);
+  }
+  await assert.rejects(mergeASARs({ ...options, singleArchFiles: 'x64.*' }), /not covered by allowList/);
+  await mergeASARs({ ...options, singleArchFiles: 'arm64.*' });
+  assert.equal(asar.extractFile(options.outputAsarPath, 'arm64.txt').toString(), '独立资源');
+  assert.equal(asar.extractFile(options.outputAsarPath, 'common.txt').toString(), '两端共用');
+});
+
 test('打包器的 ASAR 写入与 Windows 安装器读取相容，打包临时目录在子进程退出后清理', async t => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'flowcube-asar-test-'));
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
