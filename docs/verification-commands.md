@@ -1481,6 +1481,13 @@ bash scripts/with-dev-env.sh npm --prefix frontend run test:unit -- src/lib/pdaC
 - 核对 [minimatch 匹配开销](https://github.com/advisories/GHSA-g3hv-75wg-m249)、[转义结果](https://github.com/advisories/GHSA-c859-jr93-m5j4) 和 [semver 范围解析](https://github.com/advisories/GHSA-rfgr-cjwv-66j6) 的修复范围。`test:builder-download-compat` 同时检查前端和桌面端的嵌套锁定版本、真实打包文件筛选、打印脚本和单架构资源合并的允许与拒绝。不要仅凭审计结果判断依赖兼容。
 - 更新后三端分别执行 `npm ci`、`npm ls --all`、`npm audit` 和 `npm audit --omit=dev`。回退须同时恢复同批清单、锁文件、适配和验证变更，在独立目录重新安装并重跑上述测试，不跨批拼接锁文件。
 
+**Windows NSIS 独立复验**
+
+1. 在干净的原生 Windows x64 环境使用 Node 22，确保能调用 `7z.exe`。在仓库根目录运行 `npm --prefix frontend ci`、`npm --prefix desktop ci` 和 `npm run test:builder-download-compat`。从 [electron-builder 官方归档](https://github.com/electron-userland/electron-builder-binaries/releases/download/nsis-3.0.4.1/nsis-3.0.4.1.7z) 取得固定的 3.0.4.1 包。
+2. 在 PowerShell 中把 `$archive` 和 `$dir` 分别设为归档绝对路径和一个尚不存在的工具目录绝对路径。执行 `node scripts/verify-windows-nsis.cjs prepare "$archive" "$dir"`。命令在解包前核对归档，再核对编译器摘要与版本，并编译空脚本验证默认插件能正常加载。任一步失败都停止，保留错误记录。
+3. 仅在上述命令成功后，在同一临时会话设 `$env:ELECTRON_BUILDER_NSIS_DIR = $dir`。沿用项目的构建前检查，使用隔离测试来源及一次性更新验证公钥，运行 `npm --prefix desktop run dist:win -- --publish never`。不得以其他平台生成的标记替代 v3.04。
+4. 运行 `node scripts/verify-windows-nsis.cjs check "<安装器路径>"` 核对安装器自身的 PE 应用清单并记录摘要。该步骤单独通过只说明清单匹配。另在全新的隔离 Windows 环境试装，核对安装退出码、安装目录与 `win-unpacked` 的逐文件摘要、应用图标及打印脚本。正式签名、升级与实体打印仍须独立验收。
+
 前端 Vite 6 的开发服务器需核对[安全公告 GHSA-p4f5-76q4-ffq7](https://github.com/advisories/GHSA-p4f5-76q4-ffq7)。在前端目录按锁文件安装后，用 `npm ls vite` 核实实际版本。该公告在 6.x 的修复版本为 6.4.6。升级后复测前端单元测试、桌面与 PDA 两种构建。
 
 ## 设计清单中的登录提示页

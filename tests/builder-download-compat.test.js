@@ -445,3 +445,50 @@ test('打包器的 ASAR 写入与 Windows 安装器读取相容，打包临时�
   assert.deepEqual(await fs.readdir(tmp), []);
   assert.equal(await fs.readFile(file, 'utf8'), body);
 });
+
+test('NSIS 原生编译须用 Windows x64，拒绝本机交叉编译和 Wine 环境', () => {
+  const { checkHost } = require('../scripts/verify-windows-nsis.cjs');
+  const host = { platform: 'win32', arch: 'x64', type: 'Windows_NT', machine: 'x86_64', env: {} };
+  assert.doesNotThrow(() => checkHost(host));
+  for (const delta of [
+    { platform: 'darwin' }, { platform: 'linux' }, { type: 'Linux' }, { arch: 'ia32' }, { machine: 'arm64' },
+    { env: { WINEPREFIX: '/tmp/wine' } }, { env: { WINELOADER: 'wine' } },
+  ]) assert.throws(() => checkHost({ ...host, ...delta }), /Windows x64/);
+});
+
+test('NSIS 必须在 PE 清单中声明 v3.04，拒绝旧环境标记和附加的同名文本', () => {
+  const { verifyInstaller } = require('../scripts/verify-windows-nsis.cjs');
+  const { NtExecutable, NtExecutableResource } = desktopRequire('resedit');
+  function sample(version, type = 24) {
+    const exe = NtExecutable.createEmpty(false, false);
+    const resources = NtExecutableResource.from(exe);
+    const xml = '<assembly><description>Nullsoft Install System ' + version + '</description></assembly>';
+    resources.entries.push({ type, id: 1, lang: 1033, codepage: 65001, bin: Uint8Array.from(Buffer.from(xml)).buffer });
+    resources.outputResource(exe);
+    return Buffer.from(exe.generate());
+  }
+  assert.doesNotThrow(() => verifyInstaller(sample('v3.04')));
+  const appended = Buffer.from('Nullsoft Install System v3.04');
+  for (const version of ['v27-Nov-2019.cvs', 'v3.11', 'v3.040', 'v3x04', 'v3.04-beta']) {
+    assert.throws(() => verifyInstaller(Buffer.concat([sample(version), appended])), /NSIS v3\.04/);
+  }
+  assert.throws(() => verifyInstaller(sample('v3.04', 10)), /NSIS v3\.04/);
+  assert.throws(() => verifyInstaller(appended));
+});
+
+test('NSIS 解包前核对归档，不接管已有目录或执行未知编译器', async t => {
+  const { prepareCompiler, probeCompiler } = require('../scripts/verify-windows-nsis.cjs');
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'flowcube-nsis-guard-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const archive = path.join(dir, 'nsis.7z');
+  const dest = path.join(dir, 'tools');
+  await fs.writeFile(archive, 'unverified');
+  assert.throws(() => prepareCompiler(archive, dest), /SHA256 mismatch/);
+  await assert.rejects(fs.access(dest), { code: 'ENOENT' });
+  await fs.mkdir(path.join(dest, 'Bin'), { recursive: true });
+  const fake = path.join(dest, 'Bin', 'makensis.exe');
+  await fs.writeFile(fake, 'not the approved compiler');
+  assert.throws(() => prepareCompiler(archive, dest), /工具目录已存在/);
+  assert.throws(() => probeCompiler(dest), /编译器摘要/);
+  assert.equal(await fs.readFile(fake, 'utf8'), 'not the approved compiler');
+});
