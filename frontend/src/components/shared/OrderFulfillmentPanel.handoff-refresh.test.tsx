@@ -11,6 +11,10 @@ vi.mock('@/hooks/useActiveWorkspaceTab', () => ({ useActiveWorkspaceTab: () => t
 let host: HTMLDivElement, root: Root, qc: QueryClient
 beforeEach(() => { vi.clearAllMocks(); onlineManager.setOnline(true); Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true }); host = document.createElement('div'); document.body.append(host); root = createRoot(host); qc = new QueryClient({ defaultOptions: { queries: { retry: false } } }) })
 afterEach(() => { act(() => root.unmount()); qc.clear(); host.remove(); onlineManager.setOnline(true) })
+// 直接比对原始 href，避免选择器引擎对含 & 和多个等号的地址做二次解析。
+function hasHandoff(href: string) {
+  return [...host.querySelectorAll('a')].some(link => link.getAttribute('href') === href)
+}
 type ActiveDocument = Exclude<FulfillmentType, 'sale'>
 const cached = (type: ActiveDocument, key: string): FulfillmentDocument => ({ type, id: 12, canManage: true, owners: [], commitments: [], expectedDate: null, impacts: [], detectedCount: 1,
   issues: [{ id: 1, document_type: type, document_id: 12, source: 'auto', source_key: key, title: '原事项', reason: '原原因', action_path: '', status: 'open', owner_id: null, ownerName: null, due_at: null, result: null, version: 1, overdue: 0, dueSoon: 0 }] })
@@ -25,14 +29,14 @@ test.each(targets)('旧缓存 %s/%s 挂起重读时禁止交接，保留普通�
   vi.mocked(getFulfillment).mockImplementation(() => new Promise(resolve => { finish = resolve }))
   await render(type)
   expect(qc.getQueryState(['fulfillment', type, 12])?.fetchStatus).toBe('fetching')
-  expect(host.querySelector(`a[href="${href}"]`)).toBeNull()
+  expect(hasHandoff(href)).toBe(false)
   expect(host.textContent).toContain('正在重新读取事项，稍后再交接')
   expect(host.textContent).toContain('原原因')
   await act(async () => [...host.querySelectorAll('button')].find(button => button.textContent === '处理')!.click())
   const textarea = host.querySelector('textarea')!
   await act(async () => { Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(textarea, '未保存的进展'); textarea.dispatchEvent(new Event('input', { bubbles: true })) })
   await act(async () => finish(data)); await act(async () => { await new Promise(resolve => setTimeout(resolve, 5)) })
-  expect(host.querySelector(`a[href="${href}"]`)).not.toBeNull()
+  expect(hasHandoff(href)).toBe(true)
   expect(host.querySelector('textarea')!.value).toBe('未保存的进展')
 })
 test.each(targets)('旧缓存 %s/%s 重读失败不能继续交接', async (type, key, href) => {
@@ -41,7 +45,7 @@ test.each(targets)('旧缓存 %s/%s 重读失败不能继续交接', async (type
   vi.mocked(getFulfillment).mockImplementation(() => new Promise((_, reject) => { fail = reject }))
   await render(type)
   await act(async () => fail(new Error('重读失败'))); await act(async () => { await new Promise(resolve => setTimeout(resolve, 5)) })
-  expect(host.querySelector(`a[href="${href}"]`)).toBeNull()
+  expect(hasHandoff(href)).toBe(false)
   expect(host.querySelector('[role="alert"]')?.textContent).toContain('重读失败')
   expect(host.textContent).toContain('已填写的进展和日期保留')
 })
@@ -54,7 +58,7 @@ test.each(targets)('离线暂停的 %s/%s 不交接，恢复网络并重读后�
   await render(type)
   expect(qc.getQueryState(['fulfillment', type, 12])?.fetchStatus).toBe('paused')
   expect(getFulfillment).not.toHaveBeenCalled()
-  expect(host.querySelector(`a[href="${href}"]`)).toBeNull()
+  expect(hasHandoff(href)).toBe(false)
   expect(host.textContent).toContain('网络已暂停，等待恢复后重新读取事项')
   await act(async () => [...host.querySelectorAll('button')].find(button => button.textContent === '处理')!.click())
   const textarea = host.querySelector('textarea')!
@@ -62,8 +66,8 @@ test.each(targets)('离线暂停的 %s/%s 不交接，恢复网络并重读后�
   await act(async () => onlineManager.setOnline(true))
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 5)) })
   expect(qc.getQueryState(['fulfillment', type, 12])?.fetchStatus).toBe('fetching')
-  expect(host.querySelector(`a[href="${href}"]`)).toBeNull()
+  expect(hasHandoff(href)).toBe(false)
   await act(async () => finish(data)); await act(async () => { await new Promise(resolve => setTimeout(resolve, 5)) })
-  expect(host.querySelector(`a[href="${href}"]`)).not.toBeNull()
+  expect(hasHandoff(href)).toBe(true)
   expect(host.querySelector('textarea')!.value).toBe('离线期间的进展')
 })

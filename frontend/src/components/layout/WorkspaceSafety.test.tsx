@@ -182,8 +182,21 @@ test.each(['活动', '隐藏'].flatMap(visibility => nonErrorCases.map(([name, v
   const original = input('/sale/1')!, scroll = original.closest<HTMLElement>('[data-workspace-scroll]')!
   scroll.scrollTop = 246
   pages.crashValue = value; pages.crashPath = '/sale/2'
-  if (visibility === '隐藏') await act(async () => pages.update.get('/sale/2')!('合成隐藏页回调'))
-  else await open('/sale/2')
+  // jsdom 27 的虚拟控制台会读取 cause.stack，把空值异常改成另一个 TypeError。
+  // 仅接收本例明确抛出的空值，核实浏览器原始事件和 React 边界日志两份证据。
+  const observed: string[] = []
+  function recordNullish(event: ErrorEvent) {
+    observed.push(event.message)
+    if (event.error == null && event.message === 'uncaught exception: ' + message) event.preventDefault()
+  }
+  if (value == null) window.addEventListener('error', recordNullish)
+  try {
+    if (visibility === '隐藏') await act(async () => pages.update.get('/sale/2')!('合成隐藏页回调'))
+    else await open('/sale/2')
+  } finally {
+    if (value == null) window.removeEventListener('error', recordNullish)
+  }
+  if (value == null) expect([...new Set(observed)]).toEqual(['uncaught exception: ' + message])
   expect(input('/sale/1')).toBe(original)
   expect(original.value).toBe('非Error旁页原草稿')
   expect(input('/sale/1', '筛选')!.value).toBe('原筛选保持'); expect(scroll.scrollTop).toBe(246)

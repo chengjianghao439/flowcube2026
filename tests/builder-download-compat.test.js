@@ -352,3 +352,44 @@ test('postinstall, pinned get/undici and minimum Node contract are configured', 
   assert.equal(pkg.devDependencies['electron-builder'], '26.15.3');
   assert.equal(pkg.build.win.signExecutable, false);
 });
+
+test('打包器的 ASAR 写入与 Windows 安装器读取相容，打包临时目录在子进程退出后清理', async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'flowcube-asar-test-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const src = path.join(dir, 'app');
+  const file = path.join(src, 'package.json');
+  const resourcePath = path.join(dir, 'out');
+  await fs.mkdir(src);
+  await fs.mkdir(resourcePath);
+  const body = JSON.stringify({ name: 'flow-test', description: '中文标签', version: '1.0.0' });
+  await fs.writeFile(file, body);
+  const { AsarPackager } = desktopRequire('app-builder-lib/out/asar/asarUtil');
+  const packager = new AsarPackager({ info: { getWorkspaceRoot: async () => dir } },
+    { resourcePath, defaultDestination: resourcePath, options: {} });
+  await packager.pack([{ src, destination: resourcePath, files: [file], metadata: new Map([[file, await fs.stat(file)]]) }]);
+  const installer = createRequire(desktopRequire.resolve('electron-winstaller'));
+  assert.equal(installer('@electron/asar').extractFile(path.join(resourcePath, 'app.asar'), 'package.json').toString(), body);
+  const tmp = path.join(dir, 'tmp');
+  await fs.mkdir(tmp);
+  const helper = desktopRequire.resolve('electron-winstaller/lib/temp-utils');
+  const code = `
+    const assert = require('node:assert/strict');
+    const fs = require('node:fs');
+    const path = require('node:path');
+    const { createTempDir } = require(process.argv[1]);
+    (async () => {
+      const [a, b] = await Promise.all([createTempDir('si-'), createTempDir('si-')]);
+      assert.notEqual(a, b);
+      for (const dir of [a, b]) {
+        assert.equal(path.dirname(path.dirname(dir)), fs.realpathSync(process.env.APP_BUILDER_TMP_DIR));
+        fs.writeFileSync(path.join(dir, 'fixture'), 'ok');
+      }
+      await assert.rejects(createTempDir('../invalid'), /无效/);
+    })().catch(e => { console.error(e); process.exitCode = 1; });
+  `;
+  execFileSync(process.execPath, ['-e', code, helper], {
+    timeout: 15000, env: { ...process.env, APP_BUILDER_TMP_DIR: tmp, TMP_DIR_MANAGER_ENSURE_REMOVED_ON_EXIT: 'true' },
+  });
+  assert.deepEqual(await fs.readdir(tmp), []);
+  assert.equal(await fs.readFile(file, 'utf8'), body);
+});

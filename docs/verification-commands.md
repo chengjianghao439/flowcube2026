@@ -1468,6 +1468,13 @@ bash scripts/with-dev-env.sh npm --prefix frontend run test:unit -- src/lib/pdaC
 4. 打印依赖跑 `test:label`、`test:print`、`smoke:print-queue`、`smoke:print-template-preview`，检查中文、条码、Logo 和纸张尺寸，实际出纸单独验收。库存和数据库用独立实例验证首次连接、迁移和重连，跑 `smoke:mainline`、`smoke:concurrency-guards` 和相关业务回归。桌面下载与安装包依赖跑 `test:builder-download-compat` 并核实 Windows 构建。命令均用 `npm run`，本地数据库回归遵照本页独立测试库规则。
 5. 禁止机器人自动合并或发版。按授权人工核对最新提交的测试及安全门禁，同批变更仍须组合验证。升级合入后随正常版本发布，合并不触发正式发布。逐项核实过期、重复或已被兼容修复取代的申请，核对分支头、独有改动及其他引用后关闭，按发布收尾规则清理。申请仍对应有效问题时保留并记录原因，不能只凭年龄或测试失败删除。
 
+### 导入、测试环境与打包依赖的兼容复核
+
+- 导入进程直接使用 `jszip/lib/crc32`、`saxes` 和 `fast-csv`，在后端生产依赖中声明。ExcelJS 复用 fast-csv 5，归档辅助库使用提供同步展开接口的 glob 15。仅对这两个调用方单独指定版本。检查两个归档入口、中文 CSV 和 XLSX 往返，另跑 `test:export`、`smoke:masterdata-import` 及打印回归。
+- 前端测试环境使用 jsdom 27，移除已弃用的编码模块。空值异常需同时核对原始事件与页面隔离日志，交接链接按完整 href 属性取值，PDA 返回按钮明确读屏名称。运行全部前端单测和两端构建。axios、es-toolkit 等沿用原版本范围，随锁文件复核。
+- 桌面打包器保持 26.15.3 及其下载校验。ASAR 4 替换旧版依赖的通配链。Windows 安装器仅调用 `temp.track()` 和回调式 `mkdir`，本地开发依赖将这两项委托给打包器的 temp-file。安装器升级时核对其调用面，再决定能否移除此适配。运行 `test:builder-download-compat`，核对真实写入与解包、临时目录隔离和退出清理。另验 Windows 构建、打印脚本解包和客户端安装。
+- 复核三端 `npm ls --all`、完整审计和 `npm audit --omit=dev`。前端类型检查工具的 minimatch、桌面打包工具的 minimatch 和 semver 按月核对上游兼容修复，出现更高等级告警时提前处理。回退须同时恢复同批清单、锁文件、适配和验证变更，在独立目录重新安装并重跑上述测试，不跨批拼接锁文件。
+
 前端 Vite 6 的开发服务器需核对[安全公告 GHSA-p4f5-76q4-ffq7](https://github.com/advisories/GHSA-p4f5-76q4-ffq7)。在前端目录按锁文件安装后，用 `npm ls vite` 核实实际版本。该公告在 6.x 的修复版本为 6.4.6。升级后复测前端单元测试、桌面与 PDA 两种构建。
 
 ## 设计清单中的登录提示页

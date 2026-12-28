@@ -84,3 +84,57 @@ test('公钥缺失不放宽驱动安全默认值，仅接受合规的 RSA 公钥
     assert.throws(() => config(invalid), /认证公钥格式无效/)
   }
 })
+
+function checkPackageTree(dir, manifest, packages) {
+  if (dir === 'backend') {
+    for (const name of ['fast-csv', 'jszip', 'saxes']) {
+      const declared = manifest.dependencies?.[name]
+      assert.ok(declared, name + ' 必须声明为后端运行依赖')
+      assert.equal(packages[''].dependencies[name], declared)
+      assert.ok(packages['node_modules/' + name]?.version)
+    }
+  }
+  const retired = { backend: ['glob', 'inflight', 'lodash.isequal'], frontend: ['whatwg-encoding'], desktop: ['glob', 'inflight', 'rimraf'] }
+  for (const [path, entry] of Object.entries(packages)) {
+    const name = path.split('node_modules/').pop()
+    if (retired[dir].includes(name)) assert.ok(!entry.deprecated, dir + ' 又引入弃用包 ' + path)
+  }
+}
+
+test('导入解析器不依赖间接安装，三端锁文件不再引入已清理的弃用链', () => {
+  for (const dir of ['backend', 'frontend', 'desktop']) {
+    const manifest = require('../' + dir + '/package.json')
+    const { packages } = require('../' + dir + '/package-lock.json')
+    checkPackageTree(dir, manifest, packages)
+    const name = dir === 'frontend' ? 'whatwg-encoding' : 'inflight'
+    const nested = 'node_modules/tool/node_modules/' + name
+    assert.throws(() => checkPackageTree(dir, manifest, { ...packages, [nested]: { deprecated: '已弃用' } }), /又引入弃用包/)
+    if (dir === 'backend') {
+      for (const name of ['fast-csv', 'jszip', 'saxes']) {
+        const dependencies = { ...manifest.dependencies }
+        delete dependencies[name]
+        assert.throws(() => checkPackageTree(dir, { dependencies }, packages), /必须声明/)
+      }
+    }
+  }
+})
+
+test('导入依赖支持中文 CSV、四位价格及压缩工作簿往返，两个归档调用者仍可展开文件', async () => {
+  const backendRequire = require('node:module').createRequire(require.resolve('../backend/package.json'))
+  const Excel = backendRequire('exceljs')
+  const csv = backendRequire('fast-csv')
+  const rows = [['名称', '报价'], ['配件,蓝色', '1.2345']]
+  const source = await csv.writeToBuffer(rows, { writeBOM: true })
+  const book = new Excel.Workbook()
+  const sheet = await book.csv.read(require('node:stream').Readable.from([source]), { map: value => value })
+  assert.deepEqual(sheet.getSheetValues().slice(1).map(row => row.slice(1)), rows)
+  const buffer = await book.xlsx.writeBuffer()
+  const reloaded = new Excel.Workbook()
+  await reloaded.xlsx.load(buffer)
+  assert.deepEqual(reloaded.worksheets[0].getSheetValues().slice(1).map(row => row.slice(1)), rows)
+  assert.equal((await reloaded.csv.writeBuffer()).toString(), '名称,报价\n"配件,蓝色",1.2345')
+  for (const name of ['archiver', 'zip-stream']) {
+    const local = require('node:module').createRequire(backendRequire.resolve(name))
+    assert.deepEqual(local('archiver-utils/file').expand({ cwd: __dirname }, ['dependency-pol*.test.js']), ['dependency-policy.test.js'])
+  }
+})
