@@ -827,3 +827,69 @@ test('手工打印机不能将无效仓库静默改为不限仓', async () => {
     await assert.rejects(service.create({ name: '合成', type: 1, code: 'P', warehouseId }), { statusCode: 400 })
   }
 })
+
+// 实际模板服务和事务封装只替换数据库连接，覆盖提交与释放不是同一个结果的情况。
+function templateCreationFixture(fault = '') {
+  const events = []
+  const failure = new Error('模板测试故障 ' + fault)
+  const conn = {
+    async beginTransaction() { events.push('begin') },
+    async commit() { events.push('commit'); if (fault === 'commit') throw failure },
+    async rollback() { events.push('rollback') },
+    release() { events.push('release') },
+    destroy() { events.push('destroy') },
+    async query(sql, params) {
+      if (sql.includes('GET_LOCK(')) {
+        events.push('lock')
+        assert.match(sql, /DATABASE\(\)/)
+        if (fault === 'lock') throw failure
+        return [[{ acquired: fault === 'busy' ? 0 : 1, lockName: 'test-template-lock' }]]
+      }
+      if (sql.includes('RELEASE_LOCK(')) {
+        events.push('unlock')
+        assert.deepEqual(params, ['test-template-lock'])
+        if (fault === 'unlock' || fault === 'both') throw new Error('解锁断连')
+        return [[{ released: fault === 'lost' ? null : 1 }]]
+      }
+      if (sql.includes('FOR UPDATE')) { events.push('rows'); return [[]] }
+      if (sql.includes('INSERT INTO print_templates')) {
+        events.push('insert')
+        if (fault === 'insert' || fault === 'both') throw failure
+        return [{ insertId: 71 }]
+      }
+      if (sql.includes('UPDATE print_templates SET is_default')) { events.push('default'); return [{}] }
+      throw Error('未预期的模板查询')
+    },
+  }
+  const svc = load('backend/src/modules/print-templates/print-templates.service.js', dbStub({
+    async getConnection() { events.push('borrow'); return conn },
+  }))
+  const create = () => svc.create({ type: 8, name: '标签', layout: require('../backend/src/modules/print-templates/builtin-layouts').builtinLayout(8) })
+  return { create, events, failure }
+}
+
+test('打印模板首建互斥覆盖同一连接上的事务，提交成功后解锁异常不重发', async () => {
+  for (const fault of ['', 'unlock', 'lost']) {
+    const f = templateCreationFixture(fault)
+    assert.deepEqual(await f.create(), { id: 71 })
+    assert.deepEqual(f.events, ['borrow', 'lock', 'begin', 'rows', 'insert', 'default', 'commit', 'unlock', fault ? 'destroy' : 'release'])
+  }
+})
+
+test('首建锁等待未获准不写入，回滚或断连不吞原异常、不归还状态不明的连接', async () => {
+  const busy = templateCreationFixture('busy')
+  await assert.rejects(busy.create(), e => e.code === 'PRINT_TEMPLATE_BUSY')
+  assert.deepEqual(busy.events, ['borrow', 'lock', 'release'])
+  for (const fault of ['lock', 'insert', 'both', 'commit']) {
+    const f = templateCreationFixture(fault)
+    await assert.rejects(f.create(), e => e === f.failure)
+    const expected = ['borrow', 'lock']
+    if (fault !== 'lock') {
+      expected.push('begin', 'rows', 'insert')
+      if (fault === 'commit') expected.push('default', 'commit')
+      expected.push('rollback', 'unlock')
+    }
+    expected.push(['both', 'lock'].includes(fault) ? 'destroy' : 'release')
+    assert.deepEqual(f.events, expected)
+  }
+})

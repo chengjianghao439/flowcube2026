@@ -23,6 +23,16 @@ async function withTransaction(fn, { pool = null, conn = null, onRollback = null
   }
   const targetPool = pool || getDefaultPool()
   const c = await targetPool.getConnection()
+  try {
+    return await runTransactionOnConnection(c, fn, onRollback)
+  } finally {
+    c.release()
+  }
+}
+
+// 仅用于已独占借出、还没有事务的连接。调用方负责在事务结束后清理会话资源并归还连接。
+// 如果已在事务中，继续使用 withTransaction(fn, { conn })，不能在此重复开启事务。
+async function runTransactionOnConnection(c, fn, onRollback = null) {
   let committed = false
   try {
     await c.beginTransaction()
@@ -40,7 +50,6 @@ async function withTransaction(fn, { pool = null, conn = null, onRollback = null
     throw err
   } finally {
     resetLockOrder(c)
-    c.release()
   }
 }
 
@@ -88,5 +97,6 @@ async function withIdempotentTransaction(
 
 module.exports = {
   withTransaction,
+  runTransactionOnConnection,
   withIdempotentTransaction,
 }
