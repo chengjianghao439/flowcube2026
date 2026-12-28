@@ -118,7 +118,7 @@
 
 - `node --test tests/stockcheck-transaction-lifecycle.test.js` 随 `npm run test:confirmed-audit` 执行。它通过实际盘点入口核对列表、总数和 PDA 任务的范围及参数、账面排除条件、正式版本、回放与失败后的连接收尾。拆分模块时须让测试替身沿真实依赖生效，禁止加载真实数据库连接。
 - `npm --prefix frontend run test:unit -- src/pages/pda/stockcheck.scan-ui.test.tsx src/pages/pda/stockcheck.recovery.test.tsx src/pages/pda/stockcheck-versions.test.ts` 检查扫码、冲突后保留本机输入、两种模式的待核对记录及跨仓隔离。
-- `npm run smoke:warehouse-masterdata` 先按仓创建同名区域，再验证货架不能选用异仓的同名区域。`npm run smoke:mainline` 为合成标签机临时绑定商品条码用途并按 ID 释放。`npm run smoke:audit-remediation` 独立校验跨仓新任务被拒，以及同一台电脑也无法领取、回报旧异仓任务。`npm run smoke:print-queue` 覆盖打印任务各 ID 路由的非法编号。
+- `npm run smoke:warehouse-masterdata` 先按仓创建同名区域，再验证货架不能选用异仓的同名区域。分拣格在真实绑定后验证旧页缺少原任务返回 400，带原任务和请求键的越仓操作返回 403，原绑定保持。授权释放后核对双向解绑与同键回放，按本轮格位、用户和请求键清理回执。`npm run smoke:mainline` 为合成标签机临时绑定商品条码用途并按 ID 释放。`npm run smoke:audit-remediation` 独立校验跨仓新任务被拒，以及同一台电脑也无法领取、回报旧异仓任务。`npm run smoke:print-queue` 覆盖打印任务各 ID 路由的非法编号。
 - `npm run test:query-loop` 与 `npm run test:sorting-bin-handoff` 一起检查分拣格补分。多个仓只预查一次空格，空队列不查库，单仓失败后继续处理其他仓。销售或仓库取消任务后，只能在持有事务的一方完成提交和释放连接后补分。
 - `npm run test:security-scan-remediation` 包含期初库存同键续传。原批次处于待核实状态时可补齐失败行。核实中、已完成、已取消、待 ERP 确认、已确认待落账均须保留原批次，失败行不能计为成功。
 - `npm run smoke:security-scan-remediation` 与 `npm run smoke:audit-remediation` 分开验证非复核员建箱、复核员设备仓不匹配、盘点跨仓、设备缺仓和越权改仓。测试要检查具体错误码或持久化结果，避免只凭 HTTP 403 判断拒绝原因。
@@ -475,6 +475,8 @@ AST 文案和数量覆盖守卫依赖 frontend 的 TypeScript，必须在安装�
 `npm run smoke:price-change-history`（独立回环测试库，Tests CI 报表冒烟段）：改价审批的**历史旧价**必须是**审批瞬间的真实当前价**——申请 old=100 → 期间主档改到 120 → 审批 110 ⇒ `product_items=110`（审批覆盖语义不变），而本次审批写入的 `product_price_history` 行必须是 **120→110**（用申请时快照即失真）。另覆盖**商品在审批期间被软删**：必须 409 `PRICE_CHANGE_PRODUCT_MISSING` 并回滚整个审批事务，申请与审批实例保持待审批、无伪历史。
 
 `npm run smoke:product-price-history-integrity`（独立回环测试库，Tests CI 报表冒烟段，**紧邻上条**）：**商品手工改价的一致性**——① **并发**两次手工改同一商品 ⇒ `product_price_history` 必须是**连贯链**（同一 `price_type` 上每条的 `old_price` = 上一条的 `new_price`），且商品当前值 = 链尾 `new_price`（根因是 `products.update` 曾在事务外读快照）；② `allowDecimalQty` **未传**时保持原值，其中 `allow_decimal_qty IS NULL` 的既定语义是**默认允许小数**（迁移 254），不得在读裸列时当成 0；③ 对**已软删**商品改价必须**明确失败**，且**不写**单位 / 库存策略 / 价格历史等任何脏数据。运行需显式隔离库 + 回环（同本文件测试库约定），命令见本文件开头的环境要求。
+
+连续执行时，`smoke:product-price-history-integrity` 使用当前测试上下文准备的未删除供应商，只复用有效的商品分类。供应商 1 不存在或已删除时仍须验证同版本并发仅一人成功，冲突方重新读取并改价，且价格历史连贯。
 
 **上述三条商品价格相关套件（`smoke:product-price-version-guard`、`smoke:price-change-history`、`smoke:product-price-history-integrity`）自备分类种子**：在**零分类**的全新隔离库上直接可跑——优先复用库中已有分类，**没有则自建一条**并在 `finally` 按 ID 删除（保留他人数据），跑完复查**自建分类残留为 0**。它们**不依赖**「库里预先存在商品分类」这一环境前提（2026-09-29 修复：此前依赖首条分类，CI 新库无分类即失败）。
 

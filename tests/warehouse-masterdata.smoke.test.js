@@ -14,6 +14,7 @@ const { WT_STATUS } = require('../backend/src/constants/warehouseTaskStatus')
 const tables = { warehouses: 'inventory_warehouses', locations: 'warehouse_locations', racks: 'warehouse_racks', 'sorting-bins': 'sorting_bins' }
 async function main() {
   const mark = `WM${randomBytes(4).toString('hex')}`, owned = new Map(), counts = {}, failures = []
+  const releaseKey = `${mark}-release`
   let server, actor, reader, denied, scoped
   const ids = table => owned.get(table) || []
   const remember = (table, id) => { if (!owned.has(table)) owned.set(table, []); if (!ids(table).includes(Number(id))) ids(table).push(Number(id)); return Number(id) }
@@ -45,8 +46,9 @@ async function main() {
     for (const mod of Object.keys(tables)) app.use(`/api/${mod}`, require(`../backend/src/modules/${mod}/${mod}.routes`))
     app.use(require('../backend/src/middleware/errorHandler'))
     server = await new Promise(resolve => { const s = app.listen(0, '127.0.0.1', () => resolve(s)) })
-    const req = async (mod, path='', method='GET', body, user=actor) => {
+    const req = async (mod, path='', method='GET', body, user=actor, requestKey) => {
       const headers = { 'Content-Type': 'application/json' }
+      if (requestKey) headers['X-Request-Key'] = requestKey
       if (user) headers.Authorization = `Bearer ${await issueFixtureAccessToken(pool, user, { expiresIn: '10m' })}`
       const r = await fetch(`http://127.0.0.1:${server.address().port}/api/${mod}${path}`, { method, headers, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(10000) })
       const payload = await r.json()
@@ -55,7 +57,12 @@ async function main() {
       if (mod === 'sorting-bins' && path === '/batch' && Array.isArray(payload.data)) for (const row of payload.data) remember(tables[mod], row.id)
       return { status: r.status, ...payload }
     }
-    const expect = async (mod, label, path, method, body, status, user=actor) => { const r=await req(mod,path,method,body,user); check(mod,`${label} HTTP`,r.status,status); check(mod,`${label} 信封`,r.success,status<400); return r.data }
+    const expect = async (mod, label, path, method, body, status, user=actor, requestKey) => {
+      const r = await req(mod, path, method, body, user, requestKey)
+      check(mod, `${label} HTTP`, r.status, status)
+      check(mod, `${label} 信封`, r.success, status < 400)
+      return r.data
+    }
     const create = (mod, body) => expect(mod,'创建','', 'POST',body,mod==='sorting-bins'?200:201)
     for (const mod of Object.keys(tables)) {
       await expect(mod,'未登录','', 'GET',undefined,401,null)
@@ -163,7 +170,6 @@ async function main() {
     check('sorting-bins','批量跳过既有',(await expect('sorting-bins','批量重放','/batch','POST',{warehouseId:whA.id,prefix,from:1,to:2},200))?.length,0)
     await expect('sorting-bins','越仓下拉',`/warehouse/${whB.id}`,'GET',undefined,403,scoped)
     await expect('sorting-bins','越仓更新',`/${binB.id}`,'PATCH',{remark:mark},403,scoped)
-    await expect('sorting-bins','越仓释放',`/${binB.id}/release`,'POST',{},403,scoped)
     await expect('sorting-bins','越仓删除',`/${binB.id}`,'DELETE',undefined,403,scoped)
     await expect('sorting-bins','容量校验',`/${binA.id}`,'PATCH',{capacity:0},400)
     await expect('sorting-bins','更新容量备注',`/${binA.id}`,'PATCH',{capacity:10,remark:`${mark}改`},200)
@@ -180,7 +186,17 @@ async function main() {
     check('sorting-bins','跨仓商品扫描不泄漏',(await req('sorting-bins',`/scan?code=${mark}`,'GET',undefined,scoped)).data,null)
     check('sorting-bins','不限仓扫码返回真实任务',(await req('sorting-bins',`/scan?code=${mark}`)).data?.taskId,task)
     await expect('sorting-bins','占用禁止删除',`/${binB.id}`,'DELETE',undefined,400)
-    await expect('sorting-bins','释放真实绑定',`/${binB.id}/release`,'POST',{},200)
+    const releasePath = '/' + binB.id + '/release'
+    const releaseBody = { expectedTaskId: task }
+    const oldPage = await req('sorting-bins', releasePath, 'POST', {})
+    check('sorting-bins', '旧页缺少任务时要求刷新', [oldPage.status, oldPage.code], [400, 'SORTING_BIN_RELEASE_TARGET_REQUIRED'])
+    await expect('sorting-bins', '越仓释放', releasePath, 'POST', releaseBody, 403, scoped, releaseKey)
+    const [[occupied]] = await pool.query('SELECT status,current_task_id FROM sorting_bins WHERE id=?', [binB.id])
+    check('sorting-bins', '拒绝释放后原任务仍占格', [occupied.status, occupied.current_task_id], [2, task])
+    const receipt = await expect('sorting-bins', '释放真实绑定', releasePath, 'POST', releaseBody, 200, actor, releaseKey)
+    check('sorting-bins', '释放回执对应原格和原任务', [receipt?.binId, receipt?.taskId], [binB.id, task])
+    const replay = await expect('sorting-bins', '同键查回原释放', releasePath, 'POST', releaseBody, 200, actor, releaseKey)
+    check('sorting-bins', '同键只回放一次释放结果', [replay?.replayed, replay?.binId, replay?.taskId], [true, binB.id, task])
     const [[released]]=await pool.query('SELECT sorting_bin_id,sorting_bin_code FROM warehouse_tasks WHERE id=?',[task])
     check('sorting-bins','释放清空任务引用',[released.sorting_bin_id,released.sorting_bin_code],[null,null])
     const releasedBin=(await req('sorting-bins',`?keyword=${binB.code}`)).data[0]
@@ -204,6 +220,13 @@ async function main() {
   } finally {
     if(server)await new Promise(resolve=>server.close(resolve))
     try {
+      if (ids('sorting_bins').length && ids('sys_users').length) {
+        const where = "resource_type='sorting_bin' AND resource_id IN (?) AND user_id IN (?) AND request_key=?"
+        const params = [ids('sorting_bins'), ids('sys_users'), releaseKey]
+        await pool.query('DELETE FROM operation_requests WHERE ' + where, params)
+        const [[row]] = await pool.query('SELECT COUNT(*) n FROM operation_requests WHERE ' + where, params)
+        assert.equal(Number(row.n), 0, 'cleanup sorting bin receipt')
+      }
       for(const [table,col,values] of [['auth_audit_logs','user_id',ids('sys_users')],['user_warehouse_scope','user_id',ids('sys_users')],['sys_role_permissions','role_id',ids('sys_roles')]])if(values.length){await pool.query(`DELETE FROM ${table} WHERE ${col} IN (?)`,[values]);const [[r]]=await pool.query(`SELECT COUNT(*) n FROM ${table} WHERE ${col} IN (?)`,[values]);assert.equal(Number(r.n),0)}
       for(const table of ['warehouse_task_items','warehouse_tasks','sorting_bins','inventory_containers','inventory_stock','inventory_logs','warehouse_locations','warehouse_racks','warehouse_areas','product_items','inventory_warehouses','sys_users','sys_roles'])if(ids(table).length){await pool.query(`DELETE FROM ${table} WHERE id IN (?)`,[ids(table)]);const [[r]]=await pool.query(`SELECT COUNT(*) n FROM ${table} WHERE id IN (?)`,[ids(table)]);assert.equal(Number(r.n),0,`cleanup ${table}`)}
       console.log('[warehouse-masterdata] cleanup verified: all owned IDs removed; no whole-table delete; sequences preserved')
