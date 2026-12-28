@@ -898,3 +898,9 @@ Excel 日期单元格将 mysql2 的北京时间业务时刻转换为 UTC 分量�
 迁移 363 将 `stock_init_batches.warehouse_id`、`stock_init_items.product_id`、`stock_outbound_orders.warehouse_id`、`stock_outbound_order_items.product_id` 从有符号 INT 扩为有符号 BIGINT。保留非空限制、原注释、既有值及批次商品唯一索引，避免合法的仓库或商品编号超过 2147483647 后期初无法建行、其他出库无法保存。该变更不增加可执行作业的角色和仓库范围，也不改变数量、余额或容器。
 
 四表会先共同核对列、引擎、唯一索引和相关外键。异常时报 `__flowcube_check_stock_link_columns_before_widening__`，应停下核实。仅对仍为 INT 的列逐表执行 `ALGORITHM=COPY, LOCK=SHARED`，期间会复制表并阻塞写入。升级前按表大小核实临时空间、复制延迟、停写窗口和可恢复的备份。各表 DDL 独立提交，若中断须保存现场，按恢复手册处理未完成标记、复核四表后再继续。不得用直接缩列回退，旧版恢复须核对兼容性和升级后新增单据。
+
+## 仓库任务事件时间索引
+
+迁移 364 保留 031 建立的 `idx_created_at(created_at)`。仅当 212 的 `idx_wt_events_created_at` 与它都是可见、无前缀、无备注、非唯一的升序单列 BTREE 时，在线移除后者。已移除可重跑，保留项缺失或任一项定义异常即停。严格对账在迁移后检查保留项的列序、类型、可见性与旧名缺失。回归见 `test:migration-numbering` 与 `tests/schema-reconcile.smoke.test.js`。
+
+上线前应核实两索引和应用外按名引用、备份及元数据锁等待。维护期执行，无法在线移除时停止，不自动改用复制表。若外部消费者仍需要旧名称，须经评估后单独以原定义补建并复核对账契约，不修改历史迁移或其记录。

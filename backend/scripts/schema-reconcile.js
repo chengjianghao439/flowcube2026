@@ -113,6 +113,8 @@ async function main() {
   // ── ② 索引级对账：活跃主数据与操作回执唯一键 ──────────────────────────────
   const [indexRows] = await conn.query(
     `SELECT TABLE_NAME AS tbl, INDEX_NAME AS idx, NON_UNIQUE AS nonUnique,
+            MIN(CASE WHEN INDEX_TYPE='BTREE' AND IS_VISIBLE='YES' AND COLLATION='A'
+                      AND SUB_PART IS NULL AND EXPRESSION IS NULL THEN 1 ELSE 0 END) AS plainAscending,
             GROUP_CONCAT(CASE WHEN COLUMN_NAME IS NULL THEN '<expression>' WHEN SUB_PART IS NULL THEN COLUMN_NAME
                               ELSE CONCAT(COLUMN_NAME, '(', SUB_PART, ')') END ORDER BY SEQ_IN_INDEX) AS cols
        FROM information_schema.STATISTICS
@@ -121,7 +123,7 @@ async function main() {
   )
   const indexMap = new Map(indexRows.map(r => [
     `${String(r.tbl).toLowerCase()}.${String(r.idx).toLowerCase()}`,
-    { unique: Number(r.nonUnique) === 0, columns: String(r.cols || '').split(',') },
+    { unique: Number(r.nonUnique) === 0, plainAscending: Number(r.plainAscending) === 1, columns: String(r.cols || '').split(',') },
   ]))
   const requiredUniques = [...REQUIRED_ACTIVE_UNIQUES]
   if (executedSet.has('269_kit_definitions.sql')) {
@@ -203,7 +205,17 @@ async function main() {
       }
     }
   }
-  const ok = missing.length === 0 && uniqueProblems.length === 0 && columnProblems.length === 0
+  const indexProblems = []
+  if (executedSet.has('364_warehouse_event_created_index.sql')) {
+    const eventTime = indexMap.get('warehouse_task_events.idx_created_at')
+    if (!eventTime?.plainAscending || eventTime.unique || eventTime.columns.join(',') !== 'created_at') {
+      indexProblems.push('warehouse_task_events.idx_created_at 需要可见的非唯一升序单列时间索引')
+    }
+    if (indexMap.has('warehouse_task_events.idx_wt_events_created_at')) {
+      indexProblems.push('warehouse_task_events.idx_wt_events_created_at 仍然存在，请核对迁移 364')
+    }
+  }
+  const ok = missing.length === 0 && uniqueProblems.length === 0 && columnProblems.length === 0 && indexProblems.length === 0
   console.log('═'.repeat(60))
   console.log('  Schema 对账')
   console.log('═'.repeat(60))
@@ -225,7 +237,7 @@ async function main() {
   } else {
     console.log(`  [PASS] ${requiredUniques.length} 个关键唯一键全部存在且列序正确`)
   }
-  for (const p of columnProblems) console.error(`  ✗ ${p}`)
+  for (const p of [...columnProblems, ...indexProblems]) console.error(`  ✗ ${p}`)
   if (legacyPairUniques.length) {
     console.warn(`  ⚠ 仍在使用旧式 (业务键, deleted_at) 唯一键 ${legacyPairUniques.length} 处——`
       + '对活跃行零约束（MySQL 里 NULL 互不相等），只会在同一秒软删两条同码行时撞车，建议按 075/248/252 的模板换成 active_unique_guard：')

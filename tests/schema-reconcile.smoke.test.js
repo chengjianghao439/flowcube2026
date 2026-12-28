@@ -335,3 +335,43 @@ test('期初与其他出库四处仓库和商品引用一起预检，原值、�
     } finally { await conn.end() }
   }
 })
+
+test('364 只删除完全重复的时间索引，重跑不变，异常结构原样保留', async () => {
+  const conn = await require('../backend/node_modules/mysql2/promise').createConnection({
+    ...validateTestEnvironment(), multipleStatements: true,
+  })
+  const table = 'event_time_' + require('node:crypto').randomBytes(6).toString('hex')
+  const sql = require('node:fs').readFileSync(path.resolve(__dirname, '../backend/src/database/364_warehouse_event_created_index.sql'), 'utf8')
+  const fixture = sql.replaceAll('warehouse_task_events', table)
+  const indexes = async tbl => {
+    const [rows] = await conn.query(
+      'SELECT INDEX_NAME idx, COLUMN_NAME col, NON_UNIQUE nu, IS_VISIBLE vis, COLLATION dir FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=? AND INDEX_NAME IN (?,?) ORDER BY INDEX_NAME, SEQ_IN_INDEX',
+      [tbl, 'idx_created_at', 'idx_wt_events_created_at'])
+    return rows.map(row => [row.idx, row.col, Number(row.nu), row.vis, row.dir])
+  }
+  const wanted = [['idx_created_at', 'created_at', 1, 'YES', 'A']]
+  let created = false
+  try {
+    assert.deepEqual(await indexes('warehouse_task_events'), wanted)
+    await conn.query('CREATE TABLE ?? (id INT PRIMARY KEY, created_at DATETIME NOT NULL, INDEX idx_created_at(created_at)) ENGINE=InnoDB', [table])
+    created = true
+    await conn.query("INSERT INTO ?? VALUES (1,'2026-01-01'),(2,'2026-01-01')", [table])
+    for (const definition of ['(created_at,id)', '(created_at DESC)', '(id)', "(created_at) COMMENT 'local'", '(created_at) INVISIBLE']) {
+      await conn.query('ALTER TABLE ?? ADD INDEX idx_wt_events_created_at ' + definition, [table])
+      const original = await indexes(table)
+      await assert.rejects(conn.query(fixture), /__warehouse_event_time_index_shape_364__/)
+      assert.deepEqual(await indexes(table), original)
+      await conn.query('ALTER TABLE ?? DROP INDEX idx_wt_events_created_at', [table])
+    }
+    await conn.query('ALTER TABLE ?? DROP INDEX idx_created_at, ADD INDEX idx_wt_events_created_at(created_at)', [table])
+    await assert.rejects(conn.query(fixture), /__warehouse_event_time_index_shape_364__/)
+    await conn.query('ALTER TABLE ?? ADD INDEX idx_created_at(created_at)', [table])
+    await conn.query(fixture)
+    await conn.query(fixture)
+    assert.deepEqual(await indexes(table), wanted)
+    const [rows] = await conn.query('SELECT id FROM ?? FORCE INDEX(idx_created_at) ORDER BY created_at,id', [table])
+    assert.deepEqual(rows.map(row => row.id), [1, 2])
+  } finally {
+    try { if (created) await conn.query('DROP TABLE ??', [table]) } finally { await conn.end() }
+  }
+})
