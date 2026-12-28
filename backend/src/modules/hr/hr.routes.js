@@ -39,9 +39,15 @@ const socialRateValues = z.object({
   baseMin: z.number().min(0),
   baseMax: z.number().min(0),
 })
+// 数字序列化无法完整覆盖 DECIMAL(16,2)，只在带版本的新请求中接收固定两位的十进制原文。
+const exactBase = z.union([
+  z.number().min(0).refine(n => /^\d{1,14}(?:\.\d{1,2})?$/.test(String(n))),
+  z.string().regex(/^(?:0|[1-9]\d{0,13})\.\d{2}$/),
+])
+const rateUpdateValues = socialRateValues.extend({ baseMin: exactBase, baseMax: exactBase }).strict()
 // 旧服务会剥掉平铺请求中的额外字段。新页使用独立外层，不能被当作旧版首次录入。
 const socialRatesSchema = z.union([
-  z.strictObject({ values: socialRateValues.strict(), expectedRevision: z.string().regex(/^[0-9a-f]{64}$/) }),
+  z.strictObject({ values: rateUpdateValues, expectedRevision: z.string().regex(/^[0-9a-f]{64}$/) }),
   socialRateValues.extend({ values: z.never().optional(), expectedRevision: z.never().optional() }),
 ])
 

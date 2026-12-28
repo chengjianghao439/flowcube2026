@@ -10,6 +10,7 @@ import { ConfirmDialog } from '@/components/shared/ConfirmDialog'
 import { EmptyState } from '@/components/shared/EmptyState'
 import { QueryErrorState } from '@/components/shared/QueryErrorState'
 import { PayrollLineTable, PayrollVirtualList } from './PayrollVirtualList'
+import { baseInputText, rateBaseValue } from './rateInput'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -191,13 +192,23 @@ function PayrollWorkspace({ companyId, canManage, canViewAccounts }: { companyId
   const latestRates = socialRatesQuery.data
   const rates = rateDraft?.source ?? latestRates
   const ratesMatch = matchesRateScope(rates, rateYear, companyId)
-  const rateValue = (field: RateField) => rateDraft?.edits[field] ?? (ratesMatch ? String(rates[field]) : '')
+  const rateValue = (field: RateField) => {
+    if (!ratesMatch) return ''
+    const draft = rateDraft?.edits[field]
+    if (draft != null) return draft
+    if (field === 'baseMin' && rates.baseMinText) return baseInputText(rates.baseMinText)
+    if (field === 'baseMax' && rates.baseMaxText) return baseInputText(rates.baseMaxText)
+    return String(rates[field])
+  }
+  const baseMin = rateBaseValue(rateValue('baseMin'))
+  const baseMax = rateBaseValue(rateValue('baseMax'))
   const ratesValid = ratesMatch && rateFields.every(([field]) => {
+    if (field === 'baseMin') return baseMin != null
+    if (field === 'baseMax') return baseMax != null
     const text = rateValue(field)
     const value = Number(text)
-    const ratio = field.endsWith('Rate')
-    const scaled = value * (ratio ? 10000 : 100)
-    return text.trim() !== '' && Number.isFinite(value) && value >= 0 && (!ratio || value <= 1)
+    const scaled = value * 10000
+    return text.trim() !== '' && Number.isFinite(value) && value >= 0 && value <= 1
       && Math.abs(scaled - Math.round(scaled)) < 0.00001
   })
   const accountsReady = payDialogOpen && accountsQuery.isSuccess && accountsQuery.fetchStatus === 'idle'
@@ -773,7 +784,7 @@ function PayrollWorkspace({ companyId, canManage, canViewAccounts }: { companyId
           <>
             <Button variant="outline" disabled={ratesBusy} onClick={() => setRatesDialogOpen(false)}>取消</Button>
             <Button disabled={!canManage || !ratesReady || !ratesValid} onClick={() => {
-              if (!ratesReady || !hasRateRevision(rates) || !readOnline()) return
+              if (!ratesReady || !hasRateRevision(rates) || !readOnline() || baseMin == null || baseMax == null) return
               if (!rateDraft) setRateDraft({ source: rates, edits: {} })
               saveRateMut.mutate({
                 expectedRevision: rates.revision,
@@ -783,8 +794,8 @@ function PayrollWorkspace({ companyId, canManage, canViewAccounts }: { companyId
                   socialPersonalRate: Number(rateValue('socialPersonalRate')),
                   fundCompanyRate: Number(rateValue('fundCompanyRate')),
                   fundPersonalRate: Number(rateValue('fundPersonalRate')),
-                  baseMin: Number(rateValue('baseMin')),
-                  baseMax: Number(rateValue('baseMax')),
+                  baseMin,
+                  baseMax,
                 },
               })
             }}>
@@ -850,7 +861,7 @@ function PayrollWorkspace({ companyId, canManage, canViewAccounts }: { companyId
                   </label>
                 ))}
               </div>
-              {!ratesValid && <p role="alert" className="text-destructive-ink">请填全各项。比例须为 0 至 1，最多四位小数。基数须非负，最多两位小数。</p>}
+              {!ratesValid && <p role="alert" className="text-destructive-ink">请填全各项。比例须为 0 至 1，最多四位小数。基数须非负，最多 14 位整数和 2 位小数。</p>}
             </>
           )}
         </div>

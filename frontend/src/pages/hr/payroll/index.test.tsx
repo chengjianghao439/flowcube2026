@@ -213,6 +213,44 @@ describe('HrPayrollPage', () => {
     expect(hrApi.upsertHrSocialRateApi).not.toHaveBeenCalled()
   })
 
+  it('大额基数从库内十进制原文回填，仅修改比例时不能让其他字段相差一分', async () => {
+    const baseMinText = '70368744177664.01'
+    const baseMaxText = '99999999999999.99'
+    const original = { ...rates, baseMinText, baseMaxText, baseMin: Number(baseMinText), baseMax: Number(baseMaxText) }
+    vi.mocked(hrApi.getHrSocialRatesApi).mockResolvedValue(original)
+    vi.mocked(hrApi.upsertHrSocialRateApi).mockResolvedValue({ ...original, socialCompanyRate: 0.2312, revision: 'e'.repeat(64) })
+    await mount()
+    await click(findButton('社保比例'))
+    expect(field('基数下限').value).toBe(baseMinText)
+    expect(field('基数上限').value).toBe(baseMaxText)
+    await fill(field('单位社保总比例'), '0.2312')
+    await click(findButton('保存比例'))
+    expect(hrApi.upsertHrSocialRateApi).toHaveBeenCalledWith({
+      values: { ...rateValues, socialCompanyRate: 0.2312, baseMin: baseMinText, baseMax: baseMaxText }, expectedRevision: rates.revision,
+    })
+  })
+
+  it('基数按十进制校验到分，允许合法科学计数和前后零，禁止静默截位', async () => {
+    vi.mocked(hrApi.getHrSocialRatesApi).mockResolvedValue(rates)
+    vi.mocked(hrApi.upsertHrSocialRateApi).mockResolvedValue(rates)
+    await mount()
+    await click(findButton('社保比例'))
+    for (const value of ['0.001', '1.000000001', '1e-9', '100000000000000', '99999999999999.991', '-0.01']) {
+      await fill(field('基数上限'), value)
+      expect(findButton('保存比例')?.disabled, value).toBe(true)
+    }
+    for (const value of ['1073741824.09', '1e-2', '1e2', '003200.000', '.5']) {
+      await fill(field('基数上限'), value)
+      expect(findButton('保存比例')?.disabled, value).toBe(false)
+    }
+    await fill(field('基数下限'), '1073741824.09')
+    await fill(field('基数上限'), '90071992547409.91')
+    await click(findButton('保存比例'))
+    expect(hrApi.upsertHrSocialRateApi).toHaveBeenCalledWith({
+      values: { ...rateValues, baseMin: 1073741824.09, baseMax: '90071992547409.91' }, expectedRevision: rates.revision,
+    })
+  })
+
   it('断网时保留编辑内容并暂停费率保存，恢复后先核对当前年度', async () => {
     const online = onlineManager.isOnline()
     vi.mocked(hrApi.getHrSocialRatesApi).mockResolvedValueOnce(rates)

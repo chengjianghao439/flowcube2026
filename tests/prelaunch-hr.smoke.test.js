@@ -62,6 +62,22 @@ async function verifyRateRevision(ctx, token, companyId) {
   assert.notEqual(saved.revision, initial.revision)
   await save({ ...change, values: { ...zero, baseMin: 3200 } }, 409, conflict)
   assert.deepEqual(await read(zero.year), saved)
+  const year = '2033'
+  const original = await read(year)
+  const big = { ...zero, year, baseMin: '70368744177664.01', baseMax: '99999999999999.99' }
+  const draft = values => ({ expectedRevision: original.revision, values })
+  for (const baseMin of ['-1.00', '0.011', '100000000000000.00', ' ', 'NaN']) {
+    await save(draft({ ...big, baseMin }), 400)
+  }
+  await save(big, 400) // 旧页面只收数值，沿用原校验
+  const created = await save(draft(big))
+  assert.equal(created.baseMinText, big.baseMin)
+  assert.equal(created.baseMaxText, big.baseMax)
+  const updated = await save({ values: { ...big, fundCompanyRate: 0.1234 }, expectedRevision: created.revision })
+  assert.equal(updated.fundCompanyRate, 0.1234)
+  assert.deepEqual(updated, await read(year))
+  const [[row]] = await pool.query('SELECT base_min,base_max FROM hr_social_rates WHERE company_id=? AND year=?', [companyId, year])
+  assert.deepEqual([row.base_min, row.base_max], [big.baseMin, big.baseMax])
 }
 
 async function main() {

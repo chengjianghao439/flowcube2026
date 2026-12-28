@@ -43,10 +43,12 @@ export interface HrSocialRate extends HrSocialRateValues {
   id?: number
   companyId: number
   revision?: string // 旧服务无版本，仍可查看
+  baseMinText?: string
+  baseMaxText?: string
 }
 
 export interface HrSocialRateUpdate {
-  values: HrSocialRateValues
+  values: Omit<HrSocialRateValues, 'baseMin' | 'baseMax'> & { baseMin: number | string; baseMax: number | string }
   expectedRevision: string
 }
 

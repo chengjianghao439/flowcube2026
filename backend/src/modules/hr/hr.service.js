@@ -113,7 +113,8 @@ async function readSocialRates(db, cid, y, forUpdate = false) {
   )
   if (!row) {
     return { year: y, companyId: cid, revision: rateRevision(cid, y, null),
-      socialCompanyRate: 0, socialPersonalRate: 0, fundCompanyRate: 0, fundPersonalRate: 0, baseMin: 0, baseMax: 0 }
+      socialCompanyRate: 0, socialPersonalRate: 0, fundCompanyRate: 0, fundPersonalRate: 0,
+      baseMin: 0, baseMax: 0, baseMinText: '0.00', baseMaxText: '0.00' }
   }
   return {
     id: Number(row.id),
@@ -126,6 +127,8 @@ async function readSocialRates(db, cid, y, forUpdate = false) {
     fundPersonalRate: Number(row.fund_personal_rate),
     baseMin: Number(row.base_min),
     baseMax: Number(row.base_max),
+    baseMinText: String(row.base_min),
+    baseMaxText: String(row.base_max),
   }
 }
 
