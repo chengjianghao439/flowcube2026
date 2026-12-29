@@ -1,3 +1,4 @@
+const { creditBalance, creditSnapshotAmount } = require('../../utils/creditAmounts')
 const { pool } = require('../../config/db')
 const AppError = require('../../utils/AppError')
 const { generateDailyCode } = require('../../utils/codeGenerator')
@@ -35,9 +36,9 @@ function fmt(row) {
     customerId: Number(row.customer_id),
     customerName: row.customer_name,
     creditLimit: Number(row.credit_limit),
-    usedCredit: Number(row.used_credit),
+    usedCredit: creditSnapshotAmount(row.used_credit),
     thisAmount: Number(row.this_amount),
-    overAmount: Number(row.over_amount),
+    overAmount: creditSnapshotAmount(row.over_amount),
     reason: row.reason,
     applicantId: Number(row.applicant_id),
     applicantName: row.applicant_name,
@@ -77,10 +78,12 @@ async function create({ saleOrderId, reason, expiresAt }, operator, scopeWarehou
       conn, Number(order.customer_id), order.id, getNetOrderAmount(order.total_amount, order.discount_amount),
     )
     const limit = Number(customer.credit_limit)
-    const overAmount = Math.max(0, Math.round((used + thisAmount - limit) * 100) / 100)
+    const { overAmount } = creditBalance(used, thisAmount, customer.credit_limit)
     if (overAmount <= 0) {
       throw new AppError('该销售单当前未超授信额度，无需放行申请', 400)
     }
+    creditSnapshotAmount(used)
+    creditSnapshotAmount(overAmount)
     const basisHash = await policy.orderBasis(conn,order)
     const current = {order,basisHash,customerId:order.customer_id,creditLimit:limit,thisAmount,overAmount}
     if (active.some(r=>Number(r.status)===3 && validity.evaluate(r,current).valid)) {
@@ -119,7 +122,7 @@ async function submit(id, operator) {
     const inst = await approvalEngine.startApproval(conn, {
       bizType: 'sale_credit_override',
       bizId: id,
-      amount: Number(row.over_amount),
+      amount: creditSnapshotAmount(row.over_amount),
       applicantId: Number(row.applicant_id),
       applicantName: row.applicant_name,
     })

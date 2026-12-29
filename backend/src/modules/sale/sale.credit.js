@@ -1,3 +1,4 @@
+const { creditBalance } = require('../../utils/creditAmounts')
 'use strict'
 
 const AppError = require('../../utils/AppError')
@@ -34,8 +35,8 @@ async function assertCreditWithinLimit(
   }
   const thisOrder = getOutstandingOrderAmount(frozenNet ?? thisOrderAmount, 0, paidAmount)
   const limit = Number(cust.credit_limit)
-  if (used + thisOrder > limit) {
-    const overBy = Math.round((used + thisOrder - limit) * 100) / 100
+  const { willExceed, overAmount: overBy } = creditBalance(used, thisOrder, cust.credit_limit)
+  if (willExceed) {
     const order = orderRow
       || (excludeSaleOrderId == null
         ? null

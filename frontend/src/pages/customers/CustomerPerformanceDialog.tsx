@@ -6,7 +6,7 @@ import { QueryErrorState } from '@/components/shared/QueryErrorState'
 import { ReportTable } from '@/components/shared/ReportTable'
 import { SoftStatusLabel } from '@/components/shared/StatusBadge'
 import { getCustomerPerformanceApi } from '@/api/customers'
-import { money } from '@/lib/format'
+import { creditAmount, money } from '@/lib/format'
 import { usePermission } from '@/hooks/usePermission'
 import { PERMISSIONS } from '@/lib/permission-codes'
 import { useWorkspaceStore } from '@/store/workspaceStore'
@@ -50,7 +50,7 @@ export function CustomerPerformanceDialog({ customer, onClose }: Props) {
           <DialogTitle>客户成交与回款绩效 — {customer?.name}</DialogTitle>
           <DialogDescription>
             基于当前可见仓库的有效销售单、已执行销售退货与应收账款统计；
-            {data?.creditLimit != null ? ` 授信额度 ${money(data.creditLimit)}。` : ' 未启用授信额度控制。'}
+            {data?.creditLimit != null ? ` 授信额度 ${creditAmount(data.creditLimit)}。` : ' 未启用授信额度控制。'}
           </DialogDescription>
         </DialogHeader>
 

@@ -1,3 +1,4 @@
+const { creditBalance, approvalAmountMismatch } = require('../../utils/creditAmounts')
 const { z } = require('zod')
 const {cashCents,cashNumber,roundCashCents}=require('../../utils/cashMoney')
 const AppError = require('../../utils/AppError')
@@ -161,17 +162,14 @@ function saleOperationAction(action, saleOrderId) {
 
 function isApprovedOverrideApplicable(approved, current) {
   if (!approved || !current || !approved.basis_hash || approved.basis_hash !== current.basisHash) return false
-  const sameMoney = (left, right) => Math.abs(Number(left) - Number(right)) <= 0.005
   return Number(approved.customer_id) === Number(current.customerId)
-    && sameMoney(approved.credit_limit, current.creditLimit)
-    && sameMoney(approved.this_amount, current.thisAmount)
-    && Number(approved.over_amount) + 0.005 >= Number(current.overAmount)
+    && approvalAmountMismatch(approved, current) === null
 }
 
 function getOutstandingOrderAmount(totalAmount, discountAmount, paidAmount) {
   const net = getNetOrderAmount(totalAmount, discountAmount)
   const paid = Math.max(0, Number(paidAmount) || 0)
-  return Math.round(Math.max(0, net - paid) * 10000) / 10000
+  return creditBalance(paid, 0, net).available
 }
 
 function calculateDiscountApplied({ discount, shippedGross, orderGross }) {

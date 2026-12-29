@@ -64,3 +64,12 @@ test('unit conversion display keeps eight decimals without changing quantity pre
   for (const value of [null, undefined, NaN, Infinity, 0, -1]) expect(rate(value)).toBe('—')
   expect(qty(1.23456789)).toBe('1.23')
 })
+
+test('授信及审批待办可见万分之一，普通资金显示仍为分', async () => {
+  const { pendingApprovalAmount } = await import('./approvalBusiness')
+  expect(pendingApprovalAmount({ bizType: 'sale_credit_override', amount: 0.0001 })).toBe('¥0.0001')
+  expect(pendingApprovalAmount({ bizType: 'sale_credit_override', amount: 1200.25 })).toBe('¥1,200.25')
+  expect(pendingApprovalAmount({ bizType: 'product_price', amount: 1.2345 })).toBe('¥1.2345')
+  expect(pendingApprovalAmount({ bizType: 'expense_claim', amount: 1.2345 })).toBe('¥1.23')
+  expect(pendingApprovalAmount({ bizType: 'supplier_refund', amount: 3.5 })).toBe('¥3.5000')
+})

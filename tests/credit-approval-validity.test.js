@@ -237,3 +237,36 @@ test('异常冻结旧账继续拦截用信，但客户额度不得泄露其他�
     assert.deepEqual(viewFrozenAmounts({_frozenAmount:raw}),{})
   }
 })
+
+test('万分之一的额度变化或超出授权上限都不能被半分容差放行，额度恢复但超额下降可沿用原批准', () => {
+  const { isApprovedOverrideApplicable } = require('../backend/src/modules/sale/sale.contracts')
+  for (const [patch, reason] of [
+    [{ creditLimit: 1.0001 }, 'CREDIT_LIMIT_CHANGED'],
+    [{ thisAmount: 20.0001 }, 'AMOUNT_CHANGED'],
+    [{ overAmount: 19.0001 }, 'EXPOSURE_EXCEEDED'],
+  ]) {
+    const next = { ...current, ...patch }
+    assert.equal(validity.evaluate(approved, next).reasonCode, reason)
+    assert.equal(isApprovedOverrideApplicable(approved, next), false)
+  }
+  const less = { ...current, overAmount: 18.9999 }
+  assert.equal(validity.evaluate(approved, less).valid, true)
+  assert.equal(isApprovedOverrideApplicable(approved, less), true)
+})
+
+test('较大用信金额须能按万分之一往返，不能把不可表示的额度占用写成另一个数字', async () => {
+  const { getCustomerCreditUsed } = require('../backend/src/utils/creditExposure')
+  const used = value => getCustomerCreditUsed({
+    query: async sql => {
+      if (sql.includes('FROM payment_records')) return [[{ used: value }]]
+      if (sql.includes('FROM payment_receipts')) return [[{ advance_credit: 0 }]]
+      return [[]]
+    },
+  }, 8)
+  assert.equal(await used('999999999999.9900'), 999999999999.99)
+  await assert.rejects(used('999999999999.9992'), { code: 'CREDIT_AMOUNT_OUT_OF_RANGE' })
+  const { creditBalance, creditSnapshotAmount } = require('../backend/src/utils/creditAmounts')
+  assert.throws(() => creditBalance('999999999999.9900', '0.01', '0.0003'), { code: 'CREDIT_AMOUNT_OUT_OF_RANGE' })
+  assert.throws(() => creditSnapshotAmount('1000000000000'), { code: 'CREDIT_AMOUNT_OUT_OF_RANGE' })
+  assert.equal(creditSnapshotAmount('999999999999.9999'), 999999999999.9999)
+})

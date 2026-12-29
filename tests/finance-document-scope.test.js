@@ -9,6 +9,7 @@ const base = path.join(__dirname, '../backend/src')
 function load(relative, deps, transform = source => source) {
   const filename = path.join(base, relative), module = { exports: {} }
   vm.runInNewContext(transform(fs.readFileSync(filename, 'utf8')), { module, require: name => {
+    if (name === '../../utils/creditAmounts') return require('../backend/src/utils/creditAmounts')
     if (Object.hasOwn(deps, name)) return deps[name]
     if(name==='node:crypto')return require('node:crypto')
     if(name==='../../utils/cashMoney')return require('../backend/src/utils/cashMoney')
@@ -32,6 +33,8 @@ function fixture({ lines = [1, 2], header = 1, replay = false, status = 1, missi
     async query(sql, params = []) {
       queries.push({ sql, params: copy(params) })
       if (/COUNT\(\*\)/.test(sql)) return [[{ total: 1 }]]
+      // 销售单仅是范围子查询时，主表仍返回申请快照。
+      if (/^SELECT \* FROM sale_credit_overrides c /.test(sql)) return /AND 1=0/.test(sql) ? [[]] : [[credit]]
       if (/FROM sale_customers/.test(sql)) return [[{name:sale.customer_name,credit_limit:sale.credit_limit}]]
       if (/FROM sale_orders/.test(sql)) return [missingSale ? [] : [sale]]
       if (/FROM sale_order_items/.test(sql)) return [lines.map(warehouse_id => ({ warehouse_id, quantity: zeroQuantity ? 0 : 1 }))]
@@ -122,7 +125,8 @@ test('退款金额上限保留，scope授权不能放开财务闸门', async () 
 test('信用列表/COUNT共享SO整单谓词和参数，不先分页再裁剪；空scope拒绝全部', async () => {
   for (const scopeWarehouseIds of [[1, 2], [], null]) {
     const f = fixture()
-    await f.creditSvc.findAll({ keyword: '合成', startDate: '2026-10-01', endDate: '2026-10-13', scopeWarehouseIds })
+    const { list } = await f.creditSvc.findAll({ keyword: '合成', startDate: '2026-10-01', endDate: '2026-10-13', scopeWarehouseIds })
+    assert.deepEqual(copy(list.map(r => [r.overrideNo, r.usedCredit, r.overAmount])), scopeWarehouseIds?.length === 0 ? [] : [['CO31', 0, 90]])
     const qs = f.queries.filter(q => q.sql.includes('FROM sale_credit_overrides c'))
     assert.equal(qs.length, 2)
     if (scopeWarehouseIds === null) { assert.ok(qs.every(q => !q.sql.includes('scope_order'))); continue }

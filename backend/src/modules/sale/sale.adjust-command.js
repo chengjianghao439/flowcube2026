@@ -24,6 +24,7 @@ const { normalizeFixedSaleItems, originalSaleItems, sameSplitPrice } = require('
 const { assertFrozenAdjustment, CASH_POLICY } = require('./sale.ordinary-return-money')
 const { projectedAmounts } = require('./sale.frozen-amounts')
 const { lockStatusRow, compareAndSetStatus } = require('../../utils/statusTransition')
+const { creditBalance } = require('../../utils/creditAmounts')
 const { getCustomerCreditUsed } = require('../../utils/creditExposure')
 const { assertStatusAction } = require('../../constants/documentStatusRules')
 const { SALE_STATUS } = require('../../constants/saleOrderStatus')
@@ -51,10 +52,11 @@ async function assertCreditForAdjustedOrder(conn, { orderRow, newTotal, frozenAm
   if (!cust || cust.credit_limit == null) return
   const used = await getCustomerCreditUsed(conn, orderRow.customer_id, { excludeSaleOrderId: id })
   const limit = Number(cust.credit_limit)
-  if (used + newNet <= limit) return
-  const overBy = Math.round((used + newNet - limit) * 100) / 100
+  const { willExceed, overAmount: overBy } = creditBalance(used, newNet, cust.credit_limit)
+  if (!willExceed) return
+  const excess = overBy.toFixed(4).replace(/(\.\d{2})00$/, '$1')
   throw new AppError(
-    `改单增额后超出客户授信额度（超出 ¥${overBy.toFixed(2)}），请先调高客户授信额度、回款释放额度，或释放占库回到草稿态后修改并申请超额放行`,
+    `改单增额后超出客户授信额度（超出 ¥${excess}），请先调高客户授信额度、回款释放额度，或释放占库回到草稿态后修改并申请超额放行`,
     409,
     'CREDIT_LIMIT_EXCEEDED',
     { creditLimit: limit, used, thisOrder: newNet, overBy },

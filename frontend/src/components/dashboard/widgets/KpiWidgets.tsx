@@ -1,6 +1,7 @@
 import { Boxes, Wallet, ShoppingCart, ClipboardList, Truck, ScanLine, HandCoins, CreditCard, Landmark, Gauge } from 'lucide-react'
 import { StatTile } from '../StatTile'
 import { money } from '../chartTheme'
+import { creditAmount } from '@/lib/format'
 import {
   useDashboardSummary, useWarehouseOps, useAging, useFinanceDashboard, useCreditWarning,
 } from '@/hooks/useDashboard'
@@ -59,9 +60,9 @@ export function KpiCreditWarning() {
   const { data, isLoading, error, refetch } = useCreditWarning()
   const over = data?.overCount ?? 0
   const high = data?.highRiskCount ?? 0
-  const top = data?.top?.[0]
-  const hint = over > 0
-    ? `超限 ${over} 家` + (high > 0 ? ` · 高危 ${high} 家` : '')
-    : (high > 0 ? `${high} 家接近额度（≥90%）` : `${data?.totalCustomers ?? 0} 家客户在用信`)
-  return <StatTile label="授信预警" value={over > 0 ? `${over} 家超限` : '正常'} hint={top ? `${top.customerName} ${top.usageRatePct}%` : hint} icon={Gauge} tone={over > 0 ? 'danger' : (high > 0 ? 'warning' : 'success')} loading={isLoading} error={error} onRetry={() => void refetch()} />
+  const top = data?.top?.find(row => row.over) ?? data?.top?.[0]
+  let hint = high > 0 ? '已用授信达到额度的 90%' : `${data?.totalCustomers ?? 0} 家客户在用信`
+  if (top?.over) hint = `${top.customerName} 超出 ${creditAmount(top.overAmount ?? top.used - top.creditLimit)}`
+  else if (top && top.usageRatePct != null && !over && !high) hint = `${top.customerName} ${top.usageRatePct}%`
+  return <StatTile label="授信预警" value={over > 0 ? `${over} 家超限` : high > 0 ? `${high} 家接近额度` : '正常'} hint={hint} icon={Gauge} tone={over > 0 ? 'danger' : (high > 0 ? 'warning' : 'success')} loading={isLoading} error={error} onRetry={() => void refetch()} />
 }

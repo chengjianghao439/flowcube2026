@@ -316,3 +316,64 @@ test('普通单先发后减量时单笔与审批批量按冻结净额计剩余�
     try { await conn.rollback() } finally { conn.release() }
   }
 })
+
+test('授信差一万分之一元仍能申请，不被归零或复用扩大后的批准', async t => {
+  const o = await order()
+  const principal = 2 * o.price
+  const limit = (principal - 0.0001).toFixed(4)
+  const customerId = o.body.customerId
+  await ctx.pool.query('UPDATE sale_customers SET credit_limit=? WHERE id=?', [limit, customerId])
+  const sale = '/api/sale/' + o.id
+  const before = await ctx.http.get(sale + '/reserve-preview', { token: applicant })
+  status(before, 200)
+  assert.equal(before.data.data.credit.overAmount, 0.0001)
+  assert.equal(before.data.data.credit.willExceed, true)
+  status(await post(sale + '/reserve'), 409)
+  const created = await post('/api/credit-overrides', { saleOrderId: o.id, reason: '合成授信精度' })
+  status(created, 201)
+  const { id, overAmount } = created.data.data
+  assert.equal(overAmount, 0.0001)
+  const snapshot = await detail(id)
+  assert.equal(snapshot.overAmount, 0.0001)
+  assert.equal(snapshot.creditLimit, Number(limit))
+  const file = await ctx.http.get('/api/export/credit-overrides?saleOrderId=' + o.id, { token: admin, expectBinary: true })
+  assert.equal(file.status, 200)
+  const { Workbook } = require('../backend/node_modules/exceljs')
+  const book = new Workbook()
+  await book.xlsx.load(file.data)
+  const sheet = book.worksheets[0]
+  assert.equal(sheet.rowCount, 2)
+  assert.equal(sheet.getCell('D2').value, Number(limit))
+  assert.equal(sheet.getCell('G2').value, 0.0001)
+  const [flow] = await ctx.pool.query(
+    "INSERT INTO approval_flows (biz_type,name,min_amount,max_amount,is_active) VALUES ('sale_credit_override',?,0,0.01,1)", [ref])
+  t.after(async () => { await ctx.pool.query('UPDATE approval_flows SET is_active=0 WHERE id=?', [flow.insertId]) })
+  await ctx.pool.query('INSERT INTO approval_flow_steps (flow_id,step_order,approver_type,user_id) VALUES (?,1,3,?)', [flow.insertId, adminId])
+  const path = '/api/credit-overrides/' + id
+  status(await post(path + '/submit'), 200)
+  const [[instance]] = await ctx.pool.query("SELECT amount FROM approval_instances WHERE biz_type='sale_credit_override' AND biz_id=?", [id])
+  assert.equal(Number(instance.amount), 0.0001)
+  const review = await ctx.http.get(path, { token: admin })
+  status(review, 200)
+  status(await post(path + '/approve', { expectedTaskId: review.data.data.currentTaskId }, admin), 200)
+  assert.equal((await detail(id)).approvalValidity, 'valid')
+  await ctx.pool.query('UPDATE sale_customers SET credit_limit=credit_limit-0.0001 WHERE id=?', [customerId])
+  await invalidReserve(o, 'CREDIT_LIMIT_CHANGED')
+  assert.equal((await detail(id)).approvalInvalidReasonCode, 'CREDIT_LIMIT_CHANGED')
+  await ctx.pool.query('UPDATE sale_customers SET credit_limit=? WHERE id=?', [limit, customerId])
+  status(await post(sale + '/reserve'), 200)
+  const [[reserved]] = await ctx.pool.query('SELECT reserved_qty FROM sale_order_items WHERE order_id=?', [o.id])
+  assert.equal(Number(reserved.reserved_qty), 2)
+  const readRisk = async () => {
+    const risk = await ctx.http.get('/api/dashboard/credit-warning?page=1&pageSize=100', { token: admin })
+    status(risk, 200)
+    return risk.data.data.list.find(row => row.customerId === customerId)
+  }
+  assert.equal((await readRisk()).overAmount, 0.0001)
+  await ctx.pool.query('UPDATE sale_customers SET credit_limit=0 WHERE id=?', [customerId])
+  const zero = await readRisk()
+  assert.equal(zero.overAmount, principal)
+  assert.equal(zero.usageRatePct, null)
+  await ctx.pool.query('UPDATE sale_customers SET credit_limit=NULL WHERE id=?', [customerId])
+  assert.equal(await readRisk(), undefined)
+})

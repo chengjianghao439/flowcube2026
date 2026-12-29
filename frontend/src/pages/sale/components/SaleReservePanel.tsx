@@ -16,7 +16,7 @@ import { getFulfillment } from '@/api/fulfillment'
 import { ApiClientError } from '@/api/client'
 import { useSaleReservePreview, useSaleAllocation } from '@/hooks/useSale'
 import { queryKeys } from '@/lib/queryKeys'
-import { money, qty } from '@/lib/format'
+import { creditAmount, money, qty } from '@/lib/format'
 import { formatDisplayDate } from '@/lib/dateTime'
 import { hasFrozenSaleAmount } from '@/lib/saleCommercialDisplay'
 import { qtyStep, roundQuantity } from '@/lib/qtyStep'
@@ -862,7 +862,7 @@ export default function SaleReservePanel({
 
           {editing && !readUnavailable && credit?.willExceed && (
             <div data-reserve-credit role="status" className="border-b border-warning/30 bg-warning/5 px-4 py-2.5 text-xs leading-5 tabular-nums text-warning-ink">
-              客户授信将超额：额度 {money(credit.creditLimit)}，已用 {money(credit.used)}，本单 {money(credit.thisOrder)}，超出约 {money(credit.overAmount)}。
+              客户授信将超额：额度 {creditAmount(credit.creditLimit)}，已用 {creditAmount(credit.used)}，本单 {money(credit.thisOrder)}，超出约 {creditAmount(credit.overAmount)}。
               超额占库须先取得有效批准；原批准失效时可重新发起{' '}
               <a href="#/credit-overrides" className="rounded-sm font-medium text-primary underline underline-offset-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">超额放行申请</a>。
             </div>

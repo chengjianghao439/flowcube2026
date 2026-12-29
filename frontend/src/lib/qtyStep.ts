@@ -1,3 +1,5 @@
+import { decimalPlaces } from './decimalInput'
+
 /**
  * 数量输入框的 step（迁移 254 的商品「数量小数」开关）。
  *
@@ -29,12 +31,8 @@ export function hasQuantityPrecision(value: number): boolean {
 export function quantityInputError(value: string, integerOnly = false): string | null {
   const text = value.trim()
   if (!text) return null
-  const parts = text.match(/^[+-]?(\d*)(?:\.(\d*))?(?:[eE]([+-]?\d+))?$/)
-  if (!parts || !(parts[1] || parts[2]) || !Number.isFinite(Number(text))) return '请输入有效数量'
-  const digits = parts[1] + (parts[2] || '')
-  if (!/[1-9]/.test(digits)) return null
-  const trailingZeros = digits.length - digits.replace(/0+$/, '').length
-  const places = Math.max(0, (parts[2]?.length || 0) - Number(parts[3] || 0) - trailingZeros)
+  const places = decimalPlaces(text)
+  if (places == null) return '请输入有效数量'
   if (integerOnly && places > 0) return '该商品数量只能是整数'
   return places > 2 ? '数量最多保留两位小数' : null
 }

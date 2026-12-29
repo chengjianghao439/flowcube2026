@@ -100,6 +100,7 @@ function fixture({ receiptFingerprint = null, responseData = null, status = 3, q
     '../../constants/documentStatusRules': rules,
     '../../constants/saleOrderStatus': { SALE_STATUS },
     '../../constants/settlementType': require('../backend/src/constants/settlementType'),
+    '../../utils/creditAmounts': require('../backend/src/utils/creditAmounts'),
     '../../utils/creditExposure': { getSaleCreditExposure: async (_conn, customerId, orderId, nominalNet) => { assert.equal(customerId, 5); assert.equal(orderId, 9); return { used: creditUsed, thisAmount: frozenNet ?? nominalNet } }, hasCreditOverridePermission: async () => false },
     '../credit-overrides/credit-overrides.service': { hasApprovedOverride: async () => null },
     '../document-activity/document-change-audit': changeAudit,
@@ -532,4 +533,20 @@ test('旧箱分仓和再次分仓保留首次报价来源，金额与录入规�
   assert.deepEqual(root, { sourceItemId: 19, unit: '个', entryUnit: '箱', quantity: 12, entryQty: 1, conversionRate: 12 })
   assert.deepEqual(await split(11, root), root)
   assert.equal((await split(10)).conversionRate, 10)
+})
+
+test('额度刚好用满时预览和占库不误报超限，万分之一真实超额仍须批准', async () => {
+  const equal = fixture({ creditLimit: '0.3000', creditUsed: 0.1, frozenNet: 0.2 })
+  const { credit } = await equal.svc.getReservePreview(9, [2])
+  assert.equal(credit.willExceed, false)
+  assert.equal(credit.overAmount, 0)
+  await reserve(equal)
+  assert.equal(equal.item.reserved_qty, 10)
+  const exceeded = fixture({ creditLimit: '0.2999', creditUsed: 0.1, frozenNet: 0.2 })
+  const live = await exceeded.svc.getReservePreview(9, [2])
+  assert.equal(live.credit.willExceed, true)
+  assert.equal(live.credit.overAmount, 0.0001)
+  await assert.rejects(reserve(exceeded), { code: 'CREDIT_LIMIT_EXCEEDED' })
+  assert.equal(exceeded.reserves.length, 0)
+  assert.ok(exceeded.calls.includes('rollback'))
 })

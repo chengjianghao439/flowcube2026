@@ -1,3 +1,4 @@
+const { creditBalance } = require('../../utils/creditAmounts')
 const { autoAssignAfterCommit } = require('../warehouse-tasks/warehouse-tasks.sorting-bin')
 const { financialTarget, assertLegacyCut } = require('./sale.commercial-financial')
 const {cashNumber,sumCashCents,storedCashCents,ratioCents}=require('../../utils/cashMoney')
@@ -674,13 +675,14 @@ async function getReservePreview(id, scopeWarehouseIds = null) {
       const { used, thisAmount: thisOrder } = await getSaleCreditExposure(
         pool, orderRow.customer_id, id, getNetOrderAmount(orderRow.total_amount, orderRow.discount_amount),
       )
+      const { willExceed, overAmount } = creditBalance(used, thisOrder, cust.credit_limit)
       credit = {
         customerId: Number(orderRow.customer_id),
         creditLimit: limit,
         used,
         thisOrder,
-        willExceed: used + thisOrder > limit,
-        overAmount: Math.max(0, Math.round((used + thisOrder - limit) * 100) / 100),
+        willExceed,
+        overAmount,
       }
     }
   }
@@ -811,8 +813,8 @@ async function reserveStock(id, operator, items = [], { splits = [], scopeWareho
         conn, orderRow.customer_id, id, getNetOrderAmount(orderRow.total_amount, orderRow.discount_amount),
       )
       const limit = Number(cust.credit_limit)
-      if (used + thisOrder > limit) {
-        const overBy = Math.round((used + thisOrder - limit) * 100) / 100
+      const { willExceed, overAmount: overBy } = creditBalance(used, thisOrder, cust.credit_limit)
+      if (willExceed) {
         const approvedOverrideId = await creditOverrideSvc.hasApprovedOverride(id, {
           explainInvalid: true,
           conn,

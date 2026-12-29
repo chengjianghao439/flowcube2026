@@ -30,8 +30,9 @@ export interface CreditWarning {
     customerName: string
     creditLimit: number
     used: number
-    usageRate: number
-    usageRatePct: number
+    usageRate: number | null
+    usageRatePct: number | null
+    overAmount?: number
     over: boolean
   }>
 }

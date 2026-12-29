@@ -1,3 +1,4 @@
+const { creditBalance, approvalAmountMismatch } = require('../../utils/creditAmounts')
 const AppError = require('../../utils/AppError')
 const policy = require('./credit-overrides.policy')
 const { getNetOrderAmount } = require('../sale/sale.contracts')
@@ -35,10 +36,10 @@ function evaluate(row, current) {
   else if (!allowed(o) || Number(o.id)!==Number(row.sale_order_id)) reasonCode = 'ORDER_UNAVAILABLE'
   else if (Number(row.customer_id)!==Number(current.customerId)) reasonCode = 'CUSTOMER_CHANGED'
   else if (row.basis_hash!==current.basisHash) reasonCode = 'CONTENT_CHANGED'
-  else if (current.creditLimit==null || Math.abs(Number(row.credit_limit)-Number(current.creditLimit))>0.005) reasonCode = 'CREDIT_LIMIT_CHANGED'
-  else if (Math.abs(Number(row.this_amount)-Number(current.thisAmount))>0.005) reasonCode = 'AMOUNT_CHANGED'
-  else if (Number(current.overAmount)>Number(row.over_amount)+0.005) reasonCode = 'EXPOSURE_EXCEEDED'
-  else if (!Number(row.approval_completed)) reasonCode = 'APPROVAL_UNCONFIRMED'
+  else {
+    reasonCode = approvalAmountMismatch(row, current)
+    if (!reasonCode && !Number(row.approval_completed)) reasonCode = 'APPROVAL_UNCONFIRMED'
+  }
   const canReapply = !!reasonCode && reasonCode!=='SUPERSEDED' && allowed(o) && current.creditLimit!=null && Number(current.overAmount)>0
   return { valid:!reasonCode,reasonCode,canReapply,message:reasonCode ? `原批准已失效：${reasons[reasonCode]}。` : null }
 }
@@ -84,7 +85,7 @@ async function decorate(db, rows) {
     if(!r)return row
     const amount=order?(viewFrozenAmounts(order).frozenNetAmount ?? getNetOrderAmount(order.total_amount,order.discount_amount)):0
     const limit=order?.current_credit_limit
-    const overAmount=Math.max(0,Math.round(((used.get(Number(order?.id)) || 0)+amount-Number(limit || 0))*100)/100)
+    const { overAmount } = creditBalance(used.get(Number(order?.id)) ?? 0, amount, limit ?? 0)
     const shared={supersededBy:r.superseded_by?Number(r.superseded_by):null,expiresAt:r.expires_at,
       currentOrderAmount:order?amount:null,currentCustomerName:order?.customer_name || null,currentOrderStatus:order?Number(order.status):null}
     if(row.status===2){

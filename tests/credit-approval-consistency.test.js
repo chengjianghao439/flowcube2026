@@ -7,10 +7,11 @@ const root = path.resolve(__dirname, '..')
 const AppError = require('../backend/src/utils/AppError')
 const contracts = require('../backend/src/modules/sale/sale.contracts')
 
-function shipping(approved = null, frozenNet = null, onApproval = () => {}) {
+function shipping(approved = null, frozenNet = null, onApproval = () => {}, used = 0) {
   const sandbox = { module: { exports: {} }, require: name => {
+    if (name === '../../utils/creditAmounts') return require('../backend/src/utils/creditAmounts')
     if (name === '../../utils/AppError') return AppError
-    if (name === '../../utils/creditExposure') return { getSaleCreditExposure: async () => ({ used: 0, thisAmount: frozenNet }), hasCreditOverridePermission: async () => true }
+    if (name === '../../utils/creditExposure') return { getSaleCreditExposure: async () => ({ used, thisAmount: frozenNet }), hasCreditOverridePermission: async () => true }
     if (name === './sale.contracts') return contracts
     if (name === '../credit-overrides/credit-overrides.service') return { hasApprovedOverride: async (_id, info) => { onApproval(info); return approved } }
     return {}
@@ -84,4 +85,47 @@ test('已发后同单继续派发按冻结金额扣除已收，核审批按整�
   assert.equal((await issue(91,20)).approvedOverrideId,91)
   assert.equal(await issue(null,20.10),null)
   assert.equal(seen.length,2)
+})
+
+test('发往仓库前的授信比较精确到万分之一，足额不查特批，超额保留审批和隐藏金额规则', async () => {
+  const customer = limit => ({ query: (sql, params) => sql.includes('sale_customers') ? [[{ id: 7, credit_limit: limit }]] : db.query(sql, params) })
+  const approved = []
+  const gate = shipping(99, 0.2, check => approved.push(check), 0.1)
+  await gate(customer('0.3000'), 7, 0.2, {}, 11)
+  assert.deepEqual(approved, [])
+  await gate(customer('0.2999'), 7, 0.2, {}, 11)
+  assert.equal(approved[0].overAmount, 0.0001)
+  const blocked = shipping(null, 0.2, undefined, 0.1)
+  await assert.rejects(blocked(customer('0.2999'), 7, 0.2, {}, 11, { hideCreditAmounts: true }), e =>
+    e.code === 'CREDIT_LIMIT_EXCEEDED' && !JSON.stringify(e).includes('0.2999') && !e.message.includes('0.0001'))
+})
+
+test('销售增额改单沿用四位授信边界，同额免查，足额通过，欠万分之一明确拦截', async () => {
+  const checked = []
+  const sandbox = { module: { exports: {} }, require: name => {
+    if (name === '../../utils/AppError') return AppError
+    if (name === '../../utils/creditAmounts') return require('../backend/src/utils/creditAmounts')
+    if (name === '../../utils/lockOrder') return { recordLockAcquisition: (_db, ...keys) => checked.push(keys) }
+    if (name === '../../utils/creditExposure') return { getCustomerCreditUsed: async (_, id, options) => {
+      assert.equal(id, 7)
+      assert.equal(options.excludeSaleOrderId, 11)
+      return 0.1
+    } }
+    if (name === './sale.contracts') return contracts
+    return {}
+  } }
+  vm.runInNewContext(fs.readFileSync(path.join(root, 'backend/src/modules/sale/sale.adjust-command.js'), 'utf8'), sandbox)
+  const adjust = (limit, frozenAmounts) => sandbox.module.exports.assertCreditForAdjustedOrder({
+    async query(sql, args) {
+      assert.match(sql, /FROM sale_customers WHERE id = \? FOR UPDATE/)
+      assert.equal(args[0], 7)
+      return [[{ credit_limit: limit }]]
+    },
+  }, { orderRow: { id: 11, customer_id: 7, total_amount: 0.1, discount_amount: 0 }, newTotal: 0.2, frozenAmounts })
+  await adjust('0.0000', { before: 0.1, after: 0.1 })
+  assert.deepEqual(checked, [])
+  await adjust('0.3000')
+  await assert.rejects(adjust('0.2999', { before: 0.12, after: 0.2 }), error =>
+    error.code === 'CREDIT_LIMIT_EXCEEDED' && error.data?.overBy === 0.0001 && /¥0\.0001/.test(error.message))
+  assert.deepEqual(checked, [['inventory', 'customer'], ['inventory', 'customer']])
 })

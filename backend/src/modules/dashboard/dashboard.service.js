@@ -1,3 +1,4 @@
+const { creditRisk } = require('../../utils/creditAmounts')
 const { getCreditWarningRows } = require('../../utils/creditExposure')
 const { normalizePagination } = require('../../utils/pagination')
 const { pool } = require('../../config/db')
@@ -185,37 +186,37 @@ async function saveLayout(userId, layout) {
 /**
  * 授信预警（文档05 Phase2）：统计超限客户与占用率，供 dashboard 看板磁贴。
  * 口径与 creditExposure 一致：已用 = 未清应收(A) + 在途敞口(B) − 未核销预收(C)；占用率 = used/credit_limit。
- * 超限客户 = 占用率 > 1；高风险 = 占用率 >= 0.9。
+ * 零额度且有用信排在最前，其余按四位占用率、客户编号稳定排序。
  */
 async function getCreditWarning(pagination = null) {
   const rows = await getCreditWarningRows(pool)
-  const list = rows.map(r => {
-    const limit = Number(r.credit_limit)
-    const used = r.used
-    return {
-      customerId: Number(r.id),
-      customerName: r.name,
-      creditLimit: limit,
-      used,
-      usageRate: Math.round((used / limit) * 10000) / 10000,
-      over: used > limit,
+  let overCount = 0, highRiskCount = 0
+  const list = []
+  for (const row of rows) {
+    const { high, ...risk } = creditRisk(row.used, row.credit_limit)
+    if (risk.over) overCount++
+    if (high) highRiskCount++
+    if (!pagination || risk.over) list.push({
+      customerId: Number(row.id),
+      customerName: row.name,
+      creditLimit: Number(row.credit_limit),
+      used: row.used,
+      ...risk,
+    })
+  }
+  list.sort((a, b) => {
+    if (a.usageRate == null || b.usageRate == null) {
+      if (a.usageRate != null) return 1
+      if (b.usageRate != null) return -1
+      return b.used - a.used || a.customerId - b.customerId
     }
-  }).sort((a, b) => b.usageRate - a.usageRate || a.customerId - b.customerId)
-
+    return b.usageRate - a.usageRate || a.customerId - b.customerId
+  })
   if (pagination) {
     const { page, pageSize, offset } = normalizePagination(pagination)
-    const filtered = list.filter(x=>x.over)
-    return {list:filtered.slice(offset,offset+pageSize).map(x=>({...x,usageRatePct:Math.round(x.usageRate*100)})), pagination:{page,pageSize,total:filtered.length}}
+    return { list: list.slice(offset, offset + pageSize), pagination: { page, pageSize, total: overCount } }
   }
-  const overCount = list.filter(x => x.over).length
-  const highRiskCount = list.filter(x => !x.over && x.usageRate >= 0.9).length
-  const top = list.slice(0, 5).map(x => ({ ...x, usageRatePct: Math.round(x.usageRate * 100) }))
-  return {
-    totalCustomers: list.length,
-    overCount,
-    highRiskCount,
-    top,
-  }
+  return { totalCustomers: rows.length, overCount, highRiskCount, top: list.slice(0, 5) }
 }
 
 module.exports = { getSummary, getLowStock, getRecentTrend, getTopStockByValue, getIncomingPurchases, getLayout, saveLayout, getCreditWarning }

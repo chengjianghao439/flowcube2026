@@ -752,3 +752,36 @@ test('financial party-name carriers accept 100 Unicode characters while retainin
   assert.ok(error?.issues?.some(i => i.path[0] === 'partyName'))
   })
 })
+
+test('客户授信允许四位、零和关闭，拒绝第五位及超出额度存储范围', () => {
+  const router = routes('customers')
+  for (const method of ['post', 'put']) {
+    const submit = creditLimit => parse(router, method, { name: '额度合成客户', creditLimit, isActive: true })
+    for (const value of [null, 0, 0.0001, 9999999999.9999]) assert.equal(submit(value).creditLimit, value)
+    for (const value of [0.00001, 1.00001, 10000000000, -0.0001]) assert.throws(() => submit(value),
+      error => error.issues?.some(issue => issue.path[0] === 'creditLimit'))
+  }
+})
+
+test('客户授信详情在一次快照内读取额度和已用，差额精确至四位', async () => {
+  const pool = { query: async sql => {
+    assert.match(sql, /SELECT credit_limit FROM sale_customers/)
+    return [[{ credit_limit: '0.3000' }]]
+  } }
+  const snapshot = require('./helpers/readSnapshotFixture').attachReadSnapshot(pool)
+  const customers = load('backend/src/modules/customers/customers.service.js', {
+    '../../config/db': { pool },
+    '../../utils/tx': {},
+    '../../utils/codeGenerator': {},
+    '../../utils/creditExposure': { async getCustomerCreditUsed(conn, id) {
+      snapshot.assertConnection(conn)
+      assert.equal(id, 7)
+      return 0.1
+    } },
+    '../../utils/warehouseScope': {},
+    '../../utils/saleDocumentScope': {},
+  })
+  const credit = await customers.getCustomerCredit(7)
+  assert.deepEqual(credit, { creditLimit: 0.3, used: 0.1, available: 0.2, usageRate: 33.3 })
+  snapshot.assertRead()
+})

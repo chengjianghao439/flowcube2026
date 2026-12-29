@@ -410,9 +410,9 @@ test('普通分页不透传查询中的仓库授权，保留账号与 PDA 交集
   }
 })
 
-function creditWarningFixture() {
+function creditWarningFixture(customers) {
   // 两个客户的实际占用略有差异，按现有四位占用率口径均为 1.1000。
-  const rows = [
+  const rows = customers ?? [
     [400, 14000], [300, 13000], [200, 12000], [30, 11500], [2, 11000.01], [10, 11000.02],
     [5, 10000], [6, 9000], [7, 8990],
   ].map(([id, used]) => ({ id, used, credit_limit: 10000, name: '合成客户' + id }))
@@ -422,6 +422,10 @@ function creditWarningFixture() {
     async query(sql) {
       assert.match(sql, /^\s*SELECT\b/i)
       assert.match(sql, /FROM sale_customers c/)
+      if (customers) {
+        assert.match(sql, /c.credit_limit IS NOT NULL/)
+        assert.doesNotMatch(sql, /c.credit_limit > 0/)
+      }
       // 数据保持不变，相邻读取以不同顺序返回。
       const result = reverse ? [...rows].reverse() : [...rows]
       reverse = !reverse
@@ -457,4 +461,23 @@ test('授信预警前五客户并列仍稳定，超限和高占用档位保持�
     assert.equal(summary.highRiskCount, 2)
     assert.deepEqual(summary.top.map(row => row.customerId), [400, 300, 200, 30, 2])
   }
+})
+
+test('零授信有用信仍超限，未启用不计入，按实际金额判断九成界线并保留明确差额', async () => {
+  const read = creditWarningFixture([
+    { id: 1, credit_limit: '0.0000', used: '0.0001' },
+    { id: 2, credit_limit: '100.0000', used: '89.9999' },
+    { id: 3, credit_limit: '100.0000', used: '90.0000' },
+    { id: 4, credit_limit: '100.0000', used: '100.0001' },
+    { id: 5, credit_limit: '1.0000', used: '0.00001' },
+  ])
+  const summary = await read()
+  assert.equal(summary.totalCustomers, 4)
+  assert.equal(summary.highRiskCount, 1)
+  assert.equal(summary.overCount, 2)
+  const over = await read({ page: 1, pageSize: 10 })
+  assert.equal(over.pagination.total, 2)
+  assert.deepEqual(over.list.map(row => [row.customerId, row.overAmount, row.usageRate, row.usageRatePct]), [
+    [1, 0.0001, null, null], [4, 0.0001, 1, 100],
+  ])
 })

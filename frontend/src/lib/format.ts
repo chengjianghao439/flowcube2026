@@ -30,6 +30,15 @@ export function money(value: number | null | undefined): string {
 
 /** 成交单价最多四位；已保存的换算基本单价可显式保留八位，均不改变输入与存储。 */
 export function unitPrice(value: number | null | undefined, precision: 4 | 8 = 4): string {
+  return preciseCurrency(value, precision)
+}
+
+/** 授信额度和敞口最多四位，真实的收付金额仍用 money。 */
+export function creditAmount(value: number | null | undefined): string {
+  return preciseCurrency(value, 4)
+}
+
+function preciseCurrency(value: number | null | undefined, precision: 4 | 8): string {
   if (value == null || !Number.isFinite(Number(value))) return '—'
   return `¥${Number(value).toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: precision })}`
 }

@@ -14,7 +14,7 @@ import { getLowStockPageApi, getCreditRiskPageApi } from '@/api/dashboard'
 import { useWorkspaceStore } from '@/store/workspaceStore'
 import { usePermission } from '@/hooks/usePermission'
 import { PERMISSIONS } from '@/lib/permission-codes'
-import { money } from '../chartTheme'
+import { creditAmount } from '@/lib/format'
 
 export default function RiskDetails({
   kind,
@@ -111,11 +111,11 @@ export default function RiskDetails({
                           {row.customerName}
                         </p>
                         <p className="mt-1 text-xs text-muted-foreground">
-                          额度 {money(row.creditLimit)} · 已用 {money(row.used)}
+                          额度 {creditAmount(row.creditLimit)} · 已用 {creditAmount(row.used)}
                         </p>
                       </div>
                       <strong className="text-sm text-destructive-ink">
-                        超出 {money(row.used - row.creditLimit)}
+                        超出 {creditAmount(row.overAmount ?? row.used - row.creditLimit)}
                       </strong>
                       {can(PERMISSIONS.SALE_ORDER_VIEW) && (
                         <Button
