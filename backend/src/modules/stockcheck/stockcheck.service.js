@@ -10,6 +10,7 @@ const { assertInScope } = require('../../utils/warehouseScope')
 const { assertQtyPrecision, assertQtyPrecisionWith, loadQtyPolicies } = require('../../utils/qtyPrecision')  // 商品级数量精度开关（迁移 254）
 const { roundQty } = require('../../utils/unitConversion')
 const { findAll, findById, listPendingScanChecks, getScanItems } = require('./stockcheck.query')
+const { readDetail } = require('./stockcheck.detail')
 const { saveItemContainerScans, saveLocationContainerScans } = require('./stockcheck.scan')
 const { assertFormalVersion, itemVersion, reviewVersion } = require('./stockcheck.versions')
 const { scopeLockedError, lockLocationScope, assertLocationInScope, readCountBooks, bookBaseline, recordCountScope, verifyCount } = require('./stockcheck.scope')
@@ -735,8 +736,10 @@ async function requestApproval(id, _operator, scopeWarehouseIds = null, pdaWareh
       entityName: '盘点单',
       extraSet: { approval_requested_at: new Date(), reject_reason: null },
     })
+    // 已持盘点单行锁。回传同一事务读到的提审结果，避免提交后再查失败或读到他人的后续审批。
+    const detail = await readDetail(conn, id, scopeWarehouseIds)
     await conn.commit()
-    return findById(id, scopeWarehouseIds)
+    return detail
   } catch (e) {
     await conn.rollback()
     throw e

@@ -104,7 +104,7 @@
 
 `stockcheck.service.js` 负责创建、审批、撤销、盘盈复核和最终落账，不提供手填实盘入口。`stockcheck.query.js` 负责列表与总数、详情、PDA 待盘任务和扫码明细。空仓库范围返回空列表，单据详情和扫码明细在读取单头后先校验访问范围。扫码明细的锁箱标记、箱数、正式行和库位预期在同一连接的只读一致快照中读取，避免查询之间的并发锁箱导致漏列条码。`REPEATABLE READ` 只对这次事务生效。账面数量以有效容器为准，账面箱数与库位预期只计正余量且未被任务锁定的容器。已锁容器不回显账面余量。
 
-电脑盘点列表行与总数、单据详情中的单头、范围、实盘和串位记录分别在一次请求的只读快照中返回，与扫码明细共用 `withReadSnapshot`。现场取消或追加入账前的实盘证据时，已开始的读取仍显示同一个时点，刷新后看到新状态。中途出错回滚后再释放连接。PDA 待盘任务保留单条查询。回归见 `stockcheck-transaction-lifecycle.test.js` 和 `smoke:inventory-pda-boundary`。
+电脑盘点列表行与总数、单据详情中的单头、范围、实盘和串位记录分别在一次请求的只读快照中返回，与扫码明细共用 `withReadSnapshot`。现场取消或追加入账前的实盘证据时，已开始的读取仍显示同一个时点，刷新后看到新状态。中途出错回滚后再释放连接。PDA 待盘任务保留单条查询。`stockcheck.detail.js` 在调用方连接组装详情。独立查询走只读快照，提审则复用本次写事务，在状态更新后读取同一份待审批数据，再提交并返回。回传明细或串位记录读取失败时一起回滚，保留已保存的实盘。回归见 `stockcheck-transaction-lifecycle.test.js` 和 `smoke:inventory-pda-boundary`。
 
 同一商品有多箱盘亏或盘盈时，按扣减原箱、增量、激活盘盈箱的顺序逐笔记录整仓库存。每条变动量为正，方向由入库或出库类型决定。共用 `writeStockMovementLogs` 以百分之一基本单位递推，首笔采用维度锁下的整仓量，末笔必须等于 `syncStockFromContainers` 重新汇总的在库数量。核对完成后每批最多 500 条写入，空批不发 SQL。起止不符、出现负结余或写入行数不符返回 `INVENTORY_MOVEMENT_MISMATCH` 并随业务事务回滚。整仓数量不变的拆分合并继续保留原调整口径。原有历史记录不改写。回归见 `stockcheck-transaction-lifecycle.test.js`、`smoke:inventory-pda-boundary` 和 `smoke:reports-values`。
 

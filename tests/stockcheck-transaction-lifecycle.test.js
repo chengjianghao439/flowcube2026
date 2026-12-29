@@ -661,3 +661,61 @@ test('多箱流水按百分之一单位衔接，先核期末再按每批最多 5
   assert.equal(rows.at(-1)[7], 0)
   assert.ok(rows.every(row => row.length === 18 && row[2] === 7 && row[3] === 3 && row[10] === 55 && row[16] === 4))
 })
+
+test('送审只借一次连接，在状态更新后、提交前组装回传明细，失败整体回滚', async () => {
+  for (const fail of [true, false]) {
+    const events = []
+    const head = { id:5, warehouse_id:3, check_no:'SC-APPROVE', status:1 }
+    const conn = {
+      async beginTransaction() { events.push('begin') },
+      async commit() { events.push('commit') },
+      async rollback() { events.push('rollback') },
+      release() { events.push('release') },
+      async query(sql, params) {
+        assert.deepEqual(params, sql.includes('WHERE ici.check_id = ? AND s.location_mismatch = 1') ? [3,3,5] : [5])
+        if (sql.includes('FROM inventory_checks')) {
+          events.push('head')
+          return [[head]]
+        }
+        if (sql.includes('FROM inventory_check_items ici')) {
+          events.push('detail')
+          if (fail) throw new Error('read approval detail')
+          return [[{id:8, product_id:7, book_qty:1, actual_qty:1, diff_qty:0, scanned_container_count:1}]]
+        }
+        if (sql.includes('FROM inventory_check_item_containers s')) {
+          events.push('mismatches')
+          return [[]]
+        }
+        throw new Error('unexpected query: '+sql)
+      },
+    }
+    const { api } = offline({ getConnection: async () => {
+      assert.deepEqual(events, [], '送审不得在提交后再取第二个连接')
+      events.push('acquire')
+      return conn
+    } }, {
+      '../../utils/statusTransition': {
+        lockStatusRow: async c => { assert.equal(c, conn); events.push('lock'); return head },
+        compareAndSetStatus: async (c, spec) => {
+          assert.equal(c, conn)
+          assert.equal(spec.toStatus, 4)
+          head.status = 4
+          events.push('update')
+        },
+      },
+      './stockcheck.scope': {
+        verifyCount: async c => { assert.equal(c, conn); events.push('count') },
+        locationScope: () => [],
+      },
+    })
+    const sent = api.requestApproval(5, operator, [3], 3)
+    if (fail) await assert.rejects(sent, /read approval detail/)
+    else {
+      const response = await sent
+      assert.equal(response.status, 4)
+      assert.equal(response.items[0].actualQty, 1)
+    }
+    assert.deepEqual(events, ['acquire','begin','lock','count','update','head','detail',
+      ...(fail ? ['rollback'] : ['mismatches','commit']), 'release'])
+  }
+})

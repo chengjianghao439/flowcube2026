@@ -467,6 +467,27 @@ test('盘点同仓双人双机会话、冲突回执、串位、零盘、落账�
     await c.assertState(3, 3, 7)
   })
 
+  await t.test('提审回传详情读取失败不改变任务状态和实盘，重试返回本次审批单', async () => {
+    const c = await scoped('manual')
+    ok(await c.byItem([c.scan(c.a,3),c.scan(c.b,7)]), '核对两箱')
+    const before = await c.detail()
+    const failed = await interleave(/FROM inventory_check_items ici\s+JOIN product_items p/i, c.request, async () => {
+      throw new Error('模拟送审回传明细读取失败')
+    })
+    assert.equal(failed.status, 500)
+    const after = await c.detail()
+    console.log('提审读取失败', { http: failed.status, before: before.status, after: after.status })
+    assert.deepEqual(after, before)
+    await c.assertState(1, 3, 7)
+    const submitted = ok(await c.request(), '重新提审')
+    assert.equal(Number(submitted.status), 4)
+    assert.deepEqual(submitted, JSON.parse(JSON.stringify(await c.detail())))
+    await c.assertState(4, 3, 7)
+    ok(await c.reject(), '驳回后回到盘点')
+    ok(await c.cancel(), '撤销测试单')
+    await c.assertState(3, 3, 7)
+  })
+
   await t.test('电脑读完明细后现场提交串位，实盘数量、逐箱计数与串位清单须同一时点', async () => {
     const c = await scoped('manual')
     const before = await interleave(/FROM inventory_check_items ici\s+JOIN product_items p/i, c.detail, async () => {
