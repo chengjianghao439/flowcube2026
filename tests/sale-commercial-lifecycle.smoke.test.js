@@ -790,6 +790,43 @@ async function main() {
       }
       const [finalAR]=await q('SELECT total_amount FROM payment_records WHERE type=2 AND order_id=?',[crossed.id]);assert.equal(Number(finalAR.total_amount),198,'later shipment net270 preserves frozen A hinge gross80/financial72 refund')
       const [refundEvidence]=await q('SELECT SUM(refund_amount) gross,SUM(financial_amount) financial FROM sale_commercial_refund_receipts WHERE order_id=?',[crossed.id]);assert.equal(Number(refundEvidence.gross),80);assert.equal(Number(refundEvidence.financial),72)
+      if (first === 'ship') {
+        const { checks } = require('../backend/scripts/audit-business-consistency.cjs')
+        const auditSql = checks.find(item => item.id === 'sale_receivable_projection').sql
+        const finding = async () => (await q(auditSql)).find(row => Number(row.id) === Number(crossed.id))
+        const verified = await finding()
+        const sources = await q('SELECT id, financial_amount FROM sale_commercial_refund_receipts WHERE order_id=? AND financial_amount>0', [crossed.id])
+        assert.ok(sources.length > 0)
+        const source = sources[0]
+        await q('UPDATE sale_commercial_refund_receipts SET financial_amount=financial_amount-0.01 WHERE id=?', [source.id])
+        try {
+          const broken = await finding()
+          assert.equal(broken?.review_reason, 'return_basis')
+          assert.equal(broken.expected_amount, null)
+          assert.equal(broken.projection_mismatch, null)
+        } finally {
+          await q('UPDATE sale_commercial_refund_receipts SET financial_amount=? WHERE id=?', [source.financial_amount, source.id])
+        }
+        await q('UPDATE payment_records SET total_amount=198.01,balance=198.01 WHERE type=2 AND order_id=?', [crossed.id])
+        try {
+          const changed = await finding()
+          console.log('套单出库并退货后只读核账', { healthy: verified?.expected_amount, drift: changed?.expected_amount,
+            discrepancy: changed?.projection_mismatch })
+          // 原数量乘单价的历史疑点必须保留，但不能将旧估算当作可直接回写的金额。
+          assert.ok(verified)
+          assert.equal(+verified.legacy_estimate, 190)
+          assert.equal(+verified.projection_mismatch, 0)
+          assert.equal(verified.review_reason, 'legacy_estimate_only')
+          assert.equal(+verified.expected_amount, 198)
+          assert.ok(changed)
+          assert.equal(+changed.projection_mismatch, 1)
+          assert.equal(+changed.expected_amount, 198)
+          assert.equal(+changed.recorded_amount, 198.01)
+          assert.equal(changed.review_reason, null)
+        } finally {
+          await q('UPDATE payment_records SET total_amount=198,balance=198 WHERE type=2 AND order_id=?', [crossed.id])
+        }
+      }
       const completed=await http(`/sale/${crossed.id}`,undefined,{method:'GET'});assert.equal(completed.totalAmount,300)
       const splitSources=(await sourceRead(crossed.orderNo)).items.filter(i=>i.productId===fixture.products[1])
       const sourceReturnBody={customerId:fixture.customerId,customerName:ref,warehouseId:fixture.warehouseId,warehouseName:ref,saleOrderId:crossed.id,saleOrderNo:crossed.orderNo,commercialModel:'kit-v1',expectedRevision:1,operator:operator()}

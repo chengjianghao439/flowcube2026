@@ -1,9 +1,12 @@
 'use strict'
 // 生产可用的只读检查；完整异常计数、有界样本，任何 SQL 失败显式记为 error。
 const path = require('node:path')
+const { saleReceivableProjection } = require('./audit-sale-receivables.cjs')
 const { advanceRefundJoins, refundOrderJoin, advanceRefundTotals } = require('../src/modules/payments/advance-refund-proof')
 const tables = ['sale_orders', 'sale_order_items', 'warehouse_tasks', 'warehouse_task_items',
   'purchase_orders', 'purchase_order_items', 'inbound_tasks', 'inbound_task_items',
+  'sale_dispatch_groups', 'sale_dispatch_component_money', 'sale_commercial_groups', 'sale_commercial_refund_receipts',
+  'sale_return_items', 'return_task_items',
   'payment_records', 'payment_entries', 'payment_receipts', 'payment_adjustments', 'party_ledger_events',
   'reconciliation_statements', 'reconciliation_statement_items',
   'sale_returns', 'purchase_returns', 'return_tasks', 'refund_orders', 'fin_invoices',
@@ -82,15 +85,7 @@ add('shipped_task_source', `SELECT w.id,w.task_no,w.sale_order_id,x.product_id F
   JOIN warehouse_task_items x ON x.task_id=w.id LEFT JOIN sale_order_items i
   ON i.order_id=w.sale_order_id AND i.warehouse_id=w.warehouse_id AND i.product_id=x.product_id
   WHERE w.task_type='sale_out' AND w.status=7 AND w.deleted_at IS NULL AND i.id IS NULL`)
-add('sale_receivable_projection', `SELECT x.* FROM (SELECT o.id,o.order_no,p.id payment_id,p.total_amount recorded_amount,
-  GREATEST(0,COALESCE(i.gross,0)-CASE WHEN o.total_amount>0 THEN LEAST(1,COALESCE(i.gross,0)/o.total_amount)*o.discount_amount ELSE 0 END-COALESCE(r.amount,0)) expected_amount
-  FROM sale_orders o LEFT JOIN (SELECT order_id,SUM(shipped_qty*unit_price) gross FROM sale_order_items GROUP BY order_id)i ON i.order_id=o.id
-  LEFT JOIN (SELECT s.sale_order_id,SUM((ti.checked_qty-ti.rejected_qty)*si.unit_price) amount FROM sale_returns s
-    JOIN return_tasks t ON t.return_id=s.id AND t.return_type='sale' AND t.deleted_at IS NULL
-    JOIN return_task_items ti ON ti.task_id=t.id JOIN sale_return_items si ON si.id=ti.return_item_id
-    WHERE s.status=3 AND s.deleted_at IS NULL GROUP BY s.sale_order_id)r ON r.sale_order_id=o.id
-  LEFT JOIN payment_records p ON p.type=2 AND p.order_id=o.id)x
-  WHERE ABS(COALESCE(recorded_amount,0)-expected_amount)>0.01`, 'review_source_completeness')
+add('sale_receivable_projection', saleReceivableProjection, 'review_source_completeness')
 // 混单按行验证。旧检查的缺行、错单、错品仍覆盖历史任务。新增的采购头与仓库核对只约束有效任务。
 const inboundPurchaseLink = `SELECT t.id,t.task_no,i.id item_id,t.purchase_order_id header_purchase_id,
     i.purchase_order_id,i.purchase_item_id,p.order_id item_purchase_id,t.status task_status

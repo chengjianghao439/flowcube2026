@@ -24,6 +24,7 @@ test('一致性扫描：状态口径、真实异常与完整计数', async t => 
     })
     await verifySourceChecks(t, c)
     await verifyMoneyChecks(t, c)
+    await verifyKitReceivables(t, c)
     await verifyReservationCoverage(t, c)
     await verifyPartyChecks(t, c)
     await verifyRefundChecks(t, c)
@@ -566,5 +567,87 @@ async function verifyReservationCoverage(t, c) {
     assert.deepEqual(await findings(), [])
     await c.query('UPDATE stock_reservations SET status=1, qty=-0.01 WHERE id=94603')
     assert.deepEqual(await findings(), [['invalid_reservation', 94603, -0.01, 0]])
+  }))
+}
+
+async function verifyKitReceivables(t, c) {
+  await t.test('套单核对用实发分预算、退货和折让，区分一分差额、旧估算与依据待核', () => withFixture(c, async () => {
+    const [warehouse] = await c.query("INSERT INTO inventory_warehouses(code,name) VALUES('AUD-KIT-54','合成仓')")
+    const wh = warehouse.insertId
+    const ids = Array.from({ length: 12 }, (_, i) => 97101 + i)
+    await c.query(`INSERT INTO sale_orders
+      (id,order_no,customer_id,customer_name,warehouse_id,warehouse_name,operator_id,operator_name,
+        status,commercial_model,total_amount,discount_amount) VALUES ?`,
+    [ids.map(id => [id, 'AUD-KIT-' + id, 91, '客户', wh, '合成仓', 1, '验收', 4, 'kit-v1', 100, 10])])
+    await c.query(`INSERT INTO sale_order_items
+      (id,order_id,product_id,product_code,product_name,unit,quantity,shipped_qty,unit_price,amount,warehouse_id) VALUES ?`,
+    [ids.map(id => [id, id, 19, 'AUD-KIT', '合成品', '件', 1, 1, id === 97107 ? 80 : 100, 100, wh])])
+    await c.query(`INSERT INTO warehouse_tasks
+      (id,task_no,sale_order_id,sale_order_no,customer_id,customer_name,warehouse_id,warehouse_name,task_type,status) VALUES ?`,
+    [ids.map(id => [id, 'AUD-KWT-' + id, id, 'AUD-KIT-' + id, 91, '客户', wh, '合成仓', 'sale_out', 7])])
+    await c.query(`INSERT INTO sale_commercial_groups
+      (id,order_id,line_key,snapshot_revision,kind,warehouse_id,original_qty,target_qty,unit_price,price_source,gross_amount,metadata_json) VALUES ?`,
+    [ids.map(id => [id, id, 'G' + id, 1, 'kit', wh, 1, 1, 100, 'manual', 100, '{}'])])
+    await c.query(`INSERT INTO sale_dispatch_groups
+      (id,order_id,task_id,group_id,quantity,confirmed_gross,confirmed_at,basis_origin,order_gross_basis,discount_basis) VALUES ?`,
+    [ids.map(id => [id, id, id, id, 1, id === 97110 ? '0.01' : 100, id === 97108 ? null : '2026-01-02 12:00:00',
+      id === 97105 ? null : 'real_confirmation', id === 97110 ? '0.02' : 100, id === 97110 ? '0.01' : 10])])
+    const recorded = [90, 90.01, 89.99, 89.70, 90, 90, 90, 90, 90, 0.01, null, 90]
+    await c.query(`INSERT INTO payment_records
+      (id,type,order_id,order_no,party_id,party_name,total_amount,balance) VALUES ?`,
+    [ids.flatMap((id, i) => recorded[i] == null ? [] : [[id, 2, id, 'AUD-KIT-' + id, 91, '客户', recorded[i], recorded[i]]])])
+    await c.query(`INSERT INTO payment_adjustments
+      (adjust_no,adjust_type,payment_record_id,party_type,party_id,amount,account_code,business_date,reason,status) VALUES
+      ('K-1','discount',97104,2,91,0.10,'6603',CURDATE(),'合成',1),
+      ('K-2','discount',97104,2,91,0.20,'6603',CURDATE(),'合成',1),
+      ('K-3','discount',97106,2,91,0.30,'6603',CURDATE(),'冲销',2),
+      ('K-4','discount',97109,2,92,0.01,'6603',CURDATE(),'错户',1)`)
+    await c.query("UPDATE sale_dispatch_groups SET discount_basis=0.0010 WHERE id=97112")
+    const [rows] = await c.query(checks.find(x => x.id === 'sale_receivable_projection').sql)
+    const found = new Map(rows.filter(r => ids.includes(Number(r.id))).map(r => [Number(r.id), r]))
+    console.log('套单只读核对', Array.from(found, ([id, r]) => [id, r.expected_amount, r.review_reason, r.projection_mismatch]))
+    assert.deepEqual([...found.keys()].sort(), [97102,97103,97104,97105,97107,97108,97109,97110,97111,97112])
+    for (const id of [97102,97103,97111]) {
+      assert.equal(Number(found.get(id).expected_amount), 90)
+      assert.equal(Number(found.get(id).projection_mismatch), 1)
+      assert.equal(found.get(id).review_reason, null)
+    }
+    for (const [id, amount] of [[97104,89.70],[97107,90],[97110,0.01]]) {
+      assert.equal(Number(found.get(id).expected_amount), amount)
+      assert.equal(Number(found.get(id).projection_mismatch), 0)
+      assert.equal(found.get(id).review_reason, 'legacy_estimate_only')
+    }
+    for (const [id, reason] of [[97105,'dispatch_basis'], [97108,'missing_dispatch'],
+      [97109,'adjustment_source'], [97112,'dispatch_basis']]) {
+      assert.equal(found.get(id).expected_amount, null)
+      assert.equal(found.get(id).review_reason, reason)
+      assert.equal(found.get(id).projection_mismatch, null)
+    }
+    // 分母足够大时，先做低精度十进制除法会把略大于半分的折扣抹成刚好半分。
+    const projection = checks.find(x => x.id === 'sale_receivable_projection').sql
+    for (const gross of ['4999999999.99', '5000000000.00']) {
+      await c.query('UPDATE sale_dispatch_groups SET order_gross_basis=9999999999.99,discount_basis=0.01,confirmed_gross=? WHERE id=97110', [gross])
+      const [extreme] = await c.query(projection)
+      assert.equal(Number(extreme.find(r => Number(r.id) === 97110).expected_amount), 4999999999.99)
+    }
+    // 一张单含两个已出库任务，第二个任务丢了成交凭据，不能把可见的第一批冒充全额。
+    await c.query(`INSERT INTO warehouse_tasks
+      (task_no,sale_order_id,sale_order_no,customer_id,customer_name,warehouse_id,warehouse_name,task_type,status)
+      VALUES('AUD-MISS-WT',97101,'AUD-KIT-97101',91,'客户',?,'合成仓','sale_out',7)`, [wh])
+    // 整单改派留下的已失效分组应忽略，但同一任务的任意有效分组未确认均须核实。
+    const [group] = await c.query(`INSERT INTO sale_commercial_groups
+      (order_id,line_key,snapshot_revision,kind,warehouse_id,original_qty,target_qty,unit_price,price_source,gross_amount,metadata_json)
+      VALUES(97106,'EXTRA',1,'kit',?,1,1,100,'manual',100,'{}')`, [wh])
+    const [extra] = await c.query(`INSERT INTO sale_dispatch_groups
+      (order_id,task_id,group_id,quantity,active) VALUES(97106,97106,?,1,0)`, [group.insertId])
+    const [missing] = await c.query(projection)
+    assert.equal(missing.some(r => Number(r.id) === 97106), false)
+    const partial = missing.find(row => Number(row.id) === 97101)
+    assert.equal(partial?.review_reason, 'missing_dispatch')
+    assert.equal(partial.expected_amount, null)
+    assert.equal(partial.projection_mismatch, null)
+    await c.query('UPDATE sale_dispatch_groups SET active=1 WHERE id=?', [extra.insertId])
+    const [incomplete] = await c.query(projection)
+    assert.equal(incomplete.find(r => Number(r.id) === 97106)?.review_reason, 'missing_dispatch')
   }))
 }
