@@ -359,6 +359,76 @@ test('手工账款、转预收预付和退回余额在同一往来账中闭合',
       assert.deepEqual(await funds(), [500, 0])
     })
 
+    for (const action of ['退款', '核销', '反核销']) {
+      await t.test(label + action + '拒绝原单余额多一分，不按错误余额动账或覆盖差异', async t => {
+        const { advance, accountId, ledger, key, funds, manual } = await fixture(t, type)
+        const { id: recordId } = await manual()
+        const { id } = await advance()
+        const allocate = (amount, reqKey) => receipts.settle(id, { allocations: [{ recordId, amount }] }, operator, reqKey)
+        const reverse = action === '反核销'
+        if (reverse) await allocate(4.02, key())
+        const reqKey = key()
+        const [entries] = await pool.query('SELECT id FROM payment_entries WHERE receipt_id=?', [id])
+        const submit = () => {
+          if (reverse) return receipts.unallocate(id, { entryId: entries[0].id }, operator)
+          if (action === '核销') return allocate(4.02, reqKey)
+          return receipts.refundAdvance(id, { amount: 100.12, accountId, refundDate: businessDate }, operator, reqKey)
+        }
+        await pool.query('UPDATE payment_receipts SET balance=balance+0.01 WHERE id=?', [id])
+        const state = async () => ({
+          funds: await funds(), ledger: (await ledger()).summary,
+          receipt: (await pool.query('SELECT amount,settled_amount,balance,status FROM payment_receipts WHERE id=?', [id]))[0],
+          record: (await pool.query('SELECT paid_amount,balance,status FROM payment_records WHERE id=?', [recordId]))[0],
+          entries: (await pool.query('SELECT id FROM payment_entries WHERE receipt_id=?', [id]))[0],
+          receipts: (await pool.query('SELECT id FROM operation_requests WHERE request_key=? AND status=1', [reqKey]))[0],
+        })
+        const before = await state()
+        await assert.rejects(submit(), { statusCode: 409, code: 'RECEIPT_BALANCE_REVIEW_REQUIRED' })
+        assert.deepEqual(await state(), before)
+        await pool.query('UPDATE payment_receipts SET balance=balance-0.01 WHERE id=?', [id])
+        if (action === '退款') {
+          await assert.rejects(submit(), { code: 'RECEIPT_REFUND_EXCEED_BALANCE' })
+          const refund = () => receipts.refundAdvance(id, { amount: 100.11, accountId, refundDate: businessDate }, operator, reqKey)
+          assert.equal((await refund()).balance, 0)
+          assert.equal((await refund()).balance, 0)
+          assert.deepEqual(await funds(), [500, 2])
+        } else if (reverse) {
+          assert.equal((await submit()).receiptBalance, 100.11)
+          assert.equal((await state()).entries.length, 0)
+        } else {
+          assert.equal((await submit()).balance, 96.09)
+          assert.equal((await submit()).balance, 96.09)
+          assert.equal((await state()).entries.length, 1)
+        }
+      })
+    }
+
+    await t.test(label + '核销和退款并发争用最后一分，只有一方成功，按余款继续不超本金', async t => {
+      const { advance, accountId, key, funds, manual } = await fixture(t, type)
+      const { id: recordId } = await manual()
+      const { id } = await advance()
+      const settleKey = key(), refundKey = key()
+      const allocate = amount => receipts.settle(id, { allocations: [{ recordId, amount }] }, operator, settleKey)
+      const refund = amount => receipts.refundAdvance(id, { amount, accountId, refundDate: businessDate }, operator, refundKey)
+      const result = await Promise.allSettled([allocate(60.11), refund(40.01)])
+      const [failed] = result.filter(row => row.status === 'rejected')
+      assert.equal(result.filter(row => row.status === 'fulfilled').length, 1)
+      assert.equal(failed.reason.statusCode, 400)
+      const allocated = result[0].status === 'fulfilled'
+      if (allocated) {
+        assert.equal((await allocate(60.11)).balance, 40)
+        assert.equal((await refund(40)).balance, 0)
+      } else {
+        assert.equal((await refund(40.01)).balance, 60.1)
+        assert.equal((await allocate(60.10)).balance, 0)
+      }
+      const [[receipt]] = await pool.query('SELECT settled_amount,balance,status FROM payment_receipts WHERE id=?', [id])
+      const [[record]] = await pool.query('SELECT paid_amount,balance FROM payment_records WHERE id=?', [recordId])
+      assert.deepEqual([Number(receipt.settled_amount), Number(receipt.balance), Number(receipt.status)], [100.11, 0, 3])
+      assert.deepEqual([Number(record.paid_amount), Number(record.balance)], allocated ? [60.11, 40] : [60.10, 40.01])
+      assert.deepEqual(await funds(), type === 2 ? [allocated ? 560.11 : 560.1, 2] : [allocated ? 439.89 : 439.9, 2])
+    })
+
     await t.test(label + '预收预付退款并发重放只入账一次，超额拒绝，退完余额归零', async t => {
       const { advance, accountId, ledger, key, funds } = await fixture(t, type)
       const receipt = await advance()

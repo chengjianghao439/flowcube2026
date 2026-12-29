@@ -28,7 +28,7 @@ test('receipt allocations settle exact cents and reject fractional-cent actual c
     let receiptWrite, recordWrites = []
     const conn = { beginTransaction: async () => {}, commit: async () => {}, rollback: async () => {}, release() {}, query: async (sql, args) => {
       if (sql.includes('SELECT payment_date FROM payment_receipts')) return [[{ payment_date: '2026-09-27' }]]
-      if (sql.includes('FROM payment_receipts')) return [[{ id: 1, receipt_no: 'RC', amount: '0.3', settled_amount: '0', status: 1, type: 2, party_name: 'test' }]]
+      if (sql.includes('FROM payment_receipts')) return [[{ id: 1, receipt_no: 'RC', amount: '0.3', settled_amount: '0', balance: '0.3', status: 1, type: 2, party_name: 'test' }]]
       if (sql.includes('SELECT DISTINCT statement_id')) return [[]]
       if (sql === 'SELECT statement_id FROM reconciliation_statement_items WHERE record_id IN (?) ORDER BY record_id FOR SHARE') {
         assert.deepEqual(Array.from(args[0]), [1, 2])

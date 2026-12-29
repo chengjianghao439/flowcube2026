@@ -50,7 +50,7 @@ function fixture(balances, total, existingEntries = []) {
     id: i + 1, type: 2, order_no: `AR-${i + 1}`, party_name: 'synthetic party',
     total_amount: balance, paid_amount: '0.0000', balance, status: 1,
   }]))
-  const receipt = { id: 91, receipt_no: 'RC-TAIL', type: 2, party_name: 'synthetic party', amount: total, settled_amount: '0.0000', payment_date: '2026-10-14' }
+  const receipt = { id: 91, receipt_no: 'RC-TAIL', type: 2, party_name: 'synthetic party', amount: total, settled_amount: '0.0000', balance: total, status: 1, payment_date: '2026-10-14' }
   const entries = []
   let settled, directIds, lockedIds, membershipChecked = false
   const conn = { query: async (sql, args) => {
@@ -148,6 +148,21 @@ test('monthly direct allocation keeps pre-existing validation errors', async () 
     await assert.rejects(service().applyAllocations(f.conn, f.receipt, [{ recordId: 1, amount: 1 }], {}),
       { statusCode, message })
     assert.equal(f.entries.length, 0)
+  }
+})
+
+test('原汇款金额、状态及余量不一致时不能用核销结果覆盖差额', async () => {
+  for (const changed of [
+    { balance: '19.99' }, { balance: '20.01' }, { status: 2 },
+    { settled_amount: '-0.01', balance: '20.01' },
+    { settled_amount: '20.01', balance: '-0.01', status: 3 },
+  ]) {
+    const f = fixture(['10.0000'], '20.0000')
+    Object.assign(f.receipt, changed)
+    await assert.rejects(service().applyAllocations(f.conn, f.receipt, [{ recordId: 1, amount: 0.01 }], {}),
+      { statusCode: 409, code: 'RECEIPT_BALANCE_REVIEW_REQUIRED' })
+    assert.equal(f.entries.length, 0)
+    assert.equal(f.settled(), undefined)
   }
 })
 

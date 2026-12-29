@@ -140,6 +140,17 @@ function resolveReceiptStatus(amount, settled) {
   return RECEIPT_STATUS.PARTIAL
 }
 
+// 核销、反核销和退回预收预付都依赖同一笔可用余额。锁内先验证，不能用新余额覆盖旧差异。
+function assertReceiptBalance(receipt) {
+  const amount = storedCashCents(receipt.amount, '原收付款本金')
+  const settled = storedCashCents(receipt.settled_amount, '原收付款已核销金额')
+  const balance = storedCashCents(receipt.balance, '原收付款余额')
+  if (amount < 0n || settled < 0n || balance < 0n || amount !== settled + balance
+      || Number(receipt.status) !== resolveReceiptStatus(amount, settled)) {
+    throw new AppError('收付款单本金、已核销金额、余款或状态不一致，请先核对原单与分录', 409, 'RECEIPT_BALANCE_REVIEW_REQUIRED')
+  }
+}
+
 function allocationPreviewConflict() {
   return new AppError('原收款单或目标账款已变化，请重新核对当前预览', 409, 'RECEIPT_ALLOCATION_PREVIEW_CONFLICT')
 }
@@ -200,9 +211,7 @@ async function lockExpectedStatementItems(conn, row, { statement, targets, party
  */
 async function applyAllocations(conn, receipt, allocations, operator, expectedTargets, expectedStatement, ledgerFingerprint, supplement, effectiveEntryDate = null) {
   allocations.forEach(a => cashCents(a.amount, { label: '核销金额' }))
-  storedCashCents(receipt.amount, '原收付款本金')
-  storedCashCents(receipt.settled_amount, '原收付款已核销金额')
-  if (receipt.balance != null) storedCashCents(receipt.balance, '原收付款余额')
+  assertReceiptBalance(receipt)
   // 跨期闸门（2026-09-26 一致性审查 · 任务 7）由调用方在核销前完成：本函数被调用时，create 路径
   // 已持有 finance_accounts 锁，若在此处再取账套锁，就与直付路径（recordPayment：账套锁 → 账户锁）
   // 形成 ABBA 环。这里只做分配本身——补录留痕不在这里，申请单在执行入口就落了。
@@ -466,7 +475,8 @@ async function create({ type, partyId, partyName, amount, paymentDate, method, a
     }
     const receipt = {
       id: r.insertId, receipt_no: receiptNo, type: Number(type), party_name: partyName, party_id: resolvedPartyId,
-      amount: total, settled_amount: 0, payment_date: paymentDate, method: method || null,
+      amount: total, settled_amount: 0, balance: total, status: RECEIPT_STATUS.PENDING,
+      payment_date: paymentDate, method: method || null,
     }
 
     let result = { allocatedTotal: 0, applied: [], receiptBalance: total }
@@ -698,6 +708,7 @@ async function unallocate(receiptId, { entryId, reason = null }, operator) {
 
     const [[receipt]] = await conn.query('SELECT * FROM payment_receipts WHERE id=? AND deleted_at IS NULL FOR UPDATE', [Number(receiptId)])
     if (!receipt) throw new AppError('收付款单不存在', 404)
+    assertReceiptBalance(receipt)
     const { record, stmtRows } = await statementSvc.lockStatementRecord(conn, entryPeek.record_id)
     if (!record) throw new AppError('关联账款记录不存在', 404)
     const [[entry]] = await conn.query('SELECT * FROM payment_entries WHERE id=? AND receipt_id=? FOR UPDATE', [eid, Number(receiptId)])
@@ -790,7 +801,7 @@ async function refundAdvance(receiptId, { amount, accountId, refundDate, remark 
     if (!acct || Number(acct.is_active) === 0) throw new AppError('退款资金账户不存在或已停用', 400, 'REFUND_ACCOUNT_INVALID')
     const [[receipt]] = await conn.query('SELECT * FROM payment_receipts WHERE id=? AND deleted_at IS NULL FOR UPDATE', [Number(receiptId)])
     if (!receipt) throw new AppError('收付款单不存在', 404)
-    for (const field of ['amount', 'settled_amount', 'balance']) storedCashCents(receipt[field], `原收付款单${field}`)
+    assertReceiptBalance(receipt)
     const balUnits = moneyUnits(receipt.balance)
     if (amtUnits > balUnits) {
       throw new AppError(`退款金额 ¥${amtNum.toFixed(2)} 超过该单未核销余额 ¥${moneyNumber(balUnits).toFixed(2)}`, 400, 'RECEIPT_REFUND_EXCEED_BALANCE')
