@@ -57,6 +57,7 @@ function fixture({ total = '0.3000', paid = '0.1000', replay = false, settlement
   }
   const payments = load('modules/payments/payments.service.js', {
     './payment-query': require('../backend/src/modules/payments/payment-query'),
+    './party-identity': require('../backend/src/modules/payments/party-identity'),
     './payment-intent': require('../backend/src/modules/payments/payment-intent'),
     ...common, '../../constants/settlementType': settlement,
     './payment-events.service': { PAYMENT_EVENT: { CREATED: 'created', PAYMENT_RECORDED: 'paid' }, async record(_conn, event) { events.push({ paymentEvent: event }) } },
@@ -275,6 +276,7 @@ function confirmationFixture() {
   }
   const svc = load('modules/payments/payments.service.js', {
     './payment-query': require('../backend/src/modules/payments/payment-query'),
+    './party-identity': require('../backend/src/modules/payments/party-identity'),
     './payment-intent': require('../backend/src/modules/payments/payment-intent'),
     'node:crypto': require('node:crypto'), '../../config/db': { pool: { getConnection: async () => conn, query: conn.query } },
     '../../utils/AppError': AppError, '../../utils/decimalMoney': money, '../../utils/cashMoney': cash,

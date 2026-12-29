@@ -12,6 +12,16 @@ function checkedPartyId(explicitId, sourceId) {
   return id
 }
 
+// 调用方已持有账款锁。采购/销售原单的单位在草稿阶段确定，只读编号，避免倒序追锁原单。
+async function lockedRecordParty(conn, record) {
+  if (record.order_id == null) return checkedPartyId(record.party_id, null)
+  const sql = Number(record.type) === 2
+    ? 'SELECT customer_id AS source_party_id FROM sale_orders WHERE id=?'
+    : 'SELECT supplier_id AS source_party_id FROM purchase_orders WHERE id=?'
+  const [[source]] = await conn.query(sql, [record.order_id])
+  return checkedPartyId(record.party_id, source?.source_party_id)
+}
+
 function statementPartyMismatch() {
   return new AppError('对账单抬头、明细或收付款单的往来单位不一致或归属不明确，请核对后分别对账', 409, 'STATEMENT_PARTY_MISMATCH')
 }
@@ -82,4 +92,4 @@ async function assertAllocationParty(conn, recordIds, receipt, statementMembers 
     throw new AppError('汇款与账款的单位归属不一致；未归属汇款须先核实，不能核销到已知单位',409)
   }
 }
-module.exports = { resolveReceiptParty, assertAllocationParty, recordParties, statementPartyMismatch }
+module.exports = { lockedRecordParty, resolveReceiptParty, assertAllocationParty, recordParties, statementPartyMismatch }

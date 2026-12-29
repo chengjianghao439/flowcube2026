@@ -1,5 +1,6 @@
 const { pool } = require('../../config/db')
 const { parsePartyScope } = require('./payment-query')
+const { lockedRecordParty } = require('./party-identity')
 const { paymentIntent, conversionIntent, assertAdjustmentReplay, rethrowPaymentConflict } = require('./payment-intent')
 const AppError = require('../../utils/AppError')
 const { moneyUnits, moneyText } = require('../../utils/decimalMoney')
@@ -340,6 +341,8 @@ async function recordPayment(id, { amount, paymentDate, method, remark, accountI
       throw new AppError(`付款金额超出余额 ¥${moneyText(moneyUnits(record.balance))}`, 400)
     }
 
+    // 直接登记不新建单位快照，仅在账款已有明确编号时需要复核冲突。
+    if (record.party_id != null) await lockedRecordParty(conn, record)
     const newBalanceUnits = totalUnits - newPaidUnits
     const newPaid = moneyNumber(newPaidUnits), newBalance = moneyNumber(newBalanceUnits)
     const newStatus = newBalanceUnits === 0n ? 3 : 2
@@ -593,6 +596,7 @@ async function convertExcessToAdvance(id, { amount = null, businessDate = null, 
     if (convertUnits <= 0n || convertUnits > excessUnits) {
       throw new AppError(`转入金额须在 0.01 至 ¥${moneyNumber(excessUnits).toFixed(2)} 之间`, 400)
     }
+    const resolvedPartyId = await lockedRecordParty(conn, record)
     const convertAmt = moneyNumber(convertUnits)
     const convertText = moneyText(convertUnits)
     const newPaidUnits = paidUnits - convertUnits
@@ -607,14 +611,6 @@ async function convertExcessToAdvance(id, { amount = null, businessDate = null, 
        VALUES (?, ?, ?, 'excess_to_advance', ?, ?, ?)`,
       [id, moneyText(-convertUnits), bizDate, remark || `多收/多付转预收预付款（原单 ${record.order_no}）`, operator?.operatorId ?? null, operator?.operatorName ?? null],
     )
-    // 解析稳定往来单位 party_id（单据或原账款 party_id）
-    let resolvedPartyId = record.party_id ? Number(record.party_id) : null
-    if (!resolvedPartyId && record.order_id) {
-      const tbl = Number(record.type) === 2 ? 'sale_orders' : 'purchase_orders'
-      const col = Number(record.type) === 2 ? 'customer_id' : 'supplier_id'
-      const [[ord]] = await conn.query(`SELECT ${col} AS pid FROM ${tbl} WHERE id = ?`, [record.order_id])
-      if (ord?.pid) resolvedPartyId = Number(ord.pid)
-    }
     const prefix = Number(record.type) === 1 ? 'PY' : 'RC'
     const receiptNo = await generateDailyCode(conn, prefix, 'payment_receipts', 'receipt_no')
     const [r] = await conn.query(
@@ -699,6 +695,7 @@ async function createAdjustment(id, { adjustType = 'discount', amount, accountCo
     if (adjUnits > balanceUnits) {
       throw new AppError(`调整金额 ¥${moneyNumber(adjUnits).toFixed(2)} 超出账款未结余额 ¥${moneyNumber(balanceUnits).toFixed(2)}`, 400)
     }
+    const resolvedPartyId = await lockedRecordParty(conn, record)
     const newTotalUnits = moneyUnits(record.total_amount) - adjUnits
     const newBalanceUnits = balanceUnits - adjUnits
     const newStatus = newBalanceUnits === 0n ? 3 : moneyUnits(record.paid_amount) > 0n ? 2 : 1
@@ -712,7 +709,7 @@ async function createAdjustment(id, { adjustType = 'discount', amount, accountCo
          (adjust_no, company_id, party_type, party_id, party_name, payment_record_id, adjust_type, amount, account_code, business_date, reason, status, operator_id, operator_name)
        VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
       [
-        adjustNo, Number(record.type), record.party_id || null, record.party_name, Number(id),
+        adjustNo, Number(record.type), resolvedPartyId, record.party_name, Number(id),
         String(adjustType), adjText, finalCode, bizDate, note,
         operator?.operatorId ?? null, operator?.operatorName ?? null,
       ],
