@@ -21,7 +21,7 @@ if (process.argv.includes('--check-gaps')) {
 }
 
 require('dotenv').config()
-runMigrations()
+runMigrations({ resume359: process.env?.FLOWCUBE_RESUME_359 })
   .then(() => {
     console.log('[Migrate] done')
     process.exit(0)

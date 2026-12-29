@@ -1,5 +1,7 @@
 'use strict'
 
+const remark = require('../src/database/remarkMigration')
+
 // Read-only deployment preflight: never run migrations, start the app, or change grants/config.
 function findSensitiveMigrationDdl(rawSql) {
   const sql = String(rawSql || '')
@@ -11,12 +13,19 @@ function findSensitiveMigrationDdl(rawSql) {
   return { sql, definitions }
 }
 
-async function checkMigrationConditions(conn, { files, read }) {
+async function checkMigrationConditions(conn, { files, read, resume359 }) {
   const [[table]] = await conn.query("SELECT COUNT(*) AS present FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name='db_migrations'")
   if (![0, 1].includes(Number(table?.present))) throw Error('迁移记录状态未知')
   const [rows] = Number(table.present) === 1 ? await conn.query('SELECT filename FROM db_migrations') : [[]]
   const applied = new Set(rows.map(row => row.filename))
   const pending = files.filter(filename => !applied.has(filename))
+  if (resume359 || pending.includes(remark.filename)) {
+    await remark.checkAttempt(conn, files, applied, resume359)
+    // 新库尚未建立两表时，由运行器在前置建表完成后复核。
+    if (applied.has('016_create_inventory_containers.sql') || pending[0] === remark.filename || resume359) {
+      await remark.prepareRemarkSql(conn, read(remark.filename), resume359)
+    }
+  }
   // Keep string contents so dynamic DDL is examined too; normalize literal boundaries.
   const required = new Set()
   let unsafeFunctionDeclaration = false
@@ -66,7 +75,7 @@ async function main() {
     const dir = path.join(__dirname, '../src/database')
     conn = await mysql.createConnection({ ...env.DB_AUTH_OPTIONS, host: env.DB_HOST, port: env.DB_PORT, user: env.DB_USER, password: env.DB_PASSWORD, database: env.DB_NAME, connectTimeout: 5000, multipleStatements: false })
     await conn.query('START TRANSACTION READ ONLY')
-    const result = await checkMigrationConditions(conn, { files: fs.readdirSync(dir).filter(file => file.endsWith('.sql')).sort(), read: file => fs.readFileSync(path.join(dir, file), 'utf8') })
+    const result = await checkMigrationConditions(conn, { resume359: process.env.FLOWCUBE_RESUME_359, files: fs.readdirSync(dir).filter(file => file.endsWith('.sql')).sort(), read: file => fs.readFileSync(path.join(dir, file), 'utf8') })
     console.log(JSON.stringify({ status: 'migration-preflight-ok', ...result }))
   } catch {
     // Client errors, grants and config may contain credentials; never log them.

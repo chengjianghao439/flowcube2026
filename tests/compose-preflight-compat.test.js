@@ -22,7 +22,7 @@ const source = fs.readFileSync(path.join(root, 'scripts/server-update.sh'), 'utf
 const condition = source.match(/^assert_migration_conditions\(\) \{[\s\S]*?^\}/m)?.[0]
 assert.ok(condition, '执行发布脚本原只读预检函数，而非复制命令')
 
-function probe({ cached = true, reject = false, transform = value => value } = {}) {
+function probe({ cached = true, reject = false, resume = false, transform = value => value } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'flowcube-compose227-'))
   fs.chmodSync(dir, 0o755)
   const id = randomBytes(20).toString('hex')
@@ -55,6 +55,7 @@ volumes:
 `)
   const helper = `
 const fs=require('fs');let readOnly=false;try{fs.writeFileSync('/compat-root-write','forbidden')}catch(e){readOnly=e.code==='EROFS'}
+if (process.env.FLOWCUBE_RESUME_359 !== '${resume ? 'b'.repeat(64) : ''}') process.exit(9)
 console.log('COMPAT_PROOF:'+JSON.stringify({uid:process.getuid(),readOnly,candidate:process.env.COMPAT_REJECT}));
 if(!readOnly||process.getuid()!==1000)process.exit(8);if(process.env.COMPAT_REJECT==='1')process.exit(23);
 `
@@ -72,6 +73,7 @@ if(!readOnly||process.getuid()!==1000)process.exit(8);if(process.env.COMPAT_REJE
     }
     const script = `set -Eeuo pipefail
 ROOT="$COMPAT_ROOT"; expected="$COMPAT_SHA"
+approval359='${resume ? 'b'.repeat(64) : ''}'
 docker() { if [ "$1" = compose ]; then shift; "$FLOWCUBE_COMPAT_COMPOSE_BIN" --context "$FLOWCUBE_COMPAT_DOCKER_CONTEXT" "$@"; else command docker --context "$FLOWCUBE_COMPAT_DOCKER_CONTEXT" "$@"; fi; }
 fail_deploy() { printf '%s\\n' "$1" >&2; exit 41; }
 ${transform(condition)}
@@ -119,4 +121,13 @@ test('反向恢复旧run --pull参数时真实2.27.0拒绝，兼容性守卫必�
   assert.equal(result.status, 41)
   assert.match(result.stderr, /unknown flag: --pull/)
   assert.doesNotMatch(result.stdout, /COMPAT_PROOF:/)
+})
+
+test('真实 Compose 2.27 向只读预检传入本次 359 确认，缺少传递参数时失败', () => {
+  const result = probe({ resume: true })
+  assert.equal(result.status, 0, result.stdout + result.stderr)
+  assert.doesNotMatch(result.stdout + result.stderr, /b{64}/)
+  const broken = probe({ resume: true, transform: fn => fn.replace('-e FLOWCUBE_RESUME_359', '') })
+  assert.equal(broken.status, 41)
+  assert.doesNotMatch(broken.stdout, /COMPAT_PROOF:/)
 })

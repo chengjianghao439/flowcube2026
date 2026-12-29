@@ -31,6 +31,28 @@ DEPLOY_PHASE='前置检查'
 backup_run_dir=''
 PREFLIGHT_OVERRIDE=''
 PREFLIGHT_CONTAINER=''
+unset FLOWCUBE_RESUME_359
+approval359=''
+
+# 只消费本次提交的人工确认。部署锁内读取一次，失败必须重新核实，禁止沿用旧环境变量。
+read_359_confirmation() {
+  local file="${BACKUP_DIR:-$ROOT/backups}/confirm-359-$expected"
+  if [ ! -e "$file" ] && [ ! -L "$file" ]; then return 0; fi
+  approval359=$(node -e '
+    const fs = require("node:fs")
+    const file = process.argv[1]
+    const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK)
+    const stat = fs.fstatSync(fd)
+    if (!stat.isFile() || stat.uid !== process.getuid() || stat.nlink !== 1 ||
+        (stat.mode & 0o7777) !== 0o600 || stat.size !== 64) process.exit(1)
+    const value = fs.readFileSync(fd, "utf8")
+    const current = fs.lstatSync(file)
+    if (!/^[a-f0-9]{64}$/.test(value) || current.dev !== stat.dev || current.ino !== stat.ino) process.exit(1)
+    fs.unlinkSync(file)
+    process.stdout.write(value)
+  ' "$file" 2>/dev/null) || fail_deploy '迁移 359 的人工确认文件异常，保持原应用'
+  [[ "$approval359" =~ ^[a-f0-9]{64}$ ]] || fail_deploy '迁移 359 无法读取人工确认，保持原应用'
+}
 
 wait_for_health() {
   local attempts="${HEALTH_CHECK_ATTEMPTS:-30}" delay="${HEALTH_CHECK_DELAY:-2}" i endpoint="${1:-/api/ready}"
@@ -99,7 +121,7 @@ assert_migration_conditions() {
   # 候选镜像已在前面加载并按 SHA 验证；缺失时只能失败，不能改为联网拉取/宿主构建。
   printf 'services:\n  backend:\n    image: flowcube-backend:%s\n    pull_policy: never\n    build: !reset null\n    read_only: true\n' "$expected" > "$PREFLIGHT_OVERRIDE"
   PREFLIGHT_CONTAINER="flowcube-preflight-$$-$(date +%s)"
-  DOCKER_COMMAND_TIMEOUT=60 docker compose -f "$ROOT/docker-compose.yml" -f "$PREFLIGHT_OVERRIDE" run --rm --no-deps --name "$PREFLIGHT_CONTAINER" --user node --entrypoint node backend scripts/migration-preflight.js \
+  FLOWCUBE_RESUME_359="${approval359:-}" DOCKER_COMMAND_TIMEOUT=60 docker compose -f "$ROOT/docker-compose.yml" -f "$PREFLIGHT_OVERRIDE" run --rm --no-deps -e FLOWCUBE_RESUME_359 --name "$PREFLIGHT_CONTAINER" --user node --entrypoint node backend scripts/migration-preflight.js \
     || fail_deploy '数据库迁移条件只读预检失败；保持原应用，不修改全局参数'
   PREFLIGHT_CONTAINER=''
   rm -f "$PREFLIGHT_OVERRIDE"
@@ -200,6 +222,7 @@ if command -v docker >/dev/null 2>&1 && [ -f docker-compose.yml ]; then
   DB_SERVER_PUBLIC_KEY_BASE64=$(DOCKER_COMMAND_TIMEOUT=5 docker exec "$READY_MYSQL_ID" cat /var/lib/mysql/public_key.pem | base64 | tr -d '\r\n') || fail_deploy '无法读取 MySQL 认证公钥'
   [ -n "$DB_SERVER_PUBLIC_KEY_BASE64" ] || fail_deploy 'MySQL 认证公钥为空'
   export DB_SERVER_PUBLIC_KEY_BASE64
+  read_359_confirmation
   assert_migration_conditions
   frontend_image=$(docker image inspect -f '{{.Id}}' "flowcube-frontend:${expected}")
   # Prepare while the source container is still available and before business
@@ -228,7 +251,8 @@ if command -v docker >/dev/null 2>&1 && [ -f docker-compose.yml ]; then
   MIGRATION_CONTAINER="flowcube-migrate-$$-$(date +%s)"
   MIGRATION_STARTED=1
   DEPLOY_PHASE='数据库迁移'
-  DOCKER_COMMAND_TIMEOUT=300 docker compose run --rm --no-deps --name "$MIGRATION_CONTAINER" backend npm run migrate
+  FLOWCUBE_RESUME_359="$approval359" DOCKER_COMMAND_TIMEOUT=300 docker compose run --rm --no-deps -e FLOWCUBE_RESUME_359 --name "$MIGRATION_CONTAINER" backend npm run migrate
+  approval359=''
   MIGRATION_COMPLETED=1
   MIGRATION_CONTAINER=''
   assert_expected_commit

@@ -132,3 +132,59 @@ test('仓库新增迁移禁止引入 TRIGGER/FUNCTION（PR 阶段拦截，不拖
     assertNoNewSensitiveMigrations(['324_comment_only.sql'], () => '-- 原方案用 CREATE TRIGGER，现改为应用层同事务\nSELECT 1;')
   )
 })
+
+const remarkFile = '359_container_merge_remark_capacity.sql'
+const original359 = fs.readFileSync(path.join(__dirname, '../backend/src/database', remarkFile), 'utf8')
+const proof = 'e'.repeat(64)
+function review359({ log = '', container = '', width = 200, marker, applied = ['016_create_inventory_containers.sql'], sql = original359, resume359, files = ['016_create_inventory_containers.sql', remarkFile, '360_next.sql'] } = {}) {
+  const calls = []
+  const query = async statement => {
+    calls.push(statement)
+    assert.match(statement, /^\s*SELECT /)
+    if (statement.includes('AS hasAttempts')) return [[{ hasAttempts: 1 }]]
+    if (statement.includes('FROM db_migration_attempts')) {
+      assert.match(statement, /@@server_uuid.*DATABASE\(\).*id.*filename.*started_at/)
+      return [marker ? [marker] : []]
+    }
+    if (statement.includes('AS remarkHex')) {
+      assert.match(statement, /NOT EXISTS[\s\S]*information_schema.STATISTICS/)
+      return [[{ tableName: 'inventory_containers', width, remarkHex: container },
+        { tableName: 'inventory_logs', width: 500, remarkHex: log }]]
+    }
+    if (statement.includes('information_schema.tables')) return [[{ present: 1 }]]
+    if (statement === 'SELECT filename FROM db_migrations') return [applied.map(filename => ({ filename }))]
+    throw Error('意外查询')
+  }
+  return checkMigrationConditions({ query }, { files, read: name => name === remarkFile ? sql : 'SELECT 1', resume359 })
+}
+
+test('停写前只读识别 359 两种已知注释，拒绝异常长度、空白、未知注释及变动的兼容源文件', async () => {
+  for (const log of ['', 'E5A487E6B3A8']) await review359({ log })
+  for (const change of [{ log: '20' }, { log: 'E5A487E6B3A820' }, { log: '00' }, { container: '20' },
+    { width: 199 }, { log: null }, { sql: original359 + ' SELECT 2;' }]) {
+    await assert.rejects(review359(change), { code: 'MIGRATION_PREFLIGHT_FAILED' })
+  }
+})
+
+test('停写前拒绝 359 未核实尝试、过期确认、跨库确认、缺前置或已有后继记录及部分改表', async () => {
+  const marker = { id: 1, filename: remarkFile, attemptDigest: proof }
+  const valid = { marker, resume359: proof }
+  await review359(valid)
+  for (const change of [{ marker }, { resume359: proof }, { ...valid, resume359: 'f'.repeat(64) },
+    { ...valid, width: 3300 }, { ...valid, log: 'E5A487E6B3A8' }, { ...valid, applied: [] },
+    { ...valid, applied: ['016_create_inventory_containers.sql', '360_next.sql'] },
+    { ...valid, applied: ['016_create_inventory_containers.sql', remarkFile] },
+    { ...valid, marker: { ...marker, filename: '360_next.sql' } }]) {
+    await assert.rejects(review359(change), { code: 'MIGRATION_ATTEMPT_UNRECONCILED' })
+  }
+})
+
+test('旧打印机 054 回执须有 102 清理记录，禁止未知额外回执', async () => {
+  const valid = { marker: { id: 1, filename: remarkFile, attemptDigest: proof }, resume359: proof }
+  const files = ['016_create_inventory_containers.sql', '102_drop_orphan_tspl_printer_columns.sql', remarkFile]
+  const applied = files.slice(0, 2)
+  const legacy = '054_printers_tspl_compat.sql'
+  await review359({ ...valid, files, applied: [...applied, legacy] })
+  await assert.rejects(review359({ ...valid, applied: [files[0], legacy] }), { code: 'MIGRATION_ATTEMPT_UNRECONCILED' })
+  await assert.rejects(review359({ ...valid, files, applied: [...applied, '054_unknown.sql'] }), { code: 'MIGRATION_ATTEMPT_UNRECONCILED' })
+})
