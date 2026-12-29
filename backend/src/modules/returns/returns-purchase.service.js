@@ -330,12 +330,14 @@ async function createPR({ supplierId, supplierName, warehouseId, warehouseName, 
         const [audited] = await conn.query('SELECT iti.purchase_item_id AS id, SUM(iti.putaway_qty) AS quantity FROM inbound_task_items iti JOIN inbound_tasks it ON it.id=iti.task_id WHERE iti.purchase_order_id=? AND it.deleted_at IS NULL AND it.status<>5 AND it.audit_status=1 GROUP BY iti.purchase_item_id ORDER BY iti.purchase_item_id',[sourceOrder.id])
         const executed = active.filter(f => Number(priorRows.find(r => Number(r.id) === f.returnId).status) === 3)
         const projection = purchaseCash.payableProjection(cashBasis,audited,executed)
-        const [accounts] = await conn.query('SELECT id,total_amount,paid_amount,balance FROM payment_records WHERE type=1 AND order_id=? ORDER BY id',[sourceOrder.id])
-        if (accounts.length>1 || !accounts.length && cash.storedCashCents(projection.payable)>0n) purchaseCash.review('旧应付缺失或不唯一')
-        if (accounts.length) {
-          const a=accounts[0],total=cash.storedCashCents(a.total_amount,'旧应付总额'),paid=cash.storedCashCents(a.paid_amount,'旧已付款'),balance=cash.storedCashCents(a.balance,'旧应付余额')
-          if (total!==cash.storedCashCents(projection.payable)||paid<0n||balance!==(total>paid?total-paid:0n)) purchaseCash.review('旧应付与准确已审/已退整价分事实不闭合')
-        }
+        // 这里是 READ COMMITTED。账款和调整一次读取，防止把一次调账前后的事实拼到一起。
+        const [accounts] = await conn.query(
+          `SELECT p.id,p.order_no,p.party_id,p.total_amount,p.paid_amount,p.balance,
+                  a.id adjustment_id,a.amount,a.party_type,a.party_id adjustment_party_id,a.status adjustment_status
+             FROM payment_records p LEFT JOIN payment_adjustments a ON a.payment_record_id=p.id
+            WHERE p.type=1 AND p.order_id=? ORDER BY p.id,a.id`, [sourceOrder.id],
+        )
+        purchaseCash.assertLegacyPayable(sourceOrder, projection, accounts)
       }
       quote = purchaseCash.reserveReturn(cashBasis, sourceItems.map(i => ({ id: Number(i.id), quantity: String(i.received_qty) })), active, folded)
       if (!sourceOrder.cash_basis) quote.proof.legacyBasis = cashBasis

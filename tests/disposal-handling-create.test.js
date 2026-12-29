@@ -76,7 +76,12 @@ function fixture(type, options = {}) {
       if (sql.includes('FROM product_items')) return [(Array.isArray(args[0]) ? args[0] : args).map(Number).includes(3) ? [{ ...product }] : []]
       if (sql.includes('FROM product_units')) return [[{ unit_name: '箱', conversion_rate: 3 }]]
       if (sql.startsWith('SELECT iti.purchase_item_id AS id, SUM(iti.putaway_qty)')) return [[]] // received but not financially audited
-      if (sql.startsWith('SELECT id,total_amount,paid_amount,balance FROM payment_records')) return [[]]
+      if (sql.startsWith('SELECT p.id,p.order_no,p.party_id,p.total_amount,p.paid_amount,p.balance,')) {
+        assert.match(sql, /a\.id adjustment_id,a\.amount,a\.party_type,a\.party_id adjustment_party_id,a\.status adjustment_status/)
+        assert.ok(sql.endsWith('FROM payment_records p LEFT JOIN payment_adjustments a ON a.payment_record_id=p.id WHERE p.type=1 AND p.order_id=? ORDER BY p.id,a.id'))
+        assert.deepEqual(Array.from(args), [10])
+        return [[]] // 仅已收，尚未审核，没有应付或折让。
+      }
       if (sql.startsWith('SELECT * FROM purchase_returns WHERE purchase_order_id=')) return [state.heads.filter(row => row.type === 'purchase_return' && Number(row.purchase_order_id) === Number(args[0]) && row.status !== 4).map(row => ({ ...row }))]
       if (sql.startsWith('SELECT pri.* FROM purchase_return_items')) return [state.lines.filter(row => state.heads.some(head => head.type === 'purchase_return' && Number(head.purchase_order_id) === Number(args[0]) && head.status !== 4 && head.id === row.parent_id)).map(row => ({ ...row, return_id: row.parent_id }))]
       if (sql.startsWith('UPDATE purchase_returns SET cash_execution_basis=')) { const head=state.heads.find(row => row.id===Number(args[1])); assert.ok(head); head.cash_execution_basis=args[0]; return [{affectedRows:1}] }

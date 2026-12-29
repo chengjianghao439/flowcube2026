@@ -356,6 +356,37 @@ for (const legacy of [false, true]) {
     assert.deepEqual([state.actual, state.cached, state.adjusted, state.payable].map(Number), [10, 10, 1.11, 98.89])
     await finish()
     assert.deepEqual(await facts(), state)
+    if (legacy) {
+      const create = key => post('/returns/purchase', {
+        supplierId: supplier.id, supplierName: supplier.name, warehouseId: warehouse.id, warehouseName: warehouse.name,
+        purchaseOrderId: f.poId, purchaseOrderNo: final.order_no, items: [{ sourceItemId: f.purchaseItemId,
+          productId: f.product.id, productCode: f.product.code, productName: f.product.name, unit: '个', quantity: 1, unitPrice: 10 }],
+      }, { headers: { 'X-Request-Key': key } })
+      // 原价100，生效折让1.11，只有98.89是正确净额。故意漏扣折让与合法旧账分别验证。
+      const validKey = randomUUID()
+      const valid = await create(validKey)
+      const returns = () => rows('SELECT id,total_amount,status FROM purchase_returns WHERE purchase_order_id=? ORDER BY id', [f.poId])
+      const before = await returns()
+      try {
+        await pool.query('UPDATE payment_records SET total_amount=100,balance=100 WHERE id=?', [original.id])
+        const invalid = await create(randomUUID())
+        console.log('旧采购折让后退货开单', { correct: valid.status, ignoredDiscount: invalid.status })
+        assert.equal(invalid.status, 409)
+        assert.equal(invalid.data.code, 'PURCHASE_CASH_BASIS_REQUIRED')
+        assert.deepEqual(await returns(), before)
+      } finally {
+        await pool.query('UPDATE payment_records SET total_amount=?,balance=? WHERE id=?',
+          [final.total_amount, final.balance, original.id])
+      }
+      const pr = ok(valid)
+      assert.equal(before.length, 1)
+      assert.equal(Number(before[0].total_amount), 10)
+      assert.equal(ok(await create(validKey)).id, pr.id)
+      assert.deepEqual(await returns(), before)
+      assert.deepEqual(await facts(), state)
+      assert.equal((await ap(f)).cash_projection, null)
+      ok(await post('/returns/purchase/' + pr.id + '/cancel', {}))
+    }
   })
 }
 

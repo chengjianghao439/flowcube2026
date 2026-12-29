@@ -3,6 +3,9 @@
 // product price/cost lookup, stock actions or receipt-state transitions.
 const AppError=require('../../utils/AppError')
 const cash=require('../../utils/cashMoney')
+const { checkedPartyId } = require('../payments/party-identity')
+const { hasValidNetBalance } = require('../payments/payment-balances')
+const { adjustmentReview, summarizeAdjustments } = require('../payments/record-adjustments')
 const {decimalUnits,halfUp}=require('../accounting/voucher-sale-money')
 const {createHash}=require('node:crypto')
 const POLICY='cash-cents-v1'
@@ -90,6 +93,30 @@ function parseProof(value){
   review('退货缺少创建时冻结分预算，请取消未执行旧单后重新创建或人工核对历史')
 }
 function returnItems(rows){return rows.map(i=>({id:Number(i.id),purchaseItemId:Number(i.purchase_item_id),productId:Number(i.product_id),unit:i.unit,quantity:String(i.quantity),unitPrice:String(i.unit_price),amount:cash.cashText(cash.storedCashCents(i.amount,'原采购退货行额'))}))}
+// 仅用于无原分预算的旧采购开退货单。应付已扣生效折让，原行退货报价不做二次分摊。
+function assertLegacyPayable(order, projection, rows) {
+  const expected = cash.storedCashCents(projection.payable)
+  if (!rows.length) {
+    if (expected > 0n) review('旧应付缺失或不唯一')
+    return
+  }
+  const record = rows[0]
+  if (rows.some(row => Number(row.id) !== Number(record.id)) || record.order_no !== order.order_no) {
+    review('旧应付来源冲突或不唯一')
+  }
+  const party = checkedPartyId(record.party_id, order.supplier_id, adjustmentReview)
+  const adjustments = rows.filter(row => row.adjustment_id != null).map(row => ({
+    amount: row.amount, status: row.adjustment_status, party_type: row.party_type, party_id: row.adjustment_party_id,
+  }))
+  const { cents } = summarizeAdjustments(adjustments, 1, party)
+  const total = cash.storedCashCents(record.total_amount, '旧应付总额')
+  const paid = cash.storedCashCents(record.paid_amount, '旧已付款')
+  const balance = cash.storedCashCents(record.balance, '旧应付余额')
+  if (total + cents !== expected || !hasValidNetBalance(total, paid, balance)) {
+    review('旧应付与已审收货、已退金额及生效调整不符')
+  }
+}
+
 function legacyBasis(order,rows){
   for(const i of rows){if(decimalUnits(i.unit_price,8)%100000000n!==0n||cash.storedCashCents(i.amount)!==cash.productCents(i.quantity,i.unit_price))review('旧采购小数价或行预算尚不能证明与分预算任意执行同口径')}
   return freezeBasis(order,rows)
@@ -189,4 +216,4 @@ function appendReturn(snapshot,projection,total,fact){
   if(cash.storedCashCents(total)-cash.storedCashCents(fact.credit)<0n)review('本次退货超过现有应付总额')
   return next
 }
-module.exports={POLICY,parseBasis,assertOrderBasis,hasOrderBasis,basisForExecution,freezeBasis,quantityVector,vectorText,receivedContribution,contribution,cashTarget,basisHash,reserveReturn,payableProjection,parseProof,legacyBasis,basisForReturn,legacyReturn,freezeReturn,validateReturn,validateProjection,appendReturn,review}
+module.exports={POLICY,parseBasis,assertLegacyPayable,assertOrderBasis,hasOrderBasis,basisForExecution,freezeBasis,quantityVector,vectorText,receivedContribution,contribution,cashTarget,basisHash,reserveReturn,payableProjection,parseProof,legacyBasis,basisForReturn,legacyReturn,freezeReturn,validateReturn,validateProjection,appendReturn,review}

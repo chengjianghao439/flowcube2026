@@ -398,3 +398,45 @@ test('采购退货出库和退款依据先核原采购头，旧回执的只读�
   await f.ship(pr.id)
   assert.equal(+f.ap.total_amount, 0.67)
 })
+
+test('旧采购退货开单同一条读取核对净额、供应商和调整，冲销不占额度，退货仍按原价', async () => {
+  const make = () => {
+    const f = fixture({ legacy: true, price: 1, quantity: 3, gross: 3 })
+    f.ap.total_amount = f.ap.balance = '2.70'
+    const adjustments = [
+      { adjustment_id: 1, party_type: 1, adjustment_party_id: 4, amount: '0.10', adjustment_status: 1 },
+      { adjustment_id: 2, party_type: 1, adjustment_party_id: 4, amount: '0.20', adjustment_status: 1 },
+      { adjustment_id: 3, party_type: 1, adjustment_party_id: 4, amount: '0.50', adjustment_status: 2 },
+    ]
+    const query = f.conn.query
+    let reads = 0
+    f.conn.query = async (sql, args) => {
+      if (!sql.includes('LEFT JOIN payment_adjustments')) return query(sql, args)
+      reads++
+      assert.match(sql, /FROM payment_records p/)
+      assert.match(sql, /p.type=1 AND p.order_id=\?/)
+      assert.doesNotMatch(sql, /FOR UPDATE|FOR SHARE/)
+      assert.deepEqual(Array.from(args), [9])
+      return [adjustments.map(row => ({ ...f.ap, ...row }))]
+    }
+    return { f, adjustments, reads: () => reads }
+  }
+  const good = make()
+  await good.f.create(1)
+  assert.equal(good.reads(), 1)
+  assert.equal(+good.f.returns[0].total_amount, 1)
+  assert.equal(+good.f.ap.total_amount, 2.70)
+  for (const [change, code] of [
+    [s => { s.f.ap.balance = s.f.ap.total_amount = '2.71' }, 'PURCHASE_CASH_BASIS_REQUIRED'],
+    [s => { s.f.ap.balance = '2.69' }, 'PURCHASE_CASH_BASIS_REQUIRED'],
+    [s => { s.f.ap.order_no = 'PO10' }, 'PURCHASE_CASH_BASIS_REQUIRED'],
+    [s => { s.adjustments[1].adjustment_party_id = 8 }, 'PAYMENT_ADJUSTMENT_REVIEW_REQUIRED'],
+    [s => { s.f.ap.party_id = 8 }, 'PAYMENT_ADJUSTMENT_REVIEW_REQUIRED'],
+    [s => { s.adjustments[1].amount = '0.2001' }, 'CASH_LEGACY_PRECISION_REVIEW_REQUIRED'],
+  ]) {
+    const sample = make()
+    change(sample)
+    await assert.rejects(sample.f.create(1), { code, statusCode: 409 })
+    assert.deepEqual(sample.f.writes, [])
+  }
+})
