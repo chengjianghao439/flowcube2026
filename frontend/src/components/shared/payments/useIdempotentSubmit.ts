@@ -257,7 +257,7 @@ export function usePaymentSubmission<T>({ action, prefix, open, type, allowed, c
         finish(entry.slot, entry.raw, entry.key, same)
         if (receipt.status === 'success') {
           onRecovered(same)
-          if (entry.conflict) toast.warning('已查到原操作的成功回执。本次内容未提交，请核对资金流水后再操作')
+          if (entry.conflict) toast.warning('上次提交已成功，本次内容未提交。请先核对资金流水')
           else toast.success(`上次提交已成功，无需重复登记（${label}）`)
         } else toast.success('已确认上次提交失败，可以重新提交')
       })

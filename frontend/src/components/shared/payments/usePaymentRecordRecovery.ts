@@ -216,7 +216,7 @@ export function usePaymentRecordRecovery(type: 1 | 2, invalidate: () => void) {
             write(createRequestKey('done'), true)
             forms.delete(slot)
             invalidate()
-            toast.warning('已查到原操作回执，本次内容未提交。请核对原单后再操作')
+            toast.warning('上次操作已成功，本次内容未提交。请先核对原单')
             return
           }
           finish(true, kind === 'adjust' ? '上次账款调整已生效，无需重复调整' : '上次余额转换已完成，无需重复转换')
