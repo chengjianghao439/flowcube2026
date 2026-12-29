@@ -19,7 +19,26 @@ function buildExportPayload({ filenamePrefix, sheetName, columns, rows }) {
   }
 }
 
+// type 为空时列表包含两个方向。同名客户和供应商也必须按记录类型区分。
+// 单方向保留既有模板，混合导出只在末尾追加方向，避免原有列错位。
+function paymentExportLayout(type, payableLabel, receivableLabel) {
+  const side = Number(type)
+  const single = side === 1 || side === 2
+  const label = (payable, receivable, both) => side === 1 ? payable : side === 2 ? receivable : both
+  return {
+    label,
+    partyHeader: label('供应商', '客户', '往来单位'),
+    directionColumns: single ? [] : [{ header: '方向', key: 'direction', width: 12 }],
+    directionFields(rowType) {
+      if (single) return {}
+      const value = Number(rowType)
+      return { direction: value === 1 ? payableLabel : value === 2 ? receivableLabel : '待核对' }
+    },
+  }
+}
+
 module.exports = {
+  paymentExportLayout,
   buildDateStamp,
   buildExportPayload,
 }

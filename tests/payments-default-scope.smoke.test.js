@@ -69,6 +69,46 @@ test('按单登记未结清查询：历史未付、部分付款、结清切换�
       assert.equal(statement.totalAmount,200.2468); assert.equal(statement.settledAmount,60.0246); assert.equal(statement.balance,140.2222); assert.equal(statement.balance.toFixed(4),'140.2222')
       assert.equal(receipt.settlements[0].orderBalance,70.1111)
     })
+    await pool.query('UPDATE payment_records SET confirm_status=IF(order_no=?,0,1) WHERE id IN (?)', [`${name}-1-PART`, ids])
+    for (const [method, key, titles, directions, amountHeaders] of [
+      ['getPaymentsExportPayload', 'orderNo', ['应收应付账款', '应付账款', '应收账款'], ['应付', '应收'], ['已收付金额', '已付金额', '已收金额']],
+      ['getPaymentReceiptsExportPayload', 'receiptNo', ['收付款单', '付款单', '收款单'], ['付款', '收款'], ['收付金额', '付款金额', '收款金额']],
+      ['getStatementsExportPayload', 'statementNo', ['往来对账单', '供应商对账单', '客户对账单'], ['供应商', '客户']],
+    ]) {
+      await t.test(`${titles[0]} 同名往来单位按每行原始类型区分，单方向沿用原表`, async () => {
+        for (const type of [undefined, '', '1', '2']) {
+          const side = Number(type || 0)
+          const result = await exportsService[method]({ partyName: name, type })
+          assert.equal(result.sheetName, titles[side])
+          assert.ok(result.filename.startsWith(titles[side]))
+          const headers = result.columns.map(col => col.header)
+          assert.equal(headers[1], ['往来单位', '供应商', '客户'][side])
+          assert.equal(headers.length, side ? 10 : 11)
+          assert.equal(headers.indexOf('方向'), side ? -1 : 10)
+          if (amountHeaders) assert.ok(headers.includes(amountHeaders[side]))
+          const count = key === 'orderNo' ? 7 : 1
+          assert.equal(result.rows.length, side ? count : count * 2)
+          const actualDirections = new Set()
+          for (const row of result.rows) {
+            const origin = Number(row[key].slice(name.length + 1, name.length + 2))
+            assert.ok(origin === 1 || origin === 2)
+            actualDirections.add(origin)
+            if (!side) assert.equal(row.direction, directions[origin - 1])
+            if (key === 'receiptNo') assert.equal(row.amount, 80.1234)
+            if (key === 'statementNo') assert.equal(row.totalAmount, 200.2468)
+            if (key === 'orderNo') {
+              const expected = row.orderNo.endsWith('-PART') ? '待确认' : '已确认'
+              assert.equal(row.confirmText, origin === 1 ? expected : '')
+            }
+          }
+          assert.deepEqual(actualDirections, new Set(side ? [side] : [1, 2]))
+        }
+        const empty = await exportsService[method]({ partyName: `${name}-empty` })
+        assert.equal(empty.sheetName, titles[0])
+        assert.equal(empty.columns.at(-1).header, '方向')
+        assert.deepEqual(empty.rows, [])
+      })
+    }
     await t.test('账款及对账导出分页均使用开始时的成员及余额', async () => {
       const reports = require('../backend/src/modules/reports/reports.service')
       const label = `SNAP-${randomUUID().slice(0,8)}`
