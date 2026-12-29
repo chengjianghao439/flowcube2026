@@ -3,6 +3,7 @@ const { moneyUnits, moneyText } = require('../../utils/decimalMoney')
 const { cashCents, storedCashCents, cashNumber } = require('../../utils/cashMoney')
 const { beijingTodayYmd } = require('../../utils/backendTime')
 const moneyNumber = units => cashNumber(storedCashCents(moneyText(units)))
+const { assertNetBalance, assertRecordBalance } = require('./payment-balances')
 const { assertAllocationParty, resolveReceiptParty, recordParties, statementPartyMismatch } = require('./party-identity')
 const { pool } = require('../../config/db')
 const { parsePartyScope } = require('./payment-query')
@@ -356,8 +357,11 @@ async function applyAllocations(conn, receipt, allocations, operator, expectedTa
     if (!alloc.statementId && Number(record.settlement_type) === SETTLEMENT_TYPE.MONTHLY) {
       throw new AppError('月结账款请通过对账单核销付款', 409, 'MONTHLY_PAYMENT_REQUIRES_STATEMENT')
     }
-    const newPaid = moneyUnits(record.paid_amount) + allocUnits
-    const newBalance = moneyUnits(record.total_amount) - newPaid
+    const total = moneyUnits(record.total_amount)
+    const paid = moneyUnits(record.paid_amount)
+    assertNetBalance(total, paid, recordBalance)
+    const newPaid = paid + allocUnits
+    const newBalance = total - newPaid
     const newStatus = newBalance <= 0n ? 3 : 2
     const paidText = moneyText(newPaid)
     const balanceText = moneyText(newBalance > 0n ? newBalance : 0n)
@@ -723,6 +727,7 @@ async function unallocate(receiptId, { entryId, reason = null }, operator) {
     } catch (e) {
       if (!e || e.code !== 'ER_NO_SUCH_TABLE') throw e
     }
+    assertRecordBalance(record)
     const newPaidUnits = moneyUnits(record.paid_amount) - entryUnits
     if (newPaidUnits < 0n) throw new AppError('原账款已付金额不足以反核销', 409)
     const newBalanceUnits = moneyUnits(record.total_amount) > newPaidUnits ? moneyUnits(record.total_amount) - newPaidUnits : 0n

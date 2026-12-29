@@ -18,6 +18,7 @@ function service(skipLedgerCheck = false) {
     '../../utils/decimalMoney': money,
     '../../utils/cashMoney': cash,
     '../../constants/settlementType': require('../backend/src/constants/settlementType'),
+    './payment-balances': require('../backend/src/modules/payments/payment-balances'),
     './party-identity': require('../backend/src/modules/payments/party-identity'),
     './payment-query': require('../backend/src/modules/payments/payment-query'),
     './payment-intent': require('../backend/src/modules/payments/payment-intent'),

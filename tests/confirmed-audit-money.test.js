@@ -51,6 +51,7 @@ test('receipt allocations settle exact cents and reject fractional-cent actual c
     const svc = load('modules/payments/payment-receipts.service.js', {
       '../../config/db': { pool: { getConnection: async () => conn } }, '../../utils/codeGenerator': {},
       '../../utils/operationRequest': { beginResourceOperationRequest: async () => ({}), completeOperationRequest: async () => {} },
+      './payment-balances': require('../backend/src/modules/payments/payment-balances'),
       './party-identity': require('../backend/src/modules/payments/party-identity'), './payment-events.service': { PAYMENT_EVENT: {}, record: async () => {} },
       './reconciliation-statements.service': {}, '../finance/finance-accounts.service': {},
       '../accounting/finance-period.guard': { assertFinancePeriodOpen: async () => ({}) },

@@ -57,6 +57,7 @@ function fixture({ total = '0.3000', paid = '0.1000', replay = false, settlement
   }
   const payments = load('modules/payments/payments.service.js', {
     './payment-query': require('../backend/src/modules/payments/payment-query'),
+    './payment-balances': require('../backend/src/modules/payments/payment-balances'),
     './party-identity': require('../backend/src/modules/payments/party-identity'),
     './payment-intent': require('../backend/src/modules/payments/payment-intent'),
     ...common, '../../constants/settlementType': settlement,
@@ -276,6 +277,7 @@ function confirmationFixture() {
   }
   const svc = load('modules/payments/payments.service.js', {
     './payment-query': require('../backend/src/modules/payments/payment-query'),
+    './payment-balances': require('../backend/src/modules/payments/payment-balances'),
     './party-identity': require('../backend/src/modules/payments/party-identity'),
     './payment-intent': require('../backend/src/modules/payments/payment-intent'),
     'node:crypto': require('node:crypto'), '../../config/db': { pool: { getConnection: async () => conn, query: conn.query } },
@@ -367,6 +369,19 @@ test('历史四位金额原样比对，不能舍入到分后确认', async () =>
   const latest = (await f.svc.settlementDetail(1)).record.confirmationPreview
   assert.equal((await f.svc.confirmRecord(1, operator, latest)).confirmStatus, 1)
   assert.equal(f.events[0].payload.totalAmount, 30.0032)
+})
+
+test('原账款用同一精度核对净余额，溢付只能有零余额，含分以下原值仍需待核', () => {
+  const { assertRecordBalance } = require('../backend/src/modules/payments/payment-balances')
+  const check = (total_amount, paid_amount, balance) => assertRecordBalance({ total_amount, paid_amount, balance })
+  for (const args of [['1.00', '0.90', '0.09'], ['1.00', '0.90', '0.11'], ['1', '1.01', '0.01'],
+    ['1', '-0.01', '1.01'], ['-0.01', '0', '0'], ['1', '1.01', '-0.01']]) {
+    assert.throws(() => check(...args), { statusCode: 409, code: 'PAYMENT_BALANCE_REVIEW_REQUIRED' })
+  }
+  assert.throws(() => check('1.0001', '0.9001', '0.1'), { code: 'CASH_LEGACY_PRECISION_REVIEW_REQUIRED' })
+  check('0.30', '0.10', '0.20')
+  check('1', '1.01', '0')
+  check('0', '0.01', '0.0000')
 })
 
 test('按原账款当前读生效调整，累计整数分，冲销不重复扣减', async () => {

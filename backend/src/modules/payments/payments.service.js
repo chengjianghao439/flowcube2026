@@ -1,6 +1,7 @@
 const { pool } = require('../../config/db')
 const { parsePartyScope } = require('./payment-query')
 const { lockedRecordParty } = require('./party-identity')
+const { assertRecordBalance } = require('./payment-balances')
 const { paymentIntent, conversionIntent, assertAdjustmentReplay, rethrowPaymentConflict } = require('./payment-intent')
 const AppError = require('../../utils/AppError')
 const { moneyUnits, moneyText } = require('../../utils/decimalMoney')
@@ -329,7 +330,7 @@ async function recordPayment(id, { amount, paymentDate, method, remark, accountI
     assertDirectPaymentAllowed(record)
     // 正常现结账款不能入月结单，仅历史关联需要在锁定账款后核对。
     if (stmtRows.length) await statementSvc.assertRecordMembership(conn, id, stmtRows)
-    for (const field of ['total_amount', 'paid_amount', 'balance']) storedCashCents(record[field], `原账款${field}`)
+    assertRecordBalance(record)
     if (record.status === 3) throw new AppError('该账款已付清', 400)
     if (Number(record.type) === 1 && Number(record.confirm_status) !== 1) {
       throw new AppError('该应付账款尚未财务确认，请先在往来页确认结算金额后再登记付款', 409)
@@ -585,7 +586,7 @@ async function convertExcessToAdvance(id, { amount = null, businessDate = null, 
     if (reqState.replay) { await conn.commit(); return reqState.responseData }
     const { record, stmtRows } = await statementSvc.lockStatementRecord(conn, id)
     if (!record) throw new AppError('账款记录不存在', 404)
-    for (const field of ['total_amount', 'paid_amount', 'balance']) storedCashCents(record[field], `原账款${field}`)
+    assertRecordBalance(record)
     const totalUnits = moneyUnits(record.total_amount)
     const paidUnits = moneyUnits(record.paid_amount)
     const excessUnits = paidUnits - totalUnits
@@ -690,7 +691,7 @@ async function createAdjustment(id, { adjustType = 'discount', amount, accountCo
     }
     const { record, stmtRows } = await statementSvc.lockStatementRecord(conn, id)
     if (!record) throw new AppError('账款记录不存在', 404)
-    for (const field of ['total_amount', 'paid_amount', 'balance']) storedCashCents(record[field], `原账款${field}`)
+    assertRecordBalance(record)
     const balanceUnits = moneyUnits(record.balance)
     if (adjUnits > balanceUnits) {
       throw new AppError(`调整金额 ¥${moneyNumber(adjUnits).toFixed(2)} 超出账款未结余额 ¥${moneyNumber(balanceUnits).toFixed(2)}`, 400)
