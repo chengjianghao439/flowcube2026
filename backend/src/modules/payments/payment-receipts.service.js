@@ -196,8 +196,7 @@ async function lockExpectedStatementItems(conn, row, { statement, targets, party
 /**
  * 把一笔汇款分配核销到若干账款。调用方已开启事务并锁好 receipt 行。
  *
- * 加锁顺序：账款按 id 升序逐行 FOR UPDATE，与 payments.service.recordPayment 的单行锁
- * 共存时不会形成环路（见 docs/claude-md-archive-2026-09-04.md 第 11 节「加锁顺序统一」）。
+ * 先按对账单 id、再按账款主键升序取锁。同一账款的多次核销按顺序消费剩余余额。
  */
 async function applyAllocations(conn, receipt, allocations, operator, expectedTargets, expectedStatement, ledgerFingerprint, supplement, effectiveEntryDate = null) {
   allocations.forEach(a => cashCents(a.amount, { label: '核销金额' }))
@@ -245,9 +244,11 @@ async function applyAllocations(conn, receipt, allocations, operator, expectedTa
     [touchedStatements],
   ) : [[]]
   const recordIds = [...new Set([...directRecordIds, ...members.map(row => Number(row.record_id))])].sort((a, b) => a - b)
-  if (recordIds.length) await conn.query(
-    'SELECT id FROM payment_records FORCE INDEX (PRIMARY) WHERE id IN (?) ORDER BY id FOR UPDATE', [recordIds],
-  )
+  const [lockedRows] = recordIds.length ? await conn.query(
+    `SELECT id,type,order_id,order_no,party_name,total_amount,paid_amount,balance,status,confirm_status,settlement_type
+       FROM payment_records FORCE INDEX (PRIMARY) WHERE id IN (?) ORDER BY id FOR UPDATE`, [recordIds],
+  ) : [[]]
+  const lockedRecords = new Map(lockedRows.map(row => [Number(row.id), row]))
   if (directRecordIds.length) {
     const [current] = await conn.query(
       'SELECT statement_id FROM reconciliation_statement_items WHERE record_id IN (?) ORDER BY record_id FOR SHARE', [directRecordIds],
@@ -269,6 +270,16 @@ async function applyAllocations(conn, receipt, allocations, operator, expectedTa
     }
   }
   const sorted = flattened.sort((a, b) => a.recordId - b.recordId)
+  const targets = [...new Set(sorted.map(a => a.recordId))]
+  for (const id of targets) {
+    const record = lockedRecords.get(id)
+    if (!record) throw new AppError(`账款记录 ${id} 不存在`, 404)
+    if (Number(record.type) !== Number(receipt.type)) {
+      throw new AppError(`${record.order_no} 与本${receipt.type === 1 ? '付款' : '收款'}单类型不符`, 400)
+    }
+  }
+  // 已锁定全部目标且使用 READ COMMITTED。一并核验原单归属，不在写入过程中逐行回查。
+  await assertAllocationParty(conn, targets, receipt)
 
   let allocatedUnits = 0n
   const applied = []
@@ -279,8 +290,7 @@ async function applyAllocations(conn, receipt, allocations, operator, expectedTa
     }
     cashCents(alloc.amount, { label: '展开后核销金额' })
     const allocUnits = moneyUnits(alloc.amount)
-    const [[record]] = await conn.query('SELECT * FROM payment_records WHERE id=? FOR UPDATE', [alloc.recordId])
-    if (!record) throw new AppError(`账款记录 ${alloc.recordId} 不存在`, 404)
+    const record = lockedRecords.get(alloc.recordId)
     if (ledgerFingerprint) {
       // 已持原收款单和原应收的锁。当前读校验分录，覆盖余额回到同值却发生过新操作的情况。
       const [entries] = await conn.query('SELECT id, record_id, statement_id, amount FROM payment_entries WHERE receipt_id=? ORDER BY id FOR SHARE', [receipt.id])
@@ -305,9 +315,6 @@ async function applyAllocations(conn, receipt, allocations, operator, expectedTa
     }
     if (expectedTargets && !expectedStatement) checkAllocationTarget(record, expectedTargets.get(alloc.recordId))
     for (const field of ['total_amount', 'paid_amount', 'balance']) storedCashCents(record[field], `原账款${field}`)
-    if (Number(record.type) !== Number(receipt.type)) {
-      throw new AppError(`${record.order_no} 与本${receipt.type === 1 ? '付款' : '收款'}单类型不符`, 400)
-    }
     if (receipt.party_id == null && record.party_name !== receipt.party_name) {
       throw new AppError(`${record.order_no} 属于「${record.party_name}」，与本单往来方「${receipt.party_name}」不一致`, 400)
     }
@@ -323,7 +330,6 @@ async function applyAllocations(conn, receipt, allocations, operator, expectedTa
       throw new AppError(`${record.order_no} 核销 ¥${alloc.amount.toFixed(2)} 超出其余额 ¥${moneyNumber(recordBalance).toFixed(2)}`, 400)
     }
 
-    await assertAllocationParty(conn, record.id, receipt)
     // 与按单登记一致，按已锁账款的结算快照判定。仅经对账单展开的分配带有 statementId。
     if (!alloc.statementId && Number(record.settlement_type) === SETTLEMENT_TYPE.MONTHLY) {
       throw new AppError('月结账款请通过对账单核销付款', 409, 'MONTHLY_PAYMENT_REQUIRES_STATEMENT')
@@ -331,10 +337,14 @@ async function applyAllocations(conn, receipt, allocations, operator, expectedTa
     const newPaid = moneyUnits(record.paid_amount) + allocUnits
     const newBalance = moneyUnits(record.total_amount) - newPaid
     const newStatus = newBalance <= 0n ? 3 : 2
+    const paidText = moneyText(newPaid)
+    const balanceText = moneyText(newBalance > 0n ? newBalance : 0n)
     await conn.query(
       'UPDATE payment_records SET paid_amount=?,balance=?,status=? WHERE id=?',
-      [moneyText(newPaid), moneyText(newBalance > 0n ? newBalance : 0n), newStatus, alloc.recordId],
+      [paidText, balanceText, newStatus, alloc.recordId],
     )
+    // 同一请求可能分两次核销同一账款，后续分配以刚写入的余额为准。
+    Object.assign(record, { paid_amount: paidText, balance: balanceText, status: newStatus })
     const [entry] = await conn.query(
       `INSERT INTO payment_entries (record_id,receipt_id,statement_id,amount,payment_date,method,remark,operator_id,operator_name)
        VALUES (?,?,?,?,?,?,?,?,?)`,

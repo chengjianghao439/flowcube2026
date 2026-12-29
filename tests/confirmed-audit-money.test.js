@@ -34,7 +34,16 @@ test('receipt allocations settle exact cents and reject fractional-cent actual c
         assert.deepEqual(Array.from(args[0]), [1, 2])
         return [[]]
       }
-      if (sql.includes('FROM payment_records')) return [[{ id: args[0], order_no: 'SO', balance: args[0] === 1 ? '0.1' : '0.2', total_amount: args[0] === 1 ? '0.1' : '0.2', paid_amount: '0', type: 2, party_name: 'test', status: 1 }]]
+      if (sql.includes('FROM payment_records FORCE INDEX')) {
+        assert.match(sql, /ORDER BY id FOR UPDATE/)
+        assert.deepEqual(Array.from(args[0]), [1, 2])
+        return [args[0].map(id => ({ id, order_no: 'SO', balance: id === 1 ? '0.1' : '0.2',
+          total_amount: id === 1 ? '0.1' : '0.2', paid_amount: '0', type: 2, party_name: 'test', status: 1 }))]
+      }
+      if (sql.includes('FROM payment_records pr')) {
+        assert.deepEqual(Array.from(args[0]), [1, 2])
+        return [args[0].map(id => ({ id, party_id: null, source_party_id: null }))]
+      }
       if (sql.startsWith('UPDATE payment_records')) recordWrites.push(args)
       if (sql.startsWith('UPDATE payment_receipts')) receiptWrite = args
       return [{ insertId: 1 }]
@@ -42,7 +51,7 @@ test('receipt allocations settle exact cents and reject fractional-cent actual c
     const svc = load('modules/payments/payment-receipts.service.js', {
       '../../config/db': { pool: { getConnection: async () => conn } }, '../../utils/codeGenerator': {},
       '../../utils/operationRequest': { beginResourceOperationRequest: async () => ({}), completeOperationRequest: async () => {} },
-      './party-identity': { assertAllocationParty: async () => {} }, './payment-events.service': { PAYMENT_EVENT: {}, record: async () => {} },
+      './party-identity': require('../backend/src/modules/payments/party-identity'), './payment-events.service': { PAYMENT_EVENT: {}, record: async () => {} },
       './reconciliation-statements.service': {}, '../finance/finance-accounts.service': {},
       '../accounting/finance-period.guard': { assertFinancePeriodOpen: async () => ({}) },
     })

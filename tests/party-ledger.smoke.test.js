@@ -607,6 +607,52 @@ test('手工账款、转预收预付和退回余额在同一往来账中闭合',
     assert.equal((await ledger()).summary.closingBalance, 100.1)
   })
 
+  await t.test('二十笔账款合并核销只读两次账款表，同一笔内的多次分配逐笔累计', async t => {
+    const { manual, advance, key, funds } = await fixture(t, 2)
+    const ids = []
+    for (let i = 0; i < 20; i++) ids.push((await manual()).id)
+    const receipt = await advance()
+    const before = await funds()
+    const allocations = [ids[0], ...ids.slice().reverse()].map(recordId => ({ recordId, amount: 1.01 }))
+    const reads = []
+    const acquire = pool.getConnection.bind(pool)
+    const hook = t.mock.method(pool, 'getConnection', async () => {
+      const conn = await acquire()
+      const query = conn.query.bind(conn)
+      t.mock.method(conn, 'query', (sql, params) => {
+        if (/\b(?:from|join)\s+payment_records\b/i.test(sql)) reads.push(sql)
+        return query(sql, params)
+      })
+      return conn
+    }, { times: 1 })
+    let result
+    try { result = await receipts.settle(receipt.id, { allocations }, operator, key()) }
+    finally { hook.mock.restore() }
+    assert.equal(result.applied.length, 21)
+    assert.equal(result.settledAmount, 21.21)
+    assert.equal(result.balance, 78.90)
+    assert.deepEqual(await funds(), before)
+    const [paid] = await pool.query('SELECT paid_amount,balance FROM payment_records WHERE id IN (?) ORDER BY id', [ids])
+    assert.deepEqual(paid.map(r => Number(r.paid_amount)), [2.02, ...Array(19).fill(1.01)])
+    assert.equal(Number(paid[0].balance), 98.09)
+    assert.equal(reads.length, 2, '批量锁定和批量归属查询合计两次，实际 ' + reads.length)
+    assert.match(reads[0], /FORCE INDEX \(PRIMARY\).*ORDER BY id FOR UPDATE/)
+    assert.match(reads[1], /LEFT JOIN sale_orders/)
+
+    // 总汇款可用余额另有 100.11，只有原账款剩余 98.09 这一条件不满足。
+    const extra = await advance()
+    const cashBefore = await funds()
+    const over = [{ recordId: ids[0], amount: 98.09 }, { recordId: ids[0], amount: 0.01 }]
+    await assert.rejects(receipts.settle(extra.id, { allocations: over }, operator, key()), /已结清/)
+    const [[original]] = await pool.query('SELECT balance FROM payment_records WHERE id=?', [ids[0]])
+    const [[unallocated]] = await pool.query('SELECT balance FROM payment_receipts WHERE id=?', [extra.id])
+    const [entries] = await pool.query('SELECT id FROM payment_entries WHERE receipt_id=?', [extra.id])
+    assert.equal(Number(original.balance), 98.09)
+    assert.equal(Number(unallocated.balance), 100.11)
+    assert.equal(entries.length, 0)
+    assert.deepEqual(await funds(), cashBefore)
+  })
+
   const { interleave } = require('./helpers/interleaved-read')
   for (const [action, type] of [['调账', 2], ['移单后调账', 1], ['转预收', 2], ['反核销', 1]]) {
     await t.test(action + '等待账款锁期间月结关系改变，回滚后能重试并重算正确单头', async t => {

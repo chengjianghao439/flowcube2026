@@ -18,7 +18,7 @@ function service(skipLedgerCheck = false) {
     '../../utils/decimalMoney': money,
     '../../utils/cashMoney': cash,
     '../../constants/settlementType': require('../backend/src/constants/settlementType'),
-    './party-identity': { assertAllocationParty: async () => {}, resolveReceiptParty: never },
+    './party-identity': require('../backend/src/modules/payments/party-identity'),
     './payment-query': require('../backend/src/modules/payments/payment-query'),
     './payment-intent': require('../backend/src/modules/payments/payment-intent'),
     '../../utils/readSnapshot': require('../backend/src/utils/readSnapshot'),
@@ -59,10 +59,11 @@ function fixture(balances, total, existingEntries = []) {
       assert.ok(directIds.every(id => records.has(id)))
       return [[]]
     }
-    if (sql === 'SELECT id FROM payment_records FORCE INDEX (PRIMARY) WHERE id IN (?) ORDER BY id FOR UPDATE') {
+    if (sql.includes('FROM payment_records FORCE INDEX (PRIMARY) WHERE id IN (?) ORDER BY id FOR UPDATE')) {
+      assert.match(sql, /SELECT id,type,order_id,order_no,party_name,total_amount,paid_amount,balance,status,confirm_status,settlement_type/)
       lockedIds = Array.from(args[0])
       assert.deepEqual(lockedIds, [...new Set(directIds)].sort((a, b) => a - b))
-      return [lockedIds.map(id => ({ id }))]
+      return [lockedIds.map(id => ({ ...records.get(id) }))]
     }
     if (sql === 'SELECT statement_id FROM reconciliation_statement_items WHERE record_id IN (?) ORDER BY record_id FOR SHARE') {
       assert.ok(lockedIds)
@@ -70,16 +71,20 @@ function fixture(balances, total, existingEntries = []) {
       membershipChecked = true
       return [[]]
     }
-    if (sql.startsWith('SELECT * FROM payment_records')) {
-      assert.ok(membershipChecked && lockedIds.includes(args[0]))
-      return [[{ ...records.get(args[0]) }]]
+    if (sql.includes('FROM payment_records pr')) {
+      assert.ok(membershipChecked)
+      assert.deepEqual(Array.from(args[0]), lockedIds)
+      assert.equal(Number(args[1]), receipt.type)
+      return [lockedIds.map(id => ({ id, party_id: records.get(id).party_id, source_party_id: records.get(id).source_party_id }))]
     }
+    if (sql.includes('FROM payment_records')) assert.fail('已预锁的账款不能在循环内重读')
     if (sql.startsWith('SELECT id, record_id, statement_id, amount FROM payment_entries')) {
       assert.equal(args[0], receipt.id)
       assert.match(sql, /ORDER BY id FOR SHARE$/)
       return [existingEntries]
     }
     if (sql.startsWith('UPDATE payment_records')) {
+      assert.ok(membershipChecked && lockedIds.includes(args[3]))
       Object.assign(records.get(args[3]), { paid_amount: args[0], balance: args[1], status: args[2] }); return [{}]
     }
     if (sql.includes('INSERT INTO payment_entries')) { entries.push(args); return [{ insertId: entries.length }] }
@@ -144,6 +149,24 @@ test('monthly direct allocation keeps pre-existing validation errors', async () 
       { statusCode, message })
     assert.equal(f.entries.length, 0)
   }
+})
+
+test('一批核销内重复分配同一笔时按剩余金额校验，不能重复扣减', async () => {
+  const f = fixture(['10.0000'], '20.0000')
+  const allocations = [{ recordId: 1, amount: 6 }, { recordId: 1, amount: 4.01 }]
+  await assert.rejects(service().applyAllocations(f.conn, f.receipt, allocations, {}), /超出其余额/)
+  assert.equal(f.settled(), undefined)
+})
+
+test('批量归属逐笔检查，第二笔原单冲突时拒绝整个批次', async () => {
+  const f = fixture(['10.0000', '10.0000'], '20.0000')
+  f.receipt.party_id = 3
+  Object.assign(f.records.get(1), { party_id: 3 })
+  Object.assign(f.records.get(2), { party_id: 3, source_party_id: 4 })
+  const allocations = [{ recordId: 1, amount: 6 }, { recordId: 2, amount: 4.01 }]
+  await assert.rejects(service().applyAllocations(f.conn, f.receipt, allocations, {}),
+    { statusCode: 409, code: 'PAYMENT_PARTY_CONFLICT' })
+  assert.equal(f.entries.length, 0)
 })
 
 test('actual allocation sums original .1/.2/.01 exact cent values to .31', async () => {

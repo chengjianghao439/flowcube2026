@@ -68,10 +68,10 @@ async function resolveReceiptParty(conn, { type, partyId = null, partyName, allo
   }
   return resolved
 }
-async function assertAllocationParty(conn, recordId, receipt) {
+async function assertAllocationParty(conn, recordIds, receipt) {
   const expected = receipt.party_id == null ? null : Number(receipt.party_id)
-  const [actual] = await recordParties(conn, [recordId], receipt.type)
-  if (actual !== expected) {
+  const owners = await recordParties(conn, Array.isArray(recordIds) ? recordIds : [recordIds], receipt.type)
+  if (owners.some(actual => actual !== expected)) {
     throw new AppError('汇款与账款的单位归属不一致；未归属汇款须先核实，不能核销到已知单位',409)
   }
 }
