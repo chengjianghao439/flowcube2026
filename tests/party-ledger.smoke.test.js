@@ -110,6 +110,29 @@ test('往来明细：启用前结转与启用后逐笔变化', async t => {
       await assertAllocationParty(c,manual.insertId,{type:2,party_id:null})
       await assert.rejects(assertAllocationParty(c,manual.insertId,{type:2,party_id:partyId}),/归属/)
     })
+    await t.test('往来归属按原单与账款双向核对，收付两侧不接受相互冲突的编号', async () => {
+      const { assertAllocationParty, resolveReceiptParty, recordParties } = require('../backend/src/modules/payments/party-identity')
+      await c.query('SAVEPOINT owner_conflicts')
+      try {
+        const [supplier] = await c.query("INSERT INTO supply_suppliers(code,name) VALUES(LEFT(UUID(),30),'往来回归供应商')")
+        const [another] = await c.query("INSERT INTO supply_suppliers(code,name) VALUES(LEFT(UUID(),30),'另一供应商')")
+        const [purchase] = await c.query("INSERT INTO purchase_orders(order_no,supplier_id,supplier_name,warehouse_id,warehouse_name,operator_id,operator_name) VALUES(LEFT(UUID(),30),?,'往来回归供应商',1,'测试仓',1,'回归')", [supplier.insertId])
+        const [payable] = await c.query("INSERT INTO payment_records(type,order_id,order_no,party_name,total_amount,balance) VALUES(1,?,'LEDGER-PO','往来回归供应商',5,5)", [purchase.insertId])
+        for (const [type, id, source, conflict] of [
+          [1, payable.insertId, supplier.insertId, another.insertId], [2, recordId, partyId, other.insertId],
+        ]) {
+          const allocations = [{ recordId: id, amount: 1 }]
+          assert.deepEqual(await recordParties(c, [id, -1, id], type), [source, null, source])
+          await c.query('UPDATE payment_records SET party_id=? WHERE id=?', [source, id])
+          await assertAllocationParty(c, id, { type, party_id: source })
+          await c.query('UPDATE payment_records SET party_id=? WHERE id=?', [conflict, id])
+          const error = { statusCode: 409, code: 'PAYMENT_PARTY_CONFLICT' }
+          await assert.rejects(assertAllocationParty(c, id, { type, party_id: conflict }), error)
+          await assert.rejects(resolveReceiptParty(c, { type, allocations }), error)
+          await assert.rejects(recordParties(c, [id], type), error)
+        }
+      } finally { await c.query('ROLLBACK TO SAVEPOINT owner_conflicts') }
+    })
     await t.test('日期和单位参数不能绕过查询边界', async () => {
       await assert.rejects(query({ partyId: -1 }), /参数/)
       await assert.rejects(query({ startDate: '2026-02-30' }), /日期/)

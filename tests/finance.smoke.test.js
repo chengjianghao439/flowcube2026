@@ -444,6 +444,34 @@ async function seedGuardedReceiptTargets(ctx, settlementType, totals) {
   return targets
 }
 
+async function scenarioConflictingReceiptParty(ctx, log, token, accountId) {
+  log.section('原单归属冲突不能向其他客户登记并核销')
+  const { http, pool, customer } = ctx
+  const [other] = await pool.query('INSERT INTO sale_customers(code,name) VALUES(LEFT(UUID(),30),?)', [customer.name])
+  const [{ recordId }] = await seedGuardedReceiptTargets(ctx, 1, [12])
+  const before = money((await getAccount(pool, accountId)).current_balance)
+  const create = () => http.post('/api/payments/receipts', options)
+  const options = { token, headers: { 'X-Request-Key': randomRef('KEY') },
+    json: { type: 2, partyName: customer.name, amount: 4.02, paymentDate: today(), accountId, allocations: [{ recordId, amount: 4.02 }] } }
+  await pool.query('UPDATE payment_records SET party_id=? WHERE id=?', [other.insertId, recordId])
+  try {
+    const blocked = await create()
+    const [[entries]] = await pool.query('SELECT COUNT(*) n FROM payment_entries WHERE record_id=?', [recordId])
+    log.assert('同名客户与销售来源编号冲突时整次拒绝，账户和原账款不动',
+      blocked.status === 409 && blocked.data?.code === 'PAYMENT_PARTY_CONFLICT' && Number(entries.n) === 0
+      && money((await getRecord(pool, recordId)).balance) === 12
+      && money((await getAccount(pool, accountId)).current_balance) === before, 'status=' + blocked.status)
+  } finally { await pool.query('UPDATE payment_records SET party_id=NULL WHERE id=?', [recordId]) }
+  const accepted = await create()
+  const replayed = await create()
+  const [rows] = await pool.query(
+    'SELECT r.party_id FROM payment_receipts r JOIN payment_entries e ON e.receipt_id=r.id WHERE e.record_id=?', [recordId])
+  log.assert('恢复来源后原请求可重试，重放只核销一笔到正确客户',
+    accepted.ok && replayed.ok && rows.length === 1 && Number(rows[0].party_id) === Number(customer.id)
+    && money((await getRecord(pool, recordId)).balance) === 7.98
+    && money((await getAccount(pool, accountId)).current_balance) === money(before + 4.02))
+}
+
 async function scenarioGuardedReceiptAllocation(ctx, log, token, accountId) {
   log.section('原收款单核销预览：锁内验证目标与回执重放')
   const { http, pool, customer } = ctx
@@ -1639,6 +1667,7 @@ async function main() {
       log.assert('编号或方向不明确时不得放宽查询 ' + path, response.status === 400, response.status)
     }
     await scenarioReceiptAllocation(ctx, log, token, accountId)
+    await scenarioConflictingReceiptParty(ctx, log, token, accountId)
     await scenarioGuardedReceiptAllocation(ctx, log, token, accountId)
     await scenarioGuardedMonthlyAllocation(ctx, log, token, accountId)
     await scenarioAllocationGuards(ctx, log, token, accountId)

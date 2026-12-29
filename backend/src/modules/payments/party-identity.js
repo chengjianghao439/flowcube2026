@@ -1,36 +1,33 @@
 const AppError = require('../../utils/AppError')
 
-async function recordParty(conn, recordId, type) {
-  const [[row]] = await conn.query(
-    `SELECT COALESCE(pr.party_id, CASE WHEN pr.type=2 THEN so.customer_id ELSE po.supplier_id END) party_id
-     FROM payment_records pr
-     LEFT JOIN sale_orders so ON pr.type=2 AND so.id=pr.order_id
-     LEFT JOIN purchase_orders po ON pr.type=1 AND po.id=pr.order_id
-     WHERE pr.id=? AND pr.type=?`, [recordId,type],
-  )
-  return row?.party_id ? Number(row.party_id) : null
+// 原单进入往来账时以客户/供应商 ID 记账。手工账款可单独指定 ID，两个来源都在时必须相符。
+function checkedPartyId(explicitId, sourceId) {
+  const explicit = explicitId == null ? null : Number(explicitId)
+  const source = sourceId == null ? null : Number(sourceId)
+  const id = source ?? explicit
+  if ((source != null && explicit != null && source !== explicit)
+      || (id != null && (!Number.isSafeInteger(id) || id < 1))) {
+    throw new AppError('账款与原单的往来单位编号冲突或无效，请先核对归属', 409, 'PAYMENT_PARTY_CONFLICT')
+  }
+  return id
 }
 
-/**
- * 批量解析归属，取代「逐条 recordParty」：一笔汇款核销几十条账款时是 N+1。
- * 按输入顺序返回等长数组；查不到或非整数 id 一律 null——与逐条 recordParty 的返回值一致，
- * 因此「多条记录归属不一致 / 存在未归属」仍然会构成不同的取值而触发 409。
- */
+// 单笔和批量使用同一个判定。保留输入顺序，未归属的旧账保留 null，不能按名称推断。
 async function recordParties(conn, recordIds, type) {
-  const ids = [...new Set(recordIds.map(Number))]
-  const valid = ids.filter((id) => Number.isSafeInteger(id))
+  const ids = recordIds.map(Number)
+  const valid = [...new Set(ids.filter(id => Number.isSafeInteger(id) && id > 0))]
   const byId = new Map()
   if (valid.length) {
     const [rows] = await conn.query(
-      `SELECT pr.id, COALESCE(pr.party_id, CASE WHEN pr.type=2 THEN so.customer_id ELSE po.supplier_id END) party_id
+      `SELECT pr.id, pr.party_id, CASE WHEN pr.type=2 THEN so.customer_id ELSE po.supplier_id END AS source_party_id
        FROM payment_records pr
        LEFT JOIN sale_orders so ON pr.type=2 AND so.id=pr.order_id
        LEFT JOIN purchase_orders po ON pr.type=1 AND po.id=pr.order_id
        WHERE pr.id IN (?) AND pr.type=?`, [valid, type],
     )
-    for (const row of rows) byId.set(Number(row.id), row.party_id ? Number(row.party_id) : null)
+    for (const row of rows) byId.set(Number(row.id), checkedPartyId(row.party_id, row.source_party_id))
   }
-  return ids.map((id) => (byId.has(id) ? byId.get(id) : null))
+  return ids.map(id => byId.get(id) ?? null)
 }
 async function resolveReceiptParty(conn, { type, partyId = null, partyName, allocations = [] }) {
   const specified = partyId == null ? null : Number(partyId)
@@ -73,7 +70,8 @@ async function resolveReceiptParty(conn, { type, partyId = null, partyName, allo
 }
 async function assertAllocationParty(conn, recordId, receipt) {
   const expected = receipt.party_id == null ? null : Number(receipt.party_id)
-  if (await recordParty(conn, recordId, receipt.type) !== expected) {
+  const [actual] = await recordParties(conn, [recordId], receipt.type)
+  if (actual !== expected) {
     throw new AppError('汇款与账款的单位归属不一致；未归属汇款须先核实，不能核销到已知单位',409)
   }
 }
