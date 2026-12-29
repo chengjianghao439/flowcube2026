@@ -165,6 +165,13 @@ function listFixture(source) {
       if (source.startsWith('inventory/inventory.') && sql.includes('COUNT(*) OVER() AS total')) {
         return [[{ total: 750, product_id: 1, warehouse_id: 6, quantity: '0.30', reserved: '0.10' }]]
       }
+      if (source === 'portal/portal.controller' && sql.includes('FROM reconciliation_statements s')) {
+        assert.match(sql, /s\.type=2 AND \(s\.party_id=\? OR \(s\.party_id IS NULL AND EXISTS/)
+        assert.match(sql, /AND NOT EXISTS[\s\S]*co\.customer_id IS NULL OR co\.customer_id<>\?/)
+        assert.deepEqual(params.slice(0, -2), [2, 413, 413, 413])
+        assert.match(sql, /COUNT\(\*\) AS row_count FROM scoped/)
+        return [[{ id: null, row_count: 750 }]]
+      }
       if (/LIMIT\s+\?\s+OFFSET\s+\?/i.test(sql)) return [[]]
       if (source === 'portal/portal.controller' && sql.startsWith('SELECT id, name FROM sale_customers')) {
         assert.deepEqual(params, [413])

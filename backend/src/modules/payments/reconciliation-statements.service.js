@@ -426,12 +426,8 @@ async function findAll({
   }
   const filterLiveStatus = [ST.CONFIRMED, ST.SETTLED].includes(Number(status))
   if (filterLiveStatus) {
-    // 与 realShaped 一致。按原 DECIMAL 汇总比较，超付按已结清处理，零额须有有效明细。
-    // 只有草稿状态始终取自单头，筛选必须在分页前执行，导出和总数复用同一条件。
-    conds.push(`CASE WHEN s.status = 1 THEN 1
-      WHEN agg.matched_item_count > 0 AND agg.real_total >= 0 AND agg.real_paid >= agg.real_total THEN 3
-      ELSE 2 END = ?`)
-    params.push(Number(status))
+    // 草稿保持草稿，其余按有效明细实时核对，不能按可能滞后的单头状态分页。
+    conds.push('s.status<>1')
   } else if (status) { conds.push('s.status=?'); params.push(Number(status)) }
   const kw = String(keyword || '').trim()
   if (kw) { conds.push('(s.statement_no LIKE ? OR s.party_name LIKE ?)'); params.push(`%${kw}%`, `%${kw}%`) }
@@ -440,39 +436,51 @@ async function findAll({
   const party = String(partyName || '').trim()
   if (party) { conds.push('s.party_name LIKE ?'); params.push(`%${party}%`) }
   if (startDate) { conds.push('s.created_at>=?'); params.push(`${startDate} 00:00:00`) }
-  if (endDate)   { conds.push('s.created_at<DATE_ADD(?, INTERVAL 1 DAY)'); params.push(endDate) }
+  if (endDate === '9999-12-31') {
+    conds.push('s.created_at<=?')
+    params.push('9999-12-31 23:59:59.999999')
+  } else if (endDate) {
+    conds.push('s.created_at<DATE_ADD(?, INTERVAL 1 DAY)')
+    params.push(endDate)
+  }
   if (minAmount !== '' && minAmount != null) { conds.push('s.total_amount>=?'); params.push(Number(minAmount)) }
   if (maxAmount !== '' && maxAmount != null) { conds.push('s.total_amount<=?'); params.push(Number(maxAmount)) }
   const where = `WHERE ${conds.join(' AND ')}`
 
-  const aggregate = `LEFT JOIN (
-         SELECT i.statement_id,
-                COUNT(*) AS matched_item_count,
-                SUM(r.total_amount) AS real_total,
-                SUM(r.paid_amount)  AS real_paid,
-                SUM(CASE WHEN r.type = 1 AND r.balance > 0 AND COALESCE(r.confirm_status, 0) <> 1 THEN 1 ELSE 0 END) AS pending_payable_count
-           FROM reconciliation_statement_items i
-           JOIN payment_records r ON r.id = i.record_id
-          GROUP BY i.statement_id
-       ) agg ON agg.statement_id = s.id`
-  const [rows] = await conn.query(
-    `SELECT s.*, (SELECT COUNT(*) FROM reconciliation_statement_items i WHERE i.statement_id = s.id) AS item_count,
-            COALESCE(agg.matched_item_count, 0) AS matched_item_count,
-            COALESCE(agg.real_total, 0) AS real_total, COALESCE(agg.real_paid, 0) AS real_paid,
-            COALESCE(agg.pending_payable_count, 0) AS pending_payable_count
-       FROM reconciliation_statements s
-       ${aggregate}
-       ${where}
-      ORDER BY s.created_at DESC, s.id DESC LIMIT ? OFFSET ?`,
-    [...params, ps, offset],
+  // 普通查询先取本页主键，只汇总这一页的明细。按实时状态查询时，先缩小单头范围，
+  // 再对有效账款汇总一次，计数和分页共享结果。金额上下限沿用单头存储额。
+  const limit = 'ORDER BY s.created_at DESC, s.id DESC LIMIT ? OFFSET ?'
+  const having = `HAVING CASE WHEN matched_item_count > 0 AND real_total >= 0 AND real_paid >= real_total
+                              THEN 3 ELSE 2 END = ?`
+  const count = filterLiveStatus
+    ? 'SELECT COUNT(*) AS row_count FROM matched'
+    : 'SELECT COUNT(*) AS row_count FROM scoped'
+  const pageSql = filterLiveStatus ? `SELECT s.* FROM matched s ${limit}` : 'SELECT * FROM matched'
+  const [result] = await conn.query(
+    `WITH scoped AS (
+       SELECT s.id, s.created_at FROM reconciliation_statements s ${where}
+     ), candidates AS (
+       SELECT s.* FROM scoped s ${filterLiveStatus ? '' : limit}
+     ), matched AS (
+       SELECT c.id, c.created_at, COUNT(i.record_id) AS item_count, COUNT(r.id) AS matched_item_count,
+              COALESCE(SUM(r.total_amount),0) AS real_total, COALESCE(SUM(r.paid_amount),0) AS real_paid,
+              SUM(CASE WHEN r.type=1 AND r.balance>0 AND COALESCE(r.confirm_status,0)<>1 THEN 1 ELSE 0 END) AS pending_payable_count
+         FROM candidates c
+         LEFT JOIN reconciliation_statement_items i ON i.statement_id=c.id
+         LEFT JOIN payment_records r ON r.id=i.record_id
+        GROUP BY c.id, c.created_at
+       ${filterLiveStatus ? having : ''}
+     )
+     SELECT s.*, totals.row_count, items.item_count, items.matched_item_count,
+            items.real_total, items.real_paid, items.pending_payable_count
+       FROM (${count}) totals
+       LEFT JOIN (${pageSql}) items ON 1=1
+       LEFT JOIN reconciliation_statements s ON s.id=items.id
+      ORDER BY items.created_at DESC, items.id DESC`,
+    filterLiveStatus ? [...params, Number(status), ps, offset] : [...params, ps, offset],
   )
-  const [[{ total }]] = await conn.query(
-    `SELECT COUNT(*) AS total FROM reconciliation_statements s ${filterLiveStatus ? aggregate : ''} ${where}`, params,
-  )
-  // 列表金额改用下属账款实时汇总，与详情(findById 明细 JOIN payment_records)口径统一：退货冲减/分批
-  // 补应收会改下属账款 total_amount/paid_amount，但这些路径不触发 refreshSettlement，存储在
-  // reconciliation_statements 上的投影会过期，导致列表总额与详情对不上、导出的对账额与系统实时值不符。
-  // （minAmount/maxAmount 仍按入单时的存储额筛选，属辅助筛选，不追求与实时显示完全一致。）
+  const total = Number(result[0].row_count)
+  const rows = result[0].id == null ? [] : result
   const list = rows.map(r => fmt(realShaped(r, { total: r.real_total, paid: r.real_paid, itemCount: r.matched_item_count })))
   return { list, pagination: { page: p, pageSize: ps, total } }
 }
@@ -545,20 +553,7 @@ async function readDetail(conn, id, { trace = false, forExport = false } = {}) {
 }
 
 async function findById(id, { trace = false, forExport = false } = {}) {
-  if (forExport) return withExportSnapshot(pool, conn => readDetail(conn, id, { trace, forExport }))
-  if (!trace) return readDetail(pool, id)
-  const conn = await pool.getConnection()
-  try {
-    await conn.query('START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY')
-    const data = await readDetail(conn, id, { trace })
-    await conn.commit()
-    return data
-  } catch (error) {
-    await conn.rollback()
-    throw error
-  } finally {
-    conn.release()
-  }
+  return withExportSnapshot(pool, conn => readDetail(conn, id, { trace, forExport }))
 }
 
 module.exports = { listCandidates, create, confirm, unlock, removeItem, addItems, removeStatement, findAll, findById, refreshSettlement, ST }

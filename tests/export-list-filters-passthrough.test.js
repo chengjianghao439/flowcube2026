@@ -182,7 +182,11 @@ test('单张对账单按导出上限整单拒绝，抬头与明细共用快照�
   pool.query = read
   pool.getConnection = async () => ({
     async query(sql, params) {
-      if (sql.startsWith('SET TRANSACTION')) return
+      if (sql.startsWith('SET TRANSACTION')) {
+        assert.equal(sql, 'SET TRANSACTION ISOLATION LEVEL REPEATABLE READ')
+        snapshots.push('isolation')
+        return
+      }
       if (sql.startsWith('START TRANSACTION')) {
         assert.match(sql, /CONSISTENT SNAPSHOT, READ ONLY/)
         snapshots.push('begin')
@@ -204,7 +208,9 @@ test('单张对账单按导出上限整单拒绝，抬头与明细共用快照�
     await assert.rejects(exportService.getStatementDetailExportPayload(5), { statusCode: 400, code: 'EXPORT_ROW_LIMIT_EXCEEDED' })
     assert.equal((await statements.findById(5)).items.length, EXPORT_MAX_ROWS + 1)
     assert.deepEqual(limits, [EXPORT_MAX_ROWS + 1, EXPORT_MAX_ROWS + 1, undefined])
-    assert.deepEqual(snapshots, ['begin', 'read', 'read', 'commit', 'release', 'begin', 'read', 'read', 'rollback', 'release'])
+    const committed = ['isolation', 'begin', 'read', 'read', 'commit', 'release']
+    const rejected = ['isolation', 'begin', 'read', 'read', 'rollback', 'release']
+    assert.deepEqual(snapshots, [...committed, ...rejected, ...committed])
   } finally {
     Object.assign(pool, original)
   }

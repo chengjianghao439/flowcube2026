@@ -196,8 +196,11 @@ function statementService(parts, { status = 2 } = {}) {
   const queries = [], updates = []
   const conn = { query: async (sql, args = []) => {
     queries.push({ sql, args })
-    if (sql.startsWith('SELECT s.*')) return [[{ ...row, real_total: money.moneyText(total), real_paid: money.moneyText(paid) }]]
-    if (sql.startsWith('SELECT COUNT(*)')) return [[{ total: 1 }]]
+    if (sql.startsWith('WITH scoped AS')) {
+      assert.match(sql, /LIMIT \? OFFSET \?[\s\S]+FROM candidates c/)
+      assert.deepEqual(Array.from(args), [20, 0])
+      return [[{ ...row, row_count: 1, matched_item_count: parts.length, real_total: money.moneyText(total), real_paid: money.moneyText(paid) }]]
+    }
     if (sql.startsWith('SELECT * FROM reconciliation_statements')) return [[{ ...row }]]
     if (sql.startsWith('SELECT i.record_id') || sql.startsWith('SELECT r.total_amount')) return [parts.map((r, i) => ({ ...r, record_id: i + 1 }))]
     if (sql.includes('COALESCE(SUM(r.total_amount)')) return [[{ total: money.moneyText(total), paid: money.moneyText(paid) }]]
@@ -217,7 +220,8 @@ function statementService(parts, { status = 2 } = {}) {
   if (process.env.STATEMENT_CASH_MUTANT === 'float_detail_sum') source = source.replace('const realTotal = items.reduce((a, x) => a + moneyUnits(x.total_amount ?? 0), 0n)', 'const realTotal = moneyUnits(items.reduce((a, x) => a + Number(x.total_amount || 0), 0))')
   const module = { exports: {} }
   vm.runInNewContext(source, { module, require: name => { assert.ok(Object.hasOwn(deps, name), name); return deps[name] } }, { filename: file })
-  return { api: module.exports, conn, queries, updates }
+  const snapshot = require('./helpers/readSnapshotFixture').attachReadSnapshot(conn)
+  return { api: module.exports, conn, queries, updates, snapshot }
 }
 for (const [label, parts, expected] of [
   ['.30 minus .10', [{ total_amount: '0.3000', paid_amount: '0.1000', balance: '0.2000' }], .2],
@@ -226,7 +230,11 @@ for (const [label, parts, expected] of [
 ]) test('real statement list/detail/refresh preserves exact projection: ' + label, async () => {
   for (const status of [1, 2]) {
     const f = statementService(parts, { status })
-    const list = (await f.api.findAll()).list[0], detail = await f.api.findById(7)
+    const page = await f.api.findAll()
+    assert.equal(f.queries.length, 1)
+    assert.equal(page.pagination.total, 1)
+    const list = page.list[0], detail = await f.api.findById(7)
+    f.snapshot.assertRead()
     assert.equal(list.balance, expected); assert.equal(detail.balance, expected)
     assert.equal(detail.status, status); assert.equal(list.status, status)
     if (label === 'stored subcent remains raw') assert.throws(() => cash.cashCents(detail.balance), e => e.code === 'CASH_PRECISION_INVALID')

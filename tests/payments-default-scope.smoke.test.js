@@ -7,6 +7,7 @@ configureTestEnvironment()
 validateTestEnvironment()
 const { pool } = require('../backend/src/config/db')
 const payments = require('../backend/src/modules/payments/payments.service')
+const statements = require('../backend/src/modules/payments/reconciliation-statements.service')
 const receipts = require('../backend/src/modules/payments/payment-receipts.service')
 const { interleave } = require('./helpers/interleaved-read')
 const exportsService = require('../backend/src/modules/export/export.service')
@@ -190,6 +191,68 @@ test('按单登记未结清查询：历史未付、部分付款、结清切换�
       assert.equal(file.rows.at(-1).balance, 100)
       assert.equal((await read()).rows.at(-1).balance, 71.11)
     })
+    for (const view of ['普通列表', '已确认筛选', '详情', '最大结束日']) {
+      await t.test(`月结对账单：${view}按同一时点核对单头和有效明细`, async () => {
+        const party = `ST-${randomUUID().slice(0,8)}`
+        const create = async suffix => {
+          const no = party + suffix
+          const [record] = await pool.query(
+            'INSERT INTO payment_records(type,order_no,party_name,total_amount,paid_amount,balance,status,settlement_type) VALUES(2,?,?,12.3456,0,12.3456,1,2)',
+            [no, party],
+          )
+          ids.push(record.insertId)
+          const [statement] = await pool.query(
+            'INSERT INTO reconciliation_statements(statement_no,type,party_name,total_amount,settled_amount,balance,status) VALUES(?,2,?,12.3456,0,12.3456,2)',
+            [no, party],
+          )
+          statementIds.push(statement.insertId)
+          await pool.query(
+            'INSERT INTO reconciliation_statement_items(statement_id,record_id,order_no,total_amount) VALUES(?,?,?,12.3456)',
+            [statement.insertId, record.insertId, no],
+          )
+          return { record: record.insertId, statement: statement.insertId }
+        }
+        const original = await create('-1')
+        const returned = () => pool.query(
+          `UPDATE reconciliation_statements s JOIN reconciliation_statement_items i ON i.statement_id=s.id
+             JOIN payment_records r ON r.id=i.record_id
+              SET s.total_amount=0,s.balance=0,s.status=3,r.total_amount=0,r.balance=0,r.status=3
+            WHERE s.id=?`, [original.statement],
+        )
+        if (view === '详情') {
+          const read = () => statements.findById(original.statement)
+          const first = await interleave(/FROM reconciliation_statements WHERE id=\?/, read, returned)
+          assert.deepEqual([first.status, first.balance, first.items[0].balance], [2, 12.3456, 12.3456])
+          const after = await read()
+          assert.deepEqual([after.status, after.balance, after.items[0].balance], [3, 0, 0])
+          return
+        }
+        const filters = { type: 2, partyName: party, pageSize: 1 }
+        if (view === '最大结束日') {
+          const page = await statements.findAll(filters)
+          assert.equal(page.pagination.total, 1)
+          assert.deepEqual(await statements.findAll({ ...filters, endDate: '9999-12-31' }), page)
+          return
+        }
+        const live = view === '已确认筛选'
+        if (live) filters.status = 2
+        const beyond = await statements.findAll({ ...filters, page: 2 })
+        assert.deepEqual(beyond.list, [])
+        assert.equal(beyond.pagination.total, 1)
+        const read = () => statements.findAll(filters)
+        const first = await interleave(/FROM reconciliation_statements s\b/, read, live ? returned : () => create('-2'))
+        assert.deepEqual(first.list.map(x => [x.id, x.status, x.balance]), [[original.statement, 2, 12.3456]])
+        assert.equal(first.pagination.total, 1)
+        const next = await read()
+        assert.equal(next.pagination.total, live ? 0 : 2)
+        assert.equal(next.list.length, live ? 0 : 1)
+        if (live) {
+          const cleared = await statements.findAll({ ...filters, status: 3, recordId: original.record })
+          assert.deepEqual(cleared.list.map(x => [x.status, x.itemCount, x.balance]), [[3, 1, 0]])
+          assert.equal(cleared.pagination.total, 1)
+        }
+      })
+    }
     await t.test('账款及对账导出分页均使用开始时的成员及余额', async () => {
       const reports = require('../backend/src/modules/reports/reports.service')
       const label = `SNAP-${randomUUID().slice(0,8)}`
