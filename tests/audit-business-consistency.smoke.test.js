@@ -24,6 +24,7 @@ test('一致性扫描：状态口径、真实异常与完整计数', async t => 
     })
     await verifySourceChecks(t, c)
     await verifyMoneyChecks(t, c)
+    await verifyReservationCoverage(t, c)
     await c.query("INSERT INTO inbound_tasks(id,task_no,warehouse_id,status,audit_status) VALUES(9001,'TEST-AUDIT-9001',9001,3,0)")
     await c.query("INSERT INTO inbound_task_items(id,task_id,product_id,product_name,ordered_qty,received_qty,putaway_qty) VALUES(9001,9001,9001,'模拟商品',1,1,0)")
     await t.test('待上架且已收未上架，不误报已完成数量缺失', async () => {
@@ -300,5 +301,101 @@ async function verifyMoneyChecks(t, c) {
     assert.deepEqual(await checkRows(c, 'invoice_arithmetic', 94201, 94202), [94202])
     assert.deepEqual(await checkRows(c, 'voucher_balance', 94201, 94203), [94202, 94203])
     assert.deepEqual(await checkRows(c, 'expense_amount', 94201, 94202), [94202])
+  }))
+}
+
+async function verifyReservationCoverage(t, c) {
+  await t.test('6000 个商品分开汇总在途预占及实物，3000 处不足仅返回 100 个样本', async t => withFixture(c, async () => {
+    const first = 4000000, count = 6000
+    const range = [first, first + count]
+    await seedPurchase(c)
+    await c.query(`INSERT INTO sale_orders
+      (id,order_no,customer_id,customer_name,warehouse_id,warehouse_name,operator_id,operator_name,status)
+      VALUES(94300,'AUD-MANY',91,'客户',901,'本仓',1,'验收',2)`)
+    await c.query(`INSERT INTO sale_order_items(id,order_id,product_id,product_code,product_name,unit,quantity,unit_price,amount,warehouse_id)
+      SELECT id,94300,id,CONCAT('AUD',id),'模拟商品','米',2,8,16,901
+      FROM JSON_TABLE(?, '$[*]' COLUMNS (id INT PATH '$')) seq`,
+    [JSON.stringify(Array.from({ length: count }, (_, i) => first + i))])
+    await c.query(`INSERT INTO purchase_order_items(id,order_id,product_id,product_code,product_name,unit,quantity,unit_price,amount)
+      SELECT id,93001,id,product_code,product_name,unit,1,8,8 FROM sale_order_items WHERE id>=? AND id<?`, range)
+    await c.query(`INSERT INTO stock_reservations(product_id,warehouse_id,qty,ref_type,ref_id,ref_no,status)
+      SELECT id,901,2,'sale_order',94300,'AUD-MANY',1 FROM sale_order_items WHERE id>=? AND id<?`, range)
+    await c.query(`INSERT INTO sale_order_expected_bindings
+      (sale_order_id,sale_order_item_id,purchase_order_id,purchase_item_id,product_id,warehouse_id,qty)
+      SELECT 94300,id,93001,id,id,901,1 FROM sale_order_items WHERE id>=? AND id<?`, range)
+    await c.query(`INSERT INTO inventory_containers(barcode,product_id,warehouse_id,initial_qty,remaining_qty,status)
+      SELECT CONCAT('AUD-C',id),id,901,1,1,1 FROM sale_order_items WHERE id>=? AND id<? AND MOD(id,2)=0`, range)
+    const sql = checks.find(x => x.id === 'reservation_coverage').sql
+    const started = Date.now()
+    const [rows] = await c.query(`SELECT q.*,COUNT(*) OVER() n FROM (${sql}) q
+      WHERE product_id>=? AND product_id<? ORDER BY product_id LIMIT 100`, range)
+    t.diagnostic(`实物及在途核对 6000 行用时 ${Date.now() - started} ms`)
+    assert.equal(rows.length, 100)
+    assert.equal(Number(rows[0].n), count / 2)
+    assert.ok(rows.every((row, i) => row.reason === 'physical_shortage' && Number(row.product_id) === first + i * 2 + 1
+      && Number(row.required_qty) === 1 && Number(row.covered_qty) === 0))
+  }))
+
+  await t.test('实物、销售在途和采购退货分别核对，缓存一致也能发现 0.01 的超占', () => withFixture(c, async () => {
+    await seedPurchase(c)
+    await c.query(`INSERT INTO sale_orders
+      (id,order_no,customer_id,customer_name,warehouse_id,warehouse_name,operator_id,operator_name,status) VALUES
+      (94301,'AUD-S1',91,'客户',902,'分仓',1,'验收',2),(94302,'AUD-S2',91,'客户',901,'本仓',1,'验收',3)`)
+    await c.query(`INSERT INTO sale_order_items(id,order_id,product_id,product_code,product_name,unit,quantity,unit_price,amount,warehouse_id)
+      VALUES(94401,94301,91,'P91','模拟商品','米',2,8,16,901),(94402,94302,91,'P91','模拟商品','米',1,8,8,901)`)
+    await c.query(`INSERT INTO inventory_containers(id,barcode,product_id,warehouse_id,initial_qty,remaining_qty,status,deleted_at) VALUES
+      (94501,'AUD-C1',91,901,2.5,2.5,1,NULL),(94502,'AUD-C2',91,901,9,9,1,NOW()),
+      (94503,'AUD-C3',91,901,9,9,2,NULL),(94504,'AUD-C4',91,902,9,9,1,NULL)`)
+    await c.query('INSERT INTO inventory_stock(product_id,warehouse_id,quantity,reserved) VALUES(91,901,2.5,4)')
+    await c.query(`INSERT INTO stock_reservations(id,product_id,warehouse_id,qty,ref_type,ref_id,ref_no,status) VALUES
+      (94601,91,901,2,'sale_order',94301,'AUD-S1',1),(94602,91,901,1,'sale_order',94302,'AUD-S2',1),
+      (94603,91,901,1,'purchase_return',94301,'AUD-R1',1),(94604,91,901,8,'sale_order',94302,'AUD-S2',2)`)
+    await c.query(`INSERT INTO inbound_tasks(id,task_no,purchase_order_id,warehouse_id,status,audit_status,deleted_at)
+      VALUES (94701,'AUD-IN1',93001,901,3,0,NULL),(94702,'AUD-IN2',93001,901,5,0,NULL),(94703,'AUD-IN3',93001,901,3,0,NOW())`)
+    await c.query(`INSERT INTO inbound_task_items(task_id,purchase_order_id,purchase_item_id,product_id,product_name,ordered_qty,received_qty,putaway_qty)
+      VALUES (94701,93001,93101,91,'模拟商品',4,4,2.50),(94702,93001,93101,91,'模拟商品',4,4,4),(94703,93001,93101,91,'模拟商品',4,4,4)`)
+    await c.query(`INSERT INTO sale_order_expected_bindings
+      (id,sale_order_id,sale_order_item_id,purchase_order_id,purchase_item_id,product_id,warehouse_id,qty,released_at) VALUES
+      (94801,94301,94401,93001,93101,91,901,1,NULL),(94802,94301,94401,93001,93101,91,901,0.50,NULL),
+      (94803,94302,94402,93003,93103,91,901,9,NOW())`)
+    const auditSql = checks.find(x => x.id === 'reservation_coverage')?.sql
+    assert.ok(auditSql, '需检查预占与预计绑定的实际支撑')
+    const findings = async () => {
+      const [rows] = await c.query(`SELECT * FROM (${auditSql}) q WHERE product_id=91 AND warehouse_id=901 ORDER BY reason,id`)
+      return rows.map(r => [r.reason, Number(r.id), Number(r.required_qty), Number(r.covered_qty)])
+    }
+    assert.deepEqual(await findings(), [])
+    // 已收够但只上架了 2.50，余额 1.50。多承诺 0.01 不得靠其他单的预计量覆盖。
+    await c.query('UPDATE sale_order_expected_bindings SET qty=0.51 WHERE id=94802')
+    assert.deepEqual(await findings(), [['purchase_shortage', 93101, 1.51, 1.5]])
+    await c.query('UPDATE sale_order_expected_bindings SET qty=0.50 WHERE id=94802')
+    await c.query('UPDATE inventory_containers SET remaining_qty=2.49 WHERE id=94501')
+    await c.query('UPDATE inventory_stock SET quantity=2.49 WHERE warehouse_id=901 AND product_id=91')
+    for (const name of ['inventory_reserved_projection', 'inventory_stock_projection']) {
+      const [rows] = await c.query(checks.find(x => x.id === name).sql)
+      assert.equal(rows.some(r => Number(r.product_id) === 91 && Number(r.warehouse_id) === 901), false)
+    }
+    assert.deepEqual(await findings(), [['physical_shortage', 0, 2.5, 2.49]])
+    await c.query('UPDATE inbound_task_items SET putaway_qty=2.51 WHERE task_id=94701')
+    assert.deepEqual(await findings(), [['physical_shortage', 0, 2.51, 2.49], ['purchase_shortage', 93101, 1.50, 1.49]])
+    await c.query('UPDATE inbound_task_items SET putaway_qty=2.50 WHERE task_id=94701')
+    // 同号的采购退货和同商品的另一销售单均不可替这张销售单承接多余绑定。
+    await c.query('UPDATE stock_reservations SET qty=1.49 WHERE id=94601')
+    await c.query('UPDATE stock_reservations SET qty=1.51 WHERE id=94602')
+    assert.deepEqual(await findings(), [['physical_shortage', 0, 2.51, 2.49], ['sale_excess', 94301, 1.5, 1.49]])
+    await c.query('UPDATE sale_order_expected_bindings SET sale_order_item_id=94402 WHERE id=94802')
+    assert.deepEqual(await findings(), [['invalid_binding', 94802, 0.5, 0], ['physical_shortage', 0, 3, 2.49]])
+    await c.query('UPDATE sale_order_expected_bindings SET sale_order_item_id=94401,purchase_order_id=93002 WHERE id=94802')
+    assert.deepEqual(await findings(), [['invalid_binding', 94802, 0.5, 0], ['physical_shortage', 0, 3, 2.49]])
+    await c.query('UPDATE sale_order_expected_bindings SET purchase_order_id=93001 WHERE id=94802')
+    await c.query('UPDATE purchase_orders SET status=5 WHERE id=93001')
+    assert.deepEqual(await findings(), [
+      ['invalid_binding', 94801, 1, 0], ['invalid_binding', 94802, 0.5, 0], ['physical_shortage', 0, 4, 2.49],
+    ])
+    await c.query('UPDATE sale_order_expected_bindings SET released_at=NOW() WHERE id IN (94801,94802)')
+    await c.query('UPDATE stock_reservations SET status=3 WHERE id IN (94601,94602,94603)')
+    assert.deepEqual(await findings(), [])
+    await c.query('UPDATE stock_reservations SET status=1, qty=-0.01 WHERE id=94603')
+    assert.deepEqual(await findings(), [['invalid_reservation', 94603, -0.01, 0]])
   }))
 }

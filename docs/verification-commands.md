@@ -352,6 +352,18 @@ npm run test:permissions
 
 同一份只读报告需要交叉看来源和金额。收货混单按明细检查采购头、商品与实际作业仓，采购退货核对原供方、仓库和明细归属。即使金额一致，也要查看 `inbound_purchase_link`、`purchase_return_source`。取消销售单的残留预占、缺失或已软删任务仍持有实物锁分别见 `active_reservation_state`、`task_lock_leak`。
 
+`reservation_coverage` 从有效预占、未解除在途绑定和 ACTIVE 容器交叉核对，不使用库存缓存抵扣。只认已提交采购单，扣除有效任务已上架数量。分仓按销售明细的实际仓库核对，采购退货等非销售预占必须由现货支撑。样本按 `reason` 和 `id` 定位。
+
+| reason | id 指向 | 核对内容 |
+|---|---|---|
+| invalid_binding | 绑定 | 数量、销售单及明细、采购单及明细、商品和仓库 |
+| invalid_reservation | 预占记录 | 仍有效却没有正数数量 |
+| sale_excess | 销售单 | 同单、同品、同仓绑定超过有效预占 |
+| purchase_shortage | 采购明细 | 跨销售单合计绑定超出尚未上架量 |
+| physical_shortage | 0，按商品和仓库查 | 必须由现货覆盖的数量大于在库量 |
+
+采购与销售两端分别汇总，取较低的可覆盖上限估算最小实物需求。若多种绑定问题同时发生，应逐笔核实两端明细，不能只看实物缺口。异常计数按疑点统计，不等同于订单数。此检查不释放绑定、不改库存。实库回归另见 `smoke:atp` 的全在途占库及释放。
+
 一致性扫描的实库反例由 `tests/audit-business-consistency.smoke.test.js` 统一从已核验的连接执行。入口和归属检查置于所有写入夹具之前，辅助函数只接收入口传入的连接。修改夹具时须同时复跑 `npm run test:repair-smoke-instance-guard` 的结构与反例检查、`npm run repair:smoke-ephemeral` 的实库验证。
 
 同一原始精度的存量金额在 MySQL 内按 DECIMAL 等值核对。账款、分录、收付款、资金流水、月结和报销相差 0.0001，或发票价税与凭证借贷相差 0.01，均须提示。收付款单同步核对状态、负数及超额核销。此规则不适用于单价乘数量、订单分摊等需另算的中间值。

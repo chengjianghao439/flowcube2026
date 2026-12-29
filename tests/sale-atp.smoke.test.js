@@ -134,6 +134,10 @@ async function main() {
       'SELECT COUNT(*) AS n FROM sale_order_expected_bindings WHERE purchase_order_id=? AND released_at IS NULL', [poId])
     log.assert('★ 超出现货部分已记录采购单绑定', Number(bind.n) > 0, `bindings=${bind.n}`)
 
+    const auditSql = require('../backend/scripts/audit-business-consistency.cjs').checks.find(x => x.id === 'reservation_coverage').sql
+    const coverage = () => dbQuery(pool, `SELECT * FROM (${auditSql}) q WHERE product_id=?`, [productId])
+    log.assert('整单仅由在途支撑时无虚假现货缺口', (await coverage()).length === 0)
+
     const cx = await http.post(`/api/purchase/${poId}/cancel`, { token })
     log.assert('★ 采购单取消被绑定拦截（409 BINDING_SALE_DEPENDENCY）',
       cx.status === 409 && cx.data?.code === 'BINDING_SALE_DEPENDENCY',
@@ -146,6 +150,8 @@ async function main() {
     const [bind2] = await dbQuery(pool,
       'SELECT COUNT(*) AS n FROM sale_order_expected_bindings WHERE purchase_order_id=? AND released_at IS NULL', [poId])
     log.assert('★ 释放后绑定作废', Number(bind2.n) === 0, `bindings=${bind2.n}`)
+
+    log.assert('释放后原在途记录不再计入预占核对', (await coverage()).length === 0)
 
     // 已占满时不开放补占预览，单独建立部分绑定，核对交期后按原流程释放。
     const partial = await http.post(reservePath, {

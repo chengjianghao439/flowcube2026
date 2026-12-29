@@ -6,7 +6,7 @@ const tables = ['sale_orders', 'sale_order_items', 'warehouse_tasks', 'warehouse
   'payment_records', 'payment_entries', 'payment_receipts', 'reconciliation_statements',
   'sale_returns', 'purchase_returns', 'return_tasks', 'refund_orders', 'fin_invoices',
   'acct_vouchers', 'acct_voucher_entries', 'finance_accounts', 'finance_account_transactions',
-  'inventory_containers', 'inventory_stock', 'stock_reservations', 'transfer_orders',
+  'inventory_containers', 'inventory_stock', 'stock_reservations', 'sale_order_expected_bindings', 'transfer_orders',
   'inventory_checks', 'inventory_disposal_orders', 'expense_claims', 'hr_payrolls', 'fixed_assets']
 const checks = []
 const add = (id, sql, interpretation = 'mismatch') => checks.push({ id, sql, interpretation })
@@ -184,6 +184,49 @@ add('reservation_source_identity', `SELECT r.id,r.ref_id,r.ref_no,o.order_no FRO
   WHERE r.ref_type='sale_order' AND (o.id IS NULL OR r.ref_no<>o.order_no)`, 'review_historical_snapshot')
 add('active_reservation_state', `SELECT r.id,r.ref_id,r.ref_no,o.status,o.deleted_at FROM stock_reservations r LEFT JOIN sale_orders o ON o.id=r.ref_id
   WHERE r.ref_type='sale_order' AND r.status=1 AND (o.id IS NULL OR o.deleted_at IS NOT NULL OR o.status IN (1,4,5))`)
+// 缓存与明细可以同时正确，实物和在途合起来仍不够。先分别按销售单、采购明细核对，
+// 汇总只取两边都可能覆盖的上限，避免把同一采购行在多条绑定或多次上架中重复相乘。
+add('reservation_coverage', `WITH bindings AS (
+    SELECT b.id,b.sale_order_id,b.purchase_item_id,b.product_id,b.warehouse_id,b.qty,pi.quantity ordered_qty,
+      CASE WHEN b.qty>0 AND s.deleted_at IS NULL AND s.status IN (2,3,6)
+        AND si.order_id=s.id AND si.product_id=b.product_id AND si.warehouse_id=b.warehouse_id
+        AND p.deleted_at IS NULL AND p.status=2 AND p.warehouse_id=b.warehouse_id
+        AND pi.order_id=p.id AND pi.product_id=b.product_id THEN 1 ELSE 0 END usable
+    FROM sale_order_expected_bindings b
+    LEFT JOIN sale_orders s ON s.id=b.sale_order_id LEFT JOIN sale_order_items si ON si.id=b.sale_order_item_id
+    LEFT JOIN purchase_orders p ON p.id=b.purchase_order_id LEFT JOIN purchase_order_items pi ON pi.id=b.purchase_item_id
+    WHERE b.released_at IS NULL
+  ), demand AS (
+    SELECT product_id,warehouse_id,sale_order_id,SUM(reservation) reserved_qty,SUM(binding) bound_qty
+    FROM (
+      SELECT product_id,warehouse_id,CASE WHEN ref_type='sale_order' THEN ref_id END sale_order_id,
+        qty reservation,0 binding FROM stock_reservations WHERE status=1 AND qty>0
+      UNION ALL SELECT product_id,warehouse_id,sale_order_id,0,qty FROM bindings WHERE usable=1
+    ) d GROUP BY product_id,warehouse_id,sale_order_id
+  ), purchase_totals AS (
+    SELECT purchase_item_id,product_id,warehouse_id,ordered_qty,SUM(qty) bound_qty
+    FROM bindings WHERE usable=1 GROUP BY purchase_item_id,product_id,warehouse_id,ordered_qty
+  ), supply AS (
+    SELECT p.purchase_item_id,p.product_id,p.warehouse_id,p.bound_qty,
+      GREATEST(0,p.ordered_qty-SUM(IF(t.id IS NULL,0,i.putaway_qty))) open_qty
+    FROM purchase_totals p LEFT JOIN inbound_task_items i ON i.purchase_item_id=p.purchase_item_id
+    LEFT JOIN inbound_tasks t ON t.id=i.task_id AND t.deleted_at IS NULL AND t.status<>5
+    GROUP BY p.purchase_item_id,p.product_id,p.warehouse_id,p.ordered_qty,p.bound_qty
+  ), physical AS (
+    SELECT d.product_id,d.warehouse_id,d.reserved_qty-LEAST(d.sale_bound,COALESCE(p.purchase_bound,0)) required_qty
+    FROM (SELECT product_id,warehouse_id,SUM(reserved_qty) reserved_qty,SUM(LEAST(reserved_qty,bound_qty)) sale_bound
+      FROM demand GROUP BY product_id,warehouse_id) d
+    LEFT JOIN (SELECT product_id,warehouse_id,SUM(LEAST(open_qty,bound_qty)) purchase_bound
+      FROM supply GROUP BY product_id,warehouse_id) p ON p.product_id=d.product_id AND p.warehouse_id=d.warehouse_id
+  )
+  SELECT 'invalid_binding' reason,id,product_id,warehouse_id,qty required_qty,0 covered_qty FROM bindings WHERE usable=0
+  UNION ALL SELECT 'invalid_reservation',id,product_id,warehouse_id,qty,0 FROM stock_reservations WHERE status=1 AND qty<=0
+  UNION ALL SELECT 'sale_excess',sale_order_id,product_id,warehouse_id,bound_qty,reserved_qty FROM demand WHERE bound_qty>reserved_qty
+  UNION ALL SELECT 'purchase_shortage',purchase_item_id,product_id,warehouse_id,bound_qty,open_qty FROM supply WHERE bound_qty>open_qty
+  UNION ALL SELECT 'physical_shortage',0,d.product_id,d.warehouse_id,d.required_qty,COALESCE(SUM(c.remaining_qty),0)
+    FROM physical d LEFT JOIN inventory_containers c ON c.product_id=d.product_id AND c.warehouse_id=d.warehouse_id
+      AND c.status=1 AND c.deleted_at IS NULL
+    GROUP BY d.product_id,d.warehouse_id,d.required_qty HAVING d.required_qty>COALESCE(SUM(c.remaining_qty),0)`)
 add('container_quantities', `SELECT id,barcode,status,initial_qty,remaining_qty FROM inventory_containers WHERE deleted_at IS NULL AND (remaining_qty<0 OR remaining_qty>initial_qty+0.0001)`)
 // 2026-09-17 验收新增：孤儿容器与锁泄漏。全库只有 1 个外键、4 个触发器，
 // 引用完整性几乎完全靠应用层，物理删除脚本一旦介入就会留下这类脏数据
