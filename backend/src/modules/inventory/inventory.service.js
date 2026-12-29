@@ -5,11 +5,16 @@ const { filterInboundPurchaseRows, filterContainerInboundSources } = require('..
 const AppError = require('../../utils/AppError')
 const { MOVE_TYPE, MOVE_TYPE_LABEL, writeInventoryLog } = require('../../engine/inventoryEngine')
 const { adjustContainerStock, SOURCE_TYPE } = require('../../engine/containerEngine')
-const { getInventoryDisplayProjectionSql } = require('./inventoryProjection')
+const { getInventoryDisplayProjectionSql, displayAvailableQty } = require('./inventoryProjection')
 const { normalizePagination } = require('../../utils/pagination')
 const { getExpectedStock } = require('../../utils/expectedStock')
 const { beginResourceOperationRequest, completeOperationRequest } = require('../../utils/operationRequest')
 const { assertQtyPrecisionWith } = require('../../utils/qtyPrecision')  // 商品级数量精度开关（迁移 254）
+
+// 写入始终使用库存引擎的当前读。此处仅用于需要多次读取的展示或校验。
+function inventorySnapshot(read) {
+  return require('../../utils/readSnapshot').withReadSnapshot(pool, read)
+}
 
 // ─── 库存查询 ─────────────────────────────────────────────────────────────────
 
@@ -22,64 +27,49 @@ const { assertQtyPrecisionWith } = require('../../utils/qtyPrecision')  // 商�
 async function getStockSnapshotForDisplay({ page=1, pageSize=20, keyword='', warehouseId=null, productIds=null, scopeWarehouseIds=null }) {
   const { page: currentPage, pageSize: ps, offset } = normalizePagination({ page, pageSize })
   const like = `%${keyword}%`
-  const scope = scopeFilter(scopeWarehouseIds, 'dims.warehouse_id')
-  const whFilter = (warehouseId ? 'AND dims.warehouse_id=?' : '') + scope.sql
-  const productCondition = productIds ? 'product_id IN (?)' : ''
-  const dimensionFilter = productCondition ? ' WHERE ' + productCondition : ''
-  const containerFilter = productCondition ? ' AND ' + productCondition : ''
-  const filters = [...(productIds ? [productIds, productIds, productIds] : []), like, like,
-    ...(warehouseId ? [warehouseId] : []), ...scope.params]
+  const scope = scopeFilter(scopeWarehouseIds, 'warehouse_id')
+  const dimension = (productIds ? ' AND product_id IN (?)' : '')
+    + (warehouseId ? ' AND warehouse_id = ?' : '') + scope.sql
+  const params = [...(productIds ? [productIds] : []), ...(warehouseId ? [warehouseId] : []), ...scope.params]
+  const filters = [...params, ...params, like, like]
 
-  const [rows] = await pool.query(
-    `SELECT COALESCE(s.id, -((dims.product_id * 1000000) + dims.warehouse_id)) AS id,
-            COALESCE(c.quantity, 0) AS quantity, COALESCE(s.reserved, 0) AS reserved,
-            p.id AS product_id, p.code AS product_code, p.name AS product_name, p.unit,
-            p.article_number, p.spec, p.color,
-            w.id AS warehouse_id, w.name AS warehouse_name
-     FROM (
-       SELECT product_id, warehouse_id FROM inventory_stock${dimensionFilter}
-       UNION
-       SELECT product_id, warehouse_id
-       FROM inventory_containers
-       WHERE status = 1 AND deleted_at IS NULL${containerFilter}
-     ) dims
-     LEFT JOIN (
-       SELECT product_id, warehouse_id, SUM(remaining_qty) AS quantity
-       FROM inventory_containers
-       WHERE status = 1 AND deleted_at IS NULL${containerFilter}
+  // 两个来源先分别收紧仓库与商品范围，容器只扫描一次。quantity 只来自 ACTIVE 实物，
+  // 预占和库存行 ID 只来自缓存，缺任一来源时仍保留另一侧有量的维度。
+  const from = `FROM (
+       SELECT product_id, warehouse_id, MAX(stock_id) AS stock_id,
+              SUM(active_qty) AS quantity, SUM(held_qty) AS reserved
+       FROM (
+         SELECT product_id, warehouse_id, id AS stock_id, 0 AS active_qty, reserved AS held_qty
+         FROM inventory_stock WHERE 1=1${dimension}
+         UNION ALL
+         SELECT product_id, warehouse_id, NULL, remaining_qty, 0
+         FROM inventory_containers
+         WHERE status = 1 AND deleted_at IS NULL${dimension}
+       ) facts
        GROUP BY product_id, warehouse_id
-     ) c ON c.product_id = dims.product_id AND c.warehouse_id = dims.warehouse_id
-     LEFT JOIN inventory_stock s ON s.product_id = dims.product_id AND s.warehouse_id = dims.warehouse_id
-     JOIN product_items p ON dims.product_id=p.id AND p.deleted_at IS NULL
-     JOIN inventory_warehouses w ON dims.warehouse_id=w.id AND w.deleted_at IS NULL
-     WHERE (p.code LIKE ? OR p.name LIKE ?) ${whFilter}
-       AND (COALESCE(c.quantity, 0) > 0 OR COALESCE(s.reserved, 0) > 0)
-     ORDER BY p.name ASC, p.id ASC, w.id ASC LIMIT ? OFFSET ?`,
-    [...filters, ps, offset],
-  )
+       HAVING SUM(active_qty) > 0 OR SUM(held_qty) > 0
+     ) dims
+     JOIN product_items p ON dims.product_id = p.id AND p.deleted_at IS NULL
+     JOIN inventory_warehouses w ON dims.warehouse_id = w.id AND w.deleted_at IS NULL
+     WHERE (p.code LIKE ? OR p.name LIKE ?)`
 
-  const [[{total}]] = await pool.query(
-    `SELECT COUNT(*) AS total
-     FROM (
-       SELECT product_id, warehouse_id FROM inventory_stock${dimensionFilter}
-       UNION
-       SELECT product_id, warehouse_id
-       FROM inventory_containers
-       WHERE status = 1 AND deleted_at IS NULL${containerFilter}
-     ) dims
-     JOIN product_items p ON dims.product_id=p.id AND p.deleted_at IS NULL
-     JOIN inventory_warehouses w ON dims.warehouse_id=w.id AND w.deleted_at IS NULL
-     LEFT JOIN (
-       SELECT product_id, warehouse_id, SUM(remaining_qty) AS quantity
-       FROM inventory_containers
-       WHERE status = 1 AND deleted_at IS NULL${containerFilter}
-       GROUP BY product_id, warehouse_id
-     ) c ON c.product_id = dims.product_id AND c.warehouse_id = dims.warehouse_id
-     LEFT JOIN inventory_stock s ON s.product_id = dims.product_id AND s.warehouse_id = dims.warehouse_id
-     WHERE (p.code LIKE ? OR p.name LIKE ?) ${whFilter}
-       AND (COALESCE(c.quantity, 0) > 0 OR COALESCE(s.reserved, 0) > 0)`,
-    filters,
-  )
+  async function readPage(conn) {
+    const [rows] = await conn.query(
+      `SELECT COALESCE(dims.stock_id, -((dims.product_id * 1000000) + dims.warehouse_id)) AS id,
+              dims.quantity, dims.reserved, COUNT(*) OVER() AS total,
+              p.id AS product_id, p.code AS product_code, p.name AS product_name, p.unit,
+              p.article_number, p.spec, p.color,
+              w.id AS warehouse_id, w.name AS warehouse_name
+       ${from}
+       ORDER BY p.name ASC, p.id ASC, w.id ASC LIMIT ? OFFSET ?`,
+      [...filters, ps, offset],
+    )
+    if (rows.length || !offset) return { rows, total: Number(rows[0]?.total ?? 0) }
+    // 末页之外没有窗口行携带总数，仅此时在同一个快照内补查。
+    const [[{ total }]] = await conn.query(`SELECT COUNT(*) AS total ${from}`, filters)
+    return { rows, total: Number(total) }
+  }
+  const { rows, total } = offset ? await inventorySnapshot(readPage) : await readPage(pool)
 
   return {
     list: rows.map(r => {
@@ -89,7 +79,7 @@ async function getStockSnapshotForDisplay({ page=1, pageSize=20, keyword='', war
         id: r.id,
         quantity:  onHand,
         reserved,
-        available: Math.max(0, onHand - reserved),
+        available: displayAvailableQty(onHand, reserved),
         productId: r.product_id, productCode: r.product_code, productName: r.product_name, unit: r.unit,
         articleNumber: r.article_number || null, spec: r.spec || null, color: r.color || null,
         warehouseId: r.warehouse_id, warehouseName: r.warehouse_name,
@@ -109,8 +99,13 @@ async function getStock(params) {
  */
 async function getAvailabilityByProducts({ productIds, scopeWarehouseIds = null, includeExpected = false }) {
   if (!productIds?.length) return []
+  const read = conn => readAvailability(conn, productIds, scopeWarehouseIds, includeExpected)
+  return includeExpected ? inventorySnapshot(read) : read(pool)
+}
+
+async function readAvailability(conn, productIds, scopeWarehouseIds, includeExpected) {
   const scope = scopeFilter(scopeWarehouseIds, 'w.id')
-  const [rows] = await pool.query(
+  const [rows] = await conn.query(
     `SELECT p.id AS product_id, w.id AS warehouse_id, w.name AS warehouse_name,
             COALESCE(c.quantity, 0) AS quantity, COALESCE(s.reserved, 0) AS reserved
      FROM product_items p
@@ -133,7 +128,7 @@ async function getAvailabilityByProducts({ productIds, scopeWarehouseIds = null,
   if (includeExpected && rows.length) {
     const { beijingTodayYmd } = require('../../utils/backendTime')
     const pairs = rows.map(r => ({ productId: r.product_id, warehouseId: r.warehouse_id }))
-    const exp = await getExpectedStock(pool, pairs)
+    const exp = await getExpectedStock(conn, pairs)
     expByPair = exp.byPair
     boundByPair = exp.boundByPair
     for (const item of exp.items) {
@@ -148,16 +143,16 @@ async function getAvailabilityByProducts({ productIds, scopeWarehouseIds = null,
     }
   }
 
-  const r2 = n => Math.round(Number(n) * 100) / 100
+  const { roundQty } = require('../../utils/unitConversion')
   return rows.map(r => {
     const key = `${Number(r.product_id)}:${Number(r.warehouse_id)}`
     const quantity = Number(r.quantity)
     const reserved = Number(r.reserved)
     const expected = includeExpected ? (expByPair.get(key) ?? 0) : 0
     const boundExpected = includeExpected ? (boundByPair.get(key) ?? 0) : 0
-    const physicalReserved = Math.max(0, r2(reserved - boundExpected))
-    const physicalAvailable = Math.max(0, r2(quantity - physicalReserved))
-    const expectedAvailable = includeExpected ? Math.max(0, r2(expected - boundExpected)) : 0
+    const physicalReserved = Math.max(0, roundQty(reserved - boundExpected))
+    const physicalAvailable = Math.max(0, roundQty(quantity - physicalReserved))
+    const expectedAvailable = includeExpected ? Math.max(0, roundQty(expected - boundExpected)) : 0
     return {
       productId: r.product_id,
       warehouseId: r.warehouse_id,
@@ -169,7 +164,7 @@ async function getAvailabilityByProducts({ productIds, scopeWarehouseIds = null,
       physicalAvailable,
       expectedAvailable,
       earliestExpectedDate: earliestExpectedByPair.get(key) ?? null,
-      available: Math.max(0, r2(quantity + expected - reserved)),
+      available: Math.max(0, roundQty(quantity + expected - reserved)),
     }
   })
 }
@@ -340,10 +335,16 @@ async function changeStock({ type, productId, warehouseId, supplierId, quantity,
 // ─── 库存总览（含分类路径、汇总统计、分页） ───────────────────────────────────
 
 async function getOverview({ page=1, pageSize=20, keyword='', warehouseId=null, categoryId=null, scopeWarehouseIds=null }) {
-  const { page: currentPage, pageSize: ps, offset } = normalizePagination({ page, pageSize })
+  const pagination = normalizePagination({ page, pageSize })
+  return inventorySnapshot(conn => readOverview(conn, pagination, { keyword, warehouseId, categoryId, scopeWarehouseIds }))
+}
+
+async function readOverview(conn, { page: currentPage, pageSize: ps, offset }, { keyword, warehouseId, categoryId, scopeWarehouseIds }) {
+  const { roundQty } = require('../../utils/unitConversion')
+  const { getTransferInByPairs } = require('../../utils/supplyDemandProjection')
   const inventoryDisplayProjectionSql = getInventoryDisplayProjectionSql()
   // 1. 加载所有分类，用于路径重建和后代展开
-  const [catRows] = await pool.query(
+  const [catRows] = await conn.query(
     'SELECT id, name, parent_id, path FROM product_categories',
   )
   const catMap = Object.fromEntries(catRows.map(c => [c.id, c]))
@@ -352,7 +353,9 @@ async function getOverview({ page=1, pageSize=20, keyword='', warehouseId=null, 
     if (!catId || !catMap[catId]) return ''
     const parts = []
     let cur = catMap[catId]
-    while (cur) {
+    const visited = new Set()
+    while (cur && !visited.has(cur.id)) {
+      visited.add(cur.id)
       parts.unshift(cur.name)
       cur = cur.parent_id ? catMap[cur.parent_id] : null
     }
@@ -392,8 +395,9 @@ async function getOverview({ page=1, pageSize=20, keyword='', warehouseId=null, 
   baseParams.push(...scope.params)
 
   // 4. 汇总统计（基于当前筛选条件，含仓库过滤）
-  const [[statsRow]] = await pool.query(
+  const [[statsRow]] = await conn.query(
     `SELECT
+       COUNT(*) AS total,
        COUNT(DISTINCT ip.product_id)     AS total_skus,
        COALESCE(SUM(ip.quantity), 0)     AS total_on_hand,
        COALESCE(SUM(ip.reserved), 0)     AS total_reserved
@@ -407,7 +411,7 @@ async function getOverview({ page=1, pageSize=20, keyword='', warehouseId=null, 
   // 分单位统计来自同一条只读 SQL，不能由多批明细拼成一个假定同步的全局数量。
   // CAST AS BINARY 保留单位的精确身份，不按数据库默认不区分大小写的排序规则合并别名。
   // 首批携带全局统计，续批由现有 collectAllRecords 保留首批字段，避免重复聚合。
-  const unitRows = currentPage === 1 ? (await pool.query(
+  const unitRows = currentPage === 1 ? (await conn.query(
     `SELECT MIN(p.unit) AS quantity_unit, COUNT(*) AS matched_rows,
        COALESCE(SUM(ip.quantity), 0) AS total_on_hand,
        COALESCE(SUM(ip.reserved), 0) AS total_reserved
@@ -420,11 +424,11 @@ async function getOverview({ page=1, pageSize=20, keyword='', warehouseId=null, 
   ))[0] : null
 
   // 5. 分页列表
-  const [rows] = await pool.query(
+  const [rows] = await conn.query(
     `SELECT
        -((ip.product_id * 1000000) + ip.warehouse_id) AS id,
        ip.quantity, ip.reserved,
-       NULL AS updated_at,
+       ip.updated_at,
        p.id AS product_id, p.code AS product_code, p.name AS product_name,
        p.unit, p.category_id, p.article_number, p.spec, p.color,
        w.id AS warehouse_id, w.name AS warehouse_name
@@ -436,23 +440,11 @@ async function getOverview({ page=1, pageSize=20, keyword='', warehouseId=null, 
     [...baseParams, ps, offset],
   )
 
-  // 6. 总条数
-  const [[{ total }]] = await pool.query(
-    `SELECT COUNT(*) AS total FROM ${inventoryDisplayProjectionSql} ip
-     JOIN product_items p ON ip.product_id = p.id
-     JOIN inventory_warehouses w ON ip.warehouse_id = w.id AND w.deleted_at IS NULL
-     WHERE ${where}`,
-    baseParams,
-  )
-
+  // 只读取当前页需要的供给，和在库、预占共用一个时点。
   const pairs = rows.map(r => ({ productId: Number(r.product_id), warehouseId: Number(r.warehouse_id) }))
-  const [expected, extraSupply] = pairs.length
-    ? await Promise.all([
-      getExpectedStock(pool, pairs, { includePendingApproval: true }),
-      require('../../utils/supplyDemandProjection').getExtraSupplyDemandByPairs(pool, pairs),
-    ])
-    : [{ byPair: new Map() }, { transferInByPair: new Map() }]
-
+  const expected = pairs.length ? await getExpectedStock(conn, pairs, { includePendingApproval: true }) : null
+  const transferInByPair = pairs.length ? await getTransferInByPairs(conn, pairs) : null
+  const total = Number(statsRow.total)
   const totalOnHand   = Number(statsRow.total_on_hand)
   const totalReserved = Number(statsRow.total_reserved)
 
@@ -461,7 +453,7 @@ async function getOverview({ page=1, pageSize=20, keyword='', warehouseId=null, 
       totalSkus:      Number(statsRow.total_skus),
       totalOnHand,
       totalReserved,
-      totalAvailable: Math.max(0, totalOnHand - totalReserved),
+      totalAvailable: displayAvailableQty(totalOnHand, totalReserved),
       ...(unitRows ? { quantitiesByUnit: {
         complete: true,
         matchedRows: unitRows.reduce((sum, row) => sum + Number(row.matched_rows), 0),
@@ -477,14 +469,14 @@ async function getOverview({ page=1, pageSize=20, keyword='', warehouseId=null, 
       const reserved = Number(r.reserved)
       const dimKey = `${Number(r.product_id)}:${Number(r.warehouse_id)}`
       const poInTransit = Number(expected.byPair.get(dimKey) || 0)
-      const transferInTransit = Number(extraSupply.transferInByPair.get(dimKey) || 0)
+      const transferInTransit = Number(transferInByPair.get(dimKey) || 0)
       return {
         id:           r.id,
         productId:    r.product_id,
         productCode:  r.product_code,
         productName:  r.product_name,
         unit:         r.unit,
-        inTransitQty: Math.round((poInTransit + transferInTransit) * 100) / 100,
+        inTransitQty: roundQty(poInTransit + transferInTransit),
         poInTransitQty: poInTransit,
         transferInTransitQty: transferInTransit,
         articleNumber: r.article_number || null,
@@ -496,7 +488,7 @@ async function getOverview({ page=1, pageSize=20, keyword='', warehouseId=null, 
         warehouseName: r.warehouse_name,
         onHand,
         reserved,
-        available:    Math.max(0, onHand - reserved),
+        available:    displayAvailableQty(onHand, reserved),
         updatedAt:    r.updated_at,
       }
     }),
@@ -865,6 +857,16 @@ async function traceByProductId(productId, {
  * 纯只读。scopeWarehouseIds 语义同 scopeFilter（null=不限仓）。
  */
 async function findStockDrift({ productId = null, warehouseId = null, scopeWarehouseIds = null } = {}) {
+  return inventorySnapshot(conn => readStockDrift(conn, { productId, warehouseId, scopeWarehouseIds }))
+}
+
+async function readStockDrift(conn, { productId, warehouseId, scopeWarehouseIds }) {
+  const { productCents } = require('../../utils/cashMoney')
+  // 差额可能为负。绝对值按数量与成本价相乘到分，再恢复方向。
+  const valueOf = (qty, price) => {
+    const cents = productCents(Math.abs(qty), Math.abs(price))
+    return Number((qty < 0) !== (price < 0) ? -cents : cents) / 100
+  }
   const [scC, scS] = [scopeFilter(scopeWarehouseIds, 'c.warehouse_id'), scopeFilter(scopeWarehouseIds, 's.warehouse_id')]
   const condC = ['c.status = 1', 'c.deleted_at IS NULL']
   const paramsC = []
@@ -872,7 +874,7 @@ async function findStockDrift({ productId = null, warehouseId = null, scopeWareh
   if (warehouseId) { condC.push('c.warehouse_id = ?'); paramsC.push(warehouseId) }
 
   // 容器主视角：有 ACTIVE 容器的商品×仓（含缓存为 0 或缺失的）
-  const [cRows] = await pool.query(
+  const [cRows] = await conn.query(
     `SELECT c.product_id AS productId, c.warehouse_id AS warehouseId, MAX(w.name) AS warehouseName,
             SUM(c.remaining_qty) AS containerQty,
             COALESCE(s.quantity, 0) AS cacheQty
@@ -884,24 +886,22 @@ async function findStockDrift({ productId = null, warehouseId = null, scopeWareh
     [...paramsC, ...scC.params],
   )
 
-  // 缓存主视角补查：缓存有量但无容器（LEFT JOIN 不到的行，仅此方向会漏）
-  const condS = ['s.quantity > 0.0001']
+  // 缓存主视角补查：无 ACTIVE 容器的非零缓存，负数同样核对。零总量的 ACTIVE 行由主查询覆盖。
+  const condS = ['s.quantity <> 0']
   const paramsS = []
   if (productId) { condS.push('s.product_id = ?'); paramsS.push(productId) }
   if (warehouseId) { condS.push('s.warehouse_id = ?'); paramsS.push(warehouseId) }
 
-  const [sRows] = await pool.query(
+  const [sRows] = await conn.query(
     `SELECT s.product_id AS productId, s.warehouse_id AS warehouseId, w.name AS warehouseName, s.quantity AS cacheQty
      FROM inventory_stock s
      LEFT JOIN inventory_warehouses w ON w.id = s.warehouse_id
-     LEFT JOIN (
-       SELECT product_id, warehouse_id, SUM(remaining_qty) AS sq
-       FROM inventory_containers
-       WHERE status = 1 AND deleted_at IS NULL
-       GROUP BY product_id, warehouse_id
-     ) x ON x.product_id = s.product_id AND x.warehouse_id = s.warehouse_id
      WHERE ${condS.join(' AND ')}${scS.sql}
-       AND (x.sq IS NULL OR x.sq = 0)`,
+       AND NOT EXISTS (
+         SELECT 1 FROM inventory_containers c
+         WHERE c.product_id = s.product_id AND c.warehouse_id = s.warehouse_id
+           AND c.status = 1 AND c.deleted_at IS NULL
+       )`,
     [...paramsS, ...scS.params],
   )
 
@@ -922,13 +922,13 @@ async function findStockDrift({ productId = null, warehouseId = null, scopeWareh
 
   // 产品信息与单位成本（批量取，避免 N+1）
   if (list.length) {
-    const [pRows] = await pool.query(
+    const [pRows] = await conn.query(
       `SELECT id, code, name, unit, article_number, spec, color, COALESCE(NULLIF(avg_cost,0), NULLIF(cost_price,0), 0) AS unit_cost,
          CASE WHEN NULLIF(avg_cost,0) IS NOT NULL THEN 'avg_cost'
               WHEN NULLIF(cost_price,0) IS NOT NULL THEN 'cost_price'
               ELSE 'zero_fallback' END AS unit_cost_source
        FROM product_items WHERE id IN (?) AND deleted_at IS NULL`,
-      [list.map(r => r.productId)],
+      [[...new Set(list.map(r => r.productId))]],
     )
     const pmap = new Map(pRows.map(r => [Number(r.id), r]))
     list = list.map(row => {
@@ -952,9 +952,9 @@ async function findStockDrift({ productId = null, warehouseId = null, scopeWareh
         cacheQty,
         containerQty,
         diffQty: row.diffQty,
-        cacheValue: Math.round(cacheQty * unitCost * 100) / 100,
-        containerValue: Math.round(containerQty * unitCost * 100) / 100,
-        diffValue: Math.round(row.diffQty * unitCost * 100) / 100,
+        cacheValue: valueOf(cacheQty, unitCost),
+        containerValue: valueOf(containerQty, unitCost),
+        diffValue: valueOf(row.diffQty, unitCost),
         drifted: row.drifted,
         note: row.note,
       }

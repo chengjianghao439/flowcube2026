@@ -3,40 +3,7 @@
 const assert = require('node:assert/strict')
 const { randomRef } = require('./smokeTestKit')
 
-// 只包本次借出的读连接。第一次指定的 SELECT 已取回后，另一个请求提交真实变更。
-// 不用延时猜测读写顺序，不改 SQL、返回值、事务或底层的连接对象。
-async function interleave(match, read, write) {
-  const { pool } = require('../../backend/src/config/db')
-  const original = pool.getConnection
-  let fired = false
-  pool.getConnection = async function (...args) {
-    const conn = await original.apply(pool, args)
-    if (fired) return conn
-    return new Proxy(conn, {
-      get(target, key) {
-        if (key !== 'query') {
-          const value = target[key]
-          return typeof value === 'function' ? value.bind(target) : value
-        }
-        return async (sql, ...params) => {
-          const result = await target.query(sql, ...params)
-          if (!fired && match.test(sql)) {
-            fired = true
-            await write()
-          }
-          return result
-        }
-      },
-    })
-  }
-  try {
-    const result = await read()
-    assert.ok(fired, '必须实际交错执行两个请求')
-    return result
-  } finally {
-    pool.getConnection = original
-  }
-}
+const { interleave } = require('./interleaved-read')
 
 async function checkFinanceSnapshot({ http }, log, token, accountId) {
   log.section('资金看板与账龄使用同一请求内的真实数据库快照')

@@ -192,6 +192,7 @@ async function main() {
         conn.release()
       }
     }
+    await require('./helpers/inventory-snapshot').checkInventorySnapshot(ctx)
     const risk1 = await dashboard.getLowStock(10, [warehouse.id], {
       page: 1,
       pageSize: 10,

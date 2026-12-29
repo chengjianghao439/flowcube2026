@@ -1,3 +1,5 @@
+const { roundQty } = require('../../utils/unitConversion')
+
 /**
  * 展示 / 统计 projection：
  * - quantity / reserved 都直接读 inventory_stock 缓存表
@@ -13,9 +15,13 @@
  *   （那些走 containerEngine.getStockProjection() 的实时容器聚合 + FOR UPDATE 行锁）
  */
 
+function displayAvailableQty(onHand, reserved) {
+  return Math.max(0, roundQty(onHand - reserved))
+}
+
 function getInventoryDisplayProjectionSql() {
   return `(
-    SELECT product_id, warehouse_id, quantity, reserved
+    SELECT product_id, warehouse_id, quantity, reserved, updated_at
     FROM inventory_stock
   )`
 }
@@ -32,6 +38,7 @@ function getProductInventoryProjectionSql() {
 }
 
 module.exports = {
+  displayAvailableQty,
   getInventoryDisplayProjectionSql,
   getProductInventoryProjectionSql,
 }

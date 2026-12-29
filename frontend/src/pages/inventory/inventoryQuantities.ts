@@ -1,3 +1,4 @@
+import { hasQuantityPrecision } from '@/lib/qtyStep'
 import type { InventoryOverviewResult } from '@/types/inventory'
 
 export type InventoryQuantityField = 'onHand' | 'reserved' | 'available'
@@ -21,11 +22,10 @@ export function summarizeInventoryQuantities(result?: InventoryOverviewResult): 
     if (!row || typeof row !== 'object') return { state: 'unknown_quantity', groups: [] }
     if (typeof row.unit !== 'string' || !row.unit.trim()) return { state: 'unknown_unit', groups: [] }
     if (groups.has(row.unit)) return { state: 'summary_unavailable', groups: [] }
-    if (![row.onHand, row.reserved].every(value => typeof value === 'number' && Number.isFinite(value))) return { state: 'unknown_quantity', groups: [] }
+    if (![row.onHand, row.reserved].every(value => typeof value === 'number' && value >= 0 && hasQuantityPrecision(value))) return { state: 'unknown_quantity', groups: [] }
     const onHand = Math.round(row.onHand * 100), reserved = Math.round(row.reserved * 100)
-    const next = { onHand, reserved }
-    if (![onHand, reserved, next.onHand, next.reserved, next.onHand - next.reserved].every(Number.isSafeInteger)) return { state: 'unknown_quantity', groups: [] }
-    groups.set(row.unit, next)
+    if (![onHand, reserved, onHand - reserved].every(Number.isSafeInteger)) return { state: 'unknown_quantity', groups: [] }
+    groups.set(row.unit, { onHand, reserved })
   }
   return { state: 'ready', groups: [...groups].sort(([a], [b]) => a.localeCompare(b)).map(([unit, values]) => ({
     unit, onHand: values.onHand / 100, reserved: values.reserved / 100,

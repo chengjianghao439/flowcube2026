@@ -655,3 +655,11 @@ confirmContainerReturn仍按既有维度→容器锁序，锁后复核当前容�
 - **期初逐箱差异暴露、漂移全链路拦截与 `6→2` 撤回批准恢复**：`hydrateBatches` 暴露 `changedBoxes`（原箱实盘 ≠ 账面，即使 `+2/-2` 净抵消仍逐箱展示）与 `driftedBoxes`（核实依据内原箱发生变动、拆箱、耗尽或锁定；核实后另行新上架箱体按迁移 335 约定不触碰）；`requestInitBatchApproval`（`2→5`）与 `approveInitBatch`（`5→6`）均前置调用 `findDriftedItemsInTx`，存在漂移即拒绝返回 `409 STOCK_INIT_REVERIFY_REQUIRED`；当 `completeInitBatch` 返回 `409 STOCK_INIT_SNAPSHOT_CHANGED` 后，ERP 调用 `POST /api/import/stock-batches/:id/revoke-approval`（或驳回 `reject` `5→2`）将批次退回 `2` 并将漂移明细状态复位为 `1`（保留未漂移明细状态 `2`）；`verifyInitItem` 对命中漂移的原箱强制校验本轮显式重核标记 `reverified: true`（未重核直接沿用旧实盘数提交返回 `400 STOCK_INIT_DRIFTED_BOX_REVERIFY_REQUIRED`）。
 - **盘点版本与接续**。`getScanItems` 返回商品、库位和已扫箱的 `formalVersion`，覆盖实盘数、现场库位与串位依据。未盘与已确认零盘分开处理。原来没有账面箱的实扫库位也返回版本。按库位替换时，异位已扫箱须以原正式箱行的版本核对 `expectedScanVersion`。没有箱行时，整品已盘零，或 `count_scope_json.locations` 已核对该箱的账面位置，均须传 `zero`。即使另有盘盈或其他位置尚未盘完也保留此依据。未核对的其他位置仍可接续。未改数的箱继承原扫码人，按商品仅改数时保留现场与账面库位证据。
 - **版本冲突和回执**。盘点按商品、按库位提交及期初逐项核实都先验范围与设备仓，再查原键回执。新写入在事务锁内校验 `expectedFormalVersion`。缺版本或空白返回 409 `FORMAL_VERSION_REQUIRED`，过期返回 409 `FORMAL_SCANS_CHANGED`。盘点命中这两类拒绝时回退到写入前的保存点，仅提交失败回执，离线重试者可查询确认。成功回放不重复修改明细。回归见 `npm run smoke:role-segregation-pda` 与 `npm run smoke:inventory-pda-boundary`。
+
+## 库存总览、查现货与对账的读取边界
+
+总览的一次请求共用只读一致性快照。分类、商品仓数、SKU 数、首批按单位统计、明细、采购未上架和调入在途读同一时点。商品仓总数并入原汇总，保留相同筛选和仓库范围。分单位仍用一条按二进制单位分组的 SQL，续批不重复汇总。不同 HTTP 批次可能跨越写入，禁止把多批明细相加当作首批汇总。界面按基本单位分别用在库合计扣预占合计，最低显示零。单行可用量只解释本商品在本仓的净额，最近更新时间取库存记录的更新时点。
+
+总览在途保留待审批及已下单采购、已调出未调入的调拨。销售占库预计供给只计可承诺采购，已绑定数量不能重复扣减。销售分仓的实时在库和预计量共用读取时点。查现货按原仓库范围和商品筛选分别读取 ACTIVE 未删容器及预占来源，数量只汇总容器余量。窗口总数与列表同查，续页越界时在同一快照内补查总数。对账检查没有 ACTIVE 容器的正负非零缓存，差额估值按绝对值精确相乘、半分进位再恢复方向。以上读取均不改变实物、预占、成本或账款。
+
+切换筛选、读取失败和断网时隐藏旧仓库的行与 SKU 计数。同条件刷新标明明细为上次结果。异常统计值显示待核。回归见 `test:confirmed-audit`、`test:security-scan-remediation`、`smoke:dashboard-sales-v2`、`smoke:warehouse-scope`、`smoke:atp` 及前端库存总览用例。原分页、仓权、单位身份与汇总覆盖断言保留，额外断言首批四次和续批三次分类及库存查询（分别减少一次），供给查询另验。

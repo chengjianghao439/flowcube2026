@@ -162,13 +162,16 @@ function listFixture(source) {
     async query(sql, params = []) {
       calls.push({ sql, params })
       assert.match(sql, /^\s*(SELECT|WITH|SHOW)\b/i)
+      if (source.startsWith('inventory/inventory.') && sql.includes('COUNT(*) OVER() AS total')) {
+        return [[{ total: 750, product_id: 1, warehouse_id: 6, quantity: '0.30', reserved: '0.10' }]]
+      }
       if (/LIMIT\s+\?\s+OFFSET\s+\?/i.test(sql)) return [[]]
       if (source === 'portal/portal.controller' && sql.startsWith('SELECT id, name FROM sale_customers')) {
         assert.deepEqual(params, [413])
         return [[{ id: 413, name: '合成客户' }]]
       }
       if (sql.includes('AS quantity_unit')) return [[{ quantity_unit: '件', matched_rows: 750, total_on_hand: 800, total_reserved: 50 }]]
-      if (sql.includes('AS total_on_hand')) return [[{ total_skus: 4, total_on_hand: 800, total_reserved: 50 }]]
+      if (sql.includes('AS total_on_hand')) return [[{ total: 750, total_skus: 4, total_on_hand: 800, total_reserved: 50 }]]
       if (/\bAS\s+total\b/i.test(sql)) return [[{ total: 750 }]]
       return [[]]
     },
@@ -178,6 +181,7 @@ function listFixture(source) {
     [path.join(base, 'config/db.js'), { pool }],
     [path.join(base, 'config/env.js'), { env: { NODE_ENV: 'test' } }],
   ]))
+  require('./helpers/readSnapshotFixture').attachReadSnapshot(pool)
   return { calls, service: read(path.join(base, 'modules', source + '.js')) }
 }
 
