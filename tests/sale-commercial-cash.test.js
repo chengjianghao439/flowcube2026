@@ -27,6 +27,7 @@ function fixture({prior=[],noAR=false,gross='.03',discount='.01',component='.03'
   throw Error('Unexpected SQL '+q)
  }}
  const returnsHelpers = load('modules/returns/returns.helpers.js', {
+    '../payments/payment-balances': require('../backend/src/modules/payments/payment-balances'),
    '../../utils/cashMoney': cash,
    '../../utils/AppError': AppError,
    '../../utils/codeGenerator': {},

@@ -17,9 +17,9 @@ function load(file, deps) {
   } }, { filename })
   return module.exports
 }
-function fixture({ movedMember = false, movedRecord = false, paid = 20, projectionRows, snapshotEmpty = false, currentExists = true, recordType = 1, adjustments = [] } = {}) {
+function fixture({ movedMember = false, movedRecord = false, paid = 20, balance = 100 - paid, projectionRows, snapshotEmpty = false, currentExists = true, recordType = 1, adjustments = [] } = {}) {
   const events = [], updates = [], sqls = [], statementBindings = []
-  const record = { id: 5, type: recordType, order_id: 10, order_no: recordType === 2 ? 'SO10' : 'PO10', total_amount: 100, paid_amount: paid, balance: 100 - paid }
+  const record = { id: 5, type: recordType, order_id: 10, order_no: recordType === 2 ? 'SO10' : 'PO10', total_amount: 100, paid_amount: paid, balance }
   const conn = { query: async (sql, params = []) => {
     sqls.push(sql)
     if (sql.includes('FROM payment_adjustments')) {
@@ -62,6 +62,7 @@ function fixture({ movedMember = false, movedRecord = false, paid = 20, projecti
     '../../utils/codeGenerator': {}, '../../utils/decimalMoney': require('../backend/src/utils/decimalMoney'), '../../constants/settlementType': { SETTLEMENT_TYPE: { MONTHLY: 2 } }, '../../utils/pagination': {},
   })
   const helpers = load('modules/returns/returns.helpers.js', {
+    '../payments/payment-balances': require('../backend/src/modules/payments/payment-balances'),
     '../payments/record-adjustments': require('../backend/src/modules/payments/record-adjustments'),
     '../../utils/AppError': AppError, '../../utils/codeGenerator': {}, '../../utils/cashMoney': require('../backend/src/utils/cashMoney'),
     '../payments/payment-events.service': { PAYMENT_EVENT: {}, record: async actual => { assert.equal(actual, conn); events.push('event') } },
@@ -337,4 +338,44 @@ test('PR explicit headroom opt-in supplies exact RF source; ordinary sale/manual
     await assert.rejects(f.helpers.assertReturnPaymentHeadroom(f.conn, { ...variant, amount: 30 }), e => e.statusCode === 409 && !e.code && !e.data)
   }
   assert.equal(f.updates.length, 0)
+})
+
+test('采购和销售退货在确认与最终冲账分别核对原余额，旧账差额与负实收均不得被自动改写', async () => {
+  for (const item of [input, saleInput]) {
+    for (const fault of [
+      { balance: 80.01 }, { balance: 79.99 }, { paid: -1, balance: 101 }, { paid: 101, balance: 0.01 },
+    ]) {
+      for (const phase of ['confirm', 'locked', 'direct']) {
+        const f = fixture({ ...fault, recordType: item.recordType })
+        const paymentContext = phase === 'locked' ? await f.helpers.lockReturnPaymentRecord(f.conn, item) : null
+        const attempt = phase === 'confirm'
+          ? f.helpers.assertReturnPaymentHeadroom(f.conn, { ...item, allowExcessCredit: true })
+          : f.helpers.adjustPaymentRecordForReturn(f.conn, { ...item, paymentContext })
+        await assert.rejects(attempt, { statusCode: 409, code: 'PAYMENT_BALANCE_REVIEW_REQUIRED' })
+        assert.equal(f.updates.length, 0)
+        assert.ok(!f.events.includes('event'))
+      }
+    }
+    const credit = fixture({
+      recordType: item.recordType, paid: 99.99, balance: 0.01,
+      projectionRows: [{ total_amount: 99, paid_amount: 99.99, balance: 0 }],
+    })
+    const preview = await credit.helpers.assertReturnPaymentHeadroom(credit.conn, { ...item, amount: 1, allowExcessCredit: true })
+    assert.equal(preview.excessCredit, 0.99)
+    const applied = await credit.helpers.adjustPaymentRecordForReturn(credit.conn, { ...item, amount: 1 })
+    assert.deepEqual([applied.newTotal, applied.newBalance, applied.excessPaidAmount, applied.status], [99, 0, 0.99, 3])
+  }
+})
+
+test('确认和实际退货均不得以负冲减额增记原账款', async () => {
+  for (const source of [input, saleInput]) {
+    const f = fixture({ recordType: source.recordType })
+    const negative = { ...source, amount: -0.01, allowExcessCredit: true }
+    await assert.rejects(f.helpers.assertReturnPaymentHeadroom(f.conn, negative),
+      { statusCode: 409, code: 'RETURN_AMOUNT_REVIEW_REQUIRED' })
+    await assert.rejects(f.helpers.adjustPaymentRecordForReturn(f.conn, negative),
+      { statusCode: 409, code: 'RETURN_AMOUNT_REVIEW_REQUIRED' })
+    assert.equal(f.updates.length, 0)
+    assert.ok(!f.events.includes('event'))
+  }
 })

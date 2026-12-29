@@ -3,18 +3,15 @@ const AppError = require('../../utils/AppError')
 const { generateDailyCode } = require('../../utils/codeGenerator')
 const { PAYMENT_EVENT, record: recordPaymentEvent } = require('../payments/payment-events.service')
 const statementSvc = require('../payments/reconciliation-statements.service')
+const { assertNetBalance, hasValidNetBalance } = require('../payments/payment-balances')
 const { getRequestId } = require('../../utils/requestContext')
 
 const genNo = (conn, prefix, table, col) => generateDailyCode(conn, prefix, table, col)
 
-function calcPaymentStatus(totalAmount, paidAmount) {
-  const totalCents = storedCashCents(totalAmount, '原账款总额')
-  const paidCents = storedCashCents(paidAmount, '原账款已收付')
-  const paid = cashNumber(paidCents)
-  const balance = cashNumber(totalCents - paidCents)
-  if (balance <= 0) return { balance, status: 3 }
-  if (paid > 0) return { balance, status: 2 }
-  return { balance, status: 1 }
+function returnAmountCents(amount, label) {
+  const cents = storedCashCents(amount, label)
+  if (cents < 0n) throw new AppError('退货冲减金额不能为负，请核对原单', 409, 'RETURN_AMOUNT_REVIEW_REQUIRED')
+  return cents
 }
 
 async function lockReturnPaymentRecord(conn, { recordType, orderId, orderNo }) {
@@ -86,7 +83,7 @@ async function adjustPaymentRecordForReturn(conn, {
   purchaseCashProjection = null,
   paymentContext = null,
 }) {
-  const returnCents = storedCashCents(amount, '退货实际冲减金额')
+  const returnCents = returnAmountCents(amount, '退货实际冲减金额')
   const locked = paymentContext ?? await lockReturnPaymentRecord(conn, { recordType, orderId, orderNo })
   if (!locked) return null
   const { record, stmtRows } = locked
@@ -102,11 +99,14 @@ async function adjustPaymentRecordForReturn(conn, {
   // 新旧收退货均验证单位一致。折让已经计入净额，只在核对原始预算时加回。
   const { activeAdjustmentCents } = require('../payments/record-adjustments')
   const adjusted = await activeAdjustmentCents(conn, record, Number(recordType), sourcePartyId)
+  // 核销可能在退货确认后变化。在行锁内复核，保留普通销售原有的来源异常提示。
   if (expectedTotal != null) {
     if (totalCents + adjusted !== storedCashCents(expectedTotal, '已发已退预计应收')
-        || balanceCents !== (totalCents > paidCents ? totalCents - paidCents : 0n)) {
+        || !hasValidNetBalance(totalCents, paidCents, balanceCents)) {
       throw new AppError('原账款与冻结执行分预算不一致，请核对', 409, 'SALE_RETURN_NET_BASIS_REQUIRED')
     }
+  } else {
+    assertNetBalance(totalCents, paidCents, balanceCents)
   }
   let nextCashProjection = null
   if (purchaseCashProjection) {
@@ -119,16 +119,16 @@ async function adjustPaymentRecordForReturn(conn, {
     nextCashProjection = purchaseCash.appendReturn(snapshot, record.cash_projection, cashText(totalCents + adjusted), fact)
   }
   const currentTotal = cashNumber(totalCents), currentPaid = cashNumber(paidCents)
-  const newTotal = cashNumber(totalCents - returnCents)
-  if (newTotal < 0) {
+  const nextCents = totalCents - returnCents
+  if (nextCents < 0n) {
     throw new AppError(`退货金额超出原账款总额，无法回冲`, 409)
   }
-  // 业务政策：先退货、后转信用余额（允许自由退款或转预收/预付抵扣后续订单）。
-  // 不再用 409 阻断仓库实物退货执行；已收/已付超出退后净额的部分形成可追溯超收/超付信用余额，
-  // balance 夹断到 0、status=3，超额金额留存在 paid_amount - total_amount 并记入事件明细。
-  const excessCredit = currentPaid > newTotal ? cashNumber(paidCents - (totalCents - returnCents)) : 0
-  const { balance, status } = calcPaymentStatus(newTotal, currentPaid)
-  const clampedBalance = Math.max(0, balance)
+  // 退货可产生溢收或溢付。只保留非负未结余额，差额仍可追溯到实收付和原账款。
+  const newTotal = cashNumber(nextCents)
+  const delta = nextCents - paidCents
+  const clampedBalance = delta > 0n ? cashNumber(delta) : 0
+  const excessCredit = delta < 0n ? cashNumber(-delta) : 0
+  const status = delta <= 0n ? 3 : paidCents > 0n ? 2 : 1
   // 退货冲减后把 confirm_status 打回待确认(0)：金额已变，须由财务重新复核后才能再付款/核销
   await conn.query(
     'UPDATE payment_records SET total_amount=?, balance=?, status=?, confirm_status=0 WHERE id=?',
@@ -169,22 +169,12 @@ async function adjustPaymentRecordForReturn(conn, {
 }
 
 /**
- * 退货确认前的负余额预判（只读，不写、不加锁）。
- *
- * 尽早拦截「已付/已核销金额 > 退货冲减后账款总额」的退货：否则单据要走到执行末端
- * （销售侧最后一箱上架、采购侧出库）才由 adjustPaymentRecordForReturn 抛 409 回滚，
- * 此前的物理动作全部作废、单据卡在中间态。这里在 confirm 阶段先按「计划全额」预判。
- *
- * 定位为「预判提示」而非最终闸门：
- *  - 用非锁定读，不在 confirm 事务里长持 payment_records 锁；
- *  - confirm 通过后若又对该账款登记了付款，末端 adjustPaymentRecordForReturn 的 FOR UPDATE
- *    校验仍会兜底拦截（前置不能替代末端）；
- *  - 销售退货实际按合格量冲减（≤计划量），故按计划全额预判是保守的，可能拦下「若大量质检
- *    不合格其实不会负余额」的单——这与「前置拦截 + 末端兜底」的定位一致，文案用「预计」；
- *  - 账款尚未生成时（如现结应付要到收货上架完成才落库）直接放行，交由末端兜底。
+ * 退货确认前只读核对原账及计划金额。未结算的采购可能尚无应付，沿用原处理。
+ * 销售和采购退货允许冲减后形成可追溯信用余额，其他调用方仍须明确选择。
+ * 计划额不能替代实际质检合格量或出库金额，冲账时在原账款锁内再次核验。
  */
 async function assertReturnPaymentHeadroom(conn, { recordType, orderId = null, orderNo = null, amount, purchaseReturnId = null, saleReturnId = null, allowExcessCredit = false }) {
-  const returnCents = storedCashCents(amount, '退货预计冲减金额')
+  const returnCents = returnAmountCents(amount, '退货预计冲减金额')
   const params = [recordType]
   let where = 'type=?'
   if (orderId) {
@@ -203,11 +193,12 @@ async function assertReturnPaymentHeadroom(conn, { recordType, orderId = null, o
   if (!record) return
   const totalCents = storedCashCents(record.total_amount, '原账款总额')
   const paidCents = storedCashCents(record.paid_amount, '原账款已收付')
-  storedCashCents(record.balance, '原账款余额')
+  const balanceCents = storedCashCents(record.balance, '原账款余额')
+  assertNetBalance(totalCents, paidCents, balanceCents)
   const currentTotal = cashNumber(totalCents)
   const currentPaid = cashNumber(paidCents)
-  const newTotal = cashNumber(totalCents - returnCents)
-  if (newTotal < 0) {
+  const nextCents = totalCents - returnCents
+  if (nextCents < 0n) {
     if (recordType === 2) {
       throw new AppError(
         `预计退货金额 ¥${Number(amount || 0).toFixed(2)} 超出当前已出库应收账款总额 ¥${currentTotal.toFixed(2)}，请核对原销售单发货与历史退货金额`,
@@ -221,10 +212,10 @@ async function assertReturnPaymentHeadroom(conn, { recordType, orderId = null, o
       'PURCHASE_RETURN_EXCEEDS_SETTLED_PAYABLE',
     )
   }
-  if (currentPaid > newTotal) {
+  if (paidCents > nextCents) {
     // 业务政策：先退货后转信用余额（由调用方显式传 allowExcessCredit=true 放行，返回预计超额信用供界面提示）
     if (allowExcessCredit) {
-      return { excessCredit: cashNumber(paidCents - (totalCents - returnCents)) }
+      return { excessCredit: cashNumber(paidCents - nextCents) }
     }
     if (recordType === 1 && Number.isSafeInteger(purchaseReturnId) && purchaseReturnId > 0 && Number.isSafeInteger(orderId) && orderId > 0) {
       const refundSource = { purchaseReturnId, purchaseOrderId: orderId }
@@ -236,7 +227,7 @@ async function assertReturnPaymentHeadroom(conn, { recordType, orderId = null, o
       )
     }
     if (recordType === 2 && Number.isSafeInteger(saleReturnId) && saleReturnId > 0 && Number.isSafeInteger(orderId) && orderId > 0) {
-      const suggestedRefundAmount = cashNumber(paidCents - (totalCents - returnCents))
+      const suggestedRefundAmount = cashNumber(paidCents - nextCents)
       const saleRefundMeta = {
         saleOrderId: orderId,
         saleOrderNo: orderNo || null,

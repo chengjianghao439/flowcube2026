@@ -961,6 +961,15 @@ async function main() {
           const [draft] = await q('SELECT status FROM sale_returns WHERE id=?', [saleReturn.id])
           assert.equal(Number(draft.status), 1)
         } finally { await changeCustomer(fixture.customerId) }
+        await q('UPDATE payment_records SET balance=19.67 WHERE id=?', [ar.id])
+        try {
+          const fault = await confirm().then(() => null, error => error)
+          const [draft] = await q('SELECT status FROM sale_returns WHERE id=?', [saleReturn.id])
+          console.log('销退预检余额差一分', fault?.code || '通过', '退单状态', Number(draft.status))
+          assert.equal(fault?.code, 'PAYMENT_BALANCE_REVIEW_REQUIRED', fault?.message)
+          assert.equal(fault.status, 409)
+          assert.equal(Number(draft.status), 1)
+        } finally { await q('UPDATE payment_records SET balance=19.68 WHERE id=?', [ar.id]) }
         await confirm()
         const returnTask = (await http(`/returns/sale/${saleReturn.id}`, undefined, { method: 'GET' })).task.id
         await http(`/return-tasks/${returnTask}/receive`, { productId, packages: [{ qty: 1 }] }, { pda: true })

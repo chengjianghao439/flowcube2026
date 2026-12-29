@@ -628,9 +628,7 @@ async function confirmSR(id, operator = null, scopeWarehouseIds = null) {
     })
     assertInScope(scopeWarehouseIds, retRow.warehouse_id, '销售退货单')
     const rule = assertStatusAction('saleReturn', 'confirm', retRow.status)
-    // 负余额前置拦截：客户已付/已核销金额 > 退货冲减后应收总额时，不让退货单走到执行末端
-    // （最后一箱上架）才由 adjustPaymentRecordForReturn 抛 409 回滚、卡在中间态。这里按计划
-    // 全额保守预判（实际按合格量冲减，≤计划量）；末端 FOR UPDATE 校验仍兜底。
+    // 按计划额预检原账。实际按质检合格量冲减，超收留作信用余额，最终在锁内复核。
     let ordinaryEstimate=null
     if (retRow.sale_order_id) {
       let plannedAmount=Number(retRow.total_amount||0)

@@ -1453,6 +1453,24 @@ async function scenarioReturnCredit(ctx, log, userId, approverId) {
     log.assert('采购退货核对原供应商，错配时不冲减应付且不推进退货状态',
       conflict?.statusCode === 409 && conflict.code === 'PAYMENT_ADJUSTMENT_REVIEW_REQUIRED'
         && Number(beforeRollback.status) === 2 && Number(beforeRollback.total_amount) === 30, conflict?.code)
+    // 退货已获批后旧账才出现差异，不能在仓库执行时直接覆盖。
+    await conn.beginTransaction()
+    try {
+      const source = await lockPurchaseReturn(conn, await peekPurchaseReturn(conn, purchaseReturnId), null, { cashProof: true })
+      await conn.query('UPDATE payment_records SET balance=0.01 WHERE id=?', [recordId])
+      let rejected
+      try {
+        await syncPurchaseReturnShipped(conn, purchaseReturnId, { operator: actor, lockedPurchaseReturn: source })
+      } catch (error) { rejected = error }
+      const [[after]] = await conn.query(
+        'SELECT pr.status,r.total_amount,r.balance,r.paid_amount FROM purchase_returns pr JOIN payment_records r ON r.type=1 AND r.order_id=pr.purchase_order_id WHERE pr.id=?',
+        [purchaseReturnId],
+      )
+      log.assert('付款 30 元后原应付余额多一分，采购退货不冲账且不推进状态',
+        rejected?.statusCode === 409 && rejected.code === 'PAYMENT_BALANCE_REVIEW_REQUIRED'
+          && +after.status === 2 && +after.total_amount === 30 && +after.paid_amount === 30 && +after.balance === 0.01,
+        '拦截=' + rejected?.code + ' 原账=' + after.total_amount + ' 余额=' + after.balance)
+    } finally { await conn.rollback() }
     await conn.beginTransaction()
     await conn.query('UPDATE purchase_returns SET status=3 WHERE id=? AND status=2', [purchaseReturnId])
     const projected = await adjustPaymentRecordForReturn(conn, {

@@ -392,8 +392,7 @@ async function confirmPR(id, operator = null, scopeWarehouseIds = null) {
     const rule = assertStatusAction('purchaseReturn', 'confirm', retRow.status)
     if (lockedReturn.po) await readPurchaseReturnSources(conn, lockedReturn.po.id)
     await provePurchaseReturnCash(conn,lockedReturn)
-    // 负余额前置拦截：已付供应商金额 > 退货冲减后应付总额时，不让退货单走到出库末端才抛 409
-    // 回滚、卡在中间态。采购退货全额出库，预判额与末端冲减额一致；末端 FOR UPDATE 仍兜底。
+    // 按计划出库额核对原账，允许形成信用余额，最终冲账以出库时锁定的应付为准。
     if (retRow.purchase_order_id) {
       await assertReturnPaymentHeadroom(conn, {
         recordType: 1,
