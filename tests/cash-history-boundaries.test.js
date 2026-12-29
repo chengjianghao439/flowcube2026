@@ -99,6 +99,7 @@ test('customer refund execute denies wrong warehouse before raw stored amount',a
   query:async()=>[[{sale_order_id:1}]],
  }
  const svc=load('modules/refunds/refund-orders.service.js',{
+    '../../utils/dateRange': require('../backend/src/utils/dateRange'),
   '../../utils/readSnapshot': require('../backend/src/utils/readSnapshot'),
   './refund-orders.proof': require('../backend/src/modules/refunds/refund-orders.proof'),
   '../payments/advance-refund-proof': require('../backend/src/modules/payments/advance-refund-proof'),

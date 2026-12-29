@@ -37,6 +37,7 @@ const { PAYMENT_EVENT, record: recordPaymentEvent } = require('../payments/payme
 const statementSvc = require('../payments/reconciliation-statements.service')
 const accountSvc = require('../finance/finance-accounts.service')
 const { withReadSnapshot } = require('../../utils/readSnapshot')
+const { normalizeDateRange } = require('../../utils/dateRange')
 const { normalizePagination } = require('../../utils/pagination')
 const { saleDocumentScopeFilter, assertSaleDocumentInScope } = require('../../utils/saleDocumentScope')
 const { assertNotSelfApproval } = require('../../utils/selfApprove')
@@ -96,13 +97,19 @@ const fmt = r => ({
 
 async function findAll({ page = 1, pageSize = 20, keyword = '', saleOrderNo = '', status = null, startDate = null, endDate = null, scopeWarehouseIds = null } = {}) {
   const { page: currentPage, pageSize: ps, offset } = normalizePagination({ page, pageSize })
+  const hasStatus = status != null && status !== ''
+  if (typeof keyword !== 'string' || typeof saleOrderNo !== 'string'
+    || (hasStatus && ((typeof status !== 'string' && typeof status !== 'number') || !Object.hasOwn(STATUS, status)))) {
+    throw new AppError('请核对退款单号、销售单号和退款状态', 400, 'INVALID_REFUND_FILTER')
+  }
+  const { start, end } = normalizeDateRange(startDate, endDate, 'INVALID_REFUND_DATE_RANGE')
   const conds = ['ro.deleted_at IS NULL']
   const params = []
   if (keyword) { conds.push('(ro.refund_no LIKE ? OR ro.sale_order_no LIKE ? OR ro.customer_name LIKE ?)'); const k = `%${keyword}%`; params.push(k, k, k) }
   if (saleOrderNo) { conds.push('ro.sale_order_no = ?'); params.push(saleOrderNo) }
-  if (status) { conds.push('ro.status = ?'); params.push(Number(status)) }
-  if (startDate) { conds.push('ro.created_at >= ?'); params.push(`${startDate} 00:00:00`) }
-  if (endDate) { conds.push('ro.created_at <= ?'); params.push(`${endDate} 23:59:59.999999`) }
+  if (hasStatus) { conds.push('ro.status = ?'); params.push(Number(status)) }
+  if (start) { conds.push('ro.created_at >= ?'); params.push(`${start} 00:00:00`) }
+  if (end) { conds.push('ro.created_at <= ?'); params.push(`${end} 23:59:59.999999`) }
   // 列表与COUNT均先核关联SO头仓及全部保存明细仓，再分页。
   const scope = saleDocumentScopeFilter(scopeWarehouseIds, 'ro.sale_order_id')
   params.push(...scope.params)

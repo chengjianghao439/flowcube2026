@@ -66,6 +66,7 @@ function fixture({ pending = [], lines = [1, 2], header = 1, replay = false, sta
     return { from: [current], to: action === 'execute' ? 3 : 2 }
   } }
   const refundSvc = load('modules/refunds/refund-orders.service.js', {
+    '../../utils/dateRange': require('../backend/src/utils/dateRange'),
     '../../utils/readSnapshot': require('../backend/src/utils/readSnapshot'),
     './refund-orders.proof': require('../backend/src/modules/refunds/refund-orders.proof'),
     '../payments/advance-refund-proof': require('../backend/src/modules/payments/advance-refund-proof'),
@@ -341,4 +342,16 @@ test('放行列表同一快照读取分页，纯草稿仍核经办人权限，�
   assert.equal(r.list[0].currentTaskId, null)
   assert.deepEqual(f.events, ['repeatable','snapshot','commit','release'])
   assert.ok(!f.queries.some(q => q.sql.includes('approval_instance_tasks')))
+})
+
+test('异常退款过滤条件应在查询之前给出明确错误，避免无效筛选扩大结果', async () => {
+  const f = fixture()
+  for (const input of [{ keyword: ['A'] }, { saleOrderNo: ['SO11'] }, { status: [1] }, { status: '1.0' }, { status: 0 }, { status: NaN }]) {
+    await assert.rejects(f.refundSvc.findAll(input), { statusCode: 400, code: 'INVALID_REFUND_FILTER' })
+  }
+  for (const input of [{ startDate: '2026-02-29' }, { endDate: ['2026-10-01'] }, { startDate: '2026-10-12', endDate: '2026-10-01' }]) {
+    await assert.rejects(f.refundSvc.findAll(input), { statusCode: 400, code: 'INVALID_REFUND_DATE_RANGE' })
+  }
+  assert.deepEqual(f.events, [])
+  assert.deepEqual(f.queries, [])
 })

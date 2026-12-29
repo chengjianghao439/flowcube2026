@@ -8,9 +8,9 @@ async function list(req, res, next) {
     const q = req.query || {}
     const result = await svc.findAll({
       ...require('../../utils/pagination').listPagination(q),
-      keyword: q.keyword || '',
-      saleOrderNo: typeof q.saleOrderNo === 'string' ? q.saleOrderNo : '',
-      status: q.status ? +q.status : null,
+      keyword: q.keyword ?? '',
+      saleOrderNo: q.saleOrderNo ?? '',
+      status: q.status ?? null,
       startDate: q.startDate || null,
       endDate: q.endDate || null,
       scopeWarehouseIds: req.user?.warehouseIds ?? null,

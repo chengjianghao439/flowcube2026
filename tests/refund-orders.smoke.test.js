@@ -143,6 +143,60 @@ async function scenarioRefundExecutes(ctx, log, token) {
   log.assert('重复执行未再次扣款', afterDup.paid === 500, `paid=${afterDup.paid}`)
 }
 
+async function scenarioRefundInput({ http, pool }, log, token) {
+  log.section('退款单号和业务日期严格识别，异常请求不写入')
+  const sale = await seedSaleWithPaid(pool, 100, 80)
+  const account = await http.post('/api/finance/accounts', {
+    token, json: { name: randomRef('退款日期').slice(0, 26), type: 2, openingBalance: 100 },
+  })
+  const accountId = Number(account.data.data.id)
+  const base = '/api/refunds'
+  const create = (refundDate, key = randomRef('RF')) => http.post(base, {
+    token, headers: { 'X-Request-Key': key }, json: { saleOrderId: sale.orderId, amount: 1.02, accountId, refundDate },
+  })
+  const key = randomRef('RF')
+  for (const day of ['2026-02-29', '2026-04-31', '2026-08-01 12:00:00', '20261230', '0000-00-00', '0999-12-31']) {
+    const bad = await create(day, key)
+    log.assert('非法退款日期被拒 ' + day, bad.status === 400 && bad.data?.code === 'VALIDATION_ERROR', 'status=' + bad.status)
+  }
+  const created = await create('2028-02-29', key)
+  const again = await create('2028-02-29', key)
+  const id = created.data?.data?.id
+  if (!id) throw new Error('闰日创建退款单失败')
+  const drafts = await dbQuery(pool, 'SELECT id,DATE_FORMAT(refund_date,"%Y-%m-%d") AS day FROM refund_orders WHERE sale_order_id=?', [sale.orderId])
+  log.assert('纠正到合法闰日后原键重试仅创建一张', again.data?.data?.id === id && drafts.length === 1
+    && Number(drafts[0].id) === id && drafts[0].day === '2028-02-29', 'count=' + drafts.length)
+  const invalid = ['status=unknown', 'status=5', 'status=1&status=2', 'saleOrderNo=A&saleOrderNo=B', 'keyword=A&keyword=B',
+    'startDate=2026-02-29', 'endDate=2026-12-32', 'startDate=2026-08-12&endDate=2026-08-11', 'startDate=2026-10-31&startDate=2026-11-01']
+  for (const query of invalid) {
+    const bad = await http.get(base + '?' + query, { token })
+    log.assert('退款筛选无效时不放宽为全量 ' + query, bad.status === 400 && !bad.data?.data?.list, 'status=' + bad.status)
+  }
+  const match = await http.get(base + '?saleOrderNo=' + encodeURIComponent(sale.orderNo) + '&status=1&startDate=&endDate=', { token })
+  log.assert('按原单和草稿精确过滤，空日期不限制', match.status === 200 && match.data.data.list.length === 1
+    && match.data.data.list[0].id === id && Number(match.data.data.pagination.total) === 1)
+  for (const alias of [id + 'e0', '0x' + id.toString(16), id + '.0', '0' + id, '9007199254740993']) {
+    const bad = await http.get(base + '/' + alias + '?trace=1', { token })
+    log.assert('详情拒绝非规范编号 ' + alias, bad.status === 400 && bad.data?.code === 'INVALID_ID', 'status=' + bad.status)
+  }
+  const post = (suffix, action) => http.post(base + '/' + suffix + '/' + action, { token, headers: { 'X-Request-Key': randomRef('RF') } })
+  const submitted = await post(id + 'e0', 'submit')
+  const draftStatus = await dbQuery(pool, 'SELECT status FROM refund_orders WHERE id=?', [id])
+  log.assert('非规范编号不能确认草稿', submitted.status === 400 && submitted.data?.code === 'INVALID_ID' && Number(draftStatus[0].status) === 1)
+  if (Number(draftStatus[0].status) === 1 && !(await post(id, 'submit')).ok) throw new Error('确认闰日退款单失败')
+  const out = await post(id + '.0', 'execute')
+  const cancel = await post('0' + id, 'cancel')
+  const rows = await dbQuery(pool, 'SELECT status FROM refund_orders WHERE id=?', [id])
+  const tx = await dbQuery(pool, 'SELECT id FROM finance_account_transactions WHERE account_id=? AND biz_id=?', [accountId, id])
+  const entries = await dbQuery(pool, 'SELECT id FROM payment_entries WHERE record_id=?', [sale.paymentRecordId])
+  log.assert('非规范编号不能执行或取消，资金和应收未变',
+    out.status === 400 && cancel.status === 400 && out.data?.code === 'INVALID_ID' && cancel.data?.code === 'INVALID_ID'
+    && Number(rows[0].status) === 2 && !tx.length && !entries.length && (await readPaid(pool, sale.orderId)).paid === 80,
+    'execute=' + out.status + ' cancel=' + cancel.status + ' outgoing=' + tx.length)
+  const valid = await post(id, 'cancel')
+  log.assert('规范编号仍可取消', valid.status === 200)
+}
+
 async function scenarioRefundConfirmation({ pool, http }, log, token) {
   log.section('执行退款须与经办人核对的单据、日期、账户和金额一致')
   const sale = await seedSaleWithPaid(pool, 50, 30)
@@ -605,6 +659,7 @@ async function main() {
     await scenarioIndependentRefunds(ctx, log, token)
     await scenarioRefundSnapshot(ctx, log, token)
     await scenarioRefundConfirmation(ctx, log, token)
+    await scenarioRefundInput(ctx, log, token)
     await scenarioRefundListScope(ctx, log)
   } finally {
     await ctx.pool.query("UPDATE sys_users SET allow_self_approve=0 WHERE username='smoke_admin'").catch(() => {})
