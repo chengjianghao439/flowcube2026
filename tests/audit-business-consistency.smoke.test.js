@@ -26,6 +26,7 @@ test('一致性扫描：状态口径、真实异常与完整计数', async t => 
     await verifyMoneyChecks(t, c)
     await verifyReservationCoverage(t, c)
     await verifyPartyChecks(t, c)
+    await verifyRefundChecks(t, c)
     await c.query("INSERT INTO inbound_tasks(id,task_no,warehouse_id,status,audit_status) VALUES(9001,'TEST-AUDIT-9001',9001,3,0)")
     await c.query("INSERT INTO inbound_task_items(id,task_id,product_id,product_name,ordered_qty,received_qty,putaway_qty) VALUES(9001,9001,9001,'模拟商品',1,1,0)")
     await t.test('待上架且已收未上架，不误报已完成数量缺失', async () => {
@@ -287,6 +288,64 @@ async function seedPartyCases(c) {
   await c.query(`INSERT INTO reconciliation_statement_items(statement_id,record_id,order_no,total_amount) VALUES
     (95101,95101,'A-S1',50),(95102,95106,'M2',50),(95103,95105,'M1',50),(95103,95107,'M3',50),
     (95104,95109,'M5',50),(95104,95108,'M4',50),(95105,95103,'A-P3',50),(95106,95111,'M7',50)`)
+}
+
+async function verifyRefundChecks(t, c) {
+  await t.test('客户退款关联的应收与原销售单必须同时匹配，历史缺应收和取消单原孤儿告警保留', () => withFixture(c, async () => {
+    await seedPartyCases(c)
+    await c.query(`INSERT INTO refund_orders(id,refund_no,sale_order_id,sale_order_no,customer_name,amount,status,payment_record_id) VALUES
+      (96101,'RF1',95101,'A-S1','旧称',1,1,95101),(96102,'RF2',95101,'A-S1','旧称',1,2,95102),
+      (96103,'RF3',95102,'A-S2','旧称',1,3,95102),(96104,'RF4',95101,'A-S1','旧称',1,2,95103),
+      (96105,'RF5',95101,'a-s1','旧称',1,3,95101),(96106,'RF6',95101,'A-S1','旧称',1,3,NULL),
+      (96107,'RF7',95101,'A-S1','旧称',1,4,95999),(96108,'RF8',95101,'A-S1','旧称',1,4,NULL),
+      (96109,'RF9',95101,'A-S1','旧称',1,1,95105),(96110,'RF10',95999,'A-S1','旧称',1,2,95101)`)
+    assert.deepEqual(await checkRows(c, 'refund_source', 96101, 96110), [96102,96103,96104,96105,96106,96107,96109,96110])
+  }))
+
+  await t.test('逐单核对退货退款资金和负分录，分组不相乘，同编号预收支出单独核实', () => withFixture(c, async () => {
+    await seedPartyCases(c)
+    const ids = Array.from({ length: 14 }, (_, n) => 96201 + n)
+    await c.query(`INSERT INTO refund_orders
+      (id,refund_no,sale_order_id,sale_order_no,customer_name,amount,status,payment_record_id,account_id,refund_date) VALUES ?`,
+    [ids.map(id => [id,'RF' + id,95101,'A-S1','往来',id === 96213 ? 1.001 : 10.01,
+      [96210,96211,96212].includes(id) ? 2 : 3,95101,96201,'2026-08-05'])])
+    await c.query("INSERT INTO finance_accounts(id,code,name) VALUES(96201,'ZA-1','核账甲'),(96202,'ZA-2','核账乙')")
+    await c.query(`INSERT INTO finance_account_transactions
+      (account_id,direction,amount,biz_type,biz_id,biz_no,balance_after,happened_at)
+      SELECT IF(id=96203,96202,96201),IF(id=96204,1,2),amount+IF(id=96205,0.0001,0),5,id,refund_no,0,
+        IF(id=96206,'2026-08-06','2026-08-05')
+      FROM refund_orders WHERE id BETWEEN 96201 AND 96214 AND id NOT IN (96202,96210)`)
+    await c.query(`INSERT INTO finance_account_transactions
+      (account_id,direction,amount,biz_type,biz_id,biz_no,balance_after,happened_at) VALUES
+      (96201,2,10.01,5,96201,'AR-1-RF',0,'2026-08-05'),(96201,2,10.01,5,96214,'RF96214',0,'2026-08-05')`)
+    await c.query(`INSERT INTO payment_entries(record_id,amount,payment_date,method,remark)
+      SELECT IF(id=96207,95102,95101),IF(id=96208,amount,-amount),'2026-08-05','refund',CONCAT('退货退款 ',refund_no)
+      FROM refund_orders WHERE id BETWEEN 96201 AND 96214 AND id NOT IN (96209,96210,96211)`)
+    await c.query(`INSERT INTO payment_entries(record_id,amount,payment_date,method,remark)
+      VALUES(95101,-10.01,'2026-08-05','refund','退货退款 RF96214')`)
+    const [rows] = await c.query(checks.find(row => row.id === 'refund_cash_projection').sql)
+    const byId = new Map(rows.map(row => [Number(row.id), row]))
+    assert.deepEqual([...byId.keys()].filter(id => ids.includes(id)).sort((a,b) => a-b), ids.filter(id => ![96201,96210].includes(id)))
+    assert.equal(Number(byId.get(96214).fund_count), 2)
+    assert.equal(Number(byId.get(96214).entry_count), 2)
+    assert.equal(Number(byId.get(96205).fund_amount), 10.0101)
+  }))
+
+  await t.test('同销售单草稿与已确认合计按分比较，已执行及已取消不再占用在途金额，逐笔识别非分金额', () => withFixture(c, async () => {
+    await seedPartyCases(c)
+    await c.query('UPDATE payment_records SET paid_amount=10.01,balance=39.99 WHERE id=95101')
+    await c.query(`INSERT INTO refund_orders(id,refund_no,sale_order_id,sale_order_no,customer_name,amount,status,payment_record_id) VALUES
+      (96301,'F1',95101,'A-S1','往来',10,1,95101),(96302,'F2',95101,'A-S1','往来',0.01,2,95101),
+      (96303,'F3',95101,'A-S1','往来',10,3,95101),(96304,'F4',95101,'A-S1','往来',10,4,95101)`)
+    const check = () => checkRows(c, 'refund_pending_capacity', 95101, 95101)
+    assert.deepEqual(await check(), [])
+    await c.query('UPDATE refund_orders SET amount=0.02 WHERE id=96302')
+    assert.deepEqual(await check(), [95101])
+    await c.query('UPDATE refund_orders SET amount=IF(id=96301,0.004,0.006) WHERE id IN (96301,96302)')
+    assert.deepEqual(await check(), [95101])
+    await c.query('UPDATE refund_orders SET amount=IF(id=96301,-0.01,0.01) WHERE id IN (96301,96302)')
+    assert.deepEqual(await check(), [95101])
+  }))
 }
 
 async function verifyMoneyChecks(t, c) {

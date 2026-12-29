@@ -176,8 +176,38 @@ add('purchase_return_source', purchaseReturnSource)
 add('return_quantities', `SELECT id,task_id,received_qty,checked_qty,rejected_qty,putaway_qty FROM return_task_items
   WHERE received_qty<0 OR checked_qty<0 OR rejected_qty<0 OR putaway_qty<0 OR checked_qty>received_qty+0.0001
     OR rejected_qty>checked_qty+0.0001 OR putaway_qty>checked_qty-rejected_qty+0.0001`)
-add('refund_source', `SELECT r.id,r.payment_record_id FROM refund_orders r LEFT JOIN payment_records p ON p.id=r.payment_record_id
-  WHERE r.payment_record_id IS NOT NULL AND p.id IS NULL`)
+add('refund_source', `SELECT r.id,r.payment_record_id,r.sale_order_id,p.order_id,p.type,p.party_id,s.customer_id
+  FROM refund_orders r LEFT JOIN payment_records p ON p.id=r.payment_record_id
+  LEFT JOIN sale_orders s ON s.id=r.sale_order_id
+  WHERE (r.payment_record_id IS NOT NULL AND p.id IS NULL)
+    OR (r.deleted_at IS NULL AND r.status IN (1,2,3) AND (s.id IS NULL OR s.deleted_at IS NOT NULL OR p.id IS NULL
+      OR p.type<>2 OR NOT (p.order_id<=>s.id) OR NOT (BINARY p.order_no<=>BINARY s.order_no)
+      OR NOT (BINARY r.sale_order_no<=>BINARY s.order_no) OR p.party_id<>s.customer_id OR p.party_id<=0 OR s.customer_id<=0))`)
+// 先分别汇总再关联，重复支出与重复分录相互独立。分录只留方法和原退款单号备注，无法匹配时供复核。
+add('refund_cash_projection', `WITH funds AS (
+    SELECT biz_id,BINARY biz_no refund_key,COUNT(*) n,SUM(amount) amount,
+      MIN(account_id) account_id,MIN(direction) direction,MIN(happened_at) paid_on
+    FROM finance_account_transactions WHERE biz_type=5 GROUP BY biz_id,BINARY biz_no
+  ), entries AS (
+    SELECT BINARY remark entry_key,COUNT(*) n,SUM(amount) amount,MIN(record_id) record_id,
+      COUNT(receipt_id) receipt_count,MIN(payment_date) paid_on
+    FROM payment_entries WHERE method='refund' AND remark LIKE '退货退款 %' GROUP BY BINARY remark
+  )
+  SELECT r.id,r.status,r.amount,r.payment_record_id,r.account_id,COALESCE(f.n,0) fund_count,
+    f.amount fund_amount,COALESCE(e.n,0) entry_count,e.amount entry_amount
+  FROM refund_orders r LEFT JOIN funds f ON f.biz_id=r.id AND f.refund_key=BINARY r.refund_no
+  LEFT JOIN entries e ON e.entry_key=BINARY CONCAT('退货退款 ',r.refund_no)
+  WHERE CASE WHEN r.status=3 AND r.deleted_at IS NULL THEN
+    r.amount<=0 OR MOD(r.amount,0.01)<>0 OR f.n IS NULL OR f.n<>1 OR f.direction<>2
+    OR NOT (f.account_id<=>r.account_id) OR f.amount<>r.amount OR (r.refund_date IS NOT NULL AND r.refund_date<>f.paid_on)
+    OR e.n IS NULL OR e.n<>1 OR e.receipt_count<>0 OR NOT (e.record_id<=>r.payment_record_id)
+    OR e.amount<>-r.amount OR e.paid_on<>f.paid_on
+  ELSE f.n IS NOT NULL OR e.n IS NOT NULL END`, 'review_refund_cash_and_entry')
+add('refund_pending_capacity', `SELECT d.sale_order_id id,d.n pending_count,d.amount pending_amount,d.invalid_count,p.paid_amount
+  FROM (SELECT sale_order_id,COUNT(*) n,SUM(amount) amount,SUM(amount<=0 OR MOD(amount,0.01)<>0) invalid_count
+    FROM refund_orders WHERE status IN (1,2) AND deleted_at IS NULL GROUP BY sale_order_id)d
+  LEFT JOIN payment_records p ON p.type=2 AND p.order_id=d.sale_order_id
+  WHERE d.invalid_count>0 OR p.id IS NULL OR MOD(p.paid_amount,0.01)<>0 OR d.amount>p.paid_amount`)
 add('receipt_arithmetic', `SELECT id,receipt_no,amount,settled_amount,balance,status FROM payment_receipts
   WHERE deleted_at IS NULL AND (balance<>amount-settled_amount OR amount<0 OR settled_amount<0 OR settled_amount>amount
     OR status<>CASE WHEN settled_amount=0 THEN 1 WHEN settled_amount>=amount THEN 3 ELSE 2 END)`)
