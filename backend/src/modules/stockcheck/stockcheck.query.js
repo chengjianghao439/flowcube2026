@@ -1,6 +1,7 @@
 const { pool } = require('../../config/db')
 const AppError = require('../../utils/AppError')
 const { scopeFilter, assertInScope } = require('../../utils/warehouseScope')
+const { withReadSnapshot } = require('../../utils/readSnapshot')
 const { normalizePagination } = require('../../utils/pagination')
 const { roundQty } = require('../../utils/unitConversion')
 const { computeFormalScansVersion, itemVersion, locationVersion, locationGeneration, reviewVersion } = require('./stockcheck.versions')
@@ -18,24 +19,30 @@ function narrowWarehouseScope(scopeWarehouseIds, requestedWarehouseId) {
   return []
 }
 
-async function findAll({ page=1, pageSize=20, keyword='', status=null, warehouseId=null, scopeWarehouseIds=null }) {
-  const { page: currentPage, pageSize: ps, offset } = normalizePagination({ page, pageSize }), like=`%${keyword}%`
-  const hasStatus = status !== null && status !== undefined && status !== '' && Number.isFinite(Number(status))
-  let cond=hasStatus?'AND status=?':''
+async function findAll({ page = 1, pageSize = 20, keyword = '', status = null, warehouseId = null, scopeWarehouseIds = null }) {
+  const { page: currentPage, pageSize: ps, offset } = normalizePagination({ page, pageSize })
+  const hasStatus = status != null && status !== '' && Number.isFinite(Number(status))
   const effectiveScope = narrowWarehouseScope(scopeWarehouseIds, warehouseId)
   const scope = scopeFilter(effectiveScope, 'warehouse_id')
-  const scopeParams = []
-  if (scope.sql) { cond += scope.sql; scopeParams.push(...scope.params) }
-  const base=hasStatus?[like,like,Number(status),...scopeParams]:[like,like,...scopeParams]
-  const extra=[...base,ps,offset]
-  const cntExtra=base
-  const [rows] = await pool.query(`SELECT * FROM inventory_checks WHERE deleted_at IS NULL AND (check_no LIKE ? OR warehouse_name LIKE ?) ${cond} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`,extra)
-  const [[{total}]] = await pool.query(`SELECT COUNT(*) AS total FROM inventory_checks WHERE deleted_at IS NULL AND (check_no LIKE ? OR warehouse_name LIKE ?) ${cond}`,cntExtra)
-  return { list:rows.map(fmt), pagination: { page: currentPage, pageSize: ps, total } }
+  const like = `%${keyword}%`
+  const params = [like, like, ...(hasStatus ? [Number(status)] : []), ...scope.params]
+  const where = `deleted_at IS NULL AND (check_no LIKE ? OR warehouse_name LIKE ?)${hasStatus ? ' AND status=?' : ''}${scope.sql}`
+  return withReadSnapshot(pool, async conn => {
+    const [rows] = await conn.query(
+      `SELECT * FROM inventory_checks WHERE ${where} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`,
+      [...params, ps, offset],
+    )
+    const [[{ total }]] = await conn.query(`SELECT COUNT(*) AS total FROM inventory_checks WHERE ${where}`, params)
+    return { list: rows.map(fmt), pagination: { page: currentPage, pageSize: ps, total } }
+  })
 }
 
 async function findById(id, scopeWarehouseIds = null) {
-  const [rows] = await pool.query('SELECT * FROM inventory_checks WHERE id=? AND deleted_at IS NULL',[id])
+  return withReadSnapshot(pool, conn => readDetail(conn, id, scopeWarehouseIds))
+}
+
+async function readDetail(conn, id, scopeWarehouseIds) {
+  const [rows] = await conn.query('SELECT * FROM inventory_checks WHERE id=? AND deleted_at IS NULL',[id])
   if(!rows[0]) throw new AppError('盘点单不存在',404)
   assertInScope(scopeWarehouseIds, rows[0].warehouse_id, '盘点单')
   const check = fmt(rows[0])
@@ -45,7 +52,7 @@ async function findById(id, scopeWarehouseIds = null) {
     if (error.code !== 'STOCKCHECK_SCOPE_INVALID') throw error
   }
   if (scopeLocationIds.length) {
-    const [locRows] = await pool.query(
+    const [locRows] = await conn.query(
       `SELECT id, code, name FROM warehouse_locations WHERE warehouse_id=? AND id IN (?) AND deleted_at IS NULL ORDER BY code ASC`,
       [rows[0].warehouse_id, scopeLocationIds],
     )
@@ -53,7 +60,7 @@ async function findById(id, scopeWarehouseIds = null) {
   } else {
     check.scopeLocations = []
   }
-  const [items] = await pool.query(
+  const [items] = await conn.query(
     `SELECT ici.*, p.article_number, p.spec, p.color,
             (SELECT COUNT(*) FROM inventory_check_item_containers s WHERE s.check_item_id = ici.id) AS scanned_container_count,
             (SELECT COUNT(*) FROM inventory_check_item_containers s WHERE s.check_item_id = ici.id AND s.location_mismatch = 1) AS mismatch_count
@@ -66,7 +73,7 @@ async function findById(id, scopeWarehouseIds = null) {
     scannedContainerCount: Number(r.scanned_container_count),
     mismatchCount: Number(r.mismatch_count || 0),
   }))
-  const [mismatchRows] = await pool.query(
+  const [mismatchRows] = await conn.query(
     `SELECT s.id, s.check_item_id, s.container_id, s.barcode, s.counted_qty,
             sl.id AS scanned_location_id, el.id AS expected_location_id, s.scanned_by_name, s.created_at,
             ici.product_id, ici.product_code, ici.product_name, ici.unit,
@@ -171,21 +178,7 @@ function formatScan(r) {
 
 /** PDA 扫码盘点作业页：该单明细行 + 各行账面容器数 / 已扫容器数 / 已扫明细（供断点续扫回显） */
 async function getScanItems(id, scopeWarehouseIds = null) {
-  // 锁箱状态、账面统计和逐箱清单必须取自同一时刻。隔离级别仅用于这次只读事务。
-  const conn = await pool.getConnection()
-  let reusable = true
-  try {
-    await conn.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ')
-    await conn.query('START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY')
-    const detail = await readScanItems(conn, id, scopeWarehouseIds)
-    await conn.commit()
-    return detail
-  } catch (error) {
-    try { await conn.rollback() } catch { reusable = false; conn.destroy() }
-    throw error
-  } finally {
-    if (reusable) conn.release()
-  }
+  return withReadSnapshot(pool, conn => readScanItems(conn, id, scopeWarehouseIds))
 }
 
 async function readScanItems(conn, id, scopeWarehouseIds) {

@@ -10,6 +10,7 @@ const { issueFixtureAccessToken, cleanupFixtureSessionFamilies } = require('./he
 const { createSession } = require('../backend/src/modules/pda/pda.sessions.service')
 const { withTransaction } = require('../backend/src/utils/tx')
 const { createContainer, syncStockFromContainers, SOURCE_TYPE } = require('../backend/src/engine/containerEngine')
+const { interleave } = require('./helpers/interleaved-read')
 const stockcheck = require('../backend/src/modules/stockcheck/stockcheck.service')
 
 function ok(response, label) {
@@ -454,6 +455,32 @@ test('盘点同仓双人双机会话、冲突回执、串位、零盘、落账�
   })
 
   const scoped = (mode) => twoLocations(ctx, token, first, warehouse.id, mode)
+  await t.test('列表读到进行中单据后，PDA 同时取消不会把本页总数改为零', async () => {
+    const c = await scoped()
+    const keyword = (await c.detail()).checkNo
+    const list = () => stockcheck.findAll({ status: 1, keyword, scopeWarehouseIds: [warehouse.id] })
+    const before = await interleave(/SELECT \* FROM inventory_checks WHERE deleted_at IS NULL/i, list, async () => {
+      ok(await c.cancel(), '现场取消尚未盘点的任务')
+    })
+    const after = await list()
+    assert.deepEqual([before.list.map(row => row.id), before.pagination.total, after.list, after.pagination.total], [[c.id], 1, [], 0])
+    await c.assertState(3, 3, 7)
+  })
+
+  await t.test('电脑读完明细后现场提交串位，实盘数量、逐箱计数与串位清单须同一时点', async () => {
+    const c = await scoped('manual')
+    const before = await interleave(/FROM inventory_check_items ici\s+JOIN product_items p/i, c.detail, async () => {
+      ok(await c.byLocation(c.b, [c.scan(c.a, 3), c.scan(c.b, 7)]), 'PDA 上报两箱和一个串位')
+    })
+    const after = await c.detail()
+    const summary = view => [view.items[0].actualQty, view.items[0].scannedContainerCount, view.items[0].mismatchCount, view.mismatchRecords.length]
+    assert.deepEqual(summary(before), [null, 0, 0, 0])
+    assert.deepEqual(summary(after), [10, 2, 1, 1])
+    assert.equal(after.mismatchRecords[0].containerId, c.a.box.containerId)
+    ok(await c.cancel(), '取消测试单')
+    await c.assertState(3, 3, 7)
+  })
+
   await t.test('电脑只下发，已提交的实盘不能被电脑、异仓、旧页面或重放的重盘请求清空', async () => {
     const c = await scoped()
     const route = '/items/' + c.line.id + '/refresh'

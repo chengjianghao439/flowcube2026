@@ -67,11 +67,14 @@ test('盘点服务保留四个只读入口，直接复用查询模块', () => {
 test('盘点列表、总数与 PDA 待盘任务均按空范围或指定仓库过滤并绑定参数', async () => {
   for (const scope of [[], [3, 7]]) {
     const calls = []
-    const { api } = offline({ async query(sql, params) {
+    const pool = { async query(sql, params) {
       calls.push({ sql, params })
       return [sql.includes('COUNT(*) AS total') ? [{ total: 0 }] : []]
-    } })
+    } }
+    const snapshot = require('./helpers/readSnapshotFixture').attachReadSnapshot(pool)
+    const { api } = offline(pool)
     await api.findAll({ status: 0, page: 2, pageSize: 5, keyword: 'SC', scopeWarehouseIds: scope })
+    snapshot.assertRead()
     await api.listPendingScanChecks(scope)
     assert.equal(calls.length, 3)
     const [list, count, pending] = calls
@@ -116,12 +119,12 @@ test('盘点详情和扫码明细只读取单头即拒绝空范围和异仓，�
         reads++
         return [scope[0] === 3 ? [] : [{ warehouse_id: 3 }]]
       }
-      const { api } = offline(method === 'getScanItems' ? scanReadPool(query, events) : { query })
+      const { api } = offline(scanReadPool(query, events))
       await assert.rejects(api[method](5, scope), scope[0] === 3
         ? { statusCode: 404 }
         : { statusCode: 403, code: 'WAREHOUSE_SCOPE_DENIED' })
       assert.equal(reads, 1)
-      if (method === 'getScanItems') assert.deepEqual(events, [...scanSnapshot, 'rollback', 'release'])
+      assert.deepEqual(events, [...scanSnapshot, 'rollback', 'release'])
     }
   }
 })
@@ -582,5 +585,22 @@ test('删除两种扫码的回放回滚，真实服务均因连接仍处于事�
   for (const method of scanMethods) {
     const h = harness({ replay: true, scanMutation: mutant })
     await assert.rejects(invoke(h, method), /connection returned with an active transaction/)
+  }
+})
+
+test('盘点列表与详情中途读失败都回滚同一只读事务，不返回半份数据', async () => {
+  for (const method of ['findAll', 'findById']) {
+    const events = []
+    let count = 0
+    const { api } = offline(scanReadPool(async sql => {
+      assert.deepEqual(events, scanSnapshot)
+      assert.match(sql, /^\s*SELECT\b/i)
+      assert.doesNotMatch(sql, /FOR (UPDATE|SHARE)/i)
+      if (++count === 1) return [[{ id: 5, warehouse_id: 3 }]]
+      throw new Error('盘点后续读取失败')
+    }, events))
+    await assert.rejects(method === 'findAll' ? api.findAll({ scopeWarehouseIds: [3] }) : api.findById(5, [3]), /盘点后续读取失败/)
+    assert.equal(count, 2)
+    assert.deepEqual(events, [...scanSnapshot, 'rollback', 'release'])
   }
 })
