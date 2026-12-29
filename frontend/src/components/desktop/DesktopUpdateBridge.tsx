@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { AlertCircle, Download, X } from 'lucide-react'
+import { ScrollableRegion } from '@/components/shared/ScrollableRegion'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { DESKTOP_UPDATE_OPEN_EVENT, getElectronBridge } from '@/lib/platform'
 import { getDirtyTabTitles } from '@/lib/electronUnloadGate'
 import { toast } from '@/lib/toast'
+import { cn } from '@/lib/utils'
 import { useDirtyGuardStore } from '@/store/dirtyGuardStore'
 
 const UPDATE_LABELS: Record<DesktopUpdateState['stage'], string> = {
@@ -87,6 +89,7 @@ export function DesktopUpdateBridge() {
   }, [checkForUpdate])
 
   const { stage, version, current, notes, message, percent } = update
+  const releaseNotes = stage === 'current' ? '' : notes?.trim()
   const downloading = stage === 'downloading' || stage === 'cancelling'
   const noticeKey = `${downloading ? 'downloading' : stage}:${version ?? ''}`
   const showNotice = downloading || stage === 'ready' || (stage === 'error' && update.showNotice)
@@ -150,13 +153,15 @@ export function DesktopUpdateBridge() {
         </aside>
       ))}
       <Dialog open={open} onOpenChange={value => { if (!locked) setOpen(value) }}>
-        <DialogContent hideClose={locked} className="fc-form-dialog fc-update-dialog">
+        <DialogContent
+          hideClose={locked}
+          className={cn('fc-form-dialog fc-update-dialog max-h-[min(32rem,80dvh)]', releaseNotes && 'max-w-3xl')}
+        >
           <DialogHeader description={current ? `当前版本 v${current}${version && version !== current && stage !== 'current' ? ` · 更新版本 v${version}` : ''}` : '检查此客户端的可用更新'}>
             <DialogTitle>桌面更新</DialogTitle>
           </DialogHeader>
-          <div className="fc-form-dialog-body space-y-2">
+          <div className="fc-form-dialog-body flex flex-col gap-3">
             <p role="status" className="text-sm font-medium">{UPDATE_LABELS[stage]}</p>
-            {message && <p className="text-sm text-muted-foreground">{message}</p>}
             {downloading && (
               <div className="flex items-center gap-3">
                 <div role="progressbar" aria-label="下载进度" aria-valuemin={0} aria-valuemax={100} aria-valuenow={percent}
@@ -167,8 +172,16 @@ export function DesktopUpdateBridge() {
                 <span className="shrink-0 text-xs tabular-nums text-muted-foreground">{progressLabel(update)}</span>
               </div>
             )}
-            {notes?.trim() && stage !== 'current' && (
-              <div className="whitespace-pre-wrap break-words rounded-md border bg-muted/20 p-3 text-sm leading-6">{notes.trim()}</div>
+            {/* 新提示从顶部展示，下载进度刷新时保留说明的阅读位置。 */}
+            {(message || releaseNotes) && (
+              <ScrollableRegion
+                key={message}
+                label={releaseNotes ? '更新说明' : '更新提示'}
+                className={cn('min-h-0 space-y-2 wrap-anywhere text-sm', releaseNotes && 'rounded-md border bg-muted/20 p-3')}
+              >
+                {message && <p className="text-muted-foreground">{message}</p>}
+                {releaseNotes && <p className="whitespace-pre-wrap leading-6">{releaseNotes}</p>}
+              </ScrollableRegion>
             )}
           </div>
           <DialogFooter>

@@ -136,6 +136,35 @@ function verifyDesktopFormDensity() {
   console.log(JSON.stringify({ desktopForm: sample }))
 }
 
+function verifyDesktopUpdateDialog(htmlPath) {
+  cli('open', pathToFileURL(htmlPath).href + '?update')
+  cli('wait', 'aside[aria-label="桌面更新提醒"]')
+  cli('find', 'role', 'button', 'click', '--name', '查看更新')
+  cli('wait', '.fc-update-dialog')
+  for (const [width, height] of [[1366, 768], [1024, 600]]) {
+    cli('set', 'viewport', String(width), String(height))
+    settle()
+    const result = evaluate(`(() => {
+      const dialog = document.querySelector('.fc-update-dialog')
+      const body = dialog.querySelector('.fc-form-dialog-body')
+      const notes = dialog.querySelector('[aria-label="更新说明"]')
+      const progress = dialog.querySelector('[role="progressbar"]')
+      const footer = dialog.querySelector('.fc-dialog-footer')
+      const box = dialog.getBoundingClientRect()
+      const top = progress.getBoundingClientRect().top
+      if (notes) notes.scrollTop = notes.scrollHeight
+      return {
+        landscape: box.width >= box.height * 1.3,
+        fits: box.left >= 0 && box.right <= innerWidth && box.top >= 0 && box.bottom <= innerHeight,
+        scrolls: notes?.scrollTop > 0 && notes.tabIndex === 0 && body.scrollHeight <= body.clientHeight,
+        progressFixed: top >= box.top && progress.getBoundingClientRect().top === top,
+        footerVisible: footer.getBoundingClientRect().bottom <= box.bottom,
+      }
+    })()`)
+    assert.deepEqual(result, { landscape: true, fits: true, scrolls: true, progressFixed: true, footerVisible: true }, `桌面更新 ${width} × ${height}`)
+  }
+}
+
 async function captureStates() {
   const actual = {}
   for (const width of [1280, 375]) {
@@ -319,6 +348,7 @@ async function main() {
     cli('wait', '--fn', '!document.getElementById("dialog")')
     console.log(JSON.stringify({ touch, dialogOpenClose: true }))
     verifyReadability(htmlPath)
+    verifyDesktopUpdateDialog(htmlPath)
   } catch (error) {
     if (browserStarted) {
       try { console.error(cli('errors')); console.error(cli('snapshot')) } catch (diagnosticError) { console.error(diagnosticError.message) }
