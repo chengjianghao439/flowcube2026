@@ -607,7 +607,7 @@ test('盘点列表与详情中途读失败都回滚同一只读事务，不返�
 
 test('多箱流水按百分之一单位衔接，先核期末再按每批最多 500 条写入', async () => {
   const { load } = offline({})
-  const { writeStockMovementLogs } = load(local.resolve('../../engine/inventoryEngine'))
+  const { MOVE_TYPE, writeStockMovementLogs } = load(local.resolve('../../engine/inventoryEngine'))
   const calls = []
   const conn = { async query(sql, params) {
     assert.match(sql, /INSERT INTO inventory_logs/)
@@ -620,6 +620,18 @@ test('多箱流水按百分之一单位衔接，先核期末再按每批最多 5
     { containerId: 41, type: 2, quantity: 0.1 }, { containerId: 42, type: 2, quantity: 0.2 },
     { containerId: 43, type: 1, quantity: 0.3 },
   ]
+  const receipt = { ...head, moveType: MOVE_TYPE.RECEIPT_VOID, refType: 'inbound_task', afterQty: 0 }
+  const reverse = [{ containerId: 99, type: 3, quantity: 0.3 }]
+  for (const invalid of [{ ...receipt, refType: 'stockcheck' }, { ...receipt, moveType: 3 }]) {
+    await assert.rejects(writeStockMovementLogs(conn, invalid, reverse), { code: 'INVENTORY_MOVEMENT_MISMATCH' })
+  }
+  await assert.rejects(writeStockMovementLogs(conn, receipt, [{ ...reverse[0], type: 2 }]),
+    { code: 'INVENTORY_MOVEMENT_MISMATCH' })
+  assert.equal(calls.length, 0)
+  await writeStockMovementLogs(conn, receipt, reverse)
+  assert.deepEqual(Array.from(calls[0].params[0], row => [row[1], row[12], row[6], row[5], row[7]]),
+    [[3, 99, 0.3, 0.3, 0]])
+  calls.length = 0
   await writeStockMovementLogs(conn, head, [])
   for (const invalid of [
     changes.slice(0, 1), [{ type: 1, quantity: 0 }], [{ type: 2, quantity: -1 }], [{ type: 3, quantity: 1 }],

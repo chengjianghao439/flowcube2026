@@ -236,6 +236,7 @@
 
 ## 2026-12-04 采购全链路闭环优化（`codex/procurement-loop-optimization`）
 
+- **撤回收货的结存**按整仓同一商品的在库实物逐箱结转。例如另有 5 件，本单已上架 4、2、3 件，撤回流水依次为 14→10→8→5。其他收货单的库存和应付保持不变。待上架箱同样必须逐箱核实，撤回时只作废条码，不扣在库数量。
 - **撤回收货防退货撕裂**：`inbound-tasks.void.js` 在撤回收货前校验关联采购单活跃/已执行采购退货（`status IN (1,2,3)`），若扣除本任务实收后剩余已收小于累计退货量，拒绝撤回并返回 `409 INBOUND_TASK_HAS_PURCHASE_RETURNS`。
 - **待审批(5)采购单退出销售可绑定 ATP**：`expectedStock.js` 默认仅将已批准下单（`status = 2`）纳入销售 ATP 可承诺与绑定集合，避免未审批采购单被销售占库反向锁死审批驳回；采购需求预测（`inventory.procurement.js`）显式传 `includePendingApproval: true` 保留待审批采购单的在途覆盖。
 - **计划转采购单防 0 元与反向释放**：`procurement.service.js` 换供应商同步重算交期，转单自动预填参考单价（同供应商最近有效采购价优先，次选 `cost_price`）、保留供应商包装 `entryUnit` 并记录 `purchase_orders.source_plan_id`（迁移 315）；草稿取消自动释放原计划明细（`2→1`）并重算计划头状态；`purchase.service.confirm` 拦截含 0 元单价明细（`400 PURCHASE_ZERO_PRICE_NOT_ALLOWED`），防止 0 元草稿绕过采购金额审批。

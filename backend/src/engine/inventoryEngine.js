@@ -349,9 +349,12 @@ function movementUnits(qty) {
 async function writeStockMovementLogs(conn, head, changes) {
   let balance = movementUnits(head.beforeQty)
   const expected = movementUnits(head.afterQty)
+  const receiptVoid = head.moveType === MOVE_TYPE.RECEIPT_VOID
+  if (receiptVoid && head.refType !== 'inbound_task') throw movementMismatch()
   const rows = changes.map(({ type, containerId, quantity, remark }) => {
     const units = movementUnits(quantity)
-    if (!units || (type !== 1 && type !== 2)) throw movementMismatch()
+    // 旧账将撤回收货记为类型 3，只有这类冲销可按出库计算。拆分、移位等同类型流水不可混入。
+    if (!units || (receiptVoid ? type !== 3 : type !== 1 && type !== 2)) throw movementMismatch()
     const before = balance
     balance += type === 1 ? units : -units
     if (!Number.isSafeInteger(balance) || balance < 0) throw movementMismatch()

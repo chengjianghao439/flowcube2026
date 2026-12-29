@@ -126,6 +126,25 @@ async function seedStockViaInbound(ctx, token, { product, qtyList, locationId })
   return { poId, taskId, containers }
 }
 
+// 用两个独立采购单验证撤回只能影响本单，且流转要从整仓在库数量开始。
+async function prepareVoidReceipt(ctx, token, product, qtyList) {
+  const { http, pdaHeaders, location } = ctx
+  const task = await seedStockViaInbound(ctx, token, { product, qtyList, locationId: location.id })
+  const base = '/api/inbound-tasks/' + task.taskId
+  const request = () => http.post(base + '/request-void', { token, json: { reason: '合成批次核实' } })
+  assert.equal((await request()).status, 200)
+  for (const { barcode } of task.containers) {
+    const verified = await http.post(base + '/void-verify-container', { token, headers: pdaHeaders(), json: { barcode } })
+    assert.equal(verified.status, 200)
+  }
+  const execute = () => http.post(base + '/void-receipt', { token, headers: pdaHeaders(), json: {} })
+  const logs = async () => (await ctx.pool.query(
+    "SELECT type, container_id, quantity, before_qty, after_qty FROM inventory_logs WHERE ref_type='inbound_task' AND ref_id=? AND move_type=11 ORDER BY id",
+    [task.taskId],
+  ))[0]
+  return { ...task, execute, logs }
+}
+
 async function getStockQty(pool, productId, warehouseId) {
   const [rows] = await pool.query(
     'SELECT quantity FROM inventory_stock WHERE product_id=? AND warehouse_id=?',
@@ -521,6 +540,37 @@ async function run() {
       assert.equal(await getStockQty(pool, prod.id, warehouse.id), 0)
     }
     log.pass('§5 收货两段式全容器逐箱核实撤回通过')
+
+    log.step('撤回收货有偏差缓存时，保留其他采购的库存，逐箱流水始于整仓在库量')
+    {
+      const product = await createTestProduct(pool, 'VQ')
+      const other = await seedStockViaInbound(ctx, token, { product, qtyList: [5], locationId: location.id })
+      const target = await prepareVoidReceipt(ctx, token, product, [4, 2, 3])
+      assert.equal(await getStockQty(pool, product.id, warehouse.id), 14)
+      // 仅在隔离测试库模拟旧缓存漂移，箱内数量仍为 14。业务代码只能由在库条码同步缓存。
+      await pool.query('UPDATE inventory_stock SET quantity=99 WHERE product_id=? AND warehouse_id=?', [product.id, warehouse.id])
+      const done = await target.execute()
+      assert.ok(done.ok, '逐箱核实后应允许撤回 ' + done.status + ' ' + done.data?.code)
+      assert.equal(await getStockQty(pool, product.id, warehouse.id), 5)
+      const [current] = await pool.query(
+        'SELECT id,remaining_qty FROM inventory_containers WHERE product_id=? AND warehouse_id=? AND status=1 AND deleted_at IS NULL',
+        [product.id, warehouse.id],
+      )
+      assert.deepEqual(current.map(c => [+c.id, +c.remaining_qty]), [[+other.containers[0].id, 5]])
+      const [records] = await pool.query(
+        'SELECT order_id,total_amount,paid_amount,balance FROM payment_records WHERE type=1 AND order_id IN (?) ORDER BY order_id',
+        [[other.poId, target.poId]],
+      )
+      assert.deepEqual(records.map(r => [+r.order_id, +r.total_amount, +r.paid_amount, +r.balance]), [
+        [other.poId, 400, 0, 400], [target.poId, 0, 0, 0],
+      ])
+      assert.deepEqual((await target.logs()).map(r => [+r.type, +r.container_id, +r.before_qty, +r.quantity, +r.after_qty]), [
+        [3, +target.containers[0].id, 14, 4, 10],
+        [3, +target.containers[1].id, 10, 2, 8],
+        [3, +target.containers[2].id, 8, 3, 5],
+      ])
+    }
+    log.pass('撤回收货前量、余量、两笔应付与逐箱记录一致')
 
     // ── §6 盘点强制经 PDA 审批（零差异同样不豁免） ──
     log.step('§6 验证盘点零差异仍强制经 PDA 审批（1 → 4 → 5 → 2）')

@@ -2,7 +2,7 @@ const { commitFulfillment } = require('../fulfillment/fulfillment.refresh')
 const { pool } = require('../../config/db')
 const AppError = require('../../utils/AppError')
 const { CONTAINER_STATUS, syncStockFromContainers, lockStockDimension, getStockProjection } = require('../../engine/containerEngine')
-const { MOVE_TYPE, writeInventoryLog } = require('../../engine/inventoryEngine')
+const { MOVE_TYPE, writeStockMovementLogs } = require('../../engine/inventoryEngine')
 const { appendInboundEvent, assertPurchaseOrdersOpen } = require('./inbound-tasks.helpers')
 const { lockStatusRow, compareAndSetStatus } = require('../../utils/statusTransition')
 const { assertInScope, scopeFilter, effectiveWarehouseScope } = require('../../utils/warehouseScope')
@@ -11,6 +11,30 @@ const { recomputePurchasePayable } = require('./inbound-tasks.settle')
 const { findById } = require('./inbound-tasks.query')
 const { voidPendingPrintJobsForContainers } = require('../print-jobs/print-jobs.service')
 const { assertShortReceiptCanReopen } = require('./inbound-tasks.short-receipt')
+
+function voidBoxesChanged() {
+  return new AppError('待撤回库存条码发生变化，请刷新并重新核实', 409, 'INBOUND_VOID_BOXES_CHANGED')
+}
+
+async function assertVoidBoxesVerified(conn, taskId, containers) {
+  // 核对全部待撤回容器（无论未上架 4 还是已上架 1）均已由 PDA 逐箱扫码核实
+  if (containers.length) {
+    const [verifiedRows] = await conn.query(
+      'SELECT container_id FROM inbound_task_void_verifications WHERE task_id = ? FOR SHARE',
+      [taskId],
+    )
+    const verifiedSet = new Set(verifiedRows.map(r => Number(r.container_id)))
+    const unverified = containers.filter(c => !verifiedSet.has(Number(c.id)))
+    if (unverified.length) {
+      const sample = unverified.slice(0, 3).map(c => c.barcode || `#${c.id}`).join('、')
+      throw new AppError(
+        `还有 ${unverified.length} 个收货库存条码未在 PDA 逐箱核实（如 ${sample}），请全部扫码核实后再执行撤回`,
+        409,
+        'INBOUND_VOID_BOXES_UNVERIFIED',
+      )
+    }
+  }
+}
 
 /**
  * 撤回收货：把已收货（含已上架、已完成自动结算）的收货订单整单打回「待收货(1)」，
@@ -187,14 +211,19 @@ async function voidReceipt(taskId, operator, scopeWarehouseIds = null, { pdaWare
     if (uniqueVoidProductIds.length) {
       await conn.query('SELECT id FROM product_items WHERE id IN (?) ORDER BY id FOR UPDATE', [uniqueVoidProductIds])
     }
+    const stockLocks = new Map()
     for (const d of dimRows) {
-      await lockStockDimension(conn, d.product_id, d.warehouse_id)
+      const held = await lockStockDimension(conn, d.product_id, d.warehouse_id)
+      if (Number(d.warehouse_id) === Number(taskRow.warehouse_id)) {
+        stockLocks.set(Number(d.product_id), { ...d, held, changes: [], removedUnits: 0 })
+      }
     }
 
     const [containers] = await conn.query(
-      `SELECT id, product_id, warehouse_id, remaining_qty, initial_qty, status, locked_by_task_id, transfer_order_id
+      `SELECT id, barcode, product_id, warehouse_id, remaining_qty, initial_qty, status, locked_by_task_id, transfer_order_id
        FROM inventory_containers
        WHERE inbound_task_id = ? AND deleted_at IS NULL AND status IN (?, ?, ?)
+       ORDER BY product_id, id
        FOR UPDATE`,
       [taskId, CONTAINER_STATUS.ACTIVE, CONTAINER_STATUS.PENDING_PUTAWAY, CONTAINER_STATUS.EMPTY],
     )
@@ -289,76 +318,65 @@ async function voidReceipt(taskId, operator, scopeWarehouseIds = null, { pdaWare
       )
     }
 
-    // 上架已把预计绑定兑现为现货预占；撤收不得移除这些预占的实物支撑。
-    // 操作员先释放相关销售预占，或准备足够的其它现货后才可撤回。
-    for (const d of dimRows) {
-      const removed = containers.filter(c => Number(c.status) === CONTAINER_STATUS.ACTIVE
-        && Number(c.product_id) === Number(d.product_id) && Number(c.warehouse_id) === Number(d.warehouse_id))
-        .reduce((sum, c) => sum + Number(c.remaining_qty), 0)
-      if (removed <= 0) continue
+    const voidedActiveByProduct = new Map()
+    for (const c of containers) {
+      const d = stockLocks.get(Number(c.product_id))
+      if (!d) throw voidBoxesChanged()
+      if (Number(c.status) !== CONTAINER_STATUS.ACTIVE) continue
+      const units = Math.round(Number(c.remaining_qty) * 100)
+      if (!Number.isSafeInteger(units) || units <= 0) throw voidBoxesChanged()
+      d.removedUnits += units
+      d.changes.push({
+        type: 3, containerId: c.id, quantity: units / 100,
+        remark: `撤回收货 ${taskRow.task_no} 容器#${c.id}`,
+      })
+    }
+
+    // 撤收不得移除销售预占的实物支撑。流水期初也取锁定后的 ACTIVE 合计，库存缓存可能有偏差。
+    for (const d of stockLocks.values()) {
+      if (!d.changes.length) continue
+      voidedActiveByProduct.set(Number(d.product_id), d.removedUnits / 100)
       const projection = await getStockProjection(conn, { productId: d.product_id, warehouseId: d.warehouse_id, lock: true })
       const [[binding]] = await conn.query(
         `SELECT COALESCE(SUM(qty),0) AS qty FROM sale_order_expected_bindings
          WHERE product_id=? AND warehouse_id=? AND released_at IS NULL FOR UPDATE`,
         [d.product_id, d.warehouse_id],
       )
-      const physicalReserved = Math.max(0, projection.reserved - Number(binding.qty))
-      if (projection.quantity - removed + 1e-6 < physicalReserved) {
+      d.beforeQty = projection.quantity
+      const reservedUnits = Math.max(0, Math.round(projection.reserved * 100) - Math.round(Number(binding.qty) * 100))
+      if (Math.round(d.beforeQty * 100) - d.removedUnits < reservedUnits) {
         throw new AppError('已上架库存正在支撑销售预占，请先释放相关销售预占后再撤回收货', 409)
       }
     }
 
-    // 核对全部待撤回容器（无论未上架 4 还是已上架 1）均已由 PDA 逐箱扫码核实
-    if (containers.length) {
-      const [verifiedRows] = await conn.query(
-        'SELECT container_id FROM inbound_task_void_verifications WHERE task_id = ? FOR SHARE',
-        [taskId],
-      )
-      const verifiedSet = new Set(verifiedRows.map(r => Number(r.container_id)))
-      const unverified = containers.filter(c => !verifiedSet.has(Number(c.id)))
-      if (unverified.length) {
-        const sample = unverified.slice(0, 3).map(c => c.barcode || `#${c.id}`).join('、')
-        throw new AppError(
-          `还有 ${unverified.length} 个收货库存条码未在 PDA 逐箱核实（如 ${sample}），请全部扫码核实后再执行撤回`,
-          409,
-          'INBOUND_VOID_BOXES_UNVERIFIED',
-        )
-      }
-    }
+    await assertVoidBoxesVerified(conn, taskId, containers)
 
-    for (const c of containers) {
-      const wasActive = Number(c.status) === CONTAINER_STATUS.ACTIVE
-      let beforeQty = null
-      if (wasActive) {
-        const [[stockRow]] = await conn.query(
-          'SELECT quantity FROM inventory_stock WHERE product_id = ? AND warehouse_id = ?',
-          [c.product_id, c.warehouse_id],
-        )
-        beforeQty = Number(stockRow?.quantity || 0)
-      }
-      await conn.query(
-        `UPDATE inventory_containers SET status = ?, remaining_qty = 0, location_id = NULL WHERE id = ?`,
-        [CONTAINER_STATUS.VOID, c.id],
+    for (let offset = 0; offset < containers.length; offset += 500) {
+      const ids = containers.slice(offset, offset + 500).map(c => c.id)
+      const [updated] = await conn.query(
+        `UPDATE inventory_containers SET status = ?, remaining_qty = 0, location_id = NULL
+          WHERE id IN (?) AND inbound_task_id = ? AND warehouse_id = ? AND deleted_at IS NULL
+            AND status IN (?, ?, ?)`,
+        [CONTAINER_STATUS.VOID, ids, taskId, taskRow.warehouse_id,
+          CONTAINER_STATUS.ACTIVE, CONTAINER_STATUS.PENDING_PUTAWAY, CONTAINER_STATUS.EMPTY],
       )
-      if (wasActive) {
-        const afterQty = await syncStockFromContainers(conn, c.product_id, c.warehouse_id)
-        await writeInventoryLog(conn, {
-          moveType: MOVE_TYPE.RECEIPT_VOID,
-          type: 3,
-          productId: c.product_id,
-          warehouseId: c.warehouse_id,
-          quantity: Number(c.remaining_qty),
-          beforeQty,
-          afterQty,
-          refType: 'inbound_task',
-          refId: taskId,
-          refNo: taskRow.task_no,
-          containerId: c.id,
-          remark: `撤回收货 ${taskRow.task_no} 容器#${c.id}`,
-          operatorId: operator?.userId || null,
-          operatorName: operator?.realName || null,
-        })
-      }
+      if (updated.affectedRows !== ids.length) throw voidBoxesChanged()
+    }
+    for (const d of stockLocks.values()) {
+      if (!d.changes.length) continue
+      const afterQty = await syncStockFromContainers(conn, d.product_id, d.warehouse_id, d.held)
+      await writeStockMovementLogs(conn, {
+        moveType: MOVE_TYPE.RECEIPT_VOID,
+        productId: d.product_id,
+        warehouseId: d.warehouse_id,
+        beforeQty: d.beforeQty,
+        afterQty,
+        refType: 'inbound_task',
+        refId: taskId,
+        refNo: taskRow.task_no,
+        operatorId: operator?.userId || null,
+        operatorName: operator?.realName || null,
+      }, d.changes)
     }
 
     // 容器作废后，终结其**尚未被领取**的打印任务：这些已入队的 PENDING 任务会被打印客户端
@@ -366,31 +384,9 @@ async function voidReceipt(taskId, operator, scopeWarehouseIds = null, { pdaWare
     // 只动 PENDING；PRINTING 不宣称可撤销——标签可能已经出纸，放回可领取只会造成重复打印。
     await voidPendingPrintJobsForContainers(conn, containers.map(c => c.id))
 
-    // 撤回收货作废已上架 ACTIVE 容器后，按本单不含税采购单价反算重校 product_items.avg_cost
-    const voidedActiveByProduct = new Map()
-    // 核对全部待撤回容器（无论未上架 4 还是已上架 1）均已由 PDA 逐箱扫码核实
-    if (containers.length) {
-      const [verifiedRows] = await conn.query(
-        'SELECT container_id FROM inbound_task_void_verifications WHERE task_id = ? FOR SHARE',
-        [taskId],
-      )
-      const verifiedSet = new Set(verifiedRows.map(r => Number(r.container_id)))
-      const unverified = containers.filter(c => !verifiedSet.has(Number(c.id)))
-      if (unverified.length) {
-        const sample = unverified.slice(0, 3).map(c => c.barcode || `#${c.id}`).join('、')
-        throw new AppError(
-          `还有 ${unverified.length} 个收货库存条码未在 PDA 逐箱核实（如 ${sample}），请全部扫码核实后再执行撤回`,
-          409,
-          'INBOUND_VOID_BOXES_UNVERIFIED',
-        )
-      }
-    }
+    await assertVoidBoxesVerified(conn, taskId, containers)
 
-    for (const c of containers) {
-      if (Number(c.status) !== CONTAINER_STATUS.ACTIVE) continue
-      const pid = Number(c.product_id)
-      voidedActiveByProduct.set(pid, (voidedActiveByProduct.get(pid) || 0) + Number(c.remaining_qty || 0))
-    }
+    // 撤回收货作废已上架 ACTIVE 容器后，按本单不含税采购单价反算重校 product_items.avg_cost
     if (voidedActiveByProduct.size) {
       const { calcNetPurchaseUnitCost, recalcAvgCostOnRemoval } = require('../../utils/costBasis')
       const [taskItemPrices] = await conn.query(
