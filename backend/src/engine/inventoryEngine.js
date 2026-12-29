@@ -27,7 +27,7 @@
  */
 
 const AppError = require('../utils/AppError')
-const logger = require('../utils/logger')
+const { lockedReservationCoverage, reservationMismatch } = require('./reservationCoverage')
 const { assertQtyScale } = require('../utils/qtyPrecision')
 const { roundQty } = require('../utils/unitConversion')
 const { physicalStockForOrder } = require('../utils/physicalStock')
@@ -93,29 +93,10 @@ const MIGRATED_GUIDE = {
 async function assertOutboundPhysicalAvailable(conn, { productId,productName,warehouseId,qty,reservationRefType,reservationRefId }) {
   // 预计预占不能借用其它销售的现货份额；未绑定部分才是本单已承诺的现货。
   const projection = await getStockProjection(conn, { productId, warehouseId, lock: true })
-  const before = projection.quantity
-  const reservedBefore = projection.reserved
-  const [bindings] = await conn.query(
-    `SELECT sale_order_id,qty FROM sale_order_expected_bindings
-     WHERE product_id=? AND warehouse_id=? AND released_at IS NULL FOR UPDATE`,
-    [productId, warehouseId],
-  )
-  const boundTotal = bindings.reduce((sum, row) => sum + Number(row.qty), 0)
-  const ownBound = reservationRefType === 'sale_order'
-    ? bindings.filter(row => Number(row.sale_order_id) === Number(reservationRefId)).reduce((sum, row) => sum + Number(row.qty), 0)
-    : 0
-  let ownReserved = 0
-  if (reservationRefType && reservationRefId) {
-    const [[own]] = await conn.query(
-      `SELECT COALESCE(SUM(qty),0) AS qty FROM stock_reservations
-       WHERE ref_type=? AND ref_id=? AND product_id=? AND warehouse_id=? AND status=1 FOR UPDATE`,
-      [reservationRefType, reservationRefId, productId, warehouseId],
-    )
-    ownReserved = Number(own.qty)
-  }
-  const physicalAvailable = physicalStockForOrder({
-    quantity: before, reserved: reservedBefore, bound: boundTotal, ownReserved, ownBound,
+  const coverage = await lockedReservationCoverage(conn, {
+    productId, warehouseId, reserved: projection.reserved, refType: reservationRefType, refId: reservationRefId,
   })
+  const physicalAvailable = physicalStockForOrder({ ...projection, ...coverage })
   if (Number(qty) > physicalAvailable + 1e-6) {
     const msg = reservationRefType === 'purchase_return'
       ? `商品「${productName}」可用现货不足，无法完成采购退货出库`
@@ -123,7 +104,7 @@ async function assertOutboundPhysicalAvailable(conn, { productId,productName,war
     throw new AppError(msg, 409, reservationRefType === 'sale_order' ? 'SALE_OUTBOUND_PHYSICAL_STOCK_INSUFFICIENT' : null)
   }
 
-  return { projection, physicalAvailable }
+  return { projection, physicalAvailable, ownReserved: coverage.ownReserved }
 }
 
 /**
@@ -182,7 +163,7 @@ async function moveStock(conn, {
     assertQtyScale(qty, '出库数量')
     if (!(Number(qty) > 0)) throw new AppError('出库数量必须大于零', 400, 'INVALID_DEDUCTION_QTY')
     const shipQty = roundQty(Number(qty))
-    const { projection } = await assertOutboundPhysicalAvailable(conn, {
+    const { projection, ownReserved } = await assertOutboundPhysicalAvailable(conn, {
       productId, productName, warehouseId, qty: shipQty, reservationRefType, reservationRefId,
     })
     const before = projection.quantity
@@ -222,18 +203,15 @@ async function moveStock(conn, {
     // 无预占的出库或超出本单在册预占的部分只扣实物。缓存跟随本单实际履约量。
     if (reservationRefType && reservationRefId) {
       const fulfilled = await markFulfilled(conn, reservationRefType, reservationRefId, productId, warehouseId, shipQty)
-      if (reservedBefore < fulfilled) {
-        logger.error(
-          '[GUARD] reserved 收敛截断：缓存小于本次核销量',
-          null, { moveType, productId, warehouseId, refNo, shipQty, fulfilled, reserved: reservedBefore },
-          'StockClampGuard',
-        )
+      if (fulfilled !== Math.min(ownReserved, shipQty)) {
+        throw reservationMismatch(productId, warehouseId, 'fulfillment')
       }
       if (fulfilled > 0) {
-        await conn.query(
-          'UPDATE inventory_stock SET reserved=GREATEST(0, reserved-?) WHERE product_id=? AND warehouse_id=?',
-          [fulfilled, productId, warehouseId],
+        const [result] = await conn.query(
+          'UPDATE inventory_stock SET reserved=reserved-? WHERE product_id=? AND warehouse_id=? AND reserved=? AND reserved>=?',
+          [fulfilled, productId, warehouseId, reservedBefore, fulfilled],
         )
+        if (result.affectedRows !== 1) throw reservationMismatch(productId, warehouseId, 'deduction')
       }
     }
 

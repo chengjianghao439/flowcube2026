@@ -703,6 +703,7 @@ PDA 拆分、塑料盒放货与还原必须明确设备身份并有有效非空�
 
 - **普通单和套单派发前的现货校验**：`sale.service.ship()` 在创建仓库任务前，按 `(productId, warehouseId)` 排序调用 `assertOutboundPhysicalAvailable`，校验 `未实发已派发量 + 本批发货量 <= 本仓实物可用量`，套装按物理配件和同仓普通行合并计算。已实发的数量已从实物中扣除，不再计入本次需求。现货不足返回 `409 SALE_OUTBOUND_PHYSICAL_STOCK_INSUFFICIENT`。
 - 履约中的本单可用现货与派单、出库采用相同的扣减顺序。仓内实物不足以覆盖全部现货预占时，先保留其他单据的份额。本单预占不等于本单当前可出库数量。已绑定采购的份额仍按预计供给显示。
+- 现货不足与预占事实冲突分开处理。后者返回 `409 STOCK_RESERVATION_MISMATCH`，操作人先核对本仓预占明细和采购绑定，不能靠上架或重复提交消除差额。错误响应不包含其他订单的标识或客户信息。
 - **普通单部分发货后释放未派发预计绑定与改绑在途采购**：`status = 3`（拣货中）的普通销售单可通过 `releaseStock` 按行释放尚未派发的预计绑定量而不改变单头状态；已绑定在途采购的行可通过 `POST /api/sale/:id/rebind-expected` 原子改绑至同仓同商品的其他在途采购单，并保留 `sale_order_events` 轨迹与刷新履约预测。
 - **采购退货确认预占实物库存**：`returns-purchase.service.confirmPR` 按商品升序调用预占引擎写入 `ref_type = 'purchase_return'`、`includeExpected = false` 的实物预占，现货不足抛 `409 PURCHASE_RETURN_STOCK_INSUFFICIENT`；取消退货（非 `pendingCancel`）释放该预占，出库时核销对应预占；禁止直接取消采购退货出库任务（`409 PURCHASE_RETURN_CANCEL_REQUIRED`），必须从采购退货单发起取消。
 - **统一供需投影与需求溯源**：共享投影 `utils/supplyDemandProjection.js` 合并采购在途、调拨在途（`status = 3`）、销退待上架、已确认采购退货需求（`status = 2`）与调拨待发出需求（`status = 2`），服务补货建议、低库存预警、库存总览在途列与商品 360° 供需总览（`GET /api/products/:id/supply-overview`）；选品弹窗展示已批准采购单在途量与最早预计到货日。补货计划生成与转采购单通过迁移 `318` 的 `procurement_demand_links` 留存需求来源销售单追溯（读取时强制校验 `SALE_ORDER_VIEW` 与完整销售单仓库范围）。

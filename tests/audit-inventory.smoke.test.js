@@ -389,6 +389,75 @@ async function main() {
     const [[active]] = await conn.query('SELECT SUM(qty) AS qty FROM stock_reservations WHERE product_id=? AND status=1', [f.productId])
     assert.equal(stock.reserved, Number(active.qty))
   })
+  const mismatch = error => error.statusCode === 409 && error.code === 'STOCK_RESERVATION_MISMATCH'
+  for (const mode of ['缓存少记', '缓存多记', '在途超出所属预占', '绑定无所属预占', '负数被同单正数抵消']) {
+    test('出库在动箱之前拒绝' + mode, async f => {
+      const box = await f.container(2)
+      await f.container(3)
+      const sale = await f.sale(2), other = await f.sale(4), expectedSale = await f.sale(3)
+      await f.reserve(sale, 1)
+      await f.reserve(other, 4)
+      await f.reserve(expectedSale, 3)
+      if (mode === '缓存少记' || mode === '缓存多记') {
+        if (mode === '缓存多记') await f.container(2)
+        await conn.query('UPDATE inventory_stock SET reserved=? WHERE product_id=? AND warehouse_id=?',
+          [mode === '缓存少记' ? 7 : 9, f.productId, wh])
+      } else if (mode === '在途超出所属预占') {
+        await conn.query('UPDATE sale_order_expected_bindings SET qty=4 WHERE sale_order_id=?', [expectedSale.saleId])
+      } else if (mode === '绑定无所属预占') {
+        const empty = await f.sale(3)
+        await conn.query('UPDATE sale_order_expected_bindings SET sale_order_id=?,sale_order_item_id=? WHERE sale_order_id=?',
+          [empty.saleId, empty.itemId, expectedSale.saleId])
+      } else {
+        await conn.query('UPDATE stock_reservations SET qty=5 WHERE ref_id=? AND product_id=?', [other.saleId, f.productId])
+        await conn.query(`INSERT INTO stock_reservations(product_id,warehouse_id,qty,ref_type,ref_id,ref_no,status)
+          VALUES (?,?,-1,'sale_order',?,'负数预占',1)`, [f.productId, wh, other.saleId])
+      }
+      await conn.query('UPDATE inventory_containers SET locked_by_task_id=? WHERE id=?', [sale.saleId, box])
+      const snapshot = async () => {
+        const rows = []
+        for (const table of ['stock_reservations', 'sale_order_expected_bindings', 'inventory_containers', 'inventory_stock', 'inventory_logs']) {
+          rows.push((await conn.query('SELECT * FROM ?? WHERE product_id=? AND warehouse_id=? ORDER BY id', [table, f.productId, wh]))[0])
+        }
+        return rows
+      }
+      const before = await snapshot()
+      const requested = mode === '绑定无所属预占' || mode === '负数被同单正数抵消' ? 1 : 2
+      await assert.rejects(f.ship(sale, box, requested), mismatch)
+      assert.deepEqual(await snapshot(), before)
+      if (mode === '缓存少记' || mode === '缓存多记') {
+        assert.equal(await re.syncReservedFromLedger(conn, f.productId, wh), 8)
+        if (mode === '缓存少记') {
+          await assert.rejects(f.ship(sale, box, 2), e => e.code === 'SALE_OUTBOUND_PHYSICAL_STOCK_INSUFFICIENT')
+          await f.container(1)
+        }
+        await f.ship(sale, box, 2)
+        assert.equal((await f.stock()).reserved, 7)
+        assert.equal(await f.bindingQty(expectedSale), 3)
+      }
+    })
+  }
+  test('出库预占扣减未命中时整笔失败，回滚后原箱可继续履约', async f => {
+    const box = await f.container(1.25)
+    const sale = await f.sale(1.25)
+    await f.reserve(sale, 1.25)
+    await conn.query('UPDATE inventory_containers SET locked_by_task_id=? WHERE id=?', [sale.saleId, box])
+    const before = await f.stock()
+    const interrupted = { query(sql, args) {
+      if (/^UPDATE inventory_stock SET reserved\s*=/i.test(sql.trim())) return [{ affectedRows: 0 }]
+      return conn.query(sql, args)
+    } }
+    await conn.query('SAVEPOINT before_fulfill')
+    try {
+      await assert.rejects(ie.moveStock(interrupted, { moveType: ie.MOVE_TYPE.TASK_OUT, productId: f.productId,
+        warehouseId: wh, qty: 1.25, refType: 'warehouse_task', refId: sale.saleId, refNo: '未命中',
+        reservationRefType: 'sale_order', reservationRefId: sale.saleId, lockedByTaskId: sale.saleId }), mismatch)
+    } finally { await conn.query('ROLLBACK TO SAVEPOINT before_fulfill') }
+    assert.deepEqual(await f.stock(), before)
+    await f.ship(sale, box, 1.25)
+    const after = await f.stock()
+    assert.deepEqual([after.quantity, after.reserved], [0, 0])
+  })
   async function shortageFixture(f) {
     const box = await f.container(7.01)
     const lost = await f.container(3.01)
@@ -772,6 +841,32 @@ async function main() {
       await other.end()
       await conn.rollback()
       await conn.query('DELETE FROM inventory_containers WHERE product_id=? AND id IN (?)', [f.productId, [source, arrival]])
+      await cleanCommittedFixture(f)
+    }
+  })
+  test('出库核对使用当前有效预占和在途绑定，旧快照不能错认缓存异常', async f => {
+    const box = await f.container(2)
+    const sale = await f.sale(4)
+    const reader = await mysql.createConnection(databaseOptions)
+    try {
+      await conn.commit()
+      await reader.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ')
+      await reader.beginTransaction()
+      const [[old]] = await reader.query('SELECT reserved FROM inventory_stock WHERE product_id=? AND warehouse_id=?', [f.productId, wh])
+      assert.equal(+old.reserved, 0)
+      await conn.beginTransaction()
+      await f.reserve(sale, 4)
+      await conn.commit()
+      const proof = await ie.assertOutboundPhysicalAvailable(reader, { productId: f.productId, warehouseId: wh, qty: 2,
+        reservationRefType: 'sale_order', reservationRefId: sale.saleId })
+      assert.deepEqual([proof.ownReserved, proof.projection.reserved, proof.physicalAvailable], [4, 4, 2])
+      const [[stillOld]] = await reader.query('SELECT reserved FROM inventory_stock WHERE product_id=? AND warehouse_id=?', [f.productId, wh])
+      assert.equal(+stillOld.reserved, 0)
+    } finally {
+      await reader.rollback()
+      await reader.end()
+      await conn.rollback()
+      await conn.query('DELETE FROM inventory_containers WHERE id=? AND product_id=?', [box, f.productId])
       await cleanCommittedFixture(f)
     }
   })
