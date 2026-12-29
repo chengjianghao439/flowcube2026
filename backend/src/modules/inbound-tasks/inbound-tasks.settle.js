@@ -5,6 +5,7 @@ const { assertPurchaseSettlementSources } = require('./inbound-purchase-source')
 const AppError = require('../../utils/AppError')
 const cash = require('../../utils/cashMoney')
 const purchaseCash = require('../purchase/purchase.cash-money')
+const { hasValidNetBalance } = require('../payments/payment-balances')
 
 // 申请与执行预检给出已付清单。最终以重算时锁定的同一条应付为准。
 function assertReceiptVoidUnpaid(paidRows) {
@@ -105,7 +106,8 @@ async function writePurchasePayable(conn, po, amount, { projection = null, forRe
   // 本批按最新累计业务金额扣一次调整，不向原凭据写入财务折让。
   const { activeAdjustmentCents, netAfterAdjustments } = require('../payments/record-adjustments')
   const adjusted = await activeAdjustmentCents(conn, existing, 1, po.supplier_id)
-  if (adjusted && balance !== (total > paid ? total - paid : 0n)) purchaseCash.review('原调整后应付余额不一致')
+  // 即便没有折让，也不能用本次收货金额覆盖旧账差异。退货形成超付时，原余额应为零。
+  if (!hasValidNetBalance(total, paid, balance)) purchaseCash.review('原应付金额、已付款与余额不一致')
   if (!legacy) purchaseCash.validateProjection(po.cash_basis, existing.cash_projection, cash.cashText(total + adjusted))
   const net = cash.cashNumber(netAfterAdjustments(cash.storedCashCents(amount), adjusted))
 
