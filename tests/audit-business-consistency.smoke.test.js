@@ -25,6 +25,7 @@ test('一致性扫描：状态口径、真实异常与完整计数', async t => 
     await verifySourceChecks(t, c)
     await verifyMoneyChecks(t, c)
     await verifyKitReceivables(t, c)
+    await verifyOrdinaryReceivables(t, c)
     await verifyReservationCoverage(t, c)
     await verifyPartyChecks(t, c)
     await verifyRefundChecks(t, c)
@@ -649,5 +650,82 @@ async function verifyKitReceivables(t, c) {
     await c.query('UPDATE sale_dispatch_groups SET active=1 WHERE id=?', [extra.insertId])
     const [incomplete] = await c.query(projection)
     assert.equal(incomplete.find(r => Number(r.id) === 97106)?.review_reason, 'missing_dispatch')
+  }))
+}
+
+async function verifyOrdinaryReceivables(t, c) {
+  await t.test('普通单按分预算和真实实发验证应收，逐单隔离证据错误，跨页完整计数', () => withFixture(c, async () => {
+    const [warehouse] = await c.query("INSERT INTO inventory_warehouses(name,code) VALUES('合成普通单仓','AUD-ORD')")
+    const wh = warehouse.insertId
+    const ids = Array.from({ length: 218 }, (_, i) => 98101 + i)
+    // 3件×0.365，行入账1.10，折后1.09。实际发2件，应收0.73，旧估算与0.72相差不足一分。
+    await c.query(`INSERT INTO sale_orders
+      (id,order_no,customer_id,customer_name,warehouse_id,warehouse_name,operator_id,operator_name,
+        status,cash_policy,total_amount,discount_amount) VALUES ?`,
+    [ids.map(id => [id, 'AUD-ORD-' + id, 91, '合成', wh, '合成', 1, '验收', 3, 'cash-cents-v1', 1.1, 0.01])])
+    await c.query(`INSERT INTO sale_order_items
+      (id,order_id,product_id,product_code,product_name,unit,quantity,shipped_qty,unit_price,amount,warehouse_id) VALUES ?`,
+    [ids.map(id => [id, id, 19, 'AUD-ORD', '合成品', '件', 3, 2, 0.365, 1.10, wh])])
+    await c.query(`INSERT INTO warehouse_tasks
+      (id,task_no,sale_order_id,sale_order_no,customer_id,customer_name,warehouse_id,warehouse_name,task_type,status) VALUES ?`,
+    [ids.map(id => [id, 'AUD-OWT-' + id, id, 'AUD-ORD-' + id, 91, '合成', wh, '合成', 'sale_out', 7])])
+    await c.query(`INSERT INTO warehouse_task_items
+      (task_id,product_id,product_code,product_name,unit,required_qty,picked_qty) VALUES ?`,
+    [ids.map(id => [id, 19, 'AUD-ORD', '合成品', '件', 2, id === 98104 ? 1 : 2])])
+    await c.query(`INSERT INTO sale_ordinary_return_bases
+      (order_id,gross_basis,discount_basis,net_basis,basis_origin,source_snapshot) VALUES ?`,
+    [ids.filter(id => id !== 98108).map(id => [id, 1.10, 0.01, 1.09, 'first_real_ship', JSON.stringify({
+      version: 2, items: [id === 98115 ? null : { id, productId: id === 98109 ? 20 : 19, warehouseId: wh, quantity: '3.00',
+        unitPrice: '0.365', amount: id === 98105 ? '1.11' : '1.10' }],
+    })])])
+    const recorded = [0.73, 0.72, 0.74, 0.73, 0.73, 0.43, 0.73, 0.73, 0.73, 0.73, 0.7301, null, 0.73, 0.73]
+    await c.query(`INSERT INTO payment_records
+      (id,type,order_id,order_no,party_id,party_name,total_amount,balance) VALUES ?`,
+    [ids.flatMap((id, i) => {
+      const amount = i < recorded.length ? recorded[i] : 0.72
+      return amount == null ? [] : [[id, 2, id, 'AUD-ORD-' + id, id === 98110 ? 92 : 91, '合成', amount, amount]]
+    })])
+    await c.query(`INSERT INTO payment_adjustments
+      (adjust_no,adjust_type,payment_record_id,party_type,party_id,amount,account_code,business_date,reason,status) VALUES
+      ('O-1','discount',98106,2,91,0.10,'6603',CURDATE(),'合成',1),
+      ('O-2','discount',98106,2,91,0.20,'6603',CURDATE(),'合成',1),
+      ('O-3','discount',98107,2,91,0.30,'6603',CURDATE(),'冲销',2),
+      ('O-4','discount',98113,2,92,0.10,'6603',CURDATE(),'错配',1),
+      ('O-5','discount',98114,2,91,0.74,'6603',CURDATE(),'超额',1)`)
+    const [legacy] = await c.query(checks.find(x => x.id === 'sale_receivable_projection').sql)
+    assert.equal(legacy.some(r => Number(r.id) === 98102), false)
+    const check = checks.find(x => x.id === 'ordinary_receivable_proof')
+    assert.ok(check, '需要按原分预算复核，旧估算无法识别这一分')
+    let reads = 0
+    const result = await check.scan({ query(sql, args) {
+      reads++
+      assert.match(sql, /^\s*(SELECT|WITH)\b/i)
+      assert.doesNotMatch(sql, /FOR (UPDATE|SHARE)/i)
+      return c.query(sql, args)
+    } })
+    const found = new Map(result.samples.map(row => [Number(row.id), row]))
+    console.log('普通单分批只读核对', { orders: ids.length, reads, count: result.count, samples: found.size })
+    assert.equal(result.examined, ids.length)
+    assert.equal(result.count, 215)
+    assert.equal(found.size, 100)
+    assert.ok(reads <= 16, '批量读取不能逐单查询')
+    const failure = new Error('模拟二次读取中断')
+    await assert.rejects(check.scan({ query(sql, args) {
+      if (sql.includes('FROM payment_adjustments')) throw failure
+      return c.query(sql, args)
+    } }), error => error === failure, '查询失败不能伪装为某单缺少依据')
+    for (const id of [98101, 98106, 98107]) assert.equal(found.has(id), false)
+    for (const id of [98102, 98103, 98112]) {
+      assert.equal(+found.get(id).expected_amount, 0.73)
+      assert.equal(found.get(id).projection_mismatch, 1)
+      assert.equal(found.get(id).review_reason, null)
+    }
+    for (const [id, reason] of [[98104, 'shipment_source'], [98105, 'cash_basis'], [98108, 'missing_basis'],
+      [98109, 'shipment_source'], [98110, 'source_identity'], [98111, 'legacy_precision'],
+      [98113, 'adjustment_source'], [98114, 'adjustment_source'], [98115, 'cash_basis']]) {
+      assert.equal(found.get(id).review_reason, reason)
+      assert.equal(found.get(id).projection_mismatch, null)
+      assert.equal(found.get(id).expected_amount, null)
+    }
   }))
 }

@@ -380,11 +380,19 @@ npm run test:permissions
 
 `statement_projection` 保留旧版超收疑点并核对单头。按全单应收付合计封顶，草稿保持不变，已确认的零额单有成员时已结清。看 `projection_mismatch` 判断单头金额或状态是否过期。若为 0 且 `review_reason=excess_paid`，单头已正确封顶，仅需核查原账超收后的退款或转余额处理。原账合计 `source_paid` 与应记 `expected_settled` 分开列示。扫描只读，不能按样本自动修账。
 
+### 只读核对销售与采购账款
+
+普通销售的 `ordinary_receivable_proof` 按主键每页 200 单，核对冻结分预算、已完成出库、退货质检及上架、实际退货执行凭据、客户与生效调整。覆盖有原预算的普通单，以及已采用分位政策且有发货或应收记录的普通单。扫描分别返回 `examined` 原单数、`count` 疑点总数与最多 100 条 `samples`，全部在同一只读事务中取数。查询失败记为检查错误，不能用部分结果充当完整计数。
+
+普通单相差一分或以上返回 `projection_mismatch=1` 和十进制金额字符串。缺失或损坏的冻结依据（`missing_basis`、`cash_basis`）、旧版依据（`legacy_basis`）、实际出库不符（`shipment_source`）、退货凭据不符（`return_basis`）均只给出原因，不推测金额。与下方历史估算可能指向同一原单，各检查的记录数不能相加当作错账总数。
+
 `sale_receivable_projection` 保留数量乘单价估算偏差超过一分的历史疑点。套单（`basis=kit-v1`）另按冻结总额、折扣、已确认出库、实际冲回应收和生效折让重算，字段 `expected_amount` 表示有依据的金额。原账与重算相差一分也报告 `projection_mismatch=1`。缺应收按零比。若为 0 且 `review_reason=legacy_estimate_only`，只有 `legacy_estimate` 与原账不一致，不能拿旧估算改账。
 
 套单来源不完整或存在矛盾时，重算金额与差异标记都为空，按 `review_reason` 核对出库批次（`missing_dispatch`、`dispatch_basis`）、实际退货（`return_basis`）、折让（`adjustment_source`）、原单身份（`source_identity`）或分值（`legacy_precision`）。疑点保留在原检查的计数中，命令仍返回 2。核验见 `npm run repair:smoke-ephemeral` 和 `smoke:sale-commercial-lifecycle`。
 
 `purchase_payable_projection` 保留原先大于一分的疑点。仅旧单整分、未发现来源冲突时也报告恰好一分差异。缺应付按零比较，未发现差额不代表已验证冻结分摊。若 `expected_amount` 为空，按 `review_reason` 人工核对冻结计价依据（`frozen_cash_basis`）、原单来源（`source_identity`）或历史精度（`legacy_precision`），不可按空值补零。回归在 `npm run repair:smoke-ephemeral` 的专属库执行，含混单、旧单、分摊、批量差异计数与样本上限。
+
+### 采购修复与仓库专项回归
 
 `npm run test:purchase-repair` 检查空采购来源、错行归属和定向修复守卫，已加入 Tests CI 配置；`npm run smoke:purchase-repair` 在同一专用 `flowcube_repair20260908_test` 库验证事务回滚、幂等、库存/应付不变和规范化后真实应付重算，必须与应收专项串行运行。生产只执行已授权的定向修复脚本，不执行这些测试。
 

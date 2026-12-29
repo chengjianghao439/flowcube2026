@@ -16,10 +16,18 @@ function cashBasis(basis){
   if([...budgets.values()].some(n=>n<0n)||[...budgets.values()].reduce((n,a)=>n+a,0n)!==gross)review('原行分位预算与整单不闭合')
   return {...basis,cashGross:gross,cashNet:net,budgets,cashPolicy:CASH_POLICY}
 }
-function vector(basis,entries){
-  const map=new Map(),byId=new Map(basis.snapshot.items.map(s=>[s.id,s]))
-  for(const entry of entries){const id=Number(entry.id),q=decimalUnits(entry.quantity,2);if(map.has(id)||!byId.has(id)||q<0n||q>decimalUnits(byId.get(id).quantity,2))review('执行时原行已发向量无效');map.set(id,q)}
-  if(map.size!==byId.size)review('执行时已发向量缺少原行')
+function vector(basis, entries) {
+  if (!Array.isArray(entries)) review('执行时已发向量缺少原行')
+  const map = new Map(), byId = new Map(basis.snapshot.items.map(s => [s.id, s]))
+  for (const entry of entries) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) review('执行时原行已发向量无效')
+    const id = Number(entry.id), q = decimalUnits(entry.quantity, 2)
+    if (map.has(id) || !byId.has(id) || q < 0n || q > decimalUnits(byId.get(id).quantity, 2)) {
+      review('执行时原行已发向量无效')
+    }
+    map.set(id, q)
+  }
+  if (map.size !== byId.size) review('执行时已发向量缺少原行')
   return map
 }
 function vectorData(basis,values){return basis.snapshot.items.map(s=>({id:s.id,quantity:textAt(values.get(s.id)||0n,2)}))}
@@ -80,7 +88,7 @@ function parseSnapshot(row) {
   const seen = new Set()
   let originalGross = 0n
   for (const item of snapshot.items) {
-    if (!Number.isSafeInteger(item.id) || item.id <= 0 || seen.has(item.id)
+    if (!item || typeof item !== 'object' || !Number.isSafeInteger(item.id) || item.id <= 0 || seen.has(item.id)
       || !Number.isSafeInteger(item.productId) || item.productId <= 0
       || !Number.isSafeInteger(item.warehouseId) || item.warehouseId <= 0) review('原销售明细身份不唯一')
     seen.add(item.id)

@@ -1068,6 +1068,41 @@ async function main() {
         await putaway()
         assert.deepEqual(await returnState(), accepted)
         await check(9.69)
+        const { audit } = require('../backend/scripts/audit-business-consistency.cjs')
+        const valueFor = async () => {
+          const session = await pool.getConnection()
+          try {
+            const { checks } = await audit(session)
+            assert.deepEqual(checks.filter(x => x.error), [])
+            const row = id => checks.find(x => x.id === id)?.samples.find(x => Number(x.id) === Number(sale.id))
+            return { legacy: row('sale_receivable_projection'), proof: row('ordinary_receivable_proof') }
+          } finally { session.release() }
+        }
+        const verified = await valueFor()
+        await q('UPDATE payment_records SET total_amount=9.70,balance=9.70 WHERE id=?', [ar.id])
+        try {
+          const changed = await valueFor()
+          console.log('普通单实发、折让、退货后的只读核账', { estimate: verified.legacy?.expected_amount,
+            healthy: verified.proof?.expected_amount, drift: changed.proof?.expected_amount })
+          assert.equal(verified.proof, undefined)
+          assert.equal(+verified.legacy.expected_amount, 9.98)
+          assert.equal(changed.proof?.projection_mismatch, 1)
+          assert.equal(+changed.proof.expected_amount, 9.69)
+          assert.equal(+changed.proof.recorded_amount, 9.70)
+        } finally {
+          await q('UPDATE payment_records SET total_amount=9.69,balance=9.69 WHERE id=?', [ar.id])
+        }
+        const [receipt] = await q('SELECT id,financial_amount FROM sale_ordinary_return_receipts WHERE order_id=?', [sale.id])
+        assert.equal(+receipt.financial_amount, 9.99)
+        await q('UPDATE sale_ordinary_return_receipts SET financial_amount=9.98 WHERE id=?', [receipt.id])
+        try {
+          const broken = (await valueFor()).proof
+          assert.equal(broken?.review_reason, 'return_basis')
+          assert.equal(broken.expected_amount, null)
+          assert.equal(broken.projection_mismatch, null)
+        } finally {
+          await q('UPDATE sale_ordinary_return_receipts SET financial_amount=? WHERE id=?', [receipt.financial_amount, receipt.id])
+        }
       }
     }
 

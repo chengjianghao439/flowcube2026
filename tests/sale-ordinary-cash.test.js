@@ -53,3 +53,20 @@ test('已发净额按已退与生效折让逐分核对，折让不能抵掉旧�
   assert.throws(() => m.assertReceivableRow(b, record), { code: m.REVIEW })
   assert.throws(() => m.assertReceivableRow(b, record, 8001n), { statusCode: 409 })
 })
+
+test('冻结普通成交行损坏时明确要求复核，不能用空行计算或抛出未处理异常', () => {
+  const b = basis()
+  assert.throws(() => m.parseSnapshot({ ...b, source_snapshot: { version: 2, items: [null] } }),
+    { code: m.REVIEW, statusCode: 409 })
+})
+
+test('退货凭据的实发或累计合格数量缺行时提示来源复核', () => {
+  const b = basis()
+  const execution = { version: 2, cashPolicy: 'cash-cents-v1', shipped: [{ id: 1, quantity: '4.00' }],
+    priorQualified: [{ id: 1, quantity: '0.00' }], priorFinancial: '0.00' }
+  for (const field of ['shipped', 'priorQualified']) {
+    const { row, proof } = receiptProof(b, { execution: { ...execution, [field]: [null] } })
+    assert.throws(() => m.validateActualReceipts(b, [row], new Map([[12, proof]])),
+      { code: m.REVIEW, statusCode: 409 })
+  }
+})

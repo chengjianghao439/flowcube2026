@@ -1,12 +1,13 @@
 'use strict'
 // 生产可用的只读检查；完整异常计数、有界样本，任何 SQL 失败显式记为 error。
 const path = require('node:path')
+const { scanOrdinaryReceivables } = require('./audit-ordinary-receivables.cjs')
 const { saleReceivableProjection } = require('./audit-sale-receivables.cjs')
 const { advanceRefundJoins, refundOrderJoin, advanceRefundTotals } = require('../src/modules/payments/advance-refund-proof')
 const tables = ['sale_orders', 'sale_order_items', 'warehouse_tasks', 'warehouse_task_items',
   'purchase_orders', 'purchase_order_items', 'inbound_tasks', 'inbound_task_items',
   'sale_dispatch_groups', 'sale_dispatch_component_money', 'sale_commercial_groups', 'sale_commercial_refund_receipts',
-  'sale_return_items', 'return_task_items',
+  'sale_return_items', 'return_task_items', 'sale_ordinary_return_bases', 'sale_ordinary_return_receipts',
   'payment_records', 'payment_entries', 'payment_receipts', 'payment_adjustments', 'party_ledger_events',
   'reconciliation_statements', 'reconciliation_statement_items',
   'sale_returns', 'purchase_returns', 'return_tasks', 'refund_orders', 'fin_invoices',
@@ -86,6 +87,7 @@ add('shipped_task_source', `SELECT w.id,w.task_no,w.sale_order_id,x.product_id F
   ON i.order_id=w.sale_order_id AND i.warehouse_id=w.warehouse_id AND i.product_id=x.product_id
   WHERE w.task_type='sale_out' AND w.status=7 AND w.deleted_at IS NULL AND i.id IS NULL`)
 add('sale_receivable_projection', saleReceivableProjection, 'review_source_completeness')
+checks.push({ id: 'ordinary_receivable_proof', interpretation: 'review_source_completeness', scan: scanOrdinaryReceivables })
 // 混单按行验证。旧检查的缺行、错单、错品仍覆盖历史任务。新增的采购头与仓库核对只约束有效任务。
 const inboundPurchaseLink = `SELECT t.id,t.task_no,i.id item_id,t.purchase_order_id header_purchase_id,
     i.purchase_order_id,i.purchase_item_id,p.order_id item_purchase_id,t.status task_status
@@ -357,8 +359,12 @@ async function audit(conn) {
       const [[row]] = await conn.query(`SELECT COUNT(*) n FROM ${table}`)
       result.counts[table] = Number(row.n)
     }
-    for (const { id, sql, interpretation } of checks) {
+    for (const { id, sql, interpretation, scan } of checks) {
       try {
+        if (scan) {
+          result.checks.push({ id, interpretation, ...await scan(conn) })
+          continue
+        }
         const [rows] = await conn.query(`SELECT audit_rows.*,COUNT(*) OVER() finding_count FROM (${sql}) audit_rows LIMIT 100`)
         const samples = rows.map(row => {
           const sample = { ...row }
