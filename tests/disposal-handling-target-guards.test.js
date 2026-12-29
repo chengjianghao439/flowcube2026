@@ -85,7 +85,7 @@ function fixture(options = {}) {
       if (/^SELECT .* FROM sale_orders WHERE id\s*=\s*\?.*(FOR UPDATE)?$/.test(sql) || /^SELECT .* FROM inventory_disposal_orders WHERE id\s*=\s*\?/.test(sql)) {
         assert.ok([80, 81].includes(Number(args[0]))); if (sql.endsWith('FOR UPDATE')) calls.push('head-X'); return [[project(sql, Number(args[0]) === 81 ? state.head : { ...state.head, id: 80, disposal_handling_link_id: null })]]
       }
-      if (sql.includes('FROM sale_orders so')) { assert.equal(Number(args[0]), 81); if (sql.includes('AS orderTotal')) return [[{ orderTotal: state.head.total_amount, discount: 0 }]]; if (sql.includes('LEFT JOIN sale_customers')) return [[{ order_no: 'S81', customer_name: '客4', created_at: '2026-10-05', settlement_type: 2, terms: 30 }]] }
+      if (sql.includes('FROM sale_orders so')) { assert.equal(Number(args[0]), 81); if (sql.includes('AS orderTotal')) return [[{ orderTotal: state.head.total_amount, discount: 0 }]]; if (sql.includes('LEFT JOIN sale_customers')) return [[{ commercial_model: null, order_no: 'S81', customer_name: '客4', created_at: '2026-10-05', settlement_type: 2, terms: 30 }]] }
       if (/^SELECT .* FROM warehouse_tasks WHERE id\s*=\s*\?/.test(sql)) { assert.equal(Number(args[0]), 21); if (sql.endsWith('FOR UPDATE')) calls.push('task-X'); return [[project(sql, state.task)]] }
       if (sql.startsWith('SELECT wt.id FROM warehouse_tasks wt WHERE wt.sale_order_id=? AND (')) {
         assert.equal(Number(args[0]), 81); assert.ok(sql.includes('c.locked_by_task_id=wt.id')); assert.ok(sql.includes('p.warehouse_task_id=wt.id AND p.status=2'));
@@ -119,7 +119,13 @@ function fixture(options = {}) {
       if (sql.includes('FROM product_items')) return [[{ id: 3, name: '商品3', code: 'P3', unit: '个', unit_value: 2, cost_price: 0, is_active: 1, allow_decimal_qty: 1 }]]
       if (sql.includes('FROM product_units')) return [[]]
       if (sql.includes('FROM sale_returns sr')) return [[{ returnedAmount: 0 }]]
-      if (sql === 'SELECT id,total_amount,paid_amount,balance FROM payment_records WHERE type=2 AND order_id=? FOR UPDATE') { assert.equal(Number(args[0]), 81); return [[structuredClone(state.receivable)]] }
+      if (sql.includes('FROM payment_adjustments')) {
+        assert.ok(calls.includes('AR-membership'))
+        assert.deepEqual(Array.from(args), [state.receivable.id])
+        assert.match(sql, /payment_record_id=\? ORDER BY id FOR SHARE/)
+        return [options.adjustments || []]
+      }
+      if (sql === 'SELECT id,party_id,total_amount,paid_amount,balance FROM payment_records WHERE type=2 AND order_id=? FOR UPDATE') { assert.equal(Number(args[0]), 81); return [[structuredClone(state.receivable)]] }
       if (sql.startsWith('INSERT INTO payment_records')) { assert.equal(Number(args[0]), 81); calls.push('AR'); state.receivable.total_amount = Number(args[3]); state.receivable.balance = Number(args[4]); return [{}] }
       if (sql.startsWith('INSERT INTO sale_order_events')) { state.durableEvents.push({ kind: args[1] }); return [{}] }
       if (sql === 'DELETE FROM sale_order_items WHERE order_id=?') { assert.equal(Number(args[0]), 81); calls.push('rebuild'); state.item = null; return [{}] }
@@ -198,6 +204,7 @@ function fixture(options = {}) {
     '../../utils/exportRows': {},
     '../../constants/settlementType': require('../backend/src/constants/settlementType'),
   })
+  saleDeps['../payments/record-adjustments'] = require('../backend/src/modules/payments/record-adjustments')
   const saleShipment = load('modules/sale/sale.shipment-command.js', saleDeps)
   saleDeps['./sale.shipment-command'] = saleShipment
   saleDeps['../warehouse-tasks/warehouse-tasks.sale-dispatch-command'] = taskSvc
@@ -250,6 +257,18 @@ test('linked partially shipped cancel keeps historical A/line while trimming cur
   assert.ok(f.calls.includes('AR-membership') && f.calls.indexOf('AR-membership') < f.calls.indexOf('AR'))
   assert.equal(f.state.receivable.total_amount, 4); assert.equal(f.state.receivable.balance, 4)
   assert.equal(JSON.parse(f.state.moneyBasis.source_snapshot).items[0].quantity, '10')
+})
+test('部分实发后取消未发余量，重算不加回折让，不再读取旧乘价和退货估算', async () => {
+  const f = fixture({ status: 3, shipped: 2, shippedTask: true,
+    adjustments: [{ amount: '0.01', party_type: 2, status: 1 }] })
+  f.state.receivable.total_amount = 3.99
+  f.state.receivable.balance = 3.99
+  await f.sale.cancel(81, actor, [8], 'key')
+  assert.equal(f.state.receivable.total_amount, 3.99)
+  assert.equal(f.state.receivable.balance, 3.99)
+  assert.equal(f.sqls.filter(sql => sql.includes('so.commercial_model') && sql.includes('LEFT JOIN sale_customers')).length, 1)
+  assert.equal(f.sqls.filter(sql => sql.includes('AS returnedAmount') || sql.includes(' AS orderTotal,')
+    || sql.includes('SUM(shipped_qty * unit_price)')).length, 0)
 })
 test('linked partially shipped cancel rolls back if finance added the receivable to a new statement', async () => {
   const f = fixture({ status: 3, shipped: 2, shippedTask: true, membershipChanged: true })

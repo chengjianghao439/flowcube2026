@@ -38,3 +38,15 @@ function legacy(b){const row={...b,source_snapshot:{...b.snapshot,version:1}};fo
 test('exact-cent legacy v1 receipt is verified under its saved original B7 rule before cash compatibility',()=>{let b=basis();b=m.cashBasis(legacy(b));b.shipped=new Map([[1,1000n]]);const p=receiptProof(b),result=m.validateActualReceipts(b,[p.row],new Map([[12,p.proof]]));assert.equal(result.financial,3600n);assert.equal(result.usedQty.get(1),400n)})
 test('legitimate old B7 fractional actual receipt stays untouched and blocks new cash execution',()=>{let b=basis([line(1,3,'.01','.03')],'.03','.01');b=m.cashBasis(legacy(b));b.shipped=new Map([[1,300n]]);const p=receiptProof(b,{qty:1,gross:'.01',financial:'0.0066'}),raw=JSON.stringify(p.row);assert.throws(()=>m.validateActualReceipts(b,[p.row],new Map([[12,p.proof]])),e=>e.statusCode===409);assert.equal(JSON.stringify(p.row),raw)})
 test('new execution receipt pins prior actual financial and shipped vector against later shipments',()=>{const b=basis([line(1,3,'.01','.03')],'.03','.01'),execution={version:2,cashPolicy:'cash-cents-v1',shipped:[{id:1,quantity:'1.00'}],priorQualified:[{id:1,quantity:'0.00'}],priorFinancial:'0.00'},p=receiptProof(b,{qty:1,gross:'0.01',financial:'0.01',execution});const result=m.validateActualReceipts(b,[p.row],new Map([[12,p.proof]]));assert.equal(result.financial,1n);p.row.cash_execution_basis={...execution,priorFinancial:'0.01'};assert.throws(()=>m.validateActualReceipts(b,[p.row],new Map([[12,p.proof]])),e=>e.code===m.REVIEW)})
+
+test('已发净额按已退与生效折让逐分核对，折让不能抵掉旧账差额', () => {
+  const b = basis()
+  b.previous = { financial: 1000n }
+  const record = { total_amount: '79.70', paid_amount: 20, balance: '59.70' }
+  m.assertReceivableRow(b, record, 30n)
+  for (const invalid of [{ total_amount: 79.71, balance: 59.71 }, { balance: 59.69 }, { total_amount: 80, balance: 60 }]) {
+    assert.throws(() => m.assertReceivableRow(b, { ...record, ...invalid }, 30n), { code: m.REVIEW })
+  }
+  assert.throws(() => m.assertReceivableRow(b, record), { code: m.REVIEW })
+  assert.throws(() => m.assertReceivableRow(b, record, 8001n), { statusCode: 409 })
+})

@@ -423,15 +423,17 @@ async function complete(conn, returnId, taskId, context=null) {
   return cash.cashNumber(total)
 }
 function priorReceivable(basis){return cash.cashNumber(cashTarget(basis,basis.shipped)-basis.previous.financial)}
-function assertReceivableRow(basis,row){
-  const expected=cash.storedCashCents(priorReceivable(basis),'原已发净应收')
+function assertReceivableRow(basis,row,adjusted=0n){
+  const expected=cash.storedCashCents(priorReceivable(basis),'原已发净应收') - adjusted
+  if (expected < 0n) review('生效调整金额超出已发净应收')
   if(!row){if(expected!==0n)review('缺少原已发正额应收');return}
   const total=cash.storedCashCents(row.total_amount,'原应收总额'),paid=cash.storedCashCents(row.paid_amount,'原已收金额'),balance=cash.storedCashCents(row.balance,'原应收余额')
   if(total!==expected||balance!==(total>paid?total-paid:0n))review('原应收量额与已发及已退实际分位事实不一致')
 }
 async function assertCurrentReceivable(conn,basis){
-  const [[row]]=await conn.query('SELECT total_amount,paid_amount,balance FROM payment_records WHERE type=2 AND order_id=? FOR SHARE',[basis.orderId])
-  assertReceivableRow(basis,row)
+  const [[row]]=await conn.query('SELECT id,party_id,total_amount,paid_amount,balance FROM payment_records WHERE type=2 AND order_id=? FOR SHARE',[basis.orderId])
+  const { activeAdjustmentCents } = require('../payments/record-adjustments')
+  assertReceivableRow(basis, row, row ? await activeAdjustmentCents(conn, row, 2) : 0n)
 }
 async function orderMoney(conn, orderId, context=null) {
   let basis = context

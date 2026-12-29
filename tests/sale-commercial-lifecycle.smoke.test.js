@@ -847,6 +847,84 @@ async function main() {
     const [oldLedger]=await q("SELECT COUNT(*) count FROM stock_reservations WHERE ref_type='sale_order' AND ref_id=? AND status=1",[ordinaryCancelled.id]);assert.equal(Number(oldLedger.count),0)
     console.log('[PASS] ordinary HTTP create fixed unit/reserve/dispatch/actual test-PDA ship/source return/QA/putaway leaves cash AR0; unshipped cancel releases original reservation rule')
 
+    // 分批实发、对账、两次折让及部分退货使用同一条应收。金额凭据不把折让算作退货。
+    for (const kit of [true, false]) {
+      const productId = fixture.products[0]
+      const warehouseId = fixture.warehouseId
+      await supply(kit ? [[productId, 2], [fixture.products[1], 8]] : [[productId, 2]])
+      const sale = kit
+        ? await svc.create({ ...body, discountAmount: 30, commercialGroups: body.commercialGroups.slice(0, 2),
+          operator: operator(), requestKey: randomUUID() })
+        : await http('/sale', { customerId: fixture.customerId, customerName: ref, warehouseId, warehouseName: ref,
+          discountAmount: 0.02, items: [{ productId, productCode: ref + '-0', productName: ref, unit: '个', entryUnit: '个',
+            quantity: 2, unitPrice: 10, priceSource: 'manual' }] }, { expect: 201 })
+      fixture.sales.push(sale.id)
+      const detail = await http(`/sale/${sale.id}`, undefined, { method: 'GET' })
+      const items = (kit ? detail.physicalItems : detail.items).map(i => ({ id: i.id, warehouseId, qty: i.quantity }))
+      if (kit) {
+        await svc.reserveStock(sale.id, operator(), items, { commercialModel: 'kit-v1', expectedRevision: 1, requestKey: randomUUID() })
+        for (const group of detail.commercialGroups) {
+          await svc.ship(sale.id, operator(), { commercialModel: 'kit-v1', expectedRevision: 1,
+            groups: [{ groupId: group.id, qty: 1 }], requestKey: randomUUID() })
+        }
+      } else {
+        await http(`/sale/${sale.id}/reserve`, { items: items.map(item => ({ ...item, warehouseName: ref })) })
+        for (let n = 0; n < 2; n++) await http(`/sale/${sale.id}/ship`, { items: [{ id: items[0].id, qty: 1 }] })
+      }
+      const tasks = await q('SELECT id FROM warehouse_tasks WHERE sale_order_id=? ORDER BY id', [sale.id])
+      assert.equal(tasks.length, 2)
+      await actualShip(Number(tasks[0].id))
+      const [ar] = await q('SELECT id,total_amount FROM payment_records WHERE type=2 AND order_id=?', [sale.id])
+      assert.equal(Number(ar.total_amount), kit ? 90 : 9.99)
+      const statement = await http('/payments/statements', {
+        type: 2, partyId: fixture.customerId, partyName: ref, recordIds: [ar.id],
+      }, { expect: 201 })
+      for (const amount of [0.10, 0.20]) {
+        await http(`/payments/${ar.id}/adjustments`, { adjustType: 'discount', amount, reason: '分批折让' }, { expect: 201 })
+      }
+      const check = async expected => {
+        const [facts] = await q(
+          `SELECT p.total_amount, p.balance, s.total_amount AS billed, s.balance AS owed,
+              (SELECT SUM(amount) FROM payment_adjustments WHERE payment_record_id=p.id AND status=1) AS adjusted
+             FROM payment_records p JOIN reconciliation_statements s ON s.id=? WHERE p.id=?`, [statement.id, ar.id],
+        )
+        assert.deepEqual([facts.total_amount, facts.balance, facts.billed, facts.owed, facts.adjusted].map(Number),
+          [expected, expected, expected, expected, 0.30], '实发应收和月结单只扣一次折让')
+      }
+      await check(kit ? 89.70 : 9.69)
+      await actualShip(Number(tasks[1].id), { beforeShip: async send => {
+        if (kit) {
+          // 仅在本隔离样本中制造一分旧差额，核实财务调整不能成为补发覆盖历史错误的理由。
+          await q('UPDATE payment_records SET total_amount=89.71, balance=89.71 WHERE id=?', [ar.id])
+          const open = () => q('SELECT status, shipped_at FROM warehouse_tasks WHERE id=?', [tasks[1].id])
+          const before = await open()
+          await assert.rejects(send(), { status: 409, code: 'PAYMENT_ADJUSTMENT_REVIEW_REQUIRED' })
+          assert.deepEqual(await open(), before)
+          const [still] = await q('SELECT total_amount FROM payment_records WHERE id=?', [ar.id])
+          assert.equal(Number(still.total_amount), 89.71)
+          await q('UPDATE payment_records SET total_amount=89.70, balance=89.70 WHERE id=?', [ar.id])
+        }
+        return send()
+      } })
+      await check(kit ? 269.70 : 19.68)
+      if (!kit) {
+        const source = await http(`/returns/sale/source-order?orderNo=${sale.orderNo}`, undefined, { method: 'GET' })
+        const item = source.items[0]
+        const saleReturn = await http('/returns/sale', {
+          customerId: fixture.customerId, customerName: ref, warehouseId, warehouseName: ref,
+          saleOrderId: sale.id, saleOrderNo: sale.orderNo, items: [{ sourceItemId: item.sourceItemId, productId,
+            productCode: item.productCode, productName: item.productName, unit: item.unit, quantity: 1, unitPrice: item.unitPrice }],
+        }, { expect: 201 })
+        await http(`/returns/sale/${saleReturn.id}/confirm`, {})
+        const returnTask = (await http(`/returns/sale/${saleReturn.id}`, undefined, { method: 'GET' })).task.id
+        await http(`/return-tasks/${returnTask}/receive`, { productId, packages: [{ qty: 1 }] }, { pda: true })
+        await http(`/return-tasks/${returnTask}/check`, { productId, passedQty: 1, rejectedQty: 0 }, { pda: true })
+        const [box] = await q("SELECT id FROM inventory_containers WHERE source_ref_type='sale_return' AND source_ref_id=? AND status=4", [returnTask])
+        await http(`/return-tasks/${returnTask}/putaway`, { containerId: Number(box.id), locationId: fixture.locationId }, { pda: true })
+        await check(9.69)
+      }
+    }
+
     await verifyUnifiedEdit()
   } catch (error) {
     businessError = error

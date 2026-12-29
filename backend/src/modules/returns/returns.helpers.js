@@ -92,8 +92,15 @@ async function adjustPaymentRecordForReturn(conn, {
 
   const totalCents = storedCashCents(record.total_amount, '原账款总额')
   const paidCents = storedCashCents(record.paid_amount, '原账款已收付')
-  storedCashCents(record.balance, '原账款余额')
-  if(expectedTotal!=null&&totalCents!==storedCashCents(expectedTotal,'已发已退预计应收'))throw new AppError('原账款与冻结执行分预算不一致，请核对',409,'SALE_RETURN_NET_BASIS_REQUIRED')
+  const balanceCents = storedCashCents(record.balance, '原账款余额')
+  if (expectedTotal != null) {
+    const { activeAdjustmentCents } = require('../payments/record-adjustments')
+    const adjusted = await activeAdjustmentCents(conn, record, 2)
+    if (totalCents + adjusted !== storedCashCents(expectedTotal, '已发已退预计应收')
+        || balanceCents !== (totalCents > paidCents ? totalCents - paidCents : 0n)) {
+      throw new AppError('原账款与冻结执行分预算不一致，请核对', 409, 'SALE_RETURN_NET_BASIS_REQUIRED')
+    }
+  }
   let nextCashProjection = null
   if (purchaseCashProjection) {
     const purchaseCash = require('../purchase/purchase.cash-money')

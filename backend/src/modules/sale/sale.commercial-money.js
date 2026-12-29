@@ -8,9 +8,9 @@ const { snapshot } = require('./sale.commercial-resolver')
 const { projectCommercialBatch } = require('./sale.commercial-money.math')
 const { roundQty } = require('../../utils/unitConversion')
 function invalid(reason) { throw new AppError(`套单执行记录不完整：${reason}`,409,'SALE_COMMERCIAL_SOURCE_INVALID') }
-async function orderMoney(conn, orderId) {
+async function orderMoney(conn, orderId, currentTaskId = null) {
   // Current reads select only evidence rows, never the source-budget mutex or another return document.
-  const [dispatch] = await conn.query('SELECT id,confirmed_gross,basis_origin,order_gross_basis,discount_basis FROM sale_dispatch_groups WHERE order_id=? AND confirmed_at IS NOT NULL ORDER BY id FOR SHARE', [orderId])
+  const [dispatch] = await conn.query('SELECT id,task_id,confirmed_gross,basis_origin,order_gross_basis,discount_basis FROM sale_dispatch_groups WHERE order_id=? AND confirmed_at IS NOT NULL ORDER BY id FOR SHARE', [orderId])
   if(dispatch.some(d=>!['real_confirmation','legacy_verified'].includes(d.basis_origin)))invalid('原出库批次的折扣依据尚未核对')
   if (dispatch.some(d => d.confirmed_gross == null)) invalid('原出库批次缺少成交金额')
   const [returns] = await conn.query('SELECT id,refund_amount,financial_amount FROM sale_commercial_refund_receipts WHERE order_id=? ORDER BY id FOR SHARE', [orderId])
@@ -19,7 +19,20 @@ async function orderMoney(conn, orderId) {
   const basis=dispatch.length?{orderGross:dispatch[0].order_gross_basis,discount:dispatch[0].discount_basis}:{orderGross:0,discount:0}
   if(dispatch.some(d=>cash.storedCashCents(d.order_gross_basis,'套单原总额')!==cash.storedCashCents(basis.orderGross)||cash.storedCashCents(d.discount_basis,'套单原折扣')!==cash.storedCashCents(basis.discount)))invalid('套单出库依据不一致')
   if(actual!==financialTarget(basis,cash.cashText(returned)))invalid('套单已退实际净额与原分预算不一致')
-  return {returnedFinancial:cash.cashNumber(actual),shippedGross:cash.cashNumber(gross),returnedGross:cash.cashNumber(returned),netEarned:cash.cashNumber(financialTarget(basis,cash.cashText(gross))),financialBasis:basis}
+  // 本批已写入出库明细。按当前任务剔除本批贡献，还原补发前的成交净额，核对财务折让。
+  // 关闭未发余量没有新任务，原已发净额保持不变。
+  const earned = financialTarget(basis, cash.cashText(gross))
+  const batch = currentTaskId == null ? 0n : dispatch.reduce((sum, row) =>
+    Number(row.task_id) === Number(currentTaskId) ? sum + cash.storedCashCents(row.confirmed_gross) : sum, 0n)
+  const previous = batch === 0n ? earned : financialTarget(basis, cash.cashText(gross - batch))
+  return {
+    returnedFinancial: cash.cashNumber(actual),
+    shippedGross: cash.cashNumber(gross),
+    returnedGross: cash.cashNumber(returned),
+    netEarned: cash.cashNumber(earned),
+    previousReceivable: cash.cashNumber(previous - actual),
+    financialBasis: basis,
+  }
 
 }
 async function prepareShipment(conn, task, sale) {

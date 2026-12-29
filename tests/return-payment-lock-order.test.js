@@ -17,11 +17,18 @@ function load(file, deps) {
   } }, { filename })
   return module.exports
 }
-function fixture({ movedMember = false, movedRecord = false, paid = 20, projectionRows, snapshotEmpty = false, currentExists = true, recordType = 1 } = {}) {
+function fixture({ movedMember = false, movedRecord = false, paid = 20, projectionRows, snapshotEmpty = false, currentExists = true, recordType = 1, adjustments = [] } = {}) {
   const events = [], updates = [], sqls = [], statementBindings = []
   const record = { id: 5, type: recordType, order_id: 10, order_no: recordType === 2 ? 'SO10' : 'PO10', total_amount: 100, paid_amount: paid, balance: 100 - paid }
   const conn = { query: async (sql, params = []) => {
     sqls.push(sql)
+    if (sql.includes('FROM payment_adjustments')) {
+      assert.equal(params[0], 5)
+      assert.match(sql, /ORDER BY id FOR SHARE$/)
+      assert.ok(events.includes('AP') && !events.includes('writeAP'))
+      events.push('adjustments:S')
+      return [adjustments]
+    }
     if (sql.includes('FROM payment_records WHERE')) {
       if (sql.includes('FOR UPDATE')) { events.push('AP'); return [[{ ...record, id: movedRecord ? 6 : 5 }]] }
       if (sql.includes('FOR SHARE')) { events.push('currentPresence'); return [currentExists ? [{ ...record }] : []] }
@@ -54,6 +61,7 @@ function fixture({ movedMember = false, movedRecord = false, paid = 20, projecti
     '../../utils/codeGenerator': {}, '../../utils/decimalMoney': require('../backend/src/utils/decimalMoney'), '../../constants/settlementType': { SETTLEMENT_TYPE: { MONTHLY: 2 } }, '../../utils/pagination': {},
   })
   const helpers = load('modules/returns/returns.helpers.js', {
+    '../payments/record-adjustments': require('../backend/src/modules/payments/record-adjustments'),
     '../../utils/AppError': AppError, '../../utils/codeGenerator': {}, '../../utils/cashMoney': require('../backend/src/utils/cashMoney'),
     '../payments/payment-events.service': { PAYMENT_EVENT: {}, record: async actual => { assert.equal(actual, conn); events.push('event') } },
     '../payments/reconciliation-statements.service': statements, '../../utils/requestContext': { getRequestId: () => null },
@@ -266,6 +274,20 @@ test('statement fixture retains exact raw DECIMAL4 bindings as well as stored va
   assert.deepEqual(Array.from(f.updates[0]).slice(0, 3), [0.3, 0.1, 0.2])
 })
 const saleInput = { ...input, recordType: 2, orderNo: 'SO10', returnNo: 'SR11', returnType: 'sale' }
+test('普通销售退货在应收锁内核对折让，不能以原成交额覆盖或多扣原折让', async () => {
+  const setup = () => fixture({ recordType: 2, adjustments: [{ party_type: 2, amount: '0.30', status: 1 }] })
+  const f = setup()
+  const result = await f.helpers.adjustPaymentRecordForReturn(f.conn, { ...saleInput, expectedTotal: 100.30 })
+  assert.equal(result.newTotal, 90)
+  assert.equal(result.newBalance, 70)
+  assert.ok(f.events.includes('adjustments:S'))
+  for (const expectedTotal of [100.29, 100, 100.31]) {
+    const bad = setup()
+    await assert.rejects(bad.helpers.adjustPaymentRecordForReturn(bad.conn, { ...saleInput, expectedTotal }),
+      { statusCode: 409, code: 'SALE_RETURN_NET_BASIS_REQUIRED' })
+    assert.deepEqual(bad.updates, [])
+  }
+})
 test('ordinary sale return empty RR identity but current AR exists rejects before statements, money or events', async () => {
   const f = fixture({ snapshotEmpty: true, recordType: 2 })
   await assert.rejects(f.helpers.adjustPaymentRecordForReturn(f.conn, saleInput), e => e.code === 'RETURN_PAYMENT_CONTEXT_CHANGED')
