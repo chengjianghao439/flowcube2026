@@ -143,6 +143,148 @@ async function scenarioRefundExecutes(ctx, log, token) {
   log.assert('重复执行未再次扣款', afterDup.paid === 500, `paid=${afterDup.paid}`)
 }
 
+async function scenarioIndependentRefunds({ pool, http }, log, token) {
+  log.section('两张销售单分别从不同资金账户首次出账')
+  const accounts = require('../backend/src/modules/finance/finance-accounts.service')
+  const refunds = require('../backend/src/modules/refunds/refund-orders.service')
+  const actor = { userId: 1, realName: '合成财务' }
+  const ids = []
+  for (const label of ['甲', '乙']) {
+    const account = await http.post('/api/finance/accounts', {
+      token, json: { name: randomRef('退款' + label).slice(0, 30), type: 2, openingBalance: 500 },
+    })
+    const accountId = Number(account.data.data.id)
+    const sale = await seedSaleWithPaid(pool, 50, 40)
+    const input = { saleOrderId: sale.orderId, accountId, amount: 10.01, refundDate: '2026-08-11' }
+    const { id, refundNo } = await refunds.create(input, actor, null, randomRef('RF'))
+    await refunds.submit(id, { userId: 2 })
+    const preview = { refundNo, saleOrderNo: sale.orderNo, saleOrderId: sale.orderId, paymentRecordId: sale.paymentRecordId,
+      accountId, amountCents: 1001, effectiveDate: input.refundDate, totalCents: 5000, paidCents: 4000, balanceCents: 1000, statement: null }
+    ids.push({ id, accountId, sale, preview })
+  }
+  // 仅控制进入真实出账的顺序，两个不同的退款单都已经完成流水查重。
+  const ready = Promise.withResolvers()
+  const record = accounts.recordTransaction
+  const arrived = new Set()
+  let limit
+  accounts.recordTransaction = async (...args) => {
+    arrived.add(args[1].accountId)
+    if (arrived.size === 1) limit = setTimeout(() => ready.reject(new Error('第二笔退款未进入出账')), 6000)
+    if (arrived.size === 2) ready.resolve()
+    await ready.promise
+    return record(...args)
+  }
+  let results
+  try {
+    results = await Promise.allSettled(ids.map(({ id, preview }) =>
+      refunds.execute(id, actor, null, randomRef('RF'), { expectedPreview: preview })))
+  } finally {
+    clearTimeout(limit)
+    accounts.recordTransaction = record
+  }
+  const balances = await dbQuery(pool, 'SELECT current_balance FROM finance_accounts WHERE id IN (?,?)',
+    ids.map(row => row.accountId))
+  log.assert('两笔独立退款同时查重后均可提交，各账户只退10.01元',
+    arrived.size === 2 && results.every(item => item.status === 'fulfilled') && balances.length === 2
+      && balances.every(row => money(row.current_balance) === 489.99)
+      && (await readPaid(pool, ids[0].sale.orderId)).paid === 29.99 && (await readPaid(pool, ids[1].sale.orderId)).paid === 29.99,
+    results.map(item => item.reason?.code || item.status).join(','))
+
+  const sale = await seedSaleWithPaid(pool, 50, 40)
+  const { id } = await refunds.create({ saleOrderId: sale.orderId, accountId: ids[0].accountId,
+    amount: 10.01, refundDate: '2026-08-11' }, actor, null, randomRef('RF'))
+  await refunds.submit(id, { userId: 2 })
+  const keys = [randomRef('DX'), randomRef('DY')]
+  const concurrent = await Promise.allSettled(keys.map(key => refunds.execute(id, actor, null, key)))
+  const winner = concurrent.findIndex(item => item.status === 'fulfilled')
+  const replay = winner >= 0 && await refunds.execute(id, actor, null, keys[winner])
+  const funds = await dbQuery(pool, 'SELECT amount FROM finance_account_transactions WHERE biz_type=5 AND biz_id=?', [id])
+  log.assert('同一退款单两把不同请求键并发执行，成功一笔且原键可重放',
+    concurrent.filter(item => item.status === 'fulfilled').length === 1
+      && [400,409].includes(concurrent[1 - winner].reason?.statusCode)
+      && replay.id === id && funds.length === 1 && money(funds[0].amount) === 10.01
+      && (await readPaid(pool, sale.orderId)).paid === 29.99)
+}
+
+async function scenarioRefundFundOrigin({ pool, http }, log, token) {
+  log.section('客户退货退款与预收退款共用流水类型，同号时逐笔证明来源')
+  const receipts = require('../backend/src/modules/payments/payment-receipts.service')
+  const account = await http.post('/api/finance/accounts', {
+    token, json: { name: randomRef('退款来源').slice(0, 30), type: 2, openingBalance: 500 },
+  })
+  const accountId = Number(account.data.data.id)
+  const sale = await seedSaleWithPaid(pool, 50, 40)
+  const [[next]] = await pool.query(
+    'SELECT GREATEST((SELECT COALESCE(MAX(id),0) FROM refund_orders),(SELECT COALESCE(MAX(id),0) FROM payment_receipts))+1 AS id',
+  )
+  const id = Number(next.id)
+  const refundNo = randomRef('RF').slice(0, 25)
+  const receiptNo = randomRef('RC').slice(0, 25)
+  const date = '2026-08-09'
+  await pool.query(
+    `INSERT INTO refund_orders (id,refund_no,sale_order_id,sale_order_no,customer_name,amount,status,payment_record_id,account_id,refund_date)
+     VALUES (?,?,?,?,'退款测试客户',10.01,2,?,?,?)`,
+    [id, refundNo, sale.orderId, sale.orderNo, sale.paymentRecordId, accountId, date],
+  )
+  await pool.query(
+    `INSERT INTO payment_receipts (id,receipt_no,type,party_id,party_name,amount,balance,payment_date)
+     VALUES (?,?,2,1,'退款测试客户',40,40,?)`, [id, receiptNo, date],
+  )
+  const advance = amount => receipts.refundAdvance(id, { amount, accountId, refundDate: date }, { operatorId: 1 }, randomRef('RA'))
+  await advance(10.01)
+  await advance(0.02)
+  const endpoint = '/api/refunds/' + id
+  const trace = async () => (await http.get(endpoint + '?trace=1', { token })).data.data.trace
+  const preview = { refundNo, saleOrderNo: sale.orderNo, saleOrderId: sale.orderId, paymentRecordId: sale.paymentRecordId,
+    accountId, amountCents: 1001, effectiveDate: date, totalCents: 5000, paidCents: 4000, balanceCents: 1000, statement: null }
+  const execute = (key, expectedPreview) => http.post(endpoint + '/execute', {
+    token, headers: { 'X-Request-Key': key }, json: expectedPreview ? { expectedPreview } : {},
+  })
+  const state = async () => JSON.stringify([
+    await readPaid(pool, sale.orderId),
+    await dbQuery(pool, 'SELECT current_balance FROM finance_accounts WHERE id=?', [accountId]),
+    await dbQuery(pool, 'SELECT status FROM refund_orders WHERE id=?', [id]),
+    await dbQuery(pool, 'SELECT id,amount FROM finance_account_transactions WHERE account_id=? ORDER BY id', [accountId]),
+    await dbQuery(pool, 'SELECT id,amount FROM payment_entries WHERE record_id=? ORDER BY id', [sale.paymentRecordId]),
+  ])
+  const proven = await trace()
+  log.assert('同编号、同账户、同金额的真实预收退款不应污染退货退款预览',
+    !proven.fundConflict && !proven.outgoing.length && !proven.fundTransactions.length)
+  const [[event]] = await pool.query(
+    "SELECT id, baseline_key FROM party_ledger_events WHERE event_type='CUSTOMER_ADVANCE_REFUND' AND receipt_id=? ORDER BY id LIMIT 1", [id])
+  const key = randomRef('RF')
+  const before = await state()
+  const changeProof = (paid, party, proof) => pool.query(
+    'UPDATE party_ledger_events SET delta=?,party_id=?,baseline_key=? WHERE id=?', [paid, party, proof, event.id])
+  for (const [label, paid, party, proof] of [
+    ['尾缀相同但缺少预收凭据', 10.01, 1, null], ['凭据客户不符', 10.01, 2, event.baseline_key], ['凭据相差一分', 10, 1, event.baseline_key],
+  ]) {
+    await changeProof(paid, party, proof)
+    const current = await trace()
+    const result = await execute(key, preview)
+    log.assert(label + '时预览与执行均停止', current.fundConflict && !current.outgoing.length
+      && result.status === 409 && result.data?.code === 'REFUND_PREVIEW_CONFLICT' && before === await state())
+  }
+  const direct = await execute(randomRef('RD'))
+  log.assert('不带预览也拦截无法核实的同编号资金流水', direct.status === 409
+    && direct.data?.code === 'REFUND_FUND_CONFLICT' && before === await state(), 'status=' + direct.status)
+  await changeProof(10.01, 1, event.baseline_key)
+  const ok = await execute(key, preview)
+  const replay = await execute(key, preview)
+  const completed = await trace()
+  log.assert('预收凭据齐全后可执行退货退款，追溯只列本单一笔资金',
+    ok.ok && replay.ok && !completed.fundConflict && JSON.stringify(completed.outgoing) === '[10.01]'
+      && completed.fundTransactions.length === 1 && (await readPaid(pool, sale.orderId)).paid === 29.99,
+    'status=' + ok.status)
+  // 模拟旧库单据仍为已确认而出账确已发生。不同请求键不能再支出。
+  await pool.query('UPDATE refund_orders SET status=2 WHERE id=?', [id])
+  const issued = await state()
+  const duplicate = await execute(randomRef('RD'))
+  log.assert('存在原单实际支出时无预览的新键也不重复退款', duplicate.status === 409
+    && duplicate.data?.code === 'REFUND_FUND_CONFLICT' && issued === await state(), 'status=' + duplicate.status)
+  await pool.query('UPDATE refund_orders SET status=3 WHERE id=?', [id])
+}
+
 async function scenarioRefundCents({ pool, http }, log, token) {
   log.section('在途退款逐笔校验分，异常原单不释放额度')
   const account = await http.post('/api/finance/accounts', {
@@ -337,6 +479,8 @@ async function main() {
     await scenarioRefundThenReturnPasses(ctx, log, token)
     await scenarioRefundIdentity(ctx, log, token)
     await scenarioRefundCents(ctx, log, token)
+    await scenarioRefundFundOrigin(ctx, log, token)
+    await scenarioIndependentRefunds(ctx, log, token)
     await scenarioRefundListScope(ctx, log)
   } finally {
     await ctx.pool.query("UPDATE sys_users SET allow_self_approve=0 WHERE username='smoke_admin'").catch(() => {})

@@ -116,6 +116,27 @@ async function findAll({ page = 1, pageSize = 20, keyword = '', saleOrderNo = ''
   return { list: rows.map(fmt), pagination: { page: currentPage, pageSize: ps, total: Number(total) } }
 }
 
+// 退货退款单与预收款单独立编号，预收退款也写 REFUND。只有与收款单和唯一往来事件
+// 全部对上的他单支出才可排除。锁定模式只锁流水，避免反向锁收款单及往来事件。
+async function refundFunds(db, row, { lock = false } = {}) {
+  const [funds] = await db.query(
+    `SELECT f.id, f.amount, f.account_id, f.direction, f.biz_no, f.happened_at, e.id AS advance_event_id
+       FROM finance_account_transactions f
+       LEFT JOIN payment_receipts r ON r.id=f.biz_id AND r.deleted_at IS NULL AND r.type=2
+         AND f.direction=? AND f.amount>0 AND MOD(f.amount,0.01)=0
+         AND BINARY f.biz_no=BINARY CONCAT(r.receipt_no,'-RF')
+       LEFT JOIN party_ledger_events e ON e.baseline_key=CONCAT('advance_refund:',f.id)
+         AND BINARY e.baseline_key=BINARY CONCAT('advance_refund:',f.id)
+         AND e.receipt_id=r.id AND e.type=r.type AND e.party_id <=> r.party_id
+         AND BINARY e.party_name=BINARY r.party_name AND BINARY e.party_name=BINARY f.party_name
+         AND BINARY e.event_type=BINARY 'CUSTOMER_ADVANCE_REFUND'
+         AND BINARY e.document_no=BINARY f.biz_no AND e.delta=f.amount AND e.business_date=f.happened_at
+      WHERE f.biz_type=? AND f.biz_id=? ORDER BY f.id${lock ? ' FOR SHARE OF f' : ''}`,
+    [accountSvc.DIRECTION.OUT, accountSvc.BIZ_TYPE.REFUND, row.id],
+  )
+  return funds.filter(fund => !fund.advance_event_id || fund.biz_no === row.refund_no)
+}
+
 async function readRefund(db, id, scopeWarehouseIds, trace) {
   const [[row]] = await db.query(
     `SELECT ro.*, fa.name AS account_name
@@ -133,10 +154,7 @@ async function readRefund(db, id, scopeWarehouseIds, trace) {
      UNION SELECT COALESCE(i.warehouse_id, s.warehouse_id) FROM sale_order_items i
        JOIN sale_orders s ON s.id=i.order_id WHERE i.order_id=?`, [row.sale_order_id, row.sale_order_id],
   )
-  const [funds] = await db.query(
-    'SELECT id,amount,account_id,direction,biz_no,happened_at FROM finance_account_transactions WHERE biz_type=? AND biz_id=? ORDER BY id',
-    [accountSvc.BIZ_TYPE.REFUND, id],
-  )
+  const funds = await refundFunds(db, row)
   const matching = funds.filter(fund => Number(fund.direction) === accountSvc.DIRECTION.OUT && fund.biz_no === row.refund_no
     && Number(fund.account_id) === Number(row.account_id))
   const effectiveDate = ymdOf(row.refund_date) || beijingTodayYmd()
@@ -341,6 +359,8 @@ async function execute(id, operator, scopeWarehouseIds = null, requestKey = null
 
   const conn = await pool.getConnection()
   try {
+    // 锁住本张退款单串行出账，避免查无同号流水时锁住其他退款即将插入的索引间隙。
+    await conn.query('SET TRANSACTION ISOLATION LEVEL READ COMMITTED')
     await conn.beginTransaction()
     const row = await lockStatusRow(conn, {
       table: 'refund_orders', id,
@@ -374,11 +394,10 @@ async function execute(id, operator, scopeWarehouseIds = null, requestKey = null
     }
     // 统一加锁顺序：finance_accounts → reconciliation_statements → payment_records
     await conn.query('SELECT id FROM finance_accounts WHERE id=? FOR UPDATE', [row.account_id])
-    if (expectedPreview) {
-      const [funds] = await conn.query(
-        'SELECT id FROM finance_account_transactions WHERE biz_type=? AND biz_id=? FOR SHARE', [accountSvc.BIZ_TYPE.REFUND, id],
-      )
-      if (funds.length) throw refundPreviewConflict()
+    const funds = await refundFunds(conn, row, { lock: true })
+    if (funds.length) {
+      if (expectedPreview) throw refundPreviewConflict()
+      throw new AppError('该退款单已有出账或存在待核对的资金流水，请先核对原单', 409, 'REFUND_FUND_CONFLICT')
     }
     const [stmtRows] = await conn.query(
       'SELECT DISTINCT statement_id FROM reconciliation_statement_items WHERE record_id = ? ORDER BY statement_id',

@@ -31,6 +31,7 @@ function fixture({ pending = [], lines = [1, 2], header = 1, replay = false, sta
   const db = {
     async beginTransaction() { events.push('begin') }, async commit() { events.push('commit') }, async rollback() { events.push('rollback') }, release() { events.push('release') },
     async query(sql, params = []) {
+      if (sql === 'SET TRANSACTION ISOLATION LEVEL READ COMMITTED') { events.push('committed-read'); return [] }
       if (sql === 'SET TRANSACTION ISOLATION LEVEL REPEATABLE READ') { events.push('repeatable'); return [] }
       if (sql === 'START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY') { events.push('snapshot'); return [] }
       queries.push({ sql, params: copy(params) })
