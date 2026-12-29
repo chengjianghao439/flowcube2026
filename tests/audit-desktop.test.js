@@ -376,12 +376,12 @@ test('packaged app ignores FLOWCUBE_UPDATE_MANIFEST_PUBLIC_KEY env override', as
 })
 
 // 使用真实主进程注册的生命周期回调，显示器、定时器、原生对话框由测试驱动。
-async function windowHarness(t) {
+async function windowHarness(t, launch = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'flowcube-window-test-'))
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
   const app = Object.assign(new EventEmitter(), {
     getVersion: () => '1.0.0', getPath: () => dir, requestSingleInstanceLock: () => true,
-    whenReady: () => Promise.resolve(), quit() {},
+    whenReady: () => Promise.resolve(), quit() {}, isPackaged: launch.packaged,
   })
   const area = { x: 0, y: 0, width: 1280, height: 720 }
   const screen = Object.assign(new EventEmitter(), {
@@ -423,7 +423,7 @@ async function windowHarness(t) {
     }
   }
   const electron = {
-    app, screen, BrowserWindow, Menu: {},
+    app, screen, BrowserWindow, Menu: {}, shell: { readShortcutLink: launch.readLink },
     ipcMain: { handle() {}, on: (name, fn) => messages.set(name, fn) },
     dialog: { showMessageBox: (_, options) => new Promise(resolve => {
       boxes.push({ ...options, answer: response => resolve({ response }) })
@@ -435,8 +435,11 @@ async function windowHarness(t) {
   }
   load('desktop/main.js', {
     electron, 'electron-log/main': quiet, './lib/localPrint': {},
+    './lib/startMenu': { reconcileStartMenu: launch.reconcile },
     './lib/updateCheck': { supportsWindowsUpdate: () => false, getUpdateState: () => ({ stage: 'idle' }) },
   }, {
+    process: { env: { ProgramData: 'common' }, platform: launch.platform ?? process.platform, on() {},
+      resourcesPath: dir, argv: launch.argv ?? [], execPath: 'desktop.exe' },
     setTimeout(fn, ms) { timers.set(fn, ms); return fn },
     clearTimeout(fn) { timers.delete(fn) },
   })
@@ -692,4 +695,153 @@ test('旧恢复提示期间新主文档再次崩溃，旧选择失效，新的�
   assert.equal(win.isDestroyed(), true)
   assert.equal(boxes.length, 2)
   assert.equal(loads.length, 3)
+})
+
+test('只在安装版 Windows 更新重启时静默核对入口，读取失败不阻塞开窗', async t => {
+  for (const [platform, packaged, argv, expected] of [
+    ['win32', true, ['--updated'], 1], ['win32', true, [], 0],
+    ['win32', false, ['--updated'], 0], ['darwin', true, ['--updated'], 0],
+  ]) {
+    const calls = []
+    const h = await windowHarness(t, {
+      platform, packaged, argv, readLink: p => 'link-' + p,
+      reconcile: async opts => { calls.push(opts); throw Error('menu locked') },
+    })
+    assert.equal(calls.length, expected)
+    if (expected) {
+      assert.equal(calls[0].appData, h.app.getPath('appData'))
+      assert.equal(calls[0].programData, 'common')
+      assert.equal(calls[0].exe, 'desktop.exe')
+      assert.equal(calls[0].readShortcutLink('one'), 'link-one')
+    }
+    assert.equal(h.loads.length, 1)
+    assert.equal(h.boxes.length, 0)
+  }
+})
+
+function menuFixture(t, relative = '极序 Flow.lnk') {
+  const { reconcileStartMenu } = require('../desktop/lib/startMenu')
+  const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'flow-menu-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const exe = path.join(root, '极序 Flow.exe')
+  fs.writeFileSync(exe, 'test')
+  const appData = path.join(root, 'personal')
+  const programData = path.join(root, 'common')
+  const programs = path.join('Microsoft', 'Windows', 'Start Menu', 'Programs')
+  const user = path.join(appData, programs, relative)
+  const publicLink = path.join(programData, programs, relative)
+  const backup = path.join(appData, 'FlowCube', 'StartMenuBackup')
+  const bytes = Buffer.alloc(100)
+  Buffer.from('4c0000000114020000000000c000000000000046', 'hex').copy(bytes)
+  bytes.writeUInt32LE(1, 60)
+  for (const p of [user, publicLink]) {
+    fs.mkdirSync(path.dirname(p), { recursive: true })
+    fs.writeFileSync(p, bytes)
+  }
+  const common = { target: exe, appUserModelId: 'com.flowcube.erp', cwd: root, args: '', icon: exe, iconIndex: 0, description: '极序 Flow' }
+  const personal = { ...common }
+  const run = (readShortcutLink = p => p === user ? personal : common) =>
+    reconcileStartMenu({ appData, programData, exe, readShortcutLink })
+  return { run, user, publicLink, bytes, common, personal, backup, exe, appData, programData }
+}
+
+test('Windows 更新将相同目标的个人入口原样备份，保留公共入口，重复执行和还原后不再移动', async t => {
+  for (const name of ['极序 Flow.lnk', '极序 Flow/.lnk', '极序 Flow/极序 Flow.lnk']) {
+    const { run, user, publicLink, bytes, backup } = menuFixture(t, name)
+    assert.equal(await run(), true)
+    assert.deepEqual(fs.readFileSync(publicLink), bytes)
+    assert.equal(fs.existsSync(user), false)
+    const saved = path.join(backup, name + '.bak')
+    assert.deepEqual(fs.readFileSync(saved), bytes)
+    assert.equal(await run(), false)
+    fs.copyFileSync(saved, user)
+    assert.equal(await run(), false)
+    assert.deepEqual(fs.readFileSync(user), bytes)
+    assert.deepEqual(fs.readFileSync(saved), bytes)
+  }
+})
+
+test('Windows 更新兼容个人入口缺省的属性，必须实际指向相同程序', async t => {
+  const { run, user, publicLink, personal, backup, bytes } = menuFixture(t)
+  const folder = path.join(path.dirname(user), '极序 Flow')
+  const nested = path.join(folder, '.lnk')
+  fs.mkdirSync(folder)
+  fs.renameSync(user, nested)
+  const legacy = { ...personal, appUserModelId: '', description: '', icon: '', cwd: '' }
+  fs.appendFileSync(nested, 'legacy')
+  const expected = fs.readFileSync(nested)
+  assert.equal(await run(p => p === nested ? legacy : personal), true)
+  assert.deepEqual(fs.readFileSync(publicLink), bytes)
+  assert.deepEqual(fs.readFileSync(path.join(backup, '极序 Flow', '.lnk.bak')), expected)
+})
+
+test('Windows 更新遇到多份候选、损坏文件或备份目录冲突，不改动菜单', async t => {
+  const { run, user, publicLink, backup, bytes, exe } = menuFixture(t)
+  const nested = path.join(path.dirname(user), '极序 Flow', '极序 Flow.lnk')
+  fs.mkdirSync(path.dirname(nested))
+  fs.copyFileSync(user, nested)
+  assert.equal(await run(), false)
+  assert.deepEqual(fs.readFileSync(nested), bytes)
+  fs.unlinkSync(nested)
+  fs.writeFileSync(user, Buffer.alloc(120))
+  assert.equal(await run(), false)
+  assert.deepEqual(fs.readFileSync(user), Buffer.alloc(120))
+  fs.writeFileSync(user, bytes)
+  fs.mkdirSync(backup, { recursive: true })
+  assert.equal(await run(), false)
+  fs.rmdirSync(backup)
+  fs.unlinkSync(exe)
+  assert.equal(await run(), false)
+  assert.deepEqual(fs.readFileSync(user), bytes)
+  assert.deepEqual(fs.readFileSync(publicLink), bytes)
+})
+
+test('Windows 更新保留唯一入口、其他应用与自定义的启动方式', async t => {
+  const { run, personal, common, user, publicLink, backup, bytes } = menuFixture(t)
+  for (const change of [{ target: 'D:\\极序 Flow.exe' }, { args: '--other' }, { cwd: 'E:\\' },
+    { appUserModelId: 'other.app' }, { description: '自定义' }, { icon: 'custom.ico' }, { iconIndex: 1 }]) {
+    Object.assign(personal, common, change)
+    assert.equal(await run(), false)
+    assert.deepEqual(fs.readFileSync(user), bytes)
+  }
+  Object.assign(personal, common)
+  for (const [offset, value] of [[20, 0x2000], [60, 3], [64, 0x241]]) {
+    const modified = Buffer.from(bytes)
+    modified.writeUInt32LE(value, offset)
+    fs.writeFileSync(user, modified)
+    assert.equal(await run(), false)
+    assert.deepEqual(fs.readFileSync(user), modified)
+  }
+  fs.writeFileSync(user, bytes)
+  common.appUserModelId = personal.appUserModelId = ''
+  assert.equal(await run(), false)
+  common.appUserModelId = personal.appUserModelId = 'com.flowcube.erp'
+  fs.unlinkSync(publicLink)
+  assert.equal(await run(), false)
+  assert.deepEqual(fs.readFileSync(user), bytes)
+  assert.equal(fs.existsSync(backup), false)
+})
+
+test('Windows 更新遇到路径跳转、快捷方式读错、用户修改或公共入口消失，保留个人入口', async t => {
+  const { run, user, publicLink, common, bytes, appData, backup } = menuFixture(t)
+  await assert.rejects(run(() => { throw Error('cannot read shortcut') }), /cannot read/)
+  const real = appData + '-redirected'
+  fs.renameSync(appData, real)
+  fs.symlinkSync(real, appData, 'junction')
+  assert.equal(await run(), false)
+  assert.deepEqual(fs.readFileSync(user), bytes)
+  fs.unlinkSync(appData)
+  fs.renameSync(real, appData)
+  assert.equal(await run(p => {
+    if (p === user) fs.appendFileSync(user, 'custom')
+    return common
+  }), false)
+  assert.equal(fs.statSync(user).size, bytes.length + 6)
+  fs.writeFileSync(user, bytes)
+  assert.equal(await run(p => {
+    if (p === user) fs.unlinkSync(publicLink)
+    return common
+  }), false)
+  assert.deepEqual(fs.readFileSync(user), bytes)
+  assert.equal(fs.existsSync(backup), false)
 })
