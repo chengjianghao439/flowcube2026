@@ -6,8 +6,8 @@ async function main(){const c=await setup('repair-regression');const errors=[]
 const test=async(name,fn)=>{try{const result=await fn();c.record(name,{},result,'修复契约','pass')}catch(e){errors.push(name);c.record(name,{}, {error:e.message},'修复契约','fail')}}
 try{
  const root=process.env.FLOWCUBE_REPO_ROOT,op=c.req('backend/src/utils/operationRequest'),old=op.startCleanupSweeper;op.startCleanupSweeper=()=>{}
- let cleanup
- try{const p=root+'/backend/src/scheduler.js',m=new Module(p,module);m.filename=p;m.paths=Module._nodeModulePaths(path.dirname(p));m._compile(fs.readFileSync(p,'utf8')+'\nconst captured={};startWorker=(n,f)=>{captured[n]=f};module.exports.capture=()=>{startScheduler();return captured};',p);cleanup=m.exports.capture()['inventory-log-cleanup']}finally{op.startCleanupSweeper=old}
+ let cleanup, cleanupScans
+ try{const p=root+'/backend/src/scheduler.js',m=new Module(p,module);m.filename=p;m.paths=Module._nodeModulePaths(path.dirname(p));m._compile(fs.readFileSync(p,'utf8')+'\nconst captured={};startWorker=(n,f)=>{captured[n]=f};module.exports.capture=()=>{startScheduler();return captured};',p);const workers=m.exports.capture();cleanup=workers['inventory-log-cleanup'];cleanupScans=workers['scan-log-cleanup']}finally{op.startCleanupSweeper=old}
  const { CONTAINER_STATUS } = c.req('backend/src/engine/containerEngine')
  const transfer = async (x, a, b, close = false) => {
    const d = await c.ok('POST', '/transfer', {
@@ -384,6 +384,125 @@ try{
      rounds.push({ pair, race })
    }
    return rounds
+ })
+ await test('过期扫码仅清理已结束任务，进行中和找不到任务的记录原样保留', async () => {
+   const { assertTaskPickScanClosure } = c.req('backend/src/modules/warehouse-tasks/warehouse-tasks.helpers')
+   const x = await c.receive('scanage', 1)
+   const tasks = []
+   for (let status = 1; status <= 8; status++) {
+     const id = await c.insert(`INSERT INTO warehouse_tasks
+         (task_no,sale_order_id,sale_order_no,customer_id,customer_name,warehouse_id,warehouse_name,status,task_type)
+         VALUES (?,1,?,?,?,?,?,?,'sale_out')`, [c.mark+'S'+status, c.mark, c.customer.id, c.mark, c.a.id, c.a.name, status])
+     const item = await c.insert(`INSERT INTO warehouse_task_items
+         (task_id,product_id,product_code,product_name,unit,required_qty,picked_qty)
+         VALUES (?,?,?,?,'个',1,1)`, [id, x.product.id, x.product.code, x.product.name])
+     tasks.push({ id, item })
+   }
+   const active = tasks[5]
+   await c.pool.query('UPDATE inventory_containers SET locked_by_task_id=? WHERE id=?', [active.id,x.containerId])
+   const noTask = 88005500
+   assert.equal((await c.rows('SELECT id FROM warehouse_tasks WHERE id=?', [noTask])).length, 0)
+   const scan = async (task, days) => {
+     for (const purpose of [1,2,3]) {
+       await c.pool.query(`INSERT INTO scan_logs
+         (task_id,item_id,container_id,barcode,product_id,qty,scan_mode,scan_purpose,scanned_at)
+         VALUES (?,?,?,?,?,1,'整件',?,DATE_SUB(NOW(), INTERVAL ? DAY))`,
+         [task.id,task.item,x.containerId,x.barcode,x.product.id,purpose,days])
+     }
+   }
+   for (const task of [...tasks,{id:noTask,item:active.item}]) await scan(task, 181)
+   await scan(tasks[6], 45)
+   await scan(tasks[7], 1)
+   const read = async () => c.rows('SELECT id,task_id,item_id,container_id,barcode,qty,scan_purpose,scanned_at FROM scan_logs WHERE product_id=? ORDER BY id', [x.product.id])
+   const before = await read()
+   assert.equal(before.length, 33)
+   await assertTaskPickScanClosure(c.pool, active.id)
+   const config = process.env.SCAN_LOG_TTL_DAYS
+   try {
+     delete process.env.SCAN_LOG_TTL_DAYS
+     const removed = await cleanupScans()
+     const remaining = await read()
+     console.log('扫码保留期', { before:before.length, removed, remaining:remaining.length,
+       active:remaining.filter(row => row.task_id === active.id).length })
+     assert.equal(removed, 6)
+     assert.deepEqual(remaining, [...before.slice(0,18), ...before.slice(24)])
+     process.env.SCAN_LOG_TTL_DAYS = '30'
+     assert.equal(await cleanupScans(), 3)
+     assert.deepEqual(await read(), [...before.slice(0,18), ...before.slice(24,27), ...before.slice(30)])
+     assert.equal(await cleanupScans(), 0)
+     // 持有进行中任务及其扫码行的排他锁，清理另一张终态任务不应等待现场作业。
+     await scan(tasks[7], 90)
+     const activeConn = await c.pool.getConnection()
+     const sweeper = await c.apiPool.getConnection()
+     const originalQuery = c.apiPool.query
+     try {
+       await activeConn.beginTransaction()
+       await activeConn.query('SELECT id FROM warehouse_tasks WHERE id=? FOR UPDATE', [active.id])
+       const locked = remaining.find(row => row.task_id === active.id && row.scan_purpose === 1)
+       assert.ok(locked)
+       await activeConn.query('SELECT id FROM scan_logs WHERE id=? FOR UPDATE', [locked.id])
+       await sweeper.query('SET SESSION innodb_lock_wait_timeout=1')
+       c.apiPool.query = sweeper.query.bind(sweeper)
+       try {
+         assert.equal(await cleanupScans(), 3)
+       } catch (e) {
+         console.log('清理过期扫码同时现场持锁', e.code)
+         throw e
+       }
+     } finally {
+       c.apiPool.query = originalQuery
+       sweeper.destroy()
+       try { await activeConn.rollback() } finally { activeConn.release() }
+     }
+     await assertTaskPickScanClosure(c.pool, active.id)
+     await c.pool.query('UPDATE warehouse_tasks SET status=7 WHERE id=?', [active.id])
+     await c.pool.query('UPDATE inventory_containers SET locked_by_task_id=NULL WHERE id=?', [x.containerId])
+     assert.equal(await cleanupScans(), 3)
+     assert.deepEqual(await read(), [...before.slice(0,15), ...before.slice(24,27), ...before.slice(30)])
+     // 候选查出后若时间或归属变化，删除时仍必须再次校验。只修改本次合成行。
+     await scan(tasks[7], 90)
+     const stale = (await read()).slice(-3)
+     let injected = false
+     try {
+       c.apiPool.query = async function(sql, args) {
+         if (!injected && /DELETE FROM scan_logs/.test(sql)) {
+           injected = true
+           await c.pool.query('UPDATE scan_logs SET scanned_at=NOW() WHERE id=?', [stale[0].id])
+           await c.pool.query('UPDATE scan_logs SET task_id=?,item_id=? WHERE id=?', [tasks[0].id,tasks[0].item,stale[1].id])
+         }
+         return originalQuery.call(this,sql,args)
+       }
+       assert.equal(await cleanupScans(), 1)
+       assert.ok(injected)
+     } finally { c.apiPool.query = originalQuery }
+     assert.deepEqual((await read()).slice(-2).map(row => row.id), [stale[0].id, stale[1].id])
+     // 大批过期数据仍按 500 行、每轮四条 SQL 的上限执行。
+     const rows = Array.from({length:1501}, () => [tasks[7].id,tasks[7].item,x.containerId,x.barcode,x.product.id,1,'整件',2,'2010-01-01 08:00:00'])
+     await c.pool.query('INSERT INTO scan_logs(task_id,item_id,container_id,barcode,product_id,qty,scan_mode,scan_purpose,scanned_at) VALUES ?', [rows])
+     const writes = []
+     let statements = 0
+     try {
+       c.apiPool.query = async function(sql,args) {
+         statements++
+         const result = await originalQuery.call(this,sql,args)
+         if (/DELETE FROM scan_logs/.test(sql)) writes.push(result[0].affectedRows)
+         return result
+       }
+       const removed = await cleanupScans()
+       assert.ok(removed <= 1500)
+       assert.ok(statements <= 4)
+       assert.ok(writes.every(n => n > 0 && n <= 500))
+       console.log('扫码清理批次', { statements, writes, removed })
+       let total = removed
+       for (let i=0; i<4 && total<1501; i++) total += await cleanupScans()
+       assert.equal(total, 1501)
+     } finally { c.apiPool.query = originalQuery }
+     assert.equal((await read()).length, 23)
+     return { original: before.length, removed, preserved: remaining.length }
+   } finally {
+     if (config === undefined) delete process.env.SCAN_LOG_TTL_DAYS
+     else process.env.SCAN_LOG_TTL_DAYS = config
+   }
  })
 }finally{await c.close()}
 console.log(JSON.stringify({failures:errors}));if(errors.length)process.exitCode=1
