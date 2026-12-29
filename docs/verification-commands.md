@@ -390,6 +390,10 @@ npm run test:permissions
 
 套单来源不完整或存在矛盾时，重算金额与差异标记都为空，按 `review_reason` 核对出库批次（`missing_dispatch`、`dispatch_basis`）、实际退货（`return_basis`）、折让（`adjustment_source`）、原单身份（`source_identity`）或分值（`legacy_precision`）。疑点保留在原检查的计数中，命令仍返回 2。核验见 `npm run repair:smoke-ephemeral` 和 `smoke:sale-commercial-lifecycle`。
 
+采购的 `purchase_payable_proof` 对有冻结依据的采购单和仍有应付投影的采购单分批核查。每页最多 200 单，统计和样本规则同普通销售。逐行核对原价、原预算与实收仓库，按已审上架量、已执行退货和生效折让重算。合法超收沿原采购规则。未审核入库不提前转为应付。退货先后顺序可以与开单顺序不同，逐张核对退货编号、冲减额和各原行退货量。应付恰好相差一分也要复核。
+
+`receipt_source` 指实收行或仓库来源矛盾，`payment_projection` 指应付上保存的数量、已退来源或金额与业务事实不符，`return_basis` 指无法还原原退货凭据。其余原因按普通单说明。没有完整依据时不返回重算金额。用 `npm run repair:smoke-ephemeral` 验证两张同价采购行错记的反例，用 `npm run smoke:go-live-owned` 验证采购退货真实出库后仅替换关联编号仍能检出。
+
 `purchase_payable_projection` 保留原先大于一分的疑点。仅旧单整分、未发现来源冲突时也报告恰好一分差异。缺应付按零比较，未发现差额不代表已验证冻结分摊。若 `expected_amount` 为空，按 `review_reason` 人工核对冻结计价依据（`frozen_cash_basis`）、原单来源（`source_identity`）或历史精度（`legacy_precision`），不可按空值补零。回归在 `npm run repair:smoke-ephemeral` 的专属库执行，含混单、旧单、分摊、批量差异计数与样本上限。
 
 ### 采购修复与仓库专项回归

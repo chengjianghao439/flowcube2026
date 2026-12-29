@@ -26,6 +26,7 @@ test('一致性扫描：状态口径、真实异常与完整计数', async t => 
     await verifyMoneyChecks(t, c)
     await verifyKitReceivables(t, c)
     await verifyOrdinaryReceivables(t, c)
+    await verifyFrozenPayables(t, c)
     await verifyReservationCoverage(t, c)
     await verifyPartyChecks(t, c)
     await verifyRefundChecks(t, c)
@@ -726,6 +727,79 @@ async function verifyOrdinaryReceivables(t, c) {
       assert.equal(found.get(id).review_reason, reason)
       assert.equal(found.get(id).projection_mismatch, null)
       assert.equal(found.get(id).expected_amount, null)
+    }
+  }))
+}
+
+async function verifyFrozenPayables(t, c) {
+  await t.test('采购按原行核对已审上架、账款凭据及生效调整。相同总额不代表收货来源相同', () => withFixture(c, async () => {
+    const money = require('../backend/src/modules/purchase/purchase.cash-money')
+    const ids = Array.from({ length: 218 }, (_, i) => 99101 + i)
+    const lines = id => [1, 2].map(n => ({
+      id: id * 10 + n, order_id: id, product_id: n, quantity: 1, unit: '件', unit_price: 1, amount: 1,
+    }))
+    const bases = new Map(ids.map(id => [id, money.freezeBasis({
+      id, supplier_id: 91, warehouse_id: 901, total_amount: 2,
+    }, lines(id))]))
+    await c.query(`INSERT INTO purchase_orders
+      (id,order_no,supplier_id,supplier_name,warehouse_id,warehouse_name,operator_id,operator_name,
+       status,total_amount,cash_basis) VALUES ?`,
+    [ids.map(id => [id, 'AUD-PO-' + id, id === 99105 ? 92 : 91, '合成', 901, '合成', 1, '验收', 3, 2,
+      id === 99109 ? null : id === 99116 ? 'null' : JSON.stringify(bases.get(id))])])
+    await c.query(`INSERT INTO purchase_order_items
+      (id,order_id,product_id,product_code,product_name,unit,quantity,unit_price,amount) VALUES ?`,
+    [ids.flatMap(id => lines(id).map(i => [i.id, id, i.product_id, 'QA' + i.product_id, '样品', '件', 1, 1, 1]))])
+    await c.query(`INSERT INTO inbound_tasks(id,task_no,purchase_order_id,warehouse_id,status,audit_status) VALUES ?`,
+      [ids.map(id => [id, 'AUD-IB-' + id, id, id === 99106 ? 902 : 901, id === 99110 ? 2 : 4, id === 99110 ? 0 : 1])])
+    await c.query(`INSERT INTO inbound_task_items
+      (task_id,purchase_order_id,purchase_item_id,product_id,product_name,ordered_qty,received_qty,putaway_qty) VALUES ?`,
+    [ids.map(id => [id, id, id * 10 + 1, 1, '样品', 1, id === 99117 ? 2 : 1, id === 99117 ? 2 : 1])])
+    await c.query(`INSERT INTO payment_records
+      (id,type,order_id,order_no,party_id,party_name,total_amount,balance,cash_projection) VALUES ?`,
+    [ids.filter(id => ![99110, 99111].includes(id)).map(id => {
+      const quantity = id === 99117 ? 2 : 1
+      const itemId = id * 10 + (id === 99104 ? 2 : 1)
+      const stored = money.payableProjection(bases.get(id), [{ id: itemId, quantity }], [])
+      if (id === 99114) stored.auditedReceived[0] = null
+      if (id === 99115) stored.executedReturns = [{ returnId: 88, credit: '0.00', items: [{ purchaseItemId: itemId, quantity: 1 }] }]
+      const amount = id === 99102 || id > 99117 ? 0.99 : id === 99103 ? 1.01 : id === 99107 ? 0.70 : quantity
+      return [id, 1, id, 'AUD-PO-' + id, [99105, 99118].includes(id) ? 92 : 91, '合成', amount, amount, id === 99112 ? null : JSON.stringify(stored)]
+    })])
+    await c.query(`INSERT INTO payment_adjustments
+      (adjust_no,adjust_type,payment_record_id,party_type,party_id,amount,account_code,business_date,reason,status) VALUES
+      ('P-1','discount',99107,1,91,0.10,'6603',CURDATE(),'合成',1),
+      ('P-2','discount',99107,1,91,0.20,'6603',CURDATE(),'合成',1),
+      ('P-3','discount',99113,1,91,0.30,'6603',CURDATE(),'冲销',2),
+      ('P-4','discount',99108,1,92,0.10,'6603',CURDATE(),'错配',1)`)
+    const [legacy] = await c.query(checks.find(x => x.id === 'purchase_payable_projection').sql)
+    assert.equal(legacy.some(r => Number(r.id) === 99104), false)
+    const check = checks.find(x => x.id === 'purchase_payable_proof')
+    assert.ok(check, '原应付总额相同，仍要核对实际收货来源')
+    let reads = 0
+    const result = await check.scan({ query(sql, args) {
+      reads++
+      assert.match(sql, /^\s*(SELECT|WITH)\b/i)
+      assert.doesNotMatch(sql, /FOR (UPDATE|SHARE)/i)
+      return c.query(sql, args)
+    } })
+    const found = new Map(result.samples.map(row => [Number(row.id), row]))
+    console.log('采购单分批只读核对', { orders: result.examined, reads, count: result.count, samples: found.size })
+    assert.equal(result.examined, ids.length)
+    assert.equal(result.count, 213)
+    assert.equal(found.size, 100)
+    assert.ok(reads <= 18, '采购凭据须批量读取')
+    for (const id of [99101, 99107, 99110, 99113, 99117]) assert.equal(found.has(id), false)
+    for (const id of [99102, 99103, 99111]) {
+      assert.equal(+found.get(id).expected_amount, 1)
+      assert.equal(found.get(id).projection_mismatch, 1)
+      assert.equal(found.get(id).review_reason, null)
+    }
+    for (const [id, reason] of [[99104, 'payment_projection'], [99105, 'cash_basis'], [99106, 'receipt_source'],
+      [99108, 'adjustment_source'], [99109, 'missing_basis'], [99112, 'payment_projection'],
+      [99114, 'payment_projection'], [99115, 'payment_projection'], [99116, 'cash_basis'], [99118, 'source_identity']]) {
+      assert.equal(found.get(id).review_reason, reason)
+      assert.equal(found.get(id).expected_amount, null)
+      assert.equal(found.get(id).projection_mismatch, null)
     }
   }))
 }

@@ -88,6 +88,14 @@ function payableProjection(snapshot,auditedRows,executed){
   if(credit<0n)review('已执行退货金额不能为负')
   return {version:1,cashPolicy:POLICY,orderId:Number(b.snapshot.orderId),basisHash:basisHash(snapshot),auditedReceived:vectorText(b,quantityVector(b,auditedRows)),gross:cash.cashText(gross),executedCredit:cash.cashText(credit),pendingCredit:cash.cashText(credit>gross?credit-gross:0n),payable:cash.cashText(gross>credit?gross-credit:0n),executedReturns:executed}
 }
+function proofRows(rows) {
+  return Array.isArray(rows) && rows.every(row => row && typeof row === 'object' && !Array.isArray(row))
+}
+
+function proofReturns(rows) {
+  return proofRows(rows) && rows.every(row => proofRows(row.items))
+}
+
 function parseProof(value){
   try{const p=typeof value==='string'?JSON.parse(value):value;if(p&&p.version===1&&p.cashPolicy===POLICY)return p}catch{}
   review('退货缺少创建时冻结分预算，请取消未执行旧单后重新创建或人工核对历史')
@@ -184,7 +192,7 @@ function validateReturn(snapshot,row,rows,original=null){
   const b=parseBasis(snapshot),p=parseProof(row.cash_execution_basis)
   if(Number(row.purchase_order_id)!==Number(b.snapshot.orderId)||Number(row.supplier_id)!==Number(b.snapshot.supplierId)||Number(row.warehouse_id)!==Number(b.snapshot.warehouseId)
     ||p.orderId!==Number(b.snapshot.orderId)||p.basisHash!==basisHash(snapshot)||p.returnId!==Number(row.id)||p.returnNo!==row.return_no
-    ||p.supplierId!==Number(row.supplier_id)||p.warehouseId!==Number(row.warehouse_id)||!Array.isArray(p.items)||!Array.isArray(p.received)||!Array.isArray(p.priorReservations)||!rows.length)review('退货冻结来源身份不一致')
+    ||p.supplierId!==Number(row.supplier_id)||p.warehouseId!==Number(row.warehouse_id)||!proofRows(p.items)||!proofRows(p.received)||!proofReturns(p.priorReservations)||!rows.length)review('退货冻结来源身份不一致')
   if (original) assertOriginalItems(b, original)
   const actual=returnItems(rows),saved=new Map(p.items.map(i=>[Number(i.id),i])),ids=new Set()
   for(const i of actual){
@@ -201,7 +209,7 @@ function validateReturn(snapshot,row,rows,original=null){
 }
 function validateProjection(snapshot,value,total){
   const p=parseProof(value)
-  if(!Array.isArray(p.auditedReceived)||!Array.isArray(p.executedReturns))review('原应付缺少已审/已退投影')
+  if(!proofRows(p.auditedReceived)||!proofReturns(p.executedReturns))review('原应付缺少已审/已退投影')
   const expected=payableProjection(snapshot,p.auditedReceived,p.executedReturns)
   for(const key of ['orderId','basisHash','gross','executedCredit','pendingCredit','payable'])if(String(p[key])!==String(expected[key]))review('原应付投影金额或来源不闭合')
   if(cash.storedCashCents(total,'原应付金额')!==cash.storedCashCents(expected.payable))review('原应付金额与原投影不一致')

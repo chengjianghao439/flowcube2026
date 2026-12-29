@@ -1,11 +1,12 @@
 'use strict'
 // 生产可用的只读检查；完整异常计数、有界样本，任何 SQL 失败显式记为 error。
 const path = require('node:path')
+const { scanPurchasePayables } = require('./audit-purchase-payables.cjs')
 const { scanOrdinaryReceivables } = require('./audit-ordinary-receivables.cjs')
 const { saleReceivableProjection } = require('./audit-sale-receivables.cjs')
 const { advanceRefundJoins, refundOrderJoin, advanceRefundTotals } = require('../src/modules/payments/advance-refund-proof')
 const tables = ['sale_orders', 'sale_order_items', 'warehouse_tasks', 'warehouse_task_items',
-  'purchase_orders', 'purchase_order_items', 'inbound_tasks', 'inbound_task_items',
+  'purchase_orders', 'purchase_order_items', 'purchase_return_items', 'inbound_tasks', 'inbound_task_items',
   'sale_dispatch_groups', 'sale_dispatch_component_money', 'sale_commercial_groups', 'sale_commercial_refund_receipts',
   'sale_return_items', 'return_task_items', 'sale_ordinary_return_bases', 'sale_ordinary_return_receipts',
   'payment_records', 'payment_entries', 'payment_receipts', 'payment_adjustments', 'party_ledger_events',
@@ -151,6 +152,7 @@ add('purchase_payable_projection', `WITH bad_inbound AS (
     LEFT JOIN review_orders bad ON bad.id=x.id
     WHERE ABS(COALESCE(x.recorded_amount,0)-x.projected)>=0.01
   )d WHERE d.review_reason IS NULL OR ABS(COALESCE(d.recorded_amount,0)-d.projected)>0.01`, 'review_source_completeness')
+checks.push({ id: 'purchase_payable_proof', interpretation: 'review_source_completeness', scan: scanPurchasePayables })
 add('inbound_purchase_link', inboundPurchaseLink)
 add('inbound_completed_projection', `SELECT t.id,t.task_no,t.status,t.audit_status,i.id item_id,i.received_qty,i.putaway_qty
   FROM inbound_tasks t JOIN inbound_task_items i ON i.task_id=t.id WHERE t.deleted_at IS NULL AND t.status=4

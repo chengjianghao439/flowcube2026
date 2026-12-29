@@ -221,6 +221,47 @@ test('本轮真实事务与API验收', { concurrency: false }, async t => {
     await ctx.shipTask(Number(task.id), purchase.containers[0])
     assert.equal(Number((await ctx.one('SELECT status FROM purchase_returns WHERE id=?', [pr.id])).status), 3)
     assert.equal(await ctx.stock(purchase.product.id), 8)
+    // 实际出库后，换掉已执行退货的来源编号但不动应付金额，仍要能找到这笔差异。
+    const { checks } = require('../backend/scripts/audit-business-consistency.cjs')
+    const check = checks.find(row => row.id === 'purchase_payable_proof')
+    assert.ok(check)
+    const read = async () => {
+      const conn = await ctx.pool.getConnection()
+      try {
+        await conn.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ')
+        await conn.query('SET TRANSACTION READ ONLY')
+        await conn.beginTransaction()
+        return (await check.scan(conn)).samples.find(row => Number(row.id) === Number(purchase.id))
+      } finally { await conn.rollback(); conn.release() }
+    }
+    const saved = await ctx.one('SELECT cash_projection,total_amount FROM payment_records WHERE id=?', [purchase.apId])
+    assert.equal(+saved.total_amount, 80)
+    assert.equal(Number(saved.cash_projection.executedReturns[0].returnId), Number(pr.id))
+    assert.equal(await read(), undefined)
+    try {
+      await ctx.rows("UPDATE payment_records SET cash_projection=JSON_SET(cash_projection,'$.executedReturns[0].returnId',?) WHERE id=?",
+        [Number(pr.id) + 10000, purchase.apId])
+      const mismatched = await read()
+      console.log('实物采购退货只读核对', { wrongReturn: mismatched?.review_reason })
+      assert.equal(mismatched?.review_reason, 'payment_projection')
+      assert.equal(mismatched.expected_amount, null)
+      assert.equal(mismatched.projection_mismatch, null)
+    } finally {
+      await ctx.rows('UPDATE payment_records SET cash_projection=? WHERE id=?', [JSON.stringify(saved.cash_projection), purchase.apId])
+    }
+    assert.equal(await read(), undefined)
+    const { cash_execution_basis: evidence } = await ctx.one(
+      'SELECT cash_execution_basis FROM purchase_returns WHERE id=?', [pr.id])
+    try {
+      await ctx.rows(`UPDATE purchase_returns SET cash_execution_basis=
+        JSON_SET(cash_execution_basis,'$.priorReservations',JSON_ARRAY(NULL)) WHERE id=?`, [pr.id])
+      const damaged = await read()
+      assert.equal(damaged?.review_reason, 'return_basis')
+      assert.equal(damaged.expected_amount, null)
+    } finally {
+      await ctx.rows('UPDATE purchase_returns SET cash_execution_basis=? WHERE id=?', [JSON.stringify(evidence), pr.id])
+    }
+    assert.equal(await read(), undefined)
     const full = await release(s)
     assert.deepEqual([full.executedQuantity, full.releasedQuantity], [2, 0])
     budget(await sourceView(s.id), { availableQuantity: 2, actualExecutedQuantity: 2, releasedQuantity: 0 })
