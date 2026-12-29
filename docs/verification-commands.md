@@ -354,6 +354,10 @@ npm run test:permissions
 
 一致性扫描的实库反例由 `tests/audit-business-consistency.smoke.test.js` 统一从已核验的连接执行。入口和归属检查置于所有写入夹具之前，辅助函数只接收入口传入的连接。修改夹具时须同时复跑 `npm run test:repair-smoke-instance-guard` 的结构与反例检查、`npm run repair:smoke-ephemeral` 的实库验证。
 
+同一原始精度的存量金额在 MySQL 内按 DECIMAL 等值核对。账款、分录、收付款、资金流水、月结和报销相差 0.0001，或发票价税与凭证借贷相差 0.01，均须提示。收付款单同步核对状态、负数及超额核销。此规则不适用于单价乘数量、订单分摊等需另算的中间值。
+
+`statement_projection` 保留旧版超收疑点并核对单头。按全单应收付合计封顶，草稿保持不变，已确认的零额单有成员时已结清。看 `projection_mismatch` 判断单头金额或状态是否过期。若为 0 且 `review_reason=excess_paid`，单头已正确封顶，仅需核查原账超收后的退款或转余额处理。原账合计 `source_paid` 与应记 `expected_settled` 分开列示。扫描只读，不能按样本自动修账。
+
 `purchase_payable_projection` 保留原先大于一分的疑点。仅旧单整分、未发现来源冲突时也报告恰好一分差异。缺应付按零比较，未发现差额不代表已验证冻结分摊。若 `expected_amount` 为空，按 `review_reason` 人工核对冻结计价依据（`frozen_cash_basis`）、原单来源（`source_identity`）或历史精度（`legacy_precision`），不可按空值补零。回归在 `npm run repair:smoke-ephemeral` 的专属库执行，含混单、旧单、分摊、批量差异计数与样本上限。
 
 `npm run test:purchase-repair` 检查空采购来源、错行归属和定向修复守卫，已加入 Tests CI 配置；`npm run smoke:purchase-repair` 在同一专用 `flowcube_repair20260908_test` 库验证事务回滚、幂等、库存/应付不变和规范化后真实应付重算，必须与应收专项串行运行。生产只执行已授权的定向修复脚本，不执行这些测试。

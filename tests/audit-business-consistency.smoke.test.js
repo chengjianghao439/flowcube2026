@@ -23,6 +23,7 @@ test('一致性扫描：状态口径、真实异常与完整计数', async t => 
       assert.deepEqual(r.checks.filter(x => x.error), [])
     })
     await verifySourceChecks(t, c)
+    await verifyMoneyChecks(t, c)
     await c.query("INSERT INTO inbound_tasks(id,task_no,warehouse_id,status,audit_status) VALUES(9001,'TEST-AUDIT-9001',9001,3,0)")
     await c.query("INSERT INTO inbound_task_items(id,task_id,product_id,product_name,ordered_qty,received_qty,putaway_qty) VALUES(9001,9001,9001,'模拟商品',1,1,0)")
     await t.test('待上架且已收未上架，不误报已完成数量缺失', async () => {
@@ -233,5 +234,71 @@ async function verifySourceChecks(t, c) {
       (93707,'AUDIT-C-7',91,901,2,2,1,NULL,NULL,NULL),(93708,'AUDIT-C-8',91,901,2,2,1,93605,NULL,NOW()),
       (93709,'AUDIT-C-9',91,901,2,0,2,93602,NULL,NULL)`)
     assert.deepEqual(await checkRows(c, 'task_lock_leak', 93701, 93709), [93702, 93703, 93704, 93705])
+  }))
+}
+
+async function verifyMoneyChecks(t, c) {
+  await t.test('同一四位精度的原账、分录、收付与资金余额，相差 0.0001 仍报告，等值四位数不误报', () => withFixture(c, async () => {
+    await c.query(`INSERT INTO payment_records(id,type,order_no,party_name,total_amount,paid_amount,balance,status) VALUES
+      (94001,2,'A-001','模拟往来',5.0022,1.0011,4.0011,2),(94002,1,'A-002','模拟往来',5.0022,1.0011,4.0010,2),
+      (94003,2,'A-003','模拟往来',5.0022,1.0010,4.0012,2),(94004,1,'A-004','模拟往来',5.0022,1.0012,4.0010,2)`)
+    await c.query(`INSERT INTO payment_entries(record_id,amount,payment_date)
+      SELECT id,1.0011,'2026-08-08' FROM payment_records WHERE id BETWEEN 94001 AND 94004`)
+    await c.query(`INSERT INTO payment_receipts(id,receipt_no,type,party_name,amount,settled_amount,balance,status,payment_date) VALUES
+      (94001,'R-001',2,'模拟往来',5.0022,1.0011,4.0011,2,'2026-08-08'),
+      (94002,'R-002',1,'模拟往来',5.0022,1.0011,4.0012,2,'2026-08-08'),
+      (94003,'R-003',2,'模拟往来',5,6,-1,3,'2026-08-08'),
+      (94004,'R-004',1,'模拟往来',5,0,5,3,'2026-08-08'),
+      (94005,'R-005',2,'模拟往来',5,-1,6,1,'2026-08-08')`)
+    await c.query(`INSERT INTO finance_accounts(id,code,name,opening_balance,current_balance) VALUES
+      (94001,'AUD-001','模拟账户一',999999999999.1001,999999999999.2002),
+      (94002,'AUD-002','模拟账户二',999999999999.1001,999999999999.2003)`)
+    await c.query(`INSERT INTO finance_account_transactions(account_id,direction,amount,biz_type,balance_after,happened_at)
+      VALUES(94001,1,0.1001,1,999999999999.2002,'2026-08-08'),(94002,1,0.1001,1,999999999999.2002,'2026-08-08')`)
+    assert.deepEqual(await checkRows(c, 'payment_arithmetic', 94001, 94004), [94002])
+    assert.deepEqual(await checkRows(c, 'payment_entries_total', 94001, 94004), [94003, 94004])
+    assert.deepEqual(await checkRows(c, 'receipt_arithmetic', 94001, 94005), [94002, 94003, 94004, 94005])
+    assert.deepEqual(await checkRows(c, 'finance_account_balance', 94001, 94002), [94002])
+  }))
+
+  await t.test('月结核销封顶、草稿和零额状态与业务一致，保留超收线索，另检出未封顶与四位差额', () => withFixture(c, async () => {
+    await c.query(`INSERT INTO payment_records(id,type,order_no,party_name,total_amount,paid_amount,balance,status) VALUES
+      (94101,2,'B-001','模拟往来',1,1,0,3),(94102,2,'B-002','模拟往来',1,1,0,3),
+      (94103,2,'B-003','模拟往来',1,1.03,0,3),(94104,2,'B-004','模拟往来',1,1.03,0,3),
+      (94105,2,'B-005','模拟往来',0,0,0,3),(94106,2,'B-006','模拟往来',0,0,0,3),
+      (94107,2,'B-007','模拟往来',1,0.9,0.1,2),(94108,2,'B-008','模拟往来',1,0.9,0.1,2)`)
+    await c.query(`INSERT INTO reconciliation_statements(id,statement_no,type,party_name,total_amount,settled_amount,balance,status)
+      VALUES(94101,'S-001',2,'模拟往来',1,1,0,1),(94102,'S-002',2,'模拟往来',1,1,0,2),
+      (94103,'S-003',2,'模拟往来',1,1,0,3),(94104,'S-004',2,'模拟往来',1,1.03,0,3),
+      (94105,'S-005',2,'模拟往来',0,0,0,3),(94106,'S-006',2,'模拟往来',0,0,0,2),
+      (94107,'S-007',2,'模拟往来',1,0.9,0.0999,2),(94108,'S-008',2,'模拟往来',1.0001,0.9,0.1,2),
+      (94109,'S-009',2,'模拟往来',0,0,0,2)`)
+    await c.query(`INSERT INTO reconciliation_statement_items(statement_id,record_id,order_no,total_amount)
+      SELECT id,id,order_no,total_amount FROM payment_records WHERE id BETWEEN 94101 AND 94108`)
+    const [rows] = await c.query(checks.find(x => x.id === 'statement_projection').sql)
+    const results = rows.filter(r => r.id >= 94101 && r.id <= 94109).sort((a,b) => a.id - b.id)
+    assert.deepEqual(results.map(r => Number(r.id)), [94102, 94103, 94104, 94106, 94107, 94108])
+    assert.deepEqual(results.map(r => Number(r.projection_mismatch)), [1, 0, 1, 1, 1, 1])
+    assert.equal(results[1].review_reason, 'excess_paid')
+    assert.equal(Number(results[1].source_paid), 1.03)
+    assert.equal(Number(results[1].expected_settled), 1)
+    assert.equal(Number(results[2].expected_status), 3)
+  }))
+
+  await t.test('发票与凭证一分差额、报销 0.0001 均不漏报', () => withFixture(c, async () => {
+    await c.query(`INSERT INTO fin_invoices(id,invoice_type,party_name,invoice_date,amount_no_tax,tax_amount,amount_with_tax) VALUES
+      (94201,1,'模拟往来','2026-08-08',0.10,0.20,0.30),(94202,1,'模拟往来','2026-08-08',0.10,0.20,0.29)`)
+    await c.query(`INSERT INTO acct_vouchers(id,voucher_no,voucher_date,period,source_type,total_debit,total_credit) VALUES
+      (94201,'V-A','2026-08-08','202608','manual',0.01,0.01),(94202,'V-B','2026-08-08','202608','manual',0.01,0.01),
+      (94203,'V-C','2026-08-08','202608','manual',0.01,0)`)
+    await c.query(`INSERT INTO acct_voucher_entries(voucher_id,line_no,account_id,account_code,account_name,direction,amount) VALUES
+      (94201,1,1,'1001','模拟借',1,0.01),(94201,2,2,'1002','模拟贷',2,0.01),(94203,1,1,'1001','模拟借',1,0.01)`)
+    await c.query(`INSERT INTO expense_claims(id,claim_no,applicant_id,applicant_name,total_amount) VALUES
+      (94201,'E-001',1,'模拟人',0.1001),(94202,'E-002',1,'模拟人',0.1000)`)
+    await c.query(`INSERT INTO expense_claim_items(claim_id,category_id,category_name,amount,happened_at) VALUES
+      (94201,1,'模拟类',0.1001,'2026-08-08'),(94202,1,'模拟类',0.1001,'2026-08-08')`)
+    assert.deepEqual(await checkRows(c, 'invoice_arithmetic', 94201, 94202), [94202])
+    assert.deepEqual(await checkRows(c, 'voucher_balance', 94201, 94203), [94202, 94203])
+    assert.deepEqual(await checkRows(c, 'expense_amount', 94201, 94202), [94202])
   }))
 }

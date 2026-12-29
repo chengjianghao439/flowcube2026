@@ -23,12 +23,13 @@ add('payment_source_identity', `SELECT p.id,p.type,p.order_id,p.order_no,
   FROM payment_records p LEFT JOIN sale_orders s ON p.type=2 AND s.id=p.order_id
   LEFT JOIN purchase_orders b ON p.type=1 AND b.id=p.order_id WHERE p.order_id IS NOT NULL
   AND (CASE WHEN p.type=2 THEN s.id ELSE b.id END IS NULL OR p.order_no<>CASE WHEN p.type=2 THEN s.order_no ELSE b.order_no END)`)
+// 原账与流水都是 DECIMAL 定点值，直接按原精度比较。明细乘单价等需分摊的估算另按各自规则核查。
 add('payment_arithmetic', `SELECT id,type,total_amount,paid_amount,balance,status FROM payment_records
-  WHERE ABS(balance-GREATEST(0,total_amount-paid_amount))>0.0001 OR total_amount<0 OR paid_amount<0
+  WHERE balance<>GREATEST(0,total_amount-paid_amount) OR total_amount<0 OR paid_amount<0
   OR status<>CASE WHEN paid_amount>=total_amount THEN 3 WHEN paid_amount>0 THEN 2 ELSE 1 END`)
 add('payment_entries_total', `SELECT p.id,p.paid_amount,COALESCE(e.amount,0) entry_amount FROM payment_records p
   LEFT JOIN (SELECT record_id,SUM(amount) amount FROM payment_entries GROUP BY record_id)e ON e.record_id=p.id
-  WHERE ABS(p.paid_amount-COALESCE(e.amount,0))>0.0001`)
+  WHERE p.paid_amount<>COALESCE(e.amount,0)`)
 add('payment_entry_orphan', `SELECT e.id,e.record_id FROM payment_entries e LEFT JOIN payment_records p ON p.id=e.record_id WHERE p.id IS NULL`)
 add('sale_shipping_projection', `SELECT i.order_id,i.product_id,i.warehouse_id,i.shipped_qty,COALESCE(t.shipped_qty,0) task_shipped_qty
   FROM (SELECT order_id,product_id,warehouse_id,SUM(shipped_qty) shipped_qty FROM sale_order_items GROUP BY order_id,product_id,warehouse_id)i
@@ -137,23 +138,38 @@ add('return_quantities', `SELECT id,task_id,received_qty,checked_qty,rejected_qt
     OR rejected_qty>checked_qty+0.0001 OR putaway_qty>checked_qty-rejected_qty+0.0001`)
 add('refund_source', `SELECT r.id,r.payment_record_id FROM refund_orders r LEFT JOIN payment_records p ON p.id=r.payment_record_id
   WHERE r.payment_record_id IS NOT NULL AND p.id IS NULL`)
-add('receipt_arithmetic', `SELECT id,receipt_no,amount,settled_amount,balance FROM payment_receipts
-  WHERE deleted_at IS NULL AND ABS(balance-(amount-settled_amount))>0.0001`)
-add('statement_projection', `SELECT s.id,s.statement_no,s.total_amount,s.settled_amount,s.balance,COALESCE(i.amount,0) source_amount,COALESCE(i.paid,0) source_paid
-  FROM reconciliation_statements s LEFT JOIN (SELECT x.statement_id,SUM(p.total_amount) amount,SUM(p.paid_amount) paid
-    FROM reconciliation_statement_items x JOIN payment_records p ON p.id=x.record_id GROUP BY x.statement_id)i ON i.statement_id=s.id
-  WHERE s.deleted_at IS NULL AND (ABS(s.total_amount-COALESCE(i.amount,0))>0.0001 OR ABS(s.settled_amount-COALESCE(i.paid,0))>0.0001
-    OR ABS(s.balance-GREATEST(0,COALESCE(i.amount,0)-COALESCE(i.paid,0)))>0.0001)`)
+add('receipt_arithmetic', `SELECT id,receipt_no,amount,settled_amount,balance,status FROM payment_receipts
+  WHERE deleted_at IS NULL AND (balance<>amount-settled_amount OR amount<0 OR settled_amount<0 OR settled_amount>amount
+    OR status<>CASE WHEN settled_amount=0 THEN 1 WHEN settled_amount>=amount THEN 3 ELSE 2 END)`)
+// 与 realShaped / refreshSettlement 同口径。保留原始超收线索，单独标识已按上限正确核销的单据。
+add('statement_projection', `WITH live AS (
+    SELECT s.id,s.statement_no,s.total_amount,s.settled_amount,s.balance,s.status,
+      COALESCE(i.amount,0) source_amount,COALESCE(i.paid,0) source_paid,COALESCE(i.members,0) members
+    FROM reconciliation_statements s LEFT JOIN (
+      SELECT x.statement_id,SUM(p.total_amount) amount,SUM(p.paid_amount) paid,COUNT(*) members
+      FROM reconciliation_statement_items x JOIN payment_records p ON p.id=x.record_id GROUP BY x.statement_id
+    )i ON i.statement_id=s.id WHERE s.deleted_at IS NULL
+  ), expected AS (
+    SELECT live.*,LEAST(source_amount,source_paid) expected_settled,GREATEST(0,source_amount-source_paid) expected_balance,
+      CASE WHEN status=1 THEN 1 WHEN members>0 AND source_amount>=0 AND source_paid>=source_amount THEN 3 ELSE 2 END expected_status
+    FROM live
+  ), compared AS (
+    SELECT expected.*,(total_amount<>source_amount OR settled_amount<>expected_settled
+      OR balance<>expected_balance OR status<>expected_status) projection_mismatch,
+      CASE WHEN source_paid>source_amount THEN 'excess_paid' END review_reason
+    FROM expected
+  )
+  SELECT * FROM compared WHERE projection_mismatch OR review_reason IS NOT NULL`)
 add('statement_orphan', `SELECT x.id,x.statement_id,x.record_id FROM reconciliation_statement_items x
   LEFT JOIN reconciliation_statements s ON s.id=x.statement_id LEFT JOIN payment_records p ON p.id=x.record_id WHERE s.id IS NULL OR p.id IS NULL`)
 add('finance_account_balance', `SELECT a.id,a.opening_balance,a.current_balance,COALESCE(t.delta,0) transaction_delta FROM finance_accounts a
   LEFT JOIN (SELECT account_id,SUM(CASE WHEN direction=1 THEN amount ELSE -amount END) delta FROM finance_account_transactions GROUP BY account_id)t ON t.account_id=a.id
-  WHERE ABS(a.current_balance-a.opening_balance-COALESCE(t.delta,0))>0.0001`)
+  WHERE a.current_balance<>a.opening_balance+COALESCE(t.delta,0)`)
 add('invoice_arithmetic', `SELECT id,source_type,source_id,amount_no_tax,tax_amount,amount_with_tax FROM fin_invoices
-  WHERE deleted_at IS NULL AND ABS(amount_with_tax-amount_no_tax-tax_amount)>0.01`)
+  WHERE deleted_at IS NULL AND amount_with_tax<>amount_no_tax+tax_amount`)
 add('voucher_balance', `SELECT v.id,v.voucher_no,v.total_debit,v.total_credit,COALESCE(e.debit,0) entry_debit,COALESCE(e.credit,0) entry_credit FROM acct_vouchers v
   LEFT JOIN (SELECT voucher_id,SUM(IF(direction=1,amount,0)) debit,SUM(IF(direction=2,amount,0)) credit FROM acct_voucher_entries GROUP BY voucher_id)e ON e.voucher_id=v.id
-  WHERE ABS(v.total_debit-v.total_credit)>0.01 OR ABS(v.total_debit-COALESCE(e.debit,0))>0.01 OR ABS(v.total_credit-COALESCE(e.credit,0))>0.01`)
+  WHERE v.total_debit<>v.total_credit OR v.total_debit<>COALESCE(e.debit,0) OR v.total_credit<>COALESCE(e.credit,0)`)
 add('inventory_stock_projection', `SELECT d.product_id,d.warehouse_id,COALESCE(s.quantity,0) stock_qty,COALESCE(c.qty,0) container_qty FROM
   (SELECT product_id,warehouse_id FROM inventory_stock UNION SELECT product_id,warehouse_id FROM inventory_containers WHERE status=1 AND deleted_at IS NULL)d
   LEFT JOIN inventory_stock s ON s.product_id=d.product_id AND s.warehouse_id=d.warehouse_id
@@ -192,7 +208,7 @@ add('disposal_amount', `SELECT d.id,d.disposal_no,d.total_value,COALESCE(i.amoun
   WHERE d.deleted_at IS NULL AND ABS(d.total_value-COALESCE(i.amount,0))>0.01`)
 add('expense_amount', `SELECT c.id,c.claim_no,c.total_amount,COALESCE(i.amount,0) item_amount FROM expense_claims c
   LEFT JOIN (SELECT claim_id,SUM(amount) amount FROM expense_claim_items GROUP BY claim_id)i ON i.claim_id=c.id
-  WHERE c.deleted_at IS NULL AND ABS(c.total_amount-COALESCE(i.amount,0))>0.01`)
+  WHERE c.deleted_at IS NULL AND c.total_amount<>COALESCE(i.amount,0)`)
 
 async function audit(conn) {
   await conn.query('SET SESSION MAX_EXECUTION_TIME=10000')
