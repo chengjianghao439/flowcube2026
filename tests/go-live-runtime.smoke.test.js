@@ -571,3 +571,83 @@ test('本轮真实事务与API验收', { concurrency: false }, async t => {
     assert.equal(Number((await ctx.one('SELECT reserved_qty FROM sale_order_items WHERE order_id=?', [other])).reserved_qty), 8)
   })
 })
+
+test('采购冻结依据不完整时拒绝新增退货和退款，不改变在库、应付或资金', async t => {
+  const originalFor = p => ctx.one('SELECT cash_basis,total_amount FROM purchase_orders WHERE id=?', [p.id])
+  const restore = (p, old) => ctx.rows('UPDATE purchase_orders SET cash_basis=?,total_amount=? WHERE id=?',
+    [JSON.stringify(old.cash_basis), old.total_amount, p.id])
+  const brokenTotal = p => ctx.rows('UPDATE purchase_orders SET total_amount=total_amount+0.01 WHERE id=?', [p.id])
+  const state = async p => ({
+    stock: await ctx.stock(p.product.id), funds: await funds(p),
+    returns: await ctx.rows('SELECT id,status,total_amount FROM purchase_returns WHERE purchase_order_id=? ORDER BY id', [p.id]),
+    tasks: await ctx.rows(`SELECT t.id,t.status FROM warehouse_tasks t JOIN purchase_returns r ON r.id=t.return_id
+      WHERE t.task_type='purchase_return' AND r.purchase_order_id=? ORDER BY t.id`, [p.id]),
+  })
+  await t.test('采购单有 JSON 空值时不走旧单路径', async () => {
+    const p = await ctx.purchase(), old = await originalFor(p), before = await state(p)
+    try {
+      await ctx.rows("UPDATE purchase_orders SET cash_basis='null' WHERE id=?", [p.id])
+      rejected(await ctx.post('/returns/purchase', ctx.prBody(p, 1)), 409, 'PURCHASE_CASH_BASIS_REQUIRED')
+      assert.deepEqual(await state(p), before)
+    } finally { await restore(p, old) }
+    await ctx.returnPurchase(p, 1)
+  })
+  await t.test('审批时核对当前原单金额，修复前不生成出库任务', async () => {
+    const p = await ctx.purchase(), pr = await ctx.returnPurchase(p, 1)
+    const old = await originalFor(p), before = await state(p)
+    const path = '/returns/purchase/' + pr.id + '/confirm', options = { user: 'approver', key: randomUUID() }
+    try {
+      await brokenTotal(p)
+      rejected(await ctx.post(path, {}, options), 409, 'PURCHASE_CASH_BASIS_REQUIRED')
+      assert.deepEqual(await state(p), before)
+    } finally { await restore(p, old) }
+    await ctx.ok('POST', path, {}, options)
+    assert.equal((await state(p)).tasks.length, 1)
+  })
+  await t.test('新退款须核原采购，复原原键可办，已成功的原结果仍能回查', async () => {
+    const p = await ctx.purchase({ supplier: ctx.cashSupplier })
+    const entry = await pay(p, 100, { receipt: false }), pr = await ctx.returnPurchase(p, 1)
+    const old = await originalFor(p), before = await state(p), key = randomUUID()
+    const body = { operationUuid: randomUUID(), purchaseReturnId: pr.id, incomeAccountId: ctx.income.id,
+      refundDate: ctx.today, amount: '10.00', allocations: [{ entryId: Number(entry.id), amount: '10.00' }] }
+    const result = () => refundOwn(body.operationUuid, 'supplier.refund.create', key)
+    try {
+      await brokenTotal(p)
+      rejected(await ctx.post('/supplier-refunds', body, { key }), 409, 'PURCHASE_CASH_BASIS_REQUIRED')
+      assert.deepEqual(await state(p), before)
+      assert.equal((await result()).status, 'not_found')
+      assert.equal((await ctx.rows('SELECT id FROM supplier_refund_orders WHERE created_operation_uuid=?', [body.operationUuid])).length, 0)
+    } finally { await restore(p, old) }
+    const ack = await ctx.ok('POST', '/supplier-refunds', body, { key })
+    ctx.remember('refunds', ack.id)
+    try {
+      await brokenTotal(p)
+      assert.deepEqual((await result()).data, ack)
+      assert.deepEqual(await ctx.ok('POST', '/supplier-refunds', body, { key }), ack)
+      assert.deepEqual(await state(p), before)
+    } finally { await restore(p, old) }
+    const original = await originalPayments(p)
+    for (const [action, user, target] of [['confirm', 'approver', 2], ['receive', 'creator', 3]]) {
+      const route = '/supplier-refunds/' + ack.id + '/' + action
+      const request = { operationUuid: randomUUID() }, options = { key: randomUUID(), user }
+      const status = async () => Number((await ctx.one('SELECT status FROM supplier_refund_orders WHERE id=?', [ack.id])).status)
+      try {
+        await brokenTotal(p)
+        rejected(await ctx.post(route, request, options), 409, 'PURCHASE_CASH_BASIS_REQUIRED')
+        assert.equal(await status(), target - 1)
+        assert.deepEqual(await state(p), before)
+      } finally { await restore(p, old) }
+      const completed = await ctx.ok('POST', route, request, options)
+      assert.equal(completed.status, target)
+      const accepted = await state(p)
+      try {
+        await brokenTotal(p)
+        assert.deepEqual(await ctx.ok('POST', route, request, options), completed)
+        assert.deepEqual(await state(p), accepted)
+      } finally { await restore(p, old) }
+      if (action === 'receive') {
+        await assertReceived(p, { ...ack, body }, { ack: completed }, before.funds, original)
+      }
+    }
+  })
+})

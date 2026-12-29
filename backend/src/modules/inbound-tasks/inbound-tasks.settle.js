@@ -155,8 +155,7 @@ async function recomputePurchasePayable(conn, purchaseOrderId, { sourceReadMode 
   )
   if (!po) return
   await assertPurchaseSettlementSources(conn, poId)
-  // JSON null 解码后和 SQL NULL 相同，前者仍是损坏的新单依据。
-  if (po.cash_basis != null || Number(po.has_cash_basis)) return recomputeCashPayable(conn, po, { sourceReadMode, forReceiptVoid })
+  if (purchaseCash.hasOrderBasis(po)) return recomputeCashPayable(conn, po, { sourceReadMode, forReceiptVoid })
   // 唯一current调用为closeRemaining：同连接已持准确PO X并设置本次RC，不反向锁IT/PRI。
   // 其他调用继续以下默认锁读；source断言、金额、确认与历史快照均共用。
   // 聚合必须走当前读（FOR UPDATE），不能用快照读。否则在默认 REPEATABLE READ 下会 lost-update：

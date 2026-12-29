@@ -18,7 +18,7 @@ async function lockPurchaseReturn(conn, identity, scopeWarehouseIds = null, { ca
   let po = null
   if (identity.purchase_order_id != null) {
     if (!validId(identity.purchase_order_id)) throw invalidSource()
-    const [[row]] = await conn.query('SELECT id, order_no, supplier_id, warehouse_id, total_amount, cash_basis, tax_included, tax_rate FROM purchase_orders WHERE id=? AND deleted_at IS NULL FOR SHARE', [identity.purchase_order_id])
+    const [[row]] = await conn.query('SELECT id, order_no, supplier_id, warehouse_id, total_amount, cash_basis, tax_included, tax_rate, cash_basis IS NOT NULL AS has_cash_basis FROM purchase_orders WHERE id=? AND deleted_at IS NULL FOR SHARE', [identity.purchase_order_id])
     if (!row) throw invalidSource()
     po = row
     assertInScope(scopeWarehouseIds, po.warehouse_id, '原采购单')
@@ -57,7 +57,7 @@ async function provePurchaseReturnCash(conn,context){
   const {row,items,po}=context
   if (po) {
     const [original] = await conn.query('SELECT * FROM purchase_order_items WHERE order_id=? ORDER BY id FOR SHARE', [po.id])
-    const snapshot = purchaseCash.basisForReturn(po,row,original)
+    const snapshot = purchaseCash.basisForExecution(po, original, row)
     context.cashFact = row.cash_execution_basis ? purchaseCash.validateReturn(snapshot,row,items,original) : po.cash_basis ? purchaseCash.review('新采购退货缺少冻结证明') : purchaseCash.legacyReturn(snapshot,row,items)
   }
   return context

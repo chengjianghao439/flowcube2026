@@ -14,7 +14,7 @@ async function peek(conn,id) {
   return pr
 }
 async function heads(conn,located,currentActor,current=true) {
-  const [[po]]=await conn.query('SELECT * FROM purchase_orders WHERE id=?'+(current?' FOR SHARE':''),[rules.safeId(located.purchase_order_id)])
+  const [[po]]=await conn.query('SELECT *, cash_basis IS NOT NULL AS has_cash_basis FROM purchase_orders WHERE id=?'+(current?' FOR SHARE':''),[rules.safeId(located.purchase_order_id)])
   const [[pr]]=await conn.query('SELECT * FROM purchase_returns WHERE id=?'+(current?' FOR UPDATE':''),[rules.safeId(located.id)])
   if(!po || !pr || Number(pr.purchase_order_id)!==Number(po.id) || Number(pr.purchase_order_id)!==Number(located.purchase_order_id)
     || Number(pr.supplier_id)!==Number(po.supplier_id) || Number(pr.supplier_id)!==Number(located.supplier_id)
@@ -56,7 +56,7 @@ function assertReturnCash(context) {
   cash.storedCashCents(moneyText(gross),'原采购退货毛额')
   if(!cashSource || !Array.isArray(cashSource.items) || !Array.isArray(cashSource.original))throw invalid('缺少原采购退货执行依据，请核对')
   const {items,original}=cashSource
-  const snapshot=purchaseCash.basisForReturn(po,pr,original)
+  const snapshot=purchaseCash.basisForExecution(po, original, pr)
   const fact=pr.cash_execution_basis ? purchaseCash.validateReturn(snapshot,pr,items,original) : po.cash_basis ? purchaseCash.review('新采购退货缺少冻结证明') : purchaseCash.legacyReturn(snapshot,pr,items)
   if(moneyUnits(fact.credit)!==gross)throw invalid('退款来源与原采购退货可执行金额不一致，请核对')
 }

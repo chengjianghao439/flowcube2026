@@ -367,3 +367,34 @@ for (const sourceReadMode of ['locked', 'current']) {
     assert.doesNotMatch(sourceReads[0], /FOR UPDATE|FOR SHARE/)
   })
 }
+
+test('退货开单按原采购行核对冻结预算，不能让不一致的金额进入新报价', async () => {
+  for (const change of [
+    f => { f.po.cash_basis.gross = f.po.cash_basis.items[0].amount = '1.01' },
+    f => { f.po.cash_basis.items[0].unitPrice = '0.33333334' },
+    f => { f.po.cash_basis.items[0].unit = '箱' },
+    f => { f.po.cash_basis.items[0].quantity = '4' },
+  ]) {
+    const f = fixture()
+    change(f)
+    await assert.rejects(f.create(1), { code: 'PURCHASE_CASH_BASIS_REQUIRED', statusCode: 409 })
+    assert.equal(f.returns.length, 0)
+    assert.deepEqual(f.writes, [])
+  }
+})
+
+test('采购退货出库和退款依据先核原采购头，旧回执的只读核实与新增业务分开', async () => {
+  const f = fixture()
+  await f.create(1)
+  const pr = f.returns[0]
+  const before = JSON.stringify(f.ap), writes = f.writes.length
+  f.po.total_amount = '1.01'
+  const original = await f.rf.heads(f.conn, pr, {}, false)
+  assert.throws(() => f.rf.assertReturnCash(original), { code: 'PURCHASE_CASH_BASIS_REQUIRED', statusCode: 409 })
+  await assert.rejects(f.ship(pr.id), { code: 'PURCHASE_CASH_BASIS_REQUIRED', statusCode: 409 })
+  assert.equal(JSON.stringify(f.ap), before)
+  assert.equal(f.writes.length, writes)
+  f.po.total_amount = '1.00'
+  await f.ship(pr.id)
+  assert.equal(+f.ap.total_amount, 0.67)
+})

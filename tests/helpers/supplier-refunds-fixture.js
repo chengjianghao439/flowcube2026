@@ -1,5 +1,6 @@
 'use strict'
 // Exact VM allowlist; never loads application/config/environment or a real database.
+const { refundRows } = require('./supplier-refunds-projection')
 const fs = require('node:fs')
 const path = require('node:path')
 const vm = require('node:vm')
@@ -136,12 +137,7 @@ function fixture(options = {}) {
         if(sql.includes('amount>0'))rows=rows.filter(r=>money.moneyUnits(r.amount)>0n)
         if(sql.includes('FROM purchase_return_items pri LEFT JOIN purchase_order_items poi')){assert.equal(args[0],11);return [rows.map(r=>{const source=state.purchase_order_items.find(item=>item.id===r.purchase_item_id);return {...r,source_item_id:source?.id,source_order_id:source?.order_id,source_product_id:source?.product_id}})]}
         const projection=/^SELECT (.*?) FROM /.exec(sql)[1]
-        if(projection!=='*'){
-          const columns=projection.split(',').map(v=>v.trim())
-          assert.ok(columns.every(c=>/^[a-z_]+$/.test(c)), 'explicit fixture projection '+projection)
-          rows=rows.map(r=>Object.fromEntries(columns.map(c=>[c,r[c]])))
-        }
-        return [rows]
+        return [refundRows(table, projection, rows)]
       }
       throw Error('Unknown SQL '+sql)
     }

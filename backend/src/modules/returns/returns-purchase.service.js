@@ -278,13 +278,13 @@ async function createPR({ supplierId, supplierName, warehouseId, warehouseName, 
     let resolvedPurchaseOrderId = purchaseOrderId || null
     let sourceOrder = null
     if (!resolvedPurchaseOrderId && purchaseOrderNo) {
-      const [[row]] = await conn.query('SELECT id, order_no, supplier_id, warehouse_id, total_amount, cash_basis FROM purchase_orders WHERE order_no=? AND deleted_at IS NULL FOR UPDATE', [purchaseOrderNo])
+      const [[row]] = await conn.query('SELECT id, order_no, supplier_id, warehouse_id, total_amount, cash_basis, cash_basis IS NOT NULL AS has_cash_basis FROM purchase_orders WHERE order_no=? AND deleted_at IS NULL FOR UPDATE', [purchaseOrderNo])
       if (!row) throw new AppError('关联采购单不存在', 404)
       sourceOrder = row
       resolvedPurchaseOrderId = Number(row.id)
     } else if (resolvedPurchaseOrderId) {
       const [rows] = await conn.query(
-        'SELECT id, order_no, supplier_id, warehouse_id, total_amount, cash_basis FROM purchase_orders WHERE id=? AND deleted_at IS NULL FOR UPDATE',
+        'SELECT id, order_no, supplier_id, warehouse_id, total_amount, cash_basis, cash_basis IS NOT NULL AS has_cash_basis FROM purchase_orders WHERE id=? AND deleted_at IS NULL FOR UPDATE',
         [resolvedPurchaseOrderId],
       )
       if (!rows[0]) throw new AppError('关联采购单不存在', 404)
@@ -319,7 +319,7 @@ async function createPR({ supplierId, supplierName, warehouseId, warehouseName, 
     let quote = null
     let cashBasis = null
     if (sourceOrder) {
-      cashBasis = sourceOrder.cash_basis || purchaseCash.legacyBasis(sourceOrder,sourceItems)
+      cashBasis = purchaseCash.basisForExecution(sourceOrder, sourceItems)
       const [priorRows] = await conn.query('SELECT * FROM purchase_returns WHERE purchase_order_id=? AND deleted_at IS NULL AND status<>4 ORDER BY id', [sourceOrder.id])
       const [priorItems] = await conn.query('SELECT pri.* FROM purchase_return_items pri JOIN purchase_returns pr ON pr.id=pri.return_id WHERE pr.purchase_order_id=? AND pr.deleted_at IS NULL AND pr.status<>4 ORDER BY pri.return_id,pri.id', [sourceOrder.id])
       const active = priorRows.map(row => {

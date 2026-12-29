@@ -94,6 +94,17 @@ function legacyBasis(order,rows){
   for(const i of rows){if(decimalUnits(i.unit_price,8)%100000000n!==0n||cash.storedCashCents(i.amount)!==cash.productCents(i.quantity,i.unit_price))review('旧采购小数价或行预算尚不能证明与分预算任意执行同口径')}
   return freezeBasis(order,rows)
 }
+// JSON null、false、0 不能走无冻结依据的旧单分支。原单查询保留数据库 NULL 标记。
+function hasOrderBasis(order) {
+  return order.cash_basis != null || Number(order.has_cash_basis) === 1
+}
+
+// 在新的报价、退货或资金操作前验证当前原单。已成功操作仍沿原回执核对保存的来源。
+function basisForExecution(order, original, row = null) {
+  if (hasOrderBasis(order)) return assertOrderBasis(order, original).snapshot
+  return row ? basisForReturn(order, row, original) : legacyBasis(order, original)
+}
+
 function basisForReturn(order,row,original){
   if(order.cash_basis)return order.cash_basis
   const p=row.cash_execution_basis?parseProof(row.cash_execution_basis):null
@@ -178,4 +189,4 @@ function appendReturn(snapshot,projection,total,fact){
   if(cash.storedCashCents(total)-cash.storedCashCents(fact.credit)<0n)review('本次退货超过现有应付总额')
   return next
 }
-module.exports={POLICY,parseBasis,assertOrderBasis,freezeBasis,quantityVector,vectorText,receivedContribution,contribution,cashTarget,basisHash,reserveReturn,payableProjection,parseProof,legacyBasis,basisForReturn,legacyReturn,freezeReturn,validateReturn,validateProjection,appendReturn,review}
+module.exports={POLICY,parseBasis,assertOrderBasis,hasOrderBasis,basisForExecution,freezeBasis,quantityVector,vectorText,receivedContribution,contribution,cashTarget,basisHash,reserveReturn,payableProjection,parseProof,legacyBasis,basisForReturn,legacyReturn,freezeReturn,validateReturn,validateProjection,appendReturn,review}
