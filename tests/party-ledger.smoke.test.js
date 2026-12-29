@@ -816,6 +816,58 @@ test('手工账款、转预收预付和退回余额在同一往来账中闭合',
     assert.equal(data.balance, 100.11)
   })
 
+  await t.test('同名月结草稿的抬头与成员归属冲突时不能确认，旧单无编号但归属明确时可确认', async t => {
+    const { original, other, first, create } = await monthlyPair(t)
+    const { id } = await create([first.id], original.partyId)
+    await pool.query('UPDATE reconciliation_statements SET party_id=? WHERE id=?', [other.partyId, id])
+    await assert.rejects(statements.confirm(id, operator), { statusCode: 409, code: 'STATEMENT_PARTY_MISMATCH' })
+    const [[header]] = await pool.query('SELECT status,confirmed_at FROM reconciliation_statements WHERE id=?', [id])
+    assert.equal(header.status, 1)
+    assert.equal(header.confirmed_at, null)
+    await pool.query('UPDATE reconciliation_statements SET party_id=NULL WHERE id=?', [id])
+    assert.equal((await statements.confirm(id, operator)).status, 2)
+    assert.equal((await statements.findById(id)).partyId, null)
+  })
+
+  for (const fault of ['抬头错配', '未分配成员错配', '未分配成员未归属', '未分配成员方向错误']) {
+    await t.test('月结指定部分核销也校验整单，拒绝' + fault, async t => {
+      const original = await fixture(t, 2)
+      const first = await original.manual({ settlementType: 2 })
+      const second = await original.manual({ settlementType: 2 })
+      const other = await fixture(t, 2)
+      const { id } = await statements.create({ type: 2, partyId: original.partyId, partyName: original.partyName,
+        recordIds: [first.id, second.id] }, operator)
+      await statements.confirm(id, operator)
+      const receipt = await original.advance()
+      const before = await original.funds()
+      const key = original.key()
+      const settle = () => receipts.settle(receipt.id, { allocations: [
+        { statementId: id, amount: 5.67, itemAllocations: [{ recordId: first.id, amount: 5.67 }] },
+      ] }, operator, key)
+      if (fault === '抬头错配') {
+        await pool.query('UPDATE reconciliation_statements SET party_id=? WHERE id=?', [other.partyId, id])
+      } else {
+        await pool.query('UPDATE payment_records SET party_id=?,type=? WHERE id=?', [
+          fault === '未分配成员未归属' ? null : other.partyId, fault === '未分配成员方向错误' ? 1 : 2, second.id,
+        ])
+      }
+      try {
+        await assert.rejects(settle(), { statusCode: 409, code: 'STATEMENT_PARTY_MISMATCH' })
+        assert.equal((await statements.findById(id)).balance, 200.22)
+        const [entries] = await pool.query('SELECT id FROM payment_entries WHERE receipt_id=?', [receipt.id])
+        assert.equal(entries.length, 0)
+        assert.deepEqual(await original.funds(), before)
+      } finally {
+        await pool.query('UPDATE reconciliation_statements SET party_id=NULL WHERE id=?', [id])
+        await pool.query('UPDATE payment_records SET party_id=?,type=2 WHERE id=?', [original.partyId, second.id])
+      }
+      assert.equal((await settle()).balance, 94.44)
+      assert.equal((await settle()).balance, 94.44)
+      assert.equal((await statements.findById(id)).balance, 194.55)
+      assert.deepEqual(await original.funds(), before)
+    })
+  }
+
   await t.test('月结未归属组不能按同名主档自动挂靠，仍可单独建单', async t => {
     const supplier = await fixture(t, 1)
     const { id } = await supplier.manual({ settlementType: 2, partyId: null })

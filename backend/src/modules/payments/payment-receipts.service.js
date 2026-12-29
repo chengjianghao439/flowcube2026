@@ -3,7 +3,7 @@ const { moneyUnits, moneyText } = require('../../utils/decimalMoney')
 const { cashCents, storedCashCents, cashNumber } = require('../../utils/cashMoney')
 const { beijingTodayYmd } = require('../../utils/backendTime')
 const moneyNumber = units => cashNumber(storedCashCents(moneyText(units)))
-const { assertAllocationParty, resolveReceiptParty, recordParties } = require('./party-identity')
+const { assertAllocationParty, resolveReceiptParty, recordParties, statementPartyMismatch } = require('./party-identity')
 const { pool } = require('../../config/db')
 const { parsePartyScope } = require('./payment-query')
 const { settlementIntent, refundIntent, rethrowPaymentConflict } = require('./payment-intent')
@@ -227,7 +227,7 @@ async function applyAllocations(conn, receipt, allocations, operator, expectedTa
   const touchedStatements = [...new Set([...explicitStatementIds, ...extraStatementIds])].sort((a, b) => a - b)
   const stmtStatusById = new Map()
   for (const sid of touchedStatements) {
-    const [[stRow]] = await conn.query('SELECT id, statement_no, status FROM reconciliation_statements WHERE id=? FOR UPDATE', [sid])
+    const [[stRow]] = await conn.query('SELECT id, statement_no, status, type, party_id, party_name, deleted_at FROM reconciliation_statements WHERE id=? FOR UPDATE', [sid])
     if (stRow) stmtStatusById.set(Number(stRow.id), stRow)
   }
   // 直核账款若已归入草稿对账单，同样禁止绕过对账单确认闸门直接核销
@@ -243,7 +243,8 @@ async function applyAllocations(conn, receipt, allocations, operator, expectedTa
     'SELECT record_id FROM reconciliation_statement_items WHERE statement_id IN (?) ORDER BY statement_id,record_id FOR SHARE',
     [touchedStatements],
   ) : [[]]
-  const recordIds = [...new Set([...directRecordIds, ...members.map(row => Number(row.record_id))])].sort((a, b) => a - b)
+  const statementMembers = new Set(members.map(row => Number(row.record_id)))
+  const recordIds = [...new Set([...directRecordIds, ...statementMembers])].sort((a, b) => a - b)
   const [lockedRows] = recordIds.length ? await conn.query(
     `SELECT id,type,order_id,order_no,party_name,total_amount,paid_amount,balance,status,confirm_status,settlement_type
        FROM payment_records FORCE INDEX (PRIMARY) WHERE id IN (?) ORDER BY id FOR UPDATE`, [recordIds],
@@ -278,8 +279,20 @@ async function applyAllocations(conn, receipt, allocations, operator, expectedTa
       throw new AppError(`${record.order_no} 与本${receipt.type === 1 ? '付款' : '收款'}单类型不符`, 400)
     }
   }
+  // 指定部分核销时也要校验整单，包含已结清和本次没有分配到的成员。
+  for (const sid of touchedStatements) {
+    const header = stmtStatusById.get(sid)
+    if (!header || header.deleted_at != null || Number(header.type) !== Number(receipt.type)
+        || (header.party_id != null && Number(header.party_id) !== Number(receipt.party_id))
+        || (receipt.party_id == null && header.party_name !== receipt.party_name)) throw statementPartyMismatch()
+  }
+  for (const id of statementMembers) {
+    const member = lockedRecords.get(id)
+    if (!member || Number(member.type) !== Number(receipt.type)
+        || (receipt.party_id == null && member.party_name !== receipt.party_name)) throw statementPartyMismatch()
+  }
   // 已锁定全部目标且使用 READ COMMITTED。一并核验原单归属，不在写入过程中逐行回查。
-  await assertAllocationParty(conn, targets, receipt)
+  await assertAllocationParty(conn, recordIds, receipt, statementMembers)
 
   let allocatedUnits = 0n
   const applied = []

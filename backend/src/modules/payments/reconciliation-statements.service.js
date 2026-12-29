@@ -196,11 +196,11 @@ async function listCandidates({ type, partyName, startDate, endDate }) {
 }
 
 // 与核销共用账款归属规则。名称是快照，改名后可能被另一家单位复用。
-async function resolveStatementPartyId(conn, { type, partyId, recordIds }) {
-  const { recordParties } = require('./party-identity')
-  const owners = new Set(await recordParties(conn, recordIds, type))
+async function resolveStatementPartyId(conn, { type, partyId, recordIds, requireAll = false }) {
+  const { recordParties, statementPartyMismatch } = require('./party-identity')
+  const owners = new Set(await recordParties(conn, recordIds, type, { requireAll }))
   if (owners.size !== 1 || (partyId != null && !owners.has(Number(partyId)))) {
-    throw new AppError('对账明细的往来单位不一致或归属不明确，请分别对账', 409, 'STATEMENT_PARTY_MISMATCH')
+    throw statementPartyMismatch()
   }
   // 全为未归属的旧账仍可按原名称单独对账，不能借同名或指定编号挂到已知单位。
   return owners.values().next().value
@@ -266,11 +266,20 @@ async function confirm(id, operator) {
     const [[st]] = await conn.query('SELECT * FROM reconciliation_statements WHERE id=? AND deleted_at IS NULL FOR UPDATE', [id])
     if (!st) throw new AppError('对账单不存在', 404)
     if (Number(st.status) !== ST.DRAFT) throw new AppError('只有草稿状态的对账单可以确认', 409)
+    // 已锁单头，确认前按现有成员复核归属，兼容抬头未记录编号的历史单。
+    const [members] = await conn.query(
+      'SELECT record_id FROM reconciliation_statement_items WHERE statement_id=? ORDER BY record_id FOR SHARE', [id],
+    )
+    if (members.length) {
+      await resolveStatementPartyId(conn, {
+        type: st.type, partyId: st.party_id, recordIds: members.map(row => row.record_id), requireAll: true,
+      })
+    }
     await conn.query(
       'UPDATE reconciliation_statements SET status=?,confirmed_by=?,confirmed_by_name=?,confirmed_at=NOW() WHERE id=?',
       [ST.CONFIRMED, operator.operatorId, operator.operatorName, id],
     )
-    await refreshSettlement(conn, id)
+    await refreshSettlement(conn, id, { currentRead: true })
     const [[after]] = await conn.query('SELECT status FROM reconciliation_statements WHERE id=?', [id])
     await conn.commit()
     return { id: Number(id), status: Number(after?.status ?? ST.CONFIRMED) }

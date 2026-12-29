@@ -12,8 +12,12 @@ function checkedPartyId(explicitId, sourceId) {
   return id
 }
 
+function statementPartyMismatch() {
+  return new AppError('对账单抬头、明细或收付款单的往来单位不一致或归属不明确，请核对后分别对账', 409, 'STATEMENT_PARTY_MISMATCH')
+}
+
 // 单笔和批量使用同一个判定。保留输入顺序，未归属的旧账保留 null，不能按名称推断。
-async function recordParties(conn, recordIds, type) {
+async function recordParties(conn, recordIds, type, { requireAll = false } = {}) {
   const ids = recordIds.map(Number)
   const valid = [...new Set(ids.filter(id => Number.isSafeInteger(id) && id > 0))]
   const byId = new Map()
@@ -27,6 +31,7 @@ async function recordParties(conn, recordIds, type) {
     )
     for (const row of rows) byId.set(Number(row.id), checkedPartyId(row.party_id, row.source_party_id))
   }
+  if (requireAll && ids.some(id => !byId.has(id))) throw statementPartyMismatch()
   return ids.map(id => byId.get(id) ?? null)
 }
 async function resolveReceiptParty(conn, { type, partyId = null, partyName, allocations = [] }) {
@@ -68,11 +73,13 @@ async function resolveReceiptParty(conn, { type, partyId = null, partyName, allo
   }
   return resolved
 }
-async function assertAllocationParty(conn, recordIds, receipt) {
+async function assertAllocationParty(conn, recordIds, receipt, statementMembers = null) {
   const expected = receipt.party_id == null ? null : Number(receipt.party_id)
-  const owners = await recordParties(conn, Array.isArray(recordIds) ? recordIds : [recordIds], receipt.type)
+  const ids = Array.isArray(recordIds) ? recordIds : [recordIds]
+  const owners = await recordParties(conn, ids, receipt.type)
+  if (owners.some((actual, i) => actual !== expected && statementMembers?.has(ids[i]))) throw statementPartyMismatch()
   if (owners.some(actual => actual !== expected)) {
     throw new AppError('汇款与账款的单位归属不一致；未归属汇款须先核实，不能核销到已知单位',409)
   }
 }
-module.exports = { resolveReceiptParty, assertAllocationParty, recordParties }
+module.exports = { resolveReceiptParty, assertAllocationParty, recordParties, statementPartyMismatch }
