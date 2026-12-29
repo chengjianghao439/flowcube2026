@@ -1,5 +1,14 @@
 /** 已收款退货退款单（P2-6） */
 
+export interface RefundTrace {
+  effectiveDate: string
+  fundState: 'ready' | 'issued' | 'fund_conflict' | 'invalid_amount' | 'source_missing' | 'account_unavailable' | 'idle'
+  confirmationVersion?: string
+  fundConflict: boolean
+  outgoing: number[]
+  fundTransactions: Array<{ id: number; businessDate: string; postingDate: string; backfillId: number | null }>
+}
+
 export interface RefundOrder {
   id: number
   refundNo: string
@@ -20,6 +29,7 @@ export interface RefundOrder {
   confirmedAt: string | null
   refundedAt: string | null
   createdAt: string
+  trace?: RefundTrace
 }
 
 export interface CreateRefundParams {

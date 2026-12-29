@@ -5,13 +5,15 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { useAuthStore } from '@/store/authStore'
 import { PERMISSIONS } from '@/lib/permission-codes'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { ApiClientError } from '@/api/client'
 import RefundDetailDialog from './RefundDetailDialog'
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
 
 const fixture = vi.hoisted(() => ({
   statusCalls: [] as Array<{ key: string; action: string }>,
-  execCalls: [] as Array<{ id: number; requestKey: string }>,
+  version: 'a'.repeat(64),
+  execCalls: [] as Array<{ id: number; requestKey: string; version?: string }>,
   receiptStatus: 'success' as 'pending' | 'success' | 'failed' | 'not_found',
   receiptVersion: undefined as number | undefined,
   receiptId: null as number | null,
@@ -29,11 +31,13 @@ vi.mock('@/api/refund', () => ({
   getRefundDetailApi: async (id: number) => ({
     id, refundNo: `RF-${id}`, saleOrderNo: 'SL-1', customerName: '验收客户',
     amount: 1, status: 2, statusName: '已确认', refundDate: '2026-09-29',
+    saleOrderId: 71, paymentRecordId: 91, accountId: 5, accountName: '合成结算账户',
+    trace: { confirmationVersion: fixture.version, fundState: 'ready', effectiveDate: '2026-09-29', fundConflict: false, outgoing: [], fundTransactions: [] },
   }),
   createRefundApi: async () => ({}), submitRefundApi: async () => ({}),
   cancelRefundApi: async () => ({}),
-  executeRefundApi: async (id: number, requestKey: string) => {
-    fixture.execCalls.push({ id, requestKey })
+  executeRefundApi: async (id: number, requestKey: string, _config: unknown, version?: string) => {
+    fixture.execCalls.push({ id, requestKey, version })
     if (fixture.failWith) throw fixture.failWith
     return { id, refundNo: `RF-${id}`, amount: 1 }
   },
@@ -90,6 +94,7 @@ afterEach(() => {
   qc.clear()
   useAuthStore.getState().logout()
   localStorage.clear()
+  fixture.version = 'a'.repeat(64)
   fixture.statusCalls.length = 0; fixture.execCalls.length = 0; fixture.toasts.length = 0
   fixture.receiptStatus = 'success'; fixture.failWith = null; closeCount = 0
   fixture.receiptVersion = undefined; fixture.receiptId = null; fixture.delay = null
@@ -231,4 +236,98 @@ it('回执指向另一张退款单时不报告当前单成功，也不丢核对�
   expect(button('查询上次结果')).toBeTruthy()
   expect(fixture.toasts).toHaveLength(0)
   await act(async () => root.unmount())
+})
+
+it('首次收到明确的确认版本冲突，保留详情并要求重新核对后才能再次发起', async () => {
+  const { root } = await mount(7)
+  fixture.failWith = new ApiClientError({ message: '退款内容已变化', status: 409, code: 'REFUND_CONFIRMATION_CHANGED' })
+  await act(async () => button('执行退款').click())
+  await act(async () => button('确认执行退款').click())
+  expect(fixture.execCalls[0].version).toBe('a'.repeat(64))
+  expect(button('查询上次结果')).toBeUndefined()
+  expect(button('执行退款')).toBeUndefined()
+  expect(button('取消退款单')).toBeUndefined()
+  expect(document.body.textContent).toContain('退款内容已变化')
+  fixture.failWith = null
+  fixture.version = 'b'.repeat(64)
+  await act(async () => button('刷新核对').click())
+  await renderInto(root, 7)
+  expect(button('确认执行退款')).toBeUndefined()
+  await act(async () => button('执行退款').click())
+  await act(async () => button('确认执行退款').click())
+  expect(fixture.execCalls[1].version).toBe(fixture.version)
+  expect(fixture.execCalls[1].requestKey).not.toBe(fixture.execCalls[0].requestKey)
+  expect(closeCount).toBe(1)
+})
+
+it('断线后内容已变，原单可查历史结果，但查无记录也不能按旧确认出账', async () => {
+  const { root } = await mount(7)
+  fixture.failWith = new Error('合成断线')
+  await act(async () => button('执行退款').click())
+  await act(async () => button('确认执行退款').click())
+  fixture.version = 'b'.repeat(64)
+  fixture.receiptVersion = 1
+  fixture.receiptStatus = 'not_found'
+  await act(async () => { await qc.refetchQueries({ queryKey: ['refund-orders', 7] }) })
+  await renderInto(root, 7)
+  await act(async () => button('查询上次结果').click())
+  await renderInto(root, 7)
+  expect(button('按原请求重试')).toBeUndefined()
+  expect(button('执行退款')).toBeUndefined()
+  expect(button('取消退款单')).toBeUndefined()
+  expect(fixture.execCalls).toHaveLength(1)
+  fixture.receiptStatus = 'success'
+  await act(async () => button('查询上次结果').click())
+  expect(fixture.statusCalls.at(-1)).toEqual({ action: 'refund.execute.7', key: fixture.execCalls[0].requestKey })
+  expect(closeCount).toBe(1)
+})
+
+it('旧版断线记录仅有单据号，仍能核对成功回执，查无记录时不能沿用新版本', async () => {
+  fixture.failWith = new Error('首次断线')
+  const original = await mount(7)
+  await act(async () => button('执行退款').click())
+  await act(async () => button('确认执行退款').click())
+  await act(async () => original.root.unmount())
+  const slot = Object.keys(localStorage).find(k => k.startsWith('flowcube-refund-v1:'))!
+  const rows = JSON.parse(localStorage.getItem(slot)!)
+  rows[0].fingerprint = rows[0].target
+  localStorage.setItem(slot, JSON.stringify(rows))
+  const { root } = await mount(7)
+  fixture.receiptVersion = 1
+  fixture.receiptStatus = 'not_found'
+  await act(async () => button('查询上次结果').click())
+  await renderInto(root, 7)
+  expect(button('执行退款')).toBeUndefined()
+  expect(button('按原请求重试')).toBeUndefined()
+  expect(fixture.execCalls).toHaveLength(1)
+  fixture.receiptStatus = 'success'
+  await act(async () => button('查询上次结果').click())
+  expect(closeCount).toBe(1)
+  expect(localStorage.getItem(slot)).toBeNull()
+})
+
+it.each(['uncertain', 'key-conflict', 'retry-rejection'])('退款 %s 保留原请求，禁止另起原单重复出账', async mode => {
+  const { root } = await mount(7)
+  const conflict = new ApiClientError({ status: 409, message: '需要核对',
+    code: mode === 'key-conflict' ? 'REQUEST_BODY_CONFLICT' : 'REFUND_CONFIRMATION_CHANGED',
+    data: { uncertain: mode === 'uncertain' } })
+  fixture.failWith = mode === 'retry-rejection' ? new Error('断线') : conflict
+  await act(async () => button('执行退款').click())
+  await act(async () => button('确认执行退款').click())
+  if (mode === 'retry-rejection') {
+    fixture.receiptVersion = 1
+    fixture.receiptStatus = 'not_found'
+    await act(async () => button('查询上次结果').click())
+    await renderInto(root, 7)
+    fixture.failWith = conflict
+    await act(async () => button('按原请求重试').click())
+    await act(async () => button('确认执行退款').click())
+    expect(fixture.execCalls[1]).toEqual(fixture.execCalls[0])
+  }
+  expect(button('查询上次结果')).toBeTruthy()
+  expect(button('执行退款')).toBeUndefined()
+  fixture.receiptStatus = 'success'
+  await act(async () => button('查询上次结果').click())
+  expect(fixture.statusCalls.at(-1)?.key).toBe(fixture.execCalls[0].requestKey)
+  expect(closeCount).toBe(1)
 })
