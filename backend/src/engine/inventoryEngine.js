@@ -30,6 +30,7 @@ const AppError = require('../utils/AppError')
 const logger = require('../utils/logger')
 const { assertQtyScale } = require('../utils/qtyPrecision')
 const { roundQty } = require('../utils/unitConversion')
+const { physicalStockForOrder } = require('../utils/physicalStock')
 const { markFulfilled } = require('./reservationEngine')
 const { deductFromContainers, deductFromTaskLockedContainers, syncStockFromContainers, getStockProjection } = require('./containerEngine')
 
@@ -112,9 +113,9 @@ async function assertOutboundPhysicalAvailable(conn, { productId,productName,war
     )
     ownReserved = Number(own.qty)
   }
-  const physicalReserved = Math.max(0, reservedBefore - boundTotal)
-  const ownPhysicalReserved = Math.max(0, ownReserved - ownBound)
-  const physicalAvailable = Math.max(0, before - physicalReserved) + ownPhysicalReserved
+  const physicalAvailable = physicalStockForOrder({
+    quantity: before, reserved: reservedBefore, bound: boundTotal, ownReserved, ownBound,
+  })
   if (Number(qty) > physicalAvailable + 1e-6) {
     const msg = reservationRefType === 'purchase_return'
       ? `商品「${productName}」可用现货不足，无法完成采购退货出库`

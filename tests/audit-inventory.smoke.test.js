@@ -389,6 +389,51 @@ async function main() {
     const [[active]] = await conn.query('SELECT SUM(qty) AS qty FROM stock_reservations WHERE product_id=? AND status=1', [f.productId])
     assert.equal(stock.reserved, Number(active.qty))
   })
+  async function shortageFixture(f) {
+    const box = await f.container(7.01)
+    const lost = await f.container(3.01)
+    const own = await f.sale(7.01), other = await f.sale(3.01), expectedSale = await f.sale(2.50)
+    await f.reserve(own, 7.01)
+    await f.reserve(other, 3.01)
+    await f.reserve(expectedSale, 2.50)
+    assert.equal(await f.bindingQty(expectedSale), 2.50)
+    await conn.query('UPDATE sale_order_items SET reserved_qty=quantity WHERE id IN (?)',
+      [[own.itemId, other.itemId, expectedSale.itemId]])
+    // 模拟历史短少，预占和缓存仍相互吻合。第三单完全依赖在途，不能计为现货负担。
+    await conn.query('UPDATE inventory_containers SET status=? WHERE id=?', [ce.CONTAINER_STATUS.VOID, lost])
+    await ce.syncStockFromContainers(conn, f.productId, wh)
+    return { box, own, other, expectedSale }
+  }
+  test('历史短少后本单预占7.01但现货只能取4，另单3.01与在途2.50均受保护', async f => {
+    const { box, own, expectedSale } = await shortageFixture(f)
+    const state = await f.stock()
+    assert.equal(state.quantity, 7.01)
+    assert.equal(state.reserved, 12.52)
+    await assert.rejects(f.ship(own, box, 7.01), e => e.statusCode === 409 && e.code === 'SALE_OUTBOUND_PHYSICAL_STOCK_INSUFFICIENT')
+    assert.deepEqual(await f.stock(), state)
+    const [[logs]] = await conn.query('SELECT COUNT(*) n FROM inventory_logs WHERE product_id=? AND ref_type=?', [f.productId, 'warehouse_task'])
+    assert.equal(+logs.n, 0)
+    const check = qty => ie.assertOutboundPhysicalAvailable(conn, { productId: f.productId, warehouseId: wh, qty,
+      reservationRefType: 'sale_order', reservationRefId: own.saleId })
+    await assert.rejects(check(4.01), e => e.statusCode === 409)
+    assert.equal((await check(4)).physicalAvailable, 4)
+    await f.container(3.01)
+    await f.ship(own, box, 7.01)
+    const after = await f.stock()
+    assert.equal(after.quantity, 3.01)
+    assert.equal(after.reserved, 5.51)
+    assert.equal(await f.bindingQty(expectedSale), 2.50)
+  })
+  test('履约预计现货与派单同口径，不能把相同的短少加回每张订单', async f => {
+    const { own, other, expectedSale } = await shortageFixture(f)
+    const { saleDelivery } = require('../backend/src/modules/fulfillment/fulfillment.delivery')
+    const inspect = async sale => (await saleDelivery(conn, { id: sale.saleId, warehouse_id: wh, warehouse_name: '测试仓库',
+      status: 2 }, { roleId: 1 })).items[0]
+    const a = await inspect(own), b = await inspect(other), c = await inspect(expectedSale)
+    assert.deepEqual([a.physical, b.physical, c.physical, c.boundQty], [4, 0, 0, 2.50])
+    assert.equal(a.physicalAvailable, 0)
+    assert.equal(a.stockQty, 7.01)
+  })
   test('出库5件只核销本单2件预占，另单10件保持可履约', async f => {
     const containerId = await f.container(15)
     const sale = await f.sale(5), other = await f.sale(10)
