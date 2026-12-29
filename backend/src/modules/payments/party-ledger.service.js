@@ -1,4 +1,5 @@
 const AppError = require('../../utils/AppError')
+const { parsePartyScope } = require('./payment-query')
 const { normalizePagination } = require('../../utils/pagination')
 
 const NAMES = {
@@ -15,8 +16,8 @@ function validDate(value) {
   return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value
 }
 function parseQuery(input) {
-  const type = Number(input.type), partyId = Number(input.partyId)
-  if (![1, 2].includes(type) || !Number.isSafeInteger(partyId) || partyId < 1) throw new AppError('往来单位参数无效', 400)
+  const { type, partyId } = parsePartyScope(input.type, input.partyId)
+  if (partyId == null) throw new AppError('往来单位参数无效', 400)
   const { startDate = '', endDate = '' } = input
   if ((startDate && !validDate(startDate)) || (endDate && !validDate(endDate)) || (startDate && endDate && startDate > endDate)) throw new AppError('查询日期无效', 400)
   const snapshotId = input.snapshotId == null ? null : Number(input.snapshotId)

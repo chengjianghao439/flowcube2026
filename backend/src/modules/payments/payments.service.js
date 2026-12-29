@@ -1,4 +1,5 @@
 const { pool } = require('../../config/db')
+const { parsePartyScope } = require('./payment-query')
 const { paymentIntent, conversionIntent, assertAdjustmentReplay, rethrowPaymentConflict } = require('./payment-intent')
 const AppError = require('../../utils/AppError')
 const { moneyUnits, moneyText } = require('../../utils/decimalMoney')
@@ -59,27 +60,27 @@ function normalizeSettlementList(input) {
  * @param keyword         按单号或往来方名称模糊查
  */
 async function findAll(query = {}, conn = pool) {
-  const preview = query.includeConfirmation === '1' && Number(query.type) === 1
-  if (preview && conn === pool) {
-    return require('../../utils/exportRows').withExportSnapshot(pool, tx => findAll(query, tx))
-  }
   const {
     page = 1, pageSize = 20, type = '', status = '', settlementTypes = null, keyword = '',
     orderNo = '', partyName = '', partyId = null,
     confirmStatus = '', startDate = '', endDate = '', dueStart = '', dueEnd = '',
     minAmount = '', maxAmount = '',
   } = query
+  const scope = parsePartyScope(type, partyId)
+  const preview = query.includeConfirmation === '1' && scope.type === 1
+  if (preview && conn === pool) {
+    return require('../../utils/exportRows').withExportSnapshot(pool, tx => findAll(query, tx))
+  }
   const { page: normalizedPage, pageSize: normalizedPageSize, offset } = normalizePagination({ page, pageSize })
   const conds = []
   const params = []
 
-  if (type) {
+  if (scope.type) {
     conds.push('pr.type=?')
-    params.push(Number(type))
+    params.push(scope.type)
   }
-  if (partyId != null) {
-    const id = Number(partyId), side = Number(type)
-    if (![1,2].includes(side) || !Number.isSafeInteger(id) || id < 1) throw new AppError('往来单位参数无效',400)
+  if (scope.partyId != null) {
+    const { partyId: id, type: side } = scope
     const table = side === 2 ? 'sale_orders' : 'purchase_orders'
     const column = side === 2 ? 'customer_id' : 'supplier_id'
     conds.push(`(pr.party_id=? OR EXISTS(SELECT 1 FROM ${table} po WHERE po.id=pr.order_id AND po.${column}=?))`)

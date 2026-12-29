@@ -469,7 +469,7 @@ async function getSaleReturnsExportPayload(query = {}) {
 /** 账款列表：按页面范围（现结或月结）导出，列与页面一致 */
 async function getPaymentsExportPayload(query) {
   const data = await collectSnapshotExportRows(pool, paymentsService.findAll, {
-    type: query.type || '',
+    type: query.type ?? '',
     status: query.status || '',
     keyword: query.keyword || '',
     settlementTypes: query.settlementTypes || null,
@@ -519,11 +519,11 @@ async function getPaymentReceiptsExportPayload(query) {
   // 导出必须与页面同口径：透明传导 findAll 支持的每一个筛选（2026-09-27 修复）。此前只传
   // type/status/keyword，页面上按单号/往来方/日期/金额区间筛选后导出会拿到未过滤的全量。
   const data = await collectSnapshotExportRows(pool, receiptsService.findAll, {
-    type: query.type || '',
+    type: query.type ?? '',
     status: query.status || '',
     keyword: query.keyword || '',
     receiptNo: query.receiptNo || '',
-    partyId: query.partyId || '',
+    partyId: query.partyId ?? '',
     partyName: query.partyName || '',
     startDate: query.startDate || '',
     endDate: query.endDate || '',
@@ -580,7 +580,7 @@ async function getStatementsExportPayload(query) {
   // 把其他往来方的账款一并交出——同一文件里的 getPaymentsExportPayload 在 2026-09-18 审计
   // 已修过同类问题，本案是同根因的漏网实例。
   const data = await collectSnapshotExportRows(pool, statementsService.findAll, {
-    type: query.type || '',
+    type: query.type ?? '',
     status: query.status || '',
     keyword: query.keyword || '',
     statementNo: query.statementNo || '',

@@ -56,6 +56,7 @@ function fixture({ total = '0.3000', paid = '0.1000', replay = false, settlement
     '../accounting/finance-period.guard': { async assertFinancePeriodOpen() { events.push('period'); return {} }, async tryRecordBackfillApplication() { events.push('backfill') } },
   }
   const payments = load('modules/payments/payments.service.js', {
+    './payment-query': require('../backend/src/modules/payments/payment-query'),
     './payment-intent': require('../backend/src/modules/payments/payment-intent'),
     ...common, '../../constants/settlementType': settlement,
     './payment-events.service': { PAYMENT_EVENT: { CREATED: 'created', PAYMENT_RECORDED: 'paid' }, async record(_conn, event) { events.push({ paymentEvent: event }) } },
@@ -273,6 +274,7 @@ function confirmationFixture() {
     },
   }
   const svc = load('modules/payments/payments.service.js', {
+    './payment-query': require('../backend/src/modules/payments/payment-query'),
     './payment-intent': require('../backend/src/modules/payments/payment-intent'),
     'node:crypto': require('node:crypto'), '../../config/db': { pool: { getConnection: async () => conn, query: conn.query } },
     '../../utils/AppError': AppError, '../../utils/decimalMoney': money, '../../utils/cashMoney': cash,
@@ -384,4 +386,18 @@ test('按原账款当前读生效调整，累计整数分，冲销不重复扣�
     await assert.rejects(read([base, { ...base, ...wrong }]), mismatch)
   }
   await assert.rejects(read([{ ...base, amount: '0.1101' }]), { code: 'CASH_LEGACY_PRECISION_REVIEW_REQUIRED' })
+})
+
+test('往来筛选只接受单个安全十进制编号，有编号必有方向，仅省略方向时允许两侧合查', () => {
+  const { parsePartyScope, positiveId } = require('../backend/src/modules/payments/payment-query')
+  for (const value of [[], ['1'], ['1','1'], {}, 0, '0', ' ', '-1', '+1', '1e2', '1.0', '0x10', true, false, Infinity, 1.1, '9007199254740992']) {
+    assert.throws(() => parsePartyScope(1, value), e => e.statusCode === 400)
+    assert.throws(() => parsePartyScope(value), e => e.statusCode === 400)
+    assert.throws(() => positiveId(value, '编号'), e => e.statusCode === 400)
+  }
+  assert.deepEqual(parsePartyScope('2','00071'), { type: 2, partyId: 71 })
+  assert.deepEqual(parsePartyScope(1, 9007199254740991), { type: 1, partyId: 9007199254740991 })
+  assert.deepEqual(parsePartyScope('',null), { type: null, partyId: null })
+  assert.throws(() => parsePartyScope('', 71), e => e.statusCode === 400)
+  assert.throws(() => parsePartyScope(3), e => e.statusCode === 400)
 })

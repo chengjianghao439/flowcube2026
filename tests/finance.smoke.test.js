@@ -1625,6 +1625,19 @@ async function main() {
     if (!approverToken) throw new Error('审批人登录失败')
 
     const { accountId } = await scenarioAccountProjection(ctx, log, token)
+    for (const [path, filter] of [
+      ['payments/receipts', 'type=2&partyId=1&partyId=2'],
+      ['export/payment-receipts', 'type=1&partyId=bad'],
+      ['payments/receipts', 'partyId=1'],
+      ['payments', 'type=2&partyId=1e2'],
+      ['export/payments', 'type=2&partyId=1.0'],
+      ['payments/statements', 'type=1&partyId=9007199254740992'],
+      ['export/statements', 'type=1&recordId=0x10'],
+      ['payments/party-ledger', 'type=2&partyId=1.0'],
+    ]) {
+      const response = await ctx.http.get('/api/' + path + '?' + filter, { token })
+      log.assert('编号或方向不明确时不得放宽查询 ' + path, response.status === 400, response.status)
+    }
     await scenarioReceiptAllocation(ctx, log, token, accountId)
     await scenarioGuardedReceiptAllocation(ctx, log, token, accountId)
     await scenarioGuardedMonthlyAllocation(ctx, log, token, accountId)

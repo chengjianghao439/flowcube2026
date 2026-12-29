@@ -5,6 +5,7 @@ const { beijingTodayYmd } = require('../../utils/backendTime')
 const moneyNumber = units => cashNumber(storedCashCents(moneyText(units)))
 const { assertAllocationParty, resolveReceiptParty, recordParties } = require('./party-identity')
 const { pool } = require('../../config/db')
+const { parsePartyScope } = require('./payment-query')
 const { settlementIntent, refundIntent, rethrowPaymentConflict } = require('./payment-intent')
 const { withReadSnapshot } = require('../../utils/readSnapshot')
 const AppError = require('../../utils/AppError')
@@ -560,10 +561,10 @@ async function findAll({
   // 列名一律带 r. 前缀：主查询要 JOIN 账户表取名称，不加前缀会有歧义
   const conds = ['r.deleted_at IS NULL']
   const params = []
-  if (type) { conds.push('r.type=?'); params.push(Number(type)) }
+  const scope = parsePartyScope(type, partyId === '' ? null : partyId)
+  if (scope.type) { conds.push('r.type=?'); params.push(scope.type) }
   if (status) { conds.push('r.status=?'); params.push(Number(status)) }
-  const pid = Number(partyId)
-  if (Number.isInteger(pid) && pid > 0) { conds.push('r.party_id=?'); params.push(pid) }
+  if (scope.partyId != null) { conds.push('r.party_id=?'); params.push(scope.partyId) }
   const kw = String(keyword || '').trim()
   if (kw) { conds.push('(r.receipt_no LIKE ? OR r.party_name LIKE ?)'); params.push(`%${kw}%`, `%${kw}%`) }
   const no = String(receiptNo || '').trim()

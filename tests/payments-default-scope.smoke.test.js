@@ -72,6 +72,34 @@ test('按单登记未结清查询：历史未付、部分付款、结清切换�
       assert.equal(statement.totalAmount,200.2468); assert.equal(statement.settledAmount,60.0246); assert.equal(statement.balance,140.2222); assert.equal(statement.balance.toFixed(4),'140.2222')
       assert.equal(receipt.settlements[0].orderBalance,70.1111)
     })
+    await t.test('同名同编号的供应商与客户必须按方向筛选，编号不合法时列表和导出都拒绝', async () => {
+      const partyId = 811000000 + Math.floor(Math.random() * 1000000)
+      await pool.query('UPDATE payment_receipts SET party_id=? WHERE id IN (?)', [partyId,receiptIds])
+      for (const type of [1,2]) {
+        const q = { type, partyId: String(partyId), partyName: name }
+        const result = await receipts.findAll(q)
+        assert.equal(result.pagination.total, 1)
+        assert.equal(result.list[0].type, type)
+        assert.equal((await exportsService.getPaymentReceiptsExportPayload(q)).rows.length, 1)
+      }
+      assert.equal((await receipts.findAll({ partyName: name, partyId: '' })).pagination.total, 2)
+      const isRejected = e => e.statusCode === 400 && /往来单位|方向|编号/.test(e.message)
+      for (const [service, method] of [
+        [receipts, 'getPaymentReceiptsExportPayload'], [payments, 'getPaymentsExportPayload'], [statements, 'getStatementsExportPayload'],
+      ]) {
+        const malformed = [
+          { partyId }, { partyId: 0, type: 1 }, { type: 1, partyId: -1 }, { type: 2, partyId: 'invalid' },
+          { type: 1, partyId: [String(partyId)] }, { type: 2, partyId: '1e2' }, { type: '2', partyId: '9007199254740992' },
+          { type: ['2'], partyId }, { type: '3', partyId }, { type: '0' }, { type: true }, { type: '  ' },
+        ]
+        if (service === statements) malformed.push({ customerId: [partyId] }, { recordId: '1.5' })
+        for (const input of malformed) {
+          const q = { partyName: name, ...input }
+          await assert.rejects(service.findAll(q), isRejected, method + ' 列表 ' + JSON.stringify(input))
+          await assert.rejects(exportsService[method](q), isRejected, method + ' 导出 ' + JSON.stringify(input))
+        }
+      }
+    })
     await pool.query('UPDATE payment_records SET confirm_status=IF(order_no=?,0,1) WHERE id IN (?)', [`${name}-1-PART`, ids])
     for (const [method, key, titles, directions, amountHeaders] of [
       ['getPaymentsExportPayload', 'orderNo', ['应收应付账款', '应付账款', '应收账款'], ['应付', '应收'], ['已收付金额', '已付金额', '已收金额']],

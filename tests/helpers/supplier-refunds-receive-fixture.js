@@ -199,6 +199,7 @@ function fixture(options = {}) {
     '../payments/payment-events.service':'modules/payments/payment-events.service.js',
   }
   Object.assign(pure,{
+    './payment-query': require('../../backend/src/modules/payments/payment-query'),
     '../../utils/codeGenerator':{generateDailyCode:()=>{throw Error('unexpected generator')},generateMasterCode:()=>{throw Error('unexpected mastercode')}},
     '../../utils/pagination':require('../../backend/src/utils/pagination'),
     '../../utils/exportRows':require('../../backend/src/utils/exportRows'),

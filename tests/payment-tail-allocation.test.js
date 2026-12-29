@@ -19,6 +19,7 @@ function service(skipLedgerCheck = false) {
     '../../utils/cashMoney': cash,
     '../../constants/settlementType': require('../backend/src/constants/settlementType'),
     './party-identity': { assertAllocationParty: async () => {}, resolveReceiptParty: never },
+    './payment-query': require('../backend/src/modules/payments/payment-query'),
     './payment-intent': require('../backend/src/modules/payments/payment-intent'),
     '../../utils/readSnapshot': require('../backend/src/utils/readSnapshot'),
     '../../config/db': { pool: { getConnection: never, query: never } },
@@ -211,6 +212,7 @@ function statementService(parts, { status = 2 } = {}) {
   } }
   const file = path.resolve(__dirname, '../backend/src/modules/payments/reconciliation-statements.service.js')
   const deps = {
+    './payment-query': require('../backend/src/modules/payments/payment-query'),
     '../../utils/cashMoney': cash, '../../utils/decimalMoney': money, '../../config/db': { pool: conn },
     '../../utils/AppError': AppError, '../../utils/codeGenerator': {}, '../../constants/settlementType': {},
     '../../utils/pagination': { normalizePagination: () => ({ page: 1, pageSize: 20, offset: 0 }) },

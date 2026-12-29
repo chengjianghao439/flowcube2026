@@ -1,5 +1,6 @@
 const { storedCashCents } = require('../../utils/cashMoney')
 const { pool } = require('../../config/db')
+const { parsePartyScope, positiveId } = require('./payment-query')
 const AppError = require('../../utils/AppError')
 const { moneyUnits, moneyText } = require('../../utils/decimalMoney')
 const { generateDailyCode } = require('../../utils/codeGenerator')
@@ -422,16 +423,15 @@ async function findAll({
   const { page: p, pageSize: ps, offset } = normalizePagination({ page, pageSize })
   const conds = ['s.deleted_at IS NULL']
   const params = []
-  if (type) { conds.push('s.type=?'); params.push(Number(type)) }
+  const scope = parsePartyScope(type, partyId)
+  if (scope.type) { conds.push('s.type=?'); params.push(scope.type) }
   if (recordId != null) {
-    const id = Number(recordId)
-    if (!Number.isSafeInteger(id) || id < 1) throw new AppError('账款编号无效', 400)
+    const id = positiveId(recordId, '账款编号')
     conds.push('EXISTS(SELECT 1 FROM reconciliation_statement_items i WHERE i.statement_id=s.id AND i.record_id=?)')
     params.push(id)
   }
   if (customerId != null) {
-    const id = Number(customerId)
-    if (!Number.isSafeInteger(id) || id <= 0) throw new AppError('客户编号无效', 400)
+    const id = positiveId(customerId, '客户编号')
     // 优先使用落库的 party_id（涵盖手工应收/调整单），历史 party_id 为空时回退到来源销售单客户 ID。
     conds.push(`s.type=2 AND (s.party_id=? OR (s.party_id IS NULL AND EXISTS (
       SELECT 1 FROM reconciliation_statement_items ci
@@ -446,9 +446,8 @@ async function findAll({
     )))`)
     params.push(id, id, id)
   }
-  if (partyId != null) {
-    const id = Number(partyId), side = Number(type)
-    if (![1,2].includes(side) || !Number.isSafeInteger(id) || id < 1) throw new AppError('往来单位参数无效',400)
+  if (scope.partyId != null) {
+    const { partyId: id, type: side } = scope
     const table = side === 2 ? 'sale_orders' : 'purchase_orders'
     const column = side === 2 ? 'customer_id' : 'supplier_id'
     conds.push(`(s.party_id=? OR (s.party_id IS NULL AND EXISTS(SELECT 1 FROM reconciliation_statement_items ci

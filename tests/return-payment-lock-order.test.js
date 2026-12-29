@@ -56,6 +56,7 @@ function fixture({ movedMember = false, movedRecord = false, paid = 20, projecti
     unknown.push(`SQL ${sql}`); throw Error(`Unexpected SQL ${sql}`)
   } }
   const statements = load('modules/payments/reconciliation-statements.service.js', {
+    './payment-query': require('../backend/src/modules/payments/payment-query'),
     '../../utils/exportRows': require('../backend/src/utils/exportRows'),
     '../../config/db': {}, '../../utils/AppError': AppError, '../../utils/cashMoney': require('../backend/src/utils/cashMoney'),
     '../../utils/codeGenerator': {}, '../../utils/decimalMoney': require('../backend/src/utils/decimalMoney'), '../../constants/settlementType': { SETTLEMENT_TYPE: { MONTHLY: 2 } }, '../../utils/pagination': {},

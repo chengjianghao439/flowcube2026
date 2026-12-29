@@ -197,6 +197,7 @@ function fixture(options = {}) {
   saleDeps['./sale.format'] = require('../backend/src/modules/sale/sale.format')
   saleDeps['./sale.picking-sync'] = require('../backend/src/modules/sale/sale.picking-sync')
   saleDeps['../payments/reconciliation-statements.service'] = load('modules/payments/reconciliation-statements.service.js', {
+    './payment-query': require('../backend/src/modules/payments/payment-query'),
     ...common,
     '../../utils/decimalMoney': require('../backend/src/utils/decimalMoney'),
     '../../utils/codeGenerator': {},

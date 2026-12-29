@@ -113,6 +113,8 @@
 
 月结对账单的行与总数共享筛选范围及同一语句的读取时点。普通列表先筛单头并分页，仅汇总本页明细。查询已确认、已核销时先排除草稿，按实时金额和有效明细数筛选后再计数和分页。按创建日查询支持到 `9999-12-31`。客户门户继续按客户编号限定范围，未明确归属的历史单必须全部可追溯至同一客户。详情、核销追溯和单张导出每次均在只读快照内读取单头与明细。回归见 `smoke:payments-default-scope`、`smoke:finance`、`smoke:prelaunch-scope-export` 和 `test:security-scan-remediation`。
 
+往来编号在客户与供应商两侧独立。账款、收付款单、月结和往来明细账按 `partyId` 定位时同时指定 `type`（1 供应商，2 客户）。列表和导出都只接受单个十进制正整数安全编号。重复参数、科学计数法、非十进制或无法确定方向的编号返回 400，不忽略后继续查全部。未指定单位和方向的混合列表、导出及收付款单清空筛选保持兼容。月结按客户或账款编号筛选同样检查编号。回归用 `test:accounting`、`test:export-filters`、`smoke:payments-default-scope`、`smoke:finance`、`smoke:party-ledger` 和 `smoke:prelaunch-scope-export`。
+
 单张月结对账单导出最多取 `EXPORT_MAX_ROWS + 1` 条判定是否超限。恰好达到上限时允许正常导出，超过时返回 `400 EXPORT_ROW_LIMIT_EXCEEDED`，整单拒绝且不生成部分合计。查看详情和核销追溯仍保留全部记录。回归见 `tests/export-list-filters-passthrough.test.js`。
 
 调整账款、溢收转预收预付及反核销时，按编号锁定候选对账单，再锁账款。写入前当前读这笔账款的实际归属。候选单已删除或明细关系已变时返回 `409 PAYMENT_STATEMENT_CHANGED`，本次写入及成功回执一起回滚。刷新核对后再办理，不持有账款锁追锁新的对账单。按单收付款仍只允许现结，有历史对账关系的同样核对。回归见 `smoke:party-ledger` 中的并发建单、移单和删除草稿。
