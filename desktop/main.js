@@ -1,4 +1,4 @@
-const { app, BrowserWindow, Menu, ipcMain, dialog, safeStorage, screen, nativeTheme, powerMonitor } = require('electron')
+const { app, BrowserWindow, Menu, ipcMain, dialog, safeStorage, screen, nativeTheme, powerMonitor, shell } = require('electron')
 const os = require('os')
 const path = require('path')
 const fs = require('fs')
@@ -907,6 +907,18 @@ if (!gotTheLock) {
     }
 
     mainWindow = createWindow()
+
+    // 安装器提权结束后，在实际登录用户的上下文中处理旧的重复入口。
+    if (app.isPackaged && process.platform === 'win32' && process.argv.includes('--updated')) {
+      require('./lib/startMenu').reconcileStartMenu({
+        appData: app.getPath('appData'),
+        programData: process.env.ProgramData,
+        exe: process.execPath,
+        readShortcutLink: file => shell.readShortcutLink(file),
+      }).then(moved => {
+        if (moved) log.info('已备份重复的个人开始菜单快捷方式')
+      }).catch(() => log.warn('开始菜单快捷方式核对未完成，保留原有入口'))
+    }
 
     log.info('🚀 应用已启动')
 
