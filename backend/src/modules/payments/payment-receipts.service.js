@@ -5,7 +5,7 @@ const { beijingTodayYmd } = require('../../utils/backendTime')
 const moneyNumber = units => cashNumber(storedCashCents(moneyText(units)))
 const { receiptSettlementSql } = require('./advance-refund-proof')
 const { assertNetBalance, assertRecordBalance } = require('./payment-balances')
-const { assertAllocationParty, resolveReceiptParty, recordParties, statementPartyMismatch } = require('./party-identity')
+const { lockedRecordParty, assertAllocationParty, resolveReceiptParty, recordParties, statementPartyMismatch } = require('./party-identity')
 const { pool } = require('../../config/db')
 const { parsePartyScope } = require('./payment-query')
 const { settlementIntent, refundIntent, rethrowPaymentConflict } = require('./payment-intent')
@@ -166,6 +166,7 @@ async function assertReceiptSettlement(conn, receipt) {
       || Number(proof.unverified_count) !== 0 || Number(proof.verified_count) !== Number(proof.refund_events)) {
     throw new AppError('已核销金额、核销分录与预收预付退款凭据不一致，请先核对原单与资金流水', 409, 'RECEIPT_SETTLEMENT_REVIEW_REQUIRED')
   }
+  return entries
 }
 
 function allocationPreviewConflict() {
@@ -705,6 +706,36 @@ async function readReceipt(conn, id, trace) {
   }
 }
 
+function entryMismatch() {
+  return new AppError('原核销分录与收付款单或账款不一致，请先核对归属和金额', 409, 'RECEIPT_ENTRY_MISMATCH')
+}
+
+async function lockReversalEntry(conn, receipt, record, peek, totalEntries) {
+  const [[entry]] = await conn.query(
+    `SELECT e.id,e.record_id,e.receipt_id,e.statement_id,e.amount,e.payment_date,
+        (SELECT SUM(p.amount) FROM payment_entries p WHERE p.receipt_id=e.receipt_id
+           AND p.record_id=e.record_id AND p.statement_id <=> e.statement_id) source_amount
+       FROM payment_entries e WHERE e.id=? AND e.receipt_id=? FOR UPDATE OF e`,
+    [peek.id, receipt.id],
+  )
+  if (!entry) throw new AppError('核销明细已被撤回', 409)
+  if (String(entry.record_id) !== String(record.id) || String(entry.record_id) !== String(peek.record_id)
+      || String(entry.receipt_id) !== String(receipt.id) || String(entry.statement_id) !== String(peek.statement_id)
+      || moneyUnits(entry.amount) !== moneyUnits(peek.amount) || String(entry.payment_date) !== String(peek.payment_date)
+      || Number(receipt.type) !== Number(record.type) || ![1, 2].includes(Number(record.type))) throw entryMismatch()
+
+  const owner = await lockedRecordParty(conn, record)
+  if (receipt.party_id == null ? owner != null || receipt.party_name !== record.party_name
+    : !Number.isSafeInteger(Number(receipt.party_id)) || owner !== Number(receipt.party_id)) throw entryMismatch()
+
+  // 退款和其他账款的核销不能抵扣原分录已冲回的部分。只允许整笔撤回。
+  const amount = storedCashCents(entry.amount, '原核销金额')
+  if (amount > totalEntries || amount > storedCashCents(entry.source_amount, '原核销来源净额')) {
+    throw new AppError('原分录已有冲回，整笔撤回会超过有效核销净额，请核对冲回明细', 409, 'RECEIPT_REVERSAL_EXCEEDS_NET')
+  }
+  return moneyUnits(entry.amount)
+}
+
 /**
  * 反核销撤回某条 payment_entries 核销分配，
  * 恢复原账款未结余额与收付款单剩余可核销余额，同事务刷新所属对账单投影。
@@ -718,20 +749,18 @@ async function unallocate(receiptId, { entryId, reason = null }, operator) {
     await conn.query('SET TRANSACTION ISOLATION LEVEL READ COMMITTED')
     await conn.beginTransaction()
     const [[entryPeek]] = await conn.query(
-      'SELECT id, record_id, receipt_id, amount, payment_date FROM payment_entries WHERE id=? AND receipt_id=?',
+      'SELECT id, record_id, receipt_id, statement_id, amount, payment_date FROM payment_entries WHERE id=? AND receipt_id=?',
       [eid, Number(receiptId)],
     )
     if (!entryPeek) throw new AppError('核销明细不存在', 404)
-    const entryUnits = moneyUnits(entryPeek.amount)
-    if (entryUnits <= 0n) throw new AppError('仅正向核销明细可反核销', 400)
+    if (moneyUnits(entryPeek.amount) <= 0n) throw new AppError('仅正向核销明细可反核销', 400)
 
     const [[receipt]] = await conn.query('SELECT * FROM payment_receipts WHERE id=? AND deleted_at IS NULL FOR UPDATE', [Number(receiptId)])
     if (!receipt) throw new AppError('收付款单不存在', 404)
-    await assertReceiptSettlement(conn, receipt)
+    const totalEntries = await assertReceiptSettlement(conn, receipt)
     const { record, stmtRows } = await statementSvc.lockStatementRecord(conn, entryPeek.record_id)
     if (!record) throw new AppError('关联账款记录不存在', 404)
-    const [[entry]] = await conn.query('SELECT * FROM payment_entries WHERE id=? AND receipt_id=? FOR UPDATE', [eid, Number(receiptId)])
-    if (!entry) throw new AppError('核销明细已被撤回', 409)
+    const entryUnits = await lockReversalEntry(conn, receipt, record, entryPeek, totalEntries)
     // 取消退款只释放预算。迁移 280 的 fk_sra_entry 仍禁止删除原付款分配。
     try {
       const [[rfUsed]] = await conn.query(
@@ -758,7 +787,10 @@ async function unallocate(receiptId, { entryId, reason = null }, operator) {
       'UPDATE payment_receipts SET settled_amount=?, balance=?, status=? WHERE id=?',
       [moneyText(newSettledUnits), moneyText(newReceiptBalUnits), resolveReceiptStatus(moneyUnits(receipt.amount), newSettledUnits), receipt.id],
     )
-    await conn.query('DELETE FROM payment_entries WHERE id=?', [eid])
+    const [removed] = await conn.query(
+      'DELETE FROM payment_entries WHERE id=? AND receipt_id=? AND record_id=?', [eid, receipt.id, record.id],
+    )
+    if (removed.affectedRows !== 1) throw entryMismatch()
     for (const s of stmtRows) {
       await statementSvc.refreshSettlement(conn, s.statement_id, { cashOnly: true })
     }

@@ -450,6 +450,72 @@ test('手工账款、转预收预付和退回余额在同一往来账中闭合',
       })
     }
 
+    for (const source of ['单位编号', '收付方向', '历史冲回', '其他账款核销']) {
+      await t.test(label + '反核销核对' + source + '，不得多释放可退款额度', async t => {
+        const { advance, manual, accountId, key, partyId, funds } = await fixture(t, type)
+        const { id: recordId } = await manual()
+        const { id } = await advance()
+        await receipts.settle(id, { allocations: [{ recordId, amount: 40.01 }] }, operator, key())
+        const [[entry]] = await pool.query('SELECT id FROM payment_entries WHERE receipt_id=?', [id])
+        if (source === '单位编号') await pool.query('UPDATE payment_records SET party_id=? WHERE id=?', [partyId+1,recordId])
+        if (source === '收付方向') await pool.query('UPDATE payment_records SET type=? WHERE id=?', [3-type,recordId])
+        const reversed = source === '历史冲回' || source === '其他账款核销'
+        if (reversed) {
+          // 历史冲回了10元，又独立登记了10元。原账款已付不变。退回30元预收/预付不能支撑再次撤回40.01元。
+          await receipts.refundAdvance(id, { amount: 30, accountId, refundDate: businessDate }, operator, key())
+          await pool.query(`INSERT INTO payment_entries(record_id,receipt_id,amount,payment_date)
+            VALUES(?,?,-10,?),(?,NULL,10,?)`, [recordId,id,paymentDate,recordId,paymentDate])
+          await pool.query('UPDATE payment_receipts SET settled_amount=60.01,balance=40.10 WHERE id=?', [id])
+          if (source === '其他账款核销') {
+            const other = await manual()
+            await receipts.settle(id, { allocations: [{ recordId: other.id, amount: 15.01 }] }, operator, key())
+          }
+        }
+        const inspect = async () => ({
+          receipt: (await pool.query('SELECT settled_amount,balance,status FROM payment_receipts WHERE id=?', [id]))[0],
+          record: (await pool.query('SELECT paid_amount,balance,status FROM payment_records WHERE id=?', [recordId]))[0],
+          entries: (await pool.query('SELECT id,amount FROM payment_entries WHERE receipt_id=? ORDER BY id', [id]))[0],
+          funds: await funds(),
+        })
+        const before = await inspect()
+        const undo = () => receipts.unallocate(id, { entryId: entry.id }, operator)
+        await assert.rejects(undo(), { statusCode: 409,
+          code: reversed ? 'RECEIPT_REVERSAL_EXCEEDS_NET' : 'RECEIPT_ENTRY_MISMATCH' })
+        assert.deepEqual(await inspect(), before)
+        if (reversed) {
+          const amount = source === '历史冲回' ? 40.10 : 25.09
+          assert.equal((await receipts.refundAdvance(id, { amount, accountId, refundDate: businessDate }, operator, key())).balance, 0)
+        } else {
+          await pool.query('UPDATE payment_records SET type=?,party_id=? WHERE id=?', [type, partyId, recordId])
+          assert.equal((await undo()).receiptBalance, 100.11)
+          await assert.rejects(undo(), { statusCode: 404 })
+        }
+      })
+    }
+
+    await t.test(label + '定位后分录移至另一账款，反核销不能沿旧快照减账并删除新归属明细', async t => {
+      const { interleave } = require('./helpers/interleaved-read')
+      const { advance, manual, key } = await fixture(t, type)
+      const { id: recordId } = await manual()
+      const { id: otherId } = await manual()
+      const { id } = await advance()
+      await receipts.settle(id, { allocations: [{ recordId, amount: 10.01 }, { recordId: otherId, amount: 10.01 }] }, operator, key())
+      const [[entry]] = await pool.query('SELECT id FROM payment_entries WHERE receipt_id=? AND record_id=?', [id, recordId])
+      const undo = () => receipts.unallocate(id, { entryId: entry.id }, operator)
+      const result = await interleave(
+        /SELECT DISTINCT statement_id FROM reconciliation_statement_items WHERE record_id = \? ORDER BY statement_id/i,
+        () => undo().then(() => null, e => e),
+        () => pool.query('UPDATE payment_entries SET record_id=? WHERE id=?', [otherId, entry.id]),
+      )
+      assert.equal(result?.code, 'RECEIPT_ENTRY_MISMATCH')
+      const [[kept]] = await pool.query('SELECT record_id FROM payment_entries WHERE id=?', [entry.id])
+      assert.equal(Number(kept.record_id), otherId)
+      const [records] = await pool.query('SELECT paid_amount FROM payment_records WHERE id IN (?,?)', [recordId,otherId])
+      assert.deepEqual(records.map(row => Number(row.paid_amount)), [10.01,10.01])
+      await pool.query('UPDATE payment_entries SET record_id=? WHERE id=?', [recordId, entry.id])
+      assert.equal((await undo()).receiptBalance, 90.10)
+    })
+
     await t.test(label + '反向分录按净额核实，分以下尾数即使互相抵消也不能释放余款', async t => {
       const { advance, accountId, key, funds, manual } = await fixture(t, type)
       const { id: recordId } = await manual()
