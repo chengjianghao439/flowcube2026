@@ -7,6 +7,9 @@ import { IconButton } from '@/components/shared/IconButton'
 import PageHeader from '@/components/shared/PageHeader'
 import { EditModeBadge } from '@/components/shared/EditModeBadge'
 import { usePermission } from '@/hooks/usePermission'
+import { useActiveWorkspaceTab } from '@/hooks/useActiveWorkspaceTab'
+import { useAuthStore } from '@/store/authStore'
+import { PERMISSIONS } from '@/lib/permission-codes'
 import { useDirtyGuard } from '@/hooks/useDirtyGuard'
 import { TabPathContext } from '@/components/layout/TabPathContext'
 import { toast } from '@/lib/toast'
@@ -99,19 +102,36 @@ export default function DashboardPage() {
     return map
   }, [can])
 
-  // 低库存桌面通知（保留原有行为，与是否个性化布局无关）
-  const { data: lowStock } = useLowStock(10)
-  const notified = useRef(false)
+  // 系统授权可能晚于切换账号、切换工作区或下一次刷新。只投递当前仍有权查看的一次。
+  const lowStock = useLowStock(10)
+  const active = useActiveWorkspaceTab()
+  const total = active && can(PERMISSIONS.DASHBOARD_VIEW) && !lowStock.error && !lowStock.isFetching && !lowStock.isPaused
+    ? lowStock.data?.pagination?.total : undefined
+  const notified = useRef<number | null>(null)
+  const pending = useRef<Promise<NotificationPermission> | null>(null)
   useEffect(() => {
-    if (!lowStock?.length || notified.current) return
-    notified.current = true
-    if (!('Notification' in window)) return
-    const send = () => new Notification('极序 Flow 低库存预警', {
-      body: `${lowStock.length} 种商品库存不足，请及时补货`, icon: `${import.meta.env.BASE_URL}icons/icon-192.png?v=0.9.9`,
-    })
-    if (Notification.permission === 'granted') send()
-    else if (Notification.permission !== 'denied') Notification.requestPermission().then(p => { if (p === 'granted') send() })
-  }, [lowStock])
+    const generation = useAuthStore.getState().sessionGeneration
+    if (!total || notified.current === generation || !('Notification' in window)) return
+    let current = true
+    async function notify() {
+      try {
+        const permission = Notification.permission === 'default'
+          ? await (pending.current ??= Notification.requestPermission())
+          : Notification.permission
+        if (permission !== 'granted' || !current || generation !== useAuthStore.getState().sessionGeneration) return
+        new Notification('极序 Flow 低库存预警', {
+          body: `共 ${total} 项低库存，请按商品和仓库核对`, icon: `${import.meta.env.BASE_URL}icons/icon-192.png?v=0.9.9`,
+        })
+        notified.current = generation
+      } catch {
+        // 部分桌面环境不允许申请或显示系统通知，仍可在仪表盘查看预警。
+      } finally {
+        pending.current = null
+      }
+    }
+    void notify()
+    return () => { current = false }
+  }, [total])
 
   const layout = previewing ? allLayout : editing && draft ? draft : merged
 

@@ -225,6 +225,26 @@ async function main() {
     assert.equal(visibleSummary.totalSkus, Number(reference.skus))
     assert.equal(visibleSummary.totalQty, Number(reference.qty), '旧客户端字段不变')
     assert.equal(visibleSummary.totalValue, Number(reference.valuation), '先按不含税成本累加，不在单位分组处截分')
+    const beforeRisk = await dashboard.getLowStock(10, [warehouse.id], { page: 1, pageSize: 20 })
+    const { interleave } = require('./helpers/interleaved-read')
+    // 查询先取完当前页，随后另一连接把一个商品从预警范围移走。
+    const [[hiddenRisk]] = await pool.query('SELECT id FROM product_items WHERE code=?', [`${marker}-23`])
+    assert.ok(hiddenRisk?.id && beforeRisk.list.some(item => item.id === hiddenRisk.id))
+    try {
+      const duringRisk = await interleave(/HAVING SUM\(ip.quantity\)<=\?/,
+        () => dashboard.getLowStock(10, [warehouse.id], { page: 1, pageSize: 20 }),
+        () => pool.query('UPDATE product_items SET deleted_at=NOW() WHERE id=?', [hiddenRisk.id]))
+      assert.deepEqual(duringRisk.list, beforeRisk.list)
+      assert.equal(duringRisk.pagination.total, beforeRisk.pagination.total, '同页总数不能把途中移除的风险漏掉')
+      const next = await dashboard.getLowStock(10, [warehouse.id], { page: 1, pageSize: 20 })
+      assert.equal(next.pagination.total, beforeRisk.pagination.total - 1)
+      assert.ok(!next.list.some(item => item.id === hiddenRisk.id))
+    } finally {
+      await pool.query('UPDATE product_items SET deleted_at=NULL WHERE id=?', [hiddenRisk.id])
+    }
+    const beyondRisk = await dashboard.getLowStock(10, [warehouse.id], { page: beforeRisk.pagination.total + 1, pageSize: 20 })
+    assert.deepEqual(beyondRisk.list, [])
+    assert.equal(beyondRisk.pagination.total, beforeRisk.pagination.total)
     const risk1 = await dashboard.getLowStock(10, [warehouse.id], {
       page: 1,
       pageSize: 10,

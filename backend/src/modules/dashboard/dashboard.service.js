@@ -59,11 +59,21 @@ async function getLowStock(threshold = 10, scopeWarehouseIds = null, pagination 
     GROUP BY p.id,p.code,p.name,p.unit,p.spec,p.color,ip.warehouse_id,w.name HAVING SUM(ip.quantity)<=?`
   const params = [...sc.params, threshold]
   const { page, pageSize, offset } = normalizePagination(pagination || {pageSize:20})
-  const [rows] = await pool.query(`${base} ORDER BY quantity ASC,id,warehouse_id LIMIT ? OFFSET ?`, [...params,pageSize,offset])
-  const list = rows.map(r=>({id:r.id,code:r.code,name:r.name,unit:r.unit,spec:r.spec,color:r.color,warehouseId:r.warehouse_id,warehouseName:r.warehouse_name,quantity:Number(r.quantity)}))
+  const order = 'ORDER BY quantity ASC,id,warehouse_id'
+  // 对同一范围只汇总一次。结果越界时由计数行带回总数，不混用后续时点的库存。
+  const sql = pagination
+    ? `WITH risk AS (${base})
+       SELECT items.*,counts.total FROM (SELECT COUNT(*) total FROM risk) counts
+       LEFT JOIN (SELECT * FROM risk ${order} LIMIT ? OFFSET ?) items ON 1=1
+       ${order}`
+    : `${base} ${order} LIMIT ? OFFSET ?`
+  const [rows] = await pool.query(sql, [...params, pageSize, offset])
+  const list = rows.filter(r => r.id != null).map(r => ({
+    id: r.id, code: r.code, name: r.name, unit: r.unit, spec: r.spec, color: r.color,
+    warehouseId: r.warehouse_id, warehouseName: r.warehouse_name, quantity: Number(r.quantity),
+  }))
   if (!pagination) return list
-  const [[{total}]] = await pool.query(`SELECT COUNT(*) AS total FROM (${base}) risk`,params)
-  return {list,pagination:{page,pageSize,total:Number(total)}}
+  return { list, pagination: { page, pageSize, total: Number(rows[0].total) } }
 }
 
 async function getRecentTrend(days = 7, scopeWarehouseIds = null) {
