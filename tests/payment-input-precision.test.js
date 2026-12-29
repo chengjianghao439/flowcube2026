@@ -364,3 +364,24 @@ test('历史四位金额原样比对，不能舍入到分后确认', async () =>
   assert.equal((await f.svc.confirmRecord(1, operator, latest)).confirmStatus, 1)
   assert.equal(f.events[0].payload.totalAmount, 30.0032)
 })
+
+test('按原账款当前读生效调整，累计整数分，冲销不重复扣减', async () => {
+  const { activeAdjustmentCents, netAfterAdjustments } = require('../backend/src/modules/payments/record-adjustments')
+  const base = { status: 1, party_type: 1, party_id: 23, amount: '0.10' }
+  const read = rows => activeAdjustmentCents({ async query(sql, params) {
+    assert.match(sql, /FROM payment_adjustments WHERE payment_record_id=\? ORDER BY id FOR SHARE/)
+    assert.deepEqual(params, [73])
+    return [rows]
+  } }, { id: 73, party_id: 23 }, 1)
+  assert.equal(await read([]), 0n)
+  const adjustments = await read([base, { ...base, amount: '0.20' }, { ...base, status: 2 }])
+  assert.equal(adjustments, 30n)
+  assert.equal(netAfterAdjustments(30n, adjustments), 0n)
+  assert.equal(netAfterAdjustments(31n, adjustments), 1n)
+  const mismatch = { statusCode: 409, code: 'PAYMENT_ADJUSTMENT_REVIEW_REQUIRED' }
+  assert.throws(() => netAfterAdjustments(29n, adjustments), mismatch)
+  for (const wrong of [{ amount: '0' }, { amount: '-0.01' }, { party_id: 7 }, { party_type: 2 }, { status: 0 }]) {
+    await assert.rejects(read([base, { ...base, ...wrong }]), mismatch)
+  }
+  await assert.rejects(read([{ ...base, amount: '0.1101' }]), { code: 'CASH_LEGACY_PRECISION_REVIEW_REQUIRED' })
+})

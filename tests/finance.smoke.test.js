@@ -1547,7 +1547,7 @@ async function scenarioFreightMembership(ctx, log, userId) {
   const [sale] = await seedGuardedReceiptTargets(ctx, 2, [20])
   const [carrier] = await pool.query("INSERT INTO carriers (code,name,type) VALUES (?,?,'express')", [randomRef('CAR'), partyName])
   const carrierId = carrier.insertId, billPeriod = '2099-03'
-  const numbers = [randomRef('REP'), randomRef('SUB')]
+  const numbers = [randomRef('REP'), randomRef('SUB'), randomRef('EXT')]
   await pool.query(
     `INSERT INTO logistics_waybills (waybill_no,sale_order_id,carrier_id,tracking_no,tracking_numbers,status,freight_type)
       VALUES (?,?,?,?,?,3,1)`, [randomRef('WB'), sale.orderId, carrierId, numbers[0], JSON.stringify(numbers)],
@@ -1583,6 +1583,25 @@ async function scenarioFreightMembership(ctx, log, userId) {
   log.assert('核对后重算两张运费账单，原应付和月结单一起变更为三角',
     result.paymentRecordId === original.paymentRecordId && after.join() === '0.3,2,0.3,0.3,0.3,2',
     `facts=${after.join()}`)
+
+  const payments = require('../backend/src/modules/payments/payments.service')
+  const operator = { operatorId: userId, operatorName: '运费月结回归' }
+  for (const amount of [0.01, 0.02]) {
+    await payments.createAdjustment(original.paymentRecordId, { amount, reason: '运费折让' }, operator, randomRef('ADJ'))
+  }
+  await payments.confirmRecord(original.paymentRecordId, operator)
+  const confirmation = async () => (await pool.query('SELECT confirm_status FROM payment_records WHERE id=?', [original.paymentRecordId]))[0][0]
+  await generate()
+  const confirmed = await confirmation(), repeated = await snapshot()
+  log.assert('原月结运费重算不加回两笔折让，保留财务确认',
+    repeated.join() === '0.3,2,0.27,0.27,0.27,2' && Number(confirmed.confirm_status) === 1,
+    `facts=${repeated.join()} confirmed=${confirmed.confirm_status}`)
+  await freight.createFreightBill({ carrierId, billPeriod, trackingNo: numbers[2], actualFreight: 0.40 })
+  await generate()
+  const increased = await snapshot()
+  log.assert('新添四角运费按实增额，月结应付扣原折让一次并重新待确认',
+    increased.join() === '0.7,3,0.67,0.67,0.67,3' && Number((await confirmation()).confirm_status) === 0,
+    `facts=${increased.join()}`)
 }
 
 async function scenarioFinalConsistency(ctx, log, token) {

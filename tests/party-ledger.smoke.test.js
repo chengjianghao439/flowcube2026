@@ -449,6 +449,90 @@ test('手工账款、转预收预付和退回余额在同一往来账中闭合',
     assert.equal((await ledger()).summary.closingBalance, -100.1)
   })
 
+  async function withInboundFreight(t, mode, verify) {
+    const { settlePurchaseOnAudit } = require('../backend/src/modules/inbound-tasks/inbound-tasks.settle')
+    const party = await fixture(t, 1)
+    // 单独核验收货单头结算，未放入商品明细，不会生成采购应付或操作库存。
+    const [task] = await pool.query(
+      `INSERT INTO inbound_tasks (task_no,purchase_order_id,warehouse_id,supplier_name,freight_amount,freight_settlement_mode,audit_status)
+         VALUES (?,0,1,?,0.30,?,1)`, [party.code, party.partyName, mode],
+    )
+    const settle = async () => {
+      const conn = await pool.getConnection()
+      try {
+        await conn.beginTransaction()
+        await settlePurchaseOnAudit(conn, task.insertId)
+        await conn.commit()
+      } catch (error) {
+        await conn.rollback()
+        throw error
+      } finally { conn.release() }
+    }
+    const orderNo = 'FRT-' + party.code
+    const read = async () => {
+      const [rows] = await pool.query(
+        'SELECT id, total_amount, paid_amount, balance, status, confirm_status FROM payment_records WHERE type=1 AND order_no=?',
+        [orderNo],
+      )
+      assert.equal(rows.length, 1)
+      return rows[0]
+    }
+    try {
+      await settle()
+      await verify({ ...party, settle, read, taskId: task.insertId, id: (await read()).id })
+    } finally {
+      await pool.query('DELETE FROM inbound_tasks WHERE id=?', [task.insertId])
+      await pool.query('DELETE FROM payment_record_events WHERE order_no=?', [orderNo])
+      for (const table of ['payment_entries', 'payment_adjustments', 'party_ledger_events']) {
+        const column = table === 'payment_adjustments' ? 'payment_record_id' : 'record_id'
+        await pool.query('DELETE d FROM ?? d JOIN payment_records p ON p.id=d.?? WHERE p.type=1 AND p.order_no=?', [table, column, orderNo])
+      }
+      await pool.query('DELETE FROM payment_records WHERE type=1 AND order_no=?', [orderNo])
+    }
+  }
+
+  for (const mode of ['carrier_pool', 'supplier_ap']) {
+    await t.test(mode + '入库运费应付重算保留折让、付款和未经变更的确认', t =>
+      withInboundFreight(t, mode, async ({ settle, read, taskId, id, key, accountId, funds }) => {
+        await payments.createAdjustment(id, { amount: 0.01, reason: '折让' }, operator, key())
+        await payments.confirmRecord(id, operator)
+        await payments.recordPayment(id, { amount: 0.1, accountId, paymentDate }, operator, key())
+        const before = await read(), cash = await funds()
+        await settle()
+        assert.deepEqual(await read(), before)
+        await pool.query('UPDATE inbound_tasks SET freight_amount=0.50 WHERE id=?', [taskId])
+        await settle()
+        const after = await read()
+        assert.equal(Number(after.total_amount), 0.49)
+        assert.equal(Number(after.paid_amount), 0.10)
+        assert.equal(Number(after.balance), 0.39)
+        assert.equal(Number(after.confirm_status), 0)
+        await settle()
+        assert.deepEqual(await read(), after)
+        await pool.query('UPDATE inbound_tasks SET freight_amount=0.10 WHERE id=?', [taskId])
+        await assert.rejects(settle(), { statusCode: 409, code: 'FREIGHT_TOTAL_BELOW_PAID' })
+        assert.deepEqual(await read(), after)
+        assert.deepEqual(await funds(), cash)
+      }))
+  }
+
+  await t.test('入库运费引用其他手工账款时拒绝覆盖真实应付', t =>
+    withInboundFreight(t, 'supplier_ap', async ({ settle, manual, taskId }) => {
+      const wrong = await manual()
+      await pool.query('UPDATE inbound_tasks SET freight_payable_id=? WHERE id=?', [wrong.id, taskId])
+      await assert.rejects(settle(), { statusCode: 409, code: 'FREIGHT_PAYABLE_SOURCE_MISMATCH' })
+      const [[row]] = await pool.query('SELECT total_amount, balance FROM payment_records WHERE id=?', [wrong.id])
+      assert.deepEqual([Number(row.total_amount), Number(row.balance)], [100.11, 100.11])
+    }))
+
+  await t.test('原入库运费已付、余额包含非分历史值时不舍入', t =>
+    withInboundFreight(t, 'carrier_pool', async ({ settle, read, id }) => {
+      await pool.query('UPDATE payment_records SET paid_amount=0.1001, balance=0.1999 WHERE id=?', [id])
+      const before = await read()
+      await assert.rejects(settle(), { statusCode: 409, code: 'CASH_LEGACY_PRECISION_REVIEW_REQUIRED' })
+      assert.deepEqual(await read(), before)
+    }))
+
   await t.test('采购入库运费即使没有采购单 ID 也不能按手工账款删除', async t => {
     const { manual, ledger } = await fixture(t, 1)
     const { id } = await manual()

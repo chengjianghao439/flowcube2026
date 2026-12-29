@@ -1,5 +1,5 @@
 const { assertStatusAction } = require('../../constants/documentStatusRules')
-const { buildDueDateSql, normalizeSettlementType } = require('../../constants/settlementType')
+const { buildDueDateSql, normalizeSettlementType, SETTLEMENT_TYPE } = require('../../constants/settlementType')
 const { compareAndSetStatus } = require('../../utils/statusTransition')
 const { assertPurchaseSettlementSources } = require('./inbound-purchase-source')
 const cash = require('../../utils/cashMoney')
@@ -213,11 +213,14 @@ async function syncInboundFreightPayable(conn, taskId) {
     [taskId],
   )
   if (!task || Number(task.audit_status) !== 1 || Number(task.status) === 5) return
-  const amt = Number(task.freight_amount || 0)
+  const grossCents = cash.storedCashCents(task.freight_amount ?? 0, '收货单运费')
   const mode = task.freight_settlement_mode || 'none'
   // 采购收货运费严禁进入商品成本 avg_cost / 1405；仅在明确选择挂应付（supplier_ap / carrier_pool）
   // 时自动挂入 6601 销售费用-运费对应的非单据应付账款，避免沦为无人对账的孤岛备注。
-  if (!(amt > 0) || !['supplier_ap', 'carrier_pool'].includes(mode)) return
+  if (!['supplier_ap', 'carrier_pool'].includes(mode)) return
+  if (!task.freight_payable_id && grossCents === 0n) return
+  const AppError = require('../../utils/AppError')
+  if (grossCents < 0n) throw new AppError('原收货运费不能为负数，请核对原单', 409, 'FREIGHT_SETTLEMENT_REVIEW_REQUIRED')
   const { beijingTodayYmd } = require('../../utils/backendTime')
   const orderNo = `FRT-${task.task_no}`.slice(0, 50)
   const partyName = mode === 'carrier_pool'
@@ -225,18 +228,13 @@ async function syncInboundFreightPayable(conn, taskId) {
     : (task.supplier_name || '采购运费供应商').slice(0, 100)
   const bizDate = beijingTodayYmd()
   if (task.freight_payable_id) {
-    const [[existing]] = await conn.query('SELECT id, paid_amount FROM payment_records WHERE id = ? FOR UPDATE', [task.freight_payable_id])
-    if (existing) {
-      const paid = Number(existing.paid_amount || 0)
-      const bal = Math.max(0, Math.round((amt - paid) * 100) / 100)
-      const status = bal <= 1e-6 ? 3 : paid > 0 ? 2 : 1
-      await conn.query(
-        'UPDATE payment_records SET total_amount=?, balance=?, status=?, confirm_status=0 WHERE id=?',
-        [amt, bal, status, existing.id],
-      )
-      return
-    }
+    const { refreshFreightPayable } = require('../payments/freight-payable')
+    const found = await refreshFreightPayable(conn, {
+      recordId: task.freight_payable_id, orderNo, settlementType: SETTLEMENT_TYPE.CASH, grossCents,
+    })
+    if (found || grossCents === 0n) return
   }
+  const amt = cash.cashText(grossCents)
   const [ins] = await conn.query(
     `INSERT INTO payment_records
        (type, order_id, order_no, party_name, total_amount, paid_amount, balance, status, confirm_status, settlement_type, debit_account_code, business_date, remark)
