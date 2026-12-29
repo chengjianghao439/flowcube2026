@@ -25,6 +25,9 @@ const {
   createLogger, prepareSmokeContext, dbQuery, login, randomRef,
 } = require('./helpers/smokeTestKit')
 
+const assert = require('node:assert/strict')
+const { interleave } = require('./helpers/interleaved-read')
+
 const QTY = 10
 const PRICE = 500          // 10 × 500 = 5000
 const PAY_AMOUNT = 5000
@@ -384,6 +387,59 @@ async function main() {
       stockC.cnt === 0 && Math.abs(stockC.qty) < 0.01,
       `容器 ${stockC.cnt} 个 / ${stockC.qty} 件`,
     )
+
+    step = 'D:payment-during-void'
+    log.section('§D 在撤回预检和应付重算之间独立登记 1 分，必须整单回滚')
+    const d = await seedReceivedTask(ctx, token, { supplier, warehouse, location, label: 'D', qty: QTY })
+    cleanup.productIds.push(d.product.id)
+    cleanup.poIds.push(d.poId)
+    const receiptPath = '/api/inbound-tasks/' + d.taskId
+    const paymentPath = '/api/payments/' + d.payable.id
+    assert.ok((await http.post(paymentPath + '/confirm', { token })).ok)
+    assert.ok((await http.post(receiptPath + '/request-void', { token, json: { reason: '付款交错测试' } })).ok)
+    const boxes = await dbQuery(pool,
+      'SELECT barcode FROM inventory_containers WHERE inbound_task_id=? AND status=1 AND deleted_at IS NULL', [d.taskId])
+    assert.equal(boxes.length, 1)
+    assert.ok((await http.post(receiptPath + '/void-verify-container', {
+      token, headers: ctx.pdaHeaders(), json: { barcode: boxes[0].barcode },
+    })).ok)
+    const warehouseState = async () => dbQuery(pool,
+      `SELECT i.status, i.audit_status, i.void_requested_at, t.received_qty, t.putaway_qty,
+              po.status AS purchase_status, p.avg_cost, s.quantity, c.status AS box_status, c.remaining_qty,
+              c.location_id, v.container_id AS verified_id
+         FROM inbound_tasks i JOIN inbound_task_items t ON t.task_id=i.id
+         JOIN purchase_orders po ON po.id=t.purchase_order_id JOIN product_items p ON p.id=t.product_id
+         JOIN inventory_stock s ON s.product_id=p.id AND s.warehouse_id=i.warehouse_id
+         JOIN inventory_containers c ON c.inbound_task_id=i.id
+         LEFT JOIN inbound_task_void_verifications v ON v.task_id=i.id AND v.container_id=c.id
+        WHERE i.id=?`, [d.taskId])
+    const original = await warehouseState()
+    assert.equal(original.length, 1)
+    assert.ok(original[0].verified_id)
+    const [accountBefore] = await dbQuery(pool, 'SELECT current_balance FROM finance_accounts WHERE id=?', [accountId])
+    let paid
+    const response = await interleave(/SELECT DISTINCT pr\.order_no, pr\.paid_amount/i,
+      () => http.post(receiptPath + '/void-receipt', { token, headers: ctx.pdaHeaders(), json: {} }),
+      async () => {
+        paid = await http.post(paymentPath + '/pay', {
+          token, json: { amount: 0.01, accountId, paymentDate: '2026-09-26', method: '转账' },
+        })
+      })
+    assert.ok(paid?.ok, '独立付款必须成功 ' + paid?.status + ' ' + paid?.data?.code)
+    const after = await payableOf(pool, d.poId)
+    console.log('交错后撤回结果', response.status, response.data?.code, fmtRecord(after), await activeQtyOf(pool, d.poId))
+    assert.equal(response.status, 409)
+    assert.equal(response.data?.code, 'INBOUND_TASK_PAYABLE_PAID')
+    assert.deepEqual([+after.total_amount, +after.paid_amount, +after.balance, +after.confirm_status], [5000, 0.01, 4999.99, 1])
+    assert.deepEqual(await warehouseState(), original)
+    assert.deepEqual(await activeQtyOf(pool, d.poId), { qty: QTY, cnt: 1 })
+    assert.deepEqual(await dbQuery(pool,
+      "SELECT id FROM inventory_logs WHERE ref_type='inbound_task' AND ref_id=? AND move_type=11", [d.taskId]), [])
+    const entries = await dbQuery(pool, 'SELECT amount FROM payment_entries WHERE record_id=?', [d.payable.id])
+    assert.deepEqual(entries.map(e => Number(e.amount)), [0.01])
+    const [accountAfter] = await dbQuery(pool, 'SELECT current_balance FROM finance_accounts WHERE id=?', [accountId])
+    assert.equal(Math.round(accountBefore.current_balance * 100) - Math.round(accountAfter.current_balance * 100), 1)
+    log.assert('独立付款只记一次，应付、库存、核实、成本和订单状态保持一致', entries.length === 1 && response.status === 409)
   } catch (e) {
     console.error(`\n[中止于 step=${step}] ${e.message}`)
     console.error(e.stack)

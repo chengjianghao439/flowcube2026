@@ -719,6 +719,7 @@ test('real settle opt-in keeps source assertions and strict first insert but avo
       unknown.push(`SQL ${sql}`); throw Error(`Unexpected SQL ${sql}`)
     } }
     const settle = load('modules/inbound-tasks/inbound-tasks.settle.js', {
+      '../../utils/AppError': AppError,
       '../../constants/documentStatusRules': status, '../../constants/settlementType': { normalizeSettlementType: value => value, buildDueDateSql: () => ({ expr: 'NOW()', params: [] }) },
       '../../utils/statusTransition': transition, '../payments/reconciliation-statements.service':{refreshSettlement:async()=>{throw Error('unexpected statement in empty-members settle fixture')}}, './inbound-purchase-source': { assertPurchaseSettlementSources: async (actual, id) => { assert.equal(actual, conn); assert.equal(id, 10); order.push('source') } },
     })

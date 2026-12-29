@@ -7,10 +7,21 @@ const { appendInboundEvent, assertPurchaseOrdersOpen } = require('./inbound-task
 const { lockStatusRow, compareAndSetStatus } = require('../../utils/statusTransition')
 const { assertInScope, scopeFilter, effectiveWarehouseScope } = require('../../utils/warehouseScope')
 const { assertStatusAction } = require('../../constants/documentStatusRules')
-const { recomputePurchasePayable } = require('./inbound-tasks.settle')
+const { recomputePurchasePayable, assertReceiptVoidUnpaid } = require('./inbound-tasks.settle')
 const { findById } = require('./inbound-tasks.query')
 const { voidPendingPrintJobsForContainers } = require('../print-jobs/print-jobs.service')
 const { assertShortReceiptCanReopen } = require('./inbound-tasks.short-receipt')
+
+async function checkTaskPayments(conn, taskId) {
+  const [paidRows] = await conn.query(
+    `SELECT DISTINCT pr.order_no, pr.paid_amount
+       FROM inbound_task_items iti
+       JOIN payment_records pr ON pr.type = 1 AND pr.order_id = iti.purchase_order_id
+      WHERE iti.task_id = ? AND pr.paid_amount > 0`,
+    [taskId],
+  )
+  assertReceiptVoidUnpaid(paidRows)
+}
 
 function voidBoxesChanged() {
   return new AppError('待撤回库存条码发生变化，请刷新并重新核实', 409, 'INBOUND_VOID_BOXES_CHANGED')
@@ -66,38 +77,9 @@ async function voidReceipt(taskId, operator, scopeWarehouseIds = null, { pdaWare
     await assertPurchaseOrdersOpen(conn, taskId, '撤回收货')
     await assertShortReceiptCanReopen(conn, taskRow)
 
-    // 已登记付款的收货单不得撤回（2026-09-26 一致性审查 · 任务 2 层 2）。
-    // 本函数末尾会调 recomputePurchasePayable 按「剩余收货」全量重算该采购单应付（此处归零），
-    // 但已登记的付款（payment_records.paid_amount 与 payment_entries 资金流水）不会回滚：
-    // 账面会留下「已付 ¥X、应付 ¥0」的无主差额，而这笔钱在系统里没有任何撤销付款登记的入口，
-    // 一旦放过就再也对不平。故在动容器之前显式拒绝，并指向真实可用的替代路径。
-    // 只拦 paid_amount > 0：仅财务已确认(confirm_status>0)而尚未付款的，重算会自动打回待确认
-    // （见 inbound-tasks.settle.js 的 confirm_status CASE），那是既有的、可恢复的设计，
-    // 拦下来反而会锁死——因为同样没有「取消确认」的入口。
-    const [paidRows] = await conn.query(
-      `SELECT DISTINCT pr.order_no, pr.paid_amount
-         FROM inbound_task_items iti
-         JOIN payment_records pr ON pr.type = 1 AND pr.order_id = iti.purchase_order_id
-        WHERE iti.task_id = ? AND pr.paid_amount > 0`,
-      [taskId],
-    )
-    if (paidRows.length) {
-      const paidTotal = paidRows.reduce((sum, r) => sum + Number(r.paid_amount), 0)
-      const detail = paidRows
-        .map(r => `${r.order_no} 已付 ¥${Number(r.paid_amount).toFixed(2)}`)
-        .join('、')
-      throw new AppError(
-        `该收货单对应的应付已登记付款（${detail}），不能撤回收货：`
-        + '撤回会把应付金额反冲，已付出的钱在账面上将失去对应的应付，而付款登记无法撤销。'
-        + '如确需把货退回供应商，请改用采购退货单（冲减应付，多付部分与供应商对账）。',
-        409,
-        'INBOUND_TASK_PAYABLE_PAID',
-        {
-          paidTotal,
-          orders: paidRows.map(r => ({ orderNo: r.order_no, paidAmount: Number(r.paid_amount) })),
-        },
-      )
-    }
+    // 先快速拒绝已有付款。最终在重算应付时持锁复核，避免预检与作废之间入账。
+    // 已确认但未付款的收货单可撤回，应付金额变动时自动退回待确认。
+    await checkTaskPayments(conn, taskId)
 
     // 已存在关联采购退货单（草稿/已确认/已执行）时，若撤回本任务会导致原采购行剩余已收量
     // 小于累计退货量，将造成「已退 > 已收」、应付归零而退货凭证仍冲减 2202 的三方撕裂。
@@ -461,13 +443,13 @@ async function voidReceipt(taskId, operator, scopeWarehouseIds = null, { pdaWare
     // 若采购单因此不再满足全部收齐，且此前已被自动完成，需要退回「已提交(2)」，
     // 避免"已完成"的采购单底下还挂着一个被撤回重开的收货订单这种自相矛盾状态。
     const [poRows] = await conn.query(
-      'SELECT DISTINCT purchase_order_id FROM inbound_task_items WHERE task_id = ?',
+      'SELECT DISTINCT purchase_order_id FROM inbound_task_items WHERE task_id = ? ORDER BY purchase_order_id',
       [taskId],
     )
     for (const row of poRows) {
       const poId = Number(row.purchase_order_id)
       if (!Number.isFinite(poId) || poId <= 0) continue
-      await recomputePurchasePayable(conn, poId)
+      await recomputePurchasePayable(conn, poId, { forReceiptVoid: true })
       const [[po]] = await conn.query('SELECT status FROM purchase_orders WHERE id = ?', [poId])
       if (po && Number(po.status) === 3) {
         const reopenRule = assertStatusAction('purchase', 'reopen', Number(po.status))
@@ -522,30 +504,7 @@ async function requestVoidReceipt(taskId, { reason = null } = {}, operator, scop
     await assertPurchaseOrdersOpen(conn, taskId, '撤回收货')
     await assertShortReceiptCanReopen(conn, taskRow)
 
-    const [paidRows] = await conn.query(
-      `SELECT DISTINCT pr.order_no, pr.paid_amount
-         FROM inbound_task_items iti
-         JOIN payment_records pr ON pr.type = 1 AND pr.order_id = iti.purchase_order_id
-        WHERE iti.task_id = ? AND pr.paid_amount > 0`,
-      [taskId],
-    )
-    if (paidRows.length) {
-      const paidTotal = paidRows.reduce((sum, r) => sum + Number(r.paid_amount), 0)
-      const detail = paidRows
-        .map(r => `${r.order_no} 已付 ¥${Number(r.paid_amount).toFixed(2)}`)
-        .join('、')
-      throw new AppError(
-        `该收货单对应的应付已登记付款（${detail}），不能撤回收货：`
-        + '撤回会把应付金额反冲，已付出的钱在账面上将失去对应的应付，而付款登记无法撤销。'
-        + '如确需把货退回供应商，请改用采购退货单（冲减应付，多付部分与供应商对账）。',
-        409,
-        'INBOUND_TASK_PAYABLE_PAID',
-        {
-          paidTotal,
-          orders: paidRows.map(r => ({ orderNo: r.order_no, paidAmount: Number(r.paid_amount) })),
-        },
-      )
-    }
+    await checkTaskPayments(conn, taskId)
 
     const [containers] = await conn.query(
       `SELECT id, barcode, warehouse_id, status, initial_qty, remaining_qty, locked_by_task_id, transfer_order_id, has_transfer_history

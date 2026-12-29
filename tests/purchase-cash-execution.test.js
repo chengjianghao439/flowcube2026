@@ -61,7 +61,7 @@ function fixture({legacy=false,price='0.33333333',quantity=3,gross='1.00',receiv
    '../purchase/purchase.cash-money':purchase,'../../utils/cashMoney':cash,'../../utils/costBasis':require('../backend/src/utils/costBasis'),
  })
  const svc=load('modules/returns/returns-purchase.service.js',{'./returns.shipment-command':shipment,'../../config/db':{pool:{getConnection:async()=>conn}},'../../utils/AppError':AppError,'../../utils/statusTransition':transition,'../../constants/documentStatusRules':status,'../../constants/purchaseOrderStatus':require('../backend/src/constants/purchaseOrderStatus'),'./return-events.service':returnEvents,'../../constants/warehouseTaskStatus':{WT_STATUS_NAME:{},WT_STATUS_ACTIVE:[]},'../../utils/requestContext':{getRequestId:()=>null},'../../utils/operationRequest':{beginCreationOperationRequest:async()=>({replay:false}),completeOperationRequest:async()=>{}},'./returns.helpers':{...payment,genNo:async()=>`PR${next}`},'../../utils/warehouseScope':scope,'../../utils/unitConversion':{foldEntryItems:async(_c,rs)=>rs.map(i=>({...i,unit:'个',entryUnit:'个',entryQty:i.quantity,conversionRate:1}))},'../../utils/pagination':{},'../refunds/supplier-refunds.pr-gate':{assertNoPendingRefund:async()=>({received:false})},'./returns.purchase-lock':locks,'../purchase/purchase.cash-money':purchase,'../../utils/cashMoney':cash,'../warehouse-tasks/warehouse-tasks.service':{createForPurchaseReturn:async()=>({taskId:4,taskNo:'WT4'})},'../../engine/reservationEngine':{reserve:async()=>{},releaseByRef:async()=>{}}})
- const settle=load('modules/inbound-tasks/inbound-tasks.settle.js',{'../payments/record-adjustments':adjustmentRules,'../../constants/documentStatusRules':status,'../../constants/settlementType':require('../backend/src/constants/settlementType'),'../../utils/statusTransition':transition,'./inbound-purchase-source':require('../backend/src/modules/inbound-tasks/inbound-purchase-source'),'../../utils/cashMoney':cash,'../purchase/purchase.cash-money':purchase,'../accounting/voucher-sale-money':decimal,'../payments/reconciliation-statements.service':{refreshSettlement}})
+ const settle=load('modules/inbound-tasks/inbound-tasks.settle.js',{'../../utils/AppError':AppError,'../payments/record-adjustments':adjustmentRules,'../../constants/documentStatusRules':status,'../../constants/settlementType':require('../backend/src/constants/settlementType'),'../../utils/statusTransition':transition,'./inbound-purchase-source':require('../backend/src/modules/inbound-tasks/inbound-purchase-source'),'../../utils/cashMoney':cash,'../purchase/purchase.cash-money':purchase,'../accounting/voucher-sale-money':decimal,'../payments/reconciliation-statements.service':{refreshSettlement}})
  const rf=load('modules/refunds/supplier-refunds.source.js',{'./supplier-refunds.rules':require('../backend/src/modules/refunds/supplier-refunds.rules'),'./supplier-refunds.actor':{assertScope:()=>{}},'../../utils/decimalMoney':require('../backend/src/utils/decimalMoney'),'../../utils/AppError':AppError,'../purchase/purchase.cash-money':purchase,'../../utils/cashMoney':cash,'../accounting/voucher-sale-money':decimal})
  return{conn,po,original,returns,items,events,writes,queries,svc,payment,settle,rf,adjustments,get ap(){return ap},set audited(q){audited=q},create:q=>svc.createPR({supplierId:4,supplierName:'fixture',warehouseId:2,warehouseName:'fixture',purchaseOrderId:9,purchaseOrderNo:'PO9',items:[{sourceItemId:1,productId:101,productCode:'P101',productName:'fixture',unit:'个',quantity:q,unitPrice:999}],operator:{userId:1,realName:'fixture'},requestKey:'fixture',scopeWarehouseIds:[2]}),async ship(id){const row=returns.find(r=>r.id===id);row.status=2;const context=await locks.lockPurchaseReturn(conn,row,[2],{cashProof:true});await svc.syncPurchaseReturnShipped(conn,id,{taskId:4,taskNo:'WT4',operator:{userId:1},lockedPurchaseReturn:context})}}
 }
@@ -73,7 +73,7 @@ test('real AP recompute preserves pending credit only from earlier legal noAP ti
 test('legacy integer-price source proves ordinary whole-cent continuity without upgrading old PO',async()=>{const f=fixture({legacy:true,price:1,quantity:3,gross:3});await f.create(1);assert.equal(f.po.cash_basis,undefined);assert.ok(f.returns[0].cash_execution_basis.legacyBasis);await f.ship(f.returns[0].id);assert.equal(f.ap.total_amount,2);assert.equal(f.ap.cash_projection,undefined)})
 test('fixed source or prior projection tampering refuses before new financial writes',async()=>{const f=fixture();await f.create(1);f.items[0].amount=.34;await assert.rejects(f.rf.heads(f.conn,f.returns[0],{},true),e=>e.statusCode===409);f.items[0].amount=.33;f.ap.cash_projection.payable='.99';const before=f.writes.length;await assert.rejects(f.ship(f.returns[0].id),e=>e.statusCode===409);assert.equal(f.writes.length,before)})
 
-test('actual legacy recompute subtracts two valid stored-cent SUM texts without binary cancellation',async()=>{const writes=[],order=[],conn={query:async(q,args=[])=>{if(q.includes('FROM purchase_orders'))return [[{id:9,order_no:'PO9',supplier_name:'fixture',created_at:'2026-10-14',settlement_type:2,payment_terms_days:30}]];if(q.includes(' AS amount'))return [[{amount:'9999999999.9900'}]];if(q.includes(' AS returnedAmount'))return [[{returnedAmount:'9999999999.9800'}]];if(q.includes('FROM payment_records'))return [[]];if(q.startsWith('INSERT INTO payment_records')){writes.push(args);return [{affectedRows:1}]};throw Error('Unexpected legacy SQL '+q)}};const svc=load('modules/inbound-tasks/inbound-tasks.settle.js',{'../../constants/documentStatusRules':status,'../../constants/settlementType':require('../backend/src/constants/settlementType'),'../../utils/statusTransition':transition,'./inbound-purchase-source':{assertPurchaseSettlementSources:async()=>order.push('source')},'../../utils/cashMoney':cash,'../purchase/purchase.cash-money':purchase,'../payments/reconciliation-statements.service':{refreshSettlement:async()=>{throw Error('No statement')}}});await svc.recomputePurchasePayable(conn,9);assert.deepEqual(order,['source']);assert.equal(writes.length,1);assert.equal(writes[0][3],.01);assert.equal(cash.cashCents(writes[0][3]),1n)})
+test('actual legacy recompute subtracts two valid stored-cent SUM texts without binary cancellation',async()=>{const writes=[],order=[],conn={query:async(q,args=[])=>{if(q.includes('FROM purchase_orders'))return [[{id:9,order_no:'PO9',supplier_name:'fixture',created_at:'2026-10-14',settlement_type:2,payment_terms_days:30}]];if(q.includes(' AS amount'))return [[{amount:'9999999999.9900'}]];if(q.includes(' AS returnedAmount'))return [[{returnedAmount:'9999999999.9800'}]];if(q.includes('FROM payment_records'))return [[]];if(q.startsWith('INSERT INTO payment_records')){writes.push(args);return [{affectedRows:1}]};throw Error('Unexpected legacy SQL '+q)}};const svc=load('modules/inbound-tasks/inbound-tasks.settle.js',{'../../utils/AppError':AppError,'../../constants/documentStatusRules':status,'../../constants/settlementType':require('../backend/src/constants/settlementType'),'../../utils/statusTransition':transition,'./inbound-purchase-source':{assertPurchaseSettlementSources:async()=>order.push('source')},'../../utils/cashMoney':cash,'../purchase/purchase.cash-money':purchase,'../payments/reconciliation-statements.service':{refreshSettlement:async()=>{throw Error('No statement')}}});await svc.recomputePurchasePayable(conn,9);assert.deepEqual(order,['source']);assert.equal(writes.length,1);assert.equal(writes[0][3],.01);assert.equal(cash.cashCents(writes[0][3]),1n)})
 
 for (const legacy of [true, false]) for (const sourceReadMode of ['locked', 'current']) {
   test(`应付重算先核收货来源再写金额与投影（旧单=${legacy}, ${sourceReadMode}）`, async () => {
@@ -171,10 +171,10 @@ function settlementFixture(legacy, { hint = true, current = true, members = [3],
     }
     return query(sql,args)
   }
-  return { f, events, run(q, sourceReadMode = 'locked') {
+  return { f, events, run(q, sourceReadMode = 'locked', forReceiptVoid = false) {
     units = q
     f.audited = q
-    return f.settle.recomputePurchasePayable(f.conn, 9, { sourceReadMode })
+    return f.settle.recomputePurchasePayable(f.conn, 9, { sourceReadMode, forReceiptVoid })
   } }
 }
 
@@ -210,6 +210,29 @@ for (const legacy of [false, true]) {
     const x = settlementFixture(legacy, {hint:false,current:false,insertError})
     await assert.rejects(x.run(2), e => e === insertError)
     assert.deepEqual(x.events,['hint','insert'])
+  })
+  test('撤回收货以应付锁内实付额为准，部分付款或付清均不得冲销，旧单=' + legacy, async () => {
+    for (const paid of [0.01, 4]) {
+      const x = settlementFixture(legacy)
+      Object.assign(x.f.ap, { paid_amount: paid, balance: 4 - paid, confirm_status: 1 })
+      const before = JSON.stringify(x.f.ap)
+      await assert.rejects(x.run(0, 'locked', true), e => {
+        assert.equal(e.code, 'INBOUND_TASK_PAYABLE_PAID')
+        assert.equal(e.statusCode, 409)
+        assert.equal(e.data.paidTotal, paid)
+        assert.equal(e.data.orders[0].orderNo, 'PO9')
+        return true
+      })
+      assert.deepEqual(x.events, ['hint', 'members', 'statement:X:3', 'ap:X'])
+      assert.deepEqual(x.f.writes, [])
+      assert.equal(JSON.stringify(x.f.ap), before)
+    }
+    const unpaid = settlementFixture(legacy)
+    Object.assign(unpaid.f.ap, { paid_amount: 0, balance: 4, confirm_status: 1 })
+    await unpaid.run(0, 'locked', true)
+    assert.deepEqual(unpaid.events.slice(-2), ['update', 'refresh:3'])
+    assert.equal(unpaid.f.ap.total_amount, 0)
+    assert.equal(unpaid.f.ap.confirm_status, 0)
   })
   test('已有应付按对账单、应付、成员顺序锁定，更新原行后刷新，旧单=' + legacy, async () => {
     for (const [qty, paid, status, confirm] of [[1,1,2,1],[2,1,2,0],[0,1,2,0],[1,4,3,1],[0,0,1,0]]) {
@@ -276,4 +299,20 @@ test('整分采购退货沿来源冲减，折让不侵占冻结退货原价且�
   await assert.rejects(f.ship(f.returns[1].id), { statusCode: 409 })
   assert.deepEqual([f.ap.total_amount, f.ap.balance], [7.5, 6.5])
   assert.equal(f.ap.cash_projection.payable, '8.00')
+})
+
+test('混合采购收货撤回逐笔校验分值，0.10 元与 0.20 元合计 0.30 元', () => {
+  const { assertReceiptVoidUnpaid } = fixture().settle
+  const row = (n, amount) => ({ order_no: 'PO' + n, paid_amount: amount })
+  assertReceiptVoidUnpaid([])
+  assertReceiptVoidUnpaid([row(3, '0.0000')])
+  assert.throws(() => assertReceiptVoidUnpaid([row(1, '0.1000'), row(2, '0.2000'), row(3, '0.0000')]), e => {
+    assert.equal(e.statusCode, 409)
+    assert.equal(e.code, 'INBOUND_TASK_PAYABLE_PAID')
+    assert.equal(e.data.paidTotal, 0.3)
+    assert.deepEqual(Array.from(e.data.orders, o => [o.orderNo, o.paidAmount]), [['PO1', 0.1], ['PO2', 0.2]])
+    return true
+  })
+  assert.throws(() => assertReceiptVoidUnpaid([row(1, '0.0050'), row(2, '0.0050')]),
+    { code: 'CASH_LEGACY_PRECISION_REVIEW_REQUIRED' })
 })

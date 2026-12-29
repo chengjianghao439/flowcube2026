@@ -78,7 +78,15 @@ function inboundFixture({ warehouse = 8, transferred = false, outsideCandidates 
     './inbound-tasks.short-receipt': { async assertShortReceiptCanReopen() {} },
     '../../utils/statusTransition': { async lockStatusRow() { return task }, async compareAndSetStatus() { events.push('status') } },
     '../../constants/documentStatusRules': { assertStatusAction: () => ({ from: [3], to: 1 }) },
-    './inbound-tasks.settle': { async recomputePurchasePayable() { events.push('payable') } },
+    './inbound-tasks.settle': {
+      assertReceiptVoidUnpaid: require('../backend/src/modules/inbound-tasks/inbound-tasks.settle').assertReceiptVoidUnpaid,
+      async recomputePurchasePayable(db, poId, opts) {
+        assert.equal(db, conn)
+        assert.equal(poId, 31)
+        assert.equal(opts.forReceiptVoid, true)
+        events.push('payable')
+      },
+    },
     './inbound-tasks.query': { async findById(id, warehouseIds) { return { id, warehouseIds } } },
     '../print-jobs/print-jobs.service': { async voidPendingPrintJobsForContainers() { events.push('print') } },
   })

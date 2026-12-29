@@ -2,10 +2,32 @@ const { assertStatusAction } = require('../../constants/documentStatusRules')
 const { buildDueDateSql, normalizeSettlementType, SETTLEMENT_TYPE } = require('../../constants/settlementType')
 const { compareAndSetStatus } = require('../../utils/statusTransition')
 const { assertPurchaseSettlementSources } = require('./inbound-purchase-source')
+const AppError = require('../../utils/AppError')
 const cash = require('../../utils/cashMoney')
 const purchaseCash = require('../purchase/purchase.cash-money')
 
-async function recomputeCashPayable(conn,po,{sourceReadMode}) {
+// 申请与执行预检给出已付清单。最终以重算时锁定的同一条应付为准。
+function assertReceiptVoidUnpaid(paidRows) {
+  if (!paidRows.length) return
+  const rows = paidRows.map(row => ({
+    orderNo: row.order_no,
+    cents: cash.storedCashCents(row.paid_amount, '应付已付款'),
+  })).filter(row => row.cents > 0n)
+  if (!rows.length) return
+  const detail = rows.map(row => `${row.orderNo} 已付 ¥${cash.cashText(row.cents)}`).join('、')
+  throw new AppError(
+    `该收货单对应的应付已登记付款（${detail}），不能撤回收货。`
+    + '撤回会冲减应付，已付金额将失去对应的应付。如需退货，请使用采购退货单，并与供应商核对多付金额。',
+    409,
+    'INBOUND_TASK_PAYABLE_PAID',
+    {
+      paidTotal: cash.cashNumber(rows.reduce((sum, row) => sum + row.cents, 0n)),
+      orders: rows.map(row => ({ orderNo: row.orderNo, paidAmount: cash.cashNumber(row.cents) })),
+    },
+  )
+}
+
+async function recomputeCashPayable(conn, po, { sourceReadMode, forReceiptVoid }) {
   const locking=sourceReadMode==='current'?'':' FOR UPDATE'
   // Keep the existing receipt/return current-read order. POI identity is proved
   // by the original source assertion; no stock or receipt-state writes occur here.
@@ -23,12 +45,12 @@ async function recomputeCashPayable(conn,po,{sourceReadMode}) {
   const facts=returns.map(r=>purchaseCash.validateReturn(po.cash_basis,r,items.filter(i=>Number(i.return_id)===Number(r.id))))
   const projection=purchaseCash.payableProjection(po.cash_basis,audited,facts)
   const total=cash.storedCashCents(projection.payable)
-  await writePurchasePayable(conn, po, cash.cashNumber(total), projection)
+  await writePurchasePayable(conn, po, cash.cashNumber(total), { projection, forReceiptVoid })
 }
 
 // 新旧采购共用应付的定位和锁序，金额和投影仍分别按原口径计算。
 // 普通读只用于定位对账单。RR 下的旧快照可能看不到另一笔事务刚提交的应付。
-async function writePurchasePayable(conn, po, amount, projection = null) {
+async function writePurchasePayable(conn, po, amount, { projection = null, forReceiptVoid }) {
   const legacy = projection === null
   const changed = legacy ? '旧应付对账关系已变化，请重试核对' : '应付对账关系已变化，请重试核对'
   const projectionParams = legacy ? [] : [JSON.stringify(projection)]
@@ -69,6 +91,8 @@ async function writePurchasePayable(conn, po, amount, projection = null) {
   }
   const total = cash.storedCashCents(existing.total_amount, legacy ? '旧应付总额' : '原应付金额')
   const paid = cash.storedCashCents(existing.paid_amount, legacy ? '旧应付已付' : '原应付已付款')
+  // 预检后仍可有独立付款入账。沿用对账单→应付的锁序，不在容器操作前提前锁应付。
+  if (forReceiptVoid && paid > 0n) assertReceiptVoidUnpaid([existing])
   const balance = cash.storedCashCents(existing.balance, legacy ? '旧应付余额' : '原应付余额')
   const [current] = await conn.query(
     'SELECT statement_id FROM reconciliation_statement_items WHERE record_id=? ORDER BY statement_id,id FOR SHARE', [existing.id],
@@ -110,7 +134,7 @@ async function writePurchasePayable(conn, po, amount, projection = null) {
  * 的静默财务问题）。金额=实收（上架）量，天然反映短装。依赖 payment_records 的
  * UNIQUE(type, order_id)（迁移 091）。
  */
-async function recomputePurchasePayable(conn, purchaseOrderId, { sourceReadMode = 'locked' } = {}) {
+async function recomputePurchasePayable(conn, purchaseOrderId, { sourceReadMode = 'locked', forReceiptVoid = false } = {}) {
   const poId = Number(purchaseOrderId)
   if (!Number.isFinite(poId) || poId <= 0) return
   const [[po]] = await conn.query(
@@ -124,7 +148,7 @@ async function recomputePurchasePayable(conn, purchaseOrderId, { sourceReadMode 
   )
   if (!po) return
   await assertPurchaseSettlementSources(conn, poId)
-  if(po.cash_basis)return recomputeCashPayable(conn,po,{sourceReadMode})
+  if (po.cash_basis) return recomputeCashPayable(conn, po, { sourceReadMode, forReceiptVoid })
   // 唯一current调用为closeRemaining：同连接已持准确PO X并设置本次RC，不反向锁IT/PRI。
   // 其他调用继续以下默认锁读；source断言、金额、确认与历史快照均共用。
   // 聚合必须走当前读（FOR UPDATE），不能用快照读。否则在默认 REPEATABLE READ 下会 lost-update：
@@ -159,7 +183,7 @@ async function recomputePurchasePayable(conn, purchaseOrderId, { sourceReadMode 
   const total=cash.cashNumber(grossCents>returnedCents?grossCents-returnedCents:0n)
   // Legacy NULL is not silently upgraded. Whole-cent original flows continue;
   // fractional persisted facts are explicitly left for review.
-  await writePurchasePayable(conn, po, total)
+  await writePurchasePayable(conn, po, total, { forReceiptVoid })
 }
 
 /**
@@ -226,7 +250,6 @@ async function syncInboundFreightPayable(conn, taskId) {
   // 时自动挂入 6601 销售费用-运费对应的非单据应付账款，避免沦为无人对账的孤岛备注。
   if (!['supplier_ap', 'carrier_pool'].includes(mode)) return
   if (!task.freight_payable_id && grossCents === 0n) return
-  const AppError = require('../../utils/AppError')
   if (grossCents < 0n) throw new AppError('原收货运费不能为负数，请核对原单', 409, 'FREIGHT_SETTLEMENT_REVIEW_REQUIRED')
   const { beijingTodayYmd } = require('../../utils/backendTime')
   const orderNo = `FRT-${task.task_no}`.slice(0, 50)
@@ -268,6 +291,7 @@ async function settlePurchaseOnAudit(conn, taskId) {
 }
 
 module.exports = {
+  assertReceiptVoidUnpaid,
   recomputePurchasePayable,
   settlePurchaseOnAudit,
 }
