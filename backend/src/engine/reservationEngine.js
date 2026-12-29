@@ -8,15 +8,17 @@ const { assertQtyPrecision } = require('../utils/qtyPrecision')
  *  3. 取消已确认的销售单时调用 releaseByRef() 释放预占
  *  4. 所有操作在调用方提供的已开启事务的连接中执行
  *
- *  可用库存公式：available = on_hand (quantity) - reserved
+ *  可用量按来源判定：销售可计已批准采购，采购退货只能占未分配的实物。
  */
 
 const AppError = require('../utils/AppError')
 const logger = require('../utils/logger')
 const { getAvailableStockForDecision, lockStockDimension, lockStockDimensions } = require('./containerEngine')
-const { getExpectedStock, reduceExpectedBindings, retainExpectedBindings } = require('../utils/expectedStock')
+const { reduceExpectedBindings, retainExpectedBindings } = require('../utils/expectedStock')
 const { planReservationConsumption, checkReservationWrite, updateReservationBatches } = require('../utils/reservationConsumption')
 const { roundQty } = require('../utils/unitConversion')
+const { lockedReservationCoverage, reservationMismatch } = require('./reservationCoverage')
+const { physicalStockForOrder } = require('../utils/physicalStock')
 
 /**
  * 收敛截断留痕：reserved 的 GREATEST/LEAST 兜底是防负数扩散的正确手段，
@@ -37,7 +39,7 @@ function logReservedClamp(context, detail) {
  * @param {string} params.productName   - 用于错误提示
  * @param {number} params.warehouseId
  * @param {number} params.qty           - 预占数量（正数）
- * @param {string} params.refType       - 固定为 'sale_order'
+ * @param {string} params.refType       - sale_order 或 purchase_return
  * @param {number} params.refId         - 销售单 ID
  * @param {number} [params.refItemId]   - 销售单明细行 id（在途绑定时记录）
  * @param {string} params.refNo         - 销售单编号
@@ -47,81 +49,57 @@ async function reserve(conn, { productId, productName = '该商品', warehouseId
   refType, refId, refItemId = null, refNo, includeExpected = false }) {
   await assertQtyPrecision(conn, [{ productId, qty, label: '预占数量' }])
   if (!(Number(qty) > 0)) throw new AppError('预占数量必须大于零', 400, 'INVALID_RESERVATION_QTY')
-  const { quantity: onHand, reserved, available } = await getAvailableStockForDecision(conn, {
-    productId,
-    warehouseId,
-    lock: true,
-    includeExpected,
+  const { quantity: onHand, reserved, available, supply } = await getAvailableStockForDecision(conn, {
+    productId, warehouseId, lock: true, includeExpected, forReservation: true,
   })
-
-  // 采购退货预占仅占实物，不应被其它销售单绑定在途采购的预计预占误杀：
-  // physicalReserved = MAX(0, reserved - boundQty)，仅扣除占用现货的预占。
-  let effectiveAvailable = available
-  if (!includeExpected && refType === 'purchase_return') {
-    const [[boundRow]] = await conn.query(
-      `SELECT COALESCE(SUM(qty), 0) AS bound_qty
-         FROM sale_order_expected_bindings
-        WHERE product_id=? AND warehouse_id=? AND released_at IS NULL
-        FOR SHARE`,
-      [productId, warehouseId],
-    )
-    const boundQty = Number(boundRow?.bound_qty || 0)
-    const physicalReserved = Math.max(0, roundQty(Number(reserved) - boundQty))
-    effectiveAvailable = Math.max(0, roundQty(Number(onHand) - physicalReserved))
+  const { bound } = await lockedReservationCoverage(conn, { productId, warehouseId, reserved })
+  const key = `${Number(productId)}:${Number(warehouseId)}`
+  if (includeExpected && (supply.boundByPair.get(key) || 0) !== bound) {
+    throw reservationMismatch(productId, warehouseId, 'missing-supply')
   }
 
+  // 采购退货仅占现货。仓内销售增量仍按原规则扣除全部预占，不额外使用在途供给。
+  const physical = physicalStockForOrder({ quantity: onHand, reserved, bound })
+  const effectiveAvailable = refType === 'purchase_return' ? physical : available
   if (effectiveAvailable < qty) {
     throw new AppError(
       `商品「${productName}」可用库存不足，` +
       `实际库存 ${onHand}，已预占 ${reserved}，可用 ${effectiveAvailable}，需要 ${qty}`,
-      400
+      400, 'RESERVATION_STOCK_SHORTAGE'
     )
   }
 
-  // 采购/库存锁内重新读取，不能复用调用方占库前的 expectedItems 快照。
-  const expected = includeExpected
-    ? await getExpectedStock(conn, [{ productId, warehouseId }], { lock: true })
-    : null
-  const bound = expected?.boundByPair.get(`${Number(productId)}:${Number(warehouseId)}`) || 0
-  const physicalReserved = Math.max(0, roundQty(Number(reserved) - bound))
-  const fromExpected = Math.max(0, roundQty(Number(qty) - Math.max(0, roundQty(Number(onHand) - physicalReserved))))
-  if (includeExpected && fromExpected > 1e-6 && (refType !== 'sale_order' || refItemId == null)) {
-    throw new AppError('预计量占库必须指定销售明细', 400)
-  }
-
-  // 增加 reserved。quantity 是容器汇总缓存，只能由 syncStockFromContainers() 写入；
-  // 此处仅确保 stock 行存在，不能把容器投影 onHand 回写到 quantity。
-  await conn.query(
-    `INSERT INTO inventory_stock (product_id, warehouse_id, quantity, reserved) VALUES (?,?,0,?)
-     ON DUPLICATE KEY UPDATE reserved = reserved + VALUES(reserved)`,
-    [productId, warehouseId, qty]
-  )
-
-  // 写入预占记录，供取消时释放使用
-  await conn.query(
-    `INSERT INTO stock_reservations (product_id, warehouse_id, qty, ref_type, ref_id, ref_no, status) VALUES (?,?,?,?,?,?,1)`,
-    [productId, warehouseId, qty, refType, refId, refNo]
-  )
-
-  // 现货只减去现货预占；已绑定预计量的其它销售不能再次吞掉未占用的现货。
-  if (includeExpected && refItemId != null) {
-    if (fromExpected > 0) {
-      let remaining = fromExpected
-      for (const it of expected.items) {
-        if (remaining <= 1e-6) break
-        const take = Math.min(Number(it.burnable), remaining)
-        if (take <= 1e-6) continue
-        await conn.query(
-          `INSERT INTO sale_order_expected_bindings
-             (sale_order_id, sale_order_item_id, purchase_order_id, purchase_item_id, product_id, warehouse_id, qty)
-           VALUES (?,?,?,?,?,?,?)`,
-          [refId, refItemId, it.purchase_order_id, it.purchase_item_id, productId, warehouseId, take],
-        )
-        remaining = Math.round((remaining - take) * 100) / 100
-      }
-      if (remaining > 1e-6) throw new AppError('采购预计可绑定量不足，请刷新后重试', 409)
+  const bindings = []
+  let remaining = includeExpected ? Math.max(0, roundQty(Number(qty) - physical)) : 0
+  if (remaining > 0) {
+    if (refType !== 'sale_order' || refItemId == null) throw new AppError('预计量占库必须指定销售明细', 400)
+    // 已按预计到货日期、采购行号排序，分配完毕后再统一写入。
+    for (const it of supply.items) {
+      const take = Math.min(it.burnable, remaining)
+      bindings.push([refId, refItemId, it.purchase_order_id, it.purchase_item_id, productId, warehouseId, take])
+      remaining = roundQty(remaining - take)
+      if (!remaining) break
     }
+    if (remaining > 0) throw new AppError('采购预计可绑定量不足，请刷新后重试', 409)
   }
+
+  // 库存维度已锁定，不写容器数量缓存。任一条丢写必须回滚整个业务事务。
+  const [stock] = await conn.query(
+    `UPDATE inventory_stock SET reserved = reserved + ?
+      WHERE product_id=? AND warehouse_id=? AND reserved=?`,
+    [qty, productId, warehouseId, reserved],
+  )
+  checkReservationWrite(stock)
+  const [ledger] = await conn.query(
+    `INSERT INTO stock_reservations (product_id, warehouse_id, qty, ref_type, ref_id, ref_no, status) VALUES (?,?,?,?,?,?,1)`,
+    [productId, warehouseId, qty, refType, refId, refNo],
+  )
+  checkReservationWrite(ledger)
+  await updateReservationBatches(bindings, rows => conn.query(
+    `INSERT INTO sale_order_expected_bindings
+       (sale_order_id, sale_order_item_id, purchase_order_id, purchase_item_id, product_id, warehouse_id, qty)
+     VALUES ?`, [rows],
+  ))
 }
 
 /**

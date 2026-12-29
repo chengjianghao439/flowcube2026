@@ -25,7 +25,7 @@ async function lockExpectedPurchaseOrders(conn, pairs, { includePendingApproval 
 }
 
 /** lock=true 使用当前读，避免事务早先快照漏看刚提交的上架/销售绑定。 */
-async function getExpectedStock(conn, pairs, { lock = false, includePendingApproval = false } = {}) {
+async function getExpectedStock(conn, pairs, { lock = false, includePendingApproval = false, validateBindings = false } = {}) {
   const list = pairParams(pairs)
   const out = { byPair: new Map(), boundByPair: new Map(), items: [], supplyItems: [] }
   if (!list.length) return out
@@ -49,15 +49,29 @@ async function getExpectedStock(conn, pairs, { lock = false, includePendingAppro
     )
     for (const row of receivedRows) received.set(Number(row.purchase_item_id), qty((received.get(Number(row.purchase_item_id)) || 0) + Number(row.putaway_qty)))
     const [bindings] = await conn.query(
-      `SELECT purchase_item_id,qty FROM sale_order_expected_bindings
+      `SELECT purchase_item_id,qty${validateBindings ? ',purchase_order_id,product_id,warehouse_id' : ''} FROM sale_order_expected_bindings
        WHERE purchase_item_id IN (?) AND released_at IS NULL${lock ? ' FOR UPDATE' : ''}`, [ids],
     )
-    for (const row of bindings) bound.set(Number(row.purchase_item_id), qty((bound.get(Number(row.purchase_item_id)) || 0) + Number(row.qty)))
+    const sources = validateBindings ? new Map(rows.map(r => [Number(r.purchase_item_id), r])) : null
+    for (const row of bindings) {
+      const id = Number(row.purchase_item_id)
+      if (sources) {
+        const source = sources.get(id)
+        if (!(Number(row.qty) > 0) || Number(source.purchase_order_id) !== Number(row.purchase_order_id) ||
+            Number(source.product_id) !== Number(row.product_id) || Number(source.warehouse_id) !== Number(row.warehouse_id)) {
+          throw require('../engine/reservationCoverage').reservationMismatch(source.product_id, source.warehouse_id, 'purchase-source')
+        }
+      }
+      bound.set(id, qty((bound.get(id) || 0) + Number(row.qty)))
+    }
   }
   for (const r of rows) {
     const key = `${Number(r.product_id)}:${Number(r.warehouse_id)}`
     const open = Math.max(0, qty(Number(r.ordered_qty) - (received.get(Number(r.purchase_item_id)) || 0)))
     const boundQty = bound.get(Number(r.purchase_item_id)) || 0
+    if (validateBindings && boundQty > open) {
+      throw require('../engine/reservationCoverage').reservationMismatch(r.product_id, r.warehouse_id, 'purchase-quantity')
+    }
     out.byPair.set(key, qty((out.byPair.get(key) || 0) + open))
     out.boundByPair.set(key, qty((out.boundByPair.get(key) || 0) + boundQty))
     if (open > 0) out.supplyItems.push({ productId: Number(r.product_id), warehouseId: Number(r.warehouse_id), quantity: open, expectedDate: r.expected_date || null })

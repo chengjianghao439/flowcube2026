@@ -444,7 +444,7 @@ async function confirmPR(id, operator = null, scopeWarehouseIds = null) {
           includeExpected: false,
         })
       } catch (err) {
-        if (err && err.status === 400 && !err.code && /可用库存不足/.test(String(err.message || ''))) {
+        if (err?.statusCode === 400 && err.code === 'RESERVATION_STOCK_SHORTAGE') {
           throw new AppError(err.message, 409, 'PURCHASE_RETURN_STOCK_INSUFFICIENT')
         }
         throw err

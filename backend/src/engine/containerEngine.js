@@ -16,7 +16,7 @@
 const AppError = require('../utils/AppError')
 const logger   = require('../utils/logger')
 const { generateContainerCode, generateContainerCodes } = require('../utils/codeGenerator')
-const { getExpectedForPair, lockExpectedPurchaseOrders } = require('../utils/expectedStock')
+const { getExpectedStock, lockExpectedPurchaseOrders } = require('../utils/expectedStock')
 const { assertQtyPrecision, assertQtyScale } = require('../utils/qtyPrecision')  // 商品级数量精度开关（迁移 254）
 
 /** 与 inventory_containers.status 一致 */
@@ -539,6 +539,7 @@ async function getStockProjection(conn, {
   warehouseId,
   lock = false,
   includeExpected = false,
+  forReservation = false,
 }) {
   if (lock) await assertQtyPrecision(conn, [{productId,qty:0,label:'数量策略'}])
   if (lock && includeExpected) await lockExpectedPurchaseOrders(conn, [{ productId, warehouseId }])
@@ -571,15 +572,17 @@ async function getStockProjection(conn, {
 
   // 仅销售占库判定用：把「已提交采购单的预计到货量」算进可用（ATP）。默认 false ⇒
   // 出库/调拨/超收闸门/盘点等一律维持「现货 − reserved」口径，不受影响。
-  let expected = 0
-  if (includeExpected) {
-    expected = await getExpectedForPair(conn, productId, warehouseId, { lock })
-  }
+  // 预占写入仅使用这次锁内读取的供给明细，避免检查可用量后再查一次采购、上架和绑定。
+  const supply = includeExpected
+    ? await getExpectedStock(conn, [{ productId, warehouseId }], { lock, validateBindings: lock && forReservation })
+    : null
+  const expected = supply?.byPair.get(`${Number(productId)}:${Number(warehouseId)}`) || 0
 
   return {
     quantity,
     reserved,
     expected,
+    ...(forReservation && lock && supply ? { supply } : {}),
     available: Math.max(0, quantityUnits + Math.round(expected * 100) - Math.round(reserved * 100)) / 100,
   }
 }
