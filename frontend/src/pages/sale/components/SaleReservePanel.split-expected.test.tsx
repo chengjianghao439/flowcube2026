@@ -343,11 +343,12 @@ test('编辑时首发冻结，保存明确拒绝后重新读取，旧分仓不�
 
 test.each(['shortage', 'refresh-failure', 'uncertain', 'peer', 'release-failure', 'frozen'] as const)('释放和分仓连续办理遇到 %s，避免漏办和重复释放', async mode => {
   const onShortage = vi.fn()
+  const protection = vi.fn()
   mixedFailure = mode
   previewOverride = { ...multiWhPreview, items: [{ ...multiWhPreview.items[0], reservedQty: 6, remainToReserve: 14 }] }
   await act(async () => root.render(
     <MemoryRouter><QueryClientProvider client={qc}>
-      <SaleReservePanel orderId={31} canRelease canReserve defaultEditing onShortage={onShortage} />
+      <SaleReservePanel orderId={31} canRelease canReserve defaultEditing onShortage={onShortage} onProtectionChange={protection} />
     </QueryClientProvider></MemoryRouter>,
   ))
   const btn = (title: string) => [...host.querySelectorAll('button')].find(b => b.textContent?.trim() === title)
@@ -391,6 +392,8 @@ test.each(['shortage', 'refresh-failure', 'uncertain', 'peer', 'release-failure'
     await waitForReact(() => expect(host.textContent).toContain('加载失败'))
     expect(btn('保存')?.disabled).toBe(true)
     expect(inputs()).toHaveLength(0)
+    expect(protection).toHaveBeenLastCalledWith(true)
+    expect(host.textContent).toContain('未保存')
     failNextRefresh = false
     await act(async () => btn('重试')!.click())
   }
@@ -404,6 +407,7 @@ test.each(['shortage', 'refresh-failure', 'uncertain', 'peer', 'release-failure'
   await act(async () => btn('保存')!.click())
   await waitForReact(() => expect(toasts.success).toHaveBeenCalledWith('库存已占用'))
   expect(writes()).toEqual(['release', 'reserve', 'reserve'])
+  await waitForReact(() => expect(protection).toHaveBeenLastCalledWith(false))
   expect(calls.filter(c => c.method === 'POST').at(-1)?.body).toEqual({
     splits: [{ sourceItemId: 301, warehouseId: 2, warehouseName: '二号华东仓', qty: 8 }],
   })

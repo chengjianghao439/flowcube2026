@@ -306,8 +306,8 @@ test('查看态切换编辑态后自由输入占用数量，点取消恢复只�
   ))
   await until(() => expect(document.body.textContent).toContain('10 个'))
   expect(document.querySelector('input[type="number"]')).toBeNull()
-  expect(button('编辑')).toBeTruthy()
-  await act(async () => button('编辑').click())
+  expect(button('编辑占库')).toBeTruthy()
+  await act(async () => button('编辑占库').click())
   await until(() => expect(document.querySelector<HTMLInputElement>('input[type="number"]')?.value).toBe('0'))
   await act(async () => button('取消').click())
   expect(document.querySelector('input[type="number"]')).toBeNull()
@@ -459,4 +459,26 @@ test('原仓不可用且已有预占时不给换仓入口，保留释放操作',
   await until(() => expect(document.body.textContent).toContain('原仓不可用，已有预占不能换仓'))
   expect(document.querySelector('button[aria-label="合成商品发货仓库"]:not(:disabled)')).toBeNull()
   expect(document.querySelector<HTMLInputElement>('input[type="number"]')?.value).toBe('1')
+})
+
+test('临时离开不重置分仓与其他行草稿，首发冻结只要求核对受影响行', async () => {
+  await peerMount(6, 6)
+  await act(async () => button('分仓').click())
+  await peerType(2, 9)
+  expect(peerValues()).toEqual([6, 14, 9])
+  const switchPanel = (active: boolean) => act(async () => root.render(
+    <MemoryRouter><QueryClientProvider client={qc}>
+      <SaleReservePanel orderId={7} canRelease canReserve active={active} defaultEditing onShortage={vi.fn()} />
+    </QueryClientProvider></MemoryRouter>,
+  ))
+  await switchPanel(false)
+  await switchPanel(true)
+  await until(() => expect(button('保存').disabled).toBe(false))
+  expect(peerValues()).toEqual([6, 14, 9])
+  await act(async () => { qc.setQueryData(['sale-reserve-preview', 7], { ...peerPreview(6, 6), warehouseChangesLocked: true }) })
+  await until(() => expect(button('核对最新占用')).toBeDefined())
+  expect(button('保存').disabled).toBe(true)
+  await act(async () => button('核对最新占用').click())
+  await until(() => expect(peerValues()).toEqual([6, 9]))
+  expect(button('保存').disabled).toBe(false)
 })

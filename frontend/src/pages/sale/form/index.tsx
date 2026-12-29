@@ -412,6 +412,7 @@ function DetailView({ saleId, closeTab, tabPath }: { saleId: number; tabPath: st
       navigate(`/sale/${saleId}`, { replace: true })
     }
   }
+  const [reservationProtected, setReservationProtected] = useState(false)
   const [adjustMode, setAdjustMode] = useState(false)
   const [editing, setEditing] = useState(false)
   const [shipDialogOpen, setShipDialogOpen] = useState(false)
@@ -425,11 +426,12 @@ function DetailView({ saleId, closeTab, tabPath }: { saleId: number; tabPath: st
 
   const otherOperationsPending = deleteMutate.isPending || cancelMutate.isPending || !!cancelMutate.recovery?.blocked
   const isPending = shipMutate.isPending || !!shipMutate.recovery?.blocked || otherOperationsPending
+  const mutationBlocked = isPending || reservationProtected
   // 分仓、已部分发货或仓库执行阻断的订单不能进入改单。
   const canAdjust = !!order && canStartSaleAdjustment(order)
   useDirtyGuard(tabPath, shipMutate.isPending || !!shipMutate.recovery?.requiresLeaveProtection || otherOperationsPending || !!cancelReason.trim())
   useSaleEditEntry(tabPath, !needsCommercialRead && !!order && !isFetching && !isPaused && !isError, mode => {
-    if (!can(PERMISSIONS.SALE_ORDER_UPDATE) || isPending || editing || adjustMode) return
+    if (!can(PERMISSIONS.SALE_ORDER_UPDATE) || mutationBlocked || editing || adjustMode) return
     if (mode === 'edit' && order?.status === 1) setEditing(true)
     if (mode === 'adjust' && canAdjust) setAdjustMode(true)
   })
@@ -493,14 +495,16 @@ function DetailView({ saleId, closeTab, tabPath }: { saleId: number; tabPath: st
       onOpenPackingList={canOpenPackingList ? () => setPackingListOpen(true) : undefined}
       fulfillmentContent={
         <SaleReservePanel
+          key={order.id}
           orderId={order.id}
           order={order}
+          onProtectionChange={setReservationProtected}
           shipDate={order.shipDate}
           canReserve={showReserve && !reservationPending}
           canRelease={canReleaseInline}
           active={active && detailTab === 'fulfillment'}
           extraActions={showDispatch ? (
-            <Button size="sm" disabled={isPending} onClick={() => setShipDialogOpen(true)}>
+            <Button size="sm" disabled={mutationBlocked} onClick={() => setShipDialogOpen(true)}>
               {order.status === 3 ? '继续发货' : '发起出库'}
             </Button>
           ) : undefined}
@@ -509,6 +513,12 @@ function DetailView({ saleId, closeTab, tabPath }: { saleId: number; tabPath: st
       }
       topNotices={
         <>
+          {reservationProtected && detailTab !== 'fulfillment' && (
+            <div role="status" className="flex flex-wrap items-center gap-2 text-sm text-warning-ink">
+              占库修改尚未完成，请先核对本单占用。
+              <Button variant="outline" size="sm" onClick={() => handleDetailTabChange('fulfillment')}>返回占库</Button>
+            </div>
+          )}
           {(detailTab !== 'fulfillment' || shipMutate.recovery?.pending?.kind === 'ship' || shipMutate.recovery?.storageBlocked) && (
             <OrdinarySaleRecoveryNotice recovery={shipMutate.recovery} onConfirmed={()=>{setShipDialogOpen(false);setReleaseDialogOpen(false)}} />
           )}
@@ -519,7 +529,7 @@ function DetailView({ saleId, closeTab, tabPath }: { saleId: number; tabPath: st
         <>
           {(showDelete || showCancel) && <div className="flex items-center gap-2 border-r border-border pr-2" role="group" aria-label="订单撤销操作">
           {showDelete && (
-            <Button variant="outline" className="text-destructive-ink border-destructive/30 hover:bg-destructive/5" disabled={isPending}
+            <Button variant="outline" className="text-destructive-ink border-destructive/30 hover:bg-destructive/5" disabled={mutationBlocked}
               onClick={() => setConfirmState({
                 open: true, title: '确认删除订单', description: '删除后订单将无法恢复。', variant: 'destructive', confirmText: '确认删除',
                 onConfirm: () => {
@@ -531,7 +541,7 @@ function DetailView({ saleId, closeTab, tabPath }: { saleId: number; tabPath: st
             </Button>
           )}
           {showCancel && (
-            <Button variant="outline" className="text-destructive-ink border-destructive/30 hover:bg-destructive/5" disabled={isPending}
+            <Button variant="outline" className="text-destructive-ink border-destructive/30 hover:bg-destructive/5" disabled={mutationBlocked}
               onClick={() => setCancelOpen(true)}>
               取消订单
             </Button>
@@ -562,14 +572,14 @@ function DetailView({ saleId, closeTab, tabPath }: { saleId: number; tabPath: st
               )}
               {showDeliveryAction && (
                 <DropdownMenuItem
-                  disabled={deliveryMutate.isPending}
+                  disabled={deliveryMutate.isPending || reservationProtected}
                   onSelect={() => setDeliveryDialogOpen(true)}
                 >
                   {order.deliveryInfoLocked ? '修改发货信息（已锁定）' : '修改发货信息'}
                 </DropdownMenuItem>
               )}
               {showUrgentAction && (
-                <DropdownMenuItem disabled={urgentMutate.isPending} onSelect={() => urgentMutate.mutate(!order.isUrgent)}>
+                <DropdownMenuItem disabled={urgentMutate.isPending || reservationProtected} onSelect={() => urgentMutate.mutate(!order.isUrgent)}>
                   {order.isUrgent ? '取消加急' : '设为加急'}
                 </DropdownMenuItem>
               )}
@@ -577,7 +587,7 @@ function DetailView({ saleId, closeTab, tabPath }: { saleId: number; tabPath: st
               {showReleaseAction && (
                 <>
                   <DropdownMenuSeparator />
-                  <DropdownMenuItem disabled={isPending} onSelect={() => setReleaseDialogOpen(true)}>
+                  <DropdownMenuItem disabled={mutationBlocked} onSelect={() => setReleaseDialogOpen(true)}>
                     取消占库
                   </DropdownMenuItem>
                 </>
@@ -585,13 +595,13 @@ function DetailView({ saleId, closeTab, tabPath }: { saleId: number; tabPath: st
             </DropdownMenuContent>
           </DropdownMenu>
           {can(PERMISSIONS.SALE_ORDER_UPDATE) && canAdjust && (
-            <Button variant="default" disabled={isPending} onClick={() => setAdjustMode(true)}>
+            <Button variant="default" disabled={mutationBlocked} onClick={() => setAdjustMode(true)}>
               {order.status === 3 ? '申请改单' : '修改订单'}
             </Button>
           )}
           {can(PERMISSIONS.SALE_ORDER_UPDATE) && order.status === 1 && (
-            <Button variant="default" disabled={isPending} onClick={() => setEditing(true)}>
-              编辑
+            <Button variant="default" disabled={mutationBlocked} onClick={() => setEditing(true)}>
+              {detailTab === 'fulfillment' ? '编辑订单' : '编辑'}
             </Button>
           )}
         </>

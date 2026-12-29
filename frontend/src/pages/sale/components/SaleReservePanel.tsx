@@ -1,6 +1,9 @@
-import { Fragment, useEffect, useMemo, useRef, useState } from 'react'
+import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { PackageSearch } from 'lucide-react'
+import { ConfirmDialog } from '@/components/shared/ConfirmDialog'
+import { UnsavedBadge } from '@/components/shared/EditModeBadge'
+import { useDialogDraftGuard } from '@/hooks/useDialogDraftGuard'
 import { ReportTable } from '@/components/shared/ReportTable'
 import OrdinarySaleRecoveryNotice from './OrdinarySaleRecoveryNotice'
 import { ProductIdentitySummary } from '@/components/shared/ProductIdentitySummary'
@@ -39,6 +42,7 @@ interface Props {
   defaultEditing?: boolean
   extraActions?: React.ReactNode
   onSaved?: () => void
+  onProtectionChange?: (protectedDraft: boolean) => void
   onShortage: (orderId: number, shortages: StockShortageItem[]) => void
 }
 
@@ -114,6 +118,7 @@ export default function SaleReservePanel({
   defaultEditing = false,
   extraActions,
   onSaved,
+  onProtectionChange,
   onShortage,
 }: Props) {
   const qc = useQueryClient()
@@ -123,7 +128,7 @@ export default function SaleReservePanel({
   const [releasedFor, setReleasedFor] = useState<number | null>(null)
   const [editRows, setEditRows] = useState<Record<number, EditRowState>>({})
   const [splitsByItem, setSplitsByItem] = useState<Record<number, SplitDraft[]>>({})
-  const editSource = useRef<string | null>(null)
+  const editOrderId = useRef<number | null>(null)
   const splitSeq = useRef(0)
   const submitting = useRef(false)
 
@@ -145,13 +150,6 @@ export default function SaleReservePanel({
   const busy = reserve.isPending || release.isPending || saving
   const recoveryBlocked = !!reserve.recovery?.blocked
   const frozen = busy || recoveryBlocked
-
-  useEffect(() => {
-    if (!active || !editing) {
-      editSource.current = null
-      setSplitsByItem({})
-    }
-  }, [active, editing])
 
   const preview = canFetchPreview ? previewQuery.data : undefined
   const credit = preview?.credit ?? null
@@ -309,9 +307,8 @@ export default function SaleReservePanel({
 
   useEffect(() => {
     if (!active || !editing || saving || readUnavailable || submitting.current || reserve.recovery?.pending) return
-    // 其他人发出首批后，旧分仓草稿不再适用于这份占库预览。
-    const sourceKey = `${orderId}:${warehouseChangesLocked}`
-    const sameSource = editSource.current === sourceKey
+    // 切换页签仍属同一份草稿。重读时逐行核对，不能用当前占用覆盖暂存输入。
+    const sameSource = editOrderId.current === orderId
     setEditRows(previous => {
       const next: Record<number, EditRowState> = {}
       for (const row of unifiedRows) {
@@ -328,7 +325,7 @@ export default function SaleReservePanel({
       return next
     })
     if (!sameSource) setSplitsByItem({})
-    editSource.current = sourceKey
+    editOrderId.current = orderId
   }, [active, editing, saving, readUnavailable, orderId, canFetchPreview, warehouseChangesLocked, unifiedRows, splitsByItem, reserve.recovery?.pending])
 
   const changedRows = useMemo(() => {
@@ -339,10 +336,11 @@ export default function SaleReservePanel({
       const row = live.get(itemId)
       const splits = splitsByItem[itemId]
       if (!row || state.requiresReview || changedSource(state, row, initialEdit(row))
+        || (warehouseChangesLocked && state.warehouseId !== row.currentWarehouseId)
         || (!!splits?.length && !supportsSplit)) ids.add(itemId)
     }
     return ids
-  }, [editRows, unifiedRows, splitsByItem, supportsSplit])
+  }, [editRows, unifiedRows, splitsByItem, supportsSplit, warehouseChangesLocked])
   const needsReview = editing && !readUnavailable && (changedRows.size > 0 || rejectedFor === orderId)
 
   function activeDetails() {
@@ -565,20 +563,35 @@ export default function SaleReservePanel({
   function enterEdit() {
     if (frozen || !canEdit) return
     setRejectedFor(null)
-    editSource.current = null
+    editOrderId.current = null
     setSplitsByItem({})
     setEditing(true)
   }
 
   function cancelEdit() {
     if (submitting.current || frozen) return
-    editSource.current = null
+    editOrderId.current = null
     setReleasedFor(null)
     setRejectedFor(null)
     setEditRows({})
     setSplitsByItem({})
     setEditing(false)
   }
+
+  // 填错的原量、只切换了仓库或暂时失去读取资格时，也要保留草稿。
+  // 部分释放成功后原行可能已清除，分仓草稿要独立保护到重新读取成功。
+  const draftDirty = editing && (
+    Object.values(editRows).some(state => hasDraft(state))
+    || Object.values(splitsByItem).some(splits => splits.length > 0)
+  )
+  const draft = useDialogDraftGuard({
+    open: editing, identity: orderId, dirty: draftDirty, pending: frozen, onClose: cancelEdit,
+  })
+  const protectedDraft = draftDirty || (editing && frozen)
+  useLayoutEffect(() => {
+    onProtectionChange?.(protectedDraft)
+    return () => onProtectionChange?.(false)
+  }, [onProtectionChange, protectedDraft])
 
   const canFillAny = canFetchPreview && unifiedRows.some(row => {
     const current = getEditState(row)
@@ -668,7 +681,7 @@ export default function SaleReservePanel({
           }).catch(() => undefined)
           : Promise.resolve(),
       ])
-      editSource.current = null
+      editOrderId.current = null
       setSplitsByItem({})
       setEditing(false)
       onSaved?.()
@@ -676,6 +689,20 @@ export default function SaleReservePanel({
       const conflict = e instanceof ApiClientError && e.status === 409 && e.code === 'SALE_RESERVATION_PREVIEW_CONFLICT'
         && !(e.data as { uncertain?: boolean } | null)?.uncertain
       if (conflict) setRejectedFor(orderId)
+      const frozenConflict = e instanceof ApiClientError && e.code === 'SALE_ADJUSTMENT_FROZEN_SOURCE_CONFLICT'
+        && e.status === 409 && !(e.data as { uncertain?: boolean } | null)?.uncertain
+      if (frozenConflict) {
+        // 首发后服务器明确拒绝的分仓和换仓选择，不能带入下一次原仓补占。
+        setEditRows(previous => {
+          const next = { ...previous }
+          for (const [key, state] of Object.entries(previous)) {
+            const id = Number(key)
+            if (state.warehouseId !== state.baseWarehouseId || splitsByItem[id]?.length) delete next[id]
+          }
+          return next
+        })
+        setSplitsByItem({})
+      }
       if (released) {
         // 已释放的行改用服务器当前值。保留未完成的分仓输入，但不能用释放前的预览再算一次差量。
         setReleasedFor(orderId)
@@ -687,8 +714,8 @@ export default function SaleReservePanel({
         await qc.invalidateQueries({ queryKey: queryKeys.sale.reservePreview(orderId), exact: true })
       } else if (conflict) {
         await refreshAllocation()
-      } else if (e instanceof ApiClientError && e.code === 'SALE_ADJUSTMENT_FROZEN_SOURCE_CONFLICT') {
-        void previewQuery.refetch()
+      } else if (frozenConflict) {
+        await previewQuery.refetch()
       }
       if (e instanceof ApiClientError && e.code === 'STOCK_SHORTAGE') {
         const shortages = (e.data as { shortages?: StockShortageItem[] } | null)?.shortages ?? []
@@ -781,11 +808,13 @@ export default function SaleReservePanel({
   const activeRecovery = reserve.recovery?.pending?.kind === 'ship' ? undefined : reserve.recovery
 
   return (
-    <div data-sale-reserve-panel aria-busy={busy} className="space-y-3">
+    <div data-sale-reserve-panel aria-busy={busy} className="space-y-3" ref={draft.contentRef} onFocusCapture={draft.rememberFocus} tabIndex={-1}>
+      {active && <ConfirmDialog {...draft.discardProps} variant="destructive" confirmText="放弃占库修改"
+        description="尚未提交的占库数量和分仓选择将被清除。已经保存的占用不会改变。" />}
       <OrdinarySaleRecoveryNotice
         recovery={activeRecovery}
         onConfirmed={() => {
-          editSource.current = null
+          editOrderId.current = null
           setReleasedFor(null)
           setSplitsByItem({})
           setEditing(false)
@@ -800,12 +829,13 @@ export default function SaleReservePanel({
         actions={
           editing ? (
             <div data-sale-reserve-actions className="flex flex-wrap items-center gap-2">
+              <UnsavedBadge show={draftDirty && !busy} />
               {canFetchPreview && (
                 <Button type="button" size="sm" variant="outline" disabled={!canFillAny || readUnavailable || isFetching || awaitingSource || frozen || needsReview} onClick={fillAllMax}>
                   一键全占
                 </Button>
               )}
-              <Button type="button" size="sm" variant="outline" disabled={frozen} onClick={cancelEdit}>
+              <Button type="button" size="sm" variant="outline" disabled={frozen} onClick={draft.requestClose}>
                 取消
               </Button>
               <Button type="button" size="sm" disabled={saveDisabled} onClick={() => void handleSave()}>
@@ -816,7 +846,7 @@ export default function SaleReservePanel({
             <div className="flex flex-wrap items-center gap-2">
               {canEdit && (
                 <Button type="button" size="sm" variant="outline" onClick={enterEdit}>
-                  编辑
+                  编辑占库
                 </Button>
               )}
               {extraActions}
@@ -1011,7 +1041,7 @@ export default function SaleReservePanel({
                                 )}
                               </div>
                             )}
-                            {unavailable && <p className="mt-1 max-w-40 text-xs text-warning-ink">{unavailableHint}</p>}
+                            {unavailable && <p className="mt-1 max-w-40 text-balance text-xs text-warning-ink">{unavailableHint}</p>}
                           </td>
 
                           <td className="px-3 py-3 text-right tabular-nums">
