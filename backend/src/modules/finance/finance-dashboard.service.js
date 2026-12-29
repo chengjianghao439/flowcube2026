@@ -1,5 +1,8 @@
 const { pool } = require('../../config/db')
 const { beijingTodayYmd } = require('../../utils/backendTime')
+const { withReadSnapshot } = require('../../utils/readSnapshot')
+const { normalizeDateRange } = require('../../utils/dateRange')
+const { moneyUnits, moneyNumber } = require('../../utils/decimalMoney')
 const { BIZ_TYPE_NAME } = require('./finance-accounts.service')
 
 /**
@@ -19,28 +22,22 @@ function defaultRange() {
 }
 
 async function overview({ startDate, endDate } = {}) {
-  const range = { ...defaultRange(), ...(startDate ? { startDate } : {}), ...(endDate ? { endDate } : {}) }
+  const { start, end } = normalizeDateRange(startDate, endDate, 'INVALID_FINANCE_DATE_RANGE', defaultRange())
+  return withReadSnapshot(pool, conn => readOverview(conn, { startDate: start, endDate: end }))
+}
 
+async function readOverview(conn, range) {
   // 账户余额分布（当前时点，不受区间影响）
-  const [accounts] = await pool.query(
+  const [accounts] = await conn.query(
     `SELECT id, code, name, type, current_balance
        FROM finance_accounts
       WHERE deleted_at IS NULL AND is_active = 1
-      ORDER BY current_balance DESC`,
+      ORDER BY current_balance DESC, id`,
   )
-  const totalBalance = accounts.reduce((s, a) => s + Number(a.current_balance), 0)
-
-  // 区间内收支合计
-  const [[flow]] = await pool.query(
-    `SELECT COALESCE(SUM(CASE WHEN direction=1 THEN amount ELSE 0 END),0) AS inAmount,
-            COALESCE(SUM(CASE WHEN direction=2 THEN amount ELSE 0 END),0) AS outAmount
-       FROM finance_account_transactions
-      WHERE happened_at BETWEEN ? AND ?`,
-    [range.startDate, range.endDate],
-  )
+  const totalBalance = moneyNumber(accounts.reduce((s, a) => s + moneyUnits(a.current_balance), 0n))
 
   // 按月收支趋势
-  const [monthly] = await pool.query(
+  const [monthly] = await conn.query(
     `SELECT DATE_FORMAT(happened_at, '%Y-%m') AS month,
             COALESCE(SUM(CASE WHEN direction=1 THEN amount ELSE 0 END),0) AS inAmount,
             COALESCE(SUM(CASE WHEN direction=2 THEN amount ELSE 0 END),0) AS outAmount
@@ -50,8 +47,12 @@ async function overview({ startDate, endDate } = {}) {
     [range.startDate, range.endDate],
   )
 
-  // 业务类型构成（收款/付款/报销/调整各占多少）
-  const [byBizType] = await pool.query(
+  // 月份互斥且覆盖整个区间。直接汇总 SQL 返回的四位值，避免再扫一次流水。
+  const income = monthly.reduce((s, m) => s + moneyUnits(m.inAmount), 0n)
+  const expense = monthly.reduce((s, m) => s + moneyUnits(m.outAmount), 0n)
+
+  // 业务类型构成
+  const [byBizType] = await conn.query(
     `SELECT biz_type,
             COALESCE(SUM(CASE WHEN direction=1 THEN amount ELSE 0 END),0) AS inAmount,
             COALESCE(SUM(CASE WHEN direction=2 THEN amount ELSE 0 END),0) AS outAmount,
@@ -63,7 +64,7 @@ async function overview({ startDate, endDate } = {}) {
   )
 
   // 费用构成：只统计已付款的报销，按实际资金流水业务日期 happened_at 归属（与趋势/现金流口径完全一致）
-  const [expenseByCategory] = await pool.query(
+  const [expenseByCategory] = await conn.query(
     `SELECT i.category_name AS categoryName,
             COALESCE(SUM(i.amount),0) AS amount,
             COUNT(DISTINCT i.claim_id) AS claimCount
@@ -76,10 +77,10 @@ async function overview({ startDate, endDate } = {}) {
       ORDER BY amount DESC`,
     [range.startDate, range.endDate],
   )
-  const expenseTotal = expenseByCategory.reduce((s, r) => s + Number(r.amount), 0)
+  const expenseTotal = moneyNumber(expenseByCategory.reduce((s, r) => s + moneyUnits(r.amount), 0n))
 
   // 待办：待审批与已批准待付款的报销
-  const [[pending]] = await pool.query(
+  const [[pending]] = await conn.query(
     `SELECT COALESCE(SUM(CASE WHEN status=2 THEN total_amount ELSE 0 END),0) AS pendingApproveAmount,
             COALESCE(SUM(CASE WHEN status=2 THEN 1 ELSE 0 END),0) AS pendingApproveCount,
             COALESCE(SUM(CASE WHEN status=3 THEN total_amount ELSE 0 END),0) AS pendingPayAmount,
@@ -94,9 +95,9 @@ async function overview({ startDate, endDate } = {}) {
     summary: {
       totalBalance,
       accountCount: accounts.length,
-      inAmount: Number(flow.inAmount),
-      outAmount: Number(flow.outAmount),
-      netAmount: Number(flow.inAmount) - Number(flow.outAmount),
+      inAmount: moneyNumber(income),
+      outAmount: moneyNumber(expense),
+      netAmount: moneyNumber(income - expense),
       expenseTotal,
     },
     accounts: accounts.map(a => ({
@@ -109,7 +110,7 @@ async function overview({ startDate, endDate } = {}) {
       month: m.month,
       inAmount: Number(m.inAmount),
       outAmount: Number(m.outAmount),
-      netAmount: Number(m.inAmount) - Number(m.outAmount),
+      netAmount: moneyNumber(moneyUnits(m.inAmount) - moneyUnits(m.outAmount)),
     })),
     byBizType: byBizType.map(b => ({
       bizType: Number(b.biz_type),

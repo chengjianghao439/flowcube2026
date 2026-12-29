@@ -1521,6 +1521,7 @@ async function main() {
     await scenarioExpenseClaim(ctx, log, token, approverToken, accountId, Number(user?.id))
     await scenarioRecordPayment(ctx, log, token, accountId)
     await scenarioAging(ctx, log, token)
+    await require('./helpers/finance-snapshot').checkFinanceSnapshot(ctx, log, token, accountId)
     await scenarioFundCreation(ctx, log, token, Number(user.id), approverToken)
     await scenarioReturnCredit(ctx, log, Number(user.id), approverId)
     await scenarioFinalConsistency(ctx, log, token)

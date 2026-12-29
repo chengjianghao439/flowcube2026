@@ -11,6 +11,8 @@ import {
   PieChart, Pie, Cell, BarChart,
 } from 'recharts'
 import PageHeader from '@/components/shared/PageHeader'
+import { ReportRefresh } from '@/components/shared/ReportRefresh'
+import { agingChartRows } from '@/lib/agingChart'
 import { SummaryStrip } from '@/components/shared/SummaryStrip'
 import { Button } from '@/components/ui/button'
 import { DatePicker } from '@/components/shared/DatePicker'
@@ -22,7 +24,7 @@ import { PERMISSIONS } from '@/lib/permission-codes'
 import { getFinanceDashboardApi } from '@/api/finance'
 import { getAgingApi } from '@/api/payments'
 import type { AgingSide } from '@/api/payments'
-import { getMonthDateRange, getRelativeDateRange } from '@/lib/dateRange'
+import { getMonthDateRange, getRelativeDateRange, isReversedDateRange } from '@/lib/dateRange'
 import { downloadExport } from '@/lib/exportDownload'
 import { toast } from '@/lib/toast'
 import { limitTopSeries } from '@/lib/topSeries'
@@ -35,11 +37,6 @@ const pct = (n: number) => `${(n * 100).toFixed(1)}%`
 const OTHER_ACCOUNT_COLOR = 'hsl(var(--muted-foreground))'
 // 「其他 N 个账户」聚合项的哨兵 ID：真实账户 ID 均为正数（自增主键）
 const OTHER_ACCOUNT_ID = -1
-
-// 账龄桶的短标签（X 轴用）与严重度配色
-const BUCKET_SHORT: Record<string, string> = {
-  current: '未到期', d1_30: '1–30', d31_60: '31–60', d61_90: '61–90', d90p: '90天+',
-}
 
 /** 占比条：费用构成用，不引图表库，用宽度表达构成 */
 function ShareBar({ label, amount, share, tone = 'primary' }: {
@@ -121,25 +118,39 @@ export default function FinanceDashboardPage() {
   const { can } = usePermission()
   const canViewAging = can(PERMISSIONS.PAYMENT_VIEW)
   const canViewExpenses = can(PERMISSIONS.FINANCE_EXPENSE_VIEW)
-  const recent6m = { startDate: getRelativeDateRange(180).startDate, endDate: getRelativeDateRange(0).endDate }
-  const [startDate, setStartDate] = useState(recent6m.startDate)
-  const [endDate, setEndDate] = useState(recent6m.endDate)
-  const [applied, setApplied] = useState(recent6m)
+  const [applied, setApplied] = useState(() => getRelativeDateRange(180))
+  const [startDate, setStartDate] = useState(applied.startDate)
+  const [endDate, setEndDate] = useState(applied.endDate)
   const [rangeVersion, setRangeVersion] = useState(0)
   const rangeErrorId = useId()
-  const rangeInvalid = Boolean(startDate && endDate && startDate > endDate)
+  const rangeInvalid = isReversedDateRange(startDate, endDate)
 
-  const { data, isLoading, isError, error, refetch } = useVisibleQuery({
+  const { data, isLoading, isError, isFetching, dataUpdatedAt, error, refetch } = useVisibleQuery({
     queryKey: ['finance-dashboard', applied],
     queryFn: () => getFinanceDashboardApi(applied),
+    staleTime: 0,
   })
   // 账龄是 as-of 今天、与区间无关；仅在有账款查看权限时拉取（看板路由只要求账户查看权限）
   const agingQuery = useVisibleQuery({
     queryKey: ['finance-dashboard', 'aging'],
     queryFn: () => getAgingApi(6),
     enabled: canViewAging,
+    staleTime: 0,
   })
-  const aging = agingQuery.isError ? undefined : agingQuery.data
+  const aging = canViewAging && !agingQuery.isError ? agingQuery.data : undefined
+  const displayedRange = !isError && data?.range ? data.range : applied
+  function applyRange(start: string, end: string) {
+    if (isReversedDateRange(start, end)) return
+    if (start === applied.startDate && end === applied.endDate) {
+      void refetch({ cancelRefetch: false })
+    } else {
+      setApplied({ startDate: start, endDate: end })
+    }
+  }
+  function refresh() {
+    void refetch({ cancelRefetch: false })
+    if (canViewAging) void agingQuery.refetch({ cancelRefetch: false })
+  }
 
   function openPath(path: string, title: string) {
     addTab({ key: path, title, path })
@@ -149,13 +160,9 @@ export default function FinanceDashboardPage() {
   const monthlyData = (data?.monthly ?? []).map(m => ({
     month: m.month, 收入: m.inAmount, 支出: m.outAmount, 净额: m.netAmount,
   }))
-  const agingChart = aging
-    ? aging.receivable.buckets.map((b, i) => ({
-      label: BUCKET_SHORT[b.key] ?? b.label,
-      应收: b.amount,
-      应付: aging.payable.buckets[i]?.amount ?? 0,
-    }))
-    : []
+  const agingChart = aging ? agingChartRows(aging.receivable.buckets, aging.payable.buckets) : []
+  const hasNegative = data?.accounts.some(account => account.balance < 0)
+  const balancesZero = data?.accounts.every(account => account.balance === 0)
   // 账户数量没有上界（开发库 94 个启用账户），而饼图只有 8 色：全量成系列时第 9 个切片开始
   // 颜色重复、图例糊成一团。取余额 Top 8，其余合并为「其他 N 个账户」，占比同样守恒
   //（2026-09-19 修复：本页此前漏了 Top 8 上限，同页其它图表与 ChartWidgets 早已有）
@@ -175,14 +182,14 @@ export default function FinanceDashboardPage() {
     <div className="fc-finance-dashboard space-y-4">
       <PageHeader
         title="资金看板"
-        description={<><span role="status">收支区间 {applied.startDate || '不限'} 至 {applied.endDate || '不限'}。</span></>}
+        description={<span role="status">收支区间 {displayedRange.startDate || '默认起日'} 至 {displayedRange.endDate || '默认截止日'}</span>}
         actions={(
           <>
             <form className="flex flex-wrap items-center gap-2" aria-label="现金流区间"
               onInvalid={event => event.preventDefault()}
               onSubmit={event => {
                 event.preventDefault()
-                if (!rangeInvalid) setApplied({ startDate, endDate })
+                applyRange(startDate, endDate)
               }}>
               {([
                 ['近 90 天', () => getRelativeDateRange(90)],
@@ -193,20 +200,21 @@ export default function FinanceDashboardPage() {
                   const r = range()
                   setStartDate(r.startDate)
                   setEndDate(r.endDate)
-                  setApplied(r)
+                  applyRange(r.startDate, r.endDate)
                   setRangeVersion(version => version + 1)
                 }}>{label}</Button>
               ))}
               <div className="flex flex-wrap items-center gap-2" key={rangeVersion}>
-                <DatePicker value={startDate} onChange={setStartDate} max={endDate} aria-label="开始日期" className="h-9 w-36"
+                <DatePicker value={startDate} onChange={setStartDate} onEnter={v => applyRange(v, endDate)} max={endDate} aria-label="开始日期" className="h-9 w-36"
                   aria-invalid={rangeInvalid} aria-describedby={rangeInvalid ? rangeErrorId : undefined} />
                 <span className="text-muted-foreground">至</span>
-                <DatePicker value={endDate} onChange={setEndDate} min={startDate} aria-label="结束日期" className="h-9 w-36"
+                <DatePicker value={endDate} onChange={setEndDate} onEnter={v => applyRange(startDate, v)} min={startDate} aria-label="结束日期" className="h-9 w-36"
                   aria-invalid={rangeInvalid} aria-describedby={rangeInvalid ? rangeErrorId : undefined} />
                 <Button type="submit" disabled={rangeInvalid}>查询</Button>
               </div>
               {rangeInvalid && <p id={rangeErrorId} role="alert" className="basis-full text-xs text-destructive-ink">开始日期不能晚于结束日期。</p>}
             </form>
+            <ReportRefresh updatedAt={dataUpdatedAt} busy={isFetching || (canViewAging && agingQuery.isFetching)} onRefresh={refresh} />
             <Button variant="outline" onClick={() => openPath('/finance/accounts', '账户管理')}>账户管理</Button>
             {canViewExpenses && <Button variant="outline" onClick={() => openPath('/finance/expenses', '费用报销')}>费用报销</Button>}
           </>
@@ -222,11 +230,11 @@ export default function FinanceDashboardPage() {
             { label: '账户余额合计', value: money(data.summary.totalBalance) },
             { label: '区间收入', value: <>
               {money(data.summary.inAmount)}
-              <span className="block text-xs font-normal text-muted-foreground">收款 + 供应商退款 + 余额调整入账</span>
+              <span className="block text-xs font-normal text-muted-foreground">含收款、供应商退款、余额调整入账及内部调入</span>
             </>, tone: 'text-success-ink' },
             { label: '区间支出', value: <>
               {money(data.summary.outAmount)}
-              <span className="block text-xs font-normal text-muted-foreground">付款 + 费用报销 + 退货退款 + 余额调整出账</span>
+              <span className="block text-xs font-normal text-muted-foreground">含付款、费用报销、退货退款、余额调整出账及内部调出</span>
             </>, tone: 'text-destructive-ink' },
             { label: '区间净现金流', value: money(data.summary.netAmount), tone: data.summary.netAmount >= 0 ? 'text-success-ink' : 'text-destructive-ink' },
           ]} />
@@ -333,26 +341,32 @@ export default function FinanceDashboardPage() {
                 <p className="py-8 text-center text-sm text-muted-foreground">还没有启用的资金账户</p>
               ) : (
                 <div>
-                <ChartContainer width="100%" height={220}>
-                  <PieChart>
-                    <Pie
-                      data={accounts} dataKey="balance" nameKey="name"
-                      cx="50%" cy="50%" innerRadius={64} outerRadius={92} paddingAngle={3} cornerRadius={4}
-                    >
-                      {accounts.map((a, i) => (
-                        <Cell
-                          key={a.id}
-                          fill={a.id === OTHER_ACCOUNT_ID ? OTHER_ACCOUNT_COLOR : PIE_COLORS[i % PIE_COLORS.length]}
-                        />
-                      ))}
-                    </Pie>
-                    <Tooltip formatter={(v, _n, p) => [`${money(Number(v ?? 0))} · ${pct((p?.payload?.share as number) ?? 0)}`, p?.payload?.name as string]} content={<ChartTooltipContent />} />
-                  </PieChart>
-                </ChartContainer>
-                <ChartValueLegend entries={accounts.map((account, index) => ({
-                  key: account.id, label: account.name, value: money(account.balance),
-                  color: account.id === OTHER_ACCOUNT_ID ? OTHER_ACCOUNT_COLOR : PIE_COLORS[index % PIE_COLORS.length],
-                }))} />
+                  {hasNegative || balancesZero ? (
+                    <p className="mt-3 text-sm text-muted-foreground">
+                      {hasNegative ? '含负余额，按金额列示，不计算占比。' : '启用账户余额均为零。'}
+                    </p>
+                  ) : (
+                    <ChartContainer width="100%" height={220}>
+                      <PieChart>
+                        <Pie
+                          data={accounts} dataKey="balance" nameKey="name"
+                          cx="50%" cy="50%" innerRadius={64} outerRadius={92} paddingAngle={3} cornerRadius={4}
+                        >
+                          {accounts.map((a, i) => (
+                            <Cell
+                              key={a.id}
+                              fill={a.id === OTHER_ACCOUNT_ID ? OTHER_ACCOUNT_COLOR : PIE_COLORS[i % PIE_COLORS.length]}
+                            />
+                          ))}
+                        </Pie>
+                        <Tooltip formatter={(v, _n, p) => [`${money(Number(v ?? 0))} · ${pct((p?.payload?.share as number) ?? 0)}`, p?.payload?.name as string]} content={<ChartTooltipContent />} />
+                      </PieChart>
+                    </ChartContainer>
+                  )}
+                  <ChartValueLegend entries={accounts.map((account, index) => ({
+                    key: account.id, label: account.name, value: <span className={account.balance < 0 ? 'text-destructive-ink' : undefined}>{money(account.balance)}</span>,
+                    color: account.id === OTHER_ACCOUNT_ID ? OTHER_ACCOUNT_COLOR : PIE_COLORS[index % PIE_COLORS.length],
+                  }))} />
                 </div>
               )}
             </div>

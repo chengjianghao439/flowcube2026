@@ -16,6 +16,7 @@ import {
 } from 'lucide-react'
 import { ChartWidgetShell } from '../WidgetShell'
 import { chartGrid, chartBarCursor, CHART_TONES, axisTick, CHART_COLORS, money, wan, EMPTY_HINT } from '../chartTheme'
+import { agingChartRows } from '@/lib/agingChart'
 import { limitTopSeries } from '@/lib/topSeries'
 import {
   useTrend, useTopStock, useInventoryStats, useSaleStats, usePurchaseStats,
@@ -158,16 +159,9 @@ export function ChartPurchaseTrend() {
 }
 
 // —— 应收 / 应付账龄分布（payment.view）——
-const BUCKET_SHORT: Record<string, string> = { current: '未到期', d1_30: '1–30', d31_60: '31–60', d61_90: '61–90', d90p: '90天+' }
 export function ChartAging() {
   const { data, isLoading, error, refetch } = useAging()
-  const rows = data
-    ? data.receivable.buckets.map((b, i) => ({
-      label: BUCKET_SHORT[b.key] ?? b.label,
-      应收: b.amount,
-      应付: data.payable.buckets[i]?.amount ?? 0,
-    }))
-    : []
+  const rows = data ? agingChartRows(data.receivable.buckets, data.payable.buckets) : []
   const empty = rows.every(r => r.应收 === 0 && r.应付 === 0)
   return (
     <ChartWidgetShell loading={isLoading} error={error} onRetry={() => void refetch()} title="应收 / 应付账龄" icon={CalendarClock} tone="info">

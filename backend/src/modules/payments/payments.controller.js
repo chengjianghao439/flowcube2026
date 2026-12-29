@@ -21,7 +21,7 @@ const voidManual = async(req,res,next)=>{ try{const operator=getOperatorFromRequ
 const settlementDetail = async(req,res,next)=>{ try{return successResponse(res,await svc.settlementDetail(+req.params.id),'查询成功')}catch(e){next(e)} }
 
 // 应收/应付账龄分析（as-of 今天，跨结算方式汇总全量敞口）
-const aging = async(req,res,next)=>{ try{const topLimit=req.query.topLimit?+req.query.topLimit:8;return successResponse(res,await agingSvc.aging({topLimit}),'查询成功')}catch(e){next(e)} }
+const aging = async(req,res,next)=>{ try{const topLimit=req.query.topLimit;return successResponse(res,await agingSvc.aging({topLimit}),'查询成功')}catch(e){next(e)} }
 
 // ── 收付款单与核销 ────────────────────────────────────────────────────────────
 const receiptList = async(req,res,next)=>{ try{return successResponse(res,await receiptSvc.findAll(req.query),'查询成功')}catch(e){next(e)} }
