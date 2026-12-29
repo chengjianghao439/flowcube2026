@@ -52,6 +52,23 @@ function invalidError(row, result) {
   return new AppError(result.message+next,409,'CREDIT_APPROVAL_INVALID',{approvalId:Number(row.id),overrideNo:row.override_no,reasonCode:result.reasonCode,canReapply:result.canReapply})
 }
 
+// 只校验本事务已锁定且已核对原始依据的那张批准。NOW() 在语句发出时取值，
+// 因此等证明、明细或库存锁之后，要用另一条当前读核对，不能沿用锁前取到的标志。
+async function deadlineError(db, saleOrderId, approvalId) {
+  const [[row]] = await db.query(
+    `SELECT c.id, c.override_no, (p.expires_at IS NOT NULL AND p.expires_at <= NOW()) AS proof_expired
+       FROM sale_credit_overrides c
+       JOIN sale_credit_approval_proofs p ON p.override_id=c.id AND p.sale_order_id=c.sale_order_id
+      WHERE c.id=? AND c.sale_order_id=? AND c.status=3 AND c.deleted_at IS NULL FOR SHARE`,
+    [Number(approvalId), Number(saleOrderId)],
+  )
+  if (row && Number(row.proof_expired) === 0) return null
+  const reasonCode = row ? 'EXPIRED' : 'MISSING_PROOF'
+  return invalidError(row || { id: approvalId }, {
+    reasonCode, canReapply: !!row, message: `原批准已失效：${reasons[reasonCode]}。`,
+  })
+}
+
 async function activeForOrder(db, id) {
   const [rows] = await db.query(`${APPROVAL_SELECT} WHERE c.sale_order_id=? AND c.status IN (1,2,3) AND c.deleted_at IS NULL ORDER BY c.id DESC FOR UPDATE`,[Number(id)])
   // NOW in the locking query was sampled before any proof-lock wait. Evaluate
@@ -126,4 +143,4 @@ async function decorate(db, rows, validityAt = null) {
       ...shared}
   })
 }
-module.exports = { evaluate,invalidError,activeForOrder,inactivePending,latestApproved,decorate }
+module.exports = { evaluate,invalidError,deadlineError,activeForOrder,inactivePending,latestApproved,decorate }

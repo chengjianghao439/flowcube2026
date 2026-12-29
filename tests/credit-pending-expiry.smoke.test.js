@@ -80,33 +80,64 @@ test('定位占库额外403：申请人可读本单预览，但不能读取仓�
  status(await ctx.http.get('/api/warehouses/active',{token:admin}),200)
 })
 
-async function crossExpiryWhileProofLocked(o,send){
- const holder=await ctx.pool.getConnection(),appPool=require('../backend/src/config/db').pool,original=appPool.getConnection
- let signal;const started=new Promise(resolve=>{signal=resolve});let response,timer
- await holder.beginTransaction();await holder.query('SELECT override_id FROM sale_credit_approval_proofs WHERE override_id=? FOR UPDATE',[o.id])
- appPool.getConnection=async()=>{
-  const c=await original.call(appPool)
-  return new Proxy(c,{get(target,key){
-   if(key==='query')return async(sql,params)=>{if(String(sql).includes('sale_credit_approval_proofs'))signal();return target.query(sql,params)}
-   const value=target[key];return typeof value==='function'?value.bind(target):value
-  }})
- }
- try{
-  response=send()
-  await Promise.race([started,new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('未进入真实证明锁等待')),5000)})]);clearTimeout(timer)
-  const until=Date.now()+6000
-  while(true){const[[r]]=await holder.query('SELECT expires_at<=NOW() expired FROM sale_credit_approval_proofs WHERE override_id=?',[o.id]);if(Number(r.expired))break;assert.ok(Date.now()<until,'未跨过实际数据库截止时间');await new Promise(resolve=>setTimeout(resolve,25))}
-  await holder.commit();return await response
- }finally{clearTimeout(timer);await holder.rollback();holder.release();if(response)await Promise.allSettled([response]);appPool.getConnection=original}
+// 另一连接持有实际的证明或库存锁。等到目标语句已发起，再跨过 MySQL 截止时间。
+async function crossExpiryWhileLocked(o, send, lock = 'proof') {
+  const holder = await ctx.pool.getConnection()
+  const appPool = require('../backend/src/config/db').pool
+  const original = appPool.getConnection
+  let signal, response, timer
+  const started = new Promise(resolve => { signal = resolve })
+  const expired = async () => {
+    const [[r]] = await holder.query('SELECT expires_at<=NOW() expired FROM sale_credit_approval_proofs WHERE override_id=?',[o.id])
+    return Number(r.expired) === 1
+  }
+  try {
+    await holder.beginTransaction()
+    const [locked] = lock === 'proof'
+      ? await holder.query('SELECT override_id FROM sale_credit_approval_proofs WHERE override_id=? FOR UPDATE', [o.id])
+      : await holder.query('SELECT quantity FROM inventory_stock WHERE product_id=? AND warehouse_id=? FOR UPDATE', [productId,ctx.warehouse.id])
+    assert.equal(locked.length, 1)
+    appPool.getConnection = async () => {
+      const c = await original.call(appPool)
+      return new Proxy(c, {get(target, key) {
+        if (key === 'query') return async (sql, params) => {
+          const triggersWait = lock === 'proof'
+            ? String(sql).includes('sale_credit_approval_proofs') && /FOR (SHARE|UPDATE)/.test(sql)
+            : /INSERT INTO inventory_stock/.test(sql) && Number(params[0]) === productId && Number(params[1]) === ctx.warehouse.id
+          if (triggersWait) signal()
+          return target.query(sql, params)
+        }
+        const value = target[key]
+        return typeof value === 'function' ? value.bind(target) : value
+      }})
+    }
+    response = send()
+    await Promise.race([started, new Promise((_,reject) => { timer = setTimeout(() => reject(Error('未进入实际锁等待 ' + lock)), 5000) })])
+    clearTimeout(timer)
+    assert.equal(await expired(), false, '发起加锁时尚未到期')
+    const until = Date.now() + 6000
+    while (!await expired()) {
+      assert.ok(Date.now() < until, '未跨过实际数据库截止时间')
+      await new Promise(resolve => setTimeout(resolve, 25))
+    }
+    await holder.commit()
+    return await response
+  } finally {
+    clearTimeout(timer)
+    appPool.getConnection = original
+    await holder.rollback()
+    holder.release()
+    if (response) await Promise.allSettled([response])
+  }
 }
 test('审批等待证明锁跨过截止时间后必须拒绝，不能使用等待前的NOW放行',async()=>{
  const o=await pending(new Date(Date.now()+3500).toISOString())
- const r=await crossExpiryWhileProofLocked(o,()=>post(`/api/credit-overrides/${o.id}/approve`,{expectedTaskId:o.taskId,reason:'合成锁等待审批'},reviewer))
+ const r=await crossExpiryWhileLocked(o,()=>post(`/api/credit-overrides/${o.id}/approve`,{expectedTaskId:o.taskId,reason:'合成锁等待审批'},reviewer))
  status(r,409);assert.equal(r.data.code,'CREDIT_APPROVAL_EXPIRED');assert.equal((await detail(o.id)).status,2)
 })
 test('重申等待证明锁跨过截止时间后按锁后的时间判断，可以创建新草稿',async()=>{
  const o=await pending(new Date(Date.now()+3500).toISOString())
- const r=await crossExpiryWhileProofLocked(o,()=>post('/api/credit-overrides',{saleOrderId:o.orderId,reason:'合成锁等待重申'}))
+ const r=await crossExpiryWhileLocked(o,()=>post('/api/credit-overrides',{saleOrderId:o.orderId,reason:'合成锁等待重申'}))
  status(r,201);assert.equal((await detail(o.id)).status,2);assert.equal((await detail(r.data.data.id)).status,1)
 })
 test('重申取消后旧待审也不复活，待办/按钮/API共同拒绝已被替代的旧节点',async()=>{
@@ -119,4 +150,70 @@ test('重申取消后旧待审也不复活，待办/按钮/API共同拒绝已被
  const todo=await ctx.http.get('/api/approvals/pending',{token:reviewer});status(todo,200);assert.ok(!todo.data.data.list.some(x=>Number(x.bizId)===Number(o.id)&&x.bizType==='sale_credit_override'))
  const a=await post(`/api/credit-overrides/${o.id}/approve`,{expectedTaskId:o.taskId,reason:'合成旧待审复活攻击'},reviewer);status(a,409);assert.equal(a.data.code,'CREDIT_APPROVAL_SUPERSEDED')
  const another=await post('/api/credit-overrides',{saleOrderId:o.orderId,reason:'合成再次申请'});status(another,201)
+})
+
+async function creditEffects(orderId) {
+  const [order] = await ctx.pool.query('SELECT status,task_id FROM sale_orders WHERE id=?', [orderId])
+  const [lines] = await ctx.pool.query('SELECT id,reserved_qty,dispatched_qty,shipped_qty FROM sale_order_items WHERE order_id=? ORDER BY id', [orderId])
+  const [stock] = await ctx.pool.query('SELECT quantity,reserved FROM inventory_stock WHERE product_id=? AND warehouse_id=?', [productId,ctx.warehouse.id])
+  const [events] = await ctx.pool.query("SELECT id FROM sale_order_events WHERE sale_order_id=? AND event_type='credit_override' ORDER BY id", [orderId])
+  const [tasks] = await ctx.pool.query('SELECT id FROM warehouse_tasks WHERE sale_order_id=? ORDER BY id', [orderId])
+  const [balances] = await ctx.pool.query('SELECT id,total_amount,paid_amount,balance FROM payment_records WHERE type=2 AND order_id=? ORDER BY id', [orderId])
+  const [reservations] = await ctx.pool.query("SELECT id,qty,status FROM stock_reservations WHERE ref_type='sale_order' AND ref_id=? ORDER BY id", [orderId])
+  const [bindings] = await ctx.pool.query('SELECT id,qty,released_at FROM sale_order_expected_bindings WHERE sale_order_id=? ORDER BY id', [orderId])
+  return {order,lines,stock,events,tasks,balances,reservations,bindings}
+}
+
+for (const lock of ['proof', 'stock']) for (const action of ['reserve', 'ship']) {
+  test('已批准的超额申请在' + (action === 'ship' ? '发送库房' : '销售占库') + '等待' + (lock === 'proof' ? '证明' : '库存') + '锁时到期，不能沿用锁前放行结果', async () => {
+    const o = await pending()
+    const path = '/api/sale/' + o.orderId
+    status(await post('/api/credit-overrides/' + o.id + '/approve', {expectedTaskId:o.taskId, reason:'合成超额申请'}, reviewer), 200)
+    if (action === 'ship') status(await post(path + '/reserve'), 200)
+    const before = await creditEffects(o.orderId)
+    assert.equal(Number(before.lines[0].reserved_qty), action === 'ship' ? 2 : 0)
+    assert.equal(before.events.length, action === 'ship' ? 1 : 0)
+    assert.equal(before.tasks.length, 0)
+    await ctx.pool.query('UPDATE sale_credit_approval_proofs SET expires_at=DATE_ADD(NOW(),INTERVAL 3 SECOND) WHERE override_id=?', [o.id])
+    const original = await history(o.id)
+    const key = crypto.randomUUID()
+    const send = () => ctx.http.post(path + '/' + action, {
+      token: action === 'ship' ? admin : owner, json: {}, headers: { 'X-Request-Key':key },
+    })
+    const r = await crossExpiryWhileLocked(o, send, lock)
+    status(r, 409)
+    assert.equal(r.data.code, 'CREDIT_APPROVAL_INVALID')
+    assert.equal(r.data.data.reasonCode, 'EXPIRED')
+    const retry = await send()
+    status(retry, 409)
+    assert.equal(retry.data.data.reasonCode, 'EXPIRED')
+    const [receipts] = await ctx.pool.query('SELECT id,status FROM operation_requests WHERE request_key=?', [key])
+    assert.deepEqual(receipts, [])
+    assert.deepEqual(await creditEffects(o.orderId), before)
+    assert.equal(await history(o.id), original)
+  })
+}
+
+test('截止前已成功的占库和派发，在批准到期后仍可同键查看回执且不重复记账', async () => {
+  const o = await pending()
+  status(await post('/api/credit-overrides/' + o.id + '/approve', {expectedTaskId:o.taskId, reason:'合成先批后用'}, reviewer), 200)
+  const intent = (action, token) => {
+    const key = crypto.randomUUID()
+    return () => ctx.http.post('/api/sale/' + o.orderId + '/' + action, {
+      token, json:{}, headers:{'X-Request-Key':key},
+    })
+  }
+  const reserve = intent('reserve', owner)
+  const ship = intent('ship', admin)
+  status(await reserve(), 200)
+  status(await ship(), 200)
+  const applied = await creditEffects(o.orderId)
+  assert.equal(applied.events.length, 2)
+  assert.equal(applied.tasks.length, 1)
+  assert.equal(Number(applied.lines[0].dispatched_qty), 2)
+  await expire(o.id)
+  assert.equal((await detail(o.id)).approvalInvalidReasonCode, 'EXPIRED')
+  status(await reserve(), 200)
+  status(await ship(), 200)
+  assert.deepEqual(await creditEffects(o.orderId), applied)
 })

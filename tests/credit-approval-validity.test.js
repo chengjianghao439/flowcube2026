@@ -311,3 +311,28 @@ test('同页已批准和未到期申请只为已批准的销售单取商品行�
   assert.equal(list[0].approvalValidity, 'valid')
   assert.equal(list[1].requestValidity, 'pending')
 })
+
+test('放行提交前只按同一订单和批准主键当前读，缺少对应证明或截止时间已到就拒绝', async () => {
+  for (const [proof, reason] of [
+    [{id:1, override_no:'CO1', proof_expired:0}, null],
+    [{id:1, override_no:'CO1', proof_expired:1}, 'EXPIRED'],
+    [null, 'MISSING_PROOF'],
+  ]) {
+    const db = { async query(sql, params) {
+      assert.match(sql, /p\.expires_at\s*<=\s*NOW\(\)/)
+      assert.match(sql, /p\.override_id\s*=\s*c\.id/)
+      assert.match(sql, /p\.sale_order_id\s*=\s*c\.sale_order_id/)
+      assert.match(sql, /c\.id=\? AND c\.sale_order_id=\? AND c\.status=3 AND c\.deleted_at IS NULL FOR SHARE/)
+      assert.deepEqual(params, [1,11])
+      return [proof ? [proof] : []]
+    } }
+    const error = await validity.deadlineError(db, 11, 1)
+    if (reason === null) assert.equal(error, null)
+    else {
+      assert.equal(error.statusCode, 409)
+      assert.equal(error.code, 'CREDIT_APPROVAL_INVALID')
+      assert.equal(error.data.reasonCode, reason)
+      assert.equal(error.data.approvalId, 1)
+    }
+  }
+})

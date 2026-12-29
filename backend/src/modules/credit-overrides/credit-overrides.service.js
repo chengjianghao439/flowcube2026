@@ -225,11 +225,24 @@ async function hasApprovedOverride(saleOrderId, current = {}) {
   if (!order || ![1,2,3,6].includes(Number(order.status)) || Number(order.id)!==Number(saleOrderId)) return null
   const basisHash = await policy.orderBasis(db,order)
   const state = validity.evaluate(row,{...current,basisHash})
-  if (!state.valid && current.explainInvalid) throw validity.invalidError(row,state)
-  return state.valid ? Number(row.id) : null
+  if (!state.valid) {
+    if (current.explainInvalid) throw validity.invalidError(row, state)
+    return null
+  }
+  if (row.expires_at != null) {
+    const error = await validity.deadlineError(db, saleOrderId, row.id)
+    if (error && current.explainInvalid) throw error
+    if (error) return null
+  }
+  return Number(row.id)
+}
+
+async function assertApprovalDeadline(conn, saleOrderId, approvalId) {
+  const error = await validity.deadlineError(conn, saleOrderId, approvalId)
+  if (error) throw error
 }
 
 module.exports = {
   STATUS, STATUS_NAME,
-  create, submit, approve, reject, cancel, findAll, findById, hasApprovedOverride,
+  create, submit, approve, reject, cancel, findAll, findById, hasApprovedOverride, assertApprovalDeadline,
 }

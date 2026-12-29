@@ -208,6 +208,7 @@
 ## 2026-12-07 订单派发授信前移与直连快递出库强闭合（`codex/fulfillment-batch1-credit-waybill`）
 
 - **授信硬闸门前移至发送库房前（出库确认不再拦授信）**：`sale.credit.js` 抽出共用 `assertCreditWithinLimit`；`sale.service.js` `ship()` 在 `sale_orders` 锁、物料仓 `FORCE INDEX (idx_order_id) FOR SHARE` 当前读与挂起态核对之后、现货硬闸门与建仓库任务之前强制校验客户授信额度与有效超额审批，未通过直接 `409 CREDIT_LIMIT_EXCEEDED` 阻止下发库房（避免超额单白走拣货/打包/直连打单流程）。单据通过授信进入库房后，PDA 出库确认（`warehouse-tasks.ship.js` `shipWithinTransaction`）不再拦截授信、不再锁 `sale_customers`，避免打包贴单后卡死出库月台。
+- 占库、补占和发送库房使用超额批准时，先锁定批准和原始明细。有截止时间的批准取得锁后重新按数据库当前时间核对。预占、仓库任务及回执写在同一事务内，提交前按同一销售单及批准主键再查一次。等待库存锁跨过有效期时拒绝本次操作，已提交的预占和派发保持原样，同键查询仍按原权限返回成功回执。
 - **直连快递电子面单出库强闭合与 PDA 展示**：`logistics.direct-closure.js` 新增 `queryTaskDirectWaybillSummary` 与 `assertTaskDirectWaybillClosure`。对启用直连电子面单（`platform_code IN ('sf','deppon')` 且 `waybill_enabled = 1`）的 `sale_out` 任务，PDA 扫箱码（`packages.service.getByBarcode`）与任务详情（`warehouse-tasks.query.findById`）透出 `directWaybillSummary`，出库确认前强校验全部非作废直连运单已取号成功（`status = 3` 且 `tracking_no` 非空），否则返回 `409 DIRECT_WAYBILL_PENDING` / `DIRECT_WAYBILL_FAILED` / `DIRECT_WAYBILL_MISSING`；PDA 出库页（`pda/ship.tsx`）直观展示运单状态、单号并提供刷新入口。非直连或已暂停直连承运商、以及退货出库任务不受拦截。回归接入 `npm run test:direct-express`、`npm run test:approval-list-batches` 与 `frontend/src/pages/pda/ship.test.tsx`。
 
 ## 2026-12-05 财务全链路退货解耦与入库运费去向语义（`codex/finance-full-loop`）
@@ -662,7 +663,7 @@ PDA 拆分、塑料盒放货与还原必须明确设备身份并有有效非空�
 
 ## 2026-10-19 授信批准的占库与出库
 
-超额一律申请审批，管理员和旧直放码不能跳过。占库与实际出库共用有效批准校验，绑定客户/额度/金额、商业内容版本和可选截止时间；正常预占与部分发运进度不使批准失效。取消、过期或商业内容变化后不能继续消费旧批准；普通仓管仅凭作业权限和仓范围执行已批准订单。内容证明、旧批准无证明的处理与验证边界见 [授信审批一致性](credit-approval-consistency-2026-10-19.md)。
+超额一律申请审批，管理员和旧直放码不能跳过。按 2026-12-07 的现行时点，销售占库与发送库房共用有效批准校验，绑定客户/额度/金额、商业内容版本和可选截止时间；正常预占与部分发运进度不使批准失效。取消、过期或商业内容变化后不能继续消费旧批准；普通仓管仅凭作业权限和仓范围执行已批准订单。内容证明、旧批准无证明的处理与验证边界见 [授信审批一致性](credit-approval-consistency-2026-10-19.md)。
 
 ### 履约提示的周期补扫
 

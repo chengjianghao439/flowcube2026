@@ -792,6 +792,7 @@ async function reserveStock(id, operator, items = [], { splits = [], scopeWareho
       if (pending.length) throw new AppError('请先完成仓库取消或改单确认，再补占剩余库存', 409, 'SALE_RESERVATION_EXECUTION_PENDING')
     }
 
+    let approvedOverrideId = null
     // —— 信用额度校验（在锁库存之前）。客户行 FOR UPDATE 是同客户并发占库的串行化点：
     // 第二个占库事务会在此阻塞，直到第一单 COMMIT 落入在途敞口(B)，再读到的 used 已含第一单。
     // 授信是「订单级」额度，按整单 total_amount 校验，不因本次只占部分货而打折。
@@ -807,7 +808,7 @@ async function reserveStock(id, operator, items = [], { splits = [], scopeWareho
       const limit = Number(cust.credit_limit)
       const { willExceed, overAmount: overBy } = creditBalance(used, thisOrder, cust.credit_limit)
       if (willExceed) {
-        const approvedOverrideId = await creditOverrideSvc.hasApprovedOverride(id, {
+        approvedOverrideId = await creditOverrideSvc.hasApprovedOverride(id, {
           explainInvalid: true,
           conn,
           customerId: orderRow.customer_id,
@@ -1132,6 +1133,8 @@ async function reserveStock(id, operator, items = [], { splits = [], scopeWareho
       resourceType: 'sale_order',
       resourceId: id,
     })
+    // 等库存锁时批准也可能到期。回执与预占在同一事务内，最后核对失败时一并回滚。
+    if (approvedOverrideId != null) await creditOverrideSvc.assertApprovalDeadline(conn, id, approvedOverrideId)
     await commitFulfillment(conn, 'sale', id, previousDimensions)
   } catch (e) { await conn.rollback(); throw e }
   finally { conn.release() }
@@ -1196,10 +1199,11 @@ async function ship(id, operator, { itemIds = null, items = null, scopeWarehouse
       if (pendingTasks.length) throw new AppError('请先完成仓库取消或改单确认，再发起出库', 409, 'SALE_DISPATCH_EXECUTION_PENDING')
     }
 
+    let creditOverrideResult = null
     // 授信硬闸门（发送库房前最终拦截）：锁客户行串行化并发敞口校验，
     // 未通过授信或有效超额审批的单据禁止建仓库任务；单据进入库房后出库不再因授信卡月台。
     if (orderRow.customer_id != null) {
-      const creditOverrideResult = await assertCreditWithinLimit(
+      creditOverrideResult = await assertCreditWithinLimit(
         conn,
         orderRow.customer_id,
         getNetOrderAmount(orderRow.total_amount, orderRow.discount_amount),
@@ -1367,6 +1371,9 @@ async function ship(id, operator, { itemIds = null, items = null, scopeWarehouse
       resourceType: 'sale_order',
       resourceId: id,
     })
+    if (creditOverrideResult?.approvedOverrideId != null) {
+      await creditOverrideSvc.assertApprovalDeadline(conn, id, creditOverrideResult.approvedOverrideId)
+    }
     await commitFulfillment(conn, 'sale', id)
     dispatchedWarehouses = [...groups.keys()]
     if (commercialBatch) return { tasks: created, partial, remaining: Number(remaining) }
