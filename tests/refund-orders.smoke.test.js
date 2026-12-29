@@ -143,6 +143,69 @@ async function scenarioRefundExecutes(ctx, log, token) {
   log.assert('重复执行未再次扣款', afterDup.paid === 500, `paid=${afterDup.paid}`)
 }
 
+async function scenarioRefundIdentity({ pool, http }, log, token) {
+  log.section('客户退款在无预览和带预览时都要匹配原销售及应收')
+  const account = await http.post('/api/finance/accounts', { token,
+    json: { name: randomRef('原单复核').slice(0, 30), type: 2, openingBalance: 500 } })
+  const accountId = Number(account.data.data.id)
+  const draft = sale => http.post('/api/refunds', { token,
+    json: { saleOrderId: sale.orderId, amount: 10.01, accountId, refundDate: '2026-08-10' } })
+  const other = await seedSaleWithPaid(pool, 50, 30)
+  const party = (sale, id) => pool.query('UPDATE payment_records SET party_id=? WHERE id=?', [id, sale.paymentRecordId])
+  const mismatch = await http.post('/api/refunds', { token, json: {
+    saleOrderId: other.orderId, saleOrderNo: other.orderNo + 'X', amount: 10.01, accountId,
+  } })
+  log.assert('传入销售编号和单号时两者必须一致', mismatch.status === 409 && mismatch.data?.code === 'REFUND_SOURCE_MISMATCH')
+  await party(other, 111)
+  const invalid = await draft(other)
+  log.assert('原应收与销售客户编号冲突不能创建退款单',
+    invalid.status === 409 && invalid.data?.code === 'PAYMENT_PARTY_CONFLICT', 'status=' + invalid.status)
+  await party(other, null)
+  for (const kind of ['错应收', '错原单号', '错客户', '错余额', '预览错客户']) {
+    const sale = await seedSaleWithPaid(pool, 50, 30)
+    const created = await draft(sale)
+    const { id, refundNo } = created.data.data
+    const endpoint = '/api/refunds/' + id
+    const confirmed = await http.post(endpoint + '/submit', { token })
+    if (!confirmed.ok) throw new Error('退款夹具确认失败')
+    const header = recordId => pool.query('UPDATE refund_orders SET payment_record_id=? WHERE id=?', [recordId, id])
+    const orderNo = no => pool.query('UPDATE refund_orders SET sale_order_no=? WHERE id=?', [no, id])
+    const balance = value => pool.query('UPDATE payment_records SET balance=? WHERE id=?', [value, sale.paymentRecordId])
+    if (kind === '错应收') await header(other.paymentRecordId)
+    if (kind === '错原单号') await orderNo(other.orderNo)
+    if (kind.endsWith('错客户')) await party(sale, 111)
+    if (kind === '错余额') await balance(20.01)
+    const json = kind.startsWith('预览') ? { expectedPreview: {
+      refundNo, saleOrderNo: sale.orderNo, saleOrderId: sale.orderId, paymentRecordId: sale.paymentRecordId,
+      accountId, amountCents: 1001, effectiveDate: '2026-08-10', totalCents: 5000, paidCents: 3000, balanceCents: 2000, statement: null,
+    } } : {}
+    const options = { token, headers: { 'X-Request-Key': randomRef('RF') }, json }
+    const execute = () => http.post(endpoint + '/execute', options)
+    const state = async () => JSON.stringify([
+      await readPaid(pool, sale.orderId), await readPaid(pool, other.orderId),
+      await dbQuery(pool, 'SELECT current_balance FROM finance_accounts WHERE id=?', [accountId]),
+      await dbQuery(pool, 'SELECT id FROM finance_account_transactions WHERE account_id=? AND biz_id=?', [accountId,id]),
+      await dbQuery(pool, 'SELECT status FROM refund_orders WHERE id=?', [id]),
+    ])
+    const before = await state()
+    const blocked = await execute()
+    const expected = kind.endsWith('错客户') ? 'PAYMENT_PARTY_CONFLICT'
+      : kind === '错余额' ? 'PAYMENT_BALANCE_REVIEW_REQUIRED' : 'REFUND_SOURCE_MISMATCH'
+    log.assert(kind + '时拒绝出账，原单、其他应收和资金不变',
+      blocked.status === 409 && blocked.data?.code === expected && await state() === before, 'status=' + blocked.status)
+    await header(sale.paymentRecordId)
+    await orderNo(sale.orderNo)
+    await party(sale, null)
+    await balance(20)
+    const success = await execute()
+    const replay = await execute()
+    const txns = await dbQuery(pool, 'SELECT amount FROM finance_account_transactions WHERE account_id=? AND biz_id=?', [accountId,id])
+    log.assert(kind + '核清后原键执行和重放合计只出账一次',
+      success.ok && replay.ok && txns.length === 1 && money(txns[0].amount) === 10.01
+        && (await readPaid(pool, sale.orderId)).paid === 19.99 && (await readPaid(pool, other.orderId)).paid === 30)
+  }
+}
+
 async function scenarioRefundThenReturnPasses(ctx, log, token) {
   const { http, pool } = ctx
   const { orderId, paymentRecordId } = await seedSaleWithPaid(pool, 1000, 800)
@@ -232,6 +295,7 @@ async function main() {
 
     await scenarioRefundExecutes(ctx, log, token)
     await scenarioRefundThenReturnPasses(ctx, log, token)
+    await scenarioRefundIdentity(ctx, log, token)
     await scenarioRefundListScope(ctx, log)
   } finally {
     await ctx.pool.query("UPDATE sys_users SET allow_self_approve=0 WHERE username='smoke_admin'").catch(() => {})

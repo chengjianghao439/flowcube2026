@@ -1,4 +1,6 @@
 const { cashCents, storedCashCents, cashNumber } = require('../../utils/cashMoney')
+const { checkedPartyId } = require('../payments/party-identity')
+const { assertRecordBalance } = require('../payments/payment-balances')
 /**
  * 已收款退货退款单（P2-6）：专用红冲退款链路。
  *
@@ -35,6 +37,17 @@ const accountSvc = require('../finance/finance-accounts.service')
 const { normalizePagination } = require('../../utils/pagination')
 const { saleDocumentScopeFilter, assertSaleDocumentInScope } = require('../../utils/saleDocumentScope')
 const { assertNotSelfApproval } = require('../../utils/selfApprove')
+
+function refundSourceMismatch() {
+  return new AppError('退款单、原销售单与应收账款不一致，请先核对退款来源', 409, 'REFUND_SOURCE_MISMATCH')
+}
+
+function assertRefundRecord(sale, record) {
+  if (!sale || Number(record.type) !== 2 || String(record.order_id) !== String(sale.sale_order_id)
+      || record.order_no !== sale.order_no) throw refundSourceMismatch()
+  checkedPartyId(record.party_id, sale.customer_id)
+  assertRecordBalance(record)
+}
 
 const STATUS = { 1: '草稿', 2: '已确认', 3: '已完成', 4: '已取消' }
 const genNo = conn => generateDailyCode(conn, 'RF', 'refund_orders', 'refund_no')
@@ -153,7 +166,7 @@ async function findById(id, scopeWarehouseIds = null, { trace = false } = {}) {
 /**
  * 新建退款单（草稿）。
  * @param {object} d - { saleOrderId?, saleOrderNo?, amount, accountId, refundDate, remark }
- *   saleOrderId 与 saleOrderNo 二选一（前端弱关联输入单号，后端按单号反查）。
+ *   按 saleOrderId 或 saleOrderNo 定位，同时提供时核对是否同一销售单。
  * 金额校验：≤ 该销售单已收金额（paid_amount，FOR UPDATE 读，避免并发下超退）。
  */
 async function create(d, operator, scopeWarehouseIds = null, requestKey = null) {
@@ -174,7 +187,7 @@ async function create(d, operator, scopeWarehouseIds = null, requestKey = null) 
     const cond = Number.isInteger(saleOrderId) && saleOrderId > 0 ? 'so.id = ?' : 'so.order_no = ?'
     const condParam = Number.isInteger(saleOrderId) && saleOrderId > 0 ? saleOrderId : saleOrderNo
     const [[sale]] = await conn.query(
-      `SELECT so.id AS sale_order_id, so.order_no, so.warehouse_id, so.customer_name
+      `SELECT so.id AS sale_order_id, so.order_no, so.warehouse_id, so.customer_name, so.customer_id
          FROM sale_orders so
         WHERE ${cond} AND so.deleted_at IS NULL
         FOR UPDATE`,
@@ -203,6 +216,7 @@ async function create(d, operator, scopeWarehouseIds = null, requestKey = null) 
       await conn.commit()
       return requestState.responseData
     }
+    if (saleOrderId > 0 && saleOrderNo && sale.order_no !== saleOrderNo) throw refundSourceMismatch()
     const [[accountRow]] = await conn.query('SELECT id, is_active FROM finance_accounts WHERE id = ? AND deleted_at IS NULL', [accountId])
     if (!accountRow || Number(accountRow.is_active) === 0) {
       throw new AppError('退款资金账户不存在或已停用', 400, 'REFUND_ACCOUNT_INVALID')
@@ -217,15 +231,13 @@ async function create(d, operator, scopeWarehouseIds = null, requestKey = null) 
       [sale.sale_order_id],
     )
     const [[prRow]] = await conn.query(
-      `SELECT id AS payment_record_id, total_amount, paid_amount, balance
+      `SELECT id AS payment_record_id, type, order_id, order_no, party_id, total_amount, paid_amount, balance
          FROM payment_records
         WHERE type = 2 AND order_id = ?
         FOR UPDATE`,
       [sale.sale_order_id],
     )
-    if (prRow?.payment_record_id) {
-      for (const field of ['total_amount', 'paid_amount', 'balance']) storedCashCents(prRow[field], `原账款${field}`)
-    }
+    if (prRow?.payment_record_id) assertRefundRecord(sale, prRow)
     const paid = Number(prRow?.paid_amount || 0)
     const pendingRefund = pendingRows.reduce((s, r) => s + Number(r.amount || 0), 0)
     const availableRefund = Math.max(0, Math.round((paid - pendingRefund) * 100) / 100)
@@ -377,6 +389,15 @@ async function execute(id, operator, scopeWarehouseIds = null, requestKey = null
     for (const field of ['total_amount', 'paid_amount', 'balance']) storedCashCents(record[field], `原账款${field}`)
     if (expectedPreview) await assertRefundPreviewLedger(conn, record, stmtRows, expectedPreview)
     else await statementSvc.assertRecordMembership(conn, record.id, stmtRows)
+    // 旧请求也必须核实来源。销售单在建账后不能换客户，不在持有应收锁时反向加锁销售单。
+    const [[sale]] = await conn.query(
+      'SELECT id AS sale_order_id, order_no, customer_id FROM sale_orders WHERE id=? AND deleted_at IS NULL',
+      [row.sale_order_id],
+    )
+    if (!sale || sale.order_no !== row.sale_order_no || String(record.id) !== String(row.payment_record_id)) {
+      throw refundSourceMismatch()
+    }
+    assertRefundRecord(sale, record)
     const paid = Number(record.paid_amount)
     if (amount > paid + 1e-6) {
       throw new AppError(`退款金额 ¥${amount.toFixed(2)} 超过该账款已收金额 ¥${paid.toFixed(2)}，无法退款`, 409, 'REFUND_EXCEED_PAID')

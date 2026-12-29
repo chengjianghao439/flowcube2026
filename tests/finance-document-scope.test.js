@@ -44,7 +44,7 @@ function fixture({ lines = [1, 2], header = 1, replay = false, status = 1, missi
       if (/SELECT[\s\S]*FROM refund_orders/.test(sql)) return /status IN \(1, 2\)/.test(sql) ? [[]] : [[refund]]
       if (/^\s*SELECT\b/.test(sql) && /FROM sale_credit_overrides/.test(sql)) return sql.includes('status IN') ? [[]] : [[credit]]
       if (/FROM reconciliation_statement_items/.test(sql)) return [[]]
-      if (/FROM payment_records/.test(sql)) return [[{ id: 41, payment_record_id: 41, order_no: 'SO11', total_amount:100, paid_amount:paid, balance:100-paid }]]
+      if (/FROM payment_records/.test(sql)) return [[{ id: 41, payment_record_id: 41, type: 2, order_id: 11, order_no: 'SO11', total_amount:100, paid_amount:paid, balance:100-paid }]]
       if (/^SELECT id FROM finance_period_backfills WHERE company_id=1 AND biz_type='refund' AND biz_id=\? AND status IN \(0,1\) LIMIT 1$/.test(sql)) {
         assert.deepEqual(copy(params), [21])
         return [[]]
@@ -65,6 +65,8 @@ function fixture({ lines = [1, 2], header = 1, replay = false, status = 1, missi
     return { from: [current], to: action === 'execute' ? 3 : 2 }
   } }
   const refundSvc = load('modules/refunds/refund-orders.service.js', {
+    '../payments/party-identity': require('../backend/src/modules/payments/party-identity'),
+    '../payments/payment-balances': require('../backend/src/modules/payments/payment-balances'),
     '../../config/db': { pool }, '../../utils/AppError': AppError,
     '../../utils/backendTime': { beijingTodayYmd: () => '2026-10-13' }, '../../utils/codeGenerator': { async generateDailyCode() { events.push('number'); return 'RF21' } },
     '../../utils/statusTransition': statusTransition, '../../constants/documentStatusRules': rules, '../../utils/requestContext': { getRequestId: () => null },
@@ -120,6 +122,17 @@ test('退款成功原键先核当前全SO范围，终态原键仍可回原结果
   await assert.rejects(revoked.refundSvc.execute(21, actor, [1], 'original-key'), denied)
   assert.ok(!revoked.events.includes('request')); noBusinessWrite(revoked)
 })
+test('退款创建同时提供原单编号和单号时不能静默忽略冲突，权限检查在来源提示之前', async () => {
+  const input = { saleOrderId: 11, saleOrderNo: 'SO12', amount: 1, accountId: 1 }
+  const scoped = fixture()
+  await assert.rejects(scoped.refundSvc.create(input, actor, [1]), denied)
+  noBusinessWrite(scoped)
+  const full = fixture()
+  await assert.rejects(full.refundSvc.create(input, actor, [1, 2]), { statusCode: 409, code: 'REFUND_SOURCE_MISMATCH' })
+  noBusinessWrite(full)
+  assert.equal((await full.refundSvc.create({ ...input, saleOrderNo: 'SO11' }, actor, [1, 2])).id, 21)
+})
+
 test('退款金额上限保留，scope授权不能放开财务闸门', async () => {
   const amount = fixture({ lines: [1], paid: 5 })
   await assert.rejects(amount.refundSvc.create({ saleOrderId: 11, amount: 10, accountId: 1 }, actor, [1]), e => e.code === 'REFUND_EXCEED_PAID')
