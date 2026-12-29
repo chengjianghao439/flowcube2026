@@ -151,19 +151,20 @@ export function queryRecordOwned(record: KitQueryRecord) {
     (apiClient.defaults.baseURL ?? '/api') === record.baseURL
   )
 }
-export function listOwnedPdaKitQueries(): KitQueryRecord[] {
+export function readOwnedPdaKitQueries() {
   try {
-    return readAll().filter(
+    const records = readAll().filter(
       (r) =>
         r.resourceType === 'warehouse_task' &&
         (r.kind === 'cancel-return-row' || r.kind === 'cancel-return-box') &&
         queryRecordOwned(r),
     )
+    return { records, error: false }
   } catch {
-    return []
+    return { records: [] as KitQueryRecord[], error: true }
   }
 }
-function notifyKitQueryChange() {
+export function notifyKitQueryChange() {
   if (typeof window !== 'undefined') {
     try { window.dispatchEvent(new Event('flowcube:kit-query-change')) } catch { /* ignore */ }
   }

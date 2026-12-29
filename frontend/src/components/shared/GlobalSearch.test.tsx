@@ -172,3 +172,15 @@ test('弹窗输入及输入法组词期间，搜索快捷键不抢焦点，正�
     expect(document.activeElement).toBe(field)
   } finally { dialog.remove() }
 })
+
+test('搜索失败可直接重试同一关键词，成功后旧提示消失', async () => {
+  vi.mocked(searchGlobalApi).mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce(page([result('SL-复验')]) as never)
+  await type('SL-复验')
+  const retry = document.querySelector<HTMLElement>('[cmdk-item][data-value="retry"]')
+  expect(retry).toBeTruthy()
+  await act(async () => { retry!.click(); await vi.advanceTimersByTimeAsync(310) })
+  expect(searchGlobalApi).toHaveBeenCalledTimes(2)
+  expect(searchGlobalApi).toHaveBeenLastCalledWith('SL-复验', { signal: expect.any(AbortSignal) })
+  expect(document.querySelector('[role=alert]')).toBeNull()
+  expect(document.querySelector('[cmdk-list]')?.textContent).toContain('SL-复验')
+})

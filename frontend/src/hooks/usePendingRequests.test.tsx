@@ -198,3 +198,28 @@ test('传输不确定保留未确认记录；400/409 仍按失败处理', async 
     await act(async () => r?.unmount())
   }
 })
+
+test('空列表读失败可以重新读取，已有内存回执不因重读被覆盖', () => {
+  const read = vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => { throw new Error('read denied') })
+  mount()
+  expect(values[0].storageError).toBeTruthy()
+  read.mockRestore()
+  act(() => values[0].refreshEmptyRead())
+  expect(values[1].storageError).toBeFalsy()
+  const write = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new Error('quota') })
+  act(() => { values[0].addPending(record('local')) })
+  write.mockRestore()
+  act(() => values[0].refreshEmptyRead())
+  expect(values[1].records.map(r => r.action)).toEqual(['local'])
+})
+
+test('空列表首次读正常后发生存储异常，手动刷新应发现并可恢复', () => {
+  mount()
+  expect(values[0].storageError).toBeFalsy()
+  const read = vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => { throw new Error('read denied') })
+  act(() => values[0].refreshEmptyRead())
+  expect(values[1].storageError).toBeTruthy()
+  read.mockRestore()
+  act(() => values[0].refreshEmptyRead())
+  expect(values[1].storageError).toBeFalsy()
+})

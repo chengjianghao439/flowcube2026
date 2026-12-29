@@ -246,7 +246,7 @@ export default function PdaSaleReturnPutawayPage() {
         subtitle={task.taskNo}
         progress={totals.qualified > 0 ? { current: totals.putaway, total: totals.qualified, label: '上架进度' } : undefined}
         onBack={() => nav('/pda/sale-return')}
-        right={<PdaRefreshButton loading={isFetching} onRefresh={() => { void refetch() }} />}
+        right={<PdaRefreshButton loading={isFetching} onRefresh={() => refetch()} />}
       />
       <PdaFlash flash={flash} />
 

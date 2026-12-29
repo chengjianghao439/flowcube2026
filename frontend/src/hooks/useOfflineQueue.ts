@@ -8,7 +8,7 @@
 import { usePendingRequests } from './usePendingRequests'
 
 export function useOfflineQueue() {
-  const { records, removePending, pendingCount } = usePendingRequests()
+  const { records, removePending, pendingCount, storageError } = usePendingRequests()
 
   return {
     queue: records,
@@ -18,6 +18,7 @@ export function useOfflineQueue() {
     remove: removePending,
     flush: async () => {},
     pendingCount,
+    storageError,
     failedCount: 0,
   }
 }

@@ -7,6 +7,8 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { ChevronLeft, RefreshCw } from 'lucide-react'
 import { Button } from '@/components/ui/button'
+import { progressPercent } from '@/lib/progressPercent'
+import { toast } from '@/lib/toast'
 import { qty } from '@/lib/format'
 
 interface ProgressProps {
@@ -38,9 +40,7 @@ export default function PdaHeader({
   right,
   progress,
 }: PdaHeaderProps) {
-  const pct = progress
-    ? Math.min(100, progress.total > 0 ? Math.round((progress.current / progress.total) * 100) : 0)
-    : 0
+  const pct = progress ? progressPercent(progress.current, progress.total) : 0
   const hasArrowPrefix = /^←\s*/.test(backLabel)
   const displayBackText = backLabel.replace(/^←\s*/, '')
 
@@ -111,7 +111,7 @@ export default function PdaHeader({
   )
 }
 
-/** 刷新按钮快捷帮助器（常用 right 插槽，支持受控 loading 或点击瞬时旋转反馈） */
+/** 刷新按钮快捷帮助器（常用 right 插槽，受控加载或本次刷新未结束时防止重复请求） */
 export function PdaRefreshButton({
   onRefresh,
   loading = false,
@@ -119,35 +119,26 @@ export function PdaRefreshButton({
   onRefresh: () => void | Promise<unknown>
   loading?: boolean
 }) {
-  const [bursting, setBursting] = useState(false)
-  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
-  const mountedRef = useRef(true)
-
+  const [pending, setPending] = useState(false)
+  const inFlight = useRef(false)
+  const mounted = useRef(true)
   useEffect(() => {
-    mountedRef.current = true
-    return () => {
-      mountedRef.current = false
-      if (timerRef.current) clearTimeout(timerRef.current)
-    }
+    mounted.current = true
+    return () => { mounted.current = false }
   }, [])
 
-  const spinning = loading || bursting
-
-  const handleClick = () => {
-    if (timerRef.current) clearTimeout(timerRef.current)
-    setBursting(true)
-    const result = onRefresh()
-    if (result && typeof (result as Promise<unknown>).finally === 'function') {
-      void (result as Promise<unknown>).finally(() => {
-        if (!mountedRef.current) return
-        timerRef.current = setTimeout(() => {
-          if (mountedRef.current) setBursting(false)
-        }, 180)
-      })
-    } else {
-      timerRef.current = setTimeout(() => {
-        if (mountedRef.current) setBursting(false)
-      }, 360)
+  const spinning = loading || pending
+  const handleClick = async () => {
+    if (loading || inFlight.current) return
+    inFlight.current = true
+    setPending(true)
+    try {
+      await onRefresh()
+    } catch {
+      if (mounted.current) toast.error('刷新失败，请检查网络后重试')
+    } finally {
+      inFlight.current = false
+      if (mounted.current) setPending(false)
     }
   }
 
@@ -156,6 +147,8 @@ export function PdaRefreshButton({
       type="button"
       variant="outline"
       size="lg"
+      aria-label="刷新"
+      disabled={spinning}
       aria-busy={spinning}
       className="min-h-11 min-w-11 gap-1.5 px-2.5"
       onClick={handleClick}
@@ -164,7 +157,7 @@ export function PdaRefreshButton({
         aria-hidden="true"
         className={`h-3.5 w-3.5 shrink-0 ${spinning ? 'motion-safe:animate-spin' : ''}`}
       />
-      <span>刷新</span>
+      <span>{spinning ? '刷新中' : '刷新'}</span>
     </Button>
   )
 }

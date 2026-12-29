@@ -1,3 +1,4 @@
+import { progressPercent } from '@/lib/progressPercent'
 import { useState, useCallback, useLayoutEffect, useRef } from 'react'
 import { useParams, useNavigate } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
@@ -524,7 +525,7 @@ function SaleReturnReceive({ taskId }: { taskId: number }) {
         subtitle={task.taskNo}
         backLabel={step !== 'select' ? '← 重选商品' : '← 返回'}
         onBack={handleBack}
-        right={<PdaRefreshButton loading={isFetching} onRefresh={() => { void refetch() }} />}
+        right={<PdaRefreshButton loading={isFetching} onRefresh={() => refetch()} />}
       />
       <PdaFlash flash={flash} />
 
@@ -565,7 +566,7 @@ function SaleReturnReceive({ taskId }: { taskId: number }) {
               const doneTotal = isCheckPhase ? p.totalChecked : p.totalReceived
               const rem = Math.max(0, roundQuantity(targetTotal - doneTotal))
               const done = rem <= 0
-              const pct = targetTotal > 0 ? Math.min(100, Math.round((doneTotal / targetTotal) * 100)) : 0
+              const pct = progressPercent(doneTotal, targetTotal)
               return (
                 <PdaCard
                   key={p.productId}

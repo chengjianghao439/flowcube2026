@@ -1,3 +1,4 @@
+import { RecoveryListButton } from '@/components/shared/RecoveryListButton'
 import { useContext, useId, useRef, useState } from 'react';
 import { OrderFieldError } from '@/components/shared/OrderFieldError';
 import { focusOrderEntryField } from '@/lib/orderEntryNavigation';
@@ -184,6 +185,6 @@ export default function SupplierRefundCreatePage() {
     const tab = useContext(TabPathContext), location = useLocation(), path = tab || location.pathname + location.search, params = new URLSearchParams(path.split('?')[1] || ''), values = params.getAll('purchaseReturnId');
     const id = values.length === 1 && /^[1-9]\d*$/.test(values[0]) && Number.isSafeInteger(Number(values[0])) ? Number(values[0]) : null;
     if (path.split('?')[0] !== '/supplier-refunds/new' || !id)
-        return <div className="desktop-document-form flex flex-col gap-3"><ActionBar title="供应商退款" description={<span role="alert">退款来源定位无效或缺少完整原单查看权限，请从准确采购退货草稿打开；原输入保留。</span>} /></div>;
+        return <div className="desktop-document-form flex flex-col gap-3"><ActionBar title="供应商退款" rightActions={<RecoveryListButton path="/supplier-refunds" />} description={<span role="alert">退款来源定位无效或缺少完整原单查看权限，请从准确采购退货草稿打开；原输入保留。</span>} /></div>;
     return <CreateRefundDraft key={buildWorkspaceTabRegistrationFromPath(path).key} purchaseReturnId={id} identity={buildWorkspaceTabRegistrationFromPath(path).key}/>;
 }

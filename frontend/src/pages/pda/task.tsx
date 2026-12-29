@@ -1,3 +1,4 @@
+import { progressPercent } from '@/lib/progressPercent'
 import { roundQuantity } from '@/lib/qtyStep'
 import { qty as formatQty } from '@/lib/format'
 import PdaProductIdentity from '@/components/pda/PdaProductIdentity'
@@ -84,7 +85,7 @@ function ProductCard({ item, pickedLogs, onReportShortage, onNavigate, scanning,
   canPick?: boolean
 }) {
   const done = item.remaining <= 0
-  const pct  = item.requiredQty > 0 ? Math.min(100, Math.round(item.pickedQty / item.requiredQty * 100)) : 0
+  const pct  = progressPercent(item.pickedQty, item.requiredQty)
 
   return (
     <PdaCard done={done}>

@@ -1,3 +1,4 @@
+import { progressPercent } from '@/lib/progressPercent'
 import { TableScrollArea } from '@/components/shared/TableScrollArea'
 import { OrderEntryUnitSelect } from '@/components/shared/OrderEntryUnitSelect'
 import { getWorkspaceListPath } from '@/lib/workspaceListNavigation'
@@ -1124,8 +1125,8 @@ function DetailView({ purchaseId, closeTab, tabPath }: { purchaseId: number; clo
             const ordered = order.totalOrderedQty ?? 0
             const received = order.totalReceivedQty ?? 0
             const pct = sameUnit && ordered > 0
-              ? Math.min(100, Math.round(received / ordered * 100))
-              : Math.min(100, Math.round(doneLines / totalLines * 100))
+              ? progressPercent(received, ordered)
+              : progressPercent(doneLines, totalLines)
             const fullyReceived = doneLines >= totalLines
             return (
               <OrderFact label="收货进度">

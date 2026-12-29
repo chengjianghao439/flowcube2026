@@ -2,6 +2,7 @@
  * 批次效率报表
  * 路由：/reports/wave-performance
  */
+import { progressPercent } from '@/lib/progressPercent'
 import { useState } from 'react'
 import { Layers, CheckCircle2, Clock4, Boxes, PackageOpen } from 'lucide-react'
 import { getWavePerformanceApi } from '@/api/reports'
@@ -178,7 +179,7 @@ export default function WavePerformancePage() {
           icon={CheckCircle2}
           label="已完成批次"
           value={data?.summary.completedWaves ?? '—'}
-          hint={data ? `完成率 ${data.summary.totalWaves > 0 ? Math.round(data.summary.completedWaves / data.summary.totalWaves * 100) : 0}%` : undefined}
+          hint={data ? `完成率 ${progressPercent(data.summary.completedWaves, data.summary.totalWaves)}%` : undefined}
           tone="success"
         />
         <StatTile

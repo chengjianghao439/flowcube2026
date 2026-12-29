@@ -1,5 +1,8 @@
 .fc-query-chip {
   display:inline-flex;
+  max-width:100%;
+  min-width:0;
+  white-space:normal;
   align-items:center;
   gap:.25rem;
   padding:.25rem .625rem;

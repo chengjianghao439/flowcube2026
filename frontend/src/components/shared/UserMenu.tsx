@@ -173,10 +173,7 @@ export default function UserMenu() {
     refetch: refetchLatestUpdate,
   } = useQuery({
     queryKey: ['app-update-latest'],
-    queryFn: async () => {
-      const res = await getAppUpdateLatestApi()
-      return res?.version ? res : null
-    },
+    queryFn: getAppUpdateLatestApi,
     enabled: versionOpen,
     staleTime: 1000 * 60 * 5,
     retry: 1,
@@ -185,7 +182,7 @@ export default function UserMenu() {
     ? desktopRuntime.version
     : CURRENT_ERP_WEB_VERSION
   const latestVersion = latestUpdate?.version ?? null
-  const hasNewerVersion = latestVersion != null && isRemoteNewer(currentVersion, latestVersion)
+  const hasNewerVersion = !updateError && latestVersion != null && isRemoteNewer(currentVersion, latestVersion)
   const canOpenDesktopUpdater = Boolean(desktopRuntime?.packaged && desktop?.triggerUpdateCheck)
 
   async function handleCheckVersionUpdate() {
@@ -202,10 +199,10 @@ export default function UserMenu() {
       } else if (fresh) {
         toast.success(`已是最新版本 v${normalizeVersion(currentVersion)}`)
       } else {
-        toast.warning('暂无法获取最新版本，请稍后重试')
+        toast.warning('此服务器暂无发布版本')
       }
     } catch {
-      toast.error('检查更新失败，请检查网络连接')
+      toast.error('无法读取版本信息，请稍后重试')
     } finally {
       setCheckingUpdate(false)
     }
@@ -883,7 +880,7 @@ export default function UserMenu() {
               <div>
                 <dt className="text-xs text-muted-foreground">最新版本</dt>
                 <dd className="mt-1 text-lg font-semibold tabular-nums">
-                  {updateLoading ? '加载中…' : updateError || !latestVersion ? '暂无法获取' : `v${normalizeVersion(latestVersion)}`}
+                  {updateLoading ? '加载中…' : updateError ? '暂无法获取' : !latestVersion ? '暂无发布版本' : `v${normalizeVersion(latestVersion)}`}
                 </dd>
               </div>
             </dl>
@@ -897,7 +894,7 @@ export default function UserMenu() {
             <div className="space-y-1.5">
               <h4 className="text-xs font-medium text-muted-foreground">更新说明</h4>
               <div className="max-h-48 overflow-y-auto whitespace-pre-wrap break-words rounded-lg border border-border bg-card p-3 text-xs leading-6 text-foreground">
-                {updateLoading ? '正在加载更新内容…' : updateError || !latestUpdate?.notes?.trim() ? '暂无更新说明或获取失败，可点击检查更新重试。' : latestUpdate.notes.trim()}
+                {updateLoading ? '正在加载更新内容…' : updateError ? '读取失败，可点击检查更新重试。' : !latestVersion ? '服务器发布后将在这里显示更新内容。' : latestUpdate?.notes?.trim() || '本次发布未提供更新说明。'}
               </div>
             </div>
           </div>

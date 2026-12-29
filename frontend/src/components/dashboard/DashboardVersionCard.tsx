@@ -30,11 +30,7 @@ export default function DashboardVersionCard() {
 
   const { data, isLoading, isError, refetch } = useQuery({
     queryKey: ['app-update-latest'],
-    queryFn: async () => {
-      const res = await getAppUpdateLatestApi()
-      if (!res?.version) return null
-      return res
-    },
+    queryFn: getAppUpdateLatestApi,
     staleTime: 1000 * 60 * 5,
     retry: 1,
   })
@@ -54,10 +50,10 @@ export default function DashboardVersionCard() {
       } else if (freshVer) {
         toast.success(`已是最新版本 v${normalizeVersion(currentDisplay)}`)
       } else {
-        toast.warning('暂无法获取最新版本，请稍后重试')
+        toast.warning('此服务器暂无发布版本')
       }
     } catch {
-      toast.error('检查更新失败，请检查网络连接')
+      toast.error('无法读取版本信息，请稍后重试')
     } finally {
       setChecking(false)
     }
@@ -70,7 +66,7 @@ export default function DashboardVersionCard() {
       ? desktopRuntime.version
       : CURRENT_ERP_WEB_VERSION
   const showNewAvailable =
-    latestVer != null && isRemoteNewer(currentDisplay, latestVer)
+    !isError && latestVer != null && isRemoteNewer(currentDisplay, latestVer)
 
   const showDesktopUpdateButton = Boolean(desktopRuntime?.packaged && desktop?.triggerUpdateCheck)
 
@@ -84,7 +80,7 @@ export default function DashboardVersionCard() {
         <p className="text-xs text-muted-foreground">与服务器发布信息同步</p>
         <dl className="grid grid-cols-2 gap-4 border-b border-border pb-4">
           <div><dt className="text-xs text-muted-foreground">当前版本</dt><dd className="mt-1 text-xl font-semibold tabular-nums">v{normalizeVersion(currentDisplay)}</dd></div>
-          <div><dt className="text-xs text-muted-foreground">最新版本</dt><dd className="mt-1 text-xl font-semibold tabular-nums">{isLoading ? '加载中…' : isError || !latestVer ? '暂无法获取' : `v${normalizeVersion(latestVer)}`}</dd></div>
+          <div><dt className="text-xs text-muted-foreground">最新版本</dt><dd className="mt-1 text-xl font-semibold tabular-nums">{isLoading ? '加载中…' : isError ? '暂无法获取' : !latestVer ? '暂无发布版本' : `v${normalizeVersion(latestVer)}`}</dd></div>
         </dl>
         {showNewAvailable && <div className="flex flex-wrap items-center gap-2">
           <Badge variant="outline" className={cn('gap-1 text-xs font-medium', STATUS_TONE_CLASS.warning)}><BellRing className="h-3 w-3" />有新版本可用</Badge>
@@ -92,7 +88,7 @@ export default function DashboardVersionCard() {
         </div>}
         <div>
           <h3 className="mb-2 text-xs font-medium text-muted-foreground">更新内容</h3>
-          <div className="whitespace-pre-wrap break-words text-xs leading-6 text-foreground">{isLoading ? '正在加载更新内容…' : isError || !notes ? '暂无说明或获取失败，可点击检查更新重试。' : notes}</div>
+          <div className="whitespace-pre-wrap break-words text-xs leading-6 text-foreground">{isLoading ? '正在加载更新内容…' : isError ? '读取失败，可点击检查更新重试。' : !latestVer ? '服务器发布后将在这里显示更新内容。' : notes || '本次发布未提供更新说明。'}</div>
         </div>
       </div>
     </WidgetShell>

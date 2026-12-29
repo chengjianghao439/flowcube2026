@@ -3,6 +3,7 @@ import { act, useEffect } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { MemoryRouter, useLocation } from 'react-router-dom'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
+import { getByRole } from '@testing-library/dom'
 import { WorkspaceTabs } from './WorkspaceTabs'
 import { useAuthStore } from '@/store/authStore'
 import { PERMISSIONS } from '@/lib/permission-codes'
@@ -212,4 +213,29 @@ test('无仪表盘权限时，关闭全部标签回到首个可用业务页', as
   await key(namedButton('标签操作'), 'ArrowDown')
   await click(namedButton('关闭全部标签'))
   expect(location()).toBe('/sale')
+})
+
+test('长标签栏按名称定位末尾未保存单据，回车跳转保持查询和草稿', async () => {
+  const extra = Array.from({ length: 12 }, (_, i) => ({
+    key: '/sale/' + (i + 1), path: '/sale/' + (i + 1) + '?focus=lines', title: 'SL-00' + (i + 1), closable: true,
+  }))
+  useWorkspaceStore.setState(s => ({ tabs: [...s.tabs, ...extra] }))
+  useDirtyGuardStore.setState({ dirtyTabs: { '/sale/12': new Set(['主表']) } })
+  await render()
+  await click(namedButton('切换已打开页面'))
+  await settle()
+  const input = document.querySelector<HTMLInputElement>('input[aria-label="查找已打开页面"]')!
+  expect(getByRole(document.body, 'combobox', { name: '查找已打开页面' })).toBe(input)
+  expect(document.activeElement).toBe(input)
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, 'sl-0012')
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  const rows = document.querySelectorAll('[role=option]')
+  expect(rows.length).toBe(1)
+  expect(rows[0].textContent).toContain('未保存')
+  await key(input, 'Enter')
+  expect(location()).toBe('/sale/12?focus=lines')
+  expect(useDirtyGuardStore.getState().dirtyTabs['/sale/12']?.size).toBe(1)
+  expect(useDirtyGuardStore.getState().pendingConfirm).toBeNull()
 })

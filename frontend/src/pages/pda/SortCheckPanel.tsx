@@ -5,6 +5,7 @@
  * - 全部商品条码核对完成后，后端自动将任务从「待复核(4)」推进至「待打包(5)」，方可装箱打包。
  * - 列表支持按分拣格/订单点击进入，也支持直接扫分拣格条码快速锁定对应待复核订单。
  */
+import { progressPercent } from '@/lib/progressPercent'
 import { useCallback, useMemo, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
@@ -310,8 +311,8 @@ export default function SortCheckPanel({
   const totalReq = items.reduce((sum, i) => sum + Number(i.requiredQty || 0), 0)
   const totalChecked = items.reduce((sum, i) => sum + Number(i.checkedQty || 0), 0)
   const checkPct = hasBarcodeList
-    ? (totalCount > 0 ? Math.min(100, Math.round((confirmedCount / totalCount) * 100)) : 0)
-    : (totalReq > 0 ? Math.min(100, Math.round((totalChecked / totalReq) * 100)) : 0)
+    ? progressPercent(confirmedCount, totalCount)
+    : progressPercent(totalChecked, totalReq)
 
   // ── 复核全部完成视图 ───────────────────────────────────────────────────────
   if (doneTask && doneTask.id === selectedTaskId) {
@@ -380,7 +381,7 @@ export default function SortCheckPanel({
                   const totalReq = roundQuantity(t.totalRequired ?? 0)
                   const totalChecked = roundQuantity(t.totalChecked ?? 0)
                   const remaining = Math.max(0, roundQuantity(totalReq - totalChecked))
-                  const pct = totalReq > 0 ? Math.min(100, Math.round((totalChecked / totalReq) * 100)) : 0
+                  const pct = progressPercent(totalChecked, totalReq)
                   const itemCount = t.itemCount ?? 0
                   return (
                     <PdaTaskListCard

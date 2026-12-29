@@ -178,3 +178,17 @@ test('打开时选中已有文本，中文选字与长按回车不会触发子�
   }
   expect(submit).toHaveBeenCalledTimes(1)
 })
+
+test('鼠标重置后能直接重新输入，跳过日期和只读条件，不发查询', () => {
+  const apply = vi.fn()
+  draw(<QueryDialog open dialogId="reset-focus" title="查询" onReset={vi.fn()} onApply={apply} onClose={vi.fn()}>
+    <input readOnly /><DatePicker aria-label="开始日期" value="" onChange={vi.fn()} />
+    <input aria-label="单号" defaultValue="示例" />
+  </QueryDialog>)
+  const reset = getByRole(document.body, 'button', { name: '重置' })
+  act(() => { reset.focus(); reset.click() })
+  const field = getByRole(document.body, 'textbox', { name: '单号' }) as HTMLInputElement
+  expect(document.activeElement).toBe(field)
+  expect(field.selectionEnd).toBe(field.value.length)
+  expect(apply).not.toHaveBeenCalled()
+})

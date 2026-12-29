@@ -4,6 +4,7 @@
  * - /pda/putaway/:id：扫库存条码 → 扫库位条码或输入库位编码 → 调用 POST /inbound-tasks/:id/putaway，
  *   并展示当前收货单的待上架容器清单与进度。
  */
+import { progressPercent } from '@/lib/progressPercent'
 import { ArrowUpFromLine, CircleCheck, Hourglass, MapPin } from 'lucide-react'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom'
@@ -123,7 +124,7 @@ function PutawaySelectStep() {
             const waiting = t.putawaySummary?.waitingContainers ?? 0
             const stored = t.putawaySummary?.storedContainers ?? 0
             const totalBoxes = waiting + stored
-            const pct = totalBoxes > 0 ? Math.min(100, Math.round((stored / totalBoxes) * 100)) : 0
+            const pct = progressPercent(stored, totalBoxes)
             const lineCount = t.lineCount ?? t.items?.length ?? 0
             return (
               <PdaTaskListCard

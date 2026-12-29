@@ -8,6 +8,7 @@
  * 3. 移后复核：搬到位后再把商品条码和全部库存条码复扫一遍，扫齐后自动批量提交移库。
  *    仅调整库位，不改变库存数量；权限由 INVENTORY_CONTAINER_MOVE 与后端仓库范围守卫。
  */
+import { progressPercent } from '@/lib/progressPercent'
 import { ArrowRight, CircleCheck, MapPin, Package, Trash2 } from 'lucide-react'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
@@ -195,7 +196,7 @@ export default function PdaMovePage() {
   const allAfterVerified = Boolean(
     step === 'after' && product && targetLocation && afterProductVerified && containers.length > 0 && afterVerifiedIds.size === containers.length,
   )
-  const afterPct = afterTotalCount > 0 ? Math.round((afterDoneCount / afterTotalCount) * 100) : 0
+  const afterPct = progressPercent(afterDoneCount, afterTotalCount)
 
   const resetAll = useCallback(() => {
     setStep('before')

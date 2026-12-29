@@ -7,15 +7,15 @@ import { PERMISSIONS } from '@/lib/permission-codes'
 import type { NotificationEntry } from '@/lib/notifications'
 import NotificationBell from './NotificationBell'
 
-const state = vi.hoisted(() => ({ items: [] as NotificationEntry[], permissions: null as Set<string> | null }))
+const state = vi.hoisted(() => ({ isError: false, isFetching: false, refetch: vi.fn(), items: [] as NotificationEntry[], permissions: null as Set<string> | null }))
 vi.mock('@/api/notifications', () => ({ getNotificationsApi: vi.fn() }))
-vi.mock('@tanstack/react-query', () => ({ useQuery: () => ({ data: { items: state.items } }) }))
+vi.mock('@tanstack/react-query', () => ({ useQuery: () => ({ ...state, data: { items: state.items } }) }))
 vi.mock('@/hooks/usePermission', () => ({ usePermission: () => ({ can: (permission: string | readonly string[]) => state.permissions === null || (typeof permission === 'string' ? state.permissions.has(permission) : permission.some(code => state.permissions?.has(code))) }) }))
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
 const container = document.createElement('div')
 document.body.append(container)
 const root = createRoot(container)
-afterEach(() => { act(() => { root.render(null) }); state.items = []; state.permissions = null; vi.useRealTimers() })
+afterEach(() => { act(() => { root.render(null) }); state.items = []; state.isError = false; state.isFetching = false; state.refetch.mockClear(); state.permissions = null; vi.useRealTimers() })
 
 describe('通知中心键盘退出', () => {
   it('Escape 关闭通知并将焦点还给入口', () => {
@@ -60,4 +60,22 @@ it('长通知列表可取得键盘焦点并与刷新页脚独立', () => {
   expect(list?.textContent).not.toContain('每分钟自动刷新')
   list?.focus()
   expect(document.activeElement).toBe(list)
+})
+
+it('通知刷新失败时保留可查看的旧事项、标明过期且可重试', () => {
+  state.isError = true
+  state.items = [{ path: '/payments/payable', category: 'finance', type: 'danger', icon: '', text: '逾期应付' }]
+  act(() => root.render(<MemoryRouter><NotificationBell /></MemoryRouter>))
+  const trigger = container.querySelector('button')!
+  expect(trigger.getAttribute('aria-label')).toContain('未更新')
+  act(() => trigger.click())
+  const dialog = document.querySelector('[role=dialog]')!
+  expect(dialog.textContent).toContain('逾期应付')
+  const alert = dialog.querySelector('[role=alert]')!
+  expect(alert.textContent).toContain('上次')
+  act(() => alert.querySelector('button')!.click())
+  expect(state.refetch).toHaveBeenCalledOnce()
+  state.isFetching = true
+  act(() => root.render(<MemoryRouter><NotificationBell /></MemoryRouter>))
+  expect(alert.querySelector('button')!.disabled).toBe(true)
 })

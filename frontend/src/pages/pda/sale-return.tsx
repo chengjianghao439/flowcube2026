@@ -1,3 +1,4 @@
+import { progressPercent } from '@/lib/progressPercent'
 import { ArrowDownToLine } from 'lucide-react'
 import { useNavigate } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
@@ -28,7 +29,7 @@ function deriveReturnProgress(task: ReturnTask) {
 
   if (task.status === 4) {
     const remaining = Math.max(0, roundQuantity(qualified - putaway))
-    const pct = qualified > 0 ? Math.min(100, Math.round((putaway / qualified) * 100)) : 0
+    const pct = progressPercent(putaway, qualified)
     return {
       summary: `已上架 ${formatQty(putaway)} / 合格 ${formatQty(qualified)}`,
       trailing: remaining > 0 ? `待上 ${formatQty(remaining)}` : '待收口',
@@ -38,7 +39,7 @@ function deriveReturnProgress(task: ReturnTask) {
   }
   if (task.status === 3) {
     const remaining = Math.max(0, roundQuantity(received - checked))
-    const pct = received > 0 ? Math.min(100, Math.round((checked / received) * 100)) : 0
+    const pct = progressPercent(checked, received)
     return {
       summary: `已收 ${formatQty(received)} · 合格 ${formatQty(qualified)}${rejected > 0 ? ` · 不合格 ${formatQty(rejected)}` : ''}`,
       trailing: `待检 ${formatQty(remaining)}`,
@@ -47,7 +48,7 @@ function deriveReturnProgress(task: ReturnTask) {
     }
   }
   const remaining = Math.max(0, roundQuantity(expected - received))
-  const pct = expected > 0 ? Math.min(100, Math.round((received / expected) * 100)) : 0
+  const pct = progressPercent(received, expected)
   return {
     summary: `已收 ${formatQty(received)} / 应退 ${formatQty(expected)}`,
     trailing: `待收 ${formatQty(remaining)}`,

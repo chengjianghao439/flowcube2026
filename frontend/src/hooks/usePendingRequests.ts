@@ -239,5 +239,12 @@ export function usePendingRequests() {
       return true
     } catch { return false }
   }, [endpointRevision, generation, userId])
-  return { records: currentRecords, addPending, claimPending, removePending, discardUnclaimed, discardLegacyStockcheck, clearAll, pendingCount: currentRecords.length, storageError: activeStorageError, isPendingCurrent }
+  const refreshEmptyRead = () => {
+    // 持久化失败时可能仅内存有回执，不以磁盘内容覆盖任何已知记录。
+    if (records.length || useAuthStore.getState().sessionGeneration !== generation
+      || getApiClientBaseRevision() !== endpointRevision) return
+    loaded = false
+    emit()
+  }
+  return { records: currentRecords, refreshEmptyRead, addPending, claimPending, removePending, discardUnclaimed, discardLegacyStockcheck, clearAll, pendingCount: currentRecords.length, storageError: activeStorageError, isPendingCurrent }
 }

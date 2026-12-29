@@ -861,7 +861,7 @@ export default function PdaPickingSkuPage() {
           total: detail.totalRequired,
           label: '本商品拣货进度',
         } : undefined}
-        right={<PdaRefreshButton loading={isFetching} onRefresh={() => { void refetch() }} />}
+        right={<PdaRefreshButton loading={isFetching} onRefresh={() => refetch()} />}
       />
       <PdaFlash flash={shortage.flash} />
 

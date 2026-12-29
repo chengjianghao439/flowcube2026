@@ -14,6 +14,7 @@
 import { useState, useRef, useEffect, useId } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
 import { X, ChevronDown } from 'lucide-react'
+import { WorkspaceSwitcher } from './WorkspaceSwitcher'
 import { cn } from '@/lib/utils'
 import { getWorkspaceListPath } from '@/lib/workspaceListNavigation'
 import { resolveErpLoginDestination } from '@/router/erpLoginDestination'
@@ -325,6 +326,8 @@ export function WorkspaceTabs() {
         })}
       </div>
 
+      <WorkspaceSwitcher tabs={tabs} activeKey={activeKey}
+        isDirty={key => Boolean(dirtyTabs[key]?.size)} onSelect={handleTabClick} />
       {/* 操作下拉菜单 */}
       <div className="relative shrink-0" ref={menuRef}>
         <button

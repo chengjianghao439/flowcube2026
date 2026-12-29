@@ -4,6 +4,7 @@
  * 按「待拣货 → 待出库」分阶段展示未完成供应商退货任务，
  * 支持按供应商、退货单号、仓库与任务号筛选，并直接衔接扫码拣货（/pda/task/:id）与逐箱出库（/pda/ship/:id）。
  */
+import { progressPercent } from '@/lib/progressPercent'
 import { useMemo, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useInfiniteQuery } from '@tanstack/react-query'
@@ -190,9 +191,9 @@ export default function PdaPurchaseReturnPage() {
                 : `${task.itemCount} 种商品 · ${unitSummary}`)
               : `${task.itemCount} 种商品 · ${unitSummary}`
           const progressValue = isPicking
-            ? (task.totalRequired > 0 ? Math.min(100, Math.round((task.totalPicked / task.totalRequired) * 100)) : 0)
+            ? progressPercent(task.totalPicked, task.totalRequired)
             : isShipping && lockedCount > 0
-              ? Math.min(100, Math.round((verifiedCount / lockedCount) * 100))
+              ? progressPercent(verifiedCount, lockedCount)
               : 100
 
           return (

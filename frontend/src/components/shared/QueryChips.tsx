@@ -37,18 +37,18 @@ export function QueryChips({
           key={c.key}
           className="fc-query-chip"
         >
-          {c.text}
+          <span className="min-w-0 [overflow-wrap:anywhere]">{c.text}</span>
           <button
             type="button"
             onClick={c.onClear}
-            className="inline-flex size-4 items-center justify-center rounded-[4px] hover:bg-primary/10 hover:opacity-80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            className="inline-flex size-5 shrink-0 items-center justify-center rounded-[4px] hover:bg-primary/10 hover:opacity-80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             aria-label={c.clearAriaLabel ?? `移除「${c.text}」`}
           >
             <X className="h-3 w-3" aria-hidden="true" />
           </button>
         </span>
       ))}
-      {canClearAll && <Button size="sm" variant="ghost" onClick={onClearAll}>{clearLabel}</Button>}
+      {canClearAll && <Button type="button" size="sm" variant="ghost" onClick={onClearAll}>{clearLabel}</Button>}
     </div>
   )
 }

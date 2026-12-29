@@ -6,6 +6,7 @@
  * - 期初建账：扫库位码建标、打印贴标并逐一复扫确认；
  * - 全部核实并复扫后提交 ERP 确认差异（1/2 → 5 → 6），ERP 确认通过后再由本仓 PDA 单事务落账（6 → 3）。
  */
+import { progressPercent } from '@/lib/progressPercent'
 import { useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
@@ -455,7 +456,7 @@ export default function PdaStockInitPage() {
           title={batch.warehouseDeleted ? '期初核实记录' : '期初逐箱核实'}
           subtitle={activeItem.productName}
           onBack={() => { if (!busy) setActiveItem(null) }}
-          right={<PdaRefreshButton loading={query.isFetching} onRefresh={() => { void query.refetch() }} />}
+          right={<PdaRefreshButton loading={query.isFetching} onRefresh={() => query.refetch()} />}
         />
         <PdaFlash flash={flash} />
         {batch.warehouseDeleted && (
@@ -800,7 +801,7 @@ export default function PdaStockInitPage() {
           title={canProcess ? '期初核实' : '期初进度'}
           subtitle={batch.batchNo}
           onBack={() => { completeKeyRef.current = null; setSelectedBatchId(null) }}
-          right={<PdaRefreshButton loading={query.isFetching} onRefresh={() => { void query.refetch() }} />}
+          right={<PdaRefreshButton loading={query.isFetching} onRefresh={() => query.refetch()} />}
         />
         <PdaFlash flash={flash} />
         <div className="mx-auto w-full max-w-md flex-1 space-y-3 px-4 py-4">
@@ -912,7 +913,7 @@ export default function PdaStockInitPage() {
       <PdaHeader
         title={canExecute ? '期初核实' : '期初进度'}
         onBack={() => navigate('/pda')}
-        right={<PdaRefreshButton loading={query.isFetching} onRefresh={() => { void query.refetch() }} />}
+        right={<PdaRefreshButton loading={query.isFetching} onRefresh={() => query.refetch()} />}
       />
       <PdaFlash flash={flash} />
       <div className="max-w-md mx-auto px-4 py-4 pb-[max(1.5rem,var(--pda-padding-bottom,0px))] space-y-3">
@@ -936,7 +937,7 @@ export default function PdaStockInitPage() {
               : b.status === 6 ? '执行落账 →' : b.status === 5 ? '等待 ERP 确认 →' : '去核实 →'}
             progress={{
               summary: `已核 ${b.verifiedItemCount} / ${b.itemCount} 种商品`,
-              pct: b.itemCount > 0 ? Math.round((b.verifiedItemCount / b.itemCount) * 100) : 0,
+              pct: progressPercent(b.verifiedItemCount, b.itemCount),
               barTone: b.status === 6 || b.verifiedItemCount >= b.itemCount ? 'success' : 'primary',
             }}
             time={b.createdAt}

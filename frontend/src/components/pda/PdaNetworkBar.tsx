@@ -6,35 +6,27 @@
  *  - offline：顶部红色横幅「关键操作已阻断」
  *  - pending：黄色横幅「结果待确认」
  */
-import { useEffect, useState } from 'react'
+import { useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { ChevronRight } from 'lucide-react'
 import { recheckNetworkStatus, useNetworkStatus } from '@/hooks/useNetworkStatus'
 import { useOfflineQueue } from '@/hooks/useOfflineQueue'
 import { usePdaSplitRecovery } from '@/hooks/usePdaSplitRecovery'
 import { splitEndpoint } from '@/lib/pdaSplitRecovery'
-import { listOwnedPdaKitQueries } from '@/lib/kitOperationRecovery'
+import { useOwnedPdaKitQueries } from '@/hooks/useOwnedPdaKitQueries'
 
 export default function PdaNetworkBar() {
   const navigate = useNavigate()
   const status = useNetworkStatus()
-  const { pendingCount } = useOfflineQueue()
+  const { pendingCount, storageError } = useOfflineQueue()
   const splitRecovery = usePdaSplitRecovery({ active: false })
   const splitPendingCount = splitRecovery.records.filter(r => r.endpoint === splitEndpoint()).length
-  const [kitPendingCount, setKitPendingCount] = useState(() => listOwnedPdaKitQueries().length)
-  useEffect(() => {
-    const sync = () => setKitPendingCount(listOwnedPdaKitQueries().length)
-    window.addEventListener('flowcube:kit-query-change', sync)
-    window.addEventListener('storage', sync)
-    return () => {
-      window.removeEventListener('flowcube:kit-query-change', sync)
-      window.removeEventListener('storage', sync)
-    }
-  }, [])
-  const totalPending = pendingCount + splitPendingCount + kitPendingCount
+  const kit = useOwnedPdaKitQueries()
+  const totalPending = pendingCount + splitPendingCount + kit.records.length
+  const incomplete = Boolean(storageError || splitRecovery.error || kit.error)
   const [rechecking, setRechecking] = useState(false)
 
-  if (status === 'online' && totalPending === 0) return null
+  if (status === 'online' && totalPending === 0 && !incomplete) return null
 
   if (status === 'offline') {
     const handleRecheck = async () => {
@@ -68,7 +60,7 @@ export default function PdaNetworkBar() {
     )
   }
 
-  if (totalPending > 0) {
+  if (totalPending > 0 || incomplete) {
     return (
       <button
         type="button"
@@ -79,7 +71,7 @@ export default function PdaNetworkBar() {
         <span className="flex items-center gap-2 min-w-0">
           <span aria-hidden="true" className="h-3 w-3 rounded-full border-2 border-warning-ink border-t-transparent motion-safe:animate-spin shrink-0" />
           <span role="status" className="break-words">
-            有 <span className="tabular-nums">{totalPending}</span> 个操作待确认，点击查看并核对
+            {incomplete ? '待确认记录读取不完整，点击核对' : <>有 <span className="tabular-nums">{totalPending}</span> 个操作待确认，点击查看并核对</>}
           </span>
         </span>
         <ChevronRight aria-hidden="true" className="h-4 w-4 shrink-0" />
