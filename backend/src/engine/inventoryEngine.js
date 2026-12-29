@@ -119,7 +119,7 @@ async function assertOutboundPhysicalAvailable(conn, { productId,productName,war
     const msg = reservationRefType === 'purchase_return'
       ? `商品「${productName}」可用现货不足，无法完成采购退货出库`
       : `商品「${productName}」现货不足以履行本单预占，请等待采购上架后再出库`
-    throw new AppError(msg, 409)
+    throw new AppError(msg, 409, reservationRefType === 'sale_order' ? 'SALE_OUTBOUND_PHYSICAL_STOCK_INSUFFICIENT' : null)
   }
 
   return { projection, physicalAvailable }

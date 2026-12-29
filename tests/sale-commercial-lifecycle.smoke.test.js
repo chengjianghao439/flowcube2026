@@ -94,9 +94,16 @@ async function main() {
     ownPrint.code=ownPrinter.code
     await http('/printers/client-heartbeat',{hostname:ref},{headers:ownPrint.headers})
     fixture.purchases=[];fixture.containers=[]
-    async function supply(quantities){
+    async function orderSupply(quantities){
       const po=await http('/purchase',{supplierId:fixture.supplierId,supplierName:ref,warehouseId:fixture.warehouseId,warehouseName:ref,items:quantities.map(([productId,qty])=>({productId,productCode:`${ref}-${fixture.products.indexOf(productId)}`,productName:ref,unit:'个',quantity:qty,unitPrice:1}))},{expect:201})
       fixture.purchases.push(po.id);await http(`/purchase/${po.id}/confirm`,{})
+      return () => receiveSupply(po, quantities)
+    }
+    async function supply(quantities) {
+      const receive = await orderSupply(quantities)
+      await receive()
+    }
+    async function receiveSupply(po, quantities) {
       const inbound=await http('/inbound-tasks',{poId:po.id},{expect:201});await http(`/inbound-tasks/${inbound.taskId}/submit`,{})
       for(const [productId,qty]of quantities){const received=await http(`/inbound-tasks/${inbound.taskId}/receive`,{productId,packages:productId===fixture.products[1]&&qty===8?[{qty:4},{qty:4}]:productId===fixture.products[0]&&qty===2?[{qty:1},{qty:1}]:[{qty}]},{pda:true});for(const c of received.containers){fixture.containers.push(c.containerId);await http(`/inbound-tasks/${inbound.taskId}/putaway`,{containerId:c.containerId,locationId:fixture.locationId},{pda:true})}}
     }
@@ -1106,6 +1113,54 @@ async function main() {
       }
     }
 
+    // 两份同配件的套装，一份在库，一份仍在采购途中。派单不可复用在库的那一份。
+    {
+      const warehouseId = fixture.warehouseId
+      const productId = await insert("INSERT INTO product_items(code,name,unit,sale_price_a,cost_price,allow_decimal_qty) VALUES (?,?,'个',20,10,0)",
+        [ref + '-' + fixture.products.length, ref + '-分批套件'])
+      fixture.products.push(productId)
+      const kit = await http('/kits', { code: ref + '-stage', name: ref + '-stage', referenceUnitPrice: 20,
+        components: [{ productId, baseQty: 1 }] }, { expect: 201 })
+      const next = await svc.create({ ...body, commercialGroups: [{ ...body.commercialGroups[0],
+        kitVersionId: kit.currentVersionId, quantity: 2 }], requestKey: randomUUID() })
+      fixture.sales.push(next.id)
+      const read = () => http('/sale/' + next.id, undefined, { method: 'GET' })
+      const initial = await read()
+      const identity = { commercialModel: 'kit-v1', expectedRevision: 1 }
+      await supply([[productId, 1]])
+      const putaway = await orderSupply([[productId, 1]])
+      await svc.reserveStock(next.id, operator(), [{ id: initial.physicalItems[0].id, warehouseId, qty: 2 }],
+        { ...identity, requestKey: randomUUID() })
+      const issue = requestKey => svc.ship(next.id, operator(), { ...identity, requestKey,
+        groups: [{ groupId: initial.commercialGroups[0].id, qty: 1 }] })
+      const firstKey = randomUUID(), secondKey = randomUUID()
+      const first = await issue(firstKey)
+      const state = async () => ({
+        tasks: (await read()).tasks.map(t => t.taskId),
+        items: await q('SELECT reserved_qty,dispatched_qty,shipped_qty FROM sale_order_items WHERE order_id=?', [next.id]),
+        groups: await q('SELECT task_id,quantity,active,confirmed_at FROM sale_dispatch_groups WHERE order_id=? ORDER BY id', [next.id]),
+        bindings: await q('SELECT id,qty FROM sale_order_expected_bindings WHERE sale_order_id=? AND released_at IS NULL', [next.id]),
+      })
+      const pending = await state()
+      assert.equal(pending.tasks.length, 1)
+      assert.equal(+pending.bindings[0].qty, 1)
+      assert.equal(+pending.items[0].dispatched_qty, 1)
+      await assert.rejects(issue(secondKey), error => error.status === 409 &&
+        error.code === 'SALE_OUTBOUND_PHYSICAL_STOCK_INSUFFICIENT' && /现货不足/.test(error.message),
+        '套件预占两份但现货仅一份，先前任务尚未实发时不能再派')
+      assert.deepEqual(await state(), pending)
+      assert.deepEqual(await issue(firstKey), first)
+      await putaway()
+      const second = await issue(secondKey)
+      assert.deepEqual(await issue(secondKey), second)
+      const ready = await state()
+      assert.equal(ready.tasks.length, 2)
+      assert.equal(ready.groups.length, 2)
+      assert.equal(ready.bindings.length, 0)
+      assert.equal(+ready.items[0].dispatched_qty, 2)
+      assert.equal(+ready.items[0].shipped_qty, 0)
+      console.log('[PASS] 仅一份套件现货时重复派发被拒，上架后原请求键只追加一个任务')
+    }
     await verifyUnifiedEdit()
   } catch (error) {
     businessError = error

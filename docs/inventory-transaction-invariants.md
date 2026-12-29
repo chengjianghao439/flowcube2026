@@ -98,6 +98,10 @@
 
 独立库回归使用 `npm run dev:test-db -- smoke:audit-inventory`、`npm run dev:test-db -- smoke:audit-20260926` 和 `npm run dev:test-db -- smoke:round2-transfer`。离线回归使用 `npm run test:audit-client`、`npm run test:inventory-lock-order`、`npm run test:security-scan-remediation`。
 
+## 销售派单与现货
+
+`sale.service.ship` 先以当前读核对单头和全部明细仓库，重放不创建任务。通过授信后，普通单、套单与关联处置单共用一次完整明细当前读，供原单身份、可发量和现货检查使用。`dispatchPhysicalNeeds` 按本批所选商品仓聚合物理需求，逐行累加同单已派未实发量。全数派发的旧行仍可能有未出库任务，不能在计算前过滤。不同仓库、商品分开核算，按商品、仓库升序锁定。任一维度现货不足，整批回滚，采购上架后可用原请求键重试。
+
 ## 盘点读写边界
 
 盘盈条码首次复扫须在锁住原盘点单、核对账号范围、设备仓、库位和条码后确认盘点仍在进行。已取消的盘点不能为作废条码写确认时间。同一已确认条码重试仍核对归属和范围，只读原结果。

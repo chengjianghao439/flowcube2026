@@ -27,7 +27,7 @@ const { lockExpectedPurchaseOrders, rebindExpectedBindingWithinTx } = require('.
 const { getAvailabilityByProducts } = require('../inventory/inventory.service')
 const { generateDailyCode } = require('../../utils/codeGenerator')
 const { round2 } = require('../../utils/unitConversion')  // 金额仍保留原精度
-const { normalizeFixedSaleItems, originalSaleItems, legacyPreviewGroups, splitPriceOrigin } = require('./sale.shipping-quantity')
+const { normalizeFixedSaleItems, originalSaleItems, legacyPreviewGroups, splitPriceOrigin, dispatchPhysicalNeeds } = require('./sale.shipping-quantity')
 const { withReadSnapshot } = require('../../utils/readSnapshot')
 const { assertQtyPrecision } = require('../../utils/qtyPrecision')  // 商品级数量精度开关（迁移 254）
 const { lockStatusRow, compareAndSetStatus } = require('../../utils/statusTransition')
@@ -1231,19 +1231,13 @@ async function ship(id, operator, { itemIds = null, items = null, scopeWarehouse
 
     const commercialBatch = orderRow.commercial_model === 'kit-v1' ? await commercialDispatch.select(conn,orderRow,commercialGroups,scopeWarehouseIds) : null
     if (commercialBatch) items=commercialBatch.items
-    // Only new linked dispatches validate the entire current line set. Eligibility
-    // must not hide extra unreserved/already-dispatched lines from the frozen identity.
-    if (handlingLink) {
-      const [linkedItems] = await conn.query('SELECT * FROM sale_order_items WHERE order_id=? ORDER BY id FOR SHARE', [id])
-      handlingGuards.assertSaleItems(handlingLink, linkedItems, orderRow)
+    // 范围检查和重放后才取全量当前明细。冻结身份、可发量与已派未出量共用同一份数据。
+    const [allOrderItems] = await conn.query('SELECT * FROM sale_order_items WHERE order_id=? ORDER BY id FOR SHARE', [id])
+    if (handlingLink) handlingGuards.assertSaleItems(handlingLink, allOrderItems, orderRow)
+    if (!allOrderItems.some(row => Number(row.dispatched_qty) < Math.min(Number(row.reserved_qty), Number(row.quantity)))) {
+      throw new AppError('该销售单已无可发货明细，请先占库', 400)
     }
-    // 取「已占未发完」的行，再按新 items 或兼容的旧 itemIds 契约选择本批数量。
-    let [itemRows] = await conn.query(
-      'SELECT * FROM sale_order_items WHERE order_id = ? AND dispatched_qty < LEAST(reserved_qty, quantity) ORDER BY id',
-      [id],
-    )
-    if (!itemRows.length) throw new AppError('该销售单已无可发货明细，请先占库', 400)
-    itemRows = selectDispatchRows(itemRows, { items, itemIds })
+    const itemRows = selectDispatchRows(allOrderItems, { items, itemIds })
 
     // 按发货仓库分组（缺省行仓库=订单头）；每行本次发货量 = 已占 - 已派发
     const groups = new Map()
@@ -1274,48 +1268,12 @@ async function ship(id, operator, { itemIds = null, items = null, scopeWarehouse
       label: `第 ${index + 1} 行发货数量`,
     })))
 
-    // 普通销售单现货硬闸门（与 kit-v1 sale.commercial-dispatch.js 对齐）：
-    // 发起出库建任务前按 (productId, warehouseId) 升序核验本单所需现货（含既有未出库已派发量 + 本批派发量），
-    // 阻断仅靠采购在途绑定的订单提前建任务抢锁他人现货容器。
-    if (!commercialBatch) {
-      const [allOrderItems] = await conn.query(
-        'SELECT product_id, warehouse_id, dispatched_qty, shipped_qty FROM sale_order_items WHERE order_id = ? ORDER BY id',
-        [id],
-      )
-      const unshippedByDim = new Map()
-      for (const row of allOrderItems) {
-        const wh = row.warehouse_id != null ? Number(row.warehouse_id) : Number(orderRow.warehouse_id)
-        const key = `${Number(row.product_id)}:${wh}`
-        const unshipped = Math.max(0, round2(Number(row.dispatched_qty || 0) - Number(row.shipped_qty || 0)))
-        unshippedByDim.set(key, round2((unshippedByDim.get(key) || 0) + unshipped))
-      }
-      const dispatchByDim = new Map()
-      for (const grp of groups.values()) {
-        for (const it of grp.items) {
-          const key = `${Number(it.productId)}:${Number(grp.warehouseId)}`
-          const cur = dispatchByDim.get(key) || {
-            productId: Number(it.productId),
-            productName: it.productName,
-            warehouseId: Number(grp.warehouseId),
-            qty: unshippedByDim.get(key) || 0,
-          }
-          cur.qty = round2(cur.qty + Number(it.quantity))
-          dispatchByDim.set(key, cur)
-        }
-      }
-      const sortedChecks = [...dispatchByDim.values()].sort(
-        (a, b) => a.productId - b.productId || a.warehouseId - b.warehouseId,
-      )
-      for (const chk of sortedChecks) {
-        await assertOutboundPhysicalAvailable(conn, {
-          productId: chk.productId,
-          productName: chk.productName,
-          warehouseId: chk.warehouseId,
-          qty: chk.qty,
-          reservationRefType: 'sale_order',
-          reservationRefId: Number(id),
-        })
-      }
+    for (const need of dispatchPhysicalNeeds(allOrderItems, groups.values(), orderRow.warehouse_id)) {
+      await assertOutboundPhysicalAvailable(conn, {
+        ...need,
+        reservationRefType: 'sale_order',
+        reservationRefId: Number(id),
+      })
     }
 
     const { createForSaleOrder } = require('../warehouse-tasks/warehouse-tasks.sale-dispatch-command')

@@ -3,7 +3,7 @@
 const AppError = require('../../utils/AppError')
 const { assertQtyScale, assertQtyPrecision, assertQtyPrecisionWith } = require('../../utils/qtyPrecision')
 const {cashNumber,productCents}=require('../../utils/cashMoney')
-const { round8 } = require('../../utils/unitConversion')
+const { round8, roundQty } = require('../../utils/unitConversion')
 
 // 只追踪分仓前不具备直接报价依据的原行。单位回显、数量换算和金额仍由原流程处理。
 // JSON 由服务端从原单生成；驱动可能按对象或字符串返回。连续拆仓保留首次依据。
@@ -116,10 +116,32 @@ function legacyPreviewGroups(saved, inputs, order) {
   })
 }
 
+// 普通行和套装都已展开为物理行。只锁本批需要的商品仓，旧任务尚未出库的份额须一并保留。
+function dispatchPhysicalNeeds(allRows, groups, defaultWarehouseId) {
+  const checks = new Map()
+  for (const group of groups) {
+    const warehouseId = Number(group.warehouseId)
+    for (const item of group.items) {
+      const productId = Number(item.productId)
+      const key = salePair(productId, warehouseId)
+      const need = checks.get(key) || { productId, productName: item.productName, warehouseId, qty: 0 }
+      need.qty = roundQty(need.qty + Number(item.quantity))
+      checks.set(key, need)
+    }
+  }
+  for (const row of allRows) {
+    const need = checks.get(salePair(row.product_id, row.warehouse_id ?? defaultWarehouseId))
+    if (!need) continue
+    const pending = Math.max(0, roundQty(Number(row.dispatched_qty) - Number(row.shipped_qty)))
+    need.qty = roundQty(need.qty + pending)
+  }
+  return [...checks.values()].sort((a, b) => a.productId - b.productId || a.warehouseId - b.warehouseId)
+}
+
 async function assertTaskShipmentQuantity(conn, taskId, productId, qty, label = '数量') {
   const [rows] = await conn.query('SELECT id FROM warehouse_task_items WHERE task_id=? AND product_id=?', [taskId, productId])
   if (!rows.length) throw new AppError('商品不属于原出货任务', 400, 'SHIPMENT_ITEM_NOT_FOUND')
   await assertQtyPrecision(conn, [{ productId, qty, label }])
 }
 
-module.exports = { splitPriceOrigin, sameSplitPrice, normalizeFixedSaleItems, originalSaleItems, legacyPreviewGroups, assertTaskShipmentQuantity }
+module.exports = { splitPriceOrigin, sameSplitPrice, normalizeFixedSaleItems, originalSaleItems, legacyPreviewGroups, dispatchPhysicalNeeds, assertTaskShipmentQuantity }

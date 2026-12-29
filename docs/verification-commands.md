@@ -637,6 +637,8 @@ Tests CI 的 `regression-plastic-box` job 使用独立 MySQL 8 service（**映�
 
 ### 2026-10-01 C2 后端完整接点与可复查证据
 
+用 `npm run test:qty-precision` 检查本批出库需求与多仓多行的已派未出数量合计及锁序。`npm run dev:test-db -- smoke:sale-commercial-lifecycle` 用一份现货和一份在途采购预占两套，第一份派单后第二次必须返回 409，原任务、明细、批次和绑定保持不变。收货上架后原键重试仅新增一个任务。
+
 正式 HTTP 套单写入口已在本工作树接通，未提交/推送/部署。`npm run test:sale-commercial`（新契约、单位、日期、净金额与退款凭证13例）与原 `test:sale-commercial-money`（26例）共39例；`smoke:sale-commercial-lifecycle` 已接 Tests CI MySQL regression，server listen(0,'127.0.0.1')，只本轮精确ID夹具，无全表清理。环境为Node22、显式NODE_ENV=test/回环3307/独立库 `flowcube_kits20261001_7e429c_test`，不读取backend/.env凭据。
 
 实际证据按层分开：
