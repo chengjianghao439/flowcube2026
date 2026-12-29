@@ -273,17 +273,11 @@ async function generateSettlement({ carrierId, billPeriod }, { createdBy = null 
     const due = buildDueDateSql(SETTLEMENT_TYPE.MONTHLY, 30, null)
     const bizDate = periodEndDate(period)
     let paymentRecordId = settlement.payment_record_id || null
+    const statementSvc = require('../payments/reconciliation-statements.service')
     let linkedStmtIds = []
     if (paymentRecordId) {
-      const [stmtRows] = await conn.query(
-        'SELECT DISTINCT statement_id FROM reconciliation_statement_items WHERE record_id = ? ORDER BY statement_id',
-        [paymentRecordId],
-      )
+      const { record: old, stmtRows } = await statementSvc.lockStatementRecord(conn, paymentRecordId)
       linkedStmtIds = stmtRows.map(s => Number(s.statement_id))
-      for (const sid of linkedStmtIds) {
-        await conn.query('SELECT id FROM reconciliation_statements WHERE id = ? FOR UPDATE', [sid])
-      }
-      const [[old]] = await conn.query('SELECT total_amount,paid_amount,COALESCE(business_date, created_at) AS post_date FROM payment_records WHERE id = ? FOR UPDATE', [paymentRecordId])
       if (old) {
         const paid = storedCashCents(old.paid_amount,'运费应付已付额')
         if (totalCents < paid) throw new AppError('新汇总金额低于已付运费，请先核对账款',409,'FREIGHT_TOTAL_BELOW_PAID')
@@ -305,11 +299,8 @@ async function generateSettlement({ carrierId, billPeriod }, { createdBy = null 
       )
       paymentRecordId = ins.insertId
     }
-    if (linkedStmtIds.length) {
-      const statementSvc = require('../payments/reconciliation-statements.service')
-      for (const sid of linkedStmtIds) {
-        await statementSvc.refreshSettlement(conn, sid, { cashOnly: true })
-      }
+    for (const sid of linkedStmtIds) {
+      await statementSvc.refreshSettlement(conn, sid, { cashOnly: true })
     }
 
     await conn.query(

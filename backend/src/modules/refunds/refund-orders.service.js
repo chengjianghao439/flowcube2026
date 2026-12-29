@@ -366,7 +366,8 @@ async function execute(id, operator, scopeWarehouseIds = null, requestKey = null
       [row.payment_record_id],
     )
     for (const s of stmtRows) {
-      await conn.query('SELECT id FROM reconciliation_statements WHERE id=? FOR UPDATE', [s.statement_id])
+      const [[header]] = await conn.query('SELECT id FROM reconciliation_statements WHERE id=? AND deleted_at IS NULL FOR UPDATE', [s.statement_id])
+      if (!header) throw expectedPreview ? refundPreviewConflict() : statementSvc.membershipChanged()
     }
 
     const [[record]] = await conn.query(
@@ -375,6 +376,7 @@ async function execute(id, operator, scopeWarehouseIds = null, requestKey = null
     if (!record) throw new AppError('关联账款记录不存在，无法执行退款', 404)
     for (const field of ['total_amount', 'paid_amount', 'balance']) storedCashCents(record[field], `原账款${field}`)
     if (expectedPreview) await assertRefundPreviewLedger(conn, record, stmtRows, expectedPreview)
+    else await statementSvc.assertRecordMembership(conn, record.id, stmtRows)
     const paid = Number(record.paid_amount)
     if (amount > paid + 1e-6) {
       throw new AppError(`退款金额 ¥${amount.toFixed(2)} 超过该账款已收金额 ¥${paid.toFixed(2)}，无法退款`, 409, 'REFUND_EXCEED_PAID')

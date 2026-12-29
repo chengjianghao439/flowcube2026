@@ -1538,6 +1538,53 @@ async function scenarioReturnCredit(ctx, log, userId, approverId) {
   }
 }
 
+async function scenarioFreightMembership(ctx, log, userId) {
+  const { pool } = ctx
+  const { interleave } = require('./helpers/interleaved-read')
+  const freight = require('../backend/src/modules/logistics/logistics.freight')
+  const statements = require('../backend/src/modules/payments/reconciliation-statements.service')
+  const partyName = randomRef('月结承运商')
+  const [sale] = await seedGuardedReceiptTargets(ctx, 2, [20])
+  const [carrier] = await pool.query("INSERT INTO carriers (code,name,type) VALUES (?,?,'express')", [randomRef('CAR'), partyName])
+  const carrierId = carrier.insertId, billPeriod = '2099-03'
+  const numbers = [randomRef('REP'), randomRef('SUB')]
+  await pool.query(
+    `INSERT INTO logistics_waybills (waybill_no,sale_order_id,carrier_id,tracking_no,tracking_numbers,status,freight_type)
+      VALUES (?,?,?,?,?,3,1)`, [randomRef('WB'), sale.orderId, carrierId, numbers[0], JSON.stringify(numbers)],
+  )
+  const generate = () => freight.generateSettlement({ carrierId, billPeriod })
+  await freight.createFreightBill({ carrierId, billPeriod, trackingNo: numbers[0], actualFreight: 0.10 })
+  const original = await generate()
+  await freight.createFreightBill({ carrierId, billPeriod, trackingNo: numbers[1], actualFreight: 0.20 })
+  let draft
+  const collision = await interleave(
+    /SELECT DISTINCT statement_id FROM reconciliation_statement_items WHERE record_id = \?/i,
+    () => generate().then(() => null, e => e),
+    async () => {
+      draft = await statements.create({ type: 1, partyName, recordIds: [original.paymentRecordId] },
+        { operatorId: userId, operatorName: '运费月结回归' })
+    },
+  )
+  const snapshot = async () => {
+    const [[row]] = await pool.query(
+      `SELECT f.total_freight, f.bill_count, p.total_amount AS payable, s.total_amount, s.balance,
+          (SELECT COUNT(*) FROM logistics_freight_bills WHERE settlement_id=f.id AND reconciled=1) AS included
+        FROM logistics_freight_settlements f JOIN payment_records p ON p.id=f.payment_record_id
+        JOIN reconciliation_statements s ON s.id=? WHERE f.payment_record_id=?`, [draft.id, original.paymentRecordId],
+    )
+    return [row.total_freight, row.bill_count, row.payable, row.total_amount, row.balance, row.included].map(Number)
+  }
+  const before = await snapshot()
+  log.assert('运费重算期间应付加入月结，原汇总、应付与账单关联全部保留',
+    collision?.code === 'PAYMENT_STATEMENT_CHANGED' && collision.statusCode === 409
+      && before.join() === '0.1,1,0.1,0.1,0.1,1', `facts=${before.join()}`)
+  const result = await generate()
+  const after = await snapshot()
+  log.assert('核对后重算两张运费账单，原应付和月结单一起变更为三角',
+    result.paymentRecordId === original.paymentRecordId && after.join() === '0.3,2,0.3,0.3,0.3,2',
+    `facts=${after.join()}`)
+}
+
 async function scenarioFinalConsistency(ctx, log, token) {
   log.section('收尾：全部账户余额与流水一致')
   const { http } = ctx
@@ -1576,6 +1623,7 @@ async function main() {
     await require('./helpers/finance-snapshot').checkFinanceSnapshot(ctx, log, token, accountId)
     await scenarioFundCreation(ctx, log, token, Number(user.id), approverToken)
     await scenarioReturnCredit(ctx, log, Number(user.id), approverId)
+    await scenarioFreightMembership(ctx, log, Number(user.id))
     await scenarioFinalConsistency(ctx, log, token)
   } finally {
     await ctx.close()

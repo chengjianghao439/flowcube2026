@@ -49,6 +49,7 @@ async function lockStatementRecord(conn, recordId) {
   }
   const [[record]] = await conn.query('SELECT * FROM payment_records WHERE id = ? FOR UPDATE', [recordId])
   if (record) await assertRecordMembership(conn, recordId, stmtRows)
+  else if (stmtRows.length) throw membershipChanged()
   return { record, stmtRows }
 }
 
@@ -590,4 +591,4 @@ async function findById(id, { trace = false, forExport = false } = {}) {
   return withExportSnapshot(pool, conn => readDetail(conn, id, { trace, forExport }))
 }
 
-module.exports = { assertRecordMembership, lockStatementRecord, listCandidates, create, confirm, unlock, removeItem, addItems, removeStatement, findAll, findById, refreshSettlement, ST }
+module.exports = { membershipChanged, assertRecordMembership, lockStatementRecord, listCandidates, create, confirm, unlock, removeItem, addItems, removeStatement, findAll, findById, refreshSettlement, ST }

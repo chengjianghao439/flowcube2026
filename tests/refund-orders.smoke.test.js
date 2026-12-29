@@ -145,7 +145,8 @@ async function scenarioRefundExecutes(ctx, log, token) {
 
 async function scenarioRefundThenReturnPasses(ctx, log, token) {
   const { http, pool } = ctx
-  const { orderId } = await seedSaleWithPaid(pool, 1000, 800)
+  const { orderId, paymentRecordId } = await seedSaleWithPaid(pool, 1000, 800)
+  await pool.query('UPDATE payment_records SET settlement_type=2 WHERE id=?', [paymentRecordId])
 
   // 退款前：退货守卫应拦截（paid 800 > 退货冲减后总额）。这里直接用 returns.helpers 的守卫函数验证
   const { assertReturnPaymentHeadroom } = require('../backend/src/modules/returns/returns.helpers')
@@ -171,7 +172,38 @@ async function scenarioRefundThenReturnPasses(ctx, log, token) {
   const refund = await http.post('/api/refunds', { token, json: { saleOrderId: orderId, amount: 200, accountId } })
   const refundId = refund.data?.data?.id
   await http.post(`/api/refunds/${refundId}/submit`, { token })
-  await http.post(`/api/refunds/${refundId}/execute`, { token })
+  const { interleave } = require('./helpers/interleaved-read')
+  const statementSvc = require('../backend/src/modules/payments/reconciliation-statements.service')
+  const requestKey = randomRef('RF')
+  const execute = () => http.post(`/api/refunds/${refundId}/execute`, { token, headers: { 'X-Request-Key': requestKey } })
+  let statement
+  const collision = await interleave(
+    /SELECT DISTINCT statement_id FROM reconciliation_statement_items WHERE record_id = \?/i,
+    execute,
+    async () => {
+      statement = await statementSvc.create({ type: 2, partyName: '退款测试客户', recordIds: [paymentRecordId] },
+        { operatorId: 1, operatorName: '月结回归' })
+    },
+  )
+  async function projection() {
+    const [[state]] = await pool.query(
+      `SELECT s.settled_amount AS paid, s.balance, p.paid_amount AS actual, p.balance AS actual_balance,
+          (SELECT COUNT(*) FROM finance_account_transactions WHERE account_id=? AND biz_type=5 AND biz_id=?) AS transfers,
+          (SELECT COUNT(*) FROM payment_entries WHERE record_id=? AND amount<0) AS negatives,
+          (SELECT COUNT(*) FROM operation_requests WHERE request_key=? AND status=1) AS receipts
+        FROM reconciliation_statements s JOIN payment_records p ON p.id=? WHERE s.id=?`,
+      [accountId, refundId, paymentRecordId, requestKey, paymentRecordId, statement.id],
+    )
+    return [state.paid, state.balance, state.actual, state.actual_balance, state.transfers, state.negatives, state.receipts].map(Number)
+  }
+  const beforeRetry = await projection()
+  log.assert('旧端无预览退款遇到并发入月结，中止后原收款、月结和现金不动',
+    collision.status === 409 && collision.data?.code === 'PAYMENT_STATEMENT_CHANGED'
+      && beforeRetry.join() === '800,200,800,200,0,0,0', `status=${collision.status} facts=${beforeRetry.join()}`)
+  const retry = await execute(), replay = await execute()
+  const afterRetry = await projection()
+  log.assert('原键重试退款只出账一次，单头和应收都跟随已收额变化',
+    retry.ok && replay.ok && afterRetry.join() === '600,400,600,400,1,1,1', `facts=${afterRetry.join()}`)
 
   // 退款后：同一守卫放行（已收 600 ≤ 冲减后 700）
   const conn2 = await pool.getConnection()

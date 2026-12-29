@@ -24,8 +24,10 @@ async function recomputeSaleReceivable(conn, saleOrderId, ordinaryReturnContext=
       ORDER BY rsi.statement_id`,
     [saleOrderId],
   )
+  const statementSvc = require('../payments/reconciliation-statements.service')
   for (const s of linkedStmts) {
-    await conn.query('SELECT id FROM reconciliation_statements WHERE id = ? FOR UPDATE', [s.statement_id])
+    const [[header]] = await conn.query('SELECT id FROM reconciliation_statements WHERE id = ? AND deleted_at IS NULL FOR UPDATE', [s.statement_id])
+    if (!header) throw statementSvc.membershipChanged()
   }
   const [[{ amount:legacyAmount }]] = await conn.query(
     'SELECT COALESCE(SUM(shipped_qty * unit_price), 0) AS amount FROM sale_order_items WHERE order_id = ?',
@@ -35,11 +37,19 @@ async function recomputeSaleReceivable(conn, saleOrderId, ordinaryReturnContext=
     ? await ordinaryReturnMoney.currentShippedGross(conn,ordinaryReturnContext) : legacyAmount
   const [[model]] = await conn.query('SELECT commercial_model FROM sale_orders WHERE id=?',[saleOrderId])
   if(model?.commercial_model!=='kit-v1'&&!ordinaryReturnContext)throw new AppError('普通销售缺少库存动作前的分位成交依据，请核对原单',409,'SALE_RETURN_NET_BASIS_REQUIRED')
-  if(model?.commercial_model === 'kit-v1'){const [[ar]]=await conn.query('SELECT id,total_amount,paid_amount,balance FROM payment_records WHERE type=2 AND order_id=? FOR UPDATE',[saleOrderId]);if(ar)for(const field of ['total_amount','paid_amount','balance'])storedCashCents(ar[field],`原套单应收${field}`)}
+  // 首次发货尚无应收。后续分批的应收被锁定后，检查等锁期间财务是否已建单或移单。
+  const [[currentAR]] = await conn.query(
+    'SELECT id,total_amount,paid_amount,balance FROM payment_records WHERE type=2 AND order_id=? FOR UPDATE',
+    [saleOrderId],
+  )
+  if (currentAR) await statementSvc.assertRecordMembership(conn, currentAR.id, linkedStmts)
+  else if (linkedStmts.length) throw statementSvc.membershipChanged()
+  if (model?.commercial_model === 'kit-v1' && currentAR) {
+    for (const field of ['total_amount', 'paid_amount', 'balance']) storedCashCents(currentAR[field], `原套单应收${field}`)
+  }
   const money = model?.commercial_model === 'kit-v1' ? await commercialMoney.orderMoney(conn,saleOrderId) : null
   let ordinaryMoney=null
   if(model?.commercial_model!=='kit-v1'&&ordinaryReturnContext){
-    const [[currentAR]]=await conn.query('SELECT id,total_amount,paid_amount,balance FROM payment_records WHERE type=2 AND order_id=? FOR UPDATE',[saleOrderId])
     ordinaryReturnMoney.assertReceivableRow(ordinaryReturnContext,currentAR)
     ordinaryMoney=await ordinaryReturnMoney.orderMoney(conn,saleOrderId,ordinaryReturnContext)
   }
@@ -75,10 +85,7 @@ async function recomputeSaleReceivable(conn, saleOrderId, ordinaryReturnContext=
   const total = ordinaryMoney
     ? ordinaryReturnMoney.receivableTotal(ordinaryMoney.basis,amount,ordinaryMoney.returnedFinancial)
     : money?cashNumber(storedCashCents(money.netEarned)-storedCashCents(money.returnedFinancial)):Math.max(0,grossTotal-(Number(returnedAmount)||0)-discountApplied)
-  if (total <= 0) {
-    const [[existing]] = await conn.query('SELECT id FROM payment_records WHERE type = 2 AND order_id = ?', [saleOrderId])
-    if (!existing) return
-  }
+  if (total <= 0 && !currentAR) return
   const [[row]] = await conn.query(
     `SELECT so.order_no, so.customer_name, so.created_at,
             COALESCE(c.settlement_type, 2) AS settlement_type,
@@ -105,11 +112,8 @@ async function recomputeSaleReceivable(conn, saleOrderId, ordinaryReturnContext=
                      WHEN paid_amount > 0 THEN 2 ELSE 1 END`,
     [saleOrderId, row.order_no, row.customer_name, total, total, settlementSnapshot, ...due.params],
   )
-  if (linkedStmts.length) {
-    const statementSvc = require('../payments/reconciliation-statements.service')
-    for (const s of linkedStmts) {
-      await statementSvc.refreshSettlement(conn, s.statement_id, { cashOnly: true })
-    }
+  for (const s of linkedStmts) {
+    await statementSvc.refreshSettlement(conn, s.statement_id, { cashOnly: true })
   }
 }
 

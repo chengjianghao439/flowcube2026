@@ -695,7 +695,39 @@ async function main() {
       await http(`/return-tasks/${rt}/receive`,{productId:original.productId,packages:[{qty:1}]},{pda:true})
       await http(`/return-tasks/${rt}/check`,{productId:original.productId,passedQty:1,rejectedQty:0},{pda:true})
       const [c]=await q("SELECT id FROM inventory_containers WHERE source_ref_type='sale_return' AND source_ref_id=? AND status=4",[rt])
+      let concurrentStatement
       await actualShip(taskB,{beforeShip:async(send)=>{
+        if (first === 'ship') {
+          // 先让财务在第二批出库读取对账归属后独立建单。核对整笔出库是否回滚，随后沿原键继续。
+          const { interleave } = require('./helpers/interleaved-read')
+          const [ar] = await q('SELECT id, total_amount FROM payment_records WHERE type=2 AND order_id=?', [crossed.id])
+          const shipmentFacts = async () => ({
+            task: await q('SELECT status, shipped_at FROM warehouse_tasks WHERE id=?', [taskB]),
+            items: await q('SELECT id, shipped_qty FROM sale_order_items WHERE order_id=? ORDER BY id', [crossed.id]),
+            locks: await q("SELECT id, qty, status FROM stock_reservations WHERE ref_type='sale_order' AND ref_id=? ORDER BY id", [crossed.id]),
+            stock: await q('SELECT product_id, quantity FROM inventory_stock WHERE warehouse_id=? AND product_id IN (?) ORDER BY product_id', [fixture.warehouseId, fixture.products]),
+            containers: await q('SELECT id, status, remaining_qty, locked_by_task_id FROM inventory_containers WHERE warehouse_id=? AND product_id IN (?) ORDER BY id', [fixture.warehouseId, fixture.products]),
+            ar: await q('SELECT total_amount, paid_amount, balance FROM payment_records WHERE id=?', [ar.id]),
+          })
+          const before = await shipmentFacts()
+          const collision = await interleave(
+            /SELECT DISTINCT rsi\.statement_id\s+FROM reconciliation_statement_items rsi/i,
+            () => send().then(() => null, error => error),
+            async () => {
+              concurrentStatement = await http('/payments/statements', {
+                type: 2, partyName: ref, partyId: fixture.customerId, recordIds: [ar.id],
+              }, { expect: 201 })
+            },
+          )
+          const [projection] = await q(
+            'SELECT p.total_amount AS actual, s.total_amount AS projected FROM payment_records p JOIN reconciliation_statements s ON s.id=? WHERE p.id=?',
+            [concurrentStatement.id, ar.id],
+          )
+          assert.equal(Number(projection.projected), Number(projection.actual), '第二批出库与并发月结必须保持一致')
+          assert.equal(collision?.code, 'PAYMENT_STATEMENT_CHANGED', collision?.message)
+          assert.equal(collision.status, 409)
+          assert.deepEqual(await shipmentFacts(), before, '月结冲突整笔回滚，保留已拣的容器和预占')
+        }
         const blocking=await pool.getConnection(),refund=await pool.getConnection()
         async function waitStockWaiters(count){const end=Date.now()+5000;while(Date.now()<end){const [r]=await q('SELECT COUNT(DISTINCT w.REQUESTING_ENGINE_TRANSACTION_ID) AS count FROM information_schema.innodb_trx b JOIN performance_schema.data_lock_waits w ON w.BLOCKING_ENGINE_TRANSACTION_ID=b.trx_id OR w.BLOCKING_ENGINE_TRANSACTION_ID IN (SELECT w0.REQUESTING_ENGINE_TRANSACTION_ID FROM performance_schema.data_lock_waits w0 WHERE w0.BLOCKING_ENGINE_TRANSACTION_ID=b.trx_id) WHERE b.trx_mysql_thread_id=?',[blocking.threadId]);if(Number(r.count)>=count)return;await new Promise(r=>setTimeout(r,20))}throw new Error('owned interleaving stock wait barrier timed out')}
         const completeRefund=async()=>{try{await refund.beginTransaction();await refund.query('SELECT COUNT(*) FROM sale_commercial_refund_receipts');await rtSvc.putaway(refund,rt,{containerId:Number(c.id),locationId:fixture.locationId,requestKey:randomUUID(),userId:fixture.userId,pdaWarehouseId:fixture.warehouseId});await refund.commit()}catch(e){await refund.rollback();throw e}}
@@ -705,6 +737,10 @@ async function main() {
           await waitStockWaiters(2);await blocking.commit();const [shipped]=await Promise.all([shipPromise,returnPromise]);return shipped
         }finally{await blocking.rollback();await Promise.allSettled([shipPromise,returnPromise].filter(Boolean));blocking.release();refund.release()}
       }})
+      if (concurrentStatement) {
+        const [projection] = await q('SELECT total_amount, balance FROM reconciliation_statements WHERE id=?', [concurrentStatement.id])
+        assert.deepEqual([projection.total_amount, projection.balance].map(Number), [198, 198], '原键出库及退货完成后，月结单跟随应收净额')
+      }
       const [finalAR]=await q('SELECT total_amount FROM payment_records WHERE type=2 AND order_id=?',[crossed.id]);assert.equal(Number(finalAR.total_amount),198,'later shipment net270 preserves frozen A hinge gross80/financial72 refund')
       const [refundEvidence]=await q('SELECT SUM(refund_amount) gross,SUM(financial_amount) financial FROM sale_commercial_refund_receipts WHERE order_id=?',[crossed.id]);assert.equal(Number(refundEvidence.gross),80);assert.equal(Number(refundEvidence.financial),72)
       const completed=await http(`/sale/${crossed.id}`,undefined,{method:'GET'});assert.equal(completed.totalAmount,300)

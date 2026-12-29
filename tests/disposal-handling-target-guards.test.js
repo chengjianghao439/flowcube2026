@@ -140,7 +140,15 @@ function fixture(options = {}) {
       if (sql.startsWith('UPDATE warehouse_task_items wti JOIN product_items')) return [{ affectedRows: 1 }]
       if (sql.startsWith('SELECT COALESCE(SUM(') && sql.includes('FROM warehouse_task_items wti')) return [[{ qty: 0, val: 0 }]]
       if (sql.startsWith('SELECT id FROM sale_credit_overrides')) return [[]]
-      if (sql.includes('FROM reconciliation_statement_items')) return [[]]
+      if (sql.includes('FROM reconciliation_statement_items')) {
+        if (sql.includes('FOR SHARE')) {
+          assert.match(sql, /record_id = \? ORDER BY statement_id, id FOR SHARE$/)
+          assert.deepEqual(Array.from(args), [state.receivable.id])
+          calls.push('AR-membership')
+          return options.membershipChanged ? [[{ statement_id: 76 }]] : [[]]
+        }
+        return [[]]
+      }
       if (sql.startsWith('SELECT wti.product_id, wt.warehouse_id')) return [[]]
       if (sql.startsWith('UPDATE sale_order_items soi SET soi.cost_snapshot')) return [{ affectedRows: 1 }]
       if (sql.startsWith('UPDATE sale_order_items SET dispatched_qty = dispatched_qty +')) { state.item.dispatched_qty += Number(args[0]); return [{ affectedRows: 1 }] }
@@ -182,6 +190,14 @@ function fixture(options = {}) {
   saleDeps['./sale.events'] = load('modules/sale/sale.events.js', {})
   saleDeps['./sale.format'] = require('../backend/src/modules/sale/sale.format')
   saleDeps['./sale.picking-sync'] = require('../backend/src/modules/sale/sale.picking-sync')
+  saleDeps['../payments/reconciliation-statements.service'] = load('modules/payments/reconciliation-statements.service.js', {
+    ...common,
+    '../../utils/decimalMoney': require('../backend/src/utils/decimalMoney'),
+    '../../utils/codeGenerator': {},
+    '../../utils/pagination': {},
+    '../../utils/exportRows': {},
+    '../../constants/settlementType': require('../backend/src/constants/settlementType'),
+  })
   const saleShipment = load('modules/sale/sale.shipment-command.js', saleDeps)
   saleDeps['./sale.shipment-command'] = saleShipment
   saleDeps['../warehouse-tasks/warehouse-tasks.sale-dispatch-command'] = taskSvc
@@ -231,8 +247,16 @@ test('linked partially shipped cancel keeps historical A/line while trimming cur
   const f = fixture({ status: 3, shipped: 2, shippedTask: true }); await f.sale.cancel(81, actor, [8], 'key')
   assert.deepEqual(f.calls.slice(0, 2), ['cancel-read-committed', 'begin'])
   assert.equal(f.state.head.status, 4); assert.equal(f.state.item.quantity, 2); assert.equal(f.state.link.allocated_quantity, 10); assert.equal(f.state.link.target_line_id, 501)
+  assert.ok(f.calls.includes('AR-membership') && f.calls.indexOf('AR-membership') < f.calls.indexOf('AR'))
   assert.equal(f.state.receivable.total_amount, 4); assert.equal(f.state.receivable.balance, 4)
   assert.equal(JSON.parse(f.state.moneyBasis.source_snapshot).items[0].quantity, '10')
+})
+test('linked partially shipped cancel rolls back if finance added the receivable to a new statement', async () => {
+  const f = fixture({ status: 3, shipped: 2, shippedTask: true, membershipChanged: true })
+  const before = structuredClone(f.state)
+  await assert.rejects(f.sale.cancel(81, actor, [8], 'key'), { code: 'PAYMENT_STATEMENT_CHANGED', statusCode: 409 })
+  assert.equal(f.calls.includes('AR'), false)
+  assert.deepEqual(f.state, before)
 })
 test('linked delete refuses pending physical return with no WT shared/exclusive lock', async () => {
   const f = fixture({ status: 5, pendingReturn: true }); await assert.rejects(f.sale.deleteOrder(81, actor, [8], 'key'), guarded)

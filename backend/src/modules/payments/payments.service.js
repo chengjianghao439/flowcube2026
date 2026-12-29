@@ -319,7 +319,7 @@ async function recordPayment(id, { amount, paymentDate, method, remark, accountI
     )
     for (const s of stmtRows) {
       const [[header]] = await conn.query('SELECT id FROM reconciliation_statements WHERE id=? AND deleted_at IS NULL FOR UPDATE', [s.statement_id])
-      if (!header) throw new AppError('账款所属对账单已变化，请刷新后核对原单再操作', 409, 'PAYMENT_STATEMENT_CHANGED')
+      if (!header) throw statementSvc.membershipChanged()
     }
 
     const [[record]] = await conn.query('SELECT * FROM payment_records WHERE id=? FOR UPDATE', [id])
