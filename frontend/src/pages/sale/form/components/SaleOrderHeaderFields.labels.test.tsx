@@ -68,3 +68,33 @@ test('销售表头对加载失败提供重试，成功空列表才显示暂无�
   expect(host.textContent).toContain('暂无可用仓库')
   expect(host.textContent).toContain('暂无承运商')
 })
+
+test.each(['receiver', 'phone', 'address', 'remark'])('紧凑表头清空最后一项 %s 后可继续输入，手动收起才折叠', async field => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
+  const host = document.createElement('div'); document.body.append(host); const root = createRoot(host)
+  cleanup = async () => { await act(async () => root.unmount()); host.remove() }
+  const change = vi.fn()
+  const render = (value: string) => act(async () => root.render(
+    <MemoryRouter><SaleOrderHeaderFields compact customerId="" customerName="" customerError={false}
+      setCustomerFinderOpen={change} warehouseId="" setWarehouseId={change} setWarehouseName={change} warehouseError={false}
+      setWarehouseError={change} carrierId="" setCarrierId={change} carrierOptions={[]} shippingProduct="" setShippingProduct={change}
+      freightType="" setFreightType={change} receiverName={field === 'receiver' ? value : ''} setReceiverName={change}
+      receiverPhone={field === 'phone' ? value : ''} setReceiverPhone={change}
+      receiverAddress={field === 'address' ? value : ''} setReceiverAddress={change}
+      remark={field === 'remark' ? value : ''} setRemark={change} /></MemoryRouter>,
+  ))
+  await render('')
+  const group = host.querySelector<HTMLElement>('[id$="-shipping"]')!
+  const input = group.querySelector<HTMLInputElement | HTMLTextAreaElement>(`[id$="-${field}"]`)!
+  expect(group.hidden).toBe(true)
+  await render('123')
+  expect(group.hidden).toBe(false)
+  await act(async () => input.focus())
+  await render('')
+  expect(group.hidden).toBe(false)
+  expect(document.activeElement).toBe(input)
+  const toggle = host.querySelector<HTMLButtonElement>(`button[aria-controls="${group.id}"]`)!
+  expect(toggle.getAttribute('aria-expanded')).toBe('true')
+  await act(async () => toggle.click())
+  expect(group.hidden).toBe(true)
+})

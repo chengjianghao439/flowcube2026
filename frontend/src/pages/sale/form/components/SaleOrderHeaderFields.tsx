@@ -185,7 +185,12 @@ export function SaleOrderHeaderFields({
         )}
         {!headerReadOnly && <button type="button" onClick={openAddrBook} className="rounded-sm text-xs font-medium text-primary hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">从地址簿选择</button>}
       </div>
-      <div id={`${fieldId}-shipping`} hidden={canFoldShipping && !shippingOpen} className="grid grid-cols-1 gap-3 md:grid-cols-12">
+      <div
+        id={`${fieldId}-shipping`}
+        hidden={canFoldShipping && !shippingOpen}
+        onFocusCapture={compact && !headerReadOnly ? () => setShippingOpen(true) : undefined}
+        className="grid grid-cols-1 gap-3 md:grid-cols-12"
+      >
         <div className="space-y-1.5 [&_label]:text-xs [&_label]:text-muted-foreground md:col-span-2">
           <Label htmlFor={`${fieldId}-receiver`}>收货人</Label>
           <LimitedInput id={`${fieldId}-receiver`} maxLength={30} value={receiverName} onChange={(e: React.ChangeEvent<HTMLInputElement>) => apply(() => setReceiverName(e.target.value))} placeholder="请输入收货人或部门" disabled={headerReadOnly} className="h-9" />
