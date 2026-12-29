@@ -33,7 +33,10 @@ router.get('/:id',      requirePermission(PERMISSIONS.REFUND_ORDER_VIEW), ctrl.d
 router.post('/',        requirePermission(PERMISSIONS.REFUND_ORDER_CREATE), validateBody(createSchema), ctrl.create)
 router.post('/:id/submit',  requirePermission(PERMISSIONS.REFUND_ORDER_CREATE), ctrl.submit)
 router.post('/:id/execute', requirePermission(PERMISSIONS.REFUND_ORDER_EXECUTE),
-  validateBody(z.object({ expectedPreview: expectedPreview.optional() })), ctrl.execute)
+  validateBody(z.object({
+    expectedPreview: expectedPreview.optional(),
+    expectedVersion: z.string().regex(/^[a-f0-9]{64}$/, '退款确认版本无效，请刷新原单').optional(),
+  })), ctrl.execute)
 router.post('/:id/cancel',  requirePermission(PERMISSIONS.REFUND_ORDER_CREATE), ctrl.cancel)
 
 module.exports = router

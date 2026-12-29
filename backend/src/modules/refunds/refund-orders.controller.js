@@ -43,6 +43,7 @@ async function execute(req, res, next) {
   try {
     const result = await svc.execute(+req.params.id, getOperatorFromRequest(req), req.user?.warehouseIds ?? null, extractRequestKey(req), {
       expectedPreview: req.body?.expectedPreview,
+      expectedVersion: req.body?.expectedVersion,
     })
     return successResponse(res, result, '退款已完成')
   } catch (e) { next(e) }

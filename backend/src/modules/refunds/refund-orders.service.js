@@ -1,4 +1,5 @@
 const { cashCents, storedCashCents, cashNumber, cashText } = require('../../utils/cashMoney')
+const { confirmationVersion, refundCheck } = require('./refund-orders.proof')
 const { advanceRefundJoins } = require('../payments/advance-refund-proof')
 const { checkedPartyId } = require('../payments/party-identity')
 const { assertRecordBalance } = require('../payments/payment-balances')
@@ -135,7 +136,7 @@ async function refundFunds(db, row, { lock = false } = {}) {
 
 async function readRefund(db, id, scopeWarehouseIds, trace) {
   const [[row]] = await db.query(
-    `SELECT ro.*, fa.name AS account_name
+    `SELECT ro.*, fa.name AS account_name, IF(fa.deleted_at IS NULL,fa.is_active,0) AS account_active
        FROM refund_orders ro
        LEFT JOIN finance_accounts fa ON fa.id = ro.account_id
       WHERE ro.id = ? AND ro.deleted_at IS NULL`,
@@ -154,11 +155,13 @@ async function readRefund(db, id, scopeWarehouseIds, trace) {
   const matching = funds.filter(fund => Number(fund.direction) === accountSvc.DIRECTION.OUT && fund.biz_no === row.refund_no
     && Number(fund.account_id) === Number(row.account_id))
   const effectiveDate = ymdOf(row.refund_date) || beijingTodayYmd()
+  const check = refundCheck(row, funds, matching, effectiveDate, ymdOf(matching[0]?.happened_at))
   const businessPeriod = effectiveDate.replaceAll('-', '').slice(0, 6)
   return { ...data, trace: {
     warehouseIds: warehouses.map(item => Number(item.warehouse_id)),
     effectiveDate, businessPeriod, periodClosed: false,
-    outgoing: matching.map(fund => Number(fund.amount)), fundConflict: matching.length !== funds.length,
+    ...check,
+    outgoing: matching.map(fund => Number(fund.amount)), fundConflict: check.fundState === 'fund_conflict',
     fundTransactions: matching.map(fund => ({
       id: Number(fund.id), businessDate: ymdOf(fund.happened_at),
       postingDate: ymdOf(fund.happened_at),
@@ -340,8 +343,8 @@ function assertRefundPreviewIdentity(row, expected) {
     || storedCashCents(row.amount) !== BigInt(expected.amountCents))) throw refundPreviewConflict()
 }
 
-async function execute(id, operator, scopeWarehouseIds = null, requestKey = null, { expectedPreview = null } = {}) {
-  if (expectedPreview && !requestKey) throw new AppError('退款预览须使用原请求键', 400)
+async function execute(id, operator, scopeWarehouseIds = null, requestKey = null, { expectedPreview = null, expectedVersion = null } = {}) {
+  if ((expectedPreview || expectedVersion != null) && !requestKey) throw new AppError('退款预览须使用原请求键', 400)
 
   const conn = await pool.getConnection()
   try {
@@ -360,6 +363,7 @@ async function execute(id, operator, scopeWarehouseIds = null, requestKey = null
       userId: operator?.userId ?? null,
       resourceType: 'refund_order',
       resourceId: id,
+      intent: expectedVersion == null ? undefined : { body: { expectedVersion, expectedPreview } },
     })
     if (requestState.replay) {
       await conn.rollback()
@@ -370,7 +374,6 @@ async function execute(id, operator, scopeWarehouseIds = null, requestKey = null
 
     const amountCents = checkedRefundCents(row.amount)
     const amount = cashNumber(amountCents)
-    const bizDate = row.refund_date || beijingTodayYmd()
     if (!row.account_id) {
       throw new AppError('该退款单未指定退款资金账户，无法执行退款（请取消后重新创建并选择退款账户）', 400, 'REFUND_ACCOUNT_REQUIRED')
     }
@@ -379,7 +382,15 @@ async function execute(id, operator, scopeWarehouseIds = null, requestKey = null
       throw new AppError('该退款单未关联账款记录，无法执行退款', 400)
     }
     // 统一加锁顺序：finance_accounts → reconciliation_statements → payment_records
-    await conn.query('SELECT id FROM finance_accounts WHERE id=? FOR UPDATE', [row.account_id])
+    const [[account]] = await conn.query(
+      'SELECT id,name,is_active FROM finance_accounts WHERE id=? AND deleted_at IS NULL FOR UPDATE', [row.account_id],
+    )
+    const bizDate = ymdOf(row.refund_date) || beijingTodayYmd()
+    if (expectedPreview && bizDate !== expectedPreview.effectiveDate) throw refundPreviewConflict()
+    if (expectedVersion != null && (!account || Number(account.is_active) !== 1
+        || expectedVersion !== confirmationVersion(row, amountCents, bizDate, account.name))) {
+      throw new AppError('退款内容或账户已变化，请刷新并重新核对后再执行', 409, 'REFUND_CONFIRMATION_CHANGED')
+    }
     const funds = await refundFunds(conn, row, { lock: true })
     if (funds.length) {
       if (expectedPreview) throw refundPreviewConflict()

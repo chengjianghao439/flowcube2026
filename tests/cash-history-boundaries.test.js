@@ -100,6 +100,7 @@ test('customer refund execute denies wrong warehouse before raw stored amount',a
  }
  const svc=load('modules/refunds/refund-orders.service.js',{
   '../../utils/readSnapshot': require('../backend/src/utils/readSnapshot'),
+  './refund-orders.proof': require('../backend/src/modules/refunds/refund-orders.proof'),
   '../payments/advance-refund-proof': require('../backend/src/modules/payments/advance-refund-proof'),
   '../payments/party-identity': require('../backend/src/modules/payments/party-identity'),
   '../payments/payment-balances': require('../backend/src/modules/payments/payment-balances'),

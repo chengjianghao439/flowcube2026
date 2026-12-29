@@ -143,6 +143,78 @@ async function scenarioRefundExecutes(ctx, log, token) {
   log.assert('重复执行未再次扣款', afterDup.paid === 500, `paid=${afterDup.paid}`)
 }
 
+async function scenarioRefundConfirmation({ pool, http }, log, token) {
+  log.section('执行退款须与经办人核对的单据、日期、账户和金额一致')
+  const sale = await seedSaleWithPaid(pool, 50, 30)
+  const accountName = randomRef('确认账户').slice(0, 26)
+  const account = await http.post('/api/finance/accounts', {
+    token, json: { name: accountName, type: 2, openingBalance: 100 },
+  })
+  const accountId = Number(account.data.data.id)
+  const created = await http.post('/api/refunds', { token, json: {
+    saleOrderId: sale.orderId, amount: 10.01, accountId, refundDate: '2026-08-10',
+  } })
+  const id = created.data.data.id
+  const path = '/api/refunds/' + id
+  const detail = async () => (await http.get(path + '?trace=1', { token })).data.data
+  const pending = await detail()
+  const submit = await http.post(path + '/submit', { token })
+  if (!submit.ok) throw new Error('退款确认夹具未提交')
+  const ready = await detail()
+  const original = ready.trace.confirmationVersion
+  log.assert('草稿无执行版本，已确认单据才提供版本，普通详情不扩大资金查询',
+    pending.trace.confirmationVersion == null && ready.trace.fundState === 'ready' && /^[a-f0-9]{64}$/.test(original)
+      && !(await http.get(path, { token })).data.data.trace)
+
+  const key = randomRef('RT')
+  const execute = (version, withKey = true) => http.post(path + '/execute', {
+    token, headers: withKey ? { 'X-Request-Key': key } : {}, json: { expectedVersion: version },
+  })
+  const update = (amount, date = '2026-08-10') =>
+    pool.query('UPDATE refund_orders SET amount=?,refund_date=? WHERE id=?', [amount, date, id])
+  await update(10.02)
+  const changed = await detail()
+  const stale = await execute(original ?? '0'.repeat(64))
+  log.assert('确认后多一分不能按新金额执行，资金与原账都不变',
+    stale.status === 409 && stale.data?.code === 'REFUND_CONFIRMATION_CHANGED'
+      && original !== changed.trace.confirmationVersion && (await readPaid(pool, sale.orderId)).paid === 30,
+    'status=' + stale.status)
+  await update(10.01, '2026-08-11')
+  const dateChanged = await execute(original)
+  await update(10.01)
+  await pool.query('UPDATE finance_accounts SET name=? WHERE id=?', [accountName+'乙',accountId])
+  const renamed = await execute(original)
+  await pool.query('UPDATE finance_accounts SET name=?,is_active=0 WHERE id=?', [accountName,accountId])
+  const inactive = await detail()
+  const disabled = await execute(original)
+  await pool.query('UPDATE finance_accounts SET is_active=1 WHERE id=?', [accountId])
+  log.assert('日期改变、账户更名或停用均须重新核对，停用时不提供执行版本',
+    dateChanged.data?.code === 'REFUND_CONFIRMATION_CHANGED' && renamed.data?.code === 'REFUND_CONFIRMATION_CHANGED'
+      && disabled.status === 409 && inactive.trace.fundState === 'account_unavailable' && !inactive.trace.confirmationVersion)
+  await update('1.002')
+  const fractional = await detail()
+  await update(10.01)
+  const malformed = await execute('invalid')
+  const missing = await execute(original, false)
+  const funds = () => dbQuery(pool, 'SELECT amount FROM finance_account_transactions WHERE account_id=? AND biz_id=?', [accountId, id])
+  log.assert('非分金额可读但不能确认，非法版本和缺请求键均不落钱',
+    fractional.trace.fundState === 'invalid_amount' && !fractional.trace.confirmationVersion
+      && malformed.status === 400 && missing.status === 400 && !(await funds()).length)
+  const done = await execute(original)
+  const replay = await execute(original)
+  const conflict = await execute(changed.trace.confirmationVersion)
+  const completed = await detail()
+  log.assert('原版本办理后可回原回执，换版本不能复用回执，已完成只显示匹配的一笔出账',
+    done.ok && replay.ok && conflict.status === 409 && conflict.data?.code === 'REQUEST_BODY_CONFLICT'
+      && completed.trace.fundState === 'issued' && !completed.trace.confirmationVersion
+      && (await funds()).length === 1 && (await readPaid(pool, sale.orderId)).paid === 19.99)
+  await pool.query('UPDATE refund_orders SET status=2 WHERE id=?', [id])
+  const duplicate = await detail()
+  await pool.query('UPDATE refund_orders SET status=3 WHERE id=?', [id])
+  log.assert('状态待退但已有出账，核对后不提供可执行版本',
+    duplicate.trace.fundState === 'fund_conflict' && !duplicate.trace.confirmationVersion)
+}
+
 async function scenarioRefundSnapshot({ pool, http }, log, token) {
   const { interleave } = require('./helpers/interleaved-read')
   const service = require('../backend/src/modules/refunds/refund-orders.service')
@@ -515,6 +587,7 @@ async function main() {
     await scenarioRefundFundOrigin(ctx, log, token)
     await scenarioIndependentRefunds(ctx, log, token)
     await scenarioRefundSnapshot(ctx, log, token)
+    await scenarioRefundConfirmation(ctx, log, token)
     await scenarioRefundListScope(ctx, log)
   } finally {
     await ctx.pool.query("UPDATE sys_users SET allow_self_approve=0 WHERE username='smoke_admin'").catch(() => {})
