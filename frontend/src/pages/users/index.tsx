@@ -119,7 +119,7 @@ export default function UsersPage() {
         const canEditRow = canUpdate && !targetProtected
         if (!canEditRow && items.length === 0) return null
         return (
-          <TableActionsMenu
+          <TableActionsMenu menuHeading={row.username}
             primaryLabel={canEditRow ? '编辑' : items[0].label}
             primaryVariant={!canEditRow && items[0].destructive ? 'destructive' : 'outline'}
             onPrimaryClick={() => (canEditRow ? handleEdit(row) : items[0].onClick())}

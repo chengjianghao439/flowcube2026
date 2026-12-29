@@ -202,7 +202,7 @@ export default function ApprovalFlowsPage() {
       title: '操作',
       width: 120,
       render: (_, row) => (
-        <TableActionsMenu
+        <TableActionsMenu menuHeading={row.name}
           primaryLabel="编辑"
           primaryVariant="outline"
           onPrimaryClick={() => openEdit(row)}
@@ -238,8 +238,8 @@ export default function ApprovalFlowsPage() {
 
           </DialogHeader>
           <div className="fc-form-dialog-body">
-          <fieldset disabled={draft.locked} className="space-y-4 py-2">
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-5 gap-y-4">
+          <fieldset disabled={draft.locked} className="space-y-3 py-1">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-5 gap-y-2">
               <div className="space-y-2">
                 <Label htmlFor={`${inputId}-bizType`}>业务类型</Label>
                 <Select value={form.bizType} onValueChange={value => setForm({ ...form, bizType: value })} disabled={!!editing || draft.locked}>
@@ -252,7 +252,7 @@ export default function ApprovalFlowsPage() {
                 <Input id={`${inputId}-name`} value={form.name} onChange={(e: React.ChangeEvent<HTMLInputElement>) => setForm({ ...form, name: e.target.value })} placeholder="如：采购单多级审批" />
               </div>
             </div>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-5 gap-y-4">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-5 gap-y-2">
               <div className="space-y-2">
                 <Label htmlFor={`${inputId}-minAmount`}>适用金额下限（含）</Label>
                 <Input id={`${inputId}-minAmount`} type="number" min={0} value={form.minAmount} onChange={(e: React.ChangeEvent<HTMLInputElement>) => setForm({ ...form, minAmount: e.target.value })} placeholder="0" />
@@ -269,7 +269,7 @@ export default function ApprovalFlowsPage() {
                 <Button type="button" size="sm" variant="outline" onClick={addStep}>添加节点</Button>
               </div>
               {form.steps.map((s, i) => (
-                <div key={i} className="fc-approval-step space-y-3">
+                <div key={i} className="fc-approval-step space-y-2">
                   <div className="flex items-center justify-between gap-2">
                     <h3 className="text-sm font-semibold">第 {s.stepOrder} 级</h3>
                     {form.steps.length > 1 && (
@@ -284,7 +284,7 @@ export default function ApprovalFlowsPage() {
                       </div>
                     )}
                   </div>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-5 gap-y-4">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-5 gap-y-2">
                     <div className="space-y-1">
                       <Label htmlFor={`${inputId}-step-${i}-approverType`}>第 {s.stepOrder} 级审批人类型</Label>
                       <Select value={String(s.approverType)} onValueChange={value => setStep(i, { approverType: Number(value) })} disabled={draft.locked}>
@@ -339,7 +339,7 @@ export default function ApprovalFlowsPage() {
               ))}
               {form.steps.length > 0 && (
                 <div className="rounded-lg border border-border bg-muted/30 px-3 py-2.5">
-                  <p className="mb-2 text-xs font-medium text-muted-foreground">审批链预览（共 {form.steps.length} 级）</p>
+                  <p className="mb-1 text-xs font-medium text-muted-foreground">审批链预览（共 {form.steps.length} 级）</p>
                   <ol className="flex flex-wrap items-center gap-2 text-xs">
                     {form.steps.map((s, idx) => (
                       <li key={idx} className="flex items-center gap-2">

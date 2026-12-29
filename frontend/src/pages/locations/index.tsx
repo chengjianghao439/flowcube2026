@@ -1,3 +1,4 @@
+import { FormField } from '@/components/shared/FormField'
 import { usePermission } from '@/hooks/usePermission'
 import { PERMISSIONS } from '@/lib/permission-codes'
 /**
@@ -41,6 +42,10 @@ function buildCode(zone: string, aisle: string, rack: string, level: string, pos
   const pad = (v: string) => v.trim().padStart(2, '0')
   return `${zone.trim()}${pad(aisle)}-${pad(rack)}-${pad(level)}${pad(position)}`
 }
+
+const segments = [
+  ['zone', '库区'], ['aisle', '通道'], ['rack', '货架'], ['level', '层'], ['position', '位'],
+] as const
 
 export default function LocationsPage() {
   const { can } = usePermission()
@@ -91,10 +96,14 @@ export default function LocationsPage() {
    * 新建及原分段完整的库位，在分段缺失时清空过期编码，阻止保存不一致的地址。
    * 只有打开时分段不全的历史库位保留原手写编码；补齐五段后仍正常生成。
    */
-  const SEGMENT_KEYS = new Set<keyof CreateLocationParams>(['zone', 'aisle', 'rack', 'level', 'position'])
+  const missingSegments = segments.filter(([key]) => !form[key]?.trim()).map(([, label]) => label)
+  const missing = [
+    !form.warehouseId && '选择仓库',
+    !legacyCode && missingSegments.length > 0 && `填写「${missingSegments.join('、')}」`,
+  ].filter(Boolean).join('并')
   const set = (k: keyof CreateLocationParams, v: string | number) => setForm(f => {
     const next = { ...f, [k]: v }
-    if (SEGMENT_KEYS.has(k)) {
+    if (segments.some(([key]) => key === k)) {
       const code = buildCode(String(next.zone ?? ''), String(next.aisle ?? ''), String(next.rack ?? ''), String(next.level ?? ''), String(next.position ?? ''))
       next.code = code || legacyCode
     }
@@ -131,13 +140,12 @@ export default function LocationsPage() {
   ].filter(Boolean) as { key: string; label: string; onRemove: () => void }[]
 
   const columns: TableColumn<Location>[] = [
-    { key: 'code',          title: '库位编号', width: 220,
+    { key: 'code',          title: '库位编号', width: 166,
       render: v => <span className="text-doc-code-strong">{v as string}</span> },
-    { key: 'warehouseName', title: '仓库', width: 140,
-      render: v => (v as string | null) ?? <span className="text-muted-foreground">—</span> },
-    { key: 'zone',    title: '库区', render: v => (v as string | null) ?? <span className="text-muted-foreground">—</span> },
-    { key: 'aisle',   title: '通道', render: v => (v as string | null) ?? <span className="text-muted-foreground">—</span> },
-    { key: 'rack',    title: '货架', render: v => (v as string | null) ?? <span className="text-muted-foreground">—</span> },
+    { key: 'warehouseName', title: '仓库 / 库区', width: 156,
+      render: (_, row) => [row.warehouseName, row.zone].filter(Boolean).join(' · ') || '—' },
+    { key: 'aisle',   title: '通道', width: 100, render: v => (v as string | null) ?? <span className="text-muted-foreground">—</span> },
+    { key: 'rack',    title: '货架', width: 100, render: v => (v as string | null) ?? <span className="text-muted-foreground">—</span> },
     { key: 'capacity', title: '容量', width: 80, align: 'right', render: v => <span className="tabular-nums">{String(v ?? 0)}</span> },
     { key: 'status', title: '状态', width: 80,
       render: v => <SoftStatusLabel label={STATUS_LABEL[v as number]} tone={activeTone(Number(v) === 1)} /> },
@@ -163,7 +171,7 @@ export default function LocationsPage() {
         recordUnit="个"
         deleteApi={(id) => deleteLocationApi(id, { skipGlobalError: true })}
         deleteMessage="库位被库存引用后不能删除；如需停用，请编辑并取消启用。"
-        createLabel="新建库位"
+        createLabel="新增库位"
         saveSuccessMessage={(editing) => editing ? '库位已保存' : '库位已创建'}
         formWidthClass="max-w-2xl"
         onOpen={handleOpen}
@@ -175,7 +183,7 @@ export default function LocationsPage() {
           </>
         }
         renderActions={(row, helpers) => (
-          <TableActionsMenu
+          <TableActionsMenu menuHeading={row.code}
             primaryLabel="打印"
             primaryVariant="outline"
             primaryDisabled={printMut.isPending && printMut.variables === row.id}
@@ -195,28 +203,25 @@ export default function LocationsPage() {
         renderToolbar={<QueryChips chips={chips.map(({ key, label, onRemove }) => ({ key, text: label, onClear: onRemove }))} onClearAll={clearAll} />}
         renderForm={(editing, _open, locked) => (
           <div className="space-y-3 py-2">
-            <div>
-              <Label htmlFor="location-warehouse">仓库</Label>
-              <WarehouseSelect
-                id="location-warehouse"
-                disabled={locked || !!editing}
+            <FormField id="location-warehouse" label="仓库" required={!editing}>
+              {field => <WarehouseSelect {...field} disabled={locked || !!editing}
                 value={form.warehouseId || null}
                 onChange={id => !locked && set('warehouseId', id ?? 0)}
-                placeholder="选择仓库"
-                className="mt-1"
-              />
-            </div>
-            <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-3">
-              <div><Label htmlFor="location-zone">库区</Label><Input id="location-zone" className="mt-1" placeholder="如 A" value={form.zone ?? ''} onChange={e => set('zone', e.target.value)} /></div>
-              <div><Label htmlFor="location-aisle">通道</Label><Input id="location-aisle" className="mt-1" placeholder="如 01" value={form.aisle ?? ''} onChange={e => set('aisle', e.target.value)} /></div>
-              <div><Label htmlFor="location-rack">货架</Label><Input id="location-rack" className="mt-1" placeholder="如 01" value={form.rack ?? ''} onChange={e => set('rack', e.target.value)} /></div>
-              <div><Label htmlFor="location-level">层</Label><Input id="location-level" className="mt-1" placeholder="如 01" value={form.level ?? ''} onChange={e => set('level', e.target.value)} /></div>
-              <div><Label htmlFor="location-position">位</Label><Input id="location-position" className="mt-1" placeholder="如 01" value={form.position ?? ''} onChange={e => set('position', e.target.value)} /></div>
+                placeholder="选择仓库" />}
+            </FormField>
+            <div className="grid grid-cols-3 gap-3">
+              {segments.map(([key, label]) => (
+                <FormField key={key} id={`location-${key}`} label={label} required={!legacyCode}>
+                  {field => <Input {...field} placeholder={key === 'zone' ? '如 A' : '如 01'}
+                    value={form[key] ?? ''} onChange={e => set(key, e.target.value)} />}
+                </FormField>
+              ))}
               <div>
                 <Label htmlFor="location-code">库位编码</Label>
                 <Input id="location-code" className="mt-1 bg-muted/50 font-mono" placeholder="自动生成" value={form.code} readOnly />
               </div>
             </div>
+            {missing && !locked && <p role="status" className="text-helper">还需{missing}{!form.code && '，填齐后自动生成库位编码'}。</p>}
             <div><Label htmlFor="location-capacity">容量</Label><Input id="location-capacity" className="mt-1" type="number" min={0} value={form.capacity} onChange={e => set('capacity', +e.target.value)} /></div>
             {editing && (
               <div>

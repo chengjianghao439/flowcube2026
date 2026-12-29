@@ -1,3 +1,4 @@
+import { PdaTaskCount } from '@/components/pda/PdaTaskCount'
 /**
  * PDA 收货任务列表
  * 路由：/pda/inbound
@@ -154,9 +155,7 @@ export default function PdaInboundPage() {
       <PdaHeader title="收货订单" onBack={() => navigate('/pda')} right={<PdaRefreshButton loading={isFetching && !isFetchingNextPage} onRefresh={() => refetch()} />} />
       <div className="max-w-md mx-auto px-4 py-4 pb-[max(1.5rem,var(--pda-padding-bottom,0px))] space-y-3">
         {!isLoading && !initialLoadError && tasks.length > 0 && (
-          <p className="text-xs text-muted-foreground tabular-nums">
-            {hasNextPage ? `已显示 ${tasks.length} / 共 ${totalCount} 个待收货任务` : `${totalCount} 个待收货任务`}
-          </p>
+          <PdaTaskCount label="待收货" total={totalCount} unit="个任务" shown={hasNextPage ? tasks.length : undefined} />
         )}
         {isLoading && <PdaListSkeleton />}
         {initialLoadError && <PdaQueryError onRetry={() => { void refetch() }} />}

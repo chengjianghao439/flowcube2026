@@ -1,3 +1,4 @@
+import { ReportRefresh } from '@/components/shared/ReportRefresh'
 import { ReportQueryFeedback } from './ReportQueryFeedback'
 import { money, qty } from '@/lib/format'
 import KeepAliveSection from '@/components/shared/KeepAliveSection'
@@ -58,17 +59,17 @@ export default function InventoryAgingPage() {
   ].filter(Boolean) as { key: string; text: string; onClear: () => void }[]
 
   const agingCols: TableColumn<AgingItem>[] = [
-    { ...productIdentityColumns({ compact: true })[0], width: 330 },
+    { ...productIdentityColumns({ compact: true })[0], width: 220 },
     { key: 'warehouseName', title: '仓库', width: 136 },
     { key: 'qty0_30', title: '0-30天', width: 82, align: 'right', render: v => <span className="tabular-nums">{fmtQty(v)}</span> },
     { key: 'qty30_60', title: '30-60天', width: 90, align: 'right', render: v => <span className="tabular-nums">{fmtQty(v)}</span> },
     { key: 'qty60_90', title: '60-90天', width: 90, align: 'right', render: v => <span className="tabular-nums">{fmtQty(v)}</span> },
     { key: 'qty90p', title: '90+天', width: 78, align: 'right', render: v => Number(v) > 0 ? <span className="tabular-nums font-medium text-warning-ink">{fmtQty(v)}</span> : <span className="tabular-nums text-muted-foreground">—</span> },
     { key: 'totalQty', title: '合计', width: 74, align: 'right', render: v => <span className="tabular-nums font-medium">{fmtQty(v)}</span> },
-    { key: 'avgAgeDays', title: '平均存放时长', width: 105, align: 'right', render: v => <span className="tabular-nums">{Number(v)} 天</span> },
+    { key: 'avgAgeDays', title: '平均存放时长', width: 100, align: 'right', render: v => <span className="tabular-nums">{Number(v)} 天</span> },
     { key: 'totalValue', title: '金额', width: 110, align: 'right', render: v => <span className="tabular-nums">{money(Number(v))}</span> },
-    { key: 'lastOutboundAt', title: '最后出库', width: 150, render: v => <span className="tabular-nums">{formatDisplayDateTime(v)}</span> },
-    { key: 'isStale', title: '滞销状态', width: 124, render: (_, r) => (
+    { key: 'lastOutboundAt', title: '最后出库', width: 128, render: v => <span className="tabular-nums">{formatDisplayDateTime(v)}</span> },
+    { key: 'isStale', title: '滞销状态', width: 98, render: (_, r) => (
       r.isStale
         ? <SoftStatusLabel label={r.daysSinceOutbound == null ? '从未出库' : `${r.daysSinceOutbound} 天未出库`} tone="danger" />
         : <span className="text-xs text-muted-foreground">正常</span>
@@ -83,7 +84,7 @@ export default function InventoryAgingPage() {
         actions={
           <div className="flex items-center gap-2">
             <Button variant="outline" onClick={() => setQueryOpen(true)}>查询</Button>
-            <Button disabled={agingQ.isFetching} onClick={() => void agingQ.refetch()}>{agingQ.isFetching ? '正在刷新…' : '刷新'}</Button>
+            <ReportRefresh busy={agingQ.isFetching} onRefresh={() => void agingQ.refetch()} />
           </div>
         }
       />

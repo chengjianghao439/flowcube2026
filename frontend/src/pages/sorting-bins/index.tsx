@@ -1,3 +1,5 @@
+import { FormField } from '@/components/shared/FormField'
+import { SecondaryActions } from '@/components/shared/CompactDisclosure'
 /**
  * 分拣格管理页
  * 路由：/sorting-bins
@@ -415,7 +417,7 @@ function SortingBinsManagementPage({ notice }: { notice?: ReactNode }) {
         listQuery={listQuery}
         deleteApi={(id) => deleteSortingBinApi(id)}
         deleteMessage="确认删除该分拣格？"
-        createLabel="新建分拣格"
+        createLabel="新增分拣格"
         saveSuccessMessage={(editing) => editing ? '已更新' : '分拣格已创建'}
         formWidthClass="max-w-2xl"
         onOpen={handleOpen}
@@ -428,13 +430,15 @@ function SortingBinsManagementPage({ notice }: { notice?: ReactNode }) {
               ...(warehouseFilter ? { warehouseId: String(warehouseFilter) } : {}),
             }).catch(e => toast.error((e as Error).message))}>导出 Excel</Button>
             <Button variant="outline" onClick={() => setQueryOpen(true)}>查询</Button>
-            {can(PERMISSIONS.WAREHOUSE_TASK_ASSIGN) && <Button variant="outline" onClick={() => setAssignOpen(true)}>补分配分拣格</Button>}
-            {can(PERMISSIONS.SORTING_BIN_MANAGE) && (
-              <Button variant="outline" disabled={!canPrintList} onClick={() => {
-                if (canPrintList) setBatchPrintOpen(true)
-              }}>批量打印条码</Button>
-            )}
-            {can(PERMISSIONS.SORTING_BIN_MANAGE) && <Button variant="outline" onClick={() => setBatchOpen(true)}>批量创建</Button>}
+            {(can(PERMISSIONS.SORTING_BIN_MANAGE) || can(PERMISSIONS.WAREHOUSE_TASK_ASSIGN)) && <SecondaryActions label="批量操作">
+              {can(PERMISSIONS.WAREHOUSE_TASK_ASSIGN) && <Button variant="outline" onClick={() => setAssignOpen(true)}>补分配分拣格</Button>}
+              {can(PERMISSIONS.SORTING_BIN_MANAGE) && (
+                <Button variant="outline" disabled={!canPrintList} onClick={() => {
+                  if (canPrintList) setBatchPrintOpen(true)
+                }}>批量打印条码</Button>
+              )}
+              {can(PERMISSIONS.SORTING_BIN_MANAGE) && <Button variant="outline" onClick={() => setBatchOpen(true)}>批量创建</Button>}
+            </SecondaryActions>}
           </>
         }
         renderToolbar={<QueryChips chips={chips.map(({ key, label, onRemove }) => ({ key, text: label, onClear: onRemove }))} onClearAll={clearAll} />}
@@ -477,18 +481,18 @@ function SortingBinsManagementPage({ notice }: { notice?: ReactNode }) {
           </div>
         ) : (
           <div className="space-y-4 py-2">
-            <div><Label htmlFor="sorting-bin-code">编号</Label><Input id="sorting-bin-code" className="mt-1" placeholder="如 A01" value={form.code} onChange={e => setForm(f => ({ ...f, code: e.target.value }))} /></div>
-            <div>
-              <Label htmlFor="sorting-bin-warehouse">仓库</Label>
-              <WarehouseSelect
-                id="sorting-bin-warehouse"
-                className="mt-1"
-                disabled={locked}
+            <FormField id="sorting-bin-code" label="编号" required>
+              {field => <Input {...field} placeholder="如 A01" value={form.code} onChange={e => setForm(f => ({ ...f, code: e.target.value }))} />}
+            </FormField>
+            <FormField id="sorting-bin-warehouse" label="仓库" required>
+              {field => <WarehouseSelect {...field} disabled={locked}
                 value={form.warehouseId ? Number(form.warehouseId) : null}
                 onChange={id => !locked && setForm(f => ({ ...f, warehouseId: id ? String(id) : '' }))}
-                placeholder="选择仓库"
-              />
-            </div>
+                placeholder="选择仓库" />}
+            </FormField>
+            {!locked && (!form.code || !form.warehouseId) && <p role="status" className="text-helper">
+              还需{[!form.code && '填写编号', !form.warehouseId && '选择仓库'].filter(Boolean).join('并')}。
+            </p>}
             <div><Label htmlFor="sorting-bin-remark">备注</Label><Input id="sorting-bin-remark" className="mt-1" placeholder="可选" value={form.remark} onChange={e => setForm(f => ({ ...f, remark: e.target.value }))} /></div>
           </div>
         )}

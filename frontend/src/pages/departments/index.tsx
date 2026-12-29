@@ -282,7 +282,7 @@ export default function DepartmentsPage() {
                 新增子部门
               </Button>
             )}
-            {(canUpdate || canDelete) && <TableActionsMenu
+            {(canUpdate || canDelete) && <TableActionsMenu menuHeading={row.dept.name}
               primaryLabel={canUpdate ? '编辑' : '删除'}
               primaryVariant={canUpdate ? 'outline' : 'destructive'}
               onPrimaryClick={() => (canUpdate ? openEdit(row.dept) : setDeleteTarget(row.dept))}

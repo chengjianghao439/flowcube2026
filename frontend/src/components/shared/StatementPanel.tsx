@@ -147,11 +147,11 @@ export const StatementPanel = forwardRef<StatementPanelHandle, Props>(function S
         items.push({ label: '解锁', onClick: () => unlockMut.mutate(r.id), disabled: unlockMut.isPending })
       }
       // 草稿：主操作=确认；已确认/已核销：主操作=导出对账单发对方
-      if (r.status === 1 && !canConfirm) return <TableActionsMenu primaryLabel="明细" primaryVariant="outline" onPrimaryClick={() => setDetailId(r.id)} items={[]} />
+      if (r.status === 1 && !canConfirm) return <TableActionsMenu menuHeading={r.statementNo} primaryLabel="明细" primaryVariant="outline" onPrimaryClick={() => setDetailId(r.id)} items={[]} />
       return r.status === 1 ? (
-        <TableActionsMenu primaryLabel="确认" onPrimaryClick={() => confirmMut.mutate(r.id)} primaryDisabled={confirmMut.isPending} items={items} />
+        <TableActionsMenu menuHeading={r.statementNo} primaryLabel="确认" onPrimaryClick={() => confirmMut.mutate(r.id)} primaryDisabled={confirmMut.isPending} items={items} />
       ) : (
-        <TableActionsMenu
+        <TableActionsMenu menuHeading={r.statementNo}
           primaryLabel="导出对账单"
           primaryVariant="outline"
           onPrimaryClick={() => downloadExport(`/export/statements/${r.id}`, {}).catch(e => toast.error((e as Error).message))}

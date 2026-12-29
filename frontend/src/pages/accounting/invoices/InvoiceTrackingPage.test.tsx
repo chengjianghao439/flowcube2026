@@ -234,3 +234,21 @@ it('明确清空已有备注后不会被旧服务的空值回退恢复，税额�
   expect(changes.remark ?? invoice.remark).toBe('')
   expect(changes).toMatchObject({ revision: 7, taxRate: .10, taxAmount: 10.27 })
 })
+
+it('输入、清空或切换发票视图后，检索框持续关联当前范围和可检索字段', async () => {
+  await act(async () => root.render(<MemoryRouter><QueryClientProvider client={client}><InvoiceTrackingPage /></QueryClientProvider></MemoryRouter>))
+  for (const [tab, label, field] of [
+    ['销售开票', '搜索销售发票', '客户'],
+    ['采购收票', '搜索采购发票', '供应商'],
+    ['发票记录', '搜索发票记录', '关联单号'],
+  ]) {
+    await click(tab)
+    const input = host.querySelector<HTMLInputElement>('input[type="search"]')!
+    for (const value of ['261229', '']) {
+      await act(async () => { fireEvent.change(input, { target: { value } }) })
+      expect(input.value).toBe(value)
+      expect(input.labels?.[0].textContent).toBe(label)
+      expect(document.getElementById(input.getAttribute('aria-describedby')!)?.textContent).toContain(field)
+    }
+  }
+})

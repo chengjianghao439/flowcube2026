@@ -150,7 +150,7 @@ export default function SettingsPage() {
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-2">
-                <span className="rounded-md bg-muted px-2.5 py-1 font-mono text-xs font-medium text-foreground tabular-nums">
+                <span className="rounded-label bg-muted px-2.5 py-1 font-mono text-xs font-medium text-foreground tabular-nums">
                   v{CURRENT_ERP_WEB_VERSION}
                 </span>
                 {isDesktop && typeof getElectronBridge()?.triggerUpdateCheck === 'function' && (

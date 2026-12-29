@@ -48,7 +48,7 @@ const click = async (el: HTMLElement | undefined | null, key?: string) => {
   await settle()
 }
 async function open(index = 0) {
-  const menus = () => document.querySelectorAll<HTMLButtonElement>('button[aria-label="更多操作"]')
+  const menus = () => document.querySelectorAll<HTMLButtonElement>('button[aria-label^="更多操作 SYN-EXP-R"]')
   await vi.waitFor(() => expect(menus().length).toBeGreaterThan(index))
   await click(menus()[index], 'ArrowDown')
   const action = () => [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(el => el.textContent === '付款')
@@ -484,7 +484,7 @@ it('原请求重试在明细核实期间过期，付款发送前仍须拦截', a
 
 it('仅有报销管理和付款权不能在账户查看失效时沿用旧选项', async () => {
   await change([...permissions.filter(code => code !== P.FINANCE_ACCOUNT_VIEW), P.FINANCE_EXPENSE_UPDATE])
-  const menu = document.querySelector<HTMLButtonElement>('button[aria-label="更多操作"]')
+  const menu = document.querySelector<HTMLButtonElement>('button[aria-label="更多操作 SYN-EXP-R85"]')
   await click(menu, 'ArrowDown')
   const action = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(el => el.textContent?.startsWith('付款'))
   expect(action?.getAttribute('aria-disabled')).toBe('true')

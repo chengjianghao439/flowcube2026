@@ -66,18 +66,20 @@ export default function CarriersPage() {
   }
 
   const columns: TableColumn<Carrier>[] = [
-    { key: 'code', title: '编号', width: 120 },
-    { key: 'name', title: '承运商名称', width: 180 },
-    { key: 'platformCode', title: '对接平台', width: 130, render: v => WAYBILL_PLATFORM_ALL.find(o => o.value === v)?.label || '未设置' },
-    { key: 'monthlyAccount', title: '月结账号', width: 160, render: v => (v as string) || '未填写' },
-    { key: 'accountBinding', title: '快递账号', width: 130, render: (_, row) => (!row.platformCode || ['sf', 'deppon'].includes(row.platformCode)) && can(PERMISSIONS.CARRIER_VIEW) ? <Button variant="link" className="px-0" onClick={() => navigate(`/carrier-accounts?carrierId=${row.id}`)}>{can(PERMISSIONS.CARRIER_UPDATE) ? '管理月结账号' : '查看月结账号'}</Button> : '—' },
+    { key: 'code', title: '编号', width: 98 },
+    { key: 'name', title: '承运商名称', width: 145 },
+    { key: 'platformCode', title: '对接平台', width: 112, render: v => WAYBILL_PLATFORM_ALL.find(o => o.value === v)?.label || '未设置' },
+    { key: 'monthlyAccount', title: '月结账号', width: 134, render: v => (v as string) || '未填写' },
+    { key: 'accountBinding', title: '快递账号', width: 120, render: (_, row) => (!row.platformCode || ['sf', 'deppon'].includes(row.platformCode)) && can(PERMISSIONS.CARRIER_VIEW) ? <Button variant="link" className="px-0" onClick={() => navigate(`/carrier-accounts?carrierId=${row.id}`)}>{can(PERMISSIONS.CARRIER_UPDATE) ? '管理月结账号' : '查看月结账号'}</Button> : '—' },
     { key: 'type',     title: '类型', width: 80,
       render: v => CARRIER_TYPE_LABELS[v as CarrierType] },
-    { key: 'contact',  title: '联系人',
-      render: v => (v as string) || <span className="text-muted-foreground">—</span> },
-    { key: 'phone',    title: '电话',
-      render: v => (v as string) || <span className="text-muted-foreground">—</span> },
-    { key: 'waybillEnabled', title: '电子面单', width: 130, render: v => <SoftStatusLabel label={v ? '已启用' : '未启用'} tone={v ? 'success' : 'draft'} /> },
+    { key: 'contact', title: '联系人 / 电话', width: 150, render: (_, row) => (
+      <div className="leading-5 [overflow-wrap:anywhere]">
+        {row.contact || (!row.phone && '—')}
+        {row.phone && <div className="text-xs tabular-nums text-muted-foreground">{row.phone}</div>}
+      </div>
+    ) },
+    { key: 'waybillEnabled', title: '电子面单', width: 106, render: v => <SoftStatusLabel label={v ? '已启用' : '未启用'} tone={v ? 'success' : 'draft'} /> },
     { key: 'isActive', title: '状态', width: 80,
       render: v => <SoftStatusLabel label={v ? '启用' : '停用'} tone={activeTone(v as boolean)} /> },
   ]
@@ -96,7 +98,7 @@ export default function CarriersPage() {
       recordUnit="个"
       deleteApi={(id) => deleteCarrierApi(id, { skipGlobalError: true })}
       deleteMessage="确认删除该承运商？删除后不可恢复。"
-      createLabel="新建承运商"
+      createLabel="新增承运商"
       saveSuccessMessage={(editing) => editing ? '承运商已保存' : '承运商已创建'}
       formWidthClass="max-w-3xl"
       headerActions={<>

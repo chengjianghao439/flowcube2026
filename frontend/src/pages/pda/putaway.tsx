@@ -1,3 +1,4 @@
+import { PdaTaskCount } from '@/components/pda/PdaTaskCount'
 /**
  * PDA 上架（收货订单）— 路由 /pda/putaway 与 /pda/putaway/:id
  * - /pda/putaway：展示待上架收货单列表 + 支持盲扫待上架库存条码直达对应收货单上架
@@ -110,7 +111,7 @@ function PutawaySelectStep() {
       <div className="flex-1 overflow-y-auto">
         <div className="max-w-md mx-auto px-4 py-4 pb-[max(1.5rem,var(--pda-padding-bottom,0px))] space-y-3">
           {!isLoading && !isError && tasks.length > 0 && (
-            <p className="text-xs text-muted-foreground tabular-nums">{tasks.length} 单待上架</p>
+            <PdaTaskCount label="待上架" total={tasks.length} unit="单" />
           )}
           {isLoading && <PdaListSkeleton />}
           {isError && <PdaQueryError onRetry={() => { void refetch() }} />}
@@ -376,7 +377,7 @@ function PutawayRunner({ taskId, task }: { taskId: number; task: InboundTask }) 
                         type="button"
                         disabled={engine.scanning || putawayAction.submitBlocked || Boolean(putawayAction.pendingRecord)}
                         onClick={() => engine.reset()}
-                        className="inline-flex min-h-11 shrink-0 items-center rounded-xl border border-primary/30 bg-background px-3 text-xs font-medium text-primary disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                        className="inline-flex min-h-11 shrink-0 items-center rounded-md border border-primary/30 bg-background px-3 text-xs font-medium text-primary disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                       >
                         取消重扫
                       </button>
@@ -391,7 +392,7 @@ function PutawayRunner({ taskId, task }: { taskId: number; task: InboundTask }) 
                     <span>{primarySuggestion ? '推荐目标库位' : '目标库位'}</span>
                   </div>
                   {primarySuggestionSource && (
-                    <span className={`rounded-md px-2 py-0.5 text-xs font-semibold ${
+                    <span className={`rounded-label px-2 py-0.5 text-xs font-semibold ${
                       primarySuggestion?.source?.startsWith('bound_')
                         ? 'bg-primary/10 text-primary'
                         : 'bg-muted text-muted-foreground'
@@ -409,7 +410,7 @@ function PutawayRunner({ taskId, task }: { taskId: number; task: InboundTask }) 
                       <div className="flex flex-wrap items-center gap-1.5 text-xs">
                         <span className="text-muted-foreground">备选：</span>
                         {suggestedLocations.slice(1).map((loc) => (
-                          <span key={loc.locationId} className="rounded-md border border-border bg-muted/50 px-2 py-0.5 font-mono text-foreground [overflow-wrap:anywhere]">
+                          <span key={loc.locationId} className="rounded-label border border-border bg-muted/50 px-2 py-0.5 font-mono text-foreground [overflow-wrap:anywhere]">
                             {loc.locationCode}
                           </span>
                         ))}

@@ -94,7 +94,7 @@ function CameraOverlay({ onCancel, scanning }: { onCancel: () => void; scanning:
         <button
           type="button"
           onClick={onCancel}
-          className="pointer-events-auto mt-4 min-h-11 rounded-xl bg-background/90 px-8 py-2.5 text-sm font-medium text-foreground shadow-lg motion-safe:active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          className="pointer-events-auto mt-4 min-h-11 rounded-md bg-background/90 px-8 py-2.5 text-sm font-medium text-foreground shadow-lg motion-safe:active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         >
           取消
         </button>

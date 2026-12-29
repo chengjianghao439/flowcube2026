@@ -1,3 +1,4 @@
+import { PdaQuantityBadge } from '@/components/pda/PdaQuantityBadge'
 import { progressPercent } from '@/lib/progressPercent'
 import PdaOverviewText from '@/components/pda/PdaOverviewText'
 import PdaReturnContainerInfo, { PdaReturnQuantity } from '@/components/pda/PdaReturnContainerInfo'
@@ -21,7 +22,7 @@ import {
 import type { SaleAdjustmentRequest } from '@/api/sale'
 import { getLocationByCodeApi } from '@/api/locations'
 import PdaHeader, { PdaRefreshButton } from '@/components/pda/PdaHeader'
-import PdaCard from '@/components/pda/PdaCard'
+import PdaCard, { PdaDocumentSummary } from '@/components/pda/PdaCard'
 import PdaFlowSteps from '@/components/pda/PdaFlowSteps'
 import PdaTaskListCard from '@/components/pda/PdaTaskListCard'
 import PdaBottomBar from '@/components/pda/PdaBottomBar'
@@ -136,9 +137,9 @@ function AdjustmentListPage() {
         {!loadingAll && !allError && (requests.length > 0 || tasks.length > 0) && (
           <p className="text-xs text-muted-foreground tabular-nums">
             {[
-              reqQuery.isError ? '截停申请加载失败' : requests.length ? `待核查截停 ${requests.length} 笔` : null,
-              isError ? '归还任务加载失败' : tasks.length ? `待拆箱/归还 ${tasks.length} 笔` : null,
-            ].filter(Boolean).join(' · ')}
+              reqQuery.isError ? '截停申请加载失败' : requests.length ? `待核查截停 · ${requests.length} 笔` : null,
+              isError ? '归还任务加载失败' : tasks.length ? `待拆箱/归还 · ${tasks.length} 笔` : null,
+            ].filter(Boolean).join('　/　')}
           </p>
         )}
         {loadingAll && <PdaListSkeleton />}
@@ -254,10 +255,6 @@ function AdjustmentListPage() {
               const remainingSteps = t.containerReturnsRemaining + t.packageVoidsRemaining
               const doneSteps = Math.max(0, totalSteps - remainingSteps)
               const pct = progressPercent(doneSteps, totalSteps)
-              const footerParts = [
-                (t.itemCount ?? 0) > 0 ? `${t.itemCount} 种商品` : null,
-                t.adjustmentNo,
-              ].filter(Boolean)
               return (
                 <PdaTaskListCard
                   key={t.adjustmentId}
@@ -272,7 +269,8 @@ function AdjustmentListPage() {
                     trailingTone: 'warning',
                     pct,
                   } : null}
-                  footerLeft={footerParts.length > 0 ? footerParts.join(' · ') : undefined}
+                  footerLeft={(t.itemCount ?? 0) > 0 ? `${t.itemCount} 种商品` : undefined}
+                  footerReference={t.adjustmentNo}
                   time={t.adjustmentRequestedAt}
                   onClick={() => navigate(`/pda/adjustments/${t.adjustmentId}`)}
                 />
@@ -330,7 +328,7 @@ function AdjustmentListPage() {
                   key={text}
                   type="button"
                   onClick={() => setBlockedRemark(text)}
-                  className="min-h-9 rounded-full border border-border bg-muted/50 px-3 py-1.5 text-xs text-foreground active:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  className="min-h-11 rounded-md border border-border bg-muted/50 px-3 py-1.5 text-xs text-foreground active:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 >
                   {text}
                 </button>
@@ -343,7 +341,6 @@ function AdjustmentListPage() {
               value={blockedRemark}
               onChange={(e) => setBlockedRemark(e.target.value)}
               placeholder="请输入现场无法截停的原因（必填）"
-              className="rounded-xl"
             />
           </div>
         </PdaDialog>
@@ -576,10 +573,10 @@ function AdjustmentDetailPage({ adjustmentId }: { adjustmentId: number }) {
       {canScan && <PdaFlowSteps steps={ADJUSTMENT_STEPS} currentId={step} />}
 
       <div className="max-w-md mx-auto flex-1 px-4 py-3.5 pb-6 space-y-3 w-full overflow-y-auto">
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-border bg-card px-3.5 py-2.5 text-xs">
+        <PdaDocumentSummary>
           <div className="flex min-w-0 flex-wrap items-center gap-1.5">
             {detail.warehouseName && (
-              <span className="rounded-md bg-primary/10 px-2 py-0.5 font-semibold text-info-ink">
+              <span className="rounded-label bg-primary/10 px-2 py-0.5 font-semibold text-info-ink">
                 {detail.warehouseName}
               </span>
             )}
@@ -590,7 +587,7 @@ function AdjustmentDetailPage({ adjustmentId }: { adjustmentId: number }) {
           <span className="shrink-0 font-medium tabular-nums text-muted-foreground">
             {detail.status === 2 ? '已处理' : pendingVoids.length > 0 ? `待拆箱 ${pendingVoids.length}` : null}
           </span>
-        </div>
+        </PdaDocumentSummary>
         {recoveryNotice}
 
         {(detail.awaitingPrintJobIds?.length ?? 0) > 0 && (
@@ -623,7 +620,7 @@ function AdjustmentDetailPage({ adjustmentId }: { adjustmentId: number }) {
               </div>
               <button
                 type="button"
-                className="inline-flex min-h-11 shrink-0 items-center rounded-xl border border-primary/30 bg-background px-3 text-xs font-medium text-primary disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                className="inline-flex min-h-11 shrink-0 items-center rounded-md border border-primary/30 bg-background px-3 text-xs font-medium text-primary disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 disabled={scanning || returnAction.submitBlocked || voidAction.submitBlocked}
                 onClick={() => { setTargetId(null) }}
               >
@@ -653,9 +650,7 @@ function AdjustmentDetailPage({ adjustmentId }: { adjustmentId: number }) {
             <PdaCard padding="sm" className="space-y-2.5">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-sm font-semibold text-foreground">待归还库存条码</span>
-                <span className="rounded-full bg-warning/15 px-2 py-0.5 text-xs font-semibold tabular-nums text-warning-ink">
-                  {pendingReturns.length} 个
-                </span>
+                <PdaQuantityBadge tone="warning">{pendingReturns.length} 个</PdaQuantityBadge>
               </div>
               {pendingReturns.length === 0 ? (
                 <p className="rounded-xl bg-muted/40 px-3 py-2.5 text-center text-xs text-muted-foreground">
@@ -684,9 +679,7 @@ function AdjustmentDetailPage({ adjustmentId }: { adjustmentId: number }) {
               <PdaCard padding="sm" className="space-y-2.5">
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-sm font-semibold text-foreground">待拆箱箱子</span>
-                  <span className="rounded-full bg-warning/15 px-2 py-0.5 text-xs font-semibold tabular-nums text-warning-ink">
-                    {pendingVoids.length} 箱
-                  </span>
+                  <PdaQuantityBadge tone="warning">{pendingVoids.length} 箱</PdaQuantityBadge>
                 </div>
                 <p className="text-xs text-muted-foreground">
                   {canScan ? '这些箱子因改单被作废，请人工拆箱后扫描箱子条码确认。' : '以下为改单作废箱，等待拆箱确认。'}

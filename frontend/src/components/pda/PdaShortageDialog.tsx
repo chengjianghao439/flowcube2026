@@ -21,7 +21,7 @@ export function PdaShortageButton({ disabled, onClick }: { disabled: boolean; on
       type="button"
       disabled={disabled}
       onClick={onClick}
-      className="min-h-11 rounded-lg px-2 text-xs font-medium text-warning-ink hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+      className="min-h-11 rounded-md px-2 text-xs font-medium text-warning-ink hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
     >
       报缺/破损
     </button>
@@ -93,7 +93,7 @@ export default function PdaShortageDialog({
             )}
             <p className="text-sm font-semibold text-foreground [overflow-wrap:anywhere]">{productName}</p>
           </div>
-          <span className="shrink-0 rounded-lg bg-warning/10 px-2 py-1 text-xs font-semibold tabular-nums text-warning-ink">
+          <span className="shrink-0 rounded-label bg-warning/10 px-2 py-1 text-xs font-semibold tabular-nums text-warning-ink">
             未拣 {formatQty(remaining)} {unit}
           </span>
         </div>
@@ -119,7 +119,7 @@ export default function PdaShortageDialog({
             id={`${idPrefix}-remark`}
             type="text"
             maxLength={200}
-            className="h-11 rounded-xl px-3 text-sm"
+            className="h-11 px-3 text-sm"
             placeholder="补充现场情况，便于销售快速处理"
             value={remark}
             onChange={(e) => onRemarkChange(e.target.value)}
@@ -134,7 +134,7 @@ export default function PdaShortageDialog({
                   type="button"
                   disabled={submitting}
                   onClick={() => onRemarkChange(selected ? '' : tag)}
-                  className={`min-h-11 rounded-lg border px-2.5 text-xs font-medium transition-colors motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50 ${
+                  className={`min-h-11 rounded-md border px-2.5 text-xs font-medium transition-colors motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50 ${
                     selected
                       ? 'border-primary/40 bg-primary/10 text-info-ink'
                       : 'border-border bg-muted/40 text-muted-foreground hover:text-foreground'

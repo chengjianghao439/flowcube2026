@@ -1,7 +1,8 @@
+import { TableColumnControls } from './TableColumnControls'
 import { useCallback, useEffect, useId, useMemo, type ReactNode } from 'react'
 import { useTableColumns, isAction } from './useTableColumns'
 import { VirtualTableBody, VIRTUAL_LIST_THRESHOLD } from './VirtualTableBody'
-import { ArrowLeftToLine, ArrowRightToLine, Inbox } from 'lucide-react'
+import { Inbox } from 'lucide-react'
 import { TableTextPreview } from './TableTextPreview'
 import { TableColumnHeader } from './TableColumnHeader'
 import { useSectionActive } from '@/components/layout/SectionVisibilityContext'
@@ -218,10 +219,6 @@ export default function DataTable<T extends object>({
     )
   }
 
-  function revealColumn(last: boolean) {
-    const viewport = scrollRef.current
-    if (viewport) viewport.scrollLeft = last ? Math.max(0, viewport.scrollWidth - viewport.clientWidth) : 0
-  }
   const renderVirtual = virtualized && !loading && data.length >= VIRTUAL_LIST_THRESHOLD
   const getRowKey = useCallback((row: T) => String(row[rowKey]), [rowKey])
   return (
@@ -229,23 +226,7 @@ export default function DataTable<T extends object>({
       {isFetching && !loading && (
         <div className="pointer-events-none absolute inset-x-0 top-0 z-20 h-0.5 bg-primary/80 motion-safe:animate-pulse" aria-hidden="true" />
       )}
-      {scrollable && (
-        <div className="flex flex-wrap items-center justify-end gap-1 border-b bg-muted/20 px-2 py-0.5 text-xs text-muted-foreground">
-          <span id={scrollHintId} className="mr-auto">
-            可横向滚动<span className="sr-only">查看其余列。聚焦表格后也可按左右方向键，Home 和 End 跳到首末列。</span>
-          </span>
-          <button type="button" aria-label="查看首列" title="查看首列（聚焦表格后按 Home）"
-            className="inline-flex min-h-7 items-center gap-1 rounded-md px-2 hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-            onClick={() => revealColumn(false)}>
-            <ArrowLeftToLine aria-hidden="true" className="size-3.5" />首列
-          </button>
-          <button type="button" aria-label="查看末列" title="查看末列（聚焦表格后按 End）"
-            className="inline-flex min-h-7 items-center gap-1 rounded-md px-2 hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-            onClick={() => revealColumn(true)}>
-            末列<ArrowRightToLine aria-hidden="true" className="size-3.5" />
-          </button>
-        </div>
-      )}
+      {scrollable && <TableColumnControls scrollRef={scrollRef} hintId={scrollHintId} />}
       <div ref={scrollRef} className="overflow-x-auto focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring" data-table-scroll
         style={{ containerType: 'inline-size' }}
         role={scrollName ? 'region' : undefined} aria-label={scrollName}

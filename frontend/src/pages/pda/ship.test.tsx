@@ -108,12 +108,12 @@ beforeEach(async () => {
 })
 afterEach(async () => { await act(async () => { root.unmount(); qc.clear() }); host.remove() })
 
-test('列表点「去核对」并确认出库后，待出库列表被重新拉取且 total 从 2 刷成 1', async () => {
+test('列表点「去核对实物」并确认出库后，待出库列表被重新拉取且 total 从 2 刷成 1', async () => {
   expect(host.textContent).toContain('待出库的退货任务（2）')
   expect(host.textContent).toContain('WT-RET-A')
   expect(api.pending).toHaveBeenCalledTimes(1)
 
-  const shipButtons = [...host.querySelectorAll('button')].filter(b => b.textContent === '去核对')
+  const shipButtons = [...host.querySelectorAll('button')].filter(b => b.textContent === '去核对实物')
   expect(shipButtons).toHaveLength(2)
 
   await act(async () => { (shipButtons[0] as HTMLButtonElement).click() })
@@ -538,7 +538,7 @@ test('指定退货任务深链 /pda/ship/:id 强制核对锁定实物条码，�
   })
   await act(async () => { await new Promise(r => setTimeout(r, 20)) })
   expect(host.textContent).toContain('WT-QA-returnout')
-  const openBtn = [...host.querySelectorAll('button')].find(b => b.textContent === '去核对')!
+  const openBtn = [...host.querySelectorAll('button')].find(b => b.textContent === '去核对实物')!
   expect(openBtn).toBeTruthy()
   await act(async () => { openBtn.click() })
   await act(async () => { await new Promise(r => setTimeout(r, 20)) })
@@ -617,7 +617,7 @@ test('多箱退货出库必须逐箱核对全部锁定条码，仅核对 1 箱�
     )
   })
   await act(async () => { await new Promise(r => setTimeout(r, 20)) })
-  const openBtn = [...host.querySelectorAll('button')].find(b => b.textContent === '去核对')!
+  const openBtn = [...host.querySelectorAll('button')].find(b => b.textContent === '去核对实物')!
   await act(async () => { openBtn.click(); await new Promise(r => setTimeout(r, 20)) })
 
   const dialog = document.querySelector('[role="dialog"]')!
@@ -679,7 +679,7 @@ test('已出库状态的指定退货深链不显示确认出库按钮，而是�
   expect(host.textContent).toContain('WT-QA-shipped-ret')
   expect(host.textContent).toContain('已完成出库')
   expect([...host.querySelectorAll('button')].some(b => b.textContent === '确认出库')).toBe(false)
-  expect([...host.querySelectorAll('button')].some(b => b.textContent === '去核对')).toBe(false)
+  expect([...host.querySelectorAll('button')].some(b => b.textContent === '去核对实物')).toBe(false)
 })
 
 test('改单挂起（真实后端字段 adjustmentPending=true）的指定退货深链隐藏确认出库按钮', async () => {
@@ -718,5 +718,5 @@ test('改单挂起（真实后端字段 adjustmentPending=true）的指定退货
   expect(host.textContent).toContain('WT-QA-adj-ret')
   expect(host.textContent).toContain('改单挂起中')
   expect([...host.querySelectorAll('button')].some(b => b.textContent === '确认出库')).toBe(false)
-  expect([...host.querySelectorAll('button')].some(b => b.textContent === '去核对')).toBe(false)
+  expect([...host.querySelectorAll('button')].some(b => b.textContent === '去核对实物')).toBe(false)
 })

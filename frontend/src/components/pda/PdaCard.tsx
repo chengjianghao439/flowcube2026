@@ -52,3 +52,15 @@ export default function PdaCard({
     </Tag>
   )
 }
+
+/** 单据顶部的仓库与状态摘要，短信息行比正文任务卡更紧凑。 */
+export function PdaDocumentSummary({ children, stacked = false }: { children: ReactNode; stacked?: boolean }) {
+  return (
+    <div className={cn(
+      'rounded-(--radius-group) border border-border bg-card px-3.5 py-2.5 text-xs',
+      stacked ? 'space-y-1' : 'flex flex-wrap items-center justify-between gap-2',
+    )}>
+      {children}
+    </div>
+  )
+}

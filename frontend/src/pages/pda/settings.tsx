@@ -175,7 +175,7 @@ export default function PdaSettingsPage() {
                     resetSoundDefaults()
                     playPdaSuccessSound('crisp-chime', 'high', { interruptPrevious: true })
                   }}
-                  className="inline-flex min-h-11 items-center gap-1 rounded-xl px-2 text-xs font-medium text-muted-foreground transition-colors motion-reduce:transition-none hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  className="inline-flex min-h-11 items-center gap-1 rounded-md px-2 text-xs font-medium text-muted-foreground transition-colors motion-reduce:transition-none hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 >
                   <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
                   恢复默认
@@ -197,7 +197,7 @@ export default function PdaSettingsPage() {
                           playPdaErrorSound(errorSound, opt.value, { interruptPrevious: true })
                         }
                       }}
-                      className={`min-h-11 rounded-xl border px-3 text-sm font-semibold transition-colors motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-safe:active:scale-95 ${
+                      className={`min-h-11 rounded-md border px-3 text-sm font-semibold transition-colors motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-safe:active:scale-95 ${
                         active
                           ? 'border-primary bg-primary/10 text-primary'
                           : 'border-border bg-card text-foreground active:bg-muted'
@@ -227,7 +227,7 @@ export default function PdaSettingsPage() {
                           setSuccessSound(opt.id)
                           playPdaSuccessSound(opt.id, soundVolume, { interruptPrevious: true })
                         }}
-                        className={`flex min-h-11 items-center justify-center rounded-xl border px-3 py-2 text-sm font-semibold transition-colors motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-safe:active:scale-95 ${
+                        className={`flex min-h-11 items-center justify-center rounded-md border px-3 py-2 text-sm font-semibold transition-colors motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-safe:active:scale-95 ${
                           active
                             ? 'border-primary bg-primary/10 text-primary'
                             : 'border-border bg-card text-foreground active:bg-muted'
@@ -259,7 +259,7 @@ export default function PdaSettingsPage() {
                           setErrorSound(opt.id)
                           playPdaErrorSound(opt.id, soundVolume, { interruptPrevious: true })
                         }}
-                        className={`flex min-h-11 items-center justify-center rounded-xl border px-3 py-2 text-sm font-semibold transition-colors motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-safe:active:scale-95 ${
+                        className={`flex min-h-11 items-center justify-center rounded-md border px-3 py-2 text-sm font-semibold transition-colors motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-safe:active:scale-95 ${
                           active
                             ? 'border-destructive bg-destructive/10 text-destructive-ink'
                             : 'border-border bg-card text-foreground active:bg-muted'

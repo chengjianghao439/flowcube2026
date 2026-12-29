@@ -6,7 +6,7 @@
   align-items:center;
   gap:.25rem;
   padding:.25rem .625rem;
-  border-radius:8px;
+  border-radius:var(--radius-compact);
   font-size:.75rem;
   line-height:1rem;
   background:hsl(var(--accent));
@@ -37,7 +37,10 @@
 .desktop-shell-sample,
 :is(.desktop-page-sample, .desktop-workspace),
 body:has(.desktop-shell-sample) :is(.fc-dialog,.fc-app-dialog,.fc-sheet,[data-radix-popper-content-wrapper]) {
-  --desktop-radius:var(--radius);
+  /* 工作区和其门户共用紧凑尺寸，外层面板单独取值。 */
+  --radius:var(--radius-compact);
+  --radius-label:5px;
+  --desktop-radius:var(--radius-panel);
   --desktop-radius-lg:var(--radius-dialog);
   --desktop-shadow:var(--shadow-card);
   --desktop-shadow-lg:var(--shadow-popover);
@@ -77,7 +80,10 @@ body:has(.desktop-shell-sample) :is(.fc-dialog,.fc-app-dialog,.fc-sheet,[data-ra
 .desktop-workspace .desktop-print-editor > .desktop-page-heading { margin-bottom:0; }
 .desktop-workspace .desktop-page-header .fc-button { height:36px; font-size:13px; }
 .desktop-workspace .desktop-section-heading > h2 { font-size:14px; line-height:1.5; font-weight:600; }
-.desktop-workspace :is(.desktop-section-card,.bg-card.border).rounded-lg { border-radius:var(--desktop-radius); }
+.desktop-workspace .card-base,
+.desktop-workspace [data-detail-table-scroll].rounded-lg,
+/* 交互项的选中背景可能从 bg-card 变为 bg-accent，不能跟着切换面板圆角。 */
+.desktop-workspace :is(.desktop-section-card,.bg-card.border:not(:is(button,a,input,select,textarea,label,[role="button"]))).rounded-lg { border-radius:var(--desktop-radius); }
 .desktop-workspace :is(input.bg-background,textarea.bg-background,button.bg-background) { background-color:hsl(var(--card)); }
 
 /* Shape defaults live below utilities so validation, disabled and domain states win. */
@@ -88,7 +94,7 @@ body:has(.desktop-shell-sample) :is(.fc-dialog,.fc-app-dialog,.fc-sheet,[data-ra
   }
   :is(.desktop-page-sample,.desktop-workspace) :is(input:not([type="checkbox"]):not([type="radio"]):not([type="file"]),textarea:not(:where(.fc-composite-input)),[role="combobox"]),
   body:has(.desktop-shell-sample) :is(.fc-dialog,.fc-app-dialog) :is(input:not([type="checkbox"]):not([type="radio"]):not([type="file"]),textarea:not(:where(.fc-composite-input)),[role="combobox"]) {
-    background-color:hsl(var(--card)); border:1px solid hsl(var(--input)); border-radius:10px; font-size:13px;
+    background-color:hsl(var(--card)); border:1px solid hsl(var(--input)); border-radius:var(--radius-button); font-size:13px;
   }
   :is(.desktop-page-sample,.desktop-workspace) :is(input,textarea:not(:where(.fc-composite-input)),[role="combobox"]):focus-visible,
   body:has(.desktop-shell-sample) :is(.fc-dialog,.fc-app-dialog) :is(input,textarea:not(:where(.fc-composite-input)),[role="combobox"]):focus-visible { background-color:hsl(var(--card)); }
@@ -96,7 +102,7 @@ body:has(.desktop-shell-sample) :is(.fc-dialog,.fc-app-dialog,.fc-sheet,[data-ra
 }
 :is(.desktop-shell-sample,.desktop-page-sample,.desktop-workspace) .fc-button,
 body:has(.desktop-shell-sample) :is(.fc-dialog,.fc-app-dialog,.fc-sheet,[data-radix-popper-content-wrapper]) .fc-button {
-  border-radius:10px; font-weight:500; box-shadow:none; transition-property:background-color,border-color,color,box-shadow;
+  border-radius:var(--radius-button); font-weight:500; box-shadow:none; transition-property:background-color,border-color,color,box-shadow;
 }
 :is(.desktop-page-sample,.desktop-workspace) .fc-button.bg-primary,
 body:has(.desktop-shell-sample) :is(.fc-dialog,.fc-app-dialog) .fc-button.bg-primary { background:hsl(var(--primary-action)); }
@@ -171,7 +177,8 @@ body:has(.desktop-shell-sample) .fc-global-search-input .fc-icon-button svg { wi
 :is(.desktop-workspace,body:has(.desktop-shell-sample) .fc-dialog) .desktop-detail-tabs > button {
   font-size:13px; font-weight:500;
 }
-:is(.desktop-workspace,body:has(.desktop-shell-sample) .fc-dialog) .desktop-detail-tabs > button.rounded-md { border-radius:var(--radius-button); }
+:is(.desktop-workspace,body:has(.desktop-shell-sample) .fc-dialog) .desktop-detail-tabs { border-radius:var(--radius-group); }
+:is(.desktop-workspace,body:has(.desktop-shell-sample) .fc-dialog) .desktop-detail-tabs > button { border-radius:var(--radius-segment); }
 :is(.desktop-workspace,body:has(.desktop-shell-sample) .fc-dialog) .desktop-detail-tabs > button:is([aria-selected="true"],[aria-pressed="true"]) {
   color:hsl(var(--primary-ink)); font-weight:600;
 }
@@ -329,7 +336,7 @@ body:has(.desktop-shell-sample) [data-radix-popper-content-wrapper] > :is([role=
   height:36px;
 }
 :is(.desktop-workspace,body:has(.desktop-shell-sample) :is(.fc-dialog,.fc-app-dialog)) .fc-picker-trigger:where(.min-h-10,.h-9) {
-  min-height:36px; padding-block:6px;
+  min-height:max(36px, 2.25rem); padding-block:6px;
 }
 :is(.desktop-workspace,body:has(.desktop-shell-sample) :is(.fc-dialog,.fc-app-dialog)) .fc-picker-trigger.h-8 {
   min-height:32px; padding-block:4px;
@@ -409,7 +416,7 @@ body:has(.desktop-shell-sample) .fc-icon-tooltip {
   box-shadow:0 8px 24px rgb(0 0 0 / 50%),0 0 0 1px hsl(217 24% 28% / 0.55);
 }
 body:has(.desktop-shell-sample) .fc-icon-tooltip[data-state="delayed-open"] { animation:desktop-tool-open 140ms ease-out; }
-.desktop-workspace .fc-status-label { border-radius:5px; padding:1px 7px; font-size:11.5px; line-height:18px; font-weight:500; white-space:nowrap; }
+.desktop-workspace .fc-status-label { padding:1px 7px; font-size:11.5px; line-height:18px; font-weight:500; white-space:nowrap; }
 .desktop-workspace .fc-table-actions { border-radius:var(--radius-button); border-color:hsl(var(--border)); }
 .desktop-workspace .fc-table-actions > button { min-height:30px; }
 .desktop-workspace .desktop-table td:is([data-column-key="createdAt"],[data-column-key="updatedAt"],[data-column-key="operatorName"],[data-column-key="remark"]) { color:hsl(var(--muted-foreground)); }
@@ -513,11 +520,11 @@ body:has(.desktop-shell-sample) .fc-icon-tooltip[data-state="delayed-open"] { an
 .desktop-workspace .fc-underline-tabs > :is(a,button) { display:inline-flex; align-items:center; justify-content:center; gap:6px; min-height:40px; padding:6px 12px; border:0; border-bottom:2px solid transparent; border-radius:0; background:transparent; box-shadow:none; color:hsl(var(--muted-foreground)); font-size:14px; font-weight:400; margin-bottom:-1px; transition:color 150ms ease-out,border-color 150ms ease-out; }
 .desktop-workspace .fc-underline-tabs > :is(a,button):hover { color:hsl(var(--foreground)); }
 .desktop-workspace .fc-underline-tabs > :is(a,button):is([aria-current="page"],[aria-current="true"],[aria-pressed="true"],[data-state="active"],[data-state="on"]) { background:transparent; border-bottom-color:hsl(var(--primary)); color:hsl(var(--foreground)); font-weight:600; box-shadow:none; }
-/* 二级子视图与二级状态筛选：紧凑左对齐胶囊分段，不拉满整行。 */
-.desktop-workspace .fc-segmented-control { display:flex; flex-wrap:wrap; align-items:center; gap:3px; padding:3px; border-radius:10px; background:hsl(var(--muted)); }
-.desktop-workspace .fc-segmented-control .fc-segmented-option { display:inline-flex; align-items:center; justify-content:center; gap:7px; min-height:32px; padding:6px 12px; border:1px solid transparent; border-radius:7px; background:transparent; color:hsl(var(--muted-foreground)); font-size:12.5px; line-height:18px; font-weight:500; box-shadow:none; transition:background-color 160ms ease-out,color 160ms ease-out,border-color 160ms ease-out; }
+/* 二级子视图与二级状态筛选：紧凑左对齐分段，不拉满整行。 */
+.desktop-workspace .fc-segmented-control { display:flex; flex-wrap:wrap; align-items:center; gap:3px; padding:3px; border-radius:var(--radius-group); background:hsl(var(--muted)); }
+.desktop-workspace .fc-segmented-control .fc-segmented-option { display:inline-flex; align-items:center; justify-content:center; gap:7px; min-height:32px; padding:6px 12px; border:1px solid transparent; border-radius:var(--radius-segment); background:transparent; color:hsl(var(--muted-foreground)); font-size:12.5px; line-height:18px; font-weight:500; box-shadow:none; transition:background-color 160ms ease-out,color 160ms ease-out,border-color 160ms ease-out; }
 .desktop-workspace .fc-segmented-control .fc-segmented-option:hover { background:hsl(var(--card) / .6); color:hsl(var(--foreground)); }
-.desktop-workspace .fc-segmented-control .fc-segmented-option:is([aria-pressed="true"],[aria-current="true"],[data-state="on"],[data-state="active"]) { border-color:hsl(var(--border)); background:hsl(var(--card)); color:hsl(var(--primary-ink)); font-weight:600; box-shadow:0 1px 2px rgb(var(--shadow-ink) / .04); }
+.desktop-workspace .fc-segmented-control .fc-segmented-option:is([aria-pressed="true"],[aria-selected="true"],[aria-current="true"],[data-state="on"],[data-state="active"]) { border-color:hsl(var(--border)); background:hsl(var(--card)); color:hsl(var(--primary-ink)); font-weight:600; box-shadow:0 1px 2px rgb(var(--shadow-ink) / .04); }
 .desktop-workspace .fc-list-query-context { display:flex; flex-wrap:wrap; align-items:baseline; justify-content:space-between; gap:5px 20px; color:hsl(var(--muted-foreground)); font-size:12px; line-height:20px; }
 .desktop-workspace .fc-list-query-context p { min-width:0; overflow-wrap:anywhere; }
 .desktop-workspace .fc-list-read-state { padding:12px 16px; border-top:1px solid hsl(var(--border)); }
@@ -1010,3 +1017,6 @@ body:has(.desktop-shell-sample) :is(.desktop-shell-sample,.fc-dialog,.fc-app-dia
   :is(.desktop-workspace,body:has(.desktop-shell-sample) :is(.fc-dialog,.fc-app-dialog)) .fc-inline-qty,
   :is(.desktop-workspace,body:has(.desktop-shell-sample) :is(.fc-dialog,.fc-app-dialog)) table tbody :is(.fc-input,.fc-date-picker > input) { transition:none !important; }
 }
+
+.desktop-workspace [data-widget-sizing="content"] > .dashboard-widget.dashboard-workbench-empty { min-height:0; padding-block:12px; }
+.desktop-workspace .dashboard-workbench-empty .dashboard-widget-header { margin-bottom:6px; padding-bottom:6px; }

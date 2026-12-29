@@ -1,3 +1,4 @@
+import { SecondaryActions } from '@/components/shared/CompactDisclosure'
 import { useVisibleQuery } from '@/hooks/useVisibleQuery'
 import { ReportTable } from '@/components/shared/ReportTable'
 import { money } from '@/lib/format'
@@ -456,8 +457,8 @@ function AccountsContent({ owner }: { owner: string }) {
   }
 
   const columns: TableColumn<FinanceAccount>[] = [
-    { key: 'code', title: '编码', width: 120 },
-    { key: 'name', title: '账户名称', width: 180, render: v => (v as string) || <span className="text-muted-foreground">—</span> },
+    { key: 'code', title: '编码', width: 100 },
+    { key: 'name', title: '账户名称', width: 156, render: v => (v as string) || <span className="text-muted-foreground">—</span> },
     { key: 'type', title: '类型', width: 100, render: (_, row) => <SoftStatusLabel label={(row as FinanceAccount).typeName} tone="info" /> },
     { key: 'requireInvoice', title: '开票标记', width: 100, render: (_, row) => {
       const r = row as FinanceAccount
@@ -478,7 +479,7 @@ function AccountsContent({ owner }: { owner: string }) {
     { key: 'id', title: '操作', width: 140, render: (_, row) => {
       const a = row as FinanceAccount
       return (
-        <TableActionsMenu
+        <TableActionsMenu menuHeading={a.code || a.name}
           primaryLabel="流水"
           primaryVariant="outline"
           onPrimaryClick={() => setTxAccount(a)}
@@ -507,8 +508,10 @@ function AccountsContent({ owner }: { owner: string }) {
             <Button variant="outline" disabled={checkingConsistency} onClick={() => void runConsistencyCheck()}>
               {checkingConsistency ? '核对中…' : '余额自检'}
             </Button>
-            {canAdjust && <Button variant="outline" onClick={() => { transfer.open(); setTransferOpen(true) }}>内部互转</Button>}
-            {canAdjust && <Button variant="outline" onClick={() => { other.open(); setOtherOpen(true) }}>其他收支</Button>}
+            {canAdjust && <SecondaryActions label="资金操作">
+              <Button variant="outline" onClick={() => { transfer.open(); setTransferOpen(true) }}>内部互转</Button>
+              <Button variant="outline" onClick={() => { other.open(); setOtherOpen(true) }}>其他收支</Button>
+            </SecondaryActions>}
             <Button variant="outline" onClick={() => downloadExport('/export/finance-accounts', {
               ...(query.keyword ? { keyword: query.keyword } : {}),
               ...(query.type ? { type: query.type } : {}),

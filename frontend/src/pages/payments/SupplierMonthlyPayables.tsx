@@ -32,7 +32,7 @@ export default function SupplierMonthlyPayables() {
     enabled: active && can(PERMISSIONS.PAYMENT_VIEW),
   })
 
-  return <section aria-label="月结欠款" className="space-y-3 border-b border-border pb-5">
+  return <section aria-label="月结欠款" className="space-y-3 border-t border-border pt-4">
     <div className="flex flex-wrap items-start justify-between gap-2">
       <div>
         <h2 className="text-base font-semibold">月结欠款</h2>
@@ -45,10 +45,13 @@ export default function SupplierMonthlyPayables() {
       : isPending ? <p role="status" className="text-sm text-muted-foreground">正在加载月结欠款…</p>
       : data && <>
         <SummaryStrip items={[{ label: '月结未结清金额', value: money(data.summary.balance) }]} />
-        <DataTable fluid scrollLabel="月结欠款表格" virtualized columns={columns} data={data.list} isFetching={isFetching} emptyText="暂无月结欠款" />
+        <details>
+          <summary className="cursor-pointer py-2 text-sm text-primary">月结欠款明细（{data.pagination.total} 笔）</summary>
+          <DataTable fluid scrollLabel="月结欠款表格" virtualized columns={columns} data={data.list} isFetching={isFetching} emptyText="暂无月结欠款" />
         {data.pagination.total > data.list.length
           ? <p role="status" className="text-xs text-muted-foreground tabular-nums">当前显示前 {data.list.length} 笔，共 {data.pagination.total} 笔；月结未结清金额包含全部匹配账款。</p>
           : <ListSummary total={data.pagination.total} unit="笔" />}
+        </details>
       </>}
   </section>
 }

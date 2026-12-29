@@ -1,3 +1,4 @@
+import { FormField } from '@/components/shared/FormField'
 import { useMemo, useState, useEffect, useId, useCallback, useSyncExternalStore } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useQueryClient } from '@tanstack/react-query'
@@ -446,6 +447,23 @@ export default function InvoiceTrackingPage() {
   return <InvoiceWorkspace key={`${endpoint}:${companyId}:${userId}:${session}:${can(PERMISSIONS.INVOICE_MANAGE)}`} />
 }
 
+function InvoiceSearch({ scope, fields, value, onChange }: {
+  scope: '销售发票' | '采购发票' | '发票记录'
+  fields: string
+  value: string
+  onChange: (value: string) => void
+}) {
+  const id = useId()
+  return (
+    <FormField id={id} label={<>搜索<span className="max-lg:sr-only">{scope}</span></>}
+      description={`可检索字段为${fields}`}
+      className="flex flex-wrap items-center gap-2 space-y-0 [&>p]:sr-only">
+      {field => <Input {...field} type="search" className={scope === '发票记录' ? 'h-9 w-60' : 'h-9 w-44'}
+        placeholder={fields} title={fields} value={value} onChange={e => onChange(e.target.value)} />}
+    </FormField>
+  )
+}
+
 function InvoiceWorkspace() {
   const navigate = useNavigate()
   const { can } = usePermission()
@@ -558,7 +576,7 @@ function InvoiceWorkspace() {
     {
       key: 'orderNo',
       title: isSale ? '销售单号' : '采购单号',
-      width: 170,
+      width: 148,
       render: (_v, r) => (
         <div>
           <div className="font-mono text-xs font-medium">{r.orderNo}</div>
@@ -569,13 +587,13 @@ function InvoiceWorkspace() {
     {
       key: 'partyName',
       title: isSale ? '客户' : '供应商',
-      minWidth: 140,
+      width: 118, minWidth: 118,
       render: (_v, r) => <span className="whitespace-normal [overflow-wrap:anywhere]">{r.partyName}</span>,
     },
     {
       key: 'accountNames',
       title: isSale ? '收款开票账户' : '付款收票账户',
-      width: 150,
+      width: 124,
       render: (_v, r) => (
         r.accountNames
           ? <span className="text-xs text-foreground">{r.accountNames}</span>
@@ -585,14 +603,14 @@ function InvoiceWorkspace() {
     {
       key: 'orderTotal',
       title: '订单总额',
-      width: 110,
+      width: 102,
       align: 'right',
       render: (_v, r) => <span className="tabular-nums text-muted-foreground">¥{amount(r.orderTotal)}</span>,
     },
     {
       key: 'designatedPaid',
       title: isSale ? '指定户已收' : '指定户已付',
-      width: 118,
+      width: 108,
       align: 'right',
       render: (_v, r) => (
         <span className="tabular-nums font-medium">
@@ -603,14 +621,14 @@ function InvoiceWorkspace() {
     {
       key: 'invoicedAmount',
       title: isSale ? '已开票' : '已收票',
-      width: 110,
+      width: 102,
       align: 'right',
       render: (_v, r) => <span className="tabular-nums text-success-ink">¥{amount(r.invoicedAmount)}</span>,
     },
     {
       key: 'remainingAmount',
       title: isSale ? '待开票' : '待收票',
-      width: 110,
+      width: 102,
       align: 'right',
       render: (_v, r) => (
         <span className={`tabular-nums font-semibold ${r.remainingAmount > 0 ? 'text-warning-ink' : 'text-muted-foreground'}`}>
@@ -621,7 +639,7 @@ function InvoiceWorkspace() {
     {
       key: 'invoiceStatus',
       title: '状态',
-      width: 96,
+      width: 90,
       render: (_v, r) => {
         const meta = statusMeta(direction, r.invoiceStatus)
         return <SoftStatusLabel label={meta.label} tone={meta.tone} />
@@ -630,7 +648,7 @@ function InvoiceWorkspace() {
     {
       key: 'invoiceNos',
       title: '发票号码',
-      width: 160,
+      width: 124,
       render: (_v, r) => (
         r.invoiceNos.length
           ? <span className="font-mono text-xs text-doc-code-muted">{r.invoiceNos.join('、')}</span>
@@ -658,7 +676,7 @@ function InvoiceWorkspace() {
         }
         const actionLabel = isSale ? '登记开票' : '登记收票'
         return (
-          <TableActionsMenu
+          <TableActionsMenu menuHeading={r.orderNo}
             primaryLabel={r.invoiceStatus === 'billed' ? (isSale ? '补开' : '补录') : actionLabel}
             primaryVariant="outline"
             onPrimaryClick={() => setRegisterOrders([r])}
@@ -697,7 +715,7 @@ function InvoiceWorkspace() {
       const isRed = (r.invoiceType === 2 && r.status === 2) || (r.invoiceType === 1 && r.status === 4)
       if (isRed) return null
       return (
-        <TableActionsMenu
+        <TableActionsMenu menuHeading={r.invoiceNo || r.sourceNo || `#${r.id}`}
           primaryLabel={r.status === 1 ? '编辑' : '红冲'}
           primaryVariant="outline"
           onPrimaryClick={() => {
@@ -770,11 +788,8 @@ function InvoiceWorkspace() {
           {!trackingQuery.isLoading && !trackingQuery.isError && invoiceAccounts.length === 0 && (
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-warning-border bg-warning-surface px-4 py-2.5 text-sm">
               <span>
-                尚未在「账户管理」中勾选需要开票/收票的资金账户（如对公基本户）。勾选后，走指定账户收付款的订单会自动出现在这里；也可勾选下方「包含未收/付款订单」手动查找。
+                尚未指定开票账户。配置后自动跟踪对应订单，也可勾选下方“{isSale ? '包含未收款订单' : '包含未付款订单'}”手动查找。
               </span>
-              <Button size="sm" variant="outline" onClick={() => navigate('/finance/accounts')}>
-                去勾选开票账户
-              </Button>
             </div>
           )}
 
@@ -815,12 +830,9 @@ function InvoiceWorkspace() {
                   </SelectContent>
                 </Select>
               )}
-              <Input
-                className="h-9 w-52"
-                placeholder={`搜单号 / ${isSale ? '客户' : '供应商'} / 发票号`}
-                value={keyword}
-                onChange={e => { setKeyword(e.target.value); setPage(1) }}
-              />
+              <InvoiceSearch scope={isSale ? '销售发票' : '采购发票'}
+                fields={`单号 / ${isSale ? '客户' : '供应商'} / 发票号`}
+                value={keyword} onChange={next => { setKeyword(next); setPage(1) }} />
               <label className="flex cursor-pointer items-center gap-1.5 whitespace-nowrap text-xs text-muted-foreground select-none">
                 <input
                   type="checkbox"
@@ -871,12 +883,8 @@ function InvoiceWorkspace() {
               ]}
               onChange={v => setLedgerType(Number(v) as 1 | 2)}
             />
-            <Input
-              className="h-9 w-60"
-              placeholder="搜发票号码 / 往来单位 / 关联单号"
-              value={ledgerKeyword}
-              onChange={e => setLedgerKeyword(e.target.value)}
-            />
+            <InvoiceSearch scope="发票记录" fields="发票号码 / 往来单位 / 关联单号"
+              value={ledgerKeyword} onChange={setLedgerKeyword} />
           </div>
 
           {ledgerQuery.isError ? (

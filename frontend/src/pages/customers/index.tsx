@@ -1,9 +1,11 @@
+import { InlineHelp } from '@/components/shared/CompactDisclosure'
+import { ImportFilePicker, ImportSteps } from '@/components/shared/ImportSteps'
 import { money } from '@/lib/format'
 import { usePartyLedger } from '@/hooks/usePartyLedger'
 import { usePermission } from '@/hooks/usePermission'
 import { PERMISSIONS } from '@/lib/permission-codes'
 import { RecordIdentity } from '@/components/shared/RecordIdentity'
-import { useState, useRef } from 'react'
+import { useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import PageHeader from '@/components/shared/PageHeader'
 import DataTable from '@/components/shared/DataTable'
@@ -57,7 +59,6 @@ export default function CustomersPage() {
   const [importOpen, setImportOpen] = useState(false)
   const [importing, setImporting] = useState(false)
   const [importResult, setImportResult] = useState<{ success: number; errors: string[] } | null>(null)
-  const fileRef = useRef<HTMLInputElement>(null)
 
   // 前六列保持旧模板顺序，末尾地址选填；旧六列模板仍可导入。
   async function handleImportFile(e: React.ChangeEvent<HTMLInputElement>) {
@@ -102,13 +103,17 @@ export default function CustomersPage() {
   }
 
   const columns: TableColumn<Customer>[] = [
-    { key: 'code', title: '编码', width: 120 },
+    { key: 'code', title: '编码', width: 110 },
     { key: 'name', title: '客户名称', width: 180 },
-    { key: 'contact', title: '联系人', width: 100, render: v => (v as string) || <span className="text-muted-foreground">—</span> },
-    { key: 'phone', title: '电话', width: 130, render: v => (v as string) || <span className="text-muted-foreground">—</span> },
+    { key: 'contact', title: '联系人 / 电话', width: 156, render: (_, row) => (
+      <div className="leading-5 [overflow-wrap:anywhere]">
+        {row.contact || (!row.phone && '—')}
+        {row.phone && <div className="text-xs tabular-nums text-muted-foreground">{row.phone}</div>}
+      </div>
+    ) },
     { key: 'email', title: '邮箱', width: 160, render: v => (v as string) || <span className="text-muted-foreground">—</span> },
     {
-      key: 'priceLevelName' as keyof Customer, title: '价格方案', width: 150,
+      key: 'priceLevelName' as keyof Customer, title: '价格方案', width: 132,
       render: (_, row) => (
         <div className="flex flex-wrap items-center gap-1">
           <SoftStatusLabel label={`价格${row.priceLevel ?? 'A'}`} tone="info" />
@@ -135,7 +140,7 @@ export default function CustomersPage() {
           ...(canDelete ? [{ label: '删除', onClick: () => setConfirmTarget(row), destructive: true, separatorBefore: true }] : []),
       ]
       const [primary, ...items] = actions
-      return primary ? <TableActionsMenu primaryLabel={primary.label} primaryVariant={primary.destructive ? 'destructive' : 'outline'} onPrimaryClick={primary.onClick} items={items} /> : <span className="text-muted-foreground">—</span>
+      return primary ? <TableActionsMenu menuHeading={row.code || row.name} primaryLabel={primary.label} primaryVariant={primary.destructive ? 'destructive' : 'outline'} onPrimaryClick={primary.onClick} items={items} /> : <span className="text-muted-foreground">—</span>
     }}
   ]
 
@@ -163,16 +168,14 @@ export default function CustomersPage() {
             <h3 className="text-sm font-medium">批量导入客户</h3>
             <Button type="button" variant="ghost" size="sm" onClick={() => setImportOpen(false)}>收起</Button>
           </div>
-          <p className="max-w-4xl text-sm leading-6 text-muted-foreground">请先下载模板，按照格式填写后上传。列：客户编码（可空，留空自动生成）、客户名称*、联系人、电话、结算方式（现结或 1、月结或 2；留空默认月结）、授信额度（可空）、地址（选填，旧六列模板仍可用）。名称最多 100 字、联系人 50 字、电话 30 字、地址 200 字。电话支持数字、空格、+、(、)、-。格式无效、超限、名称或编码重复的行会跳过并显示行号和原因，不会截短资料。</p>
-          <div className="flex gap-2">
+          <p className="text-sm leading-6 text-muted-foreground">客户名称必填，编码留空自动生成，结算方式留空默认月结。
+            <InlineHelp label="查看字段格式与长度限制">
+              客户编码、客户名称、联系人、电话、结算方式、授信额度、地址。旧六列模板仍可用。结算方式填现结或 1、月结或 2。名称最多 100 字、联系人 50 字、电话 30 字、地址 200 字。电话支持数字、空格、+、(、)、-。格式无效、超限、名称或编码重复的行会跳过并显示行号和原因，不会截短资料。
+            </InlineHelp>
+          </p>
+          <ImportSteps compact template={
             <Button variant="outline" size="sm" onClick={() => downloadExport('/import/customers/template').catch(e => toast.error((e as Error).message))}>下载导入模板</Button>
-            <div className="flex items-center gap-2">
-              <input ref={fileRef} type="file" accept=".xlsx,.xls,.csv" className="hidden" onChange={handleImportFile} />
-              <Button variant="outline" size="sm" onClick={() => fileRef.current?.click()} disabled={importing}>
-                {importing ? '导入中…' : '选择文件并上传'}
-              </Button>
-            </div>
-          </div>
+          } upload={<ImportFilePicker compact busy={importing} onSelect={handleImportFile} />} />
           {importResult && (
             <div className="rounded-lg border p-3 text-sm space-y-1">
               <p className="text-success-ink font-medium">导入成功：{importResult.success} 条</p>

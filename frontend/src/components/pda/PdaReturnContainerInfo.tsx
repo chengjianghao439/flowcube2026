@@ -29,7 +29,7 @@ export default function PdaReturnContainerInfo({ container }: { container: Retur
     <div className="min-w-0 space-y-1.5 [overflow-wrap:anywhere]">
       <div className="flex flex-wrap items-center gap-1.5">
         <span className="font-mono text-sm font-bold text-foreground">{barcode}</span>
-        <span className="rounded-md bg-muted px-1.5 py-0.5 font-mono text-xs text-muted-foreground">
+        <span className="rounded-label bg-muted px-1.5 py-0.5 font-mono text-xs text-muted-foreground">
           {suggestedLocationCode ? `原库位 ${suggestedLocationCode}` : '原库位缺失'}
         </span>
       </div>

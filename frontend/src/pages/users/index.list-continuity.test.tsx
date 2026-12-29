@@ -124,8 +124,8 @@ test('5000用户虚拟挂载有界，滚动末行仍可达', async () => {
 }, 20000)
 test('虚拟列表的重置弹窗保留原聚焦行，取消后自然回焦', async () => {
   respond = url => batch(url, 5000); await mount(); await wait(() => expect(cache()?.state.status).toBe('success'))
-  await click('更多操作'); await wait(() => expect(document.querySelector('[role="menuitem"]')).not.toBeNull())
-  const source = host.querySelector<HTMLButtonElement>('[aria-label="更多操作"]')!
+  await click('更多操作 USER-SYN-1'); await wait(() => expect(document.querySelector('[role="menuitem"]')).not.toBeNull())
+  const source = host.querySelector<HTMLButtonElement>('[aria-label="更多操作 USER-SYN-1"]')!
   await click('重置密码'); await wait(() => expect(document.querySelector('[role="dialog"]')).not.toBeNull())
   const scroll = host.querySelector<HTMLElement>('[data-workspace-scroll]')!
   await act(async () => { scroll.scrollTop = 5000 * 48 - 480; scroll.dispatchEvent(new Event('scroll')) }); await wait(() => expect(host.textContent).toContain('USER-SYN-5000'))

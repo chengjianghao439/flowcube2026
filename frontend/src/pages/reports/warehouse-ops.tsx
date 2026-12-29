@@ -1,3 +1,4 @@
+import { ReportRefresh } from '@/components/shared/ReportRefresh'
 /**
  * 仓库运营看板
  * 路由：/reports/warehouse-ops
@@ -106,9 +107,7 @@ export default function WarehouseOpsPage() {
             <Button variant="outline" onClick={() => openPath('/reports/pda-anomaly', 'PDA 异常分析')}>
               查看异常分析
             </Button>
-            <Button variant="outline" disabled={isFetching} onClick={() => void refetch()}>
-              {isFetching ? '刷新中…' : '立即刷新'}
-            </Button>
+            <ReportRefresh busy={isFetching} onRefresh={() => void refetch()} />
           </div>
         )}
       />
@@ -154,86 +153,78 @@ export default function WarehouseOpsPage() {
           <StatTile icon={Undo2} label="撤销次数" value={summary?.undoCount ?? '暂不可用'} hint="今日" tone={undoCount > 5 ? 'warning' : 'primary'} accent={undoCount > 5} />
         </div>
 
-        <div className="grid grid-cols-1 items-start xl:grid-cols-[1.2fr_1fr] gap-4">
-          <ReportPanel
-            title="流程瓶颈分析"
-            description="各步骤任务堆积量"
-            helper="查看待拣货、拣货、分拣、复核、打包和待出库任务的积压"
-            empty={data.flowBottleneck?.length === 0}
-            emptyTitle="暂无流程瓶颈数据"
-            emptyDescription="暂无流程堆积"
-          >
-            {data.flowBottleneck ? <FlowBar items={data.flowBottleneck} /> : <UnavailablePanel />}
-          </ReportPanel>
+        {!unavailable && [data.flowBottleneck, data.hourlyTrend, data.operators, data.recentErrors].every(rows => rows?.length === 0) ? (
+          <p role="status" className="rounded-lg border bg-card px-4 py-4 text-sm text-muted-foreground">今日暂无仓库作业明细和异常记录。</p>
+        ) : (
+          <div className="grid grid-cols-1 items-start xl:grid-cols-[1.2fr_1fr] gap-4">
+            {data.flowBottleneck?.length !== 0 && (<ReportPanel
+              title="流程瓶颈分析"
+              description="各步骤任务堆积量"
+              helper="查看待拣货、拣货、分拣、复核、打包和待出库任务的积压"
+            >
+              {data.flowBottleneck ? <FlowBar items={data.flowBottleneck} /> : <UnavailablePanel />}
+            </ReportPanel>)}
 
-          <ReportPanel
-            title="今日作业趋势"
-            description="每小时扫码量"
-            helper="查看今日各时段繁忙程度"
-            empty={data.hourlyTrend?.length === 0}
-            emptyTitle="暂无作业趋势"
-            emptyDescription="暂无扫码趋势"
-          >
-            {data.hourlyTrend
-              ? <CompactColumnChart rows={data.hourlyTrend.map(row => ({ label: row.hour, value: row.count }))} label="扫码次数" />
-              : <UnavailablePanel />}
-          </ReportPanel>
+            {data.hourlyTrend?.length !== 0 && (<ReportPanel
+              title="今日作业趋势"
+              description="每小时扫码量"
+              helper="查看今日各时段繁忙程度"
+            >
+              {data.hourlyTrend
+                ? <CompactColumnChart rows={data.hourlyTrend.map(row => ({ label: row.hour, value: row.count }))} label="扫码次数" />
+                : <UnavailablePanel />}
+            </ReportPanel>)}
 
-          <ReportPanel
-            title="今日人员效率"
-            description="按人员展示扫码、错误和效率"
-            helper="查看每个操作员的拣货表现"
-            empty={data.operators?.length === 0}
-            emptyTitle="暂无今日人员数据"
-            emptyDescription="暂无人员效率数据"
-          >
-            {data.operators ? <div className="space-y-3">
-              {data.operators.map((op: OpsOperator) => (
-                <div key={op.operatorId} className="flex items-center gap-3">
-                  <div className="h-8 w-8 rounded-[8px] bg-accent flex items-center justify-center text-sm font-bold text-accent-foreground shrink-0">
-                    {op.operatorName.slice(0, 1)}
-                  </div>
-                  <div className="flex-1 min-w-0">
-                    <div className="flex items-center justify-between">
-                      <p className="text-sm font-medium text-foreground min-w-0 whitespace-normal [overflow-wrap:anywhere]">{op.operatorName}</p>
-                      <p className="text-helper shrink-0 tabular-nums">{op.pickQty} 件</p>
+            {data.operators?.length !== 0 && (<ReportPanel
+              title="今日人员效率"
+              description="按人员展示扫码、错误和效率"
+              helper="查看每个操作员的拣货表现"
+            >
+              {data.operators ? <div className="space-y-3">
+                {data.operators.map((op: OpsOperator) => (
+                  <div key={op.operatorId} className="flex items-center gap-3">
+                    <div className="h-8 w-8 rounded-[8px] bg-accent flex items-center justify-center text-sm font-bold text-accent-foreground shrink-0">
+                      {op.operatorName.slice(0, 1)}
                     </div>
-                    <div className="flex items-center gap-2 mt-0.5 tabular-nums">
-                      <span className="text-xs text-muted-foreground">扫码 {op.scanCount}</span>
-                      {op.errorCount != null && op.errorCount > 0 && (
-                        <span className="text-xs text-destructive-ink">错误 {op.errorCount}（{op.errorRate}）</span>
-                      )}
-                      {op.efficiency && (
-                        <span className="text-xs text-foreground">{op.efficiency} 件/分</span>
-                      )}
+                    <div className="flex-1 min-w-0">
+                      <div className="flex items-center justify-between">
+                        <p className="text-sm font-medium text-foreground min-w-0 whitespace-normal [overflow-wrap:anywhere]">{op.operatorName}</p>
+                        <p className="text-helper shrink-0 tabular-nums">{op.pickQty} 件</p>
+                      </div>
+                      <div className="flex items-center gap-2 mt-0.5 tabular-nums">
+                        <span className="text-xs text-muted-foreground">扫码 {op.scanCount}</span>
+                        {op.errorCount != null && op.errorCount > 0 && (
+                          <span className="text-xs text-destructive-ink">错误 {op.errorCount}（{op.errorRate}）</span>
+                        )}
+                        {op.efficiency && (
+                          <span className="text-xs text-foreground">{op.efficiency} 件/分</span>
+                        )}
+                      </div>
                     </div>
                   </div>
-                </div>
-              ))}
-            </div> : <UnavailablePanel />}
-          </ReportPanel>
+                ))}
+              </div> : <UnavailablePanel />}
+            </ReportPanel>)}
 
-          <ReportPanel
-            title="最新异常记录"
-            description="最近 10 条异常日志（今日）"
-            helper="关注扫码错误、撤销和条码问题；按日期/原因/条码的完整分析在「PDA 异常分析」"
-            empty={data.recentErrors?.length === 0}
-            emptyTitle="暂无异常记录"
-            emptyDescription="暂无异常日志"
-          >
-            {data.recentErrors ? <div className="space-y-2">
-              {data.recentErrors.slice(0, 6).map(e => (
-                <div key={e.id} className="flex items-start gap-2 rounded-lg bg-destructive/5 border border-destructive/30 px-3 py-2">
-                  <AlertTriangle className="size-4 text-destructive-ink shrink-0 mt-0.5" />
-                  <div className="min-w-0">
-                    <p className="text-xs font-medium text-destructive-ink min-w-0 whitespace-normal [overflow-wrap:anywhere]">{e.reason}</p>
-                    <p className="text-xs tabular-nums text-destructive-ink">{e.operatorName} · {e.barcode} · {formatDisplayDateTime(e.createdAt)}</p>
+            {data.recentErrors?.length !== 0 && (<ReportPanel
+              title="最新异常记录"
+              description="最近 10 条异常日志（今日）"
+              helper="关注扫码错误、撤销和条码问题；按日期/原因/条码的完整分析在「PDA 异常分析」"
+            >
+              {data.recentErrors ? <div className="space-y-2">
+                {data.recentErrors.slice(0, 6).map(e => (
+                  <div key={e.id} className="flex items-start gap-2 rounded-lg bg-destructive/5 border border-destructive/30 px-3 py-2">
+                    <AlertTriangle className="size-4 text-destructive-ink shrink-0 mt-0.5" />
+                    <div className="min-w-0">
+                      <p className="text-xs font-medium text-destructive-ink min-w-0 whitespace-normal [overflow-wrap:anywhere]">{e.reason}</p>
+                      <p className="text-xs tabular-nums text-destructive-ink">{e.operatorName} · {e.barcode} · {formatDisplayDateTime(e.createdAt)}</p>
+                    </div>
                   </div>
-                </div>
-              ))}
-            </div> : <UnavailablePanel />}
-          </ReportPanel>
-        </div>
+                ))}
+              </div> : <UnavailablePanel />}
+            </ReportPanel>)}
+          </div>
+        )}
       </>)}
     </div>
   )

@@ -39,8 +39,8 @@ test('提交中取消和关闭不能丢弃原表单或打开另一个草稿', as
     </QueryClientProvider>,
   ))
   const button = (name: string) => [...document.querySelectorAll('button')].find(b => b.textContent === name)!
-  await act(async () => button('新建').click())
-  await act(async () => button('创建').click())
+  await act(async () => button('新增供应商').click())
+  await act(async () => button('保存').click())
   await act(async () => { await new Promise(r => setTimeout(r, 25)) })
   expect(button('取消').disabled).toBe(true)
   await act(async () => button('关闭').click())
@@ -81,10 +81,10 @@ test.each([
     </QueryClientProvider>,
   ))
   await act(async () => {
-    [...document.querySelectorAll('button')].find(button => button.textContent?.includes('新建'))!.click()
+    [...document.querySelectorAll('button')].find(button => button.textContent?.includes('新增供应商'))!.click()
   })
   await act(async () => {
-    [...document.querySelectorAll('button')].find(button => button.textContent === '创建')!.click()
+    [...document.querySelectorAll('button')].find(button => button.textContent === '保存')!.click()
   })
   expect(toast.error).toHaveBeenCalledExactlyOnceWith(message)
 })

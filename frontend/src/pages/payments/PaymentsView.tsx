@@ -154,12 +154,12 @@ export default function PaymentsView({ type }: { type: PaymentType }) {
   const applyQuery = (q: PaymentQueryValues) => { setQuery(q); }
 
   const columns: TableColumn<PaymentRecord>[] = [
-    { key: 'orderNo', title: '关联单号', width: 160, render: (_, row) => <FinanceOrderLink {...row} enabled={active && tab === 'records' && row.type === type && !isFetching && !isPaused && !isError} /> },
-    { key: 'partyName', title: copy.party, width: 140 },
+    { key: 'orderNo', title: '关联单号', width: 144, render: (_, row) => <FinanceOrderLink {...row} enabled={active && tab === 'records' && row.type === type && !isFetching && !isPaused && !isError} /> },
+    { key: 'partyName', title: copy.party, width: 106 },
     { key: 'totalAmount', title: '总金额', width: 100, align: 'right', render: (_, row) => <span className="tabular-nums">{confirmationAmount(row)}</span> },
     { key: 'paidAmount', title: copy.amountCol, width: 100, align: 'right', render: (v) => <span className="tabular-nums text-success-ink">{money(Number(v))}</span> },
     { key: 'balance', title: '余额', width: 100, align: 'right', render: (v) => <span className={`tabular-nums ${Number(v) > 0 ? 'font-medium text-destructive-ink' : 'text-muted-foreground'}`}>{money(Number(v))}</span> },
-    { key: 'status', title: '状态', width: 130, render: (v, row) => {
+    { key: 'status', title: '状态', width: 96, render: (v, row) => {
       const r = row as PaymentRecord
       // 现结当天到期，逾期信息原本挂在到期日列上；那列换成创建日期后移到这里，避免丢失
       const overdue = r.status !== 3 && r.dueDate && new Date(r.dueDate) < new Date()
@@ -174,7 +174,7 @@ export default function PaymentsView({ type }: { type: PaymentType }) {
       )
     }},
     // 财务确认列：仅应付有——上架自动结算的应付须确认后才能登记付款
-    ...(isPayable ? [{ key: 'confirmStatus', title: '结算确认', width: 100, render: (_: unknown, row: PaymentRecord) => (
+    ...(isPayable ? [{ key: 'confirmStatus', title: '结算确认', width: 96, render: (_: unknown, row: PaymentRecord) => (
       row.confirmStatus === 0
         ? <SoftStatusLabel label="待确认" tone="warning" />
         : <span className="text-xs text-muted-foreground">{row.confirmedByName ? `已确认 · ${row.confirmedByName}` : '已确认'}</span>
@@ -239,8 +239,6 @@ export default function PaymentsView({ type }: { type: PaymentType }) {
         }
         tabs={[
         { value: 'records', label: can(PERMISSIONS.PAYMENT_EXECUTE) ? '按单登记' : '账款明细', content: <div className="space-y-4">
-          {isPayable && <SupplierMonthlyPayables />}
-
           <section aria-label="现结账款" className="space-y-4">
           {isPayable && <h2 className="text-base font-semibold">现结账款</h2>}
 
@@ -251,6 +249,7 @@ export default function PaymentsView({ type }: { type: PaymentType }) {
           {!isError && !isLoading && data && <ListSummary total={total} unit="笔" loaded={data.list.length} truncated={Boolean((data as { truncated?: boolean }).truncated)} />}
           </section>
 
+          {isPayable && <SupplierMonthlyPayables />}
           <PaymentQueryDialog
             title={`查询${copy.title}`}
             open={queryOpen}

@@ -670,7 +670,7 @@ function ShipTaskView({ routeTaskId }: { routeTaskId: number }) {
                             setPendingShipTask(routeTaskContext)
                           }}
                         >
-                          {shipMut.isPending ? '出库中…' : '去核对'}
+                          {shipMut.isPending ? '出库中…' : '去核对实物'}
                         </Button>
                       ) : (
                         <p className="rounded-xl border border-border bg-muted/40 px-3 py-2 text-center text-xs text-muted-foreground">
@@ -752,7 +752,7 @@ function ShipTaskView({ routeTaskId }: { routeTaskId: number }) {
                             setPendingShipTask(t)
                           }}
                         >
-                          {shipMut.isPending ? '出库中…' : '去核对'}
+                          {shipMut.isPending ? '出库中…' : '去核对实物'}
                         </Button>
                       )}
                     </div>
@@ -797,7 +797,7 @@ function ShipTaskView({ routeTaskId }: { routeTaskId: number }) {
                   {canShipWrite && (
                     <button
                       type="button"
-                      className="min-h-11 min-w-11 shrink-0 rounded-lg px-2 text-xs font-medium text-info-ink hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                      className="min-h-11 min-w-11 shrink-0 rounded-md px-2 text-xs font-medium text-info-ink hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                       disabled={loading || shipMut.isPending || shipAction.submitBlocked}
                       onClick={resetActiveTask}
                     >
@@ -1145,7 +1145,7 @@ function ShipTaskView({ routeTaskId }: { routeTaskId: number }) {
                       return (
                         <span
                           key={bc}
-                          className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-mono text-xs ${
+                          className={`inline-flex items-center gap-1 rounded-label border px-2 py-0.5 font-mono text-xs ${
                             done
                               ? 'border-success/40 bg-success/15 text-success-ink font-semibold'
                               : 'border-border bg-background text-muted-foreground'

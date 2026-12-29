@@ -5,7 +5,7 @@ import { roundQuantity } from '@/lib/qtyStep'
 import { useParams, useNavigate } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import PdaHeader, { PdaRefreshButton } from '@/components/pda/PdaHeader'
-import PdaCard from '@/components/pda/PdaCard'
+import PdaCard, { PdaDocumentSummary } from '@/components/pda/PdaCard'
 import PdaBottomBar from '@/components/pda/PdaBottomBar'
 import PdaScanner, { type PdaScanOutcome } from '@/components/pda/PdaScanner'
 import PdaFlash from '@/components/pda/PdaFlash'
@@ -253,11 +253,11 @@ export default function PdaSaleReturnPutawayPage() {
       {canExecuteReturn && <PdaFlowSteps steps={PUTAWAY_STEPS} currentId={step} />}
 
       <div className="flex-1 overflow-y-auto px-4 py-3.5 max-w-md mx-auto w-full space-y-3">
-        <div className="space-y-1 rounded-2xl border border-border bg-card px-3.5 py-2.5 text-xs">
+        <PdaDocumentSummary stacked>
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex min-w-0 flex-wrap items-center gap-1.5">
               {task.warehouseName && (
-                <span className="rounded-md bg-primary/10 px-2 py-0.5 font-semibold text-info-ink">
+                <span className="rounded-label bg-primary/10 px-2 py-0.5 font-semibold text-info-ink">
                   {task.warehouseName}
                 </span>
               )}
@@ -275,7 +275,7 @@ export default function PdaSaleReturnPutawayPage() {
               <span className="ml-2 font-medium text-warning-ink">· 拒收 {formatQty(totals.rejected)}</span>
             )}
           </p>
-        </div>
+        </PdaDocumentSummary>
         {recoveryNotice}
 
         {containerBarcode && (
@@ -306,7 +306,7 @@ export default function PdaSaleReturnPutawayPage() {
                     setDeviationArmedCode(null)
                     setStep('container')
                   }}
-                  className="inline-flex min-h-11 shrink-0 items-center rounded-xl border border-primary/30 bg-background px-3 text-xs font-medium text-primary disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  className="inline-flex min-h-11 shrink-0 items-center rounded-md border border-primary/30 bg-background px-3 text-xs font-medium text-primary disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 >
                   取消重扫
                 </button>
@@ -322,7 +322,7 @@ export default function PdaSaleReturnPutawayPage() {
                 <MapPin className="h-3.5 w-3.5 shrink-0 text-primary" aria-hidden="true" />
                 <span>推荐目标库位</span>
               </span>
-              <span className="rounded-md bg-primary/10 px-2 py-0.5 font-medium text-info-ink">
+              <span className="rounded-label bg-primary/10 px-2 py-0.5 font-medium text-info-ink">
                 {suggestion.strategy === 'same_product' ? '同品聚集' : '推荐空库位'}
               </span>
             </div>
@@ -333,7 +333,7 @@ export default function PdaSaleReturnPutawayPage() {
               <div className="flex flex-wrap items-center gap-1.5 text-xs">
                 <span className="text-muted-foreground">备选：</span>
                 {suggestion.suggestions.slice(1).map(s => (
-                  <span key={s.locationId} className="rounded-md bg-muted px-2 py-0.5 font-mono text-foreground">
+                  <span key={s.locationId} className="rounded-label bg-muted px-2 py-0.5 font-mono text-foreground">
                     {s.locationCode}
                   </span>
                 ))}
@@ -367,7 +367,7 @@ export default function PdaSaleReturnPutawayPage() {
                             {container.barcode}
                           </span>
                           {isSelected && (
-                            <span className="rounded-md bg-primary/10 px-1.5 py-0.5 text-xs font-medium text-info-ink">
+                            <span className="rounded-label bg-primary/10 px-1.5 py-0.5 text-xs font-medium text-info-ink">
                               当前已扫
                             </span>
                           )}

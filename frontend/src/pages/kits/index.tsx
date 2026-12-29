@@ -39,14 +39,14 @@ export default function KitsPage() {
     navigate(`/kits${values.size ? `?${values}` : ''}`)
   }
   const columns = useMemo<TableColumn<KitDefinition>[]>(() => [
-    { key: 'code', title: '编码', width: 120 },
-    { key: 'name', title: '配件名称', width: 180 },
-    { key: 'spec', title: '规格', width: 180, render: (_, row) => {
+    { key: 'code', title: '编码', width: 110 },
+    { key: 'name', title: '配件名称', width: 158 },
+    { key: 'spec', title: '规格', width: 146, render: (_, row) => {
       const parts = [row.spec, row.color, row.articleNumber].filter(Boolean)
       return parts.length ? parts.join(' · ') : <span className="text-muted-foreground">—</span>
     } },
-    { key: 'categoryName', title: '分类', width: 120, render: (_, row) => row.categoryName || <span className="text-muted-foreground">—</span> },
-    { key: 'supplierName', title: '供应商', width: 140, render: (_, row) => row.supplierName || <span className="text-muted-foreground">—</span> },
+    { key: 'categoryName', title: '分类', width: 104, render: (_, row) => row.categoryName || <span className="text-muted-foreground">—</span> },
+    { key: 'supplierName', title: '供应商', width: 125, render: (_, row) => row.supplierName || <span className="text-muted-foreground">—</span> },
     { key: 'unit', title: '单位', width: 62, render: (_, row) => row.unit || '套' },
     { key: 'costPrice', title: '进价', width: 106, align: 'right', render: (_, row) => row.costPrice != null ? <span className="tabular-nums" title={`¥${row.costPrice.toFixed(4)}`}>{money(row.costPrice)}</span> : '—' },
     { key: 'salePriceA', title: '价格A', width: 106, align: 'right', render: (_, row) => {

@@ -24,6 +24,7 @@ export interface TableActionItem {
 interface TableActionsMenuProps {
   primaryLabel: string
   rowLabel?: string
+  menuHeading?: string
   onPrimaryClick: () => void
   primaryVariant?: 'default' | 'outline' | 'destructive'
   primaryDisabled?: boolean
@@ -36,6 +37,7 @@ interface TableActionsMenuProps {
 export default function TableActionsMenu({
   primaryLabel,
   rowLabel,
+  menuHeading = rowLabel,
   onPrimaryClick,
   primaryVariant = 'default',
   primaryDisabled = false,
@@ -43,6 +45,9 @@ export default function TableActionsMenu({
   items,
   onUnavailableFocus,
 }: TableActionsMenuProps) {
+  // 菜单触发器始终读出对象。只提供标题时，动作名保持简短，另读对象说明。
+  const identity = rowLabel || menuHeading
+  const description = rowLabel ? undefined : menuHeading
   // 完整列表可能有数千行；用户首次展开前只保留普通按钮，避免每行预挂载 Radix 菜单树。
   // 初始化后继续保留实例，沿用页面隐藏、键盘导航、焦点归还与浮层状态保留规则。
   const [menuInitialized, setMenuInitialized] = useState(false)
@@ -51,8 +56,8 @@ export default function TableActionsMenu({
   const focusFirstItem = useRef(false)
   const menuContent = useRef<HTMLDivElement>(null)
   const afterClose = useRef<{ index: number; label: string; rowLabel?: string } | null>(null)
-  const current = useRef({ items, rowLabel, menuDisabled })
-  current.current = { items, rowLabel, menuDisabled }
+  const current = useRef({ items, rowLabel: identity, menuDisabled })
+  current.current = { items, rowLabel: identity, menuDisabled }
   const active = useSectionActive()
   const activeRef = useRef(active)
   activeRef.current = active
@@ -91,11 +96,11 @@ export default function TableActionsMenu({
         : 'bg-primary text-primary-foreground hover:bg-primary/90',
   )
   const primaryAccessibleLabel = rowLabel ? `${primaryLabel} ${rowLabel}` : undefined
-  const menuLabel = rowLabel ? `更多操作 ${rowLabel}` : '更多操作'
+  const menuLabel = identity ? `更多操作 ${identity}` : '更多操作'
 
   if (items.length === 0 && !menuInitialized) {
     return (
-      <button ref={node => { actionRoot.current = node }} type="button" disabled={primaryDisabled} aria-label={primaryAccessibleLabel} onClick={onPrimaryClick}
+      <button ref={node => { actionRoot.current = node }} type="button" disabled={primaryDisabled} aria-label={primaryAccessibleLabel} aria-description={description} onClick={onPrimaryClick}
         className={cn('fc-table-actions inline-flex items-center rounded-md border border-border', primaryClass)}>
         {primaryLabel}
       </button>
@@ -107,7 +112,7 @@ export default function TableActionsMenu({
       <button
         type="button"
         disabled={primaryDisabled}
-        aria-label={primaryAccessibleLabel}
+        aria-label={primaryAccessibleLabel} aria-description={description}
         onClick={onPrimaryClick}
         className={cn('rounded-l-[inherit] border-r border-border/60', primaryClass)}
       >
@@ -175,13 +180,19 @@ export default function TableActionsMenu({
         }}>
           {items.map((item, index) => (
             <div key={`${item.label}-${index}`}>
-              {item.separatorBefore && <DropdownMenuSeparator />}
+              <>
+                {index === 0 && menuHeading && (
+                  <div className="max-w-64 border-b px-2 py-1.5 text-xs font-medium text-muted-foreground [overflow-wrap:anywhere]">{menuHeading}</div>
+                )}
+                {item.separatorBefore && <DropdownMenuSeparator />}
+              </>
               <DropdownMenuItem
                 disabled={item.disabled}
+                aria-description={description}
                 aria-label={rowLabel ? `${item.label} ${rowLabel}` : undefined}
                 className={cn('text-xs', item.destructive && 'text-destructive-ink focus:text-destructive-ink')}
                 onClick={() => {
-                  if (item.afterMenuClose) afterClose.current = { index, label: item.label, rowLabel }
+                  if (item.afterMenuClose) afterClose.current = { index, label: item.label, rowLabel: identity }
                   else item.onClick()
                 }}
               >

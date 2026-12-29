@@ -1,3 +1,4 @@
+import { ReportRefresh } from '@/components/shared/ReportRefresh'
 import { DailyWork } from '@/components/shared/DailyWork'
 import { useEffect, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
@@ -222,6 +223,10 @@ export default function RoleWorkbenchPage() {
     ? getReminderNotifications(notifications.data?.items ?? []).filter(item => canOpenWorkbenchPath(item.path, can))
     : []
   const issueList = (fulfillmentIssues.data?.list ?? []).filter(item => !item.action_path || canOpenWorkbenchPath(item.action_path, can))
+  const noReminders = canReadNotifications && !!notifications.data && !notifications.isError
+    && !notifications.isPaused && !notifications.isFetching && reminderItems.length === 0
+  const combineEmpty = noReminders && !!workbench.data && !workbench.isError && !workbench.isPaused
+    && !workbench.isFetching && activeSections.length === 0
   const refreshing = workbench.isFetching || (canReadNotifications && notifications.isFetching) || fulfillmentIssues.isFetching
 
   function refresh() {
@@ -270,7 +275,7 @@ export default function RoleWorkbenchPage() {
       <PageHeader
         title="待办中心"
         description="按岗位查看待办与需要关注的事项。"
-        actions={<Button type="button" disabled={!isActiveTab || refreshing} onClick={refresh}>{refreshing ? '刷新中…' : '立即刷新'}</Button>}
+        actions={<ReportRefresh busy={refreshing} disabled={!isActiveTab} onRefresh={refresh} />}
       />
 
       <section
@@ -281,7 +286,7 @@ export default function RoleWorkbenchPage() {
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border px-4 py-3">
           <div>
             <h2 className="text-section-title">采销履约卡点池</h2>
-            <p className="mt-0.5 text-xs text-muted-foreground">集中跟踪缺货、逾期采购、到货待上架与超期交付，支持一键认领与直达原单。</p>
+            <p className="mt-0.5 text-xs text-muted-foreground">跟踪缺货、逾期采购、待上架与超期交付。</p>
           </div>
           {fulfillmentIssues.data && (
             <SoftStatusLabel
@@ -393,10 +398,10 @@ export default function RoleWorkbenchPage() {
           <div className={cardFrame}><ReadFeedback title="岗位待办" query={workbench} /></div>}
         {activeSections.map(section => <JobGroup key={section.key} section={section} onOpen={openPath} />)}
         {!activeSections.length && workbench.data && !workbench.isError && !workbench.isPaused && !workbench.isFetching &&
-          <p className={cardFrame + ' px-4 py-4 text-sm text-muted-foreground'}>暂无岗位待办</p>}
+          <p className={cardFrame + ' px-4 py-4 text-sm text-muted-foreground'}>暂无岗位待办{combineEmpty && '，暂无财务与系统提醒'}</p>}
       </div>
 
-      {canReadNotifications && <ReminderBlock items={reminderItems} query={notifications} onOpen={openPath} />}
+      {canReadNotifications && !combineEmpty && <ReminderBlock items={reminderItems} query={notifications} onOpen={openPath} />}
 
       {quietCards.length > 0 && (
         <details className={cardFrame}>

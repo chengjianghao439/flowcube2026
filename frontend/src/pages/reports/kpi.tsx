@@ -1,3 +1,5 @@
+import { ReportRefresh } from '@/components/shared/ReportRefresh'
+import { InlineHelp } from '@/components/shared/CompactDisclosure'
 import { ChartContainer } from '@/components/shared/ChartContainer'
 import { ChartTooltipContent, ChartLegendContent } from '@/components/shared/ChartPresentation'
 import { useMemo, useState } from 'react'
@@ -124,7 +126,7 @@ export default function KpiPage() {
     <div className="space-y-4">
       <PageHeader
         title="经营 KPI"
-        description={<>销售按业务日期统计，部分发货按实发计。净额已扣整单折扣、有效退货和直接关联的有效销项税。回款按收款明细日期统计，含退款等负向记录。受限仓库账号仅统计可归属且有权查看的销售单回款。分仓以订单头仓库归属，环比遇负值上期按其绝对值计算。{costBasisNote}</>}
+        description={<>销售按业务日期统计，部分发货按实发计。<InlineHelp label="统计口径">净额已扣整单折扣、有效退货和直接关联的有效销项税。回款按收款明细日期统计，含退款等负向记录。受限仓库账号仅统计可归属且有权查看的销售单回款。分仓以订单头仓库归属，环比遇负值上期按其绝对值计算。</InlineHelp>{costBasisNote}</>}
         actions={
           <div className="flex flex-wrap items-center gap-2">
             <span className="desktop-page-meta tabular-nums">与 {data?.prevPeriod ? '上期(' + data.prevPeriod + ')' : '上期'} 环比</span>
@@ -136,14 +138,14 @@ export default function KpiPage() {
                 {options.map((m) => <SelectItem key={m} value={m}>{m}</SelectItem>)}
               </SelectContent>
             </Select>
-            <Button variant="outline" disabled={isFetching || revoked} onClick={() => void refetch()}>{isFetching ? '正在刷新…' : '立即刷新'}</Button>
+            <ReportRefresh busy={isFetching} disabled={revoked} onRefresh={() => void refetch()} />
           </div>
         }
       />
 
       <ReportQueryFeedback title="经营 KPI" hasData={!!data} isError={isError} isFetching={isFetching} error={error} onRetry={() => void refetch()} />
       {(!isError || !!data) && (
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-5">
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 md:grid-cols-5">
           {(data?.metrics ?? Array.from({ length: 5 }, (_, i) => ({
             key: ['gmv', 'grossProfit', 'orderCount', 'received', 'avgOrderValue'][i],
             label: ['销售净额', '毛利', '订单数', '回款', '平均客单'][i],

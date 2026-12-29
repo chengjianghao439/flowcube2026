@@ -226,7 +226,7 @@ export default function TransferPage() {
     { key: 'id', title: '操作', width: 120, render: (_, row) => {
       const r = row as TransferOrder
       return (
-        <TableActionsMenu
+        <TableActionsMenu menuHeading={r.orderNo}
           primaryLabel="详情"
           primaryVariant="outline"
           onPrimaryClick={() => goToDetail(r)}

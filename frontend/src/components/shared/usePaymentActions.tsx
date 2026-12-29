@@ -107,11 +107,11 @@ export function usePaymentActions(type: 1 | 2) {
     const needsConfirm = isPayable && r.confirmStatus === 0
     const extras = extraItems(r)
     if (r.status === 3 || (needsConfirm ? !can(PERMISSIONS.PAYMENT_CONFIRM) : !can(PERMISSIONS.PAYMENT_EXECUTE))) {
-      return <TableActionsMenu primaryVariant="outline" primaryLabel="流水" items={extras} onPrimaryClick={() => { setSelected(r); setEntriesOpen(true) }} />
+      return <TableActionsMenu menuHeading={r.orderNo} primaryVariant="outline" primaryLabel="流水" items={extras} onPrimaryClick={() => { setSelected(r); setEntriesOpen(true) }} />
     }
     if (needsConfirm) {
       return (
-        <TableActionsMenu
+        <TableActionsMenu menuHeading={r.orderNo}
           primaryVariant="outline"
           primaryLabel="确认结算"
           onPrimaryClick={() => { setSelected(r); setConfirmOpen(true) }}
@@ -120,7 +120,7 @@ export function usePaymentActions(type: 1 | 2) {
       )
     }
     return (
-      <TableActionsMenu
+      <TableActionsMenu menuHeading={r.orderNo}
         primaryLabel={actionLabel}
         primaryVariant="outline"
         onPrimaryClick={() => { setSelected(r); setPayOpen(true) }}

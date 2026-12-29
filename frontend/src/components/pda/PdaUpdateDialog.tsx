@@ -242,7 +242,7 @@ export default function PdaUpdateDialog({ version, onDismiss }: Props) {
             size="pda"
             onClick={stage === 'permission' ? openSettings : handleUpdate}
             disabled={busy}
-            className="flex-1 rounded-xl px-4 font-bold"
+            className="flex-1 px-4 font-bold"
           >
             {actionText}
           </Button>
@@ -253,7 +253,7 @@ export default function PdaUpdateDialog({ version, onDismiss }: Props) {
           size="pda"
           onClick={dismiss}
           disabled={!canDismiss}
-          className="rounded-xl px-5 text-sm"
+          className="px-5 text-sm"
         >
           {terminal ? '关闭' : stage === 'downloading' ? (native ? '后台继续' : '取消下载') : '稍后更新'}
         </Button>

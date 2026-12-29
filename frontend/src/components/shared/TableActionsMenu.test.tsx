@@ -115,3 +115,17 @@ test('菜单关闭前原动作失去资格，即使还留有其他操作也不�
   expect(secondary).not.toHaveBeenCalled()
   expect(other.onClick).not.toHaveBeenCalled()
 })
+
+test('同名动作在首次展开前后都用单号区分，明示的行标签可直接作为标题', async () => {
+  const items = [{ label: '打印', onClick: secondary }]
+  await act(async () => root.render(<>
+    <TableActionsMenu primaryLabel="详情" onPrimaryClick={primary} items={items} menuHeading="RT-1" />
+    <TableActionsMenu primaryLabel="详情" onPrimaryClick={primary} items={items} rowLabel="RT-2" />
+  </>))
+  const menu = (id: number) => host.querySelector<HTMLButtonElement>(`[aria-label="更多操作 RT-${id}"]`)
+  expect(menu(1)).toBeTruthy()
+  expect(menu(2)).toBeTruthy()
+  await act(async () => menu(1)!.click())
+  expect(menu(1)?.getAttribute('aria-expanded')).toBe('true')
+  expect(menu(2)?.getAttribute('aria-expanded')).toBe('false')
+})

@@ -7,6 +7,7 @@ export function useTableScroll(pinEdges = false, viewportRef?: RefObject<HTMLDiv
   const scrollRef = viewportRef ?? localRef
   const sectionActive = useSectionActive()
   const [scrollable, setScrollable] = useState(false)
+  const [horizontal, setHorizontal] = useState(false)
   useEffect(() => {
     const scroll = scrollRef.current
     const table = scroll?.querySelector('table')
@@ -23,6 +24,7 @@ export function useTableScroll(pinEdges = false, viewportRef?: RefObject<HTMLDiv
     const measure = () => {
       remaining = scroll.scrollWidth - scroll.clientWidth
       const overflow = remaining > 1
+      setHorizontal(overflow)
       setScrollable(overflow || (!!detail && scroll.scrollHeight > scroll.clientHeight + 1))
       if (pinEdges) {
         const cells = table.tHead?.rows[0]?.cells
@@ -57,6 +59,19 @@ export function useTableScroll(pinEdges = false, viewportRef?: RefObject<HTMLDiv
     }
     measure()
     scroll.addEventListener('keydown', jumpToEdge)
+    // 键盘进入操作列时露出整组按钮，避免只露出首个按钮的一部分。
+    const revealAction = (event: FocusEvent) => {
+      const target = event.target
+      if (remaining <= 1 || !(target instanceof HTMLElement) || !target.matches(':focus-visible')) return
+      const group = target.closest<HTMLElement>('.fc-table-actions')
+      if (!group || group.closest('table') !== table) return
+      const bounds = scroll.getBoundingClientRect()
+      const box = group.getBoundingClientRect()
+      if (box.width > scroll.clientWidth) return
+      if (box.right > bounds.right) scroll.scrollLeft += Math.ceil(box.right - bounds.right) + 8
+      else if (box.left < bounds.left) scroll.scrollLeft -= Math.ceil(bounds.left - box.left) + 8
+    }
+    scroll.addEventListener('focusin', revealAction)
     if (pinEdges) scroll.addEventListener('focusin', revealHeader)
     scroll.addEventListener('scroll', markEdges, { passive: true })
     const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(measure)
@@ -64,6 +79,7 @@ export function useTableScroll(pinEdges = false, viewportRef?: RefObject<HTMLDiv
     observer?.observe(table)
     return () => {
       scroll.removeEventListener('keydown', jumpToEdge)
+      scroll.removeEventListener('focusin', revealAction)
       scroll.removeEventListener('scroll', markEdges)
       if (pinEdges) scroll.removeEventListener('focusin', revealHeader)
       observer?.disconnect()
@@ -74,5 +90,5 @@ export function useTableScroll(pinEdges = false, viewportRef?: RefObject<HTMLDiv
     }
   }, [sectionActive, pinEdges, scrollRef])
 
-  return { scrollRef, scrollable: sectionActive && scrollable }
+  return { scrollRef, horizontal: sectionActive && horizontal, scrollable: sectionActive && scrollable }
 }

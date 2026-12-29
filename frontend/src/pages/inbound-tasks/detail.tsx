@@ -126,6 +126,12 @@ export default function InboundTaskDetailPage() {
       ].filter(Boolean).join(' · ') || `${printSummary.success} / ${printSummary.total} 已成功`
     : null
 
+  const quietDraft = task?.status === 1 && !task.submittedAt && !task.auditedAt && !printDetail
+    && !putawaySummary?.waitingContainers && !putawaySummary?.storedContainers
+    && (!receiptStatus || receiptStatus.key === 'draft')
+    && (!putawayStatus || putawayStatus.key === 'not_started')
+    && (!auditFlowStatus || auditFlowStatus.key === 'not_ready')
+    && (!printStatus || printStatus.key === 'not_started')
   const canEdit = !error && isActiveTab && can(PERMISSIONS.INBOUND_ORDER_UPDATE) && isInboundDraftEditable(task)
   const canSubmit = !error && can(PERMISSIONS.INBOUND_ORDER_SUBMIT) && receiptStatus?.key === 'draft'
   const canCancel = !error && can(PERMISSIONS.INBOUND_ORDER_CANCEL) && task?.status === 1
@@ -230,7 +236,15 @@ export default function InboundTaskDetailPage() {
       />
 
       <section aria-label="收货摘要" className="desktop-inbound-summary overflow-hidden rounded-lg border border-border bg-card">
-      <div className="grid divide-y divide-border sm:grid-cols-3 sm:divide-x sm:divide-y-0">
+      {quietDraft ? (
+        <div className="flex flex-wrap items-center gap-x-5 gap-y-2 px-4 py-2 text-sm">
+          <span className="inline-flex items-center gap-1">上架状态 <InboundInventoryHelp />
+            <SoftStatusLabel label={putawayStatus?.label ?? '—'} tone={PUTAWAY_TONE[putawayStatus?.key ?? ''] ?? 'draft'} />
+          </span>
+          <span>结算状态 <SoftStatusLabel label={auditFlowStatus?.label ?? '—'} tone={AUDIT_TONE[auditFlowStatus?.key ?? ''] ?? 'draft'} /></span>
+          <span>条码打印 <SoftStatusLabel label={printStatus?.label ?? '—'} tone={PRINT_TONE[printStatus?.key ?? ''] ?? 'draft'} /></span>
+        </div>
+      ) : <div className="grid divide-y divide-border sm:grid-cols-3 sm:divide-x sm:divide-y-0">
         <StatusCard
           icon={PackageCheck}
           label="上架状态"
@@ -253,8 +267,7 @@ export default function InboundTaskDetailPage() {
           tone={PRINT_TONE[printStatus?.key ?? ''] ?? 'draft'}
           detail={printDetail}
         />
-      </div>
-
+      </div>}
       </section>
 
       {inboundExceptionReason(task.exceptionFlags) && (
@@ -278,7 +291,7 @@ export default function InboundTaskDetailPage() {
       )}
       <OrderDetailSections type="inbound" id={task.id} compactTabs>
       <InboundWaitingSalesCard taskId={task.id} active={isActiveTab} />
-      <SectionCard title="基础信息" compact contentClassName="p-3">
+      <SectionCard title="基础信息" compact contentClassName="p-3 md:[&_.desktop-order-facts]:grid-cols-4 md:[&_.desktop-order-facts]:gap-y-2">
         <OrderFacts>
           <OrderFact label="供应商">{task.supplierName ?? '—'}</OrderFact>
           <OrderFact label="仓库">{task.warehouseName ?? '—'}</OrderFact>
@@ -301,7 +314,7 @@ export default function InboundTaskDetailPage() {
               )}
             </span>
           </OrderFact>
-          <OrderFact label="备注" className="sm:col-span-2 xl:col-span-6">{task.remark || '—'}</OrderFact>
+          {task.remark && <OrderFact label="备注" className="col-span-full">{task.remark}</OrderFact>}
         </OrderFacts>
       </SectionCard>
       <SectionCard title="商品明细" compact noPadding>

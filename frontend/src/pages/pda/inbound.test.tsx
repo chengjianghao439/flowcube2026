@@ -155,7 +155,7 @@ test('收货列表使用 submittedOnly 服务端分页，可翻页加载全部 2
     { page: 1, pageSize: 100, status: [1, 2], submittedOnly: 1 },
     { listMode: 'paged', skipGlobalError: true },
   )
-  expect(host.textContent).toContain('已显示 100 / 共 101 个待收货任务')
+  expect(host.textContent).toContain('待收货 · 已显示 100 / 共 101 个任务')
   const moreBtn = buttonByText('加载更多')
   await act(async () => { moreBtn.click(); await new Promise(r => setTimeout(r, 10)) })
   expect(api.list).toHaveBeenCalledWith(
@@ -163,7 +163,7 @@ test('收货列表使用 submittedOnly 服务端分页，可翻页加载全部 2
     { listMode: 'paged', skipGlobalError: true },
   )
   expect(host.textContent).toContain('IN-PAGE2-201')
-  expect(host.textContent).toContain('101 个待收货任务')
+  expect(host.textContent).toContain('待收货 · 101 个任务')
 })
 
 test('仅第 2 页加载失败时保留已加载的第 1 页任务，底部提供重试下一页', async () => {

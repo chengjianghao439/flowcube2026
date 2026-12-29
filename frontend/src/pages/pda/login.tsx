@@ -78,7 +78,7 @@ export default function PdaLoginPage() {
                 value={username}
                 onChange={(e) => setUsername(e.target.value)}
                 disabled={isPending}
-                className="w-full rounded-xl border border-input bg-background py-3 pl-10 pr-4 text-foreground outline-none placeholder:text-muted-foreground transition-all motion-reduce:transition-none focus:border-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
+                className="w-full rounded-md border border-input bg-background py-3 pl-10 pr-4 text-foreground outline-none placeholder:text-muted-foreground transition-all motion-reduce:transition-none focus:border-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
               />
             </div>
           </div>
@@ -100,13 +100,13 @@ export default function PdaLoginPage() {
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 disabled={isPending}
-                className="w-full rounded-xl border border-input bg-background py-3 pl-10 pr-12 text-foreground outline-none placeholder:text-muted-foreground transition-all motion-reduce:transition-none focus:border-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
+                className="w-full rounded-md border border-input bg-background py-3 pl-10 pr-12 text-foreground outline-none placeholder:text-muted-foreground transition-all motion-reduce:transition-none focus:border-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
               />
               <button
                 type="button"
                 aria-label={showPassword ? '隐藏密码' : '显示密码'}
                 aria-pressed={showPassword}
-                className="absolute right-1 top-1/2 flex min-h-11 min-w-11 -translate-y-1/2 items-center justify-center rounded-lg text-muted-foreground transition-colors motion-reduce:transition-none hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                className="absolute right-1 top-1/2 flex min-h-11 min-w-11 -translate-y-1/2 items-center justify-center rounded-md text-muted-foreground transition-colors motion-reduce:transition-none hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 onClick={() => setShowPassword((v) => !v)}
               >
                 {showPassword ? <EyeOff className="size-5" aria-hidden="true" /> : <Eye className="size-5" aria-hidden="true" />}
@@ -124,7 +124,7 @@ export default function PdaLoginPage() {
             size="pda"
             loading={isPending}
             disabled={!username.trim() || !password.trim()}
-            className="w-full rounded-xl font-semibold"
+            className="w-full font-semibold"
           >
             {isPending ? (
               <span>登录中…</span>

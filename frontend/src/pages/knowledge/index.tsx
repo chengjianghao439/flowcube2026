@@ -107,6 +107,7 @@ export default function KnowledgePage() {
 
   const [nav, setNav] = useState<NavFilter>({ kind: 'all' })
   const [activeTab, setActiveTab] = useState<ActiveTab>('docs')
+  const [showCategories, setShowCategories] = useState(false)
   const [categoryKeyword, setCategoryKeyword] = useState('')
   const [collapsedIds, setCollapsedIds] = useState<Set<number>>(() => new Set())
   const [keyword, setKeyword] = useState('')
@@ -506,10 +507,6 @@ export default function KnowledgePage() {
                 >
                   清除筛选
                 </Button>
-              ) : canManage ? (
-                <Button type="button" size="sm" onClick={openCreateEditor}>
-                  新建知识
-                </Button>
               ) : undefined
             }
           />
@@ -727,7 +724,7 @@ export default function KnowledgePage() {
     <div className="desktop-management-page space-y-5">
       <PageHeader
         title="知识库"
-        description="依托现有商品分类树沉淀产品资料、行业简称与小满检索经验，大分类知识自动向下覆盖子分类与归属商品。"
+        description="管理商品资料和行业简称。分类知识自动覆盖子分类及所属商品。"
         actions={
           canManage ? (
             <>
@@ -767,7 +764,12 @@ export default function KnowledgePage() {
       {/* 主从分栏工作台：沿用 ERP 标准 desktop-split-workbench 材质与层级 */}
       <div className="desktop-split-workbench min-h-[calc(100vh-210px)] max-lg:!grid-cols-1">
         {/* 左栏：范围快捷入口 + 可搜索的商品分类树 */}
-        <aside className="desktop-split-sidebar flex flex-col max-lg:!border-r-0 max-lg:border-b">
+        <button type="button" className="flex w-full items-center justify-between gap-2 border-b px-4 py-3 text-left text-sm lg:hidden"
+          disabled={categoryTreeQuery.isError} aria-expanded={showCategories || categoryTreeQuery.isError} onClick={() => setShowCategories(open => !open)}>
+          <span className="min-w-0 break-words">{scopeBadgeText ?? '全部知识资料'}</span>
+          <span className="shrink-0 text-primary">{categoryTreeQuery.isError ? '分类加载失败' : showCategories ? '收起分类' : '筛选分类'}</span>
+        </button>
+        <aside className={`desktop-split-sidebar flex flex-col max-lg:!border-r-0 max-lg:border-b ${showCategories || categoryTreeQuery.isError ? '' : 'max-lg:!hidden'}`}>
           <div className="desktop-split-search">
             <div className="relative">
               <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" aria-hidden="true" />

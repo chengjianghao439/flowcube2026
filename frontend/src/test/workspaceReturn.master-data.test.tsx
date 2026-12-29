@@ -30,8 +30,8 @@ const masterDataLists = [
   { api: 'suppliers', operation: 'getSuppliersApi', placeholder: '搜索编码或名称' },
   { api: 'carriers', operation: 'getCarriersApi', placeholder: '搜索承运商名称或编号' },
   { api: 'warehouses', operation: 'getWarehousesApi', placeholder: '搜索编码或名称' },
-  { api: 'locations', operation: 'getLocationsApi', placeholder: '请输入关键字…', menu: '更多操作' },
-  { api: 'racks', operation: 'getRacksApi', placeholder: '请输入关键字…', menu: '更多操作' },
+  { api: 'locations', operation: 'getLocationsApi', placeholder: '请输入关键字…', menu: '更多操作 SYN42' },
+  { api: 'racks', operation: 'getRacksApi', placeholder: '请输入关键字…', menu: '更多操作 SYN42' },
   { api: 'sorting-bins', operation: 'getSortingBinsApi', placeholder: '请输入关键字…', menu: '更多操作 SYN42' },
 ]
 for (const item of masterDataLists) test('真实/' + item.api + '与BaseCrud编辑关闭保留已应用筛选、请求与结果', async () => {

@@ -218,6 +218,16 @@ test('展示按商品聚合的待拣订单明细，常驻显示取货位置、�
   expect(host.textContent).not.toContain('散件盒数量')
 })
 
+test('没有销售单号时，订单行只显示一次任务号，保留客户与仓库', async () => {
+  const line = { ...DETAIL.lines[0], saleOrderNo: null }
+  api.detail.mockResolvedValue({ ...DETAIL, lines: [line] })
+  await mount()
+  const row = buttonByText(line.taskNo)
+  expect(row.textContent?.split(line.taskNo)).toHaveLength(2)
+  expect(row.textContent).toContain(line.customerName)
+  expect(row.textContent).toContain(line.warehouseName)
+})
+
 test('待拣订单在扣除扫码栏的独立区域内滚动，键盘浏览不改当前扫入订单', async () => {
   await mount()
   const target = buttonByText('SL20261208003')

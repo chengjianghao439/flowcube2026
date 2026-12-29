@@ -80,7 +80,7 @@ it('库龄首次失败不能显示暂无库存，刷新可重试查询', async (
   await render(<InventoryAgingPage />)
   expect(host.textContent).toContain('存放明细加载失败')
   expect(visibleText()).not.toContain('暂无库存数据')
-  await click('刷新')
+  await click('立即刷新')
   expect(getInventoryAgingApi).toHaveBeenCalledTimes(2)
 })
 

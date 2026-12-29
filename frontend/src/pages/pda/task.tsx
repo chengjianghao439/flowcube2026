@@ -125,7 +125,7 @@ function ProductCard({ item, pickedLogs, onReportShortage, onNavigate, scanning,
             {pickedLogs && pickedLogs.length > 0 && (
               <details className="min-w-0 flex-1">
                 <summary className="min-h-11 cursor-pointer py-3 text-xs font-medium text-muted-foreground">拣货记录 · {pickedLogs.length} 条</summary>
-                <div className="rounded-xl bg-muted/40 px-2.5 py-1.5 text-xs text-muted-foreground space-y-1">
+                <div className="rounded-lg bg-muted/40 px-2.5 py-1.5 text-xs text-muted-foreground space-y-1">
                   {pickedLogs.map((log) => (
                     <div key={`${log.containerId}-${log.itemId}`} className="flex items-center justify-between gap-2">
                       <span className="min-w-0 font-mono font-medium text-foreground [overflow-wrap:anywhere]">

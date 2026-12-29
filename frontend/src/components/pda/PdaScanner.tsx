@@ -245,7 +245,7 @@ export default function PdaScanner({
       <div
         data-testid="pda-scan-area"
         data-scan-pulse={scanPulse ?? undefined}
-        className={`flex min-h-[48px] items-center ${manualMode ? 'flex-wrap gap-x-2 gap-y-0' : 'gap-2.5'} rounded-xl border px-3 py-1 transition-all motion-reduce:transition-none ${
+        className={`flex min-h-[48px] items-center ${manualMode ? 'flex-wrap gap-x-2 gap-y-0' : 'gap-2.5'} rounded-(--radius-group) border px-3 py-1 transition-all motion-reduce:transition-none ${
           scanPulse === 'ok'
             ? 'pda-scan-pulse-ok '
             : scanPulse === 'err'
@@ -316,7 +316,7 @@ export default function PdaScanner({
               {!sensitiveManualEntry && manualValue.length > 0 && (
                 <button type="button" aria-label="全选条码" disabled={paused}
                   onClick={() => focusManualInput(true)}
-                  className="mr-auto min-h-11 min-w-11 rounded-lg px-2 text-xs font-medium text-info-ink hover:bg-muted disabled:opacity-40 focus-visible:ring-2 focus-visible:ring-ring">
+                  className="mr-auto min-h-11 min-w-11 rounded-md px-2 text-xs font-medium text-info-ink hover:bg-muted disabled:opacity-40 focus-visible:ring-2 focus-visible:ring-ring">
                   全选条码
                 </button>
               )}
@@ -325,14 +325,14 @@ export default function PdaScanner({
                   type="button"
                   onClick={commitManual}
                   disabled={paused}
-                  className="min-h-11 min-w-11 rounded-lg bg-primary px-3 py-1.5 text-xs font-semibold text-primary-foreground motion-safe:active:scale-95 disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  className="min-h-11 min-w-11 rounded-md bg-primary px-3 py-1.5 text-xs font-semibold text-primary-foreground motion-safe:active:scale-95 disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 >确认</button>
               )}
               <button
                 type="button"
                 onClick={exitManualMode}
                 disabled={paused}
-                className="min-h-11 min-w-11 rounded-lg px-2 text-xs font-medium text-muted-foreground hover:text-foreground active:bg-muted/60 disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                className="min-h-11 min-w-11 rounded-md px-2 text-xs font-medium text-muted-foreground hover:text-foreground active:bg-muted/60 disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               >取消</button>
             </>
           ) : allowManualEntry ? (
@@ -342,7 +342,7 @@ export default function PdaScanner({
                 type="button"
                 onClick={enterManualMode}
                 disabled={paused}
-                className="inline-flex min-h-11 items-center gap-1 rounded-lg px-2 text-xs font-medium text-info-ink hover:bg-primary/10 active:bg-primary/15 transition-colors motion-reduce:transition-none disabled:opacity-40 whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                className="inline-flex min-h-11 items-center gap-1 rounded-md px-2 text-xs font-medium text-info-ink hover:bg-primary/10 active:bg-primary/15 transition-colors motion-reduce:transition-none disabled:opacity-40 whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               >
                 <Keyboard className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                 <span>{manualEntryLabel ?? '手动输入'}</span>

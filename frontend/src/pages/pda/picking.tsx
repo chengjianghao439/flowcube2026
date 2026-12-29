@@ -85,7 +85,7 @@ function SkuCard({ sku, canPick, onSelect }: {
     <PdaCard done={done} padding="sm" className="text-left">
       <button
         type="button"
-        className="block w-full rounded-xl text-left active:opacity-80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        className="block w-full rounded-md text-left active:opacity-80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         aria-label={canPick ? `进入 ${sku.productCode} 按商品拣货` : `查看 ${sku.productCode} 拣货进度`}
         disabled={sku.taskIds.length === 0}
         onClick={() => onSelect(sku.productId)}
@@ -95,7 +95,7 @@ function SkuCard({ sku, canPick, onSelect }: {
             <PdaProductIdentity code={sku.productCode} name={sku.productName} view="overview" />
           </div>
           <div className="flex shrink-0 flex-col items-end gap-1">
-            <span className={`rounded-md px-2 py-1 text-right text-xs font-semibold tabular-nums ${done ? 'bg-success/10 text-success-ink' : 'bg-primary/10 text-primary'}`}>
+            <span className={`rounded-label px-2 py-1 text-right text-xs font-semibold tabular-nums ${done ? 'bg-success/10 text-success-ink' : 'bg-primary/10 text-primary'}`}>
               {done ? '已拣齐' : <>还需拣 {formatQty(remaining)} {sku.unit}</>}
             </span>
             {(sku.hasUrgent || (sku.taskOptions ?? []).some(t => t.priority === 1)) && !done && (

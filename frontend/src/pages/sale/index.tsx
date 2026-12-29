@@ -1,3 +1,4 @@
+import { DocumentNumberLink } from '@/components/shared/DocumentNumberLink'
 import { money } from '@/lib/format'
 import { saleOrderNetAmount } from '@/lib/saleCommercialDisplay'
 import { TabPathContext } from '@/components/layout/TabPathContext'
@@ -247,8 +248,7 @@ export default function SalePage() {
   const columns: TableColumn<SaleOrder>[] = [
     { key: 'orderNo', title: '销售单号', width: 160, minWidth: 152, noWrap: true, render: (_, r) => (
       <div className="flex flex-wrap items-center gap-1.5">
-        <button type="button" className="max-w-full whitespace-normal [overflow-wrap:anywhere] rounded text-left font-medium text-primary hover:underline focus-visible:outline focus-visible:outline-ring"
-          onClick={() => goToDetail(r)}>{r.orderNo}</button>
+        <DocumentNumberLink value={r.orderNo} onOpen={() => goToDetail(r)} />
         {r.isUrgent && <SoftStatusLabel label="加急" tone="danger" />}
       </div>
     ) },
@@ -256,10 +256,14 @@ export default function SalePage() {
     { key: 'status', title: '状态', width: 104, minWidth: 104, render: (_, r) => { const ws = getSaleWorkflowStatus(r); return <SoftStatusLabel label={ws.label} tone={ws.tone} title={ws.detail} onClick={r.taskNo && r.taskId ? () => goToDetail(r) : undefined} /> } },
     { key: 'totalAmount', title: '折后金额', width: 108, minWidth: 108, noWrap: true, align: 'right', render: (_, r) => <span className="font-medium tabular-nums">{money(saleOrderNetAmount(r))}</span> },
     { key: 'receivableStatus', title: '回款状态', width: 100, minWidth: 100, render: (_, r) => { const rs = getReceivableStatus(r); return <SoftStatusLabel label={rs.label} tone={rs.tone} className="whitespace-nowrap" title={rs.dueDate ? `账期至 ${formatDisplayDate(rs.dueDate)}` : undefined} /> } },
-    { key: 'warehouseName', title: '仓库', width: 112, minWidth: 112 },
+    { key: 'warehouseName', title: '仓库', width: 140, minWidth: 136 },
     { key: 'shipDate', title: '发货日期', width: 108, minWidth: 104, noWrap: true, render: v => <span className="tabular-nums">{v ? formatDisplayDate(v) : '—'}</span> },
-    { key: 'operatorName', title: '经办人', width: 90, minWidth: 90, noWrap: true },
-    { key: 'createdAt', title: '创建时间', width: 150, minWidth: 150, noWrap: true, render: v => <span className="tabular-nums">{formatDisplayDateTime(v)}</span> },
+    { key: 'operatorName', title: '经办人 / 创建时间', width: 136, minWidth: 134, render: (_, row) => (
+      <div className="leading-5">
+        <div>{row.operatorName || '—'}</div>
+        <div className="text-xs text-wrap tabular-nums text-muted-foreground">{formatDisplayDateTime(row.createdAt)}</div>
+      </div>
+    ) },
     { key: 'remark', title: '备注', expandableText: true, width: 92, minWidth: 80, render: v => (v as string) || '—' },
     { key:'id', title:'操作', width:144, minWidth:144, render:(_,r) => <SaleRowActions row={r} anyPending={cancel.isPending || deleteMutate.isPending || !!cancel.recovery?.blocked}
         onAsk={(title,desc,cb)=>openConfirm(title,desc,cb)}

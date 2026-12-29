@@ -4,7 +4,6 @@ import { useNavigate } from 'react-router-dom'
 import { getHandlingSourcesApi } from '@/api/disposal-handling'
 import { collectAllRecords } from '@/api/allRecords'
 import DataTable from '@/components/shared/DataTable'
-import { EmptyState } from '@/components/shared/EmptyState'
 import ListSummary from '@/components/shared/ListSummary'
 import { useActiveWorkspaceTab } from '@/hooks/useActiveWorkspaceTab'
 import { useDisposalHandlingOperation } from '@/hooks/useDisposalHandlingOperation'
@@ -114,13 +113,15 @@ export function HandlingSourcesPanel() {
       <Button size="sm" variant="outline" disabled={source.budget.availableQuantity <= 0 || !mayHandle(source.handlingType === 1 ? P.SALE_ORDER_CREATE : source.handlingType === 2 ? P.RETURN_ORDER_CREATE : P.INVENTORY_DISPOSAL_CREATE)} onClick={() => target(source)}>创建正常目标</Button>
     ) },
   ]
-  return <section className="space-y-3"><div className="space-y-3 rounded-lg border bg-card p-4"><h2 className="font-semibold">处理来源</h2><p className="text-sm text-muted-foreground">意图量、关联量、实际执行量和已解除量来自服务器；意图不承诺库存。金额与执行仍走原业务。</p>
+  return <section className="space-y-3"><div className="space-y-3 rounded-lg border bg-card p-4">{(!readable || total > 0) && <>
+    <h2 className="font-semibold">处理来源</h2>
+    <p className="text-sm text-muted-foreground">意图量、关联量、实际执行量和已解除量来自服务器；意图不承诺库存。金额与执行仍走原业务。</p></>}
     {data.isError && <QueryErrorState error={data.error} title="来源读取失败" onRetry={() => { if (current() && !data.isFetching) void data.refetch() }} />}
     {current() && data.isFetching && <p role="status" className="text-sm text-muted-foreground">正在加载处理来源…</p>}
     {readable && rows.length > 0 && <DataTable columns={columns} data={rows} virtualized preserveFocus retainFocusedRow={selected !== null} />}
-    {readable && total === 0 && <EmptyState variant="no-data" title="暂无处理来源" description="" compact />}
+    {readable && total === 0 && <p className="text-sm text-muted-foreground">暂无处理来源</p>}
     </div>
-    {readable && (data.data.truncated ? <p role="status" className="text-sm text-muted-foreground tabular-nums">已读取 {rows.length.toLocaleString()} 条，匹配 {total.toLocaleString()} 条；来源未全部读取，请处理现有来源后重新读取。</p> : <ListSummary total={total} />)}
+    {readable && (total > 0 || data.data.truncated) && (data.data.truncated ? <p role="status" className="text-sm text-muted-foreground tabular-nums">已读取 {rows.length.toLocaleString()} 条，匹配 {total.toLocaleString()} 条；来源未全部读取，请处理现有来源后重新读取。</p> : <ListSummary total={total} />)}
     {Object.entries(dialogs).map(([key, draft]) => <ReleaseDialog key={key} source={draft.source} link={draft.link} open={selected === key && handlingOwnerCurrent(draft.owner)} available={rows.some(source => source.id === draft.source.id && source.revision === draft.source.revision && source.links.some(link => link.linkId === draft.link.linkId && link.state === 'ACTIVE' && link.returnClosed))} onClose={() => setSelected(null)} />)}
   </section>
 }

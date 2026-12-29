@@ -176,7 +176,7 @@ export default function ReportsPage() {
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="space-y-1">
             <h2 className="text-card-title">经营总览</h2>
-            <p role="status" className="text-xs text-muted-foreground tabular-nums">已应用日期：{appliedRange}</p>
+            <p role="status" className={startDate !== applied.startDate || endDate !== applied.endDate ? 'text-xs text-muted-foreground tabular-nums' : 'sr-only'}>已应用日期：{appliedRange}</p>
           </div>
           <form className="flex flex-wrap items-start gap-2"
             onInvalid={event => event.preventDefault()}
@@ -319,7 +319,7 @@ export default function ReportsPage() {
                     <QueryErrorState error={priceTrendQ.error} onRetry={() => priceTrendQ.refetch()} title="价格趋势加载失败" />
                   )}
                   {!priceProduct ? (
-                    <EmptyState variant="no-data" compact title="先选择商品" description="选择商品后查看其采购单价走势" />
+                    <p className="text-sm text-muted-foreground">选择商品后查看其采购单价走势</p>
                   ) : priceTrendQ.isLoading ? (
                     <p role="status" className="py-8 text-center text-muted-foreground">加载中…</p>
                   ) : priceTrendQ.data && priceTrendQ.data.length > 0 ? (

@@ -1,3 +1,4 @@
+import { DocumentNumberLink } from '@/components/shared/DocumentNumberLink'
 import { useWorkspaceSearchParams } from '@/hooks/useWorkspaceSearchParams'
 import { money } from '@/lib/format'
 import { PURCHASE_STATUS_NAME } from '@/generated/status'
@@ -245,10 +246,9 @@ const PurchaseList = memo(function PurchaseList({ active, searchParams, navigate
 
   const columns: TableColumn<PurchaseOrder>[] = [
     { key: 'orderNo', title: '采购单号', width: 160, minWidth: 160, noWrap: true, render: (_, order) => (
-      <button type="button" className="max-w-full whitespace-normal [overflow-wrap:anywhere] rounded text-left font-medium text-primary hover:underline focus-visible:outline focus-visible:outline-ring"
-        onClick={() => goToDetail(order)}>{order.orderNo}</button>
+      <DocumentNumberLink value={order.orderNo} onOpen={() => goToDetail(order)} />
     ) },
-    { key: 'supplierName', title: '供应商', width: 128, minWidth: 112 },
+    { key: 'supplierName', title: '供应商', width: 128, minWidth: 120 },
     {
       key: 'status', title: '状态', width: 100, minWidth: 100,
       render: (v, row) => <StatusBadge type="purchase" status={v as number} aria-label={(row as PurchaseOrder).statusName} />
@@ -287,7 +287,7 @@ const PurchaseList = memo(function PurchaseList({ active, searchParams, navigate
     },
     { key: 'totalAmount', title: '金额', width: 108, minWidth: 108, noWrap: true, align: 'right', render: (v) => <span className="font-medium tabular-nums">{money(Number(v))}</span> },
     {
-      key: 'expectedDate', title: '预计到货日', width: 104, minWidth: 104, noWrap: true,
+      key: 'expectedDate', title: '预计到货日', width: 112, minWidth: 112, noWrap: true,
       render: (v, row) => {
         const d = formatDisplayDate(v as string | null, '')
         if (!d) return <span className="text-muted-foreground">—</span>
@@ -309,20 +309,25 @@ const PurchaseList = memo(function PurchaseList({ active, searchParams, navigate
         )
       },
     },
-    { key: 'warehouseName', title: '仓库', width: 90, minWidth: 90 },
-    { key: 'operatorName', title: '经办人', width: 90, minWidth: 90, noWrap: true },
-    { key: 'createdAt', title: '创建时间', width: 150, minWidth: 150, noWrap: true, render: (v) => <span className="tabular-nums">{formatDisplayDateTime(v)}</span> },
+    { key: 'warehouseName', title: '仓库', width: 84, minWidth: 84 },
+    { key: 'createdAt', title: '经办人 / 创建时间', width: 150, minWidth: 148, render: (v, row) => (
+      <div className="leading-5">
+        <div>{row.operatorName || '—'}</div>
+        <div className="text-xs tabular-nums text-muted-foreground">{formatDisplayDateTime(String(v ?? ''))}</div>
+      </div>
+    ) },
     {
-      key: 'remark', title: '备注', expandableText: true, width: 92, minWidth: 80,
+      key: 'remark', title: '备注', expandableText: true, width: 72, minWidth: 72,
       render: (v) => v
         ? <span className="min-w-0 whitespace-normal [overflow-wrap:anywhere] text-muted-foreground" title={String(v)}>{String(v)}</span>
         : <span className="text-muted-foreground">—</span>
     },
     {
-      key: 'id', title: '操作', width: 136, minWidth: 136, render: (_, row) => {
+      key: 'id', title: '操作', width: 126, minWidth: 126, render: (_, row) => {
         const r = row as PurchaseOrder
         return (
           <TableActionsMenu
+            menuHeading={r.orderNo}
             primaryLabel="详情"
             onPrimaryClick={() => goToDetail(r)}
             primaryVariant="outline"
