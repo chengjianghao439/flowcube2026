@@ -223,7 +223,7 @@ function DeviceList({ capabilities }: { capabilities: ReturnType<typeof useClien
             onClick: () => setDeleteTarget({ device: row, requestKey: createRequestKey('pda-device-delete') }),
           })
         }
-        return <TableActionsMenu primaryLabel="编辑" primaryVariant="outline" onPrimaryClick={() => setEditing({ ...row, original: row })} items={items} />
+        return <TableActionsMenu menuHeading={row.deviceCode || row.deviceName || `设备 #${row.id}`} primaryLabel="编辑" primaryVariant="outline" onPrimaryClick={() => setEditing({ ...row, original: row })} items={items} />
       },
     })
   }

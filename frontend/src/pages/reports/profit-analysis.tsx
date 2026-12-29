@@ -1,3 +1,4 @@
+import { ReportRefresh } from '@/components/shared/ReportRefresh'
 import { ContentTabs } from '@/components/shared/ContentTabs'
 import { usePermission } from '@/hooks/usePermission'
 import { canOpenWorkbenchPath } from '@/lib/workbench'
@@ -29,12 +30,12 @@ type ProfitTab = 'sale' | 'product' | 'stock' | 'slow'
 function SummaryCard({ label, value, hint, negative, onClick }: { label: string; value: number | string; hint: string; negative?: boolean; onClick?: () => void }) {
   const content = <>
     <p className="text-xs text-muted-foreground">{label}</p>
-    <p className={`mt-1 break-words text-2xl font-bold tabular-nums ${negative ? 'text-destructive-ink' : 'text-foreground'}`}>{value}</p>
-    <p className="mt-1 text-xs leading-5 text-muted-foreground">{hint}</p>
+    <p className={`mt-1 break-words text-xl font-bold tabular-nums ${negative ? 'text-destructive-ink' : 'text-foreground'}`}>{value}</p>
+    <p className={`mt-1 text-xs leading-5 ${onClick ? 'text-primary underline-offset-4 group-hover:underline' : 'text-muted-foreground'}`}>{hint}</p>
   </>
-  const className = 'card-base min-w-0 px-4 py-3 text-left'
+  const className = 'card-base min-w-0 px-3 py-2 text-left'
   return onClick
-    ? <button type="button" aria-label="查看滞销库存明细" className={`${className} transition-colors hover:border-primary/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring`} onClick={onClick}>{content}</button>
+    ? <button type="button" aria-label="查看滞销库存明细" className={`${className} group transition-colors hover:border-primary/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring`} onClick={onClick}>{content}</button>
     : <div className={className}>{content}</div>
 }
 
@@ -173,7 +174,7 @@ export default function ProfitAnalysisPage() {
     <div className="space-y-4">
       <PageHeader
         title="利润 / 库存分析"
-        description="销售毛利和商品毛利按销售单创建日期统计，库存金额和滞销库存按当前数据展示。"
+        description="毛利按销售开单日期统计，库存为当前值。"
         actions={(
           <div className="flex flex-wrap gap-2">
             <Button variant="outline" disabled={profitQ.revoked} onClick={() => void exportRanking()}>
@@ -181,16 +182,16 @@ export default function ProfitAnalysisPage() {
             </Button>
             {canOpen('/sale') && <Button variant="outline" onClick={() => openPath('/sale', '销售订单')}>查看销售订单</Button>}
             {canOpen('/inventory/overview') && <Button variant="outline" onClick={() => openPath('/inventory/overview', '库存总览')}>查看库存总览</Button>}
-            <Button disabled={isFetching || profitQ.revoked} onClick={() => void refetch()}>{isFetching ? '正在刷新…' : '立即刷新'}</Button>
+            <ReportRefresh busy={isFetching} disabled={profitQ.revoked} onRefresh={() => void refetch()} />
           </div>
         )}
       />
 
 
-      <div className="grid gap-3 sm:grid-cols-2 min-[960px]:grid-cols-4">
+      <div className="grid gap-3 sm:grid-cols-2 md:grid-cols-4">
         <SummaryCard label="销售毛利" value={money(summary?.grossProfit)} hint={`不含税销售净额 ${money(summary?.saleAmount)}（已扣退货与直接关联的有效销项税）`} negative={(summary?.grossProfit ?? 0) < 0} />
         <SummaryCard label="销售成本" value={money(summary?.costAmount)} hint={costBasisHint} />
-        <SummaryCard label="库存金额" value={money(summary?.stockValue)} hint="当前账号可查看仓库的全部库存估值" />
+        <SummaryCard label="库存金额" value={money(summary?.stockValue)} hint="当前可见仓库的库存估值" />
         <SummaryCard label="滞销库存" value={summary ? `${summary.slowMovingCount} 种商品` : '—'} hint={`金额 ${money(summary?.slowMovingValue)} · 查看同口径明细`} onClick={() => setTab('slow')} />
       </div>
 

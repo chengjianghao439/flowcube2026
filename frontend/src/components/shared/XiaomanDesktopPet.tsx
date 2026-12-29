@@ -697,7 +697,7 @@ export function XiaomanDesktopPet() {
                       key={q}
                       type="button"
                       onClick={() => void sendMessage(q)}
-                      className="px-2.5 py-1 rounded-full border border-border bg-card hover:bg-accent text-xs text-foreground transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                      className="px-2.5 py-1 rounded-lg border border-border bg-card hover:bg-accent text-xs text-foreground transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                     >
                       {q}
                     </button>

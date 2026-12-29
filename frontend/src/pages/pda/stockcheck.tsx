@@ -1,3 +1,5 @@
+import { PdaQuantityBadge } from '@/components/pda/PdaQuantityBadge'
+import { PdaTaskCount } from '@/components/pda/PdaTaskCount'
 /**
  * PDA 扫码盘点。商品和库位按完整清单提交，提交前保留打开时的正式版本。
  * 整件预填账面量，散件盒必须手输，单件扫码计 1。盘点提交、审批、落账均在 PDA 按权限分别执行。
@@ -160,7 +162,7 @@ function CheckList({ scope }: { scope: string }) {
         )}
         {!isLoading && !isError && list.length > 0 && (
           <div className="space-y-2.5">
-            <p className="text-xs text-muted-foreground tabular-nums">{list.length} 张盘点单</p>
+            <PdaTaskCount label="进行中" total={list.length} unit="张盘点单" />
             {list.map(c => (
               <CheckListCard key={c.id} c={c} canAct={canAct(c)} onOpen={() => navigate(`/pda/stockcheck/${c.id}`)} />
             ))}
@@ -1093,9 +1095,9 @@ function CheckWorkForm({ checkId, query, canUpdateCheck, feedback, draft }: {
                         <div className="min-w-0 space-y-1">
                           <div className="flex flex-wrap items-center gap-1.5">
                             <span className="font-mono text-sm font-bold text-foreground">{s.barcode}</span>
-                            {s.isLooseBox && <span className="rounded bg-warning/20 px-1.5 py-0.5 text-xs font-medium text-warning-ink">散件盒</span>}
+                            {s.isLooseBox && <span className="rounded-label bg-warning/20 px-1.5 py-0.5 text-xs font-medium text-warning-ink">散件盒</span>}
                             {s.locationMismatch && (
-                              <span className="inline-flex items-center gap-0.5 rounded bg-warning/25 px-1.5 py-0.5 text-xs font-semibold text-warning-ink">
+                              <span className="inline-flex items-center gap-0.5 rounded-label bg-warning/25 px-1.5 py-0.5 text-xs font-semibold text-warning-ink">
                                 <AlertTriangle className="h-3 w-3" aria-hidden="true" />
                                 串位（系统 {s.expectedLocationCode || '未上架'}）
                               </span>
@@ -1108,7 +1110,7 @@ function CheckWorkForm({ checkId, query, canUpdateCheck, feedback, draft }: {
                           <button
                             type="button"
                             aria-label={`移除 ${s.barcode}`}
-                            className="inline-flex min-h-11 min-w-11 shrink-0 items-center justify-center rounded-lg px-2 text-xs text-destructive-ink hover:bg-destructive/10 disabled:opacity-40"
+                            className="inline-flex min-h-11 min-w-11 shrink-0 items-center justify-center rounded-md px-2 text-xs text-destructive-ink hover:bg-destructive/10 disabled:opacity-40"
                             disabled={writeBlocked}
                             onClick={() => removeLocScannedBox(s)}
                           >
@@ -1265,6 +1267,7 @@ function CheckWorkForm({ checkId, query, canUpdateCheck, feedback, draft }: {
   // ── 作业中：某商品逐只扫容器 ──
   if (activeItem && liveActiveItem) {
     const activeItemView = liveActiveItem
+    const scannedAllContainers = activeItem.bookContainerCount > 0 && scanned.length >= activeItem.bookContainerCount
     const allowDecimal = allowDecimalOf(activeItemView.productId)
     const specLine = [activeItemView.articleNumber, activeItemView.spec, activeItemView.color].filter(Boolean).join(' · ')
     const locations = activeItemView.locations ?? []
@@ -1305,7 +1308,7 @@ function CheckWorkForm({ checkId, query, canUpdateCheck, feedback, draft }: {
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/60 pb-2 text-xs">
               <div className="flex min-w-0 flex-wrap items-center gap-1.5">
                 {detail.warehouseName && (
-                  <span className="rounded-md bg-primary/10 px-2 py-0.5 font-semibold text-info-ink">
+                  <span className="rounded-label bg-primary/10 px-2 py-0.5 font-semibold text-info-ink">
                     {detail.warehouseName}
                   </span>
                 )}
@@ -1346,7 +1349,7 @@ function CheckWorkForm({ checkId, query, canUpdateCheck, feedback, draft }: {
                 {locations.map(loc => (
                   <span
                     key={loc}
-                    className="rounded-md bg-muted px-2 py-0.5 font-mono text-xs text-foreground"
+                    className="rounded-label bg-muted px-2 py-0.5 font-mono text-xs text-foreground"
                   >
                     {loc}
                   </span>
@@ -1386,17 +1389,9 @@ function CheckWorkForm({ checkId, query, canUpdateCheck, feedback, draft }: {
           <PdaCard padding="sm" className="space-y-2.5">
             <div className="flex items-center justify-between gap-2">
               <p className="text-sm font-semibold text-foreground tabular-nums">已扫条码（{scanned.length}）</p>
-              <span
-                className={`rounded-full px-2 py-0.5 text-xs font-semibold tabular-nums ${
-                  activeItem.bookContainerCount > 0 && scanned.length >= activeItem.bookContainerCount
-                    ? 'bg-success/15 text-success-ink'
-                    : 'bg-muted text-muted-foreground'
-                }`}
-              >
-                {activeItem.bookContainerCount > 0 && scanned.length >= activeItem.bookContainerCount
-                  ? '已齐'
-                  : `账面 ${activeItem.bookContainerCount} 个`}
-              </span>
+              <PdaQuantityBadge tone={scannedAllContainers ? 'success' : 'muted'}>
+                {scannedAllContainers ? '已齐' : `账面 ${activeItem.bookContainerCount} 个`}
+              </PdaQuantityBadge>
             </div>
 
             {scanned.length === 0 ? (
@@ -1425,14 +1420,14 @@ function CheckWorkForm({ checkId, query, canUpdateCheck, feedback, draft }: {
                     >
                       <div className="flex items-center justify-between gap-2">
                         <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-                          <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-xs font-medium tabular-nums text-muted-foreground">
+                          <span className="rounded-label bg-muted px-1.5 py-0.5 font-mono text-xs font-medium tabular-nums text-muted-foreground">
                             #{idx + 1}
                           </span>
                           <span className="font-mono text-sm font-bold text-foreground [overflow-wrap:anywhere]">
                             {s.barcode}
                           </span>
                           {s.isLooseBox && (
-                            <span className="rounded bg-warning/20 px-1.5 py-0.5 text-xs font-medium text-warning-ink">
+                            <span className="rounded-label bg-warning/20 px-1.5 py-0.5 text-xs font-medium text-warning-ink">
                               散件盒
                             </span>
                           )}
@@ -1440,7 +1435,7 @@ function CheckWorkForm({ checkId, query, canUpdateCheck, feedback, draft }: {
                             <SoftStatusLabel label="待清点输入" tone="warning" />
                           )}
                           {s.locationCode && (
-                            <span className="rounded-md bg-muted px-1.5 py-0.5 font-mono text-xs text-muted-foreground">
+                            <span className="rounded-label bg-muted px-1.5 py-0.5 font-mono text-xs text-muted-foreground">
                               {s.locationCode}
                             </span>
                           )}
@@ -1449,7 +1444,7 @@ function CheckWorkForm({ checkId, query, canUpdateCheck, feedback, draft }: {
                           <button
                             type="button"
                             aria-label={`移除 ${s.barcode}`}
-                            className="inline-flex min-h-11 min-w-11 shrink-0 items-center justify-center gap-1 rounded-lg px-2 text-xs text-destructive-ink hover:bg-destructive/10 active:bg-destructive/15 disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                            className="inline-flex min-h-11 min-w-11 shrink-0 items-center justify-center gap-1 rounded-md px-2 text-xs text-destructive-ink hover:bg-destructive/10 active:bg-destructive/15 disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                             disabled={writeBlocked}
                             onClick={() => removeItemScannedBox(s)}
                           >
@@ -1842,7 +1837,7 @@ function CheckWorkForm({ checkId, query, canUpdateCheck, feedback, draft }: {
                       <div className="flex flex-wrap items-center gap-1.5 text-xs">
                         <MapPin className="h-3.5 w-3.5 shrink-0 text-primary" aria-hidden="true" />
                         {shownLocations.map(code => (
-                          <span key={code} className="rounded-md bg-muted px-1.5 py-0.5 font-mono font-medium text-foreground">
+                          <span key={code} className="rounded-label bg-muted px-1.5 py-0.5 font-mono font-medium text-foreground">
                             {code}
                           </span>
                         ))}
@@ -1852,7 +1847,7 @@ function CheckWorkForm({ checkId, query, canUpdateCheck, feedback, draft }: {
                       </div>
                     )}
 
-                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-muted/45 px-2.5 py-1.5 text-xs tabular-nums">
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-muted/45 px-2.5 py-1.5 text-xs tabular-nums">
                       <span className="text-foreground">
                         账面 <strong>{formatQty(it.bookQty)}</strong> {it.unit}
                       </span>
@@ -1875,7 +1870,7 @@ function CheckWorkForm({ checkId, query, canUpdateCheck, feedback, draft }: {
                 type="button"
                 aria-expanded={doneItemsOpen}
                 onClick={() => setDoneItemsOpen(v => !v)}
-                className="flex min-h-11 w-full items-center justify-between rounded-xl border border-border/70 bg-muted/40 px-3.5 py-2 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                className="flex min-h-11 w-full items-center justify-between rounded-md border border-border/70 bg-muted/40 px-3.5 py-2 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               >
                 <span className="tabular-nums">{canUpdateCheck ? '已盘商品，点此复查重扫' : '已盘商品，查看进度'}（{doneItems.length} 种）</span>
                 {doneItemsOpen
@@ -1925,7 +1920,7 @@ function CheckWorkForm({ checkId, query, canUpdateCheck, feedback, draft }: {
                           <div className="flex flex-wrap items-center gap-1.5 text-xs">
                             <MapPin className="h-3.5 w-3.5 shrink-0 text-primary" aria-hidden="true" />
                             {shownLocations.map(code => (
-                              <span key={code} className="rounded-md bg-muted px-1.5 py-0.5 font-mono font-medium text-foreground">
+                              <span key={code} className="rounded-label bg-muted px-1.5 py-0.5 font-mono font-medium text-foreground">
                                 {code}
                               </span>
                             ))}
@@ -1935,7 +1930,7 @@ function CheckWorkForm({ checkId, query, canUpdateCheck, feedback, draft }: {
                           </div>
                         )}
 
-                        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-muted/45 px-2.5 py-1.5 text-xs tabular-nums">
+                        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-muted/45 px-2.5 py-1.5 text-xs tabular-nums">
                           <span className="text-foreground">
                             实盘 <strong className={diff === 0 ? 'text-success-ink' : 'text-warning-ink'}>{formatQty(it.actualQty!)}</strong> {it.unit}
                             <span className="text-muted-foreground"> / 账面 {formatQty(it.bookQty)}</span>

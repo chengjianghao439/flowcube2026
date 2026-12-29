@@ -112,17 +112,17 @@ export default function PdaLocationSuggestions({
           }`}
         >
           {/* 1. 取货位置 */}
-          <div className="flex items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
             <span className="inline-flex shrink-0 items-center gap-1 text-muted-foreground">
               <MapPin className="h-3.5 w-3.5 text-primary" aria-hidden="true" />
               取货位置
             </span>
-            <div className="flex min-w-0 items-center justify-end gap-1.5">
+            <div className="flex min-w-0 max-w-full items-center justify-end gap-1.5">
               <span className="font-mono text-base font-black leading-tight text-foreground [overflow-wrap:anywhere]">
                 {loc.locationCode || '无库位'}
               </span>
               {loc.recommended && (
-                <span className="shrink-0 rounded-md bg-primary/10 px-1.5 py-0.5 text-xs font-medium text-info-ink">
+                <span className="shrink-0 rounded-label bg-primary/10 px-1.5 py-0.5 text-xs font-medium text-info-ink">
                   推荐
                 </span>
               )}
@@ -150,7 +150,7 @@ export default function PdaLocationSuggestions({
                 {loc.wholeCaseGroups.map((g) => (
                   <span
                     key={g.qtyPerCase}
-                    className={`inline-flex items-baseline rounded-md px-1.5 py-0.5 font-semibold ${
+                    className={`inline-flex items-baseline rounded-label px-1.5 py-0.5 font-semibold ${
                       g.fitForPick
                         ? 'border border-border/70 bg-card text-foreground'
                         : 'bg-muted text-muted-foreground'

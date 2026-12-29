@@ -154,7 +154,7 @@ function RefundWorkspace({ ignoreInitialSearch }: { ignoreInitialSearch: boolean
     {
       key: 'id', title: '操作', width: 100,
       render: (_, row) => (
-        <TableActionsMenu primaryLabel="查看/处理" primaryVariant="outline" onPrimaryClick={() => setDetailId(row.id)} items={[]} />
+        <TableActionsMenu menuHeading={row.refundNo} primaryLabel="查看/处理" primaryVariant="outline" onPrimaryClick={() => setDetailId(row.id)} items={[]} />
       ),
     },
   ]

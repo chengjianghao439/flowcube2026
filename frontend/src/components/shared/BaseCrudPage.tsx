@@ -96,7 +96,7 @@ export default function BaseCrudPage<T extends RowLike>(props: Props<T>) {
   const {
     title, description, notice, columns: dataColumns, columnStorageKey, queryKey, listQuery, deleteApi, deleteMessage,
     renderForm, submitForm, saveSuccessMessage, formTitle, formWidthClass = 'max-w-md',
-    renderRowExtra, renderActions, createLabel = '新建', canCreate = true, canEdit = true, canDelete = true, canSubmit, headerActions, renderToolbar,
+    renderRowExtra, renderActions, createLabel = `新增${title.replace(/管理$/, '')}`, canCreate = true, canEdit = true, canDelete = true, canSubmit, headerActions, renderToolbar,
     formIdentity, emptyText, emptyState, showActions = true, recordUnit,
   } = props
 
@@ -180,7 +180,7 @@ export default function BaseCrudPage<T extends RowLike>(props: Props<T>) {
             : (
               <div className="flex items-center gap-1">
                 {renderRowExtra ? renderRowExtra(row) : null}
-                {canEdit ? <TableActionsMenu
+                {canEdit ? <TableActionsMenu menuHeading={formIdentity ? formIdentity(row) : editTargetLabel(row)}
                   primaryLabel="编辑"
                   primaryVariant="outline"
                   onPrimaryClick={() => openEdit(row)}
@@ -223,7 +223,7 @@ export default function BaseCrudPage<T extends RowLike>(props: Props<T>) {
               </> : undefined}>
             {/* 编辑态与默认（新建）态必须一眼可分：编辑态带「编辑中」标识 + 编辑对象 */}
             <DialogTitle className="flex flex-wrap items-center gap-2">
-              {formTitle ? formTitle(editing) : (editing ? `编辑${title.replace(/管理$/, '')}` : `新建${title.replace(/管理$/, '')}`)}
+              {formTitle ? formTitle(editing) : (editing ? `编辑${title.replace(/管理$/, '')}` : createLabel)}
               {editing && <EditModeBadge />}
             </DialogTitle>
 
@@ -239,7 +239,7 @@ export default function BaseCrudPage<T extends RowLike>(props: Props<T>) {
               disabled={saved || !(editing ? canEdit : canCreate) || (canSubmit && !canSubmit(editing)) || saveMut.isPending}
               onClick={() => saveMut.mutate()}
             >
-              {saveMut.isPending ? '保存中…' : (editing ? '保存修改' : '创建')}
+              {saveMut.isPending ? '保存中…' : (editing ? '保存修改' : '保存')}
             </Button>
           </DialogFooter>
         </DialogContent>

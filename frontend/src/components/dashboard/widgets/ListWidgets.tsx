@@ -229,12 +229,12 @@ export function BoardWorkbench() {
   const cards = (data?.sections ?? []).flatMap(s => s.cards).filter(c => c.count > 0).sort((a, b) => a.priorityRank - b.priorityRank).slice(0, 6)
   function go(path: string, title: string) { addTab({ key: path, title, path }); navigate(path) }
   return (
-    <WidgetShell loading={isLoading} error={error} onRetry={() => void refetch()} title="待处理与关注" icon={ListTodo} tone="primary" scrollBody
+    <WidgetShell loading={isLoading} error={error} onRetry={() => void refetch()} title="待处理与关注" className={data && !error && !isLoading && cards.length === 0 ? 'dashboard-workbench-empty' : undefined} icon={ListTodo} tone="primary" scrollBody
       action={<div className="flex items-center gap-3">
         {data && data.summary.totalAlerts > 0 && <SoftStatusLabel label="有岗位关注事项" tone="warning" />}
         <button type="button" className="text-sm text-primary hover:underline" onClick={() => go('/approvals/pending', '待我审批')}>进入审批中心</button>
       </div>}>
-      {cards.length === 0 ? <p className={EMPTY_HINT}>暂无待处理事项。</p> : (
+      {cards.length === 0 ? <p className="text-sm text-muted-foreground">暂无待处理事项。</p> : (
         <div className="grid gap-x-4 gap-y-1 grid-cols-[repeat(auto-fit,minmax(min(100%,240px),1fr))]">
           {cards.map(c => (
             <button key={c.key} type="button" onClick={() => go(c.path, c.title)}

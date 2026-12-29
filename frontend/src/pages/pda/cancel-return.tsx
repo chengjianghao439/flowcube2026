@@ -1,3 +1,5 @@
+import { PdaQuantityBadge } from '@/components/pda/PdaQuantityBadge'
+import { PdaTaskCount } from '@/components/pda/PdaTaskCount'
 import { progressPercent } from '@/lib/progressPercent'
 import PdaReturnContainerInfo, { PdaReturnQuantity } from '@/components/pda/PdaReturnContainerInfo'
 /**
@@ -20,7 +22,7 @@ import {
 import { WT_STATUS, WT_STATUS_ACTIVE } from '@/constants/warehouseTaskStatus'
 import { getLocationByCodeApi } from '@/api/locations'
 import PdaHeader, { PdaRefreshButton } from '@/components/pda/PdaHeader'
-import PdaCard from '@/components/pda/PdaCard'
+import PdaCard, { PdaDocumentSummary } from '@/components/pda/PdaCard'
 import PdaFlowSteps from '@/components/pda/PdaFlowSteps'
 import PdaTaskListCard from '@/components/pda/PdaTaskListCard'
 import PdaBottomBar from '@/components/pda/PdaBottomBar'
@@ -63,7 +65,7 @@ function CancelReturnListPage() {
         right={<PdaRefreshButton loading={isFetching} onRefresh={() => refetch()} />} />
       <div className="max-w-md mx-auto px-4 py-4 pb-[max(1.5rem,var(--pda-padding-bottom,0px))] space-y-3">
         {!isLoading && !isError && tasks.length > 0 && (
-          <p className="text-xs text-muted-foreground tabular-nums">{tasks.length} 笔退回申请</p>
+          <PdaTaskCount label="退回申请" total={tasks.length} unit="笔" />
         )}
         {isLoading && <PdaListSkeleton />}
         {isError && <PdaQueryError onRetry={() => { void refetch() }} />}
@@ -331,10 +333,10 @@ function CancelReturnDetailPage({ taskId }: { taskId: number }) {
       {canScan && detail.containers.length > 0 && <PdaFlowSteps steps={CANCEL_RETURN_STEPS} currentId={step} />}
 
       <div className="max-w-md mx-auto flex-1 px-4 py-3.5 pb-6 space-y-3 w-full overflow-y-auto">
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-border bg-card px-3.5 py-2.5 text-xs">
+        <PdaDocumentSummary>
           <div className="flex min-w-0 flex-wrap items-center gap-1.5">
             {detail.warehouseName && (
-              <span className="rounded-md bg-primary/10 px-2 py-0.5 font-semibold text-info-ink">
+              <span className="rounded-label bg-primary/10 px-2 py-0.5 font-semibold text-info-ink">
                 {detail.warehouseName}
               </span>
             )}
@@ -345,7 +347,7 @@ function CancelReturnDetailPage({ taskId }: { taskId: number }) {
           {!reason && detail.packages.length > 0 && (
             <span className="shrink-0 text-muted-foreground">待拆箱 {detail.packages.length}</span>
           )}
-        </div>
+        </PdaDocumentSummary>
         {recoveryUI}
 
         {target && step === 'scan-location' && (
@@ -365,7 +367,7 @@ function CancelReturnDetailPage({ taskId }: { taskId: number }) {
               </div>
               <button
                 type="button"
-                className="inline-flex min-h-11 shrink-0 items-center rounded-xl border border-primary/30 bg-background px-3 text-xs font-medium text-primary disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                className="inline-flex min-h-11 shrink-0 items-center rounded-md border border-primary/30 bg-background px-3 text-xs font-medium text-primary disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 disabled={scanning || blocked}
                 onClick={() => setTargetId(null)}
               >
@@ -393,9 +395,7 @@ function CancelReturnDetailPage({ taskId }: { taskId: number }) {
             <PdaCard padding="sm" className="space-y-2.5">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-sm font-semibold text-foreground">待归还库存条码</span>
-                <span className="rounded-full bg-warning/15 px-2 py-0.5 text-xs font-semibold tabular-nums text-warning-ink">
-                  {detail.containers.length} 个
-                </span>
+                <PdaQuantityBadge tone="warning">{detail.containers.length} 个</PdaQuantityBadge>
               </div>
               {detail.containers.length === 0 ? (
                 <p className="rounded-xl bg-muted/40 px-3 py-2.5 text-center text-xs text-muted-foreground">
@@ -424,9 +424,7 @@ function CancelReturnDetailPage({ taskId }: { taskId: number }) {
               <PdaCard padding="sm" className="space-y-2.5">
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-sm font-semibold text-foreground">待拆箱箱子</span>
-                  <span className="rounded-full bg-warning/15 px-2 py-0.5 text-xs font-semibold tabular-nums text-warning-ink">
-                    {detail.packages.length} 箱
-                  </span>
+                  <PdaQuantityBadge tone="warning">{detail.packages.length} 箱</PdaQuantityBadge>
                 </div>
                 {canScan && (
                   <p className="text-xs text-muted-foreground">

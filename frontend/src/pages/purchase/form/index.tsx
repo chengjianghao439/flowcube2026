@@ -1,3 +1,4 @@
+import { SecondaryActions } from '@/components/shared/CompactDisclosure'
 import { progressPercent } from '@/lib/progressPercent'
 import { TableScrollArea } from '@/components/shared/TableScrollArea'
 import { OrderEntryUnitSelect } from '@/components/shared/OrderEntryUnitSelect'
@@ -980,7 +981,7 @@ function DetailView({ purchaseId, closeTab, tabPath }: { purchaseId: number; clo
               </div>
             )}
             <ReturnSourceButton kind="purchase" sourceId={order.id} sourceNo={order.orderNo} />
-            {can(PERMISSIONS.PURCHASE_ORDER_CREATE) && (
+            {can(PERMISSIONS.PURCHASE_ORDER_CREATE) && <SecondaryActions label="更多">
               <Button variant="outline" disabled={isPending} onClick={() => {
                 const key = `${PURCHASE_COPY_PREFIX}${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
                 try {
@@ -1013,7 +1014,7 @@ function DetailView({ purchaseId, closeTab, tabPath }: { purchaseId: number; clo
               }}>
                 复制采购单
               </Button>
-            )}
+            </SecondaryActions>}
             {inbound.actions(order).map(action => (
               <Button key={action.label} disabled={isPending || action.disabled} onClick={action.onClick}>
                 {action.label}

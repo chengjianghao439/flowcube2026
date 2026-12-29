@@ -52,7 +52,7 @@ async function input(node: HTMLInputElement, value: string) {
   })
 }
 async function menu(id: number) {
-  const trigger = row(id).querySelector<HTMLButtonElement>('[aria-label="更多操作"]')!
+  const trigger = row(id).querySelector<HTMLButtonElement>(`[aria-label="更多操作 ST-SYN-${id}"]`)!
   await act(async () => trigger.click()); await flush()
   const content = document.querySelector<HTMLElement>('[role="menu"]')!
   expect(content).toBeTruthy()
@@ -114,7 +114,7 @@ for (const failure of failures) test.each([1, 2] as const)(`%s 对账缓存后${
   expect(host.textContent).not.toContain('暂无数据')
   expect(button(host, '确认')).toBeUndefined()
   expect(document.querySelector('[role="menu"]')).toBeNull()
-  expect(host.querySelector('[aria-label="更多操作"]')).toBeNull()
+  expect(host.querySelector('[aria-label^="更多操作"]')).toBeNull()
 
   // 相同单据已发生核销：恢复读取不能重新提供旧确认/解锁。
   calls.list.mockResolvedValue(success([statement(type, 11, 2, 40), statement(type, 12, 3, 100)]))

@@ -31,6 +31,12 @@
   --input: 214.3 31.8% 91.4%;
   --ring: 221 58% 47%;
   --radius: 0.5rem;
+  /* 颜色主题不参与业务控件的几何尺寸。 */
+  --radius-label: 4px;
+  --radius-compact: 8px;
+  --radius-panel: 16px;
+  --radius-segment: 7px;
+  --radius-group: 10px;
   /* Sidebar — 浅色工具型风格，与主背景同色系 */
   --sidebar-background: 210 40% 97.5%;
   --sidebar-foreground: 222.2 47.4% 11.2%;
@@ -298,6 +304,10 @@ body:not(:has(.pda-root, :where(#pda-username))) button.fc-button:is(.bg-primary
 @utility text-doc-code { @apply text-xs text-foreground; }
 @utility text-doc-code-strong { @apply text-sm font-semibold text-foreground; }
 @utility text-doc-code-muted { @apply text-xs text-muted-foreground; }
+@utility rounded-label { border-radius: var(--radius-label); }
+:where(.desktop-shell-sample,.desktop-page-sample,.desktop-workspace,.fc-dialog,.fc-app-dialog,.fc-sheet,.fc-popover,.pda-root) :is(.fc-badge,.fc-status-label) {
+  border-radius: var(--radius-label);
+}
 @utility card-base { @apply rounded-lg border border-border bg-card; }
 /* Keep the v3 transparent focus outline (also visible in forced colors).
  * The visible-element selector wins deterministically over v4 built-in outline-style:none. */

@@ -352,7 +352,7 @@ export default function PdaWorkbench() {
           </div>
           <div className="mt-1.5 flex items-center justify-between gap-2">
             <h1 className="min-w-0 break-words text-base font-semibold text-foreground">{greeting}，{visibleAccountIdentity(user ?? {}).name}</h1>
-            <span className={`shrink-0 rounded-md border px-2.5 py-0.5 text-xs font-semibold ${roleColor}`}>{roleLabel}</span>
+            <span className={`shrink-0 rounded-label border px-2.5 py-0.5 text-xs font-semibold ${roleColor}`}>{roleLabel}</span>
           </div>
           <div className="mt-1 flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
             <p className="text-xs text-muted-foreground tabular-nums">
@@ -424,7 +424,7 @@ export default function PdaWorkbench() {
                     <button
                       type="button"
                       onClick={() => updatePinned(null)}
-                      className="relative inline-flex h-7 items-center gap-1 rounded-lg border border-border bg-card px-2.5 text-xs font-medium text-muted-foreground after:absolute after:-inset-y-[9px] after:inset-x-0 motion-safe:active:scale-95 transition-all motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                      className="relative inline-flex h-7 items-center gap-1 rounded-md border border-border bg-card px-2.5 text-xs font-medium text-muted-foreground after:absolute after:-inset-y-[9px] after:inset-x-0 motion-safe:active:scale-95 transition-all motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                     >
                       <RotateCw className="h-3 w-3" aria-hidden="true" />
                       <span>恢复默认</span>
@@ -433,7 +433,7 @@ export default function PdaWorkbench() {
                   <button
                     type="button"
                     onClick={() => setEditingPinned(v => !v)}
-                    className={`relative inline-flex h-7 items-center rounded-lg border px-2.5 text-xs font-semibold after:absolute after:-inset-y-[9px] after:inset-x-0 motion-safe:active:scale-95 transition-all motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+                    className={`relative inline-flex h-7 items-center rounded-md border px-2.5 text-xs font-semibold after:absolute after:-inset-y-[9px] after:inset-x-0 motion-safe:active:scale-95 transition-all motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
                       editingPinned
                         ? 'border-primary bg-primary text-primary-foreground'
                         : 'border-border bg-card text-foreground'
@@ -511,21 +511,21 @@ export default function PdaWorkbench() {
                     aria-expanded={expanded}
                     disabled={editingPinned}
                     onClick={() => toggleGroup(meta.id)}
-                    className={`flex min-h-14 w-full items-center gap-3 px-3.5 py-2.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+                    className={`flex min-h-14 w-full items-center gap-3 px-3.5 py-2.5 text-left max-[359px]:gap-1.5 max-[359px]:px-2.5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
                       editingPinned ? 'cursor-default' : 'hover:bg-muted/30'
                     }`}
                   >
                     <span className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl ${groupTone.iconBg}`}>
                       <GroupIcon className={`h-4 w-4 ${groupTone.iconColor}`} aria-hidden="true" />
                     </span>
-                    <div className="min-w-0 flex-1">
+                    <div className="flex min-w-0 flex-1 flex-wrap items-center justify-between gap-x-1.5 gap-y-1">
                       <span className="text-sm font-semibold text-foreground">{meta.label}</span>
+                      {todoTotal > 0 && (
+                        <span className="rounded-label bg-primary/10 px-2 py-1 text-xs font-semibold text-info-ink tabular-nums">
+                          {todoTotal > 99 ? '99+' : todoTotal} 项待办
+                        </span>
+                      )}
                     </div>
-                    {todoTotal > 0 && (
-                      <span className="shrink-0 rounded-md bg-primary/10 px-2 py-1 text-xs font-semibold text-info-ink tabular-nums">
-                        {todoTotal > 99 ? '99+' : todoTotal} 项待办
-                      </span>
-                    )}
                     {!editingPinned && (
                       <ChevronDown
                         aria-hidden="true"

@@ -41,6 +41,7 @@
  * ```
  */
 
+import { PageStatus } from './PageHeader'
 import { PageDescription } from './PageDescription'
 import { ArrowLeft } from 'lucide-react'
 import { Button } from '@/components/ui/button'
@@ -96,9 +97,7 @@ export function ActionBar({
           <h1 className="break-words text-xl font-semibold leading-6 text-foreground">
             {title}
           </h1>
-          {subtitle && (
-            <div className="flex items-center">{subtitle}</div>
-          )}
+          {subtitle && <PageStatus>{subtitle}</PageStatus>}
         </div>
         <PageDescription>{description}</PageDescription>
       </div>

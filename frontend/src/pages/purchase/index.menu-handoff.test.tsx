@@ -48,8 +48,8 @@ test.each([
   io.status = status
   await act(async () => root.render(<MemoryRouter initialEntries={['/purchase?range=all']}><PurchasePage /></MemoryRouter>)); await settle()
   const user = userEvent.setup()
-  await act(async () => user.click(getByRole(host, 'button', { name: '更多操作' }))); await settle()
-  const source = host.querySelector<HTMLButtonElement>('[aria-label="更多操作"]')!
+  await act(async () => user.click(getByRole(host, 'button', { name: '更多操作 PO-SYNTHETIC42' }))); await settle()
+  const source = host.querySelector<HTMLButtonElement>('[aria-label="更多操作 PO-SYNTHETIC42"]')!
   await act(async () => user.click(getByRole(document.body, 'menuitem', { name: action }))); await settle()
   const dialog = getByRole(document.body, 'dialog', { name: title })
   expect(document.querySelector('[role="menu"][data-state="open"]')).toBeNull()

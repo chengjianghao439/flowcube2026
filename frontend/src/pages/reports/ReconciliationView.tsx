@@ -201,7 +201,7 @@ export default function ReconciliationView({ type }: { type: StatementType }) {
       if (receiptPath && (pendingConfirmation || sourcePath)) items.push({ label: '收货单', onClick: () => openPath(receiptPath, `收货单 ${r.receiptTaskNo}`) })
       if (!pendingConfirmation && !sourcePath && !receiptPath) return null
       return (
-        <TableActionsMenu
+        <TableActionsMenu menuHeading={r.orderNo || r.sourceOrderNo || r.receiptTaskNo || undefined}
           primaryLabel={pendingConfirmation ? '确认结算' : sourcePath ? '原单' : '收货单'}
           primaryVariant={pendingConfirmation ? 'default' : 'outline'}
           onPrimaryClick={() => pendingConfirmation ? setConfirmRecord(r) : sourcePath ? openPath(sourcePath, `原单 ${r.sourceOrderNo}`) : openPath(receiptPath, `收货单 ${r.receiptTaskNo}`)}

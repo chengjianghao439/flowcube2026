@@ -1,3 +1,4 @@
+import { InlineHelp } from '@/components/shared/CompactDisclosure'
 import { getWorkspaceListPath } from '@/lib/workspaceListNavigation'
 import { ProductPriceHistory } from './ProductPriceHistory'
 import { ProductSupplyOverviewSection } from './ProductSupplyOverviewSection'
@@ -158,6 +159,18 @@ function OrdinaryProductForm({
   headerExtra?: ReactNode
 }) {
   const fieldId = useId()
+  function jumpTo(target: HTMLElement | null) {
+    target?.focus({ preventScroll: true })
+    target?.scrollIntoView?.({ block: 'start' })
+  }
+  function invalidField(field: string, message: string) {
+    toast.warning(message)
+    const target = document.getElementById(`${fieldId}-${field}`)
+    target?.focus({ preventScroll: true })
+    target?.scrollIntoView?.({ block: 'center' })
+  }
+  const prices = useRef<HTMLDivElement>(null)
+  const stock = useRef<HTMLDivElement>(null)
   const isEdit = !!editId
   const { can } = usePermission()
   const canOpen = can(isNew ? PERMISSIONS.PRODUCT_CREATE : PERMISSIONS.PRODUCT_VIEW)
@@ -290,12 +303,12 @@ function OrdinaryProductForm({
 
   async function handleSubmit() {
     if (!canOpen || fieldsDisabled) return
-    if (!form.categoryId) { toast.warning('请选择商品分类'); return }
-    if (!form.supplierId) { toast.warning('请选择供应商'); return }
-    if (!form.unit.trim()) { toast.warning('请输入单位'); return }
-    if (!form.spec.trim()) { toast.warning('请输入型号'); return }
-    if (!form.color.trim()) { toast.warning('请输入颜色'); return }
-    if (form.costPrice === '' || Number(form.costPrice) <= 0) { toast.warning('请输入大于 0 的进价'); return }
+    if (!form.categoryId) { return invalidField('category', '请选择商品分类') }
+    if (!form.supplierId) { return invalidField('supplier', '请选择供应商') }
+    if (!form.unit.trim()) { return invalidField('unit', '请输入单位') }
+    if (!form.spec.trim()) { return invalidField('spec', '请输入型号') }
+    if (!form.color.trim()) { return invalidField('color', '请输入颜色') }
+    if (form.costPrice === '' || Number(form.costPrice) <= 0) { return invalidField('costPrice', '请输入大于 0 的进价') }
     const toPrice = (v: string) => v !== '' ? Number(v) : undefined
     const d = {
       name: form.name,
@@ -433,6 +446,8 @@ function OrdinaryProductForm({
         ) : undefined}
         rightActions={
           <>
+            <Button type="button" variant="ghost" onClick={() => jumpTo(prices.current)}>销售价格</Button>
+            <Button type="button" variant="ghost" onClick={() => jumpTo(stock.current)}>库存策略</Button>
             <Button type="button" variant="outline" onClick={handleBackToList} disabled={submitting}>
               {canSave ? '取消' : '返回列表'}
             </Button>
@@ -448,7 +463,7 @@ function OrdinaryProductForm({
       {headerExtra}
 
       <Section title="基本信息">
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-x-6 gap-y-4">
+        <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-x-6 gap-y-4">
           <div className="space-y-1.5">
             <Label htmlFor={`${fieldId}-name`}>名称{canSave && ' *'}</Label>
             <Input id={`${fieldId}-name`} value={form.name} onChange={e => set('name', e.target.value)} disabled={fieldsDisabled} />
@@ -530,12 +545,12 @@ function OrdinaryProductForm({
       </Section>
 
       <Section title="计量单位">
-        <p className="mb-3 text-xs text-muted-foreground">
-          <span className="font-medium text-foreground">{form.unit.trim() || '（先填基本单位）'}</span> 为基本单位——库存、收货、出库、结算一律按它记数。
-          辅助单位仅用于采购/销售<span className="text-foreground">按箱/托便捷录入与展示</span>，换算为大于 1 的正整数（如 1 箱 = 12 {form.unit.trim() || '件'}），不影响库存记账。
+        <p className="mb-2 text-xs text-muted-foreground">
+          库存与结算按基本单位{form.unit.trim() && `（${form.unit.trim()}）`}记数。
+          <InlineHelp label="辅助单位换算">采购、销售可按箱或托录入，换算数量须为大于 1 的正整数，如 1 箱 = 12 {form.unit.trim() || '件'}。收货和出库仍按基本单位记数。</InlineHelp>
         </p>
         <div className="space-y-2">
-          {form.units.length === 0 && <p className="text-sm text-muted-foreground">未配置辅助单位（默认只按基本单位记数）。</p>}
+          {!canSave && form.units.length === 0 && <p className="text-sm text-muted-foreground">未配置辅助单位（默认只按基本单位记数）。</p>}
           {form.units.map((u, i) => (
             <div key={i} className="flex items-center gap-2">
               <Input aria-label={`辅助单位 ${i + 1} 名称`} value={u.unitName} onChange={e => setUnit(i, 'unitName', e.target.value)} disabled={fieldsDisabled} maxLength={20} placeholder="单位名，如 箱" className="w-32" />
@@ -549,50 +564,52 @@ function OrdinaryProductForm({
         </div>
       </Section>
 
-      <Section title="销售价格">
-        {canSave && <p className="mb-3 text-xs text-muted-foreground">留空则按系统加价比例自动生成{rates ? `（价格A +${rates.A}%  B +${rates.B}%  C +${rates.C}%  D +${rates.D}%）` : ''}。</p>}
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-x-6 gap-y-4">
-          {priceLevels.map(item => {
-            const cost = Number(form.costPrice || 0)
-            const sale = Number(form[item.field] || 0)
-            const margin = profitRate(cost, sale)
-            return (
-              <div key={item.key} className="space-y-1.5">
-                <Label htmlFor={`${fieldId}-price-${item.key}`}>价格{item.key}</Label>
-                <Input id={`${fieldId}-price-${item.key}`}
-                  type="number" step="0.01" min="0.01"
-                  value={form[item.field]}
-                  onChange={e => set(item.field, e.target.value)}
-                  disabled={fieldsDisabled}
-                  placeholder={rates && Number.isFinite(cost) ? (cost * (1 + rates[item.key] / 100)).toFixed(2) : '—'}
-                />
-                {margin != null && (
-                  <p className={`text-xs tabular-nums ${margin >= 0 ? 'text-success-ink' : 'text-destructive-ink'}`}>
-                    利润率 {margin}%
-                  </p>
-                )}
-              </div>
-            )
-          })}
-        </div>
-        {isEdit && (
-          // §18 可见性修复（2026-09-27）：只读展示标签使用的原始 sale_price（labelSalePrice）。
-          // 不提供任何写入入口。写入面的准确表述（勿简写成「只由审批写」）：
-          //   **新建时按价格A初始化 → 普通商品编辑不写它 → 改价审批可把它调成与 A 不同的值**。
-          // 订单报价按客户等级价或该客户的专属价目表，与本值无关。
-          <div className="mt-4 border-t pt-3">
-            <div className="flex items-baseline gap-2 text-sm">
-              <span className="text-muted-foreground">销售价（标签使用，改价审批维护）</span>
-              <span className="font-medium tabular-nums">
-                {product?.labelSalePrice != null ? Number(product.labelSalePrice).toFixed(2) : '—'}
-              </span>
-            </div>
-            <p className="mt-1 text-xs text-muted-foreground">
-              只读：该价印在商品标签上，由改价审批维护，不在此处修改。订单报价按客户等级价（上方「价格A~D」）或该客户的专属价目表，与这里的标签销售价无关。
-            </p>
+      <div ref={prices} tabIndex={-1} aria-label="销售价格" className="scroll-mt-24 rounded-lg focus-visible:ring-2 focus-visible:ring-ring">
+        <Section title="销售价格">
+          {canSave && <p className="mb-3 text-xs text-muted-foreground">留空则按系统加价比例自动生成。{rates && <InlineHelp label="加价比例">{`价格A +${rates.A}%  B +${rates.B}%  C +${rates.C}%  D +${rates.D}%`}</InlineHelp>}</p>}
+          <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-x-6 gap-y-4">
+            {priceLevels.map(item => {
+              const cost = Number(form.costPrice || 0)
+              const sale = Number(form[item.field] || 0)
+              const margin = profitRate(cost, sale)
+              return (
+                <div key={item.key} className="space-y-1.5">
+                  <Label htmlFor={`${fieldId}-price-${item.key}`}>价格{item.key}</Label>
+                  <Input id={`${fieldId}-price-${item.key}`}
+                    type="number" step="0.01" min="0.01"
+                    value={form[item.field]}
+                    onChange={e => set(item.field, e.target.value)}
+                    disabled={fieldsDisabled}
+                    placeholder={rates && Number.isFinite(cost) ? (cost * (1 + rates[item.key] / 100)).toFixed(2) : '—'}
+                  />
+                  {margin != null && (
+                    <p className={`text-xs tabular-nums ${margin >= 0 ? 'text-success-ink' : 'text-destructive-ink'}`}>
+                      利润率 {margin}%
+                    </p>
+                  )}
+                </div>
+              )
+            })}
           </div>
-        )}
-      </Section>
+          {isEdit && (
+            // §18 可见性修复（2026-09-27）：只读展示标签使用的原始 sale_price（labelSalePrice）。
+            // 不提供任何写入入口。写入面的准确表述（勿简写成「只由审批写」）：
+            //   **新建时按价格A初始化 → 普通商品编辑不写它 → 改价审批可把它调成与 A 不同的值**。
+            // 订单报价按客户等级价或该客户的专属价目表，与本值无关。
+            <div className="mt-4 border-t pt-3">
+              <div className="flex items-baseline gap-2 text-sm">
+                <span className="text-muted-foreground">销售价（标签使用，改价审批维护）</span>
+                <span className="font-medium tabular-nums">
+                  {product?.labelSalePrice != null ? Number(product.labelSalePrice).toFixed(2) : '—'}
+                </span>
+              </div>
+              <p className="mt-1 text-xs text-muted-foreground">
+                只读：该价印在商品标签上，由改价审批维护，不在此处修改。订单报价按客户等级价（上方「价格A~D」）或该客户的专属价目表，与这里的标签销售价无关。
+              </p>
+            </div>
+          )}
+        </Section>
+      </div>
 
       {editId && canSave && (
         <label className="flex flex-wrap items-center gap-2 text-sm">
@@ -602,23 +619,25 @@ function OrdinaryProductForm({
       )}
       {editId && <ProductPriceHistory id={editId} />}
       {editId && <ProductSupplyOverviewSection productId={editId} unit={form.unit || product?.unit || ''} />}
-      <Section title="库存策略">
-        <p className="mb-3 text-xs text-muted-foreground">{globalPolicy.allowed ? '全局默认（所有仓库）。留空不启用；按仓覆盖请到「补货建议」。' : '全局默认只读；仅不限仓管理账号可修改。'}</p>
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-4">
-          <div className="space-y-1.5">
-            <Label htmlFor={`${fieldId}-safetyStock`}>安全库存</Label>
-            <Input id={`${fieldId}-safetyStock`} quantity type="number" step={qtyStep(form.allowDecimalQty)} min="0" value={globalPolicy.allowed ? form.safetyStock : isEdit ? product?.safetyStock ?? '' : ''}
-              onChange={e => set('safetyStock', e.target.value)} disabled={fieldsDisabled || !globalPolicy.allowed}
-              placeholder="低于此为紧急缺货风险" />
+      <div ref={stock} tabIndex={-1} aria-label="库存策略" className="scroll-mt-24 rounded-lg focus-visible:ring-2 focus-visible:ring-ring">
+        <Section title="库存策略">
+          <p className="mb-3 text-xs text-muted-foreground">{globalPolicy.allowed ? '全局默认（所有仓库）。留空不启用；按仓覆盖请到「补货建议」。' : '全局默认只读；仅不限仓管理账号可修改。'}</p>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-4">
+            <div className="space-y-1.5">
+              <Label htmlFor={`${fieldId}-safetyStock`}>安全库存</Label>
+              <Input id={`${fieldId}-safetyStock`} quantity type="number" step={qtyStep(form.allowDecimalQty)} min="0" value={globalPolicy.allowed ? form.safetyStock : isEdit ? product?.safetyStock ?? '' : ''}
+                onChange={e => set('safetyStock', e.target.value)} disabled={fieldsDisabled || !globalPolicy.allowed}
+                placeholder="低于此为紧急缺货风险" />
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor={`${fieldId}-reorderPoint`}>补货点</Label>
+              <Input id={`${fieldId}-reorderPoint`} quantity type="number" step={qtyStep(form.allowDecimalQty)} min="0" value={globalPolicy.allowed ? form.reorderPoint : isEdit ? product?.reorderPoint ?? '' : ''}
+                onChange={e => set('reorderPoint', e.target.value)} disabled={fieldsDisabled || !globalPolicy.allowed}
+                placeholder="可用+在途 低于此即出现在补货建议" />
+            </div>
           </div>
-          <div className="space-y-1.5">
-            <Label htmlFor={`${fieldId}-reorderPoint`}>补货点</Label>
-            <Input id={`${fieldId}-reorderPoint`} quantity type="number" step={qtyStep(form.allowDecimalQty)} min="0" value={globalPolicy.allowed ? form.reorderPoint : isEdit ? product?.reorderPoint ?? '' : ''}
-              onChange={e => set('reorderPoint', e.target.value)} disabled={fieldsDisabled || !globalPolicy.allowed}
-              placeholder="可用+在途 低于此即出现在补货建议" />
-          </div>
-        </div>
-      </Section>
+        </Section>
+      </div>
 
       <Section title="其他">
         <div className="space-y-1.5">

@@ -453,7 +453,7 @@ function FormView({ tabPath, tabKey, handling }: { tabPath: string; tabKey: stri
     <div ref={formRef} className="desktop-document-form desktop-entry-controls flex flex-col gap-3">
       <ActionBar
         title="新建采购退货单"
-        description={`${handling ? `处理来源：${handling.source.data?.source.productName ?? '核对中'}；可关联基本量 ${handling.source.data?.source.budget.availableQuantity ?? '—'}。请选择准确采购单并明确选择原采购行。` : ''}${boundSource ? `已锚定原单 ${boundSource.orderNo}。商品、单位和原成交价只读；可按行填写本次退货数量，填 0 或移除表示本次不退，数量不得超过剩余可退量。` : '本系统原单请点击选择原采购单；无本系统原单的旧系统退货，可手工选择供应商、仓库与商品填写。'}`}
+        description={`${handling ? `处理来源：${handling.source.data?.source.productName ?? '核对中'}；可关联基本量 ${handling.source.data?.source.budget.availableQuantity ?? '—'}。请选择准确采购单并明确选择原采购行。` : ''}${boundSource ? `已锚定原单 ${boundSource.orderNo}。商品、单位和原成交价只读；可按行填写本次退货数量，填 0 或移除表示本次不退，数量不得超过剩余可退量。` : '先选原采购单。旧系统退货无原单时，手工选择供应商、仓库和商品。'}`}
         subtitle={<UnsavedBadge show={isDirty} />}
         rightActions={
           <Button onClick={handleSubmit} disabled={submitting || locked || loadingSource || noReturnableSourceItems} className="gap-1.5">
@@ -488,35 +488,6 @@ function FormView({ tabPath, tabKey, handling }: { tabPath: string; tabKey: stri
       <fieldset disabled={locked || submitting} className="contents">
       <SectionCard title="退货信息" compact contentClassName="px-4 py-3 [&_label]:text-xs [&_label]:font-medium [&_label]:text-foreground">
         <div className="desktop-form-fields flex flex-wrap items-start gap-4">
-          <div data-entry-field="supplier" className="w-[272px] shrink-0 space-y-1.5">
-            <Label htmlFor={`${errorPrefix}-field-supplier`}>供应商 *</Label>
-            {handling ? <p className="py-2">{supplier?.name || '由准确原采购单确定'}</p> : <PickerField
-              id={`${errorPrefix}-field-supplier`}
-              value={supplier?.name ?? ''}
-              placeholder="点击选择供应商…"
-              disabled={!!boundSource}
-              onOpen={() => setSupplierFinderOpen(true)}
-              onDoubleClick={() => { setSupplierFinderOpen(false); navigate('/suppliers') }}
-              aria-invalid={!!entryErrors.supplier}
-              aria-describedby={errorId('supplier')}
-              className={cn(entryErrors.supplier && 'border-destructive/60 bg-destructive/5')}
-            />}
-            <OrderFieldError id={errorId('supplier')}>{entryErrors.supplier}</OrderFieldError>
-          </div>
-          <div data-entry-field="warehouse" className="w-56 shrink-0 space-y-1.5">
-            <Label htmlFor={`${errorPrefix}-field-warehouse`}>退货仓库 *</Label>
-            {handling ? <p className="py-2">{warehouseName || handling.source.data?.source.warehouseName || '原仓核对中'}</p> : <WarehouseSelect
-              id={`${errorPrefix}-field-warehouse`}
-              value={warehouseId ? +warehouseId : null}
-              onChange={(id, name) => { setWarehouseId(id ? String(id) : ''); setWarehouseName(name); setEntryError('warehouse') }}
-              placeholder="选择仓库"
-              disabled={!!boundSource || !!handling}
-              aria-invalid={!!entryErrors.warehouse}
-              aria-describedby={errorId('warehouse')}
-              className={cn(entryErrors.warehouse && 'border-destructive/60 bg-destructive/5')}
-            />}
-            <OrderFieldError id={errorId('warehouse')}>{entryErrors.warehouse}</OrderFieldError>
-          </div>
           <div data-entry-field="source" className="w-64 shrink-0 space-y-1.5">
             <Label htmlFor={`${errorPrefix}-field-source`}>关联原采购单</Label>
             <div className="flex items-center gap-1">
@@ -553,6 +524,35 @@ function FormView({ tabPath, tabKey, handling }: { tabPath: string; tabKey: stri
               )}
             </div>
             <OrderFieldError id={errorId('source')}>{entryErrors.source}</OrderFieldError>
+          </div>
+          <div data-entry-field="supplier" className="w-[272px] shrink-0 space-y-1.5">
+            <Label htmlFor={`${errorPrefix}-field-supplier`}>供应商 *</Label>
+            {handling ? <p className="py-2">{supplier?.name || '由准确原采购单确定'}</p> : <PickerField
+              id={`${errorPrefix}-field-supplier`}
+              value={supplier?.name ?? ''}
+              placeholder="点击选择供应商…"
+              disabled={!!boundSource}
+              onOpen={() => setSupplierFinderOpen(true)}
+              onDoubleClick={() => { setSupplierFinderOpen(false); navigate('/suppliers') }}
+              aria-invalid={!!entryErrors.supplier}
+              aria-describedby={errorId('supplier')}
+              className={cn(entryErrors.supplier && 'border-destructive/60 bg-destructive/5')}
+            />}
+            <OrderFieldError id={errorId('supplier')}>{entryErrors.supplier}</OrderFieldError>
+          </div>
+          <div data-entry-field="warehouse" className="w-56 shrink-0 space-y-1.5">
+            <Label htmlFor={`${errorPrefix}-field-warehouse`}>退货仓库 *</Label>
+            {handling ? <p className="py-2">{warehouseName || handling.source.data?.source.warehouseName || '原仓核对中'}</p> : <WarehouseSelect
+              id={`${errorPrefix}-field-warehouse`}
+              value={warehouseId ? +warehouseId : null}
+              onChange={(id, name) => { setWarehouseId(id ? String(id) : ''); setWarehouseName(name); setEntryError('warehouse') }}
+              placeholder="选择仓库"
+              disabled={!!boundSource || !!handling}
+              aria-invalid={!!entryErrors.warehouse}
+              aria-describedby={errorId('warehouse')}
+              className={cn(entryErrors.warehouse && 'border-destructive/60 bg-destructive/5')}
+            />}
+            <OrderFieldError id={errorId('warehouse')}>{entryErrors.warehouse}</OrderFieldError>
           </div>
           <div className="desktop-field-wide flex-1 space-y-1.5">
             <Label htmlFor={`${errorPrefix}-field-remark`}>备注</Label>

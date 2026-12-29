@@ -149,7 +149,7 @@ function ProductRow({
 
       <div className="shrink-0 text-right tabular-nums">
         <span
-          className={`inline-block rounded-md px-2 py-0.5 text-xs font-semibold ${
+          className={`inline-block rounded-label px-2 py-0.5 text-xs font-semibold ${
             done
               ? 'bg-success/10 text-success-ink'
               : active
@@ -249,7 +249,7 @@ function ReceiveEditor({
                 type="button"
                 disabled={submitting}
                 onClick={onFillRemaining}
-                className="inline-flex min-h-11 items-center rounded-lg border border-primary/30 bg-primary/5 px-2.5 text-xs font-medium text-info-ink transition-colors motion-reduce:transition-none hover:bg-primary/10 active:bg-primary/15 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                className="inline-flex min-h-11 items-center rounded-md border border-primary/30 bg-primary/5 px-2.5 text-xs font-medium text-info-ink transition-colors motion-reduce:transition-none hover:bg-primary/10 active:bg-primary/15 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               >
                 一箱收完 ({qty(product.remainingQty)})
               </button>
@@ -259,7 +259,7 @@ function ReceiveEditor({
               aria-expanded={batchOpen}
               disabled={submitting}
               onClick={() => setBatchOpen(o => !o)}
-              className={`inline-flex min-h-11 items-center gap-1 rounded-lg border px-2.5 text-xs font-medium transition-colors motion-reduce:transition-none disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+              className={`inline-flex min-h-11 items-center gap-1 rounded-md border px-2.5 text-xs font-medium transition-colors motion-reduce:transition-none disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
                 batchOpen
                   ? 'border-primary/30 bg-primary/5 text-info-ink'
                   : 'border-border bg-muted/40 text-muted-foreground hover:text-foreground'
@@ -355,7 +355,7 @@ function ReceiveEditor({
         <div data-pda-quantity-group className="space-y-2">
           {boxes.map((value, index) => (
             <div key={index} className="flex items-center gap-2">
-              <span className="flex min-h-11 w-12 shrink-0 items-center justify-center rounded-xl bg-muted/50 text-xs font-medium tabular-nums text-muted-foreground">
+              <span className="flex min-h-11 w-12 shrink-0 items-center justify-center rounded-md bg-muted/50 text-xs font-medium tabular-nums text-muted-foreground">
                 箱 {index + 1}
               </span>
               <div className="relative min-w-0 flex-1">
@@ -382,7 +382,7 @@ function ReceiveEditor({
                   aria-label={`删除箱 ${index + 1}`}
                   onClick={() => onRemoveBox(index)}
                   disabled={submitting}
-                  className="flex min-h-11 min-w-11 shrink-0 items-center justify-center rounded-xl text-muted-foreground transition-colors motion-reduce:transition-none hover:bg-destructive/10 hover:text-destructive-ink active:bg-destructive/15 disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  className="flex min-h-11 min-w-11 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors motion-reduce:transition-none hover:bg-destructive/10 hover:text-destructive-ink active:bg-destructive/15 disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 >
                   <Trash2 className="h-4 w-4" aria-hidden="true" />
                 </button>
@@ -395,7 +395,7 @@ function ReceiveEditor({
           type="button"
           onClick={onAddBox}
           disabled={submitting}
-          className="flex min-h-11 w-full items-center justify-center gap-1.5 rounded-xl border border-dashed border-border bg-transparent text-xs font-medium text-muted-foreground transition-colors motion-reduce:transition-none hover:border-primary/40 hover:bg-primary/5 hover:text-primary active:bg-primary/10 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          className="flex min-h-11 w-full items-center justify-center gap-1.5 rounded-md border border-dashed border-border bg-transparent text-xs font-medium text-muted-foreground transition-colors motion-reduce:transition-none hover:border-primary/40 hover:bg-primary/5 hover:text-primary active:bg-primary/10 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         >
           <Plus className="h-3.5 w-3.5" aria-hidden="true" />
           <span>增加一箱</span>
@@ -733,13 +733,13 @@ function ReceiveRunner({
         />
 
         {/* 紧凑单据摘要条 */}
-        <PdaCard padding="sm" className="p-0 overflow-hidden">
+        <PdaCard padding="sm" className="overflow-hidden rounded-(--radius-group) p-0">
           <div className="flex items-stretch">
             <button
               type="button"
               aria-expanded={summaryOpen}
               onClick={() => setSummaryOpen(o => !o)}
-              className="flex min-h-11 min-w-0 flex-wrap items-center justify-between gap-1 px-2 py-1 text-left transition-colors motion-reduce:transition-none hover:bg-muted/30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+              className="flex min-h-11 min-w-0 flex-1 flex-wrap items-center justify-between gap-1 px-2 py-1 text-left transition-colors motion-reduce:transition-none hover:bg-muted/30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
             >
               <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-xs">
                 <span className="inline-flex min-w-0 items-center gap-1 font-medium text-foreground [overflow-wrap:anywhere]">
@@ -812,7 +812,7 @@ function ReceiveRunner({
             type="button"
             disabled={submitting}
             aria-expanded={choosingProduct}
-            className="flex min-h-11 w-full items-center justify-between gap-2 rounded-lg px-1 text-xs text-muted-foreground focus-visible:ring-2 focus-visible:ring-ring"
+            className="flex min-h-11 w-full items-center justify-between gap-2 rounded-md px-1 text-xs text-muted-foreground focus-visible:ring-2 focus-visible:ring-ring"
             onClick={() => setChoosingProduct(open => !open)}
           >
             待收商品 {selectableProducts.length} / {products.length} 种
@@ -933,8 +933,12 @@ function ReceiveRunner({
               onClick={submitReceive}
               disabled={submitDisabled}
             >
-              {!submitDisabled && <CheckCircle2 className="mr-1.5 h-4 w-4" aria-hidden="true" />}
-              {submitting ? '提交中…' : quantityHint || `确认收货登记 ${qty(liveTotalQty)} ${activeProduct.unit ?? ''}`.trim()}
+              {!submitDisabled && <CheckCircle2 className="h-4 w-4" aria-hidden="true" />}
+              {submitting ? '提交中…' : quantityHint || (
+                <span className="min-w-0">
+                  确认收货登记 <span className="inline-block max-w-full tabular-nums [overflow-wrap:anywhere]">{`${qty(liveTotalQty)} ${activeProduct.unit ?? ''}`.trim()}</span>
+                </span>
+              )}
             </Button>
           </div>
         </PdaBottomBar>

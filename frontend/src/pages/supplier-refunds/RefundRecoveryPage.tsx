@@ -1,3 +1,4 @@
+import { InlineHelp } from '@/components/shared/CompactDisclosure'
 import { RecoveryListButton } from '@/components/shared/RecoveryListButton'
 import PageHeader from '@/components/shared/PageHeader'
 import { useState, useEffect } from 'react';
@@ -20,6 +21,6 @@ function Item({ record }: {
 function Records() { const own = useOwnRefundRecords(), [known, setKnown] = useState(own.records.filter(r => r.kind !== 'backfill')); useEffect(() => setKnown(old => { const added = own.records.filter(r => r.kind !== 'backfill' && !old.some(x => x.draftIdentity === r.draftIdentity)); return added.length ? [...old, ...added] : old; }), [own.records]); return <>{own.error ? <p role="alert" className="rounded-md border border-destructive/30 bg-destructive/5 px-4 py-3 text-sm text-destructive-ink">{own.error}</p> : known.length ? known.map(r => <Item key={r.draftIdentity} record={r}/>) : <p className="rounded-md border border-border bg-muted/20 px-4 py-6 text-center text-sm text-muted-foreground">当前账号与服务器没有待核对退款请求。</p>}</>; }
 /** Auth-only own receipt recovery: no source, details, accounts, price or writing form. */
 export default function RefundRecoveryPage() { useOwnRefundRecords(); return <div className="space-y-4"><PageHeader title="退款结果核对" actions={<RecoveryListButton path="/supplier-refunds" />}
-        description="保留原请求、金额与真实日期，主动查询本人在原服务器发出的退款或补录结果。查看与写入权限撤回后仍可核原结果，不自动重发。"  />
+        description={<>查询原退款与补录结果，不自动重发。<InlineHelp label="核对规则">保留原请求、金额与真实日期，主动查询本人在原服务器发出的退款或补录结果。查看与写入权限撤回后仍可核原结果，不自动重发。</InlineHelp></>}  />
 
       <Records key={refundEpoch()}/></div>; }

@@ -96,6 +96,7 @@ function KitEditorContent({ initial, readOwner, onClose, mode, headerExtra, onSa
   const [localError, setLocalError] = useState(''), [success, setSuccess] = useState('')
   const [reloading, setReloading] = useState(false), [reloaded, setReloaded] = useState(false)
   const backup = useKitBackup(JSON.stringify({ baseline: baseline ?? null, draft, readOwner }), readOwner)
+  const componentsRef = useRef<HTMLDivElement>(null)
   const mounted = useRef(true)
   const sourceEpoch = useSyncExternalStore(subscribeReorder, reorderEpoch)
   const productReadOwner = useMemo(() => ({ ...readOwner, epoch: sourceEpoch }), [readOwner, sourceEpoch])
@@ -271,6 +272,12 @@ function KitEditorContent({ initial, readOwner, onClose, mode, headerExtra, onSa
           ) : undefined}
           rightActions={
             <>
+              <Button type="button" variant="ghost" onClick={() => {
+                componentsRef.current?.focus({ preventScroll: true })
+                componentsRef.current?.scrollIntoView?.({ block: 'start' })
+              }}>
+                跳到组件（{draft.components.length}）
+              </Button>
               {write.conflict && !reloaded && (
                 <>
                   <Button type="button" variant="outline" onClick={() => void copyDraft()}>复制草稿内容</Button>
@@ -294,14 +301,16 @@ function KitEditorContent({ initial, readOwner, onClose, mode, headerExtra, onSa
         {alertsBlock}
         <SectionCard title="基本信息" compact>{basicFields}</SectionCard>
         <SectionCard title="销售价格" compact>{priceBody}</SectionCard>
-        <SectionCard
-          title={`固定组成 · ${draft.components.length} 个组件`}
-          compact
-          noPadding
-          actions={writable ? <Button type="button" size="sm" variant="outline" disabled={locked || draft.components.length >= 50} onClick={() => setFinderOpen(true)}>添加组件</Button> : undefined}
-        >
-          {compositionBody}
-        </SectionCard>
+        <div ref={componentsRef} tabIndex={-1} aria-label="固定组成" className="scroll-mt-24 rounded-lg focus-visible:ring-2 focus-visible:ring-ring">
+          <SectionCard
+            title={`固定组成 · ${draft.components.length} 个组件`}
+            compact
+            noPadding
+            actions={writable ? <Button type="button" size="sm" variant="outline" disabled={locked || draft.components.length >= 50} onClick={() => setFinderOpen(true)}>添加组件</Button> : undefined}
+          >
+            {compositionBody}
+          </SectionCard>
+        </div>
         {overlays}
       </div>
     )

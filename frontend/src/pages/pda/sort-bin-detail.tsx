@@ -195,7 +195,7 @@ export default function PdaSortBinDetailPage() {
                                 </p>
                               )}
                             </div>
-                            <span className="shrink-0 rounded-md bg-destructive/10 px-2 py-0.5 text-xs font-semibold tabular-nums text-destructive-ink">
+                            <span className="shrink-0 rounded-label bg-destructive/10 px-2 py-0.5 text-xs font-semibold tabular-nums text-destructive-ink">
                               未取货 {formatQty(item.unpickedQty)} {item.unit}
                             </span>
                           </div>
@@ -236,7 +236,7 @@ export default function PdaSortBinDetailPage() {
                                 </p>
                               )}
                             </div>
-                            <span className="shrink-0 rounded-md bg-warning/10 px-2 py-0.5 text-xs font-semibold tabular-nums text-warning-ink">
+                            <span className="shrink-0 rounded-label bg-warning/10 px-2 py-0.5 text-xs font-semibold tabular-nums text-warning-ink">
                               待入格 {formatQty(rec.qty)} {rec.unit}
                             </span>
                           </div>
@@ -290,7 +290,7 @@ export default function PdaSortBinDetailPage() {
                                 </p>
                               )}
                             </div>
-                            <span className="inline-flex shrink-0 items-center gap-1 rounded-md bg-success/10 px-2 py-0.5 text-xs font-semibold tabular-nums text-success-ink">
+                            <span className="inline-flex shrink-0 items-center gap-1 rounded-label bg-success/10 px-2 py-0.5 text-xs font-semibold tabular-nums text-success-ink">
                               <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
                               {formatQty(rec.qty)} {rec.unit}
                             </span>

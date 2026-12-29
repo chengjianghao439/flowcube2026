@@ -36,7 +36,7 @@ test('余额冲突后保留目标，展示反向差额并等待再次确认', as
   try {
     await act(async () => root.render(<QueryClientProvider client={client}><FinanceAccountsPage /></QueryClientProvider>))
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)) })
-    const menu = host.querySelector<HTMLButtonElement>('[aria-label="更多操作"]')!
+    const menu = host.querySelector<HTMLButtonElement>('[aria-label="更多操作 FA7"]')!
     await act(async () => menu.click())
     const adjustment = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(el => el.textContent === '余额调整')!
     await act(async () => adjustment.click())
@@ -77,7 +77,7 @@ test('资金账户只读角色可以查流水，删除权限撤回即关闭确�
   const host = document.body.appendChild(document.createElement('div'))
   const root = createRoot(host)
   const render = async () => act(async () => root.render(<QueryClientProvider client={client}><FinanceAccountsPage /></QueryClientProvider>))
-  const menu = () => host.querySelector<HTMLButtonElement>('[aria-label="更多操作"]')
+  const menu = () => host.querySelector<HTMLButtonElement>('[aria-label="更多操作 合成账户"]')
   try {
     await act(async () => setPermissions(P.FINANCE_ACCOUNT_VIEW))
     await render()

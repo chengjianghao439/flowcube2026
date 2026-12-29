@@ -11,6 +11,11 @@ interface PageHeaderProps {
   actions?: ReactNode
 }
 
+/** 列表、详情和编辑表单使用相同的状态间距，长编码折行时不挤占操作区。 */
+export function PageStatus({ children }: { children: ReactNode }) {
+  return <div className="desktop-page-status flex min-w-0 flex-wrap items-center gap-2 text-sm [overflow-wrap:anywhere]">{children}</div>
+}
+
 export default function PageHeader({ title, description, status, actions }: PageHeaderProps) {
   const group = useContext(PageHeaderContext)
   return (
@@ -20,9 +25,7 @@ export default function PageHeader({ title, description, status, actions }: Page
           {group?.parentTitle && <p className="mb-1 text-xs text-muted-foreground" data-page-group>{group.parentTitle}</p>}
           <div className="desktop-page-identity flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2">
             <h1 className="min-w-0 max-w-full break-words text-xl font-semibold leading-7 text-foreground">{group?.title ?? title}</h1>
-            {status && (
-              <div className="desktop-page-status flex min-w-0 flex-wrap items-center gap-2 text-sm">{status}</div>
-            )}
+            {status && <PageStatus>{status}</PageStatus>}
           </div>
           <PageDescription>{description}</PageDescription>
         </div>

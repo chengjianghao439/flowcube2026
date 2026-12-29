@@ -184,7 +184,7 @@ function RackList({ capabilities }: { capabilities: ReturnType<typeof useClientC
         recordUnit="个"
         deleteApi={(id) => deleteRackApi(id, { skipGlobalError: true })}
         deleteMessage="货架被库位或库存引用后不能删除。"
-        createLabel="新建货架"
+        createLabel="新增货架"
         saveSuccessMessage={(editing) => editing ? '货架已保存' : '货架已创建'}
         formWidthClass="sm:max-w-2xl"
         onOpen={handleOpen}
@@ -202,7 +202,7 @@ function RackList({ capabilities }: { capabilities: ReturnType<typeof useClientC
         }
         renderToolbar={<QueryChips chips={chips.map(({ key, label, onRemove }) => ({ key, text: label, onClear: onRemove }))} onClearAll={clearAll} />}
         renderActions={(row, helpers) => (
-          <TableActionsMenu
+          <TableActionsMenu menuHeading={row.code}
             primaryLabel="打印"
             primaryVariant="outline"
             primaryDisabled={!can(PERMISSIONS.RACK_PRINT_LABEL) || (printMut.isPending && printMut.variables === row.id)}

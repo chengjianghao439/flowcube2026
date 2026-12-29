@@ -28,6 +28,7 @@ function InfoItem({
 }
 
 export function SaleOrderInfoCard({ order }: { order: SaleOrder }) {
+  const hasDelivery = order.receiverName || order.receiverPhone || order.receiverAddress || order.remark
   return (
     <SectionCard
       title="基础信息"
@@ -35,7 +36,7 @@ export function SaleOrderInfoCard({ order }: { order: SaleOrder }) {
       actions={order.isUrgent ? <SoftStatusLabel label="加急" tone="danger" /> : undefined}
       contentClassName="px-4 py-3.5"
     >
-      <dl className="grid grid-cols-1 gap-x-6 gap-y-3.5 sm:grid-cols-2 lg:grid-cols-4">
+      <dl className="grid grid-cols-1 gap-x-5 gap-y-2 sm:grid-cols-2 md:grid-cols-4">
         <InfoItem label="客户" value={order.customerName} valueClassName="font-medium" />
         <InfoItem label="出库仓库" value={order.warehouseName} />
         <InfoItem
@@ -54,14 +55,12 @@ export function SaleOrderInfoCard({ order }: { order: SaleOrder }) {
         <InfoItem label="经办人" value={order.operatorName || null} />
       </dl>
 
-      <div className="my-3.5 border-t border-border/60" />
-
-      <dl className="grid grid-cols-1 gap-x-6 gap-y-3.5 sm:grid-cols-2 lg:grid-cols-12">
-        <InfoItem label="收货人" value={order.receiverName || null} className="lg:col-span-2" />
-        <InfoItem label="联系电话" value={order.receiverPhone || null} className="lg:col-span-2" valueClassName="tabular-nums" />
-        <InfoItem label="收货地址" value={order.receiverAddress || null} className="sm:col-span-2 lg:col-span-5" />
-        <InfoItem label="备注" value={order.remark || null} className="sm:col-span-2 lg:col-span-3" />
-      </dl>
+      {hasDelivery ? <dl className="mt-3 grid grid-cols-1 gap-x-5 gap-y-2 border-t border-border/60 pt-3 sm:grid-cols-2 md:grid-cols-12">
+        <InfoItem label="收货人" value={order.receiverName || null} className="md:col-span-2" />
+        <InfoItem label="联系电话" value={order.receiverPhone || null} className="md:col-span-2" valueClassName="tabular-nums" />
+        <InfoItem label="收货地址" value={order.receiverAddress || null} className="sm:col-span-2 md:col-span-5" />
+        <InfoItem label="备注" value={order.remark || null} className="sm:col-span-2 md:col-span-3" />
+      </dl> : <p className="mt-2 text-xs text-muted-foreground">未填写收货信息和备注</p>}
     </SectionCard>
   )
 }

@@ -81,7 +81,7 @@ export default class PdaErrorBoundary extends Component<Props, State> {
               variant="outline"
               size="pda"
               onClick={this.handleRetry}
-              className="flex-1 rounded-2xl px-4 text-sm font-semibold"
+              className="flex-1 px-4 text-sm font-semibold"
             >
               ↺ 重试
             </Button>
@@ -89,7 +89,7 @@ export default class PdaErrorBoundary extends Component<Props, State> {
               type="button"
               size="pda"
               onClick={this.handleHome}
-              className="flex-1 rounded-2xl px-4 text-sm font-bold"
+              className="flex-1 px-4 text-sm font-bold"
             >
               返回工作台
             </Button>

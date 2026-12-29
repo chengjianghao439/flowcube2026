@@ -2,6 +2,7 @@
  * PDA 打包作业
  * 路由：/pda/pack
  */
+import { PdaDocumentSummary } from '@/components/pda/PdaCard'
 import { CircleCheck, Package as PackageIcon } from 'lucide-react'
 import { useState, useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from 'react'
 import { getDeviceBindingSnapshot, subscribeDeviceBinding } from '@/lib/pdaDeviceBinding'
@@ -787,10 +788,10 @@ export default function PdaPackPage() {
       <div className="flex-1 overflow-y-auto">
         <div className="max-w-md mx-auto px-4 py-3 space-y-3">
           {(taskDetail.sortingBinCode || taskDetail.priority === 1 || taskDetail.saleOrderNo || !canPack) && (
-            <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-border bg-card px-3.5 py-2.5 text-xs">
+            <PdaDocumentSummary>
               <div className="flex min-w-0 flex-wrap items-center gap-1.5">
                 {taskDetail.sortingBinCode && (
-                  <span className="rounded-md bg-success/15 px-2 py-0.5 font-mono font-bold text-success-ink">
+                  <span className="rounded-label bg-success/15 px-2 py-0.5 font-mono font-bold text-success-ink">
                     分拣格 {taskDetail.sortingBinCode}
                   </span>
                 )}
@@ -804,7 +805,7 @@ export default function PdaPackPage() {
                 {taskDetail.priority === 1 && <SoftStatusLabel label="加急" tone="danger" />}
                 {!canPack && <SoftStatusLabel label="只读查看" tone="draft" />}
               </div>
-            </div>
+            </PdaDocumentSummary>
           )}
           {recoveryNotice}
           {canEditBoxes && !pkgError && !pkgLoading && lastFinishedPrint && doneBoxesList.some(box =>

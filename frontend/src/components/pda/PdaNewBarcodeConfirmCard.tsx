@@ -1,3 +1,4 @@
+import { PdaQuantityBadge } from '@/components/pda/PdaQuantityBadge'
 import { AlertTriangle, CircleCheck, MapPin, ScanBarcode } from 'lucide-react'
 import PdaBottomBar from '@/components/pda/PdaBottomBar'
 import PdaManualPrintButton from '@/components/pda/PdaManualPrintButton'
@@ -55,11 +56,7 @@ export default function PdaNewBarcodeConfirmCard({
           </p>
           {subtitle && <p className="text-xs text-muted-foreground [overflow-wrap:anywhere]">{subtitle}</p>}
         </div>
-        <span className={`shrink-0 rounded-full px-2.5 py-0.5 text-xs font-semibold tabular-nums ${
-          allConfirmed ? 'bg-success/15 text-success-ink' : 'bg-primary/10 text-info-ink'
-        }`}>
-          {progressBadge}
-        </span>
+        <PdaQuantityBadge tone={allConfirmed ? 'success' : 'info'}>{progressBadge}</PdaQuantityBadge>
       </div>
 
       {/* 进度条 */}
@@ -133,12 +130,12 @@ export default function PdaNewBarcodeConfirmCard({
                     {item.barcode}
                   </span>
                   {item.isRemainder && (
-                    <span className="rounded bg-warning/15 px-1.5 py-0.5 text-xs font-medium text-warning-ink">
+                    <span className="rounded-label bg-warning/15 px-1.5 py-0.5 text-xs font-medium text-warning-ink">
                       原箱余量新码
                     </span>
                   )}
                   {!item.isRemainder && item.label && (
-                    <span className="rounded bg-muted px-1.5 py-0.5 text-xs font-medium text-muted-foreground">
+                    <span className="rounded-label bg-muted px-1.5 py-0.5 text-xs font-medium text-muted-foreground">
                       {item.label}
                     </span>
                   )}

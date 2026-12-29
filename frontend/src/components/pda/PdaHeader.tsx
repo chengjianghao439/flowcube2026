@@ -50,16 +50,16 @@ export default function PdaHeader({
       className="sticky top-0 z-20 border-b border-border bg-card text-card-foreground"
       style={{ paddingTop: 'var(--pda-padding-top, 0px)' }}
     >
-      <div className="max-w-md mx-auto px-4 max-[359px]:px-2 py-2 flex items-center" style={{ minHeight: 56 }}>
+      <div className="max-w-md mx-auto px-4 max-[359px]:px-2 py-2 grid grid-cols-[minmax(0,1fr)_minmax(0,1.7fr)_minmax(0,1fr)] items-center" style={{ minHeight: 56 }}>
 
         {/* 左：返回按钮（使用矢量 ChevronLeft 图标，视觉对齐更佳并保留原可读名称） */}
-        <div className="min-w-[4.5rem] max-[359px]:min-w-14 shrink-0">
+        <div className="min-w-0">
           {onBack && (
             <button
               type="button"
               onClick={onBack}
               aria-label={backLabel}
-              className="-ml-1.5 flex min-h-11 min-w-11 items-center gap-0.5 rounded-lg pl-1 pr-2 text-sm font-medium text-muted-foreground hover:text-foreground active:bg-muted/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring transition-colors motion-reduce:transition-none whitespace-nowrap"
+              className="-ml-1.5 flex min-h-11 min-w-11 items-center gap-0.5 rounded-md pl-1 pr-2 text-sm font-medium text-muted-foreground hover:text-foreground active:bg-muted/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring transition-colors motion-reduce:transition-none [overflow-wrap:anywhere]"
             >
               <ChevronLeft className="h-4 w-4 shrink-0" aria-hidden="true" />
               {hasArrowPrefix && <span className="sr-only">← </span>}
@@ -69,7 +69,7 @@ export default function PdaHeader({
         </div>
 
         {/* 中：标题 + 副标题 */}
-        <div className="flex-1 text-center text-balance min-w-0 px-1">
+        <div className="text-center text-balance min-w-0 px-1 max-[359px]:px-0">
           <h1 className="font-semibold text-foreground text-sm leading-tight min-w-0 whitespace-normal [overflow-wrap:anywhere]">{title}</h1>
           {subtitle && (
             <p className="text-xs text-muted-foreground mt-0.5 min-w-0 whitespace-normal [overflow-wrap:anywhere]">{subtitle}</p>
@@ -77,7 +77,7 @@ export default function PdaHeader({
         </div>
 
         {/* 右：插槽（限幅防 360px 窄屏挤压居中标题） */}
-        <div className="min-w-[4.5rem] max-[359px]:min-w-14 max-w-[7.5rem] shrink-0 flex justify-end">
+        <div className="min-w-0 flex justify-end [overflow-wrap:anywhere]">
           {right}
         </div>
 

@@ -93,7 +93,7 @@ it('服务未声明时保留固定仓登记，不提供共用或删除操作', a
   read.createDevice.mockResolvedValue(undefined)
   await render(<PdaDevicesPage />)
   const user = userEvent.setup()
-  const menu = await within(host).findByRole('button', { name: '更多操作' })
+  const menu = await within(host).findByRole('button', { name: '更多操作 合成手持机' })
   await act(async () => user.click(menu))
   expect(within(document.body).queryByRole('menuitem', { name: '删除' })).toBeNull()
   await act(async () => user.keyboard('{Escape}'))
@@ -117,7 +117,7 @@ it('已停用设备在更多操作中删除，取消不提交，确认后刷新�
   read.deleteDevice.mockResolvedValue({ id: device.id })
   await render(<PdaDevicesPage />)
   const openDelete = async () => {
-    const trigger = await within(host).findByRole('button', { name: '更多操作' })
+    const trigger = await within(host).findByRole('button', { name: '更多操作 PDA007' })
     await act(async () => user.click(trigger))
     const remove = within(document.body).getByRole('menuitem', { name: '删除' })
     await act(async () => user.click(remove))

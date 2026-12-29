@@ -28,6 +28,6 @@ test.each([
       const visible = [...document.querySelectorAll('button,[role="menuitem"]')].some(element => element.textContent?.trim() === action)
       expect(visible, action).toBe(expected.includes(action))
     }
-    expect(host.querySelector('button[aria-label="更多操作"]')).toBeNull()
+    expect(host.querySelector('button[aria-label^="更多操作"]')).toBeNull()
   } finally { await act(async () => root.unmount()); cache.clear(); host.remove() }
 })

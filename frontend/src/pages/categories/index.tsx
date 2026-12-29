@@ -284,7 +284,7 @@ export default function CategoriesPage() {
             className="h-8 px-2 text-xs text-primary hover:text-primary" onClick={() => handleAddChild(node)}>
             新增子分类
           </Button>}
-          {(canUpdate || canDelete) && <TableActionsMenu
+          {(canUpdate || canDelete) && <TableActionsMenu menuHeading={node.code || node.name}
             primaryLabel={canUpdate ? '编辑' : '删除'}
             primaryVariant={canUpdate ? 'outline' : 'destructive'}
             onPrimaryClick={() => canUpdate ? handleEdit(node) : handleDelete(node)}

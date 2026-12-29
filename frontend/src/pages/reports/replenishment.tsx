@@ -1,3 +1,4 @@
+import { ReportRefresh } from '@/components/shared/ReportRefresh'
 import { qty } from '@/lib/format'
 import { qtyStep } from '@/lib/qtyStep'
 import ListSummary from '@/components/shared/ListSummary'
@@ -347,10 +348,10 @@ export default function ProcurementReplenishmentPage() {
       },
     }] : []),
     { ...productIdentityColumns({ compact: true })[0], title: '商品信息', width: 270 },
-    { key: 'warehouseName', title: '仓库', width: 120, render: (_, r) => (
+    { key: 'warehouseName', title: '仓库', width: 108, render: (_, r) => (
       <span className="break-words text-foreground">{r.warehouseName}</span>
     ) },
-    { key: 'supplierName', title: '供应商', width: 150, render: (_, r) => (
+    { key: 'supplierName', title: '供应商', width: 132, render: (_, r) => (
       r.supplierName ? (
         <span className="break-words text-foreground">{r.supplierName}</span>
       ) : canEditProduct ? (
@@ -557,7 +558,7 @@ export default function ProcurementReplenishmentPage() {
               </Button>
             )}
             <Button variant="outline" onClick={() => setQueryOpen(true)}>查询</Button>
-            <Button variant="outline" disabled={isFetching} onClick={() => refetch()}>{isFetching ? '刷新中…' : '立即刷新'}</Button>
+            <ReportRefresh busy={isFetching} onRefresh={() => void refetch()} />
             {canCreatePurchase && (
               <Button disabled={selectedRows.length === 0} onClick={openCreateDraftDialog}>
                 生成采购单草稿{selectedRows.length > 0 ? `（已选 ${selectedRows.length} 项）` : ''}

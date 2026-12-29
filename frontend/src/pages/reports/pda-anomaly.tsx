@@ -1,3 +1,4 @@
+import { ReportRefresh } from '@/components/shared/ReportRefresh'
 import { usePermission } from '@/hooks/usePermission'
 import { PERMISSIONS } from '@/lib/permission-codes'
 import { EmptyState } from '@/components/shared/EmptyState'
@@ -15,7 +16,6 @@ import { ReportPanel } from '@/components/shared/ReportPanel'
 import { StatTile } from '@/components/dashboard/StatTile'
 import { getMonthDateRange, getRelativeDateRange } from '@/lib/dateRange'
 import { usePollingReport } from '@/hooks/usePollingReport'
-import { formatDisplayDateTime } from '@/lib/dateTime'
 import { CompactColumnChart } from '@/components/shared/CompactColumnChart'
 import { ReportMeter } from '@/components/shared/ReportMeter'
 import { CHART_TONES } from '@/components/dashboard/chartTheme'
@@ -77,6 +77,7 @@ function AnomalyReport() {
       <PageHeader
         title="PDA 异常分析"
         description="核对扫码错误、撤销与异常趋势。"
+        actions={<ReportRefresh updatedAt={dataUpdatedAt} busy={isFetching} disabled={!pdaAnomalyQ.isActiveTab} onRefresh={() => void refetch()} />}
       />
 
       <ReportQueryFeedback
@@ -106,8 +107,6 @@ function AnomalyReport() {
           setEndDate(preset.endDate)
           setApplied({ startDate: preset.startDate, endDate: preset.endDate })
         }}
-        onRefresh={() => refetch()}
-        updatedAt={dataUpdatedAt ? formatDisplayDateTime(new Date(dataUpdatedAt)) : undefined}
       />
 
       {isLoading && <div role="status" aria-label="加载中" className="flex h-40 items-center justify-center"><div className="h-8 w-8 motion-safe:animate-spin rounded-full border-2 border-primary border-t-transparent" /></div>}
@@ -122,78 +121,67 @@ function AnomalyReport() {
           <StatTile icon={Percent} label="错误率" value={s?.errorRate ?? '0%'} tone={parseFloat(s?.errorRate ?? '0') > 5 ? 'danger' : 'primary'} accent={parseFloat(s?.errorRate ?? '0') > 5} hint="错误次数 / 总扫码" />
         </div>
 
-        <div className="grid grid-cols-1 items-start md:grid-cols-2 gap-4">
-          <ReportPanel
-            title="每日错误趋势"
-            description="最近时间范围内的错误变化"
-            helper="用于快速判断异常是否在增多"
-            empty={data.dailyTrend.length === 0}
-            emptyTitle="暂无每日趋势"
-            emptyDescription="当前筛选条件下没有错误趋势数据"
-          >
-            <CompactColumnChart rows={data.dailyTrend.map(row => ({ label: row.date, value: row.errorCount }))} label="错误次数" color={CHART_TONES.destructive} />
-          </ReportPanel>
+        {[data.dailyTrend, data.byOperator, data.undoByOperator, data.byReason, data.byBarcode].every(rows => rows?.length === 0) ? (
+          <p role="status" className="rounded-lg border bg-card px-4 py-4 text-sm text-muted-foreground">所选日期暂无扫码错误或撤销明细。</p>
+        ) : (
+          <div className="grid grid-cols-1 items-start md:grid-cols-2 gap-4">
+            {data.dailyTrend.length !== 0 && (<ReportPanel
+              title="每日错误趋势"
+              description="最近时间范围内的错误变化"
+              helper="用于快速判断异常是否在增多"
+            >
+              <CompactColumnChart rows={data.dailyTrend.map(row => ({ label: row.date, value: row.errorCount }))} label="错误次数" color={CHART_TONES.destructive} />
+            </ReportPanel>)}
 
-          <ReportPanel
-            title="按操作员 — 错误次数"
-            description="找出最容易出错的操作员"
-            helper="聚焦培训和流程修正"
-            empty={data.byOperator.length === 0}
-            emptyTitle="暂无操作员错误数据"
-            emptyDescription="暂无操作员错误记录"
-          >
-            <div className="space-y-2">
-              {data.byOperator.map(r => (
-                <BarRow key={r.operatorId} label={r.operatorName} value={r.errorCount} max={maxErr} />
-              ))}
-            </div>
-          </ReportPanel>
+            {data.byOperator.length !== 0 && (<ReportPanel
+              title="按操作员 — 错误次数"
+              description="找出最容易出错的操作员"
+              helper="聚焦培训和流程修正"
+            >
+              <div className="space-y-2">
+                {data.byOperator.map(r => (
+                  <BarRow key={r.operatorId} label={r.operatorName} value={r.errorCount} max={maxErr} />
+                ))}
+              </div>
+            </ReportPanel>)}
 
-          <ReportPanel
-            title="按操作员 — 撤销次数"
-            description="查看谁最常撤销操作"
-            helper="用于排查误扫或流程不熟"
-            empty={data.undoByOperator.length === 0}
-            emptyTitle="暂无撤销数据"
-            emptyDescription="暂无撤销统计"
-          >
-            <div className="space-y-2">
-              {data.undoByOperator.map(r => (
-                <BarRow key={r.operatorId} label={r.operatorName} value={r.undoCount} max={maxUndo} color={CHART_TONES.warning} />
-              ))}
-            </div>
-          </ReportPanel>
+            {data.undoByOperator.length !== 0 && (<ReportPanel
+              title="按操作员 — 撤销次数"
+              description="查看谁最常撤销操作"
+              helper="用于排查误扫或流程不熟"
+            >
+              <div className="space-y-2">
+                {data.undoByOperator.map(r => (
+                  <BarRow key={r.operatorId} label={r.operatorName} value={r.undoCount} max={maxUndo} color={CHART_TONES.warning} />
+                ))}
+              </div>
+            </ReportPanel>)}
 
-          <ReportPanel
-            title="错误原因分布"
-            description="错误主要集中在哪些原因"
-            helper="查看流程或设备问题"
-            empty={data.byReason.length === 0}
-            emptyTitle="暂无错误原因数据"
-            emptyDescription="暂无错误原因分布"
-          >
-            <div className="space-y-2">
-              {data.byReason.map(r => (
-                <BarRow key={r.reason} label={r.reason} value={r.count} max={maxRsn} color={CHART_TONES.warning} />
-              ))}
-            </div>
-          </ReportPanel>
+            {data.byReason.length !== 0 && (<ReportPanel
+              title="错误原因分布"
+              description="错误主要集中在哪些原因"
+              helper="查看流程或设备问题"
+            >
+              <div className="space-y-2">
+                {data.byReason.map(r => (
+                  <BarRow key={r.reason} label={r.reason} value={r.count} max={maxRsn} color={CHART_TONES.warning} />
+                ))}
+              </div>
+            </ReportPanel>)}
 
-          <ReportPanel
-            title="问题最多的条码 Top 10"
-            description="最容易出错的条码集中在哪些"
-            helper="方便定位并修正问题"
-            empty={data.byBarcode.length === 0}
-            emptyTitle="暂无条码异常数据"
-            emptyDescription="暂无条码问题记录"
-          >
-            <div className="space-y-2">
-              {data.byBarcode.map(r => (
-                <BarRow key={r.barcode} label={r.barcode} value={r.count} max={maxBc} color={CHART_TONES.info} />
-              ))}
-            </div>
-          </ReportPanel>
-        </div>
+            {data.byBarcode.length !== 0 && (<ReportPanel
+              title="问题最多的条码 Top 10"
+              description="最容易出错的条码集中在哪些"
+              helper="方便定位并修正问题"
+            >
+              <div className="space-y-2">
+                {data.byBarcode.map(r => (
+                  <BarRow key={r.barcode} label={r.barcode} value={r.count} max={maxBc} color={CHART_TONES.info} />
+                ))}
+              </div>
+            </ReportPanel>)}
+          </div>
+        )}
       </>)}
     </div>
   )

@@ -576,7 +576,7 @@ export default function CommercialEditor({
     <div ref={entryRef} data-order-entry onKeyDown={navigateEntry} className="sample-order-editor flex flex-col gap-4">
       <ActionBar
         title={order ? `${order.orderNo} · ${isExecutionAdjustmentRequest ? '申请改单' : (adjust ? '修改订单' : '编辑')}` : '新建销售单'}
-        description={isExecutionAdjustmentRequest ? '提交后将暂停对应仓库任务，经 PDA 仓库同意后生效。' : '核对客户、商品及收货信息。'}
+        description={isExecutionAdjustmentRequest ? '提交后将暂停对应仓库任务，经 PDA 仓库同意后生效。' : !order && !ordinaryOnlySave ? '成套开单，可添加成套配件和普通商品。' : '核对客户、商品及收货信息。'}
         subtitle={<UnsavedBadge show={snapshot !== original.current} />}
         rightActions={
           <>
@@ -754,7 +754,7 @@ export default function CommercialEditor({
           }
         >
           {!rows.length ? <div className="flex min-h-32 flex-col items-center justify-center gap-2 px-4 py-6 text-sm">
-            <p className="text-muted-foreground">尚未添加商品</p>
+            <p className="text-muted-foreground">尚未添加商品{!h.warehouseId && (h.customerId ? '，选定出库仓库后即可添加' : '，建议先选客户和出库仓库')}</p>
           </div> : <TableScrollArea viewportRef={entryTableRef} data-sale-entry-items data-workspace-scroll tabIndex={0} aria-label="销售录入明细" className={`max-h-[min(60vh,36rem)] overflow-auto ${SALE_KIT_TABLE_CLASSES}`}>
 
             <SaleEntryTable stickyHeader rowCount={displayRows.length + 1}>

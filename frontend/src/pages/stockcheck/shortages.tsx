@@ -370,7 +370,7 @@ export default function PickShortagesPage() {
     <div className="space-y-4">
       <PageHeader
         title="拣货异常记录"
-        description="汇总 PDA 拣货现场上报的短缺、破损与库位无货记录，不影响原销售单执行；负责人审查后可一键转为盘点任务草稿。"
+        description="现场异常不影响原销售单执行。负责人可将同仓异常转为盘点草稿。"
         actions={
           <>
             <Button variant="outline" onClick={() => setQueryOpen(true)}>查询</Button>

@@ -3,8 +3,8 @@ import { usePermission } from '@/hooks/usePermission'
 import { PERMISSIONS } from '@/lib/permission-codes'
 import { useContext } from 'react'
 import { productIdentityColumns } from '@/components/shared/productIdentityColumns'
-import { ImportSteps } from '@/components/shared/ImportSteps'
-import { memo, useCallback, useId, useLayoutEffect, useState, useRef, useMemo } from 'react'
+import { ImportFilePicker, ImportSteps } from '@/components/shared/ImportSteps'
+import { memo, useCallback, useLayoutEffect, useState, useRef, useMemo } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import { QueryChips } from '@/components/shared/QueryChips'
 import PageHeader from '@/components/shared/PageHeader'
@@ -16,7 +16,6 @@ import { Button } from '@/components/ui/button'
 import { SoftStatusLabel } from '@/components/shared/StatusBadge'
 import { activeTone } from '@/lib/statusTone'
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '@/components/ui/dialog'
-import { Label } from '@/components/ui/label'
 import { useProducts, useDeleteProduct } from '@/hooks/useProducts'
 import { useKits } from '@/hooks/useKits'
 import { useCategoryTree } from '@/hooks/useCategories'
@@ -76,7 +75,7 @@ type UnifiedProductRow =
 
 const ProductsTable = memo(DataTable<UnifiedProductRow>)
 const EMPTY_ROWS: UnifiedProductRow[] = []
-const PRODUCT_IDENTITY_WIDTHS: Record<string, number> = { articleNumber: 120, spec: 104, color: 80 }
+const PRODUCT_IDENTITY_WIDTHS: Record<string, number> = { code: 160, articleNumber: 110, spec: 104 }
 const TYPE_FILTER_OPTIONS: { value: ProductTypeFilter; label: string }[] = [
   { value: '', label: '全部商品' },
   { value: 'ordinary', label: '普通商品' },
@@ -125,8 +124,6 @@ export default function ProductsPage() {
   const [importing, setImporting] = useState(false)
   const [importResult, setImportResult] = useState<{ success: number; skip: number; errors: string[] } | null>(null)
   const [printingIds, setPrintingIds] = useState<Set<number>>(new Set())
-  const importFileId = useId()
-  const fileRef = useRef<HTMLInputElement>(null)
   const handleImport = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0]; if (!file) return
     setImporting(true); setImportResult(null)
@@ -311,6 +308,7 @@ export default function ProductsPage() {
   const cols = useMemo<TableColumn<UnifiedProductRow>[]>(() => {
     const identityCols = (productIdentityColumns({ code: 'code', name: 'name' }) as TableColumn<UnifiedProductRow>[]).map(column => column.key === 'name' ? {
       ...column,
+      width: 220,
       render: (_: unknown, row: UnifiedProductRow) => (
         <>
           <span className="block break-words leading-6">{row.name || '—'}</span>
@@ -335,18 +333,21 @@ export default function ProductsPage() {
           />
         ),
       },
-      ...restIdentityCols,
-      { key: 'categoryName', title: '分类', width: 136, render: (_, r) => <CategoryPathDisplay path={r.categoryId ? categoryPathMap.get(r.categoryId) ?? null : null} fallback={r.categoryName ?? undefined} /> },
+      ...restIdentityCols.filter(col => col.key !== 'color').map(col => col.key === 'spec' ? {
+        ...col, title: '型号 / 颜色',
+        render: (_: unknown, row: UnifiedProductRow) => [row.spec, row.color].filter(Boolean).join(' · ') || '—',
+      } : col),
+      { key: 'categoryName', title: '分类', width: 104, render: (_, r) => <CategoryPathDisplay path={r.categoryId ? categoryPathMap.get(r.categoryId) ?? null : null} fallback={r.categoryName ?? undefined} /> },
       {
         key: 'unit',
         title: '单位',
-        width: 120,
+        width: 96,
         render: (_, r) => {
           if (r.productType === 'kit') {
             return (
               <div className="flex flex-wrap items-center gap-1">
                 <span>{r.unit || '套'}</span>
-                <span className="rounded bg-muted px-1 text-xs text-muted-foreground tabular-nums">{r.componentCount} 组件</span>
+                <span className="rounded-label bg-muted px-1 text-xs text-muted-foreground tabular-nums">{r.componentCount} 组件</span>
               </div>
             )
           }
@@ -354,16 +355,16 @@ export default function ProductsPage() {
           return (
             <div className="flex flex-wrap items-center gap-1">
               <span>{r.unit}</span>
-              {aux.map(u => <span key={u.unitName} className="rounded bg-muted px-1 text-xs text-muted-foreground tabular-nums">{u.unitName}×{u.conversionRate}</span>)}
+              {aux.map(u => <span key={u.unitName} className="rounded-label bg-muted px-1 text-xs text-muted-foreground tabular-nums">{u.unitName}×{u.conversionRate}</span>)}
               {
                 // 展示当前出货数量规则；存量商品的设置不因新建默认值改变。
-                r.product.allowDecimalQty === false && <span className="rounded bg-warning/10 px-1 text-xs text-warning-ink">整数数量</span>
+                r.product.allowDecimalQty === false && <span className="rounded-label bg-warning/10 px-1 text-xs text-warning-ink">整数数量</span>
               }
             </div>
           )
         },
       },
-      { key: 'supplierName', title: '供应商', width: 124, render: v => (v as string) || '—' },
+      { key: 'supplierName', title: '供应商', width: 130, render: v => (v as string) || '—' },
       { key: 'isActive', title: '状态', width: 84, minWidth: 84, render: (_, r) => <SoftStatusLabel label={r.isActive ? '启用' : '停用'} tone={activeTone(r.isActive)} /> },
       {
         key: 'id',
@@ -371,7 +372,7 @@ export default function ProductsPage() {
         width: 140,
         render: (_, r) => r.productType === 'kit' ? (
           <TableActionsMenu
-            rowLabel={r.code}
+            rowLabel={r.code} menuHeading={r.code}
             primaryLabel={canUpdate ? '编辑' : '查看'}
             primaryVariant="outline"
             onPrimaryClick={() => navigateFromTable(`/products/kit/${r.id}`)}
@@ -379,7 +380,7 @@ export default function ProductsPage() {
           />
         ) : (
           <TableActionsMenu
-            rowLabel={r.code}
+            rowLabel={r.code} menuHeading={r.code}
             primaryLabel={canUpdate ? '编辑' : '查看'}
             primaryVariant="outline"
             onPrimaryClick={() => navigateFromTable(`/products/${r.id}`)}
@@ -417,7 +418,7 @@ export default function ProductsPage() {
       } />
 
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="inline-flex items-center gap-1 rounded-lg border bg-muted/40 p-1" role="tablist" aria-label="商品类型筛选">
+        <div className="fc-segmented-control w-fit" role="tablist" aria-label="商品类型筛选">
           {TYPE_FILTER_OPTIONS.map(option => {
             const active = typeFilter === option.value
             return (
@@ -427,9 +428,7 @@ export default function ProductsPage() {
                 role="tab"
                 aria-selected={active}
                 onClick={() => updateParams({ type: option.value || null, page: 1 })}
-                className={`rounded-md px-3 py-1 text-xs font-medium transition-colors ${
-                  active ? 'bg-background text-foreground shadow-xs' : 'text-muted-foreground hover:text-foreground'
-                }`}
+                className="fc-segmented-option"
               >
                 {option.label}
               </button>
@@ -477,15 +476,7 @@ export default function ProductsPage() {
               <div className="flex gap-2">
               <Button variant="outline" size="sm" onClick={()=>downloadExport('/import/products/template').catch(e=>toast.error((e as Error).message))}>下载导入模板</Button>
             </div>
-            } upload={
-              <div className="space-y-1">
-              <Label htmlFor={importFileId}>选择文件（.xlsx）</Label>
-              <input id={importFileId} ref={fileRef} type="file" accept=".xlsx,.xls" className="hidden" onChange={handleImport} />
-              <Button variant="outline" className="w-full" loading={importing} onClick={()=>fileRef.current?.click()} disabled={importing}>
-                {importing ? '导入中…' : '选择文件并上传'}
-              </Button>
-            </div>
-            } />
+            } upload={<ImportFilePicker busy={importing} onSelect={handleImport} />} />
             {importResult && (
               <div role="status" className="rounded-lg border p-3 text-sm space-y-1 tabular-nums">
                 <p className="text-success-ink font-medium">导入成功：{importResult.success} 条</p>

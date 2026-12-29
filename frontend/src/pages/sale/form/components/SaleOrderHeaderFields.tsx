@@ -70,6 +70,8 @@ export function SaleOrderHeaderFields({
   currentInteraction.current = { interactionGuard, headerReadOnly, sectionActive }
   const mayInteract = () => !currentInteraction.current.interactionGuard || (!currentInteraction.current.headerReadOnly && currentInteraction.current.sectionActive && currentInteraction.current.interactionGuard.isCurrent())
   const apply = (change: () => void) => { if (mayInteract()) change() }
+  const [shippingOpen, setShippingOpen] = useState(false)
+  const canFoldShipping = compact && !headerReadOnly && !receiverName && !receiverPhone && !receiverAddress && !remark && !phoneError
   const [addrOpen, setAddrOpen] = useState(false)
   const openAddrBook = () => {
     if (!mayInteract()) return
@@ -94,12 +96,12 @@ export function SaleOrderHeaderFields({
           </span>
         </label>
       ) : undefined}
-      contentClassName={cn('px-4 py-3', compact && '[&_input]:h-9 [&_button[id]]:min-h-9 [&_button[id]]:py-1.5 [&_label]:font-medium [&_label]:text-foreground')}
+      contentClassName={cn('@container px-4 py-3', compact && '[&_input]:h-9 [&_button[id]]:min-h-9 [&_button[id]]:py-1.5 [&_label]:font-medium [&_label]:text-foreground')}
     >
       {!compact && <div className="mb-3 flex items-center gap-2 text-xs font-medium text-muted-foreground">
         <UserRound className="h-3.5 w-3.5 text-primary" />客户与履约
       </div>}
-      <div className="grid grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5">
+      <div className="grid grid-cols-1 gap-3 @min-[36rem]:grid-cols-3 @min-[58rem]:grid-cols-5">
         <div data-entry-field="party" className="space-y-1.5 [&_label]:text-xs [&_label]:text-muted-foreground">
           <Label htmlFor={`${fieldId}-customer`}>客户 *</Label>
           <PickerField id={`${fieldId}-customer`} value={customerName} placeholder="点击选择客户…" onOpen={() => { if (!lockIdentity) apply(() => setCustomerFinderOpen(true)) }} onDoubleClick={() => { if (!lockIdentity) apply(() => { setCustomerFinderOpen(false); navigate('/customers') }) }} disabled={lockIdentity}
@@ -172,26 +174,34 @@ export function SaleOrderHeaderFields({
       </div>}
       <div className={cn('border-t border-border', compact ? 'my-3' : 'my-4')} />
       <div className="mb-2 flex items-center justify-between gap-3">
-        <div className="flex items-center gap-2 text-xs font-medium text-muted-foreground">{!compact && <MapPin className="h-3.5 w-3.5 text-primary" />}收货信息</div>
+        {canFoldShipping ? (
+          <button type="button" aria-controls={`${fieldId}-shipping`} aria-expanded={shippingOpen}
+            className="rounded-sm text-xs font-medium text-primary hover:underline focus-visible:ring-2 focus-visible:ring-ring"
+            onClick={() => setShippingOpen(open => !open)}>
+            {shippingOpen ? '收起收货信息与备注' : '填写收货信息与备注'}
+          </button>
+        ) : (
+          <div className="flex items-center gap-2 text-xs font-medium text-muted-foreground">{!compact && <MapPin className="h-3.5 w-3.5 text-primary" />}收货信息</div>
+        )}
         {!headerReadOnly && <button type="button" onClick={openAddrBook} className="rounded-sm text-xs font-medium text-primary hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">从地址簿选择</button>}
       </div>
-      <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-12">
-        <div className="space-y-1.5 [&_label]:text-xs [&_label]:text-muted-foreground xl:col-span-2">
+      <div id={`${fieldId}-shipping`} hidden={canFoldShipping && !shippingOpen} className="grid grid-cols-1 gap-3 md:grid-cols-12">
+        <div className="space-y-1.5 [&_label]:text-xs [&_label]:text-muted-foreground md:col-span-2">
           <Label htmlFor={`${fieldId}-receiver`}>收货人</Label>
           <LimitedInput id={`${fieldId}-receiver`} maxLength={30} value={receiverName} onChange={(e: React.ChangeEvent<HTMLInputElement>) => apply(() => setReceiverName(e.target.value))} placeholder="请输入收货人或部门" disabled={headerReadOnly} className="h-9" />
         </div>
-        <div className="space-y-1.5 [&_label]:text-xs [&_label]:text-muted-foreground xl:col-span-2">
+        <div className="space-y-1.5 [&_label]:text-xs [&_label]:text-muted-foreground md:col-span-2">
           <Label htmlFor={`${fieldId}-phone`}>联系电话</Label>
           <LimitedInput id={`${fieldId}-phone`} data-entry-field="phone" aria-label="联系电话"
             aria-invalid={!!phoneError} aria-describedby={phoneError ? `${fieldId}-phone-error` : undefined}
             maxLength={30} value={receiverPhone} onChange={(e: React.ChangeEvent<HTMLInputElement>) => apply(() => setReceiverPhone(e.target.value))} placeholder="手机、座机或国际号码" inputMode="tel" disabled={headerReadOnly} className="h-9" />
           <OrderFieldError id={`${fieldId}-phone-error`}>{phoneError}</OrderFieldError>
         </div>
-        <div className="space-y-1.5 [&_label]:text-xs [&_label]:text-muted-foreground xl:col-span-5">
+        <div className="space-y-1.5 [&_label]:text-xs [&_label]:text-muted-foreground md:col-span-5">
           <Label htmlFor={`${fieldId}-address`} className="inline-flex items-center gap-1.5"><MapPin aria-hidden="true" className="h-3.5 w-3.5 text-muted-foreground" />收货地址</Label>
           <LimitedTextarea autoGrow id={`${fieldId}-address`} maxLength={200} value={receiverAddress} onChange={(e: React.ChangeEvent<HTMLTextAreaElement>) => apply(() => setReceiverAddress(e.target.value))} placeholder="请输入详细收货地址" rows={1} disabled={headerReadOnly} className="h-9 min-h-0 py-1.5" singleLine />
         </div>
-        <div className="space-y-1.5 [&_label]:text-xs [&_label]:text-muted-foreground xl:col-span-3">
+        <div className="space-y-1.5 [&_label]:text-xs [&_label]:text-muted-foreground md:col-span-3">
           <Label htmlFor={`${fieldId}-remark`} className="inline-flex items-center gap-1.5"><MessageSquareText aria-hidden="true" className="h-3.5 w-3.5 text-muted-foreground" />备注</Label>
           <Input id={`${fieldId}-remark`} maxLength={50} value={remark} onChange={(e: React.ChangeEvent<HTMLInputElement>) => apply(() => setRemark(e.target.value))} placeholder="选填" disabled={headerReadOnly} className="h-9" />
         </div>

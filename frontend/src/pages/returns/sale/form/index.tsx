@@ -470,7 +470,7 @@ function FormView({ tabPath, tabKey }: { tabPath: string; tabKey: string }) {
     <div ref={formRef} className="desktop-document-form desktop-entry-controls flex flex-col gap-3">
       <ActionBar
         title="新建销售退货单"
-        description={boundSource ? `已关联原单 ${boundSource.orderNo}。${isKit ? '请按原成交行、实际出库批次和组件选择；原成交资料不随套定义改版变化。' : isOrdinaryNet ? '可点击「添加商品」选择退货明细并调整数量；原单价仅供参考，净冲减金额提交后核定。' : '可点击「添加商品」选择退货明细，退货单价默认取原单真实成交价。'}` : '本系统原单请点击选择原销售单；无本系统原单的旧系统退货，可手工选择客户、仓库与商品填写。'}
+        description={boundSource ? `已关联原单 ${boundSource.orderNo}。${isKit ? '请按原成交行、实际出库批次和组件选择；原成交资料不随套定义改版变化。' : isOrdinaryNet ? '可点击「添加商品」选择退货明细并调整数量；原单价仅供参考，净冲减金额提交后核定。' : '可点击「添加商品」选择退货明细，退货单价默认取原单真实成交价。'}` : '先选原销售单。旧系统退货无原单时，手工选择客户、仓库和商品。'}
         subtitle={<UnsavedBadge show={isDirty} />}
         rightActions={
           <Button onClick={handleSubmit} disabled={submitting || locked || loadingSource || noReturnableSourceItems} className="gap-1.5">
@@ -486,6 +486,42 @@ function FormView({ tabPath, tabKey }: { tabPath: string; tabKey: string }) {
       <fieldset disabled={locked || submitting} className="contents">
       <SectionCard title="退货信息" compact contentClassName="px-4 py-3 [&_label]:text-xs [&_label]:font-medium [&_label]:text-foreground">
         <div className="desktop-form-fields grid grid-cols-1 sm:grid-cols-3 gap-x-5 gap-y-4">
+          <div data-entry-field="source" className="space-y-1.5">
+            <Label htmlFor={`${errorPrefix}-field-source`}>关联原销售单</Label>
+            <div className="flex items-center gap-1">
+              <div className="min-w-0 flex-1">
+                <PickerField
+                  id={`${errorPrefix}-field-source`}
+                  value={loadingSource && orderNo ? `${orderNo}（载入中…）` : orderNo}
+                  placeholder="点击选择原销售单…"
+                  disabled={locked || submitting || (write.conflict && !!boundSource)}
+                  onOpen={() => {
+                    if (loadingSource) return
+                    setSourceFinderOpen(true)
+                  }}
+                  onClear={(boundSource || orderNo) ? clearSourceBinding : undefined}
+                  aria-invalid={!!entryErrors.source}
+                  aria-describedby={errorId('source')}
+                  className={cn(entryErrors.source && 'border-destructive/60 bg-destructive/5')}
+                />
+              </div>
+              {!boundSource && !orderNo && sourceError && (
+                <Button type="button" variant="ghost" size="sm" onClick={clearSourceBinding}>清除</Button>
+              )}
+              {!boundSource && orderNo.trim() && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => void loadSourceOrder()}
+                  disabled={loadingSource || locked || submitting}
+                >
+                  {loadingSource ? '载入中…' : '载入'}
+                </Button>
+              )}
+            </div>
+            <OrderFieldError id={errorId('source')}>{entryErrors.source}</OrderFieldError>
+          </div>
           <div data-entry-field="customer" className="space-y-1.5">
             <Label htmlFor={`${errorPrefix}-field-customer`}>客户 *</Label>
             <PickerField
@@ -555,42 +591,6 @@ function FormView({ tabPath, tabKey }: { tabPath: string; tabKey: string }) {
               />
             )}
             <OrderFieldError id={errorId('warehouse')}>{entryErrors.warehouse}</OrderFieldError>
-          </div>
-          <div data-entry-field="source" className="space-y-1.5">
-            <Label htmlFor={`${errorPrefix}-field-source`}>关联原销售单</Label>
-            <div className="flex items-center gap-1">
-              <div className="min-w-0 flex-1">
-                <PickerField
-                  id={`${errorPrefix}-field-source`}
-                  value={loadingSource && orderNo ? `${orderNo}（载入中…）` : orderNo}
-                  placeholder="点击选择原销售单…"
-                  disabled={locked || submitting || (write.conflict && !!boundSource)}
-                  onOpen={() => {
-                    if (loadingSource) return
-                    setSourceFinderOpen(true)
-                  }}
-                  onClear={(boundSource || orderNo) ? clearSourceBinding : undefined}
-                  aria-invalid={!!entryErrors.source}
-                  aria-describedby={errorId('source')}
-                  className={cn(entryErrors.source && 'border-destructive/60 bg-destructive/5')}
-                />
-              </div>
-              {!boundSource && !orderNo && sourceError && (
-                <Button type="button" variant="ghost" size="sm" onClick={clearSourceBinding}>清除</Button>
-              )}
-              {!boundSource && orderNo.trim() && (
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  onClick={() => void loadSourceOrder()}
-                  disabled={loadingSource || locked || submitting}
-                >
-                  {loadingSource ? '载入中…' : '载入'}
-                </Button>
-              )}
-            </div>
-            <OrderFieldError id={errorId('source')}>{entryErrors.source}</OrderFieldError>
           </div>
           <div className="desktop-field-wide sm:col-span-3 space-y-1.5">
             <Label htmlFor={`${errorPrefix}-field-remark`}>备注</Label>

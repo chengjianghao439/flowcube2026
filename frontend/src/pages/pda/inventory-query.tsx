@@ -11,6 +11,7 @@
  *  2) 按商品找货：支持扫商品码或输入品号/名称/货号检索，
  *     列出本仓绑定货架/库位（零库存亦可见）、可拣量、锁定占用与实际容器分布。
  */
+import { PdaQuantityBadge } from '@/components/pda/PdaQuantityBadge'
 import { qty as formatQty } from '@/lib/format'
 import { useState, useCallback, type FormEvent } from 'react'
 import { MapPin, Search, Layers, Star, Link2, Package } from 'lucide-react'
@@ -57,7 +58,7 @@ function BindingBadges({ bindings }: { bindings?: InventoryProductBindingSummary
       {bindings.map(b => (
         <span
           key={b.id}
-          className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-xs font-medium ${
+          className={`inline-flex items-center gap-1 rounded-label px-2 py-0.5 text-xs font-medium ${
             b.isPrimary
               ? 'bg-primary/10 text-info-ink'
               : 'bg-muted text-muted-foreground'
@@ -77,7 +78,7 @@ function ContainerRow({ c }: { c: InventoryQueryContainer }) {
       <div className="space-y-1.5 text-sm">
         <div className="flex items-center justify-between gap-2">
           <span className="min-w-0 text-doc-code font-medium text-foreground [overflow-wrap:anywhere]">{c.barcode}</span>
-          <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-xs text-muted-foreground">
+          <span className="shrink-0 rounded-label bg-muted px-1.5 py-0.5 text-xs text-muted-foreground">
             {c.containerKind === 'plastic_box' ? '散件盒' : c.individual ? '单件' : '库存'}
             {c.containerStatus === 'waiting_putaway' && (c.inTransit ? ' · 调拨在途' : ' · 待上架')}
           </span>
@@ -129,7 +130,7 @@ function ProductGroupCard({
           <button
             type="button"
             onClick={() => onGoBind(primaryTargetCode)}
-            className="inline-flex min-h-11 shrink-0 items-center gap-1 rounded-xl border border-primary/30 bg-primary/10 px-2.5 text-xs font-medium text-info-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            className="inline-flex min-h-11 shrink-0 items-center gap-1 rounded-md border border-primary/30 bg-primary/10 px-2.5 text-xs font-medium text-info-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           >
             <Link2 className="h-3.5 w-3.5" aria-hidden="true" />
             <span>{group.bindings.length > 0 ? '管理绑定' : '去绑货架'}</span>
@@ -184,7 +185,7 @@ function ProductGroupCard({
               <div className="min-w-0 space-y-0.5">
                 <div className="flex flex-wrap items-center gap-1.5">
                   <span className="font-mono font-semibold text-foreground">{c.locationCode ?? '未上架/无库位'}</span>
-                  <span className="rounded bg-muted px-1.5 py-0.5 text-muted-foreground">
+                  <span className="rounded-label bg-muted px-1.5 py-0.5 text-muted-foreground">
                     {c.containerKind === 'plastic_box' ? '散件盒' : c.individual ? '单件' : '整件'}
                   </span>
                 </div>
@@ -490,7 +491,7 @@ export default function PdaInventoryQueryPage() {
             <button
               type="button"
               onClick={clearAllResults}
-              className="min-h-11 w-full rounded-xl border border-border bg-card px-3 py-2.5 text-sm text-muted-foreground motion-safe:active:scale-95 transition-all motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              className="min-h-11 w-full rounded-md border border-border bg-card px-3 py-2.5 text-sm text-muted-foreground motion-safe:active:scale-95 transition-all motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             >
               清除结果
             </button>
@@ -517,7 +518,7 @@ export default function PdaInventoryQueryPage() {
                   <button
                     type="button"
                     onClick={() => goBindRack(rackResult.rack.barcode || rackResult.rack.code)}
-                    className="inline-flex min-h-11 shrink-0 items-center gap-1 rounded-xl border border-primary/30 bg-primary/10 px-2.5 text-xs font-medium text-info-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    className="inline-flex min-h-11 shrink-0 items-center gap-1 rounded-md border border-primary/30 bg-primary/10 px-2.5 text-xs font-medium text-info-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   >
                     <Link2 className="h-3.5 w-3.5" aria-hidden="true" />
                     <span>绑商品</span>
@@ -555,9 +556,9 @@ export default function PdaInventoryQueryPage() {
                       </div>
                       <div className="flex shrink-0 items-center gap-1">
                         {b.isPrimary && (
-                          <span className="rounded bg-primary/10 px-1.5 py-0.5 font-semibold text-info-ink">主位</span>
+                          <span className="rounded-label bg-primary/10 px-1.5 py-0.5 font-semibold text-info-ink">主位</span>
                         )}
-                        <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-muted-foreground">
+                        <span className="rounded-label bg-muted px-1.5 py-0.5 font-mono text-muted-foreground">
                           {b.locationCode ?? '整架'}
                         </span>
                       </div>
@@ -580,7 +581,7 @@ export default function PdaInventoryQueryPage() {
             <button
               type="button"
               onClick={clearAllResults}
-              className="min-h-11 w-full rounded-xl border border-border bg-card px-3 py-2.5 text-sm text-muted-foreground motion-safe:active:scale-95 transition-all motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              className="min-h-11 w-full rounded-md border border-border bg-card px-3 py-2.5 text-sm text-muted-foreground motion-safe:active:scale-95 transition-all motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             >
               清除结果
             </button>
@@ -599,9 +600,7 @@ export default function PdaInventoryQueryPage() {
                   </p>
                   <p className="text-xs text-muted-foreground">{locationResult.location.warehouseName}</p>
                 </div>
-                <span className="shrink-0 rounded-full bg-primary/10 px-2.5 py-1 text-xs font-semibold tabular-nums text-info-ink">
-                  {locationResult.summary.containerCount} 箱
-                </span>
+                <PdaQuantityBadge tone="info">{locationResult.summary.containerCount} 箱</PdaQuantityBadge>
               </div>
               <div className="grid grid-cols-3 gap-2 border-t border-border/60 pt-2.5 text-center tabular-nums">
                 <div className="rounded-xl bg-muted/50 px-2 py-1.5">
@@ -632,7 +631,7 @@ export default function PdaInventoryQueryPage() {
             <button
               type="button"
               onClick={clearAllResults}
-              className="min-h-11 w-full rounded-xl border border-border bg-card px-3 py-2.5 text-sm text-muted-foreground motion-safe:active:scale-95 transition-all motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              className="min-h-11 w-full rounded-md border border-border bg-card px-3 py-2.5 text-sm text-muted-foreground motion-safe:active:scale-95 transition-all motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             >
               清除结果
             </button>
@@ -646,7 +645,7 @@ export default function PdaInventoryQueryPage() {
             <button
               type="button"
               onClick={clearAllResults}
-              className="min-h-11 w-full rounded-xl border border-border bg-card px-3 py-2.5 text-sm text-muted-foreground motion-safe:active:scale-95 transition-all motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              className="min-h-11 w-full rounded-md border border-border bg-card px-3 py-2.5 text-sm text-muted-foreground motion-safe:active:scale-95 transition-all motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             >
               清除结果
             </button>

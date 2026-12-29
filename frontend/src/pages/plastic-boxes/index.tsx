@@ -143,7 +143,7 @@ export default function PlasticBoxesPage() {
 
   const columns: TableColumn<PlasticBox>[] = [
     { key: 'barcode', title: '条码', width: 140, render: v => <span className="text-doc-code">{String(v)}</span> },
-    ...productIdentityColumns(),
+    ...productIdentityColumns({ compact: true }),
     { key: 'warehouseName', title: '仓库', width: 140 },
     { key: 'remainingQty', title: '当前数量', width: 92, align: 'right', render: v => <span className="font-semibold tabular-nums">{String(v)}</span> },
     {
@@ -172,7 +172,7 @@ export default function PlasticBoxesPage() {
         recordUnit="个"
         deleteApi={(id) => deletePlasticBoxApi(id, { skipGlobalError: true })}
         deleteMessage="确认删除该散件盒？"
-        createLabel="新建散件盒"
+        createLabel="新增散件盒"
         headerActions={<>
           <Button variant="outline" onClick={() => setReplenishOpen(true)}>
             待补盒提醒{replenishQuery.isError ? '（加载失败）' : replenishTotal > 0 ? `（${replenishTotal}）` : ''}

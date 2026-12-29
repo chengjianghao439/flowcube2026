@@ -4,6 +4,7 @@
  * 将同商品、同仓的 2 个及以上普通整件库存条码（I 码）合并为 1 个新整件 I 码，
  * 原条码自动清空，新整件默认继承首扫条码所在库位，并可选打印新整件条码。
  */
+import { PdaQuantityBadge } from '@/components/pda/PdaQuantityBadge'
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { Layers, MapPin, Printer, Trash2 } from 'lucide-react'
@@ -255,9 +256,7 @@ export default function PdaMergeCasesPage({
         title="多箱合并整件"
         onBack={onBack ?? (() => navigate('/pda'))}
         right={scanned.length > 0 ? (
-          <span className="rounded-full bg-primary/10 px-2.5 py-1 text-xs font-semibold tabular-nums text-primary">
-            已扫 {scanned.length} 箱
-          </span>
+          <PdaQuantityBadge tone="info">已扫 {scanned.length} 箱</PdaQuantityBadge>
         ) : undefined}
       />
       <PdaFlash flash={active ? flash : null} />
@@ -306,7 +305,7 @@ export default function PdaMergeCasesPage({
                   <div className="min-w-0 flex-1">
                     <PdaProductIdentity code={anchor.productCode} name={anchor.productName} view="detail" />
                   </div>
-                  <span className="shrink-0 rounded-md bg-primary/10 px-2 py-0.5 text-xs font-semibold text-primary">
+                  <span className="shrink-0 rounded-label bg-primary/10 px-2 py-0.5 text-xs font-semibold text-primary">
                     {anchor.warehouseName}
                   </span>
                 </div>
@@ -360,14 +359,14 @@ export default function PdaMergeCasesPage({
                   >
                     <div className="min-w-0 flex-1 space-y-0.5">
                       <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-xs font-medium tabular-nums text-muted-foreground">
+                        <span className="rounded-label bg-muted px-1.5 py-0.5 font-mono text-xs font-medium tabular-nums text-muted-foreground">
                           #{idx + 1}
                         </span>
                         <span className="font-mono text-sm font-bold text-foreground [overflow-wrap:anywhere]">
                           {box.barcode}
                         </span>
                         {idx === 0 && (
-                          <span className="rounded bg-primary/10 px-1.5 py-0.5 text-xs font-medium text-primary">
+                          <span className="rounded-label bg-primary/10 px-1.5 py-0.5 text-xs font-medium text-primary">
                             继承库位
                           </span>
                         )}
@@ -388,7 +387,7 @@ export default function PdaMergeCasesPage({
                         aria-label={`移除 ${box.barcode}`}
                         disabled={locked}
                         onClick={() => setScanned(prev => prev.filter(x => x.containerId !== box.containerId))}
-                        className="flex min-h-9 min-w-9 items-center justify-center rounded-lg text-muted-foreground hover:bg-destructive/10 hover:text-destructive-ink disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                        className="flex min-h-9 min-w-9 items-center justify-center rounded-md text-muted-foreground hover:bg-destructive/10 hover:text-destructive-ink disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                       >
                         <Trash2 className="h-4 w-4" aria-hidden="true" />
                       </button>

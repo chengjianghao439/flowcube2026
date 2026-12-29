@@ -26,7 +26,7 @@ test.each(['2026-11-01', '2026-10-31T16:00:00.000Z'])('保存报销草稿时保�
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   try {
     await act(async () => root.render(<QueryClientProvider client={qc}><MemoryRouter><ExpenseClaimsPage /></MemoryRouter></QueryClientProvider>))
-    const menu = () => host.querySelector<HTMLButtonElement>('button[aria-label="更多操作"]')
+    const menu = () => host.querySelector<HTMLButtonElement>('button[aria-label="更多操作 OFFLINE-EX-7"]')
     await vi.waitFor(() => expect(menu()).not.toBeNull())
     await act(async () => menu()!.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true })))
     const edit = () => [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(el => el.textContent === '编辑')

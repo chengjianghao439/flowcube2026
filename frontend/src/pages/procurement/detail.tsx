@@ -1,3 +1,4 @@
+import { TableTextPreview } from '@/components/shared/TableTextPreview'
 import { TableScrollArea } from '@/components/shared/TableScrollArea'
 import { ReportTable } from '@/components/shared/ReportTable'
 import { useActiveWorkspaceTab } from '@/hooks/useActiveWorkspaceTab'
@@ -193,17 +194,17 @@ export default function ProcurementPlanDetailPage() {
         <ReportTable>
           <thead className="text-muted-foreground [&_th]:whitespace-nowrap">
             <tr>
-              {showSelection && <th className="w-16 px-3 py-2 text-center font-medium">
+              {showSelection && <th className="w-12 px-2 py-2 text-center font-medium">
                 <input type="checkbox" aria-label="选择全部待处理计划明细" disabled={conversion.blocked} checked={allSelected} onChange={toggleAll} className="h-5 w-5 align-middle accent-primary" />
               </th>}
-              <th className="w-56 px-3 py-2 text-left font-medium">商品</th>
-              <th className="px-3 py-2 text-left font-medium">仓库</th>
+              <th className="w-44 px-3 py-2 text-left font-medium">商品</th>
+              <th className="w-24 px-3 py-2 text-left font-medium">仓库</th>
               <th className="w-36 px-3 py-2 text-right font-medium">最新净需求 / 建议量</th>
-              <th className="w-32 px-3 py-2 text-right font-medium">采购量</th>
-              <th className="w-32 px-3 py-2 text-left font-medium">状态 / 关联采购单</th>
-              <th className="w-44 px-3 py-2 text-left font-medium">供应商</th>
-              <th className="px-3 py-2 text-left font-medium">建议到货</th>
-              <th className="min-w-44 px-3 py-2 text-left font-medium">交期核对</th>
+              <th className="w-28 px-3 py-2 text-right font-medium">采购量</th>
+              <th className="w-28 px-3 py-2 text-left font-medium">状态 / 关联采购单</th>
+              <th className="w-[148px] px-3 py-2 text-left font-medium">供应商</th>
+              <th className="w-[136px] px-3 py-2 text-left font-medium">建议到货</th>
+              <th className="w-36 px-3 py-2 text-left font-medium">交期核对</th>
               <th className="px-3 py-2 text-center font-medium">操作</th>
             </tr>
           </thead>
@@ -223,6 +224,7 @@ export default function ProcurementPlanDetailPage() {
               const activeSupplier = suppliers?.find(supplier => supplier.id === it.supplierId)
               const supplierSnapshot = it.supplierName || `供应商 #${it.supplierId}`
               const supplierLabel = !it.supplierId ? '待选供应商' : activeSupplier?.name ?? `${supplierSnapshot}${suppliers ? '（已停用）' : ''}`
+              const separateSupplierName = supplierLabel.length > 8
               const ignored = it.status === 3
               const dimText = ignored ? 'text-muted-foreground' : ''
               return (
@@ -231,7 +233,9 @@ export default function ProcurementPlanDetailPage() {
                     {pending && <input type="checkbox" aria-label={`选择 ${it.productName} ${it.warehouseName}`} disabled={conversion.blocked} checked={selected.has(it.id)} onChange={() => toggle(it.id)} className="h-5 w-5 align-middle accent-primary" />}
                   </td>}
                   <ProductIdentityCells product={it} compact />
-                  <td className={`px-3 py-2 ${dimText}`}>{it.warehouseName}</td>
+                  <td className={`px-3 py-2 ${dimText}`}>
+                    <TableTextPreview title="仓库" value={it.warehouseName}>{it.warehouseName}</TableTextPreview>
+                  </td>
                   <td className={`px-3 py-2 text-right tabular-nums ${dimText}`}>{it.currentSupply ? `${num(it.currentSupply.netRequirement)} / ${num(it.currentSupply.suggestedQty)}` : '当前需求暂不可用'}</td>
                   <td className={`px-3 py-2 text-right ${dimText}`}>
                     {editable && pending
@@ -287,6 +291,9 @@ export default function ProcurementPlanDetailPage() {
                   <td className={`px-3 py-2 ${dimText}`}>
                     {editable && pending
                       ? <div className="w-full min-w-0 space-y-1">
+                          {separateSupplierName && (
+                            <TableTextPreview title="供应商" value={supplierLabel}>{supplierLabel}</TableTextPreview>
+                          )}
                           <Select disabled={conversion.blocked} value={String(it.supplierId || 0)} onValueChange={v => {
                             if (!conversion.blocked) updateItem.mutate({ itemId: it.id, patch: { supplierId: v === '0' ? null : Number(v) } })
                           }}>
@@ -294,9 +301,14 @@ export default function ProcurementPlanDetailPage() {
                               aria-label={`${it.productName} ${it.warehouseName}供应商`}
                               aria-describedby={supplierMissing ? `${supplierValueId} ${supplierErrorId}` : supplierValueId}
                               aria-invalid={supplierMissing || undefined}
-                              className="h-9"
-                            ><SelectValue id={supplierValueId}>{supplierLabel}</SelectValue></SelectTrigger>
-                            <SelectContent>
+                              title={supplierLabel}
+                              className="h-auto min-h-9 px-1 text-xs [&>svg]:size-3.5 [&>span]:text-balance [&>span]:text-left [&>span]:leading-4"
+                            >
+                              <SelectValue id={supplierValueId}>
+                                {separateSupplierName ? <><span className="sr-only">{supplierLabel}</span>更换供应商</> : supplierLabel}
+                              </SelectValue>
+                            </SelectTrigger>
+                            <SelectContent className="min-w-72" align="start">
                               <SelectItem value="0">待选供应商</SelectItem>
                               {it.supplierId && !activeSupplier ? <SelectItem value={String(it.supplierId)}>{supplierLabel}</SelectItem> : null}
                               {suppliers?.map(s => <SelectItem key={s.id} value={String(s.id)}>{s.name}</SelectItem>)}
@@ -304,10 +316,12 @@ export default function ProcurementPlanDetailPage() {
                           </Select>
                           {supplierMissing && <p id={supplierErrorId} className="text-xs text-destructive-ink">请先选择供应商</p>}
                         </div>
-                      : (it.supplierName || <span className="text-muted-foreground">—</span>)}
+                      : (it.supplierName
+                        ? <TableTextPreview title="供应商" value={it.supplierName}>{it.supplierName}</TableTextPreview>
+                        : <span className="text-muted-foreground">—</span>)}
                   </td>
-                  <td className="px-3 py-2 whitespace-nowrap text-muted-foreground tabular-nums">{it.expectedArrival ? String(it.expectedArrival).slice(0, 10) : '—'}</td>
-                  <td className="min-w-44 px-3 py-2">{it.currentSupply ? <ProcurementArrivalStatus supply={it.currentSupply} /> : <span className="text-xs text-muted-foreground">当前需求暂不可用</span>}</td>
+                  <td className="px-3 py-2 text-xs text-muted-foreground tabular-nums [overflow-wrap:anywhere]">{it.expectedArrival ? String(it.expectedArrival).slice(0, 10) : '—'}</td>
+                  <td className="w-36 px-3 py-2">{it.currentSupply ? <ProcurementArrivalStatus supply={it.currentSupply} /> : <span className="text-xs text-muted-foreground">当前需求暂不可用</span>}</td>
                   <td className="px-3 py-2 text-center">
                     <ProcurementSupplyDetails supply={it.currentSupply} snapshot={it.supplySnapshot}
                       fallbackTitle={`${it.productName} · ${it.warehouseName}`} supplierId={it.supplierId}>

@@ -15,12 +15,12 @@ const pickerColumns: TableColumn<Record<string, unknown>>[] = [
   { key: 'price', title: '单价', width: 10, minWidth: 88, align: 'right' },
 ]
 const entryColumns: TableColumn<Record<string, unknown>>[] = [
-  { key: 'product', title: '商品', width: 40, minWidth: 220 },
-  { key: 'quantity', title: '本次到货', width: 14, minWidth: 144, align: 'right' },
+  { key: 'product', title: '商品', width: 34, minWidth: 220 },
+  { key: 'quantity', title: '本次到货', width: 17, minWidth: 144, align: 'right' },
   { key: 'source', title: '采购来源', width: 18, minWidth: 140 },
   { key: 'warehouse', title: '仓库', width: 10, minWidth: 70 },
   { key: 'price', title: '单价', width: 12, minWidth: 90, align: 'right' },
-  { key: 'actions', title: '操作', width: 6, minWidth: 80, align: 'center' },
+  { key: 'actions', title: '操作', width: 9, minWidth: 80, align: 'center' },
 ]
 
 type RowElement = ReactElement<HTMLAttributes<HTMLTableRowElement> & RefAttributes<HTMLTableRowElement>>

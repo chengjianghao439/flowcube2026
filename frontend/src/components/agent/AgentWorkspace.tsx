@@ -53,10 +53,10 @@ import { DOMAIN_LABELS, RISK_TIER_LABELS } from '@/lib/xiaomanPermissions'
 import type { AgentMessage, AgentProposal, AgentToolTrace } from './types'
 
 const STARTER_GOALS = [
-  { title: '跨模块经营诊断', prompt: '帮我结合今天的待审批、低库存补货建议和超期未收应收账款，梳理出最优先要处理的三件事。' },
-  { title: '查库存并准备草稿', prompt: '先查一下核心畅销商品在各仓库的现存和预占情况，告诉我哪些存在缺口。' },
-  { title: '客户交易与往来核查', prompt: '帮我查一下最近 30 天销售额最高的前 5 个客户，以及他们当前的未结应收余额。' },
-  { title: '结合知识库做选型', prompt: '检索一下产品知识库里关于缓冲铰链选型和安装参数的说明，并顺便看看相关商品库存。' },
+  { title: '跨模块经营诊断', summary: '从审批、补货和逾期应收中找出三件要事', prompt: '帮我结合今天的待审批、低库存补货建议和超期未收应收账款，梳理出最优先要处理的三件事。' },
+  { title: '查库存并准备草稿', summary: '核对各仓畅销商品的现存、预占和缺口', prompt: '先查一下核心畅销商品在各仓库的现存和预占情况，告诉我哪些存在缺口。' },
+  { title: '客户交易与往来核查', summary: '按近 30 天销售额查前五名客户及未收余额', prompt: '帮我查一下最近 30 天销售额最高的前 5 个客户，以及他们当前的未结应收余额。' },
+  { title: '结合知识库做选型', summary: '查缓冲铰链选型、安装参数和库存', prompt: '检索一下产品知识库里关于缓冲铰链选型和安装参数的说明，并顺便看看相关商品库存。' },
 ]
 
 function groupVisibleMessages(rawMessages: AgentMessage[]): {
@@ -401,15 +401,11 @@ function WorkspaceInner() {
   const renderSidebarBody = (closeMobile?: boolean) => (
     <>
       <div className="p-3 border-b border-border space-y-2.5">
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2 min-w-0">
-            <img src={xiaomanLogo} alt="" aria-hidden="true" className="w-7 h-7 rounded-full shrink-0" />
-            <div className="min-w-0">
-              <h1 className="text-sm font-semibold text-foreground leading-tight">小满</h1>
-              <div className="text-xs text-muted-foreground break-words">
-                {me ? `${me.roleName} · ${me.warehouseScope}` : '极序自主业务伙伴'}
-              </div>
-            </div>
+        <div className="grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-x-2 gap-y-1">
+          <img src={xiaomanLogo} alt="" aria-hidden="true" className="h-7 w-7 rounded-full" />
+          <h1 className="text-sm font-semibold leading-tight text-foreground">小满</h1>
+          <div className="col-span-2 col-start-2 row-start-2 text-xs text-muted-foreground [overflow-wrap:anywhere]">
+            {me ? `${me.roleName} · ${me.warehouseScope}` : '极序自主业务伙伴'}
           </div>
           <button
             type="button"
@@ -417,7 +413,7 @@ function WorkspaceInner() {
               startNewSession()
               if (closeMobile) setMobileSidebarOpen(false)
             }}
-            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-primary hover:bg-primary/90 text-primary-foreground text-xs font-medium shrink-0 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            className="col-start-3 row-start-1 inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-primary hover:bg-primary/90 text-primary-foreground text-xs font-medium shrink-0 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           >
             <Plus className="w-3.5 h-3.5" aria-hidden="true" />
             <span>新对话</span>
@@ -443,7 +439,7 @@ function WorkspaceInner() {
       <div className="flex-1 overflow-y-auto p-2 space-y-1">
         {sessions.length === 0 ? (
           <div className="px-3 py-8 text-center text-xs text-muted-foreground">
-            暂无历史对话，直接描述你的业务目标即可开始。
+            暂无历史对话
           </div>
         ) : (
           sessions.map(s => {
@@ -619,12 +615,12 @@ function WorkspaceInner() {
         >
           <div className="max-w-3xl mx-auto space-y-5">
             {visibleMessages.length === 0 && !streaming ? (
-              <div className="pt-10 pb-6 space-y-6">
+              <div className="pt-4 pb-3 space-y-4">
                 <div className="text-center space-y-2">
                   <img src={xiaomanLogo} alt="" aria-hidden="true" className="w-12 h-12 mx-auto rounded-full shadow-sm" />
                   <h2 className="text-lg font-semibold text-foreground">直接告诉我你想达成的业务目标</h2>
                   <p className="text-xs text-muted-foreground max-w-lg mx-auto leading-relaxed">
-                    小满会基于你当前账号的权限与仓库范围，自主拆解任务、跨模块查证数据、核对业务规则，并在涉及任何写入操作前生成待确认卡片由你把关。
+                    小满按当前账号权限和仓库范围查询，写入前由你确认。
                   </p>
                 </div>
 
@@ -633,11 +629,12 @@ function WorkspaceInner() {
                     <button
                       key={idx}
                       type="button"
+                      title={g.prompt}
                       onClick={() => void handleSubmit(g.prompt)}
-                      className="text-left p-3.5 rounded-xl border border-border bg-card hover:border-primary/50 hover:bg-muted/30 hover:shadow-sm transition-all motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                      className="text-left p-3 rounded-xl border border-border bg-card hover:border-primary/50 hover:bg-muted/30 hover:shadow-sm transition-all motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                     >
                       <div className="text-xs font-semibold text-foreground">{g.title}</div>
-                      <div className="text-xs text-muted-foreground mt-1 break-words leading-relaxed">{g.prompt}</div>
+                      <div className="text-xs text-muted-foreground mt-1 break-words leading-relaxed">{g.summary}</div>
                     </button>
                   ))}
                 </div>
@@ -846,7 +843,7 @@ function WorkspaceInner() {
               type="button"
               // 长列表沿途测量会调整滚动位置，可能打断浏览器的平滑滚动。
               onClick={() => scrollToBottom(virtual ? 'auto' : 'smooth')}
-              className="pointer-events-auto inline-flex items-center gap-1 rounded-full border border-border bg-card/95 px-3 py-1 text-xs font-medium text-foreground shadow-md hover:bg-muted transition-colors motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              className="pointer-events-auto inline-flex items-center gap-1 rounded-lg border border-border bg-card/95 px-3 py-1 text-xs font-medium text-foreground shadow-md hover:bg-muted transition-colors motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             >
               <ArrowDown className="w-3.5 h-3.5" aria-hidden="true" />
               <span>回到底部</span>

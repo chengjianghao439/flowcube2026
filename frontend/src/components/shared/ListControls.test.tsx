@@ -1,0 +1,102 @@
+// @vitest-environment jsdom
+import { act } from 'react'
+import { createRoot, type Root } from 'react-dom/client'
+import { within } from '@testing-library/dom'
+import { afterEach, beforeEach, expect, test, vi } from 'vitest'
+import { DocumentNumberLink } from './DocumentNumberLink'
+import { ImportFilePicker } from './ImportSteps'
+import { ReportRefresh } from './ReportRefresh'
+import { TableScrollArea } from './TableScrollArea'
+
+let host: HTMLDivElement
+let root: Root
+beforeEach(() => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  host = document.createElement('div')
+  document.body.append(host)
+  root = createRoot(host)
+})
+afterEach(() => {
+  act(() => root.unmount())
+  host.remove()
+  vi.unstubAllGlobals()
+})
+
+test('双击单号只打开一次，键盘激活仍能打开，双击行的其他位置保留原入口', () => {
+  const open = vi.fn()
+  const row = vi.fn()
+  act(() => root.render(<div onDoubleClick={row}><DocumentNumberLink value="PO-1" onOpen={open} /></div>))
+  const link = within(host).getByRole('button', { name: 'PO-1' })
+  for (const detail of [1, 2]) link.dispatchEvent(new MouseEvent('click', { bubbles: true, detail }))
+  link.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, detail: 2 }))
+  expect(open).toHaveBeenCalledOnce()
+  expect(row).not.toHaveBeenCalled()
+  link.click()
+  expect(open).toHaveBeenCalledTimes(2)
+  link.parentElement!.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, detail: 2 }))
+  expect(row).toHaveBeenCalledOnce()
+})
+
+test('导入正在进行时按钮与关联的文件字段都不可再次打开，空闲时选择器与提示格式一致', () => {
+  const select = vi.fn()
+  const render = (busy: boolean) => act(() => root.render(<ImportFilePicker busy={busy} onSelect={select} compact />))
+  render(false)
+  const input = host.querySelector<HTMLInputElement>('input[type=file]')!
+  expect(input.accept).toBe('.xlsx,.csv')
+  const label = input.labels![0]
+  expect(label.textContent).toContain('.xlsx、.csv（UTF-8）')
+  const click = vi.fn()
+  input.addEventListener('click', click)
+  within(host).getByRole('button', { name: '选择文件并上传' }).click()
+  expect(click).toHaveBeenCalledOnce()
+  render(true)
+  within(host).getByRole('button', { name: '导入中…' }).click()
+  label.click()
+  expect(click).toHaveBeenCalledOnce()
+  expect(input.disabled).toBe(true)
+  expect(select).not.toHaveBeenCalled()
+})
+
+test('报表请求中或查询不可用时禁止再次刷新', () => {
+  const refresh = vi.fn()
+  for (const [busy, disabled] of [[true, false], [false, true], [false, false]]) {
+    act(() => root.render(<ReportRefresh busy={busy} disabled={disabled} onRefresh={refresh} />))
+    within(host).getByRole('button', { name: busy ? '刷新中…' : '立即刷新' }).click()
+    expect(refresh).toHaveBeenCalledTimes(busy || disabled ? 0 : 1)
+  }
+})
+
+test('明细表只纵向溢出时不显示列导航，横向溢出时按当前边缘禁用按钮', async () => {
+  let measure: () => void
+  vi.stubGlobal('ResizeObserver', class {
+    constructor(callback: () => void) { measure = callback }
+    observe() {}
+    disconnect() {}
+  })
+  act(() => root.render(<TableScrollArea aria-label="明细"><table><tbody /></table></TableScrollArea>))
+  const page = within(host)
+  const region = page.getByRole('region', { name: '明细' })
+  let width = 500
+  Object.defineProperties(region, {
+    clientWidth: { value: 500 }, scrollWidth: { get: () => width },
+    clientHeight: { value: 200 }, scrollHeight: { value: 400 },
+  })
+  act(() => measure())
+  expect(region.tabIndex).toBe(0)
+  expect(page.queryByRole('button')).toBeNull()
+  width = 800
+  act(() => measure())
+  const first = page.getByRole('button', { name: '查看首列' }) as HTMLButtonElement
+  const last = page.getByRole('button', { name: '查看末列' }) as HTMLButtonElement
+  expect([first.disabled, last.disabled]).toEqual([true, false])
+  act(() => last.click())
+  expect(region.scrollLeft).toBe(300)
+  expect([first.disabled, last.disabled]).toEqual([false, true])
+  await act(async () => { region.scrollLeft = 120; region.dispatchEvent(new Event('scroll')) })
+  expect([first.disabled, last.disabled]).toEqual([false, false])
+  act(() => first.click())
+  expect(region.scrollLeft).toBe(0)
+  width = 500
+  act(() => measure())
+  expect(page.queryByRole('button')).toBeNull()
+})

@@ -384,6 +384,8 @@ function PayrollWorkspace({ companyId, canManage, canViewAccounts }: { companyId
 
   const employees = employeesQuery.data?.list ?? []
   const payrolls = payrollsQuery.data?.list ?? []
+  const firstSetup = employeesQuery.isSuccess && payrollsQuery.isSuccess && !employeeKeyword && !payrollPeriod
+    && !employees.length && !payrolls.length && selectedPayrollId == null
   const outsidePeriod = !!payrollPeriod && !!detailQuery.data && detailQuery.data.period !== payrollPeriod
   const detail = detailQuery.isError || outsidePeriod ? undefined : detailQuery.data
   const edits = detail?.lines.filter(line => grossDrafts[line.id] !== undefined) ?? []
@@ -417,6 +419,11 @@ function PayrollWorkspace({ companyId, canManage, canViewAccounts }: { companyId
         ) : undefined}
       />
 
+      {firstSetup ? (
+        <p role="status" className="rounded-lg border bg-card p-4 text-sm text-muted-foreground">
+          {canManage ? '请先新增员工，再为在职员工创建月度工资单。' : '暂无员工档案和月度工资单。'}
+        </p>
+      ) : (
       <div className="grid gap-4 lg:grid-cols-12">
         <div className="space-y-4 lg:col-span-5">
           <SectionCard title={`月度工资单（${payrollsQuery.data?.pagination?.total ?? payrolls.length}）`} compact noPadding>
@@ -436,7 +443,7 @@ function PayrollWorkspace({ companyId, canManage, canViewAccounts }: { companyId
             ) : payrolls.length === 0 ? (
               <div className="p-4">{payrollPeriod
                 ? <EmptyState variant="no-result" title="未找到该期间的工资单" compact />
-                : <EmptyState variant="no-data" title="暂无工资单" description="点击右上角「新建工资单」创建本月工资表。" compact />}</div>
+                : <p className="text-sm text-muted-foreground">暂无工资单{canManage && employees.length > 0 && '，可新建本月工资单。'}</p>}</div>
             ) : (
               <PayrollVirtualList label="月度工资单" data={payrolls} className="divide-y divide-border/50">
                 {(p: HrPayroll) => {
@@ -481,7 +488,7 @@ function PayrollWorkspace({ companyId, canManage, canViewAccounts }: { companyId
             ) : employees.length === 0 ? (
               <div className="p-4">{employeeKeyword
                 ? <EmptyState variant="no-result" title="未找到匹配的员工" compact />
-                : <EmptyState variant="no-data" title="暂无员工档案" description="请先新增员工后再新建月度工资单。" compact />}</div>
+                : <p className="text-sm text-muted-foreground">暂无员工档案{canManage && '，请先新增员工后再新建月度工资单。'}</p>}</div>
             ) : (
               <PayrollVirtualList label="员工档案" data={employees} readOnly={!canManage} retainFocusedRow={empDialogOpen}
                 className="max-h-72 overflow-y-auto divide-y divide-border/40">
@@ -562,7 +569,9 @@ function PayrollWorkspace({ companyId, canManage, canViewAccounts }: { companyId
               <p role="status" className="px-4 py-3 text-sm">本单没有员工明细，无法核算，请核对在职状态和入职月份。</p>
             )}
             {selectedPayrollId == null || outsidePeriod ? (
-              <div className="p-6"><EmptyState variant="no-data" title="尚未选择工资单" description="请从左侧选择一张工资单查看或录入明细。" compact /></div>
+              <p className="p-4 text-sm text-muted-foreground">
+                {payrolls.length ? '选择一张工资单即可查看明细。' : '暂无工资明细'}
+              </p>
             ) : detailQuery.isError ? (
               <div className="p-4"><QueryErrorState error={detailQuery.error} onRetry={() => void detailQuery.refetch()} title="工资明细加载失败" compact /></div>
             ) : detailQuery.isLoading ? (
@@ -638,9 +647,11 @@ function PayrollWorkspace({ companyId, canManage, canViewAccounts }: { companyId
           </SectionCard>
         </div>
       </div>
+      )}
 
       <AppDialog
         dialogId="hr-employee-create"
+        focusFirstField
         open={empDialogOpen}
         onOpenChange={open => { if (!open && createEmp.isPending) return; setEmpDialogOpen(open); if (!open) setEditingEmp(null) }}
         title={editingEmp ? `编辑员工 · ${editingEmp.empNo}` : '新增员工'}
@@ -675,6 +686,7 @@ function PayrollWorkspace({ companyId, canManage, canViewAccounts }: { companyId
 
       <AppDialog
         dialogId="hr-payroll-create"
+        focusFirstField
         open={payrollDialogOpen}
         onOpenChange={open => { if (!open && createPayroll.isPending) return; setPayrollDialogOpen(open) }}
         title="新建月度工资单"
@@ -773,6 +785,7 @@ function PayrollWorkspace({ companyId, canManage, canViewAccounts }: { companyId
 
       <AppDialog
         dialogId="hr-social-rates"
+        focusFirstField
         open={ratesDialogOpen}
         onOpenChange={open => { if (!open && ratesBusy) return; setRatesDialogOpen(open) }}
         title="社保公积金比例配置"

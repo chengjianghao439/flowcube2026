@@ -22,7 +22,7 @@ export default function CategoryPathDisplay({ path, fallback = null, className }
     return (
       <span
         className={cn(
-          'inline-flex max-w-full items-center rounded-md border border-border/70 bg-muted/30 px-2 py-1 text-sm',
+          'inline-flex max-w-full items-center rounded-lg border border-border/70 bg-muted/30 px-2 py-1 text-sm',
           className,
         )}
       >
@@ -40,7 +40,7 @@ export default function CategoryPathDisplay({ path, fallback = null, className }
         type="button"
         aria-expanded={expanded}
         className={cn(
-          'flex max-w-full items-center gap-1.5 rounded-md border border-border/70 bg-muted/30 px-2 py-1 text-left text-sm text-foreground',
+          'flex max-w-full items-center gap-1.5 rounded-lg border border-border/70 bg-muted/30 px-2 py-1 text-left text-sm text-foreground',
           'hover:border-primary/30 hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
         )}
         onClick={() => setExpanded(v => !v)}

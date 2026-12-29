@@ -333,10 +333,10 @@ export default function CompanyInfoPage() {
             </h2>
             <span className="sample-settings-count">公司 Logo</span>
           </header>
-          <div className="sample-settings-brand flex flex-col gap-4 sm:flex-row sm:items-start">
+          <div className="sample-settings-brand flex flex-col gap-4 !py-3 sm:flex-row sm:items-center">
             <div
               className={`sample-logo-preview shrink-0 ${
-                logo?.url && !logoImgFailed ? '!w-[min(100%,260px)] !border-solid !bg-white text-neutral-900' : ''
+                logo?.url && !logoImgFailed ? '!w-[min(100%,260px)] !border-solid !bg-white text-neutral-900' : '!size-12'
               }`}
             >
               {logo?.url && !logoImgFailed ? (
@@ -352,7 +352,7 @@ export default function CompanyInfoPage() {
             </div>
             <div className="min-w-0 flex-1 space-y-2.5">
               <p className="max-w-2xl text-sm leading-6 text-muted-foreground">
-                默认单据使用这里的 Logo、企业全称、联系人、电话和地址。支持 {LOGO_FRIENDLY}，图片不超过 2 MB。
+                单据默认使用公司标识与联系资料。支持 {LOGO_FRIENDLY}，最大 2 MB。
               </p>
               {canUpdate && (
                 <div className="flex flex-wrap items-center gap-3">

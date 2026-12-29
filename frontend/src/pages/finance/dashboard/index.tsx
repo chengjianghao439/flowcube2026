@@ -175,7 +175,7 @@ export default function FinanceDashboardPage() {
     <div className="fc-finance-dashboard space-y-4">
       <PageHeader
         title="资金看板"
-        description={<>账户余额、现金流与账龄。<span role="status">收支区间 {applied.startDate || '不限'} 至 {applied.endDate || '不限'}。</span></>}
+        description={<><span role="status">收支区间 {applied.startDate || '不限'} 至 {applied.endDate || '不限'}。</span></>}
         actions={(
           <>
             <form className="flex flex-wrap items-center gap-2" aria-label="现金流区间"
@@ -272,10 +272,12 @@ export default function FinanceDashboardPage() {
                 <ExposureTile title="应付账款（待支付）" side={aging.payable} tone="warning" />
               </div>
 
-              <div className="grid gap-4 xl:grid-cols-2">
-                <PartyList title="催收 Top（应收敞口）" parties={aging.receivable.topParties} emptyText="暂无应收敞口" />
-                <PartyList title="催付 Top（应付敞口）" parties={aging.payable.topParties} emptyText="暂无应付敞口" />
-              </div>
+              {(aging.receivable.totalCount > 0 || aging.payable.totalCount > 0) && (
+                <div className="grid gap-4 xl:grid-cols-2">
+                  <PartyList title="催收 Top（应收敞口）" parties={aging.receivable.topParties} emptyText="暂无应收敞口" />
+                  <PartyList title="催付 Top（应付敞口）" parties={aging.payable.topParties} emptyText="暂无应付敞口" />
+                </div>
+              )}
 
               <div className="card-base p-4">
                 <h3 className="text-card-title">账龄分布</h3>
@@ -357,7 +359,9 @@ export default function FinanceDashboardPage() {
           </div>
 
           {/* 费用构成 + 业务类型 */}
-          <div className="grid gap-4 xl:grid-cols-2">
+          {!data.expenseByCategory.length && !data.byBizType.length ? (
+            <p className="rounded-lg border bg-card px-4 py-3 text-sm text-muted-foreground">该区间内没有已付款的报销或按业务类型汇总的流水。</p>
+          ) : <div className="grid gap-4 xl:grid-cols-2">
             <div className="card-base p-4">
               <h3 className="text-card-title">费用构成（已付款）</h3>
               <div className="mt-3 space-y-3">
@@ -390,7 +394,7 @@ export default function FinanceDashboardPage() {
                 </ResizableTable>
               </div>
             </div>
-          </div>
+          </div>}
         </>
       )}
     </div>

@@ -45,7 +45,7 @@ test('已有分拣格表单草稿在缓存页接收 A/B 交接时仍保留', asy
   const view = (path: string) => <QueryClientProvider client={client}><TabPathContext.Provider value={path}><SortingBinsPage /></TabPathContext.Provider></QueryClientProvider>
   await act(async () => { root.render(view('/sorting-bins')); await new Promise(done => setTimeout(done, 30)) })
   await act(async () => { await new Promise(done => setTimeout(done, 30)) })
-  act(() => [...host.querySelectorAll('button')].find(node => node.textContent === '新建分拣格')!.click())
+  act(() => [...host.querySelectorAll('button')].find(node => node.textContent === '新增分拣格')!.click())
   const input = host.querySelector<HTMLInputElement>('#sorting-bin-code')!
   expect(input).toBeTruthy()
   act(() => {

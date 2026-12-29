@@ -34,7 +34,7 @@ export default function PdaSegmentedControl<T extends string>({
     <div
       role="group"
       aria-label={ariaLabel}
-      className={`grid gap-1 rounded-2xl bg-muted/70 p-1 ${className}`.trim()}
+      className={`grid gap-1 rounded-(--radius-group) bg-muted/70 p-1 ${className}`.trim()}
       style={{ gridTemplateColumns: `repeat(${options.length}, minmax(0, 1fr))` }}
     >
       {options.map(opt => {
@@ -47,7 +47,7 @@ export default function PdaSegmentedControl<T extends string>({
             disabled={itemDisabled}
             aria-pressed={active}
             onClick={() => onChange(opt.value)}
-            className={`min-h-11 rounded-xl ${padClass} py-2 text-sm font-semibold transition-all motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50 ${
+            className={`min-h-11 rounded-md ${padClass} py-2 text-sm font-semibold transition-all motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50 ${
               active
                 ? 'bg-card text-primary shadow-xs'
                 : 'text-muted-foreground hover:text-foreground'
