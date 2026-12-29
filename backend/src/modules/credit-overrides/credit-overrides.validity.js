@@ -8,11 +8,14 @@ const { frozenAmountColumns, frozenAmountJoin, viewFrozenAmounts } = require('..
 // Supersession is an append-only fact: even a cancelled/rejected/deleted newer
 // request must not resurrect an older approval. Original documents/engine/audit
 // rows and proof bytes are never rewritten by validity evaluation or reapply.
-const APPROVAL_SELECT = `SELECT c.*,p.sale_order_id AS proof_order_id,p.basis_hash,p.expires_at,
-  (p.expires_at IS NOT NULL AND p.expires_at<=NOW()) AS proof_expired,
+const approvalSelect = fixedTime => `SELECT c.*,p.sale_order_id AS proof_order_id,p.basis_hash,p.expires_at,
+  (p.expires_at IS NOT NULL AND p.expires_at<=${fixedTime ? '?' : 'NOW()'}) AS proof_expired,
   EXISTS(SELECT 1 FROM approval_instances i WHERE i.biz_type='sale_credit_override' AND i.biz_id=c.id AND i.status=2) AS approval_completed,
   (SELECT MAX(n.id) FROM sale_credit_overrides n WHERE n.sale_order_id=c.sale_order_id AND n.id>c.id) AS superseded_by
   FROM sale_credit_overrides c LEFT JOIN sale_credit_approval_proofs p ON p.override_id=c.id`
+
+// 加锁读取始终按当前数据库时间判断，导出快照时点只用于只读展示。
+const APPROVAL_SELECT = approvalSelect(false)
 
 const reasons = {
   SUPERSEDED: '已有更新的申请，原批准不再用于放行',
@@ -66,16 +69,33 @@ async function latestApproved(db, id) {
   return row || null
 }
 
-async function decorate(db, rows) {
+async function decorate(db, rows, validityAt = null) {
   const ids = rows.filter(r=>[2,3].includes(r.status)).map(r=>r.id)
   if (!ids.length) return rows
-  const [meta] = await db.query(`${APPROVAL_SELECT} WHERE c.id IN (?)`,[ids])
+  const params = validityAt == null ? [ids] : [validityAt, ids]
+  const [meta] = await db.query(`${approvalSelect(validityAt != null)} WHERE c.id IN (?)`, params)
   const orderIds = [...new Set(meta.map(r=>Number(r.sale_order_id)))]
   const [orders] = await db.query(`SELECT so.*,c.credit_limit AS current_credit_limit,
     ${frozenAmountColumns('so', { adjustedOnly: true })} FROM sale_orders so ${frozenAmountJoin()}
     LEFT JOIN sale_customers c ON c.id=so.customer_id AND c.deleted_at IS NULL WHERE so.id IN (?)`,[orderIds])
-  const [items] = await db.query('SELECT order_id,id,product_id,warehouse_id,unit,quantity,unit_price FROM sale_order_items WHERE order_id IN (?) ORDER BY order_id,id',[orderIds])
-  const used = await getCustomerCreditUsedForOrders(db,orders)
+  // 待审只需展示订单信息。已过期且未被替代的申请还需判断能否重申，
+  // 只有已批准的申请需要取商品明细核对原始依据。
+  const approvedIds = new Set(rows.filter(r => r.status === 3).map(r => r.id))
+  const proofOrderIds = new Set(), exposureOrderIds = new Set()
+  for (const row of meta) {
+    const id = Number(row.sale_order_id)
+    if (approvedIds.has(Number(row.id))) {
+      proofOrderIds.add(id)
+      exposureOrderIds.add(id)
+    } else if (Number(row.proof_expired) === 1 && !row.superseded_by) {
+      exposureOrderIds.add(id)
+    }
+  }
+  const [items] = proofOrderIds.size ? await db.query(
+    'SELECT order_id,id,product_id,warehouse_id,unit,quantity,unit_price FROM sale_order_items WHERE order_id IN (?) ORDER BY order_id,id',
+    [[...proofOrderIds]],
+  ) : [[]]
+  const used = await getCustomerCreditUsedForOrders(db, orders.filter(o => exposureOrderIds.has(Number(o.id))))
   const byOrder = new Map(orders.map(o=>[Number(o.id),o])), byItems = new Map()
   for (const i of items) { const key=Number(i.order_id);if(!byItems.has(key))byItems.set(key,[]);byItems.get(key).push(i) }
   const byId = new Map(meta.map(r=>[Number(r.id),r]))
@@ -85,7 +105,8 @@ async function decorate(db, rows) {
     if(!r)return row
     const amount=order?(viewFrozenAmounts(order).frozenNetAmount ?? getNetOrderAmount(order.total_amount,order.discount_amount)):0
     const limit=order?.current_credit_limit
-    const { overAmount } = creditBalance(used.get(Number(order?.id)) ?? 0, amount, limit ?? 0)
+    const overAmount = exposureOrderIds.has(Number(order?.id))
+      ? creditBalance(used.get(Number(order.id)) ?? 0, amount, limit ?? 0).overAmount : 0
     const shared={supersededBy:r.superseded_by?Number(r.superseded_by):null,expiresAt:r.expires_at,
       currentOrderAmount:order?amount:null,currentCustomerName:order?.customer_name || null,currentOrderStatus:order?Number(order.status):null}
     if(row.status===2){

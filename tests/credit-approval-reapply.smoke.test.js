@@ -377,3 +377,114 @@ test('授信差一万分之一元仍能申请，不被归零或复用扩大后�
   await ctx.pool.query('UPDATE sale_customers SET credit_limit=NULL WHERE id=?', [customerId])
   assert.equal(await readRisk(), undefined)
 })
+
+const { interleave } = require('./helpers/interleaved-read')
+const creditListRead = /SELECT \* FROM sale_credit_overrides c WHERE .*ORDER BY c\.created_at DESC/
+
+test('待审批列表取到行后申请人撤销，本次行数、任务与权限仍属于同一时点', async () => {
+  const o = await order()
+  const id = await request(o, false)
+  const read = async () => {
+    const r = await ctx.http.get('/api/credit-overrides?status=2&saleOrderId=' + o.id, { token: admin })
+    status(r, 200)
+    return r.data.data
+  }
+  const first = await read()
+  assert.equal(first.list[0].canApprove, true)
+  assert.ok(first.list[0].currentTaskId > 0)
+  const result = await interleave(creditListRead, read,
+    async () => status(await post('/api/credit-overrides/' + id + '/cancel'), 200))
+  assert.equal(result.list.length, 1)
+  assert.equal(result.pagination.total, 1)
+  assert.deepEqual(result, first)
+  const next = await read()
+  assert.equal(next.pagination.total, 0)
+  assert.deepEqual(next.list, [])
+})
+
+test('读取放行详情中途通过审批，不拼接旧申请状态和新审批结果', async () => {
+  const o = await order()
+  const id = await request(o, false)
+  const read = async () => {
+    const r = await ctx.http.get('/api/credit-overrides/' + id, { token: admin })
+    status(r, 200)
+    return r.data.data
+  }
+  const first = await read()
+  assert.equal(first.status, 2)
+  assert.equal(first.approval.status, 1)
+  assert.ok(first.currentTaskId > 0)
+  const result = await interleave(/SELECT \* FROM sale_credit_overrides WHERE id=\? AND deleted_at IS NULL/, read,
+    async () => status(await post('/api/credit-overrides/' + id + '/approve', { expectedTaskId: first.currentTaskId }, admin), 200))
+  assert.equal(result.approval.status, 1)
+  assert.deepEqual(result, first)
+  const next = await read()
+  assert.equal(next.status, 3)
+  assert.equal(next.approval.status, 2)
+  assert.equal(next.canApprove, false)
+  assert.equal(next.approvalValidity, 'valid')
+})
+
+test('放行申请导出跨过500行后撤销末行，即使总数与单号不变也要保留导出开始时的状态', async () => {
+  const o = await order()
+  const created = await post('/api/credit-overrides', { saleOrderId: o.id, reason: '合成导出末行' })
+  status(created, 201)
+  const id = created.data.data.id
+  const draft = await detail(id)
+  const columns = '(override_no,sale_order_id,sale_order_no,customer_id,customer_name,credit_limit,used_credit,this_amount,over_amount,reason,applicant_id,applicant_name,status)'
+  const history = Array.from({ length: 500 }, (_, i) => [ref + '-H' + i, o.id, draft.saleOrderNo, o.body.customerId,
+    o.body.customerName, 1, 0, 2 * o.price, 2 * o.price - 1, '合成分页样本', applicantId, '合成业务员', 5])
+  await ctx.pool.query('INSERT INTO sale_credit_overrides ' + columns + ' VALUES ?', [history])
+  const read = async () => {
+    const file = await ctx.http.get('/api/export/credit-overrides?saleOrderId=' + o.id, { token: admin, expectBinary: true })
+    assert.equal(file.status, 200)
+    const { Workbook } = require('../backend/node_modules/exceljs')
+    const book = new Workbook()
+    await book.xlsx.load(file.data)
+    const sheet = book.worksheets[0]
+    assert.equal(sheet.rowCount, 502)
+    assert.equal(sheet.getCell('A502').value, draft.overrideNo)
+    assert.equal(sheet.getCell('J501').value, '已取消')
+    return sheet.getCell('J502').value
+  }
+  const last = await interleave(creditListRead, read,
+    async () => status(await post('/api/credit-overrides/' + id + '/cancel'), 200))
+  assert.equal(last, '草稿')
+  assert.equal(await read(), '已取消')
+})
+
+test('导出期间跨过审批截止，整份文件按导出开始时的数据库时间判断，下一次按新时间', async () => {
+  const o = await order()
+  const id = await request(o, false)
+  const read = async () => {
+    const file = await ctx.http.get('/api/export/credit-overrides?saleOrderId=' + o.id + '&validityAt=2000-01-01', {
+      token: admin, expectBinary: true,
+    })
+    assert.equal(file.status, 200)
+    const { Workbook } = require('../backend/node_modules/exceljs')
+    const book = new Workbook()
+    await book.xlsx.load(file.data)
+    assert.equal(book.worksheets[0].rowCount, 2)
+    return book.worksheets[0].getCell('J2').value
+  }
+  const expired = async () => {
+    const [[r]] = await ctx.pool.query(
+      'SELECT expires_at<=NOW() expired FROM sale_credit_approval_proofs WHERE override_id=?', [id])
+    return Number(r.expired) === 1
+  }
+  await ctx.pool.query('UPDATE sale_credit_approval_proofs SET expires_at=DATE_ADD(NOW(), INTERVAL 3 SECOND) WHERE override_id=?', [id])
+  const before = await interleave(creditListRead, read, async () => {
+    assert.equal(await expired(), false, '导出读取第一批时尚未过期')
+    const deadline = Date.now() + 6000
+    while (!await expired()) {
+      assert.ok(Date.now() < deadline, '未等到数据库截止时间')
+      await new Promise(resolve => setTimeout(resolve, 80))
+    }
+  })
+  assert.equal(before, '待审批')
+  assert.equal(await read(), '已过期')
+  const r = await ctx.http.get('/api/credit-overrides/' + id + '?validityAt=2000-01-01', { token: admin })
+  status(r, 200)
+  assert.equal(r.data.data.canApprove, false)
+  assert.equal(r.data.data.requestValidity, 'expired')
+})

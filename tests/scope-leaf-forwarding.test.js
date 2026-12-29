@@ -10,6 +10,35 @@ function load(relative, deps, transform = source => source) {
   vm.runInNewContext(transform(fs.readFileSync(filename, 'utf8')), { module, require: name => Object.hasOwn(deps, name) ? deps[name] : {} }, { filename })
   return module.exports
 }
+function creditExportFixture(capture) {
+  const rows = require('../backend/src/utils/exportRows')
+  const pool = { async query(sql) {
+    assert.equal(sql, 'SELECT NOW() AS validityAt')
+    return [[{validityAt: '2026-12-31 23:59:59'}]]
+  } }
+  const snapshot = require('./helpers/readSnapshotFixture').attachReadSnapshot(pool)
+  const findAll = async (query, conn) => {
+    snapshot.assertConnection(conn)
+    capture(query)
+    return { list: [], pagination: { total: 0 } }
+  }
+  return {
+    snapshot,
+    deps: {
+      '../../config/db': { pool },
+      '../../utils/exportRows': {
+        ...rows,
+        collectSnapshotExportRows(db, method, query) {
+          assert.equal(db, pool)
+          assert.equal(method, findAll)
+          return rows.collectSnapshotExportRows(db, method, query)
+        },
+      },
+      '../credit-overrides/credit-overrides.service': { findAll },
+    },
+  }
+}
+
 test('信用导出从当前req.user传scope覆盖伪造query；集合继续传列表服务', async () => {
   for (const scope of [[8], [], null]) {
     let actual
@@ -20,14 +49,17 @@ test('信用导出从当前req.user传scope覆盖伪造query；集合继续传�
     })
     await controller.exportCreditOverrides({ query: { keyword: 'SYNTHETIC', scopeWarehouseIds: [9] }, user: { warehouseIds: scope } }, {}, e => { throw e })
     assert.equal(actual.scopeWarehouseIds, scope); assert.equal(actual.keyword, 'SYNTHETIC')
-    const findAll = () => {}, calls = []
+    const calls = []
+    const credit = creditExportFixture(query => calls.push(query))
     const service = load('modules/export/export.service.js', {
-      '../../utils/exportRows': { async collectExportRows(method, query) { assert.equal(method, findAll); calls.push(query); return { list: [] } }, assertExportLimit() {} },
-      '../credit-overrides/credit-overrides.service': { findAll },
+      ...credit.deps,
       './export.format': require('../backend/src/modules/export/export.format'),
       '../../utils/backendTime': { beijingTodayYmd: () => '2026-10-13' },
     })
-    await service.getCreditOverridesExportPayload({ ...actual, saleOrderId: 21 })
+    await service.getCreditOverridesExportPayload({ ...actual, saleOrderId: 21, validityAt: '2000-01-01' })
+    credit.snapshot.assertRead()
+    assert.equal(calls.length, 1)
+    assert.equal(calls[0].validityAt, '2026-12-31 23:59:59')
     assert.equal(calls[0].scopeWarehouseIds, scope); assert.equal(calls[0].saleOrderId, 21)
   }
 })
@@ -53,15 +85,17 @@ test('反向验证：删实际信用导出或塑料盒scope参数，既定透传
     // Restrict mutation to the named entry; other exports are never executed.
     const marker = kind === 'export' ? 'async function getCreditOverridesExportPayload' : 'async function findMovements'
     const pos = source.indexOf(marker), target = source.indexOf(line, pos); assert.ok(target > pos)
+    const credit = creditExportFixture(query => { actual = query.scopeWarehouseIds })
     const mutant = load(relative, {
-      '../../utils/exportRows': { async collectExportRows(_method, query) { actual = query.scopeWarehouseIds; return { list: [] } }, assertExportLimit() {} },
       './export.format': require('../backend/src/modules/export/export.format'),
       '../../utils/backendTime': { beijingTodayYmd: () => '2026-10-13' },
       '../../config/db': { pool: { async query() { return [[{ id: 11, warehouse_id: 8, barcode: 'B-SYNTHETIC' }]] } } },
       '../../utils/warehouseScope': { assertInScope() {} },
       '../inventory/inventory.service': { async getContainerLogs(_id, value) { actual = value; return [] } },
+      ...(kind === 'export' ? credit.deps : {}),
     }, text => text.slice(0, target) + text.slice(target).replace(line, kind === 'export' ? '' : '.getContainerLogs(id)'))
     if (kind === 'export') await mutant.getCreditOverridesExportPayload({ scopeWarehouseIds: scope }); else await mutant.findMovements(11, scope)
+    if (kind === 'export') credit.snapshot.assertRead()
     assert.throws(() => assert.equal(actual, scope), e => e.code === 'ERR_ASSERTION')
   }
 })

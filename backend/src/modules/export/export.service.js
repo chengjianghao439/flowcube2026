@@ -773,13 +773,17 @@ async function getFinanceTransactionsExportPayload(query = {}) {
 
 /** 授信预警申请 */
 async function getCreditOverridesExportPayload(query = {}) {
-  const { list } = await collectExportRows(creditOverridesService.findAll, {
+  const filters = {
     scopeWarehouseIds: query.scopeWarehouseIds ?? null,
     status: query.status || '',
     keyword: query.keyword || '',
     saleOrderId: query.saleOrderId || '',
     startDate: query.startDate || '',
     endDate: query.endDate || '',
+  }
+  const { list } = await collectSnapshotExportRows(pool, creditOverridesService.findAll, async conn => {
+    const [[{ validityAt }]] = await conn.query('SELECT NOW() AS validityAt')
+    return { ...filters, validityAt }
   })
   const rows = list.map(c => ({
     override_no: c.overrideNo,

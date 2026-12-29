@@ -1,5 +1,6 @@
 const { creditBalance, creditSnapshotAmount } = require('../../utils/creditAmounts')
 const { pool } = require('../../config/db')
+const { withReadSnapshot } = require('../../utils/readSnapshot')
 const AppError = require('../../utils/AppError')
 const { generateDailyCode } = require('../../utils/codeGenerator')
 const { getSaleCreditExposure } = require('../../utils/creditExposure')
@@ -160,7 +161,7 @@ async function assertOwner(row, operator) {
   if (Number(row.applicant_id) !== Number(operator?.userId ?? operator?.operatorId)) throw new AppError('只能操作本人发起的放行申请', 403)
 }
 
-async function findAll({ page = 1, pageSize = 20, status = '', keyword = '', saleOrderId = '', startDate = '', endDate = '', scopeWarehouseIds = null, actorId = null } = {}) {
+async function findAll({ page = 1, pageSize = 20, status = '', keyword = '', saleOrderId = '', startDate = '', endDate = '', scopeWarehouseIds = null, actorId = null, validityAt = null } = {}, conn = pool) {
   const { page: p, pageSize: ps, offset } = normalizePagination({ page, pageSize })
   const conds = ['c.deleted_at IS NULL']
   const params = []
@@ -173,21 +174,27 @@ async function findAll({ page = 1, pageSize = 20, status = '', keyword = '', sal
   const scope = saleDocumentScopeFilter(scopeWarehouseIds, 'c.sale_order_id')
   params.push(...scope.params)
   const where = `WHERE ${conds.join(' AND ')}${scope.sql}`
-  const [rows] = await pool.query(
-    `SELECT * FROM sale_credit_overrides c ${where} ORDER BY c.created_at DESC, c.id DESC LIMIT ? OFFSET ?`,
-    [...params, ps, offset],
-  )
-  const [[{ total }]] = await pool.query(`SELECT COUNT(*) AS total FROM sale_credit_overrides c ${where}`, params)
-  return { list: await validity.decorate(pool,await actions.decorate(pool, rows.map(fmt), actorId)), pagination: { page: p, pageSize: ps, total } }
+  const read = async db => {
+    const [rows] = await db.query(
+      `SELECT * FROM sale_credit_overrides c ${where} ORDER BY c.created_at DESC, c.id DESC LIMIT ? OFFSET ?`,
+      [...params, ps, offset],
+    )
+    const [[{ total }]] = await db.query(`SELECT COUNT(*) AS total FROM sale_credit_overrides c ${where}`, params)
+    const withActions = await actions.decorate(db, rows.map(fmt), actorId)
+    const list = await validity.decorate(db, withActions, conn === pool ? null : validityAt)
+    return { list, pagination: { page: p, pageSize: ps, total } }
+  }
+  // 导出传入已开启的快照连接，整份文件共用一个读取时点。
+  return conn === pool ? withReadSnapshot(pool, read) : read(conn)
 }
 
 async function findById(id, scopeWarehouseIds = null, actorId = null) {
-  const [[row]] = await pool.query('SELECT * FROM sale_credit_overrides WHERE id=? AND deleted_at IS NULL', [Number(id)])
-  if (!row) throw new AppError('放行申请单不存在', 404)
-  await assertSaleDocumentInScope(pool, scopeWarehouseIds, row.sale_order_id, { entityName: '放行申请单' })
-  const [detail] = await validity.decorate(pool,await actions.decorate(pool, [fmt(row)], actorId))
-  const conn = await pool.getConnection()
-  try {
+  return withReadSnapshot(pool, async conn => {
+    const [[row]] = await conn.query('SELECT * FROM sale_credit_overrides WHERE id=? AND deleted_at IS NULL', [Number(id)])
+    if (!row) throw new AppError('放行申请单不存在', 404)
+    await assertSaleDocumentInScope(conn, scopeWarehouseIds, row.sale_order_id, { entityName: '放行申请单' })
+    const withActions = await actions.decorate(conn, [fmt(row)], actorId)
+    const [detail] = await validity.decorate(conn, withActions)
     const got = await approvalEngine.getLatestInstanceByBiz(conn, { bizType: 'sale_credit_override', bizId: Number(id) })
     if (got) {
       detail.approval = {
@@ -205,8 +212,8 @@ async function findById(id, scopeWarehouseIds = null, actorId = null) {
         })),
       }
     }
-  } finally { conn.release() }
-  return detail
+    return detail
+  })
 }
 
 /** 供 sale.service 占库放行判断：已批准申请的客户、额度和金额快照仍覆盖当前超额敞口。 */

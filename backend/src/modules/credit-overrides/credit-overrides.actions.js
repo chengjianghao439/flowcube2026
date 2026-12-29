@@ -81,14 +81,15 @@ async function decorate(db, rows, userId) {
   const actor = await policy.loadActor(db, userId)
   const {saleDocumentScopeFilter} = require('../../utils/saleDocumentScope')
   const scope = saleDocumentScopeFilter(actor.warehouseIds,'c.sale_order_id')
-  const [tasks] = await db.query(`SELECT i.biz_id,t.id AS task_id
+  const pendingIds = rows.filter(row => row.status === 2).map(row => row.id)
+  const [tasks] = pendingIds.length ? await db.query(`SELECT i.biz_id,t.id AS task_id
     FROM approval_instances i JOIN sale_credit_overrides c ON c.id=i.biz_id AND c.status=2 AND c.deleted_at IS NULL
     JOIN sale_credit_approval_proofs p ON p.override_id=c.id AND p.sale_order_id=c.sale_order_id AND (p.expires_at IS NULL OR p.expires_at>NOW())
     JOIN sale_orders so ON so.id=c.sale_order_id AND so.deleted_at IS NULL AND so.status IN (1,2,3,6)
     JOIN approval_instance_tasks t ON t.instance_id=i.id AND t.step_order=i.current_step AND t.status=1
     JOIN approval_instance_task_approvers a ON a.task_id=t.id AND a.user_id=?
     WHERE i.biz_type='sale_credit_override' AND i.status=1 AND i.biz_id IN (?)
-      AND NOT EXISTS (SELECT 1 FROM sale_credit_overrides newer WHERE newer.sale_order_id=c.sale_order_id AND newer.id>c.id)${scope.sql}`, [actor.userId, rows.map(r => r.id),...scope.params])
+      AND NOT EXISTS (SELECT 1 FROM sale_credit_overrides newer WHERE newer.sale_order_id=c.sale_order_id AND newer.id>c.id)${scope.sql}`, [actor.userId, pendingIds, ...scope.params]) : [[]]
   const byId = new Map(tasks.map(t => [Number(t.biz_id), Number(t.task_id)]))
   return rows.map(row => ({ ...row, currentTaskId: byId.get(row.id) || null,
     canApprove: row.status === 2 && byId.has(row.id) && policy.canAct(actor, row.applicantId),

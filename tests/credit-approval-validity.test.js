@@ -270,3 +270,44 @@ test('较大用信金额须能按万分之一往返，不能把不可表示的�
   assert.throws(() => creditSnapshotAmount('1000000000000'), { code: 'CREDIT_AMOUNT_OUT_OF_RANGE' })
   assert.equal(creditSnapshotAmount('999999999999.9999'), 999999999999.9999)
 })
+
+for (const [expired, superseded, queries] of [[false,false,2], [true,false,3], [true,true,2]]) {
+  test('待审页只读取必要的额度与明细，过期=' + expired + '，被替代=' + superseded, async () => {
+    const rows = Array.from({length:100}, (_,i)=>({id:i+1,status:2,canApprove:true,currentTaskId:1000+i}))
+    const meta = rows.map(r=>({...r,sale_order_id:r.id,proof_expired:Number(expired),superseded_by:superseded?r.id+100:null}))
+    const orders = rows.map(r=>({id:r.id,status:1,customer_id:7,total_amount:20,discount_amount:0,current_credit_limit:1}))
+    const calls = []
+    const db = { async query(sql) {
+      calls.push(sql)
+      if (sql.includes('FROM sale_credit_overrides')) return [meta]
+      if (sql.includes('SELECT so.*')) return [orders]
+      if (sql.includes('credit_parts GROUP BY')) return [[]]
+      assert.fail('待审页面不使用批准依据，不能多取商品行')
+    } }
+    const list = await validity.decorate(db, rows)
+    assert.equal(calls.length, queries)
+    assert.equal(list.length, 100)
+    for (const r of list) {
+      assert.equal(r.currentOrderAmount, 20)
+      assert.equal(r.currentOrderStatus, 1)
+      assert.equal(r.canApprove, !expired && !superseded)
+      assert.equal(r.canReapply, expired && !superseded)
+    }
+  })
+}
+
+test('同页已批准和未到期申请只为已批准的销售单取商品行和用信', async () => {
+  const orders = [11,12].map(id => ({id,customer_id:id+10,warehouse_id:1,total_amount:20,discount_amount:0,status:1,current_credit_limit:1}))
+  const items = [{id:1,order_id:11,product_id:9,unit:'个',quantity:'2.00',unit_price:'10.0000',warehouse_id:1}]
+  const meta = [{...approved,customer_id:21,basis_hash:policy.hashOrderBasis(orders[0],items)}, {id:2,status:2,sale_order_id:12}]
+  const db = { async query(sql, params) {
+    if (sql.includes('FROM sale_credit_overrides')) return [meta]
+    if (sql.includes('SELECT so.*')) { assert.deepEqual(params, [[11,12]]); return [orders] }
+    if (sql.includes('credit_parts GROUP BY')) { assert.deepEqual(params, [[21],[21],[21]]); return [[]] }
+    if (sql.includes('FROM sale_order_items')) { assert.deepEqual(params, [[11]]); return [items] }
+    assert.fail('未知的补充读取')
+  } }
+  const list = await validity.decorate(db, meta.map(r=>({id:r.id,status:r.status})))
+  assert.equal(list[0].approvalValidity, 'valid')
+  assert.equal(list[1].requestValidity, 'pending')
+})

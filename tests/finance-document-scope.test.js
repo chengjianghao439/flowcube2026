@@ -31,6 +31,8 @@ function fixture({ lines = [1, 2], header = 1, replay = false, status = 1, missi
   const db = {
     async beginTransaction() { events.push('begin') }, async commit() { events.push('commit') }, async rollback() { events.push('rollback') }, release() { events.push('release') },
     async query(sql, params = []) {
+      if (sql === 'SET TRANSACTION ISOLATION LEVEL REPEATABLE READ') { events.push('repeatable'); return [] }
+      if (sql === 'START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY') { events.push('snapshot'); return [] }
       queries.push({ sql, params: copy(params) })
       if (/COUNT\(\*\)/.test(sql)) return [[{ total: 1 }]]
       // 销售单仅是范围子查询时，主表仍返回申请快照。
@@ -76,6 +78,7 @@ function fixture({ lines = [1, 2], header = 1, replay = false, status = 1, missi
   const creditPolicy = { ...require('../backend/src/modules/credit-overrides/credit-overrides.policy'),async orderBasis(){return 'synthetic-basis'},async loadActor(){return {...actor,warehouseIds:null,permissions:[],allowSelfApprove:false}} }
   const creditActions = load('modules/credit-overrides/credit-overrides.actions.js',{'../../config/db':{pool},'../../utils/AppError':AppError,'../../engine/approvalEngine':{},'../../utils/saleDocumentScope':saleScope,'../../utils/operationRequest':{},'./credit-overrides.policy':creditPolicy})
   const creditSvc = load('modules/credit-overrides/credit-overrides.service.js', {
+    '../../utils/readSnapshot': require('../backend/src/utils/readSnapshot'),
     '../../config/db': { pool }, '../../utils/AppError': AppError, '../../utils/codeGenerator': { async generateDailyCode() { events.push('number'); return 'CO31' } },
     '../../utils/creditExposure': { async getSaleCreditExposure(_conn, _customerId, _orderId, thisAmount) { return { used: 0, thisAmount } } }, '../sale/sale.contracts': { getNetOrderAmount: (total, discount) => total - discount, isApprovedOverrideApplicable: () => true },
     '../../constants/documentStatusRules': rules, '../../utils/statusTransition': statusTransition,
@@ -272,4 +275,27 @@ test('既有credit submit/cancel本人门、自批门未被scope修复替代', a
     await assert.rejects(action === 'reject' ? f.creditSvc.reject(31, { reason: '合成驳回' }, actor) : f.creditSvc.approve(31, actor), e => e.statusCode === 403)
     noBusinessWrite(f)
   }
+})
+
+test('放行申请详情、仓库校验和实例共用只读连接，拒绝时回滚且不查审批', async () => {
+  for (const allowed of [true, false]) {
+    const f = fixture()
+    f.pool.query = () => assert.fail('详情不能绕过只读快照')
+    const read = () => f.creditSvc.findById(31, allowed ? [1,2] : [1])
+    if (allowed) assert.equal((await read()).id, 31)
+    else await assert.rejects(read, denied)
+    assert.deepEqual(f.events, ['repeatable','snapshot', ...(allowed ? ['approval-read','commit'] : ['rollback']), 'release'])
+  }
+})
+
+test('放行列表同一快照读取分页，纯草稿仍核经办人权限，不读取审批任务', async () => {
+  const f = fixture()
+  f.pool.query = () => assert.fail('列表不能绕过只读快照')
+  const r = await f.creditSvc.findAll({ scopeWarehouseIds:[1,2], actorId: actor.userId })
+  assert.equal(r.list[0].canManage, false)
+  assert.equal(r.list[0].isSelfApproval, true)
+  assert.equal(r.list[0].canApprove, false)
+  assert.equal(r.list[0].currentTaskId, null)
+  assert.deepEqual(f.events, ['repeatable','snapshot','commit','release'])
+  assert.ok(!f.queries.some(q => q.sql.includes('approval_instance_tasks')))
 })
