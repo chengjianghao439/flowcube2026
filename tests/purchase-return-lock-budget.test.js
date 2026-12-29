@@ -397,6 +397,7 @@ function fixture({ verified = true, photographed = true, waitBudget = false, leg
     '../../engine/reservationEngine': { reserve: async actual => { assert.equal(actual, conn); events.push('reserve') }, releaseByRef: async actual => { assert.equal(actual, conn); events.push('release') } },
   })
   const ship = load('modules/warehouse-tasks/warehouse-tasks.ship.js', {
+    './warehouse-tasks.shipment-picks': require('../backend/src/modules/warehouse-tasks/warehouse-tasks.shipment-picks'),
     '../disposal/disposal.handling.target-guards': {}, // purchase_return has no SO/link; H3 exercised separately
     '../sale/sale.credit': { assertCreditWithinLimit: async () => null },
     '../logistics/logistics.direct-closure': { assertTaskDirectWaybillClosure: async () => ({ ready: true }) },
@@ -407,7 +408,7 @@ function fixture({ verified = true, photographed = true, waitBudget = false, leg
     '../../engine/inventoryEngine': { MOVE_TYPE: {}, moveStock: async (actual, item) => { assert.equal(actual, conn); events.push('inventory'); moves.push(item) } },
     '../../engine/containerEngine': { unlockContainersByTask: async () => {} }, '../../utils/statusTransition': transition, '../../utils/creditExposure': {}, '../credit-overrides/credit-overrides.service': { hasApprovedOverride: async () => { throw Error('purchase return must not request sale credit approval') } }, '../../constants/warehouseTaskStatus': warehouseStatus,
     './warehouse-task-events.service': { WT_EVENT: {}, record: async () => {} }, '../../utils/operationRequest': request, '../sale/sale.contracts': {},
-    './warehouse-tasks.helpers': { ...require('./helpers/offlineWarehouseChecks'), assertTaskPickScanClosure: async () => {}, logSideEffectFailure: () => {} }, './warehouse-tasks.query': {},
+    './warehouse-tasks.helpers': { ...require('./helpers/offlineWarehouseChecks'), assertTaskPickScanClosure: async () => [61,62].map(cid => ({ cid, item_id:41, product_id:3, barcode:'I'+cid, qty:1 })), logSideEffectFailure: () => {} }, './warehouse-tasks.query': {},
     '../returns/returns.purchase-lock': locks, '../returns/returns.shipment-command': shipment,
   })
   const sources = load('modules/inbound-tasks/inbound-purchase-source.js', { '../../utils/AppError': AppError, '../../utils/warehouseScope': scope })

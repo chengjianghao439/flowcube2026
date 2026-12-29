@@ -184,6 +184,7 @@
 ## 2026-12-08 推荐库位整零搭配、彻底移除大箱散拣与一大箱拆多小箱（`codex/fix-pda-webview-color-mix-fallback`）
 
 - **彻底移除拣货环节大箱散拣**：`pick-strategies.js` 与 `scan-logs.service.js` 在全部非返货拣货场景（销售出库 `sale_out` 与采购退货 `purchase_return`）下均严格禁止普通大箱（`container_type = 1`）部分拣货（`qty < remaining_qty` 一律 `400 WHOLE_CASE_PARTIAL_PICK_FORBIDDEN`），仅允许整箱拿走（`qty === remaining_qty`）或塑料盒（`container_type = 2`）拆零取货；PDA 拣货页（`pda/task.tsx`、`pda/picking-sku.tsx`）扫码前同步拦截超大普通箱，不再提交非法散拣请求。
+- **任务出库的箱号与单价**。销售、套件、关联处置、采购退货和返货出库用任务明细编号匹配 PICK。扫码记录指向实际拿走的库存条码或从散件盒取出的独立取货码。出库前逐行核满数量，锁定实物后再核每个条码和数量。多行同品的价格跟随扫码对应的原行，禁止按入库顺序重新分配单价。例如两箱分别退 2 件 × 11 元和 1 件 × 7 元，扫码顺序与入库顺序相反也须保留各自的箱号和价格。返货仍另查预锁整批、逐箱核验及留证照片。
 - **推荐库位整箱优先凑整 + 零头配塑料盒**：新增 `backend/src/modules/warehouse-tasks/pick-suggestions.js`，在 `getPickSuggestions`、`getPickRoute` 与 `getMySkuPickDetail` 中统一按「普通箱余量 ≤ 待拣量由大到小凑整（同余量按库位与 FIFO）→ 零头优先匹配塑料盒（单盒够取优先）」规划组合并返回 `recommended` / `suggestedPickQty` 与 `pickPlanSummary`；余量大于待拣量的超大普通箱不再混入可扫推荐，存在未凑齐零头缺口时直接展示拆箱/补塑料盒快捷引导。
 - **拆箱支持一大箱拆多个小/中箱（I → 多 I，不依赖塑料盒）**：`containerEngine.js` 新增 `splitContainerToCases`、`inventory.split.js` 新增 `splitContainerToCasesOp` 与接口 `POST /api/inventory/containers/:id/split-cases`，支持等量（如 100 拆 4×25）或逐箱清单拆分生成多个普通整件 `I` 码（支持全量拆完清空原箱或保留余量，同事务锁序 `lockStockDimension → 容器 FOR UPDATE`、幂等回执与批量打标）；PDA `/pda/plastic-box` 新增「整件拆成多小箱」入口，`/pda/split` 支持在「拆出散件盒」与「拆成多个小箱」间切换。回归接入 `npm run test:inventory-lock-order`（`tests/pick-suggestions-and-no-whole-case-partial.test.js`）。
 

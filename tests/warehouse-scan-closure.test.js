@@ -60,6 +60,11 @@ function makeConn({ items = [], pickAgg = [], checkAgg = [], locked = [], picked
         return [sql.includes('scan_purpose=2') ? checkAgg : pickAgg]
       }
       if (sql.includes('DISTINCT container_id')) return [picked]
+      if (sql.includes('container_id AS cid, item_id, product_id, barcode, qty')) {
+        assert.match(sql, /WHERE task_id=\? AND COALESCE\(scan_purpose,1\)=1/)
+        assert.match(sql, /ORDER BY id/)
+        return [picked]
+      }
       if (sql.includes('locked_by_task_id')) return [locked]
       throw new Error(`出库闭环发出了未预期的查询：${sql.slice(0, 70)}`)
     },
@@ -173,4 +178,40 @@ test('锁定容器的容器没有拣货扫码时拒绝（数量相同但成员�
     picked: [{ cid: 11 }],   // 扫码的是另一个容器
   })
   await expectReject(() => assertTaskPickScanClosure(conn, 1), '存在未经拣货扫码的锁定库存条码')
+})
+
+test('出库复用拣货闭合查询，保留每个拣货条码和原明细', async () => {
+  const picked = [{ cid: 71, item_id: 6, product_id: 9, barcode: 'B71', qty: '5.00' }]
+  const { conn, calls } = makeConn({ items: pickedItems(6), pickAgg: [{ item_id:6, sq:5 }], locked:[{id:71}], picked })
+  assert.deepEqual(await assertTaskPickScanClosure(conn, 1, { shipment:true }), picked)
+  assert.deepEqual(calls, { items:1, scanAgg:1 })
+})
+
+test('同品按明细归箱，允许一箱多次取货，逐箱保留价格和百分位数量', () => {
+  const { planTaskDeductions } = require('../backend/src/modules/warehouse-tasks/warehouse-tasks.shipment-picks')
+  const items = [
+    { taskItemId:1, productId:9, quantity:0.3, unitPrice:6 },
+    { taskItemId:2, productId:4, quantity:1, unitPrice:3 },
+    { taskItemId:3, productId:9, quantity:0.2, unitPrice:7 },
+  ]
+  const scans = [
+    { cid:4, item_id:1, product_id:9, barcode:'B', qty:'0.10' },
+    { cid:3, item_id:2, product_id:4, barcode:'A', qty:'1.00' },
+    { cid:4, item_id:3, product_id:9, barcode:'B', qty:'0.20' },
+    { cid:4, item_id:1, product_id:9, barcode:'B', qty:'0.20' },
+  ]
+  const groups = planTaskDeductions(items, scans)
+  assert.deepEqual(groups.map(g => [g.productId, g.quantity]), [[4,1],[9,0.5]])
+  const box = groups[1].pickedContainers.get(4)
+  assert.equal(box.units, 50)
+  assert.deepEqual([...box.lines.values()], [{units:30,unitPrice:6},{units:20,unitPrice:7}])
+  for (const bad of [{item_id:99},{product_id:4},{qty:0},{qty:-0.1},{qty:0.01},{qty:0.1001},{barcode:'b'},{cid:null},{barcode:''}]) {
+    assert.throws(() => planTaskDeductions(items, [{ ...scans[0], ...bad }, ...scans.slice(1)]),
+      { statusCode:409, code:'SHIP_PICK_EVIDENCE_MISMATCH' })
+  }
+  for (const [rows, picks] of [[[],[]],[items,[]],[items,null],[items,scans.slice(1)],[items.slice(1),scans],
+    [[...items,items[0]],scans],[items,[...scans,{...scans[0],qty:0.1}]],
+    [items,scans.map(r => ({...r,cid:4,barcode:'B'}))]]) {
+    assert.throws(() => planTaskDeductions(rows, picks), { statusCode:409, code:'SHIP_PICK_EVIDENCE_MISMATCH' })
+  }
 })

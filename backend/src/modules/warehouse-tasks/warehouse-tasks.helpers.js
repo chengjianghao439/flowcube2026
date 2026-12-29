@@ -50,7 +50,7 @@ async function optionalTaskDetailQuery(metricName, promise, fallback) {
 /**
  * 拣货闭环：已拣满 + 扫码合计与 picked_qty 一致 + 锁定容器集合与拣货扫码容器一致
  */
-async function assertTaskPickScanClosure(conn, taskId) {
+async function assertTaskPickScanClosure(conn, taskId, { shipment = false } = {}) {
   const [items] = await conn.query(
     'SELECT id, required_qty, picked_qty FROM warehouse_task_items WHERE task_id=?',
     [taskId],
@@ -77,7 +77,10 @@ async function assertTaskPickScanClosure(conn, taskId) {
     [taskId],
   )
   const [pickedContainers] = await conn.query(
-    `SELECT DISTINCT container_id AS cid FROM scan_logs
+    shipment
+      ? `SELECT container_id AS cid, item_id, product_id, barcode, qty FROM scan_logs
+          WHERE task_id=? AND COALESCE(scan_purpose,1)=1 ORDER BY id`
+      : `SELECT DISTINCT container_id AS cid FROM scan_logs
      WHERE task_id=? AND COALESCE(scan_purpose,1)=1`,
     [taskId],
   )
@@ -92,6 +95,7 @@ async function assertTaskPickScanClosure(conn, taskId) {
   for (const id of pickIds) {
     if (!lockedIds.has(id)) throw new AppError('拣货扫码的库存条码必须全部锁定于本任务', 400)
   }
+  if (shipment) return pickedContainers
 }
 
 /**

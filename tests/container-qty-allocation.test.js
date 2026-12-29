@@ -199,3 +199,26 @@ test('任务锁定出库的末批数量必须准确，部分扣减仍保留原�
     await assert.rejects(run(failAt), { statusCode: 409, code: 'INVENTORY_MOVEMENT_MISMATCH' })
   }
 })
+
+test('任务出库按锁后的箱号、条码和逐箱数量复核，在写入前拒绝缺箱、多箱、串码和量差', async () => {
+  const check = async (entries, qty = 0.3) => {
+    const f = fixture([0.1, 0.2])
+    await assert.rejects(module_.exports.deductFromTaskLockedContainers(f.conn, {
+      productId: 7, warehouseId: 1, taskId: 3, qty, pickedContainers: new Map(entries),
+    }), { statusCode: 409, code: 'SHIP_PICK_EVIDENCE_MISMATCH' })
+    assert.deepEqual(f.writes, [])
+  }
+  const a = [1, { barcode: 'B1', units: 10 }], b = [2, { barcode: 'B2', units: 20 }]
+  await check([])
+  await check([a])
+  await check([a, b, [3, { barcode: 'B3', units: 5 }]])
+  await check([a, [3, b[1]]])
+  await check([a, [2, { barcode: 'b2', units: 20 }]])
+  await check([[1, { barcode: 'B1', units: 20 }], [2, { barcode: 'B2', units: 10 }]])
+  await check([a,b], 0.2)
+  const ok = fixture([0.1, 0.2])
+  await module_.exports.deductFromTaskLockedContainers(ok.conn, {
+    productId: 7, warehouseId: 1, taskId: 3, qty: 0.1 + 0.2, pickedContainers: new Map([b, a]),
+  })
+  assert.deepEqual(ok.writes.map(row => row.id), [1,2])
+})

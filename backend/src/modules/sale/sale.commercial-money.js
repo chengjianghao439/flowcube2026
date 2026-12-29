@@ -80,7 +80,7 @@ async function prepareShipment(conn, task, sale) {
     cumulative+=money.reduce((n,m)=>n+cash.storedCashCents(m.projection.grossAmount),0n)
     assertLegacyCut(basis,cash.cashText(cumulative))
   }
-  return { money,basis, items:wti.map(i => ({ productId:Number(i.product_id),productName:i.product_name,quantity:Number(i.picked_qty),unitPrice:prices.get(Number(i.product_id)) })) }
+  return { money,basis, items:wti.map(i => ({ taskItemId:Number(i.id),productId:Number(i.product_id),productName:i.product_name,quantity:Number(i.picked_qty),unitPrice:prices.get(Number(i.product_id)) })) }
 }
 async function confirmShipment(conn, prepared) {
   const rows = prepared.money.flatMap(m => m.group.components.map((c,n) => [m.dispatchId,c.id,m.group.kind==='kit'?roundQty(c.baseQty*m.quantity):m.quantity,m.projection.components[n].amount]))

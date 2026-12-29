@@ -692,3 +692,70 @@ test('采购冻结依据不完整时拒绝新增退货和退款，不改变在�
     }
   })
 })
+
+test('出库按明细的扫码容器计价，每箱凭据对不上不能扣库存', async t => {
+  const prepare = async split => {
+    const purchase = await ctx.purchase({ quantity: 3, packages: [2,1] })
+    const { product, containers } = purchase
+    const [older, newer] = containers
+    const common = { productId: product.id, productCode: product.code, productName: product.name, unit: product.unit }
+    const pr = await ctx.returnPurchase(purchase, 3, split ? {
+      purchaseOrderId: undefined, purchaseOrderNo: undefined,
+      items: [{ ...common, quantity: 1, unitPrice: 7 }, { ...common, quantity: 2, unitPrice: 11 }],
+    } : {})
+    await ctx.ok('POST', '/returns/purchase/' + pr.id + '/confirm', {}, { user: 'approver' })
+    const taskId = Number((await ctx.one("SELECT id FROM warehouse_tasks WHERE task_type='purchase_return' AND return_id=?", [pr.id])).id)
+    const rows = await ctx.rows('SELECT id, required_qty FROM warehouse_task_items WHERE task_id=? ORDER BY id', [taskId])
+    assert.deepEqual(rows.map(r => Number(r.required_qty)), split ? [1,2] : [3])
+    for (const [box, qty] of [[newer,1],[older,2]]) {
+      await ctx.ok('POST', '/scan-logs', { taskId, itemId: Number(rows[split ? qty - 1 : 0].id), containerId: box.containerId,
+        barcode: box.containerCode, productId: product.id, qty, scanMode: '整件' }, { user: 'operator' })
+    }
+    await ctx.ok('PUT', '/warehouse-tasks/' + taskId + '/ready', {}, { user: 'operator' })
+    for (const [i, box] of containers.entries()) {
+      const result = await ctx.ok('POST', '/warehouse-tasks/' + taskId + '/verify-return-barcode', { barcode: box.containerCode }, { user: 'operator' })
+      assert.equal(result.allVerified, i === containers.length - 1)
+    }
+    await ctx.uploadShipPhoto(taskId)
+    const logs = async () => (await ctx.rows(`SELECT container_id,quantity,unit_price,before_qty,after_qty FROM inventory_logs
+      WHERE ref_type='warehouse_task' AND ref_id=? AND type=2 ORDER BY id`, [taskId]))
+      .map(row => [Number(row.container_id),Number(row.quantity),Number(row.unit_price),Number(row.before_qty),Number(row.after_qty)])
+    return { purchase, older, newer, pr, taskId, logs }
+  }
+  await t.test('同商品双行倒序拣货，箱号、原行价格与对应实扣量不串行', async () => {
+    const { purchase, older, newer, pr, taskId, logs } = await prepare(true)
+    await ctx.finishShip(taskId)
+    const moved = await logs()
+    console.log('同品多行逐箱流水', { older: older.containerId, newer: newer.containerId, moved })
+    assert.deepEqual(moved, [[Number(older.containerId),2,11,3,1],[Number(newer.containerId),1,7,1,0]])
+    const head = await ctx.one('SELECT status,total_amount FROM purchase_returns WHERE id=?', [pr.id])
+    assert.deepEqual([Number(head.status),Number(head.total_amount)], [3,29])
+    assert.equal(await ctx.stock(purchase.product.id), 0)
+  })
+  await t.test('锁箱集合、商品及总量均相同，每箱数量被互换时不允许出库，修正后原键可用', async () => {
+    const { purchase, older, newer, pr, taskId, logs } = await prepare(false)
+    const path = '/warehouse-tasks/' + taskId + '/ship', key = randomUUID()
+    const state = async () => ({
+      stock: await ctx.stock(purchase.product.id), logs: await logs(),
+      task: await ctx.one('SELECT status FROM warehouse_tasks WHERE id=?', [taskId]),
+      head: await ctx.one('SELECT status FROM purchase_returns WHERE id=?', [pr.id]),
+      payment: await ctx.one('SELECT * FROM payment_records WHERE id=?', [purchase.apId]),
+      boxes: await ctx.rows('SELECT id,remaining_qty,status,locked_by_task_id FROM inventory_containers WHERE product_id=? ORDER BY id', [purchase.product.id]),
+    })
+    const swap = async () => {
+      const [change] = await ctx.pool.query('UPDATE scan_logs SET qty=3-qty WHERE task_id=? AND scan_purpose=1 AND container_id IN (?,?)',
+        [taskId,older.containerId,newer.containerId])
+      assert.equal(change.affectedRows, 2)
+    }
+    await swap()
+    try {
+      const before = await state()
+      const response = await ctx.put(path, {}, { user: 'operator', key })
+      console.log('每箱拣货量互换出库', response.status)
+      rejected(response,409,'SHIP_PICK_EVIDENCE_MISMATCH')
+      assert.deepEqual(await state(), before)
+    } finally { await swap() }
+    await ctx.finishShip(taskId, key)
+    assert.deepEqual(await logs(), [[Number(older.containerId),2,10,3,1],[Number(newer.containerId),1,10,1,0]])
+  })
+})

@@ -379,6 +379,7 @@ async function deductFromTaskLockedContainers(conn, {
   warehouseId,
   qty,
   taskId,
+  pickedContainers = null,
 }) {
   const { roundQty } = require('../utils/unitConversion')
   assertQtyScale(qty, '扣减数量')
@@ -406,6 +407,15 @@ async function deductFromTaskLockedContainers(conn, {
   const required = Math.round(absQty * 100)
   const available = containers.reduce((sum, c) => sum + Math.round(Number(c.remaining_qty) * 100), 0)
   if (!Number.isSafeInteger(required) || !Number.isSafeInteger(available) || required < 1) throw mismatch()
+  // 正式出库须在库存维度和条码锁下逐个核实。通用扣减入口仍支持末箱留量。
+  if (pickedContainers !== null) {
+    if (available !== required || containers.length !== pickedContainers.size || containers.some(row => {
+      const box = pickedContainers.get(Number(row.id))
+      return !box || row.barcode !== box.barcode || Math.round(Number(row.remaining_qty) * 100) !== box.units
+    })) {
+      throw new AppError('已拣条码与当前锁定的实物或逐箱数量不符，请核对后再出库', 409, 'SHIP_PICK_EVIDENCE_MISMATCH')
+    }
+  }
   if (available < required) {
     throw new AppError(
       `商品「${productName}」本任务锁定库存条码可用量不足，当前 ${available / 100}，需要 ${absQty}`,

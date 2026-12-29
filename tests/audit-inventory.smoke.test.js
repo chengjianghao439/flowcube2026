@@ -421,6 +421,26 @@ async function main() {
       })
     }
   }
+  test('一箱对应两条取货明细时只扣一次实物，逐行保留各自数量和原价', async f => {
+    const sale = await f.sale(0.3), box = await f.container(0.3)
+    await conn.query('UPDATE inventory_containers SET locked_by_task_id=? WHERE id=?', [sale.saleId, box])
+    const [[{ barcode }]] = await conn.query('SELECT barcode FROM inventory_containers WHERE id=?', [box])
+    const { planTaskDeductions } = require('../backend/src/modules/warehouse-tasks/warehouse-tasks.shipment-picks')
+    const [group] = planTaskDeductions([
+      { taskItemId:1, productId:f.productId, quantity:0.1, unitPrice:7 },
+      { taskItemId:2, productId:f.productId, quantity:0.2, unitPrice:11 },
+    ], [
+      { cid:box, item_id:1, product_id:f.productId, barcode, qty:'0.10' },
+      { cid:box, item_id:2, product_id:f.productId, barcode, qty:'0.20' },
+    ])
+    const result = await ie.moveStock(conn, { moveType: ie.MOVE_TYPE.TASK_OUT, productId: f.productId, warehouseId: wh,
+      qty: group.quantity, pickedContainers: group.pickedContainers, unitPrice: group.unitPrice, lockedByTaskId: sale.saleId,
+      refType: 'warehouse_task', refId: sale.saleId, operatorId:2, operatorName:'验收', refNo:'合成同箱' })
+    assert.deepEqual(result, { before:0.3, after:0 })
+    const [logs] = await conn.query('SELECT container_id,quantity,unit_price,before_qty,after_qty FROM inventory_logs WHERE product_id=? ORDER BY id', [f.productId])
+    assert.deepEqual(logs.map(r => [r.container_id,+r.quantity,+r.unit_price,+r.before_qty,+r.after_qty]),
+      [[box,0.1,7,0.3,0.2],[box,0.2,11,0.2,0]])
+  })
   test('任务批量出库逐箱保留百分位结余，写入跨批次且不动其他任务', async f => {
     const sale = await f.sale(5.01)
     const other = await f.container(0.13)

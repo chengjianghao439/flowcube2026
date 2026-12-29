@@ -164,7 +164,7 @@ async function moveStock(conn, {
   refType, refId, refNo,
   remark = null, operatorId, operatorName,
   reservationRefType = null, reservationRefId = null,
-  lockedByTaskId = null,
+  lockedByTaskId = null, pickedContainers = null,
 }) {
   // ── 拦截所有已迁移类型，防止误调用 ─────────────────────────────────────────
   if (MIGRATED_TYPES.has(moveType)) {
@@ -190,7 +190,7 @@ async function moveStock(conn, {
     // 2. 仍只扣本任务锁定的实物容器，不允许靠预计量实际出库。
     const deducted = lockedByTaskId
       ? await deductFromTaskLockedContainers(conn, {
-        productId, productName, warehouseId, qty: shipQty, taskId: lockedByTaskId,
+        productId, productName, warehouseId, qty: shipQty, taskId: lockedByTaskId, pickedContainers,
       })
       : await deductFromContainers(conn, { productId, productName, warehouseId, qty: shipQty })
 
@@ -244,9 +244,24 @@ async function moveStock(conn, {
     const logSourceType = lockedByTaskId ? 'sale_task' : refType
     const logSourceRefId = lockedByTaskId ? lockedByTaskId : refId
 
-    const changes = lockedByTaskId
-      ? deducted.map(d => ({ type: 2, containerId: d.containerId, quantity: d.taken }))
-      : [{ type: 2, containerId: deducted[0]?.containerId ?? null, quantity: shipQty }]
+    const changes = []
+    if (lockedByTaskId) {
+      for (const { containerId, taken } of deducted) {
+        if (!pickedContainers) {
+          changes.push({ type: 2, containerId, quantity: taken })
+          continue
+        }
+        // 同一箱若有多条来源明细，逐行记价。流水顺序仍以锁定容器的先后为准。
+        let left = movementUnits(taken)
+        for (const line of pickedContainers.get(Number(containerId)).lines.values()) {
+          left -= line.units
+          changes.push({ type: 2, containerId, quantity: line.units / 100, unitPrice: line.unitPrice })
+        }
+        if (left !== 0) throw movementMismatch()
+      }
+    } else {
+      changes.push({ type: 2, containerId: deducted[0]?.containerId ?? null, quantity: shipQty })
+    }
     if (movementUnits(before) - movementUnits(after) !== movementUnits(shipQty)) throw movementMismatch()
     await writeStockMovementLogs(conn, {
       moveType, productId, warehouseId, supplierId, unitPrice, beforeQty: before, afterQty: after,
@@ -335,7 +350,7 @@ async function writeStockMovementLogs(conn, head, changes) {
   const expected = movementUnits(head.afterQty)
   const receiptVoid = head.moveType === MOVE_TYPE.RECEIPT_VOID
   if (receiptVoid && head.refType !== 'inbound_task') throw movementMismatch()
-  const rows = changes.map(({ type, containerId, quantity, remark }) => {
+  const rows = changes.map(({ type, containerId, quantity, remark, unitPrice = head.unitPrice }) => {
     const units = movementUnits(quantity)
     // 旧账将撤回收货记为类型 3，只有这类冲销可按出库计算。拆分、移位等同类型流水不可混入。
     if (!units || (receiptVoid ? type !== 3 : type !== 1 && type !== 2)) throw movementMismatch()
@@ -343,7 +358,7 @@ async function writeStockMovementLogs(conn, head, changes) {
     balance += type === 1 ? units : -units
     if (!Number.isSafeInteger(balance) || balance < 0) throw movementMismatch()
     return inventoryLogValues({
-      ...head, type, containerId, quantity: units / 100, beforeQty: before / 100, afterQty: balance / 100,
+      ...head, type, containerId, unitPrice, quantity: units / 100, beforeQty: before / 100, afterQty: balance / 100,
       remark: remark ?? head.remark,
     })
   })
