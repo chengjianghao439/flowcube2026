@@ -52,15 +52,17 @@ async function sendDingtalkAlert(title, text) {
       }),
       signal: AbortSignal.timeout(5000),
     })
-    const body = await res.json().catch(() => ({}))
-    if (body.errcode !== 0) {
-      logger.warn(`[dingtalk] 推送失败 errcode=${body.errcode} errmsg=${body.errmsg}`, {}, 'DingtalkAlert')
+    const body = await res.json().catch(() => null)
+    // 只有 HTTP 与机器人回执都成功才参与去重，失败原文可能带有业务内容。
+    if (!res.ok || body?.errcode !== 0) {
+      const errcode = Number.isSafeInteger(body?.errcode) ? body.errcode : null
+      logger.warn('[dingtalk] 推送未确认', { status: res.status, errcode }, 'DingtalkAlert')
       return false
     }
     return true
   } catch (e) {
-    // 外部 I/O 失败不炸调度器，记日志即可
-    logger.warn(`[dingtalk] 推送异常：${e.message}`, {}, 'DingtalkAlert')
+    const timeout = e?.name === 'TimeoutError' || e?.name === 'AbortError'
+    logger.warn('[dingtalk] 推送异常', { timeout }, 'DingtalkAlert')
     return false
   }
 }

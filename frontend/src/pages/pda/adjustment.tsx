@@ -1,3 +1,4 @@
+import { progressPercent } from '@/lib/progressPercent'
 import PdaOverviewText from '@/components/pda/PdaOverviewText'
 import PdaReturnContainerInfo, { PdaReturnQuantity } from '@/components/pda/PdaReturnContainerInfo'
 /**
@@ -249,7 +250,7 @@ function AdjustmentListPage() {
               )
               const remainingSteps = t.containerReturnsRemaining + t.packageVoidsRemaining
               const doneSteps = Math.max(0, totalSteps - remainingSteps)
-              const pct = totalSteps > 0 ? Math.min(100, Math.round((doneSteps / totalSteps) * 100)) : 0
+              const pct = progressPercent(doneSteps, totalSteps)
               const footerParts = [
                 (t.itemCount ?? 0) > 0 ? `${t.itemCount} 种商品` : null,
                 t.adjustmentNo,
@@ -566,7 +567,7 @@ function AdjustmentDetailPage({ adjustmentId }: { adjustmentId: number }) {
         subtitle={detail.taskNo}
         backLabel="← 改单列表"
         onBack={() => navigate('/pda/adjustments')}
-        right={<PdaRefreshButton loading={isFetching} onRefresh={() => { void refetch() }} />}
+        right={<PdaRefreshButton loading={isFetching} onRefresh={() => refetch()} />}
       />
       <PdaFlash flash={flash} />
 

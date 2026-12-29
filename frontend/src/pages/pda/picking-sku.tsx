@@ -335,7 +335,6 @@ export default function PdaPickingSkuPage() {
     if (!pendingLines.length) return null
     return pendingLines.find(l => l.itemId === selectedItemId) ?? pendingLines[0]
   }, [pendingLines, selectedItemId])
-  const rescan = usePickRescanNotice(productId, canPick && !!activeLine)
 
   const displayEntries = useMemo(() => {
     const entries: Array<{
@@ -387,8 +386,7 @@ export default function PdaPickingSkuPage() {
     orderLabel?: string,
     qty?: number,
   ) => {
-    const num = Number(qty)
-    const amount = Number.isFinite(num) && num > 0 ? num : picked.qty
+    const amount = picked.qty ?? qty
     const remainTip = picked.source_remaining_after != null && Number.isFinite(Number(picked.source_remaining_after))
       ? `（原盒余 ${formatQty(Number(picked.source_remaining_after))}）`
       : ''
@@ -473,6 +471,9 @@ export default function PdaPickingSkuPage() {
           : readyAction.phase !== 'idle' || readyAction.lastErrorMessage ? readyAction
             : null
 
+  const rescan = usePickRescanNotice(canPick ? productId : 0, canPick && !!activeLine,
+    scanning, isLoading || isError || pickAction.submitBlocked || readyAction.submitBlocked)
+
   async function handleScan(barcode: string): Promise<PdaScanOutcome> {
     const b = barcode.trim()
     if (!b || !detail || !activeLine || scanInFlight.current) return 'ignored'
@@ -494,6 +495,7 @@ export default function PdaPickingSkuPage() {
     lastScanRef.current = { barcode: b, time: now }
 
     scanInFlight.current = true
+    const confirmPick = rescan.begin()
     setScanning(true)
     const targetLine = activeLine
     const orderLabel = targetLine.saleOrderNo || targetLine.taskNo
@@ -572,6 +574,7 @@ export default function PdaPickingSkuPage() {
         return { kind: 'pending', requestKey: scanResult.requestKey }
       }
 
+      confirmPick({ order: orderLabel, barcode: b, amount: addQty, picked: scanResult.data?.picked })
       setWholeCaseSplitHint(null)
       dismissHeldCompleted()
 
@@ -858,7 +861,7 @@ export default function PdaPickingSkuPage() {
           total: detail.totalRequired,
           label: '本商品拣货进度',
         } : undefined}
-        right={<PdaRefreshButton loading={isFetching} onRefresh={() => { void refetch() }} />}
+        right={<PdaRefreshButton loading={isFetching} onRefresh={() => refetch()} />}
       />
       <PdaFlash flash={shortage.flash} />
 

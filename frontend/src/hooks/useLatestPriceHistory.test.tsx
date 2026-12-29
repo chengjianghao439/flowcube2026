@@ -52,6 +52,52 @@ describe.each([
   })
   const button = () => host.querySelector('button')
 
+  function Grid({ party }: { party: number }) {
+    const history = useHistory(party, [3, 3, 4, 5], true)
+    return [3, 3, 4, 5].map((id, index) => (
+      <div key={index}><CustomerPriceHistoryHint history={history.get(id)} lookup={history.lookup(id)} onSelect={onSelect} /></div>
+    ))
+  }
+  const grid = (party: number) => act(async () => {
+    root.render(<MemoryRouter><Grid party={party} /></MemoryRouter>)
+  })
+
+  it('慢行不拖累其他商品，失败和无记录分开，同品两行只发一次重查', async () => {
+    const slow = deferRows()
+    const retry = deferRows()
+    load.mockRejectedValueOnce(new Error('网络中断')).mockResolvedValueOnce([]).mockReturnValueOnce(slow.promise)
+      .mockReturnValueOnce(retry.promise)
+    await grid(1)
+    const cells = Array.from(host.children)
+    expect(cells[0].textContent).toContain('重试')
+    expect(cells[2].textContent).toBe('暂无')
+    expect(cells[3].textContent).toContain('查询中')
+    await act(async () => host.querySelectorAll('button').forEach(b => b.click()))
+    expect(load.mock.calls.map(c => c[1])).toEqual([3, 4, 5, 3])
+    expect(cells[1].textContent).toContain('查询中')
+    await act(async () => retry.resolve(rows(1.2345)))
+    expect(cells.map(c => c.textContent)).toEqual(['¥1.2345', '¥1.2345', '暂无', '查询中'])
+    expect(onSelect).not.toHaveBeenCalled()
+    await act(async () => slow.resolve(rows(4)))
+    expect(cells[3].textContent).toBe('¥4')
+  })
+
+  it('再次失败仍可重试，切换往来单位后旧重查不能回填', async () => {
+    const late = deferRows()
+    load.mockRejectedValueOnce(new Error()).mockResolvedValueOnce([]).mockResolvedValueOnce([])
+      .mockRejectedValueOnce(new Error()).mockReturnValueOnce(late.promise).mockResolvedValue([])
+    await grid(1)
+    await act(async () => button()!.click())
+    expect(button()?.textContent).toContain('重试')
+    await act(async () => button()!.click())
+    const signal = load.mock.calls[4][3] as AbortSignal
+    await grid(2)
+    expect(signal.aborted).toBe(true)
+    await act(async () => late.resolve(rows(7)))
+    expect(button()).toBeNull()
+    expect(host.textContent).not.toContain('¥7')
+  })
+
   it('切换后即使新请求没返回也不能点到原往来单位的价格', async () => {
     const next = deferRows()
     load.mockResolvedValueOnce(rows(1.2345)).mockReturnValueOnce(next.promise)

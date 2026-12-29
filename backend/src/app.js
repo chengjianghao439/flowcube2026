@@ -154,19 +154,8 @@ app.use('/api/portal',         require('./modules/portal/portal.routes'))
 const downloadsPath = env.APP_UPDATE_DOWNLOADS_DIR
 const versionsPath = path.join(downloadsPath, 'versions')
 const currentPath = path.join(downloadsPath, 'current')
-console.log('[Downloads] 📦 权威静态目录绝对路径:', downloadsPath)
-if (!fs.existsSync(downloadsPath)) {
-  fs.mkdirSync(downloadsPath, { recursive: true })
-  console.log('[Downloads] ❌→✅ 目录不存在，已自动创建')
-} else {
-  console.log('[Downloads] ✅ downloads 目录存在')
-}
-try {
-  const list = fs.readdirSync(downloadsPath)
-  console.log('[Downloads] 📁 文件列表:', list.length ? list.join(', ') : '(空目录)')
-} catch (e) {
-  console.warn('[Downloads] 无法读取目录:', e.message)
-}
+// 启动只准备静态目录，不遍历安装包或记录本机路径。
+if (!fs.existsSync(downloadsPath)) fs.mkdirSync(downloadsPath, { recursive: true })
 
 function logDeprecatedDownloadsAccess(req) {
   // 2026-08-22 降噪：console.warn 逐请求打日志无 requestId 且刷屏——改 logger.warn（带 requestId 上下文）

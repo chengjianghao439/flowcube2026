@@ -1,3 +1,4 @@
+import { progressPercent } from '@/lib/progressPercent'
 import PdaProductIdentity from '@/components/pda/PdaProductIdentity'
 /**
  * PDA 拣货任务列表
@@ -35,7 +36,7 @@ const MY_TASKS_PAGE_SIZE = 100
 // ─── 订单卡片 ─────────────────────────────────────────────────────────────────
 
 function TaskCard({ task, onStart, starting, canPick }: { task: MyTask; onStart: () => void; starting: boolean; canPick: boolean }) {
-  const pct = task.totalRequired > 0 ? Math.min(100, Math.round(task.totalPicked / task.totalRequired * 100)) : 0
+  const pct = progressPercent(task.totalPicked, task.totalRequired)
   const remaining = Math.max(0, roundQuantity(task.totalRequired - task.totalPicked))
   return (
     <PdaTaskListCard
@@ -77,7 +78,7 @@ function SkuCard({ sku, canPick, onSelect }: {
   canPick: boolean
   onSelect: (productId: number) => void
 }) {
-  const pct = sku.totalRequired > 0 ? Math.min(100, Math.round(sku.totalPicked / sku.totalRequired * 100)) : 0
+  const pct = progressPercent(sku.totalPicked, sku.totalRequired)
   const remaining = Math.max(0, Math.round((sku.totalRequired - sku.totalPicked) * 100) / 100)
   const done = remaining === 0
   return (

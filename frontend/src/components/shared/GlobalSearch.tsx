@@ -111,7 +111,7 @@ export default function GlobalSearch() {
         const page = await searchGlobalApi(keyword, { signal: controller.signal })
         if (currentRequest === requestId.current) setResults(page.items)
       } catch {
-        if (currentRequest === requestId.current) setError('搜索失败，请重新输入关键词后重试')
+        if (currentRequest === requestId.current) setError('搜索失败，关键词已保留')
       } finally {
         if (currentRequest === requestId.current) setLoading(false)
       }
@@ -227,7 +227,13 @@ export default function GlobalSearch() {
           ) : (
             <>
               {loading && <div role="status" className="px-5 py-8 text-center text-sm text-muted-foreground">正在搜索全部历史记录…</div>}
-              {error && <div role="alert" className="px-5 py-8 text-center text-sm text-destructive-ink">{error}</div>}
+              {error && <>
+                <p role="alert" className="px-3 py-2 text-sm text-destructive-ink">{error}</p>
+                <Command.Item value="retry" onSelect={() => search(query)} onMouseDown={event => event.preventDefault()}
+                  className="fc-global-search-result flex cursor-pointer items-center justify-between rounded-md px-3 py-2 text-sm outline-none">
+                  重新搜索<span className="text-xs text-muted-foreground">回车重试</span>
+                </Command.Item>
+              </>}
               {!loading && !error && !results.length && <EmptyState variant="no-result" compact title={`未找到「${query}」相关内容`} description="" />}
               {groups.map(({ type, items }) => {
                 const Icon = TYPE_ICON[type] || FileText

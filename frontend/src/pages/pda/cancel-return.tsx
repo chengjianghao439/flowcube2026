@@ -1,3 +1,4 @@
+import { progressPercent } from '@/lib/progressPercent'
 import PdaReturnContainerInfo, { PdaReturnQuantity } from '@/components/pda/PdaReturnContainerInfo'
 /**
  * PDA 拣货退回 — 销售单在拣货中/待分拣被取消后，已拣容器的逆向归还
@@ -73,7 +74,7 @@ function CancelReturnListPage() {
           const returned = t.containersReturned ?? 0
           const totalContainers = Math.max(t.containersRemaining, returned + t.containersRemaining)
           const totalSteps = totalContainers + t.packagesRemaining
-          const pct = totalSteps > 0 ? Math.min(100, Math.round((returned / totalSteps) * 100)) : 0
+          const pct = progressPercent(returned, totalSteps)
           const itemCount = t.itemCount ?? 0
           const reason = inactiveReason(t, t.containersRemaining + t.packagesRemaining)
           return (
@@ -323,7 +324,7 @@ function CancelReturnDetailPage({ taskId }: { taskId: number }) {
         subtitle={detail.taskNo}
         backLabel="← 拣货退回"
         onBack={() => navigate('/pda/cancel-return')}
-        right={<PdaRefreshButton loading={isFetching} onRefresh={() => { void refetch() }} />}
+        right={<PdaRefreshButton loading={isFetching} onRefresh={() => refetch()} />}
       />
       <PdaFlash flash={flash} />
 

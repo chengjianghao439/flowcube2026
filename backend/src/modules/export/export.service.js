@@ -1,6 +1,7 @@
 const { pool } = require('../../config/db')
 const { collectExportRows, collectSnapshotExportRows, assertExportLimit, EXPORT_MAX_ROWS } = require('../../utils/exportRows')
 const { beijingTodayYmd } = require('../../utils/backendTime')
+const { buildDateStamp, buildExportPayload, paymentExportLayout } = require('./export.format')
 const reportsService = require('../reports/reports.service')
 const { ymd, normalizeExportDateTime } = require('../../utils/excelExport')
 const paymentsService = require('../payments/payments.service')
@@ -15,23 +16,6 @@ const suppliersService = require('../suppliers/suppliers.service')
 const customersService = require('../customers/customers.service')
 // ── 拆分后的领域导出子模块（按需懒加载，既保持统一出口又避免无关子模块在测试/启动期提前拉起依赖） ──
 const lazyExport = (modPath, fnName) => (...args) => require(modPath)[fnName](...args)
-
-function buildDateStamp() {
-  // 北京时间的 YYYYMMDD（文件名日期戳；此前 toLocaleDateString 依赖宿主区域设置）
-  return beijingTodayYmd().replace(/-/g, '')
-}
-
-// 所有导出采用明确上限，超过时拒绝并提示，不返回看似完整的截断文件。
-function buildExportPayload({ filenamePrefix, sheetName, columns, rows }) {
-  assertExportLimit(Array.isArray(rows) ? rows.length : 0)
-  return {
-    filename: `${filenamePrefix}_${buildDateStamp()}`,
-    sheetName,
-    columns: columns.map(column => ['customer_name', 'supplier_name', 'party_name', 'partyName', 'receiver_address'].includes(column.key)
-      ? { ...column, wrapText: true } : column),
-    rows,
-  }
-}
 
 async function getPurchaseExportPayload(query) {
   const { startDate, endDate, status, productId, keyword, supplierId, warehouseId, remark, operator, operatorId, overdueOnly, scopeWarehouseIds } = query
@@ -496,31 +480,33 @@ async function getPaymentsExportPayload(query) {
     dueStart: query.dueStart || '', dueEnd: query.dueEnd || '',
     minAmount: query.minAmount ?? '', maxAmount: query.maxAmount ?? '',
   })
-  const isPayable = Number(query.type) === 1
-  const sheetName = isPayable ? '应付账款' : '应收账款'
+  const layout = paymentExportLayout(query.type, '应付', '应收')
+  const sheetName = layout.label('应付账款', '应收账款', '应收应付账款')
   return {
     filename: `${sheetName}_${buildDateStamp()}`,
     sheetName,
     columns: [
       { header: '关联单号', key: 'orderNo', width: 22 },
-      { header: isPayable ? '供应商' : '客户', key: 'partyName', width: 20, wrapText: true },
+      { header: layout.partyHeader, key: 'partyName', width: 20, wrapText: true },
       { header: '总金额', key: 'totalAmount', width: 14 },
-      { header: isPayable ? '已付金额' : '已收金额', key: 'paidAmount', width: 14 },
+      { header: layout.label('已付金额', '已收金额', '已收付金额'), key: 'paidAmount', width: 14 },
       { header: '余额', key: 'balance', width: 14 },
       { header: '状态', key: 'statusName', width: 10 },
       { header: '结算确认', key: 'confirmText', width: 12 },
       { header: '到期日', key: 'dueDate', width: 14 },
       { header: '创建时间', key: 'createdAt', width: 20 },
       { header: '备注', key: 'remark', width: 24 },
+      ...layout.directionColumns,
     ],
     rows: data.list.map(r => ({
+      ...layout.directionFields(r.type),
       orderNo: r.orderNo,
       partyName: r.partyName,
       totalAmount: r.totalAmount,
       paidAmount: r.paidAmount,
       balance: r.balance,
       statusName: r.statusName,
-      confirmText: isPayable ? (r.confirmStatus === 0 ? '待确认' : '已确认') : '',
+      confirmText: Number(r.type) === 1 ? (r.confirmStatus === 0 ? '待确认' : '已确认') : '',
       dueDate: ymd(r.dueDate),
       createdAt: r.createdAt,
       remark: r.remark || '',
@@ -544,15 +530,15 @@ async function getPaymentReceiptsExportPayload(query) {
     minAmount: query.minAmount ?? '',
     maxAmount: query.maxAmount ?? '',
   })
-  const isPayable = Number(query.type) === 1
-  const sheetName = isPayable ? '付款单' : '收款单'
+  const layout = paymentExportLayout(query.type, '付款', '收款')
+  const sheetName = layout.label('付款单', '收款单', '收付款单')
   return {
     filename: `${sheetName}_${buildDateStamp()}`,
     sheetName,
     columns: [
       { header: '单号', key: 'receiptNo', width: 22 },
-      { header: isPayable ? '供应商' : '客户', key: 'partyName', width: 20, wrapText: true },
-      { header: `${isPayable ? '付款' : '收款'}金额`, key: 'amount', width: 14 },
+      { header: layout.partyHeader, key: 'partyName', width: 20, wrapText: true },
+      { header: layout.label('付款金额', '收款金额', '收付金额'), key: 'amount', width: 14 },
       { header: '已核销', key: 'settledAmount', width: 14 },
       { header: '未核销', key: 'balance', width: 14 },
       { header: '状态', key: 'statusName', width: 10 },
@@ -560,8 +546,10 @@ async function getPaymentReceiptsExportPayload(query) {
       { header: '方式', key: 'method', width: 10 },
       { header: '经办人', key: 'operatorName', width: 12 },
       { header: '备注', key: 'remark', width: 24 },
+      ...layout.directionColumns,
     ],
     rows: data.list.map(r => ({
+      ...layout.directionFields(r.type),
       receiptNo: r.receiptNo,
       partyName: r.partyName,
       amount: r.amount,
@@ -605,14 +593,14 @@ async function getStatementsExportPayload(query) {
     minAmount: query.minAmount ?? '',
     maxAmount: query.maxAmount ?? '',
   })
-  const isPayable = Number(query.type) === 1
-  const sheetName = isPayable ? '供应商对账单' : '客户对账单'
+  const layout = paymentExportLayout(query.type, '供应商', '客户')
+  const sheetName = layout.label('供应商对账单', '客户对账单', '往来对账单')
   return {
     filename: `${sheetName}汇总_${buildDateStamp()}`,
     sheetName,
     columns: [
       { header: '对账单号', key: 'statementNo', width: 22 },
-      { header: isPayable ? '供应商' : '客户', key: 'partyName', width: 20, wrapText: true },
+      { header: layout.partyHeader, key: 'partyName', width: 20, wrapText: true },
       { header: '对账期间', key: 'period', width: 24 },
       { header: '笔数', key: 'itemCount', width: 8 },
       { header: '汇总金额', key: 'totalAmount', width: 14 },
@@ -621,8 +609,10 @@ async function getStatementsExportPayload(query) {
       { header: '状态', key: 'statusName', width: 10 },
       { header: '确认人', key: 'confirmedByName', width: 12 },
       { header: '创建时间', key: 'createdAt', width: 20 },
+      ...layout.directionColumns,
     ],
     rows: data.list.map(r => ({
+      ...layout.directionFields(r.type),
       statementNo: r.statementNo,
       partyName: r.partyName,
       period: `${ymd(r.periodStart) || '—'} ~ ${ymd(r.periodEnd) || '—'}`,

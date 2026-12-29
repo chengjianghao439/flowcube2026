@@ -25,15 +25,16 @@ const proofTriggers = proofTables.map(tbl => ({ tbl, name: 'trg_' + tbl + '_batc
   body: 'SET NEW.batch_proof_revision = OLD.batch_proof_revision + IF(NEW.status <> OLD.status, 1, 0)' }))
 
 async function reconcile({ index = operationIndex, column = projectionColumn, through292 = true, through301 = false,
-  columns = proofColumns, triggers = proofTriggers, eventIndexes } = {}) {
+  columns = proofColumns, triggers = proofTriggers, eventIndexes, retentionIndexes } = {}) {
   const diagnostics = []
   const files = ['064_create_operation_requests.sql', '292_cash_cents_execution_proofs.sql', '301_batch_receipt_proof_revision.sql']
   if (eventIndexes) files.unshift('364_warehouse_event_created_index.sql')
+  if (retentionIndexes) files.unshift('365_retention_time_indexes.sql')
   const conn = {
     async query(sql) {
-      if (sql.includes('FROM db_migrations')) return [files.slice(0, eventIndexes ? files.length : through301 ? 3 : through292 ? 2 : 1).map(filename => ({ filename }))]
+      if (sql.includes('FROM db_migrations')) return [files.slice(0, eventIndexes || retentionIndexes ? files.length : through301 ? 3 : through292 ? 2 : 1).map(filename => ({ filename }))]
       if (sql.includes('information_schema.tables')) return [[{ table_name: 'operation_requests' }, { table_name: 'payment_records' }]]
-      if (sql.includes('information_schema.STATISTICS')) return [[...existingIndexes, ...(eventIndexes || []), ...index ? [index] : []]]
+      if (sql.includes('information_schema.STATISTICS')) return [[...existingIndexes, ...(eventIndexes || []), ...(retentionIndexes || []), ...index ? [index] : []]]
       if (sql.includes('information_schema.COLUMNS')) return [sql.includes('batch_proof_revision') ? columns : column ? [column] : []]
       if (sql.includes('information_schema.TRIGGERS')) return [triggers]
       assert.fail(sql)
@@ -101,5 +102,23 @@ test('364 后要求保留仓库任务事件的单列时间索引，拒绝重复�
     const result = await reconcile({ eventIndexes })
     assert.equal(result.code, 1)
     assert.match(result.diagnostics, /warehouse_task_events/)
+  }
+})
+
+test('365 后严格对账拒绝缺失、错序、不可见和唯一清理索引', async () => {
+  const wanted = [
+    ['logistics_tracking_events', 'idx_lte_created_at', 'created_at'],
+    ['refresh_token_sessions', 'idx_refresh_sessions_revoked', 'revoked_at'],
+    ['auth_session_families', 'idx_auth_family_retention', 'revoked_at,created_at'],
+  ].map(([tbl, idx, cols]) => ({ tbl, idx, cols, nonUnique: 1, plainAscending: 1 }))
+  assert.equal((await reconcile({ retentionIndexes: wanted })).code, 0)
+  for (const row of wanted) {
+    for (const patch of [null, { cols: 'created_at,revoked_at' }, { plainAscending: 0 }, { nonUnique: 0 }]) {
+      const retentionIndexes = wanted.filter(item => item !== row)
+      if (patch) retentionIndexes.push({ ...row, ...patch })
+      const result = await reconcile({ retentionIndexes })
+      assert.equal(result.code, 1)
+      assert.ok(result.diagnostics.includes(row.idx))
+    }
   }
 })

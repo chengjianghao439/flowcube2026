@@ -1203,3 +1203,44 @@ test('旧卡在 MySQL 列表和详情采用相同展示规则，读取不改调�
     else delete require.cache[path];
   }
 });
+
+test('员工重命名优先于自动标题，后台失败不重写，已返回的用量只计一次', async () => {
+  for (const mode of ['ok', 'failure', 'early', 'during', 'late', 'late-failure']) {
+    const gate = Promise.withResolvers();
+    const store = createMemorySessionStore();
+    const { id } = await store.createSession({ userId: actor.id });
+    const manual = 'aBC 商品核对';
+    let fastCalls = 0;
+    const runtime = createAgentRuntime({
+      store,
+      async llmCall() {
+        if (mode === 'during') await rename();
+        return { content: '请补充仓库名称', toolCalls: [] };
+      },
+      async fastLlmCall() {
+        fastCalls++;
+        if (mode.endsWith('failure')) {
+          await gate.promise;
+          throw new Error('模拟标题生成失败');
+        }
+        return gate.promise;
+      },
+    });
+    const rename = () => runtime.dispatch({
+      method: 'PATCH', pathname: '/sessions/' + id + '/title', actor, body: { title: manual },
+    });
+    const message = 'ABC 商品核对';
+    await runtime.dispatch({
+      method: 'POST', pathname: '/chat', actor, body: { message, sessionId: id },
+      client: { async get() { if (mode === 'early') await rename(); return {}; } },
+    });
+    if (mode.startsWith('late')) await rename();
+    gate.resolve({ content: '整理模拟商品', usage: { inputTokens: 13, outputTokens: 3 } });
+    await new Promise(resolve => setImmediate(resolve));
+    const after = await store.getSession(id, actor.id);
+    assert.equal(after.title, mode === 'ok' ? '整理模拟商品' : mode === 'failure' ? message : manual, mode);
+    assert.equal(fastCalls, ['early', 'during'].includes(mode) ? 0 : 1, mode);
+    const charged = fastCalls && !mode.endsWith('failure');
+    assert.deepEqual([after.totalInputTokens, after.totalOutputTokens], charged ? [13, 3] : [0, 0], mode);
+  }
+});

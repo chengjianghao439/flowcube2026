@@ -404,6 +404,8 @@
 
 ### 2026-09-27 列表导出必须与页面同口径
 
+账款、收付款单和对账单汇总在未传 `type` 或传空串时可同时包含两个方向。此时工作表分别为「应收应付账款」「收付款单」「往来对账单」，第二列为「往来单位」，末列「方向」依原记录类型显示应付或应收、付款或收款、供应商或客户。未知类型标记「待核对」。同名单位也不能互相替代。只有应付行显示结算确认状态。指定 `type=1` 或 `type=2` 时沿用原有文件名、列名和顺序。筛选、排序和所有金额沿用列表逻辑。回归见 `npm run smoke:payments-default-scope`。
+
 - **规则**：列表导出必须透传对应列表接口 `findAll` 支持的**全部**筛选。页面筛了、导出却不过滤，会让用户把**其他往来方**的账款一并交出——这是对外的信息泄露，不只是「数字对不上」。
 - **边界**：`getStatementsExportPayload`（对账单）与 `getPaymentReceiptsExportPayload`（收付款单）此前只透传 `type/status/keyword`，丢弃往来方/单号/日期/金额区间；同文件的 `getPaymentsExportPayload` 在 2026-09-18 审计已修过同类问题，属同根因的漏网实例。
 - **可选 ID 的空值语义**：`customerId`/`partyId` 传给 `findAll` 前必须把空串规范为 `null`——`findAll` 判 `!= null` 后 `Number('')` 得 `0`，会抛 400「编号无效」，而清除筛选后前端常发出 `customerId=`。分页（`page`/`pageSize`）由 `collectExportRows` 注入，不属于筛选。超过 `EXPORT_MAX_ROWS` 一律明确拒绝，不静默截断。

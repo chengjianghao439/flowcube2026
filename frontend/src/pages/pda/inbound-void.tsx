@@ -4,6 +4,7 @@
  * ERP 发起「撤回收货」申请后，仓员在此按原收货单逐箱扫描核实全部容器
  * （区分展示未上架容器与已上架容器及原库位），全箱核实完成后才允许最终执行撤回冲回。
  */
+import { progressPercent } from '@/lib/progressPercent'
 import { useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
@@ -104,7 +105,7 @@ export default function PdaInboundVoidPage() {
           title="收货撤回核实"
           subtitle={selected.taskNo}
           onBack={() => setSelectedId(null)}
-          right={<PdaRefreshButton loading={query.isFetching} onRefresh={() => { void query.refetch() }} />}
+          right={<PdaRefreshButton loading={query.isFetching} onRefresh={() => query.refetch()} />}
         />
         <PdaFlash flash={flash} />
         <div className="mx-auto w-full max-w-md flex-1 space-y-3 px-4 py-4">
@@ -216,7 +217,7 @@ export default function PdaInboundVoidPage() {
       <PdaHeader
         title="收货撤回"
         onBack={() => navigate('/pda')}
-        right={<PdaRefreshButton loading={query.isFetching} onRefresh={() => { void query.refetch() }} />}
+        right={<PdaRefreshButton loading={query.isFetching} onRefresh={() => query.refetch()} />}
       />
       <PdaFlash flash={flash} />
       <div className="max-w-md mx-auto px-4 py-4 pb-[max(1.5rem,var(--pda-padding-bottom,0px))] space-y-3">
@@ -240,7 +241,7 @@ export default function PdaInboundVoidPage() {
             actionLabel={canExecuteVoid ? '逐箱核实 →' : '查看进度 →'}
             progress={{
               summary: `共 ${t.totalContainers} 箱待核实（含已上架 ${t.containers.filter(c => c.isPutaway).length} 箱）`,
-              pct: t.totalContainers > 0 ? Math.round((t.verifiedCount / t.totalContainers) * 100) : 100,
+              pct: t.totalContainers > 0 ? progressPercent(t.verifiedCount, t.totalContainers) : 100,
               barTone: t.verifiedCount >= t.totalContainers ? 'success' : 'primary',
             }}
             time={t.voidRequestedAt}

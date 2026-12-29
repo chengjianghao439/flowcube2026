@@ -1,3 +1,4 @@
+import { RecoveryListButton } from '@/components/shared/RecoveryListButton'
 import PageHeader from '@/components/shared/PageHeader'
 import { EmptyState } from '@/components/shared/EmptyState'
 import { useEffect, useState } from 'react'
@@ -47,7 +48,7 @@ function RecoveryRecords({ records }: { records: QueryRecord[] }) {
 export default function RepeatSaleRecoveryPage() {
   const { records, error } = useOwnRepeatSaleQueries()
   return <div className="space-y-4">
-    <PageHeader title="开单结果核对"
+    <PageHeader title="开单结果核对" actions={<RecoveryListButton path="/sale" />}
         description="这里只核对当前账号在原服务器发出的创建请求。重开页面没有原完整表单，不能再次提交；查询失败或未找到结果时请继续核对，勿另发保存。"  />
 
     {error ? <p role="alert" className="text-sm text-destructive-ink">{error}</p> : <RecoveryRecords key={reorderEpoch()} records={records} />}

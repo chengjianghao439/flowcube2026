@@ -2,6 +2,7 @@
  * PDA 扫码盘点。商品和库位按完整清单提交，提交前保留打开时的正式版本。
  * 整件预填账面量，散件盒必须手输，单件扫码计 1。盘点提交、审批、落账均在 PDA 按权限分别执行。
  */
+import { progressPercent } from '@/lib/progressPercent'
 import { useState, useCallback, useEffect, useMemo, useRef } from 'react'
 import { AlertTriangle, ChevronDown, ChevronUp, CircleCheck, MapPin, ScanSearch, Trash2 } from 'lucide-react'
 import { useParams, useNavigate } from 'react-router-dom'
@@ -86,7 +87,7 @@ function CheckListCard({ c, canAct, onOpen }: { c: PendingScanCheck; canAct: boo
   const isApprovedForExec = Number(c.status) === 5
   const allScanned = c.itemCount > 0 && c.pendingCount === 0
   const doneCount = Math.max(0, c.itemCount - c.pendingCount)
-  const pct = c.itemCount > 0 ? Math.min(100, Math.round((doneCount / c.itemCount) * 100)) : 0
+  const pct = progressPercent(doneCount, c.itemCount)
   const typeMeta = checkTypeMeta(c)
 
   return (
@@ -1697,7 +1698,7 @@ function CheckWorkForm({ checkId, query, canUpdateCheck, feedback, draft }: {
           total: allItems.length,
           label: '盘点进度',
         } : undefined}
-        right={<PdaRefreshButton loading={isFetching} onRefresh={() => { void refetch() }} />}
+        right={<PdaRefreshButton loading={isFetching} onRefresh={() => refetch()} />}
       />
       <PdaFlash flash={flash} />
       <div className="max-w-md mx-auto flex-1 space-y-3 overflow-y-auto px-4 py-3.5 pb-[max(1.5rem,var(--pda-padding-bottom,0px))] w-full">

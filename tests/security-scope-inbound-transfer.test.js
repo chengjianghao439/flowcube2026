@@ -526,7 +526,10 @@ function inboundRelatedReader(t, { oversize = false } = {}) {
     vm.runInNewContext(fs.readFileSync(filename, 'utf8'), { module, require: key => local[key] || {} }, { filename })
     return module.exports
   }
-  const exp = readModule('export/export.service', { '../../utils/exportRows': require('../backend/src/utils/exportRows') })
+  const exp = readModule('export/export.service', {
+    '../../utils/exportRows': require('../backend/src/utils/exportRows'),
+    './export.format': require('../backend/src/modules/export/export.format'),
+  })
   const search = readModule('search/search.service', { '../products/productSearch': { PRODUCT_SEARCH_FIELDS: ['name'] } })
   const inventory = readModule('inventory/inventory.service', {
     '../racks/rack-bindings.service': { loadProductBindingsMap: async () => new Map(), resolveTarget: async () => ({ warehouseId: 8, rack: { id: 51, code: 'R-B' }, bindings: [] }) },

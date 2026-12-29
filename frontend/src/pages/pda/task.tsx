@@ -1,3 +1,4 @@
+import { progressPercent } from '@/lib/progressPercent'
 import { roundQuantity } from '@/lib/qtyStep'
 import { qty as formatQty } from '@/lib/format'
 import PdaProductIdentity from '@/components/pda/PdaProductIdentity'
@@ -84,7 +85,7 @@ function ProductCard({ item, pickedLogs, onReportShortage, onNavigate, scanning,
   canPick?: boolean
 }) {
   const done = item.remaining <= 0
-  const pct  = item.requiredQty > 0 ? Math.min(100, Math.round(item.pickedQty / item.requiredQty * 100)) : 0
+  const pct  = progressPercent(item.pickedQty, item.requiredQty)
 
   return (
     <PdaCard done={done}>
@@ -227,8 +228,7 @@ export default function PdaTaskPage() {
     qty?: number,
   ) {
     const who = name ? `${name} ` : ''
-    const num = Number(qty)
-    const amount = Number.isFinite(num) && num > 0 ? num : picked.qty
+    const amount = picked.qty ?? qty
     const remainTip = picked.source_remaining_after != null && Number.isFinite(Number(picked.source_remaining_after))
       ? `（原盒余 ${formatQty(Number(picked.source_remaining_after))}）`
       : ''
@@ -464,6 +464,7 @@ export default function PdaTaskPage() {
     lastScanRef.current = { barcode: b, time: now }
 
     scanInFlight.current = true
+    const confirmPick = rescan.begin()
     setScanning(true)
     // 成功提示要回显「商品 + 数量」，工人才能自查是否扫对（2026-09-19 文案审计）
     let pickedName = b
@@ -506,6 +507,7 @@ export default function PdaTaskPage() {
           warn('网络中断，拣货扫码结果待确认。请先确认结果，避免重复扫描。')
           return { kind: 'pending', requestKey: scanResult.requestKey }
         }
+        confirmPick({ order: task.saleOrderNo || task.taskNo, barcode: b, amount: addQty, picked: scanResult.data?.picked })
         if (scanResult.kind === 'success' && scanResult.data?.picked) {
           const p = scanResult.data.picked
           pickedBox = { barcode: p.barcode, qty: p.qty, source_remaining_after: p.source_remaining_after, print: p.print ?? null }
@@ -538,6 +540,7 @@ export default function PdaTaskPage() {
           warn('网络中断，拣货扫码结果待确认。请先确认结果，避免重复扫描。')
           return { kind: 'pending', requestKey: scanResult.requestKey }
         }
+        confirmPick({ order: task.saleOrderNo || task.taskNo, barcode: b, amount: addQty, picked: scanResult.data?.picked })
         if (scanResult.kind === 'success' && scanResult.data?.picked) {
           const p = scanResult.data.picked
           pickedBox = { barcode: p.barcode, qty: p.qty, source_remaining_after: p.source_remaining_after, print: p.print ?? null }
@@ -600,7 +603,8 @@ export default function PdaTaskPage() {
     : items.reduce((s, i) => roundQuantity(s + i.pickedQty), 0))
   const allItemsPicked = items.length > 0 && items.every(i => i.remaining <= 0)
   const canManualReady = allItemsPicked && task?.status === WT_STATUS.PICKING
-  const rescan = usePickRescanNotice(taskId, canPick && isPickingStatus && !allItemsPicked && finished?.id !== taskId)
+  const rescan = usePickRescanNotice(canPick ? taskId : 0, canPick && isPickingStatus && !allItemsPicked && finished?.id !== taskId,
+    scanning, isLoading || taskError || suggestionError || pickAction.submitBlocked || readyAction.submitBlocked)
 
   const handleManualReady = useCallback(async () => {
     if (scanInFlight.current || pickAction.submitBlocked || readyAction.submitBlocked) return

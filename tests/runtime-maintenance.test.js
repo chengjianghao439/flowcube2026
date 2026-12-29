@@ -396,3 +396,109 @@ test('a staggered task is tracked before start and cancellation prevents its fir
   await runtime.waitForTasks()
   assert.equal(calls, 0)
 })
+
+test('JSON 调试、解析失败及向上抛出的异常都不回显业务内容', () => {
+  const warnings = [], errors = [], target = { exports: {} }
+  const filename = path.join(root, 'backend/src/utils/safeJsonParse.js')
+  vm.runInNewContext(fs.readFileSync(filename, 'utf8'), {
+    module: target, process: { env: { FLOWCUBE_DEBUG_JSON: '1' } },
+    console: { warn: (...args) => warnings.push(args), error: (...args) => errors.push(args) },
+  }, { filename })
+  const { safeJsonParse } = target.exports
+  assert.equal(safeJsonParse('\ufeff {"tracking":"synthetic-private"} ', 'shipment').tracking, 'synthetic-private')
+  for (const value of ['synthetic-private', '{"synthetic-private":}', JSON.stringify({ item: 'synthetic-private' }) + 'x']) {
+    assert.throws(() => safeJsonParse(value, 'shipment', { logBeforeParse: false }), err => {
+      assert.equal(err.name, 'SyntaxError')
+      assert.ok(!String(err.stack).includes('synthetic-private') && !err.cause)
+      return true
+    })
+  }
+  assert.throws(() => safeJsonParse('   ', 'shipment'), /空内容/)
+  assert.equal(errors.length, 4)
+  assert.equal(warnings.length, 1)
+  assert.match(JSON.stringify(errors), /shipment/)
+  assert.match(JSON.stringify(warnings), /length=/)
+  assert.ok(!JSON.stringify([warnings, errors]).includes('synthetic-private'))
+})
+
+test('小满过期审计按时间索引限量清理，短批不反复计数且删父会话再次核对两类子记录', async () => {
+  const source = fs.readFileSync(path.join(root, 'backend/src/scheduler.js'), 'utf8').replace(/^\s*\/\/.*$/gm, '')
+  assert.match(source, /DELETE FROM ai_tool_audit_logs WHERE created_at < DATE_SUB\(NOW\(\), INTERVAL \? DAY\) ORDER BY created_at LIMIT \?/)
+  const calls = []
+  const db = { async query(sql) {
+    calls.push(sql)
+    if (sql.includes('FROM ai_sessions s')) return [[{ id: 'session' }]]
+    if (sql.includes('SELECT COUNT(*)')) return [[{ cnt: 0 }]]
+    if (sql.includes('DELETE FROM ai_sessions')) {
+      for (const table of ['ai_session_messages', 'ai_action_proposals']) assert.ok(sql.includes('NOT EXISTS (SELECT 1 FROM ' + table))
+      return [{ affectedRows: 0 }]
+    }
+    return [{ affectedRows: 1 }]
+  } }
+  const sourceFile = name => require.resolve('../backend/src/' + name)
+  const load = loader(new Map([
+    [sourceFile('config/db'), { pool: db }],
+    [sourceFile('modules/logistics/logistics.worker'), {}],
+    [sourceFile('utils/operationRequest'), {}],
+  ]))
+  const { cleanupStaleDeletedAiSessions } = load(sourceFile('scheduler'))
+  const stats = await cleanupStaleDeletedAiSessions(db)
+  assert.equal(stats.deletedSessions, 0)
+  assert.equal(calls.length, 5)
+})
+
+test('正常退出等待已启用的诊断队列，包含单条尾批和已发送批次，不并发重发', async () => {
+  const { createGracefulShutdown } = require(path.join(root, 'backend/src/utils/gracefulShutdown'))
+  const file = path.join(root, 'backend/src/utils/logger.js')
+  for (const count of [1, 51]) {
+    const target = { exports: {} }, batches = [], events = []
+    const gate = Promise.withResolvers()
+    vm.runInNewContext(fs.readFileSync(file, 'utf8'), {
+      module: target, require: () => ({ getRequestContext: () => ({}) }),
+      process: { env: { NODE_ENV: 'test', LOKI_URL: 'https://example.invalid/synthetic' } },
+      console: { error() {}, log() {}, warn() {} }, setTimeout, clearTimeout, AbortSignal,
+      fetch: async (_, { body }) => {
+        batches.push(JSON.parse(body).streams[0].values.length)
+        await gate.promise
+        return { ok: true, status: 204 }
+      },
+    }, { filename: file })
+    const logger = target.exports
+    const shutdown = createGracefulShutdown({
+      lifecycle: { beginDrain() {}, stopTasks() {}, waitForTasks() {} },
+      logger, getServer: () => null, closePool: () => events.push('pool'), exit: () => events.push('exit'),
+    })
+    for (let n = 0; n < count; n++) logger.warn('synthetic')
+    const done = shutdown('SIGTERM')
+    await new Promise(resolve => setImmediate(resolve))
+    const before = [events.slice(), batches.slice()]
+    gate.resolve()
+    assert.equal(await done, 0)
+    assert.deepEqual(before, [['pool'], [Math.min(count, 50)]])
+    assert.deepEqual(events, ['pool', 'exit'])
+    assert.deepEqual(batches, count === 1 ? [1] : [50, 1])
+  }
+})
+
+test('启动时初始化下载目录但不枚举安装包或输出本地路径', () => {
+  const src = fs.readFileSync(path.join(root, 'backend/src/app.js'), 'utf8')
+  const start = src.indexOf('const downloadsPath =')
+  const end = src.indexOf('function logDeprecatedDownloadsAccess', start)
+  assert.ok(start >= 0 && end > start)
+  for (const exists of [false, true]) {
+    const dir = '/synthetic/downloads'
+    const created = [], logs = [], scans = []
+    const log = (...args) => logs.push(args)
+    vm.runInNewContext(src.slice(start, end), {
+      path, env: { APP_UPDATE_DOWNLOADS_DIR: dir }, console: { log, warn: log },
+      fs: {
+        existsSync: p => p === dir && exists,
+        mkdirSync: (p, options) => created.push([p, options.recursive]),
+        readdirSync() { scans.push(1); return ['synthetic-private'] },
+      },
+    })
+    assert.deepEqual(created, exists ? [] : [[dir, true]])
+    assert.equal(scans.length, 0)
+    assert.doesNotMatch(JSON.stringify(logs), /synthetic/)
+  }
+})

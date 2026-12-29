@@ -15,9 +15,9 @@ const batchRows = [['code', 'warehouse', 'qty'], ['A', 1, 10], ['B', 1, 7]]
 function fixture({ inputRows = batchRows, failSecondConnection = true, rejectFirstStage = false, initialA = 0, available = () => true } = {}) {
   const warehouseReads = []
   const stock = new Map([['A', initialA], ['B', 0]])
-  const products = new Map([['A', 11], ['B', 12]])
+  const products = new Map([['A', 11], ['B', 12], ['0001', 13], ['1', 14], ['false', 15], ['0', 16]])
   const runs = new Map(), rows = new Map(), staged = [], targets = new Map()
-  let batches = 0, failNext = false, stageAttempts = 0, initBatch = null
+  let batches = 0, failNext = false, stageAttempts = 0, initBatch = null, interruptClaim = false
   const batchKey = (userId, requestKey) => JSON.stringify([userId, requestKey])
   const rowKey = (batchId, index) => JSON.stringify([batchId, index])
   async function query(sql, values = []) {
@@ -29,6 +29,20 @@ function fixture({ inputRows = batchRows, failSecondConnection = true, rejectFir
       runs.set(batchKey(userId, requestKey), { batch_id: batchId, body_sha256: hash, warehouse_ids: JSON.parse(warehouses), total_rows: rowTotal })
       return [{ affectedRows: 1 }]
     }
+    if (normalized.startsWith('UPDATE inventory_stock_import_runs')) {
+      const [total, batchId] = values
+      const run = [...runs.values()].find(r => r.batch_id === batchId)
+      run.total_rows = total
+      return [{ affectedRows: 1 }]
+    }
+    if (normalized.startsWith('UPDATE inventory_stock_import_rows SET error_message=NULL')) {
+      const [batchId, indices] = values
+      for (const index of indices) {
+        const row = rows.get(rowKey(batchId, index))
+        if (row && !row.applied) row.error_message = null
+      }
+      return [{ affectedRows: 1 }]
+    }
     if (normalized.startsWith('SELECT row_index, applied')) return [[...rows.values()].filter(r => r.batch_id === values[0])]
     if (normalized.startsWith('SELECT id, code, name, unit FROM product_items')) {
       const code = values[0]
@@ -36,8 +50,10 @@ function fixture({ inputRows = batchRows, failSecondConnection = true, rejectFir
     }
     if (normalized.startsWith('SET TRANSACTION ISOLATION LEVEL')) return [[]]
     if (normalized.startsWith('SELECT 1 FROM inventory_stock_import_rows')) {
-      const [batchId, productId, warehouseId, index] = values
-      return [[...rows.values()].filter(row => row.batch_id === batchId && row.productId === productId && row.warehouseId === warehouseId && row.row_index > index && row.applied)]
+      const [batchId, productId, warehouseId, index, split, extra] = values
+      return [[...rows.values()].filter(row =>
+        row.batch_id === batchId && row.productId === productId && row.warehouseId === warehouseId &&
+        ((row.row_index >= index && row.row_index < split) || row.row_index >= extra) && row.applied)]
     }
     if (normalized.startsWith('SELECT id, name FROM inventory_warehouses')) {
       warehouseReads.push(normalized)
@@ -64,6 +80,7 @@ function fixture({ inputRows = batchRows, failSecondConnection = true, rejectFir
       return [{ affectedRows: 1 }]
     }
     if (normalized.startsWith('SELECT applied FROM inventory_stock_import_rows')) {
+      if (interruptClaim) { interruptClaim = false; failNext = true }
       const row = rows.get(rowKey(...values))
       return [row ? [row] : []]
     }
@@ -135,6 +152,7 @@ function fixture({ inputRows = batchRows, failSecondConnection = true, rejectFir
   }
   return {
     service: load('import.service.js'), stock, staged, targets, batches: () => batches, warehouseReads,
+    interruptAfterClaim() { interruptClaim = true },
     setBatchStatus(status) { initBatch.status = status },
     loadInit: overrides => load('import.stock-init.js', overrides),
   }
@@ -389,4 +407,111 @@ test('超长编码的可读失败摘要有界，后续合法行仍生成待核�
   assert.equal(result.data.errors.length, 1)
   assert.match(result.data.errors[0], /第2行/)
   assert(result.data.errors[0].length <= 500)
+})
+
+test('期初导入逐行报告缺编码和真实行号，空行不占进度，原键重试不重写成功行', async () => {
+  const inputRows = [batchRows[0], batchRows[1], , ['', 1, 2], ['NOT-FOUND', 1, 3], ['  ', ' ', ' '], batchRows[2]]
+  const { service, staged } = fixture({ inputRows, failSecondConnection: false })
+  const first = (await service.importStock(options)).data
+  const retry = (await service.importStock(options)).data
+  const progress = await service.getStockImportStatus(options)
+  for (const result of [first, retry, progress]) {
+    assert.equal(result.batchId, first.batchId)
+    assert.equal(result.totalRows, 4)
+    assert.equal(result.success, 2)
+    assert.equal(result.errors.length, 2)
+    assert.match(result.errors[0], /^第4行：.*商品编码/)
+    assert.match(result.errors[1], /^第5行：.*不存在/)
+  }
+  assert.deepEqual(staged.map(x => x.code), ['A', 'B'])
+})
+
+test('期初导入缺商品编码的行单独提示，空表和全缺编码都不生成批次', async () => {
+  for (const [content, reason] of [[['', 1, 9], /第3行.*商品编码/], [[' ', '', ' '], /文件无数据行/]]) {
+    const { service, batches } = fixture({ inputRows: [batchRows[0], , content] })
+    await assert.rejects(service.importStock(options), reason)
+    assert.equal(batches(), 0)
+  }
+})
+
+test('旧版已跳过无编码行，续传仍复用原批次和成功行，未处理行继续暂存', async () => {
+  // 模拟旧解析器的投影。两次上传使用同一份文件字节和同一个请求键。
+  const inputRows = batchRows.slice()
+  const { service, staged, batches, interruptAfterClaim } = fixture({ inputRows })
+  await assert.rejects(service.importStock(options), /second row connection unavailable/)
+  inputRows.splice(1, 0, ['', 1, 4])
+  // 补报首行后若再次断连，查询仍应知道有一行未处理。
+  interruptAfterClaim()
+  await assert.rejects(service.importStock(options), /second row connection unavailable/)
+  const pending = await service.getStockImportStatus(options)
+  assert.equal(pending.totalRows, 3)
+  assert.equal(pending.success, 1)
+  assert.equal(pending.errors.length, 1)
+  const replay = (await service.importStock(options)).data
+  assert.equal(batches(), 1)
+  assert.equal(replay.success, 2)
+  assert.equal(replay.totalRows, 3)
+  assert.match(replay.errors[0], /^第2行：.*商品编码/)
+  assert.deepEqual(staged.map(x => [x.rowIndex, x.code]), [[0, 'A'], [1, 'B']])
+  assert.equal((await service.getStockImportStatus(options)).totalRows, 3)
+  await assert.rejects(service.importStock({ ...options, fileBuffer: Buffer.from('different') }), { code: 'STOCK_IMPORT_CONTENT_CHANGED' })
+})
+
+test('期初 CSV 同时出现 0001 与 1 分别暂存，空白数量不能作为零库存暂存', async () => {
+  const { parseBudgetedRows } = require('../backend/src/modules/import/importBudget')
+  const fileBuffer = Buffer.from('商品,仓库,数量\n0001,1,7\nB,1,"  "\n1,1,0\n')
+  const inputRows = await parseBudgetedRows(fileBuffer, { entity: 'stock', preserveRowNumbers: true })
+  const { service, staged } = fixture({ inputRows, failSecondConnection: false })
+  const { data } = await service.importStock({ ...options, fileBuffer })
+  assert.equal(data.totalRows, 3)
+  assert.equal(data.success, 2)
+  assert.equal(data.errors.length, 1)
+  assert.match(data.errors[0], /^第3行/)
+  assert.deepEqual(staged.map(x => [x.code, x.targetQty]), [['0001', 7], ['1', 0]])
+})
+
+test('旧空白行的失败摘要不再计入续传进度，行数不变时也要校准', async () => {
+  // 初始投影以旧版会报数据不完整的行模拟旧失败记录。
+  const inputRows = [batchRows[0], [' ', '1', ''], batchRows[1]]
+  const { service, staged } = fixture({ inputRows, failSecondConnection: false })
+  const prior = (await service.importStock(options)).data
+  assert.match(prior.errors[0], /^第2行/)
+  inputRows[1] = [' ', '', '']
+  inputRows.push(['', 1, 3])
+  const resumed = (await service.importStock(options)).data
+  for (const result of [resumed, await service.getStockImportStatus(options)]) {
+    assert.equal(result.totalRows, 2)
+    assert.equal(result.success, 1)
+    assert.equal(result.errors.length, 1)
+    assert.match(result.errors[0], /^第4行/)
+  }
+  assert.equal(staged.length, 1)
+})
+
+test('CSV 键顺序与文件顺序不同时，同商品同仓以较晚成功行的目标为准', async () => {
+  const { parseBudgetedRows } = require('../backend/src/modules/import/importBudget')
+  for (const pair of [['false', 'false '], ['false ', 'false']]) {
+    const fileBuffer = Buffer.from('商品,仓库,数量\n' + pair[0] + ',1,5\n' + pair[1] + ',1,6\n')
+    const inputRows = await parseBudgetedRows(fileBuffer, { entity: 'stock', preserveRowNumbers: true })
+    for (const rejectFirstStage of [false, true]) {
+      const { service, targets, staged } = fixture({ inputRows, failSecondConnection: false, rejectFirstStage })
+      const first = (await service.importStock({ ...options, fileBuffer })).data
+      assert.equal(first.success, rejectFirstStage ? 1 : 2)
+      assert.equal(targets.get('false'), 6)
+      assert.equal((await service.importStock({ ...options, fileBuffer })).data.success, 2)
+      assert.equal(targets.get('false'), 6)
+      assert.equal(staged.length, rejectFirstStage ? 1 : 2)
+    }
+  }
+})
+
+test('数值编码 0 和文本编码 0 一致，空编码仍不能暂存', async () => {
+  const inputRows = [batchRows[0], ['0', 1, 1], [0, 1, 7], ['', 1, 8]]
+  const { service, targets } = fixture({ inputRows, failSecondConnection: false })
+  const { data } = await service.importStock(options)
+  assert.equal(data.totalRows, 3)
+  assert.equal(data.success, 2)
+  assert.equal(targets.get('0'), 7)
+  assert.equal(data.errors.length, 1)
+  assert.match(data.errors[0], /^第4行.*商品编码/)
 })

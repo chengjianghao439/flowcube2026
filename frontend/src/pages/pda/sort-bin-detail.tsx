@@ -79,7 +79,7 @@ export default function PdaSortBinDetailPage() {
           total: summary.totalRequired,
           label: '入格进度',
         } : undefined}
-        right={<PdaRefreshButton loading={isFetching} onRefresh={() => { void refetch() }} />}
+        right={<PdaRefreshButton loading={isFetching} onRefresh={() => refetch()} />}
       />
 
       <div className="flex-1 overflow-y-auto">

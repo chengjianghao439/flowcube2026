@@ -236,6 +236,10 @@ test('已废止的 ERP 直改库存入口必须返回 410 且不再修改容器�
   assert.match(adminCtrl, /410/)
   assert.match(adminCtrl, /ADMIN_PUTAWAY_DEPRECATED/)
   assert.doesNotMatch(adminCtrl, /putawayAll\(/)
+  for (const file of fs.readdirSync(path.join(ROOT, 'backend/src/modules/admin')).filter(file => file.endsWith('.js'))) {
+    const code = readCodeNoLineComments('backend/src/modules/admin/' + file)
+    assert.doesNotMatch(code, /\bexecutePutaway\b|require\(['"]\.\.\/inbound-tasks\//, file)
+  }
 
   const invCtrl = readCodeNoLineComments('backend/src/modules/inventory/inventory.controller.js')
   assert.match(invCtrl, /410/)

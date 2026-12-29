@@ -1,4 +1,4 @@
-import { useRef, useState, type ReactNode } from 'react'
+import { useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { AppDialog } from './AppDialog'
 import { DatePickerResetContext } from './DatePickerResetContext'
 import { Button } from '@/components/ui/button'
@@ -36,21 +36,30 @@ export function QueryDialog({ open, dialogId, title, description, width = 520, c
     field.focus()
     return false
   }
-  function focusCondition(event: Event) {
-    onOpenAutoFocus?.(event)
-    if (event.defaultPrevented) return
+  function firstCondition() {
     // 日期控件聚焦会自动展开日历；优先进入文本条件，其次进入安全的选择入口。
     const available = (field: HTMLElement) => !field.matches(':disabled,[readonly],[aria-disabled="true"]')
       && !field.closest('.fc-date-picker,[hidden],[inert],[aria-hidden="true"]')
     const input = Array.from(bodyRef.current?.querySelectorAll<HTMLInputElement>('input:not([type]),input[type="text"],input[type="search"]') ?? [])
       .find(available)
     const target = input ?? Array.from(bodyRef.current?.querySelectorAll<HTMLElement>('button,[role="combobox"]') ?? []).find(available)
-    if (target) {
-      event.preventDefault()
-      target.focus()
-      input?.select()
-    }
+    return { input, target }
   }
+  function focusCondition(event: Event) {
+    onOpenAutoFocus?.(event)
+    if (event.defaultPrevented) return
+    const { input, target } = firstCondition()
+    if (!target) return
+    event.preventDefault()
+    target.focus()
+    input?.select()
+  }
+  useLayoutEffect(() => {
+    if (!dateReset) return
+    const { input, target } = firstCondition()
+    target?.focus()
+    input?.select()
+  }, [dateReset])
   return (
     <AppDialog open={open} dialogId={dialogId} title={title} defaultWidth={width}
       resizable={false} sizeToContent captureFocusOnOpen descriptionInHeader

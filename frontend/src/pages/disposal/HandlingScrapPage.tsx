@@ -1,3 +1,4 @@
+import { RecoveryListButton } from '@/components/shared/RecoveryListButton'
 import { ActionBar } from '@/components/shared/ActionBar'
 import { Button } from '@/components/ui/button'
 import { useContext, useState } from 'react'
@@ -40,7 +41,7 @@ export default function HandlingScrapPage() {
   const tab = useContext(TabPathContext), location = useLocation(), path = tab || location.pathname + location.search, id = readHandlingSourceId(path)
   if (typeof id !== 'number') return (
     <div className="desktop-document-form flex flex-col gap-3">
-      <ActionBar title="报废单来源" description="核对需要报废的单据来源。" />
+      <ActionBar title="报废单来源" rightActions={<RecoveryListButton path="/disposals" />} description="核对需要报废的单据来源。" />
       <p role="alert" className="rounded-lg border border-destructive/30 bg-destructive/5 p-4 text-sm text-destructive-ink">
         处理来源参数无效，请从来源列表打开。已保留原参数。
       </p>

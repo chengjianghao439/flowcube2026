@@ -211,3 +211,21 @@ test.each(['rejected', 'accepted'] as const)('已发手输换单又切回，仍�
   expect(onStaleInput).toHaveBeenCalledTimes(outcome === 'rejected' ? 1 : 0)
   expect(onScan).toHaveBeenCalledTimes(1)
 })
+
+test('手输长码可一键全选改写，不提交也不退出手输', async () => {
+  const onScan = vi.fn()
+  await act(async () => root.render(<PdaScanner onScan={onScan} />))
+  const code = 'TEST-12345678901234567890'
+  const input = await manual(code)
+  input.setSelectionRange(code.length, code.length)
+  const select = host.querySelector<HTMLButtonElement>('[aria-label="全选条码"]')
+  expect(select).toBeTruthy()
+  await act(async () => select!.click())
+  expect(input.selectionStart).toBe(0)
+  expect(input.selectionEnd).toBe(code.length)
+  expect(document.activeElement).toBe(input)
+  expect(onScan).not.toHaveBeenCalled()
+  await act(async () => input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })))
+  expect(host.querySelector('[data-scanner-manual]')).toBeNull()
+  expect(host.textContent).not.toContain(code)
+})

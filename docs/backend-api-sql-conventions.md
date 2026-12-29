@@ -28,6 +28,10 @@
 
 ## 操作日志和流式响应
 
+连接在响应完成前断开时，HTTP 诊断记录原请求号、脱敏路径、耗时和 `transport=closed`，状态留空。正常完成和断线最多记一次。断线不计入完成请求的分位数，业务是否成功仍以单据和回执为准。停机排空等待操作意图、操作结果和需留痕的打印轮询落库。空领取和成功心跳仍免记。
+
+`safeJsonParse` 的来源标签应为受控名称。调试时只报告长度，失败时只附加能确认的位置，避免解析器原始异常或正文被上层日志重复记录。服务启动时只准备下载目录，不列出路径和安装包。回归见 `test:round2-runtime`、`test:document-activity`、`test:prelaunch-runtime`。
+
 - 按实际挂载的模块识别操作。在入口去掉查询串，隐藏回执键、条码和编码等动态段。诊断日志另行隐藏会话和提案 UUID。原始路由参数只供业务处理，单据归属、历史关联和授权判断仍使用各自的真实资源。
 - 业务异常与参数校验失败的用户提示可能包含箱码、商品信息或提交的字段名。全局异常处理器在诊断日志中记录分类、方法、脱敏路径、用户、请求号、状态与错误码，业务异常保留原有单号或数字主键，校验失败保留问题数量。详细提示和附加数据仍由原接口返回。业务审计与诊断记录分别核验，回归见 `test:round2-runtime`。
 - 小满流式调用的 HTTP 握手成功只表示已开始传输。操作日志先留待确认记录，收到成功的 `done` 才记 200，收到 `error` 或失败终帧按实际错误码记账，缺少合法错误码时记 500。没有终帧便断开时保持待确认，核对业务回执后再决定后续动作。
@@ -59,6 +63,16 @@
 知识文档仅改正文或资料时，未传 `tags` 则在 SQL 内保留原 JSON 列，不把驱动解码的数组作为值列表绑定。显式传入空数组表示清空，传新列表时沿用现有清理和序列化规则。原 SQL NULL、数字样式和布尔样式的字符串标签都保留原类型。
 
 新建、上传、导入、编辑、启停、删除和别名登记使用已认证请求的 `operatorId`、`operatorName`，兼容服务内原有的 `id`、`name`。修改文档仅更新最后经办人，不改创建人，也不补填历史未知归属。回归见 `tests/wave1-hardening-guards.test.js`。
+
+## 小满会话与只读工具
+
+自动标题只替换发起时的原始标题。内存和 MySQL 逐字核对，区分大小写。已改名则保留员工的新标题，未发起的精炼请求可以省略，已经返回的用量照常统计。自动标题失败不覆盖当前名称。能力列表每项只执行一次原有授权判断。
+
+同一轮首次成功只读后，若连续三步无答复正文且按相同顺序重复使用同一组缓存结果，小满保存对应回执，明确告知尚未完成。切换查询、遇到错误或产生新结果会重新计数。确认接续和写入预览不适用这项提前结束条件。通用步数上限不变。
+
+`math.calculate` 按输入数字的十进制表示求和、均值、比例与增长率，最后按指定位数四舍五入，零位有效。超出安全整数或无法准确输出指定位数时提示核对。金额写入、单据定价与财务计算不经过这项只读调整。
+
+清理工具审计按原保留期和单批预算，从最早的过期记录开始读取。清理已软删会话时保留执行中及结果待核的提案。消息满批后才检查有无余量，删除父会话在同一条 SQL 内复核两类子记录。验证见 `test:agent`、`test:prelaunch-runtime` 和独立库 `smoke:audit-2026-12-02`。
 
 ## 小满业务写入
 
@@ -111,6 +125,8 @@
 新版 PDA 的首次登记和原键重试都提交 `{ surplusRequestVersion: 1, payload: { locationId, qty, remark? } }`，请求键去除首尾空白后须为 1 至 80 个字符。旧服务找不到顶层库位和数量，会在建标前拒绝。新服务拒绝未知版本、混合格式及多余字段。旧客户端仍可使用原平铺字段。两种格式解包后共用字段校验、回执指纹和返回结构。旧服务已受理的平铺请求可能没有回执，升级后查无记录不能据此重发。
 
 ## 事务边界的选择
+
+PDA 销退收货、质检和上架用 `withTransaction` 包裹原业务调用。借连接失败和事务错误一次交给异常处理器，回滚失败仍保留首错。提交和归还连接后才做履约通知和响应。响应写入失败不得再次回滚。已退役的管理员上架入口保留 410 拒绝，不提供执行服务。验证见 `test:tx-lock-order`、`test:inventory-pda-boundary`。
 
 客户常用地址写入按客户串行。新增在同一事务里先锁有效客户，再检查现有 30 条上限并写入。修改、设默认和删除只用预读定位客户，先锁客户，再复核地址仍有效且属于该客户，最后修改默认标记和目标记录。地址已删除应返回 404，不能先移除另一个默认地址。用 `npm run dev:test-db -- smoke:security-scan-remediation` 复验同一客户竞争最后一个位置及并发删除。
 
@@ -165,7 +181,7 @@
 
 - `loadPromptContextForActor` 保留 `memoryItems`（供 Prompt 使用的文本摘要）的同时返回 `structuredMemories`（启用且未越仓的原始对象数组），`agent/src/habits-apply.js` 优先消费 `structuredMemories`，确保默认仓与客户/商品简称自动生效。
 - `graphRepeatSaleOrder` 读取客户画像 `lastOrder.items` 时使用 `Number(it.qty ?? it.quantity)` 并按当前仓库范围校验复用 `lastOrder.warehouseId`。
-- `/api/assistant/chat-stream` 每 15s 发送 `: ping\n\n` SSE 心跳并监听 `req.on('close')` 清理定时器，避免弱网或中间反代空闲断流。
+- `/api/assistant/chat-stream` 每 15s 发送 `: ping\n\n` SSE 心跳并监听 `res.on('close')` 清理定时器，避免弱网或中间反代空闲断流。
 - `pdaSession.js` 对 `last_seen_at` 展示字段按 `(sessionId, deviceId)` 做 30s 内存节流并并行更新两张表，不改变设备停用、会话吊销或换仓即时拒绝规则。
 - **Wave 2 数据库与查询防抖（2026-11-30）**：`fulfillment.worker.js` 先无锁读快照比对履约事项差异，无变化直接跳过不加主表 `FOR UPDATE` 行锁；`notifications.service.js` 并行发查并改写 `DATE_SUB` 走索引、非测试环境加 30s 响应缓存与 5m 呆滞库存缓存；`scheduler.js` 的 `stock-drift-check` 前置校验 Webhook 与当日去重；`inventory.service.getAvailabilityByProducts` 子查询补 `AND product_id IN (?)`；`purchase.service.findAll` 改两段式批量聚合；`sale.service.findById` 明细聚合下推 `WHERE order_id = ?`；`warehouse-tasks.query.js` 限定本任务包裹 ID 查打印记录；`dashboard.service.getSummary` 三次库存扫描合并为一次；`reports.query.js` 对账去冗余 COUNT 且 `type=2` 跳过 `inbound_tasks` 关联、待办低于进价收敛近 90 天；`search.service.js` 限制并发至 4 路防连接池打满；`opLogger.js` 无需写 `document_operation_events` 时省去独立事务包装；`errorHandler.js` 将 MySQL 死锁/锁超时映射为 409/503 重试提示。
 - **Wave 3 小满并行化与能力扩展（2026-11-30）**：`reports.profile.js` 客户/供应商画像独立统计改为 `Promise.all` 并支持 `skipLastOrder`/`skipReturnSummary`；`order-check.service.js` 启用轻量画像 + 60s 主体缓存并在 `entity-notes` 变更时主动失效；`agent/src/planner.js` 与 `agent/src/agent.js` 并行化多工具/多仓查库/多行销售预览取价，规划器新增接入既有 7 个 L1 只读工具与 `logistics.track`、`transfer.list`、`stockcheck.list` 三个只读工具，并在规划器无任务回复中返回 `detachTask: true, keepReferences: true`。
@@ -220,6 +236,8 @@
 `GET /api/sorting-bins/scan` 的可选 `taskId` 是普通商品码精确、模糊查询的限定条件，须为正安全整数，与仓库范围同时生效。取货码仍先按当前有效取货归属解析。实际分拣确认沿原服务端任务、格号、权限和数量校验。
 
 ## 2026-11-13 已应用条件的列表导出
+
+通用导出和分域导出共用 `export.format.js` 的日期戳与载荷构造，沿用北京时间、行数上限和长字段换行。各业务入口仍负责列表条件、范围和快照。
 
 采购与销售明细报表的汇总、排行、趋势和明细导出共用当前连接上的同一只读快照。先核对总数，超过 `EXPORT_MAX_ROWS` 即拒绝。明细与汇总行数不符时不生成文件。先释放数据库连接，再生成工作簿。筛选已取消订单时标题也应标明已取消。
 
@@ -905,3 +923,9 @@ Excel 日期单元格将 mysql2 的北京时间业务时刻转换为 UTC 分量�
 迁移 364 保留 031 建立的 `idx_created_at(created_at)`。仅当 212 的 `idx_wt_events_created_at` 与它都是可见、无前缀、无备注、非唯一的升序单列 BTREE 时，在线移除后者。已移除可重跑，保留项缺失或任一项定义异常即停。严格对账在迁移后检查保留项的列序、类型、可见性与旧名缺失。回归见 `test:migration-numbering` 与 `tests/schema-reconcile.smoke.test.js`。
 
 上线前应核实两索引和应用外按名引用、备份及元数据锁等待。维护期执行，无法在线移除时停止，不自动改用复制表。若外部消费者仍需要旧名称，须经评估后单独以原定义补建并复核对账契约，不修改历史迁移或其记录。
+
+## 物流和会话清理的时间索引
+
+迁移 365 给物流轨迹按创建时间、刷新记录按撤销时间、会话族按撤销和创建时间补齐索引。先检查三个表和目标键，同名异形、异名等价或缺表时，在第一条 DDL 前停止。已有合规索引可重跑。只使用在线 DDL，执行前核实备份、空间、元数据锁和现有索引。部分完成时先逐表核对，再按迁移未完成处置流程恢复。严格对账按列序、唯一性、可见性和升序 BTREE 形状校验。
+
+会话族有撤销时间时只看撤销时间，否则看创建时间。两种情况都须超过七天且无任何刷新记录才能删除。已撤销的刷新记录同样保护关联的会话族。保留每次 500 行、最多四批和原有的时间预算。批次上限不保证单次 SQL 在预算内返回。回归见 `test:migration-numbering`、`tests/schema-reconcile.smoke.test.js` 和 `smoke:security-scan-remediation`。

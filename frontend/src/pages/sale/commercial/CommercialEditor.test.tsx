@@ -15,6 +15,7 @@ import { useWorkspaceStore } from '@/store/workspaceStore'
 import { PERMISSIONS } from '@/lib/permission-codes'
 import { setApiClientBaseURL } from '@/api/client'
 import { toast } from '@/lib/toast'
+import * as saleApi from '@/api/sale'
 const mocks = vi.hoisted(() => ({ query: vi.fn(), preview: vi.fn(), execute: vi.fn(), get: vi.fn(), qtyPolicies: vi.fn().mockResolvedValue([]), defaults: { baseURL: '/a' }, apiListeners: new Set<() => void>() }))
 vi.mock('@/api/products', async importOriginal => ({ ...await importOriginal<typeof import('@/api/products')>(), getProductQtyPoliciesApi: mocks.qtyPolicies }))
 vi.mock('@/api/client', () => ({ default: { defaults: mocks.defaults }, getApiClientBaseURL: () => mocks.defaults.baseURL, subscribeApiClientBaseURL: (fn: () => void) => { mocks.apiListeners.add(fn); return () => mocks.apiListeners.delete(fn) }, setApiClientBaseURL: (url: string) => { if (mocks.defaults.baseURL !== url) { mocks.defaults.baseURL = url; mocks.apiListeners.forEach(fn => fn()) } } }))
@@ -668,6 +669,31 @@ test('actual gate different SO creates an independent draft and leaves SO80 unkn
   })
 })
 
+
+test('新销售单重查仅恢复普通行的可选报价，保留手工价，主动填入后按四位保存', async () => {
+  const history = vi.spyOn(saleApi, 'getCustomerPriceHistoryApi').mockRejectedValueOnce(new Error('读取中断'))
+    .mockResolvedValue([{ orderId: 7, orderNo: 'SL7', orderDate: '2026-12-01', quantity: 1, unit: '个', unitPrice: 1.2345 }])
+  try {
+    await mount(async () => {
+      await click('选择客户'); await click('确认客户B'); await click('选择仓库')
+      await click('添加商品'); await click('选A')
+      expect(history).not.toHaveBeenCalled()
+      await click('添加商品'); await click('选普通')
+      await change('普通成交单价', '8.7654')
+      await click('查价失败 重试')
+      expect(history.mock.calls.map(call => call.slice(0, 2))).toEqual([[2, 11], [2, 11]])
+      expect(entryControl('普通成交单价')!.value).toBe('8.7654')
+      expect(mocks.execute).not.toHaveBeenCalled()
+      await click('¥1.2345')
+      await click('保存草稿')
+      expect(mocks.execute.mock.calls[0][0].operation.body.commercialGroups).toMatchObject([
+        { kind: 'kit', unitPrice: 100 }, { kind: 'ordinary', productId: 11, unitPrice: 1.2345, priceSource: 'manual' },
+      ])
+    }, undefined, false, undefined, true)
+  } finally {
+    history.mockRestore()
+  }
+})
 
 test('standard new sale opens the shared editor and saves ordinary plus kit as separate commercial groups', async () => {
   await mount(async () => {

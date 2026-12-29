@@ -430,3 +430,30 @@ test('操作列拖到最右前支持键盘调整，最右列无外侧拖柄且�
   expect(onAction).toHaveBeenCalledOnce()
   expect(onRowDoubleClick).not.toHaveBeenCalled()
 })
+
+test('宽表一键查看首末列，键盘不截获输入框或修改键', () => {
+  vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(380)
+  vi.spyOn(HTMLElement.prototype, 'scrollWidth', 'get').mockReturnValue(910)
+  render()
+  const scroll = host.querySelector<HTMLElement>('[data-table-scroll]')!
+  const key = (target: HTMLElement, value: string, ctrlKey = false) => {
+    const event = new KeyboardEvent('keydown', { key: value, ctrlKey, bubbles: true, cancelable: true })
+    target.dispatchEvent(event)
+    return event.defaultPrevented
+  }
+  const last = host.querySelector<HTMLButtonElement>('[aria-label="查看末列"]')
+  expect(last).toBeTruthy()
+  act(() => last!.click())
+  expect(scroll.scrollLeft).toBe(530)
+  const input = document.createElement('input')
+  scroll.append(input)
+  expect(key(input, 'Home')).toBe(false)
+  expect(key(scroll, 'Home', true)).toBe(false)
+  expect(scroll.scrollLeft).toBe(530)
+  expect(key(scroll, 'Home')).toBe(true)
+  expect(scroll.scrollLeft).toBe(0)
+  expect(key(scroll, 'End')).toBe(true)
+  expect(scroll.scrollLeft).toBe(530)
+  act(() => host.querySelector<HTMLButtonElement>('[aria-label="查看首列"]')!.click())
+  expect(scroll.scrollLeft).toBe(0)
+})

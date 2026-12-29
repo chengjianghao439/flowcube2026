@@ -31,7 +31,7 @@ export default function NotificationBell() {
   const { can } = usePermission()
   const canView = can(PERMISSIONS.DASHBOARD_VIEW)
 
-  const { data, isError, isPending, refetch } = useQuery({
+  const { data, isError, isPending, isFetching, refetch } = useQuery({
     queryKey: ['notifications'],
     queryFn: getNotificationsApi,
     enabled: canView,
@@ -84,7 +84,7 @@ export default function NotificationBell() {
       <PopoverTrigger asChild>
       <IconButton
         icon={Bell}
-        label={`通知中心${total > 0 ? `，${total} 条待处理` : ''}`}
+        label={`通知中心${total > 0 ? `，${total} 条待处理` : ''}${isError ? '，通知未更新' : ''}`}
         className="relative h-9 w-9 rounded-[8px] text-muted-foreground hover:text-foreground"
         badge={total > 0 ? (
           <span className="absolute -top-0.5 -right-0.5 min-w-[18px] h-[18px] bg-destructive text-destructive-foreground text-xs rounded-[6px] flex items-center justify-center px-1 font-bold leading-none tabular-nums">
@@ -108,11 +108,19 @@ export default function NotificationBell() {
               )}
             </div>
 
+            {isError && sorted.length > 0 && (
+              <div role="alert" className="flex shrink-0 items-center justify-between gap-2 border-b bg-warning/10 px-4 py-2 text-sm text-warning-ink">
+                <span>刷新失败，显示上次读取的事项</span>
+                <Button type="button" variant="outline" size="sm" disabled={isFetching} onClick={() => void refetch()}>
+                  {isFetching ? '刷新中' : '重试'}
+                </Button>
+              </div>
+            )}
             {/* 内容 */}
             {isError && sorted.length === 0 ? (
               <div role="alert" className="space-y-2 py-8 text-center">
                 <p className="text-sm text-destructive-ink">通知读取失败</p>
-                <Button variant="outline" size="sm" onClick={() => void refetch()}>重试</Button>
+                <Button type="button" variant="outline" size="sm" disabled={isFetching} onClick={() => void refetch()}>{isFetching ? '刷新中' : '重试'}</Button>
               </div>
             ) : isPending ? (
               <p className="py-8 text-center text-sm text-muted-foreground" role="status">正在加载通知…</p>

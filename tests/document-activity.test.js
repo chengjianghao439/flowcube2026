@@ -22,6 +22,7 @@ const vm = require('node:vm')
 const path = require('node:path')
 function load(file, dependencies) {
   const context = { module: { exports: {} }, exports: {}, require: name => {
+    if (name === '../utils/httpDrain') return require('../backend/src/utils/httpDrain')
     if (name==='./document-history-scope') return require('../backend/src/modules/document-activity/document-history-scope')
     if (Object.hasOwn(dependencies, name)) return dependencies[name]
     throw Error(`Unexpected dependency ${name}`)

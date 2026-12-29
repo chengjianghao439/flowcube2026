@@ -501,6 +501,7 @@ export default function CommercialEditor({
           {row.input.kind === 'ordinary' ? (
             <CustomerPriceHistoryHint
               history={historyByProduct.get(row.input.productId)}
+              lookup={historyByProduct.lookup(row.input.productId)}
               currentUnit={row.unit || ''}
               disabled={locked || row.unit !== row.baseUnit}
               onSelect={(unitPrice) => update(row.input.lineKey, {

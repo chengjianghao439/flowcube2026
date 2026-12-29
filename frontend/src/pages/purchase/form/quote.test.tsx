@@ -280,6 +280,69 @@ test.each(['编辑', '复制'])('%s商品基本单位已变，保留原显示并
   expect(before.items![0].unit).toBe('件')
 })
 
+test('重查单位保留数量、手工价和备注，换算按当前箱价预览，点选才生效', async () => {
+  state.product.mockRejectedValueOnce(new Error('未能读取'))
+  await open()
+  await type(price(), '8.7654')
+  await type(host.querySelector<HTMLInputElement>('input[data-entry-input]')!, '3')
+  const remark = price().closest('tr')!.querySelector<HTMLInputElement>('input[data-grid-col="remark"]')!
+  await type(remark, '保留原备注')
+  await click('重查单位')
+  expect(state.product).toHaveBeenCalledTimes(2)
+  expect(state.history).toHaveBeenCalledTimes(1)
+  expect(price().value).toBe('8.7654')
+  expect(remark.value).toBe('保留原备注')
+  expect(host.querySelector<HTMLInputElement>('input[data-entry-input]')!.value).toBe('3')
+  await unit('箱')
+  expect(historyCell().textContent).toContain('原 ¥120/箱')
+  expect(historyCell().querySelector('button')?.textContent).toContain('240 元/箱')
+  expect(historyCell().querySelector('button')?.title).toContain('24 件')
+  expect(price().value).not.toBe('240')
+  await take()
+  expect(price().value).toBe('240')
+})
+
+test('重查历史价不会覆盖刚输入的手工价', async () => {
+  state.history.mockRejectedValueOnce(new Error('读取失败'))
+  await open('新建')
+  await type(price(), '5.4321')
+  expect(historyCell().textContent).toContain('重试')
+  await take()
+  expect(price().value).toBe('5.4321')
+  expect(state.history).toHaveBeenCalledTimes(2)
+  await take()
+  expect(price().value).toBe('10')
+})
+
+test('一行单位读取缓慢不能阻塞其他商品报价，同品只取一次单位', async () => {
+  const order = original()
+  const item = order.items![0]
+  order.items = [item, { ...item, id: 2, productId: 12 }, { ...item, id: 3 }]
+  state.product.mockImplementation((id: number) => id === 11 ? Promise.resolve(product()) : new Promise(() => {}))
+  await open('编辑', order)
+  expect(state.product).toHaveBeenCalledTimes(2)
+  expect(state.history).toHaveBeenCalledTimes(2)
+  await take()
+  expect(price().value).toBe('10')
+  expect(host.textContent).toContain('核对单位中')
+})
+
+test('重查单位期间重新选择同品，迟到的响应不能盖掉新包装和刚改的单价', async () => {
+  let finish!: (value: ReturnType<typeof product>) => void
+  state.product.mockRejectedValueOnce(new Error('未能读取')).mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+  await open()
+  await click('重查单位')
+  await click('演示品')
+  await click('选择演示品')
+  await type(price(), '8.7654')
+  await act(async () => finish(product(12, '包')))
+  expect(price().value).toBe('8.7654')
+  expect(host.textContent).not.toContain('基本单位已变')
+  await unit('箱')
+  await take()
+  expect(price().value).toBe('240')
+})
+
 test('当前商品资料读取失败，手工价不被替换', async () => {
   state.product.mockRejectedValue(new Error('无当前资料'))
   await open()

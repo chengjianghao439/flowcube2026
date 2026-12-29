@@ -763,7 +763,7 @@ export default function PdaPackPage() {
             <span className="text-xs font-medium tabular-nums text-muted-foreground">
               {pkgError ? '箱子暂不可读取' : `${doneBoxes}/${totalBoxes} 箱`}
             </span>
-            <PdaRefreshButton loading={pkgFetching} onRefresh={() => { void refetchTask(); void refetchPackages() }} />
+            <PdaRefreshButton loading={pkgFetching} onRefresh={() => Promise.all([refetchTask(), refetchPackages()])} />
           </div>
         )}
       />

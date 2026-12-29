@@ -34,16 +34,40 @@ async function findRun(userId, requestKey) {
   return row
 }
 
-async function openStockImportRun({ scopeWarehouseIds, fileBuffer, originalName, operator, requestKey, dataRows }) {
+async function openStockImportRun({ scopeWarehouseIds, fileBuffer, originalName, operator, requestKey, dataRows, legacyCount, blankIndices }) {
   const userId = stockImportOwner(operator)
   const bodySha256 = createHash('sha256').update(fileBuffer).digest('hex')
   const key = stockImportRequestKey(requestKey ?? `stock-import:${bodySha256}`)
-  const check = row => {
+  const check = async row => {
     const run = authorizedRun(row, scopeWarehouseIds)
-    if (run.bodySha256 !== bodySha256 || run.totalRows !== dataRows.length) {
+    // 已按原操作者核对存量批次及仓库权限，文件字节完全一致才兼容旧行数。
+    if (run.bodySha256 !== bodySha256 || (run.totalRows !== dataRows.length && run.totalRows !== legacyCount)) {
       throw new AppError('同一导入批次只能继续使用原文件', 409, 'STOCK_IMPORT_CONTENT_CHANGED')
     }
-    return { ...run, requestKey: key }
+    // 在首行处理前同步进度，即使续传中断，状态查询也能看到完整行数。
+    // 空白行只解除旧的失败提示，保留原行标识，不能覆盖成功回执。
+    if (run.totalRows !== dataRows.length || blankIndices.length) {
+      const conn = await pool.getConnection()
+      try {
+        await conn.beginTransaction()
+        if (run.totalRows !== dataRows.length) {
+          await conn.query('UPDATE inventory_stock_import_runs SET total_rows=? WHERE batch_id=?', [dataRows.length, run.batchId])
+        }
+        if (blankIndices.length) {
+          await conn.query(
+            'UPDATE inventory_stock_import_rows SET error_message=NULL WHERE batch_id=? AND row_index IN (?) AND applied=0',
+            [run.batchId, blankIndices],
+          )
+        }
+        await conn.commit()
+      } catch (error) {
+        await conn.rollback()
+        throw error
+      } finally {
+        conn.release()
+      }
+    }
+    return { ...run, totalRows: dataRows.length, requestKey: key }
   }
   const existing = await findRun(userId, key)
   if (existing) return check(existing)
@@ -87,11 +111,13 @@ async function claimRow(conn, batchId, rowIndex) {
   return Boolean(row.applied)
 }
 
-async function hasLaterAppliedRow(conn, batchId, rowIndex, productId, warehouseId) {
+async function hasLaterAppliedRow(conn, batchId, laterRows, productId, warehouseId) {
+  const { nextLegacy, legacyCount, nextExtra } = laterRows
   const [[later]] = await conn.query(
     `SELECT 1 FROM inventory_stock_import_rows
-      WHERE batch_id=? AND product_id=? AND warehouse_id=? AND row_index>? AND applied=1 LIMIT 1`,
-    [batchId, productId, warehouseId, rowIndex],
+      WHERE batch_id=? AND product_id=? AND warehouse_id=? AND applied=1
+        AND ((row_index>=? AND row_index<?) OR row_index>=?) LIMIT 1`,
+    [batchId, productId, warehouseId, nextLegacy, legacyCount, nextExtra],
   )
   return Boolean(later)
 }
@@ -121,7 +147,11 @@ async function readProgress({ batchId, totalRows, requestKey }) {
     [batchId],
   )
   const success = rows.filter(row => row.applied).length
-  return { batchId, requestKey, success, totalRows, errors: rows.filter(row => !row.applied && row.error_message).map(row => row.error_message) }
+  // 新补报的缺编码行占用旧回执之后的槽位。进度包含这些行，报错按文件行号排列。
+  const errors = rows.filter(row => !row.applied && row.error_message).map(row => row.error_message)
+  const line = message => Number(/^第(\d+)行/.exec(message)?.[1] ?? Infinity)
+  errors.sort((a, b) => line(a) - line(b))
+  return { batchId, requestKey, success, totalRows, errors }
 }
 
 async function getStockImportStatus({ requestKey, operator, scopeWarehouseIds }) {

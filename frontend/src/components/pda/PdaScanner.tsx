@@ -245,7 +245,7 @@ export default function PdaScanner({
       <div
         data-testid="pda-scan-area"
         data-scan-pulse={scanPulse ?? undefined}
-        className={`flex min-h-[48px] items-center gap-2.5 rounded-xl border px-3 py-1 transition-all motion-reduce:transition-none ${
+        className={`flex min-h-[48px] items-center ${manualMode ? 'flex-wrap gap-x-2 gap-y-0' : 'gap-2.5'} rounded-xl border px-3 py-1 transition-all motion-reduce:transition-none ${
           scanPulse === 'ok'
             ? 'pda-scan-pulse-ok '
             : scanPulse === 'err'
@@ -310,9 +310,16 @@ export default function PdaScanner({
         </div>
 
         {/* 右侧操作：去嵌套边框，改用细分割线 + 紧凑操作按钮 */}
-        <div className="flex shrink-0 items-center gap-1">
+        <div className={`flex shrink-0 items-center gap-1 ${manualMode ? 'w-full justify-end border-t' : ''}`}>
           {manualMode ? (
             <>
+              {!sensitiveManualEntry && manualValue.length > 0 && (
+                <button type="button" aria-label="全选条码" disabled={paused}
+                  onClick={() => focusManualInput(true)}
+                  className="mr-auto min-h-11 min-w-11 rounded-lg px-2 text-xs font-medium text-info-ink hover:bg-muted disabled:opacity-40 focus-visible:ring-2 focus-visible:ring-ring">
+                  全选条码
+                </button>
+              )}
               {manualValue.trim() && (
                 <button
                   type="button"

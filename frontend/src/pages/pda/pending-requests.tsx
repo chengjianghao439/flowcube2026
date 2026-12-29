@@ -6,7 +6,7 @@
  * 提供「前往原页面」、「查询原结果」与（仅对归属不明的历史记录）「清除历史记录」入口。
  * 查询与清除严格复用 useCriticalPdaAction 的同源身份、固定配置、指纹与单据归属校验。
  */
-import { useEffect, useState, useSyncExternalStore } from 'react'
+import { useState, useSyncExternalStore } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useQueryClient } from '@tanstack/react-query'
 import { CircleCheck } from 'lucide-react'
@@ -39,8 +39,10 @@ import { getDeviceBindingGeneration, getDeviceBindingSnapshot, getDeviceCredenti
 import { matchingCompactTerminal } from '@/lib/criticalTerminalStorage'
 import { isPackManagedAction, packageReceiptNotice, resolvePackPendingSpec } from '@/lib/pdaPackRecovery'
 import { criticalTerminalKey } from '@/lib/pendingRequestStorage'
-import { splitEndpoint } from '@/lib/pdaSplitRecovery'
-import { listOwnedPdaKitQueries, type KitQueryRecord } from '@/lib/kitOperationRecovery'
+import { useAuthStore } from '@/store/authStore'
+import { useOwnedPdaKitQueries } from '@/hooks/useOwnedPdaKitQueries'
+import { reloadSplitRecovery, splitEndpoint } from '@/lib/pdaSplitRecovery'
+import { notifyKitQueryChange } from '@/lib/kitOperationRecovery'
 import { formatDisplayDateTime } from '@/lib/dateTime'
 import { formatPdaActionError } from '@/utils/displayFormatters'
 import { outboundTarget, readOutboundBody } from '@/lib/pdaMiscOutboundRecovery'
@@ -176,7 +178,7 @@ function assertExtraReceiptBinding(
 export default function PdaPendingRequestsPage() {
   const navigate = useNavigate()
   const qc = useQueryClient()
-  const { records, removePending, discardUnclaimed, discardLegacyStockcheck, storageError, isPendingCurrent } = usePendingRequests()
+  const { records, removePending, discardUnclaimed, discardLegacyStockcheck, storageError, refreshEmptyRead, isPendingCurrent } = usePendingRequests()
   useSyncExternalStore(subscribeDeviceBinding, getDeviceBindingSnapshot, getDeviceBindingSnapshot)
   const canViewCheck = usePdaWriteAccess(PERMISSIONS.STOCKCHECK_VIEW)
   const canUpdateCheck = usePdaWriteAccess(PERMISSIONS.STOCKCHECK_UPDATE)
@@ -189,16 +191,17 @@ export default function PdaPendingRequestsPage() {
   const hiddenOutbound = (record: PendingRequestRecord) => !!outboundTarget(record.action) && !sameBoundWarehouse(record)
   const splitRecovery = usePdaSplitRecovery({ active: false })
   const splitRecords = splitRecovery.records.filter(r => r.endpoint === splitEndpoint())
-  const [kitRecords, setKitRecords] = useState<KitQueryRecord[]>(() => listOwnedPdaKitQueries())
-  useEffect(() => {
-    const sync = () => setKitRecords(listOwnedPdaKitQueries())
-    window.addEventListener('flowcube:kit-query-change', sync)
-    window.addEventListener('storage', sync)
-    return () => {
-      window.removeEventListener('flowcube:kit-query-change', sync)
-      window.removeEventListener('storage', sync)
-    }
-  }, [])
+  const { records: kitRecords, error: kitError } = useOwnedPdaKitQueries()
+  const readErrors = [storageError && '作业', splitRecovery.error && '拆箱', kitError && '拣货退回'].filter(Boolean)
+  const [checkedAt, setCheckedAt] = useState('')
+  function refreshRecords() {
+    refreshEmptyRead()
+    const accountId = useAuthStore.getState().user?.id
+    if (accountId != null) reloadSplitRecovery(accountId)
+    notifyKitQueryChange()
+    setCheckedAt(new Date().toLocaleTimeString('zh-CN', { hour12: false, timeZone: 'Asia/Shanghai' }))
+    return qc.invalidateQueries()
+  }
   const { flash, ok, err, warn } = usePdaFeedback()
   const networkStatus = useNetworkStatus()
   const [checkingKey, setCheckingKey] = useState<string | null>(null)
@@ -300,7 +303,7 @@ export default function PdaPendingRequestsPage() {
       <PdaHeader
         title="待确认操作"
         onBack={() => navigate('/pda')}
-        right={<PdaRefreshButton onRefresh={() => { void qc.invalidateQueries() }} />}
+        right={<PdaRefreshButton onRefresh={refreshRecords} />}
       />
       <PdaFlash flash={flash} />
 
@@ -308,9 +311,10 @@ export default function PdaPendingRequestsPage() {
         {totalCount > 0 && (
           <p className="text-xs text-muted-foreground tabular-nums">共 {totalCount} 条待确认</p>
         )}
-        {storageError && (
+        {readErrors.length > 0 && (
           <div role="alert" className="rounded-xl border border-destructive/30 bg-destructive/10 p-3 text-xs text-destructive-ink">
-            {storageError}
+            <p>{readErrors.join('、')}记录读取不完整，请勿重复提交。</p>
+            <p>请保留本机记录，刷新后核对原单和实物。仍无法读取时请联系管理员。</p>
           </div>
         )}
 
@@ -354,11 +358,14 @@ export default function PdaPendingRequestsPage() {
           </PdaCard>
         ))}
 
-        {totalCount === 0 ? (
+        {checkedAt && !readErrors.length && (
+          <p role="status" className="text-xs text-muted-foreground">{checkedAt} 已刷新本机列表，业务结果请逐条核对。</p>
+        )}
+        {totalCount === 0 && !readErrors.length ? (
           <PdaEmptyCard
             icon={<CircleCheck className="h-12 w-12 text-success-ink" />}
             title="当前没有待确认操作"
-            description="所有关键提交结果都已核对完毕，可继续正常作业。"
+            description="当前账号在本机没有待确认记录。如仍有疑问，请先核对原单。"
             actionText="返回工作台"
             onAction={() => navigate('/pda')}
           />

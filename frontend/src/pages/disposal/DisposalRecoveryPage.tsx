@@ -1,3 +1,4 @@
+import { RecoveryListButton } from '@/components/shared/RecoveryListButton'
 import PageHeader from '@/components/shared/PageHeader'
 import { EmptyState } from '@/components/shared/EmptyState'
 import { useOwnHandlingRecords, useDisposalHandlingOperation } from '@/hooks/useDisposalHandlingOperation'
@@ -52,7 +53,7 @@ function HandlingRecords() {
 /** Auth-only，本人查询；不挂业务详情、审批、仓库、建议或执行表单。 */
 export default function DisposalRecoveryPage() {
   const { records, error } = useOwnDisposalRecords()
-  return <div className="space-y-4"><PageHeader title="报废结果核对"
+  return <div className="space-y-4"><PageHeader title="报废结果核对" actions={<RecoveryListButton path="/disposals" />}
         description="这里只核对本人在原服务器发出的报废请求。查看或执行权限撤回后仍可查询；重试须有当前执行权限和仓库范围。"  />
 
     {error ? <p role="alert" className="rounded-lg border border-destructive/30 bg-destructive/5 p-3 text-sm text-destructive-ink">{error}</p> : <Records key={`disposal-${disposalEpoch()}`} records={records} />}

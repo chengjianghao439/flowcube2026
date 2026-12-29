@@ -48,13 +48,22 @@ export function useTableScroll(pinEdges = false, viewportRef?: RefObject<HTMLDiv
       if (focus.left < left) scroll.scrollLeft -= Math.ceil(left - focus.left)
       else if (focus.right > right) scroll.scrollLeft += Math.ceil(focus.right - right)
     }
+    const jumpToEdge = (event: KeyboardEvent) => {
+      if (remaining <= 1 || event.target !== scroll || event.defaultPrevented || event.isComposing
+        || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return
+      if (event.key !== 'Home' && event.key !== 'End') return
+      event.preventDefault()
+      scroll.scrollLeft = event.key === 'End' ? remaining : 0
+    }
     measure()
+    scroll.addEventListener('keydown', jumpToEdge)
     if (pinEdges) scroll.addEventListener('focusin', revealHeader)
     scroll.addEventListener('scroll', markEdges, { passive: true })
     const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(measure)
     observer?.observe(scroll)
     observer?.observe(table)
     return () => {
+      scroll.removeEventListener('keydown', jumpToEdge)
       scroll.removeEventListener('scroll', markEdges)
       if (pinEdges) scroll.removeEventListener('focusin', revealHeader)
       observer?.disconnect()

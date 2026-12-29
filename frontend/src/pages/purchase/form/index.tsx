@@ -1,3 +1,4 @@
+import { progressPercent } from '@/lib/progressPercent'
 import { TableScrollArea } from '@/components/shared/TableScrollArea'
 import { OrderEntryUnitSelect } from '@/components/shared/OrderEntryUnitSelect'
 import { getWorkspaceListPath } from '@/lib/workspaceListNavigation'
@@ -111,7 +112,7 @@ async function loadPurchaseUnits(id: number) {
 function withPurchaseUnits(item: DraftItem, data: Awaited<ReturnType<typeof loadPurchaseUnits>>): DraftItem {
   const changed = data.currentBase && data.currentBase !== item.unit
   return {
-    ...item, units: changed ? [] : data.units, unitReadFailed: data.failed,
+    ...item, units: changed ? [] : data.units, unitReadFailed: data.failed || !data.currentBase?.trim(),
     quoteState: { ...item.quoteState, currentBase: data.currentBase },
   }
 }
@@ -297,14 +298,24 @@ function FormView({ closeTab, tabPath, editOrder, copyOrder, onSaved, onEditConf
     const productIds = [...new Set(src.filter(i => i.productId > 0).map(i => i.productId))]
     if (!productIds.length) return
     let cancelled = false
-    Promise.all(productIds.map(async pid => [pid, await loadPurchaseUnits(pid)] as const)).then(pairs => {
+    // 一起到达的单位资料只遍历一次明细，慢行不影响已返回的商品。
+    let batch = new Map<number, Awaited<ReturnType<typeof loadPurchaseUnits>>>()
+    function applyBatch() {
       if (cancelled) return
-      const map = new Map(pairs)
+      const ready = batch
+      batch = new Map()
       setItems(prev => prev.map(i => {
-        const data = map.get(i.productId)
+        const data = ready.get(i.productId)
         return data && !i.quoteState?.readId ? withPurchaseUnits(i, data) : i
       }))
-    })
+    }
+    for (const id of productIds) {
+      void loadPurchaseUnits(id).then(data => {
+        if (cancelled) return
+        if (!batch.size) queueMicrotask(applyBatch)
+        batch.set(id, data)
+      })
+    }
     return () => { cancelled = true }
   }, [editOrder, copyOrder])
 
@@ -384,6 +395,20 @@ function FormView({ closeTab, tabPath, editOrder, copyOrder, onSaved, onEditConf
     }
   }
 
+  function retryUnits(item: DraftItem) {
+    const readId = ++unitReadId.current
+    setItems(prev => prev.map(i => i._key === item._key && i.productId === item.productId && i.unitReadFailed
+      ? { ...i, unitReadFailed: false, quoteState: { ...i.quoteState, readId } } : i))
+    readLineUnits(item._key, item.productId, readId)
+  }
+
+  function readLineUnits(key: number, productId: number, readId: number) {
+    void loadPurchaseUnits(productId).then(data => {
+      setItems(prev => prev.map(i => i._key === key && i.productId === productId && i.quoteState?.readId === readId
+        ? withPurchaseUnits(i, data) : i))
+    })
+  }
+
   function handleFinderConfirm(product: ProductFinderResult) {
     if (finderItemKey === null) return
     const k = finderItemKey
@@ -407,10 +432,7 @@ function FormView({ closeTab, tabPath, editOrder, copyOrder, onSaved, onEditConf
       return prev.some(i => i._key === k) ? prev.map(i => i._key === k ? replacement : i) : [...prev, replacement]
     })
     // 拉该商品多计量单位，供单位下拉（无辅助单位则只保留基本单位、下拉不出现）
-    void loadPurchaseUnits(product.id).then(data => {
-      setItems(prev => prev.map(i => i._key === k && i.productId === product.id && i.quoteState?.readId === readId
-        ? withPurchaseUnits(i, data) : i))
-    })
+    readLineUnits(k, product.id, readId)
   }
 
   function handleSupplierConfirm(result: FinderResult) {
@@ -510,6 +532,12 @@ function FormView({ closeTab, tabPath, editOrder, copyOrder, onSaved, onEditConf
     const offer = latest && purchaseQuote(item, latest)
     const currentRate = item.units?.find(u => u.unitName === item.entryUnit)?.conversionRate
     const changedRate = item.entryUnit !== item.unit && item.conversionRate != null && currentRate != null && currentRate !== item.conversionRate
+    const targetUnit = item.entryUnit || item.unit
+    const useQuote = () => {
+      if (!latest || paused) return
+      setItems(prev => prev.map(i => i._key === item._key && i.productId === item.productId
+        && i.quoteState?.readId === item.quoteState?.readId ? applyQuotedPrice(i, latest) : i))
+    }
     const quantityError = Number.isNaN(item.quantity)
       ? (item.quantityInput.trim() ? (item.allowDecimal ? '采购数量须为正数且最多两位小数' : '采购数量必须是正整数') : '请输入采购数量')
       : null
@@ -541,27 +569,33 @@ function FormView({ closeTab, tabPath, editOrder, copyOrder, onSaved, onEditConf
           value={item.entryUnit || item.unit || ''}
           units={item.units || []}
           onChange={value => updateItem(item._key, 'entryUnit', value)}
-        /> : <span className="text-muted-body">{item.entryUnit || item.unit}</span>}</td>
+        /> : <span className="text-muted-body">{targetUnit}</span>}
+        {item.productId > 0 && !item.unitReadFailed && !item.quoteState?.currentBase && (
+          <span aria-busy="true" className="block whitespace-normal text-xs text-muted-foreground">核对单位中</span>
+        )}
+        {item.unitReadFailed && <button type="button" disabled={paused} onClick={() => retryUnits(item)}
+          title="单位资料读取失败，重新读取会保留本行输入"
+          className="block min-h-8 whitespace-normal text-xs font-medium text-primary hover:underline focus-visible:ring-2 focus-visible:ring-ring">重查单位</button>}
+      </td>
       <td className="text-right">
         {latest && offer?.price === null ? (
           <div className="whitespace-normal text-xs text-muted-foreground [overflow-wrap:anywhere]" title={latest.orderNo + ' · ' + latest.orderDate}>
             {offer.reference}
             <p className="text-warning-ink">仅供核对，{offer.notice}</p>
           </div>
+        ) : latest && offer && (offer.derived || offer.price !== latest.unitPrice || targetUnit !== latest.unit) ? (
+          <div className="whitespace-normal text-xs tabular-nums [overflow-wrap:anywhere]">
+            <div className="text-muted-foreground">{offer.derived ? '按原基本价折算' : '原 ' + offer.reference}</div>
+            <button type="button" disabled={paused} onClick={useQuote}
+              title={latest.orderNo + ' · ' + latest.orderDate + ' · ' + offer.reference
+                + (targetUnit === item.unit ? '' : ' · 1 ' + targetUnit + ' = ' + currentRate + ' ' + item.unit) + '（点击填入单价）'}
+              className="min-h-8 rounded font-semibold text-primary underline-offset-2 hover:underline focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50">
+              填 {offer.price} 元/{targetUnit}
+            </button>
+          </div>
         ) : (
-          <>
-            <CustomerPriceHistoryHint
-              history={history}
-              disabled={paused}
-              showUnit
-              onSelect={() => {
-                if (!latest || paused) return
-                setItems(prev => prev.map(i => i._key === item._key && i.productId === item.productId
-                  && i.quoteState?.readId === item.quoteState?.readId ? applyQuotedPrice(i, latest) : i))
-              }}
-            />
-            {offer?.derived && <p className="whitespace-normal text-xs text-muted-foreground">按原基本价折算</p>}
-          </>
+          <CustomerPriceHistoryHint history={history} lookup={historyByProduct.lookup(item.productId)}
+            disabled={paused} showUnit onSelect={useQuote} />
         )}
       </td>
       <td className="text-right"><Input type="number" min="0" step="0.0001" data-entry-input data-entry-field={`item-${item._key}-price`} data-grid-row={rowIndex} data-grid-col="price"
@@ -1091,8 +1125,8 @@ function DetailView({ purchaseId, closeTab, tabPath }: { purchaseId: number; clo
             const ordered = order.totalOrderedQty ?? 0
             const received = order.totalReceivedQty ?? 0
             const pct = sameUnit && ordered > 0
-              ? Math.min(100, Math.round(received / ordered * 100))
-              : Math.min(100, Math.round(doneLines / totalLines * 100))
+              ? progressPercent(received, ordered)
+              : progressPercent(doneLines, totalLines)
             const fullyReceived = doneLines >= totalLines
             return (
               <OrderFact label="收货进度">

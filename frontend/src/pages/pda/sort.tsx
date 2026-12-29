@@ -354,7 +354,7 @@ export default function PdaSortPage() {
           }
           nav('/pda')
         }}
-        right={<PdaRefreshButton loading={isFetching || awaitingBinQuery.isFetching} onRefresh={() => { void refetch(); void awaitingBinQuery.refetch() }} />}
+        right={<PdaRefreshButton loading={isFetching || awaitingBinQuery.isFetching} onRefresh={() => Promise.all([refetch(), awaitingBinQuery.refetch()])} />}
       />
       {(canViewSort && canViewCheck) && (
         <div className="max-w-md mx-auto w-full px-4 pt-3 pb-1">

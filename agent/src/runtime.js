@@ -58,7 +58,7 @@ export function createAgentRuntime({
     scoped.createProposal = data => write(locked => locked.createProposal(data));
     scoped.updateSession = async (id, userId, patch) => {
       const backgroundTitle = settled && patch.title !== undefined
-        && Object.keys(patch).every(key => ['title', 'addInputTokens', 'addOutputTokens'].includes(key));
+        && Object.keys(patch).every(key => ['title', 'expectedTitle', 'addInputTokens', 'addOutputTokens'].includes(key));
       const saved = await write(locked => locked.updateSession(id, userId, patch), backgroundTitle);
       if (patch.status && patch.status !== 'running') settled = true;
       return saved;

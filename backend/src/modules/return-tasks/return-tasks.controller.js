@@ -3,26 +3,18 @@ const svc = require('./return-tasks.service')
 const { successResponse } = require('../../utils/response')
 const { getOperatorFromRequest } = require('../../utils/operator')
 
-/**
- * 事务包装器（2026-08-22 收敛）：receive/check/putaway 三个 PDA 写接口此前各自
- * getConnection/begin/commit/rollback/release 重复 4 次；统一包装后 controller
- * 只声明 business(conn) 逻辑，事务边界一处管理。
- */
+const { withTransaction } = require('../../utils/tx')
+
+// 归还事务连接之后再通知和响应。连接失败和事务内异常均交给同一异常处理器。
 const withTx = (business, afterCommit = null) => async (req, res, next) => {
-  const conn = await pool.getConnection()
   try {
-    await conn.beginTransaction()
-    const result = await business(conn, req)
-    await conn.commit()
+    const result = await withTransaction(conn => business(conn, req), { pool })
     if (typeof afterCommit === 'function') {
       try { afterCommit(result, req) } catch { /* 事务已提交，后置通知失败不回滚或覆盖响应 */ }
     }
     return successResponse(res, result)
   } catch (e) {
-    await conn.rollback()
     next(e)
-  } finally {
-    conn.release()
   }
 }
 

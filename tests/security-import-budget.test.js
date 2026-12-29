@@ -50,6 +50,17 @@ test('价表 CSV 的商品编码和售价保留原始文本和行号，普通导
   const stock = await parseBudgetedRows(Buffer.from('商品,仓库,数量\nSKU,2,12.5\n'), { entity: 'stock' })
   assert.deepEqual(stock[1], ['SKU', 2, 12.5])
 })
+test('期初 CSV 保留原编码与空数量，另可核对旧行是否占用过续传序号', async () => {
+  const csv = Buffer.from('商品,仓库,数量\n0001,1,7\n\n01,1,"  "\n,1,3\n2026-08-03,1,0\n')
+  const parsed = await parseBudgetedRows(csv, { entity: 'stock', preserveRowNumbers: true })
+  assert.deepEqual(parsed.sourceRows[1], ['0001', '1', '7'])
+  assert.deepEqual(parsed.sourceRows[3], ['01', '1', '  '])
+  assert.deepEqual(parsed.sourceRows[4], ['', '1', '3'])
+  assert.deepEqual(parsed.sourceRows[5], ['2026-08-03', '1', '0'])
+  assert.equal(parsed.legacyRows[1][0], 1)
+  assert.ok(!parsed.legacyRows[4][0])
+})
+
 test('价表 XLSX 保留数值和文本的区别，任何列的公式都不能拿缓存当原值', async () => {
   const wb = new ExcelJS.Workbook()
   const sheet = wb.addWorksheet('价格表明细')

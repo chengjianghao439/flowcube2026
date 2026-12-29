@@ -22,6 +22,7 @@ function createGracefulShutdown({ lifecycle, getServer, closePool, logger,
       resolve(code)
       exit(code)
     }
+    const deadline = Date.now() + timeoutMs
     const timer = setTimeoutFn(() => finish(1, new Error('优雅退出超时')), timeoutMs)
     // Stop accepting connections before stopping loops; both happen synchronously.
     const httpClosed = new Promise((done, reject) => {
@@ -37,6 +38,9 @@ function createGracefulShutdown({ lifecycle, getServer, closePool, logger,
       await waitForHttpHandlers()
       if (finished) return
       await closePool()
+      // 业务排空与关池优先。诊断只占用剩余时间，预留退出收尾时间。
+      const budget = Math.min(2000, deadline - Date.now() - 250)
+      if (!finished && budget > 0 && logger.drainLoki) await logger.drainLoki(budget)
       if (!finished) finish(exitCode)
     })().catch(err => finish(1, err))
     return completion

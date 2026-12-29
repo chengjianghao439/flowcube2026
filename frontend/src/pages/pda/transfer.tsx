@@ -5,6 +5,7 @@
  * 两段：待出库（status=2，或 status=3 且仍有未出完明细） / 待入库（status=3）。
  * 库存变动全部经 PDA 扫码，ERP 端不再直接执行调拨。
  */
+import { progressPercent } from '@/lib/progressPercent'
 import { ArrowUpFromLine, ArrowDownToLine, ArrowLeftRight } from 'lucide-react'
 import { useNavigate } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
@@ -34,8 +35,8 @@ function TransferCard({ order, phase, canExecute, onTap }: {
   const remainingOut = Math.max(0, roundQuantity(planned - deducted))
   const remainingIn = Math.max(0, roundQuantity(deducted - received))
   const outPaused = phase === 'out' && Boolean(order.discrepancyStatus)
-  const pctOut = planned > 0 ? Math.min(100, Math.round((deducted / planned) * 100)) : 0
-  const pctIn = deducted > 0 ? Math.min(100, Math.round((received / deducted) * 100)) : 0
+  const pctOut = progressPercent(deducted, planned)
+  const pctIn = progressPercent(received, deducted)
 
   return (
     <PdaTaskListCard

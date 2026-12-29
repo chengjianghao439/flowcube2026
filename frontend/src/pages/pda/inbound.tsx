@@ -2,6 +2,7 @@
  * PDA 收货任务列表
  * 路由：/pda/inbound
  */
+import { progressPercent } from '@/lib/progressPercent'
 import { Inbox } from 'lucide-react'
 import { useMemo } from 'react'
 import { useNavigate } from 'react-router-dom'
@@ -37,7 +38,7 @@ function InboundCard({ task, canReceive, canPutaway, onTap, onPutaway }: {
   const totalOrdered = roundQuantity(task.orderedQty ?? task.items?.reduce((s, i) => s + i.orderedQty, 0) ?? 0)
   const totalReceived = roundQuantity(task.receivedQty ?? task.items?.reduce((s, i) => s + i.receivedQty, 0) ?? 0)
   const remaining = Math.max(0, roundQuantity(totalOrdered - totalReceived))
-  const pct = totalOrdered > 0 ? Math.min(100, Math.round((totalReceived / totalOrdered) * 100)) : 0
+  const pct = progressPercent(totalReceived, totalOrdered)
   const lineCount = task.lineCount ?? task.items?.length ?? 0
   const waitingContainers = task.putawaySummary?.waitingContainers ?? 0
 
