@@ -298,7 +298,17 @@ async function moveStock(conn, {
  *   remark, operatorId, operatorName
  * }
  */
-async function writeInventoryLog(conn, {
+async function writeInventoryLog(conn, entry) {
+  await conn.query(`INSERT INTO inventory_logs ${LOG_COLUMNS} VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, inventoryLogValues(entry))
+}
+
+const LOG_COLUMNS = `(move_type, type, product_id, warehouse_id, supplier_id,
+        quantity, before_qty, after_qty, unit_price,
+        ref_type, ref_id, ref_no,
+        container_id, log_source_type, log_source_ref_id,
+        remark, operator_id, operator_name)`
+
+function inventoryLogValues({
   moveType, type,
   productId, warehouseId,
   quantity, beforeQty, afterQty,
@@ -308,26 +318,54 @@ async function writeInventoryLog(conn, {
   sourceType, sourceRefId,
   remark, operatorId, operatorName,
 }) {
-  await conn.query(
-    `INSERT INTO inventory_logs
-       (move_type, type, product_id, warehouse_id, supplier_id,
-        quantity, before_qty, after_qty, unit_price,
-        ref_type, ref_id, ref_no,
-        container_id, log_source_type, log_source_ref_id,
-        remark, operator_id, operator_name)
-     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-    [
-      moveType, type,
-      Number(productId), Number(warehouseId),
-      supplierId != null ? Number(supplierId) : null,
-      Number(quantity), beforeQty != null ? Number(beforeQty) : null, afterQty != null ? Number(afterQty) : null,
-      unitPrice != null ? Number(unitPrice) : null,
-      refType || null, refId != null ? Number(refId) : null, refNo || null,
-      containerId != null ? Number(containerId) : null,
-      sourceType || null, sourceRefId != null ? Number(sourceRefId) : null,
-      remark || null, operatorId != null ? Number(operatorId) : null, operatorName || null,
-    ],
-  )
+  return [
+    moveType, type,
+    Number(productId), Number(warehouseId),
+    supplierId != null ? Number(supplierId) : null,
+    Number(quantity), beforeQty != null ? Number(beforeQty) : null, afterQty != null ? Number(afterQty) : null,
+    unitPrice != null ? Number(unitPrice) : null,
+    refType || null, refId != null ? Number(refId) : null, refNo || null,
+    containerId != null ? Number(containerId) : null,
+    sourceType || null, sourceRefId != null ? Number(sourceRefId) : null,
+    remark || null, operatorId != null ? Number(operatorId) : null, operatorName || null,
+  ]
 }
 
-module.exports = { assertOutboundPhysicalAvailable, moveStock, writeInventoryLog, MOVE_TYPE, MOVE_TYPE_LABEL }
+function movementMismatch() {
+  return new AppError('逐箱变动数量与整仓库存不一致，请核对原单和库存流水', 409, 'INVENTORY_MOVEMENT_MISMATCH')
+}
+
+function movementUnits(qty) {
+  assertQtyScale(qty, '库存变动数量')
+  const units = Math.round(Number(qty) * 100)
+  if (!Number.isSafeInteger(units) || units < 0) throw movementMismatch()
+  return units
+}
+
+/**
+ * 同一商品、同一仓库的一组实际出入库。调用方已锁库存维度并同步 ACTIVE 合计。
+ * 按传入的箱序写全仓结余，完整核对后才分批落库。拆分或移库等不改变整仓数量的记录仍走单行入口。
+ */
+async function writeStockMovementLogs(conn, head, changes) {
+  let balance = movementUnits(head.beforeQty)
+  const expected = movementUnits(head.afterQty)
+  const rows = changes.map(({ type, containerId, quantity, remark }) => {
+    const units = movementUnits(quantity)
+    if (!units || (type !== 1 && type !== 2)) throw movementMismatch()
+    const before = balance
+    balance += type === 1 ? units : -units
+    if (!Number.isSafeInteger(balance) || balance < 0) throw movementMismatch()
+    return inventoryLogValues({
+      ...head, type, containerId, quantity: units / 100, beforeQty: before / 100, afterQty: balance / 100,
+      remark: remark ?? head.remark,
+    })
+  })
+  if (balance !== expected) throw movementMismatch()
+  for (let offset = 0; offset < rows.length; offset += 500) {
+    const batch = rows.slice(offset, offset + 500)
+    const [result] = await conn.query(`INSERT INTO inventory_logs ${LOG_COLUMNS} VALUES ?`, [batch])
+    if (result.affectedRows !== batch.length) throw movementMismatch()
+  }
+}
+
+module.exports = { assertOutboundPhysicalAvailable, moveStock, writeInventoryLog, writeStockMovementLogs, MOVE_TYPE, MOVE_TYPE_LABEL }

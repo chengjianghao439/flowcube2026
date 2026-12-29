@@ -1,6 +1,6 @@
 const { pool } = require('../../config/db')
 const AppError = require('../../utils/AppError')
-const { MOVE_TYPE, writeInventoryLog } = require('../../engine/inventoryEngine')
+const { MOVE_TYPE, writeInventoryLog, writeStockMovementLogs } = require('../../engine/inventoryEngine')
 const { assertStockcheckLossSupported, adjustContainersForStockcheck, createContainer, promotePendingContainerToActive, SOURCE_TYPE, CONTAINER_STATUS, lockStockDimension, syncStockFromContainers } = require('../../engine/containerEngine')
 const { generateDailyCode } = require('../../utils/codeGenerator')
 const { lockStatusRow, compareAndSetStatus } = require('../../utils/statusTransition')
@@ -347,66 +347,34 @@ async function submit(id, operator, scopeWarehouseIds = null, requestKey = null,
         }
         if (!mutated) continue
         const after = await syncStockFromContainers(conn, item.productId, check.warehouseId)
-        for (const loss of losses) {
-          await writeInventoryLog(conn, {
-            moveType: MOVE_TYPE.STOCKCHECK,
-            type: 2,
-            productId: item.productId,
-            warehouseId: check.warehouseId,
-            quantity: loss.lose,
-            beforeQty: before,
-            afterQty: after,
-            refType: 'stockcheck',
-            refId: check.id,
-            refNo: check.checkNo,
-            containerId: loss.id,
-            sourceType: SOURCE_TYPE.STOCKCHECK,
-            sourceRefId: check.id,
+        // 单据净额可能为零，但每箱仍有独立出入。按现有调整顺序衔接全仓结余。
+        await writeStockMovementLogs(conn, {
+          moveType: MOVE_TYPE.STOCKCHECK,
+          productId: item.productId,
+          warehouseId: check.warehouseId,
+          beforeQty: before,
+          afterQty: after,
+          refType: 'stockcheck',
+          refId: check.id,
+          refNo: check.checkNo,
+          sourceType: SOURCE_TYPE.STOCKCHECK,
+          sourceRefId: check.id,
+          operatorId: operator.userId,
+          operatorName: operator.realName,
+        }, [
+          ...losses.map(loss => ({
+            type: 2, containerId: loss.id, quantity: loss.lose,
             remark: `盘点盘亏 ${check.checkNo}：条码 ${loss.barcode} 账面少 ${loss.lose}${loss.left === 0 ? '（未扫到，整只计亏）' : ''}`,
-            operatorId: operator.userId,
-            operatorName: operator.realName,
-          })
-        }
-        for (const gain of gains) {
-          await writeInventoryLog(conn, {
-            moveType: MOVE_TYPE.STOCKCHECK,
-            type: 1,
-            productId: item.productId,
-            warehouseId: check.warehouseId,
-            quantity: gain.gain,
-            beforeQty: before,
-            afterQty: after,
-            refType: 'stockcheck',
-            refId: check.id,
-            refNo: check.checkNo,
-            containerId: gain.id,
-            sourceType: SOURCE_TYPE.STOCKCHECK,
-            sourceRefId: check.id,
+          })),
+          ...gains.map(gain => ({
+            type: 1, containerId: gain.id, quantity: gain.gain,
             remark: `盘点盘盈 ${check.checkNo}：条码 ${gain.barcode} 实盘多 ${gain.gain}`,
-            operatorId: operator.userId,
-            operatorName: operator.realName,
-          })
-        }
-        for (const s of itemSurplus) {
-          await writeInventoryLog(conn, {
-            moveType: MOVE_TYPE.STOCKCHECK,
-            type: 1,
-            productId: item.productId,
-            warehouseId: check.warehouseId,
-            quantity: Number(s.qty),
-            beforeQty: before,
-            afterQty: after,
-            refType: 'stockcheck',
-            refId: check.id,
-            refNo: check.checkNo,
-            containerId: Number(s.container_id),
-            sourceType: SOURCE_TYPE.STOCKCHECK,
-            sourceRefId: check.id,
+          })),
+          ...itemSurplus.map(s => ({
+            type: 1, containerId: Number(s.container_id), quantity: Number(s.qty),
             remark: `盘点无码盘盈建标 ${check.checkNo}：条码 ${s.barcode} 库位 ${s.location_code}`,
-            operatorId: operator.userId,
-            operatorName: operator.realName,
-          })
-        }
+          })),
+        ])
         const reprintContainers = [
           ...losses.filter((loss) => loss.left > 0).map((loss) => ({
             containerId: loss.id,

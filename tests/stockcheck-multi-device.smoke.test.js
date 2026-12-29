@@ -1062,6 +1062,63 @@ test('盘点同仓双人双机会话、冲突回执、串位、零盘、落账�
     assert.equal((await c.detail()).items[0].actualQty, 10)
   })
 
+  await t.test('同一商品盘亏 3、两次盘盈 1.5，整仓净额不变也要逐箱衔接，库存周转能复算', async () => {
+    const c = surplusCheck
+    const [surpluses] = await pool.query('SELECT container_id FROM inventory_check_surplus_entries WHERE check_id=? ORDER BY id', [c.id])
+    const [rows] = await pool.query(
+      "SELECT container_id,type,before_qty,quantity,after_qty FROM inventory_logs WHERE ref_type='stockcheck' AND ref_id=? ORDER BY id",
+      [c.id])
+    const [[totals]] = await pool.query(
+      `SELECT s.quantity, SUM(b.remaining_qty) AS actual FROM inventory_stock s
+       JOIN inventory_containers b ON b.product_id=s.product_id AND b.warehouse_id=s.warehouse_id
+       WHERE s.product_id=? AND s.warehouse_id=? AND b.status=1 AND b.deleted_at IS NULL GROUP BY s.quantity`,
+      [c.line.productId, warehouse.id])
+    assert.deepEqual([+totals.actual, +totals.quantity], [10, 10])
+    assert.deepEqual(rows.map(r => [+r.container_id, +r.type, +r.before_qty, +r.quantity, +r.after_qty]), [
+      [c.b.box.containerId, 2, 10, 3, 7],
+      [+surpluses[0].container_id, 1, 7, 1.5, 8.5],
+      [+surpluses[1].container_id, 1, 8.5, 1.5, 10],
+    ])
+  })
+
+  await t.test('多条盘点流水不再被周转报表判为历史中断', async () => {
+    const { beijingTodayYmd, beijingYmdAddDays } = require('../backend/src/utils/backendTime')
+    const { inventoryStats } = require('../backend/src/modules/reports/reports.service')
+    const report = await inventoryStats({ startDate: beijingYmdAddDays(-1), endDate: beijingTodayYmd(), scopeWarehouseIds: [warehouse.id] })
+    const row = report.turnover.find(r => r.code === surplusCheck.line.productCode)
+    assert.ok(row, '应包含本次盘点的合成商品')
+    assert.deepEqual([row.inboundQty, row.outboundQty, row.currentQty], [3, 3, 10])
+    assert.deepEqual([row.unavailableReason, row.periodEndQty, row.avgStock, row.turnRate], [null, 10, 10, 0.3])
+  })
+
+  await t.test('两箱分开盘亏，逐笔保留全仓前后量，原键重放不多扣', async () => {
+    const c = await scoped('manual')
+    ok(await c.byItem([c.scan(c.a, 2), c.scan(c.b, 5)]), '两箱盘亏')
+    ok(await c.request(), '送审')
+    ok(await c.approve(), '批准')
+    const key = randomRef('sc-loss')
+    const post = () => c.post('/submit', {}, first, key)
+    const failed = await interleave(/INSERT INTO inventory_logs/i, post, async () => {
+      throw new Error('模拟已写入盘点流水但尚未提交时异常')
+    })
+    assert.equal(failed.status, 500)
+    await c.assertState(5, 3, 7)
+    const [partial] = await pool.query("SELECT id FROM inventory_logs WHERE ref_type='stockcheck' AND ref_id=?", [c.id])
+    assert.deepEqual(partial, [])
+    assert.equal(ok(await receipt(first, key, 'stockcheck.submit'), '提交失败查询').status, 'not_found')
+    const submitted = ok(await post(), '执行两箱盘亏')
+    assert.deepEqual(ok(await post(), '查询上次结果'), submitted)
+    await c.assertState(2, 2, 5)
+    const [logs] = await pool.query(
+      "SELECT container_id,type,before_qty,quantity,after_qty FROM inventory_logs WHERE ref_type='stockcheck' AND ref_id=? ORDER BY id",
+      [c.id])
+    // 夹具先创建 B 箱，按账面箱编号升序记账。
+    assert.deepEqual(logs.map(r => [+r.container_id, +r.type, +r.before_qty, +r.quantity, +r.after_qty]), [
+      [c.b.box.containerId, 2, 10, 2, 8],
+      [c.a.box.containerId, 2, 8, 1, 7],
+    ])
+  })
+
   await t.test('甲机取消盘点后，乙机迟到的首笔复扫不得给作废的盘盈条码留下确认时间', async () => {
     const c = await scoped()
     const register = await c.post('/items/' + c.line.id + '/surplus', { locationId: c.a.id, qty: 1 }, second)

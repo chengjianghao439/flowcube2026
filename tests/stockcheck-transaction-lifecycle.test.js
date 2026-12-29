@@ -604,3 +604,48 @@ test('盘点列表与详情中途读失败都回滚同一只读事务，不返�
     assert.deepEqual(events, [...scanSnapshot, 'rollback', 'release'])
   }
 })
+
+test('多箱流水按百分之一单位衔接，先核期末再按每批最多 500 条写入', async () => {
+  const { load } = offline({})
+  const { writeStockMovementLogs } = load(local.resolve('../../engine/inventoryEngine'))
+  const calls = []
+  const conn = { async query(sql, params) {
+    assert.match(sql, /INSERT INTO inventory_logs/)
+    calls.push({ sql, params })
+    return [{ affectedRows: params[0].length }]
+  } }
+  const head = { productId: 7, warehouseId: 3, moveType: 3, refType: 'stockcheck', refId: 55, refNo: 'SC55',
+    sourceType: 3, sourceRefId: 55, operatorId: 4, operatorName: '合成', beforeQty: 0.3, afterQty: 0.3 }
+  const changes = [
+    { containerId: 41, type: 2, quantity: 0.1 }, { containerId: 42, type: 2, quantity: 0.2 },
+    { containerId: 43, type: 1, quantity: 0.3 },
+  ]
+  await writeStockMovementLogs(conn, head, [])
+  for (const invalid of [
+    changes.slice(0, 1), [{ type: 1, quantity: 0 }], [{ type: 2, quantity: -1 }], [{ type: 3, quantity: 1 }],
+    [{ type: 2, quantity: 1 }, { type: 1, quantity: 1 }],
+    [{ type: 2, quantity: 0.001 }, { type: 1, quantity: 0.001 }],
+  ]) await assert.rejects(writeStockMovementLogs(conn, head, invalid))
+  const boxes = Array.from({ length: 1001 }, (_, i) => ({ type: 2, quantity: 0.01, containerId: i + 1 }))
+  await assert.rejects(writeStockMovementLogs(conn, { ...head, beforeQty: 10.01, afterQty: 0.01 }, boxes),
+    { code: 'INVENTORY_MOVEMENT_MISMATCH' })
+  await assert.rejects(writeStockMovementLogs({ query: async () => [{ affectedRows: 2 }] }, head, changes),
+    { code: 'INVENTORY_MOVEMENT_MISMATCH' })
+  await assert.rejects(writeStockMovementLogs(conn, { ...head, afterQty: 0.2 }, []),
+    { code: 'INVENTORY_MOVEMENT_MISMATCH' })
+  assert.equal(calls.length, 0)
+  await writeStockMovementLogs(conn, head, changes)
+  assert.equal(calls.length, 1)
+  assert.match(calls[0].sql, /VALUES \?/)
+  assert.deepEqual(Array.from(calls[0].params[0], row => [row[1], row[12], row[6], row[5], row[7]]),
+    [[2, 41, 0.3, 0.1, 0.2], [2, 42, 0.2, 0.2, 0], [1, 43, 0, 0.3, 0.3]])
+  calls.length = 0
+  await writeStockMovementLogs(conn, { ...head, beforeQty: 10.01, afterQty: 0 }, boxes)
+  assert.deepEqual(calls.map(c => c.params[0].length), [500, 500, 1])
+  const rows = calls.flatMap(c => c.params[0])
+  assert.deepEqual(rows.map(row => row[12]), boxes.map(b => b.containerId))
+  assert.equal(rows[0][6], 10.01)
+  for (let i = 1; i < rows.length; i++) assert.equal(rows[i][6], rows[i - 1][7])
+  assert.equal(rows.at(-1)[7], 0)
+  assert.ok(rows.every(row => row.length === 18 && row[2] === 7 && row[3] === 3 && row[10] === 55 && row[16] === 4))
+})

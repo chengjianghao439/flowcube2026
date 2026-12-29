@@ -106,6 +106,8 @@
 
 电脑盘点列表行与总数、单据详情中的单头、范围、实盘和串位记录分别在一次请求的只读快照中返回，与扫码明细共用 `withReadSnapshot`。现场取消或追加入账前的实盘证据时，已开始的读取仍显示同一个时点，刷新后看到新状态。中途出错回滚后再释放连接。PDA 待盘任务保留单条查询。回归见 `stockcheck-transaction-lifecycle.test.js` 和 `smoke:inventory-pda-boundary`。
 
+同一商品有多箱盘亏或盘盈时，按扣减原箱、增量、激活盘盈箱的顺序逐笔记录整仓库存。每条变动量为正，方向由入库或出库类型决定。共用 `writeStockMovementLogs` 以百分之一基本单位递推，首笔采用维度锁下的整仓量，末笔必须等于 `syncStockFromContainers` 重新汇总的在库数量。核对完成后每批最多 500 条写入，空批不发 SQL。起止不符、出现负结余或写入行数不符返回 `INVENTORY_MOVEMENT_MISMATCH` 并随业务事务回滚。整仓数量不变的拆分合并继续保留原调整口径。原有历史记录不改写。回归见 `stockcheck-transaction-lifecycle.test.js`、`smoke:inventory-pda-boundary` 和 `smoke:reports-values`。
+
 `stockcheck.versions.js` 在读写两侧使用相同的盘零识别和正式版本计算。商品版本始终纳入已核对位置。即使扫码行和总量不变，确认另一处为空也会改变版本。核空后再登记盘盈，商品版本还会随实盘总数变化，旧商品页须重新核对。`stockcheck.scan.js` 负责商品、库位两种保存。写入和重放都校验当前授权和作业仓，原键已完成时按回执返回，首次写入时才用 `expectedFormalVersion` 比较正式明细。版本冲突不覆盖他人结果，失败回执按本节上方的收尾规则保存。回执查询通过 `stockcheck.work-receipt.js` 复核真实动作、盘点单、当前权限和设备仓。盘点保存只修改正式明细，PDA 审批后仍须单独执行落账才改变库存。
 
 刷新账面会删除一个商品的正式扫码记录。先锁单头、校验账号范围和作业仓，再校验原键、商品与打开时的 `expectedFormalVersion`。同键成功重放不再清空已重盘的结果。审批与驳回核对 `expectedReviewVersion`，由送审时间、按明细 ID 排序的账面量、实盘量和商品正式版本产生，防止审批到重盘后再次送审的新结果。
