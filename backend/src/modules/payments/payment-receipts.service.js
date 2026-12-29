@@ -674,14 +674,7 @@ async function unallocate(receiptId, { entryId, reason = null }, operator) {
 
     const [[receipt]] = await conn.query('SELECT * FROM payment_receipts WHERE id=? AND deleted_at IS NULL FOR UPDATE', [Number(receiptId)])
     if (!receipt) throw new AppError('收付款单不存在', 404)
-    const [stmtRows] = await conn.query(
-      'SELECT DISTINCT statement_id FROM reconciliation_statement_items WHERE record_id = ? ORDER BY statement_id',
-      [entryPeek.record_id],
-    )
-    for (const s of stmtRows) {
-      await conn.query('SELECT id FROM reconciliation_statements WHERE id=? FOR UPDATE', [s.statement_id])
-    }
-    const [[record]] = await conn.query('SELECT * FROM payment_records WHERE id=? FOR UPDATE', [entryPeek.record_id])
+    const { record, stmtRows } = await statementSvc.lockStatementRecord(conn, entryPeek.record_id)
     if (!record) throw new AppError('关联账款记录不存在', 404)
     const [[entry]] = await conn.query('SELECT * FROM payment_entries WHERE id=? AND receipt_id=? FOR UPDATE', [eid, Number(receiptId)])
     if (!entry) throw new AppError('核销明细已被撤回', 409)

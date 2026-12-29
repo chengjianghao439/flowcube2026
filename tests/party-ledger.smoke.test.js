@@ -500,6 +500,95 @@ test('手工账款、转预收预付和退回余额在同一往来账中闭合',
     assert.equal((await ledger()).summary.closingBalance, 100.1)
   })
 
+  const { interleave } = require('./helpers/interleaved-read')
+  for (const [action, type] of [['调账', 2], ['移单后调账', 1], ['转预收', 2], ['反核销', 1]]) {
+    await t.test(action + '等待账款锁期间月结关系改变，回滚后能重试并重算正确单头', async t => {
+      const { manual, accountId, partyName, partyId, advance, ledger, funds, key, code } = await fixture(t, type)
+      const convert = action === '转预收'
+      const reverse = action === '反核销'
+      const { id } = await manual({ settlementType: convert || reverse ? 1 : 2 })
+      const create = recordIds => statements.create({ type, partyName, partyId, recordIds }, operator)
+      const old = action === '移单后调账' ? await create([id]) : null
+      const members = [id]
+      const requestKey = key()
+      let submit = () => payments.createAdjustment(id, { amount: 0.01, reason: '折让', businessDate }, operator, requestKey)
+      if (convert) {
+        await payments.recordPayment(id, { amount: 100.11, paymentDate, accountId }, operator, key())
+        // 构造有退货溢收的历史月结账款，另有未收款，使本次转换会改变单头的已核销额。
+        await pool.query('UPDATE payment_records SET settlement_type=2,total_amount=60.10 WHERE id=?', [id])
+        members.push((await manual({ settlementType: 2 })).id)
+        submit = () => payments.convertExcessToAdvance(id, { businessDate }, operator, requestKey)
+      } else if (reverse) {
+        const receipt = await advance()
+        await receipts.settle(receipt.id, { allocations: [{ recordId: id, amount: 20.12 }] }, operator, key())
+        const [[entry]] = await pool.query('SELECT id FROM payment_entries WHERE record_id=? AND receipt_id=?', [id, receipt.id])
+        // 历史直核分录尚在，现账款已归入月结范围。
+        await pool.query('UPDATE payment_records SET settlement_type=2 WHERE id=?', [id])
+        submit = () => receipts.unallocate(receipt.id, { entryId: entry.id }, operator)
+      }
+      const state = async () => {
+        const [[facts]] = await pool.query(
+          `SELECT total_amount, paid_amount, balance,
+            (SELECT COUNT(*) FROM payment_entries WHERE record_id=?) AS entries,
+            (SELECT COUNT(*) FROM payment_record_events WHERE order_no=?) AS events,
+            (SELECT COUNT(*) FROM payment_adjustments WHERE payment_record_id=?) AS adjustments,
+            (SELECT COUNT(*) FROM payment_receipts WHERE type=? AND party_id=?) AS receipts,
+            (SELECT COUNT(*) FROM operation_requests WHERE request_key=?) AS operations
+           FROM payment_records WHERE id=?`, [id, code, id, type, partyId, requestKey, id],
+        )
+        return { facts, funds: await funds(), summary: (await ledger()).summary }
+      }
+      const before = await state()
+      let target
+      const outcome = await interleave(
+        /SELECT DISTINCT statement_id FROM reconciliation_statement_items WHERE record_id = \? ORDER BY statement_id/i,
+        () => submit().then(() => null, e => e),
+        async () => {
+          if (old) await statements.removeItem(old.id, id)
+          target = await create(members)
+        },
+      )
+      async function projection(statementId) {
+        const [[row]] = await pool.query(
+          `SELECT s.total_amount, s.settled_amount, s.balance, COALESCE(SUM(r.total_amount),0) AS actual,
+                  LEAST(COALESCE(SUM(r.paid_amount),0), COALESCE(SUM(r.total_amount),0)) AS actual_paid
+             FROM reconciliation_statements s LEFT JOIN reconciliation_statement_items i ON i.statement_id=s.id
+             LEFT JOIN payment_records r ON r.id=i.record_id WHERE s.id=? GROUP BY s.id`, [statementId],
+        )
+        assert.equal(Number(row.total_amount), Number(row.actual))
+        assert.equal(Number(row.settled_amount), Number(row.actual_paid))
+        return [row.total_amount, row.settled_amount, row.balance].map(Number)
+      }
+      await projection(target.id)
+      assert.equal(outcome?.code, 'PAYMENT_STATEMENT_CHANGED', outcome?.message)
+      assert.equal(outcome.statusCode, 409)
+      assert.deepEqual(await state(), before)
+      const result = await submit()
+      if (reverse) assert.equal(result.receiptBalance, 100.11)
+      else assert.deepEqual(await submit(), result)
+      assert.deepEqual(await funds(), before.funds)
+      if (old) assert.deepEqual(await projection(old.id), [0, 0, 0])
+      assert.deepEqual(await projection(target.id), convert ? [160.21, 60.1, 100.11] : reverse ? [100.11, 0, 100.11] : [100.10, 0, 100.10])
+    })
+  }
+
+  await t.test('调账遇到原草稿已删除，保留软删单历史金额并允许重新核对', async t => {
+    const { manual, partyId, partyName, key } = await fixture(t, 2)
+    const { id } = await manual({ settlementType: 2 })
+    const draft = await statements.create({ type: 2, partyName, partyId, recordIds: [id] }, operator)
+    const requestKey = key()
+    const submit = () => payments.createAdjustment(id, { amount: 0.02, reason: '折让', businessDate }, operator, requestKey)
+    const conflict = await interleave(
+      /SELECT DISTINCT statement_id FROM reconciliation_statement_items WHERE record_id = \?/i,
+      () => submit().then(() => null, error => error),
+      () => statements.removeStatement(draft.id),
+    )
+    assert.equal(conflict?.code, 'PAYMENT_STATEMENT_CHANGED')
+    assert.equal((await submit()).amount, 0.02)
+    const [[row]] = await pool.query('SELECT total_amount, balance FROM reconciliation_statements WHERE id=? AND deleted_at IS NOT NULL', [draft.id])
+    assert.deepEqual([row.total_amount, row.balance].map(Number), [100.11, 100.11])
+  })
+
   async function monthlyPair(t) {
     const original = await fixture(t, 2)
     const first = await original.manual({ settlementType: 2 })

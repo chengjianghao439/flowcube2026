@@ -18,6 +18,40 @@ const { withExportSnapshot, assertExportLimit, EXPORT_MAX_ROWS } = require('../.
 const ST = { DRAFT: 1, CONFIRMED: 2, SETTLED: 3 }
 const ST_NAME = { 1: '草稿', 2: '已确认', 3: '已核销' }
 
+function membershipChanged() {
+  return new AppError('账款所属对账单已变化，请刷新后核对原单再操作', 409, 'PAYMENT_STATEMENT_CHANGED')
+}
+
+// 调用方已按对账单 → 账款取得行锁。普通 SELECT 可能仍看到等待锁之前的旧明细。
+// 只当前读本笔的成员关系。所属单据有变时回滚，不能持有账款锁再去追锁新单头。
+async function assertRecordMembership(conn, recordId, lockedStatements) {
+  const [current] = await conn.query(
+    'SELECT statement_id FROM reconciliation_statement_items WHERE record_id = ? ORDER BY statement_id, id FOR SHARE',
+    [recordId],
+  )
+  const ids = [...new Set(current.map(row => Number(row.statement_id)))]
+  if (ids.length !== lockedStatements.length || ids.some((id, i) => id !== Number(lockedStatements[i].statement_id))) {
+    throw membershipChanged()
+  }
+}
+
+async function lockStatementRecord(conn, recordId) {
+  const [stmtRows] = await conn.query(
+    'SELECT DISTINCT statement_id FROM reconciliation_statement_items WHERE record_id = ? ORDER BY statement_id',
+    [recordId],
+  )
+  if (stmtRows.length) {
+    const [headers] = await conn.query(
+      'SELECT id FROM reconciliation_statements WHERE id IN (?) AND deleted_at IS NULL ORDER BY id FOR UPDATE',
+      [stmtRows.map(s => s.statement_id)],
+    )
+    if (headers.length !== stmtRows.length) throw membershipChanged()
+  }
+  const [[record]] = await conn.query('SELECT * FROM payment_records WHERE id = ? FOR UPDATE', [recordId])
+  if (record) await assertRecordMembership(conn, recordId, stmtRows)
+  return { record, stmtRows }
+}
+
 function fmt(row) {
   return {
     id: Number(row.id),
@@ -556,4 +590,4 @@ async function findById(id, { trace = false, forExport = false } = {}) {
   return withExportSnapshot(pool, conn => readDetail(conn, id, { trace, forExport }))
 }
 
-module.exports = { listCandidates, create, confirm, unlock, removeItem, addItems, removeStatement, findAll, findById, refreshSettlement, ST }
+module.exports = { assertRecordMembership, lockStatementRecord, listCandidates, create, confirm, unlock, removeItem, addItems, removeStatement, findAll, findById, refreshSettlement, ST }

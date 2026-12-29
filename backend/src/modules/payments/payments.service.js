@@ -318,12 +318,15 @@ async function recordPayment(id, { amount, paymentDate, method, remark, accountI
       [id],
     )
     for (const s of stmtRows) {
-      await conn.query('SELECT id FROM reconciliation_statements WHERE id=? FOR UPDATE', [s.statement_id])
+      const [[header]] = await conn.query('SELECT id FROM reconciliation_statements WHERE id=? AND deleted_at IS NULL FOR UPDATE', [s.statement_id])
+      if (!header) throw new AppError('账款所属对账单已变化，请刷新后核对原单再操作', 409, 'PAYMENT_STATEMENT_CHANGED')
     }
 
     const [[record]] = await conn.query('SELECT * FROM payment_records WHERE id=? FOR UPDATE', [id])
     if (!record) throw new AppError('账款记录不存在', 404)
     assertDirectPaymentAllowed(record)
+    // 正常现结账款不能入月结单，仅历史关联需要在锁定账款后核对。
+    if (stmtRows.length) await statementSvc.assertRecordMembership(conn, id, stmtRows)
     for (const field of ['total_amount', 'paid_amount', 'balance']) storedCashCents(record[field], `原账款${field}`)
     if (record.status === 3) throw new AppError('该账款已付清', 400)
     if (Number(record.type) === 1 && Number(record.confirm_status) !== 1) {
@@ -576,14 +579,7 @@ async function convertExcessToAdvance(id, { amount = null, businessDate = null, 
       intent: conversionIntent({ amount, businessDate: businessDate || convertDate || null, remark }),
     }).catch(rethrowPaymentConflict)
     if (reqState.replay) { await conn.commit(); return reqState.responseData }
-    const [stmtRows] = await conn.query(
-      'SELECT DISTINCT statement_id FROM reconciliation_statement_items WHERE record_id = ? ORDER BY statement_id',
-      [id],
-    )
-    for (const s of stmtRows) {
-      await conn.query('SELECT id FROM reconciliation_statements WHERE id = ? FOR UPDATE', [s.statement_id])
-    }
-    const [[record]] = await conn.query('SELECT * FROM payment_records WHERE id = ? FOR UPDATE', [id])
+    const { record, stmtRows } = await statementSvc.lockStatementRecord(conn, id)
     if (!record) throw new AppError('账款记录不存在', 404)
     for (const field of ['total_amount', 'paid_amount', 'balance']) storedCashCents(record[field], `原账款${field}`)
     const totalUnits = moneyUnits(record.total_amount)
@@ -695,14 +691,7 @@ async function createAdjustment(id, { adjustType = 'discount', amount, accountCo
       await conn.commit()
       return reqState.responseData
     }
-    const [stmtRows] = await conn.query(
-      'SELECT DISTINCT statement_id FROM reconciliation_statement_items WHERE record_id = ? ORDER BY statement_id',
-      [id],
-    )
-    for (const s of stmtRows) {
-      await conn.query('SELECT id FROM reconciliation_statements WHERE id = ? FOR UPDATE', [s.statement_id])
-    }
-    const [[record]] = await conn.query('SELECT * FROM payment_records WHERE id = ? FOR UPDATE', [id])
+    const { record, stmtRows } = await statementSvc.lockStatementRecord(conn, id)
     if (!record) throw new AppError('账款记录不存在', 404)
     for (const field of ['total_amount', 'paid_amount', 'balance']) storedCashCents(record[field], `原账款${field}`)
     const balanceUnits = moneyUnits(record.balance)
