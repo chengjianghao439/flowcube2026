@@ -62,7 +62,7 @@ export const WIDGETS: WidgetDef[] = [
   {id:'chart-receivable-due',title:'应收到期分布',description:'逾期、今天、未来七天和更晚',icon:CalendarClock,category:'chart',permission:PERMISSIONS.PAYMENT_VIEW,defaultW:2,size:'lg',Component:ReceivableDueDistribution},
 
   // —— 关键指标（sm）——
-  { id: 'kpi-total-qty',       title: '库存总数量',      description: '各仓库库存数量汇总',        icon: Boxes,         category: 'kpi', permission: PERMISSIONS.DASHBOARD_VIEW,       defaultW: 1, size: 'sm', Component: Kpi.KpiTotalQty },
+  { id: 'kpi-total-qty',       title: '库存数量',        description: '按商品基本单位分别汇总',        icon: Boxes,         category: 'kpi', permission: PERMISSIONS.DASHBOARD_VIEW,       defaultW: 1, size: 'sm', Component: Kpi.KpiTotalQty },
   { id: 'kpi-total-value',     title: '库存总价值',      description: '按成本价估算的库存金额',    icon: Wallet,        category: 'kpi', permission: PERMISSIONS.DASHBOARD_VIEW,       defaultW: 1, size: 'sm', Component: Kpi.KpiTotalValue },
   { id: 'kpi-pending-purchase', title: '待处理采购',     description: '草稿 + 已提交的采购单数',   icon: ShoppingCart,  category: 'kpi', permission: PERMISSIONS.PURCHASE_ORDER_VIEW,  defaultW: 1, size: 'sm', Component: Kpi.KpiPendingPurchase },
   { id: 'kpi-pending-sale',    title: '待处理销售',      description: '待占库、部分占库与已占库订单数', icon: ClipboardList, category: 'kpi', permission: PERMISSIONS.SALE_ORDER_VIEW,   defaultW: 1, size: 'sm', Component: Kpi.KpiPendingSale },

@@ -163,10 +163,11 @@ async function main() {
       SOURCE_TYPE,
       CONTAINER_STATUS,
     } = require('../backend/src/engine/containerEngine')
-    for (let n = 0; n < 23; n++) {
+    for (let n = 0; n < 25; n++) {
+      const unit = n === 23 ? 'QA-m' : n === 24 ? 'QA-M' : '件'
       const [productRow] = await pool.query(
-        'INSERT INTO product_items (code,name,unit) VALUES (?,?,?)',
-        [`${marker}-${n}`, '风险分页商品', '件'],
+        'INSERT INTO product_items (code,name,unit,allow_decimal_qty) VALUES (?,?,?,?)',
+        [`${marker}-${n}`, '风险分页商品', unit, Number(n >= 23)],
       )
       const conn = await pool.getConnection()
       try {
@@ -174,8 +175,8 @@ async function main() {
         await createContainer(conn, {
           productId: productRow.insertId,
           warehouseId: warehouse.id,
-          initialQty: 1,
-          unit: '件',
+          initialQty: n === 23 ? 0.1 : n === 24 ? 0.2 : 1,
+          unit,
           sourceType: SOURCE_TYPE.TRANSFER,
           sourceRefId: productRow.insertId,
           sourceRefType: 'test_seed',
@@ -193,6 +194,37 @@ async function main() {
       }
     }
     await require('./helpers/inventory-snapshot').checkInventorySnapshot(ctx)
+    const queries = []
+    const { pool: servicePool } = require('../backend/src/config/db')
+    const originalQuery = servicePool.query
+    let visibleSummary
+    try {
+      servicePool.query = (sql, ...args) => {
+        queries.push(sql)
+        return originalQuery.call(servicePool, sql, ...args)
+      }
+      visibleSummary = await dashboard.getSummary([warehouse.id])
+    } finally {
+      servicePool.query = originalQuery
+    }
+    assert.equal(queries.length, 1, '库存、金额、采购与销售状态同一次查询，避免不同时间的结果拼接')
+    assert.deepEqual(noScope.unitTotals, [])
+    assert.equal(noScope.totalQty, 0)
+    assert.equal(noScope.totalValue, 0)
+    const unitQty = unit => visibleSummary.unitTotals.find(item => item.unit === unit)?.qty
+    assert.equal(unitQty('QA-m'), 0.1)
+    assert.equal(unitQty('QA-M'), 0.2)
+    assert.ok(unitQty('件') >= 23)
+    assert.ok(unitQty('米') >= 0.3)
+    assert.equal(visibleSummary.unitTotals.length, new Set(visibleSummary.unitTotals.map(item => item.unit)).size)
+    const [[reference]] = await pool.query(
+      `SELECT COUNT(DISTINCT IF(i.quantity>0,i.product_id,NULL)) skus, SUM(i.quantity) qty,
+       SUM(i.quantity * COALESCE(NULLIF(p.avg_cost,0),p.cost_price,0)) valuation
+       FROM inventory_stock i LEFT JOIN product_items p ON i.product_id=p.id AND p.deleted_at IS NULL
+       WHERE i.warehouse_id=?`, [warehouse.id])
+    assert.equal(visibleSummary.totalSkus, Number(reference.skus))
+    assert.equal(visibleSummary.totalQty, Number(reference.qty), '旧客户端字段不变')
+    assert.equal(visibleSummary.totalValue, Number(reference.valuation), '先按不含税成本累加，不在单位分组处截分')
     const risk1 = await dashboard.getLowStock(10, [warehouse.id], {
       page: 1,
       pageSize: 10,

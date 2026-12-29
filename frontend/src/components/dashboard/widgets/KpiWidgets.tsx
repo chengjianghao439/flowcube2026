@@ -1,7 +1,12 @@
 import { Boxes, Wallet, ShoppingCart, ClipboardList, Truck, ScanLine, HandCoins, CreditCard, Landmark, Gauge } from 'lucide-react'
 import { StatTile } from '../StatTile'
 import { money } from '../chartTheme'
-import { creditAmount } from '@/lib/format'
+import { creditAmount, qty } from '@/lib/format'
+import { hasQuantityPrecision } from '@/lib/qtyStep'
+import { formatQtyWithUnit, type UnitTotal } from '@/lib/unitSummary'
+import { Button } from '@/components/ui/button'
+import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogTrigger } from '@/components/ui/dialog'
+import type { DashboardSummary } from '@/types/dashboard'
 import {
   useDashboardSummary, useWarehouseOps, useAging, useFinanceDashboard, useCreditWarning,
 } from '@/hooks/useDashboard'
@@ -10,13 +15,55 @@ import {
 // React Query 自动去重——一行 5 个库存 KPI 只发一次 /dashboard/summary。
 
 // —— 库存 / 单据（dashboard.view）——
+function StockQuantities({ groups }: { groups: UnitTotal[] }) {
+  return <Dialog>
+    <DialogTrigger asChild>
+      <Button type="button" variant="link" size="sm" className="h-6 p-0 text-xs">查看数量明细</Button>
+    </DialogTrigger>
+    <DialogContent className="fc-form-dialog max-w-sm">
+      <DialogHeader description="按可见仓库汇总，不同基本单位分别列示。">
+        <DialogTitle>库存数量明细</DialogTitle>
+      </DialogHeader>
+      <dl className="fc-form-dialog-body max-h-[55vh] divide-y overflow-y-auto">
+        {groups.map(group => <div key={group.unit} className="flex items-baseline justify-between gap-4 py-2 text-sm">
+          <dt className="min-w-0 [overflow-wrap:anywhere]">{group.unit}</dt>
+          <dd className="font-medium tabular-nums">{qty(group.qty)}</dd>
+        </div>)}
+      </dl>
+    </DialogContent>
+  </Dialog>
+}
+
+function stockSummary(data?: DashboardSummary) {
+  if (!data) return { value: '—' }
+  const unitError = { value: '单位待核', hint: '请核对商品基本单位' }
+  const qtyError = { value: '数量待核', hint: '请核对库存总览' }
+  if (!Array.isArray(data.unitTotals)) return unitError
+  const groups: UnitTotal[] = []
+  const seen = new Set<string>()
+  let sum = 0
+  for (const row of data.unitTotals) {
+    if (typeof row?.unit !== 'string' || !row.unit.trim() || seen.has(row.unit.trim())) return unitError
+    if (typeof row.qty !== 'number' || row.qty <= 0 || !hasQuantityPrecision(row.qty)) return qtyError
+    seen.add(row.unit.trim())
+    sum += Math.round(row.qty * 100)
+    groups.push({ unit: row.unit, qty: row.qty })
+  }
+  if (!Number.isSafeInteger(sum) || !hasQuantityPrecision(data.totalQty) || sum !== Math.round(data.totalQty * 100)
+      || !Number.isSafeInteger(data.totalSkus) || data.totalSkus < groups.length || (!groups.length && data.totalSkus > 0)) return qtyError
+  if (!groups.length) return { value: '0', hint: '可见仓库暂无库存' }
+  const text = groups.length <= 2 ? groups.map(row => formatQtyWithUnit(row.qty, row.unit)).join(' · ') : ''
+  if (text && text.length <= 14) return { value: text, hint: groups.length === 1 ? '可见仓库合计' : '按基本单位汇总' }
+  return { value: groups.length === 1 ? qty(groups[0].qty) : `${groups.length} 种单位`, hint: <StockQuantities groups={groups} /> }
+}
+
 export function KpiTotalQty() {
   const { data, isLoading, error, refetch } = useDashboardSummary()
-  return <StatTile label="库存总数量" value={data ? data.totalQty.toFixed(0) : '—'} hint="各仓库汇总" icon={Boxes} tone="info" loading={isLoading} error={error} onRetry={() => void refetch()} />
+  return <StatTile label="库存数量" {...stockSummary(data)} icon={Boxes} tone="info" loading={isLoading} error={error} onRetry={() => void refetch()} />
 }
 export function KpiTotalValue() {
   const { data, isLoading, error, refetch } = useDashboardSummary()
-  return <StatTile label="库存总价值" value={data ? `¥${(data.totalValue / 10000).toFixed(2)}万` : '—'} hint="按成本价估算" icon={Wallet} tone="primary" loading={isLoading} error={error} onRetry={() => void refetch()} />
+  return <StatTile label="库存总价值" value={money(data?.totalValue)} hint="按不含税成本估算" icon={Wallet} tone="primary" loading={isLoading} error={error} onRetry={() => void refetch()} />
 }
 export function KpiPendingPurchase() {
   const { data, isLoading, error, refetch } = useDashboardSummary()
