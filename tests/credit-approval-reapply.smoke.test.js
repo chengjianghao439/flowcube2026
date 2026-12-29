@@ -488,3 +488,62 @@ test('导出期间跨过审批截止，整份文件按导出开始时的数据�
   assert.equal(r.data.data.canApprove, false)
   assert.equal(r.data.data.requestValidity, 'expired')
 })
+
+async function alternateStock(suffix) {
+  const engine = require('../backend/src/engine/containerEngine')
+  const conn = await ctx.pool.getConnection()
+  try {
+    await conn.beginTransaction()
+    const [w] = await conn.query('INSERT INTO inventory_warehouses(code,name,is_active) VALUES (?,?,1)', [ref.slice(-10) + suffix, '合成备用发货仓'])
+    const warehouseId = Number(w.insertId)
+    const [loc] = await conn.query('INSERT INTO warehouse_locations(warehouse_id,code,name,status) VALUES (?,?,?,1)', [warehouseId,ref.slice(-10) + suffix,'合成备用库位'])
+    const c = await engine.createContainer(conn, {
+      productId, warehouseId, initialQty:10, locationId:loc.insertId, sourceType:engine.SOURCE_TYPE.MANUAL,
+      sourceRefId:productId, remark:'合成放行换仓', containerStatus:engine.CONTAINER_STATUS.PENDING_PUTAWAY,
+    })
+    await engine.promotePendingContainerToActive(conn, c.containerId, productId, warehouseId)
+    await conn.commit()
+    return warehouseId
+  } catch (e) { await conn.rollback(); throw e } finally { conn.release() }
+}
+
+for (const split of [false, true]) {
+  test('超额批准仅覆盖原始明细，不能在同一次占库时' + (split ? '拆行分仓' : '更换发货仓'), async () => {
+    const o = await order()
+    const id = await request(o)
+    const wh = await alternateStock(split ? '-split' : '-move')
+    const path = '/api/sale/' + o.id
+    const [[item]] = await ctx.pool.query('SELECT id FROM sale_order_items WHERE order_id=?', [o.id])
+    const body = split
+      ? { splits:[{sourceItemId:item.id, warehouseId:wh,warehouseName:'合成备用发货仓',qty:1}] }
+      : { items:[{id:item.id, warehouseId:wh,warehouseName:'合成备用发货仓',qty:2}] }
+    const facts = async () => {
+      const [lines] = await ctx.pool.query('SELECT id,warehouse_id,quantity,reserved_qty FROM sale_order_items WHERE order_id=? ORDER BY id', [o.id])
+      const [stock] = await ctx.pool.query('SELECT warehouse_id,quantity,reserved FROM inventory_stock WHERE product_id=? ORDER BY warehouse_id', [productId])
+      const [holds] = await ctx.pool.query("SELECT id,qty FROM stock_reservations WHERE ref_type='sale_order' AND ref_id=?", [o.id])
+      const [events] = await ctx.pool.query("SELECT id FROM sale_order_events WHERE sale_order_id=? AND event_type='credit_override'", [o.id])
+      return { lines, stock, holds, events }
+    }
+    const before = await facts()
+    const preview = await ctx.http.get(path + '/reserve-preview', { token:admin })
+    status(preview, 200)
+    assert.equal(preview.data.data.credit.willExceed, true)
+    assert.equal(preview.data.data.items[0].warehouses.find(w => w.warehouseId === wh).available, 10)
+    assert.equal((await detail(id)).approvalValidity, 'valid')
+    const response = await post(path + '/reserve', body, admin)
+    status(response, 409)
+    assert.equal(response.data.code, 'CREDIT_APPROVAL_INVALID')
+    assert.equal(response.data.data.reasonCode, 'WAREHOUSE_CHANGE_NOT_APPROVED')
+    assert.equal(preview.data.data.credit.originalWarehouseOnly, true)
+    assert.deepEqual(await facts(), before)
+    assert.equal((await detail(id)).approvalValidity, 'valid')
+    // 原仓部分、补占仍在同一申请覆盖内；不扩展或撤销批准。
+    status(await post(path + '/reserve', {items:[{id:item.id, warehouseId:ctx.warehouse.id,warehouseName:ctx.warehouse.name,qty:1}]}, admin), 200)
+    status(await post(path + '/reserve', {}, admin), 200)
+    const end = await facts()
+    assert.equal(end.lines.length, 1)
+    assert.equal(Number(end.lines[0].reserved_qty), 2)
+    assert.equal(end.events.length, 2)
+    assert.equal((await detail(id)).approvalValidity, 'valid')
+  })
+}

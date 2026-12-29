@@ -153,7 +153,9 @@ export default function SaleReservePanel({
 
   const preview = canFetchPreview ? previewQuery.data : undefined
   const credit = preview?.credit ?? null
-  const warehouseChangesLocked = preview?.warehouseChangesLocked === true || (!!order && hasFrozenSaleAmount(order))
+  const fulfillmentLocked = preview?.warehouseChangesLocked === true || (!!order && hasFrozenSaleAmount(order))
+  const creditLocked = credit?.originalWarehouseOnly === true
+  const warehouseChangesLocked = fulfillmentLocked || creditLocked
   const supportsSplit = canFetchPreview && !warehouseChangesLocked && order?.commercialModel !== 'kit-v1'
 
   const orderItemById = useMemo(
@@ -689,10 +691,13 @@ export default function SaleReservePanel({
       const conflict = e instanceof ApiClientError && e.status === 409 && e.code === 'SALE_RESERVATION_PREVIEW_CONFLICT'
         && !(e.data as { uncertain?: boolean } | null)?.uncertain
       if (conflict) setRejectedFor(orderId)
-      const frozenConflict = e instanceof ApiClientError && e.code === 'SALE_ADJUSTMENT_FROZEN_SOURCE_CONFLICT'
-        && e.status === 409 && !(e.data as { uncertain?: boolean } | null)?.uncertain
-      if (frozenConflict) {
-        // 首发后服务器明确拒绝的分仓和换仓选择，不能带入下一次原仓补占。
+      const warehouseConflict = e instanceof ApiClientError && e.status === 409
+        && !(e.data as { uncertain?: boolean } | null)?.uncertain
+        && (e.code === 'SALE_ADJUSTMENT_FROZEN_SOURCE_CONFLICT'
+          || (e.code === 'CREDIT_APPROVAL_INVALID'
+            && (e.data as { reasonCode?: string } | null)?.reasonCode === 'WAREHOUSE_CHANGE_NOT_APPROVED'))
+      if (warehouseConflict) {
+        // 首发或授信依据明确拒绝的分仓和换仓选择，不能带入下一次原仓补占。
         setEditRows(previous => {
           const next = { ...previous }
           for (const [key, state] of Object.entries(previous)) {
@@ -714,7 +719,7 @@ export default function SaleReservePanel({
         await qc.invalidateQueries({ queryKey: queryKeys.sale.reservePreview(orderId), exact: true })
       } else if (conflict) {
         await refreshAllocation()
-      } else if (frozenConflict) {
+      } else if (warehouseConflict) {
         await previewQuery.refetch()
       }
       if (e instanceof ApiClientError && e.code === 'STOCK_SHORTAGE') {
@@ -894,7 +899,7 @@ export default function SaleReservePanel({
             </p>
           )}
 
-          {canFetchPreview && !readUnavailable && warehouseChangesLocked && (
+          {canFetchPreview && !readUnavailable && fulfillmentLocked && (
             <p role="status" className="border-b border-border/60 bg-muted/30 px-4 py-2.5 text-sm">
               首批已发货，只能按原明细在原仓补占，不能拆行或换仓。请核对最新数量。
             </p>
@@ -903,7 +908,9 @@ export default function SaleReservePanel({
           {editing && !readUnavailable && credit?.willExceed && (
             <div data-reserve-credit role="status" className="border-b border-warning/30 bg-warning/5 px-4 py-2.5 text-xs leading-5 tabular-nums text-warning-ink">
               客户授信将超额：额度 {creditAmount(credit.creditLimit)}，已用 {creditAmount(credit.used)}，本单 {money(credit.thisOrder)}，超出约 {creditAmount(credit.overAmount)}。
-              超额占库须先取得有效批准；原批准失效时可重新发起{' '}
+              {creditLocked && !fulfillmentLocked
+                ? '取得批准后，只能按原明细在原仓占库。'
+                : '超额占库须先取得有效批准；原批准失效时可重新发起'}{' '}
               <a href="#/credit-overrides" className="rounded-sm font-medium text-primary underline underline-offset-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">超额放行申请</a>。
             </div>
           )}
@@ -963,7 +970,8 @@ export default function SaleReservePanel({
                     const showWarehouseSelect = editInteractive && canFetchPreview && !warehouseChangesLocked
                       && (row.warehouses.length > 1 || (originalMissing && selectableWarehouses.length > 0))
                     const unavailableHint = hasReservation ? '原仓不可用，已有预占不能换仓'
-                      : warehouseChangesLocked ? '原仓不可用，已冻结的订单不能换仓'
+                      : fulfillmentLocked ? '原仓不可用，已冻结的订单不能换仓'
+                      : creditLocked ? '原仓不可用，请先核对销售单与授信额度'
                       : selectableWarehouses.length ? '原仓不可用，请另选仓库' : '当前没有可选发货仓'
                     const usedWhAll = usedWarehousesForProduct(row.productId)
                     const canAddSplit = editInteractive && supportsSplit && (!unavailable || hasReservation) && row.remainToReserve > 0 && row.warehouses.some(w => !usedWhAll.has(w.warehouseId))

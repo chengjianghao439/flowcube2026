@@ -676,6 +676,8 @@ async function readReservePreview(conn, id, scopeWarehouseIds) {
         thisOrder,
         willExceed,
         overAmount,
+        // 超额占库会消耗绑定原始明细和行仓的批准。预览不披露审批人或流程信息。
+        originalWarehouseOnly: willExceed,
       }
     }
   }
@@ -911,6 +913,11 @@ async function reserveStock(id, operator, items = [], { splits = [], scopeWareho
       const [[basis]] = await conn.query('SELECT order_id FROM sale_ordinary_return_bases WHERE order_id = ? FOR SHARE', [id])
       if (basis) {
         throw new AppError('首批已发货，只能按原明细在原仓补占。请核对最新明细后再保存', 409, 'SALE_ADJUSTMENT_FROZEN_SOURCE_CONFLICT')
+      }
+      if (approvedOverrideId != null) {
+        // 审批内容包含行编号、数量及发货仓。不能先按原行通过，再改写同一笔预占的依据。
+        throw new AppError('本次超额批准只适用于原明细和原发货仓。请按原仓占库，或先调整销售单再核对授信',
+          409, 'CREDIT_APPROVAL_INVALID', { reasonCode: 'WAREHOUSE_CHANGE_NOT_APPROVED', canReapply: false })
       }
     }
     assertNoDuplicateSaleItemLines([

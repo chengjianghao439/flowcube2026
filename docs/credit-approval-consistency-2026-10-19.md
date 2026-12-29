@@ -10,6 +10,8 @@
 
 `smoke:credit-override` 的 `credit-pending-expiry.smoke.test.js` 分别持有证明锁和库存维度锁，让占库、派发等待至截止后。检查失败重试、审批历史、预占账本、采购绑定、库存缓存、任务、应收、放行事件和操作回执，并复测原成功操作过期后重放。
 
+销售占库不得在同一个事务内先按原单消费超额批准，再变更已批准的行仓或拆出新行。发生这种冲突时返回 `409 CREDIT_APPROVAL_INVALID`，原因 `WAREHOUSE_CHANGE_NOT_APPROVED`。整次占库回滚，原批准仍可用于原单。只有实际依赖超额批准的占库增加这一限制，额度内的合法换仓与拆行继续执行原规则。回归见 `tests/credit-approval-reapply.smoke.test.js` 和 `tests/sale-atp.smoke.test.js`。
+
 ## 超额必须审批
 
 占库取消 `confirmCreditOverride` 的授权路径，HTTP 请求带旧标记会被拒绝。管理员及仍存有 `sale.credit.override` 的角色都不能直接放行。出库复用与占库同一 `hasApprovedOverride` 校验，仓管只需原有作业权限和范围，无须旧直放权。旧常量仅兼容历史记录，业务旁路已移除；已确认默认差量通过新增295实施，旧种子字节不变，自定义例外保留。
