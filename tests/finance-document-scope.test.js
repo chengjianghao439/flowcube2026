@@ -23,7 +23,7 @@ const helperPath = path.join(base, 'utils/saleDocumentScope.js')
 const saleScope = fs.existsSync(helperPath) ? load('utils/saleDocumentScope.js', { './AppError': AppError, './warehouseScope': warehouseScope, './sqlIdentifier': require('../backend/src/utils/sqlIdentifier') }) : {}
 const copy = value => JSON.parse(JSON.stringify(value))
 const actor = { userId: 9, operatorId: 9, realName: '合成人员', operatorName: '合成人员', roleId: 2 }
-function fixture({ lines = [1, 2], header = 1, replay = false, status = 1, missingSale = false, periodClosed = false, paid = 100, owner = 9, zeroQuantity = false } = {}) {
+function fixture({ pending = [], lines = [1, 2], header = 1, replay = false, status = 1, missingSale = false, periodClosed = false, paid = 100, owner = 9, zeroQuantity = false } = {}) {
   const events = [], queries = []
   const sale = { id: 11, sale_order_id: 11, order_no: 'SO11', warehouse_id: header, customer_id: 3, customer_name: '合成客户', total_amount: 100, discount_amount: 0, credit_limit:10, paid_amount:paid, balance:100-paid, payment_record_id: 41, status: 1 }
   const refund = { id: 21, refund_no: 'RF21', sale_order_id: 11, sale_order_no: 'SO11', warehouse_id: header, customer_name: '合成客户', status, amount: 10, payment_record_id: 41, account_id: 1, refund_date: '2026-10-13' }
@@ -41,7 +41,7 @@ function fixture({ lines = [1, 2], header = 1, replay = false, status = 1, missi
       if (/FROM sale_orders/.test(sql)) return [missingSale ? [] : [sale]]
       if (/FROM sale_order_items/.test(sql)) return [lines.map(warehouse_id => ({ warehouse_id, quantity: zeroQuantity ? 0 : 1 }))]
       if (/FROM finance_accounts/.test(sql)) return [[{ id: 1, is_active: 1, company_id: 1 }]]
-      if (/SELECT[\s\S]*FROM refund_orders/.test(sql)) return /status IN \(1, 2\)/.test(sql) ? [[]] : [[refund]]
+      if (/SELECT[\s\S]*FROM refund_orders/.test(sql)) return /status IN \(1, 2\)/.test(sql) ? [pending.map(amount => ({ amount }))] : [[refund]]
       if (/^\s*SELECT\b/.test(sql) && /FROM sale_credit_overrides/.test(sql)) return sql.includes('status IN') ? [[]] : [[credit]]
       if (/FROM reconciliation_statement_items/.test(sql)) return [[]]
       if (/FROM payment_records/.test(sql)) return [[{ id: 41, payment_record_id: 41, type: 2, order_id: 11, order_no: 'SO11', total_amount:100, paid_amount:paid, balance:100-paid }]]
@@ -131,6 +131,20 @@ test('退款创建同时提供原单编号和单号时不能静默忽略冲突�
   await assert.rejects(full.refundSvc.create(input, actor, [1, 2]), { statusCode: 409, code: 'REFUND_SOURCE_MISMATCH' })
   noBusinessWrite(full)
   assert.equal((await full.refundSvc.create({ ...input, saleOrderNo: 'SO11' }, actor, [1, 2])).id, 21)
+})
+
+test('在途退款不得用合计掩盖单笔非分金额，范围拒绝优先且不生成单号', async () => {
+  const pending = ['0.0040', '0.0060']
+  const input = { saleOrderId: 11, amount: 99.99, accountId: 1 }
+  const scoped = fixture({ pending })
+  await assert.rejects(scoped.refundSvc.create(input, actor, [1]), denied)
+  noBusinessWrite(scoped)
+  const full = fixture({ pending })
+  await assert.rejects(full.refundSvc.create(input, actor, [1, 2]),
+    { statusCode: 409, code: 'CASH_LEGACY_PRECISION_REVIEW_REQUIRED' })
+  noBusinessWrite(full)
+  const valid = fixture({ pending: ['0.0100'] })
+  assert.equal((await valid.refundSvc.create(input, actor, [1, 2])).id, 21)
 })
 
 test('退款金额上限保留，scope授权不能放开财务闸门', async () => {

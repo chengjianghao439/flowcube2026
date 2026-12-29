@@ -1,4 +1,4 @@
-const { cashCents, storedCashCents, cashNumber } = require('../../utils/cashMoney')
+const { cashCents, storedCashCents, cashNumber, cashText } = require('../../utils/cashMoney')
 const { checkedPartyId } = require('../payments/party-identity')
 const { assertRecordBalance } = require('../payments/payment-balances')
 /**
@@ -37,6 +37,12 @@ const accountSvc = require('../finance/finance-accounts.service')
 const { normalizePagination } = require('../../utils/pagination')
 const { saleDocumentScopeFilter, assertSaleDocumentInScope } = require('../../utils/saleDocumentScope')
 const { assertNotSelfApproval } = require('../../utils/selfApprove')
+
+function checkedRefundCents(amount) {
+  const cents = storedCashCents(amount, '原退款金额')
+  if (cents <= 0n) throw new AppError('原退款金额必须大于零，请先核对退款单', 409, 'REFUND_AMOUNT_REVIEW_REQUIRED')
+  return cents
+}
 
 function refundSourceMismatch() {
   return new AppError('退款单、原销售单与应收账款不一致，请先核对退款来源', 409, 'REFUND_SOURCE_MISMATCH')
@@ -172,12 +178,13 @@ async function findById(id, scopeWarehouseIds = null, { trace = false } = {}) {
 async function create(d, operator, scopeWarehouseIds = null, requestKey = null) {
   const saleOrderId = Number(d.saleOrderId)
   const saleOrderNo = String(d.saleOrderNo ?? '').trim()
-  const amount = cashNumber(cashCents(d.amount, { label: '实际退款金额' }))
+  const amountCents = cashCents(d.amount, { label: '实际退款金额' })
+  const amount = cashNumber(amountCents)
   const accountId = Number(d.accountId)
   if (!(Number.isInteger(saleOrderId) && saleOrderId > 0) && !saleOrderNo) {
     throw new AppError('请选择关联销售单', 400)
   }
-  if (!Number.isFinite(amount) || amount <= 0) throw new AppError('退款金额必须大于 0', 400)
+  if (amountCents <= 0n) throw new AppError('退款金额必须大于 0', 400)
 
   const conn = await pool.getConnection()
   try {
@@ -238,14 +245,14 @@ async function create(d, operator, scopeWarehouseIds = null, requestKey = null) 
       [sale.sale_order_id],
     )
     if (prRow?.payment_record_id) assertRefundRecord(sale, prRow)
-    const paid = Number(prRow?.paid_amount || 0)
-    const pendingRefund = pendingRows.reduce((s, r) => s + Number(r.amount || 0), 0)
-    const availableRefund = Math.max(0, Math.round((paid - pendingRefund) * 100) / 100)
-    if (amount > availableRefund + 1e-6) {
+    const paidCents = prRow ? storedCashCents(prRow.paid_amount, '原账款已收金额') : 0n
+    const pendingCents = pendingRows.reduce((sum, row) => sum + checkedRefundCents(row.amount), 0n)
+    const availableCents = paidCents > pendingCents ? paidCents - pendingCents : 0n
+    if (amountCents > availableCents) {
       throw new AppError(
-        pendingRefund > 0
-          ? `退款金额 ¥${amount.toFixed(2)} 超过剩余可退金额 ¥${availableRefund.toFixed(2)}（已收 ¥${paid.toFixed(2)}，另有在途退款单 ¥${pendingRefund.toFixed(2)}）`
-          : `退款金额 ¥${amount.toFixed(2)} 超过该销售单已收金额 ¥${paid.toFixed(2)}`,
+        pendingCents > 0n
+          ? `退款金额 ¥${cashText(amountCents)} 超过剩余可退金额 ¥${cashText(availableCents)}（已收 ¥${cashText(paidCents)}，另有在途退款单 ¥${cashText(pendingCents)}）`
+          : `退款金额 ¥${cashText(amountCents)} 超过该销售单已收金额 ¥${cashText(paidCents)}`,
         400,
         'REFUND_EXCEED_PAID',
       )
@@ -355,7 +362,7 @@ async function execute(id, operator, scopeWarehouseIds = null, requestKey = null
     const rule = assertStatusAction('refundOrder', 'execute', row.status)
     assertRefundPreviewIdentity(row, expectedPreview)
 
-    const amountCents = storedCashCents(row.amount, '原退款金额')
+    const amountCents = checkedRefundCents(row.amount)
     const amount = cashNumber(amountCents)
     const bizDate = row.refund_date || beijingTodayYmd()
     if (!row.account_id) {
@@ -398,18 +405,20 @@ async function execute(id, operator, scopeWarehouseIds = null, requestKey = null
       throw refundSourceMismatch()
     }
     assertRefundRecord(sale, record)
-    const paid = Number(record.paid_amount)
-    if (amount > paid + 1e-6) {
-      throw new AppError(`退款金额 ¥${amount.toFixed(2)} 超过该账款已收金额 ¥${paid.toFixed(2)}，无法退款`, 409, 'REFUND_EXCEED_PAID')
+    const paidCents = storedCashCents(record.paid_amount)
+    if (amountCents > paidCents) {
+      throw new AppError(`退款金额 ¥${cashText(amountCents)} 超过该账款已收金额 ¥${cashText(paidCents)}，无法退款`, 409, 'REFUND_EXCEED_PAID')
     }
 
-    const newPaidCents = storedCashCents(record.paid_amount) - amountCents
+    const paid = cashNumber(paidCents)
+    const newPaidCents = paidCents - amountCents
     const newPaid = cashNumber(newPaidCents)
-    const newBalance = cashNumber(storedCashCents(record.total_amount) - newPaidCents)
-    const newStatus = newBalance <= 1e-6 ? 3 : newPaid > 0 ? 2 : 1
+    const remainingCents = storedCashCents(record.total_amount) - newPaidCents
+    const newBalance = cashNumber(remainingCents > 0n ? remainingCents : 0n)
+    const newStatus = remainingCents <= 0n ? 3 : newPaidCents > 0n ? 2 : 1
     await conn.query(
       'UPDATE payment_records SET paid_amount=?, balance=?, status=? WHERE id=?',
-      [newPaid, Math.max(0, newBalance), newStatus, row.payment_record_id],
+      [newPaid, newBalance, newStatus, row.payment_record_id],
     )
 
     await conn.query(

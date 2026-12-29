@@ -143,6 +143,46 @@ async function scenarioRefundExecutes(ctx, log, token) {
   log.assert('重复执行未再次扣款', afterDup.paid === 500, `paid=${afterDup.paid}`)
 }
 
+async function scenarioRefundCents({ pool, http }, log, token) {
+  log.section('在途退款逐笔校验分，异常原单不释放额度')
+  const account = await http.post('/api/finance/accounts', {
+    token, json: { name: randomRef('退款分值').slice(0, 30), type: 2, openingBalance: 500 },
+  })
+  const accountId = Number(account.data.data.id)
+  const create = (sale, amount, key) => http.post('/api/refunds', {
+    token, headers: { 'X-Request-Key': key }, json: { saleOrderId: sale.orderId, amount, accountId },
+  })
+  for (const [value, code] of [[-1, 'REFUND_AMOUNT_REVIEW_REQUIRED'], [0, 'REFUND_AMOUNT_REVIEW_REQUIRED'],
+    ['0.0040', 'CASH_LEGACY_PRECISION_REVIEW_REQUIRED']]) {
+    const sale = await seedSaleWithPaid(pool, 50, 30)
+    const draft = await create(sale, 0.01, randomRef('RF'))
+    const id = draft.data.data.id
+    const endpoint = '/api/refunds/' + id
+    const set = amount => pool.query('UPDATE refund_orders SET amount=? WHERE id=?', [amount, id])
+    const confirmed = await http.post(endpoint + '/submit', { token })
+    if (!confirmed.ok) throw new Error('退款分值夹具确认失败')
+    await set(value)
+    const key = randomRef('RF')
+    const bad = await create(sale, 30, key)
+    const execute = () => http.post(endpoint + '/execute', { token, headers: { 'X-Request-Key': key + 'E' } })
+    const blocked = await execute()
+    const drafts = await dbQuery(pool, 'SELECT status FROM refund_orders WHERE sale_order_id=?', [sale.orderId])
+    const entries = await dbQuery(pool, 'SELECT id FROM payment_entries WHERE record_id=?', [sale.paymentRecordId])
+    log.assert('异常在途金额 ' + value + ' 不允许创建、执行或写入分录',
+      bad.status === 409 && bad.data?.code === code && blocked.status === 409 && blocked.data?.code === code
+        && drafts.length === 1 && Number(drafts[0].status) === 2 && !entries.length
+        && (await readPaid(pool, sale.orderId)).paid === 30, 'create=' + bad.status + ' execute=' + blocked.status)
+    await set(0.01)
+    const over = await create(sale, 30, key)
+    const exact = await create(sale, 29.99, key)
+    const ok = await execute()
+    const replay = await execute()
+    log.assert('核清 ' + value + ' 后保留在途一分，剩余29.99可建单，一分执行一次',
+      over.status === 400 && over.data?.code === 'REFUND_EXCEED_PAID' && exact.ok && ok.ok && replay.ok
+        && (await readPaid(pool, sale.orderId)).paid === 29.99)
+  }
+}
+
 async function scenarioRefundIdentity({ pool, http }, log, token) {
   log.section('客户退款在无预览和带预览时都要匹配原销售及应收')
   const account = await http.post('/api/finance/accounts', { token,
@@ -296,6 +336,7 @@ async function main() {
     await scenarioRefundExecutes(ctx, log, token)
     await scenarioRefundThenReturnPasses(ctx, log, token)
     await scenarioRefundIdentity(ctx, log, token)
+    await scenarioRefundCents(ctx, log, token)
     await scenarioRefundListScope(ctx, log)
   } finally {
     await ctx.pool.query("UPDATE sys_users SET allow_self_approve=0 WHERE username='smoke_admin'").catch(() => {})
