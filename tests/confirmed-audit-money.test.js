@@ -27,6 +27,10 @@ test('receipt allocations settle exact cents and reject fractional-cent actual c
   for (const bad of [false, true]) {
     let receiptWrite, recordWrites = []
     const conn = { beginTransaction: async () => {}, commit: async () => {}, rollback: async () => {}, release() {}, query: async (sql, args) => {
+      if (sql === require('../backend/src/modules/payments/advance-refund-proof').receiptSettlementSql) {
+        assert.deepEqual(Array.from(args), [1, 1, 1])
+        return [[{ entry_amount: 0, fractional_count: 0, verified: 0, verified_count: 0, unverified_count: 0, refund_events: 0 }]]
+      }
       if (sql.includes('SELECT payment_date FROM payment_receipts')) return [[{ payment_date: '2026-09-27' }]]
       if (sql.includes('FROM payment_receipts')) return [[{ id: 1, receipt_no: 'RC', amount: '0.3', settled_amount: '0', balance: '0.3', status: 1, type: 2, party_name: 'test' }]]
       if (sql.includes('SELECT DISTINCT statement_id')) return [[]]

@@ -410,6 +410,93 @@ test('手工账款、转预收预付和退回余额在同一往来账中闭合',
     }
 
     for (const action of ['退款', '核销', '反核销']) {
+      await t.test(label + action + '拒绝单头自洽但已核销额与真实分录不等，核对后原键可继续', async t => {
+        const { advance, accountId, ledger, key, funds, manual } = await fixture(t, type)
+        const { id: recordId } = await manual()
+        const { id } = await advance()
+        const settle = (amount, requestKey) => receipts.settle(id, { allocations: [{ recordId, amount }] }, operator, requestKey)
+        const oldKey = key()
+        const prior = await settle(40.01, oldKey)
+        const [[entry]] = await pool.query('SELECT id FROM payment_entries WHERE receipt_id=?', [id])
+        const set = amount => pool.query('UPDATE payment_receipts SET settled_amount=?,balance=amount-? WHERE id=?', [amount, amount, id])
+        await set(action === '反核销' ? 60.01 : 20.01)
+        const snapshot = async () => ({
+          ledger: (await ledger()).summary, funds: await funds(),
+          receipt: (await pool.query('SELECT settled_amount,balance,status FROM payment_receipts WHERE id=?', [id]))[0],
+          record: (await pool.query('SELECT paid_amount,balance,status FROM payment_records WHERE id=?', [recordId]))[0],
+          entries: (await pool.query('SELECT id,amount FROM payment_entries WHERE receipt_id=? ORDER BY id', [id]))[0],
+        })
+        const before = await snapshot()
+        assert.deepEqual(await settle(40.01, oldKey), prior)
+        const requestKey = key()
+        const submit = () => action === '反核销' ? receipts.unallocate(id, { entryId: entry.id }, operator)
+          : action === '核销' ? settle(10, requestKey)
+            : receipts.refundAdvance(id, { amount: 80.10, accountId, refundDate: businessDate }, operator, requestKey)
+        await assert.rejects(submit(), { statusCode: 409, code: 'RECEIPT_SETTLEMENT_REVIEW_REQUIRED' })
+        assert.deepEqual(await snapshot(), before)
+        await set(40.01)
+        if (action === '退款') {
+          await assert.rejects(submit(), { code: 'RECEIPT_REFUND_EXCEED_BALANCE' })
+          const valid = () => receipts.refundAdvance(id, { amount: 60.10, accountId, refundDate: businessDate }, operator, requestKey)
+          assert.equal((await valid()).balance, 0)
+          assert.equal((await valid()).balance, 0)
+        } else {
+          const result = await submit()
+          if (action === '核销') assert.deepEqual(await submit(), result)
+        }
+        const after = await snapshot()
+        assert.equal(Number(after.receipt[0].balance), action === '退款' ? 0 : action === '反核销' ? 100.11 : 50.10)
+        assert.equal(after.funds[1], action === '退款' ? 2 : 1)
+      })
+    }
+
+    await t.test(label + '反向分录按净额核实，分以下尾数即使互相抵消也不能释放余款', async t => {
+      const { advance, accountId, key, funds, manual } = await fixture(t, type)
+      const { id: recordId } = await manual()
+      const { id } = await advance()
+      await receipts.settle(id, { allocations: [{ recordId, amount: 40.01 }] }, operator, key())
+      const [insert] = await pool.query(`INSERT INTO payment_entries(record_id, receipt_id, amount, payment_date)
+        VALUES(?,?,2.0034,?),(?,?,-2.0034,?)`, [recordId,id,paymentDate,recordId,id,paymentDate])
+      const requestKey = key()
+      const refund = () => receipts.refundAdvance(id, { amount: 60.10, accountId, refundDate: businessDate }, operator, requestKey)
+      const before = await funds()
+      await assert.rejects(refund(), { statusCode: 409, code: 'CASH_LEGACY_PRECISION_REVIEW_REQUIRED' })
+      assert.deepEqual(await funds(), before)
+      await pool.query('UPDATE payment_entries SET amount=SIGN(amount)*2 WHERE receipt_id=? AND id>=?', [id, insert.insertId])
+      assert.equal((await refund()).balance, 0)
+      assert.equal((await refund()).balance, 0)
+      assert.equal((await funds())[1], 2)
+    })
+
+    await t.test(label + '退回往来凭据相差一分时不能继续出入账，旧回执不受影响', async t => {
+      const { advance, accountId, funds, key, manual } = await fixture(t, type)
+      const { id: recordId } = await manual()
+      const { id } = await advance()
+      const refund = (amount, k) => receipts.refundAdvance(id, { amount, accountId, refundDate: businessDate }, operator, k)
+      const priorKey = key()
+      const prior = await refund(20.01, priorKey)
+      const allocate = k => receipts.settle(id, { allocations: [{ recordId, amount: 30.10 }] }, operator, k)
+      await allocate(key())
+      const [[entry]] = await pool.query('SELECT id FROM payment_entries WHERE receipt_id=?', [id])
+      const undo = () => receipts.unallocate(id, { entryId: entry.id }, operator)
+      const set = delta => pool.query(`UPDATE party_ledger_events SET delta=? WHERE receipt_id=?
+        AND event_type IN ('CUSTOMER_ADVANCE_REFUND','SUPPLIER_ADVANCE_REFUND')`, [delta, id])
+      await set(20)
+      assert.deepEqual(await refund(20.01, priorKey), prior)
+      const before = await funds()
+      const retry = key()
+      for (const run of [() => refund(50, retry), () => allocate(key()), undo]) {
+        await assert.rejects(run(), { statusCode: 409, code: 'RECEIPT_SETTLEMENT_REVIEW_REQUIRED' })
+        assert.deepEqual(await funds(), before)
+      }
+      await set(20.01)
+      assert.equal((await refund(50, retry)).balance, 0)
+      await undo()
+      assert.equal((await allocate(key())).balance, 0)
+      assert.equal((await funds())[1], 3)
+    })
+
+    for (const action of ['退款', '核销', '反核销']) {
       await t.test(label + action + '拒绝原单余额多一分，不按错误余额动账或覆盖差异', async t => {
         const { advance, accountId, ledger, key, funds, manual } = await fixture(t, type)
         const { id: recordId } = await manual()

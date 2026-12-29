@@ -340,6 +340,12 @@ async function verifyReceiptChecks(t, c) {
     assert.equal(Number(byId.get(97106).refund_events), 1)
     assert.equal(Number(byId.get(97107).entry_amount), 4.9901)
     assert.deepEqual(await checkRows(c,'refund_fund_origin',97101,97111), [97104,97105,97106,97107,97108,97109])
+    await c.query(`INSERT INTO payment_entries(record_id,receipt_id,amount,payment_date) VALUES
+      (97101,97111,0.004,CURDATE()),(97101,97111,-0.004,CURDATE()),(97102,97102,-1,CURDATE())`)
+    await c.query('UPDATE payment_receipts SET settled_amount=4,balance=96 WHERE id=97102')
+    // 两张单的汇总与账面仍相等。分别核查负净额、互抵的非分分录。
+    assert.deepEqual(await checkRows(c,'receipt_settlement',97102,97102), [97102])
+    assert.deepEqual(await checkRows(c,'receipt_settlement',97111,97111), [97111])
   }))
 }
 

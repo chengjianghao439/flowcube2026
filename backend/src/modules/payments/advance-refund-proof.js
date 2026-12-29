@@ -15,4 +15,21 @@ const advanceRefundJoins = `
     AND f.amount>0 AND MOD(f.amount,0.01)=0
     AND BINARY e.document_no=BINARY f.biz_no AND e.delta=f.amount AND e.business_date=f.happened_at`
 
-module.exports = { advanceRefundJoins }
+const refundOrderJoin = `LEFT JOIN refund_orders o ON f.biz_type=5 AND o.id=f.biz_id AND BINARY o.refund_no=BINARY f.biz_no`
+const advanceRefundTotals = `
+  COALESCE(SUM(IF(e.id IS NOT NULL AND o.id IS NULL,f.amount,0)),0) verified,
+  COALESCE(SUM(e.id IS NOT NULL AND o.id IS NULL),0) verified_count,
+  COALESCE(SUM(e.id IS NULL OR o.id IS NOT NULL),0) unverified_count`
+
+// 在已锁定的收付款单下读关联分录、资金与往来。独立聚合避免相乘，三个子查询均按本单索引定位。
+// 不反锁其他业务的资金账户或退款单。新建收付款单在同一事务内完成首次分配，无需再查历史。
+const receiptSettlementSql = `SELECT p.entry_amount,p.fractional_count,a.verified,a.verified_count,a.unverified_count,v.refund_events
+  FROM (SELECT COALESCE(SUM(amount),0) entry_amount,COALESCE(SUM(MOD(amount,0.01)<>0),0) fractional_count
+    FROM payment_entries WHERE receipt_id=?) p
+  CROSS JOIN (SELECT ${advanceRefundTotals}
+    FROM finance_account_transactions f ${advanceRefundJoins} ${refundOrderJoin}
+    WHERE f.biz_id=? AND f.biz_type IN (5,10) AND r.id IS NOT NULL) a
+  CROSS JOIN (SELECT COUNT(*) refund_events FROM party_ledger_events
+    WHERE receipt_id=? AND event_type IN ('CUSTOMER_ADVANCE_REFUND','SUPPLIER_ADVANCE_REFUND')) v`
+
+module.exports = { advanceRefundJoins, refundOrderJoin, advanceRefundTotals, receiptSettlementSql }

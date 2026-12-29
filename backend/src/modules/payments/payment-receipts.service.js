@@ -3,6 +3,7 @@ const { moneyUnits, moneyText } = require('../../utils/decimalMoney')
 const { cashCents, storedCashCents, cashNumber } = require('../../utils/cashMoney')
 const { beijingTodayYmd } = require('../../utils/backendTime')
 const moneyNumber = units => cashNumber(storedCashCents(moneyText(units)))
+const { receiptSettlementSql } = require('./advance-refund-proof')
 const { assertNetBalance, assertRecordBalance } = require('./payment-balances')
 const { assertAllocationParty, resolveReceiptParty, recordParties, statementPartyMismatch } = require('./party-identity')
 const { pool } = require('../../config/db')
@@ -152,6 +153,21 @@ function assertReceiptBalance(receipt) {
   }
 }
 
+// 所有收付款单分配和退回均先锁单头。当前事务 READ COMMITTED，等待锁后再按同一时点核对明细。
+async function assertReceiptSettlement(conn, receipt) {
+  assertReceiptBalance(receipt)
+  const [[proof]] = await conn.query(receiptSettlementSql, [receipt.id, receipt.id, receipt.id])
+  if (Number(proof.fractional_count) > 0) {
+    throw new AppError('核销分录存在历史非分金额，请核对原账，不能自动舍入', 409, 'CASH_LEGACY_PRECISION_REVIEW_REQUIRED')
+  }
+  const entries = storedCashCents(proof.entry_amount, '核销分录净额')
+  const returned = storedCashCents(proof.verified, '已核实的预收预付退款')
+  if (entries < 0n || entries + returned !== storedCashCents(receipt.settled_amount)
+      || Number(proof.unverified_count) !== 0 || Number(proof.verified_count) !== Number(proof.refund_events)) {
+    throw new AppError('已核销金额、核销分录与预收预付退款凭据不一致，请先核对原单与资金流水', 409, 'RECEIPT_SETTLEMENT_REVIEW_REQUIRED')
+  }
+}
+
 function allocationPreviewConflict() {
   return new AppError('原收款单或目标账款已变化，请重新核对当前预览', 409, 'RECEIPT_ALLOCATION_PREVIEW_CONFLICT')
 }
@@ -213,9 +229,6 @@ async function lockExpectedStatementItems(conn, row, { statement, targets, party
 async function applyAllocations(conn, receipt, allocations, operator, expectedTargets, expectedStatement, ledgerFingerprint, supplement, effectiveEntryDate = null) {
   allocations.forEach(a => cashCents(a.amount, { label: '核销金额' }))
   assertReceiptBalance(receipt)
-  // 跨期闸门（2026-09-26 一致性审查 · 任务 7）由调用方在核销前完成：本函数被调用时，create 路径
-  // 已持有 finance_accounts 锁，若在此处再取账套锁，就与直付路径（recordPayment：账套锁 → 账户锁）
-  // 形成 ABBA 环。这里只做分配本身——补录留痕不在这里，申请单在执行入口就落了。
   // 统一加锁顺序 statement→record，且 statement 之间也按 id 全局升序：先把本次会触及的所有对账单行
   // （显式核销的 + 直核账款所属的）去重、升序、一次性 FOR UPDATE，再展开、再按 record id 升序锁账款。
   // 原实现里显式对账单在 expandStatementAllocation 内按 allocations 数组顺序逐个加锁、extra 对账单
@@ -568,6 +581,7 @@ async function settle(receiptId, { allocations = [], settleDate = null, expected
     const reversalId = expectedAllocation?.reversalEntryId
     if (reversalId != null && (!expectedAllocation.receiptLedgerFingerprint || !reqState.id || !operator.operatorId)) throw allocationPreviewConflict()
     const supplement = reversalId == null ? undefined : { reversalId, receiptId: reqState.id, proofVersion: expectedAllocation.reversalProofVersion }
+    await assertReceiptSettlement(conn, receipt)
     const result = await applyAllocations(conn, receipt, allocations, operator, expectedTargets, expectedStatement,
       expectedAllocation?.receiptLedgerFingerprint, supplement, settleDate || null)
     const data = {
@@ -692,15 +706,16 @@ async function readReceipt(conn, id, trace) {
 }
 
 /**
- * 反核销（仅未结账期间允许）：撤回某条 payment_entries 核销分配，
+ * 反核销撤回某条 payment_entries 核销分配，
  * 恢复原账款未结余额与收付款单剩余可核销余额，同事务刷新所属对账单投影。
- * 严格遵循锁序：账套锁(期间闸门) → payment_receipts → reconciliation_statements → payment_records。
+ * 严格遵循锁序：payment_receipts → reconciliation_statements → payment_records。
  */
 async function unallocate(receiptId, { entryId, reason = null }, operator) {
   const eid = Number(entryId)
   if (!Number.isSafeInteger(eid) || eid <= 0) throw new AppError('请指定要反核销的明细编号', 400)
   const conn = await pool.getConnection()
   try {
+    await conn.query('SET TRANSACTION ISOLATION LEVEL READ COMMITTED')
     await conn.beginTransaction()
     const [[entryPeek]] = await conn.query(
       'SELECT id, record_id, receipt_id, amount, payment_date FROM payment_entries WHERE id=? AND receipt_id=?',
@@ -712,7 +727,7 @@ async function unallocate(receiptId, { entryId, reason = null }, operator) {
 
     const [[receipt]] = await conn.query('SELECT * FROM payment_receipts WHERE id=? AND deleted_at IS NULL FOR UPDATE', [Number(receiptId)])
     if (!receipt) throw new AppError('收付款单不存在', 404)
-    assertReceiptBalance(receipt)
+    await assertReceiptSettlement(conn, receipt)
     const { record, stmtRows } = await statementSvc.lockStatementRecord(conn, entryPeek.record_id)
     if (!record) throw new AppError('关联账款记录不存在', 404)
     const [[entry]] = await conn.query('SELECT * FROM payment_entries WHERE id=? AND receipt_id=? FOR UPDATE', [eid, Number(receiptId)])
@@ -789,6 +804,7 @@ async function refundAdvance(receiptId, { amount, accountId, refundDate, remark 
 
   const conn = await pool.getConnection()
   try {
+    await conn.query('SET TRANSACTION ISOLATION LEVEL READ COMMITTED')
     await conn.beginTransaction()
     const reqState = await beginResourceOperationRequest(conn, {
       requestKey,
@@ -806,7 +822,7 @@ async function refundAdvance(receiptId, { amount, accountId, refundDate, remark 
     if (!acct || Number(acct.is_active) === 0) throw new AppError('退款资金账户不存在或已停用', 400, 'REFUND_ACCOUNT_INVALID')
     const [[receipt]] = await conn.query('SELECT * FROM payment_receipts WHERE id=? AND deleted_at IS NULL FOR UPDATE', [Number(receiptId)])
     if (!receipt) throw new AppError('收付款单不存在', 404)
-    assertReceiptBalance(receipt)
+    await assertReceiptSettlement(conn, receipt)
     const balUnits = moneyUnits(receipt.balance)
     if (amtUnits > balUnits) {
       throw new AppError(`退款金额 ¥${amtNum.toFixed(2)} 超过该单未核销余额 ¥${moneyNumber(balUnits).toFixed(2)}`, 400, 'RECEIPT_REFUND_EXCEED_BALANCE')
