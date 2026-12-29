@@ -372,6 +372,8 @@ npm run test:permissions
 
 `smoke:audit-inventory` 对新增预占另测少记的缓存、错配或失效的采购来源、单行超占、三处写入未命中与重试，并核对 502 条绑定只需两批写入且数量和顺序不变。`npm run test:purchase-return-lock-budget` 区分确认退货时的库存不足、预占核对失败及其他异常，确认状态回滚且未创建任务。
 
+`smoke:audit-inventory` 对整单与部分释放模拟双方共占时缓存多记、少记、截零和每个写入点漏写。跨 500 行核对先后顺序、余量与缓存写入次数。另用双连接分别验证上架、完整履约及只核销明细未扣缓存时的阻塞与结果，最后一种必须识别差额且拒绝释放。
+
 `smoke:audit-inventory` 用 502 条预占与对应采购绑定校验批次边界、顺序、末行保留和拆分历史。完整履行、部分履行、历史行新增和两类绑定扣减各注入一次零命中，必须失败并可回滚重试。另跑 `npm run test:inventory-reservations` 检查只读查询，`npm run dev:test-db -- smoke:refund-orders smoke:inbound-progressive-putaway` 复验上架分配和回执。
 
 `reservation_coverage` 从有效预占、未解除在途绑定和 ACTIVE 容器交叉核对，不使用库存缓存抵扣。只认已提交采购单，扣除有效任务已上架数量。分仓按销售明细的实际仓库核对，采购退货等非销售预占必须由现货支撑。样本按 `reason` 和 `id` 定位。

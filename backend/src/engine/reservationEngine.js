@@ -20,11 +20,7 @@ const { roundQty } = require('../utils/unitConversion')
 const { lockedReservationCoverage, reservationMismatch } = require('./reservationCoverage')
 const { physicalStockForOrder } = require('../utils/physicalStock')
 
-/**
- * 收敛截断留痕：reserved 的 GREATEST/LEAST 兜底是防负数扩散的正确手段，
- * 但真的触发即意味着上游存在预占记录与 reserved 计数漂移，必须留下告警痕迹
- * 供监控抓取，不允许静默自愈（否则漂移根因永远无人知晓）。
- */
+// 超出本单预占的出库要留痕。缓存与明细不符时由预占核对直接阻断，不截断差额。
 function logReservedClamp(context, detail) {
   logger.error(`[GUARD] reserved 收敛截断：${context}`, null, detail, 'StockClampGuard')
 }
@@ -102,6 +98,35 @@ async function reserve(conn, { productId, productName = '该商品', warehouseId
   ))
 }
 
+// 调用方已持有商品策略和库存维度锁。用锁下原值校验同一维度的全部有效预占，
+// 不能用本单释放量小于缓存的事实推断剩余足以覆盖他单。
+async function releaseCoverage(conn, refType, refId, productId, warehouseId) {
+  const [[row]] = await conn.query(
+    'SELECT reserved FROM inventory_stock WHERE product_id=? AND warehouse_id=? FOR UPDATE',
+    [productId, warehouseId],
+  )
+  if (!row) throw reservationMismatch(productId, warehouseId, 'missing-stock')
+  const reserved = Number(row.reserved)
+  const coverage = await lockedReservationCoverage(conn, { productId, warehouseId, reserved, refType, refId })
+  return { reserved, ...coverage }
+}
+
+// 只在锁内校验并核销/释放明细后调用。reserved 是变更前的已核对原值。
+async function deductReserved(conn, { productId, warehouseId, reserved, qty }) {
+  if (!(qty > 0 && reserved >= qty)) throw reservationMismatch(productId, warehouseId, 'insufficient-reservation')
+  const [result] = await conn.query(
+    'UPDATE inventory_stock SET reserved=reserved-? WHERE product_id=? AND warehouse_id=? AND reserved=? AND reserved>=?',
+    [qty, productId, warehouseId, reserved, qty],
+  )
+  if (result.affectedRows !== 1) throw reservationMismatch(productId, warehouseId, 'deduction')
+}
+
+async function closeReleasedRows(conn, ids) {
+  await updateReservationBatches(ids, batch => conn.query(
+    'UPDATE stock_reservations SET status=3 WHERE id IN (?) AND status=1', [batch],
+  ))
+}
+
 /**
  * 释放预占（取消销售单时调用）
  * 将该单据的所有 active 预占标记为 released，并减少 inventory_stock.reserved
@@ -122,7 +147,7 @@ async function releaseByRef(conn, refType, refId) {
   )
   await lockStockDimensions(conn, dimensions)
   const [rows] = await conn.query(
-    'SELECT * FROM stock_reservations WHERE ref_type=? AND ref_id=? AND status=1 ORDER BY id FOR UPDATE',
+    'SELECT id,product_id,warehouse_id,qty FROM stock_reservations WHERE ref_type=? AND ref_id=? AND status=1 ORDER BY id FOR UPDATE',
     [refType, refId],
   )
   const [bindings] = isSale ? await conn.query(
@@ -136,33 +161,27 @@ async function releaseByRef(conn, refType, refId) {
   }
   await assertQtyPrecision(conn, rows.map(row => ({ productId: row.product_id, qty: row.qty, label: '释放预占数量' })))
 
+  const groups = new Map()
   for (const r of rows) {
-    // 减少 reserved（使用 GREATEST 保证不低于 0；截断即告警，见 logReservedClamp）
-    const [[stockRow]] = await conn.query(
-      'SELECT reserved FROM inventory_stock WHERE product_id=? AND warehouse_id=? FOR UPDATE',
-      [r.product_id, r.warehouse_id]
-    )
-    const curReserved = Number(stockRow?.reserved ?? 0)
-    if (curReserved < Number(r.qty)) {
-      logReservedClamp('释放预占时 reserved 小于预占记录量', {
-        refType, refId, productId: r.product_id, warehouseId: r.warehouse_id,
-        releaseQty: Number(r.qty), reserved: curReserved,
-      })
-    }
-    await conn.query(
-      'UPDATE inventory_stock SET reserved = GREATEST(0, reserved - ?) WHERE product_id=? AND warehouse_id=?',
-      [Number(r.qty), r.product_id, r.warehouse_id]
-    )
-    // 标记为已释放
-    await conn.query('UPDATE stock_reservations SET status=3 WHERE id=?', [r.id])
+    const key = `${Number(r.product_id)}:${Number(r.warehouse_id)}`
+    if (!groups.has(key)) groups.set(key, [])
+    groups.get(key).push(r)
   }
-  // 全部维度预占核销后统一关闭依赖；也能清理旧版本履约后残留的本单绑定。
-  if (bindings.length) {
-    await conn.query(
-      'UPDATE sale_order_expected_bindings SET released_at=NOW() WHERE id IN (?) AND released_at IS NULL',
-      [bindings.map(row => row.id)],
-    )
+  const deductions = []
+  for (const group of groups.values()) {
+    const { product_id: productId, warehouse_id: warehouseId } = group[0]
+    const { reserved, ownReserved } = await releaseCoverage(conn, refType, refId, productId, warehouseId)
+    const { consumed } = planReservationConsumption(group, {})
+    if (consumed !== ownReserved) throw reservationMismatch(productId, warehouseId, 'release-amount')
+    deductions.push({ productId, warehouseId, reserved, qty: consumed })
   }
+
+  await closeReleasedRows(conn, rows.map(row => row.id))
+  for (const item of deductions) await deductReserved(conn, item)
+  // 无有效预占的维度也允许关闭旧版本履约后遗留的本单绑定，不触碰其预占缓存。
+  await updateReservationBatches(bindings.map(row => row.id), ids => conn.query(
+    'UPDATE sale_order_expected_bindings SET released_at=NOW() WHERE id IN (?) AND released_at IS NULL', [ids],
+  ))
 }
 
 /**
@@ -248,11 +267,10 @@ async function markFulfilled(conn, refType, refId, productId, warehouseId, qty =
  */
 async function partialReleaseByProduct(conn, { refType, refId, saleOrderItemId = null, productId, warehouseId, qty }) {
   await assertQtyPrecision(conn, [{ productId, qty, label: '释放预占数量' }])
-  let remaining = Number(qty)
-  if (!(remaining > 0)) return
+  if (!(Number(qty) > 0)) return
 
   await lockStockDimension(conn, productId, warehouseId)
-
+  const { reserved, ownReserved, ownBound } = await releaseCoverage(conn, refType, refId, productId, warehouseId)
   const [rows] = await conn.query(
     `SELECT id, qty FROM stock_reservations FORCE INDEX (idx_sr_wh_active_ref)
      WHERE ref_type=? AND ref_id=? AND product_id=? AND warehouse_id=? AND status=1
@@ -260,40 +278,26 @@ async function partialReleaseByProduct(conn, { refType, refId, saleOrderItemId =
     [refType, refId, productId, warehouseId],
   )
 
-  for (const r of rows) {
-    if (remaining <= 0) break
-    const rowQty = Number(r.qty)
-    const take = Math.min(rowQty, remaining)
-    if (take >= rowQty) {
-      await conn.query('UPDATE stock_reservations SET status=3 WHERE id=?', [r.id])
-    } else {
-      await conn.query('UPDATE stock_reservations SET qty = qty - ? WHERE id=?', [take, r.id])
-    }
-    remaining = Math.round((remaining - take) * 100) / 100
+  const plan = planReservationConsumption(rows, { amount: qty })
+  if (plan.unmatched > 0 || roundQty(plan.balance + plan.consumed) !== ownReserved) {
+    throw reservationMismatch(productId, warehouseId, 'partial-amount')
   }
-
-  const released = Number(qty) - remaining
-  if (released > 0) {
-    const [[stockRow]] = await conn.query(
-      'SELECT reserved FROM inventory_stock WHERE product_id=? AND warehouse_id=? FOR UPDATE',
-      [productId, warehouseId],
+  await closeReleasedRows(conn, plan.ids)
+  if (plan.partial) {
+    const { row, taken } = plan.partial
+    const [result] = await conn.query(
+      'UPDATE stock_reservations SET qty=qty-? WHERE id=? AND status=1 AND qty=?',
+      [taken, row.id, row.qty],
     )
-    const curReserved = Number(stockRow?.reserved ?? 0)
-    if (curReserved < released) {
-      logReservedClamp('部分释放预占时 reserved 小于待释放量', {
-        refType, refId, productId, warehouseId, releaseQty: released, reserved: curReserved,
-      })
+    checkReservationWrite(result)
+  }
+  await deductReserved(conn, { productId, warehouseId, reserved, qty: plan.consumed })
+  if (refType === 'sale_order' && ownBound > 0) {
+    const reduced = await reduceExpectedBindings(conn, { saleOrderId: refId, saleOrderItemId, productId, warehouseId }, plan.consumed)
+    const removed = reduced.reduce((sum, row) => sum + Math.round(row.qty * 100), 0)
+    if (Math.round(ownBound * 100) - removed > Math.round(plan.balance * 100)) {
+      throw reservationMismatch(productId, warehouseId, 'remaining-bindings')
     }
-    await conn.query(
-      'UPDATE inventory_stock SET reserved = GREATEST(0, reserved - ?) WHERE product_id=? AND warehouse_id=?',
-      [released, productId, warehouseId],
-    )
-  }
-  if (remaining > 0) {
-    throw new AppError(`商品预占记录不足，无法释放 ${qty} 中的剩余 ${remaining}`, 409)
-  }
-  if (refType === 'sale_order' && released > 0) {
-    await reduceExpectedBindings(conn, { saleOrderId: refId, saleOrderItemId, productId, warehouseId }, released)
   }
 }
 
@@ -326,4 +330,4 @@ async function syncReservedFromLedger(conn, productId, warehouseId) {
   return qty
 }
 
-module.exports = { reserve, releaseByRef, markFulfilled, partialReleaseByProduct, syncReservedFromLedger }
+module.exports = { reserve, releaseByRef, markFulfilled, deductReserved, partialReleaseByProduct, syncReservedFromLedger }

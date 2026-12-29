@@ -31,7 +31,7 @@ const { lockedReservationCoverage, reservationMismatch } = require('./reservatio
 const { assertQtyScale } = require('../utils/qtyPrecision')
 const { roundQty } = require('../utils/unitConversion')
 const { physicalStockForOrder } = require('../utils/physicalStock')
-const { markFulfilled } = require('./reservationEngine')
+const { markFulfilled, deductReserved } = require('./reservationEngine')
 const { deductFromContainers, deductFromTaskLockedContainers, syncStockFromContainers, getStockProjection } = require('./containerEngine')
 
 /**
@@ -207,11 +207,7 @@ async function moveStock(conn, {
         throw reservationMismatch(productId, warehouseId, 'fulfillment')
       }
       if (fulfilled > 0) {
-        const [result] = await conn.query(
-          'UPDATE inventory_stock SET reserved=reserved-? WHERE product_id=? AND warehouse_id=? AND reserved=? AND reserved>=?',
-          [fulfilled, productId, warehouseId, reservedBefore, fulfilled],
-        )
-        if (result.affectedRows !== 1) throw reservationMismatch(productId, warehouseId, 'deduction')
+        await deductReserved(conn, { productId, warehouseId, reserved: reservedBefore, qty: fulfilled })
       }
     }
 

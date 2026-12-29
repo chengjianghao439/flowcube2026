@@ -3,7 +3,7 @@
 const AppError = require('./AppError')
 
 function mismatch() {
-  return new AppError('预占明细或在途绑定与扣减数量不符，请核对后重试', 409, 'STOCK_RESERVATION_MISMATCH')
+  return new AppError('预占明细或在途绑定与本次变更不符，请核对后重试', 409, 'STOCK_RESERVATION_MISMATCH')
 }
 
 function units(value) {
