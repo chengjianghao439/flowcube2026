@@ -2,6 +2,7 @@
  * PDA 收货任务列表
  * 路由：/pda/inbound
  */
+import { waitingBoxSummary } from './waitingBoxSummary'
 import { progressPercent } from '@/lib/progressPercent'
 import { Inbox } from 'lucide-react'
 import { useMemo } from 'react'
@@ -62,7 +63,9 @@ function InboundCard({ task, canReceive, canPutaway, onTap, onPutaway }: {
       extraMeta={
         <>
           <p className="text-muted-foreground tabular-nums">
-            打印 {task.printStatus?.label ?? '—'} · 上架 {task.putawayStatus?.label ?? '—'} · 待上架 {formatQty(task.putawaySummary?.waitingQty ?? 0)}
+            标签 · {task.printStatus?.label ?? '—'}
+            {(isWaitingPutaway || task.exceptionFlags?.hasException) && ` · ${task.putawayStatus?.label ?? '—'}`}
+            {isWaitingPutaway && waitingContainers > 0 && ` · ${waitingBoxSummary(task)}`}
           </p>
           {task.exceptionFlags?.hasException && (
             <p className="text-destructive-ink">有打印或上架异常，请查看详情；收货阶段不变</p>
@@ -81,7 +84,7 @@ function InboundCard({ task, canReceive, canPutaway, onTap, onPutaway }: {
       onClick={isWaitingPutaway ? onPutaway : onTap}
       secondaryAction={
         task.status === 2 && waitingContainers > 0
-          ? { label: `${putawayLabel}（${waitingContainers} 箱待上） →`, onClick: onPutaway }
+          ? { label: `${putawayLabel} · ${waitingBoxSummary(task)} →`, onClick: onPutaway }
           : undefined
       }
     />

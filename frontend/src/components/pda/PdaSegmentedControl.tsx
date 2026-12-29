@@ -4,9 +4,11 @@
  * 统一用于各 PDA 页面的模式/视图切换（如库存查询、拣货视图、散件盒作业模式），
  * 保持 44px 最小触控高度、清晰选中态与完整 aria-pressed 无障碍语义。
  */
+import type { ReactNode } from 'react'
+
 export interface PdaSegmentedOption<T extends string> {
   value: T
-  label: string
+  label: ReactNode
   disabled?: boolean
 }
 

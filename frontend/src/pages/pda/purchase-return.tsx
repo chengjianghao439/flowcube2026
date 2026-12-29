@@ -206,10 +206,10 @@ export default function PdaPurchaseReturnPage() {
               badges={
                 <>
                   {task.priority === 1 && <SoftStatusLabel label="加急" tone="danger" />}
-                  <SoftStatusLabel
+                  {!isShipping && <SoftStatusLabel
                     label={task.statusName}
                     tone={WT_STATUS_TONE[String(task.status) as keyof typeof WT_STATUS_TONE] ?? 'draft'}
-                  />
+                  />}
                 </>
               }
               actionLabel={actionLabel}

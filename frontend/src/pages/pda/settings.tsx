@@ -310,7 +310,7 @@ export default function PdaSettingsPage() {
                 <div className="min-w-0 flex-1">
                   <p className="text-sm font-medium text-foreground">外观与显示</p>
                   <p className="mt-0.5 text-xs text-muted-foreground [overflow-wrap:anywhere]">
-                    {selectedThemeOption.label}（当前{resolvedTheme === 'dark' ? '深色' : '浅色'}）
+                    {selectedThemeOption.label}{themePreference === 'system' && `（当前${resolvedTheme === 'dark' ? '深色' : '浅色'}）`}
                   </p>
                 </div>
               </div>

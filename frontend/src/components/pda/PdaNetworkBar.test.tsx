@@ -73,6 +73,7 @@ test('仅存在当前站点的拆分待确认记录时也展示顶部黄色提�
   expect(btn?.querySelector('[role="status"]')).not.toBeNull()
   await act(async () => { btn!.click() })
   expect(host.querySelector('[data-testid="path"]')?.textContent).toBe('/pda/pending-requests')
+  expect(host.textContent).not.toContain('点击查看并核对')
 })
 
 test('普通待确认与拆分待确认同时存在时展示合并总数', async () => {

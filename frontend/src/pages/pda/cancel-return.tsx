@@ -81,14 +81,14 @@ function CancelReturnListPage() {
             <PdaTaskListCard
               key={t.id}
               code={t.taskNo}
-              badges={<SoftStatusLabel label={reason ?? (t.containersRemaining ? '待归还' : '待拆箱')} tone={reason ? 'draft' : 'warning'} className="shrink-0" />}
+              badges={reason && <SoftStatusLabel label={reason} tone="draft" className="shrink-0" />}
               actionLabel={reason || !canCancelReturn ? '查看详情 →' : t.containersRemaining ? '去归还 →' : '去拆箱 →'}
               title={t.customerName ?? '未知客户'}
               meta={[t.warehouseName, t.saleOrderNo ? `销售单 ${t.saleOrderNo}` : null].filter(Boolean).join(' · ')}
               remark={t.remark}
               progress={!reason && totalSteps > 0 ? {
-                summary: `已归还 ${returned} / 共 ${totalContainers} 个条码${t.packagesRemaining > 0 ? ` · 待拆箱 ${t.packagesRemaining}` : ''}`,
-                trailing: t.containersRemaining ? `待归还 ${t.containersRemaining}` : `待拆箱 ${t.packagesRemaining}`,
+                summary: `已归还 ${returned} / ${totalContainers} 码`,
+                trailing: [t.containersRemaining ? `待归还 ${t.containersRemaining}` : null, t.packagesRemaining ? `待拆箱 ${t.packagesRemaining}` : null].filter(Boolean).join(' · '),
                 trailingTone: 'warning',
                 pct,
               } : null}
@@ -342,10 +342,8 @@ function CancelReturnDetailPage({ taskId }: { taskId: number }) {
               {detail.customerName || detail.taskNo}
             </span>
           </div>
-          {!reason && (
-            <span className="shrink-0 font-medium tabular-nums text-muted-foreground">
-              待归还 {detail.containers.length}{detail.packages.length > 0 ? ` · 待拆箱 ${detail.packages.length}` : ''}
-            </span>
+          {!reason && detail.packages.length > 0 && (
+            <span className="shrink-0 text-muted-foreground">待拆箱 {detail.packages.length}</span>
           )}
         </div>
         {recoveryUI}
@@ -399,11 +397,6 @@ function CancelReturnDetailPage({ taskId }: { taskId: number }) {
                   {detail.containers.length} 个
                 </span>
               </div>
-              {canScan && detail.containers.length > 0 && (
-                <p className="text-xs text-muted-foreground">
-                  先扫下方待归还库存条码，再扫对应库位条码确认放回货架。
-                </p>
-              )}
               {detail.containers.length === 0 ? (
                 <p className="rounded-xl bg-muted/40 px-3 py-2.5 text-center text-xs text-muted-foreground">
                   暂无待归还库存条码

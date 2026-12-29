@@ -465,13 +465,13 @@ export default function PdaInventoryQueryPage() {
             <PdaEmptyCard
               icon={<Package className="h-12 w-12 text-muted-foreground" />}
               title="按商品反查本仓分布"
-              description="输入品号、名称、货号，或直接扫描商品条码（P…），查看绑定货架/库位、可拣量、占用与各箱实际位置。"
+              description="查货架、库位、可拣量和各箱位置。"
             />
           ) : (
             <PdaEmptyCard
               icon={<Search className="h-12 w-12 text-muted-foreground" />}
-              title="扫描条码、库位或货架开始查询"
-              description="支持扫描库存码（I…）、散件盒码（B…）、库位码（R…）、货架码（H…）或商品码（P…）查看在库与绑定信息"
+              title="扫码查库存与位置"
+              description="整件 I · 散件盒 B · 商品 P · 库位 R · 货架 H"
             />
           )
         ) : productResults !== null ? (
@@ -640,7 +640,7 @@ export default function PdaInventoryQueryPage() {
         ) : (
           <>
             <p className="px-1 text-xs text-muted-foreground tabular-nums">
-              {results && results.length > 0 ? `条码 ${lastQuery}：${results.length} 个库存条码` : `条码 ${lastQuery}：未找到`}
+              {results && results.length > 0 ? `查询条码 ${lastQuery}` : `条码 ${lastQuery}：未找到`}
             </p>
             {(results ?? []).map(c => <ContainerRow key={c.containerId} c={c} />)}
             <button

@@ -88,7 +88,7 @@ function ProductCard({ item, pickedLogs, onReportShortage, onNavigate, scanning,
   const pct  = progressPercent(item.pickedQty, item.requiredQty)
 
   return (
-    <PdaCard done={done}>
+    <PdaCard done={done} padding="sm">
       <div className="space-y-2">
         <div className="flex items-start justify-between gap-2">
           <div className="min-w-0 flex-1">
@@ -120,25 +120,29 @@ function ProductCard({ item, pickedLogs, onReportShortage, onNavigate, scanning,
               style={{ width: `${pct}%` }} />
           </div>
         </div>
-        {pickedLogs && pickedLogs.length > 0 && (
-          <div className="rounded-xl bg-muted/40 px-2.5 py-1.5 text-xs text-muted-foreground space-y-1">
-            {pickedLogs.map((log) => (
-              <div key={`${log.containerId}-${log.itemId}`} className="flex items-center justify-between gap-2">
-                <span className="min-w-0 font-mono font-medium text-foreground [overflow-wrap:anywhere]">
-                  {log.barcode}
-                </span>
-                <span className="shrink-0 tabular-nums">
-                  {log.pickerName ? `${log.pickerName} · ` : ''}×{formatQty(log.qty)}
-                </span>
+        {(Boolean(pickedLogs?.length) || (!done && onReportShortage)) && (
+          <div className="flex items-start justify-between gap-2">
+            {pickedLogs && pickedLogs.length > 0 && (
+              <details className="min-w-0 flex-1">
+                <summary className="min-h-11 cursor-pointer py-3 text-xs font-medium text-muted-foreground">拣货记录 · {pickedLogs.length} 条</summary>
+                <div className="rounded-xl bg-muted/40 px-2.5 py-1.5 text-xs text-muted-foreground space-y-1">
+                  {pickedLogs.map((log) => (
+                    <div key={`${log.containerId}-${log.itemId}`} className="flex items-center justify-between gap-2">
+                      <span className="min-w-0 font-mono font-medium text-foreground [overflow-wrap:anywhere]">
+                        {log.barcode}
+                      </span>
+                      <span className="shrink-0 tabular-nums">
+                        {log.pickerName ? `${log.pickerName} · ` : ''}×{formatQty(log.qty)}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </details>
+            )}
+            {!done && onReportShortage && (
+              <div className="ml-auto shrink-0">
+                <PdaShortageButton disabled={scanning || shortageBlocked} onClick={() => onReportShortage(item)} />
               </div>
-            ))}
-          </div>
-        )}
-        {!done && (
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-xs font-medium text-muted-foreground">取货信息</span>
-            {onReportShortage && (
-              <PdaShortageButton disabled={scanning || shortageBlocked} onClick={() => onReportShortage(item)} />
             )}
           </div>
         )}
@@ -748,12 +752,13 @@ export default function PdaTaskPage() {
     <div className="flex min-h-screen flex-col bg-background">
       <PdaHeader
         title={task?.taskNo ?? '…'}
-        subtitle={task?.customerName}
+        subtitle={task?.priority === 1 ? (
+          <><span className="mr-1 whitespace-nowrap font-semibold text-destructive-ink">加急</span>{task.customerName}</>
+        ) : task?.customerName}
         backLabel="← 拣货列表"
         onBack={() => navigate('/pda/picking')}
         right={(
           <div className="flex items-center gap-1.5">
-            {task?.priority === 1 && <SoftStatusLabel label="加急" tone="danger" />}
             <PdaRefreshButton
               loading={taskFetching || sugFetching}
               onRefresh={() => {

@@ -110,6 +110,7 @@ test('箱子读取失败不能当成零箱，创建入口冻结', async () => {
   const create = [...host.querySelectorAll('button')].find(button => button.textContent?.includes('新建箱子'))!
   expect(create.disabled).toBe(true)
   expect(host.textContent).toContain('箱子暂不可读取')
+  expect(host.textContent).not.toMatch(/已装箱\s*0|待装\s*\d+\s*项/)
 })
 
 test.each([

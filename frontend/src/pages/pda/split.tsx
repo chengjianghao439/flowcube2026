@@ -565,8 +565,8 @@ export default function PdaSplitPage({ fixedMode, active = true, onBack, onWorkS
         {step === 'scan' && !lastConfirmBatch && (
           <PdaEmptyCard
             icon={<Scissors className="h-12 w-12 text-muted-foreground" />}
-            title={fixedMode === 'repack' ? '扫描散件盒条码还原整件' : fixedMode === 'cases' ? '扫描大箱库存条码拆成多小箱' : fixedMode === 'split' ? '扫描整件库存条码拆出散件' : '扫描库存条码或散件盒开始作业'}
-            description={fixedMode === 'repack' ? '扫描散件盒 B 码，填写各整件数量生成整件库存码' : fixedMode === 'cases' ? '扫描整件库存 I 码，按等量或逐箱拆分生成多个小/中箱 I 码' : fixedMode === 'split' ? '扫描整件库存 I 码，填写拆出散件数量生成散件盒' : '扫描整件库存条码（拆成多小箱/拆出散件盒）或散件盒条码（还原整件）'}
+            title={fixedMode === 'repack' ? '扫描散件盒条码还原整件' : fixedMode === 'cases' ? '扫描大箱库存条码拆成多小箱' : fixedMode === 'split' ? '扫描整件库存条码拆出散件' : '扫码选择拆箱方式'}
+            description={fixedMode === 'repack' ? '扫描散件盒 B 码，填写各整件数量生成整件库存码' : fixedMode === 'cases' ? '扫描整件库存 I 码，按等量或逐箱拆分生成多个小/中箱 I 码' : fixedMode === 'split' ? '扫描整件库存 I 码，填写拆出散件数量生成散件盒' : '整件码 I 可拆小箱或拆出散件盒。盒码 B 可还原整件。'}
           />
         )}
 

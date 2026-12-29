@@ -28,7 +28,6 @@ export default function PdaSplitRecoveryPage() {
           <PdaEmptyCard
             icon={<CircleCheck className="h-12 w-12 text-success-ink" />}
             title="当前没有待确认拆分结果"
-            description="所有拆分提交结果均已核对完毕，可继续正常作业。"
             actionText={canSplit ? '返回散件盒' : '返回工作台'}
             onAction={() => navigate(canSplit ? '/pda/plastic-box' : '/pda')}
           />

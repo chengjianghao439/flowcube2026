@@ -6,6 +6,7 @@ import { Input } from '../../frontend/src/components/ui/input'
 import { Button } from '../../frontend/src/components/ui/button'
 import { Badge } from '../../frontend/src/components/ui/badge'
 import { SummaryStrip } from '../../frontend/src/components/shared/SummaryStrip'
+import { DesktopUpdateBridge } from '../../frontend/src/components/desktop/DesktopUpdateBridge'
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '../../frontend/src/components/ui/dialog'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '../../frontend/src/components/ui/select'
 import { PickerField } from '../../frontend/src/components/shared/PickerField'
@@ -101,5 +102,17 @@ function ReadabilityFixture() {
   </>
 }
 
-createRoot(document.getElementById('root')!).render(location.search === '?readability' ? <ReadabilityFixture /> : <Fixture />)
+const root = createRoot(document.getElementById('root')!)
+if (location.search === '?update') {
+  window.flowcubeDesktop = {
+    isDesktop: true,
+    subscribeUpdateState(notify) {
+      notify({ stage: 'downloading', current: '1.0.0', version: '1.1.0', percent: 35, notes: '改进桌面更新\n'.repeat(50) })
+      return () => {}
+    },
+  }
+  root.render(<DesktopUpdateBridge />)
+} else {
+  root.render(location.search === '?readability' ? <ReadabilityFixture /> : <Fixture />)
+}
 requestAnimationFrame(() => requestAnimationFrame(() => { (window as unknown as { __styleReady: boolean }).__styleReady = true }))

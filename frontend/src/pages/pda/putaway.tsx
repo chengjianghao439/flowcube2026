@@ -4,6 +4,7 @@
  * - /pda/putaway/:id：扫库存条码 → 扫库位条码或输入库位编码 → 调用 POST /inbound-tasks/:id/putaway，
  *   并展示当前收货单的待上架容器清单与进度。
  */
+import { waitingBoxSummary } from './waitingBoxSummary'
 import { progressPercent } from '@/lib/progressPercent'
 import { ArrowUpFromLine, CircleCheck, Hourglass, MapPin } from 'lucide-react'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
@@ -130,14 +131,14 @@ function PutawaySelectStep() {
               <PdaTaskListCard
                 key={t.id}
                 code={t.taskNo}
-                badges={<SoftStatusLabel label={t.status === 3 ? '待上架' : '收货中'} tone="active" className="shrink-0" />}
+                badges={t.status !== 3 && <SoftStatusLabel label="收货中" tone="active" className="shrink-0" />}
                 actionLabel={canPutaway ? '去上架 →' : '查看进度 →'}
                 title={t.supplierName ?? '未知供应商'}
                 meta={[t.warehouseName, t.purchaseOrderNo ? `采购单 ${t.purchaseOrderNo}` : null].filter(Boolean).join(' · ')}
                 remark={t.remark}
                 progress={{
                   summary: `已上架 ${stored} / 共 ${totalBoxes} 箱`,
-                  trailing: `待上 ${waiting} 箱${t.putawaySummary?.waitingQty ? `（${formatQty(t.putawaySummary.waitingQty)}）` : ''}`,
+                  trailing: `待上 ${waitingBoxSummary(t)}`,
                   trailingTone: waiting > 0 ? 'primary' : 'success',
                   pct,
                 }}
@@ -318,7 +319,9 @@ function PutawayRunner({ taskId, task }: { taskId: number; task: InboundTask }) 
         progress={totalContainers > 0 ? { current: storedContainers, total: totalContainers, label: '本单上架进度' } : undefined}
         backLabel="← 上架列表"
         onBack={() => navigate('/pda/putaway')}
-        right={<span className="text-xs tabular-nums text-muted-foreground">待上架 {waitingContainers} 箱</span>}
+        right={waitingContainers !== waitingList.length && (
+          <span className="text-xs tabular-nums text-muted-foreground">待上架 {waitingContainers} 箱</span>
+        )}
       />
       {canPutaway && <PdaFlowSteps steps={flowDef.steps} currentId={engine.stepId} />}
 

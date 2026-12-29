@@ -82,7 +82,7 @@ function SkuCard({ sku, canPick, onSelect }: {
   const remaining = Math.max(0, Math.round((sku.totalRequired - sku.totalPicked) * 100) / 100)
   const done = remaining === 0
   return (
-    <PdaCard done={done} className="text-left">
+    <PdaCard done={done} padding="sm" className="text-left">
       <button
         type="button"
         className="block w-full rounded-xl text-left active:opacity-80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
@@ -104,21 +104,21 @@ function SkuCard({ sku, canPick, onSelect }: {
           </div>
         </div>
         {(sku.spec || sku.color || sku.articleNumber) && (
-          <div className="mt-2 space-y-0.5 text-xs leading-5 text-muted-foreground">
-            {sku.spec && <p className="whitespace-normal [overflow-wrap:anywhere]">型号：{sku.spec}</p>}
-            {sku.color && <p className="whitespace-normal [overflow-wrap:anywhere]">颜色：{sku.color}</p>}
-            {sku.articleNumber && <p className="whitespace-normal [overflow-wrap:anywhere]">供应商型号：{sku.articleNumber}</p>}
+          <div className="mt-1 flex flex-wrap gap-x-2 text-xs leading-5 text-muted-foreground">
+            {sku.spec && <p className="whitespace-normal [overflow-wrap:anywhere]"><span className="sr-only">型号：</span>{sku.spec}</p>}
+            {sku.color && <p className="whitespace-normal [overflow-wrap:anywhere]"><span className="sr-only">颜色：</span>{sku.color}</p>}
+            {sku.articleNumber && <p className="whitespace-normal [overflow-wrap:anywhere]"><span className="sr-only">供应商型号：</span>{sku.articleNumber}</p>}
           </div>
         )}
         <div className="mt-2 flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-xs">
           <span className="tabular-nums text-foreground">已拣 {formatQty(sku.totalPicked)} / 共需 {formatQty(sku.totalRequired)} {sku.unit}</span>
           <span className="shrink-0 tabular-nums text-muted-foreground">涉及 {sku.orderCount} 单</span>
         </div>
-        <div className="mt-2 h-1.5 rounded-full bg-muted">
+        <div className="mt-1.5 h-1.5 rounded-full bg-muted">
           <div className={`h-1.5 rounded-full transition-all motion-reduce:transition-none ${done ? 'bg-success' : 'bg-primary'}`}
             style={{ width: `${pct}%` }} />
         </div>
-        <p className="mt-2 text-right text-xs font-medium text-primary">
+        <p className="mt-1 text-right text-xs font-medium text-primary">
           {sku.taskIds.length === 0 ? '暂无关联任务' : canPick ? '按商品拣货 →' : '查看进度 →'}
         </p>
       </button>

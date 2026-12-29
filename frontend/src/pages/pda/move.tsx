@@ -531,7 +531,7 @@ export default function PdaMovePage() {
   }, [afterProductVerified, afterVerifiedIds, busy, containers, err, ok, product, readProduct, submitBatchMove, targetLocation, warn])
 
   const beforeScannerPlaceholder = !product
-    ? '先扫商品条码，再扫库存条码（I…/B…）'
+    ? '扫商品码或库存码（I…/B…）'
     : !beforeProductVerified
       ? '请补扫商品条码，或继续扫库存条码'
       : containers.length === 0
@@ -578,8 +578,8 @@ export default function PdaMovePage() {
             {!product && containers.length === 0 ? (
               <PdaEmptyCard
                 icon={<MapPin className="h-12 w-12 text-muted-foreground" />}
-                title="移前核验：扫商品码与库存条码"
-                description="① 移前先扫商品条码，再扫齐本次要移的所有库存条码（I… / B…）；② 扫描目标库位；③ 搬到位后再把商品条码和全部库存条码复扫一遍，扫齐自动完成移库。"
+                title="先扫商品条码"
+                description="扫齐库存条码后扫目标库位。搬到位后须复扫商品码和全部库存条码，扫齐自动完成。"
               />
             ) : (
               <>
