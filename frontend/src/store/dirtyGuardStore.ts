@@ -10,9 +10,8 @@
  */
 
 import { create } from 'zustand'
-import { isElectronRuntime } from '@/lib/platform'
+import { canShowNativeConfirm, requestNativeConfirm } from '@/lib/nativeConfirm'
 import { buildWorkspaceTabRegistrationFromPath } from '@/router/workspaceRouteMeta'
-import { useAuthStore } from './authStore'
 
 interface PendingConfirm {
   message: string
@@ -94,30 +93,15 @@ export const useDirtyGuardStore = create<DirtyGuardState>((set, get) => ({
   showConfirm: (message, onConfirm, onCancel = () => {}, action = 'discard') => {
     // 后退只切换工作区页面，仍然打开的页签会保留输入。
     const confirmText = action === 'leave' ? '离开此页' : '放弃本次修改'
-    if (
-      isElectronRuntime() &&
-      typeof window !== 'undefined' &&
-      typeof window.flowcubeDesktop?.showMessageBox === 'function'
-    ) {
-      // 原生确认不会进入 pendingConfirm，窗口返回时可能已切换登录会话。
-      const { sessionGeneration } = useAuthStore.getState()
-      const settle = (accepted: boolean) => {
-        if (useAuthStore.getState().sessionGeneration !== sessionGeneration) return
+    if (canShowNativeConfirm()) {
+      const prompt = requestNativeConfirm({
+        title: '离开确认', message, confirmText, cancelText: '继续编辑',
+      })
+      void prompt.answer.then(accepted => {
+        if (!prompt.isCurrent()) return
         if (accepted) onConfirm()
         else onCancel()
-      }
-      void window.flowcubeDesktop
-        .showMessageBox!({
-          type: 'question',
-          title: '离开确认',
-          message,
-          buttons: [confirmText, '继续编辑'],
-          defaultId: 1,
-          cancelId: 1,
-          noLink: true,
-        })
-        .then(({ response }) => settle(response === 0))
-        .catch(() => settle(false))
+      })
       return
     }
     set({ pendingConfirm: { message, confirmText, destructive: action === 'discard', onConfirm, onCancel } })
