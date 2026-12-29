@@ -143,6 +143,39 @@ async function scenarioRefundExecutes(ctx, log, token) {
   log.assert('重复执行未再次扣款', afterDup.paid === 500, `paid=${afterDup.paid}`)
 }
 
+async function scenarioRefundSnapshot({ pool, http }, log, token) {
+  const { interleave } = require('./helpers/interleaved-read')
+  const service = require('../backend/src/modules/refunds/refund-orders.service')
+  log.section('退款列表、详情、资金追溯与整单仓权限按同一个读取时点判断')
+  const sale = await seedSaleWithPaid(pool, 50, 30)
+  const account = await http.post('/api/finance/accounts', {
+    token, json: { name: randomRef('退款快照').slice(0, 30), type: 2, openingBalance: 100 },
+  })
+  const accountId = Number(account.data.data.id)
+  const actor = { userId: 1, realName: '合成财务' }
+  const { id } = await service.create({ saleOrderId: sale.orderId, amount: 10.01, accountId }, actor, [1], randomRef('RF'))
+  const list = () => service.findAll({ saleOrderNo: sale.orderNo, status: 1, scopeWarehouseIds: [1] })
+  const before = await interleave(/COUNT\(\*\) AS total FROM refund_orders ro/i, list, () => service.submit(id, {userId:2}, [1]))
+  const after = await list()
+  log.assert('计数后确认退款，当前页仍有原草稿，刷新后列表与计数同时归零',
+    before.pagination.total === 1 && before.list.length === 1 && Number(before.list[0].status) === 1
+      && !after.pagination.total && !after.list.length, 'total=' + before.pagination.total + ' rows=' + before.list.length)
+
+  const move = warehouseId => pool.query('UPDATE sale_orders SET warehouse_id=? WHERE id=?', [warehouseId, sale.orderId])
+  await move(2)
+  const original = await interleave(/FROM refund_orders ro[\s\S]*WHERE ro\.id\s*=\s*\?/i,
+    () => service.findById(id, [1]).then(() => null, e => e), () => move(1))
+  log.assert('详情先读到外仓原单时，稍后换回本仓不能使这份旧数据通过权限检查',
+    original?.code === 'WAREHOUSE_SCOPE_DENIED' && original.statusCode === 403 && (await service.findById(id, [1])).id === id)
+  const trace = () => service.findById(id, [1], { trace: true })
+  const starting = await interleave(/FROM refund_orders ro[\s\S]*WHERE ro\.id\s*=\s*\?/i, trace,
+    () => service.execute(id, actor, [1], randomRef('RF')))
+  const issued = await trace()
+  log.assert('详情读到已确认后并发出账，本次不混入新流水，刷新后单据与支出同步完成',
+    Number(starting.status) === 2 && !starting.trace.outgoing.length && Number(issued.status) === 3
+      && JSON.stringify(issued.trace.outgoing) === '[10.01]')
+}
+
 async function scenarioIndependentRefunds({ pool, http }, log, token) {
   log.section('两张销售单分别从不同资金账户首次出账')
   const accounts = require('../backend/src/modules/finance/finance-accounts.service')
@@ -481,6 +514,7 @@ async function main() {
     await scenarioRefundCents(ctx, log, token)
     await scenarioRefundFundOrigin(ctx, log, token)
     await scenarioIndependentRefunds(ctx, log, token)
+    await scenarioRefundSnapshot(ctx, log, token)
     await scenarioRefundListScope(ctx, log)
   } finally {
     await ctx.pool.query("UPDATE sys_users SET allow_self_approve=0 WHERE username='smoke_admin'").catch(() => {})

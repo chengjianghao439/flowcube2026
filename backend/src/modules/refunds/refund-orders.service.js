@@ -35,6 +35,7 @@ const { getRequestId } = require('../../utils/requestContext')
 const { PAYMENT_EVENT, record: recordPaymentEvent } = require('../payments/payment-events.service')
 const statementSvc = require('../payments/reconciliation-statements.service')
 const accountSvc = require('../finance/finance-accounts.service')
+const { withReadSnapshot } = require('../../utils/readSnapshot')
 const { normalizePagination } = require('../../utils/pagination')
 const { saleDocumentScopeFilter, assertSaleDocumentInScope } = require('../../utils/saleDocumentScope')
 const { assertNotSelfApproval } = require('../../utils/selfApprove')
@@ -100,21 +101,23 @@ async function findAll({ page = 1, pageSize = 20, keyword = '', saleOrderNo = ''
   if (saleOrderNo) { conds.push('ro.sale_order_no = ?'); params.push(saleOrderNo) }
   if (status) { conds.push('ro.status = ?'); params.push(Number(status)) }
   if (startDate) { conds.push('ro.created_at >= ?'); params.push(`${startDate} 00:00:00`) }
-  if (endDate) { conds.push('ro.created_at <= ?'); params.push(`${endDate} 23:59:59`) }
+  if (endDate) { conds.push('ro.created_at <= ?'); params.push(`${endDate} 23:59:59.999999`) }
   // 列表与COUNT均先核关联SO头仓及全部保存明细仓，再分页。
   const scope = saleDocumentScopeFilter(scopeWarehouseIds, 'ro.sale_order_id')
   params.push(...scope.params)
   const where = conds.join(' AND ') + scope.sql
-  const [[{ total }]] = await pool.query(`SELECT COUNT(*) AS total FROM refund_orders ro WHERE ${where}`, params)
-  const [rows] = await pool.query(
-    `SELECT ro.*, fa.name AS account_name
-       FROM refund_orders ro
-       LEFT JOIN finance_accounts fa ON fa.id = ro.account_id
-      WHERE ${where}
-      ORDER BY ro.created_at DESC, ro.id DESC LIMIT ? OFFSET ?`,
-    [...params, ps, offset],
-  )
-  return { list: rows.map(fmt), pagination: { page: currentPage, pageSize: ps, total: Number(total) } }
+  return withReadSnapshot(pool, async db => {
+    const [[{ total }]] = await db.query(`SELECT COUNT(*) AS total FROM refund_orders ro WHERE ${where}`, params)
+    const [rows] = await db.query(
+      `SELECT ro.*, fa.name AS account_name
+         FROM refund_orders ro
+         LEFT JOIN finance_accounts fa ON fa.id = ro.account_id
+        WHERE ${where}
+        ORDER BY ro.created_at DESC, ro.id DESC LIMIT ? OFFSET ?`,
+      [...params, ps, offset],
+    )
+    return { list: rows.map(fmt), pagination: { page: currentPage, pageSize: ps, total: Number(total) } }
+  })
 }
 
 // 退货退款单与预收款单独立编号，预收退款也写 REFUND。只有与收款单和唯一往来事件
@@ -165,19 +168,9 @@ async function readRefund(db, id, scopeWarehouseIds, trace) {
 }
 
 async function findById(id, scopeWarehouseIds = null, { trace = false } = {}) {
-  if (!trace) return readRefund(pool, id, scopeWarehouseIds, false)
-  const conn = await pool.getConnection()
-  try {
-    await conn.query('START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY')
-    const result = await readRefund(conn, id, scopeWarehouseIds, true)
-    await conn.commit()
-    return result
-  } catch (error) {
-    await conn.rollback()
-    throw error
-  } finally {
-    conn.release()
-  }
+  // 无范围限制的普通详情只读一次，保留单查询。校验整单仓或读取资金凭据时固定同一时点。
+  if (!trace && !Array.isArray(scopeWarehouseIds)) return readRefund(pool, id, scopeWarehouseIds, false)
+  return withReadSnapshot(pool, db => readRefund(db, id, scopeWarehouseIds, trace))
 }
 
 /**

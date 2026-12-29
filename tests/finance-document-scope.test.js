@@ -66,6 +66,7 @@ function fixture({ pending = [], lines = [1, 2], header = 1, replay = false, sta
     return { from: [current], to: action === 'execute' ? 3 : 2 }
   } }
   const refundSvc = load('modules/refunds/refund-orders.service.js', {
+    '../../utils/readSnapshot': require('../backend/src/utils/readSnapshot'),
     '../payments/advance-refund-proof': require('../backend/src/modules/payments/advance-refund-proof'),
     '../payments/party-identity': require('../backend/src/modules/payments/party-identity'),
     '../payments/payment-balances': require('../backend/src/modules/payments/payment-balances'),
@@ -168,10 +169,22 @@ test('信用列表/COUNT共享SO整单谓词和参数，不先分页再裁剪；
     assert.deepEqual(qs[1].params.slice(-2), [scopeWarehouseIds, scopeWarehouseIds])
   }
 })
+test('退款详情固定整单权限时点，拒绝时回滚，追溯也显式声明隔离级别', async () => {
+  for (const trace of [false, true]) {
+    const f = fixture()
+    await assert.rejects(f.refundSvc.findById(21, [1], { trace }), denied)
+    assert.deepEqual(f.events, ['repeatable','snapshot','rollback','release'])
+    assert.ok(!f.queries.some(q => /FOR SHARE|FOR UPDATE|finance_account_transactions/.test(q.sql)))
+  }
+  const normal = fixture()
+  assert.equal((await normal.refundSvc.findById(21, [1,2])).id, 21)
+  assert.deepEqual(normal.events, ['repeatable','snapshot','commit','release'])
+})
 test('退款列表与COUNT共享整单仓谓词、日期绑定顺序，空/null范围维持合同', async () => {
   for (const scopeWarehouseIds of [[1, 2], [], null]) {
     const f = fixture()
     await f.refundSvc.findAll({ keyword: '合成', startDate: '2026-10-01', endDate: '2026-10-13', scopeWarehouseIds })
+    assert.deepEqual(f.events, ['repeatable','snapshot','commit','release'])
     const qs = f.queries.filter(q => q.sql.includes('FROM refund_orders ro'))
     assert.equal(qs.length, 2)
     if (scopeWarehouseIds === null) { assert.ok(qs.every(q => !q.sql.includes('scope_order'))); continue }
