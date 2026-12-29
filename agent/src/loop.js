@@ -76,24 +76,18 @@ async function loadPromptMemories(client, queryText) {
 }
 
 async function maybeGenerateTitle({ store, session, userText, fastLlmCall, signal }) {
-  if (!session || (session.title && session.title !== '新对话')) return;
   const cleanText = stripUntrustedBlocks(userText) || String(userText || '').trim();
-  const fallback = cleanText.replace(/\s+/g, ' ').slice(0, 28) || '新对话';
-  try {
-    const res = await fastLlmCall({
-      signal,
-      messages: [
-        { role: 'system', content: '请为下面这条极序 ERP 对话生成一个不超过 16 个字的简洁中文标题，只输出标题本身，不要引号或标点。' },
-        { role: 'user', content: cleanText.slice(0, 400) },
-      ],
-    });
-    const title = (res?.content || '').trim().replace(/^["'「《]+|["'」》]+$/g, '').slice(0, 36) || fallback;
-    await store.updateSession(session.id, session.userId, {
-      title, addInputTokens: res?.usage?.inputTokens, addOutputTokens: res?.usage?.outputTokens,
-    });
-  } catch {
-    await store.updateSession(session.id, session.userId, { title: fallback }).catch(() => {});
-  }
+  const res = await fastLlmCall({
+    signal,
+    messages: [
+      { role: 'system', content: '请为下面这条极序 ERP 对话生成一个不超过 16 个字的简洁中文标题，只输出标题本身，不要引号或标点。' },
+      { role: 'user', content: cleanText.slice(0, 400) },
+    ],
+  });
+  const title = (res?.content || '').trim().replace(/^["'「《]+|["'」》]+$/g, '').slice(0, 36) || session.title;
+  await store.updateSession(session.id, session.userId, {
+    title, expectedTitle: session.title, addInputTokens: res?.usage?.inputTokens, addOutputTokens: res?.usage?.outputTokens,
+  });
 }
 
 const historyIncomplete = () => Object.assign(new Error('对话记录未能完整加载，已暂停处理。请重新打开会话核对最新消息。'), {
@@ -235,6 +229,8 @@ export async function runAgentLoop({
     return history;
   };
   const readCache = new Map(); // 单轮只读工具短期去重缓存（写操作后清空）
+  let previousReads = [];
+  let repeatedReads = 0;
   let wroteBusinessData = false;
   let mixedResult = null;
   const grounded = (content, prefix = '') => {
@@ -249,11 +245,13 @@ export async function runAgentLoop({
   let unrespondedToolCalls = [];
 
   // 首轮先写简洁兜底标题，不阻塞主链路；完成后在后台异步精炼标题
-  const needsBackgroundTitle = Boolean(triggerText && (!currentSession.title || currentSession.title === '新对话'));
-  if (needsBackgroundTitle) {
+  let immediateTitle;
+  if (triggerText && (!currentSession.title || currentSession.title === '新对话')) {
     const cleanTrigger = stripUntrustedBlocks(triggerText) || String(triggerText).trim();
-    const immediateTitle = cleanTrigger.replace(/\s+/g, ' ').slice(0, 28) || '新对话';
-    currentSession = await store.updateSession(currentSession.id, actor.id, { title: immediateTitle });
+    immediateTitle = cleanTrigger.replace(/\s+/g, ' ').slice(0, 28).trim() || '新对话';
+    currentSession = await store.updateSession(currentSession.id, actor.id, {
+      title: immediateTitle, expectedTitle: currentSession.title,
+    });
   }
 
   try {
@@ -444,7 +442,10 @@ export async function runAgentLoop({
       }
 
       // 1) 并行执行全部 R0/R1 工具（R0 纯只读支持同轮同参去重缓存，降低多跳排查耗时）
-      if (autoCalls.length > 0) {
+      if (!autoCalls.length) {
+        previousReads = [];
+        repeatedReads = 0;
+      } else {
         emit('step_status', {
           label: autoCalls.length === 1
             ? `正在调用「${autoCalls[0].tool?.label || autoCalls[0].toolName}」…`
@@ -467,6 +468,7 @@ export async function runAgentLoop({
           let uiBlocks = [];
           let cacheHit = false;
           let sameStepSource = null;
+          let readEntry = null;
 
           if (!tool) {
             status = 'error';
@@ -501,6 +503,7 @@ export async function runAgentLoop({
                     if (cacheKey) readCache.set(cacheKey, entry);
                   }
                   const data = await entry.pending;
+                  if (cacheKey) readEntry = entry;
                   if (cacheHit && entry.step === step) sameStepSource = entry.toolCallId;
                   payload = cacheHit ? {
                     ok: true, data,
@@ -551,8 +554,18 @@ export async function runAgentLoop({
             emit('ui_block', block);
           }
 
-          return { tc, toolName, payload, status, durationMs, cached: cacheHit, sameStepSource, args: parseToolArgs(tc?.function?.arguments).value };
+          return { tc, toolName, payload, status, durationMs, cached: cacheHit, sameStepSource, readEntry, args: parseToolArgs(tc?.function?.arguments).value };
         });
+
+        // 仅对本次输入里连续复用同一组成功只读结果的空步骤止损。
+        // 比较缓存项本身，不以工具名或文本猜测意图。新参数、写入、失败和确认续办不计入。
+        const reads = !approval && !r2Calls.length && !safeText &&
+          autoResults.every(r => r.status === 'ok' && r.readEntry)
+          ? autoResults.map(r => r.readEntry) : [];
+        const repeated = reads.length > 0 && reads.length === previousReads.length
+          && reads.every((entry, i) => entry === previousReads[i]);
+        repeatedReads = repeated ? repeatedReads + 1 : 0;
+        previousReads = reads;
 
         for (const r of autoResults) {
           executedTraces.push({ toolName: r.toolName, status: r.status, durationMs: r.durationMs, cached: r.cached });
@@ -679,9 +692,12 @@ export async function runAgentLoop({
         // 全部预检失败时，若仍有步数则交还模型修正，否则走统一收尾。
       }
 
-      // 步数耗尽兜底
-      if (step === maxSteps - 1) {
-        const capReply = preflightIssues.length
+      // 每个工具调用都已保存对应回执，提前结束也保留本轮可核对的结果。
+      const stalled = repeatedReads >= 3;
+      if (stalled || step === maxSteps - 1) {
+        const capReply = stalled
+          ? '连续重复查询没有得到新信息，任务尚未完成。请核对已有结果，补充要查的范围或下一步要求。'
+          : preflightIssues.length
           ? `本步预检未通过，未提交这些操作。请核对以下问题后再试。\n${[...new Set(preflightIssues)].join('\n')}`
           : '本轮已达到处理步数上限，任务尚未完成。请核对已返回的结果，或回复“继续”处理剩余步骤。';
         emit('text_delta', { delta: capReply });
@@ -689,12 +705,13 @@ export async function runAgentLoop({
           role: 'assistant',
           content: capReply,
           uiBlocks: accumulatedUiBlocks,
-          metadata: buildAssistantProvenanceMeta({ steps: maxSteps, truncated: true }),
+          metadata: buildAssistantProvenanceMeta({ steps: step + 1, truncated: true }),
         });
         currentSession = await store.updateSession(currentSession.id, actor.id, {
           status: 'idle',
           unlockedTools: [...unlockedTools],
         });
+        break;
       }
     }
 
@@ -719,10 +736,11 @@ export async function runAgentLoop({
     emit('done', { success: true, data: result });
 
     // 异步后台精炼会话标题，绝不阻塞 done 返回
-    if (needsBackgroundTitle) {
+    // 等待上下文或模型期间，员工可能已重命名。后台失败时保留现有标题。
+    if (immediateTitle && latestSession?.title === immediateTitle) {
       void maybeGenerateTitle({
         store,
-        session: { ...currentSession, title: '新对话' },
+        session: latestSession,
         userText: triggerText,
         fastLlmCall,
       }).catch(() => {});

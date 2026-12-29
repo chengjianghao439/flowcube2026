@@ -24,6 +24,7 @@ test('信用导出从当前req.user传scope覆盖伪造query；集合继续传�
     const service = load('modules/export/export.service.js', {
       '../../utils/exportRows': { async collectExportRows(method, query) { assert.equal(method, findAll); calls.push(query); return { list: [] } }, assertExportLimit() {} },
       '../credit-overrides/credit-overrides.service': { findAll },
+      './export.format': require('../backend/src/modules/export/export.format'),
       '../../utils/backendTime': { beijingTodayYmd: () => '2026-10-13' },
     })
     await service.getCreditOverridesExportPayload({ ...actual, saleOrderId: 21 })
@@ -54,6 +55,7 @@ test('反向验证：删实际信用导出或塑料盒scope参数，既定透传
     const pos = source.indexOf(marker), target = source.indexOf(line, pos); assert.ok(target > pos)
     const mutant = load(relative, {
       '../../utils/exportRows': { async collectExportRows(_method, query) { actual = query.scopeWarehouseIds; return { list: [] } }, assertExportLimit() {} },
+      './export.format': require('../backend/src/modules/export/export.format'),
       '../../utils/backendTime': { beijingTodayYmd: () => '2026-10-13' },
       '../../config/db': { pool: { async query() { return [[{ id: 11, warehouse_id: 8, barcode: 'B-SYNTHETIC' }]] } } },
       '../../utils/warehouseScope': { assertInScope() {} },

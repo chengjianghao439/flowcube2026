@@ -776,16 +776,23 @@ async function buildDraftPdfBuffer(model, template, loadLogo, loadCompany) {
 
   const sections = Array.isArray(model.sections) && model.sections.length ? model.sections : []
   const renderedPages = []
+  // 单次导出逐页等待 JPEG 编码完成，同一份单据只保留一张全尺寸画布。
+  let canvas
+  const beginPage = () => {
+    canvas ??= createCanvas(W, H)
+    const ctx = canvas.getContext('2d')
+    ctx.reset()
+    ctx.fillStyle = '#FFFFFF'
+    ctx.fillRect(0, 0, W, H)
+    return ctx
+  }
 
   for (const section of sections) {
     const data = buildTemplateFieldData(model, section, tpl, company)
     const lines = Array.isArray(section.lines) ? section.lines : []
 
     if (!tableEl) {
-      const canvas = createCanvas(W, H)
-      const ctx = canvas.getContext('2d')
-      ctx.fillStyle = '#FFFFFF'
-      ctx.fillRect(0, 0, W, H)
+      const ctx = beginPage()
       for (const el of nonTableEls) drawElement(ctx, el, data)
       renderedPages.push({ jpeg: await canvas.encode('jpeg', 90), width: W, height: H, ptW, ptH })
       continue
@@ -830,10 +837,7 @@ async function buildDraftPdfBuffer(model, template, loadLogo, loadCompany) {
     } while (cursor < rows.length)
 
     for (const [pageIndex, chunk] of pageChunks.entries()) {
-      const canvas = createCanvas(W, H)
-      const ctx = canvas.getContext('2d')
-      ctx.fillStyle = '#FFFFFF'
-      ctx.fillRect(0, 0, W, H)
+      const ctx = beginPage()
 
       for (const el of chunk.isFirst ? aboveTableEls : continuation) drawElement(ctx, el, data)
       if (standard && marginBottomPx >= 8 * MM_PX) {

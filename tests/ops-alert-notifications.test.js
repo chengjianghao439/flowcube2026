@@ -572,3 +572,34 @@ test('正常发版持有部署锁且未超宽限上限时跳过监控防误报�
   assert.equal(afterDeploy.messages.length, 1)
   assert.match(afterDeploy.text, /公网探测 HTTP 503/)
 })
+
+test('作业告警同时核对 HTTP 和业务回执，失败不写入告警原文', async () => {
+  const filename = path.join(root, 'backend/src/utils/dingtalkAlert.js')
+  const warnings = [], target = { exports: {} }
+  let reply
+  vm.runInNewContext(fs.readFileSync(filename, 'utf8'), {
+    module: target, URL, AbortSignal,
+    require: id => id === 'crypto' ? require('node:crypto') : { warn: (...args) => warnings.push(args) },
+    process: { env: { DINGTALK_ALERT_WEBHOOK: 'https://example.invalid/fixture-private' } },
+    fetch: async () => {
+      if (!reply) throw new Error('fixture-private')
+      return { ok: reply[0] === 200, status: reply[0], json: async () => reply[1] }
+    },
+  }, { filename })
+  const send = () => target.exports.sendDingtalkAlert('测试预警', '离线')
+  reply = [503, { errcode: 0 }]
+  assert.equal(await send(), false)
+  reply = [200, { errcode: 1, errmsg: 'fixture-private' }]
+  assert.equal(await send(), false)
+  reply = [200, { errcode: 'fixture-private' }]
+  assert.equal(await send(), false)
+  reply = [200, null]
+  assert.equal(await send(), false)
+  reply = null
+  assert.equal(await send(), false)
+  reply = [200, { errcode: 0 }]
+  assert.equal(await send(), true)
+  assert.equal(warnings.length, 5)
+  assert.match(JSON.stringify(warnings), /503/)
+  assert.ok(!JSON.stringify(warnings).includes('fixture-private'))
+})

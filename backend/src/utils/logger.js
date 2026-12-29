@@ -22,7 +22,7 @@ const LOKI_BATCH_SIZE = 50
 const LOKI_FLUSH_INTERVAL_MS = 2000
 const lokiQueue = []
 let lokiFlushTimer = null
-let lokiFlushing = false
+let lokiFlushing = null
 let lastLokiFailureAt = -Infinity
 
 function reportLokiFailure(reason) {
@@ -51,20 +51,41 @@ function scheduleLokiFlush() {
 
 function flushLokiQueue() {
   if (!LOKI_URL || lokiFlushing || !lokiQueue.length) return
-  lokiFlushing = true
   const batch = lokiQueue.splice(0, LOKI_BATCH_SIZE)
   const body = JSON.stringify({ streams: [{ stream: LOKI_LABELS, values: batch }] })
-  fetch(LOKI_URL, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body, signal: AbortSignal.timeout(2000) })
+  lokiFlushing = fetch(LOKI_URL, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body, signal: AbortSignal.timeout(2000) })
     .then(response => {
       if (!response.ok) reportLokiFailure(`HTTP ${response.status}`)
       return response.body?.cancel()
     })
     .catch(error => reportLokiFailure(error?.name || 'network error'))
     .finally(() => {
-      lokiFlushing = false
+      lokiFlushing = null
       if (lokiQueue.length >= LOKI_BATCH_SIZE) flushLokiQueue()
       else if (lokiQueue.length > 0) scheduleLokiFlush()
     })
+}
+
+// 正常退出时发送不足一批的尾部记录，仍与已在途的请求串行。共享停机总期限。
+async function drainLoki(timeoutMs) {
+  if (!LOKI_URL || (!lokiFlushing && !lokiQueue.length)) return
+  let timer
+  const deadline = new Promise(resolve => {
+    timer = setTimeout(() => resolve(false), timeoutMs)
+  })
+  try {
+    while (lokiFlushing || lokiQueue.length) {
+      if (lokiFlushTimer) {
+        clearTimeout(lokiFlushTimer)
+        lokiFlushTimer = null
+      }
+      if (!lokiFlushing) flushLokiQueue()
+      if (await Promise.race([lokiFlushing, deadline]) === false) {
+        reportLokiFailure('shutdown timeout')
+        break
+      }
+    }
+  } finally { clearTimeout(timer) }
 }
 
 function pushToLoki(level, msg, meta) {
@@ -100,6 +121,7 @@ function fmt(level, module_, msg, meta) {
 }
 
 const logger = {
+  drainLoki,
   /**
    * 常规信息
    * @param {string} msg

@@ -16,14 +16,16 @@ function createHttpDrain() {
       waiters.clear()
     })
   }
-  function invoke(handler, self, args) {
-    const result = handler.apply(self, args)
+  function trackWork(result) {
     if (!result || typeof result.then !== 'function') return result
     const token = {}
     active.add(token)
     // The returned Promise retains the original rejection for Express 4's fatal
     // policy. Do not attach a catch here or forward next() a second time.
     return Promise.resolve(result).finally(() => { active.delete(token); checkDrained() })
+  }
+  function invoke(handler, self, args) {
+    return trackWork(handler.apply(self, args))
   }
   function wrap(handler) {
     switch (handler.length) {
@@ -45,6 +47,7 @@ function createHttpDrain() {
     }
   }
   return {
+    trackWork,
     trackAppHandlers(app) {
       if (!Array.isArray(app._router?.stack)) throw new Error('HTTP 排空需要 Express 4 路由栈')
       visit(app._router.stack)

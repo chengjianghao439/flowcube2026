@@ -100,7 +100,9 @@ export function createMemorySessionStore() {
     async updateSession(sessionId, userId, patch = {}) {
       const s = sessions.get(sessionId);
       if (!s || s.deletedAt || s.userId !== Number(userId)) return null;
-      if (patch.title !== undefined) s.title = String(patch.title || '新对话').trim().slice(0, 160) || '新对话';
+      if (patch.title !== undefined && (patch.expectedTitle === undefined || s.title === patch.expectedTitle)) {
+        s.title = String(patch.title || '新对话').trim().slice(0, 160) || '新对话';
+      }
       if (patch.status !== undefined) s.status = patch.status;
       if (patch.summaryText !== undefined) s.summaryText = patch.summaryText;
       if (patch.summaryThroughSeq !== undefined) s.summaryThroughSeq = Number(patch.summaryThroughSeq || 0);

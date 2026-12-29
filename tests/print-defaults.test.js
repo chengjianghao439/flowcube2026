@@ -286,3 +286,37 @@ test('小满导出的订单只嵌入公司设置的图片，横版、方形等�
   }
   assert.deepEqual(await read(template, async () => { throw new Error('图像暂时不可用') }), [[], []])
 })
+
+test('多页 PDF 在本次导出内复用画布，销售与采购并发生成时互不污染', async () => {
+  const Module = require('node:module')
+  const filename = require.resolve('../backend/src/modules/assistant/draft-export')
+  const canvas = require('../backend/node_modules/@napi-rs/canvas')
+  const created = []
+  const original = canvas.createCanvas
+  const { buildDraftPdfBuffer, resolveTemplate } = require(filename)
+  const models = ['sale', 'purchase'].map(orderType => ({
+    orderType, operatorName: '样张员', revision: 1, builtAt: '2026-08-18T03:00:00.000Z',
+    sections: [{ title: orderType, counterpartyName: '合成单位', totalCents: 39000,
+      lines: Array.from({ length: 39 }, (_, i) => ({ productCode: orderType + i, productName: '演示商品' + i,
+        unit: '件', qty: 1, unitPrice: 10, lineAmountCents: 1000 })) }],
+  }))
+  const expected = []
+  for (const model of models) expected.push(await buildDraftPdfBuffer(model, resolveTemplate(model, null)))
+  const fresh = new Module(filename, module)
+  fresh.filename = filename
+  const load = Module.createRequire(filename)
+  fresh.require = name => name === '@napi-rs/canvas' ? {
+    ...canvas,
+    createCanvas(w, h, ...args) {
+      if (w > 1 && h > 1) created.push([w, h])
+      return original(w, h, ...args)
+    },
+  } : load(name)
+  fresh._compile(require('node:fs').readFileSync(filename, 'utf8'), filename)
+  const actual = await Promise.all(models.map(m => fresh.exports.buildDraftPdfBuffer(m, resolveTemplate(m, null))))
+  assert.equal(created.length, 2)
+  for (const [i, pdf] of actual.entries()) {
+    assert.ok(Number(pdf.toString('latin1', 0, 500).match(/\/Count (\d+)/)?.[1]) >= 2)
+    assert.ok(pdf.equals(expected[i]))
+  }
+})

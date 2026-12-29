@@ -88,7 +88,16 @@ test('real HTTP/MySQL: isolated families, replay race, disable/reactivate, unifo
     const oldEmpty = crypto.randomUUID(), oldRetained = crypto.randomUUID(), recentEmpty = crypto.randomUUID()
     await pool.query('INSERT INTO auth_session_families(family_id,user_id,created_at) VALUES(?,?,DATE_SUB(NOW(),INTERVAL 8 DAY)),(?,?,DATE_SUB(NOW(),INTERVAL 8 DAY)),(?,?,NOW())', [oldEmpty, userId, oldRetained, userId, recentEmpty, userId])
     await pool.query('INSERT INTO refresh_token_sessions(jti,user_id,family_id,expires_at,revoked_at) VALUES(?,?,?,DATE_ADD(NOW(),INTERVAL 1 HOUR),NOW())', [crypto.randomUUID(), userId, oldRetained])
+    const oldRevoked = crypto.randomUUID(), recentRevoked = crypto.randomUUID()
+    await pool.query(
+      `INSERT INTO auth_session_families(family_id,user_id,created_at,revoked_at)
+       VALUES (?,?,DATE_SUB(NOW(),INTERVAL 15 DAY),DATE_SUB(NOW(),INTERVAL 8 DAY)),
+              (?,?,DATE_SUB(NOW(),INTERVAL 15 DAY),NOW())`,
+      [oldRevoked, userId, recentRevoked, userId],
+    )
     await cleanupSessionFamilies()
+    const [revoked] = await pool.query('SELECT family_id FROM auth_session_families WHERE family_id IN (?)', [[oldRevoked, recentRevoked]])
+    assert.deepEqual(revoked.map(row => row.family_id), [recentRevoked], '撤销后按撤销日保留，不能按创建日提前清理')
     const [kept] = await pool.query('SELECT family_id FROM auth_session_families WHERE family_id IN (?)', [[oldEmpty, oldRetained, recentEmpty]])
     assert.deepEqual(kept.map(r => r.family_id).sort(), [oldRetained, recentEmpty].sort(), 'old empty only: retain recent family and every family with a refresh row including revoked ancestors')
 

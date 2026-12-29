@@ -377,3 +377,34 @@ test('单据成功表述须有写入依据，保留假设、转述、疑问与�
     }
   }
 });
+
+test('连续空转的只读缓存不耗尽整轮，保留回执和未完成提示', async () => {
+  const s = await scenario();
+  let steps = 0;
+  const result = await s.run(async () => ({
+    content: '',
+    toolCalls: [toolCall('repeat-' + ++steps, 'master__list', { resource: 'warehouses' })],
+  }), { maxSteps: 12 });
+  assert.equal(steps, 4);
+  assert.equal(result.message.metadata.steps, steps);
+  assert.equal(result.message.metadata.truncated, true);
+  assert.match(result.message.content, /重复.*尚未完成/);
+  assert.equal(await s.status(), 'idle');
+  assert.equal((await s.audit()).length, 1);
+  assert.equal((await s.messages()).filter(m => m.role === 'tool').length, steps);
+  assert.equal(result.traces.filter(item => item.cached).length, steps - 1);
+});
+
+test('查询变化或收到新结果会重新计数，正常多步查询可以继续生成结论', async () => {
+  const s = await scenario();
+  const pages = [1, 1, 1, 2, 2, 2, 1, 1, 2, 1];
+  let steps = 0;
+  const result = await s.run(async () => {
+    if (steps === pages.length) return { content: '已核对列表。', toolCalls: [] };
+    const page = pages[steps++];
+    return { content: '', toolCalls: [toolCall('page-' + steps, 'master__list', { resource: 'warehouses', page })] };
+  }, { maxSteps: 12 });
+  assert.equal(steps, pages.length);
+  assert.equal(result.message.content, '已核对列表。');
+  assert.equal(await s.status(), 'idle');
+});

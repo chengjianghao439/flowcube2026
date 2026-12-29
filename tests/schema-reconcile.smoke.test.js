@@ -375,3 +375,56 @@ test('364 只删除完全重复的时间索引，重跑不变，异常结构原�
     try { if (created) await conn.query('DROP TABLE ??', [table]) } finally { await conn.end() }
   }
 })
+
+test('365 在操作前拒绝异形和异名重复索引，允许缺一项补一项和整套重跑', async () => {
+  const conn = await require('../backend/node_modules/mysql2/promise').createConnection({
+    ...validateTestEnvironment(), multipleStatements: true,
+  })
+  const suffix = require('node:crypto').randomBytes(5).toString('hex')
+  const targets = [
+    ['logistics_tracking_events', 'idx_lte_created_at', 'created_at'],
+    ['refresh_token_sessions', 'idx_refresh_sessions_revoked', 'revoked_at'],
+    ['auth_session_families', 'idx_auth_family_retention', 'revoked_at,created_at'],
+  ]
+  let fixture = require('node:fs').readFileSync(path.resolve(__dirname, '../backend/src/database/365_retention_time_indexes.sql'), 'utf8')
+  const tables = []
+  const indexes = async table => {
+    const [rows] = await conn.query(
+      `SELECT INDEX_NAME idx, GROUP_CONCAT(COLUMN_NAME ORDER BY SEQ_IN_INDEX) cols FROM information_schema.STATISTICS
+       WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND INDEX_NAME <> 'PRIMARY' GROUP BY INDEX_NAME`, [table])
+    return rows.map(item => [item.idx, item.cols])
+  }
+  try {
+    for (const [name, index, columns] of targets) {
+      assert.ok((await indexes(name)).some(([idx, cols]) => idx === index && cols === columns))
+      const table = name + '_' + suffix
+      fixture = fixture.replaceAll(name, table)
+      await conn.query('CREATE TABLE ?? (id INT PRIMARY KEY, revoked_at DATETIME, created_at DATETIME NOT NULL) ENGINE=InnoDB', [table])
+      tables.push(table)
+      await conn.query('INSERT INTO ?? VALUES (1, NULL, NOW())', [table])
+    }
+    for (const [name, columns] of [
+      ['idx_auth_family_retention', '(created_at, revoked_at)'],
+      ['idx_auth_family_retention', '(revoked_at, created_at) INVISIBLE'],
+      ['other_name', '(revoked_at, created_at)'],
+    ]) {
+      await conn.query('ALTER TABLE ?? ADD INDEX ?? ' + columns, [tables[2], name])
+      await assert.rejects(conn.query(fixture), /__retention_index_shape_365__/)
+      assert.deepEqual(await indexes(tables[0]), [])
+      assert.deepEqual(await indexes(tables[1]), [])
+      assert.equal((await indexes(tables[2]))[0][0], name)
+      await conn.query('ALTER TABLE ?? DROP INDEX ??', [tables[2], name])
+    }
+    await conn.query(fixture)
+    await conn.query('ALTER TABLE ?? DROP INDEX idx_refresh_sessions_revoked', [tables[1]])
+    await conn.query(fixture)
+    await conn.query(fixture)
+    for (const [i, table] of tables.entries()) {
+      assert.deepEqual(await indexes(table), [targets[i].slice(1)])
+      const [rows] = await conn.query('SELECT id FROM ??', [table])
+      assert.deepEqual(rows.map(row => row.id), [1])
+    }
+  } finally {
+    try { if (tables.length) await conn.query('DROP TABLE ??', [tables]) } finally { await conn.end() }
+  }
+})

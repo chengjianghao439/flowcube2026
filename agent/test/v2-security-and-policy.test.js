@@ -1,7 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
 import { registry, getTool } from '../src/tools.js';
 import { createMemorySessionStore } from '../src/store.js';
 import { createAgentRuntime } from '../src/runtime.js';
@@ -211,8 +210,8 @@ test('写操作宣称守卫与兼容契约句柄均生效，且代码未硬编�
   assert.equal(typeof getTool('sale.create_draft').run, 'function');
   assert.equal(typeof getTool('payments.receipt_suggest').settle, 'function');
 
-  const llmSrc = readFileSync(join(process.cwd(), 'src/llm.js'), 'utf8');
-  const cfgSrc = readFileSync(join(process.cwd(), 'src/config.js'), 'utf8');
+  const llmSrc = readFileSync(new URL('../src/llm.js', import.meta.url), 'utf8');
+  const cfgSrc = readFileSync(new URL('../src/config.js', import.meta.url), 'utf8');
   for (const forbidden of ['deepseek-chat', 'deepseek-reasoner', 'deepseek-v4', 'gpt-4o', 'claude-3']) {
     assert.equal(llmSrc.toLowerCase().includes(forbidden), false, `llm.js 不应硬编码模型名 ${forbidden}`);
     assert.equal(cfgSrc.toLowerCase().includes(forbidden), false, `config.js 不应硬编码模型名 ${forbidden}`);
@@ -677,4 +676,29 @@ test('首查接近上限、仅追加缓存说明才截断的商品回执不重�
   assert.equal(built[3].content, original);
   assert.ok(built[4].content.length < messages[3].content.length);
   assert.ok(built.at(-1).content === cached);
+});
+
+test('只读计算器按十进制四舍五入，零位有效，百分比文案与值一致', async () => {
+  const calc = args => registry.get('math.calculate').run(null, args);
+  for (const [operation, numerator, denominator, decimals, expected] of [
+    ['ratio', 1, 3, 0, '33%'],
+    ['ratio', -1, 32, 2, '-3.13%'],
+    ['ratio', 1, -32, 2, '-3.13%'],
+    ['ratio', 1005, 100000, 2, '1.01%'],
+    ['growth_rate', 31, 32, 2, '-3.13%'],
+    ['growth_rate', 1.0001, 1, 2, '0.01%'],
+    ['ratio', 1e-8, 2e-8, 6, '50.000000%'],
+  ]) {
+    const result = await calc({ operation, numerator, denominator, decimals });
+    assert.equal(result.percentage, expected);
+    assert.equal(result.percentageValue, Number(expected.slice(0, -1)));
+  }
+  assert.equal((await calc({ operation: 'ratio', numerator: 2, denominator: 0 })).percentage, null);
+  assert.equal((await calc({ operation: 'sum', values: [1, 0.005] })).value, 1.01);
+  assert.equal((await calc({ operation: 'avg', values: [-1, -2], decimals: 0 })).value, -2);
+  assert.equal((await calc({ operation: 'sum', values: [1e16, 1, -1e16] })).value, 1);
+  assert.throws(() => calculatePrecise({ operation: 'sum_cents', values: [8e13, 8e13] }), /安全计算范围/);
+  // 换算后的缩放整数仍在安全范围，但按两位小数输出会丢失末位。
+  assert.throws(() => calculatePrecise({ operation: 'ratio', numerator: 9007199254740982, denominator: 10000 }), /安全计算范围/);
+  assert.throws(() => calculatePrecise({ operation: 'sum_cents', values: [8e13, 0.01] }), /安全计算范围/);
 });

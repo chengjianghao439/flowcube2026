@@ -90,17 +90,18 @@ async function cleanupStaleDeletedAiSessions(dbPool, {
       skippedProtected++
       continue
     }
-    await dbPool.query('DELETE FROM ai_session_messages WHERE session_id = ? LIMIT ?', [row.id, messageBatchSize])
-    const [[msgLeft]] = await dbPool.query('SELECT COUNT(*) AS cnt FROM ai_session_messages WHERE session_id = ?', [row.id])
-    if (Number(msgLeft?.cnt || 0) > 0) continue
+    const [messages] = await dbPool.query('DELETE FROM ai_session_messages WHERE session_id = ? LIMIT ?', [row.id, messageBatchSize])
+    // 不足一批已清空，满批时只需知道是否还有消息。保留先消息后提案的顺序。
+    if (messages.affectedRows >= messageBatchSize) {
+      const [[remaining]] = await dbPool.query('SELECT 1 FROM ai_session_messages WHERE session_id = ? LIMIT 1', [row.id])
+      if (remaining) continue
+    }
 
     await dbPool.query(
       `DELETE FROM ai_action_proposals WHERE session_id = ? AND NOT ${PROTECTED_PROPOSAL_SQL} LIMIT ?`,
       [row.id, proposalBatchSize],
     )
-    const [[propLeft]] = await dbPool.query('SELECT COUNT(*) AS cnt FROM ai_action_proposals WHERE session_id = ?', [row.id])
-    if (Number(propLeft?.cnt || 0) > 0) continue
-
+    // 在同一条删除语句内判定两类子记录，避免先计数、再作相同的存在性检查。
     const [delRes] = await dbPool.query(
       `DELETE FROM ai_sessions
         WHERE id = ?
@@ -219,7 +220,7 @@ function startScheduler() {
       // 2) 工具审计日志默认保留 90 天，分批删除
       const auditTtlDays = num('AI_AUDIT_LOG_TTL_DAYS', 90)
       await cleanupRetentionRows(limit => pool.query(
-        'DELETE FROM ai_tool_audit_logs WHERE created_at < DATE_SUB(NOW(), INTERVAL ? DAY) ORDER BY id LIMIT ?',
+        'DELETE FROM ai_tool_audit_logs WHERE created_at < DATE_SUB(NOW(), INTERVAL ? DAY) ORDER BY created_at LIMIT ?',
         [auditTtlDays, limit],
       ))
       // 3) 软删超过 30 天的会话，先小批清理其消息与可清理提案，待子记录全部清零后再删父会话（F16）

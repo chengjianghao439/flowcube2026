@@ -105,23 +105,6 @@ export function createToolRegistry() {
    * 动态生成前端「我的小满能力与权限」视图（零前端硬编码漂移）。
    */
   function getCapabilitiesForActor(actor) {
-    const domains = new Map();
-    for (const tool of tools.values()) {
-      if (tool.internalOnly) continue;
-      const auth = checkToolAuthorization(actor, tool);
-      const entry = {
-        name: tool.name,
-        label: tool.label,
-        domain: tool.domain,
-        tier: tool.tier,
-        riskTier: tool.riskTier,
-        description: tool.description,
-        allowed: auth.allowed,
-        missingPermissions: auth.missing,
-      };
-      if (!domains.has(tool.domain)) domains.set(tool.domain, []);
-      domains.get(tool.domain).push(entry);
-    }
     const items = listAll()
       .filter(t => !t.internalOnly)
       .map(t => {

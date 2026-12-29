@@ -215,6 +215,18 @@ async function main() {
       indexProblems.push('warehouse_task_events.idx_wt_events_created_at 仍然存在，请核对迁移 364')
     }
   }
+  if (executedSet.has('365_retention_time_indexes.sql')) {
+    for (const [key, columns] of [
+      ['logistics_tracking_events.idx_lte_created_at', 'created_at'],
+      ['refresh_token_sessions.idx_refresh_sessions_revoked', 'revoked_at'],
+      ['auth_session_families.idx_auth_family_retention', 'revoked_at,created_at'],
+    ]) {
+      const index = indexMap.get(key)
+      if (!index?.plainAscending || index.unique || index.columns.join(',') !== columns) {
+        indexProblems.push(`${key} 需要可见的非唯一升序清理索引 (${columns})`)
+      }
+    }
+  }
   const ok = missing.length === 0 && uniqueProblems.length === 0 && columnProblems.length === 0 && indexProblems.length === 0
   console.log('═'.repeat(60))
   console.log('  Schema 对账')

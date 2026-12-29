@@ -481,6 +481,20 @@ test('R5(MySQL): 普通销售退货来源接口为同商品多仓明细返回各
   assert.equal(items[1].remainingQty, 3)
 })
 
+test('小满自动标题按原文字节核对，员工改名不被覆盖且仍累计实际用量', async () => {
+  const { createMysqlSessionStore } = req('backend/src/modules/assistant/session-store.mysql')
+  const store = createMysqlSessionStore(pool)
+  const { id } = await store.createSession({ userId: uid })
+  createdSessionIds.push(id)
+  const immediate = await store.updateSession(id, uid, { title: 'ABC 商品', expectedTitle: '新对话' })
+  assert.equal(immediate.title, 'ABC 商品')
+  await store.updateSession(id, uid, { title: 'aBC 商品' })
+  const late = await store.updateSession(id, uid, {
+    title: '迟到的标题', expectedTitle: 'ABC 商品', addInputTokens: 13, addOutputTokens: 3,
+  })
+  assert.deepEqual([late.title, late.totalInputTokens, late.totalOutputTokens], ['aBC 商品', 13, 3])
+})
+
 test('R6(MySQL): 删除会话与确认提案按 ai_sessions -> ai_action_proposals 串行化，两种先后顺序均无越权写或孤儿执行', async () => {
   const { createMysqlSessionStore } = req('backend/src/modules/assistant/session-store.mysql')
   const { approveProposal } = await import(path.join(root, 'agent/src/policy.js'))

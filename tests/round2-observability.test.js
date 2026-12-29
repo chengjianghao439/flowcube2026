@@ -381,3 +381,58 @@ test('校验诊断不回显 Zod 严格模式的未知字段，完整提示仍按
   assert.equal(log.meta.statusCode, 400)
   assert.equal(log.meta.issueCount, 2)
 })
+
+test('提前断线与正常完成分开记录，诊断使用原请求号，不把断线当成功或业务失败', () => {
+  const logs = [], samples = []
+  const load = loader(new Map([
+    [source('utils/runtimeStats'), { recordRequest: (...args) => samples.push(args) }],
+    [source('utils/logger'), {
+      info: (message, meta) => logs.push([message, meta, getRequestContext()?.requestId]),
+      warn: (message, meta) => logs.push([message, meta, getRequestContext()?.requestId]), slowApi() {},
+    }],
+  ]))
+  const { runWithRequestContext, getRequestContext } = load(source('utils/requestContext'))
+  const requestLogger = load(source('middleware/requestLogger'))
+  for (const event of ['close', 'finish']) {
+    const req = { method: 'POST', originalUrl: '/api/scan-logs?barcode=fixture-private', user: { userId: 7 }, headers: { 'x-request-id': 'req-' + event } }
+    const res = Object.assign(new EventEmitter(), { statusCode: 200, setHeader() {}, getHeader() {} })
+    requestLogger(req, res, () => {})
+    runWithRequestContext({ requestId: 'different-id' }, () => { res.emit(event); res.emit('close') })
+  }
+  assert.equal(logs.length, 2)
+  assert.deepEqual(logs.map(r => r[2]), ['req-close', 'req-finish'])
+  assert.equal(logs[0][1].userId, 7)
+  assert.notEqual(logs[0][1].status, 200)
+  assert.equal(logs[1][1].status, 200)
+  assert.doesNotMatch(JSON.stringify(logs), /fixture-private/)
+  assert.equal(samples.length, 1)
+  assert.equal(samples[0][2], 200)
+})
+
+test('断线时排空等待操作意图、结果以及实际领取的打印轮询日志，轮询空结果仍免记', async () => {
+  for (const mode of ['intent', 'result', 'claim', 'empty']) {
+    const gate = Promise.withResolvers()
+    let released = 0, inserts = 0, delivered = 0
+    const pool = {
+      async query() { inserts++; if (mode !== 'result') await gate.promise; return [{ insertId: 11 }] },
+      async getConnection() { return { async query() { await gate.promise }, release() { released++ } } },
+    }
+    const load = loader(new Map([[source('config/db'), { pool }], [source('utils/logger'), { error() { assert.fail('日志写入失败') } }]]))
+    const { httpDrain } = load(source('utils/httpDrain'))
+    const opLogger = load(source('middleware/opLogger'))
+    const req = { method: 'POST', user: { userId: 7 }, originalUrl: ['intent', 'result'].includes(mode) ? '/api/scan-logs' : '/api/print-jobs/claim-client' }
+    const res = { statusCode: 200, json() { delivered++ } }
+    opLogger(req, res, err => { assert.ifError(err); res.json({ success: true, data: mode === 'empty' ? [] : [{ id: 7 }] }) })
+    let closed = false
+    const drain = httpDrain.waitForHandlers().then(() => { closed = true })
+    await new Promise(resolve => setImmediate(resolve))
+    const earlyClose = closed
+    gate.resolve()
+    await drain
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(earlyClose, mode === 'empty', mode)
+    assert.equal(inserts, mode === 'empty' ? 0 : 1)
+    assert.equal(released, ['intent', 'result'].includes(mode) ? 1 : 0)
+    assert.equal(delivered, 1)
+  }
+})

@@ -30,13 +30,21 @@ function requestLogger(req, res, next) {
   req.requestId = requestId
   res.setHeader('X-Request-Id', requestId)
 
-  return runWithRequestContext({ requestId, method, path, ip, userAgent }, () => {
+  const context = { requestId, method, path, ip, userAgent }
+  return runWithRequestContext(context, () => {
     const start = Date.now()
 
-    // 在响应结束后记录（finish 事件确保状态码已写入）
-    res.on('finish', () => {
+    // 连接中断与业务失败分开。事件可能从另一条异步链触发，显式恢复原请求号。
+    let recorded = false
+    const record = interrupted => {
+      if (recorded) return
+      recorded = true
       const ms = Date.now() - start
       const userId = req.user?.userId ?? '-'
+      if (interrupted) {
+        logger.warn('响应完成前连接中断', { ms, userId, path, method, status: null, transport: 'closed' }, 'HTTP')
+        return
+      }
       const status = res.statusCode
 
       // 复用本次请求的计时，采样故障不得打断既有日志。
@@ -57,6 +65,10 @@ function requestLogger(req, res, next) {
       if (!contentType.includes('text/event-stream')) {
         logger.slowApi(method, path, ms)
       }
+    }
+    res.on('finish', () => runWithRequestContext(context, () => record(false)))
+    res.on('close', () => {
+      if (!recorded) runWithRequestContext(context, () => record(!res.writableFinished))
     })
 
     next()

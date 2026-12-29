@@ -274,3 +274,43 @@ test('withIdempotentTransaction 与真实 operationRequest 签名一致，同键
     opts: { data: { ok: true }, message: '完成', resourceType: 'invoice', resourceId: 42 },
   })
 })
+
+test('销退收货、质检、上架的事务错误只转交一次，响应失败不回滚已提交的作业', async () => {
+  const { loader } = require('./helpers/offlineModuleLoader')
+  const file = name => require.resolve('../backend/src/' + name)
+  for (const action of ['receive', 'check', 'putaway']) {
+    for (const stage of ['borrow', 'begin', 'business', 'commit', 'response', 'success']) {
+      const { pool, conn, events } = makeMockPool({ rollbackFails: true })
+      const primary = Error(stage)
+      const record = step => { events.push(step); if (stage === step) throw primary }
+      pool.getConnection = async () => { record('borrow'); return conn }
+      conn.beginTransaction = async () => record('begin')
+      conn.commit = async () => record('commit')
+      const service = { async [action](tx, id, input) {
+        assert.equal(tx, conn)
+        assert.equal(id, 3)
+        assert.equal(input.requestKey, 'synthetic')
+        assert.equal(input.pdaWarehouseId, 8)
+        assert.deepEqual(input.scopeWarehouseIds, [8])
+        record('business')
+        return { productId: 5, warehouseId: 8 }
+      } }
+      const load = loader(new Map([
+        [file('config/db'), { pool }],
+        [file('modules/return-tasks/return-tasks.service'), service],
+        [file('modules/fulfillment/fulfillment.refresh'), { notifyFulfillment() { record('notify') } }],
+      ]))
+      const controller = load(file('modules/return-tasks/return-tasks.controller'))
+      const req = { params: { id: 3 }, body: {}, headers: { 'x-request-key': 'synthetic' }, user: { userId: 1, warehouseIds: [8] }, pda: { warehouseId: 8 } }
+      const errors = []
+      await controller[action](req, { status: () => ({ json() { record('response') } }) }, e => errors.push(e))
+      assert.equal(errors.length, stage === 'success' ? 0 : 1)
+      if (errors.length) assert.equal(errors[0], primary)
+      const committed = ['success', 'response'].includes(stage)
+      assert.equal(events.filter(e => e === 'rollback').length, Number(!committed && stage !== 'borrow'))
+      assert.equal(events.filter(e => e === 'release').length, Number(stage !== 'borrow'))
+      assert.equal(events.includes('notify'), committed && action === 'putaway')
+      if (committed) assert.ok(events.indexOf('commit') < events.indexOf('response'))
+    }
+  }
+})

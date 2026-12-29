@@ -1,5 +1,6 @@
 const { pool } = require('../config/db')
 const logger = require('../utils/logger')
+const { httpDrain } = require('../utils/httpDrain')
 const { resolveOperation } = require('../modules/document-activity/document-operation')
 
 // 精确键匹配集合：PDA 设备密钥/会话令牌、幂等键等均不得明文落库。
@@ -122,18 +123,18 @@ function opLogger(req, res, next) {
   if (printPollKind(req.method, requestPath)) {
     res.json = function (body) {
       if (!shouldRecordOperation(req.method, requestPath, res.statusCode, body)) return originalJson(body)
-      pool.query(
+      httpDrain.trackWork(pool.query(
         `INSERT INTO operation_logs (user_id,user_name,action,method,path,module,request_body,status_code,ip) VALUES (?,?,?,?,?,?,?,?,?)`,
         [userId(), userName(), `${req.method} ${logPath}`, req.method, logPath, moduleName, bodyStr, res.statusCode, ip],
       ).catch(error => logger.error('写入打印轮询日志失败', error, { path: diagnostic }, 'OPLOG'))
-        .finally(() => deliver(() => originalJson(body)))
+        .finally(() => deliver(() => originalJson(body))))
       return res
     }
     return next()
   }
 
   // 请求进入业务路由前先持久化意图。业务提交后即使进程退出，待确认记录仍可追查。
-  pool.query(
+  void httpDrain.trackWork(pool.query(
     `INSERT INTO operation_logs (user_id,user_name,action,method,path,module,request_body,status_code,ip) VALUES (?,?,?,?,?,?,?,?,?)`,
     [userId(), userName(), `${req.method} ${logPath}`, req.method, logPath, moduleName, bodyStr, null, ip],
   ).then(([logged]) => {
@@ -178,7 +179,7 @@ function opLogger(req, res, next) {
   // 流响应由控制器在明确的终态事件后补记，不拦截通用 end，也不将中断当作确认成功。
   req.completeStreamLog = statusCode => complete(statusCode, null)
   const finalize = (body, send) => {
-    complete(res.statusCode, body).finally(() => deliver(send))
+    httpDrain.trackWork(complete(res.statusCode, body).finally(() => deliver(send)))
     return res
   }
   res.json = function (body) {
@@ -194,7 +195,7 @@ function opLogger(req, res, next) {
     }
   }
   next()
-  }).catch(next)
+  }).catch(next))
 }
 
 module.exports = opLogger

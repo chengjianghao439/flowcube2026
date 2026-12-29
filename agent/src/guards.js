@@ -196,50 +196,92 @@ export function redactSensitiveValue(value, depth = 0) {
   return value;
 }
 
+// 只读计算器先把有限数的十进制表示对齐，再求和、求比和舍入。
+// 不先做浮点除法，避免百分比文案和数值在半位上分歧。
+function alignDecimals(numbers) {
+  let places = 0;
+  const parts = numbers.map(n => {
+    const [mantissa, exponent] = String(n).split('e');
+    const scale = (mantissa.split('.')[1]?.length || 0) - Number(exponent || 0);
+    places = Math.max(places, scale);
+    return { int: BigInt(mantissa.replace('.', '')), scale };
+  });
+  return {
+    units: 10n ** BigInt(places),
+    values: parts.map(p => p.int * 10n ** BigInt(places - p.scale)),
+  };
+}
+
+function roundedQuotient(top, bottom, digits) {
+  const negative = (top < 0n) !== (bottom < 0n);
+  const magnitude = (top < 0n ? -top : top) * 10n ** BigInt(digits);
+  const divisor = bottom < 0n ? -bottom : bottom;
+  const scaled = Number((magnitude + divisor / 2n) / divisor);
+  return checkedDecimal(negative && scaled ? -scaled : scaled, digits);
+}
+
+// 安全整数除回小数后也可能无法精确显示末位。核对实际输出，避免返回近似值。
+function checkedDecimal(scaled, digits) {
+  const value = scaled / 10 ** digits;
+  if (!Number.isSafeInteger(scaled) || Number(value.toFixed(digits).replace('.', '')) !== scaled) {
+    throw new Error('结果超过安全计算范围，请降低精度或分批核对');
+  }
+  return value;
+}
+
+function addCents(a, b) {
+  const result = a + b;
+  if (!Number.isSafeInteger(result)) throw new Error('金额超过安全计算范围，请人工处理');
+  return result;
+}
+
 // 精确十进制/分计算器（供 math_calculate 工具调用，防止模型浮点心算误差）
 export function calculatePrecise({ operation, values = [], items = [], numerator, denominator, decimals = 2 }) {
-  const safeDecimals = Math.min(Math.max(Number(decimals) || 2, 0), 6);
-  const scaleFactor = 10 ** safeDecimals;
-  const roundFixed = n => Number(Math.round(n * scaleFactor) / scaleFactor);
+  const safeDecimals = Number.isInteger(Number(decimals)) ? Math.min(Math.max(Number(decimals), 0), 6) : 2;
 
   if (operation === 'sum_cents') {
-    const cents = values.reduce((acc, v) => acc + toCents(v), 0);
-    return { cents, yuan: formatYuan(cents), value: Number(formatYuan(cents)) };
+    const cents = values.reduce((acc, v) => addCents(acc, toCents(v)), 0);
+    return { cents, yuan: formatYuan(cents), value: checkedDecimal(cents, 2) };
   }
   if (operation === 'line_totals') {
     const breakdown = items.map((item, idx) => {
       const c = amountCents(item.unitPrice, item.qty);
-      return { index: idx, label: item.label || `#${idx + 1}`, qty: Number(item.qty), unitPrice: Number(item.unitPrice), lineCents: c, lineYuan: formatYuan(c) };
+      return { index: idx, label: item.label || `#${idx + 1}`, qty: Number(item.qty), unitPrice: Number(item.unitPrice), lineCents: c, lineYuan: checkedDecimal(c, 2).toFixed(2) };
     });
-    const totalCents = breakdown.reduce((s, r) => s + r.lineCents, 0);
-    return { breakdown, totalCents, totalYuan: formatYuan(totalCents), total: Number(formatYuan(totalCents)) };
+    const totalCents = breakdown.reduce((s, r) => addCents(s, r.lineCents), 0);
+    return { breakdown, totalCents, totalYuan: formatYuan(totalCents), total: checkedDecimal(totalCents, 2) };
   }
   if (operation === 'diff_cents') {
     if (values.length < 2) throw new Error('diff_cents 至少需要两个金额 [被减数, 减数]');
     let cents = toCents(values[0]);
-    for (let i = 1; i < values.length; i++) cents -= toCents(values[i]);
-    return { cents, yuan: formatYuan(cents), value: Number(formatYuan(cents)) };
+    for (let i = 1; i < values.length; i++) cents = addCents(cents, -toCents(values[i]));
+    return { cents, yuan: formatYuan(cents), value: checkedDecimal(cents, 2) };
   }
   if (operation === 'ratio' || operation === 'growth_rate') {
     const num = Number(numerator);
     const den = Number(denominator);
     if (!Number.isFinite(num) || !Number.isFinite(den)) throw new Error('分子与分母必须为有效数字');
     if (den === 0) return { ratio: null, percentage: null, note: '分母为 0，无法计算比例' };
-    const ratio = operation === 'growth_rate' ? (num - den) / den : num / den;
+    const { values: [current, base] } = alignDecimals([num, den]);
+    const top = operation === 'growth_rate' ? current - base : current;
+    const percentageValue = roundedQuotient(top * 100n, base, safeDecimals);
     return {
-      ratio: roundFixed(ratio),
-      percentage: `${(ratio * 100).toFixed(safeDecimals)}%`,
-      percentageValue: roundFixed(ratio * 100),
+      ratio: roundedQuotient(top, base, safeDecimals),
+      percentage: `${percentageValue.toFixed(safeDecimals)}%`,
+      percentageValue,
     };
   }
   if (operation === 'sum' || operation === 'avg' || operation === 'min' || operation === 'max') {
     const nums = values.map(Number);
     if (!nums.length || nums.some(n => !Number.isFinite(n))) throw new Error('values 必须是非空有效数字数组');
-    const sum = nums.reduce((a, b) => a + b, 0);
-    if (operation === 'sum') return { value: roundFixed(sum), count: nums.length };
-    if (operation === 'avg') return { value: roundFixed(sum / nums.length), sum: roundFixed(sum), count: nums.length };
-    if (operation === 'min') return { value: Math.min(...nums), count: nums.length };
-    return { value: Math.max(...nums), count: nums.length };
+    const count = nums.length;
+    if (operation === 'min') return { value: nums.reduce((a, b) => Math.min(a, b)), count };
+    if (operation === 'max') return { value: nums.reduce((a, b) => Math.max(a, b)), count };
+    const aligned = alignDecimals(nums);
+    const total = aligned.values.reduce((a, b) => a + b, 0n);
+    const sum = roundedQuotient(total, aligned.units, safeDecimals);
+    if (operation === 'sum') return { value: sum, count };
+    return { value: roundedQuotient(total, aligned.units * BigInt(count), safeDecimals), sum, count };
   }
   throw new Error(`不支持的精确计算操作：${operation}`);
 }

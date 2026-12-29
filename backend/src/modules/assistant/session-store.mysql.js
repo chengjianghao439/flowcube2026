@@ -183,7 +183,13 @@ function createMysqlSessionStore(dbPool = pool, heldSession = null) {
       const setClauses = []
       const params = []
       if (patch.title !== undefined) {
-        setClauses.push('title = ?')
+        // 自动标题只替换它所依据的旧标题。员工改名后仍累加本次实际用量。
+        if (patch.expectedTitle === undefined) {
+          setClauses.push('title = ?')
+        } else {
+          setClauses.push('title = IF(CAST(title AS BINARY) = CAST(? AS BINARY), ?, title)')
+          params.push(patch.expectedTitle)
+        }
         params.push(String(patch.title || '新对话').trim().slice(0, 160) || '新对话')
       }
       if (patch.status !== undefined) {

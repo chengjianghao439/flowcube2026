@@ -1,6 +1,7 @@
 const { pool } = require('../../config/db')
 const { collectExportRows, collectSnapshotExportRows, assertExportLimit, EXPORT_MAX_ROWS } = require('../../utils/exportRows')
 const { beijingTodayYmd } = require('../../utils/backendTime')
+const { buildDateStamp, buildExportPayload } = require('./export.format')
 const reportsService = require('../reports/reports.service')
 const { ymd, normalizeExportDateTime } = require('../../utils/excelExport')
 const paymentsService = require('../payments/payments.service')
@@ -15,23 +16,6 @@ const suppliersService = require('../suppliers/suppliers.service')
 const customersService = require('../customers/customers.service')
 // ── 拆分后的领域导出子模块（按需懒加载，既保持统一出口又避免无关子模块在测试/启动期提前拉起依赖） ──
 const lazyExport = (modPath, fnName) => (...args) => require(modPath)[fnName](...args)
-
-function buildDateStamp() {
-  // 北京时间的 YYYYMMDD（文件名日期戳；此前 toLocaleDateString 依赖宿主区域设置）
-  return beijingTodayYmd().replace(/-/g, '')
-}
-
-// 所有导出采用明确上限，超过时拒绝并提示，不返回看似完整的截断文件。
-function buildExportPayload({ filenamePrefix, sheetName, columns, rows }) {
-  assertExportLimit(Array.isArray(rows) ? rows.length : 0)
-  return {
-    filename: `${filenamePrefix}_${buildDateStamp()}`,
-    sheetName,
-    columns: columns.map(column => ['customer_name', 'supplier_name', 'party_name', 'partyName', 'receiver_address'].includes(column.key)
-      ? { ...column, wrapText: true } : column),
-    rows,
-  }
-}
 
 async function getPurchaseExportPayload(query) {
   const { startDate, endDate, status, productId, keyword, supplierId, warehouseId, remark, operator, operatorId, overdueOnly, scopeWarehouseIds } = query
