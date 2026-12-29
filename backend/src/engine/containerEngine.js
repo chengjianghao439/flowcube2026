@@ -400,43 +400,62 @@ async function deductFromTaskLockedContainers(conn, {
     [productId, warehouseId, tid],
   )
 
-  const totalAvailable = roundQty(containers.reduce((s, c) => s + Number(c.remaining_qty), 0))
-  if (totalAvailable < absQty) {
+  // 已持维度和本任务容器锁。在写入前以百分之一基本单位排好扣减顺序，避开逐箱浮点累加。
+  await assertQtyPrecision(conn, containers.map(c => ({ productId, qty: c.remaining_qty, label: '来源条码实存数量' })))
+  const mismatch = () => new AppError('任务锁定库存条码与实扣数量不一致，请核对库存', 409, 'INVENTORY_MOVEMENT_MISMATCH')
+  const required = Math.round(absQty * 100)
+  const available = containers.reduce((sum, c) => sum + Math.round(Number(c.remaining_qty) * 100), 0)
+  if (!Number.isSafeInteger(required) || !Number.isSafeInteger(available) || required < 1) throw mismatch()
+  if (available < required) {
     throw new AppError(
-      `商品「${productName}」本任务锁定库存条码可用量不足，当前 ${totalAvailable}，需要 ${absQty}`,
+      `商品「${productName}」本任务锁定库存条码可用量不足，当前 ${available / 100}，需要 ${absQty}`,
       400,
     )
   }
-
-  await assertQtyPrecision(conn, containers.map(c => ({ productId, qty: c.remaining_qty, label: '来源条码实存数量' })))
-  let remaining = absQty
-  const deducted = []
-
+  let remaining = required
+  const deducted = [], emptyIds = []
   for (const container of containers) {
-    if (remaining <= 0) break
-    const containerQty = roundQty(container.remaining_qty)
-    const take = roundQty(Math.min(containerQty, remaining))
-    const newQty = roundQty(containerQty - take)
-    const newStatus = newQty === 0 ? 2 : 1
-
+    if (!remaining) break
+    const units = Math.round(Number(container.remaining_qty) * 100)
+    const take = Math.min(units, remaining)
+    if (take <= 0) throw mismatch()
+    const newQty = (units - take) / 100
     assertNonNegativeQty(newQty, `containerId=${container.id} barcode=${container.barcode}`)
-
-    await conn.query(
-      'UPDATE inventory_containers SET remaining_qty=?, status=? WHERE id=?',
-      [newQty, newStatus, container.id],
-    )
-
+    if (!newQty) emptyIds.push(container.id)
     deducted.push({
-      containerId:    container.id,
-      barcode:        container.barcode,
-      containerType:  Number(container.container_type || 1),
-      taken:          take,
+      containerId: container.id,
+      barcode: container.barcode,
+      containerType: Number(container.container_type || 1),
+      taken: take / 100,
       remainingAfter: newQty,
-      unit:           container.unit,
+      unit: container.unit,
     })
-    remaining = roundQty(remaining - take)
+    remaining -= take
   }
+  if (remaining) throw mismatch()
 
+  // 按锁定顺序整箱扣空，只有末箱可能有余量。更新仍限制本仓、本商品、本任务活跃条码。
+  for (let offset = 0; offset < emptyIds.length; offset += 500) {
+    const ids = emptyIds.slice(offset, offset + 500)
+    const [result] = await conn.query(
+      `UPDATE inventory_containers SET remaining_qty=?, status=? WHERE id IN (?)
+        AND product_id=? AND warehouse_id=? AND locked_by_task_id=?
+        AND status=1 AND deleted_at IS NULL AND remaining_qty>0`,
+      [0, CONTAINER_STATUS.EMPTY, ids, productId, warehouseId, tid],
+    )
+    if (result.affectedRows !== ids.length) throw mismatch()
+  }
+  const last = deducted.at(-1)
+  if (last.remainingAfter > 0) {
+    const [result] = await conn.query(
+      `UPDATE inventory_containers SET remaining_qty=?, status=?
+        WHERE id=? AND product_id=? AND warehouse_id=? AND locked_by_task_id=?
+          AND status=1 AND deleted_at IS NULL AND remaining_qty=?`,
+      [last.remainingAfter, CONTAINER_STATUS.ACTIVE, last.containerId, productId, warehouseId, tid,
+        Number(containers[deducted.length - 1].remaining_qty)],
+    )
+    if (result.affectedRows !== 1) throw mismatch()
+  }
   return deducted
 }
 

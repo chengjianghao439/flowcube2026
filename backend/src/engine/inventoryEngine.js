@@ -244,31 +244,15 @@ async function moveStock(conn, {
     const logSourceType = lockedByTaskId ? 'sale_task' : refType
     const logSourceRefId = lockedByTaskId ? lockedByTaskId : refId
 
-    if (lockedByTaskId && deducted.length > 1) {
-      let runningBefore = before
-      for (const d of deducted) {
-        const chunkAfter = runningBefore - d.taken
-        await writeInventoryLog(conn, {
-          moveType, type: 2,
-          productId, warehouseId, supplierId,
-          quantity: d.taken, beforeQty: runningBefore, afterQty: chunkAfter, unitPrice,
-          refType, refId, refNo,
-          containerId: d.containerId, sourceType: logSourceType, sourceRefId: logSourceRefId,
-          remark: logRemark, operatorId, operatorName,
-        })
-        runningBefore = chunkAfter
-      }
-    } else {
-      const primaryContainerId = deducted[0]?.containerId ?? null
-      await writeInventoryLog(conn, {
-        moveType, type: 2,
-        productId, warehouseId, supplierId,
-        quantity: shipQty, beforeQty: before, afterQty: after, unitPrice,
-        refType, refId, refNo,
-        containerId: primaryContainerId, sourceType: logSourceType, sourceRefId: logSourceRefId,
-        remark: logRemark, operatorId, operatorName,
-      })
-    }
+    const changes = lockedByTaskId
+      ? deducted.map(d => ({ type: 2, containerId: d.containerId, quantity: d.taken }))
+      : [{ type: 2, containerId: deducted[0]?.containerId ?? null, quantity: shipQty }]
+    if (movementUnits(before) - movementUnits(after) !== movementUnits(shipQty)) throw movementMismatch()
+    await writeStockMovementLogs(conn, {
+      moveType, productId, warehouseId, supplierId, unitPrice, beforeQty: before, afterQty: after,
+      refType, refId, refNo, sourceType: logSourceType, sourceRefId: logSourceRefId,
+      remark: logRemark, operatorId, operatorName,
+    }, changes)
 
     return { before, after }
   }

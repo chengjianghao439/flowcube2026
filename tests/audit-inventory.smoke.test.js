@@ -421,6 +421,95 @@ async function main() {
       })
     }
   }
+  test('任务批量出库逐箱保留百分位结余，写入跨批次且不动其他任务', async f => {
+    const sale = await f.sale(5.01)
+    const other = await f.container(0.13)
+    await conn.query('UPDATE inventory_containers SET locked_by_task_id=? WHERE id=?', [sale.saleId + 1, other])
+    const boxes = Array.from({ length: 501 }, () => [unique('C'), f.productId, wh, '个', '0.01', '0.01', 1, sale.saleId])
+    await conn.query(`INSERT INTO inventory_containers
+      (barcode,product_id,warehouse_id,unit,initial_qty,remaining_qty,status,locked_by_task_id) VALUES ?`, [boxes])
+    await ce.syncStockFromContainers(conn, f.productId, wh)
+    const [ordered] = await conn.query('SELECT id FROM inventory_containers WHERE locked_by_task_id=? AND product_id=? ORDER BY created_at,id',
+      [sale.saleId, f.productId])
+    const writes = { containers: 0, logs: 0 }, rawBalances = []
+    const traced = { query(sql, params) {
+      if (/^UPDATE inventory_containers SET remaining_qty/.test(sql.trim())) writes.containers++
+      if (/^INSERT INTO inventory_logs/.test(sql.trim())) {
+        writes.logs++
+        for (const row of Array.isArray(params[0]) ? params[0] : [params]) rawBalances.push([row[6], row[7]])
+      }
+      return conn.query(sql, params)
+    } }
+    const result = await ie.moveStock(traced, { moveType: ie.MOVE_TYPE.TASK_OUT, productId: f.productId, warehouseId: wh,
+      qty: 5.01, unitPrice: 1.25, lockedByTaskId: sale.saleId, refType: 'warehouse_task', refId: sale.saleId,
+      operatorId: 2, operatorName: '验收', refNo: '批量出库', remark: '合成逐箱实扣' })
+    const [logs] = await conn.query(`SELECT container_id,quantity,before_qty,after_qty,unit_price,log_source_type,
+        log_source_ref_id,ref_id,ref_type,operator_id,remark FROM inventory_logs WHERE product_id=? ORDER BY id`, [f.productId])
+    console.log('逐箱出库实测', { ...writes, count: logs.length, first: rawBalances[0], last: rawBalances.at(-1) })
+    assert.equal(result.before, 5.14)
+    assert.equal(result.after, 0.13)
+    assert.equal(logs.length, 501)
+    assert.equal(ordered.length, 501)
+    for (const [i, row] of logs.entries()) {
+      assert.deepEqual([row.container_id, +row.quantity, +row.before_qty, +row.after_qty],
+        [ordered[i].id, 0.01, (514 - i) / 100, (513 - i) / 100])
+      assert.deepEqual([+row.unit_price,row.log_source_type,+row.log_source_ref_id,+row.ref_id,row.ref_type,+row.operator_id,row.remark],
+        [1.25,'sale_task',sale.saleId,sale.saleId,'warehouse_task',2,'合成逐箱实扣'])
+    }
+    const [left] = await conn.query('SELECT id,remaining_qty FROM inventory_containers WHERE product_id=? AND status=1', [f.productId])
+    assert.deepEqual(left.map(r => [r.id, +r.remaining_qty]), [[other, 0.13]])
+    assert.deepEqual(writes, { containers: 2, logs: 2 })
+    assert.deepEqual(rawBalances, logs.map(r => [+r.before_qty, +r.after_qty]))
+  })
+  for (const fault of ['container', 'stock', 'log', 'containerBatch', 'logBatch']) {
+    test('逐箱出库漏写或结余异常时阻止成功并可回滚，故障位置=' + fault, async f => {
+      const late = fault.endsWith('Batch')
+      const qty = late ? 5.01 : 0.30
+      const sale = await f.sale(qty)
+      if (late) {
+        const boxes = Array.from({ length: 501 }, () => [unique('C'), f.productId, wh, '个', '0.01', '0.01', 1, sale.saleId])
+        await conn.query(`INSERT INTO inventory_containers
+          (barcode,product_id,warehouse_id,unit,initial_qty,remaining_qty,status,locked_by_task_id) VALUES ?`, [boxes])
+        await ce.syncStockFromContainers(conn, f.productId, wh)
+      } else {
+        const ids = [await f.container(0.1), await f.container(0.2)]
+        await conn.query('UPDATE inventory_containers SET locked_by_task_id=? WHERE id IN (?)', [sale.saleId, ids])
+      }
+      await f.reserve(sale, qty)
+      const facts = async () => ({
+        containers: (await conn.query('SELECT id,remaining_qty,status FROM inventory_containers WHERE product_id=? ORDER BY id', [f.productId]))[0],
+        cache: (await conn.query('SELECT quantity,reserved FROM inventory_stock WHERE product_id=?', [f.productId]))[0],
+        reserves: (await conn.query('SELECT qty,status FROM stock_reservations WHERE product_id=? ORDER BY id', [f.productId]))[0],
+        logs: (await conn.query('SELECT id FROM inventory_logs WHERE product_id=?', [f.productId]))[0],
+      })
+      const original = await facts()
+      await conn.query('SAVEPOINT partial_task_out')
+      let injected = 0, matched = 0
+      const traced = { async query(sql, params) {
+        const update = /^UPDATE inventory_containers SET remaining_qty/.test(sql.trim())
+        const insert = /^INSERT INTO inventory_logs/.test(sql.trim())
+        if ((fault.startsWith('container') && update) || (fault.startsWith('log') && insert)) matched++
+        if (!injected && matched === (late ? 2 : 1)) {
+          injected++
+          return [{ affectedRows: 0 }]
+        }
+        const result = await conn.query(sql, params)
+        if (!injected && fault === 'stock' && /SUM\(remaining_qty\).* AS total/i.test(sql)) {
+          injected++
+          result[0][0].total = '0.01'
+        }
+        return result
+      } }
+      try {
+        await assert.rejects(ie.moveStock(traced, { moveType: ie.MOVE_TYPE.TASK_OUT, productId: f.productId, warehouseId: wh,
+          qty, lockedByTaskId: sale.saleId, refType: 'warehouse_task', refId: sale.saleId,
+          reservationRefType: 'sale_order', reservationRefId: sale.saleId }),
+        { statusCode: 409, code: 'INVENTORY_MOVEMENT_MISMATCH' })
+        assert.equal(injected, 1)
+      } finally { await conn.query('ROLLBACK TO SAVEPOINT partial_task_out') }
+      assert.deepEqual(await facts(), original)
+    })
+  }
   for (const locked of [true, false]) {
     test(`出库跳过零余量 ACTIVE 盒且流水指向实扣容器，任务锁定=${locked}`, async f => {
       const sale = await f.sale(1)

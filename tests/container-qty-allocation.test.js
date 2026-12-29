@@ -28,6 +28,15 @@ function fixture(quantities) {
     async query(sql, params) {
       if (sql.includes('FROM product_items')) return [[{id:7,name:'小数商品',allow_decimal_qty:1}]]
       if (sql.startsWith('UPDATE inventory_containers')) {
+        if (sql.includes('id IN (?)')) {
+          assert.match(sql, /SET remaining_qty=\?, status=\? WHERE id IN \(\?\)/)
+          assert.match(sql, /product_id=\? AND warehouse_id=\? AND locked_by_task_id=\?/)
+          assert.match(sql, /status=1 AND deleted_at IS NULL AND remaining_qty>0/)
+          assert.deepEqual(Array.from(params.slice(3)), [7, 1, 3])
+          assert.ok(params[2].length && params[2].length <= 500)
+          for (const id of params[2]) writes.push({ qty: params[0], status: params[1], id })
+          return [{ affectedRows: params[2].length }]
+        }
         writes.push({ qty: params[0], status: params[1], id: params[2] })
         return [{ affectedRows: 1 }]
       }
@@ -156,5 +165,37 @@ test('return allocation rejects genuine third decimals before selecting stock', 
     const f = returnFixture([0.3])
     await assert.rejects(() => module_.exports[name](f.conn, { taskId: 3, productId: 7, containerId: 1, qty: 0.301 }), error => error.code === 'QTY_DECIMALS_EXCEEDED')
     assert.equal(f.selects.length, 0)
+  }
+})
+
+test('任务锁定出库的末批数量必须准确，部分扣减仍保留原箱标识和余量', async () => {
+  const deduct = module_.exports.deductFromTaskLockedContainers
+  const input = { productId: 7, warehouseId: 1, taskId: 3, qty: 5.03 }
+  const run = async failAt => {
+    const f = fixture([...Array(501).fill(0.01), 0.08, 0.12])
+    const batches = []
+    const conn = { async query(sql, params) {
+      if (sql.startsWith('UPDATE inventory_containers')) {
+        if (Array.isArray(params[2])) batches.push(params[2].length)
+        else {
+          assert.match(sql, /id=\? AND product_id=\? AND warehouse_id=\? AND locked_by_task_id=\?/)
+          assert.deepEqual(Array.from(params), [0.06, 1, 502, 7, 1, 3, 0.08])
+          batches.push('partial')
+        }
+        if (batches.length === failAt) return [{ affectedRows: 0 }]
+      }
+      return f.conn.query(sql, params)
+    } }
+    const result = await deduct(conn, input)
+    assert.deepEqual(batches, [500, 1, 'partial'])
+    assert.equal(result.length, 502)
+    assert.equal(result.at(-1).taken, 0.02)
+    assert.equal(result.at(-1).remainingAfter, 0.06)
+    assert.equal(f.writes.length, 502)
+    assert.deepEqual(f.writes.at(-1), { qty: 0.06, status: 1, id: 502 })
+  }
+  await run(null)
+  for (const failAt of [1, 2, 3]) {
+    await assert.rejects(run(failAt), { statusCode: 409, code: 'INVENTORY_MOVEMENT_MISMATCH' })
   }
 })
