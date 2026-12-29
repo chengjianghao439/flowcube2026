@@ -134,6 +134,13 @@ async function refundFunds(db, row, { lock = false } = {}) {
   return funds.filter(fund => !fund.advance_event_id || fund.biz_no === row.refund_no)
 }
 
+async function assertNoPriorRefundFunds(conn, row, expectedPreview = null) {
+  const funds = await refundFunds(conn, row, { lock: true })
+  if (funds.length === 0) return
+  if (expectedPreview) throw refundPreviewConflict()
+  throw new AppError('该退款单已有出账或存在待核对的资金流水，请先核对原单', 409, 'REFUND_FUND_CONFLICT')
+}
+
 async function readRefund(db, id, scopeWarehouseIds, trace) {
   const [[row]] = await db.query(
     `SELECT ro.*, fa.name AS account_name, IF(fa.deleted_at IS NULL,fa.is_active,0) AS account_active
@@ -310,12 +317,14 @@ async function submit(id, operator, scopeWarehouseIds = null) {
   const conn = await pool.getConnection()
   try {
     await conn.beginTransaction()
-    const row = await lockStatusRow(conn, { table: 'refund_orders', id, columns: 'id, status, operator_id', entityName: '退款单' })
+    const row = await lockStatusRow(conn, { table: 'refund_orders', id, columns: 'id, refund_no, status, amount, operator_id', entityName: '退款单' })
     await assertRefundInScope(conn, scopeWarehouseIds, id)
     if (row.operator_id != null && operator?.userId != null) {
       await assertNotSelfApproval(row.operator_id, operator.userId, '不能确认自己创建的退款单，请由他人确认')
     }
     const rule = assertStatusAction('refundOrder', 'submit', row.status)
+    checkedRefundCents(row.amount)
+    await assertNoPriorRefundFunds(conn, row)
     await compareAndSetStatus(conn, { table: 'refund_orders', id, fromStatus: rule.from, toStatus: rule.to, entityName: '退款单' })
     await conn.query(
       'UPDATE refund_orders SET confirmed_by=?, confirmed_by_name=?, confirmed_at=NOW() WHERE id=?',
@@ -391,11 +400,7 @@ async function execute(id, operator, scopeWarehouseIds = null, requestKey = null
         || expectedVersion !== confirmationVersion(row, amountCents, bizDate, account.name))) {
       throw new AppError('退款内容或账户已变化，请刷新并重新核对后再执行', 409, 'REFUND_CONFIRMATION_CHANGED')
     }
-    const funds = await refundFunds(conn, row, { lock: true })
-    if (funds.length) {
-      if (expectedPreview) throw refundPreviewConflict()
-      throw new AppError('该退款单已有出账或存在待核对的资金流水，请先核对原单', 409, 'REFUND_FUND_CONFLICT')
-    }
+    await assertNoPriorRefundFunds(conn, row, expectedPreview)
     const [stmtRows] = await conn.query(
       'SELECT DISTINCT statement_id FROM reconciliation_statement_items WHERE record_id = ? ORDER BY statement_id',
       [row.payment_record_id],
@@ -526,9 +531,10 @@ async function cancel(id, scopeWarehouseIds = null) {
   const conn = await pool.getConnection()
   try {
     await conn.beginTransaction()
-    const row = await lockStatusRow(conn, { table: 'refund_orders', id, columns: 'id, status', entityName: '退款单' })
+    const row = await lockStatusRow(conn, { table: 'refund_orders', id, columns: 'id, refund_no, status', entityName: '退款单' })
     await assertRefundInScope(conn, scopeWarehouseIds, id)
     const rule = assertStatusAction('refundOrder', 'cancel', row.status)
+    await assertNoPriorRefundFunds(conn, row)
     await compareAndSetStatus(conn, { table: 'refund_orders', id, fromStatus: rule.from, toStatus: rule.to, entityName: '退款单' })
     await conn.commit()
   } catch (e) {

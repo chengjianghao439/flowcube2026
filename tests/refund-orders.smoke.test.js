@@ -210,9 +210,26 @@ async function scenarioRefundConfirmation({ pool, http }, log, token) {
       && (await funds()).length === 1 && (await readPaid(pool, sale.orderId)).paid === 19.99)
   await pool.query('UPDATE refund_orders SET status=2 WHERE id=?', [id])
   const duplicate = await detail()
+  const blockedCancel = await http.post(path + '/cancel', { token })
+  await pool.query('UPDATE refund_orders SET status=1 WHERE id=?', [id])
+  const blockedSubmit = await http.post(path + '/submit', { token })
+  const [[unchanged]] = await pool.query('SELECT status FROM refund_orders WHERE id=?', [id])
+  log.assert('已发生出账的异常单据不能被取消或重新确认',
+    [blockedCancel,blockedSubmit].every(item => item.status === 409 && item.data?.code === 'REFUND_FUND_CONFLICT')
+      && Number(unchanged.status) === 1 && (await funds()).length === 1,
+    'cancel=' + blockedCancel.status + ' submit=' + blockedSubmit.status)
   await pool.query('UPDATE refund_orders SET status=3 WHERE id=?', [id])
   log.assert('状态待退但已有出账，核对后不提供可执行版本',
     duplicate.trace.fundState === 'fund_conflict' && !duplicate.trace.confirmationVersion)
+  const draft = await http.post('/api/refunds', { token, json: { saleOrderId: sale.orderId, amount: 1, accountId } })
+  const draftId = draft.data.data.id
+  await pool.query('UPDATE refund_orders SET amount=0.004 WHERE id=?', [draftId])
+  const approve = await http.post('/api/refunds/' + draftId + '/submit', { token })
+  const cancel = await http.post('/api/refunds/' + draftId + '/cancel', { token })
+  log.assert('历史非分草稿不能确认，未出账的异常单可取消并保留原金额',
+    approve.status === 409 && approve.data?.code === 'CASH_LEGACY_PRECISION_REVIEW_REQUIRED' && cancel.ok
+      && (await dbQuery(pool, 'SELECT id FROM refund_orders WHERE id=? AND status=4 AND amount=0.004', [draftId])).length === 1,
+    'submit=' + approve.status + ' cancel=' + cancel.status)
 }
 
 async function scenarioRefundSnapshot({ pool, http }, log, token) {
