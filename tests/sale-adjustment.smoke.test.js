@@ -1248,10 +1248,10 @@ async function main() {
     } catch (error) {
       log.assert('本次分拣格夹具已清理', false, error?.message || String(error))
     }
-    const summary = log.summary()
     await ctx.close()
-    process.exit(summary.failed > 0 ? 1 : 0)
   }
+  const summary = log.summary()
+  process.exit(summary.failed > 0 ? 1 : 0)
 }
 
 main().catch((error) => {

@@ -515,6 +515,46 @@ test('测试服务端口必须交给 OS 分配并绑定回环 IPv4（禁止自�
     'baseUrl 的端口必须取自 server.address().port，而不是自己记的常量')
 })
 
+test('库存集成测试异常必须在关闭资源后返回失败，不能以先前的断言数报成功', () => {
+  const script = `
+    const kit = require.resolve('./tests/helpers/smokeTestKit')
+    require.cache[kit] = { loaded: true, exports: {
+      createLogger: () => ({ assert() {}, summary: () => ({ failed: 0 }) }),
+      prepareSmokeContext: async () => ({ close: async () => console.log('FIXTURE_CLOSED') }),
+      login: async () => { throw new Error('FIXTURE_INTERRUPTED') },
+    } }
+    require('./tests/integration.test')
+  `
+  const child = spawnSync(process.execPath, ['-e', script], { cwd: root, timeout: 5000, encoding: 'utf8' })
+  assert.ifError(child.error)
+  assert.match(child.stdout, /FIXTURE_CLOSED/)
+  assert.equal(child.status, 1)
+  assert.match(child.stderr, /Error: FIXTURE_INTERRUPTED/)
+})
+
+test('集成及冒烟测试不得在 finally 内直接退出进程，避免未捕获异常被报告为成功', () => {
+  const ts = require('../frontend/node_modules/typescript')
+  function exitsInCleanup(name, text) {
+    const file = ts.createSourceFile(name, text, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS)
+    const found = []
+    function visit(node, cleanup = false) {
+      if (ts.isFunctionLike(node)) cleanup = false
+      if (ts.isBlock(node) && ts.isTryStatement(node.parent) && node === node.parent.finallyBlock) cleanup = true
+      if (cleanup && ts.isCallExpression(node) && node.expression.getText(file) === 'process.exit') {
+        found.push(name + ':' + (file.getLineAndCharacterOfPosition(node.getStart(file)).line + 1))
+      }
+      ts.forEachChild(node, child => visit(child, cleanup))
+    }
+    visit(file)
+    return found
+  }
+  assert.deepEqual(exitsInCleanup('bad', 'try { run() } finally { close(); if (ok) process.exit(0) }'), ['bad:1'])
+  assert.deepEqual(exitsInCleanup('good', 'try { run() } finally { close() } process.exit(code)'), [])
+  const files = fs.readdirSync(__dirname).filter(name => name === 'integration.test.js' || name.endsWith('.smoke.test.js'))
+  assert.ok(files.includes('integration.test.js') && files.includes('print-barcode-void.smoke.test.js'))
+  assert.deepEqual(files.flatMap(name => exitsInCleanup(name, fs.readFileSync(path.join(__dirname, name), 'utf8'))), [])
+})
+
 // 2026-09-18 结构性修复的守卫：`Build PDA APK` 曾在 workflow 级持有 `flowcube-server-deploy`
 // 部署组，而它的 build job 里含「等本提交浏览器部署成功」——浏览器部署要同一个组，
 // 于是 **PDA 等浏览器部署、浏览器部署等 PDA 释放组**，形成环状自锁。GitHub 不会报错，

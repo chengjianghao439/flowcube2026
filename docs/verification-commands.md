@@ -432,6 +432,10 @@ npm run test:permissions
 
 ### 独立测试库
 
+公共冒烟夹具只复用对应 `SMOKE-` 编号前缀、启用且未删除的主档。库位属于当前仓，供应商按结算方式区分，客户须未设置授信额度。找不到时建立独立样例，不得清空其他客户的授信、复用停用档案或改变已有结算方式。
+
+`npm run dev:test-db -- test:integration` 在可回滚事务内覆盖主档选择，随后执行库存链路。只有完整走完且清理成功才能按断言汇总退出。原脚本在 `finally` 强制退出，可能只执行登录便把 SQL 或断言异常报告成成功。`npm run test:audit-tooling` 另起子进程注入异常，必须先关闭资源、保留原错误并以失败退出。同一套件通过语法树检查集成与冒烟脚本，防止在清理块中直接退出。调价历史、作废条码、并发回滚和销售改单保留各自计数与异常处理，退出放在清理完成后。`npm run dev:test-db -- smoke:fulfillment-credit smoke:atp` 复验前序套件停用自有主档后，下一套仍能正常建单。
+
 **日常本机回归**用 `npm run dev:test-db -- smoke:mainline smoke:party-ledger`。先加载项目开发环境，确保本机 Colima 的 `flowcube` 已启动且有 `mysql:8.0` 镜像。只需虚拟机时可用 `colima start flowcube --activate=false`。这条回归命令新建单独的 MySQL 实例、数据卷、合成夹具和下载目录，使用随机回环端口。相同库名要求的套件可以串行运行，任一失败即停。需要独立数据的套件分开调用，例如 `npm run dev:test-db -- test:integration`。
 
 采购和应收修复仍用 `npm run repair:smoke-ephemeral`。已有 `-owned` 的专项使用各自入口。塑料盒和装箱系列同时校验固定库名与 3307 端口，沿用 `regression-plastic-box` 独立环境。混入这些用例时，整批会在建库前拒绝，不会回退连接本机的 3307。浏览器、外部服务与后端转发命令仍按各自说明执行。直接调用 `npm run smoke:...` 或手工建库时，调用方仍负责原环境。禁止根据库名后缀、日期或磁盘占用推断归属。

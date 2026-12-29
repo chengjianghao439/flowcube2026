@@ -292,8 +292,8 @@ async function main() {
     await ctx.close()
     await require('../backend/src/config/db').pool.end()
     console.log(`\n${passed} passed, ${failed} failed\n`)
-    process.exit(failed ? 1 : 0)
   }
+  process.exit(failed ? 1 : 0)
 }
 
 main().catch(error => { console.error(error); process.exit(1) })
