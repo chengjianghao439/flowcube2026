@@ -1,7 +1,11 @@
 // @vitest-environment jsdom
+import { act, createElement } from 'react'
+import { createRoot } from 'react-dom/client'
+import { usePdaScanner } from '@/hooks/usePdaScanner'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import {
   __resetPdaSoundEngineForTest,
+  bindPdaAudioUnlockOnce,
   PDA_ERROR_SOUND_OPTIONS,
   PDA_SUCCESS_SOUND_OPTIONS,
   playPdaErrorSound,
@@ -85,6 +89,51 @@ afterEach(() => {
   vi.unstubAllGlobals()
   __resetPdaSoundEngineForTest()
   localStorage.clear()
+})
+
+test.each([true, false])('冷启动音频耗时 120ms 不能截断第一串键盘扫码，有回车 %s', async withEnter => {
+  vi.useFakeTimers()
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  const onScan = vi.fn()
+  const resume = vi.fn(async () => {})
+  vi.stubGlobal('AudioContext', class {
+    state = 'suspended'
+    resume = resume
+    constructor() { vi.setSystemTime(Date.now() + 120) }
+  })
+  const root = createRoot(document.createElement('div'))
+  function Scanner() {
+    usePdaScanner({ onScan })
+    return null
+  }
+  try {
+    bindPdaAudioUnlockOnce()
+    bindPdaAudioUnlockOnce()
+    await act(async () => root.render(createElement(Scanner)))
+    const keys = [...'I000123']
+    if (withEnter) keys.push('Enter')
+    for (const key of keys) {
+      document.body.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true }))
+      vi.advanceTimersByTime(10)
+    }
+    if (!withEnter) vi.advanceTimersByTime(210)
+    expect(onScan).toHaveBeenCalledExactlyOnceWith('I000123')
+    vi.advanceTimersByTime(300)
+    expect(resume).toHaveBeenCalledTimes(1)
+    expect(onScan.mock.invocationCallOrder[0]).toBeLessThan(resume.mock.invocationCallOrder[0])
+  } finally {
+    await act(async () => root.unmount())
+    __resetPdaSoundEngineForTest()
+    vi.useRealTimers()
+  }
+})
+
+test('触摸仍立即唤醒音频，重复注册不重复唤醒', () => {
+  const { resumeSpy } = installMockAudioContext('suspended')
+  bindPdaAudioUnlockOnce()
+  bindPdaAudioUnlockOnce()
+  window.dispatchEvent(new Event('pointerdown'))
+  expect(resumeSpy).toHaveBeenCalledTimes(1)
 })
 
 test('全部内置成功与失败提示音均能生成归一化非零波形，静音项不触发播放', () => {

@@ -106,6 +106,7 @@ export function SaleOrderItemsTable({
               <td className={cn('px-3 py-3 text-right', compact ? 'align-middle' : 'align-top')}>
                 <CustomerPriceHistoryHint
                   history={historyByProduct.get(item.productId)}
+                  lookup={historyByProduct.lookup(item.productId)}
                   currentUnit={item.entryUnit || item.unit || ''}
                   onSelect={(unitPrice) => updateItem(item._key, 'unitPrice', unitPrice)}
                 />
@@ -115,7 +116,7 @@ export function SaleOrderItemsTable({
                   data-entry-input data-entry-field={`item-${item._key}-price`} data-grid-row={rowIndex} data-grid-col="price" aria-invalid={!!priceIssue || !!priceErrors[item._key] || (invalidItemKeys.has(item._key) && (!Number.isFinite(item.unitPrice) || item.unitPrice <= 0))}
                   aria-label={`${item.productName || '商品'}单价`}
                   aria-describedby={priceError || priceIssue ? priceErrorId : undefined}
-                  type="number" min="0" step="0.01" placeholder="单价"
+                  type="number" min="0" step="0.0001" placeholder="单价"
                   value={item.unitPrice}
                   aria-busy={!!priceLoading[item._key]}
                   onChange={(e: React.ChangeEvent<HTMLInputElement>) => updateItem(item._key, 'unitPrice', parsePrice(e.target.value))}

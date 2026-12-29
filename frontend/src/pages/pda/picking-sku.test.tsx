@@ -246,6 +246,12 @@ test('按商品拣货忙时连扫，自动切到下一单仍提示核对，补�
   expect(host.textContent).toContain('SL20261208002')
   expect(host.textContent).toContain('有扫码未计入')
   expect(host.textContent).toContain('补扫')
+  const notice = host.querySelector('[role=alert]')!.textContent
+  expect(notice).toContain('已计入')
+  expect(notice).toContain('SL20261208003')
+  expect(notice).toContain('I000002')
+  expect(notice).toContain('×10')
+  expect(notice).not.toMatch(/SL20261208002|I000001/)
   expect(api.submitScan).toHaveBeenCalledTimes(1)
   await act(async () => { buttonByText('已核对').click() })
   expect(host.textContent).not.toContain('有扫码未计入')
@@ -256,6 +262,25 @@ test('按商品拣货忙时连扫，自动切到下一单仍提示核对，补�
     expect.objectContaining({ taskId: 1, itemId: 101, barcode: 'I000001' }), 'sku-stable-key',
   )
   expect(api.logError).not.toHaveBeenCalled()
+})
+
+test('按商品散拣提示和核对记录优先用回执数量，核对以后不自动补扫', async () => {
+  await mount()
+  api.container.mockResolvedValueOnce({ productId: 1001, containerId: 807, remainingQty: 18, containerKind: 'plastic_box' })
+  let finish!: (value: unknown) => void
+  api.submitScan.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+  await gunScan('B000900')
+  await gunScan('I000144')
+  await act(async () => finish({ picked: { barcode: 'I000778', qty: 2.5, print: null } }))
+  await settle()
+  expect(api.ok).toHaveBeenCalledWith(expect.stringContaining('×2.5，取货码 I000778'))
+  const notice = host.querySelector('[role=alert]')!.textContent
+  expect(notice).toContain('原盒 B000900')
+  expect(notice).toContain('取货码 I000778')
+  expect(notice).toContain('×2.5')
+  expect(notice).not.toContain('I000144')
+  await act(async () => { buttonByText('已核对').click() })
+  expect(api.submitScan).toHaveBeenCalledTimes(1)
 })
 
 test('点击切换待拣订单后，扫码会落账到选中的订单行并在整单拣齐时自动推进', async () => {

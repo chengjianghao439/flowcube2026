@@ -160,7 +160,7 @@ const SOUND_RECIPES: Record<string, { totalDuration: number; drive: number; note
 }
 
 let audioCtx: AudioContext | null = null
-let audioUnlockBound = false
+let unbindAudioUnlock: (() => void) | null = null
 let activePreviewSource: AudioBufferSourceNode | null = null
 const bufferCache = new Map<string, AudioBuffer>()
 
@@ -177,16 +177,32 @@ function getAudioCtx(): AudioContext | null {
 }
 
 export function bindPdaAudioUnlockOnce(): void {
-  if (audioUnlockBound || typeof window === 'undefined') return
-  audioUnlockBound = true
+  if (unbindAudioUnlock || typeof window === 'undefined') return
   const unlock = () => {
     try {
       const ctx = getAudioCtx()
       if (ctx && ctx.state === 'suspended') void ctx.resume().catch(() => { /* ignore */ })
     } catch { /* ignore */ }
   }
+  // 创建 AudioContext 可能阻塞首键超过 50ms，导致键盘扫码丢掉前缀。
+  // 有回车时 document 已收齐扫码串；无回车时等过扫码器 200ms 的自动收尾窗口。
+  let idleTimer: number | undefined
+  function finishKeyboardUnlock() {
+    window.removeEventListener('keydown', afterKey)
+    unlock()
+  }
+  function afterKey(event: KeyboardEvent) {
+    window.clearTimeout(idleTimer)
+    if (event.key === 'Enter') finishKeyboardUnlock()
+    else idleTimer = window.setTimeout(finishKeyboardUnlock, 250)
+  }
   window.addEventListener('pointerdown', unlock, { passive: true, once: true })
-  window.addEventListener('keydown', unlock, { passive: true, once: true })
+  window.addEventListener('keydown', afterKey, { passive: true })
+  unbindAudioUnlock = () => {
+    window.clearTimeout(idleTimer)
+    window.removeEventListener('pointerdown', unlock)
+    window.removeEventListener('keydown', afterKey)
+  }
 }
 
 function renderBuffer(ctx: AudioContext, recipeKey: string): AudioBuffer | null {
@@ -311,7 +327,8 @@ export function playPdaWarnSound(volume?: PdaSoundVolume): void {
 /** 测试用：重置模块内单例缓存 */
 export function __resetPdaSoundEngineForTest(): void {
   audioCtx = null
-  audioUnlockBound = false
+  unbindAudioUnlock?.()
+  unbindAudioUnlock = null
   activePreviewSource = null
   bufferCache.clear()
 }

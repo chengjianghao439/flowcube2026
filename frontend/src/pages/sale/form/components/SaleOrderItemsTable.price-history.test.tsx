@@ -54,6 +54,19 @@ describe('SaleOrderItemsTable 历史成交价', () => {
     host.remove()
   })
 
+  it('四位历史价通过浏览器原生单价校验，五位小数仍不适用', async () => {
+    await act(async () => root.render(<MemoryRouter>
+      <SaleOrderItemsTable items={[{ ...sampleItem, unitPrice: 1.2345 }]} invalidItemKeys={new Set()}
+        quantityRefs={{ current: new Map() }} priceLoading={{}} setFinderItemKey={vi.fn()} setFinderOpen={vi.fn()}
+        updateItem={vi.fn()} removeItem={vi.fn()} />
+    </MemoryRouter>))
+    const price = host.querySelector<HTMLInputElement>('input[aria-label="测试商品单价"]')!
+    expect(price.value).toBe('1.2345')
+    expect(price.validity.stepMismatch).toBe(false)
+    price.value = '1.23456'
+    expect(price.validity.stepMismatch).toBe(true)
+  })
+
   it('展示客户历史成交价，不展示毛利参考，点击后填入单价', async () => {
     getCustomerPriceHistoryMock.mockResolvedValue([
       { orderId: 12, orderNo: 'SL20261127002', orderDate: '2026-11-27', unitPrice: 118.5, quantity: 2, unit: '件' },
