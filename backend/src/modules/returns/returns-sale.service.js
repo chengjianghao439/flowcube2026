@@ -599,6 +599,19 @@ async function createSR({ customerId, customerName, warehouseId, warehouseName, 
   } catch(e){ await conn.rollback(); throw e } finally { conn.release() }
 }
 
+// 沿用已关联的原单 ID，不能按文本单号补挂。确认和最后一箱上架都要核对。
+async function verifiedReturnSource(conn, retRow) {
+  if (retRow.sale_order_id == null) return null
+  const [[order]] = await conn.query(
+    'SELECT commercial_model, customer_id, order_no FROM sale_orders WHERE id=?', [retRow.sale_order_id],
+  )
+  if (!order || String(order.customer_id) !== String(retRow.customer_id)
+      || (retRow.sale_order_no && retRow.sale_order_no !== order.order_no)) {
+    throw new AppError('销售退货的原单或客户不一致，请核对来源', 409, 'SALE_RETURN_SOURCE_INVALID')
+  }
+  return order
+}
+
 async function confirmSR(id, operator = null, scopeWarehouseIds = null) {
   const conn = await pool.getConnection()
   try {
@@ -626,7 +639,7 @@ async function confirmSR(id, operator = null, scopeWarehouseIds = null) {
         ordinaryEstimate=await ordinaryReturnMoney.estimateReturn(conn,ordinaryBasis,id)
         plannedAmount=ordinaryEstimate.total
       }
-      const [[orderModel]]=await conn.query('SELECT commercial_model FROM sale_orders WHERE id=?',[retRow.sale_order_id])
+      const orderModel = await verifiedReturnSource(conn, retRow)
       if(orderModel?.commercial_model==='kit-v1'){
         if(retRow.cash_policy!==ordinaryReturnMoney.CASH_POLICY)throw new AppError('旧套单草稿金额需核对，请取消后按分重新建单',409,'CASH_LEGACY_PRECISION_REVIEW_REQUIRED')
         const [[receivable]]=await conn.query('SELECT total_amount FROM payment_records WHERE type=2 AND order_id=? ORDER BY id DESC LIMIT 1',[retRow.sale_order_id])
@@ -927,7 +940,7 @@ async function syncSaleReturnCompleted(conn, returnId, { taskId, taskNo,ordinary
   const retRow = await lockStatusRow(conn, {
     table: 'sale_returns',
     id: returnId,
-    columns: 'id, return_no, sale_order_id, sale_order_no, warehouse_id, status',
+    columns: 'id, return_no, customer_id, sale_order_id, sale_order_no, warehouse_id, status',
     entityName: '销售退货单',
   })
   if (Number(retRow.status) !== 2) {
@@ -945,14 +958,15 @@ async function syncSaleReturnCompleted(conn, returnId, { taskId, taskNo,ordinary
       WHERE rti.task_id = ?`,
     [taskId],
   )
-  const [[model]] = await conn.query('SELECT commercial_model FROM sale_orders WHERE id=?',[retRow.sale_order_id])
+  const model = await verifiedReturnSource(conn, retRow)
   const ordinaryFinancial=model?.commercial_model === 'kit-v1' ? null : await ordinaryReturnMoney.complete(conn,returnId,taskId,ordinaryReturnContext)
   const totalAmount=model?.commercial_model === 'kit-v1' ? await commercialReturns.complete(conn,returnId,taskId,commercialReturnContext) : ordinaryFinancial ?? cashNumber(roundCashCents(ordinaryAmount))
   if (retRow.sale_order_id && totalAmount > 0) {
     await adjustPaymentRecordForReturn(conn, {
       recordType: 2,
       orderId: Number(retRow.sale_order_id),
-      orderNo: retRow.sale_order_no,
+      orderNo: model.order_no,
+      sourcePartyId: model.customer_id,
       returnNo: retRow.return_no,
       returnType: 'sale',
       amount: Number(totalAmount),

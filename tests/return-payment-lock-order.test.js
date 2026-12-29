@@ -275,6 +275,28 @@ test('statement fixture retains exact raw DECIMAL4 bindings as well as stored va
   assert.deepEqual(Array.from(f.updates[0]).slice(0, 3), [0.3, 0.1, 0.2])
 })
 const saleInput = { ...input, recordType: 2, orderNo: 'SO10', returnNo: 'SR11', returnType: 'sale' }
+test('退货冲减无论新旧来源都在原账款锁内校验折让归属，传入的预锁上下文必须匹配本单', async () => {
+  for (const item of [input, saleInput]) {
+    for (const existingContext of [false, true]) {
+      const f = fixture({ recordType: item.recordType, adjustments: [
+        { party_type: item.recordType, party_id: 4, amount: '0.30', status: 1 },
+      ] })
+      const paymentContext = existingContext ? await f.helpers.lockReturnPaymentRecord(f.conn, item) : null
+      await assert.rejects(f.helpers.adjustPaymentRecordForReturn(f.conn, { ...item, sourcePartyId: 3, paymentContext }),
+        { statusCode: 409, code: 'PAYMENT_ADJUSTMENT_REVIEW_REQUIRED' })
+      assert.ok(f.events.includes('adjustments:S'))
+      assert.deepEqual(f.updates, [])
+    }
+    const f = fixture({ recordType: item.recordType })
+    const paymentContext = await f.helpers.lockReturnPaymentRecord(f.conn, item)
+    for (const changed of [{ orderId: 11 }, { recordType: 3 - item.recordType }, { orderNo: 'OTHER' }]) {
+      await assert.rejects(f.helpers.adjustPaymentRecordForReturn(f.conn, { ...item, ...changed, paymentContext }),
+        { statusCode: 409, code: 'RETURN_PAYMENT_CONTEXT_CHANGED' })
+    }
+    assert.deepEqual(f.updates, [])
+  }
+})
+
 test('普通销售退货在应收锁内核对折让，不能以原成交额覆盖或多扣原折让', async () => {
   const setup = () => fixture({ recordType: 2, adjustments: [{ party_type: 2, amount: '0.30', status: 1 }] })
   const f = setup()

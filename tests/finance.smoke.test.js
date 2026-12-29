@@ -1437,6 +1437,23 @@ async function scenarioReturnCredit(ctx, log, userId, approverId) {
     }, operator, randomUUID())
     const [allocation] = await dbQuery(pool, 'SELECT id FROM payment_entries WHERE record_id=? AND receipt_id=?', [recordId, payment.id])
     await conn.beginTransaction()
+    const { peekPurchaseReturn, lockPurchaseReturn } = require('../backend/src/modules/returns/returns.purchase-lock')
+    const { syncPurchaseReturnShipped } = require('../backend/src/modules/returns/returns.shipment-command')
+    const lockedPurchaseReturn = await lockPurchaseReturn(conn, await peekPurchaseReturn(conn, purchaseReturnId), null, { cashProof: true })
+    await conn.query('UPDATE payment_records SET party_id=? WHERE id=?', [Number(supplier.id) + 100, recordId])
+    let conflict
+    try {
+      await syncPurchaseReturnShipped(conn, purchaseReturnId, { operator: actor, lockedPurchaseReturn })
+    } catch (error) { conflict = error }
+    const [[beforeRollback]] = await conn.query(
+      'SELECT pr.status,r.total_amount FROM purchase_returns pr JOIN payment_records r ON r.type=1 AND r.order_id=pr.purchase_order_id WHERE pr.id=?',
+      [purchaseReturnId],
+    )
+    await conn.rollback()
+    log.assert('采购退货核对原供应商，错配时不冲减应付且不推进退货状态',
+      conflict?.statusCode === 409 && conflict.code === 'PAYMENT_ADJUSTMENT_REVIEW_REQUIRED'
+        && Number(beforeRollback.status) === 2 && Number(beforeRollback.total_amount) === 30, conflict?.code)
+    await conn.beginTransaction()
     await conn.query('UPDATE purchase_returns SET status=3 WHERE id=? AND status=2', [purchaseReturnId])
     const projected = await adjustPaymentRecordForReturn(conn, {
       recordType: 1, orderId, orderNo, returnNo, returnType: 'purchase', amount: 6, operator: actor,

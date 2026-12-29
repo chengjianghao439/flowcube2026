@@ -79,6 +79,7 @@ async function adjustPaymentRecordForReturn(conn, {
   orderNo = null,
   returnNo,
   returnType,
+  sourcePartyId = null,
   amount,
   operator,
   expectedTotal = null,
@@ -89,13 +90,19 @@ async function adjustPaymentRecordForReturn(conn, {
   const locked = paymentContext ?? await lockReturnPaymentRecord(conn, { recordType, orderId, orderNo })
   if (!locked) return null
   const { record, stmtRows } = locked
+  if (Number(record.type) !== Number(recordType)
+      || (orderId != null && Number(record.order_id) !== Number(orderId))
+      || (orderNo && record.order_no !== orderNo)) {
+    throw new AppError('退货原单与已锁账款不一致，请核对退货来源', 409, 'RETURN_PAYMENT_CONTEXT_CHANGED')
+  }
 
   const totalCents = storedCashCents(record.total_amount, '原账款总额')
   const paidCents = storedCashCents(record.paid_amount, '原账款已收付')
   const balanceCents = storedCashCents(record.balance, '原账款余额')
+  // 新旧收退货均验证单位一致。折让已经计入净额，只在核对原始预算时加回。
+  const { activeAdjustmentCents } = require('../payments/record-adjustments')
+  const adjusted = await activeAdjustmentCents(conn, record, Number(recordType), sourcePartyId)
   if (expectedTotal != null) {
-    const { activeAdjustmentCents } = require('../payments/record-adjustments')
-    const adjusted = await activeAdjustmentCents(conn, record, 2)
     if (totalCents + adjusted !== storedCashCents(expectedTotal, '已发已退预计应收')
         || balanceCents !== (totalCents > paidCents ? totalCents - paidCents : 0n)) {
       throw new AppError('原账款与冻结执行分预算不一致，请核对', 409, 'SALE_RETURN_NET_BASIS_REQUIRED')
@@ -104,13 +111,11 @@ async function adjustPaymentRecordForReturn(conn, {
   let nextCashProjection = null
   if (purchaseCashProjection) {
     const purchaseCash = require('../purchase/purchase.cash-money')
-    const { activeAdjustmentCents } = require('../payments/record-adjustments')
     const { snapshot, fact } = purchaseCashProjection
     if (storedCashCents(fact.credit) !== returnCents || totalCents < returnCents) {
       purchaseCash.review('本次冲减与采购退货凭据不符或超过现有净应付')
     }
     // 沿用原始收退货凭据验证，实际扣款仍以已折让的净应付为上限。
-    const adjusted = await activeAdjustmentCents(conn, record, 1)
     nextCashProjection = purchaseCash.appendReturn(snapshot, record.cash_projection, cashText(totalCents + adjusted), fact)
   }
   const currentTotal = cashNumber(totalCents), currentPaid = cashNumber(paidCents)

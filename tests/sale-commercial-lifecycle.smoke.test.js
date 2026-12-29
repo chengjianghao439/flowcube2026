@@ -931,12 +931,49 @@ async function main() {
           saleOrderId: sale.id, saleOrderNo: sale.orderNo, items: [{ sourceItemId: item.sourceItemId, productId,
             productCode: item.productCode, productName: item.productName, unit: item.unit, quantity: 1, unitPrice: item.unitPrice }],
         }, { expect: 201 })
-        await http(`/returns/sale/${saleReturn.id}/confirm`, {})
+        const changeCustomer = id => q('UPDATE sale_returns SET customer_id=? WHERE id=?', [id, saleReturn.id])
+        const confirm = () => http(`/returns/sale/${saleReturn.id}/confirm`, {})
+        await changeCustomer(Number(fixture.customerId) + 100)
+        try {
+          await assert.rejects(confirm(), { status: 409, code: 'SALE_RETURN_SOURCE_INVALID' })
+          const [draft] = await q('SELECT status FROM sale_returns WHERE id=?', [saleReturn.id])
+          assert.equal(Number(draft.status), 1)
+        } finally { await changeCustomer(fixture.customerId) }
+        await confirm()
         const returnTask = (await http(`/returns/sale/${saleReturn.id}`, undefined, { method: 'GET' })).task.id
         await http(`/return-tasks/${returnTask}/receive`, { productId, packages: [{ qty: 1 }] }, { pda: true })
         await http(`/return-tasks/${returnTask}/check`, { productId, passedQty: 1, rejectedQty: 0 }, { pda: true })
         const [box] = await q("SELECT id FROM inventory_containers WHERE source_ref_type='sale_return' AND source_ref_id=? AND status=4", [returnTask])
-        await http(`/return-tasks/${returnTask}/putaway`, { containerId: Number(box.id), locationId: fixture.locationId }, { pda: true })
+        const putKey = randomUUID()
+        const putaway = () => http(`/return-tasks/${returnTask}/putaway`,
+          { containerId: Number(box.id), locationId: fixture.locationId }, { pda: true, key: putKey })
+        const returnState = async () => ({
+          documents: await q('SELECT s.status,r.status AS task_status FROM sale_returns s JOIN return_tasks r ON r.return_id=s.id WHERE s.id=?', [saleReturn.id]),
+          container: await q('SELECT status,remaining_qty,location_id FROM inventory_containers WHERE id=?', [box.id]),
+          stock: await q('SELECT warehouse_id,quantity FROM inventory_stock WHERE product_id=? ORDER BY warehouse_id', [productId]),
+          completed: await q('SELECT id FROM operation_requests WHERE request_key=? AND status=1', [putKey]),
+        })
+        const initial = await returnState()
+        await changeCustomer(Number(fixture.customerId) + 100)
+        try {
+          await assert.rejects(putaway(), { status: 409, code: 'SALE_RETURN_SOURCE_INVALID' })
+          assert.deepEqual(await returnState(), initial)
+          await check(19.68)
+        } finally { await changeCustomer(fixture.customerId) }
+        // 两笔折让彼此一致但与原客户不符，不能只检查调整单之间是否一致。
+        await q('UPDATE payment_adjustments SET party_id=? WHERE payment_record_id=?', [Number(fixture.customerId) + 100, ar.id])
+        try {
+          await assert.rejects(putaway(), { status: 409, code: 'PAYMENT_ADJUSTMENT_REVIEW_REQUIRED' })
+          assert.deepEqual(await returnState(), initial)
+          await check(19.68)
+        } finally {
+          await q('UPDATE payment_adjustments SET party_id=? WHERE payment_record_id=?', [fixture.customerId, ar.id])
+        }
+        await putaway()
+        await check(9.69)
+        const accepted = await returnState()
+        await putaway()
+        assert.deepEqual(await returnState(), accepted)
         await check(9.69)
       }
     }
