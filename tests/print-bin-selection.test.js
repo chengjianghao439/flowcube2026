@@ -26,6 +26,7 @@ const request = async ({warehouseId=null}) => {
 }
 const deps = {
   react:React, 'react/jsx-runtime':req('react/jsx-runtime'),
+  clsx:req('clsx'), 'tailwind-merge':req('tailwind-merge'), 'lucide-react':req('lucide-react'),
   '@tanstack/react-query':Query, '@/api/client':{ApiClientError:Error},
   '@/components/layout/TabPathContext':{TabPathContext:React.createContext('/sorting-bins')},
   '@/components/layout/SectionVisibilityContext':{useSectionActive:()=>true},
@@ -77,6 +78,9 @@ function component(live){
   return module.exports
 }
 const {queryClient:client}=component('frontend/src/lib/queryClient.ts')
+deps['@/lib/utils']=component('frontend/src/lib/utils.ts')
+deps['@/components/shared/FormField']=component('frontend/src/components/shared/FormField.tsx')
+deps['@/components/shared/CompactDisclosure']=component('frontend/src/components/shared/CompactDisclosure.tsx')
 deps['@/lib/sortingBinCode']=component('frontend/src/lib/sortingBinCode.ts')
 deps['@/components/shared/BaseCrudPage']=component('frontend/src/components/shared/BaseCrudPage.tsx')
 const page=component('frontend/src/pages/sorting-bins/index.tsx').default
@@ -86,6 +90,7 @@ const tick=()=>act(async()=>{await new Promise(r=>setTimeout(r,15))})
 const choose=async title=>{
   const btn=[...container.querySelectorAll('button')].find(b=>b.textContent.startsWith(title))
   assert.ok(btn,'找不到 '+title+' 的按钮：'+container.textContent)
+  assert.equal(btn.closest('[hidden]'),null,title+' 尚未展开')
   assert.equal(btn.disabled,false,title+' 处于禁用')
   await act(async()=>{btn.click()})
   await tick()
@@ -107,6 +112,10 @@ test('分拣格批量弹窗与当前列表一致，保留手动取消，旧请�
     await select(1)
     await select(2)
     await select(1)
+    const batchActions=container.querySelector('[role="group"][aria-label="批量操作"]')
+    assert.ok(batchActions?.hidden,'批量操作默认折叠')
+    await choose('批量操作')
+    assert.equal(batchActions.hidden,false,'展开后才能选择打印条码')
     await choose('批量打印条码')
     snapshot('A→B→A 缓存返回')
     await choose('确认打印')
