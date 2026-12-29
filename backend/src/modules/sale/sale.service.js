@@ -28,7 +28,8 @@ const { getAvailabilityByProducts } = require('../inventory/inventory.service')
 const { generateDailyCode } = require('../../utils/codeGenerator')
 const { round2 } = require('../../utils/unitConversion')  // 金额仍保留原精度
 const { normalizeFixedSaleItems, originalSaleItems, legacyPreviewGroups, splitPriceOrigin } = require('./sale.shipping-quantity')
-const { assertQtyPrecision, loadQtyPolicies } = require('../../utils/qtyPrecision')  // 商品级数量精度开关（迁移 254）
+const { withReadSnapshot } = require('../../utils/readSnapshot')
+const { assertQtyPrecision } = require('../../utils/qtyPrecision')  // 商品级数量精度开关（迁移 254）
 const { lockStatusRow, compareAndSetStatus } = require('../../utils/statusTransition')
 const { getSaleCreditExposure } = require('../../utils/creditExposure')
 const { frozenAmountColumns, frozenAmountJoin, viewFrozenAmounts } = require('./sale.frozen-amounts')
@@ -42,6 +43,7 @@ const { beginOperationRequest, beginCreationOperationRequest, completeOperationR
 const {
   getNetOrderAmount,
   calculateDiscountApplied,
+  remainingSaleQty,
   selectDispatchRows,
   assertDiscountWithinTotal,
   saleOperationAction,
@@ -598,7 +600,11 @@ async function assertExecutionReservations(db, orderRow, rows) {
 
 // 占库前按明细列出可用量，供占库弹窗逐行选仓库。
 async function getReservePreview(id, scopeWarehouseIds = null) {
-  const [[orderRow]] = await pool.query(
+  return withReadSnapshot(pool, conn => readReservePreview(conn, id, scopeWarehouseIds))
+}
+
+async function readReservePreview(conn, id, scopeWarehouseIds) {
+  const [[orderRow]] = await conn.query(
     `SELECT so.*, EXISTS (SELECT 1 FROM sale_ordinary_return_bases b WHERE b.order_id = so.id) AS has_frozen_source
        FROM sale_orders so WHERE so.id = ? AND so.deleted_at IS NULL`, [id],
   )
@@ -606,34 +612,21 @@ async function getReservePreview(id, scopeWarehouseIds = null) {
   assertInScope(scopeWarehouseIds, orderRow.warehouse_id, '销售单')
   assertStatusAction('sale', 'reserve', orderRow.status)
   if (Number(orderRow.status) === SALE_STATUS.PICKING) {
-    const [pending] = await pool.query(
+    const [pending] = await conn.query(
       'SELECT id FROM warehouse_tasks WHERE sale_order_id=? AND deleted_at IS NULL AND (cancel_requested_at IS NOT NULL OR adjustment_requested_at IS NOT NULL) LIMIT 1', [id],
     )
     if (pending.length) throw new AppError('请先完成仓库取消或改单确认，再补占剩余库存', 409, 'SALE_RESERVATION_EXECUTION_PENDING')
   }
-  const [itemRows] = await pool.query('SELECT * FROM sale_order_items WHERE order_id = ? ORDER BY id', [id])
+  const [itemRows] = await conn.query(
+    `SELECT i.*, p.allow_decimal_qty FROM sale_order_items i LEFT JOIN product_items p ON p.id = i.product_id
+     WHERE i.order_id = ? ORDER BY i.id`, [id],
+  )
   if (!itemRows.length) throw new AppError('销售单无明细，无法占用库存', 400)
   for (const item of itemRows) assertInScope(scopeWarehouseIds, item.warehouse_id ?? orderRow.warehouse_id, '销售单')
-  await assertExecutionReservations(pool, orderRow, itemRows)
+  await assertExecutionReservations(conn, orderRow, itemRows)
 
   const productIds = [...new Set(itemRows.map(r => r.product_id))]
-  const availability = await getAvailabilityByProducts({ productIds, scopeWarehouseIds, includeExpected: true })
-  const warehouseIds = [...new Set(availability.map(a => a.warehouseId))]
-  const pickableByDimension = new Map()
-  if (warehouseIds.length) {
-    const [pickableRows] = await pool.query(
-      `SELECT product_id, warehouse_id, SUM(remaining_qty) AS pickable_quantity
-         FROM inventory_containers
-        WHERE product_id IN (?) AND warehouse_id IN (?)
-          AND status = 1 AND deleted_at IS NULL AND remaining_qty > 0
-          AND locked_by_task_id IS NULL
-        GROUP BY product_id, warehouse_id`,
-      [productIds, warehouseIds],
-    )
-    for (const row of pickableRows) {
-      pickableByDimension.set(`${row.product_id}:${row.warehouse_id}`, Number(row.pickable_quantity))
-    }
-  }
+  const availability = await getAvailabilityByProducts({ productIds, scopeWarehouseIds, includeExpected: true }, conn)
   const availByProduct = new Map()
   for (const a of availability) {
     if (!availByProduct.has(a.productId)) availByProduct.set(a.productId, [])
@@ -643,10 +636,10 @@ async function getReservePreview(id, scopeWarehouseIds = null) {
       physicalAvailable: a.physicalAvailable,
       expectedAvailable: a.expectedAvailable,
       earliestExpectedDate: a.earliestExpectedDate ?? null,
-      pickableQuantity: pickableByDimension.get(`${a.productId}:${a.warehouseId}`) || 0,
+      pickableQuantity: a.pickableQuantity,
     })
   }
-  const [boundRows] = await pool.query(
+  const [boundRows] = await conn.query(
     `SELECT b.sale_order_item_id, SUM(b.qty) AS bound_qty, MIN(p.expected_date) AS earliest_date
        FROM sale_order_expected_bindings b
        JOIN purchase_orders p ON p.id = b.purchase_order_id
@@ -662,18 +655,18 @@ async function getReservePreview(id, scopeWarehouseIds = null) {
   }))
 
   // 信用预检（文档05：预检是提示不是判定——真正的拦截仍在 reserve 事务内做）。
-  // 这里用非事务 pool 查未锁快照，口径与 creditExposure.getCustomerCreditUsed 相同：
+  // 授信和预占事件必须与原单及采购绑定处于同一只读快照。
   // 未清应收(A) + 在途敞口(B)，排除本单后加回，兼容草稿首次占库及部分占库后的补占。
   let credit = null
   if (orderRow.customer_id) {
-    const [[cust]] = await pool.query(
+    const [[cust]] = await conn.query(
       'SELECT id, credit_limit FROM sale_customers WHERE id=? AND deleted_at IS NULL',
       [orderRow.customer_id],
     )
     if (cust && cust.credit_limit != null) {
       const limit = Number(cust.credit_limit)
       const { used, thisAmount: thisOrder } = await getSaleCreditExposure(
-        pool, orderRow.customer_id, id, getNetOrderAmount(orderRow.total_amount, orderRow.discount_amount),
+        conn, orderRow.customer_id, id, getNetOrderAmount(orderRow.total_amount, orderRow.discount_amount),
       )
       const { willExceed, overAmount } = creditBalance(used, thisOrder, cust.credit_limit)
       credit = {
@@ -687,7 +680,6 @@ async function getReservePreview(id, scopeWarehouseIds = null) {
     }
   }
 
-  const qtyPolicies = await loadQtyPolicies(pool, itemRows.map(item => item.product_id))
   return {
     orderId: orderRow.id,
     warehouseChangesLocked: Number(orderRow.has_frozen_source) === 1,
@@ -696,10 +688,10 @@ async function getReservePreview(id, scopeWarehouseIds = null) {
     commercialModel: orderRow.commercial_model ?? null,
     commercialRevision: orderRow.commercial_revision == null ? null : Number(orderRow.commercial_revision),
     reserveFingerprint: editFingerprint(orderRow, itemRows),
-    reservationEventId: await latestReservationEventId(pool, id),
+    reservationEventId: await latestReservationEventId(conn, id),
     items: itemRows.map(item => ({
       itemId: item.id,
-      allowDecimalQty: qtyPolicies.get(Number(item.product_id))?.allowDecimal !== false,
+      allowDecimalQty: item.allow_decimal_qty == null || Number(item.allow_decimal_qty) === 1,
       productId: item.product_id,
       productCode: item.product_code,
       productName: item.product_name,
@@ -709,7 +701,7 @@ async function getReservePreview(id, scopeWarehouseIds = null) {
       unit: item.unit,
       quantity: Number(item.quantity),
       reservedQty: item.reserved_qty != null ? Number(item.reserved_qty) : 0,
-      remainToReserve: Math.max(0, Number(item.quantity) - (item.reserved_qty != null ? Number(item.reserved_qty) : 0)),
+      remainToReserve: remainingSaleQty(item.quantity, item.reserved_qty),
       boundQty: boundByItemId.get(Number(item.id))?.boundQty ?? 0,
       boundExpectedDate: boundByItemId.get(Number(item.id))?.boundExpectedDate ?? null,
       currentWarehouseId: item.warehouse_id != null ? Number(item.warehouse_id) : Number(orderRow.warehouse_id),
@@ -850,7 +842,7 @@ async function reserveStock(id, operator, items = [], { splits = [], scopeWareho
     // 向后兼容：不传 items 且不传 splits（旧客户端/测试）＝占满所有未占余量（等价于旧的整单占库）
     const effectiveItems = (items.length || normalizedSplits.length)
       ? items
-      : allItemRows.map(r => ({ id: r.id, qty: Math.max(0, Number(r.quantity) - (Number(r.reserved_qty) || 0)) }))
+      : allItemRows.map(r => ({ id: r.id, qty: remainingSaleQty(r.quantity, r.reserved_qty) }))
     const reserveItems = []
     const requestedIds = new Set()
     const selectedWarehouses = new Map()
@@ -862,7 +854,7 @@ async function reserveStock(id, operator, items = [], { splits = [], scopeWareho
       requestedIds.add(lineId)
       const qty = Number(it.qty)
       if (!(qty > 0)) continue   // 本次不占该行
-      const remain = Number(row.quantity) - Number(row.reserved_qty || 0)
+      const remain = remainingSaleQty(row.quantity, row.reserved_qty)
       if (qty > remain + 1e-6) {
         throw new AppError(`商品「${row.product_name}」本次占库量 ${qty} 超过未占余量 ${remain}`, 400)
       }
@@ -951,9 +943,10 @@ async function reserveStock(id, operator, items = [], { splits = [], scopeWareho
       label: `第 ${index + 1} 行占库数量`,
     })))
 
-    const reserveWarehouseIds = [...new Set([...reserveItems, ...splitPlans].map(item => Number(item.warehouseId)))]
+    // 授信和旧维度查询可能已建立普通读快照。按主键当前读，直至事务结束才允许并发停用。
+    const reserveWarehouseIds = [...new Set([...reserveItems, ...splitPlans].map(item => Number(item.warehouseId)))].sort((a, b) => a - b)
     const [reserveWarehouses] = await conn.query(
-      'SELECT id, name, is_active FROM inventory_warehouses WHERE id IN (?) AND deleted_at IS NULL',
+      'SELECT id, name, is_active FROM inventory_warehouses WHERE id IN (?) AND deleted_at IS NULL ORDER BY id FOR SHARE',
       [reserveWarehouseIds],
     )
     const reserveWarehouseById = new Map(reserveWarehouses.map(row => [Number(row.id), row]))

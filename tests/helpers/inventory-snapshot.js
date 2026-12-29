@@ -63,6 +63,41 @@ async function checkInventorySnapshot({ pool, warehouse, location }) {
   }
   const [row] = await svc.getAvailabilityByProducts({ ...params, includeExpected: true })
   assert.equal(row.available, 0.3)
+  const [off] = await pool.query(
+    'INSERT INTO inventory_warehouses (code, name, is_active) VALUES (?, ?, 0)', [randomRef('INVOFF'), '停用合成仓'])
+  const live = await svc.getAvailabilityByProducts({
+    productIds: [productId], scopeWarehouseIds: [warehouseId, off.insertId], includeExpected: true,
+  })
+  assert.deepEqual(live.map(wh => wh.warehouseId), [warehouseId], '已停用仓不可作为新占库的候选仓')
+  assert.equal(live[0].pickableQuantity, 0.3)
+  assert.deepEqual(await svc.getAvailabilityByProducts({ productIds: [productId], scopeWarehouseIds: [], includeExpected: true }), [])
+  // 已被其他任务锁定的容器仍属实物库存，不能重复计入可拣量。
+  const planning = await pool.getConnection()
+  try {
+    await planning.beginTransaction()
+    await lockStockDimension(planning, productId, warehouseId)
+    const [task] = await planning.query(
+      'INSERT INTO warehouse_tasks (task_no,customer_name,warehouse_id,warehouse_name,status) VALUES (?,?,?,?,?)',
+      [randomRef('WTPICK'), '合成占库核对', warehouseId, warehouse.name, 2])
+    const [lock] = await planning.query(
+      'UPDATE inventory_containers SET locked_by_task_id=?, locked_at=NOW() WHERE product_id=? AND warehouse_id=? AND remaining_qty=0.10',
+      [task.insertId, productId, warehouseId])
+    assert.equal(lock.affectedRows, 1)
+    const queries = []
+    const reader = { query(sql, args) {
+      queries.push({ sql, args })
+      return planning.query(sql, args)
+    } }
+    const [candidate] = await svc.getAvailabilityByProducts({ ...params, includeExpected: true }, reader)
+    const containerQueries = queries.filter(q => q.sql.includes('FROM inventory_containers'))
+    assert.equal(containerQueries.length, 1)
+    assert.match(containerQueries[0].sql, /locked_by_task_id IS NULL/)
+    assert.deepEqual(containerQueries[0].args, [[productId], [warehouseId], [productId], [warehouseId]])
+    assert.equal(candidate.quantity, 0.3)
+    assert.equal(candidate.pickableQuantity, 0.2)
+  } finally {
+    try { await planning.rollback() } finally { planning.release() }
+  }
   const audit = () => svc.findStockDrift({ productId, warehouseId, scopeWarehouseIds: [warehouseId] })
   await pool.query('UPDATE product_items SET cost_price=3.3500 WHERE id=?', [productId])
   const valued = await interleave(/AS containerQty/, audit, () =>

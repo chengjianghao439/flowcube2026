@@ -433,3 +433,30 @@ test.each([false, true])('整单已满只读履约源，已有释放草稿为 %s
   expect(button('一键全占')).toBeUndefined()
   expect(reads).toEqual(['/fulfillment/sale/7'])
 })
+
+test('原发货仓已不可选时，仍可改选唯一的可用仓，禁止悄悄替换原行', async () => {
+  const item = { ...preview.items[0], warehouses: [preview.items[0].warehouses[1]] }
+  client.defaults.adapter = (async config => { validateRead(config); return success(config, { ...preview, items: [item] }) }) satisfies AxiosAdapter
+  await mount()
+  await until(() => expect(document.body.textContent).toContain('原仓不可用，请另选仓库'))
+  expect(warehouseTrigger().textContent).toContain('合成仓库')
+  expect(button('保存').disabled).toBe(true)
+  expect(button('一键全占').disabled).toBe(true)
+  expect(button('分仓')).toBeUndefined()
+  await chooseWarehouse('第二仓库')
+  expect(warehouseTrigger().textContent).toContain('第二仓库')
+  expect(document.body.textContent).not.toContain('原仓不可用')
+  expect(button('一键全占').disabled).toBe(false)
+  await act(async () => button('一键全占').click())
+  expect(document.querySelector<HTMLInputElement>('input[type="number"]')?.value).toBe('2')
+  expect(button('保存').disabled).toBe(false)
+})
+
+test('原仓不可用且已有预占时不给换仓入口，保留释放操作', async () => {
+  const item = { ...preview.items[0], reservedQty: 1, remainToReserve: 1, warehouses: [preview.items[0].warehouses[1]] }
+  client.defaults.adapter = (async config => { validateRead(config); return success(config, { ...preview, items: [item] }) }) satisfies AxiosAdapter
+  await mount()
+  await until(() => expect(document.body.textContent).toContain('原仓不可用，已有预占不能换仓'))
+  expect(document.querySelector('button[aria-label="合成商品发货仓库"]:not(:disabled)')).toBeNull()
+  expect(document.querySelector<HTMLInputElement>('input[type="number"]')?.value).toBe('1')
+})

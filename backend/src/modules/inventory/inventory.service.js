@@ -97,28 +97,32 @@ async function getStock(params) {
  * 指定产品在所有启用仓库的可用库存（含库存量为 0 的仓库，CROSS JOIN 保证组合齐全）。
  * 用于「占用库存」分仓选择弹窗——按产品展示各仓可用量供用户挑选，非关键业务判定。
  */
-async function getAvailabilityByProducts({ productIds, scopeWarehouseIds = null, includeExpected = false }) {
+async function getAvailabilityByProducts({ productIds, scopeWarehouseIds = null, includeExpected = false }, snapshot = null) {
   if (!productIds?.length) return []
   const read = conn => readAvailability(conn, productIds, scopeWarehouseIds, includeExpected)
+  if (snapshot) return read(snapshot)
   return includeExpected ? inventorySnapshot(read) : read(pool)
 }
 
 async function readAvailability(conn, productIds, scopeWarehouseIds, includeExpected) {
   const scope = scopeFilter(scopeWarehouseIds, 'w.id')
+  const containerScope = scopeFilter(scopeWarehouseIds, 'warehouse_id')
   const [rows] = await conn.query(
     `SELECT p.id AS product_id, w.id AS warehouse_id, w.name AS warehouse_name,
-            COALESCE(c.quantity, 0) AS quantity, COALESCE(s.reserved, 0) AS reserved
+            COALESCE(c.quantity, 0) AS quantity, COALESCE(s.reserved, 0) AS reserved,
+            COALESCE(c.pickable_quantity, 0) AS pickable_quantity
      FROM product_items p
      CROSS JOIN inventory_warehouses w
      LEFT JOIN (
-       SELECT product_id, warehouse_id, SUM(remaining_qty) AS quantity
+       SELECT product_id, warehouse_id, SUM(remaining_qty) AS quantity,
+              SUM(CASE WHEN remaining_qty > 0 AND locked_by_task_id IS NULL THEN remaining_qty ELSE 0 END) AS pickable_quantity
        FROM inventory_containers
-       WHERE status = 1 AND deleted_at IS NULL AND product_id IN (?)
+       WHERE status = 1 AND deleted_at IS NULL AND product_id IN (?) ${containerScope.sql}
        GROUP BY product_id, warehouse_id
      ) c ON c.product_id = p.id AND c.warehouse_id = w.id
      LEFT JOIN inventory_stock s ON s.product_id = p.id AND s.warehouse_id = w.id
-     WHERE p.id IN (?) AND w.deleted_at IS NULL ${scope.sql}`,
-    [productIds, productIds, ...scope.params],
+     WHERE p.id IN (?) AND w.deleted_at IS NULL AND w.is_active = 1 ${scope.sql}`,
+    [productIds, ...containerScope.params, productIds, ...scope.params],
   )
 
   // 销售占库预览：把「已提交采购单预计到货量」算进可用（ATP）。默认 false ⇒ 其它场景不引入。
@@ -158,6 +162,7 @@ async function readAvailability(conn, productIds, scopeWarehouseIds, includeExpe
       warehouseId: r.warehouse_id,
       warehouseName: r.warehouse_name,
       quantity,
+      pickableQuantity: Number(r.pickable_quantity),
       reserved,
       expected,
       boundExpected,

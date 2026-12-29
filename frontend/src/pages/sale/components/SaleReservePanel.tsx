@@ -458,6 +458,7 @@ export default function SaleReservePanel({
     const splitSum = splitSumForItem(row.itemId)
     const remainOrderForParent = roundQuantity(row.orderedQty - splitSum)
     const wh = row.warehouses.find(w => w.warehouseId === state.warehouseId)
+    if (canFetchPreview && !wh && state.targetQty > row.reservedQty) return '当前发货仓不可用，不能增加占用'
     const available = wh?.available ?? row.availableQty
     const minVal = minTargetForRow(row, canRelease)
     const maxVal = maxTargetForRow(row, available, canFetchPreview, Math.max(row.reservedQty, remainOrderForParent))
@@ -579,16 +580,25 @@ export default function SaleReservePanel({
     setEditing(false)
   }
 
+  const canFillAny = canFetchPreview && unifiedRows.some(row => {
+    const current = getEditState(row)
+    const wh = row.warehouses.find(w => w.warehouseId === current.warehouseId)
+    if (wh && maxTargetForRow(row, wh.available, true, row.orderedQty) > row.reservedQty) return true
+    return splitsByItem[row.itemId]?.some(split => {
+      const target = row.warehouses.find(w => w.warehouseId === split.warehouseId)
+      return target && clampByPolicy(target.available, row.remainToReserve, row.allowDecimalQty) > 0
+    })
+  })
   function fillAllMax() {
-    if (submitting.current || frozen || needsReview || readUnavailable || !canFetchPreview || !sourceStillCurrent()) return
+    if (submitting.current || frozen || needsReview || readUnavailable || !canFillAny || !sourceStillCurrent()) return
     const nextEditRows: Record<number, EditRowState> = {}
     const nextSplits: Record<number, SplitDraft[]> = {}
     for (const row of unifiedRows) {
       const current = editRows[row.itemId] ?? initialEdit(row)
       const wh = row.warehouses.find(w => w.warehouseId === current.warehouseId)
-      const available = wh?.available ?? row.availableQty
-      const parentTarget = maxTargetForRow(row, available, canFetchPreview, row.orderedQty)
-      nextEditRows[row.itemId] = { ...current, targetQty: parentTarget, qtyError: undefined }
+      // 不把不可用原仓上的释放草稿重置成原占用量。
+      const parentTarget = wh ? maxTargetForRow(row, wh.available, true, row.orderedQty) : current.targetQty
+      nextEditRows[row.itemId] = wh ? { ...current, targetQty: parentTarget, qtyError: undefined } : current
       let remain = Math.max(0, roundQuantity(row.orderedQty - parentTarget))
       const splits = splitsByItem[row.itemId]
       if (splits?.length) {
@@ -791,7 +801,7 @@ export default function SaleReservePanel({
           editing ? (
             <div data-sale-reserve-actions className="flex flex-wrap items-center gap-2">
               {canFetchPreview && (
-                <Button type="button" size="sm" variant="outline" disabled={readUnavailable || isFetching || awaitingSource || frozen || needsReview} onClick={fillAllMax}>
+                <Button type="button" size="sm" variant="outline" disabled={!canFillAny || readUnavailable || isFetching || awaitingSource || frozen || needsReview} onClick={fillAllMax}>
                   一键全占
                 </Button>
               )}
@@ -915,12 +925,18 @@ export default function SaleReservePanel({
                     const feedbackId = `reserve-qty-feedback-${row.itemId}`
                     const addQty = Math.max(0, roundQuantity(state.targetQty - row.reservedQty))
                     const badge = statusMeta(orderStatus, row.orderedQty, row.reservedQty, row.shippedQty)
-                    const rowEditable = editInteractive && (maxVal > minVal || (canFetchPreview && row.remainToReserve > 0) || (canRelease && row.reservedQty > row.dispatchedQty))
+                    const unavailable = editInteractive && canFetchPreview && !wh
+                    const rowEditable = editInteractive && (maxVal > minVal || (!unavailable && canFetchPreview && row.remainToReserve > 0) || (canRelease && row.reservedQty > row.dispatchedQty))
                     const usedWhOther = usedWarehousesForProduct(row.productId, { itemId: row.itemId })
                     const selectableWarehouses = row.warehouses.filter(w => w.warehouseId === state.warehouseId || !usedWhOther.has(w.warehouseId))
-                    const showWarehouseSelect = editInteractive && canFetchPreview && !warehouseChangesLocked && (row.warehouses.length > 1)
+                    const originalMissing = !row.warehouses.some(w => w.warehouseId === row.currentWarehouseId)
+                    const showWarehouseSelect = editInteractive && canFetchPreview && !warehouseChangesLocked
+                      && (row.warehouses.length > 1 || (originalMissing && selectableWarehouses.length > 0))
+                    const unavailableHint = hasReservation ? '原仓不可用，已有预占不能换仓'
+                      : warehouseChangesLocked ? '原仓不可用，已冻结的订单不能换仓'
+                      : selectableWarehouses.length ? '原仓不可用，请另选仓库' : '当前没有可选发货仓'
                     const usedWhAll = usedWarehousesForProduct(row.productId)
-                    const canAddSplit = editInteractive && supportsSplit && row.remainToReserve > 0 && row.warehouses.some(w => !usedWhAll.has(w.warehouseId))
+                    const canAddSplit = editInteractive && supportsSplit && (!unavailable || hasReservation) && row.remainToReserve > 0 && row.warehouses.some(w => !usedWhAll.has(w.warehouseId))
 
                     return (
                       <Fragment key={row.itemId}>
@@ -971,7 +987,7 @@ export default function SaleReservePanel({
                                     </Button>
                                   )}
                                 </div>
-                                {hasReservation && <p className="text-xs text-muted-foreground">已有预占，释放后可换仓</p>}
+                                {hasReservation && !unavailable && <p className="text-xs text-muted-foreground">已有预占，释放后可换仓</p>}
                               </div>
                             ) : (
                               <div className="space-y-1">
@@ -990,11 +1006,12 @@ export default function SaleReservePanel({
                                     </Button>
                                   )}
                                 </div>
-                                {editInteractive && !warehouseChangesLocked && hasReservation && row.warehouses.length > 0 && (
+                                {editInteractive && !unavailable && !warehouseChangesLocked && hasReservation && row.warehouses.length > 0 && (
                                   <p className="text-xs text-muted-foreground">已有预占，释放后可换仓</p>
                                 )}
                               </div>
                             )}
+                            {unavailable && <p className="mt-1 max-w-40 text-xs text-warning-ink">{unavailableHint}</p>}
                           </td>
 
                           <td className="px-3 py-3 text-right tabular-nums">
@@ -1005,14 +1022,14 @@ export default function SaleReservePanel({
                           </td>
 
                           <td className="px-3 py-3 text-right tabular-nums">
-                            <div>{qty(metrics.stockQty)} {row.unit}</div>
+                            <div>{unavailable ? '—' : <>{qty(metrics.stockQty)} {row.unit}</>}</div>
                             {metrics.expectedQty > 0 && (
                               <div className="mt-0.5 text-xs text-muted-foreground">采购在途 {qty(metrics.expectedQty)}</div>
                             )}
                           </td>
 
                           <td className="px-3 py-3 text-right">
-                            {renderAvailableCell(row.productName, row.unit, metrics, addQty, invalid)}
+                            {unavailable ? '—' : renderAvailableCell(row.productName, row.unit, metrics, addQty, invalid)}
                           </td>
 
                           <td className="px-3 py-3 text-right tabular-nums">
@@ -1042,7 +1059,7 @@ export default function SaleReservePanel({
                                 </p>
                                 <OrderFieldError id={feedbackId}>{fieldError}</OrderFieldError>
                                 {!invalid && renderInTransitHint(addQty, metrics.physicalAvailable, metrics.earliestExpectedDate, row.unit)}
-                                {!invalid && rowEditable && canFetchPreview && maxVal === row.reservedQty && row.remainToReserve > 0 && (
+                                {!invalid && !unavailable && rowEditable && canFetchPreview && maxVal === row.reservedQty && row.remainToReserve > 0 && (
                                   <p className="text-xs text-muted-foreground">本仓暂无可增占量</p>
                                 )}
                               </div>
