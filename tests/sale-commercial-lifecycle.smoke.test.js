@@ -710,6 +710,28 @@ async function main() {
             ar: await q('SELECT total_amount, paid_amount, balance FROM payment_records WHERE id=?', [ar.id]),
           })
           const before = await shipmentFacts()
+          // 本批没有财务折让。首批真实净额 90，不能把有差额的应收当成可直接覆盖的缓存。
+          assert.equal(Number(ar.total_amount), 90)
+          for (const fault of ['原净额', '余额', '负实收', '缺应收']) {
+            if (fault === '原净额') await q('UPDATE payment_records SET total_amount=90.01,balance=90.01 WHERE id=?', [ar.id])
+            if (fault === '余额') await q('UPDATE payment_records SET balance=89.99 WHERE id=?', [ar.id])
+            if (fault === '负实收') await q('UPDATE payment_records SET paid_amount=-0.01,balance=90.01 WHERE id=?', [ar.id])
+            if (fault === '缺应收') await q('UPDATE payment_records SET order_id=NULL WHERE id=?', [ar.id])
+            try {
+              const prior = await shipmentFacts()
+              const conflict = await send().then(() => null, error => error)
+              const afterFault = await shipmentFacts()
+              console.log('套单第二批出库前核账', fault, conflict?.status || 200, '应收', Number(afterFault.ar[0].total_amount))
+              assert.equal(conflict?.status, 409, conflict?.message)
+              assert.equal(conflict.code, 'SALE_COMMERCIAL_SOURCE_INVALID')
+              assert.deepEqual(afterFault, prior)
+              assert.equal((await q('SELECT id FROM payment_records WHERE type=2 AND order_id=?', [crossed.id])).length,
+                fault === '缺应收' ? 0 : 1)
+            } finally {
+              await q('UPDATE payment_records SET order_id=?,total_amount=90,paid_amount=0,balance=90 WHERE id=?', [crossed.id, ar.id])
+            }
+          }
+          assert.deepEqual(await shipmentFacts(), before)
           const collision = await interleave(
             /SELECT DISTINCT rsi\.statement_id\s+FROM reconciliation_statement_items rsi/i,
             () => send().then(() => null, error => error),

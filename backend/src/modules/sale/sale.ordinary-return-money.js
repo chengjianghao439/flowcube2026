@@ -8,6 +8,7 @@ const { moneyUnits, moneyText } = require('../../utils/decimalMoney')
 
 const CASH_POLICY='cash-cents-v1'
 const cash=require('../../utils/cashMoney')
+const { hasValidNetBalance } = require('../payments/payment-balances')
 function cashBasis(basis){
   const gross=cash.storedCashCents(basis.gross_basis,'原销售合计'),discount=cash.storedCashCents(basis.discount_basis,'原整单折扣'),net=cash.storedCashCents(basis.net_basis,'原净成交额')
   if(gross<0n||discount<0n||discount>gross||net!==gross-discount)review('原分位净成交预算不闭合')
@@ -428,7 +429,7 @@ function assertReceivableRow(basis,row,adjusted=0n){
   if (expected < 0n) review('生效调整金额超出已发净应收')
   if(!row){if(expected!==0n)review('缺少原已发正额应收');return}
   const total=cash.storedCashCents(row.total_amount,'原应收总额'),paid=cash.storedCashCents(row.paid_amount,'原已收金额'),balance=cash.storedCashCents(row.balance,'原应收余额')
-  if(total!==expected||balance!==(total>paid?total-paid:0n))review('原应收量额与已发及已退实际分位事实不一致')
+  if (total !== expected || !hasValidNetBalance(total, paid, balance)) review('原应收量额与已发及已退实际分位事实不一致')
 }
 async function assertCurrentReceivable(conn,basis){
   const [[row]]=await conn.query('SELECT id,party_id,total_amount,paid_amount,balance FROM payment_records WHERE type=2 AND order_id=? FOR SHARE',[basis.orderId])

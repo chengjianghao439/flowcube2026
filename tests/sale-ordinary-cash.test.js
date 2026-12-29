@@ -44,6 +44,9 @@ test('已发净额按已退与生效折让逐分核对，折让不能抵掉旧�
   b.previous = { financial: 1000n }
   const record = { total_amount: '79.70', paid_amount: 20, balance: '59.70' }
   m.assertReceivableRow(b, record, 30n)
+  m.assertReceivableRow(b, { ...record, paid_amount: 80, balance: 0 }, 30n)
+  assert.throws(() => m.assertReceivableRow(b, { ...record, paid_amount: -0.01, balance: 79.71 }, 30n),
+    { code: m.REVIEW })
   for (const invalid of [{ total_amount: 79.71, balance: 59.71 }, { balance: 59.69 }, { total_amount: 80, balance: 60 }]) {
     assert.throws(() => m.assertReceivableRow(b, { ...record, ...invalid }, 30n), { code: m.REVIEW })
   }

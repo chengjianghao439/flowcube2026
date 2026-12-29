@@ -108,3 +108,36 @@ test('套单关闭余量，已发折扣写回按分的实际投影', async () =>
   await service(conn,{id:1,commercial_revision:1,total_amount:300,discount_amount:10,cash_policy:'cash-cents-v1'})
   assert.equal(Number(discount),3.33)
 })
+
+test('套单复核本次实发前的应收，支持零额首发、末批尾分、合法溢收及关余量', async () => {
+  const service = load('sale/sale.commercial-money.js', {})
+  const batches = [
+    { id: 1, task_id: 10, confirmed_gross: '0.01' },
+    { id: 2, task_id: 11, confirmed_gross: '0.01' },
+    { id: 3, task_id: 11, confirmed_gross: '0.01' },
+  ].map(d => ({ ...d, order_gross_basis: '0.03', discount_basis: '0.01', basis_origin: 'real_confirmation' }))
+  let shipped = batches
+  const conn = { query: async (sql, params) => {
+    assert.equal(params[0], 5)
+    if (sql.includes('FROM sale_dispatch_groups')) return [shipped]
+    if (sql.includes('FROM sale_commercial_refund_receipts')) return [[]]
+    throw new Error(sql)
+  } }
+  const previous = await service.orderMoney(conn, 5, 11)
+  const full = await service.orderMoney(conn, 5)
+  assert.deepEqual([previous.previousReceivable, previous.netEarned, full.previousReceivable], [0.01, 0.02, 0.02])
+  const record = { total_amount: 0.01, paid_amount: 0.02, balance: 0 }
+  service.assertReceivableRow(previous, record)
+  service.assertReceivableRow(full, record, 1n)
+  for (const bad of [null, { ...record, total_amount: 0.02 }, { ...record, balance: 0.01 },
+    { ...record, paid_amount: -0.01, balance: 0.02 }]) {
+    assert.throws(() => service.assertReceivableRow(previous, bad), { code: 'SALE_COMMERCIAL_SOURCE_INVALID' })
+  }
+  assert.throws(() => service.assertReceivableRow(previous, record, 1n), { code: 'PAYMENT_ADJUSTMENT_REVIEW_REQUIRED' })
+  assert.throws(() => service.assertReceivableRow(previous, { ...record, paid_amount: '0.0010' }),
+    { code: 'CASH_LEGACY_PRECISION_REVIEW_REQUIRED' })
+  shipped = batches.slice(0, 1)
+  const first = await service.orderMoney(conn, 5, 10)
+  assert.equal(first.previousReceivable, 0)
+  service.assertReceivableRow(first, null)
+})

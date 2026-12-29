@@ -5,7 +5,7 @@ const { cashNumber, storedCashCents } = require('../../utils/cashMoney')
 const { lockStatusRow, compareAndSetStatus } = require('../../utils/statusTransition')
 const { assertStatusAction } = require('../../constants/documentStatusRules')
 const { buildDueDateSql, normalizeSettlementType } = require('../../constants/settlementType')
-const { activeAdjustmentCents, netAfterAdjustments, adjustmentReview } = require('../payments/record-adjustments')
+const { activeAdjustmentCents, netAfterAdjustments } = require('../payments/record-adjustments')
 const { appendSaleEvent } = require('./sale.events')
 const commercialMoney = require('./sale.commercial-money')
 const ordinaryReturnMoney = require('./sale.ordinary-return-money')
@@ -54,14 +54,8 @@ async function recomputeSaleReceivable(conn, saleOrderId, ordinaryReturnContext 
   // 两类销售各用已冻结的成交依据和实际退货凭据，对应已发的折扣已包含在净额中。
   let sourceCents
   if (isKit) {
-    const money = await commercialMoney.orderMoney(conn, saleOrderId, adjusted > 0n ? taskId : null)
-    if (currentAR) {
-      const total = storedCashCents(currentAR.total_amount, '原套单应收总额')
-      const paid = storedCashCents(currentAR.paid_amount, '原套单应收已收金额')
-      const balance = storedCashCents(currentAR.balance, '原套单应收余额')
-      if (adjusted > 0n && (total + adjusted !== storedCashCents(money.previousReceivable)
-          || balance !== (total > paid ? total - paid : 0n))) throw adjustmentReview()
-    }
+    const money = await commercialMoney.orderMoney(conn, saleOrderId, taskId)
+    commercialMoney.assertReceivableRow(money, currentAR, adjusted)
     sourceCents = storedCashCents(money.netEarned) - storedCashCents(money.returnedFinancial)
   } else {
     ordinaryReturnMoney.assertReceivableRow(ordinaryReturnContext, currentAR, adjusted)
