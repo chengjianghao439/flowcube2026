@@ -12,7 +12,7 @@ import type { PdaScanOutcome } from '@/components/pda/PdaScanner'
 import PdaHeader, { PdaRefreshButton } from '@/components/pda/PdaHeader'
 import PdaFlash from '@/components/pda/PdaFlash'
 import PdaSegmentedControl from '@/components/pda/PdaSegmentedControl'
-import { PdaEmptyCard, PdaLoading, PdaQueryError } from '@/components/pda/PdaEmptyState'
+import { PdaEmptyCard, PdaLoading } from '@/components/pda/PdaEmptyState'
 import { SoftStatusLabel } from '@/components/shared/StatusBadge'
 import { getTaskByIdApi, packDoneApi } from '@/api/warehouse-tasks'
 import { WT_STATUS } from '@/constants/warehouseTaskStatus'
@@ -719,7 +719,9 @@ export default function PdaPackPage() {
     .map(p => Number(p.printStatus!.jobId))
   const hasNonEmptyOpenBox = activeBoxes.some(p => p.status === 1 && p.items.length > 0)
   const hasEmptyDoneBox = doneBoxesList.some(p => p.items.length === 0)
-  const allBoxesDone = !pkgError && !pkgLoading && doneBoxes > 0 && !hasNonEmptyOpenBox && !hasEmptyDoneBox && progress.remainingTotalQty === 0
+  const boxesLoaded = !pkgError && !pkgLoading
+  const doneTabLabel = totalBoxes > 0 ? `已装箱 ${doneBoxes}/${totalBoxes} 箱` : '已装箱 0 箱'
+  const allBoxesDone = boxesLoaded && doneBoxes > 0 && !hasNonEmptyOpenBox && !hasEmptyDoneBox && progress.remainingTotalQty === 0
   const canEditBoxes = canPack && taskDetail.status === WT_STATUS.PACKING && !anySubmitBlocked && !onlineBlocked
   const removingItemId = removeAction.phase === 'submitting' ? Number(removeAction.pendingRecord?.metadata?.itemId ?? 0) || null : null
   if (allDone) {
@@ -759,12 +761,7 @@ export default function PdaPackPage() {
         subtitle={taskDetail.customerName}
         onBack={goSelectTask}
         right={(
-          <div className="flex items-center gap-1.5">
-            <span className="text-xs font-medium tabular-nums text-muted-foreground">
-              {pkgError ? '箱子暂不可读取' : `${doneBoxes}/${totalBoxes} 箱`}
-            </span>
-            <PdaRefreshButton loading={pkgFetching} onRefresh={() => Promise.all([refetchTask(), refetchPackages()])} />
-          </div>
+          <PdaRefreshButton loading={pkgFetching} onRefresh={() => Promise.all([refetchTask(), refetchPackages()])} />
         )}
       />
 
@@ -781,8 +778,8 @@ export default function PdaPackPage() {
           }}
           ariaLabel="打包工作模式"
           options={[
-            { value: 'pack', label: progress.unpackedRows.length > 0 ? `装箱 (${progress.unpackedRows.length})` : '装箱' },
-            { value: 'done', label: `已装箱 (${doneBoxes})` },
+            { value: 'pack', label: boxesLoaded && progress.unpackedRows.length > 0 ? `待装 ${progress.unpackedRows.length} 项` : '装箱' },
+            { value: 'done', label: boxesLoaded ? doneTabLabel : '已装箱' },
           ]}
         />
       </div>
@@ -822,7 +819,15 @@ export default function PdaPackPage() {
           )}
 
           {pkgLoading && <PdaLoading className="h-24" />}
-          {pkgError && <PdaQueryError onRetry={() => { void refetchPackages() }} />}
+          {pkgError && (
+            <PdaEmptyCard
+              dashed={false}
+              title="加载失败"
+              description="箱子暂不可读取，请检查网络后重试"
+              actionText="重试"
+              onAction={() => { void refetchPackages() }}
+            />
+          )}
 
           {!pkgLoading && !pkgError && activeTab === 'pack' && (
             <>

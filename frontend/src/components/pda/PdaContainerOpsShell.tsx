@@ -44,7 +44,6 @@ interface WorkState { hasInput: boolean; pending: boolean }
 interface ActionChoice {
   action: Action
   label: string
-  flow: string
   hint: string
   icon: LucideIcon
   iconTone: string
@@ -54,16 +53,14 @@ const WHOLE_CASE_CHOICES: readonly ActionChoice[] = [
   {
     action: 'cases',
     label: '整件拆成多小箱',
-    flow: '大箱 I → 多小箱 I',
-    hint: '把 1 个大箱拆成多个中/小箱（余量同步出新码），原旧条码失效，打印后逐码扫码确认',
+    hint: '大箱拆成小箱，余量另出新码',
     icon: Scissors,
     iconTone: 'bg-primary/10 text-primary',
   },
   {
     action: 'merge',
     label: '多箱合并整件',
-    flow: '多箱 I → 1 整件 I',
-    hint: '把同商品、同仓的多个整件零箱合并成 1 个新整件，原旧条码失效，打印后扫码确认',
+    hint: '仅限同仓、同商品的整件条码',
     icon: Layers,
     iconTone: 'bg-primary/10 text-primary',
   },
@@ -73,24 +70,21 @@ const LOOSE_BOX_CHOICES: readonly ActionChoice[] = [
   {
     action: 'fill',
     label: '整件放入盒',
-    flow: '整件 I → 散件盒 B',
-    hint: '把整件货品全部倒入已有散件盒，原旧整件条码失效供日常拆零取货',
+    hint: '全部放入已有盒，原整件码失效',
     icon: PackagePlus,
     iconTone: 'bg-info/10 text-info-ink',
   },
   {
     action: 'repack',
     label: '盒还原整件',
-    flow: '散件盒 B → 整件 I',
-    hint: '从散件盒按箱取出数量生成新整件条码，打印后逐码扫码确认回货架',
+    hint: '按箱取出，打印新码后复扫',
     icon: PackageCheck,
     iconTone: 'bg-success/10 text-success-ink',
   },
   {
     action: 'split',
     label: '整件拆出散件盒',
-    flow: '整件 I → 新散件盒 B',
-    hint: '从整件拆出部分装入新散件盒、余量出新整件码，原旧条码失效，打印后扫码确认',
+    hint: '部分装入新盒，余量重新打标，旧码失效',
     icon: PackageOpen,
     iconTone: 'bg-warning/10 text-warning-ink',
   },
@@ -100,8 +94,8 @@ export default function PdaContainerOpsShell({ scope }: { scope: ContainerOpsSco
   const isWholeCase = scope === 'whole-case'
   const pageTitle = isWholeCase ? '整件拆合' : '散件盒'
   const pageSubtitle = isWholeCase
-    ? '整件库存条码（I 码）拆箱与合并，原旧条码失效、新码打印后扫码确认生效'
-    : '配合可复用散件盒（B 码）装入零散货品、拆出散件盒或还原回整件货架'
+    ? '拆合后旧码失效，新码须打印并逐一扫码确认。'
+    : '先分清已有盒和新盒。新码须打印并扫码确认。'
   const choices = isWholeCase ? WHOLE_CASE_CHOICES : LOOSE_BOX_CHOICES
 
   const navigate = useNavigate()
@@ -416,13 +410,9 @@ export default function PdaContainerOpsShell({ scope }: { scope: ContainerOpsSco
                         <div className="flex items-center justify-between gap-2">
                           <span className="text-sm font-semibold text-foreground">{c.label}</span>
                           <span className="inline-flex shrink-0 items-center gap-0.5 text-xs font-semibold text-primary">
-                            <span>进入</span>
                             <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
                           </span>
                         </div>
-                        <span className="inline-block rounded-md bg-muted/70 px-2 py-0.5 font-mono text-xs font-medium text-muted-foreground">
-                          {c.flow}
-                        </span>
                         <p className="text-xs leading-5 text-muted-foreground">{c.hint}</p>
                         {hasWork && (
                           <p className="text-xs font-semibold text-warning-ink">原输入已保留 · 点此继续</p>

@@ -189,7 +189,7 @@ function ReceiveEditor({
   onBatchBoxes: (count: number, perBox: string) => void
   onRemoveBox: (index: number) => void
 }) {
-  const [batchOpen, setBatchOpen] = useState(() => Boolean(product.boxRate && product.boxRate > 1))
+  const [batchOpen, setBatchOpen] = useState(false)
   const [batchCount, setBatchCount] = useState('')
   const [batchPerBox, setBatchPerBox] = useState(() => boxFill(product))
   const batchCheck = validateBatchSplitInput(batchCount, batchPerBox, {
@@ -207,9 +207,9 @@ function ReceiveEditor({
   const isSingleFull = boxes.length === 1 && parsedBoxes.length === 1 && totalQty === product.remainingQty
 
   return (
-    <PdaCard className="space-y-3.5">
+    <PdaCard padding="sm" className="space-y-2">
       {/* 当前商品身份 + 剩余待收 */}
-      <div className="border-b border-border/60 pb-3">
+      <div className="border-b border-border/60 pb-2">
         <div className="flex items-start justify-between gap-3">
           <div className="min-w-0 flex-1">
             <PdaProductIdentity code={product.productCode} name={product.productName} view="detail" />
@@ -230,10 +230,10 @@ function ReceiveEditor({
         </div>
 
         {product.boxRate && product.boxRate > 1 && (
-          <div className="mt-2.5 flex items-start gap-2 rounded-xl bg-primary/5 px-3 py-2 text-xs text-info-ink">
+          <div className="mt-1 flex items-start gap-1.5 text-xs text-info-ink">
             <Package className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
             <span className="leading-relaxed">
-              1 {product.boxUnit} = {product.boxRate} {product.unit}，每箱已预填 {product.boxRate}，实收不足可直接修改本箱件数
+              1 {product.boxUnit} = {product.boxRate} {product.unit}，按实收修改
             </span>
           </div>
         )}
@@ -410,7 +410,7 @@ function ReceiveEditor({
             <strong className="font-semibold text-foreground">
               {totalQty}{product.unit ? ` ${product.unit}` : ''}
             </strong>
-            {product.boxRate && product.boxRate > 1 && totalQty > 0 && (
+            {product.boxRate && product.boxRate > 1 && totalQty > 0 && totalQty !== parsedBoxes.length * product.boxRate && (
               <span className="ml-1 font-normal text-muted-foreground">
                 （{totalQty % product.boxRate === 0 ? `${totalQty / product.boxRate} ${product.boxUnit}` : `≈${(totalQty / product.boxRate).toFixed(2)} ${product.boxUnit}`}）
               </span>
@@ -495,6 +495,7 @@ function ReceiveRunner({
   // DUPLICATE_SCAN_CONFIRM_REQUIRED，这里进入待确认状态，再点一次带 confirmDuplicate 放行。
   const [duplicateArmed, setDuplicateArmed] = useState<{ productId: number; qty: number } | null>(null)
   const [clearConfirmOpen, setClearConfirmOpen] = useState(false)
+  const [choosingProduct, setChoosingProduct] = useState(false)
   const [summaryOpen, setSummaryOpen] = useState(() => products.length === 0)
   const [putawayWarnOpen, setPutawayWarnOpen] = useState(false)
   const [printedJobIds, setPrintedJobIds] = useState<Set<number>>(() => new Set())
@@ -578,6 +579,7 @@ function ReceiveRunner({
 
   function selectProduct(productId: number | null, opts?: { blankBoxes?: boolean }) {
     setDuplicateArmed(null)
+    setChoosingProduct(false)
     setSelectedProductId(productId)
     const nextProduct = selectableProducts.find(x => x.productId === productId) ?? null
     resetBoxes(1, opts?.blankBoxes ? '' : boxFill(nextProduct))
@@ -670,32 +672,11 @@ function ReceiveRunner({
         backLabel="← 收货订单"
         onBack={() => navigate('/pda/inbound')}
         progress={totalOrdered > 0 ? { current: totalReceived, total: totalOrdered, label: '整单收货进度' } : undefined}
-        right={(
-          <div className="flex items-center gap-1.5">
-            {waitingCount > 0 && (
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                className="min-h-11 whitespace-nowrap px-2.5"
-                onClick={() => {
-                  if (canPutaway && unprintedJobIds.length > 0) {
-                    setPutawayWarnOpen(true)
-                  } else {
-                    navigate(`/pda/putaway/${task.id}`)
-                  }
-                }}
-              >
-                {canPutaway ? '去上架' : '上架进度'} ({waitingCount})
-              </Button>
-            )}
-            <PdaRefreshButton loading={refreshing} onRefresh={onRetry} />
-          </div>
-        )}
+        right={<PdaRefreshButton loading={refreshing} onRefresh={onRetry} />}
       />
       <PdaFlash flash={flash} />
 
-      <div ref={panelRef} className="mx-auto min-h-0 w-full max-w-md flex-1 overflow-y-auto scroll-py-3 px-4 py-3.5 space-y-3.5">
+      <div ref={panelRef} className="mx-auto min-h-0 w-full max-w-md flex-1 overflow-y-auto scroll-py-3 px-4 py-2 space-y-2">
         {readError && <PdaQueryError onRetry={onRetry} />}
         {pendingPrintJobIds.length > 0 && (
           <PdaCard className="border-success/35 bg-success/10 space-y-2.5">
@@ -753,37 +734,54 @@ function ReceiveRunner({
 
         {/* 紧凑单据摘要条 */}
         <PdaCard padding="sm" className="p-0 overflow-hidden">
-          <button
-            type="button"
-            aria-expanded={summaryOpen}
-            onClick={() => setSummaryOpen(o => !o)}
-            className="flex min-h-11 w-full items-center justify-between gap-2 px-3.5 py-2 text-left transition-colors motion-reduce:transition-none hover:bg-muted/30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-          >
-            <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-1 text-xs">
-              <span className="inline-flex min-w-0 items-center gap-1 font-medium text-foreground [overflow-wrap:anywhere]">
-                <Warehouse className="h-3.5 w-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
-                <span>{task.warehouseName ?? '—'}</span>
+          <div className="flex items-stretch">
+            <button
+              type="button"
+              aria-expanded={summaryOpen}
+              onClick={() => setSummaryOpen(o => !o)}
+              className="flex min-h-11 min-w-0 flex-wrap items-center justify-between gap-1 px-2 py-1 text-left transition-colors motion-reduce:transition-none hover:bg-muted/30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+            >
+              <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-xs">
+                <span className="inline-flex min-w-0 items-center gap-1 font-medium text-foreground [overflow-wrap:anywhere]">
+                  <Warehouse className="h-3.5 w-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+                  <span>{task.warehouseName ?? '—'}</span>
+                </span>
+                <SoftStatusLabel
+                  label={task.receiptStatus?.label ?? task.statusName}
+                  tone={RECEIPT_TONE[task.status] ?? 'draft'}
+                />
+              </div>
+              <span className="inline-flex shrink-0 items-center gap-1 text-xs text-muted-foreground tabular-nums">
+                {(task.printSummary?.awaitingPrint ?? 0) > 0 && (
+                  <>
+                    <span className="font-semibold text-warning-ink">待打 {task.printSummary?.awaitingPrint}</span>
+                    <span>·</span>
+                  </>
+                )}
+                <span>打印 {task.printSummary?.success ?? 0}</span>
+                {summaryOpen
+                  ? <ChevronUp className="ml-0.5 h-3.5 w-3.5" aria-hidden="true" />
+                  : <ChevronDown className="ml-0.5 h-3.5 w-3.5" aria-hidden="true" />}
               </span>
-              <SoftStatusLabel
-                label={task.receiptStatus?.label ?? task.statusName}
-                tone={RECEIPT_TONE[task.status] ?? 'draft'}
-              />
-            </div>
-            <span className="inline-flex shrink-0 items-center gap-1 text-xs text-muted-foreground tabular-nums">
-              {(task.printSummary?.awaitingPrint ?? 0) > 0 && (
-                <>
-                  <span className="font-semibold text-warning-ink">待打 {task.printSummary?.awaitingPrint}</span>
-                  <span>·</span>
-                </>
-              )}
-              <span>打印 {task.printSummary?.success ?? 0}</span>
-              <span>·</span>
-              <span>待上架 {waitingCount}</span>
-              {summaryOpen
-                ? <ChevronUp className="ml-0.5 h-3.5 w-3.5" aria-hidden="true" />
-                : <ChevronDown className="ml-0.5 h-3.5 w-3.5" aria-hidden="true" />}
-            </span>
-          </button>
+            </button>
+            {waitingCount > 0 && (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="min-h-11 shrink-0 border-0 border-l border-border rounded-none px-2 text-xs text-primary"
+                onClick={() => {
+                  if (canPutaway && unprintedJobIds.length > 0) {
+                    setPutawayWarnOpen(true)
+                  } else {
+                    navigate(`/pda/putaway/${task.id}`)
+                  }
+                }}
+              >
+                {canPutaway ? '去上架' : '上架进度'} · {waitingCount} 箱
+              </Button>
+            )}
+          </div>
           {summaryOpen && (
             <div className="border-t border-border/60 px-3.5 pb-3 pt-2.5 space-y-2.5">
               <div className="grid grid-cols-3 divide-x divide-border/60 py-1 text-center tabular-nums">
@@ -809,14 +807,31 @@ function ReceiveRunner({
         </PdaCard>
 
         {/* 只有一个商品时，录入卡已包含商品、应收、已收和采购单。 */}
-        {(!canReceive || !activeProduct || products.length > 1) && (
+        {canReceive && activeProduct && products.length > 1 && (
+          <button
+            type="button"
+            disabled={submitting}
+            aria-expanded={choosingProduct}
+            className="flex min-h-11 w-full items-center justify-between gap-2 rounded-lg px-1 text-xs text-muted-foreground focus-visible:ring-2 focus-visible:ring-ring"
+            onClick={() => setChoosingProduct(open => !open)}
+          >
+            待收商品 {selectableProducts.length} / {products.length} 种
+            <span className="inline-flex items-center gap-1 font-semibold text-primary">
+              {choosingProduct ? '收起列表' : '换商品'}
+              {choosingProduct ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
+            </span>
+          </button>
+        )}
+        {(!canReceive || !activeProduct || (products.length > 1 && choosingProduct)) && (
           <div className="space-y-1.5">
-            <div className="flex items-center justify-between px-1">
-              <p className="text-xs font-semibold text-muted-foreground">待收商品</p>
-              <span className="text-xs tabular-nums text-muted-foreground">
-                {selectableProducts.length} / {products.length} 种待收
-              </span>
-            </div>
+            {(!canReceive || !activeProduct) && (
+              <div className="flex items-center justify-between px-1">
+                <p className="text-xs font-semibold text-muted-foreground">待收商品</p>
+                <span className="text-xs tabular-nums text-muted-foreground">
+                  {selectableProducts.length} / {products.length} 种待收
+                </span>
+              </div>
+            )}
             <div className="overflow-hidden rounded-2xl border border-border bg-card divide-y divide-border/60">
               {products.map(product => (
                 <ProductRow
@@ -828,7 +843,8 @@ function ReceiveRunner({
                       warn(`${product.productName} 已完成收货`)
                       return
                     }
-                    selectProduct(product.productId)
+                    if (product.productId === selectedProductId) setChoosingProduct(false)
+                    else selectProduct(product.productId)
                   }}
                 />
               ))}
@@ -879,8 +895,7 @@ function ReceiveRunner({
         <PdaBottomBar>
           <div className="flex items-center justify-between gap-2 text-xs tabular-nums">
             <span className="text-muted-foreground">
-              将生成 <strong className="font-semibold text-foreground">{liveParsedBoxes.length}</strong> 张标签 · 共{' '}
-              <strong className="font-semibold text-foreground">{liveTotalQty}{activeProduct.unit ? ` ${activeProduct.unit}` : ''}</strong>
+              将生成 <strong className="font-semibold text-foreground">{liveParsedBoxes.length}</strong> 张标签
             </span>
             {liveOverReceived ? (
               <span className="font-semibold text-destructive-ink">

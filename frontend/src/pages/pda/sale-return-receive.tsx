@@ -556,8 +556,8 @@ function SaleReturnReceive({ taskId }: { taskId: number }) {
             {canExecuteReturn && (
               <p className="text-xs text-muted-foreground">
                 {taskPhase === 'check'
-                  ? '点选或扫码选择待质检商品，按合格品分箱录入并打印最终上架标签。'
-                  : '点选或扫码选择商品登记实收数量。收完后在「退货质检」环节分箱打标。'}
+                  ? '点选或扫码选择待质检商品，合格品分箱打标。'
+                  : '点选或扫码登记实收，质检时分箱打标。'}
               </p>
             )}
             {productList.map(p => {
@@ -571,19 +571,13 @@ function SaleReturnReceive({ taskId }: { taskId: number }) {
                 <PdaCard
                   key={p.productId}
                   className="w-full"
-                  active={!done}
+                  padding="sm"
                   done={done}
                   onClick={locked || done ? undefined : () => selectProduct(p.productId)}
                 >
                   <div className="flex items-start justify-between gap-2.5">
                     <div className="flex min-w-0 flex-1 items-start gap-2 text-left">
-                      <span className="mt-0.5 shrink-0" aria-hidden="true">
-                        {done ? (
-                          <CheckCircle2 className="h-4 w-4 text-success-ink" />
-                        ) : (
-                          <span className="mt-1 block h-2.5 w-2.5 rounded-full bg-primary" />
-                        )}
-                      </span>
+                      {done && <CheckCircle2 aria-hidden="true" className="mt-0.5 h-4 w-4 shrink-0 text-success-ink" />}
                       <div className="min-w-0 flex-1">
                         <PdaProductIdentity code={p.productCode} name={p.productName} view="overview" />
                       </div>
@@ -603,7 +597,7 @@ function SaleReturnReceive({ taskId }: { taskId: number }) {
                       </p>
                     </div>
                   </div>
-                  {!done && (
+                  {!done && doneTotal > 0 && (
                     <div className="mt-2.5 h-1.5 bg-muted rounded-full overflow-hidden">
                       <div
                         className={`h-full rounded-full transition-all motion-reduce:transition-none ${pct >= 100 ? 'bg-success' : 'bg-primary'}`}

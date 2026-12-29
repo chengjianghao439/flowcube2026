@@ -172,7 +172,7 @@ export default function PdaTaskListCard({
             type="button"
             disabled={secondaryAction.disabled || disabled}
             onClick={secondaryAction.onClick}
-            className="flex min-h-9 w-full items-center justify-center text-xs font-semibold text-primary transition-opacity hover:opacity-80 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            className="flex min-h-11 w-full items-center justify-center text-xs font-semibold text-primary transition-opacity hover:opacity-80 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           >
             {secondaryAction.label}
           </button>

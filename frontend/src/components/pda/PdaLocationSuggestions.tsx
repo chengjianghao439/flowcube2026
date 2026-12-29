@@ -105,10 +105,10 @@ export default function PdaLocationSuggestions({
       {summaries.map((loc) => (
         <div
           key={loc.locationCode ?? '__NO_LOCATION__'}
-          className={`rounded-xl border px-3 py-2.5 space-y-1.5 text-xs tabular-nums ${
+          className={`rounded-lg px-2 py-1.5 space-y-1 text-xs tabular-nums ${
             loc.recommended
-              ? 'border-primary/35 bg-primary/5'
-              : 'border-border bg-muted/25'
+              ? 'bg-primary/5'
+              : 'bg-muted/40'
           }`}
         >
           {/* 1. 取货位置 */}

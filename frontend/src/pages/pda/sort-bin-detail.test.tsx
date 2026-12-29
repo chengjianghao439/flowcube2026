@@ -264,3 +264,11 @@ test('旧格有占用时仍可查看原单与进度', async () => {
   expect(host.textContent).toContain(BIN_DETAIL.task!.taskNo)
   expect(host.textContent).toContain('待入格 1')
 })
+
+test('分拣格汇总按实际单位展示，页签明确商品种数和记录笔数', async () => {
+  await mount('/pda/sort/bin/1')
+  expect(host.textContent).toContain('未取货 1 种')
+  expect(host.textContent).toContain('待入格 1 笔')
+  expect(host.textContent).toContain('已入格 1 笔')
+  expect(host.textContent).toContain('10 盒 + 10 包')
+})

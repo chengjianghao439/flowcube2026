@@ -80,7 +80,6 @@ export function TaskSelectStep({ onSelect }: { onSelect: (t: WarehouseTask) => v
                     code={task.taskNo}
                     badges={
                       <>
-                        <SoftStatusLabel label="待打包" tone="active" className="shrink-0" />
                         {task.priority === 1 && (
                           <SoftStatusLabel label="加急" tone={WT_PRIORITY_TONE[task.priority] ?? 'danger'} className="shrink-0" />
                         )}
@@ -189,13 +188,14 @@ export function PackedInBoxCard({
           </span>
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-1.5">
-              <span className="text-xs font-semibold text-foreground">已装明细</span>
               <span className="font-mono text-xs font-bold text-primary [overflow-wrap:anywhere]">
                 第 {boxIndex} 箱 · {pkg.barcode}
               </span>
             </div>
             <p className="text-xs tabular-nums text-muted-foreground">
-              已装 {pkg.items.length} 条 · 共 {formatQty(totalQty)}
+              {pkg.items.length > 0
+                ? `已装 ${pkg.items.length} 条 · 共 ${formatQty(totalQty)}`
+                : canEdit ? '待扫码装入' : '本箱暂无商品'}
             </p>
           </div>
         </div>
@@ -212,15 +212,17 @@ export function PackedInBoxCard({
           </Button>
         )}
       </div>
-      <div className="px-3.5 py-3">
-        <BoxItemRows
-          items={pkg.items}
-          emptyText={canEdit ? '扫描下方条码装入本箱' : '本箱暂无商品'}
-          canEdit={canEdit}
-          removingItemId={removingItemId}
-          onRemoveItem={onRemoveItem}
-        />
-      </div>
+      {pkg.items.length > 0 && (
+        <div className="px-3.5 py-3">
+          <BoxItemRows
+            items={pkg.items}
+            emptyText={canEdit ? '扫描下方条码装入本箱' : '本箱暂无商品'}
+            canEdit={canEdit}
+            removingItemId={removingItemId}
+            onRemoveItem={onRemoveItem}
+          />
+        </div>
+      )}
     </section>
   )
 }
@@ -236,12 +238,8 @@ export function PackSkuProgressCard({
   return (
     <section aria-label="待装商品进度" className="overflow-hidden rounded-2xl border border-border bg-card">
       <div className="flex items-center justify-between gap-2 border-b border-border/70 px-3.5 py-2.5">
-        <span className="text-xs font-semibold text-foreground">未装明细（待装商品进度）</span>
-        <span className={`rounded-md px-2 py-0.5 text-xs font-semibold tabular-nums ${
-          unpackedRows.length > 0 ? 'bg-warning/10 text-warning-ink' : 'bg-success/10 text-success-ink'
-        }`}>
-          {unpackedRows.length > 0 ? `还剩 ${unpackedRows.length} 种` : '已全部装入'}
-        </span>
+        <span className="text-xs font-semibold text-foreground">未装明细</span>
+        {unpackedRows.length === 0 && <span className="text-xs text-success-ink">已全部装入</span>}
       </div>
       <div className="px-3.5 py-3">
         {unpackedRows.length === 0 ? (

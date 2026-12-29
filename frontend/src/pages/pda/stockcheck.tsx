@@ -109,7 +109,7 @@ function CheckListCard({ c, canAct, onOpen }: { c: PendingScanCheck; canAct: boo
         </div>
       ) : undefined}
       progress={c.itemCount > 0 ? {
-        summary: `已盘 ${doneCount} / ${c.itemCount} 种${c.totalBookQty != null ? ` · 账面 ${formatQty(c.totalBookQty)}` : ''}`,
+        summary: `已盘 ${doneCount} / ${c.itemCount} 种`,
         trailing: awaitingApproval ? '待审批' : isApprovedForExec ? '已审批 · 待落账' : (allScanned ? '已扫完 · 待提交审批' : `待盘 ${c.pendingCount} 种`),
         trailingTone: isApprovedForExec || allScanned ? 'success' : 'warning',
         pct,
@@ -1316,9 +1316,7 @@ function CheckWorkForm({ checkId, query, canUpdateCheck, feedback, draft }: {
                   <span className="text-muted-foreground [overflow-wrap:anywhere]">· {specLine}</span>
                 )}
               </div>
-              <span className="shrink-0 font-medium tabular-nums text-muted-foreground">
-                条码 {scanned.length} / {activeItem.bookContainerCount}
-              </span>
+              {activeItem.bookContainerCount === 0 && <span className="text-muted-foreground">无账面条码</span>}
             </div>
             <div className="grid grid-cols-3 gap-2 text-center tabular-nums">
               <div className="rounded-xl bg-primary/10 px-2 py-2">
@@ -1956,7 +1954,9 @@ function CheckWorkForm({ checkId, query, canUpdateCheck, feedback, draft }: {
         )}
         </>
         )}
-        {[1, 4, 5].includes(detail.status) && cancelTask}
+        {[1, 4, 5].includes(detail.status) && cancelTask && (
+          <div className="mt-5 border-t border-border pt-3">{cancelTask}</div>
+        )}
       </div>
       {workMode === 'location' && allItems.length > 0 && canUpdateCheck && (
         <PdaBottomBar>

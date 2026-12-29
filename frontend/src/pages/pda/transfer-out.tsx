@@ -236,11 +236,11 @@ export default function PdaTransferOutPage() {
             const remaining = Math.max(0, roundQuantity(planned - deducted))
             const itemDone = planned > 0 && remaining <= 0
             return (
-              <PdaCard key={item.id} done={itemDone}>
+              <PdaCard key={item.id} done={itemDone} padding="sm">
                 <div className="flex items-start justify-between gap-3">
                   <div className="min-w-0 flex-1">
                     <PdaProductIdentity code={item.productCode} name={item.productName} view="detail" />
-                    <div className="mt-2 flex flex-wrap gap-x-3 gap-y-1 text-xs tabular-nums text-muted-foreground">
+                    <div className="mt-1 flex flex-wrap gap-x-3 gap-y-1 text-xs tabular-nums text-muted-foreground">
                       <span>计划 {formatQty(planned)}</span>
                       <span className={deducted > 0 ? 'font-medium text-success-ink' : ''}>
                         已出库 {formatQty(deducted)}

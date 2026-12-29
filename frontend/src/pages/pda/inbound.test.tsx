@@ -109,6 +109,7 @@ test('收到一半（有待上架容器但任务仍是收货中）仍给「继�
 
   expect(buttonByText('继续收货'), '不应被判定成已进入上架阶段').toBeTruthy()
   expect(buttonByText('扫码上架')).toBeTruthy()
+  expect(buttonByText('扫码上架').classList.contains('min-h-11')).toBe(true)
 
   await act(async () => { buttonByText('继续收货').click() })
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)) })
@@ -207,4 +208,19 @@ test('全量加载完后刷新首页失败，展示「刷新失败」而非「�
   expect(api.list).toHaveBeenCalledTimes(3)
   expect(host.textContent).toContain('IN-REFETCH-NEW')
   expect(host.textContent).not.toContain('刷新失败')
+})
+
+test.each([
+  [['米', '米'], '1 箱（10.5 米）'],
+  [['个', '米'], '1 箱'],
+  [['米'], '1 箱'],
+  [[], '1 箱'],
+] as const)('上架入口只在明细齐全且同单位时附上箱内数量 %j', async (units, label) => {
+  await mountPage({
+    ...TASK,
+    putawaySummary: { ...TASK.putawaySummary, waitingQty: 10.5 },
+    lineCount: 2,
+    items: units.map((unit, id) => ({ id, unit })),
+  })
+  expect(buttonByText('扫码上架').textContent).toBe(`扫码上架 · ${label} →`)
 })

@@ -218,7 +218,7 @@ export default function PdaRackBindingPage() {
           <PdaEmptyCard
             icon={<Link2 className="h-12 w-12 text-muted-foreground" />}
             title="先扫描货架码或库位码"
-            description="扫货架条码（H…）绑定到整组货架；扫库位条码（R…）或输入编码可细化到具体库位。之后连续扫商品条码或库存箱码即可完成绑定。"
+            description="货架码 H 绑定整组货架。库位码 R 或手输编码仅绑定该库位。"
           />
         ) : (
           <>

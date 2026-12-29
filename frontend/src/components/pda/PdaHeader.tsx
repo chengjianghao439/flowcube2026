@@ -21,7 +21,7 @@ interface PdaHeaderProps {
   /** 页面标题 */
   title: string
   /** 副标题（显示在标题下方） */
-  subtitle?: string
+  subtitle?: ReactNode
   /** 返回按钮文本，默认「← 返回」 */
   backLabel?: string
   /** 点击返回回调；不传则左侧留空 */

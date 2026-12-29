@@ -244,7 +244,7 @@ export default function PdaSaleReturnPutawayPage() {
       <PdaHeader
         title="退货上架"
         subtitle={task.taskNo}
-        progress={totals.qualified > 0 ? { current: totals.putaway, total: totals.qualified, label: '上架进度' } : undefined}
+        progress={totals.qualified > 0 ? { current: totals.putaway, total: totals.qualified, label: '已上架' } : undefined}
         onBack={() => nav('/pda/sale-return')}
         right={<PdaRefreshButton loading={isFetching} onRefresh={() => refetch()} />}
       />
@@ -266,11 +266,11 @@ export default function PdaSaleReturnPutawayPage() {
               </span>
             </div>
             <span className="shrink-0 font-medium tabular-nums text-muted-foreground">
-              已上架 {formatQty(totals.putaway)} · 待上架 {formatQty(totals.remaining)}
+              待上架 {formatQty(totals.remaining)}
             </span>
           </div>
-          <p className="tabular-nums text-muted-foreground">
-            应收 {formatQty(totals.expected)}
+          <p className="border-t border-border/60 pt-1.5 tabular-nums text-muted-foreground">
+            原单应收 {formatQty(totals.expected)}
             {totals.rejected > 0 && (
               <span className="ml-2 font-medium text-warning-ink">· 拒收 {formatQty(totals.rejected)}</span>
             )}

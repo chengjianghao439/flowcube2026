@@ -44,6 +44,8 @@ test('换绑取票未完成时显示已保存的新设备信息，不继续显�
   const user = userEvent.setup()
   try {
     await act(async () => root.render(<MemoryRouter><PdaBindPage /></MemoryRouter>))
+    expect(host.textContent).not.toContain('输入二维码内容')
+    await act(async () => { await user.click(getByRole(host, 'button', { name: '更换绑定' })) })
     await act(async () => { await user.click(getByRole(host, 'button', { name: '输入二维码内容' })) })
     const qr = getByLabelText<HTMLInputElement>(host, '输入二维码内容')
     expect(qr.type).toBe('password')

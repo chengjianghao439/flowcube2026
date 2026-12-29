@@ -343,26 +343,26 @@ export default function PdaWorkbench() {
 
   return (
     <div className="flex-1 bg-background">
-      <div className="border-b border-border bg-card px-4 pt-[max(1rem,env(safe-area-inset-top))] pb-4">
+      <div className="border-b border-border bg-card px-4 pt-[max(0.625rem,env(safe-area-inset-top))] pb-2">
         <div className="max-w-md mx-auto">
-          <div className="flex items-center">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             {/* 系统品牌（极序，产品门面恒为系统 Logo，不受公司 Logo 影响） */}
             <SystemBrand variant="lockup" boxClassName="h-7 w-7 rounded-lg" wordmarkClassName="h-4" />
+            {sessionReady && <PdaWarehousePicker />}
           </div>
           <div className="mt-1.5 flex items-center justify-between gap-2">
-            <h1 className="min-w-0 break-words text-xl font-semibold text-foreground">{greeting}，{visibleAccountIdentity(user ?? {}).name}</h1>
+            <h1 className="min-w-0 break-words text-base font-semibold text-foreground">{greeting}，{visibleAccountIdentity(user ?? {}).name}</h1>
             <span className={`shrink-0 rounded-md border px-2.5 py-0.5 text-xs font-semibold ${roleColor}`}>{roleLabel}</span>
           </div>
           <div className="mt-1 flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
-            <p className="text-sm text-muted-foreground tabular-nums">
+            <p className="text-xs text-muted-foreground tabular-nums">
               {formatDisplayDateTime(now)}
             </p>
-            {sessionReady && <PdaWarehousePicker />}
           </div>
         </div>
       </div>
 
-      <div className="max-w-md mx-auto px-4 pt-4 pb-[max(1.5rem,env(safe-area-inset-bottom))]">
+      <div className="max-w-md mx-auto px-4 pt-2.5 pb-[max(1.5rem,env(safe-area-inset-bottom))]">
         {sessionReady && hasSplitRecovery && <button type="button" className="mb-4 w-full rounded-xl border border-warning/30 bg-warning/10 p-3 text-left text-sm text-warning-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" onClick={() => navigate('/pda/split-recovery')}>拆分结果待确认 · 核对本人原请求</button>}
         {deviceBound && !permissionsMissing && hasWarehouseQualification && (can(PERMISSIONS.INVENTORY_CONTAINER_SPLIT) || can(PERMISSIONS.INVENTORY_VIEW)) && (todoCounts?.pendingConfirm ?? 0) > 0 && (
           <button
@@ -418,10 +418,7 @@ export default function PdaWorkbench() {
           ) : (
             <section aria-label="常用作业">
               <div className="mb-2 flex items-center justify-between gap-2">
-                <div className="min-w-0">
-                  <h2 className="text-xs font-semibold text-foreground">常用作业</h2>
-                  <p className="text-xs text-muted-foreground tabular-nums">{roleLabel} · 共 {allowedOps.length} 项可用</p>
-                </div>
+                <h2 className="text-sm font-semibold text-foreground">常用作业</h2>
                 <div className="flex shrink-0 items-center gap-1.5">
                   {editingPinned && customPinnedPaths !== null && (
                     <button
@@ -449,7 +446,7 @@ export default function PdaWorkbench() {
 
               {editingPinned && (
                 <p className="mb-2.5 rounded-xl border border-info/30 bg-info/10 px-3 py-2 text-xs text-info-ink">
-                  点击常用卡片可移出；点击下方 4 大业务类中的功能即可移入常用（按当前账号保存）。
+                  点常用作业移出，点下方分类里的作业添加。按账号自动保存。
                 </p>
               )}
 
@@ -469,7 +466,7 @@ export default function PdaWorkbench() {
                         type="button"
                         aria-label={editingPinned ? `从常用移出 ${op.label}` : undefined}
                         onClick={() => (editingPinned ? togglePin(op.path) : navigate(op.path))}
-                        className={`relative flex flex-col items-center justify-center gap-2 rounded-2xl border bg-card px-1.5 py-3.5 motion-safe:active:scale-95 transition-all motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+                        className={`relative flex flex-col items-center justify-center gap-1.5 rounded-xl border bg-card px-1.5 py-2.5 motion-safe:active:scale-95 transition-all motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
                           editingPinned ? 'border-primary/40 border-dashed' : 'border-border'
                         }`}
                       >
@@ -481,7 +478,7 @@ export default function PdaWorkbench() {
                             <Minus className="h-3 w-3" />
                           </span>
                         )}
-                        <span className={`relative flex h-11 w-11 items-center justify-center rounded-xl ${tone.iconBg}`}>
+                        <span className={`relative flex h-9 w-9 items-center justify-center rounded-xl ${tone.iconBg}`}>
                           <Icon className={`h-5 w-5 ${tone.iconColor}`} aria-hidden="true" />
                           {!editingPinned && count > 0 && (
                             <span className="absolute -right-1.5 -top-1.5 flex h-5 min-w-5 items-center justify-center rounded-md bg-destructive px-1 text-xs font-bold text-destructive-foreground tabular-nums">
@@ -522,21 +519,11 @@ export default function PdaWorkbench() {
                       <GroupIcon className={`h-4 w-4 ${groupTone.iconColor}`} aria-hidden="true" />
                     </span>
                     <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-1.5">
-                        <span className="text-sm font-semibold text-foreground">{meta.label}</span>
-                        <span className="rounded-md bg-muted px-1.5 py-0.5 text-xs font-medium text-muted-foreground tabular-nums">
-                          {entries.length}
-                        </span>
-                      </div>
-                      {!expanded && (
-                        <p className="mt-0.5 flex flex-wrap gap-x-3 text-xs text-muted-foreground">
-                          {entries.map(op => <span key={op.path} className="max-w-full">{op.label}</span>)}
-                        </p>
-                      )}
+                      <span className="text-sm font-semibold text-foreground">{meta.label}</span>
                     </div>
                     {todoTotal > 0 && (
-                      <span className="flex h-5 min-w-5 shrink-0 items-center justify-center rounded-md bg-destructive px-1.5 text-xs font-bold text-destructive-foreground tabular-nums">
-                        {todoTotal > 99 ? '99+' : todoTotal}
+                      <span className="shrink-0 rounded-md bg-primary/10 px-2 py-1 text-xs font-semibold text-info-ink tabular-nums">
+                        {todoTotal > 99 ? '99+' : todoTotal} 项待办
                       </span>
                     )}
                     {!editingPinned && (

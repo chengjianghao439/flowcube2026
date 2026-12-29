@@ -67,7 +67,7 @@ function TaskCard({ task, canExecute }: { task: ReturnTask; canExecute: boolean 
   return (
     <PdaTaskListCard
       code={task.taskNo}
-      badges={<SoftStatusLabel label={task.statusName} tone={STATUS_TONE[task.status] ?? 'draft'} className="shrink-0" />}
+      badges={(!canEnter || !canExecute || task.status === 2) && <SoftStatusLabel label={task.statusName} tone={STATUS_TONE[task.status] ?? 'draft'} className="shrink-0" />}
       actionLabel={canEnter ? (canExecute ? actionLabel : '查看进度 →') : undefined}
       title={task.partyName || task.returnNo}
       meta={[task.warehouseName, task.returnNo ? `退货单 ${task.returnNo}` : null].filter(Boolean).join(' · ')}
@@ -75,7 +75,7 @@ function TaskCard({ task, canExecute }: { task: ReturnTask; canExecute: boolean 
       progress={progress ? {
         summary: progress.summary,
         trailing: progress.trailing,
-        pct: progress.pct,
+        pct: progress.pct > 0 ? progress.pct : undefined,
       } : null}
       footerLeft={progress?.extra || (itemCount > 0 ? `${itemCount} 种商品` : '退货作业')}
       time={task.submittedAt || task.createdAt}

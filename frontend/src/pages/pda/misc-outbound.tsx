@@ -397,7 +397,6 @@ function OutboundPage() {
       <div className="flex min-h-screen flex-1 flex-col bg-background">
         <PdaHeader
           title={selected.mode === 'other' ? '其他出库扫码' : '报废出库扫码'}
-          subtitle={selected.docNo}
           onBack={closeOrder}
         />
         <PdaFlash flash={feedback} />
@@ -536,7 +535,7 @@ function OutboundPage() {
   return (
     <div className="min-h-screen bg-background">
       <PdaHeader
-        title="其他报废出库"
+        title="其他与报废出库"
         onBack={() => navigate('/pda')}
         right={
           <PdaRefreshButton
