@@ -67,16 +67,23 @@ async function writePurchasePayable(conn, po, amount, projection = null) {
     if (located) purchaseCash.review(changed)
     return
   }
-  if (legacy) cash.storedCashCents(existing.total_amount, '旧应付总额')
-  cash.storedCashCents(existing.paid_amount, legacy ? '旧应付已付' : '原应付已付款')
-  cash.storedCashCents(existing.balance, legacy ? '旧应付余额' : '原应付余额')
-  if (!legacy) purchaseCash.validateProjection(po.cash_basis, existing.cash_projection, existing.total_amount)
+  const total = cash.storedCashCents(existing.total_amount, legacy ? '旧应付总额' : '原应付金额')
+  const paid = cash.storedCashCents(existing.paid_amount, legacy ? '旧应付已付' : '原应付已付款')
+  const balance = cash.storedCashCents(existing.balance, legacy ? '旧应付余额' : '原应付余额')
   const [current] = await conn.query(
     'SELECT statement_id FROM reconciliation_statement_items WHERE record_id=? ORDER BY statement_id,id FOR SHARE', [existing.id],
   )
   const ids = [...new Set(current.map(r => String(r.statement_id)))]
   if (!located || String(located.id) !== String(existing.id) || ids.length !== members.length ||
       ids.some((id, n) => id !== String(members[n].statement_id))) purchaseCash.review(changed)
+
+  // 分摊凭据只记录收货和退货。先用旧净应付加回生效调整，严格对照旧凭据。
+  // 本批按最新累计业务金额扣一次调整，不向原凭据写入财务折让。
+  const { activeAdjustmentCents, netAfterAdjustments } = require('../payments/record-adjustments')
+  const adjusted = await activeAdjustmentCents(conn, existing, 1)
+  if (adjusted && balance !== (total > paid ? total - paid : 0n)) purchaseCash.review('原调整后应付余额不一致')
+  if (!legacy) purchaseCash.validateProjection(po.cash_basis, existing.cash_projection, cash.cashText(total + adjusted))
+  const net = cash.cashNumber(netAfterAdjustments(cash.storedCashCents(amount), adjusted))
 
   // 先与旧总额比较确认状态。保留已付款、首次结算方式和到期日，零额不能显示为已付清。
   await conn.query(
@@ -85,7 +92,7 @@ async function writePurchasePayable(conn, po, amount, projection = null) {
        status = CASE WHEN ? > 0 AND paid_amount >= ? THEN 3 WHEN paid_amount > 0 THEN 2 ELSE 1 END
        ${legacy ? '' : ', cash_projection = ?'}
      WHERE id = ? AND type = 1 AND order_id = ?`,
-    [amount, amount, amount, amount, amount, ...projectionParams, existing.id, po.id],
+    [net, net, net, net, net, ...projectionParams, existing.id, po.id],
   )
   const statementSvc = require('../payments/reconciliation-statements.service')
   for (const s of members) {

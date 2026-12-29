@@ -11,6 +11,7 @@ function fixture({legacy=false,price='0.33333333',quantity=3,gross='1.00',receiv
  if(!legacy)po.cash_basis=purchase.freezeBasis(po,original)
  let next=20,nextItem=100,ap=initialAP?{id:70,type:1,order_id:9,order_no:'PO9',total_amount:cash.cashText(purchase.cashTarget(po.cash_basis||purchase.legacyBasis(po,original),[{id:1,quantity:audited}])),paid_amount:paid,balance:null}:null
  if(ap){ap.balance=cash.cashNumber(cash.storedCashCents(ap.total_amount)-cash.storedCashCents(paid));if(po.cash_basis)ap.cash_projection=purchase.payableProjection(po.cash_basis,[{id:1,quantity:audited}],[])}
+ const adjustments = []
  const conn={beginTransaction:async()=>{},commit:async()=>{},rollback:async()=>{},release(){},query:async(q,args=[])=>{queries.push(q)
   if(q.startsWith('SET TRANSACTION'))return [{}]
   if(q.includes('FROM inbound_task_items i') && q.includes('AS source_item_id'))return [[{
@@ -23,6 +24,11 @@ function fixture({legacy=false,price='0.33333333',quantity=3,gross='1.00',receiv
   if(q.includes('FROM purchase_return_items')){let rows=items;if(q.includes('return_id IN'))rows=rows.filter(i=>args[0].includes(i.return_id));else if(q.includes('pri JOIN')||q.includes('JOIN purchase_returns'))rows=rows.filter(i=>returns.find(r=>r.id===i.return_id)?.status!==4);else if(q.includes('WHERE pri.return_id')||q.includes('WHERE return_id'))rows=rows.filter(i=>i.return_id===Number(args[0]));return [rows.map(i=>({...i,source_item_id:i.purchase_item_id,source_order_id:9,source_product_id:i.product_id}))]}
   if(q.includes('FROM purchase_returns')){if(/WHERE purchase_order_id/.test(q))return [returns.filter(r=>q.includes('status=3')?r.status===3:q.includes('status<>4')?r.status!==4:true).map(r=>({...r}))];return [[{...returns.find(r=>r.id===Number(args[0]))}]]}
   if(q.startsWith('SELECT iti.purchase_item_id AS id'))return [audited?[{id:1,quantity:audited}]:[]]
+  if (q.includes('FROM payment_adjustments')) {
+    assert.match(q, /payment_record_id=\? ORDER BY id FOR SHARE/)
+    assert.deepEqual(Array.from(args), [ap.id])
+    return [adjustments]
+  }
   if(q.includes('FROM payment_records'))return [ap?[{...ap}]:[]]
   if(q.includes('FROM reconciliation_statement_items'))return [[]]
   if(q.startsWith('INSERT INTO purchase_returns')){const id=next++;returns.push({id,return_no:args[0],supplier_id:args[1],supplier_name:args[2],warehouse_id:args[3],warehouse_name:args[4],purchase_order_id:args[5],purchase_order_no:args[6],total_amount:args[7],status:1});writes.push(q);return [{insertId:id}]}
@@ -44,7 +50,8 @@ function fixture({legacy=false,price='0.33333333',quantity=3,gross='1.00',receiv
   }
   throw Error('Unexpected SQL '+q)
  }}
- const payment=load('modules/returns/returns.helpers.js',{'../../utils/cashMoney':cash,'../../utils/AppError':AppError,'../../utils/codeGenerator':{},'../payments/payment-events.service':{PAYMENT_EVENT:{},record:async()=>{}},'../payments/reconciliation-statements.service':{refreshSettlement:async()=>{}},'../../utils/requestContext':{getRequestId:()=>null},'../purchase/purchase.cash-money':purchase})
+ const adjustmentRules = require('../backend/src/modules/payments/record-adjustments')
+ const payment=load('modules/returns/returns.helpers.js',{'../payments/record-adjustments':adjustmentRules,'../../utils/cashMoney':cash,'../../utils/AppError':AppError,'../../utils/codeGenerator':{},'../payments/payment-events.service':{PAYMENT_EVENT:{},record:async()=>{}},'../payments/reconciliation-statements.service':{refreshSettlement:async()=>{}},'../../utils/requestContext':{getRequestId:()=>null},'../purchase/purchase.cash-money':purchase})
  const locks=load('modules/returns/returns.purchase-lock.js',{'../../utils/AppError':AppError,'../../utils/warehouseScope':scope,'../../utils/statusTransition':transition,'../purchase/purchase.cash-money':purchase})
  const returnEvents={RETURN_EVENT:{},record:async(...a)=>events.push(a)}
  const shipment=load('modules/returns/returns.shipment-command.js',{
@@ -54,9 +61,9 @@ function fixture({legacy=false,price='0.33333333',quantity=3,gross='1.00',receiv
    '../purchase/purchase.cash-money':purchase,'../../utils/cashMoney':cash,'../../utils/costBasis':require('../backend/src/utils/costBasis'),
  })
  const svc=load('modules/returns/returns-purchase.service.js',{'./returns.shipment-command':shipment,'../../config/db':{pool:{getConnection:async()=>conn}},'../../utils/AppError':AppError,'../../utils/statusTransition':transition,'../../constants/documentStatusRules':status,'../../constants/purchaseOrderStatus':require('../backend/src/constants/purchaseOrderStatus'),'./return-events.service':returnEvents,'../../constants/warehouseTaskStatus':{WT_STATUS_NAME:{},WT_STATUS_ACTIVE:[]},'../../utils/requestContext':{getRequestId:()=>null},'../../utils/operationRequest':{beginCreationOperationRequest:async()=>({replay:false}),completeOperationRequest:async()=>{}},'./returns.helpers':{...payment,genNo:async()=>`PR${next}`},'../../utils/warehouseScope':scope,'../../utils/unitConversion':{foldEntryItems:async(_c,rs)=>rs.map(i=>({...i,unit:'个',entryUnit:'个',entryQty:i.quantity,conversionRate:1}))},'../../utils/pagination':{},'../refunds/supplier-refunds.pr-gate':{assertNoPendingRefund:async()=>({received:false})},'./returns.purchase-lock':locks,'../purchase/purchase.cash-money':purchase,'../../utils/cashMoney':cash,'../warehouse-tasks/warehouse-tasks.service':{createForPurchaseReturn:async()=>({taskId:4,taskNo:'WT4'})},'../../engine/reservationEngine':{reserve:async()=>{},releaseByRef:async()=>{}}})
- const settle=load('modules/inbound-tasks/inbound-tasks.settle.js',{'../../constants/documentStatusRules':status,'../../constants/settlementType':require('../backend/src/constants/settlementType'),'../../utils/statusTransition':transition,'./inbound-purchase-source':require('../backend/src/modules/inbound-tasks/inbound-purchase-source'),'../../utils/cashMoney':cash,'../purchase/purchase.cash-money':purchase,'../accounting/voucher-sale-money':decimal,'../payments/reconciliation-statements.service':{refreshSettlement}})
+ const settle=load('modules/inbound-tasks/inbound-tasks.settle.js',{'../payments/record-adjustments':adjustmentRules,'../../constants/documentStatusRules':status,'../../constants/settlementType':require('../backend/src/constants/settlementType'),'../../utils/statusTransition':transition,'./inbound-purchase-source':require('../backend/src/modules/inbound-tasks/inbound-purchase-source'),'../../utils/cashMoney':cash,'../purchase/purchase.cash-money':purchase,'../accounting/voucher-sale-money':decimal,'../payments/reconciliation-statements.service':{refreshSettlement}})
  const rf=load('modules/refunds/supplier-refunds.source.js',{'./supplier-refunds.rules':require('../backend/src/modules/refunds/supplier-refunds.rules'),'./supplier-refunds.actor':{assertScope:()=>{}},'../../utils/decimalMoney':require('../backend/src/utils/decimalMoney'),'../../utils/AppError':AppError,'../purchase/purchase.cash-money':purchase,'../../utils/cashMoney':cash,'../accounting/voucher-sale-money':decimal})
- return{conn,po,original,returns,items,events,writes,queries,svc,payment,settle,rf,get ap(){return ap},set audited(q){audited=q},create:q=>svc.createPR({supplierId:4,supplierName:'fixture',warehouseId:2,warehouseName:'fixture',purchaseOrderId:9,purchaseOrderNo:'PO9',items:[{sourceItemId:1,productId:101,productCode:'P101',productName:'fixture',unit:'个',quantity:q,unitPrice:999}],operator:{userId:1,realName:'fixture'},requestKey:'fixture',scopeWarehouseIds:[2]}),async ship(id){const row=returns.find(r=>r.id===id);row.status=2;const context=await locks.lockPurchaseReturn(conn,row,[2],{cashProof:true});await svc.syncPurchaseReturnShipped(conn,id,{taskId:4,taskNo:'WT4',operator:{userId:1},lockedPurchaseReturn:context})}}
+ return{conn,po,original,returns,items,events,writes,queries,svc,payment,settle,rf,adjustments,get ap(){return ap},set audited(q){audited=q},create:q=>svc.createPR({supplierId:4,supplierName:'fixture',warehouseId:2,warehouseName:'fixture',purchaseOrderId:9,purchaseOrderNo:'PO9',items:[{sourceItemId:1,productId:101,productCode:'P101',productName:'fixture',unit:'个',quantity:q,unitPrice:999}],operator:{userId:1,realName:'fixture'},requestKey:'fixture',scopeWarehouseIds:[2]}),async ship(id){const row=returns.find(r=>r.id===id);row.status=2;const context=await locks.lockPurchaseReturn(conn,row,[2],{cashProof:true});await svc.syncPurchaseReturnShipped(conn,id,{taskId:4,taskNo:'WT4',operator:{userId:1},lockedPurchaseReturn:context})}}
 }
 test('real create freezes .33/.33/.34 with original price8 and RF source accepts fixed tail .34',async()=>{const f=fixture();for(let i=0;i<3;i++)await f.create(1);assert.deepEqual(f.returns.map(r=>r.total_amount),[.33,.33,.34]);assert.equal(f.items[0].unit_price,.33333333);const source=await f.rf.heads(f.conn,f.returns[2],{},true);assert.equal(source.gross,3400n);assert.equal(source.identity.pr.items[0].unitPrice,'0.33333333');for(const n of [2,0,1])await f.ship(f.returns[n].id);assert.equal(f.ap.total_amount,0);assert.equal(f.ap.cash_projection.executedCredit,'1.00')})
 test('real creation after early cancellation preserves remaining tail quote and releases only .33',async()=>{const f=fixture();for(let i=0;i<3;i++)await f.create(1);const frozen=JSON.stringify(f.returns[2].cash_execution_basis);f.returns[0].status=4;await f.create(1);assert.equal(f.returns[3].total_amount,.33);assert.equal(JSON.stringify(f.returns[2].cash_execution_basis),frozen)})
@@ -235,3 +242,38 @@ for (const legacy of [false, true]) {
     }
   })
 }
+
+for (const legacy of [false, true]) {
+  test('采购应付重算按实际收货额扣一次折让，投影保留完整业务依据，旧单=' + legacy, async () => {
+    const { f, run } = settlementFixture(legacy)
+    f.adjustments.push({ amount: '0.50', party_type: 1, status: 1 })
+    Object.assign(f.ap, { total_amount: 3.5, balance: 2.5, confirm_status: 1 })
+    await run(1)
+    assert.equal(f.ap.total_amount, 3.5)
+    assert.equal(f.ap.confirm_status, 1)
+    await run(2)
+    await run(2, 'current')
+    assert.deepEqual([f.ap.total_amount, f.ap.balance, f.ap.paid_amount, f.ap.confirm_status], [7.5, 6.5, 1, 0])
+    if (!legacy) assert.equal(f.ap.cash_projection.payable, '8.00')
+    const before = JSON.stringify(f.ap)
+    await assert.rejects(run(0), { statusCode: 409, code: 'PAYMENT_ADJUSTMENT_REVIEW_REQUIRED' })
+    assert.equal(JSON.stringify(f.ap), before)
+  })
+}
+
+test('整分采购退货沿来源冲减，折让不侵占冻结退货原价且不漏扣', async () => {
+  const f = fixture({ price: 4, quantity: 3, gross: 12, paid: '1.00' })
+  f.adjustments.push({ amount: '0.50', party_type: 1, status: 1 })
+  Object.assign(f.ap, { total_amount: 11.5, balance: 10.5 })
+  await f.create(1)
+  await f.ship(f.returns[0].id)
+  assert.deepEqual([f.ap.total_amount, f.ap.balance], [7.5, 6.5])
+  assert.equal(f.ap.cash_projection.payable, '8.00')
+  assert.equal(f.ap.cash_projection.executedCredit, '4.00')
+  await f.settle.recomputePurchasePayable(f.conn, 9)
+  assert.deepEqual([f.ap.total_amount, f.ap.balance], [7.5, 6.5])
+  await f.create(2)
+  await assert.rejects(f.ship(f.returns[1].id), { statusCode: 409 })
+  assert.deepEqual([f.ap.total_amount, f.ap.balance], [7.5, 6.5])
+  assert.equal(f.ap.cash_projection.payable, '8.00')
+})
