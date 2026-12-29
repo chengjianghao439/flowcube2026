@@ -81,9 +81,17 @@ async function getExpectedForPair(conn, productId, warehouseId, options) {
 }
 
 /** 在持有库存维度锁的事务内，将已兑现/释放的依赖按 FIFO 关闭；部分保留未兑现量，并返回本次扣减明细。 */
-async function reduceExpectedBindings(conn, { purchaseItemId, saleOrderId, saleOrderItemId = null, productId, warehouseId }, amount) {
-  let remaining = qty(amount)
-  if (!(remaining > 0)) return []
+async function reduceExpectedBindings(conn, filters, amount) {
+  const decrease = qty(amount)
+  if (!(decrease > 0)) return []
+  return consumeExpectedBindings(conn, filters, { amount: decrease })
+}
+
+async function retainExpectedBindings(conn, filters, remainingReserve) {
+  return consumeExpectedBindings(conn, filters, { retain: remainingReserve })
+}
+
+async function consumeExpectedBindings(conn, { purchaseItemId, saleOrderId, saleOrderItemId = null, productId, warehouseId }, rule) {
   const conditions = ['released_at IS NULL'], params = []
   if (purchaseItemId != null) { conditions.push('purchase_item_id=?'); params.push(purchaseItemId) }
   else {
@@ -98,25 +106,29 @@ async function reduceExpectedBindings(conn, { purchaseItemId, saleOrderId, saleO
     `SELECT id, sale_order_id, sale_order_item_id, purchase_order_id, purchase_item_id, product_id, warehouse_id, qty
        FROM sale_order_expected_bindings WHERE ${conditions.join(' AND ')} ORDER BY id FOR UPDATE`, params,
   )
-  const reduced = []
-  for (const binding of bindings) {
-    if (remaining <= 0) break
-    const take = Math.min(Number(binding.qty), remaining)
-    if (take >= Number(binding.qty)) await conn.query('UPDATE sale_order_expected_bindings SET released_at=NOW() WHERE id=?', [binding.id])
-    else await conn.query('UPDATE sale_order_expected_bindings SET qty=qty-? WHERE id=?', [take, binding.id])
-    reduced.push({
-      bindingId: Number(binding.id),
-      saleOrderId: Number(binding.sale_order_id),
-      saleOrderItemId: Number(binding.sale_order_item_id),
-      purchaseOrderId: Number(binding.purchase_order_id),
-      purchaseItemId: Number(binding.purchase_item_id),
-      productId: Number(binding.product_id),
-      warehouseId: Number(binding.warehouse_id),
-      qty: qty(take),
-    })
-    remaining = qty(remaining - take)
+  const { planReservationConsumption, checkReservationWrite, updateReservationBatches } = require('./reservationConsumption')
+  const plan = planReservationConsumption(bindings, rule)
+  await updateReservationBatches(plan.ids, ids => conn.query(
+    'UPDATE sale_order_expected_bindings SET released_at=NOW() WHERE id IN (?) AND released_at IS NULL', [ids],
+  ))
+  if (plan.partial) {
+    const { row, taken } = plan.partial
+    const [result] = await conn.query(
+      'UPDATE sale_order_expected_bindings SET qty=qty-? WHERE id=? AND released_at IS NULL AND qty=?',
+      [taken, row.id, row.qty],
+    )
+    checkReservationWrite(result)
   }
-  return reduced
+  return plan.entries.map(({ row, taken }) => ({
+    bindingId: Number(row.id),
+    saleOrderId: Number(row.sale_order_id),
+    saleOrderItemId: Number(row.sale_order_item_id),
+    purchaseOrderId: Number(row.purchase_order_id),
+    purchaseItemId: Number(row.purchase_item_id),
+    productId: Number(row.product_id),
+    warehouseId: Number(row.warehouse_id),
+    qty: taken,
+  }))
 }
 
 /**
@@ -277,4 +289,4 @@ async function rebindExpectedBindingWithinTx(conn, {
   }
 }
 
-module.exports = { getExpectedStock, getExpectedForPair, lockExpectedPurchaseOrders, reduceExpectedBindings, rebindExpectedBindingWithinTx }
+module.exports = { getExpectedStock, getExpectedForPair, lockExpectedPurchaseOrders, reduceExpectedBindings, retainExpectedBindings, rebindExpectedBindingWithinTx }

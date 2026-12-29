@@ -675,6 +675,68 @@ async function main() {
     })
   }
 
+  test('批量履约与采购绑定均按最早记录扣减，跨500条保留最后一条余额和已履行明细', async f => {
+    const a = await f.sale(5.05)
+    await f.reserve(a, 5.05)
+    await conn.query('UPDATE stock_reservations SET qty=0.01 WHERE product_id=?', [f.productId])
+    await conn.query('UPDATE sale_order_expected_bindings SET qty=0.01 WHERE product_id=?', [f.productId])
+    const parts = Array.from({ length: 501 }, (_, i) => i === 500 ? '0.04' : '0.01')
+    await conn.query(`INSERT INTO stock_reservations(product_id,warehouse_id,qty,ref_type,ref_id,ref_no,status) VALUES ?`,
+      [parts.map(q => [f.productId, wh, q, 'sale_order', a.saleId, '分批预占', 1])])
+    await conn.query(`INSERT INTO sale_order_expected_bindings
+      (sale_order_id,sale_order_item_id,purchase_order_id,purchase_item_id,product_id,warehouse_id,qty) VALUES ?`,
+      [parts.map(q => [a.saleId, a.itemId, f.poId, f.poiId, f.productId, wh, q])])
+    const box = await f.container(5.03)
+    await conn.query('UPDATE inventory_containers SET locked_by_task_id=? WHERE id=?', [a.saleId, box])
+    const count = { ledger: 0, binding: 0, longest: 0 }
+    const traced = { query(sql, args) {
+      if (/^(UPDATE|INSERT INTO) stock_reservations/i.test(sql.trim())) count.ledger++
+      if (/^UPDATE sale_order_expected_bindings/i.test(sql.trim())) count.binding++
+      for (const arg of args || []) if (Array.isArray(arg)) count.longest = Math.max(count.longest, arg.length)
+      return conn.query(sql, args)
+    } }
+    await ie.moveStock(traced, { moveType: ie.MOVE_TYPE.TASK_OUT, productId: f.productId, warehouseId: wh, qty: 5.03,
+      refType: 'warehouse_task', refId: a.saleId, refNo: '分批履行', reservationRefType: 'sale_order', reservationRefId: a.saleId,
+      lockedByTaskId: a.saleId })
+    const [ledger] = await conn.query('SELECT id,qty,status,ref_no FROM stock_reservations WHERE product_id=? ORDER BY id', [f.productId])
+    const [bindings] = await conn.query('SELECT id,qty,released_at FROM sale_order_expected_bindings WHERE product_id=? ORDER BY id', [f.productId])
+    assert.equal(ledger.length, 503)
+    assert.equal(bindings.length, 502)
+    assert.ok(ledger.slice(0,501).every(r => r.status === 2 && +r.qty === 0.01))
+    assert.ok(bindings.slice(0,501).every(r => r.released_at && +r.qty === 0.01))
+    assert.deepEqual(ledger.slice(-2).map(r => [r.status, +r.qty, r.ref_no]), [[1, 0.02, '分批预占'], [2, 0.02, '分批预占']])
+    assert.equal(bindings.at(-1).released_at, null)
+    assert.equal(+bindings.at(-1).qty, 0.02)
+    assert.equal((await f.stock()).reserved, 0.02)
+    console.log('履约与采购绑定写入统计', count)
+    assert.deepEqual(count, { ledger: 4, binding: 3, longest: 500 })
+  })
+  for (const [stage, pattern] of [
+    ['预占整行', /^UPDATE stock_reservations SET status\s*=\s*2/i],
+    ['预占余量', /^UPDATE stock_reservations SET qty\s*=/i],
+    ['已履行拆分行', /^INSERT INTO stock_reservations/i],
+    ['绑定整行', /^UPDATE sale_order_expected_bindings SET released_at\s*=/i],
+    ['绑定余量', /^UPDATE sale_order_expected_bindings SET qty\s*=/i],
+  ]) {
+    test(stage + '写入未命中不得当作核销成功', async f => {
+      const sale = await f.sale(0.75)
+      await f.reserve(sale, 0.25)
+      await f.reserve(sale, 0.5)
+      let missed = false
+      const failed = { query(sql, args) {
+        if (pattern.test(sql.trim())) { missed = true; return [{ affectedRows: 0 }] }
+        return conn.query(sql, args)
+      } }
+      await conn.query('SAVEPOINT failed_split')
+      try {
+        await assert.rejects(re.markFulfilled(failed, 'sale_order', sale.saleId, f.productId, wh, 0.35), mismatch)
+        assert.equal(missed, true)
+      } finally { await conn.query('ROLLBACK TO SAVEPOINT failed_split') }
+      assert.equal(await f.bindingQty(sale), 0.75)
+      assert.equal(await re.markFulfilled(conn, 'sale_order', sale.saleId, f.productId, wh, 0.35), 0.35)
+      assert.equal(await f.bindingQty(sale), 0.40)
+    })
+  }
   test('整组履约兼容入口返回实际核销量，重复核销为零', async f => {
     await f.container(6)
     const sale = await f.sale(5)
