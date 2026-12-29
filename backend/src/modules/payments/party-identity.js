@@ -1,13 +1,17 @@
 const AppError = require('../../utils/AppError')
 
 // 原单进入往来账时以客户/供应商 ID 记账。手工账款可单独指定 ID，两个来源都在时必须相符。
-function checkedPartyId(explicitId, sourceId) {
+function partyConflict() {
+  return new AppError('账款与原单的往来单位编号冲突或无效，请先核对归属', 409, 'PAYMENT_PARTY_CONFLICT')
+}
+
+function checkedPartyId(explicitId, sourceId, conflict = partyConflict) {
   const explicit = explicitId == null ? null : Number(explicitId)
   const source = sourceId == null ? null : Number(sourceId)
   const id = source ?? explicit
   if ((source != null && explicit != null && source !== explicit)
       || (id != null && (!Number.isSafeInteger(id) || id < 1))) {
-    throw new AppError('账款与原单的往来单位编号冲突或无效，请先核对归属', 409, 'PAYMENT_PARTY_CONFLICT')
+    throw conflict()
   }
   return id
 }
@@ -92,4 +96,4 @@ async function assertAllocationParty(conn, recordIds, receipt, statementMembers 
     throw new AppError('汇款与账款的单位归属不一致；未归属汇款须先核实，不能核销到已知单位',409)
   }
 }
-module.exports = { lockedRecordParty, resolveReceiptParty, assertAllocationParty, recordParties, statementPartyMismatch }
+module.exports = { checkedPartyId, lockedRecordParty, resolveReceiptParty, assertAllocationParty, recordParties, statementPartyMismatch }

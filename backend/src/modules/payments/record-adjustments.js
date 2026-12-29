@@ -2,14 +2,16 @@
 
 const AppError = require('../../utils/AppError')
 const { storedCashCents } = require('../../utils/cashMoney')
+const { checkedPartyId } = require('./party-identity')
 
 function adjustmentReview() {
-  return new AppError('原账款与生效调整单不符，请核对调整记录后再办理', 409, 'PAYMENT_ADJUSTMENT_REVIEW_REQUIRED')
+  return new AppError('原单、账款与生效调整单不符，请核对单位及调整记录后再办理', 409, 'PAYMENT_ADJUSTMENT_REVIEW_REQUIRED')
 }
 
 // 仅在原账款锁内调用。调账也先锁同一条账款，当前读能看到等待期间已提交的调整。
 // 冲销单不再减少应收付，金额或归属不清时不得用重新汇总覆盖原账款。
-async function activeAdjustmentCents(conn, record, type) {
+async function activeAdjustmentCents(conn, record, type, sourcePartyId = null) {
+  let partyId = checkedPartyId(record.party_id, sourcePartyId, adjustmentReview)
   const [rows] = await conn.query(
     `SELECT party_type, party_id, amount, status
        FROM payment_adjustments WHERE payment_record_id=? ORDER BY id FOR SHARE`,
@@ -19,10 +21,9 @@ async function activeAdjustmentCents(conn, record, type) {
   for (const row of rows) {
     if (Number(row.status) === 2) continue
     const cents = storedCashCents(row.amount, '原调整金额')
-    if (Number(row.status) !== 1 || Number(row.party_type) !== type || cents <= 0n
-        || (row.party_id != null && record.party_id != null && String(row.party_id) !== String(record.party_id))) {
-      throw adjustmentReview()
-    }
+    if (Number(row.status) !== 1 || Number(row.party_type) !== type || cents <= 0n) throw adjustmentReview()
+    // 即使历史原账缺少编号，已知的几笔折让也不能相互矛盾。不回填或猜测未归属单位。
+    partyId = checkedPartyId(row.party_id, partyId, adjustmentReview)
     total += cents
   }
   return total

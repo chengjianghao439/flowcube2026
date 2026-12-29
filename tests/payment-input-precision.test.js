@@ -390,6 +390,25 @@ test('按原账款当前读生效调整，累计整数分，冲销不重复扣�
   await assert.rejects(read([{ ...base, amount: '0.1101' }]), { code: 'CASH_LEGACY_PRECISION_REVIEW_REQUIRED' })
 })
 
+test('分批收发货即使原账款未填往来编号，也核对原单和生效折让', async () => {
+  const { activeAdjustmentCents } = require('../backend/src/modules/payments/record-adjustments')
+  const mismatch = { statusCode: 409, code: 'PAYMENT_ADJUSTMENT_REVIEW_REQUIRED' }
+  for (const type of [1, 2]) {
+    const read = (owner, adjustment, status = 1) => activeAdjustmentCents({
+      query: async () => [[{ status, amount: '0.01', party_type: type, party_id: adjustment }]],
+    }, { id: 82, party_id: owner }, type, 21)
+    const twoParties = [21, 22].map(party_id => ({ status: 1, party_id, party_type: type, amount: '0.01' }))
+    await assert.rejects(activeAdjustmentCents({ query: async () => [twoParties] }, { id: 82 }, type), mismatch)
+    await assert.rejects(read(null, 22), mismatch)
+    await assert.rejects(read(22, 22), mismatch)
+    await assert.rejects(read(22, null), mismatch)
+    assert.equal(await read(null, 22, 2), 0n)
+    assert.equal(await read(21, null), 1n)
+    assert.equal(await read(null, '21'), 1n)
+    assert.equal(await read(null, null), 1n)
+  }
+})
+
 test('往来筛选只接受单个安全十进制编号，有编号必有方向，仅省略方向时允许两侧合查', () => {
   const { parsePartyScope, positiveId } = require('../backend/src/modules/payments/payment-query')
   for (const value of [[], ['1'], ['1','1'], {}, 0, '0', ' ', '-1', '+1', '1e2', '1.0', '0x10', true, false, Infinity, 1.1, '9007199254740992']) {

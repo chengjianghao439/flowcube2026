@@ -80,7 +80,7 @@ async function writePurchasePayable(conn, po, amount, projection = null) {
   // 分摊凭据只记录收货和退货。先用旧净应付加回生效调整，严格对照旧凭据。
   // 本批按最新累计业务金额扣一次调整，不向原凭据写入财务折让。
   const { activeAdjustmentCents, netAfterAdjustments } = require('../payments/record-adjustments')
-  const adjusted = await activeAdjustmentCents(conn, existing, 1)
+  const adjusted = await activeAdjustmentCents(conn, existing, 1, po.supplier_id)
   if (adjusted && balance !== (total > paid ? total - paid : 0n)) purchaseCash.review('原调整后应付余额不一致')
   if (!legacy) purchaseCash.validateProjection(po.cash_basis, existing.cash_projection, cash.cashText(total + adjusted))
   const net = cash.cashNumber(netAfterAdjustments(cash.storedCashCents(amount), adjusted))
@@ -114,7 +114,7 @@ async function recomputePurchasePayable(conn, purchaseOrderId, { sourceReadMode 
   const poId = Number(purchaseOrderId)
   if (!Number.isFinite(poId) || poId <= 0) return
   const [[po]] = await conn.query(
-    `SELECT po.id, po.order_no, po.supplier_name, po.created_at, po.cash_basis,
+    `SELECT po.id, po.order_no, po.supplier_name, po.created_at, po.cash_basis, po.supplier_id,
             COALESCE(s.settlement_type, 2) AS settlement_type,
             COALESCE(s.payment_terms_days, 30) AS payment_terms_days
      FROM purchase_orders po

@@ -347,6 +347,23 @@ test('既有折让仍差一分时末箱上架完整回滚，核清原账后同�
   assert.equal(denied.data.code, 'PURCHASE_CASH_BASIS_REQUIRED')
   assert.deepEqual(await state(), before)
   await pool.query('UPDATE payment_records SET total_amount=?, balance=? WHERE id=?', [valid.total_amount, valid.balance, id])
+  const [adjustment] = await rows('SELECT id,party_id FROM payment_adjustments WHERE payment_record_id=?', [id])
+  assert.equal(Number(adjustment.party_id), Number(supplier.id))
+  for (const fault of ['调整单', '应付']) {
+    if (fault === '调整单') await pool.query('UPDATE payment_adjustments SET party_id=? WHERE id=?', [Number(supplier.id) + 100, adjustment.id])
+    else await pool.query('UPDATE payment_records SET party_id=? WHERE id=?', [Number(supplier.id) + 100, id])
+    try {
+      const initial = await state()
+      const conflict = await post(`/inbound-tasks/${last.taskId}/putaway`,
+        { containerId: box.containerId, locationId: location.id }, { headers: { ...headers, 'X-Request-Key': key } })
+      assert.equal(conflict.status, 409, fault + '与原采购供应商冲突时不能补收')
+      assert.equal(conflict.data.code, 'PAYMENT_ADJUSTMENT_REVIEW_REQUIRED')
+      assert.deepEqual(await state(), initial)
+    } finally {
+      await pool.query('UPDATE payment_adjustments SET party_id=? WHERE id=?', [supplier.id, adjustment.id])
+      await pool.query('UPDATE payment_records SET party_id=NULL WHERE id=?', [id])
+    }
+  }
   await put(last, box, key)
   const accepted = await state()
   assert.equal(Number(accepted.stock.quantity), 10)

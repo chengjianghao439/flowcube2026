@@ -893,6 +893,22 @@ async function main() {
       }
       await check(kit ? 89.70 : 9.69)
       await actualShip(Number(tasks[1].id), { beforeShip: async send => {
+        const [discount] = await q('SELECT id,party_id FROM payment_adjustments WHERE payment_record_id=? ORDER BY id LIMIT 1', [ar.id])
+        assert.equal(Number(discount.party_id), Number(fixture.customerId))
+        const stockState = async () => ({
+          task: await q('SELECT status,shipped_at FROM warehouse_tasks WHERE id=?', [tasks[1].id]),
+          containers: await q('SELECT id,status,remaining_qty FROM inventory_containers WHERE product_id=? ORDER BY id', [productId]),
+          stock: await q('SELECT warehouse_id,quantity FROM inventory_stock WHERE product_id=? ORDER BY warehouse_id', [productId]),
+        })
+        const initial = await stockState()
+        await q('UPDATE payment_adjustments SET party_id=? WHERE id=?', [Number(fixture.customerId) + 100, discount.id])
+        try {
+          await assert.rejects(send(), { status: 409, code: 'PAYMENT_ADJUSTMENT_REVIEW_REQUIRED' })
+          assert.deepEqual(await stockState(), initial)
+          await check(kit ? 89.70 : 9.69)
+        } finally {
+          await q('UPDATE payment_adjustments SET party_id=? WHERE id=?', [fixture.customerId, discount.id])
+        }
         if (kit) {
           // 仅在本隔离样本中制造一分旧差额，核实财务调整不能成为补发覆盖历史错误的理由。
           await q('UPDATE payment_records SET total_amount=89.71, balance=89.71 WHERE id=?', [ar.id])

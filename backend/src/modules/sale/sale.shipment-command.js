@@ -30,7 +30,7 @@ async function recomputeSaleReceivable(conn, saleOrderId, ordinaryReturnContext 
     if (!header) throw statementSvc.membershipChanged()
   }
   const [[row]] = await conn.query(
-    `SELECT so.order_no, so.customer_name, so.created_at, so.commercial_model,
+    `SELECT so.order_no, so.customer_name, so.created_at, so.commercial_model, so.customer_id,
             COALESCE(c.settlement_type, 2) AS settlement_type,
             COALESCE(c.payment_terms_days, 30) AS terms
      FROM sale_orders so LEFT JOIN sale_customers c ON c.id = so.customer_id WHERE so.id = ?`,
@@ -49,7 +49,7 @@ async function recomputeSaleReceivable(conn, saleOrderId, ordinaryReturnContext 
   )
   if (currentAR) await statementSvc.assertRecordMembership(conn, currentAR.id, linkedStmts)
   else if (linkedStmts.length) throw statementSvc.membershipChanged()
-  const adjusted = currentAR ? await activeAdjustmentCents(conn, currentAR, 2) : 0n
+  const adjusted = currentAR ? await activeAdjustmentCents(conn, currentAR, 2, row.customer_id) : 0n
 
   // 两类销售各用已冻结的成交依据和实际退货凭据，对应已发的折扣已包含在净额中。
   let sourceCents
