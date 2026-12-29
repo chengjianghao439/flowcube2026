@@ -166,6 +166,29 @@ async function start(kind: Kind = 'adjust', type: Direction = 1) {
 
 for (const type of [1, 2] as const) for (const kind of ['adjust', 'convert'] as const) {
   const tag = (type === 1 ? '应付' : '应收') + (kind === 'adjust' ? '调整' : '转预收付')
+  it(tag + ' 内容冲突只能核原回执，跨窗不能重试或将原结果显示为本次成功', async () => {
+    const { host } = await mount(kind, type)
+    await open(host, kind)
+    api.post.mockRejectedValueOnce(new ApiClientError({ status: 409, code: 'REQUEST_BODY_CONFLICT', message: '原操作内容不同' }))
+    await click(host, label(kind))
+    expect(button(host, label(kind))!.disabled).toBe(true)
+    expect(host.textContent).toContain('与原操作不一致')
+    const second = await mount(kind, type)
+    await open(second.host, kind, 41, false)
+    expect(button(second.host, label(kind))!.disabled).toBe(true)
+    await click(second.host, label(kind))
+    expect(api.post).toHaveBeenCalledTimes(1)
+    api.check.mockResolvedValueOnce({ ...receipt(call(0)), resourceId: 900 })
+    await click(second.host, '查询上次结果')
+    expect(button(second.host, '查询上次结果')).toBeTruthy()
+    api.check.mockResolvedValueOnce(receipt(call(0)))
+    await click(second.host, '查询上次结果')
+    expect(button(second.host, '查询上次结果')).toBeUndefined()
+    expect(api.success).not.toHaveBeenCalled()
+    expect(api.error).toHaveBeenCalledWith(expect.stringContaining('本次内容未提交'))
+    expect(api.post).toHaveBeenCalledTimes(1)
+  })
+
   it.each([403, 409, 502])(tag + ' 失联后再遇 %i，沿用原请求和原文', async status => {
     const { host } = await start(kind, type)
     api.post.mockRejectedValueOnce(new ApiClientError({ message: '合成拒绝', status }))

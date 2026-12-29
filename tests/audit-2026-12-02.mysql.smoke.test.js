@@ -355,6 +355,12 @@ test('FINREC(MySQL) 真实收款、退款、调账和转预收回执只按原资
   const first = await adjustRecord()
   const adjustment = first.data.id === id ? await adjustRecord() : first
   assert.notEqual(adjustment.data.id, id)
+  const retry = reason => api('POST', `/api/payments/${id}/adjustments`, { amount: 3, adjustType: 'discount', businessDate: day, reason }, adjustment.key)
+  const conflict = await retry('另一次折让')
+  assert.equal(conflict.status, 409)
+  assert.equal(conflict.body.code, 'REQUEST_BODY_CONFLICT')
+  assert.deepEqual((await retry('回执核对')).body.data, adjustment.data)
+  await readReceipt(adjustment)
   const wrong = await readReceipt({ ...adjustment, action: 'payment.record.adjust.' + adjustment.data.id }, 409)
   assert.equal(wrong.code, 'FINANCE_OPERATION_RECEIPT_INVALID')
   const receipt = await receiptWrite('payment.receipt.create', '/api/payments/receipts',

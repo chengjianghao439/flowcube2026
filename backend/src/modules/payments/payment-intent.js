@@ -72,9 +72,52 @@ function refundIntent({ amount, accountId, refundDate, remark }) {
   }
 }
 
-function rethrowPaymentConflict(error) {
-  if (error.code !== 'REQUEST_BODY_CONFLICT') throw error
-  throw new AppError('本次内容与原收付操作无法核对一致，请查询原请求结果，勿重复提交', 409, error.code)
+function conversionIntent({ amount, businessDate, remark }) {
+  // 未指定金额表示转出本次全部溢收，多次重试不读取后续退货增加的余额。
+  return {
+    body: { amount: amount ?? null, businessDate, remark: remark || null },
+    async matchesLegacy(conn, { resource_id: recordId, user_id: userId, responseData: data }) {
+      if (data.recordId !== Number(recordId) || !Number.isSafeInteger(data.receiptId) || !data.receiptNo) return false
+      const [[row]] = await conn.query(
+        `SELECT amount, DATE_FORMAT(payment_date, '%Y-%m-%d') AS paid_on, remark
+           FROM payment_receipts
+          WHERE id=? AND receipt_no=? AND operator_id <=> ? AND account_id IS NULL`,
+        [data.receiptId, data.receiptNo, userId],
+      )
+      return !!row && Number.isFinite(data.amount) && moneyUnits(data.amount) === moneyUnits(row.amount)
+        && (amount == null || moneyUnits(amount) === moneyUnits(row.amount))
+        && (!businessDate || businessDate === row.paid_on) && (!remark || remark === row.remark)
+    },
+  }
 }
 
-module.exports = { paymentIntent, settlementIntent, refundIntent, rethrowPaymentConflict }
+// 调整回执的资源是新调整单，动作尾号才是原账款。按二者和操作人查已保存的原始字段。
+// 同键并发可能在首笔提交前建立过读视图，拿到回执后必须当前读，不能误报分录缺失。
+async function assertAdjustmentReplay(conn, data, { recordId, userId, amount, adjustType, accountCode, businessDate, reason }) {
+  if (!Number.isSafeInteger(data?.id) || data.id <= 0 || (data.recordId != null && data.recordId !== Number(recordId))) {
+    throw paymentConflict()
+  }
+  const [[row]] = await conn.query(
+    `SELECT adjust_no, amount, adjust_type, account_code, DATE_FORMAT(business_date, '%Y-%m-%d') AS day_text, reason
+       FROM payment_adjustments
+      WHERE id=? AND payment_record_id=? AND operator_id <=> ? FOR SHARE`,
+    [data.id, recordId, userId],
+  )
+  if (!row || row.adjust_no !== data.adjustNo || !Number.isFinite(data.amount)
+      || moneyUnits(row.amount) !== moneyUnits(amount) || moneyUnits(data.amount) !== moneyUnits(amount)
+      || row.adjust_type !== adjustType || row.account_code !== accountCode
+      || (businessDate && row.day_text !== businessDate) || row.reason !== reason) {
+    throw paymentConflict()
+  }
+}
+
+function paymentConflict() {
+  return new AppError('本次内容与原操作无法核对一致，请查询原请求结果，勿重复提交', 409, 'REQUEST_BODY_CONFLICT')
+}
+
+function rethrowPaymentConflict(error) {
+  if (error?.code !== 'REQUEST_BODY_CONFLICT') throw error
+  throw paymentConflict()
+}
+
+module.exports = { paymentIntent, settlementIntent, refundIntent, conversionIntent, assertAdjustmentReplay, rethrowPaymentConflict }

@@ -1,5 +1,5 @@
 const { pool } = require('../../config/db')
-const { paymentIntent, rethrowPaymentConflict } = require('./payment-intent')
+const { paymentIntent, conversionIntent, assertAdjustmentReplay, rethrowPaymentConflict } = require('./payment-intent')
 const AppError = require('../../utils/AppError')
 const { moneyUnits, moneyText } = require('../../utils/decimalMoney')
 const { cashCents, storedCashCents, cashNumber } = require('../../utils/cashMoney')
@@ -573,7 +573,8 @@ async function convertExcessToAdvance(id, { amount = null, businessDate = null, 
     const reqState = await beginResourceOperationRequest(conn, {
       requestKey, action: 'payment.record.convertExcess', userId: operator?.operatorId ?? null,
       resourceType: 'payment_record', resourceId: id,
-    })
+      intent: conversionIntent({ amount, businessDate: businessDate || convertDate || null, remark }),
+    }).catch(rethrowPaymentConflict)
     if (reqState.replay) { await conn.commit(); return reqState.responseData }
     const [stmtRows] = await conn.query(
       'SELECT DISTINCT statement_id FROM reconciliation_statement_items WHERE record_id = ? ORDER BY statement_id',
@@ -676,6 +677,8 @@ async function createAdjustment(id, { adjustType = 'discount', amount, accountCo
   const adjUnits = moneyUnits(amount)
   if (adjUnits <= 0n) throw new AppError('调整核销金额必须大于 0', 400)
   const adjText = moneyText(adjUnits)
+  const finalCode = String(accountCode || adjustType).trim()
+  const note = reason || String(adjustType)
   const bizDate = businessDate || happenedAt || beijingTodayYmd()
   const conn = await pool.getConnection()
   try {
@@ -684,7 +687,14 @@ async function createAdjustment(id, { adjustType = 'discount', amount, accountCo
       requestKey, action: 'payment.record.adjust', userId: operator?.operatorId ?? null,
       resourceType: 'payment_record', resourceId: id,
     })
-    if (reqState.replay) { await conn.commit(); return reqState.responseData }
+    if (reqState.replay) {
+      await assertAdjustmentReplay(conn, reqState.responseData, {
+        recordId: id, userId: operator?.operatorId ?? null, amount: adjText, adjustType, accountCode: finalCode,
+        businessDate: businessDate || happenedAt, reason: note,
+      })
+      await conn.commit()
+      return reqState.responseData
+    }
     const [stmtRows] = await conn.query(
       'SELECT DISTINCT statement_id FROM reconciliation_statement_items WHERE record_id = ? ORDER BY statement_id',
       [id],
@@ -699,7 +709,6 @@ async function createAdjustment(id, { adjustType = 'discount', amount, accountCo
     if (adjUnits > balanceUnits) {
       throw new AppError(`调整金额 ¥${moneyNumber(adjUnits).toFixed(2)} 超出账款未结余额 ¥${moneyNumber(balanceUnits).toFixed(2)}`, 400)
     }
-    const finalCode = String(accountCode || adjustType).trim()
     const newTotalUnits = moneyUnits(record.total_amount) - adjUnits
     const newBalanceUnits = balanceUnits - adjUnits
     const newStatus = newBalanceUnits === 0n ? 3 : moneyUnits(record.paid_amount) > 0n ? 2 : 1
@@ -714,7 +723,7 @@ async function createAdjustment(id, { adjustType = 'discount', amount, accountCo
        VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
       [
         adjustNo, Number(record.type), record.party_id || null, record.party_name, Number(id),
-        String(adjustType), adjText, finalCode, bizDate, reason || String(adjustType),
+        String(adjustType), adjText, finalCode, bizDate, note,
         operator?.operatorId ?? null, operator?.operatorName ?? null,
       ],
     )

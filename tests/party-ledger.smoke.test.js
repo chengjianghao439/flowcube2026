@@ -384,6 +384,18 @@ test('手工账款、转预收预付和退回余额在同一往来账中闭合',
       const result = await convert()
       assert.deepEqual(await convert(), result)
       assert.equal(result.amount, 40.01)
+      for (const change of [{ amount: 40.01 }, { amount: 10.01 }, { businessDate: '2026-01-02' }, { remark: '另一说明' }]) {
+        await assert.rejects(payments.convertExcessToAdvance(id, { businessDate, ...change }, operator, sharedKey),
+          { statusCode: 409, code: 'REQUEST_BODY_CONFLICT' })
+      }
+      assert.deepEqual(await payments.convertExcessToAdvance(id, { convertDate: businessDate }, operator, sharedKey), result)
+      const [legacy] = await pool.query(
+        'UPDATE operation_requests SET request_fingerprint=NULL WHERE request_key=? AND user_id=? AND action=? AND request_fingerprint IS NOT NULL',
+        [sharedKey, operator.operatorId, 'payment.record.convertExcess.' + id],
+      )
+      assert.equal(legacy.affectedRows, 1)
+      assert.deepEqual(await convert(), result)
+      await assert.rejects(payments.convertExcessToAdvance(id, { amount: 5, businessDate }, operator, sharedKey), { code: 'REQUEST_BODY_CONFLICT' })
       assert.equal((await ledger()).summary.closingBalance, -40.01)
       assert.deepEqual(await funds(), before)
       const [rows] = await pool.query(
@@ -447,6 +459,28 @@ test('手工账款、转预收预付和退回余额在同一往来账中闭合',
       await assert.rejects(payments.voidManualRecord(id, operator), { statusCode: 409 })
       assert.equal((await ledger()).summary.closingBalance, 100.11)
     } finally { await pool.query('DELETE FROM inbound_tasks WHERE id=?', [task.insertId]) }
+  })
+
+  for (const type of [1, 2]) await t.test('账款调整按原单与金额、科目、类型、日期、原因回放，方向 ' + type, async t => {
+    const { manual, key, ledger } = await fixture(t, type)
+    const { id } = await manual()
+    const requestKey = key()
+    const body = { amount: 0.12, adjustType: 'discount', accountCode: '6603', businessDate, reason: '本笔折让' }
+    const submit = change => payments.createAdjustment(id, { ...body, ...change }, operator, requestKey)
+    const [original, other] = await Promise.all([submit(), submit()])
+    assert.deepEqual(other, original)
+    const entries = await ledger()
+    for (const change of [
+      { amount: 0.11 }, { adjustType: 'rounding' }, { accountCode: '6701' }, { businessDate: '2026-01-02' }, { reason: '另一笔折让' },
+    ]) {
+      await assert.rejects(submit(change), { statusCode: 409, code: 'REQUEST_BODY_CONFLICT' })
+    }
+    assert.deepEqual(await submit({ businessDate: null, happenedAt: businessDate }), original)
+    assert.deepEqual(await ledger(), entries)
+    const [[record]] = await pool.query('SELECT total_amount, balance FROM payment_records WHERE id=?', [id])
+    assert.deepEqual([Number(record.total_amount), Number(record.balance)], [99.99, 99.99])
+    const [[counts]] = await pool.query('SELECT COUNT(*) AS n FROM payment_adjustments WHERE payment_record_id=?', [id])
+    assert.equal(counts.n, 1)
   })
 
   await t.test('调整原因达到接口上限时保留全文', async t => {
