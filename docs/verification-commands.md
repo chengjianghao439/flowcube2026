@@ -430,6 +430,10 @@ npm run test:permissions
 
 `npm run test:party-profile` 是不启动应用、不连接数据库的真实 routes/service/导入/导出离线回归：仅 stub 数据库、鉴权及库存依赖，覆盖两主档字段、Unicode、原权限/唯一性、旧模板及地址尾列、原行号错误和 276 迁移的条件式源码/元数据计划。已接入 Tests CI static job；迁移 stub 不证明 MySQL 执行。`test:export` 另回读真实 XLSX 的完整名称/地址与换行行高；前端资料表单、跨端规则、打印数据适配和真实打印组件的受控 DOM 用例由既有 `npm --prefix frontend run test:unit` 通配发现并接 CI。GUI、Excel 客户端、真实 DB 与物理打印仍须独立验收。
 
+### 有效预占索引回归
+
+`npm run test:migration-numbering` 核对迁移编号和结构对账的正反例。`npm run dev:test-db -- smoke:audit-remediation-20260924` 先核对 367 新装，再在独立库内复制两张表，验证错序、不可见、异名等价、键列异常、仅第一条索引存在和重跑。保留历史记录逐行对比，用第二个连接分别持有历史和有效记录，检查有效范围当前读只与后者冲突。`npm run dev:test-db -- smoke:qa-role-upgrade` 独立执行新装及升级流程。版本升级仍需从上个正式版的备份恢复副本并验证中断保护。
+
 ### 独立测试库
 
 公共冒烟夹具只复用对应 `SMOKE-` 编号前缀、启用且未删除的主档。库位属于当前仓，供应商按结算方式区分，客户须未设置授信额度。找不到时建立独立样例，不得清空其他客户的授信、复用停用档案或改变已有结算方式。

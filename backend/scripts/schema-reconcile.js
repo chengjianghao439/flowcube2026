@@ -227,6 +227,17 @@ async function main() {
       }
     }
   }
+  if (executedSet.has('367_reservation_active_indexes.sql')) {
+    for (const [key, columns] of [
+      ['stock_reservations.idx_sr_wh_active_ref', 'product_id,warehouse_id,status,ref_type,ref_id'],
+      ['sale_order_expected_bindings.idx_seb_wh_live_sale', 'product_id,warehouse_id,released_at,sale_order_id'],
+    ]) {
+      const index = indexMap.get(key)
+      if (!index?.plainAscending || index.unique || index.columns.join(',') !== columns) {
+        indexProblems.push(`${key} 需要可见的非唯一升序预占索引 (${columns})`)
+      }
+    }
+  }
   const ok = missing.length === 0 && uniqueProblems.length === 0 && columnProblems.length === 0 && indexProblems.length === 0
   console.log('═'.repeat(60))
   console.log('  Schema 对账')
