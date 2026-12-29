@@ -368,6 +368,8 @@ npm run test:permissions
 
 同一原始精度的存量金额在 MySQL 内按 DECIMAL 等值核对。账款、分录、收付款、资金流水、月结和报销相差 0.0001，或发票价税与凭证借贷相差 0.01，均须提示。收付款单同步核对状态、负数及超额核销。此规则不适用于单价乘数量、订单分摊等需另算的中间值。
 
+往来归属异常只做只读提示，按原始业务凭据核实，不能按名称自动改账。原单和手工账都有编号时 `payment_party_identity` 报冲突。`payment_adjustment_identity` 按账款编号汇总生效调账，含缺账款、方向冲突和相互矛盾的往来编号，已冲销行不参与。`receipt_entry_identity` 从核销分录核对收付款单和原账归属，双方均无编号的旧账不靠同名确定归属。`statement_party_identity` 检查月结是否混入其他方向、其他单位或部分未归属成员，抬头缺编号、明细编号一致的历史单保留。`sale_return_source` 同时核对销售退货的客户编号。新样本只含内部编号与计数，不输出往来名称。
+
 `statement_projection` 保留旧版超收疑点并核对单头。按全单应收付合计封顶，草稿保持不变，已确认的零额单有成员时已结清。看 `projection_mismatch` 判断单头金额或状态是否过期。若为 0 且 `review_reason=excess_paid`，单头已正确封顶，仅需核查原账超收后的退款或转余额处理。原账合计 `source_paid` 与应记 `expected_settled` 分开列示。扫描只读，不能按样本自动修账。
 
 `purchase_payable_projection` 保留原先大于一分的疑点。仅旧单整分、未发现来源冲突时也报告恰好一分差异。缺应付按零比较，未发现差额不代表已验证冻结分摊。若 `expected_amount` 为空，按 `review_reason` 人工核对冻结计价依据（`frozen_cash_basis`）、原单来源（`source_identity`）或历史精度（`legacy_precision`），不可按空值补零。回归在 `npm run repair:smoke-ephemeral` 的专属库执行，含混单、旧单、分摊、批量差异计数与样本上限。

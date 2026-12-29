@@ -25,6 +25,7 @@ test('一致性扫描：状态口径、真实异常与完整计数', async t => 
     await verifySourceChecks(t, c)
     await verifyMoneyChecks(t, c)
     await verifyReservationCoverage(t, c)
+    await verifyPartyChecks(t, c)
     await c.query("INSERT INTO inbound_tasks(id,task_no,warehouse_id,status,audit_status) VALUES(9001,'TEST-AUDIT-9001',9001,3,0)")
     await c.query("INSERT INTO inbound_task_items(id,task_id,product_id,product_name,ordered_qty,received_qty,putaway_qty) VALUES(9001,9001,9001,'模拟商品',1,1,0)")
     await t.test('待上架且已收未上架，不误报已完成数量缺失', async () => {
@@ -236,6 +237,56 @@ async function verifySourceChecks(t, c) {
       (93709,'AUDIT-C-9',91,901,2,0,2,93602,NULL,NULL)`)
     assert.deepEqual(await checkRows(c, 'task_lock_leak', 93701, 93709), [93702, 93703, 93704, 93705])
   }))
+}
+
+async function verifyPartyChecks(t, c) {
+  const verify = (name, expected) => t.test('往来归属：' + name, () => withFixture(c, async () => {
+    await seedPartyCases(c)
+    assert.deepEqual(await checkRows(c, name, 95101, 95199), expected)
+  }))
+  await verify('payment_party_identity', [95102, 95104])
+  await verify('payment_adjustment_identity', [95101, 95103, 95106, 95107, 95199])
+  await verify('receipt_entry_identity', [95102, 95103, 95105, 95106, 95107, 95108])
+  await verify('statement_party_identity', [95102, 95103, 95104, 95105])
+  await verify('sale_return_source', [95102])
+}
+
+async function seedPartyCases(c) {
+  // 同名、编号跨类型相同、原单保留但手工编号缺失，与真正冲突要区分。
+  await c.query(`INSERT INTO sale_orders(id,order_no,customer_id,customer_name,warehouse_id,warehouse_name,operator_id,operator_name)
+    VALUES(95101,'A-S1',52,'往来',1,'测试仓',1,'测试'),(95102,'A-S2',52,'往来',1,'测试仓',1,'测试')`)
+  await c.query(`INSERT INTO purchase_orders(id,order_no,supplier_id,supplier_name,warehouse_id,warehouse_name,operator_id,operator_name)
+    VALUES(95103,'A-P3',52,'往来',1,'测试仓',1,'测试'),(95104,'A-P4',52,'往来',1,'测试仓',1,'测试')`)
+  await c.query(`INSERT INTO sale_returns(id,return_no,sale_order_id,sale_order_no,customer_id,customer_name,warehouse_id,warehouse_name,operator_id,operator_name)
+    VALUES(95101,'A-RT1',95101,'A-S1',52,'旧称',1,'测试仓',1,'测试'),
+          (95102,'A-RT2',95102,'A-S2',53,'往来',1,'测试仓',1,'测试')`)
+  await c.query(`INSERT INTO payment_records(id,type,order_id,order_no,party_id,party_name,total_amount,balance) VALUES
+    (95101,2,95101,'A-S1',NULL,'旧称',50,50),(95102,2,95102,'A-S2',53,'往来',50,50),
+    (95103,1,95103,'A-P3',NULL,'往来',50,50),(95104,1,95104,'A-P4',54,'往来',50,50),
+    (95105,2,NULL,'M1',52,'往来',50,50),(95106,2,NULL,'M2',NULL,'往来',50,50),
+    (95107,2,NULL,'M3',53,'往来',50,50),(95108,2,NULL,'M4',NULL,'往来',50,50),
+    (95109,2,NULL,'M5',52,'往来',50,50),(95110,2,NULL,'M6',52,'往来',50,50),
+    (95111,2,NULL,'M7',NULL,'往来',50,50)`)
+  // 生效错单位、方向、矛盾的两条旧折让、缺原账。已冲销和历史缺编号不误报。
+  await c.query(`INSERT INTO payment_adjustments
+    (adjust_no,adjust_type,payment_record_id,party_type,party_id,amount,account_code,business_date,reason,status) VALUES
+    ('A-1','discount',95101,2,53,1,'6603',CURDATE(),'测试',1),('A-2','discount',95103,1,54,1,'6603',CURDATE(),'测试',1),
+    ('A-3','discount',95105,2,NULL,1,'6603',CURDATE(),'测试',1),('A-4','discount',95105,2,99,1,'6603',CURDATE(),'测试',2),
+    ('A-5','discount',95106,2,52,1,'6603',CURDATE(),'测试',1),('A-6','discount',95106,2,53,1,'6603',CURDATE(),'测试',1),
+    ('A-7','discount',95107,1,53,1,'6603',CURDATE(),'测试',1),('A-8','discount',95199,2,52,1,'6603',CURDATE(),'测试',1)`)
+  await c.query(`INSERT INTO payment_receipts(id,receipt_no,type,party_id,party_name,amount,balance,payment_date) VALUES
+    (95101,'AR-1',2,52,'往来',20,20,CURDATE()),(95102,'AR-2',2,53,'往来',20,20,CURDATE()),
+    (95103,'AR-3',1,52,'往来',20,20,CURDATE()),(95104,'AR-4',2,NULL,'往来',20,20,CURDATE())`)
+  await c.query(`INSERT INTO payment_entries(id,record_id,receipt_id,amount,payment_date) VALUES
+    (95101,95101,95101,1,CURDATE()),(95102,95101,95102,1,CURDATE()),(95103,95101,95103,1,CURDATE()),
+    (95104,95106,95104,1,CURDATE()),(95105,95106,95101,1,CURDATE()),(95106,95101,95199,1,CURDATE()),
+    (95107,95101,95104,1,CURDATE()),(95108,95102,95102,1,CURDATE()),(95109,95101,NULL,1,CURDATE())`)
+  await c.query(`INSERT INTO reconciliation_statements(id,statement_no,type,party_id,party_name) VALUES
+    (95101,'A-01',2,NULL,'往来'),(95102,'A-02',2,52,'往来'),(95103,'A-03',2,NULL,'往来'),
+    (95104,'A-04',2,NULL,'往来'),(95105,'A-05',2,52,'往来'),(95106,'A-06',2,NULL,'往来')`)
+  await c.query(`INSERT INTO reconciliation_statement_items(statement_id,record_id,order_no,total_amount) VALUES
+    (95101,95101,'A-S1',50),(95102,95106,'M2',50),(95103,95105,'M1',50),(95103,95107,'M3',50),
+    (95104,95109,'M5',50),(95104,95108,'M4',50),(95105,95103,'A-P3',50),(95106,95111,'M7',50)`)
 }
 
 async function verifyMoneyChecks(t, c) {

@@ -3,7 +3,8 @@
 const path = require('node:path')
 const tables = ['sale_orders', 'sale_order_items', 'warehouse_tasks', 'warehouse_task_items',
   'purchase_orders', 'purchase_order_items', 'inbound_tasks', 'inbound_task_items',
-  'payment_records', 'payment_entries', 'payment_receipts', 'reconciliation_statements',
+  'payment_records', 'payment_entries', 'payment_receipts', 'payment_adjustments',
+  'reconciliation_statements', 'reconciliation_statement_items',
   'sale_returns', 'purchase_returns', 'return_tasks', 'refund_orders', 'fin_invoices',
   'acct_vouchers', 'acct_voucher_entries', 'finance_accounts', 'finance_account_transactions',
   'inventory_containers', 'inventory_stock', 'stock_reservations', 'sale_order_expected_bindings', 'transfer_orders',
@@ -23,6 +24,44 @@ add('payment_source_identity', `SELECT p.id,p.type,p.order_id,p.order_no,
   FROM payment_records p LEFT JOIN sale_orders s ON p.type=2 AND s.id=p.order_id
   LEFT JOIN purchase_orders b ON p.type=1 AND b.id=p.order_id WHERE p.order_id IS NOT NULL
   AND (CASE WHEN p.type=2 THEN s.id ELSE b.id END IS NULL OR p.order_no<>CASE WHEN p.type=2 THEN s.order_no ELSE b.order_no END)`)
+// 与单据往来账和授信同源。手工账款保留明确编号，原单与账款冲突须独立报告。
+const paymentOwners = `owners AS (
+  SELECT p.id,p.type,p.order_id,p.party_id,
+    COALESCE(s.customer_id,b.supplier_id) source_id,
+    COALESCE(s.customer_id,b.supplier_id,p.party_id) owner_id
+  FROM payment_records p
+  LEFT JOIN sale_orders s ON p.type=2 AND s.id=p.order_id
+  LEFT JOIN purchase_orders b ON p.type=1 AND b.id=p.order_id
+)`
+add('payment_party_identity', `WITH ${paymentOwners}
+  SELECT id,type,order_id,party_id,source_id FROM owners
+  WHERE type NOT IN (1,2) OR party_id<=0 OR source_id<=0 OR party_id<>source_id`)
+// 调账按账款归并，冲销单保留但不参与生效调整的归属核对。
+add('payment_adjustment_identity', `WITH ${paymentOwners}, active AS (
+    SELECT payment_record_id id,MIN(party_type) min_type,MAX(party_type) max_type,
+      MIN(party_id) min_party,MAX(party_id) max_party,COUNT(*) adjustments
+    FROM payment_adjustments WHERE status=1 AND payment_record_id IS NOT NULL GROUP BY payment_record_id
+  )
+  SELECT a.*,p.type,p.owner_id FROM active a LEFT JOIN owners p ON p.id=a.id
+  WHERE p.id IS NULL OR a.min_type<>p.type OR a.max_type<>p.type OR a.min_party<=0
+    OR a.min_party<>a.max_party OR a.min_party<>p.owner_id`)
+add('receipt_entry_identity', `WITH ${paymentOwners}
+  SELECT e.id,e.record_id,e.receipt_id,p.type record_type,r.type receipt_type,p.owner_id,r.party_id
+  FROM payment_entries e LEFT JOIN payment_receipts r ON r.id=e.receipt_id
+  LEFT JOIN owners p ON p.id=e.record_id
+  WHERE e.receipt_id IS NOT NULL AND (r.id IS NULL OR r.deleted_at IS NOT NULL OR p.id IS NULL
+    OR r.type<>p.type OR NOT (r.party_id<=>p.owner_id))`)
+// 无编号的历史抬头允许全部未归属或全部同一单位。只看 MIN/MAX 会漏掉部分 NULL。
+add('statement_party_identity', `WITH ${paymentOwners}, member_owners AS (
+    SELECT i.statement_id,COUNT(*) members,COUNT(p.owner_id) known_members,
+      MIN(p.type) min_type,MAX(p.type) max_type,MIN(p.owner_id) min_party,MAX(p.owner_id) max_party
+    FROM reconciliation_statement_items i JOIN owners p ON p.id=i.record_id GROUP BY i.statement_id
+  )
+  SELECT s.id,s.type,s.party_id,m.members,m.known_members,m.min_type,m.max_type,m.min_party,m.max_party
+  FROM reconciliation_statements s JOIN member_owners m ON m.statement_id=s.id
+  WHERE s.deleted_at IS NULL AND (s.type<>m.min_type OR s.type<>m.max_type OR m.min_party<>m.max_party
+    OR (m.known_members>0 AND m.known_members<m.members)
+    OR (s.party_id IS NOT NULL AND NOT (s.party_id<=>m.min_party)))`)
 // 原账与流水都是 DECIMAL 定点值，直接按原精度比较。明细乘单价等需分摊的估算另按各自规则核查。
 add('payment_arithmetic', `SELECT id,type,total_amount,paid_amount,balance,status FROM payment_records
   WHERE balance<>GREATEST(0,total_amount-paid_amount) OR total_amount<0 OR paid_amount<0
@@ -131,7 +170,8 @@ add('legacy_purchase_receiving_overlap', `SELECT t.id,t.task_no,o.id purchase_id
 add('inbound_quantities', `SELECT id,task_id,received_qty,putaway_qty FROM inbound_task_items WHERE received_qty<0 OR putaway_qty<0 OR putaway_qty>received_qty+0.0001`)
 add('sale_return_source', `SELECT r.id,r.return_no,r.sale_order_id source_id,r.sale_order_no source_no
   FROM sale_returns r LEFT JOIN sale_orders o ON o.id=r.sale_order_id
-  WHERE r.deleted_at IS NULL AND r.sale_order_id IS NOT NULL AND (o.id IS NULL OR o.order_no<>r.sale_order_no)`)
+  WHERE r.deleted_at IS NULL AND r.sale_order_id IS NOT NULL
+    AND (o.id IS NULL OR o.order_no<>r.sale_order_no OR NOT (r.customer_id<=>o.customer_id))`)
 add('purchase_return_source', purchaseReturnSource)
 add('return_quantities', `SELECT id,task_id,received_qty,checked_qty,rejected_qty,putaway_qty FROM return_task_items
   WHERE received_qty<0 OR checked_qty<0 OR rejected_qty<0 OR putaway_qty<0 OR checked_qty>received_qty+0.0001
