@@ -5,7 +5,7 @@ const { assertQtyPrecision } = require('../../utils/qtyPrecision')
 const { roundQty, round8 } = require('../../utils/unitConversion')
 const { projectCommercialRefund } = require('./sale.commercial-money.math')
 const { refundEstimateUpperBound } = require('./sale.commercial-refund-budget')
-const { invalid } = require('./sale.commercial-money')
+const { invalid, lockConfirmedDispatch, assertReceivableRow } = require('./sale.commercial-ledger')
 const cash=require('../../utils/cashMoney')
 const EXECUTION_CONNECTION=Symbol('commercialReturnConnection')
 const {financialTarget,financialRefundDelta,financialRefundEstimate,legacyFinancialRefundEstimate}=require('./sale.commercial-financial')
@@ -115,7 +115,7 @@ async function lockExecution(conn,taskId) {
   return {orderId,returnId:Number(ret.id),taskId:Number(taskId),basis:{orderGross:cash.cashText(g),discount:cash.cashText(d)},[EXECUTION_CONNECTION]:conn}
 }
 
-async function complete(conn,returnId,taskId,context=null) {
+async function complete(conn, returnId, taskId, context = null, customerId = null) {
   if(!context||context[EXECUTION_CONNECTION]!==conn||context.returnId!==Number(returnId)||context.taskId!==Number(taskId))invalid('缺少本事务库存动作前的套单分位来源证明')
   const [qa]=await conn.query('SELECT id,return_item_id,checked_qty,rejected_qty,putaway_qty FROM return_task_items WHERE task_id=? ORDER BY id FOR UPDATE',[taskId])
   const [sourceItems]=await conn.query(`SELECT sri.id,sri.dispatch_component_id,m.source_qty,m.confirmed_amount,g.order_id FROM sale_return_items sri
@@ -125,18 +125,22 @@ async function complete(conn,returnId,taskId,context=null) {
   const items=sourceItems.map(i=>{const q=qaByItem.get(Number(i.id));if(!q)invalid('退货明细缺少真实QA行');return {...i,taskItemId:q.id,checked_qty:q.checked_qty,rejected_qty:q.rejected_qty,putaway_qty:q.putaway_qty}})
   if(!items.length)invalid('退货明细缺少原出库批次')
   if(Number(items[0].order_id)!==context.orderId)invalid('套单实际退货与预锁来源不一致')
-  // 同一应收串行化不同组件的净额分配；其已加入的对账单须先锁。
+  // 等待库存锁期间可能有新的实发，不能用锁定退货来源时的早期快照还原整单应收。
+  const dispatch = await lockConfirmedDispatch(conn, context.orderId)
+  // 同一应收串行化不同组件的净额分配，其已加入的对账单须先锁。
   context.paymentContext = await require('../returns/returns.helpers').lockReturnPaymentRecord(conn, {
-    recordType:2, orderId:context.orderId,
+    recordType: 2, orderId: context.orderId, sourcePartyId: customerId,
   })
   const ar = context.paymentContext?.record
-  if(ar)for(const field of ['total_amount','paid_amount','balance'])cash.storedCashCents(ar[field],`原套单应收${field}`)
+  const adjusted = context.paymentContext?.adjusted ?? 0n
   const [allReceipts]=await conn.query('SELECT refund_amount,financial_amount FROM sale_commercial_refund_receipts WHERE order_id=? ORDER BY id FOR SHARE',[items[0].order_id])
   let beforeCents=allReceipts.reduce((n,r)=>n+cash.storedCashCents(r.refund_amount,'原套单已退毛额'),0n),actualFinancial=allReceipts.reduce((n,r)=>n+cash.storedCashCents(r.financial_amount,'原套单已退实际净额'),0n)
   const financialBasis=context.basis
   if(actualFinancial!==financialTarget(financialBasis,cash.cashText(beforeCents)))invalid('原套单已退实际净额与分预算不一致，保留原账待核')
   if(!ar&&cash.storedCashCents(financialBasis.orderGross,'原套单合计')!==cash.storedCashCents(financialBasis.discount,'原套单折扣')&&(beforeCents>0n||items.some(i=>cash.storedCashCents(i.confirmed_amount,'原组件预算')>0n)))invalid('缺少原已发正额应收互斥事实')
   const ids=[...new Set(items.map(i=>Number(i.dispatch_component_id)))]
+  // 先独立核实历史冲回和已发净额，再分配本次退货，零分尾差也要核对原账。
+  assertReceivableRow({ previousReceivable: cash.cashNumber(dispatch.earned - actualFinancial) }, ar, adjusted)
   const [previous]=await conn.query('SELECT dispatch_component_id,return_task_item_id,qualified_qty,refund_amount FROM sale_commercial_refund_receipts WHERE dispatch_component_id IN (?) ORDER BY id FOR SHARE',[ids])
   // Only completed immutable execution proof is inspected, never another SR or
   // an in-progress task. This current read also works after waiting in RR.

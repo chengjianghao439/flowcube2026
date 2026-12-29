@@ -10,7 +10,7 @@ function adjustmentReview() {
 
 // 仅在原账款锁内调用。调账也先锁同一条账款，当前读能看到等待期间已提交的调整。
 // 冲销单不再减少应收付，金额或归属不清时不得用重新汇总覆盖原账款。
-async function activeAdjustmentCents(conn, record, type, sourcePartyId = null) {
+async function activeAdjustmentSummary(conn, record, type, sourcePartyId = null) {
   let partyId = checkedPartyId(record.party_id, sourcePartyId, adjustmentReview)
   const [rows] = await conn.query(
     `SELECT party_type, party_id, amount, status
@@ -26,7 +26,12 @@ async function activeAdjustmentCents(conn, record, type, sourcePartyId = null) {
     partyId = checkedPartyId(row.party_id, partyId, adjustmentReview)
     total += cents
   }
-  return total
+  return { cents: total, partyId }
+}
+
+async function activeAdjustmentCents(conn, record, type, sourcePartyId = null) {
+  const { cents } = await activeAdjustmentSummary(conn, record, type, sourcePartyId)
+  return cents
 }
 
 function netAfterAdjustments(sourceCents, adjustmentCents) {
@@ -34,4 +39,4 @@ function netAfterAdjustments(sourceCents, adjustmentCents) {
   return sourceCents - adjustmentCents
 }
 
-module.exports = { activeAdjustmentCents, netAfterAdjustments, adjustmentReview }
+module.exports = { activeAdjustmentSummary, activeAdjustmentCents, netAfterAdjustments, adjustmentReview }

@@ -52,7 +52,7 @@ function fixture({legacy=false,price='0.33333333',quantity=3,gross='1.00',receiv
   throw Error('Unexpected SQL '+q)
  }}
  const adjustmentRules = require('../backend/src/modules/payments/record-adjustments')
- const payment=load('modules/returns/returns.helpers.js',{'../payments/payment-balances':paymentBalances,'../payments/record-adjustments':adjustmentRules,'../../utils/cashMoney':cash,'../../utils/AppError':AppError,'../../utils/codeGenerator':{},'../payments/payment-events.service':{PAYMENT_EVENT:{},record:async()=>{}},'../payments/reconciliation-statements.service':{refreshSettlement:async()=>{}},'../../utils/requestContext':{getRequestId:()=>null},'../purchase/purchase.cash-money':purchase})
+ const payment=load('modules/returns/returns.helpers.js',{'../payments/party-identity':require('../backend/src/modules/payments/party-identity'),'../payments/payment-balances':paymentBalances,'../payments/record-adjustments':adjustmentRules,'../../utils/cashMoney':cash,'../../utils/AppError':AppError,'../../utils/codeGenerator':{},'../payments/payment-events.service':{PAYMENT_EVENT:{},record:async()=>{}},'../payments/reconciliation-statements.service':{refreshSettlement:async()=>{}},'../../utils/requestContext':{getRequestId:()=>null},'../purchase/purchase.cash-money':purchase})
  const locks=load('modules/returns/returns.purchase-lock.js',{'../../utils/AppError':AppError,'../../utils/warehouseScope':scope,'../../utils/statusTransition':transition,'../purchase/purchase.cash-money':purchase})
  const returnEvents={RETURN_EVENT:{},record:async(...a)=>events.push(a)}
  const shipment=load('modules/returns/returns.shipment-command.js',{

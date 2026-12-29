@@ -2,31 +2,18 @@
 // Commercial money adapters only; quantities remain WT/WTI and real QA facts.
 const cash=require('../../utils/cashMoney')
 const {financialTarget,assertLegacyCut}=require('./sale.commercial-financial')
-const AppError = require('../../utils/AppError')
-const { hasValidNetBalance } = require('../payments/payment-balances')
-const { adjustmentReview } = require('../payments/record-adjustments')
+const { invalid, assertReceivableRow, lockConfirmedDispatch } = require('./sale.commercial-ledger')
 const { loadGroups } = require('./sale.commercial-store')
 const { snapshot } = require('./sale.commercial-resolver')
 const { projectCommercialBatch } = require('./sale.commercial-money.math')
 const { roundQty } = require('../../utils/unitConversion')
-function invalid(reason) { throw new AppError(`套单执行记录不完整：${reason}`,409,'SALE_COMMERCIAL_SOURCE_INVALID') }
 async function orderMoney(conn, orderId, currentTaskId = null) {
-  // Current reads select only evidence rows, never the source-budget mutex or another return document.
-  const [dispatch] = await conn.query('SELECT id,task_id,confirmed_gross,basis_origin,order_gross_basis,discount_basis FROM sale_dispatch_groups WHERE order_id=? AND confirmed_at IS NOT NULL ORDER BY id FOR SHARE', [orderId])
-  if(dispatch.some(d=>!['real_confirmation','legacy_verified'].includes(d.basis_origin)))invalid('原出库批次的折扣依据尚未核对')
-  if (dispatch.some(d => d.confirmed_gross == null)) invalid('原出库批次缺少成交金额')
+  const { basis, gross, earned, previous } = await lockConfirmedDispatch(conn, orderId, currentTaskId)
   const [returns] = await conn.query('SELECT id,refund_amount,financial_amount FROM sale_commercial_refund_receipts WHERE order_id=? ORDER BY id FOR SHARE', [orderId])
   if(returns.some(r=>r.financial_amount==null))invalid('原退货批次缺少实际账款减少额')
-  const gross=dispatch.reduce((n,d)=>n+cash.storedCashCents(d.confirmed_gross,'套单已确认毛额'),0n),returned=returns.reduce((n,r)=>n+cash.storedCashCents(r.refund_amount,'套单已退毛额'),0n),actual=returns.reduce((n,r)=>n+cash.storedCashCents(r.financial_amount,'套单实际已退净额'),0n)
-  const basis=dispatch.length?{orderGross:dispatch[0].order_gross_basis,discount:dispatch[0].discount_basis}:{orderGross:0,discount:0}
-  if(dispatch.some(d=>cash.storedCashCents(d.order_gross_basis,'套单原总额')!==cash.storedCashCents(basis.orderGross)||cash.storedCashCents(d.discount_basis,'套单原折扣')!==cash.storedCashCents(basis.discount)))invalid('套单出库依据不一致')
-  if(actual!==financialTarget(basis,cash.cashText(returned)))invalid('套单已退实际净额与原分预算不一致')
-  // 本批已写入出库明细。按当前任务剔除本批贡献，还原补发前的成交净额，核对应收与财务折让。
-  // 关闭未发余量没有新任务，原已发净额保持不变。
-  const earned = financialTarget(basis, cash.cashText(gross))
-  const batch = currentTaskId == null ? 0n : dispatch.reduce((sum, row) =>
-    Number(row.task_id) === Number(currentTaskId) ? sum + cash.storedCashCents(row.confirmed_gross) : sum, 0n)
-  const previous = batch === 0n ? earned : financialTarget(basis, cash.cashText(gross - batch))
+  const returned = returns.reduce((n, row) => n + cash.storedCashCents(row.refund_amount, '套单已退毛额'), 0n)
+  const actual = returns.reduce((n, row) => n + cash.storedCashCents(row.financial_amount, '套单实际已退净额'), 0n)
+  if (actual !== financialTarget(basis, cash.cashText(returned))) invalid('套单已退实际净额与原分预算不一致')
   return {
     returnedFinancial: cash.cashNumber(actual),
     shippedGross: cash.cashNumber(gross),
@@ -37,22 +24,6 @@ async function orderMoney(conn, orderId, currentTaskId = null) {
   }
 
 }
-// 只有首次实发或此前净应收为零时允许没有原账款。不能让补发或关闭余量掩盖前次差额。
-function assertReceivableRow(money, record, adjusted = 0n) {
-  const prior = cash.storedCashCents(money.previousReceivable, '套单原实发净额')
-  if (!record) {
-    if (prior !== 0n || adjusted !== 0n) invalid('缺少原已发应收，请核对原出库和退货记录')
-    return
-  }
-  const total = cash.storedCashCents(record.total_amount, '原套单应收总额')
-  const paid = cash.storedCashCents(record.paid_amount, '原套单应收已收金额')
-  const balance = cash.storedCashCents(record.balance, '原套单应收余额')
-  if (total + adjusted !== prior || !hasValidNetBalance(total, paid, balance)) {
-    if (adjusted > 0n) throw adjustmentReview()
-    invalid('原应收或余额与已发、已退金额不符，请核对原账和实收分录')
-  }
-}
-
 async function prepareShipment(conn, task, sale) {
   let policy = sale.cash_policy
   if (!Object.hasOwn(sale,'cash_policy')) {

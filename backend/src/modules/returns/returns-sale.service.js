@@ -958,7 +958,9 @@ async function syncSaleReturnCompleted(conn, returnId, { taskId, taskNo,ordinary
   )
   const model = await verifiedReturnSource(conn, retRow)
   const ordinaryFinancial=model?.commercial_model === 'kit-v1' ? null : await ordinaryReturnMoney.complete(conn,returnId,taskId,ordinaryReturnContext)
-  const totalAmount=model?.commercial_model === 'kit-v1' ? await commercialReturns.complete(conn,returnId,taskId,commercialReturnContext) : ordinaryFinancial ?? cashNumber(roundCashCents(ordinaryAmount))
+  const totalAmount = model?.commercial_model === 'kit-v1'
+    ? await commercialReturns.complete(conn, returnId, taskId, commercialReturnContext, model.customer_id)
+    : ordinaryFinancial ?? cashNumber(roundCashCents(ordinaryAmount))
   if (retRow.sale_order_id && totalAmount > 0) {
     await adjustPaymentRecordForReturn(conn, {
       recordType: 2,

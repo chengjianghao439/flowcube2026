@@ -5,6 +5,11 @@ const { PAYMENT_EVENT, record: recordPaymentEvent } = require('../payments/payme
 const statementSvc = require('../payments/reconciliation-statements.service')
 const { assertNetBalance, hasValidNetBalance } = require('../payments/payment-balances')
 const { getRequestId } = require('../../utils/requestContext')
+const { activeAdjustmentSummary, adjustmentReview } = require('../payments/record-adjustments')
+const { checkedPartyId } = require('../payments/party-identity')
+
+// 只承认本服务在调用方事务内锁定的原对象。套单分配净额与实际冲账共用一份依据。
+const returnPaymentLocks = new WeakMap()
 
 const genNo = (conn, prefix, table, col) => generateDailyCode(conn, prefix, table, col)
 
@@ -14,7 +19,7 @@ function returnAmountCents(amount, label) {
   return cents
 }
 
-async function lockReturnPaymentRecord(conn, { recordType, orderId, orderNo }) {
+async function lockReturnPaymentRecord(conn, { recordType, orderId, orderNo, sourcePartyId = null }) {
   const params = [recordType]
   let where = 'type=?'
   if (orderId) {
@@ -67,7 +72,14 @@ async function lockReturnPaymentRecord(conn, { recordType, orderId, orderNo }) {
     throw new AppError('账款或对账关系已变化，请刷新后核对退货账款', 409, 'RETURN_PAYMENT_CONTEXT_CHANGED')
   }
 
-  return { record, stmtRows }
+  const { cents, partyId } = await activeAdjustmentSummary(conn, record, Number(recordType), sourcePartyId)
+  const context = Object.freeze({
+    record: Object.freeze(record),
+    stmtRows: Object.freeze(stmtRows.map(row => Object.freeze(row))),
+    adjusted: cents,
+  })
+  returnPaymentLocks.set(context, { conn, partyId })
+  return context
 }
 
 async function adjustPaymentRecordForReturn(conn, {
@@ -84,10 +96,11 @@ async function adjustPaymentRecordForReturn(conn, {
   paymentContext = null,
 }) {
   const returnCents = returnAmountCents(amount, '退货实际冲减金额')
-  const locked = paymentContext ?? await lockReturnPaymentRecord(conn, { recordType, orderId, orderNo })
+  const locked = paymentContext ?? await lockReturnPaymentRecord(conn, { recordType, orderId, orderNo, sourcePartyId })
   if (!locked) return null
-  const { record, stmtRows } = locked
-  if (Number(record.type) !== Number(recordType)
+  const proof = returnPaymentLocks.get(locked)
+  const { record, stmtRows, adjusted } = locked
+  if (proof?.conn !== conn || Number(record.type) !== Number(recordType)
       || (orderId != null && Number(record.order_id) !== Number(orderId))
       || (orderNo && record.order_no !== orderNo)) {
     throw new AppError('退货原单与已锁账款不一致，请核对退货来源', 409, 'RETURN_PAYMENT_CONTEXT_CHANGED')
@@ -96,9 +109,9 @@ async function adjustPaymentRecordForReturn(conn, {
   const totalCents = storedCashCents(record.total_amount, '原账款总额')
   const paidCents = storedCashCents(record.paid_amount, '原账款已收付')
   const balanceCents = storedCashCents(record.balance, '原账款余额')
-  // 新旧收退货均验证单位一致。折让已经计入净额，只在核对原始预算时加回。
-  const { activeAdjustmentCents } = require('../payments/record-adjustments')
-  const adjusted = await activeAdjustmentCents(conn, record, Number(recordType), sourcePartyId)
+  // 预锁时可能还未传入原单单位。即使原账未保存单位，也须与全部生效调整一致。
+  checkedPartyId(proof.partyId, sourcePartyId, adjustmentReview)
+  returnPaymentLocks.delete(locked)
   // 核销可能在退货确认后变化。在行锁内复核，保留普通销售原有的来源异常提示。
   if (expectedTotal != null) {
     if (totalCents + adjusted !== storedCashCents(expectedTotal, '已发已退预计应收')

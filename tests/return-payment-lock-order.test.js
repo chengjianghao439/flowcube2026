@@ -62,6 +62,7 @@ function fixture({ movedMember = false, movedRecord = false, paid = 20, balance 
     '../../utils/codeGenerator': {}, '../../utils/decimalMoney': require('../backend/src/utils/decimalMoney'), '../../constants/settlementType': { SETTLEMENT_TYPE: { MONTHLY: 2 } }, '../../utils/pagination': {},
   })
   const helpers = load('modules/returns/returns.helpers.js', {
+    '../payments/party-identity': require('../backend/src/modules/payments/party-identity'),
     '../payments/payment-balances': require('../backend/src/modules/payments/payment-balances'),
     '../payments/record-adjustments': require('../backend/src/modules/payments/record-adjustments'),
     '../../utils/AppError': AppError, '../../utils/codeGenerator': {}, '../../utils/cashMoney': require('../backend/src/utils/cashMoney'),
@@ -378,4 +379,23 @@ test('确认和实际退货均不得以负冲减额增记原账款', async () =>
     assert.equal(f.updates.length, 0)
     assert.ok(!f.events.includes('event'))
   }
+})
+
+test('退货分摊复用同一连接和原账款的折让依据，复制或二次冲减须拒绝', async () => {
+  const f = fixture({ recordType: 2, adjustments: [{ status: 1, party_type: 2, party_id: 9, amount: '0.30' }] })
+  const params = { ...saleInput, sourcePartyId: 9 }
+  const paymentContext = await f.helpers.lockReturnPaymentRecord(f.conn, params)
+  const apply = (conn, context) => f.helpers.adjustPaymentRecordForReturn(conn,
+    { ...params, paymentContext: context, expectedTotal: 100.30 })
+  const changed = { statusCode: 409, code: 'RETURN_PAYMENT_CONTEXT_CHANGED' }
+  await assert.rejects(apply({ query: async () => { throw Error('不得交给另一连接') } }, paymentContext), changed)
+  await assert.rejects(apply(f.conn, { ...paymentContext }), changed)
+  assert.equal(f.updates.length, 0)
+  assert.equal(paymentContext.adjusted, 30n)
+  assert.equal(f.events.filter(e => e === 'adjustments:S').length, 1)
+  const applied = await apply(f.conn, paymentContext)
+  assert.equal(applied.newTotal, 90)
+  await assert.rejects(apply(f.conn, paymentContext), changed)
+  assert.equal(f.events.filter(e => e === 'adjustments:S').length, 1)
+  assert.equal(f.events.filter(e => e === 'writeAP').length, 1)
 })

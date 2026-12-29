@@ -696,6 +696,7 @@ async function main() {
       await http(`/return-tasks/${rt}/check`,{productId:original.productId,passedQty:1,rejectedQty:0},{pda:true})
       const [c]=await q("SELECT id FROM inventory_containers WHERE source_ref_type='sale_return' AND source_ref_id=? AND status=4",[rt])
       let concurrentStatement
+      const crossedPutawayKey = randomUUID()
       await actualShip(taskB,{beforeShip:async(send)=>{
         if (first === 'ship') {
           // 先让财务在第二批出库读取对账归属后独立建单。核对整笔出库是否回滚，随后沿原键继续。
@@ -710,6 +711,28 @@ async function main() {
             ar: await q('SELECT total_amount, paid_amount, balance FROM payment_records WHERE id=?', [ar.id]),
           })
           const before = await shipmentFacts()
+          // 已发首批 90 元，故意把应收与余额一起改错一分，模拟仅对账款自身核对会漏掉的错误。
+          const settlement = async () => ({
+            shipment: await shipmentFacts(),
+            receipt: await q('SELECT id,financial_amount FROM sale_commercial_refund_receipts WHERE order_id=?', [crossed.id]),
+            status: await q('SELECT status FROM sale_returns WHERE id=?', [sr.id]),
+            returned: await q('SELECT status,remaining_qty,location_id FROM inventory_containers WHERE id=?', [c.id]),
+            success: await q('SELECT id FROM operation_requests WHERE request_key=? AND status=1', [crossedPutawayKey]),
+          })
+          await q('UPDATE payment_records SET total_amount=90.01,balance=90.01 WHERE id=?', [ar.id])
+          try {
+            const initialReturn = await settlement()
+            const conflict = await http('/return-tasks/' + rt + '/putaway',
+              { containerId: Number(c.id), locationId: fixture.locationId }, { pda: true, key: crossedPutawayKey })
+              .then(() => null, error => error)
+            const after = await settlement()
+            console.log('套单实际退货核对历史净应收', conflict?.status || 200, '退货后应收', +after.shipment.ar[0].total_amount)
+            assert.equal(conflict?.status, 409, conflict?.message)
+            assert.equal(conflict.code, 'SALE_COMMERCIAL_SOURCE_INVALID')
+            assert.deepEqual(after, initialReturn)
+          } finally {
+            await q('UPDATE payment_records SET total_amount=90,balance=90 WHERE id=?', [ar.id])
+          }
           // 本批没有财务折让。首批真实净额 90，不能把有差额的应收当成可直接覆盖的缓存。
           assert.equal(Number(ar.total_amount), 90)
           for (const fault of ['原净额', '余额', '负实收', '缺应收']) {
@@ -752,13 +775,15 @@ async function main() {
         }
         const blocking=await pool.getConnection(),refund=await pool.getConnection()
         async function waitStockWaiters(count){const end=Date.now()+5000;while(Date.now()<end){const [r]=await q('SELECT COUNT(DISTINCT w.REQUESTING_ENGINE_TRANSACTION_ID) AS count FROM information_schema.innodb_trx b JOIN performance_schema.data_lock_waits w ON w.BLOCKING_ENGINE_TRANSACTION_ID=b.trx_id OR w.BLOCKING_ENGINE_TRANSACTION_ID IN (SELECT w0.REQUESTING_ENGINE_TRANSACTION_ID FROM performance_schema.data_lock_waits w0 WHERE w0.BLOCKING_ENGINE_TRANSACTION_ID=b.trx_id) WHERE b.trx_mysql_thread_id=?',[blocking.threadId]);if(Number(r.count)>=count)return;await new Promise(r=>setTimeout(r,20))}throw new Error('owned interleaving stock wait barrier timed out')}
-        const completeRefund=async()=>{try{await refund.beginTransaction();await refund.query('SELECT COUNT(*) FROM sale_commercial_refund_receipts');await rtSvc.putaway(refund,rt,{containerId:Number(c.id),locationId:fixture.locationId,requestKey:randomUUID(),userId:fixture.userId,pdaWarehouseId:fixture.warehouseId});await refund.commit()}catch(e){await refund.rollback();throw e}}
+        const completeRefund=async()=>{try{await refund.beginTransaction();await refund.query('SELECT COUNT(*) FROM sale_commercial_refund_receipts');await rtSvc.putaway(refund,rt,{containerId:Number(c.id),locationId:fixture.locationId,requestKey:crossedPutawayKey,userId:fixture.userId,pdaWarehouseId:fixture.warehouseId});await refund.commit()}catch(e){await refund.rollback();throw e}}
         let shipPromise,returnPromise
         try{await blocking.beginTransaction();await require('../backend/src/engine/containerEngine').lockStockDimension(blocking,fixture.products[0],fixture.warehouseId)
           if(first==='return'){returnPromise=completeRefund();await waitStockWaiters(1);shipPromise=send()}else{shipPromise=send();await waitStockWaiters(1);returnPromise=completeRefund()}
           await waitStockWaiters(2);await blocking.commit();const [shipped]=await Promise.all([shipPromise,returnPromise]);return shipped
         }finally{await blocking.rollback();await Promise.allSettled([shipPromise,returnPromise].filter(Boolean));blocking.release();refund.release()}
       }})
+      const putReceipts = await q('SELECT id FROM operation_requests WHERE request_key=? AND status=1', [crossedPutawayKey])
+      assert.equal(putReceipts.length, 1, '失败后仍可按原键上架且只成功一次')
       if (concurrentStatement) {
         const [projection] = await q('SELECT total_amount, balance FROM reconciliation_statements WHERE id=?', [concurrentStatement.id])
         assert.deepEqual([projection.total_amount, projection.balance].map(Number), [198, 198], '原键出库及退货完成后，月结单跟随应收净额')
