@@ -1,4 +1,5 @@
 const { cashCents, storedCashCents, cashNumber, cashText } = require('../../utils/cashMoney')
+const { advanceRefundJoins } = require('../payments/advance-refund-proof')
 const { checkedPartyId } = require('../payments/party-identity')
 const { assertRecordBalance } = require('../payments/payment-balances')
 /**
@@ -122,17 +123,9 @@ async function refundFunds(db, row, { lock = false } = {}) {
   const [funds] = await db.query(
     `SELECT f.id, f.amount, f.account_id, f.direction, f.biz_no, f.happened_at, e.id AS advance_event_id
        FROM finance_account_transactions f
-       LEFT JOIN payment_receipts r ON r.id=f.biz_id AND r.deleted_at IS NULL AND r.type=2
-         AND f.direction=? AND f.amount>0 AND MOD(f.amount,0.01)=0
-         AND BINARY f.biz_no=BINARY CONCAT(r.receipt_no,'-RF')
-       LEFT JOIN party_ledger_events e ON e.baseline_key=CONCAT('advance_refund:',f.id)
-         AND BINARY e.baseline_key=BINARY CONCAT('advance_refund:',f.id)
-         AND e.receipt_id=r.id AND e.type=r.type AND e.party_id <=> r.party_id
-         AND BINARY e.party_name=BINARY r.party_name AND BINARY e.party_name=BINARY f.party_name
-         AND BINARY e.event_type=BINARY 'CUSTOMER_ADVANCE_REFUND'
-         AND BINARY e.document_no=BINARY f.biz_no AND e.delta=f.amount AND e.business_date=f.happened_at
+       ${advanceRefundJoins}
       WHERE f.biz_type=? AND f.biz_id=? ORDER BY f.id${lock ? ' FOR SHARE OF f' : ''}`,
-    [accountSvc.DIRECTION.OUT, accountSvc.BIZ_TYPE.REFUND, row.id],
+    [accountSvc.BIZ_TYPE.REFUND, row.id],
   )
   return funds.filter(fund => !fund.advance_event_id || fund.biz_no === row.refund_no)
 }

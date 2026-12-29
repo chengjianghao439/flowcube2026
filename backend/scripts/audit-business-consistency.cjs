@@ -1,9 +1,10 @@
 'use strict'
 // 生产可用的只读检查；完整异常计数、有界样本，任何 SQL 失败显式记为 error。
 const path = require('node:path')
+const { advanceRefundJoins } = require('../src/modules/payments/advance-refund-proof')
 const tables = ['sale_orders', 'sale_order_items', 'warehouse_tasks', 'warehouse_task_items',
   'purchase_orders', 'purchase_order_items', 'inbound_tasks', 'inbound_task_items',
-  'payment_records', 'payment_entries', 'payment_receipts', 'payment_adjustments',
+  'payment_records', 'payment_entries', 'payment_receipts', 'payment_adjustments', 'party_ledger_events',
   'reconciliation_statements', 'reconciliation_statement_items',
   'sale_returns', 'purchase_returns', 'return_tasks', 'refund_orders', 'fin_invoices',
   'acct_vouchers', 'acct_voucher_entries', 'finance_accounts', 'finance_account_transactions',
@@ -211,6 +212,34 @@ add('refund_pending_capacity', `SELECT d.sale_order_id id,d.n pending_count,d.am
 add('receipt_arithmetic', `SELECT id,receipt_no,amount,settled_amount,balance,status FROM payment_receipts
   WHERE deleted_at IS NULL AND (balance<>amount-settled_amount OR amount<0 OR settled_amount<0 OR settled_amount>amount
     OR status<>CASE WHEN settled_amount=0 THEN 1 WHEN settled_amount>=amount THEN 3 ELSE 2 END)`)
+// 退货退款和预收退款各自编号。支出必须能且只能归属其中一种业务。预付款收回只检查带原单的其他收入。
+const refundOrderJoin = `LEFT JOIN refund_orders o ON f.biz_type=5 AND o.id=f.biz_id AND BINARY o.refund_no=BINARY f.biz_no`
+add('refund_fund_origin', `SELECT f.id,f.biz_type,f.biz_id,f.direction,f.amount,o.id refund_id,r.id receipt_id,e.id event_id
+  FROM finance_account_transactions f ${advanceRefundJoins} ${refundOrderJoin}
+  WHERE (f.biz_type=5 OR (f.biz_type=10 AND f.biz_id IS NOT NULL AND f.biz_no LIKE '%-RF'))
+    AND ((o.id IS NULL AND e.id IS NULL) OR (o.id IS NOT NULL AND e.id IS NOT NULL))`,
+'review_refund_fund_origin')
+// 单头自洽不能说明已核销额可信。核销分录的净额加逐笔证明的退回额才是已占用额度。
+// 迁移 238 的 OPENING_ADVANCE 只表示启用时余额，既不是新退款也不是完整的历史分录。
+add('receipt_settlement', `WITH entries AS (
+    SELECT receipt_id,SUM(amount) amount FROM payment_entries WHERE receipt_id IS NOT NULL GROUP BY receipt_id
+  ), advances AS (
+    SELECT r.id,SUM(IF(e.id IS NOT NULL AND o.id IS NULL,f.amount,0)) verified,
+      SUM(e.id IS NOT NULL AND o.id IS NULL) verified_count,SUM(e.id IS NULL OR o.id IS NOT NULL) unverified_count
+    FROM finance_account_transactions f ${advanceRefundJoins} ${refundOrderJoin}
+    WHERE f.biz_type IN (5,10) AND r.id IS NOT NULL GROUP BY r.id
+  ), events_by_receipt AS (
+    SELECT receipt_id,SUM(event_type IN ('CUSTOMER_ADVANCE_REFUND','SUPPLIER_ADVANCE_REFUND')) refund_events,
+      MAX(event_type='OPENING_ADVANCE') has_opening
+    FROM party_ledger_events WHERE receipt_id IS NOT NULL GROUP BY receipt_id
+  )
+  SELECT r.id,r.type,r.settled_amount,COALESCE(p.amount,0) entry_amount,COALESCE(a.verified,0) verified_refund,
+    COALESCE(a.unverified_count,0) unverified_count,COALESCE(a.verified_count,0) verified_count,
+    COALESCE(v.refund_events,0) refund_events,COALESCE(v.has_opening,0) has_opening
+  FROM payment_receipts r LEFT JOIN entries p ON p.receipt_id=r.id
+  LEFT JOIN advances a ON a.id=r.id LEFT JOIN events_by_receipt v ON v.receipt_id=r.id
+  WHERE r.deleted_at IS NULL AND (r.settled_amount<>COALESCE(p.amount,0)+COALESCE(a.verified,0)
+    OR a.unverified_count>0 OR COALESCE(v.refund_events,0)<>COALESCE(a.verified_count,0))`, 'review_receipt_settlement')
 // 与 realShaped / refreshSettlement 同口径。保留原始超收线索，单独标识已按上限正确核销的单据。
 add('statement_projection', `WITH live AS (
     SELECT s.id,s.statement_no,s.total_amount,s.settled_amount,s.balance,s.status,

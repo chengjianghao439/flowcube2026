@@ -66,6 +66,7 @@ function fixture({ pending = [], lines = [1, 2], header = 1, replay = false, sta
     return { from: [current], to: action === 'execute' ? 3 : 2 }
   } }
   const refundSvc = load('modules/refunds/refund-orders.service.js', {
+    '../payments/advance-refund-proof': require('../backend/src/modules/payments/advance-refund-proof'),
     '../payments/party-identity': require('../backend/src/modules/payments/party-identity'),
     '../payments/payment-balances': require('../backend/src/modules/payments/payment-balances'),
     '../../config/db': { pool }, '../../utils/AppError': AppError,

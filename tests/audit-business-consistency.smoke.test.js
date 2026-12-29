@@ -27,6 +27,7 @@ test('一致性扫描：状态口径、真实异常与完整计数', async t => 
     await verifyReservationCoverage(t, c)
     await verifyPartyChecks(t, c)
     await verifyRefundChecks(t, c)
+    await verifyReceiptChecks(t, c)
     await c.query("INSERT INTO inbound_tasks(id,task_no,warehouse_id,status,audit_status) VALUES(9001,'TEST-AUDIT-9001',9001,3,0)")
     await c.query("INSERT INTO inbound_task_items(id,task_id,product_id,product_name,ordered_qty,received_qty,putaway_qty) VALUES(9001,9001,9001,'模拟商品',1,1,0)")
     await t.test('待上架且已收未上架，不误报已完成数量缺失', async () => {
@@ -288,6 +289,58 @@ async function seedPartyCases(c) {
   await c.query(`INSERT INTO reconciliation_statement_items(statement_id,record_id,order_no,total_amount) VALUES
     (95101,95101,'A-S1',50),(95102,95106,'M2',50),(95103,95105,'M1',50),(95103,95107,'M3',50),
     (95104,95109,'M5',50),(95104,95108,'M4',50),(95105,95103,'A-P3',50),(95106,95111,'M7',50)`)
+}
+
+async function verifyReceiptChecks(t, c) {
+  await t.test('单头金额自洽仍能发现分录少计、退款缺证、错方向和孤立往来，期初单独标注', () => withFixture(c, async () => {
+    await c.query(`INSERT INTO payment_records(id,type,order_no,party_name,total_amount,balance)
+      VALUES(97101,2,'VE-01','核账',500,500),(97102,1,'VE-02','核账',500,500)`)
+    const settled = [30.01,5,0,10.01,10.01,0,4.99,0,0,0,0]
+    await c.query(`INSERT INTO payment_receipts
+      (id,receipt_no,type,party_id,party_name,amount,settled_amount,balance,status,payment_date) VALUES ?`,
+    [settled.map((amount, i) => [97101+i,'VR'+(97101+i),[1,7].includes(i) ? 1 : 2,i===1 ? null : 42,
+      '核账',100,amount,(100-amount).toFixed(2),amount ? 2 : 1,'2026-08-05'])])
+    await c.query(`INSERT INTO payment_entries(record_id,receipt_id,amount,payment_date) VALUES
+      (97101,97101,20,CURDATE()),(97101,97101,-5,CURDATE()),(97101,NULL,25,CURDATE()),
+      (97101,97103,40,CURDATE()),(97101,97107,4.9901,CURDATE())`)
+    await c.query("INSERT INTO finance_accounts(id,code,name) VALUES(97101,'ZV-1','合成核账账户')")
+    await c.query(`INSERT INTO finance_account_transactions
+      (id,account_id,direction,amount,biz_type,biz_id,biz_no,party_name,balance_after,happened_at) VALUES ?`,
+    [[
+      [97101,2,10.01,5,97101],[97102,2,5,5,97101],[97103,1,5,10,97102],
+      [97104,2,10.01,5,97104],[97105,2,10.01,5,97105],[97106,2,10.01,10,97108],
+      [97107,2,10.01,5,97109],[97108,2,10.01,5,97110],[97109,2,10.01,5,97999],
+    ].map(([id,direction,amount,type,receipt]) =>
+      [id,97101,direction,amount,type,receipt,'VR'+receipt+'-RF','核账',0,'2026-08-05'])])
+    await c.query(`INSERT INTO finance_account_transactions
+      (id,account_id,direction,amount,biz_type,biz_id,biz_no,party_name,balance_after,happened_at) VALUES
+      (97110,97101,2,2,5,97101,'SS-97101','核账',0,'2026-08-05'),
+      (97111,97101,1,1,10,NULL,NULL,NULL,0,'2026-08-05')`)
+    await c.query(`INSERT INTO refund_orders(id,refund_no,sale_order_id,sale_order_no,customer_name,amount,status,account_id)
+      VALUES(97101,'SS-97101',1,'SS-1','核账',2,3,97101)`)
+    await c.query(`INSERT INTO party_ledger_events
+      (type,party_id,party_name,receipt_id,document_no,event_type,delta,business_date,baseline_key)
+      SELECT r.type,IF(f.id=97105,43,r.party_id),r.party_name,r.id,f.biz_no,
+        IF(r.type=2,'CUSTOMER_ADVANCE_REFUND','SUPPLIER_ADVANCE_REFUND'),
+        IF(f.id=97107,10,f.amount),IF(f.id=97108,'2026-08-06',f.happened_at),CONCAT('advance_refund:',f.id)
+      FROM finance_account_transactions f JOIN payment_receipts r ON r.id=f.biz_id
+      WHERE f.id BETWEEN 97101 AND 97108 AND f.id<>97104`)
+    await c.query(`INSERT INTO party_ledger_events
+      (type,party_id,party_name,receipt_id,document_no,event_type,delta,business_date,baseline_key) VALUES
+      (2,42,'核账',97104,'VR97104','OPENING_ADVANCE',-89.99,'2026-08-05','receipt:97104'),
+      (2,42,'核账',97106,'VR97106-RF','CUSTOMER_ADVANCE_REFUND',5,'2026-08-05','advance_refund:97998')`)
+    assert.deepEqual(await checkRows(c,'receipt_arithmetic',97101,97111), [])
+    const [rows] = await c.query(checks.find(row => row.id === 'receipt_settlement').sql)
+    const byId = new Map(rows.map(row => [Number(row.id), row]))
+    assert.deepEqual([...byId.keys()].filter(id => id>=97101 && id<=97111).sort((a,b) => a-b),
+      [97103,97104,97105,97106,97107,97108,97109,97110])
+    assert.equal(Number(byId.get(97103).entry_amount), 40)
+    assert.equal(Number(byId.get(97104).has_opening), 1)
+    assert.equal(Number(byId.get(97105).verified_refund), 0)
+    assert.equal(Number(byId.get(97106).refund_events), 1)
+    assert.equal(Number(byId.get(97107).entry_amount), 4.9901)
+    assert.deepEqual(await checkRows(c,'refund_fund_origin',97101,97111), [97104,97105,97106,97107,97108,97109])
+  }))
 }
 
 async function verifyRefundChecks(t, c) {
