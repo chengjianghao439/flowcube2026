@@ -19,6 +19,7 @@ function service(skipLedgerCheck = false) {
     '../../utils/cashMoney': cash,
     '../../constants/settlementType': require('../backend/src/constants/settlementType'),
     './party-identity': { assertAllocationParty: async () => {}, resolveReceiptParty: never },
+    '../../utils/readSnapshot': require('../backend/src/utils/readSnapshot'),
     '../../config/db': { pool: { getConnection: never, query: never } },
     '../../utils/AppError': AppError,
     '../../utils/codeGenerator': { generateDailyCode: never },

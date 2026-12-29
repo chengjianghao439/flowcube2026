@@ -5,6 +5,7 @@ const { beijingTodayYmd } = require('../../utils/backendTime')
 const moneyNumber = units => cashNumber(storedCashCents(moneyText(units)))
 const { assertAllocationParty, resolveReceiptParty, recordParties } = require('./party-identity')
 const { pool } = require('../../config/db')
+const { withReadSnapshot } = require('../../utils/readSnapshot')
 const AppError = require('../../utils/AppError')
 const { generateDailyCode } = require('../../utils/codeGenerator')
 const { getRequestId } = require('../../utils/requestContext')
@@ -552,7 +553,7 @@ async function findAll({
   page = 1, pageSize = 20, type = '', status = '', keyword = '',
   receiptNo = '', partyId = '', partyName = '',
   startDate = '', endDate = '', minAmount = '', maxAmount = '',
-} = {}) {
+} = {}, conn = pool) {
   const { page: p, pageSize: ps, offset } = normalizePagination({ page, pageSize })
   // 列名一律带 r. 前缀：主查询要 JOIN 账户表取名称，不加前缀会有歧义
   const conds = ['r.deleted_at IS NULL']
@@ -573,37 +574,46 @@ async function findAll({
   if (maxAmount !== '' && maxAmount != null) { conds.push('r.amount<=?'); params.push(Number(maxAmount)) }
   const where = `WHERE ${conds.join(' AND ')}`
 
-  const [rows] = await pool.query(
-    `SELECT r.*, a.name AS account_name
-       FROM payment_receipts r
-       LEFT JOIN finance_accounts a ON a.id = r.account_id
-       ${where}
-      ORDER BY r.created_at DESC, r.id DESC LIMIT ? OFFSET ?`,
-    [...params, ps, offset],
+  // 同一条语句中取合计和明细，空页仍能读到合计，账户名称只连本页。
+  const [result] = await conn.query(
+    `SELECT items.*, totals.*, a.name AS account_name
+       FROM (
+         SELECT COUNT(*) AS row_count, COALESCE(SUM(r.amount),0) AS sum_amount,
+                COALESCE(SUM(r.settled_amount),0) AS sum_settled, COALESCE(SUM(r.balance),0) AS sum_balance
+           FROM payment_receipts r ${where}
+       ) totals
+       LEFT JOIN (
+         SELECT r.* FROM payment_receipts r ${where}
+          ORDER BY r.created_at DESC, r.id DESC LIMIT ? OFFSET ?
+       ) items ON 1=1
+       LEFT JOIN finance_accounts a ON a.id = items.account_id
+      ORDER BY items.created_at DESC, items.id DESC`,
+    [...params, ...params, ps, offset],
   )
-  const [[{ total }]] = await pool.query(`SELECT COUNT(*) AS total FROM payment_receipts r ${where}`, params)
-  const [[summary]] = await pool.query(
-    `SELECT COALESCE(SUM(r.amount),0) AS amount,
-            COALESCE(SUM(r.settled_amount),0) AS settledAmount,
-            COALESCE(SUM(r.balance),0) AS balance
-     FROM payment_receipts r ${where}`,
-    params,
-  )
+  const [summary] = result
   return {
-    list: rows.map(fmtReceipt),
-    summary: { amount: Number(summary.amount), settledAmount: Number(summary.settledAmount), balance: Number(summary.balance) },
-    pagination: { page: p, pageSize: ps, total },
+    list: summary.id == null ? [] : result.map(fmtReceipt),
+    summary: {
+      amount: Number(summary.sum_amount),
+      settledAmount: Number(summary.sum_settled),
+      balance: Number(summary.sum_balance),
+    },
+    pagination: { page: p, pageSize: ps, total: Number(summary.row_count) },
   }
 }
 
 /** 收付款单详情：含核销到哪些账款 */
 async function findById(id, { trace = false } = {}) {
-  const [[row]] = await pool.query(
+  return withReadSnapshot(pool, conn => readReceipt(conn, id, trace))
+}
+
+async function readReceipt(conn, id, trace) {
+  const [[row]] = await conn.query(
     `SELECT r.*, a.name AS account_name FROM payment_receipts r
        LEFT JOIN finance_accounts a ON a.id = r.account_id
       WHERE r.id=? AND r.deleted_at IS NULL`, [id])
   if (!row) throw new AppError('收付款单不存在', 404)
-  const [entries] = await pool.query(
+  const [entries] = await conn.query(
     `SELECT e.id, e.amount, e.payment_date, e.created_at, e.statement_id,
             r.id AS record_id, r.order_id, r.type, r.order_no, r.total_amount, r.paid_amount, r.balance, r.status
        FROM payment_entries e
@@ -614,7 +624,7 @@ async function findById(id, { trace = false } = {}) {
   )
   let fundSourceId = null
   if (trace && Number(row.type) === 2 && row.account_id) {
-    const [funds] = await pool.query(
+    const [funds] = await conn.query(
       'SELECT id FROM finance_account_transactions WHERE biz_type=? AND biz_id=? AND biz_no=? AND account_id=? AND direction=? LIMIT 2',
       [accountSvc.BIZ_TYPE.RECEIPT, id, row.receipt_no, row.account_id, accountSvc.DIRECTION.IN],
     )
@@ -623,7 +633,7 @@ async function findById(id, { trace = false } = {}) {
   return {
     ...fmtReceipt(row),
     ...(trace ? { fundSourceId } : {}),
-    ...(Number(row.type) === 2 ? { reversalBatches: await reversalBatches(pool, id, entries) } : {}),
+    ...(Number(row.type) === 2 ? { reversalBatches: await reversalBatches(conn, id, entries) } : {}),
     settlements: entries.map(e => ({
       entryId: Number(e.id),
       recordId: Number(e.record_id),

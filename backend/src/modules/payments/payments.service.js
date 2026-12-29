@@ -53,7 +53,7 @@ function normalizeSettlementList(input) {
 }
 
 /**
- * @param settlementTypes 只看这些结算方式的账款（回溯往来方主数据判定）。
+ * @param settlementTypes 只看这些结算方式的账款（按账款保存的结算方式快照判定）。
  *        账款页传即时结算三种，对账页传月结，不传则不限。
  * @param keyword         按单号或往来方名称模糊查
  */
@@ -106,7 +106,13 @@ async function findAll(query = {}, conn = pool) {
   }
   // 半开区间（对齐 sale/purchase 的写法）：DATE(col) 包裹会废掉 created_at 索引（审计 2026-08-30）
   if (startDate) { conds.push('pr.created_at>=?'); params.push(`${startDate} 00:00:00`) }
-  if (endDate)   { conds.push('pr.created_at<DATE_ADD(?, INTERVAL 1 DAY)'); params.push(endDate) }
+  if (endDate === '9999-12-31') {
+    conds.push('pr.created_at<=?')
+    params.push('9999-12-31 23:59:59.999999')
+  } else if (endDate) {
+    conds.push('pr.created_at<DATE_ADD(?, INTERVAL 1 DAY)')
+    params.push(endDate)
+  }
   if (dueStart)  { conds.push('pr.due_date>=?'); params.push(dueStart) }
   if (dueEnd)    { conds.push('pr.due_date<=?'); params.push(dueEnd) }
   if (minAmount !== '' && minAmount != null) { conds.push('pr.total_amount>=?'); params.push(Number(minAmount)) }
@@ -121,18 +127,23 @@ async function findAll(query = {}, conn = pool) {
   }
 
   const where = conds.length ? `WHERE ${conds.join(' AND ')}` : ''
-  const [rows] = await conn.query(
-    `SELECT pr.* FROM payment_records pr ${where} ORDER BY pr.created_at DESC, pr.id DESC LIMIT ? OFFSET ?`,
-    [...params, normalizedPageSize, offset],
+  // 汇总始终产生一行，用它左连当前页。越界页也有完整合计，无需再查另一个时点。
+  const [result] = await conn.query(
+    `SELECT items.*, totals.*
+       FROM (
+         SELECT COUNT(*) AS row_count, COALESCE(SUM(pr.total_amount),0) AS sum_total,
+                COALESCE(SUM(pr.paid_amount),0) AS sum_paid, COALESCE(SUM(pr.balance),0) AS sum_balance
+           FROM payment_records pr ${where}
+       ) totals
+       LEFT JOIN (
+         SELECT pr.* FROM payment_records pr ${where}
+          ORDER BY pr.created_at DESC, pr.id DESC LIMIT ? OFFSET ?
+       ) items ON 1=1
+      ORDER BY items.created_at DESC, items.id DESC`,
+    [...params, ...params, normalizedPageSize, offset],
   )
-  const [[{ total }]] = await conn.query(`SELECT COUNT(*) AS total FROM payment_records pr ${where}`, params)
-  const [[summary]] = await conn.query(
-    `SELECT COALESCE(SUM(pr.total_amount),0) AS totalAmount,
-            COALESCE(SUM(pr.paid_amount),0) AS paidAmount,
-            COALESCE(SUM(pr.balance),0) AS balance
-     FROM payment_records pr ${where}`,
-    params,
-  )
+  const [summary] = result
+  const rows = summary.id == null ? [] : result
 
   const pending = preview ? rows.filter(r => Number(r.confirm_status) === 0) : []
   const sources = pending.length ? await confirmationSources(conn, pending) : null
@@ -143,11 +154,11 @@ async function findAll(query = {}, conn = pool) {
   })
   return {
     list,
-    pagination: { page: normalizedPage, pageSize: normalizedPageSize, total },
+    pagination: { page: normalizedPage, pageSize: normalizedPageSize, total: Number(summary.row_count) },
     summary: {
-      totalAmount: Number(summary.totalAmount),
-      paidAmount: Number(summary.paidAmount),
-      balance: Number(summary.balance),
+      totalAmount: Number(summary.sum_total),
+      paidAmount: Number(summary.sum_paid),
+      balance: Number(summary.sum_balance),
     },
   }
 }

@@ -266,7 +266,7 @@ for (const testCase of CASES) {
     const connection = { query: async () => {}, commit: async () => {}, release() {} }
     pool.getConnection = async () => connection
     service.findAll = async (query, conn) => {
-      if (['getPaymentsExportPayload', 'getStatementsExportPayload'].includes(testCase.exportMethod)) assert.equal(conn, connection)
+      if (['getPaymentsExportPayload', 'getPaymentReceiptsExportPayload', 'getStatementsExportPayload'].includes(testCase.exportMethod)) assert.equal(conn, connection)
       received.push(query)
       return { list: [], pagination: { total: 0 } }
     }

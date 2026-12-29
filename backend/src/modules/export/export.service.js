@@ -518,7 +518,7 @@ async function getPaymentsExportPayload(query) {
 async function getPaymentReceiptsExportPayload(query) {
   // 导出必须与页面同口径：透明传导 findAll 支持的每一个筛选（2026-09-27 修复）。此前只传
   // type/status/keyword，页面上按单号/往来方/日期/金额区间筛选后导出会拿到未过滤的全量。
-  const data = await collectExportRows(receiptsService.findAll, {
+  const data = await collectSnapshotExportRows(pool, receiptsService.findAll, {
     type: query.type || '',
     status: query.status || '',
     keyword: query.keyword || '',

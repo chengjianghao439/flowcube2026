@@ -670,13 +670,23 @@ test('master/order/credit/party exports preserve full names and opt into wrappin
   const profile = { id: 1, code: 'TEST', ...full, customerName: full.name, partyName: full.name, totalAmount: 7, settlementTypeName: '月结', paymentTermsDays: 60, leadTimeDays: 7, isActive: true, creditLimit: 0 }
   const stubs = {
     '../../config/db': { pool: {
-      query: async () => [[{ customer_name: full.name, supplier_name: full.name, party_name: full.name, total_amount: '7.0000', discount_amount: '0.20' }]],
-      getConnection: async () => ({ query: async () => {}, commit: async () => {}, release() {} }),
+      query: async sql => sql === 'SELECT NOW() AS validityAt'
+        ? [[{ validityAt: '2026-12-01 09:00:00' }]]
+        : [[{ customer_name: full.name, supplier_name: full.name, party_name: full.name, total_amount: '7.0000', discount_amount: '0.20' }]],
     } },
     '../../utils/warehouseScope': { scopeFilter: () => ({ sql: '', params: [] }), transferScopeFilter: noop },
   }
   for (const match of source.matchAll(/require\('([^']+)'\)/g)) {
     if (match[1].startsWith('../') && !match[1].startsWith('../../')) stubs[match[1]] = { findAll: async () => ({ list: [profile], pagination: { total: 1 } }) }
+  }
+  const snapshot = require('./helpers/readSnapshotFixture').attachReadSnapshot(stubs['../../config/db'].pool)
+  for (const key of ['../payments/payment-receipts.service', '../credit-overrides/credit-overrides.service']) {
+    const find = stubs[key].findAll
+    stubs[key].findAll = async (query, conn) => {
+      snapshot.assertConnection(conn)
+      if (key.includes('credit-overrides')) assert.equal(query.validityAt, '2026-12-01 09:00:00')
+      return find(query, conn)
+    }
   }
   stubs['../sale/sale.list-order'] = require('../backend/src/modules/sale/sale.list-order')
   stubs['../sale/sale.frozen-amounts'] = require('../backend/src/modules/sale/sale.frozen-amounts')

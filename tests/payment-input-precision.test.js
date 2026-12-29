@@ -257,9 +257,11 @@ function confirmationFixture() {
         assert.deepEqual(Array.from(args[0]), [1, 2])
         return [rows]
       }
-      if (sql.startsWith('SELECT pr.* FROM payment_records')) return [rows]
-      if (sql.startsWith('SELECT COUNT(*)')) return [[{ total: 2 }]]
-      if (sql.startsWith('SELECT COALESCE(SUM(')) return [[{ totalAmount: 60, paidAmount: 0, balance: 60 }]]
+      if (sql.startsWith('SELECT items.*, totals.*')) {
+        assert.deepEqual(Array.from(args), [1, 1, 20, 0])
+        assert.equal(sql.split('FROM payment_records pr WHERE pr.type=?').length, 3)
+        return [rows.map(row => ({ ...row, row_count: 2, sum_total: 60, sum_paid: 0, sum_balance: 60 }))]
+      }
       if (sql.includes('FROM inbound_tasks it') || sql.includes('FROM purchase_returns')) {
         assert.doesNotMatch(sql, /FOR UPDATE|FOR SHARE/)
         const ids = [args[0]].flat()
@@ -311,7 +313,12 @@ test('待确认列表按页读取原单，一致快照与单笔明细相同，�
   const f = confirmationFixture()
   const plain = await f.svc.findAll({ type: 1 })
   assert.equal(plain.list[0].confirmationPreview, undefined)
-  assert.equal(f.calls.length, 3)
+  assert.equal(f.calls.length, 1)
+  assert.deepEqual({ ...plain.summary }, { totalAmount: 60, paidAmount: 0, balance: 60 })
+  assert.equal(plain.pagination.total, 2)
+  assert.equal(plain.list.length, 2)
+  assert.match(f.calls[0], /COUNT\(\*\).*SUM\(pr.total_amount\).*SUM\(pr.paid_amount\).*SUM\(pr.balance\)/)
+  assert.match(f.calls[0], /ORDER BY pr.created_at DESC, pr.id DESC LIMIT \? OFFSET \?/)
   f.calls.length = 0
   const { list } = await f.svc.findAll({ type: 1, includeConfirmation: '1' })
   assert.match(f.calls[1], /CONSISTENT SNAPSHOT/)
