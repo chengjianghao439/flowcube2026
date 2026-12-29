@@ -353,6 +353,19 @@ npm run test:permissions
 
 同一份只读报告需要交叉看来源和金额。收货混单按明细检查采购头、商品与实际作业仓，采购退货核对原供方、仓库和明细归属。即使金额一致，也要查看 `inbound_purchase_link`、`purchase_return_source`。取消销售单的残留预占、缺失或已软删任务仍持有实物锁分别见 `active_reservation_state`、`task_lock_leak`。
 
+`shipped_container_evidence` 只读核对未删除的已出库任务。用当前 `SCAN_LOG_TTL_DAYS` 和 `INVENTORY_LOG_TTL_DAYS` 较短者的完整天数，从数据库时间回推到 `cutoff`，按任务创建时间保守限窗。默认各 180 天。运行时应传与清理器一致的配置。`covered_tasks` 和 `outside_window` 分别为窗内、窗外任务数。窗口外任务、保留期变更及人工清理造成的历史缺口须单独核实。
+
+| reason | 需要核对 |
+|---|---|
+| pick_line | 任务明细的需求量、已拣量和有效拣货合计，含空任务 |
+| pick_source | 拣货缺明细，或商品、数量、箱号、原行价格来源有问题 |
+| log_dimension | 出库流水的仓库、容器、方向、来源类型或来源任务 |
+| log_delta | 单笔前后库存差额、负结余或非正出库量 |
+| box_quantity | 同商品同容器的拣货与出库总量，含两侧单独存在的箱 |
+| box_price | 数量一致但分价格核对的数量不一致，合计金额相同也会列出 |
+
+`id` 为仓库任务，`item_id` 或 `container_id` 定位明细或箱。按疑点统计，全量计数后最多展示 100 条。同一箱有多类异常时先核流水维度和结余，再核来源、数量和单价，修正后重查。该项不认定应收应付净额，也不改写任何凭据。
+
 `reservation_coverage` 从有效预占、未解除在途绑定和 ACTIVE 容器交叉核对，不使用库存缓存抵扣。只认已提交采购单，扣除有效任务已上架数量。分仓按销售明细的实际仓库核对，采购退货等非销售预占必须由现货支撑。样本按 `reason` 和 `id` 定位。
 
 | reason | id 指向 | 核对内容 |

@@ -2,6 +2,7 @@
 // 生产可用的只读检查；完整异常计数、有界样本，任何 SQL 失败显式记为 error。
 const path = require('node:path')
 const { scanPurchasePayables } = require('./audit-purchase-payables.cjs')
+const { scanShippedContainers } = require('./audit-shipped-containers.cjs')
 const { scanOrdinaryReceivables } = require('./audit-ordinary-receivables.cjs')
 const { saleReceivableProjection } = require('./audit-sale-receivables.cjs')
 const { advanceRefundJoins, refundOrderJoin, advanceRefundTotals } = require('../src/modules/payments/advance-refund-proof')
@@ -13,7 +14,7 @@ const tables = ['sale_orders', 'sale_order_items', 'warehouse_tasks', 'warehouse
   'reconciliation_statements', 'reconciliation_statement_items',
   'sale_returns', 'purchase_returns', 'return_tasks', 'refund_orders', 'fin_invoices',
   'acct_vouchers', 'acct_voucher_entries', 'finance_accounts', 'finance_account_transactions',
-  'inventory_containers', 'inventory_stock', 'stock_reservations', 'sale_order_expected_bindings', 'transfer_orders',
+  'inventory_containers', 'inventory_stock', 'scan_logs', 'inventory_logs', 'stock_reservations', 'sale_order_expected_bindings', 'transfer_orders',
   'inventory_checks', 'inventory_disposal_orders', 'expense_claims', 'hr_payrolls', 'fixed_assets']
 const checks = []
 const add = (id, sql, interpretation = 'mismatch') => checks.push({ id, sql, interpretation })
@@ -87,6 +88,7 @@ add('shipped_task_source', `SELECT w.id,w.task_no,w.sale_order_id,x.product_id F
   JOIN warehouse_task_items x ON x.task_id=w.id LEFT JOIN sale_order_items i
   ON i.order_id=w.sale_order_id AND i.warehouse_id=w.warehouse_id AND i.product_id=x.product_id
   WHERE w.task_type='sale_out' AND w.status=7 AND w.deleted_at IS NULL AND i.id IS NULL`)
+checks.push({ id: 'shipped_container_evidence', interpretation: 'review_source_completeness', scan: scanShippedContainers })
 add('sale_receivable_projection', saleReceivableProjection, 'review_source_completeness')
 checks.push({ id: 'ordinary_receivable_proof', interpretation: 'review_source_completeness', scan: scanOrdinaryReceivables })
 // 混单按行验证。旧检查的缺行、错单、错品仍覆盖历史任务。新增的采购头与仓库核对只约束有效任务。

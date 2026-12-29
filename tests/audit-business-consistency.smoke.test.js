@@ -28,6 +28,7 @@ test('一致性扫描：状态口径、真实异常与完整计数', async t => 
     await verifyOrdinaryReceivables(t, c)
     await verifyFrozenPayables(t, c)
     await verifyReservationCoverage(t, c)
+    await verifyShipmentEvidence(t, c)
     await verifyPartyChecks(t, c)
     await verifyRefundChecks(t, c)
     await verifyReceiptChecks(t, c)
@@ -800,6 +801,110 @@ async function verifyFrozenPayables(t, c) {
       assert.equal(found.get(id).review_reason, reason)
       assert.equal(found.get(id).expected_amount, null)
       assert.equal(found.get(id).projection_mismatch, null)
+    }
+  }))
+}
+
+async function verifyShipmentEvidence(t, c) {
+  await t.test('历史任务批量逐箱核对只执行两次查询，返回完整数量与前 100 个异常', t => withFixture(c, async () => {
+    const count = 4000, first = 5100000, range = [first, first + count]
+    await c.query(`INSERT INTO warehouse_tasks
+      (id,task_no,sale_order_id,sale_order_no,customer_id,customer_name,warehouse_id,warehouse_name,task_type,status)
+      SELECT id,CONCAT('TRACE-WT',id),id,CONCAT('TRACE-SO',id),91,'合成',903,'仓','sale_out',7
+        FROM JSON_TABLE(?, '$[*]' COLUMNS (id INT PATH '$')) seq`,
+    [JSON.stringify(Array.from({length:count}, (_,i) => first+i))])
+    await c.query(`INSERT INTO sale_order_items (id,order_id,product_id,product_code,product_name,unit,quantity,unit_price,amount,warehouse_id)
+      SELECT id,id,id,task_no,'合成','件',1,2,2,warehouse_id FROM warehouse_tasks WHERE id>=? AND id<?`, range)
+    await c.query(`INSERT INTO warehouse_task_items (id,task_id,product_id,product_code,product_name,unit,required_qty,picked_qty)
+      SELECT id,id,id,task_no,'合成','件',1,1 FROM warehouse_tasks WHERE id>=? AND id<?`, range)
+    await c.query(`INSERT INTO scan_logs (task_id,item_id,container_id,barcode,product_id,qty,scan_mode,scan_purpose)
+      SELECT id,id,id,task_no,id,1,'整件',1 FROM warehouse_tasks WHERE id>=? AND id<?`, range)
+    await c.query(`INSERT INTO inventory_logs
+      (product_id,warehouse_id,ref_type,ref_id,move_type,type,container_id,quantity,unit_price,before_qty,after_qty,log_source_type,log_source_ref_id)
+      SELECT id,warehouse_id,'warehouse_task',id,8,2,id,1,IF(MOD(id,2)=1,2.0001,2),1,0,'sale_task',id
+        FROM warehouse_tasks WHERE id>=? AND id<?`, range)
+    let queries = 0
+    const started = Date.now()
+    const result = await checks.find(x => x.id === 'shipped_container_evidence').scan({
+      query(sql, params) { queries++; assert.match(sql, /^\s*(?:SELECT|WITH)\b/); return c.query(sql,params) },
+    })
+    t.diagnostic('逐箱核对 4000 个任务用时 ' + (Date.now() - started) + ' ms，执行 ' + queries + ' 条 SQL')
+    assert.equal(queries, 2)
+    assert.equal(result.count,count/2)
+    assert.equal(result.samples.length,100)
+    assert.ok(result.samples.every((row,i) => row.reason === 'box_price' && Number(row.id)===first+i*2+1))
+  }))
+
+  await t.test('逐箱检查核对拣货、最终出库及原行单价，检查额外行和缺行，不跨过日志保留期', () => withFixture(c, async () => {
+    const ids = [101101,101102,101103,101104,101105,101106,101107]
+    const wh = 81, sku = 11
+    await c.query(`INSERT INTO warehouse_tasks
+      (id,task_no,sale_order_id,sale_order_no,customer_id,customer_name,warehouse_id,warehouse_name,task_type,return_id,status)
+      VALUES ?`, [ids.map((id,i) => [id,'TRACE-'+id,id,'TRACE-SO-'+id,5,'合成',wh,'合成',
+      i===1 ? 'purchase_return' : i===2 ? 'sale_return_out' : 'sale_out',i===1 || i===2 ? id : null,i===4 ? 6 : i===5 ? 8 : 7])])
+    await c.query('UPDATE warehouse_tasks SET deleted_at=NOW() WHERE id=101107')
+    await c.query('UPDATE warehouse_tasks SET created_at=DATE_SUB(NOW(), INTERVAL 40 DAY) WHERE id=101104')
+    await c.query(`INSERT INTO warehouse_task_items
+      (id,task_id,product_id,product_code,product_name,unit,required_qty,picked_qty,sale_return_item_id)
+      VALUES ?`, [ids.slice(0,3).map(id => [id,id,sku,'SKU','合成','个',0.3,0.3,id===101103 ? id : null])])
+    await c.query(`INSERT INTO sale_order_items (id,order_id,product_id,product_code,product_name,unit,quantity,unit_price,amount,warehouse_id)
+      VALUES (101101,101101,11,'SKU','合成','个',0.3,17.1234,5.14,?)`, [wh])
+    await c.query(`INSERT INTO purchase_return_items (id,return_id,product_id,product_code,product_name,unit,quantity,unit_price,amount)
+      VALUES (101102,101102,11,'SKU','合成','个',0.3,0,0)`)
+    await c.query(`INSERT INTO sale_return_items (id,return_id,product_id,product_code,product_name,unit,quantity,unit_price,amount)
+      VALUES (101103,101103,11,'SKU','合成','个',0.3,16,4.8)`)
+    const scans = ids.slice(0,3).flatMap(id => [[0.1,1],[0.2,1],[0.3,2],[0.3,3]].map(([q,purpose]) =>
+      [id,id,id,'TRACE-I'+id,sku,q,'整件',purpose]))
+    await c.query(`INSERT INTO scan_logs (task_id,item_id,container_id,barcode,product_id,qty,scan_mode,scan_purpose) VALUES ?`, [scans])
+    await c.query(`INSERT INTO inventory_logs
+      (product_id,warehouse_id,ref_type,ref_id,move_type,type,container_id,quantity,unit_price,before_qty,after_qty,log_source_type,log_source_ref_id)
+      VALUES ?`, [ids.slice(0,3).map((id,i) => [sku,wh,'warehouse_task',id,8,2,id,0.3,[17.1234,0,16][i],1.3,1,'sale_task',id])])
+    const auditCheck = checks.find(x => x.id === 'shipped_container_evidence')
+    assert.equal(typeof auditCheck?.scan, 'function')
+    const run = async () => {
+      const result = await auditCheck.scan(c)
+      return result.samples.filter(r => ids.includes(Number(r.id))).map(r => [Number(r.id),r.reason])
+    }
+    const scanTTL = process.env.SCAN_LOG_TTL_DAYS, logTTL = process.env.INVENTORY_LOG_TTL_DAYS
+    try {
+      process.env.SCAN_LOG_TTL_DAYS = '30'
+      process.env.INVENTORY_LOG_TTL_DAYS = '180'
+      const baseline = await auditCheck.scan(c)
+      assert.equal(baseline.window_days,30)
+      assert.ok(baseline.outside_window >= 1 && baseline.covered_tasks >= 3)
+      assert.deepEqual(await run(), [])
+      process.env.SCAN_LOG_TTL_DAYS = '180'
+      process.env.INVENTORY_LOG_TTL_DAYS = '30'
+      assert.deepEqual(await run(), [])
+      // 同一箱价差万分之一，另一箱数量不符，第三箱出库前后量偏差百分之一。
+      await c.query("UPDATE inventory_logs SET unit_price=17.1235 WHERE ref_type='warehouse_task' AND ref_id=101101")
+      await c.query("UPDATE inventory_logs SET quantity=0.29,before_qty=1.29 WHERE ref_type='warehouse_task' AND ref_id=101102")
+      await c.query("UPDATE inventory_logs SET after_qty=0.99 WHERE ref_type='warehouse_task' AND ref_id=101103")
+      assert.deepEqual(await run(), [[101101,'box_price'],[101102,'box_quantity'],[101103,'log_delta']])
+      await c.query("UPDATE inventory_logs SET unit_price=17.1234,warehouse_id=82 WHERE ref_type='warehouse_task' AND ref_id=101101")
+      await c.query("UPDATE inventory_logs SET quantity=0.3,before_qty=1.3 WHERE ref_type='warehouse_task' AND ref_id=101102")
+      await c.query("UPDATE inventory_logs SET after_qty=1 WHERE ref_type='warehouse_task' AND ref_id=101103")
+      await c.query("UPDATE scan_logs SET item_id=101101 WHERE task_id=101103 AND scan_purpose=1")
+      await c.query("UPDATE warehouse_task_items SET required_qty=0.31 WHERE id=101102")
+      const dirty = await run()
+      assert.ok(dirty.some(([id,reason]) => id===101101 && reason==='log_dimension'))
+      assert.ok(dirty.some(([id,reason]) => id===101102 && reason==='pick_line'))
+      assert.ok(dirty.some(([id,reason]) => id===101103 && reason==='pick_source'))
+      await c.query("UPDATE warehouse_task_items SET required_qty=0.3 WHERE id=101102")
+      await c.query(`INSERT INTO purchase_return_items (id,return_id,product_id,product_code,product_name,unit,quantity,unit_price,amount)
+        VALUES (101108,101102,11,'SKU','合成','个',0.3,0,0)`)
+      assert.ok((await run()).some(([id,reason]) => id===101102 && reason==='pick_source'))
+      await c.query('UPDATE warehouse_task_items SET purchase_return_item_id=101102 WHERE id=101102')
+      assert.equal((await run()).some(([id]) => id===101102),false)
+      await c.query("DELETE FROM inventory_logs WHERE ref_type='warehouse_task' AND ref_id=101102")
+      assert.ok((await run()).some(([id,reason]) => id===101102 && reason==='box_quantity'))
+      process.env.INVENTORY_LOG_TTL_DAYS = '180'
+      assert.ok((await run()).some(([id,reason]) => id===101104 && reason==='pick_line'))
+    } finally {
+      for (const [key,val] of [['SCAN_LOG_TTL_DAYS',scanTTL],['INVENTORY_LOG_TTL_DAYS',logTTL]]) {
+        if (val === undefined) delete process.env[key]
+        else process.env[key] = val
+      }
     }
   }))
 }

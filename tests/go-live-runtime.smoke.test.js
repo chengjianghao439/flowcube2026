@@ -731,6 +731,28 @@ test('出库按明细的扫码容器计价，每箱凭据对不上不能扣库�
     const head = await ctx.one('SELECT status,total_amount FROM purchase_returns WHERE id=?', [pr.id])
     assert.deepEqual([Number(head.status),Number(head.total_amount)], [3,29])
     assert.equal(await ctx.stock(purchase.product.id), 0)
+    // 不改退单、总数量或合计金额，只把逐箱单价从 11、7 改成 10、9。
+    const { audit } = require('../backend/scripts/audit-business-consistency.cjs')
+    const scan = async () => {
+      const db = await ctx.pool.getConnection()
+      try {
+        const { checks } = await audit(db)
+        assert.deepEqual(checks.filter(x => x.error), [])
+        const result = checks.find(x => x.id === 'shipped_container_evidence')
+        return result.samples.filter(row => Number(row.id) === taskId).map(row => [Number(row.container_id),row.reason])
+      } finally { db.release() }
+    }
+    assert.deepEqual(await scan(), [])
+    const updatePrices = (p1,p2) => ctx.pool.query(`UPDATE inventory_logs SET unit_price=IF(container_id=?, ?, ?)
+      WHERE ref_type='warehouse_task' AND ref_id=? AND type=2`, [older.containerId,p1,p2,taskId])
+    try {
+      await updatePrices(10,9)
+      assert.equal((await logs()).reduce((sum, row) => sum + row[1]*row[2],0),29)
+      const findings = await scan()
+      console.log('出库账面总额不变，实际错价箱', findings)
+      assert.deepEqual(findings, [[Number(older.containerId),'box_price'],[Number(newer.containerId),'box_price']])
+    } finally { await updatePrices(11,7) }
+    assert.deepEqual(await scan(), [])
   })
   await t.test('锁箱集合、商品及总量均相同，每箱数量被互换时不允许出库，修正后原键可用', async () => {
     const { purchase, older, newer, pr, taskId, logs } = await prepare(false)
