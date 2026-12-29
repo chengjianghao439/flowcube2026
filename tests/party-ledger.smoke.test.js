@@ -345,6 +345,18 @@ test('手工账款、转预收预付和退回余额在同一往来账中闭合',
       const [first, replay] = await Promise.all([refund(40.01, sharedKey), refund(40.01, sharedKey)])
       assert.deepEqual(first, replay)
       assert.equal(first.balance, 60.1)
+      for (const change of [{ amount: 40.02 }, { accountId: accountId + 1 }, { refundDate: '2020-08-15' }, { remark: '不同用途' }]) {
+        await assert.rejects(receipts.refundAdvance(receipt.id, { amount: 40.01, accountId, refundDate: businessDate, ...change }, operator, sharedKey),
+          { statusCode: 409, code: 'REQUEST_BODY_CONFLICT' })
+      }
+      assert.deepEqual(await refund(40.01, sharedKey), first)
+      const [legacy] = await pool.query(
+        'UPDATE operation_requests SET request_fingerprint=NULL WHERE request_key=? AND user_id=? AND action=? AND request_fingerprint IS NOT NULL',
+        [sharedKey, operator.operatorId, 'payment.receipt.refund.' + receipt.id],
+      )
+      assert.equal(legacy.affectedRows, 1)
+      assert.deepEqual(await refund(40.01, sharedKey), first)
+      await assert.rejects(refund(40.02, sharedKey), { statusCode: 409, code: 'REQUEST_BODY_CONFLICT' })
       await assert.rejects(refund(60.11, key()), { code: 'RECEIPT_REFUND_EXCEED_BALANCE' })
       assert.deepEqual(await funds(), [type === 2 ? 560.1 : 439.9, 2])
       const data = await ledger()

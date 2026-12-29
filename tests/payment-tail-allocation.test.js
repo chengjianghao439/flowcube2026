@@ -19,6 +19,7 @@ function service(skipLedgerCheck = false) {
     '../../utils/cashMoney': cash,
     '../../constants/settlementType': require('../backend/src/constants/settlementType'),
     './party-identity': { assertAllocationParty: async () => {}, resolveReceiptParty: never },
+    './payment-intent': require('../backend/src/modules/payments/payment-intent'),
     '../../utils/readSnapshot': require('../backend/src/utils/readSnapshot'),
     '../../config/db': { pool: { getConnection: never, query: never } },
     '../../utils/AppError': AppError,
@@ -389,4 +390,25 @@ test('完批改归 核销保留已确认分录，超额回执隔离且同收款�
   assert.deepEqual(multi.posted.map(movement => movement.id), [6])
   const otherWithNoProof = await read(2, 4, undefined, false)
   assert.deepEqual(otherWithNoProof.map(batch => batch.issue?.id), [4, 4])
+})
+
+test('历史多笔混合核销按当时的展开顺序、分配额和已知目标核对，不能仅凭合计认作原操作', () => {
+  const { settlementIntent } = require('../backend/src/modules/payments/payment-intent')
+  const applied = [
+    { recordId: 1, amount: 2.22 }, { recordId: 2, amount: 1, statementId: 8 },
+    { recordId: 3, amount: 0.01, statementId: 8 }, { recordId: 4, amount: 1.1 },
+  ]
+  const original = [
+    { recordId: 1, amount: 2.22 }, { statementId: 8, amount: 1.01 },
+    { statementId: 9, amount: 1.1, itemAllocations: [{ recordId: 4, amount: 1.1 }] },
+  ]
+  const check = (allocations, results = applied) => settlementIntent({ allocations }).matchesLegacy(null, { resource_id: 45, responseData: { id: 45, applied: results } })
+  assert.equal(check(original), true)
+  assert.equal(check([{ recordId: 5, amount: 2.22 }, ...original.slice(1)]), false)
+  assert.equal(check([original[0], { statementId: 7, amount: 1.01 }, original[2]]), false)
+  assert.equal(check([original[0], original[1], { ...original[2], itemAllocations: [{ recordId: 7, amount: 1.1 }] }]), false)
+  assert.equal(check([{ ...original[0], amount: 2.21 }, { ...original[1], amount: 1.02 }, original[2]]), false)
+  assert.equal(check(original, [...applied, { recordId: 5, amount: 0 }]), false)
+  assert.equal(check(original, [null]), false)
+  assert.equal(check(original, [{ recordId: 1, amount: '缺失' }]), false)
 })

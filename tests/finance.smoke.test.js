@@ -22,6 +22,7 @@
  */
 
 const path = require('path')
+const { isDeepStrictEqual } = require('node:util')
 const {
   createLogger,
   prepareSmokeContext,
@@ -91,7 +92,6 @@ const consistencyCounts = consistencyEndpoint + '?resultFormat=counts'
 async function scenarioFundCreation({ http, pool, warehouseToken, warehouseUser }, log, token, userId, secondToken) {
   log.section('资金开户、内部互转和其他收支的原请求与账实')
   const { creationFingerprint } = require('../backend/src/utils/operationRequest')
-  const { isDeepStrictEqual } = require('node:util')
   const key = randomRef('fund')
   const [before] = await dbQuery(pool, 'SELECT COALESCE(MAX(id),0) AS lastId FROM operation_logs WHERE user_id=?', [userId])
   const listed = await http.get('/api/finance/accounts', { token })
@@ -585,7 +585,6 @@ async function scenarioAllocationGuards(ctx, log, token, accountId) {
 // 两个汇款入口共用核销事务。故意让现结行的主键较小，验证后续月结拒绝会回滚前一行和资金流水。
 async function scenarioMonthlyReceiptRoute(ctx, log, token, accountId, userId) {
   const { http, pool } = ctx
-  const { isDeepStrictEqual } = require('node:util')
   const { creationFingerprint } = require('../backend/src/utils/operationRequest')
   const post = (path, json, key = randomRef('KEY')) =>
     http.post('/api/payments/' + path, { token, headers: { 'X-Request-Key': key }, json })
@@ -788,6 +787,21 @@ async function scenarioIdempotency(ctx, log, token, accountId) {
     token, headers: { 'X-Request-Key': settleKey }, json: settleBody,
   })
   log.assert('核销重放返回成功', settleReplay.ok, `status=${settleReplay.status}`)
+  const settleAgain = json => http.post(`/api/payments/receipts/${receiptId}/settle`, {
+    token, headers: { 'X-Request-Key': settleKey }, json,
+  })
+  for (const [change, payload] of [
+    ['金额', { allocations: [{ recordId: r2, amount: 49.99 }] }],
+    ['账款', { allocations: [{ recordId, amount: 50 }] }],
+    ['日期', { ...settleBody, settleDate: '2025-01-01' }],
+    ['核销方式', { allocations: [{ statementId: r2, amount: 50 }] }],
+  ]) {
+    const mismatch = await settleAgain(payload)
+    log.assert('继续核销同键变更' + change + '不能误报成功',
+      mismatch.status === 409 && mismatch.data?.code === 'REQUEST_BODY_CONFLICT', `status=${mismatch.status}`)
+  }
+  const same = await settleAgain({ allocations: [{ amount: 50, recordId: r2 }] })
+  log.assert('冲突后核销原键且字段顺序不同仍回放原回执', same.ok && isDeepStrictEqual(same.data.data, settleReplay.data.data))
   const rec2 = await getRecord(pool, r2)
   log.assert('★ 核销重放没有重复扣（paid=50）', money(rec2.paid_amount) === 50, `paid=${rec2.paid_amount}`)
 }
@@ -965,7 +979,6 @@ async function scenarioStatementProjection(ctx, log, token) {
 }
 
 async function checkStatementStatusFilters({ http, pool }, log, token, party, firstNo) {
-  const { isDeepStrictEqual } = require('node:util')
   const { Workbook } = require('../backend/node_modules/exceljs')
   // 上一张 800/0 的已确认单实时已结清。其余均为本轮独占的滞后快照，直接模拟历史数据，不执行资金动作。
   const expected = [[firstNo, 3]]
@@ -1250,11 +1263,50 @@ async function scenarioRecordPayment(ctx, log, token, accountId) {
   const f2 = await http.post(`/api/payments/${rec2}/pay`, { token, headers: { 'X-Request-Key': key }, json: body })
   log.assert('首次登记成功', f1.ok, `status=${f1.status}`)
   log.assert('重放请求返回成功（原响应）', f2.ok, `status=${f2.status}`)
+  const payAgain = (change, requestKey = key) => http.post(`/api/payments/${rec2}/pay`, {
+    token, headers: { 'X-Request-Key': requestKey }, json: { ...body, ...change },
+  })
+  for (const change of [{ amount: 199.99 }, { accountId: accountId + 1 }, { paymentDate: '2025-01-01' }, { method: '另一个方式' }, { remark: '另外一笔' }]) {
+    const mismatch = await payAgain(change)
+    log.assert('按单登记同键变更 ' + Object.keys(change)[0] + ' 不能冒充本次成功',
+      mismatch.status === 409 && mismatch.data?.code === 'REQUEST_BODY_CONFLICT', `status=${mismatch.status}`)
+  }
+  const replay = await payAgain({ accountId: String(accountId), method: '', remark: '' })
+  log.assert('变更被拒后原内容可重放，空值与账户数字串等价', replay.ok && isDeepStrictEqual(replay.data?.data, f1.data?.data))
   const r1 = await getRecord(pool, rec2)
   log.assert('★ 幂等：连发两次只登记一次（paid=200 而非 400）',
     money(r1.paid_amount) === 200 && money(r1.balance) === 300, `paid=${r1.paid_amount} balance=${r1.balance}`)
   const entries = await dbQuery(pool, 'SELECT COUNT(*) AS n FROM payment_entries WHERE record_id=?', [rec2])
   log.assert('★ 只落一条付款流水', Number(entries[0].n) === 1, `entries=${entries[0].n}`)
+
+  // 在本套件专属库复制本次确定结果，分别覆盖上线前未保存摘要的裸动作和资源动作。
+  for (const action of ['payment.record.pay', 'payment.record.pay.' + rec2]) {
+    const legacy = randomRef('KEY')
+    const [saved] = await pool.query(
+      `INSERT INTO operation_requests(request_key,action,user_id,status,response_json,resource_type,resource_id)
+       SELECT ?,?,user_id,status,response_json,resource_type,resource_id FROM operation_requests
+        WHERE request_key=? AND action=? AND request_fingerprint IS NOT NULL`,
+      [legacy, action, key, 'payment.record.pay.' + rec2],
+    )
+    const previous = await payAgain({}, legacy)
+    const changed = await payAgain({ amount: 200.01 }, legacy)
+    log.assert('历史登记按分录核验同键重试 ' + action, saved.affectedRows === 1 && previous.ok
+      && isDeepStrictEqual(previous.data.data, f1.data.data)
+      && changed.status === 409 && changed.data?.code === 'REQUEST_BODY_CONFLICT')
+  }
+  // 两个有效金额同时占同一个请求键，只能有一笔成功。另一笔必须显示冲突，不能收到第一笔的成功。
+  const raceKey = randomRef('KEY')
+  const race = await Promise.all([payAgain({ amount: 0.11 }, raceKey), payAgain({ amount: 0.22 }, raceKey)])
+  const winner = race.findIndex(r => r.ok)
+  const paid = winner === 0 ? 200.11 : 200.22
+  const raceRecord = await getRecord(pool, rec2)
+  log.assert('不同金额同键并发只有一个成功、另一个必须明确冲突',
+    winner >= 0 && race[1 - winner].status === 409 && race[1 - winner].data?.code === 'REQUEST_BODY_CONFLICT'
+    && money(raceRecord.paid_amount) === paid && money(raceRecord.balance) === money(500 - paid))
+  const exactReplay = await Promise.all([payAgain({ amount: paid === 200.11 ? 0.11 : 0.22 }, raceKey), payAgain({ amount: paid === 200.11 ? 0.11 : 0.22 }, raceKey)])
+  log.assert('并发同键同内容核对两次都返回该笔流水', winner >= 0
+    && exactReplay.every(r => r.ok && isDeepStrictEqual(r.data.data, race[winner].data.data))
+    && money((await getRecord(pool, rec2)).paid_amount) === paid)
 
   // ★ 业务决策1(2026-07-29)：按单登记付款/收款传 accountId 时必须写资金账户流水，
   //   否则账户余额静默少记（此前 recordPayment 只写 payment_entries、不碰 finance_account_transactions）。

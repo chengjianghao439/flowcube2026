@@ -94,9 +94,8 @@ function RegisterPaymentForm({ open, onClose, type, record }: Props) {
       resetPayment()
       onClose()
     },
-    onRecovered: (sameTarget, label) => {
+    onRecovered: (sameTarget) => {
       invalidatePaymentViews()
-      toast.success(`上次提交已成功，无需重复登记（${label}）`)
       if (!sameTarget) return
       resetPayment()
       onClose()
@@ -169,7 +168,7 @@ function RegisterPaymentForm({ open, onClose, type, record }: Props) {
       footer={
         <div className="flex justify-end gap-2">
           <Button type="button" variant="outline" onClick={onClose}>取消</Button>
-          {canExecute && <Button type="submit" form={formId} disabled={!canViewAccounts || accountsError || !!guard.blocked || guard.isPending || (legacyBalance && !guard.retrying)}>{guard.isPending ? '提交中…' : '确认登记'}</Button>}
+          {canExecute && <Button type="submit" form={formId} disabled={!canViewAccounts || accountsError || !!guard.blocked || guard.conflict || guard.isPending || (legacyBalance && !guard.retrying)}>{guard.isPending ? '提交中…' : '确认登记'}</Button>}
         </div>
       }
     >

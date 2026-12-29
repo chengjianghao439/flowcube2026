@@ -79,7 +79,8 @@ export function useIdempotentSubmit({ prefix }: { action: string; prefix: string
 
 // 一次重试被拒，只能证明这次没有执行，不能否定原来丢失响应的那笔提交。
 export function retainPaymentAttempt(retry: boolean, error: unknown) {
-  return retry || isUncertainError(error) || (error as { code?: string } | null)?.code === 'REQUEST_IN_PROGRESS'
+  const code = (error as { code?: string } | null)?.code
+  return retry || isUncertainError(error) || code === 'REQUEST_IN_PROGRESS' || code === 'REQUEST_BODY_CONFLICT'
 }
 
 // 网关超时、连接关闭或没有拿到 HTTP 应答，都无法证明资金事务未执行。
@@ -101,7 +102,7 @@ export function usePaymentSubmission<T>({ action, prefix, open, type, allowed, c
   canCheck: boolean
   content: string
   onSuccess: (result: T, sameTarget: boolean, label: string) => void
-  onRecovered: (sameTarget: boolean, label: string) => void
+  onRecovered: (sameTarget: boolean) => void
 }) {
   const revision = useSubmissionRevision()
   const userId = useAuthStore(s => s.user?.id)
@@ -166,6 +167,10 @@ export function usePaymentSubmission<T>({ action, prefix, open, type, allowed, c
       toast.error('请检查登录状态和安全连接，再核对原单')
       return
     }
+    if (own?.conflict) {
+      toast.warning('本次内容与原操作不一致，请先查询上次结果')
+      return
+    }
     if (parsed === 'damaged' || stale || expired(view.opened) || readSlot(slot) !== raw) {
       toast.warning('原操作状态已变化，请先核对原单')
       return
@@ -195,6 +200,12 @@ export function usePaymentSubmission<T>({ action, prefix, open, type, allowed, c
       catch (error) {
         if (!current() || readSlot(slot) !== expected) return
         checkLock()
+        if ((error as { code?: string } | null)?.code === 'REQUEST_BODY_CONFLICT') {
+          // 查询到的是此前的另一笔提交。跨窗仍只保存原标识、摘要及冲突标记。
+          const updated = JSON.stringify({ ...JSON.parse(encoded), conflict: true })
+          observe(slot, replaceSlot(slot, expected, { key, label, body: serialized, raw: updated }))
+          return
+        }
         if (!retainPaymentAttempt(!!own, error) && !interruptedResponse(error)) {
           finish(slot, expected, key, sameWindow(action))
         }
@@ -232,7 +243,8 @@ export function usePaymentSubmission<T>({ action, prefix, open, type, allowed, c
       if (!fresh()) return
       if (!receiptDecision(receipt.status).rotateKey) {
         toast.warning(receipt.status === 'pending' ? '上次提交仍在处理中，请稍后查询'
-          : '暂未查到记录，原请求可能仍在处理中，请稍后查询或按原内容重试')
+          : entry.conflict ? '暂未查到原结果，请联系财务核对资金流水，勿重复提交'
+            : '暂未查到记录，原请求可能仍在处理中，请稍后查询或按原内容重试')
         return
       }
       if (receipt.status === 'success' && !validPaymentResult(entry.action, receipt.data, receipt, submittedDraft(entry)?.body)) {
@@ -241,10 +253,13 @@ export function usePaymentSubmission<T>({ action, prefix, open, type, allowed, c
       }
       await withSubmissionLock(entry.slot, async () => {
         if (!fresh()) return
-        const same = sameWindow(entry.action)
+        const same = !entry.conflict && sameWindow(entry.action)
         finish(entry.slot, entry.raw, entry.key, same)
-        if (receipt.status === 'success') onRecovered(same, label)
-        else toast.success('已确认上次提交失败，可以重新提交')
+        if (receipt.status === 'success') {
+          onRecovered(same)
+          if (entry.conflict) toast.warning('已查到原操作的成功回执。本次内容未提交，请核对资金流水后再操作')
+          else toast.success(`上次提交已成功，无需重复登记（${label}）`)
+        } else toast.success('已确认上次提交失败，可以重新提交')
       })
     } catch {
       if (fresh()) toast.error('查询上次结果失败，请稍后再试。确认前请勿重新录入')
@@ -259,11 +274,13 @@ export function usePaymentSubmission<T>({ action, prefix, open, type, allowed, c
   const entries = canCheck && open && own ? [own] : pending
   const notices = entries.filter(p => active.current !== p.slot).map(entry => ({
     slot: entry.slot, visible: true, pending: !!checking, onCheck: () => void check(entry),
-    message: '上次提交没有收到确定答复（' + submittedLabel(entry) + '）。' + (expired(entry.createdAt)
-      ? '已超出安全重试期限，请联系财务核对。' : '请先查询上次结果，仅按原内容重试。'),
+    message: entry.conflict
+      ? `本次内容与原操作不一致（${submittedLabel(entry)}）。请核对流水，勿重复提交。`
+      : '上次提交没有收到确定答复（' + submittedLabel(entry) + '）。' + (expired(entry.createdAt)
+        ? '已超出安全重试期限，请联系财务核对。' : '请先查询上次结果，仅按原内容重试。'),
   }))
   const blocked = parsed === 'damaged' ? '原操作记录不可用，请联系财务核对。'
     : stale ? '其他窗口或上次操作已更新结果，请先核对原单。如需再次登记，请关闭后重新打开。'
       : own && expired(own.createdAt) ? '已超出安全重试期限，请联系财务核对。' : ''
-  return { prepare, isUncertain, restore, retrying: !!own, isPending, blocked, notices, notice: notices[0] }
+  return { prepare, isUncertain, restore, retrying: !!own, conflict: !!own?.conflict, isPending, blocked, notices, notice: notices[0] }
 }

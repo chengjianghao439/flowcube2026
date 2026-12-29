@@ -1,4 +1,5 @@
 const { pool } = require('../../config/db')
+const { paymentIntent, rethrowPaymentConflict } = require('./payment-intent')
 const AppError = require('../../utils/AppError')
 const { moneyUnits, moneyText } = require('../../utils/decimalMoney')
 const { cashCents, storedCashCents, cashNumber } = require('../../utils/cashMoney')
@@ -302,7 +303,8 @@ async function recordPayment(id, { amount, paymentDate, method, remark, accountI
       userId: operator.operatorId,
       resourceType: 'payment_record',
       resourceId: id,
-    })
+      intent: paymentIntent({ amount: amountText, accountId, paymentDate, method, remark }),
+    }).catch(rethrowPaymentConflict)
     if (reqState.replay) {
       await conn.commit()
       return reqState.responseData ?? { replayed: true }

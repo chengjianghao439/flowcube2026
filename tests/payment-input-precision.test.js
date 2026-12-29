@@ -56,6 +56,7 @@ function fixture({ total = '0.3000', paid = '0.1000', replay = false, settlement
     '../accounting/finance-period.guard': { async assertFinancePeriodOpen() { events.push('period'); return {} }, async tryRecordBackfillApplication() { events.push('backfill') } },
   }
   const payments = load('modules/payments/payments.service.js', {
+    './payment-intent': require('../backend/src/modules/payments/payment-intent'),
     ...common, '../../constants/settlementType': settlement,
     './payment-events.service': { PAYMENT_EVENT: { CREATED: 'created', PAYMENT_RECORDED: 'paid' }, async record(_conn, event) { events.push({ paymentEvent: event }) } },
     './reconciliation-statements.service': { async refreshSettlement() { events.push('statement') } },
@@ -272,6 +273,7 @@ function confirmationFixture() {
     },
   }
   const svc = load('modules/payments/payments.service.js', {
+    './payment-intent': require('../backend/src/modules/payments/payment-intent'),
     'node:crypto': require('node:crypto'), '../../config/db': { pool: { getConnection: async () => conn, query: conn.query } },
     '../../utils/AppError': AppError, '../../utils/decimalMoney': money, '../../utils/cashMoney': cash,
     '../../utils/pagination': require('../backend/src/utils/pagination'), '../../constants/settlementType': settlement,

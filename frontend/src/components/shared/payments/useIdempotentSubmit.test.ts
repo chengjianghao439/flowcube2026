@@ -42,6 +42,9 @@ describe('登记与核销的原提交是否仍需核对', () => {
     expect(retainPaymentAttempt(false, rejected)).toBe(false)
     expect(retainPaymentAttempt(true, rejected)).toBe(true)
   })
+  test('正文冲突表示已有其它回执，不能自动丢弃原键', () => {
+    expect(retainPaymentAttempt(false, new ApiClientError({ status: 409, code: 'REQUEST_BODY_CONFLICT', message: '请核对原结果' }))).toBe(true)
+  })
   test('服务器仍在处理的明确提示需要保留请求键', () => {
     expect(retainPaymentAttempt(false, { status: 409, code: 'REQUEST_IN_PROGRESS' })).toBe(true)
   })

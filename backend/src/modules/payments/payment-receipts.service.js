@@ -5,6 +5,7 @@ const { beijingTodayYmd } = require('../../utils/backendTime')
 const moneyNumber = units => cashNumber(storedCashCents(moneyText(units)))
 const { assertAllocationParty, resolveReceiptParty, recordParties } = require('./party-identity')
 const { pool } = require('../../config/db')
+const { settlementIntent, refundIntent, rethrowPaymentConflict } = require('./payment-intent')
 const { withReadSnapshot } = require('../../utils/readSnapshot')
 const AppError = require('../../utils/AppError')
 const { generateDailyCode } = require('../../utils/codeGenerator')
@@ -494,7 +495,8 @@ async function settle(receiptId, { allocations = [], settleDate = null, expected
       userId: operator.operatorId,
       resourceType: 'payment_receipt',
       resourceId: receiptId,
-    })
+      intent: settlementIntent({ allocations, settleDate, expectedAllocation }),
+    }).catch(rethrowPaymentConflict)
     if (reqState.replay) {
       const ack = reqState.responseData
       if (expectedAllocation?.reversalEntryId != null || ack?.reversalEntryId != null) {
@@ -761,7 +763,8 @@ async function refundAdvance(receiptId, { amount, accountId, refundDate, remark 
       userId: operator?.operatorId ?? operator?.userId ?? null,
       resourceType: 'payment_receipt',
       resourceId: Number(receiptId),
-    })
+      intent: refundIntent({ amount: amtNum, accountId: accId, refundDate, remark }),
+    }).catch(rethrowPaymentConflict)
     if (reqState.replay) {
       await conn.commit()
       return reqState.responseData

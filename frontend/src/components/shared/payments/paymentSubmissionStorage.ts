@@ -10,7 +10,7 @@ import { useCompanyStore } from '@/store/companyStore'
 import { cashCents } from './cashCent'
 
 export type PaymentPrefix = 'payment-pay' | 'receipt'
-export type Envelope = { slot: string; key: string; createdAt: number; fingerprint: string; revision: string }
+export type Envelope = { slot: string; key: string; createdAt: number; fingerprint: string; revision: string; conflict?: true }
 export type Stored = Envelope & { raw: string; action: string }
 export type Draft = { body: string; label: string }
 const prefix = 'flowcube-payment-submit-v1:'
@@ -93,6 +93,7 @@ export function decode(scope: string, action: string, family: PaymentPrefix, raw
     const p: Envelope = JSON.parse(raw)
     if (p.slot === scope + action && typeof p.key === 'string' && p.key.startsWith(family + '-')
       && /^(payment-pay|receipt)-\d+-[a-z0-9]+$/.test(p.key) && positive(p.createdAt)
+      && (p.conflict === undefined || p.conflict === true)
       && typeof p.fingerprint === 'string' && /^[0-9a-f]{64}$/.test(p.fingerprint)
       && typeof p.revision === 'string' && /^attempt-\d+-[a-z0-9]+$/.test(p.revision)) return { ...p, action, raw }
   } catch { /* 未知状态不得覆盖。 */ }
@@ -117,9 +118,11 @@ export function submittedDraft(p: Stored | null) {
 export function submittedLabel(p: Stored) {
   const kind = p.action === 'payment.receipt.create' ? '新建汇款'
     : p.action.startsWith('payment.record.pay.') ? '按单登记' : '继续核销'
+  if (p.conflict) return kind + ' · 待核记录 ' + p.key.slice(-6)
   return submittedDraft(p)?.label ?? kind + ' · 待核记录 ' + p.key.slice(-6)
 }
 export async function envelope(slot: string, key: string, body: string, original: Stored | null) {
+  if (original?.conflict) throw Error('本次内容与原操作不一致，请先查询上次结果')
   const createdAt = original?.createdAt ?? Date.now()
   const fingerprint = await digest([slot, key, createdAt, body])
   if (expired(createdAt)) throw Error('已超出安全重试期限，请联系财务核对原单')
