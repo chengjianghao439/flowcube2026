@@ -116,7 +116,7 @@ async function withMigrationLock(conn, run) {
   }
 }
 
-async function runMigrations({ checkGapsOnly = false, through, connection, migrationLock } = {}) {
+async function runMigrations({ checkGapsOnly = false, through, connection, migrationLock, resume359 } = {}) {
   // 扫描 SQL 文件（排除 migrate.js 自身）
   const dir = path.join(__dirname)
   const files = fs.readdirSync(dir)
@@ -149,7 +149,7 @@ async function runMigrations({ checkGapsOnly = false, through, connection, migra
   const conn = connection || await createMigrationConnection()
   const execute = async () => {
     try {
-      return await migrateDatabase(conn, files, through, !connection)
+      return await migrateDatabase(conn, files, through, !connection, resume359)
     } catch (error) {
       if (!connection) {
         try { await conn.rollback() } catch (rollbackError) { error.rollbackError = rollbackError }
@@ -199,7 +199,7 @@ async function checkInventoryRemarkComments(conn) {
   }
 }
 
-async function migrateDatabase(conn, files, through, ownsConnection) {
+async function migrateDatabase(conn, files, through, ownsConnection, resume359) {
   // 先确保迁移记录表存在
   await conn.query(`
     CREATE TABLE IF NOT EXISTS db_migrations (
@@ -224,12 +224,17 @@ async function migrateDatabase(conn, files, through, ownsConnection) {
        LEFT JOIN db_migrations applied ON applied.filename = attempt.filename
       WHERE attempt.id = 1`,
   )
-  if (attempt && attempt.applied == null) {
+  if (resume359) {
+    const remark = require('./remarkMigration')
+    if (attempt?.filename !== remark.filename || attempt.applied != null || (through && through < remark.filename)) remark.rejectAttempt()
+    const [applied] = await conn.query('SELECT filename FROM db_migrations')
+    await remark.checkAttempt(conn, files, new Set(applied.map(row => row.filename)), resume359)
+  } else if (attempt && attempt.applied == null) {
     throw Object.assign(new Error(`迁移 ${attempt.filename} 已开始但缺少成功记录。请核对现有结构、数据与备份后按恢复手册处理。`), {
       code: 'MIGRATION_ATTEMPT_UNRECONCILED',
     })
   }
-  if (attempt) await conn.query('DELETE FROM db_migration_attempts WHERE id = 1')
+  if (attempt?.applied != null) await conn.query('DELETE FROM db_migration_attempts WHERE id = 1')
 
   // 在结转数据写入前核实触发器创建权限，避免权限不足留下半次初始化。
   const [ledgerMigrations] = await conn.query("SELECT filename FROM db_migrations WHERE filename IN ('238_party_ledger.sql','239_party_ledger_receipt_identity.sql','240_party_ledger_explicit_identity.sql')")
@@ -250,13 +255,18 @@ async function migrateDatabase(conn, files, through, ownsConnection) {
       'SELECT id FROM db_migrations WHERE filename=?', [file]
     )
     if (existing) continue
-    if (file === '359_container_merge_remark_capacity.sql') await checkInventoryRemarkComments(conn)
-
-    const sql = fs.readFileSync(path.join(__dirname, file), 'utf8')
+    let sql = fs.readFileSync(path.join(__dirname, file), 'utf8')
+    if (file === '359_container_merge_remark_capacity.sql') {
+      await checkInventoryRemarkComments(conn)
+      sql = await require('./remarkMigration').prepareRemarkSql(conn, sql, resume359)
+    }
     // 逐条执行：整文件当一条多语句发送时，非末条 CREATE TRIGGER 的函数体会把
     // 结尾分号一起写进 ACTION_STATEMENT，导出成无法导入的 `... ); */;;`（见
     // sqlStatements.js 说明与 2026-09-14 备份恢复演练事故）。
-    await conn.query('INSERT INTO db_migration_attempts (id, filename) VALUES (1, ?)', [file])
+    // 人工确认的 359 沿用原尝试，直到成功回执写入后才可清除。
+    if (!(resume359 && file === attempt.filename)) {
+      await conn.query('INSERT INTO db_migration_attempts (id, filename) VALUES (1, ?)', [file])
+    }
     try {
       await executeMigrationStatements(conn, sql, file, { recordMigration: true })
     } catch (error) {

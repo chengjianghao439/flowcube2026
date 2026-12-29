@@ -64,6 +64,15 @@ fs.writeFileSync = function(file, data, ...args) {
   }
   if (scenario === 'lowdisk') fs.copyFileSync(path.join(root, 'scripts/release-gate.sh'), path.join(dir, 'scripts/release-gate.sh'))
   fs.writeFileSync(path.join(dir, 'scripts/install-cron.sh'), '#!/bin/bash\nexit 0\n')
+  const confirmation = path.join(dir, 'backups/confirm-359-' + 'a'.repeat(40))
+  if (scenario.startsWith('resume_')) {
+    fs.writeFileSync(confirmation, scenario === 'resume_short' ? 'bad' : 'd'.repeat(64), { mode: 0o600 })
+    if (scenario === 'resume_mode') fs.chmodSync(confirmation, 0o644)
+    if (scenario === 'resume_link') {
+      fs.renameSync(confirmation, confirmation + '.copy')
+      fs.symlinkSync(confirmation + '.copy', confirmation)
+    }
+  }
   const mock = `#!${process.execPath}
 const fs=require('node:fs'),path=require('node:path');
 const cmd=path.basename(process.argv[1]),args=process.argv.slice(2),s=process.env.DEPLOY_TEST_SCENARIO;
@@ -73,7 +82,7 @@ fs.appendFileSync(log,JSON.stringify([cmd,...args])+'\\n');
 if(cmd==='git') {if(args[0]==='rev-parse')console.log((s==='sha'?'b':'a').repeat(40)); process.exit(0);}
 if(cmd==='flock'||cmd==='sleep')process.exit(0);
 if(cmd==='node'){
- if(args[0]?.endsWith('web-asset-history.js')) {
+ if(args[0]==='-e' || args[0]?.endsWith('web-asset-history.js')) {
   const child=require('node:child_process').spawnSync(process.execPath,args,{stdio:'inherit',env:process.env});
   process.exit(child.status??1);
  }
@@ -139,10 +148,17 @@ if(cmd==='docker') {
    fs.writeFileSync(mysqlStarted,'yes');process.exit(0);
  }
  if(a.startsWith('compose up')&&a.endsWith('backend frontend')&&!args.includes('--no-deps')) {fs.appendFileSync(log,JSON.stringify(['implicit-mysql-reconcile'])+'\\n');process.exit(1);}
+ if(s==='resume_valid' || s==='resume_rejected' || s==='inherited_confirmation') {
+  const gate=a.includes('scripts/migration-preflight.js') || a.includes('backend npm run migrate');
+  const proof=process.env.FLOWCUBE_RESUME_359;
+  if(gate && (!args.includes('FLOWCUBE_RESUME_359') || proof!==(s==='inherited_confirmation'?'':'d'.repeat(64))))process.exit(10);
+  if(!gate && proof)process.exit(11);
+ }
  if(a.includes('scripts/migration-preflight.js')) {
   const override=args[args.lastIndexOf('-f')+1];
   const config=fs.readFileSync(override,'utf8');
   if(!config.includes('image: flowcube-backend:'+'a'.repeat(40))||!config.includes('read_only: true')||!config.includes('pull_policy: never')||!config.includes('build: !reset null')||!args.includes('--no-deps')||args.includes('--pull')||args[args.indexOf('--entrypoint')+1]!=='node'||args[args.indexOf('--user')+1]!=='node')process.exit(2);
+  if(s==='resume_rejected')process.exit(23);
   process.exit(s.startsWith('migration_condition_')?1:0);
  }
  if(a.includes("table_name='db_migrations'"))console.log('1');
@@ -187,6 +203,7 @@ process.exit(0);
     env.FLOWCUBE_MIGRATION_WRITES_PAUSED = '1'
     fs.mkdirSync(path.join(dir, 'backend'), { recursive: true })
   }
+  if (scenario === 'inherited_confirmation') env.FLOWCUBE_RESUME_359 = 'a'.repeat(64)
   delete env.DEPLOY_LOCK_FD
   try {
     const result = spawnSync('bash', ['scripts/server-update.sh'], { cwd: dir, env, encoding: 'utf8', timeout: 20000 })
@@ -196,7 +213,7 @@ process.exit(0);
       const receipt = path.join(dir, 'backups', f, 'receipt.json')
       return fs.existsSync(receipt) ? [JSON.parse(fs.readFileSync(receipt))] : []
     })
-    return { ...result, commands, backupReceipts, oldBackupRetained: fs.readFileSync(path.join(dir, 'backups/flowcube_old.sql.gz'), 'utf8') === 'old snapshot must never satisfy this deployment', legacyMeta: fs.existsSync(legacyPath) ? JSON.parse(fs.readFileSync(legacyPath)) : null }
+    return { ...result, commands, confirmationPresent: fs.existsSync(confirmation), backupReceipts, oldBackupRetained: fs.readFileSync(path.join(dir, 'backups/flowcube_old.sql.gz'), 'utf8') === 'old snapshot must never satisfy this deployment', legacyMeta: fs.existsSync(legacyPath) ? JSON.parse(fs.readFileSync(legacyPath)) : null }
   } finally { fs.rmSync(dir, { recursive: true, force: true }) }
 }
 
@@ -533,4 +550,37 @@ if (args[0] === 'cp') fs.writeFileSync(path.join(args.at(-1), process.env.ASSET_
   assert.deepEqual(activeAssets(), ['entry-C1b2c3D4.js'])
   assert.equal(fs.readFileSync(path.join(active, 'assets', 'entry-C1b2c3D4.js'), 'utf8'), image('c'))
   assert.equal(fs.readdirSync(assets).filter(entry => entry.startsWith('generation-')).length, 1)
+})
+
+test('359 只向预检和迁移传递本次私有确认，忽略继承值，确认仅消费一次', () => {
+  for (const scenario of ['resume_valid', 'inherited_confirmation']) {
+    const result = deployment(scenario)
+    assert.equal(result.status, 0, result.stderr)
+    assert.equal(result.confirmationPresent, false)
+    assert.ok(result.commands.some(c => c.includes('scripts/migration-preflight.js')))
+    assert.ok(result.commands.some(c => c.join(' ').includes('backend npm run migrate')))
+    assert.equal(result.backupReceipts.length, 1)
+    assert.ok(![result.stdout, result.stderr, JSON.stringify(result.commands)].join('').includes('d'.repeat(64)))
+  }
+})
+test('359 确认文件权限、内容或身份错误时保留现场，停写前中止', () => {
+  for (const scenario of ['resume_short', 'resume_link', 'resume_mode']) {
+    const result = deployment(scenario)
+    assert.equal(result.status, 1, scenario)
+    assert.equal(result.confirmationPresent, true)
+    assert.match(result.stderr, /359/)
+    assert.ok(!result.commands.some(c => c.join(' ').includes('compose stop') || c.join(' ').includes('npm run migrate')))
+    assertNoRecovery(result)
+  }
+})
+
+test('359 只读预检拒绝后本次确认已作废，原应用继续运行', () => {
+  const result = deployment('resume_rejected')
+  assert.equal(result.status, 1)
+  assert.match(result.stderr, /只读预检失败/)
+  assert.ok(result.commands.some(c => c.includes('scripts/migration-preflight.js')))
+  assert.equal(result.confirmationPresent, false)
+  assert.equal(result.backupReceipts.length, 0)
+  assert.ok(!result.commands.some(c => c.join(' ').includes('compose stop') || c.join(' ').includes('npm run migrate')))
+  assertNoRecovery(result)
 })

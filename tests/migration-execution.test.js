@@ -10,10 +10,11 @@ const { splitSqlStatements } = require('../backend/src/database/sqlStatements')
 const filename = '086_add_missing_indexes.sql'
 const migrationSource = path.resolve(__dirname, '../backend/src/database/migrate.js')
 
-function loadMigrator(file = filename) {
+function loadMigrator(file = filename, source = 'ALTER TABLE fixture ADD INDEX idx_fixture (id);') {
   const module = { exports: {} }
   const mocks = {
-    fs: { readdirSync: () => [file], readFileSync: () => 'ALTER TABLE fixture ADD INDEX idx_fixture (id);' },
+    fs: { readdirSync: () => [file], readFileSync: () => source },
+    './remarkMigration': require('../backend/src/database/remarkMigration'),
     path, 'mysql2/promise': {}, './sqlStatements': { splitSqlStatements }, '../config/env': { env: {} },
   }
   vm.runInNewContext(fs.readFileSync(migrationSource, 'utf8'), {
@@ -100,13 +101,18 @@ test('a durable receipt permits cleanup of the stale attempt without applying th
 
 const remarkFile = '359_container_merge_remark_capacity.sql'
 
-function remarkGuardFixture(value) {
+function remarkGuardFixture(value, log = 'E5A487E6B3A8') {
   const f = fixture()
   const connection = f.connect()
   const execute = connection.query.bind(connection)
   const calls = []
   connection.query = async (sql, params) => {
     calls.push(sql)
+    if (sql.includes('AS remarkHex')) return [[{ tableName: 'inventory_containers', width: 200, remarkHex: '' },
+      { tableName: 'inventory_logs', width: 500, remarkHex: log }]]
+    if (sql.includes('AS hasAttempts')) return [[{ hasAttempts: 1 }]]
+    if (sql.includes('AS attemptDigest')) return [[{ id: 1, filename: f.state.marker, attemptDigest: 'b'.repeat(64) }]]
+    if (sql.includes('SET @container_remark_capacity') || sql.includes('SET @log_remark_capacity')) return execute(sql, params)
     if (/FROM information_schema\.COLUMNS/i.test(sql)) {
       assert.match(sql, /^\s*SELECT COUNT\(\*\) AS lossyComments/)
       assert.match(sql, /TABLE_SCHEMA = DATABASE\(\) AND COLUMN_NAME = 'remark'/)
@@ -169,4 +175,50 @@ test('359 的既有尝试标记先按原恢复流程处理，其他迁移不触�
   await loadMigrator()({ connection: f.connection })
   assert.equal(f.at('AS lossyComments'), -1)
   assert.equal(f.state.applied, true)
+})
+
+test('359 对旧库保留空注释，原定义保留备注，执行时仍需验证索引、引擎和长度', async () => {
+  const source = fs.readFileSync(path.join(path.dirname(migrationSource), remarkFile), 'utf8')
+  for (const log of ['', 'E5A487E6B3A8']) {
+    const f = remarkGuardFixture(0, log)
+    await loadMigrator(remarkFile, source)({ connection: f.connection })
+    const condition = f.calls.find(s => s.includes('SET @check_remark'))
+    assert.match(condition, /ENGINE = 'InnoDB'/)
+    assert.match(condition, /information_schema.STATISTICS/)
+    assert.match(condition, /@log_remark_capacity = 500 OR @log_remark_capacity >= 3300/)
+    const definition = f.calls.find(s => s.includes('SET @log_remark_capacity'))
+    const ddl = f.calls.find(s => s.includes('ALTER TABLE inventory_logs'))
+    assert.match(definition, log ? /COLUMN_COMMENT = '备注'/ : /OCTET_LENGTH\(COLUMN_COMMENT\) = 0/)
+    assert.equal(ddl.includes("COMMENT ''备注''"), Boolean(log))
+    assert.match(ddl, /VARCHAR\(3300\).*ALGORITHM=INPLACE, LOCK=NONE/)
+    assert.equal(f.state.applied, true)
+  }
+})
+
+test('359 续办绑定原记录，在执行或回执失败时保留原尝试，成功后才清理', async () => {
+  const source = fs.readFileSync(path.join(path.dirname(migrationSource), remarkFile), 'utf8')
+  for (const failAt of ['EXECUTE remark_stmt', 'INSERT INTO db_migrations', '']) {
+    const f = remarkGuardFixture(0, '')
+    f.state.marker = remarkFile
+    const execute = f.connection.query
+    f.connection.query = (sql, params) => {
+      if (failAt && sql.startsWith(failAt)) throw Error('模拟续办中断')
+      return execute(sql, params)
+    }
+    const run = loadMigrator(remarkFile, source)
+    await assert.rejects(run({ connection: f.connection, resume359: 'c'.repeat(64) }), { code: 'MIGRATION_ATTEMPT_UNRECONCILED' })
+    assert.equal(f.at('EXECUTE remark_stmt'), -1)
+    const pending = run({ connection: f.connection, resume359: 'b'.repeat(64) })
+    if (failAt) {
+      await assert.rejects(pending, /模拟续办中断/)
+      assert.equal(f.state.marker, remarkFile)
+      assert.equal(f.at('DELETE FROM db_migration_attempts'), -1)
+    } else {
+      await pending
+      assert.ok(f.at('DELETE FROM db_migration_attempts') > f.at('INSERT INTO db_migrations'))
+      assert.equal(f.state.marker, null)
+      assert.equal(f.state.applied, true)
+    }
+    assert.equal(f.at('INSERT INTO db_migration_attempts'), -1)
+  }
 })
