@@ -30,8 +30,12 @@ function assertReceiptVoidUnpaid(paidRows) {
 
 async function recomputeCashPayable(conn, po, { sourceReadMode, forReceiptVoid }) {
   const locking=sourceReadMode==='current'?'':' FOR UPDATE'
-  // Keep the existing receipt/return current-read order. POI identity is proved
-  // by the original source assertion; no stock or receipt-state writes occur here.
+  // 原采购已经确认，关闭剩余只改状态。一次读取全部原行核对冻结依据，不逆序加锁。
+  const [original] = await conn.query(
+    `SELECT id,order_id,product_id,unit,quantity,unit_price,amount
+       FROM purchase_order_items WHERE order_id=? ORDER BY id`, [po.id],
+  )
+  purchaseCash.assertOrderBasis(po, original)
   const [received]=await conn.query(`SELECT iti.purchase_item_id AS id, iti.putaway_qty AS quantity
     FROM inbound_tasks it JOIN inbound_task_items iti ON iti.task_id=it.id
     JOIN purchase_order_items poi ON poi.id=iti.purchase_item_id
@@ -140,7 +144,8 @@ async function recomputePurchasePayable(conn, purchaseOrderId, { sourceReadMode 
   const poId = Number(purchaseOrderId)
   if (!Number.isFinite(poId) || poId <= 0) return
   const [[po]] = await conn.query(
-    `SELECT po.id, po.order_no, po.supplier_name, po.created_at, po.cash_basis, po.supplier_id,
+    `SELECT po.id, po.order_no, po.supplier_name, po.created_at, po.cash_basis, po.supplier_id, po.warehouse_id, po.total_amount,
+            po.cash_basis IS NOT NULL AS has_cash_basis,
             COALESCE(s.settlement_type, 2) AS settlement_type,
             COALESCE(s.payment_terms_days, 30) AS payment_terms_days
      FROM purchase_orders po
@@ -150,7 +155,8 @@ async function recomputePurchasePayable(conn, purchaseOrderId, { sourceReadMode 
   )
   if (!po) return
   await assertPurchaseSettlementSources(conn, poId)
-  if (po.cash_basis) return recomputeCashPayable(conn, po, { sourceReadMode, forReceiptVoid })
+  // JSON null 解码后和 SQL NULL 相同，前者仍是损坏的新单依据。
+  if (po.cash_basis != null || Number(po.has_cash_basis)) return recomputeCashPayable(conn, po, { sourceReadMode, forReceiptVoid })
   // 唯一current调用为closeRemaining：同连接已持准确PO X并设置本次RC，不反向锁IT/PRI。
   // 其他调用继续以下默认锁读；source断言、金额、确认与历史快照均共用。
   // 聚合必须走当前读（FOR UPDATE），不能用快照读。否则在默认 REPEATABLE READ 下会 lost-update：

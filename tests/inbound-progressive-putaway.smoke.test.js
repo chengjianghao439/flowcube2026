@@ -530,3 +530,46 @@ test('工作台与履约仅展示收货仓仍待上架的箱和打印异常', as
     await rows('UPDATE inventory_containers SET transfer_order_id=?, warehouse_id=? WHERE id=?', [source.transfer_order_id, source.warehouse_id, box.containerId])
   }
 })
+
+test('首次收货冻结预算内部自洽却与采购行矛盾，必须连同库存和应付一起拒绝，复原后原键只入一次', async () => {
+  const f = await fixture(4)
+  const [box] = (await receive(f, 4)).containers
+  const key = randomUUID()
+  const read = async () => ({
+    task: await task(f), changes: await snapshot(f), payable: await ap(f),
+    containers: await rows('SELECT id,status,remaining_qty,location_id FROM inventory_containers WHERE product_id=? ORDER BY id', [f.product.id]),
+    stock: await one('SELECT quantity,reserved FROM inventory_stock WHERE product_id=? AND warehouse_id=?', [f.product.id, warehouse.id]),
+    cost: await one('SELECT avg_cost FROM product_items WHERE id=?', [f.product.id]),
+    receipts: await rows('SELECT id FROM operation_requests WHERE request_key=? AND status=1', [key]),
+  })
+  const { cash_basis: original } = await one('SELECT cash_basis FROM purchase_orders WHERE id=?', [f.poId])
+  assert.equal(original.gross, '40.00')
+  const before = await read()
+  async function rejectInvalidBasis() {
+    const denied = await post('/inbound-tasks/' + f.taskId + '/putaway',
+      { containerId: box.containerId, locationId: location.id }, { headers: { ...headers, 'X-Request-Key': key } })
+    const after = await read()
+    console.log('首次应付核对采购原行', { status: denied.status, payable: after.payable?.total_amount, stock: after.stock?.quantity })
+    assert.equal(denied.status, 409)
+    assert.equal(denied.data.code, 'PURCHASE_CASH_BASIS_REQUIRED')
+    assert.deepEqual(after, before)
+  }
+  try {
+    await pool.query(`UPDATE purchase_orders SET cash_basis=JSON_SET(cash_basis,
+      '$.gross','40.01','$.items[0].amount','40.01') WHERE id=?`, [f.poId])
+    await rejectInvalidBasis()
+    // 非空 JSON 不是历史单的 SQL NULL。驱动解码后 null、false 或 0 均不能退化为旧单。
+    for (const invalid of ['null', 'false', '0']) {
+      await pool.query('UPDATE purchase_orders SET cash_basis=? WHERE id=?', [invalid, f.poId])
+      await rejectInvalidBasis()
+    }
+  } finally {
+    await pool.query('UPDATE purchase_orders SET cash_basis=? WHERE id=?', [JSON.stringify(original), f.poId])
+  }
+  await put(f, box, key)
+  const complete = await read()
+  assert.deepEqual([+complete.stock.quantity, +complete.payable.total_amount, +complete.payable.balance], [4, 40, 40])
+  assert.equal(complete.receipts.length, 1)
+  await put(f, box, key)
+  assert.deepEqual(await read(), complete)
+})

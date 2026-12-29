@@ -335,3 +335,35 @@ test('混合采购收货撤回逐笔校验分值，0.10 元与 0.20 元合计 0.
   assert.throws(() => assertReceiptVoidUnpaid([row(1, '0.0050'), row(2, '0.0050')]),
     { code: 'CASH_LEGACY_PRECISION_REVIEW_REQUIRED' })
 })
+
+for (const sourceReadMode of ['locked', 'current']) {
+  test('首次应付先逐项核对采购冻结依据与原单，不能只信自洽的金额，读取=' + sourceReadMode, async () => {
+    const corrupt = [
+      f => { f.po.cash_basis.orderId += 1 },
+      f => { f.po.cash_basis.supplierId += 1 },
+      f => { f.po.cash_basis.warehouseId += 1 },
+      f => { f.po.total_amount = '1.01' },
+      f => { f.po.cash_basis.items[0] = null },
+      f => { f.original[0].product_id += 1 },
+      f => { f.original[0].unit = '箱' },
+      f => { f.original[0].quantity = 4 },
+      f => { f.original[0].unit_price = '0.33333334' },
+      f => { f.original[0].amount = '1.01' },
+      f => { f.original.length = 0 },
+    ]
+    for (const change of corrupt) {
+      const f = fixture({ initialAP: false })
+      change(f)
+      await assert.rejects(f.settle.recomputePurchasePayable(f.conn, 9, { sourceReadMode }),
+        { statusCode: 409, code: 'PURCHASE_CASH_BASIS_REQUIRED' }, change.toString())
+      assert.equal(f.ap, null)
+      assert.deepEqual(f.writes, [])
+    }
+    const valid = fixture({ initialAP: false })
+    await valid.settle.recomputePurchasePayable(valid.conn, 9, { sourceReadMode })
+    assert.equal(+valid.ap.total_amount, 1)
+    const sourceReads = valid.queries.filter(sql => /FROM purchase_order_items WHERE order_id/.test(sql))
+    assert.equal(sourceReads.length, 1)
+    assert.doesNotMatch(sourceReads[0], /FOR UPDATE|FOR SHARE/)
+  })
+}

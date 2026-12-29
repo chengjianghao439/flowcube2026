@@ -13,7 +13,7 @@ function parseBasis(value){
   if(!snapshot||snapshot.version!==1||snapshot.cashPolicy!==POLICY||!positiveId(snapshot.orderId)||!positiveId(snapshot.supplierId)||!positiveId(snapshot.warehouseId)||!Array.isArray(snapshot.items)||!snapshot.items.length)review('缺少准确原采购身份及行预算')
   const gross=cash.storedCashCents(snapshot.gross,'原采购合计'),ids=new Set(),budgets=new Map()
   for(const row of snapshot.items){
-    if(!positiveId(row.id)||!positiveId(row.productId)||ids.has(Number(row.id))||typeof row.unit!=='string'||!row.unit)review('原采购行身份不唯一或单位缺失')
+    if(!row||!positiveId(row.id)||!positiveId(row.productId)||ids.has(Number(row.id))||typeof row.unit!=='string'||!row.unit)review('原采购行身份不唯一或单位缺失')
     ids.add(Number(row.id));const q=decimalUnits(row.quantity,2),price=decimalUnits(row.unitPrice,8),amount=cash.storedCashCents(row.amount,'原采购行金额')
     if(q<=0n||price<0n||amount<0n)review('原采购量价预算无效')
     budgets.set(Number(row.id),amount)
@@ -114,15 +114,40 @@ function freezeReturn(snapshot,row,rows,quote){
   validateReturn(snapshot,{...row,cash_execution_basis:p},rows)
   return p
 }
+function assertOriginalItems(basis, original) {
+  if (original.length !== basis.snapshot.items.length) review('原采购行已变化')
+  const byId = new Map(original.map(item => [Number(item.id), item]))
+  for (const source of basis.snapshot.items) {
+    const id = Number(source.id), row = byId.get(id)
+    if (!row || Number(row.order_id) !== Number(basis.snapshot.orderId)
+        || Number(row.product_id) !== Number(source.productId) || row.unit !== source.unit
+        || decimalUnits(row.quantity, 2) !== decimalUnits(source.quantity, 2)
+        || decimalUnits(row.unit_price, 8) !== decimalUnits(source.unitPrice, 8)
+        || cash.storedCashCents(row.amount, '原采购行额') !== basis.budgets.get(id)) {
+      review('原采购量价或行预算已变化')
+    }
+  }
+}
+
+// 冻结依据本身闭合仍不足以说明属于当前采购单。首次结算还没有应付凭据可以交叉核对。
+function assertOrderBasis(order, original) {
+  const basis = parseBasis(order.cash_basis)
+  if (Number(order.id) !== Number(basis.snapshot.orderId)
+      || Number(order.supplier_id) !== Number(basis.snapshot.supplierId)
+      || Number(order.warehouse_id) !== Number(basis.snapshot.warehouseId)
+      || cash.storedCashCents(order.total_amount, '原采购合计') !== basis.gross) {
+    review('原采购单、供应商、仓库或金额与冻结依据不符')
+  }
+  assertOriginalItems(basis, original)
+  return basis
+}
+
 function validateReturn(snapshot,row,rows,original=null){
   const b=parseBasis(snapshot),p=parseProof(row.cash_execution_basis)
   if(Number(row.purchase_order_id)!==Number(b.snapshot.orderId)||Number(row.supplier_id)!==Number(b.snapshot.supplierId)||Number(row.warehouse_id)!==Number(b.snapshot.warehouseId)
     ||p.orderId!==Number(b.snapshot.orderId)||p.basisHash!==basisHash(snapshot)||p.returnId!==Number(row.id)||p.returnNo!==row.return_no
     ||p.supplierId!==Number(row.supplier_id)||p.warehouseId!==Number(row.warehouse_id)||!Array.isArray(p.items)||!Array.isArray(p.received)||!Array.isArray(p.priorReservations)||!rows.length)review('退货冻结来源身份不一致')
-  if(original){
-    if(original.length!==b.snapshot.items.length)review('原采购行已变化')
-    for(const s of b.snapshot.items){const r=original.find(i=>Number(i.id)===Number(s.id));if(!r||Number(r.order_id)!==Number(b.snapshot.orderId)||Number(r.product_id)!==Number(s.productId)||r.unit!==s.unit||decimalUnits(r.quantity,2)!==decimalUnits(s.quantity,2)||decimalUnits(r.unit_price,8)!==decimalUnits(s.unitPrice,8)||cash.storedCashCents(r.amount,'原采购行额')!==b.budgets.get(Number(s.id)))review('原采购量价或行预算已变化')}
-  }
+  if (original) assertOriginalItems(b, original)
   const actual=returnItems(rows),saved=new Map(p.items.map(i=>[Number(i.id),i])),ids=new Set()
   for(const i of actual){
     const old=saved.get(i.id),s=b.snapshot.items.find(v=>Number(v.id)===i.purchaseItemId)
@@ -153,4 +178,4 @@ function appendReturn(snapshot,projection,total,fact){
   if(cash.storedCashCents(total)-cash.storedCashCents(fact.credit)<0n)review('本次退货超过现有应付总额')
   return next
 }
-module.exports={POLICY,parseBasis,freezeBasis,quantityVector,vectorText,receivedContribution,contribution,cashTarget,basisHash,reserveReturn,payableProjection,parseProof,legacyBasis,basisForReturn,legacyReturn,freezeReturn,validateReturn,validateProjection,appendReturn,review}
+module.exports={POLICY,parseBasis,assertOrderBasis,freezeBasis,quantityVector,vectorText,receivedContribution,contribution,cashTarget,basisHash,reserveReturn,payableProjection,parseProof,legacyBasis,basisForReturn,legacyReturn,freezeReturn,validateReturn,validateProjection,appendReturn,review}
