@@ -55,10 +55,37 @@ async function parseProductImportRows(fileBuffer) {
 }
 
 async function parseStockImportRows(fileBuffer) {
-  const rows = await readSheetRows(fileBuffer, { entity: 'stock' })
-  const dataRows = rows.slice(1).filter((row) => row[0])
-  if (!dataRows.length) throw new AppError('文件无数据行', 400)
-  return dataRows
+  const parsed = await readSheetRows(fileBuffer, { entity: 'stock', preserveRowNumbers: true })
+  const { sourceRows = parsed, legacyRows = parsed } = parsed
+  const entries = []
+  const blankIndices = []
+  // 旧版以首个存在的行为表头，按首列非空的行顺序分配续传键。保留该键，
+  // 避免补报缺编码行时将后续商品错配到其他行的回执。
+  const header = legacyRows.findIndex(Array.isArray)
+  let legacyCount = 0
+  for (const [index, row] of sourceRows.entries()) {
+    if (!row || index <= header) continue
+    const rowIndex = legacyRows[index]?.[0] ? legacyCount++ : null
+    if (row.some(value => String(value ?? '').trim() !== '')) {
+      entries.push({ row, rowIndex, rowNumber: index + 1, laterRows: { nextLegacy: legacyCount } })
+    } else if (rowIndex !== null) blankIndices.push(rowIndex)
+  }
+  if (!entries.length) throw new AppError('文件无数据行', 400)
+  let next = legacyCount
+  for (const entry of entries) {
+    if (entry.rowIndex == null) entry.rowIndex = next++
+    // 原有行和补充行各自保持文件顺序。两个区间分别标识当前行之后的回执。
+    entry.laterRows.legacyCount = legacyCount
+    entry.laterRows.nextExtra = next
+  }
+  if (!entries.some(({ row }) => hasStockCode(row))) {
+    throw new AppError(`第${entries[0].rowNumber}行：请填写商品编码`, 400)
+  }
+  return { entries, legacyCount, blankIndices }
+}
+
+function hasStockCode(row) {
+  return row[0] === 0 || (Boolean(row[0]) && String(row[0]).trim() !== '')
 }
 
 async function buildProductTemplate() {
@@ -275,7 +302,7 @@ async function buildStockTemplate(scopeWarehouseIds = null) {
   return {
     filename: '库存初始化模板.xlsx',
     buffer: await buildWorkbookBuffer([
-      { name: '库存初始化', rows: stockRows },
+      { name: '库存初始化', rows: stockRows, textColumns: [1] },
       { name: '仓库参考', rows: warehouseRows },
     ]),
   }
@@ -284,19 +311,22 @@ async function buildStockTemplate(scopeWarehouseIds = null) {
 async function importSingleStockRow({
   batchId,
   rowIndex,
+  rowNumber,
+  laterRows,
   row,
   userId,
   operatorName,
   scopeWarehouseIds,
 }) {
   const [code, warehouseId, qty] = row
-  if (!code || !warehouseId || qty === '') {
-    return { ok: false, error: `第${rowIndex + 2}行：数据不完整` }
+  if (!hasStockCode(row)) return { ok: false, error: `第${rowNumber}行：请填写商品编码` }
+  if (!String(warehouseId ?? '').trim() || !String(qty ?? '').trim()) {
+    return { ok: false, error: `第${rowNumber}行：数据不完整` }
   }
 
   // 仓库 scope 校验（2026-08-30 审计）：文件内 warehouseId 由用户控制，限仓用户不得对他仓做库存调整
   if (Array.isArray(scopeWarehouseIds) && !scopeWarehouseIds.includes(Number(warehouseId))) {
-    return { ok: false, error: `第${rowIndex + 2}行：无权限操作仓库 ${warehouseId}` }
+    return { ok: false, error: `第${rowNumber}行：无权限操作仓库 ${warehouseId}` }
   }
 
   const connection = await pool.getConnection()
@@ -313,7 +343,7 @@ async function importSingleStockRow({
     )
     if (!product) {
       await connection.rollback()
-      return { ok: false, error: `第${rowIndex + 2}行：商品编码"${code}"不存在` }
+      return { ok: false, error: `第${rowNumber}行：商品编码"${code}"不存在` }
     }
 
     const [[warehouse]] = await connection.query(
@@ -322,13 +352,13 @@ async function importSingleStockRow({
     )
     if (!warehouse) {
       await connection.rollback()
-      return { ok: false, error: `第${rowIndex + 2}行：仓库 ${warehouseId} 不存在或已停用` }
+      return { ok: false, error: `第${rowNumber}行：仓库 ${warehouseId} 不存在或已停用` }
     }
 
     const target = Number(qty)
     if (!Number.isFinite(target) || target < 0) {
       await connection.rollback()
-      return { ok: false, error: `第${rowIndex + 2}行：库存数量无效` }
+      return { ok: false, error: `第${rowNumber}行：库存数量无效` }
     }
 
     await assertQtyPrecision(connection, [{ productId: product.id, qty, label: '导入库存数量' }])
@@ -337,7 +367,7 @@ async function importSingleStockRow({
       warehouseId: +warehouseId,
       lock: false,
     })
-    if (await hasLaterAppliedRow(connection, batchId, rowIndex, product.id, Number(warehouseId))) {
+    if (await hasLaterAppliedRow(connection, batchId, laterRows, product.id, Number(warehouseId))) {
       await completeRow(connection, batchId, rowIndex, product.id, Number(warehouseId))
       await connection.commit()
       return { ok: true }
@@ -363,29 +393,31 @@ async function importSingleStockRow({
     await connection.rollback()
     // 错误脱敏（2026-08-22 加固）：不回显 MySQL 原始 message（schema 细节）
     const safe = error instanceof AppError ? error.message : '导入失败（数据格式或约束不符）'
-    return { ok: false, error: `第${rowIndex + 2}行：${safe}` }
+    return { ok: false, error: `第${rowNumber}行：${safe}` }
   } finally {
     connection.release()
   }
 }
 
 async function importStock({ fileBuffer, originalName, operator, scopeWarehouseIds = null, requestKey }) {
-  const dataRows = await parseStockImportRows(fileBuffer)
-  const run = await openStockImportRun({ fileBuffer, originalName, operator, scopeWarehouseIds, requestKey, dataRows })
+  const { entries, legacyCount, blankIndices } = await parseStockImportRows(fileBuffer)
+  const run = await openStockImportRun({
+    fileBuffer, originalName, operator, scopeWarehouseIds, requestKey,
+    dataRows: entries.map(entry => entry.row), legacyCount, blankIndices,
+  })
   const userId = operator.userId
   const operatorName = operator?.realName || operator?.operatorName || '未知'
 
   const stagedBatches = new Set()
-  for (const [rowIndex, row] of dataRows.entries()) {
+  for (const entry of entries) {
     const outcome = await importSingleStockRow({
       batchId: run.batchId,
-      rowIndex,
-      row,
+      ...entry,
       userId,
       operatorName,
       scopeWarehouseIds: run.warehouseIds,
     })
-    if (!outcome.ok) await recordRowFailure(run.batchId, rowIndex, outcome.error)
+    if (!outcome.ok) await recordRowFailure(run.batchId, entry.rowIndex, outcome.error)
     else if (outcome.batchNo) stagedBatches.add(outcome.batchNo)
   }
 

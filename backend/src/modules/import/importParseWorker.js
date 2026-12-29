@@ -41,7 +41,7 @@ function normalized(value) {
   return value
 }
 // Streaming preflight bounds CSV records before ExcelJS materializes the worksheet.
-async function preflightCsv(buffer, shape, limits) {
+async function preflightCsv(buffer, shape, limits, sourceRows) {
   await new Promise((resolve, reject) => {
     let rows = 0, cells = 0, strings = 0
     const parser = fastCsv.parse()
@@ -55,6 +55,7 @@ async function preflightCsv(buffer, shape, limits) {
           strings += Buffer.byteLength(value)
           if (value.length > limits.stringChars || strings > limits.stringBytes) exceed()
         }
+        if (sourceRows) sourceRows.push(row)
       } catch (e) { parser.destroy(e); input.destroy() }
     })
     parser.once('error', reject); parser.once('end', resolve)
@@ -76,10 +77,13 @@ async function parse({ buffer, entries, entity, shape, limits, preserveSettlemen
       if (worksheet || entry.name === 'xl/sharedStrings.xml') preflightXml(raw.toString('utf8'), worksheet, shape, limits)
     }
   }
+  // 期初导入既需要 CSV 原文（前导零、空白数量），又需要旧解析结果核对续传键。
+  // 原文仅保留已通过行、列、字节预算的记录。普通读表沿用原类型。
+  const sourceRows = !entries && entity === 'stock' && preserveRowNumbers ? [] : null
   const workbook = new ExcelJS.Workbook()
   if (entries) await workbook.xlsx.load(buffer)
   else {
-    await preflightCsv(buffer, shape, limits)
+    await preflightCsv(buffer, shape, limits, sourceRows)
     // 价表商品编码可能包含前导零、长数字或日期字符，自动转换后无法可靠还原。
     await workbook.csv.read(Readable.from(buffer.toString('utf8')), preserveSettlementLexeme || priceCells ? { map: value => value } : undefined)
   }
@@ -114,7 +118,7 @@ async function parse({ buffer, entries, entity, shape, limits, preserveSettlemen
     if (preserveRowNumbers) rows[row.number - 1] = out
     else rows.push(out)
   })
-  return rows
+  return sourceRows ? { sourceRows, legacyRows: rows } : rows
 }
 process.once('message', async data => {
   try { process.send({ rows: await parse(data) }, () => { process.disconnect() }) }
