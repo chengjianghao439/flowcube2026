@@ -8,8 +8,10 @@ const { getOperatorFromRequest } = require('../../utils/operator')
 const { extractRequestKey } = require('../../utils/requestKey')
 
 async function reservations(req, res, next) {
-  try { return successResponse(res, await reservationRead.listReservations(req.query, req.user), '查询成功') }
-  catch (error) { next(error) }
+  try {
+    const user = req.pda ? { ...req.user, warehouseIds: effectiveScopeOf(req) } : req.user
+    return successResponse(res, await reservationRead.listReservations(req.query, user), '查询成功')
+  } catch (error) { next(error) }
 }
 
 async function trace(req, res, next) {
@@ -26,7 +28,7 @@ async function trace(req, res, next) {
       sourceType: sourceType || null,
       sourceRefId: Number.isFinite(sourceRefId) && sourceRefId > 0 ? sourceRefId : null,
       includeLegacy,
-      scopeWarehouseIds: req.user?.warehouseIds ?? null,
+      scopeWarehouseIds: effectiveScopeOf(req),
     })
     return successResponse(res, result, '查询成功')
   } catch (e) { next(e) }
@@ -39,7 +41,7 @@ async function checkConsistency(req, res, next) {
       productId: q.productId ? +q.productId : null,
       warehouseId: q.warehouseId ? +q.warehouseId : null,
       limit: q.limit ? +q.limit : 500,
-      scopeWarehouseIds: req.user?.warehouseIds ?? null,
+      scopeWarehouseIds: effectiveScopeOf(req),
     })
     return successResponse(res, result, result.ok ? '缓存与容器一致' : '发现差异')
   } catch (e) { next(e) }
@@ -47,12 +49,11 @@ async function checkConsistency(req, res, next) {
 
 /**
  * 修复缓存漂移（成本对账页「修复缓存」按钮后端）：
- * 仅重算存在漂移的组合;非超管只修自己 scope 内的仓库(scopeWarehouseIds 由 auth 中间件注入,
- * 超管恒 null=全仓)。与 check-consistency 同权限(INVENTORY_TRACE_VIEW)。
+ * 仅修复账号与设备仓交集内的差异。写权限为 INVENTORY_ADJUST，禁止通过参数扩展仓库范围。
  */
 async function resyncStock(req, res, next) {
   try {
-    const result = await svc.resyncStock({ scopeWarehouseIds: req.user?.warehouseIds ?? null })
+    const result = await svc.resyncStock({ scopeWarehouseIds: effectiveScopeOf(req) })
     return successResponse(res, result, result.fixed > 0 ? `已修复 ${result.fixed} 项漂移` : '缓存与容器一致，无需修复')
   } catch (e) { next(e) }
 }
@@ -72,7 +73,7 @@ async function stock(req, res, next) {
       ...require('../../utils/pagination').listPagination(req.query),
       keyword: req.query.keyword||'',
       warehouseId: req.query.warehouseId ? +req.query.warehouseId : null,
-      scopeWarehouseIds: req.user?.warehouseIds ?? null,
+      scopeWarehouseIds: effectiveScopeOf(req),
     })
     return successResponse(res, result, '查询成功')
   } catch(e){next(e)}
@@ -87,7 +88,7 @@ async function logs(req, res, next) {
       warehouseId: req.query.warehouseId ? +req.query.warehouseId : null,
       startDate: req.query.startDate || null,
       endDate: req.query.endDate || null,
-      scopeWarehouseIds: req.user?.warehouseIds ?? null,
+      scopeWarehouseIds: effectiveScopeOf(req),
     })
     return successResponse(res, result, '查询成功')
   } catch(e){next(e)}
@@ -127,14 +128,14 @@ async function containers(req, res, next) {
     const warehouseId = req.query.warehouseId ? +req.query.warehouseId : null
     if (!productId) return res.status(400).json({ success: false, message: '缺少 productId', data: null })
     const includeLegacy = req.query.includeLegacy === '1' || req.query.includeLegacy === 'true'
-    const result = await svc.getContainers({ productId, warehouseId, includeLegacy, scopeWarehouseIds: req.user?.warehouseIds ?? null })
+    const result = await svc.getContainers({ productId, warehouseId, includeLegacy, scopeWarehouseIds: effectiveScopeOf(req) })
     return successResponse(res, result, '查询成功')
   } catch(e){next(e)}
 }
 
 async function containerLogs(req, res, next) {
   try {
-    return successResponse(res, await svc.getContainerLogs(+req.params.id, req.user?.warehouseIds ?? null), '查询成功')
+    return successResponse(res, await svc.getContainerLogs(+req.params.id, effectiveScopeOf(req)), '查询成功')
   } catch(e){next(e)}
 }
 
@@ -145,20 +146,18 @@ async function overview(req, res, next) {
       keyword:      req.query.keyword     || '',
       warehouseId:  req.query.warehouseId ? +req.query.warehouseId : null,
       categoryId:   req.query.categoryId  ? +req.query.categoryId  : null,
-      scopeWarehouseIds: req.user?.warehouseIds ?? null,
+      scopeWarehouseIds: effectiveScopeOf(req),
     })
     return successResponse(res, result, '查询成功')
   } catch(e){next(e)}
 }
 
-const effectiveScopeOf = (req) => {
-  const userScope = req.user?.warehouseIds ?? null
-  const pdaWh = req.pda?.warehouseId ?? null
-  if (pdaWh == null) return userScope
-  const id = Number(pdaWh)
-  if (!Number.isFinite(id) || id <= 0) return []
-  if (Array.isArray(userScope)) return userScope.map(Number).includes(id) ? [id] : []
-  return [id]
+function effectiveScopeOf(req) {
+  const scope = req.user?.warehouseIds
+  if (!req.pda) return scope
+  // 在已标识设备的请求上，授权缺失不能退化为不限仓。
+  if (req.pda.warehouseId == null || (scope !== null && !Array.isArray(scope))) return []
+  return require('../../utils/warehouseScope').effectiveWarehouseScope(scope, req.pda.warehouseId)
 }
 
 async function containerByBarcode(req, res, next) {
@@ -344,7 +343,7 @@ async function replenishment(req, res, next) {
       window:          req.query.window ? +req.query.window : undefined,
       horizon:         req.query.horizon ? +req.query.horizon : undefined,
       forecastMethod:  req.query.forecastMethod === 'wma' ? 'wma' : 'sma',
-      scopeWarehouseIds: req.user?.warehouseIds ?? null,
+      scopeWarehouseIds: effectiveScopeOf(req),
     })
     return successResponse(res, result, '查询成功')
   } catch (e) { next(e) }
@@ -354,14 +353,14 @@ async function stockPolicies(req, res, next) {
   try {
     const productId = req.query.productId ? +req.query.productId : null
     if (!productId) return res.status(400).json({ success: false, message: '缺少 productId', data: null })
-    const result = await svc.getStockPolicies({ productId, scopeWarehouseIds: req.user?.warehouseIds ?? null })
+    const result = await svc.getStockPolicies({ productId, scopeWarehouseIds: effectiveScopeOf(req) })
     return successResponse(res, result, '查询成功')
   } catch (e) { next(e) }
 }
 
 async function saveStockPolicies(req, res, next) {
   try {
-    const result = await svc.saveStockPolicies(req.body.items, req.user?.warehouseIds)
+    const result = await svc.saveStockPolicies(req.body.items, effectiveScopeOf(req))
     return successResponse(res, result, '保存成功')
   } catch (e) { next(e) }
 }
@@ -373,7 +372,7 @@ async function inventoryAging(req, res, next) {
       keyword: req.query.keyword || '',
       warehouseId: req.query.warehouseId ? +req.query.warehouseId : null,
       staleDays: req.query.staleDays ? +req.query.staleDays : 90,
-      scopeWarehouseIds: req.user?.warehouseIds ?? null,
+      scopeWarehouseIds: effectiveScopeOf(req),
     })
     return successResponse(res, result, '查询成功')
   } catch (e) { next(e) }
@@ -391,7 +390,7 @@ async function procurementPlan(req, res, next) {
       keyword: req.query.keyword || '',
       warehouseId: req.query.warehouseId ? +req.query.warehouseId : null,
       defaultLeadTime: req.query.defaultLeadTime ? +req.query.defaultLeadTime : 7,
-      scopeWarehouseIds: req.user?.warehouseIds ?? null,
+      scopeWarehouseIds: effectiveScopeOf(req),
     })
     return successResponse(res, result, '查询成功')
   } catch (e) { next(e) }

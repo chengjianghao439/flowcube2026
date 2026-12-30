@@ -134,7 +134,9 @@ test('实际角色缺库存查看权时忽略前端自报权限，路由也要�
   const router = Object.fromEntries(['use', 'get', 'post', 'put'].map(method => [method, (...args) => registered.push({ method, args })]))
   load('modules/inventory/inventory.routes.js', { express: { Router: () => router }, zod: require('../backend/node_modules/zod'), './inventory.controller': { reservations: 'reservation-handler' }, ...require('./helpers/offlineRouteAccess').routeGuards })
   const route = registered.find(r => r.method === 'get' && r.args[0] === '/reservations')
-  assert.equal(route.args[1].permission, 'inventory.view'); assert.equal(route.args[2], 'reservation-handler')
+  assert.equal(route.args[1].permission, 'inventory.view')
+  assert.equal(route.args[2].session, 'optional', 'PDA 令牌、端标或会话须按设备仓完成验证')
+  assert.equal(route.args[3], 'reservation-handler')
 })
 
 function snapshotSources(n=101) { return Array.from({length:n},(_,i)=>({id:11+i,order_no:'SO-'+i,customer_name:'合成客户',status:2,reservation_qty:1,binding_qty:i?0:28,created_at:'2026-10-04 10:00:00'})) }

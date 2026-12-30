@@ -84,8 +84,12 @@ async function main() {
       await insert('sys_roles', { id, code: `${mark}R${index}`, name: mark, is_system: 0 })
       users.push(await insert('sys_users', { username: `${mark}U${index}`, password: 'fixture-no-password-login', real_name: mark, role_id: id, role_name: mark }))
       if (index === 2) continue
-      if (index === 0) await pool.query('INSERT INTO sys_role_permissions(role_id,permission) VALUES (?,?),(?,?)',
-        [id, PERMISSIONS.RACK_PRINT_LABEL, id, PERMISSIONS.INVENTORY_VIEW])
+      if (index === 0) {
+        for (const permission of [PERMISSIONS.RACK_PRINT_LABEL, PERMISSIONS.INVENTORY_VIEW,
+          PERMISSIONS.INVENTORY_TRACE_VIEW, PERMISSIONS.REPORT_VIEW, PERMISSIONS.INVENTORY_ADJUST]) {
+          await pool.query('INSERT INTO sys_role_permissions(role_id,permission) VALUES (?,?)', [id, permission])
+        }
+      }
       for (const prefix of ['WAREHOUSE', 'LOCATION', 'RACK', 'SORTING_BIN']) {
         const actions = index === 1 ? ['VIEW'] : prefix === 'SORTING_BIN' ? ['VIEW', 'MANAGE'] : ['VIEW', 'CREATE', 'UPDATE', 'DELETE']
         for (const action of actions) await pool.query('INSERT INTO sys_role_permissions(role_id,permission) VALUES (?,?)', [id, PERMISSIONS[`${prefix}_${action}`]])
@@ -312,6 +316,7 @@ async function main() {
     await require('./helpers/warehouseMasterDevices')({
       actor, areaA, areaB, check, create, locBody, mark, pool, rackBody, remember, req, whA, whB, warehouseName: whBody.name,
     })
+    await require('./helpers/inventoryDeviceScope')({ actor, roleId: roles[0], check, insert, mark, pool, remember, req })
     await require('./helpers/locationDetails')({ check, create, insert, mark, pool, req, whA, whB })
     await require('./helpers/warehouseMasterCounts')({ check, create, insert, mark, pool, product, reader, remember, req, whA, whB })
     for(const mod of ['warehouses','locations','racks']){

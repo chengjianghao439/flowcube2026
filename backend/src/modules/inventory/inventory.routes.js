@@ -36,19 +36,19 @@ const policiesSchema = z.object({
 })
 
 router.use(authMiddleware)
-router.get('/check-consistency',      requirePermission(PERMISSIONS.INVENTORY_TRACE_VIEW), ctrl.checkConsistency)
+router.get('/check-consistency',      requirePermission(PERMISSIONS.INVENTORY_TRACE_VIEW), pdaSessionOptional(), ctrl.checkConsistency)
 // 修复缓存漂移是**写操作**（重算 inventory_stock.quantity 与预占账），必须挂写语义权限；
 // 此前错挂 INVENTORY_TRACE_VIEW（只读追踪），等于让只读账号能重算库存缓存（2026-09-18 审计 P1）。
-router.post('/resync-stock',          requirePermission(PERMISSIONS.INVENTORY_ADJUST), ctrl.resyncStock)
-router.get('/trace/:productId',       requirePermission(PERMISSIONS.INVENTORY_TRACE_VIEW), ctrl.trace)
-router.get('/overview',                requirePermission(PERMISSIONS.INVENTORY_VIEW), ctrl.overview)
-router.get('/reservations',            requirePermission(PERMISSIONS.INVENTORY_VIEW), ctrl.reservations)
-router.get('/replenishment',           requireAnyPermission([PERMISSIONS.REPORT_VIEW, PERMISSIONS.PROCUREMENT_PLAN_VIEW]), ctrl.replenishment)
-router.get('/stock-policies',          requirePermission(PERMISSIONS.INVENTORY_VIEW), ctrl.stockPolicies)
-router.put('/stock-policies',          requirePermission(PERMISSIONS.INVENTORY_ADJUST), validateBody(policiesSchema), ctrl.saveStockPolicies)
-router.get('/aging',                   requirePermission(PERMISSIONS.REPORT_VIEW), ctrl.inventoryAging)
-router.get('/procurement-plan',        requirePermission(PERMISSIONS.REPORT_VIEW), ctrl.procurementPlan)
-router.get('/containers',              requirePermission(PERMISSIONS.INVENTORY_VIEW), ctrl.containers)
+router.post('/resync-stock',          requirePermission(PERMISSIONS.INVENTORY_ADJUST), pdaSessionOptional(), ctrl.resyncStock)
+router.get('/trace/:productId',       requirePermission(PERMISSIONS.INVENTORY_TRACE_VIEW), pdaSessionOptional(), ctrl.trace)
+router.get('/overview',                requirePermission(PERMISSIONS.INVENTORY_VIEW), pdaSessionOptional(), ctrl.overview)
+router.get('/reservations',            requirePermission(PERMISSIONS.INVENTORY_VIEW), pdaSessionOptional(), ctrl.reservations)
+router.get('/replenishment',           requireAnyPermission([PERMISSIONS.REPORT_VIEW, PERMISSIONS.PROCUREMENT_PLAN_VIEW]), pdaSessionOptional(), ctrl.replenishment)
+router.get('/stock-policies',          requirePermission(PERMISSIONS.INVENTORY_VIEW), pdaSessionOptional(), ctrl.stockPolicies)
+router.put('/stock-policies',          requirePermission(PERMISSIONS.INVENTORY_ADJUST), pdaSessionOptional(), validateBody(policiesSchema), ctrl.saveStockPolicies)
+router.get('/aging',                   requirePermission(PERMISSIONS.REPORT_VIEW), pdaSessionOptional(), ctrl.inventoryAging)
+router.get('/procurement-plan',        requirePermission(PERMISSIONS.REPORT_VIEW), pdaSessionOptional(), ctrl.procurementPlan)
+router.get('/containers',              requirePermission(PERMISSIONS.INVENTORY_VIEW), pdaSessionOptional(), ctrl.containers)
 router.get('/containers/barcode/:bc',  pdaSessionOptional(), requireAnyPermission([
   PERMISSIONS.INVENTORY_VIEW,
   PERMISSIONS.INVENTORY_CONTAINER_MOVE,
@@ -64,9 +64,9 @@ router.get('/query-by-barcode',        pdaSessionOptional(), requirePermission(P
 router.get('/query-by-location',       pdaSessionOptional(), requirePermission(PERMISSIONS.INVENTORY_VIEW), ctrl.queryByLocation)
 router.get('/query-by-rack',           pdaSessionOptional(), requirePermission(PERMISSIONS.INVENTORY_VIEW), ctrl.queryByRack)
 router.get('/query-by-product',        pdaSessionOptional(), requirePermission(PERMISSIONS.INVENTORY_VIEW), ctrl.queryByProduct)
-router.get('/containers/:id/logs',     requirePermission(PERMISSIONS.INVENTORY_VIEW), ctrl.containerLogs)
-router.get('/stock',                   requirePermission(PERMISSIONS.INVENTORY_VIEW), ctrl.stock)
-router.get('/logs',                    requirePermission(PERMISSIONS.INVENTORY_VIEW), ctrl.logs)
+router.get('/containers/:id/logs',     requirePermission(PERMISSIONS.INVENTORY_VIEW), pdaSessionOptional(), ctrl.containerLogs)
+router.get('/stock',                   requirePermission(PERMISSIONS.INVENTORY_VIEW), pdaSessionOptional(), ctrl.stock)
+router.get('/logs',                    requirePermission(PERMISSIONS.INVENTORY_VIEW), pdaSessionOptional(), ctrl.logs)
 router.post('/inbound',     requirePermission(PERMISSIONS.INVENTORY_ADJUST), validateBody(changeSchema), ctrl.inbound)
 router.post('/outbound',    requirePermission(PERMISSIONS.INVENTORY_ADJUST), validateBody(changeSchema), ctrl.outbound)
 router.post('/adjust',      requirePermission(PERMISSIONS.INVENTORY_ADJUST), validateBody(adjustSchema), ctrl.adjust)
