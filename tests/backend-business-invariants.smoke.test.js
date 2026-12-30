@@ -98,6 +98,10 @@ test('货架删除、改码、库位写入和商品绑定使用同一货架锁',
   await require('./helpers/rackWriteRace').verifyRackWrites(t, pool)
 })
 
+test('商品软删除逐类保护业务引用，持有主档锁到提交', { timeout: 30000 }, async t => {
+  await require('./helpers/productDeleteReferences').verifyProductDeletion(t, pool)
+})
+
 test('库位换仓保留带货库位的归属', async t => {
   const locations = require('../backend/src/modules/locations/locations.service')
   const [a] = await pool.query('INSERT INTO inventory_warehouses(code,name) VALUES (?,?)', [prefix + 'A', prefix])

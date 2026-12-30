@@ -123,6 +123,8 @@
 
 ### 仓库作业回归要点
 
+商品删除随 `smoke:backend-business-invariants` 核验 25 类引用、并发绑定和无引用时的三条业务 SQL。另跑 `smoke:kits-foundation`、`smoke:procurement-planning`、`smoke:purchase-requisition-removal`。`test:query-loop` 对商品删除曾豁免逐表核验的固定循环。合并查询后移除此单条例外，保留原扫描与失效清单断言。将新守卫应用到改前的 `products.service.js` 必须报原循环违规。
+
 货架与库位并发写入随下方同一组命令复验，区域与打印联动另跑 `npm run dev:test-db -- smoke:print-queue`。检查 PDA 新绑定与删除互斥、先建库位后改码、修改库位期间同码重建、旧式货架文本、并发同仓重码和货架回读失败回滚。
 
 库位删除、换仓和换架复验用 `npm run dev:test-db -- smoke:backend-business-invariants smoke:warehouse-masterdata` 与 `npm run test:product-rack-bindings`。在最后一次检查引用后用另一条 MySQL 连接尝试共享锁，若能进入就实际执行移库、定位绑定或换仓。另验条码回填、重码并发、软删重建、读回中断与历史条码保护。

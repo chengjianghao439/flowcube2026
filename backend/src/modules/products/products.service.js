@@ -295,32 +295,6 @@ async function findQtyPolicies(ids) {
   }))
 }
 
-async function assertProductDeletable(id) {
-  const checks = [
-    ['sale_order_items', 'SELECT 1 FROM sale_order_items WHERE product_id=? LIMIT 1'],
-    ['purchase_order_items', 'SELECT 1 FROM purchase_order_items WHERE product_id=? LIMIT 1'],
-    ['warehouse_task_items', 'SELECT 1 FROM warehouse_task_items WHERE product_id=? LIMIT 1'],
-    ['inbound_task_items', 'SELECT 1 FROM inbound_task_items WHERE product_id=? LIMIT 1'],
-    ['inventory_check_items', 'SELECT 1 FROM inventory_check_items WHERE product_id=? LIMIT 1'],
-    ['purchase_return_items', 'SELECT 1 FROM purchase_return_items WHERE product_id=? LIMIT 1'],
-    ['sale_return_items', 'SELECT 1 FROM sale_return_items WHERE product_id=? LIMIT 1'],
-    ['package_items', 'SELECT 1 FROM package_items WHERE product_id=? LIMIT 1'],
-    ['inventory_containers', 'SELECT 1 FROM inventory_containers WHERE product_id=? LIMIT 1'],
-    ['inventory_stock', 'SELECT 1 FROM inventory_stock WHERE product_id=? LIMIT 1'],
-    ['inventory_logs', 'SELECT 1 FROM inventory_logs WHERE product_id=? LIMIT 1'],
-    ['scan_logs', 'SELECT 1 FROM scan_logs WHERE product_id=? LIMIT 1'],
-    ['price_change_requests', 'SELECT 1 FROM price_change_requests WHERE product_id=? LIMIT 1'],
-    ['demand_forecasts', 'SELECT 1 FROM demand_forecasts WHERE product_id=? LIMIT 1'],
-    ['product_price_history', 'SELECT 1 FROM product_price_history WHERE product_id=? LIMIT 1'],
-  ]
-  for (const [, sql] of checks) {
-    const [rows] = await pool.query(sql, [id])
-    if (rows[0]) {
-      throw new AppError('商品已被业务单据、库存或任务引用，禁止删除；请改为停用', 409)
-    }
-  }
-}
-
 function productListQuery({ keyword, categoryId, status, supplierId, minPrice, maxPrice }) {
   const conds = ['p.deleted_at IS NULL']
   const params = []
@@ -592,9 +566,7 @@ async function update(id, { name, categoryId, supplierId, unit, spec, color, bar
 }
 
 async function softDelete(id) {
-  await findById(id)
-  await assertProductDeletable(id)
-  await pool.query('UPDATE product_items SET deleted_at=NOW() WHERE id=? AND deleted_at IS NULL',[id])
+  return require('./products.deletion').softDelete(id)
 }
 
 async function enqueueLabel(id, { createdBy = null, scopeWarehouseIds = null } = {}) {
