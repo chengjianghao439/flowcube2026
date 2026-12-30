@@ -1243,6 +1243,10 @@ async function run() {
         pool, http, token, randomRef, productId: prodRec.id, warehouseId: warehouse.id,
         local: ctx.adminPdaHeaders(), remote: remoteAdminHeaders(),
       })
+      await require('./helpers/disposalWarehouseScope')({
+        pool, http, token, warehouse, productId: prodRec.id,
+        local: ctx.adminPdaHeaders(), remote: remoteAdminHeaders(),
+      })
     }
     log.pass('§9 独立复验修复项全部验证通过')
 

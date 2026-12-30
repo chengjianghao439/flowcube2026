@@ -774,6 +774,7 @@ PDA 新增或重复绑定先共享锁定本仓货架和可选的库位，扫箱�
 
 - **物理库存变动路由唯一入口铁律**：全部物理容器/库存/在途变动路由必须同时挂载 `pdaOnly` 与 `pdaSessionRequired()`；旧 ERP 直改入口（`/api/admin/putaway`、`/api/inventory/outbound`、`/api/stockcheck/:id/items`）固定返回 `410`。契约守卫 `npm run test:inventory-pda-boundary` 与实库冒烟 `npm run smoke:inventory-pda-boundary` 已接入 CI。
 - **数量原始输入尺度前置校验**：其他出库（`stock-outbound.service.js`）、报废执行（`disposal.service.js`）、盘点盘盈建标（`stockcheck.service.js`）与期初核实（`import.stock-init.js`）一律先对原始输入执行 `assertQtyScale` 与 `assertQtyPrecision`，再执行 `roundQty`，禁止先截断取整后校验。
+- **库存处置的作业仓**：处置建议、列表及条数、详情、审批流、处理来源、解除、旧单签认和本人操作结果都受当前仓库范围约束。PDA 身份、标记或设备会话触发设备校验，取账号授权与本次作业仓交集。本人恢复操作不新增建单或查看原单的权限。实际报废出库保留专用岗位、设备和锁单校验。
 - **其他出库的作业仓**：ERP 申请、下发、取消按当前账号授权。若以 PDA 身份、标记或设备会话调用，先核验会话，再按账号与作业仓交集查列表、看详情、创建或回放、下发和取消。换仓后的原请求键不得返回原仓申请。实际扣减仍限 PDA，锁单后分别核对账号与设备仓。
 - **其他出库创建与执行双层幂等**：`stock_outbound.create` 使用 `beginCreationOperationRequest` 载荷指纹防重复建单；`stock_outbound.execute` 沿用资源级幂等 `stock_outbound.execute.<id>`。
 - **其他出库同箱跨明细**：同一实物箱分摊到多行时，按单据明细顺序分别记录扣减与该步余量。整单扣完后每个非散件盒仅登记一次最终正余量，已扣空不建新标签。同键乱序、同一行的分次扫描合并重放不新增扣减、流水或打印任务。`smoke:inventory-pda-boundary` 核验逐行实扣、库存缓存与容器合计、待打任务和原回执。

@@ -196,7 +196,7 @@ test('routes accept only scrap DTO; controller passes exact original request key
   const schema = registrations.find(r => r.method === 'post' && r.p === '/').h[1].schema
   assert.equal(schema.safeParse({ ...input, warehouseName: 'fixture', items: [{ ...input.items[0], disposeType: 1 }] }).success, false)
   let args
-  const controller = load('modules/disposal/disposal.controller.js', { './disposal.handling': {}, './disposal.service': { dispose: async (...value) => { args = value; return original } }, '../../utils/response': { successResponse() {} }, '../../utils/operator': { getOperatorFromRequest: () => operator }, '../../utils/requestKey': require('../backend/src/utils/requestKey') })
+  const controller = load('modules/disposal/disposal.controller.js', { '../../utils/warehouseScope': scope, './disposal.handling': {}, './disposal.service': { dispose: async (...value) => { args = value; return original } }, '../../utils/response': { successResponse() {} }, '../../utils/operator': { getOperatorFromRequest: () => operator }, '../../utils/requestKey': require('../backend/src/utils/requestKey') })
   const dispose = registrations.find(r => r.method === 'post' && r.p === '/:id/dispose').h
   assert.equal(dispose[0].pdaExecution, require('../backend/src/constants/permissions').PERMISSIONS.INVENTORY_DISPOSAL_EXECUTE)
   assert.equal(dispose[1], require('../backend/src/middleware/pdaOnly').pdaOnly)

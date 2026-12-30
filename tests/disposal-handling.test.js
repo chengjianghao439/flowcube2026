@@ -269,7 +269,7 @@ test('ordinary source API keeps original CREATE/VIEW gates; precise own result i
 test('real controller retains raw single-value queries and authenticated actor/range, never client identity', async () => {
   const calls = []
   const handling = Object.fromEntries(['createSource', 'listSources', 'getSource', 'getOwnOperation'].map(name => [name, async (...args) => { calls.push({ name, args }); return { ok: true } }]))
-  const ctrl = load('modules/disposal/disposal.controller.js', { './disposal.service': {}, './disposal.handling': handling,
+  const ctrl = load('modules/disposal/disposal.controller.js', { '../../utils/warehouseScope': scope, './disposal.service': {}, './disposal.handling': handling,
     '../../middleware/auth': {hasPermission:()=>false}, '../../constants/permissions': {PERMISSIONS:require('../backend/src/constants/permissions').PERMISSIONS},
     '../../utils/response': { successResponse: (_res, data) => data }, '../../utils/operator': require('../backend/src/utils/operator'), '../../utils/requestKey': require('../backend/src/utils/requestKey') })
   const req = { body, query: { page: ['1', '2'], productId: '', warehouseId: '8', intentUuid: body.intentUuid, action: query.action, requestKey: query.requestKey, userId: 123, scopeWarehouseIds: [99] },

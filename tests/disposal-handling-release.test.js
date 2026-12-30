@@ -85,11 +85,15 @@ test('registered release requires source VIEW plus server CREATE/APPROVE and str
 })
 test('real controller ignores client metadata/manage claims and passes only loaded permission decisions plus raw IDs',async()=>{
  const calls=[],req={params:{id:'7',linkId:'31'},body:{...input,targetViews:{sale_order:true}},query:{targetViews:{sale_order:true}},headers:{'x-request-key':'release-key'},user:{userId:9,warehouseIds:[8]}}
- const ctrl=load('modules/disposal/disposal.controller.js',{'./disposal.service':{},'./disposal.handling':{listSources:async x=>calls.push(x),releaseLink:async(...args)=>calls.push(args)},'../../utils/response':{successResponse:()=>{}},'../../utils/operator':{getOperatorFromRequest:()=>options.operator},'../../utils/requestKey':require('../backend/src/utils/requestKey'),'../../middleware/auth':{hasPermission:(r,p)=>{assert.equal(r,req);return [permissions.INVENTORY_DISPOSAL_VIEW,permissions.INVENTORY_DISPOSAL_CREATE].includes(p)}},'../../constants/permissions':{PERMISSIONS:permissions}})
+ const ctrl=load('modules/disposal/disposal.controller.js',{ '../../utils/warehouseScope': require('./helpers/disposal-handling-fixture').scope, './disposal.service':{},'./disposal.handling':{listSources:async x=>calls.push(x),releaseLink:async(...args)=>calls.push(args)},'../../utils/response':{successResponse:()=>{}},'../../utils/operator':{getOperatorFromRequest:()=>options.operator},'../../utils/requestKey':require('../backend/src/utils/requestKey'),'../../middleware/auth':{hasPermission:(r,p)=>{assert.equal(r,req);return [permissions.INVENTORY_DISPOSAL_VIEW,permissions.INVENTORY_DISPOSAL_CREATE].includes(p)}},'../../constants/permissions':{PERMISSIONS:permissions}})
  await ctrl.handlingSources(req,{},e=>{throw e});assert.equal(calls[0].targetViews?.sale_order,false)
  assert.equal(typeof ctrl.releaseHandlingLink,'function')
  await ctrl.releaseHandlingLink(req,{},e=>{throw e});assert.equal(calls[1][0],'7');assert.equal(calls[1][1],'31')
  assert.equal(calls[1][3].authorization.create,true);assert.equal(calls[1][3].authorization.approve,false)
+ assert.deepEqual(Array.from(calls[1][3].scopeWarehouseIds),[8])
+ req.pda={warehouseId:9}
+ await ctrl.releaseHandlingLink(req,{},e=>{throw e})
+ assert.deepEqual(Array.from(calls[2][3].scopeWarehouseIds),[])
 })
 function legacy(f){
  const s=f.state,source=s.disposal_handling_sources[0];source.legacy_disposal_id=91;source.legacy_disposal_item_id=901;source.created_operation_uuid=uuid(90)

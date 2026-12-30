@@ -65,14 +65,18 @@ const disposeExecuteSchema = z.object({
   })).min(1, '请逐箱扫描报废来源库存条码').max(200, '单次最多提交 200 条扫码记录'),
 })
 router.use(authMiddleware)
-// 本人永久原结果仅认证；精确身份与当前仓范围在领域服务核对，不授新建/原单查看权。
+router.post('/:id/dispose', requirePdaExecution(PERMISSIONS.INVENTORY_DISPOSAL_EXECUTE), pdaOnly, pdaSessionRequired(), validateBody(disposeExecuteSchema), ctrl.dispose)
+
+// 其余接口含历史签认、来源、解除和原结果查询。PDA 请求统一校验一次会话，ERP 保留账号范围。
+router.use(pdaSessionOptional())
+// 本人永久原结果不增设业务权限。精确身份与当前仓范围在领域服务核对，不授新建/原单查看权。
 router.get('/handling-operations/:operationUuid', ctrl.ownHandlingOperation)
 router.get('/handling-sources', requirePermission(PERMISSIONS.INVENTORY_DISPOSAL_VIEW), ctrl.handlingSources)
 router.get('/handling-sources/:id', requirePermission(PERMISSIONS.INVENTORY_DISPOSAL_VIEW), ctrl.handlingSource)
 router.post('/handling-sources/:id/links/:linkId/release', requirePermission(PERMISSIONS.INVENTORY_DISPOSAL_VIEW), requireAnyPermission([PERMISSIONS.INVENTORY_DISPOSAL_CREATE, PERMISSIONS.INVENTORY_DISPOSAL_APPROVE]), validateBody(releaseSchema), ctrl.releaseHandlingLink)
 router.post('/handling-sources', requirePermission(PERMISSIONS.INVENTORY_DISPOSAL_CREATE), validateBody(handlingSourceSchema), ctrl.createHandlingSource)
 router.get('/suggestions',  requirePermission(PERMISSIONS.INVENTORY_DISPOSAL_VIEW), ctrl.suggestions)
-router.get('/pending-pda',  pdaSessionOptional(), requireAnyPermission([PERMISSIONS.INVENTORY_DISPOSAL_VIEW, PERMISSIONS.INVENTORY_DISPOSAL_EXECUTE]), ctrl.pendingPda)
+router.get('/pending-pda',  requireAnyPermission([PERMISSIONS.INVENTORY_DISPOSAL_VIEW, PERMISSIONS.INVENTORY_DISPOSAL_EXECUTE]), ctrl.pendingPda)
 // 静态子路径须在 /:id 之前注册，否则 /suggestions 会被 /:id 误匹配
 router.get('/',             requirePermission(PERMISSIONS.INVENTORY_DISPOSAL_VIEW), ctrl.list)
 router.get('/:id/conversion-snapshot', requirePermission(PERMISSIONS.INVENTORY_DISPOSAL_VIEW), ctrl.conversionSnapshot)
@@ -83,7 +87,6 @@ router.put('/:id',          requirePermission(PERMISSIONS.INVENTORY_DISPOSAL_CRE
 router.post('/:id/submit',  requirePermission(PERMISSIONS.INVENTORY_DISPOSAL_CREATE), ctrl.submit)
 router.post('/:id/approve', requirePermission(PERMISSIONS.INVENTORY_DISPOSAL_APPROVE), ctrl.approve)
 router.post('/:id/reject',  requirePermission(PERMISSIONS.INVENTORY_DISPOSAL_APPROVE), validateBody(rejectSchema), ctrl.reject)
-router.post('/:id/dispose', requirePdaExecution(PERMISSIONS.INVENTORY_DISPOSAL_EXECUTE), pdaOnly, pdaSessionRequired(), validateBody(disposeExecuteSchema), ctrl.dispose)
 router.post('/:id/cancel',  requirePermission(PERMISSIONS.INVENTORY_DISPOSAL_CREATE), ctrl.cancel)
 
 module.exports = router

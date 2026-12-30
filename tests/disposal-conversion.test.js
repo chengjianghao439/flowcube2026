@@ -146,10 +146,15 @@ test('preview canonicalizes legal old 4dp quantity text and signs that same snap
  const p2=await preview(f);assert.deepEqual(clean(p2.conversion),{id:81,originalDisposalId:11,operationUuid:uuid(80)})
 })
 test('controller passes only actual loaded permission/scope/operator/raw IDs and original key, no body grants',async()=>{
- const calls=[],auth={hasPermission:(_req,p)=>p==='VIEW'},controller=load('modules/disposal/disposal.controller.js',{'./disposal.service':{},'./disposal.handling':{getConversionSnapshot:async(...a)=>{calls.push(a);return{}},signConversion:async(...a)=>{calls.push(a);return{}}},'../../utils/response':{successResponse:(_res,data)=>data},'../../utils/operator':{getOperatorFromRequest:()=>({userId:9,realName:'签认人'})},'../../utils/requestKey':{extractRequestKey:req=>req.headers['x-request-key']},'../../middleware/auth':auth,'../../constants/permissions':{PERMISSIONS:{INVENTORY_DISPOSAL_VIEW:'VIEW',INVENTORY_DISPOSAL_APPROVE:'APPROVE',INVENTORY_DISPOSAL_CREATE:'CREATE'}}})
+ const calls=[],auth={hasPermission:(_req,p)=>p==='VIEW'},controller=load('modules/disposal/disposal.controller.js',{ '../../utils/warehouseScope': scope, './disposal.service':{},'./disposal.handling':{getConversionSnapshot:async(...a)=>{calls.push(a);return{}},signConversion:async(...a)=>{calls.push(a);return{}}},'../../utils/response':{successResponse:(_res,data)=>data},'../../utils/operator':{getOperatorFromRequest:()=>({userId:9,realName:'签认人'})},'../../utils/requestKey':{extractRequestKey:req=>req.headers['x-request-key']},'../../middleware/auth':auth,'../../constants/permissions':{PERMISSIONS:{INVENTORY_DISPOSAL_VIEW:'VIEW',INVENTORY_DISPOSAL_APPROVE:'APPROVE',INVENTORY_DISPOSAL_CREATE:'CREATE'}}})
  const f=fixture(),req={params:{id:'11'},body:{...f.body(),authorization:{approve:true}},headers:{'x-request-key':'conversion-key'},user:{warehouseIds:[8]}}
  await method(controller,'conversionSnapshot')(req,{},e=>{throw e});await method(controller,'signConversion')(req,{},e=>{throw e})
  assert.deepEqual(clean(calls[0]),['11',[8]]);assert.equal(calls[1][0],'11');assert.equal(calls[1][2].authorization.approve,false);assert.equal(calls[1][2].authorization.view,true);assert.deepEqual(clean(calls[1][2].scopeWarehouseIds),[8]);assert.equal(calls[1][2].requestKey,'conversion-key')
+ const scoped={...req,user:{warehouseIds:[8,9]},pda:{warehouseId:9}}
+ await controller.conversionSnapshot(scoped,{},e=>{throw e})
+ await controller.signConversion(scoped,{},e=>{throw e})
+ assert.deepEqual(clean(calls[2]),['11',[9]])
+ assert.deepEqual(clean(calls[3][2].scopeWarehouseIds),[9])
 })
 for(const [name,change] of [['blank reason',b=>({...b,reason:' '})],['extra origin',b=>({...b,origin:'ordinary'})],['unsafe fingerprint',b=>({...b,snapshotFingerprint:'x'})],['null body',()=>null]])test(`strict domain body rejects ${name} without any connection`,async()=>{const f=fixture();await assert.rejects(sign(f,change(f.body())),e=>e.statusCode===400);assert.equal(f.calls.length,0)})
 test('path/resource/action and per-source frozen identities remain exact in replay and own query',async()=>{

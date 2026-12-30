@@ -269,7 +269,7 @@ test('actual controllers use server-loaded source VIEW only when source exists, 
     const deps = { '../../utils/AppError': AppError, '../../utils/response': { successResponse() {} }, '../../utils/operator': { getOperatorFromRequest: () => actor }, '../../utils/requestKey': { extractRequestKey: () => 'original' }, '../../middleware/auth': { hasPermission: (_req, code) => { assert.equal(code, 'disposal.view'); checks++; return false } }, '../../constants/permissions': { PERMISSIONS: { INVENTORY_DISPOSAL_VIEW: 'disposal.view' } } }
     if (type === 'sale') deps['./sale.service'] = { create }
     if (type === 'returns') { deps['./returns-purchase.service'] = { createPR: create }; deps['./returns-sale.service'] = {} }
-    if (type === 'disposal') { deps['./disposal.service'] = { create }; deps['./disposal.handling'] = {} }
+    if (type === 'disposal') { deps['../../utils/warehouseScope'] = scope; deps['./disposal.service'] = { create }; deps['./disposal.handling'] = {} }
     const ctrl = load(`modules/${type}/${type === 'returns' ? 'returns' : type}.controller.js`, deps)
     const run = type === 'returns' ? ctrl.createPR : ctrl.create
     const req = { body: { ...input('sale_order'), disposalSourceAuthorized: true }, user: { warehouseIds: [8] }, get: () => undefined }
