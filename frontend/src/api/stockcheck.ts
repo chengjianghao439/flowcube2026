@@ -130,5 +130,5 @@ export const getCycleRulesApi = (warehouseId?: number) =>
   client.get<CycleRulesResult>('/stockcheck/cycle/rules', { params: warehouseId ? { warehouseId } : {} })
 export const getCoverageApi = (params: { warehouseId?: number }) =>
   client.get<CoverageRow[]>('/stockcheck/cycle/coverage', { params })
-export const saveCycleRulesApi = (data: { warehouseId?: number; rules: { abcClass: string; intervalDays: number; batchLimit: number; enabled?: boolean }[] }, config?: Parameters<typeof client.put>[2]) =>
+export const saveCycleRulesApi = (data: { warehouseId?: number; expectedVersion?: string; rules: { abcClass: string; intervalDays: number; batchLimit: number; enabled?: boolean }[] }, config?: Parameters<typeof client.put>[2]) =>
   client.put<CycleRulesResult>('/stockcheck/cycle/rules', data, config)

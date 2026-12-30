@@ -20,7 +20,7 @@ import { money, qty } from '@/lib/format'
 import { toast } from '@/lib/toast'
 import type { TableColumn } from '@/types'
 import type { AbcClassRow } from '@/types/stockcheck'
-import { ABC_TONE, metricLabel, sameBasis, type useAbcResults } from '../abc.model'
+import { ABC_TONE, metricLabel, sameBasis, validPositiveInt, type useAbcResults } from '../abc.model'
 
 const OPTIONS = [{ value: '', label: '全部' }, ...['A', 'B', 'C'].map(value => ({ value, label: value + ' 类' }))]
 
@@ -33,7 +33,7 @@ function RecomputeDialog({ warehouseId, warehouseName, query }: {
   const [metricType, setMetricType] = useState('sold_value')
   const [days, setDays] = useState('90')
   const bySales = metricType === 'sold_value'
-  const invalid = bySales && (!/^[1-9]\d*$/.test(days) || Number(days) > 4294967295)
+  const invalid = bySales && !validPositiveInt(days)
   function openForm() {
     const saved = query.data?.rows[0]
     setMetricType(saved?.metricType === 'stock_value' ? 'stock_value' : 'sold_value')

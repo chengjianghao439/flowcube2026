@@ -78,7 +78,7 @@ export interface CycleRule {
   enabled: boolean
   isOverride: boolean   // 该行是本仓覆盖(true)还是继承全局默认(false)
 }
-export interface CycleRulesResult { warehouseId: number; rules: CycleRule[] }
+export interface CycleRulesResult { warehouseId: number; rules: CycleRule[]; version?: string }
 
 /** 按期盘点率（文档08）：各仓各 档位的应盘/到期未盘/按期盘点率 */
 export interface CoverageRow {
@@ -86,6 +86,8 @@ export interface CoverageRow {
   warehouseId: number
   warehouseName: string
   abcClass: string
+  enabled?: boolean
+  intervalDays?: number
   totalItems: number
   dueItems: number
   coverageRate: number

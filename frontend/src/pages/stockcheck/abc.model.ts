@@ -6,6 +6,8 @@ import type { StatusTone } from '@/lib/statusTone'
 
 export const ABC_TONE: Record<string, StatusTone> = { A: 'warning', B: 'info', C: 'draft' }
 
+export const validPositiveInt = (value: string) => /^[1-9]\d*$/.test(value) && Number(value) <= 4294967295
+
 export function useAbcResults(warehouseId: number, enabled: boolean) {
   const [abcClass, setAbcClass] = useState('')
   const [keyword, setKeyword] = useState('')
