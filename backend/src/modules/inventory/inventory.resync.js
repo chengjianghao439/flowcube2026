@@ -28,19 +28,35 @@ async function repairDimension(pool, productId, warehouseId, scopeWarehouseIds) 
   }
 }
 
-async function resyncDimensions(pool, drifted, scopeWarehouseIds = null) {
-  const scope = scopeFilter(scopeWarehouseIds, 's.warehouse_id')
-  const [reservedDrift] = await pool.query(
-    `SELECT s.product_id AS productId, s.warehouse_id AS warehouseId,
-            COALESCE(s.reserved, 0) AS cacheReserved, COALESCE(r.qty, 0) AS ledgerReserved
+// 从两侧发现差异。仅预占在途采购时可能没有任何在库容器，也不能假定缓存行已存在。
+async function readReservedDrift(conn, scopeWarehouseIds = null) {
+  const ledger = scopeFilter(scopeWarehouseIds, 'r.warehouse_id')
+  const stock = scopeFilter(scopeWarehouseIds, 's.warehouse_id')
+  const [rows] = await conn.query(
+    `WITH ledger AS (
+       SELECT r.product_id, r.warehouse_id, SUM(r.qty) AS qty
+         FROM stock_reservations r
+        WHERE r.status = 1${ledger.sql}
+        GROUP BY r.product_id, r.warehouse_id
+     )
+     SELECT s.product_id AS productId, s.warehouse_id AS warehouseId,
+            s.reserved AS cacheReserved, COALESCE(l.qty, 0) AS ledgerReserved
        FROM inventory_stock s
-       LEFT JOIN (SELECT product_id, warehouse_id, SUM(qty) AS qty
-                    FROM stock_reservations WHERE status = 1
-                   GROUP BY product_id, warehouse_id) r
-              ON r.product_id = s.product_id AND r.warehouse_id = s.warehouse_id
-      WHERE ABS(COALESCE(s.reserved, 0) - COALESCE(r.qty, 0)) > 0.0001${scope.sql}`,
-    scope.params,
+       LEFT JOIN ledger l ON l.product_id = s.product_id AND l.warehouse_id = s.warehouse_id
+      WHERE s.reserved <> COALESCE(l.qty, 0)${stock.sql}
+     UNION ALL
+     SELECT l.product_id, l.warehouse_id, 0, l.qty
+       FROM ledger l
+      WHERE NOT EXISTS (SELECT 1 FROM inventory_stock s
+                         WHERE s.product_id = l.product_id AND s.warehouse_id = l.warehouse_id)
+     ORDER BY productId, warehouseId`,
+    [...ledger.params, ...stock.params],
   )
+  return rows
+}
+
+async function resyncDimensions(pool, drifted, scopeWarehouseIds = null) {
+  const reservedDrift = await readReservedDrift(pool, scopeWarehouseIds)
   const dimensions = new Map()
   for (const row of [...drifted, ...reservedDrift]) {
     const productId = Number(row.productId), warehouseId = Number(row.warehouseId)
@@ -64,4 +80,4 @@ async function resyncDimensions(pool, drifted, scopeWarehouseIds = null) {
   return { ok: true, fixed: rows.length, total: drifted.length, rows, reservedFixed: reservedRows.length, reservedRows }
 }
 
-module.exports = { repairDimension, resyncDimensions }
+module.exports = { repairDimension, resyncDimensions, readReservedDrift }

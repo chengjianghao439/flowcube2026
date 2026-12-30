@@ -98,6 +98,7 @@ module.exports = async function inventoryDeviceScope({ actor, roleId, check, ins
 
     verify('清除本仓虚增预占时不碰其他仓', cache.map(r => Number(r.reserved)), [0, 1])
 
+    await require('./reservationProjection')({ insert, mark, other, own, pda, pool, remember, verify })
     const reservationQuery = reservation + own + '&readMode=snapshot'
     const snapshot = await read(reservationQuery)
     assert.ok(snapshot.data?.snapshot?.snapshotId)

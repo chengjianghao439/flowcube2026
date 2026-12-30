@@ -311,16 +311,24 @@ async function partialReleaseByProduct(conn, { refType, refId, saleOrderItemId =
  * 与 syncStockFromContainers（重算 quantity）配对，供库存重算入口调用。
  */
 async function syncReservedFromLedger(conn, productId, warehouseId) {
-  const [[{ total }]] = await conn.query(
-    `SELECT COALESCE(SUM(qty), 0) AS total
-       FROM stock_reservations
+  const [[{ total, smallest, fractional }]] = await conn.query(
+    `SELECT COALESCE(SUM(qty), 0) AS total, MIN(qty) AS smallest,
+            MAX(CASE WHEN qty <> TRUNCATE(qty, 0) THEN qty END) AS fractional
+       FROM stock_reservations FORCE INDEX (idx_sr_wh_active_ref)
       WHERE product_id=? AND warehouse_id=? AND status=1
       FOR UPDATE`,
     [productId, warehouseId]
   )
   const qty = Number(total)
   // Caller already holds the current product-policy and stock-dimension locks.
-  await assertQtyPrecision(conn, [{ productId, qty, label: '同步预占数量' }])
+  // 空账本 MIN 为 NULL，允许归零。任何有效行必须为正；DECIMAL(12,2)
+  // 保证了尺度，再取一条带小数的明细，防止多笔凑整绕过商品策略。
+  if (smallest != null && !(Number(smallest) > 0)) {
+    throw reservationMismatch(productId, warehouseId, 'non_positive_active_reservation')
+  }
+  const checks = [{ productId, qty, label: '同步预占数量' }]
+  if (fractional != null) checks.push({ productId, qty: fractional, label: '预占明细数量' })
+  await assertQtyPrecision(conn, checks)
   await conn.query(
     `INSERT INTO inventory_stock (product_id, warehouse_id, quantity, reserved)
      VALUES (?,?,0,?)
