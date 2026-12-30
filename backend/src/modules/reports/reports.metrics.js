@@ -446,7 +446,7 @@ async function kpiMetrics(params = {}) {
  * 纯只读，不写库。基座复用 inventory.service 的 findStockDrift，与
  * /inventory/check-consistency 同一实现，避免同一不变量两套 SQL。
  */
-async function avgCostReconciliation({ scopeWarehouseIds = null, includeReserved = false } = {}) {
+async function avgCostReconciliation({ scopeWarehouseIds = null, includeReserved = false, reviewer = null } = {}) {
   const { findStockDrift } = require('../inventory/inventory.service')
   const { cashCents, cashNumber } = require('../../utils/cashMoney')
   const previewLimit = 200
@@ -475,6 +475,11 @@ async function avgCostReconciliation({ scopeWarehouseIds = null, includeReserved
     list,
     matchedRows,
     truncated: matchedRows > list.length,
+  }
+  if (reviewer) {
+    const { stockReviewVersion } = require('../inventory/inventory.reconciliation')
+    result.reviewVersion = stockReviewVersion(reviewer, scopeWarehouseIds, all.filter(row => row.drifted),
+      includeReserved ? reserved : null)
   }
   if (!includeReserved) return result
   for (const row of reserved) dimensions.add(row.rowKey)

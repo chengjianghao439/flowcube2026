@@ -104,7 +104,29 @@ module.exports = async function inventoryDeviceScope({ actor, reader, roleId, ch
     verify('仅报表权限仍能对账实物，不能用查询参数开启预占查询',
       [restricted.status, Array.isArray(restricted.data?.list), ['allConsistent', 'reservedList', 'reservedDriftedCount',
         'affectedDimensions', 'reservedTruncated'].some(key => Object.hasOwn(restricted.data ?? {}, key))], [200, true, false])
-    const fixed = await pda('/resync-stock', 'POST', {})
+    verify('一次对账返回可供确认的版本', /^[a-f0-9]{64}$/.test(combined?.reviewVersion), true)
+    const sendReview = reviewVersion => pda('/resync-stock', 'POST', { reviewVersion })
+    const onHand = async () => {
+      const [[row]] = await pool.query('SELECT quantity,reserved FROM inventory_stock WHERE product_id=? AND warehouse_id=?', [productId, own])
+      return [Number(row.quantity), Number(row.reserved)]
+    }
+    for (const version of [null, '', [], 'invalid']) {
+      const invalid = await sendReview(version)
+      verify('无效对账版本不能回落到无版本校正', [invalid.status, invalid.code], [400, 'INVENTORY_REVIEW_VERSION_INVALID'])
+    }
+    verify('无效版本不得改写任何缓存', await onHand(), [12, 1])
+    const version = combined?.reviewVersion ?? '0'.repeat(64)
+    const fromOtherScope = await req('inventory', '/resync-stock', 'POST', { reviewVersion: version }, user)
+    verify('设备确认不能转给同账号 ERP 两仓使用', [fromOtherScope.status, fromOtherScope.code],
+      [409, 'INVENTORY_REVIEW_CHANGED'])
+    await pool.query('UPDATE inventory_stock SET reserved=2 WHERE warehouse_id=? AND product_id=?', [own, productId])
+    const stale = await sendReview(version)
+    verify('仅预占数量变化，差异项数不变也拒绝旧确认', [stale.status, stale.code, await onHand()],
+      [409, 'INVENTORY_REVIEW_CHANGED', [12, 2]])
+    const updated = await inspect()
+    const fixed = await sendReview(updated?.reviewVersion)
+    const duplicate = await sendReview(updated?.reviewVersion)
+    verify('成功校正后再次发送旧版本不再校正', [duplicate.status, duplicate.code], [409, 'INVENTORY_REVIEW_CHANGED'])
     verify('设备只能重算本仓的缓存', [fixed.status, byWarehouse(fixed.data?.rows)], [200, [own]])
     verify('预占缓存只能重算本仓', byWarehouse(fixed.data?.reservedRows), [own])
     const [cache] = await pool.query('SELECT warehouse_id,quantity,reserved FROM inventory_stock WHERE product_id=? ORDER BY warehouse_id', [productId])
@@ -135,6 +157,9 @@ module.exports = async function inventoryDeviceScope({ actor, reader, roleId, ch
     verify('撤销本仓后无法续读设备预占快照', (await pda(ownResume)).status, 403)
     verify('撤销本仓后无法维护设备仓策略', (await pda('/stock-policies', 'PUT', update(own))).status, 403)
     await pool.query('UPDATE inventory_stock SET quantity=17,reserved=1 WHERE product_id=? AND warehouse_id=?', [productId, other])
+    const staleAfterRevoke = await sendReview(version)
+    verify('本仓授权已撤销，旧确认不得作用于剩余仓', [staleAfterRevoke.status, staleAfterRevoke.code],
+      [409, 'INVENTORY_REVIEW_CHANGED'])
     const deniedRepair = await pda('/resync-stock', 'POST', {})
     verify('撤销本仓后设备不可重算其他仓缓存', [deniedRepair.data?.rows, deniedRepair.data?.reservedRows], [[], []])
     const [[after]] = await pool.query('SELECT quantity,reserved FROM inventory_stock WHERE product_id=? AND warehouse_id=?', [productId, other])

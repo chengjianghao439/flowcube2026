@@ -349,3 +349,47 @@ test('预览上限由调用方指定为正整数，零、小数和字符串不�
   }
   assert.equal(f.queries.length, 0)
 })
+
+test('校正确认绑定账号、设备、仓库集合和每项差异，排序与驱动数字类型不影响确认', () => {
+  const { stockReviewVersion } = require('../backend/src/modules/inventory/inventory.reconciliation')
+  const actor = [7, 8, null]
+  const stock = [{ productId: 9, warehouseId: 2, cacheQty: 3, containerQty: 2 },
+    { productId: 12, warehouseId: 3, cacheQty: 1, containerQty: 2 }]
+  const reserved = [{ productId: 9, warehouseId: 2, cacheReserved: 4, ledgerReserved: 5 }]
+  const baseline = stockReviewVersion(actor, [2, 3], stock, reserved)
+  assert.equal(stockReviewVersion(actor, [3, 2, 3], [...stock].reverse(),
+    [{ ...reserved[0], cacheReserved: '4.00', ledgerReserved: '5.00' }]), baseline)
+  for (const reviewer of [[6, 8, null], [7, 9, null], [7, 8, 5]]) {
+    assert.notEqual(stockReviewVersion(reviewer, [2, 3], stock, reserved), baseline)
+  }
+  for (const scope of [[], null, [2], [2, 3, 4]]) assert.notEqual(stockReviewVersion(actor, scope, stock, reserved), baseline)
+  assert.notEqual(stockReviewVersion(actor, [2, 3], stock, []), stockReviewVersion(actor, [2, 3], stock, null))
+  for (const change of [{ containerQty: 1 }, { cacheQty: 4 }, { productId: 7 }, { warehouseId: 3 }]) {
+    assert.notEqual(stockReviewVersion(actor, [2, 3], [{ ...stock[0], ...change }, stock[1]], reserved), baseline)
+  }
+  for (const change of [{ cacheReserved: 1 }, { ledgerReserved: 3 }, { productId: 7 }, { warehouseId: 3 }]) {
+    assert.notEqual(stockReviewVersion(actor, [2, 3], stock, [{ ...reserved[0], ...change }]), baseline)
+  }
+})
+
+test('带版本校正重验报表权限，账号、角色和设备只能取自认证上下文', () => {
+  const filename = path.resolve(__dirname, '../backend/src/modules/inventory/inventory.reconciliation.js')
+  const local = createRequire(filename)
+  const module = { exports: {} }
+  vm.runInNewContext(fs.readFileSync(filename, 'utf8'), { module, require: id => id === '../../middleware/auth'
+    ? { hasPermission: (req, permission) => req.user.permissions.includes(permission) }
+    : local(id) }, { filename })
+  const { readStockConfirmation, assertStockConfirmation, stockReviewVersion } = module.exports
+  const stock = [{ productId: 5, warehouseId: 3, cacheQty: 3, containerQty: 2 }]
+  const req = { user: { userId: 5, roleId: 6, permissions: ['inventory.adjust'] }, pda: { deviceId: 78 },
+    body: { reviewVersion: stockReviewVersion([5, 6, 78], [3], stock, null), reviewer: [9, 9, null], includeReserved: true } }
+  assert.throws(() => readStockConfirmation(req), error => error.statusCode === 403)
+  req.user.permissions.push('report.view')
+  const confirmation = readStockConfirmation(req)
+  assert.deepEqual(Array.from(confirmation.reviewer), [5, 6, 78])
+  assert.equal(confirmation.includeReserved, false)
+  assert.doesNotThrow(() => assertStockConfirmation(confirmation, [3], stock, []))
+  req.user.permissions.push('inventory.view')
+  assert.throws(() => assertStockConfirmation(readStockConfirmation(req), [3], stock, []),
+    error => error.statusCode === 409 && error.code === 'INVENTORY_REVIEW_CHANGED')
+})

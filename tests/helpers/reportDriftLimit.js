@@ -56,7 +56,7 @@ module.exports = async function reportDriftLimit() {
     await pool.query('INSERT INTO inventory_stock(product_id,warehouse_id,quantity,reserved) VALUES ?', [cache])
     await pool.query('UPDATE product_items SET deleted_at=NOW() WHERE id=?', [ids.at(-1)])
     const compare = async (scopeWarehouseIds, expectedCount) => {
-      const opts = { scopeWarehouseIds, includeReserved: true }
+      const opts = { scopeWarehouseIds, includeReserved: true, reviewer: [18, 7, null] }
       const full = await findStockDrift(opts)
       const { data, rows } = await measureRead(pool, () => avgCostReconciliation(opts))
       const diffs = full.list.filter(row => row.drifted)
@@ -83,6 +83,11 @@ module.exports = async function reportDriftLimit() {
     const many = await compare([own], 226)
     assert.deepEqual([many.driftedCount, many.allDriftedCount, many.affectedDimensions], [200, 205, 206])
     assert.equal(many.allDiffValue, 204.33)
+    // 只改第 205 个差异的缓存，预览内容完全相同也应要求重新确认。
+    await pool.query('UPDATE inventory_stock SET quantity=-0.30 WHERE warehouse_id=? AND product_id=?', [own, ids[0]])
+    const changed = await compare([own], 226)
+    assert.deepEqual(changed.list, many.list)
+    assert.notEqual(changed.reviewVersion, many.reviewVersion)
     console.log('对账预览匹配全量参照，覆盖两仓、同名、空范围、缺缓存、孤立负数及 205 项差异')
   } finally {
     if (warehouses.length && ids.length) {

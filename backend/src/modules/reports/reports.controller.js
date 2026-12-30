@@ -45,6 +45,7 @@ const reconciliation = report((scopeWarehouseIds, q) =>
 const avgCostReconciliation = report((scopeWarehouseIds, _query, req) => svc.avgCostReconciliation({
   scopeWarehouseIds,
   includeReserved: require('../../middleware/auth').hasPermission(req, PERMISSIONS.INVENTORY_VIEW),
+  reviewer: require('../inventory/inventory.reconciliation').reviewerOf(req),
 }))
 const profitAnalysis = report((scopeWarehouseIds, q) => svc.profitAnalysis({ ...parseQuery(q), scopeWarehouseIds }))
 const kpi = report((scopeWarehouseIds, q) => svc.kpiMetrics({

@@ -872,7 +872,7 @@ async function checkStockConsistency({ productId = null, warehouseId = null, lim
  * 发现时的候选只用于选维度和响应，不把旧汇总写入缓存；重复执行仍幂等。
  * 纯修复动作,不改容器事实(容器是唯一真相,这里只校准缓存)。
  */
-async function resyncStock({ scopeWarehouseIds = null } = {}) {
+async function resyncStock({ scopeWarehouseIds = null, confirmation = null } = {}) {
   const { readStockQuantities } = require('./inventory.drift')
   const { readReservedDrift, resyncDimensions } = require('./inventory.resync')
   const { drifted, reserved } = await inventorySnapshot(async conn => {
@@ -880,6 +880,7 @@ async function resyncStock({ scopeWarehouseIds = null } = {}) {
     const reserved = await readReservedDrift(conn, scopeWarehouseIds)
     return { drifted: rows.filter(row => row.drifted), reserved }
   })
+  require('./inventory.reconciliation').assertStockConfirmation(confirmation, scopeWarehouseIds, drifted, reserved)
   return resyncDimensions(pool, drifted, scopeWarehouseIds, reserved)
 }
 

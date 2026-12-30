@@ -32,7 +32,7 @@ module.exports = async function reservationProjection({ inspect, insert, mark, o
       row.rowKey, row.warehouseId, row.productCode, row.unit, row.cacheReserved, row.ledgerReserved, row.diffReserved,
     ]), [[live + '-' + own, own, mark + 'SR', '件', 0, 0.3, -0.3]])
     verify('只读核对不提前修复', await cache(), [])
-    const initial = await run()
+    const initial = await pda('/resync-stock', 'POST', { reviewVersion: drift?.reviewVersion })
     verify('仅校正预占时成功提示不误报无需修复', [initial.message, initial.data?.affectedDimensions],
       ['已校正库存数量 0 项，预占数量 1 项', 1])
     const clean = await inspect()
