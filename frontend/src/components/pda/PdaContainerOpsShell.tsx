@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
-import { useInfiniteQuery, useQuery } from '@tanstack/react-query'
+import { useQuery } from '@tanstack/react-query'
 import {
   AlertTriangle,
   ArrowRight,
@@ -12,7 +12,7 @@ import {
   Scissors,
   type LucideIcon,
 } from 'lucide-react'
-import { getPendingConfirmContainersPagedApi, type PendingConfirmContainer } from '@/api/inventory'
+import { usePendingConfirmContainers } from '@/hooks/usePendingConfirmContainers'
 import { getLooseBoxReplenishAlertsApi } from '@/hooks/usePlasticBoxes'
 import { qty as formatQty } from '@/lib/format'
 import { usePendingRequests } from '@/hooks/usePendingRequests'
@@ -24,10 +24,7 @@ import PdaProductIdentity from '@/components/pda/PdaProductIdentity'
 import { PdaListSkeleton, PdaQueryError } from '@/components/pda/PdaEmptyState'
 import { SoftStatusLabel } from '@/components/shared/StatusBadge'
 import { Button } from '@/components/ui/button'
-import PdaNewBarcodeConfirmCard, {
-  PdaNewBarcodeConfirmBottomBar,
-} from '@/components/pda/PdaNewBarcodeConfirmCard'
-import { useNewBarcodeConfirm } from '@/hooks/useNewBarcodeConfirm'
+import PdaPendingConfirmPanel from './PdaPendingConfirmPanel'
 import KeepAliveSection from '@/components/shared/KeepAliveSection'
 import { usePdaFeedback } from '@/hooks/usePdaFeedback'
 import { usePdaWriteAccess } from '@/hooks/usePdaWriteAccess'
@@ -35,8 +32,6 @@ import { PERMISSIONS } from '@/lib/permission-codes'
 import PdaFillPage from '@/pages/pda/fill'
 import PdaSplitPage from '@/pages/pda/split'
 import PdaMergeCasesPage from '@/pages/pda/merge-cases'
-
-const PENDING_CONFIRM_PAGE_SIZE = 100
 
 export type ContainerOpsScope = 'whole-case' | 'loose-box'
 type Action = 'cases' | 'merge' | 'fill' | 'repack' | 'split' | 'confirm' | 'replenish'
@@ -137,55 +132,9 @@ function ContainerOpsWorkspace({ scope, context, selected, setSelected }: Worksp
 
   const [states, setStates] = useState<Partial<Record<Action, WorkState>>>({})
   const splitRecovery = usePdaSplitRecovery({ active: false })
-  const pendingConfirmQuery = useInfiniteQuery({
-    queryKey: ['pda-pending-confirm-containers', context],
-    initialPageParam: 1,
-    queryFn: ({ pageParam, signal }) =>
-      getPendingConfirmContainersPagedApi(
-        { page: pageParam, pageSize: PENDING_CONFIRM_PAGE_SIZE }, { ...plasticRequestConfig(), signal },
-      ),
-    getNextPageParam: (lastPage, allPages) => {
-      const total = Number(lastPage?.total ?? 0)
-      const loaded = allPages.reduce((sum, p) => sum + (p?.list?.length ?? 0), 0)
-      const lastLen = lastPage?.list?.length ?? 0
-      if (lastLen === 0 || loaded >= total) return undefined
-      return allPages.length + 1
-    },
-    enabled: selected === null || selected === 'confirm',
-    retry: false,
-    staleTime: 0,
-    refetchOnMount: 'always',
-  })
-  const pendingConfirmList = useMemo(() => {
-    const seen = new Set<number>()
-    const out: PendingConfirmContainer[] = []
-    for (const page of pendingConfirmQuery.data?.pages ?? []) {
-      for (const item of page?.list ?? []) {
-        if (seen.has(item.containerId)) continue
-        seen.add(item.containerId)
-        out.push(item)
-      }
-    }
-    return out
-  }, [pendingConfirmQuery.data?.pages])
-  const pendingConfirmTotal = useMemo(() => {
-    const serverTotal = pendingConfirmQuery.data?.pages?.[0]?.total
-    if (typeof serverTotal === 'number' && Number.isFinite(serverTotal) && serverTotal >= pendingConfirmList.length) {
-      return serverTotal
-    }
-    return pendingConfirmList.length
-  }, [pendingConfirmList.length, pendingConfirmQuery.data?.pages])
-  const pendingAwaitingPrintTotal = useMemo(() => {
-    const serverAwaiting = pendingConfirmQuery.data?.pages?.[0]?.awaitingPrintTotal
-    if (typeof serverAwaiting === 'number' && Number.isFinite(serverAwaiting) && serverAwaiting >= 0) {
-      return serverAwaiting
-    }
-    return null
-  }, [pendingConfirmQuery.data?.pages])
-  const pendingInitialError = pendingConfirmQuery.isError && pendingConfirmList.length === 0
-  const pendingNextPageError = pendingConfirmQuery.isFetchNextPageError && pendingConfirmList.length > 0
-  const pendingRefetchError =
-    pendingConfirmQuery.isError && !pendingConfirmQuery.isFetchNextPageError && pendingConfirmList.length > 0
+  const pending = usePendingConfirmContainers(context, selected === null || selected === 'confirm')
+  const pendingConfirmTotal = pending.total
+  const pendingInitialError = pending.initialError
 
   const replenishQuery = useQuery({
     queryKey: ['pda-loose-box-replenish-alerts', context],
@@ -249,43 +198,8 @@ function ContainerOpsWorkspace({ scope, context, selected, setSelected }: Worksp
     return () => window.removeEventListener('pda:hardware-back', onHardwareBack)
   }, [selected, setSelected, hasUnsubmittedInput, warn])
 
-  const pendingConfirmItems = useMemo(
-    () => pendingConfirmList.map((c) => ({
-      containerId: c.containerId,
-      productId: c.productId,
-      barcode: c.barcode,
-      qty: c.qty,
-      unit: c.unit,
-      productName: c.productName,
-      locationCode: c.locationCode,
-      label: c.containerKind === 'plastic_box'
-        ? '新散件盒'
-        : c.sourceRefType === 'container_split_remainder'
-          ? '原箱余量新码'
-          : '新整件/小箱',
-      isRemainder: c.sourceRefType === 'container_split_remainder',
-    })),
-    [pendingConfirmList],
-  )
-  const pendingConfirmPrintJobIds = useMemo(
-    () => pendingConfirmList
-      .filter((c) => c.latestPrintJobId != null && c.latestPrintStatus === 4)
-      .map((c) => Number(c.latestPrintJobId)),
-    [pendingConfirmList],
-  )
-  const failedPrintContainers = useMemo(
-    () => pendingConfirmList.filter((c) => c.latestPrintStatus === 3),
-    [pendingConfirmList],
-  )
-  const pendingConfirm = useNewBarcodeConfirm({
-    items: pendingConfirmItems,
-    active: selected === 'confirm' && canSplit,
-    restrictToLoadedItems: false,
-    totalCount: pendingConfirmTotal,
-  })
-
   const showReadOnlyEmpty = !canSplit
-    && !pendingConfirmQuery.isLoading
+    && !pending.loading
     && (isWholeCase || !replenishQuery.isLoading)
     && !pendingInitialError
     && (isWholeCase || !replenishQuery.isError)
@@ -318,10 +232,9 @@ function ContainerOpsWorkspace({ scope, context, selected, setSelected }: Worksp
           {pendingInitialError && (
             <div role="alert" className="flex items-center justify-between gap-3 rounded-2xl border border-destructive/35 bg-destructive/10 px-3.5 py-3 text-xs text-destructive-ink">
               <div className="min-w-0 space-y-0.5">
-                <p className="font-semibold">待确认新条码加载失败</p>
-                <p className="text-destructive-ink/80">请重试，或直接进入扫码确认页</p>
+                <p className="font-semibold">{pending.issue?.message || '待确认新条码加载失败'}</p>
               </div>
-              <Button type="button" size="sm" variant="outline" onClick={() => { void pendingConfirmQuery.refetch() }}>
+              <Button type="button" size="pda" variant="outline" disabled={pending.fetching} onClick={() => { void pending.refresh() }}>
                 重试
               </Button>
             </div>
@@ -339,7 +252,9 @@ function ContainerOpsWorkspace({ scope, context, selected, setSelected }: Worksp
                 </span>
                 <div className="min-w-0">
                   <p className="text-sm font-semibold text-warning-ink">
-                    有 {pendingConfirmTotal} 个拆合新条码待扫码确认
+                    {pending.refreshError ? '待确认新条码需要刷新' : pending.limited
+                      ? '有 200 个或更多拆合新条码待确认'
+                      : `有 ${pendingConfirmTotal} 个拆合新条码待扫码确认`}
                   </p>
                   <p className="text-xs text-warning-ink">
                     未确认前不可拣货，查看待确认条码
@@ -474,100 +389,7 @@ function ContainerOpsWorkspace({ scope, context, selected, setSelected }: Worksp
       )}
 
       <KeepAliveSection active={selected === 'confirm'} className="flex flex-1 flex-col">
-        <div className="flex min-h-screen flex-1 flex-col bg-background">
-          <PdaHeader
-            title="待确认新条码"
-            subtitle={pendingConfirmTotal > 0 ? `共 ${pendingConfirmTotal} 个待扫码确认` : undefined}
-            onBack={() => setSelected(null)}
-            right={<PdaRefreshButton loading={pendingConfirmQuery.isFetching && !pendingConfirmQuery.isFetchingNextPage} onRefresh={() => { void pendingConfirmQuery.refetch() }} />}
-          />
-          <div className="mx-auto w-full max-w-md flex-1 overflow-y-auto px-4 py-4 space-y-3">
-            {pendingConfirmQuery.isLoading && <PdaListSkeleton />}
-            {pendingInitialError && (
-              <PdaQueryError onRetry={() => { void pendingConfirmQuery.refetch() }} />
-            )}
-            {!pendingInitialError && failedPrintContainers.length > 0 && (
-              <div role="alert" className="rounded-2xl border border-destructive/30 bg-destructive/10 px-3.5 py-3 text-xs leading-5 text-destructive-ink space-y-1">
-                <p className="font-semibold">
-                  有 {failedPrintContainers.length} 个新条码标签打印失败（{failedPrintContainers.map(c => c.barcode).join('、')}）
-                </p>
-                <p>请检查标签打印机状态，并前往桌面端「条码打印查询」补打标签后再扫码确认。</p>
-              </div>
-            )}
-            {!pendingConfirmQuery.isLoading && !pendingInitialError && pendingConfirmTotal > 0 ? (
-              <>
-                {pendingRefetchError && (
-                  <div role="alert" className="rounded-2xl border border-destructive/35 bg-destructive/10 px-3.5 py-3 flex items-center justify-between gap-3 text-xs text-destructive-ink">
-                    <span className="min-w-0">刷新失败，已保留当前 {pendingConfirmList.length} 个待确认新码</span>
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="outline"
-                      disabled={pendingConfirmQuery.isFetching && !pendingConfirmQuery.isFetchingNextPage}
-                      onClick={() => { void pendingConfirmQuery.refetch() }}
-                    >
-                      {pendingConfirmQuery.isFetching && !pendingConfirmQuery.isFetchingNextPage ? '刷新中…' : '重新刷新'}
-                    </Button>
-                  </div>
-                )}
-                <PdaNewBarcodeConfirmCard
-                  title="待扫码确认的拆合新条码"
-                  subtitle={canSplit ? '贴好标签后逐一扫码确认即可生效在库' : '当前仅具只读查看权限，如需确认生效请联系具备拆合权限的操作员'}
-                  printJobIds={pendingConfirmPrintJobIds}
-                  printLabel={pendingConfirmQuery.hasNextPage ? '打印已加载的未打新条码' : '打印全部未打新条码'}
-                  printScopeNote={
-                    pendingConfirmQuery.hasNextPage
-                      ? pendingAwaitingPrintTotal != null && pendingAwaitingPrintTotal > pendingConfirmPrintJobIds.length
-                        ? `仅打印已加载的 ${pendingConfirmPrintJobIds.length} 张，全仓待打共 ${pendingAwaitingPrintTotal} 张；如需继续批打请加载下一页`
-                        : `仅打印已加载页中的 ${pendingConfirmPrintJobIds.length} 张（已加载 ${pendingConfirmList.length} / 共 ${pendingConfirmTotal} 个待确认）`
-                      : undefined
-                  }
-                  confirm={pendingConfirm}
-                  readOnly={!canSplit}
-                />
-                {pendingNextPageError && (
-                  <div role="alert" className="rounded-2xl border border-destructive/35 bg-destructive/10 px-3.5 py-3 flex items-center justify-between gap-3 text-xs text-destructive-ink">
-                    <span className="min-w-0">下一页加载失败，已保留当前 {pendingConfirmList.length} 个待确认新码</span>
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="outline"
-                      disabled={pendingConfirmQuery.isFetchingNextPage}
-                      onClick={() => { void pendingConfirmQuery.fetchNextPage() }}
-                    >
-                      {pendingConfirmQuery.isFetchingNextPage ? '加载中…' : '重试下一页'}
-                    </Button>
-                  </div>
-                )}
-                {!pendingNextPageError && pendingConfirmQuery.hasNextPage && (
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="pda"
-                    className="w-full"
-                    disabled={pendingConfirmQuery.isFetchingNextPage}
-                    onClick={() => { void pendingConfirmQuery.fetchNextPage() }}
-                  >
-                    {pendingConfirmQuery.isFetchingNextPage
-                      ? '加载中…'
-                      : `加载更多（已显示 ${pendingConfirmList.length} / 共 ${pendingConfirmTotal}）`}
-                  </Button>
-                )}
-              </>
-            ) : !pendingConfirmQuery.isLoading && !pendingInitialError ? (
-              <p className="rounded-2xl border border-border bg-card px-4 py-8 text-center text-sm text-muted-foreground">
-                当前仓库没有待扫码确认的新条码。
-              </p>
-            ) : null}
-          </div>
-          {canSplit && !pendingInitialError && pendingConfirmTotal > 0 && (
-            <PdaNewBarcodeConfirmBottomBar
-              confirm={pendingConfirm}
-              onDismiss={() => setSelected(null)}
-              dismissLabel="完成并返回"
-            />
-          )}
-        </div>
+        <PdaPendingConfirmPanel pending={pending} active={selected === 'confirm'} canSplit={canSplit} onBack={() => setSelected(null)} />
       </KeepAliveSection>
 
       {!isWholeCase && (

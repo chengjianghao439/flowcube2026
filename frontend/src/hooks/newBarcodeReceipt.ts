@@ -1,10 +1,7 @@
 import type { ConfirmSplitBarcodeResult } from '@/api/inventory'
 import { hasQuantityPrecision } from '@/lib/qtyStep'
 import type { NewBarcodeConfirmItem } from './useNewBarcodeConfirm'
-
-export function labelCode(code: string): string {
-  return code.trim().replace(/[a-z]/g, ch => ch.toUpperCase())
-}
+import { labelCode } from '@/lib/labelCode'
 
 function positiveId(id: number | null): id is number {
   return id !== null && Number.isSafeInteger(id) && id > 0

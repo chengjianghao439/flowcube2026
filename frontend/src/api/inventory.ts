@@ -1,6 +1,7 @@
 import type { AxiosRequestConfig } from 'axios'
 import type { ProcurementSupply } from './procurement-supply'
 import { payloadClient as apiClient } from './client'
+import { pendingPage } from './pendingLabelPages'
 import { inventoryLogQuantity } from '@/lib/inventoryLogQuantity'
 import { withRequestKeyHeaders } from '@/lib/requestKey'
 import type { PaginatedData, QueryParams } from '@/types'
@@ -472,6 +473,8 @@ export interface PendingConfirmContainerPage {
   list: PendingConfirmContainer[]
   total: number
   awaitingPrintTotal?: number
+  revision?: string
+  legacyLimited?: boolean
   page: number
   pageSize: number
 }
@@ -489,20 +492,18 @@ export const getPendingConfirmContainersPagedApi = async (
   config?: AxiosRequestConfig,
 ): Promise<PendingConfirmContainerPage> => {
   const page = params?.page ?? 1
-  const pageSize = params?.pageSize ?? 100
+  const pageSize = Math.min(params?.pageSize ?? 100, 200)
   const res = await apiClient.get<PendingConfirmContainerPage | PendingConfirmContainer[]>(
     '/inventory/containers/pending-confirm',
     {
       ...config,
-      params: { page, pageSize },
+      headers: { ...config?.headers, 'X-Client': 'pda' },
+      params: { page, pageSize, includeRevision: 1 },
       listMode: 'paged',
       skipGlobalError: true,
     },
   )
-  if (Array.isArray(res)) {
-    return { list: res, total: res.length, page: 1, pageSize: res.length || pageSize }
-  }
-  return res ?? { list: [], total: 0, page, pageSize }
+  return pendingPage(res, page, pageSize, config?._pdaWarehouseId)
 }
 
 /** 扫码确认拆合/还原生成的新条码（待确认 → 正式生效在库，仅限 PDA） */

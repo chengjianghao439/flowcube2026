@@ -2,7 +2,8 @@ import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { confirmSplitBarcodeApi } from '@/api/inventory'
 import type { PdaScanOutcome } from '@/components/pda/PdaScanner'
-import { labelCode, matchesNewBarcodeReceipt } from './newBarcodeReceipt'
+import { labelCode } from '@/lib/labelCode'
+import { matchesNewBarcodeReceipt } from './newBarcodeReceipt'
 import { plasticReadContext, plasticRequestConfig, plasticWarehouseId, usePlasticReadContext } from './usePdaPlasticReadGuard'
 import { qty as formatQty } from '@/lib/format'
 import { formatPdaActionError } from '@/utils/displayFormatters'
@@ -63,7 +64,6 @@ export function useNewBarcodeConfirm({
   const visible = useRef<typeof view | null>(null)
   const submitting = useRef<typeof view | null>(null)
   const confirmed = useRef(new Set<string>())
-  const added = useRef(new Set<string>())
   const [confirmedSet, setConfirmedSet] = useState<Set<string>>(() => new Set())
   const [sessionConfirmedCount, setSessionConfirmedCount] = useState(0)
   const [busy, setBusy] = useState(false)
@@ -82,7 +82,6 @@ export function useNewBarcodeConfirm({
   const globalActive = !restrictToLoadedItems && active
   useLayoutEffect(() => {
     confirmed.current = new Set()
-    added.current = new Set()
     setConfirmedSet(confirmed.current)
     setSessionConfirmedCount(0)
     setNotice(null)
@@ -133,7 +132,7 @@ export function useNewBarcodeConfirm({
       return 'rejected'
     }
 
-    if (confirmed.current.has(upper) || added.current.has(upper)) {
+    if (confirmed.current.has(upper)) {
       setNotice({
         tone: 'warn',
         text: `条码 ${code} 此前已确认，本次未新增，请扫下一个待确认新条码`,
@@ -170,8 +169,7 @@ export function useNewBarcodeConfirm({
       confirmed.current = next
       setConfirmedSet(next)
       if (!res.alreadyConfirmed) {
-        added.current.add(upper)
-        setSessionConfirmedCount(added.current.size)
+        setSessionConfirmedCount(count => count + 1)
       }
       onConfirmedItem?.(res.barcode)
       const doneNow = restrictToLoadedItems && effectiveTotal > 0 && items.length >= effectiveTotal
