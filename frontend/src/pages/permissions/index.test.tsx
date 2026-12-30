@@ -10,10 +10,10 @@ const fixtures = vi.hoisted(() => ({
   save: vi.fn(),
   roleCode: 'warehouse',
 }))
-vi.mock('@/hooks/usePermission', () => ({ usePermission: () => ({ can: () => true }) }))
+vi.mock('@/hooks/usePermission', () => ({ usePermission: () => ({ can: () => true, roleId: 1 }) }))
 vi.mock('@/hooks/usePermissions', () => ({
   useRoles: () => ({ data: [{ id: 2, code: fixtures.roleCode, name: '合成仓管角色', is_system: 0 }] }),
-  useRolePermissions: () => fixtures.query,
+  useRolePermissions: () => ({ ...fixtures.query, reviewVersion: fixtures.query.data ? '1'.repeat(64) : undefined }),
   useSaveRolePermissions: () => ({ mutate: fixtures.save }),
   useCreateRole: () => ({}), useDeleteRole: () => ({}), useDuplicateRole: () => ({}),
 }))

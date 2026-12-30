@@ -12,7 +12,7 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '@/components/ui/dialog'
 import { usePermission } from '@/hooks/usePermission'
-import { useAuthStore } from '@/store/authStore'
+import { useOperatorReadScope } from '@/hooks/useOperatorReadScope'
 import { EditModeBadge, UnsavedBadge } from '@/components/shared/EditModeBadge'
 import { useDirtyGuardStore } from '@/store/dirtyGuardStore'
 import {
@@ -24,7 +24,15 @@ import { resolveXiaomanCapabilities } from '@/lib/xiaomanPermissions'
 import { allowsWarehouseDuty, REVIEWER_ROLE } from '@/lib/warehouseDuties'
 import { visibleRoles } from '@/lib/visibleRoles'
 
-const groupedPermissions = new Set<string>(PERMISSION_GROUPS.flatMap(group => group.items.map(item => item.code)))
+const permissionNames = new Map<string, string>(PERMISSION_GROUPS.flatMap(group => group.items.map(item => [item.code, item.label] as const)))
+
+function changes(from: Set<string>, to: Set<string>) {
+  const diff = (left: Set<string>, right: Set<string>) => Array.from(left)
+    .filter(code => !right.has(code)).map(code => permissionNames.get(code) ?? code).join('、')
+  const added = diff(to, from)
+  const removed = diff(from, to)
+  return [added && `新增 ${added}`, removed && `移除 ${removed}`].filter(Boolean).join('。') || '无可见变化'
+}
 
 /** 复制角色弹窗：输入新角色编码/名称/备注，成功后角色列表自动刷新 */
 function DuplicateRoleDialog({ role, onClose }: { role: Role | null; onClose: () => void }) {
@@ -52,7 +60,7 @@ function DuplicateRoleDialog({ role, onClose }: { role: Role | null; onClose: ()
           onClose()
         },
         onError: (e: unknown) =>
-          toast.error((e as { response?: { data?: { message?: string } } })?.response?.data?.message ?? '复制失败'),
+          toast.error((e as Error).message || '复制失败'),
       },
     )
   }
@@ -142,40 +150,56 @@ function CreateRoleDialog({ open, onClose }: { open: boolean; onClose: () => voi
 }
 
 export default function PermissionsPage() {
+  const scope = useOperatorReadScope()
   const { can } = usePermission()
-  const user = useAuthStore(s => s.user)
-  const isSuperAdmin = can(PERMISSIONS.ROLE_ASSIGN) && (user == null || Number(user.roleId) === 1)
+  return can(PERMISSIONS.ROLE_VIEW) ? <RoleEditor key={scope.key} /> : <EmptyState title="暂无角色查看权限" />
+}
+
+function RoleEditor() {
+  const { can, roleId } = usePermission()
+  const isSuperAdmin = can(PERMISSIONS.ROLE_ASSIGN) && roleId === 1
   const [selectedRole, setSelectedRole] = useState<number>(2)
   const [dupTarget, setDupTarget] = useState<Role | null>(null)
   const [createOpen, setCreateOpen] = useState(false)
   const [delTarget, setDelTarget] = useState<Role | null>(null)
-  const [perms, setPerms] = useState<Set<string>>(new Set())
+  const [draft, setPerms] = useState<Set<string>>(new Set())
   const [permSearch, setPermSearch] = useState('')
   /** 默认态=只读查看权限；点「编辑」才可勾选，保存成功后自动回到默认态 */
   const [editing, setEditing] = useState(false)
-  /** 最新勾选（保存回执判断用）：与提交内容一致才回到默认态 */
-  const permsRef = useRef(perms)
-  permsRef.current = perms
+  const sending = useRef(false)
 
-  const { data: roles, isError: rolesFailed, error: rolesError, refetch: refetchRoles } = useRoles()
-  const { data: rolePerms, isLoading, isError, error, refetch } = useRolePermissions(selectedRole)
+  const { data: roles, isLoading: rolesLoading, isError: rolesFailed, error: rolesError, refetch: refetchRoles } = useRoles()
+  const roleList = visibleRoles(roles ?? [])
+  const currentRole = roleList.find(r => r.id === selectedRole)
+  const {
+    data: rolePerms, reviewVersion, isLoading, isFetching, isPaused, isError, error, refetch,
+  } = useRolePermissions(currentRole ? selectedRole : 0)
   const { mutate: deleteRole, isPending: deletePending = false } = useDeleteRole()
 
   /** 当前角色的权限基线：用于「是否改过」判断与「取消编辑」回滚 */
   const [editBaseline, setEditBaseline] = useState<Set<string>>(() => new Set())
-  const changedElsewhere = editing && Array.isArray(rolePerms) && (rolePerms.length !== editBaseline.size || rolePerms.some(code => !editBaseline.has(code)))
-  const ready = !changedElsewhere && isSuperAdmin && !rolesFailed && !!roles?.some(r => r.id === selectedRole && r.code !== 'admin')
-    && !isLoading && !isError && Array.isArray(rolePerms)
+  const [editVersion, setEditVersion] = useState<string>()
+  const [saveError, setSaveError] = useState<{ message: string; submitted: string[] }>()
+  const changedElsewhere = editing && Array.isArray(rolePerms) && (
+    (!!editVersion && reviewVersion !== editVersion)
+    || rolePerms.length !== editBaseline.size || rolePerms.some(code => !editBaseline.has(code))
+  )
+  const ready = !changedElsewhere && isSuperAdmin && !rolesFailed && !!currentRole && selectedRole !== 1 && currentRole.code !== 'admin'
+    && !isLoading && !isError && !isPaused && Array.isArray(rolePerms) && !!reviewVersion
   const roleAtSave = useRef(selectedRole)
   roleAtSave.current = selectedRole
-  const baseline = useMemo(() => new Set(rolePerms ?? []), [rolePerms])
+  const baseline = useMemo(() => selectedRole === 1
+    ? new Set([...permissionNames.keys(), ...(rolePerms ?? [])])
+    : new Set(rolePerms ?? []), [rolePerms, selectedRole])
+  const matchesSubmission = !isError && saveError?.submitted.length === baseline.size && saveError.submitted.every(code => baseline.has(code))
 
-  useEffect(() => { if (!editing && rolePerms) setPerms(new Set(rolePerms)) }, [editing, rolePerms])
+  // 只读时直接取当前角色数据。切换时不将上一角色的勾选绘制到新角色。
+  const perms = editing ? draft : baseline
+  const permsRef = useRef(perms)
+  permsRef.current = perms
 
   const save = useSaveRolePermissions()
 
-  const roleList = visibleRoles(roles ?? [])
-  const currentRole = roleList.find(r => r.id === selectedRole)
   const assignable = (code: string) => selectedRole === 1 || allowsWarehouseDuty(currentRole?.code, code)
   const toggle = (code: string) => {
     if (!ready || !editing || !assignable(code)) return
@@ -196,7 +220,7 @@ export default function PermissionsPage() {
   }
 
   const normalizedPermQuery = permSearch.trim().toLowerCase()
-  const retainedPermissions = Array.from(perms).filter(code => !groupedPermissions.has(code) && code.toLowerCase().includes(normalizedPermQuery))
+  const retainedPermissions = Array.from(perms).filter(code => !permissionNames.has(code) && code.toLowerCase().includes(normalizedPermQuery))
   const filteredGroups = useMemo(() => {
     if (!normalizedPermQuery) {
       if (editing) return PERMISSION_GROUPS
@@ -214,17 +238,24 @@ export default function PermissionsPage() {
   }, [editing, normalizedPermQuery, perms])
 
   const isDirty = editing && (
-    perms.size !== baseline.size || Array.from(perms).some(c => !baseline.has(c))
+    perms.size !== editBaseline.size || Array.from(perms).some(c => !editBaseline.has(c))
   )
 
   /** 进入编辑态：以基线为起点，避免残留上次未保存的勾选 */
-  const startEdit = () => { if (!ready) return; setEditBaseline(baseline); setPerms(new Set(baseline)); setEditing(true) }
+  const startEdit = () => {
+    if (!ready || isFetching) return
+    setSaveError(undefined)
+    setEditBaseline(baseline)
+    setEditVersion(reviewVersion)
+    setPerms(new Set(baseline))
+    setEditing(true)
+  }
   /** 取消编辑：丢弃改动回到默认（只读）态 */
-  const cancelEdit = () => { setPerms(new Set(baseline)); setEditing(false) }
+  const cancelEdit = () => { if (!sending.current) setEditing(false) }
 
   /** 切换角色：编辑态有未保存改动时先确认，避免静默丢失 */
   function selectRole(id: number) {
-    if (id === selectedRole) return
+    if (id === selectedRole || sending.current || save.isPending) return
     if (editing && isDirty) {
       useDirtyGuardStore.getState().showConfirm('切换角色将丢弃当前未保存的权限修改，确定切换吗？', () => {
         setEditing(false)
@@ -237,11 +268,21 @@ export default function PermissionsPage() {
   }
 
   const handleSave = () => {
-    if (!editing || !ready || save.isPending) return
-    save.mutate({ roleId: selectedRole, permissions: Array.from(perms) }, {
-      onSuccess: (_result, submitted) => {
+    if (!editing || !ready || isFetching || !reviewVersion || sending.current || save.isPending) return
+    sending.current = true
+    setSaveError(undefined)
+    save.mutate({ roleId: selectedRole, permissions: Array.from(perms), reviewVersion }, {
+      onError: (e, submitted) => {
+        sending.current = false
+        if (roleAtSave.current === selectedRole) {
+          setSaveError({ message: e.message || '未收到保存结果，请重新核对权限', submitted: submitted.permissions })
+        }
+      },
+      onSuccess: (latestRead, submitted) => {
+        sending.current = false
         if (roleAtSave.current === submitted.roleId) {
           setEditBaseline(new Set(submitted.permissions))
+          setEditVersion(latestRead?.reviewVersion)
           const latest = permsRef.current
           if (latest.size === submitted.permissions.length && submitted.permissions.every(code => latest.has(code))) setEditing(false)
         }
@@ -257,8 +298,8 @@ export default function PermissionsPage() {
     }
   }, [roleList, selectedRole])
   const xiaomanPreview = useMemo(
-    () => resolveXiaomanCapabilities(perms, { isSuperAdmin: currentRole?.code === 'admin' }),
-    [perms, currentRole?.code],
+    () => resolveXiaomanCapabilities(perms, { isSuperAdmin: selectedRole === 1 }),
+    [perms, selectedRole],
   )
   const enabledXiaomanCount = xiaomanPreview.items.filter(item => item.enabled).length
 
@@ -272,19 +313,27 @@ export default function PermissionsPage() {
           editing ? (
             <>
               <Button variant="outline" onClick={cancelEdit} disabled={save.isPending}>取消编辑</Button>
-              <Button onClick={handleSave} disabled={!ready || save.isPending}>{save.isPending ? '保存中…' : '保存修改'}</Button>
+              <Button onClick={handleSave} disabled={!ready || isFetching || save.isPending}>{save.isPending ? '保存中…' : '保存修改'}</Button>
             </>
           ) : (
-            <Button variant="outline" onClick={startEdit} disabled={!ready}>编辑</Button>
+            <Button variant="outline" onClick={startEdit} disabled={!ready || isFetching}>编辑</Button>
           )
         ) : null}
       />
 
-      {changedElsewhere && (
-        <p role="alert" className="rounded-lg border border-warning/30 bg-warning/10 px-4 py-3 text-sm text-warning-ink">
-          角色权限已更新，请取消编辑后重新核对。
-        </p>
-      )}
+      {changedElsewhere ? (
+        <div role="alert" className="space-y-1 break-words rounded-lg border border-warning/30 bg-warning/10 px-4 py-3 text-sm text-warning-ink">
+          <p className="font-medium">{matchesSubmission
+            ? '最新权限与本次提交一致，无需重复保存。可取消编辑查看最新权限。'
+            : '角色权限已更新。请先核对差异，取消编辑后按最新权限重新勾选。'}</p>
+          <p>最新权限与原授权相比，{changes(editBaseline, baseline)}。</p>
+          <p>我的草稿与原授权相比，{changes(editBaseline, perms)}。</p>
+        </div>
+      ) : editing && saveError ? (
+        <p role="alert" className="text-sm text-destructive">{saveError.message}</p>
+      ) : isSuperAdmin && Array.isArray(rolePerms) && !reviewVersion && !isError ? (
+        <p role="status" className="text-sm text-muted-foreground">服务端未提供原权限版本，仅可查看。请更新服务端后重新打开。</p>
+      ) : null}
       <div className="grid items-start gap-4 lg:grid-cols-[240px_minmax(0,1fr)]">
         {/* 左栏：角色列表（选中高亮，hover 显示复制/删除） */}
         <aside className="w-full shrink-0 rounded-lg border bg-card p-3 lg:sticky lg:top-4">
@@ -311,6 +360,7 @@ export default function PermissionsPage() {
                   >
                     <button
                       type="button"
+                      disabled={save.isPending}
                       onClick={() => selectRole(r.id)}
                       aria-pressed={active}
                       className="min-w-0 flex-1 rounded-md whitespace-normal [overflow-wrap:anywhere] px-3 py-2 text-left text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
@@ -348,7 +398,11 @@ export default function PermissionsPage() {
 
         {/* 右栏：权限配置 */}
         <section className="min-w-0 flex-1 space-y-4">
-          {isError ? (
+          {rolesFailed ? null : rolesLoading || (!currentRole && roleList.length > 0) ? (
+            <p role="status" className="text-sm text-muted-foreground">正在读取角色…</p>
+          ) : !currentRole ? (
+            <EmptyState title="没有可查看的角色" />
+          ) : isError ? (
             <QueryErrorState error={error} onRetry={refetch} />
           ) : isLoading ? (
             <div className="space-y-3 py-2">
@@ -388,7 +442,7 @@ export default function PermissionsPage() {
                   )}
                 </div>
                 <span className="text-xs text-muted-foreground tabular-nums">
-                  已授予 {perms.size} 项权限
+                  {selectedRole === 1 ? '系统管理员拥有全部权限' : `已授予 ${perms.size} 项权限`}
                 </span>
               </div>
 
