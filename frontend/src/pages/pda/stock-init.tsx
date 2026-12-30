@@ -28,6 +28,7 @@ import { useNetworkStatus } from '@/hooks/useNetworkStatus'
 import { usePdaFeedback } from '@/hooks/usePdaFeedback'
 import { usePdaRole } from '@/hooks/usePdaRole'
 import { PERMISSIONS } from '@/lib/permission-codes'
+import { hasInitReviewVersion, sameInitReview } from '@/lib/stockInitReview'
 import { getLocationByCodeApi } from '@/api/locations'
 import { getContainerByBarcodeApi } from '@/api/inventory'
 import {
@@ -47,7 +48,7 @@ import { roundQuantity } from '@/lib/qtyStep'
 import { formatPdaActionError } from '@/utils/displayFormatters'
 import StockInitSaveReview from './StockInitSaveReview'
 import { confirmedInitScan, initBoxIssue, matchesInitLocation, useInitScanGuard } from './stockInitScan'
-import { stockInitItemProgress, stockInitProgress } from './stockInitProgress'
+import { captureInitReview, stockInitItemProgress, stockInitProgress } from './stockInitProgress'
 
 const MAX_TWO_DECIMAL_RE = /^\d+(\.\d{1,2})?$/
 
@@ -68,7 +69,8 @@ export default function PdaStockInitPage() {
   const canExecute = can(PERMISSIONS.STOCK_INIT_EXECUTE)
   const { flash, ok, err, warn } = usePdaFeedback()
 
-  const [selectedBatchId, setSelectedBatchId] = useState<number | null>(null)
+  const [selection, setSelection] = useState<ReturnType<typeof captureInitReview> | null>(null)
+  const reviewedVersion = selection?.version ?? ''
   const [activeItem, setActiveItem] = useState<StockInitItem | null>(null)
   const allowDecimal = activeItem?.allowDecimalQty !== false
   const [selectedLocation, setSelectedLocation] = useState<{ id: number; code: string } | null>(null)
@@ -99,7 +101,7 @@ export default function PdaStockInitPage() {
   const [verifyKey, setVerifyKey] = useState<string | null>(null)
   const [reloadReason, setReloadReason] = useState<string | null>(null)
   const actionRef = useRef(false)
-  const completeKeyRef = useRef<string | null>(null)
+  const pendingPosts = useRef(new Map<number, { version: string; key: string }>())
 
   const query = useQuery({
     queryKey: ['pda-stock-init-pending'],
@@ -111,12 +113,12 @@ export default function PdaStockInitPage() {
   })
 
   const batches = query.data ?? []
-  const batch: StockInitBatch | null = selectedBatchId != null
-    ? (batches.find(b => b.id === selectedBatchId) ?? null)
+  const batch: StockInitBatch | null = selection != null
+    ? (batches.find(b => b.id === selection.id) ?? null)
     : null
 
   // 当前编辑内容只绑定打开时的版本。轮询发现新记录时提示核对，不能把新版本套到旧输入上。
-  const canProcess = canExecute && !!batch && !batch.warehouseDeleted
+  const canProcess = canExecute && !!batch && !batch.warehouseDeleted && hasInitReviewVersion(batch)
   const editable = canProcess && (batch.status === 1 || batch.status === 2)
   const scanVisible = useInitScanGuard(editable ? activeItem : null)
   const latestItem = batch?.items.find(i => i.id === activeItem?.id)
@@ -414,23 +416,31 @@ export default function PdaStockInitPage() {
   }
 
   const progress = batch && !activeItem ? stockInitProgress(batch, canExecute) : null
-  const batchBlocked = busy || query.isError || !isOnline
+  const batchBlocked = busy || query.isError || query.isFetching || !isOnline
+  const reviewChanged = !!batch && progress?.ready && batch.reviewVersion !== reviewedVersion
+  const reviewVisible = (displayed: StockInitBatch) => {
+    const current = qc.getQueryData<StockInitBatch[]>(['pda-stock-init-pending'])?.find(b => b.id === displayed.id)
+    return sameInitReview(displayed, current) && stockInitProgress(current, canExecute).ready
+  }
   const handleBatchAction = async () => {
-    if (!canProcess || !progress?.ready || batchBlocked || actionRef.current) return
+    if (!canProcess || !progress?.ready || progress.notice || batchBlocked || actionRef.current || reviewChanged) return
+    if (!reviewVisible(batch)) return
     if (!editable && !progress.approved) return
     actionRef.current = true
     setBusy(true)
     try {
       if (progress.approved) {
-        completeKeyRef.current ??= createRequestKey(`stock_init.${batch.id}`)
-        await completeStockInitBatchApi(batch.id, completeKeyRef.current)
-        completeKeyRef.current = null
+        const pending = pendingPosts.current.get(batch.id)
+        const key = pending?.version === reviewedVersion ? pending.key : createRequestKey(`stock_init.${batch.id}`)
+        pendingPosts.current.set(batch.id, { key, version: reviewedVersion })
+        await completeStockInitBatchApi(batch.id, key, reviewedVersion)
+        pendingPosts.current.delete(batch.id)
         ok(`期初批次 ${batch.batchNo} 已按 ERP 确认结果执行落账`)
       } else {
-        await requestStockInitApprovalApi(batch.id)
+        await requestStockInitApprovalApi(batch.id, reviewedVersion)
         ok(`期初批次 ${batch.batchNo} 已提交 ERP 确认，审批通过后再执行落账`)
       }
-      setSelectedBatchId(null)
+      setSelection(null)
       setActiveItem(null)
       void qc.invalidateQueries({ queryKey: ['pda-todo-counts'] })
     } catch (e: unknown) {
@@ -867,7 +877,7 @@ export default function PdaStockInitPage() {
         <PdaHeader
           title={canProcess ? '期初核实' : '期初进度'}
           subtitle={batch.batchNo}
-          onBack={() => { if (!busy) { completeKeyRef.current = null; setSelectedBatchId(null) } }}
+          onBack={() => { if (!busy) setSelection(null) }}
           right={<PdaRefreshButton loading={query.isFetching} onRefresh={() => query.refetch()} />}
         />
         <PdaFlash flash={flash} />
@@ -888,6 +898,12 @@ export default function PdaStockInitPage() {
             )}
           </div>
           {query.isError && <PdaQueryError onRetry={() => { void query.refetch() }} />}
+          {!notice && reviewChanged && (editable || (canProcess && approved)) && (
+            <div role="alert" className="rounded-xl border border-warning/40 bg-warning/10 px-3.5 py-2.5 text-sm text-warning-ink">
+              <p className="font-semibold">核实内容或审批轮次已更新</p>
+              <p className="mt-1 text-xs">请核对本批明细，再{approved ? '落账' : '送审'}。</p>
+            </div>
+          )}
           {notice && (
             <div role="alert" className="flex items-start gap-2 rounded-2xl border border-warning/40 bg-warning/10 px-3.5 py-2.5 text-xs text-warning-ink">
               <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
@@ -903,6 +919,10 @@ export default function PdaStockInitPage() {
           {batch.items.map(it => {
             const { verified: done, pending: pendingLabels, drift: itemDrift } = stockInitItemProgress(it)
             const missingCount = it.scans.filter(s => s.entryType === 'missing').length
+            const prior = reviewChanged && !notice ? selection?.quantities.get(it.id) : null
+            const comparable = prior?.productId === it.productId && prior.unit === it.unit
+            const targetChanged = comparable && prior.target !== it.targetQty
+            const verifiedChanged = comparable && prior.verified != null && it.verifiedQty != null && prior.verified !== it.verifiedQty
             return (
               <button
                 key={it.id}
@@ -928,14 +948,34 @@ export default function PdaStockInitPage() {
                 </div>
                 <p className="text-sm font-medium text-foreground">{it.productName}</p>
                 <p className="text-xs text-muted-foreground tabular-nums">
-                  目标 {formatQty(it.targetQty)} {it.unit} · 原账面 {formatQty(it.bookQtySnapshot)} {it.unit}
-                  {it.verifiedQty != null ? ` · 实核 ${formatQty(it.verifiedQty)} ${it.unit}` : ''}
+                  <span className={targetChanged ? 'font-semibold text-warning-ink' : undefined}>
+                    目标 {targetChanged ? `${formatQty(prior.target)} → ` : ''}{formatQty(it.targetQty)} {it.unit}
+                  </span>
+                  {' · '}原账面 {formatQty(it.bookQtySnapshot)} {it.unit}
+                  {it.verifiedQty != null && !verifiedChanged ? ` · 实核 ${formatQty(it.verifiedQty)} ${it.unit}` : ''}
                 </p>
+                {verifiedChanged && (
+                  <p className="text-sm font-semibold tabular-nums text-warning-ink">
+                    实核 {formatQty(prior.verified)} → {formatQty(it.verifiedQty)} {it.unit}
+                  </p>
+                )}
               </button>
             )
           })}
+          {!notice && reviewChanged && (editable || (canProcess && approved)) && (
+            <Button
+              type="button"
+              size="pda"
+              variant="outline"
+              className="w-full"
+              disabled={batchBlocked}
+              onClick={() => { if (reviewVisible(batch)) setSelection(captureInitReview(batch)) }}
+            >
+              已核对最新明细
+            </Button>
+          )}
         </div>
-        {!notice && (editable || (canProcess && approved)) && (
+        {!notice && !reviewChanged && (editable || (canProcess && approved)) && (
           <PdaBottomBar>
             <Button
               type="button"
@@ -988,9 +1028,8 @@ export default function PdaStockInitPage() {
               time={b.createdAt}
               onClick={() => {
                 // 原批次可能由其他设备处理完成或由 ERP 取消，旧明细不能带入下一批。
-                completeKeyRef.current = null
                 setActiveItem(null)
-                setSelectedBatchId(b.id)
+                setSelection(captureInitReview(b))
               }}
             />
           )

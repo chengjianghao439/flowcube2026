@@ -7,20 +7,20 @@ import { PERMISSIONS } from '@/lib/permission-codes'
 import { StockInitApprovalDialog } from './StockInitApprovalDialog'
 
 const f = vi.hoisted(() => ({
-  roles: new Set<string>(), list: vi.fn(), cancel: vi.fn(), approve: vi.fn(), error: vi.fn(), success: vi.fn(),
+  roles: new Set<string>(), list: vi.fn(), cancel: vi.fn(), approve: vi.fn(), reject: vi.fn(), revoke: vi.fn(), error: vi.fn(), success: vi.fn(),
 }))
 vi.mock('@/hooks/usePermission', () => ({ usePermission: () => ({ can: (code: string) => f.roles.has(code) }) }))
 vi.mock('@/api/stock-init', () => ({
   getErpStockInitBatchesApi: f.list,
   cancelStockInitBatchApi: f.cancel,
   approveStockInitBatchApi: f.approve,
-  rejectStockInitBatchApi: vi.fn(),
-  revokeStockInitApprovalApi: vi.fn(),
+  rejectStockInitBatchApi: f.reject,
+  revokeStockInitApprovalApi: f.revoke,
 }))
 vi.mock('@/lib/toast', () => ({ toast: { error: f.error, success: f.success } }))
 let root: Root, cache: QueryClient, host: HTMLDivElement
 const batch = (status = 5, deleted = true) => ({
-  id: 27, batchNo: 'INIT-27', status, statusName: '待核对', warehouseName: '一仓', warehouseDeleted: deleted, items: [],
+  id: 27, warehouseId: 9, reviewVersion: 'a'.repeat(64), batchNo: 'INIT-27', status, statusName: '待核对', warehouseName: '一仓', warehouseDeleted: deleted, items: [],
 })
 const settle = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
 const render = async (open = true) => {
@@ -70,7 +70,7 @@ test.each([1, 2, 5, 6])('已删仓未结束批次 %i 仅可保留或明确同批
   f.list.mockResolvedValue([])
   await click('确认取消批次')
   await vi.waitFor(() => expect(document.body.textContent).not.toContain('INIT-27'))
-  expect(f.cancel).toHaveBeenCalledExactlyOnceWith(27)
+  expect(f.cancel).toHaveBeenCalledExactlyOnceWith(27, 'a'.repeat(64))
   expect(f.approve).not.toHaveBeenCalled()
 })
 
@@ -147,6 +147,7 @@ test('审批时收到新的库存变化，刷新批次后保留驳回入口并�
   await vi.waitFor(() => expect(button('确认通过')?.disabled).toBe(true))
   expect(button('驳回重核')?.disabled).toBe(false)
   expect(f.approve).toHaveBeenCalledTimes(1)
+  expect(f.approve).toHaveBeenCalledWith(27, 'a'.repeat(64))
   expect(f.success).not.toHaveBeenCalled()
   f.roles.clear()
   await render()
@@ -172,4 +173,83 @@ test.each([5, 6])('期初状态 %i 历史核实依据损坏也能明确退回，
     await click('撤回批准并退回重核')
     expect(document.querySelector('input')?.value).toContain('核实依据不完整')
   }
+})
+
+async function enterReason(value: string) {
+  const field = document.querySelector('input')!
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(field, value)
+    field.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+}
+
+test.each([
+  [5, '驳回重核', '提交驳回'],
+  [6, '撤回批准并退回重核', '确认撤回并退回重核'],
+] as const)('相同编号不同轮次不沿用旧理由，重新办理 %i 时使用新版本', async (status, start, submit) => {
+  await show(status, false)
+  await click(start)
+  await enterReason('上次重核')
+  if (status === 5) expect(button('确认通过')?.disabled).toBe(true)
+  const next = { ...batch(status, false), reviewVersion: 'b'.repeat(64) }
+  f.list.mockResolvedValue([next])
+  await act(async () => { cache.setQueryData(['erp-stock-init-batches'], [next]) })
+  await vi.waitFor(() => expect(button(submit)).toBeUndefined())
+  expect(document.querySelector('input')).toBeNull()
+  await click(start)
+  expect(document.querySelector('input')!.value).not.toBe('上次重核')
+  await enterReason('重新核对标签')
+  const action = button(submit)!
+  await act(async () => { action.click(); action.click() })
+  expect(status === 5 ? f.reject : f.revoke).toHaveBeenCalledExactlyOnceWith(27, '重新核对标签', next.reviewVersion)
+  expect(f.approve).not.toHaveBeenCalled()
+})
+
+test('关窗再开、权限变化、换轮次都清除退回或取消的二次确认', async () => {
+  await show(5, false)
+  await click('驳回重核')
+  await enterReason('上次重核')
+  await render(false)
+  await render(true)
+  await vi.waitFor(() => expect(button('驳回重核')?.disabled).toBe(false))
+  expect(document.querySelector('input')).toBeNull()
+  await click('驳回重核')
+  f.roles.clear()
+  await render()
+  f.roles.add(PERMISSIONS.STOCK_INIT_APPROVE)
+  await render()
+  expect(button('提交驳回')).toBeUndefined()
+  await act(async () => { cache.setQueryData(['erp-stock-init-batches'], [batch(5)]) })
+  await vi.waitFor(() => expect(button('取消批次')).toBeDefined())
+  await click('取消批次')
+  await act(async () => { cache.setQueryData(['erp-stock-init-batches'], [{ ...batch(5), reviewVersion: 'b'.repeat(64) }]) })
+  await vi.waitFor(() => expect(button('确认取消批次')).toBeUndefined())
+  expect(f.cancel).not.toHaveBeenCalled()
+})
+
+test('审批列表缺版本不能操作，刷新取得版本后才能批准，连点只发一次', async () => {
+  f.list.mockResolvedValue([{ ...batch(5, false), reviewVersion: '' }])
+  await render()
+  await vi.waitFor(() => expect(document.body.textContent).toContain('缺少审批版本'))
+  expect(button('确认通过')?.disabled).toBe(true)
+  expect(button('驳回重核')?.disabled).toBe(true)
+  f.list.mockResolvedValue([batch(5, false)])
+  await click('刷新批次')
+  await vi.waitFor(() => expect(button('确认通过')?.disabled).toBe(false))
+  const approve = button('确认通过')!
+  await act(async () => { approve.click(); approve.click() })
+  expect(f.approve).toHaveBeenCalledExactlyOnceWith(27, 'a'.repeat(64))
+})
+
+test('驳回遇到并发冲突后重新读列表，不能自动提交旧理由', async () => {
+  await show(5, false)
+  await click('驳回重核')
+  await enterReason('复核')
+  f.reject.mockRejectedValueOnce(new Error('期初核实内容已更新'))
+  f.list.mockResolvedValueOnce([batch(2, false)])
+  await click('提交驳回')
+  await vi.waitFor(() => expect(f.list).toHaveBeenCalledTimes(2))
+  expect(button('提交驳回')).toBeUndefined()
+  expect(f.reject).toHaveBeenCalledTimes(1)
+  expect(f.success).not.toHaveBeenCalled()
 })

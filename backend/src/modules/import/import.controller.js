@@ -150,12 +150,17 @@ async function getInitBatch(req, res, next) {
   catch (error) { next(error) }
 }
 async function cancelInitBatch(req, res, next) {
-  try { await stockInitService.cancelInitBatch(+req.params.id, req.user?.warehouseIds ?? null); return successResponse(res, null, '已取消') }
-  catch (error) { next(error) }
+  try {
+    await stockInitService.cancelInitBatch(+req.params.id, req.user?.warehouseIds ?? null, {
+      expectedReviewVersion: req.body?.expectedReviewVersion,
+    })
+    return successResponse(res, null, '已取消')
+  } catch (error) { next(error) }
 }
 async function requestInitBatchApproval(req, res, next) {
   try {
     const data = await stockInitService.requestInitBatchApproval(+req.params.id, getOperatorFromRequest(req), {
+      expectedReviewVersion: req.body?.expectedReviewVersion,
       scopeWarehouseIds: req.user?.warehouseIds ?? null,
       pdaWarehouseId: req.pda?.warehouseId ?? null,
     })
@@ -165,6 +170,7 @@ async function requestInitBatchApproval(req, res, next) {
 async function approveInitBatch(req, res, next) {
   try {
     const data = await stockInitService.approveInitBatch(+req.params.id, getOperatorFromRequest(req), {
+      expectedReviewVersion: req.body?.expectedReviewVersion,
       scopeWarehouseIds: req.user?.warehouseIds ?? null,
     })
     return successResponse(res, data, 'ERP 已确认通过，可由本仓 PDA 执行落账')
@@ -173,6 +179,7 @@ async function approveInitBatch(req, res, next) {
 async function rejectInitBatch(req, res, next) {
   try {
     const data = await stockInitService.rejectInitBatch(+req.params.id, { reason: req.body?.reason }, getOperatorFromRequest(req), {
+      expectedReviewVersion: req.body?.expectedReviewVersion,
       scopeWarehouseIds: req.user?.warehouseIds ?? null,
     })
     return successResponse(res, data, '已驳回重核')
@@ -181,6 +188,7 @@ async function rejectInitBatch(req, res, next) {
 async function revokeInitBatchApproval(req, res, next) {
   try {
     const data = await stockInitService.revokeInitBatchApproval(+req.params.id, { reason: req.body?.reason }, getOperatorFromRequest(req), {
+      expectedReviewVersion: req.body?.expectedReviewVersion,
       scopeWarehouseIds: req.user?.warehouseIds ?? null,
     })
     return successResponse(res, data, '已撤回批准并退回 PDA 重核')
@@ -210,6 +218,7 @@ async function completeInitBatch(req, res, next) {
   try {
     const data = await stockInitService.completeInitBatch(+req.params.id, getOperatorFromRequest(req), {
       requestKey: extractRequestKey(req),
+      expectedReviewVersion: req.body?.expectedReviewVersion,
       scopeWarehouseIds: req.user?.warehouseIds ?? null,
       pdaWarehouseId: req.pda?.warehouseId ?? null,
       deviceId: req.pda?.deviceId ?? null,

@@ -1,6 +1,7 @@
 'use strict'
 
 const { createHash } = require('node:crypto')
+const AppError = require('../../utils/AppError')
 const { parseSnapshot } = require('./stock-init-evidence')
 
 function initItemVersion(batch, item, scans, bookContainers) {
@@ -43,4 +44,31 @@ function initReviewVersions(batches, items, scans) {
   return versions
 }
 
-module.exports = { initItemVersion, initReviewVersions }
+// 单独给内容版本，不用客户端传入的状态代替锁内状态判断。
+function validReviewVersion(value) {
+  return typeof value === 'string' && /^[a-f0-9]{64}$/.test(value)
+}
+
+async function readInitReview(conn, batch, expectedReviewVersion) {
+  if (!validReviewVersion(expectedReviewVersion)) {
+    throw new AppError('缺少有效的期初审批版本，请更新客户端并重新打开批次', 409, 'STOCK_INIT_REVIEW_REQUIRED')
+  }
+  const [items] = await conn.query('SELECT * FROM stock_init_items WHERE batch_id = ? ORDER BY id ASC FOR UPDATE', [batch.id])
+  const [scans] = await conn.query('SELECT * FROM stock_init_scans WHERE batch_id = ? ORDER BY id ASC FOR UPDATE', [batch.id])
+  const current = initReviewVersions([batch], items, scans).get(Number(batch.id))
+  if (current !== expectedReviewVersion) {
+    throw new AppError('期初核实内容或审批轮次已更新，请重新核对后再操作', 409, 'STOCK_INIT_REVIEW_CHANGED')
+  }
+  return { items, scans }
+}
+
+function initPostingIntent(batchId, version) {
+  return {
+    body: { reviewVersion: validReviewVersion(version) ? version : null },
+    // 旧成功回执没有摘要，只允许原来的无版本请求回查已完成的同批结果。
+    matchesLegacy: (_conn, row) => version === undefined && Number(row.responseData?.id) === Number(batchId)
+      && Number(row.responseData?.status) === 3,
+  }
+}
+
+module.exports = { initItemVersion, initReviewVersions, readInitReview, initPostingIntent }

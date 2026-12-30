@@ -188,6 +188,10 @@ const warehouseScope = require('../backend/src/utils/warehouseScope')
 function initFixture(status, { deleted = true, replay = false, round = 0 } = {}) {
   const events = []
   const receipt = { batchId: 21, applied: true }
+  const batch = { id: 21, warehouse_id: 8, status, approval_round: round }
+  const items = [{ id: 12, batch_id: 21, product_id: 11, status: 2, verified_qty: 0, zero_confirmed: 1, verified_snapshot_json: '[]' }]
+  const { initReviewVersions } = require('../backend/src/modules/import/stock-init-versions')
+  const review = { ...context, expectedReviewVersion: initReviewVersions([batch], items, []).get(21) }
   const conn = {
     beginTransaction: async () => events.push('begin'),
     commit: async () => events.push('commit'),
@@ -206,8 +210,10 @@ function initFixture(status, { deleted = true, replay = false, round = 0 } = {})
         assert.deepEqual([...params], [21])
         return [[]]
       }
-      if (!deleted && sql.startsWith('SELECT * FROM stock_init_items')) {
-        return [[{ id: 12, product_id: 11, status: 2, verified_qty: 0, zero_confirmed: 1, verified_snapshot_json: '[]' }]]
+      if (sql.startsWith('SELECT * FROM stock_init_items') || sql.startsWith('SELECT * FROM stock_init_scans')) {
+        assert.match(sql, /WHERE batch_id = \? ORDER BY id ASC FOR UPDATE$/)
+        assert.deepEqual([...params], [21])
+        return sql.includes('stock_init_items') ? [items] : [[]]
       }
       if (!deleted && /FROM (stock_init_scans|inventory_containers)/.test(sql)) return [[]]
       assert.fail(sql)
@@ -223,7 +229,7 @@ function initFixture(status, { deleted = true, replay = false, round = 0 } = {})
         assert.equal(table, 'stock_init_batches')
         assert.equal(id, 21)
         events.push('lock')
-        return { id, warehouse_id: 8, status, approval_round: round }
+        return batch
       },
       async compareAndSetStatus(c, { toStatus }) {
         assert.equal(c, conn)
@@ -238,7 +244,7 @@ function initFixture(status, { deleted = true, replay = false, round = 0 } = {})
       },
     },
   })
-  return { init, events, receipt }
+  return { init, events, receipt, review }
 }
 
 const verify = (s, ctx = context) => s.verifyInitItem(21, 12, {}, operator, ctx)
@@ -246,10 +252,10 @@ const complete = s => s.completeInitBatch(21, operator, context)
 for (const [action, status, attempt, nextStatus] of [
   ['PDA 核实', 1, verify],
   ['PDA 复扫', 2, s => s.confirmInitScanBarcode(21, 14, { barcode: 'BOX' }, context)],
-  ['PDA 送审', 2, s => s.requestInitBatchApproval(21, operator, context), 5],
-  ['ERP 通过', 5, s => s.approveInitBatch(21, operator, context), 6],
-  ['ERP 驳回', 5, s => s.rejectInitBatch(21, { reason: '重核' }, operator, context), 2],
-  ['ERP 撤回', 6, s => s.revokeInitBatchApproval(21, {}, operator, context), 2],
+  ['PDA 送审', 2, (s, opts = context) => s.requestInitBatchApproval(21, operator, opts), 5],
+  ['ERP 通过', 5, (s, opts = context) => s.approveInitBatch(21, operator, opts), 6],
+  ['ERP 驳回', 5, (s, opts = context) => s.rejectInitBatch(21, { reason: '重核' }, operator, opts), 2],
+  ['ERP 撤回', 6, (s, opts = context) => s.revokeInitBatchApproval(21, {}, operator, opts), 2],
   ['PDA 落账', 6, complete],
 ]) {
   test('已删仓期初批次禁止新操作并回滚 · ' + action, async () => {
@@ -259,7 +265,7 @@ for (const [action, status, attempt, nextStatus] of [
     assert.deepEqual(events, ['begin', 'lock', ...(keyed ? ['receipt'] : []), 'warehouse', 'rollback', 'release'])
     if (nextStatus) {
       const inactive = initFixture(status, { deleted: false })
-      assert.equal((await attempt(inactive.init)).status, nextStatus)
+      assert.equal((await attempt(inactive.init, inactive.review)).status, nextStatus)
       assert.deepEqual(inactive.events, ['begin', 'lock', 'warehouse', 'status-' + nextStatus, 'commit', 'release'])
     }
   })
@@ -278,8 +284,8 @@ test('存量批次的停用仓仍可核实，已删仓保留旧核实与落账�
   await assert.rejects(complete(done.init), e => e.code === 'STOCK_INIT_APPROVAL_REQUIRED')
   assert.deepEqual(done.events, ['begin', 'lock', 'receipt', 'rollback', 'release'])
   for (const status of [1, 2, 5, 6]) {
-    const { init, events } = initFixture(status)
-    await init.cancelInitBatch(21, [8])
+    const { init, events, review } = initFixture(status)
+    await init.cancelInitBatch(21, [8], review)
     assert.deepEqual(events, ['begin', 'lock', 'status-4', 'commit', 'release'])
   }
 })

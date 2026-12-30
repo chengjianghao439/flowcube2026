@@ -1,10 +1,12 @@
 'use strict'
 
 const assert = require('node:assert/strict')
+const { reviewBody } = require('./stockInitReview')
 
 // 只改隔离库的一条合成明细，随后用原始实盘值继续送审、批准、落账与原键重试。
 function stockInitEvidence(ctx, token, batchId, itemId, scanId, requestKey) {
   const { pool, http, pdaHeaders } = ctx
+  const review = () => reviewBody(http, token, batchId)
   async function unchanged(status) {
     const [[row]] = await pool.query(
       `SELECT b.status, c.status AS box_status, c.remaining_qty,
@@ -17,6 +19,20 @@ function stockInitEvidence(ctx, token, batchId, itemId, scanId, requestKey) {
     assert.deepEqual([+row.status, +row.box_status, +row.remaining_qty, +row.logs, +row.receipts],
       [status, 4, 12, 0, 0], '拒绝后保留原批次、待上架条码，无流水、无成功回执')
   }
+  async function staleActions(status) {
+    const actions = status === 2 ? ['request-approval', 'cancel'] : status === 5 ? ['approve', 'reject'] : ['complete', 'revoke-approval']
+    for (const action of actions) {
+      const headers = action === 'complete' || action === 'request-approval' ? { ...pdaHeaders() } : {}
+      if (action === 'complete') headers['X-Request-Key'] = requestKey
+      for (const expectedReviewVersion of [undefined, 'f'.repeat(64)]) {
+        const json = { expectedReviewVersion, reason: '有新依据须复查' }
+        const r = await http.post(`/api/import/stock-batches/${batchId}/${action}`, { token, headers, json })
+        assert.equal(r.status, 409, action)
+        assert.equal(r.data.code, expectedReviewVersion ? 'STOCK_INIT_REVIEW_CHANGED' : 'STOCK_INIT_REVIEW_REQUIRED')
+        await unchanged(status)
+      }
+    }
+  }
   async function discrepancy(action, status) {
     const [changed] = await pool.query(
       'UPDATE stock_init_items SET verified_qty=11.99 WHERE batch_id=? AND id=? AND verified_qty=12',
@@ -26,7 +42,7 @@ function stockInitEvidence(ctx, token, batchId, itemId, scanId, requestKey) {
     try {
       const headers = action === 'approve' ? {} : { ...pdaHeaders() }
       if (action === 'complete') headers['X-Request-Key'] = requestKey
-      const r = await http.post(`/api/import/stock-batches/${batchId}/${action}`, { token, headers, json: {} })
+      const r = await http.post(`/api/import/stock-batches/${batchId}/${action}`, { token, headers, json: await review() })
       assert.equal(r.status, 409, `${action} 必须拒绝核实总量 11.99、逐箱 12 的批次`)
       assert.equal(r.data?.code, 'STOCK_INIT_EVIDENCE_MISMATCH')
       await unchanged(status)
@@ -57,7 +73,7 @@ function stockInitEvidence(ctx, token, batchId, itemId, scanId, requestKey) {
       if (action === 'complete') headers['X-Request-Key'] = requestKey
       const confirm = action === 'confirm'
       const path = confirm ? `scans/${scanId}/confirm-barcode` : action
-      const r = await http.post(`/api/import/stock-batches/${batchId}/${path}`, { token, headers, json: confirm ? { barcode: s.barcode } : {} })
+      const r = await http.post(`/api/import/stock-batches/${batchId}/${path}`, { token, headers, json: confirm ? { barcode: s.barcode } : await review() })
       assert.equal(r.status, 409, `${action} 必须拒绝期初待上架容器变化（${change}）`)
       assert.equal(r.data?.code, 'STOCK_INIT_PENDING_CHANGED')
       const [[fresh]] = await pool.query('SELECT label_confirmed_at FROM stock_init_scans WHERE id=?', [scanId])
@@ -92,7 +108,8 @@ function stockInitEvidence(ctx, token, batchId, itemId, scanId, requestKey) {
       token, json: { expectedFormalVersion, ...body },
       headers: { ...pdaHeaders(), 'X-Request-Key': requestKey + '-' + suffix },
     })
-    const cancel = () => http.post(path + '/cancel', { token, json: {} })
+    const previous = await review()
+    const cancel = async () => http.post(path + '/cancel', { token, json: await review() })
     const [[s]] = await pool.query('SELECT * FROM stock_init_scans WHERE batch_id=? AND id=?', [batchId, scanId])
     const jobs = await labelJobs(s.container_id)
     const add = { locationId: s.location_id, qty: 1 }
@@ -145,6 +162,10 @@ function stockInitEvidence(ctx, token, batchId, itemId, scanId, requestKey) {
     assert.equal(pending.length, 1)
     assert.notEqual(+pending[0].container_id, +s.container_id)
     const newJobs = await labelJobs(pending[0].container_id)
+    const staleCancel = await http.post(path + '/cancel', { token, json: previous })
+    assert.equal(staleCancel.status, 409)
+    assert.equal(staleCancel.data.code, 'STOCK_INIT_REVIEW_CHANGED')
+    await newJobs('旧页面取消', false)
     assert.equal((await cancel()).status, 200)
     await newJobs('取消', true)
     const [[after]] = await pool.query(
@@ -191,7 +212,7 @@ function stockInitEvidence(ctx, token, batchId, itemId, scanId, requestKey) {
       appPool.getConnection = acquire
     }
   }
-  return { discrepancy, labelDrift, editAndCancel, balanceRace }
+  return { staleActions, discrepancy, labelDrift, editAndCancel, balanceRace }
 }
 
 module.exports = { stockInitEvidence }

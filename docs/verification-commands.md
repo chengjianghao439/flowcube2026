@@ -477,6 +477,8 @@ npm run test:permissions
 
 `npm run test:migration-numbering` 检查 368 已执行后严格结构对账对缺列、错类型、可空、额外属性与默认值的判断。`npm run dev:test-db -- smoke:audit-remediation-20260924 smoke:audit-inventory` 在隔离 MySQL 8 分别核对新装、历史批次、缺表与异形列、重复执行、同秒送审与驳回以及独立上架。正式升级仍需按[升级验收](project-working-guide.md#升级验收)在上一版副本验证备份、恢复与中断。
 
+期初六个操作的联调使用 `npm run dev:test-db -- smoke:inventory-pda-boundary smoke:role-segregation-pda smoke:audit-inventory`。覆盖同一秒两次退回再送审、漏传与旧版本、换标后取消、独立入库和落账原键重试。前端使用 `npm run test:frontend-unit -- src/api/stock-init.test.ts src/pages/inventory/components/StockInitApprovalDialog.test.tsx src/pages/pda/stock-init`，核对缓存更新、不同审批轮次、同键重试和禁止自动重放。
+
 ### 有效预占索引回归
 
 `npm run test:migration-numbering` 核对迁移编号和结构对账的正反例。`npm run dev:test-db -- smoke:audit-remediation-20260924` 先核对 367 新装，再在独立库内复制两张表，验证错序、不可见、异名等价、键列异常、仅第一条索引存在和重跑。保留历史记录逐行对比，用第二个连接分别持有历史和有效记录，检查有效范围当前读只与后者冲突。`npm run dev:test-db -- smoke:qa-role-upgrade` 独立执行新装及升级流程。版本升级仍需从上个正式版的备份恢复副本并验证中断保护。

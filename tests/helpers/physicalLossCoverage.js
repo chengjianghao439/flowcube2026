@@ -46,7 +46,8 @@ module.exports = function registerLossCoverage(test, { conn, operator, unique, w
           if (init) {
             await ce.syncStockFromContainers(conn, productId, wh)
             const service = require('../../backend/src/modules/import/import.stock-init')
-            execute = () => service.completeInitBatch(id, operator, { requestKey: ref, pdaWarehouseId: wh, scopeWarehouseIds: [wh] })
+            const { reviewVersion } = await service.getInitBatchById(id, [wh])
+            execute = () => service.completeInitBatch(id, operator, { expectedReviewVersion: reviewVersion, requestKey: ref, pdaWarehouseId: wh, scopeWarehouseIds: [wh] })
             state = () => conn.query('SELECT * FROM stock_init_batches WHERE id=?', [id])
           } else {
             const service = require('../../backend/src/modules/stockcheck/stockcheck.service')

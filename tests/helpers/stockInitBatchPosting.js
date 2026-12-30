@@ -42,7 +42,8 @@ async function batchPosting({ conn, serviceConn, productId, wh, ref, operator })
   const init = require('../../backend/src/modules/import/import.stock-init')
   const { id, total } = await seedOpening(conn, { productId, wh, ref, active: 501, pending: 200 })
   assert.equal(await engine.syncStockFromContainers(conn, productId, wh), 5.01)
-  const complete = () => init.completeInitBatch(id, operator, { requestKey: ref, pdaWarehouseId: wh, scopeWarehouseIds: [wh] })
+  const { reviewVersion } = await init.getInitBatchById(id, [wh])
+  const complete = () => init.completeInitBatch(id, operator, { expectedReviewVersion: reviewVersion, requestKey: ref, pdaWarehouseId: wh, scopeWarehouseIds: [wh] })
   // 在两种批量写的最后一批分别模拟影响行数不足。数据库已做了真实更新，
   // 必须由业务事务回滚到原来 501 只在库、200 只待上架，无流水、无成功回执。
   for (const phase of ['existing', 'new']) {

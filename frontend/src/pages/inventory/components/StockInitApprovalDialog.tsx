@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { Button } from '@/components/ui/button'
@@ -16,6 +16,7 @@ import { usePermission } from '@/hooks/usePermission'
 import { PERMISSIONS } from '@/lib/permission-codes'
 import { qty as formatQty } from '@/lib/format'
 import { toast } from '@/lib/toast'
+import { hasInitReviewVersion, sameInitReview } from '@/lib/stockInitReview'
 
 interface Props {
   open: boolean
@@ -54,72 +55,66 @@ export function StockInitApprovalDialog({ open, onClose }: Props) {
   const canApprove = can(PERMISSIONS.STOCK_INIT_APPROVE)
   const canCancel = canApprove || can(PERMISSIONS.IMPORT_STOCK_EXECUTE)
   const [busyId, setBusyId] = useState<number | null>(null)
-  const [actionMode, setActionMode] = useState<{ batchId: number; kind: 'reject' | 'revoke' } | null>(null)
-  const [reasonInput, setReasonInput] = useState('')
+  const busy = useRef(false)
+  const [decision, setDecision] = useState<{
+    batchId: number; version: string; kind: 'reject' | 'revoke'; reason: string
+  } | null>(null)
 
   const query = useQuery({
     queryKey: ['erp-stock-init-batches'],
     queryFn: () => getErpStockInitBatchesApi(),
     enabled: open,
   })
-
   const batches: StockInitBatch[] = query.data ?? []
-
-  async function handleCancel(batch: StockInitBatch) {
-    if (!canCancel || !batch.warehouseDeleted || busyId !== null || query.isError || query.isFetching) return
-    setBusyId(batch.id)
-    try {
-      await cancelStockInitBatchApi(batch.id)
-      toast.success(`期初批次 ${batch.batchNo} 已取消`)
-    } catch (e) {
-      toast.error(`${(e as Error)?.message || '未收到取消结果'}，请核对批次状态`)
-    } finally {
-      await query.refetch()
-      setBusyId(null)
-    }
+  const blocked = busyId !== null || query.isError || query.isFetching
+  const deciding = decision && batches.find(b => b.id === decision.batchId)
+  // 原因只属于当时打开的批次、审批轮次和动作。关窗或撤权后不能再恢复原输入。
+  if (decision && (!open || !canApprove || !deciding || deciding.warehouseDeleted
+    || decision.version !== deciding.reviewVersion || deciding.status !== (decision.kind === 'reject' ? 5 : 6))) {
+    setDecision(null)
   }
 
-  async function handleApprove(batch: StockInitBatch) {
-    if (!canApprove || batch.warehouseDeleted || batch.status !== 5 || needsRecheck(batch) ||
-      busyId !== null || query.isError || query.isFetching) return
-    setBusyId(batch.id)
-    try {
-      await approveStockInitBatchApi(batch.id)
-      toast.success(`期初批次 ${batch.batchNo} 已确认通过，请由本仓 PDA 执行落账`)
-      await Promise.all([
-        query.refetch(),
-        qc.invalidateQueries({ queryKey: ['inventory'] }),
-      ])
-    } catch (e) {
-      toast.error((e as Error)?.message || '确认通过失败，请核对批次状态')
-      await query.refetch()
-    } finally {
-      setBusyId(null)
+  async function submit(batch: StockInitBatch, action: 'approve' | 'reject' | 'revoke' | 'cancel') {
+    if (!open || blocked || busy.current) return
+    const current = qc.getQueryData<StockInitBatch[]>(['erp-stock-init-batches'])?.find(b => b.id === batch.id)
+    if (!sameInitReview(batch, current)) return
+    if (action === 'cancel') {
+      if (!canCancel || !current.warehouseDeleted || ![1, 2, 5, 6].includes(current.status)) return
+    } else {
+      if (!canApprove || current.warehouseDeleted || current.status !== (action === 'revoke' ? 6 : 5)) return
+      if (action === 'approve') {
+        if (needsRecheck(current) || deciding?.id === batch.id) return
+      } else if (deciding?.id !== batch.id || decision?.kind !== action || decision.version !== batch.reviewVersion) return
     }
-  }
-
-  async function handleRejectOrRevoke(batch: StockInitBatch, kind: 'reject' | 'revoke') {
-    if (!canApprove || batch.warehouseDeleted) return
-    const reason = reasonInput.trim()
-    if (kind === 'reject' && !reason) {
+    const reason = decision?.reason.trim() ?? ''
+    if (action === 'reject' && !reason) {
       toast.error('请填写驳回重核原因')
       return
     }
+    busy.current = true
     setBusyId(batch.id)
+    const { id, batchNo, reviewVersion } = batch
     try {
-      if (kind === 'reject') {
-        await rejectStockInitBatchApi(batch.id, reason)
-        toast.success(`已驳回期初批次 ${batch.batchNo}，已退回 PDA 重核`)
+      if (action === 'cancel') {
+        await cancelStockInitBatchApi(id, reviewVersion)
+        toast.success(`期初批次 ${batchNo} 已取消`)
+      } else if (action === 'approve') {
+        await approveStockInitBatchApi(id, reviewVersion)
+        toast.success(`期初批次 ${batchNo} 已确认通过，请由本仓 PDA 执行落账`)
+        void qc.invalidateQueries({ queryKey: ['inventory'] })
+      } else if (action === 'reject') {
+        await rejectStockInitBatchApi(id, reason, reviewVersion)
+        toast.success(`已驳回期初批次 ${batchNo}，已退回 PDA 重核`)
       } else {
-        await revokeStockInitApprovalApi(batch.id, reason || '批准后库存条码发生变动，撤回批准退回 PDA 重核')
-        toast.success(`已撤回期初批次 ${batch.batchNo} 批准，已保留原核实记录并退回 PDA 重核`)
+        await revokeStockInitApprovalApi(id, reason || '撤回批准，退回 PDA 重核', reviewVersion)
+        toast.success(`已撤回期初批次 ${batchNo} 批准，已保留原核实记录并退回 PDA 重核`)
       }
-      setActionMode(null)
-      setReasonInput('')
-      await query.refetch()
+      setDecision(null)
     } catch (e) {
-      toast.error((e as Error)?.message || (kind === 'reject' ? '驳回失败' : '撤回批准失败'))
+      toast.error((e as Error)?.message || '未收到处理结果，请核对批次状态')
     } finally {
+      await query.refetch()
+      busy.current = false
       setBusyId(null)
     }
   }
@@ -145,6 +140,12 @@ export function StockInitApprovalDialog({ open, onClose }: Props) {
           <p className="py-8 text-center text-sm text-muted-foreground">暂无进行中或待 ERP 确认的期初核实批次。</p>
         )}
 
+        {!query.isError && batches.some(b => !hasInitReviewVersion(b)) && (
+          <div role="alert" className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-warning/40 bg-warning/10 p-3 text-sm text-warning-ink">
+            缺少审批版本，相关批次只能查看。刷新后仍未恢复请联系管理员。
+            <Button size="sm" variant="outline" disabled={blocked} onClick={() => void query.refetch()}>刷新批次</Button>
+          </div>
+        )}
         <div className="space-y-4">
           {batches.map(batch => {
             const isPendingApproval = batch.status === 5
@@ -152,7 +153,11 @@ export function StockInitApprovalDialog({ open, onClose }: Props) {
             const hasAnyDrift = needsRecheck(batch)
             const invalid = batch.items.some(it => it.evidenceInvalid)
             const recheckReason = invalid ? '核实依据不完整' : '原箱信息已变化'
-            const activeAction = !batch.warehouseDeleted && canApprove && actionMode?.batchId === batch.id ? actionMode.kind : null
+            const disabled = blocked || !hasInitReviewVersion(batch)
+            const form = decision?.batchId === batch.id ? decision : null
+            const choose = (kind: 'reject' | 'revoke', reason = '') => {
+              setDecision(form?.kind === kind ? null : { batchId: batch.id, version: batch.reviewVersion, kind, reason })
+            }
             return (
               <div key={batch.id} className="rounded-lg border border-border p-4 space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -169,9 +174,10 @@ export function StockInitApprovalDialog({ open, onClose }: Props) {
                       <p className="text-sm text-warning-ink">仓库已删除，批次不能继续办理。</p>
                       {open && canCancel && !query.isError && [1, 2, 5, 6].includes(batch.status) && (
                         <CancelDeletedBatch
+                          key={batch.reviewVersion}
                           batch={batch}
-                          busy={busyId !== null || query.isFetching}
-                          onConfirm={() => { void handleCancel(batch) }}
+                          busy={disabled}
+                          onConfirm={() => { void submit(batch, 'cancel') }}
                         />
                       )}
                     </div>
@@ -181,18 +187,16 @@ export function StockInitApprovalDialog({ open, onClose }: Props) {
                       <Button
                         size="sm"
                         variant="outline"
-                        disabled={busyId !== null}
-                        onClick={() => {
-                          setActionMode(activeAction === 'reject' ? null : { batchId: batch.id, kind: 'reject' })
-                          setReasonInput('')
-                        }}
+                        disabled={disabled}
+                        aria-expanded={form?.kind === 'reject'}
+                        onClick={() => choose('reject')}
                       >
                         驳回重核
                       </Button>
                       <Button
                         size="sm"
-                        disabled={busyId !== null || query.isError || query.isFetching || hasAnyDrift}
-                        onClick={() => { void handleApprove(batch) }}
+                        disabled={disabled || hasAnyDrift || !!form}
+                        onClick={() => { void submit(batch, 'approve') }}
                       >
                         {busyId === batch.id ? '处理中…' : '确认通过'}
                       </Button>
@@ -202,11 +206,9 @@ export function StockInitApprovalDialog({ open, onClose }: Props) {
                     <Button
                       size="sm"
                       variant="outline"
-                      disabled={busyId !== null}
-                      onClick={() => {
-                        setActionMode(activeAction === 'revoke' ? null : { batchId: batch.id, kind: 'revoke' })
-                        setReasonInput(hasAnyDrift ? `${recheckReason}，撤回批准并退回 PDA 重核` : '')
-                      }}
+                      disabled={disabled}
+                      aria-expanded={form?.kind === 'revoke'}
+                      onClick={() => choose('revoke', hasAnyDrift ? `${recheckReason}，撤回批准并退回 PDA 重核` : '')}
                     >
                       撤回批准并退回重核
                     </Button>
@@ -222,22 +224,28 @@ export function StockInitApprovalDialog({ open, onClose }: Props) {
                   </div>
                 )}
 
-                {activeAction && (
-                  <div className="flex items-center gap-2 rounded-md border border-destructive/30 bg-destructive/5 p-2.5">
+                {form && (
+                  <div className="flex flex-wrap items-center gap-2 rounded-md border border-destructive/30 bg-destructive/5 p-2.5">
                     <Input
-                      value={reasonInput}
-                      onChange={e => setReasonInput(e.target.value)}
-                      placeholder={activeAction === 'reject' ? '请输入驳回重核原因（必填）' : '请输入撤回批准原因（可留空使用默认说明）'}
-                      className="h-8 text-xs"
+                      value={form.reason}
+                      aria-label={form.kind === 'reject' ? '驳回重核原因' : '撤回批准原因'}
+                      maxLength={500}
+                      disabled={disabled}
+                      onChange={e => setDecision({ ...form, reason: e.target.value })}
+                      placeholder={form.kind === 'reject' ? '请输入驳回重核原因（必填）' : '请输入撤回批准原因（选填）'}
+                      className="h-8 min-w-0 flex-[1_1_220px] text-xs"
                     />
-                    <Button
-                      size="sm"
-                      variant="destructive"
-                      disabled={busyId !== null}
-                      onClick={() => { void handleRejectOrRevoke(batch, activeAction) }}
-                    >
-                      {activeAction === 'reject' ? '提交驳回' : '确认撤回并退回重核'}
-                    </Button>
+                    <div className="ml-auto flex items-center gap-2">
+                      <Button size="sm" variant="outline" disabled={busyId !== null} onClick={() => setDecision(null)}>收起</Button>
+                      <Button
+                        size="sm"
+                        variant="destructive"
+                        disabled={disabled || (form.kind === 'reject' && !form.reason.trim())}
+                        onClick={() => { void submit(batch, form.kind) }}
+                      >
+                        {form.kind === 'reject' ? '提交驳回' : '确认撤回并退回重核'}
+                      </Button>
+                    </div>
                   </div>
                 )}
 

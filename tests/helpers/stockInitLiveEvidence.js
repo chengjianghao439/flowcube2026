@@ -18,9 +18,10 @@ module.exports = function registerLiveInitEvidence(test, { conn, unique, operato
       expectedFormalVersion: version,
       existingScans: [{ containerId: box.id, qty: 0, reverified }],
     }, operator, options)
-    const request = () => init.requestInitBatchApproval(id, operator, options)
-    const approve = () => init.approveInitBatch(id, operator, options)
-    const complete = () => init.completeInitBatch(id, operator, { ...options, requestKey: ref + '-post' })
+    const review = async () => ({ ...options, expectedReviewVersion: (await init.getInitBatchById(id, [wh])).reviewVersion })
+    const request = async () => init.requestInitBatchApproval(id, operator, await review())
+    const approve = async () => init.approveInitBatch(id, operator, await review())
+    const complete = async () => init.completeInitBatch(id, operator, { ...await review(), requestKey: ref + '-post' })
     const unchanged = async () => {
       const [[state]] = await conn.query(
         `SELECT b.status, c.remaining_qty, s.quantity, i.verified_qty,
@@ -32,7 +33,7 @@ module.exports = function registerLiveInitEvidence(test, { conn, unique, operato
       assert.deepEqual([+state.status, +state.remaining_qty, +state.quantity, +state.verified_qty, +state.moves, +state.receipts],
         [status, 0.01, 0.01, 0, 0, 0])
     }
-    return { id, wh, box, old, item, options, verify, request, approve, complete, unchanged }
+    return { id, wh, box, old, item, options, verify, review, request, approve, complete, unchanged }
   }
 
   test('期初多仓清单只读取有效组合，不混入另两组同款箱也不重复返回原箱', async f => {
@@ -96,7 +97,7 @@ module.exports = function registerLiveInitEvidence(test, { conn, unique, operato
       await c.request()
       await conn.query("UPDATE stock_init_batches SET approval_requested_at='2026-01-01 10:00:00' WHERE id=?", [c.id])
       const sent = await detail()
-      const reject = await init.rejectInitBatch(c.id, { reason: '需要现场重核' }, operator, c.options)
+      const reject = await init.rejectInitBatch(c.id, { reason: '需要现场重核' }, operator, await c.review())
       assert.equal(reject.status, 2)
       return { sent, rejected: await detail() }
     }
@@ -144,6 +145,8 @@ module.exports = function registerLiveInitEvidence(test, { conn, unique, operato
     }
   })
 
+  require('./stockInitReview').registerInitReviewChecks(test, { init, conn, operator, prepare })
+
   test('期初不能接受应核清单以外的实盘箱，拒绝后状态与回执不变', async f => {
     const c = await prepare(f, 2)
     const [wh] = await conn.query('INSERT INTO inventory_warehouses (code,name) VALUES (?,?)', [unique('OTHER'), '其他仓'])
@@ -188,7 +191,7 @@ module.exports = function registerLiveInitEvidence(test, { conn, unique, operato
       await c.unchanged()
       if (status !== 2) {
         const reset = status === 5 ? init.rejectInitBatch : init.revokeInitBatchApproval
-        assert.equal((await reset(c.id, { reason: '需要现场重核' }, operator, c.options)).status, 2)
+        assert.equal((await reset(c.id, { reason: '需要现场重核' }, operator, await c.review())).status, 2)
         assert.equal((await c.item()).status, 1)
       }
       const reopened = await c.item()
@@ -251,7 +254,7 @@ module.exports = function registerLiveInitEvidence(test, { conn, unique, operato
       await c.unchanged()
       if (action === 'approve' || action === 'complete') {
         const reset = action === 'approve' ? init.rejectInitBatch : init.revokeInitBatchApproval
-        const result = await reset(c.id, { reason: '原箱更换条码' }, operator, c.options)
+        const result = await reset(c.id, { reason: '原箱更换条码' }, operator, await c.review())
         assert.equal(result.status, 2)
         const fresh = await c.item()
         assert.equal(fresh.status, 1)

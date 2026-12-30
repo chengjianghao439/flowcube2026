@@ -67,6 +67,7 @@ export interface StockInitItem {
 
 export interface StockInitBatch {
   id: number
+  reviewVersion: string
   batchNo: string
   warehouseId: number
   warehouseName: string
@@ -97,8 +98,8 @@ export const getPendingStockInitBatchesApi = () =>
 export const getStockInitBatchApi = (id: number) =>
   client.get<StockInitBatch>(`/import/stock-batches/${id}`)
 
-export const cancelStockInitBatchApi = (id: number) =>
-  client.post<null>(`/import/stock-batches/${id}/cancel`, {}, { skipGlobalError: true, automaticReplay: false })
+export const cancelStockInitBatchApi = (id: number, expectedReviewVersion: string) =>
+  client.post<null>(`/import/stock-batches/${id}/cancel`, { expectedReviewVersion }, { skipGlobalError: true, automaticReplay: false })
 
 export const verifyStockInitItemApi = (
   batchId: number,
@@ -141,40 +142,41 @@ export const confirmStockInitScanBarcodeApi = (batchId: number, scanId: number, 
     { headers: { 'X-Client': 'pda' }, skipGlobalError: true },
   )
 
-export const requestStockInitApprovalApi = (batchId: number) =>
+export const requestStockInitApprovalApi = (batchId: number, expectedReviewVersion: string) =>
   client.post<{ id: number; batchNo: string; status: number }>(
     `/import/stock-batches/${batchId}/request-approval`,
-    {},
-    { headers: { 'X-Client': 'pda' }, skipGlobalError: true },
+    { expectedReviewVersion },
+    { headers: { 'X-Client': 'pda' }, skipGlobalError: true, automaticReplay: false },
   )
 
-export const approveStockInitBatchApi = (batchId: number) =>
+export const approveStockInitBatchApi = (batchId: number, expectedReviewVersion: string) =>
   client.post<{ id: number; batchNo: string; status: number }>(
     `/import/stock-batches/${batchId}/approve`,
-    {},
-    { skipGlobalError: true },
+    { expectedReviewVersion },
+    { skipGlobalError: true, automaticReplay: false },
   )
 
-export const rejectStockInitBatchApi = (batchId: number, reason: string) =>
+export const rejectStockInitBatchApi = (batchId: number, reason: string, expectedReviewVersion: string) =>
   client.post<{ id: number; batchNo: string; status: number; rejectReason: string }>(
     `/import/stock-batches/${batchId}/reject`,
-    { reason },
-    { skipGlobalError: true },
+    { reason, expectedReviewVersion },
+    { skipGlobalError: true, automaticReplay: false },
   )
 
-export const revokeStockInitApprovalApi = (batchId: number, reason?: string) =>
+export const revokeStockInitApprovalApi = (batchId: number, reason: string | undefined, expectedReviewVersion: string) =>
   client.post<{ id: number; batchNo: string; status: number; rejectReason: string }>(
     `/import/stock-batches/${batchId}/revoke-approval`,
-    { reason: reason?.trim() || undefined },
-    { skipGlobalError: true },
+    { reason: reason?.trim() || undefined, expectedReviewVersion },
+    { skipGlobalError: true, automaticReplay: false },
   )
 
-export const completeStockInitBatchApi = (batchId: number, requestKey: string) =>
+export const completeStockInitBatchApi = (batchId: number, requestKey: string, expectedReviewVersion: string) =>
   client.post<{ id: number; batchNo: string; status: number }>(
     `/import/stock-batches/${batchId}/complete`,
-    {},
+    { expectedReviewVersion },
     {
       skipGlobalError: true,
+      automaticReplay: false,
       headers: withRequestKeyHeaders(requestKey, { 'X-Client': 'pda' }),
     },
   )

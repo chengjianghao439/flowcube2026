@@ -1,3 +1,4 @@
+import { hasInitReviewVersion } from '@/lib/stockInitReview'
 import type { StockInitBatch, StockInitItem } from '@/api/stock-init'
 
 export function stockInitItemProgress(item: StockInitItem) {
@@ -27,7 +28,8 @@ export function stockInitProgress(batch: StockInitBatch, canExecute: boolean) {
   const awaiting = batch.status === 5
   const locked = approved || awaiting
   const needsReview = invalid > 0 || drift > 0 || (locked && !ready)
-  const writable = canExecute && !batch.warehouseDeleted
+  const missingVersion = !hasInitReviewVersion(batch)
+  const writable = canExecute && !batch.warehouseDeleted && !missingVersion
 
   const reason = invalid ? `${invalid} 项核实依据不完整`
     : drift ? `${drift} 箱在核实后发生变动` : pending ? `${pending} 个新标未复扫` : '核实记录不完整'
@@ -43,5 +45,16 @@ export function stockInitProgress(batch: StockInitBatch, canExecute: boolean) {
       : approved ? '执行落账 →' : awaiting ? '等待 ERP 确认 →' : '去核实 →'
   const tone = needsReview || awaiting || batch.warehouseDeleted ? 'warning' : approved ? 'success' : 'info'
   return { verified, pending, allVerified, ready, approved, awaiting, status, action, tone,
-    notice: needsReview && !batch.warehouseDeleted ? `${reason}。${instruction}` : null } as const
+    notice: missingVersion && canExecute && !batch.warehouseDeleted
+      ? '缺少审批版本，请刷新批次。仍未恢复请联系管理员。'
+      : needsReview && !batch.warehouseDeleted ? `${reason}。${instruction}` : null } as const
+}
+
+// 只记下当时可见的数量，不长期保留所有箱的副本。仅比较同一明细的同一商品及单位。
+export function captureInitReview(batch: StockInitBatch) {
+  const quantities = new Map(batch.items.map(item => [item.id, {
+    productId: item.productId, unit: item.unit, target: item.targetQty,
+    verified: item.evidenceInvalid ? null : item.verifiedQty,
+  }]))
+  return { id: batch.id, version: batch.reviewVersion, quantities }
 }

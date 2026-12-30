@@ -51,7 +51,7 @@ beforeEach(() => {
   window.localStorage.clear()
   qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   mocks.batches = [{
-    id: 20, batchNo: 'INIT-RECOUNT-1', warehouseId: 1, warehouseName: '验收一仓',
+    id: 20, reviewVersion: 'a'.repeat(64), batchNo: 'INIT-RECOUNT-1', warehouseId: 1, warehouseName: '验收一仓',
     mode: 'reconcile', status: 2, statusName: '核实中', remark: null,
     createdByName: '早班', createdAt: '2026-12-10T10:00:00Z',
     itemCount: 1, verifiedItemCount: 0,
@@ -439,6 +439,8 @@ test.each([2, 6] as const)('状态 %i 核实完成允许操作，一次只发一
   expect(action.disabled).toBe(false)
   await act(async () => { action.click(); action.click() })
   expect(status === 6 ? mocks.completeApi : mocks.requestApi).toHaveBeenCalledTimes(1)
+  if (status === 6) expect(mocks.completeApi).toHaveBeenCalledWith(20, expect.any(String), 'a'.repeat(64))
+  else expect(mocks.requestApi).toHaveBeenCalledWith(20, 'a'.repeat(64))
   expect(status === 6 ? mocks.requestApi : mocks.completeApi).not.toHaveBeenCalled()
 })
 
@@ -453,7 +455,7 @@ test('落账失败刷新当前批次，结果未知时保留相同请求键供�
   expect(mocks.completeApi).toHaveBeenCalledTimes(1)
   await act(async () => { submit() })
   const calls = mocks.completeApi.mock.calls
-  expect(calls[0]).toEqual([20, expect.any(String)])
+  expect(calls[0]).toEqual([20, expect.any(String), 'a'.repeat(64)])
   expect(calls[1]).toEqual(calls[0])
 })
 
@@ -705,4 +707,76 @@ test.each([2, 5, 6] as const)('状态 %i 核实依据不完整，仅可退回或
     await act(async () => { button('保存本商品逐箱核实').click() })
     expect(mocks.verifyApi.mock.calls[0][2].existingScans).toEqual([{ containerId: 9919, qty: 7, reverified: true }])
   } else expect(host.textContent).toContain(status === 5 ? '驳回' : '撤回批准')
+})
+
+test.each([2, 6] as const)('期初办理 %i 打开后轮次改变，旧按钮不能直接改用新内容', async status => {
+  verifiedBatch(status)
+  await openBatches()
+  await viewBatch()
+  const label = status === 6 ? 'ERP 已确认 · 执行期初核实落账' : '提交 ERP 差异确认'
+  const old = button(label)
+  await act(async () => {
+    mocks.batches = [{ ...mocks.batches[0], reviewVersion: 'b'.repeat(64) }]
+    qc.setQueryData(['pda-stock-init-pending'], mocks.batches)
+    old.click()
+  })
+  expect(mocks.completeApi).not.toHaveBeenCalled()
+  expect(mocks.requestApi).not.toHaveBeenCalled()
+  await vi.waitFor(() => expect(host.textContent).toContain('核实内容或审批轮次已更新'))
+  expect(button(label)).toBeUndefined()
+  await act(async () => button('已核对最新明细').click())
+  expect(mocks.completeApi).not.toHaveBeenCalled()
+  expect(mocks.requestApi).not.toHaveBeenCalled()
+  await act(async () => button(label).click())
+  if (status === 6) expect(mocks.completeApi).toHaveBeenCalledExactlyOnceWith(20, expect.any(String), 'b'.repeat(64))
+  else expect(mocks.requestApi).toHaveBeenCalledExactlyOnceWith(20, 'b'.repeat(64))
+})
+
+test('落账请求未收到结果后，重新批准要重新核对并换键', async () => {
+  verifiedBatch(6)
+  mocks.completeApi.mockRejectedValueOnce(new Error('network timeout'))
+  await openBatches()
+  await viewBatch()
+  const submit = () => button('ERP 已确认 · 执行期初核实落账').click()
+  await act(async () => submit())
+  await act(async () => {
+    mocks.batches = [{ ...mocks.batches[0], reviewVersion: 'b'.repeat(64) }]
+    qc.setQueryData(['pda-stock-init-pending'], mocks.batches)
+  })
+  await vi.waitFor(() => expect(button('已核对最新明细')).toBeTruthy())
+  await act(async () => button('已核对最新明细').click())
+  await act(async () => submit())
+  const calls = mocks.completeApi.mock.calls
+  expect(calls).toHaveLength(2)
+  expect(calls[0][2]).toEqual('a'.repeat(64))
+  expect(calls[1][2]).toEqual('b'.repeat(64))
+  expect(calls[0][1]).not.toBe(calls[1][1])
+})
+
+test('旧服务缺少审批版本只能查看核实进度，不能落账', async () => {
+  verifiedBatch(6)
+  Object.assign(mocks.batches[0], { reviewVersion: undefined })
+  await openBatches()
+  expect(host.textContent).not.toContain('执行落账')
+  await viewBatch()
+  expect(host.textContent).toContain('缺少审批版本')
+  expect(button('ERP 已确认 · 执行期初核实落账')).toBeUndefined()
+  expect(mocks.completeApi).not.toHaveBeenCalled()
+})
+
+test('更新后按同一商品显示实核量与目标变化，零值不能与缺失混同', async () => {
+  const item = verifiedBatch(6)
+  await openBatches()
+  await viewBatch()
+  mocks.batches = [{ ...mocks.batches[0], reviewVersion: 'b'.repeat(64), items: [
+    { ...item, targetQty: 2.5, verifiedQty: 0, zeroConfirmed: true },
+  ] }]
+  await act(async () => { qc.setQueryData(['pda-stock-init-pending'], mocks.batches) })
+  await vi.waitFor(() => expect(host.textContent).toContain('实核 4 → 0 米'))
+  expect(host.textContent).toContain('目标 4 → 2.5 米')
+  expect(button('已核对最新明细')?.closest('footer, .sticky, .fixed')).toBeNull()
+  await act(async () => button('已核对最新明细').click())
+  expect(host.textContent).toContain('实核 0 米')
+  expect(host.textContent).not.toContain('4 → 0')
+  expect(mocks.completeApi).not.toHaveBeenCalled()
 })

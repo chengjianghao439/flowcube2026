@@ -19,6 +19,7 @@
  */
 
 const assert = require('node:assert/strict')
+const { reviewBody } = require('./helpers/stockInitReview')
 const ExcelJS = require('../backend/node_modules/exceljs')
 const {
   prepareSmokeContext,
@@ -779,33 +780,37 @@ async function run() {
         assert.equal(await getStockQty(pool, prod.id, warehouse.id), 0)
         continue
       }
+      if (!concurrent) await proof.staleActions(2)
       if (!concurrent) await proof.discrepancy('request-approval', 2)
       if (!concurrent) await proof.labelDrift('request-approval', 2)
       const reqAppRes = await http.post(`/api/import/stock-batches/${batch.id}/request-approval`, {
         token,
         headers: pdaHeaders(),
-        json: {},
+        json: await reviewBody(http, token, batch.id, pdaHeaders()),
       })
       assert.ok(reqAppRes.ok, `PDA 提交期初差异确认失败: ${JSON.stringify(reqAppRes.data)}`)
 
+      if (!concurrent) await proof.staleActions(5)
       if (!concurrent) await proof.discrepancy('approve', 5)
       if (!concurrent) await proof.labelDrift('approve', 5)
       const erpAppRes = await http.post(`/api/import/stock-batches/${batch.id}/approve`, {
         token,
-        json: {},
+        json: await reviewBody(http, token, batch.id),
       })
       assert.ok(erpAppRes.ok, `ERP 确认期初差异失败: ${JSON.stringify(erpAppRes.data)}`)
 
       if (!concurrent) {
+        await proof.staleActions(6)
         await proof.discrepancy('complete', 6)
         for (const defect of ['quantity', 'initial', 'owner', 'source', 'kind', 'barcode', 'location', 'locked', 'transfer', 'deleted']) {
           await proof.labelDrift('complete', 6, defect)
         }
       }
+      const approvedBody = await reviewBody(http, token, batch.id, pdaHeaders())
       const complete = () => http.post(`/api/import/stock-batches/${batch.id}/complete`, {
         token,
         headers: { ...pdaHeaders(), 'X-Request-Key': key },
-        json: {},
+        json: approvedBody,
       })
       if (!concurrent) {
         await proof.balanceRace(complete)
@@ -825,6 +830,11 @@ async function run() {
       const replay = await complete()
       assert.equal(replay.status, 200)
       assert.deepEqual(replay.data.data, completeRes.data.data)
+      const otherRound = await http.post(`/api/import/stock-batches/${batch.id}/complete`, {
+        token, headers: { ...pdaHeaders(), 'X-Request-Key': key }, json: { expectedReviewVersion: 'a'.repeat(64) },
+      })
+      assert.equal(otherRound.status, 409)
+      assert.equal(otherRound.data.code, 'REQUEST_BODY_CONFLICT')
       const [logs] = await pool.query(
         'SELECT before_qty, quantity, after_qty FROM inventory_logs WHERE product_id=? AND warehouse_id=? AND ref_type=? AND ref_id=?',
         [prod.id, warehouse.id, 'import', batch.id],
@@ -1062,12 +1072,12 @@ async function run() {
       const reqRecApp = await http.post(`/api/import/stock-batches/${recBatch.id}/request-approval`, {
         token,
         headers: pdaHeaders(),
-        json: {},
+        json: await reviewBody(http, token, recBatch.id, pdaHeaders()),
       })
       assert.ok(reqRecApp.ok, `期初提交 ERP 确认失败: ${JSON.stringify(reqRecApp.data)}`)
       const erpRecApp = await http.post(`/api/import/stock-batches/${recBatch.id}/approve`, {
         token,
-        json: {},
+        json: await reviewBody(http, token, recBatch.id),
       })
       assert.ok(erpRecApp.ok, `ERP 批准期初差异失败: ${JSON.stringify(erpRecApp.data)}`)
 
@@ -1080,7 +1090,7 @@ async function run() {
       const compRec = await http.post(`/api/import/stock-batches/${recBatch.id}/complete`, {
         token,
         headers: { ...pdaHeaders(), 'X-Request-Key': randomRef('init-rec-comp') },
-        json: {},
+        json: await reviewBody(http, token, recBatch.id, pdaHeaders()),
       })
       assert.ok(compRec.ok, `期初落账失败: ${JSON.stringify(compRec.data)}`)
       const [[boxBAfter]] = await pool.query('SELECT remaining_qty, status FROM inventory_containers WHERE id=?', [boxB.id])
