@@ -1,12 +1,15 @@
 import { ReportRefresh } from '@/components/shared/ReportRefresh'
 import { ReportQueryFeedback } from './ReportQueryFeedback'
-import { money, qty } from '@/lib/format'
+import { qty } from '@/lib/format'
 import KeepAliveSection from '@/components/shared/KeepAliveSection'
 import { useActiveWorkspaceTab } from '@/hooks/useActiveWorkspaceTab'
-import { SummaryStrip } from '@/components/shared/SummaryStrip'
+import ListSummary from '@/components/shared/ListSummary'
+import { agingPeriods } from './inventory-aging.periods'
+import { InventoryAgingSummary } from './InventoryAgingSummary'
+import { CurrentValuationCost } from './CurrentValuationCost'
 import { productIdentityColumns } from '@/components/shared/productIdentityColumns'
 import { useMemo, useState } from 'react'
-import { useQuery } from '@tanstack/react-query'
+import { useVisibleQuery } from '@/hooks/useVisibleQuery'
 import PageHeader from '@/components/shared/PageHeader'
 import DataTable from '@/components/shared/DataTable'
 import { QueryChips } from '@/components/shared/QueryChips'
@@ -17,8 +20,11 @@ import { getInventoryAgingApi, type AgingItem } from '@/api/inventory'
 import InventoryAgingQueryDialog, { type InventoryAgingQueryValues } from './InventoryAgingQueryDialog'
 import type { TableColumn } from '@/types'
 
-// 数量统一走 lib/format 的 qty；这里只是把 unknown 收敛成它接受的类型
-const fmtQty = (v: unknown) => qty(v as number | null | undefined)
+function periodQuantity(value: unknown, oldest = false) {
+  const amount = Number(value)
+  if (!Number.isFinite(amount) || !amount) return <span className="text-muted-foreground">—</span>
+  return <span className={oldest ? 'tabular-nums font-medium text-warning-ink' : 'tabular-nums'}>{qty(amount)}</span>
+}
 
 export default function InventoryAgingPage() {
   const active = useActiveWorkspaceTab()
@@ -28,14 +34,16 @@ export default function InventoryAgingPage() {
   const [staleDays, setStaleDays] = useState(90)
   const [queryOpen, setQueryOpen] = useState(false)
 
-  const agingQ = useQuery({
+  const agingQ = useVisibleQuery({
     enabled: active,
     queryKey: ['inventory-aging', keyword, warehouseId, staleDays],
-    queryFn: () => getInventoryAgingApi({ page: 1, pageSize: 500, keyword: keyword || undefined, warehouseId: warehouseId ?? undefined, staleDays }),
+    queryFn: ({ signal }) => getInventoryAgingApi({
+      page: 1, keyword: keyword || undefined, warehouseId: warehouseId ?? undefined, staleDays,
+    }, signal),
   })
 
-  const buckets = agingQ.data?.buckets ?? []
-  const list = agingQ.data?.list ?? []
+  const report = agingQ.isSuccess && !agingQ.isPaused && !agingQ.isPlaceholderData ? agingQ.data : undefined
+  const list = report?.list ?? []
 
   const initialQuery = useMemo<InventoryAgingQueryValues>(() => ({
     keyword, warehouseId, warehouseName, staleDays,
@@ -59,17 +67,21 @@ export default function InventoryAgingPage() {
   ].filter(Boolean) as { key: string; text: string; onClear: () => void }[]
 
   const agingCols: TableColumn<AgingItem>[] = [
-    { ...productIdentityColumns({ compact: true })[0], width: 220 },
-    { key: 'warehouseName', title: '仓库', width: 136 },
-    { key: 'qty0_30', title: '0-30天', width: 82, align: 'right', render: v => <span className="tabular-nums">{fmtQty(v)}</span> },
-    { key: 'qty30_60', title: '30-60天', width: 90, align: 'right', render: v => <span className="tabular-nums">{fmtQty(v)}</span> },
-    { key: 'qty60_90', title: '60-90天', width: 90, align: 'right', render: v => <span className="tabular-nums">{fmtQty(v)}</span> },
-    { key: 'qty90p', title: '90+天', width: 78, align: 'right', render: v => Number(v) > 0 ? <span className="tabular-nums font-medium text-warning-ink">{fmtQty(v)}</span> : <span className="tabular-nums text-muted-foreground">—</span> },
-    { key: 'totalQty', title: '合计', width: 74, align: 'right', render: v => <span className="tabular-nums font-medium">{fmtQty(v)}</span> },
-    { key: 'avgAgeDays', title: '平均存放时长', width: 100, align: 'right', render: v => <span className="tabular-nums">{Number(v)} 天</span> },
-    { key: 'totalValue', title: '金额', width: 110, align: 'right', render: v => <span className="tabular-nums">{money(Number(v))}</span> },
-    { key: 'lastOutboundAt', title: '最后出库', width: 128, render: v => <span className="tabular-nums">{formatDisplayDateTime(v)}</span> },
-    { key: 'isStale', title: '滞销状态', width: 98, render: (_, r) => (
+    { ...productIdentityColumns({ compact: true })[0], width: 208 },
+    { key: 'warehouseName', title: '仓库', width: 132 },
+    { key: 'qty0_30', title: agingPeriods['0-30'], width: 78, align: 'right', render: v => periodQuantity(v) },
+    { key: 'qty30_60', title: agingPeriods['30-60'], width: 82, align: 'right', render: v => periodQuantity(v) },
+    { key: 'qty60_90', title: agingPeriods['60-90'], width: 82, align: 'right', render: v => periodQuantity(v) },
+    { key: 'qty90p', title: agingPeriods['90+'], width: 100, align: 'right', render: v => periodQuantity(v, true) },
+    { key: 'totalQty', title: '合计', width: 110, align: 'right', render: (_, r) => (
+      <span className="tabular-nums font-medium">{qty(r.totalQty)} {r.unit?.trim() || <span className="text-xs text-warning-ink">单位待核</span>}</span>
+    ) },
+    { key: 'avgAgeDays', title: '平均存放时长', width: 104, align: 'right', render: v => <span className="tabular-nums">{Number(v)} 天</span> },
+    { key: 'totalValue', title: '库存估值', width: 120, align: 'right', render: (_, r) => (
+      <CurrentValuationCost productName={r.productName} value={r.unitCost} total={r.totalValue} source={r.unitCostSource} />
+    ) },
+    { key: 'lastOutboundAt', title: '最后出库', width: 162, render: v => <span className="tabular-nums">{formatDisplayDateTime(v)}</span> },
+    { key: 'isStale', title: '滞销状态', width: 112, align: 'center', render: (_, r) => (
       r.isStale
         ? <SoftStatusLabel label={r.daysSinceOutbound == null ? '从未出库' : `${r.daysSinceOutbound} 天未出库`} tone="danger" />
         : <span className="text-xs text-muted-foreground">正常</span>
@@ -80,29 +92,25 @@ export default function InventoryAgingPage() {
     <div className="space-y-4">
       <PageHeader
         title="存放时长与滞销"
-        description={`库龄自入库本仓起算，超 ${staleDays} 天或从未出库的库存纳入滞销。`}
+        description={`${report?.asOfDate ? '截至 ' + report.asOfDate + '，' : ''}库龄自入库本仓起算，超 ${staleDays} 天或从未出库的库存纳入滞销。`}
         actions={
           <div className="flex items-center gap-2">
-            <Button variant="outline" onClick={() => setQueryOpen(true)}>查询</Button>
+            <Button type="button" variant="outline" onClick={() => setQueryOpen(true)}>查询</Button>
             <ReportRefresh busy={agingQ.isFetching} onRefresh={() => void agingQ.refetch()} />
           </div>
         }
       />
-
-
-      <ReportQueryFeedback title="存放明细" hasData={!!agingQ.data} isError={agingQ.isError} isFetching={agingQ.isFetching} error={agingQ.error} onRetry={() => void agingQ.refetch()} />
-      {buckets.length > 0 && <SummaryStrip items={buckets.map(bucket => ({
-        label: `存放 ${bucket.bucket} 天`,
-        tone: bucket.bucket === '90+' ? 'text-warning-ink' : undefined,
-        value: <>
-          {money(bucket.totalValue)}
-          <span className="block text-xs font-normal leading-5 text-muted-foreground tabular-nums">{bucket.skuCount} SKU · {fmtQty(bucket.totalQty)} 件</span>
-        </>,
-      }))} />}
-
+      {agingQ.isPaused
+        ? <p role="status" className="text-sm text-muted-foreground">连接已中断，恢复网络后将重新读取存放明细。</p>
+        : <ReportQueryFeedback title="存放明细" hasData={!!report} isError={agingQ.isError} isFetching={agingQ.isFetching} error={agingQ.error} onRetry={() => void agingQ.refetch()} />}
+      {!!report?.buckets.length && <InventoryAgingSummary buckets={report.buckets} />}
+      {report?.truncated && <div className="flex flex-wrap items-center justify-between gap-x-3">
+        <span className="text-xs text-muted-foreground">上方汇总包含所有符合条件的库存。</span>
+        <ListSummary total={report.pagination.total} loaded={list.length} truncated />
+      </div>}
       {chips.length > 0 && <QueryChips chips={chips} onClearAll={clearAll} />}
-      <KeepAliveSection active={!agingQ.isError || !!agingQ.data}>
-        <DataTable columns={agingCols} data={list} loading={agingQ.isLoading} isFetching={agingQ.isFetching} rowKey="id" scrollLabel="存放明细表格" emptyText="暂无库存数据" />
+      <KeepAliveSection active={!agingQ.isError && !agingQ.isPaused}>
+        <DataTable virtualized preserveFocus columns={agingCols} data={list} loading={agingQ.isLoading} isFetching={agingQ.isFetching} rowKey="id" scrollLabel="存放明细表格" emptyText="暂无库存数据" />
       </KeepAliveSection>
 
       <InventoryAgingQueryDialog

@@ -112,7 +112,7 @@ test('AGING-Q02 后台数据变化失败恢复不覆盖草稿或应用新筛选'
     await act(async () => { await query.invalidateQueries({ queryKey: [listKey] }) })
     await wait(() => expect(cache()?.state.status).toBe(status === 200 ? 'success' : 'error'))
     expect(fields()).toEqual(draft); expect(document.activeElement).toBe(input)
-    expect(Object.fromEntries(listRequests().at(-1)!.searchParams)).toEqual({ staleDays: '90', page: '1', pageSize: '200' })
+    expect(Object.fromEntries(listRequests().at(-1)!.searchParams)).toEqual({ staleDays: '90', page: '1', pageSize: '500', readMode: 'snapshot' })
   }
 })
 test('AGING-Q03 父页重渲染保留未应用字段与焦点', async () => {
@@ -130,23 +130,23 @@ test('AGING-Q05 取消重开载入已应用条件，reset仅改草稿并保持�
   await click('取消', dialog()); await openQuery(); expect(fields()).toEqual(applied)
   await click('重置', dialog()); expect(fields()).toEqual(applied); expect(listRequests()).toHaveLength(before)
   await click('查询', dialog()); await act(async () => { await query.invalidateQueries({ queryKey: [listKey] }) })
-  expect(Object.fromEntries(listRequests().at(-1)!.searchParams)).toEqual({ staleDays: '90', page: '1', pageSize: '200' })
+  expect(Object.fromEntries(listRequests().at(-1)!.searchParams)).toEqual({ staleDays: '90', page: '1', pageSize: '500', readMode: 'snapshot' })
 })
 test('AGING-Q06 应用筛选、返回、重开和清空保留原本地查询合同', async () => {
   await ready(); await openQuery(); await edit(); await click('查询', dialog())
   await wait(() => expect(listRequests().at(-1)?.searchParams.get('keyword')).toBe(draft.keyword))
-  expect(Object.fromEntries(listRequests().at(-1)!.searchParams)).toEqual({ keyword: draft.keyword, warehouseId: '9', staleDays: '120', page: '1', pageSize: '200' })
+  expect(Object.fromEntries(listRequests().at(-1)!.searchParams)).toEqual({ keyword: draft.keyword, warehouseId: '9', staleDays: '120', page: '1', pageSize: '500', readMode: 'snapshot' })
   const original = path(), before = listRequests().length
   await click('切到旁页'); await click('返回原列表'); expect(path()).toBe(original); expect(listRequests()).toHaveLength(before)
   await click('查询'); await wait(() => expect(fields()).toEqual(draft)); await click('取消', dialog()); await click('清空')
   await act(async () => { await query.invalidateQueries({ queryKey: [listKey] }) })
-  expect(Object.fromEntries(listRequests().at(-1)!.searchParams)).toEqual({ staleDays: '90', page: '1', pageSize: '200' })
+  expect(Object.fromEntries(listRequests().at(-1)!.searchParams)).toEqual({ staleDays: '90', page: '1', pageSize: '500', readMode: 'snapshot' })
   await openQuery(); expect(fields()).toEqual(applied)
 })
 test('AGING-Q07 回车应用当前全部草稿', async () => {
   await ready(); await openQuery(); await edit(); await act(async () => keyword().dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })))
   await wait(() => expect(listRequests().at(-1)?.searchParams.get('keyword')).toBe(draft.keyword))
-  expect(document.querySelector('[role="dialog"]')).toBeNull(); expect(Object.fromEntries(listRequests().at(-1)!.searchParams)).toEqual({ keyword: draft.keyword, warehouseId: '9', staleDays: '120', page: '1', pageSize: '200' })
+  expect(document.querySelector('[role="dialog"]')).toBeNull(); expect(Object.fromEntries(listRequests().at(-1)!.searchParams)).toEqual({ keyword: draft.keyword, warehouseId: '9', staleDays: '120', page: '1', pageSize: '500', readMode: 'snapshot' })
 })
 
 test('明确从未出库的记录也进入滞销口径，库龄单独从本仓起算', async () => {
@@ -172,4 +172,87 @@ test('明确从未出库的记录也进入滞销口径，库龄单独从本仓�
     ['2026-08-12 00:00', '正常'],
   ])
   expect(host.textContent).not.toContain('（积压）')
+})
+
+test('存放时长各档使用实际单位和不重叠的天数，未计成本带来源说明', async () => {
+  const buckets = [
+    { bucket: '0-30', skuCount: 3, totalQty: null, totalValue: 84, unitTotals: [
+      { skuCount: 1, unit: '米', totalQty: 28.5 },
+      { skuCount: 1, unit: '箱', totalQty: 4 },
+      { skuCount: 1, unit: '只', totalQty: 120 },
+    ] },
+    { bucket: '30-60', skuCount: 1, totalQty: 12, totalValue: 0, zeroCostSkuCount: 1, unitTotals: [{ unit: '盒', skuCount: 1, totalQty: 12 }] },
+    { bucket: '60-90', skuCount: 1, totalQty: null, totalValue: 0, unitTotals: [{ unit: null, skuCount: 1, totalQty: null }] },
+    { bucket: '90+', skuCount: 1, totalQty: 10, totalValue: 10 },
+  ]
+  const list = [{ ...row(1), totalValue: 0, unitCost: 0, unitCostSource: 'zero_fallback' }, { ...row(2), unit: null }]
+  respondList = () => response({ success: true, data: {
+    list, pagination: { page: 1, pageSize: 500, total: list.length }, buckets, staleDays: 90, asOfDate: '2026-12-30',
+  } })
+  await ready()
+  const strip = host.querySelector('dl')!
+  expect([...strip.querySelectorAll('dt')].map(dt => dt.textContent)).toEqual(['0–29 天', '30–59 天', '60–89 天', '90 天及以上'])
+  expect(strip.textContent).not.toContain('件')
+  const cells = strip.querySelectorAll('dd')
+  for (const value of ['28.5 米', '4 箱', '120 只']) expect(cells[0].textContent).toContain(value)
+  expect(cells[1].textContent).toContain('12 盒')
+  expect(cells[1].textContent).toContain('1 个按 0 估值')
+  expect(cells[2].textContent).toContain('单位待核')
+  expect(cells[3].textContent).toContain('单位待核')
+  expect(host.querySelector('td[data-column-key="totalQty"]')?.textContent).toContain('1 个')
+  expect(host.querySelectorAll('td[data-column-key="totalQty"]')[1]?.textContent).toContain('单位待核')
+  expect(host.querySelector('td[data-column-key="qty30_60"]')?.textContent).toBe('—')
+  expect(host.textContent).toContain('2026-12-30')
+  const trigger = host.querySelector<HTMLButtonElement>('[aria-label="查看合成报表商品1的当前估值来源"]')
+  expect(trigger?.textContent).toBe('¥0.00')
+  await act(async () => trigger!.click())
+  expect(document.body.textContent).toContain('当前按0估值')
+  await click('切到旁页')
+  expect(document.body.textContent).not.toContain('当前按0估值')
+})
+
+test('权限收回时清除原明细，不能继续展示上次读到的库存', async () => {
+  respondList = () => listResponse(4)
+  await ready()
+  expect(host.textContent).toContain('合成报表商品4')
+  respondList = () => response({ success: false, message: '仓库范围已变更' }, 403)
+  await act(async () => { await query.invalidateQueries({ queryKey: [listKey] }) })
+  await wait(() => expect(cache()?.state.status).toBe('error'))
+  expect(host.textContent).not.toContain('合成报表商品4')
+  expect(host.textContent).toContain('存放明细加载失败')
+})
+
+test('跨批超限保留全量估值，明示明细范围，表格避免挂载五千行', async () => {
+  respondList = url => {
+    const page = Number(url.searchParams.get('page'))
+    const list = Array.from({ length: 500 }, (_, i) => row((page - 1) * 500 + i + 1))
+    const buckets = [{ bucket: '0-30', skuCount: 5203, totalQty: 5203, totalValue: 5203, unitTotals: [{ unit: '米', skuCount: 5203, totalQty: 5203 }] }]
+    return response({ success: true, data: {
+      list, pagination: { page, pageSize: 500, total: 5203 }, buckets, staleDays: 90, snapshotId: 'same-set',
+    } })
+  }
+  await ready()
+  expect(listRequests()).toHaveLength(10)
+  expect(host.textContent?.replaceAll(',', '')).toContain('已加载 5000 / 共 5203')
+  expect(host.querySelector('dl')?.textContent?.replaceAll(',', '')).toContain('5203 米')
+  expect(host.querySelectorAll('tbody tr').length).toBeLessThan(100)
+}, 15000)
+
+test('单位统计缺行时不显示残缺小计，多单位按需展开并能关闭', async () => {
+  const unitTotals = ['盒', '包', '米', '筒', '只'].map((unit, i) => ({ unit, skuCount: 1, totalQty: 100 + i }))
+  const buckets = [
+    { bucket: '0-30', skuCount: 5, totalQty: null, totalValue: 10, unitTotals },
+    { bucket: '30-60', skuCount: 6, totalQty: null, totalValue: 20, unitTotals },
+  ]
+  respondList = () => response({ success: true, data: {
+    list: [row(1)], pagination: { page: 1, pageSize: 500, total: 1 }, buckets, staleDays: 90,
+  } })
+  await ready()
+  expect(host.querySelectorAll('dd')[1].textContent).toContain('单位待核')
+  expect(host.textContent).not.toContain('104 只')
+  await click('分单位查看（5 项）')
+  expect(document.body.textContent).toContain('100 盒')
+  expect(document.body.textContent).toContain('104 只')
+  await click('切到旁页')
+  expect(document.body.textContent).not.toContain('104 只')
 })

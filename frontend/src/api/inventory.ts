@@ -650,10 +650,19 @@ export const saveStockPoliciesApi = async (items: Array<{ productId: number; war
 
 // ─── 存放时长与滞销报表（文档 09）──────────────────────────────────────────────────
 
-export interface AgingBucket { bucket: string; skuCount: number; totalQty: number; totalValue: number }
+export interface AgingBucket {
+  bucket: string
+  skuCount: number
+  totalQty: number | null
+  totalValue: number
+  unitTotals?: Array<{ unit: string | null; skuCount: number; totalQty: number | null }>
+  zeroCostSkuCount?: number
+}
 export interface AgingItem {
   id: string
-  productId: number; productCode: string; productName: string; unit: string
+  productId: number; productCode: string; productName: string; unit: string | null
+  unitCost?: number
+  unitCostSource?: 'avg_cost' | 'cost_price' | 'zero_fallback'
   articleNumber: string | null; spec: string | null; color: string | null
   warehouseId: number; warehouseName: string
   qty0_30: number; qty30_60: number; qty60_90: number; qty90p: number
@@ -661,14 +670,19 @@ export interface AgingItem {
   lastOutboundAt: string | null; daysSinceOutbound: number | null; isStale: boolean
 }
 interface InventoryAgingReport {
+  asOfDate?: string | null
+  snapshotId?: string
+  truncated?: boolean
   buckets: AgingBucket[]
   list: AgingItem[]
   pagination: { page: number; pageSize: number; total: number }
   staleDays: number
 }
 
-export const getInventoryAgingApi = (p: { page?: number; pageSize?: number; keyword?: string; warehouseId?: number | null; staleDays?: number }) =>
-  apiClient.get<InventoryAgingReport>('/inventory/aging', { params: p })
+export const getInventoryAgingApi = (p: { page?: number; pageSize?: number; keyword?: string; warehouseId?: number | null; staleDays?: number }, signal?: AbortSignal) =>
+  apiClient.get<InventoryAgingReport>('/inventory/aging', {
+    params: { ...p, readMode: 'snapshot' }, signal, listBatchSize: 500, skipGlobalError: true,
+  })
 
 // ─── 库存初始化导入（POST /import/stock）────────────────────────────────────────────────
 
