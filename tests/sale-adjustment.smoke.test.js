@@ -585,6 +585,115 @@ async function scenarioCrossLayerPartialPicks(log, ctx, token) {
     JSON.stringify({ detailStatus: card.status, listStatus: page.status, listed: Boolean(listed) }))
 }
 
+async function scenarioRemovedLine(log, ctx, token, both) {
+  log.section(both ? '两批任务先后移除同一商品，各自归还自己的预占' : '已整行移除的实拣商品仍待归还，其他任务可独立改单')
+  const { pool, http, warehouse, location, customer } = ctx
+  const { reservationDocumentDelta } = require('../backend/scripts/audit-reservation-ledger.cjs')
+  const must = response => {
+    if (!response.ok) throw new Error('整行移除夹具失败 ' + response.status + ' ' + response.data.code)
+    return response.data.data
+  }
+  const product = async () => {
+    const item = { code: randomRef('ADJ-RM'), name: '整行移除测试商品', unit: '件' }
+    const [created] = await pool.query('INSERT INTO product_items(code,name,unit,sale_price_a) VALUES (?,?,?,10)',
+      [item.code, item.name, item.unit])
+    return { ...item, id: Number(created.insertId) }
+  }
+  const a = await product(), b = await product()
+  const seed = (product, qty) => seedActiveContainer(pool, { product, warehouse, qty, locationId: location.id })
+  const first = await seed(a, 1), second = await seed(a, 1)
+  const other = both ? await seed(a, 2) : null
+  await seed(b, 4)
+  const sale = must(await http.post('/api/sale', { token, json: {
+    customerId: Number(customer.id), customerName: customer.name, warehouseId: Number(warehouse.id), warehouseName: warehouse.name,
+    items: [...itemsFrom(a, both ? 4 : 2), ...itemsFrom(b, 4)],
+  } }))
+  const base = '/api/sale/' + sale.id
+  must(await http.post(base + '/reserve', { token }))
+  const lines = await dbQuery(pool, 'SELECT id, product_id FROM sale_order_items WHERE order_id=? ORDER BY product_id', [sale.id])
+  const dispatch = async items => {
+    must(await http.post(base + '/ship', { token, json: { items: items.map(({ id }) => ({ id: Number(id), qty: 2 })) } }))
+    const [task] = await dbQuery(pool, 'SELECT task_id FROM sale_orders WHERE id=?', [sale.id])
+    return Number(task.task_id)
+  }
+  const sibling = await dispatch(both ? lines : [lines[1]])
+  if (both) {
+    const [item] = await dbQuery(pool, 'SELECT id FROM warehouse_task_items WHERE task_id=? AND product_id=?', [sibling, a.id])
+    await pickContainer(ctx, token, { taskId: sibling, itemId: item.id, container: other, product: a, qty: 2 })
+  }
+  const taskId = await dispatch(lines)
+  const [item] = await dbQuery(pool, 'SELECT id FROM warehouse_task_items WHERE task_id=? AND product_id=?', [taskId, a.id])
+  for (const container of [first, second]) await pickContainer(ctx, token, { taskId, itemId: item.id, container, product: a, qty: 1 })
+  const adjust = must(await requestAdjustment(ctx, token, sale.id, itemsFrom(b, 2), {}, taskId))
+  const detail = must(await http.get('/api/warehouse-tasks/adjustments/' + adjust.adjustmentId, { token }))
+  const entries = detail.items.find(i => Number(i.productId) === a.id).containerReturns
+  const delta = (connection = pool) => dbQuery(connection, `SELECT * FROM (${reservationDocumentDelta}) d WHERE ref_type='sale_order' AND id=?`, [sale.id])
+  const check = async (name, expected) => {
+    const rows = await delta()
+    log.assert(name, rows.length === expected && rows.every(r => Number(r.product_id) === a.id), JSON.stringify(rows))
+  }
+  const confirm = entry => http.post('/api/warehouse-tasks/adjustments/container-returns/' + entry.id + '/confirm',
+    { token, headers: ctx.pdaHeaders({ 'X-Request-Key': randomRef('removed') }), json: { targetLocationId: Number(location.id) } })
+  const present = () => dbQuery(pool, 'SELECT id FROM sale_order_items WHERE order_id=? AND product_id=?', [sale.id, a.id])
+  log.assert('两件实物待归还，原商品行只在同品仍有剩余需求时保留', entries.length === 2 && (await present()).length === (both ? 1 : 0))
+  await check('整行移除待归还与本单有效预占相符', 0)
+  must(await confirm(entries[0]))
+  await check('一箱已归还，另一箱未归还，仍保留整项预占', 0)
+  const key = randomRef('sibling')
+  const changeOther = () => requestAdjustment(ctx, token, sale.id, itemsFrom(b, 1), { 'X-Request-Key': key }, sibling)
+  const quantities = async () => (await dbQuery(pool,
+    'SELECT product_id,quantity,reserved FROM inventory_stock WHERE warehouse_id=? AND product_id IN (?) ORDER BY product_id',
+    [warehouse.id, [a.id, b.id]])).map(r => [Number(r.quantity), Number(r.reserved)])
+  if (both) {
+    const adjusted = must(await changeOther())
+    const next = must(await http.get('/api/warehouse-tasks/adjustments/' + adjusted.adjustmentId, { token }))
+    const last = next.items.find(i => Number(i.productId) === a.id).containerReturns[0]
+    log.assert('两个任务均移除同一商品，原行消失并保留四件预占', !(await present()).length &&
+      JSON.stringify(await quantities()) === '[[4,4],[4,3]]')
+    await check('两份待归还应一起对账，不能把四件预占报为串单', 0)
+    await pool.query('UPDATE sale_order_adjustment_container_returns SET qty=1 WHERE id=?', [last.id])
+    const refused = await confirm(entries[1])
+    log.assert('另一批次的归还明细矛盾，不允许本批越过核对', refused.status === 409 &&
+      refused.data.code === 'ADJUSTMENT_RETURN_RESERVATION_MISMATCH' && JSON.stringify(await quantities()) === '[[4,4],[4,3]]')
+    await pool.query('UPDATE sale_order_adjustment_container_returns SET qty=2 WHERE id=?', [last.id])
+    const done = await confirm(entries[1])
+    log.assert('第一批可单独办完归还，仅释放自己两件', done.ok && JSON.stringify(await quantities()) === '[[4,2],[4,3]]',
+      JSON.stringify({ status: done.status, code: done.data.code }))
+    await check('一批已归还，未办完批次仍有两件预占', 0)
+    const final = await confirm(last)
+    log.assert('第二批单独办完，保留其他商品三件', final.ok && JSON.stringify(await quantities()) === '[[4,0],[4,3]]',
+      JSON.stringify({ status: final.status, code: final.data.code }))
+    await check('两批办完，无多余预占和待归还记录', 0)
+    return
+  }
+  const txn = await pool.getConnection()
+  try {
+    await txn.beginTransaction()
+    await txn.query(`INSERT INTO warehouse_task_items(task_id,product_id,product_code,product_name,unit,required_qty,picked_qty)
+      VALUES (?,?,?,?,?,1,0)`, [sibling, a.id, a.code, a.name, a.unit])
+    log.assert('整行已删，其他任务却有未完成的同品需求，不得用待还量抵平', (await delta(txn)).length === 1)
+  } finally {
+    try { await txn.rollback() } finally { txn.release() }
+  }
+  await pool.query('UPDATE sale_order_adjustment_container_returns SET qty=2 WHERE id=?', [entries[1].id])
+  await check('实际归还记录合计错误时不可按待归还抵平', 1)
+  const blocked = await changeOther()
+  log.assert('归还事实矛盾时保留单据，不能继续改另一任务', blocked.status === 409 &&
+    blocked.data.code === 'SALE_RESERVATION_LEDGER_MISMATCH', JSON.stringify({ status: blocked.status, code: blocked.data.code }))
+  await pool.query('UPDATE sale_order_adjustment_container_returns SET qty=1 WHERE id=?', [entries[1].id])
+  const changed = await changeOther()
+  log.assert('恢复待归还依据后同键调整另一任务，不误挡合法预占', changed.ok && changed.data.data.pending === false,
+    JSON.stringify({ status: changed.status, code: changed.data.code }))
+  const during = await quantities()
+  log.assert('其他任务减量不提前释放待归还的两件', JSON.stringify(during) === '[[2,2],[4,3]]', JSON.stringify(during))
+  must(await confirm(entries[1]))
+  await check('全部归还后不再计入待归还', 0)
+  const after = await quantities()
+  const [head] = await dbQuery(pool, 'SELECT total_amount FROM sale_orders WHERE id=?', [sale.id])
+  log.assert('经 PDA 确认后只释放已删商品，保留另一商品三件及三十元', JSON.stringify(after) === '[[2,0],[4,3]]' &&
+    Number(head.total_amount) === 30, JSON.stringify(after))
+}
+
 async function scenarioSharedReservation(log, ctx, token, mode) {
   log.section(`同仓同品分批预占：${mode}`)
   const { pool, http, warehouse, location } = ctx
@@ -1347,6 +1456,8 @@ async function main() {
     await scenarioDecimalAdjustment(log, ctx, token)
     await scenarioAdjustmentLedger(log, ctx, token, false)
     await scenarioAdjustmentLedger(log, ctx, token, true)
+    await scenarioRemovedLine(log, ctx, token, false)
+    await scenarioRemovedLine(log, ctx, token, true)
   } catch (error) {
     log.assert('销售改单烟雾测试无未捕获异常', false, error?.stack || error?.message || String(error))
   } finally {

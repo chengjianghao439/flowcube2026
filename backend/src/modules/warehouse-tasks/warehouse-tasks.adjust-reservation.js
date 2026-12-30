@@ -1,6 +1,7 @@
 'use strict'
 
 const AppError = require('../../utils/AppError')
+const { readPendingRemovedReturns } = require('../sale/sale.pending-return-ledger')
 const { lockStockDimension } = require('../../engine/containerEngine')
 const { partialReleaseByProduct } = require('../../engine/reservationEngine')
 const { WT_STATUS } = require('../../constants/warehouseTaskStatus')
@@ -20,7 +21,18 @@ async function hasSharedReservation(conn, { sale, item, warehouseId, target, act
     [sale.id, item.product_id, sale.warehouse_id, warehouseId],
   )
   if (lines.length > 1 || (!lines.length && target > 0)) throw invalidAdjustmentReservation()
-  if (!lines.length) return false // 整行移除，按原单任务或旧队列规则核对。
+  if (!lines.length) {
+    const pending = (await readPendingRemovedReturns(conn, sale.id)).filter(row =>
+      Number(row.product_id) === Number(item.product_id) && Number(row.warehouse_id) === warehouseId)
+    if (!pending.some(row => Number(row.item_id) === Number(item.id)) || pending.some(row => Number(row.valid) !== 1)) {
+      throw invalidAdjustmentReservation()
+    }
+    const total = pending.reduce((sum, row) => roundQty(sum + Number(row.pending_return_qty)), 0)
+    if (total === active) return true
+    if (pending.length !== 1) throw invalidAdjustmentReservation()
+    // 单任务历史队列还可能保留未拣层的预占，仍交由下方完整的旧单校验。
+    return false
+  }
   const line = lines[0]
   const quantity = Number(line.quantity)
   const shipped = Number(line.shipped_qty)

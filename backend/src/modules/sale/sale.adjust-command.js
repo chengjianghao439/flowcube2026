@@ -723,7 +723,7 @@ async function executeAdjustmentWithConn(conn, id, input, helpers, { ownsTransac
     )
   }
   // 申请至确认之间可能有其他任务完成。已锁定销售单，在重建行或释放预占前重新核对。
-  await assertReservationLedger(conn, orderRow, authRows)
+  await assertReservationLedger(conn, orderRow, authRows, { checkRemovedReturns: targetTaskId != null })
   const hydrated = await hydrateSaleInput(conn, {
     customerId: orderRow.customer_id,
     warehouseId: orderRow.warehouse_id,

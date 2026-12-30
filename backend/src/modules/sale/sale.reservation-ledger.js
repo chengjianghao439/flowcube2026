@@ -1,6 +1,7 @@
 'use strict'
 
 const AppError = require('../../utils/AppError')
+const { readPendingRemovedReturns } = require('./sale.pending-return-ledger')
 
 function mismatch() {
   return new AppError('销售单累计已占与实发、有效预占不一致，请核对原销售单及各仓预占记录', 409, 'SALE_RESERVATION_LEDGER_MISMATCH')
@@ -15,7 +16,7 @@ function units(value) {
 
 // 预览在同一个只读快照内。写入口在锁定销售单、复核仓库范围及回放回执后调用，
 // 同单变更以单头锁串行化。此处不能在商品与库存维度锁前反向锁预占明细。
-async function assertReservationLedger(conn, order, items) {
+async function assertReservationLedger(conn, order, items, { checkRemovedReturns = false } = {}) {
   if (order.commercial_model === 'kit-v1') return
   const outstanding = new Map()
   for (const item of items) {
@@ -26,6 +27,16 @@ async function assertReservationLedger(conn, order, items) {
     const active = (outstanding.get(key) || 0) + (reserved - shipped)
     if (!Number.isSafeInteger(active)) throw mismatch()
     outstanding.set(key, active)
+  }
+  if (checkRemovedReturns) {
+    const returns = await readPendingRemovedReturns(conn, order.id)
+    for (const row of returns) {
+      if (Number(row.valid) !== 1) throw mismatch()
+      const key = `${row.product_id}:${row.warehouse_id}`
+      const total = (outstanding.get(key) || 0) + units(row.pending_return_qty)
+      if (!Number.isSafeInteger(total)) throw mismatch()
+      outstanding.set(key, total)
+    }
   }
   const [ledger] = await conn.query(
     `SELECT product_id, warehouse_id, SUM(qty) AS active_qty, MIN(qty) AS minimum_qty

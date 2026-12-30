@@ -344,7 +344,7 @@ async function submitAdjustmentRequest(saleOrderId, input, helpers) {
         [id],
       ))[0]
       : await originalSaleItems(conn, id)
-    await assertReservationLedger(conn, orderRow, oldItemRows)
+    await assertReservationLedger(conn, orderRow, oldItemRows, { checkRemovedReturns: targetTaskId != null })
     const folded = commercial ? commercial.items : normalizeFixedSaleItems(items, oldItemRows)
 
     if (targetTaskId == null) {

@@ -93,6 +93,10 @@ function adjustmentFixture({
         assert.match(sql, /FOR SHARE/)
         return [frozen ? [frozen] : []]
       }
+      if (sql.includes('FROM sale_order_adjustments h')) {
+        assert.deepEqual([...params], [order.id])
+        return [[]]
+      }
       if (sql.includes('FROM sale_order_items')) return [[line, ...extraLines]]
       if (sql.includes('FROM stock_reservations')) {
         assert.deepEqual([...params], [order.id])

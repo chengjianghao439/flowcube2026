@@ -8,6 +8,7 @@ const { scanOrdinaryReceivables } = require('./audit-ordinary-receivables.cjs')
 const { saleReceivableProjection } = require('./audit-sale-receivables.cjs')
 const { advanceRefundJoins, refundOrderJoin, advanceRefundTotals } = require('../src/modules/payments/advance-refund-proof')
 const tables = ['sale_orders', 'sale_order_items', 'warehouse_tasks', 'warehouse_task_items',
+  'sale_order_adjustments', 'sale_order_adjustment_items', 'sale_order_adjustment_container_returns',
   'purchase_orders', 'purchase_order_items', 'purchase_return_items', 'inbound_tasks', 'inbound_task_items',
   'sale_dispatch_groups', 'sale_dispatch_component_money', 'sale_commercial_groups', 'sale_commercial_refund_receipts',
   'sale_return_items', 'return_task_items', 'sale_ordinary_return_bases', 'sale_ordinary_return_receipts',

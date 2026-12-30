@@ -1,5 +1,7 @@
 'use strict'
 
+const { pendingRemovedReturns } = require('../src/modules/sale/sale.pending-return-ledger')
+
 // 在同一只读快照中按单据类型、单据主键、商品和仓库合并两边事实。
 // 使用 UNION ALL 后再汇总，保留任意一侧缺行的维度，也避免多次预占和多行退货相乘。
 // 普通销售累计已占包含已发数量。套单另有组件与归还规则，不能按普通行推断。
@@ -11,6 +13,10 @@ WITH quantities AS (
     FROM sale_orders s
     JOIN sale_order_items i ON i.order_id=s.id
    WHERE s.deleted_at IS NULL AND s.status IN (2,3,6) AND NOT (s.commercial_model <=> 'kit-v1')
+  UNION ALL
+  SELECT 'sale_order', p.sale_order_id, p.product_id, p.warehouse_id,
+         IF(p.valid=1,p.pending_return_qty,0),0,0,p.valid<>1
+    FROM (${pendingRemovedReturns}) p
   UNION ALL
   SELECT 'sale_order', r.ref_id, r.product_id, r.warehouse_id, 0, r.qty, r.qty<=0, 0
     FROM stock_reservations r
