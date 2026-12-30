@@ -86,4 +86,4 @@ async function scanShippedContainers(conn) {
   }
 }
 
-module.exports = { scanShippedContainers }
+module.exports = { retentionDays, scanShippedContainers }

@@ -29,6 +29,7 @@ test('一致性扫描：状态口径、真实异常与完整计数', async t => 
     await verifyFrozenPayables(t, c)
     await verifyReservationCoverage(t, c)
     await verifyShipmentEvidence(t, c)
+    await verifyContainerBalances(t, c)
     await verifyPartyChecks(t, c)
     await verifyRefundChecks(t, c)
     await verifyReceiptChecks(t, c)
@@ -959,5 +960,113 @@ async function verifyShipmentEvidence(t, c) {
         else process.env[key] = val
       }
     }
+  }))
+}
+
+// 用当前事务上的真实引擎生成双向流水。初始为空和由整件拆出的盒均可补货。
+async function verifyContainerBalances(t, c) {
+  await t.test('成对流水批量核对完整计数，样本最多一百条', () => withFixture(c, async () => {
+    const size = 3000, first = 6100000, invalid = 136
+    const boxes = [], movements = []
+    for (let i = 0; i < size; i++) {
+      const source = first + 2 * i, target = source + 1
+      boxes.push([source, 'I' + source, 1, 7, 0, 2, 'transfer', 'transfer', 17],
+        [target, 'B' + target, 2, 0, 7, 1, 'manual', 'plastic_box_create', null])
+      movements.push([source, source, source, 7], [target, source, source, i < invalid ? 6.99 : 7])
+    }
+    await c.query(`INSERT INTO inventory_containers
+      (id,barcode,container_type,initial_qty,remaining_qty,status,source_type,source_ref_type,source_ref_id,product_id,warehouse_id)
+      VALUES ?`, [boxes.map(row => [...row, 6111, 6122])])
+    await c.query(`INSERT INTO inventory_logs
+      (container_id,ref_id,log_source_ref_id,quantity,product_id,warehouse_id,type,move_type,ref_type,log_source_type,operator_id)
+      VALUES ?`, [movements.map(row => [...row, 6111, 6122, 3, 12, 'container_split', 'container_split', 1])])
+    const check = checks.find(x => x.id === 'container_quantities')
+    const start = Date.now()
+    let n = 0
+    const result = await check.scan({ query(sql, values) {
+      n++
+      assert.match(sql, /^\s*(?:SELECT|WITH)\b/)
+      return c.query(sql, values)
+    } })
+    t.diagnostic('核对 3000 个散件盒用时 ' + (Date.now() - start) + ' ms，执行 ' + n + ' 条 SQL')
+    assert.equal(n, 2)
+    assert.equal(result.reviewed, size)
+    assert.equal(result.count, invalid)
+    assert.equal(result.explained, size - invalid)
+    assert.equal(result.samples.length, 100)
+    assert.ok(result.samples.every((r, i) => Number(r.id) === first + i * 2 + 1))
+  }))
+
+  await t.test('合法拆合流入可超过盒初始量，按实物方向逐条核对两侧流水', () => withFixture(c, async () => {
+    const ce = require('../backend/src/engine/containerEngine')
+    const [p] = await c.query("INSERT INTO product_items(code,name,unit,allow_decimal_qty) VALUES('BOX-AUD','调整回归','米',1)")
+    const [w] = await c.query("INSERT INTO inventory_warehouses(code,name) VALUES('BOX-AUD','拆合回归仓')")
+    const productId = p.insertId, warehouseId = w.insertId
+    const whole = qty => ce.createContainer(c, {
+      productId, warehouseId, initialQty: qty, unit: '米', sourceType: ce.SOURCE_TYPE.TRANSFER,
+      sourceRefId: productId, sourceRefType: 'transfer', containerStatus: ce.CONTAINER_STATUS.ACTIVE,
+    })
+    const fill = async (targetContainerId, qty) => {
+      const src = await whole(qty)
+      await ce.splitContainer(c, { containerId: src.containerId, qty, targetContainerId })
+      return src.containerId
+    }
+    const { containerId: box } = await ce.createContainer(c, {
+      productId, warehouseId, initialQty: 0, unit: '米', sourceType: 'manual', sourceRefType: 'plastic_box_create',
+      barcodePrefix: 'B', containerType: 2, containerStatus: ce.CONTAINER_STATUS.ACTIVE,
+    })
+    const source = await fill(box, 10.05)
+    await fill(box, 3.20)
+    await ce.extractFromPlasticBoxToTask(c, { productId, warehouseId, taskId: 3001, boxContainerId: box, qty: 0.05 })
+    const original = await whole(9)
+    const split = await ce.splitContainer(c, { containerId: original.containerId, qty: 4.50 })
+    await ce.confirmSplitContainer(c, { barcode: split.newBarcode, pdaWarehouseId: warehouseId })
+    const second = split.newContainerId
+    await fill(second, 6)
+    const ordinary = (await whole(3)).containerId
+    const negative = (await whole(7)).containerId
+    const missing = (await whole(8)).containerId
+    const selected = [box, second, ordinary, negative, missing]
+    const observed = async () => {
+      const check = checks.find(x => x.id === 'container_quantities')
+      const { samples, reviewed, explained, count } = await check.scan(c)
+      assert.equal(reviewed, explained + count)
+      return samples.map(row => Number(row.id)).filter(id => selected.includes(id)).sort((a, b) => a - b)
+    }
+    await c.query('UPDATE inventory_containers SET remaining_qty=3.01 WHERE id=?', [ordinary])
+    await c.query('UPDATE inventory_containers SET remaining_qty=-0.01 WHERE id=?', [negative])
+    await c.query("UPDATE inventory_containers SET container_type=2,initial_qty=0,barcode='B870011',source_type='manual',source_ref_type='plastic_box_create' WHERE id=?", [missing])
+    const flagged = [ordinary, negative, missing]
+    const [[totals]] = await c.query('SELECT SUM(remaining_qty) qty FROM inventory_containers WHERE id IN (?,?)', [box, second])
+    assert.equal(Number(totals.qty), 23.7)
+    assert.deepEqual(await observed(), flagged)
+    const vary = async (sql, params, expected = [box, ...flagged]) => {
+      await c.query('SAVEPOINT change_one_fact')
+      try {
+        const [changed] = await c.query(sql, params)
+        assert.equal(changed.affectedRows, 1)
+        assert.deepEqual(await observed(), expected)
+      } finally { await c.query('ROLLBACK TO SAVEPOINT change_one_fact') }
+    }
+    const sourceLine = ' WHERE ref_type=\'container_split\' AND ref_id=? AND container_id=?'
+    await vary('DELETE FROM inventory_logs' + sourceLine, [source, source])
+    await vary('UPDATE inventory_logs SET quantity=10.04' + sourceLine, [source, source])
+    await vary('UPDATE inventory_logs SET warehouse_id=warehouse_id+1' + sourceLine, [source, source])
+    await vary('UPDATE inventory_logs SET product_id=product_id+1' + sourceLine, [source, box])
+    await vary('UPDATE inventory_logs SET after_qty=before_qty+1' + sourceLine, [source, box])
+    await vary('UPDATE inventory_logs SET log_source_ref_id=0' + sourceLine, [source, source])
+    await vary('UPDATE inventory_logs SET created_at=DATE_SUB(NOW(),INTERVAL 1 DAY)' + sourceLine, [source, box])
+    await vary('UPDATE inventory_containers SET has_transfer_history=1 WHERE id=?', [box])
+    await vary('UPDATE inventory_containers SET initial_qty=10.04 WHERE id=?', [source])
+    await vary('UPDATE inventory_containers SET remaining_qty=13.19 WHERE id=?', [box])
+    await vary('UPDATE inventory_containers SET remaining_qty=13.21 WHERE id=?', [box])
+    await vary('UPDATE inventory_containers SET status=1, remaining_qty=1 WHERE id=?', [source])
+    await vary('UPDATE inventory_containers SET created_at=DATE_SUB(NOW(), INTERVAL 400 DAY) WHERE id=?', [box])
+    await vary('UPDATE inventory_containers SET initial_qty=4.49 WHERE id=?', [second], [second, ...flagged])
+    await vary('UPDATE inventory_containers SET deleted_at=NOW() WHERE id=?', [ordinary], [negative, missing])
+    await vary(`INSERT INTO inventory_logs (container_id,product_id,warehouse_id,move_type,type,ref_type,ref_id,
+        log_source_type,log_source_ref_id,quantity,before_qty,after_qty)
+      SELECT container_id,product_id,warehouse_id,move_type,type,ref_type,ref_id,log_source_type,log_source_ref_id,
+        quantity,before_qty,after_qty FROM inventory_logs` + sourceLine, [source, box])
   }))
 }

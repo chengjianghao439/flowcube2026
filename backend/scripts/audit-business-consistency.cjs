@@ -3,6 +3,7 @@
 const path = require('node:path')
 const { reservationDocumentDelta } = require('./audit-reservation-ledger.cjs')
 const { scanPurchasePayables } = require('./audit-purchase-payables.cjs')
+const { scanContainerBalances } = require('./audit-container-balances.cjs')
 const { scanShippedContainers } = require('./audit-shipped-containers.cjs')
 const { scanOrdinaryReceivables } = require('./audit-ordinary-receivables.cjs')
 const { saleReceivableProjection } = require('./audit-sale-receivables.cjs')
@@ -329,7 +330,7 @@ add('reservation_coverage', `WITH bindings AS (
     FROM physical d LEFT JOIN inventory_containers c ON c.product_id=d.product_id AND c.warehouse_id=d.warehouse_id
       AND c.status=1 AND c.deleted_at IS NULL
     GROUP BY d.product_id,d.warehouse_id,d.required_qty HAVING d.required_qty>COALESCE(SUM(c.remaining_qty),0)`)
-add('container_quantities', `SELECT id,barcode,status,initial_qty,remaining_qty FROM inventory_containers WHERE deleted_at IS NULL AND (remaining_qty<0 OR remaining_qty>initial_qty+0.0001)`)
+checks.push({ id: 'container_quantities', interpretation: 'mismatch', scan: scanContainerBalances })
 // 2026-09-17 验收新增：孤儿容器与锁泄漏。全库只有 1 个外键、4 个触发器，
 // 引用完整性几乎完全靠应用层，物理删除脚本一旦介入就会留下这类脏数据
 // （实测开发库：11 个 ACTIVE 容器指向不存在的商品，合计 5,003 单位）。
