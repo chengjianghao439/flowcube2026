@@ -271,3 +271,12 @@ test('其他出库两件商品交错多行实扣和整单回滚', t => require('
 test('独立报废单的参考估价、执行快照和字段上限', t => require('./helpers/disposalValuation')(t, {
   warehouseId: ctx.warehouse.id, prefix, operator: { userId: ctx.warehouseUser.id, realName: '测试作业员' }, approver: operator,
 }))
+
+test('报废分行实扣、成本和台账在同一事务，任何缺行都须回滚', async t => {
+  const unbind = await require('./helpers/printClientIdentity').bindSmokePrintUse(ctx, 'container_label')
+  try {
+    await require('./helpers/disposalBatch')(t, {
+      warehouseId: ctx.warehouse.id, prefix, operator: { userId: ctx.warehouseUser.id, realName: '测试作业员' }, approver: operator,
+    })
+  } finally { await unbind() }
+})

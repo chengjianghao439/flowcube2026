@@ -1,7 +1,7 @@
 const { pool } = require('../../config/db')
 const { withReadSnapshot } = require('../../utils/readSnapshot')
 const AppError = require('../../utils/AppError')
-const { assertQtyPrecision, assertQtyScale } = require('../../utils/qtyPrecision')
+const { assertQtyScale } = require('../../utils/qtyPrecision')
 const { roundQty } = require('../../utils/unitConversion')
 const { generateDailyCode } = require('../../utils/codeGenerator')
 const { scopeFilter, assertInScope } = require('../../utils/warehouseScope')
@@ -10,7 +10,7 @@ const { lockStatusRow, compareAndSetStatus } = require('../../utils/statusTransi
 const { beginCreationOperationRequest, beginResourceOperationRequest, completeOperationRequest } = require('../../utils/operationRequest')
 const { outboundScanIntent } = require('../warehouse-tasks/outbound-scan-intent')
 const { MOVE_TYPE, writeOutboundItemLogs, movementMismatch } = require('../../engine/inventoryEngine')
-const { deductOrderLines } = require('./stock-outbound.deduction')
+const { deductOrderLines, scanEvidence, enqueueFinalLabels } = require('../warehouse-tasks/outbound-deduction')
 const { SOURCE_TYPE } = require('../../engine/containerEngine')
 const { prepareApplication } = require('./stock-outbound.application')
 
@@ -353,54 +353,15 @@ async function executeByPda(id, { scans, operator, requestKey, scopeWarehouseIds
       [id],
     )
     if (!items.length) throw new AppError('其他出库单无商品明细', 400)
-    const itemMap = new Map(items.map(it => [Number(it.id), it]))
-
-    const scansByItem = new Map()
-    const scanPrecisionChecks = []
-    for (const s of scans) {
-      const itemId = Number(s.itemId)
-      const item = itemMap.get(itemId)
-      if (!item) throw new AppError(`出库明细 #${itemId} 不属于本单`, 400)
-      const rawQty = Number(s.qty)
-      assertQtyScale(rawQty, '扫码出库数量')
-      if (!(rawQty > 0)) throw new AppError('扫码出库数量必须大于 0', 400)
-      scanPrecisionChecks.push({ productId: Number(item.product_id), qty: rawQty, label: '扫码出库数量' })
-      const list = scansByItem.get(itemId) || []
-      list.push({ containerId: Number(s.containerId), qty: roundQty(rawQty) })
-      scansByItem.set(itemId, list)
-    }
-    await assertQtyPrecision(conn, scanPrecisionChecks)
-    for (const item of items) {
-      const itemScans = scansByItem.get(Number(item.id)) || []
-      const sum = itemScans.reduce((acc, s) => acc + Math.round(s.qty * 100), 0) / 100
-      const reqQty = roundQty(Number(item.required_qty))
-      if (sum !== reqQty) {
-        throw new AppError(`商品「${item.product_name}」扫码数量 ${sum} 与申请量 ${reqQty} 不一致，请核对后再确认`, 400, 'SCAN_QTY_MISMATCH')
-      }
-    }
-
-    const { byItem, productIds: lockProductIds } = await deductOrderLines(conn, Number(row.warehouse_id), items, scansByItem)
+    const warehouseId = Number(row.warehouse_id)
+    const { byItem, productIds: lockProductIds } = await deductOrderLines(conn, { warehouseId, items, scans })
+    const { scanInsertRows, labels } = scanEvidence({
+      id, items, byItem, operator, deviceId,
+      labelKey: (item, d) => `stock_outbound_${id}_${item.id}_${d.containerId}_${d.remainingAfter}`,
+    })
     const logs = []
-    const scanInsertRows = []
-    // 同一箱可对应多行。实扣按行留痕，标签只用整单扣完后的余量。
-    const reprintTargets = new Map()
     for (const item of items) {
-      const { before, after, primaryDeductContainerId, deducted } = byItem.get(Number(item.id))
-      for (const d of deducted) {
-        scanInsertRows.push([
-          id, Number(item.id), d.containerId, d.barcode, d.taken, d.remainingAfter,
-          deviceId ?? null, operator?.userId ?? null, operator?.realName ?? null,
-        ])
-        reprintTargets.set(d.containerId, {
-          containerId: d.containerId,
-          barcode: d.barcode,
-          containerType: d.containerType,
-          qty: d.remainingAfter,
-          productName: item.product_name,
-          requestPurpose: 'reprint',
-          jobUniqueKey: `stock_outbound_${id}_${item.id}_${d.containerId}_${d.remainingAfter}`,
-        })
-      }
+      const { before, after, primaryDeductContainerId } = byItem.get(Number(item.id))
       logs.push({
         moveType: MOVE_TYPE.MANUAL_OUT,
         type: 2,
@@ -429,28 +390,14 @@ async function executeByPda(id, { scans, operator, requestKey, scopeWarehouseIds
     )
     if (updated.affectedRows !== items.length) throw movementMismatch()
     await writeOutboundItemLogs(conn, logs)
-    if (scanInsertRows.length) {
-      const [recorded] = await conn.query(
-        `INSERT INTO stock_outbound_order_scans
-           (order_id, item_id, container_id, barcode, deducted_qty, remaining_after, device_id, scanned_by, scanned_by_name)
-         VALUES ?`,
-        [scanInsertRows],
-      )
-      if (recorded.affectedRows !== scanInsertRows.length) throw movementMismatch()
-    }
-    let printJobIds = []
-    if (reprintTargets.size) {
-      const { enqueueQtyChangedContainerLabels } = require('../print-jobs/print-jobs.service')
-      const printRes = await enqueueQtyChangedContainerLabels({
-        conn,
-        warehouseId: Number(row.warehouse_id),
-        createdBy: operator?.userId ?? null,
-        containers: [...reprintTargets.values()],
-        retirePriorQuantities: true,
-      })
-      const createdPrintIds = Array.isArray(printRes?.printJobIds) ? printRes.printJobIds : (Array.isArray(printRes?.jobIds) ? printRes.jobIds : [])
-      if (createdPrintIds.length) printJobIds = createdPrintIds
-    }
+    const [recorded] = await conn.query(
+      `INSERT INTO stock_outbound_order_scans
+         (order_id, item_id, container_id, barcode, deducted_qty, remaining_after, device_id, scanned_by, scanned_by_name)
+       VALUES ?`,
+      [scanInsertRows],
+    )
+    if (recorded.affectedRows !== scanInsertRows.length) throw movementMismatch()
+    const printJobIds = await enqueueFinalLabels(conn, warehouseId, operator, labels)
 
     await compareAndSetStatus(conn, {
       table: 'stock_outbound_orders',

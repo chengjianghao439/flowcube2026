@@ -14,10 +14,11 @@ const handlingGuards = require('./disposal.handling.target-guards')
  */
 
 const { pool } = require('../../config/db')
-const { assertQtyPrecisionWith, assertQtyPrecision, productQtyPolicy } = require('../../utils/qtyPrecision')  // 商品级数量精度开关（迁移 254）
+const { assertQtyPrecisionWith, productQtyPolicy } = require('../../utils/qtyPrecision')  // 商品级数量精度开关（迁移 254）
 const AppError = require('../../utils/AppError')
-const { MOVE_TYPE, writeInventoryLog } = require('../../engine/inventoryEngine')
-const { deductFromSpecificContainers, SOURCE_TYPE, lockStockDimension } = require('../../engine/containerEngine')
+const { MOVE_TYPE, writeOutboundItemLogs, movementMismatch } = require('../../engine/inventoryEngine')
+const { SOURCE_TYPE } = require('../../engine/containerEngine')
+const { deductOrderLines, scanEvidence, enqueueFinalLabels } = require('../warehouse-tasks/outbound-deduction')
 const { roundQty } = require('../../utils/unitConversion')
 const { generateDailyCode } = require('../../utils/codeGenerator')
 const { lockStatusRow, compareAndSetStatus } = require('../../utils/statusTransition')
@@ -515,100 +516,34 @@ async function dispose(id, operator, scopeWarehouseIds = null, requestKey = null
     if (conversion) throw new AppError('旧整单已签认处理来源，不可再独立执行，请沿各来源原业务处理', 409, 'DISPOSAL_ALREADY_CONVERTED')
     const rule = assertStatusAction('inventoryDisposal', 'dispose', row.status)
     const items = await lockScrapItems(conn, id)
-    await assertQtyPrecision(conn, items.map(item => ({ productId: item.product_id, qty: item.quantity, label: '报废数量' })))
+    const warehouseId = Number(row.warehouse_id)
+    // 只取当前纯成本，已有商品确无成本可按零留痕，缺少商品记录不能推断为零。
+    const productIds = [...new Set(items.map(item => Number(item.product_id)))].sort((a, b) => a - b)
+    const [costRows] = await conn.query(
+      `SELECT id, COALESCE(NULLIF(avg_cost, 0), NULLIF(cost_price, 0), 0) AS pure_unit_cost
+         FROM product_items WHERE id IN (?) ORDER BY id FOR SHARE`, [productIds])
+    const pureCostMap = new Map(costRows.map(r => [Number(r.id), Number(r.pure_unit_cost)]))
+    if (productIds.some(productId => !Number.isFinite(pureCostMap.get(productId)))) throw movementMismatch()
 
-    const { assertQtyScale } = require('../../utils/qtyPrecision')
-    const itemMap = new Map(items.map(it => [Number(it.id), it]))
-    const scansByItem = new Map()
-    const scanPrecisionChecks = []
-    for (const s of scans) {
-      const itemId = Number(s.itemId)
-      const item = itemMap.get(itemId)
-      if (!item) throw new AppError(`报废明细 #${itemId} 不属于本处置单`, 400)
-      const rawQty = Number(s.qty)
-      assertQtyScale(rawQty, '扫码报废数量')
-      if (!(rawQty > 0)) throw new AppError('扫码报废数量必须大于 0', 400)
-      scanPrecisionChecks.push({ productId: Number(item.product_id), qty: rawQty, label: '扫码报废数量' })
-      const list = scansByItem.get(itemId) || []
-      list.push({ containerId: Number(s.containerId), qty: roundQty(rawQty) })
-      scansByItem.set(itemId, list)
-    }
-    await assertQtyPrecision(conn, scanPrecisionChecks)
-    for (const item of items) {
-      const itemScans = scansByItem.get(Number(item.id)) || []
-      const scannedSum = roundQty(itemScans.reduce((acc, s) => acc + s.qty, 0))
-      const expected = roundQty(Number(item.quantity))
-      if (Math.abs(scannedSum - expected) > 1e-6) {
-        throw new AppError(`商品「${item.product_name}」扫码报废数量 ${scannedSum} 与审批数量 ${expected} 不一致`, 400, 'DISPOSAL_SCAN_QTY_MISMATCH')
-      }
-    }
-
-    // 统一加锁顺序：先按 product_id 升序取 inventory_stock 维度锁，再做容器扣减（与盘点提交同序，
-    // 防止与出库/上架的「先 stock 后容器」顺序相反造成 ABBA 死锁，见 containerEngine.lockStockDimension 注释）。
-    const lockProductIds = [...new Set(items.map(i => Number(i.product_id)))].sort((a, b) => a - b)
-    for (const productId of lockProductIds) {
-      await lockStockDimension(conn, productId, Number(row.warehouse_id))
-    }
-
-    // 读取报废执行时刻的纯不含税单位成本快照（永不回落 sale_price，专供会计 1901/1405 报废凭证使用）
-    const [costRows] = lockProductIds.length
-      ? await conn.query(
-        `SELECT id, COALESCE(NULLIF(avg_cost, 0), NULLIF(cost_price, 0), 0) AS pure_unit_cost
-           FROM product_items WHERE id IN (?) FOR SHARE`,
-        [lockProductIds],
-      )
-      : [[]]
-    const pureCostMap = new Map(costRows.map(r => [Number(r.id), Number(r.pure_unit_cost || 0)]))
-
+    const { byItem } = await deductOrderLines(conn, { warehouseId, items, scans, disposal: true })
+    const { scanInsertRows, labels } = scanEvidence({
+      id, items, byItem, operator, deviceId,
+      labelKey: (item, d) => `disposal_deduct_${id}_${d.containerId}`,
+    })
     // 回执沿用审批单锁内快照。历史参考估值和执行时的纯成本分开保留。
     const disposedValue = Number(row.total_value)
     const ledgerRows = []
-    const scanInsertRows = []
-    const printJobIds = []
+    const logs = []
     for (const item of items) {
       const { product_id, product_name, quantity, unit, unit_value, dispose_type } = item
-      const unitCostSnapshot = pureCostMap.get(Number(product_id)) ?? 0
-      const itemScans = scansByItem.get(Number(item.id)) || []
-      const beforeAfter = await deductFromSpecificContainers(conn, {
-        productId: product_id,
-        productName: product_name,
-        warehouseId: Number(row.warehouse_id),
-        allocations: itemScans,
-        respectReserved: true,
-      })
-      for (const d of beforeAfter.deducted) {
-        scanInsertRows.push([
-          id, Number(item.id), d.containerId, d.barcode, d.taken, d.remainingAfter,
-          deviceId ?? null, operator?.userId ?? null, operator?.realName ?? null,
-        ])
-      }
-      if (beforeAfter.deducted.length) {
-        const { enqueueQtyChangedContainerLabels } = require('../print-jobs/print-jobs.service')
-        const printRes = await enqueueQtyChangedContainerLabels({
-          conn,
-          warehouseId: Number(row.warehouse_id),
-          createdBy: operator?.userId ?? null,
-          retirePriorQuantities: true,
-          containers: beforeAfter.deducted.map(d => ({
-            containerId: d.containerId,
-            barcode: d.barcode,
-            containerType: d.containerType,
-            qty: d.remainingAfter,
-            productName: product_name,
-            requestPurpose: 'reprint',
-            jobUniqueKey: `disposal_deduct_${id}_${d.containerId}`,
-          })),
-        })
-        const createdPrintIds = Array.isArray(printRes?.printJobIds) ? printRes.printJobIds : (Array.isArray(printRes?.jobIds) ? printRes.jobIds : [])
-        if (createdPrintIds.length) printJobIds.push(...createdPrintIds)
-      }
-
+      const unitCostSnapshot = pureCostMap.get(Number(product_id))
+      const beforeAfter = byItem.get(Number(item.id))
       ledgerRows.push([id, row.disposal_no, product_id, item.product_code, product_name, unit,
         quantity, unit_value, unitCostSnapshot, Number(row.warehouse_id), row.warehouse_name,
         `${row.disposal_no} 报废`, operator.userId, operator.realName])
 
       // 写库存变动日志（与盘点盘亏同口径，type=2 出库方向）
-      await writeInventoryLog(conn, {
+      logs.push({
         moveType: MOVE_TYPE.DISPOSAL,
         type: 2,
         productId: product_id,
@@ -629,15 +564,19 @@ async function dispose(id, operator, scopeWarehouseIds = null, requestKey = null
       })
     }
 
-    if (scanInsertRows.length) await conn.query(
+    const printJobIds = await enqueueFinalLabels(conn, warehouseId, operator, labels)
+    await writeOutboundItemLogs(conn, logs)
+    const [recorded] = await conn.query(
       `INSERT INTO inventory_disposal_scans
        (disposal_id, disposal_item_id, container_id, barcode, qty, remaining_after, device_id, scanned_by, scanned_by_name) VALUES ?`,
       [scanInsertRows],
     )
-    if (ledgerRows.length) await conn.query(
+    if (recorded.affectedRows !== scanInsertRows.length) throw movementMismatch()
+    const [scrapped] = await conn.query(
       `INSERT INTO disposal_scrapped
        (disposal_id, disposal_no, product_id, product_code, product_name, unit, quantity, unit_value, unit_cost_snapshot,
         warehouse_id, warehouse_name, remark, scrapped_by, scrapped_by_name) VALUES ?`, [ledgerRows])
+    if (scrapped.affectedRows !== ledgerRows.length) throw movementMismatch()
     await compareAndSetStatus(conn, {
       table: 'inventory_disposal_orders', id, fromStatus: rule.from, toStatus: rule.to, entityName: '处置单',
     })
@@ -650,7 +589,7 @@ async function dispose(id, operator, scopeWarehouseIds = null, requestKey = null
     await conn.commit()
     try {
       const { notifyFulfillment } = require('../fulfillment/fulfillment.refresh')
-      for (const pid of lockProductIds) {
+      for (const pid of productIds) {
         notifyFulfillment('stock', `${pid}:${Number(row.warehouse_id)}`)
       }
     } catch { /* 履约刷新不阻断已提交的报废回执 */ }
