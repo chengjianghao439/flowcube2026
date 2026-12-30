@@ -127,6 +127,8 @@
 
 找货和上架位置随 `smoke:backend-business-invariants` 执行 `tests/helpers/rackBindingScope.js`，覆盖同码异仓、错架、调拨、任务结束、停用和建议读取期间新绑定。另跑 `test:security-scan-remediation` 和 `smoke:inbound-progressive-putaway` 核对原权限与上架落账行为。
 
+主位复验随 `smoke:backend-business-invariants` 执行 `tests/helpers/rackPrimarySelection.js`。覆盖停用或错架不能设主、所有备选不可用、最早有效备选、另一设备并发设主及备选正在变更时回滚。
+
 商品绑货架另核对 `tests/helpers/rackBindingWrites.js` 随 `smoke:backend-business-invariants` 执行的双连接扫码。覆盖首次命中后停用、删除或出现第二个匹配，同货号多规格，忙碌箱码，主位清单回读失败及两台设备同时首次扫。搭配 `npm run test:product-rack-bindings`、`npm run test:round2-runtime` 核实绑定回包及诊断脱敏。
 
 货架与库位并发写入随下方同一组命令复验，区域与打印联动另跑 `npm run dev:test-db -- smoke:print-queue`。检查 PDA 新绑定与删除互斥、先建库位后改码、修改库位期间同码重建、旧式货架文本、并发同仓重码和货架回读失败回滚。

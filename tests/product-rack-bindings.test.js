@@ -134,6 +134,15 @@ test('rack-bindings.service：首次绑定自动设主、重复扫幂等返回�
         const rows = bindingsTable.filter(b => b.warehouse_id === Number(params[0]) && b.product_id === Number(params[1]) && !b.deleted_at)
         return [rows.map(r => ({ ...r }))]
       }
+      if (s.startsWith('SELECT b.id FROM product_rack_bindings b')) {
+        assert.match(s, /r\.warehouse_id = b\.warehouse_id/)
+        assert.match(s, /l\.warehouse_id = b\.warehouse_id/)
+        assert.match(s, /r\.status = 1 AND \(b\.location_id IS NULL OR l\.status = 1\)/)
+        assert.match(s, /ORDER BY b\.id ASC LIMIT 1 FOR SHARE OF r, l NOWAIT/)
+        const next = bindingsTable.find(b => !b.deleted_at && b.warehouse_id === params[0] && b.product_id === params[1]
+          && (params[2] == null || b.id === params[2]))
+        return [next ? [{ id: next.id }] : []]
+      }
       if (s.startsWith('UPDATE product_rack_bindings SET is_primary = 0')) {
         for (const b of bindingsTable) {
           if (b.warehouse_id === Number(params[2]) && b.product_id === Number(params[3]) && !b.deleted_at) b.is_primary = 0

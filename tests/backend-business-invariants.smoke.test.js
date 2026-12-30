@@ -110,6 +110,10 @@ test('上架和查货统一核对货架定位、容器现仓及读快照', { tim
   await require('./helpers/rackBindingScope').verifyRackBindingScope(t, pool)
 })
 
+test('商品主位与解绑递补只选择同仓同架的有效位置', { timeout: 30000 }, async t => {
+  await require('./helpers/rackPrimarySelection').verifyPrimarySelection(t, pool)
+})
+
 test('库位换仓保留带货库位的归属', async t => {
   const locations = require('../backend/src/modules/locations/locations.service')
   const [a] = await pool.query('INSERT INTO inventory_warehouses(code,name) VALUES (?,?)', [prefix + 'A', prefix])
