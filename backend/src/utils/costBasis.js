@@ -16,6 +16,13 @@ function effectiveCostSql(alias = 'p') {
   return `COALESCE(NULLIF(${alias}.avg_cost, 0), NULLIF(${alias}.cost_price, 0), 0)`
 }
 
+/** 与 effectiveCostSql 同序。零兜底表示未找到非零成本，不代表已经核定零成本。 */
+function effectiveCostSourceSql(alias = 'p') {
+  return `CASE WHEN NULLIF(${alias}.avg_cost, 0) IS NOT NULL THEN 'avg_cost'
+               WHEN NULLIF(${alias}.cost_price, 0) IS NOT NULL THEN 'cost_price'
+               ELSE 'zero_fallback' END`
+}
+
 /** 含税/不含税采购单价折算为不含税单位成本（保留 4 位小数） */
 function calcNetPurchaseUnitCost(unitPrice, taxIncluded = 0, taxRate = 0) {
   const price = Number(unitPrice)
@@ -65,6 +72,7 @@ function recalcAvgCostOnRemoval({ totalQtyAfter, removedQty, currentAvgCost, rem
 
 module.exports = {
   effectiveCostSql,
+  effectiveCostSourceSql,
   calcNetPurchaseUnitCost,
   recalcAvgCostOnInbound,
   recalcAvgCostOnRemoval,

@@ -116,7 +116,9 @@ async function main() {
         const column = name => sheet.columns.find(c => c.values[1] === name)?.values.slice(2)
         return { status: r.status, codes: column('编码'), names: column('名称'), warehouses: column('仓库'),
           counts: column('在库条码数'), capacities: column('容量'), productCodes: column('商品编码'),
-          quantities: column('库存数量')?.map(Number), changes: column('变动数量')?.map(Number) }
+          quantities: column('库存数量')?.map(Number), changes: column('变动数量')?.map(Number),
+          stockNumbers: column('库存数量'), costs: column('成本单价'), stockValues: column('库存价值'),
+          costSources: column('成本来源'), valuationNotes: column('估值说明') }
       }
       const payload = await r.json()
       if (method === 'POST' && path === '' && payload.data?.id) remember(tables[mod], payload.data.id)

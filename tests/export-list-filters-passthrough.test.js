@@ -449,3 +449,30 @@ test('空串与 null 的筛选不应被当成非法值导致导出报错', async
     )
   }
 })
+
+test('当前库存表仅把能精确往返的常规小数写成数字，保留范围和超限拒绝', async () => {
+  const { pool } = require(offlineDbPath)
+  const { EXPORT_MAX_ROWS } = require('../backend/src/utils/exportRows')
+  const queries = []
+  const samples = ['-0.000001', '123456789.123456', '1234567890.123456', '-987654320246345.678766']
+  pool.query = async (sql, params) => {
+    queries.push({ sql, params })
+    return [queries.length === 1
+      ? samples.map(value => ({ quantity: '1.00', cost_price: '3.0400', unit_cost_source: 'avg_cost', value }))
+      : new Array(EXPORT_MAX_ROWS + 1)]
+  }
+  try {
+    const book = await exportService.getStockExportPayload([7])
+    assert.deepEqual(book.rows.map(r => r.value), [-0.000001, 123456789.123456, samples[2], samples[3]])
+    assert.deepEqual(book.rows.map(r => r.cost_price), [3.04, 3.04, 3.04, 3.04])
+    assert.equal(book.rows[0].quantity, 1)
+    await assert.rejects(exportService.getStockExportPayload([]), { code: 'EXPORT_ROW_LIMIT_EXCEEDED' })
+  } finally {
+    pool.query = unexpectedDbCall
+  }
+  assert.equal(queries.length, 2)
+  assert.match(queries[0].sql, /ip\.warehouse_id IN \(\?\)/)
+  assert.deepEqual(queries[0].params, [[7], EXPORT_MAX_ROWS + 1])
+  assert.doesNotMatch(queries[0].sql, /sale_price/)
+  assert.match(queries[1].sql, /1=0/)
+})

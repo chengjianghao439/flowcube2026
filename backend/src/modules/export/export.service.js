@@ -250,14 +250,17 @@ async function getInboundTasksExportPayload(query) {
 
 async function getStockExportPayload(scopeOrQuery = null) {
   const filters = !scopeOrQuery || Array.isArray(scopeOrQuery) ? { scopeWarehouseIds: scopeOrQuery } : scopeOrQuery
+  const { effectiveCostSql, effectiveCostSourceSql } = require('../../utils/costBasis')
+  const { stockCells } = require('./inventory-cells')
+  const cost = effectiveCostSql('p')
   const projection = require('../inventory/inventoryProjection').getInventoryDisplayProjectionSql()
   async function fetchRows(conn) {
     const categories = filters.categoryId ? (await conn.query('SELECT id, path FROM product_categories'))[0] : []
     const { where, baseParams } = require('../inventory/inventory.filters').displayWhere(filters, categories)
     const [rows] = await conn.query(
       `SELECT p.code,p.name,c.name AS category_name,p.unit,w.name AS warehouse_name,
-        ip.quantity,COALESCE(NULLIF(p.cost_price, 0), p.sale_price, 0) AS cost_price,
-        ROUND(ip.quantity * COALESCE(NULLIF(p.cost_price, 0), p.sale_price, 0),4) AS value
+        ip.quantity, ${cost} AS cost_price, ${effectiveCostSourceSql('p')} AS unit_cost_source,
+        ip.quantity * (${cost}) AS value
        FROM ${projection} ip
        JOIN product_items p ON ip.product_id=p.id
        JOIN inventory_warehouses w ON ip.warehouse_id=w.id AND w.deleted_at IS NULL
@@ -272,6 +275,8 @@ async function getStockExportPayload(scopeOrQuery = null) {
   const rows = filters.categoryId
     ? await require('../../utils/readSnapshot').withReadSnapshot(pool, fetchRows)
     : await fetchRows(pool)
+  assertExportLimit(rows.length)
+  const cells = rows.map(stockCells)
   return buildExportPayload({
     filenamePrefix: '当前库存',
     sheetName: '库存',
@@ -283,9 +288,11 @@ async function getStockExportPayload(scopeOrQuery = null) {
       { header: '仓库', key: 'warehouse_name', width: 16 },
       { header: '库存数量', key: 'quantity', width: 12 },
       { header: '成本单价', key: 'cost_price', width: 12 },
-      { header: '库存价值', key: 'value', width: 14 },
+      { header: '库存价值', key: 'value', width: 28 },
+      { header: '成本来源', key: 'cost_source_text', width: 18 },
+      ...(cells.some(row => row.valuation_note) ? [{ header: '估值说明', key: 'valuation_note', width: 38 }] : []),
     ],
-    rows,
+    rows: cells,
   })
 }
 

@@ -1,3 +1,4 @@
+const { effectiveCostSql, effectiveCostSourceSql } = require('../../utils/costBasis')
 const AppError = require('../../utils/AppError')
 const { normalizePagination } = require('../../utils/pagination')
 const { pool } = require('../../config/db')
@@ -8,12 +9,12 @@ const { scopeFilter } = require('../../utils/warehouseScope')
  * 不读缓存、不写、不 FOR UPDATE，不碰任何库存扣减判定。全程接仓库数据权限 scopeFilter(c.warehouse_id)。
  *
  * 库龄 = NOW() − 容器 created_at（本仓落库起算；调拨/拆分新建容器会从头计，页面注明）。
- * 金额 = remaining_qty × COALESCE(NULLIF(avg_cost,0), NULLIF(cost_price,0), sale_price, 0)（估值展示，不作账）。
+ * 金额按当前不含税单位成本估算。无非零均价及进价时按零估值，出库快照和实际账款不受影响。
  * 呆滞 = 某商品×某仓仍有在库，且从未出库或最近出库距今超过 staleDays 个业务日历日。
  */
 
-// remaining_qty × 持有成本（avg_cost 优先，回落 cost_price / sale_price）
-const VALUE_EXPR = 'c.remaining_qty * COALESCE(NULLIF(p.avg_cost,0), NULLIF(p.cost_price,0), p.sale_price, 0)'
+const UNIT_COST = effectiveCostSql('p')
+const VALUE_EXPR = `c.remaining_qty * (${UNIT_COST})`
 const AGE_EXPR = 'DATEDIFF(NOW(), c.created_at)'
 
 /** 库龄分布：概览分桶（0-30/30-60/60-90/90+）+ 明细列表（每「商品×仓库」一行，含呆滞标记） */
@@ -73,6 +74,7 @@ async function getInventoryAging({ page = 1, pageSize = 20, keyword = '', wareho
             ROUND(SUM(c.remaining_qty * ${AGE_EXPR}) / NULLIF(SUM(c.remaining_qty),0), 1)   AS avg_age_days,
             MAX(${AGE_EXPR})                                                                AS max_age_days,
             SUM(${VALUE_EXPR})                                                              AS total_value,
+            ${UNIT_COST} AS unit_cost, ${effectiveCostSourceSql('p')} AS unit_cost_source,
             lo.last_outbound_at,
             DATEDIFF(NOW(), lo.last_outbound_at) AS days_since_outbound
      FROM inventory_containers c
@@ -116,6 +118,8 @@ async function getInventoryAging({ page = 1, pageSize = 20, keyword = '', wareho
       avgAgeDays: r.avg_age_days != null ? Number(r.avg_age_days) : 0,
       maxAgeDays: r.max_age_days != null ? Number(r.max_age_days) : 0,
       totalValue: Number(r.total_value),
+      unitCost: Number(r.unit_cost),
+      unitCostSource: r.unit_cost_source,
       lastOutboundAt: r.last_outbound_at,
       daysSinceOutbound,
       isStale,

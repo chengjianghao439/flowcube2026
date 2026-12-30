@@ -65,6 +65,7 @@ module.exports = async function inventoryFilters({ code, insert, mark, own, othe
     verify('PDA 指定别仓无行 ' + name, (await excel(path + '&warehouseId=' + other, token)).productCodes, [])
     verify('PDA 缺会话不得导出 ' + name, (await excel(path, '')).status, 403)
   }
+  await require('./inventoryCostCells')({ excel, insert, mark, own, pool, read, verify })
   for (const [list, report, fields] of [
     ['overview', 'stock', ['warehouseId', 'categoryId']],
     ['logs', 'inventory-logs', ['warehouseId', 'productId', 'type']],
