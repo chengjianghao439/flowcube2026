@@ -163,9 +163,11 @@ export interface InventoryLocationQueryResult {
   containers: InventoryQueryContainer[]
 }
 
-export const queryInventoryByLocationApi = async (code: string, signal?: AbortSignal, paging = inventoryFirstPage) =>
+export const queryInventoryByLocationApi = async (
+  code: string, signal?: AbortSignal, paging = inventoryFirstPage, config?: AxiosRequestConfig,
+) =>
   apiClient.get<InventoryLocationQueryResult>('/inventory/query-by-location', {
-    params: { code, ...paging }, signal, listMode: 'paged',
+    ...config, params: { code, ...paging }, signal, listMode: 'paged',
     skipGlobalError: true,
     headers: { 'X-Client': 'pda' },
   })
@@ -506,9 +508,16 @@ export const getPendingConfirmContainersPagedApi = async (
   return pendingPage(res, page, pageSize, config?._pdaWarehouseId)
 }
 
+export interface SplitBarcodeConfirmation {
+  barcode: string
+  expectedContainer?: { containerId: number; productId?: number; qty?: number }
+  locationId?: number | null
+  expectedLocation?: { code: string; scan: string }
+}
+
 /** 扫码确认拆合/还原生成的新条码（待确认 → 正式生效在库，仅限 PDA） */
 export const confirmSplitBarcodeApi = async (
-  body: { barcode: string; locationId?: number | null },
+  body: SplitBarcodeConfirmation,
   config?: AxiosRequestConfig,
 ) =>
   apiClient.post<ConfirmSplitBarcodeResult>('/inventory/containers/confirm-barcode', body, {

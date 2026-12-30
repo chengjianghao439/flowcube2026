@@ -4,6 +4,7 @@ import { createRoot, type Root } from 'react-dom/client'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import * as api from '@/api/inventory'
+import * as locations from '@/api/locations'
 import { setApiClientBaseURL } from '@/api/client'
 import { useAuthStore } from '@/store/authStore'
 import { PERMISSIONS } from '@/lib/permission-codes'
@@ -29,8 +30,8 @@ const receipt = (id: number): api.ConfirmSplitBarcodeResult => ({
 const one = { items: [receipt(1)] }
 const two = { items: [receipt(1), receipt(2)] }
 const scan = vi.fn<typeof api.confirmSplitBarcodeApi>()
-const login = (id = 8) => useAuthStore.getState().login('offline', null, {
-  id, roleId: 5, username: '合成测试', permissions: [PERMISSIONS.PDA_WAREHOUSE_EXECUTE, PERMISSIONS.INVENTORY_CONTAINER_SPLIT],
+const login = (id = 8, read: string[] = []) => useAuthStore.getState().login('offline', null, {
+  id, roleId: 5, username: '合成测试', permissions: [PERMISSIONS.PDA_WAREHOUSE_EXECUTE, PERMISSIONS.INVENTORY_CONTAINER_SPLIT, ...read],
 } as User)
 
 function Page(props: UseNewBarcodeConfirmOptions) {
@@ -187,4 +188,180 @@ test('仓库未确定时不发送，重扫前不能接受旧仓回调', async ()
   device.warehouse = 8
   await act(async () => { expect(await old('I1')).toBe('ignored') })
   expect(scan).not.toHaveBeenCalled()
+})
+
+const conflict = (code = 'SPLIT_LOCATION_CHANGED') => Object.assign(new Error('请重新核对'), { status: 409, code })
+const target = { id: 42, code: 'A-18', barcode: 'R42', warehouseId: 8, status: 1 }
+const rebound = { ...receipt(1), locationId: 42, locationCode: 'A-18' }
+const verify = { containerId: 1, qty: 2, productId: 7 }
+const submit = async (value: string) => {
+  let outcome
+  await act(async () => { outcome = await state.handleScan(value) })
+  return outcome
+}
+async function requireTarget() {
+  login(8, [PERMISSIONS.LOCATION_VIEW])
+  scan.mockRejectedValueOnce(conflict()).mockResolvedValue(rebound)
+  const lookup = vi.spyOn(locations, 'getLocationByCodeApi').mockResolvedValue(target)
+  await render(two)
+  await submit('I1')
+  return lookup
+}
+
+test('提交已加载码时带上容器与商品数量，在生效前供服务端比对', async () => {
+  scan.mockRejectedValueOnce(conflict('SPLIT_CONTAINER_CHANGED'))
+  const refresh = vi.spyOn(qc, 'invalidateQueries')
+  await render(two)
+  expect(await submit('I1')).toBe('rejected')
+  expect(scan.mock.calls[0][0]).toEqual({ barcode: 'I1', expectedContainer: verify })
+  expect(refresh).toHaveBeenCalledWith({ queryKey: ['pda-pending-confirm-containers'] })
+  expect(state.replacement).toBeNull()
+  expect(state.confirmedCount).toBe(0)
+  expect(state.notice?.text).toContain('清单')
+})
+
+test('原库位失效后扫描目标仅核对，必须复扫原实物才可提交', async () => {
+  const lookup = await requireTarget()
+  expect(state.replacement?.barcode).toBe('I1')
+  expect(state.confirmedCount).toBe(0)
+  expect(await submit('r42')).toBe('accepted')
+  expect(lookup.mock.calls[0][0]).toBe('r42')
+  expect(lookup.mock.calls[0][1]).toMatchObject({ _pdaWarehouseId: 8, headers: { 'X-Client': 'pda' } })
+  expect(state.replacement?.location?.id).toBe(42)
+  expect(await submit('I2')).toBe('rejected')
+  expect(scan).toHaveBeenCalledTimes(1)
+  expect(await submit('i1')).toBe('accepted')
+  expect(scan.mock.calls[1][0]).toEqual({
+    barcode: 'I1', expectedContainer: verify, locationId: 42, expectedLocation: { code: 'A-18', scan: 'r42' },
+  })
+  expect(state.replacement).toBeNull()
+  expect(state.confirmedCount).toBe(1)
+  expect(state.sessionConfirmedCount).toBe(1)
+})
+
+test.each([{ warehouseId: 7 }, { code: '' }, { barcode: 'R43' }, { status: 2 }, { id: 0 }])('目标库位回包不匹配时不确认 %#', async bad => {
+  const read = await requireTarget()
+  read.mockResolvedValueOnce({ ...target, ...bad })
+  await submit('R42')
+  expect(read).toHaveBeenCalledTimes(1)
+  expect(scan).toHaveBeenCalledTimes(1)
+  expect(state.replacement?.location).toBeUndefined()
+  expect(state.notice?.tone).toBe('err')
+})
+
+test('不能查库位的拆合岗位不绕过既有读权限', async () => {
+  scan.mockRejectedValueOnce(conflict())
+  const detail = vi.spyOn(locations, 'getLocationByCodeApi')
+  const stock = vi.spyOn(api, 'queryInventoryByLocationApi')
+  await render(two)
+  await submit('I1')
+  expect(state.replacement).toBeNull()
+  expect(detail).not.toHaveBeenCalled()
+  expect(stock).not.toHaveBeenCalled()
+  expect(state.notice?.text).toContain('权限')
+})
+
+test('仅具库存读权限沿用找货入口，只读取一行，不猜测设备仓', async () => {
+  login(8, [PERMISSIONS.INVENTORY_VIEW])
+  scan.mockRejectedValueOnce(conflict()).mockResolvedValue(rebound)
+  const read = vi.spyOn(api, 'queryInventoryByLocationApi').mockResolvedValue({
+    location: { ...target, warehouseName: '样例仓' }, containers: [],
+    summary: { containerCount: 0, skuCount: 0, totalQty: 0 },
+  })
+  await render(two)
+  await submit('I1')
+  await submit('A-18')
+  expect(read).toHaveBeenCalledTimes(1)
+  expect(read.mock.calls[0][2]).toEqual({ page: 1, pageSize: 1 })
+  expect(scan).toHaveBeenCalledTimes(1)
+  await submit('I1')
+  expect(state.confirmedCount).toBe(1)
+})
+
+test('库位等锁变动时回到扫库位，绝不自动改投', async () => {
+  await requireTarget()
+  await submit('R42')
+  scan.mockRejectedValueOnce(conflict('SPLIT_TARGET_CHANGED'))
+  await submit('I1')
+  expect(scan).toHaveBeenCalledTimes(2)
+  expect(state.replacement).toMatchObject({ barcode: 'I1' })
+  expect(state.replacement?.location).toBeUndefined()
+  expect(state.confirmedCount).toBe(0)
+  expect(state.notice?.text).toContain('重新扫描')
+})
+
+test.each(['取消', '隐藏后重进', '切仓'])('%s丢弃迟到的库位结果与旧回调', async kind => {
+  const lookup = await requireTarget()
+  let release!: (value: typeof target) => void
+  lookup.mockImplementationOnce(() => new Promise(resolve => { release = resolve }))
+  let first!: Promise<unknown>
+  const stale = state.handleScan
+  act(() => { first = stale('R42') })
+  expect(lookup).toHaveBeenCalledTimes(1)
+  if (kind === '取消') act(() => state.cancelReplacement())
+  if (kind === '隐藏后重进') {
+    await render({ ...two, active: false })
+    await render(two)
+  }
+  if (kind === '切仓') act(() => { device.generation++; device.listeners.forEach(fn => fn()) })
+  await act(async () => { release(target); await first; await stale('I1') })
+  expect(lookup.mock.calls[0][1]?.signal?.aborted).toBe(true)
+  expect(scan).toHaveBeenCalledTimes(1)
+  expect(state.replacement).toBeNull()
+  expect(state.busy).toBe(false)
+})
+
+test.each([false, true])('复扫原码回执不是刚核对的库位，不声称已放到该目标，回放 %s', async alreadyConfirmed => {
+  await requireTarget()
+  await submit('R42')
+  scan.mockResolvedValue({ ...rebound, alreadyConfirmed, locationId: 43, locationCode: 'A-19' })
+  expect(await submit('I1')).toBe('rejected')
+  expect(state.notice?.text).toContain('库位')
+  expect(state.confirmedCount).toBe(0)
+  expect(state.sessionConfirmedCount).toBe(0)
+})
+
+test('仅有拆合菜单权限但没有 PDA 仓库执行资格时，新码回调不提交', async () => {
+  useAuthStore.getState().updateUser({ permissions: [PERMISSIONS.INVENTORY_CONTAINER_SPLIT] })
+  await render(one)
+  expect(await submit('I1')).toBe('ignored')
+  expect(scan).not.toHaveBeenCalled()
+})
+
+test('确认异常只允许复扫原码，失败后取消流程不会发送替代库位', async () => {
+  await requireTarget()
+  await submit('R42')
+  const old = state.handleScan
+  act(() => state.cancelReplacement())
+  expect(state.replacement).toBeNull()
+  await act(async () => { expect(await old('I1')).toBe('ignored') })
+  expect(scan).toHaveBeenCalledTimes(1)
+  scan.mockResolvedValue(receipt(2))
+  expect(await submit('I2')).toBe('accepted')
+  expect(scan.mock.calls[1][0].locationId).toBeUndefined()
+})
+
+test('全仓正在核对的码退出当前清单后，不保留旧替代库位', async () => {
+  login(8, [PERMISSIONS.LOCATION_VIEW])
+  vi.spyOn(locations, 'getLocationByCodeApi').mockResolvedValue(target)
+  scan.mockRejectedValueOnce(conflict())
+  await render({ ...two, restrictToLoadedItems: false })
+  await submit('I1')
+  await submit('R42')
+  const stale = state.handleScan
+  expect(state.replacement?.location?.id).toBe(42)
+  await render({ items: [receipt(2)], restrictToLoadedItems: false })
+  expect(state.replacement).toBeNull()
+  await act(async () => { expect(await stale('I1')).toBe('ignored') })
+  expect(scan).toHaveBeenCalledTimes(1)
+})
+
+test('替代库位提交时保留真正的业务拒绝，不用重新扫描提示覆盖商品精度错误', async () => {
+  await requireTarget()
+  await submit('R42')
+  scan.mockRejectedValueOnce(Object.assign(new Error('该商品仅允许整数数量'), { status: 400, code: 'QTY_INTEGER_REQUIRED' }))
+  await submit('I1')
+  expect(state.notice?.text).toContain('仅允许整数')
+  expect(state.replacement).toBeNull()
+  expect(state.confirmedCount).toBe(0)
 })

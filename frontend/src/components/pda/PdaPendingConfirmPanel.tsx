@@ -68,7 +68,7 @@ export default function PdaPendingConfirmPanel({ pending, active, canSplit, onBa
         ) : (
           <>
             {refreshError && <PendingRetry pending={pending} />}
-            {failures.length > 0 && (
+            {!confirm.replacement && failures.length > 0 && (
               <div role="alert" className="space-y-1 rounded-xl border border-destructive/30 bg-destructive/10 p-3 text-xs leading-5 text-destructive-ink">
                 <p className="font-semibold [overflow-wrap:anywhere]">
                   {failures.length} 张标签打印失败（{failures.slice(0, 3).join('、')}{failures.length > 3 ? '等' : ''}）
@@ -88,12 +88,12 @@ export default function PdaPendingConfirmPanel({ pending, active, canSplit, onBa
               confirm={confirm}
               readOnly={!canSplit}
             />
-            {nextError ? <PendingRetry pending={pending} next /> : more && !refreshError && (
+            {!confirm.replacement && (nextError ? <PendingRetry pending={pending} next /> : more && !refreshError && (
               <Button type="button" size="pda" variant="outline" className="w-full"
                 disabled={pending.fetching} onClick={() => { void pending.next() }}>
                 {pending.fetchingNext ? '加载中…' : `加载更多（已显示 ${items.length} / 共 ${total}）`}
               </Button>
-            )}
+            ))}
           </>
         )}
       </div>

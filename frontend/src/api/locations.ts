@@ -25,12 +25,20 @@ export async function deleteLocationApi(id: number, config?: Parameters<typeof a
   await apiClient.delete(`/locations/${id}`, config)
 }
 
-/** 按库位条码查库位（PDA 扫码库位确认用），查不到返回 null */
+interface ScannedLocation {
+  id: number
+  code: string
+  barcode?: string | null
+  warehouseId?: number | null
+  status?: number
+}
+
+/** 按库位编码或标签查找当前仓库的启用库位。 */
 export async function getLocationByCodeApi(
   code: string,
   config?: Parameters<typeof apiClient.get>[1],
-): Promise<{ id: number; code: string; warehouseId?: number | null } | null> {
-  const res = await apiClient.get<{ id: number; code: string; warehouseId?: number | null }>(`/locations/code/${encodeURIComponent(code)}`, { skipGlobalError: true, ...config })
+): Promise<ScannedLocation | null> {
+  const res = await apiClient.get<ScannedLocation>(`/locations/code/${encodeURIComponent(code)}`, { skipGlobalError: true, ...config })
   return res ?? null
 }
 

@@ -1,3 +1,4 @@
+import SplitLocationVerification from './SplitLocationVerification'
 import { PdaQuantityBadge } from '@/components/pda/PdaQuantityBadge'
 import { AlertTriangle, CircleCheck, MapPin, ScanBarcode } from 'lucide-react'
 import PdaBottomBar from '@/components/pda/PdaBottomBar'
@@ -35,6 +36,7 @@ export default function PdaNewBarcodeConfirmCard({
   readOnly = false,
 }: PdaNewBarcodeConfirmCardProps) {
   const { items, totalCount, restrictToLoadedItems, confirmedSet, confirmedCount, allConfirmed, pct, notice } = confirm
+  if (!readOnly && confirm.replacement) return <SplitLocationVerification confirm={confirm} />
   if (!items.length && totalCount <= 0) return null
   const displayTotal = totalCount > 0 ? totalCount : items.length
   const progressBadge = restrictToLoadedItems ? `${confirmedCount} / ${displayTotal}` : null
@@ -183,11 +185,15 @@ export function PdaNewBarcodeConfirmBottomBar({
       </PdaBottomBar>
     )
   }
+  const target = confirm.replacement
+  const scanTarget = target ? JSON.stringify([target.barcode, target.location?.id]) : 'new-label'
   return (
     <PdaBottomBar>
       <PdaScanner
+        key={scanTarget}
+        scanTarget={scanTarget}
         onScan={confirm.handleScan}
-        placeholder="扫描刚贴好的新条码确认"
+        placeholder={!target ? '扫描刚贴好的新条码确认' : target.location ? '复扫同一新条码' : '扫描实物所在库位'}
         busy={confirm.busy}
         disabled={confirm.busy || !confirm.active}
       />
