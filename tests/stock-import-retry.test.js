@@ -155,6 +155,7 @@ function fixture({ inputRows = batchRows, failSecondConnection = true, rejectFir
   }
   return {
     service: load('import.service.js'), stock, staged, targets, batches: () => batches, warehouseReads,
+    setRunScope(value) { Array.from(runs.values())[0].warehouse_ids = value },
     interruptAfterClaim() { interruptClaim = true },
     setBatchStatus(status) { initBatch.status = status },
     loadInit: overrides => load('import.stock-init.js', overrides),
@@ -707,4 +708,27 @@ test('期初展开在库箱只读取在途批次涉及的仓库商品组合，�
   assert.equal(result[0].items.length + result[1].items.length, 502)
   assert.equal(result[0].items.at(-1).bookContainers[0].barcode, 'T1000')
   assert.equal(result[1].items.at(-1).bookContainers[0].barcode, 'T1500')
+})
+
+test('损坏的原导入范围拒绝进度与重放，无法用不限仓账号将空值当全部仓库', async () => {
+  const f = fixture({ failSecondConnection: false })
+  await f.service.importStock(options)
+  const admin = { ...options, scopeWarehouseIds: null }
+  for (const invalid of ['{', 'null', '{}', 'true', [null], [0], ['1'], [[1]], [1,1], [1.5], [Number.MAX_SAFE_INTEGER + 1]]) {
+    f.setRunScope(invalid)
+    await assert.rejects(f.service.getStockImportStatus(admin), { code: 'STOCK_IMPORT_SCOPE_INVALID' })
+    await assert.rejects(f.service.importStock(admin), { code: 'STOCK_IMPORT_SCOPE_INVALID' })
+  }
+  f.setRunScope('[1]')
+  assert.equal((await f.service.getStockImportStatus(admin)).success, 2)
+  assert.equal((await f.service.importStock(options)).data.success, 2)
+  assert.equal(f.batches(), 1)
+  assert.equal(f.staged.length, 2)
+})
+
+test('直接查询期初批次只接受已定义的数值状态，错误不能查成全部未完结', async () => {
+  const init = fixture().loadInit({ '../../utils/warehouseScope': warehouseScope })
+  for (const status of [0, 7, 1.2, NaN, Infinity, true, {}, [1], '1', '']) {
+    await assert.rejects(init.listErpInitBatches([1], { status }), { code: 'INVALID_FILTER', statusCode: 400 })
+  }
 })

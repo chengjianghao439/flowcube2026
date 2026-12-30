@@ -699,11 +699,12 @@ async function run() {
       const form = new FormData()
       form.append('file', new Blob([buf], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }), 'stock-init-test.xlsx')
 
+      const runKey = randomRef('init-imp')
       const importRes = await fetch(`${ctx.baseUrl}/api/import/stock`, {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${token}`,
-          'X-Request-Key': randomRef('init-imp'),
+          'X-Request-Key': runKey,
         },
         body: form,
       })
@@ -722,7 +723,13 @@ async function run() {
       assert.ok(pendingRes.ok, `查询期初待核批失败: ${JSON.stringify(pendingRes.data)}`)
       const batch = (pendingRes.data.data || []).find(b => b.items?.some(i => Number(i.productId) === Number(prod.id)))
       assert.ok(batch, '未找到刚生成的期初待核批')
-      if (mode === 'normal') firstBatchId = batch.id
+      if (mode === 'normal') {
+        firstBatchId = batch.id
+        const other = await createBoundPdaHeaders(pool, wh2.id, 'INIT2', adminUserId)
+        await require('./helpers/stockInitDeviceScope').stockInitDeviceScope(ctx, {
+          token, runKey, batchId: batch.id, file: buf, other, otherWarehouseId: wh2.id,
+        })
+      }
 
       const detailRes = await http.get(`/api/import/stock-batches/${batch.id}`, {
         token,

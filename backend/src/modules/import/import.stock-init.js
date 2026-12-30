@@ -346,9 +346,12 @@ async function listErpInitBatches(scopeWarehouseIds = null, { status = null } = 
   const scope = scopeFilter(scopeWarehouseIds, 'warehouse_id')
   const params = [...scope.params]
   let statusSql = 'status IN (1, 2, 5, 6)'
-  if (status != null && Number.isFinite(Number(status))) {
+  if (status !== null) {
+    if (!Number.isSafeInteger(status) || !Object.hasOwn(BATCH_STATUS_NAME, status)) {
+      throw new AppError('期初批次状态无效', 400, 'INVALID_FILTER')
+    }
     statusSql = 'status = ?'
-    params.unshift(Number(status))
+    params.unshift(status)
   }
   return withReadSnapshot(pool, async conn => {
     const [rows] = await conn.query(
