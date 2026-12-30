@@ -45,6 +45,15 @@ export function parseWarehouseReview(data: unknown, id: number): WarehouseReview
   return record
 }
 
+/** 本人的可授权上限来自登录范围，必须与本次查询的仓库集合一致。 */
+export function parseOwnWarehouses(data: unknown, id: number) {
+  const record = parseWarehouseReview(data, id)
+  if (record.canGrantAll !== record.unrestricted || (record.isAdmin && !record.unrestricted)) {
+    throw Error('当前账号仓库权限有变，请重新读取。')
+  }
+  return record.warehouses
+}
+
 export function warehouseChoices(data: { list: Warehouse[]; pagination: { total: number }; truncated?: boolean }) {
   if (!Array.isArray(data?.list) || data.truncated || data.pagination?.total !== data.list.length
     || data.list.some(w => !validId(w?.id) || typeof w.name !== 'string' || !w.name.trim() || typeof w.isActive !== 'boolean')

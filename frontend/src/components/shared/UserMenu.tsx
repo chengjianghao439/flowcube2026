@@ -21,6 +21,7 @@ import {
   Calendar,
   Package,
 } from 'lucide-react'
+import { useOperatorReadScope } from '@/hooks/useOperatorReadScope'
 import { useAuthStore } from '@/store/authStore'
 import { useDirtyGuardStore } from '@/store/dirtyGuardStore'
 import { useThemeStore, type ThemePreference } from '@/store/themeStore'
@@ -130,6 +131,7 @@ export default function UserMenu() {
   })
 
   // 自助资料只查登录者本人，不需要用户管理查看权限。
+  const owner = useOperatorReadScope()
   const myId = user?.id ?? 0
   const {
     data: myInfo,
@@ -144,13 +146,14 @@ export default function UserMenu() {
   })
   const {
     data: myWarehouses,
-    isLoading: whLoading,
+    fetchStatus: whStatus,
     isError: whError,
     error: whErrObj,
     refetch: refetchMyWarehouses,
   } = useQuery({
-    queryKey: ['my-warehouses', myId],
-    queryFn: getMyWarehouseScopeApi,
+    queryKey: ['my-warehouses', myId, owner.key],
+    queryFn: ({ signal }) => getMyWarehouseScopeApi(myId, { ...owner.config, signal }),
+    gcTime: 0, retry: false, staleTime: 0,
     enabled: infoOpen && myId > 0,
   })
   const desktop = getElectronBridge()
@@ -407,7 +410,6 @@ export default function UserMenu() {
   const identity = visibleAccountIdentity(user ?? {})
   const profileIdentity = visibleAccountIdentity(myInfo ?? user ?? {})
   const isDevMasked = identity.account === '—' && Boolean(user?.username)
-  const isUnrestricted = myWarehouses?.length === 0 // 空 = 不限仓
   const hasAvatar = Boolean(myInfo ? myInfo.hasAvatar : user?.hasAvatar)
   const avatarVersion = myInfo ? myInfo.avatarUpdatedAt : (user?.avatarUpdatedAt ?? null)
   const previewJobTitle = profileEditing ? draft.jobTitle.trim() : (myInfo?.jobTitle || '')
@@ -744,7 +746,13 @@ export default function UserMenu() {
                 <Warehouse aria-hidden="true" className="size-3.5" /> 我的仓库权限
               </div>
               <div className="px-4 py-3 text-sm">
-                {whError ? (
+                {whStatus === 'paused' ? (
+                  <p role="status" className="text-muted-foreground">等待网络恢复后重新核对仓库权限。</p>
+                ) : whStatus === 'fetching' ? (
+                  <div role="status" className="flex items-center gap-2 py-1 text-muted-foreground">
+                    <Loader2 aria-hidden="true" className="size-3.5 motion-safe:animate-spin" /> 加载中…
+                  </div>
+                ) : whError || !myWarehouses ? (
                   <QueryErrorState
                     error={whErrObj}
                     onRetry={() => void refetchMyWarehouses()}
@@ -752,17 +760,13 @@ export default function UserMenu() {
                     description="无法读取当前账号可见仓库，请点击重试。"
                     compact
                   />
-                ) : whLoading ? (
-                  <div role="status" className="flex items-center gap-2 py-1 text-muted-foreground">
-                    <Loader2 aria-hidden="true" className="size-3.5 motion-safe:animate-spin" /> 加载中…
-                  </div>
-                ) : isUnrestricted ? (
+                ) : myWarehouses.length === 0 ? (
                   <SoftStatusLabel tone="success" label="不限仓库（可访问全部仓库）" />
                 ) : (
                   <div className="flex flex-wrap gap-1.5">
-                    {myWarehouses?.map(w => (
-                      <Badge key={w.warehouseId} variant="secondary" className="font-normal">
-                        {w.warehouseName}
+                    {myWarehouses.map(w => (
+                      <Badge key={w.warehouseId} variant="secondary" className="max-w-full whitespace-normal break-all font-normal">
+                        {w.warehouseName}{!w.deleted && !w.isActive ? '（已停用）' : ''}
                       </Badge>
                     ))}
                   </div>

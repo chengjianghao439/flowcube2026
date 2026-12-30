@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { onlineManager, QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { screen, within } from '@testing-library/dom'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter, useNavigate, type NavigateFunction } from 'react-router-dom'
@@ -354,4 +354,88 @@ test('全员可通过用户菜单打开「版本与更新」弹窗查看当前�
   expect(dialog.textContent).toContain('最新版本')
   await press(user, '{Escape}')
   expect(screen.queryByRole('dialog')).toBeNull()
+})
+
+const personal = {
+  id: 61, username: 'sample', realName: '演示员', roleId: 2, roleName: '库管', isActive: true,
+  departmentId: null, departmentName: null, phone: '', email: '', jobTitle: '', bio: '',
+  hasAvatar: false, avatarUpdatedAt: null, createdAt: null,
+}
+const sampleWarehouses = [
+  { warehouseId: 1, warehouseName: '五金一仓', isActive: true, deleted: false },
+  { warehouseId: 2, warehouseName: '展厅仓', isActive: false, deleted: false },
+  { warehouseId: 3, warehouseName: '已删除仓库（编号 3）', isActive: false, deleted: true },
+]
+
+async function openPersonal() {
+  const u = userEvent.setup()
+  await act(async () => u.click(screen.getByRole('button', { name: /用户菜单/ })))
+  await act(async () => u.click(screen.getByRole('menuitem', { name: '我的信息' })))
+  await act(async () => new Promise(resolve => setTimeout(resolve, 20)))
+  return screen.getByRole('dialog', { name: '个人资料' })
+}
+
+function loginPersonal() {
+  vi.spyOn(usersApi, 'getMyInfoApi').mockResolvedValue(personal)
+  act(() => useAuthStore.getState().login('synthetic', null, personal))
+}
+
+test('本人仓库范围区分停用和已删除，保留原仓库编号提示', async () => {
+  loginPersonal()
+  const read = vi.spyOn(usersApi, 'getMyWarehouseScopeApi').mockResolvedValue(sampleWarehouses)
+  const dialog = await openPersonal()
+  expect(dialog.textContent).toContain('五金一仓')
+  expect(dialog.textContent).toContain('展厅仓（已停用）')
+  expect(dialog.textContent).toContain('已删除仓库（编号 3）')
+  expect(dialog.textContent).not.toContain('不限仓库')
+  expect(read).toHaveBeenCalledWith(61, expect.objectContaining({
+    signal: expect.any(AbortSignal), _authSessionGeneration: useAuthStore.getState().sessionGeneration,
+    _apiBaseRevision: expect.any(Number), _operatorAccessRevision: expect.any(Number), _erpApiFallbackTried: true,
+  }))
+})
+
+test('已打开过的个人信息重新读取时不得沿用不限仓，失败可重试', async () => {
+  loginPersonal()
+  let reject!: (error: Error) => void
+  const read = vi.spyOn(usersApi, 'getMyWarehouseScopeApi').mockResolvedValueOnce([])
+    .mockImplementationOnce(() => new Promise((_, fail) => { reject = fail }))
+    .mockResolvedValue(sampleWarehouses)
+  const first = await openPersonal()
+  expect(first.textContent).toContain('不限仓库')
+  await press(userEvent.setup(), '{Escape}')
+  expect(screen.queryByRole('dialog')).toBeNull()
+  const current = await openPersonal()
+  expect(read).toHaveBeenCalledTimes(2)
+  expect(current.textContent).not.toContain('不限仓库')
+  await act(async () => {
+    reject(new Error('加载中断'))
+    await new Promise(resolve => setTimeout(resolve, 20))
+  })
+  expect(current.textContent).toContain('仓库权限加载失败')
+  await act(async () => within(current).getByRole('button', { name: /重试/ }).click())
+  await act(async () => new Promise(resolve => setTimeout(resolve, 20)))
+  expect(current.textContent).toContain('五金一仓')
+  expect(current.textContent).not.toContain('不限仓库')
+})
+
+test('断网重查期间不沿用之前的不限仓', async () => {
+  loginPersonal()
+  vi.spyOn(usersApi, 'getMyWarehouseScopeApi').mockResolvedValueOnce([]).mockResolvedValue(sampleWarehouses)
+  const dialog = await openPersonal()
+  expect(dialog.textContent).toContain('不限仓库')
+  try {
+    await act(async () => {
+      onlineManager.setOnline(false)
+      void queryClient.invalidateQueries({ queryKey: ['my-warehouses'] })
+      await new Promise(resolve => setTimeout(resolve, 20))
+    })
+    expect(dialog.textContent).not.toContain('不限仓库')
+    expect(dialog.textContent).toContain('等待网络恢复')
+  } finally {
+    await act(async () => {
+      onlineManager.setOnline(true)
+      await new Promise(resolve => setTimeout(resolve, 20))
+    })
+  }
+  expect(dialog.textContent).toContain('展厅仓')
 })

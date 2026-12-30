@@ -91,7 +91,10 @@ async function removeMyAvatar(req, res, next) {
 }
 
 async function myWarehouseScope(req, res, next) {
-  try { return successResponse(res, await usersService.getWarehouseScope(req.user.userId, req.user), '查询成功') } catch (err) { next(err) }
+  try {
+    const scope = await usersService.getWarehouseScope(req.user.userId, req.user, req.query?.review === '1')
+    return successResponse(res, scope, '查询成功')
+  } catch (err) { next(err) }
 }
 
 async function create(req, res, next) {

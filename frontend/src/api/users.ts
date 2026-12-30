@@ -1,4 +1,5 @@
 import rawApiClient, { payloadClient as apiClient } from './client'
+import { parseOwnWarehouses } from '@/lib/userWarehouseReview'
 import { collectAllRecords } from './allRecords'
 import { useAuthStore } from '@/store/authStore'
 import type { PaginatedData, QueryParams } from '@/types'
@@ -106,16 +107,12 @@ export async function removeMyAvatarApi(): Promise<{ hasAvatar: boolean; avatarU
   })
 }
 
-interface WarehouseScopeItem {
-  warehouseId: number
-  warehouseName?: string
-  [key: string]: unknown
-}
-
-/** 当前用户仓库范围（UserMenu 展示限仓信息用） */
-export async function getMyWarehouseScopeApi(): Promise<WarehouseScopeItem[]> {
-  const res = await apiClient.get<WarehouseScopeItem[]>('/users/me/warehouse-scope')
-  return res ?? []
+/** 仅通过本人接口读取，缺失或旧版回包不能按不限仓展示。 */
+export async function getMyWarehouseScopeApi(userId: number, config?: Parameters<typeof apiClient.get>[1]) {
+  const result = await apiClient.get('/users/me/warehouse-scope', {
+    ...config, params: { review: 1 }, skipGlobalError: true,
+  })
+  return parseOwnWarehouses(result, userId)
 }
 
 export async function updateUserApi(id: number, data: UpdateUserParams): Promise<void> {

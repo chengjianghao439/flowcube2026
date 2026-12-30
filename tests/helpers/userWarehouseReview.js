@@ -37,6 +37,25 @@ module.exports = async function verifyWarehouses({ t, ctx, adminToken, createUse
       assert.equal((await http.get(path, admin)).data.data[0].warehouseName, '范围合成仓1')
     })
 
+    const myScope = async (actor) => {
+      const response = await http.get('/api/users/me/warehouse-scope?review=1', actor)
+      assert.equal(response.status, 200)
+      const value = response.data.data
+      assert.match(value.reviewVersion, /^[a-f0-9]{64}$/)
+      return value
+    }
+    await t.test('本人范围明确绑定账号，并保留旧接口的数组格式', async () => {
+      const value = await myScope(staff)
+      assert.equal(value.userId, editor.id)
+      assert.equal(value.unrestricted, false)
+      assert.equal(value.canGrantAll, false)
+      assert.deepEqual(value.warehouses, (await http.get('/api/users/me/warehouse-scope', staff)).data.data)
+      const root = await myScope(admin)
+      assert.equal(root.isAdmin, true)
+      assert.equal(root.unrestricted, true)
+      assert.deepEqual(root.warehouses, [])
+    })
+
     await t.test('停用标记独立于授权，原有范围保留', async () => {
       await pool.query('UPDATE inventory_warehouses SET is_active=0 WHERE id=?', [b])
       const { data } = await http.get(path, admin)
@@ -62,6 +81,13 @@ module.exports = async function verifyWarehouses({ t, ctx, adminToken, createUse
         assert.ok(!response.data.data[0].warehouseName.includes('范围合成仓2'))
       }
     })
+    await t.test('个人资料的唯一原仓库失效仍为限仓', async () => {
+      const value = await myScope(self)
+      assert.equal(value.userId, target.id)
+      assert.equal(value.unrestricted, false)
+      assert.deepEqual(value.warehouses.map(row => [row.warehouseId, row.deleted, row.isActive]), [[removed, true, false]])
+    })
+
     await t.test('拒绝删除仓、缺失仓和重复仓，错误不能清空旧范围', async () => {
       for (const warehouseIds of [[removed], [a, removed], [999999999], [a, a]]) {
         const result = await http.put(path, { ...admin, json: { warehouseIds } })
@@ -73,6 +99,12 @@ module.exports = async function verifyWarehouses({ t, ctx, adminToken, createUse
     await t.test('空范围明确代表不限仓，限仓管理员无权读取', async () => {
       assert.equal((await http.get(path, staff)).status, 403)
       assert.deepEqual((await http.get(path, admin)).data.data, [])
+    })
+    await t.test('未限制仓库的普通员工与系统管理员分别标明身份', async () => {
+      const value = await myScope(self)
+      assert.equal(value.isAdmin, false)
+      assert.equal(value.unrestricted, true)
+      assert.deepEqual(value.warehouses, [])
     })
     await t.test('同一账号两份仓库草稿同时提交，保留先成功的一份', async () => {
       const read = async () => (await http.get(path + '?review=1', admin)).data.data
