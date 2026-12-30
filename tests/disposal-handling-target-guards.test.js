@@ -207,6 +207,7 @@ function fixture(options = {}) {
     },
   }
   saleDeps['./sale.reservation-ledger'] = require('../backend/src/modules/sale/sale.reservation-ledger')
+  saleDeps['./sale.adjustment-bindings'] = require('../backend/src/modules/sale/sale.adjustment-bindings')
   saleDeps['./sale.events'] = load('modules/sale/sale.events.js', {})
   saleDeps['./sale.format'] = require('../backend/src/modules/sale/sale.format')
   saleDeps['./sale.picking-sync'] = require('../backend/src/modules/sale/sale.picking-sync')

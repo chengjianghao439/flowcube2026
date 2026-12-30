@@ -774,6 +774,74 @@ async function main() {
       [parts.map(q => [a.saleId, a.itemId, f.poId, f.poiId, f.productId, wh, q])])
     return a
   }
+  const { syncExpectedBindingsAfterRebuild } = require('../backend/src/modules/sale/sale.adjust-command')
+  async function rebuildFixture(f) {
+    const sale = await fragmentedReservation(f)
+    const other = await f.sale(1)
+    await f.reserve(other, 1)
+    await conn.query(`INSERT INTO sale_order_expected_bindings
+      (sale_order_id,sale_order_item_id,purchase_order_id,purchase_item_id,product_id,warehouse_id,qty,released_at)
+      VALUES (?,?,?,?,?,?,1,NOW())`, [sale.saleId, sale.itemId, f.poId, f.poiId, f.productId, wh])
+    await conn.query('DELETE FROM sale_order_items WHERE id=?', [sale.itemId])
+    const id = await insert(`INSERT INTO sale_order_items
+      (order_id,warehouse_id,warehouse_name,product_id,product_code,product_name,unit,quantity,unit_price,amount,reserved_qty)
+      VALUES (?,?,'测试仓库',?,?,'库存回归','个',5.05,20,101,5.05)`, [sale.saleId, wh, f.productId, f.code])
+    const rows = async () => (await conn.query(`SELECT id,sale_order_id,sale_order_item_id,purchase_item_id,qty,released_at
+        FROM sale_order_expected_bindings WHERE product_id=? ORDER BY id`, [f.productId]))[0]
+    return { sale, id, rows }
+  }
+  const bindingWrite = sql => /^UPDATE sale_order_expected_bindings\b/i.test(sql.trim())
+  test('销售改单重建行只锁一次商品仓，502 条采购绑定分两批，已释放及其他订单不动', async f => {
+    const { sale, id, rows } = await rebuildFixture(f)
+    const before = await rows()
+    const locks = [], writes = []
+    const traced = { query(sql, args) {
+      if (/^SELECT quantity FROM inventory_stock .*FOR UPDATE/i.test(sql.trim())) locks.push([...args])
+      if (bindingWrite(sql)) writes.push(sql)
+      return conn.query(sql, args)
+    } }
+    await syncExpectedBindingsAfterRebuild(traced, sale.saleId)
+    const after = await rows()
+    assert.equal(after.length, 504)
+    assert.deepEqual(after, before.map(row => row.sale_order_id === sale.saleId && !row.released_at
+      ? { ...row, sale_order_item_id: id } : row))
+    assert.equal(locks.length, 1)
+    assert.deepEqual(locks[0], [f.productId, wh])
+    assert.equal(writes.length, 2)
+    writes.length = 0
+    await syncExpectedBindingsAfterRebuild(traced, sale.saleId)
+    assert.equal(writes.length, 0, '目标未变化时不重写')
+  })
+  test('销售改单采购绑定第二批漏写回滚后可整单重试', async f => {
+    const { sale, id, rows } = await rebuildFixture(f)
+    const before = await rows()
+    let writes = 0
+    const failing = { query(sql, args) {
+      if (bindingWrite(sql) && ++writes === 2) return [{ affectedRows: 0 }]
+      return conn.query(sql, args)
+    } }
+    await conn.query('SAVEPOINT binding_rebuild')
+    try { await assert.rejects(syncExpectedBindingsAfterRebuild(failing, sale.saleId), mismatch) }
+    finally { await conn.query('ROLLBACK TO SAVEPOINT binding_rebuild') }
+    assert.equal(writes, 2)
+    assert.deepEqual(await rows(), before)
+    await syncExpectedBindingsAfterRebuild(conn, sale.saleId)
+    assert.equal((await rows()).filter(row => Number(row.sale_order_item_id) === id).length, 502)
+  })
+  for (const type of ['绑定多出一分', '目标行不唯一']) {
+    test('销售改单绑定不能沿用矛盾来源：' + type, async f => {
+      const s = await f.sale(5)
+      await f.reserve(s, 5)
+      if (type === '绑定多出一分') {
+        await conn.query('UPDATE sale_order_expected_bindings SET qty=qty+0.01 WHERE sale_order_id=?', [s.saleId])
+      } else {
+        await conn.query(`INSERT INTO sale_order_items
+          (order_id,warehouse_id,warehouse_name,product_id,product_code,product_name,unit,quantity,unit_price,amount)
+          VALUES (?,?,'测试仓库',?,?,'库存回归','个',1,20,20)`, [s.saleId, wh, f.productId, f.code])
+      }
+      await assert.rejects(syncExpectedBindingsAfterRebuild(conn, s.saleId), mismatch)
+    })
+  }
   for (const full of [true, false]) {
     const label = full ? '整单释放' : '部分释放'
     const release = (transaction, f, sale, qty) => full

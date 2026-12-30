@@ -375,6 +375,8 @@ npm run test:permissions
 
 `smoke:audit-inventory` 对整单与部分释放模拟双方共占时缓存多记、少记、截零和每个写入点漏写。跨 500 行核对先后顺序、余量与缓存写入次数。另用双连接分别验证上架、完整履约及只核销明细未扣缓存时的阻塞与结果，最后一种必须识别差额且拒绝释放。
 
+运行 `npm run dev:test-db -- smoke:audit-inventory smoke:sale-adjustment` 核对销售改单的在途绑定。502 条同商品仓的绑定应只锁读一次库存，分两批重挂，第二批漏写整笔回滚，重复同步不重写。双商品单只减少编号较大的商品时，也要先锁还在绑定采购的较小编号商品。对应规则见[库存事务约定](inventory-transaction-invariants.md)。
+
 `smoke:audit-inventory` 用 502 条预占与对应采购绑定校验批次边界、顺序、末行保留和拆分历史。完整履行、部分履行、历史行新增和两类绑定扣减各注入一次零命中，必须失败并可回滚重试。另跑 `npm run test:inventory-reservations` 检查只读查询，`npm run dev:test-db -- smoke:refund-orders smoke:inbound-progressive-putaway` 复验上架分配和回执。
 
 `reservation_document_delta` 按单据类型、单据编号主键、商品和仓库对比应占量 `required_qty` 和有效预占 `reserved_qty`。普通销售在已占、部分占库和履约中按累计已占减已发，行仓为空时用单头仓。套单按独立的组件与归还规则处理，不套用普通销售公式。已确认采购退货按同商品退货行合计核对，待仓库归还期间仍按已确认处理。已履行或释放的预占不再计入。

@@ -585,6 +585,55 @@ async function scenarioCrossLayerPartialPicks(log, ctx, token) {
     JSON.stringify({ detailStatus: card.status, listStatus: page.status, listed: Boolean(listed) }))
 }
 
+async function scenarioAdjustmentLockOrder(log, ctx, token) {
+  log.section('占库期只减少后一个商品时，也先锁较小商品的采购绑定维度')
+  const { pool, warehouse, customer } = ctx
+  const items = []
+  for (const name of ['保留预计预占', '减少实物预占']) {
+    const code = randomRef('ADJ-LOCK')
+    const [result] = await pool.query('INSERT INTO product_items(code,name,unit,sale_price_a) VALUES (?,?,?,10)', [code, name, '个'])
+    items.push({ code, name, unit: '个', id: Number(result.insertId) })
+  }
+  const [a, b] = items
+  const po = await createPurchaseOrder(ctx.http, token, { supplier: ctx.supplier, warehouse, product: a, quantity: 2 })
+  if (!po.ok || !(await confirmPurchaseOrder(ctx.http, token, po.data.data.id)).ok) throw new Error('改单预计供给准备失败')
+  await seedActiveContainer(pool, { product: b, warehouse, qty: 3, locationId: ctx.location.id })
+  const sale = await ctx.http.post('/api/sale', { token, json: {
+    customerId: Number(customer.id), customerName: customer.name, warehouseId: Number(warehouse.id), warehouseName: warehouse.name,
+    items: [...itemsFrom(a, 2), ...itemsFrom(b, 3)],
+  } })
+  const saleId = sale.data.data.id
+  const reserved = await ctx.http.post('/api/sale/' + saleId + '/reserve', { token })
+  if (!reserved.ok) throw new Error('双商品占库失败 ' + reserved.data.code)
+  const { pool: servicePool } = require('../backend/src/config/db')
+  const acquire = servicePool.getConnection
+  const locks = []
+  servicePool.getConnection = async function (...args) {
+    const conn = await acquire.apply(servicePool, args)
+    return new Proxy(conn, {
+      get(target, prop) {
+        if (prop === 'query') return (sql, ...params) => {
+          if (/^SELECT quantity FROM inventory_stock .*FOR UPDATE/i.test(String(sql).trim())) locks.push(Number(params[0][0]))
+          return target.query(sql, ...params)
+        }
+        const value = target[prop]
+        return typeof value === 'function' ? value.bind(target) : value
+      },
+    })
+  }
+  try {
+    const result = await requestAdjustment(ctx, token, saleId, [...itemsFrom(a, 2), ...itemsFrom(b, 2)])
+    log.assert('预计采购维持两件，实物商品减一件', result.ok, JSON.stringify(result.data))
+  } finally { servicePool.getConnection = acquire }
+  const acquired = [...new Set(locks.filter(id => id === a.id || id === b.id))]
+  log.assert('跨商品库存维度首次加锁按商品编号递增', acquired.length === 2 && acquired[0] === a.id && acquired[1] === b.id,
+    JSON.stringify({ locks, a: a.id, b: b.id }))
+  const [entry] = await dbQuery(pool, `SELECT b.qty, i.reserved_qty FROM sale_order_expected_bindings b
+    JOIN sale_order_items i ON i.id=b.sale_order_item_id AND i.order_id=b.sale_order_id AND i.product_id=b.product_id
+      AND i.warehouse_id=b.warehouse_id WHERE b.sale_order_id=? AND b.released_at IS NULL`, [saleId])
+  log.assert('保留的预计预占仍引用重建后的正确行', entry && Number(entry.qty) === 2 && Number(entry.reserved_qty) === 2)
+}
+
 async function scenarioRemovedLine(log, ctx, token, both) {
   log.section(both ? '两批任务先后移除同一商品，各自归还自己的预占' : '已整行移除的实拣商品仍待归还，其他任务可独立改单')
   const { pool, http, warehouse, location, customer } = ctx
@@ -1458,6 +1507,7 @@ async function main() {
     await scenarioAdjustmentLedger(log, ctx, token, true)
     await scenarioRemovedLine(log, ctx, token, false)
     await scenarioRemovedLine(log, ctx, token, true)
+    await scenarioAdjustmentLockOrder(log, ctx, token)
   } catch (error) {
     log.assert('销售改单烟雾测试无未捕获异常', false, error?.stack || error?.message || String(error))
   } finally {
