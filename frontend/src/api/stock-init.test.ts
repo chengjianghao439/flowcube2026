@@ -49,3 +49,16 @@ test('期初请求携带首次派发的登录、服务器和仓库代次，不�
   expect(post.mock.calls[0][2].headers['X-Request-Key']).toBe('verify')
   expect(post.mock.calls[3][2].headers['X-Request-Key']).toBe('post')
 })
+
+test('期初核实与落账在本地阻止空白及超长请求键，合法边界保留原键', async () => {
+  post.mockClear()
+  for (const key of ['', '   ', 'k'.repeat(129)]) {
+    await expect(verifyStockInitItemApi(3, 4, { expectedFormalVersion: 'v1' }, key)).rejects.toThrow('请求键')
+    await expect(completeStockInitBatchApi(3, key, 'review')).rejects.toThrow('请求键')
+  }
+  expect(post).not.toHaveBeenCalled()
+  const valid = 'x'.repeat(128)
+  await verifyStockInitItemApi(3, 4, { expectedFormalVersion: 'v2' }, valid)
+  await completeStockInitBatchApi(3, valid, 'review')
+  expect(post.mock.calls.map(([, , opts]) => opts.headers['X-Request-Key'])).toEqual([valid, valid])
+})

@@ -980,10 +980,38 @@ async function run() {
       const recItem = recBatch.items.find(i => Number(i.productId) === Number(prodRec.id))
       assert.equal(recItem.itemMode, 'reconcile')
 
+      const verifyState = async () => {
+        const [[row]] = await pool.query(
+          `SELECT b.status AS batch_status, i.status, i.verified_qty, i.verified_snapshot_json,
+                  (SELECT COUNT(*) FROM stock_init_scans s WHERE s.item_id = i.id) AS scans,
+                  (SELECT COUNT(*) FROM inventory_containers c WHERE c.product_id = i.product_id) AS boxes,
+                  (SELECT remaining_qty FROM inventory_containers c WHERE c.id = ?) AS qty,
+                  (SELECT COUNT(*) FROM print_jobs j WHERE j.warehouse_id = b.warehouse_id) AS jobs
+             FROM stock_init_items i JOIN stock_init_batches b ON b.id = i.batch_id
+            WHERE i.id = ?`, [boxA.id, recItem.id],
+        )
+        assert.ok(row)
+        return row
+      }
+      const priorVerify = await verifyState()
+      for (const [requestKey, code] of [[null, 'REQUEST_KEY_REQUIRED'], ['x'.repeat(129), 'REQUEST_KEY_INVALID']]) {
+        const invalid = await http.post(`/api/import/stock-batches/${recBatch.id}/items/${recItem.id}/verify`, {
+          token, headers: { ...pdaHeaders(), ...(requestKey ? { 'X-Request-Key': requestKey } : {}) },
+          json: {
+            expectedFormalVersion: recItem.formalVersion,
+            existingScans: [{ containerId: Number(boxA.id), qty: 6 }],
+            newContainers: [{ locationId: location.id, qty: 2 }],
+          },
+        })
+        assert.equal(invalid.status, 400, '合法实盘内容也不能无稳定键或超长键写入')
+        assert.equal(invalid.data?.code, code)
+        assert.deepEqual(await verifyState(), priorVerify, '无效键不改变期初批次、核实明细、实物和打印队列')
+      }
+
       // 空提交未勾选 confirmZero 必被 400 STOCK_INIT_EMPTY_VERIFY_FORBIDDEN 拒绝
       const emptyVerify = await http.post(`/api/import/stock-batches/${recBatch.id}/items/${recItem.id}/verify`, {
         token,
-        headers: pdaHeaders(),
+        headers: { ...pdaHeaders(), 'X-Request-Key': randomRef('init-empty') },
         json: { expectedFormalVersion: recItem.formalVersion, existingScans: [], newContainers: [] },
       })
       assert.equal(emptyVerify.status, 400, `空提交应 400，实得 ${emptyVerify.status}`)
@@ -992,13 +1020,13 @@ async function run() {
       // 三位小数（1.004）必被 400 拒绝
       const badScaleInit = await http.post(`/api/import/stock-batches/${recBatch.id}/items/${recItem.id}/verify`, {
         token,
-        headers: pdaHeaders(),
+        headers: { ...pdaHeaders(), 'X-Request-Key': randomRef('init-scale') },
         json: { expectedFormalVersion: recItem.formalVersion, existingScans: [{ containerId: Number(boxA.id), qty: 1.004 }], newContainers: [] },
       })
       assert.equal(badScaleInit.status, 400, `期初三位小数应 400，实得 ${badScaleInit.status}`)
 
       // 合法核实 A 箱 (6) + 新建标 1 箱 (2)，带稳定 X-Request-Key
-      const verifyKey = randomRef('init-verify-key')
+      const verifyKey = randomRef('init-verify-key').padEnd(128, 'a')
       const vOk1 = await http.post(`/api/import/stock-batches/${recBatch.id}/items/${recItem.id}/verify`, {
         token,
         headers: { ...pdaHeaders(), 'X-Request-Key': verifyKey },

@@ -102,7 +102,13 @@ export const getStockInitBatchApi = (id: number) =>
 export const cancelStockInitBatchApi = (id: number, expectedReviewVersion: string) =>
   client.post<null>(`/import/stock-batches/${id}/cancel`, { expectedReviewVersion }, { skipGlobalError: true, automaticReplay: false })
 
-export const verifyStockInitItemApi = (
+function stockInitHeaders(requestKey: string) {
+  const key = requestKey?.trim()
+  if (!key || key.length > 128) throw new Error('期初请求键无效，请核对原操作')
+  return withRequestKeyHeaders(key, { 'X-Client': 'pda' })
+}
+
+export const verifyStockInitItemApi = async (
   batchId: number,
   itemId: number,
   body: {
@@ -114,7 +120,7 @@ export const verifyStockInitItemApi = (
     confirmZero?: boolean
     zeroReason?: string | null
   },
-  requestKey?: string,
+  requestKey: string,
   config?: AxiosRequestConfig,
 ) =>
   client.post<{
@@ -126,9 +132,7 @@ export const verifyStockInitItemApi = (
     printJobIds: number[]
   }>(`/import/stock-batches/${batchId}/items/${itemId}/verify`, body, {
     ...config,
-    headers: requestKey
-      ? withRequestKeyHeaders(requestKey, { 'X-Client': 'pda' })
-      : { 'X-Client': 'pda' },
+    headers: stockInitHeaders(requestKey),
     skipGlobalError: true,
   })
 
@@ -173,7 +177,7 @@ export const revokeStockInitApprovalApi = (batchId: number, reason: string | und
     { skipGlobalError: true, automaticReplay: false },
   )
 
-export const completeStockInitBatchApi = (
+export const completeStockInitBatchApi = async (
   batchId: number, requestKey: string, expectedReviewVersion: string, config?: AxiosRequestConfig,
 ) =>
   client.post<{ id: number; batchNo: string; status: number }>(
@@ -183,6 +187,6 @@ export const completeStockInitBatchApi = (
       ...config,
       skipGlobalError: true,
       automaticReplay: false,
-      headers: withRequestKeyHeaders(requestKey, { 'X-Client': 'pda' }),
+      headers: stockInitHeaders(requestKey),
     },
   )

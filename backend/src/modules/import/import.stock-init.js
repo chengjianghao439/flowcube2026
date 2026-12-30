@@ -429,10 +429,16 @@ function zeroReasonText(reason) {
   return (String(reason || '').trim() || '现场确认零实盘（整商品无实物）').slice(0, 300)
 }
 
+function assertInitRequestKey(requestKey, label) {
+  const key = typeof requestKey === 'string' ? requestKey.trim() : ''
+  if (!key) throw new AppError(label + '必须携带稳定请求键', 400, 'REQUEST_KEY_REQUIRED')
+  if (key.length > 128) throw new AppError('期初请求键过长，请核对原操作', 400, 'REQUEST_KEY_INVALID')
+}
+
 async function beginVerifyRequest(conn, {
   requestKey, userId, batchId, itemId, existingScans, missingScans, newContainers, keepScanIds, confirmZero, zeroReason,
 }) {
-  if (typeof requestKey !== 'string' || !requestKey.trim()) return null
+  assertInitRequestKey(requestKey, '期初逐箱核实')
   // 正式版本只约束首次保存。逐箱顺序和复核声明有意义。仅消除合法数量的浮点尾差。
   const quantity = value => hasTooManyDecimals(value) ? Number(value) : roundQty(value)
   const body = {
@@ -505,7 +511,7 @@ async function verifyInitItem(
       requestKey, userId: operator?.userId ?? null, batchId, itemId,
       existingScans, missingScans, newContainers, keepScanIds, confirmZero, zeroReason,
     })
-    if (requestState?.replay) {
+    if (requestState.replay) {
       assertVerifyBatch(requestState.responseData?.batchId, batchId)
       await conn.commit()
       return requestState.responseData
@@ -827,14 +833,12 @@ async function verifyInitItem(
       createdBarcodes,
       printJobIds,
     }
-    if (requestState) {
-      await completeOperationRequest(conn, requestState, {
-        data: result,
-        message: '核实记录已保存',
-        resourceType: 'stock_init_item',
-        resourceId: itemId,
-      })
-    }
+    await completeOperationRequest(conn, requestState, {
+      data: result,
+      message: '核实记录已保存',
+      resourceType: 'stock_init_item',
+      resourceId: itemId,
+    })
     await conn.commit()
     return result
   } catch (e) {
@@ -1164,9 +1168,7 @@ async function revokeInitBatchApproval(batchId, { reason = null } = {}, _operato
 }
 
 async function completeInitBatch(batchId, operator, { expectedReviewVersion, requestKey, scopeWarehouseIds = null, pdaWarehouseId = null, deviceId = null } = {}) {
-  if (typeof requestKey !== 'string' || !requestKey.trim()) {
-    throw new AppError('期初核实落账必须携带稳定请求键', 400, 'REQUEST_KEY_REQUIRED')
-  }
+  assertInitRequestKey(requestKey, '期初核实落账')
   const conn = await pool.getConnection()
   try {
     await conn.beginTransaction()

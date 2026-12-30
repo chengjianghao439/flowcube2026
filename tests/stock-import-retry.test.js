@@ -248,7 +248,23 @@ function initFixture(status, { deleted = true, replay = false, round = 0 } = {})
 }
 
 const verify = (s, ctx = context) => s.verifyInitItem(21, 12, {}, operator, ctx)
-const complete = s => s.completeInitBatch(21, operator, context)
+const complete = (s, ctx = context) => s.completeInitBatch(21, operator, ctx)
+
+test('核实与落账不能绕过稳定请求键，超过存储上限在查回执前拒绝', async () => {
+  for (const attempt of [verify, complete]) {
+    for (const requestKey of [null, '', '  ', 12, 'x'.repeat(129)]) {
+      const { init, events } = initFixture(2, { deleted: false })
+      await assert.rejects(attempt(init, { ...context, requestKey }), e => e.statusCode === 400
+        && e.code === (typeof requestKey === 'string' && requestKey.trim() ? 'REQUEST_KEY_INVALID' : 'REQUEST_KEY_REQUIRED'))
+      assert.deepEqual(events, attempt === complete ? [] : ['begin', 'lock', 'rollback', 'release'])
+    }
+    const { init, events, receipt } = initFixture(3, { replay: true })
+    assert.equal(await attempt(init, { ...context, requestKey: 'v'.repeat(128) }), receipt)
+    assert.deepEqual(events, ['begin', 'lock', 'receipt', 'commit', 'release'])
+  }
+  await assert.rejects(verify(initFixture(2).init, { ...context, pdaWarehouseId: 9, requestKey: null }), e => e.code === 'PDA_WAREHOUSE_MISMATCH')
+})
+
 for (const [action, status, attempt, nextStatus] of [
   ['PDA 核实', 1, verify],
   ['PDA 复扫', 2, s => s.confirmInitScanBarcode(21, 14, { barcode: 'BOX' }, context)],
