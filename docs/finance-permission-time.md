@@ -303,6 +303,14 @@ ERP 按账号范围加载。PDA 先核实设备会话，再取账号与设备仓
 - **进项发票抬头校验与红冲**：`accounting.invoice.service.js` 强校验有源发票往来方与原单供应商/客户一致（`400 INVOICE_PARTY_MISMATCH`），并为已认证/已抵扣进项发票新增 `redFlush`（`status=4 已红冲`，释放配额且退出进项税投影）；前端发票管理页同步开放进项已认证/已抵扣的「红冲/转出」操作与 `4=已红冲` 状态筛选。
 - **高危撤回收货权限拆分 & 单价脱敏**：将高危「撤回收货」从普通草稿取消权限 `inbound.order.cancel` 拆分为独立权限 `inbound.order.void_receipt`（`PERMISSIONS.INBOUND_ORDER_VOID_RECEIPT`，迁移 `316_seed_inbound_void_receipt_permission.sql` 幂等继承现有取消角色权限，不修改冻结基线 `new-install-role-defaults.sql`）；`inbound-tasks.controller.js` 对 PDA 请求一律剥离 `unitPrice` 与 `freightAmount`/`freightType`，对缺少 `PURCHASE_ORDER_VIEW` 的 ERP 仓管剥离 `unitPrice`；前端收货选品/新建/编辑/详情按权限条件渲染单价与金额列。回归见 `tests/procurement-full-loop-guards.test.js` 与 `npm run test:permissions`。
 
+## 角色权限整组保存
+
+角色权限的普通 GET 仍返回按岗位生效的权限数组。管理页以 `?review=1` 读取目标角色编号、有效权限和 `reviewVersion`。核对内容包括当前操作员、目标角色编号与编码、排序后的原始权限集合。版本只比较状态，不承担身份或授权判断。没有该版本的旧管理页可继续读取，写入返回 `ROLE_PERMISSION_REVIEW_REQUIRED`，须升级后重开。
+
+写入仍限系统管理员，管理员角色本身不可修改。事务先核对并共享锁定当前启用的操作账号，再排他锁定目标角色及其权限，检查分岗、版本和可分配目录后整组替换。仅本次事务设为 `READ COMMITTED`，避免不同空角色首次插入时因无记录区间相互阻塞。同一原状态的不同改动只有先提交的一份生效，后到的返回 `ROLE_PERMISSIONS_CHANGED`。空数组仅在当前没有需保留权限且版本匹配时可清空。
+
+前后端常量中的 `role.assign`、`warehouse.task.debug`、`audit.log.clear`、`sale.credit.override` 不在可分配目录。已有目录外记录只读保留，拒绝新增、静默删减、重复、空值和无效输入。分岗仍独立检查。保留原权限码双向对齐及格式守卫，另核对页面可选项与后端可分配项。把查看账款替换成第二个登记收付款时，常量仍相同，新校验必须失败。用 `npm run test:permissions` 和独立测试库 `smoke:role-segregation-pda` 验证。
+
 ## 2026-11-30 鉴权并发与超管权限直通
 
 `authMiddleware` 并行执行会话族有效校验（`assertActiveFamily`）与用户仓库范围读取（`loadUserWarehouseScope`），保持原有 401 失效拦截与 `req.user` 字段不变。`requirePermission` 与 `requireAnyPermission`（权限列表非空时）对超管角色（默认 `roleId === 1`）直接放行，不再重复查询 `sys_role_permissions`；普通角色仍每次从数据库读取权限，不引入跨请求进程缓存，确保权限回收立即可见。小满路由（`backend/src/modules/assistant/assistant.routes.js`）因运行时依赖 `req.user.permissions` 为数组（含超管），显式在 `authMiddleware` 后挂载 `loadRolePermissions`。单测见 `tests/auth-middleware-perf.test.js`。

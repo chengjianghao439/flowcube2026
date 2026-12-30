@@ -153,6 +153,8 @@ async function run() {
     assert.ok(adminToken, '管理员登录失败')
     const [[adminRow]] = await pool.query("SELECT id FROM sys_users WHERE username = 'smoke_admin' LIMIT 1")
     const adminId = Number(adminRow.id)
+    await require('./helpers/rolePermissionReview')({ pool, http, adminToken, randomRef })
+    log.pass('并发编辑角色权限只接受同一原始状态下的一份变更，岗位权限与历史项不混写')
 
     const purchaseMgr = await createPresetAccount(pool, http, { username: 'seg_purchase_mgr', realName: '采购主管', roleCode: 'preset_purchase_manager' })
     const salesUser = await createPresetAccount(pool, http, { username: 'seg_sales', realName: '销售员', roleCode: 'sales' })

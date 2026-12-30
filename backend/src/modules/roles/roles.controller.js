@@ -11,7 +11,7 @@ async function list(req, res, next) {
 
 async function permissions(req, res, next) {
   try {
-    return successResponse(res, await svc.listPermissions(req.params.roleId), '查询成功')
+    return successResponse(res, await svc.listPermissions(req.params.roleId, req.query.review === '1' ? req.user.userId : null), '查询成功')
   } catch (error) {
     next(error)
   }
@@ -19,7 +19,7 @@ async function permissions(req, res, next) {
 
 async function updatePermissions(req, res, next) {
   try {
-    await svc.replacePermissions(req.params.roleId, req.body.permissions)
+    await svc.replacePermissions(req.params.roleId, req.body.permissions, req.body.reviewVersion, req.user.userId)
     return successResponse(res, null, '权限更新成功')
   } catch (error) {
     next(error)
