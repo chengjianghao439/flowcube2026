@@ -233,3 +233,59 @@ test('没有可靠的本机锁时阻断请求且保留扫码输入', async () =>
   expect(button('移除')?.disabled).toBe(false)
   expect(host.textContent).toContain('无法安全保存')
 })
+
+test.each([false, true])('同一实箱覆盖同商品两行，重扫不重复，断网恢复逐行保持原箱、数量和原键，报废 %s', async scrap => {
+  const items = [1.25, 1.75].map((q, i) => ({ ...doc.items[0], id: i + 7, requiredQty: q, quantity: q, remark: i ? '退样件' : null }))
+  const query = scrap ? api.scrap : api.other
+  query.mockResolvedValue({ total: 1, list: [{ ...doc, items, orderNo: 'OUT06', disposalNo: 'SCR06', reasonLabel: '领用' }] })
+  const write = scrap ? api.dispose : api.execute
+  const index = scrap ? 3 : 1
+  const keyIndex = scrap ? 1 : 2
+  const scans = [{ itemId: 7, containerId: 12, qty: 1.25 }, { itemId: 8, containerId: 12, qty: 1.75 }]
+  await show()
+  if (scrap) await tap('报废出库')
+  await until(() => !!button(scrap ? 'SCR06' : 'OUT06'))
+  expect(host.textContent).toContain('1 种商品 · 2 行')
+  await tap(scrap ? 'SCR06' : 'OUT06')
+  expect(host.textContent).toContain('退样件')
+  await tap('测试扫码')
+  const input = host.querySelector<HTMLInputElement>('input[aria-label="I012 扣减数量"]')!
+  expect(input.value).toBe('3')
+  expect(host.textContent).toContain('第 1 行 1.25')
+  expect(host.textContent).toContain('第 2 行 1.75')
+  await tap('测试扫码')
+  expect(api.lookup).toHaveBeenCalledTimes(1)
+  expect(host.querySelectorAll('input[aria-label="I012 扣减数量"]')).toHaveLength(1)
+  const edit = async (qty: string) => {
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, qty)
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    expect(input.value).toBe(qty)
+  }
+  await edit('3.01')
+  expect(input.getAttribute('aria-invalid')).toBe('true')
+  expect(host.textContent).toContain('超过该商品应出总量')
+  await edit('2')
+  expect(host.textContent).toContain('第 2 行 0.75')
+  expect(button('请扫齐全部商品数量后确认')?.disabled).toBe(true)
+  expect(write).not.toHaveBeenCalled()
+  await edit('3')
+  await tap(scrap ? '确认报废出库' : '确认其他出库')
+  await until(() => write.mock.calls.length === 1)
+  const key = write.mock.calls[0][keyIndex]
+  expect(write.mock.calls[0][index]).toEqual(scans)
+  expect(pending()).toMatchObject([{ requestKey: key, metadata: { requestBody: { scans, barcodes: ['I012', 'I012'] } } }])
+  query.mockResolvedValue(empty)
+  await show(2)
+  await until(() => button('按原内容重试')?.disabled === false)
+  expect(host.textContent).toContain('I012 × 3')
+  expect(host.textContent).toContain('1.25 + 1.75')
+  expect(write).toHaveBeenCalledTimes(1)
+  write.mockResolvedValue(scrap ? disposed : success)
+  await tap('按原内容重试')
+  await until(() => pending().length === 0)
+  expect(write).toHaveBeenCalledTimes(2)
+  expect(write.mock.calls[1][index]).toEqual(scans)
+  expect(write.mock.calls[1][keyIndex]).toBe(key)
+})

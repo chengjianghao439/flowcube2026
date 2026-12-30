@@ -7,6 +7,7 @@ import PdaCriticalActionNotice from '@/components/pda/PdaCriticalActionNotice'
 import { useCriticalPdaAction } from '@/hooks/useCriticalPdaAction'
 import { getDeviceSession } from '@/lib/pdaDeviceBinding'
 import { outboundTarget, readOutboundBody, type OutboundBody } from '@/lib/pdaMiscOutboundRecovery'
+import { originalOutboundBoxes } from '@/lib/pdaMiscOutboundAllocation'
 import { qty } from '@/lib/format'
 import { formatPdaActionError } from '@/utils/displayFormatters'
 
@@ -57,7 +58,12 @@ export function useMiscOutboundExecution(
           <p className="font-semibold">{target?.label} · {original.docNo}</p>
           <p className="text-xs text-muted-foreground">请核对原扫码内容，勿换箱或重复扣减。</p>
           <ul className="max-h-32 overflow-y-auto font-mono text-xs tabular-nums">
-            {original.scans.map((scan, i) => <li key={scan.containerId}>{original.barcodes[i]} × {qty(scan.qty)}</li>)}
+            {originalOutboundBoxes(original).map(box => (
+              <li key={box.key}>
+                {box.barcode} × {qty(box.total)}
+                {box.parts.length > 1 && <span className="text-muted-foreground">（{box.parts.map(qty).join(' + ')}）</span>}
+              </li>
+            ))}
           </ul>
         </div>
       )}
