@@ -128,6 +128,8 @@
 - **上架推荐三层优先级（`inbound-tasks.suggestion.js`）**：`getPutawaySuggestion` 升级为「① 本仓商品绑定货架/库位（主位优先，细化库位直推、整架绑定展开该货架下启用库位且优先同品聚集→空库位）→ ② 同商品已有在库库位（`same_product`）→ ③ 本仓空库位（`empty_location`）」；哪怕商品当前零库存，首次入库或断货补货上架仍能精准指路，扫码偏离仍走既有「连扫两次确认 + `deviatedFromSuggestion` 留痕」软引导。
 - **PDA 找货数量与容器明细**。 `GET /api/inventory/query-by-product` 指定 `keyword` 或 `productId` 中的一种。按名称、货号、编码和条码搜索字面值，优先精确匹配。关键词最多返回 20 种，以 `hasMoreProducts` 提示缩小范围。每种商品先对可见仓内所有在库、余量为正、非历史兼容、未删除的容器按基本单位汇总。已锁定取任务锁非空的余量，可拣为未锁余量，不代表排除销售预占后的可承诺数量。无现货的商品仍能查到绑定。
   - 商品资料、汇总、按库位排序的容器与绑定共用只读快照。明细按 `containerPage: { page, pageSize, total }` 翻页。关键词仅取第一页，各组分配的条码数相同，一次响应的明细合计不超过 200 条。后续指定 `productId` 与原组的实际页长查指定页，返回该商品的最新汇总和该页，不能用某页明细代算总量。可选仓库、编号、页码与页长只接受单值正整数，页长最多 200。回归见 `tests/helpers/productLookupTotals.js`、`tests/warehouse-masterdata.smoke.test.js`。
+- **按货架和库位查货**。当前仓的标识解析、货架绑定、汇总和可见来源明细须在同一只读快照内完成。库位的条码与编码同时命中不同记录时返回 `409 LOCATION_CODE_AMBIGUOUS`，不能把歧义交给自动选位。货架汇总排除历史兼容条码，按库位扫描保留历史条码。两种入口都只计余量大于零的未删除在库容器。
+  - 按商品基本单位精确分组，大小写不同的单位分开。返回完整条码数、SKU 数和 `summary.unitTotals`。多单位、单位缺失时 `summary.totalQty` 为 `null`，缺单位的组只提供箱数和商品数。空位置为零。可按 `page`、`pageSize` 逐页读取，`containerPage` 返回本页范围与完整箱数，每页最多 200 条。见 `tests/helpers/placeLookupTotals.js`。
 - **按商品找货与货架反查（`inventory.service.js`）**：`queryByProductKeyword` 改为以 `product_items` 为主体检索（支持 `P…`/商品条码/编码/货号/名称，零库存商品亦可查到本仓绑定货架/库位），返回 `bindings`、`totalQty`、`availableQty`、`lockedQty` 与在库容器明细；新增 `GET /api/inventory/query-by-rack` 支持扫货架码（`H…`/`RCK…`/编码）查看已绑商品与该货架全部在库容器；`queryByBarcode` 同步附带 `productBindings`。
 
 ### 商品标签识别

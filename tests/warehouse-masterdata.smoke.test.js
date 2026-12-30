@@ -229,6 +229,21 @@ async function main() {
     check('inventory', '指定商品只查当前仓的容器', [group?.containerPage, group?.totalQty, group?.containers?.[0]?.containerId],
       [{ page: 1, pageSize: 12, total: 1 }, 1, container])
     check('inventory', '无库存查看权限不能找货', (await req('inventory', lookup + 'keyword=' + mark, 'GET', undefined, reader)).status, 403)
+    check('inventory', '同码货架必须明确目标仓或扫描唯一条码',
+      (await req('inventory', '/query-by-rack?code=' + encodeURIComponent(rackBody.code))).status, 400)
+    for (const [name, key, value] of [['barcode', 'barcode', mark], ['rack', 'code', rackA.barcode], ['location', 'code', locA.code]]) {
+      const route = '/query-by-' + name + '?' + key + '=' + encodeURIComponent(value)
+      for (const extra of ['&' + key + '=x', '&' + key + '[]=x']) {
+        const repeated = await req('inventory', route + extra)
+        check('inventory', name + '拒绝重复条码 ' + extra, [repeated.status, repeated.code], [400, 'INVALID_FILTER'])
+      }
+      if (name !== 'barcode') {
+        check('inventory', name + '拒绝错误页码', (await req('inventory', route + '&page=bad')).status, 400)
+        const current = await req('inventory', route + '&page=1&pageSize=1')
+        check('inventory', name + '明细分页和总量', [current.status, current.data?.containerPage, current.data?.summary?.totalQty],
+          [200, { page: 1, pageSize: 1, total: 1 }, 1])
+      }
+    }
     const inventoryHint=await expect('racks','商品实际在库提示','/scan-hint','POST',{warehouseId:whA.id,rackCode:rackBody.code,scanRaw:`P${product}`},200)
     check('racks','在库提示语义',inventoryHint?.kind,'binding')
     await pool.query('DELETE FROM inventory_containers WHERE id=?',[container])

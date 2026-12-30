@@ -516,7 +516,7 @@ function inboundRelatedReader(t, { oversize = false } = {}) {
     ALTER TABLE product_items ADD COLUMN barcode;
     ALTER TABLE product_items ADD COLUMN allow_decimal_qty;
     CREATE TABLE warehouse_locations(id,code,rack,warehouse_id,deleted_at);
-    CREATE TABLE warehouse_tasks(id,task_no);
+    CREATE TABLE warehouse_tasks(id,task_no,warehouse_id);
     CREATE TABLE sys_users(id,username,real_name);
     INSERT INTO warehouse_locations VALUES(51,'LOC-B','R-B',8,NULL);
     INSERT INTO inventory_containers VALUES
@@ -562,7 +562,24 @@ function inboundRelatedReader(t, { oversize = false } = {}) {
     './export.format': require('../backend/src/modules/export/export.format'),
   })
   const search = readModule('search/search.service', { '../products/productSearch': { PRODUCT_SEARCH_FIELDS: ['name'] } })
+  const snapshotPool = {
+    ...pool,
+    async getConnection() {
+      return {
+        async query(sql, params) {
+          if (sql === 'SET TRANSACTION ISOLATION LEVEL REPEATABLE READ') return []
+          if (sql === 'START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY') { db.exec('BEGIN'); return [] }
+          return pool.query(sql, params)
+        },
+        async commit() { db.exec('COMMIT') }, async rollback() { db.exec('ROLLBACK') },
+        release() { assert.equal(db.isTransaction, false) },
+      }
+    },
+  }
   const inventory = readModule('inventory/inventory.service', {
+    '../../config/db': { pool: snapshotPool },
+    '../../utils/readSnapshot': require('../backend/src/utils/readSnapshot'),
+    './inventory.place-lookup': require('../backend/src/modules/inventory/inventory.place-lookup'),
     '../racks/rack-bindings.service': { loadProductBindingsMap: async () => new Map(), resolveTarget: async () => ({ warehouseId: 8, rack: { id: 51, code: 'R-B' }, bindings: [] }) },
     '../locations/locations.service': { findByCode: async () => ({ id: 51, code: 'LOC-B', warehouseId: 8 }) },
   })

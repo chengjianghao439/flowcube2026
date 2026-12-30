@@ -4,6 +4,7 @@ const AppError = require('../../utils/AppError')
 const { scopeFilter, assertInScope } = require('../../utils/warehouseScope')
 const { loadProductBindingsMap } = require('../racks/rack-bindings.service')
 const { containerPage, MAX_CONTAINERS } = require('./inventory.lookup-params')
+const { quantity, invalidTotals } = require('./inventory.lookup-quantities')
 
 const PRODUCT_LIMIT = 20
 
@@ -38,18 +39,6 @@ function containerFilter(warehouseId, scopeWarehouseIds) {
           ${warehouseId == null ? '' : 'AND c.warehouse_id = ?'}${scope.sql}`,
     params: [...(warehouseId == null ? [] : [warehouseId]), ...scope.params],
   }
-}
-
-function invalidTotals() {
-  return new AppError('商品汇总与库存明细不符，请刷新后核对', 409, 'INVENTORY_LOOKUP_MISMATCH')
-}
-
-// MySQL 先按 DECIMAL 汇总。仅在 API 边界转成两位数量，不能把异常值当作无库存。
-function quantity(raw) {
-  const value = Number(raw)
-  const scale = Math.round(value * 100)
-  if (raw == null || !Number.isSafeInteger(scale) || value < 0 || scale / 100 !== value) throw invalidTotals()
-  return value
 }
 
 async function readTotals(db, ids, filter) {

@@ -24,4 +24,10 @@ function productLookup(query) {
   return { productId, warehouseId, keyword, ...paging }
 }
 
-module.exports = { productLookup, containerPage, MAX_CONTAINERS }
+function placeLookup(query) {
+  const code = queryText(query, 'code', '条码或编码').trim()
+  if (!code) throw new AppError('请输入条码或编码', 400, 'INVALID_FILTER')
+  return { code, paging: containerPage(query) }
+}
+
+module.exports = { productLookup, placeLookup, containerPage, MAX_CONTAINERS }

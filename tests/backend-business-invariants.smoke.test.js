@@ -110,6 +110,10 @@ test('上架和查货统一核对货架定位、容器现仓及读快照', { tim
   await require('./helpers/rackBindingScope').verifyRackBindingScope(t, pool)
 })
 
+test('货架和库位查货完整汇总，按单位区分，按箱翻页', { timeout: 30000 }, async t => {
+  await require('./helpers/placeLookupTotals')(t, pool)
+})
+
 test('按商品找货从完整库存汇总，各商品明细单独翻页', { timeout: 30000 }, async t => {
   await require('./helpers/productLookupTotals')(t, pool)
 })

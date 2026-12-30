@@ -263,7 +263,7 @@ async function softDelete(id, scopeWarehouseIds = null) {
  * @param {string} params.position   - 位，如 "03" 或 "3"
  * @returns {number} location_id
  */
-async function findByCode(code, scopeWarehouseIds = null, warehouseId = null) {
+async function findByCode(code, scopeWarehouseIds = null, warehouseId = null, db = pool) {
   let effectiveScope = scopeWarehouseIds
   if (warehouseId != null) {
     const wid = Number(warehouseId)
@@ -275,33 +275,33 @@ async function findByCode(code, scopeWarehouseIds = null, warehouseId = null) {
   let rows
   let hasBarcodeCol = true
   try {
-    ;[rows] = await pool.query(
+    ;[rows] = await db.query(
       `SELECT id, code, barcode, name, zone, aisle, rack, level, position, warehouse_id, status
        FROM warehouse_locations
        WHERE (code = ? OR UPPER(barcode) = UPPER(?)) AND deleted_at IS NULL${scope.sql}
        ORDER BY CASE WHEN UPPER(barcode) = UPPER(?) THEN 0 ELSE 1 END
-       LIMIT 1`,
+       LIMIT 2`,
       [code, code, ...scope.params, code],
     )
   } catch (e) {
     if (!(e.code === 'ER_BAD_FIELD_ERROR' || /Unknown column ['`]?barcode/i.test(String(e.message)))) throw e
     hasBarcodeCol = false
-    ;[rows] = await pool.query(
+    ;[rows] = await db.query(
       `SELECT id, code, name, zone, aisle, rack, level, position, warehouse_id, status
        FROM warehouse_locations
        WHERE code = ? AND deleted_at IS NULL${scope.sql}
-       LIMIT 1`,
+       LIMIT 2`,
       [code, ...scope.params],
     )
   }
   if (!rows.length) {
     if (Array.isArray(scopeWarehouseIds)) {
       const [other] = hasBarcodeCol
-        ? await pool.query(
+        ? await db.query(
           'SELECT warehouse_id FROM warehouse_locations WHERE (code = ? OR UPPER(barcode) = UPPER(?)) AND deleted_at IS NULL LIMIT 1',
           [code, code],
         )
-        : await pool.query(
+        : await db.query(
           'SELECT warehouse_id FROM warehouse_locations WHERE code = ? AND deleted_at IS NULL LIMIT 1',
           [code],
         )
@@ -311,6 +311,7 @@ async function findByCode(code, scopeWarehouseIds = null, warehouseId = null) {
     }
     throw new AppError(`库位编码 ${code} 不存在`, 404)
   }
+  if (rows.length !== 1) throw new AppError('条码或编码对应多个库位，请核对库位资料', 409, 'LOCATION_CODE_AMBIGUOUS')
   const r = rows[0]
   assertInScope(scopeWarehouseIds, r.warehouse_id, '库位')
   if (Number(r.status) !== 1) throw new AppError(`库位 ${code} 已停用`, 400)

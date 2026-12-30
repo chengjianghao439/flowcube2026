@@ -170,7 +170,8 @@ async function containerByBarcode(req, res, next) {
 
 async function queryByBarcode(req, res, next) {
   try {
-    const barcode = String(req.query.barcode || '').trim()
+    const { queryText } = require('../../utils/warehouseMasterParams')
+    const barcode = queryText(req.query, 'barcode', '条码').trim()
     if (!barcode) return res.status(400).json({ success: false, message: '缺少条码参数', data: null })
     const result = await svc.queryByBarcode(barcode, {
       scopeWarehouseIds: effectiveScopeOf(req),
@@ -181,9 +182,10 @@ async function queryByBarcode(req, res, next) {
 
 async function queryByLocation(req, res, next) {
   try {
-    const code = String(req.query.code || '').trim()
-    if (!code) return res.status(400).json({ success: false, message: '缺少库位条码或编码参数', data: null })
+    const { placeLookup } = require('./inventory.lookup-params')
+    const { code, paging } = placeLookup(req.query)
     const result = await svc.queryByLocation(code, {
+      ...paging,
       scopeWarehouseIds: effectiveScopeOf(req),
     })
     return successResponse(res, result, '查询成功')
@@ -192,9 +194,10 @@ async function queryByLocation(req, res, next) {
 
 async function queryByRack(req, res, next) {
   try {
-    const code = String(req.query.code || '').trim()
-    if (!code) return res.status(400).json({ success: false, message: '缺少货架条码或编码参数', data: null })
+    const { placeLookup } = require('./inventory.lookup-params')
+    const { code, paging } = placeLookup(req.query)
     const result = await svc.queryByRack(code, {
+      ...paging,
       scopeWarehouseIds: req.user?.warehouseIds ?? null,
       pdaWarehouseId: req.pda?.warehouseId ?? null,
     })

@@ -1134,70 +1134,23 @@ async function queryByBarcode(barcode, { scopeWarehouseIds = null } = {}) {
  * PDA 只读库位查货：扫描库位条码（R…）或库位编码，列出该库位全部在库 ACTIVE 库存条码与散件盒。
  * 受 scopeWarehouseIds（用户范围 ∩ 设备仓）约束，无副作用。
  */
-async function queryByLocation(code, { scopeWarehouseIds = null } = {}) {
+async function queryByLocation(code, options = {}) {
   const cleanCode = String(code || '').trim()
   if (!cleanCode) throw new AppError('库位条码或编码不能为空', 400)
+  const { scopeWarehouseIds = null } = options
   const { findByCode } = require('../locations/locations.service')
-  const loc = await findByCode(cleanCode, scopeWarehouseIds)
-  const [rows] = await pool.query(
-    `SELECT c.id, c.barcode, c.container_type, c.product_id, c.warehouse_id, c.location_id,
-            c.remaining_qty, c.initial_qty, c.unit, c.status, c.remark, c.is_legacy,
-            c.inbound_task_id, c.source_type, c.source_ref_type, c.source_ref_id, c.source_ref_no,
-            c.locked_by_task_id,
-            p.code AS product_code, p.name AS product_name, p.article_number, p.spec, p.color,
-            w.name AS warehouse_name,
-            lt.task_no AS locked_task_no
-       FROM inventory_containers c
-       LEFT JOIN product_items p ON p.id = c.product_id
-       LEFT JOIN inventory_warehouses w ON w.id = c.warehouse_id
-       LEFT JOIN warehouse_tasks lt ON lt.id = c.locked_by_task_id
-      WHERE c.location_id = ? AND c.warehouse_id = ?
-        AND c.status = 1 AND c.remaining_qty > 0 AND c.deleted_at IS NULL
-      ORDER BY c.container_type DESC, p.code ASC, c.id ASC`,
-    [loc.id, loc.warehouseId],
-  )
-  const visible = await filterContainerInboundSources(pool, scopeWarehouseIds, rows)
-  const containers = visible.map(r => ({
-    containerId: r.id,
-    barcode: r.barcode,
-    productId: r.product_id,
-    productCode: r.product_code,
-    productName: r.product_name,
-    articleNumber: r.article_number || null,
-    spec: r.spec || null,
-    color: r.color || null,
-    warehouseId: r.warehouse_id,
-    warehouseName: r.warehouse_name || loc.warehouseName || '',
-    locationId: loc.id,
-    locationCode: loc.code,
-    remainingQty: Number(r.remaining_qty),
-    unit: r.unit,
-    containerKind: Number(r.container_type) === 2 || /^B/i.test(String(r.barcode || '')) ? 'plastic_box' : 'inventory',
-    containerStatus: 'stored',
-    individual: Number(r.container_type) === 1 && Number(r.initial_qty) === 1,
-    lockedByTaskId: r.locked_by_task_id != null ? Number(r.locked_by_task_id) : null,
-    lockedByTaskNo: r.locked_task_no || null,
-    isLegacy: !!Number(r.is_legacy),
-    remark: r.remark || null,
-  }))
-  const skuSet = new Set(containers.map(c => c.productId))
-  const totalQty = Math.round(containers.reduce((s, c) => s + Number(c.remainingQty || 0), 0) * 100) / 100
-  return {
-    location: {
-      id: loc.id,
-      code: loc.code,
-      barcode: loc.barcode || null,
-      warehouseId: loc.warehouseId,
-      warehouseName: loc.warehouseName || '',
-      status: loc.status,
-    },
-    summary: {
-      containerCount: containers.length,
-      skuCount: skuSet.size,
-      totalQty,
-    },
-    containers,
-  }
+  const { placeStock } = require('./inventory.place-lookup')
+  return inventorySnapshot(async conn => {
+    const loc = await findByCode(cleanCode, scopeWarehouseIds, null, conn)
+    const data = await placeStock(conn, { locationId: loc.id, warehouseId: loc.warehouseId }, scopeWarehouseIds, options)
+    return {
+      location: {
+        id: loc.id, code: loc.code, barcode: loc.barcode || null, warehouseId: loc.warehouseId,
+        warehouseName: loc.warehouseName || data.containers[0]?.warehouseName || '', status: loc.status,
+      },
+      ...data,
+    }
+  })
 }
 
 // 商品详情与关键词找货复用相同的容器范围、锁定量与分页口径。
@@ -1211,81 +1164,23 @@ async function queryByProduct(params) {
  * PDA 只读货架查货：扫描货架条码（H…/RCK…）或货架编码，
  * 返回该货架已绑定商品清单 + 该货架全部库位上的在库 ACTIVE 库存条码与散件盒。
  */
-async function queryByRack(code, { scopeWarehouseIds = null, pdaWarehouseId = null } = {}) {
+async function queryByRack(code, options = {}) {
   const cleanCode = String(code || '').trim()
   if (!cleanCode) throw new AppError('货架条码或编码不能为空', 400)
+  const { scopeWarehouseIds = null, pdaWarehouseId = null } = options
   const { resolveTarget } = require('../racks/rack-bindings.service')
-  const resolved = await resolveTarget(cleanCode, { scopeWarehouseIds, pdaWarehouseId })
-  const rack = resolved.rack
-  const [rows] = await pool.query(
-    `SELECT c.id, c.barcode, c.container_type, c.product_id, c.warehouse_id, c.location_id,
-            c.remaining_qty, c.initial_qty, c.unit, c.status, c.remark, c.is_legacy,
-            c.inbound_task_id, c.source_type, c.source_ref_type, c.source_ref_id, c.source_ref_no,
-            c.locked_by_task_id,
-            p.code AS product_code, p.name AS product_name, p.article_number, p.spec, p.color,
-            w.name AS warehouse_name,
-            loc.code AS location_code,
-            lt.task_no AS locked_task_no
-       FROM inventory_containers c
-       JOIN warehouse_locations loc ON loc.id = c.location_id AND loc.warehouse_id = c.warehouse_id AND loc.deleted_at IS NULL
-       LEFT JOIN product_items p ON p.id = c.product_id
-       LEFT JOIN inventory_warehouses w ON w.id = c.warehouse_id
-       LEFT JOIN warehouse_tasks lt ON lt.id = c.locked_by_task_id
-      WHERE c.warehouse_id = ? AND TRIM(loc.rack) = ?
-        AND c.status = 1 AND c.remaining_qty > 0 AND c.deleted_at IS NULL
-        AND (c.is_legacy = 0 OR c.is_legacy IS NULL)
-      ORDER BY loc.code ASC, c.container_type DESC, p.code ASC, c.id ASC
-      LIMIT 200`,
-    [resolved.warehouseId, String(rack.code || '').trim()],
-  )
-  // 此入口的账号范围和设备仓分开传递。resolveTarget 已核对交集，来源展示沿用该设备仓。
-  const sourceScope = pdaWarehouseId == null ? scopeWarehouseIds : [Number(resolved.warehouseId)]
-  const visible = await filterContainerInboundSources(pool, sourceScope, rows)
-  const containers = visible.map(r => ({
-    containerId: r.id,
-    barcode: r.barcode,
-    productId: r.product_id,
-    productCode: r.product_code,
-    productName: r.product_name,
-    articleNumber: r.article_number || null,
-    spec: r.spec || null,
-    color: r.color || null,
-    warehouseId: r.warehouse_id,
-    warehouseName: r.warehouse_name || resolved.warehouseName || '',
-    locationId: r.location_id,
-    locationCode: r.location_code || null,
-    remainingQty: Number(r.remaining_qty),
-    unit: r.unit,
-    containerKind: Number(r.container_type) === 2 || /^B/i.test(String(r.barcode || '')) ? 'plastic_box' : 'inventory',
-    containerStatus: 'stored',
-    individual: Number(r.container_type) === 1 && Number(r.initial_qty) === 1,
-    lockedByTaskId: r.locked_by_task_id != null ? Number(r.locked_by_task_id) : null,
-    lockedByTaskNo: r.locked_task_no || null,
-    isLegacy: !!Number(r.is_legacy),
-    remark: r.remark || null,
-  }))
-  const skuSet = new Set(containers.map(c => c.productId))
-  const totalQty = Math.round(containers.reduce((s, c) => s + Number(c.remainingQty || 0), 0) * 100) / 100
-  return {
-    rack: {
-      id: rack.id,
-      code: rack.code,
-      name: rack.name || '',
-      barcode: rack.barcode || null,
-      zone: rack.zone || '',
-      warehouseId: resolved.warehouseId,
-      warehouseName: resolved.warehouseName || '',
-      activeLocationCount: rack.activeLocationCount,
-    },
-    summary: {
-      containerCount: containers.length,
-      skuCount: skuSet.size,
-      totalQty,
-      bindingCount: resolved.bindings.length,
-    },
-    bindings: resolved.bindings,
-    containers,
-  }
+  const { placeStock } = require('./inventory.place-lookup')
+  return inventorySnapshot(async conn => {
+    const resolved = await resolveTarget(cleanCode, { scopeWarehouseIds, pdaWarehouseId }, conn)
+    const { warehouseId, rack, bindings } = resolved
+    // 来源可见范围也必须服从设备仓，不能仅按账号包含的仓库判断。
+    const sourceScope = pdaWarehouseId == null ? scopeWarehouseIds : [Number(warehouseId)]
+    const data = await placeStock(conn, { warehouseId, rackCode: rack.code.trim() }, sourceScope, options)
+    return {
+      rack: { ...rack, warehouseId, warehouseName: resolved.warehouseName || '' },
+      bindings, ...data, summary: { ...data.summary, bindingCount: bindings.length },
+    }
+  })
 }
 
 /**

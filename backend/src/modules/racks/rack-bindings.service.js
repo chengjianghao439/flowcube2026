@@ -110,11 +110,12 @@ async function queryBindingsByTarget({ warehouseId, rackId, locationId = null },
  * 解析 PDA 扫描的货架码（H…/RCK…/编码）或库位码（R…/LOC…/编码），
  * 返回标准化目标（货架 + 可选库位）及该位置当前已绑定的商品列表。
  */
-async function resolveTarget(rawCode, { scopeWarehouseIds = null, pdaWarehouseId = null } = {}) {
+async function resolveTarget(rawCode, { scopeWarehouseIds = null, pdaWarehouseId = null } = {}, db = null) {
   const code = String(rawCode || '').trim()
   if (!code) throw new AppError('请扫描货架码或库位码', 400)
   const effectiveScope = normalizeEffectiveScope(scopeWarehouseIds, pdaWarehouseId)
-  return withReadSnapshot(pool, conn => readTarget(conn, code, effectiveScope, scopeWarehouseIds, pdaWarehouseId))
+  const read = conn => readTarget(conn, code, effectiveScope, scopeWarehouseIds, pdaWarehouseId)
+  return db ? read(db) : withReadSnapshot(pool, read)
 }
 
 async function readTarget(conn, code, effectiveScope, scopeWarehouseIds, pdaWarehouseId) {
