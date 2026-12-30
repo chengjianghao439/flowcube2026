@@ -43,6 +43,7 @@ test('信用导出从当前req.user传scope覆盖伪造query；集合继续传�
   for (const scope of [[8], [], null]) {
     let actual
     const controller = load('modules/export/export.controller.js', {
+      '../../utils/warehouseMasterParams': require('../backend/src/utils/warehouseMasterParams'),
       '../../utils/excelExport': { async exportXlsx() {} },
       './export.service': { async getCreditOverridesExportPayload(query) { actual = query; return { columns: [], rows: [] } } },
       '../../constants/permissions': { PERMISSIONS: {} },
@@ -97,5 +98,40 @@ test('反向验证：删实际信用导出或塑料盒scope参数，既定透传
     if (kind === 'export') await mutant.getCreditOverridesExportPayload({ scopeWarehouseIds: scope }); else await mutant.findMovements(11, scope)
     if (kind === 'export') credit.snapshot.assertRead()
     assert.throws(() => assert.equal(actual, scope), e => e.code === 'ERR_ASSERTION')
+  }
+})
+
+test('按仓导出取账号和设备交集，缺失范围、无效设备及已撤权设备不能退回全仓', async () => {
+  const handlers = [
+    'Purchase', 'Sale', 'SalePackingList', 'SaleTrade', 'PurchaseTrade', 'Reconciliation', 'InboundTasks',
+    'Transfer', 'PurchaseReturns', 'SaleReturns', 'Waybills', 'Disposals', 'Abc', 'CreditOverrides',
+    'PickingWaves', 'PlasticBoxes', 'SortingBins', 'ProfitAnalysis', 'PurchasePriceTrend', 'Stockcheck', 'WarehouseTasks',
+  ]
+  const calls = []
+  const capture = async query => {
+    calls.push(query)
+    return { columns: [], rows: [], sheets: [] }
+  }
+  const controller = load('modules/export/export.controller.js', {
+    '../../utils/warehouseMasterParams': require('../backend/src/utils/warehouseMasterParams'),
+    '../../utils/excelExport': { async exportXlsx() {}, async exportMultiSheetXlsx() {}, async exportPackingListXlsx() {} },
+    './export.service': new Proxy({}, { get: () => capture }),
+    '../sale/sale.packing-list': { getPackingList: (id, options) => capture(options) },
+    '../../constants/permissions': { PERMISSIONS: {} },
+  })
+  const own = { warehouseId: 8 }
+  for (const [warehouseIds, pda, expected] of [
+    [[8, 9], null, [8, 9]], [null, null, null], [undefined, null, []], [[8, 9], own, [8]],
+    [null, own, [8]], [[9], own, []], [null, {}, []], [undefined, own, []],
+  ]) {
+    for (const handler of handlers) {
+      const query = { keyword: 'SYNTHETIC', scopeWarehouseIds: [55], taskId: '7' }
+      await controller['export' + handler]({ params: { id: 3 }, query, user: { warehouseIds }, pda }, {}, e => { throw e })
+      assert.equal(calls.length, 1, handler)
+      const actual = calls.pop()
+      assert.deepEqual(actual.scopeWarehouseIds, expected, handler)
+      if (handler === 'SalePackingList') assert.equal(actual.taskId, query.taskId)
+      else assert.equal(actual.keyword, query.keyword)
+    }
   }
 })

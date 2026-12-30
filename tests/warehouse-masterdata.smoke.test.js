@@ -87,7 +87,11 @@ async function main() {
       if (index === 0) {
         for (const permission of [PERMISSIONS.RACK_PRINT_LABEL, PERMISSIONS.INVENTORY_VIEW,
           PERMISSIONS.INVENTORY_TRACE_VIEW, PERMISSIONS.REPORT_VIEW, PERMISSIONS.INVENTORY_ADJUST,
-          PERMISSIONS.SALE_ORDER_VIEW, PERMISSIONS.PURCHASE_ORDER_VIEW]) {
+          PERMISSIONS.SALE_ORDER_VIEW, PERMISSIONS.PURCHASE_ORDER_VIEW,
+          PERMISSIONS.INBOUND_ORDER_VIEW, PERMISSIONS.TRANSFER_ORDER_VIEW, PERMISSIONS.RETURN_ORDER_VIEW,
+          PERMISSIONS.LOGISTICS_VIEW, PERMISSIONS.INVENTORY_DISPOSAL_VIEW, PERMISSIONS.STOCKCHECK_ABC_VIEW,
+          PERMISSIONS.SALE_CREDIT_OVERRIDE_VIEW, PERMISSIONS.PICKING_WAVE_VIEW,
+          PERMISSIONS.STOCKCHECK_VIEW, PERMISSIONS.WAREHOUSE_TASK_VIEW]) {
           await pool.query('INSERT INTO sys_role_permissions(role_id,permission) VALUES (?,?)', [id, permission])
         }
       }
@@ -123,6 +127,7 @@ async function main() {
           times: column('时间'), units: column('单位'), logTypes: column('类型'), prices: column('单价'),
           signedRaw: column('变动数量'), beforeQty: column('变动前'), afterQty: column('变动后'),
           productNames: column('商品名称'),
+          statementOrders: column('关联单号'), statementBalances: column('余额')?.map(Number),
           stockNumbers: column('库存数量'), costs: column('成本单价'), stockValues: column('库存价值'),
           costSources: column('成本来源'), valuationNotes: column('估值说明') }
       }
@@ -343,7 +348,8 @@ async function main() {
         assert.equal(Number(row.n), 0, 'cleanup sorting bin receipt')
       }
       for(const [table,col,values] of [['pda_device_sessions','device_id',ids('pda_devices')],['auth_audit_logs','user_id',ids('sys_users')],['user_warehouse_scope','user_id',ids('sys_users')],['sys_role_permissions','role_id',ids('sys_roles')]])if(values.length){await pool.query(`DELETE FROM ${table} WHERE ${col} IN (?)`,[values]);const [[r]]=await pool.query(`SELECT COUNT(*) n FROM ${table} WHERE ${col} IN (?)`,[values]);assert.equal(Number(r.n),0)}
-      for(const table of ['pda_devices','warehouse_task_items','warehouse_tasks','sorting_bins','inventory_containers','stock_reservations','inventory_stock','inventory_logs','warehouse_locations','warehouse_racks','warehouse_areas','product_items','product_categories','inventory_warehouses','sys_users','sys_roles'])if(ids(table).length){await pool.query(`DELETE FROM ${table} WHERE id IN (?)`,[ids(table)]);const [[r]]=await pool.query(`SELECT COUNT(*) n FROM ${table} WHERE id IN (?)`,[ids(table)]);assert.equal(Number(r.n),0,`cleanup ${table}`)}
+      for(const table of ['payment_records','sale_order_items','sale_orders','purchase_orders','sale_customers','supply_suppliers',
+        'pda_devices','warehouse_task_items','warehouse_tasks','sorting_bins','inventory_containers','stock_reservations','inventory_stock','inventory_logs','warehouse_locations','warehouse_racks','warehouse_areas','product_items','product_categories','inventory_warehouses','sys_users','sys_roles'])if(ids(table).length){await pool.query(`DELETE FROM ${table} WHERE id IN (?)`,[ids(table)]);const [[r]]=await pool.query(`SELECT COUNT(*) n FROM ${table} WHERE id IN (?)`,[ids(table)]);assert.equal(Number(r.n),0,`cleanup ${table}`)}
       console.log('[warehouse-masterdata] cleanup verified: all owned IDs removed; no whole-table delete; sequences preserved')
     } finally {try { await cleanupFixtureSessionFamilies(pool) } finally { await pool.end() }}
   }
