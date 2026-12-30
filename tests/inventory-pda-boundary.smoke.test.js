@@ -749,6 +749,9 @@ async function run() {
       const scanRow = (verifiedItem?.scans || []).find(s => s.barcode === created.barcode)
       assert.ok(scanRow?.id, `未找到刚生成的期初扫码行: ${JSON.stringify(verifiedItem)}`)
 
+      const key = randomRef('init-complete')
+      const proof = require('./helpers/stockInitEvidence').stockInitEvidence(ctx, token, batch.id, item.id, scanRow.id, key)
+      if (!concurrent) await proof.labelDrift('confirm', 2)
       const confirmRes = await http.post(`/api/import/stock-batches/${batch.id}/scans/${scanRow.id}/confirm-barcode`, {
         token,
         headers: pdaHeaders(),
@@ -756,9 +759,8 @@ async function run() {
       })
       assert.ok(confirmRes.ok, `PDA 复扫确认条码失败: ${JSON.stringify(confirmRes.data)}`)
 
-      const key = randomRef('init-complete')
-      const proof = require('./helpers/stockInitEvidence').stockInitEvidence(ctx, token, batch.id, item.id, scanRow.id, key)
       if (!concurrent) await proof.discrepancy('request-approval', 2)
+      if (!concurrent) await proof.labelDrift('request-approval', 2)
       const reqAppRes = await http.post(`/api/import/stock-batches/${batch.id}/request-approval`, {
         token,
         headers: pdaHeaders(),
@@ -767,13 +769,19 @@ async function run() {
       assert.ok(reqAppRes.ok, `PDA 提交期初差异确认失败: ${JSON.stringify(reqAppRes.data)}`)
 
       if (!concurrent) await proof.discrepancy('approve', 5)
+      if (!concurrent) await proof.labelDrift('approve', 5)
       const erpAppRes = await http.post(`/api/import/stock-batches/${batch.id}/approve`, {
         token,
         json: {},
       })
       assert.ok(erpAppRes.ok, `ERP 确认期初差异失败: ${JSON.stringify(erpAppRes.data)}`)
 
-      if (!concurrent) await proof.discrepancy('complete', 6)
+      if (!concurrent) {
+        await proof.discrepancy('complete', 6)
+        for (const defect of ['quantity', 'initial', 'owner', 'source', 'kind', 'barcode', 'location', 'locked', 'transfer', 'deleted']) {
+          await proof.labelDrift('complete', 6, defect)
+        }
+      }
       const complete = () => http.post(`/api/import/stock-batches/${batch.id}/complete`, {
         token,
         headers: { ...pdaHeaders(), 'X-Request-Key': key },

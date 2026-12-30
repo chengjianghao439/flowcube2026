@@ -91,4 +91,38 @@ function checkInitEvidence(items, scans) {
   return result
 }
 
-module.exports = { parseSnapshot, checkInitEvidence }
+function pendingChanged() {
+  return new AppError('期初新标的数量、库位或归属已变化，请核对实物并重新核实', 409, 'STOCK_INIT_PENDING_CHANGED')
+}
+
+// 调用前持批次锁和相应明细、扫描锁。落账另先持有全部库存维度锁。
+// 同批多箱按容器号一次锁读，只允许同仓、同来源、未被作业占用的待上架期初箱。
+async function lockInitLabels(conn, batch, labels, execute = false) {
+  if (!labels.length) return
+  const byId = new Map(labels.map(label => [Number(label.container_id), label]))
+  if (byId.size !== labels.length) throw pendingChanged()
+  const lock = execute ? 'FOR UPDATE OF c FOR SHARE OF loc' : 'FOR SHARE OF c, loc'
+  const [rows] = await conn.query(
+    `SELECT c.id, c.product_id, c.barcode, c.initial_qty, c.remaining_qty, c.location_id,
+            loc.code AS location_code
+       FROM inventory_containers c
+       JOIN warehouse_locations loc ON loc.id=c.location_id AND loc.warehouse_id=c.warehouse_id
+         AND loc.status=1 AND loc.deleted_at IS NULL
+      WHERE c.id IN (?) AND c.warehouse_id=? AND c.status=4 AND c.deleted_at IS NULL
+        AND c.source_type='import' AND c.source_ref_type='stock_init' AND c.source_ref_id=?
+        AND c.locked_by_task_id IS NULL AND c.transfer_order_id IS NULL
+      ORDER BY c.id ASC ${lock}`,
+    [[...byId.keys()], batch.warehouse_id, batch.id],
+  )
+  if (rows.length !== labels.length) throw pendingChanged()
+  for (const box of rows) {
+    const scan = byId.get(Number(box.id))
+    if (!scan || Number(scan.product_id) !== Number(box.product_id) || scan.barcode !== box.barcode ||
+        Number(scan.location_id) !== Number(box.location_id) || scan.location_code !== box.location_code ||
+        !(Number(scan.qty) > 0) || units(scan.qty) !== units(box.initial_qty) || units(scan.qty) !== units(box.remaining_qty)) {
+      throw pendingChanged()
+    }
+  }
+}
+
+module.exports = { parseSnapshot, checkInitEvidence, lockInitLabels }

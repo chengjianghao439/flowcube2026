@@ -555,3 +555,31 @@ test('期初按箱核对核实量，允许导入目标差异、显式零实盘�
   assert.throws(() => check(valid, { verified_snapshot_json: null }), { code: 'STOCK_INIT_REVERIFY_REQUIRED' })
   assert.throws(() => check([counted, lost, { ...created, label_confirmed_at: null }]), { code: 'STOCK_INIT_LABELS_UNCONFIRMED' })
 })
+
+test('期初同批多箱一次按本仓和来源锁读，落账排他锁容器、共享锁库位', async () => {
+  const { lockInitLabels } = require('../backend/src/modules/import/stock-init-evidence')
+  const batch = { id: 18, warehouse_id: 6 }
+  const labels = Array.from({ length: 501 }, (_, i) => ({
+    product_id: i % 3 + 1, container_id: 1000 + i, qty: '0.29', location_id: 5, location_code: 'L', barcode: 'P' + i,
+  }))
+  const rows = labels.map(s => ({ ...s, id: s.container_id, initial_qty: 0.29, remaining_qty: '0.29' })).reverse()
+  const reads = []
+  const db = { async query(sql, values) {
+    assert.deepEqual(values, [labels.map(s => s.container_id), 6, 18])
+    reads.push(sql)
+    return [rows]
+  } }
+  await lockInitLabels(db, batch, [])
+  await lockInitLabels(db, batch, labels)
+  await lockInitLabels(db, batch, labels, true)
+  assert.equal(reads.length, 2)
+  assert.match(reads[0], /FOR SHARE OF c, loc$/)
+  assert.match(reads[1], /FOR UPDATE OF c FOR SHARE OF loc$/)
+  const fails = { code: 'STOCK_INIT_PENDING_CHANGED' }
+  await assert.rejects(lockInitLabels(db, batch, [labels[0], labels[0]]), fails)
+  for (const change of [{ product_id: 1000 }, { location_code: 'LX' }, { barcode: 'p500' }, { remaining_qty: 0.3 }]) {
+    const bad = [{ ...rows[0], ...change }, ...rows.slice(1)]
+    await assert.rejects(lockInitLabels({ query: async () => [bad] }, batch, labels, true), fails)
+  }
+  await assert.rejects(lockInitLabels({ query: async () => [rows.slice(1)] }, batch, labels), fails)
+})

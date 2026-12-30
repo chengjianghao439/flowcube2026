@@ -1,7 +1,7 @@
 const { createHash } = require('node:crypto')
 const { pool } = require('../../config/db')
 const AppError = require('../../utils/AppError')
-const { parseSnapshot, checkInitEvidence } = require('./stock-init-evidence')
+const { parseSnapshot, checkInitEvidence, lockInitLabels } = require('./stock-init-evidence')
 const { assertQtyPrecision, assertQtyScale, hasTooManyDecimals } = require('../../utils/qtyPrecision')
 const { roundQty } = require('../../utils/unitConversion')
 const { scopeFilter, assertInScope } = require('../../utils/warehouseScope')
@@ -848,12 +848,14 @@ async function confirmInitScanBarcode(batchId, scanId, { barcode }, { scopeWareh
       [scanId, batchId],
     )
     if (!row) throw new AppError('期初建标记录不存在', 404)
-    const { item, scans, verifiedSnapshot, formalVersion: previousFormalVersion } = await lockInitItem(conn, batch, row.item_id)
+    const { item, scans, scanRows, verifiedSnapshot, formalVersion: previousFormalVersion } = await lockInitItem(conn, batch, row.item_id)
     const scan = scans.find(s => s.id === Number(scanId))
     if (!scan) throw new AppError('期初建标记录不存在', 404)
     if (String(barcode || '').trim().toUpperCase() !== String(scan.barcode || '').trim().toUpperCase()) {
       throw new AppError(`扫描条码与建标条码 ${scan.barcode} 不一致`, 400)
     }
+    const label = scanRows.find(r => Number(r.id) === Number(scanId))
+    await lockInitLabels(conn, batch, [{ ...label, product_id: item.product_id }])
     await conn.query('UPDATE stock_init_scans SET label_confirmed_at = COALESCE(label_confirmed_at, NOW()) WHERE id = ?', [scanId])
     // PDA 只在前后版本都匹配时沿用本机输入，防止复扫后的刷新将同事所改的数量套到本机旧草稿上。
     const confirmed = scans.map(s => s === scan ? { ...s, labelConfirmedAt: true } : s)
@@ -938,7 +940,14 @@ async function readVerifiedInitBatch(conn, batchId) {
     throw new AppError(`还有 ${unverified.length} 个商品尚未完成现场核实`, 400, 'STOCK_INIT_ITEMS_UNVERIFIED')
   }
   const [scans] = await conn.query('SELECT * FROM stock_init_scans WHERE batch_id = ? ORDER BY id ASC FOR UPDATE', [batchId])
-  return { items, evidence: checkInitEvidence(items, scans) }
+  const evidence = checkInitEvidence(items, scans)
+  const labels = []
+  for (const item of items) {
+    for (const scan of evidence.get(Number(item.id)).itemScans) {
+      if (scan.entry_type === 'new_container') labels.push({ ...scan, product_id: item.product_id })
+    }
+  }
+  return { items, evidence, labels }
 }
 
 /**
@@ -966,7 +975,8 @@ async function requestInitBatchApproval(batchId, operator, { scopeWarehouseIds =
     }
     await assertInitWarehousePresent(conn, batch.warehouse_id)
 
-    const { items } = await readVerifiedInitBatch(conn, batchId)
+    const { items, labels } = await readVerifiedInitBatch(conn, batchId)
+    await lockInitLabels(conn, batch, labels)
     const driftedItems = await findDriftedItemsInTx(conn, batch, items)
     if (driftedItems.length) {
       const sample = driftedItems[0]
@@ -1017,7 +1027,8 @@ async function approveInitBatch(batchId, operator, { scopeWarehouseIds = null } 
       throw new AppError('仅待 ERP 确认状态的期初批次可执行确认通过', 409)
     }
     await assertInitWarehousePresent(conn, batch.warehouse_id)
-    const { items } = await readVerifiedInitBatch(conn, batchId)
+    const { items, labels } = await readVerifiedInitBatch(conn, batchId)
+    await lockInitLabels(conn, batch, labels)
     const driftedItems = await findDriftedItemsInTx(conn, batch, items)
     if (driftedItems.length) {
       const sample = driftedItems[0]
@@ -1198,13 +1209,14 @@ async function completeInitBatch(batchId, operator, { requestKey, scopeWarehouse
     }
     await assertInitWarehousePresent(conn, batch.warehouse_id)
 
-    const { items, evidence } = await readVerifiedInitBatch(conn, batchId)
+    const { items, evidence, labels } = await readVerifiedInitBatch(conn, batchId)
     const lockProductIds = [...new Set(items.map(i => Number(i.product_id)))].sort((a, b) => a - b)
     const stockLocks = new Map()
     for (const pid of lockProductIds) {
       stockLocks.set(pid, await lockStockDimension(conn, pid, Number(batch.warehouse_id), { locateExisting: true }))
     }
 
+    await lockInitLabels(conn, batch, labels, true)
     for (const item of items) {
       const { itemScans, snapshot } = evidence.get(Number(item.id))
       // 已按商品顺序取得维度锁。领取回执后的旧快照可能漏掉等锁期间提交的上架，

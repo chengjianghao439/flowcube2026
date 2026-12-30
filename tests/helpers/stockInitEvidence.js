@@ -34,7 +34,40 @@ function stockInitEvidence(ctx, token, batchId, itemId, scanId, requestKey) {
       await pool.query('UPDATE stock_init_items SET verified_qty=12 WHERE batch_id=? AND id=?', [batchId, itemId])
     }
   }
-  return { discrepancy, unchanged }
+  async function labelDrift(action, status, change = 'quantity') {
+    const [[s]] = await pool.query('SELECT container_id, barcode, label_confirmed_at FROM stock_init_scans WHERE batch_id=? AND id=?', [batchId, scanId])
+    const [[c]] = await pool.query('SELECT * FROM inventory_containers WHERE id=?', [s.container_id])
+    const changes = {
+      quantity: { remaining_qty: 13 },
+      initial: { initial_qty: 11 },
+      owner: { source_ref_id: Number(batchId) + 50000 },
+      kind: { source_ref_type: 'other' },
+      source: { source_type: 'manual' },
+      barcode: { barcode: s.barcode + '-ALT' },
+      location: { location_id: null },
+      locked: { locked_by_task_id: 123 },
+      transfer: { transfer_order_id: 456 },
+      deleted: { deleted_at: new Date() },
+    }
+    const patch = changes[change]
+    const restore = Object.fromEntries(Object.keys(patch).map(k => [k, c[k]]))
+    await pool.query('UPDATE inventory_containers SET ? WHERE id=?', [patch, s.container_id])
+    try {
+      const headers = action === 'approve' ? {} : { ...pdaHeaders() }
+      if (action === 'complete') headers['X-Request-Key'] = requestKey
+      const confirm = action === 'confirm'
+      const path = confirm ? `scans/${scanId}/confirm-barcode` : action
+      const r = await http.post(`/api/import/stock-batches/${batchId}/${path}`, { token, headers, json: confirm ? { barcode: s.barcode } : {} })
+      assert.equal(r.status, 409, `${action} 必须拒绝期初待上架容器变化（${change}）`)
+      assert.equal(r.data?.code, 'STOCK_INIT_PENDING_CHANGED')
+      const [[fresh]] = await pool.query('SELECT label_confirmed_at FROM stock_init_scans WHERE id=?', [scanId])
+      assert.deepEqual(fresh.label_confirmed_at, s.label_confirmed_at, '保留原复扫状态')
+    } finally {
+      await pool.query('UPDATE inventory_containers SET ? WHERE id=?', [restore, s.container_id])
+    }
+    await unchanged(status)
+  }
+  return { discrepancy, labelDrift }
 }
 
 module.exports = { stockInitEvidence }
