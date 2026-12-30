@@ -1,5 +1,6 @@
 const { pool } = require('../../config/db')
 const AppError = require('../../utils/AppError')
+const { withTransaction } = require('../../utils/tx')
 const { normalizePagination } = require('../../utils/pagination')
 const { assertInScope, scopeFilter } = require('../../utils/warehouseScope')
 
@@ -36,21 +37,25 @@ function formatRow(row) {
   }
 }
 
-async function assertLocationDeletable(id) {
-  const [containers] = await pool.query(
-    'SELECT 1 FROM inventory_containers WHERE location_id=? LIMIT 1',
-    [id],
+async function lockLocation(conn, id, scopeWarehouseIds) {
+  const [[current]] = await conn.query(
+    'SELECT id, warehouse_id, rack FROM warehouse_locations WHERE id=? AND deleted_at IS NULL FOR UPDATE', [id],
   )
-  if (containers[0]) {
-    throw new AppError('库位仍被库存条码引用，禁止删除；请改为停用', 409)
-  }
-  const [[bindRow]] = await pool.query(
-    'SELECT COUNT(*) AS c FROM product_rack_bindings WHERE location_id=? AND deleted_at IS NULL',
-    [id],
-  )
-  if (Number(bindRow?.c || 0) > 0) {
-    throw new AppError(`库位仍被 ${Number(bindRow.c)} 条商品货架绑定引用，请先在 PDA 解除绑定或改为停用`, 409)
-  }
+  if (!current) throw new AppError('库位不存在', 404)
+  assertInScope(scopeWarehouseIds, current.warehouse_id, '库位')
+  return current
+}
+
+// 移库、上架和商品绑定均先核对持锁的目标库位。先独占库位再建立快照，
+// 引用只做存在性检查，不反向锁容器或商品。已清空、作废的历史条码也保留原引用保护。
+async function hasContainers(conn, id) {
+  const [[row]] = await conn.query('SELECT 1 FROM inventory_containers WHERE location_id=? LIMIT 1', [id])
+  return !!row
+}
+
+async function hasBindings(conn, id) {
+  const [[row]] = await conn.query('SELECT 1 FROM product_rack_bindings WHERE location_id=? AND deleted_at IS NULL LIMIT 1', [id])
+  return !!row
 }
 
 async function findAll({ page = 1, pageSize = 20, keyword = '', warehouseId = null, status = '', zone = '', scopeWarehouseIds = null }) {
@@ -94,8 +99,8 @@ async function findAll({ page = 1, pageSize = 20, keyword = '', warehouseId = nu
   return { list: rows.map(formatRow), pagination: { page: currentPage, pageSize: ps, total } }
 }
 
-async function findById(id, scopeWarehouseIds = null) {
-  const [rows] = await pool.query(
+async function findById(id, scopeWarehouseIds = null, db = pool) {
+  const [rows] = await db.query(
     `SELECT wl.*, iw.name AS warehouse_name
      FROM warehouse_locations wl
      LEFT JOIN inventory_warehouses iw ON iw.id = wl.warehouse_id
@@ -135,46 +140,36 @@ async function lockActiveWarehouse(conn, id) {
   if (!warehouse) throw new AppError('目标仓库不存在或已停用', 400)
 }
 
+// 迁移 248 按 (code, active_unique_guard) 全库判重。只翻译库位编码冲突，不吞掉条码或其他索引异常。
+async function writeLocation(code, command) {
+  try {
+    return await withTransaction(command, { pool })
+  } catch (error) {
+    if (error.code === 'ER_DUP_ENTRY' && /for key ['`](?:warehouse_locations\.)?uk_location_code['`]/.test(error.sqlMessage || error.message || '')) {
+      throw new AppError(`库位编码 ${code} 已存在`, 400, 'LOCATION_CODE_CONFLICT')
+    }
+    throw error
+  }
+}
+
 async function create(data, scopeWarehouseIds = null) {
   const { warehouseId, zone, aisle, rack, level, position, name, remark } = data
   validateWarehouse(warehouseId, scopeWarehouseIds)
-
   const code = generateCode({ zone, aisle, rack, level, position })
   if (!code) throw new AppError('库位编码字段不完整', 400)
-
-  // 同仓库内编码唯一
-  const [[exists]] = await pool.query(
-    'SELECT id FROM warehouse_locations WHERE warehouse_id = ? AND code = ? AND deleted_at IS NULL',
-    [warehouseId, code],
-  )
-  if (exists) throw new AppError(`库位编码 ${code} 已存在`, 400)
-
-  // 建库位与回填条码必须同一个事务：barcode 由自增 id 生成，只能先 INSERT 再 UPDATE，
-  // 中间失败会留下一条没有条码的库位——PDA 扫不到它，而且不会有任何报错提示，
-  // 要等仓库现场扫不出来才发现。
-  // （原先这里对 UPDATE 单独 try/catch 吞掉「barcode 列不存在」是为兼容旧库，
-  //   本机与生产现在都有该列，兼容分支已无必要，一并去掉。）
-  const conn = await pool.getConnection()
-  let insertId
-  try {
-    await conn.beginTransaction()
+  return writeLocation(code, async conn => {
     await lockActiveWarehouse(conn, warehouseId)
-    const [result] = await conn.query(
+    const [{ insertId }] = await conn.query(
       `INSERT INTO warehouse_locations
          (warehouse_id, code, zone, aisle, rack, level, position, name, remark)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [warehouseId, code, zone, pad(aisle), pad(rack), pad(level), pad(position), name || '', remark || ''],
     )
-    insertId = result.insertId
-    await conn.query('UPDATE warehouse_locations SET barcode = ? WHERE id = ?', [makeLocationBarcode(insertId), insertId])
-    await conn.commit()
-  } catch (e) {
-    await conn.rollback()
-    throw e
-  } finally {
-    conn.release()
-  }
-  return findById(insertId)
+    // 自增编号生成库位条码。条码回填和返回的本仓资料必须与建档一起成功。
+    const [result] = await conn.query('UPDATE warehouse_locations SET barcode = ? WHERE id = ?', [makeLocationBarcode(insertId), insertId])
+    if (result.affectedRows !== 1) throw new AppError('库位条码未保存，请重新核对', 409, 'LOCATION_BARCODE_INCOMPLETE')
+    return findById(insertId, scopeWarehouseIds, conn)
+  })
 }
 
 async function update(id, data, scopeWarehouseIds = null) {
@@ -182,41 +177,40 @@ async function update(id, data, scopeWarehouseIds = null) {
   validateWarehouse(warehouseId, scopeWarehouseIds)
   const code = generateCode({ zone, aisle, rack, level, position })
   if (!code) throw new AppError('库位编码字段不完整', 400)
-  const conn = await pool.getConnection()
-  try {
-    await conn.beginTransaction()
-    const [[current]] = await conn.query(
-      'SELECT warehouse_id FROM warehouse_locations WHERE id=? AND deleted_at IS NULL FOR UPDATE', [id],
-    )
-    if (!current) throw new AppError('库位不存在', 404)
-    assertInScope(scopeWarehouseIds, current.warehouse_id, '库位')
+  return writeLocation(code, async conn => {
+    const current = await lockLocation(conn, id, scopeWarehouseIds)
     await lockActiveWarehouse(conn, warehouseId)
-    if (Number(current.warehouse_id) !== Number(warehouseId)) {
-      // 上架/移库提交前持有库位行锁，首次快照在取得库位锁之后建立。
-      const [[reference]] = await conn.query('SELECT id FROM inventory_containers WHERE location_id=? LIMIT 1', [id])
-      if (reference) throw new AppError('库位仍被库存条码引用，不能更换仓库', 409, 'LOCATION_HAS_CONTAINERS')
+    const moving = Number(current.warehouse_id) !== Number(warehouseId)
+    if (moving && await hasContainers(conn, id)) {
+      throw new AppError('库位仍被库存条码引用，不能更换仓库', 409, 'LOCATION_HAS_CONTAINERS')
+    }
+    if ((moving || String(current.rack ?? '').trim() !== pad(rack).trim()) && await hasBindings(conn, id)) {
+      throw new AppError('该库位仍有商品绑定，换仓或换架前请先在 PDA 解除绑定', 409, 'LOCATION_HAS_BINDINGS')
     }
     await conn.query(
       `UPDATE warehouse_locations SET warehouse_id=?, code=?, zone=?, aisle=?, rack=?, level=?, position=?, name=?, remark=?, status=?
-       WHERE id=? AND deleted_at IS NULL`,
-      [warehouseId, code, zone, pad(aisle), pad(rack), pad(level), pad(position), name || '', remark || '', status ?? 1, id],
+       WHERE id=? AND warehouse_id=? AND deleted_at IS NULL`,
+      [warehouseId, code, zone, pad(aisle), pad(rack), pad(level), pad(position), name || '', remark || '', status ?? 1, id, current.warehouse_id],
     )
-    await conn.commit()
-  } catch (error) {
-    await conn.rollback()
-    if (error.code === 'ER_DUP_ENTRY') throw new AppError(`库位编码 ${code} 已存在`, 400)
-    throw error
-  } finally { conn.release() }
-  return findById(id, scopeWarehouseIds)
+    return findById(id, scopeWarehouseIds, conn)
+  })
 }
 
 async function softDelete(id, scopeWarehouseIds = null) {
-  await findById(id, scopeWarehouseIds)
-  await assertLocationDeletable(id)
-  await pool.query(
-    'UPDATE warehouse_locations SET deleted_at = NOW() WHERE id = ? AND deleted_at IS NULL',
-    [id],
-  )
+  await withTransaction(async conn => {
+    const location = await lockLocation(conn, id, scopeWarehouseIds)
+    if (await hasContainers(conn, id)) {
+      throw new AppError('库位仍被库存条码引用，禁止删除；请改为停用', 409)
+    }
+    if (await hasBindings(conn, id)) {
+      throw new AppError('该库位仍有商品绑定，请先在 PDA 解除绑定后再删', 400, 'LOCATION_HAS_BINDINGS')
+    }
+    const [result] = await conn.query(
+      'UPDATE warehouse_locations SET deleted_at = NOW() WHERE id=? AND warehouse_id=? AND deleted_at IS NULL',
+      [id, location.warehouse_id],
+    )
+    if (result.affectedRows !== 1) throw new AppError('库位已变化，请刷新后重新核对', 409, 'LOCATION_CHANGED')
+  }, { pool })
 }
 
 /**
