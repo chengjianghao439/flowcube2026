@@ -152,13 +152,29 @@ async function writeLocation(code, command) {
   }
 }
 
+// 旧库位允许使用没有货架主档的文本。已登记时必须锁住同一货架到写入提交，
+// 防止核对期间改码、软删或同码重建。定位在事务外，避免提前固定库位引用的读快照。
+async function writeAtRack(code, warehouseId, rack, command) {
+  const args = [warehouseId, pad(rack).trim()]
+  const [[hint]] = await pool.query(
+    'SELECT id FROM warehouse_racks WHERE warehouse_id=? AND code=? AND active_unique_guard=1 AND deleted_at IS NULL', args,
+  )
+  return writeLocation(code, async conn => {
+    await lockActiveWarehouse(conn, warehouseId)
+    const [[target]] = await conn.query(
+      'SELECT id, status FROM warehouse_racks WHERE warehouse_id=? AND code=? AND active_unique_guard=1 AND deleted_at IS NULL FOR SHARE', args,
+    )
+    if (hint?.id !== target?.id) throw new AppError('货架已变更，请核实后重试', 409, 'LOCATION_RACK_CHANGED')
+    return command(conn)
+  })
+}
+
 async function create(data, scopeWarehouseIds = null) {
   const { warehouseId, zone, aisle, rack, level, position, name, remark } = data
   validateWarehouse(warehouseId, scopeWarehouseIds)
   const code = generateCode({ zone, aisle, rack, level, position })
   if (!code) throw new AppError('库位编码字段不完整', 400)
-  return writeLocation(code, async conn => {
-    await lockActiveWarehouse(conn, warehouseId)
+  return writeAtRack(code, warehouseId, rack, async conn => {
     const [{ insertId }] = await conn.query(
       `INSERT INTO warehouse_locations
          (warehouse_id, code, zone, aisle, rack, level, position, name, remark)
@@ -177,9 +193,8 @@ async function update(id, data, scopeWarehouseIds = null) {
   validateWarehouse(warehouseId, scopeWarehouseIds)
   const code = generateCode({ zone, aisle, rack, level, position })
   if (!code) throw new AppError('库位编码字段不完整', 400)
-  return writeLocation(code, async conn => {
+  return writeAtRack(code, warehouseId, rack, async conn => {
     const current = await lockLocation(conn, id, scopeWarehouseIds)
-    await lockActiveWarehouse(conn, warehouseId)
     const moving = Number(current.warehouse_id) !== Number(warehouseId)
     if (moving && await hasContainers(conn, id)) {
       throw new AppError('库位仍被库存条码引用，不能更换仓库', 409, 'LOCATION_HAS_CONTAINERS')
