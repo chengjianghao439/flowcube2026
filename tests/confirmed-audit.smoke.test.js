@@ -284,3 +284,8 @@ test('报废分行实扣、成本和台账在同一事务，任何缺行都须�
 test('多商品实扣必须先整单核对，拒绝跨商品抵销、逐组漏账和附带变动', t => require('./helpers/outboundProductGroup')(t, {
   warehouseId: wh2, otherWarehouseId: ctx.warehouse.id, prefix,
 }))
+
+test('处置建议、列表、详情和 PDA 待办在并发提交时各自一致', t => require('./helpers/disposalRead')(t, {
+  warehouseId: wh2, otherWarehouseId: ctx.warehouse.id, prefix,
+  operator: { userId: ctx.warehouseUser.id, realName: '测试作业员' }, approver: operator,
+}))

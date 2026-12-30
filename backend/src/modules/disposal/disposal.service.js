@@ -14,6 +14,7 @@ const handlingGuards = require('./disposal.handling.target-guards')
  */
 
 const { pool } = require('../../config/db')
+const { withReadSnapshot } = require('../../utils/readSnapshot')
 const { assertQtyPrecisionWith, productQtyPolicy } = require('../../utils/qtyPrecision')  // 商品级数量精度开关（迁移 254）
 const AppError = require('../../utils/AppError')
 const { MOVE_TYPE, writeOutboundItemLogs, movementMismatch } = require('../../engine/inventoryEngine')
@@ -93,35 +94,18 @@ async function getSuggestions({ page = 1, pageSize = 50, keyword = '', warehouse
   const where = conds.join(' AND ') + scope.sql
   const whereParams = [...params, ...scope.params]
 
-  const [rows] = await pool.query(
-    `SELECT c.product_id, p.code AS product_code, p.name AS product_name, p.unit, p.avg_cost,
-            p.article_number, p.spec, p.color,
-            c.warehouse_id, w.name AS warehouse_name,
-            SUM(c.remaining_qty) - COALESCE(MAX(st.reserved), 0) AS total_qty,
-            MAX(${UNIT_VALUE_EXPR}) AS unit_value,
-            SUM(c.remaining_qty) AS on_hand_qty,
-            COALESCE(MAX(st.reserved), 0) AS reserved_qty,
-            MAX(${VALUATION_BASIS_EXPR}) AS valuation_basis,
-            SUM(${VALUE_EXPR}) AS total_value,
-            MAX(lo.last_outbound_at) AS last_outbound_at
-     FROM inventory_containers c
-     JOIN product_items p        ON p.id = c.product_id AND p.deleted_at IS NULL
-     JOIN inventory_warehouses w ON w.id = c.warehouse_id AND w.deleted_at IS NULL
-     LEFT JOIN inventory_stock st ON st.product_id = c.product_id AND st.warehouse_id = c.warehouse_id
-     LEFT JOIN (SELECT product_id, warehouse_id, MAX(created_at) AS last_outbound_at
-                FROM inventory_logs WHERE type = 2 GROUP BY product_id, warehouse_id) lo
-            ON lo.product_id = c.product_id AND lo.warehouse_id = c.warehouse_id
-     WHERE ${where}
-     GROUP BY c.product_id, p.code, p.name, p.unit, p.avg_cost, c.warehouse_id, w.name
-     HAVING (SUM(c.remaining_qty) - COALESCE(MAX(st.reserved), 0)) > 0
-        AND (MAX(lo.last_outbound_at) IS NULL OR DATEDIFF(NOW(), MAX(lo.last_outbound_at)) > ?)
-     ORDER BY total_value DESC, c.product_id ASC, c.warehouse_id ASC LIMIT ? OFFSET ?`,
-    [...whereParams, staleDays, ps, offset],
-  )
-
-  const [[{ total }]] = await pool.query(
-    `SELECT COUNT(*) AS total FROM (
-       SELECT 1
+  return withReadSnapshot(pool, async conn => {
+    const [rows] = await conn.query(
+      `SELECT c.product_id, p.code AS product_code, p.name AS product_name, p.unit, p.avg_cost,
+              p.article_number, p.spec, p.color,
+              c.warehouse_id, w.name AS warehouse_name,
+              SUM(c.remaining_qty) - COALESCE(MAX(st.reserved), 0) AS total_qty,
+              MAX(${UNIT_VALUE_EXPR}) AS unit_value,
+              SUM(c.remaining_qty) AS on_hand_qty,
+              COALESCE(MAX(st.reserved), 0) AS reserved_qty,
+              MAX(${VALUATION_BASIS_EXPR}) AS valuation_basis,
+              SUM(${VALUE_EXPR}) AS total_value,
+              MAX(lo.last_outbound_at) AS last_outbound_at
        FROM inventory_containers c
        JOIN product_items p        ON p.id = c.product_id AND p.deleted_at IS NULL
        JOIN inventory_warehouses w ON w.id = c.warehouse_id AND w.deleted_at IS NULL
@@ -130,33 +114,52 @@ async function getSuggestions({ page = 1, pageSize = 50, keyword = '', warehouse
                   FROM inventory_logs WHERE type = 2 GROUP BY product_id, warehouse_id) lo
               ON lo.product_id = c.product_id AND lo.warehouse_id = c.warehouse_id
        WHERE ${where}
-       GROUP BY c.product_id, c.warehouse_id
+       GROUP BY c.product_id, p.code, p.name, p.unit, p.avg_cost, c.warehouse_id, w.name
        HAVING (SUM(c.remaining_qty) - COALESCE(MAX(st.reserved), 0)) > 0
           AND (MAX(lo.last_outbound_at) IS NULL OR DATEDIFF(NOW(), MAX(lo.last_outbound_at)) > ?)
-     ) t`,
-    [...whereParams, staleDays],
-  )
+       ORDER BY total_value DESC, c.product_id ASC, c.warehouse_id ASC LIMIT ? OFFSET ?`,
+      [...whereParams, staleDays, ps, offset],
+    )
 
-  const list = rows.map(r => ({
-    productId: r.product_id,
-    productCode: r.product_code,
-    productName: r.product_name,
-    unit: r.unit,
-    articleNumber: r.article_number || null,
-    spec: r.spec || null,
-    color: r.color || null,
-    warehouseId: r.warehouse_id,
-    warehouseName: r.warehouse_name,
-    totalQty: Number(r.total_qty),
-    onHandQty: Number(r.on_hand_qty),
-    reservedQty: Number(r.reserved_qty),
-    valuationBasis: r.valuation_basis,
-    unitValue: Number(r.unit_value),
-    totalValue: Number(r.total_value),
-    lastOutboundAt: r.last_outbound_at,
-    avgCost: Number(r.avg_cost || 0),
-  }))
-  return { list, pagination: { page: currentPage, pageSize: ps, total }, staleDays: Number(staleDays) }
+    const [[{ total }]] = await conn.query(
+      `SELECT COUNT(*) AS total FROM (
+         SELECT 1
+         FROM inventory_containers c
+         JOIN product_items p        ON p.id = c.product_id AND p.deleted_at IS NULL
+         JOIN inventory_warehouses w ON w.id = c.warehouse_id AND w.deleted_at IS NULL
+         LEFT JOIN inventory_stock st ON st.product_id = c.product_id AND st.warehouse_id = c.warehouse_id
+         LEFT JOIN (SELECT product_id, warehouse_id, MAX(created_at) AS last_outbound_at
+                    FROM inventory_logs WHERE type = 2 GROUP BY product_id, warehouse_id) lo
+                ON lo.product_id = c.product_id AND lo.warehouse_id = c.warehouse_id
+         WHERE ${where}
+         GROUP BY c.product_id, c.warehouse_id
+         HAVING (SUM(c.remaining_qty) - COALESCE(MAX(st.reserved), 0)) > 0
+            AND (MAX(lo.last_outbound_at) IS NULL OR DATEDIFF(NOW(), MAX(lo.last_outbound_at)) > ?)
+       ) t`,
+      [...whereParams, staleDays],
+    )
+
+    const list = rows.map(r => ({
+      productId: r.product_id,
+      productCode: r.product_code,
+      productName: r.product_name,
+      unit: r.unit,
+      articleNumber: r.article_number || null,
+      spec: r.spec || null,
+      color: r.color || null,
+      warehouseId: r.warehouse_id,
+      warehouseName: r.warehouse_name,
+      totalQty: Number(r.total_qty),
+      onHandQty: Number(r.on_hand_qty),
+      reservedQty: Number(r.reserved_qty),
+      valuationBasis: r.valuation_basis,
+      unitValue: Number(r.unit_value),
+      totalValue: Number(r.total_value),
+      lastOutboundAt: r.last_outbound_at,
+      avgCost: Number(r.avg_cost || 0),
+    }))
+    return { list, pagination: { page: currentPage, pageSize: ps, total }, staleDays: Number(staleDays) }
+  })
 }
 
 // 调用方从已核仓库范围的报废来源取得 productId，不接受用户另传商品或价格。
@@ -184,30 +187,34 @@ async function findAll({ page = 1, pageSize = 20, keyword = '', status = null, w
   if (scope.sql) { conds.push(scope.sql.replace(/^ AND\s*/, '')); params.push(...scope.params) }
   const where = conds.join(' AND ')
 
-  const [rows] = await pool.query(
-    `SELECT * FROM inventory_disposal_orders WHERE ${where} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`,
-    [...params, ps, offset],
-  )
-  const [[{ total }]] = await pool.query(
-    `SELECT COUNT(*) AS total FROM inventory_disposal_orders WHERE ${where}`,
-    params,
-  )
-  return { list: rows.map(fmt), pagination: { page: currentPage, pageSize: ps, total } }
+  return withReadSnapshot(pool, async conn => {
+    const [rows] = await conn.query(
+      `SELECT * FROM inventory_disposal_orders WHERE ${where} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`,
+      [...params, ps, offset],
+    )
+    const [[{ total }]] = await conn.query(
+      `SELECT COUNT(*) AS total FROM inventory_disposal_orders WHERE ${where}`,
+      params,
+    )
+    return { list: rows.map(fmt), pagination: { page: currentPage, pageSize: ps, total } }
+  })
 }
 
 async function findById(id, scopeWarehouseIds = null) {
-  const [rows] = await pool.query('SELECT * FROM inventory_disposal_orders WHERE id=? AND deleted_at IS NULL', [id])
-  if (!rows[0]) throw new AppError('处置单不存在', 404)
-  assertInScope(scopeWarehouseIds, rows[0].warehouse_id, '处置单')
-  const disposal = fmt(rows[0])
-  const [items] = await pool.query(
-    `SELECT idi.*, p.article_number, p.spec, p.color
-       FROM inventory_disposal_items idi
-       JOIN product_items p ON p.id = idi.product_id
-      WHERE idi.disposal_id=? ORDER BY idi.id ASC`, [id],
-  )
-  disposal.items = items.map(fmtItem)
-  return disposal
+  return withReadSnapshot(pool, async conn => {
+    const [rows] = await conn.query('SELECT * FROM inventory_disposal_orders WHERE id=? AND deleted_at IS NULL', [id])
+    if (!rows[0]) throw new AppError('处置单不存在', 404)
+    assertInScope(scopeWarehouseIds, rows[0].warehouse_id, '处置单')
+    const disposal = fmt(rows[0])
+    const [items] = await conn.query(
+      `SELECT idi.*, p.article_number, p.spec, p.color
+         FROM inventory_disposal_items idi
+         LEFT JOIN product_items p ON p.id = idi.product_id
+        WHERE idi.disposal_id=? ORDER BY idi.id ASC`, [id],
+    )
+    disposal.items = items.map(fmtItem)
+    return disposal
+  })
 }
 
 function assertScrapLineLimit(items) {
@@ -438,52 +445,54 @@ async function listPendingForPda({ page = 1, pageSize = 100, scopeWarehouseIds =
     AND NOT EXISTS (SELECT 1 FROM inventory_disposal_conversions c WHERE c.original_disposal_id = o.id)
     AND EXISTS (SELECT 1 FROM inventory_disposal_items i WHERE i.disposal_id = o.id)
     AND NOT EXISTS (SELECT 1 FROM inventory_disposal_items i WHERE i.disposal_id = o.id AND i.dispose_type <> 3)`
-  const [[{ total }]] = await pool.query(`SELECT COUNT(*) AS total FROM inventory_disposal_orders o WHERE ${where}`, scope.params)
-  const [rows] = await pool.query(
-    `SELECT o.* FROM inventory_disposal_orders o WHERE ${where} ORDER BY o.approved_at ASC, o.id ASC LIMIT ? OFFSET ?`,
-    [...scope.params, ps, offset],
-  )
-  const ids = rows.map(r => Number(r.id))
-  const itemsByDisposal = new Map()
-  if (ids.length) {
-    const [itemRows] = await pool.query(
-      'SELECT id, disposal_id, product_id, product_code, product_name, unit, quantity, dispose_type, remark FROM inventory_disposal_items WHERE disposal_id IN (?) ORDER BY id ASC',
-      [ids],
+  return withReadSnapshot(pool, async conn => {
+    const [[{ total }]] = await conn.query(`SELECT COUNT(*) AS total FROM inventory_disposal_orders o WHERE ${where}`, scope.params)
+    const [rows] = await conn.query(
+      `SELECT o.* FROM inventory_disposal_orders o WHERE ${where} ORDER BY o.approved_at ASC, o.id ASC LIMIT ? OFFSET ?`,
+      [...scope.params, ps, offset],
     )
-    for (const r of itemRows) {
-      const did = Number(r.disposal_id)
-      const arr = itemsByDisposal.get(did) || []
-      arr.push({
-        id: Number(r.id),
-        disposalId: did,
-        productId: Number(r.product_id),
-        productCode: r.product_code || '',
-        productName: r.product_name || '',
-        unit: r.unit || '',
-        quantity: Number(r.quantity),
-        disposeType: Number(r.dispose_type),
-        remark: r.remark || null,
-      })
-      itemsByDisposal.set(did, arr)
+    const ids = rows.map(r => Number(r.id))
+    const itemsByDisposal = new Map()
+    if (ids.length) {
+      const [itemRows] = await conn.query(
+        'SELECT id, disposal_id, product_id, product_code, product_name, unit, quantity, dispose_type, remark FROM inventory_disposal_items WHERE disposal_id IN (?) ORDER BY id ASC',
+        [ids],
+      )
+      for (const r of itemRows) {
+        const did = Number(r.disposal_id)
+        const arr = itemsByDisposal.get(did) || []
+        arr.push({
+          id: Number(r.id),
+          disposalId: did,
+          productId: Number(r.product_id),
+          productCode: r.product_code || '',
+          productName: r.product_name || '',
+          unit: r.unit || '',
+          quantity: Number(r.quantity),
+          disposeType: Number(r.dispose_type),
+          remark: r.remark || null,
+        })
+        itemsByDisposal.set(did, arr)
+      }
     }
-  }
-  return {
-    list: rows.map(r => ({
-      id: Number(r.id),
-      disposalNo: r.disposal_no,
-      warehouseId: Number(r.warehouse_id),
-      warehouseName: r.warehouse_name || '',
-      status: Number(r.status),
-      statusName: STATUS[r.status] || String(r.status),
-      remark: r.remark || null,
-      approvedAt: r.approved_at || null,
-      createdAt: r.created_at,
-      items: itemsByDisposal.get(Number(r.id)) || [],
-    })),
-    total: Number(total),
-    page: p,
-    pageSize: ps,
-  }
+    return {
+      list: rows.map(r => ({
+        id: Number(r.id),
+        disposalNo: r.disposal_no,
+        warehouseId: Number(r.warehouse_id),
+        warehouseName: r.warehouse_name || '',
+        status: Number(r.status),
+        statusName: STATUS[r.status] || String(r.status),
+        remark: r.remark || null,
+        approvedAt: r.approved_at || null,
+        createdAt: r.created_at,
+        items: itemsByDisposal.get(Number(r.id)) || [],
+      })),
+      total: Number(total),
+      page: p,
+      pageSize: ps,
+    }
+  })
 }
 
 /**
