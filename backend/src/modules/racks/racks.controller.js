@@ -2,6 +2,8 @@ const racksService = require('./racks.service')
 const rackBindingsService = require('./rack-bindings.service')
 const { successResponse } = require('../../utils/response')
 const { effectiveWarehouseScope } = require('../../utils/warehouseScope')
+const { queryId, queryText, rackFilters, rackBody } = require('../../utils/warehouseMasterParams')
+const { listPagination } = require('../../utils/pagination')
 
 const scopeOf = (req) => req.user?.warehouseIds ?? null
 const effectiveScopeOf = (req) => effectiveWarehouseScope(scopeOf(req), req.pda?.warehouseId)
@@ -13,12 +15,9 @@ const operatorOf = (req) => ({
 
 async function list(req, res, next) {
   try {
-    const { page, pageSize, keyword, warehouseId, zone } = req.query
     const result = await racksService.findAll({
-      ...require('../../utils/pagination').listPagination({ page, pageSize }),
-      keyword:     keyword            || '',
-      warehouseId: warehouseId ? parseInt(warehouseId) : null,
-      zone:        zone               || null,
+      ...listPagination(req.query),
+      ...rackFilters(req.query),
       scopeWarehouseIds: effectiveScopeOf(req),
     })
     return successResponse(res, result, '查询成功')
@@ -27,7 +26,7 @@ async function list(req, res, next) {
 
 async function listActive(req, res, next) {
   try {
-    const warehouseId = req.query.warehouseId ? parseInt(req.query.warehouseId) : null
+    const warehouseId = queryId(req.query, 'warehouseId', '仓库编号')
     const data = await racksService.findActive(warehouseId, effectiveScopeOf(req))
     return successResponse(res, data, '查询成功')
   } catch (err) { next(err) }
@@ -35,38 +34,35 @@ async function listActive(req, res, next) {
 
 async function detail(req, res, next) {
   try {
-    const data = await racksService.findById(parseInt(req.params.id), effectiveScopeOf(req))
+    const data = await racksService.findById(Number(req.params.id), effectiveScopeOf(req))
     return successResponse(res, data, '查询成功')
   } catch (err) { next(err) }
 }
 
 async function create(req, res, next) {
   try {
-    const result = await racksService.create(req.body, scopeOf(req))
+    const result = await racksService.create(rackBody(req.body, { create: true }), scopeOf(req))
     return successResponse(res, result, '创建成功', 201)
   } catch (err) { next(err) }
 }
 
 async function update(req, res, next) {
   try {
-    const result = await racksService.update(parseInt(req.params.id), req.body, scopeOf(req))
+    const result = await racksService.update(Number(req.params.id), rackBody(req.body), scopeOf(req))
     return successResponse(res, result, '更新成功')
   } catch (err) { next(err) }
 }
 
 async function remove(req, res, next) {
   try {
-    await racksService.softDelete(parseInt(req.params.id), scopeOf(req))
+    await racksService.softDelete(Number(req.params.id), scopeOf(req))
     return successResponse(res, null, '删除成功')
   } catch (err) { next(err) }
 }
 
 async function printLabel(req, res, next) {
   try {
-    const id = parseInt(req.params.id, 10)
-    if (!Number.isFinite(id) || id <= 0) {
-      return res.status(400).json({ success: false, message: '无效的货架 ID', data: null })
-    }
+    const id = Number(req.params.id)
     const slim = await racksService.enqueuePrintLabel(id, {
       userId: req.user?.userId ?? null,
       scopeWarehouseIds: scopeOf(req),
@@ -112,7 +108,7 @@ async function scanHint(req, res, next) {
 
 async function resolveBindingTarget(req, res, next) {
   try {
-    const data = await rackBindingsService.resolveTarget(req.query.code, {
+    const data = await rackBindingsService.resolveTarget(queryText(req.query, 'code', '货架码或库位码'), {
       scopeWarehouseIds: scopeOf(req),
       pdaWarehouseId: req.pda?.warehouseId ?? null,
     })
@@ -123,10 +119,10 @@ async function resolveBindingTarget(req, res, next) {
 async function listBindings(req, res, next) {
   try {
     const data = await rackBindingsService.listBindings({
-      productId: req.query.productId ? parseInt(req.query.productId, 10) : null,
-      rackId: req.query.rackId ? parseInt(req.query.rackId, 10) : null,
-      locationId: req.query.locationId ? parseInt(req.query.locationId, 10) : null,
-      warehouseId: req.query.warehouseId ? parseInt(req.query.warehouseId, 10) : null,
+      productId: queryId(req.query, 'productId', '商品编号'),
+      rackId: queryId(req.query, 'rackId', '货架编号'),
+      locationId: queryId(req.query, 'locationId', '库位编号'),
+      warehouseId: queryId(req.query, 'warehouseId', '仓库编号'),
       scopeWarehouseIds: scopeOf(req),
       pdaWarehouseId: req.pda?.warehouseId ?? null,
     })
@@ -149,7 +145,7 @@ async function createBinding(req, res, next) {
 
 async function setPrimaryBinding(req, res, next) {
   try {
-    const data = await rackBindingsService.setPrimaryBinding(parseInt(req.params.bindingId, 10), operatorOf(req), {
+    const data = await rackBindingsService.setPrimaryBinding(Number(req.params.bindingId), operatorOf(req), {
       scopeWarehouseIds: scopeOf(req),
       pdaWarehouseId: req.pda?.warehouseId ?? null,
     })
@@ -159,7 +155,7 @@ async function setPrimaryBinding(req, res, next) {
 
 async function deleteBinding(req, res, next) {
   try {
-    const data = await rackBindingsService.unbindProduct(parseInt(req.params.bindingId, 10), operatorOf(req), {
+    const data = await rackBindingsService.unbindProduct(Number(req.params.bindingId), operatorOf(req), {
       scopeWarehouseIds: scopeOf(req),
       pdaWarehouseId: req.pda?.warehouseId ?? null,
     })

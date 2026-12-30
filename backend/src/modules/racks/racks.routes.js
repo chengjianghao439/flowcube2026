@@ -71,10 +71,10 @@ router.post('/scan-hint',
   })),
   ctrl.scanHint,
 )
-router.get('/:id',    pdaSessionOptional(), requirePermission(PERMISSIONS.RACK_VIEW), ctrl.detail)
+router.get('/:id',    pdaSessionOptional(), requirePermission(PERMISSIONS.RACK_VIEW), validatePositiveIntParam('id', '货架编号'), ctrl.detail)
 router.post('/',      requirePermission(PERMISSIONS.RACK_CREATE), ctrl.create)
-router.put('/:id',    requirePermission(PERMISSIONS.RACK_UPDATE), ctrl.update)
-router.delete('/:id', requirePermission(PERMISSIONS.RACK_DELETE), ctrl.remove)
-router.post('/:id/print-label', requirePermission(PERMISSIONS.RACK_PRINT_LABEL), ctrl.printLabel)
+router.put('/:id',    requirePermission(PERMISSIONS.RACK_UPDATE), validatePositiveIntParam('id', '货架编号'), ctrl.update)
+router.delete('/:id', requirePermission(PERMISSIONS.RACK_DELETE), validatePositiveIntParam('id', '货架编号'), ctrl.remove)
+router.post('/:id/print-label', requirePermission(PERMISSIONS.RACK_PRINT_LABEL), validatePositiveIntParam('id', '货架编号'), ctrl.printLabel)
 
 module.exports = router

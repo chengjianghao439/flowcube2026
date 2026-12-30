@@ -12,6 +12,54 @@ const express = require('../backend/node_modules/express')
 const { PERMISSIONS } = require('../backend/src/constants/permissions')
 const { WT_STATUS } = require('../backend/src/constants/warehouseTaskStatus')
 const tables = { warehouses: 'inventory_warehouses', locations: 'warehouse_locations', racks: 'warehouse_racks', 'sorting-bins': 'sorting_bins' }
+async function checkMasterIds({ check, req, create, denied, reader, locBody, rackBody, locB }) {
+  const { warehouseId } = locBody
+  // 用两条没有引用的专属记录覆盖写入，前缀误匹配即使发生也不会影响主流程样本。
+  const extraRack = { ...rackBody, code: rackBody.code + 'I', warehouseId: String(warehouseId) }
+  const extraLoc = { ...locBody, position: '89', warehouseId: String(warehouseId) }
+  for (const [mod, body] of [['racks', extraRack], ['locations', extraLoc]]) {
+    const row = await create(mod, body)
+    assert.ok(row?.id)
+    const exported = await req('export', '/' + mod + '?warehouseId=' + warehouseId + '&keyword=' + encodeURIComponent(row.code))
+    check(mod, '有效导出只含所选记录', exported.codes, [row.code])
+    check(mod, '导出拒绝错误仓库', (await req('export', '/' + mod + '?warehouseId=' + warehouseId + 'abc')).status, 400)
+    check(mod, '导出拒绝重复区域', (await req('export', '/' + mod + '?zone=A&zone=B')).status, 400)
+    const suffix = '/' + row.id + 'suffix'
+    for (const value of [suffix, '/' + row.id + '.1', '/0', '/9007199254740992']) {
+      const r = await req(mod, value)
+      check(mod, '详情拒绝非规范编号 ' + value, [r.status, r.code], [400, 'INVALID_ID'])
+    }
+    check(mod, '先校验查看权限', (await req(mod, suffix, 'GET', undefined, denied)).status, 403)
+    check(mod, '先校验维护权限', (await req(mod, suffix, 'PUT', body, reader)).status, 403)
+    for (const [method, path, command] of [
+      ['POST', suffix + '/print-label', {}], ['PUT', suffix, { ...body, name: '不能改成这里' }], ['DELETE', suffix],
+    ]) {
+      const r = await req(mod, path, method, command)
+      check(mod, method + ' 不接受带后缀的编号', [r.status, r.code], [400, 'INVALID_ID'])
+    }
+    const after = await req(mod, '/' + row.id)
+    check(mod, '无效操作未改变原记录', [after.status, after.data?.name], [200, row.name])
+    for (const query of ['warehouseId=', 'warehouseId=bad', 'warehouseId=' + warehouseId + 'e0',
+      'warehouseId=' + warehouseId + '&warehouseId=1', 'warehouseId[]=' + warehouseId,
+      'zone=A&zone=B', 'keyword=A&keyword=B']) {
+      check(mod, '拒绝含糊筛选 ' + query, (await req(mod, '?' + query)).status, 400)
+    }
+  }
+  for (const field of ['rackId', 'productId', 'locationId', 'warehouseId']) {
+    const r = await req('racks', '/bindings?' + field + '=1&' + field + '=2')
+    check('racks', '绑定单值 ' + field, [r.status, r.code], [400, 'INVALID_ID'])
+  }
+  for (const path of ['/active?warehouseId=abc', '/bindings/resolve-target?code=R&code=H']) {
+    check('racks', '拒绝错误参数 ' + path, (await req('racks', path)).status, 400)
+  }
+  for (const path of ['/by-warehouse/' + warehouseId + 'e0', '/code/' + locB.barcode + '?warehouseId=bad', '?status=3', '?status=1&status=2']) {
+    check('locations', '拒绝错误参数 ' + path, (await req('locations', path)).status, 400)
+  }
+  check('locations', '仓库必须为单值', (await req('locations', '', 'POST', { ...locBody, position: '91', warehouseId: [warehouseId] })).status, 400)
+  check('racks', '仓库不接受指数', (await req('racks', '', 'POST', { ...rackBody, code: rackBody.code + 'J', warehouseId: warehouseId + 'e0' })).status, 400)
+  check('racks', '区域必须为单值', (await req('racks', '', 'POST', { ...rackBody, code: rackBody.code + 'K', areaId: [rackBody.areaId] })).status, 400)
+}
+
 async function main() {
   const mark = `WM${randomBytes(4).toString('hex')}`, owned = new Map(), counts = {}, failures = []
   const releaseKey = `${mark}-release`
@@ -36,6 +84,7 @@ async function main() {
       await insert('sys_roles', { id, code: `${mark}R${index}`, name: mark, is_system: 0 })
       users.push(await insert('sys_users', { username: `${mark}U${index}`, password: 'fixture-no-password-login', real_name: mark, role_id: id, role_name: mark }))
       if (index === 2) continue
+      if (index === 0) await pool.query('INSERT INTO sys_role_permissions(role_id,permission) VALUES (?,?)', [id, PERMISSIONS.RACK_PRINT_LABEL])
       for (const prefix of ['WAREHOUSE', 'LOCATION', 'RACK', 'SORTING_BIN']) {
         const actions = index === 1 ? ['VIEW'] : prefix === 'SORTING_BIN' ? ['VIEW', 'MANAGE'] : ['VIEW', 'CREATE', 'UPDATE', 'DELETE']
         for (const action of actions) await pool.query('INSERT INTO sys_role_permissions(role_id,permission) VALUES (?,?)', [id, PERMISSIONS[`${prefix}_${action}`]])
@@ -44,6 +93,7 @@ async function main() {
     ;[actor, reader, denied, scoped] = users
     const app = express(); app.use(express.json())
     for (const mod of Object.keys(tables)) app.use(`/api/${mod}`, require(`../backend/src/modules/${mod}/${mod}.routes`))
+    app.use('/api/export', require('../backend/src/modules/export/export.routes'))
     app.use(require('../backend/src/middleware/errorHandler'))
     server = await new Promise(resolve => { const s = app.listen(0, '127.0.0.1', () => resolve(s)) })
     const req = async (mod, path='', method='GET', body, user=actor, requestKey) => {
@@ -51,6 +101,11 @@ async function main() {
       if (requestKey) headers['X-Request-Key'] = requestKey
       if (user) headers.Authorization = `Bearer ${await issueFixtureAccessToken(pool, user, { expiresIn: '10m' })}`
       const r = await fetch(`http://127.0.0.1:${server.address().port}/api/${mod}${path}`, { method, headers, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(10000) })
+      if (mod === 'export' && r.ok) {
+        const book = new (require('../backend/node_modules/exceljs').Workbook)()
+        await book.xlsx.load(Buffer.from(await r.arrayBuffer()))
+        return { status: r.status, codes: book.worksheets[0].getColumn(1).values.slice(2) }
+      }
       const payload = await r.json()
       if (method === 'POST' && path === '' && payload.data?.id) remember(tables[mod], payload.data.id)
       if (mod === 'racks' && path === '/areas' && method === 'POST' && payload.data?.id) remember('warehouse_areas', payload.data.id)
@@ -213,6 +268,7 @@ async function main() {
       if(mod!=='sorting-bins')await expect(mod,'删除后详情404',`/${id}`,'GET',undefined,404)
     }
     await expect('warehouses','删除后详情404',`/${guardWh.id}`,'GET',undefined,404)
+    await checkMasterIds({ check, req, create, denied, reader, locBody, rackBody, locB })
     for(const mod of ['warehouses','locations','racks']){
       check(mod,'分页上限',(await req(mod,'?pageSize=999999')).data.pagination.pageSize,500)
       check(mod,'筛选参数化',(await req(mod,`?keyword=${encodeURIComponent("' OR 1=1 --")}`)).data.pagination.total,0)

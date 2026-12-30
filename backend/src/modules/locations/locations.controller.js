@@ -1,5 +1,7 @@
 const locationsService = require('./locations.service')
 const { successResponse } = require('../../utils/response')
+const { queryId, locationFilters, locationBody } = require('../../utils/warehouseMasterParams')
+const { listPagination } = require('../../utils/pagination')
 
 const scopeOf = (req) => req.user?.warehouseIds ?? null
 const effectiveScopeOf = (req) => {
@@ -14,13 +16,9 @@ const effectiveScopeOf = (req) => {
 
 async function list(req, res, next) {
   try {
-    const { page, pageSize, keyword, warehouseId, status, zone } = req.query
     const result = await locationsService.findAll({
-      ...require('../../utils/pagination').listPagination({ page, pageSize }),
-      keyword: keyword || '',
-      warehouseId: warehouseId ? parseInt(warehouseId) : null,
-      status: status || '',
-      zone: zone || '',
+      ...listPagination(req.query),
+      ...locationFilters(req.query),
       scopeWarehouseIds: effectiveScopeOf(req),
     })
     return successResponse(res, result, '查询成功')
@@ -29,40 +27,38 @@ async function list(req, res, next) {
 
 async function detail(req, res, next) {
   try {
-    const data = await locationsService.findById(parseInt(req.params.id), effectiveScopeOf(req))
+    const data = await locationsService.findById(Number(req.params.id), effectiveScopeOf(req))
     return successResponse(res, data, '查询成功')
   } catch (err) { next(err) }
 }
 
 async function create(req, res, next) {
   try {
-    const result = await locationsService.create(req.body, scopeOf(req))
+    const result = await locationsService.create(locationBody(req.body), scopeOf(req))
     return successResponse(res, result, '创建成功', 201)
   } catch (err) { next(err) }
 }
 
 async function update(req, res, next) {
   try {
-    const result = await locationsService.update(parseInt(req.params.id), req.body, scopeOf(req))
+    const result = await locationsService.update(Number(req.params.id), locationBody(req.body), scopeOf(req))
     return successResponse(res, result, '更新成功')
   } catch (err) { next(err) }
 }
 
 async function remove(req, res, next) {
   try {
-    await locationsService.softDelete(parseInt(req.params.id), scopeOf(req))
+    await locationsService.softDelete(Number(req.params.id), scopeOf(req))
     return successResponse(res, null, '删除成功')
   } catch (err) { next(err) }
 }
 
 async function findByCode(req, res, next) {
   try {
-    const rawWh = req.query?.warehouseId
-    const warehouseId = rawWh != null && String(rawWh).trim() !== '' ? parseInt(rawWh, 10) : null
     const data = await locationsService.findByCode(
       req.params.code,
       effectiveScopeOf(req),
-      Number.isInteger(warehouseId) && warehouseId > 0 ? warehouseId : null,
+      queryId(req.query, 'warehouseId', '仓库编号'),
     )
     return successResponse(res, data, '查询成功')
   } catch (err) { next(err) }
@@ -70,17 +66,14 @@ async function findByCode(req, res, next) {
 
 async function listByWarehouse(req, res, next) {
   try {
-    const data = await locationsService.findAllByWarehouseId(req.params.warehouseId, effectiveScopeOf(req))
+    const data = await locationsService.findAllByWarehouseId(Number(req.params.warehouseId), effectiveScopeOf(req))
     return successResponse(res, data, '查询成功')
   } catch (err) { next(err) }
 }
 
 async function printLabel(req, res, next) {
   try {
-    const id = parseInt(req.params.id, 10)
-    if (!Number.isFinite(id) || id <= 0) {
-      return res.status(400).json({ success: false, message: '无效的库位 ID', data: null })
-    }
+    const id = Number(req.params.id)
     const slim = await locationsService.enqueuePrintLabel(id, {
       userId: req.user?.userId ?? null,
       scopeWarehouseIds: scopeOf(req),
