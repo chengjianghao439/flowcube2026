@@ -221,6 +221,29 @@ test('盘点同仓双人双机会话、冲突回执、串位、零盘、落账�
     }
   })
 
+  await t.test('循环盘查询拒绝含混的仓库编号，保存必须比对客户端传来的原规则版本', async () => {
+    const base = '/api/stockcheck/cycle'
+    const warehouseId = warehouse.id
+    for (const name of ['rules', 'coverage', 'candidates']) {
+      for (const query of ['warehouseId=' + warehouseId + 'e0', 'warehouseId=1&warehouseId=2']) {
+        const res = await http.get(base + '/' + name + '?' + query, { token })
+        assert.equal(res.status, 400, name + ' ' + query)
+      }
+    }
+    const route = base + '/rules'
+    const read = async () => ok(await http.get(route + '?warehouseId=' + warehouseId, { token }), '读取规则')
+    const before = await read()
+    assert.ok(before.version)
+    const rule = { abcClass: 'A', intervalDays: 40, batchLimit: 10, enabled: true }
+    const json = { warehouseId, rules: [rule], expectedVersion: 'stale' }
+    const rejected = await http.put(route, { token, json })
+    assert.equal(rejected.status, 409)
+    assert.equal(rejected.data.code, 'CYCLE_RULES_CHANGED')
+    const duplicate = await http.put(route, { token, json: { ...json, rules: [rule, rule], expectedVersion: before.version } })
+    assert.equal(duplicate.status, 400)
+    assert.deepEqual(await read(), before)
+  })
+
   await t.test('盘点单、明细、库位和盘盈编号必须是安全正整数，鉴权和端别优先', async () => {
     const malformed = path + 'e0'
     const erp = { token }

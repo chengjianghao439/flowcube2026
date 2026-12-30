@@ -70,12 +70,13 @@ const locationScanSchema = z.object({
 })
 const cycleRulesSchema = z.object({
   warehouseId:z.number().int().nonnegative().optional(),                    // 0/省略=全局默认；>0=本仓 override
+  expectedVersion:z.string().min(1).max(256).optional(),
   rules:z.array(z.object({
     abcClass:z.enum(['A','B','C']),
     intervalDays:z.number().int().positive('盘点周期必须大于 0 天'),
     batchLimit:z.number().int().positive('单次上限必须大于 0'),
     enabled:z.boolean().optional(),
-  })).min(1),
+  })).min(1).max(3),
 })
 router.use(authMiddleware)
 router.get('/',              pdaSessionOptional(), requirePermission(PERMISSIONS.STOCKCHECK_VIEW), ctrl.list)

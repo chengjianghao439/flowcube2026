@@ -6,10 +6,9 @@ const { beijingTodayYmd } = require('../../utils/backendTime')
 const logger = require('../../utils/logger')
 const { scopeFilter, assertInScope } = require('../../utils/warehouseScope')
 
-// 循环盘频率规则的行业常见起点（seed 与本兜底保持一致：A 月盘 / B 季盘 / C 年盘）
-const VALID_ABC = ['A', 'B', 'C']
-const DEFAULT_INTERVAL = { A: 30, B: 90, C: 365 }
-const DEFAULT_BATCH_LIMIT = 200
+const { withReadSnapshot } = require('../../utils/readSnapshot')
+const { warehouseFilter, abcFilter, textFilter } = require('./stockcheck.filters')
+const { DEFAULT_INTERVAL, readRules, getRules, saveRules } = require('./stockcheck.cycle-rules')
 
 function recomputeAbc(input) {
   return recompute(pool, input)
@@ -26,118 +25,63 @@ function listAbc(query, options) {
  *   manual: 直接用传入 productIds
  */
 async function getCycleCandidates({ warehouseId, scopeType, scopeValue, productIds = null, scopeWarehouseIds = null }) {
-  const wid = Number(warehouseId)
+  const wid = warehouseFilter(warehouseId, { required: true })
   assertInScope(scopeWarehouseIds, wid, '循环盘候选')
   if (scopeType === 'manual') {
     const ids = [...new Set((productIds || []).map(Number).filter(n => n > 0))]
     return { productIds: ids, scopeType: 'manual', scopeValue: 'manual' }
   }
   if (scopeType === 'zone') {
+    const zone = textFilter(scopeValue, '库区')
+    if (!zone) throw new AppError('请指定库区或货架', 400, 'INVALID_FILTER')
     const [rows] = await pool.query(
       `SELECT DISTINCT c.product_id
-       FROM inventory_containers c JOIN warehouse_locations l ON l.id=c.location_id
-       WHERE c.warehouse_id=? AND c.status=1 AND c.deleted_at IS NULL AND (l.zone=? OR l.rack=?)`,
-      [wid, scopeValue, scopeValue],
+       FROM inventory_containers c
+       JOIN warehouse_locations l ON l.id=c.location_id AND l.warehouse_id=c.warehouse_id
+       JOIN product_items p ON p.id=c.product_id AND p.deleted_at IS NULL
+       JOIN inventory_warehouses w ON w.id=c.warehouse_id AND w.is_active=1 AND w.deleted_at IS NULL
+       WHERE c.warehouse_id=? AND c.status=1 AND c.remaining_qty>0 AND c.deleted_at IS NULL
+         AND l.status=1 AND l.deleted_at IS NULL AND (l.zone=? OR l.rack=?) ORDER BY c.product_id`,
+      [wid, zone, zone],
     )
-    return { productIds: rows.map(r => Number(r.product_id)), scopeType: 'zone', scopeValue }
+    return { productIds: rows.map(r => Number(r.product_id)), scopeType: 'zone', scopeValue: zone }
   }
-  // abc（默认）
-  const cls = String(scopeValue || 'A').toUpperCase()
-  const [[rule]] = await pool.query(
-    `SELECT interval_days, batch_limit FROM inventory_cycle_rules
-     WHERE abc_class=? AND enabled=1 AND warehouse_id IN (?, 0) ORDER BY warehouse_id DESC LIMIT 1`,
-    [cls, wid],
-  )
-  const intervalDays = rule ? Number(rule.interval_days) : 90
-  const batchLimit = rule ? Number(rule.batch_limit) : 200
-  return { productIds: await loadAbcCandidates(pool, wid, cls, intervalDays, batchLimit), scopeType: 'abc', scopeValue: cls }
+  if (scopeType !== undefined && scopeType !== 'abc') throw new AppError('抽盘方式无效', 400, 'INVALID_FILTER')
+  const cls = scopeValue === undefined ? 'A' : abcFilter(scopeValue)
+  if (!cls) throw new AppError('请选择分档类别', 400, 'INVALID_FILTER')
+  return withReadSnapshot(pool, async conn => {
+    const { rules } = await readRules(conn, wid)
+    const { enabled, intervalDays, batchLimit } = rules.find(r => r.abcClass === cls)
+    const productIds = enabled ? await loadAbcCandidates(conn, wid, cls, intervalDays, batchLimit) : []
+    return { productIds, scopeType: 'abc', scopeValue: cls, enabled }
+  })
 }
 
 async function loadAbcCandidates(conn, warehouseId, abcClass, intervalDays, batchLimit) {
   const [rows] = await conn.query(
     `SELECT s.product_id
      FROM (SELECT DISTINCT c.product_id FROM inventory_containers c
-           WHERE c.warehouse_id=? AND c.status=1 AND c.deleted_at IS NULL) s
+           WHERE c.warehouse_id=? AND c.status=1 AND c.remaining_qty>0 AND c.deleted_at IS NULL) s
+     JOIN product_items p ON p.id=s.product_id AND p.deleted_at IS NULL
+     JOIN inventory_warehouses w ON w.id=? AND w.is_active=1 AND w.deleted_at IS NULL
      JOIN product_abc_classes a ON a.warehouse_id=? AND a.product_id=s.product_id AND a.abc_class=?
      LEFT JOIN inventory_count_coverage cov ON cov.warehouse_id=? AND cov.product_id=s.product_id
      WHERE cov.last_counted_at IS NULL OR cov.last_counted_at < DATE_SUB(NOW(), INTERVAL ? DAY)
      ORDER BY COALESCE(cov.last_counted_at, '1970-01-01') ASC, s.product_id ASC
      LIMIT ?`,
-    [warehouseId, warehouseId, abcClass, warehouseId, intervalDays, batchLimit],
+    [warehouseId, warehouseId, warehouseId, abcClass, warehouseId, intervalDays, batchLimit],
   )
   return rows.map(r => Number(r.product_id))
 }
 
-/**
- * 读取某仓生效的循环盘频率规则（A/B/C 各一条，本仓 override 优先于 warehouse_id=0 全局默认，
- * 缺行按行业默认兜底）。warehouseId 省略/0 即读全局默认。纯只读配置。
- */
-async function getCycleRules({ warehouseId = 0, scopeWarehouseIds = null }) {
-  const wid = Number(warehouseId) || 0
-  if (wid > 0) assertInScope(scopeWarehouseIds, wid, '循环盘规则')
-  const [rows] = await pool.query(
-    `SELECT warehouse_id, abc_class, interval_days, batch_limit, enabled
-     FROM inventory_cycle_rules WHERE warehouse_id IN (?, 0)`,
-    [wid],
-  )
-  const byClass = {}
-  for (const r of rows) {
-    // 本仓 override 覆盖全局默认；同类只保留优先级更高的一条
-    if (!byClass[r.abc_class] || Number(r.warehouse_id) === wid) byClass[r.abc_class] = r
-  }
-  return {
-    warehouseId: wid,
-    rules: VALID_ABC.map(cls => {
-      const r = byClass[cls]
-      return {
-        abcClass: cls,
-        intervalDays: r ? Number(r.interval_days) : DEFAULT_INTERVAL[cls],
-        batchLimit: r ? Number(r.batch_limit) : DEFAULT_BATCH_LIMIT,
-        enabled: r ? Number(r.enabled) === 1 : true,
-        // 该行是否为本仓自身覆盖（true）还是继承自全局默认（false）——供前端标注
-        isOverride: !!(r && Number(r.warehouse_id) === wid && wid !== 0),
-      }
-    }),
-  }
+function getCycleRules(input) {
+  return getRules(pool, input)
 }
 
-/**
- * upsert 循环盘频率规则。warehouseId=0 编辑全局默认，>0 为本仓 override（COALESCE 生效）。
- * 只写配置表 inventory_cycle_rules，不碰库存/盘点执行。
- */
-async function saveCycleRules({ warehouseId = 0, rules, scopeWarehouseIds }) {
-  const wid = Number(warehouseId) || 0
-  if (scopeWarehouseIds !== null && (!Array.isArray(scopeWarehouseIds) || scopeWarehouseIds.some(id => !Number.isSafeInteger(id) || id <= 0))) {
-    throw new AppError('当前仓库授权无效，请重新登录后重试', 403, 'WAREHOUSE_SCOPE_REQUIRED')
-  }
-  if (wid === 0 && scopeWarehouseIds !== null) {
-    throw new AppError('仅不限仓账号可修改全局默认策略', 403, 'GLOBAL_POLICY_SCOPE_DENIED')
-  }
-  if (wid > 0) assertInScope(scopeWarehouseIds, wid, '循环盘规则')
-  if (!Array.isArray(rules) || !rules.length) throw new AppError('规则不能为空', 400)
-  const conn = await pool.getConnection()
-  try {
-    await conn.beginTransaction()
-    for (const r of rules) {
-      const cls = String(r.abcClass || '').toUpperCase()
-      if (!VALID_ABC.includes(cls)) throw new AppError(`无效 ABC 类：${r.abcClass}`, 400)
-      const interval = Number(r.intervalDays)
-      const limit = Number(r.batchLimit)
-      if (!Number.isFinite(interval) || interval <= 0) throw new AppError(`${cls} 类盘点周期必须大于 0 天`, 400)
-      if (!Number.isFinite(limit) || limit <= 0) throw new AppError(`${cls} 类单次上限必须大于 0`, 400)
-      await conn.query(
-        `INSERT INTO inventory_cycle_rules (warehouse_id, abc_class, interval_days, batch_limit, enabled)
-         VALUES (?,?,?,?,?)
-         ON DUPLICATE KEY UPDATE interval_days=VALUES(interval_days), batch_limit=VALUES(batch_limit), enabled=VALUES(enabled)`,
-        [wid, cls, interval, limit, r.enabled === false ? 0 : 1],
-      )
-    }
-    await conn.commit()
-  } catch (e) { await conn.rollback(); throw e } finally { conn.release() }
-  return getCycleRules({ warehouseId: wid, scopeWarehouseIds })
+function saveCycleRules(input) {
+  return saveRules(pool, input)
 }
 
-/** Warehouse/class/day claim, candidate read and creation share one READ COMMITTED transaction. */
 async function scheduleCycleClass(warehouse, rule, plannedDate, operator) {
   const warehouseId = Number(warehouse.id)
   const { abcClass, intervalDays, batchLimit } = rule
@@ -259,28 +203,32 @@ async function runAutoCycleScheduling({ plannedDate = beijingTodayYmd() } = {}) 
  * 覆盖率 = 1 - 到期未盘/应盘。供前端循环盘页/盘点页展示，纯只读。
  */
 async function getCoverage({ warehouseId = null, scopeWarehouseIds = null } = {}) {
+  const wid = warehouseFilter(warehouseId)
   const scoped = scopeFilter(scopeWarehouseIds, 'w.id')
-  const conds = ['w.deleted_at IS NULL', 'w.is_active=1', 'EXISTS (SELECT 1 FROM inventory_containers c WHERE c.warehouse_id=w.id AND c.product_id=a.product_id AND c.status=1 AND c.deleted_at IS NULL)']
+  const conds = ['w.deleted_at IS NULL', 'w.is_active=1', 'EXISTS (SELECT 1 FROM inventory_containers c WHERE c.warehouse_id=w.id AND c.product_id=a.product_id AND c.status=1 AND c.remaining_qty>0 AND c.deleted_at IS NULL)']
   const params = []
-  if (warehouseId) { conds.push('w.id=?'); params.push(Number(warehouseId)) }
+  if (wid != null) { conds.push('w.id=?'); params.push(wid) }
   const whConds = conds.join(' AND ') + scoped.sql
 
   const [rows] = await pool.query(
     `SELECT w.id AS warehouse_id, w.name AS warehouse_name,
             a.abc_class,
+            MAX(COALESCE(wr.enabled, gr.enabled, 1)) AS enabled,
+            MAX(COALESCE(wr.interval_days, gr.interval_days)) AS interval_days,
             COUNT(DISTINCT a.product_id) AS total_items,
             SUM(CASE WHEN COALESCE(wr.enabled, gr.enabled, 1)=1
-                      AND (cov.last_counted_at IS NULL OR cov.last_counted_at < DATE_SUB(NOW(), INTERVAL COALESCE(wr.interval_days, gr.interval_days, CASE a.abc_class WHEN 'A' THEN 30 WHEN 'B' THEN 90 ELSE 365 END) DAY))
+                      AND (cov.last_counted_at IS NULL OR cov.last_counted_at < DATE_SUB(NOW(), INTERVAL COALESCE(wr.interval_days, gr.interval_days, CASE a.abc_class WHEN 'A' THEN ? WHEN 'B' THEN ? ELSE ? END) DAY))
                  THEN 1 ELSE 0 END) AS due_items
      FROM inventory_warehouses w
      JOIN product_abc_classes a ON a.warehouse_id=w.id
+     JOIN product_items p ON p.id=a.product_id AND p.deleted_at IS NULL
      LEFT JOIN inventory_count_coverage cov ON cov.warehouse_id=w.id AND cov.product_id=a.product_id
      LEFT JOIN inventory_cycle_rules wr ON wr.warehouse_id=w.id AND wr.abc_class=a.abc_class
      LEFT JOIN inventory_cycle_rules gr ON gr.warehouse_id=0 AND gr.abc_class=a.abc_class
      WHERE ${whConds}
      GROUP BY w.id, w.name, a.abc_class
      ORDER BY w.name ASC, a.abc_class ASC`,
-    [...params, ...scoped.params],
+    [DEFAULT_INTERVAL.A, DEFAULT_INTERVAL.B, DEFAULT_INTERVAL.C, ...params, ...scoped.params],
   )
   return rows.map(r => {
     const total = Number(r.total_items)
@@ -290,6 +238,8 @@ async function getCoverage({ warehouseId = null, scopeWarehouseIds = null } = {}
       warehouseId: Number(r.warehouse_id),
       warehouseName: r.warehouse_name,
       abcClass: r.abc_class,
+      enabled: Number(r.enabled) === 1,
+      intervalDays: Number(r.interval_days ?? DEFAULT_INTERVAL[r.abc_class]),
       totalItems: total,
       dueItems: due,
       coverageRate: total > 0 ? Math.round(((total - due) / total) * 1000) / 10 : 100,

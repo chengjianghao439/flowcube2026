@@ -72,10 +72,32 @@ async function listAbc(req, res, next) {
     return successResponse(res, data, '查询成功')
   } catch (error) { next(error) }
 }
-const cycleCandidates = async(req,res,next)=>{ try{return successResponse(res,await cycle.getCycleCandidates({ warehouseId:+req.query.warehouseId, scopeType:req.query.scopeType||'abc', scopeValue:req.query.scopeValue||'A', scopeWarehouseIds:req.user?.warehouseIds??null }),'查询成功')}catch(e){next(e)} }
-const cycleRules = async(req,res,next)=>{ try{return successResponse(res,await cycle.getCycleRules({ warehouseId:req.query.warehouseId?+req.query.warehouseId:0, scopeWarehouseIds:req.user?.warehouseIds??null }),'查询成功')}catch(e){next(e)} }
-const saveCycleRules = async(req,res,next)=>{ try{return successResponse(res,await cycle.saveCycleRules({ warehouseId:req.body.warehouseId?+req.body.warehouseId:0, rules:req.body.rules, scopeWarehouseIds:req.user?.warehouseIds }),'规则已保存')}catch(e){next(e)} }
-const coverage = async(req,res,next)=>{ try{return successResponse(res,await cycle.getCoverage({ warehouseId:req.query.warehouseId?+req.query.warehouseId:null, scopeWarehouseIds:req.user?.warehouseIds??null }),'查询成功')}catch(e){next(e)} }
+async function cycleCandidates(req, res, next) {
+  try {
+    const { warehouseId, scopeType, scopeValue } = req.query
+    const data = await cycle.getCycleCandidates({ warehouseId, scopeType, scopeValue, scopeWarehouseIds: req.user?.warehouseIds ?? null })
+    return successResponse(res, data, '查询成功')
+  } catch (error) { next(error) }
+}
+async function cycleRules(req, res, next) {
+  try {
+    const data = await cycle.getCycleRules({ warehouseId: req.query.warehouseId, scopeWarehouseIds: req.user?.warehouseIds ?? null })
+    return successResponse(res, data, '查询成功')
+  } catch (error) { next(error) }
+}
+async function saveCycleRules(req, res, next) {
+  try {
+    const { warehouseId, rules, expectedVersion } = req.body
+    const data = await cycle.saveCycleRules({ warehouseId, rules, expectedVersion, scopeWarehouseIds: req.user?.warehouseIds })
+    return successResponse(res, data, '规则已保存')
+  } catch (error) { next(error) }
+}
+async function coverage(req, res, next) {
+  try {
+    const data = await cycle.getCoverage({ warehouseId: req.query.warehouseId, scopeWarehouseIds: req.user?.warehouseIds ?? null })
+    return successResponse(res, data, '查询成功')
+  } catch (error) { next(error) }
+}
 const effectiveScopeOf = (req) => {
   const userScope = req.user?.warehouseIds ?? null
   const pdaWh = req.pda?.warehouseId ?? null

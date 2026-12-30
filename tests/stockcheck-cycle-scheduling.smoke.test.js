@@ -139,3 +139,7 @@ test('ABC 商品分档和导出使用相同来源、范围及总数', { timeout:
 test('ABC 重算先锁本仓，精确判档并整批发布', { timeout: 30000 }, async t => {
   await require('./helpers/stockcheckRecompute').verifyRecompute(t, pool, restart())
 })
+
+test('循环盘规则的本仓优先、手工候选、覆盖率与并发保存', { timeout: 30000 }, async t => {
+  await require('./helpers/stockcheckRules').verifyRules(t, pool, restart())
+})
