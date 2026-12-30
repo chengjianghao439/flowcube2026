@@ -186,18 +186,33 @@ test('存放报表按 MySQL 业务日历天与处置建议判定同一滞销边�
     { product_id: 3, warehouse_id: 8, days_since_outbound: 90, last_outbound_at: new Date() },
     { product_id: 4, warehouse_id: 8, days_since_outbound: 91, last_outbound_at: new Date() },
   ]
-  const pool = { async query(sql) {
-    if (sql.includes('GROUP BY age_bucket')) return [[]]
+  const calls = []
+  const pool = { async query(sql, params) {
+    calls.push({ sql, params })
+    if (sql.includes('GROUP BY age_bucket')) {
+      assert.match(sql, /DATE_FORMAT\(CURDATE\(\), '%Y-%m-%d'\) AS as_of/)
+      return [[{ age_bucket: '90+', unit: '件', sku_count: 4, total_qty: 5,
+        total_value: 10, zero_cost_count: 0, as_of: '2026-02-28' }]]
+    }
     if (sql.includes('SELECT COUNT(*) AS total')) return [[{ total: rows.length }]]
-    assert.match(sql, /DATEDIFF\(NOW\(\), lo.last_outbound_at\) AS days_since_outbound/)
-    return [rows]
+    assert.match(sql, /DATEDIFF\(\?, lo.last_outbound_at\) AS days_since_outbound/)
+    assert.match(sql, /DATEDIFF\(report_day.today, c.created_at\)/)
+    assert.match(sql, /CROSS JOIN \(SELECT CAST\(\? AS DATE\) AS today\) report_day/)
+    assert.deepEqual(Array.from(params.slice(0, 2)), ['2026-02-28', '2026-02-28'])
+    assert.match(sql, /LIMIT \? OFFSET \?[\s\S]*JOIN LATERAL[\s\S]*product_id = stock.product_id[\s\S]*warehouse_id = stock.warehouse_id[\s\S]*type = 2[\s\S]*LIMIT 1/)
+    assert.match(sql, /ORDER BY l\.product_id DESC, l\.warehouse_id DESC, l\.type DESC, l\.created_at DESC LIMIT 1/)
+    assert.match(sql, /COUNT\(\*\) OVER\(\) AS pair_count/)
+    return [rows.map(row => ({ ...row, pair_count: rows.length }))]
   } }
+  const snapshot = require('./helpers/readSnapshotFixture').attachReadSnapshot(pool)
   vm.runInNewContext(fs.readFileSync(filename, 'utf8'), { module, require: id => {
     if (id === '../../config/db') return { pool }
     if (id === '../../utils/warehouseScope') return { scopeFilter: () => ({ sql: '', params: [] }) }
     return agingRequire(id)
   } }, { filename })
   const { list } = await module.exports.getInventoryAging({ staleDays: 90, scopeWarehouseIds: [8] })
+  snapshot.assertRead()
+  assert.equal(calls.length, 2)
   assert.deepEqual(Array.from(list, row => row.daysSinceOutbound), [null, null, 90, 91])
   assert.deepEqual(Array.from(list, row => row.isStale), [true, true, false, true])
   assert.equal(list[0].avgAgeDays, 0)

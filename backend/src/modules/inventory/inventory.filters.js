@@ -13,6 +13,14 @@ function stockFilters(query) {
   }
 }
 
+function agingFilters(query) {
+  return {
+    keyword: queryText(query, 'keyword', '关键词').trim(),
+    warehouseId: queryId(query, 'warehouseId', '仓库编号'),
+    staleDays: queryId(query, 'staleDays', '滞销天数') ?? 90,
+  }
+}
+
 function logFilters(query) {
   const { start, end } = normalizeDateRange(
     queryText(query, 'startDate', '开始日期'), queryText(query, 'endDate', '结束日期'), 'INVALID_DATE_RANGE',
@@ -95,4 +103,4 @@ function logIdentity(row) {
   }
 }
 
-module.exports = { stockFilters, logFilters, displayWhere, logQuery, logIdentity }
+module.exports = { stockFilters, agingFilters, logFilters, displayWhere, logQuery, logIdentity }

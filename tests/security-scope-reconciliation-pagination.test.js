@@ -10,6 +10,17 @@ function load(rel, mocks) {
 }
 function fixture(file) {
   const calls = [], pool = { query: async (sql, params) => { calls.push({ sql, params }); return /COUNT\(\*\)|COALESCE\(SUM/.test(sql) ? [[{ total: 0 }]] : [[]] } }
+  if (file.endsWith('/inventory.aging.js')) {
+    require('./helpers/readSnapshotFixture').attachReadSnapshot(pool)
+    const read = pool.query
+    pool.query = async (sql, params) => {
+      const result = await read(sql, params)
+      if (sql.includes('GROUP BY age_bucket')) return [[{ age_bucket: '0-30', unit: '米', sku_count: 751,
+        total_qty: 751, total_value: 751, zero_cost_count: 0, as_of: '2026-02-28' }]]
+      if (sql.includes('AS pair_count')) return [[{ pair_count: 751 }]]
+      return result
+    }
+  }
   const scope = load('backend/src/utils/warehouseScope.js', { '../config/db': { pool } })
   return { calls, svc: load(file, {
     '../../config/db': { pool }, '../../utils/warehouseScope': scope, '../../utils/codeGenerator': {},
@@ -162,6 +173,16 @@ function listFixture(source) {
     async query(sql, params = []) {
       calls.push({ sql, params })
       assert.match(sql, /^\s*(SELECT|WITH|SHOW)\b/i)
+      if (source.startsWith('inventory/inventory.') && sql.includes('GROUP BY age_bucket')) {
+        assert.match(sql, /GROUP BY age_bucket, c\.product_id/)
+        assert.match(sql, /GROUP BY age_bucket, unit_key/)
+        return [[{ age_bucket: '0-30', unit: '米', sku_count: 749, total_qty: 750,
+          total_value: 750, zero_cost_count: 0, as_of: '2026-02-28' }]]
+      }
+      if (source.startsWith('inventory/inventory.') && sql.includes('AS pair_count')) {
+        assert.match(sql, /COUNT\(\*\) OVER\(\) AS pair_count/)
+        return [[{ pair_count: 750 }]]
+      }
       if (source.startsWith('inventory/inventory.') && sql.includes('COUNT(*) OVER() AS total')) {
         return [[{ total: 750, product_id: 1, warehouse_id: 6, quantity: '0.30', reserved: '0.10' }]]
       }
