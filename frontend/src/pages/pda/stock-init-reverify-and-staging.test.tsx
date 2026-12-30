@@ -12,6 +12,7 @@ const mocks = vi.hoisted(() => ({
   requestApi: vi.fn(),
   completeApi: vi.fn(),
   batches: [] as Array<Record<string, unknown>>,
+  locationApi: vi.fn(),
   containerApi: vi.fn(),
   verifyApi: vi.fn(),
   confirmApi: vi.fn(),
@@ -28,7 +29,7 @@ vi.mock('@/hooks/usePdaFeedback', () => ({
   usePdaFeedback: () => ({ flash: null, ok: mocks.okFn, err: mocks.errFn, warn: mocks.warnFn }),
 }))
 vi.mock('@/api/inventory', () => ({ getContainerByBarcodeApi: mocks.containerApi }))
-vi.mock('@/api/locations', () => ({ getLocationByCodeApi: vi.fn() }))
+vi.mock('@/api/locations', () => ({ getLocationByCodeApi: mocks.locationApi }))
 vi.mock('@/api/stock-init', () => ({
   getPendingStockInitBatchesApi: mocks.listApi,
   verifyStockInitItemApi: mocks.verifyApi,
@@ -68,6 +69,7 @@ beforeEach(() => {
       }],
     }],
   }]
+  mocks.locationApi.mockReset()
   mocks.containerApi.mockReset().mockResolvedValue({
     containerId: 9919, barcode: 'I009919', warehouseId: 1, productId: 9, remainingQty: 7,
   })
@@ -315,7 +317,7 @@ test('期初本机仅复扫标签时保留输入，绑定复扫完成后的正�
   await openFirstItem()
   await editQty('3')
   publishVerifiedItem('v2', 4, true)
-  mocks.confirmApi.mockResolvedValueOnce({ previousFormalVersion: 'v1', formalVersion: 'v2' })
+  mocks.confirmApi.mockResolvedValueOnce({ scanId: 2, barcode: 'I009920', confirmed: true, previousFormalVersion: 'v1', formalVersion: 'v2' })
   await manualScan('I009920')
   await vi.waitFor(() => expect(host.textContent).toContain('已复扫'))
   expect(boxQty().value).toBe('3')
@@ -333,7 +335,7 @@ test.each([
   await openFirstItem()
   await editQty('3')
   publishVerifiedItem('v3', 7, true)
-  mocks.confirmApi.mockResolvedValueOnce({ previousFormalVersion, formalVersion })
+  mocks.confirmApi.mockResolvedValueOnce({ scanId: 2, barcode: 'I009920', confirmed: true, previousFormalVersion, formalVersion })
   await manualScan('I009920')
   await vi.waitFor(() => expect(button('请先加载最新记录').disabled).toBe(true))
   expect(boxQty().value).toBe('3')
@@ -453,4 +455,103 @@ test('落账失败刷新当前批次，结果未知时保留相同请求键供�
   const calls = mocks.completeApi.mock.calls
   expect(calls[0]).toEqual([20, expect.any(String)])
   expect(calls[1]).toEqual(calls[0])
+})
+
+const validBox = {
+  containerId: 9919, barcode: 'I009919', warehouseId: 1, productId: 9, remainingQty: 7, containerStatus: 'stored',
+}
+
+test.each([
+  ['其他同款箱', { containerId: 9920 }], ['返回另一条码', { barcode: 'I009920' }],
+  ['现场余量变化', { remainingQty: 6 }], ['余量精度异常', { remainingQty: 7.001 }],
+  ['待上架', { containerStatus: 'waiting_putaway' }], ['已用空', { containerStatus: 'empty' }],
+  ['已拣货锁定', { lockedByTaskId: 6 }], ['调拨中', { transferOrderId: 4 }],
+])('期初原箱不接受%s的查询结果', async (_, override) => {
+  mocks.containerApi.mockResolvedValueOnce({ ...validBox, ...override })
+  await openFirstItem()
+  await manualScan('I009919')
+  await vi.waitFor(() => expect(mocks.containerApi).toHaveBeenCalledTimes(1))
+  expect(mocks.okFn).not.toHaveBeenCalled()
+  expect(mocks.errFn).toHaveBeenCalled()
+  if ('remainingQty' in override && override.remainingQty === 6) {
+    expect(host.textContent).toContain('账面余量从 7 变为 6 米')
+  }
+  expect(host.textContent).not.toContain('已扫核实')
+  expect(button('请先加载最新记录').disabled).toBe(true)
+  expect(mocks.verifyApi).not.toHaveBeenCalled()
+})
+
+test('新箱不在当前打开的逐箱清单中，不能直接合并到旧输入', async () => {
+  mocks.containerApi.mockResolvedValueOnce({ ...validBox, containerId: 9920, barcode: 'I009920' })
+  await openFirstItem()
+  await manualScan('I009920')
+  expect(mocks.okFn).not.toHaveBeenCalled()
+  expect(mocks.errFn).toHaveBeenCalled()
+  expect(mocks.verifyApi).not.toHaveBeenCalled()
+})
+
+test('扫原箱时同事已修改本行，迟到的原箱响应不能写入过期表单', async () => {
+  let finish!: (row: typeof validBox) => void
+  mocks.containerApi.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+  await openFirstItem()
+  await manualScan('I009919')
+  await vi.waitFor(() => expect(mocks.containerApi).toHaveBeenCalledTimes(1))
+  publishVerifiedItem('v2', 6)
+  await act(async () => { await qc.refetchQueries({ queryKey: ['pda-stock-init-pending'] }) })
+  await vi.waitFor(() => expect(host.textContent).toContain('期初明细或在库条码已更新'))
+  await act(async () => { finish(validBox) })
+  await vi.waitFor(() => expect(button('请先加载最新记录').disabled).toBe(true))
+  expect(mocks.okFn).not.toHaveBeenCalled()
+  expect(host.textContent).not.toContain('已扫核实')
+  expect(mocks.verifyApi).not.toHaveBeenCalled()
+})
+
+test.each(['B-01', 'I-09', 'R000019'])('库位 %s 按实际标签或库位编码在本仓解析', async code => {
+  const name = code === 'R000019' ? 'B-01' : code
+  mocks.locationApi.mockResolvedValueOnce({ id: 19, warehouseId: 1, status: 1, code: name, barcode: 'R000019' })
+  await openFirstItem()
+  await manualScan(code)
+  expect(mocks.locationApi).toHaveBeenCalledWith(code, expect.objectContaining({ params: { warehouseId: 1 } }))
+  expect(mocks.containerApi).not.toHaveBeenCalled()
+  expect(host.textContent).toContain(`当前已选库位：${name}`)
+  await act(async () => { button('添加一箱').click() })
+  expect(host.textContent).toContain(`待保存建标：库位 ${name} × 4`)
+})
+
+test.each(['失效', '错码', '停用', '跨仓'])('库位%s后不把新箱留给上一次选中的库位', async reason => {
+  const valid = { id: 19, warehouseId: 1, status: 1, code: 'A-03', barcode: 'R000019' }
+  mocks.locationApi.mockResolvedValueOnce(valid)
+  if (reason === '失效') mocks.locationApi.mockRejectedValueOnce(new Error('库位已删除'))
+  else mocks.locationApi.mockResolvedValueOnce({ ...valid, id: 21, barcode: 'R000021',
+    code: reason === '错码' ? 'A-05' : 'A-04', warehouseId: reason === '跨仓' ? 2 : 1, status: reason === '停用' ? 0 : 1 })
+  await openFirstItem()
+  await manualScan('A-03')
+  expect(host.textContent).toContain('当前已选库位：A-03')
+  await manualScan('A-04')
+  expect(host.textContent).toContain('当前已选库位：未扫描')
+  expect(button('添加一箱').disabled).toBe(true)
+  await act(async () => { button('添加一箱').click() })
+  expect(host.textContent).not.toContain('待保存建标')
+})
+
+test.each([{ confirmed: false }, { scanId: 9 }, { barcode: 'I009929' }])('复扫响应与新标签不一致时不能带入新的正式版本 %j', async override => {
+  publishVerifiedItem('v1', 4)
+  await openFirstItem()
+  await editQty('3')
+  publishVerifiedItem('v2', 4, true)
+  mocks.confirmApi.mockResolvedValueOnce({ scanId: 2, barcode: 'I009920', confirmed: true,
+    previousFormalVersion: 'v1', formalVersion: 'v2', ...override })
+  await manualScan('I009920')
+  expect(mocks.okFn).not.toHaveBeenCalled()
+  expect(button('请先加载最新记录').disabled).toBe(true)
+  expect(boxQty().value).toBe('3')
+  expect(mocks.verifyApi).not.toHaveBeenCalled()
+})
+
+test('连续点击保存核实结果只发出一次操作', async () => {
+  await openFirstItem()
+  await manualScan('I009919')
+  const save = button('保存本商品逐箱核实')
+  await act(async () => { save.click(); save.click() })
+  expect(mocks.verifyApi).toHaveBeenCalledTimes(1)
 })

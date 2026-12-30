@@ -45,6 +45,7 @@ import { createRequestKey } from '@/lib/requestKey'
 import { qty as formatQty } from '@/lib/format'
 import { roundQuantity } from '@/lib/qtyStep'
 import { formatPdaActionError } from '@/utils/displayFormatters'
+import { confirmedInitScan, initBoxIssue, matchesInitLocation, useInitScanGuard } from './stockInitScan'
 import { stockInitItemProgress, stockInitProgress } from './stockInitProgress'
 
 const MAX_TWO_DECIMAL_RE = /^\d+(\.\d{1,2})?$/
@@ -95,7 +96,7 @@ export default function PdaStockInitPage() {
   const [busy, setBusy] = useState(false)
   const [verifyKey, setVerifyKey] = useState<string | null>(null)
   const [reloadReason, setReloadReason] = useState<string | null>(null)
-  const batchActionRef = useRef(false)
+  const actionRef = useRef(false)
   const completeKeyRef = useRef<string | null>(null)
 
   const query = useQuery({
@@ -115,6 +116,7 @@ export default function PdaStockInitPage() {
   // 当前编辑内容只绑定打开时的版本。轮询发现新记录时提示核对，不能把新版本套到旧输入上。
   const canProcess = canExecute && !!batch && !batch.warehouseDeleted
   const editable = canProcess && (batch.status === 1 || batch.status === 2)
+  const scanVisible = useInitScanGuard(editable ? activeItem : null)
   const latestItem = batch?.items.find(i => i.id === activeItem?.id)
   const refreshNotice = reloadReason ?? (activeItem && !activeItem.formalVersion
     ? '缺少期初核实版本，请刷新明细。'
@@ -171,65 +173,80 @@ export default function PdaStockInitPage() {
   }
 
   const reloadItem = async () => {
-    if (!activeItem || busy) return
+    if (!activeItem || busy || actionRef.current) return
+    actionRef.current = true
     setBusy(true)
     try {
       const freshItem = await refetchItem(activeItem)
       if (freshItem?.formalVersion) openItem(freshItem)
       else err('无法加载最新核实记录，本机输入已保留，请稍后重试')
     } finally {
+      actionRef.current = false
       setBusy(false)
     }
   }
 
   const handleItemScan = async (raw: string): Promise<PdaScanOutcome> => {
-    if (!editable || !activeItem || activeItem.batchId !== batch.id || busy || refreshNotice) return 'ignored'
+    if (!editable || !activeItem || activeItem.batchId !== batch.id || busy || actionRef.current || refreshNotice || !isOnline) return 'ignored'
     const code = raw.trim().toUpperCase()
     if (!code) return 'rejected'
+    const currentItem = () => {
+      const current = qc.getQueryData<StockInitBatch[]>(['pda-stock-init-pending'])?.find(b => b.id === batch.id)
+      return scanVisible() && current?.warehouseId === batch.warehouseId && !current.warehouseDeleted
+        && (current.status === 1 || current.status === 2)
+        && current.items.find(item => item.id === activeItem.id)?.formalVersion === activeItem.formalVersion
+    }
+    if (!currentItem()) return 'ignored'
+    actionRef.current = true
     setBusy(true)
     try {
-      // 1. 优先匹配待复扫的新建期初条码
-      const pendingNew = keptNewScans.find(
-        s => s.entryType === 'new_container' && !s.labelConfirmedAt && s.barcode.toUpperCase() === code,
-      )
-      if (pendingNew) {
-        const result = await confirmStockInitScanBarcodeApi(batch.id, pendingNew.id, code)
-        const freshItem = await refetchItem(activeItem)
-        // 仅复扫本标签时可沿用本地修改。其间有其他写入时，保留旧输入供核对。
-        if (result.previousFormalVersion === activeItem.formalVersion && freshItem && result.formalVersion === freshItem.formalVersion) {
-          setActiveItem(freshItem)
-          const confirmedScan = freshItem.scans.find(s => s.id === pendingNew.id)
-          if (confirmedScan) setKeptNewScans(prev => prev.map(s => s.id === pendingNew.id ? confirmedScan : s))
-          setVerifyKey(null)
-          ok(`期初新建条码 ${pendingNew.barcode} 已复扫确认`)
-        } else {
-          setReloadReason('标签已复扫，其他明细可能有变动，请加载最新记录核对。')
+      const newLabel = keptNewScans.find(s => s.barcode.toUpperCase() === code)
+      if (newLabel) {
+        if (newLabel.labelConfirmedAt) {
+          warn(`条码 ${newLabel.barcode} 已复扫`)
+          return 'ignored'
         }
+        const result = await confirmStockInitScanBarcodeApi(batch.id, newLabel.id, code)
+        if (!scanVisible()) return 'ignored'
+        const freshItem = await refetchItem(activeItem)
+        if (!scanVisible()) return 'ignored'
+        const confirmed = confirmedInitScan(activeItem, freshItem, newLabel, result)
+        if (!confirmed || !freshItem) {
+          setReloadReason('复扫结果与当前记录不一致，请加载最新记录核对。')
+          return 'rejected'
+        }
+        setActiveItem(freshItem)
+        setKeptNewScans(prev => prev.map(s => s.id === newLabel.id ? confirmed : s))
+        setVerifyKey(null)
+        ok(`期初新建条码 ${newLabel.barcode} 已复扫确认`)
         return 'accepted'
       }
 
-      // 2. 识别为库位码（用于期初建标）
-      if (!code.startsWith('I') && !code.startsWith('B')) {
-        const loc = await getLocationByCodeApi(code)
-        if (loc) {
-          if (Number(loc.warehouseId) !== Number(batch.warehouseId)) {
-            err(`库位 ${loc.code} 不属于本批次仓库`)
-            return 'rejected'
-          }
-          setSelectedLocation({ id: loc.id, code: loc.code })
-          ok(`已选库位 ${loc.code}，请确认数量并添加建标箱`)
-          return 'accepted'
+      const box = activeItem.bookContainers?.find(b => b.barcode.toUpperCase() === code)
+      if (!box) {
+        // 商品清单优先。B-01 等库位码不能仅凭首字母判成库存条码。
+        if (/^[IB]\d{6,}$/.test(code)) {
+          err(`条码 ${code} 不在当前应核清单，请核对商品或刷新记录`)
+          return 'rejected'
         }
+        setSelectedLocation(null)
+        const loc = await getLocationByCodeApi(code, { params: { warehouseId: batch.warehouseId } })
+        if (!currentItem()) return 'ignored'
+        if (!matchesInitLocation(loc, code, batch.warehouseId)) {
+          err('未找到本仓匹配的启用库位，请核对后重扫')
+          return 'rejected'
+        }
+        setSelectedLocation({ id: loc.id, code: loc.code })
+        ok(`已选库位 ${loc.code}，请确认数量并添加建标箱`)
+        return 'accepted'
       }
 
-      // 3. 识别为已有库存条码
-      const c = await getContainerByBarcodeApi(code)
-      if (!c) {
-        err(`未识别条码或库位 ${code}`)
-        return 'rejected'
-      }
-      if (Number(c.warehouseId) !== Number(batch.warehouseId) || Number(c.productId) !== Number(activeItem.productId)) {
-        err(`条码 ${c.barcode} 与当前商品或仓库不匹配`)
+      const c = await getContainerByBarcodeApi(code, { skipGlobalError: true })
+      if (!currentItem()) return 'ignored'
+      const message = initBoxIssue(box, c, activeItem, batch.warehouseId)
+      if (message) {
+        setReloadReason(message)
+        err(message)
         return 'rejected'
       }
       if (existingScans.some(s => s.containerId === c.containerId)) {
@@ -239,20 +256,17 @@ export default function PdaStockInitPage() {
       setVerifyKey(null)
       setConfirmZero(false)
       setMissingScans(prev => prev.filter(m => m.containerId !== c.containerId))
-      const curQty = roundQuantity(Number(c.remainingQty || 0))
       setExistingScans(prev => [...prev, {
-        containerId: c.containerId,
-        barcode: c.barcode,
-        bookQty: curQty,
-        qtyInput: String(curQty),
-        reverified: true,
+        containerId: c.containerId, barcode: c.barcode, bookQty: c.remainingQty, qtyInput: String(c.remainingQty), reverified: true,
       }])
-      ok(`已扫入已有箱码 ${c.barcode}（账面 ${formatQty(curQty)}${activeItem.unit}）`)
+      ok(`已扫入已有箱码 ${c.barcode}（账面 ${formatQty(c.remainingQty)}${activeItem.unit}）`)
       return 'accepted'
     } catch (e: unknown) {
+      if (!scanVisible()) return 'ignored'
       err(formatPdaActionError(e, '识别条码失败，请核对后重扫'))
       return 'rejected'
     } finally {
+      actionRef.current = false
       setBusy(false)
     }
   }
@@ -315,7 +329,7 @@ export default function PdaStockInitPage() {
   }
 
   const handleSaveItemVerify = async () => {
-    if (!editable || !activeItem || activeItem.batchId !== batch.id || busy || (refreshNotice && !verifyKey)) return
+    if (!editable || !activeItem || activeItem.batchId !== batch.id || busy || actionRef.current || !isOnline || (refreshNotice && !verifyKey)) return
     const parsedExisting: Array<{ containerId: number; qty: number; reverified?: boolean }> = []
     for (const s of existingScans) {
       const q = parseStrictQty(s.qtyInput, { allowZero: true })
@@ -348,6 +362,7 @@ export default function PdaStockInitPage() {
     }
 
     const requestKey = verifyKey ?? createRequestKey(`stock_init_verify.${batch.id}.${activeItem.id}`)
+    actionRef.current = true
     setVerifyKey(requestKey)
     setBusy(true)
     try {
@@ -389,6 +404,7 @@ export default function PdaStockInitPage() {
       }
       err(formatPdaActionError(e, '保存核实结果失败，请重试'))
     } finally {
+      actionRef.current = false
       setBusy(false)
     }
   }
@@ -396,9 +412,9 @@ export default function PdaStockInitPage() {
   const progress = batch && !activeItem ? stockInitProgress(batch, canExecute) : null
   const batchBlocked = busy || query.isError || !isOnline
   const handleBatchAction = async () => {
-    if (!canProcess || !progress?.ready || batchBlocked || batchActionRef.current) return
+    if (!canProcess || !progress?.ready || batchBlocked || actionRef.current) return
     if (!editable && !progress.approved) return
-    batchActionRef.current = true
+    actionRef.current = true
     setBusy(true)
     try {
       if (progress.approved) {
@@ -419,7 +435,7 @@ export default function PdaStockInitPage() {
         : '提交 ERP 确认失败，请核对是否还有未核实商品或未复扫新条码'))
     } finally {
       await query.refetch()
-      batchActionRef.current = false
+      actionRef.current = false
       setBusy(false)
     }
   }
@@ -453,7 +469,7 @@ export default function PdaStockInitPage() {
           onBack={() => { if (!busy) setActiveItem(null) }}
           right={<PdaRefreshButton loading={query.isFetching} onRefresh={() => query.refetch()} />}
         />
-        <PdaFlash flash={flash} />
+        <PdaFlash flash={flash?.msg === refreshNotice ? null : flash} />
         {batch.warehouseDeleted && (
           <p className="mx-auto w-full max-w-md px-4 pt-3 text-sm text-warning-ink">仓库已删除，仅可查看原核实记录。</p>
         )}
@@ -497,7 +513,7 @@ export default function PdaStockInitPage() {
                   {d.barcode}（原核 {formatQty(d.expectedQty)} · {d.reason}）
                 </p>
               ))}
-              {editable && <p className="text-muted-foreground">请按下方最新本仓在库条码清单重新扫码或登记缺失。</p>}
+              {editable && !refreshNotice && <p className="text-muted-foreground">请按下方最新本仓在库条码清单重新扫码或登记缺失。</p>}
             </div>
           )}
 
@@ -672,7 +688,7 @@ export default function PdaStockInitPage() {
                     placeholder={`每箱数量（${activeItem.unit}）`}
                     className="h-11 font-mono text-xs"
                   />
-                  <Button type="button" size="sm" variant="outline" className="h-11 shrink-0" onClick={addNewContainerDraft}>
+                  <Button type="button" size="sm" variant="outline" className="h-11 shrink-0" disabled={!selectedLocation} onClick={addNewContainerDraft}>
                     添加一箱
                   </Button>
                 </div>
@@ -735,11 +751,11 @@ export default function PdaStockInitPage() {
               type="button"
               size="pda"
               className="w-full min-h-12 h-auto whitespace-normal px-3 py-2 disabled:bg-muted disabled:text-foreground disabled:border-border disabled:opacity-100"
-              disabled={busy || !canSave || Boolean(refreshNotice && !verifyKey)}
+              disabled={busy || !isOnline || !canSave || Boolean(refreshNotice && !verifyKey)}
               onClick={() => { void handleSaveItemVerify() }}
             >
-              {busy
-                ? '保存中…'
+              {!isOnline ? '请先连接网络' : busy
+                ? '处理中…'
                 : refreshNotice
                   ? (verifyKey ? '按原请求重试保存' : '请先加载最新记录')
                   : unscannedBookCount > 0
@@ -752,7 +768,7 @@ export default function PdaStockInitPage() {
               onScan={handleItemScan}
               placeholder="扫已有箱码 / 扫库位码建标 / 复扫新条码"
               busy={busy}
-              disabled={busy || Boolean(refreshNotice)}
+              disabled={busy || !isOnline || Boolean(refreshNotice)}
             />
           </PdaBottomBar>
         )}
