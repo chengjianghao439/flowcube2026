@@ -72,9 +72,9 @@ function overviewFixture({ scope = [8], groups, count = 2, failGroups = false, d
   ]
   const pool = { async query(sql, params = []) {
     queries.push({ sql, params }); assert.match(sql.trim(), /^SELECT\b/)
-    if (halfCent && sql.includes('AS containerQty')) return [[{ productId: 4, warehouseId: 8, containerQty: '2.00', cacheQty: '1.00' }]]
+    if (halfCent && sql.includes('SUM(c.remaining_qty) AS containerQty')) return [[{ productId: 4, warehouseId: 8, containerQty: '2.00', cacheQty: '1.00' }]]
     if (halfCent && sql.includes('AS unit_cost')) return [[{ id: 4, unit_cost: '1.0050', unit_cost_source: 'avg_cost' }]]
-    if(drift && sql.includes('AS containerQty')) return [[{productId:1,warehouseId:8,warehouseName:'合成仓八',containerQty:10,cacheQty:12},{productId:2,warehouseId:8,containerQty:20,cacheQty:25},{productId:3,warehouseId:8,containerQty:30,cacheQty:30}]]
+    if(drift && sql.includes('SUM(c.remaining_qty) AS containerQty')) return [[{productId:1,warehouseId:8,warehouseName:'合成仓八',containerQty:10,cacheQty:12},{productId:2,warehouseId:8,containerQty:20,cacheQty:25},{productId:3,warehouseId:8,containerQty:30,cacheQty:30}]]
     if(drift && sql.includes('FROM inventory_stock s')) return [[]]
     if(drift && sql.includes('AS unit_cost')) return [[{id:1,code:'P1',name:'合成均价',unit:'个',unit_cost:'3.4567',unit_cost_source:'avg_cost'},{id:2,code:'P2',name:'合成进价',unit:'个',unit_cost:'4.1234',unit_cost_source:'cost_price'},{id:3,code:'P3',name:'合成缺成本',unit:'个',unit_cost:'0.0000',unit_cost_source:'zero_fallback'}]]
 
@@ -163,6 +163,7 @@ test('overview subsequent row batches preserve legacy response without repeating
 
 test('库存对账只读DTO标注当前估值来源，原单位成本及两位价值不改',async()=>{
   const f=overviewFixture({drift:true}),data=await f.api.findStockDrift({scopeWarehouseIds:[8]})
+  assert.equal(data.list.length, 3)
   const rows=new Map(data.list.map(r=>[r.productId,r]))
   assert.equal(rows.get(1).unitCostSource,'avg_cost');assert.equal(rows.get(2).unitCostSource,'cost_price');assert.equal(rows.get(3).unitCostSource,'zero_fallback')
   assert.equal(rows.get(1).warehouseName,'合成仓八'); assert.equal(rows.get(1).unitCost,3.4567);assert.equal(rows.get(1).cacheValue,41.48);assert.equal(rows.get(1).containerValue,34.57);assert.equal(rows.get(1).diffValue,6.91)
@@ -310,6 +311,7 @@ test('金额按分累计，库存与预占各最多展示200行，跨两类差�
   assert.equal(data.reservedList.length, 200)
   assert.equal(data.reservedTruncated, true)
   assert.equal(requests[0].includeReserved, true)
+  assert.equal(requests[0].previewLimit, 200)
   const restricted = await module.exports({ scopeWarehouseIds: [8] })
   assert.equal(requests[1].includeReserved, false)
   assert.equal('reservedList' in restricted, false)
@@ -338,4 +340,12 @@ test('核对商品按唯一编号限量读取，同名同差按商品再按仓�
   assert.deepEqual(list.slice(0, 3).map(row => row.rowKey), ['1-6', '1-8', '2-8'])
   assert.equal(reserved[0].diffReserved, -0.2)
   assert.equal(reserved[0].productName, '同名商品')
+})
+
+test('预览上限由调用方指定为正整数，零、小数和字符串不能截断整份报告', async () => {
+  const f = overviewFixture({ drift: true })
+  for (const previewLimit of [0, -1, 1.5, '200']) {
+    await assert.rejects(f.api.findStockDrift({ previewLimit }), error => error.statusCode === 400)
+  }
+  assert.equal(f.queries.length, 0)
 })

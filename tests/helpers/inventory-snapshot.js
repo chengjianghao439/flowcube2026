@@ -5,6 +5,7 @@ const { interleave } = require('./interleaved-read')
 const { randomRef } = require('./smokeTestKit')
 
 async function checkInventorySnapshot({ pool, warehouse, location }) {
+  await require('./reportDriftLimit')()
   const svc = require('../../backend/src/modules/inventory/inventory.service')
   const {
     createContainer, syncStockFromContainers, lockStockDimension, SOURCE_TYPE, CONTAINER_STATUS,

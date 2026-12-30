@@ -676,6 +676,8 @@ confirmContainerReturn仍按既有维度→容器锁序，锁后复核当前容�
 
 成本对账仍需报表查看权限。另有库存查看权限时才在同一只读快照内对比 `inventory_stock.reserved` 与有效预占账本，覆盖有账无缓存、无账有缓存、无现货的在途预占，按预占缓存减有效账计算，不返回来源单。两类差异各按绝对数量差降序，同名同差按商品、仓库编号排序。分别最多预览 200 行。原 `ok`、`allDriftedCount`、`allDiffValue` 仍只表示全部实物，展示行的 `driftedCount` 和 `totalDiffValue` 保持原范围，估值先按行到分再合计，预占不参与估值。新增 `reservedDriftedCount` 为全部预占差异数，`affectedDimensions` 按两类全部差异的商品与仓库组合去重，`allConsistent` 为两类均相符。只有报表权限时不返回这些扩展字段。
 
+预览查询将容器视角和无容器的非零缓存用 `UNION ALL` 合并，先计完整匹配数，再按数量差绝对值、与前端相同的 UTF-16 商品名顺序和商品、仓库编号取前 200 行。超出预览的所有实物差异仍交给服务端计算完整估值与去重数。库存一致性检查及定时核对继续读取全量，校正另按差异筛选。空范围、同名、多仓、孤立负缓存与 205 项差异由 `smoke:dashboard-sales-v2` 对照全量逐行验证。
+
 校正仍需库存调整权限。先在同一只读快照内查两类候选，只读取实物有差的行，省去商品资料与估值，释放只读连接后再按前述规则逐组加锁、重算和提交。回执的 `fixed` 和 `reservedFixed` 分别计数，两项都为零才提示无需校正。成功计数描述本轮复核的候选，不能替代校正后的再次核对。专项覆盖 `test:confirmed-audit`、`smoke:warehouse-masterdata` 和 `smoke:dashboard-sales-v2`。
 
 ### 库存初始化导入的批次回执

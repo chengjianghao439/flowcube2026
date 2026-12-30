@@ -823,18 +823,24 @@ async function traceByProductId(productId, {
  * reports.avgCostReconciliation（成本对账页面）共用，避免同一不变量两套 SQL。
  * 纯只读。scopeWarehouseIds 语义同 scopeFilter（null=不限仓）。
  */
-async function findStockDrift({ productId = null, warehouseId = null, scopeWarehouseIds = null, includeReserved = false } = {}) {
+async function findStockDrift({
+  productId = null, warehouseId = null, scopeWarehouseIds = null, includeReserved = false, previewLimit = null,
+} = {}) {
+  if (previewLimit != null && (!Number.isSafeInteger(previewLimit) || previewLimit < 1)) {
+    throw new AppError('库存对账预览行数无效', 400)
+  }
   const { readStockQuantities, readDriftProducts, describeStockDrift } = require('./inventory.drift')
   const filters = { productId, warehouseId, scopeWarehouseIds }
-  const { rows, reserved, products } = await inventorySnapshot(async conn => {
-    const rows = await readStockQuantities(conn, filters)
+  const { rows, reserved, products, matchedRows } = await inventorySnapshot(async conn => {
+    const { rows, matchedRows } = await readStockQuantities(conn, filters, { previewLimit })
     const reserved = includeReserved
       ? await require('./inventory.resync').readReservedDrift(conn, scopeWarehouseIds, filters)
       : undefined
     const products = await readDriftProducts(conn, rows, reserved)
-    return { rows, reserved, products }
+    return { rows, reserved, products, matchedRows }
   })
-  return describeStockDrift(products, rows, reserved)
+  const result = describeStockDrift(products, rows, reserved)
+  return previewLimit == null ? result : { ...result, matchedRows }
 }
 
 /** 校验容器汇总（ACTIVE）与 inventory_stock.quantity 是否一致（运维入口） */
@@ -870,7 +876,7 @@ async function resyncStock({ scopeWarehouseIds = null } = {}) {
   const { readStockQuantities } = require('./inventory.drift')
   const { readReservedDrift, resyncDimensions } = require('./inventory.resync')
   const { drifted, reserved } = await inventorySnapshot(async conn => {
-    const rows = await readStockQuantities(conn, { scopeWarehouseIds }, true)
+    const { rows } = await readStockQuantities(conn, { scopeWarehouseIds }, { differencesOnly: true })
     const reserved = await readReservedDrift(conn, scopeWarehouseIds)
     return { drifted: rows.filter(row => row.drifted), reserved }
   })

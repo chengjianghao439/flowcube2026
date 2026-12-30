@@ -449,8 +449,9 @@ async function kpiMetrics(params = {}) {
 async function avgCostReconciliation({ scopeWarehouseIds = null, includeReserved = false } = {}) {
   const { findStockDrift } = require('../inventory/inventory.service')
   const { cashCents, cashNumber } = require('../../utils/cashMoney')
-  const { list: all, reserved } = await findStockDrift({ scopeWarehouseIds, includeReserved })
-  const list = all.slice(0, 200)
+  const previewLimit = 200
+  const { list: all, reserved, matchedRows = all.length } = await findStockDrift({ scopeWarehouseIds, includeReserved, previewLimit })
+  const list = all.slice(0, previewLimit)
   const dimensions = new Set()
   let allCents = 0n, shownCents = 0n, driftedCount = 0
   for (const [i, row] of all.entries()) {
@@ -472,8 +473,8 @@ async function avgCostReconciliation({ scopeWarehouseIds = null, includeReserved
     allDiffValue: cashNumber(allCents),
     totalRows: list.length,
     list,
-    matchedRows: all.length,
-    truncated: all.length > list.length,
+    matchedRows,
+    truncated: matchedRows > list.length,
   }
   if (!includeReserved) return result
   for (const row of reserved) dimensions.add(row.rowKey)
@@ -482,8 +483,8 @@ async function avgCostReconciliation({ scopeWarehouseIds = null, includeReserved
     allConsistent: dimensions.size === 0,
     affectedDimensions: dimensions.size,
     reservedDriftedCount: reserved.length,
-    reservedList: reserved.slice(0, 200),
-    reservedTruncated: reserved.length > 200,
+    reservedList: reserved.slice(0, previewLimit),
+    reservedTruncated: reserved.length > previewLimit,
   }
 }
 

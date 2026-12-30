@@ -9,7 +9,7 @@ function difference(cache, facts) {
 }
 
 // 从容器和缓存两侧查找。校正只取候选，不加载无差异商品的资料或估值。
-async function readStockQuantities(conn, { productId, warehouseId, scopeWarehouseIds }, differencesOnly = false) {
+async function readStockQuantities(conn, { productId, warehouseId, scopeWarehouseIds }, { differencesOnly = false, previewLimit } = {}) {
   const [scC, scS] = [scopeFilter(scopeWarehouseIds, 'c.warehouse_id'), scopeFilter(scopeWarehouseIds, 's.warehouse_id')]
   const condC = ['c.status = 1', 'c.deleted_at IS NULL']
   const paramsC = []
@@ -17,17 +17,15 @@ async function readStockQuantities(conn, { productId, warehouseId, scopeWarehous
   if (warehouseId) { condC.push('c.warehouse_id = ?'); paramsC.push(warehouseId) }
 
   // 容器主视角：有 ACTIVE 容器的商品×仓（含缓存为 0 或缺失的）
-  const [cRows] = await conn.query(
-    `SELECT c.product_id AS productId, c.warehouse_id AS warehouseId, MAX(w.name) AS warehouseName,
+  const active = `SELECT c.product_id AS productId, c.warehouse_id AS warehouseId, MAX(w.name) AS warehouseName,
             SUM(c.remaining_qty) AS containerQty,
-            COALESCE(s.quantity, 0) AS cacheQty
+            COALESCE(s.quantity, 0) AS cacheQty, 1 AS hasContainer
      FROM inventory_containers c
      LEFT JOIN inventory_stock s ON s.product_id = c.product_id AND s.warehouse_id = c.warehouse_id
      LEFT JOIN inventory_warehouses w ON w.id = c.warehouse_id
      WHERE ${condC.join(' AND ')}${scC.sql}
-     GROUP BY c.product_id, c.warehouse_id${differencesOnly ? ' HAVING containerQty <> cacheQty' : ''}`,
-    [...paramsC, ...scC.params],
-  )
+     GROUP BY c.product_id, c.warehouse_id${differencesOnly ? ' HAVING containerQty <> cacheQty' : ''}`
+  const activeParams = [...paramsC, ...scC.params]
 
   // 缓存主视角补查：无 ACTIVE 容器的非零缓存，负数同样核对。零总量的 ACTIVE 行由主查询覆盖。
   const condS = ['s.quantity <> 0']
@@ -35,8 +33,8 @@ async function readStockQuantities(conn, { productId, warehouseId, scopeWarehous
   if (productId) { condS.push('s.product_id = ?'); paramsS.push(productId) }
   if (warehouseId) { condS.push('s.warehouse_id = ?'); paramsS.push(warehouseId) }
 
-  const [sRows] = await conn.query(
-    `SELECT s.product_id AS productId, s.warehouse_id AS warehouseId, w.name AS warehouseName, s.quantity AS cacheQty
+  const orphan = `SELECT s.product_id AS productId, s.warehouse_id AS warehouseId, w.name AS warehouseName,
+            0 AS containerQty, s.quantity AS cacheQty, 0 AS hasContainer
      FROM inventory_stock s
      LEFT JOIN inventory_warehouses w ON w.id = s.warehouse_id
      WHERE ${condS.join(' AND ')}${scS.sql}
@@ -44,9 +42,8 @@ async function readStockQuantities(conn, { productId, warehouseId, scopeWarehous
          SELECT 1 FROM inventory_containers c
          WHERE c.product_id = s.product_id AND c.warehouse_id = s.warehouse_id
            AND c.status = 1 AND c.deleted_at IS NULL
-       )`,
-    [...paramsS, ...scS.params],
-  )
+       )`
+  const orphanParams = [...paramsS, ...scS.params]
 
   // 两次读取共用快照。NOT EXISTS 已经排除主查询的商品与仓库。
   function quantityRow(row, hasContainer) {
@@ -62,7 +59,33 @@ async function readStockQuantities(conn, { productId, warehouseId, scopeWarehous
       note: hasContainer ? null : '库存表有量但无在库容器汇总',
     }
   }
-  return cRows.map(row => quantityRow(row, true)).concat(sRows.map(row => quantityRow(row, false)))
+  if (previewLimit != null) {
+    // 按 JS 比较商品名时的 UTF-16 码元顺序取预览。保留预览外的全部差异，
+    // 使全量估值、预占交集和差异数不受预览上限影响。
+    const [pairs] = await conn.query(
+      `WITH physical AS (
+         ${active}
+         UNION ALL
+         ${orphan}
+       ), ranked AS (
+         SELECT v.*, COUNT(*) OVER() AS matchedRows,
+                ROW_NUMBER() OVER(ORDER BY ABS(v.containerQty - v.cacheQty) DESC,
+                  CAST(CONVERT(COALESCE(p.name,'—') USING utf16) AS BINARY), v.productId, v.warehouseId) AS rowPosition
+           FROM physical v
+           LEFT JOIN product_items p ON p.id = v.productId AND p.deleted_at IS NULL
+       )
+       SELECT * FROM ranked WHERE rowPosition <= ? OR cacheQty <> containerQty`,
+      [...activeParams, ...orphanParams, previewLimit],
+    )
+    return {
+      rows: pairs.map(row => quantityRow(row, Number(row.hasContainer) === 1)),
+      matchedRows: Number(pairs[0]?.matchedRows ?? 0),
+    }
+  }
+  const [cRows] = await conn.query(active, activeParams)
+  const [sRows] = await conn.query(orphan, orphanParams)
+  const rows = cRows.map(row => quantityRow(row, true)).concat(sRows.map(row => quantityRow(row, false)))
+  return { rows, matchedRows: rows.length }
 }
 
 // 两类差异共用商品资料。预占在途采购可能没有任何在库容器和缓存行。
