@@ -125,3 +125,7 @@ test('同仓且现有权限相同的委派管理员可编辑、设置仓库并�
   assert.equal(saved.real_name, '委派编辑')
   assert.ok(saved.deleted_at)
 })
+
+test('账号仓库授权、仓库停用与历史失效范围', async t => {
+  await require('./helpers/userWarehouseReview')({ t, ctx, adminToken, createUser, editorRoleId })
+})

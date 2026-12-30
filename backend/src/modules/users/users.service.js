@@ -1,6 +1,7 @@
 const bcrypt = require('bcryptjs')
 const { pool } = require('../../config/db')
 const AppError = require('../../utils/AppError')
+const warehouseAccess = require('./users.warehouse-scope')
 const { normalizePagination } = require('../../utils/pagination')
 const { revokeAllFamilies } = require('../auth/sessionFamilies')
 const { buildBeijingTimestamp } = require('../../utils/imageUpload')
@@ -365,19 +366,12 @@ async function softDelete(id, operator = null) {
 }
 
 /** 用户仓库数据权限（user_warehouse_scope）：空数组=清空(不限仓) */
-async function getWarehouseScope(userId) {
-  const [rows] = await pool.query(
-    `SELECT s.warehouse_id, w.name AS warehouse_name
-     FROM user_warehouse_scope s
-     JOIN inventory_warehouses w ON w.id = s.warehouse_id AND w.deleted_at IS NULL
-     WHERE s.user_id = ?`,
-    [userId],
-  )
-  return rows.map(r => ({ warehouseId: Number(r.warehouse_id), warehouseName: r.warehouse_name }))
+async function getWarehouseScope(userId, operator) {
+  return warehouseAccess.readScope(pool, userId, operator)
 }
 
 async function setWarehouseScope(userId, warehouseIds, operator = null) {
-  const ids = [...new Set((warehouseIds || []).map(Number).filter(n => Number.isFinite(n) && n > 0))]
+  const ids = warehouseAccess.validateIds(warehouseIds)
   // 走 withLockedTarget：它会同时锁定操作人/目标、拒绝非超管改超管（USER_ADMIN_PROTECTED）。
   // 这里再补一条自我提权守卫（2026-09-18 审计 P1）：仓库范围是「无行 = 不限仓」的语义，
   // 持 user.update 的限仓用户只要把自己那行清空就变成不限仓，从而在没有任何超管参与的情况下
@@ -389,6 +383,10 @@ async function setWarehouseScope(userId, warehouseIds, operator = null) {
     if (allowed?.size && (!ids.length || ids.some(id => !allowed.has(id)))) {
       throw new AppError('不能授予超出自身仓库范围的数据权限', 403, 'USER_SCOPE_GRANT_DENIED')
     }
+    if (Number(target.role_id) === 1) {
+      throw new AppError('系统管理员始终不限仓，不能另设仓库范围', 400, 'USER_ADMIN_UNRESTRICTED')
+    }
+    await warehouseAccess.lockWarehouses(conn, ids)
     await conn.query('DELETE FROM user_warehouse_scope WHERE user_id = ?', [target.id])
     if (ids.length) await conn.query('INSERT INTO user_warehouse_scope (user_id, warehouse_id) VALUES ?', [ids.map(wid => [target.id, wid])])
     return { userId: Number(target.id), warehouseIds: ids }

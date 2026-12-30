@@ -50,6 +50,13 @@ async function assertWarehouseDeletable(conn, id) {
       throw new AppError('仓库已被库位、库存、任务或业务单据引用，禁止删除；请改为停用', 409)
     }
   }
+  const [assignments] = await conn.query(
+    `SELECT 1 FROM user_warehouse_scope s
+       JOIN sys_users u ON u.id = s.user_id AND u.deleted_at IS NULL AND u.role_id <> 1
+      WHERE s.warehouse_id = ? LIMIT 1`,
+    [id],
+  )
+  if (assignments.length) throw new AppError('仓库仍用于账号授权，请先核对并调整账号仓库范围', 409, 'WAREHOUSE_IN_USER_SCOPE')
 }
 
 async function findAll({ page = 1, pageSize = 20, keyword = '', scopeWarehouseIds = null }) {

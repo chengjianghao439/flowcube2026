@@ -99,7 +99,7 @@ router.put('/:id',           requirePermission(PERMISSIONS.USER_UPDATE), checkId
 router.put('/:id/password',  requirePermission(PERMISSIONS.USER_RESET_PASSWORD), checkId, validateBody(resetPasswordSchema), usersController.resetPassword)
 // 仓库数据权限：空数组=不限仓。管理入口与用户编辑同权限。
 router.get('/:id/warehouse-scope', requirePermission(PERMISSIONS.USER_VIEW), checkId, usersController.warehouseScope)
-router.put('/:id/warehouse-scope', requirePermission(PERMISSIONS.USER_UPDATE), checkId, validateBody(z.object({ warehouseIds: z.array(z.number().int().positive()).max(100) })), usersController.setWarehouseScope)
+router.put('/:id/warehouse-scope', requirePermission(PERMISSIONS.USER_UPDATE), checkId, validateBody(z.object({ warehouseIds: z.array(z.number().int().positive().max(2147483647)).max(100) }).strict()), usersController.setWarehouseScope)
 router.delete('/:id',        requirePermission(PERMISSIONS.USER_DELETE), checkId, usersController.remove)
 
 module.exports = router

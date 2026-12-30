@@ -91,7 +91,7 @@ async function removeMyAvatar(req, res, next) {
 }
 
 async function myWarehouseScope(req, res, next) {
-  try { return successResponse(res, await usersService.getWarehouseScope(req.user.userId), '查询成功') } catch (err) { next(err) }
+  try { return successResponse(res, await usersService.getWarehouseScope(req.user.userId, req.user), '查询成功') } catch (err) { next(err) }
 }
 
 async function create(req, res, next) {
@@ -130,7 +130,12 @@ async function remove(req, res, next) {
   }
 }
 
-const warehouseScope = async(req,res,next)=>{ try{return successResponse(res,await usersService.getWarehouseScope(+req.params.id),'查询成功')}catch(e){next(e)} }
+async function warehouseScope(req, res, next) {
+  try {
+    return successResponse(res, await usersService.getWarehouseScope(req.params.id, req.user), '查询成功')
+  } catch (error) { next(error) }
+}
+
 const setWarehouseScope = async(req,res,next)=>{ try{return successResponse(res,await usersService.setWarehouseScope(+req.params.id,req.body.warehouseIds,req.user),'仓库数据权限已更新')}catch(e){next(e)} }
 
 module.exports = {

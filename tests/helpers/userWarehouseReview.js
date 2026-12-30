@@ -1,0 +1,101 @@
+'use strict'
+
+const assert = require('node:assert/strict')
+const crypto = require('node:crypto')
+const { issueFixtureAccessToken, cleanupFixtureSessionFamilies } = require('./fixtureAuthSession')
+
+module.exports = async function verifyWarehouses({ t, ctx, adminToken, createUser, editorRoleId }) {
+  const { pool, http } = ctx
+  const editor = await createUser('scopeeditor', editorRoleId, crypto.randomBytes(24).toString('hex'))
+  const target = await createUser('scopetarget', editorRoleId, crypto.randomBytes(24).toString('hex'))
+  const path = '/api/users/' + target.id + '/warehouse-scope'
+  const warehouses = []
+  try {
+    await pool.query('INSERT INTO sys_role_permissions (role_id,permission) VALUES (?,?)', [editorRoleId, 'user.view'])
+    for (let i = 0; i < 3; i++) {
+      const [result] = await pool.query('INSERT INTO inventory_warehouses (code,name) VALUES (?,?)',
+        ['REV-' + crypto.randomBytes(6).toString('hex'), '范围合成仓' + i])
+      warehouses.push(Number(result.insertId))
+    }
+    const [a, b, removed] = warehouses
+    await pool.query('INSERT INTO user_warehouse_scope (user_id,warehouse_id) VALUES ?', [[[editor.id, a], [target.id, b]]])
+    const staff = { token: await issueFixtureAccessToken(pool, editor.id) }
+    const self = { token: await issueFixtureAccessToken(pool, target.id) }
+    const admin = { token: adminToken }
+    const saved = async () => {
+      const [rows] = await pool.query('SELECT warehouse_id FROM user_warehouse_scope WHERE user_id=? ORDER BY warehouse_id', [target.id])
+      return rows.map(row => Number(row.warehouse_id))
+    }
+
+    await t.test('限仓读完整范围，不能看其他仓或不限仓账号的范围', async () => {
+      const denied = await http.get(path, staff)
+      assert.equal(denied.status, 403)
+      assert.ok(!JSON.stringify(denied.data).includes('范围合成仓1'))
+      const me = await http.get('/api/users/me/warehouse-scope', staff)
+      assert.deepEqual(me.data.data.map(row => row.warehouseId), [a])
+      assert.equal((await http.get(path, admin)).data.data[0].warehouseName, '范围合成仓1')
+    })
+
+    await t.test('停用标记独立于授权，原有范围保留', async () => {
+      await pool.query('UPDATE inventory_warehouses SET is_active=0 WHERE id=?', [b])
+      const { data } = await http.get(path, admin)
+      assert.deepEqual(data.data.map(row => [row.warehouseId, row.isActive, row.deleted]), [[b, false, false]])
+      await pool.query('UPDATE inventory_warehouses SET is_active=1 WHERE id=?', [b])
+    })
+
+    await t.test('仍被账号引用的仓库不能直接删除', async () => {
+      const attempt = await http.delete('/api/warehouses/' + b, admin)
+      assert.equal(attempt.status, 409)
+      assert.equal(attempt.data.code, 'WAREHOUSE_IN_USER_SCOPE')
+    })
+
+    await pool.query('UPDATE inventory_warehouses SET deleted_at=NOW() WHERE id=?', [removed])
+    await pool.query('UPDATE user_warehouse_scope SET warehouse_id=? WHERE user_id=?', [removed, target.id])
+    await t.test('失效的唯一授权不是不限仓，本人与管理页都保留限制', async () => {
+      for (const [url, actor] of [[path, admin], ['/api/users/me/warehouse-scope', self]]) {
+        const response = await http.get(url, actor)
+        assert.equal(response.status, 200)
+        assert.equal(response.data.data.length, 1)
+        assert.equal(response.data.data[0].warehouseId, removed)
+        assert.equal(response.data.data[0].deleted, true)
+        assert.ok(!response.data.data[0].warehouseName.includes('范围合成仓2'))
+      }
+    })
+    await t.test('拒绝删除仓、缺失仓和重复仓，错误不能清空旧范围', async () => {
+      for (const warehouseIds of [[removed], [a, removed], [999999999], [a, a]]) {
+        const result = await http.put(path, { ...admin, json: { warehouseIds } })
+        assert.equal(result.status, 400)
+        assert.deepEqual(await saved(), [removed])
+      }
+    })
+    await pool.query('DELETE FROM user_warehouse_scope WHERE user_id=?', [target.id])
+    await t.test('空范围明确代表不限仓，限仓管理员无权读取', async () => {
+      assert.equal((await http.get(path, staff)).status, 403)
+      assert.deepEqual((await http.get(path, admin)).data.data, [])
+    })
+    await t.test('授权与删除同仓只能有一方成功，不能留下新失效引用', async () => {
+      const [scope, removal] = await Promise.all([
+        http.put(path, { ...admin, json: { warehouseIds: [b] } }),
+        http.delete('/api/warehouses/' + b, admin),
+      ])
+      const [[row]] = await pool.query('SELECT deleted_at FROM inventory_warehouses WHERE id=?', [b])
+      if (scope.status === 200) {
+        assert.equal(removal.status, 409)
+        assert.equal(removal.data.code, 'WAREHOUSE_IN_USER_SCOPE')
+        assert.deepEqual(await saved(), [b])
+        assert.equal(row.deleted_at, null)
+      } else {
+        assert.equal(scope.status, 400)
+        assert.equal(scope.data.code, 'USER_SCOPE_WAREHOUSE_MISSING')
+        assert.equal(removal.status, 200)
+        assert.deepEqual(await saved(), [])
+        assert.ok(row.deleted_at)
+      }
+    })
+  } finally {
+    await cleanupFixtureSessionFamilies(pool)
+    await pool.query('DELETE FROM sys_role_permissions WHERE role_id=? AND permission=?', [editorRoleId, 'user.view'])
+    await pool.query('DELETE FROM user_warehouse_scope WHERE user_id IN (?)', [[editor.id, target.id]])
+    if (warehouses.length) await pool.query('DELETE FROM inventory_warehouses WHERE id IN (?)', [warehouses])
+  }
+}
