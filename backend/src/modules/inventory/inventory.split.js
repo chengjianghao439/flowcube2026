@@ -376,7 +376,7 @@ async function listPendingConfirmContainersOp(scopeWarehouseIds = null, options 
  * 扫码确认拆合/还原生成的新条码（PENDING_PUTAWAY(4) → ACTIVE(1)）。
  */
 async function confirmSplitContainerOp(
-  { barcode, locationId = null, isPda = false, pdaWarehouseId = null },
+  { barcode, locationId = null, expectedContainer, expectedLocation, isPda = false, pdaWarehouseId = null },
   scopeWarehouseIds = null,
 ) {
   requireSplitDeviceWarehouse(isPda, pdaWarehouseId)
@@ -384,8 +384,7 @@ async function confirmSplitContainerOp(
   try {
     await conn.beginTransaction()
     const result = await confirmSplitContainer(conn, {
-      barcode,
-      locationId,
+      barcode, locationId, expectedContainer, expectedLocation,
       scopeWarehouseIds,
       pdaWarehouseId,
     })

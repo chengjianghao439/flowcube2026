@@ -284,9 +284,9 @@ async function pendingConfirmContainers(req, res, next) {
 
 async function confirmSplitBarcode(req, res, next) {
   try {
-    const { barcode, locationId } = req.body
+    const { barcode, locationId, expectedContainer, expectedLocation } = req.body
     const result = await svc.confirmSplitContainerOp({
-      barcode,
+      barcode, expectedContainer, expectedLocation,
       locationId: locationId ?? null,
       isPda: Boolean(req.pda),
       pdaWarehouseId: req.pda?.warehouseId ?? null,

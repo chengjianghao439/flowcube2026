@@ -2137,6 +2137,8 @@ async function inheritedSplitLocation(conn, row) {
  */
 async function confirmSplitContainer(conn, {
   barcode,
+  expectedContainer,
+  expectedLocation,
   locationId = null,
   scopeWarehouseIds = null,
   pdaWarehouseId = null,
@@ -2181,15 +2183,28 @@ async function confirmSplitContainer(conn, {
     throw new AppError('该库存条码不属于当前PDA绑定仓库', 403)
   }
 
+  // 先核账号和设备仓，再核清单中的实物。已生效条码可能已经拣货，重扫只核身份。
+  const pending = Number(row.status) === CONTAINER_STATUS.PENDING_PUTAWAY
+  if (expectedContainer && (expectedContainer.containerId !== Number(row.id)
+    || (expectedContainer.productId != null && expectedContainer.productId !== Number(row.product_id))
+    || (pending && expectedContainer.qty != null && expectedContainer.qty !== Number(row.remaining_qty)))) {
+    throw new AppError('条码、商品或数量已变化，请刷新清单并重新核对实物', 409, 'SPLIT_CONTAINER_CHANGED')
+  }
+
   let target = null
+  if (expectedLocation && locationId == null) throw new AppError('请指定核对过的目标库位', 400)
   if (locationId != null) {
     const [[loc]] = await conn.query(
-      'SELECT id, warehouse_id, code FROM warehouse_locations WHERE id = ? AND status = 1 AND deleted_at IS NULL FOR SHARE',
+      'SELECT id, warehouse_id, code, barcode FROM warehouse_locations WHERE id = ? AND status = 1 AND deleted_at IS NULL FOR SHARE',
       [locationId],
     )
     if (!loc) throw new AppError('目标库位不存在或已停用', 404)
     if (Number(loc.warehouse_id) !== Number(row.warehouse_id)) {
       throw new AppError('目标库位与该条码不在同一仓库', 400)
+    }
+    if (expectedLocation && (expectedLocation.code !== loc.code
+      || !(sameSplitBarcode(loc.code, expectedLocation.scan) || sameSplitBarcode(loc.barcode, expectedLocation.scan)))) {
+      throw new AppError('目标库位或条码已变化，请重新扫描库位', 409, 'SPLIT_TARGET_CHANGED')
     }
     target = loc
   }
@@ -2212,7 +2227,7 @@ async function confirmSplitContainer(conn, {
     }
   }
 
-  if (Number(row.status) !== CONTAINER_STATUS.PENDING_PUTAWAY) {
+  if (!pending) {
     throw new AppError(UNRECOGNIZED_BARCODE_MESSAGE, 404, 'BARCODE_UNRECOGNIZED')
   }
   if (row.transfer_order_id != null) {
@@ -2222,6 +2237,10 @@ async function confirmSplitContainer(conn, {
     throw new AppError('该条码属于收货或退货待上架条码，请前往对应上架页面扫码确认', 400, 'NOT_SPLIT_PENDING_CONTAINER')
   }
 
+  if (!(Number(row.remaining_qty) > 0)) {
+    throw new AppError('新条码余量无效，请核对实物和拆合记录', 409, 'SPLIT_QUANTITY_INVALID')
+  }
+  await assertQtyPrecision(conn, [{ productId: row.product_id, qty: row.remaining_qty, label: '待确认新码数量' }])
   if (!target && row.location_id != null) {
     target = await inheritedSplitLocation(conn, row)
     if (!target) throw new AppError('原库位已失效，请核对实物并指定本仓有效库位', 409, 'SPLIT_LOCATION_CHANGED')

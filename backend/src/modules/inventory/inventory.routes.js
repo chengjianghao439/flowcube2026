@@ -5,6 +5,7 @@ const { authMiddleware, requirePermission, requireAnyPermission, requirePdaExecu
 const { pdaOnly } = require('../../middleware/pdaOnly')
 const { pdaSessionRequired, pdaSessionOptional } = require('../../middleware/pdaSession')
 const { PERMISSIONS } = require('../../constants/permissions')
+const { hasTooManyDecimals } = require('../../utils/qtyPrecision')
 const { validateBody, validatePositiveIntParam } = require('../../utils/route')
 
 const router = Router()
@@ -144,7 +145,16 @@ router.post('/containers/confirm-barcode',
   validateBody(z.object({
     barcode: z.string().trim().min(1, '请扫描新条码').max(100),
     locationId: z.number().int().positive('库位 ID 须为正整数').nullable().optional(),
-  })),
+    expectedContainer: z.object({
+      containerId: z.number().int().positive(),
+      productId: z.number().int().positive().optional(),
+      qty: z.number().positive().refine(q => !hasTooManyDecimals(q), '数量最多保留 2 位小数').optional(),
+    }).strict().optional(),
+    expectedLocation: z.object({
+      code: z.string().trim().min(1).max(100),
+      scan: z.string().trim().min(1).max(100),
+    }).strict().optional(),
+  }).refine(d => !d.expectedLocation || d.locationId != null, { message: '请同时指定核对过的目标库位' })),
   ctrl.confirmSplitBarcode,
 )
 

@@ -19,8 +19,8 @@ module.exports = async function splitConfirmLocation({ t, pool, insert, a, b, ot
     boxes.push(id)
     return { barcode, id }
   }
-  const confirm = (barcode, locationId) => withTransaction(conn =>
-    confirmSplitContainer(conn, { barcode, locationId, scopeWarehouseIds: [a, b], pdaWarehouseId: a }), { pool })
+  const confirm = (barcode, locationId, evidence = {}) => withTransaction(conn =>
+    confirmSplitContainer(conn, { barcode, locationId, ...evidence, scopeWarehouseIds: [a, b], pdaWarehouseId: a }), { pool })
   const state = async id => {
     const [[row]] = await pool.query('SELECT status,location_id FROM inventory_containers WHERE id=?', [id])
     return [row.status, row.location_id]
@@ -79,6 +79,71 @@ module.exports = async function splitConfirmLocation({ t, pool, insert, a, b, ot
       const box = await make(available)
       await assert.rejects(confirm('Í' + box.barcode.slice(1)), e => e.code === 'BARCODE_UNRECOGNIZED')
       assert.deepEqual(await state(box.id), [4, available])
+    })
+    await t.test('锁后检查原清单中的容器、商品与数量，任一变化都不得先入库再由前端报错', async () => {
+      const box = await make(available)
+      const before = await cached()
+      const reference = { containerId: box.id, productId, qty: 1.25 }
+      for (const delta of [{ containerId: box.id + 1 }, { productId: productId + 1 }, { qty: 1.24 }]) {
+        await assert.rejects(confirm(box.barcode, null, { expectedContainer: { ...reference, ...delta } }),
+          e => e.statusCode === 409 && e.code === 'SPLIT_CONTAINER_CHANGED')
+      }
+      await interleave(/FROM inventory_containers\s+WHERE [^\n]*barcode/i,
+        () => assert.rejects(confirm(box.barcode, null, { expectedContainer: reference }),
+          e => e.code === 'SPLIT_CONTAINER_CHANGED'),
+        () => pool.query('UPDATE inventory_containers SET remaining_qty=1.24 WHERE id=?', [box.id]))
+      assert.deepEqual(await state(box.id), [4, available])
+      assert.equal(await cached(), before)
+      const current = { ...reference, qty: 1.24 }
+      const result = await confirm(box.barcode, null, { expectedContainer: current })
+      assert.deepEqual([result.alreadyConfirmed, result.stockAfter], [false, before + 1.24])
+      const replay = await confirm(box.barcode, null, { expectedContainer: reference })
+      assert.deepEqual([replay.alreadyConfirmed, replay.qty], [true, 1.24])
+      await assert.rejects(confirm(box.barcode, null, { expectedContainer: { containerId: box.id + 1 } }),
+        e => e.code === 'SPLIT_CONTAINER_CHANGED')
+      assert.equal(await cached(), result.stockAfter)
+    })
+    await t.test('零余量拆合新码不能按正常箱码激活', async () => {
+      const box = await make(available)
+      const before = await cached()
+      await pool.query('UPDATE inventory_containers SET remaining_qty=0 WHERE id=?', [box.id])
+      await assert.rejects(confirm(box.barcode), e => e.statusCode === 409 && e.code === 'SPLIT_QUANTITY_INVALID')
+      assert.deepEqual(await state(box.id), [4, available])
+      assert.equal(await cached(), before)
+    })
+    await t.test('整数商品不能因不同容器的小数余量合计恰为整数就确认其中一箱', async () => {
+      const box = await make(available)
+      const before = await cached()
+      const prior = await make(null, 1)
+      const offset = (100 - (Math.round(before * 100) + 125) % 100) || 100
+      await pool.query('UPDATE inventory_containers SET remaining_qty=? WHERE id=?', [offset / 100, prior.id])
+      await pool.query('UPDATE product_items SET allow_decimal_qty=0 WHERE id=?', [productId])
+      try {
+        await assert.rejects(confirm(box.barcode), e => e.code === 'QTY_INTEGER_REQUIRED')
+        assert.deepEqual(await state(box.id), [4, available])
+        assert.equal(await cached(), before)
+      } finally {
+        await pool.query('UPDATE product_items SET allow_decimal_qty=1 WHERE id=?', [productId])
+        await pool.query('UPDATE inventory_containers SET status=4 WHERE id=?', [prior.id])
+      }
+    })
+    await t.test('指定替代库位时同时复核编号、编码和实际扫描值，库位改名后重新核对', async () => {
+      const box = await make(deleted)
+      const before = await cached()
+      const code = tag + 'NEW', scan = 'R' + available
+      await pool.query('UPDATE warehouse_locations SET barcode=? WHERE id=?', [scan, available])
+      const expectedLocation = { code, scan: scan.toLowerCase() }
+      await assert.rejects(confirm(box.barcode, available, { expectedLocation: { code, scan: 'R0' } }),
+        e => e.statusCode === 409 && e.code === 'SPLIT_TARGET_CHANGED')
+      await interleave(/FROM inventory_containers\s+WHERE [^\n]*barcode/i,
+        () => assert.rejects(confirm(box.barcode, available, { expectedLocation }), e => e.code === 'SPLIT_TARGET_CHANGED'),
+        () => pool.query('UPDATE warehouse_locations SET code=? WHERE id=?', [tag + 'REN', available]))
+      assert.deepEqual(await state(box.id), [4, deleted])
+      assert.equal(await cached(), before)
+      await pool.query('UPDATE warehouse_locations SET code=? WHERE id=?', [code, available])
+      const result = await confirm(box.barcode, available, { expectedLocation })
+      assert.deepEqual([result.alreadyConfirmed, result.locationId, result.locationCode], [false, available, code])
+      assert.equal(Math.round((await cached() - before) * 100), 125)
     })
     await t.test('历史已生效拆箱回执不暴露外仓和软删库位，保留同仓已停用位置', async () => {
       const results = []
