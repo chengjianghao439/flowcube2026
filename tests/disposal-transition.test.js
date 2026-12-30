@@ -43,6 +43,7 @@ function fixture({ items = [item()], foreignBox = false, state = 3, replay = fal
   const containers = items.map(i => ({ id: i.id + 50, barcode: 'I' + (i.id + 50), product_id: i.product_id, warehouse_id: 8, status: 1, remaining_qty: 10 }))
   if (foreignBox) containers.push({ id: 62, barcode: 'OTHER-BOX', product_id: 3, warehouse_id: 9, status: 1, remaining_qty: 10 })
   const expectedResult = { ...original, printJobIds: items.map(i => i.id + 100), disposedValue: items.reduce((sum, row) => sum + Number(row.quantity) * Number(row.unit_value), 0) }
+  row.total_value = expectedResult.disposedValue
   let locked = false
   const conn = {
     async beginTransaction() { events.push('begin') }, async commit() { events.push('commit') },
@@ -128,7 +129,7 @@ function fixture({ items = [item()], foreignBox = false, state = 3, replay = fal
   }
   const requests = load('utils/operationRequest.js', { './runtimeLifecycle': { lifecycle: require('../backend/src/utils/runtimeLifecycle').createRuntimeLifecycle() }, '../config/db': {}, './AppError': AppError })
   const deps = {
-    '../warehouse-tasks/outbound-scan-intent': scanIntent, './disposal.handling.target-guards': handlingGuards,
+    './disposal.valuation': require('../backend/src/modules/disposal/disposal.valuation'), '../warehouse-tasks/outbound-scan-intent': scanIntent, './disposal.handling.target-guards': handlingGuards,
     '../../config/db': { pool: { getConnection: async () => conn } }, '../../utils/AppError': AppError,
     '../../utils/qtyPrecision': precision, '../../utils/unitConversion': units, '../../utils/warehouseScope': scope, '../../utils/statusTransition': transition,
     '../../constants/documentStatusRules': status, '../../utils/pagination': { normalizePagination },
@@ -167,6 +168,18 @@ test('update/submit/approve reject legacy and mixed complete original items afte
       await assert.rejects(action === 'update' ? f.service.update(11, input, [8]) : action === 'submit' ? f.service.submit(11, [8]) : f.service.approve(11, operator, [8]), e => e.code === 'DISPOSAL_SCRAP_ONLY')
       assert.ok(f.events.indexOf('head') < f.events.indexOf('items')); assert.ok(!f.events.includes('write')); assert.ok(!f.events.includes('stock'))
     }
+  }
+})
+test('历史超行草稿及待审单不能继续提交或批准，保留取消和驳回通道', async () => {
+  const items = Array.from({ length: 201 }, (_, index) => item(3, index + 1))
+  for (const state of [1, 2]) {
+    const f = fixture({ state, items })
+    await assert.rejects(state === 1 ? f.service.submit(11, [8]) : f.service.approve(11, operator, [8]), { code: 'DISPOSAL_ITEM_LIMIT' })
+    assert.ok(!f.events.includes('commit'))
+    const close = fixture({ state, items })
+    if (state === 1) await close.service.cancel(11, [8])
+    else await close.service.reject(11, { operator, reason: '需拆分' }, [8])
+    assert.ok(close.events.includes('commit'))
   }
 })
 test('old 1/2 pending reject/cancel remain legal, self and scope rules remain', async () => {
@@ -217,7 +230,7 @@ test('scrap stock/ledger/log/CAS/receipt share one connection and commit, rollba
 })
 test('suggestion basic-unit reference is independent of container qty, stock/reserved/reference quantities distinct', async () => {
   const queries = [], pool = { async query(sql) { queries.push(sql); if (sql.includes('COUNT(*)')) return [[{ total: 1 }]]; return [[{ product_id: 3, warehouse_id: 8, unit_value: /MAX\(c.remaining_qty \*/.test(sql) ? 150 : 5, total_qty: 18, on_hand_qty: 30, reserved_qty: 12, total_value: 150, valuation_basis: 'avg_cost' }]] } }
-  const service = load('modules/disposal/disposal.service.js', { '../warehouse-tasks/outbound-scan-intent': scanIntent, './disposal.handling.target-guards': handlingGuards, '../../config/db': { pool }, '../../utils/AppError': AppError, '../../utils/qtyPrecision': precision, '../../utils/unitConversion': units, '../../utils/warehouseScope': scope, '../../utils/statusTransition': transition, '../../constants/documentStatusRules': status, '../../utils/pagination': { normalizePagination }, '../../utils/selfApprove': {}, '../../utils/codeGenerator': {}, '../../engine/inventoryEngine': {}, '../../engine/containerEngine': {}, '../../utils/operationRequest': {}, './disposal.receipt': {} })
+  const service = load('modules/disposal/disposal.service.js', { './disposal.valuation': require('../backend/src/modules/disposal/disposal.valuation'), '../warehouse-tasks/outbound-scan-intent': scanIntent, './disposal.handling.target-guards': handlingGuards, '../../config/db': { pool }, '../../utils/AppError': AppError, '../../utils/qtyPrecision': precision, '../../utils/unitConversion': units, '../../utils/warehouseScope': scope, '../../utils/statusTransition': transition, '../../constants/documentStatusRules': status, '../../utils/pagination': { normalizePagination }, '../../utils/selfApprove': {}, '../../utils/codeGenerator': {}, '../../engine/inventoryEngine': {}, '../../engine/containerEngine': {}, '../../utils/operationRequest': {}, './disposal.receipt': {} })
   const r = await service.getSuggestions({ warehouseId: 8, scopeWarehouseIds: [8] }); assert.equal(r.list[0].unitValue, 5); assert.equal(r.list[0].totalQty, 18); assert.equal(r.list[0].onHandQty, 30); assert.equal(r.list[0].reservedQty, 12); assert.equal(r.list[0].totalValue, 150); assert.equal(r.list[0].valuationBasis, 'avg_cost'); assert.equal(queries.length, 2)
   for (const sql of queries) {
     assert.match(sql, /HAVING \(SUM\(c\.remaining_qty\) - COALESCE\(MAX\(st\.reserved\), 0\)\) > 0\s+AND \(MAX\(lo\.last_outbound_at\) IS NULL OR DATEDIFF\(NOW\(\), MAX\(lo\.last_outbound_at\)\) > \?\)/)
@@ -305,7 +318,7 @@ test('来源报废参考价读取已核范围内的一个商品，以保存同�
   let price = { unit_value: '10.0000', valuation_basis: 'avg_cost' }
   const pool = { async query(sql, args) { calls.push({ sql, args }); return [price ? [price] : []] } }
   const service = load('modules/disposal/disposal.service.js', {
-    '../warehouse-tasks/outbound-scan-intent': scanIntent, './disposal.handling.target-guards': handlingGuards, '../../config/db': { pool }, '../../utils/AppError': AppError,
+    './disposal.valuation': require('../backend/src/modules/disposal/disposal.valuation'), '../warehouse-tasks/outbound-scan-intent': scanIntent, './disposal.handling.target-guards': handlingGuards, '../../config/db': { pool }, '../../utils/AppError': AppError,
     '../../utils/qtyPrecision': precision, '../../utils/unitConversion': units, '../../utils/warehouseScope': scope, '../../utils/statusTransition': transition,
     '../../constants/documentStatusRules': status, '../../utils/pagination': { normalizePagination }, '../../utils/selfApprove': {},
     '../../utils/codeGenerator': {}, '../../engine/inventoryEngine': {}, '../../engine/containerEngine': {}, '../../utils/operationRequest': {}, './disposal.receipt': {},

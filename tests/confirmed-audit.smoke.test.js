@@ -267,3 +267,7 @@ test('逐箱实扣先核实再落账且整仓余量守恒', t => require('./help
 test('其他出库两件商品交错多行实扣和整单回滚', t => require('./helpers/outboundMultiLine')(t, {
   warehouseId: wh2, prefix, operator,
 }))
+
+test('独立报废单的参考估价、执行快照和字段上限', t => require('./helpers/disposalValuation')(t, {
+  warehouseId: ctx.warehouse.id, prefix, operator: { userId: ctx.warehouseUser.id, realName: '测试作业员' }, approver: operator,
+}))
