@@ -83,11 +83,7 @@ async function logs(req, res, next) {
   try {
     const result = await svc.getLogs({
       ...require('../../utils/pagination').listPagination(req.query),
-      type: req.query.type ? +req.query.type : null,
-      productId: req.query.productId ? +req.query.productId : null,
-      warehouseId: req.query.warehouseId ? +req.query.warehouseId : null,
-      startDate: req.query.startDate || null,
-      endDate: req.query.endDate || null,
+      ...require('./inventory.filters').logFilters(req.query),
       scopeWarehouseIds: effectiveScopeOf(req),
     })
     return successResponse(res, result, '查询成功')
@@ -143,9 +139,7 @@ async function overview(req, res, next) {
   try {
     const result = await svc.getOverview({
       ...require('../../utils/pagination').listPagination(req.query),
-      keyword:      req.query.keyword     || '',
-      warehouseId:  req.query.warehouseId ? +req.query.warehouseId : null,
-      categoryId:   req.query.categoryId  ? +req.query.categoryId  : null,
+      ...require('./inventory.filters').stockFilters(req.query),
       scopeWarehouseIds: effectiveScopeOf(req),
     })
     return successResponse(res, result, '查询成功')

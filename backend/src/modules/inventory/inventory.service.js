@@ -339,12 +339,12 @@ async function changeStock({ type, productId, warehouseId, supplierId, quantity,
 
 // ─── 库存总览（含分类路径、汇总统计、分页） ───────────────────────────────────
 
-async function getOverview({ page=1, pageSize=20, keyword='', warehouseId=null, categoryId=null, scopeWarehouseIds=null }) {
-  const pagination = normalizePagination({ page, pageSize })
-  return inventorySnapshot(conn => readOverview(conn, pagination, { keyword, warehouseId, categoryId, scopeWarehouseIds }))
+async function getOverview(options) {
+  const pagination = normalizePagination(options)
+  return inventorySnapshot(conn => readOverview(conn, pagination, options))
 }
 
-async function readOverview(conn, { page: currentPage, pageSize: ps, offset }, { keyword, warehouseId, categoryId, scopeWarehouseIds }) {
+async function readOverview(conn, { page: currentPage, pageSize: ps, offset }, filters) {
   const { roundQty } = require('../../utils/unitConversion')
   const { getTransferInByPairs } = require('../../utils/supplyDemandProjection')
   const inventoryDisplayProjectionSql = getInventoryDisplayProjectionSql()
@@ -367,37 +367,7 @@ async function readOverview(conn, { page: currentPage, pageSize: ps, offset }, {
     return parts.join(' > ')
   }
 
-  // 2. 展开 categoryId → 包含所有后代
-  let catIds = null
-  if (categoryId) {
-    const ids = [categoryId]
-    catRows.forEach(c => {
-      if (c.path) {
-        const ancestors = c.path.split('/').filter(Boolean).map(Number)
-        if (ancestors.includes(Number(categoryId))) ids.push(c.id)
-      }
-    })
-    catIds = [...new Set(ids)]
-  }
-
-  // 3. 构建 WHERE 条件
-  const conditions = ['p.deleted_at IS NULL']
-  const baseParams = []
-  if (keyword) {
-    conditions.push('(p.code LIKE ? OR p.name LIKE ?)')
-    baseParams.push(`%${keyword}%`, `%${keyword}%`)
-  }
-  if (warehouseId) {
-    conditions.push('ip.warehouse_id = ?')
-    baseParams.push(warehouseId)
-  }
-  if (catIds) {
-    conditions.push(`p.category_id IN (${catIds.map(() => '?').join(',')})`)
-    baseParams.push(...catIds)
-  }
-  const scope = scopeFilter(scopeWarehouseIds, 'ip.warehouse_id')
-  const where = conditions.join(' AND ') + scope.sql
-  baseParams.push(...scope.params)
+  const { where, baseParams } = require('./inventory.filters').displayWhere(filters, catRows)
 
   // 4. 汇总统计（基于当前筛选条件，含仓库过滤）
   const [[statsRow]] = await conn.query(

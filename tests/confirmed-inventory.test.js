@@ -81,6 +81,7 @@ function overviewFixture({ scope = [8], groups, count = 2, failGroups = false, d
     '../../utils/unitConversion': serviceRequire('../../utils/unitConversion'),
     '../inbound-tasks/inbound-purchase-visibility': serviceRequire('../inbound-tasks/inbound-purchase-visibility'),
     '../../config/db': { pool }, '../../utils/warehouseScope': scopeModule.exports,
+    './inventory.filters': serviceRequire('./inventory.filters'),
     './inventoryProjection': serviceRequire('./inventoryProjection'), '../../utils/pagination': serviceRequire('../../utils/pagination'),
     '../../utils/AppError': serviceRequire('../../utils/AppError'), './manual-stock-request': {},
     '../../engine/inventoryEngine': {}, '../../engine/containerEngine': {},

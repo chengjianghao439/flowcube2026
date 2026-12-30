@@ -28,10 +28,14 @@ module.exports = async function inventoryDeviceScope({ actor, roleId, check, ins
       })
       boxes.push(box)
       await insert('inventory_stock', { ...item, quantity: qty + 10, reserved: 0 })
-      await insert('inventory_logs', { ...item, type: 1, quantity: qty, before_qty: 0, after_qty: qty, container_id: box })
+      await insert('inventory_logs', {
+        ...item, type: 1, quantity: qty, before_qty: 0, after_qty: qty, container_id: box,
+        created_at: warehouseId === own ? '2026-02-28 23:59:59' : '2026-03-01 00:00:00',
+      })
       await pool.query('INSERT INTO product_stock_policies(product_id,warehouse_id,safety_stock,reorder_point,target_stock) VALUES (?,?,30,30,30)', [productId, warehouseId])
     }
     const session = await login(user)
+    await require('./inventoryFilters')({ code, insert, mark, own, other, pool, productId, req, session, user, verify })
     const both = [own, other].sort((a, b) => a - b)
     const read = (path, token) => req('inventory', path, 'GET', undefined, user, undefined, token)
     const pda = (path, method = 'GET', body) => req('inventory', path, method, body, user, undefined, session.sessionToken)

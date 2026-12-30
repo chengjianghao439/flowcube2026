@@ -249,31 +249,29 @@ async function getInboundTasksExportPayload(query) {
 }
 
 async function getStockExportPayload(scopeOrQuery = null) {
-  const isQueryObj = scopeOrQuery && !Array.isArray(scopeOrQuery) && typeof scopeOrQuery === 'object'
-  const scopeWarehouseIds = isQueryObj ? (scopeOrQuery.scopeWarehouseIds ?? null) : scopeOrQuery
-  const productId = isQueryObj && Number(scopeOrQuery.productId) > 0 ? Number(scopeOrQuery.productId) : null
-  const warehouseId = isQueryObj && Number(scopeOrQuery.warehouseId) > 0 ? Number(scopeOrQuery.warehouseId) : null
-  const categoryId = isQueryObj && Number(scopeOrQuery.categoryId) > 0 ? Number(scopeOrQuery.categoryId) : null
-  const keyword = isQueryObj ? String(scopeOrQuery.keyword || '').trim() : ''
-  const sc = scopeFilter(scopeWarehouseIds, 's.warehouse_id')
-  let extraSql = ''
-  const params = [...sc.params]
-  if (productId) { extraSql += ' AND s.product_id = ?'; params.push(productId) }
-  if (warehouseId) { extraSql += ' AND s.warehouse_id = ?'; params.push(warehouseId) }
-  if (categoryId) { extraSql += ' AND p.category_id = ?'; params.push(categoryId) }
-  if (keyword) { extraSql += ' AND (p.code LIKE ? OR p.name LIKE ?)'; params.push(`%${keyword}%`, `%${keyword}%`) }
-  const [rows] = await pool.query(
-    `SELECT p.code,p.name,c.name AS category_name,p.unit,w.name AS warehouse_name,
-      s.quantity,COALESCE(NULLIF(p.cost_price, 0), p.sale_price, 0) AS cost_price,ROUND(s.quantity * COALESCE(NULLIF(p.cost_price, 0), p.sale_price, 0),4) AS value
-     FROM inventory_stock s
-     JOIN product_items p ON s.product_id=p.id
-     JOIN inventory_warehouses w ON s.warehouse_id=w.id
-     LEFT JOIN product_categories c ON p.category_id=c.id
-     WHERE p.deleted_at IS NULL AND w.deleted_at IS NULL${sc.sql}${extraSql}
-     ORDER BY w.name,p.code
-     LIMIT ?`,
-    [...params, EXPORT_MAX_ROWS + 1],
-  )
+  const filters = !scopeOrQuery || Array.isArray(scopeOrQuery) ? { scopeWarehouseIds: scopeOrQuery } : scopeOrQuery
+  const projection = require('../inventory/inventoryProjection').getInventoryDisplayProjectionSql()
+  async function fetchRows(conn) {
+    const categories = filters.categoryId ? (await conn.query('SELECT id, path FROM product_categories'))[0] : []
+    const { where, baseParams } = require('../inventory/inventory.filters').displayWhere(filters, categories)
+    const [rows] = await conn.query(
+      `SELECT p.code,p.name,c.name AS category_name,p.unit,w.name AS warehouse_name,
+        ip.quantity,COALESCE(NULLIF(p.cost_price, 0), p.sale_price, 0) AS cost_price,
+        ROUND(ip.quantity * COALESCE(NULLIF(p.cost_price, 0), p.sale_price, 0),4) AS value
+       FROM ${projection} ip
+       JOIN product_items p ON ip.product_id=p.id
+       JOIN inventory_warehouses w ON ip.warehouse_id=w.id AND w.deleted_at IS NULL
+       LEFT JOIN product_categories c ON p.category_id=c.id
+       WHERE ${where}
+       ORDER BY w.name,p.code
+       LIMIT ?`,
+      [...baseParams, EXPORT_MAX_ROWS + 1],
+    )
+    return rows
+  }
+  const rows = filters.categoryId
+    ? await require('../../utils/readSnapshot').withReadSnapshot(pool, fetchRows)
+    : await fetchRows(pool)
   return buildExportPayload({
     filenamePrefix: '当前库存',
     sheetName: '库存',

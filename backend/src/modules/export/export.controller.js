@@ -43,9 +43,7 @@ async function exportInboundTasks(req, res, next) {
 
 async function exportStock(req, res, next) {
   try {
-    const query = req.query && (req.query.productId || req.query.warehouseId)
-      ? { ...req.query, scopeWarehouseIds: req.user?.warehouseIds ?? null }
-      : (req.user?.warehouseIds ?? null)
+    const query = { ...require('../inventory/inventory.filters').stockFilters(req.query), scopeWarehouseIds: masterScope(req) }
     await sendExport(res, await exportService.getStockExportPayload(query))
   } catch (error) {
     next(error)
@@ -54,7 +52,8 @@ async function exportStock(req, res, next) {
 
 async function exportInventoryLogs(req, res, next) {
   try {
-    await sendExport(res, await exportService.getInventoryLogsExportPayload({ ...req.query, scopeWarehouseIds: req.user?.warehouseIds ?? null }))
+    const query = { ...require('../inventory/inventory.filters').logFilters(req.query), scopeWarehouseIds: masterScope(req) }
+    await sendExport(res, await exportService.getInventoryLogsExportPayload(query))
   } catch (error) {
     next(error)
   }
