@@ -289,3 +289,7 @@ test('处置建议、列表、详情和 PDA 待办在并发提交时各自一致
   warehouseId: wh2, otherWarehouseId: ctx.warehouse.id, prefix,
   operator: { userId: ctx.warehouseUser.id, realName: '测试作业员' }, approver: operator,
 }))
+
+test('处置建议按仓库和出库日期筛选，条数与明细只读取一次', t => require('./helpers/disposalSuggestions')(t, {
+  warehouseId: wh2, otherWarehouseId: ctx.warehouse.id, prefix,
+}))

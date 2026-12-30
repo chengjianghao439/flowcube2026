@@ -186,6 +186,10 @@ function listFixture(source) {
       if (source.startsWith('inventory/inventory.') && sql.includes('COUNT(*) OVER() AS total')) {
         return [[{ total: 750, product_id: 1, warehouse_id: 6, quantity: '0.30', reserved: '0.10' }]]
       }
+      if (source.startsWith('disposal/disposal.') && sql.includes('COUNT(*) AS total FROM eligible')) {
+        assert.match(sql, /FROM eligible ORDER BY total_value DESC/)
+        return [[{ total: 750, product_id: null }]]
+      }
       if (source === 'portal/portal.controller' && sql.includes('FROM reconciliation_statements s')) {
         assert.match(sql, /s\.type=2 AND \(s\.party_id=\? OR \(s\.party_id IS NULL AND EXISTS/)
         assert.match(sql, /AND NOT EXISTS[\s\S]*co\.customer_id IS NULL OR co\.customer_id<>\?/)
@@ -582,7 +586,11 @@ test('出库和处置筛选无效在业务 SQL 前拒绝，不扩大为授权内
     }
     await request('warehouseId=6&keyword=ABC&page=2&pageSize=3')
     const reads = calls.filter(row => /AS total\b|LIMIT \? OFFSET \?/.test(row.sql))
-    assert.equal(reads.length, 2)
+    if (handler === 'suggestions') {
+      assert.equal(reads.length, 1)
+      assert.match(reads[0].sql, /COUNT\(\*\) AS total FROM eligible/)
+      assert.match(reads[0].sql, /FROM eligible ORDER BY total_value DESC/)
+    } else assert.equal(reads.length, 2)
     for (const { params } of reads) {
       assert.ok(params.includes(6))
       assert.ok(params.includes('%ABC%'))

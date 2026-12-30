@@ -95,51 +95,47 @@ async function getSuggestions({ page = 1, pageSize = 50, keyword = '', warehouse
   const whereParams = [...params, ...scope.params]
 
   return withReadSnapshot(pool, async conn => {
+    // 先收窄到有可用量的商品仓，按 idx_inv_logs_dim 倒取最后一次出库。
+    // 总数和分页复用 eligible，避免低命中页再次逐项查流水。空页由 totals 保留一行。
     const [rows] = await conn.query(
-      `SELECT c.product_id, p.code AS product_code, p.name AS product_name, p.unit, p.avg_cost,
-              p.article_number, p.spec, p.color,
-              c.warehouse_id, w.name AS warehouse_name,
-              SUM(c.remaining_qty) - COALESCE(MAX(st.reserved), 0) AS total_qty,
-              MAX(${UNIT_VALUE_EXPR}) AS unit_value,
-              SUM(c.remaining_qty) AS on_hand_qty,
-              COALESCE(MAX(st.reserved), 0) AS reserved_qty,
-              MAX(${VALUATION_BASIS_EXPR}) AS valuation_basis,
-              SUM(${VALUE_EXPR}) AS total_value,
-              MAX(lo.last_outbound_at) AS last_outbound_at
-       FROM inventory_containers c
-       JOIN product_items p        ON p.id = c.product_id AND p.deleted_at IS NULL
-       JOIN inventory_warehouses w ON w.id = c.warehouse_id AND w.deleted_at IS NULL
-       LEFT JOIN inventory_stock st ON st.product_id = c.product_id AND st.warehouse_id = c.warehouse_id
-       LEFT JOIN (SELECT product_id, warehouse_id, MAX(created_at) AS last_outbound_at
-                  FROM inventory_logs WHERE type = 2 GROUP BY product_id, warehouse_id) lo
-              ON lo.product_id = c.product_id AND lo.warehouse_id = c.warehouse_id
-       WHERE ${where}
-       GROUP BY c.product_id, p.code, p.name, p.unit, p.avg_cost, c.warehouse_id, w.name
-       HAVING (SUM(c.remaining_qty) - COALESCE(MAX(st.reserved), 0)) > 0
-          AND (MAX(lo.last_outbound_at) IS NULL OR DATEDIFF(NOW(), MAX(lo.last_outbound_at)) > ?)
-       ORDER BY total_value DESC, c.product_id ASC, c.warehouse_id ASC LIMIT ? OFFSET ?`,
+      `WITH available AS (
+         SELECT c.product_id, c.warehouse_id,
+                SUM(c.remaining_qty) AS on_hand_qty,
+                COALESCE(MAX(st.reserved), 0) AS reserved_qty,
+                SUM(${VALUE_EXPR}) AS total_value
+           FROM inventory_containers c
+           JOIN product_items p ON p.id = c.product_id
+           JOIN inventory_warehouses w ON w.id = c.warehouse_id AND w.deleted_at IS NULL
+           LEFT JOIN inventory_stock st ON st.product_id = c.product_id AND st.warehouse_id = c.warehouse_id
+          WHERE ${where}
+          GROUP BY c.product_id, c.warehouse_id
+         HAVING (SUM(c.remaining_qty) - COALESCE(MAX(st.reserved), 0)) > 0
+       ), eligible AS (
+         SELECT a.*, lo.last_outbound_at
+           FROM available a
+           LEFT JOIN LATERAL (
+             SELECT l.created_at AS last_outbound_at
+               FROM inventory_logs l
+              WHERE l.product_id = a.product_id AND l.warehouse_id = a.warehouse_id AND l.type = 2
+              ORDER BY l.product_id DESC, l.warehouse_id DESC, l.type DESC, l.created_at DESC LIMIT 1
+           ) lo ON TRUE
+          WHERE lo.last_outbound_at IS NULL OR DATEDIFF(NOW(), lo.last_outbound_at) > ?
+       )
+       SELECT totals.total, page.*, page.on_hand_qty - page.reserved_qty AS total_qty,
+              p.code AS product_code, p.name AS product_name, p.unit, p.avg_cost,
+              p.article_number, p.spec, p.color, w.name AS warehouse_name,
+              ${UNIT_VALUE_EXPR} AS unit_value, ${VALUATION_BASIS_EXPR} AS valuation_basis
+         FROM (SELECT /*+ NO_MERGE(eligible) */ COUNT(*) AS total FROM eligible) totals
+         LEFT JOIN (
+           SELECT /*+ NO_MERGE(eligible) */ * FROM eligible ORDER BY total_value DESC, product_id ASC, warehouse_id ASC LIMIT ? OFFSET ?
+         ) page ON TRUE
+         LEFT JOIN product_items p ON p.id = page.product_id
+         LEFT JOIN inventory_warehouses w ON w.id = page.warehouse_id
+        ORDER BY page.total_value DESC, page.product_id ASC, page.warehouse_id ASC`,
       [...whereParams, staleDays, ps, offset],
     )
-
-    const [[{ total }]] = await conn.query(
-      `SELECT COUNT(*) AS total FROM (
-         SELECT 1
-         FROM inventory_containers c
-         JOIN product_items p        ON p.id = c.product_id AND p.deleted_at IS NULL
-         JOIN inventory_warehouses w ON w.id = c.warehouse_id AND w.deleted_at IS NULL
-         LEFT JOIN inventory_stock st ON st.product_id = c.product_id AND st.warehouse_id = c.warehouse_id
-         LEFT JOIN (SELECT product_id, warehouse_id, MAX(created_at) AS last_outbound_at
-                    FROM inventory_logs WHERE type = 2 GROUP BY product_id, warehouse_id) lo
-                ON lo.product_id = c.product_id AND lo.warehouse_id = c.warehouse_id
-         WHERE ${where}
-         GROUP BY c.product_id, c.warehouse_id
-         HAVING (SUM(c.remaining_qty) - COALESCE(MAX(st.reserved), 0)) > 0
-            AND (MAX(lo.last_outbound_at) IS NULL OR DATEDIFF(NOW(), MAX(lo.last_outbound_at)) > ?)
-       ) t`,
-      [...whereParams, staleDays],
-    )
-
-    const list = rows.map(r => ({
+    const total = Number(rows[0].total)
+    const list = rows.filter(r => r.product_id != null).map(r => ({
       productId: r.product_id,
       productCode: r.product_code,
       productName: r.product_name,
