@@ -1,4 +1,4 @@
-import { displayField, documentState, parseDelivery, visibleOptions } from './presentation.js';
+import { displayField, documentState, parseDelivery, queuedDocument, visibleOptions } from './presentation.js';
 import { randomBytes } from 'node:crypto';
 import { isFreeTextField } from './context.js';
 import { calculatePrecise, toCents } from './guards.js';
@@ -76,7 +76,8 @@ export function evidenceLedger(question = '') {
   const scopes = new Map(), documents = new Map();
   const requestedCodes = new Set((String(question).normalize('NFKC').replace(/<untrusted_data\b[^>]*>[\s\S]*?<\/untrusted_data>/giu,'').match(/[a-z0-9]+(?:[._/-][a-z0-9]+)*/giu) || []).map(norm));
   const nonce = randomBytes(3).toString('hex');
-  const newRef = () => 'F' + nonce + '_' + (facts.length + 1);
+  let reference = 0;
+  const newRef = () => 'F' + nonce + '_' + (++reference);
   let next = 0;
   const record = fact => {
     if (facts.length >= 3000) return;
@@ -152,6 +153,14 @@ export function evidenceLedger(question = '') {
 
   function add(tool, data, args = {}, call, step) {
     const source = { source: ++next, tool, call, step: step ?? next };
+    if (call && tool === 'approvals.query' && args.action === 'pending' && data?.action === args.action &&
+        Array.isArray(data.data?.list)) {
+      const queue = data.data.list.slice(0,64).map(row => {
+        const doc = queuedDocument(row);
+        if (doc) return {...doc, ref:newRef()};
+      });
+      scopes.set(call,{ queue });
+    }
     if (call && !calls.has(call)) calls.set(call, []);
     if (call && tool === 'erp.get_document') {
       const doc = documentState(data,args);
@@ -233,12 +242,27 @@ export function evidenceLedger(question = '') {
       const refs = {}, report = {};
       delete payload._report;
       delete payload._facts;
+      const pending = new Set();
+      if (scope?.queue && payload.data.action === 'pending' && Array.isArray(payload.data.data?.list)) {
+        for (const [index,doc] of scope.queue.entries()) {
+          if (!left) break;
+          const row = payload.data.data.list[index];
+          if (!doc || doc.identity !== queuedDocument(row)?.identity) continue;
+          pending.add(String(index));
+          if (row.currentStep != null) continue;
+          const key = '我的待审批队列·单号';
+          report[doc.ref] = key;
+          refs[doc.ref] = pathText(['data','list',String(index),'no']);
+          choices.set(doc.ref, { key, line:doc.number + '，在我的待审批队列中。' });
+          left--;
+        }
+      }
       for (const fact of calls.get(call) || []) {
         if (left <= 0) break;
         const value = fact.path.reduce((v, key) => v?.[key], payload.data);
         if (!decimal(value) || Number(value) !== fact.value) continue;
         refs[fact.ref] = pathText(fact.path);
-        const field = displayField(fact, payload.data);
+        const field = displayField(fact, payload.data, pending.has(fact.path[2]));
         if (field) {
           report[fact.ref] = field.key;
           choices.set(fact.ref, field);

@@ -314,6 +314,19 @@ export async function runAgentLoop({
     if (checked.issue && !checked.preserved && !fields?.issue && fields?.used?.length) checked.preserved = fields;
     return { ...(missed || checked), selected, omitted };
   };
+  // 档案缺失时，原字段只保留不依赖该范围的部分。自由说明与来自间接计算的结论不能代答。
+  const clarifyScope = (raw, issue) => {
+    const safe = (proof.parse(raw).lines || []).filter(line => {
+      const row = checkText(line);
+      return !row.issue && row.used?.length && row.used.every(f =>
+        !f.inputs && !selections.missingSelection({partyType:f.side},registry.get(f.tool)?.parameters?.properties));
+    });
+    if (safe.length) {
+      const combined = checkText([...safe,issue].join('\n'));
+      if (!combined.issue && combined.used?.length && combined.output.endsWith(issue)) return combined;
+    }
+    return { output: issue };
+  };
   const countUsage = async usage => {
     coordinator.counted(usage);
     if (usage) currentSession = await store.updateSession(currentSession.id, actor.id, {
@@ -513,15 +526,18 @@ export async function runAgentLoop({
         : repeated && !toolCalls.length
         ? receipt?.text || mixedResult || '请核对原操作卡片，未重复办理。'
         : String(completion?.content || '').trim();
-      const canReview = (!closeReads || step < maxSteps - 1) && !toolCalls.length && !sentText && readOnly && executedTraces.length > 0 &&
+      const unresolved = readOnly && !toolCalls.length && !sentText && !priceDenied && !needsSelection &&
+        selections.missingSelection();
+      const canReview = !unresolved && (!closeReads || step < maxSteps - 1) && !toolCalls.length && !sentText && readOnly && executedTraces.length > 0 &&
         executedTraces.every(t => t.status === 'ok') && !needsSelection && !priceDenied;
       const preparingCard = toolCalls.some(tc => registry.get(restoreToolName(tc?.function?.name || ''))?.riskTier === 'R2');
       // 过程文字不是回答。标准进度和角色由运行时提供，只有最终结论、待核对卡片可以附带模型说明。
-      const decision = toolCalls.length && !preparingCard ? { output: sentPrefix } : assess(draft, '', canReview);
+      const decision = unresolved ? clarifyScope(draft,unresolved) :
+        toolCalls.length && !preparingCard ? { output: sentPrefix } : assess(draft, '', canReview);
       const previewNote = preparingCard && !sentText && !decision.issue && !mixedResult ? decision.output : '';
       let safeText = (mixedResult && toolCalls.length) || (preparingCard && !sentText) ? '' : decision.output;
       let answerReview, reviewFailure, reviewMs;
-      let clarified = false;
+      let clarified = Boolean(unresolved);
       let acceptedFacts = decision.used;
       if (decision.issue === 'FALSE_WRITE_CLAIM' && readOnly && !toolCalls.length && !sentText &&
           !executedTraces.length && !priceAccess.requested && !receipt) {
@@ -619,7 +635,7 @@ export async function runAgentLoop({
         lastAssistantMessage = await store.appendMessage(currentSession.id, actor.id, {
           role: 'assistant',
           content: safeText,
-          reasoningContent: answerReview || decision.issue || mixedResult || priceDenied || needsSelection ? null : proof.verify(visibleText(completion.reasoningContent || null, null)),
+          reasoningContent: answerReview || decision.issue || unresolved || mixedResult || priceDenied || needsSelection ? null : proof.verify(visibleText(completion.reasoningContent || null, null)),
           uiBlocks: accumulatedUiBlocks,
           metadata: buildAssistantProvenanceMeta({
             steps: step + 1,
@@ -659,18 +675,20 @@ export async function runAgentLoop({
         const toolName = restoreToolName(tc?.function?.name || '');
         const tool = registry.get(toolName);
         if (tool && tool.riskTier === 'R2') r2Calls.push({ tc, toolName, tool });
-        else autoCalls.push({ tc, toolName, tool });
+        else autoCalls.push({ tc, toolName, tool, parsed:parseToolArgs(tc?.function?.arguments),
+          properties: toolName === 'master.list' ? undefined : tool?.parameters?.properties });
       }
 
-      // 1) 并行执行全部 R0/R1 工具（R0 纯只读支持同轮同参去重缓存，降低多跳排查耗时）
+      // 1) 先核对本批明确依赖的档案，其他 R0/R1 工具并行。同轮同参 R0 复用已核实结果。
       if (autoCalls.length) {
+        const batches = selections.batches(autoCalls);
         emit('step_status', {
-          label: autoCalls.length === 1
+          label: batches.length > 1 ? '正在核对查询对象与关联资料…' : autoCalls.length === 1
             ? (autoCalls[0].tool ? '正在核对' + assignment(autoCalls[0].tool).roleLabel + '所需信息…' : '正在检查可用能力…')
             : `正在并行核查 ${autoCalls.length} 项业务数据…`,
         });
 
-        const autoResults = await runWithConcurrency(autoCalls, maxConcurrentTools, async ({ tc, toolName, tool }) => {
+        const runAuto = async ({ tc, toolName, tool, parsed, properties }) => {
           const started = Date.now();
           emit('tool_start', {
             toolCallId: tc.id,
@@ -701,7 +719,6 @@ export async function runAgentLoop({
               errorMessage = denialReply(actor, auth.missing);
               payload = { ok: false, code: 'PERMISSION_DENIED', error: errorMessage };
             } else {
-              const parsed = parseToolArgs(tc?.function?.arguments);
               if (!parsed.ok) {
                 status = 'error';
                 errorCode = 'INVALID_TOOL_ARGS';
@@ -713,11 +730,13 @@ export async function runAgentLoop({
                 errorMessage = priceNotice;
                 payload = { ok: false, code: errorCode, error: errorMessage };
               } else {
-                const isCacheableR0 = tool.riskTier === 'R0' && !NON_CACHEABLE_R0_TOOLS.has(toolName);
+                const scopeIssue = tool.riskTier === 'R0' && selections.missingSelection(parsed.value,properties);
+                const isCacheableR0 = !scopeIssue && tool.riskTier === 'R0' && !NON_CACHEABLE_R0_TOOLS.has(toolName);
                 const cacheKey = isCacheableR0 ? `${toolName}::${stableStringify(parsed.value)}` : null;
                 let entry = cacheKey && readCache.get(cacheKey);
                 cacheHit = Boolean(entry);
                 try {
+                  if (scopeIssue) throw Object.assign(new Error(scopeIssue), { code:'INPUT_REQUIRED', status:400 });
                   if (!entry) {
                     entry = {
                       step, toolCallId: tc.id,
@@ -760,7 +779,7 @@ export async function runAgentLoop({
               riskTier: tool?.riskTier || 'R0',
               status,
               durationMs,
-              redactedArgs: redactSensitiveValue(parseToolArgs(tc?.function?.arguments).value),
+              redactedArgs: redactSensitiveValue(parsed.value),
               errorCode,
               errorMessage,
             });
@@ -781,16 +800,29 @@ export async function runAgentLoop({
             emit('ui_block', block);
           }
 
-          return { tc, toolName, payload, rawResult, status, durationMs, cached: cacheHit, sameStepSource, errorCode, args: parseToolArgs(tc?.function?.arguments).value };
-        });
-
+          return { tc, toolName, payload, rawResult, status, durationMs, cached: cacheHit, sameStepSource, errorCode, args:parsed.value };
+        };
+        const results = new Map();
+        for (const batch of batches) {
+          if (results.size) {
+            signal?.throwIfAborted();
+            await checkAccess?.();
+          }
+          const responses = await runWithConcurrency(batch, maxConcurrentTools, runAuto);
+          for (const r of responses) {
+            results.set(r.tc,r);
+            if (r.status === 'ok' && !r.cached && registry.get(r.toolName)?.riskTier === 'R0') {
+              selections.observe(r.toolName, r.payload.data, r.args);
+            }
+          }
+        }
+        const autoResults = autoCalls.map(c => results.get(c.tc));
         coordinator.observe(autoResults, r2Calls.length > 0);
 
         for (const r of autoResults) {
           if (r.status !== 'ok') proof.fail(r.toolName);
           else if (!r.cached && r.payload.data && registry.get(r.toolName)?.riskTier === 'R0') {
             proof.add(r.toolName, r.payload.data, r.args, r.tc.id, step);
-            selections.observe(r.toolName, r.payload.data, r.args);
           }
           executedTraces.push({ toolName: r.toolName, status: r.status, durationMs: r.durationMs, cached: r.cached });
           const businessPayload = r.rawResult === undefined ? r.payload : { ...r.payload, data: r.rawResult };
@@ -830,6 +862,10 @@ export async function runAgentLoop({
       const preflightIssues = [];
       const clarifications = [];
       if (r2Calls.length > 0) {
+        if (autoCalls.length) {
+          signal?.throwIfAborted();
+          await checkAccess?.();
+        }
         const batch = r2Calls.slice(0, 5);
         const overflow = r2Calls.slice(5);
         emit('step_status', {
@@ -868,7 +904,7 @@ export async function runAgentLoop({
             await reportIssue(item, { code: 'INVALID_TOOL_ARGS', message: parsed.error }, true);
             continue;
           }
-          const clarification = selections.check(parsed.value);
+          const clarification = selections.check(parsed.value, item.tool.parameters?.properties);
           if (clarification && checkToolAuthorization(actor, item.tool).allowed) {
             clarifications.push(clarification);
             await reportIssue(item, { code: 'INPUT_REQUIRED', message: clarification }, true);

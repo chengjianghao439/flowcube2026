@@ -1570,3 +1570,199 @@ test('未指明且候选不能代为选定时，兜底问题说清需要什么�
   assert.doesNotMatch(r.text,/该商品|7777/);
   assert.equal(r.client.writes.length,0);
 });
+
+test('输入指定的档案未命中时，不能沿用默认档案，也不能将已有结果当成替代对象', async () => {
+  for (const warehouseId of [1, undefined]) {
+    const client = fixture();
+    const original = client.get;
+    let stockRequests = 0;
+    client.get = async path => {
+      if (path.startsWith('/api/warehouses/') && path.includes('keyword=')) return [];
+      return original(path);
+    };
+    client.stockFacts = async () => {
+      stockRequests++;
+      return {productId:984, productName:product.name, unit:product.unit, warehouseIds:[1], available:48};
+    };
+    const c = scenario({client, model:(_,n) => {
+      if (n === 1) return step(['master.list',{resource:'warehouses'}],productRead);
+      if (n === 2) return step(['master.list',{resource:'warehouses',keyword:'松林'}]);
+      if (n === 3) return step(['inventory.inspect',{action:'product_stock',productId:984,warehouseId}]);
+      return {content:'合成标准件售价90元。现货可用48件。'};
+    }});
+    const result = await c.ask('帮我按松林二库核对合成标准件。');
+    assert.equal(stockRequests,0);
+    assert.match(c.stream(),/指定的仓库/);
+    assert.doesNotMatch(c.stream(),/48|合成一仓|90/);
+    assert.equal(result.message.content,c.stream());
+    assert.equal(result.message.metadata.quality.outcome,'clarification');
+    assert.ok(result.traces.some(t=>t.toolName==='inventory.inspect' && t.status==='error' && !t.cached));
+    const reply = c.requests.at(-1).messages.findLast(m => m.role === 'tool');
+    assert.equal(JSON.parse(reply.content).code,'INPUT_REQUIRED');
+    assert.equal(client.writes.length,0);
+  }
+});
+
+test('明确指定的对象查无结果时，不得通过臆测主键预检，重新找到确切对象后可以恢复', async () => {
+  for (const found of [false,true]) {
+    const client = fixture();
+    const original = client.get;
+    let preflight = 0;
+    client.get = async path => {
+      if (path.startsWith('/api/customers/?')) {
+        const keyword = new URL(path,'https://test.invalid').searchParams.get('keyword');
+        return {list:keyword === '合成甲' ? [{id:18,name:'合成甲'}] : []};
+      }
+      if (path === '/api/customers/18') preflight++;
+      return original(path);
+    };
+    const c = scenario({client,model:(_,n) => {
+      if(n===1)return step(['master.list',{resource:'customers',keyword:'合成甲店'}]);
+      if(n===2 && found)return step(['master.list',{resource:'customers',keyword:'合成甲'}]);
+      if(n===(found?3:2))return step(['sale.create_draft',{customerId:18,warehouseId:1,items:[{productId:984,qty:1}]}]);
+      return {content:'还需要确认。'};
+    }});
+    const r=await c.ask('合成甲店的客户是合成甲，建一张合成标准件1件的草稿');
+    assert.equal(Boolean(r.proposal),found);
+    if (!found) {
+      assert.equal(preflight,0);
+      assert.match(c.stream(),/客户/);
+    }
+    assert.equal(client.writes.length,0);
+  }
+});
+
+test('只将当前账号待办查询的原始步骤标为我的待审批队列，不把单据详情或其他来源冒充待办',()=>{
+  for (const [name,action,pending] of [['approvals.query','pending',true],['approvals.query','biz_status',false],['external.read','pending',false]]) {
+    const p=readEvidence('核对当前任务');
+    const data={action,data:{list:[{no:'AC-2981',bizType:'inventory_disposal',bizId:72,currentStep:3}]}};
+    p.add(name,data,{action},'k',1);
+    const m={role:'tool',tool_call_id:'k',content:JSON.stringify({ok:true,data})};
+    p.annotate([m]);
+    const show=Object.keys(JSON.parse(m.content)._report);
+    const v=p.assess(p.parse(JSON.stringify({show})).text,{verifyGoal:true});
+    assert.equal(v.issue,undefined);
+    assert.match(v.output,/AC-2981.*第 3 步/);
+    assert.equal(v.output.includes('我的待审批队列'),pending);
+  }
+});
+
+test('同批依赖先核实对象，缺失时不读取替代范围或展示它的卡片，保留独立通过核对的明细', async () => {
+  for (const found of [false,true]) {
+    const client = fixture();
+    const original = client.get;
+    let calls = 0, ready = false;
+    client.get = async path => {
+      if (path.startsWith('/api/warehouses/')) {
+        await new Promise(resolve => setImmediate(resolve));
+        ready = true;
+        return found ? [{id:1,name:'柏木库'}] : [];
+      }
+      return original(path);
+    };
+    client.stockFacts = async () => {
+      calls++;
+      assert.equal(ready,true);
+      const amounts = {available:48,onHand:48,expectedQty:0,reservedQty:0,atp:48,pickableQty:48};
+      return {productId:984,productName:product.name,unit:'件',warehouseIds:[1],...amounts,
+        asOf:new Date().toISOString(),warehouses:[{warehouseId:1,warehouseName:'柏木库',...amounts}]};
+    };
+    const c = scenario({client,model:({messages},n) => {
+      if(n===1)return step(['inventory.inspect',{action:'product_stock',productId:984,warehouseId:1}],
+        customerRead,['master.list',{resource:'warehouses',keyword:'柏木库'}]);
+      const show=messages.filter(m=>m.role==='tool').flatMap(m=>{
+        const t=JSON.parse(m.content);
+        return Object.entries(t._report || {}).filter(([,label])=>/应收|未结|现货/u.test(label)).map(([ref])=>ref);
+      });
+      return {content:JSON.stringify({show,note:'可以直接改用别的档案。'})};
+    }});
+    const result = await c.ask('请核对柏木库现货，另查两家客户的欠款。');
+    assert.equal(calls,found?1:0);
+    assert.match(c.stream(),/160 元/);
+    assert.match(c.stream(),/260 元/);
+    assert.equal(c.stream(),result.message.content);
+    if (found) assert.match(c.stream(),/48 件/);
+    else {
+      assert.match(c.stream(),/指定的仓库/);
+      assert.doesNotMatch(c.stream(),/48|改用/);
+      assert.doesNotMatch(JSON.stringify(c.frames.filter(f=>f.event==='ui_block')),/柏木库|available/);
+    }
+  }
+});
+
+test('无流程步数的单据待办也可按原编号核对，不带出金额或将非队列记录冒充待办', () => {
+  for (const [action,same,ok] of [['pending',true,true],['biz_status',true,false],['pending',false,false]]) {
+    const p = readEvidence('核对我的待审批');
+    const data = {action,data:{list:[{bizType:'expense_claim',bizId:9,no:'BX-879',currentStep:null,amount:459}]}};
+    p.add('approvals.query',data,{action},'q',1);
+    const visible = structuredClone(data);
+    if (!same) visible.data.list[0].bizId = 10;
+    const m={role:'tool',tool_call_id:'q',content:JSON.stringify({ok:true,data:visible})};
+    p.annotate([m]);
+    const show=Object.entries(JSON.parse(m.content)._report || {}).filter(([,label])=>label.includes('待审批队列')).map(([key])=>key);
+    assert.equal(show.length,ok?1:0);
+    if (ok) {
+      const v=p.assess(p.parse(JSON.stringify({show})).text,{verifyGoal:true});
+      assert.equal(v.issue,undefined);
+      assert.match(v.output,/BX-879.*我的待审批队列/);
+      assert.doesNotMatch(v.output,/459|步骤|已审批/);
+    }
+  }
+});
+
+test('多个同类目标中只有部分命中时，不能用已命中的结果消除其他目标的缺口',async()=>{
+  const client=fixture();
+  const original=client.get;
+  client.get=async path=>{
+    if (path.startsWith('/api/warehouses/')) {
+      const q = new URL(path,'https://test.invalid').searchParams.get('keyword');
+      return q === '合成一仓' ? [{id:1,name:q}] : [];
+    }
+    return original(path);
+  };
+  const r=await answer([step(
+    ['master.list',{resource:'warehouses',keyword:'合成一仓'}],
+    ['master.list',{resource:'warehouses',keyword:'别处二库'}])],
+    '已经全部查到。',{client,question:'帮我核对合成一仓和别处二库。'});
+  assert.match(r.text,/未能确认指定的仓库/);
+  assert.doesNotMatch(r.text,/全部查到/);
+});
+
+test('等待上游档案时发生撤权，不能再分派依赖角色或向模型交回结果',async()=>{
+  let current=staff, stockReads=0;
+  const client=fixture();
+  const get=client.get;
+  client.get=async path=>{
+    const response=await get(path);
+    if (path.startsWith('/api/warehouses/')) current={...staff,warehouseIds:[2]};
+    return response;
+  };
+  client.stockFacts=async()=>{stockReads++;throw new Error('不应再访问明细');};
+  const c=scenario({client,refreshActor:async()=>current,model:()=>step(
+    ['master.list',{resource:'warehouses',keyword:'合成一仓'}],
+    ['inventory.inspect',{action:'product_stock',productId:984,warehouseId:1}])});
+  await assert.rejects(c.ask('核实合成一仓实存'),{code:'PERMISSION_DENIED'});
+  assert.equal(stockReads,0);
+  assert.equal(c.requests.length,1);
+  assert.ok(!c.frames.some(f=>f.event==='tool_start'&&f.data.toolName==='inventory.inspect'));
+  assert.doesNotMatch(JSON.stringify(c.frames),/ui_block|"done"/);
+});
+
+test('同轮读取后撤销授权时，确认卡也不得进入预检',async()=>{
+  let current=staff, preflights=0;
+  const client=fixture();
+  const get=client.get;
+  client.get=async path=>{
+    if (path==='/api/customers/18') preflights++;
+    const data=await get(path);
+    if (path.startsWith('/api/warehouses/')) current={...staff,permissions:['assistant.use']};
+    return data;
+  };
+  const c=scenario({client,refreshActor:async()=>current,model:()=>step(
+    ['master.list',{resource:'warehouses',keyword:'合成一仓'}],
+    ['sale.create_draft',{customerId:18,warehouseId:1,items:[{productId:984,qty:1}]}])});
+  await assert.rejects(c.ask('用合成一仓建草稿'),{code:'PERMISSION_DENIED'});
+  assert.equal(preflights,0);
+  assert.equal(client.writes.length,0);
+  assert.doesNotMatch(JSON.stringify(c.frames),/proposal|ui_block|"done"/);
+});

@@ -68,14 +68,24 @@ export function documentState(data, args) {
   return { number, status:row.statusName, identity:JSON.stringify([args.docType,args.id,row.status,row.statusName]) };
 }
 
-export function displayField(f, data) {
+// 待办可由流程任务或单据直接产生。只有来自当前账号队列的同一条记录能证明归属。
+export function queuedDocument(row) {
+  const number = docNo({documentNo:row?.no});
+  if (!number || !Number.isSafeInteger(row.bizId) || row.bizId <= 0 ||
+      typeof row.bizType !== 'string' || !/^[a-z_]{1,48}$/u.test(row.bizType)) return;
+  return { number, identity: JSON.stringify([row.bizType,row.bizId,number,row.taskId,row.currentStep]) };
+}
+
+export function displayField(f, data, inQueue = false) {
   if (f.kind === 'step') {
     if (!Number.isSafeInteger(f.value) || f.value <= 0 || !f.complete) return null;
     const row = f.path.slice(0,-1).reduce((v, k) => v?.[k], data);
     const id = safeName(row?.orderNo || row?.documentNo || row?.no || row?.taskNo);
     if (!/^(?=.*[a-z])(?=.*\d)[a-z0-9._/-]+$/iu.test(id)) return null;
-    const detail = '当前在第 [[' + f.ref + ']] 步';
-    return { key:'当前步骤', names:[id], detail, line:id + '，' + detail + '。' };
+    const pending = inQueue && f.path.length === 4 && f.path[0] === 'data' &&
+      f.path[1] === 'list' && f.path[3] === 'currentStep' && id === row.no;
+    const detail = '当前在第 [[' + f.ref + ']] 步' + (pending ? '（我的待审批队列）' : '');
+    return { key:pending ? '我的待审批队列·当前步骤' : '当前步骤', names:[id], detail, line:id + '，' + detail + '。' };
   }
   const title = label(f);
   if (!title || !f.unit || (f.inputs && !summary[f.operation])) return null;

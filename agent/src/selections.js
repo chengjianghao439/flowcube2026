@@ -23,7 +23,7 @@ export function selectionLedger(input) {
   const original = String(input || '').replace(/<untrusted_data\b[^>]*>[\s\S]*?(?:<\/untrusted_data\s*>|$)/giu, '')
     .normalize('NFKC').toLowerCase();
   const text = normalize(original);
-  const seen = new Map(), missing = new Set();
+  const seen = new Map(), missing = new Map();
   let soleWarehouse, filteredWarehouse = false;
   function remember(resource, row, query, complete) {
     if (!resources.has(resource) || !Number.isSafeInteger(row?.id) || row.id <= 0) return;
@@ -40,13 +40,41 @@ export function selectionLedger(input) {
       unit: row.unit ?? last?.unit, decimal: row.allowDecimalQty ?? last?.decimal,
     });
   }
+  function lookupTarget(tool, args) {
+    if (!mentions(text,normalize(args?.keyword))) return;
+    const target = tool === 'master.list' ? args?.resource :
+      tool === 'erp.search' ? searchTypes.get(args?.type) : undefined;
+    if (resources.has(target)) return target;
+  }
+  function depends(resource, args, properties) {
+    const [key] = resources.get(resource);
+    if (args?.[key] != null || properties?.[key] ||
+        (Array.isArray(args?.items) && args.items.some(row => row?.[key] != null))) return true;
+    if (args?.partyType) return searchTypes.get(args.partyType) === resource;
+    return Boolean((properties?.partyId || args?.partyId != null) && ['customers','suppliers'].includes(resource));
+  }
+  // 仅给依赖同批定向查找的读取排序。模型选择工具，不相关的角色仍并发执行。
+  function batches(calls) {
+    const lookups = new Set(calls.map(c => lookupTarget(c.toolName,c.parsed.value)).filter(Boolean));
+    if (!lookups.size) return [calls];
+    const ready = [], dependent = [];
+    for (const c of calls) {
+      const wait = c.tool?.riskTier === 'R0' && !lookupTarget(c.toolName,c.parsed.value) &&
+        [...lookups].some(resource => depends(resource,c.parsed.value,c.properties));
+      (wait ? dependent : ready).push(c);
+    }
+    return dependent.length ? [ready,dependent] : [ready];
+  }
   function observe(tool, payload, args) {
     if (tool !== 'master.list' && tool !== 'erp.search') return;
     const data = payload?.data ?? payload;
     const rows = data?.list ?? data?.hits ?? data;
     if (!Array.isArray(rows)) return;
-    const target = tool === 'master.list' ? args?.resource : searchTypes.get(args?.type);
-    if (resources.has(target) && !rows.length && mentions(text,normalize(args?.keyword))) missing.add(target);
+    const target = lookupTarget(tool,args);
+    if (target && !rows.length) {
+      if (!missing.has(target)) missing.set(target,new Set());
+      missing.get(target).add(normalize(args.keyword));
+    }
     const complete = resultCoverage(data,args).complete;
     const unique = rows.length === 1 && complete;
     const query = unique ? normalize(args?.keyword) : '';
@@ -90,7 +118,9 @@ export function selectionLedger(input) {
     const message = checkQuantity({unit:product.detailUnit,decimal:product.allowDecimalQty,tokens},proposed);
     if (message) throw Object.assign(new Error(message), {code:'INPUT_REQUIRED', status:400});
   }
-  function check(args) {
+  function check(args, properties) {
+    const unresolved = missingSelection(args, properties);
+    if (unresolved) return unresolved;
     const rows = [args, ...(Array.isArray(args?.items) ? args.items : [])];
     for (const [resource, options] of seen) {
       const [key, label] = resources.get(resource);
@@ -106,15 +136,22 @@ export function selectionLedger(input) {
       }
     }
   }
-  function clarify() {
-    const issue = quantityIssue();
-    if (issue) return issue;
-    for (const resource of missing) {
+  // 按工具的参数契约确认是否依赖未找到的档案。可继续查找档案或执行无关读取，
+  // 不得借用默认值、猜测主键，或省略筛选参数后把全量当成指定范围。
+  function missingSelection(args, properties) {
+    for (const [resource,queries] of missing) {
+      const [, label] = resources.get(resource);
+      if (args && !depends(resource,args,properties)) continue;
       const options = seen.get(resource);
-      if (options && [...options.keys()].some(id => chosen(options, id))) continue;
-      const label = resources.get(resource)[1];
+      // 后续命中必须能关联原查询。一个对象可见不代表同类的其余对象也已核实。
+      const selected = options && [...options].filter(([id]) => chosen(options,id));
+      if (selected?.length && [...queries].every(q => selected.some(([,row]) =>
+        row.tokens.some(token => mentions(token,q) || mentions(q,token))))) continue;
       return '在可见范围内未能确认指定的' + label + '。请核对' + label + '名称或编号。';
     }
+  }
+  function clarify() {
+    return quantityIssue() || missingSelection();
   }
   function unresolvedChoice(about) {
     // 在最终答复被拒且没有更精确提示时，针对已查到但尚未选定的范围提问，不推断范围之外的对象。
@@ -131,5 +168,5 @@ export function selectionLedger(input) {
     const label = resources.get(resource)[1];
     return text.includes(label) || (label.length >= 4 && text.includes(label.slice(-2)));
   }
-  return { observe, check, clarify, quantityIssue, unresolvedChoice, asksToChoose, verifyQuantity };
+  return { observe, batches, check, clarify, missingSelection, quantityIssue, unresolvedChoice, asksToChoose, verifyQuantity };
 }
