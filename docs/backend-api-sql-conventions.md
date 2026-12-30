@@ -114,6 +114,8 @@
 
 ## 盘点作业回执
 
+盘点的单据、明细、库位和盘盈记录路径编号在登录、权限与端别检查后使用 `validatePositiveIntParam` 校验，要求十进制安全正整数。错误编号返回 `400 INVALID_ID`，不能因数字转换而读写另一资源。已停用的 ERP 手填入口仍按旧约定返回 410。运行 `npm run dev:test-db -- smoke:inventory-pda-boundary` 检查详情、草稿、审批、落账和扫码等路径，保留 PDA 会话与 ERP 限制。
+
 电脑用 `POST /api/stockcheck` 下发任务，草稿可移除明细、确认下发或通过 `POST /:id/cancel-draft` 取消。下发后只读。手填 `PUT /:id/items` 保留 410，不提供业务层手填函数。取消已下发的任务使用 PDA 专用的 `POST /:id/cancel`，不能复用草稿入口。草稿和已下发任务的取消请求分开记录回执。
 
 `POST /:id/items/:itemId/refresh` 在本仓 PDA 提交 `expectedFormalVersion` 和 `X-Request-Key`，保留该商品的重盘回执。审批与驳回分别用 `approve-diff`、`reject-diff`，校验 `stockcheck.approve`、PDA 会话、当前作业仓和 `scan-items` 中的 `reviewVersion`。客户端提交 `expectedReviewVersion`，旧结果返回 409 `STOCKCHECK_REVIEW_CHANGED`。重复提交原请求仅返回原回执，不能影响下一轮审批。

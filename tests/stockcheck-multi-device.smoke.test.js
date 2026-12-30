@@ -187,6 +187,42 @@ test('盘点同仓双人双机会话、冲突回执、串位、零盘、落账�
   const scan = (who, scans, expectedFormalVersion, key) => post(who, itemPath, { scans, expectedFormalVersion }, key)
   const at = (who, loc, expectedFormalVersion, row, key) =>
     post(who, '/locations/' + loc + '/scan', { scans: [row], expectedFormalVersion }, key)
+  await t.test('盘点单、明细、库位和盘盈编号必须是安全正整数，鉴权和端别优先', async () => {
+    const malformed = path + 'e0'
+    const erp = { token }
+    const cases = [
+      ['get', malformed, erp],
+      ['get', '/api/stockcheck/0' + checkId + '/scan-items', first],
+      ['get', path + '.0', supervisor],
+      ['get', '/api/stockcheck/9007199254740993', erp],
+      ['post', '/api/stockcheck/0/confirm', erp],
+      ['delete', path + '/items/0', erp],
+      ['delete', '/api/stockcheck/-1/items/' + item.id, erp],
+      ['post', '/api/stockcheck/0/cancel-draft', erp],
+      ...['request-approval', 'approve-diff', 'reject-diff', 'submit', 'cancel'].map(name =>
+        ['post', '/api/stockcheck/0/' + name, supervisor]),
+      ...['scan', 'refresh', 'surplus'].flatMap(name => [
+        ['post', path + '/items/' + item.id + 'e0/' + name, supervisor],
+        ['post', '/api/stockcheck/0/items/' + item.id + '/' + name, supervisor],
+      ]),
+      ['post', path + '/surplus/01/confirm-barcode', supervisor],
+      ['post', '/api/stockcheck/0/surplus/1/confirm-barcode', supervisor],
+      ['post', path + '/locations/' + location.id + '.0/scan', supervisor],
+      ['post', '/api/stockcheck/0/locations/' + location.id + '/scan', supervisor],
+    ]
+    const unexpected = []
+    for (const [method, endpoint, who] of cases) {
+      const response = await http[method](endpoint, { ...who, ...(method === 'post' ? { json: {} } : {}) })
+      if (response.status !== 400 || response.data?.code !== 'INVALID_ID') {
+        unexpected.push([method, endpoint, response.status, response.data?.code])
+      }
+    }
+    denied(await http.post(malformed + '/cancel-draft', { ...supervisor, json: {} }), 'ERP_ONLY_ACTION', '现场不得取消未下发草稿')
+    denied(await http.post(malformed + '/approve-diff', { ...erp, json: {} }), 'PDA_ONLY', '电脑不得操作现场盘点')
+    assert.deepEqual(await read(first), initial)
+    assert.deepEqual(unexpected, [])
+  })
+
   await t.test('同仓读到相同初始版本，空范围与异仓受限，锁定容器排除在可盘账面外', async () => {
     assert.deepEqual(await read(second), initial)
     assert.equal(item.formalVersion, 'empty')
