@@ -454,19 +454,15 @@ async function executeByPda(id, { scans, operator, requestKey, scopeWarehouseIds
           id, Number(item.id), d.containerId, d.barcode, d.taken, d.remainingAfter,
           deviceId ?? null, operator?.userId ?? null, operator?.realName ?? null,
         ])
-        if (Number(d.remainingAfter) > 0) {
-          reprintTargets.set(d.containerId, {
-            containerId: d.containerId,
-            barcode: d.barcode,
-            containerType: d.containerType,
-            qty: d.remainingAfter,
-            productName: item.product_name,
-            requestPurpose: 'reprint',
-            jobUniqueKey: `stock_outbound_${id}_${item.id}_${d.containerId}_${d.remainingAfter}`,
-          })
-        } else {
-          reprintTargets.delete(d.containerId)
-        }
+        reprintTargets.set(d.containerId, {
+          containerId: d.containerId,
+          barcode: d.barcode,
+          containerType: d.containerType,
+          qty: d.remainingAfter,
+          productName: item.product_name,
+          requestPurpose: 'reprint',
+          jobUniqueKey: `stock_outbound_${id}_${item.id}_${d.containerId}_${d.remainingAfter}`,
+        })
       }
       await conn.query(
         'UPDATE stock_outbound_order_items SET executed_qty = ? WHERE id = ?',
@@ -510,6 +506,7 @@ async function executeByPda(id, { scans, operator, requestKey, scopeWarehouseIds
         warehouseId: Number(row.warehouse_id),
         createdBy: operator?.userId ?? null,
         containers: [...reprintTargets.values()],
+        retirePriorQuantities: true,
       })
       const createdPrintIds = Array.isArray(printRes?.printJobIds) ? printRes.printJobIds : (Array.isArray(printRes?.jobIds) ? printRes.jobIds : [])
       if (createdPrintIds.length) printJobIds = createdPrintIds

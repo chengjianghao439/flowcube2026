@@ -228,7 +228,7 @@ function inboundStatusClause(status, thresholdMinutes) {
   }
   const nv = `AND ${INBOUND_NON_VOID_SQL}`
   if (status === 'cancelled') {
-    return { sql: `AND t.status = 5 ${nv}`, params: [] }
+    return { sql: `AND (t.status = 5 OR pj.status = ?) ${nv}`, params: [STATUS.CANCELLED] }
   }
   if (status === 'no_job') {
     return { sql: `${nv} AND IFNULL(t.status, 0) <> 5 AND pj.id IS NULL`, params: [] }

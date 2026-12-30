@@ -834,6 +834,28 @@ function isLooseBoxBarcode(barcode) {
   return String(barcode || '').trim().toUpperCase().startsWith('B')
 }
 
+// 调用者已锁定来源容器并修改余量。只处理同仓、同用途、没有领取或回执痕迹的旧任务。
+// 已失败的记录保留失败状态及原因，标为已被替代，避免从历史记录重新投递。
+async function retirePriorQuantityLabels(conn, warehouseId, containers) {
+  const ids = [...new Set(containers.filter(c => Number.isSafeInteger(c?.containerId) && c.containerId > 0
+    && c.barcode && !isLooseBoxBarcode(c.barcode) && Number(c.containerType) !== 2
+    && Number.isFinite(c.qty) && c.qty >= 0).map(c => c.containerId))].sort((a, b) => a - b)
+  if (!ids.length) return
+  await conn.query(
+    `UPDATE print_jobs
+        SET dispatch_reason = ?,
+            error_message = IF(status = ?, error_message, '箱内数量已变化，原标签已取消'),
+            status = IF(status = ?, status, ?)
+      WHERE warehouse_id = ? AND ref_type = 'inventory_container' AND ref_id IN (?)
+        AND job_type = 'container_label' AND status IN (?, ?, ?)
+        AND dispatched_at IS NULL AND claimed_client_id IS NULL AND claimed_credential_hash IS NULL
+        AND ack_token IS NULL AND acknowledged_at IS NULL
+      ORDER BY ref_id, id`,
+    [SUPERSEDED, STATUS.FAILED, STATUS.FAILED, STATUS.CANCELLED, warehouseId, ids,
+      STATUS.PENDING, STATUS.AWAITING_PRINT, STATUS.FAILED],
+  )
+}
+
 /**
  * 统一执行「非散件盒数量变化必须登记新条码」规则（默认落待手动打印态 status=4，由操作员点击打印或在补打中心补打）。
  */
@@ -844,7 +866,9 @@ async function enqueueQtyChangedContainerLabels({
   createdBy = null,
   manualHold = true,
   retainUnassignedJobId = false,
+  retirePriorQuantities = false,
 }) {
+  if (retirePriorQuantities) await retirePriorQuantityLabels(conn, warehouseId, containers)
   const printJobIds = []
   const printJobByContainerId = {}
   let noPrinterCount = 0

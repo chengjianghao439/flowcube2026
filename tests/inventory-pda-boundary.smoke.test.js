@@ -1236,6 +1236,7 @@ async function run() {
       await require('./helpers/outboundFinalLabels')({
         pool, http, token, randomRef, pdaHeaders,
         productId: prodRec.id, warehouseId: warehouse.id, containerId: Number(boxA.id),
+        previousJob: outExec.data.data.printJobIds[0], lastDisposalJob: okDisp.data.data.printJobIds[0], otherWarehouseId: wh2.id,
       })
     }
     log.pass('§9 独立复验修复项全部验证通过')

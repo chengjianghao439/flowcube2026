@@ -119,3 +119,14 @@ test('8. 其他原有打印结果语义保持（任务级派生）', () => {
   // 无打印任务
   assert.equal(deriveInboundPrintJobResult({ ...base, print_status: null }).statusKey, 'no_job')
 })
+
+test('因余量变化取消的打印任务在入库记录、筛选和单条详情中一致，作废状态优先', () => {
+  const row = { container_status: CONTAINER_EMPTY, print_status: 5, inbound_task_status: 1 }
+  assert.equal(deriveInboundPrintJobResult(row).statusKey, 'cancelled')
+  assert.equal(deriveInboundBarcodeStatus(row).statusKey, 'cancelled')
+  assert.equal(deriveInboundBarcodeStatus({ ...row, container_status: CONTAINER_VOID }).statusKey, 'voided')
+  const clause = inboundStatusClause('cancelled', 30)
+  assert.ok(excludesVoid(clause.sql))
+  assert.match(clause.sql, /t\.status\s*=\s*5\s+OR\s+pj\.status\s*=\s*\?/i)
+  assert.deepEqual(clause.params, [5])
+})

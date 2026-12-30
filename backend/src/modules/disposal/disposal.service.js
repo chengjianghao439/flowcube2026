@@ -608,23 +608,22 @@ async function dispose(id, operator, scopeWarehouseIds = null, requestKey = null
           deviceId ?? null, operator?.userId ?? null, operator?.realName ?? null,
         ])
       }
-      if (Array.isArray(beforeAfter.deducted) && beforeAfter.deducted.some((d) => Number(d.remainingAfter) > 0)) {
+      if (beforeAfter.deducted.length) {
         const { enqueueQtyChangedContainerLabels } = require('../print-jobs/print-jobs.service')
         const printRes = await enqueueQtyChangedContainerLabels({
           conn,
           warehouseId: Number(row.warehouse_id),
           createdBy: operator?.userId ?? null,
-          containers: beforeAfter.deducted
-            .filter((d) => Number(d.remainingAfter) > 0)
-            .map((d) => ({
-              containerId: d.containerId,
-              barcode: d.barcode,
-              containerType: d.containerType,
-              qty: d.remainingAfter,
-              productName: product_name,
-              requestPurpose: 'reprint',
-              jobUniqueKey: `disposal_deduct_${id}_${d.containerId}`,
-            })),
+          retirePriorQuantities: true,
+          containers: beforeAfter.deducted.map(d => ({
+            containerId: d.containerId,
+            barcode: d.barcode,
+            containerType: d.containerType,
+            qty: d.remainingAfter,
+            productName: product_name,
+            requestPurpose: 'reprint',
+            jobUniqueKey: `disposal_deduct_${id}_${d.containerId}`,
+          })),
         })
         const createdPrintIds = Array.isArray(printRes?.printJobIds) ? printRes.printJobIds : (Array.isArray(printRes?.jobIds) ? printRes.jobIds : [])
         if (createdPrintIds.length) printJobIds.push(...createdPrintIds)
