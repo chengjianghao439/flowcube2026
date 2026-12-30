@@ -10,12 +10,19 @@ for (const [label, targetSql] of CHECKS) {
     const conn = { query: async (sql, params) => {
       seen.push(sql)
       assert.match(sql, /^SELECT /)
-      assert.deepEqual(params, [7])
-      return [sql === targetSql ? [{ conflict: 1 }] : []]
+      if (sql.includes('FROM product_stock_policies')) {
+        assert.deepEqual(params, [7])
+        return [[]]
+      }
+      const parts = sql.split(/\s+UNION ALL\s+/)
+      const i = parts.indexOf(`SELECT ? AS dependency WHERE EXISTS (${targetSql})`)
+      assert.notEqual(i, -1)
+      assert.deepEqual(params.slice(2 * i, 2 * i + 2), [label, 7])
+      return [[{ dependency: params[2 * i] }]]
     } }
     await assert.rejects(assertCanDisableDecimals(conn, 7), error => error.statusCode === 409
       && error.code === 'PRODUCT_QTY_POLICY_CONFLICT' && error.message.includes(label))
-    assert.equal(seen.length, CHECKS.length + 1)
+    assert.equal(seen.length, 2)
   })
 }
 test('无数量依赖可关闭，价格、金额与已完成历史不作为整数冲突', async () => {

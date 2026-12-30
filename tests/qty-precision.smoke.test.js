@@ -68,3 +68,14 @@ test('迁移255的70个数量列实际为两位，原SQL可重放且不缩减单
     assert.deepEqual(await columns(), before, '已迁移测试库重放不应改变任何列')
   } finally { await conn.end() }
 })
+
+test('MySQL 商品关闭小数在商品排他锁内核对所有未完成业务', async t => {
+  const conn = await mysql.createConnection(validateTestEnvironment())
+  try {
+    await conn.query('SET TRANSACTION ISOLATION LEVEL READ COMMITTED')
+    await conn.beginTransaction()
+    await require('./helpers/quantityPolicySwitch')(t, conn)
+  } finally {
+    try { await conn.rollback() } finally { await conn.end() }
+  }
+})
