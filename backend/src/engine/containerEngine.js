@@ -990,6 +990,7 @@ async function deductFromSpecificContainers(conn, {
   warehouseId,
   allocations,
   respectReserved = true,
+  held = null,
 }) {
   const changed = () => new AppError('扫码实扣与容器或整仓余量不一致，请核对后重试', 409, 'INVENTORY_MOVEMENT_MISMATCH')
   if (!Array.isArray(allocations) || !allocations.length) {
@@ -1015,7 +1016,8 @@ async function deductFromSpecificContainers(conn, {
     ...[...byContainer.values()].map(units => ({ productId, qty: units / 100, label: '单箱扣减数量' })),
   ])
 
-  const held = await lockStockDimension(conn, productId, warehouseId)
+  if (held) assertStockLock(held, conn, productId, warehouseId)
+  else held = await lockStockDimension(conn, productId, warehouseId)
   const before = await readLockedContainerQuantity(conn, productId, warehouseId, held)
   const [[stock]] = await conn.query(
     'SELECT COALESCE(reserved, 0) AS reserved FROM inventory_stock WHERE product_id=? AND warehouse_id=? FOR UPDATE',

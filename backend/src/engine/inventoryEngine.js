@@ -336,6 +336,29 @@ async function writeStockMovementLogs(conn, head, changes) {
     })
   })
   if (balance !== expected) throw movementMismatch()
+  await insertLogRows(conn, rows)
+}
+
+// 一条申请明细一条出库流水。按原明细顺序写入，不能按商品排序后丢失不同单价或供应商。
+async function writeOutboundItemLogs(conn, entries) {
+  const balances = new Map()
+  const rows = entries.map(entry => {
+    const before = movementUnits(entry.beforeQty)
+    const after = movementUnits(entry.afterQty)
+    const units = movementUnits(entry.quantity)
+    const key = `${entry.productId}:${entry.warehouseId}`
+    if (![MOVE_TYPE.MANUAL_OUT, MOVE_TYPE.DISPOSAL].includes(entry.moveType) || entry.type !== 2 ||
+        !units || before - after !== units || (balances.has(key) && balances.get(key) !== before)) {
+      throw movementMismatch()
+    }
+    balances.set(key, after)
+    return inventoryLogValues(entry)
+  })
+  if (!rows.length) throw movementMismatch()
+  await insertLogRows(conn, rows)
+}
+
+async function insertLogRows(conn, rows) {
   for (let offset = 0; offset < rows.length; offset += 500) {
     const batch = rows.slice(offset, offset + 500)
     const [result] = await conn.query(`INSERT INTO inventory_logs ${LOG_COLUMNS} VALUES ?`, [batch])
@@ -343,4 +366,4 @@ async function writeStockMovementLogs(conn, head, changes) {
   }
 }
 
-module.exports = { assertOutboundPhysicalAvailable, moveStock, writeInventoryLog, writeStockMovementLogs, MOVE_TYPE, MOVE_TYPE_LABEL }
+module.exports = { assertOutboundPhysicalAvailable, moveStock, writeInventoryLog, writeStockMovementLogs, writeOutboundItemLogs, movementMismatch, MOVE_TYPE, MOVE_TYPE_LABEL }

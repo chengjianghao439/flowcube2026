@@ -263,3 +263,7 @@ test('非销售出库扫码保护有效销售占用', t => require('./helpers/ou
 test('逐箱实扣先核实再落账且整仓余量守恒', t => require('./helpers/specificContainerDeduction')(t, {
   warehouseId: wh2, prefix,
 }))
+
+test('其他出库两件商品交错多行实扣和整单回滚', t => require('./helpers/outboundMultiLine')(t, {
+  warehouseId: wh2, prefix, operator,
+}))

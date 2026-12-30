@@ -9,8 +9,9 @@ const { normalizePagination } = require('../../utils/pagination')
 const { lockStatusRow, compareAndSetStatus } = require('../../utils/statusTransition')
 const { beginCreationOperationRequest, beginResourceOperationRequest, completeOperationRequest } = require('../../utils/operationRequest')
 const { outboundScanIntent } = require('../warehouse-tasks/outbound-scan-intent')
-const { MOVE_TYPE, writeInventoryLog } = require('../../engine/inventoryEngine')
-const { deductFromSpecificContainers, lockStockDimension, SOURCE_TYPE } = require('../../engine/containerEngine')
+const { MOVE_TYPE, writeOutboundItemLogs, movementMismatch } = require('../../engine/inventoryEngine')
+const { deductOrderLines } = require('./stock-outbound.deduction')
+const { SOURCE_TYPE } = require('../../engine/containerEngine')
 const { prepareApplication } = require('./stock-outbound.application')
 
 const STATUS_NAME = { 1: '草稿', 2: '待出库', 3: '已完成', 4: '已取消' }
@@ -371,31 +372,20 @@ async function executeByPda(id, { scans, operator, requestKey, scopeWarehouseIds
     await assertQtyPrecision(conn, scanPrecisionChecks)
     for (const item of items) {
       const itemScans = scansByItem.get(Number(item.id)) || []
-      const sum = roundQty(itemScans.reduce((acc, s) => acc + s.qty, 0))
+      const sum = itemScans.reduce((acc, s) => acc + Math.round(s.qty * 100), 0) / 100
       const reqQty = roundQty(Number(item.required_qty))
-      if (Math.abs(sum - reqQty) > 1e-6) {
+      if (sum !== reqQty) {
         throw new AppError(`商品「${item.product_name}」扫码数量 ${sum} 与申请量 ${reqQty} 不一致，请核对后再确认`, 400, 'SCAN_QTY_MISMATCH')
       }
     }
 
-    // 统一加锁顺序：按 product_id 升序先锁 inventory_stock 维度
-    const lockProductIds = [...new Set(items.map(it => Number(it.product_id)))].sort((a, b) => a - b)
-    for (const pid of lockProductIds) {
-      await lockStockDimension(conn, pid, Number(row.warehouse_id))
-    }
-
+    const { byItem, productIds: lockProductIds } = await deductOrderLines(conn, Number(row.warehouse_id), items, scansByItem)
+    const logs = []
     const scanInsertRows = []
     // 同一箱可对应多行。实扣按行留痕，标签只用整单扣完后的余量。
     const reprintTargets = new Map()
     for (const item of items) {
-      const itemScans = scansByItem.get(Number(item.id)) || []
-      const { before, after, primaryDeductContainerId, deducted } = await deductFromSpecificContainers(conn, {
-        productId: Number(item.product_id),
-        productName: item.product_name,
-        warehouseId: Number(row.warehouse_id),
-        allocations: itemScans,
-        respectReserved: true,
-      })
+      const { before, after, primaryDeductContainerId, deducted } = byItem.get(Number(item.id))
       for (const d of deducted) {
         scanInsertRows.push([
           id, Number(item.id), d.containerId, d.barcode, d.taken, d.remainingAfter,
@@ -411,11 +401,7 @@ async function executeByPda(id, { scans, operator, requestKey, scopeWarehouseIds
           jobUniqueKey: `stock_outbound_${id}_${item.id}_${d.containerId}_${d.remainingAfter}`,
         })
       }
-      await conn.query(
-        'UPDATE stock_outbound_order_items SET executed_qty = ? WHERE id = ?',
-        [roundQty(Number(item.required_qty)), item.id],
-      )
-      await writeInventoryLog(conn, {
+      logs.push({
         moveType: MOVE_TYPE.MANUAL_OUT,
         type: 2,
         productId: Number(item.product_id),
@@ -437,13 +423,20 @@ async function executeByPda(id, { scans, operator, requestKey, scopeWarehouseIds
       })
     }
 
+    const [updated] = await conn.query(
+      'UPDATE stock_outbound_order_items SET executed_qty = required_qty WHERE order_id = ? AND executed_qty = 0',
+      [id],
+    )
+    if (updated.affectedRows !== items.length) throw movementMismatch()
+    await writeOutboundItemLogs(conn, logs)
     if (scanInsertRows.length) {
-      await conn.query(
+      const [recorded] = await conn.query(
         `INSERT INTO stock_outbound_order_scans
            (order_id, item_id, container_id, barcode, deducted_qty, remaining_after, device_id, scanned_by, scanned_by_name)
          VALUES ?`,
         [scanInsertRows],
       )
+      if (recorded.affectedRows !== scanInsertRows.length) throw movementMismatch()
     }
     let printJobIds = []
     if (reprintTargets.size) {
