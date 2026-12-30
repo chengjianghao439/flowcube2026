@@ -2,6 +2,8 @@
 
 ## 当前验收入口
 
+桌面分档、盘点和多批读取运行 `npm run test:frontend-unit -- src/pages/stockcheck src/pages/management-query-errors.test.tsx src/api/stockcheck.abc.test.ts src/api/client src/api/allRecords`。在独立测试库运行 `npm run dev:test-db -- smoke:stockcheck-cycle-scheduling smoke:inventory-pda-boundary`，验证范围、重算、盘点执行与导出。浏览器大列表另用合成记录检查可见行、取消和截断提示。
+
 退货来源查询和导出使用同一只读快照工具。已有测试事务时，审计测试连接仅在外层为 `REPEATABLE READ` 时将快照映射到保存点，仅接受非锁定查询，失败时回滚到保存点。该适配只用于保留隔离测试的准备数据，真实快照的开启和提交需另用无外层事务的独立库验证。
 
 `npm run test:purchase-return-lock-budget` 的退货账款锁序测试加载真实月结服务和 `exportRows` 工具。未声明的依赖和额外 SQL 仍会让测试失败。导出上限另由月结导出专项验证。

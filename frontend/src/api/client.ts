@@ -192,6 +192,8 @@ declare module 'axios' {
      * `paged`：调用方自己按 page/offset 翻页，要求原样透传 page/pageSize（不取齐）。
      */
     listMode?: 'summary' | 'paged'
+    /** 自动取齐时首批显式申请的条数，续批仍服从服务端实际批大小。 */
+    listBatchSize?: 200 | 500
     skipGlobalError?: boolean
     /** 表单已在原处提示的特定 409 业务码。保留错误返回及其他全局提示。 */
     inlineConflictCode?: string
@@ -593,7 +595,7 @@ export const payloadClient = {
     const [path, query = ''] = url.split('?')
     const queryParams = new URLSearchParams(query)
     const params = config?.params instanceof URLSearchParams ? Object.fromEntries(config.params) : { ...config?.params }
-    const hasBatchParams = 'page' in params || 'pageSize' in params || queryParams.has('page') || queryParams.has('pageSize')
+    const hasBatchParams = config?.listBatchSize != null || 'page' in params || 'pageSize' in params || queryParams.has('page') || queryParams.has('pageSize')
     delete params.page; delete params.pageSize
     queryParams.delete('page'); queryParams.delete('pageSize')
     const encodedQuery = queryParams.toString()
@@ -602,7 +604,7 @@ export const payloadClient = {
       const response = await apiClient.get<T>(requestUrl, {
         ...fixedConfig,
         ...(page > 1 ? { _erpApiFallbackTried: true } : {}),
-        params: { ...params, ...(snapshotId ? { snapshotId } : {}), ...(hasBatchParams || page > 1 ? { page, pageSize: pageSize ?? 200 } : {}) },
+        params: { ...params, ...(snapshotId ? { snapshotId } : {}), ...(hasBatchParams || page > 1 ? { page, pageSize: pageSize ?? config?.listBatchSize ?? 200 } : {}) },
       })
       fixedConfig._apiBaseRevision = response.config._apiBaseRevision
       return unwrapPayload(response)

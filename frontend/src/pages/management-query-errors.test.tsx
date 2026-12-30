@@ -216,7 +216,7 @@ it('分档仓库选项首次失败可重试，选仓后才读取该仓分档', a
   await retry()
   await within(host).findByText('先选择仓库')
   await chooseSelectOption(within(host).getByRole('combobox', { name: '当前仓库' }), '合成验证仓')
-  expect(read.abc).toHaveBeenCalledWith({ warehouseId: 7 })
+  expect(read.abc).toHaveBeenCalledWith({ warehouseId: 7 }, expect.any(AbortSignal))
 })
 
 it.each([
@@ -238,7 +238,16 @@ it.each([
   await retry(panel)
   await vi.waitFor(() => expect(within(panel).queryByText(error)).toBeNull())
   expect(read[source]).toHaveBeenCalledTimes(2)
-  expect(read[source].mock.calls[1]).toEqual(read[source].mock.calls[0])
+  if (source === 'abc') {
+    // 重试使用独立的取消信号，业务参数不变。
+    const [first, second] = read.abc.mock.calls
+    expect(first).toEqual([{ warehouseId: 7 }, expect.any(AbortSignal)])
+    expect(second).toEqual([first[0], expect.any(AbortSignal)])
+    expect(second[1]).not.toBe(first[1])
+    expect(second[1].aborted).toBe(false)
+  } else {
+    expect(read[source].mock.calls[1]).toEqual(read[source].mock.calls[0])
+  }
   for (const other of ['abc', 'rules', 'coverage'] as const) {
     if (other !== source) expect(read[other]).not.toHaveBeenCalled()
   }

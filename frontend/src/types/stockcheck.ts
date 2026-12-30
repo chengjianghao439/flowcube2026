@@ -65,6 +65,7 @@ export interface CreateCheckParams {
   checkType?: 1 | 2; scopeType?: 'abc' | 'zone' | 'manual' | 'location' | null; scopeValue?: string | null; productIds?: number[]; locationIds?: number[]
 }
 export interface AbcClassRow {
+  id?: number
   warehouseId: number; warehouseName: string; productId: number; productCode: string; productName: string
   articleNumber: string | null; spec: string | null; color: string | null
   abcClass: 'A' | 'B' | 'C'; metricType: string; metricValue: number; cumulativePct: number; windowDays: number; computedAt: string

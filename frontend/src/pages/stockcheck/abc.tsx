@@ -3,11 +3,11 @@ import { ReportTable } from '@/components/shared/ReportTable'
 import { ReportMeter } from '@/components/shared/ReportMeter'
 import { QueryErrorState } from '@/components/shared/QueryErrorState'
 import { CHART_TONES } from '@/components/dashboard/chartTheme'
-import { amount } from '@/lib/format'
+import { ABC_TONE, useAbcResults } from './abc.model'
+import { AbcResults } from './components/AbcResults'
 import { ContentTabs } from '@/components/shared/ContentTabs'
 import { useActiveWorkspaceTab } from '@/hooks/useActiveWorkspaceTab'
 import { confirmAction } from '@/lib/confirm'
-import { ProductIdentitySummary } from '@/components/shared/ProductIdentitySummary'
 import { useContext, useState, useEffect, useRef } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import PageHeader from '@/components/shared/PageHeader'
@@ -15,12 +15,10 @@ import DataTable from '@/components/shared/DataTable'
 import { FilterCard } from '@/components/shared/FilterCard'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { SoftStatusLabel } from '@/components/shared/StatusBadge'
 import { EditModeBadge, UnsavedBadge } from '@/components/shared/EditModeBadge'
 import { activeTone } from '@/lib/statusTone'
 import { toast } from '@/lib/toast'
-import { formatDisplayDateTime } from '@/lib/dateTime'
 import { downloadExport } from '@/lib/exportDownload'
 import { useWarehousesActive } from '@/hooks/useWarehouses'
 import { WarehouseSelect } from '@/components/shared/WarehouseSelect'
@@ -29,12 +27,9 @@ import { useGlobalPolicyWriteCapability } from '@/hooks/useGlobalPolicyWriteCapa
 import { useDirtyGuard } from '@/hooks/useDirtyGuard'
 import { PERMISSIONS } from '@/lib/permission-codes'
 import { TabPathContext } from '@/components/layout/TabPathContext'
-import { getAbcListApi, recomputeAbcApi, getCycleRulesApi, saveCycleRulesApi, getCoverageApi } from '@/api/stockcheck'
-import type { AbcClassRow, CycleRule, CoverageRow } from '@/types/stockcheck'
-import type { StatusTone } from '@/lib/statusTone'
+import { getCycleRulesApi, saveCycleRulesApi, getCoverageApi } from '@/api/stockcheck'
+import type { CycleRule, CoverageRow } from '@/types/stockcheck'
 import type { TableColumn } from '@/types'
-
-const ABC_TONE: Record<string, StatusTone> = { A: 'warning', B: 'info', C: 'draft' }
 
 function sameRules(a: CycleRule[], b: CycleRule[]) {
   return a.length === b.length && a.every((r, i) => {
@@ -55,19 +50,16 @@ export default function AbcClassPage() {
   const [warehouseId, setWarehouseId] = useState(0)
   const globalPolicy = useGlobalPolicyWriteCapability(canManage && tab === 'rules' && warehouseId === 0)
   const canEditRules = canManage && (warehouseId > 0 || globalPolicy.allowed)
-  const [metricType, setMetricType] = useState('sold_value')
-  const [windowDays, setWindowDays] = useState(90)
-
-  // ── 商品分档结果 ──
-  const abcQ = useQuery({
-    queryKey: ['abc-classes', warehouseId],
-    queryFn: () => getAbcListApi({ warehouseId }),
-    enabled: active && tab === 'abc' && warehouseId > 0,
-  })
-  const recompute = useMutation({
-    mutationFn: () => recomputeAbcApi({ warehouseId, metricType, windowDays }, { skipGlobalError: true }),
-    onSuccess: (r) => { toast.success(`已重算 ${r!.classified} 个商品的分档`); qc.invalidateQueries({ queryKey: ['abc-classes', warehouseId] }) },
-    onError: () => toast.error('重算失败'),
+  const results = useAbcResults(warehouseId, active && tab === 'abc')
+  const snapshotId = results.query.data?.snapshotId
+  const exportAbc = useMutation({
+    mutationFn: (params: Record<string, string>) => downloadExport('/export/abc', params),
+    onError: (error, submitted) => {
+      toast.error(error.message || '导出失败')
+      if ((error as { code?: string }).code === 'ABC_RESULTS_CHANGED') {
+        void qc.invalidateQueries({ queryKey: ['abc-classes', Number(submitted.warehouseId)] })
+      }
+    },
   })
 
   // ── 分批盘点规则（可编辑草稿）──
@@ -150,15 +142,6 @@ export default function AbcClassPage() {
     },
   ]
 
-  const abcColumns: TableColumn<AbcClassRow>[] = [
-    { key: 'abcClass', title: '类别', width: 130, render: (_, r) => <SoftStatusLabel label={`${r.abcClass} 类`} tone={ABC_TONE[r.abcClass] ?? 'info'} /> },
-    { key: 'productId', title: '商品', width: 248, render: (_, row) => <ProductIdentitySummary product={row} /> },
-    { key: 'metricValue', title: metricType === 'stock_value' ? '库存占用金额' : '出库消耗金额', width: 150, align: 'right', render: (v) => <span className="tabular-nums">{amount(Number(v))}</span> },
-    { key: 'cumulativePct', title: '累计占比', width: 110, align: 'right', render: (v) => <span className="tabular-nums">{(Number(v) * 100).toFixed(2)}%</span> },
-    { key: 'windowDays', title: '统计天数', width: 80, align: 'right', render: (v) => <span className="tabular-nums">{Number(v)} 天</span> },
-    { key: 'computedAt', title: '计算时间', width: 160, render: (v) => <span className="tabular-nums">{formatDisplayDateTime(String(v))}</span> },
-  ]
-
   const warehouseSelect = (
     <WarehouseSelect
       aria-label="当前仓库"
@@ -187,9 +170,10 @@ export default function AbcClassPage() {
           ? (warehouseId > 0 ? '编辑本仓覆盖规则（不填则继承全局默认）。' : '编辑全局默认规则（适用于未单独设置的所有仓库）。')
           : (warehouseId > 0 ? '查看本仓覆盖规则。' : canEditRules ? '查看全局默认规则；点「编辑规则」后可修改。' : '全局默认只读；仅不限仓管理账号可修改。')
           : <>按仓库和金额分档。<InlineHelp label="分档规则">各仓按所选金额从高到低排列，累计占比不超过 80% 为 A，超过 80% 且不超过 95% 为 B，其余为 C。单一商品占比 100% 时归 C 档。</InlineHelp></>}
-        actions={<Button variant="outline" onClick={() => downloadExport('/export/abc', {
-          ...(warehouseId > 0 ? { warehouseId: String(warehouseId) } : {}),
-        }).catch(e => toast.error((e as Error).message))}>导出 Excel</Button>}
+        actions={tab === 'abc' && <Button variant="outline" disabled={!results.canExport || exportAbc.isPending}
+          onClick={() => exportAbc.mutate({
+            warehouseId: String(warehouseId), ...results.filters, ...(snapshotId && { snapshotId }),
+          })}>{exportAbc.isPending ? '导出中…' : '导出 Excel'}</Button>}
       />
 
 
@@ -198,32 +182,11 @@ export default function AbcClassPage() {
         error={warehouses.error} onRetry={() => void warehouses.refetch()} compact
       /></div>}
       <ContentTabs variant="underline" label="商品分档与盘点规则" value={tab} onValueChange={setTab} tabs={[
-        { value: 'abc', label: '商品分档结果', content: <div className="space-y-4">
-          <FilterCard>
-            {warehouseSelect}
-            <Select value={metricType} onValueChange={setMetricType}>
-              <SelectTrigger aria-label="分档统计口径" className="h-9 w-44"><SelectValue /></SelectTrigger>
-              <SelectContent>
-                <SelectItem value="sold_value">按出库消耗金额</SelectItem>
-                <SelectItem value="stock_value">按库存占用金额</SelectItem>
-              </SelectContent>
-            </Select>
-            {metricType === 'sold_value' && (
-              <div className="flex items-center gap-1">
-                <Input aria-label="统计天数" type="number" value={windowDays} onChange={(e) => setWindowDays(Number(e.target.value) || 90)} className="h-9 w-20 text-right tabular-nums" />
-                <span className="text-sm text-muted-foreground">统计天数</span>
-              </div>
-            )}
-            <Button size="sm" disabled={!canManage || warehouseId <= 0 || recompute.isPending} onClick={() => recompute.mutate()}>
-              {recompute.isPending ? '重算中…' : '重算本仓分档'}
-            </Button>
-          </FilterCard>
-          {warehouseId <= 0 && warehouses.isLoading && <p role="status" className="text-sm text-muted-foreground">正在加载仓库选项…</p>}
-          {warehouseId <= 0 && warehouses.data && <p className="text-sm text-muted-foreground">先选择仓库</p>}
-          {warehouseId > 0 && (abcQ.isError
-            ? <div role="alert"><QueryErrorState title="商品分档结果加载失败" error={abcQ.error} onRetry={() => void abcQ.refetch()} compact /></div>
-            : <DataTable columns={abcColumns} data={abcQ.data ?? []} loading={abcQ.isLoading} isFetching={abcQ.isFetching} />)}
-        </div> },
+        { value: 'abc', label: '商品分档结果', content: <AbcResults
+          warehouseId={warehouseId} warehouseName={warehouses.data?.find(w => w.id === warehouseId)?.name}
+          warehouseSelect={warehouseSelect} loading={warehouses.isLoading} failed={warehouses.isError}
+          canManage={canManage} results={results}
+        /> },
         { value: 'rules', label: '分批盘点规则', content: <div className="space-y-4">
           <FilterCard>
             {warehouseSelect}

@@ -121,8 +121,9 @@ export const saveCheckLocationScansApi = (id: number, locationId: number, scans:
 // 分批盘点 ABC / 候选（文档 08）
 export const recomputeAbcApi = (data: { warehouseId: number; metricType?: string; windowDays?: number }, config?: Parameters<typeof client.post>[2]) =>
   client.post<{ warehouseId: number; metricType: string; windowDays: number; classified: number; totalMetric: number }>('/stockcheck/abc/recompute', data, config)
-export const getAbcListApi = (params: { warehouseId?: number; abcClass?: string }) =>
-  client.get<AbcClassRow[]>('/stockcheck/abc', { params })
+type AbcPage = PaginatedData<AbcClassRow> & { snapshotId: string }
+export const getAbcListApi = (params: { warehouseId: number; abcClass?: string; keyword?: string }, signal?: AbortSignal) =>
+  client.get<AbcPage | AbcClassRow[]>('/stockcheck/abc', { params, listBatchSize: 500, signal, skipGlobalError: true })
 export const getCycleCandidatesApi = (params: { warehouseId: number; scopeType?: string; scopeValue?: string }) =>
   client.get<CycleCandidate>('/stockcheck/cycle/candidates', { params })
 export const getCycleRulesApi = (warehouseId?: number) =>
