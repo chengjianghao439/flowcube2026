@@ -1,6 +1,8 @@
 const { effectiveCostSql, effectiveCostSourceSql } = require('../../utils/costBasis')
 const { withReadSnapshot } = require('../../utils/readSnapshot')
 const { readBuckets } = require('./inventory.aging-buckets')
+const { createAgingSnapshots } = require('./inventory.aging-snapshots')
+const snapshots = createAgingSnapshots()
 const AppError = require('../../utils/AppError')
 const { normalizePagination } = require('../../utils/pagination')
 const { pool } = require('../../config/db')
@@ -20,11 +22,23 @@ const VALUE_EXPR = `c.remaining_qty * (${UNIT_COST})`
 const AGE_EXPR = 'DATEDIFF(report_day.today, c.created_at)'
 
 /** 每个商品仓一行。旧分组键兼容不变，实际边界为 0–29、30–59、60–89、90 天起。 */
-async function getInventoryAging({ page = 1, pageSize = 20, keyword = '', warehouseId = null, staleDays = 90, scopeWarehouseIds = null }) {
+async function getInventoryAging(query) {
+  const { page = 1, pageSize = 20, keyword = '', warehouseId = null, staleDays = 90 } = query
   if (![page, pageSize].every(v => Number.isSafeInteger(Number(v)) && Number(v) > 0)) throw new AppError('分页参数无效', 400)
   const pagination = normalizePagination({ page, pageSize })
   if (!Number.isSafeInteger(pagination.offset)) throw new AppError('分页参数无效', 400)
   if (!Number.isSafeInteger(Number(staleDays)) || Number(staleDays) < 1) throw new AppError('滞销天数无效', 400)
+  const filters = { keyword, warehouseId, staleDays: Number(staleDays), scopeWarehouseIds: query.scopeWarehouseIds }
+  if (query.readMode === 'snapshot') {
+    return snapshots.getPage({
+      ...filters, page: pagination.page, pageSize: pagination.pageSize,
+      snapshotId: query.snapshotId, userId: query.userId, device: query.device,
+    }, limit => readReport(filters, { page: 1, pageSize: limit, offset: 0 }))
+  }
+  return readReport(filters, pagination)
+}
+
+function readReport({ keyword, warehouseId, staleDays, scopeWarehouseIds }, pagination) {
   const conds = ['c.status = 1', 'c.remaining_qty > 0', 'c.deleted_at IS NULL', 'p.deleted_at IS NULL']
   const params = []
   if (keyword) { conds.push('(p.code LIKE ? OR p.name LIKE ?)'); params.push(`%${keyword}%`, `%${keyword}%`) }
@@ -41,9 +55,9 @@ async function getInventoryAging({ page = 1, pageSize = 20, keyword = '', wareho
   return withReadSnapshot(pool, async conn => {
     const { buckets, asOfDate } = await readBuckets(conn, `${baseJoin} WHERE ${where}`, whereParams)
     const { list, total } = asOfDate
-      ? await readPage(conn, { baseJoin, where, whereParams, pagination, asOfDate, staleDays: Number(staleDays) })
+      ? await readPage(conn, { baseJoin, where, whereParams, pagination, asOfDate, staleDays })
       : { list: [], total: 0 }
-    return { asOfDate, buckets, list, pagination: { page: pagination.page, pageSize: pagination.pageSize, total }, staleDays: Number(staleDays) }
+    return { asOfDate, buckets, list, pagination: { page: pagination.page, pageSize: pagination.pageSize, total }, staleDays }
   })
 }
 

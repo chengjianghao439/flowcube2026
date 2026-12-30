@@ -72,6 +72,7 @@ module.exports = async function inventoryAgingReads({ insert, mark, own, other, 
   const device = await req('inventory', path + '&pageSize=1', 'GET', undefined, user, undefined, token)
   verify('单仓设备分页和分桶都排除另一仓', [device.data?.pagination.total, compact(device.data?.buckets?.[0])],
     [6, [['箱', 1, 2], ['米', 1, 1.23]]])
+  await require('./inventoryAgingSnapshots')({ changeCost, ids, own, other, path, pool, read, req, token, user, verify })
   for (const q of ['warehouseId=bad', 'warehouseId[]=1', 'warehouseId=1&warehouseId=2', 'keyword=other',
     'staleDays=x', 'staleDays=0', 'staleDays=-1', 'staleDays=1.2', 'staleDays=9e1', 'staleDays[]=1', 'staleDays=90&staleDays=120']) {
     verify('拒绝无效库龄筛选 ' + q, (await read(path + '&' + q)).status, 400)

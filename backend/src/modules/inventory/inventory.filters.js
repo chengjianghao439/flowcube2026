@@ -1,5 +1,6 @@
 'use strict'
 
+const AppError = require('../../utils/AppError')
 const { queryId, queryText } = require('../../utils/warehouseMasterParams')
 const { normalizeDateRange } = require('../../utils/dateRange')
 const { scopeFilter } = require('../../utils/warehouseScope')
@@ -14,7 +15,18 @@ function stockFilters(query) {
 }
 
 function agingFilters(query) {
+  const mode = queryText(query, 'readMode', '读取方式')
+  const id = queryText(query, 'snapshotId', '结果编号')
+  if ((query.readMode !== undefined && mode !== 'snapshot') ||
+    (query.snapshotId !== undefined && (mode !== 'snapshot' || !id.trim()))) {
+    throw new AppError('存放明细读取参数无效', 400, 'INVALID_FILTER')
+  }
   return {
+    ...(mode === 'snapshot' ? {
+      readMode: mode, snapshotId: id || null,
+      page: queryId(query, 'page', '页码') ?? 1,
+      pageSize: queryId(query, 'pageSize', '每页条数') ?? 20,
+    } : {}),
     keyword: queryText(query, 'keyword', '关键词').trim(),
     warehouseId: queryId(query, 'warehouseId', '仓库编号'),
     staleDays: queryId(query, 'staleDays', '滞销天数') ?? 90,

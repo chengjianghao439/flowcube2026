@@ -364,6 +364,7 @@ async function inventoryAging(req, res, next) {
     const result = await aging.getInventoryAging({
       ...require('../../utils/pagination').listPagination(req.query),
       ...require('./inventory.filters').agingFilters(req.query),
+      userId: Number(req.user?.userId), device: req.pda,
       scopeWarehouseIds: effectiveScopeOf(req),
     })
     return successResponse(res, result, '查询成功')
