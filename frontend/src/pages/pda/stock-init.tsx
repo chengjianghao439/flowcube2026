@@ -45,6 +45,7 @@ import { createRequestKey } from '@/lib/requestKey'
 import { qty as formatQty } from '@/lib/format'
 import { roundQuantity } from '@/lib/qtyStep'
 import { formatPdaActionError } from '@/utils/displayFormatters'
+import StockInitSaveReview from './StockInitSaveReview'
 import { confirmedInitScan, initBoxIssue, matchesInitLocation, useInitScanGuard } from './stockInitScan'
 import { stockInitItemProgress, stockInitProgress } from './stockInitProgress'
 
@@ -90,6 +91,7 @@ export default function PdaStockInitPage() {
   }>>([])
   const [missingTarget, setMissingTarget] = useState<StockInitBookContainer | null>(null)
   const [missingReasonInput, setMissingReasonInput] = useState('')
+  const [reviewOpen, setReviewOpen] = useState(false)
   const [confirmZero, setConfirmZero] = useState(false)
   const [zeroReason, setZeroReason] = useState('')
   const [lastPrintJobIds, setLastPrintJobIds] = useState<number[]>([])
@@ -125,6 +127,7 @@ export default function PdaStockInitPage() {
       : null)
 
   const openItem = (item: StockInitItem) => {
+    setReviewOpen(false)
     setReloadReason(null)
     setVerifyKey(null)
     setActiveItem(item)
@@ -187,7 +190,7 @@ export default function PdaStockInitPage() {
   }
 
   const handleItemScan = async (raw: string): Promise<PdaScanOutcome> => {
-    if (!editable || !activeItem || activeItem.batchId !== batch.id || busy || actionRef.current || refreshNotice || !isOnline) return 'ignored'
+    if (!editable || !activeItem || activeItem.batchId !== batch.id || busy || actionRef.current || refreshNotice || !isOnline || confirmZero || reviewOpen || missingTarget) return 'ignored'
     const code = raw.trim().toUpperCase()
     if (!code) return 'rejected'
     const currentItem = () => {
@@ -316,22 +319,18 @@ export default function PdaStockInitPage() {
 
   const toggleConfirmZero = () => {
     setVerifyKey(null)
-    setConfirmZero(prev => {
-      const next = !prev
-      if (next) {
-        setExistingScans([])
-        setMissingScans([])
-        setNewContainers([])
-        setKeptNewScans([])
-      }
-      return next
-    })
+    // 暂停逐箱录入，取消勾选时恢复草稿。确认保存前不改变保留标签集合。
+    setConfirmZero(prev => !prev)
   }
 
-  const handleSaveItemVerify = async () => {
+  const keptIds = new Set(confirmZero ? [] : keptNewScans.map(scan => scan.id))
+  const removedLabels = activeItem?.scans.filter(scan => scan.entryType === 'new_container' && !keptIds.has(scan.id)) ?? []
+  const zeroExplanation = zeroReason.trim() || '现场确认零实盘'
+
+  const handleSaveItemVerify = async (reviewed = false) => {
     if (!editable || !activeItem || activeItem.batchId !== batch.id || busy || actionRef.current || !isOnline || (refreshNotice && !verifyKey)) return
     const parsedExisting: Array<{ containerId: number; qty: number; reverified?: boolean }> = []
-    for (const s of existingScans) {
+    for (const s of confirmZero ? [] : existingScans) {
       const q = parseStrictQty(s.qtyInput, { allowZero: true })
       if (q == null || (!allowDecimal && !Number.isInteger(q))) {
         err(`箱码 ${s.barcode} 的实盘数量${allowDecimal ? '须为非负数且最多两位小数' : '须为非负整数'}`)
@@ -361,6 +360,11 @@ export default function PdaStockInitPage() {
       return
     }
 
+    if (!reviewed && !verifyKey && (confirmZero || removedLabels.length > 0)) {
+      setReviewOpen(true)
+      return
+    }
+    setReviewOpen(false)
     const requestKey = verifyKey ?? createRequestKey(`stock_init_verify.${batch.id}.${activeItem.id}`)
     actionRef.current = true
     setVerifyKey(requestKey)
@@ -372,11 +376,11 @@ export default function PdaStockInitPage() {
         {
           expectedFormalVersion: activeItem.formalVersion,
           existingScans: parsedExisting,
-          missingScans: missingScans.map(m => ({ containerId: m.containerId, reason: m.reason, reverified: Boolean(m.reverified) })),
-          newContainers: newContainers.map(n => ({ locationId: n.locationId, qty: n.qty })),
-          keepScanIds: keptNewScans.map(s => s.id),
+          missingScans: confirmZero ? [] : missingScans.map(m => ({ containerId: m.containerId, reason: m.reason, reverified: Boolean(m.reverified) })),
+          newContainers: confirmZero ? [] : newContainers.map(n => ({ locationId: n.locationId, qty: n.qty })),
+          keepScanIds: [...keptIds],
           confirmZero,
-          zeroReason: confirmZero ? (zeroReason.trim() || '现场确认零实盘') : null,
+          zeroReason: confirmZero ? zeroExplanation : null,
         },
         requestKey,
       )
@@ -444,7 +448,7 @@ export default function PdaStockInitPage() {
     const persistedPrintIds = keptNewScans
       .map(s => s.printJobId)
       .filter((id): id is number => id != null && id > 0)
-    const allPrintJobIds = [...new Set([...lastPrintJobIds, ...persistedPrintIds])]
+    const allPrintJobIds = removedLabels.length ? persistedPrintIds : [...new Set([...lastPrintJobIds, ...persistedPrintIds])]
     const unconfirmedNew = keptNewScans.filter(s => !s.labelConfirmedAt)
     const bookList = activeItem.bookContainers ?? []
     const existingById = new Map(existingScans.map(s => [s.containerId, s]))
@@ -501,7 +505,7 @@ export default function PdaStockInitPage() {
             )}
           </div>
 
-          {!batch.warehouseDeleted && !refreshNotice && allPrintJobIds.length > 0 && (
+          {!batch.warehouseDeleted && !refreshNotice && !confirmZero && allPrintJobIds.length > 0 && (
             <PdaManualPrintButton jobIds={allPrintJobIds} label="打印新建期初条码标签" />
           )}
 
@@ -539,7 +543,7 @@ export default function PdaStockInitPage() {
                             <p className="mt-0.5 text-[11px] text-warning-ink tabular-nums">
                               上次参考：原账面 {formatQty(driftedBox.expectedQty)}
                               {prevScan ? (prevScan.entryType === 'missing' ? ` · 上次登记缺失（${prevScan.missingReason || '缺失'}）` : ` · 上次实盘 ${formatQty(prevScan.qty)}`) : ''}
-                              {editable ? ' → 现已变动，请重新扫码或登记缺失' : ' → 已变动'}
+                              {editable && !refreshNotice && !confirmZero ? ' → 现已变动，请重新扫码或登记缺失' : ' → 已变动'}
                             </p>
                           )}
                         </div>
@@ -571,7 +575,7 @@ export default function PdaStockInitPage() {
                           )}
                         </div>
                       </div>
-                      {scannedBox && editable && (
+                      {!confirmZero && scannedBox && editable && (
                         <div className="flex items-center justify-between gap-2 pl-1">
                           <span className="text-muted-foreground">实盘数量</span>
                           <div className="flex items-center gap-1.5">
@@ -604,7 +608,7 @@ export default function PdaStockInitPage() {
                           </div>
                         </div>
                       )}
-                      {missingBox && (
+                      {!confirmZero && missingBox && (
                         <div className="space-y-1.5">
                           <div className="flex items-center justify-between gap-2 rounded-lg bg-destructive/10 px-2.5 py-1.5 text-destructive-ink">
                             <span className="[overflow-wrap:anywhere] whitespace-normal">缺失原因：{missingBox.reason}</span>
@@ -632,7 +636,7 @@ export default function PdaStockInitPage() {
             </PdaSection>
           )}
 
-          {keptNewScans.length > 0 && (
+          {!confirmZero && keptNewScans.length > 0 && (
             <PdaSection title={`已建期初条码（${keptNewScans.length}${unconfirmedNew.length > 0 ? `，待复扫 ${unconfirmedNew.length}` : ''}）`}>
               <ul className="divide-y divide-border/60 p-3 space-y-2 text-xs">
                 {keptNewScans.map(s => (
@@ -671,7 +675,30 @@ export default function PdaStockInitPage() {
             </PdaSection>
           )}
 
-          {editable && (
+          {editable && !confirmZero && removedLabels.length > 0 && (
+            <PdaSection title={`待作废条码（${removedLabels.length}）`}>
+              <ul className="divide-y divide-border px-3 text-xs">
+                {removedLabels.map(scan => (
+                  <li key={scan.id} className="flex items-center justify-between gap-2 py-1.5">
+                    <span className="break-all font-mono text-destructive-ink">{scan.barcode}</span>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      className="h-11 shrink-0"
+                      aria-label={`恢复条码 ${scan.barcode}`}
+                      onClick={() => {
+                        setVerifyKey(null)
+                        setKeptNewScans(prev => prev.some(s => s.id === scan.id) ? prev : [...prev, scan])
+                      }}
+                    >恢复</Button>
+                  </li>
+                ))}
+              </ul>
+            </PdaSection>
+          )}
+
+          {editable && !confirmZero && (
             <PdaSection title="新增期初建标（先扫库位码再填数量）">
               <div className="p-3 space-y-2.5 text-xs">
                 <p className="flex items-center gap-1 text-muted-foreground">
@@ -729,12 +756,18 @@ export default function PdaStockInitPage() {
                 <span className="space-y-0.5">
                   <strong className="block text-foreground">确认本商品实物为零（零实盘）</strong>
                   <span className="block text-muted-foreground">
-                    仅当仓库现场确认该商品一件实物都没有时勾选；提交后仍须 ERP 确认审批才会生效。
+                    {confirmZero
+                      ? '取消勾选可恢复逐箱草稿。保存后仍须 ERP 审批并由 PDA 落账。'
+                      : '仅在现场确认没有该商品时勾选。'}
                   </span>
                 </span>
               </label>
+              {confirmZero && removedLabels.length > 0 && (
+                <p className="text-destructive-ink">保存将作废本商品的 {removedLabels.length} 个期初条码。</p>
+              )}
               {confirmZero && bookList.length > 0 && (
                 <Input
+                  maxLength={300}
                   value={zeroReason}
                   onChange={e => { setVerifyKey(null); setZeroReason(e.target.value) }}
                   placeholder="请输入整商品零实盘/盘亏原因（必填）"
@@ -764,16 +797,30 @@ export default function PdaStockInitPage() {
                       ? '请扫码/建标或勾选零实盘后保存'
                       : '保存本商品逐箱核实'}
             </Button>
-            <PdaScanner
-              onScan={handleItemScan}
-              placeholder="扫已有箱码 / 扫库位码建标 / 复扫新条码"
-              busy={busy}
-              disabled={busy || !isOnline || Boolean(refreshNotice)}
-            />
+            {!confirmZero && (
+              <PdaScanner
+                onScan={handleItemScan}
+                placeholder="扫已有箱码 / 扫库位码建标 / 复扫新条码"
+                busy={busy}
+                disabled={busy || !isOnline || Boolean(refreshNotice) || reviewOpen || !!missingTarget}
+              />
+            )}
           </PdaBottomBar>
         )}
 
-        {editable && missingTarget && (
+        {editable && reviewOpen && !refreshNotice && isOnline && (
+          <StockInitSaveReview
+            batchNo={batch.batchNo}
+            item={activeItem}
+            zero={confirmZero}
+            reason={zeroExplanation}
+            labels={removedLabels}
+            onCancel={() => setReviewOpen(false)}
+            onConfirm={() => { void handleSaveItemVerify(true) }}
+          />
+        )}
+
+        {editable && missingTarget && !refreshNotice && (
           <PdaDialog
             title={`登记条码 ${missingTarget.barcode} 缺失`}
             description={`账面余量 ${formatQty(missingTarget.remainingQty)} ${activeItem.unit}。登记缺失后将按 0 实盘提报 ERP 确认审批，不会未经审批直接核销。`}
@@ -786,6 +833,7 @@ export default function PdaStockInitPage() {
             }
           >
             <Input
+              maxLength={300}
               value={missingReasonInput}
               onChange={e => setMissingReasonInput(e.target.value)}
               placeholder="请输入缺失/盘亏原因（必填，如货架核实无此箱）"

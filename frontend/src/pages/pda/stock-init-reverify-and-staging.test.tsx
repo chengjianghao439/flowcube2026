@@ -555,3 +555,134 @@ test('连续点击保存核实结果只发出一次操作', async () => {
   await act(async () => { save.click(); save.click() })
   expect(mocks.verifyApi).toHaveBeenCalledTimes(1)
 })
+
+async function toggleZeroDraft() {
+  await act(async () => { host.querySelector<HTMLInputElement>('input[type=checkbox]')!.click() })
+}
+
+async function fillZeroReason() {
+  const input = host.querySelector<HTMLInputElement>('input[placeholder*="零实盘"]')!
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, '整架复查无实物')
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+}
+
+function reviewAction(name: string) {
+  return [...document.body.querySelectorAll<HTMLButtonElement>('[role=dialog] button')].find(el => el.textContent === name)!
+}
+
+async function removeLabel() {
+  await act(async () => { host.querySelector<HTMLButtonElement>('button[aria-label="移除条码 I009920"]')!.click() })
+}
+
+test('零实盘取消后恢复已编辑的箱量、新标和未保存的建标箱', async () => {
+  publishVerifiedItem('v1', 4, true)
+  await openFirstItem()
+  await editQty('3')
+  mocks.locationApi.mockResolvedValueOnce({ id: 4, code: 'A-02', warehouseId: 1, status: 1 })
+  await manualScan('A-02')
+  await act(async () => { button('添加一箱').click() })
+  await toggleZeroDraft()
+  expect(host.textContent).not.toContain('待保存建标')
+  expect(host.querySelector('[aria-label="箱码 I009919 实盘数量"]')).toBeNull()
+  await toggleZeroDraft()
+  expect(host.textContent).toContain('I009920')
+  expect(boxQty().value).toBe('3')
+  expect(host.textContent).toContain('待保存建标：库位 A-02 × 4')
+  await act(async () => { button('保存本商品逐箱核实').click() })
+  expect(mocks.verifyApi).toHaveBeenCalledWith(20, 201, expect.objectContaining({
+    confirmZero: false, keepScanIds: [2], existingScans: [{ containerId: 9919, qty: 3, reverified: false }],
+    newContainers: [{ locationId: 4, qty: 4 }],
+  }), expect.any(String))
+})
+
+test('已复扫标签可在保存前恢复，取消确认不操作库存', async () => {
+  publishVerifiedItem('v1', 4, true)
+  await openFirstItem()
+  await removeLabel()
+  expect(host.textContent).toContain('待作废')
+  expect(host.textContent).toContain('I009920')
+  await act(async () => { button('保存本商品逐箱核实').click() })
+  expect(mocks.verifyApi).not.toHaveBeenCalled()
+  expect(document.body.querySelector('[role=dialog]')?.textContent).toContain('I009920')
+  await act(async () => { reviewAction('返回核对').click() })
+  await act(async () => { host.querySelector<HTMLButtonElement>('button[aria-label="恢复条码 I009920"]')!.click() })
+  expect(host.textContent).toContain('已复扫')
+  expect(host.textContent).not.toContain('待作废')
+  await act(async () => { button('保存本商品逐箱核实').click() })
+  expect(mocks.verifyApi).toHaveBeenCalledTimes(1)
+  expect(mocks.verifyApi.mock.calls[0][2].keepScanIds).toEqual([2])
+})
+
+test.each([true, false])('移除核实标签需要在保存前逐码确认，零实盘 %s', async zero => {
+  publishVerifiedItem('v1', 4, true)
+  await openFirstItem()
+  if (zero) {
+    await toggleZeroDraft()
+    await fillZeroReason()
+  } else await removeLabel()
+  await act(async () => { button('保存本商品逐箱核实').click() })
+  expect(mocks.verifyApi).not.toHaveBeenCalled()
+  const dialog = document.body.querySelector('[role=dialog]')
+  expect(dialog?.textContent).toContain('I009920')
+  expect(dialog?.textContent).toContain('2 米')
+  expect(dialog?.textContent).toContain('A-01')
+  expect(dialog?.textContent).toContain('INIT-RECOUNT-1')
+  if (zero) expect(dialog?.textContent).toContain('整架复查无实物')
+  await act(async () => { reviewAction('确认作废并保存').click() })
+  expect(mocks.verifyApi).toHaveBeenCalledTimes(1)
+  expect(mocks.verifyApi.mock.calls[0][2]).toEqual({
+    expectedFormalVersion: 'v1', confirmZero: zero, zeroReason: zero ? '整架复查无实物' : null,
+    keepScanIds: [], existingScans: zero ? [] : [{ containerId: 9919, qty: 4, reverified: false }],
+    missingScans: [], newContainers: [],
+  })
+})
+
+test('若确认作废时同事已重新核实，原弹层不能继续保存', async () => {
+  publishVerifiedItem('v1', 4, true)
+  await openFirstItem()
+  await removeLabel()
+  await act(async () => { button('保存本商品逐箱核实').click() })
+  expect(mocks.verifyApi).not.toHaveBeenCalled()
+  expect(reviewAction('确认作废并保存')).toBeTruthy()
+  publishVerifiedItem('v2', 7, true)
+  await act(async () => { await qc.refetchQueries({ queryKey: ['pda-stock-init-pending'] }) })
+  await vi.waitFor(() => expect(document.body.querySelector('[role=dialog]')).toBeNull())
+  expect(button('请先加载最新记录').disabled).toBe(true)
+  expect(mocks.verifyApi).not.toHaveBeenCalled()
+})
+
+test('首次确认整行零实盘时明示影响，保留原因，不能夹带旧箱数量', async () => {
+  await openFirstItem()
+  await toggleZeroDraft()
+  await fillZeroReason()
+  await act(async () => { button('保存本商品逐箱核实').click() })
+  expect(mocks.verifyApi).not.toHaveBeenCalled()
+  const review = document.body.querySelector('[role=dialog]')
+  expect(review?.textContent).toContain('1 箱')
+  expect(review?.textContent).toContain('整架复查无实物')
+  await act(async () => { reviewAction('确认零实盘').click() })
+  expect(mocks.verifyApi.mock.calls[0][2]).toMatchObject({
+    confirmZero: true, zeroReason: '整架复查无实物', existingScans: [], keepScanIds: [], missingScans: [], newContainers: [],
+  })
+})
+
+test('作废请求结果不明又遇到换版，仅用原请求和原键确认结果', async () => {
+  publishVerifiedItem('v1', 4, true)
+  await openFirstItem()
+  await removeLabel()
+  mocks.verifyApi.mockRejectedValueOnce(new Error('network timeout'))
+  await act(async () => { button('保存本商品逐箱核实').click() })
+  await act(async () => { reviewAction('确认作废并保存').click() })
+  expect(mocks.verifyApi).toHaveBeenCalledTimes(1)
+  publishVerifiedItem('v2', 6)
+  await act(async () => { await qc.refetchQueries({ queryKey: ['pda-stock-init-pending'] }) })
+  await vi.waitFor(() => expect(button('按原请求重试保存')).toBeTruthy())
+  await act(async () => { button('按原请求重试保存').click() })
+  expect(mocks.verifyApi).toHaveBeenCalledTimes(2)
+  const [first, retry] = mocks.verifyApi.mock.calls
+  expect(first[2]).toMatchObject({ keepScanIds: [], expectedFormalVersion: 'v1' })
+  expect(first[3]).toEqual(expect.any(String))
+  expect(retry).toEqual(first)
+})
