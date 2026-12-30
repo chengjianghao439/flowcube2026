@@ -60,10 +60,11 @@ try{
    task: await c.one('SELECT status,audit_status FROM inbound_tasks WHERE id=?', [x.taskId]),
    container: await c.one('SELECT status,warehouse_id,remaining_qty,initial_qty,locked_by_task_id,transfer_order_id FROM inventory_containers WHERE id=?', [x.containerId]),
    stock: await c.rows('SELECT quantity,reserved FROM inventory_stock WHERE product_id=? ORDER BY warehouse_id', [x.product.id]),
+   ledger: await c.rows('SELECT id,warehouse_id,ref_type,ref_id,qty,status FROM stock_reservations WHERE product_id=? ORDER BY id', [x.product.id]),
    ap: await c.rows('SELECT total_amount,paid_amount FROM payment_records WHERE type=1 AND order_id=?', [x.poId]),
  })
 
- for (const mode of ['inTransit', 'movedAway', 'paid', 'locked', 'quantity', 'reserved']) await test('D1-existing-' + mode + '-guard', async () => {
+ for (const mode of ['inTransit', 'movedAway', 'paid', 'locked', 'quantity', 'reserved', 'sale']) await test('D1-existing-' + mode + '-guard', async () => {
    const z = await c.receive('guard-' + mode)
    await prepareVoid(z)
    if (mode === 'inTransit') await transfer(z, c.a, c.b, 'hold')
@@ -80,7 +81,23 @@ try{
      } finally { conn.release() }
    }
    if (mode === 'reserved') await c.pool.query('UPDATE inventory_stock SET reserved=10 WHERE product_id=?', [z.product.id])
+   if (mode === 'sale') {
+     const p = z.product
+     const sale = await c.ok('POST', '/sale', {
+       customerId: c.customer.id, customerName: c.customer.name,
+       warehouseId: c.a.id, warehouseName: c.a.name,
+       items: [{ productId: p.id, productCode: p.code, productName: p.name, unit: p.unit, quantity: 1, unitPrice: 20, priceSource: 'manual' }],
+     })
+     await c.ok('POST', `/sale/${sale.id}/reserve`, {})
+   }
    const before = await facts(z)
+   if (mode === 'sale') {
+     assert.equal(before.ledger.length, 1)
+     assert.equal(before.ledger[0].ref_type, 'sale_order')
+     assert.equal(Number(before.ledger[0].qty), 1)
+     assert.equal(Number(before.ledger[0].status), 1)
+     assert.equal(Number(before.stock[0].reserved), 1)
+   }
    const response = await executeVoid(z)
    assert.equal(response.status, 409)
    if (mode === 'movedAway') assert.equal(response.data.code, 'INBOUND_TASK_CONTAINER_MOVED_AWAY')
@@ -88,7 +105,13 @@ try{
    if (mode === 'inTransit') assert.match(response.data.message, /调拨在途/)
    if (mode === 'locked') assert.match(response.data.message, /锁定拣货/)
    if (mode === 'quantity') assert.match(response.data.message, /已被后续拣货/)
-   if (mode === 'reserved') assert.match(response.data.message, /销售预占/)
+   if (mode === 'reserved') {
+     assert.equal(response.data.code, 'STOCK_RESERVATION_MISMATCH')
+     assert.match(response.data.message, /销售预占/)
+     assert.match(response.data.message, /核对/)
+     assert.doesNotMatch(response.data.message, /释放/)
+   }
+   if (mode === 'sale') assert.match(response.data.message, /正在支撑销售预占/)
    assert.deepEqual(await facts(z), before)
    return { mode, z, before, response }
  })

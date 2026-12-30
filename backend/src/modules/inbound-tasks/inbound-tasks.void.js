@@ -322,10 +322,13 @@ async function voidReceipt(taskId, operator, scopeWarehouseIds = null, { pdaWare
       const projection = await getStockProjection(conn, { productId: d.product_id, warehouseId: d.warehouse_id, lock: true })
       const { physicalAvailable } = await lockedPhysicalCoverage(conn, {
         productId: d.product_id, warehouseId: d.warehouse_id, projection,
+      }).catch(error => {
+        if (error.code !== 'STOCK_RESERVATION_MISMATCH') throw error
+        throw new AppError('本仓预占数据不一致，无法确认撤回后现货能否支撑销售预占。请先核对库存预占、有效明细和采购绑定', 409, error.code)
       })
       d.beforeQty = projection.quantity
       if (d.removedUnits > Math.round(physicalAvailable * 100)) {
-        throw new AppError('已上架库存正在支撑销售预占，请先释放相关销售预占后再撤回收货', 409)
+        throw new AppError('已上架库存正在支撑销售预占等有效占用，请先核对并处理相关预占再撤回收货', 409)
       }
     }
 
