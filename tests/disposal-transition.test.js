@@ -28,7 +28,11 @@ const clean = value => JSON.parse(JSON.stringify(value))
 const item = (type = 3, productId = 3) => ({ id: productId, disposal_id: 11, product_id: productId, product_code: `P${productId}`, product_name: 'fixture', unit: '个', quantity: 2, unit_value: 5, dispose_type: type })
 const original = { id: 11, disposalNo: 'DP11', disposedValue: 10 }
 const units = require('../backend/src/utils/unitConversion')
+const coverage = load('engine/reservationCoverage.js', {
+  '../utils/AppError': AppError, '../utils/logger': { error() {} }, '../utils/physicalStock': require('../backend/src/utils/physicalStock'),
+})
 const engine = load('engine/containerEngine.js', {
+  './reservationCoverage': coverage,
   '../utils/AppError': AppError, '../utils/logger': {}, '../utils/codeGenerator': {}, '../utils/expectedStock': {},
   '../utils/qtyPrecision': precision, '../utils/unitConversion': units,
 })
@@ -66,6 +70,12 @@ function fixture({ items = [item()], state = 3, replay = false, failStock = fals
       if (sql.includes('FROM inventory_stock') && sql.includes('AS reserved')) {
         assert.match(sql, /FOR UPDATE/)
         return [[{ quantity: 10, reserved: failStock ? 9 : 0 }]]
+      }
+      if (sql.includes('FROM sale_order_expected_bindings') || sql.includes('FROM stock_reservations')) {
+        assert.match(sql, /FOR UPDATE/)
+        assert.equal(params[1], 8)
+        return [failStock && sql.includes('FROM stock_reservations')
+          ? [{ ref_type: 'sale_order', ref_id: 13, qty: 9, smallest: 9 }] : []]
       }
       if (sql.includes('FROM inventory_containers')) {
         assert.match(sql, /FOR UPDATE/)

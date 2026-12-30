@@ -254,3 +254,8 @@ test('a later stockcheck shortage is rejected before the first container write',
 test('其他出库草稿、下发和有效预占', t => require('./helpers/outboundPreflight')(t, {
   customerId: ctx.customer.id, warehouseId: wh2, operator, prefix,
 }))
+
+test('非销售出库扫码保护有效销售占用', t => require('./helpers/outboundReservationCoverage')(t, {
+  customerId: ctx.customer.id, warehouseId: ctx.warehouse.id, prefix,
+  operator: { userId: ctx.warehouseUser.id, realName: '测试作业员' }, approver: operator,
+}))

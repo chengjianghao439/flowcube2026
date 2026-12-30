@@ -1004,8 +1004,13 @@ async function deductFromSpecificContainers(conn, {
   ])
 
   await lockStockDimension(conn, productId, warehouseId)
-  const { quantity: before, available } = await getStockProjection(conn, { productId, warehouseId, lock: true })
-  if (respectReserved && available + 1e-9 < totalQty) {
+  const { quantity: before, reserved, available } = await getStockProjection(conn, { productId, warehouseId, lock: true })
+  if (respectReserved) {
+    // 其他出库和报废不核销任何预占。核对锁内有效明细，仍按现货减全部预占，不加回预计到货。
+    const { lockedReservationCoverage } = require('./reservationCoverage')
+    await lockedReservationCoverage(conn, { productId, warehouseId, reserved })
+  }
+  if (respectReserved && Math.round(available * 100) < Math.round(totalQty * 100)) {
     throw new AppError(
       `商品「${productName}」可用库存不足（已扣除销售预留占用），无法出库：可用 ${available}，需要 ${totalQty}`,
       400,
