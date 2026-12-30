@@ -4,7 +4,7 @@ const { MOVE_TYPE, writeInventoryLog, writeStockMovementLogs } = require('../../
 const { assertStockcheckLossSupported, adjustContainersForStockcheck, createContainer, promotePendingContainerToActive, SOURCE_TYPE, CONTAINER_STATUS, lockStockDimension, syncStockFromContainers } = require('../../engine/containerEngine')
 const { generateDailyCode } = require('../../utils/codeGenerator')
 const { lockStatusRow, compareAndSetStatus } = require('../../utils/statusTransition')
-const { beginCreationOperationRequest, beginResourceOperationRequest, completeOperationRequest, failOperationRequest, creationFingerprint } = require('../../utils/operationRequest')
+const { beginResourceOperationRequest, completeOperationRequest, failOperationRequest, creationFingerprint } = require('../../utils/operationRequest')
 const { assertStatusAction } = require('../../constants/documentStatusRules')
 const { assertInScope } = require('../../utils/warehouseScope')
 const { assertQtyPrecision, assertQtyPrecisionWith, loadQtyPolicies } = require('../../utils/qtyPrecision')  // 商品级数量精度开关（迁移 254）
@@ -90,9 +90,8 @@ async function create({ warehouseId, warehouseName, remark, operator, scopeWareh
       await conn.query('SET TRANSACTION ISOLATION LEVEL READ COMMITTED')
       await conn.beginTransaction()
     }
-    const requestState = requestKey ? await beginCreationOperationRequest(conn, {
+    const requestState = requestKey ? await require('./stockcheck.create-receipt').beginStockcheckCreate(conn, {
       requestKey,
-      action: 'stockcheck.create',
       userId: operator?.userId ?? null,
       payload: {
         warehouseId,
@@ -108,7 +107,10 @@ async function create({ warehouseId, warehouseName, remark, operator, scopeWareh
     }) : null
     if (requestState?.replay) {
       const receipt = await require('../../utils/creationReplay').readCreationBinding(conn, requestState)
-      await require('./stockcheck.create-receipt').assertStockcheckCreateResult(conn, receipt, scopeWarehouseIds, { lock: true, warehouseId })
+      await require('./stockcheck.create-receipt').assertStockcheckCreateResult(conn, receipt, scopeWarehouseIds, {
+        lock: true, warehouseId, action: requestState.action, fingerprint: requestState.fingerprint,
+        userId: requestState.userId, legacyBody: requestState.legacyBody,
+      })
       if (!borrowedConnection) await conn.rollback()
       return requestState.responseData
     }
@@ -204,7 +206,10 @@ async function create({ warehouseId, warehouseName, remark, operator, scopeWareh
           bookBaseline(books.get(Number(s.product_id)))])],
       )
     }
-    const result = { id: checkId, checkNo, status: initialStatus }
+    const result = {
+      id: checkId, checkNo, status: initialStatus,
+      ...(requestState?.fingerprint && { warehouseId: Number(warehouseId), requestFingerprint: requestState.fingerprint }),
+    }
     if (requestState) {
       await completeOperationRequest(conn, requestState, {
         data: result,

@@ -55,6 +55,28 @@ module.exports = async function verifyCandidateCreation(t, pool, cycle, stockche
     await assert.rejects(attempt(current.productIds), conflict)
     assert.equal(await count(), before)
   })
+  await t.test('响应丢失期间档位上限变化，同键不能按新候选再下发一张盘点单', async () => {
+    const key = tag + '-lost'
+    keys.push(key)
+    await rules(true)
+    const before = await count()
+    const first = await attempt(current.productIds, { requestKey: key })
+    await rules(true, 1)
+    const fresh = await cycle.getCycleCandidates(input)
+    assert.deepEqual(fresh.productIds, [ids[0]])
+    const second = await attempt(fresh.productIds, { requestKey: key }).catch(error => error)
+    assert.equal(await count(), before + 1, '重试后只应有原单')
+    assert.equal(second.statusCode, 409)
+    assert.equal(second.code, 'REQUEST_BODY_CONFLICT')
+    assert.deepEqual(await attempt(current.productIds, { requestKey: key }), first)
+    // 历史裸动作没有摘要，仍可按原单不可变的范围和明细核实。
+    const legacy = { id: first.id, checkNo: first.checkNo, status: first.status }
+    await pool.query("UPDATE operation_requests SET action='stockcheck.create',response_json=? WHERE request_key=? AND user_id=1",
+      [JSON.stringify(legacy), key])
+    assert.deepEqual(await attempt(current.productIds, { requestKey: key }), legacy)
+    await assert.rejects(attempt(fresh.productIds, { requestKey: key }), { statusCode: 409, code: 'REQUEST_BODY_CONFLICT' })
+    assert.equal(await count(), before + 1)
+  })
   await t.test('两项候选中的一项在取数后离库，不允许静默缩成一项', async () => {
     await rules(true)
     const before = await count()

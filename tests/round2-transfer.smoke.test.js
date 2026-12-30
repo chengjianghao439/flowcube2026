@@ -97,6 +97,9 @@ test('调拨和盘点并发创建后，同键返回同一单号并可按原 acti
     assert.deepEqual(saved.map(row => Number(row.id)), [result.resourceId])
   }
 })
+test('盘点创建的当前与历史回执绑定同一操作、原始内容和仓库', async t => {
+  await require('./helpers/stockcheckCreateReplay')(t, ctx, q)
+})
 test('R2-01 partial arrival keeps plan open until second batch is received',async()=>{
  const {order,item,next,scan,state,wh}=ctx,id=await order([item(10)]),a=next(),b=next()
  const {queryByBarcode,getContainerByBarcode}=req('backend/src/modules/inventory/inventory.service')

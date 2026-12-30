@@ -2,6 +2,8 @@
 
 ## 当前验收入口
 
+盘点下发遇到响应丢失，使用 `npm run dev:test-db -- smoke:stockcheck-cycle-scheduling smoke:round2-transfer smoke:audit-2026-12-02`。检查候选改变后的原键冲突、同内容与异内容并发、历史回执核对、原单经办人以及撤仓撤权。新建夹具使用合成数据，每轮只更改自己的回执和权限。
+
 桌面分档、盘点和多批读取运行 `npm run test:frontend-unit -- src/pages/stockcheck src/pages/management-query-errors.test.tsx src/api/stockcheck.abc.test.ts src/api/client src/api/allRecords`。在独立测试库运行 `npm run dev:test-db -- smoke:stockcheck-cycle-scheduling smoke:inventory-pda-boundary`，验证范围、重算、盘点执行与导出。浏览器大列表另用合成记录检查可见行、取消和截断提示。
 
 退货来源查询和导出使用同一只读快照工具。已有测试事务时，审计测试连接仅在外层为 `REPEATABLE READ` 时将快照映射到保存点，仅接受非锁定查询，失败时回滚到保存点。该适配只用于保留隔离测试的准备数据，真实快照的开启和提交需另用无外层事务的独立库验证。

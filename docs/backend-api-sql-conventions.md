@@ -114,6 +114,10 @@
 
 ## 盘点作业回执
 
+`POST /api/stockcheck` 有原键时按账号与固定动作 `stockcheck.create.v2` 串行。事务内对实际下发内容使用 `stableStringify` 和 SHA-256，成功结果含 `id`、`checkNo`、`status`、`warehouseId`、`requestFingerprint`。不因候选变化而改用另一个创建动作。同键异内容拒绝并提示先核对原单，仓库或原单不符时优先按范围和资源保护处理。无键内部调用保留原事务约定，不承诺重试幂等。
+
+`GET /api/system/request-status/:key` 可用 `action=stockcheck.create` 查询当前账号的回执。新客户端同时传原 `warehouseId` 和 `requestFingerprint`。核对原单仓域和当前盘点创建或查看权限，核对回执绑定的实际资源、单号和原经办人。保留旧版正文指纹动作和裸动作的回查。不应仅凭统计数字或列表中出现一张单据判断原请求成功。
+
 盘点的单据、明细、库位和盘盈记录路径编号在登录、权限与端别检查后使用 `validatePositiveIntParam` 校验，要求十进制安全正整数。错误编号返回 `400 INVALID_ID`，不能因数字转换而读写另一资源。已停用的 ERP 手填入口仍按旧约定返回 410。运行 `npm run dev:test-db -- smoke:inventory-pda-boundary` 检查详情、草稿、审批、落账和扫码等路径，保留 PDA 会话与 ERP 限制。
 
 电脑用 `POST /api/stockcheck` 下发任务，草稿可移除明细、确认下发或通过 `POST /:id/cancel-draft` 取消。下发后只读。手填 `PUT /:id/items` 保留 410，不提供业务层手填函数。取消已下发的任务使用 PDA 专用的 `POST /:id/cancel`，不能复用草稿入口。草稿和已下发任务的取消请求分开记录回执。

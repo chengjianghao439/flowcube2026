@@ -747,3 +747,27 @@ for (const kind of ['stockcheck', 'transfer']) {
     assert.equal(Number(count.n), 1)
   })
 }
+
+test('F08(MySQL): 盘点创建回执按当前权限核对，收回查看与创建后不能继续读取', async t => {
+  const create = PERMISSIONS.STOCKCHECK_CREATE
+  const view = PERMISSIONS.STOCKCHECK_VIEW
+  const set = await receiptRole(t, [create, view])
+  const key = suffix + '-SC-ACCESS'
+  createdKeys.push(key)
+  const first = await api('POST', '/api/stockcheck', { warehouseId: wh[0], warehouseName: suffix, remark: key }, key)
+  assert.equal(first.status, 201, first.body.message)
+  createdCheckIds.push(first.body.data.id)
+  const read = action => api('GET', '/api/system/request-status/' + encodeURIComponent(key) + '?action=' + action)
+  await set()
+  for (const action of ['stockcheck.create', 'stockcheck']) {
+    const denied = await read(action)
+    assert.equal(denied.status, 403)
+    assert.equal(denied.body.data?.resourceId, undefined)
+  }
+  for (const permission of [view, create]) {
+    await set(permission)
+    const result = await read('stockcheck.create')
+    assert.equal(result.status, 200)
+    assert.equal(result.body.data.resourceId, first.body.data.id)
+  }
+})
