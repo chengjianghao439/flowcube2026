@@ -376,6 +376,16 @@ npm run test:permissions
 
 `smoke:audit-inventory` 用 502 条预占与对应采购绑定校验批次边界、顺序、末行保留和拆分历史。完整履行、部分履行、历史行新增和两类绑定扣减各注入一次零命中，必须失败并可回滚重试。另跑 `npm run test:inventory-reservations` 检查只读查询，`npm run dev:test-db -- smoke:refund-orders smoke:inbound-progressive-putaway` 复验上架分配和回执。
 
+`reservation_document_delta` 按单据类型、单据编号主键、商品和仓库对比应占量 `required_qty` 和有效预占 `reserved_qty`。普通销售在已占、部分占库和履约中按累计已占减已发，行仓为空时用单头仓。套单按独立的组件与归还规则处理，不套用普通销售公式。已确认采购退货按同商品退货行合计核对，待仓库归还期间仍按已确认处理。已履行或释放的预占不再计入。
+
+| reason | 建议先核对 |
+|---|---|
+| source | 采退预占有无原单，单号和状态是否匹配，是否已软删除 |
+| line | 是否有非正数有效预占、负实发量、实发超过累计已占或非正数退货行 |
+| amount | 少记、多记、单据串用、仓库或商品错记，任一侧无记录按零比较 |
+
+审计结果只作为核对线索。遇到旧口径采退数据，先查当时的任务、取消和退回记录。不要只据净差批量补写。专属回归 `npm run repair:smoke-ephemeral` 覆盖销售与采购退货同编号同仓的差异互抵、历史明细、跨仓以及 6,000 个异常只返回 100 个样本。
+
 `reservation_coverage` 从有效预占、未解除在途绑定和 ACTIVE 容器交叉核对，不使用库存缓存抵扣。只认已提交采购单，扣除有效任务已上架数量。分仓按销售明细的实际仓库核对，采购退货等非销售预占必须由现货支撑。样本按 `reason` 和 `id` 定位。
 
 | reason | id 指向 | 核对内容 |
@@ -1365,7 +1375,7 @@ GUI数据库只读核对日志 `/tmp/flowcube-kit-profile-gui-db-proof.log`，�
 `npm run test:change-records` 运行审计与专属runner契约，不连接数据库。`npm run smoke:change-records-owned` 只新建本批 `flowcube_changerecords20261010_test`：独立具名卷/容器、随机回环端口、0600归属文件、Docker实时label/端口/创建时间、活runner及server UUID在任何业务写前核验；显式拒绝共享3306/3307。迁移来自当前源码，不加载backend.env；打印栅格桩不连接打印机，应用仅app.listen回环，不起scheduler。finally关闭API/连接池，runner仅按本轮身份清理自己的容器、卷、下载及归属文件。该入口已接CI的独立owned job，保留原修复/补打owned套件。
 
 真实场景覆盖同键并发、回放与异正文拒绝、无语义变化、旧客户端缺原因、审计写失败时业务与回执同事务回滚、商业套件/辅助单位实际快照、主档最终DECIMAL价史引用和批量价格表增改删；交接覆盖原拆箱/归还、挂起和当前范围；打印覆盖实际初打/补打、失败降级、姓名快照、旧未知目的、份数与认证客户端回报，迁移重复和未知形状拒绝。可设置 `FLOWCUBE_RETENTION_EVIDENCE_DIR` 指向本任务可写证据目录。`FLOWCUBE_CHANGE_GUI=1` 另启本批合成API对应的源码Vite和独立Chromium会话，不读取或重启既有预览服务，不导出认证状态；ERP和PDA分标签，结束关闭本任务会话。运行结果与尚未覆盖项应记任务验收报告，不以静态/构建通过替代业务或GUI证据。
-`FLOWCUBE_CHANGE_REGRESSIONS=1 npm run smoke:change-records-owned` 在本批专属实例内顺序补跑26组既有销售、预占/取消、产品价格、打印（含打印历史清理）、权限/PDA、会计和资金回归。每个测试子进程启动前重新核对实例归属；归属失效或任一套件失败立即中止后续执行。CI 的 `change-records-owned` job 启用该项，离线守卫反向确认删除实际入口或关闭回归开关会失败；运行不读取真实环境文件，不连接外部打印机或通知服务。
+`FLOWCUBE_CHANGE_REGRESSIONS=1 npm run smoke:change-records-owned` 在本批专属实例内按 `tests/helpers/changeRecordsRegressions.js` 依次运行 24 组集成、销售、预占与取消、产品价格、打印（含打印历史清理）、权限、PDA 和资金回归。每个测试子进程启动前重新核对实例归属；归属失效或任一套件失败立即中止后续执行。CI 的 `change-records-owned` job 启用该项，离线守卫反向确认删除实际入口或关闭回归开关会失败；运行不读取真实环境文件，不连接外部打印机或通知服务。
 
 
 ### 2026-10-11 既有失败的最小收尾

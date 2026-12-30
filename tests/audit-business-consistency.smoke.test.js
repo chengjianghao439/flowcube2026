@@ -213,6 +213,51 @@ async function verifySourceChecks(t, c) {
       [93302, 93303, 93304, 93305, 93310, 93311, 93312, 93313])
   }))
 
+  await t.test('按单据类型、商品和仓库找出预占串单、漏记及孤立采退，历史履行不计入有效量', () => withFixture(c, async () => {
+    const first = 96201
+    const describe = async () => {
+      const sql = checks.find(x => x.id === 'reservation_document_delta')?.sql
+      assert.ok(sql, '需要按来源核对销售与采购退货的有效预占')
+      const [rows] = await c.query(`SELECT * FROM (${sql}) r WHERE id BETWEEN ? AND ? ORDER BY id,ref_type,product_id,warehouse_id`,
+        [first, first + 8])
+      return rows.map(r => [r.ref_type, Number(r.id), Number(r.product_id), Number(r.warehouse_id),
+        Number(r.required_qty), Number(r.reserved_qty), r.reason])
+    }
+    const sale = 'sale_order', pr = 'purchase_return'
+    await c.query(`INSERT INTO sale_orders
+      (id,order_no,customer_id,customer_name,warehouse_id,warehouse_name,operator_id,operator_name,status,commercial_model) VALUES ?`,
+    [[3, 6, 2, 3, 4, 2].map((status, i) => [first+i, 'AUD-SD-'+i, 901, '合成客户', 901, '本仓', 1, '验收', status, i===5 ? 'kit-v1' : null])])
+    await c.query(`INSERT INTO sale_order_items
+      (order_id,product_id,product_code,product_name,unit,warehouse_id,quantity,reserved_qty,shipped_qty,unit_price,amount) VALUES ?`,
+    [[
+      [0, 91, null, 2.10, 1.10], [1, 91, 902, 1, 0], [2, 91, 901, 1, 0],
+      [3, 91, 901, 0.1, 0.2], [3, 91, 901, 1.1, 0], [4, 93, 901, 2, 2], [5, 94, 901, 2, 0],
+    ].map(([i, product, wh, reserved, shipped]) => [first+i, product, 'A', '样品', '米', wh, 3, reserved, shipped, 1, 3])])
+    await c.query(`INSERT INTO purchase_returns
+      (id,return_no,supplier_id,supplier_name,warehouse_id,warehouse_name,status,total_amount,operator_id,operator_name,deleted_at) VALUES ?`,
+    [[2, 3, 4, 2, 2, 2].map((status, i) => [first+i,'AUD-PRD-'+i,901,'合成供应商',901,'本仓',status,1,1,'验收',i===3 ? '2026-01-01' : null])])
+    await c.query(`INSERT INTO purchase_return_items
+      (return_id,product_id,product_code,product_name,unit,quantity,unit_price,amount) VALUES ?`,
+    [[[0,0.1], [0,0.9], [1,1], [2,1], [3,1], [4,1], [5,1]].map(([i,q]) => [first+i,91,'A','样品','米',q,1,q])])
+    const entries = [
+      [sale,0,91,901,1.01], [pr,0,91,901,0.99],
+      [sale,1,91,901,1], [sale,2,91,901,0.3], [sale,2,91,901,0.7], [sale,2,92,902,1],
+      [sale,3,91,901,1], [sale,4,93,901,1,2], [sale,5,94,901,1],
+      [pr,1,91,901,1,2], [pr,2,91,901,1], [pr,3,91,901,1], [pr,4,91,901,1,3],
+      [pr,5,91,901,1,1,'AUD-wrong'], [pr,6,91,901,1],
+    ]
+    await c.query(`INSERT INTO stock_reservations
+      (ref_type,ref_id,product_id,warehouse_id,qty,status,ref_no) VALUES ?`,
+    [entries.map(([kind,i,p,w,q,status=1,no]) => [kind,first+i,p,w,q,status,no ?? (kind===sale ? 'AUD-SD-' : 'AUD-PRD-')+i])])
+    assert.deepEqual(await describe(), [
+      [pr,96201,91,901,1,0.99,'amount'], [sale,96201,91,901,1,1.01,'amount'],
+      [sale,96202,91,901,0,1,'amount'], [sale,96202,91,902,1,0,'amount'],
+      [pr,96203,91,901,0,1,'source'], [sale,96203,92,902,0,1,'amount'],
+      [pr,96204,91,901,0,1,'source'], [sale,96204,91,901,1,1,'line'],
+      [pr,96205,91,901,1,0,'amount'], [pr,96206,91,901,1,1,'source'], [pr,96207,91,901,0,1,'source'],
+    ])
+  }))
+
   await t.test('已取消销售单不应留有效预占，已占库、拣货、部分占库和已释放不误报', () => withFixture(c, async () => {
     const stages = [1, 2, 3, 4, 5, 6, 5]
     await c.query(`INSERT INTO sale_orders
@@ -505,6 +550,14 @@ async function verifyReservationCoverage(t, c) {
     t.diagnostic(`实物及在途核对 6000 行用时 ${Date.now() - started} ms`)
     assert.equal(rows.length, 100)
     assert.equal(Number(rows[0].n), count / 2)
+    const docSql = checks.find(check => check.id === 'reservation_document_delta')?.sql
+    assert.ok(docSql)
+    const [documents] = await c.query(`SELECT q.*,COUNT(*) OVER() n FROM (${docSql}) q
+      WHERE id=94300 AND ref_type='sale_order' ORDER BY product_id LIMIT 100`)
+    assert.equal(documents.length, 100)
+    assert.equal(Number(documents[0].n), count)
+    assert.ok(documents.every((row, index) => Number(row.product_id) === first + index &&
+      Number(row.required_qty) === 0 && Number(row.reserved_qty) === 2 && row.reason === 'amount'))
     assert.ok(rows.every((row, i) => row.reason === 'physical_shortage' && Number(row.product_id) === first + i * 2 + 1
       && Number(row.required_qty) === 1 && Number(row.covered_qty) === 0))
   }))

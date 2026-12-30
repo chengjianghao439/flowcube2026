@@ -1,6 +1,7 @@
 'use strict'
 // 生产可用的只读检查；完整异常计数、有界样本，任何 SQL 失败显式记为 error。
 const path = require('node:path')
+const { reservationDocumentDelta } = require('./audit-reservation-ledger.cjs')
 const { scanPurchasePayables } = require('./audit-purchase-payables.cjs')
 const { scanShippedContainers } = require('./audit-shipped-containers.cjs')
 const { scanOrdinaryReceivables } = require('./audit-ordinary-receivables.cjs')
@@ -281,6 +282,7 @@ add('inventory_reserved_projection', `SELECT d.product_id,d.warehouse_id,COALESC
     ON r.product_id=d.product_id AND r.warehouse_id=d.warehouse_id WHERE ABS(COALESCE(s.reserved,0)-COALESCE(r.qty,0))>0.0001`)
 add('reservation_source_identity', `SELECT r.id,r.ref_id,r.ref_no,o.order_no FROM stock_reservations r LEFT JOIN sale_orders o ON o.id=r.ref_id
   WHERE r.ref_type='sale_order' AND (o.id IS NULL OR r.ref_no<>o.order_no)`, 'review_historical_snapshot')
+add('reservation_document_delta', reservationDocumentDelta)
 add('active_reservation_state', `SELECT r.id,r.ref_id,r.ref_no,o.status,o.deleted_at FROM stock_reservations r LEFT JOIN sale_orders o ON o.id=r.ref_id
   WHERE r.ref_type='sale_order' AND r.status=1 AND (o.id IS NULL OR o.deleted_at IS NOT NULL OR o.status IN (1,4,5))`)
 // 缓存与明细可以同时正确，实物和在途合起来仍不够。先分别按销售单、采购明细核对，
