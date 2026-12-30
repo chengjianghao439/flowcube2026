@@ -35,9 +35,9 @@ const executeSchema = z.object({
 router.get('/', requirePermission(PERMISSIONS.INVENTORY_VIEW), pdaSessionOptional(), ctrl.list)
 router.get('/pending', pdaSessionOptional(), requireAnyPermission([PERMISSIONS.INVENTORY_VIEW, PERMISSIONS.STOCK_OUTBOUND_EXECUTE]), ctrl.pending)
 router.get('/:id', pdaSessionOptional(), requireAnyPermission([PERMISSIONS.INVENTORY_VIEW, PERMISSIONS.STOCK_OUTBOUND_EXECUTE]), validatePositiveIntParam('id', '申请单编号'), ctrl.detail)
-router.post('/', requirePermission(PERMISSIONS.INVENTORY_ADJUST), validateBody(createSchema), ctrl.create)
-router.post('/:id/submit', requirePermission(PERMISSIONS.INVENTORY_ADJUST), validatePositiveIntParam('id', '申请单编号'), ctrl.submit)
-router.post('/:id/cancel', requirePermission(PERMISSIONS.INVENTORY_ADJUST), validatePositiveIntParam('id', '申请单编号'), ctrl.cancel)
+router.post('/', requirePermission(PERMISSIONS.INVENTORY_ADJUST), pdaSessionOptional(), validateBody(createSchema), ctrl.create)
+router.post('/:id/submit', requirePermission(PERMISSIONS.INVENTORY_ADJUST), pdaSessionOptional(), validatePositiveIntParam('id', '申请单编号'), ctrl.submit)
+router.post('/:id/cancel', requirePermission(PERMISSIONS.INVENTORY_ADJUST), pdaSessionOptional(), validatePositiveIntParam('id', '申请单编号'), ctrl.cancel)
 router.post('/:id/execute', requirePdaExecution(PERMISSIONS.STOCK_OUTBOUND_EXECUTE), pdaOnly, pdaSessionRequired(), validatePositiveIntParam('id', '申请单编号'), validateBody(executeSchema), ctrl.execute)
 
 module.exports = router
