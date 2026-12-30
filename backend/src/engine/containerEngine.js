@@ -2114,6 +2114,22 @@ async function unlockAndRelocateContainer(conn, { containerId, targetLocationId 
   if (result.affectedRows !== 1) throw new AppError('库存条码不存在', 404)
 }
 
+// 库存码允许英文字母大小写差异。排序规则还会把部分不同字符判为相同，
+// 因此唯一键定位后和等待库存锁后，都要重新比对实际条码。
+function sameSplitBarcode(stored, scanned) {
+  const fold = value => value.replace(/[a-z]/g, c => c.toUpperCase())
+  return typeof stored === 'string' && fold(stored) === fold(scanned)
+}
+
+async function inheritedSplitLocation(conn, row) {
+  if (row.location_id == null) return null
+  const [[loc]] = await conn.query(
+    'SELECT id, code FROM warehouse_locations WHERE id=? AND warehouse_id=? AND deleted_at IS NULL FOR SHARE',
+    [row.location_id, row.warehouse_id],
+  )
+  return loc ?? null
+}
+
 /**
  * 拆合/还原新条码扫码确认生效（PENDING_PUTAWAY(4) → ACTIVE(1)）。
  * 锁序严格遵循：lockStockDimension(商品,仓库) → 单容器 FOR UPDATE → 同步库存缓存。
@@ -2132,11 +2148,11 @@ async function confirmSplitContainer(conn, {
   const [[dim]] = await conn.query(
     `SELECT id, barcode, product_id, warehouse_id, status, container_type, source_type
      FROM inventory_containers
-     WHERE UPPER(barcode) = UPPER(?) AND deleted_at IS NULL
+     WHERE barcode = ? AND deleted_at IS NULL
      LIMIT 1`,
     [code],
   )
-  if (!dim || isInvalidatedOldContainer(dim)) {
+  if (!dim || !sameSplitBarcode(dim.barcode, code) || isInvalidatedOldContainer(dim)) {
     throw new AppError(UNRECOGNIZED_BARCODE_MESSAGE, 404, 'BARCODE_UNRECOGNIZED')
   }
   assertInScope(scopeWarehouseIds, dim.warehouse_id, '库存条码')
@@ -2144,7 +2160,7 @@ async function confirmSplitContainer(conn, {
     throw new AppError('该库存条码不属于当前PDA绑定仓库', 403)
   }
 
-  await lockStockDimension(conn, dim.product_id, dim.warehouse_id)
+  const held = await lockStockDimension(conn, dim.product_id, dim.warehouse_id)
 
   const [[row]] = await conn.query(
     `SELECT id, barcode, product_id, warehouse_id, location_id, remaining_qty,
@@ -2154,7 +2170,7 @@ async function confirmSplitContainer(conn, {
      FOR UPDATE`,
     [dim.id],
   )
-  if (!row || isInvalidatedOldContainer(row)) {
+  if (!row || !sameSplitBarcode(row.barcode, code) || isInvalidatedOldContainer(row)) {
     throw new AppError(UNRECOGNIZED_BARCODE_MESSAGE, 404, 'BARCODE_UNRECOGNIZED')
   }
   if (Number(row.product_id) !== Number(dim.product_id) || Number(row.warehouse_id) !== Number(dim.warehouse_id)) {
@@ -2165,27 +2181,24 @@ async function confirmSplitContainer(conn, {
     throw new AppError('该库存条码不属于当前PDA绑定仓库', 403)
   }
 
-  let resolvedLocationId = row.location_id != null ? Number(row.location_id) : null
+  let target = null
   if (locationId != null) {
     const [[loc]] = await conn.query(
-      'SELECT id, warehouse_id FROM warehouse_locations WHERE id = ? AND status = 1 AND deleted_at IS NULL FOR SHARE',
+      'SELECT id, warehouse_id, code FROM warehouse_locations WHERE id = ? AND status = 1 AND deleted_at IS NULL FOR SHARE',
       [locationId],
     )
     if (!loc) throw new AppError('目标库位不存在或已停用', 404)
     if (Number(loc.warehouse_id) !== Number(row.warehouse_id)) {
       throw new AppError('目标库位与该条码不在同一仓库', 400)
     }
-    resolvedLocationId = Number(loc.id)
+    target = loc
   }
 
   if (Number(row.status) === CONTAINER_STATUS.ACTIVE) {
     if (row.source_type !== SOURCE_TYPE.CONTAINER_SPLIT) {
       throw new AppError('该条码已在库，不属于待确认的拆合新条码', 400, 'NOT_SPLIT_PENDING_CONTAINER')
     }
-    const existingLocationId = row.location_id != null ? Number(row.location_id) : null
-    const [[locRow]] = existingLocationId
-      ? await conn.query('SELECT code FROM warehouse_locations WHERE id = ?', [existingLocationId])
-      : [[null]]
+    const existing = await inheritedSplitLocation(conn, row)
     return {
       alreadyConfirmed: true,
       containerId: Number(row.id),
@@ -2194,8 +2207,8 @@ async function confirmSplitContainer(conn, {
       unit: row.unit,
       productId: Number(row.product_id),
       warehouseId: Number(row.warehouse_id),
-      locationId: existingLocationId,
-      locationCode: locRow?.code ?? null,
+      locationId: existing ? Number(existing.id) : null,
+      locationCode: existing?.code ?? null,
     }
   }
 
@@ -2209,14 +2222,17 @@ async function confirmSplitContainer(conn, {
     throw new AppError('该条码属于收货或退货待上架条码，请前往对应上架页面扫码确认', 400, 'NOT_SPLIT_PENDING_CONTAINER')
   }
 
-  await conn.query(
-    'UPDATE inventory_containers SET status = ?, location_id = ?, is_overdue = 0, putaway_flagged_overdue = 0, putaway_deadline_at = NULL WHERE id = ?',
-    [CONTAINER_STATUS.ACTIVE, resolvedLocationId, row.id],
+  if (!target && row.location_id != null) {
+    target = await inheritedSplitLocation(conn, row)
+    if (!target) throw new AppError('原库位已失效，请核对实物并指定本仓有效库位', 409, 'SPLIT_LOCATION_CHANGED')
+  }
+  const resolvedLocationId = target ? Number(target.id) : null
+  const [activation] = await conn.query(
+    'UPDATE inventory_containers SET status = ?, location_id = ?, is_overdue = 0, putaway_flagged_overdue = 0, putaway_deadline_at = NULL WHERE id = ? AND status = ? AND deleted_at IS NULL',
+    [CONTAINER_STATUS.ACTIVE, resolvedLocationId, row.id, CONTAINER_STATUS.PENDING_PUTAWAY],
   )
-  const stockAfter = await syncStockFromContainers(conn, row.product_id, row.warehouse_id)
-  const [[locRow]] = resolvedLocationId
-    ? await conn.query('SELECT code FROM warehouse_locations WHERE id = ?', [resolvedLocationId])
-    : [[null]]
+  if (activation.affectedRows !== 1) throw new AppError('新条码状态已变化，请刷新后重新扫码', 409)
+  const stockAfter = await syncStockFromContainers(conn, row.product_id, row.warehouse_id, held)
 
   return {
     alreadyConfirmed: false,
@@ -2227,7 +2243,7 @@ async function confirmSplitContainer(conn, {
     productId: Number(row.product_id),
     warehouseId: Number(row.warehouse_id),
     locationId: resolvedLocationId,
-    locationCode: locRow?.code ?? null,
+    locationCode: target?.code ?? null,
     stockAfter,
   }
 }
