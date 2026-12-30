@@ -42,6 +42,7 @@ test('security scope uses real HTTP authentication and real scoped SQL with owne
     const [[role]] = await pool.query("SELECT id FROM sys_roles WHERE code='preset_warehouse_reviewer' AND is_system=1")
     assert.ok(role?.id)
     const reviewer = await user('R', [], [a,b], role.id)
+    const author = await user('CR', [P.INVENTORY_ADJUST, P.STOCKCHECK_CREATE], [a, b])
     const dashboard = await user('D', [P.DASHBOARD_VIEW], [a])
     const invoiceReaderB = await user('IB', [P.INVOICE_VIEW], [b])
     const noticeRights = [P.DASHBOARD_VIEW, P.INBOUND_ORDER_VIEW, P.PRINT_JOB_VIEW, P.PICKING_WAVE_VIEW, P.SALE_ORDER_VIEW]
@@ -54,7 +55,7 @@ test('security scope uses real HTTP authentication and real scoped SQL with owne
       const response = await fetch(base+url, { method, headers: { 'Content-Type': 'application/json', ...(u?.token ? { Authorization: `Bearer ${u.token}` } : {}), ...(pda ? { 'X-Client': 'pda', 'X-PDA-Session': pda } : {}), ...extra }, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(10000) })
       return { status: response.status, body: await response.json() }
     }
-    for (const u of [scoped,multi,dashboard,reviewer,invoiceReaderB,noticeA,noticeBoth,printOnly]) {
+    for (const u of [scoped,multi,dashboard,reviewer,invoiceReaderB,noticeA,noticeBoth,printOnly,author]) {
       const login = await req('POST', '/api/auth/login', null, { username: u.username, password })
       assert.equal(login.status, 200); assert.ok(login.body.data.token); u.token = login.body.data.token
     }
@@ -244,6 +245,8 @@ test('security scope uses real HTTP authentication and real scoped SQL with owne
     await t.test('退款创建丢回包后同键仅占一次额度，查回按当前权限、原单和行仓复核', () =>
       require('./helpers/refund-receipt-checks')({ pool, req, insert, sale, multi, scoped, ref, a, b, product }))
     await checkNotificationTargets({ t, req, insert, sale, task, noticeA, noticeBoth, printOnly, ref, a, b, product })
+    await t.test('其他出库与拣货异常转盘点直接重试按原单复核仓库', child =>
+      require('./helpers/warehouseCreateReplay')({ t: child, pool, req, insert, task, author, ref, a, b, product }))
   } finally {
     if (server) await new Promise((resolve,reject) => { server.close(e => e ? reject(e) : resolve()); server.closeAllConnections() })
     // 精确自有资源收尾；交易/授权夹具保留作审计，不清理共享表。

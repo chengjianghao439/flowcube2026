@@ -76,14 +76,15 @@ function assertResource(receipt, context, action, type, field, creation = false)
   if (explicit && !(creation && requested === action + '.' + explicit[1] && explicit[1].length === 16)
     && positiveId(explicit[1]) !== id) throw invalid()
   const snapshot = receipt.data?.[field]
-  if (snapshot != null && positiveId(snapshot) !== id) throw invalid()
+  if ((snapshot != null || context.replayWarehouseId !== undefined) && positiveId(snapshot) !== id) throw invalid()
   return id
 }
 
-function assertWarehouse(value, data, scopeIds, { isPda, pdaWarehouseId }) {
+function assertWarehouse(value, data, scopeIds, { isPda, pdaWarehouseId, replayWarehouseId }) {
   const warehouseId = positiveId(value)
   if (data?.warehouseId != null && positiveId(data.warehouseId) !== warehouseId) throw invalid()
   assertInScope(scopeIds, warehouseId, '作业回执')
+  if (replayWarehouseId !== undefined && positiveId(replayWarehouseId) !== warehouseId) throw invalid()
   if ((isPda || pdaWarehouseId != null) && pdaWarehouseId !== warehouseId && pdaWarehouseId !== String(warehouseId)) {
     throw new AppError('当前作业仓库与原操作仓库不一致', 403, 'PDA_WAREHOUSE_MISMATCH')
   }
@@ -109,7 +110,8 @@ async function assertWorkReceipt(db, receipt, scopeIds, context = {}) {
     assertWarehouse(original?.warehouse_id, receipt.data, scopeIds, context)
     return
   }
-  const [[row]] = await db.query(queries[type], [id])
+  const sql = context.replayWarehouseId !== undefined ? queries[type] + ' FOR SHARE' : queries[type]
+  const [[row]] = await db.query(sql, [id])
   if (type === 'stock_init_item' && receipt.data?.batchId != null
     && positiveId(receipt.data.batchId) !== positiveId(row?.batch_id)) throw invalid()
   assertWarehouse(row?.warehouse_id, receipt.data, scopeIds, context)

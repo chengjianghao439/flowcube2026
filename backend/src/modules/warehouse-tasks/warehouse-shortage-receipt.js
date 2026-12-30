@@ -39,7 +39,8 @@ async function assertWorkReceipt(db, receipt, scopeIds, context = {}) {
   const { data } = receipt
   let row
   if (type === 'stockcheck') {
-    ;[[row]] = await db.query('SELECT warehouse_id FROM inventory_checks WHERE id = ? AND deleted_at IS NULL', [id])
+    const lock = context.replayWarehouseId !== undefined ? ' FOR SHARE' : ''
+    ;[[row]] = await db.query('SELECT warehouse_id FROM inventory_checks WHERE id = ? AND deleted_at IS NULL' + lock, [id])
   } else if (type === 'warehouse_task_shortage') {
     ;[[row]] = await db.query('SELECT warehouse_id, task_id FROM warehouse_task_shortages WHERE id = ?', [id])
     if (data?.taskId != null && positiveId(data.taskId) !== positiveId(row?.task_id)) throw invalid()

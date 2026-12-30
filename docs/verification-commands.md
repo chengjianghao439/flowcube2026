@@ -117,7 +117,7 @@
 
 ### 仓库作业回归要点
 
-回执范围先跑 `npm run test:security-scan-remediation`，其中 `document-read-receipt.test.js` 和 `warehouse-work-receipt.test.js` 核对单据读取与作业操作的回执归属，再用 `npm run dev:test-db -- smoke:security-scan-remediation`。仓库作业测试用真实认证和 SQL 创建 27 类合成回执，分别核对同仓、错误设备、撤仓、恢复及原资源不符。另跑 `smoke:round2-transfer` 和 `smoke:warehouse-ops` 验证业务写入，不能把直接构造回执当作实机扫码。
+回执范围先跑 `npm run test:security-scan-remediation`，其中 `document-read-receipt.test.js` 和 `warehouse-work-receipt.test.js` 核对单据读取与作业操作的回执归属，再用 `npm run dev:test-db -- smoke:security-scan-remediation`。另用两个合成仓验证其他出库申请与异常转盘点的原键直接重试，核对仓域撤销、回执绑定、历史原文与异常来源，确认不多建单、不改库存和异常状态。仓库作业测试用真实认证和 SQL 创建 27 类合成回执，分别核对同仓、错误设备、撤仓、恢复及原资源不符。另跑 `smoke:round2-transfer` 和 `smoke:warehouse-ops` 验证业务写入，不能把直接构造回执当作实机扫码。
 
 - `node --test tests/stockcheck-transaction-lifecycle.test.js` 随 `npm run test:confirmed-audit` 执行。它通过实际盘点入口核对列表、总数和 PDA 任务的范围及参数、账面排除条件、正式版本、回放与失败后的连接收尾。拆分模块时须让测试替身沿真实依赖生效，禁止加载真实数据库连接。
 - `npm --prefix frontend run test:unit -- src/pages/pda/stockcheck.scan-ui.test.tsx src/pages/pda/stockcheck.recovery.test.tsx src/pages/pda/stockcheck-versions.test.ts` 检查扫码、冲突后保留本机输入、两种模式的待核对记录及跨仓隔离。

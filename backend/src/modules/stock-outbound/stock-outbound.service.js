@@ -139,6 +139,20 @@ async function findById(id, scopeWarehouseIds = null) {
   return fmtOrder(row, itemsByOrder.get(Number(row.id)) || [], scansByOrder.get(Number(row.id)) || [])
 }
 
+// 历史创建动作没有请求指纹。只比对首次成功的内容，不因后续下发、执行或取消而改变重试判定。
+function matchesOriginalApplication(data, payload) {
+  if (!Array.isArray(data?.items) || data.items.length !== payload.items.length) return false
+  if (Number(data.warehouseId) !== payload.warehouseId || data.reasonType !== payload.reasonType
+    || Number(data.status) !== (payload.submit ? 2 : 1) || (data.remark ?? null) !== payload.remark) return false
+  return payload.items.every((item, i) => {
+    const original = data.items[i]
+    return !!original && Number(original.productId) === item.productId && Number(original.requiredQty) === item.quantity
+      && (original.supplierId == null ? null : Number(original.supplierId)) === item.supplierId
+      && (original.unitPrice == null ? null : Number(original.unitPrice)) === item.unitPrice
+      && (original.remark ?? null) === item.remark
+  })
+}
+
 async function create({ warehouseId, reasonType = 'other', remark = null, items = [], submit = true, operator, scopeWarehouseIds = null, requestKey = null }) {
   assertInScope(scopeWarehouseIds, warehouseId, '出库仓库')
   if (!Array.isArray(items) || !items.length) throw new AppError('请至少添加一条出库商品明细', 400)
@@ -150,25 +164,33 @@ async function create({ warehouseId, reasonType = 'other', remark = null, items 
   const conn = await pool.getConnection()
   try {
     await conn.beginTransaction()
+    const payload = {
+      warehouseId: Number(warehouseId),
+      reasonType: REASON_LABELS[reasonType] ? reasonType : 'other',
+      remark: remark || null,
+      submit: Boolean(submit),
+      items: items.map(i => ({
+        productId: Number(i.productId),
+        quantity: Number(i.quantity),
+        supplierId: i.supplierId ? Number(i.supplierId) : null,
+        unitPrice: i.unitPrice != null ? Number(i.unitPrice) : null,
+        remark: i.remark || null,
+      })),
+    }
     const requestState = await beginCreationOperationRequest(conn, {
       requestKey,
       action: 'stock_outbound.create',
       userId: operator?.userId ?? null,
-      payload: {
-        warehouseId: Number(warehouseId),
-        reasonType: REASON_LABELS[reasonType] ? reasonType : 'other',
-        remark: remark || null,
-        submit: Boolean(submit),
-        items: items.map(i => ({
-          productId: Number(i.productId),
-          quantity: Number(i.quantity),
-          supplierId: i.supplierId ? Number(i.supplierId) : null,
-          unitPrice: i.unitPrice != null ? Number(i.unitPrice) : null,
-          remark: i.remark || null,
-        })),
-      },
+      payload,
     })
     if (requestState.replay) {
+      const receipt = await require('../../utils/creationReplay').readCreationBinding(conn, requestState)
+      const { assertWorkReceipt, invalid } = require('../warehouse-tasks/warehouse-work-receipt')
+      await assertWorkReceipt(
+        conn, { ...receipt, status: 'success' }, scopeWarehouseIds,
+        { matchedAction: requestState.action, replayWarehouseId: warehouseId },
+      )
+      if (requestState.action === 'stock_outbound.create' && !matchesOriginalApplication(receipt.data, payload)) throw invalid()
       await conn.rollback()
       return requestState.responseData
     }
