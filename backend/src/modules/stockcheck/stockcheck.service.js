@@ -14,7 +14,10 @@ const { readDetail } = require('./stockcheck.detail')
 const { lockedCandidates, assertSelectedProducts } = require('./stockcheck.candidates')
 const { saveItemContainerScans, saveLocationContainerScans } = require('./stockcheck.scan')
 const { assertFormalVersion, itemVersion, reviewVersion } = require('./stockcheck.versions')
-const { scopeLockedError, lockLocationScope, assertLocationInScope, readCountBooks, bookBaseline, recordCountScope, verifyCount } = require('./stockcheck.scope')
+const {
+  scopeLockedError, lockLocationScope, assertLocationInScope, readCountBooks, bookBaseline, recordCountScope, verifyCount,
+  readSurplusLabels, lockSurplusLabels, voidSurplusLabels,
+} = require('./stockcheck.scope')
 const getEnqueueQtyChangedContainerLabels = () => require('../print-jobs/print-jobs.service').enqueueQtyChangedContainerLabels
 
 const genNo = conn => generateDailyCode(conn, 'SC', 'inventory_checks', 'check_no')
@@ -701,19 +704,8 @@ async function cancel(id, scopeWarehouseIds = null, { draftOnly = false, pdaWare
     }
     const rule = assertStatusAction('stockcheck', 'cancel', checkRow.status)
     if (!draftOnly) {
-      const [surplusRows] = await conn.query(
-        `SELECT c.id AS container_id FROM inventory_check_surplus_entries e
-         JOIN inventory_containers c ON c.id=e.container_id AND c.source_ref_type='stockcheck_surplus'
-           AND c.source_ref_id=e.check_id AND c.warehouse_id=? AND c.status=? AND c.deleted_at IS NULL
-         WHERE e.check_id=? ORDER BY c.id FOR UPDATE`,
-        [checkRow.warehouse_id, CONTAINER_STATUS.PENDING_PUTAWAY, id],
-      )
-      if (surplusRows.length) {
-        const ids = surplusRows.map(row => row.container_id)
-        await conn.query(
-          'UPDATE inventory_containers SET status = ? WHERE id IN (?) AND status = ?',
-          [CONTAINER_STATUS.VOID, ids, CONTAINER_STATUS.PENDING_PUTAWAY],
-        )
+      const ids = await voidSurplusLabels(conn, checkRow)
+      if (ids.length) {
         await require('../print-jobs/print-jobs.service').voidPendingPrintJobsForContainers(conn, ids)
       }
     }
@@ -996,10 +988,7 @@ async function confirmSurplusBarcode(id, surplusId, { barcode }, scopeWarehouseI
     const checkRow = await lockStatusRow(conn, { table: 'inventory_checks', id, entityName: '盘点单' })
     assertInScope(scopeWarehouseIds, checkRow.warehouse_id, '盘点单')
     assertPdaWarehouse(checkRow, pdaWarehouseId)
-    const [[entry]] = await conn.query(
-      'SELECT * FROM inventory_check_surplus_entries WHERE id = ? AND check_id = ? FOR UPDATE',
-      [surplusId, id],
-    )
+    const [entry] = await readSurplusLabels(conn, checkRow, { surplusId, write: true })
     if (!entry) throw new AppError('盘盈建标记录不存在', 404)
     assertLocationInScope(await lockLocationScope(conn, checkRow), entry.location_id)
     if (String(barcode || '').trim().toUpperCase() !== String(entry.barcode || '').trim().toUpperCase()) {
@@ -1008,6 +997,7 @@ async function confirmSurplusBarcode(id, surplusId, { barcode }, scopeWarehouseI
     // 取消会作废未入库的条码。仍持有盘点单行锁时核对状态，已确认的同码重试只读原结果。
     if (entry.label_confirmed_at == null) {
       assertStatusAction('stockcheck', 'edit', checkRow.status)
+      await lockSurplusLabels(conn, checkRow, [entry])
       await conn.query(
         'UPDATE inventory_check_surplus_entries SET label_confirmed_at = NOW() WHERE id = ?',
         [surplusId],

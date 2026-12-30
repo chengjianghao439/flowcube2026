@@ -570,7 +570,7 @@ test('期初同批多箱一次按本仓和来源锁读，落账排他锁容器�
   const rows = labels.map(s => ({ ...s, id: s.container_id, initial_qty: 0.29, remaining_qty: '0.29' })).reverse()
   const reads = []
   const db = { async query(sql, values) {
-    assert.deepEqual(values, [labels.map(s => s.container_id), 6, 18])
+    assert.deepEqual(values, [labels.map(s => s.container_id), 6, 'import', 'stock_init', 18])
     reads.push(sql)
     return [rows]
   } }
@@ -608,9 +608,9 @@ test('期初取消和重核换标只分批作废本仓本批待上架原箱，�
     }
     assert.match(sql, /UPDATE inventory_containers SET status=3/)
     assert.match(sql, /warehouse_id=\? AND status=4 AND deleted_at IS NULL/)
-    assert.match(sql, /source_ref_type='stock_init' AND source_ref_id=\?/)
-    const [ids, wh, ref] = params
-    assert.deepEqual([wh, ref], [4, 55])
+    assert.match(sql, /source_type=\? AND source_ref_type=\? AND source_ref_id=\?/)
+    const [ids, wh, source, type, ref] = params
+    assert.deepEqual([wh, source, type, ref], [4, 'import', 'stock_init', 55])
     writes.push(ids)
     return [{ affectedRows: incomplete && ids.length === 1 ? 0 : ids.length }]
   } }
