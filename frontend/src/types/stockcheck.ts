@@ -77,7 +77,14 @@ export interface AbcClassRow {
   articleNumber: string | null; spec: string | null; color: string | null
   abcClass: 'A' | 'B' | 'C'; metricType: string; metricValue: number; cumulativePct: number; windowDays: number; computedAt: string
 }
-export interface CycleCandidate { productIds: number[]; scopeType: string; scopeValue: string }
+export interface AbcBasis {
+  warehouseId: number
+  metricType: 'sold_value' | 'stock_value' | null
+  windowDays: number | null
+  mixed: boolean
+  version: string
+}
+export interface CycleCandidate { productIds: number[]; scopeType: string; scopeValue: string; enabled?: boolean }
 export interface CycleRule {
   abcClass: 'A' | 'B' | 'C'
   intervalDays: number

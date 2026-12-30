@@ -54,11 +54,19 @@ const refreshItem = async (req, res, next) => {
     return successResponse(res, data, '账面数已刷新，请重新盘点该商品')
   } catch (e) { next(e) }
 }
+async function abcBasis(req, res, next) {
+  try {
+    const data = await cycle.getAbcBasis({
+      warehouseId: req.query.warehouseId, scopeWarehouseIds: req.user?.warehouseIds ?? null,
+    })
+    return successResponse(res, data, '查询成功')
+  } catch (error) { next(error) }
+}
 async function recomputeAbc(req, res, next) {
   try {
-    const { warehouseId, metricType, windowDays } = req.body ?? {}
+    const { warehouseId, metricType, windowDays, expectedVersion } = req.body ?? {}
     const result = await cycle.recomputeAbc({
-      warehouseId, metricType, windowDays, scopeWarehouseIds: req.user?.warehouseIds ?? null,
+      warehouseId, metricType, windowDays, expectedVersion, scopeWarehouseIds: req.user?.warehouseIds ?? null,
     })
     return successResponse(res, result, 'ABC 已重算')
   } catch (error) { next(error) }
@@ -111,4 +119,4 @@ const pendingScanChecks = async(req,res,next)=>{ try{return successResponse(res,
 const scanItems = async(req,res,next)=>{ try{return successResponse(res,await svc.getScanItems(+req.params.id,effectiveScopeOf(req)),'查询成功')}catch(e){next(e)} }
 const saveItemScans = async(req,res,next)=>{ try{const data=await svc.saveItemContainerScans(+req.params.id,+req.params.itemId,req.body.scans,getOperatorFromRequest(req),req.user?.warehouseIds??null,require('../../utils/requestKey').extractRequestKey(req),req.pda?.warehouseId??null,req.body.expectedFormalVersion??null);return successResponse(res,data,`已记录 ${data.scannedContainers} 个条码`)}catch(e){next(e)} }
 const saveLocationScans = async(req,res,next)=>{ try{const data=await svc.saveLocationContainerScans(+req.params.id,+req.params.locationId,req.body.scans,getOperatorFromRequest(req),req.user?.warehouseIds??null,extractRequestKey(req),req.pda?.warehouseId??null,req.body.expectedFormalVersion??null);const msg=data.mismatchCount>0?`库位 ${data.locationCode} 已记录 ${data.savedCount} 个条码（发现 ${data.mismatchCount} 个串位货）`:`库位 ${data.locationCode} 已记录 ${data.savedCount} 个条码`;return successResponse(res,data,msg)}catch(e){next(e)} }
-module.exports = { list, detail, create, confirm, removeDraftItem, update, requestApproval, approveDiff, rejectDiff, registerSurplus, confirmSurplusBarcode, submit, refreshItem, cancelDraft, cancel, recomputeAbc, listAbc, cycleCandidates, cycleRules, saveCycleRules, coverage, pendingScanChecks, scanItems, saveItemScans, saveLocationScans }
+module.exports = { list, detail, create, confirm, removeDraftItem, update, requestApproval, approveDiff, rejectDiff, registerSurplus, confirmSurplusBarcode, submit, refreshItem, cancelDraft, cancel, recomputeAbc, abcBasis, listAbc, cycleCandidates, cycleRules, saveCycleRules, coverage, pendingScanChecks, scanItems, saveItemScans, saveLocationScans }

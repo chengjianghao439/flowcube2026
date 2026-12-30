@@ -1,6 +1,6 @@
 const { pool } = require('../../config/db')
 const { readAbc } = require('./stockcheck.abc')
-const { recompute } = require('./stockcheck.abc-compute')
+const { recompute, readBasis } = require('./stockcheck.abc-compute')
 const AppError = require('../../utils/AppError')
 const { beijingTodayYmd } = require('../../utils/backendTime')
 const logger = require('../../utils/logger')
@@ -11,6 +11,10 @@ const { DEFAULT_INTERVAL, getRules, saveRules } = require('./stockcheck.cycle-ru
 
 function recomputeAbc(input) {
   return recompute(pool, input)
+}
+
+function getAbcBasis(input) {
+  return readBasis(pool, input)
 }
 
 function listAbc(query, options) {
@@ -200,4 +204,4 @@ async function getCoverage({ warehouseId = null, scopeWarehouseIds = null } = {}
   })
 }
 
-module.exports = { recomputeAbc, listAbc, getCycleCandidates, getCycleRules, saveCycleRules, runAutoCycleScheduling, getCoverage }
+module.exports = { recomputeAbc, getAbcBasis, listAbc, getCycleCandidates, getCycleRules, saveCycleRules, runAutoCycleScheduling, getCoverage }

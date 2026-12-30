@@ -7,7 +7,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { chooseSelectOption } from '@/test/chooseSelectOption'
 import AbcClassPage from './abc'
 
-const read = vi.hoisted(() => ({ list: vi.fn(), compute: vi.fn(), download: vi.fn(), manage: true }))
+const read = vi.hoisted(() => ({ list: vi.fn(), compute: vi.fn(), basis: vi.fn(), download: vi.fn(), manage: true }))
 vi.mock('@/hooks/useActiveWorkspaceTab', () => ({ useActiveWorkspaceTab: () => true }))
 vi.mock('@/hooks/useWarehouses', () => ({ useWarehousesActive: () => ({ data: [{ id: 7, name: '测试仓' }, { id: 8, name: '二号仓' }] }) }))
 vi.mock('@/hooks/usePermission', () => ({ usePermission: () => ({ can: () => read.manage }) }))
@@ -16,7 +16,7 @@ vi.mock('@/hooks/useDirtyGuard', () => ({ useDirtyGuard: vi.fn() }))
 vi.mock('@/lib/toast', () => ({ toast: { success: vi.fn(), error: vi.fn() } }))
 vi.mock('@/lib/exportDownload', () => ({ downloadExport: read.download }))
 vi.mock('@/api/stockcheck', () => ({
-  getAbcListApi: read.list, recomputeAbcApi: read.compute, getCycleRulesApi: async () => ({ rules: [] }),
+  getAbcListApi: read.list, getAbcBasisApi: read.basis, recomputeAbcApi: read.compute, getCycleRulesApi: async () => ({ rules: [] }),
   getCoverageApi: async () => [], saveCycleRulesApi: vi.fn(),
 }))
 
@@ -40,7 +40,8 @@ beforeEach(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
   vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} })
   read.list.mockReset().mockResolvedValue(result)
-  read.compute.mockReset().mockResolvedValue({ classified: 1 })
+  read.compute.mockReset().mockImplementation(async input => ({ ...input, classified: 1 }))
+  read.basis.mockReset().mockResolvedValue({ warehouseId: 7, metricType: 'stock_value', windowDays: null, mixed: false, version: '7:1:12' })
   read.download.mockReset().mockResolvedValue(undefined)
   read.manage = true
   host = document.createElement('div')
@@ -59,7 +60,7 @@ it('已保存库存口径不随重算表单切换，清空、零、负数或小�
   expect(host.textContent).not.toContain('90 天')
   await click(button('重算本仓分档'))
   const dialog = within(within(document.body).getByRole('dialog', { name: '重算本仓分档' }))
-  await chooseSelectOption(dialog.getByRole('combobox', { name: '分档统计口径' }), '按出库消耗金额')
+  await chooseSelectOption(await dialog.findByRole('combobox', { name: '分档统计口径' }), '按出库消耗金额')
   const field = dialog.getByLabelText('统计天数')
   const submit = dialog.getByRole('button', { name: '确认重算' })
   for (const value of ['', '0', '-1', '0.5']) {
@@ -71,7 +72,7 @@ it('已保存库存口径不随重算表单切换，清空、零、负数或小�
   expect(read.compute).not.toHaveBeenCalled()
   await fill(field, '31')
   await click(submit)
-  await vi.waitFor(() => expect(read.compute).toHaveBeenCalledWith({ warehouseId: 7, metricType: 'sold_value', windowDays: 31 }, expect.objectContaining({ skipGlobalError: true })))
+  await vi.waitFor(() => expect(read.compute).toHaveBeenCalledWith({ warehouseId: 7, metricType: 'sold_value', windowDays: 31, expectedVersion: '7:1:12' }, expect.objectContaining({ skipGlobalError: true })))
   await vi.waitFor(() => expect(read.list).toHaveBeenCalledTimes(2))
 })
 
@@ -140,11 +141,11 @@ it('重算默认沿用保存的库存口径，库存口径不传隐藏天数', a
   await view().findByText('缓冲铰链')
   await click(button('重算本仓分档'))
   const dialog = within(within(document.body).getByRole('dialog', { name: '重算本仓分档' }))
-  expect(dialog.getByRole('combobox').textContent).toBe('按库存占用金额')
+  expect((await dialog.findByRole('combobox')).textContent).toBe('按库存占用金额')
   expect(dialog.queryByLabelText('统计天数')).toBeNull()
   expect(dialog.getByText(/测试仓/).textContent).toContain('全部分档结果')
   await click(dialog.getByRole('button', { name: '确认重算' }))
-  await vi.waitFor(() => expect(read.compute).toHaveBeenCalledWith({ warehouseId: 7, metricType: 'stock_value' }, expect.objectContaining({ automaticReplay: false })))
+  await vi.waitFor(() => expect(read.compute).toHaveBeenCalledWith({ warehouseId: 7, metricType: 'stock_value', expectedVersion: '7:1:12' }, expect.objectContaining({ automaticReplay: false })))
 })
 
 it('出库消耗、库存占用混合的历史结果逐行显示口径，库存行没有统计窗口', async () => {
@@ -180,4 +181,96 @@ it('切离分档页立即取消未完成的多批读取，重新进入使用新�
   await view().findByText('缓冲铰链')
   expect(host.textContent).not.toContain('已放弃的旧批次')
   expect(read.list.mock.calls[1][1].aborted).toBe(false)
+})
+
+async function computeForm() {
+  await render()
+  await selectWarehouse()
+  await vi.waitFor(() => expect(button('重算本仓分档').hasAttribute('disabled')).toBe(false))
+  await click(button('重算本仓分档'))
+  return within(within(document.body).getByRole('dialog', { name: '重算本仓分档' }))
+}
+it('列表没有命中时也单独获取整仓口径，不能回退到 90 天', async () => {
+  read.list.mockResolvedValue({ list: [], pagination: { total: 0 }, snapshotId: '0-0' })
+  read.basis.mockResolvedValue({ warehouseId: 7, metricType: 'sold_value', windowDays: 21, mixed: false, version: '7:1:12' })
+  const form = await computeForm()
+  expect((await form.findByLabelText<HTMLInputElement>('统计天数')).value).toBe('21')
+  expect(read.basis).toHaveBeenCalledExactlyOnceWith(7, expect.any(AbortSignal))
+  await click(form.getByRole('button', { name: '取消' }))
+  expect(read.compute).not.toHaveBeenCalled()
+})
+
+it('重算期间同事提交新口径，保留输入并阻止再次写入，手动重新读取后按新版本确认', async () => {
+  read.compute.mockRejectedValueOnce(Object.assign(Error('本仓分档已更新'), { code: 'ABC_RESULTS_CHANGED', status: 409 }))
+  const form = await computeForm()
+  await chooseSelectOption(await form.findByRole('combobox'), '按出库消耗金额')
+  await fill(form.getByLabelText('统计天数'), '31')
+  await click(form.getByRole('button', { name: '确认重算' }))
+  expect(await form.findByText(/本仓分档已更新/)).toBeTruthy()
+  expect(form.getByRole('button', { name: '确认重算' }).hasAttribute('disabled')).toBe(true)
+  expect(form.getByLabelText<HTMLInputElement>('统计天数').value).toBe('31')
+  expect(read.compute).toHaveBeenCalledTimes(1)
+  read.basis.mockResolvedValueOnce({ warehouseId: 7, metricType: 'sold_value', windowDays: 60, mixed: false, version: '7:1:13' })
+  await click(form.getByRole('button', { name: '重新读取' }))
+  await vi.waitFor(() => expect(form.getByLabelText<HTMLInputElement>('统计天数').value).toBe('60'))
+  await click(form.getByRole('button', { name: '确认重算' }))
+  await vi.waitFor(() => expect(read.compute).toHaveBeenLastCalledWith({
+    warehouseId: 7, metricType: 'sold_value', windowDays: 60, expectedVersion: '7:1:13',
+  }, expect.objectContaining({ automaticReplay: false })))
+})
+
+it.each([{ warehouseId: 8 }, { version: '' }, { windowDays: 0, metricType: 'sold_value' }, { mixed: 'false' }])(
+  '整仓口径无法核实时不可带入其他仓、无效值或默认值 %#', async override => {
+    read.basis.mockResolvedValue({ warehouseId: 7, windowDays: null, metricType: 'stock_value', mixed: false, version: '7:1:12', ...override })
+    const form = await computeForm()
+    expect(await form.findByRole('alert')).toBeTruthy()
+    expect(form.queryByRole('button', { name: '确认重算' })).toBeNull()
+    expect(read.compute).not.toHaveBeenCalled()
+  })
+
+it('混合口径必须先显式选择，不能从当前筛选商品猜测', async () => {
+  read.basis.mockResolvedValue({ warehouseId: 7, windowDays: null, metricType: null, mixed: true, version: '7:2:25' })
+  const form = await computeForm()
+  expect(await form.findByText(/不一致/)).toBeTruthy()
+  const submit = form.getByRole('button', { name: '确认重算' })
+  expect(submit.hasAttribute('disabled')).toBe(true)
+  await chooseSelectOption(form.getByRole('combobox'), '按库存占用金额')
+  expect(submit.hasAttribute('disabled')).toBe(false)
+})
+
+it.each([{ warehouseId: 8 }, { classified: -1 }, { metricType: 'sold_value' }])('错仓错口径或非法数量不能提示重算成功 %#', async override => {
+  read.compute.mockResolvedValue({ warehouseId: 7, metricType: 'stock_value', classified: 12, ...override })
+  const form = await computeForm()
+  await click(await form.findByRole('button', { name: '确认重算' }))
+  expect((await form.findByRole('alert')).textContent).toMatch(/核对|核实/)
+  expect(form.getByRole('button', { name: '确认重算' }).hasAttribute('disabled')).toBe(true)
+  expect(read.compute).toHaveBeenCalledTimes(1)
+})
+
+it('断网后手工重新读取相同版本也能重新核对，不自动再次执行', async () => {
+  read.compute.mockRejectedValueOnce(Error('合成网络中断'))
+  const form = await computeForm()
+  await click(await form.findByRole('button', { name: '确认重算' }))
+  await click(await form.findByRole('button', { name: '重新读取' }))
+  await vi.waitFor(() => expect(form.getByRole('button', { name: '确认重算' }).hasAttribute('disabled')).toBe(false))
+  expect(read.basis).toHaveBeenCalledTimes(2)
+  expect(read.compute).toHaveBeenCalledTimes(1)
+  expect(form.getByRole('combobox').textContent).toBe('按库存占用金额')
+})
+
+it('切换服务器取消原口径读取并关闭旧窗口', async () => {
+  const { setApiClientBaseURL } = await import('@/api/client')
+  let signal: AbortSignal | undefined
+  read.basis.mockImplementationOnce((_warehouseId: number, value: AbortSignal) => {
+    signal = value
+    return new Promise(() => {})
+  })
+  const form = await computeForm()
+  expect(form.getByText(/正在读取/)).toBeTruthy()
+  try {
+    await act(async () => { setApiClientBaseURL('http://127.0.0.1:12443/api') })
+    expect(signal?.aborted).toBe(true)
+    expect(within(document.body).queryByRole('dialog', { name: '重算本仓分档' })).toBeNull()
+    expect(read.compute).not.toHaveBeenCalled()
+  } finally { await act(async () => { setApiClientBaseURL('/api') }) }
 })

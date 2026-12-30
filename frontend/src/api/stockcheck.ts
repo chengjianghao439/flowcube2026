@@ -2,7 +2,7 @@ import apiClient, { getApiClientBaseRevision, payloadClient as client } from './
 import { getOperationRequestStatusApi } from './operation-requests'
 import { useAuthStore } from '@/store/authStore'
 import type { PaginatedData } from '@/types'
-import type { StockCheck, CreateCheckParams, CreatedStockcheck, AbcClassRow, CycleCandidate, CycleRulesResult, CoverageRow, PendingScanCheck, ScanCheckDetail, SaveLocationScansResult } from '@/types/stockcheck'
+import type { StockCheck, CreateCheckParams, CreatedStockcheck, AbcBasis, AbcClassRow, CycleCandidate, CycleRulesResult, CoverageRow, PendingScanCheck, ScanCheckDetail, SaveLocationScansResult } from '@/types/stockcheck'
 import { SURPLUS_REQUEST_VERSION } from '@/types/stockcheck'
 import { withRequestKeyHeaders } from '@/lib/requestKey'
 export const getCheckListApi   = (params: object) => client.get<PaginatedData<StockCheck>>('/stockcheck', { params })
@@ -120,13 +120,19 @@ export const saveCheckLocationScansApi = (id: number, locationId: number, scans:
   )
 
 // 分批盘点 ABC / 候选（文档 08）
-export const recomputeAbcApi = (data: { warehouseId: number; metricType?: string; windowDays?: number }, config?: Parameters<typeof client.post>[2]) =>
-  client.post<{ warehouseId: number; metricType: string; windowDays: number; classified: number; totalMetric: number }>('/stockcheck/abc/recompute', data, config)
+export const getAbcBasisApi = (warehouseId: number, signal?: AbortSignal) =>
+  client.get<AbcBasis>('/stockcheck/abc/basis', {
+    params: { warehouseId }, signal, listMode: 'summary', skipGlobalError: true, automaticReplay: false, _erpApiFallbackTried: true,
+  })
+export const recomputeAbcApi = (data: { warehouseId: number; metricType: string; windowDays?: number; expectedVersion: string }, config?: Parameters<typeof client.post>[2]) =>
+  client.post<{ warehouseId: number; metricType: string; windowDays: number; classified: number; totalMetric: number }>('/stockcheck/abc/recompute', data, {
+    ...config, automaticReplay: false, _erpApiFallbackTried: true,
+  })
 type AbcPage = PaginatedData<AbcClassRow> & { snapshotId: string }
 export const getAbcListApi = (params: { warehouseId: number; abcClass?: string; keyword?: string }, signal?: AbortSignal) =>
   client.get<AbcPage | AbcClassRow[]>('/stockcheck/abc', { params, listBatchSize: 500, signal, skipGlobalError: true })
 export const getCycleCandidatesApi = (params: { warehouseId: number; scopeType?: string; scopeValue?: string }) =>
-  client.get<CycleCandidate>('/stockcheck/cycle/candidates', { params })
+  client.get<CycleCandidate>('/stockcheck/cycle/candidates', { params, skipGlobalError: true })
 export const getCycleRulesApi = (warehouseId?: number) =>
   client.get<CycleRulesResult>('/stockcheck/cycle/rules', { params: warehouseId ? { warehouseId } : {} })
 export const getCoverageApi = (params: { warehouseId?: number }) =>

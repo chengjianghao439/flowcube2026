@@ -7,7 +7,10 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '@/components/ui/dialog'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
-import { getCycleCandidatesApi, recomputeAbcApi } from '@/api/stockcheck'
+import { getCycleCandidatesApi } from '@/api/stockcheck'
+import { usePermission } from '@/hooks/usePermission'
+import { PERMISSIONS } from '@/lib/permission-codes'
+import RecomputeAbcDialog from './RecomputeAbcDialog'
 import { getLocationsApi } from '@/api/locations'
 import { WarehouseSelect } from '@/components/shared/WarehouseSelect'
 import type { Location } from '@/types/locations'
@@ -30,7 +33,9 @@ export default function StockcheckCreateDialog({ create, warehouses, onClose }: 
   const [selectedLocationIds, setSelectedLocationIds] = useState<number[]>([])
   const [locationKeyword, setLocationKeyword] = useState('')
   const [createLocked, setCreateLocked] = useState(false)
-  const [recomputingAbc, setRecomputingAbc] = useState(false)
+  const { can } = usePermission()
+  const canReadAbc = can(PERMISSIONS.STOCKCHECK_ABC_VIEW)
+  const canManageAbc = canReadAbc && can(PERMISSIONS.STOCKCHECK_ABC_MANAGE)
   const [validationAttempted, setValidationAttempted] = useState(false)
   const selectedWarehouse = warehouses.find(warehouse => String(warehouse.id) === whId)
   const warehouseError = validationAttempted && !selectedWarehouse ? '请选择仓库' : ''
@@ -46,7 +51,7 @@ export default function StockcheckCreateDialog({ create, warehouses, onClose }: 
     previous.current = !!pending
   }, [pending, create, onClose])
   const damaged = !!selectedWarehouse && create.unreadable?.has(selectedWarehouse.id)
-  const busy = create.isPending || createLocked || recomputingAbc
+  const busy = create.isPending || createLocked
   const [error, setError] = useState('')
 
   const [warehouseLocations, setWarehouseLocations] = useState<Location[]>([])
@@ -94,14 +99,21 @@ export default function StockcheckCreateDialog({ create, warehouses, onClose }: 
     setError('')
     try {
       setCreateLocked(true)
+      const base = { warehouseId: wh.id, warehouseName: wh.name, remark: remark || undefined }
       if (checkMode === 'abc') {
+        if (!canReadAbc) { setError('当前没有查看分档权限，请重新选择盘点方式'); return }
         const cand = await getCycleCandidatesApi({ warehouseId: wh.id, scopeType: 'abc', scopeValue: abcClass })
-        if (!cand || !cand.productIds.length) { toast.warning(`${abcClass} 类当前没有到期未盘的商品（可先重算分档，或改用全盘）`); return }
-        await create.mutateAsync({ warehouseId:wh.id, warehouseName:wh.name, remark:remark||undefined, checkType:2, scopeType:'abc', scopeValue:abcClass, productIds:cand.productIds })
+        if (cand?.scopeType !== 'abc' || cand.scopeValue !== abcClass || !Array.isArray(cand.productIds)) {
+          setError('返回的候选与当前档位不符，请重新查询')
+          return
+        }
+        if (cand.enabled === false) { setError(abcClass + ' 类分批盘点规则已停用，请核对本仓规则'); return }
+        if (!cand.productIds.length) { setError(abcClass + ' 类当前没有到期未盘的商品'); return }
+        await create.mutateAsync({ ...base, checkType: 2, scopeType: 'abc', scopeValue: abcClass, productIds: cand.productIds })
       } else if (checkMode === 'location') {
-        await create.mutateAsync({ warehouseId:wh.id, warehouseName:wh.name, remark:remark||undefined, checkType:2, scopeType:'location', locationIds:selectedLocationIds })
+        await create.mutateAsync({ ...base, checkType: 2, scopeType: 'location', locationIds: selectedLocationIds })
       } else {
-        await create.mutateAsync({ warehouseId:wh.id, warehouseName:wh.name, remark:remark||undefined })
+        await create.mutateAsync(base)
       }
       onClose()
     } catch (err) {
@@ -118,7 +130,11 @@ export default function StockcheckCreateDialog({ create, warehouses, onClose }: 
         {pending && selectedWarehouse ? (
           <StockcheckRecovery key={pending.requestKey} record={pending} create={create} warehouse={selectedWarehouse.name} onClose={onClose} />
         ) : <>
-        <DialogHeader description={<>{checkMode==='abc'?'分批盘点：只拉该档位到期未盘的商品（不停机）':checkMode==='location'?'按库位抽盘：只拉所选库位当前在库商品，PDA 可按货架逐格扫并抓串位货':'全盘：拉该仓库所有有库存的商品'}作为盘点明细</>}><DialogTitle>新建盘点单</DialogTitle></DialogHeader>
+        <DialogHeader description={checkMode === 'abc' ? '仅下发本仓所选档位中到期未盘的商品。'
+          : checkMode === 'location' ? '盘点所选库位的在库商品，仓库人员可在 PDA 上逐格扫码核对串位货。'
+            : '盘点本仓所有有库存的商品，仓库人员在 PDA 上扫码执行。'}>
+          <DialogTitle>新建盘点单</DialogTitle>
+        </DialogHeader>
         <form id={createFormId} onSubmit={handleCreate} className="fc-form-dialog-body desktop-entry-controls space-y-4">
           <fieldset disabled={busy} className="min-w-0 space-y-4">
             <div className="space-y-1" data-entry-field="warehouse">
@@ -141,33 +157,29 @@ export default function StockcheckCreateDialog({ create, warehouses, onClose }: 
             </div>
             <div className="space-y-1">
               <Label htmlFor={`${createFormId}-method`}>盘点方式</Label>
-              <Select disabled={busy} value={checkMode} onValueChange={v => setCheckMode(v as 'full'|'abc'|'location')}>
+              <Select disabled={busy} value={checkMode} onValueChange={v => { setError(''); setCheckMode(v as 'full' | 'abc' | 'location') }}>
                 <SelectTrigger id={`${createFormId}-method`} className="h-9 w-full"><SelectValue /></SelectTrigger>
                 <SelectContent>
-                  <SelectItem value="full">全盘（盘全仓所有有货商品）</SelectItem>
-                  <SelectItem value="abc">分批盘点（按档位，不停机）</SelectItem>
-                  <SelectItem value="location">按库位抽盘（指定货架库位并抓串位货）</SelectItem>
+                  <SelectItem value="full">全盘</SelectItem>
+                  {canReadAbc && <SelectItem value="abc">分批盘点（按档位）</SelectItem>}
+                  <SelectItem value="location">按库位抽盘</SelectItem>
                 </SelectContent>
               </Select>
             </div>
-            {checkMode==='abc' && (
+            {checkMode === 'abc' && canReadAbc && (
               <div className="space-y-1">
                 <div className="flex items-center justify-between">
                   <Label htmlFor={`${createFormId}-abc`}>档位</Label>
-                  <Button type="button" size="sm" variant="ghost" className="h-7 text-xs" loading={recomputingAbc} disabled={!whId || recomputingAbc || create.isPending || createLocked} onClick={async () => {
-                    const w = warehouses?.find(x=>String(x.id)===whId); if(!w){ toast.warning('请先选仓库'); return }
-                    try { setRecomputingAbc(true); const r = await recomputeAbcApi({ warehouseId: w.id }); toast.success(`已重算 ${r!.classified} 个商品的分档`) } catch { toast.error('重算失败') } finally { setRecomputingAbc(false) }
-                  }}>{recomputingAbc ? '重算中…' : '重算本仓分档'}</Button>
+                  {canManageAbc && <RecomputeAbcDialog warehouseId={selectedWarehouse?.id ?? 0}
+                    warehouseName={selectedWarehouse?.name} compact disabled={busy} />}
                 </div>
-                <Select disabled={busy} value={abcClass} onValueChange={v => setAbcClass(v as 'A'|'B'|'C')}>
+                <Select disabled={busy} value={abcClass} onValueChange={v => { setError(''); setAbcClass(v as 'A' | 'B' | 'C') }}>
                   <SelectTrigger id={`${createFormId}-abc`} aria-describedby={`${createFormId}-abc-help`} className="h-9 w-full"><SelectValue /></SelectTrigger>
                   <SelectContent>
-                    <SelectItem value="A">A 类（高周转，盘点更频繁）</SelectItem>
-                    <SelectItem value="B">B 类（中周转）</SelectItem>
-                    <SelectItem value="C">C 类（低周转，盘点频率低）</SelectItem>
+                    {['A', 'B', 'C'].map(value => <SelectItem key={value} value={value}>{value} 类</SelectItem>)}
                   </SelectContent>
                 </Select>
-                <p id={`${createFormId}-abc-help`} className="text-xs text-muted-foreground">只盘该类到期未盘的商品。首次分批盘点前请先「重算本仓分档」。</p>
+                <p id={`${createFormId}-abc-help`} className="text-xs text-muted-foreground">每批商品数按本仓规则的上限确定。</p>
               </div>
             )}
             {checkMode==='location' && (

@@ -27,14 +27,50 @@ function parseDays(value) {
   return days
 }
 
+// 分档页可能已经筛选或没有命中。重算取整仓的已保存口径，不需要加载商品明细。
+async function readBasis(db, { warehouseId, scopeWarehouseIds = null }) {
+  const wid = warehouseFilter(warehouseId, { required: true })
+  assertInScope(scopeWarehouseIds, wid, 'ABC分类')
+  return basisForWarehouse(db, wid)
+}
+
+async function basisForWarehouse(db, wid) {
+  const [[row]] = await db.query(
+    `SELECT w.id, COUNT(a.id) AS total, CAST(COALESCE(SUM(a.id),0) AS CHAR) AS id_sum,
+            MIN(a.metric_type) AS min_metric, MAX(a.metric_type) AS max_metric,
+            MIN(a.window_days) AS min_days, MAX(a.window_days) AS max_days
+       FROM inventory_warehouses w LEFT JOIN product_abc_classes a ON a.warehouse_id=w.id
+      WHERE w.id=? AND w.is_active=1 AND w.deleted_at IS NULL
+      GROUP BY w.id`, [wid],
+  )
+  if (!row) throw new AppError('仓库不存在或已停用', 404, 'WAREHOUSE_NOT_FOUND')
+  const stock = row.min_metric === 'stock_value' && row.max_metric === 'stock_value'
+  const sales = row.min_metric === 'sold_value' && row.max_metric === 'sold_value'
+    && row.min_days > 0 && row.min_days === row.max_days
+  return {
+    warehouseId: wid, version: [wid, row.total, row.id_sum].join(':'),
+    metricType: stock ? 'stock_value' : sales ? 'sold_value' : null,
+    windowDays: sales ? Number(row.min_days) : null,
+    mixed: Number(row.total) > 0 && !sales && !stock,
+  }
+}
+
 // 聚合前独占目标仓的档案行，同仓其他重算等提交后再读取来源。来源商品及容器只做一致性读。
-async function classify(conn, warehouseId, metricType, days) {
+async function classify(conn, warehouseId, metricType, days, expectedVersion) {
   const [[warehouse]] = await conn.query(
     `SELECT id, DATEDIFF(CURDATE(), '1000-01-01') AS max_days
        FROM inventory_warehouses WHERE id=? AND is_active=1 AND deleted_at IS NULL FOR UPDATE`, [warehouseId],
   )
   if (!warehouse) throw new AppError('仓库不存在或已停用', 404, 'WAREHOUSE_NOT_FOUND')
   if (days > warehouse.max_days) throw new AppError('统计天数超出日期范围', 400, 'ABC_WINDOW_INVALID')
+
+  if (expectedVersion !== undefined) {
+    // 首个一致性读在仓库锁之后。同仓另一个发布者先提交时，本次必须看到新版本。
+    const current = await basisForWarehouse(conn, warehouseId)
+    if (current.version !== expectedVersion) {
+      throw new AppError('本仓分档结果已更新，请核对最新统计口径后再重算', 409, 'ABC_RESULTS_CHANGED')
+    }
+  }
 
   // 只在两个固定 SQL 模板中选择。数量×成本按原 DECIMAL 精度排序，先比较再舍入显示占比。
   const stock = metricType === 'stock_value'
@@ -56,15 +92,19 @@ async function classify(conn, warehouseId, metricType, days) {
   return rows
 }
 
-async function recompute(pool, { warehouseId, metricType = 'sold_value', windowDays = 90, scopeWarehouseIds = null }) {
+async function recompute(pool, { warehouseId, metricType = 'sold_value', windowDays = 90, expectedVersion, scopeWarehouseIds = null }) {
   const wid = warehouseFilter(warehouseId, { required: true })
   assertInScope(scopeWarehouseIds, wid, 'ABC分类')
   if (metricType !== 'sold_value' && metricType !== 'stock_value') {
     throw new AppError('分档统计口径无效', 400, 'ABC_METRIC_INVALID')
   }
+  if (expectedVersion !== undefined && (typeof expectedVersion !== 'string'
+    || !/^[1-9]\d{0,19}:(?:0|[1-9]\d{0,19}):(?:0|[1-9]\d{0,39})$/.test(expectedVersion))) {
+    throw new AppError('分档结果版本无效，请重新核对', 400, 'ABC_VERSION_INVALID')
+  }
   const days = parseDays(windowDays)
   return withTransaction(async conn => {
-    const rows = await classify(conn, wid, metricType, days)
+    const rows = await classify(conn, wid, metricType, days, expectedVersion)
     await conn.query('DELETE FROM product_abc_classes WHERE warehouse_id=?', [wid])
     for (let i = 0; i < rows.length; i += 500) {
       const batch = rows.slice(i, i + 500).map(r => [
@@ -83,4 +123,4 @@ async function recompute(pool, { warehouseId, metricType = 'sold_value', windowD
   }, { pool })
 }
 
-module.exports = { recompute }
+module.exports = { recompute, readBasis }

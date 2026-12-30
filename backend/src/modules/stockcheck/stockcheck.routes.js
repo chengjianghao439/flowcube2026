@@ -92,6 +92,7 @@ router.get('/',              pdaSessionOptional(), requirePermission(PERMISSIONS
 // ABC/循环盘与 PDA 扫码盘点接口须在 /:id 之前注册，否则 /abc、/scan 会被 /:id 误匹配
 router.get('/scan/pending',     pdaSessionOptional(), requirePermission(PERMISSIONS.STOCKCHECK_VIEW), ctrl.pendingScanChecks)
 router.get('/abc',              requirePermission(PERMISSIONS.STOCKCHECK_ABC_VIEW), ctrl.listAbc)
+router.get('/abc/basis',        requirePermission(PERMISSIONS.STOCKCHECK_ABC_VIEW), ctrl.abcBasis)
 router.post('/abc/recompute',   requirePermission(PERMISSIONS.STOCKCHECK_ABC_MANAGE), ctrl.recomputeAbc)
 router.get('/cycle/candidates', requirePermission(PERMISSIONS.STOCKCHECK_ABC_VIEW), ctrl.cycleCandidates)
 router.get('/cycle/rules',      requirePermission(PERMISSIONS.STOCKCHECK_ABC_VIEW), ctrl.cycleRules)

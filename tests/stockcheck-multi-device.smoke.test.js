@@ -209,12 +209,39 @@ test('盘点同仓双人双机会话、冲突回执、串位、零盘、落账�
     }
   })
 
+  await t.test('ABC 整仓统计口径独立读取，HTTP 传递原版本，冲突时不覆盖', async () => {
+    const base = '/api/stockcheck/abc'
+    const warehouseId = warehouse.id
+    const old = await http.post(base + '/recompute', { token, json: { warehouseId, expectedVersion: warehouseId + ':1:900000000000' } })
+    assert.equal(old.status, 409)
+    assert.equal(old.data.code, 'ABC_RESULTS_CHANGED')
+    for (const query of ['', '?warehouseId=' + warehouseId + '.0', '?warehouseId=1&warehouseId=2']) {
+      assert.equal((await http.get(base + '/basis' + query, { token })).status, 400)
+    }
+    const readBasis = async () => ok(await http.get(base + '/basis?warehouseId=' + warehouseId, { token }), '整仓统计口径')
+    const before = await readBasis()
+    assert.equal(before.warehouseId, warehouseId)
+    assert.ok(before.version)
+    const initial = ok(await http.post(base + '/recompute', {
+      token, json: { warehouseId, metricType: 'stock_value', expectedVersion: before.version },
+    }), '按当前版本重算')
+    assert.ok(initial.classified > 0)
+    const after = await readBasis()
+    assert.equal(after.metricType, 'stock_value')
+    assert.equal(after.windowDays, null)
+    assert.notEqual(after.version, before.version)
+    const stale = await http.post(base + '/recompute', { token, json: { warehouseId, expectedVersion: before.version } })
+    assert.equal(stale.status, 409)
+    assert.deepEqual(await readBasis(), after)
+  })
+
   await t.test('ABC 重算接口拒绝错误口径与无效统计天数，不把空值改成默认配置', async () => {
     const base = { warehouseId: warehouse.id }
     for (const extra of [
       { warehouseId: warehouse.id + 'e0' }, { warehouseId: [warehouse.id] },
       { windowDays: 0 }, { windowDays: null }, { windowDays: '1e2' }, { windowDays: [30] },
       { metricType: '' }, { metricType: 'other' }, { metricType: null },
+      { expectedVersion: '' }, { expectedVersion: null }, { expectedVersion: ['1:0:0'] }, { expectedVersion: '1e0:1:1' },
     ]) {
       const res = await http.post('/api/stockcheck/abc/recompute', { token, json: { ...base, ...extra } })
       assert.equal(res.status, 400, JSON.stringify(extra))

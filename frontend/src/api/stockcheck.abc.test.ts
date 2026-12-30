@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, expect, it, vi } from 'vitest'
 import apiClient from './client'
-import { getAbcListApi } from './stockcheck'
+import { getAbcListApi, getAbcBasisApi, recomputeAbcApi } from './stockcheck'
 
 afterEach(() => { vi.restoreAllMocks() })
 
@@ -44,4 +44,20 @@ it('其他列表仍按 200 条起读，分档在首批返回前取消不会续�
   await expect(request).rejects.toMatchObject({ name: 'AbortError' })
   expect(get).toHaveBeenCalledTimes(1)
   expect(get.mock.calls[0][1]?.signal).toBe(controller.signal)
+})
+
+it('重算只查本仓保存口径，附版本提交，不自动换服务重发', async () => {
+  const basis = { warehouseId: 8, metricType: 'stock_value', windowDays: null, mixed: false, version: '8:1:12' }
+  const get = vi.spyOn(apiClient, 'get').mockImplementation(async (_url, config) => ({ config, data: { success: true, data: basis } }) as never)
+  const { signal } = new AbortController()
+  expect(await getAbcBasisApi(8, signal)).toEqual(basis)
+  expect(get).toHaveBeenCalledExactlyOnceWith('/stockcheck/abc/basis', expect.objectContaining({
+    params: { warehouseId: 8 }, signal, automaticReplay: false, _erpApiFallbackTried: true, skipGlobalError: true,
+  }))
+  const post = vi.spyOn(apiClient, 'post').mockResolvedValue({ data: { success: true, data: { classified: 1 } } })
+  const body = { warehouseId: 8, metricType: 'stock_value', expectedVersion: '8:1:12' }
+  await recomputeAbcApi(body)
+  expect(post).toHaveBeenCalledExactlyOnceWith('/stockcheck/abc/recompute', body, expect.objectContaining({
+    automaticReplay: false, _erpApiFallbackTried: true,
+  }))
 })

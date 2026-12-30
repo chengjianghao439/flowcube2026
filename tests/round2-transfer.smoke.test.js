@@ -72,6 +72,15 @@ test('R2-06 creation rejects both warehouses outside scope without inserting',as
  const result=await http('outside-create','POST','/api/transfer',payload(2,3,[item(1)]));assert.equal(result.status,403)
  const [[after]]=await q('SELECT COUNT(*) n FROM transfer_orders'); assert.equal(after.n,before.n)
 })
+test('盘点下发权限不包含本仓商品分档读取及重算权限', async () => {
+  const { http, wh } = ctx
+  const warehouseId = wh[0]
+  const basis = await http('abc-basis-denied', 'GET', '/api/stockcheck/abc/basis?warehouseId=' + warehouseId)
+  assert.equal(basis.status, 403)
+  assert.equal(basis.response.data?.version, undefined)
+  const compute = await http('abc-change-denied', 'POST', '/api/stockcheck/abc/recompute', { warehouseId, metricType: 'stock_value' })
+  assert.equal(compute.status, 403)
+})
 test('调拨和盘点并发创建后，同键返回同一单号并可按原 action 查询', async () => {
   const { http, receipt, item, payload, suffix, wh } = ctx
   const cases = [

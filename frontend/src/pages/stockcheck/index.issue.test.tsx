@@ -12,7 +12,7 @@ import type { PendingCheck } from '@/lib/stockcheckCreate'
 
 const f = vi.hoisted(() => ({
   post: vi.fn(), receipt: vi.fn(), candidates: vi.fn(), invalidate: vi.fn(), success: vi.fn(), error: vi.fn(), warning: vi.fn(),
-  locations: vi.fn(), manage: true, view: true, compute: vi.fn(), results: vi.fn(),
+  locations: vi.fn(), manage: true, view: true, compute: vi.fn(), results: vi.fn(), basis: vi.fn(),
 }))
 vi.mock('@/hooks/useStockCheck', async original => ({
   ...await original<typeof import('@/hooks/useStockCheck')>(),
@@ -21,7 +21,7 @@ vi.mock('@/hooks/useStockCheck', async original => ({
 vi.mock('@/hooks/useWarehouses', () => ({ useWarehousesActive: () => ({ data: [{ id: 8, name: '合成仓' }, { id: 9, name: '另一仓' }] }) }))
 vi.mock('@/api/stockcheck', async original => ({
   ...await original<typeof import('@/api/stockcheck')>(),
-  createCheckApi: f.post, getCycleCandidatesApi: f.candidates, recomputeAbcApi: f.compute, getAbcListApi: f.results,
+  createCheckApi: f.post, getCycleCandidatesApi: f.candidates, recomputeAbcApi: f.compute, getAbcListApi: f.results, getAbcBasisApi: f.basis,
 }))
 vi.mock('@/api/locations', () => ({ getLocationsApi: f.locations }))
 vi.mock('@/api/operation-requests', () => ({ getOperationRequestStatusApi: f.receipt }))
@@ -60,6 +60,7 @@ beforeEach(async () => {
   localStorage.clear()
   vi.resetAllMocks()
   f.manage = f.view = true
+  f.basis.mockResolvedValue({ warehouseId: 8, metricType: 'stock_value', windowDays: null, mixed: false, version: '8:20:350' })
   useAuthStore.getState().login('synthetic', null, { id: 1, username: 'synthetic', realName: '合成', roleName: '合成', roleId: 1, permissions: [] })
   client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } })
   await mount()
@@ -100,7 +101,7 @@ test('下发超时后不再显示可修改的表单，关闭后仍能在原仓�
 })
 
 test('候选响应等待期间不可修改或再次提交；原键重试时不重取候选', async () => {
-  let resolve!: (value: { productIds: number[] }) => void
+  let resolve!: (value: { productIds: number[]; scopeType: string; scopeValue: string; enabled: boolean }) => void
   f.candidates.mockReturnValueOnce(new Promise(done => { resolve = done }))
   f.post.mockRejectedValueOnce(Error('合成超时'))
   await open()
@@ -109,7 +110,7 @@ test('候选响应等待期间不可修改或再次提交；原键重试时不�
   expect(dialog().getByRole('combobox', { name: '选择仓库' }).matches(':disabled')).toBe(true)
   expect(dialog().getByRole('textbox', { name: '备注' }).matches(':disabled')).toBe(true)
   expect(dialog().getByRole('button', { name: '取消' }).matches(':disabled')).toBe(true)
-  await act(async () => { resolve({ productIds: [22, 19] }) })
+  await act(async () => { resolve({ productIds: [22, 19], scopeType: 'abc', scopeValue: 'A', enabled: true }) })
   await sent()
   f.receipt.mockResolvedValue({ status: 'not_found', data: null, stockcheckCreateVersion: 2 })
   await click('查询下发结果', dialog())
@@ -172,4 +173,67 @@ test('切换会话不得继承原仓、原备注与已选的盘点范围', async
   expect(dialog().getByRole<HTMLInputElement>('textbox', { name: '备注' }).value).toBe('')
   expect(dialog().getByRole('combobox', { name: '选择仓库' }).textContent).not.toContain('合成仓')
   expect(f.post).not.toHaveBeenCalled()
+})
+
+async function batchForm() {
+  await open()
+  await chooseSelectOption(dialog().getByRole('combobox', { name: '盘点方式' }), /分批盘点/)
+}
+test('下发中的重算只打开全仓确认，沿用已存口径，不冒泡触发下发', async () => {
+  f.compute.mockResolvedValue({ warehouseId: 8, metricType: 'stock_value', windowDays: 90, classified: 18 })
+  await batchForm()
+  expect(f.basis).not.toHaveBeenCalled()
+  await click('重算本仓分档')
+  expect(f.compute).not.toHaveBeenCalled()
+  const modal = within(page().getByRole('dialog', { name: '重算本仓分档' }))
+  const method = await modal.findByRole('combobox', { name: '分档统计口径' })
+  expect(method.textContent).toContain('库存占用金额')
+  expect(modal.queryByRole('textbox')).toBeNull()
+  expect(modal.getByText(/合成仓/)).toBeTruthy()
+  expect(modal.getByText(/自动排程/)).toBeTruthy()
+  expect(f.results).not.toHaveBeenCalled()
+  await click('确认重算', modal)
+  expect(f.compute).toHaveBeenCalledExactlyOnceWith({ warehouseId: 8, metricType: 'stock_value', expectedVersion: '8:20:350' },
+    expect.objectContaining({ automaticReplay: false, skipGlobalError: true }))
+  expect(await page().findByText(/已重算 18 个商品/)).toBeTruthy()
+  expect(dialog().getByRole('combobox', { name: '选择仓库' }).textContent).toContain('合成仓')
+  expect(f.candidates).not.toHaveBeenCalled()
+  expect(f.post).not.toHaveBeenCalled()
+})
+
+test('可查看但不能管理分档时只可选档，不提供重算入口', async () => {
+  f.manage = false
+  await batchForm()
+  expect(dialog().getByRole('combobox', { name: '档位' })).toBeTruthy()
+  expect(dialog().queryByRole('button', { name: '重算本仓分档' })).toBeNull()
+  expect(dialog().getByText(/每批商品数/).textContent).not.toContain('重算本仓')
+  expect(f.basis).not.toHaveBeenCalled()
+})
+test('没有查看分档权限时仍可全盘、按库位盘点，不显示无权使用的分批入口', async () => {
+  f.view = false
+  await open()
+  const method = dialog().getByRole('combobox', { name: '盘点方式' })
+  await act(async () => {
+    method.focus()
+    method.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, key: 'ArrowDown' }))
+  })
+  expect(page().getByRole('option', { name: /全盘/ })).toBeTruthy()
+  expect(page().getByRole('option', { name: /按库位/ })).toBeTruthy()
+  expect(page().queryByRole('option', { name: /分批盘点/ })).toBeNull()
+  expect(f.candidates).not.toHaveBeenCalled()
+})
+test.each([
+  [{ enabled: false, productIds: [], scopeType: 'abc', scopeValue: 'A' }, /已停用/],
+  [{ enabled: true, productIds: [], scopeType: 'abc', scopeValue: 'A' }, /没有到期/],
+  [{ enabled: true, productIds: [1], scopeType: 'abc', scopeValue: 'B' }, /不符/],
+  [{ enabled: true, productIds: [1], scopeType: 'zone', scopeValue: 'A' }, /不符/],
+] as const)('停用、空候选与错档区分提示，不建议扩大成全仓 %#', async (response, text) => {
+  f.candidates.mockResolvedValueOnce(response)
+  await batchForm()
+  await click('下发任务')
+  const alert = dialog().getByRole('alert')
+  expect(alert.textContent).toMatch(text)
+  expect(alert.textContent).not.toMatch(/全盘|重算/)
+  expect(f.post).not.toHaveBeenCalled()
+  expect(f.compute).not.toHaveBeenCalled()
 })
