@@ -10,7 +10,8 @@ const { lockStatusRow, compareAndSetStatus } = require('../../utils/statusTransi
 const { beginCreationOperationRequest, beginResourceOperationRequest, completeOperationRequest } = require('../../utils/operationRequest')
 const { outboundScanIntent } = require('../warehouse-tasks/outbound-scan-intent')
 const { MOVE_TYPE, writeInventoryLog } = require('../../engine/inventoryEngine')
-const { deductFromSpecificContainers, getStockProjection, lockStockDimension, SOURCE_TYPE } = require('../../engine/containerEngine')
+const { deductFromSpecificContainers, lockStockDimension, SOURCE_TYPE } = require('../../engine/containerEngine')
+const { prepareApplication } = require('./stock-outbound.application')
 
 const STATUS_NAME = { 1: '草稿', 2: '待出库', 3: '已完成', 4: '已取消' }
 const REASON_LABELS = {
@@ -201,50 +202,7 @@ async function create({ warehouseId, reasonType = 'other', remark = null, items 
       await conn.rollback()
       return requestState.responseData
     }
-    const [[wh]] = await conn.query(
-      'SELECT id, name FROM inventory_warehouses WHERE id = ? AND deleted_at IS NULL AND is_active = 1 FOR SHARE',
-      [warehouseId],
-    )
-    if (!wh) throw new AppError('出库仓库不存在或已停用', 404)
-
-    const pids = [...new Set(items.map(i => Number(i.productId)))].sort((a, b) => a - b)
-    const [prodRows] = await conn.query(
-      'SELECT id, code, name, unit FROM product_items WHERE id IN (?) AND deleted_at IS NULL FOR SHARE',
-      [pids],
-    )
-    const prodMap = new Map(prodRows.map(p => [Number(p.id), p]))
-    await assertQtyPrecision(conn, items.map(i => ({ productId: Number(i.productId), qty: Number(i.quantity), label: '申请出库数量' })))
-    const normalizedItems = items.map(item => {
-      const prod = prodMap.get(Number(item.productId))
-      if (!prod) throw new AppError(`商品 #${item.productId} 不存在`, 404)
-      const q = roundQty(Number(item.quantity))
-      if (!(q > 0)) throw new AppError(`商品「${prod.name}」出库数量必须大于 0`, 400)
-      return {
-        productId: Number(prod.id),
-        productCode: prod.code || '',
-        productName: prod.name || '',
-        unit: prod.unit || '',
-        requiredQty: q,
-        supplierId: item.supplierId ? Number(item.supplierId) : null,
-        unitPrice: item.unitPrice != null ? Number(item.unitPrice) : null,
-        remark: item.remark || null,
-      }
-    })
-
-    // 下发前只做只读可用量预检（不改容器，不预占现货）
-    if (submit) {
-      const qtyByProduct = new Map()
-      for (const it of normalizedItems) {
-        qtyByProduct.set(it.productId, roundQty((qtyByProduct.get(it.productId) || 0) + it.requiredQty))
-      }
-      for (const [pid, reqQty] of qtyByProduct.entries()) {
-        const { available } = await getStockProjection(conn, { productId: pid, warehouseId: Number(warehouseId) })
-        if (available + 1e-9 < reqQty) {
-          const prod = prodMap.get(pid)
-          throw new AppError(`商品「${prod?.name || pid}」当前可用库存 ${available} 不足申请量 ${reqQty}`, 400)
-        }
-      }
-    }
+    const { warehouse: wh, normalizedItems } = await prepareApplication(conn, payload)
 
     const orderNo = await generateDailyCode(conn, 'QTCK', 'stock_outbound_orders', 'order_no')
     const initialStatus = submit ? 2 : 1
@@ -306,9 +264,11 @@ async function submitOrder(id, scopeWarehouseIds = null) {
     })
     assertInScope(scopeWarehouseIds, row.warehouse_id, '其他出库申请单')
     if (Number(row.status) !== 1) throw new AppError('只有草稿状态的其他出库申请单可提交下发', 409)
-    const [items] = await conn.query('SELECT product_id, product_name, required_qty FROM stock_outbound_order_items WHERE order_id = ? ORDER BY id', [id])
-    if (!items.length) throw new AppError('申请单无商品明细', 400)
-    await assertQtyPrecision(conn, items.map(i => ({ productId: i.product_id, qty: i.required_qty, label: '申请出库数量' })))
+    const [items] = await conn.query(
+      'SELECT product_id AS productId, required_qty AS quantity, unit_price AS unitPrice FROM stock_outbound_order_items WHERE order_id = ? ORDER BY id FOR SHARE',
+      [id],
+    )
+    await prepareApplication(conn, { warehouseId: Number(row.warehouse_id), items, submit: true })
     await compareAndSetStatus(conn, {
       table: 'stock_outbound_orders', id, fromStatus: 1, toStatus: 2, entityName: '其他出库申请单',
       extraSet: { submitted_at: new Date() },

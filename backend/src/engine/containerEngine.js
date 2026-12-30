@@ -691,7 +691,8 @@ async function getStockProjections(conn, pairs) {
     for (const [productId, warehouseId] of batch) {
       const key = `${productId}:${warehouseId}`
       const quantity = quantities.get(key) || 0, reserved = reservations.get(key) || 0
-      result.set(key, { quantity, reserved, available: Math.max(0, quantity - reserved) })
+      const available = Math.max(0, Math.round(quantity * 100) - Math.round(reserved * 100)) / 100
+      result.set(key, { quantity, reserved, available })
     }
   }
   return result

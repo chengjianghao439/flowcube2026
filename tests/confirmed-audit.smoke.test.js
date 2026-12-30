@@ -250,3 +250,7 @@ test('a later stockcheck shortage is rejected before the first container write',
   finally { pool.getConnection = originalGet }
   assert.equal(writes, 0)
 })
+
+test('其他出库草稿、下发和有效预占', t => require('./helpers/outboundPreflight')(t, {
+  customerId: ctx.customer.id, warehouseId: wh2, operator, prefix,
+}))

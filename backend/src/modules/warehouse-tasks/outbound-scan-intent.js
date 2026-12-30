@@ -2,6 +2,9 @@
 
 const { hasTooManyDecimals } = require('../../utils/qtyPrecision')
 
+// 一张单据一次整单执行，每条明细至少分配一条来源箱扫码记录。
+const MAX_OUTBOUND_SCANS = 200
+
 const positiveId = n => Number.isSafeInteger(n) && n > 0
 
 // 与实际扣减一致，同一明细可多次扫同箱。按最小数量单位求和，不能先舍入无效输入再借用原回执。
@@ -45,4 +48,4 @@ function outboundScanIntent(scans) {
   }
 }
 
-module.exports = { outboundScanIntent }
+module.exports = { outboundScanIntent, MAX_OUTBOUND_SCANS }

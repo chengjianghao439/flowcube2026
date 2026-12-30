@@ -84,15 +84,18 @@ async function loadQtyPolicies(conn, productIds) {
     [ids],
   )
   for (const row of rows) {
-    out.set(Number(row.id), {
-      id: Number(row.id),
-      code: row.code,
-      name: row.name,
-      // 与 products.service 的出参口径一致：NULL 视作允许
-      allowDecimal: row.allow_decimal_qty == null ? true : Number(row.allow_decimal_qty) === 1,
-    })
+    out.set(Number(row.id), productQtyPolicy(row))
   }
   return out
+}
+
+// 调用方已在当前事务中共享锁定商品并读取 allow_decimal_qty 时，复用同一映射。
+function productQtyPolicy(row) {
+  return {
+    id: Number(row.id), code: row.code, name: row.name,
+    // 与 products.service 的出参口径一致，NULL 视作允许。
+    allowDecimal: row.allow_decimal_qty == null || Number(row.allow_decimal_qty) === 1,
+  }
 }
 
 /**
@@ -123,5 +126,6 @@ module.exports = {
   qtyPrecisionProblem,
   assertQtyPrecisionWith,
   loadQtyPolicies,
+  productQtyPolicy,
   assertQtyPrecision,
 }

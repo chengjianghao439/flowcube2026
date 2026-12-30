@@ -6,6 +6,7 @@ const { pdaOnly } = require('../../middleware/pdaOnly')
 const { pdaSessionRequired, pdaSessionOptional } = require('../../middleware/pdaSession')
 const { PERMISSIONS } = require('../../constants/permissions')
 const { validateBody, validatePositiveIntParam } = require('../../utils/route')
+const { MAX_OUTBOUND_SCANS } = require('../warehouse-tasks/outbound-scan-intent')
 
 const router = Router()
 router.use(authMiddleware)
@@ -29,7 +30,7 @@ const executeSchema = z.object({
     itemId: z.number().int().positive('明细 ID 无效'),
     containerId: z.number().int().positive('来源箱码无效'),
     qty: z.number().positive('扣减数量必须大于 0'),
-  })).min(1, '请至少扫描 1 个来源库存条码').max(200, '单次最多提交 200 条扫码记录'),
+  })).min(1, '请至少扫描 1 个来源库存条码').max(MAX_OUTBOUND_SCANS, `单次最多提交 ${MAX_OUTBOUND_SCANS} 条扫码记录`),
 })
 
 router.get('/', requirePermission(PERMISSIONS.INVENTORY_VIEW), pdaSessionOptional(), ctrl.list)
