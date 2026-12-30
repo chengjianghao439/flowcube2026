@@ -45,7 +45,7 @@ function rackFilters(query) {
 function locationFilters(query) {
   const status = queryText(query, 'status', '库位状态')
   if (status && !['1', '2'].includes(status)) throw new AppError('库位状态无效', 400, 'INVALID_FILTER')
-  return { ...rackFilters(query), status }
+  return { ...rackFilters(query), status, codeOrZone: queryText(query, 'codeOrZone', '库位编码或库区').trim() }
 }
 
 function locationListQuery(req) {

@@ -40,6 +40,21 @@ module.exports = async function warehouseMasterCounts({ check, create, insert, m
   const file = await exportData()
   expect('导出同页容量和在库条码数', [file.capacities, file.counts], [[37, 0], [2, 0]])
   expect('无库存查看权限的导出不含条码数列', (await exportData(reader)).counts === undefined, true)
+  const addSlot = (suffix, locationZone, extra = {}) => insert('warehouse_locations', {
+    code: mark + suffix, zone: locationZone, warehouse_id: whA.id, name: '库位QZ%_', ...extra,
+  })
+  const zoneId = await addSlot('KD', 'QZ%_')
+  const codeId = await addSlot('KQZ%_', 'U')
+  await addSlot('KQZ99', 'U')
+  await addSlot('KN', 'QZ%_', { status: 2 })
+  await addSlot('KO', 'QZ%_', { warehouse_id: whB.id })
+  const selection = '?warehouseId=' + whA.id + '&status=1&codeOrZone=' + encodeURIComponent(' qz%_ ')
+  const selectionPage = await list(reader, selection + '&page=2&pageSize=1')
+  expect('库位搜索按编码或库区匹配字面值，并按启用状态和仓库分页', [selectionPage.pagination.total, selectionPage.list.map(l => l.id)], [2, [codeId]])
+  expect('只按库区匹配也返回，名称不误匹配', (await list(reader, selection + '&zone=QZ')).list.map(l => l.id), [zoneId])
+  expect('导出与盘点候选库位搜索一致', (await req('export', '/locations' + selection)).codes, [mark + 'KD', mark + 'KQZ%_'])
+  expect('编码或库区筛选不能重复传', (await req('locations', selection + '&codeOrZone=QZ')).status, 400)
+  expect('不能用数组条件放宽库位匹配', (await req('locations', selection + '&codeOrZone[]=QZ')).status, 400)
   const page = await interleave(/FROM warehouse_locations wl[\s\S]*LIMIT \? OFFSET/, () => list(), async () => {
     await pool.query('UPDATE warehouse_locations SET name=? WHERE id=?', ['不再匹配', empty.id])
     await barcode('THREE')

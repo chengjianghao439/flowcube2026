@@ -56,13 +56,20 @@ function findAll(options, conn) {
   return conn ? readPage(conn, options) : withReadSnapshot(pool, db => readPage(db, options))
 }
 
-async function readPage(db, { page = 1, pageSize = 20, keyword = '', warehouseId = null, status = '', zone = '', scopeWarehouseIds = null, includeContainerCount = false }) {
+async function readPage(db, { page = 1, pageSize = 20, keyword = '', warehouseId = null, status = '', zone = '', codeOrZone = '', scopeWarehouseIds = null, includeContainerCount = false }) {
   // clamp：防止 pageSize=99999 全表拉取（此前手写 offset 无上限）
   const { page: currentPage, pageSize: ps, offset } = normalizePagination({ page, pageSize })
-  const like = `%${keyword}%`
-
-  const conditions = ['wl.deleted_at IS NULL', '(wl.code LIKE ? OR wl.name LIKE ?)']
-  const params = [like, like]
+  const conditions = ['wl.deleted_at IS NULL']
+  const params = []
+  if (keyword) {
+    conditions.push('(wl.code LIKE ? OR wl.name LIKE ?)')
+    params.push(`%${keyword}%`, `%${keyword}%`)
+  }
+  if (codeOrZone) {
+    // 对齐盘点选位的子串匹配，手输或扫码中的 %、_ 都是字面值。
+    conditions.push('(LOCATE(LOWER(?), LOWER(wl.code)) > 0 OR LOCATE(LOWER(?), LOWER(wl.zone)) > 0)')
+    params.push(codeOrZone, codeOrZone)
+  }
 
   if (warehouseId) {
     conditions.push('wl.warehouse_id = ?')
