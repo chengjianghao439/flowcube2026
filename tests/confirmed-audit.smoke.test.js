@@ -259,3 +259,7 @@ test('非销售出库扫码保护有效销售占用', t => require('./helpers/ou
   customerId: ctx.customer.id, warehouseId: ctx.warehouse.id, prefix,
   operator: { userId: ctx.warehouseUser.id, realName: '测试作业员' }, approver: operator,
 }))
+
+test('逐箱实扣先核实再落账且整仓余量守恒', t => require('./helpers/specificContainerDeduction')(t, {
+  warehouseId: wh2, prefix,
+}))

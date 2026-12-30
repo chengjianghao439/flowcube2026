@@ -38,9 +38,10 @@ const engine = load('engine/containerEngine.js', {
 })
 const scan = (id = 3, qty = 2) => ({ itemId: id, containerId: 50 + id, qty })
 const execution = { scans: [scan()], pdaWarehouseId: 8, deviceId: 32 }
-function fixture({ items = [item()], state = 3, replay = false, failStock = false, failRollback = false, beforeLockItems = null, receiptType = "inventory_disposal", receiptId = 11, receiptAction = "disposal.dispose.11", oldSnapshotReceipt = false, converted = false } = {}) {
+function fixture({ items = [item()], foreignBox = false, state = 3, replay = false, failStock = false, failRollback = false, beforeLockItems = null, receiptType = "inventory_disposal", receiptId = 11, receiptAction = "disposal.dispose.11", oldSnapshotReceipt = false, converted = false } = {}) {
   const events = [], sqls = [], row = { id: 11, warehouse_id: 8, warehouse_name: 'fixture', disposal_no: 'DP11', status: state, operator_id: 7, disposal_handling_link_id: null }
   const containers = items.map(i => ({ id: i.id + 50, barcode: 'I' + (i.id + 50), product_id: i.product_id, warehouse_id: 8, status: 1, remaining_qty: 10 }))
+  if (foreignBox) containers.push({ id: 62, barcode: 'OTHER-BOX', product_id: 3, warehouse_id: 9, status: 1, remaining_qty: 10 })
   const expectedResult = { ...original, printJobIds: items.map(i => i.id + 100), disposedValue: items.reduce((sum, row) => sum + Number(row.quantity) * Number(row.unit_value), 0) }
   let locked = false
   const conn = {
@@ -88,12 +89,28 @@ function fixture({ items = [item()], state = 3, replay = false, failStock = fals
         assert.match(sql, /SELECT remaining_qty/)
         return [rows]
       }
-      if (sql === 'UPDATE inventory_containers SET remaining_qty = ?, status = ? WHERE id = ?') {
-        const box = containers.find(c => c.id === params[2])
+      if (sql.startsWith('UPDATE inventory_containers SET remaining_qty=CASE id ')) {
+        assert.match(sql, /AND product_id=\? AND warehouse_id=\? AND status=1 AND deleted_at IS NULL/)
+        assert.match(sql, /locked_by_task_id IS NULL AND transfer_order_id IS NULL/)
+        assert.match(sql, /remaining_qty, CAST\(barcode AS BINARY\)/)
+        const [cid, quantity, statusId, status, ids, productId, warehouseId, originals] = params
+        const box = containers.find(c => c.id === cid)
         assert.ok(box)
-        box.remaining_qty = params[0]
-        box.status = params[1]
+        assert.equal(statusId, cid)
+        assert.deepEqual(clean(ids), [cid])
+        assert.equal(productId, box.product_id)
+        assert.equal(warehouseId, box.warehouse_id)
+        assert.deepEqual(clean(originals), [[cid, box.remaining_qty, box.barcode]])
+        box.remaining_qty = quantity
+        box.status = status
         events.push('stock')
+        return [{ affectedRows: 1 }]
+      }
+      if (sql.startsWith('UPDATE inventory_stock SET quantity=?')) {
+        const box = containers.find(c => c.product_id === params[1])
+        assert.deepEqual(clean(params), [8, box.product_id, 8])
+        assert.equal(box.remaining_qty, params[0])
+        events.push('sync')
         return [{ affectedRows: 1 }]
       }
       if (sql.includes('FROM inventory_warehouses')) return [[{ id: 8, name: 'fixture' }]]
@@ -180,6 +197,13 @@ test('报废先核设备仓与逐箱数量，拒绝漏扫、错误箱码、超�
     if (code === 'PDA_WAREHOUSE_MISMATCH') assert.ok(!f.events.includes('request'))
     assert.ok(!f.events.some(e => ['stock', 'log', 'ledger', 'receipt', 'commit'].includes(e)))
   }
+})
+test('错误仓库来源箱不能在报错中显示对方条码', async () => {
+  const f = fixture({ foreignBox: true })
+  await assert.rejects(f.service.dispose(11, operator, [8], 'original', {
+    ...execution, scans: [{ ...scan(), containerId: 62 }],
+  }), error => error.code === 'CONTAINER_WAREHOUSE_MISMATCH' && !error.message.includes('OTHER-BOX'))
+  assert.ok(!f.events.includes('stock'))
 })
 test('scrap stock/ledger/log/CAS/receipt share one connection and commit, rollback proof only fresh rollback', async () => {
   const f = fixture(); assert.deepEqual(clean(await f.service.dispose(11, operator, [8], 'original', execution)), { ...original, printJobIds: [103] })
