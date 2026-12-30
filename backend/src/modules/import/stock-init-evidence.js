@@ -11,6 +11,32 @@ function parseSnapshot(raw) {
   return Array.isArray(raw) ? raw : null
 }
 
+// 实物依据是箱号、确切条码和余量三者。调用方只传已按本仓和商品筛出的当前箱。
+function originalBoxChanged(snap, barcode, remainingQty) {
+  return snap.barcode !== barcode || Number(snap.remainingQty) !== Number(remainingQty)
+}
+
+function changedOriginalBoxes(snapshot, liveById) {
+  const changes = []
+  for (const snap of snapshot) {
+    const containerId = Number(snap.containerId)
+    const live = liveById.get(containerId)
+    if (live && !originalBoxChanged(snap, live.barcode, live.remainingQty)) continue
+    let reason = '已拆箱、耗尽、锁定或离开本仓'
+    if (live) {
+      const reasons = []
+      if (snap.barcode !== live.barcode) reasons.push(`条码已变为 ${live.barcode}`)
+      if (Number(snap.remainingQty) !== Number(live.remainingQty)) reasons.push(`当前在库量已变为 ${live.remainingQty}`)
+      reason = reasons.join('，')
+    }
+    changes.push({
+      containerId, barcode: snap.barcode, expectedQty: Number(snap.remainingQty),
+      currentQty: live ? Number(live.remainingQty) : null, reason,
+    })
+  }
+  return changes
+}
+
 function mismatch() {
   throw new AppError('期初逐箱记录与核实依据或总量不一致，请退回 PDA 重新核实', 409, 'STOCK_INIT_EVIDENCE_MISMATCH')
 }
@@ -108,4 +134,4 @@ function updateInitLabels(conn, batch, kept, removed) {
   return updateCountLabels(conn, initOwner(batch), kept, removed)
 }
 
-module.exports = { parseSnapshot, checkInitEvidence, lockInitLabels, updateInitLabels }
+module.exports = { parseSnapshot, originalBoxChanged, changedOriginalBoxes, checkInitEvidence, lockInitLabels, updateInitLabels }

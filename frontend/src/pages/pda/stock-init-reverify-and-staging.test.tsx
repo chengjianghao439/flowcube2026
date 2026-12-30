@@ -348,3 +348,23 @@ test('零实盘后新上架的原箱仍需核实，不沿用上轮全缺失确�
   expect(host.textContent).toContain('还有 1 箱未核实')
   expect(mocks.verifyApi).not.toHaveBeenCalled()
 })
+
+test('换码后余量不变也不沿用上次核实，按新箱码复扫才可保存', async () => {
+  const item = (mocks.batches[0].items as Array<Record<string, unknown>>)[0]
+  item.bookContainers = [{ containerId: 9919, barcode: 'I009920', locationCode: 'A-01', remainingQty: 8 }]
+  item.driftedBoxes = [{ containerId: 9919, barcode: 'I009919', expectedQty: 8, currentQty: 8, reason: '条码已变为 I009920' }]
+  mocks.containerApi.mockResolvedValue({ containerId: 9919, barcode: 'I009920', warehouseId: 1, productId: 9, remainingQty: 8 })
+  await openFirstItem('I009920')
+  expect(host.textContent).toContain('条码已变为 I009920')
+  expect(host.textContent).toContain('I009919')
+  expect(host.textContent).not.toContain('已扫核实')
+  expect(button('还有 1 箱未核实（请扫码或登记缺失）')?.disabled).toBe(true)
+  await manualScan('I009920')
+  await vi.waitFor(() => expect(host.textContent).toContain('已扫核实'))
+  const save = button('保存本商品逐箱核实')
+  expect(save?.disabled).toBe(false)
+  await act(async () => { save!.click() })
+  expect(mocks.verifyApi).toHaveBeenCalledWith(20, 201, expect.objectContaining({
+    existingScans: [{ containerId: 9919, qty: 8, reverified: true }],
+  }), expect.any(String))
+})

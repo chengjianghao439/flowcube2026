@@ -1,7 +1,9 @@
 const { createHash } = require('node:crypto')
 const { pool } = require('../../config/db')
 const AppError = require('../../utils/AppError')
-const { parseSnapshot, checkInitEvidence, lockInitLabels, updateInitLabels } = require('./stock-init-evidence')
+const {
+  parseSnapshot, originalBoxChanged, changedOriginalBoxes, checkInitEvidence, lockInitLabels, updateInitLabels,
+} = require('./stock-init-evidence')
 const { assertQtyPrecision, assertQtyScale, hasTooManyDecimals } = require('../../utils/qtyPrecision')
 const { roundQty } = require('../../utils/unitConversion')
 const { scopeFilter, assertInScope } = require('../../utils/warehouseScope')
@@ -259,21 +261,7 @@ async function hydrateBatches(rows) {
       }
 
       // 核实/批准后发生变动的箱子（如期间发生正常拆箱/扣减/移出导致无法落账）：供 ERP 撤回批准与 PDA 标出复核
-      const driftedBoxes = []
-      for (const snap of snapshot) {
-        const cid = Number(snap.containerId)
-        const live = liveById.get(cid)
-        const expectedQty = roundQty(Number(snap.remainingQty))
-        if (!live || Math.abs(roundQty(Number(live.remainingQty)) - expectedQty) > 1e-6) {
-          driftedBoxes.push({
-            containerId: cid,
-            barcode: snap.barcode,
-            expectedQty,
-            currentQty: live ? roundQty(Number(live.remainingQty)) : null,
-            reason: !live ? '已拆箱、耗尽、锁定或离开本仓' : `当前在库量已变为 ${roundQty(Number(live.remainingQty))}`,
-          })
-        }
-      }
+      const driftedBoxes = changedOriginalBoxes(snapshot, liveById)
 
       arr.push({
         id: Number(it.id),
@@ -610,14 +598,14 @@ async function verifyInitItem(
           { missingBarcodes: unscanned.map(u => u.barcode) },
         )
       }
-      // 若原箱自上次核实后发生余量漂移，必须经过本轮重新扫码或重新登记缺失（reverified=true），禁止直接沿用旧实盘数再次提交
+      // 若原箱自上次核实后条码或余量变化，必须经过本轮重新扫码或重新登记缺失（reverified=true），禁止直接沿用旧实盘数再次提交
       const prevSnapshot = parseSnapshot(item.verified_snapshot_json) || []
       if (prevSnapshot.length > 0) {
         const driftedIds = new Map()
         for (const snap of prevSnapshot) {
           const cid = Number(snap.containerId)
           const live = bookById.get(cid)
-          if (live && Math.abs(roundQty(Number(live.remaining_qty)) - roundQty(Number(snap.remainingQty))) > 1e-6) {
+          if (live && originalBoxChanged(snap, live.barcode, live.remaining_qty)) {
             driftedIds.set(cid, live.barcode || snap.barcode)
           }
         }
@@ -631,7 +619,7 @@ async function verifyInitItem(
             .map(([, bc]) => bc)
           if (missingReverify.length > 0) {
             throw new AppError(
-              `原箱 ${missingReverify.join('、')} 在上次核实后发生数量变动，请重新扫码核实或重新登记缺失后再保存`,
+              `原箱 ${missingReverify.join('、')} 在上次核实后条码或数量发生变动，请重新扫码核实或重新登记缺失后再保存`,
               400,
               'STOCK_INIT_DRIFTED_BOX_REVERIFY_REQUIRED',
               { driftedBarcodes: missingReverify },
@@ -918,20 +906,7 @@ async function findDriftedItemsInTx(conn, batch, items) {
     const snapshot = parseSnapshot(it.verified_snapshot_json) || []
     const liveContainers = liveByProduct.get(Number(it.product_id)) || []
     const liveById = new Map(liveContainers.map(c => [Number(c.containerId), c]))
-    const driftedBoxes = []
-    for (const snap of snapshot) {
-      const cid = Number(snap.containerId)
-      const live = liveById.get(cid)
-      const expectedQty = roundQty(Number(snap.remainingQty))
-      if (!live || Math.abs(roundQty(Number(live.remainingQty)) - expectedQty) > 1e-6) {
-        driftedBoxes.push({
-          containerId: cid,
-          barcode: snap.barcode,
-          expectedQty,
-          currentQty: live ? roundQty(Number(live.remainingQty)) : null,
-        })
-      }
-    }
+    const driftedBoxes = changedOriginalBoxes(snapshot, liveById)
     if (driftedBoxes.length) {
       driftedItems.push({
         itemId: Number(it.id),
@@ -1265,7 +1240,7 @@ async function completeInitBatch(batchId, operator, { requestKey, scopeWarehouse
             || Number(c.status) !== CONTAINER_STATUS.ACTIVE
             || c.locked_by_task_id != null
             || c.transfer_order_id != null
-            || Math.abs(roundQty(Number(c.remaining_qty)) - expectedQty) > 1e-6
+            || originalBoxChanged(snap, c.barcode, c.remaining_qty)
           ) {
             throw new AppError(`商品「${item.product_name}」条码 ${snap.barcode} 在核实后发生变动或已被锁定，请在 PDA 重新核实后再落账`, 409, 'STOCK_INIT_SNAPSHOT_CHANGED')
           }

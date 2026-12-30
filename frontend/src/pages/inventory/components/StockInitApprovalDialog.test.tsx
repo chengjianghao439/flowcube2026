@@ -112,3 +112,45 @@ test('未删仓保留原有审批按钮，不增加取消入口', async () => {
   expect(button('驳回重核')).toBeDefined()
   expect(button('取消批次')).toBeUndefined()
 })
+
+test.each([5, 6])('相同余量换码时批次 %i 只能退回，说明显示新旧条码', async status => {
+  f.list.mockResolvedValue([{ ...batch(status, false), items: [{
+    id: 31, productCode: 'A001', productName: '弹簧', unit: '个', targetQty: 8,
+    bookQtySnapshot: 8, verifiedQty: 8, scans: [],
+    driftedBoxes: [{ containerId: 88, barcode: 'I-OLD', currentQty: 8, expectedQty: 8, reason: '条码已变为 I-NEW' }],
+  }] }])
+  await render()
+  await vi.waitFor(() => expect(document.body.textContent).toContain('I-NEW'))
+  expect(document.body.textContent).toContain('I-OLD')
+  if (status === 5) {
+    expect(button('确认通过')?.disabled).toBe(true)
+    expect(button('驳回重核')?.disabled).toBe(false)
+    expect(document.body.textContent).toContain('暂不能批准')
+    await click('确认通过')
+    expect(f.approve).not.toHaveBeenCalled()
+  } else {
+    expect(document.body.textContent).toContain('暂不能落账')
+    expect(document.body.textContent).toContain('已批准，需退回')
+    await click('撤回批准并退回重核')
+    expect(document.querySelector('input')?.value).toContain('原箱信息已变化')
+  }
+})
+
+test('审批时收到新的库存变化，刷新批次后保留驳回入口并阻止再次批准', async () => {
+  await show(5, false)
+  f.approve.mockRejectedValueOnce(new Error('原箱变化'))
+  f.list.mockResolvedValue([{ ...batch(5, false), items: [{
+    id: 31, productCode: 'A001', productName: '弹簧', unit: '个', targetQty: 8, bookQtySnapshot: 8,
+    verifiedQty: 8, scans: [], driftedBoxes: [{ containerId: 88, barcode: 'I-OLD', currentQty: 7, expectedQty: 8, reason: '当前在库量已变为 7' }],
+  }] }])
+  await click('确认通过')
+  await vi.waitFor(() => expect(button('确认通过')?.disabled).toBe(true))
+  expect(button('驳回重核')?.disabled).toBe(false)
+  expect(f.approve).toHaveBeenCalledTimes(1)
+  expect(f.success).not.toHaveBeenCalled()
+  f.roles.clear()
+  await render()
+  expect(document.body.textContent).toContain('请联系期初审批人员退回重核')
+  expect(button('驳回重核')).toBeUndefined()
+  expect(button('确认通过')).toBeUndefined()
+})

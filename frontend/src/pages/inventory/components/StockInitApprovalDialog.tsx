@@ -46,6 +46,8 @@ function CancelDeletedBatch({ batch, busy, onConfirm }: {
   )
 }
 
+const needsRecheck = (batch: StockInitBatch) => batch.items.some(it => (it.driftedBoxes?.length ?? 0) > 0)
+
 export function StockInitApprovalDialog({ open, onClose }: Props) {
   const qc = useQueryClient()
   const { can } = usePermission()
@@ -78,7 +80,8 @@ export function StockInitApprovalDialog({ open, onClose }: Props) {
   }
 
   async function handleApprove(batch: StockInitBatch) {
-    if (!canApprove || batch.warehouseDeleted) return
+    if (!canApprove || batch.warehouseDeleted || batch.status !== 5 || needsRecheck(batch) ||
+      busyId !== null || query.isError || query.isFetching) return
     setBusyId(batch.id)
     try {
       await approveStockInitBatchApi(batch.id)
@@ -88,7 +91,8 @@ export function StockInitApprovalDialog({ open, onClose }: Props) {
         qc.invalidateQueries({ queryKey: ['inventory'] }),
       ])
     } catch (e) {
-      toast.error((e as Error)?.message || '确认通过失败')
+      toast.error((e as Error)?.message || '确认通过失败，请核对批次状态')
+      await query.refetch()
     } finally {
       setBusyId(null)
     }
@@ -145,7 +149,7 @@ export function StockInitApprovalDialog({ open, onClose }: Props) {
           {batches.map(batch => {
             const isPendingApproval = batch.status === 5
             const isApprovedWaitingPda = batch.status === 6
-            const hasAnyDrift = batch.items.some(it => (it.driftedBoxes?.length ?? 0) > 0)
+            const hasAnyDrift = needsRecheck(batch)
             const activeAction = !batch.warehouseDeleted && canApprove && actionMode?.batchId === batch.id ? actionMode.kind : null
             return (
               <div key={batch.id} className="rounded-lg border border-border p-4 space-y-3">
@@ -154,8 +158,8 @@ export function StockInitApprovalDialog({ open, onClose }: Props) {
                     <span className="font-mono text-sm font-semibold">{batch.batchNo}</span>
                     <span className="text-xs text-muted-foreground">{batch.warehouseName}</span>
                     <SoftStatusLabel
-                      label={batch.statusName}
-                      tone={isPendingApproval ? 'warning' : (isApprovedWaitingPda ? 'success' : 'info')}
+                      label={isApprovedWaitingPda && hasAnyDrift ? '已批准，需退回' : batch.statusName}
+                      tone={isPendingApproval || hasAnyDrift ? 'warning' : (isApprovedWaitingPda ? 'success' : 'info')}
                     />
                   </div>
                   {batch.warehouseDeleted && (
@@ -185,7 +189,7 @@ export function StockInitApprovalDialog({ open, onClose }: Props) {
                       </Button>
                       <Button
                         size="sm"
-                        disabled={busyId !== null}
+                        disabled={busyId !== null || query.isError || query.isFetching || hasAnyDrift}
                         onClick={() => { void handleApprove(batch) }}
                       >
                         {busyId === batch.id ? '处理中…' : '确认通过'}
@@ -199,7 +203,7 @@ export function StockInitApprovalDialog({ open, onClose }: Props) {
                       disabled={busyId !== null}
                       onClick={() => {
                         setActionMode(activeAction === 'revoke' ? null : { batchId: batch.id, kind: 'revoke' })
-                        setReasonInput(hasAnyDrift ? '原箱在批准后发生拆箱或数量变动，撤回批准退回 PDA 重核' : '')
+                        setReasonInput(hasAnyDrift ? '原箱信息已变化，撤回批准并退回 PDA 重核' : '')
                       }}
                     >
                       撤回批准并退回重核
@@ -207,9 +211,14 @@ export function StockInitApprovalDialog({ open, onClose }: Props) {
                   )}
                 </div>
 
-                {!batch.warehouseDeleted && isApprovedWaitingPda && hasAnyDrift && (
-                  <div className="rounded-md border border-warning/40 bg-warning/10 px-3 py-2 text-xs text-warning-ink">
-                    检测到本批次已有原箱在批准后发生拆箱、扣减或移出，PDA 直接落账将被拦截；请点击「撤回批准并退回重核」，保留原核实记录并让仓员复扫变动箱。
+                {!batch.warehouseDeleted && (isPendingApproval || isApprovedWaitingPda) && hasAnyDrift && (
+                  <div role="status" className="rounded-md border border-warning/40 bg-warning/10 px-3 py-2 text-xs text-warning-ink">
+                    {isPendingApproval
+                      ? '原箱信息已变化，暂不能批准。'
+                      : '原箱信息已变化，PDA 暂不能落账。'}
+                    {canApprove
+                      ? (isPendingApproval ? '请驳回重核，由仓库复扫变动箱。' : '请撤回批准，由仓库复扫变动箱。')
+                      : '请联系期初审批人员退回重核。'}
                   </div>
                 )}
 
@@ -284,10 +293,18 @@ export function StockInitApprovalDialog({ open, onClose }: Props) {
                           </p>
                         )}
                         {driftedList.length > 0 && (
-                          <p className="text-warning-ink [overflow-wrap:anywhere]">
-                            核实后变动箱（{driftedList.length} 箱）：
-                            {driftedList.map(d => `${d.barcode}（原核 ${formatQty(d.expectedQty)}，${d.reason}）`).join('；')}
-                          </p>
+                          <div className="flex flex-wrap items-start gap-x-3 gap-y-1 text-warning-ink">
+                            <span className="font-medium">需重核 {driftedList.length} 箱</span>
+                            <ul className="min-w-0 flex-1 space-y-1 [overflow-wrap:anywhere]">
+                              {driftedList.map(d => (
+                                <li key={d.containerId} className="flex flex-wrap gap-x-2">
+                                  <span className="font-mono">{d.barcode}</span>
+                                  <span>原账面 {formatQty(d.expectedQty)} {it.unit}</span>
+                                  <span>{d.reason}</span>
+                                </li>
+                              ))}
+                            </ul>
+                          </div>
                         )}
                       </div>
                     )
