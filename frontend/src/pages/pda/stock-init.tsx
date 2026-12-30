@@ -100,7 +100,6 @@ function StockInitWorkspace({ scope }: { scope: PdaWorkScope }) {
   const [reviewOpen, setReviewOpen] = useState(false)
   const [confirmZero, setConfirmZero] = useState(false)
   const [zeroReason, setZeroReason] = useState('')
-  const [lastPrintJobIds, setLastPrintJobIds] = useState<number[]>([])
   const [busy, setBusy] = useState(false)
   const [reloadReason, setReloadReason] = useState<string | null>(null)
   const actionRef = useRef(false)
@@ -129,7 +128,7 @@ function StockInitWorkspace({ scope }: { scope: PdaWorkScope }) {
     onError: err,
     onRecovered: result => {
       if ('itemId' in result) {
-        ok(`已确认期初核实保存成功，实盘 ${formatQty(result.verifiedQty)}${result.createdBarcodes.length ? '，请核对新标并复扫' : ''}`)
+        ok(`已确认期初核实保存成功，实盘 ${formatQty(result.verifiedQty)}${result.createdBarcodes.length ? '，请核对最新条码和复扫状态' : ''}`)
         setActiveItem(current => current?.batchId === result.batchId && current.id === result.itemId ? null : current)
       } else {
         ok(`期初批次 ${result.batchNo} 已确认落账，无需重复执行`)
@@ -196,7 +195,6 @@ function StockInitWorkspace({ scope }: { scope: PdaWorkScope }) {
     setZeroReason(zeroConfirmed ? (initMissing[0]?.reason ?? '') : '')
     setMissingTarget(null)
     setMissingReasonInput('')
-    setLastPrintJobIds([])
   }
 
   const refetchItem = async (item: StockInitItem) => {
@@ -416,7 +414,7 @@ function StockInitWorkspace({ scope }: { scope: PdaWorkScope }) {
       if (!res || !('itemId' in res) || !scope.current() || !scanVisible()) return
       setNewContainers([])
       ok(res.createdBarcodes.length > 0
-        ? `已生成 ${res.createdBarcodes.length} 个期初条码，请打印贴标并逐一复扫确认`
+        ? '逐箱核实已保存，请核对最新条码和复扫状态'
         : confirmZero
           ? `商品「${activeItem.productName}」已登记零实盘（待 ERP 确认）`
           : `商品「${activeItem.productName}」逐箱核实已保存（实盘 ${formatQty(res.verifiedQty)}${activeItem.unit}）`)
@@ -424,7 +422,6 @@ function StockInitWorkspace({ scope }: { scope: PdaWorkScope }) {
       if (!scope.current() || !scanVisible()) return
       if (freshItem) {
         openItem(freshItem)
-        setLastPrintJobIds(res.printJobIds ?? [])
       } else {
         setReloadReason('已保存，未能刷新核实记录，请重新加载。')
       }
@@ -486,11 +483,12 @@ function StockInitWorkspace({ scope }: { scope: PdaWorkScope }) {
   }
 
   if (batch && activeItem?.batchId === batch.id) {
-    const persistedPrintIds = keptNewScans
+    // 原回执只能证明当时建标。同事可能已在提交和重新读取之间作废旧标。
+    const printJobIds = keptNewScans
       .map(s => s.printJobId)
       .filter((id): id is number => id != null && id > 0)
-    const allPrintJobIds = removedLabels.length ? persistedPrintIds : [...new Set([...lastPrintJobIds, ...persistedPrintIds])]
     const unconfirmedNew = keptNewScans.filter(s => !s.labelConfirmedAt)
+    const withoutPrintJob = unconfirmedNew.filter(scan => !scan.printJobId).length
     const bookList = activeItem.bookContainers ?? []
     const existingById = new Map(existingScans.map(s => [s.containerId, s]))
     const missingById = new Map(missingScans.map(m => [m.containerId, m]))
@@ -509,7 +507,7 @@ function StockInitWorkspace({ scope }: { scope: PdaWorkScope }) {
     return (
       <div className="flex min-h-screen flex-1 flex-col bg-background">
         <PdaHeader
-          title={batch.warehouseDeleted ? '期初核实记录' : '期初逐箱核实'}
+          title={editable ? '期初逐箱核实' : '期初核实记录'}
           subtitle={activeItem.productName}
           onBack={() => { if (!busy && !work.confirming) setActiveItem(null) }}
           right={<PdaRefreshButton loading={query.isFetching} onRefresh={() => query.refetch()} />}
@@ -547,8 +545,8 @@ function StockInitWorkspace({ scope }: { scope: PdaWorkScope }) {
             )}
           </div>
 
-          {!batch.warehouseDeleted && !refreshNotice && !confirmZero && allPrintJobIds.length > 0 && (
-            <PdaManualPrintButton jobIds={allPrintJobIds} label="打印新建期初条码标签" />
+          {!batch.warehouseDeleted && !refreshNotice && !confirmZero && printJobIds.length > 0 && (
+            <PdaManualPrintButton jobIds={printJobIds} label="打印新建期初条码标签" />
           )}
 
           {activeItem.evidenceInvalid && (
@@ -684,6 +682,11 @@ function StockInitWorkspace({ scope }: { scope: PdaWorkScope }) {
 
           {!confirmZero && keptNewScans.length > 0 && (
             <PdaSection title={`已建期初条码（${keptNewScans.length}${unconfirmedNew.length > 0 ? `，待复扫 ${unconfirmedNew.length}` : ''}）`}>
+              {!!withoutPrintJob && !batch.warehouseDeleted && !refreshNotice && (
+                <p className="px-3 pt-3 text-xs leading-5 text-warning-ink">
+                  {withoutPrintJob} 张待复扫标签未关联打印任务，请先核对实物和条码打印记录。
+                </p>
+              )}
               <ul className="divide-y divide-border/60 p-3 space-y-2 text-xs">
                 {keptNewScans.map(s => (
                   <li key={s.id} className="flex items-center justify-between gap-2 pt-2 first:pt-0">

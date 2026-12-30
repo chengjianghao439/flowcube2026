@@ -9,6 +9,7 @@ import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import { getApiClientBaseURL, setApiClientBaseURL } from '@/api/clientBase'
 import { saveDeviceCredential, saveDeviceSession, clearDeviceBinding } from '@/lib/pdaDeviceBinding'
 import { useAuthStore } from '@/store/authStore'
+import { PERMISSIONS } from '@/lib/permission-codes'
 import PdaStockInitPage from './stock-init'
 
 const mocks = vi.hoisted(() => ({
@@ -20,6 +21,7 @@ const mocks = vi.hoisted(() => ({
   batches: [] as Array<Record<string, unknown>>,
   locationApi: vi.fn(),
   containerApi: vi.fn(),
+  releaseApi: vi.fn(),
   verifyApi: vi.fn(),
   confirmApi: vi.fn(),
   okFn: vi.fn(),
@@ -34,6 +36,7 @@ vi.mock('@/hooks/useNetworkStatus', () => ({ useNetworkStatus: () => 'online' })
 vi.mock('@/hooks/usePdaFeedback', () => ({
   usePdaFeedback: () => ({ flash: null, ok: mocks.okFn, err: mocks.errFn, warn: mocks.warnFn }),
 }))
+vi.mock('@/api/print-jobs', () => ({ releasePrintJobsApi: mocks.releaseApi }))
 vi.mock('@/api/operation-requests', () => ({ getOperationRequestStatusApi: mocks.statusApi }))
 vi.mock('@/api/inventory', () => ({ getContainerByBarcodeApi: mocks.containerApi }))
 vi.mock('@/api/locations', () => ({ getLocationByCodeApi: mocks.locationApi }))
@@ -107,6 +110,7 @@ beforeEach(async () => {
     containerId: 9919, barcode: 'I009919', warehouseId: 1, productId: 9, remainingQty: 7,
   })
   mocks.confirmApi.mockReset()
+  mocks.releaseApi.mockReset().mockImplementation(async (ids: number[]) => ({ alreadyQueuedIds: ids }))
   mocks.verifyApi.mockReset().mockImplementation(async (batchId, itemId, payload: InitVerification['payload']) => {
     const labels = payload.newContainers.map(({ qty }, i) => ({
       qty, containerId: 880 + i, barcode: 'I00128' + i, printJobId: 1 + i, locationCode: 'A-01',
@@ -1130,4 +1134,86 @@ test('落账正在等待时明确展示进度，不能再落账或查到尚未�
   await act(async () => { resolve(latePost.data) })
   await untilReady(() => mocks.okFn.mock.calls.length === 1)
   expect(mocks.statusApi).not.toHaveBeenCalled()
+})
+
+function currentLabelJob(id: number | null) {
+  const items = mocks.batches[0].items as Array<{ scans: Array<{ printJobId: number | null }> }>
+  items[0].scans[1].printJobId = id
+}
+
+test.each([73, null])('刷新时同事已作废刚建的标签，只能打印当前明细保留的任务 %s', async id => {
+  useAuthStore.getState().updateUser({ permissions: [PERMISSIONS.PRINT_JOB_CREATE] })
+  publishVerifiedItem('v1', 4)
+  currentLabelJob(id)
+  await openFirstItem()
+  mocks.locationApi.mockResolvedValueOnce({ id: 4, code: 'A-02', warehouseId: 1, status: 1 })
+  await manualScan('A-02')
+  await act(async () => button('添加一箱').click())
+  mocks.verifyApi.mockImplementationOnce(async () => {
+    publishVerifiedItem('v3', 4)
+    currentLabelJob(id)
+    return {
+      batchId: 20, itemId: 201, verifiedQty: 10, zeroConfirmed: false,
+      createdBarcodes: [{ containerId: 881, barcode: 'I001281', printJobId: 81, qty: 4, locationCode: 'A-02' }],
+      printJobIds: [81],
+    }
+  })
+  const previous = mocks.listApi.mock.calls.length
+  await act(async () => button('保存本商品逐箱核实').click())
+  await untilReady(() => mocks.listApi.mock.calls.length > previous && button('保存本商品逐箱核实')?.disabled === false)
+  expect(mocks.verifyApi).toHaveBeenCalledTimes(1)
+  expect(host.textContent).not.toContain('I001281')
+  expect(host.textContent).toContain('I009920')
+  expect(host.textContent).not.toContain('打印新建期初条码标签（2 张）')
+  if (id) {
+    await act(async () => button('打印新建期初条码标签（1 张）').click())
+    expect(mocks.releaseApi).toHaveBeenCalledExactlyOnceWith([id], undefined)
+  } else {
+    expect(host.textContent).not.toContain('打印新建期初条码标签')
+    expect(host.textContent).toContain('1 张待复扫标签未关联打印任务')
+    expect(mocks.releaseApi).not.toHaveBeenCalled()
+  }
+  expect(mocks.okFn.mock.calls.at(-1)?.[0]).not.toContain('请打印贴标')
+})
+
+test('待作废标签从放行清单移除，恢复后只能放行原任务', async () => {
+  useAuthStore.getState().updateUser({ permissions: [PERMISSIONS.PRINT_JOB_CREATE] })
+  publishVerifiedItem('v1', 4)
+  currentLabelJob(73)
+  await openFirstItem()
+  expect(host.textContent).toContain('打印新建期初条码标签（1 张）')
+  await removeLabel()
+  expect(host.textContent).not.toContain('打印新建期初条码标签')
+  await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="恢复条码 I009920"]')!.click())
+  await act(async () => button('打印新建期初条码标签（1 张）').click())
+  expect(mocks.releaseApi).toHaveBeenCalledExactlyOnceWith([73], undefined)
+})
+
+test('复扫完成的标签未关联打印编号时不再提示处理打印', async () => {
+  publishVerifiedItem('v1', 4, true)
+  currentLabelJob(null)
+  await openFirstItem()
+  expect(host.textContent).not.toContain('待复扫标签未关联打印任务')
+})
+
+test.each([2, 5, 6])('只读明细使用记录标题，保留独立的打印放行权限，批次状态 %i', async status => {
+  mocks.canExecute = false
+  useAuthStore.getState().updateUser({ permissions: [PERMISSIONS.PRINT_JOB_CREATE] })
+  Object.assign(mocks.batches[0], { status })
+  publishVerifiedItem('v1', 4, true)
+  currentLabelJob(73)
+  await openFirstItem()
+  expect(host.querySelector('h1')?.textContent).toBe('期初核实记录')
+  expect(host.querySelector('input,textarea')).toBeNull()
+  expect(host.textContent).toContain('打印新建期初条码标签（1 张）')
+  expect(button('保存本商品逐箱核实')).toBeUndefined()
+})
+
+test('有核实权而无打印放行权时不提供打印按钮', async () => {
+  publishVerifiedItem('v1', 4)
+  currentLabelJob(73)
+  await openFirstItem()
+  expect(host.querySelector('h1')?.textContent).toBe('期初逐箱核实')
+  expect(host.textContent).not.toContain('打印新建期初条码标签')
+  expect(button('保存本商品逐箱核实')).toBeDefined()
 })
