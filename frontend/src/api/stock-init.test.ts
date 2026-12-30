@@ -1,6 +1,6 @@
 import { expect, test, vi } from 'vitest'
 import {
-  getPendingStockInitBatchesApi, confirmStockInitScanBarcodeApi, verifyStockInitItemApi,
+  getErpStockInitBatchesApi, getPendingStockInitBatchesApi, confirmStockInitScanBarcodeApi, verifyStockInitItemApi,
   approveStockInitBatchApi, cancelStockInitBatchApi, completeStockInitBatchApi,
   rejectStockInitBatchApi, requestStockInitApprovalApi, revokeStockInitApprovalApi,
 } from './stock-init'
@@ -64,4 +64,25 @@ test('期初核实与落账在本地阻止空白及超长请求键，合法边�
   await verifyStockInitItemApi(3, 4, { expectedFormalVersion: 'v2' }, valid)
   await completeStockInitBatchApi(3, valid, 'review')
   expect(post.mock.calls.map(([, , opts]) => opts.headers['X-Request-Key'])).toEqual([valid, valid])
+})
+
+test('ERP 期初读取传递取消信号，四个审批动作固定操作范围和禁止自动重发', async () => {
+  get.mockClear()
+  post.mockClear()
+  const config = { _operatorAccessRevision: 3, _authSessionGeneration: 101, _apiBaseRevision: 8, _erpApiFallbackTried: true }
+  const signal = new AbortController().signal
+  await getErpStockInitBatchesApi({ status: 5 }, { ...config, signal })
+  expect(get).toHaveBeenCalledExactlyOnceWith('/import/stock-batches', expect.objectContaining({
+    params: { status: 5 }, ...config, signal,
+  }))
+  const version = 'b'.repeat(64)
+  await approveStockInitBatchApi(3, version, config)
+  await rejectStockInitBatchApi(3, '重新核对', version, config)
+  await revokeStockInitApprovalApi(3, '退回', version, config)
+  await cancelStockInitBatchApi(3, version, config)
+  expect(post).toHaveBeenCalledTimes(4)
+  for (const [, body, options] of post.mock.calls) {
+    expect(body.expectedReviewVersion).toBe(version)
+    expect(options).toMatchObject({ ...config, automaticReplay: false, skipGlobalError: true })
+  }
 })

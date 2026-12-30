@@ -1,22 +1,16 @@
-import { useRef, useState } from 'react'
-import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { useState } from 'react'
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { SoftStatusLabel } from '@/components/shared/StatusBadge'
-import {
-  getErpStockInitBatchesApi,
-  cancelStockInitBatchApi,
-  approveStockInitBatchApi,
-  rejectStockInitBatchApi,
-  revokeStockInitApprovalApi,
-  type StockInitBatch,
-} from '@/api/stock-init'
+import type { StockInitBatch } from '@/api/stock-init'
+import { useActiveWorkspaceTab } from '@/hooks/useActiveWorkspaceTab'
+import { useApprovalReadScope } from '@/hooks/useApprovalReadScope'
 import { usePermission } from '@/hooks/usePermission'
 import { PERMISSIONS } from '@/lib/permission-codes'
 import { qty as formatQty } from '@/lib/format'
-import { toast } from '@/lib/toast'
-import { hasInitReviewVersion, sameInitReview } from '@/lib/stockInitReview'
+import { hasInitReviewVersion } from '@/lib/stockInitReview'
+import { needsRecheck, useStockInitApproval } from './useStockInitApproval'
 
 interface Props {
   open: boolean
@@ -47,77 +41,26 @@ function CancelDeletedBatch({ batch, busy, onConfirm }: {
   )
 }
 
-const needsRecheck = (batch: StockInitBatch) => batch.items.some(it => it.evidenceInvalid || (it.driftedBoxes?.length ?? 0) > 0)
+export function StockInitApprovalDialog(props: Props) {
+  return props.open ? <ActiveReview {...props} /> : null
+}
 
-export function StockInitApprovalDialog({ open, onClose }: Props) {
-  const qc = useQueryClient()
+function ActiveReview(props: Props) {
+  const active = useActiveWorkspaceTab()
+  const scope = useApprovalReadScope()
   const { can } = usePermission()
   const canApprove = can(PERMISSIONS.STOCK_INIT_APPROVE)
   const canCancel = canApprove || can(PERMISSIONS.IMPORT_STOCK_EXECUTE)
-  const [busyId, setBusyId] = useState<number | null>(null)
-  const busy = useRef(false)
-  const [decision, setDecision] = useState<{
-    batchId: number; version: string; kind: 'reject' | 'revoke'; reason: string
-  } | null>(null)
+  const canView = canCancel || can(PERMISSIONS.INVENTORY_VIEW) || can(PERMISSIONS.STOCKCHECK_VIEW)
+  return active && canView
+    ? <ReviewWindow key={scope.key} {...props} scope={scope} canApprove={canApprove} canCancel={canCancel} />
+    : null
+}
 
-  const query = useQuery({
-    queryKey: ['erp-stock-init-batches'],
-    queryFn: () => getErpStockInitBatchesApi(),
-    enabled: open,
-  })
-  const batches: StockInitBatch[] = query.data ?? []
-  const blocked = busyId !== null || query.isError || query.isFetching
-  const deciding = decision && batches.find(b => b.id === decision.batchId)
-  // 原因只属于当时打开的批次、审批轮次和动作。关窗或撤权后不能再恢复原输入。
-  if (decision && (!open || !canApprove || !deciding || deciding.warehouseDeleted
-    || decision.version !== deciding.reviewVersion || deciding.status !== (decision.kind === 'reject' ? 5 : 6))) {
-    setDecision(null)
-  }
-
-  async function submit(batch: StockInitBatch, action: 'approve' | 'reject' | 'revoke' | 'cancel') {
-    if (!open || blocked || busy.current) return
-    const current = qc.getQueryData<StockInitBatch[]>(['erp-stock-init-batches'])?.find(b => b.id === batch.id)
-    if (!sameInitReview(batch, current)) return
-    if (action === 'cancel') {
-      if (!canCancel || !current.warehouseDeleted || ![1, 2, 5, 6].includes(current.status)) return
-    } else {
-      if (!canApprove || current.warehouseDeleted || current.status !== (action === 'revoke' ? 6 : 5)) return
-      if (action === 'approve') {
-        if (needsRecheck(current) || deciding?.id === batch.id) return
-      } else if (deciding?.id !== batch.id || decision?.kind !== action || decision.version !== batch.reviewVersion) return
-    }
-    const reason = decision?.reason.trim() ?? ''
-    if (action === 'reject' && !reason) {
-      toast.error('请填写驳回重核原因')
-      return
-    }
-    busy.current = true
-    setBusyId(batch.id)
-    const { id, batchNo, reviewVersion } = batch
-    try {
-      if (action === 'cancel') {
-        await cancelStockInitBatchApi(id, reviewVersion)
-        toast.success(`期初批次 ${batchNo} 已取消`)
-      } else if (action === 'approve') {
-        await approveStockInitBatchApi(id, reviewVersion)
-        toast.success(`期初批次 ${batchNo} 已确认通过，请由本仓 PDA 执行落账`)
-        void qc.invalidateQueries({ queryKey: ['inventory'] })
-      } else if (action === 'reject') {
-        await rejectStockInitBatchApi(id, reason, reviewVersion)
-        toast.success(`已驳回期初批次 ${batchNo}，已退回 PDA 重核`)
-      } else {
-        await revokeStockInitApprovalApi(id, reason || '撤回批准，退回 PDA 重核', reviewVersion)
-        toast.success(`已撤回期初批次 ${batchNo} 批准，已保留原核实记录并退回 PDA 重核`)
-      }
-      setDecision(null)
-    } catch (e) {
-      toast.error((e as Error)?.message || '未收到处理结果，请核对批次状态')
-    } finally {
-      await query.refetch()
-      busy.current = false
-      setBusyId(null)
-    }
-  }
+function ReviewWindow({ open, onClose, scope, canApprove, canCancel }: Props & {
+  scope: ReturnType<typeof useApprovalReadScope>; canApprove: boolean; canCancel: boolean
+}) {
+  const { query, batches, pending, busyId, blocked, decision, setDecision, submit } = useStockInitApproval(scope, canApprove, canCancel)
 
   return (
     <Dialog open={open} onOpenChange={(v) => { if (!v) onClose() }}>
@@ -129,14 +72,16 @@ export function StockInitApprovalDialog({ open, onClose }: Props) {
           </DialogDescription>
         </DialogHeader>
 
-        {query.isLoading && <p className="py-6 text-center text-sm text-muted-foreground">正在加载期初待核批次…</p>}
+        {query.isPaused && <p role="status" className="py-6 text-center text-sm text-muted-foreground">网络已断开，恢复连接后重新读取期初批次。</p>}
+        {pending && busyId == null && <p role="status" className="text-sm text-muted-foreground">正在等待上次处理结果，完成后刷新批次。</p>}
+        {!query.isError && !query.isPaused && !query.isFetchedAfterMount && <p className="py-6 text-center text-sm text-muted-foreground">正在加载期初待核批次…</p>}
         {query.isError && (
           <div className="py-6 text-center space-y-2">
             <p className="text-sm text-destructive-ink">读取期初批次失败</p>
             <Button size="sm" variant="outline" onClick={() => { void query.refetch() }}>重试</Button>
           </div>
         )}
-        {!query.isLoading && !query.isError && batches.length === 0 && (
+        {query.isFetchedAfterMount && !query.isPaused && !query.isError && batches.length === 0 && (
           <p className="py-8 text-center text-sm text-muted-foreground">暂无进行中或待 ERP 确认的期初核实批次。</p>
         )}
 

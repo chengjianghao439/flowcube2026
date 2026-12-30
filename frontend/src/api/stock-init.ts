@@ -90,8 +90,8 @@ export interface StockInitBatch {
   items: StockInitItem[]
 }
 
-export const getErpStockInitBatchesApi = (params?: { status?: number }) =>
-  client.get<StockInitBatch[]>('/import/stock-batches', { params })
+export const getErpStockInitBatchesApi = (params?: { status?: number }, config?: AxiosRequestConfig) =>
+  client.get<StockInitBatch[]>('/import/stock-batches', { ...config, params })
 
 export const getPendingStockInitBatchesApi = (config?: AxiosRequestConfig) =>
   client.get<StockInitBatch[]>('/import/stock-batches/pending', config)
@@ -99,8 +99,8 @@ export const getPendingStockInitBatchesApi = (config?: AxiosRequestConfig) =>
 export const getStockInitBatchApi = (id: number) =>
   client.get<StockInitBatch>(`/import/stock-batches/${id}`)
 
-export const cancelStockInitBatchApi = (id: number, expectedReviewVersion: string) =>
-  client.post<null>(`/import/stock-batches/${id}/cancel`, { expectedReviewVersion }, { skipGlobalError: true, automaticReplay: false })
+export const cancelStockInitBatchApi = (id: number, expectedReviewVersion: string, config?: AxiosRequestConfig) =>
+  client.post<null>(`/import/stock-batches/${id}/cancel`, { expectedReviewVersion }, { ...config, skipGlobalError: true, automaticReplay: false })
 
 function stockInitHeaders(requestKey: string) {
   const key = requestKey?.trim()
@@ -157,25 +157,25 @@ export const requestStockInitApprovalApi = (batchId: number, expectedReviewVersi
     { ...config, headers: { 'X-Client': 'pda' }, skipGlobalError: true, automaticReplay: false },
   )
 
-export const approveStockInitBatchApi = (batchId: number, expectedReviewVersion: string) =>
+export const approveStockInitBatchApi = (batchId: number, expectedReviewVersion: string, config?: AxiosRequestConfig) =>
   client.post<{ id: number; batchNo: string; status: number }>(
     `/import/stock-batches/${batchId}/approve`,
     { expectedReviewVersion },
-    { skipGlobalError: true, automaticReplay: false },
+    { ...config, skipGlobalError: true, automaticReplay: false },
   )
 
-export const rejectStockInitBatchApi = (batchId: number, reason: string, expectedReviewVersion: string) =>
+export const rejectStockInitBatchApi = (batchId: number, reason: string, expectedReviewVersion: string, config?: AxiosRequestConfig) =>
   client.post<{ id: number; batchNo: string; status: number; rejectReason: string }>(
     `/import/stock-batches/${batchId}/reject`,
     { reason, expectedReviewVersion },
-    { skipGlobalError: true, automaticReplay: false },
+    { ...config, skipGlobalError: true, automaticReplay: false },
   )
 
-export const revokeStockInitApprovalApi = (batchId: number, reason: string | undefined, expectedReviewVersion: string) =>
+export const revokeStockInitApprovalApi = (batchId: number, reason: string | undefined, expectedReviewVersion: string, config?: AxiosRequestConfig) =>
   client.post<{ id: number; batchNo: string; status: number; rejectReason: string }>(
     `/import/stock-batches/${batchId}/revoke-approval`,
     { reason: reason?.trim() || undefined, expectedReviewVersion },
-    { skipGlobalError: true, automaticReplay: false },
+    { ...config, skipGlobalError: true, automaticReplay: false },
   )
 
 export const completeStockInitBatchApi = async (
