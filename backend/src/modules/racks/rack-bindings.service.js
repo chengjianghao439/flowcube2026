@@ -1,6 +1,8 @@
 const { pool } = require('../../config/db')
 const AppError = require('../../utils/AppError')
 const { assertInScope, scopeFilter } = require('../../utils/warehouseScope')
+const { BINDING_TARGET_JOINS } = require('./rack-binding-target')
+const { withReadSnapshot } = require('../../utils/readSnapshot')
 const { findProductForScan } = require('../products/products.scan')
 
 function fmtBindingRow(r) {
@@ -41,10 +43,9 @@ const BINDING_SELECT_SQL = `
          r.code AS rack_code, r.name AS rack_name, r.barcode AS rack_barcode, r.zone AS rack_zone,
          l.code AS location_code, l.barcode AS location_barcode
     FROM product_rack_bindings b
-    JOIN inventory_warehouses w ON w.id = b.warehouse_id
+    JOIN inventory_warehouses w ON w.id = b.warehouse_id AND w.deleted_at IS NULL
     JOIN product_items p ON p.id = b.product_id AND p.deleted_at IS NULL
-    JOIN warehouse_racks r ON r.id = b.rack_id AND r.deleted_at IS NULL
-    LEFT JOIN warehouse_locations l ON l.id = b.location_id AND l.deleted_at IS NULL
+    ${BINDING_TARGET_JOINS}
 `
 
 function normalizeEffectiveScope(scopeWarehouseIds, pdaWarehouseId) {
@@ -112,6 +113,10 @@ async function resolveTarget(rawCode, { scopeWarehouseIds = null, pdaWarehouseId
   const code = String(rawCode || '').trim()
   if (!code) throw new AppError('请扫描货架码或库位码', 400)
   const effectiveScope = normalizeEffectiveScope(scopeWarehouseIds, pdaWarehouseId)
+  return withReadSnapshot(pool, conn => readTarget(conn, code, effectiveScope, scopeWarehouseIds, pdaWarehouseId))
+}
+
+async function readTarget(conn, code, effectiveScope, scopeWarehouseIds, pdaWarehouseId) {
   const up = code.toUpperCase()
 
   const isExplicitRackBarcode = /^(?:H|RCK)\d+$/i.test(code)
@@ -122,10 +127,10 @@ async function resolveTarget(rawCode, { scopeWarehouseIds = null, pdaWarehouseId
 
   if (!isExplicitLocationBarcode) {
     const rScope = scopeFilter(effectiveScope, 'r.warehouse_id')
-    const [rackRows] = await pool.query(
+    const [rackRows] = await conn.query(
       `SELECT r.*, w.name AS warehouse_name
          FROM warehouse_racks r
-         JOIN inventory_warehouses w ON w.id = r.warehouse_id
+         JOIN inventory_warehouses w ON w.id = r.warehouse_id AND w.deleted_at IS NULL
         WHERE r.deleted_at IS NULL
           AND (UPPER(r.barcode) = ? OR UPPER(r.code) = ?)
           ${rScope.sql}
@@ -143,10 +148,10 @@ async function resolveTarget(rawCode, { scopeWarehouseIds = null, pdaWarehouseId
 
   if (!rackRow && !isExplicitRackBarcode) {
     const lScope = scopeFilter(effectiveScope, 'wl.warehouse_id')
-    const [locRows] = await pool.query(
+    const [locRows] = await conn.query(
       `SELECT wl.*, w.name AS warehouse_name
          FROM warehouse_locations wl
-         JOIN inventory_warehouses w ON w.id = wl.warehouse_id
+         JOIN inventory_warehouses w ON w.id = wl.warehouse_id AND w.deleted_at IS NULL
         WHERE wl.deleted_at IS NULL
           AND (UPPER(wl.barcode) = ? OR UPPER(wl.code) = ?)
           ${lScope.sql}
@@ -178,10 +183,10 @@ async function resolveTarget(rawCode, { scopeWarehouseIds = null, pdaWarehouseId
     if (!locRackCode) {
       throw new AppError(`库位 ${locRow.code} 未设置所属货架编码，请先在库位管理中维护货架归属`, 400, 'RACK_NOT_FOUND_FOR_LOCATION')
     }
-    const [[matchedRack]] = await pool.query(
+    const [[matchedRack]] = await conn.query(
       `SELECT r.*, w.name AS warehouse_name
          FROM warehouse_racks r
-         JOIN inventory_warehouses w ON w.id = r.warehouse_id
+         JOIN inventory_warehouses w ON w.id = r.warehouse_id AND w.deleted_at IS NULL
         WHERE r.warehouse_id = ? AND TRIM(r.code) = ? AND r.deleted_at IS NULL
         LIMIT 1`,
       [locRow.warehouse_id, locRackCode],
@@ -203,7 +208,7 @@ async function resolveTarget(rawCode, { scopeWarehouseIds = null, pdaWarehouseId
     }
   }
 
-  const [[locCntRow]] = await pool.query(
+  const [[locCntRow]] = await conn.query(
     `SELECT COUNT(*) AS c
        FROM warehouse_locations
       WHERE warehouse_id = ? AND TRIM(rack) = ? AND status = 1 AND deleted_at IS NULL`,
@@ -214,7 +219,7 @@ async function resolveTarget(rawCode, { scopeWarehouseIds = null, pdaWarehouseId
     warehouseId: rackRow.warehouse_id,
     rackId: rackRow.id,
     locationId: locRow ? locRow.id : null,
-  })
+  }, conn)
 
   return {
     targetType: locRow ? 'location' : 'rack',

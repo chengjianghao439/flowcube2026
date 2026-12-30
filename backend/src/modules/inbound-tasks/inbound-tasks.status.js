@@ -279,6 +279,17 @@ function distributePackagesToLines(taskItems, productId, packages) {
   return { updates, assignments }
 }
 
+function assertPutawayOwnership(container, taskId, warehouseId, scopeWarehouseIds) {
+  if (Number(container.inbound_task_id) !== Number(taskId)) throw new AppError('库存条码不属于该入库任务', 400)
+  require('../../utils/warehouseScope').assertInScope(scopeWarehouseIds, container.warehouse_id, '收货容器')
+  if (container.transfer_order_id != null) {
+    throw new AppError('库存条码正在调拨中，无法收货上架', 409, 'INBOUND_TASK_CONTAINER_IN_TRANSIT')
+  }
+  if (Number(container.warehouse_id) !== Number(warehouseId)) {
+    throw new AppError('库存条码已不在该收货订单所属仓库', 409, 'INBOUND_TASK_CONTAINER_MOVED_AWAY')
+  }
+}
+
 async function ensureInboundTaskExists(conn, taskId, scopeWarehouseIds = null) {
   const [[taskRow]] = await conn.query(
     `SELECT id, task_no, status, audit_status, updated_at, warehouse_id
@@ -320,6 +331,7 @@ module.exports = {
   getInboundPrintDispatchReasonLabel,
   buildInboundPrintBatches,
   distributePackagesToLines,
+  assertPutawayOwnership,
   ensureInboundTaskExists,
   assertTaskCanSubmit,
   assertTaskCanReceive,

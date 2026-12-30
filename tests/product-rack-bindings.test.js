@@ -260,7 +260,18 @@ test('inbound-tasks.suggestion：商品绑定主货架/库位优先于同商品�
     },
   }
 
-  await withStubbedPool(stubPool, async () => {
+  const snapshot = {
+    async getConnection() {
+      return {
+        async query(sql, args) {
+          if (sql === 'SET TRANSACTION ISOLATION LEVEL REPEATABLE READ' || sql === 'START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY') return []
+          return stubPool.query(sql, args)
+        },
+        async commit() {}, async rollback() {}, release() {},
+      }
+    },
+  }
+  await withStubbedPool(snapshot, async () => {
     const { getPutawaySuggestion } = require('../backend/src/modules/inbound-tasks/inbound-tasks.suggestion')
     const res = await getPutawaySuggestion(88, 901, [1])
     assert.equal(res.strategy, 'bound_location')

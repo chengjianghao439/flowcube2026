@@ -119,6 +119,7 @@
 - **绑定维护边界与删除保护**：`backend/src/modules/racks/rack-bindings.service.js` 提供目标解析（`GET /api/racks/bindings/resolve-target`）、查询（`GET /api/racks/bindings`）以及受 `pdaOnly` + `pdaSessionRequired()` + `requireAnyPdaExecution([rack.update, location.update, inventory.container.move])` 保护的绑定/设主/解绑写接口。首次绑定自动置为主位，同组合重复扫幂等返回，解绑主位时若仍有备选自动递补最早备选为主位；`racks.service.js` 与 `locations.service.js` 软删前拦截仍有活跃商品绑定的货架与库位。
 - 货架编码按迁移 302 在同仓未删除货架内唯一。库位按货架文本关联，已挂库位时可编辑货架名称，但须先调整库位才能改货架编码。整架商品绑定按货架编号跟随。无对应主档的旧式货架文本仍可使用。办理库位期间匹配到的货架被删除、替换或改码时，须重新核对。
 - 库位编码按迁移 248 的 `(code, active_unique_guard)` 全库判重。冲突不返回其他仓库资料。软删后可以使用原编码重建，新库位生成新条码。有库存条码引用时不得删库位或换仓。已有商品定向绑定时允许改名，库位换仓或调整所属货架前须在 PDA 解除相应的库位绑定。
+- 查货、扫码解析、绑定清单和上架推荐按绑定记录的仓库核实货架、可选库位。具体库位失效、异仓或改挂其他货架时排除该绑定，不能解释成整架绑定。同商品聚集推荐只使用与容器同仓且启用的库位。上架推荐只面向可上架任务和仍属任务仓的待上架箱码，调拨中和已调走的箱码不能继续推荐。
 - **上架推荐三层优先级（`inbound-tasks.suggestion.js`）**：`getPutawaySuggestion` 升级为「① 本仓商品绑定货架/库位（主位优先，细化库位直推、整架绑定展开该货架下启用库位且优先同品聚集→空库位）→ ② 同商品已有在库库位（`same_product`）→ ③ 本仓空库位（`empty_location`）」；哪怕商品当前零库存，首次入库或断货补货上架仍能精准指路，扫码偏离仍走既有「连扫两次确认 + `deviatedFromSuggestion` 留痕」软引导。
 - **按商品找货与货架反查（`inventory.service.js`）**：`queryByProductKeyword` 改为以 `product_items` 为主体检索（支持 `P…`/商品条码/编码/货号/名称，零库存商品亦可查到本仓绑定货架/库位），返回 `bindings`、`totalQty`、`availableQty`、`lockedQty` 与在库容器明细；新增 `GET /api/inventory/query-by-rack` 支持扫货架码（`H…`/`RCK…`/编码）查看已绑商品与该货架全部在库容器；`queryByBarcode` 同步附带 `productBindings`。
 

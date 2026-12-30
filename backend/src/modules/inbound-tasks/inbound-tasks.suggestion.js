@@ -15,19 +15,20 @@ const { pool } = require('../../config/db')
 const AppError = require('../../utils/AppError')
 const { successResponse } = require('../../utils/response')
 const { CONTAINER_STATUS } = require('../../engine/containerEngine')
-const { assertInScope, effectiveWarehouseScope } = require('../../utils/warehouseScope')
-const { ensureInboundTaskExists } = require('./inbound-tasks.status')
+const { BINDING_TARGET_JOINS } = require('../racks/rack-binding-target')
+const { withReadSnapshot } = require('../../utils/readSnapshot')
+const { effectiveWarehouseScope } = require('../../utils/warehouseScope')
+const { ensureInboundTaskExists, assertTaskCanPutaway, assertPutawayOwnership } = require('./inbound-tasks.status')
 
 const SUGGEST_LIMIT = 5
 
-async function loadBoundSuggestions(productId, warehouseId) {
-  const [bindings] = await pool.query(
+async function loadBoundSuggestions(conn, productId, warehouseId) {
+  const [bindings] = await conn.query(
     `SELECT b.id, b.rack_id, b.location_id, b.is_primary,
             r.code AS rack_code, r.name AS rack_name, r.status AS rack_status,
             l.code AS location_code, l.status AS location_status
        FROM product_rack_bindings b
-       JOIN warehouse_racks r ON r.id = b.rack_id AND r.deleted_at IS NULL
-       LEFT JOIN warehouse_locations l ON l.id = b.location_id AND l.deleted_at IS NULL
+       ${BINDING_TARGET_JOINS}
       WHERE b.warehouse_id = ? AND b.product_id = ? AND b.deleted_at IS NULL
         AND r.status = 1
       ORDER BY b.is_primary DESC, b.id ASC`,
@@ -57,7 +58,7 @@ async function loadBoundSuggestions(productId, warehouseId) {
 
   const locationsByRackCode = new Map()
   if (wholeRackCodes.length) {
-    const [rackLocs] = await pool.query(
+    const [rackLocs] = await conn.query(
       `SELECT l.id AS locationId, l.code AS locationCode, TRIM(l.rack) AS rackCode,
               COALESCE(SUM(CASE WHEN c.id IS NOT NULL AND c.product_id = ? THEN 1 ELSE 0 END), 0) AS sameProductCount,
               COALESCE(SUM(CASE WHEN c.id IS NOT NULL THEN 1 ELSE 0 END), 0) AS totalActiveCount
@@ -87,7 +88,7 @@ async function loadBoundSuggestions(productId, warehouseId) {
   )]
   const directCountMap = new Map()
   if (directLocIds.length) {
-    const [cntRows] = await pool.query(
+    const [cntRows] = await conn.query(
       `SELECT location_id AS locationId, COUNT(id) AS cnt
          FROM inventory_containers
         WHERE warehouse_id = ? AND product_id = ? AND status = ? AND deleted_at IS NULL
@@ -149,20 +150,27 @@ async function loadBoundSuggestions(productId, warehouseId) {
 
 async function getPutawaySuggestion(taskId, containerId, scopeWarehouseIds = null) {
   const cid = Number(containerId)
-  if (!Number.isFinite(cid) || cid <= 0) throw new AppError('库存条码无效', 400)
-  await ensureInboundTaskExists(pool, taskId, scopeWarehouseIds)
+  if (!Number.isSafeInteger(cid) || cid <= 0) throw new AppError('库存条码无效', 400)
+  return withReadSnapshot(pool, conn => readPutawaySuggestion(conn, taskId, cid, scopeWarehouseIds))
+}
 
-  const [[container]] = await pool.query(
-    `SELECT id, inbound_task_id, product_id, warehouse_id, status
+async function readPutawaySuggestion(conn, taskId, cid, scopeWarehouseIds) {
+  const task = await ensureInboundTaskExists(conn, taskId, scopeWarehouseIds)
+
+  const [[container]] = await conn.query(
+    `SELECT id, inbound_task_id, product_id, warehouse_id, status, transfer_order_id
      FROM inventory_containers WHERE id=? AND deleted_at IS NULL`,
     [cid],
   )
   if (!container) throw new AppError('库存条码不存在', 404)
-  if (Number(container.inbound_task_id) !== Number(taskId)) throw new AppError('库存条码不属于该收货订单', 400)
-  assertInScope(scopeWarehouseIds, container.warehouse_id, '收货容器')
+  assertPutawayOwnership(container, taskId, task.warehouse_id, scopeWarehouseIds)
+  assertTaskCanPutaway(task)
+  if (Number(container.status) !== CONTAINER_STATUS.PENDING_PUTAWAY) {
+    throw new AppError('库存条码须为待上架状态', 400)
+  }
 
   // 1) 优先命中商品在本仓的绑定货架/库位（零库存也能精准指路）
-  const bound = await loadBoundSuggestions(container.product_id, container.warehouse_id)
+  const bound = await loadBoundSuggestions(conn, container.product_id, container.warehouse_id)
   if (bound.suggestions.length) {
     return {
       strategy: bound.strategy,
@@ -172,10 +180,10 @@ async function getPutawaySuggestion(taskId, containerId, scopeWarehouseIds = nul
   }
 
   // 2) 同商品已落位库位（按容器数降序）
-  const [sameProductLocs] = await pool.query(
+  const [sameProductLocs] = await conn.query(
     `SELECT l.id AS locationId, l.code AS locationCode, COUNT(c.id) AS containerCount
      FROM inventory_containers c
-     JOIN warehouse_locations l ON l.id = c.location_id AND l.deleted_at IS NULL AND l.status = 1
+     JOIN warehouse_locations l ON l.id = c.location_id AND l.warehouse_id = c.warehouse_id AND l.deleted_at IS NULL AND l.status = 1
      WHERE c.product_id=? AND c.warehouse_id=? AND c.status=? AND c.deleted_at IS NULL
        AND c.location_id IS NOT NULL
      GROUP BY l.id, l.code
@@ -200,13 +208,13 @@ async function getPutawaySuggestion(taskId, containerId, scopeWarehouseIds = nul
   }
 
   // 3) 空库位（该仓启用库位中当前无 ACTIVE 容器挂靠的）
-  const [emptyLocs] = await pool.query(
+  const [emptyLocs] = await conn.query(
     `SELECT l.id AS locationId, l.code AS locationCode
      FROM warehouse_locations l
      WHERE l.warehouse_id=? AND l.deleted_at IS NULL AND l.status = 1
        AND NOT EXISTS (
          SELECT 1 FROM inventory_containers c
-         WHERE c.location_id = l.id AND c.status=? AND c.deleted_at IS NULL
+         WHERE c.location_id = l.id AND c.warehouse_id = l.warehouse_id AND c.status=? AND c.deleted_at IS NULL
        )
      ORDER BY l.code ASC
      LIMIT ?`,

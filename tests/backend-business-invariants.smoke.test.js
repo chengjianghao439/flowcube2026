@@ -106,6 +106,10 @@ test('货架绑定复核扫码商品和容器，回包失败不留下绑定', { 
   await require('./helpers/rackBindingWrites').verifyRackBindingWrites(t, pool)
 })
 
+test('上架和查货统一核对货架定位、容器现仓及读快照', { timeout: 30000 }, async t => {
+  await require('./helpers/rackBindingScope').verifyRackBindingScope(t, pool)
+})
+
 test('库位换仓保留带货库位的归属', async t => {
   const locations = require('../backend/src/modules/locations/locations.service')
   const [a] = await pool.query('INSERT INTO inventory_warehouses(code,name) VALUES (?,?)', [prefix + 'A', prefix])
