@@ -46,7 +46,7 @@ function CancelDeletedBatch({ batch, busy, onConfirm }: {
   )
 }
 
-const needsRecheck = (batch: StockInitBatch) => batch.items.some(it => (it.driftedBoxes?.length ?? 0) > 0)
+const needsRecheck = (batch: StockInitBatch) => batch.items.some(it => it.evidenceInvalid || (it.driftedBoxes?.length ?? 0) > 0)
 
 export function StockInitApprovalDialog({ open, onClose }: Props) {
   const qc = useQueryClient()
@@ -150,6 +150,8 @@ export function StockInitApprovalDialog({ open, onClose }: Props) {
             const isPendingApproval = batch.status === 5
             const isApprovedWaitingPda = batch.status === 6
             const hasAnyDrift = needsRecheck(batch)
+            const invalid = batch.items.some(it => it.evidenceInvalid)
+            const recheckReason = invalid ? '核实依据不完整' : '原箱信息已变化'
             const activeAction = !batch.warehouseDeleted && canApprove && actionMode?.batchId === batch.id ? actionMode.kind : null
             return (
               <div key={batch.id} className="rounded-lg border border-border p-4 space-y-3">
@@ -203,7 +205,7 @@ export function StockInitApprovalDialog({ open, onClose }: Props) {
                       disabled={busyId !== null}
                       onClick={() => {
                         setActionMode(activeAction === 'revoke' ? null : { batchId: batch.id, kind: 'revoke' })
-                        setReasonInput(hasAnyDrift ? '原箱信息已变化，撤回批准并退回 PDA 重核' : '')
+                        setReasonInput(hasAnyDrift ? `${recheckReason}，撤回批准并退回 PDA 重核` : '')
                       }}
                     >
                       撤回批准并退回重核
@@ -213,11 +215,9 @@ export function StockInitApprovalDialog({ open, onClose }: Props) {
 
                 {!batch.warehouseDeleted && (isPendingApproval || isApprovedWaitingPda) && hasAnyDrift && (
                   <div role="status" className="rounded-md border border-warning/40 bg-warning/10 px-3 py-2 text-xs text-warning-ink">
-                    {isPendingApproval
-                      ? '原箱信息已变化，暂不能批准。'
-                      : '原箱信息已变化，PDA 暂不能落账。'}
+                    {recheckReason}{isPendingApproval ? '，暂不能批准。' : '，PDA 暂不能落账。'}
                     {canApprove
-                      ? (isPendingApproval ? '请驳回重核，由仓库复扫变动箱。' : '请撤回批准，由仓库复扫变动箱。')
+                      ? `${isPendingApproval ? '请驳回重核' : '请撤回批准'}，由仓库${invalid ? '重新核对异常商品' : '复扫变动箱'}。`
                       : '请联系期初审批人员退回重核。'}
                   </div>
                 )}
@@ -260,6 +260,9 @@ export function StockInitApprovalDialog({ open, onClose }: Props) {
                             {it.unit}
                           </span>
                         </div>
+                        {it.evidenceInvalid && (
+                          <p className="text-warning-ink">核实依据不完整，原实核数量仅供参考。</p>
+                        )}
                         {changedList.length > 0 && (
                           <div className="rounded border border-border/70 bg-background/80 px-2.5 py-1.5 space-y-1">
                             <p className="font-medium text-foreground">已有箱数量变动（{changedList.length} 箱）：</p>

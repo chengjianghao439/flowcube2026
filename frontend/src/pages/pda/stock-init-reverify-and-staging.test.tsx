@@ -686,3 +686,23 @@ test('作废请求结果不明又遇到换版，仅用原请求和原键确认�
   expect(first[3]).toEqual(expect.any(String))
   expect(retry).toEqual(first)
 })
+
+test.each([2, 5, 6] as const)('状态 %i 核实依据不完整，仅可退回或重新采集', async status => {
+  const item = verifiedBatch(status)
+  Object.assign(item, { evidenceInvalid: true, zeroConfirmed: true })
+  await openBatches()
+  expect(host.textContent).toContain('已核 0 / 1')
+  await viewBatch()
+  expect(host.textContent).toContain('核实依据不完整')
+  expect(host.textContent).not.toMatch(/提交 ERP 差异确认|执行期初核实落账|可执行期初落账/)
+  if (status === 2) {
+    await act(async () => [...host.querySelectorAll('button')].find(b => b.textContent?.includes('重核验收商品'))!.click())
+    expect(host.textContent).toContain('核实依据不完整')
+    expect(host.textContent).not.toContain('已扫核实')
+    expect(host.querySelector<HTMLInputElement>('input[type=checkbox]')?.checked).toBe(false)
+    expect(button('还有 1 箱未核实（请扫码或登记缺失）').disabled).toBe(true)
+    await manualScan('I009919')
+    await act(async () => { button('保存本商品逐箱核实').click() })
+    expect(mocks.verifyApi.mock.calls[0][2].existingScans).toEqual([{ containerId: 9919, qty: 7, reverified: true }])
+  } else expect(host.textContent).toContain(status === 5 ? '驳回' : '撤回批准')
+})

@@ -63,6 +63,11 @@ function checkInitEvidence(items, scans) {
     throw new AppError(`还有 ${unconfirmed.length} 个新建期初条码（如 ${unconfirmed[0].barcode}）未复扫确认标签`, 409, 'STOCK_INIT_LABELS_UNCONFIRMED')
   }
 
+  return collectEvidence(items, scans)
+}
+
+// 在核实中的行允许保留未复扫标签。正式送审、审批和落账仍只走 checkInitEvidence。
+function collectEvidence(items, scans) {
   const result = new Map()
   for (const item of items) {
     const snapshot = parseSnapshot(item.verified_snapshot_json)
@@ -84,7 +89,7 @@ function checkInitEvidence(items, scans) {
     const original = new Map()
     for (const box of snapshot) {
       const id = boxId(box?.containerId, box?.barcode)
-      if (original.has(id)) mismatch()
+      if (original.has(id) || (box.locationCode != null && typeof box.locationCode !== 'string')) mismatch()
       units(box.remainingQty)
       original.set(id, box.barcode)
     }
@@ -118,6 +123,26 @@ function checkInitEvidence(items, scans) {
   return result
 }
 
+const invalidRecordCodes = new Set([
+  'STOCK_INIT_REVERIFY_REQUIRED', 'STOCK_INIT_EVIDENCE_MISMATCH',
+  'STOCK_INIT_SNAPSHOT_CHANGED', 'STOCK_INIT_UNSCANNED_BOXES_REMAINING',
+])
+
+// 旧行不可信时仍须能打开、驳回和重核。不能退化成已核实的空快照。
+function inspectInitEvidence(item, rows) {
+  if (Number(item.status) === 1 && item.verified_qty == null && item.verified_at == null
+    && item.verified_snapshot_json == null && !Number(item.zero_confirmed) && !rows.length) {
+    return { snapshot: [], evidenceInvalid: false }
+  }
+  try {
+    const { snapshot } = collectEvidence([item], rows).get(Number(item.id))
+    return { snapshot, evidenceInvalid: false }
+  } catch (error) {
+    if (!(error instanceof AppError) || !invalidRecordCodes.has(error.code)) throw error
+    return { snapshot: [], evidenceInvalid: true }
+  }
+}
+
 function pendingChanged() {
   return new AppError('期初新标的数量、库位或归属已变化，请核对实物并重新核实', 409, 'STOCK_INIT_PENDING_CHANGED')
 }
@@ -134,4 +159,4 @@ function updateInitLabels(conn, batch, kept, removed) {
   return updateCountLabels(conn, initOwner(batch), kept, removed)
 }
 
-module.exports = { parseSnapshot, originalBoxChanged, changedOriginalBoxes, checkInitEvidence, lockInitLabels, updateInitLabels }
+module.exports = { parseSnapshot, originalBoxChanged, changedOriginalBoxes, checkInitEvidence, inspectInitEvidence, lockInitLabels, updateInitLabels }

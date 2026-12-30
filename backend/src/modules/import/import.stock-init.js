@@ -2,7 +2,7 @@ const { createHash } = require('node:crypto')
 const { pool } = require('../../config/db')
 const AppError = require('../../utils/AppError')
 const {
-  parseSnapshot, originalBoxChanged, changedOriginalBoxes, checkInitEvidence, lockInitLabels, updateInitLabels,
+  parseSnapshot, originalBoxChanged, changedOriginalBoxes, checkInitEvidence, inspectInitEvidence, lockInitLabels, updateInitLabels,
 } = require('./stock-init-evidence')
 const { assertQtyPrecision, assertQtyScale, hasTooManyDecimals } = require('../../utils/qtyPrecision')
 const { roundQty } = require('../../utils/unitConversion')
@@ -168,11 +168,24 @@ async function assertInitWarehousePresent(conn, warehouseId) {
   if (!warehouse) throw new AppError('仓库已删除，期初批次仅可查看或由 ERP 取消', 409, 'STOCK_INIT_WAREHOUSE_DELETED')
 }
 
+// 只按同一批次内的明细装配，跨批异常记录不能借其他可见行显示。
+function scansPerItem(items, scans) {
+  const byItem = new Map()
+  const owner = new Map(items.map(item => [Number(item.id), Number(item.batch_id)]))
+  for (const scan of scans) {
+    const id = Number(scan.item_id)
+    if (owner.get(id) !== Number(scan.batch_id)) continue
+    const group = byItem.get(id) || []
+    group.push(scan)
+    byItem.set(id, group)
+  }
+  return byItem
+}
+
 async function hydrateBatches(rows) {
   const ids = rows.map(r => Number(r.id))
   const batchById = new Map(rows.map(r => [Number(r.id), r]))
   const itemsByBatch = new Map()
-  const scansByItem = new Map()
   const bookContainersByKey = new Map()
   const existingWarehouses = new Set()
 
@@ -192,12 +205,7 @@ async function hydrateBatches(rows) {
       'SELECT * FROM stock_init_scans WHERE batch_id IN (?) ORDER BY id ASC',
       [ids],
     )
-    for (const s of scanRows) {
-      const iid = Number(s.item_id)
-      const arr = scansByItem.get(iid) || []
-      arr.push(formatInitScan(s))
-      scansByItem.set(iid, arr)
-    }
+    const scansByItem = scansPerItem(itemRows, scanRows)
 
     // 展开到箱：为未完结批次的每条商品拉取当前本仓未锁定在库箱清单，供 PDA 逐箱核实、杜绝漏扫
     const activeBatchIds = new Set(rows.filter(r => [1, 2, 5, 6].includes(Number(r.status))).map(r => Number(r.id)))
@@ -235,15 +243,16 @@ async function hydrateBatches(rows) {
       const batch = batchById.get(bid)
       const whId = Number(batch.warehouse_id)
       const arr = itemsByBatch.get(bid) || []
-      const snapshot = parseSnapshot(it.verified_snapshot_json) || []
-      const liveContainers = bookContainersByKey.get(`${whId}:${Number(it.product_id)}`) || []
+      const scanRowsForItem = scansByItem.get(Number(it.id)) || []
+      const { snapshot, evidenceInvalid } = inspectInitEvidence(it, scanRowsForItem)
+      const liveContainers = activeBatchIds.has(bid) ? bookContainersByKey.get(`${whId}:${Number(it.product_id)}`) || [] : []
       const liveById = new Map(liveContainers.map(c => [Number(c.containerId), c]))
-      const itemScans = scansByItem.get(Number(it.id)) || []
+      const itemScans = scanRowsForItem.map(formatInitScan)
       const snapshotById = new Map(snapshot.map(s => [Number(s.containerId), s]))
 
       // 已有箱数量变化明细：按核实时记录的原账面箱逐一对照实核数量（即使多箱正负相抵也完整暴露）
       const changedBoxes = []
-      for (const s of itemScans) {
+      for (const s of evidenceInvalid ? [] : itemScans) {
         if (s.entryType !== 'existing') continue
         const snap = snapshotById.get(Number(s.containerId))
         const live = liveById.get(Number(s.containerId))
@@ -261,7 +270,7 @@ async function hydrateBatches(rows) {
       }
 
       // 核实/批准后发生变动的箱子（如期间发生正常拆箱/扣减/移出导致无法落账）：供 ERP 撤回批准与 PDA 标出复核
-      const driftedBoxes = changedOriginalBoxes(snapshot, liveById)
+      const driftedBoxes = activeBatchIds.has(bid) ? changedOriginalBoxes(snapshot, liveById) : []
 
       arr.push({
         id: Number(it.id),
@@ -282,6 +291,7 @@ async function hydrateBatches(rows) {
         formalVersion: initItemVersion(batch, it, itemScans, liveContainers),
         bookContainers: liveContainers,
         verifiedSnapshot: snapshot,
+        evidenceInvalid,
         changedBoxes,
         driftedBoxes,
         scans: itemScans,
@@ -310,7 +320,7 @@ async function hydrateBatches(rows) {
       executedAt: r.executed_at || null,
       createdAt: r.created_at,
       itemCount: items.length,
-      verifiedItemCount: items.filter(i => i.status === 2).length,
+      verifiedItemCount: items.filter(i => i.status === 2 && !i.evidenceInvalid).length,
       items,
     }
   })
@@ -599,9 +609,13 @@ async function verifyInitItem(
         )
       }
       // 若原箱自上次核实后条码或余量变化，必须经过本轮重新扫码或重新登记缺失（reverified=true），禁止直接沿用旧实盘数再次提交
-      const prevSnapshot = parseSnapshot(item.verified_snapshot_json) || []
-      if (prevSnapshot.length > 0) {
+      const { snapshot: prevSnapshot, evidenceInvalid } = inspectInitEvidence(item, scanRows)
+      if (evidenceInvalid || prevSnapshot.length > 0) {
         const driftedIds = new Map()
+        // 无法复原上轮证据时，当前每只应核箱都必须由现场重新采集。
+        if (evidenceInvalid) {
+          for (const box of verifiedSnapshot) driftedIds.set(box.containerId, box.barcode)
+        }
         for (const snap of prevSnapshot) {
           const cid = Number(snap.containerId)
           const live = bookById.get(cid)
@@ -619,7 +633,8 @@ async function verifyInitItem(
             .map(([, bc]) => bc)
           if (missingReverify.length > 0) {
             throw new AppError(
-              `原箱 ${missingReverify.join('、')} 在上次核实后条码或数量发生变动，请重新扫码核实或重新登记缺失后再保存`,
+              evidenceInvalid ? '上次核实依据不完整，请重新扫码核实或登记缺失后再保存' :
+                `原箱 ${missingReverify.join('、')} 在上次核实后条码或数量发生变动，请重新扫码核实或重新登记缺失后再保存`,
               400,
               'STOCK_INIT_DRIFTED_BOX_REVERIFY_REQUIRED',
               { driftedBarcodes: missingReverify },
@@ -875,7 +890,13 @@ async function confirmInitScanBarcode(batchId, scanId, { barcode }, { scopeWareh
  * 与 hydrateBatches / completeInitBatch 共用同一份 verified_snapshot_json 口径：核实后另行新上架的箱体不触碰也不算漂移。
  * 用于 requestInitBatchApproval（2→5）、approveInitBatch（5→6）与 revokeInitBatchApproval（6→2）共用守卫。
  */
-async function findDriftedItemsInTx(conn, batch, items) {
+async function findDriftedItemsInTx(conn, batch, items, evidence = null) {
+  // 送审和批准复用已严格校验的核实记录。驳回、撤回允许坏行退回，不允许跳过重核。
+  let scansByItem
+  if (!evidence) {
+    const [scans] = await conn.query('SELECT * FROM stock_init_scans WHERE batch_id = ? ORDER BY id ASC FOR UPDATE', [batch.id])
+    scansByItem = scansPerItem(items, scans)
+  }
   const productIds = [...new Set(items.map(i => Number(i.product_id)).filter(n => n > 0))]
   const liveByProduct = new Map()
   if (productIds.length) {
@@ -903,11 +924,14 @@ async function findDriftedItemsInTx(conn, batch, items) {
 
   const driftedItems = []
   for (const it of items) {
-    const snapshot = parseSnapshot(it.verified_snapshot_json) || []
+    const id = Number(it.id)
+    const { snapshot, evidenceInvalid } = evidence
+      ? evidence.get(id)
+      : inspectInitEvidence(it, scansByItem.get(id) || [])
     const liveContainers = liveByProduct.get(Number(it.product_id)) || []
     const liveById = new Map(liveContainers.map(c => [Number(c.containerId), c]))
     const driftedBoxes = changedOriginalBoxes(snapshot, liveById)
-    if (driftedBoxes.length) {
+    if (evidenceInvalid || driftedBoxes.length) {
       driftedItems.push({
         itemId: Number(it.id),
         productName: it.product_name || it.product_code || `#${it.product_id}`,
@@ -962,9 +986,9 @@ async function requestInitBatchApproval(batchId, operator, { scopeWarehouseIds =
     }
     await assertInitWarehousePresent(conn, batch.warehouse_id)
 
-    const { items, labels } = await readVerifiedInitBatch(conn, batchId)
+    const { items, labels, evidence } = await readVerifiedInitBatch(conn, batchId)
     await lockInitLabels(conn, batch, labels)
-    const driftedItems = await findDriftedItemsInTx(conn, batch, items)
+    const driftedItems = await findDriftedItemsInTx(conn, batch, items, evidence)
     if (driftedItems.length) {
       const sample = driftedItems[0]
       const sampleCode = sample.driftedBoxes[0]?.barcode || ''
@@ -1014,9 +1038,9 @@ async function approveInitBatch(batchId, operator, { scopeWarehouseIds = null } 
       throw new AppError('仅待 ERP 确认状态的期初批次可执行确认通过', 409)
     }
     await assertInitWarehousePresent(conn, batch.warehouse_id)
-    const { items, labels } = await readVerifiedInitBatch(conn, batchId)
+    const { items, labels, evidence } = await readVerifiedInitBatch(conn, batchId)
     await lockInitLabels(conn, batch, labels)
-    const driftedItems = await findDriftedItemsInTx(conn, batch, items)
+    const driftedItems = await findDriftedItemsInTx(conn, batch, items, evidence)
     if (driftedItems.length) {
       const sample = driftedItems[0]
       const sampleCode = sample.driftedBoxes[0]?.barcode || ''
@@ -1122,7 +1146,7 @@ async function revokeInitBatchApproval(batchId, { reason = null } = {}, _operato
     const driftedItems = await findDriftedItemsInTx(conn, batch, items)
     if (driftedItems.length) {
       const driftedIds = driftedItems.map(d => d.itemId)
-      // 仅将发生条码变化的商品标回「待重核(status=1)」，保留原扫码记录；未变化商品保持已核实无需重扫
+      // 仅将依据不完整或原箱变化的商品标回待重核，保留原扫码记录。
       await conn.query(
         'UPDATE stock_init_items SET status = 1 WHERE batch_id = ? AND id IN (?)',
         [batchId, driftedIds],

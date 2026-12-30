@@ -139,7 +139,7 @@ export default function PdaStockInitPage() {
     // 发生漂移的原箱绝不预填为「已扫核实」，必须由现场重新扫码或重新登记缺失，旧记录仅作为参考依据展示
     const driftedIdSet = new Set((item.driftedBoxes ?? []).map(d => d.containerId))
     const initExisting: typeof existingScans = item.scans
-      .filter(s => s.entryType === 'existing' && !driftedIdSet.has(s.containerId))
+      .filter(s => !item.evidenceInvalid && s.entryType === 'existing' && !driftedIdSet.has(s.containerId))
       .map(s => ({
         containerId: s.containerId,
         barcode: s.barcode,
@@ -148,7 +148,7 @@ export default function PdaStockInitPage() {
         reverified: false,
       }))
     const initMissing: typeof missingScans = item.scans
-      .filter(s => s.entryType === 'missing' && !driftedIdSet.has(s.containerId))
+      .filter(s => !item.evidenceInvalid && s.entryType === 'missing' && !driftedIdSet.has(s.containerId))
       .map(s => ({
         containerId: s.containerId,
         barcode: s.barcode,
@@ -159,7 +159,7 @@ export default function PdaStockInitPage() {
 
     setExistingScans(initExisting)
     // 核实后新上架的箱子不在旧快照里，不能沿用上轮的整行零实盘确认。
-    const zeroConfirmed = Boolean(item.zeroConfirmed) && driftedIdSet.size === 0
+    const zeroConfirmed = !item.evidenceInvalid && Boolean(item.zeroConfirmed) && driftedIdSet.size === 0
       && initMissing.length === bookById.size && initMissing.every(s => bookById.has(s.containerId))
     setMissingScans(zeroConfirmed ? [] : initMissing)
     setConfirmZero(zeroConfirmed)
@@ -507,6 +507,13 @@ export default function PdaStockInitPage() {
 
           {!batch.warehouseDeleted && !refreshNotice && !confirmZero && allPrintJobIds.length > 0 && (
             <PdaManualPrintButton jobIds={allPrintJobIds} label="打印新建期初条码标签" />
+          )}
+
+          {activeItem.evidenceInvalid && (
+            <p role="alert" className="rounded-xl border border-warning/40 bg-warning/10 px-3.5 py-2.5 text-xs text-warning-ink">
+              上次核实依据不完整，原记录仅供参考。
+              {editable && !refreshNotice && '请按当前清单逐箱重核，核对已建标签。'}
+            </p>
           )}
 
           {(activeItem.driftedBoxes?.length ?? 0) > 0 && (
@@ -906,7 +913,9 @@ export default function PdaStockInitPage() {
               >
                 <div className="flex items-center justify-between gap-2">
                   <span className="font-mono text-sm font-semibold">{it.productCode}</span>
-                  {itemDrift > 0 ? (
+                  {it.evidenceInvalid ? (
+                    <SoftStatusLabel label="依据异常，需重核" tone="warning" />
+                  ) : itemDrift > 0 ? (
                     <SoftStatusLabel label={`${itemDrift} 箱已变动`} tone="warning" />
                   ) : done && pendingLabels === 0 ? (
                     <span className="inline-flex items-center gap-1 text-xs font-semibold text-success-ink">

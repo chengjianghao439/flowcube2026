@@ -154,3 +154,22 @@ test('审批时收到新的库存变化，刷新批次后保留驳回入口并�
   expect(button('驳回重核')).toBeUndefined()
   expect(button('确认通过')).toBeUndefined()
 })
+
+test.each([5, 6])('期初状态 %i 历史核实依据损坏也能明确退回，不伪造原箱变动', async status => {
+  f.list.mockResolvedValue([{ ...batch(status, false), items: [{
+    id: 31, productCode: 'A001', productName: '弹簧', unit: '个', targetQty: 8,
+    bookQtySnapshot: 8, verifiedQty: 8, scans: [], driftedBoxes: [], evidenceInvalid: true,
+  }] }])
+  await render()
+  await vi.waitFor(() => expect(document.body.textContent).toContain('弹簧'))
+  expect(document.body.textContent).toContain('核实依据不完整')
+  expect(document.body.textContent).not.toMatch(/原箱信息已变化|复扫变动箱|已拆箱/)
+  if (status === 5) {
+    expect(button('确认通过')?.disabled).toBe(true)
+    expect(button('驳回重核')?.disabled).toBe(false)
+  } else {
+    expect(document.body.textContent).toContain('暂不能落账')
+    await click('撤回批准并退回重核')
+    expect(document.querySelector('input')?.value).toContain('核实依据不完整')
+  }
+})

@@ -625,3 +625,26 @@ test('期初取消和重核换标只分批作废本仓本批待上架原箱，�
   await assert.rejects(updateInitLabels(db, batch, labels.slice(0, 2), labels.slice(2)), { code: 'STOCK_INIT_PENDING_CHANGED' })
   assert.equal(writes.length, count, '库位已失效时不能选择继续使用该标签')
 })
+
+test('期初证据预检区分初次录入、未复扫的新标与不可信快照，正式校验仍拦未确认标签', () => {
+  const { inspectInitEvidence, checkInitEvidence } = require('../backend/src/modules/import/stock-init-evidence')
+  const empty = { id: 5, status: 1, verified_qty: null, verified_at: null, zero_confirmed: 0, verified_snapshot_json: null }
+  assert.deepEqual(inspectInitEvidence(empty, []), { snapshot: [], evidenceInvalid: false })
+  const item = { ...empty, status: 2, verified_qty: '1.23', verified_snapshot_json: [] }
+  const label = { item_id: 5, entry_type: 'new_container', container_id: 20, barcode: 'I000020', qty: 1.23, label_confirmed_at: null }
+  assert.deepEqual(inspectInitEvidence(item, [label]), { snapshot: [], evidenceInvalid: false })
+  assert.throws(() => checkInitEvidence([item], [label]), { code: 'STOCK_INIT_LABELS_UNCONFIRMED' })
+  for (const broken of ['{', null, 'null', '[null]', '{}', '[{"containerId":false}]']) {
+    assert.deepEqual(inspectInitEvidence({ ...item, verified_snapshot_json: broken }, [label]), { snapshot: [], evidenceInvalid: true })
+  }
+  const single = { containerId: 20, barcode: label.barcode, remainingQty: 2 }
+  const original = { ...label, entry_type: 'existing' }
+  assert.deepEqual(inspectInitEvidence({ ...item, verified_snapshot_json: [single] }, [original]), {
+    snapshot: [single], evidenceInvalid: false,
+  })
+  for (const bad of [{ ...single, remainingQty: '1.001' }, { ...single, barcode: '旧码' }, { ...single, locationCode: {} }]) {
+    const changed = { ...item, verified_snapshot_json: [bad] }
+    assert.equal(inspectInitEvidence(changed, [original]).evidenceInvalid, true)
+    assert.throws(() => checkInitEvidence([changed], [original]), { code: 'STOCK_INIT_EVIDENCE_MISMATCH' })
+  }
+})

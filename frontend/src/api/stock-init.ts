@@ -57,6 +57,7 @@ export interface StockInitItem {
   itemMode: 'opening' | 'reconcile'
   status: number
   verifiedAt: string | null
+  evidenceInvalid?: boolean
   bookContainers?: StockInitBookContainer[]
   verifiedSnapshot?: StockInitBookContainer[]
   changedBoxes?: StockInitChangedBox[]

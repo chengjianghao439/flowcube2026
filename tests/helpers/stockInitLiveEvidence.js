@@ -35,6 +35,74 @@ module.exports = function registerLiveInitEvidence(test, { conn, unique, operato
     return { id, wh, box, old, item, options, verify, request, approve, complete, unchanged }
   }
 
+  for (const [title, status, kind] of [
+    ['空原箱记录', 5, 'row'], ['历史快照缺失', 6, 'none'], ['逐箱与实盘量不符', 5, 'total'],
+    ['快照漏箱', 6, 'lost'], ['原箱数量格式不合法', 2, 'qty'],
+  ]) {
+    test('期初' + title + '仍可查看和退回，仅重新采集后可落账', async f => {
+      const c = await prepare(f, status)
+      if (kind === 'total') {
+        await conn.query('UPDATE stock_init_scans SET qty=0.01 WHERE item_id=?', [c.old.id])
+      } else {
+        const raw = kind === 'none' ? null : kind === 'lost' ? '[]' : kind === 'row' ? '[null]'
+          : JSON.stringify([{ ...c.old.verifiedSnapshot[0], remainingQty: '0.011' }])
+        await conn.query('UPDATE stock_init_items SET verified_snapshot_json=? WHERE id=?', [raw, c.old.id])
+      }
+      const action = status === 5 ? c.approve : status === 6 ? c.complete : c.request
+      await assert.rejects(action(), {
+        code: kind === 'none' ? 'STOCK_INIT_REVERIFY_REQUIRED' : kind === 'lost' ? 'STOCK_INIT_SNAPSHOT_CHANGED' : 'STOCK_INIT_EVIDENCE_MISMATCH',
+      })
+      await c.unchanged()
+      for (const batch of [await init.getInitBatchById(c.id, [c.wh]),
+        (await init.listPendingInitBatches([c.wh])).find(b => b.id === c.id),
+        (await init.listErpInitBatches([c.wh])).find(b => b.id === c.id)]) {
+        const line = batch.items[0]
+        assert.equal(line.evidenceInvalid, true)
+        assert.equal(line.bookContainers.length, 1)
+        assert.equal(line.scans[0].barcode, c.box.barcode)
+        assert.deepEqual(line.verifiedSnapshot, [])
+        assert.deepEqual(line.changedBoxes, [])
+        assert.deepEqual(line.driftedBoxes, [])
+        assert.notEqual(line.formalVersion, c.old.formalVersion)
+      }
+      await c.unchanged()
+      if (status !== 2) {
+        const reset = status === 5 ? init.rejectInitBatch : init.revokeInitBatchApproval
+        assert.equal((await reset(c.id, { reason: '需要现场重核' }, operator, c.options)).status, 2)
+        assert.equal((await c.item()).status, 1)
+      }
+      const reopened = await c.item()
+      assert.equal(reopened.evidenceInvalid, true)
+      assert.equal(reopened.scans[0].barcode, c.box.barcode)
+      await assert.rejects(c.verify(reopened.formalVersion, false), { code: 'STOCK_INIT_DRIFTED_BOX_REVERIFY_REQUIRED' })
+      assert.equal((await f.stock()).quantity, 0.01)
+      await c.verify(reopened.formalVersion, true)
+      const fresh = await c.item()
+      assert.equal(fresh.evidenceInvalid, false)
+      assert.equal(fresh.verifiedSnapshot[0].barcode, c.box.barcode)
+      await c.request()
+      await c.approve()
+      await c.complete()
+      assert.equal((await f.stock()).quantity, 0)
+      const history = await c.item()
+      assert.deepEqual(history.bookContainers, [])
+      assert.deepEqual(history.driftedBoxes, [])
+      assert.equal(history.changedBoxes.length, 1)
+    })
+  }
+
+  for (const status of [3, 4]) {
+    test('期初终态不对照当前箱或误报已拆箱，状态 ' + status, async f => {
+      const c = await prepare(f, status)
+      assert.deepEqual(c.old.driftedBoxes, [])
+      assert.deepEqual(c.old.bookContainers, [])
+      assert.equal(c.old.changedBoxes[0].beforeQty, 0.01)
+      const actual = (await init.listErpInitBatches([c.wh], { status })).find(b => b.id === c.id)
+      assert.deepEqual(actual.items[0].driftedBoxes, [])
+      assert.deepEqual(actual.items[0].bookContainers, [])
+    })
+  }
+
   for (const [action, status] of [['detail', 2], ['verify', 2], ['request', 2], ['approve', 5], ['complete', 6]]) {
     test('期初原箱同余量换码必须重核 ' + action, async f => {
       const c = await prepare(f, status)
