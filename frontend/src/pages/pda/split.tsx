@@ -42,7 +42,7 @@ import PdaSplitRecoveryPanel from '@/components/pda/PdaSplitRecoveryPanel'
 import { splitEndpoint } from '@/lib/pdaSplitRecovery'
 import { usePdaRole } from '@/hooks/usePdaRole'
 import { PERMISSIONS } from '@/lib/permission-codes'
-import { plasticReadContext, usePdaPlasticReadGuard } from '@/hooks/usePdaPlasticReadGuard'
+import { plasticReadContext, usePdaPlasticReadGuard, usePlasticReadContext } from '@/hooks/usePdaPlasticReadGuard'
 import { usePdaSplitRecovery } from '@/hooks/usePdaSplitRecovery'
 import { formatPdaActionError, formatPdaInventoryError, PDA_TRANSFER_IN_TRANSIT } from '@/utils/displayFormatters'
 import { isComposingKey, pdaQuantityInput } from '@/lib/pdaInput'
@@ -51,9 +51,16 @@ import { quantityInputError, roundQuantity } from '@/lib/qtyStep'
 type Mode = 'repack' | 'split' | 'cases'
 const LEGACY_PAGE_TITLE = '拆箱与散件盒作业'
 
-export default function PdaSplitPage({ fixedMode, active = true, onBack, onWorkStateChange }: {
+interface SplitPageProps {
   fixedMode?: Mode; active?: boolean; onBack?: () => void; onWorkStateChange?: (state: { hasInput: boolean; pending: boolean }) => void
-} = {}) {
+}
+
+export default function PdaSplitPage(props: SplitPageProps = {}) {
+  const context = usePlasticReadContext()
+  return <SplitWorkspace key={context} {...props} />
+}
+
+function SplitWorkspace({ fixedMode, active = true, onBack, onWorkStateChange }: SplitPageProps) {
   const fieldId = useId()
   const navigate = useNavigate()
   const [searchParams] = useSearchParams()
@@ -98,13 +105,14 @@ export default function PdaSplitPage({ fixedMode, active = true, onBack, onWorkS
           containerId: c.containerId,
           barcode: c.barcode,
           qty: c.qty,
+          productId: res.productId,
           label: c.isRemainder ? '原箱余量新码' : '新散件盒',
           isRemainder: c.isRemainder,
         }))
       : [
-          { containerId: res.newContainerId, barcode: res.newBarcode, qty: Number(qtyStr) || 0, label: '新散件盒' },
+          { productId: res.productId, containerId: res.newContainerId, barcode: res.newBarcode, qty: Number(qtyStr) || 0, label: '新散件盒' },
           ...(res.remainderContainerId && res.remainderBarcode
-            ? [{ containerId: res.remainderContainerId, barcode: res.remainderBarcode, qty: Number(res.remainderQty || 0), label: '原箱余量新码', isRemainder: true }]
+            ? [{ productId: res.productId, containerId: res.remainderContainerId, barcode: res.remainderBarcode, qty: Number(res.remainderQty || 0), label: '原箱余量新码', isRemainder: true }]
             : []),
         ]
     const oldBarcodes = res.sourceRemainingAfter === 0 && res.sourceBarcode && !/^B/i.test(res.sourceBarcode)
@@ -150,6 +158,7 @@ export default function PdaSplitPage({ fixedMode, active = true, onBack, onWorkS
           containerId: c.containerId,
           barcode: c.barcode,
           qty: c.qty,
+          productId: res.productId,
           label: c.isRemainder ? '原箱余量新码' : '新小箱',
           isRemainder: c.isRemainder,
         })),
@@ -528,7 +537,7 @@ export default function PdaSplitPage({ fixedMode, active = true, onBack, onWorkS
   const barcodeConfirm = useNewBarcodeConfirm({
     items: confirmItems,
     oldBarcodes: confirmOldBarcodes,
-    active: active && showConfirm,
+    active: active && canExecute && showConfirm,
   })
 
   return (

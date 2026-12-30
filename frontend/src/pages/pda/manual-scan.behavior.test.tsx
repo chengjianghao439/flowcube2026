@@ -26,6 +26,9 @@ vi.mock('@/hooks/useNetworkStatus', () => ({ useNetworkStatus: () => 'online' })
 vi.mock('@/lib/pdaDeviceBinding', () => ({
   getDeviceCredential: () => device.bound ? { deviceCode: 'manual-test-device' } : null,
   getDeviceBindingGeneration: () => 0,
+  subscribeDeviceBinding: () => () => {},
+  getDeviceBindingSnapshot: () => 0,
+  getLastKnownDeviceWarehouseId: () => null,
   getDeviceSession: () => device.bound ? { token: 'synthetic-device-ticket', warehouseId: 8 } : null,
 }))
 
@@ -109,7 +112,9 @@ beforeEach(() => {
     else if (config.url?.includes('/ship-photos/') && config.url.endsWith('/image')) {
       return { config, data: new Blob(['img'], { type: 'image/jpeg' }), status: 200, statusText: 'OK', headers: {} }
     }
-    else if (config.url === '/inventory/query-by-location') data = null
+    else if (config.url === '/inventory/query-by-location') rejected(config, 404, '库位不存在', 'LOCATION_NOT_FOUND')
+    else if (config.url === '/inventory/query-by-rack') rejected(config, 404, '货架不存在', 'RACK_OR_LOCATION_NOT_FOUND')
+    else if (config.url === '/inventory/query-by-product') data = []
     else if (config.method === 'put' || config.method === 'post') data = await write(config)
     else if (config.url === '/sorting-bins/scan' || config.url === '/inventory/query-by-barcode' || config.url?.startsWith('/inventory/containers/barcode/') || config.url?.startsWith('/packages/barcode/')) data = await lookup(config)
     else throw Error(`禁止未声明的网络端点 ${config.method} ${config.url}`)

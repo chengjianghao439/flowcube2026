@@ -1,12 +1,15 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { confirmSplitBarcodeApi } from '@/api/inventory'
 import type { PdaScanOutcome } from '@/components/pda/PdaScanner'
+import { labelCode, matchesNewBarcodeReceipt } from './newBarcodeReceipt'
+import { plasticReadContext, plasticRequestConfig, plasticWarehouseId, usePlasticReadContext } from './usePdaPlasticReadGuard'
 import { qty as formatQty } from '@/lib/format'
 import { formatPdaActionError } from '@/utils/displayFormatters'
 
 export interface NewBarcodeConfirmItem {
   containerId: number
+  productId?: number
   barcode: string
   qty: number
   unit?: string | null
@@ -53,69 +56,51 @@ export function useNewBarcodeConfirm({
   onAllConfirmed,
 }: UseNewBarcodeConfirmOptions): NewBarcodeConfirmState {
   const qc = useQueryClient()
-  const itemKey = useMemo(() => items.map(i => `${i.containerId}:${i.barcode}`).join(','), [items])
+  const context = usePlasticReadContext()
+  const itemKey = restrictToLoadedItems
+    ? JSON.stringify(items.map(i => [i.containerId, i.barcode, i.productId, i.qty])) : null
+  const view = useMemo(() => ({ context, active, itemKey }), [context, active, itemKey])
+  const visible = useRef<typeof view | null>(null)
+  const submitting = useRef<typeof view | null>(null)
+  const confirmed = useRef(new Set<string>())
+  const added = useRef(new Set<string>())
   const [confirmedSet, setConfirmedSet] = useState<Set<string>>(() => new Set())
-  const [sessionConfirmedSet, setSessionConfirmedSet] = useState<Set<string>>(() => new Set())
+  const [sessionConfirmedCount, setSessionConfirmedCount] = useState(0)
   const [busy, setBusy] = useState(false)
-  const [notice, setNotice] = useState<{ tone: 'ok' | 'err' | 'warn'; text: string } | null>(null)
-  const prevIdsRef = useRef<Set<string>>(new Set())
-  const prevActiveRef = useRef<boolean>(active)
+  const [notice, setNotice] = useState<NewBarcodeConfirmState['notice']>(null)
 
-  useEffect(() => {
-    const wasActive = prevActiveRef.current
-    prevActiveRef.current = active
-    if (!restrictToLoadedItems && !wasActive && active) {
-      // 全仓待确认入口每次重新进入时开启新会话计数
-      setConfirmedSet(new Set())
-      setSessionConfirmedSet(new Set())
-      setNotice(null)
+  useLayoutEffect(() => {
+    visible.current = view
+    setBusy(false)
+    return () => {
+      visible.current = null
+      submitting.current = null
     }
-  }, [active, restrictToLoadedItems])
+  }, [view])
 
-  useEffect(() => {
-    const nextIds = new Set(items.map(i => `${i.containerId}:${i.barcode}`))
-    const prevIds = prevIdsRef.current
-    prevIdsRef.current = nextIds
-    if (!restrictToLoadedItems) {
-      // 全仓分页列表扫码后可能因首页补位使新旧列表互不为子集，
-      // 不得据此清空本次已确认计数与提示；仅裁剪当前页已消失条码的 confirmedSet
-      const allowedUpper = new Set(items.map(i => i.barcode.trim().toUpperCase()))
-      setConfirmedSet(prev => {
-        if (prev.size === 0) return prev
-        const filtered = new Set([...prev].filter(bc => allowedUpper.has(bc)))
-        return filtered.size === prev.size ? prev : filtered
-      })
-      return
-    }
-    const isShrinkingSameBatch = nextIds.size > 0 && prevIds.size > 0
-      && [...nextIds].every(id => prevIds.has(id))
-    const isGrowingSameBatch = nextIds.size > 0 && prevIds.size > 0
-      && [...prevIds].every(id => nextIds.has(id))
-    if (isShrinkingSameBatch || isGrowingSameBatch) {
-      // 单码确认导致待确认列表缩短、或翻页加载更多时，保留绿色成功提示不闪退
-      const allowedUpper = new Set(items.map(i => i.barcode.trim().toUpperCase()))
-      setConfirmedSet(prev => new Set([...prev].filter(bc => allowedUpper.has(bc))))
-      return
-    }
-    setConfirmedSet(new Set())
-    setSessionConfirmedSet(new Set())
+  // 补位与翻页保留全仓计数。单笔回执的批次由实物、商品与数量共同标识。
+  const globalActive = !restrictToLoadedItems && active
+  useLayoutEffect(() => {
+    confirmed.current = new Set()
+    added.current = new Set()
+    setConfirmedSet(confirmed.current)
+    setSessionConfirmedCount(0)
     setNotice(null)
-  }, [itemKey, items, restrictToLoadedItems])
+  }, [context, itemKey, globalActive])
 
   const oldSet = useMemo(
-    () => new Set(oldBarcodes.map(b => b.trim().toUpperCase()).filter(Boolean)),
+    () => new Set(oldBarcodes.map(labelCode).filter(Boolean)),
     [oldBarcodes],
   )
   const expectedMap = useMemo(
-    () => new Map(items.map(i => [i.barcode.trim().toUpperCase(), i])),
+    () => new Map(items.map(i => [labelCode(i.barcode), i])),
     [items],
   )
   const effectiveTotal = Math.max(items.length, typeof totalCount === 'number' && Number.isFinite(totalCount) ? totalCount : 0)
   const confirmedCount = useMemo(
-    () => items.filter(i => confirmedSet.has(i.barcode.trim().toUpperCase())).length,
+    () => items.filter(i => confirmedSet.has(labelCode(i.barcode))).length,
     [items, confirmedSet],
   )
-  const sessionConfirmedCount = sessionConfirmedSet.size
   const allConfirmed = restrictToLoadedItems
     ? (effectiveTotal > 0 && items.length >= effectiveTotal && confirmedCount === effectiveTotal)
     : (effectiveTotal === 0 && sessionConfirmedCount > 0)
@@ -126,10 +111,11 @@ export function useNewBarcodeConfirm({
       : 0)
 
   const handleScan = useCallback(async (raw: string): Promise<PdaScanOutcome> => {
-    if (!active) return 'ignored'
+    const current = () => visible.current === view && plasticReadContext() === context
+    if (!active || !current()) return 'ignored'
     const code = raw.trim()
-    const upper = code.toUpperCase()
-    if (!code || busy) return 'rejected'
+    const upper = labelCode(code)
+    if (!code || submitting.current) return 'rejected'
 
     if (oldSet.has(upper)) {
       setNotice({
@@ -139,7 +125,7 @@ export function useNewBarcodeConfirm({
       return 'rejected'
     }
 
-    if (restrictToLoadedItems && expectedMap.size > 0 && !expectedMap.has(upper)) {
+    if (restrictToLoadedItems && !expectedMap.has(upper)) {
       setNotice({
         tone: 'err',
         text: `条码 ${code} 不在本次待确认的新条码清单中，请核对贴标`,
@@ -147,7 +133,7 @@ export function useNewBarcodeConfirm({
       return 'rejected'
     }
 
-    if (confirmedSet.has(upper) || sessionConfirmedSet.has(upper)) {
+    if (confirmed.current.has(upper) || added.current.has(upper)) {
       setNotice({
         tone: 'warn',
         text: `条码 ${code} 此前已确认，本次未新增，请扫下一个待确认新条码`,
@@ -155,36 +141,23 @@ export function useNewBarcodeConfirm({
       return 'ignored'
     }
 
+    const warehouseId = plasticWarehouseId()
+    if (!warehouseId) {
+      setNotice({ tone: 'err', text: '当前作业仓未确定，请核对设备绑定后再扫新码。' })
+      return 'rejected'
+    }
+    submitting.current = view
     setBusy(true)
     try {
-      const res = await confirmSplitBarcodeApi({ barcode: code })
-      const normalizedBarcode = res.barcode.trim().toUpperCase()
+      const res = await confirmSplitBarcodeApi({ barcode: code }, plasticRequestConfig())
+      if (!current()) return 'ignored'
       void qc.invalidateQueries({ queryKey: ['pda-pending-confirm-containers'] })
       void qc.invalidateQueries({ queryKey: ['pda-todo-counts'] })
-
-      if (res.alreadyConfirmed) {
-        if (restrictToLoadedItems && (expectedMap.size === 0 || expectedMap.has(normalizedBarcode))) {
-          // 单笔回执页若因网络丢包重扫、后端返回 alreadyConfirmed=true，
-          // 该码在库中已生效：计入本批 confirmedSet 以避免卡在 2/3，但不增加本次新增计数
-          const next = new Set(confirmedSet)
-          next.add(normalizedBarcode)
-          setConfirmedSet(next)
-          onConfirmedItem?.(res.barcode)
-          const doneNow = effectiveTotal > 0
-            && items.length >= effectiveTotal
-            && items.every(i => next.has(i.barcode.trim().toUpperCase()))
-          setNotice(doneNow
-            ? {
-                tone: 'ok',
-                text: `条码 ${res.barcode} 此前已确认，全部新条码均已生效在库`,
-              }
-            : {
-                tone: 'warn',
-                text: `条码 ${res.barcode} 此前已确认并已生效，请扫下一个待确认新条码`,
-              })
-          if (doneNow) onAllConfirmed?.()
-          return doneNow ? 'accepted' : 'ignored'
-        }
+      if (!matchesNewBarcodeReceipt(res, code, warehouseId, expectedMap.get(upper))) {
+        setNotice({ tone: 'err', text: '确认结果与当前条码或作业仓不符，请刷新待确认清单后核对。' })
+        return 'rejected'
+      }
+      if (res.alreadyConfirmed && !restrictToLoadedItems) {
         setNotice({
           tone: 'warn',
           text: `条码 ${res.barcode} 此前已确认，本次未新增，请扫下一个待确认新条码`,
@@ -192,33 +165,42 @@ export function useNewBarcodeConfirm({
         return 'ignored'
       }
 
-      const next = new Set(confirmedSet)
-      next.add(normalizedBarcode)
+      // 单笔回放可补齐丢包后的进度，但不能再算一次实物新增。
+      const next = new Set(confirmed.current).add(upper)
+      confirmed.current = next
       setConfirmedSet(next)
-      setSessionConfirmedSet(prev => {
-        const updated = new Set(prev)
-        updated.add(normalizedBarcode)
-        return updated
-      })
+      if (!res.alreadyConfirmed) {
+        added.current.add(upper)
+        setSessionConfirmedCount(added.current.size)
+      }
       onConfirmedItem?.(res.barcode)
-      const doneNow = restrictToLoadedItems
-        ? (effectiveTotal > 0 && items.length >= effectiveTotal && items.every(i => next.has(i.barcode.trim().toUpperCase())))
-        : effectiveTotal <= 1
-      setNotice({
-        tone: 'ok',
-        text: doneNow
-          ? `已确认 ${res.barcode}，全部新条码均已生效在库`
-          : `已确认 ${res.barcode}（${formatQty(res.qty)}${res.unit ? ` ${res.unit}` : ''}），请继续扫描下一个`,
-      })
+      const doneNow = restrictToLoadedItems && effectiveTotal > 0 && items.length >= effectiveTotal
+        && items.every(i => next.has(labelCode(i.barcode)))
+      if (res.alreadyConfirmed) {
+        setNotice(doneNow
+          ? { tone: 'ok', text: `条码 ${res.barcode} 此前已确认，全部新条码均已生效在库` }
+          : { tone: 'warn', text: `条码 ${res.barcode} 此前已确认并已生效，请扫下一个待确认新条码` })
+      } else {
+        setNotice({
+          tone: 'ok',
+          text: doneNow
+            ? `已确认 ${res.barcode}，全部新条码均已生效在库`
+            : `已确认 ${res.barcode}（${formatQty(res.qty)}${res.unit ? ` ${res.unit}` : ''}），请继续扫描下一个`,
+        })
+      }
       if (doneNow) onAllConfirmed?.()
-      return 'accepted'
+      return res.alreadyConfirmed && !doneNow ? 'ignored' : 'accepted'
     } catch (e: unknown) {
+      if (!current()) return 'ignored'
       setNotice({ tone: 'err', text: formatPdaActionError(e, '扫码确认失败，请核对条码后重试') })
       return 'rejected'
     } finally {
-      setBusy(false)
+      if (submitting.current === view) {
+        submitting.current = null
+        if (current()) setBusy(false)
+      }
     }
-  }, [active, busy, confirmedSet, effectiveTotal, expectedMap, items, oldSet, onAllConfirmed, onConfirmedItem, qc, restrictToLoadedItems, sessionConfirmedSet])
+  }, [active, context, effectiveTotal, expectedMap, items, oldSet, onAllConfirmed, onConfirmedItem, qc, restrictToLoadedItems, view])
 
   return {
     items,

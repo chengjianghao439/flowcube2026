@@ -231,6 +231,7 @@ export default function PdaMergeCasesPage({
   const confirmItems = useMemo(
     () => (showConfirm && lastResult ? [{
       containerId: lastResult.newContainerId,
+      productId: lastResult.productId,
       barcode: lastResult.newBarcode,
       qty: lastResult.totalQty,
       unit: lastResult.unit,
@@ -247,7 +248,7 @@ export default function PdaMergeCasesPage({
   const barcodeConfirm = useNewBarcodeConfirm({
     items: confirmItems,
     oldBarcodes: confirmOldBarcodes,
-    active: active && showConfirm,
+    active: active && canExecute && showConfirm,
   })
 
   return (

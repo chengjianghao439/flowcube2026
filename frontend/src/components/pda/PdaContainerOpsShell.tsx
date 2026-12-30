@@ -16,6 +16,7 @@ import { getPendingConfirmContainersPagedApi, type PendingConfirmContainer } fro
 import { getLooseBoxReplenishAlertsApi } from '@/hooks/usePlasticBoxes'
 import { qty as formatQty } from '@/lib/format'
 import { usePendingRequests } from '@/hooks/usePendingRequests'
+import { plasticReadContext, plasticRequestConfig, usePlasticReadContext } from '@/hooks/usePdaPlasticReadGuard'
 import { usePdaSplitRecovery } from '@/hooks/usePdaSplitRecovery'
 import PdaHeader, { PdaRefreshButton } from '@/components/pda/PdaHeader'
 import PdaFlash from '@/components/pda/PdaFlash'
@@ -91,17 +92,18 @@ const LOOSE_BOX_CHOICES: readonly ActionChoice[] = [
 ]
 
 export default function PdaContainerOpsShell({ scope }: { scope: ContainerOpsScope }) {
-  const isWholeCase = scope === 'whole-case'
-  const pageTitle = isWholeCase ? '整件拆合' : '散件盒'
-  const pageSubtitle = isWholeCase
-    ? '拆合后旧码失效，新码须打印并逐一扫码确认。'
-    : '先分清已有盒和新盒。新码须打印并扫码确认。'
-  const choices = isWholeCase ? WHOLE_CASE_CHOICES : LOOSE_BOX_CHOICES
+  const context = usePlasticReadContext()
+  // 瞬时改址后回到原服，可回到原动作核对未决请求。任何旧扫码状态仍按代次销毁。
+  return <ActionSelection key={plasticReadContext(false)} context={context} scope={scope} />
+}
 
-  const navigate = useNavigate()
+interface WorkspaceProps {
+  scope: ContainerOpsScope
+  context: string
+}
+
+function ActionSelection({ scope, context }: WorkspaceProps) {
   const [searchParams, setSearchParams] = useSearchParams()
-  const { flash, warn } = usePdaFeedback()
-  const canSplit = usePdaWriteAccess(PERMISSIONS.INVENTORY_CONTAINER_SPLIT)
   const [selected, setSelected] = useState<Action | null>(() => (
     searchParams.get('action') === 'confirm' ? 'confirm' : null
   ))
@@ -115,14 +117,33 @@ export default function PdaContainerOpsShell({ scope }: { scope: ContainerOpsSco
       }, { replace: true })
     }
   }, [searchParams, setSearchParams])
+  return <ContainerOpsWorkspace key={context} context={context} scope={scope} selected={selected} setSelected={setSelected} />
+}
+
+function ContainerOpsWorkspace({ scope, context, selected, setSelected }: WorkspaceProps & {
+  selected: Action | null
+  setSelected: (action: Action | null) => void
+}) {
+  const isWholeCase = scope === 'whole-case'
+  const pageTitle = isWholeCase ? '整件拆合' : '散件盒'
+  const pageSubtitle = isWholeCase
+    ? '拆合后旧码失效，新码须打印并逐一扫码确认。'
+    : '先分清已有盒和新盒。新码须打印并扫码确认。'
+  const choices = isWholeCase ? WHOLE_CASE_CHOICES : LOOSE_BOX_CHOICES
+
+  const navigate = useNavigate()
+  const { flash, warn } = usePdaFeedback()
+  const canSplit = usePdaWriteAccess(PERMISSIONS.INVENTORY_CONTAINER_SPLIT)
 
   const [states, setStates] = useState<Partial<Record<Action, WorkState>>>({})
   const splitRecovery = usePdaSplitRecovery({ active: false })
   const pendingConfirmQuery = useInfiniteQuery({
-    queryKey: ['pda-pending-confirm-containers'],
+    queryKey: ['pda-pending-confirm-containers', context],
     initialPageParam: 1,
-    queryFn: ({ pageParam }) =>
-      getPendingConfirmContainersPagedApi({ page: pageParam, pageSize: PENDING_CONFIRM_PAGE_SIZE }),
+    queryFn: ({ pageParam, signal }) =>
+      getPendingConfirmContainersPagedApi(
+        { page: pageParam, pageSize: PENDING_CONFIRM_PAGE_SIZE }, { ...plasticRequestConfig(), signal },
+      ),
     getNextPageParam: (lastPage, allPages) => {
       const total = Number(lastPage?.total ?? 0)
       const loaded = allPages.reduce((sum, p) => sum + (p?.list?.length ?? 0), 0)
@@ -167,8 +188,8 @@ export default function PdaContainerOpsShell({ scope }: { scope: ContainerOpsSco
     pendingConfirmQuery.isError && !pendingConfirmQuery.isFetchNextPageError && pendingConfirmList.length > 0
 
   const replenishQuery = useQuery({
-    queryKey: ['pda-loose-box-replenish-alerts'],
-    queryFn: () => getLooseBoxReplenishAlertsApi({ lowThreshold: 5 }),
+    queryKey: ['pda-loose-box-replenish-alerts', context],
+    queryFn: ({ signal }) => getLooseBoxReplenishAlertsApi({ lowThreshold: 5 }, { ...plasticRequestConfig(), signal }),
     enabled: !isWholeCase && (selected === null || selected === 'replenish'),
     retry: false,
     staleTime: 30_000,
@@ -226,11 +247,12 @@ export default function PdaContainerOpsShell({ scope }: { scope: ContainerOpsSco
     }
     window.addEventListener('pda:hardware-back', onHardwareBack)
     return () => window.removeEventListener('pda:hardware-back', onHardwareBack)
-  }, [selected, hasUnsubmittedInput, warn])
+  }, [selected, setSelected, hasUnsubmittedInput, warn])
 
   const pendingConfirmItems = useMemo(
     () => pendingConfirmList.map((c) => ({
       containerId: c.containerId,
+      productId: c.productId,
       barcode: c.barcode,
       qty: c.qty,
       unit: c.unit,
@@ -260,7 +282,6 @@ export default function PdaContainerOpsShell({ scope }: { scope: ContainerOpsSco
     active: selected === 'confirm' && canSplit,
     restrictToLoadedItems: false,
     totalCount: pendingConfirmTotal,
-    onAllConfirmed: () => { void pendingConfirmQuery.refetch() },
   })
 
   const showReadOnlyEmpty = !canSplit

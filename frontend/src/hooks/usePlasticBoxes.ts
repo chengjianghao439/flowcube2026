@@ -52,8 +52,12 @@ export interface LooseBoxReplenishAlertsResult {
   items: LooseBoxReplenishAlert[]
 }
 
-export function getLooseBoxReplenishAlertsApi(params?: { warehouseId?: number; lowThreshold?: number }) {
+export function getLooseBoxReplenishAlertsApi(
+  params?: { warehouseId?: number; lowThreshold?: number },
+  config?: Parameters<typeof payloadClient.get>[1],
+) {
   return payloadClient.get<LooseBoxReplenishAlertsResult>('/plastic-boxes/replenish-alerts', {
+    ...config,
     params,
     skipGlobalError: true,
   })

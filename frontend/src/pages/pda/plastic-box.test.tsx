@@ -18,7 +18,11 @@ import PdaFillPage from './fill'
 vi.mock('@/hooks/useNetworkStatus', () => ({ useNetworkStatus: () => 'online' }))
 vi.mock('@/hooks/usePdaTodoCounts', () => ({ usePdaTodoCounts: () => ({ data: {} }) }))
 vi.mock('@/lib/toast', () => ({ toast: { error: vi.fn(), warning: vi.fn(), success: vi.fn() } }))
-vi.mock('@/lib/pdaDeviceBinding', () => ({ getDeviceCredential: () => ({ deviceCode: 'offline-device' }), getDeviceBindingGeneration: () => 0, getPendingWarehouseChoice: () => null, getDeviceSession: () => ({ token: 'offline-ticket', warehouseId: 8, warehouseName: '测试仓' }) }))
+const binding = vi.hoisted(() => ({ warehouse: 8, generation: 0, subscribers: new Set<() => void>() }))
+vi.mock('@/lib/pdaDeviceBinding', () => ({
+  getDeviceBindingSnapshot: () => binding.generation,
+  subscribeDeviceBinding: (fn: () => void) => { binding.subscribers.add(fn); return () => binding.subscribers.delete(fn) },
+  getDeviceCredential: () => ({ deviceCode: 'offline-device' }), getDeviceBindingGeneration: () => binding.generation, getPendingWarehouseChoice: () => null, getDeviceSession: () => ({ token: 'offline-ticket', warehouseId: binding.warehouse, warehouseName: '测试仓' }) }))
 const scans = new Set<(barcode: string) => void>()
 vi.mock('@/components/pda/PdaScanner', () => ({ default: function OfflineScanner({ onScan, disabled, placeholder }: { placeholder: string; onScan: (code: string) => void; disabled?: boolean }) {
   useEffect(() => { scans.add(onScan); return () => { scans.delete(onScan) } }, [onScan])
@@ -35,6 +39,7 @@ const seed = () => localStorage.setItem(key(), JSON.stringify({ version: 1, reco
 beforeEach(() => {
  Object.defineProperty(globalThis, 'crypto', { configurable: true, value: webcrypto }); Object.defineProperty(navigator, 'locks', { configurable: true, value: { request: async (_name: string, options: unknown, fn?: (lock: object) => unknown) => (typeof options === 'function' ? options : fn!)({}) } })
 
+  binding.warehouse = 8
   owner++; localStorage.clear(); requests.length = 0; scans.clear(); postResult = null
   setApiClientBaseURL('https://plastic.invalid/api')
   useAuthStore.getState().login('offline', null, { id: owner, roleId: 5, username: 'offline', permissions: [PERMISSIONS.PDA_WAREHOUSE_EXECUTE, PERMISSIONS.INVENTORY_VIEW, PERMISSIONS.INVENTORY_CONTAINER_SPLIT] } as User)
@@ -640,4 +645,37 @@ test('整件拆分和还原按商品选键盘，逐箱清单用下一箱或回�
   await act(async () => { list.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })) })
   expect(list.value).toBe('2.5 3，4 ')
   expect(requests.filter(r => r.method === 'post')).toHaveLength(0)
+})
+
+test('切仓立即隔离待确认条码、打印任务和旧扫码回调，不能复用原仓缓存', async () => {
+  const post = vi.fn()
+  const original = api.defaults.adapter as (config: InternalAxiosRequestConfig) => Promise<AxiosResponse>
+  api.defaults.adapter = async config => {
+    if (config.url === '/inventory/containers/confirm-barcode') post()
+    if (config.url !== '/inventory/containers/pending-confirm') return original(config)
+    const warehouseId = binding.warehouse
+    const list = [{ containerId: 300 + warehouseId, barcode: 'IX' + warehouseId, productId: 3,
+      productName: '测试商品', warehouseId, unit: '米', qty: 2, latestPrintJobId: 700 + warehouseId, latestPrintStatus: 4 }]
+    return { status: 200, statusText: 'OK', headers: {}, config, data: {
+      success: true, data: { list, total: 1, awaitingPrintTotal: 1, page: 1, pageSize: 100 },
+    } }
+  }
+  await draw(<PdaCaseOpsPage />)
+  await vi.waitFor(() => expect(host.textContent).toContain('有 1 个拆合新条码'))
+  await click('有 1 个拆合新条码')
+  expect(host.textContent).toContain('IX8')
+  const previous = [...scans]
+  expect(previous).toHaveLength(1)
+  await act(async () => {
+    binding.generation++
+    binding.warehouse = 9
+    binding.subscribers.forEach(fn => fn())
+    previous[0]('IX8')
+  })
+  expect(post).not.toHaveBeenCalled()
+  expect(host.textContent).not.toContain('IX8')
+  await vi.waitFor(() => expect(host.textContent).toContain('有 1 个拆合新条码'))
+  await click('有 1 个拆合新条码')
+  expect(host.textContent).toContain('IX9')
+  expect(host.textContent).not.toContain('IX8')
 })
