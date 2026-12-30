@@ -301,7 +301,9 @@ test('已删仓仍须先验仓域和 PDA 绑定，不可查回异仓回执或取
 test('ERP 与 PDA 期初清单和授权详情批量识别已删仓，停用仓与历史仓名保留', async () => {
   const reads = []
   const tx = []
-  const rows = [8, 9, 10, 9].map((id, i) => ({ id: i + 1, status: 2, warehouse_id: id, warehouse_name: '旧仓' + id }))
+  const rows = [8, 9, 10, 9].map((id, i) => ({
+    id: i + 1, status: 2, warehouse_id: id, warehouse_name: '旧仓' + id, existing_warehouse_id: id === 9 ? null : id,
+  }))
   const pool = {
     async getConnection() {
       tx.push('connect')
@@ -320,22 +322,31 @@ test('ERP 与 PDA 期初清单和授权详情批量识别已删仓，停用仓�
     },
     async query(sql, params) {
       if (sql.includes('FROM stock_init_batches')) {
-        if (sql.includes('WHERE id = ?')) return [[rows[1]]]
-        assert.match(sql, /AND warehouse_id IN \(\?\)/)
+        assert.match(sql, /LEFT JOIN inventory_warehouses w ON w\.id = b\.warehouse_id AND w\.deleted_at IS NULL/)
+        assert.match(sql, /w\.id AS existing_warehouse_id/)
+        assert.doesNotMatch(sql, /w\.is_active/)
+        assert.match(sql, /b\.deleted_at IS NULL/)
+        if (sql.includes('WHERE b.id = ?')) {
+          assert.deepEqual(Array.from(params), [2])
+          return [[rows[1]]]
+        }
+        assert.match(sql, /AND b\.warehouse_id IN \(\?\)/)
         assert.deepEqual(params[0], [8, 9, 10])
         return [rows]
       }
-      if (sql.includes('FROM inventory_warehouses')) {
-        assert.match(sql, /WHERE id IN \(\?\) AND deleted_at IS NULL$/)
-        reads.push(Array.from(params[0]))
-        return [[{ id: 8 }, { id: 10, is_active: 0 }]]
+      if (sql.includes('FROM stock_init_items')) {
+        assert.match(sql, /i\.batch_id IN \(\?\)/)
+        const authorized = rows.filter(b => params[0].includes(b.id))
+        reads.push([...new Set(authorized.map(b => b.warehouse_id))])
+        return [[]]
       }
-      if (/FROM stock_init_(items|scans)/.test(sql)) return [[]]
+      if (sql.includes('FROM stock_init_scans')) return [[]]
       assert.fail(sql)
     },
   }
   const init = fixture().loadInit({ '../../config/db': { pool }, '../../utils/warehouseScope': warehouseScope })
   for (const list of [init.listPendingInitBatches, init.listErpInitBatches]) {
+    assert.equal((await list([])).length, 0)
     const batches = await list([8, 9, 10])
     assert.deepEqual(Array.from(batches, r => r.warehouseDeleted), [false, true, false, true])
   }
@@ -679,8 +690,8 @@ test('期初证据预检区分初次录入、未复扫的新标与不可信快�
 })
 
 test('期初展开在库箱只读取在途批次涉及的仓库商品组合，重复维度合并，501 组仍只需一次在库查询', async () => {
-  const first = { id: 1, status: 2, warehouse_id: 8 }
-  const second = { id: 2, status: 2, warehouse_id: 9 }
+  const first = { id: 1, status: 2, warehouse_id: 8, existing_warehouse_id: 8 }
+  const second = { id: 2, status: 2, warehouse_id: 9, existing_warehouse_id: 9 }
   const items = Array.from({ length: 501 }, (_, index) => ({
     id: index + 1, batch_id: index < 300 ? 1 : 2, product_id: 1000 + index, status: 1,
   }))
@@ -699,7 +710,6 @@ test('期初展开在库箱只读取在途批次涉及的仓库商品组合，�
       }))]
     }
     if (sql.includes('FROM stock_init_batches')) return [[first, second]]
-    if (sql.includes('FROM inventory_warehouses')) return [[{ id: 8 }, { id: 9 }]]
     if (sql.includes('FROM stock_init_items')) return [[...items, { ...items[0], id: 502 }]]
     if (sql.includes('FROM stock_init_scans')) return [[]]
     assert.fail(sql)

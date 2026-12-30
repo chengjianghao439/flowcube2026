@@ -147,6 +147,44 @@ module.exports = function registerLiveInitEvidence(test, { conn, unique, operato
 
   require('./stockInitReview').registerInitReviewChecks(test, { init, conn, operator, prepare })
 
+  test('期初清单和单批详情合查仓库，未删停用仓可收尾，异仓不展开明细', async f => {
+    const wh = warehouse()
+    const [deleted] = await conn.query('INSERT INTO inventory_warehouses(code,name,deleted_at) VALUES (?,?,NOW())', [unique('OLD'), '已删除'])
+    const current = await seedOpening(conn, { productId: f.productId, wh, ref: unique('CUR'), active: 1, pending: 0 })
+    const previous = await seedOpening(conn, { productId: f.productId, wh: deleted.insertId, ref: unique('END'), active: 1, pending: 0 })
+    await conn.query('UPDATE inventory_warehouses SET is_active=0 WHERE id=?', [wh])
+    await conn.query("UPDATE stock_init_batches SET warehouse_name='原始名' WHERE id IN (?)", [[current.id, previous.id]])
+    const scope = [wh, deleted.insertId]
+    const original = conn.query
+    const costs = []
+    let reads = 0
+    conn.query = async function (sql, ...args) {
+      if (/^\s*SELECT/i.test(sql)) reads++
+      return original.call(this, sql, ...args)
+    }
+    const record = () => { costs.push(reads); reads = 0 }
+    try {
+      for (const list of [init.listPendingInitBatches, init.listErpInitBatches]) {
+        const rows = await list(scope)
+        record()
+        assert.equal(rows.find(b => b.id === current.id).warehouseDeleted, false)
+        assert.equal(rows.find(b => b.id === previous.id).warehouseDeleted, true)
+        assert.deepEqual((await list([wh])).map(b => b.id), [current.id])
+        record()
+        assert.deepEqual(await list([]), [])
+        record()
+      }
+      const detail = await init.getInitBatchById(previous.id, scope)
+      record()
+      assert.equal(detail.warehouseDeleted, true)
+      assert.equal(detail.warehouseName, '原始名')
+      assert.equal(detail.items[0].scans.length, 1)
+      await assert.rejects(init.getInitBatchById(previous.id, [wh]), { code: 'WAREHOUSE_SCOPE_DENIED' })
+      record()
+      assert.deepEqual(costs, [4, 4, 0, 4, 4, 0, 4, 1])
+    } finally { conn.query = original }
+  })
+
   test('期初不能接受应核清单以外的实盘箱，拒绝后状态与回执不变', async f => {
     const c = await prepare(f, 2)
     const [wh] = await conn.query('INSERT INTO inventory_warehouses (code,name) VALUES (?,?)', [unique('OTHER'), '其他仓'])

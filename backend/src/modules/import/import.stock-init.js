@@ -178,15 +178,9 @@ async function hydrateBatches(conn, rows) {
   const batchById = new Map(rows.map(r => [Number(r.id), r]))
   const itemsByBatch = new Map()
   const bookContainersByKey = new Map()
-  const existingWarehouses = new Set()
   let reviewVersions
 
   if (ids.length) {
-    const [warehouses] = await conn.query(
-      'SELECT id FROM inventory_warehouses WHERE id IN (?) AND deleted_at IS NULL',
-      [[...new Set(rows.map(r => Number(r.warehouse_id)))]],
-    )
-    for (const w of warehouses) existingWarehouses.add(Number(w.id))
     const [itemRows] = await conn.query(
       `SELECT i.*, p.allow_decimal_qty FROM stock_init_items i
          LEFT JOIN product_items p ON p.id = i.product_id
@@ -221,17 +215,23 @@ async function hydrateBatches(conn, rows) {
       )
       for (const c of cRows) {
         const key = `${Number(c.warehouse_id)}:${Number(c.product_id)}`
-        const arr = bookContainersByKey.get(key) || []
-        arr.push({
+        let group = bookContainersByKey.get(key)
+        if (!group) {
+          group = { boxes: [], byId: new Map() }
+          bookContainersByKey.set(key, group)
+        }
+        const box = {
           containerId: Number(c.id),
           barcode: c.barcode,
           locationCode: c.location_code || null,
           remainingQty: roundQty(Number(c.remaining_qty)),
-        })
-        bookContainersByKey.set(key, arr)
+        }
+        group.boxes.push(box)
+        group.byId.set(box.containerId, box)
       }
     }
 
+    const empty = { boxes: [], byId: new Map() }
     for (const it of itemRows) {
       const bid = Number(it.batch_id)
       const batch = batchById.get(bid)
@@ -239,8 +239,8 @@ async function hydrateBatches(conn, rows) {
       const arr = itemsByBatch.get(bid) || []
       const scanRowsForItem = scansByItem.get(Number(it.id)) || []
       const { snapshot, evidenceInvalid } = inspectInitEvidence(it, scanRowsForItem)
-      const liveContainers = activeBatchIds.has(bid) ? bookContainersByKey.get(`${whId}:${Number(it.product_id)}`) || [] : []
-      const liveById = new Map(liveContainers.map(c => [Number(c.containerId), c]))
+      const group = activeBatchIds.has(bid) && bookContainersByKey.get(`${whId}:${Number(it.product_id)}`)
+      const { boxes: liveContainers, byId: liveById } = group || empty
       const itemScans = scanRowsForItem.map(formatInitScan)
       const snapshotById = new Map(snapshot.map(s => [Number(s.containerId), s]))
 
@@ -301,7 +301,7 @@ async function hydrateBatches(conn, rows) {
       reviewVersion: reviewVersions.get(Number(r.id)),
       warehouseId: Number(r.warehouse_id),
       warehouseName: r.warehouse_name || '',
-      warehouseDeleted: !existingWarehouses.has(Number(r.warehouse_id)),
+      warehouseDeleted: r.existing_warehouse_id == null,
       mode: r.mode || 'opening',
       status: Number(r.status),
       statusName: BATCH_STATUS_NAME[Number(r.status)] || String(r.status),
@@ -321,13 +321,18 @@ async function hydrateBatches(conn, rows) {
   })
 }
 
+// 只识别已删或不存在的仓库，不过滤停用仓，也不以当前仓名改写历史快照。
+const INIT_BATCH_SELECT = `SELECT b.*, w.id AS existing_warehouse_id FROM stock_init_batches b
+  LEFT JOIN inventory_warehouses w ON w.id = b.warehouse_id AND w.deleted_at IS NULL`
+
 async function listPendingInitBatches(scopeWarehouseIds = null) {
-  const scope = scopeFilter(scopeWarehouseIds, 'warehouse_id')
+  if (Array.isArray(scopeWarehouseIds) && !scopeWarehouseIds.length) return []
+  const scope = scopeFilter(scopeWarehouseIds, 'b.warehouse_id')
   return withReadSnapshot(pool, async conn => {
     const [rows] = await conn.query(
-      `SELECT * FROM stock_init_batches
-        WHERE status IN (1, 2, 5, 6) AND deleted_at IS NULL${scope.sql}
-        ORDER BY CASE WHEN status = 6 THEN 0 WHEN status IN (1, 2) THEN 1 ELSE 2 END ASC, created_at ASC, id ASC`,
+      `${INIT_BATCH_SELECT}
+        WHERE b.status IN (1, 2, 5, 6) AND b.deleted_at IS NULL${scope.sql}
+        ORDER BY CASE WHEN b.status = 6 THEN 0 WHEN b.status IN (1, 2) THEN 1 ELSE 2 END ASC, b.created_at ASC, b.id ASC`,
       scope.params,
     )
     return hydrateBatches(conn, rows)
@@ -335,21 +340,22 @@ async function listPendingInitBatches(scopeWarehouseIds = null) {
 }
 
 async function listErpInitBatches(scopeWarehouseIds = null, { status = null } = {}) {
-  const scope = scopeFilter(scopeWarehouseIds, 'warehouse_id')
+  const scope = scopeFilter(scopeWarehouseIds, 'b.warehouse_id')
   const params = [...scope.params]
-  let statusSql = 'status IN (1, 2, 5, 6)'
+  let statusSql = 'b.status IN (1, 2, 5, 6)'
   if (status !== null) {
     if (!Number.isSafeInteger(status) || !Object.hasOwn(BATCH_STATUS_NAME, status)) {
       throw new AppError('期初批次状态无效', 400, 'INVALID_FILTER')
     }
-    statusSql = 'status = ?'
+    statusSql = 'b.status = ?'
     params.unshift(status)
   }
+  if (Array.isArray(scopeWarehouseIds) && !scopeWarehouseIds.length) return []
   return withReadSnapshot(pool, async conn => {
     const [rows] = await conn.query(
-      `SELECT * FROM stock_init_batches
-        WHERE ${statusSql} AND deleted_at IS NULL${scope.sql}
-        ORDER BY CASE WHEN status = 5 THEN 0 WHEN status = 6 THEN 1 ELSE 2 END ASC, created_at DESC, id DESC`,
+      `${INIT_BATCH_SELECT}
+        WHERE ${statusSql} AND b.deleted_at IS NULL${scope.sql}
+        ORDER BY CASE WHEN b.status = 5 THEN 0 WHEN b.status = 6 THEN 1 ELSE 2 END ASC, b.created_at DESC, b.id DESC`,
       params,
     )
     return hydrateBatches(conn, rows)
@@ -358,7 +364,7 @@ async function listErpInitBatches(scopeWarehouseIds = null, { status = null } = 
 
 async function getInitBatchById(id, scopeWarehouseIds = null) {
   return withReadSnapshot(pool, async conn => {
-    const [[row]] = await conn.query('SELECT * FROM stock_init_batches WHERE id = ? AND deleted_at IS NULL', [id])
+    const [[row]] = await conn.query(`${INIT_BATCH_SELECT} WHERE b.id = ? AND b.deleted_at IS NULL`, [id])
     if (!row) throw new AppError('期初核实批次不存在', 404)
     assertInScope(scopeWarehouseIds, row.warehouse_id, '期初核实批次')
     const [hydrated] = await hydrateBatches(conn, [row])
