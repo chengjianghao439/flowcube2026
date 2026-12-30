@@ -1,11 +1,12 @@
 import { expect, test, vi } from 'vitest'
 import {
+  getPendingStockInitBatchesApi, confirmStockInitScanBarcodeApi, verifyStockInitItemApi,
   approveStockInitBatchApi, cancelStockInitBatchApi, completeStockInitBatchApi,
   rejectStockInitBatchApi, requestStockInitApprovalApi, revokeStockInitApprovalApi,
 } from './stock-init'
 
-const post = vi.hoisted(() => vi.fn())
-vi.mock('./client', () => ({ payloadClient: { post } }))
+const { get, post } = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn() }))
+vi.mock('./client', () => ({ payloadClient: { get, post } }))
 
 test('期初六个动作显式绑定页面读取的版本，保留理由、PDA 标识和原请求键', async () => {
   const version = '1'.repeat(64)
@@ -26,4 +27,25 @@ test('期初六个动作显式绑定页面读取的版本，保留理由、PDA �
     ['/import/stock-batches/19/cancel', body, config],
     ['/import/stock-batches/19/complete', body, { ...config, headers: { ...headers, 'X-Request-Key': 'key-1' } }],
   ])
+})
+
+test('期初请求携带首次派发的登录、服务器和仓库代次，不能被通用配置替换动作头', async () => {
+  post.mockClear()
+  const config = {
+    _apiBaseRevision: 12, _authSessionGeneration: 23, _pdaBindingGeneration: 30,
+    _pdaWarehouseId: 4, _hasPdaWarehouseSnapshot: true,
+  }
+  const signal = new AbortController().signal
+  await getPendingStockInitBatchesApi({ ...config, signal })
+  expect(get).toHaveBeenCalledWith('/import/stock-batches/pending', { ...config, signal })
+  await verifyStockInitItemApi(19, 21, { expectedFormalVersion: 'v2' }, 'verify', config)
+  await confirmStockInitScanBarcodeApi(19, 30, 'I000020', config)
+  await requestStockInitApprovalApi(19, 'review', config)
+  await completeStockInitBatchApi(19, 'post', 'review', config)
+  expect(post).toHaveBeenCalledTimes(4)
+  for (const [, , options] of post.mock.calls) {
+    expect(options).toMatchObject({ ...config, headers: { 'X-Client': 'pda' }, skipGlobalError: true })
+  }
+  expect(post.mock.calls[0][2].headers['X-Request-Key']).toBe('verify')
+  expect(post.mock.calls[3][2].headers['X-Request-Key']).toBe('post')
 })

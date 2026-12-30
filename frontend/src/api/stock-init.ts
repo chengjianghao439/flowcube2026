@@ -1,3 +1,4 @@
+import type { AxiosRequestConfig } from 'axios'
 import { payloadClient as client } from './client'
 import { withRequestKeyHeaders } from '@/lib/requestKey'
 
@@ -92,8 +93,8 @@ export interface StockInitBatch {
 export const getErpStockInitBatchesApi = (params?: { status?: number }) =>
   client.get<StockInitBatch[]>('/import/stock-batches', { params })
 
-export const getPendingStockInitBatchesApi = () =>
-  client.get<StockInitBatch[]>('/import/stock-batches/pending')
+export const getPendingStockInitBatchesApi = (config?: AxiosRequestConfig) =>
+  client.get<StockInitBatch[]>('/import/stock-batches/pending', config)
 
 export const getStockInitBatchApi = (id: number) =>
   client.get<StockInitBatch>(`/import/stock-batches/${id}`)
@@ -114,6 +115,7 @@ export const verifyStockInitItemApi = (
     zeroReason?: string | null
   },
   requestKey?: string,
+  config?: AxiosRequestConfig,
 ) =>
   client.post<{
     batchId: number
@@ -123,13 +125,14 @@ export const verifyStockInitItemApi = (
     createdBarcodes: Array<{ containerId: number; barcode: string; qty: number; locationCode: string; printJobId?: number | null }>
     printJobIds: number[]
   }>(`/import/stock-batches/${batchId}/items/${itemId}/verify`, body, {
+    ...config,
     headers: requestKey
       ? withRequestKeyHeaders(requestKey, { 'X-Client': 'pda' })
       : { 'X-Client': 'pda' },
     skipGlobalError: true,
   })
 
-export const confirmStockInitScanBarcodeApi = (batchId: number, scanId: number, barcode: string) =>
+export const confirmStockInitScanBarcodeApi = (batchId: number, scanId: number, barcode: string, config?: AxiosRequestConfig) =>
   client.post<{
     scanId: number
     barcode: string
@@ -139,14 +142,14 @@ export const confirmStockInitScanBarcodeApi = (batchId: number, scanId: number, 
   }>(
     `/import/stock-batches/${batchId}/scans/${scanId}/confirm-barcode`,
     { barcode },
-    { headers: { 'X-Client': 'pda' }, skipGlobalError: true },
+    { ...config, headers: { 'X-Client': 'pda' }, skipGlobalError: true },
   )
 
-export const requestStockInitApprovalApi = (batchId: number, expectedReviewVersion: string) =>
+export const requestStockInitApprovalApi = (batchId: number, expectedReviewVersion: string, config?: AxiosRequestConfig) =>
   client.post<{ id: number; batchNo: string; status: number }>(
     `/import/stock-batches/${batchId}/request-approval`,
     { expectedReviewVersion },
-    { headers: { 'X-Client': 'pda' }, skipGlobalError: true, automaticReplay: false },
+    { ...config, headers: { 'X-Client': 'pda' }, skipGlobalError: true, automaticReplay: false },
   )
 
 export const approveStockInitBatchApi = (batchId: number, expectedReviewVersion: string) =>
@@ -170,11 +173,14 @@ export const revokeStockInitApprovalApi = (batchId: number, reason: string | und
     { skipGlobalError: true, automaticReplay: false },
   )
 
-export const completeStockInitBatchApi = (batchId: number, requestKey: string, expectedReviewVersion: string) =>
+export const completeStockInitBatchApi = (
+  batchId: number, requestKey: string, expectedReviewVersion: string, config?: AxiosRequestConfig,
+) =>
   client.post<{ id: number; batchNo: string; status: number }>(
     `/import/stock-batches/${batchId}/complete`,
     { expectedReviewVersion },
     {
+      ...config,
       skipGlobalError: true,
       automaticReplay: false,
       headers: withRequestKeyHeaders(requestKey, { 'X-Client': 'pda' }),

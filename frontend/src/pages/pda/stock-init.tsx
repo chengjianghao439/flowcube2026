@@ -9,7 +9,8 @@
 import { progressPercent } from '@/lib/progressPercent'
 import { useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { useQueryClient } from '@tanstack/react-query'
+import { usePdaWorkQuery, usePdaWorkScope, type PdaWorkScope } from '@/hooks/usePdaWorkScope'
 import { AlertTriangle, ClipboardCheck, CircleCheck, MapPin, Trash2 } from 'lucide-react'
 import PdaHeader, { PdaRefreshButton } from '@/components/pda/PdaHeader'
 import PdaTaskListCard from '@/components/pda/PdaTaskListCard'
@@ -62,6 +63,11 @@ function parseStrictQty(raw: string, { allowZero }: { allowZero: boolean }): num
 }
 
 export default function PdaStockInitPage() {
+  const scope = usePdaWorkScope()
+  return <StockInitWorkspace key={scope.key} scope={scope} />
+}
+
+function StockInitWorkspace({ scope }: { scope: PdaWorkScope }) {
   const navigate = useNavigate()
   const qc = useQueryClient()
   const isOnline = useNetworkStatus() === 'online'
@@ -103,7 +109,7 @@ export default function PdaStockInitPage() {
   const actionRef = useRef(false)
   const pendingPosts = useRef(new Map<number, { version: string; key: string }>())
 
-  const query = useQuery({
+  const { cacheKey, query } = usePdaWorkQuery(scope, {
     queryKey: ['pda-stock-init-pending'],
     queryFn: getPendingStockInitBatchesApi,
     refetchOnMount: 'always',
@@ -112,7 +118,9 @@ export default function PdaStockInitPage() {
     refetchInterval: isOnline ? 15_000 : false,
   })
 
-  const batches = query.data ?? []
+  const ownsBatch = (b: StockInitBatch) => scope.config._pdaWarehouseId == null || b.warehouseId === scope.config._pdaWarehouseId
+  const batches = (query.data ?? []).filter(ownsBatch)
+  const cachedBatch = (id: number) => qc.getQueryData<StockInitBatch[]>(cacheKey)?.find(b => b.id === id && ownsBatch(b))
   const batch: StockInitBatch | null = selection != null
     ? (batches.find(b => b.id === selection.id) ?? null)
     : null
@@ -172,9 +180,10 @@ export default function PdaStockInitPage() {
   }
 
   const refetchItem = async (item: StockInitItem) => {
+    if (!scope.current()) return null
     const refreshed = await query.refetch()
-    if (refreshed.isError) return null
-    return refreshed.data?.find(b => b.id === item.batchId)?.items.find(i => i.id === item.id) ?? null
+    if (!scope.current() || refreshed.isError) return null
+    return refreshed.data?.find(b => b.id === item.batchId && ownsBatch(b))?.items.find(i => i.id === item.id) ?? null
   }
 
   const reloadItem = async () => {
@@ -183,6 +192,7 @@ export default function PdaStockInitPage() {
     setBusy(true)
     try {
       const freshItem = await refetchItem(activeItem)
+      if (!scope.current()) return
       if (freshItem?.formalVersion) openItem(freshItem)
       else err('无法加载最新核实记录，本机输入已保留，请稍后重试')
     } finally {
@@ -191,16 +201,19 @@ export default function PdaStockInitPage() {
     }
   }
 
+  const currentItem = (retry = false) => {
+    if (!batch || !activeItem || !scope.current() || !scanVisible()) return false
+    const current = cachedBatch(batch.id)
+    if (!current || current.warehouseId !== batch.warehouseId || current.warehouseDeleted
+      || !hasInitReviewVersion(current) || (current.status !== 1 && current.status !== 2)) return false
+    const item = current.items.find(row => row.id === activeItem.id)
+    return !!item && item.batchId === batch.id && (retry || item.formalVersion === activeItem.formalVersion)
+  }
+
   const handleItemScan = async (raw: string): Promise<PdaScanOutcome> => {
     if (!editable || !activeItem || activeItem.batchId !== batch.id || busy || actionRef.current || refreshNotice || !isOnline || confirmZero || reviewOpen || missingTarget) return 'ignored'
     const code = raw.trim().toUpperCase()
     if (!code) return 'rejected'
-    const currentItem = () => {
-      const current = qc.getQueryData<StockInitBatch[]>(['pda-stock-init-pending'])?.find(b => b.id === batch.id)
-      return scanVisible() && current?.warehouseId === batch.warehouseId && !current.warehouseDeleted
-        && (current.status === 1 || current.status === 2)
-        && current.items.find(item => item.id === activeItem.id)?.formalVersion === activeItem.formalVersion
-    }
     if (!currentItem()) return 'ignored'
     actionRef.current = true
     setBusy(true)
@@ -211,10 +224,10 @@ export default function PdaStockInitPage() {
           warn(`条码 ${newLabel.barcode} 已复扫`)
           return 'ignored'
         }
-        const result = await confirmStockInitScanBarcodeApi(batch.id, newLabel.id, code)
-        if (!scanVisible()) return 'ignored'
+        const result = await confirmStockInitScanBarcodeApi(batch.id, newLabel.id, code, scope.config)
+        if (!scope.current() || !scanVisible()) return 'ignored'
         const freshItem = await refetchItem(activeItem)
-        if (!scanVisible()) return 'ignored'
+        if (!scope.current() || !scanVisible()) return 'ignored'
         const confirmed = confirmedInitScan(activeItem, freshItem, newLabel, result)
         if (!confirmed || !freshItem) {
           setReloadReason('复扫结果与当前记录不一致，请加载最新记录核对。')
@@ -235,7 +248,7 @@ export default function PdaStockInitPage() {
           return 'rejected'
         }
         setSelectedLocation(null)
-        const loc = await getLocationByCodeApi(code, { params: { warehouseId: batch.warehouseId } })
+        const loc = await getLocationByCodeApi(code, { ...scope.config, params: { warehouseId: batch.warehouseId } })
         if (!currentItem()) return 'ignored'
         if (!matchesInitLocation(loc, code, batch.warehouseId)) {
           err('未找到本仓匹配的启用库位，请核对后重扫')
@@ -246,7 +259,7 @@ export default function PdaStockInitPage() {
         return 'accepted'
       }
 
-      const c = await getContainerByBarcodeApi(code, { skipGlobalError: true })
+      const c = await getContainerByBarcodeApi(code, scope.config)
       if (!currentItem()) return 'ignored'
       const message = initBoxIssue(box, c, activeItem, batch.warehouseId)
       if (message) {
@@ -267,7 +280,7 @@ export default function PdaStockInitPage() {
       ok(`已扫入已有箱码 ${c.barcode}（账面 ${formatQty(c.remainingQty)}${activeItem.unit}）`)
       return 'accepted'
     } catch (e: unknown) {
-      if (!scanVisible()) return 'ignored'
+      if (!scope.current() || !scanVisible()) return 'ignored'
       err(formatPdaActionError(e, '识别条码失败，请核对后重扫'))
       return 'rejected'
     } finally {
@@ -331,6 +344,7 @@ export default function PdaStockInitPage() {
 
   const handleSaveItemVerify = async (reviewed = false) => {
     if (!editable || !activeItem || activeItem.batchId !== batch.id || busy || actionRef.current || !isOnline || (refreshNotice && !verifyKey)) return
+    if (!currentItem(!!verifyKey)) return
     const parsedExisting: Array<{ containerId: number; qty: number; reverified?: boolean }> = []
     for (const s of confirmZero ? [] : existingScans) {
       const q = parseStrictQty(s.qtyInput, { allowZero: true })
@@ -385,7 +399,9 @@ export default function PdaStockInitPage() {
           zeroReason: confirmZero ? zeroExplanation : null,
         },
         requestKey,
+        scope.config,
       )
+      if (!scope.current() || !scanVisible()) return
       setVerifyKey(null)
       setNewContainers([])
       ok(res.createdBarcodes.length > 0
@@ -394,6 +410,7 @@ export default function PdaStockInitPage() {
           ? `商品「${activeItem.productName}」已登记零实盘（待 ERP 确认）`
           : `商品「${activeItem.productName}」逐箱核实已保存（实盘 ${formatQty(res.verifiedQty)}${activeItem.unit}）`)
       const freshItem = await refetchItem(activeItem)
+      if (!scope.current() || !scanVisible()) return
       if (freshItem) {
         openItem(freshItem)
         setLastPrintJobIds(res.printJobIds ?? [])
@@ -401,6 +418,7 @@ export default function PdaStockInitPage() {
         setReloadReason('已保存，未能刷新核实记录，请重新加载。')
       }
     } catch (e: unknown) {
+      if (!scope.current() || !scanVisible()) return
       const code = (e as { code?: string } | null)?.code
       if (code === 'FORMAL_SCANS_CHANGED' || code === 'FORMAL_VERSION_REQUIRED') {
         setVerifyKey(null)
@@ -419,7 +437,8 @@ export default function PdaStockInitPage() {
   const batchBlocked = busy || query.isError || query.isFetching || !isOnline
   const reviewChanged = !!batch && progress?.ready && batch.reviewVersion !== reviewedVersion
   const reviewVisible = (displayed: StockInitBatch) => {
-    const current = qc.getQueryData<StockInitBatch[]>(['pda-stock-init-pending'])?.find(b => b.id === displayed.id)
+    if (!scope.current()) return false
+    const current = cachedBatch(displayed.id)
     return sameInitReview(displayed, current) && stockInitProgress(current, canExecute).ready
   }
   const handleBatchAction = async () => {
@@ -433,22 +452,25 @@ export default function PdaStockInitPage() {
         const pending = pendingPosts.current.get(batch.id)
         const key = pending?.version === reviewedVersion ? pending.key : createRequestKey(`stock_init.${batch.id}`)
         pendingPosts.current.set(batch.id, { key, version: reviewedVersion })
-        await completeStockInitBatchApi(batch.id, key, reviewedVersion)
+        await completeStockInitBatchApi(batch.id, key, reviewedVersion, scope.config)
+        if (!scope.current()) return
         pendingPosts.current.delete(batch.id)
         ok(`期初批次 ${batch.batchNo} 已按 ERP 确认结果执行落账`)
       } else {
-        await requestStockInitApprovalApi(batch.id, reviewedVersion)
+        await requestStockInitApprovalApi(batch.id, reviewedVersion, scope.config)
+        if (!scope.current()) return
         ok(`期初批次 ${batch.batchNo} 已提交 ERP 确认，审批通过后再执行落账`)
       }
       setSelection(null)
       setActiveItem(null)
       void qc.invalidateQueries({ queryKey: ['pda-todo-counts'] })
     } catch (e: unknown) {
+      if (!scope.current()) return
       err(formatPdaActionError(e, progress.approved
         ? '期初落账失败，请核对 ERP 确认状态或核实依据是否变化'
         : '提交 ERP 确认失败，请核对是否还有未核实商品或未复扫新条码'))
     } finally {
-      await query.refetch()
+      if (scope.current()) await query.refetch()
       actionRef.current = false
       setBusy(false)
     }
