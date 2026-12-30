@@ -1,6 +1,6 @@
 const { pool } = require('../../config/db')
 const AppError = require('../../utils/AppError')
-const { MOVE_TYPE, writeInventoryLog, writeStockMovementLogs } = require('../../engine/inventoryEngine')
+const { MOVE_TYPE, writeStockMovementLogs } = require('../../engine/inventoryEngine')
 const { assertStockcheckLossSupported, adjustContainersForStockcheck, createContainer, applyCountedContainers, SOURCE_TYPE, CONTAINER_STATUS, lockStockDimension } = require('../../engine/containerEngine')
 const { generateDailyCode } = require('../../utils/codeGenerator')
 const { lockStatusRow, compareAndSetStatus } = require('../../utils/statusTransition')
@@ -416,7 +416,8 @@ async function submit(id, operator, scopeWarehouseIds = null, requestKey = null,
       if (item.diffQty === 0) continue
 
       // 容器路径：盘盈创建新容器，盘亏 FIFO 扣减容器，同步刷新缓存
-      const { before, after, createdContainerId, createdBarcode, createdQty, primaryDeductContainerId, deducted } = await adjustContainersForStockcheck(conn, {
+      const { before, after, createdContainerId, createdBarcode, createdQty, deducted } = await adjustContainersForStockcheck(conn, {
+        held: stockLocks.get(Number(item.productId)),
         productId:    item.productId,
         productName:  item.productName,
         warehouseId:  check.warehouseId,
@@ -464,27 +465,25 @@ async function submit(id, operator, scopeWarehouseIds = null, requestKey = null,
         })
       }
 
-      const containerId = item.diffQty > 0 ? createdContainerId : primaryDeductContainerId
-
-      // 写库存变动日志
-      await writeInventoryLog(conn, {
+      // 历史手工单没有逐箱扫描。盘亏按实际 FIFO 扣减顺序记账，不能把多箱合计挂到第一箱。
+      const movements = item.diffQty > 0
+        ? [{ type: 1, containerId: createdContainerId, quantity: createdQty }]
+        : deducted.map(row => ({ type: 2, containerId: row.containerId, quantity: row.taken }))
+      await writeStockMovementLogs(conn, {
         moveType: MOVE_TYPE.STOCKCHECK,
-        type: item.diffQty > 0 ? 1 : 2,     // 盘盈=1(入库方向), 盘亏=2(出库方向)
         productId: item.productId,
         warehouseId: check.warehouseId,
-        quantity: Math.abs(item.diffQty),
         beforeQty: before,
         afterQty: after,
         refType: 'stockcheck',
         refId: check.id,
         refNo: check.checkNo,
-        containerId,
         sourceType: SOURCE_TYPE.STOCKCHECK,
         sourceRefId: check.id,
-        remark: `盘点调整 ${check.checkNo}（差异 ${item.diffQty > 0 ? '+' : ''}${item.diffQty}）`,
+        remark: `盘点调整 ${check.checkNo}（整项差异 ${item.diffQty > 0 ? '+' : ''}${item.diffQty}）`,
         operatorId: operator.userId,
         operatorName: operator.realName,
-      })
+      }, movements)
     }
     await compareAndSetStatus(conn, {
       table: 'inventory_checks',

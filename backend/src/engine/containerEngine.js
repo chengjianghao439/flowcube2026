@@ -821,6 +821,7 @@ async function assertStockcheckLossSupported(conn, { productId, warehouseId, los
  * @returns {{ before: number, after: number }}
  */
 async function adjustContainersForStockcheck(conn, {
+  held,
   productId,
   productName  = '该商品',
   warehouseId,
@@ -831,13 +832,10 @@ async function adjustContainersForStockcheck(conn, {
   sourceRefNo   = null,
   remark        = null,
 }) {
-  // 读取当前 inventory_stock 缓存值（用于日志 before_qty）
-  const [[stockRow]] = await conn.query(
-    'SELECT COALESCE(quantity, 0) AS qty FROM inventory_stock WHERE product_id=? AND warehouse_id=? FOR UPDATE',
-    [productId, warehouseId]
-  )
-  const before = stockRow ? Number(stockRow.qty) : 0
-
+  // 旧手工实盘也以本事务锁定的在库箱为准，不能把缓存偏差算进盘盈或盘亏。
+  const locked = held ?? await lockStockDimension(conn, productId, warehouseId)
+  const before = await readLockedContainerQuantity(conn, productId, warehouseId, locked)
+  let after
   let createdContainerId = null
   let createdBarcode = null
   let createdQty = 0
@@ -857,7 +855,7 @@ async function adjustContainersForStockcheck(conn, {
       remark: remark || `盘点盘盈 ${sourceRefNo ?? ''}`,
       containerStatus: CONTAINER_STATUS.PENDING_PUTAWAY,
     })
-    await promotePendingContainerToActive(conn, r.containerId, productId, warehouseId)
+    after = await promotePendingContainerToActive(conn, r.containerId, productId, warehouseId, locked)
     createdContainerId = r.containerId
     createdBarcode = r.barcode
     createdQty = Number(diffQty)
@@ -872,10 +870,8 @@ async function adjustContainersForStockcheck(conn, {
     deducted = ded
     primaryDeductContainerId = ded[0]?.containerId ?? null
   }
-  // diffQty === 0 时无需任何操作
-
-  // 同步 inventory_stock 缓存（保证容器总和 = 缓存值）
-  const after = await syncStockFromContainers(conn, productId, warehouseId)
+  // 盘盈激活时已同步。盘亏或零差异仍用同一维度锁刷新缓存。
+  if (diffQty <= 0) after = await syncStockFromContainers(conn, productId, warehouseId, locked)
 
   return { before, after, createdContainerId, createdBarcode, createdQty, primaryDeductContainerId, deducted }
 }

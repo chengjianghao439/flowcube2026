@@ -1079,6 +1079,7 @@ test('盘点同仓双人双机会话、冲突回执、串位、零盘、落账�
     await c.assertState(1, 3, 7)
   })
 
+  await require('./helpers/stockcheckLegacyPosting')(t, { scoped, pool, warehouse, ok, randomRef })
   await require('./helpers/stockcheckSurplusEvidence')(t, { scoped, pool, ok, second })
 
   const surplusCheck = await scoped('both')
