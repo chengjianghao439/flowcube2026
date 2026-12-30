@@ -67,6 +67,25 @@ function stockInitEvidence(ctx, token, batchId, itemId, scanId, requestKey) {
     }
     await unchanged(status)
   }
+  async function labelJobs(containerId) {
+    const [[box]] = await pool.query('SELECT warehouse_id,barcode FROM inventory_containers WHERE id=?', [containerId])
+    const [added] = await pool.query(`INSERT INTO print_jobs
+      (title,content,status,warehouse_id,ref_type,ref_id,ref_code,job_type) VALUES ?`,
+    [[0, 1, 2, 3, 4, 5].map(status => [
+      '期初测试任务', '^XA^XZ', status, box.warehouse_id, 'inventory_container', containerId, box.barcode, 'container_label',
+    ])])
+    const read = async () => (await pool.query(
+      "SELECT status, error_message FROM print_jobs WHERE ref_type='inventory_container' AND ref_id=? AND id>=? ORDER BY id",
+      [containerId, added.insertId],
+    ))[0].map(r => [+r.status, r.error_message])
+    const before = await read()
+    assert.deepEqual(before.map(r => r[0]), [0, 1, 2, 3, 4, 5])
+    return async (name, voided) => {
+      const after = await read()
+      const expected = before.map(r => voided && [0, 4].includes(r[0]) ? [3, 'container voided'] : r)
+      assert.deepEqual(after, expected, name + ' 只应终止作废箱的排队中、待手动打印任务')
+    }
+  }
   async function editAndCancel(expectedFormalVersion) {
     const path = `/api/import/stock-batches/${batchId}`
     const edit = (suffix, body) => http.post(path + '/items/' + itemId + '/verify', {
@@ -75,6 +94,7 @@ function stockInitEvidence(ctx, token, batchId, itemId, scanId, requestKey) {
     })
     const cancel = () => http.post(path + '/cancel', { token, json: {} })
     const [[s]] = await pool.query('SELECT * FROM stock_init_scans WHERE batch_id=? AND id=?', [batchId, scanId])
+    const jobs = await labelJobs(s.container_id)
     const add = { locationId: s.location_id, qty: 1 }
     const retain = { keepScanIds: [scanId] }
     const clear = { keepScanIds: [], confirmZero: true }
@@ -107,14 +127,26 @@ function stockInitEvidence(ctx, token, batchId, itemId, scanId, requestKey) {
     assert.equal(saved.scans.length, 1)
     assert.equal(Number(saved.scans[0].id), scanId)
     assert.ok(saved.scans[0].labelConfirmedAt)
-    const replace = await edit('change', { expectedFormalVersion: saved.formalVersion, keepScanIds: [], newContainers: [add] })
+    await jobs('保留原标', false)
+    const replaceLabel = () => edit('change', { expectedFormalVersion: saved.formalVersion, keepScanIds: [], newContainers: [add] })
+    const { interleave } = require('./interleaved-read')
+    const failed = await interleave(/UPDATE print_jobs\s+SET status[^]*ref_type = 'inventory_container'/i, replaceLabel, async () => {
+      throw new Error('模拟作废期初标签并终止队列后事务失败')
+    })
+    assert.equal(failed.status, 500)
+    await jobs('换标失败回滚', false)
+    await unchanged(2)
+    const replace = await replaceLabel()
     assert.equal(replace.status, 200)
     const [[old]] = await pool.query('SELECT status FROM inventory_containers WHERE id=?', [s.container_id])
     assert.equal(old.status, 3)
+    await jobs('换标', true)
     const [pending] = await pool.query('SELECT container_id FROM stock_init_scans WHERE batch_id=?', [batchId])
     assert.equal(pending.length, 1)
     assert.notEqual(+pending[0].container_id, +s.container_id)
+    const newJobs = await labelJobs(pending[0].container_id)
     assert.equal((await cancel()).status, 200)
+    await newJobs('取消', true)
     const [[after]] = await pool.query(
       'SELECT c.status box, b.status batch FROM inventory_containers c JOIN stock_init_batches b ON b.id=c.source_ref_id WHERE b.id=? AND c.id=?',
       [batchId, pending[0].container_id],

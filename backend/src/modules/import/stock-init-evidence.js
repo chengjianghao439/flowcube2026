@@ -142,6 +142,7 @@ async function updateInitLabels(conn, batch, kept, removed) {
     )
     if (result.affectedRows !== group.length) throw pendingChanged()
   }
+  return ids
 }
 
 module.exports = { parseSnapshot, checkInitEvidence, lockInitLabels, updateInitLabels }

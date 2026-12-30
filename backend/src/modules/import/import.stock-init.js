@@ -364,6 +364,16 @@ async function getInitBatchById(id, scopeWarehouseIds = null) {
   return hydrated
 }
 
+// 领取端按打印任务状态取件。标签作废和终止其尚未领取的任务必须同一事务提交。
+async function reconcileInitLabels(conn, batch, kept, removed) {
+  const voided = await updateInitLabels(conn, batch, kept, removed)
+  if (!voided.length) return
+  const { voidPendingPrintJobsForContainers } = require('../print-jobs/print-jobs.service')
+  for (let offset = 0; offset < voided.length; offset += 500) {
+    await voidPendingPrintJobsForContainers(conn, voided.slice(offset, offset + 500))
+  }
+}
+
 async function cancelInitBatch(id, scopeWarehouseIds = null) {
   const conn = await pool.getConnection()
   try {
@@ -378,7 +388,7 @@ async function cancelInitBatch(id, scopeWarehouseIds = null) {
         ORDER BY s.id FOR UPDATE OF s FOR SHARE OF i`,
       [id],
     )
-    await updateInitLabels(conn, row, [], newScans)
+    await reconcileInitLabels(conn, row, [], newScans)
     await compareAndSetStatus(conn, {
       table: 'stock_init_batches', id, fromStatus: [1, 2, 5, 6], toStatus: 4, entityName: '期初核实批次',
     })
@@ -633,7 +643,7 @@ async function verifyInitItem(
 
     // 仅作废本次明确移除的旧新建标；保留的建标及其打印/复扫状态原样留存
     const forProduct = scan => ({ ...scan, product_id: item.product_id })
-    await updateInitLabels(conn, batch, keptNewScans.map(forProduct), toVoidNewScans.map(forProduct))
+    await reconcileInitLabels(conn, batch, keptNewScans.map(forProduct), toVoidNewScans.map(forProduct))
     if (toVoidNewScans.length) {
       const [removed] = await conn.query(
         "DELETE FROM stock_init_scans WHERE batch_id=? AND item_id=? AND entry_type='new_container' AND id IN (?)",

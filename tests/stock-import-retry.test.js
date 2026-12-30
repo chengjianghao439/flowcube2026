@@ -615,8 +615,9 @@ test('期初取消和重核换标只分批作废本仓本批待上架原箱，�
     return [{ affectedRows: incomplete && ids.length === 1 ? 0 : ids.length }]
   } }
   const update = () => updateInitLabels(db, batch, labels.slice(0, 1), labels.slice(1).reverse())
-  await update()
+  const voided = await update()
   assert.deepEqual(writes.map(ids => ids.length), [500, 1])
+  assert.deepEqual(voided, writes.flat(), '只清理本次实际作废的容器打印任务')
   assert.deepEqual(writes.flat(), labels.slice(1).map(l => l.container_id))
   incomplete = true
   await assert.rejects(update(), { statusCode: 409, code: 'STOCK_INIT_PENDING_CHANGED' })
