@@ -5,9 +5,10 @@ import type { Location, CreateLocationParams, UpdateLocationParams } from '@/typ
 import type { PrintDispatchHint } from './racks'
 
 export async function getLocationsApi(
-  params: QueryParams & { warehouseId?: number; zone?: string; includeContainerCount?: 1 },
+  params: QueryParams & { warehouseId?: number; zone?: string; codeOrZone?: string; includeContainerCount?: 1 },
+  config?: Parameters<typeof apiClient.get>[1],
 ): Promise<PaginatedData<Location>> {
-  const res = await apiClient.get<PaginatedData<Location>>('/locations', { params })
+  const res = await apiClient.get<PaginatedData<Location>>('/locations', { ...config, params })
   return res
 }
 

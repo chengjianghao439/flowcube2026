@@ -1,6 +1,7 @@
 import type { CreateCheckParams, CreatedStockcheck } from '@/types/stockcheck'
 import { OPERATION_CLOCK_MARGIN_MS, OPERATION_RETENTION_MS } from './criticalTerminalStorage'
 
+export const CHECK_LOCATION_LIMIT = 200
 export const CHECK_REQUEST_PREFIX = 'flowcube-stockcheck-create-v1:request:'
 const CHECK_TERMINAL_PREFIX = 'flowcube-stockcheck-create-v1:terminal:'
 type Owner = { userId: number | null; baseURL: string }
@@ -29,7 +30,7 @@ function validBody(b: unknown): b is CreateCheckParams {
     return b.scopeType === undefined && b.scopeValue === undefined && b.productIds === undefined && b.locationIds === undefined
   }
   if (b.checkType !== 2) return false
-  if (b.scopeType === 'location') return b.scopeValue === undefined && b.productIds === undefined && ids(b.locationIds) && b.locationIds.length <= 200
+  if (b.scopeType === 'location') return b.scopeValue === undefined && b.productIds === undefined && ids(b.locationIds) && b.locationIds.length <= CHECK_LOCATION_LIMIT
   return b.scopeType === 'abc' && typeof b.scopeValue === 'string' && /^[ABC]$/.test(b.scopeValue) && b.locationIds === undefined && ids(b.productIds)
 }
 

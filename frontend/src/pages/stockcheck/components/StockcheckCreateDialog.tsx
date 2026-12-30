@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useRef, useState } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
 import { OrderFieldError } from '@/components/shared/OrderFieldError'
 import { focusOrderEntryField } from '@/lib/orderEntryNavigation'
 import { toast } from '@/lib/toast'
@@ -11,9 +11,9 @@ import { getCycleCandidatesApi } from '@/api/stockcheck'
 import { usePermission } from '@/hooks/usePermission'
 import { PERMISSIONS } from '@/lib/permission-codes'
 import RecomputeAbcDialog from './RecomputeAbcDialog'
-import { getLocationsApi } from '@/api/locations'
+import { CHECK_LOCATION_LIMIT } from '@/lib/stockcheckCreate'
+import { StockcheckLocations, type LocationChoice } from './StockcheckLocations'
 import { WarehouseSelect } from '@/components/shared/WarehouseSelect'
-import type { Location } from '@/types/locations'
 import { StockcheckRecovery, type IssueAction } from './StockcheckRecovery'
 import { formatErrorMessage } from '@/utils/displayFormatters'
 
@@ -30,8 +30,7 @@ export default function StockcheckCreateDialog({ create, warehouses, onClose }: 
   const [remark, setRemark] = useState('')
   const [checkMode, setCheckMode] = useState<'full'|'abc'|'location'>('full')
   const [abcClass, setAbcClass] = useState<'A'|'B'|'C'>('A')
-  const [selectedLocationIds, setSelectedLocationIds] = useState<number[]>([])
-  const [locationKeyword, setLocationKeyword] = useState('')
+  const [selectedLocations, setSelectedLocations] = useState<LocationChoice[]>([])
   const [createLocked, setCreateLocked] = useState(false)
   const { can } = usePermission()
   const canReadAbc = can(PERMISSIONS.STOCKCHECK_ABC_VIEW)
@@ -54,36 +53,8 @@ export default function StockcheckCreateDialog({ create, warehouses, onClose }: 
   const busy = create.isPending || createLocked
   const [error, setError] = useState('')
 
-  const [warehouseLocations, setWarehouseLocations] = useState<Location[]>([])
-  const [locationsLoading, setLocationsLoading] = useState(false)
-  useEffect(() => {
-    if (checkMode !== 'location' || !whId) {
-      setWarehouseLocations([])
-      setLocationsLoading(false)
-      return
-    }
-    let cancelled = false
-    setLocationsLoading(true)
-    void getLocationsApi({ warehouseId: Number(whId), page: 1, pageSize: 200 })
-      .then((res) => {
-        if (!cancelled) setWarehouseLocations((res?.list ?? []).filter((l) => l.status === 1))
-      })
-      .catch(() => {
-        if (!cancelled) setWarehouseLocations([])
-      })
-      .finally(() => {
-        if (!cancelled) setLocationsLoading(false)
-      })
-    return () => { cancelled = true }
-  }, [checkMode, whId])
-  const filteredLocations = useMemo(() => {
-    const q = locationKeyword.trim().toLowerCase()
-    if (!q) return warehouseLocations
-    return warehouseLocations.filter((l) =>
-      l.code.toLowerCase().includes(q) || (l.zone ?? '').toLowerCase().includes(q),
-    )
-  }, [locationKeyword, warehouseLocations])
-  const locationError = validationAttempted && checkMode === 'location' && selectedLocationIds.length === 0 ? '请至少选择一个库位' : ''
+  const canReadLocations = can(PERMISSIONS.LOCATION_VIEW)
+  const locationError = validationAttempted && checkMode === 'location' && selectedLocations.length === 0 ? '请至少选择一个库位' : ''
 
   const handleCreate = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault()
@@ -91,7 +62,11 @@ export default function StockcheckCreateDialog({ create, warehouses, onClose }: 
     const wh = selectedWarehouse
     setValidationAttempted(true)
     if (!wh) { focusOrderEntryField(e.currentTarget, 'warehouse'); return }
-    if (checkMode === 'location' && selectedLocationIds.length === 0) {
+    if (checkMode === 'location' && (!canReadLocations || selectedLocations.length > CHECK_LOCATION_LIMIT || selectedLocations.some(l => l.warehouseId !== wh.id))) {
+      setError('请核对库位查看权限和所选仓库，重新选择目标库位')
+      return
+    }
+    if (checkMode === 'location' && selectedLocations.length === 0) {
       toast.warning('请至少选择一个目标库位')
       return
     }
@@ -111,7 +86,7 @@ export default function StockcheckCreateDialog({ create, warehouses, onClose }: 
         if (!cand.productIds.length) { setError(abcClass + ' 类当前没有到期未盘的商品'); return }
         await create.mutateAsync({ ...base, checkType: 2, scopeType: 'abc', scopeValue: abcClass, productIds: cand.productIds })
       } else if (checkMode === 'location') {
-        await create.mutateAsync({ ...base, checkType: 2, scopeType: 'location', locationIds: selectedLocationIds })
+        await create.mutateAsync({ ...base, checkType: 2, scopeType: 'location', locationIds: selectedLocations.map(loc => loc.id) })
       } else {
         await create.mutateAsync(base)
       }
@@ -136,35 +111,37 @@ export default function StockcheckCreateDialog({ create, warehouses, onClose }: 
           <DialogTitle>新建盘点单</DialogTitle>
         </DialogHeader>
         <form id={createFormId} onSubmit={handleCreate} className="fc-form-dialog-body desktop-entry-controls space-y-4">
-          <fieldset disabled={busy} className="min-w-0 space-y-4">
-            <div className="space-y-1" data-entry-field="warehouse">
-              <Label htmlFor={`${createFormId}-warehouse`}>选择仓库 <span aria-hidden="true">*</span></Label>
-              <WarehouseSelect
-                id={`${createFormId}-warehouse`}
-                aria-required="true"
-                aria-invalid={!!warehouseError}
-                aria-describedby={warehouseError ? `${createFormId}-warehouse-error` : undefined}
-                className="h-9 w-full"
-                disabled={busy}
-                showReadStatus
-                allowClear
-                clearLabel="请选择"
-                placeholder="请选择"
-                value={whId ? Number(whId) : null}
-                onChange={id => { setError(''); setWhId(id == null ? '' : String(id)); setSelectedLocationIds([]) }}
-              />
-              <OrderFieldError id={`${createFormId}-warehouse-error`}>{warehouseError}</OrderFieldError>
-            </div>
-            <div className="space-y-1">
-              <Label htmlFor={`${createFormId}-method`}>盘点方式</Label>
-              <Select disabled={busy} value={checkMode} onValueChange={v => { setError(''); setCheckMode(v as 'full' | 'abc' | 'location') }}>
-                <SelectTrigger id={`${createFormId}-method`} className="h-9 w-full"><SelectValue /></SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="full">全盘</SelectItem>
-                  {canReadAbc && <SelectItem value="abc">分批盘点（按档位）</SelectItem>}
-                  <SelectItem value="location">按库位抽盘</SelectItem>
-                </SelectContent>
-              </Select>
+          <fieldset disabled={busy} className="min-w-0 space-y-3">
+            <div className="grid gap-4 sm:grid-cols-2">
+              <div className="min-w-0 space-y-1" data-entry-field="warehouse">
+                <Label htmlFor={`${createFormId}-warehouse`}>选择仓库 <span aria-hidden="true">*</span></Label>
+                <WarehouseSelect
+                  id={`${createFormId}-warehouse`}
+                  aria-required="true"
+                  aria-invalid={!!warehouseError}
+                  aria-describedby={warehouseError ? `${createFormId}-warehouse-error` : undefined}
+                  className="h-9 w-full"
+                  disabled={busy}
+                  showReadStatus
+                  allowClear
+                  clearLabel="请选择"
+                  placeholder="请选择"
+                  value={whId ? Number(whId) : null}
+                  onChange={id => { setError(''); setWhId(id == null ? '' : String(id)); setSelectedLocations([]) }}
+                />
+                <OrderFieldError id={`${createFormId}-warehouse-error`}>{warehouseError}</OrderFieldError>
+              </div>
+              <div className="min-w-0 space-y-1">
+                <Label htmlFor={`${createFormId}-method`}>盘点方式</Label>
+                <Select disabled={busy} value={checkMode} onValueChange={v => { setError(''); setCheckMode(v as 'full' | 'abc' | 'location') }}>
+                  <SelectTrigger id={`${createFormId}-method`} className="h-9 w-full"><SelectValue /></SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="full">全盘</SelectItem>
+                    {canReadAbc && <SelectItem value="abc">分批盘点（按档位）</SelectItem>}
+                    {canReadLocations && <SelectItem value="location">按库位抽盘</SelectItem>}
+                  </SelectContent>
+                </Select>
+              </div>
             </div>
             {checkMode === 'abc' && canReadAbc && (
               <div className="space-y-1">
@@ -182,79 +159,13 @@ export default function StockcheckCreateDialog({ create, warehouses, onClose }: 
                 <p id={`${createFormId}-abc-help`} className="text-xs text-muted-foreground">每批商品数按本仓规则的上限确定。</p>
               </div>
             )}
-            {checkMode==='location' && (
-              <div className="space-y-2">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <Label>选择目标库位（已选 {selectedLocationIds.length} 个）<span aria-hidden="true">*</span></Label>
-                  <div className="flex items-center gap-1.5">
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="ghost"
-                      className="h-7 px-2 text-xs"
-                      disabled={!filteredLocations.length}
-                      onClick={() => setSelectedLocationIds((prev) => [...new Set([...prev, ...filteredLocations.map((l) => l.id)])])}
-                    >
-                      全选当前
-                    </Button>
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="ghost"
-                      className="h-7 px-2 text-xs"
-                      disabled={!selectedLocationIds.length}
-                      onClick={() => setSelectedLocationIds([])}
-                    >
-                      清空
-                    </Button>
-                  </div>
-                </div>
-                {!whId ? (
-                  <p className="rounded-md border border-dashed border-border px-3 py-4 text-center text-xs text-muted-foreground">
-                    请先选择仓库，系统将加载该仓可用库位。
-                  </p>
-                ) : (
-                  <>
-                    <Input
-                      value={locationKeyword}
-                      onChange={(e) => setLocationKeyword(e.target.value)}
-                      placeholder="按库位编码或库区筛选…"
-                      className="h-8 text-xs"
-                    />
-                    <div className="max-h-48 overflow-y-auto rounded-md border border-border p-2">
-                      {locationsLoading ? (
-                        <p className="py-4 text-center text-xs text-muted-foreground">正在加载库位…</p>
-                      ) : filteredLocations.length === 0 ? (
-                        <p className="py-4 text-center text-xs text-muted-foreground">暂无匹配的启用库位</p>
-                      ) : (
-                        <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-3">
-                          {filteredLocations.map((loc) => {
-                            const checked = selectedLocationIds.includes(loc.id)
-                            return (
-                              <label
-                                key={loc.id}
-                                className={`flex cursor-pointer items-center gap-2 rounded-md border px-2.5 py-1.5 text-xs ${
-                                  checked ? 'border-primary bg-primary/5 font-medium text-foreground' : 'border-border/70 bg-background text-muted-foreground'
-                                }`}
-                              >
-                                <input
-                                  type="checkbox"
-                                  checked={checked}
-                                  onChange={() => {
-                                    setSelectedLocationIds((prev) =>
-                                      prev.includes(loc.id) ? prev.filter((id) => id !== loc.id) : [...prev, loc.id],
-                                    )
-                                  }}
-                                />
-                                <span className="font-mono break-all">{loc.code}</span>
-                              </label>
-                            )
-                          })}
-                        </div>
-                      )}
-                    </div>
-                  </>
-                )}
+            {checkMode === 'location' && (
+              <div className="space-y-1">
+                {!canReadLocations ? <OrderFieldError>当前没有库位查看权限，请重新选择盘点方式</OrderFieldError>
+                  : selectedWarehouse ? (
+                    <StockcheckLocations key={selectedWarehouse.id} warehouseId={selectedWarehouse.id}
+                      selected={selectedLocations} onChange={value => { setError(''); setSelectedLocations(value) }} />
+                  ) : <p className="text-sm text-muted-foreground">请先选择仓库，再选择目标库位。</p>}
                 <OrderFieldError>{locationError}</OrderFieldError>
               </div>
             )}

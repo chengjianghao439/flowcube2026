@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
-import { within } from '@testing-library/dom'
+import { fireEvent, within } from '@testing-library/dom'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import { webcrypto } from 'node:crypto'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
@@ -12,7 +12,7 @@ import type { PendingCheck } from '@/lib/stockcheckCreate'
 
 const f = vi.hoisted(() => ({
   post: vi.fn(), receipt: vi.fn(), candidates: vi.fn(), invalidate: vi.fn(), success: vi.fn(), error: vi.fn(), warning: vi.fn(),
-  locations: vi.fn(), manage: true, view: true, compute: vi.fn(), results: vi.fn(), basis: vi.fn(),
+  locations: vi.fn(), locationView: true, manage: true, view: true, compute: vi.fn(), results: vi.fn(), basis: vi.fn(),
 }))
 vi.mock('@/hooks/useStockCheck', async original => ({
   ...await original<typeof import('@/hooks/useStockCheck')>(),
@@ -30,7 +30,7 @@ vi.mock('@/lib/toast', () => ({ toast: { success: f.success, error: f.error, war
 vi.mock('./components/CheckDetailDialog', () => ({ default: () => null }))
 vi.mock('@/hooks/usePermission', async () => {
   const { PERMISSIONS: p } = await import('@/lib/permission-codes')
-  return { usePermission: () => ({ can: (code: string) => code === p.STOCKCHECK_ABC_MANAGE ? f.manage : code === p.STOCKCHECK_ABC_VIEW ? f.view : true }) }
+  return { usePermission: () => ({ can: (code: string) => code === p.LOCATION_VIEW ? f.locationView : code === p.STOCKCHECK_ABC_MANAGE ? f.manage : code === p.STOCKCHECK_ABC_VIEW ? f.view : true }) }
 })
 
 const page = () => within(document.body)
@@ -59,7 +59,7 @@ beforeEach(async () => {
   Object.defineProperty(navigator, 'locks', { value: { request: async (_name: string, options: unknown, fn?: (lock: object) => unknown) => (typeof options === 'function' ? options : fn!)({}) }, configurable: true })
   localStorage.clear()
   vi.resetAllMocks()
-  f.manage = f.view = true
+  f.locationView = f.manage = f.view = true
   f.basis.mockResolvedValue({ warehouseId: 8, metricType: 'stock_value', windowDays: null, mixed: false, version: '8:20:350' })
   useAuthStore.getState().login('synthetic', null, { id: 1, username: 'synthetic', realName: '合成', roleName: '合成', roleId: 1, permissions: [] })
   client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } })
@@ -236,4 +236,119 @@ test.each([
   expect(alert.textContent).not.toMatch(/全盘|重算/)
   expect(f.post).not.toHaveBeenCalled()
   expect(f.compute).not.toHaveBeenCalled()
+})
+
+function locationPage({ page = 1, pageSize = 24, warehouseId = 8, codeOrZone = '' } = {}, total = 5203) {
+  const start = (page - 1) * pageSize
+  const all = codeOrZone ? 3 : total
+  const list = Array.from({ length: Math.min(pageSize, all - start) }, (_, i) => {
+    const id = (codeOrZone ? 5200 : start) + 1 + i
+    return { id, warehouseId, status: 1, code: 'L-' + id, zone: codeOrZone || 'A' }
+  })
+  return { list, pagination: { page, pageSize, total: all } }
+}
+async function selectLocations() {
+  await open()
+  await chooseSelectOption(dialog().getByRole('combobox', { name: '盘点方式' }), /按库位/)
+}
+async function clickSlot(name: string) {
+  const option = await dialog().findByRole('checkbox', { name })
+  await act(async () => option.click())
+}
+
+test('超过 5000 个库位时只请求当前页，跨页、跨搜索核对已选，回车搜索不会下发任务', async () => {
+  f.locations.mockImplementation(async params => locationPage(params))
+  f.post.mockImplementation(async () => proof())
+  await selectLocations()
+  await clickSlot('L-1')
+  expect(f.locations).toHaveBeenCalledTimes(1)
+  expect(f.locations).toHaveBeenCalledWith(expect.objectContaining({ warehouseId: 8, status: 1, page: 1, pageSize: 24 }), expect.objectContaining({ signal: expect.any(AbortSignal), listMode: 'paged' }))
+  expect(dialog().getAllByRole('checkbox')).toHaveLength(24)
+  await click('下一页', dialog())
+  await clickSlot('L-25')
+  const input = dialog().getByRole('searchbox')
+  await act(async () => {
+    fireEvent.change(input, { target: { value: ' Z2 ' } })
+    expect(fireEvent.keyDown(input, { key: 'Enter' })).toBe(false)
+  })
+  await clickSlot('L-5203')
+  expect(f.locations.mock.calls.at(-1)?.[0]).toMatchObject({ page: 1, codeOrZone: 'Z2' })
+  expect(f.post).not.toHaveBeenCalled()
+  await click('查看已选', dialog())
+  expect(dialog().getAllByRole('checkbox', { checked: true })).toHaveLength(3)
+  await clickSlot('L-1')
+  await click('下发任务')
+  await sent()
+  expect(f.post.mock.calls[0][0]).toMatchObject({ checkType: 2, scopeType: 'location', locationIds: [25, 5203], warehouseId: 8 })
+  await confirmed()
+})
+
+test('当前页全选不截断，达到 200 个时只能取消已选或清空', async () => {
+  f.locations.mockImplementation(async params => locationPage(params))
+  await selectLocations()
+  for (let i = 0; i < 8; i++) {
+    await dialog().findByText('L-' + (i * 24 + 1))
+    await click('全选本页', dialog())
+    await click('下一页', dialog())
+  }
+  await dialog().findByText('L-193')
+  expect((dialog().getByRole('button', { name: '全选本页' }) as HTMLButtonElement).disabled).toBe(true)
+  expect(dialog().getByText(/还可选 8 个/)).toBeTruthy()
+  for (let i = 193; i <= 200; i++) await clickSlot('L-' + i)
+  expect((dialog().getByRole('checkbox', { name: 'L-201' }) as HTMLInputElement).disabled).toBe(true)
+  await clickSlot('L-193')
+  await clickSlot('L-201')
+  await click('清空', dialog())
+  expect(dialog().queryAllByRole('checkbox', { checked: true })).toHaveLength(0)
+  expect(f.post).not.toHaveBeenCalled()
+})
+
+test('仓库变化取消旧读取、清空旧选择，迟到结果不能替换新仓列表', async () => {
+  let release!: () => void
+  f.locations.mockImplementation(async params => {
+    if (params.page === 2) await new Promise<void>(resolve => { release = resolve })
+    return locationPage(params)
+  })
+  await selectLocations()
+  await clickSlot('L-1')
+  await click('下一页', dialog())
+  const old = f.locations.mock.calls[1][1].signal
+  await chooseSelectOption(dialog().getByRole('combobox', { name: '选择仓库' }), '另一仓')
+  await dialog().findByText('L-1')
+  expect(old.aborted).toBe(true)
+  await act(async () => release())
+  expect(dialog().queryByText('L-25')).toBeNull()
+  expect(dialog().queryAllByRole('checkbox', { checked: true })).toHaveLength(0)
+  await click('下发任务')
+  expect(f.post).not.toHaveBeenCalled()
+})
+
+test('库位读取出错或返回不可验证的内容时给出重试，不能当空仓或显示错误库位', async () => {
+  const good = locationPage({}, 2)
+  f.locations.mockRejectedValueOnce(Error('连接中断'))
+    .mockResolvedValueOnce(locationPage({ warehouseId: 9 }, 1))
+    .mockResolvedValueOnce({ ...good, list: [good.list[0], good.list[0]] })
+    .mockResolvedValueOnce({ ...good, list: [{ ...good.list[0], status: 2 }, good.list[1]] })
+    .mockResolvedValueOnce({ ...good, list: [good.list[1]] })
+    .mockResolvedValueOnce(good)
+  await selectLocations()
+  for (let i = 0; i < 5; i++) {
+    await dialog().findByText('库位加载失败')
+    expect(dialog().queryByRole('checkbox')).toBeNull()
+    expect(dialog().queryByText('暂无匹配的启用库位')).toBeNull()
+    await click('重试', dialog())
+  }
+  await dialog().findByText('L-1')
+  expect(f.locations).toHaveBeenCalledTimes(6)
+})
+
+test('无库位查看权限时不显示按库位入口，仍能编制其他范围', async () => {
+  f.locationView = false
+  await open()
+  const method = dialog().getByRole('combobox', { name: '盘点方式' })
+  await act(async () => fireEvent.keyDown(method, { key: 'ArrowDown' }))
+  expect(page().queryByRole('option', { name: /按库位/ })).toBeNull()
+  expect(page().getByRole('option', { name: /全盘/ })).toBeTruthy()
+  expect(page().getByRole('option', { name: /分批盘点/ })).toBeTruthy()
+  expect(f.locations).not.toHaveBeenCalled()
 })
