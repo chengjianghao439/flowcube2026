@@ -13,9 +13,8 @@ const {
   SOURCE_TYPE,
   assertStockcheckLossSupported,
   createContainer,
-  promotePendingContainerToActive,
+  applyCountedContainers,
   lockStockDimension,
-  syncStockFromContainers,
   readLockedContainerQuantity,
 } = require('../../engine/containerEngine')
 
@@ -1269,7 +1268,7 @@ async function completeInitBatch(batchId, operator, { requestKey, scopeWarehouse
               barcode: c.barcode,
               containerType: Number(c.container_type || 1),
               nextQty,
-              nextStatus: nextQty === 0 ? CONTAINER_STATUS.EMPTY : CONTAINER_STATUS.ACTIVE,
+              expectedQty,
             })
           }
         }
@@ -1284,16 +1283,21 @@ async function completeInitBatch(batchId, operator, { requestKey, scopeWarehouse
         })
       }
 
-      if (updates.length) {
-        const params = []
-        let updateSql = 'UPDATE inventory_containers SET remaining_qty = CASE id '
-        updates.forEach(u => { updateSql += 'WHEN ? THEN ? '; params.push(u.id, u.nextQty) })
-        updateSql += 'END, status = CASE id '
-        updates.forEach(u => { updateSql += 'WHEN ? THEN ? '; params.push(u.id, u.nextStatus) })
-        updateSql += `END WHERE id IN (${updates.map(() => '?').join(',')})`
-        params.push(...updates.map(u => u.id))
-        await conn.query(updateSql, params)
+      const after = await applyCountedContainers(conn, {
+        productId: Number(item.product_id),
+        warehouseId: Number(batch.warehouse_id),
+        held: stockLock,
+        refType: 'stock_init',
+        refId: Number(batch.id),
+        updates,
+        labels: newScans,
+      })
+      const diff = roundQty(after - before)
+      if (diff !== netDelta) {
+        throw new AppError('期初容器变动与逐箱核实净额不符，已取消本次落账', 409, 'STOCK_INIT_BALANCE_MISMATCH')
+      }
 
+      if (updates.length) {
         const reprintTargets = updates
           .filter(u => u.nextQty > 0)
           .map(u => ({
@@ -1318,15 +1322,6 @@ async function completeInitBatch(batchId, operator, { requestKey, scopeWarehouse
         }
       }
 
-      for (const s of newScans) {
-        await promotePendingContainerToActive(conn, Number(s.container_id), Number(item.product_id), Number(batch.warehouse_id), stockLock)
-      }
-
-      const after = await syncStockFromContainers(conn, Number(item.product_id), Number(batch.warehouse_id), stockLock)
-      const diff = roundQty(after - before)
-      if (diff !== netDelta) {
-        throw new AppError('期初容器变动与逐箱核实净额不符，已取消本次落账', 409, 'STOCK_INIT_BALANCE_MISMATCH')
-      }
       if (Math.abs(diff) > 1e-6) {
         await writeInventoryLog(conn, {
           moveType: MOVE_TYPE.STOCKCHECK,

@@ -9,6 +9,16 @@ module.exports = async (t, conn) => {
   const pid = goods.insertId
   const [wh] = await conn.query("INSERT INTO inventory_warehouses(code,name) VALUES (?,'测试仓')", [tag])
   await conn.query('SELECT id FROM product_items WHERE id=? FOR UPDATE', [pid])
+  // 编号由当前测试库分配。整件余量不触发另一条“库存条码”规则，
+  // 从而能单独验证历史标签关联的未结扫描和未结盘盈。
+  const [location] = await conn.query("INSERT INTO warehouse_locations(warehouse_id,code,name) VALUES (?,?,'测试位')", [wh.insertId, tag])
+  async function box(kind) {
+    const barcode = 'I' + tag + kind
+    const [row] = await conn.query(`INSERT INTO inventory_containers
+      (barcode,product_id,warehouse_id,location_id,unit,initial_qty,remaining_qty,status)
+      VALUES (?,?,?,?,'米',1,1,1)`, [barcode, pid, wh.insertId, location.insertId])
+    return [row.insertId, barcode]
+  }
   const conflict = async label => {
     await assert.rejects(assertCanDisableDecimals(conn, pid), e => e.statusCode === 409
       && e.code === 'PRODUCT_QTY_POLICY_CONFLICT' && e.message.includes(label), label)
@@ -46,7 +56,7 @@ module.exports = async (t, conn) => {
         await allowed() // 账面快照不写回库存，不能凭历史值阻止关闭。
         await conn.query(`INSERT INTO stock_init_scans
           (batch_id,item_id,entry_type,container_id,barcode,qty) VALUES ?`, [
-          [[head.insertId, item.insertId, 'existing', 51, 'I51', 0.3], [head.insertId, item.insertId, 'existing', 52, 'I52', 0.7]],
+          [[head.insertId, item.insertId, 'existing', ...await box('A'), 0.3], [head.insertId, item.insertId, 'existing', ...await box('B'), 0.7]],
         ])
       }
       for (const status of [1, 2, 5, 6, 3, 4]) {
@@ -68,12 +78,12 @@ module.exports = async (t, conn) => {
       [head.insertId, pid, target === 'item' ? 0.7 : 1, target === 'item' ? 0.3 : 0])
       if (target === 'scans') {
         await conn.query(`INSERT INTO inventory_check_item_containers (check_item_id,container_id,barcode,counted_qty)
-          VALUES (?,71,'I71',0.7),(?,72,'I72',0.3)`, [item.insertId, item.insertId])
+          VALUES (?,?,?,0.7),(?,?,?,0.3)`, [item.insertId, ...await box('C'), item.insertId, ...await box('D')])
       }
       if (target === 'surplus') {
         await conn.query(`INSERT INTO inventory_check_surplus_entries
-          (check_id,check_item_id,product_id,location_id,qty,container_id,barcode) VALUES (?,?,?,1,0.3,81,'I81')`,
-        [head.insertId, item.insertId, pid])
+          (check_id,check_item_id,product_id,location_id,qty,container_id,barcode) VALUES (?,?,?,?,0.3,?,?)`,
+        [head.insertId, item.insertId, pid, location.insertId, ...await box('E')])
       }
       for (const status of [4, 5, 0, 1, 2, 3]) {
         await conn.query('UPDATE inventory_checks SET status=? WHERE id=?', [status, head.insertId])

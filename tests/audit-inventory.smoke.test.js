@@ -102,6 +102,11 @@ async function main() {
   }
   const tests = []
   const test = (name, run, isolation = 'REPEATABLE READ') => tests.push({ name, run, isolation })
+  test('期初逐箱重核分批更新，激活同商品新标后只同步一次库存', async f => {
+    await require('./helpers/stockInitBatchPosting').batchPosting({
+      conn, serviceConn, productId: f.productId, wh, ref: unique('INIT'), operator,
+    })
+  })
   test('首次上架仅建立一次库存维度，后续上架先锁已有行，再锁条码、汇总及原行回写', async f => {
     const first = await f.container(7, ce.CONTAINER_STATUS.PENDING_PUTAWAY)
     const second = await f.container(3, ce.CONTAINER_STATUS.PENDING_PUTAWAY)

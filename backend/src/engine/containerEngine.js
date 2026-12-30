@@ -269,6 +269,65 @@ async function promotePendingContainerToActive(conn, containerId, productId, war
   return syncStockFromContainers(conn, productId, warehouseId, locked)
 }
 
+// 调用者已锁定盘点/期初依据、库存维度与对应箱，并核实盘亏不会占用已预留实物。
+// 整组原箱和新标共用一次缓存刷新。每批仍按锁定时的箱号、余量及来源核对。
+async function applyCountedContainers(conn, { productId, warehouseId, held, updates, labels, refType, refId }) {
+  assertStockLock(held, conn, productId, warehouseId)
+  const changed = () => new AppError('核实条码、余量或归属已变化，请重新核对后落账', 409, 'COUNTED_CONTAINER_CHANGED')
+  if (refType !== 'stock_init' || !Number.isSafeInteger(refId) || refId <= 0) throw changed()
+  const seen = new Set()
+  const quantities = []
+  const check = (id, barcode, qty) => {
+    if (!Number.isSafeInteger(id) || id <= 0 || seen.has(id) || !barcode || qty == null || !(Number(qty) >= 0)) throw changed()
+    seen.add(id)
+    quantities.push({ productId, qty, label: '逐箱核实数量' })
+  }
+  for (const u of updates) {
+    check(u.id, u.barcode, u.nextQty)
+    if (u.expectedQty == null || !(Number(u.expectedQty) >= 0) || Number(u.expectedQty) === Number(u.nextQty)) throw changed()
+    quantities.push({ productId, qty: u.expectedQty, label: '原箱余量' })
+  }
+  for (const s of labels) {
+    check(Number(s.container_id), s.barcode, s.qty)
+    if (!(Number(s.qty) > 0) || !(Number(s.location_id) > 0) || !s.label_confirmed_at) throw changed()
+  }
+  await assertQtyPrecision(conn, quantities)
+
+  const ordered = [...updates].sort((a, b) => a.id - b.id)
+  for (let offset = 0; offset < ordered.length; offset += 500) {
+    const rows = ordered.slice(offset, offset + 500)
+    const cases = rows.map(() => 'WHEN ? THEN ?').join(' ')
+    const [result] = await conn.query(
+      `UPDATE inventory_containers SET remaining_qty=CASE id ${cases} END, status=CASE id ${cases} END
+        WHERE id IN (?) AND product_id=? AND warehouse_id=? AND status=1 AND deleted_at IS NULL
+          AND locked_by_task_id IS NULL AND transfer_order_id IS NULL
+          AND (id, remaining_qty, CAST(barcode AS BINARY)) IN (?)`,
+      [
+        ...rows.flatMap(r => [r.id, r.nextQty]),
+        ...rows.flatMap(r => [r.id, Number(r.nextQty) === 0 ? CONTAINER_STATUS.EMPTY : CONTAINER_STATUS.ACTIVE]),
+        rows.map(r => r.id), productId, warehouseId, rows.map(r => [r.id, r.expectedQty, r.barcode]),
+      ],
+    )
+    if (result.affectedRows !== rows.length) throw changed()
+  }
+
+  const pending = [...labels].sort((a, b) => a.container_id - b.container_id)
+  for (let offset = 0; offset < pending.length; offset += 500) {
+    const rows = pending.slice(offset, offset + 500)
+    const [result] = await conn.query(
+      `UPDATE inventory_containers SET status=1, is_overdue=0, putaway_flagged_overdue=0, putaway_deadline_at=NULL
+        WHERE id IN (?) AND product_id=? AND warehouse_id=? AND status=4 AND deleted_at IS NULL
+          AND source_type=? AND source_ref_type=? AND source_ref_id=?
+          AND locked_by_task_id IS NULL AND transfer_order_id IS NULL AND initial_qty=remaining_qty
+          AND (id, remaining_qty, location_id, CAST(barcode AS BINARY)) IN (?)`,
+      [rows.map(r => r.container_id), productId, warehouseId, SOURCE_TYPE.IMPORT, refType, refId,
+        rows.map(r => [r.container_id, r.qty, r.location_id, r.barcode])],
+    )
+    if (result.affectedRows !== rows.length) throw changed()
+  }
+  return syncStockFromContainers(conn, productId, warehouseId, held)
+}
+
 /**
  * FIFO 容器出库扣减
  *
@@ -2299,6 +2358,7 @@ module.exports = {
   lockStockDimension,
   lockStockDimensions,
   promotePendingContainerToActive,
+  applyCountedContainers,
   deductFromContainers,
   deductFromSpecificContainers,
   deductFromTaskLockedContainers,

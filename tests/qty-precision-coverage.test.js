@@ -91,7 +91,7 @@ const DIRECT_ENTRY_POINTS = new Map([
   ['backend/src/modules/stockcheck/stockcheck.scan.js', ['saveItemContainerScans', 'saveLocationContainerScans']],
   ['backend/src/modules/inventory/inventory.service.js', ['changeStock']],
   ['backend/src/engine/containerEngine.js', ['splitContainer',
-    ...['createContainer', 'createContainersBatch', 'deductFromContainers', 'deductFromTaskLockedContainers', 'splitTaskLockedContainerForReturn','reserveTaskLockedContainersForReturn','adjustContainerStock','syncStockFromContainers','promotePendingContainerToActive','extractFromPlasticBoxToTask'],
+    ...['createContainer', 'createContainersBatch', 'deductFromContainers', 'deductFromTaskLockedContainers', 'splitTaskLockedContainerForReturn','reserveTaskLockedContainersForReturn','adjustContainerStock','syncStockFromContainers','promotePendingContainerToActive','applyCountedContainers','extractFromPlasticBoxToTask'],
   ]],
   ['backend/src/engine/reservationEngine.js', ['reserve','releaseByRef','markFulfilled','partialReleaseByProduct']],
   ['backend/src/modules/import/import.service.js', ['importSingleStockRow']],
