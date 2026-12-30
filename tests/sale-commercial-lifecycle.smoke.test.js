@@ -7,6 +7,7 @@ require('./helpers/testEnvironment').validateTestEnvironment()
 const { randomUUID } = require('node:crypto')
 const fs = require('node:fs')
 const { pool } = require('../backend/src/config/db')
+const { reservationGap } = require('./helpers/sale-reservation-drift')
 const app = require('../backend/src/app')
 const ref = `KLC-${randomUUID().slice(0, 8)}`
 const fixture = { ref, products: [], kits: [], sales: [] }
@@ -162,6 +163,14 @@ async function main() {
         const key=randomUUID()
         let result
         if (stage === 'executing') {
+          // 首次加入套装仍核对原普通销售行，不能按请求中的目标模型跳过原单预占。
+          const gap = reservationGap(pool, { saleId: created.id, orderNo: before.orderNo, itemId: before.items[0].id,
+            productId: fixture.products[0], warehouseId: fixture.warehouseId })
+          await gap.introduce()
+          await assert.rejects(http(`/sale/${created.id}/adjustment-requests`, input, { method: 'POST', key, expect: 201 }),
+            error => error.status === 409 && error.code === 'SALE_RESERVATION_LEDGER_MISMATCH')
+          assert.equal((await q('SELECT id FROM sale_order_adjustment_requests WHERE sale_order_id=?', [created.id])).length, 0)
+          await gap.restore()
           const req = await http(`/sale/${created.id}/adjustment-requests`, input, { method: 'POST', key, expect: 201 })
           assert.deepEqual(await http(`/sale/${created.id}/adjustment-requests`, input, { method: 'POST', key, expect: 201 }), req, 'first unified adjustment request replays with original identity')
           const reportKey = `${key}:report`

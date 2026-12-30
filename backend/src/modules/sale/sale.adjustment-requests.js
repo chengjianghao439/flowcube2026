@@ -340,7 +340,7 @@ async function submitAdjustmentRequest(saleOrderId, input, helpers) {
     ))[0]
     const oldItemRows = commercial
       ? (await conn.query(
-        'SELECT id, product_id, product_code, product_name, unit, quantity, shipped_qty, unit_price, amount, warehouse_id FROM sale_order_items WHERE order_id = ? FOR SHARE',
+        'SELECT id, product_id, product_code, product_name, unit, quantity, reserved_qty, shipped_qty, unit_price, amount, warehouse_id FROM sale_order_items WHERE order_id = ? FOR SHARE',
         [id],
       ))[0]
       : await originalSaleItems(conn, id)

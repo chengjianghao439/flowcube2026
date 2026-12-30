@@ -14,7 +14,8 @@ const {
   verifySmokeTaskPackages,
 } = require('./helpers/smokeTestKit')
 
-const { reserve, partialReleaseByProduct } = require('../backend/src/engine/reservationEngine')
+const { reserve } = require('../backend/src/engine/reservationEngine')
+const { reservationGap } = require('./helpers/sale-reservation-drift')
 const { createContainer, syncStockFromContainers, splitTaskLockedContainerForReturn, lockStockDimension, SOURCE_TYPE, CONTAINER_STATUS } = require('../backend/src/engine/containerEngine')
 
 async function seedActiveContainer(pool, { product, warehouse, qty, locationId = null }) {
@@ -333,20 +334,7 @@ async function scenarioAdjustmentLedger(log, ctx, token, targeted) {
   const saleId = order.data.data.id
   const taskId = await shipToTask(http, token, pool, saleId)
   const [line] = await dbQuery(pool, 'SELECT id FROM sale_order_items WHERE order_id=?', [saleId])
-  // 只移动本单预占，维度缓存和明细仍相符，单据累计量多一件。
-  async function moveReservation(restore) {
-    const conn = await pool.getConnection()
-    try {
-      await conn.beginTransaction()
-      const args = { refType: 'sale_order', refId: saleId, productId: product.id, warehouseId: warehouse.id, qty: 1 }
-      if (restore) await reserve(conn, { ...args, refItemId: line.id, refNo: order.data.data.orderNo })
-      else await partialReleaseByProduct(conn, args)
-      await conn.commit()
-    } catch (error) {
-      await conn.rollback()
-      throw error
-    } finally { conn.release() }
-  }
+  const gap = reservationGap(pool, { saleId, orderNo: order.data.data.orderNo, itemId: line.id, productId: product.id, warehouseId: warehouse.id })
   const path = '/api/sale/' + saleId + '/adjustment-requests'
   const key = randomRef('ADJ-REQ')
   const confirmKey = randomRef('ADJ-CFM')
@@ -364,13 +352,13 @@ async function scenarioAdjustmentLedger(log, ctx, token, targeted) {
     JOIN inventory_stock s ON s.product_id=si.product_id AND s.warehouse_id=si.warehouse_id WHERE so.id=?`,
   [key, confirmKey, taskId, saleId]))[0]
   const checkRefusal = async (phase, action) => {
-    await moveReservation(false)
+    await gap.introduce()
     const before = await state()
     const refused = await action()
     log.assert(label + phase + '拦截累计量与流水不符', refused.status === 409 &&
       refused.data.code === 'SALE_RESERVATION_LEDGER_MISMATCH', JSON.stringify({ status: refused.status, code: refused.data.code }))
     log.assert(label + phase + '不改挂起、回执、申请、金额或库存', JSON.stringify(before) === JSON.stringify(await state()))
-    await moveReservation(true)
+    await gap.restore()
   }
   await checkRefusal('申请时', submit)
   const approved = await submit()
