@@ -110,6 +110,10 @@ test('上架和查货统一核对货架定位、容器现仓及读快照', { tim
   await require('./helpers/rackBindingScope').verifyRackBindingScope(t, pool)
 })
 
+test('查找容器和待确认条码不能借用其他仓库的库位和同码货架', { timeout: 30000 }, async t => {
+  await require('./helpers/containerLocationScope')(t, pool)
+})
+
 test('商品主位与解绑递补只选择同仓同架的有效位置', { timeout: 30000 }, async t => {
   await require('./helpers/rackPrimarySelection').verifyPrimarySelection(t, pool)
 })

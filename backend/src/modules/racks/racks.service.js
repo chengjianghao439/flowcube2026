@@ -187,7 +187,7 @@ async function assertRackLocationsFree(conn, rack, renaming = false) {
   const [[cntRow]] = await conn.query(
     `SELECT COUNT(*) AS c
      FROM inventory_containers c
-     JOIN warehouse_locations wl ON wl.id = c.location_id AND wl.deleted_at IS NULL
+     JOIN warehouse_locations wl ON wl.id = c.location_id AND wl.warehouse_id = c.warehouse_id AND wl.deleted_at IS NULL
      WHERE c.warehouse_id = ? AND c.deleted_at IS NULL AND c.status = 1 AND c.remaining_qty > 0
        AND wl.rack IS NOT NULL AND TRIM(wl.rack) = ?`,
     [wid, rackCode],
@@ -271,7 +271,7 @@ async function scanHint({ warehouseId, rackCode, scanRaw, excludeRackId = null }
   if (cntM) {
     const [[c]] = await pool.query(
       `SELECT c.barcode, wl.rack FROM inventory_containers c
-       LEFT JOIN warehouse_locations wl ON wl.id = c.location_id AND wl.deleted_at IS NULL
+       LEFT JOIN warehouse_locations wl ON wl.id = c.location_id AND wl.warehouse_id = c.warehouse_id AND wl.deleted_at IS NULL
        WHERE c.warehouse_id = ? AND UPPER(c.barcode) = ? AND c.deleted_at IS NULL AND c.status IN (1, 4)`,
       [wid, up],
     )
@@ -294,7 +294,7 @@ async function scanHint({ warehouseId, rackCode, scanRaw, excludeRackId = null }
   if (prod) {
     const [[c2]] = await pool.query(
       `SELECT COUNT(*) AS c FROM inventory_containers c
-       JOIN warehouse_locations wl ON wl.id = c.location_id AND wl.deleted_at IS NULL
+       JOIN warehouse_locations wl ON wl.id = c.location_id AND wl.warehouse_id = c.warehouse_id AND wl.deleted_at IS NULL
        WHERE c.warehouse_id = ? AND c.product_id = ? AND c.status = 1 AND c.deleted_at IS NULL
          AND c.remaining_qty > 0 AND wl.rack IS NOT NULL AND TRIM(wl.rack) = ?`,
       [wid, prod.id, code],

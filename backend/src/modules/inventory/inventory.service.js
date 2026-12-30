@@ -535,7 +535,7 @@ async function getContainers({ productId, warehouseId, includeLegacy = false, sc
        loc.code AS location_code
      FROM inventory_containers c
      JOIN inventory_warehouses w ON c.warehouse_id = w.id
-     LEFT JOIN warehouse_locations loc ON loc.id = c.location_id
+     LEFT JOIN warehouse_locations loc ON loc.id = c.location_id AND loc.warehouse_id = c.warehouse_id AND loc.deleted_at IS NULL
      WHERE ${conditions.join(' AND ')}${scope.sql}
      ORDER BY c.created_at ASC, c.id ASC`,
     [...params, ...scope.params],
@@ -1006,7 +1006,7 @@ async function resyncStock({ scopeWarehouseIds = null } = {}) {
 
 async function getContainerByBarcode(barcode, scopeWarehouseIds = null) {
   const [[raw]] = await pool.query(
-    `SELECT c.id, c.barcode, c.container_type, c.product_id, c.warehouse_id, c.location_id,
+    `SELECT c.id, c.barcode, c.container_type, c.product_id, c.warehouse_id, loc.id AS location_id,
             c.remaining_qty, c.initial_qty, c.unit, c.status, c.inbound_task_id, c.transfer_order_id,
             c.source_type, c.source_ref_id, c.source_ref_type, c.source_ref_no, c.is_legacy,
             c.locked_by_task_id, p.allow_decimal_qty,
@@ -1017,7 +1017,7 @@ async function getContainerByBarcode(barcode, scopeWarehouseIds = null) {
      FROM inventory_containers c
      LEFT JOIN product_items p ON p.id = c.product_id
      LEFT JOIN inventory_warehouses w ON w.id = c.warehouse_id
-     LEFT JOIN warehouse_locations loc ON loc.id = c.location_id
+     LEFT JOIN warehouse_locations loc ON loc.id = c.location_id AND loc.warehouse_id = c.warehouse_id AND loc.deleted_at IS NULL
      LEFT JOIN warehouse_tasks lt ON lt.id = c.locked_by_task_id
      WHERE c.barcode = ? AND c.deleted_at IS NULL
        AND (c.status IN (1, 4) OR (c.status = 2 AND (c.container_type = 2 OR c.barcode LIKE 'B%')))`,
@@ -1069,7 +1069,7 @@ async function queryByBarcode(barcode, { scopeWarehouseIds = null } = {}) {
   if (!bc) throw new AppError('条码不能为空', 400)
   const scope = scopeFilter(scopeWarehouseIds, 'c.warehouse_id')
   const [rows] = await pool.query(
-    `SELECT c.id, c.barcode, c.container_type, c.product_id, c.warehouse_id, c.location_id,
+    `SELECT c.id, c.barcode, c.container_type, c.product_id, c.warehouse_id, loc.id AS location_id,
             c.remaining_qty, c.initial_qty, c.unit, c.status, c.inbound_task_id, c.transfer_order_id,
             c.remark,
             c.source_type, c.source_ref_id, c.source_ref_type, c.source_ref_no, c.is_legacy,
@@ -1081,7 +1081,7 @@ async function queryByBarcode(barcode, { scopeWarehouseIds = null } = {}) {
      FROM inventory_containers c
      LEFT JOIN product_items p ON p.id = c.product_id
      LEFT JOIN inventory_warehouses w ON w.id = c.warehouse_id
-     LEFT JOIN warehouse_locations loc ON loc.id = c.location_id
+     LEFT JOIN warehouse_locations loc ON loc.id = c.location_id AND loc.warehouse_id = c.warehouse_id AND loc.deleted_at IS NULL
      LEFT JOIN warehouse_tasks lt ON lt.id = c.locked_by_task_id
      WHERE c.barcode = ? AND c.deleted_at IS NULL
        AND (c.status IN (1, 4) OR (c.status = 2 AND (c.container_type = 2 OR c.barcode LIKE 'B%')))
@@ -1212,7 +1212,7 @@ async function queryByProduct({ productId, warehouseId, scopeWarehouseIds = null
   const whCond = wh ? 'AND c.warehouse_id = ?' : ''
   const params = wh ? [pid, wh, ...scope.params] : [pid, ...scope.params]
   const [rows] = await pool.query(
-    `SELECT c.id, c.barcode, c.container_type, c.product_id, c.warehouse_id, c.location_id,
+    `SELECT c.id, c.barcode, c.container_type, c.product_id, c.warehouse_id, loc.id AS location_id,
             c.remaining_qty, c.initial_qty, c.unit,
             c.source_type, c.source_ref_id,
             c.locked_by_task_id,
@@ -1223,7 +1223,7 @@ async function queryByProduct({ productId, warehouseId, scopeWarehouseIds = null
      FROM inventory_containers c
      JOIN product_items p ON p.id = c.product_id
      JOIN inventory_warehouses w ON w.id = c.warehouse_id
-     LEFT JOIN warehouse_locations loc ON loc.id = c.location_id
+     LEFT JOIN warehouse_locations loc ON loc.id = c.location_id AND loc.warehouse_id = c.warehouse_id AND loc.deleted_at IS NULL
      LEFT JOIN warehouse_tasks lt ON lt.id = c.locked_by_task_id
      WHERE c.product_id = ? AND c.status = 1 AND c.deleted_at IS NULL
        AND (c.is_legacy = 0 OR c.is_legacy IS NULL)
@@ -1277,7 +1277,7 @@ async function queryByRack(code, { scopeWarehouseIds = null, pdaWarehouseId = nu
             loc.code AS location_code,
             lt.task_no AS locked_task_no
        FROM inventory_containers c
-       JOIN warehouse_locations loc ON loc.id = c.location_id AND loc.deleted_at IS NULL
+       JOIN warehouse_locations loc ON loc.id = c.location_id AND loc.warehouse_id = c.warehouse_id AND loc.deleted_at IS NULL
        LEFT JOIN product_items p ON p.id = c.product_id
        LEFT JOIN inventory_warehouses w ON w.id = c.warehouse_id
        LEFT JOIN warehouse_tasks lt ON lt.id = c.locked_by_task_id
@@ -1383,7 +1383,7 @@ async function queryByProductKeyword({ keyword, warehouseId = null, scopeWarehou
   const [bindingsMap, [rows]] = await Promise.all([
     loadProductBindingsMap(pool, productIds, scopeWarehouseIds, wh),
     pool.query(
-      `SELECT c.id, c.barcode, c.container_type, c.product_id, c.warehouse_id, c.location_id,
+      `SELECT c.id, c.barcode, c.container_type, c.product_id, c.warehouse_id, loc.id AS location_id,
               c.remaining_qty, c.initial_qty, c.unit,
               c.locked_by_task_id,
               w.name AS warehouse_name,
@@ -1391,7 +1391,7 @@ async function queryByProductKeyword({ keyword, warehouseId = null, scopeWarehou
               lt.task_no AS locked_task_no
        FROM inventory_containers c
        JOIN inventory_warehouses w ON w.id = c.warehouse_id
-       LEFT JOIN warehouse_locations loc ON loc.id = c.location_id
+       LEFT JOIN warehouse_locations loc ON loc.id = c.location_id AND loc.warehouse_id = c.warehouse_id AND loc.deleted_at IS NULL
        LEFT JOIN warehouse_tasks lt ON lt.id = c.locked_by_task_id
        WHERE c.product_id IN (?) AND c.status = 1 AND c.deleted_at IS NULL
          AND (c.is_legacy = 0 OR c.is_legacy IS NULL)

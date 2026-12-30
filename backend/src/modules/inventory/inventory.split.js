@@ -377,7 +377,7 @@ async function listPendingConfirmContainersOp(
   const baseParams = [CONTAINER_STATUS.PENDING_PUTAWAY, SOURCE_TYPE.CONTAINER_SPLIT, ...scope.params]
 
   const [rows] = await pool.query(
-    `SELECT c.id, c.barcode, c.container_type, c.product_id, c.warehouse_id, c.location_id,
+    `SELECT c.id, c.barcode, c.container_type, c.product_id, c.warehouse_id, loc.id AS location_id,
             c.remaining_qty, c.unit, c.source_ref_type, c.source_ref_id, c.parent_id, c.created_at,
             p.code AS product_code, p.name AS product_name,
             w.name AS warehouse_name,
@@ -388,7 +388,7 @@ async function listPendingConfirmContainersOp(
      FROM inventory_containers c
      LEFT JOIN product_items p ON p.id = c.product_id
      LEFT JOIN inventory_warehouses w ON w.id = c.warehouse_id
-     LEFT JOIN warehouse_locations loc ON loc.id = c.location_id
+     LEFT JOIN warehouse_locations loc ON loc.id = c.location_id AND loc.warehouse_id = c.warehouse_id AND loc.deleted_at IS NULL
      LEFT JOIN inventory_containers parent_c ON parent_c.id = c.parent_id
      LEFT JOIN (
        SELECT j.id, j.ref_id, j.status
