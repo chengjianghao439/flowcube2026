@@ -1200,61 +1200,11 @@ async function queryByLocation(code, { scopeWarehouseIds = null } = {}) {
   }
 }
 
-/**
- * PDA 只读库存查询（按商品×仓库）：列出该商品在指定仓库的全部在库（ACTIVE）容器。
- * 复用 scopeFilter 过滤仓库数据权限；不提供任何写操作。
- */
-async function queryByProduct({ productId, warehouseId, scopeWarehouseIds = null }) {
-  const pid = Number(productId)
-  if (!Number.isFinite(pid) || pid <= 0) throw new AppError('productId 无效', 400)
-  const scope = scopeFilter(scopeWarehouseIds, 'c.warehouse_id')
-  const wh = warehouseId ? Number(warehouseId) : null
-  const whCond = wh ? 'AND c.warehouse_id = ?' : ''
-  const params = wh ? [pid, wh, ...scope.params] : [pid, ...scope.params]
-  const [rows] = await pool.query(
-    `SELECT c.id, c.barcode, c.container_type, c.product_id, c.warehouse_id, loc.id AS location_id,
-            c.remaining_qty, c.initial_qty, c.unit,
-            c.source_type, c.source_ref_id,
-            c.locked_by_task_id,
-            p.code AS product_code, p.name AS product_name, p.barcode AS product_barcode, p.article_number, p.spec, p.color,
-            w.name AS warehouse_name,
-            loc.code AS location_code,
-            lt.task_no AS locked_task_no
-     FROM inventory_containers c
-     JOIN product_items p ON p.id = c.product_id
-     JOIN inventory_warehouses w ON w.id = c.warehouse_id
-     LEFT JOIN warehouse_locations loc ON loc.id = c.location_id AND loc.warehouse_id = c.warehouse_id AND loc.deleted_at IS NULL
-     LEFT JOIN warehouse_tasks lt ON lt.id = c.locked_by_task_id
-     WHERE c.product_id = ? AND c.status = 1 AND c.deleted_at IS NULL
-       AND (c.is_legacy = 0 OR c.is_legacy IS NULL)
-       ${whCond}
-       ${scope.sql}
-     ORDER BY c.warehouse_id ASC, c.id ASC`,
-    params,
-  )
-  if (!rows.length) return []
-  const first = rows[0]
-  return {
-    productId:     first.product_id,
-    productCode:   first.product_code,
-    productName:   first.product_name,
-    unit:          first.unit,
-    articleNumber: first.article_number || null,
-    spec:          first.spec || null,
-    color:         first.color || null,
-    containers: rows.map(r => ({
-      containerId:   r.id,
-      barcode:       r.barcode,
-      warehouseId:   r.warehouse_id,
-      warehouseName: r.warehouse_name,
-      locationCode:  r.location_code || null,
-      remainingQty:  Number(r.remaining_qty),
-      containerKind: Number(r.container_type) === 2 || /^B/i.test(String(r.barcode || '')) ? 'plastic_box' : 'inventory',
-      individual:    Number(r.container_type) === 1 && Number(r.initial_qty) === 1,
-      lockedByTaskId: r.locked_by_task_id != null ? Number(r.locked_by_task_id) : null,
-      lockedByTaskNo: r.locked_task_no || null,
-    })),
-  }
+// 商品详情与关键词找货复用相同的容器范围、锁定量与分页口径。
+async function queryByProduct(params) {
+  const { productGroups } = require('./inventory.product-lookup')
+  const [group] = await inventorySnapshot(conn => productGroups(conn, params))
+  return group ?? []
 }
 
 /**
@@ -1344,123 +1294,9 @@ async function queryByRack(code, { scopeWarehouseIds = null, pdaWarehouseId = nu
  * 并同时汇总本仓在库总量、可拣量、已锁定占用量及容器分布。
  * 复用 scopeFilter 过滤仓库数据权限；不提供任何写操作。
  */
-async function queryByProductKeyword({ keyword, warehouseId = null, scopeWarehouseIds = null }) {
-  const kw = String(keyword || '').trim()
-  if (!kw) throw new AppError('请输入商品编码、名称、货号或扫描商品条码', 400)
-  if (kw.length > 80) throw new AppError('搜索关键词过长', 400)
-
-  const prdMatch = /^(?:P|PRD)(\d+)$/i.exec(kw)
-  const prdId = prdMatch ? Number(prdMatch[1]) : null
-  const like = `%${kw}%`
-  const productCond = prdId
-    ? '(p.id = ? OR p.code LIKE ? OR p.name LIKE ? OR p.article_number LIKE ? OR p.barcode LIKE ?)'
-    : '(p.code LIKE ? OR p.name LIKE ? OR p.article_number LIKE ? OR p.barcode LIKE ?)'
-  const productParams = prdId
-    ? [prdId, like, like, like, like, prdId, kw, kw, kw]
-    : [like, like, like, like, kw, kw, kw]
-  const orderExact = prdId
-    ? '(p.id = ?) DESC, (p.barcode = ?) DESC, (p.code = ?) DESC, (p.article_number = ?) DESC, p.code ASC'
-    : '(p.barcode = ?) DESC, (p.code = ?) DESC, (p.article_number = ?) DESC, p.code ASC'
-
-  const [products] = await pool.query(
-    `SELECT p.id, p.code, p.name, p.barcode, p.unit, p.article_number, p.spec, p.color
-       FROM product_items p
-      WHERE p.deleted_at IS NULL
-        AND ${productCond}
-      ORDER BY ${orderExact}
-      LIMIT 20`,
-    productParams,
-  )
-  if (!products.length) return []
-
-  const productIds = products.map(p => Number(p.id))
-  const wh = warehouseId ? Number(warehouseId) : null
-  const scope = scopeFilter(scopeWarehouseIds, 'c.warehouse_id')
-  const whCond = wh ? 'AND c.warehouse_id = ?' : ''
-  const containerParams = wh ? [productIds, wh, ...scope.params] : [productIds, ...scope.params]
-
-  const { loadProductBindingsMap } = require('../racks/rack-bindings.service')
-  const [bindingsMap, [rows]] = await Promise.all([
-    loadProductBindingsMap(pool, productIds, scopeWarehouseIds, wh),
-    pool.query(
-      `SELECT c.id, c.barcode, c.container_type, c.product_id, c.warehouse_id, loc.id AS location_id,
-              c.remaining_qty, c.initial_qty, c.unit,
-              c.locked_by_task_id,
-              w.name AS warehouse_name,
-              loc.code AS location_code,
-              lt.task_no AS locked_task_no
-       FROM inventory_containers c
-       JOIN inventory_warehouses w ON w.id = c.warehouse_id
-       LEFT JOIN warehouse_locations loc ON loc.id = c.location_id AND loc.warehouse_id = c.warehouse_id AND loc.deleted_at IS NULL
-       LEFT JOIN warehouse_tasks lt ON lt.id = c.locked_by_task_id
-       WHERE c.product_id IN (?) AND c.status = 1 AND c.deleted_at IS NULL
-         AND (c.is_legacy = 0 OR c.is_legacy IS NULL)
-         ${whCond}
-         ${scope.sql}
-       ORDER BY c.warehouse_id ASC, (loc.code IS NULL) ASC, loc.code ASC, c.id ASC
-       LIMIT 200`,
-      containerParams,
-    ),
-  ])
-
-  const containersByProduct = new Map()
-  for (const r of rows) {
-    const pid = Number(r.product_id)
-    const list = containersByProduct.get(pid) || []
-    list.push({
-      containerId:    r.id,
-      barcode:        r.barcode,
-      warehouseId:    r.warehouse_id,
-      warehouseName:  r.warehouse_name,
-      locationCode:   r.location_code || null,
-      remainingQty:   Number(r.remaining_qty),
-      containerKind:  Number(r.container_type) === 2 || /^B/i.test(String(r.barcode || '')) ? 'plastic_box' : 'inventory',
-      individual:     Number(r.container_type) === 1 && Number(r.initial_qty) === 1,
-      lockedByTaskId: r.locked_by_task_id != null ? Number(r.locked_by_task_id) : null,
-      lockedByTaskNo: r.locked_task_no || null,
-    })
-    containersByProduct.set(pid, list)
-  }
-
-  return products.map(p => {
-    const pid = Number(p.id)
-    const containers = containersByProduct.get(pid) || []
-    let totalQty = 0
-    let availableQty = 0
-    let lockedQty = 0
-    for (const c of containers) {
-      totalQty += c.remainingQty
-      if (c.lockedByTaskId != null) lockedQty += c.remainingQty
-      else availableQty += c.remainingQty
-    }
-    const bindings = (bindingsMap.get(pid) || []).map(b => ({
-      id: b.id,
-      warehouseId: b.warehouseId,
-      warehouseName: b.warehouseName,
-      rackId: b.rackId,
-      rackCode: b.rackCode,
-      rackName: b.rackName,
-      rackBarcode: b.rackBarcode,
-      locationId: b.locationId,
-      locationCode: b.locationCode,
-      isPrimary: b.isPrimary,
-    }))
-    return {
-      productId:     pid,
-      productCode:   p.code,
-      productName:   p.name,
-      productBarcode: p.barcode || null,
-      unit:          p.unit || null,
-      articleNumber: p.article_number || null,
-      spec:          p.spec || null,
-      color:         p.color || null,
-      totalQty:      Math.round(totalQty * 100) / 100,
-      availableQty:  Math.round(availableQty * 100) / 100,
-      lockedQty:     Math.round(lockedQty * 100) / 100,
-      bindings,
-      containers,
-    }
-  })
+async function queryByProductKeyword(params) {
+  const { productGroups } = require('./inventory.product-lookup')
+  return inventorySnapshot(conn => productGroups(conn, params))
 }
 
 /**

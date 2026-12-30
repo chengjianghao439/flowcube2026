@@ -11,6 +11,20 @@ const rackBindingsPath = require.resolve('../backend/src/modules/racks/rack-bind
 const suggestionPath = require.resolve('../backend/src/modules/inbound-tasks/inbound-tasks.suggestion')
 const inventorySvcPath = require.resolve('../backend/src/modules/inventory/inventory.service')
 
+function readOnlyPool(stubPool) {
+  return {
+    async getConnection() {
+      return {
+        async query(sql, args) {
+          if (sql === 'SET TRANSACTION ISOLATION LEVEL REPEATABLE READ' || sql === 'START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY') return []
+          return stubPool.query(sql, args)
+        },
+        async commit() {}, async rollback() {}, release() {},
+      }
+    },
+  }
+}
+
 function withStubbedPool(stubPool, fn) {
   const prevEntry = require.cache[dbModulePath]
   require.cache[dbModulePath] = {
@@ -269,17 +283,7 @@ test('inbound-tasks.suggestion：商品绑定主货架/库位优先于同商品�
     },
   }
 
-  const snapshot = {
-    async getConnection() {
-      return {
-        async query(sql, args) {
-          if (sql === 'SET TRANSACTION ISOLATION LEVEL REPEATABLE READ' || sql === 'START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY') return []
-          return stubPool.query(sql, args)
-        },
-        async commit() {}, async rollback() {}, release() {},
-      }
-    },
-  }
+  const snapshot = readOnlyPool(stubPool)
   await withStubbedPool(snapshot, async () => {
     const { getPutawaySuggestion } = require('../backend/src/modules/inbound-tasks/inbound-tasks.suggestion')
     const res = await getPutawaySuggestion(88, 901, [1])
@@ -316,17 +320,21 @@ test('inventory.service.queryByProductKeyword：零库存商品仍返回绑定�
           },
         ]]
       }
+      if (s.includes('COUNT(*) AS container_count')) {
+        assert.match(s, /GROUP BY c\.product_id/)
+        return [[{ product_id: 6, container_count: 2, total_qty: '14.50', available_qty: '10.00', locked_qty: '4.50' }]]
+      }
       if (s.includes('FROM inventory_containers c JOIN inventory_warehouses w')) {
         return [[
           { id: 1, barcode: 'I000001', container_type: 1, product_id: 6, warehouse_id: 1, location_id: 202, remaining_qty: 10, initial_qty: 10, unit: '箱', locked_by_task_id: null, warehouse_name: '一仓', location_code: 'B01-01-0101', locked_task_no: null },
-          { id: 2, barcode: 'I000002', container_type: 1, product_id: 6, warehouse_id: 1, location_id: 203, remaining_qty: 4.5, initial_qty: 5, unit: '箱', locked_by_task_id: 99, warehouse_name: '一仓', location_code: 'B01-01-0102', locked_task_no: 'WT-0099' },
+          { id: 2, barcode: 'I000002', container_type: 1, product_id: 6, warehouse_id: 1, location_id: 203, remaining_qty: 4.5, initial_qty: 5, unit: '箱', locked_by_task_id: 99, is_locked: 1, warehouse_name: '一仓', location_code: 'B01-01-0102', locked_task_no: 'WT-0099' },
         ]]
       }
       throw new Error(`Unexpected SQL: ${s}`)
     },
   }
 
-  await withStubbedPool(stubPool, async () => {
+  await withStubbedPool(readOnlyPool(stubPool), async () => {
     const invSvc = require('../backend/src/modules/inventory/inventory.service')
     const groups = await invSvc.queryByProductKeyword({ keyword: 'SKU', scopeWarehouseIds: [1] })
     assert.equal(groups.length, 2)
@@ -345,6 +353,8 @@ test('inventory.service.queryByProductKeyword：零库存商品仍返回绑定�
     assert.equal(stocked.availableQty, 10)
     assert.equal(stocked.lockedQty, 4.5)
     assert.equal(stocked.containers.length, 2)
+    assert.equal(stocked.containers[1].locked, true)
+    assert.deepEqual(stocked.containerPage, { page: 1, pageSize: 100, total: 2 })
   })
 })
 

@@ -94,6 +94,7 @@ async function main() {
     ;[actor, reader, denied, scoped] = users
     const app = express(); app.use(express.json())
     for (const mod of Object.keys(tables)) app.use(`/api/${mod}`, require(`../backend/src/modules/${mod}/${mod}.routes`))
+    app.use('/api/inventory', require('../backend/src/modules/inventory/inventory.routes'))
     app.use('/api/export', require('../backend/src/modules/export/export.routes'))
     app.use(require('../backend/src/middleware/errorHandler'))
     server = await new Promise(resolve => { const s = app.listen(0, '127.0.0.1', () => resolve(s)) })
@@ -214,6 +215,20 @@ async function main() {
     const container=await insert('inventory_containers',{barcode:mark,product_id:product,warehouse_id:whA.id,location_id:locA.id,remaining_qty:1,status:1})
     await expect('locations','真实容器引用禁止删除',`/${locA.id}`,'DELETE',undefined,409)
     await expect('racks','真实库位绑定禁止删除',`/${rackA.id}`,'DELETE',undefined,400)
+    const lookup = '/query-by-product?'
+    const scope = 'warehouseId=' + whA.id
+    for (const query of ['productId=' + product + 'e0', 'keyword=' + mark + '&warehouseId=bad',
+      'keyword=' + mark + '&' + scope + '&' + scope, 'productId[]=' + product + '&keyword=' + mark,
+      'keyword=a&keyword=b', 'keyword=x&productId=' + product, 'productId=' + product + '&page=2.4',
+      'productId=' + product + '&pageSize=0', 'productId=' + product + '&page=1&page=2',
+      'keyword=' + mark + '&page=2', 'keyword=' + mark + '&pageSize=201',
+      'productId=' + product + '&pageSize=2&page=9007199254740991']) {
+      check('inventory', '找货拒绝无效筛选 ' + query, (await req('inventory', lookup + query)).status, 400)
+    }
+    const group = (await req('inventory', lookup + 'productId=' + product + '&page=1&pageSize=12&' + scope)).data
+    check('inventory', '指定商品只查当前仓的容器', [group?.containerPage, group?.totalQty, group?.containers?.[0]?.containerId],
+      [{ page: 1, pageSize: 12, total: 1 }, 1, container])
+    check('inventory', '无库存查看权限不能找货', (await req('inventory', lookup + 'keyword=' + mark, 'GET', undefined, reader)).status, 403)
     const inventoryHint=await expect('racks','商品实际在库提示','/scan-hint','POST',{warehouseId:whA.id,rackCode:rackBody.code,scanRaw:`P${product}`},200)
     check('racks','在库提示语义',inventoryHint?.kind,'binding')
     await pool.query('DELETE FROM inventory_containers WHERE id=?',[container])

@@ -126,6 +126,8 @@
 - 库位编码按迁移 248 的 `(code, active_unique_guard)` 全库判重。冲突不返回其他仓库资料。软删后可以使用原编码重建，新库位生成新条码。有库存条码引用时不得删库位或换仓。已有商品定向绑定时允许改名，库位换仓或调整所属货架前须在 PDA 解除相应的库位绑定。
 - 查货、扫码解析、绑定清单和上架推荐按绑定记录的仓库核实货架、可选库位。具体库位失效、异仓或改挂其他货架时排除该绑定，不能解释成整架绑定。同商品聚集推荐只使用与容器同仓且启用的库位。上架推荐只面向可上架任务和仍属任务仓的待上架箱码，调拨中和已调走的箱码不能继续推荐。
 - **上架推荐三层优先级（`inbound-tasks.suggestion.js`）**：`getPutawaySuggestion` 升级为「① 本仓商品绑定货架/库位（主位优先，细化库位直推、整架绑定展开该货架下启用库位且优先同品聚集→空库位）→ ② 同商品已有在库库位（`same_product`）→ ③ 本仓空库位（`empty_location`）」；哪怕商品当前零库存，首次入库或断货补货上架仍能精准指路，扫码偏离仍走既有「连扫两次确认 + `deviatedFromSuggestion` 留痕」软引导。
+- **PDA 找货数量与容器明细**。 `GET /api/inventory/query-by-product` 指定 `keyword` 或 `productId` 中的一种。按名称、货号、编码和条码搜索字面值，优先精确匹配。关键词最多返回 20 种，以 `hasMoreProducts` 提示缩小范围。每种商品先对可见仓内所有在库、余量为正、非历史兼容、未删除的容器按基本单位汇总。已锁定取任务锁非空的余量，可拣为未锁余量，不代表排除销售预占后的可承诺数量。无现货的商品仍能查到绑定。
+  - 商品资料、汇总、按库位排序的容器与绑定共用只读快照。明细按 `containerPage: { page, pageSize, total }` 翻页。关键词仅取第一页，各组分配的条码数相同，一次响应的明细合计不超过 200 条。后续指定 `productId` 与原组的实际页长查指定页，返回该商品的最新汇总和该页，不能用某页明细代算总量。可选仓库、编号、页码与页长只接受单值正整数，页长最多 200。回归见 `tests/helpers/productLookupTotals.js`、`tests/warehouse-masterdata.smoke.test.js`。
 - **按商品找货与货架反查（`inventory.service.js`）**：`queryByProductKeyword` 改为以 `product_items` 为主体检索（支持 `P…`/商品条码/编码/货号/名称，零库存商品亦可查到本仓绑定货架/库位），返回 `bindings`、`totalQty`、`availableQty`、`lockedQty` 与在库容器明细；新增 `GET /api/inventory/query-by-rack` 支持扫货架码（`H…`/`RCK…`/编码）查看已绑商品与该货架全部在库容器；`queryByBarcode` 同步附带 `productBindings`。
 
 ### 商品标签识别
