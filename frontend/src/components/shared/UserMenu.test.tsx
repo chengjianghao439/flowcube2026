@@ -10,6 +10,7 @@ import UserMenu from './UserMenu'
 import { DirtyGuardDialog } from './DirtyGuardDialog'
 import { useDirtyGuardStore } from '@/store/dirtyGuardStore'
 import { useAuthStore } from '@/store/authStore'
+import { getApiClientBaseURL, setApiClientBaseURL } from '@/api/clientBase'
 import { payloadClient } from '@/api/client'
 import * as authSession from '@/lib/authSession'
 import * as usersApi from '@/api/users'
@@ -125,7 +126,10 @@ test.each(['修改密码', '我的信息'])('从「%s」改密前保护其他标
   await submit()
   await act(async () => screen.getByRole('button', { name: '放弃本次修改' }).click())
   expect(put).toHaveBeenCalledTimes(1)
-  expect(put).toHaveBeenCalledWith('/auth/change-password', { oldPassword: 'a'.repeat(8), newPassword: 'b'.repeat(8) })
+  expect(put).toHaveBeenCalledWith('/auth/change-password', { oldPassword: 'a'.repeat(8), newPassword: 'b'.repeat(8) }, expect.objectContaining({
+    _authSessionGeneration: useAuthStore.getState().sessionGeneration, _apiBaseRevision: expect.any(Number),
+    _operatorAccessRevision: expect.any(Number), _erpApiFallbackTried: true, automaticReplay: false,
+  }))
   await act(async () => vi.advanceTimersByTimeAsync(1200))
   expect(logout).toHaveBeenCalledTimes(1)
   expect(useDirtyGuardStore.getState().bypassNextBlock).toBe(false)
@@ -265,7 +269,10 @@ test('打开个人资料弹窗可编辑姓名与联系方式并保存同步本�
       email: 'zs@example.com',
       jobTitle: '高级经理',
       bio: '负责华南客户',
-    })
+    }, expect.objectContaining({
+      _authSessionGeneration: useAuthStore.getState().sessionGeneration, _apiBaseRevision: expect.any(Number),
+      _operatorAccessRevision: expect.any(Number), _erpApiFallbackTried: true,
+    }))
     expect(useAuthStore.getState().user?.realName).toBe('张三丰')
   } finally {
     detailSpy.mockRestore()
@@ -438,4 +445,132 @@ test('断网重查期间不沿用之前的不限仓', async () => {
     })
   }
   expect(dialog.textContent).toContain('展厅仓')
+})
+
+async function editProfileDraft() {
+  loginPersonal()
+  vi.spyOn(usersApi, 'getMyWarehouseScopeApi').mockResolvedValue(sampleWarehouses)
+  const dialog = await openPersonal()
+  await act(async () => within(dialog).getByRole('button', { name: '编辑资料' }).click())
+  const input = within(dialog).getByLabelText(/岗位 \/ 职务/)
+  await act(async () => userEvent.setup().type(input, '新岗位'))
+  return dialog
+}
+
+test.each(['再次登录', '切换账号', '权限变更', '服务器切换'])('个人资料草稿不跨越%s', async reason => {
+  const origin = getApiClientBaseURL()
+  try {
+    const dialog = await editProfileDraft()
+    expect(dialog.textContent).toContain('未保存')
+    await act(async () => {
+      const auth = useAuthStore.getState()
+      if (reason === '服务器切换') {
+        setApiClientBaseURL('/another/api')
+        setApiClientBaseURL(origin)
+      } else if (reason === '权限变更') {
+        auth.updateUser({ permissions: ['inventory.view'] })
+        auth.updateUser({ permissions: undefined })
+      } else {
+        auth.login('next-synthetic-session', null, reason === '切换账号' ? { ...personal, id: 81 } : personal)
+      }
+    })
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(screen.queryByDisplayValue('新岗位')).toBeNull()
+  } finally {
+    act(() => setApiClientBaseURL(origin))
+  }
+})
+
+test('旧会话迟到的保存回执不修改当前账号资料和缓存', async () => {
+  let complete!: (value: usersApi.MyInfo) => void
+  vi.spyOn(usersApi, 'updateMyProfileApi').mockImplementation(() => new Promise(resolve => { complete = resolve }))
+  const dialog = await editProfileDraft()
+  await act(async () => within(dialog).getByRole('button', { name: '保存修改' }).click())
+  const next = { ...personal, realName: '新账号', id: 81 }
+  await act(async () => useAuthStore.getState().login('synthetic-next', null, next))
+  await act(async () => complete({ ...personal, realName: '上一账号的名字', jobTitle: '新岗位' }))
+  expect(useAuthStore.getState().user?.realName).toBe('新账号')
+  expect(queryClient.getQueriesData({ queryKey: ['my-info'] }).some(([, data]) =>
+    (data as usersApi.MyInfo | undefined)?.realName === '上一账号的名字')).toBe(false)
+})
+
+test.each([
+  null, { ...personal, id: 90 }, { ...personal, phone: undefined }, { ...personal, isActive: false },
+])('没有读到完整的当前本人资料时，不得以默认空字段转入编辑 %#', async data => {
+  loginPersonal()
+  vi.spyOn(usersApi, 'getMyInfoApi').mockResolvedValue(data as usersApi.MyInfo | null)
+  vi.spyOn(usersApi, 'getMyWarehouseScopeApi').mockResolvedValue(sampleWarehouses)
+  const dialog = await openPersonal()
+  expect(dialog.textContent).toContain('个人资料加载失败')
+  expect((within(dialog).getByRole('button', { name: '编辑资料' }) as HTMLButtonElement).disabled).toBe(true)
+  expect(dialog.textContent).toContain('展厅仓')
+})
+
+test('断网时不排队保存旧资料，重连不会自动提交', async () => {
+  const save = vi.spyOn(usersApi, 'updateMyProfileApi').mockResolvedValue({ ...personal, jobTitle: '新岗位' })
+  const dialog = await editProfileDraft()
+  try {
+    await act(async () => {
+      onlineManager.setOnline(false)
+      within(dialog).getByRole('button', { name: '保存修改' }).click()
+    })
+  } finally {
+    await act(async () => {
+      onlineManager.setOnline(true)
+      await new Promise(resolve => setTimeout(resolve, 20))
+    })
+  }
+  expect(save).not.toHaveBeenCalled()
+  expect(dialog.textContent).toContain('未保存')
+})
+
+test.each(['重查时资料变化', '保存回执不一致'])('编辑期间%s，保留输入并停止覆盖', async reason => {
+  const saved = { ...personal, phone: '12345' }
+  const save = vi.spyOn(usersApi, 'updateMyProfileApi').mockResolvedValue(saved)
+  const dialog = await editProfileDraft()
+  if (reason === '重查时资料变化') {
+    vi.mocked(usersApi.getMyInfoApi).mockResolvedValue(saved)
+    await act(async () => { await queryClient.invalidateQueries({ queryKey: ['my-info'] }) })
+  } else {
+    await act(async () => within(dialog).getByRole('button', { name: '保存修改' }).click())
+  }
+  await act(async () => new Promise(resolve => setTimeout(resolve, 20)))
+  expect(dialog.textContent).toContain('已保留输入')
+  expect(within(dialog).getByDisplayValue('新岗位')).toBeTruthy()
+  expect((within(dialog).getByRole('button', { name: '保存修改' }) as HTMLButtonElement).disabled).toBe(true)
+  expect(save).toHaveBeenCalledTimes(reason === '重查时资料变化' ? 0 : 1)
+})
+
+test('资料保存完整匹配才结束编辑，回执不带入角色或权限', async () => {
+  const saved = { ...personal, permissions: ['user.update'], jobTitle: '新岗位' }
+  vi.spyOn(usersApi, 'updateMyProfileApi').mockResolvedValue(saved)
+  const dialog = await editProfileDraft()
+  await act(async () => within(dialog).getByRole('button', { name: '保存修改' }).click())
+  await act(async () => new Promise(resolve => setTimeout(resolve, 20)))
+  expect(dialog.textContent).not.toContain('未保存')
+  expect(within(dialog).getByRole('button', { name: '编辑资料' })).toBeTruthy()
+  expect(dialog.textContent).toContain('新岗位')
+  expect(useAuthStore.getState().user?.permissions).toBeUndefined()
+})
+
+test('个人资料只展示一次身份、部门与岗位，保留完整账号信息和仓库授权', async () => {
+  loginPersonal()
+  vi.mocked(usersApi.getMyInfoApi).mockResolvedValue({
+    ...personal, jobTitle: '收货班长', departmentName: '物流组', createdAt: '2026-06-01',
+  })
+  vi.spyOn(usersApi, 'getMyWarehouseScopeApi').mockResolvedValue(sampleWarehouses)
+  const dialog = await openPersonal()
+  for (const value of ['演示员', 'sample', '库管', '物流组', '收货班长', '2026-06-01', '展厅仓']) {
+    expect(dialog.textContent!.split(value)).toHaveLength(2)
+  }
+})
+
+test('资料尚未读全时，不将缺失字段标为未填写', async () => {
+  loginPersonal()
+  vi.mocked(usersApi.getMyInfoApi).mockResolvedValue(null)
+  vi.spyOn(usersApi, 'getMyWarehouseScopeApi').mockResolvedValue(sampleWarehouses)
+  const dialog = await openPersonal()
+  expect(dialog.textContent).toContain('个人资料加载失败')
+  expect(dialog.textContent).not.toContain('未填写')
+  expect(dialog.textContent).toContain('五金一仓')
 })

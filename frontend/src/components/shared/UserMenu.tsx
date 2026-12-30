@@ -1,13 +1,11 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react'
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { useMutation, useQuery } from '@tanstack/react-query'
 import { useLocation, useNavigate } from 'react-router-dom'
 import {
   LogOut,
   KeyRound,
   UserCircle2,
-  Building2,
   Warehouse,
-  ShieldCheck,
   ChevronDown,
   Loader2,
   Sun,
@@ -18,10 +16,10 @@ import {
   Phone,
   Mail,
   Briefcase,
-  Calendar,
   Package,
 } from 'lucide-react'
-import { useOperatorReadScope } from '@/hooks/useOperatorReadScope'
+import { useOperatorReadScope, type OperatorReadScope } from '@/hooks/useOperatorReadScope'
+import { assertPersonalWrite, personalMutationOptions, sameProfile, usePersonalProfile } from '@/hooks/usePersonalProfile'
 import { useAuthStore } from '@/store/authStore'
 import { useDirtyGuardStore } from '@/store/dirtyGuardStore'
 import { useThemeStore, type ThemePreference } from '@/store/themeStore'
@@ -35,20 +33,13 @@ import { LimitedTextarea } from '@/components/shared/LimitedTextarea'
 import { QueryErrorState } from '@/components/shared/QueryErrorState'
 import { SoftStatusLabel } from '@/components/shared/StatusBadge'
 import { UserAvatar } from '@/components/shared/UserAvatar'
-import { clearUserAvatarCache } from '@/lib/userAvatarCache'
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { payloadClient as client } from '@/api/client'
 import { getAppUpdateLatestApi } from '@/api/appUpdate'
-import {
-  getMyInfoApi,
-  getMyWarehouseScopeApi,
-  updateMyProfileApi,
-  uploadMyAvatarApi,
-  removeMyAvatarApi,
-} from '@/api/users'
+import { getMyWarehouseScopeApi } from '@/api/users'
 import { CURRENT_ERP_WEB_VERSION } from '@/constants/appVersion'
 import { isRemoteNewer, normalizeVersion } from '@/lib/appVersionCompare'
 import { toast } from '@/lib/toast'
@@ -86,13 +77,17 @@ const EMPTY_DRAFT: ProfileDraft = {
 type DiscardAction = 'exit-edit' | 'close-dialog' | 'open-password'
 
 export default function UserMenu() {
-  const { user, updateUser } = useAuthStore()
+  const owner = useOperatorReadScope()
+  return <SessionUserMenu key={owner.key} owner={owner} />
+}
+
+function SessionUserMenu({ owner }: { owner: OperatorReadScope }) {
+  const user = useAuthStore(s => s.user)
   const addTab = useWorkspaceStore(s => s.addTab)
   const themePreference = useThemeStore(s => s.preference)
   const setThemePreference = useThemeStore(s => s.setPreference)
   const location = useLocation()
   const navigate = useNavigate()
-  const qc = useQueryClient()
   const fieldId = useId()
   const menuTrigger = useRef<HTMLButtonElement>(null)
   const avatarInputRef = useRef<HTMLInputElement>(null)
@@ -105,7 +100,8 @@ export default function UserMenu() {
   const [logoutOpen, setLogoutOpen] = useState(false)
   const [removeAvatarOpen, setRemoveAvatarOpen] = useState(false)
   const [discardAction, setDiscardAction] = useState<DiscardAction | null>(null)
-  const [profileEditing, setProfileEditing] = useState(false)
+  const [original, setOriginal] = useState<ProfileDraft | null>(null)
+  const profileEditing = original !== null
   const [draft, setDraft] = useState<ProfileDraft>(EMPTY_DRAFT)
 
   const [oldPwd, setOldPwd] = useState('')
@@ -115,35 +111,31 @@ export default function UserMenu() {
   useEffect(() => setMenuOpen(false), [location])
 
   const changePwd = useMutation({
+    ...personalMutationOptions,
     mutationFn: async () => {
-      const { sessionGeneration } = useAuthStore.getState()
-      await client.put('/auth/change-password', { oldPassword: oldPwd, newPassword: newPwd })
-      return sessionGeneration
+      assertPersonalWrite(owner)
+      await client.put('/auth/change-password', { oldPassword: oldPwd, newPassword: newPwd }, {
+        ...owner.config, automaticReplay: false, skipGlobalError: true,
+      })
     },
-    onSuccess: sessionGeneration => {
-      if (useAuthStore.getState().sessionGeneration !== sessionGeneration) return
+    onError: (error: Error) => {
+      if (owner.isCurrent()) toast.error(error.message || '修改密码失败，请重新核对。')
+    },
+    onSuccess: () => {
+      if (!owner.isCurrent()) return
       setPwdOpen(false); setOldPwd(''); setNewPwd(''); setConfirmPwd('')
       toast.success('密码修改成功，即将退出登录')
       setTimeout(() => {
-        if (useAuthStore.getState().sessionGeneration === sessionGeneration) performSessionLogout()
+        if (owner.isCurrent()) performSessionLogout()
       }, 1000)
     },
   })
 
-  // 自助资料只查登录者本人，不需要用户管理查看权限。
-  const owner = useOperatorReadScope()
   const myId = user?.id ?? 0
-  const {
-    data: myInfo,
-    isLoading: myInfoLoading,
-    isError: myInfoError,
-    error: myInfoErrObj,
-    refetch: refetchMyInfo,
-  } = useQuery({
-    queryKey: ['my-info', myId],
-    queryFn: getMyInfoApi,
-    enabled: infoOpen && myId > 0,
-  })
+  const { profile, ready: profileReady, saveProfile, uploadAvatar, removeAvatar } = usePersonalProfile(
+    owner, infoOpen, () => setOriginal(null), () => setRemoveAvatarOpen(false),
+  )
+  const { data: myInfo, isError: myInfoError, error: myInfoErrObj, refetch: refetchMyInfo } = profile
   const {
     data: myWarehouses,
     fetchStatus: whStatus,
@@ -219,96 +211,14 @@ export default function UserMenu() {
     bio: myInfo?.bio ?? '',
   }), [myInfo, user?.realName])
 
-  const profileDirty = useMemo(() => {
-    if (!profileEditing) return false
-    return (
-      draft.realName !== profileBaseline.realName
-      || draft.phone !== profileBaseline.phone
-      || draft.email !== profileBaseline.email
-      || draft.jobTitle !== profileBaseline.jobTitle
-      || draft.bio !== profileBaseline.bio
-    )
-  }, [profileEditing, draft, profileBaseline])
-
-  // 打开弹窗并拿到最新资料后同步本地状态与头像元信息
-  useEffect(() => {
-    if (!myInfo) return
-    if (!profileEditing) {
-      setDraft({
-        realName: myInfo.realName || '',
-        phone: myInfo.phone || '',
-        email: myInfo.email || '',
-        jobTitle: myInfo.jobTitle || '',
-        bio: myInfo.bio || '',
-      })
-    }
-    if (
-      user && (
-        user.hasAvatar !== myInfo.hasAvatar
-        || (user.avatarUpdatedAt ?? null) !== (myInfo.avatarUpdatedAt ?? null)
-        || user.realName !== myInfo.realName
-      )
-    ) {
-      updateUser({
-        realName: myInfo.realName,
-        hasAvatar: myInfo.hasAvatar,
-        avatarUpdatedAt: myInfo.avatarUpdatedAt,
-      })
-    }
-  }, [myInfo, profileEditing, updateUser, user])
-
-  const saveProfile = useMutation({
-    mutationFn: (payload: ProfileDraft) => updateMyProfileApi(payload),
-    onSuccess: (updated) => {
-      updateUser({
-        realName: updated.realName,
-        hasAvatar: updated.hasAvatar,
-        avatarUpdatedAt: updated.avatarUpdatedAt,
-      })
-      qc.setQueryData(['my-info', myId], updated)
-      void qc.invalidateQueries({ queryKey: ['user-options'] })
-      void qc.invalidateQueries({ queryKey: ['users'] })
-      setProfileEditing(false)
-      toast.success('个人资料已保存')
-    },
-    onError: (err: Error) => {
-      toast.error(err.message || '保存个人资料失败')
-    },
-  })
-
-  const uploadAvatar = useMutation({
-    mutationFn: (file: File) => uploadMyAvatarApi(file),
-    onSuccess: (res) => {
-      clearUserAvatarCache()
-      updateUser({ hasAvatar: res.hasAvatar, avatarUpdatedAt: res.avatarUpdatedAt })
-      void qc.invalidateQueries({ queryKey: ['my-info', myId] })
-      toast.success('头像已更新')
-    },
-    onError: (err: Error) => {
-      toast.error(err.message || '头像上传失败')
-    },
-  })
-
-  const removeAvatar = useMutation({
-    mutationFn: () => removeMyAvatarApi(),
-    onSuccess: () => {
-      setRemoveAvatarOpen(false)
-      clearUserAvatarCache()
-      updateUser({ hasAvatar: false, avatarUpdatedAt: null })
-      void qc.invalidateQueries({ queryKey: ['my-info', myId] })
-      toast.success('已恢复默认头像')
-    },
-    onError: (err: Error) => {
-      toast.error(err.message || '移除头像失败')
-    },
-  })
-
+  const profileDirty = profileEditing && !sameProfile(draft, original)
+  const conflict = profileEditing && (saveProfile.data?.matched === false || !sameProfile(original, profileBaseline))
   const profileBusy = saveProfile.isPending || uploadAvatar.isPending || removeAvatar.isPending
 
   const applyDiscardAction = (action: DiscardAction) => {
     setDiscardAction(null)
     setDraft(profileBaseline)
-    setProfileEditing(false)
+    setOriginal(null)
     if (action === 'close-dialog') {
       setInfoOpen(false)
     } else if (action === 'open-password') {
@@ -335,12 +245,15 @@ export default function UserMenu() {
   }
 
   const startProfileEdit = () => {
+    if (!profileReady) return
     setDraft(profileBaseline)
-    setProfileEditing(true)
+    saveProfile.reset()
+    setOriginal(profileBaseline)
   }
 
   const handleProfileSubmit = (e: React.FormEvent) => {
     e.preventDefault()
+    if (!profileEditing || !profileReady || profileBusy || conflict) return
     if (!draft.realName.trim()) {
       toast.warning('姓名不能为空')
       return
@@ -361,7 +274,7 @@ export default function UserMenu() {
   const handleAvatarFile = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0]
     e.target.value = ''
-    if (!file) return
+    if (!file || !profileReady || profileBusy) return
     if (!AVATAR_ACCEPT.includes(file.type)) {
       toast.error('头像仅支持 PNG / JPEG / WebP 格式')
       return
@@ -384,7 +297,7 @@ export default function UserMenu() {
       willNavigate: false,
       proceed: () => {
         // 原生确认可能延后返回，不能替新会话或新增的草稿确认。
-        if (useAuthStore.getState().sessionGeneration !== sessionGeneration
+        if (!owner.isCurrent() || useAuthStore.getState().sessionGeneration !== sessionGeneration
           || useDirtyGuardStore.getState().dirtyTabs !== dirtyTabs) return
         changePwd.mutate()
       },
@@ -412,7 +325,6 @@ export default function UserMenu() {
   const isDevMasked = identity.account === '—' && Boolean(user?.username)
   const hasAvatar = Boolean(myInfo ? myInfo.hasAvatar : user?.hasAvatar)
   const avatarVersion = myInfo ? myInfo.avatarUpdatedAt : (user?.avatarUpdatedAt ?? null)
-  const previewJobTitle = profileEditing ? draft.jobTitle.trim() : (myInfo?.jobTitle || '')
 
   return (
     <div className="relative">
@@ -492,22 +404,12 @@ export default function UserMenu() {
             </div>
           </DialogHeader>
           <div className="fc-form-dialog-body space-y-4">
-            {myInfoError && (
-              <QueryErrorState
-                error={myInfoErrObj}
-                onRetry={() => void refetchMyInfo()}
-                title="个人资料加载失败"
-                description="无法读取您的账号详情，请点击重试。"
-                compact
-              />
-            )}
-
             {/* 顶部头像与身份概览 */}
             <div className="flex flex-col gap-4 rounded-xl border border-border bg-muted/25 p-4 sm:flex-row sm:items-center">
               {!isDevMasked ? (
                 <button
                   type="button"
-                  disabled={profileBusy}
+                  disabled={!profileReady || profileBusy}
                   aria-label={hasAvatar ? '更换头像' : '上传头像'}
                   onClick={() => avatarInputRef.current?.click()}
                   className="group relative shrink-0 self-start rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background disabled:cursor-not-allowed sm:self-center"
@@ -522,9 +424,9 @@ export default function UserMenu() {
                   />
                   <span
                     aria-hidden="true"
-                    className="absolute inset-0 flex items-center justify-center rounded-full bg-foreground/45 text-background opacity-0 transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100 motion-reduce:transition-none"
+                    className="absolute -bottom-0.5 -right-0.5 flex size-6 items-center justify-center rounded-full border bg-card text-foreground shadow-sm transition-colors group-hover:bg-muted motion-reduce:transition-none"
                   >
-                    <Camera className="size-5" />
+                    <Camera className="size-3.5" />
                   </span>
                 </button>
               ) : (
@@ -542,17 +444,15 @@ export default function UserMenu() {
                   <p className="text-base font-semibold text-foreground break-words">
                     {profileEditing ? (draft.realName.trim() || profileIdentity.name) : profileIdentity.name}
                   </p>
-                  <SoftStatusLabel tone="active" label={profileIdentity.role} />
-                  {myInfo?.departmentName && (
-                    <Badge variant="outline" className="bg-card font-normal text-muted-foreground">
-                      {myInfo.departmentName}
-                    </Badge>
-                  )}
+                  <span title="角色（由管理员维护）">
+                    <SoftStatusLabel tone="active" label={profileIdentity.role} />
+                  </span>
                 </div>
-                <p className="text-xs text-muted-foreground">
-                  {profileIdentity.account === '—' ? '—' : `@${profileIdentity.account}`}
-                  {previewJobTitle ? ` · ${previewJobTitle}` : ''}
-                </p>
+                <div className="flex flex-wrap gap-x-4 gap-y-1 break-all text-xs text-muted-foreground">
+                  <span>登录账号 <span className="font-mono text-foreground">{profileIdentity.account}</span></span>
+                  {myInfo && <span>部门 <span className="text-foreground">{myInfo.departmentName || '—'}</span></span>}
+                  {myInfo?.createdAt && <span>创建于 <span className="tabular-nums">{formatDisplayDate(myInfo.createdAt)}</span></span>}
+                </div>
                 {!isDevMasked && (
                   <div className="flex flex-wrap items-center gap-2 pt-1.5">
                     <input
@@ -567,7 +467,7 @@ export default function UserMenu() {
                       variant="outline"
                       size="sm"
                       loading={uploadAvatar.isPending}
-                      disabled={profileBusy}
+                      disabled={!profileReady || profileBusy}
                       onClick={() => avatarInputRef.current?.click()}
                     >
                       {uploadAvatar.isPending ? '上传中…' : (hasAvatar ? '更换头像' : '上传头像')}
@@ -578,7 +478,7 @@ export default function UserMenu() {
                         variant="ghost"
                         size="sm"
                         loading={removeAvatar.isPending}
-                        disabled={profileBusy}
+                        disabled={!profileReady || profileBusy}
                         onClick={() => setRemoveAvatarOpen(true)}
                         className="text-muted-foreground hover:text-destructive-ink"
                       >
@@ -600,7 +500,7 @@ export default function UserMenu() {
                     type="button"
                     variant="outline"
                     size="sm"
-                    disabled={myInfoLoading || profileBusy}
+                    disabled={!profileReady || profileBusy}
                     onClick={startProfileEdit}
                   >
                     编辑资料
@@ -608,6 +508,26 @@ export default function UserMenu() {
                 )}
               </div>
 
+              {profile.fetchStatus === 'paused' && (
+                <p role="status" className="px-4 py-3 text-sm text-muted-foreground">等待网络恢复后重新读取个人资料。</p>
+              )}
+              {profile.fetchStatus === 'fetching' && !profileEditing && (
+                <p role="status" className="px-4 py-3 text-sm text-muted-foreground">正在读取个人资料…</p>
+              )}
+              {myInfoError && (
+                <QueryErrorState
+                  error={myInfoErrObj}
+                  onRetry={() => void refetchMyInfo()}
+                  title="个人资料加载失败"
+                  description="无法读取您的账号详情，请点击重试。"
+                  compact
+                />
+              )}
+              {conflict && (
+                <p role="alert" className="border-b border-warning/35 bg-warning/10 px-4 py-3 text-sm text-foreground">
+                  资料有变化，已保留输入。请复制需要保留的内容，取消编辑后核对最新资料。
+                </p>
+              )}
               {profileEditing ? (
                 <form id={`${fieldId}-profile-form`} onSubmit={handleProfileSubmit} className="space-y-4 p-4">
                   <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
@@ -667,12 +587,8 @@ export default function UserMenu() {
                     />
                   </div>
                 </form>
-              ) : (
+              ) : profileReady && (
                 <dl className="divide-y divide-border/60 text-sm">
-                  <div className="grid grid-cols-1 gap-1 px-4 py-2.5 sm:grid-cols-[110px_minmax(0,1fr)] sm:gap-4 [&_dd]:break-words">
-                    <dt className="text-muted-foreground">姓名</dt>
-                    <dd className="font-medium">{profileIdentity.name}</dd>
-                  </div>
                   <div className="grid grid-cols-1 gap-1 px-4 py-2.5 sm:grid-cols-[110px_minmax(0,1fr)] sm:gap-4 [&_dd]:break-words">
                     <dt className="text-muted-foreground">岗位 / 职务</dt>
                     <dd className="flex items-center gap-1.5">
@@ -691,7 +607,7 @@ export default function UserMenu() {
                     <dt className="text-muted-foreground">电子邮箱</dt>
                     <dd className="flex items-center gap-1.5">
                       <Mail aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
-                      <span>{myInfo?.email || <span className="text-muted-foreground">未填写</span>}</span>
+                      <span className="min-w-0 break-all">{myInfo?.email || <span className="text-muted-foreground">未填写</span>}</span>
                     </dd>
                   </div>
                   <div className="grid grid-cols-1 gap-1 px-4 py-2.5 sm:grid-cols-[110px_minmax(0,1fr)] sm:gap-4 [&_dd]:break-words">
@@ -702,42 +618,6 @@ export default function UserMenu() {
                   </div>
                 </dl>
               )}
-            </div>
-
-            {/* 账号与组织信息（只读） */}
-            <div className="rounded-xl border border-border bg-card">
-              <div className="border-b border-border bg-muted/30 px-4 py-2.5 text-xs font-semibold text-muted-foreground">
-                账号与组织信息（由管理员维护）
-              </div>
-              <dl className="divide-y divide-border/60 text-sm">
-                <div className="grid grid-cols-1 gap-1 px-4 py-2.5 sm:grid-cols-[110px_minmax(0,1fr)] sm:gap-4 [&_dd]:break-words">
-                  <dt className="text-muted-foreground">登录账号</dt>
-                  <dd className="font-medium font-mono">{profileIdentity.account}</dd>
-                </div>
-                <div className="grid grid-cols-1 gap-1 px-4 py-2.5 sm:grid-cols-[110px_minmax(0,1fr)] sm:gap-4 [&_dd]:break-words">
-                  <dt className="text-muted-foreground">角色</dt>
-                  <dd className="flex items-center gap-1.5">
-                    <ShieldCheck aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
-                    {profileIdentity.role}
-                  </dd>
-                </div>
-                <div className="grid grid-cols-1 gap-1 px-4 py-2.5 sm:grid-cols-[110px_minmax(0,1fr)] sm:gap-4 [&_dd]:break-words">
-                  <dt className="text-muted-foreground">部门</dt>
-                  <dd className="flex items-center gap-1.5">
-                    <Building2 aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
-                    {myInfo?.departmentName || '—'}
-                  </dd>
-                </div>
-                {myInfo?.createdAt && (
-                  <div className="grid grid-cols-1 gap-1 px-4 py-2.5 sm:grid-cols-[110px_minmax(0,1fr)] sm:gap-4 [&_dd]:break-words">
-                    <dt className="text-muted-foreground">创建时间</dt>
-                    <dd className="flex items-center gap-1.5 tabular-nums">
-                      <Calendar aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
-                      {formatDisplayDate(myInfo.createdAt)}
-                    </dd>
-                  </div>
-                )}
-              </dl>
             </div>
 
             {/* 我的仓库权限 */}
@@ -799,6 +679,7 @@ export default function UserMenu() {
                   <Button
                     type="submit"
                     form={`${fieldId}-profile-form`}
+                    disabled={!profileReady || profileBusy || conflict}
                     loading={saveProfile.isPending}
                   >
                     {saveProfile.isPending ? '保存中…' : '保存修改'}

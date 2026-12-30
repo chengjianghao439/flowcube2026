@@ -1,7 +1,8 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useState, useSyncExternalStore } from 'react'
+import { useOperatorReadScope } from '@/hooks/useOperatorReadScope'
 import { useAuthStore } from '@/store/authStore'
 import { visibleAccountIdentity } from '@/lib/visibleAccountIdentity'
-import { fetchSharedAvatarUrl, getCachedAvatarUrl } from '@/lib/userAvatarCache'
+import { fetchSharedAvatarUrl, getCachedAvatarUrl, getAvatarRevision, subscribeAvatarRevision } from '@/lib/userAvatarCache'
 import { cn } from '@/lib/utils'
 
 const SIZE_CLASSES = {
@@ -46,7 +47,8 @@ export function UserAvatar({
 }: UserAvatarProps) {
   const user = useAuthStore(s => s.user)
   const isAuthenticated = useAuthStore(s => s.isAuthenticated)
-  const sessionGeneration = useAuthStore(s => s.sessionGeneration)
+  const owner = useOperatorReadScope()
+  const revision = useSyncExternalStore(subscribeAvatarRevision, getAvatarRevision)
   const identity = visibleAccountIdentity(user ?? {})
   const isDevMasked = identity.account === '—' && Boolean(user?.username)
   const displayName = nameOverride?.trim() || identity.name || '当前用户'
@@ -56,31 +58,23 @@ export function UserAvatar({
   const hasAvatar = !isDevMasked && (hasAvatarOverride ?? Boolean(user?.hasAvatar))
   const version = avatarUpdatedAtOverride !== undefined ? avatarUpdatedAtOverride : (user?.avatarUpdatedAt ?? null)
   const cacheKey = isAuthenticated && userId > 0 && hasAvatar
-    ? `${sessionGeneration}:${userId}:${version ?? 'initial'}`
+    ? JSON.stringify([owner.key, revision, version])
     : ''
 
-  const [avatarUrl, setAvatarUrl] = useState<string | null>(() => getCachedAvatarUrl(cacheKey))
-  const [imgFailed, setImgFailed] = useState(false)
+  const [loaded, setLoaded] = useState(() => ({ key: cacheKey, url: getCachedAvatarUrl(cacheKey) }))
+  const [failedKey, setFailedKey] = useState('')
+  const avatarUrl = loaded.key === cacheKey ? loaded.url : getCachedAvatarUrl(cacheKey)
 
   useEffect(() => {
-    setImgFailed(false)
-    if (!cacheKey) {
-      setAvatarUrl(null)
-      return
-    }
-    const cached = getCachedAvatarUrl(cacheKey)
-    if (cached) {
-      setAvatarUrl(cached)
-      return
-    }
+    if (!cacheKey) return
     let cancelled = false
-    void fetchSharedAvatarUrl(cacheKey, version).then((url) => {
-      if (!cancelled) setAvatarUrl(url)
+    void fetchSharedAvatarUrl(cacheKey, version, owner.config).then((url) => {
+      if (!cancelled && owner.isCurrent()) setLoaded({ key: cacheKey, url })
     })
     return () => { cancelled = true }
-  }, [cacheKey, version])
+  }, [cacheKey, version, owner])
 
-  const showImg = Boolean(hasAvatar && avatarUrl && !imgFailed)
+  const showImg = Boolean(hasAvatar && avatarUrl && failedKey !== cacheKey)
 
   return (
     <span
@@ -97,7 +91,7 @@ export function UserAvatar({
           alt=""
           aria-hidden="true"
           className="h-full w-full object-cover"
-          onError={() => setImgFailed(true)}
+          onError={() => setFailedKey(cacheKey)}
         />
       ) : (
         <span aria-hidden="true">{initials}</span>

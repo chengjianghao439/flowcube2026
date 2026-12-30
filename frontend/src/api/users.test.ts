@@ -1,9 +1,14 @@
 import { expect, test, vi } from 'vitest'
 
 const get = vi.hoisted(() => vi.fn().mockResolvedValue({ list: [], pagination: { page: 1, pageSize: 20, total: 0 } }))
-vi.mock('./client', () => ({ default: { defaults: { baseURL: '/api' } }, payloadClient: { get } }))
+const writes = vi.hoisted(() => ({ put: vi.fn(), post: vi.fn(), delete: vi.fn() }))
+const rawGet = vi.hoisted(() => vi.fn())
+vi.mock('./client', () => ({ default: { get: rawGet, defaults: { baseURL: '/api' } }, payloadClient: { get, ...writes } }))
 
-import { getUsersApi, getUserOptionsApi, getMyWarehouseScopeApi } from './users'
+import {
+  getUsersApi, getUserOptionsApi, getMyWarehouseScopeApi,
+  getMyInfoApi, updateMyProfileApi, uploadMyAvatarApi, removeMyAvatarApi, getMyAvatarBlobApi,
+} from './users'
 
 test('front-end user queries always request hidden development accounts', async () => {
   await getUsersApi({ page: 1, pageSize: 20 })
@@ -54,4 +59,26 @@ test.each([
 ])('个人资料遇到空值、旧格式、其他账号或矛盾状态时不得推断为不限仓 %#', async ({ value }) => {
   get.mockResolvedValueOnce(value)
   await expect(getMyWarehouseScopeApi(12)).rejects.toThrow(/仓库/)
+})
+
+test('个人资料和头像的读取、修改都绑定同一会话与服务器，写入不自动重放', async () => {
+  const config = { baseURL: '/first', _apiBaseRevision: 3, _operatorAccessRevision: 4, _authSessionGeneration: 2 }
+  const write = { ...config, automaticReplay: false, skipGlobalError: true }
+  const signal = new AbortController().signal
+  const avatar = new Blob(['demo'], { type: 'image/png' })
+  rawGet.mockResolvedValueOnce({ data: avatar })
+  expect(await getMyAvatarBlobApi('time', signal, config)).toBe(avatar)
+  expect(rawGet).toHaveBeenLastCalledWith('/users/me/avatar', {
+    ...config, signal, responseType: 'blob', params: { v: 'time' }, skipGlobalError: true,
+  })
+  await getMyInfoApi({ ...config, signal })
+  expect(get).toHaveBeenLastCalledWith('/users/me', { ...config, signal, skipGlobalError: true })
+  await updateMyProfileApi({ realName: '演示' }, config)
+  expect(writes.put).toHaveBeenLastCalledWith('/users/me', { realName: '演示' }, write)
+  await uploadMyAvatarApi(new File([avatar], 'demo.png'), config)
+  expect(writes.post).toHaveBeenLastCalledWith('/users/me/avatar', expect.any(FormData), {
+    ...write, headers: { 'Content-Type': 'multipart/form-data' },
+  })
+  await removeMyAvatarApi(config)
+  expect(writes.delete).toHaveBeenLastCalledWith('/users/me/avatar', write)
 })

@@ -1,4 +1,4 @@
-import { useSyncExternalStore } from 'react'
+import { useMemo, useSyncExternalStore } from 'react'
 import { getApiClientBaseRevision, getApiClientBaseURL, subscribeApiClientBaseURL } from '@/api/clientBase'
 import { getOperatorAccessRevision } from '@/lib/operatorAccess'
 import { useAuthStore } from '@/store/authStore'
@@ -19,17 +19,19 @@ export function useOperatorReadScope() {
   const key = useSyncExternalStore(subscribe, scopeKey)
   const generation = useAuthStore.getState().sessionGeneration
   const server = getApiClientBaseURL()
-  return {
+  const accessRevision = getOperatorAccessRevision()
+  const baseRevision = getApiClientBaseRevision()
+  return useMemo(() => ({
     key, server, generation,
     config: {
       baseURL: server,
       _authSessionGeneration: generation,
-      _operatorAccessRevision: getOperatorAccessRevision(),
-      _apiBaseRevision: getApiClientBaseRevision(),
+      _operatorAccessRevision: accessRevision,
+      _apiBaseRevision: baseRevision,
       _erpApiFallbackTried: true,
     },
     isCurrent: () => key === scopeKey() && server === getApiClientBaseURL(),
-  }
+  }), [key, server, generation, accessRevision, baseRevision])
 }
 
 export type OperatorReadScope = ReturnType<typeof useOperatorReadScope>
