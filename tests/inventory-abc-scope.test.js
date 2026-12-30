@@ -69,7 +69,12 @@ function services({ inventorySource = null, sourceDocument = null } = {}) {
   }
   const conn = { query, async beginTransaction() {}, async rollback() {}, async commit() {}, release() {} }
   const pool = { query, getConnection: async () => conn }, scopes = warehouseScope(pool)
+  const lookup = load('backend/src/modules/inventory/inventory.product-lookup.js', {
+    '../../utils/warehouseScope': scopes,
+    '../racks/rack-bindings.service': { async loadProductBindingsMap() { throw new Error('未授权不能读取货架') } },
+  })
   const inventory = load('backend/src/modules/inventory/inventory.service.js', {
+    './inventory.product-lookup': lookup,
     '../../config/db': { pool }, '../../utils/warehouseScope': scopes,
     './manual-stock-request': {}, '../../engine/inventoryEngine': { MOVE_TYPE_LABEL: {} }, '../../engine/containerEngine': {},
     '../../utils/operationRequest': {}, '../../utils/expectedStock': {},
@@ -79,6 +84,8 @@ function services({ inventorySource = null, sourceDocument = null } = {}) {
 }
 for (const [method, invoke] of [
   ['containers', s => s.inventory.getContainers({ productId: 37, warehouseId: 9, scopeWarehouseIds: [8] })],
+  ['barcode-product', s => s.inventory.queryByProduct({ productId: 37, warehouseId: 9, scopeWarehouseIds: [8] })],
+  ['keyword-product', s => s.inventory.queryByProductKeyword({ keyword: '样件', warehouseId: 9, scopeWarehouseIds: [8] })],
   ['consistency', s => s.inventory.checkStockConsistency({ warehouseId: 9, scopeWarehouseIds: [8] })],
   ['policy-save', s => s.inventory.saveStockPolicies([{ productId: 37, warehouseId: 9, safetyStock: 1 }], [8])],
   ['ABC-basis', s => s.cycle.getAbcBasis({ warehouseId: 9, scopeWarehouseIds: [8] })],

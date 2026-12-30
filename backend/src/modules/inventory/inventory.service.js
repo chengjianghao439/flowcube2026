@@ -503,8 +503,12 @@ async function readOverview(conn, { page: currentPage, pageSize: ps, offset }, {
 
 // ─── 容器列表（只读，仅返回 ACTIVE 容器）────────────────────────────────────
 
-async function getContainers({ productId, warehouseId, includeLegacy = false, scopeWarehouseIds = null }) {
-  if (warehouseId) assertInScope(scopeWarehouseIds, warehouseId, '库存容器')
+async function getContainers(params) {
+  if (params.warehouseId != null) assertInScope(params.scopeWarehouseIds, params.warehouseId, '库存容器')
+  return inventorySnapshot(conn => readContainers(conn, params))
+}
+
+async function readContainers(conn, { productId, warehouseId, includeLegacy = false, scopeWarehouseIds = null }) {
   const scope = scopeFilter(scopeWarehouseIds, 'c.warehouse_id')
   const conditions = [
     'c.product_id = ?',
@@ -522,7 +526,7 @@ async function getContainers({ productId, warehouseId, includeLegacy = false, sc
     params.push(warehouseId)
   }
 
-  const [rows] = await pool.query(
+  const [rows] = await conn.query(
     `SELECT
        c.id, c.barcode,
        c.container_type, c.initial_qty, c.remaining_qty,
@@ -541,7 +545,7 @@ async function getContainers({ productId, warehouseId, includeLegacy = false, sc
     [...params, ...scope.params],
   )
 
-  const visible = await filterContainerInboundSources(pool, scopeWarehouseIds, rows)
+  const visible = await filterContainerInboundSources(conn, scopeWarehouseIds, rows)
   return visible.map(r => ({
     id:           r.id,
     barcode:      r.barcode,
@@ -1004,12 +1008,14 @@ async function resyncStock({ scopeWarehouseIds = null } = {}) {
   return require('./inventory.resync').resyncDimensions(pool, drifted, scopeWarehouseIds)
 }
 
-async function getContainerByBarcode(barcode, scopeWarehouseIds = null) {
-  const [[raw]] = await pool.query(
+async function barcodeRows(conn, bc, scopeWarehouseIds) {
+  const scope = scopeFilter(scopeWarehouseIds, 'c.warehouse_id')
+  const [rows] = await conn.query(
     `SELECT c.id, c.barcode, c.container_type, c.product_id, c.warehouse_id, loc.id AS location_id,
             c.remaining_qty, c.initial_qty, c.unit, c.status, c.inbound_task_id, c.transfer_order_id,
+            c.remark,
             c.source_type, c.source_ref_id, c.source_ref_type, c.source_ref_no, c.is_legacy,
-            c.locked_by_task_id, p.allow_decimal_qty,
+            c.locked_by_task_id IS NOT NULL AS is_locked, lt.id AS locked_by_task_id, p.allow_decimal_qty,
             p.code AS product_code, p.name AS product_name, p.barcode AS product_barcode, p.article_number, p.spec, p.color,
             w.name AS warehouse_name,
             loc.code AS location_code,
@@ -1018,14 +1024,30 @@ async function getContainerByBarcode(barcode, scopeWarehouseIds = null) {
      LEFT JOIN product_items p ON p.id = c.product_id
      LEFT JOIN inventory_warehouses w ON w.id = c.warehouse_id
      LEFT JOIN warehouse_locations loc ON loc.id = c.location_id AND loc.warehouse_id = c.warehouse_id AND loc.deleted_at IS NULL
-     LEFT JOIN warehouse_tasks lt ON lt.id = c.locked_by_task_id
+     LEFT JOIN warehouse_tasks lt ON lt.id = c.locked_by_task_id AND lt.warehouse_id = c.warehouse_id
      WHERE c.barcode = ? AND c.deleted_at IS NULL
-       AND (c.status IN (1, 4) OR (c.status = 2 AND (c.container_type = 2 OR c.barcode LIKE 'B%')))`,
-    [barcode],
+       AND (c.status IN (1, 4) OR (c.status = 2 AND (c.container_type = 2 OR c.barcode LIKE 'B%')))
+       ${scope.sql}
+     LIMIT 10`,
+    [bc, ...scope.params],
   )
+  return rows
+}
+
+async function getContainerByBarcode(barcode, scopeWarehouseIds = null) {
+  return inventorySnapshot(conn => readOperationBarcode(conn, barcode, scopeWarehouseIds))
+}
+
+async function readOperationBarcode(conn, barcode, scopeWarehouseIds) {
+  // 作业入口保留条码存在但无权访问时的 403，随后才检查锁和来源。
+  const [raw] = await barcodeRows(conn, barcode, null)
   if (!raw) throw new AppError('该条码无法识别（已拆箱、已出库或已作废），请核对并扫描最新有效条码', 404, 'BARCODE_UNRECOGNIZED')
   assertInScope(scopeWarehouseIds, raw.warehouse_id, '库存条码')
-  const [row] = await filterContainerInboundSources(pool, scopeWarehouseIds, [raw])
+  // 作业端旧版本依赖任务编号拦截。锁的归属不明时不能返回一个看似未锁的容器。
+  if (Number(raw.is_locked) && raw.locked_by_task_id == null) {
+    throw new AppError('该条码仍被锁定，请先核对所属仓库和作业任务', 409, 'CONTAINER_LOCKED')
+  }
+  const [row] = await filterContainerInboundSources(conn, scopeWarehouseIds, [raw])
   return {
     containerId:   row.id,
     barcode:       row.barcode,
@@ -1061,38 +1083,21 @@ async function getContainerByBarcode(barcode, scopeWarehouseIds = null) {
 
 /**
  * PDA 只读库存查询（按条码）：命中容器则返回容器详情（含商品/仓库/库位/剩余量）。
- * 仅查 ACTIVE(1) 与待上架(4) 容器；按 scopeFilter 做仓库数据权限过滤，未命中抛 404。
+ * 查 ACTIVE(1)、待上架(4) 与用空(2)的散件盒；按 scopeFilter 做仓库数据权限过滤，未命中抛 404。
  * 只读接口，不产生任何库存副作用。
  */
 async function queryByBarcode(barcode, { scopeWarehouseIds = null } = {}) {
   const bc = String(barcode || '').trim()
   if (!bc) throw new AppError('条码不能为空', 400)
-  const scope = scopeFilter(scopeWarehouseIds, 'c.warehouse_id')
-  const [rows] = await pool.query(
-    `SELECT c.id, c.barcode, c.container_type, c.product_id, c.warehouse_id, loc.id AS location_id,
-            c.remaining_qty, c.initial_qty, c.unit, c.status, c.inbound_task_id, c.transfer_order_id,
-            c.remark,
-            c.source_type, c.source_ref_id, c.source_ref_type, c.source_ref_no, c.is_legacy,
-            c.locked_by_task_id,
-            p.code AS product_code, p.name AS product_name, p.barcode AS product_barcode, p.article_number, p.spec, p.color,
-            w.name AS warehouse_name,
-            loc.code AS location_code,
-            lt.task_no AS locked_task_no
-     FROM inventory_containers c
-     LEFT JOIN product_items p ON p.id = c.product_id
-     LEFT JOIN inventory_warehouses w ON w.id = c.warehouse_id
-     LEFT JOIN warehouse_locations loc ON loc.id = c.location_id AND loc.warehouse_id = c.warehouse_id AND loc.deleted_at IS NULL
-     LEFT JOIN warehouse_tasks lt ON lt.id = c.locked_by_task_id
-     WHERE c.barcode = ? AND c.deleted_at IS NULL
-       AND (c.status IN (1, 4) OR (c.status = 2 AND (c.container_type = 2 OR c.barcode LIKE 'B%')))
-       ${scope.sql}
-     LIMIT 10`,
-    [bc, ...scope.params],
-  )
+  return inventorySnapshot(conn => readBarcodeLookup(conn, bc, scopeWarehouseIds))
+}
+
+async function readBarcodeLookup(conn, bc, scopeWarehouseIds) {
+  const rows = await barcodeRows(conn, bc, scopeWarehouseIds)
   if (!rows.length) throw new AppError('该条码无法识别（已拆箱、已出库或已作废），请核对并扫描最新有效条码', 404, 'INVENTORY_BARCODE_NOT_FOUND')
   const { loadProductBindingsMap } = require('../racks/rack-bindings.service')
-  const bindingsMap = await loadProductBindingsMap(pool, rows.map(r => r.product_id), scopeWarehouseIds)
-  const visible = await filterContainerInboundSources(pool, scopeWarehouseIds, rows)
+  const bindingsMap = await loadProductBindingsMap(conn, rows.map(r => r.product_id), scopeWarehouseIds)
+  const visible = await filterContainerInboundSources(conn, scopeWarehouseIds, rows)
   return visible.map(r => {
     const productBindings = (bindingsMap.get(Number(r.product_id)) || [])
       .filter(b => Number(b.warehouseId) === Number(r.warehouse_id))
@@ -1121,6 +1126,7 @@ async function queryByBarcode(barcode, { scopeWarehouseIds = null } = {}) {
       containerStatus: Number(r.status) === 4 ? 'waiting_putaway' : Number(r.status) === 2 ? 'empty' : 'stored',
       inTransit:     Number(r.status) === 4 && r.transfer_order_id != null,
       individual:    Number(r.container_type) === 1 && Number(r.initial_qty) === 1,
+      locked:         !!Number(r.is_locked),
       lockedByTaskId: r.locked_by_task_id != null ? Number(r.locked_by_task_id) : null,
       lockedByTaskNo: r.locked_task_no || null,
       isLegacy:      !!Number(r.is_legacy),
@@ -1154,9 +1160,14 @@ async function queryByLocation(code, options = {}) {
 }
 
 // 商品详情与关键词找货复用相同的容器范围、锁定量与分页口径。
-async function queryByProduct(params) {
+async function scopedProductGroups(params) {
+  assertInScope(params.scopeWarehouseIds, params.warehouseId, '库存')
   const { productGroups } = require('./inventory.product-lookup')
-  const [group] = await inventorySnapshot(conn => productGroups(conn, params))
+  return inventorySnapshot(conn => productGroups(conn, params))
+}
+
+async function queryByProduct(params) {
+  const [group] = await scopedProductGroups(params)
   return group ?? []
 }
 
@@ -1190,8 +1201,7 @@ async function queryByRack(code, options = {}) {
  * 复用 scopeFilter 过滤仓库数据权限；不提供任何写操作。
  */
 async function queryByProductKeyword(params) {
-  const { productGroups } = require('./inventory.product-lookup')
-  return inventorySnapshot(conn => productGroups(conn, params))
+  return scopedProductGroups(params)
 }
 
 /**

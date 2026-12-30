@@ -73,7 +73,18 @@ test('barcode details enforce warehouse scope in service and controller', async 
   const scope = load('utils/warehouseScope.js', { '../config/db': { pool: {} } })
   const row = { id: 1, warehouse_id: 9, initial_qty: 2, remaining_qty: 2, barcode: 'I000001' }
   const svc = load('modules/inventory/inventory.service.js', {
-    '../../config/db': { pool: { query: async () => [[row]] } },
+    '../../config/db': { pool: {
+      async getConnection() {
+        return {
+          async query(sql) {
+            if (sql === 'SET TRANSACTION ISOLATION LEVEL REPEATABLE READ' || sql === 'START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY') return []
+            assert.match(sql, /FROM inventory_containers c/)
+            return [[row]]
+          },
+          async commit() {}, async rollback() {}, release() {},
+        }
+      },
+    } },
     '../../utils/warehouseScope': scope,
     '../../engine/inventoryEngine': {}, '../../engine/containerEngine': {},
     '../../utils/expectedStock': {}, '../../utils/operationRequest': {}, './manual-stock-request': {},

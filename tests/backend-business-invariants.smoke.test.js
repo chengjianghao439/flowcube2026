@@ -110,6 +110,10 @@ test('上架和查货统一核对货架定位、容器现仓及读快照', { tim
   await require('./helpers/rackBindingScope').verifyRackBindingScope(t, pool)
 })
 
+test('库存条码可见来源和锁定作业与容器使用同一仓库范围和快照', { timeout: 30000 }, async t => {
+  await require('./helpers/inventoryBarcodeSnapshot')(t, pool)
+})
+
 test('货架和库位查货完整汇总，按单位区分，按箱翻页', { timeout: 30000 }, async t => {
   await require('./helpers/placeLookupTotals')(t, pool)
 })
