@@ -3,7 +3,7 @@ const exportService = require('./export.service')
 const salePackingListService = require('../sale/sale.packing-list')
 const { PERMISSIONS } = require('../../constants/permissions')
 const { getOperatorFromRequest } = require('../../utils/operator')
-const { masterScope, rackFilters, locationFilters } = require('../../utils/warehouseMasterParams')
+const { masterScope, rackFilters, locationListQuery } = require('../../utils/warehouseMasterParams')
 
 async function sendExport(res, payload) {
   await exportXlsx(res, payload.filename, payload.sheetName, payload.columns, payload.rows)
@@ -161,7 +161,7 @@ async function exportPlasticBoxes(req, res, next) {
   try { await sendExport(res, await exportService.getPlasticBoxesExportPayload({ ...req.query, scopeWarehouseIds: req.user.warehouseIds })) } catch (e) { next(e) }
 }
 async function exportLocations(req, res, next) {
-  try { await sendExport(res, await exportService.getLocationsExportPayload({ ...locationFilters(req.query), scopeWarehouseIds: masterScope(req) })) } catch (e) { next(e) }
+  try { await sendExport(res, await exportService.getLocationsExportPayload(locationListQuery(req))) } catch (e) { next(e) }
 }
 async function exportRacks(req, res, next) {
   try { await sendExport(res, await exportService.getRacksExportPayload({ ...rackFilters(req.query), scopeWarehouseIds: masterScope(req) })) } catch (e) { next(e) }

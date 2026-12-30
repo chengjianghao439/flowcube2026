@@ -1,14 +1,13 @@
 const locationsService = require('./locations.service')
 const { successResponse } = require('../../utils/response')
-const { masterScope, queryId, locationFilters, locationBody } = require('../../utils/warehouseMasterParams')
+const { masterScope, queryId, locationListQuery, locationBody } = require('../../utils/warehouseMasterParams')
 const { listPagination } = require('../../utils/pagination')
 
 async function list(req, res, next) {
   try {
     const result = await locationsService.findAll({
       ...listPagination(req.query),
-      ...locationFilters(req.query),
-      scopeWarehouseIds: masterScope(req),
+      ...locationListQuery(req),
     })
     return successResponse(res, result, '查询成功')
   } catch (err) { next(err) }

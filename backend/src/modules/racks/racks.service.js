@@ -1,5 +1,6 @@
 const { pool } = require('../../config/db')
 const { withTransaction } = require('../../utils/tx')
+const { withReadSnapshot } = require('../../utils/readSnapshot')
 const { forRack } = require('./areas')
 const { findProductForScan } = require('../products/products.scan')
 const AppError = require('../../utils/AppError')
@@ -29,7 +30,11 @@ function makeRackBarcode(id) {
   return `H${String(id).padStart(6, '0')}`
 }
 
-async function findAll({ page = 1, pageSize = 20, keyword = '', warehouseId = null, zone = null, scopeWarehouseIds = null }) {
+function findAll(options, conn) {
+  return conn ? readPage(conn, options) : withReadSnapshot(pool, db => readPage(db, options))
+}
+
+async function readPage(db, { page = 1, pageSize = 20, keyword = '', warehouseId = null, zone = null, scopeWarehouseIds = null }) {
   // clamp：防止 pageSize=99999 全表拉取（此前手写 offset 无上限）
   const { page: currentPage, pageSize: ps, offset } = normalizePagination({ page, pageSize })
   const like = `%${keyword}%`
@@ -42,7 +47,7 @@ async function findAll({ page = 1, pageSize = 20, keyword = '', warehouseId = nu
   const where = conds.join(' AND ') + scope.sql
   const whereParams = [...params, ...scope.params]
 
-  const [rows] = await pool.query(
+  const [rows] = await db.query(
     `SELECT r.*, w.name AS warehouse_name
      FROM warehouse_racks r
      LEFT JOIN inventory_warehouses w ON w.id = r.warehouse_id
@@ -50,7 +55,7 @@ async function findAll({ page = 1, pageSize = 20, keyword = '', warehouseId = nu
      ORDER BY r.warehouse_id ASC, r.zone ASC, r.code ASC, r.id ASC LIMIT ? OFFSET ?`,
     [...whereParams, ps, offset],
   )
-  const [[{ total }]] = await pool.query(
+  const [[{ total }]] = await db.query(
     `SELECT COUNT(*) AS total FROM warehouse_racks r WHERE ${where}`,
     whereParams,
   )

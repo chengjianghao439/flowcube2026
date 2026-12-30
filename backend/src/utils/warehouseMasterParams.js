@@ -48,6 +48,19 @@ function locationFilters(query) {
   return { ...rackFilters(query), status }
 }
 
+function locationListQuery(req) {
+  const query = req.query
+  const count = queryText(query, 'includeContainerCount', '在库条码统计')
+  if (count && count !== '1' && count !== '0') throw new AppError('在库条码统计参数无效', 400, 'INVALID_FILTER')
+  const { hasPermission } = require('../middleware/auth')
+  const { PERMISSIONS } = require('../constants/permissions')
+  return {
+    ...locationFilters(query),
+    scopeWarehouseIds: masterScope(req),
+    includeContainerCount: count === '1' && hasPermission(req, PERMISSIONS.INVENTORY_VIEW),
+  }
+}
+
 function locationBody(body) {
   return { ...body, warehouseId: positiveId(body?.warehouseId, '仓库编号') }
 }
@@ -59,4 +72,4 @@ function rackBody(body, { create = false } = {}) {
   return data
 }
 
-module.exports = { masterScope, queryId, queryText, rackFilters, locationFilters, locationBody, rackBody }
+module.exports = { masterScope, queryId, queryText, rackFilters, locationListQuery, locationBody, rackBody }

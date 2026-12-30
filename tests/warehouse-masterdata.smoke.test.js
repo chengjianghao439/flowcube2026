@@ -84,7 +84,8 @@ async function main() {
       await insert('sys_roles', { id, code: `${mark}R${index}`, name: mark, is_system: 0 })
       users.push(await insert('sys_users', { username: `${mark}U${index}`, password: 'fixture-no-password-login', real_name: mark, role_id: id, role_name: mark }))
       if (index === 2) continue
-      if (index === 0) await pool.query('INSERT INTO sys_role_permissions(role_id,permission) VALUES (?,?)', [id, PERMISSIONS.RACK_PRINT_LABEL])
+      if (index === 0) await pool.query('INSERT INTO sys_role_permissions(role_id,permission) VALUES (?,?),(?,?)',
+        [id, PERMISSIONS.RACK_PRINT_LABEL, id, PERMISSIONS.INVENTORY_VIEW])
       for (const prefix of ['WAREHOUSE', 'LOCATION', 'RACK', 'SORTING_BIN']) {
         const actions = index === 1 ? ['VIEW'] : prefix === 'SORTING_BIN' ? ['VIEW', 'MANAGE'] : ['VIEW', 'CREATE', 'UPDATE', 'DELETE']
         for (const action of actions) await pool.query('INSERT INTO sys_role_permissions(role_id,permission) VALUES (?,?)', [id, PERMISSIONS[`${prefix}_${action}`]])
@@ -106,8 +107,10 @@ async function main() {
       if (mod === 'export' && r.ok) {
         const book = new (require('../backend/node_modules/exceljs').Workbook)()
         await book.xlsx.load(Buffer.from(await r.arrayBuffer()))
-        return { status: r.status, codes: book.worksheets[0].getColumn(1).values.slice(2),
-          warehouses: book.worksheets[0].getColumn(4).values.slice(2) }
+        const sheet = book.worksheets[0]
+        const column = name => sheet.columns.find(c => c.values[1] === name)?.values.slice(2)
+        return { status: r.status, codes: column('编码'), names: column('名称'), warehouses: column('仓库'),
+          counts: column('在库条码数'), capacities: column('容量') }
       }
       const payload = await r.json()
       if (method === 'POST' && path === '' && payload.data?.id) remember(tables[mod], payload.data.id)
@@ -276,6 +279,7 @@ async function main() {
       actor, areaA, areaB, check, create, locBody, mark, pool, rackBody, remember, req, whA, whB, warehouseName: whBody.name,
     })
     await require('./helpers/locationDetails')({ check, create, insert, mark, pool, req, whA, whB })
+    await require('./helpers/warehouseMasterCounts')({ check, create, insert, mark, pool, product, reader, remember, req, whA, whB })
     for(const mod of ['warehouses','locations','racks']){
       check(mod,'分页上限',(await req(mod,'?pageSize=999999')).data.pagination.pageSize,500)
       check(mod,'筛选参数化',(await req(mod,`?keyword=${encodeURIComponent("' OR 1=1 --")}`)).data.pagination.total,0)

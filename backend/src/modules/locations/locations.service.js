@@ -1,6 +1,7 @@
 const { pool } = require('../../config/db')
 const AppError = require('../../utils/AppError')
 const { withTransaction } = require('../../utils/tx')
+const { withReadSnapshot } = require('../../utils/readSnapshot')
 const { normalizePagination } = require('../../utils/pagination')
 const { assertInScope, scopeFilter } = require('../../utils/warehouseScope')
 const fields = require('./location-fields')
@@ -51,7 +52,11 @@ async function hasBindings(conn, id) {
   return !!row
 }
 
-async function findAll({ page = 1, pageSize = 20, keyword = '', warehouseId = null, status = '', zone = '', scopeWarehouseIds = null }) {
+function findAll(options, conn) {
+  return conn ? readPage(conn, options) : withReadSnapshot(pool, db => readPage(db, options))
+}
+
+async function readPage(db, { page = 1, pageSize = 20, keyword = '', warehouseId = null, status = '', zone = '', scopeWarehouseIds = null, includeContainerCount = false }) {
   // clamp：防止 pageSize=99999 全表拉取（此前手写 offset 无上限）
   const { page: currentPage, pageSize: ps, offset } = normalizePagination({ page, pageSize })
   const like = `%${keyword}%`
@@ -75,7 +80,7 @@ async function findAll({ page = 1, pageSize = 20, keyword = '', warehouseId = nu
   const where = conditions.join(' AND ') + scope.sql
   const whereParams = [...params, ...scope.params]
 
-  const [rows] = await pool.query(
+  const [rows] = await db.query(
     `SELECT wl.*, iw.name AS warehouse_name
      FROM warehouse_locations wl
      LEFT JOIN inventory_warehouses iw ON iw.id = wl.warehouse_id
@@ -84,12 +89,28 @@ async function findAll({ page = 1, pageSize = 20, keyword = '', warehouseId = nu
     [...whereParams, ps, offset],
   )
 
-  const [[{ total }]] = await pool.query(
+  const [[{ total }]] = await db.query(
     `SELECT COUNT(*) AS total FROM warehouse_locations wl WHERE ${where}`,
     whereParams,
   )
 
-  return { list: rows.map(formatRow), pagination: { page: currentPage, pageSize: ps, total } }
+  const list = rows.map(formatRow)
+  if (includeContainerCount && list.length) await fillContainerCounts(db, list)
+  return { list, pagination: { page: currentPage, pageSize: ps, total } }
+}
+
+// 仅按当前页已授权的库位分组。箱数不混入已空、未上架、软删和错误跨仓引用的条码。
+async function fillContainerCounts(db, list) {
+  const [rows] = await db.query(
+    `SELECT c.location_id, COUNT(*) AS n
+       FROM inventory_containers c
+       JOIN warehouse_locations wl ON wl.id=c.location_id AND wl.warehouse_id=c.warehouse_id
+      WHERE c.location_id IN (?) AND c.deleted_at IS NULL AND c.status=1 AND c.remaining_qty>0
+      GROUP BY c.location_id`,
+    [list.map(row => row.id)],
+  )
+  const counts = new Map(rows.map(row => [row.location_id, Number(row.n)]))
+  for (const row of list) row.containerCount = counts.get(row.id) ?? 0
 }
 
 async function findById(id, scopeWarehouseIds = null, db = pool) {
