@@ -1,7 +1,7 @@
 const { pool } = require('../../config/db')
 const AppError = require('../../utils/AppError')
 const { MOVE_TYPE, writeInventoryLog, writeStockMovementLogs } = require('../../engine/inventoryEngine')
-const { assertStockcheckLossSupported, adjustContainersForStockcheck, createContainer, promotePendingContainerToActive, SOURCE_TYPE, CONTAINER_STATUS, lockStockDimension, syncStockFromContainers } = require('../../engine/containerEngine')
+const { assertStockcheckLossSupported, adjustContainersForStockcheck, createContainer, applyCountedContainers, SOURCE_TYPE, CONTAINER_STATUS, lockStockDimension } = require('../../engine/containerEngine')
 const { generateDailyCode } = require('../../utils/codeGenerator')
 const { lockStatusRow, compareAndSetStatus } = require('../../utils/statusTransition')
 const { beginResourceOperationRequest, completeOperationRequest, failOperationRequest, creationFingerprint } = require('../../utils/operationRequest')
@@ -283,8 +283,9 @@ async function submit(id, operator, scopeWarehouseIds = null, requestKey = null,
     // 与出库(moveStock)/上架(lockStockDimension)的「先 stock 后容器」相反，盘点提交与并发
     // 出库/上架会 ABBA 死锁（见 containerEngine.lockStockDimension 注释）。
     const lockProductIds = [...new Set(check.items.map(i => Number(i.productId)))].sort((a, b) => a - b)
+    const stockLocks = new Map()
     for (const productId of lockProductIds) {
-      await lockStockDimension(conn, productId, check.warehouseId)
+      stockLocks.set(productId, await lockStockDimension(conn, productId, check.warehouseId))
     }
 
     // 先整单锁定并核对正式记录；有明确盘零证据的空清单同样逐箱结算，不能落入全仓 FIFO。
@@ -304,6 +305,7 @@ async function submit(id, operator, scopeWarehouseIds = null, requestKey = null,
             gains.push({
               id: Number(bc.id),
               barcode: bc.barcode,
+              expectedQty: remaining,
               containerType: Number(bc.container_type || 1),
               gain: roundQty(counted - remaining),
               nextQty: roundQty(counted),
@@ -312,6 +314,7 @@ async function submit(id, operator, scopeWarehouseIds = null, requestKey = null,
             losses.push({
               id: Number(bc.id),
               barcode: bc.barcode,
+              expectedQty: remaining,
               containerType: Number(bc.container_type || 1),
               lose: roundQty(remaining - counted),
               left: roundQty(counted),
@@ -341,36 +344,16 @@ async function submit(id, operator, scopeWarehouseIds = null, requestKey = null,
       if (scanLosses.has(item.id) || gains.length || itemSurplus.length) {
         const before = warehouseQty
         const losses = scanLosses.get(item.id) || []
-        let mutated = false
-        if (losses.length) {
-          mutated = true
-          const states = losses.map(l => l.left === 0 ? CONTAINER_STATUS.EMPTY : CONTAINER_STATUS.ACTIVE)
-          const params = []
-          let updateSql = 'UPDATE inventory_containers SET remaining_qty = CASE id '
-          losses.forEach((l) => { updateSql += 'WHEN ? THEN ? '; params.push(l.id, l.left) })
-          updateSql += 'END, status = CASE id '
-          losses.forEach((l, i) => { updateSql += 'WHEN ? THEN ? '; params.push(l.id, states[i]) })
-          updateSql += 'END WHERE id IN ('
-          params.push(...losses.map(l => l.id))
-          updateSql += losses.map(() => '?').join(',') + ')'
-          await conn.query(updateSql, params)
-        }
-        if (gains.length) {
-          mutated = true
-          const params = []
-          let updateSql = 'UPDATE inventory_containers SET remaining_qty = CASE id '
-          gains.forEach((g) => { updateSql += 'WHEN ? THEN ? '; params.push(g.id, g.nextQty) })
-          updateSql += 'END WHERE id IN ('
-          params.push(...gains.map(g => g.id))
-          updateSql += gains.map(() => '?').join(',') + ')'
-          await conn.query(updateSql, params)
-        }
-        for (const s of itemSurplus) {
-          mutated = true
-          await promotePendingContainerToActive(conn, Number(s.container_id), item.productId, check.warehouseId)
-        }
-        if (!mutated) continue
-        const after = await syncStockFromContainers(conn, item.productId, check.warehouseId)
+        if (!losses.length && !gains.length && !itemSurplus.length) continue
+        const after = await applyCountedContainers(conn, {
+          productId: item.productId,
+          warehouseId: check.warehouseId,
+          held: stockLocks.get(Number(item.productId)),
+          updates: [...losses.map(loss => ({ ...loss, nextQty: loss.left })), ...gains],
+          labels: itemSurplus,
+          refType: 'stockcheck_surplus',
+          refId: check.id,
+        })
         // 单据净额可能为零，但每箱仍有独立出入。按现有调整顺序衔接全仓结余。
         await writeStockMovementLogs(conn, {
           moveType: MOVE_TYPE.STOCKCHECK,

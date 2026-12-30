@@ -274,7 +274,8 @@ async function promotePendingContainerToActive(conn, containerId, productId, war
 async function applyCountedContainers(conn, { productId, warehouseId, held, updates, labels, refType, refId }) {
   assertStockLock(held, conn, productId, warehouseId)
   const changed = () => new AppError('核实条码、余量或归属已变化，请重新核对后落账', 409, 'COUNTED_CONTAINER_CHANGED')
-  if (refType !== 'stock_init' || !Number.isSafeInteger(refId) || refId <= 0) throw changed()
+  if (!['stock_init', 'stockcheck_surplus'].includes(refType) || !Number.isSafeInteger(refId) || refId <= 0) throw changed()
+  const sourceType = require('./countLabelEvidence').labelSource(refType)
   const seen = new Set()
   const quantities = []
   const check = (id, barcode, qty) => {
@@ -320,7 +321,7 @@ async function applyCountedContainers(conn, { productId, warehouseId, held, upda
           AND source_type=? AND source_ref_type=? AND source_ref_id=?
           AND locked_by_task_id IS NULL AND transfer_order_id IS NULL AND initial_qty=remaining_qty
           AND (id, remaining_qty, location_id, CAST(barcode AS BINARY)) IN (?)`,
-      [rows.map(r => r.container_id), productId, warehouseId, SOURCE_TYPE.IMPORT, refType, refId,
+      [rows.map(r => r.container_id), productId, warehouseId, sourceType, refType, refId,
         rows.map(r => [r.container_id, r.qty, r.location_id, r.barcode])],
     )
     if (result.affectedRows !== rows.length) throw changed()

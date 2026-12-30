@@ -102,6 +102,11 @@ async function main() {
   }
   const tests = []
   const test = (name, run, isolation = 'REPEATABLE READ') => tests.push({ name, run, isolation })
+  test('盘点逐箱结算跨批原箱及盘盈，整仓只同步一次并保留每箱流水', async f => {
+    await require('./helpers/stockcheckBatchPosting').batchPosting({
+      conn, serviceConn, productId: f.productId, wh, ref: unique('SC'), operator,
+    })
+  })
   test('期初逐箱重核分批更新，激活同商品新标后只同步一次库存', async f => {
     await require('./helpers/stockInitBatchPosting').batchPosting({
       conn, serviceConn, productId: f.productId, wh, ref: unique('INIT'), operator,
