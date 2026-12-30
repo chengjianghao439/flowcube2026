@@ -63,22 +63,21 @@ async function getDisposalsExportPayload(query = {}) {
 /** ABC 分类结果 */
 async function getAbcExportPayload(query = {}) {
   const list = await stockcheckCycleService.listAbc({
-    warehouseId: query.warehouseId || null,
-    abcClass: query.abcClass || null,
+    warehouseId: query.warehouseId, abcClass: query.abcClass, keyword: query.keyword, snapshotId: query.snapshotId,
     scopeWarehouseIds: query.scopeWarehouseIds ?? null,
-  })
+  }, { exporting: true })
   const rows = list.map(a => ({
     warehouse_name: a.warehouseName,
     product_code: a.productCode,
     product_name: a.productName,
     abc_class: a.abcClass,
-    metric_type_name: a.metricType === 'sold_value' ? '销售额'
+    metric_type_name: a.metricType === 'sold_value' ? '出库消耗金额'
       : a.metricType === 'sold_qty' ? '销量'
-      : a.metricType === 'stock_value' ? '库存价值'
+      : a.metricType === 'stock_value' ? '库存占用金额'
       : a.metricType || '—',
     metric_value: a.metricValue,
     cumulative_pct: a.cumulativePct != null ? Math.round(Number(a.cumulativePct) * 10000) / 100 : '',
-    window_days: a.windowDays,
+    window_days: a.metricType === 'stock_value' ? null : a.windowDays,
     computed_at: normalizeExportDateTime(a.computedAt),
   }))
   return buildExportPayload({

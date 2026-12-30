@@ -1,4 +1,5 @@
 const { pool } = require('../../config/db')
+const { readAbc } = require('./stockcheck.abc')
 const AppError = require('../../utils/AppError')
 const { beijingTodayYmd } = require('../../utils/backendTime')
 const logger = require('../../utils/logger')
@@ -66,31 +67,8 @@ async function recomputeAbc({ warehouseId, metricType = 'sold_value', windowDays
   } catch (e) { await conn.rollback(); throw e } finally { conn.release() }
 }
 
-/** ABC 分类结果列表（只读，带 scopeFilter） */
-async function listAbc({ warehouseId = null, abcClass = null, scopeWarehouseIds = null }) {
-  const conds = ['1=1']
-  const params = []
-  if (warehouseId) { conds.push('a.warehouse_id=?'); params.push(Number(warehouseId)) }
-  if (abcClass) { conds.push('a.abc_class=?'); params.push(abcClass) }
-  const scope = scopeFilter(scopeWarehouseIds, 'a.warehouse_id')
-  const [rows] = await pool.query(
-    `SELECT a.warehouse_id, w.name AS warehouse_name, a.product_id, p.code AS product_code, p.name AS product_name,
-            p.article_number, p.spec, p.color,
-            a.abc_class, a.metric_type, a.metric_value, a.cumulative_pct, a.window_days, a.computed_at
-     FROM product_abc_classes a
-     JOIN product_items p ON p.id=a.product_id
-     JOIN inventory_warehouses w ON w.id=a.warehouse_id
-     WHERE ${conds.join(' AND ')}${scope.sql}
-     ORDER BY a.warehouse_id, a.metric_value DESC LIMIT 1000`,
-    [...params, ...scope.params],
-  )
-  return rows.map(r => ({
-    warehouseId: r.warehouse_id, warehouseName: r.warehouse_name,
-    productId: r.product_id, productCode: r.product_code, productName: r.product_name,
-    articleNumber: r.article_number || null, spec: r.spec || null, color: r.color || null,
-    abcClass: r.abc_class, metricType: r.metric_type, metricValue: Number(r.metric_value),
-    cumulativePct: Number(r.cumulative_pct), windowDays: r.window_days, computedAt: r.computed_at,
-  }))
+function listAbc(query, options) {
+  return readAbc(pool, query, options)
 }
 
 /**

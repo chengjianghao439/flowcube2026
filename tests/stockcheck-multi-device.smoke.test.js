@@ -187,6 +187,28 @@ test('盘点同仓双人双机会话、冲突回执、串位、零盘、落账�
   const scan = (who, scans, expectedFormalVersion, key) => post(who, itemPath, { scans, expectedFormalVersion }, key)
   const at = (who, loc, expectedFormalVersion, row, key) =>
     post(who, '/locations/' + loc + '/scan', { scans: [row], expectedFormalVersion }, key)
+  await t.test('ABC 旧版数组、分页与导出用同一套查询条件，非法仓库不放大范围', async () => {
+    const route = '/api/stockcheck/abc?warehouseId=' + warehouse.id
+    const legacy = ok(await http.get(route, { token }), '读取分档数组')
+    assert.ok(Array.isArray(legacy))
+    const page = ok(await http.get(route + '&page=1&pageSize=500', { token }), '分批读取分档')
+    assert.deepEqual(page.pagination, { page: 1, pageSize: 500, total: legacy.length })
+    assert.deepEqual(page.list, legacy.slice(0, 500))
+    assert.ok(page.snapshotId)
+    const stale = await http.get(route + '&page=2&snapshotId=stale', { token })
+    assert.equal(stale.status, 409)
+    assert.equal(stale.data.code, 'ABC_RESULTS_CHANGED')
+    const download = await http.get('/api/export/abc?warehouseId=' + warehouse.id + '&snapshotId=stale', { token })
+    assert.equal(download.status, 409)
+    assert.equal(download.data.code, 'ABC_RESULTS_CHANGED')
+    for (const base of ['/api/stockcheck/abc', '/api/export/abc']) {
+      for (const query of ['warehouseId=' + warehouse.id + 'e0', 'warehouseId=1&warehouseId=2', 'abcClass=X', 'keyword=x&keyword=y']) {
+        const rejected = await http.get(base + '?' + query, { token })
+        assert.equal(rejected.status, 400, base + ' ' + query)
+      }
+    }
+  })
+
   await t.test('盘点单、明细、库位和盘盈编号必须是安全正整数，鉴权和端别优先', async () => {
     const malformed = path + 'e0'
     const erp = { token }

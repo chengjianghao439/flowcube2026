@@ -775,6 +775,12 @@ warehouse-tasks.ship的成本快照注释精确为本任务所发物料行在cos
 
 委派密码重置的授权helper只接受原`withLockedTarget`锁后actor/target；当前reset权限、既有角色子集和仓范围子集均先于原UPDATE。本批只调用纯读授权helper及完整service被mock的路由，禁止实际密码/凭据测试。采购范围第二批完成的是直接`purchase.create`及本人对应创建结果查询；采购计划转单旧键在scope之前的既有残留未修，不把direct创建修复泛化到convert链。
 
+## ABC 分档结果与工作簿
+
+`GET /stockcheck/abc` 和 `GET /export/abc` 先应用登录人的仓库范围、有效商品和仓库，再按 `warehouseId`、`abcClass`、`keyword` 筛选。仓库、档位和搜索条件不接受重复参数。分档依仓库、指标降序和商品 ID 升序排列，表格与导出使用相同的次序。
+
+传入分页参数时每批最多 500 条。后续页与基于当前结果的导出携带首批的 `snapshotId`。整仓重算会换一批主键，即便条数不变，版本不符也返回 409 `ABC_RESULTS_CHANGED`。版本用于识别分档替换，不冻结商品名称等档案。旧客户端省略分页时仍返回数组。数组与工作簿均在一个只读快照内分批读取，超过 `EXPORT_MAX_ROWS` 明确拒绝。出库消耗金额按成本计，库存占用金额与统计天数无关。
+
 ## 2026-10-13 指定范围旁路与原销售操作
 
 HTTP controller显式使用当前req.user仓范围，覆盖body/query的同名字段。采购plan.convert成功重放核原ACK所对应已转换计划行及当前PO仓，不能用新selection或整个未转换混仓计划替代原范围；本人GET按实际matched action核相同原资源。收货containers/suggestion先核任务仓，再核容器当前仓，保留既有GET动作权且不增PDA票据门。

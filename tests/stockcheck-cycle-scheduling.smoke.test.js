@@ -131,3 +131,7 @@ test('循环盘同日部分失败可重启补齐，两个调度器只提交一�
     }
   }
 })
+
+test('ABC 商品分档和导出使用相同来源、范围及总数', { timeout: 45000 }, async t => {
+  await require('./helpers/stockcheckAbc').verifyAbcRows(t, pool, restart())
+})
