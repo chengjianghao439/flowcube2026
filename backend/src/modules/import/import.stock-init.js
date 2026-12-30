@@ -1,9 +1,9 @@
-const { createHash } = require('node:crypto')
+const { initItemVersion, initReviewVersions } = require('./stock-init-versions')
 const { pool } = require('../../config/db')
 const AppError = require('../../utils/AppError')
 const { withReadSnapshot } = require('../../utils/readSnapshot')
 const {
-  parseSnapshot, originalBoxChanged, changedOriginalBoxes, checkInitEvidence, inspectInitEvidence, lockInitLabels, updateInitLabels,
+  originalBoxChanged, changedOriginalBoxes, checkInitEvidence, inspectInitEvidence, lockInitLabels, updateInitLabels,
 } = require('./stock-init-evidence')
 const { assertQtyPrecision, assertQtyScale, hasTooManyDecimals } = require('../../utils/qtyPrecision')
 const { roundQty } = require('../../utils/unitConversion')
@@ -113,17 +113,6 @@ function formatInitScan(s) {
 
 // 同批次另一商品的首次核实也会将批次从 1 改为 2，不能因此使本行过期。
 // 用提审时间区分审批轮次，逐箱记录按主键排序，复扫只关心是否已确认。
-function initItemVersion(batch, item, scans, bookContainers) {
-  const state = [
-    item.batch_id, item.id, item.product_id, item.target_qty, item.status, batch.approval_requested_at, [1, 2].includes(Number(batch.status)),
-    item.verified_qty, item.zero_confirmed, item.verified_at, parseSnapshot(item.verified_snapshot_json),
-    scans.map(s => [s.id, s.entryType, s.containerId, s.barcode, s.locationId, s.locationCode,
-      s.qty, s.missingReason, s.printJobId, Boolean(s.labelConfirmedAt)]),
-    bookContainers,
-  ]
-  return createHash('sha256').update(JSON.stringify(state)).digest('hex')
-}
-
 // 调用方已持有批次行锁。保存和复扫都使用与列表、详情相同的正式明细与本仓在库依据。
 async function lockInitItem(conn, batch, itemId, quantities = []) {
   const batchId = batch.id
@@ -190,6 +179,7 @@ async function hydrateBatches(conn, rows) {
   const itemsByBatch = new Map()
   const bookContainersByKey = new Map()
   const existingWarehouses = new Set()
+  let reviewVersions
 
   if (ids.length) {
     const [warehouses] = await conn.query(
@@ -207,6 +197,7 @@ async function hydrateBatches(conn, rows) {
       'SELECT * FROM stock_init_scans WHERE batch_id IN (?) ORDER BY id ASC',
       [ids],
     )
+    reviewVersions = initReviewVersions(rows, itemRows, scanRows)
     const scansByItem = scansPerItem(itemRows, scanRows)
 
     // 展开到箱：为未完结批次的每条商品拉取当前本仓未锁定在库箱清单，供 PDA 逐箱核实、杜绝漏扫
@@ -307,6 +298,7 @@ async function hydrateBatches(conn, rows) {
     return {
       id: Number(r.id),
       batchNo: r.batch_no,
+      reviewVersion: reviewVersions.get(Number(r.id)),
       warehouseId: Number(r.warehouse_id),
       warehouseName: r.warehouse_name || '',
       warehouseDeleted: !existingWarehouses.has(Number(r.warehouse_id)),
@@ -483,7 +475,7 @@ async function verifyInitItem(
     await conn.beginTransaction()
     const batch = await lockStatusRow(conn, {
       table: 'stock_init_batches', id: batchId,
-      columns: 'id, batch_no, warehouse_id, status, approval_requested_at',
+      columns: 'id, batch_no, warehouse_id, status, approval_requested_at, approval_round',
       entityName: '期初核实批次',
     })
     assertInScope(scopeWarehouseIds, batch.warehouse_id, '期初核实批次')
@@ -841,7 +833,7 @@ async function confirmInitScanBarcode(batchId, scanId, { barcode }, { scopeWareh
   const conn = await pool.getConnection()
   try {
     await conn.beginTransaction()
-    const batch = await lockStatusRow(conn, { table: 'stock_init_batches', id: batchId, columns: 'id, warehouse_id, status, approval_requested_at', entityName: '期初核实批次' })
+    const batch = await lockStatusRow(conn, { table: 'stock_init_batches', id: batchId, columns: 'id, warehouse_id, status, approval_requested_at, approval_round', entityName: '期初核实批次' })
     assertInScope(scopeWarehouseIds, batch.warehouse_id, '期初核实批次')
     if (pdaWarehouseId == null) {
       throw new AppError('当前 PDA 设备未绑定具体仓库，禁止复扫确认期初条码', 403, 'PDA_DEVICE_WAREHOUSE_REQUIRED')
@@ -966,7 +958,7 @@ async function requestInitBatchApproval(batchId, operator, { scopeWarehouseIds =
     await conn.beginTransaction()
     const batch = await lockStatusRow(conn, {
       table: 'stock_init_batches', id: batchId,
-      columns: 'id, batch_no, warehouse_id, status',
+      columns: 'id, batch_no, warehouse_id, status, approval_round',
       entityName: '期初核实批次',
     })
     assertInScope(scopeWarehouseIds, batch.warehouse_id, '期初核实批次')
@@ -980,6 +972,9 @@ async function requestInitBatchApproval(batchId, operator, { scopeWarehouseIds =
       throw new AppError('仅待核实或核实中的期初批次可提交 ERP 确认', 409)
     }
     await assertInitWarehousePresent(conn, batch.warehouse_id)
+    if (!Number.isInteger(batch.approval_round) || batch.approval_round < 0 || batch.approval_round >= 4294967295) {
+      throw new AppError('期初送审轮次异常，请先核对批次记录', 409, 'STOCK_INIT_ROUND_INVALID')
+    }
 
     const { items, labels, evidence } = await readVerifiedInitBatch(conn, batchId)
     await lockInitLabels(conn, batch, labels)
@@ -1002,6 +997,7 @@ async function requestInitBatchApproval(batchId, operator, { scopeWarehouseIds =
       toStatus: 5,
       entityName: '期初核实批次',
       extraSet: {
+        approval_round: batch.approval_round + 1,
         approval_requested_at: new Date(),
         reject_reason: null,
       },

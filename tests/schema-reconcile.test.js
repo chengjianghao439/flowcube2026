@@ -25,17 +25,19 @@ const proofTriggers = proofTables.map(tbl => ({ tbl, name: 'trg_' + tbl + '_batc
   body: 'SET NEW.batch_proof_revision = OLD.batch_proof_revision + IF(NEW.status <> OLD.status, 1, 0)' }))
 
 async function reconcile({ index = operationIndex, column = projectionColumn, through292 = true, through301 = false,
-  columns = proofColumns, triggers = proofTriggers, eventIndexes, retentionIndexes, reservationIndexes } = {}) {
+  columns = proofColumns, triggers = proofTriggers, eventIndexes, retentionIndexes, reservationIndexes, approvalRound } = {}) {
   const diagnostics = []
   const files = ['064_create_operation_requests.sql', '292_cash_cents_execution_proofs.sql', '301_batch_receipt_proof_revision.sql']
   if (eventIndexes) files.unshift('364_warehouse_event_created_index.sql')
   if (retentionIndexes) files.unshift('365_retention_time_indexes.sql')
   if (reservationIndexes) files.unshift('367_reservation_active_indexes.sql')
+  if (approvalRound) files.unshift('368_stock_init_approval_round.sql')
   const conn = {
     async query(sql) {
-      if (sql.includes('FROM db_migrations')) return [files.slice(0, eventIndexes || retentionIndexes || reservationIndexes ? files.length : through301 ? 3 : through292 ? 2 : 1).map(filename => ({ filename }))]
+      if (sql.includes('FROM db_migrations')) return [files.slice(0, eventIndexes || retentionIndexes || reservationIndexes || approvalRound ? files.length : through301 ? 3 : through292 ? 2 : 1).map(filename => ({ filename }))]
       if (sql.includes('information_schema.tables')) return [[{ table_name: 'operation_requests' }, { table_name: 'payment_records' }]]
       if (sql.includes('information_schema.STATISTICS')) return [[...existingIndexes, ...(eventIndexes || []), ...(retentionIndexes || []), ...(reservationIndexes || []), ...index ? [index] : []]]
+      if (sql.includes('information_schema.COLUMNS') && sql.includes('approval_round')) return [approvalRound]
       if (sql.includes('information_schema.COLUMNS')) return [sql.includes('batch_proof_revision') ? columns : column ? [column] : []]
       if (sql.includes('information_schema.TRIGGERS')) return [triggers]
       assert.fail(sql)
@@ -138,5 +140,16 @@ test('367 后两条预占相关锁读索引必须可见、非唯一且完整升�
       assert.equal(result.code, 1)
       assert.ok(result.diagnostics.includes(row.idx))
     }
+  }
+})
+
+test('368 后期初审批轮次必须是非空无符号整数，历史值缺省为零', async () => {
+  const column = { columnType: 'int unsigned', isNullable: 'NO', defaultValue: '0', extra: '' }
+  assert.equal((await reconcile({ approvalRound: [column] })).code, 0)
+  for (const patch of [null, { columnType: 'int' }, { isNullable: 'YES' }, { defaultValue: null },
+    { defaultValue: '1' }, { extra: 'INVISIBLE' }]) {
+    const { code, diagnostics } = await reconcile({ approvalRound: patch ? [{ ...column, ...patch }] : [] })
+    assert.equal(code, 1)
+    assert.match(diagnostics, /stock_init_batches\.approval_round/)
   }
 })

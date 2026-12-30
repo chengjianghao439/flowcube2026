@@ -378,6 +378,12 @@ routes/controller/service 分工及统一 `successResponse` / `AppError` 信封�
 - 后端启动不自动迁移；本地显式 migrate。生产由部署脚本执行，不能把两者混为一谈。
 - 数据库列注释可能过期，状态含义以常量和执行代码为准。不能凭历史迁移文本认定生产已经存在某列。
 
+### 期初送审轮次
+
+迁移 `368_stock_init_approval_round.sql` 在 `stock_init_batches` 末尾增加 `approval_round INT UNSIGNED NOT NULL DEFAULT 0`。保留历史批次及其状态，已有轮次重跑不归零。先查 InnoDB 表及同名列，遇到 `__stock_init_approval_round_368__` 停下核对结构。只尝试 `ALGORITHM=INSTANT`，不支持时停止。升级前检查元数据锁、备份可恢复性和版本兼容性。
+
+若加列后中断，先核对表结构、尝试记录与已执行记录，按迁移失败恢复流程处理，禁止盲目重试。升级后执行严格结构对账。旧客户端首次读取无需依赖新列，部署服务端后，已送审再退回的核实须刷新后重做。停写窗口内统一切换服务端，防止旧服务写入时不推进轮次。
+
 ### 有效预占与在途绑定索引
 
 迁移 `367_reservation_active_indexes.sql` 只增加两个非唯一、可见的升序 BTREE 索引。预占按商品、仓库、状态、来源类型、来源编号排列，预计绑定按商品、仓库、释放时间、销售单排列。两组键列、表引擎、已建索引均在第一次改表前核对。遇到 `__reservation_index_shape_367__` 先检查两张表的结构、同名异形及其他名称下的等价索引，不能擅自删除已有索引或绕过预检。

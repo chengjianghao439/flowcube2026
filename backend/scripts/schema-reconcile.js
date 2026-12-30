@@ -166,6 +166,17 @@ async function main() {
     .sort()
 
   const columnProblems = []
+  if (executedSet.has('368_stock_init_approval_round.sql')) {
+    const [[column]] = await conn.query(
+      `SELECT COLUMN_TYPE AS columnType, IS_NULLABLE AS isNullable, COLUMN_DEFAULT AS defaultValue, EXTRA AS extra
+         FROM information_schema.COLUMNS
+        WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'stock_init_batches' AND COLUMN_NAME = 'approval_round'`,
+    )
+    if (column?.columnType !== 'int unsigned' || column.isNullable !== 'NO'
+        || String(column.defaultValue) !== '0' || column.extra !== '') {
+      columnProblems.push('stock_init_batches.approval_round 列定义不符（期望 INT UNSIGNED NOT NULL DEFAULT 0）')
+    }
+  }
   if (executedSet.has('292_cash_cents_execution_proofs.sql')) {
     const [[column]] = await conn.query(
       `SELECT DATA_TYPE AS dataType, COLUMN_TYPE AS columnType, IS_NULLABLE AS isNullable,

@@ -89,6 +89,61 @@ module.exports = function registerLiveInitEvidence(test, { conn, unique, operato
     })
   }
 
+  test('同秒内两轮送审和驳回也能区分新旧页面，旧核实不可覆盖新轮次', async f => {
+    const c = await prepare(f, 2)
+    const detail = () => init.getInitBatchById(c.id, [c.wh])
+    const round = async () => {
+      await c.request()
+      await conn.query("UPDATE stock_init_batches SET approval_requested_at='2026-01-01 10:00:00' WHERE id=?", [c.id])
+      const sent = await detail()
+      const reject = await init.rejectInitBatch(c.id, { reason: '需要现场重核' }, operator, c.options)
+      assert.equal(reject.status, 2)
+      return { sent, rejected: await detail() }
+    }
+    const first = await round()
+    const second = await round()
+    assert.deepEqual(first.sent.approvalRequestedAt, second.sent.approvalRequestedAt)
+    await assert.rejects(c.verify(first.rejected.items[0].formalVersion, true), { code: 'FORMAL_SCANS_CHANGED' })
+    await c.unchanged()
+    assert.notEqual(first.sent.reviewVersion, second.sent.reviewVersion)
+    assert.notEqual(first.rejected.reviewVersion, second.rejected.reviewVersion)
+    assert.notEqual(second.sent.reviewVersion, second.rejected.reviewVersion)
+    assert.match(second.rejected.reviewVersion, /^[a-f0-9]{64}$/)
+    const [[row]] = await conn.query('SELECT approval_round FROM stock_init_batches WHERE id=?', [c.id])
+    assert.equal(row.approval_round, 2)
+    await c.verify(second.rejected.items[0].formalVersion, true)
+  })
+
+  test('审批依据版本由本批明细与逐箱核实决定，列表与详情一致，后续独立上架不影响审批', async f => {
+    const c = await prepare(f, 5)
+    const get = async () => {
+      const detail = await init.getInitBatchById(c.id, [c.wh])
+      assert.match(detail.reviewVersion, /^[a-f0-9]{64}$/)
+      for (const list of [init.listErpInitBatches, init.listPendingInitBatches]) {
+        const same = (await list([c.wh])).find(b => b.id === c.id)
+        assert.equal(detail.reviewVersion, same.reviewVersion)
+      }
+      return detail
+    }
+    const before = await get()
+    await seedOpening(conn, { productId: f.productId, wh: c.wh, ref: unique('SIDE'), active: 1, pending: 0 })
+    const current = await get()
+    assert.notEqual(before.items[0].formalVersion, current.items[0].formalVersion)
+    assert.equal(before.reviewVersion, current.reviewVersion)
+    for (const statement of [
+      'UPDATE stock_init_items SET target_qty=target_qty+0.01 WHERE batch_id=?',
+      'UPDATE stock_init_items SET verified_qty=verified_qty+0.01 WHERE batch_id=?',
+      'UPDATE stock_init_scans SET qty=qty+0.01 WHERE batch_id=?',
+      'UPDATE stock_init_scans SET location_code=NULL WHERE batch_id=?',
+      'UPDATE stock_init_scans SET label_confirmed_at=NULL WHERE batch_id=?',
+      'UPDATE stock_init_items SET verified_snapshot_json=NULL WHERE batch_id=?',
+    ]) {
+      const old = await get()
+      await conn.query(statement, [c.id])
+      assert.notEqual(old.reviewVersion, (await get()).reviewVersion, statement)
+    }
+  })
+
   test('期初不能接受应核清单以外的实盘箱，拒绝后状态与回执不变', async f => {
     const c = await prepare(f, 2)
     const [wh] = await conn.query('INSERT INTO inventory_warehouses (code,name) VALUES (?,?)', [unique('OTHER'), '其他仓'])

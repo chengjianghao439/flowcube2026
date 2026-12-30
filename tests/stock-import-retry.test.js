@@ -127,6 +127,7 @@ function fixture({ inputRows = batchRows, failSecondConnection = true, rejectFir
     '../../config/db': { pool },
     '../../utils/AppError': AppError,
     '../../utils/readSnapshot': require('../backend/src/utils/readSnapshot'),
+    './stock-init-versions': require('../backend/src/modules/import/stock-init-versions'),
     './stock-init-evidence': require('../backend/src/modules/import/stock-init-evidence'),
     './importBudget': { parseBudgetedRows: async () => inputRows },
     '../../utils/qtyPrecision': { assertQtyPrecision: async () => {} },
@@ -184,7 +185,7 @@ const context = { requestKey: 'init-test', scopeWarehouseIds: [8], pdaWarehouseI
 const operator = options.operator
 const warehouseScope = require('../backend/src/utils/warehouseScope')
 
-function initFixture(status, { deleted = true, replay = false } = {}) {
+function initFixture(status, { deleted = true, replay = false, round = 0 } = {}) {
   const events = []
   const receipt = { batchId: 21, applied: true }
   const conn = {
@@ -222,7 +223,7 @@ function initFixture(status, { deleted = true, replay = false } = {}) {
         assert.equal(table, 'stock_init_batches')
         assert.equal(id, 21)
         events.push('lock')
-        return { id, warehouse_id: 8, status }
+        return { id, warehouse_id: 8, status, approval_round: round }
       },
       async compareAndSetStatus(c, { toStatus }) {
         assert.equal(c, conn)
@@ -730,5 +731,13 @@ test('直接查询期初批次只接受已定义的数值状态，错误不能�
   const init = fixture().loadInit({ '../../utils/warehouseScope': warehouseScope })
   for (const status of [0, 7, 1.2, NaN, Infinity, true, {}, [1], '1', '']) {
     await assert.rejects(init.listErpInitBatches([1], { status }), { code: 'INVALID_FILTER', statusCode: 400 })
+  }
+})
+
+test('期初送审轮次耗尽或记录异常时保留原状态', async () => {
+  for (const round of [4294967295, -1, null, 1.5]) {
+    const { init, events } = initFixture(2, { deleted: false, round })
+    await assert.rejects(init.requestInitBatchApproval(21, operator, context), { code: 'STOCK_INIT_ROUND_INVALID' })
+    assert.deepEqual(events, ['begin', 'lock', 'warehouse', 'rollback', 'release'])
   }
 })

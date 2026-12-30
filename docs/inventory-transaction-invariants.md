@@ -775,6 +775,8 @@ PDA 新增或重复绑定先共享锁定本仓货架和可选的库位，扫箱�
 
 - **库房岗位资格铁律（2B，迁移 336–338）**：全部物理容器/库存/在途变动路由统一挂载 `requirePdaExecution` / `requireAnyPdaExecution`（**系统管理员 `role_id=1` 在绑仓 PDA 上拥有最大权限**，其他非库房岗位须显式持有 `pda.warehouse.execute`）+ `pdaOnly` + `pdaSessionRequired()`（强制会话指定单一作业仓）。销售执行期改单按 1A 拆分：PDA 仅通过 `report-intercept` 回报能否截停（不动销售单与库存），ERP 确认生效或终止；旧 `approve/reject` 返回 `410 ADJUSTMENT_PDA_DECISION_MOVED`。
 - **ERP 审批端闸门（`middleware/erpOnly.js` + JWT `clientType`）与期初权限拆分（迁移 `339_stock_init_approve_permission.sql`）**：取消盘点草稿 `cancel-draft`、期初 `approve`/`reject`/`revoke-approval`/`cancel`、调拨差异 `discrepancy/approve`/`discrepancy/reject` 与销售改单 `adjustment-requests/:requestId/confirm` 统一挂载 `erpOnly`——除拦截请求头 `X-Client: pda` / `X-PDA-Session` 外，同时校验登录时服务端签发并在 refresh 延续的 JWT 声明 `clientType === 'pda'`（即使剥离请求头仍返回 `403 ERP_ONLY_ACTION`）。期初审批拆出独立权限 `stock.init.approve`（不授 `preset_warehouse_operator`）；按业务要求不做双人同账号互斥，持有审批权者可审批自建单据。
+- 批次每次从核实中送审，在批次锁内将 `approval_round` 与状态一并推进。驳回或撤回批准保留这一轮次，即使同一秒内返回相同状态，上一轮的商品核实版本也不能继续使用。迁移 368 将历史批次起点设为 0，送审前兼容原商品摘要。
+- 审批版本 `reviewVersion` 覆盖本批状态、审批轮次、目标、原箱快照、各项核实结果和扫描记录。三种读取入口按相同的批次、明细及扫描原行计算。独立上架的新箱不改变先前核实的审批依据。逐项重新核实仍读取当前应核清单。
 - ERP 期初清单、PDA 待核清单和单批详情各自在同一只读一致快照内读取批次、仓库、明细、扫描行和原箱。只取未结束批次实际出现的商品与仓库组合，同一组箱供各批次复用。当前箱位只关联本仓未删除的库位。核实已有箱或缺失时复用正式版本已锁定的应核清单，超出范围的编号不得再次全仓查询或在错误里带出异仓条码。
 - 期初原箱依据和逐箱明细在列表、详情及退回时共用证据校验。新标正常待复扫与首次录入不标为证据损坏。历史记录有缺失、畸形、漏箱、重复或合计不符时返回 `evidenceInvalid`，不把当前库存反填为上次依据。已完成、已取消批次只按原始记录展示差异，不和当前在库箱比较。送审、批准、执行仍严格拒绝无效证据。驳回或撤回将异常行标回待核实，保留原扫码记录。重新核实时，当前应核原箱均须现场重扫或重新登记缺失，也可显式确认整行零实盘并填写原因。
 - 期初原箱清单同时以容器编号、原条码和余量核对，条码大小写也须相同。即使余量未变，换码同样标为待重核。明细、待办、ERP 审批、PDA 保存与执行共用这项核对。没有明确重新核实标记不能沿用旧结果。驳回或撤回批准时保留原扫描行并将受影响商品标为待重核。期初核实后新增的其他在库箱不参与原箱调整。

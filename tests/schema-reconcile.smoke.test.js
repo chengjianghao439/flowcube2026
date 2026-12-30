@@ -509,3 +509,37 @@ test('367 先完整核对两张表，再补有效预占和在途绑定索引，�
     } finally { await conn.end() }
   }
 })
+
+test('368 给期初批次补审批轮次，错列即停，原状态和已有轮次重跑不变', async () => {
+  const config = validateTestEnvironment()
+  const mysql = require('../backend/node_modules/mysql2/promise')
+  const conn = await mysql.createConnection(config)
+  const name = 'stock_init_batches_' + require('node:crypto').randomBytes(5).toString('hex')
+  const file = '368_stock_init_approval_round.sql'
+  const query = 'SELECT COLUMN_TYPE kind, IS_NULLABLE nullable, COLUMN_DEFAULT initial, EXTRA extra FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=? AND COLUMN_NAME=\'approval_round\''
+  const expected = [{ kind: 'int unsigned', nullable: 'NO', initial: '0', extra: '' }]
+  const rows = async () => (await conn.query('SELECT id, status, approval_round FROM ?? ORDER BY id', [name]))[0]
+  try {
+    assert.deepEqual((await conn.query(query, ['stock_init_batches']))[0], expected)
+    const { executeMigrationStatements } = require('../backend/src/database/migrate')
+    const sql = require('node:fs').readFileSync(path.resolve(__dirname, '../backend/src/database', file), 'utf8')
+    const apply = () => executeMigrationStatements(conn, sql.replaceAll('stock_init_batches', name), file)
+    await assert.rejects(apply(), /__stock_init_approval_round_368__/)
+    await conn.query('CREATE TABLE ?? LIKE stock_init_batches', [name])
+    await conn.query('INSERT INTO ?? (id,batch_no,warehouse_id,status,approval_round) VALUES (1,?,1,5,7)', [name, 'S368'])
+    for (const type of ['INT NOT NULL DEFAULT 0', 'INT UNSIGNED NULL DEFAULT 0', 'INT UNSIGNED NOT NULL DEFAULT 1']) {
+      await conn.query('ALTER TABLE ?? MODIFY approval_round ' + type, [name])
+      await assert.rejects(apply(), /__stock_init_approval_round_368__/)
+      assert.deepEqual(await rows(), [{ id: 1, status: 5, approval_round: 7 }])
+    }
+    await conn.query('ALTER TABLE ?? DROP COLUMN approval_round', [name])
+    await apply()
+    assert.deepEqual((await conn.query(query, [name]))[0], expected)
+    assert.deepEqual(await rows(), [{ id: 1, status: 5, approval_round: 0 }])
+    await conn.query('UPDATE ?? SET approval_round=8 WHERE id=1', [name])
+    await apply()
+    assert.deepEqual(await rows(), [{ id: 1, status: 5, approval_round: 8 }])
+  } finally {
+    try { await conn.query('DROP TABLE IF EXISTS ??', [name]) } finally { await conn.end() }
+  }
+})
