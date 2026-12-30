@@ -2,14 +2,15 @@ import apiClient, { getApiClientBaseRevision, payloadClient as client } from './
 import { getOperationRequestStatusApi } from './operation-requests'
 import { useAuthStore } from '@/store/authStore'
 import type { PaginatedData } from '@/types'
-import type { StockCheck, CreateCheckParams, AbcClassRow, CycleCandidate, CycleRulesResult, CoverageRow, PendingScanCheck, ScanCheckDetail, SaveLocationScansResult } from '@/types/stockcheck'
+import type { StockCheck, CreateCheckParams, CreatedStockcheck, AbcClassRow, CycleCandidate, CycleRulesResult, CoverageRow, PendingScanCheck, ScanCheckDetail, SaveLocationScansResult } from '@/types/stockcheck'
 import { SURPLUS_REQUEST_VERSION } from '@/types/stockcheck'
 import { withRequestKeyHeaders } from '@/lib/requestKey'
 export const getCheckListApi   = (params: object) => client.get<PaginatedData<StockCheck>>('/stockcheck', { params })
 export const getCheckDetailApi = (id: number) => client.get<StockCheck>(`/stockcheck/${id}`)
 export const createCheckApi    = (data: CreateCheckParams, requestKey?: string, config?: Parameters<typeof client.post>[2]) =>
-  client.post<{ id: number }>('/stockcheck', data, {
+  client.post<CreatedStockcheck>('/stockcheck', data, {
     ...config,
+    automaticReplay: false,
     ...(requestKey ? { headers: { ...config?.headers, ...withRequestKeyHeaders(requestKey) } } : {}),
   })
 export const requestCheckApprovalApi = (id: number) =>

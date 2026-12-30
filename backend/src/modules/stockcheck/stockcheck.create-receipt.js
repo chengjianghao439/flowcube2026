@@ -92,10 +92,21 @@ async function assertStockcheckCreateResult(db, receipt, scopeWarehouseIds, {
 }
 
 async function assertStockcheckCreateReceipt(db, receipt, scopeWarehouseIds, context = {}) {
-  if (!CREATE_ACTION.test(String(context.matchedAction ?? '')) || receipt?.status !== 'success') return
-  await assertStockcheckCreateResult(db, receipt, scopeWarehouseIds, {
-    userId: context.requestedUserId, warehouseId: context.requestedWarehouseId, fingerprint: context.requestedFingerprint, action: context.matchedAction,
-  })
+  const { requestedAction, requestedWarehouseId, requestedFingerprint, matchedAction } = context
+  if (CREATE_ACTION.test(String(matchedAction ?? '')) && receipt?.status === 'success') {
+    await assertStockcheckCreateResult(db, receipt, scopeWarehouseIds, {
+      userId: context.requestedUserId, warehouseId: requestedWarehouseId, fingerprint: requestedFingerprint, action: matchedAction,
+    })
+  }
+  // 旧服务、歧义与未限定原仓及内容的查询都不能证明原键可以重试。
+  if (requestedAction !== BASE || (requestedWarehouseId === undefined && requestedFingerprint === undefined)) return
+  const warehouseId = positiveId(requestedWarehouseId)
+  if (!warehouseId || typeof requestedFingerprint !== 'string' || !/^[a-f0-9]{64}$/.test(requestedFingerprint)) {
+    throw new AppError('核对盘点下发结果需要原仓库和完整的请求摘要', 400, 'STOCKCHECK_CREATE_QUERY_INVALID')
+  }
+  assertInScope(scopeWarehouseIds, warehouseId, '盘点单')
+  if (context.ambiguous || (matchedAction && !CREATE_ACTION.test(matchedAction))) throw invalid()
+  receipt.stockcheckCreateVersion = 2
 }
 
 module.exports = { beginStockcheckCreate, assertStockcheckCreateResult, assertStockcheckCreateReceipt }

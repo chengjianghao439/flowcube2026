@@ -132,7 +132,7 @@ const requestStatus = async (req, res, next) => {
     if (/^transfer\.create(?:\.[a-f0-9]{16})?$/.test(String(receiptContext.matchedAction ?? ''))) {
       await require('../transfer/transfer.create-receipt').assertTransferCreateReceipt(require('../../config/db').pool, data, req.user?.warehouseIds ?? null, receiptContext)
     }
-    if (/^stockcheck\.create(?:\.(?:[a-f0-9]{16}|v2))?$/.test(String(receiptContext.matchedAction ?? ''))) {
+    if (receiptContext.requestedAction === 'stockcheck.create' || /^stockcheck\.create(?:\.(?:[a-f0-9]{16}|v2))?$/.test(String(receiptContext.matchedAction ?? ''))) {
       await require('../stockcheck/stockcheck.create-receipt').assertStockcheckCreateReceipt(require('../../config/db').pool, data, req.user?.warehouseIds ?? null, receiptContext)
       const { requireAnyPermission } = require('../../middleware/auth')
       const { PERMISSIONS } = require('../../constants/permissions')

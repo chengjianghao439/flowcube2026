@@ -14,6 +14,29 @@ module.exports = async function stockcheckCreateReplay(t, ctx, q) {
   })).digest('hex')
   const count = async (remarks) => Number((await q('SELECT COUNT(*) AS n FROM inventory_checks WHERE warehouse_id=? AND remark IN (?)', [wh[0], remarks]))[0][0].n)
 
+  await t.test('只有新版服务核对可见仓与完整内容后，才可把无记录识别为可重试', async () => {
+    const probe = (id, hash = digest(null)) => receipt('check-empty', 'stockcheck.create&warehouseId=' + id + '&requestFingerprint=' + hash)
+    const missing = await probe(wh[0])
+    assert.equal(missing.status, 200)
+    assert.equal(missing.response.data.status, 'not_found')
+    assert.equal(missing.response.data.stockcheckCreateVersion, 2)
+    assert.equal((await receipt('check-empty', 'stockcheck.create')).response.data.stockcheckCreateVersion, undefined)
+    assert.equal((await probe(wh[2])).status, 403)
+    assert.equal((await probe(wh[0], 'malformed')).status, 400)
+    assert.equal((await probe(wh[0] + 'a')).status, 400)
+  })
+
+  await t.test('历史动作命中两笔时不能把歧义当作没有记录', async () => {
+    const key = 'check-ambiguous'
+    const variants = ['1111111111111111', '2222222222222222']
+    for (const part of variants) await q('INSERT INTO operation_requests (request_key,action,user_id,status) VALUES (?,?,?,0)',
+      [suffix + key, 'stockcheck.create.' + part, uid])
+    const ambiguous = await receipt(key, 'stockcheck.create&warehouseId=' + wh[0] + '&requestFingerprint=' + digest(null))
+    assert.equal(ambiguous.status, 409)
+    assert.equal(ambiguous.response.code, 'STOCKCHECK_CREATE_RECEIPT_INVALID')
+    assert.equal(ambiguous.response.data?.stockcheckCreateVersion, undefined)
+  })
+
   await t.test('并发不同内容只允许一单落库，拒绝方拿不到另一张单，原请求仍能核对', async () => {
     const key = 'check-conflict'
     const remarks = [suffix + '-first', suffix + '-second']
@@ -32,6 +55,7 @@ module.exports = async function stockcheckCreateReplay(t, ctx, q) {
     const checked = await verify(wh[0], fingerprint)
     assert.equal(checked.status, 200)
     assert.deepEqual(checked.response.data.data, original)
+    assert.equal(checked.response.data.stockcheckCreateVersion, 2)
     assert.equal((await verify(wh[0], digest(remarks[1 - winner]))).status, 409)
     assert.equal((await verify(wh[1], fingerprint)).status, 409)
     const retry = await submit(key, { ...base, remark: remarks[winner] })

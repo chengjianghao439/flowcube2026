@@ -4,7 +4,7 @@ export const OPERATION_CLOCK_MARGIN_MS = 120000
 export const TERMINAL_MAX_COUNT = 4096
 export const TERMINAL_MAX_BYTES = 1024 * 1024
 const CLOCK_KEY = 'flowcube-critical-terminal-clock-v2'
-const PREFIXES = ['flowcube-inventory-outbound-v1:terminal:', 'pda_owned_terminal_v3:', 'flowcube-ordinary-sale-v1:terminal:', 'flowcube-procurement-intent-v1:terminal:']
+const PREFIXES = ['flowcube-inventory-outbound-v1:terminal:', 'pda_owned_terminal_v3:', 'flowcube-ordinary-sale-v1:terminal:', 'flowcube-procurement-intent-v1:terminal:', 'flowcube-stockcheck-create-v1:terminal:']
 type RecordObject = Record<string, unknown>
 export interface TerminalReservation { key: string; requestHash: string; createdAt: number; requestSnapshot: string }
 export interface CompactTerminal { terminalVersion: 2; requestHash: string; createdAt: number; state: 'reserved' | 'success' | 'failed'; clockSeal?: number }

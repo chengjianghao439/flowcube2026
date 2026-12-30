@@ -64,6 +64,13 @@ export interface CreateCheckParams {
   warehouseId: number; warehouseName: string; remark?: string
   checkType?: 1 | 2; scopeType?: 'abc' | 'zone' | 'manual' | 'location' | null; scopeValue?: string | null; productIds?: number[]; locationIds?: number[]
 }
+export interface CreatedStockcheck {
+  id: number
+  checkNo: string
+  status: 1
+  warehouseId: number
+  requestFingerprint: string
+}
 export interface AbcClassRow {
   id?: number
   warehouseId: number; warehouseName: string; productId: number; productCode: string; productName: string

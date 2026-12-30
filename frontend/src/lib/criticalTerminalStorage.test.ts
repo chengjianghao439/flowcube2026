@@ -199,3 +199,15 @@ test('不允许把bootstrap时间封进reserved，取消未发送槽不能误删
  localStorage.setItem(prefix+'key',JSON.stringify({...slot,clockSeal:NOW}));localStorage.removeItem('flowcube-critical-terminal-clock-v2')
  await expect(cancelUnsentTerminalSlot(prefix+'key',r)).rejects.toThrow('记录损坏');await expect(reserveTerminalSlot(prefix+'new',record('new'))).rejects.toThrow('最高时间记录损坏');expect(localStorage.getItem(prefix+'key')).not.toBeNull();expect(ticket.createdAt).toBe(NOW)
 })
+
+test('盘点与其他作业共用容量和时钟，保留未决位，只回收已经确认且过期的盘点', async () => {
+ const scope='flowcube-stockcheck-create-v1:terminal:'
+ const expired=scope+'past', active=scope+'pending', unrelated='flowcube-stockcheck-create-v1:request:pending'
+ localStorage.setItem(expired,JSON.stringify(marker('success',NOW-8*DAY)))
+ localStorage.setItem(active,JSON.stringify(marker('reserved',NOW-8*DAY)))
+ localStorage.setItem(unrelated,'pending')
+ await reserveTerminalSlot(prefix+'next',record())
+ expect(localStorage.getItem(expired)).toBeNull()
+ expect(compactTerminalAt(active)?.state).toBe('reserved')
+ expect(localStorage.getItem(unrelated)).toBe('pending')
+})
