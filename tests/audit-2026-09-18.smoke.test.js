@@ -629,6 +629,15 @@ async function main() {
       (e) => { assert.equal(e.statusCode, 400); assert.match(e.message, /重复明细行/); return true },
     )
 
+    // 同一夹具只给销售行记了 4 件已占，未创建有效预占。修复重复行后必须继续拒绝账本不符。
+    await assert.rejects(
+      () => saleSvc.requestAdjustment(saleId, {
+        items: [{ productId: f.productId, quantity: 10, unitPrice: 20, amount: 200 }],
+        operator, requestKey: unique('RK'), scopeWarehouseIds: null,
+      }),
+      { statusCode: 409, code: 'SALE_RESERVATION_LEDGER_MISMATCH' },
+    )
+
     const [[agg]] = await conn.query(
       'SELECT COALESCE(SUM(reserved_qty),0) q, COUNT(*) n FROM sale_order_items WHERE order_id=?', [saleId])
     assert.equal(Number(agg.n), 1, '被拒的改单不得把明细重建出两行')

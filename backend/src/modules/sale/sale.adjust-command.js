@@ -671,8 +671,6 @@ async function executeAdjustmentWithConn(conn, id, input, helpers, { ownsTransac
       'SALE_ADJUSTMENT_APPROVAL_REQUIRED',
     )
   }
-  // 申请至确认之间可能有其他任务完成。已锁定销售单，在重建行或释放预占前重新核对。
-  await assertReservationLedger(conn, orderRow, authRows, { checkRemovedReturns: targetTaskId != null })
   const hydrated = await hydrateSaleInput(conn, {
     customerId: orderRow.customer_id,
     warehouseId: orderRow.warehouse_id,
@@ -681,6 +679,8 @@ async function executeAdjustmentWithConn(conn, id, input, helpers, { ownsTransac
   })
   items = hydrated.items
   assertNoDuplicateSaleItemLines(items, orderRow.warehouse_id)
+  // 新明细须先通过仓域和重复行校验。单头仍在锁内，在重建、增减预占前复核原单账本。
+  await assertReservationLedger(conn, orderRow, authRows, { checkRemovedReturns: targetTaskId != null })
   if (targetTaskId != null && !commercial) {
     return await adjustSingleTaskWithinTransaction(conn, {
       orderRow,
