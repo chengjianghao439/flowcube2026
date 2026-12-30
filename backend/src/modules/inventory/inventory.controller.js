@@ -16,18 +16,8 @@ async function reservations(req, res, next) {
 
 async function trace(req, res, next) {
   try {
-    const productId = +req.params.productId
-    if (!productId) return res.status(400).json({ success: false, message: 'productId 无效', data: null })
-    const q = req.query || {}
-    const includeLegacy = q.includeLegacy === '1' || q.includeLegacy === 'true'
-    const containerId = q.containerId ? +q.containerId : null
-    const sourceType = q.sourceType ? String(q.sourceType) : null
-    const sourceRefId = q.sourceRefId != null && q.sourceRefId !== '' ? +q.sourceRefId : null
-    const result = await svc.traceByProductId(productId, {
-      containerId: containerId || null,
-      sourceType: sourceType || null,
-      sourceRefId: Number.isFinite(sourceRefId) && sourceRefId > 0 ? sourceRefId : null,
-      includeLegacy,
+    const result = await svc.traceByProductId(Number(req.params.productId), {
+      ...require('./inventory.read-params').traceFilters(req.query),
       scopeWarehouseIds: effectiveScopeOf(req),
     })
     return successResponse(res, result, '查询成功')
@@ -36,11 +26,8 @@ async function trace(req, res, next) {
 
 async function checkConsistency(req, res, next) {
   try {
-    const q = req.query || {}
     const result = await svc.checkStockConsistency({
-      productId: q.productId ? +q.productId : null,
-      warehouseId: q.warehouseId ? +q.warehouseId : null,
-      limit: q.limit ? +q.limit : 500,
+      ...require('./inventory.read-params').consistencyFilters(req.query),
       scopeWarehouseIds: effectiveScopeOf(req),
     })
     return successResponse(res, result, result.ok ? '缓存与容器一致' : '发现差异')
@@ -60,19 +47,9 @@ async function resyncStock(req, res, next) {
 
 async function stock(req, res, next) {
   try {
-    let productIds = null
-    if (req.query.productIds !== undefined) {
-      const tokens = typeof req.query.productIds === 'string' ? req.query.productIds.split(',') : []
-      if (!tokens.length || tokens.length > 100 || !tokens.every(t => /^[1-9]\d*$/.test(t) && Number.isSafeInteger(Number(t)))) {
-        return res.status(400).json({ success: false, message: '商品编号必须为 1 至 100 个正整数', data: null })
-      }
-      productIds = [...new Set(tokens.map(Number))]
-    }
     const result = await svc.getStock({
-      productIds,
       ...require('../../utils/pagination').listPagination(req.query),
-      keyword: req.query.keyword||'',
-      warehouseId: req.query.warehouseId ? +req.query.warehouseId : null,
+      ...require('./inventory.read-params').stockListFilters(req.query),
       scopeWarehouseIds: effectiveScopeOf(req),
     })
     return successResponse(res, result, '查询成功')
@@ -120,11 +97,10 @@ async function adjust(req, res, next) {
 
 async function containers(req, res, next) {
   try {
-    const productId   = req.query.productId   ? +req.query.productId   : null
-    const warehouseId = req.query.warehouseId ? +req.query.warehouseId : null
-    if (!productId) return res.status(400).json({ success: false, message: '缺少 productId', data: null })
-    const includeLegacy = req.query.includeLegacy === '1' || req.query.includeLegacy === 'true'
-    const result = await svc.getContainers({ productId, warehouseId, includeLegacy, scopeWarehouseIds: effectiveScopeOf(req) })
+    const result = await svc.getContainers({
+      ...require('./inventory.read-params').containerFilters(req.query),
+      scopeWarehouseIds: effectiveScopeOf(req),
+    })
     return successResponse(res, result, '查询成功')
   } catch(e){next(e)}
 }
@@ -345,8 +321,7 @@ async function replenishment(req, res, next) {
 
 async function stockPolicies(req, res, next) {
   try {
-    const productId = req.query.productId ? +req.query.productId : null
-    if (!productId) return res.status(400).json({ success: false, message: '缺少 productId', data: null })
+    const productId = require('./inventory.read-params').requiredProduct(req.query)
     const result = await svc.getStockPolicies({ productId, scopeWarehouseIds: effectiveScopeOf(req) })
     return successResponse(res, result, '查询成功')
   } catch (e) { next(e) }

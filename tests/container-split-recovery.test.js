@@ -381,7 +381,21 @@ test('真实split路由保留写权限并委派原键、完整body、设备仓�
   const req = { params: { id: '11' }, body: { qty: 3, remark: '原备注', printLabel: true, targetContainerId: 12 }, headers: { 'x-client': 'pda', 'x-pda-session': 'offline-ticket', 'x-request-key': ' original ' }, user: { userId: 9, roleId: 5, roleCode: 'preset_warehouse_operator', realName: '离线员工', warehouseIds: [8] } }
   assert.equal((await invoke(req)).data.sourceBarcode, 'I11')
   assert.deepEqual(delegated[0], [11, { qty: 3, remark: '原备注', printLabel: true, targetContainerId: 12, userId: 9, userName: '离线员工', requestKey: 'original', isPda: true, pdaWarehouseId: 8 }, [8]])
+  grants.push(permissions.INVENTORY_CONTAINER_MOVE)
+  for (const [path, key] of [
+    ['/containers/:id/split', 'id'], ['/containers/:id/split-cases', 'id'], ['/containers/:containerId/location', 'containerId'],
+  ]) {
+    const route = router.stack.find(layer => layer.route?.path === path).route.stack
+    for (const raw of ['11e0', '11.0', '0', '011', '-1', '9007199254740993']) {
+      const bad = { ...req, params: { [key]: raw }, body: {} }
+      await assert.rejects(async () => {
+        for (const { handle } of route.slice(0, -1)) await runMiddleware(handle, bad)
+      }, e => e.statusCode === 400 && e.code === 'INVALID_ID', path + ' ' + raw)
+    }
+  }
   grants.pop()
+  grants.pop()
+  await assert.rejects(invoke({ ...req, params: { id: '11e0' } }), e => e.code === 'PERMISSION_DENIED')
   await assert.rejects(invoke({ ...req }), e => e.code === 'PERMISSION_DENIED')
   grants.splice(0, 1, permissions.INVENTORY_CONTAINER_SPLIT)
   await assert.rejects(invoke({ ...req }), e => e.code === 'WAREHOUSE_OPERATOR_REQUIRED')

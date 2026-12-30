@@ -39,6 +39,7 @@ module.exports = async function inventoryDeviceScope({ actor, roleId, check, ins
     const both = [own, other].sort((a, b) => a - b)
     const read = (path, token) => req('inventory', path, 'GET', undefined, user, undefined, token)
     const pda = (path, method = 'GET', body) => req('inventory', path, method, body, user, undefined, session.sessionToken)
+    await require('./inventoryIdentifiers')({ productId, boxes, own, other, read, pda, verify })
     const stock = '/stock?productIds=' + productId
     const policy = '/stock-policies?productId=' + productId
     const plan = '/procurement-plan?keyword=' + code
