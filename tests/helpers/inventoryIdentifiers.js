@@ -47,7 +47,13 @@ module.exports = async function inventoryIdentifiers({ productId, boxes, own, ot
   for (const query of ['page=1.5','page=1&page=2','pageSize[]=1','page=-1','page=','pageSize=0','page=9007199254740991&pageSize=2']) {
     verify('待确认条码拒绝无效页码 ' + query, (await pda(pending + '?' + query)).status, 400)
   }
+  for (const query of ['includeRevision=1','page=1&includeRevision[]=1','page=1&includeRevision=2','page=1&includeRevision=1&includeRevision=1']) {
+    verify('待确认条码拒绝错误版本参数 ' + query, (await pda(pending + '?' + query)).status, 400)
+  }
+  const versioned = await pda(pending + '?page=1&pageSize=1&includeRevision=1')
+  verify('分页可取当前清单版本', [versioned.status, /^[A-F0-9]{64}$/.test(versioned.data?.revision)], [200, true])
   const first = await pda(pending + '?page=1&pageSize=500')
+  verify('未请求清单版本不增加字段', Object.hasOwn(first.data, 'revision'), false)
   verify('分页保留历史上限', [first.status, first.data?.page, first.data?.pageSize], [200, 1, 200])
   verify('不传分页仍返回数组', Array.isArray((await pda(pending)).data), true)
   verify('路径无效时先验证设备', (await read('/trace/1e0', '')).status, 403)
