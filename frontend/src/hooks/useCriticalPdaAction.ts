@@ -12,6 +12,7 @@ import { criticalTerminalKey, readCriticalTerminal } from '@/lib/pendingRequestS
 import { assertPackageReceipt, isPackageReceiptRecord, isPackManagedAction, readPackageReceipt } from '@/lib/pdaPackRecovery'
 import { SURPLUS_REQUEST_VERSION } from '@/types/stockcheck'
 import { assertOutboundReceipt, outboundTarget, readOutboundBody } from '@/lib/pdaMiscOutboundRecovery'
+import { assertInitFailure, assertInitReceipt, isInitAction, readInitWork } from '@/lib/pdaStockInitRecovery'
 import { assertShortageFailure, assertShortageReceipt, isShortageAction, readShortageBody } from '@/lib/pdaShortageRecovery'
 
 function isUncertain(e: unknown) {
@@ -56,6 +57,7 @@ const resource = (record: PendingRequestRecord) => {
   return receive ? { type: 'inbound_task', id: Number(receive[1]), kind: 'receive' } : null
 }
 export function assertReceiptIdentity(record: PendingRequestRecord, receipt: OperationRequestStatus, origin: 'response' | 'lookup' = 'response') {
+  if (isInitAction(record.action)) return assertInitReceipt(record, receipt, origin === 'lookup')
   if (isShortageAction(record.action)) return assertShortageReceipt(record, receipt, origin === 'lookup')
   if (outboundTarget(record.action)) return assertOutboundReceipt(record, receipt, origin === 'lookup')
   if (isPackageReceiptRecord(record)) return assertPackageReceipt(record, receipt, origin === 'lookup')
@@ -106,7 +108,7 @@ export function assertReceiptIdentity(record: PendingRequestRecord, receipt: Ope
 export const sameDeviceCode = (record: PendingRequestRecord) => !record.endpoint || record.deviceCode === deviceIdentity().deviceCode
 export const sameReceiptDevice = (record: PendingRequestRecord) => sameDeviceCode(record)
   && (!isPackManagedAction(record) || record.deviceWarehouseId == null || record.deviceWarehouseId === deviceIdentity().deviceWarehouseId)
-  && (!(outboundTarget(record.action) || isShortageAction(record.action)) || sameBoundWarehouse(record))
+  && (!(isInitAction(record.action) || outboundTarget(record.action) || isShortageAction(record.action)) || sameBoundWarehouse(record))
 const sameDevice = (record: PendingRequestRecord) => sameDeviceCode(record) && (!record.endpoint || record.deviceWarehouseId === deviceIdentity().deviceWarehouseId)
 
 export const sameBoundWarehouse = (record: PendingRequestRecord) =>
@@ -123,7 +125,7 @@ type ServerStateResult<T> = { effective: true; data?: T; message?: string } | { 
 type ResolveServerState<T> = (ctx: { record: PendingRequestRecord; operationStatus?: OperationRequestStatus | null; error?: unknown }) => Promise<ServerStateResult<T> | null | undefined>
 type RecoveryExecutor<T> = (record: PendingRequestRecord, requestKey: string, config: AxiosRequestConfig) => Promise<T>
 
-export function useCriticalPdaAction<T>({ action, requestAction, label, onConfirmed, onRejected, active = true, retryExecutor, requireBoundWarehouse = false }: {
+export function useCriticalPdaAction<T>({ action, requestAction, label, onConfirmed, onRejected, active = true, retryExecutor, requireBoundWarehouse = isInitAction(action) }: {
   action: string; requestAction?: string; label: string
   onConfirmed?: (data: T, ctx: ConfirmContext) => void | Promise<void>
   onRejected?: (message: string) => void | Promise<void>
@@ -178,6 +180,7 @@ export function useCriticalPdaAction<T>({ action, requestAction, label, onConfir
     const bindingGen = getDeviceBindingGeneration()
     if (record?.endpoint) {
       if (record.action !== action || record.requestAction !== statusAction) throw Error('原操作的单据定位不一致，请保留记录并核对')
+      if (isInitAction(action) && !readInitWork(record)) throw Error('原期初记录不完整，请保留记录并核对')
       if (isShortageAction(action) && !readShortageBody(record)) throw Error('原报缺记录缺少明细，请保留记录并核对')
       if (outboundTarget(action) && !readOutboundBody(record)) throw Error('原出库记录缺少定位信息，请保留记录并核对')
       const expected = resource(record)
@@ -239,6 +242,10 @@ export function useCriticalPdaAction<T>({ action, requestAction, label, onConfir
       : await getOperationRequestStatusApi(record.requestKey, receiptAction(record), captured.config)
     if (!captured.current()) return null
     if (!isPackage) assertReceiptIdentity(record, status, 'lookup')
+    if (status.status === 'failed' && isInitAction(record.action)) {
+      await assertInitFailure(record, status, bodyFingerprint)
+      if (!captured.current()) return null
+    }
     if (status.status === 'failed' && isShortageAction(record.action)) {
       await assertShortageFailure(record, status, bodyFingerprint)
       if (!captured.current()) return null
@@ -308,6 +315,7 @@ export function useCriticalPdaAction<T>({ action, requestAction, label, onConfir
       }
       checkWarehouse()
       if (record.metadata?.requestBody !== undefined) record.requestFingerprint = await bodyFingerprint(requestIdentity(record))
+      if (isInitAction(action) && !readInitWork(record)) throw Error('期初记录不完整或数量异常，请重新核对')
       if (!initial.current()) throw Error('账号或服务器已变化，本次没有发送')
       if (!initial.owner.userId) throw Error('请先登录原账号再提交')
       checkWarehouse()
@@ -354,6 +362,9 @@ export function useCriticalPdaAction<T>({ action, requestAction, label, onConfir
     try {
       const receipt = await query(pendingRecord, captured)
       if (receipt?.status !== 'not_found') return receipt
+      if (isInitAction(pendingRecord.action) && receipt.stockInitReceiptVersion !== 1) {
+        throw Error('当前服务无法确认原期初操作，请保留记录继续查询')
+      }
       const age = Date.now() - Date.parse(pendingRecord.createdAt)
       if (!Number.isFinite(age) || age < -120000 || age >= 7 * 86400000 - 120000) throw Error('原操作已超出安全重试时限，请只查询并人工核对')
       if (!captured.owner.userId) throw Error('请回原账号核对原结果')
@@ -369,6 +380,9 @@ export function useCriticalPdaAction<T>({ action, requestAction, label, onConfir
         if (captured.current()) { setPhase('pending'); setPhaseMessage(`原操作仍待确认。${(e as Error).message || '请继续查询原结果。'}`) }
         // 盘盈预检拒绝会写失败回执。只凭原键查询的终态解除阻断，不能把重发时的错误当作原结果。
         const error = e as { status?: number; code?: string } | null
+        if (captured.current() && isInitAction(pendingRecord.action) && [400, 409].includes(error?.status ?? 0)) {
+          return await query(pendingRecord, captured)
+        }
         if (captured.current() && isShortageAction(pendingRecord.action) &&
           error?.status === 400 && error.code === 'SHORTAGE_QTY_INVALID') {
           return await query(pendingRecord, captured)

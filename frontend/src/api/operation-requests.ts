@@ -9,6 +9,8 @@ export interface OperationRequestStatus {
   resourceId?: number | null
   stockcheckCreateVersion?: number
   shortageFailureFingerprint?: string
+  stockInitFailureFingerprint?: string
+  stockInitReceiptVersion?: number
   printIssueVersion?: number
   printIssueTimeMs?: number
 }

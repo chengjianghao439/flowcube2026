@@ -348,3 +348,56 @@ test.each(['package.finish', 'package.print-label'])('共用设备换仓时隐�
     expect(critical.pendingRecord?.requestKey).toBe(key)
   } finally { await clearDeviceBinding() }
 })
+
+test('期初落账断线重挂：旧服务查无、错单、无据拒绝均保留原键，重发后拒绝须另查原键', async () => {
+  await act(async () => root.unmount())
+  action = 'stock_init.complete.42'
+  const original = {
+    batchId: 42, batchNo: 'INIT-TEST', warehouseId: 8, kind: 'complete', expectedReviewVersion: 'a'.repeat(64),
+  }
+  const switchTo = (warehouseId: number) => saveDeviceSession({ token: crypto.randomUUID(), warehouseId, scopes: [], expiresAt: null }, true)
+  await saveDeviceCredential('TEST-INIT', crypto.randomUUID())
+  await switchTo(8)
+  await mount()
+  try {
+    await act(async () => {
+      await critical.run(async () => { throw new Error('断线') }, { taskId: original.batchId, requestBody: original })
+    })
+    await waitForPackLookup()
+    const key = critical.pendingRecord!.requestKey
+    expect(api.receipt).toHaveBeenCalledWith(key, action, expect.anything())
+    await act(async () => { await expect(critical.retryPending()).rejects.toThrow('当前服务') })
+    expect(api.retry).not.toHaveBeenCalled()
+    await act(async () => root.unmount())
+    api.receipt.mockClear()
+    await switchTo(7)
+    await mount()
+    expect(critical.pendingRecord).toBeNull()
+    expect(critical.submitBlocked).toBe(true)
+    expect(api.receipt).not.toHaveBeenCalled()
+    await act(async () => root.unmount())
+    await switchTo(8)
+    const failed = { status: 'failed', data: null, resourceType: 'stock_init_batch', resourceId: 42, message: '期初未落账' }
+    api.receipt.mockResolvedValue(failed)
+    await mount()
+    await waitForPackLookup()
+    expect(critical.pendingRecord?.requestKey).toBe(key)
+    api.receipt.mockResolvedValue({ ...failed, stockInitFailureFingerprint: 'a'.repeat(16) })
+    await act(async () => { await critical.confirmPending() })
+    expect(critical.pendingRecord?.requestKey).toBe(key)
+    api.receipt.mockResolvedValue({ ...failed, status: 'success', data: { ...original, id: 42, batchNo: 'OTHER', status: 3 } })
+    await act(async () => { await critical.confirmPending() })
+    expect(critical.pendingRecord?.requestKey).toBe(key)
+    expect(api.confirmed).not.toHaveBeenCalled()
+    api.receipt.mockResolvedValueOnce({ status: 'not_found', data: null, stockInitReceiptVersion: 1 })
+      .mockResolvedValueOnce({ ...failed, stockInitFailureFingerprint: '4d58c1d4ed4ca245' })
+    api.retry.mockRejectedValueOnce(Object.assign(Error('过期'), { status: 409 }))
+    await act(async () => { await critical.retryPending() })
+    expect(api.retry).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      requestKey: key, metadata: expect.objectContaining({ requestBody: original }),
+    }), key, expect.anything())
+    expect(critical.pendingRecord).toBeNull()
+    expect(critical.lastErrorMessage).toBe('期初未落账')
+    expect(api.confirmed).not.toHaveBeenCalled()
+  } finally { await clearDeviceBinding() }
+})

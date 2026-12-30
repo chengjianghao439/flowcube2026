@@ -2,6 +2,7 @@ import { useCallback, useMemo, useSyncExternalStore } from 'react'
 import { useAuthStore } from '@/store/authStore'
 import { getApiClientBaseRevision, subscribeApiClientBaseURL } from '@/api/client'
 import { currentApiEndpoint } from '@/lib/apiEndpoint'
+import { isInitAction, readInitWork } from '@/lib/pdaStockInitRecovery'
 import { outboundTarget, readOutboundBody } from '@/lib/pdaMiscOutboundRecovery'
 import { isShortageAction, readShortageBody } from '@/lib/pdaShortageRecovery'
 
@@ -67,6 +68,7 @@ function isRecord(value: unknown): value is PendingRequestRecord {
 function validOwnedBinding(item: PendingRequestRecord) {
   if (!item.endpoint || typeof item.requestAction !== 'string') return false
   if (isShortageAction(item.action)) return !!readShortageBody(item)
+  if (isInitAction(item.action)) return !!readInitWork(item)
   if (outboundTarget(item.action)) return !!readOutboundBody(item)
   const receive = /^inbound\.receive\.([1-9]\d*)$/.exec(item.action)
   if (receive) return item.metadata?.taskId === Number(receive[1]) && [item.action, 'inbound.receive'].includes(item.requestAction)
