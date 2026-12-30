@@ -120,10 +120,11 @@ export interface InventoryQueryContainer {
   productBindings?: InventoryProductBindingSummary[]
 }
 
-export const queryInventoryByBarcodeApi = async (barcode: string) =>
+export const queryInventoryByBarcodeApi = async (barcode: string, signal?: AbortSignal) =>
   apiClient.get<InventoryQueryContainer[]>(`/inventory/query-by-barcode`, {
-    params: { barcode },
+    params: { barcode }, signal,
     skipGlobalError: true,
+    headers: { 'X-Client': 'pda' },
   })
 
 export interface InventoryLocationQueryResult {
@@ -143,9 +144,9 @@ export interface InventoryLocationQueryResult {
   containers: InventoryQueryContainer[]
 }
 
-export const queryInventoryByLocationApi = async (code: string) =>
+export const queryInventoryByLocationApi = async (code: string, signal?: AbortSignal) =>
   apiClient.get<InventoryLocationQueryResult>('/inventory/query-by-location', {
-    params: { code },
+    params: { code }, signal,
     skipGlobalError: true,
     headers: { 'X-Client': 'pda' },
   })
@@ -225,16 +226,16 @@ export interface InventoryRackQueryResult {
   containers: InventoryQueryContainer[]
 }
 
-export const queryInventoryByProductKeywordApi = async (keyword: string) =>
+export const queryInventoryByProductKeywordApi = async (keyword: string, signal?: AbortSignal) =>
   apiClient.get<ProductInventoryQueryGroup[]>('/inventory/query-by-product', {
-    params: { keyword },
+    params: { keyword }, signal,
     skipGlobalError: true,
     headers: { 'X-Client': 'pda' },
   })
 
-export const queryInventoryByRackApi = async (code: string) =>
+export const queryInventoryByRackApi = async (code: string, signal?: AbortSignal) =>
   apiClient.get<InventoryRackQueryResult>('/inventory/query-by-rack', {
-    params: { code },
+    params: { code }, signal,
     skipGlobalError: true,
     headers: { 'X-Client': 'pda' },
   })

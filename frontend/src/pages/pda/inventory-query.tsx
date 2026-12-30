@@ -13,38 +13,25 @@
  */
 import { PdaQuantityBadge } from '@/components/pda/PdaQuantityBadge'
 import { qty as formatQty } from '@/lib/format'
-import { useState, useCallback, type FormEvent } from 'react'
+import { useSyncExternalStore, useCallback, type FormEvent } from 'react'
 import { MapPin, Search, Layers, Star, Link2, Package } from 'lucide-react'
 import { useNavigate } from 'react-router-dom'
 import PdaHeader from '@/components/pda/PdaHeader'
 import PdaCard from '@/components/pda/PdaCard'
 import PdaBottomBar from '@/components/pda/PdaBottomBar'
-import PdaScanner, { type PdaScanOutcome } from '@/components/pda/PdaScanner'
+import PdaScanner from '@/components/pda/PdaScanner'
 import PdaSegmentedControl from '@/components/pda/PdaSegmentedControl'
 import PdaFlash from '@/components/pda/PdaFlash'
 import PdaProductIdentity from '@/components/pda/PdaProductIdentity'
 import { PdaEmptyCard } from '@/components/pda/PdaEmptyState'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
-import { usePdaFeedback } from '@/hooks/usePdaFeedback'
+import { getDeviceBindingGeneration, getDeviceBindingSnapshot, getDeviceSession, subscribeDeviceBinding } from '@/lib/pdaDeviceBinding'
+import { useInventoryLookup } from './useInventoryLookup'
 import { usePdaRole } from '@/hooks/usePdaRole'
 import { useAuthStore } from '@/store/authStore'
 import { PERMISSIONS } from '@/lib/permission-codes'
-import {
-  queryInventoryByBarcodeApi,
-  queryInventoryByLocationApi,
-  queryInventoryByRackApi,
-  queryInventoryByProductKeywordApi,
-  type InventoryLocationQueryResult,
-  type InventoryRackQueryResult,
-  type InventoryQueryContainer,
-  type InventoryProductBindingSummary,
-  type ProductInventoryQueryGroup,
-} from '@/api/inventory'
-import { parseBarcode } from '@/utils/barcode'
-import { formatPdaInventoryError, PDA_INVENTORY_NOT_FOUND } from '@/utils/displayFormatters'
-
-type QueryMode = 'scan' | 'product'
+import type { InventoryQueryContainer, InventoryProductBindingSummary, ProductInventoryQueryGroup } from '@/api/inventory'
 
 function formatBindingLabel(b: InventoryProductBindingSummary): string {
   const rackPart = b.rackCode ? `货架 ${b.rackCode}` : '货架'
@@ -206,217 +193,43 @@ function ProductGroupCard({
 }
 
 export default function PdaInventoryQueryPage() {
-  const navigate = useNavigate()
-  const { flash, err, ok } = usePdaFeedback()
   const user = useAuthStore(s => s.user)
-  const { canAny } = usePdaRole()
-  const canBindRack = !user || canAny([
+  const generation = useAuthStore(s => s.sessionGeneration)
+  useSyncExternalStore(subscribeDeviceBinding, getDeviceBindingSnapshot, getDeviceBindingSnapshot)
+  const warehouseId = getDeviceSession()?.warehouseId ?? 0
+  const { can, canAny } = usePdaRole()
+  const canRead = !!user && can(PERMISSIONS.INVENTORY_VIEW)
+  const canBindRack = !!user && canAny([
     PERMISSIONS.RACK_UPDATE,
     PERMISSIONS.LOCATION_UPDATE,
     PERMISSIONS.INVENTORY_CONTAINER_MOVE,
   ])
 
-  const [mode, setMode] = useState<QueryMode>('scan')
-  const [keyword, setKeyword] = useState('')
-  const [results, setResults] = useState<InventoryQueryContainer[] | null>(null)
-  const [locationResult, setLocationResult] = useState<InventoryLocationQueryResult | null>(null)
-  const [rackResult, setRackResult] = useState<InventoryRackQueryResult | null>(null)
-  const [productResults, setProductResults] = useState<ProductInventoryQueryGroup[] | null>(null)
-  const [lastQuery, setLastQuery] = useState('')
-  const [querying, setQuerying] = useState(false)
+  const key = [user?.id, generation, getDeviceBindingGeneration(), warehouseId, canRead, canBindRack].join(':')
+  return <InventoryQuerySession key={key} warehouseId={warehouseId} canRead={canRead} canBindRack={canBindRack} />
+}
 
-  const clearAllResults = useCallback(() => {
-    setResults(null)
-    setLocationResult(null)
-    setRackResult(null)
-    setProductResults(null)
-    setLastQuery('')
-  }, [])
-
-  const runProductSearch = useCallback(async (raw: string): Promise<PdaScanOutcome> => {
-    const kw = raw.trim()
-    if (!kw || querying) return 'ignored'
-    setQuerying(true)
-    try {
-      const list = await queryInventoryByProductKeywordApi(kw)
-      setResults(null)
-      setLocationResult(null)
-      setRackResult(null)
-      setProductResults(list)
-      setLastQuery(kw)
-      if (list.length === 0) {
-        err(`未找到匹配「${kw}」的商品`)
-        return 'rejected'
-      }
-      ok(`找到 ${list.length} 种商品`)
-      return 'accepted'
-    } catch (e: unknown) {
-      clearAllResults()
-      setLastQuery(kw)
-      err(formatPdaInventoryError(e))
-      return 'rejected'
-    } finally {
-      setQuerying(false)
-    }
-  }, [clearAllResults, err, ok, querying])
-
-  const doScanQuery = useCallback(async (raw: string): Promise<PdaScanOutcome> => {
-    const bc = raw.trim()
-    if (!bc || querying) return 'ignored'
-    if (mode === 'product') {
-      setKeyword(bc)
-      return runProductSearch(bc)
-    }
-
-    setQuerying(true)
-    const parsed = parseBarcode(bc)
-    try {
-      // 1) 货架条码（H… / RCK…）
-      if (parsed.type === 'rack') {
-        const rackData = await queryInventoryByRackApi(bc)
-        setResults(null)
-        setLocationResult(null)
-        setProductResults(null)
-        setRackResult(rackData)
-        setLastQuery(rackData.rack.code)
-        ok(`货架 ${rackData.rack.code}：已绑 ${rackData.summary.bindingCount} 项，在库 ${rackData.summary.containerCount} 箱`)
-        return 'accepted'
-      }
-
-      // 2) 库位条码（R… / LOC…）
-      if (parsed.type === 'location') {
-        const locData = await queryInventoryByLocationApi(bc)
-        if (locData?.location) {
-          setResults(null)
-          setRackResult(null)
-          setProductResults(null)
-          setLocationResult(locData)
-          setLastQuery(locData.location.code)
-          if (locData.summary.containerCount === 0) {
-            ok(`库位 ${locData.location.code} 当前无在库货物`)
-          } else {
-            ok(`库位 ${locData.location.code}：${locData.summary.containerCount} 箱 / ${locData.summary.skuCount} 种商品`)
-          }
-          return 'accepted'
-        }
-        clearAllResults()
-        setLastQuery(bc)
-        err(`未找到库位 ${bc}，请核对库位条码后重试`)
-        return 'rejected'
-      }
-
-      // 3) 商品条码（P… / PRD…）直接按商品找货
-      if (parsed.type === 'product') {
-        const list = await queryInventoryByProductKeywordApi(bc)
-        setResults(null)
-        setLocationResult(null)
-        setRackResult(null)
-        setProductResults(list)
-        setLastQuery(bc)
-        if (list.length === 0) {
-          err(`未找到商品条码 ${bc}`)
-          return 'rejected'
-        }
-        ok(`找到 ${list.length} 种商品`)
-        return 'accepted'
-      }
-
-      // 4) 明确容器条码（I… / B… / CNT…）
-      if (parsed.type === 'container') {
-        const list = await queryInventoryByBarcodeApi(bc)
-        setLocationResult(null)
-        setRackResult(null)
-        setProductResults(null)
-        setResults(list)
-        setLastQuery(bc)
-        if (list.length === 0) {
-          err(PDA_INVENTORY_NOT_FOUND)
-          return 'rejected'
-        }
-        ok(`找到 ${list.length} 个库存条码`)
-        return 'accepted'
-      }
-
-      // 5) 未知格式（可能是库位编码、货架编码、商品 EAN 条码/品号或历史箱码）：按库位 → 货架 → 商品 → 容器依次回退
-      try {
-        const locData = await queryInventoryByLocationApi(bc)
-        if (locData?.location) {
-          setResults(null)
-          setRackResult(null)
-          setProductResults(null)
-          setLocationResult(locData)
-          setLastQuery(locData.location.code)
-          ok(`库位 ${locData.location.code}：${locData.summary.containerCount} 箱`)
-          return 'accepted'
-        }
-      } catch {
-        // 继续尝试货架与商品
-      }
-
-      try {
-        const rackData = await queryInventoryByRackApi(bc)
-        if (rackData?.rack) {
-          setResults(null)
-          setLocationResult(null)
-          setProductResults(null)
-          setRackResult(rackData)
-          setLastQuery(rackData.rack.code)
-          ok(`货架 ${rackData.rack.code}：已绑 ${rackData.summary.bindingCount} 项，在库 ${rackData.summary.containerCount} 箱`)
-          return 'accepted'
-        }
-      } catch {
-        // 继续尝试商品
-      }
-
-      try {
-        const prodList = await queryInventoryByProductKeywordApi(bc)
-        if (prodList.length > 0) {
-          setResults(null)
-          setLocationResult(null)
-          setRackResult(null)
-          setProductResults(prodList)
-          setLastQuery(bc)
-          ok(`找到 ${prodList.length} 种商品`)
-          return 'accepted'
-        }
-      } catch {
-        // 查不到商品时继续按库存条码兜底查询
-      }
-
-      const list = await queryInventoryByBarcodeApi(bc)
-      setLocationResult(null)
-      setRackResult(null)
-      setProductResults(null)
-      setResults(list)
-      setLastQuery(bc)
-      if (list.length === 0) {
-        err(PDA_INVENTORY_NOT_FOUND)
-        return 'rejected'
-      }
-      ok(`找到 ${list.length} 个库存条码`)
-      return 'accepted'
-    } catch (e: unknown) {
-      clearAllResults()
-      setLastQuery(bc)
-      err(formatPdaInventoryError(e))
-      return 'rejected'
-    } finally {
-      setQuerying(false)
-    }
-  }, [clearAllResults, err, mode, ok, querying, runProductSearch])
+function InventoryQuerySession({ warehouseId, canRead, canBindRack }: {
+  warehouseId: number; canRead: boolean; canBindRack: boolean
+}) {
+  const navigate = useNavigate()
+  const { mode, setMode, keyword, setKeyword, revision, querying, flash, result, doScanQuery, clearAllResults } = useInventoryLookup(warehouseId, canRead)
+  const results = result?.kind === 'barcode' ? result.data : null
+  const productResults = result?.kind === 'product' ? result.data : null
+  const locationResult = result?.kind === 'location' ? result.data : null
+  const rackResult = result?.kind === 'rack' ? result.data : null
+  const lastQuery = result?.query
 
   const handleProductFormSubmit = (e: FormEvent) => {
     e.preventDefault()
     if (keyword.trim()) e.currentTarget.querySelector<HTMLInputElement>('input[type="search"]')?.blur()
-    void runProductSearch(keyword)
+    void doScanQuery(keyword)
   }
 
   const goBindRack = useCallback((targetCode?: string) => {
     const query = targetCode ? `?target=${encodeURIComponent(targetCode)}` : ''
     navigate(`/pda/rack-binding${query}`)
   }, [navigate])
-
-  const hasAnyResult = results !== null || locationResult !== null || rackResult !== null || productResults !== null
 
   return (
     <div className="flex min-h-screen flex-1 flex-col bg-background">
@@ -430,10 +243,7 @@ export default function PdaInventoryQueryPage() {
         <PdaSegmentedControl
           ariaLabel="库存查询模式"
           value={mode}
-          onChange={(next) => {
-            setMode(next)
-            clearAllResults()
-          }}
+          onChange={setMode}
           options={[
             { value: 'scan', label: '扫码查货' },
             { value: 'product', label: '按商品找货' },
@@ -455,13 +265,15 @@ export default function PdaInventoryQueryPage() {
               aria-label="商品搜索关键词"
               className="min-h-11 flex-1"
             />
-            <Button type="submit" size="pda" disabled={querying || !keyword.trim()} className="shrink-0 px-4">
+            <Button type="submit" size="pda" disabled={!canRead || querying || !keyword.trim()} className="shrink-0 px-4">
               查找
             </Button>
           </form>
         )}
 
-        {!hasAnyResult ? (
+        {querying ? (
+          <PdaCard><p role="status" className="py-4 text-center text-sm text-muted-foreground">正在查询本仓库存…</p></PdaCard>
+        ) : !result ? (
           mode === 'product' ? (
             <PdaEmptyCard
               icon={<Package className="h-12 w-12 text-muted-foreground" />}
@@ -656,8 +468,9 @@ export default function PdaInventoryQueryPage() {
       <PdaBottomBar>
         <PdaScanner
           onScan={doScanQuery}
+          scanTarget={String(revision)}
           placeholder={mode === 'product' ? '扫商品码（P）查货' : '扫条码、库位或货架'}
-          disabled={querying}
+          disabled={!canRead || querying}
           busy={querying}
         />
       </PdaBottomBar>

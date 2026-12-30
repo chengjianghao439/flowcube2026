@@ -309,7 +309,7 @@ async function findByCode(code, scopeWarehouseIds = null, warehouseId = null, db
         assertInScope(scopeWarehouseIds, other[0].warehouse_id, '库位')
       }
     }
-    throw new AppError(`库位编码 ${code} 不存在`, 404)
+    throw new AppError(`库位编码 ${code} 不存在`, 404, 'LOCATION_NOT_FOUND')
   }
   if (rows.length !== 1) throw new AppError('条码或编码对应多个库位，请核对库位资料', 409, 'LOCATION_CODE_AMBIGUOUS')
   const r = rows[0]

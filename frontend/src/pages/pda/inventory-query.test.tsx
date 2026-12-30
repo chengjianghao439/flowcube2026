@@ -43,7 +43,7 @@ vi.mock('@/hooks/usePdaFeedback', () => ({
     flash: null,
     ok: vi.fn(),
     err: vi.fn(),
-    warn: vi.fn(),
+    warn: vi.fn(), clear: vi.fn(),
   }),
 }))
 
@@ -125,7 +125,7 @@ test('按商品找货：支持零库存商品展示绑定货架与有库存商�
   expect(scanner?.textContent).toBe('扫商品码（P）查货')
 
   await act(async () => { await mocks.onScanRef.current?.('SKU') })
-  expect(mocks.queryInventoryByProductKeywordApi).toHaveBeenCalledWith('SKU')
+  expect(mocks.queryInventoryByProductKeywordApi).toHaveBeenCalledWith('SKU', expect.any(AbortSignal))
   expect(host.textContent).toContain('零库存导轨')
   expect(host.textContent).toContain('货架 A01 · A01-01-0101')
   expect(host.textContent).toContain('当前无在库现货')
@@ -148,7 +148,7 @@ test('扫码模式扫货架码（H…）自动分流货架查货，扫商品码�
 
   await act(async () => root.render(<MemoryRouter><PdaInventoryQueryPage /></MemoryRouter>))
   await act(async () => { await mocks.onScanRef.current?.('H000010') })
-  expect(mocks.queryInventoryByRackApi).toHaveBeenCalledWith('H000010')
+  expect(mocks.queryInventoryByRackApi).toHaveBeenCalledWith('H000010', expect.any(AbortSignal))
   expect(host.textContent).toContain('货架绑定与在库清单')
   expect(host.textContent).toContain('本货架已绑商品（1）')
   expect(host.textContent).toContain('I000021')
@@ -170,6 +170,6 @@ test('扫码模式扫货架码（H…）自动分流货架查货，扫商品码�
     },
   ])
   await act(async () => { await mocks.onScanRef.current?.('P000005') })
-  expect(mocks.queryInventoryByProductKeywordApi).toHaveBeenCalledWith('P000005')
+  expect(mocks.queryInventoryByProductKeywordApi).toHaveBeenCalledWith('P000005', expect.any(AbortSignal))
   expect(host.textContent).toContain('关键词「P000005」：共 1 种商品')
 })

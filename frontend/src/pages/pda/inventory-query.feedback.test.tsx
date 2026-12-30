@@ -3,17 +3,22 @@ import { AxiosError } from 'axios'
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { MemoryRouter } from 'react-router-dom'
+import { useAuthStore } from '@/store/authStore'
 import { afterEach, beforeEach, expect, test } from 'vitest'
 import apiClient from '@/api/client'
 import { AppToast } from '@/components/shared/AppToast'
 import Page from './inventory-query'
 
+const previousUser = useAuthStore.getState().user
 let host: HTMLDivElement
 let root: Root
 const originalAdapter = apiClient.defaults.adapter
 
 beforeEach(async () => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
+  useAuthStore.setState({ user: {
+    id: 81, roleId: 4, username: 'lookup-81', realName: '查货员', roleName: '拣货员', permissions: ['inventory.view'],
+  } })
   apiClient.defaults.adapter = async config => {
     throw new AxiosError('Request failed', 'ERR_BAD_REQUEST', config, undefined, {
       config,
@@ -34,6 +39,7 @@ beforeEach(async () => {
 afterEach(async () => {
   await act(async () => { root.unmount() })
   host.remove()
+  useAuthStore.setState({ user: previousUser })
   apiClient.defaults.adapter = originalAdapter
 })
 

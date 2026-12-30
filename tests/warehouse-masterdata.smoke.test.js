@@ -229,6 +229,10 @@ async function main() {
     check('inventory', '指定商品只查当前仓的容器', [group?.containerPage, group?.totalQty, group?.containers?.[0]?.containerId],
       [{ page: 1, pageSize: 12, total: 1 }, 1, container])
     check('inventory', '无库存查看权限不能找货', (await req('inventory', lookup + 'keyword=' + mark, 'GET', undefined, reader)).status, 403)
+    for (const [name, expected] of [['location', 'LOCATION_NOT_FOUND'], ['rack', 'RACK_OR_LOCATION_NOT_FOUND']]) {
+      const miss = await req('inventory', '/query-by-' + name + '?code=' + encodeURIComponent('N' + mark))
+      check('inventory', name + '仅不存在时允许继续识别', [miss.status, miss.code], [404, expected])
+    }
     check('inventory', '同码货架必须明确目标仓或扫描唯一条码',
       (await req('inventory', '/query-by-rack?code=' + encodeURIComponent(rackBody.code))).status, 400)
     for (const [name, key, value] of [['barcode', 'barcode', mark], ['rack', 'code', rackA.barcode], ['location', 'code', locA.code]]) {
