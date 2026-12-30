@@ -176,45 +176,33 @@ async function readAvailability(conn, productIds, scopeWarehouseIds, includeExpe
 
 // ─── 流水记录 ─────────────────────────────────────────────────────────────────
 
-async function getLogs({ page=1, pageSize=20, type=null, productId=null, warehouseId=null, startDate=null, endDate=null, scopeWarehouseIds=null }) {
-  const { page: currentPage, pageSize: ps, offset } = normalizePagination({ page, pageSize })
-  const conditions = ['1=1']
-  const params = []
-  if (type) { conditions.push('l.type=?'); params.push(type) }
-  if (productId) { conditions.push('l.product_id=?'); params.push(productId) }
-  if (warehouseId) { conditions.push('l.warehouse_id=?'); params.push(warehouseId) }
-  // 日期用半开区间，与 /export/inventory-logs 同一口径（流水按天累积，列表默认带窗口以免取齐全表）
-  if (startDate) { conditions.push('l.created_at >= ?'); params.push(`${String(startDate).slice(0, 10)} 00:00:00`) }
-  if (endDate) { conditions.push('l.created_at < DATE_ADD(?, INTERVAL 1 DAY)'); params.push(String(endDate).slice(0, 10)) }
-  const scope = scopeFilter(scopeWarehouseIds, 'l.warehouse_id')
-  const where = conditions.join(' AND ') + scope.sql
-
-  const [rows] = await pool.query(
-    `SELECT l.*, p.code AS product_code, p.name AS product_name, p.unit,
-            p.article_number, p.spec, p.color,
-            w.name AS warehouse_name, s.name AS supplier_name
-     FROM inventory_logs l
-     JOIN product_items p ON l.product_id=p.id
-     JOIN inventory_warehouses w ON l.warehouse_id=w.id
-     LEFT JOIN supply_suppliers s ON l.supplier_id=s.id
-     WHERE ${where} ORDER BY l.created_at DESC, l.id DESC LIMIT ? OFFSET ?`,
-    [...params, ...scope.params, ps, offset],
-  )
-
-  const [[{total}]] = await pool.query(
-    `SELECT COUNT(*) AS total FROM inventory_logs l WHERE ${where}`, [...params, ...scope.params],
-  )
-
-  const TYPE_NAMES = { 1:'入库', 2:'出库', 3:'调整' }
+async function getLogs(query) {
+  const { page: currentPage, pageSize: ps, offset } = normalizePagination(query)
+  const { logQuery, logIdentity } = require('./inventory.filters')
+  const { from, where, params } = logQuery(query)
+  const { rows, total } = await inventorySnapshot(async conn => {
+    const [page] = await conn.query(
+      `SELECT l.id, l.type, l.product_id, l.warehouse_id, l.supplier_id, l.operator_id, l.created_at,
+              l.quantity, l.before_qty, l.after_qty, l.unit_price, l.remark, l.operator_name,
+              p.code AS product_code, p.name AS product_name, p.unit, w.name AS warehouse_name,
+              l.container_id, l.log_source_type, l.log_source_ref_id,
+              p.article_number, p.spec, p.color, s.name AS supplier_name
+       ${from}
+       LEFT JOIN supply_suppliers s ON l.supplier_id=s.id
+       WHERE ${where} ORDER BY l.created_at DESC, l.id DESC LIMIT ? OFFSET ?`,
+      [...params, ps, offset],
+    )
+    const [[count]] = await conn.query(`SELECT COUNT(*) AS total FROM inventory_logs l WHERE ${where}`, params)
+    return { rows: page, total: Number(count.total) }
+  })
   return {
     list: rows.map(r => ({
-      id: r.id, type: r.type, typeName: TYPE_NAMES[r.type],
-      productId: r.product_id, productCode: r.product_code, productName: r.product_name, unit: r.unit,
+      id: r.id, type: r.type, ...logIdentity(r),
+      productId: r.product_id, unit: r.unit, warehouseId: r.warehouse_id,
       articleNumber: r.article_number || null, spec: r.spec || null, color: r.color || null,
-      warehouseId: r.warehouse_id, warehouseName: r.warehouse_name,
       supplierId: r.supplier_id, supplierName: r.supplier_name,
       quantity: Number(r.quantity), beforeQty: Number(r.before_qty), afterQty: Number(r.after_qty),
-      unitPrice: r.unit_price ? Number(r.unit_price) : null,
+      unitPrice: r.unit_price != null ? Number(r.unit_price) : null,
       remark: r.remark, operatorId: r.operator_id, operatorName: r.operator_name,
       containerId: r.container_id ?? null,
       logSourceType: r.log_source_type ?? null,

@@ -297,43 +297,35 @@ async function getStockExportPayload(scopeOrQuery = null) {
 }
 
 async function getInventoryLogsExportPayload(query) {
-  const { startDate, endDate, type, productId, warehouseId, scopeWarehouseIds } = query
-  let sql = `SELECT DATE_FORMAT(l.created_at,'%Y-%m-%d %H:%i') AS time,
-    CASE l.type WHEN 1 THEN '入库' WHEN 2 THEN '出库' WHEN 3 THEN '盘点调整' ELSE '其他' END AS type_name,
-    p.code AS product_code,p.name AS product_name,w.name AS warehouse_name,
-    l.quantity,l.before_qty,l.after_qty,l.unit_price,l.remark,l.operator_name
-    FROM inventory_logs l
-    JOIN product_items p ON l.product_id=p.id
-    JOIN inventory_warehouses w ON l.warehouse_id=w.id
-    WHERE 1=1`
-  const params = []
-  const sc = scopeFilter(scopeWarehouseIds, 'l.warehouse_id')
-  sql += sc.sql
-  params.push(...sc.params)
-  if (Number(type)) { sql += ' AND l.type = ?'; params.push(Number(type)) }
-  if (Number(productId)) { sql += ' AND l.product_id = ?'; params.push(Number(productId)) }
-  if (Number(warehouseId)) { sql += ' AND l.warehouse_id = ?'; params.push(Number(warehouseId)) }
-  if (startDate) { sql += ' AND l.created_at >= ?'; params.push(`${startDate} 00:00:00`) }
-  if (endDate) { sql += ' AND l.created_at < DATE_ADD(?, INTERVAL 1 DAY)'; params.push(endDate) }
-  sql += ' ORDER BY l.created_at DESC, l.id DESC LIMIT 10001'
-  const [rows] = await pool.query(sql, params)
+  const { movementCells } = require('./inventory-cells')
+  const { logQuery, logIdentity } = require('../inventory/inventory.filters')
+  const { from, where, params } = logQuery(query)
+  const [rows] = await pool.query(
+    `SELECT DATE_FORMAT(l.created_at,'%Y-%m-%d %H:%i:%s') AS time, l.type, l.product_id, l.warehouse_id,
+            p.code AS product_code, p.name AS product_name, p.unit, w.name AS warehouse_name,
+            l.quantity, l.before_qty, l.after_qty, l.unit_price, l.remark, l.operator_name
+     ${from} WHERE ${where} ORDER BY l.created_at DESC, l.id DESC LIMIT ${EXPORT_MAX_ROWS + 1}`,
+    params,
+  )
+  assertExportLimit(rows.length)
   return buildExportPayload({
     filenamePrefix: '库存流水',
     sheetName: '流水',
     columns: [
       { header: '时间', key: 'time', width: 20 },
-      { header: '类型', key: 'type_name', width: 10 },
-      { header: '商品编码', key: 'product_code', width: 14 },
-      { header: '商品名称', key: 'product_name', width: 22 },
-      { header: '仓库', key: 'warehouse_name', width: 16 },
+      { header: '类型', key: 'typeName', width: 10 },
+      { header: '商品编码', key: 'productCode', width: 14 },
+      { header: '商品名称', key: 'productName', width: 22 },
+      { header: '仓库', key: 'warehouseName', width: 16 },
       { header: '变动数量', key: 'quantity', width: 12 },
       { header: '变动前', key: 'before_qty', width: 10 },
       { header: '变动后', key: 'after_qty', width: 10 },
       { header: '单价', key: 'unit_price', width: 10 },
       { header: '备注', key: 'remark', width: 24 },
       { header: '操作人', key: 'operator_name', width: 12 },
+      { header: '单位', key: 'unit', width: 10 },
     ],
-    rows,
+    rows: rows.map(row => ({ ...movementCells(row), ...logIdentity(row) })),
   })
 }
 

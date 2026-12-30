@@ -33,4 +33,14 @@ function stockCells(row) {
   }
 }
 
-module.exports = { stockCells }
+function movementCells(row) {
+  return {
+    ...row,
+    quantity: decimalCell(row.quantity),
+    before_qty: decimalCell(row.before_qty),
+    after_qty: decimalCell(row.after_qty),
+    unit_price: row.unit_price == null ? null : decimalCell(row.unit_price),
+  }
+}
+
+module.exports = { stockCells, movementCells }

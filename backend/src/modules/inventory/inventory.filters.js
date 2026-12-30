@@ -65,4 +65,34 @@ function displayWhere({ keyword, warehouseId, categoryId, productId, scopeWareho
   return { where, baseParams }
 }
 
-module.exports = { stockFilters, logFilters, displayWhere }
+// 按原流水仓授权。缺档时保留原始编号，左连接主档不会丢行或扩大范围，总数无须访问主档。
+function logQuery({ type, productId, warehouseId, startDate, endDate, scopeWarehouseIds }) {
+  const scope = scopeFilter(scopeWarehouseIds, 'l.warehouse_id')
+  let where = '1=1' + scope.sql
+  const params = [...scope.params]
+  if (type) { where += ' AND l.type = ?'; params.push(Number(type)) }
+  if (productId) { where += ' AND l.product_id = ?'; params.push(Number(productId)) }
+  if (warehouseId) { where += ' AND l.warehouse_id = ?'; params.push(Number(warehouseId)) }
+  if (startDate) { where += ' AND l.created_at >= ?'; params.push(`${startDate} 00:00:00`) }
+  if (endDate) { where += ' AND l.created_at < DATE_ADD(?, INTERVAL 1 DAY)'; params.push(endDate) }
+  return {
+    from: `FROM inventory_logs l
+           LEFT JOIN product_items p ON l.product_id=p.id
+           LEFT JOIN inventory_warehouses w ON l.warehouse_id=w.id`,
+    where,
+    params,
+  }
+}
+
+const LOG_NAMES = { 1: '入库', 2: '出库', 3: '调整' }
+
+function logIdentity(row) {
+  return {
+    typeName: LOG_NAMES[row.type] ?? '其他',
+    productCode: row.product_code ?? '#' + row.product_id,
+    productName: row.product_name ?? '商品档案缺失',
+    warehouseName: row.warehouse_name ?? '仓库档案缺失 #' + row.warehouse_id,
+  }
+}
+
+module.exports = { stockFilters, logFilters, displayWhere, logQuery, logIdentity }

@@ -117,6 +117,9 @@ async function main() {
         return { status: r.status, codes: column('编码'), names: column('名称'), warehouses: column('仓库'),
           counts: column('在库条码数'), capacities: column('容量'), productCodes: column('商品编码'),
           quantities: column('库存数量')?.map(Number), changes: column('变动数量')?.map(Number),
+          times: column('时间'), units: column('单位'), logTypes: column('类型'), prices: column('单价'),
+          signedRaw: column('变动数量'), beforeQty: column('变动前'), afterQty: column('变动后'),
+          productNames: column('商品名称'),
           stockNumbers: column('库存数量'), costs: column('成本单价'), stockValues: column('库存价值'),
           costSources: column('成本来源'), valuationNotes: column('估值说明') }
       }
