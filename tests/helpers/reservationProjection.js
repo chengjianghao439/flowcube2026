@@ -1,7 +1,7 @@
 'use strict'
 
 // 已获授权的缓存校正只取本仓有效账本，不推测订单或实物。所有输入均为独立合成数据。
-module.exports = async function reservationProjection({ insert, mark, other, own, pda, pool, remember, verify }) {
+module.exports = async function reservationProjection({ inspect, insert, mark, other, own, pda, pool, remember, verify }) {
   const run = () => pda('/resync-stock', 'POST', {})
   const create = (suffix, decimal = 0) => insert('product_items', {
     code: mark + suffix, name: mark + suffix, unit: '件', allow_decimal_qty: decimal,
@@ -25,7 +25,18 @@ module.exports = async function reservationProjection({ insert, mark, other, own
     await reserve(live, other, 7)
     await reserve(past, own, 2, 2)
     await reserve(past, own, 3, 3)
+    const drift = await inspect()
+    verify('实物相符但在途预占没有缓存时仍可发现差异', [drift?.ok, drift?.allConsistent, drift?.allDriftedCount,
+      drift?.reservedDriftedCount, drift?.reservedTruncated, drift?.affectedDimensions], [true, false, 0, 1, false, 1])
+    verify('预占核对只合计本仓有效记录，明确差额方向', drift?.reservedList?.map(row => [
+      row.rowKey, row.warehouseId, row.productCode, row.unit, row.cacheReserved, row.ledgerReserved, row.diffReserved,
+    ]), [[live + '-' + own, own, mark + 'SR', '件', 0, 0.3, -0.3]])
+    verify('只读核对不提前修复', await cache(), [])
     const initial = await run()
+    verify('仅校正预占时成功提示不误报无需修复', [initial.message, initial.data?.affectedDimensions],
+      ['已校正库存数量 0 项，预占数量 1 项', 1])
+    const clean = await inspect()
+    verify('再次核对两项均已相符', [clean?.allConsistent, clean?.affectedDimensions, clean?.reservedList], [true, 0, []])
     verify('仅预占有账时补齐本仓维度并按两位数量回执',
       [initial.status, initial.data?.fixed, initial.data?.reservedFixed, initial.data?.reservedRows],
       [200, 0, 1, [{ productId: live, warehouseId: own, before: 0, after: 0.3 }]])

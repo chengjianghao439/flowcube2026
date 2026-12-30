@@ -5,7 +5,7 @@ const devices = require('../../backend/src/modules/pda-devices/pda-devices.servi
 const { createSession } = require('../../backend/src/modules/pda/pda.sessions.service')
 
 // 两个独立测试仓，同账号在 ERP 可见两仓，在绑定设备上仅允许本仓。
-module.exports = async function inventoryDeviceScope({ actor, roleId, check, insert, mark, pool, remember, req }) {
+module.exports = async function inventoryDeviceScope({ actor, reader, roleId, check, insert, mark, pool, remember, req }) {
   const user = await insert('sys_users', { username: mark + 'WS', password: '!', real_name: mark, role_id: roleId, role_name: mark })
   const own = await insert('inventory_warehouses', { code: mark + 'OA', name: mark + 'OA', type: 1, is_active: 1 })
   const other = await insert('inventory_warehouses', { code: mark + 'OB', name: mark + 'OB', type: 1, is_active: 1 })
@@ -92,6 +92,18 @@ module.exports = async function inventoryDeviceScope({ actor, roleId, check, ins
     verify('PDA 可维护本仓策略', (await pda('/stock-policies', 'PUT', update(own))).status, 200)
     verify('PDA 不可维护别仓策略', (await pda('/stock-policies', 'PUT', update(other))).status, 403)
     verify('别仓策略保持原值', (await read(policy)).data?.find(r => r.warehouseId === other)?.safetyStock, 30)
+    const reportPath = '/avg-cost-reconciliation?includeReserved=true&scopeWarehouseIds=' + other
+    const inspect = async () => (await req('reports', reportPath, 'GET', undefined, user, undefined, session.sessionToken)).data
+    const combined = await inspect()
+    verify('实物和预占同时有差，修复范围按商品和仓库去重',
+      [combined?.allDriftedCount, combined?.reservedDriftedCount, combined?.affectedDimensions, combined?.allConsistent],
+      [1, 1, 1, false])
+    verify('预占对账只显示设备仓', combined?.reservedList?.map(row => [row.productId, row.warehouseId,
+      row.warehouseName, row.cacheReserved, row.ledgerReserved, row.diffReserved]), [[productId, own, mark + 'OA', 1, 0, 1]])
+    const restricted = await req('reports', reportPath, 'GET', undefined, reader)
+    verify('仅报表权限仍能对账实物，不能用查询参数开启预占查询',
+      [restricted.status, Array.isArray(restricted.data?.list), ['allConsistent', 'reservedList', 'reservedDriftedCount',
+        'affectedDimensions', 'reservedTruncated'].some(key => Object.hasOwn(restricted.data ?? {}, key))], [200, true, false])
     const fixed = await pda('/resync-stock', 'POST', {})
     verify('设备只能重算本仓的缓存', [fixed.status, byWarehouse(fixed.data?.rows)], [200, [own]])
     verify('预占缓存只能重算本仓', byWarehouse(fixed.data?.reservedRows), [own])
@@ -100,7 +112,7 @@ module.exports = async function inventoryDeviceScope({ actor, roleId, check, ins
 
     verify('清除本仓虚增预占时不碰其他仓', cache.map(r => Number(r.reserved)), [0, 1])
 
-    await require('./reservationProjection')({ insert, mark, other, own, pda, pool, remember, verify })
+    await require('./reservationProjection')({ inspect, insert, mark, other, own, pda, pool, remember, verify })
     const reservationQuery = reservation + own + '&readMode=snapshot'
     const snapshot = await read(reservationQuery)
     assert.ok(snapshot.data?.snapshot?.snapshotId)
@@ -114,6 +126,9 @@ module.exports = async function inventoryDeviceScope({ actor, roleId, check, ins
 
     await pool.query('DELETE FROM user_warehouse_scope WHERE user_id=? AND warehouse_id=?', [user, own])
     await checkRevokedReports()
+    const revoked = await inspect()
+    verify('撤权后预占对账不返回外仓统计和明细',
+      [revoked?.reservedDriftedCount, revoked?.affectedDimensions, revoked?.reservedList], [0, 0, []])
     await checkRevokedExports()
     verify('撤销本仓后 ERP 仍可见另一仓', byWarehouse((await read(stock)).data?.list), [other])
     verify('撤销本仓后设备范围为空', (await pda(stock)).data?.list, [])

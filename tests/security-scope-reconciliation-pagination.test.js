@@ -527,6 +527,10 @@ test('库存、往来对账、经营指标和交易明细均传递账号与作�
     return {}
   }]))
   const ctrl = load('backend/src/modules/reports/reports.controller.js', {
+    '../../middleware/auth': { hasPermission(req, permission) {
+      assert.equal(permission, 'inventory.view')
+      return req.user.roleId === 1
+    } },
     '../../utils/response': { successResponse() {} }, './reports.service': service,
   })
   for (const [account, device, expected] of [
@@ -540,5 +544,26 @@ test('库存、往来对账、经营指标和交易明细均传递账号与作�
       await ctrl[handler](req, {}, e => { throw e })
       assert.deepEqual(calls.pop(), { handler, scope: expected })
     }
+  }
+})
+
+test('预占对账仅取当前库存查看权限，不接受查询参数或校正权限替代', async () => {
+  const calls = []
+  const ctrl = load('backend/src/modules/reports/reports.controller.js', {
+    '../../utils/response': { successResponse() {} },
+    '../../middleware/auth': { hasPermission(req, permission) {
+      assert.equal(permission, 'inventory.view')
+      return req.user.permissions.includes(permission)
+    } },
+    './reports.service': { avgCostReconciliation(options) { calls.push(options) } },
+  })
+  for (const [permissions, expected] of [[[], false], [['inventory.adjust'], false], [['inventory.view'], true]]) {
+    const user = { permissions, warehouseIds: [8, 9] }
+    const query = { includeReserved: String(!expected), scopeWarehouseIds: [9] }
+    await ctrl.avgCostReconciliation({ user, query, pda: { warehouseId: 8 } }, {}, e => { throw e })
+    assert.equal(calls.length, 1)
+    const options = calls.pop()
+    assert.deepEqual(options.scopeWarehouseIds, [8])
+    assert.equal(options.includeReserved, expected)
   }
 })

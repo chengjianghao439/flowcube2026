@@ -104,6 +104,19 @@ async function checkInventorySnapshot({ pool, warehouse, location }) {
     pool.query('UPDATE product_items SET cost_price=4.5500 WHERE id=?', [productId]))
   assert.equal(valued.list[0].containerValue, 1.01)
   assert.equal((await audit()).list[0].containerValue, 1.37)
+  const withReserved = () => svc.findStockDrift({ productId, warehouseId, scopeWarehouseIds: [warehouseId], includeReserved: true })
+  const update = reserved => pool.query('UPDATE inventory_stock SET reserved=? WHERE product_id=? AND warehouse_id=?',
+    [reserved, productId, warehouseId])
+  try {
+    const before = await interleave(/AS containerQty/, withReserved, () => update(0.25))
+    assert.deepEqual(before.reserved, [], '实物查询后提交的预占变化不进入本次对账')
+    const after = await withReserved()
+    assert.deepEqual(after.reserved.map(row => [row.productId, row.warehouseId, row.diffReserved]), [[productId, warehouseId, 0.25]])
+    const excluded = await svc.findStockDrift({ productId, warehouseId, scopeWarehouseIds: [], includeReserved: true })
+    assert.deepEqual([excluded.list, excluded.reserved], [[], []])
+  } finally {
+    await update(0)
+  }
   const check = await svc.checkStockConsistency({ productId, warehouseId, scopeWarehouseIds: [warehouseId] })
   assert.equal(check.ok, true)
   console.log('库存总览读取期间提交上架，明细、统计与下一次读取一致，空仓库范围和越界页验证通过')

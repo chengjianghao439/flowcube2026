@@ -446,24 +446,44 @@ async function kpiMetrics(params = {}) {
  * 纯只读，不写库。基座复用 inventory.service 的 findStockDrift，与
  * /inventory/check-consistency 同一实现，避免同一不变量两套 SQL。
  */
-async function avgCostReconciliation({ scopeWarehouseIds = null } = {}) {
+async function avgCostReconciliation({ scopeWarehouseIds = null, includeReserved = false } = {}) {
   const { findStockDrift } = require('../inventory/inventory.service')
-  const { list: all } = await findStockDrift({ scopeWarehouseIds })
+  const { cashCents, cashNumber } = require('../../utils/cashMoney')
+  const { list: all, reserved } = await findStockDrift({ scopeWarehouseIds, includeReserved })
   const list = all.slice(0, 200)
-  const driftedCount = list.filter(r => r.drifted).length
-  const totalDiffValue = Math.round(list.reduce((s, r) => s + r.diffValue, 0) * 100) / 100
-  const allDriftedCount = all.filter(r => r.drifted).length
-  const allDiffValue = Math.round(all.reduce((s, r) => s + r.diffValue, 0) * 100) / 100
-  return {
+  const dimensions = new Set()
+  let allCents = 0n, shownCents = 0n, driftedCount = 0
+  for (const [i, row] of all.entries()) {
+    const cents = row.diffValue === 0 ? 0n : cashCents(row.diffValue)
+    allCents += cents
+    if (row.drifted) dimensions.add(row.rowKey)
+    if (i < list.length) {
+      shownCents += cents
+      if (row.drifted) driftedCount++
+    }
+  }
+  // 原字段继续指实物对账。仅可查看库存时一并核对预占，不把预占计入库存价值。
+  const allDriftedCount = dimensions.size
+  const result = {
     ok: allDriftedCount === 0,
     driftedCount,
-    totalDiffValue,
+    totalDiffValue: cashNumber(shownCents),
     allDriftedCount,
-    allDiffValue,
+    allDiffValue: cashNumber(allCents),
     totalRows: list.length,
     list,
     matchedRows: all.length,
     truncated: all.length > list.length,
+  }
+  if (!includeReserved) return result
+  for (const row of reserved) dimensions.add(row.rowKey)
+  return {
+    ...result,
+    allConsistent: dimensions.size === 0,
+    affectedDimensions: dimensions.size,
+    reservedDriftedCount: reserved.length,
+    reservedList: reserved.slice(0, 200),
+    reservedTruncated: reserved.length > 200,
   }
 }
 

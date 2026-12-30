@@ -27,7 +27,7 @@ const parseReconciliationQuery = (q) => ({
 function report(read) {
   return async (req, res, next) => {
     try {
-      const data = await read(requestWarehouseScope(req), req.query)
+      const data = await read(requestWarehouseScope(req), req.query, req)
       return successResponse(res, data, '查询成功')
     } catch (error) { next(error) }
   }
@@ -42,7 +42,10 @@ const warehouseOps = report(scope => svc.warehouseOps(scope))
 const roleWorkbench = report((scope, q) => svc.roleWorkbench(scope, { batchPage: q.batchPage, batchSize: q.batchSize }))
 const reconciliation = report((scopeWarehouseIds, q) =>
   svc.reconciliationReport({ ...parseReconciliationQuery(q), scopeWarehouseIds }))
-const avgCostReconciliation = report(scopeWarehouseIds => svc.avgCostReconciliation({ scopeWarehouseIds }))
+const avgCostReconciliation = report((scopeWarehouseIds, _query, req) => svc.avgCostReconciliation({
+  scopeWarehouseIds,
+  includeReserved: require('../../middleware/auth').hasPermission(req, PERMISSIONS.INVENTORY_VIEW),
+}))
 const profitAnalysis = report((scopeWarehouseIds, q) => svc.profitAnalysis({ ...parseQuery(q), scopeWarehouseIds }))
 const kpi = report((scopeWarehouseIds, q) => svc.kpiMetrics({
   period: q.period || null, offsetPeriods: q.offset ? Number(q.offset) : -1, months: q.months ?? 12, scopeWarehouseIds,

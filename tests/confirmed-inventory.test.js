@@ -96,7 +96,7 @@ function overviewFixture({ scope = [8], groups, count = 2, failGroups = false, d
     '../../utils/unitConversion': serviceRequire('../../utils/unitConversion'),
     '../inbound-tasks/inbound-purchase-visibility': serviceRequire('../inbound-tasks/inbound-purchase-visibility'),
     '../../config/db': { pool }, '../../utils/warehouseScope': scopeModule.exports,
-    './inventory.filters': serviceRequire('./inventory.filters'),
+    './inventory.filters': serviceRequire('./inventory.filters'), './inventory.drift': serviceRequire('./inventory.drift'),
     './inventoryProjection': serviceRequire('./inventoryProjection'), '../../utils/pagination': serviceRequire('../../utils/pagination'),
     '../../utils/AppError': serviceRequire('../../utils/AppError'), './manual-stock-request': {},
     '../../engine/inventoryEngine': {}, '../../engine/containerEngine': {},
@@ -182,6 +182,7 @@ test('成本对账201行只标注截断范围，200行价值口径及仓筛选�
     let selectedScope
     const m={exports:{}},rows=Array.from({length:n},(_,i)=>({rowKey:(i+1)+'-8',drifted:true,diffValue:20,unitCostSource:'avg_cost'}))
     vm.runInNewContext(source.slice(start,end)+';module.exports=avgCostReconciliation',{module:m,require:id=>{
+      if (id === '../../utils/cashMoney') return createRequire(filename)(id)
       assert.equal(id,'../inventory/inventory.service')
       return{findStockDrift:async({scopeWarehouseIds})=>{selectedScope=scopeWarehouseIds;return{list:rows}}}
     }},{filename})
@@ -281,4 +282,60 @@ test('异常自引用分类不阻塞总览和数据库连接释放', async () =>
   const data = await f.api.getOverview(f.input)
   assert.equal(data.list[0].categoryPath, '环内分类')
   f.snapshot.assertRead()
+})
+
+test('金额按分累计，库存与预占各最多展示200行，跨两类差异在整个范围去重', async () => {
+  const filename = path.resolve(__dirname, '../backend/src/modules/reports/reports.metrics.js')
+  const source = fs.readFileSync(filename, 'utf8'), start = source.indexOf('async function avgCostReconciliation(')
+  const end = source.indexOf('\n}', start) + 2
+  const module = { exports: {} }
+  const values = [80000000000000, 0.01, 0.01, -80000000000000]
+  const list = Array.from({ length: 201 }, (_, i) => ({
+    rowKey: i + '-8', drifted: true, diffValue: i === 200 ? -0.03 : (values[i] ?? 0),
+  }))
+  const reserved = Array.from({ length: 201 }, (_, i) => ({ rowKey: i + 100 + '-8', diffReserved: i + 1 }))
+  const requests = []
+  const service = { async findStockDrift(opts) { requests.push(opts); return { list, reserved } } }
+  vm.runInNewContext(source.slice(start, end) + ';module.exports=avgCostReconciliation', {
+    module, require: id => id === '../inventory/inventory.service' ? service : createRequire(filename)(id),
+  }, { filename })
+  const data = await module.exports({ scopeWarehouseIds: [8], includeReserved: true })
+  assert.equal(data.totalDiffValue, 0.02)
+  assert.equal(data.allDiffValue, -0.01)
+  assert.equal(data.allDriftedCount, 201)
+  assert.equal(data.driftedCount, 200)
+  assert.equal(data.allConsistent, false)
+  assert.equal(data.affectedDimensions, 301)
+  assert.equal(data.reservedDriftedCount, 201)
+  assert.equal(data.reservedList.length, 200)
+  assert.equal(data.reservedTruncated, true)
+  assert.equal(requests[0].includeReserved, true)
+  const restricted = await module.exports({ scopeWarehouseIds: [8] })
+  assert.equal(requests[1].includeReserved, false)
+  assert.equal('reservedList' in restricted, false)
+  assert.equal('affectedDimensions' in restricted, false)
+})
+
+test('核对商品按唯一编号限量读取，同名同差按商品再按仓库排列', async () => {
+  const { describeStockDrift, readDriftProducts } = require('../backend/src/modules/inventory/inventory.drift')
+  const batches = []
+  const conn = { async query(sql, [ids]) {
+    assert.match(sql, /FROM product_items/)
+    batches.push(ids)
+    return [ids.map(id => ({ id, unit_cost: 1, name: '同名商品', unit: '件' }))]
+  } }
+  const rows = Array.from({ length: 501 }, (_, i) => ({
+    productId: 501 - i, warehouseId: 8, containerQty: 1, cacheQty: 2, diffQty: 1, drifted: true,
+  }))
+  rows.push({ ...rows.at(-1), warehouseId: 6 })
+  const candidates = [
+    { productId: 502, warehouseId: 9, cacheReserved: '0.10', ledgerReserved: '0.30' },
+  ]
+  const products = await readDriftProducts(conn, rows, candidates)
+  const { list, reserved } = describeStockDrift(products, rows, candidates)
+  assert.deepEqual(batches.map(b => b.length), [500, 2])
+  assert.equal(new Set(batches.flat()).size, 502)
+  assert.deepEqual(list.slice(0, 3).map(row => row.rowKey), ['1-6', '1-8', '2-8'])
+  assert.equal(reserved[0].diffReserved, -0.2)
+  assert.equal(reserved[0].productName, '同名商品')
 })

@@ -41,7 +41,10 @@ async function checkConsistency(req, res, next) {
 async function resyncStock(req, res, next) {
   try {
     const result = await svc.resyncStock({ scopeWarehouseIds: effectiveScopeOf(req) })
-    return successResponse(res, result, result.fixed > 0 ? `已修复 ${result.fixed} 项漂移` : '缓存与容器一致，无需修复')
+    const message = result.affectedDimensions
+      ? `已校正库存数量 ${result.fixed} 项，预占数量 ${result.reservedFixed} 项`
+      : '库存与预占均相符，无需校正'
+    return successResponse(res, result, message)
   } catch (e) { next(e) }
 }
 

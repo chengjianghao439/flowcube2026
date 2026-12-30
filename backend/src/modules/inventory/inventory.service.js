@@ -823,112 +823,18 @@ async function traceByProductId(productId, {
  * reports.avgCostReconciliation（成本对账页面）共用，避免同一不变量两套 SQL。
  * 纯只读。scopeWarehouseIds 语义同 scopeFilter（null=不限仓）。
  */
-async function findStockDrift({ productId = null, warehouseId = null, scopeWarehouseIds = null } = {}) {
-  return inventorySnapshot(conn => readStockDrift(conn, { productId, warehouseId, scopeWarehouseIds }))
-}
-
-async function readStockDrift(conn, { productId, warehouseId, scopeWarehouseIds }) {
-  const { productCents } = require('../../utils/cashMoney')
-  // 差额可能为负。绝对值按数量与成本价相乘到分，再恢复方向。
-  const valueOf = (qty, price) => {
-    const cents = productCents(Math.abs(qty), Math.abs(price))
-    return Number((qty < 0) !== (price < 0) ? -cents : cents) / 100
-  }
-  const [scC, scS] = [scopeFilter(scopeWarehouseIds, 'c.warehouse_id'), scopeFilter(scopeWarehouseIds, 's.warehouse_id')]
-  const condC = ['c.status = 1', 'c.deleted_at IS NULL']
-  const paramsC = []
-  if (productId) { condC.push('c.product_id = ?'); paramsC.push(productId) }
-  if (warehouseId) { condC.push('c.warehouse_id = ?'); paramsC.push(warehouseId) }
-
-  // 容器主视角：有 ACTIVE 容器的商品×仓（含缓存为 0 或缺失的）
-  const [cRows] = await conn.query(
-    `SELECT c.product_id AS productId, c.warehouse_id AS warehouseId, MAX(w.name) AS warehouseName,
-            SUM(c.remaining_qty) AS containerQty,
-            COALESCE(s.quantity, 0) AS cacheQty
-     FROM inventory_containers c
-     LEFT JOIN inventory_stock s ON s.product_id = c.product_id AND s.warehouse_id = c.warehouse_id
-     LEFT JOIN inventory_warehouses w ON w.id = c.warehouse_id
-     WHERE ${condC.join(' AND ')}${scC.sql}
-     GROUP BY c.product_id, c.warehouse_id`,
-    [...paramsC, ...scC.params],
-  )
-
-  // 缓存主视角补查：无 ACTIVE 容器的非零缓存，负数同样核对。零总量的 ACTIVE 行由主查询覆盖。
-  const condS = ['s.quantity <> 0']
-  const paramsS = []
-  if (productId) { condS.push('s.product_id = ?'); paramsS.push(productId) }
-  if (warehouseId) { condS.push('s.warehouse_id = ?'); paramsS.push(warehouseId) }
-
-  const [sRows] = await conn.query(
-    `SELECT s.product_id AS productId, s.warehouse_id AS warehouseId, w.name AS warehouseName, s.quantity AS cacheQty
-     FROM inventory_stock s
-     LEFT JOIN inventory_warehouses w ON w.id = s.warehouse_id
-     WHERE ${condS.join(' AND ')}${scS.sql}
-       AND NOT EXISTS (
-         SELECT 1 FROM inventory_containers c
-         WHERE c.product_id = s.product_id AND c.warehouse_id = s.warehouse_id
-           AND c.status = 1 AND c.deleted_at IS NULL
-       )`,
-    [...paramsS, ...scS.params],
-  )
-
-  const rows = new Map()
-  for (const r of cRows) {
-    rows.set(`${r.productId}-${r.warehouseId}`, { productId: Number(r.productId), warehouseId: Number(r.warehouseId), warehouseName: r.warehouseName ?? null, containerQty: Number(r.containerQty), cacheQty: Number(r.cacheQty), note: null })
-  }
-  for (const r of sRows) {
-    const key = `${r.productId}-${r.warehouseId}`
-    if (rows.has(key)) continue
-    rows.set(key, { productId: Number(r.productId), warehouseId: Number(r.warehouseId), warehouseName: r.warehouseName ?? null, containerQty: 0, cacheQty: Number(r.cacheQty), note: '库存表有量但无在库容器汇总' })
-  }
-
-  let list = [...rows.values()].map(row => {
-    const diffQty = Math.round((row.cacheQty - row.containerQty) * 1000) / 1000
-    return { ...row, diffQty, drifted: Math.abs(row.cacheQty - row.containerQty) > 0.0001 }
+async function findStockDrift({ productId = null, warehouseId = null, scopeWarehouseIds = null, includeReserved = false } = {}) {
+  const { readStockQuantities, readDriftProducts, describeStockDrift } = require('./inventory.drift')
+  const filters = { productId, warehouseId, scopeWarehouseIds }
+  const { rows, reserved, products } = await inventorySnapshot(async conn => {
+    const rows = await readStockQuantities(conn, filters)
+    const reserved = includeReserved
+      ? await require('./inventory.resync').readReservedDrift(conn, scopeWarehouseIds, filters)
+      : undefined
+    const products = await readDriftProducts(conn, rows, reserved)
+    return { rows, reserved, products }
   })
-
-  // 产品信息与单位成本（批量取，避免 N+1）
-  if (list.length) {
-    const [pRows] = await conn.query(
-      `SELECT id, code, name, unit, article_number, spec, color, COALESCE(NULLIF(avg_cost,0), NULLIF(cost_price,0), 0) AS unit_cost,
-         CASE WHEN NULLIF(avg_cost,0) IS NOT NULL THEN 'avg_cost'
-              WHEN NULLIF(cost_price,0) IS NOT NULL THEN 'cost_price'
-              ELSE 'zero_fallback' END AS unit_cost_source
-       FROM product_items WHERE id IN (?) AND deleted_at IS NULL`,
-      [[...new Set(list.map(r => r.productId))]],
-    )
-    const pmap = new Map(pRows.map(r => [Number(r.id), r]))
-    list = list.map(row => {
-      const p = pmap.get(row.productId)
-      const unitCost = p ? Number(p.unit_cost) : 0
-      const cacheQty = row.cacheQty
-      const containerQty = row.containerQty
-      return {
-        rowKey: `${row.productId}-${row.warehouseId}`,
-        productId: row.productId,
-        productCode: p ? p.code : '—',
-        productName: p ? p.name : '—',
-        unit: p ? p.unit : '',
-        articleNumber: p ? (p.article_number || null) : null,
-        spec: p ? (p.spec || null) : null,
-        color: p ? (p.color || null) : null,
-        warehouseId: row.warehouseId,
-        warehouseName: row.warehouseName,
-        unitCost,
-        unitCostSource: p ? p.unit_cost_source : 'zero_fallback',
-        cacheQty,
-        containerQty,
-        diffQty: row.diffQty,
-        cacheValue: valueOf(cacheQty, unitCost),
-        containerValue: valueOf(containerQty, unitCost),
-        diffValue: valueOf(row.diffQty, unitCost),
-        drifted: row.drifted,
-        note: row.note,
-      }
-    })
-    list.sort((a, b) => Math.abs(b.diffQty) - Math.abs(a.diffQty) || (a.productName < b.productName ? -1 : 1))
-  }
-  return { list }
+  return describeStockDrift(products, rows, reserved)
 }
 
 /** 校验容器汇总（ACTIVE）与 inventory_stock.quantity 是否一致（运维入口） */
@@ -961,9 +867,14 @@ async function checkStockConsistency({ productId = null, warehouseId = null, lim
  * 纯修复动作,不改容器事实(容器是唯一真相,这里只校准缓存)。
  */
 async function resyncStock({ scopeWarehouseIds = null } = {}) {
-  const { list } = await findStockDrift({ scopeWarehouseIds })
-  const drifted = list.filter(r => r.drifted)
-  return require('./inventory.resync').resyncDimensions(pool, drifted, scopeWarehouseIds)
+  const { readStockQuantities } = require('./inventory.drift')
+  const { readReservedDrift, resyncDimensions } = require('./inventory.resync')
+  const { drifted, reserved } = await inventorySnapshot(async conn => {
+    const rows = await readStockQuantities(conn, { scopeWarehouseIds }, true)
+    const reserved = await readReservedDrift(conn, scopeWarehouseIds)
+    return { drifted: rows.filter(row => row.drifted), reserved }
+  })
+  return resyncDimensions(pool, drifted, scopeWarehouseIds, reserved)
 }
 
 async function barcodeRows(conn, bc, scopeWarehouseIds) {
