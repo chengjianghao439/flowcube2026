@@ -62,6 +62,7 @@ function services({ inventorySource = null, sourceDocument = null } = {}) {
     if (sql.includes('SUM(c.remaining_qty)') && sql.includes('cacheQty')) return [[]]
     if (sql.includes('FROM inventory_stock s')) return [sql.includes('s.warehouse_id IN') || sql.includes('AND 1=0') ? [] : [{ productId: 37, warehouseId: 9, cacheQty: 1 }]]
     if (sql.includes('FROM inventory_containers c')) return [sql.includes('AND 1=0') ? [] : sql.includes('c.warehouse_id IN') ? [own] : [own, other]]
+    if (sql.includes('FROM inventory_warehouses') && sql.includes('FOR UPDATE')) return [[{ id: 8, max_days: 300000 }]]
     if (sql.includes('FROM inventory_cycle_rules')) return [[]]
     return [[]]
   }

@@ -1,70 +1,18 @@
 const { pool } = require('../../config/db')
 const { readAbc } = require('./stockcheck.abc')
+const { recompute } = require('./stockcheck.abc-compute')
 const AppError = require('../../utils/AppError')
 const { beijingTodayYmd } = require('../../utils/backendTime')
 const logger = require('../../utils/logger')
 const { scopeFilter, assertInScope } = require('../../utils/warehouseScope')
-
-// 帕累托经典切点（服务端常量，可后续暴露配置）
-const A_THRESHOLD = 0.80
-const B_THRESHOLD = 0.95
 
 // 循环盘频率规则的行业常见起点（seed 与本兜底保持一致：A 月盘 / B 季盘 / C 年盘）
 const VALID_ABC = ['A', 'B', 'C']
 const DEFAULT_INTERVAL = { A: 30, B: 90, C: 365 }
 const DEFAULT_BATCH_LIMIT = 200
 
-/**
- * 重算某仓 ABC 分类（文档 08）。默认 sold_value：近 windowDays 天出库消耗金额=picked_qty×avg_cost，
- * 帕累托排序累计≤80%→A、≤95%→B、其余→C。整仓覆盖 upsert。纯只读聚合、绝不碰库存写。
- */
-async function recomputeAbc({ warehouseId, metricType = 'sold_value', windowDays = 90, scopeWarehouseIds = null }) {
-  const wid = Number(warehouseId)
-  assertInScope(scopeWarehouseIds, wid, 'ABC分类')
-  const N = Math.max(1, Number(windowDays) || 90)
-  let rows
-  if (metricType === 'stock_value') {
-    ;[rows] = await pool.query(
-      `SELECT c.product_id, SUM(c.remaining_qty * COALESCE(NULLIF(p.avg_cost,0), NULLIF(p.cost_price,0), 0)) AS metric_value
-       FROM inventory_containers c JOIN product_items p ON p.id=c.product_id AND p.deleted_at IS NULL
-       WHERE c.warehouse_id=? AND c.status=1 AND c.deleted_at IS NULL
-       GROUP BY c.product_id HAVING metric_value > 0 ORDER BY metric_value DESC`,
-      [wid],
-    )
-  } else {
-    ;[rows] = await pool.query(
-      `SELECT wti.product_id, SUM(wti.picked_qty * COALESCE(NULLIF(p.avg_cost,0), NULLIF(p.cost_price,0), 0)) AS metric_value
-       FROM warehouse_tasks wt JOIN warehouse_task_items wti ON wti.task_id=wt.id
-       JOIN product_items p ON p.id=wti.product_id AND p.deleted_at IS NULL
-       WHERE wt.warehouse_id=? AND wt.task_type='sale_out' AND wt.status=7
-         AND wt.shipped_at >= DATE_SUB(CURDATE(), INTERVAL ? DAY)
-       GROUP BY wti.product_id HAVING metric_value > 0 ORDER BY metric_value DESC`,
-      [wid, N],
-    )
-  }
-  const total = rows.reduce((s, r) => s + Number(r.metric_value), 0)
-  const conn = await pool.getConnection()
-  try {
-    await conn.beginTransaction()
-    await conn.query('DELETE FROM product_abc_classes WHERE warehouse_id=?', [wid])   // 整仓覆盖
-    let cum = 0
-    const insertRows = rows.map(r => {
-      const mv = Number(r.metric_value)
-      cum += mv
-      const pct = total > 0 ? cum / total : 1
-      const cls = pct <= A_THRESHOLD ? 'A' : (pct <= B_THRESHOLD ? 'B' : 'C')
-      return [wid, r.product_id, cls, metricType, mv, Math.round(pct * 1e6) / 1e6, N]
-    })
-    if (insertRows.length) {
-      await conn.query(
-        `INSERT INTO product_abc_classes (warehouse_id,product_id,abc_class,metric_type,metric_value,cumulative_pct,window_days)
-         VALUES ?`,
-        [insertRows],
-      )
-    }
-    await conn.commit()
-    return { warehouseId: wid, metricType, windowDays: N, classified: rows.length, totalMetric: Math.round(total * 100) / 100 }
-  } catch (e) { await conn.rollback(); throw e } finally { conn.release() }
+function recomputeAbc(input) {
+  return recompute(pool, input)
 }
 
 function listAbc(query, options) {

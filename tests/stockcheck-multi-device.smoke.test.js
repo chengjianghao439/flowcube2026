@@ -209,6 +209,18 @@ test('盘点同仓双人双机会话、冲突回执、串位、零盘、落账�
     }
   })
 
+  await t.test('ABC 重算接口拒绝错误口径与无效统计天数，不把空值改成默认配置', async () => {
+    const base = { warehouseId: warehouse.id }
+    for (const extra of [
+      { warehouseId: warehouse.id + 'e0' }, { warehouseId: [warehouse.id] },
+      { windowDays: 0 }, { windowDays: null }, { windowDays: '1e2' }, { windowDays: [30] },
+      { metricType: '' }, { metricType: 'other' }, { metricType: null },
+    ]) {
+      const res = await http.post('/api/stockcheck/abc/recompute', { token, json: { ...base, ...extra } })
+      assert.equal(res.status, 400, JSON.stringify(extra))
+    }
+  })
+
   await t.test('盘点单、明细、库位和盘盈编号必须是安全正整数，鉴权和端别优先', async () => {
     const malformed = path + 'e0'
     const erp = { token }

@@ -47,6 +47,7 @@ function domain() {
   })
   const cycle = load('backend/src/modules/stockcheck/stockcheck.cycle.js', {
     './stockcheck.abc': require('../backend/src/modules/stockcheck/stockcheck.abc'),
+    './stockcheck.abc-compute': require('../backend/src/modules/stockcheck/stockcheck.abc-compute'),
     ...common, '../../utils/backendTime': {}, '../../utils/logger': {},
   })
   const products = load('backend/src/modules/products/products.service.js', {

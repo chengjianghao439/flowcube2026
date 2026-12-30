@@ -54,7 +54,15 @@ const refreshItem = async (req, res, next) => {
     return successResponse(res, data, '账面数已刷新，请重新盘点该商品')
   } catch (e) { next(e) }
 }
-const recomputeAbc = async(req,res,next)=>{ try{return successResponse(res,await cycle.recomputeAbc({ warehouseId:+req.body.warehouseId, metricType:req.body.metricType||'sold_value', windowDays:+req.body.windowDays||90, scopeWarehouseIds:req.user?.warehouseIds??null }),'ABC 已重算')}catch(e){next(e)} }
+async function recomputeAbc(req, res, next) {
+  try {
+    const { warehouseId, metricType, windowDays } = req.body ?? {}
+    const result = await cycle.recomputeAbc({
+      warehouseId, metricType, windowDays, scopeWarehouseIds: req.user?.warehouseIds ?? null,
+    })
+    return successResponse(res, result, 'ABC 已重算')
+  } catch (error) { next(error) }
+}
 async function listAbc(req, res, next) {
   try {
     const { warehouseId, abcClass, keyword, page, pageSize, snapshotId } = req.query
