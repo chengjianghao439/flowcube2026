@@ -5,7 +5,7 @@ const {cashNumber,sumCashCents,storedCashCents,ratioCents}=require('../../utils/
 const handlingGuards = require('../disposal/disposal.handling.target-guards')
 const commercialDispatch = require('./sale.commercial-dispatch')
 const commercialStore = require('./sale.commercial-store')
-const { assertReservationLedger, assertReservationLineWrite } = require('./sale.reservation-ledger')
+const { assertReservationLedger, assertReservationLineWrite, assertNoOpenSaleWork } = require('./sale.reservation-ledger')
 const commercialResolver = require('./sale.commercial-resolver')
 const { commitFulfillment, notifyFulfillment, captureDimensions } = require('../fulfillment/fulfillment.refresh')
 const { normalizeProduct } = require('../logistics/shipping-products')
@@ -458,6 +458,7 @@ async function update(id, { customerId, warehouseId, shipDate, remark, isUrgent,
     commercialStore.assertRevision(orderRow,{expectedRevision})
     const previousDimensions = await captureDimensions(conn, 'sale', id)
     assertStatusAction('sale', 'edit', orderRow.status)
+    await assertNoOpenSaleWork(conn, id, { draft: true })
     const before = await captureSaleSnapshot(conn, id, orderRow)
     const commercial = commercialModel === 'kit-v1' ? await commercialResolver.resolve(conn,{customerId,warehouseId,commercialGroups,scopeWarehouseIds},await commercialStore.loadGroups(conn,id,{lock:true})) : null
     if (commercial) items=commercial.items
@@ -1562,6 +1563,7 @@ async function cancel(id, operator, scopeWarehouseIds = null, requestKey = null,
     const previousDimensions = await captureDimensions(conn, 'sale', id)
     commercialStore.assertRevision(orderRow,commercialInput)
     const rule = assertStatusAction('sale', 'cancel', orderRow.status)
+    if (Number(orderRow.status) === SALE_STATUS.DRAFT) await assertNoOpenSaleWork(conn, id, { draft: true })
     const before = await captureSaleSnapshot(conn, id, orderRow)
     let warehouseTaskIds = []
     const recordCancellation = saleEventId => recordSaleChange(conn, { orderRow, before, operator, changeReason: commercialInput.changeReason, requestState, requestFingerprint, commercial: orderRow.commercial_model === 'kit-v1', saleEventId, phase: 'cancellation_requested', warehouseTaskIds })
@@ -1736,7 +1738,9 @@ async function deleteOrder(id, operator, scopeWarehouseIds = null, requestKey = 
     assertStatusAction('sale', 'delete', order.status)
     const [scopeRows] = await conn.query('SELECT warehouse_id FROM sale_order_items WHERE order_id = ? FOR UPDATE', [id])
     for (const row of scopeRows) assertInScope(scopeWarehouseIds, row.warehouse_id ?? order.warehouse_id, '销售单')
-    await conn.query('UPDATE sale_orders SET deleted_at=NOW() WHERE id=? AND deleted_at IS NULL', [id])
+    await assertNoOpenSaleWork(conn, id)
+    const [deleted] = await conn.query('UPDATE sale_orders SET deleted_at=NOW() WHERE id=? AND deleted_at IS NULL', [id])
+    if (deleted.affectedRows !== 1) throw new AppError('销售单状态已变化，请刷新后核对', 409, 'SALE_DELETE_CONFLICT')
     await completeOperationRequest(conn, requestState, {
       data: null, message: '订单删除成功', resourceType: 'sale_order', resourceId: id,
     })

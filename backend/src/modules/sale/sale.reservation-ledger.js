@@ -46,4 +46,25 @@ function assertReservationLineWrite(result, expected = 1) {
   if (result.affectedRows !== expected) throw mismatch()
 }
 
-module.exports = { assertReservationLedger, assertReservationLineWrite }
+// 仅用于覆盖草稿、取消草稿或软删除已取消单。调用者已持有销售单头锁、核过行仓和回执。
+// 不顺带清理历史差异。只判断是否仍有关联，不返回订单以外的仓库和任务信息。
+async function assertNoOpenSaleWork(conn, orderId, { draft = false } = {}) {
+  const [[row]] = await conn.query(
+    `SELECT (
+       EXISTS (SELECT 1 FROM stock_reservations
+                WHERE ref_type='sale_order' AND ref_id=? AND status=1)
+       OR EXISTS (SELECT 1 FROM sale_order_expected_bindings
+                   WHERE sale_order_id=? AND released_at IS NULL)
+       OR EXISTS (SELECT 1 FROM warehouse_tasks
+                   WHERE sale_order_id=? AND deleted_at IS NULL AND status NOT IN (7,8))
+       OR (?=1 AND EXISTS (SELECT 1 FROM sale_order_items WHERE order_id=?
+                             AND (reserved_qty<>0 OR dispatched_qty<>0 OR shipped_qty<>0)))
+     ) AS has_open_work`,
+    [orderId, orderId, orderId, Number(draft), orderId],
+  )
+  if (Number(row?.has_open_work) !== 0) {
+    throw new AppError('销售单仍有仓库作业或占用记录，请核对预占、采购绑定和仓库任务', 409, 'SALE_RESERVATION_STATE_CONFLICT')
+  }
+}
+
+module.exports = { assertReservationLedger, assertReservationLineWrite, assertNoOpenSaleWork }

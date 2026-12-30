@@ -72,6 +72,11 @@ function fixture(options = {}) {
     query: async (raw, args = []) => {
       const sql = raw.replace(/\s+/g, ' ').trim(); sqls.push(sql)
       if (sql === 'SET TRANSACTION ISOLATION LEVEL READ COMMITTED') { calls.push('cancel-read-committed'); return [[]] }
+      if (sql.endsWith('AS has_open_work')) {
+        assert.deepEqual(Array.from(args), [81, 81, 81, Number(state.head.status === 1), 81])
+        assert.ok(sql.includes('FROM stock_reservations') && sql.includes('FROM sale_order_expected_bindings') && sql.includes('FROM warehouse_tasks'))
+        return [[{ has_open_work: 0 }]]
+      }
       if (sql.includes('disposal_handling_sources')) throw Error('H3 must not query/lock source')
       if (sql.startsWith('SELECT id,request_fingerprint FROM operation_requests WHERE request_key=')) return [[]]
       if (sql === 'SELECT id,request_fingerprint FROM operation_requests WHERE id=? FOR SHARE') { assert.equal(Number(args[0]), 1); return [[{ id: 1, request_fingerprint: state.requestFingerprint }]] }
@@ -142,7 +147,7 @@ function fixture(options = {}) {
       if (sql.startsWith('INSERT INTO inventory_disposal_items')) { calls.push('rebuild'); return [{}] }
       if (sql.startsWith('UPDATE inventory_disposal_orders SET remark')) return [{ affectedRows: 1 }]
       if (/^UPDATE (sale_orders|warehouse_tasks) SET status = \?/.test(sql)) { const head = sql.startsWith('UPDATE sale_orders') ? state.head : state.task; const fromCount = (sql.match(/IN \((.*?)\)/)?.[1].match(/\?/g) || []).length; const idPos = args.length - fromCount - 1; assert.equal(Number(args[idPos]), head.id); if (!Array.from(args.slice(idPos + 1)).map(Number).includes(Number(head.status))) return [{ affectedRows: 0 }]; head.status = Number(args[0]); return [{ affectedRows: 1 }] }
-      if (sql === 'UPDATE sale_orders SET deleted_at=NOW() WHERE id=? AND deleted_at IS NULL') { assert.equal(Number(args[0]), 81); state.head.deleted_at = 'offline'; return [{ affectedRows: 1 }] }
+      if (sql === 'UPDATE sale_orders SET deleted_at=NOW() WHERE id=? AND deleted_at IS NULL') { assert.equal(Number(args[0]), 81); if (options.missedDelete) return [{ affectedRows: 0 }]; state.head.deleted_at = 'offline'; return [{ affectedRows: 1 }] }
       if (sql.startsWith('UPDATE sale_order_items SET warehouse_id')) { assert.equal(Number(args[3]), 81); assert.equal(Number(args[2]), 501); state.item.warehouse_id = args[0]; return [{ affectedRows: 1 }] }
       if (sql.startsWith('UPDATE sale_order_items SET reserved_qty = reserved_qty +')) { state.item.reserved_qty += Number(args[0]); return [{ affectedRows: 1 }] }
       if (sql.startsWith('UPDATE sale_order_items SET reserved_qty = reserved_qty -')) { state.item.reserved_qty -= Number(args[0]); return [{ affectedRows: 1 }] }
@@ -299,6 +304,15 @@ test('linked delete refuses pending physical return with no WT shared/exclusive 
 })
 test('linked delete conservatively blocks unclosed tasks, locked containers and returned boxes', async () => {
   for (const flag of ['unclosed', 'lockedContainer', 'returnedBox']) { const f = fixture({ status: 5, [flag]: true }); await assert.rejects(f.sale.deleteOrder(81, actor, [8], 'key'), guarded); assert.equal(f.calls.includes('commit'), false) }
+})
+test('销售单软删除漏写时不提交成功回执', async () => {
+  const f = fixture({ status: 5, missedDelete: true })
+  f.state.item = null
+  await assert.rejects(f.sale.deleteOrder(81, actor, [8], 'key'), { statusCode: 409, code: 'SALE_DELETE_CONFLICT' })
+  assert.equal(f.state.head.deleted_at, null)
+  assert.equal(f.state.genericDone, false)
+  assert.equal(f.calls.includes('commit'), false)
+  assert.ok(f.calls.includes('rollback'))
 })
 test('linked closed delete retains original replay and ordinary soft-delete contract', async () => {
   const f = fixture({ status: 5 }); f.state.item = null; await f.sale.deleteOrder(81, actor, [8], 'key'); assert.equal(f.state.head.deleted_at, 'offline')

@@ -191,3 +191,95 @@ for (const operation of ['预览', '补占', '发送仓库', '释放部分', '�
     assert.equal(after.tasks.length, operation === '发送仓库' ? 1 : 0)
   })
 }
+
+for (const action of ['编辑草稿', '取消草稿', '删除已取消单']) {
+  test(action + '不得遗留仍有效的预占，核对后可持原键重试', async () => {
+    const { id, lines: [line] } = await order([otherWarehouse])
+    const path = '/api/sale/' + id
+    const key = randomUUID()
+    const auth = { token, headers: { 'X-Request-Key': key } }
+    const run = () => {
+      if (action === '编辑草稿') return ctx.http.put(path, { ...auth, json: {
+        customerId: customer.id, customerName: customer.name, warehouseId: primaryWarehouse.id, warehouseName: primaryWarehouse.name,
+        items: [{ ...product, quantity: 8, warehouseId: otherWarehouse.id, warehouseName: otherWarehouse.name }],
+      } })
+      if (action === '取消草稿') return ctx.http.post(path + '/cancel', { ...auth, json: {} })
+      return ctx.http.delete(path, { ...auth, json: {} })
+    }
+    const state = async () => ({
+      ...await snapshot(id),
+      head: await dbQuery(ctx.pool, 'SELECT status,deleted_at FROM sale_orders WHERE id=?', [id]),
+      items: await dbQuery(ctx.pool, 'SELECT id,quantity FROM sale_order_items WHERE order_id=? ORDER BY id', [id]),
+      ledger: await dbQuery(ctx.pool, "SELECT id,status,qty FROM stock_reservations WHERE ref_type='sale_order' AND ref_id=? ORDER BY id", [id]),
+      requests: await dbQuery(ctx.pool, 'SELECT id FROM operation_requests WHERE request_key=?', [key]),
+    })
+    ok(await post('/' + id + '/reserve', { items: [{ id: line.id, qty: 2, warehouseId: otherWarehouse.id, warehouseName: otherWarehouse.name }] }))
+    await ctx.pool.query('UPDATE sale_orders SET status=? WHERE id=?', [action === '删除已取消单' ? 5 : 1, id])
+    await ctx.pool.query('UPDATE sale_order_items SET reserved_qty=0 WHERE id=?', [line.id])
+    const before = await state()
+    assert.equal(before.ledger.length, 1)
+    assert.equal(+before.ledger[0].qty, 2)
+    const refused = await run()
+    assert.equal(refused.status, 409)
+    assert.equal(refused.data.code, 'SALE_RESERVATION_STATE_CONFLICT')
+    assert.deepEqual(await state(), before)
+    await ctx.pool.query('UPDATE sale_orders SET status=6 WHERE id=?', [id])
+    await ctx.pool.query('UPDATE sale_order_items SET reserved_qty=2 WHERE id=?', [line.id])
+    ok(await post('/' + id + '/release'))
+    if (action === '删除已取消单') ok(await post('/' + id + '/cancel'))
+    ok(await run())
+    const complete = await state()
+    assert.ok(complete.ledger.every(r => Number(r.status) === 3))
+    if (action === '编辑草稿') assert.equal(Number(complete.items[0].quantity), 8)
+    if (action === '取消草稿') assert.equal(complete.head[0].status, 5)
+    if (action === '删除已取消单') assert.ok(complete.head[0].deleted_at)
+    ok(await run())
+    assert.deepEqual(await state(), complete)
+  })
+}
+test('草稿只留下未解除的采购绑定时仍拒绝取消', async () => {
+  const { id, lines: [line] } = await order()
+  const [binding] = await ctx.pool.query(`INSERT INTO sale_order_expected_bindings
+    (sale_order_id,sale_order_item_id,purchase_order_id,purchase_item_id,product_id,warehouse_id,qty)
+    VALUES (?,?,?,?,?,?,?)`, [id, line.id, 91000001, 91000002, product.productId, primaryWarehouse.id, 1])
+  const before = await snapshot(id)
+  const key = randomUUID()
+  const cancel = () => post('/' + id + '/cancel', {}, key)
+  const refused = await cancel()
+  assert.equal(refused.status, 409)
+  assert.equal(refused.data.code, 'SALE_RESERVATION_STATE_CONFLICT')
+  assert.deepEqual(await snapshot(id), before)
+  const [closed] = await ctx.pool.query('UPDATE sale_order_expected_bindings SET released_at=NOW() WHERE id=? AND released_at IS NULL', [binding.insertId])
+  assert.equal(closed.affectedRows, 1)
+  ok(await cancel())
+})
+test('草稿仍标有派发数量时不能直接取消，旧回执在核对后仍可查', async () => {
+  const { id, lines: [line] } = await order()
+  const key = randomUUID()
+  const cancel = () => post('/' + id + '/cancel', {}, key)
+  await ctx.pool.query('UPDATE sale_order_items SET dispatched_qty=1 WHERE id=?', [line.id])
+  const response = await cancel()
+  assert.equal(response.status, 409)
+  assert.equal(response.data.code, 'SALE_RESERVATION_STATE_CONFLICT')
+  await ctx.pool.query('UPDATE sale_order_items SET dispatched_qty=0 WHERE id=?', [line.id])
+  ok(await cancel())
+  const state = await snapshot(id)
+  ok(await cancel())
+  assert.deepEqual(await snapshot(id), state)
+})
+test('软删除前核对仍在进行的仓库任务，不把已取消的旧任务当未完结', async () => {
+  const { id } = await order()
+  ok(await post('/' + id + '/cancel'))
+  const [task] = await ctx.pool.query(`INSERT INTO warehouse_tasks
+    (task_no,sale_order_id,sale_order_no,customer_id,customer_name,warehouse_id,warehouse_name,status)
+    SELECT ?,id,order_no,customer_id,customer_name,warehouse_id,warehouse_name,1 FROM sale_orders WHERE id=?`,
+  ['WT-' + randomUUID().slice(0, 12), id])
+  const key = randomUUID()
+  const remove = () => ctx.http.delete('/api/sale/' + id, { token, json: {}, headers: { 'X-Request-Key': key } })
+  const refused = await remove()
+  assert.equal(refused.status, 409)
+  assert.equal(refused.data.code, 'SALE_RESERVATION_STATE_CONFLICT')
+  await ctx.pool.query('UPDATE warehouse_tasks SET status=8 WHERE id=?', [task.insertId])
+  ok(await remove())
+  ok(await remove())
+})
