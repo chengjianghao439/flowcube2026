@@ -509,3 +509,36 @@ test('零授信有用信仍超限，未启用不计入，按实际金额判断�
     [1, 0.0001, null, null], [4, 0.0001, 1, 100],
   ])
 })
+
+test('库存、往来对账、经营指标和交易明细均传递账号与作业仓的交集', async () => {
+  const calls = []
+  const handlers = {
+    purchase: 'purchaseStats', sale: 'saleStats', inventory: 'inventoryStats', pdaPerformance: 'pdaPerformance',
+    wavePerformance: 'wavePerformance', warehouseOps: 'warehouseOps', roleWorkbench: 'roleWorkbench',
+    reconciliation: 'reconciliationReport', avgCostReconciliation: 'avgCostReconciliation',
+    profitAnalysis: 'profitAnalysis', kpi: 'kpiMetrics', purchasePriceTrend: 'purchasePriceTrend',
+    saleTrade: 'querySaleTrade', purchaseTrade: 'queryPurchaseTrade',
+    customerProfile: 'getCustomerProfile', supplierProfile: 'getSupplierProfile',
+  }
+  const service = Object.fromEntries(Object.entries(handlers).map(([handler, method]) => [method, (...args) => {
+    const direct = ['pdaPerformance', 'warehouseOps', 'roleWorkbench'].includes(handler)
+    const options = handler.endsWith('Profile') ? args[1] : args[0]
+    calls.push({ handler, scope: direct ? options : options.scopeWarehouseIds })
+    return {}
+  }]))
+  const ctrl = load('backend/src/modules/reports/reports.controller.js', {
+    '../../utils/response': { successResponse() {} }, './reports.service': service,
+  })
+  for (const [account, device, expected] of [
+    [[8, 9], undefined, [8, 9]], [null, undefined, null], [[8, 9], 8, [8]], [null, 8, [8]],
+    [[9], 8, []], [[], 8, []], [[8, 9], null, []], [undefined, 8, []], [[8, 9], 0, []],
+    [undefined, undefined, []], [[8, 9], 8.5, []], [null, '8', []],
+  ]) {
+    for (const handler of Object.keys(handlers)) {
+      const req = { user: { roleId: 1, warehouseIds: account }, params: { id: 1 }, query: { scopeWarehouseIds: [55] } }
+      if (device !== undefined) req.pda = { warehouseId: device }
+      await ctrl[handler](req, {}, e => { throw e })
+      assert.deepEqual(calls.pop(), { handler, scope: expected })
+    }
+  }
+})

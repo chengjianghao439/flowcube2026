@@ -35,6 +35,7 @@ module.exports = async function inventoryDeviceScope({ actor, roleId, check, ins
       await pool.query('INSERT INTO product_stock_policies(product_id,warehouse_id,safety_stock,reorder_point,target_stock) VALUES (?,?,30,30,30)', [productId, warehouseId])
     }
     const session = await login(user)
+    const checkRevokedReports = await require('./reportDeviceScope')({ req, verify, user, session, own, other, productId })
     await require('./inventoryFilters')({ code, insert, mark, own, other, pool, productId, req, session, user, verify })
     const both = [own, other].sort((a, b) => a - b)
     const read = (path, token) => req('inventory', path, 'GET', undefined, user, undefined, token)
@@ -111,6 +112,7 @@ module.exports = async function inventoryDeviceScope({ actor, roleId, check, ins
     verify('设备可续读当前范围的快照', (await pda(ownResume)).status, 200)
 
     await pool.query('DELETE FROM user_warehouse_scope WHERE user_id=? AND warehouse_id=?', [user, own])
+    await checkRevokedReports()
     verify('撤销本仓后 ERP 仍可见另一仓', byWarehouse((await read(stock)).data?.list), [other])
     verify('撤销本仓后设备范围为空', (await pda(stock)).data?.list, [])
     verify('撤销本仓后无法续读设备预占快照', (await pda(ownResume)).status, 403)

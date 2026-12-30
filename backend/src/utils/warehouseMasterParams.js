@@ -1,11 +1,7 @@
 'use strict'
 
 const AppError = require('./AppError')
-const { effectiveWarehouseScope } = require('./warehouseScope')
-
-function masterScope(req) {
-  return effectiveWarehouseScope(req.user?.warehouseIds, req.pda?.warehouseId)
-}
+const { requestWarehouseScope: masterScope } = require('./warehouseScope')
 
 // Express 的简单解析器把同名参数读成数组，把 field[] 和 field[0] 保留为另一个键。
 // 仅缺省表示不筛选，不能让含糊的条件退化为无条件查询。

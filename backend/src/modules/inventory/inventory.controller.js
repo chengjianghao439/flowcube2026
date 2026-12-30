@@ -123,11 +123,9 @@ async function overview(req, res, next) {
 }
 
 function effectiveScopeOf(req) {
-  const scope = req.user?.warehouseIds
-  if (!req.pda) return scope
-  // 在已标识设备的请求上，授权缺失不能退化为不限仓。
-  if (req.pda.warehouseId == null || (scope !== null && !Array.isArray(scope))) return []
-  return require('../../utils/warehouseScope').effectiveWarehouseScope(scope, req.pda.warehouseId)
+  // ERP 写通用策略时，服务层须区分未提供授权和明确的不限仓。
+  if (!req.pda) return req.user?.warehouseIds
+  return require('../../utils/warehouseScope').requestWarehouseScope(req)
 }
 
 async function containerByBarcode(req, res, next) {

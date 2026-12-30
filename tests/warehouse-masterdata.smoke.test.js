@@ -86,7 +86,8 @@ async function main() {
       if (index === 2) continue
       if (index === 0) {
         for (const permission of [PERMISSIONS.RACK_PRINT_LABEL, PERMISSIONS.INVENTORY_VIEW,
-          PERMISSIONS.INVENTORY_TRACE_VIEW, PERMISSIONS.REPORT_VIEW, PERMISSIONS.INVENTORY_ADJUST]) {
+          PERMISSIONS.INVENTORY_TRACE_VIEW, PERMISSIONS.REPORT_VIEW, PERMISSIONS.INVENTORY_ADJUST,
+          PERMISSIONS.SALE_ORDER_VIEW, PERMISSIONS.PURCHASE_ORDER_VIEW]) {
           await pool.query('INSERT INTO sys_role_permissions(role_id,permission) VALUES (?,?)', [id, permission])
         }
       }
@@ -99,6 +100,8 @@ async function main() {
     const app = express(); app.use(express.json())
     for (const mod of Object.keys(tables)) app.use(`/api/${mod}`, require(`../backend/src/modules/${mod}/${mod}.routes`))
     app.use('/api/inventory', require('../backend/src/modules/inventory/inventory.routes'))
+    app.use('/api/reports', require('../backend/src/modules/reports/reports.routes'))
+    app.use('/api/reports', require('../backend/src/modules/reports/reports.trade.routes'))
     app.use('/api/export', require('../backend/src/modules/export/export.routes'))
     app.use(require('../backend/src/middleware/errorHandler'))
     server = await new Promise(resolve => { const s = app.listen(0, '127.0.0.1', () => resolve(s)) })
