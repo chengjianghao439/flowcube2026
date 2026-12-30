@@ -35,7 +35,7 @@ const changeAudit = loadReceiptModule('modules/document-activity/document-change
   'node:crypto': require('node:crypto'), '../../utils/AppError': AppError, '../../utils/operationRequest': requests,
 })
 
-function fixture({ receiptFingerprint = null, responseData = null, status = 3, quantity = 10, reserved = 4, shipped = 4, ledger, allowDecimal = 0, pending = false, fault = false, replay = false, creditLimit = null, creditUsed = 0, frozenNet = null, code = source() } = {}) {
+function fixture({ receiptFingerprint = null, responseData = null, status = 3, quantity = 10, reserved = 4, shipped = 4, ledger, allowDecimal = 0, pending = false, fault = false, missedLine = false, replay = false, creditLimit = null, creditUsed = 0, frozenNet = null, code = source() } = {}) {
   const order = { id: 9, order_no: '合成续量单', status, customer_id: 5, warehouse_id: 2, total_amount: 200, discount_amount: 0 }
   const item = { id: 19, order_id: 9, product_id: 7, product_name: '合成商品', warehouse_id: 2, unit: '个', quantity, reserved_qty: reserved, dispatched_qty: reserved, shipped_qty: shipped }
   const calls = [], reserves = [], events = []
@@ -100,12 +100,14 @@ function fixture({ receiptFingerprint = null, responseData = null, status = 3, q
         assert.deepEqual([...params], [9])
         assert.match(sql, /status\s*=\s*1/)
         assert.match(sql, /ref_type\s*=\s*'sale_order'/)
-        return [ledger ?? [{ product_id: 7, warehouse_id: 2, active_qty: Math.max(0, reserved - shipped) }]]
+        return [(ledger ?? (reserved > shipped ? [{ product_id: 7, warehouse_id: 2, active_qty: reserved - shipped }] : []))
+          .map(row => ({ minimum_qty: row.active_qty, ...row }))]
       }
       if (sql.includes('SELECT id FROM sale_order_events')) return [[]]
       if (sql.includes('FROM sale_order_expected_bindings')) return [[]]
       if (sql.includes('FROM inventory_warehouses')) return [[{ id: 2, name: '合成仓', is_active: 1 }, { id: 3, name: '第二合成仓', is_active: 1 }]]
       if (sql.includes('UPDATE sale_order_items SET warehouse_id')) { item.warehouse_id = params[0]; return [{ affectedRows: 1 }] }
+      if (missedLine && sql.includes('UPDATE sale_order_items SET reserved_qty = reserved_qty')) return [{ affectedRows: 0 }]
       if (sql.includes('UPDATE sale_order_items SET reserved_qty = reserved_qty +')) { item.reserved_qty += params[0]; return [{ affectedRows: 1 }] }
       if (sql.includes('UPDATE sale_order_items SET reserved_qty = reserved_qty -')) { item.reserved_qty -= params[0]; return [{ affectedRows: 1 }] }
       if (sql.includes('SUM(reserved_qty)')) return [[{ remaining: item.reserved_qty }]]
@@ -144,6 +146,7 @@ function fixture({ receiptFingerprint = null, responseData = null, status = 3, q
     './sale.events': require('../backend/src/modules/sale/sale.events'),
     './sale.items': require('../backend/src/modules/sale/sale.items'),
     './sale.shipping-quantity': require('../backend/src/modules/sale/sale.shipping-quantity'),
+    './sale.reservation-ledger': require('../backend/src/modules/sale/sale.reservation-ledger'),
     '../../utils/cashMoney': require('../backend/src/utils/cashMoney'),
     '../inventory/inventory.service': { getAvailabilityByProducts: async (_options, current) => { assert.equal(current, conn); calls.push('availability'); return [] } },
   }
@@ -254,6 +257,31 @@ test('旧单活动量缺失、串仓、串商品或多出账本行都阻止补�
   f.item.warehouse_id = null
   await reserve(f, 0.7)
   assert.equal(f.item.reserved_qty, 1)
+})
+test('无实发也逐商品仓核对，拒绝草稿错记、缺失和负数抵消', async () => {
+  const held = { product_id: 7, warehouse_id: 2, active_qty: 4 }
+  for (const [status, reserved, ledger] of [
+    [1, 0, [held]], [1, 4, [{ ...held, active_qty: 3 }]], [6, 4, []], [6, 4, [{ ...held, minimum_qty: -1 }]],
+    [3, 4, [{ ...held, warehouse_id: 3 }]],
+  ]) {
+    const f = fixture({ status, reserved, shipped: 0, ledger })
+    const conflict = { statusCode: 409, code: 'SALE_RESERVATION_LEDGER_MISMATCH' }
+    await assert.rejects(f.svc.getReservePreview(9, [2]), conflict)
+    await assert.rejects(reserve(f, 1), conflict)
+    assert.equal(f.reserves.length, 0)
+    assert.equal(f.events.length, 0)
+  }
+})
+test('补占或按行释放时累计数量丢写，业务、事件和回执不得提交', async () => {
+  for (const increase of [false, true]) {
+    const f = fixture({ status: 6, reserved: 4, shipped: 0, missedLine: true })
+    const attempt = increase ? reserve(f, 1) : f.svc.releaseStock(9, actor, [{ id: 19, qty: 1 }], [2])
+    await assert.rejects(attempt, { statusCode: 409, code: 'SALE_RESERVATION_LEDGER_MISMATCH' })
+    assert.ok(f.calls.includes('rollback'))
+    assert.ok(!f.calls.includes('commit') && !f.calls.includes('receipt'))
+    assert.equal(f.events.length, 0)
+    assert.equal(f.item.reserved_qty, 4)
+  }
 })
 test('部分实发后保留原未派预占，只补确实剩余的一件', async () => {
   const f = fixture({ quantity: 10, reserved: 9, shipped: 6 })

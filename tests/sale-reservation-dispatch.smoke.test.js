@@ -150,3 +150,44 @@ test('部分释占、原键重放和原释放批次续占共用真实明细', as
   assert.equal(Number((await snapshot(id)).lines[0].reserved_qty), 10)
   assert.equal((await detail()).releaseBatches[0].lines[0].remaining, 0)
 })
+
+for (const operation of ['预览', '补占', '发送仓库', '释放部分', '取消占库', '取消销售单']) {
+  test('尚未发货时累计已占和本单有效明细不符，拒绝' + operation + '并保留回执', async () => {
+    const { id, lines: [line] } = await order()
+    const key = randomUUID()
+    const payload = { items: [{ id: line.id, qty: 4, warehouseId: primaryWarehouse.id, warehouseName: primaryWarehouse.name }] }
+    const reserve = () => post('/' + id + '/reserve', payload, key)
+    const original = ok(await reserve())
+    // 仓库总账与明细都正确，仅订单累计量多记一件。
+    await ctx.pool.query('UPDATE sale_order_items SET reserved_qty=5 WHERE id=?', [line.id])
+    const request = randomUUID()
+    const one = { items: [{ ...payload.items[0], qty: 1 }] }
+    const action = () => {
+      if (operation === '取消销售单') return post('/' + id + '/cancel', {}, request)
+      if (operation === '预览') return ctx.http.get('/api/sale/' + id + '/reserve-preview', { token })
+      if (operation === '补占') return post('/' + id + '/reserve', one, request)
+      if (operation === '发送仓库') return post('/' + id + '/ship', { items: [{ id: line.id, qty: 1 }] }, request)
+      return post('/' + id + '/release', operation === '取消占库' ? {} : { items: [{ id: line.id, qty: 1 }] }, request)
+    }
+    const state = async () => ({
+      ...await snapshot(id),
+      status: await dbQuery(ctx.pool, 'SELECT status FROM sale_orders WHERE id=?', [id]),
+      ledger: await dbQuery(ctx.pool, "SELECT id,qty,status FROM stock_reservations WHERE ref_id=? AND ref_type='sale_order' ORDER BY id", [id]),
+      stock: await dbQuery(ctx.pool, 'SELECT reserved,quantity FROM inventory_stock WHERE product_id=? AND warehouse_id=?', [product.productId, primaryWarehouse.id]),
+      requests: await dbQuery(ctx.pool, 'SELECT id FROM operation_requests WHERE request_key=?', [request]),
+    })
+    const before = await state()
+    assert.deepEqual(ok(await reserve()), original)
+    const refused = await action()
+    assert.equal(refused.status, 409)
+    assert.equal(refused.data.code, 'SALE_RESERVATION_LEDGER_MISMATCH')
+    assert.deepEqual(await state(), before)
+    await ctx.pool.query('UPDATE sale_order_items SET reserved_qty=4 WHERE id=?', [line.id])
+    ok(await action())
+    const after = await state()
+    ok(await action())
+    assert.deepEqual(await state(), after)
+    assert.equal(Number(after.lines[0].reserved_qty), ({ 补占: 5, 释放部分: 3, 取消占库: 0, 取消销售单: 0 })[operation] ?? 4)
+    assert.equal(after.tasks.length, operation === '发送仓库' ? 1 : 0)
+  })
+}

@@ -5,6 +5,7 @@ const {cashNumber,sumCashCents,storedCashCents,ratioCents}=require('../../utils/
 const handlingGuards = require('../disposal/disposal.handling.target-guards')
 const commercialDispatch = require('./sale.commercial-dispatch')
 const commercialStore = require('./sale.commercial-store')
+const { assertReservationLedger, assertReservationLineWrite } = require('./sale.reservation-ledger')
 const commercialResolver = require('./sale.commercial-resolver')
 const { commitFulfillment, notifyFulfillment, captureDimensions } = require('../fulfillment/fulfillment.refresh')
 const { normalizeProduct } = require('../logistics/shipping-products')
@@ -572,32 +573,6 @@ async function latestReservationEventId(db, id, locking = false) {
   return Number(event?.id ?? 0)
 }
 
-// 旧的分批发货改单可能把累计已占改写为当前活动量。补占不能据此再次占用已发数量。
-async function assertExecutionReservations(db, orderRow, rows) {
-  if (Number(orderRow.status) !== SALE_STATUS.PICKING || orderRow.commercial_model === 'kit-v1'
-      || !rows.some(row => Number(row.shipped_qty) > 0)) return
-  const mismatch = () => new AppError('累计预占与已发数量、当前预占不一致，请核对原销售单后再补占', 409, 'SALE_RESERVATION_LEDGER_MISMATCH')
-  const units = value => Math.round(Number(value ?? 0) * 100)
-  const outstanding = new Map()
-  for (const row of rows) {
-    const key = `${row.product_id}:${row.warehouse_id ?? orderRow.warehouse_id}`
-    const remaining = units(row.reserved_qty) - units(row.shipped_qty)
-    if (remaining < 0) throw mismatch()
-    outstanding.set(key, (outstanding.get(key) ?? 0) + remaining)
-  }
-  const [ledger] = await db.query(
-    `SELECT product_id, warehouse_id, SUM(qty) AS active_qty FROM stock_reservations
-       WHERE ref_type='sale_order' AND ref_id=? AND status=1 GROUP BY product_id, warehouse_id`,
-    [orderRow.id],
-  )
-  for (const row of ledger) {
-    const key = `${row.product_id}:${row.warehouse_id}`
-    if (outstanding.get(key) !== units(row.active_qty)) throw mismatch()
-    outstanding.delete(key)
-  }
-  if ([...outstanding.values()].some(value => value !== 0)) throw mismatch()
-}
-
 // 占库前按明细列出可用量，供占库弹窗逐行选仓库。
 async function getReservePreview(id, scopeWarehouseIds = null) {
   return withReadSnapshot(pool, conn => readReservePreview(conn, id, scopeWarehouseIds))
@@ -623,7 +598,7 @@ async function readReservePreview(conn, id, scopeWarehouseIds) {
   )
   if (!itemRows.length) throw new AppError('销售单无明细，无法占用库存', 400)
   for (const item of itemRows) assertInScope(scopeWarehouseIds, item.warehouse_id ?? orderRow.warehouse_id, '销售单')
-  await assertExecutionReservations(conn, orderRow, itemRows)
+  await assertReservationLedger(conn, orderRow, itemRows)
 
   const productIds = [...new Set(itemRows.map(r => r.product_id))]
   const availability = await getAvailabilityByProducts({ productIds, scopeWarehouseIds, includeExpected: true }, conn)
@@ -840,7 +815,7 @@ async function reserveStock(id, operator, items = [], { splits = [], scopeWareho
     }
     handlingGuards.assertSaleItems(handlingLink, allItemRows, orderRow)
     if (!allItemRows.length) throw new AppError('销售单无明细，无法占用库存', 400)
-    await assertExecutionReservations(conn, orderRow, allItemRows)
+    await assertReservationLedger(conn, orderRow, allItemRows)
     const itemById = new Map(allItemRows.map(r => [Number(r.id), r]))
     // 向后兼容：不传 items 且不传 splits（旧客户端/测试）＝占满所有未占余量（等价于旧的整单占库）
     const effectiveItems = (items.length || normalizedSplits.length)
@@ -1102,10 +1077,11 @@ async function reserveStock(id, operator, items = [], { splits = [], scopeWareho
         refNo:       orderRow.order_no,
         includeExpected: true,
       })
-      await conn.query(
-        'UPDATE sale_order_items SET reserved_qty = reserved_qty + ? WHERE id = ?',
-        [Number(item.reserveQty), item.id],
+      const [updated] = await conn.query(
+        'UPDATE sale_order_items SET reserved_qty = reserved_qty + ? WHERE id = ? AND order_id=? AND reserved_qty=?',
+        [Number(item.reserveQty), item.id, id, item.reserved_qty],
       )
+      assertReservationLineWrite(updated)
     }
 
     // 原执行阶段保持；累计承诺全满不代表仓库任务退回占库期。
@@ -1238,6 +1214,7 @@ async function ship(id, operator, { itemIds = null, items = null, scopeWarehouse
       throw new AppError('该销售单已无可发货明细，请先占库', 400)
     }
     const itemRows = selectDispatchRows(allOrderItems, { items, itemIds })
+    await assertReservationLedger(conn, orderRow, allOrderItems)
 
     // 按发货仓库分组（缺省行仓库=订单头）；每行本次发货量 = 已占 - 已派发
     const groups = new Map()
@@ -1296,10 +1273,11 @@ async function ship(id, operator, { itemIds = null, items = null, scopeWarehouse
     // 标记本次已派发：按实际请求量累加，支持同一明细分多次创建任务。
     for (const r of itemRows) {
       const dispatchedQty = r.requested_ship_qty
-      await conn.query(
-        'UPDATE sale_order_items SET dispatched_qty = dispatched_qty + ? WHERE id = ?',
-        [dispatchedQty, r.id],
+      const [updated] = await conn.query(
+        'UPDATE sale_order_items SET dispatched_qty = dispatched_qty + ? WHERE id = ? AND order_id=? AND dispatched_qty=?',
+        [dispatchedQty, r.id, id, r.dispatched_qty],
       )
+      assertReservationLineWrite(updated)
     }
 
     const last = created[created.length - 1]
@@ -1347,6 +1325,26 @@ async function ship(id, operator, { itemIds = null, items = null, scopeWarehouse
     conn.release()
     if (dispatchedWarehouses) await autoAssignAfterCommit(dispatchedWarehouses, 'auto_after_sale_dispatch')
   }
+}
+
+// 取消占库和取消未发库房的订单共用一条释放路径。整单回写仅匹配有预占的行。
+async function releaseBeforeDispatch(conn, orderRow, scopeWarehouseIds) {
+  const [rows] = await conn.query(
+    'SELECT id, product_id, warehouse_id, reserved_qty, shipped_qty, unit FROM sale_order_items WHERE order_id = ? FOR UPDATE',
+    [orderRow.id],
+  )
+  for (const row of rows) assertInScope(scopeWarehouseIds, row.warehouse_id ?? orderRow.warehouse_id, '销售单')
+  await assertReservationLedger(conn, orderRow, rows)
+  const held = rows.filter(row => Number(row.reserved_qty) > 0)
+  await releaseByRef(conn, 'sale_order', orderRow.id)
+  if (held.length) {
+    const [updated] = await conn.query(
+      'UPDATE sale_order_items SET reserved_qty = 0 WHERE order_id = ? AND reserved_qty>0',
+      [orderRow.id],
+    )
+    assertReservationLineWrite(updated, held.length)
+  }
+  return held
 }
 
 // 取消占库：按产品/数量释放（items 传 [{id, qty}]）或整单释放（items 为 null）。
@@ -1431,6 +1429,7 @@ async function releaseStock(id, operator, items = null, scopeWarehouseIds = null
         productId: row.product_id,
         qty: it.qty, label: '释放占库数量',
       })))
+      await assertReservationLedger(conn, orderRow, itemRows)
       // 按 (product_id, warehouse_id) 升序加锁释放，与占库/改单保持统一锁序防死锁
       resolvedItems.sort((a, b) => Number(a.row.product_id) - Number(b.row.product_id) || a.whId - b.whId)
       if (isPicking) {
@@ -1466,10 +1465,11 @@ async function releaseStock(id, operator, items = null, scopeWarehouseIds = null
           saleOrderItemId: isPicking ? Number(row.id) : null,
           productId: row.product_id, warehouseId: whId, qty,
         })
-        await conn.query(
-          'UPDATE sale_order_items SET reserved_qty = reserved_qty - ? WHERE id = ?',
-          [qty, row.id],
+        const [updated] = await conn.query(
+          'UPDATE sale_order_items SET reserved_qty = reserved_qty - ? WHERE id = ? AND order_id=? AND reserved_qty=?',
+          [qty, row.id, id, row.reserved_qty],
         )
+        assertReservationLineWrite(updated)
         released.push({ itemId: Number(row.id), qty, warehouseId: whId, unit: row.unit })
       }
       if (isPicking) {
@@ -1492,17 +1492,12 @@ async function releaseStock(id, operator, items = null, scopeWarehouseIds = null
           operator, { released })
       }
     } else {
-      // 整单释放
-      const [scopeRows] = await conn.query('SELECT id, warehouse_id, reserved_qty, unit FROM sale_order_items WHERE order_id = ? FOR UPDATE', [id])
-      for (const row of scopeRows) assertInScope(scopeWarehouseIds, row.warehouse_id ?? orderRow.warehouse_id, '销售单')
-      await releaseByRef(conn, 'sale_order', id)
-      await conn.query('UPDATE sale_order_items SET reserved_qty = 0 WHERE order_id = ?', [id])
+      const held = await releaseBeforeDispatch(conn, orderRow, scopeWarehouseIds)
       await compareAndSetStatus(conn, {
         table: 'sale_orders', id,
         fromStatus: rule.from, toStatus: SALE_STATUS.DRAFT, entityName: '销售单',
       })
-      const released = scopeRows.filter(row => Number(row.reserved_qty) > 0)
-        .map(row => ({ itemId: Number(row.id), qty: Number(row.reserved_qty), warehouseId: Number(row.warehouse_id ?? orderRow.warehouse_id), unit: row.unit }))
+      const released = held.map(row => ({ itemId: Number(row.id), qty: Number(row.reserved_qty), warehouseId: Number(row.warehouse_id ?? orderRow.warehouse_id), unit: row.unit }))
       await appendSaleEvent(conn, id, 'released', '取消占库', `销售单 ${orderRow.order_no} 已取消占库并恢复草稿`, operator, { released })
     }
     await completeOperationRequest(conn, requestState, {
@@ -1571,11 +1566,8 @@ async function cancel(id, operator, scopeWarehouseIds = null, requestKey = null,
     let warehouseTaskIds = []
     const recordCancellation = saleEventId => recordSaleChange(conn, { orderRow, before, operator, changeReason: commercialInput.changeReason, requestState, requestFingerprint, commercial: orderRow.commercial_model === 'kit-v1', saleEventId, phase: 'cancellation_requested', warehouseTaskIds })
 
-    if (Number(orderRow.status) === 2 || Number(orderRow.status) === 6) {
-      const [scopeRows] = await conn.query('SELECT warehouse_id FROM sale_order_items WHERE order_id = ? FOR UPDATE', [id])
-      for (const row of scopeRows) assertInScope(scopeWarehouseIds, row.warehouse_id ?? orderRow.warehouse_id, '销售单')
-      await releaseByRef(conn, 'sale_order', id)
-      await conn.query('UPDATE sale_order_items SET reserved_qty = 0 WHERE order_id = ?', [id])
+    if (Number(orderRow.status) === SALE_STATUS.RESERVED || Number(orderRow.status) === SALE_STATUS.PARTIAL_RESERVED) {
+      await releaseBeforeDispatch(conn, orderRow, scopeWarehouseIds)
     }
 
     if (Number(orderRow.status) === 3) {

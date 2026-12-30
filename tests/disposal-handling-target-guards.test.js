@@ -99,6 +99,14 @@ function fixture(options = {}) {
         return [[{ id: 21, status: options.shippedTask ? 7 : 8, warehouse_id: 8 }]]
       }
       if (/^SELECT .* FROM warehouse_task_items WHERE task_id\s*=\s*\?/.test(sql)) { assert.equal(Number(args[0]), 21); return [state.taskItem ? (options.duplicateTaskItem ? [state.taskItem, { ...state.taskItem, id: 602 }] : [state.taskItem]).map(row => project(sql, row)) : []] }
+      if (sql.includes('FROM stock_reservations') && sql.includes('AS active_qty')) {
+        assert.equal(Number(args[0]), 81)
+        assert.match(sql, /ref_type='sale_order' AND ref_id=\? AND status=1/)
+        return [[state.item, ...state.extraItems].filter(Boolean).map(r => {
+          const held = Number(r.reserved_qty) - Number(r.shipped_qty ?? 0)
+          return { product_id: r.product_id, warehouse_id: r.warehouse_id, active_qty: held, minimum_qty: held }
+        }).filter(r => r.active_qty > 0)]
+      }
       if (sql.startsWith('SELECT ') && sql.includes('FROM sale_order_items')) {
         if (sql.includes('WHERE id IN (?)')) assert.deepEqual(Array.from(args[0]), [501])
         else assert.equal(Number(args[0]), 81)
@@ -193,6 +201,7 @@ function fixture(options = {}) {
       calls.push(reason)
     },
   }
+  saleDeps['./sale.reservation-ledger'] = require('../backend/src/modules/sale/sale.reservation-ledger')
   saleDeps['./sale.events'] = load('modules/sale/sale.events.js', {})
   saleDeps['./sale.format'] = require('../backend/src/modules/sale/sale.format')
   saleDeps['./sale.picking-sync'] = require('../backend/src/modules/sale/sale.picking-sync')

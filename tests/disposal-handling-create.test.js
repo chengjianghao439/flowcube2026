@@ -113,6 +113,7 @@ function fixture(type, options = {}) {
   const saleContracts = load('modules/sale/sale.contracts.js', { '../../utils/creditAmounts': require('../backend/src/utils/creditAmounts'), '../../utils/cashMoney': require('../backend/src/utils/cashMoney'), zod: { z }, '../../utils/AppError': AppError, '../../utils/qtyPrecision': qty, '../disposal/disposal.handling.contracts': contracts })
   let svc
   if (type === 'sale_order') svc = load('modules/sale/sale.service.js', { ...common,
+    './sale.reservation-ledger': require('../backend/src/modules/sale/sale.reservation-ledger'),
     './sale.frozen-amounts': require('../backend/src/modules/sale/sale.frozen-amounts'),
     './sale.format': require('../backend/src/modules/sale/sale.format'),
     './sale.picking-sync': require('../backend/src/modules/sale/sale.picking-sync'),
