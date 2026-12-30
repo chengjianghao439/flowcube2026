@@ -17,8 +17,25 @@ export const getInventoryReservationSnapshotApi = (params: InventoryReservationS
 
 export const getLogsApi     = async (p: QueryParams, signal?: AbortSignal) => apiClient.get<PaginatedData<InventoryLog>>('/inventory/logs', { params: p, signal })
 
-/** 修复缓存漂移（成本对账页按钮）：仅重算存在漂移的 SKU+仓库,返回修复明细 */
-export const resyncStockApi = async () => apiClient.post<{ ok: boolean; fixed: number; total: number; rows: Array<{ productId: number; warehouseId: number; before: number; after: number }> }>('/inventory/resync-stock')
+interface StockCorrectionRow { productId: number; warehouseId: number; before: number; after: number }
+export interface StockCorrectionReceipt {
+  ok: boolean
+  fixed: number
+  total: number
+  reservedFixed: number
+  affectedDimensions: number
+  rows: StockCorrectionRow[]
+  reservedRows: StockCorrectionRow[]
+}
+
+// 只提交操作员已确认的版本。超时后以新对账为准，不能自动重放。
+export async function resyncStockApi(reviewVersion: string, config?: AxiosRequestConfig) {
+  if (typeof reviewVersion !== 'string' || !/^[a-f0-9]{64}$/.test(reviewVersion)) throw Error('对账版本无效，请重新核对')
+  return apiClient.post<StockCorrectionReceipt>('/inventory/resync-stock', { reviewVersion }, {
+    ...config, automaticReplay: false, skipGlobalError: true,
+  })
+}
+
 // 手动出库是 changeStock 唯一还活着的分支（inbound/adjust 后端已 403 关闭，见
 // inventory.service.js 的 type !== 2 分支），其幂等键由后端 extractRequestKey 消费，
 // 故此处必须带 X-Request-Key，否则网络重试会重复扣减容器库存（2026-09-26 一致性审查 · 任务 4）。
