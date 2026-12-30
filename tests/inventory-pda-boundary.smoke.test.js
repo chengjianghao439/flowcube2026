@@ -1243,6 +1243,9 @@ async function run() {
         pool, http, token, randomRef, productId: prodRec.id, warehouseId: warehouse.id,
         local: ctx.adminPdaHeaders(), remote: remoteAdminHeaders(),
       })
+      await require('./helpers/outboundParams')({
+        http, token, warehouse, productId: prodRec.id, local: ctx.adminPdaHeaders(),
+      })
       await require('./helpers/disposalWarehouseScope')({
         pool, http, token, warehouse, productId: prodRec.id,
         local: ctx.adminPdaHeaders(), remote: remoteAdminHeaders(),

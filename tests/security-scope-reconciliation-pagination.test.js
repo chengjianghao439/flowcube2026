@@ -567,3 +567,26 @@ test('预占对账仅取当前库存查看权限，不接受查询参数或校�
     assert.equal(options.includeReserved, expected)
   }
 })
+
+test('出库和处置筛选无效在业务 SQL 前拒绝，不扩大为授权内全部数据', async () => {
+  for (const [source, handler, extra] of [
+    ['stock-outbound/stock-outbound.controller', 'list', ['status=5']],
+    ['disposal/disposal.controller', 'list', ['status=7', 'startDate=2026-02-29', 'startDate=2026-10-03&endDate=2026-10-02']],
+    ['disposal/disposal.controller', 'suggestions', ['staleDays=0', 'staleDays=1.5']],
+  ]) {
+    const { request, calls } = listRequest(source, handler, { warehouseId: 6 })
+    for (const query of ['warehouseId=bad', 'warehouseId=0', 'warehouseId=6&warehouseId=7', 'warehouseId[]=7',
+      'keyword=AA&keyword=CC', 'keyword[0]=CC', ...extra]) {
+      await assert.rejects(request(query), { statusCode: 400 }, query)
+      assert.equal(calls.length, 0, query)
+    }
+    await request('warehouseId=6&keyword=ABC&page=2&pageSize=3')
+    const reads = calls.filter(row => /AS total\b|LIMIT \? OFFSET \?/.test(row.sql))
+    assert.equal(reads.length, 2)
+    for (const { params } of reads) {
+      assert.ok(params.includes(6))
+      assert.ok(params.includes('%ABC%'))
+      assert.deepEqual(params.filter(Array.isArray), [[6]])
+    }
+  }
+})

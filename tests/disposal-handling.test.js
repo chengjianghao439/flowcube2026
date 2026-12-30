@@ -246,7 +246,7 @@ function routeFixture() {
   const permissions = require('../backend/src/constants/permissions').PERMISSIONS
   const ctrl = new Proxy({}, { get: (_, name) => ({ handler: name }) })
   load('modules/disposal/disposal.routes.js', { express: { Router: () => router }, zod: require('../backend/node_modules/zod'), './disposal.controller': ctrl, './disposal.handling.contracts': load('modules/disposal/disposal.handling.contracts.js', { zod: require('../backend/node_modules/zod'), '../../utils/AppError': AppError, './disposal.handling.rules': rules() }),
-    ...require('./helpers/offlineRouteAccess').routeGuards, '../../constants/permissions': { PERMISSIONS: permissions }, '../../utils/route': { validateBody: schema => ({ schema }) } })
+    ...require('./helpers/offlineRouteAccess').routeGuards, '../../constants/permissions': { PERMISSIONS: permissions }, '../warehouse-tasks/outbound-scan-intent': require('../backend/src/modules/warehouse-tasks/outbound-scan-intent'), '../../utils/route': { ...require('../backend/src/utils/route'), validateBody: schema => ({ schema }) } })
   return { routes, uses, permissions }
 }
 test('ordinary source API keeps original CREATE/VIEW gates; precise own result is authenticated without write/view gate', () => {
@@ -269,7 +269,7 @@ test('ordinary source API keeps original CREATE/VIEW gates; precise own result i
 test('real controller retains raw single-value queries and authenticated actor/range, never client identity', async () => {
   const calls = []
   const handling = Object.fromEntries(['createSource', 'listSources', 'getSource', 'getOwnOperation'].map(name => [name, async (...args) => { calls.push({ name, args }); return { ok: true } }]))
-  const ctrl = load('modules/disposal/disposal.controller.js', { '../../utils/warehouseScope': scope, './disposal.service': {}, './disposal.handling': handling,
+  const ctrl = load('modules/disposal/disposal.controller.js', { '../warehouse-tasks/outbound-params': require('../backend/src/modules/warehouse-tasks/outbound-params'),  '../../utils/warehouseScope': scope, './disposal.service': {}, './disposal.handling': handling,
     '../../middleware/auth': {hasPermission:()=>false}, '../../constants/permissions': {PERMISSIONS:require('../backend/src/constants/permissions').PERMISSIONS},
     '../../utils/response': { successResponse: (_res, data) => data }, '../../utils/operator': require('../backend/src/utils/operator'), '../../utils/requestKey': require('../backend/src/utils/requestKey') })
   const req = { body, query: { page: ['1', '2'], productId: '', warehouseId: '8', intentUuid: body.intentUuid, action: query.action, requestKey: query.requestKey, userId: 123, scopeWarehouseIds: [99] },

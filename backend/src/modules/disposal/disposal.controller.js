@@ -1,4 +1,5 @@
 const svc = require('./disposal.service')
+const filters = require('../warehouse-tasks/outbound-params')
 const handling = require('./disposal.handling')
 const { successResponse } = require('../../utils/response')
 const { getOperatorFromRequest } = require('../../utils/operator')
@@ -9,10 +10,7 @@ async function suggestions(req, res, next) {
   try {
     const q = req.query || {}
     const result = await svc.getSuggestions({
-      ...require('../../utils/pagination').listPagination(q, 50),
-      keyword: q.keyword || '',
-      warehouseId: q.warehouseId ? +q.warehouseId : null,
-      staleDays: q.staleDays ? +q.staleDays : 90,
+      ...filters.suggestionFilters(q),
       scopeWarehouseIds: requestWarehouseScope(req),
     })
     return successResponse(res, result, '查询成功')
@@ -23,8 +21,7 @@ async function pendingPda(req, res, next) {
   try {
     const q = req.query || {}
     const result = await svc.listPendingForPda({
-      page: +q.page || 1,
-      pageSize: +q.pageSize || 100,
+      ...filters.pendingPage(q),
       scopeWarehouseIds: requestWarehouseScope(req),
     })
     return successResponse(res, result, '查询成功')
@@ -35,12 +32,7 @@ async function list(req, res, next) {
   try {
     const q = req.query || {}
     const result = await svc.findAll({
-      ...require('../../utils/pagination').listPagination(q),
-      keyword: q.keyword || '',
-      status: q.status ? +q.status : null,
-      warehouseId: q.warehouseId ? +q.warehouseId : null,
-      startDate: q.startDate || '',
-      endDate: q.endDate || '',
+      ...filters.orderFilters(q, { disposal: true }),
       scopeWarehouseIds: requestWarehouseScope(req),
     })
     return successResponse(res, result, '查询成功')
@@ -152,6 +144,7 @@ async function releaseHandlingLink(req, res, next) {
 async function handlingSources(req, res, next) {
   try {
     const q = req.query || {}
+    filters.checkSourceFilters(q)
     const result = await handling.listSources({ page: q.page, pageSize: q.pageSize, productId: q.productId, warehouseId: q.warehouseId, handlingType: q.handlingType, targetViews: handlingPermissions(req).targetViews, scopeWarehouseIds: requestWarehouseScope(req) })
     return successResponse(res, result, '查询成功')
   } catch (error) { next(error) }

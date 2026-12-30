@@ -269,7 +269,7 @@ test('actual controllers use server-loaded source VIEW only when source exists, 
     const deps = { '../../utils/AppError': AppError, '../../utils/response': { successResponse() {} }, '../../utils/operator': { getOperatorFromRequest: () => actor }, '../../utils/requestKey': { extractRequestKey: () => 'original' }, '../../middleware/auth': { hasPermission: (_req, code) => { assert.equal(code, 'disposal.view'); checks++; return false } }, '../../constants/permissions': { PERMISSIONS: { INVENTORY_DISPOSAL_VIEW: 'disposal.view' } } }
     if (type === 'sale') deps['./sale.service'] = { create }
     if (type === 'returns') { deps['./returns-purchase.service'] = { createPR: create }; deps['./returns-sale.service'] = {} }
-    if (type === 'disposal') { deps['../../utils/warehouseScope'] = scope; deps['./disposal.service'] = { create }; deps['./disposal.handling'] = {} }
+    if (type === 'disposal') { deps['../warehouse-tasks/outbound-params'] = require('../backend/src/modules/warehouse-tasks/outbound-params'); deps['../../utils/warehouseScope'] = scope; deps['./disposal.service'] = { create }; deps['./disposal.handling'] = {} }
     const ctrl = load(`modules/${type}/${type === 'returns' ? 'returns' : type}.controller.js`, deps)
     const run = type === 'returns' ? ctrl.createPR : ctrl.create
     const req = { body: { ...input('sale_order'), disposalSourceAuthorized: true }, user: { warehouseIds: [8] }, get: () => undefined }
@@ -280,7 +280,7 @@ test('actual controllers use server-loaded source VIEW only when source exists, 
 test('PR/disposal actual POST accepts strict source, edits and kit-v1 do not silently strip it', () => {
   for (const type of ['returns', 'disposal']) {
     const registrations = [], router = { use() {}, get() {}, put() {}, post: (url, ...handlers) => registrations.push({ url, handlers }) }
-    const deps = { express: { Router: () => router }, zod: { z }, [`./${type}.controller`]: {}, '../../middleware/auth': { authMiddleware() {}, requirePermission: () => () => {}, requireAnyPermission: () => () => {} }, '../../constants/permissions': { PERMISSIONS: {} }, '../../utils/route': { validateBody: schema => ({ schema }) }, [type === 'returns' ? '../disposal/disposal.handling.contracts' : './disposal.handling.contracts']: contracts }
+    const deps = { express: { Router: () => router }, zod: { z }, [`./${type}.controller`]: {}, '../../middleware/auth': { authMiddleware() {}, requirePermission: () => () => {}, requireAnyPermission: () => () => {} }, '../../constants/permissions': { PERMISSIONS: {} }, '../warehouse-tasks/outbound-scan-intent': require('../backend/src/modules/warehouse-tasks/outbound-scan-intent'), '../../utils/route': { ...require('../backend/src/utils/route'), validateBody: schema => ({ schema }) }, [type === 'returns' ? '../disposal/disposal.handling.contracts' : './disposal.handling.contracts']: contracts }
     if (type === 'disposal') Object.assign(deps, require('./helpers/offlineRouteAccess').routeGuards)
     if (type === 'returns') deps['./returns.contracts'] = { saleReturnSchema: z.any() }
     load(`modules/${type}/${type}.routes.js`, deps)

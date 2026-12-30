@@ -1,4 +1,5 @@
 const svc = require('./stock-outbound.service')
+const filters = require('../warehouse-tasks/outbound-params')
 const { successResponse } = require('../../utils/response')
 const { getOperatorFromRequest } = require('../../utils/operator')
 const { extractRequestKey } = require('../../utils/requestKey')
@@ -8,10 +9,7 @@ const list = async (req, res, next) => {
   try {
     const q = req.query || {}
     const data = await svc.findAll({
-      ...require('../../utils/pagination').listPagination(q),
-      status: q.status !== undefined && q.status !== '' ? +q.status : null,
-      warehouseId: q.warehouseId ? +q.warehouseId : null,
-      keyword: q.keyword || '',
+      ...filters.orderFilters(q),
       scopeWarehouseIds: requestWarehouseScope(req),
     })
     return successResponse(res, data, '查询成功')
@@ -22,8 +20,7 @@ const pending = async (req, res, next) => {
   try {
     const q = req.query || {}
     const data = await svc.listPendingForPda({
-      page: +q.page || 1,
-      pageSize: +q.pageSize || 100,
+      ...filters.pendingPage(q),
       scopeWarehouseIds: requestWarehouseScope(req),
     })
     return successResponse(res, data, '查询成功')
