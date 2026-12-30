@@ -131,8 +131,10 @@ function submitCount(checkId, requestKey) {
   return checks.submit(checkId, operator, [ctx.warehouse.id], requestKey, ctx.warehouse.id)
 }
 
-test('stockcheck rejects standard and scanned loss without changing counts or reservations', async () => {
-  await q('UPDATE inventory_stock SET reserved=8 WHERE product_id=? AND warehouse_id=?', [productId, ctx.warehouse.id])
+const reserveForCount = (t, pid, qty) => require('./helpers/countReservation')(t, ctx, operator, pid, qty)
+
+test('stockcheck rejects standard and scanned loss without changing counts or reservations', async t => {
+  await reserveForCount(t, productId, 8)
   for (const mode of ['legacy', 'scanned', 'zero']) {
     const check = await checks.create({ warehouseId: ctx.warehouse.id, warehouseName: ctx.warehouse.name, checkType: 2, productIds: [productId], operator })
     const [[item]] = await q('SELECT id FROM inventory_check_items WHERE check_id=? AND product_id=?', [check.id, productId])
@@ -162,6 +164,7 @@ test('unsupported import file returns a business 400 rather than a server error'
 })
 
 test('scanned stockcheck rejects incomplete shelf counts without posting a loss against picked stock', async t => {
+  await reserveForCount(t, productId, 6)
   const c = await pool.getConnection()
   let picked
   try {
@@ -171,7 +174,6 @@ test('scanned stockcheck rejects incomplete shelf counts without posting a loss 
     await engine.promotePendingContainerToActive(c, picked.containerId, productId, ctx.warehouse.id)
     await c.query('UPDATE inventory_containers SET locked_by_task_id=? WHERE id=?', [taskId, picked.containerId])
     await engine.syncStockFromContainers(c, productId, ctx.warehouse.id)
-    await c.query('UPDATE inventory_stock SET reserved=6 WHERE product_id=? AND warehouse_id=?', [productId, ctx.warehouse.id])
     await c.commit()
   } catch (e) { await c.rollback(); throw e } finally { c.release() }
   t.after(() => q('UPDATE inventory_containers SET locked_by_task_id=NULL WHERE id=? AND locked_by_task_id=?', [picked.containerId, taskId]))
@@ -190,7 +192,7 @@ test('scanned stockcheck rejects incomplete shelf counts without posting a loss 
   assert.equal(Number(saved.remaining_qty), 6); assert.equal(Number(saved.locked_by_task_id), taskId)
 })
 
-test('a later stockcheck shortage is rejected before the first container write', async () => {
+test('a later stockcheck shortage is rejected before the first container write', async t => {
   const [p] = await q('INSERT INTO product_items(code,name,unit) VALUES(?,?,?)', [prefix + 'B', '第二行测试商品', '件'])
   const secondId = p.insertId, c = await pool.getConnection()
   try {
@@ -212,7 +214,9 @@ test('a later stockcheck shortage is rejected before the first container write',
     const countedQty = Number(box.remaining_qty) - 1
     const scan = await recordCount(check.id, item.id, [{ barcode: box.barcode, countedQty }])
     assert.equal(scan.actualQty, countedQty)
-    await q('UPDATE inventory_stock SET reserved=? WHERE product_id=? AND warehouse_id=?', [index === 1 ? item.book_qty : 0, item.product_id, ctx.warehouse.id])
+    if (index === 1) await reserveForCount(t, item.product_id, Number(item.book_qty))
+    const [[stock]] = await q('SELECT reserved FROM inventory_stock WHERE product_id=? AND warehouse_id=?', [item.product_id, ctx.warehouse.id])
+    assert.equal(Number(stock.reserved), index === 1 ? Number(item.book_qty) : 0)
   }
   await approveCount(check.id)
   const originalGet = pool.getConnection.bind(pool)

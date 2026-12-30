@@ -789,17 +789,10 @@ async function transferContainers(conn, {
 
 /** 库存维度锁内检查盘亏后仍能支撑现货预占；预计绑定不占用当前实物。 */
 async function assertStockcheckLossSupported(conn, { productId, warehouseId, lossQty, productName = '该商品' }) {
-  const { roundQty } = require('../utils/unitConversion')
-  const { quantity, reserved } = await getStockProjection(conn, { productId, warehouseId, lock: true })
-  // 已持库存维度锁；上架兑现、占库和释放绑定也遵循库存→绑定顺序。
-  const [bindings] = await conn.query(
-    `SELECT qty FROM sale_order_expected_bindings
-     WHERE product_id=? AND warehouse_id=? AND released_at IS NULL ORDER BY id FOR UPDATE`,
-    [productId, warehouseId],
-  )
-  const expectedReserved = roundQty(bindings.reduce((sum, row) => sum + Number(row.qty), 0))
-  const physicalReserved = Math.max(0, roundQty(reserved - expectedReserved))
-  if (roundQty(quantity - lossQty) < physicalReserved) {
+  const { lockedPhysicalCoverage } = require('./reservationCoverage')
+  const projection = await getStockProjection(conn, { productId, warehouseId, lock: true })
+  const { physicalAvailable } = await lockedPhysicalCoverage(conn, { productId, warehouseId, projection })
+  if (Math.round(Number(lossQty) * 100) > Math.round(physicalAvailable * 100)) {
     throw new AppError(`商品「${productName}」盘亏后库存不足以保留已占用的现货，请先调整或释放相关销售单占库，再提交盘点`, 409, 'STOCKCHECK_RESERVED_SHORTAGE')
   }
 }

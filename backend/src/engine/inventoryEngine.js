@@ -27,10 +27,9 @@
  */
 
 const AppError = require('../utils/AppError')
-const { lockedReservationCoverage, reservationMismatch } = require('./reservationCoverage')
+const { lockedPhysicalCoverage, reservationMismatch } = require('./reservationCoverage')
 const { assertQtyScale } = require('../utils/qtyPrecision')
 const { roundQty } = require('../utils/unitConversion')
-const { physicalStockForOrder } = require('../utils/physicalStock')
 const { markFulfilled, deductReserved } = require('./reservationEngine')
 const { deductFromContainers, deductFromTaskLockedContainers, syncStockFromContainers, getStockProjection } = require('./containerEngine')
 
@@ -93,10 +92,9 @@ const MIGRATED_GUIDE = {
 async function assertOutboundPhysicalAvailable(conn, { productId,productName,warehouseId,qty,reservationRefType,reservationRefId }) {
   // 预计预占不能借用其它销售的现货份额；未绑定部分才是本单已承诺的现货。
   const projection = await getStockProjection(conn, { productId, warehouseId, lock: true })
-  const coverage = await lockedReservationCoverage(conn, {
-    productId, warehouseId, reserved: projection.reserved, refType: reservationRefType, refId: reservationRefId,
+  const { physicalAvailable, ownReserved } = await lockedPhysicalCoverage(conn, {
+    productId, warehouseId, projection, refType: reservationRefType, refId: reservationRefId,
   })
-  const physicalAvailable = physicalStockForOrder({ ...projection, ...coverage })
   if (Number(qty) > physicalAvailable + 1e-6) {
     const msg = reservationRefType === 'purchase_return'
       ? `商品「${productName}」可用现货不足，无法完成采购退货出库`
@@ -104,7 +102,7 @@ async function assertOutboundPhysicalAvailable(conn, { productId,productName,war
     throw new AppError(msg, 409, reservationRefType === 'sale_order' ? 'SALE_OUTBOUND_PHYSICAL_STOCK_INSUFFICIENT' : null)
   }
 
-  return { projection, physicalAvailable, ownReserved: coverage.ownReserved }
+  return { projection, physicalAvailable, ownReserved }
 }
 
 /**

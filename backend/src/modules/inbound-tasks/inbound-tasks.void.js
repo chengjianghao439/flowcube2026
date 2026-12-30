@@ -2,6 +2,7 @@ const { commitFulfillment } = require('../fulfillment/fulfillment.refresh')
 const { pool } = require('../../config/db')
 const AppError = require('../../utils/AppError')
 const { CONTAINER_STATUS, syncStockFromContainers, lockStockDimension, getStockProjection } = require('../../engine/containerEngine')
+const { lockedPhysicalCoverage } = require('../../engine/reservationCoverage')
 const { MOVE_TYPE, writeStockMovementLogs } = require('../../engine/inventoryEngine')
 const { appendInboundEvent, assertPurchaseOrdersOpen } = require('./inbound-tasks.helpers')
 const { lockStatusRow, compareAndSetStatus } = require('../../utils/statusTransition')
@@ -319,14 +320,11 @@ async function voidReceipt(taskId, operator, scopeWarehouseIds = null, { pdaWare
       if (!d.changes.length) continue
       voidedActiveByProduct.set(Number(d.product_id), d.removedUnits / 100)
       const projection = await getStockProjection(conn, { productId: d.product_id, warehouseId: d.warehouse_id, lock: true })
-      const [[binding]] = await conn.query(
-        `SELECT COALESCE(SUM(qty),0) AS qty FROM sale_order_expected_bindings
-         WHERE product_id=? AND warehouse_id=? AND released_at IS NULL FOR UPDATE`,
-        [d.product_id, d.warehouse_id],
-      )
+      const { physicalAvailable } = await lockedPhysicalCoverage(conn, {
+        productId: d.product_id, warehouseId: d.warehouse_id, projection,
+      })
       d.beforeQty = projection.quantity
-      const reservedUnits = Math.max(0, Math.round(projection.reserved * 100) - Math.round(Number(binding.qty) * 100))
-      if (Math.round(d.beforeQty * 100) - d.removedUnits < reservedUnits) {
+      if (d.removedUnits > Math.round(physicalAvailable * 100)) {
         throw new AppError('已上架库存正在支撑销售预占，请先释放相关销售预占后再撤回收货', 409)
       }
     }

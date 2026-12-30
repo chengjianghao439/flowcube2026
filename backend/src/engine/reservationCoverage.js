@@ -2,6 +2,7 @@
 
 const AppError = require('../utils/AppError')
 const logger = require('../utils/logger')
+const { physicalStockForOrder } = require('../utils/physicalStock')
 
 const units = qty => Math.round(Number(qty) * 100)
 
@@ -53,4 +54,16 @@ async function lockedReservationCoverage(conn, { productId, warehouseId, reserve
   return { bound: bound / 100, ownReserved: own / 100, ownBound: ownBound / 100 }
 }
 
-module.exports = { lockedReservationCoverage, reservationMismatch }
+// projection 必须是本事务按库存维度锁定后的当前读。盘亏、期初核减、撤收
+// 没有可自行核销的预占，只有按原单出库时才能扣除本单已占用的份额。
+async function lockedPhysicalCoverage(conn, { productId, warehouseId, projection, refType, refId }) {
+  const coverage = await lockedReservationCoverage(conn, { productId, warehouseId, reserved: projection.reserved, refType, refId })
+  const physicalAvailable = physicalStockForOrder({
+    quantity: projection.quantity,
+    reserved: projection.reserved,
+    ...coverage,
+  })
+  return { physicalAvailable, ownReserved: coverage.ownReserved }
+}
+
+module.exports = { lockedReservationCoverage, lockedPhysicalCoverage, reservationMismatch }

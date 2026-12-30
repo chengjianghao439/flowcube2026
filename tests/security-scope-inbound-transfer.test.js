@@ -52,7 +52,10 @@ function inboundFixture({ warehouse = 8, transferred = false, outsideCandidates 
         assert.deepEqual(Array.from(params[0]), [11])
         return [transferred && /FOR SHARE|FOR UPDATE/.test(sql) ? [{ container_id: 11, ref_no: 'TR-OWNED' }] : []]
       }
-      if (sql.includes('sale_order_expected_bindings')) return [[{ qty: 0 }]]
+      if (sql.includes('sale_order_expected_bindings') || sql.includes('FROM stock_reservations')) {
+        assert.match(sql, /FOR UPDATE/i)
+        return [[]]
+      }
       if (sql.includes('SELECT DISTINCT purchase_order_id')) return [[{ purchase_order_id: 31 }]]
       if (sql.includes('FROM inbound_task_items')) return [[]]
       if (sql.includes('SELECT status FROM purchase_orders')) return [[{ status: 2 }]]

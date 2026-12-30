@@ -11,11 +11,12 @@ const stubs = { '../utils/logger': { warn() {}, info() {} }, '../utils/codeGener
 vm.runInNewContext(fs.readFileSync(filename, 'utf8'), { module: module_, require: id => id in stubs ? stubs[id] : localRequire(id) }, { filename })
 const engine = module_.exports
 
-function inventory({ bound = 0, reserved = 8 } = {}) {
+function inventory({ bound = 0, reserved = 8, ledger = reserved, boundSale = 9 } = {}) {
   let quantity = 10
   return { get quantity() { return quantity }, async query(sql, args) {
     if (sql.includes('FROM product_items') && sql.includes('allow_decimal_qty')) return [[{ id: 1, name: '合成整数商品', allow_decimal_qty: 0 }]]
-    if (sql.includes('sale_order_expected_bindings')) return [[{ qty: bound }]]
+    if (sql.includes('sale_order_expected_bindings')) return [bound ? [{ sale_order_id: boundSale, qty: bound, smallest: bound }] : []]
+    if (sql.includes('FROM stock_reservations')) return [ledger ? [{ ref_type: 'sale_order', ref_id: 9, qty: ledger, smallest: ledger }] : []]
     if (sql.includes('SELECT COALESCE(quantity')) return [[{ qty: quantity, quantity, reserved }]]
     if (sql.includes('SELECT quantity FROM inventory_stock')) return [[{ quantity }]]
     if (sql.includes('SELECT remaining_qty')) return [[{ remaining_qty: quantity }]]
@@ -30,6 +31,14 @@ test('stockcheck loss cannot remove physical sales reservations', async () => {
   const conn = inventory()
   await assert.rejects(engine.adjustContainersForStockcheck(conn, { productId: 1, warehouseId: 2, diffQty: -5 }), e => e.code === 'STOCKCHECK_RESERVED_SHORTAGE')
   assert.equal(conn.quantity, 10)
+})
+test('stockcheck refuses a stale reservation projection or binding from a different sale', async () => {
+  for (const input of [{ reserved: 0, ledger: 8 }, { bound: 6, boundSale: 10 }, { bound: 9 }]) {
+    const conn = inventory(input)
+    await assert.rejects(engine.adjustContainersForStockcheck(conn, { productId: 1, warehouseId: 2, diffQty: -5 }),
+      { statusCode: 409, code: 'STOCK_RESERVATION_MISMATCH' })
+    assert.equal(conn.quantity, 10)
+  }
 })
 test('expected bindings are not mistaken for physical reservations', async () => {
   const conn = inventory({ bound: 6 })

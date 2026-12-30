@@ -906,16 +906,21 @@ test('盘点同仓双人双机会话、冲突回执、串位、零盘、落账�
     await c.assertState(3, 3, 7)
   })
 
-  await t.test('刷新后按商品整项盘零只扣选定库位，另一库位的预占与锁箱不影响本位', async () => {
+  await t.test('刷新后按商品整项盘零只扣选定库位，另一库位的预占与锁箱不影响本位', async t => {
     const c = await scoped()
     await c.setLock(c.b, true)
     try {
       const refreshed = ok(await c.refresh(), '刷新账面')
       assert.equal(refreshed.bookQty, 3)
-      await pool.query('UPDATE inventory_stock SET reserved=7 WHERE warehouse_id=? AND product_id=?', [warehouse.id, c.line.productId])
+      await require('./helpers/countReservation')(t, ctx, { userId: admin.id, realName: '测试' }, c.line.productId, 7)
       assert.equal(ok(await c.byItem([], (await c.read()).items[0].formalVersion), '本位整行盘零').diffQty, -3)
       await c.finish()
       await c.assertState(2, 0, 7)
+      const [[held]] = await pool.query(
+        `SELECT s.reserved, SUM(r.qty) AS ledger FROM inventory_stock s
+           JOIN stock_reservations r ON r.warehouse_id=s.warehouse_id AND r.product_id=s.product_id AND r.status=1
+          WHERE s.warehouse_id=? AND s.product_id=? GROUP BY s.reserved`, [warehouse.id, c.line.productId])
+      assert.deepEqual([+held.reserved, +held.ledger], [7, 7])
       const [logs] = await pool.query(
         "SELECT container_id, before_qty, after_qty FROM inventory_logs WHERE ref_type='stockcheck' AND ref_id=?", [c.id])
       assert.deepEqual(logs.map(l => [+l.container_id, +l.before_qty, +l.after_qty]), [[c.a.box.containerId, 10, 7]])
