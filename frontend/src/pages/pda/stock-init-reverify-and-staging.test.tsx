@@ -1,16 +1,19 @@
 // @vitest-environment jsdom
+import { webcrypto } from 'node:crypto'
 import { act } from 'react'
+import type { InitVerification } from '@/lib/pdaStockInitRecovery'
 import { createRoot, type Root } from 'react-dom/client'
 import { MemoryRouter } from 'react-router-dom'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import { getApiClientBaseURL, setApiClientBaseURL } from '@/api/clientBase'
-import { saveDeviceSession, clearDeviceBinding } from '@/lib/pdaDeviceBinding'
+import { saveDeviceCredential, saveDeviceSession, clearDeviceBinding } from '@/lib/pdaDeviceBinding'
 import { useAuthStore } from '@/store/authStore'
 import PdaStockInitPage from './stock-init'
 
 const mocks = vi.hoisted(() => ({
   canExecute: true,
+  statusApi: vi.fn(),
   listApi: vi.fn(),
   requestApi: vi.fn(),
   completeApi: vi.fn(),
@@ -31,6 +34,7 @@ vi.mock('@/hooks/useNetworkStatus', () => ({ useNetworkStatus: () => 'online' })
 vi.mock('@/hooks/usePdaFeedback', () => ({
   usePdaFeedback: () => ({ flash: null, ok: mocks.okFn, err: mocks.errFn, warn: mocks.warnFn }),
 }))
+vi.mock('@/api/operation-requests', () => ({ getOperationRequestStatusApi: mocks.statusApi }))
 vi.mock('@/api/inventory', () => ({ getContainerByBarcodeApi: mocks.containerApi }))
 vi.mock('@/api/locations', () => ({ getLocationByCodeApi: mocks.locationApi }))
 vi.mock('@/api/stock-init', () => ({
@@ -55,13 +59,29 @@ let host: HTMLDivElement
 let root: Root
 let qc: QueryClient
 
-beforeEach(() => {
+const previousLocks = Object.getOwnPropertyDescriptor(navigator, 'locks')
+const notFound = { status: 'not_found', data: null, message: '', stockInitReceiptVersion: 1 }
+const login = (id = 16) => useAuthStore.getState().login(crypto.randomUUID(), null, {
+  id, roleId: 3, username: 'synthetic', realName: '本地测试', roleName: '库管', permissions: ['read'],
+})
+
+beforeEach(async () => {
+  vi.stubGlobal('crypto', webcrypto)
+  Object.defineProperty(navigator, 'locks', { configurable: true, value: {
+    request: async (_name: string, options: unknown, fn?: (lock: object) => unknown) =>
+      (typeof options === 'function' ? options : fn!)({}),
+  } })
   mocks.canExecute = true
+  mocks.statusApi.mockReset().mockResolvedValue(notFound)
   mocks.listApi.mockReset().mockImplementation(async () => mocks.batches)
   mocks.requestApi.mockReset()
-  mocks.completeApi.mockReset()
+  mocks.completeApi.mockReset().mockResolvedValue({ id: 20, batchNo: 'INIT-RECOUNT-1', status: 3 })
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
   window.localStorage.clear()
+  window.sessionStorage.clear()
+  login()
+  await saveDeviceCredential('TEST-INIT-LOCAL', crypto.randomUUID())
+  await bindWarehouse(1)
   qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   mocks.batches = [{
     id: 20, reviewVersion: 'a'.repeat(64), batchNo: 'INIT-RECOUNT-1', warehouseId: 1, warehouseName: '验收一仓',
@@ -87,8 +107,15 @@ beforeEach(() => {
     containerId: 9919, barcode: 'I009919', warehouseId: 1, productId: 9, remainingQty: 7,
   })
   mocks.confirmApi.mockReset()
-  mocks.verifyApi.mockReset().mockResolvedValue({
-    batchId: 20, itemId: 201, verifiedQty: 7, createdBarcodes: [], printJobIds: [],
+  mocks.verifyApi.mockReset().mockImplementation(async (batchId, itemId, payload: InitVerification['payload']) => {
+    const labels = payload.newContainers.map(({ qty }, i) => ({
+      qty, containerId: 880 + i, barcode: 'I00128' + i, printJobId: 1 + i, locationCode: 'A-01',
+    }))
+    const verifiedQty = [...payload.existingScans, ...payload.newContainers].reduce((sum, part) => sum + part.qty, 0)
+      + payload.keepScanIds.length * 2
+    return {
+      batchId, itemId, verifiedQty, zeroConfirmed: payload.confirmZero, createdBarcodes: labels, printJobIds: labels.map(l => l.printJobId),
+    }
   })
   mocks.okFn.mockReset()
   mocks.errFn.mockReset()
@@ -103,8 +130,12 @@ afterEach(async () => {
   host.remove()
   qc.clear()
   setApiClientBaseURL(previousBase)
+  useAuthStore.getState().logout()
   useAuthStore.setState({ user: previousUser })
   await clearDeviceBinding()
+  if (previousLocks) Object.defineProperty(navigator, 'locks', previousLocks)
+  else Reflect.deleteProperty(navigator, 'locks')
+  vi.unstubAllGlobals()
 })
 
 async function openBatches() {
@@ -209,6 +240,7 @@ test('期初漂移退回重核时，漂移原箱不预填已扫核实且禁止�
   const saveBtn = [...host.querySelectorAll('button')].find(b => b.textContent?.includes('保存本商品逐箱核实')) as HTMLButtonElement
   expect(saveBtn.disabled).toBe(false)
   await act(async () => { saveBtn.click() })
+  await untilReady(() => mocks.verifyApi.mock.calls.length >= 1)
   expect(mocks.verifyApi).toHaveBeenCalledWith(
     20,
     201,
@@ -238,6 +270,7 @@ test('期初现场登记缺失原因后可直接提交保存并带 reverified=tr
   const saveBtn = [...host.querySelectorAll('button')].find(b => b.textContent?.includes('保存本商品逐箱核实')) as HTMLButtonElement
   expect(saveBtn.disabled).toBe(false)
   await act(async () => { saveBtn.click() })
+  await untilReady(() => mocks.verifyApi.mock.calls.length >= 1)
   expect(mocks.verifyApi).toHaveBeenCalledWith(
     20,
     201,
@@ -284,8 +317,9 @@ test('期初保存冲突保留本机输入，明确加载后沿用同事的复�
   await openFirstItem()
   await editQty('3')
   publishVerifiedItem('v2', 7, true)
-  mocks.verifyApi.mockRejectedValueOnce({ code: 'FORMAL_SCANS_CHANGED' })
+  mocks.verifyApi.mockRejectedValueOnce({ status: 409, code: 'FORMAL_SCANS_CHANGED' })
   await act(async () => { button('保存本商品逐箱核实').click() })
+  await untilReady(() => button('请先加载最新记录')?.disabled === true)
   expect(mocks.verifyApi.mock.calls[0][2]).toMatchObject({
     expectedFormalVersion: 'v1', existingScans: [{ containerId: 9919, qty: 3 }], keepScanIds: [2],
   })
@@ -295,6 +329,7 @@ test('期初保存冲突保留本机输入，明确加载后沿用同事的复�
   expect(boxQty().value).toBe('7')
   expect(host.textContent).toContain('已复扫')
   await act(async () => { button('保存本商品逐箱核实').click() })
+  await untilReady(() => mocks.verifyApi.mock.calls.length >= 2)
   expect(mocks.verifyApi.mock.calls[1][2]).toMatchObject({
     expectedFormalVersion: 'v2', existingScans: [{ containerId: 9919, qty: 7 }], keepScanIds: [2],
   })
@@ -320,6 +355,7 @@ test('期初保存断网后即使轮询发现新版本，仍可用原键和原�
   await openFirstItem()
   mocks.verifyApi.mockRejectedValueOnce(new Error('请求超时'))
   await act(async () => { button('保存本商品逐箱核实').click() })
+  await untilReady(() => button('按原请求重试保存')?.disabled === false)
   publishVerifiedItem('v2', 4)
   await act(async () => {
     await qc.refetchQueries({ queryKey: ['pda-stock-init-pending'] })
@@ -327,6 +363,7 @@ test('期初保存断网后即使轮询发现新版本，仍可用原键和原�
   })
   await vi.waitFor(() => expect(button('按原请求重试保存')).toBeTruthy())
   await act(async () => { button('按原请求重试保存').click() })
+  await untilReady(() => mocks.verifyApi.mock.calls.length >= 2)
   expect(mocks.verifyApi.mock.calls[1]).toEqual(mocks.verifyApi.mock.calls[0])
   expect(mocks.verifyApi.mock.calls[1][2].expectedFormalVersion).toBe('v1')
 })
@@ -341,6 +378,7 @@ test('期初本机仅复扫标签时保留输入，绑定复扫完成后的正�
   await vi.waitFor(() => expect(host.textContent).toContain('已复扫'))
   expect(boxQty().value).toBe('3')
   await act(async () => { button('保存本商品逐箱核实').click() })
+  await untilReady(() => mocks.verifyApi.mock.calls.length >= 1)
   expect(mocks.verifyApi.mock.calls[0][2]).toMatchObject({
     expectedFormalVersion: 'v2', existingScans: [{ containerId: 9919, qty: 3 }], keepScanIds: [2],
   })
@@ -391,6 +429,7 @@ test('换码后余量不变也不沿用上次核实，按新箱码复扫才可�
   const save = button('保存本商品逐箱核实')
   expect(save?.disabled).toBe(false)
   await act(async () => { save!.click() })
+  await untilReady(() => mocks.verifyApi.mock.calls.length >= 1)
   expect(mocks.verifyApi).toHaveBeenCalledWith(20, 201, expect.objectContaining({
     existingScans: [{ containerId: 9919, qty: 8, reverified: true }],
   }), expect.any(String), expectedScope)
@@ -457,6 +496,7 @@ test.each([2, 6] as const)('状态 %i 核实完成允许操作，一次只发一
   const action = button(status === 6 ? 'ERP 已确认 · 执行期初核实落账' : '提交 ERP 差异确认')
   expect(action.disabled).toBe(false)
   await act(async () => { action.click(); action.click() })
+  if (status === 6) await untilReady(() => mocks.completeApi.mock.calls.length > 0)
   expect(status === 6 ? mocks.completeApi : mocks.requestApi).toHaveBeenCalledTimes(1)
   if (status === 6) expect(mocks.completeApi).toHaveBeenCalledWith(20, expect.any(String), 'a'.repeat(64), expectedScope)
   else expect(mocks.requestApi).toHaveBeenCalledWith(20, 'a'.repeat(64), expectedScope)
@@ -470,9 +510,13 @@ test('落账失败刷新当前批次，结果未知时保留相同请求键供�
   await viewBatch()
   const submit = () => button('ERP 已确认 · 执行期初核实落账').click()
   await act(async () => { submit() })
+  await untilReady(() => button('按原请求重试落账')?.disabled === false)
   expect(mocks.listApi).toHaveBeenCalledTimes(2)
   expect(mocks.completeApi).toHaveBeenCalledTimes(1)
-  await act(async () => { submit() })
+  expect(button(postButton)).toBeUndefined()
+  await act(async () => button('按原请求重试落账').click())
+  await untilReady(() => mocks.completeApi.mock.calls.length >= 2)
+  expect(mocks.statusApi).toHaveBeenCalledWith(mocks.completeApi.mock.calls[0][1], 'stock_init.complete.20', expect.anything())
   const calls = mocks.completeApi.mock.calls
   expect(calls[0]).toEqual([20, expect.any(String), 'a'.repeat(64), expectedScope])
   expect(calls[1]).toEqual(calls[0])
@@ -574,6 +618,7 @@ test('连续点击保存核实结果只发出一次操作', async () => {
   await manualScan('I009919')
   const save = button('保存本商品逐箱核实')
   await act(async () => { save.click(); save.click() })
+  await untilReady(() => mocks.verifyApi.mock.calls.length >= 1)
   expect(mocks.verifyApi).toHaveBeenCalledTimes(1)
 })
 
@@ -612,6 +657,7 @@ test('零实盘取消后恢复已编辑的箱量、新标和未保存的建标�
   expect(boxQty().value).toBe('3')
   expect(host.textContent).toContain('待保存建标：库位 A-02 × 4')
   await act(async () => { button('保存本商品逐箱核实').click() })
+  await untilReady(() => mocks.verifyApi.mock.calls.length >= 1)
   expect(mocks.verifyApi).toHaveBeenCalledWith(20, 201, expect.objectContaining({
     confirmZero: false, keepScanIds: [2], existingScans: [{ containerId: 9919, qty: 3, reverified: false }],
     newContainers: [{ locationId: 4, qty: 4 }],
@@ -632,6 +678,7 @@ test('已复扫标签可在保存前恢复，取消确认不操作库存', async
   expect(host.textContent).toContain('已复扫')
   expect(host.textContent).not.toContain('待作废')
   await act(async () => { button('保存本商品逐箱核实').click() })
+  await untilReady(() => mocks.verifyApi.mock.calls.length >= 1)
   expect(mocks.verifyApi).toHaveBeenCalledTimes(1)
   expect(mocks.verifyApi.mock.calls[0][2].keepScanIds).toEqual([2])
 })
@@ -652,6 +699,7 @@ test.each([true, false])('移除核实标签需要在保存前逐码确认，零
   expect(dialog?.textContent).toContain('INIT-RECOUNT-1')
   if (zero) expect(dialog?.textContent).toContain('整架复查无实物')
   await act(async () => { reviewAction('确认作废并保存').click() })
+  await untilReady(() => mocks.verifyApi.mock.calls.length >= 1)
   expect(mocks.verifyApi).toHaveBeenCalledTimes(1)
   expect(mocks.verifyApi.mock.calls[0][2]).toEqual({
     expectedFormalVersion: 'v1', confirmZero: zero, zeroReason: zero ? '整架复查无实物' : null,
@@ -684,6 +732,7 @@ test('首次确认整行零实盘时明示影响，保留原因，不能夹带�
   expect(review?.textContent).toContain('1 箱')
   expect(review?.textContent).toContain('整架复查无实物')
   await act(async () => { reviewAction('确认零实盘').click() })
+  await untilReady(() => mocks.verifyApi.mock.calls.length >= 1)
   expect(mocks.verifyApi.mock.calls[0][2]).toMatchObject({
     confirmZero: true, zeroReason: '整架复查无实物', existingScans: [], keepScanIds: [], missingScans: [], newContainers: [],
   })
@@ -696,11 +745,13 @@ test('作废请求结果不明又遇到换版，仅用原请求和原键确认�
   mocks.verifyApi.mockRejectedValueOnce(new Error('network timeout'))
   await act(async () => { button('保存本商品逐箱核实').click() })
   await act(async () => { reviewAction('确认作废并保存').click() })
+  await untilReady(() => button('按原请求重试保存')?.disabled === false)
   expect(mocks.verifyApi).toHaveBeenCalledTimes(1)
   publishVerifiedItem('v2', 6)
   await act(async () => { await qc.refetchQueries({ queryKey: ['pda-stock-init-pending'] }) })
   await vi.waitFor(() => expect(button('按原请求重试保存')).toBeTruthy())
   await act(async () => { button('按原请求重试保存').click() })
+  await untilReady(() => mocks.verifyApi.mock.calls.length >= 2)
   expect(mocks.verifyApi).toHaveBeenCalledTimes(2)
   const [first, retry] = mocks.verifyApi.mock.calls
   expect(first[2]).toMatchObject({ keepScanIds: [], expectedFormalVersion: 'v1' })
@@ -724,6 +775,7 @@ test.each([2, 5, 6] as const)('状态 %i 核实依据不完整，仅可退回或
     expect(button('还有 1 箱未核实（请扫码或登记缺失）').disabled).toBe(true)
     await manualScan('I009919')
     await act(async () => { button('保存本商品逐箱核实').click() })
+    await untilReady(() => mocks.verifyApi.mock.calls.length >= 1)
     expect(mocks.verifyApi.mock.calls[0][2].existingScans).toEqual([{ containerId: 9919, qty: 7, reverified: true }])
   } else expect(host.textContent).toContain(status === 5 ? '驳回' : '撤回批准')
 })
@@ -747,6 +799,7 @@ test.each([2, 6] as const)('期初办理 %i 打开后轮次改变，旧按钮不
   expect(mocks.completeApi).not.toHaveBeenCalled()
   expect(mocks.requestApi).not.toHaveBeenCalled()
   await act(async () => button(label).click())
+  if (status === 6) await untilReady(() => mocks.completeApi.mock.calls.length > 0)
   if (status === 6) expect(mocks.completeApi).toHaveBeenCalledExactlyOnceWith(20, expect.any(String), 'b'.repeat(64), expectedScope)
   else expect(mocks.requestApi).toHaveBeenCalledExactlyOnceWith(20, 'b'.repeat(64), expectedScope)
 })
@@ -758,13 +811,24 @@ test('落账请求未收到结果后，重新批准要重新核对并换键', as
   await viewBatch()
   const submit = () => button('ERP 已确认 · 执行期初核实落账').click()
   await act(async () => submit())
+  await untilReady(() => button('确认上次结果')?.disabled === false)
   await act(async () => {
     mocks.batches = [{ ...mocks.batches[0], reviewVersion: 'b'.repeat(64) }]
     qc.setQueriesData({ queryKey: ['pda-stock-init-pending'] }, mocks.batches)
   })
+  expect(button('已核对最新明细')).toBeUndefined()
+  expect(button(postButton)).toBeUndefined()
+  expect(mocks.completeApi).toHaveBeenCalledTimes(1)
+  mocks.statusApi.mockResolvedValue({
+    status: 'failed', data: null, resourceType: 'stock_init_batch', resourceId: 20, message: '审批依据已过期',
+    stockInitFailureFingerprint: 'f37b4414531af010',
+  })
+  await act(async () => button('确认上次结果').click())
+  await untilReady(() => button('已核对最新明细')?.disabled === false)
   await vi.waitFor(() => expect(button('已核对最新明细')).toBeTruthy())
   await act(async () => button('已核对最新明细').click())
   await act(async () => submit())
+  await untilReady(() => mocks.completeApi.mock.calls.length >= 2)
   const calls = mocks.completeApi.mock.calls
   expect(calls).toHaveLength(2)
   expect(calls[0][2]).toEqual('a'.repeat(64))
@@ -846,6 +910,7 @@ test.each([2, 6] as const)('期初办理 %i 的迟到回执不提示新会话成
   await openBatches()
   await viewBatch()
   await act(async () => button(status === 6 ? 'ERP 已确认 · 执行期初核实落账' : '提交 ERP 差异确认').click())
+  await untilReady(() => api.mock.calls.length > 0)
   expect(api).toHaveBeenCalledTimes(1)
   mocks.batches = [{ ...mocks.batches[0], batchNo: 'INIT-OTHER-USER' }]
   await act(async () => { newSession() })
@@ -903,6 +968,7 @@ test.each([true, false])('离开原作业范围后忽略迟到的核实结果，
       : reject(new Error('原作业失败'))
   }))
   await act(async () => button('保存本商品逐箱核实').click())
+  await untilReady(() => mocks.verifyApi.mock.calls.length >= 1)
   expect(mocks.verifyApi).toHaveBeenCalledTimes(1)
   await act(async () => { await bindWarehouse(2) })
   await act(async () => { finish() })
@@ -910,4 +976,158 @@ test.each([true, false])('离开原作业范围后忽略迟到的核实结果，
   expect(mocks.errFn).not.toHaveBeenCalled()
   expect(mocks.listApi).toHaveBeenCalledTimes(2)
   expect(host.textContent).not.toContain('INIT-RECOUNT-1')
+})
+
+async function showAgain() {
+  await act(async () => { root.unmount() })
+  qc.clear()
+  root = createRoot(host)
+  await act(async () => {
+    root.render(<QueryClientProvider client={qc}><MemoryRouter><PdaStockInitPage /></MemoryRouter></QueryClientProvider>)
+  })
+}
+
+async function untilReady(probe: () => boolean) {
+  for (let i = 0; i < 100 && !probe(); i++) {
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)) })
+  }
+  expect(probe()).toBe(true)
+}
+
+const postButton = 'ERP 已确认 · 执行期初核实落账'
+const latePost = { status: 'success', resourceType: 'stock_init_batch', resourceId: 20, data: { id: 20, status: 3, batchNo: 'INIT-RECOUNT-1' } }
+async function uncertainPost() {
+  verifiedBatch(6)
+  mocks.completeApi.mockRejectedValueOnce(new Error('network timeout'))
+  await openBatches()
+  await viewBatch()
+  await act(async () => { button(postButton).click() })
+  await untilReady(() => mocks.statusApi.mock.calls.length > 0 && button('确认上次结果')?.disabled === false)
+  return mocks.completeApi.mock.calls[0][1]
+}
+
+test('期初落账未收到回复，批次消失仍能在关页、重新登录后查到同仓原单，不自动重发', async () => {
+  const key = await uncertainPost()
+  expect(button(postButton)).toBeUndefined()
+  expect(mocks.statusApi).toHaveBeenCalledWith(key, 'stock_init.complete.20', expect.anything())
+  mocks.batches = []
+  await act(async () => { login(17) })
+  mocks.statusApi.mockClear()
+  await showAgain()
+  expect(host.textContent).not.toContain('INIT-RECOUNT-1')
+  expect(mocks.statusApi).not.toHaveBeenCalled()
+  await act(async () => { await bindWarehouse(2); login() })
+  expect(host.textContent).not.toContain('INIT-RECOUNT-1')
+  expect(mocks.statusApi).not.toHaveBeenCalled()
+  await act(async () => { await bindWarehouse(1) })
+  await untilReady(() => button('确认上次结果')?.disabled === false)
+  expect(host.textContent).toContain('INIT-RECOUNT-1')
+  expect(mocks.statusApi).toHaveBeenCalledWith(key, 'stock_init.complete.20', expect.anything())
+  expect(host.textContent).not.toContain('暂无待核实的期初导入单')
+  mocks.statusApi.mockResolvedValue(latePost)
+  await act(async () => { button('确认上次结果').click() })
+  await untilReady(() => mocks.okFn.mock.calls.some(c => c[0].includes('INIT-RECOUNT-1')))
+  expect(mocks.completeApi).toHaveBeenCalledTimes(1)
+  expect(button('确认上次结果')).toBeUndefined()
+  await showAgain()
+  expect(mocks.okFn).toHaveBeenCalledTimes(1)
+})
+
+test('失去执行权、查不到原批次时，原结果仍能查，不能重发', async () => {
+  const key = await uncertainPost()
+  mocks.canExecute = false
+  mocks.listApi.mockRejectedValue(new Error('读取失败'))
+  mocks.statusApi.mockClear()
+  await showAgain()
+  await untilReady(() => mocks.statusApi.mock.calls.length > 0 && button('确认上次结果')?.disabled === false)
+  expect(mocks.statusApi).toHaveBeenCalledWith(key, 'stock_init.complete.20', expect.anything())
+  expect(button('按原请求重试落账')).toBeUndefined()
+  expect(mocks.completeApi).toHaveBeenCalledTimes(1)
+})
+
+test('核实超时后锁定原输入，重开时按保存时的逐箱内容和版本重试，不自动提交', async () => {
+  publishVerifiedItem('v1', 4)
+  await openFirstItem()
+  await editQty('3')
+  mocks.verifyApi.mockRejectedValueOnce(new Error('请求超时'))
+  await act(async () => button('保存本商品逐箱核实').click())
+  await untilReady(() => button('按原请求重试保存')?.disabled === false)
+  expect(button('保存本商品逐箱核实')).toBeUndefined()
+  expect(boxQty()?.matches(':disabled') ?? true).toBe(true)
+  const first = mocks.verifyApi.mock.calls[0]
+  expect(first[2].existingScans[0].qty).toBe(3)
+  expect(mocks.statusApi).toHaveBeenCalledWith(first[3], 'stock_init.verify.201', expect.anything())
+  publishVerifiedItem('v2', 7, true)
+  mocks.statusApi.mockClear()
+  await showAgain()
+  await untilReady(() => mocks.statusApi.mock.calls.length > 0 && button('按原请求重试保存')?.disabled === false)
+  expect(host.textContent).toContain('QA-RECOUNT')
+  expect(mocks.verifyApi).toHaveBeenCalledTimes(1)
+  await act(async () => button('按原请求重试保存').click())
+  await untilReady(() => mocks.verifyApi.mock.calls.length === 2)
+  expect(mocks.verifyApi.mock.calls[1]).toEqual(first)
+})
+
+test('客户端不支持可靠恢复时不提交期初，也不丢失本机输入', async () => {
+  publishVerifiedItem('v1', 4)
+  await openFirstItem()
+  await editQty('3')
+  Reflect.deleteProperty(navigator, 'locks')
+  await act(async () => button('保存本商品逐箱核实').click())
+  expect(mocks.verifyApi).not.toHaveBeenCalled()
+  expect(mocks.errFn).toHaveBeenCalled()
+  expect(boxQty().value).toBe('3')
+})
+
+test('服务仍在处理、旧版查无记录和查询失败只允许核对，确认新版可重试才显示相应按钮', async () => {
+  mocks.statusApi.mockResolvedValueOnce({ status: 'pending', data: null, message: '核实中' })
+  const key = await uncertainPost()
+  expect(button('按原请求重试落账')).toBeUndefined()
+  for (const status of [{ ...notFound, stockInitReceiptVersion: undefined }, notFound, null, notFound] as const) {
+    if (status) mocks.statusApi.mockResolvedValueOnce(status)
+    else mocks.statusApi.mockRejectedValueOnce(new Error('暂时断线'))
+    const calls = mocks.statusApi.mock.calls.length
+    await act(async () => button('确认上次结果').click())
+    await untilReady(() => mocks.statusApi.mock.calls.length > calls && button('确认上次结果')?.disabled === false)
+    expect(Boolean(button('按原请求重试落账'))).toBe(status === notFound)
+  }
+  mocks.statusApi.mockResolvedValueOnce(latePost)
+  await act(async () => button('按原请求重试落账').click())
+  await untilReady(() => button('确认上次结果') === undefined)
+  expect(mocks.statusApi).toHaveBeenLastCalledWith(key, 'stock_init.complete.20', expect.anything())
+  expect(mocks.completeApi).toHaveBeenCalledTimes(1)
+})
+
+test('重试前重新核对期间权限已撤销时不重投，保留原记录', async () => {
+  const key = await uncertainPost()
+  await untilReady(() => button('按原请求重试落账')?.disabled === false)
+  let resolve!: (value: typeof notFound) => void
+  mocks.statusApi.mockReturnValueOnce(new Promise(done => { resolve = done }))
+  const count = mocks.statusApi.mock.calls.length
+  await act(async () => button('按原请求重试落账').click())
+  await untilReady(() => mocks.statusApi.mock.calls.length > count)
+  mocks.canExecute = false
+  await act(async () => { useAuthStore.getState().updateUser({ permissions: [] }) })
+  await act(async () => { resolve(notFound) })
+  await showAgain()
+  await untilReady(() => button('确认上次结果')?.disabled === false)
+  expect(mocks.statusApi).toHaveBeenLastCalledWith(key, 'stock_init.complete.20', expect.anything())
+  expect(mocks.completeApi).toHaveBeenCalledTimes(1)
+  expect(button('按原请求重试落账')).toBeUndefined()
+})
+
+test('落账正在等待时明确展示进度，不能再落账或查到尚未返回的原单', async () => {
+  verifiedBatch(6)
+  let resolve!: (value: typeof latePost.data) => void
+  mocks.completeApi.mockReturnValueOnce(new Promise(done => { resolve = done }))
+  await openBatches()
+  await viewBatch()
+  await act(async () => button(postButton).click())
+  await untilReady(() => mocks.completeApi.mock.calls.length === 1)
+  expect(host.textContent).toContain('期初落账提交中')
+  expect(button('确认上次结果')).toBeUndefined()
+  expect(button(postButton)).toBeUndefined()
+  await act(async () => { resolve(latePost.data) })
+  await untilReady(() => mocks.okFn.mock.calls.length === 1)
+  expect(mocks.statusApi).not.toHaveBeenCalled()
 })

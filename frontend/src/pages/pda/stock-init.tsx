@@ -34,16 +34,14 @@ import { getLocationByCodeApi } from '@/api/locations'
 import { getContainerByBarcodeApi } from '@/api/inventory'
 import {
   getPendingStockInitBatchesApi,
-  verifyStockInitItemApi,
   confirmStockInitScanBarcodeApi,
   requestStockInitApprovalApi,
-  completeStockInitBatchApi,
   type StockInitBatch,
   type StockInitBookContainer,
   type StockInitItem,
   type StockInitScan,
 } from '@/api/stock-init'
-import { createRequestKey } from '@/lib/requestKey'
+import { useStockInitWork } from './useStockInitWork'
 import { qty as formatQty } from '@/lib/format'
 import { roundQuantity } from '@/lib/qtyStep'
 import { formatPdaActionError } from '@/utils/displayFormatters'
@@ -104,10 +102,8 @@ function StockInitWorkspace({ scope }: { scope: PdaWorkScope }) {
   const [zeroReason, setZeroReason] = useState('')
   const [lastPrintJobIds, setLastPrintJobIds] = useState<number[]>([])
   const [busy, setBusy] = useState(false)
-  const [verifyKey, setVerifyKey] = useState<string | null>(null)
   const [reloadReason, setReloadReason] = useState<string | null>(null)
   const actionRef = useRef(false)
-  const pendingPosts = useRef(new Map<number, { version: string; key: string }>())
 
   const { cacheKey, query } = usePdaWorkQuery(scope, {
     queryKey: ['pda-stock-init-pending'],
@@ -125,6 +121,31 @@ function StockInitWorkspace({ scope }: { scope: PdaWorkScope }) {
     ? (batches.find(b => b.id === selection.id) ?? null)
     : null
 
+  const work = useStockInitWork({
+    batchId: batch?.id,
+    itemId: batch && activeItem?.batchId === batch.id ? activeItem.id : undefined,
+    scope,
+    canExecute,
+    onError: err,
+    onRecovered: result => {
+      if ('itemId' in result) {
+        ok(`已确认期初核实保存成功，实盘 ${formatQty(result.verifiedQty)}${result.createdBarcodes.length ? '，请核对新标并复扫' : ''}`)
+        setActiveItem(current => current?.batchId === result.batchId && current.id === result.itemId ? null : current)
+      } else {
+        ok(`期初批次 ${result.batchNo} 已确认落账，无需重复执行`)
+        setSelection(current => current?.id === result.id ? null : current)
+        setActiveItem(current => current?.batchId === result.id ? null : current)
+      }
+      void query.refetch()
+      void qc.invalidateQueries({ queryKey: ['pda-todo-counts'] })
+    },
+    onRejected: message => {
+      err(message)
+      if (activeItem) setReloadReason('已确认原核实未保存，请加载最新记录重新核实。')
+      void query.refetch()
+    },
+  })
+
   // 当前编辑内容只绑定打开时的版本。轮询发现新记录时提示核对，不能把新版本套到旧输入上。
   const canProcess = canExecute && !!batch && !batch.warehouseDeleted && hasInitReviewVersion(batch)
   const editable = canProcess && (batch.status === 1 || batch.status === 2)
@@ -139,7 +160,6 @@ function StockInitWorkspace({ scope }: { scope: PdaWorkScope }) {
   const openItem = (item: StockInitItem) => {
     setReviewOpen(false)
     setReloadReason(null)
-    setVerifyKey(null)
     setActiveItem(item)
     setSelectedLocation(null)
     setNewQtyInput(item.targetQty > 0 ? String(item.targetQty) : '')
@@ -201,17 +221,17 @@ function StockInitWorkspace({ scope }: { scope: PdaWorkScope }) {
     }
   }
 
-  const currentItem = (retry = false) => {
+  const currentItem = () => {
     if (!batch || !activeItem || !scope.current() || !scanVisible()) return false
     const current = cachedBatch(batch.id)
     if (!current || current.warehouseId !== batch.warehouseId || current.warehouseDeleted
       || !hasInitReviewVersion(current) || (current.status !== 1 && current.status !== 2)) return false
     const item = current.items.find(row => row.id === activeItem.id)
-    return !!item && item.batchId === batch.id && (retry || item.formalVersion === activeItem.formalVersion)
+    return !!item && item.batchId === batch.id && item.formalVersion === activeItem.formalVersion
   }
 
   const handleItemScan = async (raw: string): Promise<PdaScanOutcome> => {
-    if (!editable || !activeItem || activeItem.batchId !== batch.id || busy || actionRef.current || refreshNotice || !isOnline || confirmZero || reviewOpen || missingTarget) return 'ignored'
+    if (!editable || work.locked || !activeItem || activeItem.batchId !== batch.id || busy || actionRef.current || refreshNotice || !isOnline || confirmZero || reviewOpen || missingTarget) return 'ignored'
     const code = raw.trim().toUpperCase()
     if (!code) return 'rejected'
     if (!currentItem()) return 'ignored'
@@ -235,7 +255,6 @@ function StockInitWorkspace({ scope }: { scope: PdaWorkScope }) {
         }
         setActiveItem(freshItem)
         setKeptNewScans(prev => prev.map(s => s.id === newLabel.id ? confirmed : s))
-        setVerifyKey(null)
         ok(`期初新建条码 ${newLabel.barcode} 已复扫确认`)
         return 'accepted'
       }
@@ -271,7 +290,6 @@ function StockInitWorkspace({ scope }: { scope: PdaWorkScope }) {
         warn(`条码 ${c.barcode} 已扫入`)
         return 'ignored'
       }
-      setVerifyKey(null)
       setConfirmZero(false)
       setMissingScans(prev => prev.filter(m => m.containerId !== c.containerId))
       setExistingScans(prev => [...prev, {
@@ -299,7 +317,6 @@ function StockInitWorkspace({ scope }: { scope: PdaWorkScope }) {
       err(allowDecimal ? '请输入大于 0 且最多两位小数的建标数量' : '建标数量须为正整数')
       return
     }
-    setVerifyKey(null)
     setConfirmZero(false)
     setNewContainers(prev => [...prev, { locationId: selectedLocation.id, locationCode: selectedLocation.code, qty: q }])
     setNewQtyInput('')
@@ -314,7 +331,6 @@ function StockInitWorkspace({ scope }: { scope: PdaWorkScope }) {
       return
     }
     const target = missingTarget
-    setVerifyKey(null)
     setConfirmZero(false)
     setExistingScans(prev => prev.filter(x => x.containerId !== target.containerId))
     setMissingScans(prev => [
@@ -333,7 +349,6 @@ function StockInitWorkspace({ scope }: { scope: PdaWorkScope }) {
   }
 
   const toggleConfirmZero = () => {
-    setVerifyKey(null)
     // 暂停逐箱录入，取消勾选时恢复草稿。确认保存前不改变保留标签集合。
     setConfirmZero(prev => !prev)
   }
@@ -343,8 +358,8 @@ function StockInitWorkspace({ scope }: { scope: PdaWorkScope }) {
   const zeroExplanation = zeroReason.trim() || '现场确认零实盘'
 
   const handleSaveItemVerify = async (reviewed = false) => {
-    if (!editable || !activeItem || activeItem.batchId !== batch.id || busy || actionRef.current || !isOnline || (refreshNotice && !verifyKey)) return
-    if (!currentItem(!!verifyKey)) return
+    if (!editable || work.locked || !activeItem || activeItem.batchId !== batch.id || busy || actionRef.current || !isOnline || refreshNotice) return
+    if (!currentItem()) return
     const parsedExisting: Array<{ containerId: number; qty: number; reverified?: boolean }> = []
     for (const s of confirmZero ? [] : existingScans) {
       const q = parseStrictQty(s.qtyInput, { allowZero: true })
@@ -376,20 +391,19 @@ function StockInitWorkspace({ scope }: { scope: PdaWorkScope }) {
       return
     }
 
-    if (!reviewed && !verifyKey && (confirmZero || removedLabels.length > 0)) {
+    if (!reviewed && (confirmZero || removedLabels.length > 0)) {
       setReviewOpen(true)
       return
     }
     setReviewOpen(false)
-    const requestKey = verifyKey ?? createRequestKey(`stock_init_verify.${batch.id}.${activeItem.id}`)
     actionRef.current = true
-    setVerifyKey(requestKey)
     setBusy(true)
     try {
-      const res = await verifyStockInitItemApi(
-        batch.id,
-        activeItem.id,
-        {
+      const res = await work.submit({
+        kind: 'verify', batchId: batch.id, batchNo: batch.batchNo, warehouseId: batch.warehouseId,
+        itemId: activeItem.id, productCode: activeItem.productCode, unit: activeItem.unit,
+        keptQuantities: confirmZero ? [] : keptNewScans.map(scan => scan.qty),
+        payload: {
           expectedFormalVersion: activeItem.formalVersion,
           existingScans: parsedExisting,
           missingScans: confirmZero ? [] : missingScans.map(m => ({ containerId: m.containerId, reason: m.reason, reverified: Boolean(m.reverified) })),
@@ -398,11 +412,8 @@ function StockInitWorkspace({ scope }: { scope: PdaWorkScope }) {
           confirmZero,
           zeroReason: confirmZero ? zeroExplanation : null,
         },
-        requestKey,
-        scope.config,
-      )
-      if (!scope.current() || !scanVisible()) return
-      setVerifyKey(null)
+      }, currentItem)
+      if (!res || !('itemId' in res) || !scope.current() || !scanVisible()) return
       setNewContainers([])
       ok(res.createdBarcodes.length > 0
         ? `已生成 ${res.createdBarcodes.length} 个期初条码，请打印贴标并逐一复扫确认`
@@ -421,7 +432,6 @@ function StockInitWorkspace({ scope }: { scope: PdaWorkScope }) {
       if (!scope.current() || !scanVisible()) return
       const code = (e as { code?: string } | null)?.code
       if (code === 'FORMAL_SCANS_CHANGED' || code === 'FORMAL_VERSION_REQUIRED') {
-        setVerifyKey(null)
         setReloadReason('本次未保存，期初明细或在库条码已更新，请重新核实。')
         void query.refetch()
         return
@@ -434,7 +444,7 @@ function StockInitWorkspace({ scope }: { scope: PdaWorkScope }) {
   }
 
   const progress = batch && !activeItem ? stockInitProgress(batch, canExecute) : null
-  const batchBlocked = busy || query.isError || query.isFetching || !isOnline
+  const batchBlocked = busy || work.locked || query.isError || query.isFetching || !isOnline
   const reviewChanged = !!batch && progress?.ready && batch.reviewVersion !== reviewedVersion
   const reviewVisible = (displayed: StockInitBatch) => {
     if (!scope.current()) return false
@@ -449,12 +459,11 @@ function StockInitWorkspace({ scope }: { scope: PdaWorkScope }) {
     setBusy(true)
     try {
       if (progress.approved) {
-        const pending = pendingPosts.current.get(batch.id)
-        const key = pending?.version === reviewedVersion ? pending.key : createRequestKey(`stock_init.${batch.id}`)
-        pendingPosts.current.set(batch.id, { key, version: reviewedVersion })
-        await completeStockInitBatchApi(batch.id, key, reviewedVersion, scope.config)
-        if (!scope.current()) return
-        pendingPosts.current.delete(batch.id)
+        const result = await work.submit({
+          kind: 'complete', batchId: batch.id, batchNo: batch.batchNo, warehouseId: batch.warehouseId,
+          expectedReviewVersion: reviewedVersion,
+        }, () => reviewVisible(batch))
+        if (!result || !scope.current()) return
         ok(`期初批次 ${batch.batchNo} 已按 ERP 确认结果执行落账`)
       } else {
         await requestStockInitApprovalApi(batch.id, reviewedVersion, scope.config)
@@ -502,14 +511,15 @@ function StockInitWorkspace({ scope }: { scope: PdaWorkScope }) {
         <PdaHeader
           title={batch.warehouseDeleted ? '期初核实记录' : '期初逐箱核实'}
           subtitle={activeItem.productName}
-          onBack={() => { if (!busy) setActiveItem(null) }}
+          onBack={() => { if (!busy && !work.confirming) setActiveItem(null) }}
           right={<PdaRefreshButton loading={query.isFetching} onRefresh={() => query.refetch()} />}
         />
         <PdaFlash flash={flash?.msg === refreshNotice ? null : flash} />
+        {work.notice && <div className="px-4 pt-3">{work.notice}</div>}
         {batch.warehouseDeleted && (
           <p className="mx-auto w-full max-w-md px-4 pt-3 text-sm text-warning-ink">仓库已删除，仅可查看原核实记录。</p>
         )}
-        {!batch.warehouseDeleted && refreshNotice && (
+        {!work.locked && !batch.warehouseDeleted && refreshNotice && (
           <div role="alert" className="mx-auto w-full max-w-md space-y-2 border-b border-warning/40 bg-warning/10 px-4 py-3 text-xs text-warning-ink">
             <p className="font-semibold">{refreshNotice}</p>
             <p>本页输入仍保留，加载后将以最新记录替换。</p>
@@ -518,7 +528,7 @@ function StockInitWorkspace({ scope }: { scope: PdaWorkScope }) {
             </Button>
           </div>
         )}
-        <fieldset disabled={busy || Boolean(refreshNotice)} className="mx-auto w-full min-w-0 max-w-md flex-1 space-y-3 px-4 py-4">
+        <fieldset disabled={busy || work.locked || Boolean(refreshNotice)} className="mx-auto w-full min-w-0 max-w-md flex-1 space-y-3 px-4 py-4">
           <div className="rounded-2xl border border-border bg-card p-3.5 text-xs space-y-1">
             <div className="flex items-center justify-between gap-2">
               <span className="font-mono text-sm font-semibold">{activeItem.productCode}</span>
@@ -624,7 +634,6 @@ function StockInitWorkspace({ scope }: { scope: PdaWorkScope }) {
                               value={scannedBox.qtyInput}
                               aria-label={`箱码 ${box.barcode} 实盘数量`}
                               onChange={e => {
-                                setVerifyKey(null)
                                 const val = e.target.value
                                 setExistingScans(prev => prev.map(x => x.containerId === box.containerId ? { ...x, qtyInput: val } : x))
                               }}
@@ -638,7 +647,6 @@ function StockInitWorkspace({ scope }: { scope: PdaWorkScope }) {
                               className="h-11 min-w-11 shrink-0 px-1.5 text-destructive"
                               aria-label={`撤销箱码 ${box.barcode}`}
                               onClick={() => {
-                                setVerifyKey(null)
                                 setExistingScans(prev => prev.filter(x => x.containerId !== box.containerId))
                               }}
                             >
@@ -658,7 +666,6 @@ function StockInitWorkspace({ scope }: { scope: PdaWorkScope }) {
                                 variant="ghost"
                                 className="h-11 min-w-11 shrink-0 px-1.5 text-xs"
                                 onClick={() => {
-                                  setVerifyKey(null)
                                   setMissingScans(prev => prev.filter(x => x.containerId !== box.containerId))
                                 }}
                               >
@@ -700,7 +707,6 @@ function StockInitWorkspace({ scope }: { scope: PdaWorkScope }) {
                           className="h-11 min-w-11 shrink-0 px-2 text-destructive"
                           aria-label={`移除条码 ${s.barcode}`}
                           onClick={() => {
-                            setVerifyKey(null)
                             setKeptNewScans(prev => prev.filter(x => x.id !== s.id))
                           }}
                         >
@@ -727,7 +733,6 @@ function StockInitWorkspace({ scope }: { scope: PdaWorkScope }) {
                       className="h-11 shrink-0"
                       aria-label={`恢复条码 ${scan.barcode}`}
                       onClick={() => {
-                        setVerifyKey(null)
                         setKeptNewScans(prev => prev.some(s => s.id === scan.id) ? prev : [...prev, scan])
                       }}
                     >恢复</Button>
@@ -769,7 +774,6 @@ function StockInitWorkspace({ scope }: { scope: PdaWorkScope }) {
                           variant="ghost"
                           className="h-11 min-w-11 shrink-0 px-1.5 text-destructive"
                           onClick={() => {
-                            setVerifyKey(null)
                             setNewContainers(prev => prev.filter((_, i) => i !== idx))
                           }}
                         >
@@ -808,7 +812,7 @@ function StockInitWorkspace({ scope }: { scope: PdaWorkScope }) {
                 <Input
                   maxLength={300}
                   value={zeroReason}
-                  onChange={e => { setVerifyKey(null); setZeroReason(e.target.value) }}
+                  onChange={e => setZeroReason(e.target.value)}
                   placeholder="请输入整商品零实盘/盘亏原因（必填）"
                   className="h-11 text-xs"
                 />
@@ -817,19 +821,19 @@ function StockInitWorkspace({ scope }: { scope: PdaWorkScope }) {
           )}
         </fieldset>
 
-        {editable && (
+        {editable && !work.locked && (
           <PdaBottomBar>
             <Button
               type="button"
               size="pda"
               className="w-full min-h-12 h-auto whitespace-normal px-3 py-2 disabled:bg-muted disabled:text-foreground disabled:border-border disabled:opacity-100"
-              disabled={busy || !isOnline || !canSave || Boolean(refreshNotice && !verifyKey)}
+              disabled={busy || !isOnline || !canSave || Boolean(refreshNotice)}
               onClick={() => { void handleSaveItemVerify() }}
             >
               {!isOnline ? '请先连接网络' : busy
                 ? '处理中…'
                 : refreshNotice
-                  ? (verifyKey ? '按原请求重试保存' : '请先加载最新记录')
+                  ? '请先加载最新记录'
                   : unscannedBookCount > 0
                     ? `还有 ${unscannedBookCount} 箱未核实（请扫码或登记缺失）`
                     : !canSave
@@ -847,7 +851,7 @@ function StockInitWorkspace({ scope }: { scope: PdaWorkScope }) {
           </PdaBottomBar>
         )}
 
-        {editable && reviewOpen && !refreshNotice && isOnline && (
+        {editable && !work.locked && reviewOpen && !refreshNotice && isOnline && (
           <StockInitSaveReview
             batchNo={batch.batchNo}
             item={activeItem}
@@ -859,7 +863,7 @@ function StockInitWorkspace({ scope }: { scope: PdaWorkScope }) {
           />
         )}
 
-        {editable && missingTarget && !refreshNotice && (
+        {editable && !work.locked && missingTarget && !refreshNotice && (
           <PdaDialog
             title={`登记条码 ${missingTarget.barcode} 缺失`}
             description={`账面余量 ${formatQty(missingTarget.remainingQty)} ${activeItem.unit}。登记缺失后将按 0 实盘提报 ERP 确认审批，不会未经审批直接核销。`}
@@ -899,11 +903,12 @@ function StockInitWorkspace({ scope }: { scope: PdaWorkScope }) {
         <PdaHeader
           title={canProcess ? '期初核实' : '期初进度'}
           subtitle={batch.batchNo}
-          onBack={() => { if (!busy) setSelection(null) }}
+          onBack={() => { if (!busy && !work.confirming) setSelection(null) }}
           right={<PdaRefreshButton loading={query.isFetching} onRefresh={() => query.refetch()} />}
         />
         <PdaFlash flash={flash} />
         <div className="mx-auto w-full max-w-md flex-1 space-y-3 px-4 py-4">
+          {work.notice}
           <div className="rounded-2xl border border-border bg-card p-3.5 text-xs space-y-1">
             <div className="flex items-center justify-between gap-2">
               <span className="font-semibold">{batch.warehouseName} · 已核 {progress.verified}/{batch.itemCount} 项</span>
@@ -920,7 +925,7 @@ function StockInitWorkspace({ scope }: { scope: PdaWorkScope }) {
             )}
           </div>
           {query.isError && <PdaQueryError onRetry={() => { void query.refetch() }} />}
-          {!notice && reviewChanged && (editable || (canProcess && approved)) && (
+          {!work.locked && !notice && reviewChanged && (editable || (canProcess && approved)) && (
             <div role="alert" className="rounded-xl border border-warning/40 bg-warning/10 px-3.5 py-2.5 text-sm text-warning-ink">
               <p className="font-semibold">核实内容或审批轮次已更新</p>
               <p className="mt-1 text-xs">请核对本批明细，再{approved ? '落账' : '送审'}。</p>
@@ -949,7 +954,7 @@ function StockInitWorkspace({ scope }: { scope: PdaWorkScope }) {
               <button
                 key={it.id}
                 type="button"
-                disabled={busy}
+                disabled={busy || work.locked}
                 onClick={() => openItem(it)}
                 className="block w-full rounded-2xl border border-border bg-card p-3.5 text-left space-y-1.5"
               >
@@ -984,7 +989,7 @@ function StockInitWorkspace({ scope }: { scope: PdaWorkScope }) {
               </button>
             )
           })}
-          {!notice && reviewChanged && (editable || (canProcess && approved)) && (
+          {!work.locked && !notice && reviewChanged && (editable || (canProcess && approved)) && (
             <Button
               type="button"
               size="pda"
@@ -997,7 +1002,7 @@ function StockInitWorkspace({ scope }: { scope: PdaWorkScope }) {
             </Button>
           )}
         </div>
-        {!notice && !reviewChanged && (editable || (canProcess && approved)) && (
+        {!work.locked && !notice && !reviewChanged && (editable || (canProcess && approved)) && (
           <PdaBottomBar>
             <Button
               type="button"
@@ -1023,9 +1028,10 @@ function StockInitWorkspace({ scope }: { scope: PdaWorkScope }) {
       />
       <PdaFlash flash={flash} />
       <div className="max-w-md mx-auto px-4 py-4 pb-[max(1.5rem,var(--pda-padding-bottom,0px))] space-y-3">
+        {work.notice}
         {query.isLoading && <PdaListSkeleton />}
         {query.isError && <PdaQueryError onRetry={() => { void query.refetch() }} />}
-        {!query.isLoading && !query.isError && batches.length === 0 && (
+        {!work.pending && !query.isLoading && !query.isError && batches.length === 0 && (
           <PdaEmptyCard
             icon={<ClipboardCheck className="h-12 w-12 text-muted-foreground" />}
             title="暂无待核实的期初导入单"

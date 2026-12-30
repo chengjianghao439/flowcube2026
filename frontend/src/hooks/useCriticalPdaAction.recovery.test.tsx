@@ -366,6 +366,7 @@ test('期初落账断线重挂：旧服务查无、错单、无据拒绝均保�
     await waitForPackLookup()
     const key = critical.pendingRecord!.requestKey
     expect(api.receipt).toHaveBeenCalledWith(key, action, expect.anything())
+    expect(critical.canRetry).toBe(false)
     await act(async () => { await expect(critical.retryPending()).rejects.toThrow('当前服务') })
     expect(api.retry).not.toHaveBeenCalled()
     await act(async () => root.unmount())

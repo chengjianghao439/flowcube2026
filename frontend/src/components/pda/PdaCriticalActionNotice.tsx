@@ -25,6 +25,7 @@ export default function PdaCriticalActionNotice({
   onClear,
   onDismissError,
   onRetry,
+  retryLabel = '按原内容重试',
 }: {
   blockedReason: string | null
   pendingRecord?: PendingRequestRecord | null
@@ -38,6 +39,7 @@ export default function PdaCriticalActionNotice({
   onClear?: () => void
   onDismissError?: () => void
   onRetry?: () => void
+  retryLabel?: string
 }) {
   const pending = Boolean(pendingRecord)
   const offlineBlocked = Boolean(blockedReason) && !pending
@@ -125,7 +127,7 @@ export default function PdaCriticalActionNotice({
           <Button type="button" size="lg" className="px-3 flex-1" onClick={onConfirm} disabled={confirming || confirmDisabled}>
             {confirming ? '确认中…' : '确认上次结果'}
           </Button>
-          {onRetry && <Button type="button" size="lg" variant="outline" className="px-3 flex-1" onClick={onRetry} disabled={confirming || submitting}>按原内容重试</Button>}
+          {onRetry && <Button type="button" size="lg" variant="outline" className="px-3 flex-1" onClick={onRetry} disabled={confirming || submitting}>{retryLabel}</Button>}
           {pendingRecord?.unverifiedOwner && <Button type="button" size="lg" variant="outline" className="px-3 h-auto min-h-11 flex-1 whitespace-normal py-2" onClick={onClear}>
             结果未生效，清除记录
           </Button>}

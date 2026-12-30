@@ -125,6 +125,11 @@ type ServerStateResult<T> = { effective: true; data?: T; message?: string } | { 
 type ResolveServerState<T> = (ctx: { record: PendingRequestRecord; operationStatus?: OperationRequestStatus | null; error?: unknown }) => Promise<ServerStateResult<T> | null | undefined>
 type RecoveryExecutor<T> = (record: PendingRequestRecord, requestKey: string, config: AxiosRequestConfig) => Promise<T>
 
+function withinRetryWindow(record: PendingRequestRecord) {
+  const age = Date.now() - Date.parse(record.createdAt)
+  return Number.isFinite(age) && age >= -120000 && age < 7 * 86400000 - 120000
+}
+
 export function useCriticalPdaAction<T>({ action, requestAction, label, onConfirmed, onRejected, active = true, retryExecutor, requireBoundWarehouse = isInitAction(action) }: {
   action: string; requestAction?: string; label: string
   onConfirmed?: (data: T, ctx: ConfirmContext) => void | Promise<void>
@@ -161,11 +166,13 @@ export function useCriticalPdaAction<T>({ action, requestAction, label, onConfir
   } | null>(null)
   // 同步互斥由 view.busy 保证。浏览器可能在待确认界面已渲染后才释放写锁，
   // 所以还需用状态通知自动核对重新判断当前账号、设备、仓库和原记录。
+  const [missingInitKey, setMissingInitKey] = useState<string | null>(null)
   const [writeLockPending, setWriteLockPending] = useState(false)
   const activeView = useRef({ ownerKey, epoch: renderOwner.epoch, busy: false, autoConfirmed: '' })
   if (activeView.current.ownerKey !== ownerKey || activeView.current.epoch !== renderOwner.epoch) {
     activeView.current = { ownerKey, epoch: renderOwner.epoch, busy: false, autoConfirmed: '' }
     setRecoveryResolution(null)
+    setMissingInitKey(null)
     setWriteLockPending(false)
     setConfirming(false)
     setPhase('idle')
@@ -233,6 +240,7 @@ export function useCriticalPdaAction<T>({ action, requestAction, label, onConfir
     } catch (e) { setPhase('pending'); setPhaseMessage((e as Error).message) }
   }, [active, lostRecord, onConfirmed, ownerKey, phase, renderUserId, view])
   const query = useCallback(async (record: PendingRequestRecord, captured: ReturnType<typeof capture>) => {
+    if (isInitAction(record.action)) setMissingInitKey(null)
     if (record.endpoint && captured.owner.userId) await matchingCompactTerminal(criticalTerminalKey(captured.owner.userId, record.requestKey), record)
     if (record.requestFingerprint && await bodyFingerprint(requestIdentity(record)) !== record.requestFingerprint) throw Error('原请求正文或单据定位已变化，请保留记录并人工核对')
     if (!captured.current()) return null
@@ -253,7 +261,12 @@ export function useCriticalPdaAction<T>({ action, requestAction, label, onConfir
     if (status.status === 'success' || status.status === 'failed') await finish(record, status.status, status.data, status.message)
     else {
       setPhase('pending'); setLastErrorMessage(null)
-      setPhaseMessage(status.status === 'pending' ? status.message || '原操作仍在处理中，请稍后查询。' : '暂时查不到原提交，请保留原内容和记录继续核对，暂勿重新扫码。')
+      if (isInitAction(record.action) && status.status === 'not_found' && status.stockInitReceiptVersion === 1) {
+        if (withinRetryWindow(record)) {
+          setMissingInitKey(record.requestKey)
+          setPhaseMessage('未查到原结果，请核对原批次和实物。系统不会自动重发。')
+        } else setPhaseMessage('原操作已超出安全重试时限，请只查询并人工核对。')
+      } else setPhaseMessage(status.status === 'pending' ? status.message || '原操作仍在处理中，请稍后查询。' : '暂时查不到原提交，请保留原内容和记录继续核对，暂勿重新扫码。')
     }
     return status
   }, [finish, receiptAction])
@@ -365,13 +378,14 @@ export function useCriticalPdaAction<T>({ action, requestAction, label, onConfir
       if (isInitAction(pendingRecord.action) && receipt.stockInitReceiptVersion !== 1) {
         throw Error('当前服务无法确认原期初操作，请保留记录继续查询')
       }
-      const age = Date.now() - Date.parse(pendingRecord.createdAt)
-      if (!Number.isFinite(age) || age < -120000 || age >= 7 * 86400000 - 120000) throw Error('原操作已超出安全重试时限，请只查询并人工核对')
+      if (isInitAction(pendingRecord.action)) setMissingInitKey(null)
+      if (!withinRetryWindow(pendingRecord)) throw Error('原操作已超出安全重试时限，请只查询并人工核对')
       if (!captured.owner.userId) throw Error('请回原账号核对原结果')
       const terminalKey = criticalTerminalKey(captured.owner.userId, pendingRecord.requestKey)
       const reservation = await reserveTerminalSlot(terminalKey, pendingRecord, true)
       if (!captured.current()) return null
       setPhase('submitting')
+      if (isInitAction(pendingRecord.action)) setPhaseMessage(`${pendingRecord.label}正在按原请求提交，请等待结果。`)
       try {
         assertTerminalReadyForPost(terminalKey, pendingRecord, reservation)
         const data = await retryExecutor(pendingRecord, pendingRecord.requestKey, captured.config)
@@ -396,7 +410,9 @@ export function useCriticalPdaAction<T>({ action, requestAction, label, onConfir
     } finally { view.busy = false; if (mounted.current && activeView.current === view) setConfirming(false) }
   }, [canRetry, capture, finish, matches.length, networkStatus, pendingRecord, query, retryExecutor, view])
   return { networkStatus, pendingRecord, confirming, phase, phaseMessage, lastErrorMessage, blockedReason, submitBlocked: Boolean(blockedReason), run, confirmPending, retryPending,
-    canRetry, recoveryResolution,
+    // 期初只有在本次查无且支持原键拒绝回执时才展示重试，点击仍会再查原结果。
+    canRetry: canRetry && (!isInitAction(action) || (matches.length === 1 && !confirming && missingInitKey === pendingRecord?.requestKey)),
+    recoveryResolution,
     clearPending: () => {
       // 新记录只能由原回执或首发明确拒绝结束；人工猜测未生效不能换键。
       if (pendingRecord?.unverifiedOwner) { discardUnclaimed(action, pendingRecord.requestKey); void removePending(action, pendingRecord.requestKey) }

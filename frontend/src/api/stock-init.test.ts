@@ -25,7 +25,7 @@ test('期初六个动作显式绑定页面读取的版本，保留理由、PDA �
     ['/import/stock-batches/19/reject', { ...body, reason: '待复核' }, config],
     ['/import/stock-batches/19/revoke-approval', { ...body, reason: '重新清点' }, config],
     ['/import/stock-batches/19/cancel', body, config],
-    ['/import/stock-batches/19/complete', body, { ...config, headers: { ...headers, 'X-Request-Key': 'key-1' } }],
+    ['/import/stock-batches/19/complete', { ...body, receiptVersion: 1 }, { ...config, headers: { ...headers, 'X-Request-Key': 'key-1' } }],
   ])
 })
 
@@ -43,6 +43,9 @@ test('期初请求携带首次派发的登录、服务器和仓库代次，不�
   await requestStockInitApprovalApi(19, 'review', config)
   await completeStockInitBatchApi(19, 'post', 'review', config)
   expect(post).toHaveBeenCalledTimes(4)
+  expect(post.mock.calls[0][1]).toEqual({ expectedFormalVersion: 'v2', receiptVersion: 1 })
+  expect(post.mock.calls[0][2].automaticReplay).toBe(false)
+  expect(post.mock.calls[3][1]).toEqual({ expectedReviewVersion: 'review', receiptVersion: 1 })
   for (const [, , options] of post.mock.calls) {
     expect(options).toMatchObject({ ...config, headers: { 'X-Client': 'pda' }, skipGlobalError: true })
   }

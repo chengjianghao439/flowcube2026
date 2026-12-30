@@ -130,8 +130,9 @@ export const verifyStockInitItemApi = async (
     zeroConfirmed?: boolean
     createdBarcodes: Array<{ containerId: number; barcode: string; qty: number; locationCode: string; printJobId?: number | null }>
     printJobIds: number[]
-  }>(`/import/stock-batches/${batchId}/items/${itemId}/verify`, body, {
+  }>(`/import/stock-batches/${batchId}/items/${itemId}/verify`, { ...body, receiptVersion: 1 }, {
     ...config,
+    automaticReplay: false,
     headers: stockInitHeaders(requestKey),
     skipGlobalError: true,
   })
@@ -182,7 +183,7 @@ export const completeStockInitBatchApi = async (
 ) =>
   client.post<{ id: number; batchNo: string; status: number }>(
     `/import/stock-batches/${batchId}/complete`,
-    { expectedReviewVersion },
+    { expectedReviewVersion, receiptVersion: 1 },
     {
       ...config,
       skipGlobalError: true,
