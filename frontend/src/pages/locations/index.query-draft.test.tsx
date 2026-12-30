@@ -186,11 +186,11 @@ test('LOC-Q06 取消重开恢复已应用值，重置仅改草稿且查询后才
   expect(listRequests()).toHaveLength(before); expect(host.textContent).toContain(`关键字：${applied.keyword}`)
   await click('查询', dialog())
   await wait(() => expect(listRequests().at(-1)?.searchParams.get('keyword')).toBe(''))
-  expect(Object.fromEntries(listRequests().at(-1)!.searchParams)).toEqual({ keyword: '', page: '1', pageSize: '200' })
+  expect(Object.fromEntries(listRequests().at(-1)!.searchParams)).toEqual({ keyword: '', page: '1', pageSize: '200', includeContainerCount: '1' })
 })
 test('LOC-Q07 应用筛选与工作区返回保持原请求合同，摘要移除与清空仍有效', async () => {
   await ready(); await apply()
-  const expected = { keyword: applied.keyword, zone: applied.zone, warehouseId: '8', page: '1', pageSize: '200', status: '1' }
+  const expected = { keyword: applied.keyword, zone: applied.zone, warehouseId: '8', page: '1', pageSize: '200', includeContainerCount: '1', status: '1' }
   expect(Object.fromEntries(listRequests().at(-1)!.searchParams)).toEqual(expected)
   const before = listRequests().length
   await click('切到旁页'); await click('返回原列表')
@@ -202,14 +202,14 @@ test('LOC-Q07 应用筛选与工作区返回保持原请求合同，摘要移除
   expect(Object.fromEntries(listRequests().at(-1)!.searchParams)).toEqual({ ...expected, keyword: '' })
   await click('清空')
   await wait(() => expect(listRequests().at(-1)?.searchParams.has('warehouseId')).toBe(false))
-  expect(Object.fromEntries(listRequests().at(-1)!.searchParams)).toEqual({ keyword: '', page: '1', pageSize: '200' })
+  expect(Object.fromEntries(listRequests().at(-1)!.searchParams)).toEqual({ keyword: '', page: '1', pageSize: '200', includeContainerCount: '1' })
 })
 test('LOC-Q08 关键字回车提交当前草稿并沿原筛选合同关闭弹窗', async () => {
   await ready(); await openQuery(); await edit(draft)
   await act(async () => keyword().dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })))
   await wait(() => expect(listRequests().at(-1)?.searchParams.get('keyword')).toBe(draft.keyword))
   expect(document.querySelector('[role="dialog"]')).toBeNull()
-  expect(Object.fromEntries(listRequests().at(-1)!.searchParams)).toEqual({ keyword: draft.keyword, zone: draft.zone, warehouseId: '8', page: '1', pageSize: '200', status: '2' })
+  expect(Object.fromEntries(listRequests().at(-1)!.searchParams)).toEqual({ keyword: draft.keyword, zone: draft.zone, warehouseId: '8', page: '1', pageSize: '200', includeContainerCount: '1', status: '2' })
 })
 
 test('库位导出使用应用后的完整筛选，忽略后来取消的查询草稿', async () => {
@@ -227,6 +227,6 @@ test('库位导出使用应用后的完整筛选，忽略后来取消的查询�
   await wait(() => expect(download).toHaveBeenCalledOnce())
   const exported = requests.filter(url => url.pathname === '/api/export/locations').at(-1)
   expect(Object.fromEntries(exported!.searchParams)).toEqual({
-    keyword: applied.keyword, zone: applied.zone, warehouseId: '8', status: '1',
+    keyword: applied.keyword, zone: applied.zone, warehouseId: '8', status: '1', includeContainerCount: '1',
   })
 })

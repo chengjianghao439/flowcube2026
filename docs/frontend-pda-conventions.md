@@ -144,6 +144,7 @@ PDA 沿用 6 px 的按钮与输入框、4 px 的文字标签。单据摘要用 `
 
 - 行菜单复用 `TableActionsMenu`，按钮和弹出菜单都标明当前对象。单据用单号，主数据优先用稳定编号。取消类操作写清对象，保留权限、确认和关闭后的焦点归还。可打开详情的单号用 `DocumentNumberLink` 调用原详情入口，避免双击时再次触发行事件。
 - `DataTable` 和 `TableScrollArea` 在横向溢出时共用 `TableColumnControls`，抵达边缘后停用对应方向。检查默认列宽、用户调宽和键盘焦点，日期不应因少量像素差进入滚动焦点，行操作组要留足点击空间。采购计划里的长规格和长名称用 `TableTextPreview` 展开全文，供应商选择器仍可单独操作。
+- 库位管理使用 `LocationForm` 和 `locationFields.ts`。只有库存查看权限的列表和导出才加 `includeContainerCount=1`，缓存按该权限区分。容量 0 显示“不限”，在库条码 0 正常显示 0，缺失数据用破折号。容量输入保留原文，清空或非整数不可提交。五段预览与后端使用同一补零规则，旧手写编码原样保留时只能修改资料。以打开时的 `editVersion` 提交 `expectedVersion`，收到 `LOCATION_CHANGED` 后保留输入、刷新列表并禁止重交旧版本。回归见 `frontend/src/pages/locations/index.test.tsx` 和 `index.query-draft.test.tsx`。
 - 基础资料的新增入口与标题共用文案。表单标出必填项，组合生成的库位编码提示尚缺字段。录入弹窗可启用 `AppDialog.focusFirstField`，确认和危险操作保留原焦点策略。发票搜索保留可见标签。客户、供应商和商品共用 `ImportFilePicker`，提示选择后立即上传，文件选择范围与解析器的 XLSX 和 UTF-8 CSV 路径一致。
 - 报表用 `ReportRefresh` 在页头按已应用的条件重新读取。编辑中的条件仍由查询入口应用。指标卡没有说明时不补横线，区分零值、无样本和读取失败。
 - `PdaHeader` 对称预留返回与操作区，窄屏检查列表和详情切换时的标题中心。`PdaTaskCount` 依次显示作业、数量和单位，分页时区分已显示数和总数。任务卡的编号与种数允许分别换行。采购退货区分查看出库任务、核对实物和最终确认出库，各自沿用原业务校验。

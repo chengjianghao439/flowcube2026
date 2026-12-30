@@ -5,7 +5,7 @@ import type { Location, CreateLocationParams, UpdateLocationParams } from '@/typ
 import type { PrintDispatchHint } from './racks'
 
 export async function getLocationsApi(
-  params: QueryParams & { warehouseId?: number; zone?: string },
+  params: QueryParams & { warehouseId?: number; zone?: string; includeContainerCount?: 1 },
 ): Promise<PaginatedData<Location>> {
   const res = await apiClient.get<PaginatedData<Location>>('/locations', { params })
   return res
