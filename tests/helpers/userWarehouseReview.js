@@ -2,6 +2,7 @@
 
 const assert = require('node:assert/strict')
 const crypto = require('node:crypto')
+const { warehouseScopeChange } = require('./warehouseScopeChange')
 const { issueFixtureAccessToken, cleanupFixtureSessionFamilies } = require('./fixtureAuthSession')
 
 module.exports = async function verifyWarehouses({ t, ctx, adminToken, createUser, editorRoleId }) {
@@ -73,9 +74,69 @@ module.exports = async function verifyWarehouses({ t, ctx, adminToken, createUse
       assert.equal((await http.get(path, staff)).status, 403)
       assert.deepEqual((await http.get(path, admin)).data.data, [])
     })
+    await t.test('同一账号两份仓库草稿同时提交，保留先成功的一份', async () => {
+      const read = async () => (await http.get(path + '?review=1', admin)).data.data
+      const [first, second] = await Promise.all([read(), read()])
+      const results = await Promise.all([a, b].map((id, i) => http.put(path, {
+        ...admin, json: { warehouseIds: [id], reviewVersion: [first, second][i].reviewVersion },
+      })))
+      assert.deepEqual(results.map(r => r.status).sort(), [200, 409])
+      assert.equal(results.find(r => r.status === 409).data.code, 'USER_SCOPE_CHANGED')
+      const expected = [results[0].status === 200 ? a : b]
+      assert.deepEqual(await saved(), expected)
+      const limited = await read()
+      assert.equal(limited.unrestricted, false)
+      assert.deepEqual(limited.warehouses.map(w => w.warehouseId), expected)
+      assert.equal((await http.put(path, { ...admin, json: {
+        warehouseIds: [], reviewVersion: limited.reviewVersion,
+      } })).data.code, 'USER_SCOPE_ALL_CONFIRM_REQUIRED')
+      assert.deepEqual(await saved(), expected)
+      assert.equal((await http.put(path, { ...admin, json: {
+        warehouseIds: [], unrestricted: true, reviewVersion: limited.reviewVersion,
+      } })).status, 200)
+      assert.deepEqual(await saved(), [])
+    })
+
+    await pool.query('DELETE FROM user_warehouse_scope WHERE user_id=?', [target.id])
+    await t.test('未提供原仓库范围不得更改授权', async () => {
+      const old = await http.put(path, { ...admin, json: { warehouseIds: [a] } })
+      assert.equal(old.status, 409)
+      assert.equal(old.data.code, 'USER_SCOPE_REVIEW_REQUIRED')
+      assert.deepEqual(await saved(), [])
+    })
+    await pool.query('DELETE FROM user_warehouse_scope WHERE user_id=?', [target.id])
+    await t.test('仓库版本不能跨人复用，账号变动、越界与无意清空都不写入', async () => {
+      await pool.query('INSERT INTO user_warehouse_scope (user_id,warehouse_id) VALUES (?,?)', [target.id, a])
+      const get = async (url, caller) => (await http.get(url + '?review=1', caller)).data.data
+      const own = await get(path, admin)
+      const delegated = await get(path, staff)
+      const wrongTarget = await get('/api/users/' + editor.id + '/warehouse-scope', admin)
+      assert.equal(own.canGrantAll, true)
+      assert.equal(delegated.canGrantAll, false)
+      assert.notEqual(own.reviewVersion, delegated.reviewVersion)
+      const put = (caller, source, warehouseIds, unrestricted) => http.put(path,
+        { ...caller, json: { warehouseIds, unrestricted, reviewVersion: source.reviewVersion } })
+      assert.equal((await put(admin, delegated, [b], false)).data.code, 'USER_SCOPE_CHANGED')
+      assert.equal((await put(admin, wrongTarget, [b], false)).data.code, 'USER_SCOPE_CHANGED')
+      assert.equal((await put(admin, own, [b], true)).data.code, 'USER_SCOPE_INVALID')
+      assert.equal((await put(admin, own, [], false)).data.code, 'USER_SCOPE_ALL_CONFIRM_REQUIRED')
+      assert.equal((await put(staff, delegated, [], true)).status, 403)
+      assert.equal((await put(staff, delegated, [b], false)).status, 403)
+      assert.equal((await put(staff, delegated, [a], false)).status, 200)
+      await pool.query('UPDATE sys_users SET real_name=? WHERE id=?', ['合成账号已调整', target.id])
+      assert.equal((await put(admin, own, [b], false)).data.code, 'USER_SCOPE_CHANGED')
+      assert.deepEqual(await saved(), [a])
+      const updated = await get(path, admin)
+      assert.equal((await put(admin, updated, [b, a], false)).status, 200)
+      assert.deepEqual(await saved(), [a, b])
+      const latest = await get(path, admin)
+      assert.equal((await put(admin, latest, [], true)).status, 200)
+      assert.deepEqual(await saved(), [])
+    })
     await t.test('授权与删除同仓只能有一方成功，不能留下新失效引用', async () => {
+      const json = await warehouseScopeChange(http, adminToken, target.id, [b])
       const [scope, removal] = await Promise.all([
-        http.put(path, { ...admin, json: { warehouseIds: [b] } }),
+        http.put(path, { ...admin, json }),
         http.delete('/api/warehouses/' + b, admin),
       ])
       const [[row]] = await pool.query('SELECT deleted_at FROM inventory_warehouses WHERE id=?', [b])

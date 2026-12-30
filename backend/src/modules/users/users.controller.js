@@ -132,11 +132,17 @@ async function remove(req, res, next) {
 
 async function warehouseScope(req, res, next) {
   try {
-    return successResponse(res, await usersService.getWarehouseScope(req.params.id, req.user), '查询成功')
+    return successResponse(res, await usersService.getWarehouseScope(req.params.id, req.user, req.query.review === '1'), '查询成功')
   } catch (error) { next(error) }
 }
 
-const setWarehouseScope = async(req,res,next)=>{ try{return successResponse(res,await usersService.setWarehouseScope(+req.params.id,req.body.warehouseIds,req.user),'仓库数据权限已更新')}catch(e){next(e)} }
+async function setWarehouseScope(req, res, next) {
+  try {
+    const { warehouseIds, unrestricted, reviewVersion } = req.body
+    const result = await usersService.setWarehouseScope(req.params.id, warehouseIds, req.user, { unrestricted, reviewVersion })
+    return successResponse(res, result, '仓库数据权限已更新')
+  } catch (error) { next(error) }
+}
 
 module.exports = {
   assignableRoles,

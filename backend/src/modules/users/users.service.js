@@ -366,11 +366,11 @@ async function softDelete(id, operator = null) {
 }
 
 /** 用户仓库数据权限（user_warehouse_scope）：空数组=清空(不限仓) */
-async function getWarehouseScope(userId, operator) {
-  return warehouseAccess.readScope(pool, userId, operator)
+async function getWarehouseScope(userId, operator, review = false) {
+  return warehouseAccess.readScope(pool, userId, operator, review)
 }
 
-async function setWarehouseScope(userId, warehouseIds, operator = null) {
+async function setWarehouseScope(userId, warehouseIds, operator = null, confirmation = {}) {
   const ids = warehouseAccess.validateIds(warehouseIds)
   // 走 withLockedTarget：它会同时锁定操作人/目标、拒绝非超管改超管（USER_ADMIN_PROTECTED）。
   // 这里再补一条自我提权守卫（2026-09-18 审计 P1）：仓库范围是「无行 = 不限仓」的语义，
@@ -387,6 +387,12 @@ async function setWarehouseScope(userId, warehouseIds, operator = null) {
       throw new AppError('系统管理员始终不限仓，不能另设仓库范围', 400, 'USER_ADMIN_UNRESTRICTED')
     }
     await warehouseAccess.lockWarehouses(conn, ids)
+    const current = await warehouseAccess.readScope(conn, target.id, {
+      ...actor, warehouseIds: allowed?.size ? [...allowed] : null,
+    }, true)
+    if (!warehouseAccess.checkChange(current, ids, confirmation)) {
+      return { userId: Number(target.id), warehouseIds: ids }
+    }
     await conn.query('DELETE FROM user_warehouse_scope WHERE user_id = ?', [target.id])
     if (ids.length) await conn.query('INSERT INTO user_warehouse_scope (user_id, warehouse_id) VALUES ?', [ids.map(wid => [target.id, wid])])
     return { userId: Number(target.id), warehouseIds: ids }

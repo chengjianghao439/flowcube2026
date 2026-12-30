@@ -1,4 +1,5 @@
 'use strict'
+const { warehouseScopeChange } = require('./helpers/warehouseScopeChange')
 
 /**
  * 批 C4 · 首项：`pack-done`（打包完成 5→6）的**原键重放**。
@@ -746,13 +747,13 @@ async function main() {
       }), '建限仓用户')
       created.users.push(Number(u.id))
       must(await http.put(`/api/users/${u.id}/warehouse-scope`, {
-        token, json: { warehouseIds: [Number(w2.id)] },
+        token, json: await warehouseScopeChange(http, token, u.id, [Number(w2.id)]),
       }), '设仓库范围')
 
       // ① 先把范围设成**本批作业仓**，用真实补打证明这个账号**确实有打印权限** ——
       //    否则下面那个 403 可能是「权限不足」而不是「范围保护」，等于假绿。
       must(await http.put(`/api/users/${u.id}/warehouse-scope`, {
-        token, json: { warehouseIds: [Number(warehouse.id)] },
+        token, json: await warehouseScopeChange(http, token, u.id, [Number(warehouse.id)]),
       }), '设范围=本批作业仓')
       const l1 = await http.post('/api/auth/login', { json: { username: uname, password: pwd } })
       assert.ok(l1.ok, `限仓用户应能登录：${l1.status}`)
@@ -766,7 +767,7 @@ async function main() {
 
       // ② 改范围到异仓（不含本批作业仓），**重新登录**让新范围生效
       must(await http.put(`/api/users/${u.id}/warehouse-scope`, {
-        token, json: { warehouseIds: [Number(w2.id)] },
+        token, json: await warehouseScopeChange(http, token, u.id, [Number(w2.id)]),
       }), '设范围=异仓')
       const l2 = await http.post('/api/auth/login', { json: { username: uname, password: pwd } })
       assert.ok(l2.ok, `重新登录应成功：${l2.status}`)
