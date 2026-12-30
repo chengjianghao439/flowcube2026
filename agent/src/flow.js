@@ -85,6 +85,12 @@ export class FlowClient {
     return payload?.data;
   }
 
+  stockFacts(productId, warehouseId) {
+    const query = new URLSearchParams({ productId });
+    if (warehouseId != null) query.set('warehouseId', warehouseId);
+    return this.get('/api/assistant/stock-facts?' + query);
+  }
+
   get(path, opts = {}) { return this.request('GET', path, opts); }
   post(path, body, opts = {}) { return this.request('POST', path, { body, ...opts }); }
   put(path, body, opts = {}) { return this.request('PUT', path, { body, ...opts }); }

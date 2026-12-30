@@ -5,6 +5,7 @@
  */
 
 const { pool } = require('../../config/db')
+const { sharedNote } = require('./shared-text')
 const { cachedRead } = require('../../utils/cachedRead')
 const { getCustomerProfile, getSupplierProfile } = require('../reports/reports.profile')
 const { evaluateOrderHabits } = require('./order-habit-rules')
@@ -112,7 +113,7 @@ async function checkOrderAgainstHabits({ orderType, partyId, warehouseId, carrie
   const { alerts, notes } = evaluateOrderHabits({
     comparableById,
     orderType: isPurchase ? 'purchase' : 'sale',
-    profile,
+    profile: profile ? { ...profile, notes: (profile.notes || []).map(sharedNote) } : null,
     warehouseId,
     carrier,
     items,
@@ -121,6 +122,7 @@ async function checkOrderAgainstHabits({ orderType, partyId, warehouseId, carrie
   })
 
   return {
+    inspectionStatus: cleanPartyId && (!canRead || !profile) ? 'limited' : 'checked',
     orderType: isPurchase ? 'purchase' : 'sale',
     partyId: cleanPartyId,
     partyName: isPurchase ? (profile?.supplier?.name || '') : (profile?.customer?.name || ''),
@@ -129,6 +131,7 @@ async function checkOrderAgainstHabits({ orderType, partyId, warehouseId, carrie
     // 桌宠和制单预检均为主动提醒，保留风险、商品与行号，不主动播报成本或可反推进价的偏差。
     alerts: alerts.map(alert => {
       if (alert.code === 'BELOW_COST') return { ...alert, detail: '请核对是否为特价或录错单价。' }
+      if (isPurchase && alert.code === 'FREE_SHIPPING_GAP') return { ...alert, title: '尚未达到免运费门槛', detail: '请核对供应商运费约定。' }
       if (isPurchase && alert.code === 'PRICE_DEVIATION') return {
         ...alert,
         title: alert.title.replace(/单价较历史.*$/u, '采购单价与历史有偏差'),

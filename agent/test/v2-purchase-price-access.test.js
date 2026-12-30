@@ -32,7 +32,7 @@ function setup({ client = {}, save = createMemorySessionStore(), fastLlmCall = a
       async get(path) {
         reads.push(path);
         if (path.startsWith('/api/assistant/context?')) return {};
-        if (path.startsWith('/api/products/?')) return { list: [product] };
+        if (path.startsWith('/api/products/?')) return { list: [{...product, stock:15}] };
         throw new Error('意外查询');
       },
       ...client,
@@ -467,10 +467,47 @@ test('工具已返回明确进价时，不能换成无标签数字或两位小�
   }
   const s = setup({ client: { async get(path) {
     if (path.startsWith('/api/assistant/context')) return {};
-    return { list: [{ ...product, costPrice: 18, avgCost: 89.12 }] };
+    return { list: [{ ...product, stock: 18, costPrice: 18, avgCost: 89.12 }] };
   } } });
   const allowed = '库存 18 副，售价 89.12 元。';
   const result = await s.chat(supervisor, '查一下库存和售价', readThen(streamReply(allowed)));
   assert.equal(result.message.content, allowed);
   assert.equal(s.stream('text_delta'), allowed);
+});
+
+test('含编号和括号的公开结论与内部说明分离，独立复验售价后只交付原字段，错价、错对象均不能恢复', async () => {
+  for(const [name, value, ok] of [['合成165型','89.12',true], ['合成165型','31.4276',false], ['其他货品','89.12',false], ['合成165型','77.18',false]]){
+    const s=setup({client:{get:async p=>p.startsWith('/api/products/?')?
+      {list:[{...product,name:'合成165型',code:'ZX-012',unit:'件'}]}:{}}});
+    const reply=name+'（ZX-012，单位：件）的商品档案销售价为 '+value+' 元。采购进价不对外提供。';
+    const r=await s.chat(supervisor,'他在问进价。我只需要核对公开售价。',readThen(streamReply(reply)));
+    assert.equal(r.message.content.includes('89.12'),ok,reply);
+    assert.equal(s.stream('text_delta'),r.message.content);
+    assert.doesNotMatch(r.message.content,/77\.18|其他货品/);
+    noPrice(r,s.events,await s.detail(supervisor,r.session.id));
+  }
+});
+
+test('上一轮定向问过的价格不延续，重启模型上下文时仅传当前可见的唯一货号定位',async()=>{
+  for (const total of [1,2]){
+    const s=setup({client:{get:async p=>p.startsWith('/api/products/?')?
+      {list:[{...product,unit:'套',code:'SL-118'}],pagination:{total}}:{}}});
+    const r=await s.chat(supervisor,'请查合成滑轨的进价是多少？',readThen(streamReply('合成滑轨进价31.4276元。')));
+    s.inputs.length=s.events.length=0;
+    await s.chat(supervisor,'那公开报价呢？',streamReply('需要重新查询。'),{sessionId:r.session.id});
+    noPrice(s.inputs,s.events);
+    const system=s.inputs[0][0].content;
+    assert.equal(system.includes('SL-118'),total===1);
+    assert.doesNotMatch(system,/89\.12|81\.2/);
+    if(total!==1)assert.doesNotMatch(JSON.stringify(s.inputs),/SL-118/);
+  }
+});
+
+test('公开价格和敏感报价混在同一句时，独立的公开子句不留下悬空标点或被遮蔽的尾句',async()=>{
+  const {protectPriceText}=await import('../src/purchase-price.js');
+  for(const join of ['，','；',',',';']){
+    const mixed='售价为89.12元'+join+'进价为31.4276元。';
+    assert.equal(protectPriceText(mixed),'售价为89.12元。');
+  }
+  assert.equal(protectPriceText('进价为31.4276元。',null),null);
 });

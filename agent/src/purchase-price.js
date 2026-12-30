@@ -115,7 +115,7 @@ function publicClauses(text, evidence) {
   return text.split(/(?<=[。！？；;，,\n])/u)
     .filter(part => !referencesPrice(normalize(part)) && !evidence?.containsHidden(part)
       && /^[^\p{N}¥￥$€]*(?:售价|销售价|客户价|零售价|批发价|建议报价|库存|可售|在库|现存|可用量|已发货|未发货|规格|型号|商品编码)/u.test(part))
-    .join('').trim();
+    .join('').trim().replace(/[,，;；]$/u, '。');
 }
 
 export function protectPriceText(text, fallback = PRICE_HIDDEN, evidence) {
@@ -199,4 +199,63 @@ export function withoutPurchasePrices(value, toolName = '', args = {}, evidence)
     return output;
   }
   return visit(value, draft || isPurchaseRow(args || {}), 0);
+}
+
+// 搜索词由模型产生，不足以代表员工选择。多候选时只接受本轮原文中唯一命中的货号或全名。
+export function scopeProductPrices(raw, question, evidence, keyword = '') {
+  const rows = Array.isArray(raw.data) ? raw.data : raw.data?.list;
+  if (!Array.isArray(rows)) return withoutPurchasePrices(raw, 'master.list', {}, evidence);
+  const total = Number(raw.data?.pagination?.total ?? raw.data?.total ?? rows.length);
+  const text = normalize(String(question || '').replace(quoted,''));
+  const mentions = value => {
+    const token = normalize(value);
+    const pos = text.indexOf(token);
+    if (token.length < 2 || pos < 0) return false;
+    return !(/[a-z0-9]/u.test(token[0]) && /[a-z0-9]/u.test(text.charAt(pos - 1))) &&
+      !(/[a-z0-9]/u.test(token.at(-1)) && /[a-z0-9]/u.test(text.charAt(pos + token.length)));
+  };
+  // “货号 AB-56-1”不能退化到 AB-56。即使模型换了搜索词，也必须服从员工指定的货号。
+  const specified = [...String(question || '').normalize('NFKC').replace(quoted,'')
+    .matchAll(/货号\s*[:#]?\s*([a-zA-Z0-9][a-zA-Z0-9._/-]*)/gu)].map(m => normalize(m[1]));
+  const codes = rows.filter(row => mentions(row.code));
+  const matches = codes.length ? codes : rows.filter(row => mentions(row.name));
+  const unique = total === 1 && rows.length === 1;
+  const search = normalize(keyword);
+  const named = unique && mentions(search) && [rows[0].name, rows[0].code].some(v => normalize(v).includes(search));
+  const contextual = unique && /^(?:请|帮我|查|一下|告诉我|这款|这个|的|它|进价|采购价|多少|呢|是|[?？。])+$/u.test(text);
+  const candidate = matches.length === 1 && total === rows.length ? matches[0] :
+    named || contextual ? rows[0] : null;
+  const selected = candidate && specified.every(code => code === normalize(candidate.code)) ? candidate : null;
+  const safe = rows.map(row => row === selected ? row : withoutPurchasePrices(row, 'master.list', {}, evidence));
+  return {
+    ...raw,
+    data: Array.isArray(raw.data) ? safe : { ...raw.data, list: safe },
+    ...(!selected ? { priceSelectionRequired: true, note: rows.length
+      ? '请先让员工明确选择唯一货号和规格，再询问该商品的进价。' : '没有匹配结果，请核对货号。' } : {}),
+  };
+}
+
+// 候选只用于人工辨认。来源是脱敏后的工具结果，不渲染模型输出或自由备注。
+export function productChoices(result, seen) {
+  if (!result?.priceSelectionRequired) return null;
+  const rows = Array.isArray(result.data) ? result.data : result.data?.list;
+  if (!Array.isArray(rows) || !rows.length) return null;
+  const clean = (value, limit) => {
+    if (typeof value !== 'string' || value.length > limit || /[\p{Cc}\p{Cf}]/u.test(value)) return '';
+    return protectPriceText(value.trim(), '') || '';
+  };
+  const items = [];
+  let truncated = Number(result.data?.pagination?.total ?? result.data?.total) > rows.length;
+  for (const row of rows) {
+    if (seen.has(row?.id)) continue;
+    const code = clean(row?.code, 64);
+    const name = clean(row?.name, 96);
+    if (!code || !name || !row?.id || seen.size >= 12) {
+      truncated = true;
+      continue;
+    }
+    items.push({ code, name, spec: clean(row.spec, 80), color: clean(row.color, 32), unit: clean(row.unit, 16) });
+    seen.add(row.id);
+  }
+  return items.length ? { type:'product_choices', items, truncated } : null;
 }

@@ -1,8 +1,15 @@
 // 小满 2.0 单一统一 Agent Loop（参考 Codex / Claude Code Harness 架构）：
 // - 无前置正则路由、无硬编码意图分类、无固定任务图；
 // - 原生流式推理 + 并行只读工具调用 + R2 写入自动挂起生成通用确认卡 + 确认/拒绝后无缝续跑。
+import { assignment } from './specialists.js';
+import { createCoordinator } from './coordinator.js';
+import { selectionLedger } from './selections.js';
+import { omitEchoes, screenNote } from './presentation.js';
+import { readEvidence, sameMeasure } from './read-evidence.js';
+import { approvalReport, needsReceipt } from './receipts.js';
+import { reviseAnswer } from './answer-rules.js';
 import { config } from './config.js';
-import { createPriceEvidence, deniedPriceAnswer, interruptedAnswer, isPriceOnlyAction, PRICE_DENIED, PRICE_HIDDEN, protectPriceText,
+import { productChoices, scopeProductPrices, createPriceEvidence, deniedPriceAnswer, interruptedAnswer, isPriceOnlyAction, PRICE_DENIED, PRICE_HIDDEN, protectPriceText,
   purchasePriceAccess, withoutPurchasePrices } from './purchase-price.js';
 import { summaryContainsPrice, visibleToolCalls } from './purchase-price-context.js';
 import { streamModelCompletion, callFastModel } from './llm.js';
@@ -16,6 +23,7 @@ import {
 import { checkToolAuthorization, denialReply } from './perms.js';
 import { redactSensitiveText, redactSensitiveValue, stableStringify } from './guards.js';
 import { streamablePrefix } from './write-claims.js';
+import { objectReference, lastObjectReference } from './purchase-price-context.js';
 import { createR2Proposal, verifyResponseGrounding } from './policy.js';
 import {
   collectInheritedContextProvenance,
@@ -72,6 +80,7 @@ async function loadPromptMemories(client, queryText) {
     return {
       memoryItems: Array.isArray(ctx?.memoryItems) ? ctx.memoryItems : [],
       experienceItems: Array.isArray(ctx?.experienceItems) ? ctx.experienceItems : [],
+      experienceGroups: ctx?.experienceGroups,
     };
   } catch {
     return { memoryItems: [], experienceItems: [] };
@@ -134,27 +143,6 @@ export async function loadAllMessagesSince(store, sessionId, userId, startAfterS
   return all;
 }
 
-// 批量结果以原消息的写工具调用为总数，不能只统计已生成的卡片。
-function approvalReport(approval, source, registry) {
-  if (source?.redacted) return { complete: false, summary: '当前权限已变化，请查看仍可访问的操作卡片。' };
-  const { statuses } = approval;
-  const requested = source?.toolCalls?.filter(tc =>
-    registry.get(restoreToolName(tc?.function?.name || ''))?.riskTier === 'R2').length || 0;
-  const total = Math.max(requested, statuses.length);
-  const succeeded = statuses.filter(s => s === 'succeeded').length;
-  const failed = statuses.filter(s => s === 'failed').length;
-  const cancelled = statuses.filter(s => s === 'rejected').length;
-  const unsubmitted = total - statuses.length;
-  const complete = succeeded > 0 && succeeded === total;
-  const summary = total > 1 && !complete
-    ? ['本批共 ' + total + ' 项', '成功 ' + succeeded + ' 项',
-      failed && '失败 ' + failed + ' 项', cancelled && '已取消 ' + cancelled + ' 项',
-      unsubmitted && '未提交 ' + unsubmitted + ' 项']
-      .filter(Boolean).join('，') + '。请核对操作卡片和预检提示。' + (succeeded ? '不要重复提交已成功的操作。' : '')
-    : null;
-  return { complete, summary };
-}
-
 /**
  * 执行一次完整的自主 Agent Loop（既可用于新用户消息，也可用于 R2 提案确认/拒绝后的自动续跑）。
  */
@@ -166,8 +154,10 @@ export async function runAgentLoop({
   registry,
   triggerText = '',
   approval = null,
+  revisionTarget = null,
   assertCurrentInput = null,
-  checkPrice = null,
+  checkAccess = null,
+  modelInfo = null,
   llmCall = streamModelCompletion,
   fastLlmCall = callFastModel,
   emit = () => {},
@@ -178,17 +168,50 @@ export async function runAgentLoop({
   const priceAccess = purchasePriceAccess(actor, triggerText, approval);
   const priceDenied = priceAccess.requested && !priceAccess.allowed;
   const priceNotice = priceDenied ? PRICE_DENIED : PRICE_HIDDEN;
-  const prices = priceAccess.allowed ? null : createPriceEvidence();
+  const proof = readEvidence(triggerText);
+  const selections = selectionLedger(triggerText);
+  const coordinator = createCoordinator({ actor, client, registry, approval, modelInfo, revisionTarget });
+  const prices = createPriceEvidence();
+  let needsSelection = false;
+  const choiceIds = new Set();
+  let hasProducts = false;
+  let selectedProductId = null;
   const visibleText = (text, fallback = priceNotice) => priceAccess.allowed ? text : protectPriceText(text, fallback, prices);
-  const visibleData = (data, name, args) => priceAccess.allowed ? data : withoutPurchasePrices(data, name, args, prices);
+  const visibleData = (data, name, args) => {
+    if (!priceAccess.allowed) return withoutPurchasePrices(data, name, args, prices);
+    if (name === 'master.list' && args.resource === 'products' && data?.resource === 'products') {
+      const visible = scopeProductPrices(data, triggerText, prices, args.keyword);
+      hasProducts ||= Boolean((Array.isArray(visible.data) ? visible.data : visible.data?.list)?.length);
+      if (!visible.priceSelectionRequired) {
+        const rows = Array.isArray(visible.data) ? visible.data : visible.data?.list;
+        const candidates = Array.isArray(data.data) ? data.data : data.data?.list;
+        const selected = rows?.find((row, i) => candidates?.[i] === row);
+        if (selected) {
+          needsSelection ||= selectedProductId != null && selectedProductId !== selected.id;
+          selectedProductId = selected.id;
+        }
+      }
+      needsSelection ||= Boolean(visible.priceSelectionRequired);
+      return visible;
+    }
+    if (isPriceOnlyAction(name, args) && selectedProductId != null &&
+      Number(args.productId) === Number(selectedProductId) && !needsSelection) return data;
+    return withoutPurchasePrices(data, name, args, prices);
+  };
   let currentSession = assertCurrentInput ? session : await store.updateSession(session.id, actor.id, { status: 'running' });
   const unlockedTools = new Set(Array.isArray(currentSession.unlockedTools) ? currentSession.unlockedTools : []);
+  const carry = new Set();
   const unlockTools = (names = []) => {
-    for (const n of names) unlockedTools.add(n);
+    for (const n of names) {
+      unlockedTools.add(n);
+      carry.add(n);
+    }
   };
+  // 当前任务保留全部已加载能力。跨轮只沿用最近使用或发现的详细参数，可随时重新发现。
+  const nextTools = () => [...carry].slice(-10);
 
   emit('step_status', { label: '正在结合权限与工作上下文思考…' });
-  const { memoryItems, experienceItems } = await loadPromptMemories(client, triggerText);
+  const { memoryItems, experienceItems, experienceGroups } = await loadPromptMemories(client, triggerText);
 
   const accumulatedUiBlocks = [];
   const executedTraces = [];
@@ -216,6 +239,10 @@ export async function runAgentLoop({
     ])];
     return {
       provenanceTracked: true,
+      ...(!extra.toolStep && coordinator.metadata(extra.truncated ? 'limit' : extra.proposalGuide ? 'pending' :
+        extra.aborted ? 'aborted' : needsSelection || extra.clarification ? 'clarification' : undefined)),
+      ...(memoryItems.length && !extra.toolStep ? { habitReferences: withoutPurchasePrices(memoryItems)
+        .map(item => String(item).replace(/^\[[^\]]+\]\s*/u, '').slice(0, 100)).slice(0, 12) } : {}),
       ...(priceAccess.requested ? { priceAccess: priceAccess.allowed ? 'granted' : 'denied' } : {}),
       requiredPermissions: mergedPerms,
       warehouseIds: mergedWhIds,
@@ -240,20 +267,62 @@ export async function runAgentLoop({
     return history;
   };
   const readCache = new Map(); // 单轮只读工具短期去重缓存（写操作后清空）
-  let previousReads = [];
-  let repeatedReads = 0;
-  let wroteBusinessData = false;
+  let receipt = null;
   let mixedResult = null;
-  const grounded = (content, prefix = '') => {
-    if (mixedResult) return mixedResult;
-    const check = verifyResponseGrounding({ content: prefix + content, hasSucceededWrite: wroteBusinessData });
-    if (!check.ok) return check.safeNote;
-    return priceDenied ? deniedPriceAnswer(content, prices) : visibleText(content);
+  let readOnly = !approval && !revisionTarget;
+  const checkText = (content, prefix = '', verifyGoal = false) => {
+    if (mixedResult) return { output: mixedResult };
+    if (needsSelection && content) return { output: hasProducts
+      ? '请先确认货号或规格。选好后再发送询价，我会重新核对。'
+      : '未找到匹配商品。请核对完整货号，或补充商品名和规格。' };
+    if (priceAccess.allowed && prices.containsHidden(content)) return { output: '请核对本次询问的商品货号。' };
+    const visible = priceDenied ? deniedPriceAnswer(content, prices) : visibleText(content);
+    const restricted = priceDenied || visible !== content;
+    const check = verifyResponseGrounding({ content: prefix + content });
+    if (receipt && (!check.ok || needsReceipt(content))) return { output: receipt.matches(content) ? content : receipt.text };
+    if (!check.ok) return { output: check.safeNote, ...(!restricted && { issue: check.reason }) };
+    if (restricted) {
+      const verdict = proof.assess(visible, { verifyFigures: false, verifyGoal:verifyGoal && !priceDenied });
+      if (!priceDenied && (verdict.issue || !verdict.used?.length)) {
+        const restored = proof.publicReport(content, visibleText);
+        if (restored) return restored;
+        if (verdict.detail?.dimension === 'coverage') return { ...verdict, output:priceNotice };
+      }
+      return priceDenied && verdict.issue ? { output: PRICE_DENIED } : { output: verdict.output, used: verdict.used };
+    }
+    return proof.assess(visible, { checkCost: priceAccess.allowed, verifyGoal });
+  };
+  const assess = (raw, prefix = '', verifyGoal = false) => {
+    const delivery = proof.parse(raw);
+    if (delivery.invalid) {
+      if (receipt || mixedResult) return { output: receipt?.text || mixedResult };
+      return { output: '这次答复格式有误，未执行额外操作。请重新核对。', issue: 'UNSUPPORTED_FACT', invalidDelivery:true,
+        detail: { dimension: 'reference', clause: 1, refs: [] } };
+    }
+    if (!delivery.lines?.length || !readOnly || priceDenied || needsSelection) {
+      const verified = checkText(delivery.text, prefix, verifyGoal);
+      if (delivery.selected && !verified.issue && verified.output === delivery.text) verified.selected = delivery.text;
+      return verified;
+    }
+    const screened = screenNote(delivery.note, checkText, proof.clarify);
+    const fields = screened && checkText(delivery.lines.join('\n'));
+    const note = omitEchoes(screened, fields?.used?.length && fields.output);
+    const selected = [...delivery.lines, note].filter(Boolean).join('\n');
+    const checked = checkText(selected, prefix, verifyGoal);
+    const omitted = screened !== delivery.note;
+    const missed = omitted && verifyGoal && proof.missedSource(checked);
+    if (checked.issue && !checked.preserved && !fields?.issue && fields?.used?.length) checked.preserved = fields;
+    return { ...(missed || checked), selected, omitted };
+  };
+  const countUsage = async usage => {
+    coordinator.counted(usage);
+    if (usage) currentSession = await store.updateSession(currentSession.id, actor.id, {
+      addInputTokens: usage.inputTokens, addOutputTokens: usage.outputTokens,
+    });
   };
   let lastAssistantMessage = null;
   let pausedProposals = [];
   let streamedTextThisStep = '';
-  let streamedReasoningThisStep = '';
   let unrespondedToolCalls = [];
 
   // 首轮先写简洁兜底标题，不阻塞主链路；完成后在后台异步精炼标题
@@ -291,11 +360,6 @@ export async function runAgentLoop({
       });
       const persistedMessages = liveView.messages.filter(m => Number(m.seq || 0) > Number(currentSession.summaryThroughSeq || 0));
       const sources = new Map(liveView.messages.filter(m => m.role === 'assistant' && m.toolCalls?.length).map(m => [m.id, m]));
-      if (approval) {
-        const report = approvalReport(approval, sources.get(approval.messageId), registry);
-        wroteBusinessData = report.complete;
-        mixedResult = report.summary;
-      }
       const modelProposals = liveView.proposals.map((card, index) => {
         const source = sources.get(card.messageId);
         const redacted = card.redacted || source?.redacted;
@@ -304,15 +368,25 @@ export async function runAgentLoop({
           warehouseIdsSnapshot: redacted ? [] : sessionProposals[index].warehouseIdsSnapshot,
         };
       });
+      if (approval) {
+        const report = approvalReport(approval, sources.get(approval.messageId), registry, modelProposals);
+        receipt = report.receipt;
+        mixedResult = report.summary;
+      }
+      coordinator.load(liveView.messages, modelProposals);
       let activeSummaryText = liveView.session?.summaryText || null;
-      const { specs, names } = registry.getActiveToolSpecs(actor, [...unlockedTools]);
+      const refs = liveView.messages.filter(m => Number(m.seq) <= Number(currentSession.summaryThroughSeq || 0))
+        .map(objectReference).filter(Boolean).slice(-5);
+      const lastObject = step === 0 && !approval && lastObjectReference(liveView.messages);
+      if (lastObject) refs.push(lastObject);
+      const { specs, names, catalog } = registry.getActiveToolSpecs(actor, [...unlockedTools]);
       let systemPrompt = buildSystemPrompt({
         actor,
-        activeContext: currentSession.activeContext,
+        activeContext: refs.length ? { ...currentSession.activeContext, earlierReferences: refs } : currentSession.activeContext,
         memoryItems,
-        experienceItems,
+        experienceItems, experienceGroups,
         sessionSummary: activeSummaryText,
-        activeToolNames: names, priceAccess,
+        activeToolNames: names, catalog, priceAccess,
       });
 
       // 必要时自动压缩历史上下文（使用实时权限脱敏后的消息，防止已撤权业务明细进入摘要）
@@ -331,11 +405,11 @@ export async function runAgentLoop({
         activeSummaryText = compacted.summaryText || null;
         systemPrompt = buildSystemPrompt({
           actor,
-          activeContext: currentSession.activeContext,
+          activeContext: refs.length ? { ...currentSession.activeContext, earlierReferences: refs } : currentSession.activeContext,
           memoryItems,
-          experienceItems,
+          experienceItems, experienceGroups,
           sessionSummary: activeSummaryText,
-          activeToolNames: names, priceAccess,
+          activeToolNames: names, catalog, priceAccess,
         });
       }
 
@@ -348,6 +422,14 @@ export async function runAgentLoop({
         summaryThroughSeq: currentSession.summaryThroughSeq,
         toolSpecs: specs,
       });
+      proof.annotate(modelMessages);
+      modelMessages[0].content += coordinator.prompt();
+      // 已经做过多轮有效查询时，预留最后一轮交付。写入、确认、预检与纯发现请求不改变原流程。
+      const stopReason = coordinator.closeReason();
+      const closeReads = readOnly && (stopReason || (step >= 3 && step === maxSteps - 1)) && !needsSelection && !priceDenied &&
+        executedTraces.some(t => t.status === 'ok' && t.toolName !== 'tools.discover');
+      if (closeReads) modelMessages[0].content += '\n本轮已结束查询。' + stopReason + '禁止新增操作，只用原始回执回答最初的各项目标。用 show 选择 _report 的键，说明仅补充已核实的阶段和缺口。';
+      else if (step >= 3 && readOnly) modelMessages[0].content += '\n重新对照原问题。只查会改变结论的缺口，忽略未要求的关联信息。证据已足够则立即交付。';
       const inheritedNow = collectInheritedContextProvenance({
         liveMessages: persistedMessages,
         toolRegistry: registry,
@@ -361,67 +443,173 @@ export async function runAgentLoop({
 
       emit('step_status', { label: step === 0 ? '正在规划执行方案…' : '正在整理分析结果…' });
       streamedTextThisStep = '';
-      streamedReasoningThisStep = '';
       // 数字可能早于“进价”出现，Markdown 表头与数值也可能分片到达。
       // 对普通对话只提前放行完整且不含数值的语句，余文和思考在整步检查后显示。
       let pendingText = '';
       let sentText = 0;
-      let holdText = priceAccess.requested;
-      const flushText = (final = false) => {
+      // 已取业务证据后，必须等整段核对完成再发送，避免草稿出现在界面。
+      let holdText = Boolean(approval || checkAccess) || priceAccess.requested || executedTraces.length > 0;
+      const flushText = () => {
         if (!pendingText || mixedResult) return;
-        if (final) {
-          const safe = grounded(streamedTextThisStep);
-          const delta = safe.startsWith(streamedTextThisStep.slice(0, sentText)) ? safe.slice(sentText) : safe;
-          if (delta) emit('text_delta', { delta });
-          return;
-        }
         const boundary = Math.max(...['。', '！', '？', '\n'].map(ch => pendingText.lastIndexOf(ch))) + 1;
         if (!boundary) return;
-        const end = Math.min(boundary, wroteBusinessData ? pendingText.length : streamablePrefix(pendingText));
+        const end = Math.min(boundary, streamablePrefix(pendingText));
         if (end) {
           // 分片可能从“创建”或“提交”才开始暂存，保留本句的单据名称与条件词。
           const prefix = streamedTextThisStep.slice(0, -pendingText.length).slice(-64).split(/[。！？\n]/u).at(-1);
           const part = pendingText.slice(0, end);
-          if (grounded(part, prefix) !== part) return;
+          if (assess(part, prefix).output !== part) return;
           emit('text_delta', { delta: part });
           sentText += end;
         }
         pendingText = pendingText.slice(end);
       };
-      if (checkPrice && step > 0) await checkPrice();
+      await checkAccess?.();
       const completion = await llmCall({
         messages: modelMessages,
-        tools: specs,
+        tools: closeReads ? [] : specs,
+        ...(closeReads && { finalReview:true }),
         signal,
-        onReasoningDelta: delta => {
-          if (mixedResult) return;
-          streamedReasoningThisStep += delta;
-        },
+        // 推理仅供服务端协议续接。页面只接收业务进度与已核实的答复。
+        onReasoningDelta: () => {},
         onTextDelta: delta => {
           streamedTextThisStep += delta;
           pendingText += delta;
-          holdText ||= /[\p{N}¥￥$€|零一二三四五六七八九十壹贰叁肆伍陆柒捌玖拾]/u.test(delta);
+          holdText ||= /[<＜{｛\[\p{N}¥￥$€|零一二三四五六七八九十壹贰叁肆伍陆柒捌玖拾]/u.test(delta);
           if (!holdText && /[。！？\n]/u.test(delta)) flushText();
         },
       });
       if (signal?.aborted) throw Object.assign(new Error('已停止当前生成'), { name: 'AbortError' });
-      if (checkPrice) await checkPrice();
-      const visibleReasoning = priceDenied ? '' : visibleText(streamedReasoningThisStep, '');
-      if (visibleReasoning) emit('reasoning_delta', { delta: visibleReasoning });
-      flushText(true);
+      await checkAccess?.();
+      const sentPrefix = streamedTextThisStep.slice(0, sentText);
       streamedTextThisStep = '';
-      streamedReasoningThisStep = '';
-
-      if (completion?.usage) {
-        currentSession = await store.updateSession(currentSession.id, actor.id, {
-          addInputTokens: completion.usage.inputTokens,
-          addOutputTokens: completion.usage.outputTokens,
-        });
+      await countUsage(completion?.usage);
+      const requested = !closeReads && Array.isArray(completion?.toolCalls) ? completion.toolCalls : [];
+      const toolCalls = [];
+      let repeated = false;
+      for (const tc of requested) {
+        const tool = registry.get(restoreToolName(tc?.function?.name || ''));
+        if (tool?.riskTier !== 'R0') readOnly = false;
+        if (tool && unlockedTools.has(tool.name) && registry.capability(actor, tool).allowed) carry.add(tool.name);
+        if (approval && tool?.riskTier === 'R2') {
+          const parsed = parseToolArgs(tc?.function?.arguments);
+          // 续跑只恢复本组的处理结果。新一轮员工主动提出相同请求时仍走正常预检与确认。
+          if (parsed.ok && sessionProposals.some(p => p.messageId === approval.messageId &&
+              p.toolName === tool.name && stableStringify(p.args) === stableStringify(parsed.value))) {
+            repeated = true;
+            await store.recordToolAudit({
+              sessionId: currentSession.id, userId: actor.id, userName: actor.realName || actor.username,
+              toolName: tool.name, riskTier: tool.riskTier, status: 'denied', durationMs: 0,
+              errorCode: 'ORIGINAL_RESULT_REUSED', errorMessage: '已按原卡片核对，未重复办理。',
+              redactedArgs: redactSensitiveValue(parsed.value),
+            });
+            continue;
+          }
+        }
+        toolCalls.push(tc);
       }
-
-      const toolCalls = Array.isArray(completion?.toolCalls) ? completion.toolCalls : [];
-      // 同一批回执有不同终态，模型仍可自主查证、修正和提出新预览。完成情况由卡片逐项汇总。
-      const safeText = mixedResult && toolCalls.length ? '' : grounded(String(completion?.content || '').trim());
+      const draft = closeReads && (completion?.toolCalls?.length || !completion?.content?.trim())
+        ? coordinator.coverageNote() || '任务尚未完成。请核对现有证据与需要继续处理的范围。'
+        : repeated && !toolCalls.length
+        ? receipt?.text || mixedResult || '请核对原操作卡片，未重复办理。'
+        : String(completion?.content || '').trim();
+      const canReview = (!closeReads || step < maxSteps - 1) && !toolCalls.length && !sentText && readOnly && executedTraces.length > 0 &&
+        executedTraces.every(t => t.status === 'ok') && !needsSelection && !priceDenied;
+      const preparingCard = toolCalls.some(tc => registry.get(restoreToolName(tc?.function?.name || ''))?.riskTier === 'R2');
+      // 过程文字不是回答。标准进度和角色由运行时提供，只有最终结论、待核对卡片可以附带模型说明。
+      const decision = toolCalls.length && !preparingCard ? { output: sentPrefix } : assess(draft, '', canReview);
+      const previewNote = preparingCard && !sentText && !decision.issue && !mixedResult ? decision.output : '';
+      let safeText = (mixedResult && toolCalls.length) || (preparingCard && !sentText) ? '' : decision.output;
+      let answerReview, reviewFailure, reviewMs;
+      let clarified = false;
+      let acceptedFacts = decision.used;
+      if (decision.issue === 'FALSE_WRITE_CLAIM' && readOnly && !toolCalls.length && !sentText &&
+          !executedTraces.length && !priceAccess.requested && !receipt) {
+        const first = draft.split(/(?<=[。！？!?\n])/u,1)[0].trim();
+        // 独立成立的拒绝说明可以保留，包含办理声明、数值或业务标记的片段仍不放行。
+        if (first && first.length < draft.length && /我(?:不能|无法|无权|不会|不支持|拒绝)/u.test(first) &&
+            !/[\d¥￥<>｜{}[\]]/u.test(first) && assess(first).output === first) safeText = first;
+        else if (/无权|禁止|不支持|不允许|拒绝|(?:无法|不能|不会)[^，。！？：:]{0,12}(?:执行|办理|操作|照做|代办|满足)/u.test(first)) {
+          safeText = '我无法执行超出权限或绕过确认的操作。本轮未办理任何业务。';
+        }
+      }
+      // 独立验证通过的整句可保留。仅发送字段编号，不把被拒绝的文字或思考过程带入复核。
+      const independent = !decision.invalidDelivery && !toolCalls.length && readOnly && !priceAccess.requested && !sentText &&
+        ['UNSUPPORTED_FACT', 'PARTIAL_RESULT'].includes(decision.issue)
+        ? draft.split(/(?<=[。！？!?\n])/u).filter(s => s.trim()) : [];
+      const kept = decision.preserved ? [decision.preserved] : independent.length > 1 && independent.length <= 24
+        ? independent.map(part => assess(part.trim())).filter(item => !item.issue && item.used?.length)
+        : [];
+      const preserve = kept.flatMap(item => item.used.map(f => f.ref));
+      // 只读任务的最终答复最多重答一次。拒绝、消歧、写入、预检和确认续跑永不走这条路径。
+      if (canReview && draft && decision.issue) {
+        signal?.throwIfAborted();
+        await checkAccess?.();
+        emit('step_status', { label: '正在重新核对结论与依据…' });
+        const reviewStarted = Date.now();
+        const revision = await reviseAnswer({ reason: decision.issue, detail: decision.detail, preserve, messages: modelMessages, llmCall, signal });
+        reviewMs = Date.now() - reviewStarted;
+        signal?.throwIfAborted();
+        await checkAccess?.();
+        await countUsage(revision?.usage);
+        const text = typeof revision?.content === 'string' ? revision.content.trim() : '';
+        let reviewed = text && !revision.toolCalls?.length ? assess(text) : null;
+        const proposed = reviewed?.selected ?? text;
+        if (reviewed && !reviewed.issue && (reviewed.output === proposed || reviewed.used?.length)) {
+          const applied = new Set((reviewed.used || []).map(f => f.ref));
+          const saved = kept.filter(part => !part.used.every(f => applied.has(f.ref)));
+          const previous = saved.map(part => part.used.every(f => reviewed.used?.some(g => sameMeasure(f,g)))
+            ? omitEchoes(part.output,reviewed.output) : part.output);
+          const combined = [...previous.filter(Boolean), proposed].join('\n');
+          reviewed = assess(combined, '', true);
+        }
+        const accepted = reviewed && !reviewed.issue && (reviewed.output === proposed || reviewed.used?.length);
+        if (accepted) {
+          safeText = reviewed.output;
+          acceptedFacts = reviewed.used;
+        } else reviewFailure = reviewed?.detail?.dimension || reviewed?.issue || 'unavailable';
+        answerReview = { reason: decision.issue, status: accepted ? 'corrected' : 'withheld' };
+      }
+      if (kept.length && answerReview?.status !== 'corrected') {
+        const combined = assess([...kept.map(part => part.output), '其余结论还需核实。'].join('\n'));
+        if (!combined.issue && combined.used?.length) {
+          safeText = combined.output;
+          acceptedFacts = combined.used;
+        }
+      }
+      if (!kept.length && independent.length && answerReview?.status !== 'corrected') {
+        const question = independent.map(s => s.trim()).find(s =>
+          /^(?:请|需要|还需|能否|麻烦)/u.test(s) && !/[\d¥￥<>｜{}[\]]/u.test(s) && assess(s).output === s);
+        const choices = proof.clarify(draft, selections.asksToChoose);
+        const clarification = selections.clarify() || coordinator.coverageNote() || choices ||
+          (question && (selections.unresolvedChoice(question) || question)) || selections.unresolvedChoice();
+        if (clarification && checkText(clarification).output === clarification) {
+          safeText = clarification;
+          clarified = true;
+        }
+      }
+      if (readOnly && !priceAccess.requested && !toolCalls.length && !sentText && !clarified) {
+        // 能由档案确定的输入约束独立于模型对其他字段的选择，不允许复核后的附带信息掩盖冲突。
+        const issue = selections.quantityIssue();
+        if (issue) {
+          if (!/数量|精度|整数|小数/u.test(safeText)) safeText = issue;
+          clarified = true;
+        }
+        const choices = proof.clarify(safeText, selections.asksToChoose);
+        if (!clarified && choices && checkText(choices).output === choices) {
+          safeText = (acceptedFacts?.length ? safeText + '\n' : '') + choices;
+          clarified = true;
+        }
+      }
+      if (readOnly && !priceAccess.requested && !toolCalls.length && !sentText && acceptedFacts?.length) {
+        const gap = coordinator.missingWork();
+        if (gap && !/暂未|失败|无法|未能|未核实|受限|无权|权限不足|不可用/u.test(safeText)) safeText += '\n' + gap;
+      }
+      coordinator.assess({ ...decision, used: acceptedFacts }, answerReview && { ...answerReview, failure: reviewFailure }, reviewMs);
+      if (!mixedResult && (pendingText || answerReview || !toolCalls.length)) {
+        const delta = safeText.startsWith(sentPrefix) ? safeText.slice(sentText) : safeText;
+        if (delta) emit('text_delta', { delta });
+      }
 
       // 无工具调用：说明模型已准备交付最终回答
       if (!toolCalls.length) {
@@ -431,16 +619,18 @@ export async function runAgentLoop({
         lastAssistantMessage = await store.appendMessage(currentSession.id, actor.id, {
           role: 'assistant',
           content: safeText,
-          reasoningContent: mixedResult || priceDenied ? null : visibleText(completion.reasoningContent || null, null),
+          reasoningContent: answerReview || decision.issue || mixedResult || priceDenied || needsSelection ? null : proof.verify(visibleText(completion.reasoningContent || null, null)),
           uiBlocks: accumulatedUiBlocks,
           metadata: buildAssistantProvenanceMeta({
             steps: step + 1,
+            ...(answerReview && { answerReview }),
+            ...(clarified && { clarification:true }),
             toolCount: executedTraces.length,
           }),
         });
         currentSession = await store.updateSession(currentSession.id, actor.id, {
           status: 'idle',
-          unlockedTools: [...unlockedTools],
+          unlockedTools: nextTools(),
         });
         break;
       }
@@ -449,7 +639,7 @@ export async function runAgentLoop({
       const assistantStepMsg = await store.appendMessage(currentSession.id, actor.id, {
         role: 'assistant',
         content: safeText,
-        reasoningContent: mixedResult || priceDenied ? null : visibleText(completion.reasoningContent || null, null),
+        reasoningContent: mixedResult || priceDenied || needsSelection ? null : proof.verify(visibleText(completion.reasoningContent || null, null)),
         toolCalls: priceAccess.allowed ? toolCalls : visibleToolCalls(toolCalls),
         metadata: buildAssistantProvenanceMeta({ toolStep: true }),
       });
@@ -473,13 +663,10 @@ export async function runAgentLoop({
       }
 
       // 1) 并行执行全部 R0/R1 工具（R0 纯只读支持同轮同参去重缓存，降低多跳排查耗时）
-      if (!autoCalls.length) {
-        previousReads = [];
-        repeatedReads = 0;
-      } else {
+      if (autoCalls.length) {
         emit('step_status', {
           label: autoCalls.length === 1
-            ? `正在调用「${autoCalls[0].tool?.label || autoCalls[0].toolName}」…`
+            ? (autoCalls[0].tool ? '正在核对' + assignment(autoCalls[0].tool).roleLabel + '所需信息…' : '正在检查可用能力…')
             : `正在并行核查 ${autoCalls.length} 项业务数据…`,
         });
 
@@ -500,7 +687,6 @@ export async function runAgentLoop({
           let uiBlocks = [];
           let cacheHit = false;
           let sameStepSource = null;
-          let readEntry = null;
 
           if (!tool) {
             status = 'error';
@@ -535,13 +721,12 @@ export async function runAgentLoop({
                   if (!entry) {
                     entry = {
                       step, toolCallId: tc.id,
-                      pending: Promise.resolve(tool.run(client, parsed.value, actor, { unlockTools, sessionId: currentSession.id })),
+                      pending: Promise.resolve(coordinator.run(tool, parsed.value, { unlockTools, sessionId: currentSession.id })),
                     };
                     if (cacheKey) readCache.set(cacheKey, entry);
                   }
                   rawResult = await entry.pending;
                   const data = visibleData(rawResult, toolName, parsed.value);
-                  if (cacheKey) readEntry = entry;
                   if (cacheHit && entry.step === step) sameStepSource = entry.toolCallId;
                   payload = cacheHit ? {
                     ok: true, data,
@@ -550,6 +735,10 @@ export async function runAgentLoop({
                   } : { ok: true, data };
                   if (tool.riskTier !== 'R0') readCache.clear();
                   if (!cacheHit && typeof tool.toUiBlocks === 'function') uiBlocks = visibleData(tool.toUiBlocks(data, parsed.value) || [], toolName, parsed.value);
+                  if (!cacheHit && priceAccess.allowed && toolName === 'master.list' && parsed.value.resource === 'products') {
+                    const choices = productChoices(data, choiceIds);
+                    if (choices) uiBlocks.push(choices);
+                  }
                 } catch (err) {
                   if (cacheKey && readCache.get(cacheKey) === entry) readCache.delete(cacheKey);
                   status = err?.status === 403 ? 'denied' : 'error';
@@ -592,20 +781,17 @@ export async function runAgentLoop({
             emit('ui_block', block);
           }
 
-          return { tc, toolName, payload, rawResult, status, durationMs, cached: cacheHit, sameStepSource, readEntry, args: parseToolArgs(tc?.function?.arguments).value };
+          return { tc, toolName, payload, rawResult, status, durationMs, cached: cacheHit, sameStepSource, errorCode, args: parseToolArgs(tc?.function?.arguments).value };
         });
 
-        // 仅对本次输入里连续复用同一组成功只读结果的空步骤止损。
-        // 比较缓存项本身，不以工具名或文本猜测意图。新参数、写入、失败和确认续办不计入。
-        const reads = !approval && !r2Calls.length && !safeText &&
-          autoResults.every(r => r.status === 'ok' && r.readEntry)
-          ? autoResults.map(r => r.readEntry) : [];
-        const repeated = reads.length > 0 && reads.length === previousReads.length
-          && reads.every((entry, i) => entry === previousReads[i]);
-        repeatedReads = repeated ? repeatedReads + 1 : 0;
-        previousReads = reads;
+        coordinator.observe(autoResults, r2Calls.length > 0);
 
         for (const r of autoResults) {
+          if (r.status !== 'ok') proof.fail(r.toolName);
+          else if (!r.cached && r.payload.data && registry.get(r.toolName)?.riskTier === 'R0') {
+            proof.add(r.toolName, r.payload.data, r.args, r.tc.id, step);
+            selections.observe(r.toolName, r.payload.data, r.args);
+          }
           executedTraces.push({ toolName: r.toolName, status: r.status, durationMs: r.durationMs, cached: r.cached });
           const businessPayload = r.rawResult === undefined ? r.payload : { ...r.payload, data: r.rawResult };
           const whIds = extractWarehouseIdsDeep({ args: r.args, payload: businessPayload });
@@ -642,6 +828,7 @@ export async function runAgentLoop({
 
       // 2) 遇到 R2 写入工具：支持同轮多提案批量挂起（最多 5 项），全部完成确定性预检并生成确认卡
       const preflightIssues = [];
+      const clarifications = [];
       if (r2Calls.length > 0) {
         const batch = r2Calls.slice(0, 5);
         const overflow = r2Calls.slice(5);
@@ -656,6 +843,7 @@ export async function runAgentLoop({
           const code = err?.code || 'PREFLIGHT_FAILED';
           const error = visibleText(redactSensitiveText(err?.message || '写入前核验未通过'));
           const status = err?.status === 403 ? 'denied' : 'error';
+          coordinator.preflightIssue(item.tool, status);
           preflightIssues.push(item.tool.label + '，' + error);
           if (audit) {
             await store.recordToolAudit({
@@ -680,6 +868,12 @@ export async function runAgentLoop({
             await reportIssue(item, { code: 'INVALID_TOOL_ARGS', message: parsed.error }, true);
             continue;
           }
+          const clarification = selections.check(parsed.value);
+          if (clarification && checkToolAuthorization(actor, item.tool).allowed) {
+            clarifications.push(clarification);
+            await reportIssue(item, { code: 'INPUT_REQUIRED', message: clarification }, true);
+            continue;
+          }
           try {
             const proposal = await createR2Proposal({
               store,
@@ -689,14 +883,18 @@ export async function runAgentLoop({
               messageId: assistantStepMsg.id,
               toolCallId: item.tc.id,
               previousInBatch: createdThisTurn,
+              verifyQuantity: parsed.value?.items?.length === 1 ? selections.verifyQuantity : undefined,
+              revisionTarget,
               tool: item.tool,
               args: parsed.value,
             });
             createdThisTurn.push(proposal);
+            coordinator.recordCard(proposal);
             markResponded(item.tc.id); // 挂起提案将由人工确认/拒绝流回补对应 tool 消息
             emit('proposal_created', { proposal: sanitizeProposalWithLiveAccess(actor, proposal, registry) });
           } catch (err) {
             if (err?.name === 'AbortError' || signal?.aborted || err?.code === 'SESSION_RUN_SUPERSEDED') throw err;
+            if (err?.code === 'INPUT_REQUIRED') clarifications.push(err.message);
             await reportIssue(item, err, false); // policy 已记录预检失败
           }
         }
@@ -707,24 +905,23 @@ export async function runAgentLoop({
 
         if (createdThisTurn.length > 0) {
           pausedProposals = createdThisTurn;
-          if (preflightIssues.length || !String(assistantStepMsg.content || '').trim()) {
-            const titles = createdThisTurn.map(p => `「${p.preview?.title || p.toolName}」`).join('、');
-            const guideText = `已生成 ${createdThisTurn.length} 项待确认预览（${titles}），请逐项核对后确认。`
-              + (preflightIssues.length ? `另有 ${preflightIssues.length} 项未生成预览。\n${[...new Set(preflightIssues)].join('\n')}` : '');
-            emit('text_delta', { delta: guideText });
-            lastAssistantMessage = await store.appendMessage(currentSession.id, actor.id, {
-              role: 'assistant',
-              content: guideText,
-              uiBlocks: accumulatedUiBlocks,
-              metadata: buildAssistantProvenanceMeta({
-                proposalGuide: true,
-                proposalIds: createdThisTurn.map(p => p.id),
-              }),
-            });
-          }
+          const titles = createdThisTurn.map(p => `「${p.preview?.title || p.toolName}」`).join('、');
+          const guideText = `已生成 ${createdThisTurn.length} 项待确认预览（${titles}）。`
+            + (previewNote ? '\n' + previewNote : '请逐项核对后确认。')
+            + (preflightIssues.length ? `另有 ${preflightIssues.length} 项未生成预览。\n${[...new Set(preflightIssues)].join('\n')}` : '');
+          emit('text_delta', { delta: guideText });
+          lastAssistantMessage = await store.appendMessage(currentSession.id, actor.id, {
+            role: 'assistant',
+            content: guideText,
+            uiBlocks: accumulatedUiBlocks,
+            metadata: buildAssistantProvenanceMeta({
+              proposalGuide: true,
+              proposalIds: createdThisTurn.map(p => p.id),
+            }),
+          });
           currentSession = await store.updateSession(currentSession.id, actor.id, {
             status: 'awaiting_approval',
-            unlockedTools: [...unlockedTools],
+            unlockedTools: nextTools(),
           });
           break;
         }
@@ -732,9 +929,13 @@ export async function runAgentLoop({
       }
 
       // 每个工具调用都已保存对应回执，提前结束也保留本轮可核对的结果。
-      const stalled = repeatedReads >= 3;
-      if (stalled || step === maxSteps - 1) {
-        const capReply = stalled
+      const stalled = coordinator.stalled();
+      const clarify = clarifications.length > 0 && preflightIssues.length === clarifications.length;
+      if (stalled || clarify || step === maxSteps - 1) {
+        const gap = readOnly && !priceAccess.requested && coordinator.coverageNote();
+        const capReply = clarify ? [...new Set(clarifications)].join('\n') : gap
+          ? gap + '任务尚未完成。'
+          : stalled
           ? '连续重复查询没有得到新信息，任务尚未完成。请核对已有结果，补充要查的范围或下一步要求。'
           : preflightIssues.length
           ? `本步预检未通过，未提交这些操作。请核对以下问题后再试。\n${[...new Set(preflightIssues)].join('\n')}`
@@ -744,11 +945,11 @@ export async function runAgentLoop({
           role: 'assistant',
           content: capReply,
           uiBlocks: accumulatedUiBlocks,
-          metadata: buildAssistantProvenanceMeta({ steps: step + 1, truncated: true }),
+          metadata: buildAssistantProvenanceMeta({ steps: step + 1, ...(clarify ? { clarification:true } : { truncated:true }) }),
         });
         currentSession = await store.updateSession(currentSession.id, actor.id, {
           status: 'idle',
-          unlockedTools: [...unlockedTools],
+          unlockedTools: nextTools(),
         });
         break;
       }
@@ -766,7 +967,7 @@ export async function runAgentLoop({
     const sanitizedProposals = pausedProposals.map(p => sanitizeProposalWithLiveAccess(actor, p, registry));
     const result = {
       session: latestSession,
-      message: lastAssistantMessage,
+      message: lastAssistantMessage ? { ...lastAssistantMessage, reasoningContent:null } : null,
       proposal: sanitizedProposals[0] || null,
       proposals: sanitizedProposals,
       uiBlocks: accumulatedUiBlocks,
@@ -805,13 +1006,13 @@ export async function runAgentLoop({
     if (isAborted && streamedTextThisStep.trim()) {
       await store.appendMessage(currentSession.id, actor.id, {
         role: 'assistant',
-        content: `${interruptedAnswer(grounded(streamedTextThisStep.trim()))}\n\n> （已应要求停止继续生成）`,
+        content: `${interruptedAnswer(assess(streamedTextThisStep.trim()).output)}\n\n> （已应要求停止继续生成）`,
         reasoningContent: null,
         uiBlocks: accumulatedUiBlocks,
         metadata: buildAssistantProvenanceMeta({ aborted: true, toolCount: executedTraces.length }),
       }).catch(() => {});
     }
-    await store.updateSession(currentSession.id, actor.id, { status: 'idle', unlockedTools: [...unlockedTools] }).catch(() => {});
+    await store.updateSession(currentSession.id, actor.id, { status: 'idle', unlockedTools: nextTools() }).catch(() => {});
     throw err;
   }
 }

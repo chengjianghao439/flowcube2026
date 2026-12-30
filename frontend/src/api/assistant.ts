@@ -352,6 +352,22 @@ async function streamAssistantEndpoint<T>(
 }
 
 // ─── 小满 2.0 会话、流式推理与提案接口 ───────────────────────────────────────
+export interface AssistantModels {
+  defaultId: string | null
+  items: { id: string; name: string; version: string }[]
+}
+export const listAssistantModelsApi = (signal?: AbortSignal) =>
+  assistantJson<AssistantModels>('GET', '/models', undefined, undefined, signal, 12000)
+
+export function assistantModelKey() {
+  const { baseURL, userId, companyId } = captureAssistantContext()
+  return userId ? 'flowcube.xiaoman.model.' + JSON.stringify([baseURL, companyId, userId]) : null
+}
+
+export function readAssistantModel(key = assistantModelKey()) {
+  try { return key ? localStorage.getItem(key) || '' : '' } catch { return '' }
+}
+
 export const getAssistantMeApi = (signal?: AbortSignal) =>
   assistantJson<AgentMeResponse>('GET', '/me', undefined, undefined, signal)
 
@@ -364,12 +380,21 @@ export const listAssistantSessionsApi = (params?: { keyword?: string; limit?: nu
 export const createAssistantSessionApi = (body?: { title?: string; activeContext?: Record<string, unknown> | null }) =>
   assistantJson<{ session: AgentSession }>('POST', '/sessions', body || {})
 
-export const getAssistantSessionDetailApi = (sessionId: string, signal?: AbortSignal) =>
-  assistantJson<{ session: AgentSession; messages: AgentMessage[]; proposals: AgentProposal[] }>(
+export type SessionPage = {
+  firstSeq: number
+  afterSeq: number
+  prefix: string
+  mode: 'append' | 'prepend' | 'replace'
+  hasEarlier: boolean
+}
+export const getAssistantSessionDetailApi = (sessionId: string, signal?: AbortSignal,
+  page?: SessionPage, earlier = false) =>
+  assistantJson<{ session: AgentSession; messages: AgentMessage[]; proposals: AgentProposal[]; page?: SessionPage }>(
     'GET',
     `/sessions/${encodeURIComponent(sessionId)}`,
     undefined,
-    undefined,
+    { tail: 80, ...(page && { prefix: page.prefix, afterSeq: page.afterSeq, firstSeq: page.firstSeq,
+      ...(earlier && { beforeSeq: page.firstSeq }) }) },
     signal,
   )
 
@@ -383,11 +408,13 @@ export function streamAgentTurn(
   params: {
     sessionId?: string | null
     message: string
+    revisionTarget?: { id: string; revision: number }
     activeContext?: Record<string, unknown> | null
   },
   callbacks: AgentStreamCallbacks = {},
   signal?: AbortSignal,
 ): Promise<AgentTurnResult> {
+  const modelId = readAssistantModel()
   const path = params.sessionId
     ? `/sessions/${encodeURIComponent(params.sessionId)}/turns/stream`
     : '/chat-stream'
@@ -396,6 +423,9 @@ export function streamAgentTurn(
     {
       ...(params.sessionId ? { sessionId: params.sessionId } : {}),
       message: params.message,
+      ...(modelId ? { modelId } : {}),
+      pendingMode: 'keep',
+      ...(params.revisionTarget ? { revisionTarget: params.revisionTarget } : {}),
       ...(params.activeContext ? { activeContext: params.activeContext } : {}),
     },
     callbacks,
@@ -450,7 +480,7 @@ export const listAssistantAuditLogsApi = (params?: {
 
 export function streamRejectProposal(
   proposalId: string,
-  body: { reason?: string; resume?: boolean } = {},
+  body: { reason?: string; resume?: boolean; revision?: number } = {},
   callbacks: AgentStreamCallbacks = {},
   signal?: AbortSignal,
 ): Promise<ProposalActionResult> {
@@ -485,6 +515,7 @@ export async function downloadProposalDraft(
   proposalId: string,
   format: 'xlsx' | 'pdf',
   signal?: AbortSignal,
+  revision?: number,
 ): Promise<{ blob: Blob; filename: string }> {
   const baseURL = getApiClientBaseURL()
   const generation = useAuthStore.getState().sessionGeneration
@@ -492,7 +523,7 @@ export async function downloadProposalDraft(
     const response = await client.request<Blob>({
       url: `/assistant/proposals/${encodeURIComponent(proposalId)}/export`,
       method: 'GET',
-      params: { format },
+      params: { format, revision },
       responseType: 'blob',
       baseURL,
       signal,
@@ -667,6 +698,7 @@ export interface OrderHabitCheckItemInput {
 }
 
 export interface OrderHabitCheckResult {
+  inspectionStatus?: 'limited' | 'checked'
   orderType: 'sale' | 'purchase'
   partyId: number | null
   partyName: string

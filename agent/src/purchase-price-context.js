@@ -1,5 +1,6 @@
 import { canViewPurchasePrice, createPriceEvidence, deniedPriceAnswer, explicitlyAsksPurchasePrice, hasPriceFigure,
   protectPriceText, withoutPurchasePrices } from './purchase-price.js';
+import { safeName } from './presentation.js';
 import { restoreToolName } from './tools/registry.js';
 
 const hidden = '（进价已隐藏，需要核对时请重新询问。）';
@@ -65,6 +66,10 @@ export function priceSafeTurn({ actor, turn, modelInputId, callByToolMessage }) 
     const omit = sensitive && msg.metadata?.priceAccess !== 'denied' && !msg.redacted;
     if (msg.role === 'tool') {
       // 同轮计算器等关联工具也可能直接返回无标签的数值。
+      if (omit && modelInputId !== undefined && msg.toolName === 'master.list') {
+        const ref = objectReference(msg);
+        if (ref) return { ...msg, content: JSON.stringify({ ok: true, reference: ref, note: '仅保留对象，请重新查询最新事实。' }) };
+      }
       if (omit) return { ...msg, content: JSON.stringify({ ok: false, code: 'PURCHASE_PRICE_HIDDEN', error: hidden }) };
       const call = callByToolMessage.get(msg);
       return { ...msg, content: projectJson(msg.content, msg.toolName || call?.toolName, call?.argsObj, prices) };
@@ -80,6 +85,7 @@ export function priceSafeTurn({ actor, turn, modelInputId, callByToolMessage }) 
         ? msg.toolCalls.map(tc => tc.function ? { ...tc, function: { ...tc.function, arguments: '{}' } } : tc)
         : visibleToolCalls(msg.toolCalls),
       uiBlocks: omit ? [] : withoutPurchasePrices(msg.uiBlocks),
+      ...(omit && msg.metadata?.taskState && { metadata: { ...msg.metadata, taskState: undefined } }),
     };
   });
 }
@@ -104,10 +110,64 @@ export function priceSafeProposal(actor, card) {
     preview.table.rows = preview.table.rows.map(row =>
       Object.fromEntries(Object.entries(row).filter(([key]) => purchaseDetails.has(key))));
   }
+  // 只从原始预览识别固定来源，禁止把自由文本或金额带入折叠卡。
+  if (preview.table && card.preview?.table?.rows?.some(r => r.priceSource)) {
+    preview.table.columns.push({ key: 'priceSource', label: '价格来源' });
+    preview.table.rows.forEach((row, i) => {
+      const source = card.preview.table.rows[i];
+      row.priceSource = ['商品默认进价', '供应商历史基本价', '指定采购价'].includes(source.priceSource)
+        && Number(source.unitPrice) > 0 ? source.priceSource : '待核价';
+    });
+  }
   // 旧版提醒会把偏差比例和历史均价直接写入文字。
   if (preview.alerts) preview.alerts = preview.alerts.map(alert =>
     /单价较历史|单价.*%|[¥￥]|历史均价|上次采购价/u.test(alert.title + alert.detail)
       ? { ...alert, title: '请核对采购单价', detail: '请在确认前查看进价和计价单位。' }
       : alert);
   return visible;
+}
+
+// 只从已经过当前账号与仓域投影的成功工具消息恢复业务标识，不从自由文本猜测。
+export function objectReference(message) {
+  if (message.redacted || message.role !== 'tool') return null;
+  try {
+    const payload = JSON.parse(message.content);
+    if (!payload?.ok) return null;
+    const data = payload.reference && message.toolName === 'master.list'
+      ? { resource: 'products', data: [{ ...payload.reference, id: payload.reference.productId }] }
+      : payload.data;
+    const text = value => protectPriceText(safeName(value).slice(0, 60), '');
+    if (message.toolName === 'master.list' && data?.resource === 'products') {
+      const rows = Array.isArray(data.data) ? data.data : data.data?.list;
+      if (payload.truncated || data.priceSelectionRequired || data.truncated || data._list_truncated ||
+          data.data?.hasMore || data.data?.truncated || Number(data.data?.pagination?.total ?? data.data?.total ?? 1) !== 1 ||
+          Number(data.data?.pagination?.page ?? 1) !== 1 || rows?.length !== 1 || !Number.isSafeInteger(rows[0].id)) return null;
+      const p = rows[0];
+      return { productId: p.id, code: text(p.code), name: text(p.name), unit: text(p.unit), spec: text(p.spec) };
+    }
+    if (message.toolName === 'inventory.inspect' && Number.isSafeInteger(data?.productId)) {
+      return { productId: data.productId, warehouseId: data.warehouseId, unit: text(data.unit) };
+    }
+    if (message.toolName === 'erp.get_document' && data?.detail?.orderNo) {
+      return { orderNo: text(data.detail.orderNo), docType: text(data.docType) };
+    }
+  } catch { /* 不可解析的旧回执不用于续聊 */ }
+  return null;
+}
+
+// 供应商可在新一轮切断旧工具链。只保留紧邻上轮经权限投影的唯一商品标识，
+// 与页面定位一起作为不可信材料。名称、编号均不能提供新的授权或充当新价格。
+export function lastObjectReference(messages) {
+  const end = messages.findLastIndex(m => m.role === 'user');
+  if (end <= 0) return;
+  const prior = messages.slice(0,end);
+  const refs = new Map();
+  for (const msg of prior.slice(prior.findLastIndex(m => m.role === 'user') + 1)) {
+    if (msg.role !== 'tool' || msg.toolName !== 'master.list' || msg.redacted) continue;
+    const ref = objectReference(msg);
+    if (!ref?.productId) continue;
+    const { productId, code, name } = ref;
+    refs.set(productId, { productId, code, name });
+  }
+  if (refs.size === 1) return refs.values().next().value;
 }

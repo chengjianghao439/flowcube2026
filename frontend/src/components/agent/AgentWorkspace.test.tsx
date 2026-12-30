@@ -152,7 +152,7 @@ describe('AgentWorkspace v2', () => {
       await Promise.resolve()
     })
 
-    expect(container.textContent).toContain('直接告诉我你想达成的业务目标')
+    expect(container.textContent).toContain('今天先处理什么？')
     const permBtn = Array.from(container.querySelectorAll('button')).find(b => b.textContent?.includes('我的权限'))
     expect(permBtn).toBeTruthy()
     await act(async () => {
@@ -426,6 +426,8 @@ describe('AgentWorkspace v2', () => {
     expect(container.textContent).toContain('早期待核对的单据')
     expect((container.textContent?.match(/旧要求-/g) || []).length).toBeLessThan(100)
     expect(container.textContent).toContain('相同')
+    expect(button('分别确认').disabled).toBe(true)
+    await act(async () => { container.querySelector<HTMLInputElement>('input[type="checkbox"]')!.click() })
     await act(async () => { button('分别确认').click() })
     expect(mockApi.streamBatchApproveProposals.mock.calls[0][0]).toEqual([
       { proposalId: 'a', revision: 1 }, { proposalId: 'b', revision: 1, acknowledgeRepeat: true },

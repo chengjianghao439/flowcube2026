@@ -94,7 +94,8 @@ test('查看进价需同时具备原操作、成本与仓库权限，不允许�
   await assert.rejects(s.review({ refreshActor: async () => creator }), { status: 403 });
   await assert.rejects(s.review({ query: {} }), { status: 400 });
   await assert.rejects(s.review({ query: { revision: String(s.proposal.revision + 1) } }), { status: 409 });
-  const exported = await s.request('export-data');
+  await assert.rejects(s.request('export-data'), { status: 409 });
+  const exported = await s.request('export-data', { query: { revision: String(s.proposal.revision) } });
   assert.match(JSON.stringify(exported), /31\.4276/);
 });
 

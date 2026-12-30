@@ -631,10 +631,11 @@ export async function sanitizeSessionForLiveAccessAsync({
   toolRegistry,
   client = null,
   modelInputId,
+  resolveActor,
 }) {
   const liveRecheckVerdicts = await recheckLegacySearchMessages({ actor, messages, client });
   return sanitizeSessionForLiveAccess({
-    actor,
+    actor: resolveActor ? await resolveActor() : actor,
     session,
     messages,
     proposals,

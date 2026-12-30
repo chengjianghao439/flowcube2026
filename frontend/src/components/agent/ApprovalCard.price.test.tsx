@@ -44,9 +44,11 @@ describe('小满采购确认卡的进价展示', () => {
   it.each([false, true])('仅在员工点击后加载，不写回对话卡。隐藏后重新查看要再次鉴权，紧凑显示 %s', async compact => {
     render(card, compact)
     expect(review).not.toHaveBeenCalled()
+    expect(button('导出含进价 Excel')).toBeUndefined()
     expect(node.textContent).not.toContain('62.86')
     await click('查看进价')
     expect(review).toHaveBeenCalledWith(card.id, 3, expect.any(AbortSignal))
+    expect(button('导出含进价 Excel')).toBeDefined()
     expect(node.textContent).toContain('62.86')
     expect(JSON.stringify(card)).not.toContain('62.86')
     expect(button('隐藏进价')?.getAttribute('aria-expanded')).toBe('true')

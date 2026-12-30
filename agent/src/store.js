@@ -176,7 +176,7 @@ export function createMemorySessionStore() {
 
     async getLatestUserMessage(sessionId, userId) {
       const row = messages.get(sessionId)?.findLast(m => m.userId === Number(userId) && m.role === 'user');
-      return row ? { id: row.id, content: row.content } : null;
+      return row ? { id:row.id, content:row.content, ...(row.metadata?.modelId ? { metadata:{ modelId:row.metadata.modelId } } : {}) } : null;
     },
 
     async createProposal(data) {

@@ -1,3 +1,4 @@
+const { isDeepStrictEqual } = require('node:util')
 const service = require('./assistant.service')
 const { successResponse } = require('../../utils/response')
 const AppError = require('../../utils/AppError')
@@ -166,16 +167,21 @@ function createAssistantController(activeService = service, {
       if (!['xlsx', 'pdf'].includes(format)) {
         throw new AppError('导出格式仅支持 xlsx 或 pdf', 400, 'INVALID_EXPORT_FORMAT')
       }
-      const model = await activeService.dispatch(req, {
+      const readDraft = () => activeService.dispatch(req, {
         method: 'GET',
         pathname: `/proposals/${encodeURIComponent(req.params.id)}/export-data`,
       })
+      const model = await readDraft()
       const template = await loadTemplate(model.orderType, req.query.templateId)
       const filename = buildExportFilename(model, template)
       const encodedName = encodeURIComponent(filename)
       const buffer = format === 'pdf'
         ? await buildDraftPdfBuffer(model, template, loadLogo, loadCompany)
         : await buildDraftXlsxBuffer(model, template, loadLogo, loadCompany)
+      // 模板、图片和文件渲染可能耗时，发送任何响应头之前再次按当前权限读取相同版本。
+      if (!isDeepStrictEqual(model, await readDraft())) {
+        throw new AppError('草稿或办理结果已变化，请刷新后重新导出。', 409, 'PREVIEW_REVISION_CONFLICT')
+      }
       res.setHeader('Cache-Control', 'no-store')
       res.setHeader('Content-Type', format === 'pdf'
         ? 'application/pdf'
@@ -302,7 +308,15 @@ function createAssistantController(activeService = service, {
   }
 
   return {
+    async stockFacts(req, res, next) {
+      try {
+        res.setHeader('Cache-Control', 'no-store')
+        const { readStockFacts } = require('./stock-facts')
+        return successResponse(res, await readStockFacts(req.query, actorFromReq(req)), '查询成功')
+      } catch (err) { return next(err) }
+    },
     health: handle('GET', '/health'),
+    models: handle('GET', '/models'),
     me: handle('GET', '/me'),
     capabilities: handle('GET', '/capabilities'),
     tools: handle('GET', '/tools'),

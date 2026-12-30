@@ -1,4 +1,5 @@
 import { Sun, Moon, Monitor, Sparkles, Laptop } from 'lucide-react'
+import AssistantModelSetting from './AssistantModelSetting'
 import PageHeader from '@/components/shared/PageHeader'
 import { Button } from '@/components/ui/button'
 import { Switch } from '@/components/ui/switch'
@@ -89,6 +90,7 @@ export default function SettingsPage() {
               <span className="sample-settings-count">本机偏好</span>
             </header>
             <div className="sample-settings-fields divide-y divide-border">
+              <AssistantModelSetting />
               <div className="sample-setting-row">
                 <div>
                   <p className="text-sm font-medium text-foreground">显示随行悬浮球</p>

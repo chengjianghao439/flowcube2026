@@ -40,6 +40,15 @@ test.each(['sale', 'purchase'] as const)('%s 数字相同只改单位也重新�
       await render({ ...box, kind: 'kit' })
       expect(api.mock.calls[2][0].items[0].kind).toBe('kit')
     }
+    expect(useXiaomanPetStore.getState().inspection?.status).toBe('checked')
+    expect(JSON.stringify(useXiaomanPetStore.getState().inspection?.lines)).not.toContain('unitPrice')
+    api.mockRejectedValueOnce(new Error('模拟超时'))
+    await render({ ...box, quantity: 3 })
+    expect(useXiaomanPetStore.getState().inspection?.status).toBe('failed')
+    await act(async () => useXiaomanPetStore.getState().inspection?.retry())
+    expect(useXiaomanPetStore.getState().inspection?.status).toBe('checking')
+    await act(async () => { await vi.advanceTimersByTimeAsync(460) })
+    expect(useXiaomanPetStore.getState().inspection?.status).toBe('checked')
   } finally {
     await act(async () => root.unmount())
     vi.useRealTimers()

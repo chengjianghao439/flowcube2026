@@ -1,11 +1,13 @@
 import { useEffect, useState, type ChangeEvent, type ClipboardEvent, type DragEvent, type RefObject } from 'react'
 import { ArrowUp, FileSpreadsheet, Loader2, Square, X } from 'lucide-react'
 
-export interface AttachedTableInfo {
+import type { formatImportedTableBlock } from './tableImport'
+
+export type AttachedTableInfo = ReturnType<typeof formatImportedTableBlock> & {
   name: string
-  rowCount: number
-  colCount: number
-  truncated: boolean
+  sheets?: string[]
+  sheetIndex?: number
+  chooseSheet?: (index: number) => void
 }
 
 interface AgentComposerProps {
@@ -54,7 +56,7 @@ export default function AgentComposer({
     }
   }, [input, inputRef])
 
-  const canSend = Boolean(input.trim() || attachedTable) && !importingTable
+  const canSend = Boolean(input.trim() || attachedTable) && !importingTable && !attachedTable?.issues.length
 
   const handleDragOver = (e: DragEvent<HTMLDivElement>) => {
     if (!onFileDrop || streaming || importingTable) return
@@ -99,12 +101,12 @@ export default function AgentComposer({
         >
           {attachedTable && (
             <div className="px-3.5 pt-3 pb-0.5">
-              <div className="inline-flex items-center gap-2 rounded-xl border border-primary/20 bg-primary/[0.06] dark:bg-primary/15 px-2.5 py-1.5 text-xs text-accent-foreground">
+              <div className="inline-flex flex-wrap items-center gap-2 rounded-lg border border-primary/20 bg-primary/[0.06] dark:bg-primary/15 px-2.5 py-1.5 text-xs text-accent-foreground">
                 <FileSpreadsheet className="w-3.5 h-3.5 text-primary shrink-0" aria-hidden="true" />
                 <span className="font-medium break-words max-w-[220px]">{attachedTable.name}</span>
                 <span className="text-muted-foreground tabular-nums">
-                  {attachedTable.rowCount} 行 × {attachedTable.colCount} 列
-                  {attachedTable.truncated ? '（已按长度截取）' : ''}
+                  原表 {attachedTable.rowCount} 行 × {attachedTable.sourceCols} 列 · 已读 {attachedTable.readRows} 行 × {attachedTable.colCount} 列
+                  {attachedTable.truncated ? '（有截断）' : ''}
                 </span>
                 <button
                   type="button"
@@ -115,6 +117,20 @@ export default function AgentComposer({
                 >
                   <X className="w-3.5 h-3.5" aria-hidden="true" />
                 </button>
+              </div>
+              <div className="mt-2 max-h-40 overflow-auto space-y-1 text-xs leading-5 text-muted-foreground">
+                {attachedTable.sheets && attachedTable.sheets.length > 1 && <label>工作表
+                  <select className="ml-2 rounded-md border bg-card" value={attachedTable.sheetIndex} disabled={importingTable}
+                    onChange={e => attachedTable.chooseSheet?.(Number(e.target.value))}>
+                    {attachedTable.sheets.map((s,i) => <option key={i} value={i}>{s}</option>)}
+                  </select></label>}
+                <p>{attachedTable.mapping}{attachedTable.pendingRows > 0 && ' · 另有 ' + attachedTable.pendingRows + ' 行未读'}</p>
+                {attachedTable.issues.length > 0 && <p role="alert" className="font-medium text-warning-ink">
+                  仅可预览，请修正后导入 · {attachedTable.issues.join('，')}
+                </p>}
+                <details><summary className="cursor-pointer text-foreground">核对 {attachedTable.preview.length} 行明细 {attachedTable.total && ' · 所读合计 ' + attachedTable.total}</summary>
+                  {attachedTable.preview.map(row => <div key={row[0]}>第 {row[0]} 行 · {row.slice(1).join(' · ')}</div>)}
+                </details>
               </div>
             </div>
           )}
@@ -135,7 +151,7 @@ export default function AgentComposer({
                 onInputChange(lastUserPrompt)
               }
             }}
-            placeholder="描述你的业务目标，或直接粘贴 Excel 报价单让小满查库存、建草稿…"
+            placeholder="输入问题，或粘贴表格核对明细"
             className="fc-composite-input block w-full resize-none border-0 bg-transparent px-4 pt-3.5 pb-1.5 text-sm leading-relaxed text-foreground placeholder:text-muted-foreground/85 focus:outline-none min-h-[44px] max-h-44 overflow-y-auto"
           />
 

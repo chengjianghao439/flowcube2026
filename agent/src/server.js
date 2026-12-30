@@ -40,7 +40,10 @@ const server = createServer(async (req, res) => {
     const actor = await resolveStandaloneActor(client);
     const body = ['POST', 'PUT', 'PATCH'].includes(req.method) ? await readJsonBody(req) : {};
     const query = Object.fromEntries(url.searchParams.entries());
-    const data = await runtime.dispatch({ method: req.method, pathname: url.pathname, query, body, actor, client, refreshActor: () => resolveStandaloneActor(client) });
+    const refreshActor = () => resolveStandaloneActor(client);
+    const data = await runtime.dispatch({
+      method: req.method, pathname: url.pathname, query, body, actor, client, refreshActor, refreshReadActor: refreshActor,
+    });
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
     res.end(JSON.stringify({ success: true, data }));
   } catch (err) {
