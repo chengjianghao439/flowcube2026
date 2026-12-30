@@ -1,6 +1,7 @@
 import type { AxiosRequestConfig } from 'axios'
 import type { ProcurementSupply } from './procurement-supply'
 import { payloadClient as apiClient } from './client'
+import { inventoryLogQuantity } from '@/lib/inventoryLogQuantity'
 import { withRequestKeyHeaders } from '@/lib/requestKey'
 import type { PaginatedData, QueryParams } from '@/types'
 import type { InventoryLog, StockChangeParams, InventoryOverviewParams, InventoryOverviewResult, InventoryContainer } from '@/types/inventory'
@@ -47,8 +48,10 @@ export interface ContainerLogItem {
 /** 单容器流水（库存条码/散件盒通用），个体条码的追溯时间线 */
 export const getContainerLogsApi = async (containerId: number) => {
   const logs = await apiClient.get<ContainerLogItem[]>(`/inventory/containers/${containerId}/logs`)
-  // 出库日志可以存正数量，按变动方向展示；调整日志的原始符号有业务意义。
-  return logs.map(log => log.type === 2 && log.qty > 0 ? { ...log, qty: -log.qty } : log)
+  return logs.map(log => {
+    const qty = inventoryLogQuantity(log.type, log.qty)
+    return log.qty === qty ? log : { ...log, qty }
+  })
 }
 
 export const getContainerByBarcodeApi = async (barcode: string, config?: Parameters<typeof apiClient.get>[1]) =>

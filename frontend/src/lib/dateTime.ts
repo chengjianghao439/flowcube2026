@@ -43,7 +43,7 @@ function toDate(value: unknown): Date | null {
 }
 
 /** 北京时间字段（+8h 偏移 + UTC 字段法，不依赖宿主时区） */
-function beijingFields(date: Date): { y: number; mo: number; d: number; h: number; mi: number } {
+function beijingFields(date: Date): { y: number; mo: number; d: number; h: number; mi: number; s: number } {
   const shifted = new Date(date.getTime() + 8 * 3600 * 1000)
   return {
     y: shifted.getUTCFullYear(),
@@ -51,14 +51,15 @@ function beijingFields(date: Date): { y: number; mo: number; d: number; h: numbe
     d: shifted.getUTCDate(),
     h: shifted.getUTCHours(),
     mi: shifted.getUTCMinutes(),
+    s: shifted.getUTCSeconds(),
   }
 }
 
-export function formatDisplayDateTime(value: unknown, fallback = '—'): string {
+export function formatDisplayDateTime(value: unknown, fallback = '—', precision: 'minute' | 'second' = 'minute'): string {
   const date = toDate(value)
   if (!date) return fallback
   const f = beijingFields(date)
-  return `${f.y}-${pad(f.mo)}-${pad(f.d)} ${pad(f.h)}:${pad(f.mi)}`
+  return `${f.y}-${pad(f.mo)}-${pad(f.d)} ${pad(f.h)}:${pad(f.mi)}${precision === 'second' ? ':' + pad(f.s) : ''}`
 }
 
 export function formatDisplayDate(value: unknown, fallback = '—'): string {

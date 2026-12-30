@@ -147,3 +147,27 @@ test('FE03-10 refresh loading hides cached totals; recovered true empty is then 
   await act(async () => release(batch(requests.at(-1)!, 0)))
   await wait(() => expect(text()).toContain('暂无流水')); expect(text()).toContain('共 0 条')
 })
+
+test('出库方向与容器追溯一致，调整保留原符号，作业量及结余按原单位和北京时间展示', async () => {
+  const list = [
+    { ...row(1), type: 2, unit: '米', quantity: -0.25, beforeQty: 3.25, afterQty: 3, createdAt: '2026-10-13T16:01:57.000Z' },
+    { ...row(2), type: 2, unit: '米', quantity: 1, beforeQty: 4.25, afterQty: 3.25, createdAt: '2026-10-14 00:01:02' },
+    { ...row(3), type: 3, quantity: 1, beforeQty: 4, afterQty: 3 },
+    { ...row(4), type: 3, quantity: -0.5, unit: null, beforeQty: 4.5, afterQty: 4 },
+    { ...row(5), type: 2, quantity: 2, beforeQty: 1312, afterQty: 1312 },
+    { ...row(6), type: 1, quantity: 1200, beforeQty: 112, afterQty: 1312 },
+    { ...row(7), type: 2, quantity: 0, beforeQty: 112, afterQty: 112 },
+    { ...row(8), type: 8, typeName: '其他', quantity: 3, beforeQty: 112, afterQty: 112 },
+  ]
+  respond = () => new Response(JSON.stringify({ success: true, data: { list, pagination: { page: 1, pageSize: 200, total: list.length } } }),
+    { headers: { 'Content-Type': 'application/json' } })
+  await mount()
+  await wait(() => expect(text()).toContain('共 8 条'))
+  const cells = (column: string) => Array.from(host.querySelectorAll('tbody td[data-column-key="' + column + '"]'), td => td.textContent)
+  expect(cells('quantity')).toEqual(['-0.25 米', '-1 米', '1 个', '-0.5 单位待核', '-2 个', '1,200 个', '0 个', '3 个'])
+  expect(cells('createdAt').slice(0, 2)).toEqual(['2026-10-14 00:01:57', '2026-10-14 00:01:02'])
+  expect(cells('typeName')).toEqual(['出库', '出库', '调整', '调整', '出库', '入库', '出库', '其他'])
+  expect([cells('beforeQty')[4], cells('afterQty')[4]]).toEqual(['1,312', '1,312'])
+  const data = query.getQueryCache().find({ queryKey: ['inventory-logs'], exact: false })?.state.data
+  expect(data).toMatchObject({ list })
+})

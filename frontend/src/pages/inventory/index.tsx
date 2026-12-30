@@ -1,6 +1,7 @@
 import TableActionsMenu from '@/components/shared/TableActionsMenu'
 import { ResizableTable } from '@/components/shared/ResizableTable'
 import { TableScrollArea } from '@/components/shared/TableScrollArea'
+import { inventoryLogQuantity } from '@/lib/inventoryLogQuantity'
 import { qty as formatQty } from '@/lib/format'
 import { VirtualTableBody, VIRTUAL_TABLE_THRESHOLD } from '@/components/shared/VirtualTableBody'
 import { ContentTabs } from '@/components/shared/ContentTabs'
@@ -321,13 +322,17 @@ export default function InventoryPage() {
   }
 
   const logCols: TableColumn<InventoryLog>[] = [
-    { key: 'createdAt', title: '时间', width: 154, noWrap: true, render: v => <span className="tabular-nums">{formatDisplayDateTime(v)}</span> },
-    { key: 'typeName', title: '类型', width: 76, render: (_, r) => <SoftStatusLabel label={TYPE_NAMES[r.type]} tone={TYPE_TONE[r.type] ?? 'info'} /> },
+    { key: 'createdAt', title: '时间', width: 186, noWrap: true, render: v => <span className="tabular-nums">{formatDisplayDateTime(v, '—', 'second')}</span> },
+    { key: 'typeName', title: '类型', width: 76, render: (_, r) => <SoftStatusLabel label={TYPE_NAMES[r.type] ?? r.typeName ?? '其他'} tone={TYPE_TONE[r.type] ?? 'info'} /> },
     { ...productIdentityColumns({ compact: true })[0], width: 238 },
     { key: 'warehouseName', title: '仓库', width: 136 },
-    { key: 'quantity', title: '数量', width: 86, align: 'right', render: (_, r) => <span className="tabular-nums">{r.type === 2 ? `-${r.quantity}` : r.quantity}</span> },
-    { key: 'beforeQty', title: '变动前', width: 86, align: 'right', render: v => <span className="tabular-nums text-muted-foreground">{v as number}</span> },
-    { key: 'afterQty', title: '变动后', width: 86, align: 'right', render: v => <span className="tabular-nums">{v as number}</span> },
+    { key: 'quantity', title: '作业数量', width: 126, align: 'right', render: (_, r) => (
+      <span className="font-medium tabular-nums">
+        {formatQty(inventoryLogQuantity(r.type, r.quantity))} {r.unit?.trim() || <span className="text-xs text-warning-ink">单位待核</span>}
+      </span>
+    ) },
+    { key: 'beforeQty', title: '变动前', width: 90, align: 'right', render: (_, r) => <span className="tabular-nums text-muted-foreground">{formatQty(r.beforeQty)}</span> },
+    { key: 'afterQty', title: '变动后', width: 90, align: 'right', render: (_, r) => <span className="tabular-nums">{formatQty(r.afterQty)}</span> },
     { key: 'supplierName', title: '供应商', width: 112, render: v => (v as string) || '—' },
     { key: 'operatorName', title: '操作人', width: 112, minWidth: 112 },
     { key: 'remark', title: '备注', width: 132, expandableText: true, render: v => (v as string) || '—' },
@@ -409,7 +414,8 @@ export default function InventoryPage() {
   return (
     <div className="desktop-inventory-page space-y-4">
       <PageHeader title="库存管理"
-        description="查看库存总览与出入库流水。"  actions={<>
+        description={tab === 'logs' ? '出库显示负数，调整保留原符号。库存变化请对照变动前后的数量。' : '查看库存总览与出入库流水。'}
+        actions={<>
         <div role="group" aria-label="查看与查询库存" className="flex flex-wrap items-center gap-2">
           <Button variant="outline" onClick={() => downloadExport(
             tab === 'logs' ? '/export/inventory-logs' : '/export/stock',
