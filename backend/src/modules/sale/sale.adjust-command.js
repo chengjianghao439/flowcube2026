@@ -157,23 +157,25 @@ async function adjustReservedWithinTransaction(conn, {
   assertDiscountWithinTotal(orderRow.discount_amount, total)
   await assertCreditForAdjustedOrder(conn, { orderRow, newTotal: total, operator })
 
+  // 输入已按商品精度校验，数据库列为两位小数。每步累计与相减均恢复到百分位，
+  // 避免 1.01 - 1 等合法差值携带浮点尾数进入预占引擎。
   const oldReservedByKey = new Map()
   for (const r of oldItemRows) {
     const key = `${Number(r.product_id)}:${r.warehouse_id != null ? Number(r.warehouse_id) : Number(orderRow.warehouse_id)}`
-    oldReservedByKey.set(key, (oldReservedByKey.get(key) || 0) + (Number(r.reserved_qty) || 0))
+    oldReservedByKey.set(key, round2((oldReservedByKey.get(key) || 0) + (Number(r.reserved_qty) || 0)))
   }
   const newQtyByKey = new Map()
   for (const item of folded) {
     const whId = resolveLineWhId(item)
     const key = `${Number(item.productId)}:${whId}`
-    newQtyByKey.set(key, (newQtyByKey.get(key) || 0) + Number(item.quantity))
+    newQtyByKey.set(key, round2((newQtyByKey.get(key) || 0) + Number(item.quantity)))
   }
 
   const releaseDeltas = []
   for (const [key, oldReserved] of oldReservedByKey) {
     const newQty = newQtyByKey.get(key) || 0
     const keep = Math.min(oldReserved, newQty)
-    const release = Math.max(0, oldReserved - keep)
+    const release = Math.max(0, round2(oldReserved - keep))
     if (release > 0) releaseDeltas.push({ key, productId: Number(key.split(':')[0]), warehouseId: Number(key.split(':')[1]), release })
   }
   releaseDeltas.sort((a, b) => a.productId - b.productId || a.warehouseId - b.warehouseId)
@@ -823,7 +825,7 @@ async function executeAdjustmentWithConn(conn, id, input, helpers, { ownsTransac
   const oldQtyByProduct = new Map()
   for (const r of oldItemRows) {
     const pid = Number(r.product_id)
-    oldQtyByProduct.set(pid, (oldQtyByProduct.get(pid) || 0) + Number(r.quantity))
+    oldQtyByProduct.set(pid, round2((oldQtyByProduct.get(pid) || 0) + Number(r.quantity)))
   }
   const executionWarehouseId = Number(oldItemRows.find(r => r.warehouse_id != null)?.warehouse_id ?? orderRow.warehouse_id)
   if (commercial && folded.some(item => Number(item.warehouseId) !== executionWarehouseId)) throw new AppError('执行期改单须保持原发货仓库', 400, 'SALE_ADJUSTMENT_WAREHOUSE_READ_ONLY')
@@ -831,7 +833,7 @@ async function executeAdjustmentWithConn(conn, id, input, helpers, { ownsTransac
   const productMeta = new Map()
   for (const item of folded) {
     const pid = Number(item.productId)
-    newQtyByProduct.set(pid, (newQtyByProduct.get(pid) || 0) + Number(item.quantity))
+    newQtyByProduct.set(pid, round2((newQtyByProduct.get(pid) || 0) + Number(item.quantity)))
     if (!productMeta.has(pid)) {
       productMeta.set(pid, {
         productCode: item.productCode, productName: item.productName, unit: item.unit,

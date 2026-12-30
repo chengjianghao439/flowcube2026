@@ -67,7 +67,7 @@ async function applyProductDeltaWithinTransaction(conn, {
   articleNumber = null, spec = null, color = null,
   oldRequiredQty, newRequiredQty,
 }) {
-  const delta = Number(newRequiredQty) - Number(oldRequiredQty)
+  const delta = roundQty(Number(newRequiredQty) - Number(oldRequiredQty))
   if (Math.abs(delta) < QTY_EPS) return null
 
   const [[existingItem]] = await conn.query(
@@ -113,7 +113,7 @@ async function applyProductDeltaWithinTransaction(conn, {
   const checkedQtyBefore = Number(existingItem.checked_qty)
 
   // 第①层：未拣部分，直接下调，无需实物动作
-  const unpickedBuffer = Math.max(0, Number(existingItem.required_qty) - pickedQty)
+  const unpickedBuffer = Math.max(0, roundQty(Number(existingItem.required_qty) - pickedQty))
   const layer1 = Math.min(reduceQty, unpickedBuffer)
   reduceQty = roundQty(reduceQty - layer1)
   if (layer1 > QTY_EPS) {
@@ -144,7 +144,7 @@ async function applyProductDeltaWithinTransaction(conn, {
      WHERE p.warehouse_task_id=? AND pi.product_id=? AND p.status != 3`,
     [taskId, productId],
   )
-  const freePickedNotPacked = Math.max(0, pickedQty - Number(packedUnits))
+  const freePickedNotPacked = Math.max(0, roundQty(pickedQty - Number(packedUnits)))
 
   const packageVoids = []
   if (reduceQty > freePickedNotPacked + QTY_EPS) {
@@ -152,7 +152,7 @@ async function applyProductDeltaWithinTransaction(conn, {
     // assertTaskCheckScanClosure 等闭环校验），聚合器又 require 本文件——顶层互相 require
     // 会在其中一方尚未跑完时拿到不完整的 exports，故在函数体内延迟加载打破循环。
     const packagesSvc = require('../packages/packages.service')
-    let needFromPacked = reduceQty - freePickedNotPacked
+    let needFromPacked = roundQty(reduceQty - freePickedNotPacked)
     const [candidatePackages] = await conn.query(
       `SELECT p.id AS package_id, p.barcode,
               -- 必须 SUM：装箱行按来源取货标签分行后，同一箱同一商品可能有多行
@@ -182,7 +182,7 @@ async function applyProductDeltaWithinTransaction(conn, {
           productName: o.product_name, unit: o.unit, qty: Number(o.qty),
         })),
       })
-      needFromPacked -= Number(pkg.target_qty)
+      needFromPacked = roundQty(needFromPacked - Number(pkg.target_qty))
     }
     if (needFromPacked > QTY_EPS) {
       throw new AppError(`商品「${productName}」已打包包裹无法腾出足够调整余量，请先核对包裹状态`, 409, 'ADJUST_PACKED_SHORTFALL')

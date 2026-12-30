@@ -320,6 +320,48 @@ async function scenarioWaveFinishLockOrder(log, ctx, token) {
 }
 
 // ── 场景②：减量——仅命中未拣部分，无需物理确认，立即生效 ──
+async function scenarioDecimalAdjustment(log, ctx, token) {
+  log.section('小数商品改单同时核对销售、仓库任务、预占及金额')
+  for (const [stage, from, target] of [
+    ['占库', 1.01, 1], ['占库', 0.3, 0.1], ['执行', 1.01, 1], ['执行', 1, 1.01], ['执行', 0.3, 0.1],
+  ]) {
+    const code = randomRef('ADJ-Q')
+    const [created] = await ctx.pool.query(
+      "INSERT INTO product_items(code,name,unit,sale_price_a,cost_price,allow_decimal_qty) VALUES (?,'合成小数商品','米',10,1,1)", [code])
+    const product = { id: created.insertId, name: '合成小数商品', unit: '米', code }
+    await seedActiveContainer(ctx.pool, { product, warehouse: ctx.warehouse, qty: 3, locationId: ctx.location.id })
+    const sale = await createSaleOrder(ctx.http, token, { ...ctx, product, quantity: from })
+    if (!sale.ok) throw new Error('小数销售单创建失败 ' + sale.data.code)
+    const saleId = Number(sale.data.data.id)
+    let taskId = null
+    if (stage === '执行') taskId = await shipToTask(ctx.http, token, ctx.pool, saleId)
+    else {
+      const reserved = await ctx.http.post('/api/sale/' + saleId + '/reserve', { token })
+      if (!reserved.ok) throw new Error('小数预占失败 ' + reserved.data.code)
+    }
+    const label = stage + '期 ' + from + ' → ' + target
+    if (from === 1.01) {
+      const invalid = await requestAdjustment(ctx, token, saleId, itemsFrom(product, 1.001), { 'X-Request-Key': randomRef('Q-BAD') })
+      log.assert(label + ' 直接输入三位小数仍拒绝', invalid.status === 400, JSON.stringify(invalid.data))
+      const [[original]] = await ctx.pool.query('SELECT quantity,reserved_qty FROM sale_order_items WHERE order_id=?', [saleId])
+      log.assert(label + ' 非法小数未改变订单和预占', Number(original.quantity) === from && Number(original.reserved_qty) === from)
+    }
+    const result = await requestAdjustment(ctx, token, saleId, itemsFrom(product, target), { 'X-Request-Key': randomRef('Q') })
+    log.assert(label + ' 按百分位增减成功', result.ok && result.data.data?.pending === false, JSON.stringify(result.data))
+    const [row] = await dbQuery(ctx.pool, `SELECT si.quantity,si.reserved_qty,si.amount,so.total_amount,s.reserved,s.quantity on_hand,
+      (SELECT SUM(qty) FROM stock_reservations WHERE ref_type='sale_order' AND ref_id=so.id AND status=1) active_qty,
+      (SELECT SUM(required_qty) FROM warehouse_task_items WHERE task_id=? AND product_id=si.product_id) required_qty
+      FROM sale_orders so JOIN sale_order_items si ON si.order_id=so.id
+      JOIN inventory_stock s ON s.product_id=si.product_id AND s.warehouse_id=si.warehouse_id WHERE so.id=?`,
+    [taskId, saleId])
+    log.assert(label + ' 本单、在册、缓存及任务数量一致，实物不变', row && Number(row.on_hand) === 3 &&
+      [row.quantity, row.reserved_qty, row.reserved, row.active_qty].every(v => Number(v) === target) &&
+      (taskId == null ? row.required_qty == null : Number(row.required_qty) === target), JSON.stringify(row))
+    log.assert(label + ' 订单金额和行金额按分一致', row && [row.amount, row.total_amount].every(v =>
+      Math.round(Number(v) * 100) === Math.round(target * 100) * 10), JSON.stringify(row))
+  }
+}
+
 async function scenarioDecreaseImmediate(log, ctx, token) {
   log.section('Scenario: 改单减量 — 仅命中未拣部分，立即生效')
   await seedActiveContainer(ctx.pool, { product: ctx.product, warehouse: ctx.warehouse, qty: 3, locationId: ctx.location.id })
@@ -1240,6 +1282,7 @@ async function main() {
     for (const mode of ['另有未派预占', '另有活动任务', '两批均待归还']) {
       await scenarioSharedReservation(log, ctx, token, mode)
     }
+    await scenarioDecimalAdjustment(log, ctx, token)
   } catch (error) {
     log.assert('销售改单烟雾测试无未捕获异常', false, error?.stack || error?.message || String(error))
   } finally {
