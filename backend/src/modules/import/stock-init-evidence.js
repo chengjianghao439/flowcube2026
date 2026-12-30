@@ -97,16 +97,16 @@ function pendingChanged() {
 
 // 调用前持批次锁和相应明细、扫描锁。落账另先持有全部库存维度锁。
 // 同批多箱按容器号一次锁读，只允许同仓、同来源、未被作业占用的待上架期初箱。
-async function lockInitLabels(conn, batch, labels, execute = false) {
+async function lockInitLabels(conn, batch, labels, { execute = false, discard = new Set() } = {}) {
   if (!labels.length) return
   const byId = new Map(labels.map(label => [Number(label.container_id), label]))
   if (byId.size !== labels.length) throw pendingChanged()
-  const lock = execute ? 'FOR UPDATE OF c FOR SHARE OF loc' : 'FOR SHARE OF c, loc'
+  const lock = execute || discard.size ? 'FOR UPDATE OF c FOR SHARE OF loc' : 'FOR SHARE OF c, loc'
   const [rows] = await conn.query(
     `SELECT c.id, c.product_id, c.barcode, c.initial_qty, c.remaining_qty, c.location_id,
             loc.code AS location_code
        FROM inventory_containers c
-       JOIN warehouse_locations loc ON loc.id=c.location_id AND loc.warehouse_id=c.warehouse_id
+       LEFT JOIN warehouse_locations loc ON loc.id=c.location_id AND loc.warehouse_id=c.warehouse_id
          AND loc.status=1 AND loc.deleted_at IS NULL
       WHERE c.id IN (?) AND c.warehouse_id=? AND c.status=4 AND c.deleted_at IS NULL
         AND c.source_type='import' AND c.source_ref_type='stock_init' AND c.source_ref_id=?
@@ -118,11 +118,30 @@ async function lockInitLabels(conn, batch, labels, execute = false) {
   for (const box of rows) {
     const scan = byId.get(Number(box.id))
     if (!scan || Number(scan.product_id) !== Number(box.product_id) || scan.barcode !== box.barcode ||
-        Number(scan.location_id) !== Number(box.location_id) || scan.location_code !== box.location_code ||
+        // 原库位停用或改码不阻止撤掉未上架的旧标，但归属、原箱及其数量仍需完整一致。
+        Number(scan.location_id) !== Number(box.location_id) ||
+        (!discard.has(Number(box.id)) && (!box.location_code || scan.location_code !== box.location_code)) ||
         !(Number(scan.qty) > 0) || units(scan.qty) !== units(box.initial_qty) || units(scan.qty) !== units(box.remaining_qty)) {
       throw pendingChanged()
     }
   }
 }
 
-module.exports = { parseSnapshot, checkInitEvidence, lockInitLabels }
+// 两条作废路径共用相同来源核对。保留与移除同批锁定，不允许同一只箱同时出现在两组。
+async function updateInitLabels(conn, batch, kept, removed) {
+  const ids = removed.map(s => Number(s.container_id)).sort((a, b) => a - b)
+  await lockInitLabels(conn, batch, [...kept, ...removed], { discard: new Set(ids) })
+  for (let start = 0; start < ids.length; start += 500) {
+    const group = ids.slice(start, start + 500)
+    const [result] = await conn.query(
+      `UPDATE inventory_containers SET status=3
+        WHERE id IN (?) AND warehouse_id=? AND status=4 AND deleted_at IS NULL
+          AND source_type='import' AND source_ref_type='stock_init' AND source_ref_id=?
+          AND locked_by_task_id IS NULL AND transfer_order_id IS NULL`,
+      [group, batch.warehouse_id, batch.id],
+    )
+    if (result.affectedRows !== group.length) throw pendingChanged()
+  }
+}
+
+module.exports = { parseSnapshot, checkInitEvidence, lockInitLabels, updateInitLabels }

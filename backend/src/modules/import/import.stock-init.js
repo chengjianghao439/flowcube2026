@@ -1,7 +1,7 @@
 const { createHash } = require('node:crypto')
 const { pool } = require('../../config/db')
 const AppError = require('../../utils/AppError')
-const { parseSnapshot, checkInitEvidence, lockInitLabels } = require('./stock-init-evidence')
+const { parseSnapshot, checkInitEvidence, lockInitLabels, updateInitLabels } = require('./stock-init-evidence')
 const { assertQtyPrecision, assertQtyScale, hasTooManyDecimals } = require('../../utils/qtyPrecision')
 const { roundQty } = require('../../utils/unitConversion')
 const { scopeFilter, assertInScope } = require('../../utils/warehouseScope')
@@ -372,15 +372,13 @@ async function cancelInitBatch(id, scopeWarehouseIds = null) {
     assertInScope(scopeWarehouseIds, row.warehouse_id, '期初核实批次')
     if (![1, 2, 5, 6].includes(Number(row.status))) throw new AppError('已完成或已取消的期初批次不可取消', 409)
     const [newScans] = await conn.query(
-      `SELECT container_id FROM stock_init_scans WHERE batch_id = ? AND entry_type = 'new_container'`,
+      `SELECT s.*, i.product_id FROM stock_init_scans s
+         LEFT JOIN stock_init_items i ON i.id=s.item_id AND i.batch_id=s.batch_id
+        WHERE s.batch_id=? AND s.entry_type='new_container'
+        ORDER BY s.id FOR UPDATE OF s FOR SHARE OF i`,
       [id],
     )
-    if (newScans.length) {
-      await conn.query(
-        'UPDATE inventory_containers SET status = ? WHERE id IN (?) AND status = ?',
-        [CONTAINER_STATUS.VOID, newScans.map(s => Number(s.container_id)), CONTAINER_STATUS.PENDING_PUTAWAY],
-      )
-    }
+    await updateInitLabels(conn, row, [], newScans)
     await compareAndSetStatus(conn, {
       table: 'stock_init_batches', id, fromStatus: [1, 2, 5, 6], toStatus: 4, entityName: '期初核实批次',
     })
@@ -547,8 +545,11 @@ async function verifyInitItem(
     if (Array.isArray(keepScanIds)) {
       const keepSet = new Set(keepScanIds.map(Number))
       for (const old of oldNewScans) {
-        if (keepSet.has(Number(old.id))) keptNewScans.push(old)
+        if (keepSet.delete(Number(old.id))) keptNewScans.push(old)
         else toVoidNewScans.push(old)
+      }
+      if (keepSet.size) {
+        throw new AppError('要保留的新标不属于本次核实明细，请刷新后核对', 409, 'STOCK_INIT_LABEL_SET_CHANGED')
       }
     } else {
       const remainingOld = [...oldNewScans]
@@ -631,17 +632,18 @@ async function verifyInitItem(
     }
 
     // 仅作废本次明确移除的旧新建标；保留的建标及其打印/复扫状态原样留存
+    const forProduct = scan => ({ ...scan, product_id: item.product_id })
+    await updateInitLabels(conn, batch, keptNewScans.map(forProduct), toVoidNewScans.map(forProduct))
     if (toVoidNewScans.length) {
-      await conn.query(
-        'UPDATE inventory_containers SET status = ? WHERE id IN (?) AND status = ?',
-        [CONTAINER_STATUS.VOID, toVoidNewScans.map(s => Number(s.container_id)), CONTAINER_STATUS.PENDING_PUTAWAY],
+      const [removed] = await conn.query(
+        "DELETE FROM stock_init_scans WHERE batch_id=? AND item_id=? AND entry_type='new_container' AND id IN (?)",
+        [batchId, itemId, toVoidNewScans.map(s => s.id)],
       )
-      await conn.query(
-        'DELETE FROM stock_init_scans WHERE id IN (?)',
-        [toVoidNewScans.map(s => Number(s.id))],
-      )
+      if (removed.affectedRows !== toVoidNewScans.length) {
+        throw new AppError('期初新标记录已变化，请刷新后重新核实', 409, 'STOCK_INIT_LABEL_SET_CHANGED')
+      }
     }
-    await conn.query(`DELETE FROM stock_init_scans WHERE item_id = ? AND entry_type IN ('existing', 'missing')`, [itemId])
+    await conn.query(`DELETE FROM stock_init_scans WHERE batch_id=? AND item_id=? AND entry_type IN ('existing', 'missing')`, [batchId, itemId])
 
     const insertRows = []
     const createdBarcodes = []
@@ -1216,7 +1218,7 @@ async function completeInitBatch(batchId, operator, { requestKey, scopeWarehouse
       stockLocks.set(pid, await lockStockDimension(conn, pid, Number(batch.warehouse_id), { locateExisting: true }))
     }
 
-    await lockInitLabels(conn, batch, labels, true)
+    await lockInitLabels(conn, batch, labels, { execute: true })
     for (const item of items) {
       const { itemScans, snapshot } = evidence.get(Number(item.id))
       // 已按商品顺序取得维度锁。领取回执后的旧快照可能漏掉等锁期间提交的上架，

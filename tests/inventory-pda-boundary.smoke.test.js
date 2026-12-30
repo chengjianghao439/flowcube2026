@@ -687,8 +687,9 @@ async function run() {
 
     // ── §7 期初库存导入暂存 → PDA 核实生效 ──
     log.step('§7 验证期初库存导入仅落暂存批，经 PDA 核实复扫后生效')
-    for (const concurrent of [false, true]) {
-      const prod = await createTestProduct(pool, concurrent ? 'INIT-RACE' : 'INIT')
+    for (const mode of ['normal', 'concurrent', 'cancel']) {
+      const concurrent = mode === 'concurrent'
+      const prod = await createTestProduct(pool, concurrent ? 'INIT-RACE' : mode === 'cancel' ? 'INIT-VOID' : 'INIT')
       const wb = new ExcelJS.Workbook()
       const ws = wb.addWorksheet('库存初始化')
       ws.addRow(['商品编码*（需已存在）', '仓库ID*', '库存数量*'])
@@ -721,7 +722,7 @@ async function run() {
       assert.ok(pendingRes.ok, `查询期初待核批失败: ${JSON.stringify(pendingRes.data)}`)
       const batch = (pendingRes.data.data || []).find(b => b.items?.some(i => Number(i.productId) === Number(prod.id)))
       assert.ok(batch, '未找到刚生成的期初待核批')
-      if (!concurrent) firstBatchId = batch.id
+      if (mode === 'normal') firstBatchId = batch.id
 
       const detailRes = await http.get(`/api/import/stock-batches/${batch.id}`, {
         token,
@@ -759,6 +760,11 @@ async function run() {
       })
       assert.ok(confirmRes.ok, `PDA 复扫确认条码失败: ${JSON.stringify(confirmRes.data)}`)
 
+      if (mode === 'cancel') {
+        await proof.editAndCancel(confirmRes.data.data.formalVersion)
+        assert.equal(await getStockQty(pool, prod.id, warehouse.id), 0)
+        continue
+      }
       if (!concurrent) await proof.discrepancy('request-approval', 2)
       if (!concurrent) await proof.labelDrift('request-approval', 2)
       const reqAppRes = await http.post(`/api/import/stock-batches/${batch.id}/request-approval`, {

@@ -67,7 +67,61 @@ function stockInitEvidence(ctx, token, batchId, itemId, scanId, requestKey) {
     }
     await unchanged(status)
   }
-  return { discrepancy, labelDrift }
+  async function editAndCancel(expectedFormalVersion) {
+    const path = `/api/import/stock-batches/${batchId}`
+    const edit = (suffix, body) => http.post(path + '/items/' + itemId + '/verify', {
+      token, json: { expectedFormalVersion, ...body },
+      headers: { ...pdaHeaders(), 'X-Request-Key': requestKey + '-' + suffix },
+    })
+    const cancel = () => http.post(path + '/cancel', { token, json: {} })
+    const [[s]] = await pool.query('SELECT * FROM stock_init_scans WHERE batch_id=? AND id=?', [batchId, scanId])
+    const add = { locationId: s.location_id, qty: 1 }
+    const retain = { keepScanIds: [scanId] }
+    const clear = { keepScanIds: [], confirmZero: true }
+    const [foreign] = await pool.query(
+      "UPDATE inventory_containers SET source_ref_id=? WHERE id=? AND source_ref_id=? AND source_ref_type='stock_init'",
+      [Number(batchId) + 50000, s.container_id, batchId],
+    )
+    assert.equal(foreign.affectedRows, 1)
+    try {
+      for (const action of ['cancel', 'clear', 'keep']) {
+        const r = action === 'cancel' ? await cancel() : await edit(action, action === 'clear' ? clear : retain)
+        assert.equal(r.status, 409, action + ' 不能保留或作废归属其他批次的标签')
+        assert.equal(r.data.code, 'STOCK_INIT_PENDING_CHANGED')
+        await unchanged(2)
+      }
+    } finally {
+      await pool.query('UPDATE inventory_containers SET source_ref_id=? WHERE id=?', [batchId, s.container_id])
+    }
+    const stale = await edit('stale', { keepScanIds: [scanId + 50000], newContainers: [add] })
+    assert.equal(stale.status, 409, '失效的保留编号不得静默作废已复扫的标签')
+    assert.equal(stale.data.code, 'STOCK_INIT_LABEL_SET_CHANGED')
+    await unchanged(2)
+
+    // 本批原标签仍有效，保留时不能重复建标，明确替换时仅原标签作废。
+    const kept = await edit('keep', retain)
+    assert.equal(kept.status, 200)
+    await unchanged(2)
+    const detail = await http.get(path, { token, headers: pdaHeaders() })
+    const saved = detail.data.data.items.find(item => Number(item.id) === Number(itemId))
+    assert.equal(saved.scans.length, 1)
+    assert.equal(Number(saved.scans[0].id), scanId)
+    assert.ok(saved.scans[0].labelConfirmedAt)
+    const replace = await edit('change', { expectedFormalVersion: saved.formalVersion, keepScanIds: [], newContainers: [add] })
+    assert.equal(replace.status, 200)
+    const [[old]] = await pool.query('SELECT status FROM inventory_containers WHERE id=?', [s.container_id])
+    assert.equal(old.status, 3)
+    const [pending] = await pool.query('SELECT container_id FROM stock_init_scans WHERE batch_id=?', [batchId])
+    assert.equal(pending.length, 1)
+    assert.notEqual(+pending[0].container_id, +s.container_id)
+    assert.equal((await cancel()).status, 200)
+    const [[after]] = await pool.query(
+      'SELECT c.status box, b.status batch FROM inventory_containers c JOIN stock_init_batches b ON b.id=c.source_ref_id WHERE b.id=? AND c.id=?',
+      [batchId, pending[0].container_id],
+    )
+    assert.deepEqual([after.box, after.batch], [3, 4])
+  }
+  return { discrepancy, labelDrift, editAndCancel }
 }
 
 module.exports = { stockInitEvidence }

@@ -196,7 +196,12 @@ function initFixture(status, { deleted = true, replay = false } = {}) {
         events.push('warehouse')
         return [deleted ? [] : [{ id: 8, is_active: 0 }]]
       }
-      if (sql.includes('SELECT container_id FROM stock_init_scans')) return [[]]
+      if (sql.includes('SELECT s.*, i.product_id FROM stock_init_scans')) {
+        assert.match(sql, /i.id=s.item_id AND i.batch_id=s.batch_id/)
+        assert.match(sql, /WHERE s.batch_id=\? AND s.entry_type='new_container'/)
+        assert.deepEqual([...params], [21])
+        return [[]]
+      }
       if (!deleted && sql.startsWith('SELECT * FROM stock_init_items')) {
         return [[{ id: 12, product_id: 11, status: 2, verified_qty: 0, zero_confirmed: 1, verified_snapshot_json: '[]' }]]
       }
@@ -571,7 +576,7 @@ test('期初同批多箱一次按本仓和来源锁读，落账排他锁容器�
   } }
   await lockInitLabels(db, batch, [])
   await lockInitLabels(db, batch, labels)
-  await lockInitLabels(db, batch, labels, true)
+  await lockInitLabels(db, batch, labels, { execute: true })
   assert.equal(reads.length, 2)
   assert.match(reads[0], /FOR SHARE OF c, loc$/)
   assert.match(reads[1], /FOR UPDATE OF c FOR SHARE OF loc$/)
@@ -579,7 +584,43 @@ test('期初同批多箱一次按本仓和来源锁读，落账排他锁容器�
   await assert.rejects(lockInitLabels(db, batch, [labels[0], labels[0]]), fails)
   for (const change of [{ product_id: 1000 }, { location_code: 'LX' }, { barcode: 'p500' }, { remaining_qty: 0.3 }]) {
     const bad = [{ ...rows[0], ...change }, ...rows.slice(1)]
-    await assert.rejects(lockInitLabels({ query: async () => [bad] }, batch, labels, true), fails)
+    await assert.rejects(lockInitLabels({ query: async () => [bad] }, batch, labels, { execute: true }), fails)
   }
   await assert.rejects(lockInitLabels({ query: async () => [rows.slice(1)] }, batch, labels), fails)
+})
+
+test('期初取消和重核换标只分批作废本仓本批待上架原箱，逐批核对影响行数', async () => {
+  const { updateInitLabels } = require('../backend/src/modules/import/stock-init-evidence')
+  const batch = { id: 55, warehouse_id: 4 }
+  const labels = Array.from({ length: 502 }, (_, i) => ({
+    product_id: i + 1, container_id: 3000 + i, barcode: 'C' + i, location_id: 3, location_code: 'L', qty: 2,
+  }))
+  const rows = labels.map(s => ({
+    id: s.container_id, ...s, remaining_qty: 2, initial_qty: '2.00',
+    location_code: s === labels[0] ? 'L' : null,
+  }))
+  let incomplete = false
+  const writes = []
+  const db = { async query(sql, params) {
+    if (sql.includes('FROM inventory_containers')) {
+      assert.match(sql, /FOR UPDATE OF c FOR SHARE OF loc$/)
+      return [rows]
+    }
+    assert.match(sql, /UPDATE inventory_containers SET status=3/)
+    assert.match(sql, /warehouse_id=\? AND status=4 AND deleted_at IS NULL/)
+    assert.match(sql, /source_ref_type='stock_init' AND source_ref_id=\?/)
+    const [ids, wh, ref] = params
+    assert.deepEqual([wh, ref], [4, 55])
+    writes.push(ids)
+    return [{ affectedRows: incomplete && ids.length === 1 ? 0 : ids.length }]
+  } }
+  const update = () => updateInitLabels(db, batch, labels.slice(0, 1), labels.slice(1).reverse())
+  await update()
+  assert.deepEqual(writes.map(ids => ids.length), [500, 1])
+  assert.deepEqual(writes.flat(), labels.slice(1).map(l => l.container_id))
+  incomplete = true
+  await assert.rejects(update(), { statusCode: 409, code: 'STOCK_INIT_PENDING_CHANGED' })
+  const count = writes.length
+  await assert.rejects(updateInitLabels(db, batch, labels.slice(0, 2), labels.slice(2)), { code: 'STOCK_INIT_PENDING_CHANGED' })
+  assert.equal(writes.length, count, '库位已失效时不能选择继续使用该标签')
 })
