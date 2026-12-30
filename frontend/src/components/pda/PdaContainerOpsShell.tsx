@@ -16,6 +16,7 @@ import { usePendingConfirmContainers } from '@/hooks/usePendingConfirmContainers
 import { getLooseBoxReplenishAlertsApi } from '@/hooks/usePlasticBoxes'
 import { qty as formatQty } from '@/lib/format'
 import { usePendingRequests } from '@/hooks/usePendingRequests'
+import { usePlasticResetNotice } from '@/hooks/usePlasticResetNotice'
 import { plasticReadContext, plasticRequestConfig, usePlasticReadContext } from '@/hooks/usePdaPlasticReadGuard'
 import { usePdaSplitRecovery } from '@/hooks/usePdaSplitRecovery'
 import PdaHeader, { PdaRefreshButton } from '@/components/pda/PdaHeader'
@@ -88,16 +89,17 @@ const LOOSE_BOX_CHOICES: readonly ActionChoice[] = [
 
 export default function PdaContainerOpsShell({ scope }: { scope: ContainerOpsScope }) {
   const context = usePlasticReadContext()
+  const reset = usePlasticResetNotice(context)
   // 瞬时改址后回到原服，可回到原动作核对未决请求。任何旧扫码状态仍按代次销毁。
-  return <ActionSelection key={plasticReadContext(false)} context={context} scope={scope} />
+  return <ActionSelection key={plasticReadContext(false)} context={context} scope={scope} {...reset} />
 }
 
-interface WorkspaceProps {
+type WorkspaceProps = ReturnType<typeof usePlasticResetNotice> & {
   scope: ContainerOpsScope
   context: string
 }
 
-function ActionSelection({ scope, context }: WorkspaceProps) {
+function ActionSelection(props: WorkspaceProps) {
   const [searchParams, setSearchParams] = useSearchParams()
   const [selected, setSelected] = useState<Action | null>(() => (
     searchParams.get('action') === 'confirm' ? 'confirm' : null
@@ -112,10 +114,10 @@ function ActionSelection({ scope, context }: WorkspaceProps) {
       }, { replace: true })
     }
   }, [searchParams, setSearchParams])
-  return <ContainerOpsWorkspace key={context} context={context} scope={scope} selected={selected} setSelected={setSelected} />
+  return <ContainerOpsWorkspace key={props.context} {...props} selected={selected} setSelected={setSelected} />
 }
 
-function ContainerOpsWorkspace({ scope, context, selected, setSelected }: WorkspaceProps & {
+function ContainerOpsWorkspace({ scope, context, selected, setSelected, notice, onDraft }: WorkspaceProps & {
   selected: Action | null
   setSelected: (action: Action | null) => void
 }) {
@@ -182,6 +184,8 @@ function ContainerOpsWorkspace({ scope, context, selected, setSelected }: Worksp
   const hasDraft = pendingActions.size > 0 || choices.some(c => states[c.action]?.hasInput)
   const hasUnsubmittedInput = choices.some(c => states[c.action]?.hasInput && !states[c.action]?.pending)
 
+  useEffect(() => { onDraft(hasUnsubmittedInput) }, [hasUnsubmittedInput, onDraft])
+
   useEffect(() => {
     const onHardwareBack = (event: Event) => {
       if (selected !== null) {
@@ -219,7 +223,7 @@ function ContainerOpsWorkspace({ scope, context, selected, setSelected }: Worksp
             navigate('/pda')
           }}
         />
-        <PdaFlash flash={flash} />
+        <PdaFlash flash={flash ?? notice} />
         <div className="mx-auto w-full max-w-md space-y-4 px-4 py-4 pb-[max(1.5rem,var(--pda-padding-bottom,0px))]">
           {!canSplit && (
             <div role="status" className="rounded-2xl border border-border bg-muted/40 px-3.5 py-2.5 text-xs leading-5 text-muted-foreground">
@@ -363,6 +367,7 @@ function ContainerOpsWorkspace({ scope, context, selected, setSelected }: Worksp
         </div>
       </KeepAliveSection>
 
+      {selected !== null && notice && <PdaFlash flash={notice} inline className="mx-4 mt-2" />}
       {canSplit && isWholeCase && (
         <>
           <KeepAliveSection active={selected === 'cases'} className="flex flex-1 flex-col">

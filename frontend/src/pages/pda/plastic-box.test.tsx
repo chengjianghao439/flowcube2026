@@ -860,3 +860,32 @@ test('打印入口和码表同页变化时，仅允许操作与当前清单匹�
   expect(host.textContent).toContain('I800')
   expect(visibleText('打印')).toBe(true)
 })
+
+test.each(['warehouse', 'server'])('拆合入口切换后提示核对并重新扫码，下一次扫描清除提示 %s', async kind => {
+  await draw()
+  await click('整件拆出散件盒')
+  await scan('I11')
+  await setQty('3')
+  act(() => {
+    if (kind === 'warehouse') {
+      binding.generation++
+      binding.warehouse = 9
+      binding.subscribers.forEach(fn => fn())
+    } else {
+      setApiClientBaseURL('https://plastic-b.invalid/api')
+      setApiClientBaseURL('https://plastic.invalid/api')
+    }
+  })
+  const reset = () => [...host.querySelectorAll('[role="status"]')].filter(visible)
+    .some(node => node.textContent?.includes('请先核对原作业，再重新扫码'))
+  expect(reset()).toBe(true)
+  expect(host.textContent).not.toContain('离线商品')
+  expect(host.querySelector('input[type="number"]')).toBeNull()
+  expect(requests.some(r => r.method === 'post')).toBe(false)
+  if (kind === 'warehouse') return
+  await scan('I11')
+  expect(reset()).toBe(false)
+  const number = [...host.querySelectorAll<HTMLInputElement>('input[type="number"]')].find(visible)
+  expect(number).toBeDefined()
+  expect(number?.value).not.toBe('3')
+})

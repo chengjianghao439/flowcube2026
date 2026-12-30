@@ -43,6 +43,7 @@ import { splitEndpoint } from '@/lib/pdaSplitRecovery'
 import { usePdaRole } from '@/hooks/usePdaRole'
 import { PERMISSIONS } from '@/lib/permission-codes'
 import { plasticReadContext, usePdaPlasticReadGuard, usePlasticReadContext } from '@/hooks/usePdaPlasticReadGuard'
+import { usePlasticResetNotice } from '@/hooks/usePlasticResetNotice'
 import { usePdaSplitRecovery } from '@/hooks/usePdaSplitRecovery'
 import { formatPdaActionError, formatPdaInventoryError, PDA_TRANSFER_IN_TRANSIT } from '@/utils/displayFormatters'
 import { isComposingKey, pdaQuantityInput } from '@/lib/pdaInput'
@@ -57,10 +58,13 @@ interface SplitPageProps {
 
 export default function PdaSplitPage(props: SplitPageProps = {}) {
   const context = usePlasticReadContext()
-  return <SplitWorkspace key={context} {...props} />
+  const reset = usePlasticResetNotice(context)
+  return <SplitWorkspace key={context} {...props} {...reset} />
 }
 
-function SplitWorkspace({ fixedMode, active = true, onBack, onWorkStateChange }: SplitPageProps) {
+function SplitWorkspace({
+  fixedMode, active = true, onBack, onWorkStateChange, notice, onDraft,
+}: SplitPageProps & ReturnType<typeof usePlasticResetNotice>) {
   const fieldId = useId()
   const navigate = useNavigate()
   const [searchParams] = useSearchParams()
@@ -503,7 +507,11 @@ function SplitWorkspace({ fixedMode, active = true, onBack, onWorkStateChange }:
       : fixedMode === 'split'
         ? splitAction.blocked
         : splitAction.blocked || repackLocked || casesLocked
-  useEffect(() => { onWorkStateChange?.({ hasInput: step !== 'scan', pending }) }, [step, pending, onWorkStateChange])
+  useEffect(() => {
+    const hasInput = step !== 'scan'
+    onDraft(hasInput && !pending)
+    onWorkStateChange?.({ hasInput, pending })
+  }, [step, pending, onDraft, onWorkStateChange])
   const perNum = Number(perBoxQty)
   const cntNum = Number(boxCount)
   const estTotal = Number.isFinite(perNum) && Number.isInteger(cntNum) && perNum > 0 && cntNum > 0 ? Math.round(perNum * cntNum * 100) / 100 : 0
@@ -546,7 +554,7 @@ function SplitWorkspace({ fixedMode, active = true, onBack, onWorkStateChange }:
         title={fixedMode === 'cases' ? '整件拆成多小箱' : fixedMode === 'split' ? '拆出散件盒' : fixedMode === 'repack' ? '盒还原整件' : LEGACY_PAGE_TITLE}
         onBack={onBack ?? (() => navigate('/pda'))}
       />
-      <PdaFlash flash={contextCurrent ? flash : null} />
+      <PdaFlash flash={contextCurrent ? flash ?? notice : null} />
       {!canExecute && <p className="px-4 py-2 text-sm text-warning-ink">当前无拆分执行权限，仍可核对本人原拆分结果。</p>}
       {fixedMode !== 'split' && fixedMode !== 'cases' && <PdaCriticalActionNotice {...repackAction}
         onConfirm={() => void repackAction.confirmPending()}
@@ -579,7 +587,7 @@ function SplitWorkspace({ fixedMode, active = true, onBack, onWorkStateChange }:
           />
         )}
 
-        {!contextCurrent && <div role="alert" className="space-y-2 rounded border border-warning/30 bg-warning/10 p-3 text-sm text-warning-ink"><p>账号、服务器或权限已变，原输入已保留但不能用于当前作业；请核对原结果或重新扫码。</p><Button className="px-3" size="lg" variant="outline" onClick={resetToScan}>重新扫码</Button></div>}
+        {!contextCurrent && <div role="alert" className="space-y-2 rounded border border-warning/30 bg-warning/10 p-3 text-sm text-warning-ink"><p>账号、服务器或权限已变。请先核对原作业，再重新扫码。</p><Button className="px-3" size="lg" variant="outline" onClick={resetToScan}>重新扫码</Button></div>}
         {step === 'form' && boxId && contextCurrent && (
           <div className="rounded-2xl border border-primary/30 bg-primary/5 p-4 space-y-3">
             <div className="flex items-start justify-between gap-3">

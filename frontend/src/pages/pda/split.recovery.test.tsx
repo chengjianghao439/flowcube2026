@@ -171,6 +171,19 @@ test.each(['account', 'server-roundtrip'])('保留的来源草稿不能跨读取
   })
   expect(host.textContent).not.toContain('离线商品'); expect(host.querySelector('input[type="number"]')).toBeNull()
   expect(requests.filter(r => r.method === 'post')).toHaveLength(0); expect(host.textContent).toContain('重新扫码')
+  expect(host.textContent).not.toContain('原输入已保留')
+  await click('扫描I11'); await act(flush)
+  expect(host.textContent).not.toContain('作业环境已切换')
+  const fresh = host.querySelector<HTMLInputElement>('input[type="number"]')
+  expect(fresh).not.toBeNull()
+  expect(fresh?.value).not.toBe('3')
+})
+
+test('未开始扫描时切换服务不提示丢失草稿', async () => {
+  await mount()
+  act(() => { setApiClientBaseURL('https://split-b.invalid/api'); setApiClientBaseURL('https://split-a.invalid/api') })
+  expect(host.textContent).not.toContain('作业环境已切换')
+  expect(requests.filter(r => r.method === 'post')).toHaveLength(0)
 })
 
 test('同账号跨服务器拆分保留旧格式原回执，新服务器独立提交同源码', async () => {
