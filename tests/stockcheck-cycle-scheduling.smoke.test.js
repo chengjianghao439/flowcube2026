@@ -143,3 +143,7 @@ test('ABC 重算先锁本仓，精确判档并整批发布', { timeout: 30000 },
 test('循环盘规则的本仓优先、手工候选、覆盖率与并发保存', { timeout: 30000 }, async t => {
   await require('./helpers/stockcheckRules').verifyRules(t, pool, restart())
 })
+
+test('盘点按实际下发时生效的规则和范围验证商品', { timeout: 30000 }, async t => {
+  await require('./helpers/stockcheckCandidateCreation')(t, pool, restart(), stockcheck)
+})

@@ -10,11 +10,12 @@ const DEFAULT_INTERVAL = Object.freeze({ A: 30, B: 90, C: 365 })
 const DEFAULT_BATCH_LIMIT = 200
 
 // 本仓停用也属于显式覆盖。只有确实没有规则时才回落到全局和默认周期。
-async function readRules(conn, warehouseId, { lock = false } = {}) {
+async function readRules(conn, warehouseId, { lock } = {}) {
+  const lockSql = lock === 'update' ? ' FOR UPDATE' : lock === 'share' ? ' FOR SHARE' : ''
   const [rows] = await conn.query(
     `SELECT warehouse_id, abc_class, interval_days, batch_limit, enabled
        FROM inventory_cycle_rules WHERE warehouse_id IN (0, ?)
-       ORDER BY warehouse_id, abc_class${lock ? ' FOR UPDATE' : ''}`, [warehouseId],
+       ORDER BY warehouse_id, abc_class${lockSql}`, [warehouseId],
   )
   const byClass = new Map()
   for (const row of rows) {
@@ -81,7 +82,7 @@ async function saveRules(pool, { warehouseId = 0, rules, scopeWarehouseIds, expe
       )
       if (!warehouse) throw new AppError('仓库不存在或已停用', 404, 'WAREHOUSE_NOT_FOUND')
     }
-    const before = await readRules(conn, wid, { lock: true })
+    const before = await readRules(conn, wid, { lock: 'update' })
     if (expectedVersion !== undefined && expectedVersion !== before.version) {
       throw new AppError('盘点规则已更新，请核对最新规则后再保存', 409, 'CYCLE_RULES_CHANGED')
     }

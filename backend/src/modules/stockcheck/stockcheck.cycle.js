@@ -4,11 +4,10 @@ const { recompute } = require('./stockcheck.abc-compute')
 const AppError = require('../../utils/AppError')
 const { beijingTodayYmd } = require('../../utils/backendTime')
 const logger = require('../../utils/logger')
-const { scopeFilter, assertInScope } = require('../../utils/warehouseScope')
-
-const { withReadSnapshot } = require('../../utils/readSnapshot')
-const { warehouseFilter, abcFilter, textFilter } = require('./stockcheck.filters')
-const { DEFAULT_INTERVAL, readRules, getRules, saveRules } = require('./stockcheck.cycle-rules')
+const { scopeFilter } = require('../../utils/warehouseScope')
+const candidates = require('./stockcheck.candidates')
+const { warehouseFilter } = require('./stockcheck.filters')
+const { DEFAULT_INTERVAL, getRules, saveRules } = require('./stockcheck.cycle-rules')
 
 function recomputeAbc(input) {
   return recompute(pool, input)
@@ -18,60 +17,8 @@ function listAbc(query, options) {
   return readAbc(pool, query, options)
 }
 
-/**
- * 生成抽盘候选商品 id（文档 08）。三模式：
- *   abc: 某 ABC 类 + 到期未盘(coverage) + batch_limit，缺口最久排前
- *   zone: 某库区/货架的 ACTIVE 容器涉及商品
- *   manual: 直接用传入 productIds
- */
-async function getCycleCandidates({ warehouseId, scopeType, scopeValue, productIds = null, scopeWarehouseIds = null }) {
-  const wid = warehouseFilter(warehouseId, { required: true })
-  assertInScope(scopeWarehouseIds, wid, '循环盘候选')
-  if (scopeType === 'manual') {
-    const ids = [...new Set((productIds || []).map(Number).filter(n => n > 0))]
-    return { productIds: ids, scopeType: 'manual', scopeValue: 'manual' }
-  }
-  if (scopeType === 'zone') {
-    const zone = textFilter(scopeValue, '库区')
-    if (!zone) throw new AppError('请指定库区或货架', 400, 'INVALID_FILTER')
-    const [rows] = await pool.query(
-      `SELECT DISTINCT c.product_id
-       FROM inventory_containers c
-       JOIN warehouse_locations l ON l.id=c.location_id AND l.warehouse_id=c.warehouse_id
-       JOIN product_items p ON p.id=c.product_id AND p.deleted_at IS NULL
-       JOIN inventory_warehouses w ON w.id=c.warehouse_id AND w.is_active=1 AND w.deleted_at IS NULL
-       WHERE c.warehouse_id=? AND c.status=1 AND c.remaining_qty>0 AND c.deleted_at IS NULL
-         AND l.status=1 AND l.deleted_at IS NULL AND (l.zone=? OR l.rack=?) ORDER BY c.product_id`,
-      [wid, zone, zone],
-    )
-    return { productIds: rows.map(r => Number(r.product_id)), scopeType: 'zone', scopeValue: zone }
-  }
-  if (scopeType !== undefined && scopeType !== 'abc') throw new AppError('抽盘方式无效', 400, 'INVALID_FILTER')
-  const cls = scopeValue === undefined ? 'A' : abcFilter(scopeValue)
-  if (!cls) throw new AppError('请选择分档类别', 400, 'INVALID_FILTER')
-  return withReadSnapshot(pool, async conn => {
-    const { rules } = await readRules(conn, wid)
-    const { enabled, intervalDays, batchLimit } = rules.find(r => r.abcClass === cls)
-    const productIds = enabled ? await loadAbcCandidates(conn, wid, cls, intervalDays, batchLimit) : []
-    return { productIds, scopeType: 'abc', scopeValue: cls, enabled }
-  })
-}
-
-async function loadAbcCandidates(conn, warehouseId, abcClass, intervalDays, batchLimit) {
-  const [rows] = await conn.query(
-    `SELECT s.product_id
-     FROM (SELECT DISTINCT c.product_id FROM inventory_containers c
-           WHERE c.warehouse_id=? AND c.status=1 AND c.remaining_qty>0 AND c.deleted_at IS NULL) s
-     JOIN product_items p ON p.id=s.product_id AND p.deleted_at IS NULL
-     JOIN inventory_warehouses w ON w.id=? AND w.is_active=1 AND w.deleted_at IS NULL
-     JOIN product_abc_classes a ON a.warehouse_id=? AND a.product_id=s.product_id AND a.abc_class=?
-     LEFT JOIN inventory_count_coverage cov ON cov.warehouse_id=? AND cov.product_id=s.product_id
-     WHERE cov.last_counted_at IS NULL OR cov.last_counted_at < DATE_SUB(NOW(), INTERVAL ? DAY)
-     ORDER BY COALESCE(cov.last_counted_at, '1970-01-01') ASC, s.product_id ASC
-     LIMIT ?`,
-    [warehouseId, warehouseId, warehouseId, abcClass, warehouseId, intervalDays, batchLimit],
-  )
-  return rows.map(r => Number(r.product_id))
+function getCycleCandidates(input) {
+  return candidates.getCycleCandidates(pool, input)
 }
 
 function getCycleRules(input) {
@@ -84,7 +31,7 @@ function saveCycleRules(input) {
 
 async function scheduleCycleClass(warehouse, rule, plannedDate, operator) {
   const warehouseId = Number(warehouse.id)
-  const { abcClass, intervalDays, batchLimit } = rule
+  const { abcClass } = rule
   const key = [plannedDate, warehouseId, abcClass]
   const conn = await pool.getConnection()
   let reusable = true
@@ -108,10 +55,15 @@ async function scheduleCycleClass(warehouse, rule, plannedDate, operator) {
       return { outcome: 'already_done' }
     }
 
-    const productIds = await loadAbcCandidates(conn, warehouseId, abcClass, intervalDays, batchLimit)
+    const { productIds, intervalDays, enabled, warehouseName } = await candidates.lockedCandidates(conn, warehouseId, 'abc', abcClass)
+    if (!enabled) {
+      // 刚刚停用的档位当天没有完成记录。重新启用后仍可补调度。
+      await conn.rollback()
+      return { outcome: 'disabled' }
+    }
     const stockcheck = productIds.length ? await require('./stockcheck.service').create({
       warehouseId,
-      warehouseName: warehouse.name,
+      warehouseName,
       remark: `系统自动循环抽盘 ${abcClass} 类（周期 ${intervalDays} 天）`,
       operator,
       scopeWarehouseIds: null,
@@ -187,7 +139,8 @@ async function runAutoCycleScheduling({ plannedDate = beijingTodayYmd() } = {}) 
         if (result.outcome === 'created') {
           results.created.push({ warehouse: wh.name, warehouseId, abcClass, checkNo: result.checkNo, items: result.items })
         } else {
-          results.skipped.push(`${wh.name}-${abcClass}(${result.outcome === 'no_candidates' ? '无到期商品' : '已完成'})`)
+          const reason = { no_candidates: '无到期商品', disabled: '规则已停用', already_done: '已完成' }[result.outcome]
+          results.skipped.push(`${wh.name}-${abcClass}(${reason})`)
         }
       } catch (error) {
         recordFailure(warehouseId, abcClass, 'schedule_class', error)

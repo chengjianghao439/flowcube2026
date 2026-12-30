@@ -11,6 +11,7 @@ const { assertQtyPrecision, assertQtyPrecisionWith, loadQtyPolicies } = require(
 const { roundQty } = require('../../utils/unitConversion')
 const { findAll, findById, listPendingScanChecks, getScanItems } = require('./stockcheck.query')
 const { readDetail } = require('./stockcheck.detail')
+const { lockedCandidates, assertSelectedProducts } = require('./stockcheck.candidates')
 const { saveItemContainerScans, saveLocationContainerScans } = require('./stockcheck.scan')
 const { assertFormalVersion, itemVersion, reviewVersion } = require('./stockcheck.versions')
 const { scopeLockedError, lockLocationScope, assertLocationInScope, readCountBooks, bookBaseline, recordCountScope, verifyCount } = require('./stockcheck.scope')
@@ -67,7 +68,9 @@ function formatLocationScopeValue(codes) {
 // 新建盘点单，自动拉取该仓库有库存的商品为盘点明细；异常审查转入时以 status=0（草稿）落库
 async function create({ warehouseId, warehouseName, remark, operator, scopeWarehouseIds = null, checkType = 1, scopeType = null, scopeValue = null, productIds = null, locationIds = null, status = 1, sourceType = null, requestKey = null }, borrowedConnection = null) {
   assertInScope(scopeWarehouseIds, warehouseId, '盘点单')
-  const type = Number(checkType) === 2 ? 2 : 1
+  if (checkType !== 1 && checkType !== 2) throw new AppError('盘点类型无效', 400, 'STOCKCHECK_TYPE_INVALID')
+  const type = checkType
+  const isCandidateScope = type === 2 && (scopeType === 'abc' || scopeType === 'zone')
   const initialStatus = Number(status) === 0 ? 0 : 1
   const isLocationScope = type === 2 && scopeType === 'location'
   const uniqueLocationIds = isLocationScope
@@ -112,6 +115,13 @@ async function create({ warehouseId, warehouseName, remark, operator, scopeWareh
 
     let effectiveProductIds = productIds
     let effectiveScopeValue = type === 2 ? scopeValue : null
+    let effectiveWarehouseName = warehouseName
+    if (isCandidateScope) {
+      const current = await lockedCandidates(conn, warehouseId, scopeType, scopeValue)
+      assertSelectedProducts(productIds, current.productIds)
+      effectiveScopeValue = current.scopeValue
+      effectiveWarehouseName = current.warehouseName
+    }
     let scopeLocationIdsJson = null
     if (isLocationScope) {
       const [locRows] = await conn.query(
@@ -144,7 +154,7 @@ async function create({ warehouseId, warehouseName, remark, operator, scopeWareh
     const checkNo = await genNo(conn)
     const [r] = await conn.query(
       `INSERT INTO inventory_checks (check_no,warehouse_id,warehouse_name,check_type,scope_type,scope_value,scope_location_ids_json,source_type,status,remark,operator_id,operator_name) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
-      [checkNo, warehouseId, warehouseName, type, type === 2 ? scopeType : null, effectiveScopeValue, scopeLocationIdsJson, resolvedSourceType, initialStatus, remark || null, operator.userId, operator.realName]
+      [checkNo, warehouseId, effectiveWarehouseName, type, type === 2 ? scopeType : null, effectiveScopeValue, scopeLocationIdsJson, resolvedSourceType, initialStatus, remark || null, operator.userId, operator.realName]
     )
     const checkId = r.insertId
     // 盘点账面数必须与主库存事实层一致：只统计 ACTIVE 容器，不信任全容器汇总。
@@ -177,6 +187,9 @@ async function create({ warehouseId, warehouseName, remark, operator, scopeWareh
           ...prodRows.map(p => ({ ...p, quantity: books.get(Number(p.product_id)).qty })),
         ]
       }
+    }
+    if (isCandidateScope) {
+      assertSelectedProducts(uniqueRequestedIds, stocks.map(s => s.product_id))
     }
     if (type === 2 && !stocks.length) throw new AppError('该抽盘范围内没有有货商品，无需盘点', 400)
     // 全盘(1) 同样不能建出 0 明细的空单：PDA 扫码盘点按明细 INNER JOIN 过滤，

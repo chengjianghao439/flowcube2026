@@ -47,7 +47,7 @@ function domain() {
     ...common, './manual-stock-request': {}, '../../engine/inventoryEngine': {}, '../../engine/containerEngine': {}, './inventoryProjection': {}, '../../utils/pagination': {}, '../../utils/expectedStock': {}, '../../utils/operationRequest': {}, '../../utils/supplyDemandProjection': {}, '../fulfillment/fulfillment.refresh': { notifyFulfillment: () => {} },
   })
   const cycle = load('backend/src/modules/stockcheck/stockcheck.cycle.js', {
-    '../../utils/readSnapshot': require('../backend/src/utils/readSnapshot'),
+    './stockcheck.candidates': require('../backend/src/modules/stockcheck/stockcheck.candidates'),
     './stockcheck.filters': require('../backend/src/modules/stockcheck/stockcheck.filters'),
     './stockcheck.cycle-rules': require('../backend/src/modules/stockcheck/stockcheck.cycle-rules'),
     './stockcheck.abc': require('../backend/src/modules/stockcheck/stockcheck.abc'),

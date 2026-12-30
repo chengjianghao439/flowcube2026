@@ -244,6 +244,26 @@ test('盘点同仓双人双机会话、冲突回执、串位、零盘、落账�
     assert.deepEqual(await read(), before)
   })
 
+  await t.test('无效类型、缺少抽盘类型和混合范围不得创建全仓或其他盘点单', async () => {
+    const base = { warehouseId: warehouse.id, warehouseName: warehouse.name }
+    const count = async () => Number((await pool.query(
+      'SELECT COUNT(*) AS n FROM inventory_checks WHERE warehouse_id=?', [warehouse.id],
+    ))[0][0].n)
+    const before = await count()
+    for (const change of [
+      { checkType: 3 }, { checkType: 0 }, { checkType: -1 },
+      { scopeType: 'abc', scopeValue: 'A', productIds: [productId] }, { productIds: [productId] },
+      { checkType: 1, scopeType: 'location', locationIds: [otherLoc] },
+      { checkType: 2, scopeType: 'manual', productIds: [productId], locationIds: [otherLoc] },
+      { checkType: 2, scopeType: 'location', productIds: [productId], locationIds: [otherLoc] },
+      { checkType: 2, scopeType: 'abc', scopeValue: 'D', productIds: [productId] },
+    ]) {
+      const res = await http.post('/api/stockcheck', { token, json: { ...base, ...change } })
+      assert.equal(res.status, 400, JSON.stringify(change))
+      assert.equal(await count(), before)
+    }
+  })
+
   await t.test('盘点单、明细、库位和盘盈编号必须是安全正整数，鉴权和端别优先', async () => {
     const malformed = path + 'e0'
     const erp = { token }

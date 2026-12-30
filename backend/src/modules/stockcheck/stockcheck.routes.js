@@ -17,11 +17,20 @@ const checkLocationId = validatePositiveIntParam('locationId', '库位编号')
 
 const createSchema = z.object({
   warehouseId:z.number().int().positive('请选择仓库'), warehouseName:z.string(), remark:z.string().optional(),
-  checkType:z.number().int().optional(),                                   // 1全盘 2循环抽盘
+  checkType:z.number().int().min(1).max(2).optional(),                                   // 1全盘 2循环抽盘
   scopeType:z.enum(['abc','zone','manual','location']).nullable().optional(),
   scopeValue:z.string().nullable().optional(),
   productIds:z.array(z.number().int().positive()).optional(),              // 抽盘命中的商品 id
   locationIds:z.array(z.number().int().positive()).max(200, '单次按库位盘点最多选择 200 个库位').optional(),
+}).superRefine((value, ctx) => {
+  const hasProducts = !!value.productIds?.length
+  const hasLocations = !!value.locationIds?.length
+  if (value.checkType !== 2 && (hasProducts || hasLocations || value.scopeType || value.scopeValue)) {
+    ctx.addIssue({ code: 'custom', path: ['checkType'], message: '指定抽盘范围时请选择抽盘，不能按全仓建单' })
+  }
+  if (value.checkType === 2 && (value.scopeType === 'location' ? hasProducts : hasLocations)) {
+    ctx.addIssue({ code: 'custom', path: ['scopeType'], message: '按商品与按库位抽盘不能混用' })
+  }
 })
 const updateSchema = z.object({ items:z.array(z.object({ id:z.number().int().positive(), actualQty:z.number().nonnegative('实盘数量不能为负') })).min(1) })
 // PDA 扫码盘点：某行现场扫到的条码集（整行替换语义，天然幂等；允许空数组 = 一个都没扫到 → 全行盘亏）
