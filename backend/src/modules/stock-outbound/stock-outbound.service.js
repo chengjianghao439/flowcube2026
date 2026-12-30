@@ -438,7 +438,8 @@ async function executeByPda(id, { scans, operator, requestKey, scopeWarehouseIds
     }
 
     const scanInsertRows = []
-    const reprintTargets = []
+    // 同一箱可对应多行。实扣按行留痕，标签只用整单扣完后的余量。
+    const reprintTargets = new Map()
     for (const item of items) {
       const itemScans = scansByItem.get(Number(item.id)) || []
       const { before, after, primaryDeductContainerId, deducted } = await deductFromSpecificContainers(conn, {
@@ -454,7 +455,7 @@ async function executeByPda(id, { scans, operator, requestKey, scopeWarehouseIds
           deviceId ?? null, operator?.userId ?? null, operator?.realName ?? null,
         ])
         if (Number(d.remainingAfter) > 0) {
-          reprintTargets.push({
+          reprintTargets.set(d.containerId, {
             containerId: d.containerId,
             barcode: d.barcode,
             containerType: d.containerType,
@@ -463,6 +464,8 @@ async function executeByPda(id, { scans, operator, requestKey, scopeWarehouseIds
             requestPurpose: 'reprint',
             jobUniqueKey: `stock_outbound_${id}_${item.id}_${d.containerId}_${d.remainingAfter}`,
           })
+        } else {
+          reprintTargets.delete(d.containerId)
         }
       }
       await conn.query(
@@ -500,13 +503,13 @@ async function executeByPda(id, { scans, operator, requestKey, scopeWarehouseIds
       )
     }
     let printJobIds = []
-    if (reprintTargets.length) {
+    if (reprintTargets.size) {
       const { enqueueQtyChangedContainerLabels } = require('../print-jobs/print-jobs.service')
       const printRes = await enqueueQtyChangedContainerLabels({
         conn,
         warehouseId: Number(row.warehouse_id),
         createdBy: operator?.userId ?? null,
-        containers: reprintTargets,
+        containers: [...reprintTargets.values()],
       })
       const createdPrintIds = Array.isArray(printRes?.printJobIds) ? printRes.printJobIds : (Array.isArray(printRes?.jobIds) ? printRes.jobIds : [])
       if (createdPrintIds.length) printJobIds = createdPrintIds

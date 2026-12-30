@@ -1232,6 +1232,11 @@ async function run() {
       })
       assert.ok(okDisp.ok, `部分报废执行失败: ${JSON.stringify(okDisp.data)}`)
       assert.ok(Array.isArray(okDisp.data?.data?.printJobIds) && okDisp.data.data.printJobIds.length > 0, `部分报废应返回 printJobIds: ${JSON.stringify(okDisp.data)}`)
+
+      await require('./helpers/outboundFinalLabels')({
+        pool, http, token, randomRef, pdaHeaders,
+        productId: prodRec.id, warehouseId: warehouse.id, containerId: Number(boxA.id),
+      })
     }
     log.pass('§9 独立复验修复项全部验证通过')
 
