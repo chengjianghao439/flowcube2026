@@ -773,3 +773,56 @@ test('期初送审轮次耗尽或记录异常时保留原状态', async () => {
     assert.deepEqual(events, ['begin', 'lock', 'warehouse', 'rollback', 'release'])
   }
 })
+
+test('期初原键拒绝仅在身份清楚、原批次匹配且保存点回滚成功时成立', async () => {
+  const { beginInitRejection, rollbackInitWork } = require('../backend/src/modules/import/stock-init-rejection')
+  const state = { id: 1, userId: 7, action: 'stock_init.verify.12', enabled: true, replay: false }
+  const events = []
+  const conn = {
+    rollback: async () => events.push('rollback'),
+    commit: async () => events.push('commit'),
+    async query(sql, args) {
+      if (sql === 'SAVEPOINT before_init_work') return events.push('save')
+      if (sql === 'ROLLBACK TO SAVEPOINT before_init_work') return events.push('restore')
+      if (sql.startsWith('SELECT id FROM stock_init_items')) {
+        assert.match(sql, /batch_id=\? AND id=\? FOR SHARE$/)
+        assert.deepEqual(args, [21, 12])
+        events.push('check')
+        return [this.hasItem ? [{ id: 12 }] : []]
+      }
+      assert.match(sql, /UPDATE operation_requests SET status=2/)
+      assert.match(sql, /id=\? AND user_id=\? AND action=\? AND status=0 AND request_fingerprint IS NOT NULL/)
+      assert.deepEqual(args.slice(1), ['stock_init_item', 12, 1, 7, state.action])
+      assert.doesNotMatch(args[0], /示例箱/)
+      events.push('update')
+      return [{ affectedRows: this.rows }]
+    },
+  }
+  for (const invalid of [{ enabled: false }, { replay: true }, { userId: null }, { id: null }, { action: 'stock_init.complete.12' }]) {
+    await assert.rejects(beginInitRejection(conn, 1, { ...state, ...invalid }, 21, 12), { statusCode: 500 })
+  }
+  await assert.rejects(beginInitRejection(conn, 2, state, 21, 12), { code: 'STOCK_INIT_RECEIPT_VERSION' })
+  assert.equal(await beginInitRejection(conn, undefined, state, 21, 12), null)
+  assert.deepEqual(events, [])
+  const guard = await beginInitRejection(conn, 1, state, 21, 12)
+  assert.deepEqual(events.splice(0), ['save'])
+  for (const problem of [new AppError('未授权', 403), new AppError('服务故障', 500), new Error('connection lost'), { statusCode: 400 }]) {
+    await rollbackInitWork(conn, guard, problem)
+    assert.deepEqual(events.splice(0), ['rollback'])
+  }
+  const conflict = new AppError('示例箱状态变化', 409)
+  await rollbackInitWork(conn, guard, conflict)
+  assert.deepEqual(events.splice(0), ['restore', 'check', 'rollback'])
+  conn.hasItem = true
+  for (const affected of [0, 2]) {
+    conn.rows = affected
+    await assert.rejects(rollbackInitWork(conn, guard, conflict), { statusCode: 500 })
+    assert.deepEqual(events.splice(0), ['restore', 'check', 'update', 'rollback'])
+  }
+  conn.rows = 1
+  await rollbackInitWork(conn, guard, conflict)
+  assert.deepEqual(events.splice(0), ['restore', 'check', 'update', 'commit'])
+  const loss = new Error('savepoint unavailable')
+  await assert.rejects(rollbackInitWork({ ...conn, query: async () => { throw loss } }, guard, conflict), loss)
+  assert.deepEqual(events.splice(0), ['rollback'])
+})

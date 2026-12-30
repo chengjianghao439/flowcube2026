@@ -93,7 +93,10 @@ function assertWarehouse(value, data, scopeIds, { isPda, pdaWarehouseId, replayW
 const isWorkAction = action => actionBase(action, resources) != null
 async function assertWorkReceipt(db, receipt, scopeIds, context = {}) {
   const action = receiptAction(receipt, context, resources)
-  if (!action) return
+  if (!action) {
+    if (receipt.status === 'failed') await checkInitFailure(db, receipt, scopeIds, context)
+    return
+  }
   const [type, field] = resources[action]
   const id = assertResource(receipt, context, action, type, field, action === 'stock_outbound.create')
   if (type === 'sorting_bin') {
@@ -115,6 +118,29 @@ async function assertWorkReceipt(db, receipt, scopeIds, context = {}) {
   if (type === 'stock_init_item' && receipt.data?.batchId != null
     && positiveId(receipt.data.batchId) !== positiveId(row?.batch_id)) throw invalid()
   assertWarehouse(row?.warehouse_id, receipt.data, scopeIds, context)
+}
+
+async function checkInitFailure(db, receipt, scopeIds, context) {
+  const matched = /^(stock_init\.(?:verify|complete))\.([1-9]\d*)$/.exec(context.matchedAction)
+  if (!matched) {
+    // 无编号的历史失败只保留原状态，不补造可以解除待确认的资源和内容证明。
+    if (/^stock_init\.(?:verify|complete)[.:]/.test(context.matchedAction)) throw invalid()
+    return
+  }
+  const id = positiveId(matched[2])
+  const [type, field] = resources[matched[1]]
+  const resource = { resourceType: type, resourceId: id }
+  assertResource(resource, context, matched[1], type, field)
+  const [[original]] = await db.query(queries[type], [id])
+  assertWarehouse(original?.warehouse_id, null, scopeIds, context)
+  const [[proof]] = await db.query(
+    `SELECT resource_type, resource_id, request_fingerprint FROM operation_requests
+      WHERE request_key=? AND action=? AND user_id=? AND status=2`,
+    [String(context.requestedKey ?? '').trim(), context.matchedAction, positiveId(context.requestedUserId)],
+  )
+  if (!proof || proof.resource_type !== type || positiveId(proof.resource_id) !== id
+    || typeof proof.request_fingerprint !== 'string' || !/^[a-f0-9]{16}$/.test(proof.request_fingerprint)) throw invalid()
+  Object.assign(receipt, resource, { stockInitFailureFingerprint: proof.request_fingerprint })
 }
 
 module.exports = { isWorkAction, assertWorkReceipt, actionBase, receiptAction, assertResource, assertWarehouse, positiveId, invalid }

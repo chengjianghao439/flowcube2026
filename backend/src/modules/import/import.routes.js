@@ -47,6 +47,7 @@ router.post('/stock-batches/:id/revoke-approval', requirePermission(PERMISSIONS.
 router.post('/stock-batches/:id/items/:itemId/verify', requirePdaExecution(PERMISSIONS.STOCK_INIT_EXECUTE), pdaOnly, pdaSessionRequired(), validatePositiveIntParam('id', '批次编号'), validatePositiveIntParam('itemId', '明细编号'), validateBody(z.object({
   // 旧请求仍可查同键回执；新写入在批次锁内强制校验版本。
   expectedFormalVersion: z.string().trim().max(128).nullish(),
+  receiptVersion: z.literal(1).optional(),
   existingScans: z.array(z.object({ containerId: z.number().int().positive(), qty: z.number().nonnegative(), reverified: z.boolean().optional() })).max(500).optional().default([]),
   missingScans: z.array(z.object({ containerId: z.number().int().positive(), reason: z.string().trim().min(1, '请填写缺失原因').max(300), reverified: z.boolean().optional() })).max(500).optional().default([]),
   newContainers: z.array(z.object({ locationId: z.number().int().positive(), qty: z.number().positive() })).max(200).optional().default([]),

@@ -218,6 +218,7 @@ async function completeInitBatch(req, res, next) {
   try {
     const data = await stockInitService.completeInitBatch(+req.params.id, getOperatorFromRequest(req), {
       requestKey: extractRequestKey(req),
+      receiptVersion: req.body?.receiptVersion,
       expectedReviewVersion: req.body?.expectedReviewVersion,
       scopeWarehouseIds: req.user?.warehouseIds ?? null,
       pdaWarehouseId: req.pda?.warehouseId ?? null,

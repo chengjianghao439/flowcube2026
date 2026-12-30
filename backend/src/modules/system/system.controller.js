@@ -159,6 +159,11 @@ const requestStatus = async (req, res, next) => {
       if (kinds.size) data.refundRequestVersion = 1
     }
     const assertWorkReceipt = await require('./system.split-device').ensureSplitReceiptDevice(req, res, receiptContext.matchedAction)
+    // 仅完整的单据动作可声明支持拒绝回查。旧服务或歧义结果的 not_found 不可用于重新提交。
+    if (data.status === 'not_found' && !receiptContext.ambiguous
+        && /^stock_init\.(verify|complete)\.[1-9]\d*$/.test(receiptContext.requestedAction)) {
+      data.stockInitReceiptVersion = 1
+    }
     // 只进入四种打印动作。宽前缀用实际命中动作，查无时仅明确动作可声明协议。
     if (/^print\.(?:sortingBins?|printerTest|jobRetry)$/.test(receiptContext.matchedAction ?? receiptContext.requestedAction)) {
       await require('../print-jobs/print-jobs.issue').checkProtocol(req, res, receiptContext, data)

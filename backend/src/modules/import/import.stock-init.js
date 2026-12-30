@@ -1,3 +1,4 @@
+const { beginInitRejection, rollbackInitWork } = require('./stock-init-rejection')
 const { initItemVersion, initReviewVersions, readInitReview, initPostingIntent } = require('./stock-init-versions')
 const { pool } = require('../../config/db')
 const AppError = require('../../utils/AppError')
@@ -482,6 +483,7 @@ async function verifyInitItem(
   itemId,
   {
     expectedFormalVersion,
+    receiptVersion,
     existingScans = [],
     missingScans = [],
     newContainers = [],
@@ -493,6 +495,7 @@ async function verifyInitItem(
   { requestKey = null, scopeWarehouseIds = null, pdaWarehouseId = null, deviceId = null } = {},
 ) {
   const conn = await pool.getConnection()
+  let rejection = null
   try {
     await conn.beginTransaction()
     const batch = await lockStatusRow(conn, {
@@ -516,6 +519,7 @@ async function verifyInitItem(
       await conn.commit()
       return requestState.responseData
     }
+    if (receiptVersion != null) rejection = await beginInitRejection(conn, receiptVersion, requestState, batchId, itemId)
     if (![1, 2].includes(Number(batch.status))) {
       throw new AppError('该期初批次当前不在可核实状态（待ERP确认/已确认/已完成批次需先驳回才可重核）', 409)
     }
@@ -833,6 +837,7 @@ async function verifyInitItem(
       createdBarcodes,
       printJobIds,
     }
+    rejection = null
     await completeOperationRequest(conn, requestState, {
       data: result,
       message: '核实记录已保存',
@@ -842,7 +847,8 @@ async function verifyInitItem(
     await conn.commit()
     return result
   } catch (e) {
-    await conn.rollback()
+    if (rejection) await rollbackInitWork(conn, rejection, e)
+    else await conn.rollback()
     throw e
   } finally {
     conn.release()
@@ -1167,8 +1173,11 @@ async function revokeInitBatchApproval(batchId, { reason = null } = {}, _operato
   }
 }
 
-async function completeInitBatch(batchId, operator, { expectedReviewVersion, requestKey, scopeWarehouseIds = null, pdaWarehouseId = null, deviceId = null } = {}) {
+async function completeInitBatch(batchId, operator, {
+  expectedReviewVersion, requestKey, receiptVersion, scopeWarehouseIds = null, pdaWarehouseId = null, deviceId = null,
+} = {}) {
   assertInitRequestKey(requestKey, '期初核实落账')
+  let rejection = null
   const conn = await pool.getConnection()
   try {
     await conn.beginTransaction()
@@ -1191,6 +1200,7 @@ async function completeInitBatch(batchId, operator, { expectedReviewVersion, req
       await conn.commit()
       return requestState.responseData
     }
+    if (receiptVersion != null) rejection = await beginInitRejection(conn, receiptVersion, requestState, batchId)
     if (Number(batch.status) !== 6) {
       throw new AppError(
         '期初核实批次须先提交 ERP 确认通过后，再由 PDA 执行最终落账',
@@ -1348,6 +1358,7 @@ async function completeInitBatch(batchId, operator, { expectedReviewVersion, req
     })
 
     const result = { id: Number(batchId), batchNo: batch.batch_no, status: 3 }
+    rejection = null
     await completeOperationRequest(conn, requestState, {
       data: result,
       message: '期初核实已完成并落账',
@@ -1363,7 +1374,8 @@ async function completeInitBatch(batchId, operator, { expectedReviewVersion, req
     } catch { /* ignore */ }
     return result
   } catch (e) {
-    await conn.rollback()
+    if (rejection) await rollbackInitWork(conn, rejection, e)
+    else await conn.rollback()
     throw e
   } finally {
     conn.release()

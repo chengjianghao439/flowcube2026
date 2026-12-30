@@ -587,6 +587,29 @@ async function run() {
         assert.equal(stale.status, 409, '旧页面或无版本核实不能覆盖已复扫标签')
         assert.equal(stale.data.code, expectedFormalVersion?.trim() ? 'FORMAL_SCANS_CHANGED' : 'FORMAL_VERSION_REQUIRED')
       }
+      // 对支持原键恢复的客户端，过期保存必须留下可复查的拒绝依据。
+      const checkResult = (actor, device, key, action) => http.get('/api/system/request-status/' + key + '?action=' + action,
+        { token: actor.token, headers: device.headers() })
+      const staleKey = randomRef('init-stale-key')
+      const verifyAction = 'stock_init.verify.' + itemId
+      const staleRequest = { ...staleBody, receiptVersion: 1, expectedFormalVersion: original.formalVersion }
+      const staleSave = await save(other, otherPda, staleRequest, staleKey)
+      assert.equal(staleSave.data.code, 'FORMAL_SCANS_CHANGED')
+      for (const query of [verifyAction, 'stock_init.verify', 'stock_init']) {
+        const receipt = await checkResult(other, otherPda, staleKey, query)
+        assert.equal(receipt.status, 200)
+        assert.equal(receipt.data.data.status, 'failed', '旧版实盘拒绝后应能核对原键')
+        assert.equal(receipt.data.data.data, null)
+        assert.equal(receipt.data.data.resourceType, 'stock_init_item')
+        assert.equal(receipt.data.data.resourceId, itemId)
+        assert.match(receipt.data.data.stockInitFailureFingerprint, /^[a-f0-9]{16}$/)
+      }
+      const anotherUser = await checkResult(warehouseOp, warehousePda, staleKey, verifyAction)
+      assert.equal(anotherUser.data.data.status, 'not_found')
+      assert.equal(anotherUser.data.data.stockInitReceiptVersion, 1)
+      assert.equal(anotherUser.data.data.stockInitFailureFingerprint, undefined)
+      const withCurrent = await save(other, otherPda, { ...staleRequest, expectedFormalVersion: confirmed.formalVersion }, staleKey)
+      assert.equal(withCurrent.status, 409, '同键已拒绝不能改用新依据重新执行')
       assert.ok(original.formalVersion)
       assert.notEqual(beforeConfirm.formalVersion, original.formalVersion)
       assert.notEqual(confirmed.formalVersion, beforeConfirm.formalVersion)
@@ -659,11 +682,32 @@ async function run() {
       assert.equal(Number(boxBBeforeComplete.status), 1)
       assert.equal(Number(boxBBeforeComplete.remaining_qty), 4)
 
+      const lostPostKey = randomRef('init-old-approval')
+      const postAction = 'stock_init.complete.' + batchId
+      const stalePost = await http.post(batchUrl + '/complete', {
+        token: warehouseOp.token, headers: warehousePda.headers({ 'X-Request-Key': lostPostKey }),
+        json: { receiptVersion: 1, expectedReviewVersion: '0'.repeat(64) },
+      })
+      assert.equal(stalePost.data.code, 'STOCK_INIT_REVIEW_CHANGED')
+      const declined = await checkResult(warehouseOp, warehousePda, lostPostKey, postAction)
+      assert.equal(declined.data.data.status, 'failed', '落账版本冲突应能复查原键')
+      assert.equal(declined.data.data.resourceType, 'stock_init_batch')
+      assert.equal(declined.data.data.resourceId, batchId)
+      assert.equal(declined.data.data.data, null)
+      assert.match(declined.data.data.stockInitFailureFingerprint, /^[a-f0-9]{16}$/)
+      const blockedPost = await http.post(batchUrl + '/complete', {
+        token: warehouseOp.token, headers: warehousePda.headers({ 'X-Request-Key': lostPostKey }),
+        json: { ...await reviewBody(http, warehouseOp.token, batchId, warehousePda.headers()), receiptVersion: 1 },
+      })
+      assert.equal(blockedPost.status, 409)
+      const [[stillActive]] = await pool.query('SELECT status, remaining_qty FROM inventory_containers WHERE id = ?', [boxB.id])
+      assert.deepEqual(stillActive, boxBBeforeComplete)
+
       // 3.7 PDA 执行最终落账（6→3）：boxB 清零 EMPTY(2)，boxA 保持 6，总库存 = 6
       const compRes = await http.post(`/api/import/stock-batches/${batchId}/complete`, {
         token: warehouseOp.token,
         headers: warehousePda.headers({ 'X-Request-Key': randomRef('init-comp') }),
-        json: await reviewBody(http, warehouseOp.token, batchId, warehousePda.headers()),
+        json: { ...await reviewBody(http, warehouseOp.token, batchId, warehousePda.headers()), receiptVersion: 1 },
       })
       assert.ok(compRes.ok && Number(compRes.data.data.status) === 3, `期初落账失败: ${JSON.stringify(compRes.data)}`)
       const [[boxBAfter]] = await pool.query('SELECT status, remaining_qty FROM inventory_containers WHERE id = ?', [boxB.id])

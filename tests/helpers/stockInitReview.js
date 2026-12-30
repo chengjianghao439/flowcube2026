@@ -12,6 +12,67 @@ async function reviewBody(http, token, id, headers = {}) {
 
 function registerInitReviewChecks(test, { init, conn, operator, prepare }) {
   const read = c => init.getInitBatchById(c.id, [c.wh])
+  test('期初拒绝保存点撤销已写入的业务变化，保留同一事务的失败回执', async f => {
+    const c = await prepare(f, 2)
+    const { beginResourceOperationRequest } = require('../../backend/src/utils/operationRequest')
+    const { beginInitRejection, rollbackInitWork } = require('../../backend/src/modules/import/stock-init-rejection')
+    const AppError = require('../../backend/src/utils/AppError')
+    const requestKey = c.options.requestKey + '-partial'
+    const original = await read(c)
+    // 使用同一测试库的服务事务适配器，保留包住整例数据的外层回滚。
+    const transaction = await require('../../backend/src/config/db').pool.getConnection()
+    try {
+      await transaction.beginTransaction()
+      const state = await beginResourceOperationRequest(transaction, {
+        requestKey, action: 'stock_init.verify', userId: operator.userId, resourceType: 'stock_init_item',
+        resourceId: c.old.id, intent: { body: { batchId: c.id, itemId: c.old.id } },
+      })
+      const guard = await beginInitRejection(transaction, 1, state, c.id, c.old.id)
+      await transaction.query('UPDATE stock_init_items SET verified_qty=1.25 WHERE id=?', [c.old.id])
+      await transaction.query('UPDATE inventory_containers SET remaining_qty=0 WHERE id=?', [c.box.id])
+      await rollbackInitWork(transaction, guard, new AppError('模拟核实业务拒绝', 409))
+    } catch (e) {
+      await transaction.rollback()
+      throw e
+    } finally {
+      transaction.release()
+    }
+    await c.unchanged()
+    assert.equal((await read(c)).reviewVersion, original.reviewVersion)
+    const [[row]] = await conn.query('SELECT status, resource_id FROM operation_requests WHERE request_key=?', [requestKey])
+    assert.equal(row.status, 2)
+    assert.equal(Number(row.resource_id), c.old.id)
+  })
+
+  test('新版落账拒绝只留原键终态，不改库存、流水或审批记录', async f => {
+    const c = await prepare(f, 6)
+    const batch = await read(c)
+    const requestKey = c.options.requestKey + '-refusal'
+    const attempt = expectedReviewVersion => init.completeInitBatch(c.id, operator,
+      { ...c.options, requestKey, expectedReviewVersion, receiptVersion: 1 })
+    const stale = 'f'.repeat(64)
+    await assert.rejects(attempt(stale), { code: 'STOCK_INIT_REVIEW_CHANGED' })
+    const fetchResult = async () => {
+      const [rows] = await conn.query(
+        'SELECT status, resource_type, resource_id, request_fingerprint, response_json FROM operation_requests WHERE request_key = ? AND user_id = ? AND action = ?',
+        [requestKey, operator.userId, 'stock_init.complete.' + c.id])
+      assert.equal(rows.length, 1, '拒绝后应留唯一的原操作回执')
+      return rows[0]
+    }
+    const { creationFingerprint } = require('../../backend/src/utils/operationRequest')
+    assert.deepEqual(await fetchResult(), {
+      status: 2, resource_type: 'stock_init_batch', resource_id: c.id, response_json: null,
+      request_fingerprint: creationFingerprint({ version: 1, action: 'stock_init.complete.' + c.id, body: { reviewVersion: stale } }),
+    })
+    await assert.rejects(attempt(batch.reviewVersion), { statusCode: 409 })
+    await c.unchanged()
+    assert.equal((await read(c)).reviewVersion, batch.reviewVersion)
+    const done = await init.completeInitBatch(c.id, operator, { ...c.options, receiptVersion: 1, expectedReviewVersion: batch.reviewVersion })
+    assert.equal(done.status, 3)
+    assert.equal((await fetchResult()).status, 2)
+    assert.equal((await f.stock()).quantity, 0)
+  })
+
   const send = (c, fn, version) => fn(c, { ...c.options, expectedReviewVersion: version })
   for (const [action, status, fn] of [
     ['送审', 2, (c, opt) => init.requestInitBatchApproval(c.id, operator, opt)],

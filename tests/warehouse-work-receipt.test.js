@@ -581,3 +581,54 @@ test('配置写入保留原仓，同键重放在作业仓已变或编码已改�
   assert.equal(old.replay.warning, 'A')
   await assert.rejects(configIntent(noRead, ctx, action, { warehouseId: 1 }), { code: 'IDEMPOTENCY_CONFLICT' })
 })
+
+for (const [base, type, table] of [
+  ['stock_init.verify', 'stock_init_item', 'stock_init_items'],
+  ['stock_init.complete', 'stock_init_batch', 'stock_init_batches'],
+]) {
+  test(base + ' 已拒绝也按原单据和当前账号、设备仓核对，不泄露失败内容', async () => {
+    const action = base + '.41', fingerprint = 'a12b34c56d78e90f'
+    const context = {
+      requestedAction: action, matchedAction: action, requestedKey: 'original', requestedUserId: 7,
+      isPda: true, pdaWarehouseId: 2,
+    }
+    const proof = { resource_type: type, resource_id: 41, request_fingerprint: fingerprint }
+    const check = async (record, change = {}, scope = [2], resource = { warehouse_id: 2, batch_id: 3 }) => {
+      const receipt = { status: 'failed', data: null, message: '未执行' }
+      const db = { async query(sql, args) {
+        if (sql.includes('FROM ' + table)) {
+          assert.match(sql, /deleted_at IS NULL/)
+          assert.deepEqual(args, [41])
+          return [resource ? [resource] : []]
+        }
+        assert.match(sql, /FROM operation_requests/)
+        assert.match(sql, /status\s*=\s*2/)
+        assert.deepEqual(args, ['original', action, 7])
+        return [record ? [record] : []]
+      } }
+      await work.assertWorkReceipt(db, receipt, scope, { ...context, ...change })
+      return receipt
+    }
+    for (const requestedAction of [action, base, 'stock_init']) {
+      assert.deepEqual(await check(proof, { requestedAction }), {
+        status: 'failed', data: null, message: '未执行',
+        resourceType: type, resourceId: 41, stockInitFailureFingerprint: fingerprint,
+      })
+    }
+    await assert.rejects(check(proof, {}, []), denied)
+    await assert.rejects(check(proof, { pdaWarehouseId: 3 }), wrongDevice)
+    await assert.rejects(check(proof, { requestedAction: base + '.40' }), inconsistent)
+    const legacy = { status: 'failed', data: null, message: '未执行' }
+    await work.assertWorkReceipt(noRead, legacy, [2], { ...context, matchedAction: base })
+    assert.deepEqual(legacy, { status: 'failed', data: null, message: '未执行' })
+    for (const matchedAction of [base + '.41.2', base + '.x', base + ':41']) {
+      await assert.rejects(check(proof, { matchedAction }), inconsistent)
+    }
+    await assert.rejects(check(proof, {}, [2], null), inconsistent)
+    await assert.rejects(check(null), inconsistent)
+    for (const bad of [{ resource_type: 'other' }, { resource_id: 42 }, { request_fingerprint: null }, { request_fingerprint: 'x' }]) {
+      await assert.rejects(check({ ...proof, ...bad }), inconsistent)
+    }
+    await assert.rejects(work.assertWorkReceipt(noRead, { status: 'failed', data: { id: 41 } }, [2], context), inconsistent)
+  })
+}
