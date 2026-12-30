@@ -1,0 +1,94 @@
+'use strict'
+
+const AppError = require('../../utils/AppError')
+const { hasTooManyDecimals } = require('../../utils/qtyPrecision')
+
+function parseSnapshot(raw) {
+  if (typeof raw === 'string') {
+    try { raw = JSON.parse(raw) } catch { return null }
+  }
+  return Array.isArray(raw) ? raw : null
+}
+
+function mismatch() {
+  throw new AppError('期初逐箱记录与核实依据或总量不一致，请退回 PDA 重新核实', 409, 'STOCK_INIT_EVIDENCE_MISMATCH')
+}
+
+function units(value) {
+  if (typeof value !== 'number' && !(typeof value === 'string' && /^\d+(?:\.\d+)?$/.test(value))) mismatch()
+  if (hasTooManyDecimals(value)) mismatch()
+  const n = Math.round(Number(value) * 100)
+  if (!Number.isSafeInteger(n) || n < 0) mismatch()
+  return n
+}
+
+function boxId(id, barcode) {
+  if (typeof id !== 'number' && !(typeof id === 'string' && /^\d+$/.test(id))) mismatch()
+  const cid = Number(id)
+  if (!Number.isSafeInteger(cid) || cid <= 0 || typeof barcode !== 'string' || !barcode.trim()) mismatch()
+  return cid
+}
+
+// 一次按批次读取的明细与逐箱记录。导入目标仅供对照，不替代 PDA 实盘量。
+function checkInitEvidence(items, scans) {
+  const unconfirmed = scans.filter(s => s.entry_type === 'new_container' && !s.label_confirmed_at)
+  if (unconfirmed.length) {
+    throw new AppError(`还有 ${unconfirmed.length} 个新建期初条码（如 ${unconfirmed[0].barcode}）未复扫确认标签`, 409, 'STOCK_INIT_LABELS_UNCONFIRMED')
+  }
+
+  const result = new Map()
+  for (const item of items) {
+    const snapshot = parseSnapshot(item.verified_snapshot_json)
+    if (!snapshot) {
+      throw new AppError(`商品「${item.product_name}」缺少核实依据，请在 PDA 重新核实后再落账`, 409, 'STOCK_INIT_REVERIFY_REQUIRED')
+    }
+    result.set(Number(item.id), { itemScans: [], snapshot })
+  }
+  const scanned = new Set()
+  for (const scan of scans) {
+    const group = result.get(Number(scan.item_id))
+    const id = boxId(scan.container_id, scan.barcode)
+    if (!group || scanned.has(id)) mismatch()
+    scanned.add(id)
+    group.itemScans.push(scan)
+  }
+  for (const item of items) {
+    const { itemScans, snapshot } = result.get(Number(item.id))
+    const original = new Map()
+    for (const box of snapshot) {
+      const id = boxId(box?.containerId, box?.barcode)
+      if (original.has(id)) mismatch()
+      units(box.remainingQty)
+      original.set(id, box.barcode)
+    }
+    if (![0, 1, '0', '1'].includes(item.zero_confirmed)) mismatch()
+    const zero = Number(item.zero_confirmed) === 1
+    if (!zero && !itemScans.length) mismatch()
+    let total = 0
+    for (const scan of itemScans) {
+      const id = Number(scan.container_id)
+      const qty = units(scan.qty)
+      if (scan.entry_type === 'new_container') {
+        if (zero || qty === 0 || original.has(id)) mismatch()
+      } else {
+        if (scan.entry_type !== 'existing' && scan.entry_type !== 'missing') mismatch()
+        if (!original.has(id)) {
+          throw new AppError('存在核实依据之外的已扫条码，请在 PDA 重新核实', 409, 'STOCK_INIT_SNAPSHOT_CHANGED')
+        }
+        if (original.get(id) !== scan.barcode) mismatch()
+        if (scan.entry_type === 'missing') {
+          if (qty !== 0 || !String(scan.missing_reason || '').trim()) mismatch()
+        } else if (zero) mismatch()
+        original.delete(id)
+      }
+      total += qty
+    }
+    if (original.size) {
+      throw new AppError(`商品「${item.product_name}」有条码未逐箱核实或登记缺失原因，禁止直接清零`, 409, 'STOCK_INIT_UNSCANNED_BOXES_REMAINING')
+    }
+    if (total !== units(item.verified_qty)) mismatch()
+  }
+  return result
+}
+
+module.exports = { parseSnapshot, checkInitEvidence }

@@ -1,6 +1,7 @@
 const { createHash } = require('node:crypto')
 const { pool } = require('../../config/db')
 const AppError = require('../../utils/AppError')
+const { parseSnapshot, checkInitEvidence } = require('./stock-init-evidence')
 const { assertQtyPrecision, assertQtyScale, hasTooManyDecimals } = require('../../utils/qtyPrecision')
 const { roundQty } = require('../../utils/unitConversion')
 const { scopeFilter, assertInScope } = require('../../utils/warehouseScope')
@@ -24,20 +25,6 @@ const BATCH_STATUS_NAME = {
   4: '已取消',
   5: '待ERP确认',
   6: 'ERP已确认待落账',
-}
-
-function parseSnapshot(raw) {
-  if (raw == null) return null
-  if (Array.isArray(raw)) return raw
-  if (typeof raw === 'string') {
-    try {
-      const parsed = JSON.parse(raw)
-      return Array.isArray(parsed) ? parsed : null
-    } catch {
-      return null
-    }
-  }
-  return null
 }
 
 /**
@@ -942,6 +929,18 @@ async function findDriftedItemsInTx(conn, batch, items) {
   return driftedItems
 }
 
+// 持有批次锁后才读取整批核实依据。送审、批准、落账都从当前行重新核对。
+async function readVerifiedInitBatch(conn, batchId) {
+  const [items] = await conn.query('SELECT * FROM stock_init_items WHERE batch_id = ? ORDER BY id ASC FOR UPDATE', [batchId])
+  if (!items.length) throw new AppError('期初批次无明细', 400)
+  const unverified = items.filter(i => Number(i.status) !== 2 || i.verified_qty == null)
+  if (unverified.length) {
+    throw new AppError(`还有 ${unverified.length} 个商品尚未完成现场核实`, 400, 'STOCK_INIT_ITEMS_UNVERIFIED')
+  }
+  const [scans] = await conn.query('SELECT * FROM stock_init_scans WHERE batch_id = ? ORDER BY id ASC FOR UPDATE', [batchId])
+  return { items, evidence: checkInitEvidence(items, scans) }
+}
+
 /**
  * PDA 提交期初核实批次给 ERP 确认（1/2 → 5，零库存写入）：
  * 全部商品核实且新建条码复扫确认后，交由 ERP 逐箱审核差异再放行 PDA 落账。
@@ -967,18 +966,7 @@ async function requestInitBatchApproval(batchId, operator, { scopeWarehouseIds =
     }
     await assertInitWarehousePresent(conn, batch.warehouse_id)
 
-    const [items] = await conn.query('SELECT * FROM stock_init_items WHERE batch_id = ? ORDER BY id ASC FOR UPDATE', [batchId])
-    if (!items.length) throw new AppError('期初批次无明细', 400)
-    const unverified = items.filter(i => Number(i.status) !== 2 || i.verified_qty == null)
-    if (unverified.length) {
-      throw new AppError(`还有 ${unverified.length} 个商品尚未完成现场核实`, 400, 'STOCK_INIT_ITEMS_UNVERIFIED')
-    }
-    const [scans] = await conn.query('SELECT * FROM stock_init_scans WHERE batch_id = ? ORDER BY id ASC FOR UPDATE', [batchId])
-    const unconfirmedNew = scans.filter(s => s.entry_type === 'new_container' && !s.label_confirmed_at)
-    if (unconfirmedNew.length) {
-      throw new AppError(`还有 ${unconfirmedNew.length} 个新建期初条码（如 ${unconfirmedNew[0].barcode}）未复扫确认标签`, 409, 'STOCK_INIT_LABELS_UNCONFIRMED')
-    }
-
+    const { items } = await readVerifiedInitBatch(conn, batchId)
     const driftedItems = await findDriftedItemsInTx(conn, batch, items)
     if (driftedItems.length) {
       const sample = driftedItems[0]
@@ -1029,7 +1017,7 @@ async function approveInitBatch(batchId, operator, { scopeWarehouseIds = null } 
       throw new AppError('仅待 ERP 确认状态的期初批次可执行确认通过', 409)
     }
     await assertInitWarehousePresent(conn, batch.warehouse_id)
-    const [items] = await conn.query('SELECT * FROM stock_init_items WHERE batch_id = ? ORDER BY id ASC FOR SHARE', [batchId])
+    const { items } = await readVerifiedInitBatch(conn, batchId)
     const driftedItems = await findDriftedItemsInTx(conn, batch, items)
     if (driftedItems.length) {
       const sample = driftedItems[0]
@@ -1210,35 +1198,15 @@ async function completeInitBatch(batchId, operator, { requestKey, scopeWarehouse
     }
     await assertInitWarehousePresent(conn, batch.warehouse_id)
 
-    const [items] = await conn.query('SELECT * FROM stock_init_items WHERE batch_id = ? ORDER BY id ASC FOR UPDATE', [batchId])
-    if (!items.length) throw new AppError('期初批次无明细', 400)
-    const unverified = items.filter(i => Number(i.status) !== 2 || i.verified_qty == null)
-    if (unverified.length) {
-      throw new AppError(`还有 ${unverified.length} 个商品尚未完成现场核实`, 400, 'STOCK_INIT_ITEMS_UNVERIFIED')
-    }
-
-    const [scans] = await conn.query('SELECT * FROM stock_init_scans WHERE batch_id = ? ORDER BY id ASC FOR UPDATE', [batchId])
-    const unconfirmedNew = scans.filter(s => s.entry_type === 'new_container' && !s.label_confirmed_at)
-    if (unconfirmedNew.length) {
-      throw new AppError(`还有 ${unconfirmedNew.length} 个新建期初条码（如 ${unconfirmedNew[0].barcode}）未复扫确认标签`, 409, 'STOCK_INIT_LABELS_UNCONFIRMED')
-    }
-
+    const { items, evidence } = await readVerifiedInitBatch(conn, batchId)
     const lockProductIds = [...new Set(items.map(i => Number(i.product_id)))].sort((a, b) => a - b)
     const stockLocks = new Map()
     for (const pid of lockProductIds) {
       stockLocks.set(pid, await lockStockDimension(conn, pid, Number(batch.warehouse_id), { locateExisting: true }))
     }
 
-    const scansByItem = new Map()
-    for (const s of scans) {
-      const iid = Number(s.item_id)
-      const arr = scansByItem.get(iid) || []
-      arr.push(s)
-      scansByItem.set(iid, arr)
-    }
-
     for (const item of items) {
-      const itemScans = scansByItem.get(Number(item.id)) || []
+      const { itemScans, snapshot } = evidence.get(Number(item.id))
       // 已按商品顺序取得维度锁。领取回执后的旧快照可能漏掉等锁期间提交的上架，
       // 流水前量必须从当前锁定的行读取，不能把这段增量再计到期初。
       const [[stockBeforeRow]] = await conn.query(
@@ -1249,26 +1217,11 @@ async function completeInitBatch(batchId, operator, { requestKey, scopeWarehouse
       const existingMap = new Map(
         itemScans.filter(s => s.entry_type === 'existing').map(s => [Number(s.container_id), roundQty(Number(s.qty))]),
       )
-      const missingSet = new Set(
-        itemScans.filter(s => s.entry_type === 'missing').map(s => Number(s.container_id)),
-      )
       const newScans = itemScans.filter(s => s.entry_type === 'new_container')
       const newTotal = roundQty(newScans.reduce((sum, s) => sum + roundQty(Number(s.qty)), 0))
 
       // 仅按核实时记录的本仓未锁定在库条码集合对账；核实之后新上架的在库条码绝对不触碰。
-      const snapshot = parseSnapshot(item.verified_snapshot_json)
-      if (!snapshot) {
-        throw new AppError(`商品「${item.product_name}」缺少核实依据，请在 PDA 重新核实后再落账`, 409, 'STOCK_INIT_REVERIFY_REQUIRED')
-      }
-
-      const snapshotIds = snapshot.map(s => Number(s.containerId)).filter(id => Number.isSafeInteger(id) && id > 0)
-      const snapshotSet = new Set(snapshotIds)
-      for (const cid of existingMap.keys()) {
-        if (!snapshotSet.has(cid)) {
-          throw new AppError(`商品「${item.product_name}」存在核实依据之外的已扫条码，请在 PDA 重新核实后再落账`, 409, 'STOCK_INIT_SNAPSHOT_CHANGED')
-        }
-      }
-
+      const snapshotIds = snapshot.map(s => Number(s.containerId))
       const updates = []
       let netDelta = newTotal
       if (snapshotIds.length > 0) {
@@ -1296,9 +1249,7 @@ async function completeInitBatch(batchId, operator, { requestKey, scopeWarehouse
           ) {
             throw new AppError(`商品「${item.product_name}」条码 ${snap.barcode} 在核实后发生变动或已被锁定，请在 PDA 重新核实后再落账`, 409, 'STOCK_INIT_SNAPSHOT_CHANGED')
           }
-          if (!existingMap.has(cid) && !missingSet.has(cid)) {
-            throw new AppError(`商品「${item.product_name}」条码 ${snap.barcode} 未逐箱核实或登记缺失原因，禁止直接清零`, 409, 'STOCK_INIT_UNSCANNED_BOXES_REMAINING')
-          }
+          // 核对通过后，依据内没有实扫记录的箱子均有显式缺失登记。
           const nextQty = existingMap.has(cid) ? existingMap.get(cid) : 0
           netDelta = roundQty(netDelta + (nextQty - expectedQty))
           if (Math.abs(nextQty - expectedQty) > 1e-6) {

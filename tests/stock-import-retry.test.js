@@ -126,6 +126,7 @@ function fixture({ inputRows = batchRows, failSecondConnection = true, rejectFir
     'node:crypto': crypto,
     '../../config/db': { pool },
     '../../utils/AppError': AppError,
+    './stock-init-evidence': require('../backend/src/modules/import/stock-init-evidence'),
     './importBudget': { parseBudgetedRows: async () => inputRows },
     '../../utils/qtyPrecision': { assertQtyPrecision: async () => {} },
     '../../utils/unitConversion': require('../backend/src/utils/unitConversion'),
@@ -197,7 +198,7 @@ function initFixture(status, { deleted = true, replay = false } = {}) {
       }
       if (sql.includes('SELECT container_id FROM stock_init_scans')) return [[]]
       if (!deleted && sql.startsWith('SELECT * FROM stock_init_items')) {
-        return [[{ id: 12, product_id: 11, status: 2, verified_qty: 0, verified_snapshot_json: '[]' }]]
+        return [[{ id: 12, product_id: 11, status: 2, verified_qty: 0, zero_confirmed: 1, verified_snapshot_json: '[]' }]]
       }
       if (!deleted && /FROM (stock_init_scans|inventory_containers)/.test(sql)) return [[]]
       assert.fail(sql)
@@ -514,4 +515,43 @@ test('数值编码 0 和文本编码 0 一致，空编码仍不能暂存', async
   assert.equal(targets.get('0'), 7)
   assert.equal(data.errors.length, 1)
   assert.match(data.errors[0], /^第4行.*商品编码/)
+})
+
+test('期初按箱核对核实量，允许导入目标差异、显式零实盘、原箱实扫为零和两位小数', () => {
+  const { checkInitEvidence } = require('../backend/src/modules/import/stock-init-evidence')
+  const snapshot = [{ containerId: 41, barcode: 'A', remainingQty: 12.2 }, { containerId: 42, barcode: 'B', remainingQty: 1 }]
+  const row = { id: 7, product_id: 1, target_qty: 17, verified_qty: '0.30', zero_confirmed: 0, verified_snapshot_json: JSON.stringify(snapshot) }
+  const counted = { entry_type: 'existing', item_id: 7, container_id: 41, barcode: 'A', qty: 0.1 }
+  const lost = { entry_type: 'missing', item_id: 7, container_id: 42, barcode: 'B', qty: 0, missing_reason: '清点后未找到' }
+  const created = { entry_type: 'new_container', item_id: 7, container_id: 43, barcode: 'C', qty: 0.2, label_confirmed_at: '2026-01-01' }
+  const valid = [counted, lost, created]
+  const check = (scans, changes) => checkInitEvidence([{ ...row, ...changes }], scans)
+  assert.deepEqual(check(valid).get(7).snapshot, snapshot)
+  check([{ ...counted, qty: 0 }, lost], { verified_qty: 0 })
+  check([{ ...lost, barcode: 'A', container_id: 41 }, lost], { verified_qty: 0, zero_confirmed: 1 })
+  check([], { verified_qty: 0, zero_confirmed: 1, verified_snapshot_json: [] })
+  for (const [label, scans, changes] of [
+    ['多一分', valid, { verified_qty: 0.31 }],
+    ['零实盘标记异常', valid, { zero_confirmed: 2 }],
+    ['依据箱号错误', valid, { verified_snapshot_json: [{ ...snapshot[0], containerId: [41] }, snapshot[1]] }],
+    ['原依据数量错误', valid, { verified_snapshot_json: [{ ...snapshot[0], remainingQty: '0x2' }, snapshot[1]] }],
+    ['一箱两次', [...valid, lost]],
+    ['既缺又扫', [...valid, { ...lost, entry_type: 'existing' }]],
+    ['新标冒用原箱', [counted, lost, { ...created, container_id: 41 }]],
+    ['孤立明细', [...valid, { ...lost, item_id: 8, container_id: 44 }]],
+    ['缺失无原因', [counted, { ...lost, missing_reason: '  ' }, created]],
+    ['缺失带数量', [counted, { ...lost, qty: 1 }, created]],
+    ['原箱错码', [{ ...counted, barcode: 'B' }, lost, created]],
+    ['多出一种扫描', [...valid, { ...lost, container_id: 44, entry_type: 'other' }]],
+    ['零实盘仍有新箱', valid, { zero_confirmed: 1 }],
+    ['零实盘无记录也无确认', [], { verified_qty: 0, verified_snapshot_json: [] }],
+    ['新箱数量为零', [counted, lost, { ...created, qty: 0 }], { verified_qty: 0.1 }],
+    ['正负抵销', [{ ...counted, qty: -0.2 }, lost, { ...created, qty: 0.5 }]],
+    ['原依据重复', valid, { verified_snapshot_json: [...snapshot, snapshot[0]] }],
+    ['原依据异常数量', valid, { verified_snapshot_json: [{ ...snapshot[0], remainingQty: 'NaN' }, snapshot[1]] }],
+    ['原依据多位小数', valid, { verified_snapshot_json: [{ ...snapshot[0], remainingQty: '1.001' }, snapshot[1]] }],
+  ]) assert.throws(() => check(scans, changes), { statusCode: 409, code: 'STOCK_INIT_EVIDENCE_MISMATCH' }, label)
+  assert.throws(() => check([counted, created]), { code: 'STOCK_INIT_UNSCANNED_BOXES_REMAINING' })
+  assert.throws(() => check(valid, { verified_snapshot_json: null }), { code: 'STOCK_INIT_REVERIFY_REQUIRED' })
+  assert.throws(() => check([counted, lost, { ...created, label_confirmed_at: null }]), { code: 'STOCK_INIT_LABELS_UNCONFIRMED' })
 })

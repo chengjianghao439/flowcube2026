@@ -756,6 +756,9 @@ async function run() {
       })
       assert.ok(confirmRes.ok, `PDA 复扫确认条码失败: ${JSON.stringify(confirmRes.data)}`)
 
+      const key = randomRef('init-complete')
+      const proof = require('./helpers/stockInitEvidence').stockInitEvidence(ctx, token, batch.id, item.id, scanRow.id, key)
+      if (!concurrent) await proof.discrepancy('request-approval', 2)
       const reqAppRes = await http.post(`/api/import/stock-batches/${batch.id}/request-approval`, {
         token,
         headers: pdaHeaders(),
@@ -763,13 +766,14 @@ async function run() {
       })
       assert.ok(reqAppRes.ok, `PDA 提交期初差异确认失败: ${JSON.stringify(reqAppRes.data)}`)
 
+      if (!concurrent) await proof.discrepancy('approve', 5)
       const erpAppRes = await http.post(`/api/import/stock-batches/${batch.id}/approve`, {
         token,
         json: {},
       })
       assert.ok(erpAppRes.ok, `ERP 确认期初差异失败: ${JSON.stringify(erpAppRes.data)}`)
 
-      const key = randomRef('init-complete')
+      if (!concurrent) await proof.discrepancy('complete', 6)
       const complete = () => http.post(`/api/import/stock-batches/${batch.id}/complete`, {
         token,
         headers: { ...pdaHeaders(), 'X-Request-Key': key },
