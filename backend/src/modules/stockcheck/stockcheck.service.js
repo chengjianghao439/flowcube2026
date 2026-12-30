@@ -104,6 +104,8 @@ async function create({ warehouseId, warehouseName, remark, operator, scopeWareh
       },
     }) : null
     if (requestState?.replay) {
+      const receipt = await require('../../utils/creationReplay').readCreationBinding(conn, requestState)
+      await require('./stockcheck.create-receipt').assertStockcheckCreateResult(conn, receipt, scopeWarehouseIds, { lock: true, warehouseId })
       if (!borrowedConnection) await conn.rollback()
       return requestState.responseData
     }

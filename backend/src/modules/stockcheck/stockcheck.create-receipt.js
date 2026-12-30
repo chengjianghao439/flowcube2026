@@ -11,7 +11,7 @@ function positiveId(value) {
   return Number.isSafeInteger(id) && id > 0 ? id : null
 }
 
-async function assertStockcheckCreateResult(db, receipt, scopeWarehouseIds, { lock = false } = {}) {
+async function assertStockcheckCreateResult(db, receipt, scopeWarehouseIds, { lock = false, warehouseId } = {}) {
   const id = positiveId(receipt?.resourceId)
   if (receipt?.resourceType !== 'stockcheck' || !id || positiveId(receipt?.data?.id) !== id) throw invalid()
   const [[doc]] = await db.query(
@@ -22,6 +22,7 @@ async function assertStockcheckCreateResult(db, receipt, scopeWarehouseIds, { lo
     throw invalid()
   }
   assertInScope(scopeWarehouseIds, doc.warehouse_id, '盘点单')
+  if (warehouseId !== undefined && positiveId(warehouseId) !== positiveId(doc.warehouse_id)) throw invalid()
 }
 
 async function assertStockcheckCreateReceipt(db, receipt, scopeWarehouseIds, context = {}) {

@@ -669,3 +669,81 @@ test('R7(MySQL): 50 条受保护旧会话不阻挡第 51 条起清理，且 erro
   const [mixedProps] = await q('SELECT id FROM ai_action_proposals WHERE session_id = ?', [sMixed.id])
   assert.deepEqual(mixedProps.map(r => r.id), [pLegacyProt.id], '混合会话仅保留旧版待核提案并清理普通 rejected 提案')
 })
+
+// 兼容历史不带正文指纹的创建回执。每轮只改变本夹具自建的回执和账号仓域。
+for (const kind of ['stockcheck', 'transfer']) {
+  test('F08(MySQL): ' + kind + ' POST 重试复核原单、回执绑定和当前权限', async t => {
+    const base = kind + '.create'
+    const key = suffix + '-RETRY-' + kind
+    createdKeys.push(key)
+    const stock = kind === 'stockcheck'
+    const body = stock
+      ? { warehouseId: wh[0], warehouseName: suffix, remark: key }
+      : { fromWarehouseId: wh[0], fromWarehouseName: suffix, toWarehouseId: wh[1], toWarehouseName: suffix + 'B',
+          items: [{ productId, productCode: suffix + '_P', productName: '合成商品', unit: '个', quantity: 1 }], remark: key }
+    const submit = (input = body) => api('POST', '/api/' + kind, input, key)
+    const first = await submit()
+    assert.equal(first.status, 201)
+    const id = first.body.data.id
+    if (stock) createdCheckIds.push(id)
+    else createdTransferIds.push(id)
+    const [[row]] = await q('SELECT id,action,resource_type,resource_id FROM operation_requests WHERE request_key=? AND user_id=?', [key, uid])
+    assert.ok(row.action.startsWith(base + '.'))
+    assert.equal(Number(row.resource_id), Number(id))
+    await t.test('同仓同内容并发重试只回原单', async () => {
+      for (const retry of await Promise.all([submit(), submit()])) {
+        assert.equal(retry.status, 201)
+        assert.deepEqual(retry.body.data, first.body.data)
+      }
+    })
+    await t.test('回执的资源编号错一位时不能回放', async () => {
+      await q('UPDATE operation_requests SET resource_id=resource_id+1 WHERE id=?', [row.id])
+      try {
+        const invalid = await submit()
+        assert.equal(invalid.status, 409)
+        assert.equal(invalid.body.code, stock ? 'STOCKCHECK_CREATE_RECEIPT_INVALID' : 'TRANSFER_CREATE_RECEIPT_INVALID')
+      } finally { await q('UPDATE operation_requests SET resource_id=? WHERE id=?', [id, row.id]) }
+    })
+    if (!stock) await t.test('合法改单后按当前两端复核，保留一端则可查，原两端均撤离则拒绝', async () => {
+      try {
+        await q('UPDATE transfer_orders SET from_warehouse_id=? WHERE id=?', [wh[2], id])
+        const retry = await submit()
+        assert.equal(retry.status, 201)
+        assert.deepEqual(retry.body.data, first.body.data)
+        await q('DELETE FROM user_warehouse_scope WHERE user_id=? AND warehouse_id=?', [uid, wh[1]])
+        const denied = await submit()
+        assert.equal(denied.status, 403)
+        assert.equal(denied.body.code, 'WAREHOUSE_SCOPE_DENIED')
+      } finally {
+        await q('UPDATE transfer_orders SET from_warehouse_id=? WHERE id=?', [wh[0], id])
+        await q('INSERT IGNORE INTO user_warehouse_scope(user_id,warehouse_id) VALUES (?,?)', [uid, wh[1]])
+      }
+    })
+    await q('UPDATE operation_requests SET action=? WHERE id=?', [base, row.id])
+    await t.test('原仓仍有权限的旧版回执可以回放，另一个合法仓不能冒充原单', async () => {
+      const retry = await submit()
+      assert.equal(retry.status, 201)
+      assert.deepEqual(retry.body.data, first.body.data)
+      const changed = await submit(stock ? { ...body, warehouseId: wh[1] } : { ...body, toWarehouseId: wh[2] })
+      assert.equal(changed.status, 409)
+      assert.equal(changed.body.code, stock ? 'STOCKCHECK_CREATE_RECEIPT_INVALID' : 'TRANSFER_CREATE_RECEIPT_INVALID')
+    })
+    await t.test('撤销原单仓域后，当前有权的新仓请求不得带回旧仓结果', async () => {
+      await q('DELETE FROM user_warehouse_scope WHERE user_id=?', [uid])
+      await q('INSERT INTO user_warehouse_scope(user_id,warehouse_id) VALUES (?,?)', [uid, wh[2]])
+      try {
+        const denied = await submit(stock ? { ...body, warehouseId: wh[2] } : { ...body, fromWarehouseId: wh[2] })
+        assert.equal(denied.status, 403)
+        assert.equal(denied.body.code, 'WAREHOUSE_SCOPE_DENIED')
+        assert.equal(denied.body.data?.id, undefined)
+      } finally {
+        await q('DELETE FROM user_warehouse_scope WHERE user_id=?', [uid])
+        await q('INSERT INTO user_warehouse_scope(user_id,warehouse_id) VALUES (?,?),(?,?)', [uid, wh[0], uid, wh[1]])
+      }
+    })
+    const [[count]] = stock
+      ? await q('SELECT COUNT(*) AS n FROM inventory_checks WHERE remark=?', [key])
+      : await q('SELECT COUNT(*) AS n FROM transfer_orders WHERE remark=?', [key])
+    assert.equal(Number(count.n), 1)
+  })
+}
