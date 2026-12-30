@@ -35,6 +35,71 @@ module.exports = function registerLiveInitEvidence(test, { conn, unique, operato
     return { id, wh, box, old, item, options, verify, request, approve, complete, unchanged }
   }
 
+  test('期初多仓清单只读取有效组合，不混入另两组同款箱也不重复返回原箱', async f => {
+    const [wh2] = await conn.query('INSERT INTO inventory_warehouses(code,name) VALUES (?,?)', [unique('SECOND'), '回归二仓'])
+    const [prod] = await conn.query("INSERT INTO product_items(code,name,unit,sale_price_a,cost_price,allow_decimal_qty) VALUES (?,'期初回归','个',10,5,1)", [unique('TWO')])
+    const create = (productId, wh, active = 1) => seedOpening(conn, { productId, wh, ref: unique('PAIR'), active, pending: 0 })
+    const a = await create(f.productId, warehouse())
+    const b = await create(prod.insertId, wh2.insertId)
+    const same = await create(f.productId, warehouse())
+    const other = [await create(f.productId, wh2.insertId, 27), await create(prod.insertId, warehouse(), 31)]
+    await conn.query('UPDATE stock_init_batches SET status=3 WHERE id IN (?)', [other.map(row => row.id)])
+    const readIds = []
+    const original = conn.query
+    conn.query = async function (sql, ...args) {
+      const response = await original.call(this, sql, ...args)
+      if (/FROM inventory_containers c\b/i.test(sql)) readIds.push(response[0].map(r => r.id))
+      return response
+    }
+    try {
+      const list = await init.listPendingInitBatches([warehouse(), wh2.insertId])
+      const live = id => list.find(row => row.id === id).items[0].bookContainers.map(row => row.containerId)
+      assert.deepEqual(live(a.id), [a.boxes[0].id, same.boxes[0].id])
+      assert.deepEqual(live(b.id), [b.boxes[0].id])
+      assert.deepEqual(live(same.id), live(a.id))
+      assert.equal(readIds.length, 1)
+      assert.equal(readIds[0].length, 3, '两组应核维度只应取回三只有效箱')
+      assert.deepEqual(readIds[0], [a.boxes[0].id, b.boxes[0].id, same.boxes[0].id])
+    } finally {
+      conn.query = original
+    }
+  })
+
+  for (const reason of ['异仓', '已删除', '同仓']) {
+    test('期初清单与保存使用同仓在用库位关联，关联' + reason, async f => {
+      const c = await prepare(f, 2)
+      const [[{ location_id: loc }]] = await conn.query('SELECT location_id FROM inventory_containers WHERE id=?', [c.box.id])
+      if (reason === '异仓') {
+        const [wh] = await conn.query('INSERT INTO inventory_warehouses (code,name) VALUES (?,?)', [unique('OTHER'), '其他仓'])
+        await conn.query('UPDATE warehouse_locations SET warehouse_id=? WHERE id=?', [wh.insertId, loc])
+      } else if (reason === '已删除') {
+        await conn.query('UPDATE warehouse_locations SET deleted_at=NOW() WHERE id=?', [loc])
+      }
+      const code = reason === '同仓' ? c.old.bookContainers[0].locationCode : null
+      assert.ok(c.old.bookContainers[0].locationCode)
+      const row = await c.item()
+      assert.equal(row.bookContainers[0].locationCode, code)
+      if (reason !== '同仓') assert.notEqual(row.formalVersion, c.old.formalVersion)
+      await c.verify(row.formalVersion, true)
+      const fresh = await c.item()
+      assert.equal(fresh.verifiedSnapshot[0].locationCode, code)
+      assert.equal(fresh.scans[0].locationId, reason === '同仓' ? loc : null)
+      assert.equal(fresh.scans[0].locationCode, code)
+      assert.equal(fresh.evidenceInvalid, false)
+    })
+  }
+
+  test('期初不能接受应核清单以外的实盘箱，拒绝后状态与回执不变', async f => {
+    const c = await prepare(f, 2)
+    const [wh] = await conn.query('INSERT INTO inventory_warehouses (code,name) VALUES (?,?)', [unique('OTHER'), '其他仓'])
+    const other = await seedOpening(conn, { productId: f.productId, wh: wh.insertId, ref: unique('OUT'), active: 1, pending: 0 })
+    await assert.rejects(init.verifyInitItem(c.id, c.old.id, {
+      expectedFormalVersion: c.old.formalVersion,
+      existingScans: [c.box, other.boxes[0]].map(box => ({ containerId: box.id, qty: 0, reverified: true })),
+    }, operator, c.options), error => error.statusCode === 400 && !error.message.includes(other.boxes[0].barcode))
+    await c.unchanged()
+  })
+
   for (const [title, status, kind] of [
     ['空原箱记录', 5, 'row'], ['历史快照缺失', 6, 'none'], ['逐箱与实盘量不符', 5, 'total'],
     ['快照漏箱', 6, 'lost'], ['原箱数量格式不合法', 2, 'qty'],

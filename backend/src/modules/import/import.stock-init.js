@@ -1,6 +1,7 @@
 const { createHash } = require('node:crypto')
 const { pool } = require('../../config/db')
 const AppError = require('../../utils/AppError')
+const { withReadSnapshot } = require('../../utils/readSnapshot')
 const {
   parseSnapshot, originalBoxChanged, changedOriginalBoxes, checkInitEvidence, inspectInitEvidence, lockInitLabels, updateInitLabels,
 } = require('./stock-init-evidence')
@@ -137,9 +138,10 @@ async function lockInitItem(conn, batch, itemId, quantities = []) {
   }
   // 读取核实当下该仓未锁定在库条码作为落账依据，后续新上架条码不会被误清零
   const [bookActiveRows] = await conn.query(
-    `SELECT c.id, c.barcode, c.remaining_qty, c.location_id, loc.code AS location_code
+    `SELECT c.id, c.barcode, c.remaining_qty, loc.id AS location_id, loc.code AS location_code
        FROM inventory_containers c
        LEFT JOIN warehouse_locations loc ON loc.id = c.location_id
+         AND loc.warehouse_id = c.warehouse_id AND loc.deleted_at IS NULL
       WHERE c.product_id = ? AND c.warehouse_id = ? AND c.status = ? AND c.deleted_at IS NULL
         AND c.locked_by_task_id IS NULL AND c.transfer_order_id IS NULL
       ORDER BY c.id ASC FOR SHARE`,
@@ -182,7 +184,7 @@ function scansPerItem(items, scans) {
   return byItem
 }
 
-async function hydrateBatches(rows) {
+async function hydrateBatches(conn, rows) {
   const ids = rows.map(r => Number(r.id))
   const batchById = new Map(rows.map(r => [Number(r.id), r]))
   const itemsByBatch = new Map()
@@ -190,18 +192,18 @@ async function hydrateBatches(rows) {
   const existingWarehouses = new Set()
 
   if (ids.length) {
-    const [warehouses] = await pool.query(
+    const [warehouses] = await conn.query(
       'SELECT id FROM inventory_warehouses WHERE id IN (?) AND deleted_at IS NULL',
       [[...new Set(rows.map(r => Number(r.warehouse_id)))]],
     )
     for (const w of warehouses) existingWarehouses.add(Number(w.id))
-    const [itemRows] = await pool.query(
+    const [itemRows] = await conn.query(
       `SELECT i.*, p.allow_decimal_qty FROM stock_init_items i
          LEFT JOIN product_items p ON p.id = i.product_id
         WHERE i.batch_id IN (?) ORDER BY i.id ASC`,
       [ids],
     )
-    const [scanRows] = await pool.query(
+    const [scanRows] = await conn.query(
       'SELECT * FROM stock_init_scans WHERE batch_id IN (?) ORDER BY id ASC',
       [ids],
     )
@@ -209,32 +211,33 @@ async function hydrateBatches(rows) {
 
     // 展开到箱：为未完结批次的每条商品拉取当前本仓未锁定在库箱清单，供 PDA 逐箱核实、杜绝漏扫
     const activeBatchIds = new Set(rows.filter(r => [1, 2, 5, 6].includes(Number(r.status))).map(r => Number(r.id)))
-    const activeItems = itemRows.filter(it => activeBatchIds.has(Number(it.batch_id)))
-    if (activeItems.length) {
-      const productIds = [...new Set(activeItems.map(it => Number(it.product_id)))]
-      const warehouseIds = [...new Set(activeItems.map(it => Number(batchById.get(Number(it.batch_id)).warehouse_id)).filter(Boolean))]
-      if (productIds.length && warehouseIds.length) {
-        const [cRows] = await pool.query(
-          `SELECT c.id, c.barcode, c.product_id, c.warehouse_id, c.remaining_qty, loc.code AS location_code
-             FROM inventory_containers c
-             LEFT JOIN warehouse_locations loc ON loc.id = c.location_id
-            WHERE c.product_id IN (?) AND c.warehouse_id IN (?)
-              AND c.status = ? AND c.deleted_at IS NULL
-              AND c.locked_by_task_id IS NULL AND c.transfer_order_id IS NULL
-            ORDER BY c.id ASC`,
-          [productIds, warehouseIds, CONTAINER_STATUS.ACTIVE],
-        )
-        for (const c of cRows) {
-          const key = `${Number(c.warehouse_id)}:${Number(c.product_id)}`
-          const arr = bookContainersByKey.get(key) || []
-          arr.push({
-            containerId: Number(c.id),
-            barcode: c.barcode,
-            locationCode: c.location_code || null,
-            remainingQty: roundQty(Number(c.remaining_qty)),
-          })
-          bookContainersByKey.set(key, arr)
-        }
+    if (itemRows.some(it => activeBatchIds.has(Number(it.batch_id)))) {
+      // 只取清单中真实存在的商品和仓库组合，避免两组 IN 各取全集。多个批次共享同一组箱。
+      const [cRows] = await conn.query(
+        `SELECT c.id, c.barcode, c.product_id, c.warehouse_id, c.remaining_qty, loc.code AS location_code
+           FROM inventory_containers c
+           JOIN (
+             SELECT DISTINCT i.product_id, b.warehouse_id
+               FROM stock_init_items i JOIN stock_init_batches b ON b.id = i.batch_id
+              WHERE b.id IN (?) AND b.deleted_at IS NULL
+           ) d ON d.product_id = c.product_id AND d.warehouse_id = c.warehouse_id
+           LEFT JOIN warehouse_locations loc ON loc.id = c.location_id
+             AND loc.warehouse_id = c.warehouse_id AND loc.deleted_at IS NULL
+          WHERE c.status = ? AND c.deleted_at IS NULL
+            AND c.locked_by_task_id IS NULL AND c.transfer_order_id IS NULL
+          ORDER BY c.id ASC`,
+        [[...activeBatchIds], CONTAINER_STATUS.ACTIVE],
+      )
+      for (const c of cRows) {
+        const key = `${Number(c.warehouse_id)}:${Number(c.product_id)}`
+        const arr = bookContainersByKey.get(key) || []
+        arr.push({
+          containerId: Number(c.id),
+          barcode: c.barcode,
+          locationCode: c.location_code || null,
+          remainingQty: roundQty(Number(c.remaining_qty)),
+        })
+        bookContainersByKey.set(key, arr)
       }
     }
 
@@ -328,13 +331,15 @@ async function hydrateBatches(rows) {
 
 async function listPendingInitBatches(scopeWarehouseIds = null) {
   const scope = scopeFilter(scopeWarehouseIds, 'warehouse_id')
-  const [rows] = await pool.query(
-    `SELECT * FROM stock_init_batches
-      WHERE status IN (1, 2, 5, 6) AND deleted_at IS NULL${scope.sql}
-      ORDER BY CASE WHEN status = 6 THEN 0 WHEN status IN (1, 2) THEN 1 ELSE 2 END ASC, created_at ASC, id ASC`,
-    scope.params,
-  )
-  return hydrateBatches(rows)
+  return withReadSnapshot(pool, async conn => {
+    const [rows] = await conn.query(
+      `SELECT * FROM stock_init_batches
+        WHERE status IN (1, 2, 5, 6) AND deleted_at IS NULL${scope.sql}
+        ORDER BY CASE WHEN status = 6 THEN 0 WHEN status IN (1, 2) THEN 1 ELSE 2 END ASC, created_at ASC, id ASC`,
+      scope.params,
+    )
+    return hydrateBatches(conn, rows)
+  })
 }
 
 async function listErpInitBatches(scopeWarehouseIds = null, { status = null } = {}) {
@@ -345,21 +350,25 @@ async function listErpInitBatches(scopeWarehouseIds = null, { status = null } = 
     statusSql = 'status = ?'
     params.unshift(Number(status))
   }
-  const [rows] = await pool.query(
-    `SELECT * FROM stock_init_batches
-      WHERE ${statusSql} AND deleted_at IS NULL${scope.sql}
-      ORDER BY CASE WHEN status = 5 THEN 0 WHEN status = 6 THEN 1 ELSE 2 END ASC, created_at DESC, id DESC`,
-    params,
-  )
-  return hydrateBatches(rows)
+  return withReadSnapshot(pool, async conn => {
+    const [rows] = await conn.query(
+      `SELECT * FROM stock_init_batches
+        WHERE ${statusSql} AND deleted_at IS NULL${scope.sql}
+        ORDER BY CASE WHEN status = 5 THEN 0 WHEN status = 6 THEN 1 ELSE 2 END ASC, created_at DESC, id DESC`,
+      params,
+    )
+    return hydrateBatches(conn, rows)
+  })
 }
 
 async function getInitBatchById(id, scopeWarehouseIds = null) {
-  const [[row]] = await pool.query('SELECT * FROM stock_init_batches WHERE id = ? AND deleted_at IS NULL', [id])
-  if (!row) throw new AppError('期初核实批次不存在', 404)
-  assertInScope(scopeWarehouseIds, row.warehouse_id, '期初核实批次')
-  const [hydrated] = await hydrateBatches([row])
-  return hydrated
+  return withReadSnapshot(pool, async conn => {
+    const [[row]] = await conn.query('SELECT * FROM stock_init_batches WHERE id = ? AND deleted_at IS NULL', [id])
+    if (!row) throw new AppError('期初核实批次不存在', 404)
+    assertInScope(scopeWarehouseIds, row.warehouse_id, '期初核实批次')
+    const [hydrated] = await hydrateBatches(conn, [row])
+    return hydrated
+  })
 }
 
 // 领取端按打印任务状态取件。标签作废和终止其尚未领取的任务必须同一事务提交。
@@ -678,33 +687,16 @@ async function verifyInitItem(
       }
     }
 
-    // 1. 核对已有在库条码
-    if (normalizedExisting.length) {
-      const cids = normalizedExisting.map(s => s.containerId)
-      const [cRows] = await conn.query(
-        `SELECT c.id, c.barcode, c.product_id, c.warehouse_id, c.status, c.locked_by_task_id, c.transfer_order_id, c.location_id, loc.code AS location_code
-           FROM inventory_containers c
-           LEFT JOIN warehouse_locations loc ON loc.id = c.location_id
-          WHERE c.id IN (?) AND c.deleted_at IS NULL FOR SHARE`,
-        [cids],
-      )
-      const cMap = new Map(cRows.map(c => [Number(c.id), c]))
-      for (const s of normalizedExisting) {
-        const c = cMap.get(s.containerId)
-        if (!c) throw new AppError(`库存条码 #${s.containerId} 不存在`, 404)
-        if (Number(c.warehouse_id) !== Number(batch.warehouse_id) || Number(c.product_id) !== Number(item.product_id)) {
-          throw new AppError(`条码 ${c.barcode} 与当前商品或仓库不匹配`, 400)
-        }
-        if (Number(c.status) !== CONTAINER_STATUS.ACTIVE || c.locked_by_task_id != null || c.transfer_order_id != null) {
-          throw new AppError(`条码 ${c.barcode} 当前不在可核实状态`, 409)
-        }
-        totalVerified = roundQty(totalVerified + s.qty)
-        insertRows.push([
-          batchId, itemId, 'existing', Number(c.id), c.barcode,
-          c.location_id != null ? Number(c.location_id) : null, c.location_code || null,
-          s.qty, null, null, new Date(), deviceId ?? null, operator?.userId ?? null, operator?.realName ?? null,
-        ])
-      }
+    // 已在计算正式版本时按本商品和仓库锁定所有可核实箱，直接复用同一批依据。
+    for (const s of normalizedExisting) {
+      const c = bookById.get(s.containerId)
+      if (!c) throw new AppError('实盘箱不在本商品的当前应核清单内，请核对后重扫', 400)
+      totalVerified = roundQty(totalVerified + s.qty)
+      insertRows.push([
+        batchId, itemId, 'existing', Number(c.id), c.barcode,
+        c.location_id != null ? Number(c.location_id) : null, c.location_code || null,
+        s.qty, null, null, new Date(), deviceId ?? null, operator?.userId ?? null, operator?.realName ?? null,
+      ])
     }
 
     // 1b. 显式登记缺失/盘亏条码
@@ -722,8 +714,8 @@ async function verifyInitItem(
     if (newContainersToCreate.length) {
       const locIds = [...new Set(newContainersToCreate.map(n => Number(n.locationId)))]
       const [locRows] = await conn.query(
-        'SELECT id, warehouse_id, code FROM warehouse_locations WHERE id IN (?) AND deleted_at IS NULL AND status = 1 FOR SHARE',
-        [locIds],
+        'SELECT id, warehouse_id, code FROM warehouse_locations WHERE id IN (?) AND warehouse_id = ? AND deleted_at IS NULL AND status = 1 FOR SHARE',
+        [locIds, batch.warehouse_id],
       )
       const locMap = new Map(locRows.map(l => [Number(l.id), l]))
       const printTargets = []

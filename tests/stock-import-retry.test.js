@@ -126,11 +126,13 @@ function fixture({ inputRows = batchRows, failSecondConnection = true, rejectFir
     'node:crypto': crypto,
     '../../config/db': { pool },
     '../../utils/AppError': AppError,
+    '../../utils/readSnapshot': require('../backend/src/utils/readSnapshot'),
     './stock-init-evidence': require('../backend/src/modules/import/stock-init-evidence'),
     './importBudget': { parseBudgetedRows: async () => inputRows },
     '../../utils/qtyPrecision': { assertQtyPrecision: async () => {} },
     '../../utils/unitConversion': require('../backend/src/utils/unitConversion'),
     '../../engine/containerEngine': {
+      CONTAINER_STATUS: { ACTIVE: 1 },
       async getStockProjection(_connection, { productId, warehouseId, lock }) {
         assert.equal(warehouseId, 1)
         assert.equal(lock, false)
@@ -290,8 +292,24 @@ test('已删仓仍须先验仓域和 PDA 绑定，不可查回异仓回执或取
 
 test('ERP 与 PDA 期初清单和授权详情批量识别已删仓，停用仓与历史仓名保留', async () => {
   const reads = []
+  const tx = []
   const rows = [8, 9, 10, 9].map((id, i) => ({ id: i + 1, status: 2, warehouse_id: id, warehouse_name: '旧仓' + id }))
   const pool = {
+    async getConnection() {
+      tx.push('connect')
+      return {
+        async query(sql, ...params) {
+          if (sql.startsWith('SET TRANSACTION') || sql.startsWith('START TRANSACTION')) {
+            tx.push(sql)
+            return [{}]
+          }
+          return pool.query(sql, ...params)
+        },
+        async commit() { tx.push('commit') },
+        async rollback() { tx.push('rollback') },
+        release() { tx.push('release') },
+      }
+    },
     async query(sql, params) {
       if (sql.includes('FROM stock_init_batches')) {
         if (sql.includes('WHERE id = ?')) return [[rows[1]]]
@@ -318,6 +336,9 @@ test('ERP 与 PDA 期初清单和授权详情批量识别已删仓，停用仓�
   assert.equal(detail.warehouseName, '旧仓9')
   await assert.rejects(init.getInitBatchById(2, [8]), e => e.code === 'WAREHOUSE_SCOPE_DENIED')
   assert.deepEqual(reads, [[8, 9, 10], [8, 9, 10], [9]])
+  const start = ['connect', 'SET TRANSACTION ISOLATION LEVEL REPEATABLE READ', 'START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY']
+  const success = [...start, 'commit', 'release']
+  assert.deepEqual(tx, [...success, ...success, ...success, ...start, 'rollback', 'release'])
 })
 
 test('同一文件同键续传只暂存未完成行，已提交的行不会覆盖期间的正常出库', async () => {
@@ -647,4 +668,43 @@ test('期初证据预检区分初次录入、未复扫的新标与不可信快�
     assert.equal(inspectInitEvidence(changed, [original]).evidenceInvalid, true)
     assert.throws(() => checkInitEvidence([changed], [original]), { code: 'STOCK_INIT_EVIDENCE_MISMATCH' })
   }
+})
+
+test('期初展开在库箱只读取在途批次涉及的仓库商品组合，重复维度合并，501 组仍只需一次在库查询', async () => {
+  const first = { id: 1, status: 2, warehouse_id: 8 }
+  const second = { id: 2, status: 2, warehouse_id: 9 }
+  const items = Array.from({ length: 501 }, (_, index) => ({
+    id: index + 1, batch_id: index < 300 ? 1 : 2, product_id: 1000 + index, status: 1,
+  }))
+  const calls = []
+  const read = async (sql, params) => {
+    if (/^(SET TRANSACTION|START TRANSACTION)/.test(sql)) return [{}]
+    if (sql.includes('FROM inventory_containers')) {
+      assert.match(sql, /SELECT DISTINCT i\.product_id, b\.warehouse_id/)
+      assert.match(sql, /b\.id IN \(\?\)/)
+      assert.match(sql, /d\.product_id = c\.product_id AND d\.warehouse_id = c\.warehouse_id/)
+      assert.ok(params[0].length > 0 && params[0].length <= 500)
+      calls.push(JSON.parse(JSON.stringify(params[0])))
+      return [items.map(it => ({
+        id: it.product_id, product_id: it.product_id, warehouse_id: it.batch_id === 1 ? 8 : 9,
+        remaining_qty: 1, barcode: 'T' + it.product_id,
+      }))]
+    }
+    if (sql.includes('FROM stock_init_batches')) return [[first, second]]
+    if (sql.includes('FROM inventory_warehouses')) return [[{ id: 8 }, { id: 9 }]]
+    if (sql.includes('FROM stock_init_items')) return [[...items, { ...items[0], id: 502 }]]
+    if (sql.includes('FROM stock_init_scans')) return [[]]
+    assert.fail(sql)
+  }
+  const pool = { query: read, getConnection: async () => ({ query: read, async commit() {}, async rollback() {}, release() {} }) }
+  const init = fixture().loadInit({ '../../config/db': { pool }, '../../utils/warehouseScope': warehouseScope })
+  const result = await init.listPendingInitBatches([8, 9])
+  assert.deepEqual(calls, [[1, 2]])
+  assert.deepEqual(Array.from(result, batch => Array.from(batch.items, row => [row.productId, batch.warehouseId])), [
+    [...items.slice(0, 300).map(it => [it.product_id, 8]), [1000, 8]],
+    items.slice(300).map(it => [it.product_id, 9]),
+  ])
+  assert.equal(result[0].items.length + result[1].items.length, 502)
+  assert.equal(result[0].items.at(-1).bookContainers[0].barcode, 'T1000')
+  assert.equal(result[1].items.at(-1).bookContainers[0].barcode, 'T1500')
 })

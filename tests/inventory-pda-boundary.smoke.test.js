@@ -733,11 +733,15 @@ async function run() {
       assert.ok(item.formalVersion)
       assert.equal(item.formalVersion, batch.items.find(i => i.id === item.id).formalVersion)
 
-      const verifyRes = await http.post(`/api/import/stock-batches/${batch.id}/items/${item.id}/verify`, {
+      const readUrl = mode === 'normal' ? `/api/import/stock-batches/${batch.id}`
+        : concurrent ? '/api/import/stock-batches/pending' : '/api/import/stock-batches'
+      const read = () => http.get(readUrl, { token, headers: mode === 'cancel' ? {} : pdaHeaders() })
+      const verifyItem = () => http.post(`/api/import/stock-batches/${batch.id}/items/${item.id}/verify`, {
         token,
         headers: { ...pdaHeaders(), 'X-Request-Key': randomRef('init-opening') },
         json: { expectedFormalVersion: item.formalVersion, newContainers: [{ locationId: location.id, qty: 12 }] },
       })
+      const verifyRes = await require('./helpers/stockInitReadSnapshot').verifyDuringInitRead(batch.id, item, read, verifyItem)
       assert.ok(verifyRes.ok, `PDA 期初核实建标失败: ${JSON.stringify(verifyRes.data)}`)
       const created = verifyRes.data.data?.createdBarcodes?.[0]
       assert.ok(created?.barcode, `未返回新建容器条码: ${JSON.stringify(verifyRes.data)}`)
@@ -747,6 +751,9 @@ async function run() {
         headers: pdaHeaders(),
       })
       const verifiedItem = (detailAfterVerify.data.data.items || []).find(i => Number(i.id) === Number(item.id))
+      assert.notEqual(verifiedItem.formalVersion, item.formalVersion)
+      assert.equal(verifiedItem.verifiedQty, 12)
+      assert.equal(verifiedItem.evidenceInvalid, false)
       const scanRow = (verifiedItem?.scans || []).find(s => s.barcode === created.barcode)
       assert.ok(scanRow?.id, `未找到刚生成的期初扫码行: ${JSON.stringify(verifiedItem)}`)
 
