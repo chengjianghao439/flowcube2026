@@ -24,6 +24,8 @@ import { resolveXiaomanCapabilities } from '@/lib/xiaomanPermissions'
 import { allowsWarehouseDuty, REVIEWER_ROLE } from '@/lib/warehouseDuties'
 import { visibleRoles } from '@/lib/visibleRoles'
 
+const groupedPermissions = new Set<string>(PERMISSION_GROUPS.flatMap(group => group.items.map(item => item.code)))
+
 /** 复制角色弹窗：输入新角色编码/名称/备注，成功后角色列表自动刷新 */
 function DuplicateRoleDialog({ role, onClose }: { role: Role | null; onClose: () => void }) {
   const idPrefix = useId()
@@ -194,8 +196,12 @@ export default function PermissionsPage() {
   }
 
   const normalizedPermQuery = permSearch.trim().toLowerCase()
+  const retainedPermissions = Array.from(perms).filter(code => !groupedPermissions.has(code) && code.toLowerCase().includes(normalizedPermQuery))
   const filteredGroups = useMemo(() => {
-    if (!normalizedPermQuery) return PERMISSION_GROUPS
+    if (!normalizedPermQuery) {
+      if (editing) return PERMISSION_GROUPS
+      return PERMISSION_GROUPS.filter(group => group.items.some(item => perms.has(item.code)))
+    }
     return PERMISSION_GROUPS
       .map(group => {
         if (group.group.toLowerCase().includes(normalizedPermQuery)) return group
@@ -205,7 +211,7 @@ export default function PermissionsPage() {
         return { ...group, items: matchedItems }
       })
       .filter(group => group.items.length > 0)
-  }, [normalizedPermQuery])
+  }, [editing, normalizedPermQuery, perms])
 
   const isDirty = editing && (
     perms.size !== baseline.size || Array.from(perms).some(c => !baseline.has(c))
@@ -239,7 +245,7 @@ export default function PermissionsPage() {
           const latest = permsRef.current
           if (latest.size === submitted.permissions.length && submitted.permissions.every(code => latest.has(code))) setEditing(false)
         }
-        toast.success('权限已更新，用户下次登录生效')
+        toast.success('权限已更新，请通知用户重新登录以刷新菜单')
       },
     })
   }
@@ -260,7 +266,7 @@ export default function PermissionsPage() {
     <div className="space-y-6">
       <PageHeader
         title="权限管理"
-        description="配置角色权限；修改后需重新登录生效。"
+        description="权限保存后，服务端将在下次请求时核对。请通知相关用户重新登录以刷新菜单。"
         status={editing ? <><EditModeBadge /><UnsavedBadge show={isDirty} /><span className="text-sm text-muted-foreground">{roleList.find(r => r.id === selectedRole)?.name ?? ''}</span></> : undefined}
         actions={isSuperAdmin ? (
           editing ? (
@@ -366,8 +372,8 @@ export default function PermissionsPage() {
                   <Input
                     value={permSearch}
                     onChange={e => setPermSearch(e.target.value)}
-                    placeholder="搜索权限名称或分组…"
-                    aria-label="搜索权限名称或分组"
+                    placeholder="搜索操作、权限码或分组…"
+                    aria-label="搜索操作、权限码或分组"
                     className="h-9 pl-8 pr-8"
                   />
                   {permSearch && (
@@ -421,16 +427,26 @@ export default function PermissionsPage() {
                 </div>
               </details>
 
-              {filteredGroups.length === 0 ? (
+              {retainedPermissions.length > 0 && (
+                <div className="rounded-lg border border-border bg-card p-4 text-sm">
+                  <h3 className="font-medium">保留权限码（只读）</h3>
+                  <p className="mt-1 text-xs text-muted-foreground">以下记录不在可分配列表中，保存时原样保留。</p>
+                  <div className="mt-2 flex flex-wrap gap-2">
+                    {retainedPermissions.map(code => <code key={code} className="break-all rounded-md bg-muted px-2 py-1 text-xs">{code}</code>)}
+                  </div>
+                </div>
+              )}
+              {filteredGroups.length === 0 && !retainedPermissions.length ? (
                 <div className="rounded-lg border border-dashed border-border bg-card">
                   <EmptyState
                     compact
                     variant="no-result"
-                    title={`未找到包含「${permSearch.trim()}」的权限项`}
-                    description="可更换关键词或清空搜索后查看完整权限列表。"
+                    title={normalizedPermQuery ? `未找到包含「${permSearch.trim()}」的权限项` : '尚未授予权限'}
+                    description={normalizedPermQuery ? '可更换关键词或清空搜索后查看已授予的权限。' : '可搜索操作名称查看可用权限。'}
                   />
                 </div>
               ) : filteredGroups.map(group => {
+                const ungranted = normalizedPermQuery && !editing ? group.items.filter(p => !perms.has(p.code)) : []
                 const editableItems = group.items.filter(p => assignable(p.code))
                 const grantedCount = editableItems.filter(p => perms.has(p.code)).length
                 const allSelected = editableItems.length > 0 && grantedCount === editableItems.length
@@ -440,7 +456,7 @@ export default function PermissionsPage() {
                       <div className="flex items-center gap-2">
                         <h3 className="text-sm font-medium text-foreground">{group.group}</h3>
                         <span className="rounded-label bg-muted px-1.5 py-0.5 text-xs text-muted-foreground tabular-nums">
-                          {grantedCount}/{editableItems.length}
+                          {normalizedPermQuery && '匹配项 '}{grantedCount}/{normalizedPermQuery && !editing ? group.items.length : editableItems.length}
                         </span>
                       </div>
                       {editing && isSuperAdmin && (
@@ -450,7 +466,7 @@ export default function PermissionsPage() {
                           onClick={() => toggleGroup(editableItems.map(p => p.code), !allSelected)}
                           className="rounded px-2 py-0.5 text-xs font-medium text-primary transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-40"
                         >
-                          {allSelected ? '清空本组' : '全选本组'}
+                          {allSelected ? '清空' : '全选'}{normalizedPermQuery ? '匹配项' : '本组'}
                         </button>
                       )}
                     </div>
@@ -478,15 +494,17 @@ export default function PermissionsPage() {
                               {p.label}
                             </span>
                           ))
-                          : <span className="text-sm text-muted-foreground">未授予</span>
+                          : !normalizedPermQuery && <span className="text-sm text-muted-foreground">未授予</span>
                       )}
+                      {ungranted.map(p => (
+                        <span key={p.code} className="inline-flex min-h-8 items-center rounded-md border border-dashed border-border px-2.5 py-1 text-sm text-muted-foreground">
+                          {p.label}（{assignable(p.code) ? '未授予' : '岗位互斥'}）
+                        </span>
+                      ))}
                     </div>
                   </div>
                 )
               })}
-              {!editing && (
-                <p className="text-sm text-muted-foreground tabular-nums">该角色共授予 {perms.size} 项权限。</p>
-              )}
             </div>
           )}
 
