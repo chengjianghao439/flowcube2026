@@ -53,6 +53,7 @@ router.post('/proposals/:id/approve-stream', requirePermission(PERMISSIONS.ASSIS
 router.post('/proposals/:id/reject', requirePermission(PERMISSIONS.ASSISTANT_USE), ctrl.rejectProposal)
 router.post('/proposals/:id/reject-stream', requirePermission(PERMISSIONS.ASSISTANT_USE), ctrl.rejectProposalStream)
 router.post('/proposals/:id/recover', requirePermission(PERMISSIONS.ASSISTANT_USE), ctrl.recoverProposal)
+router.get('/proposals/:id/purchase-prices', requirePermission(PERMISSIONS.ASSISTANT_USE), ctrl.proposalPurchasePrices)
 router.get('/proposals/:id/export', requirePermission(PERMISSIONS.ASSISTANT_USE), ctrl.exportProposalDraft)
 
 router.get('/audit-logs', requirePermission(PERMISSIONS.KNOWLEDGE_MANAGE), ctrl.auditLogs)

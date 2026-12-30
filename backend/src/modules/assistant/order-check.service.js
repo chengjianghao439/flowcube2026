@@ -126,7 +126,16 @@ async function checkOrderAgainstHabits({ orderType, partyId, warehouseId, carrie
     partyName: isPurchase ? (profile?.supplier?.name || '') : (profile?.customer?.name || ''),
     orderCount: Number(profile?.summary?.orderCount || 0),
     primaryWarehouse: profile?.warehouses?.[0] || null,
-    alerts,
+    // 桌宠和制单预检均为主动提醒，保留风险、商品与行号，不主动播报成本或可反推进价的偏差。
+    alerts: alerts.map(alert => {
+      if (alert.code === 'BELOW_COST') return { ...alert, detail: '请核对是否为特价或录错单价。' }
+      if (isPurchase && alert.code === 'PRICE_DEVIATION') return {
+        ...alert,
+        title: alert.title.replace(/单价较历史.*$/u, '采购单价与历史有偏差'),
+        detail: '请核对本次采购单价和计价单位。',
+      }
+      return alert
+    }),
     notes,
   }
 }

@@ -1,6 +1,7 @@
 // 小满历史业务数据实时权限与仓库范围统一裁决模块（F01 单一事实源）。
 // 会话详情（GET /sessions/:id）、提案取消/审批/恢复响应、导出前复核及后续 Agent Loop 模型输入
 // 全部复用本模块，保证同一员工权限或仓库范围变更后，三处对旧业务明细得出完全一致的可见性结论。
+import { priceSafeProposal, priceSafeSession, priceSafeTurn } from './purchase-price-context.js';
 import { checkToolAuthorization, denialReply, hasPerm, isWarehouseInActorScope } from './perms.js';
 import { sanitizeProposalForClient } from './policy.js';
 import { restoreToolName } from './tools/registry.js';
@@ -82,7 +83,7 @@ export function evaluateProposalLiveAccess(actor, proposal, toolRegistry) {
 export function sanitizeProposalWithLiveAccess(actor, proposal, toolRegistry) {
   if (!proposal) return null;
   const access = evaluateProposalLiveAccess(actor, proposal, toolRegistry);
-  if (access.allowed) return sanitizeProposalForClient(proposal, toolRegistry.get(proposal.toolName));
+  if (access.allowed) return priceSafeProposal(actor, sanitizeProposalForClient(proposal, toolRegistry.get(proposal.toolName)));
   const base = sanitizeProposalForClient(proposal);
   return {
     ...base,
@@ -299,7 +300,7 @@ const REDACTED_ASSISTANT_PLACEHOLDER = '（历史业务明细已隐藏：当前�
  * 统一裁剪会话（会话摘要、历史消息、工具调用参数、正文/表格块与关联提案）。
  * 返回结果同时用于 GET /sessions/:id 和 runAgentLoop 模型上下文装配，保证完全一致。
  */
-export function sanitizeSessionForLiveAccess({ actor, session, messages = [], proposals = [], toolRegistry, liveRecheckVerdicts = null }) {
+export function sanitizeSessionForLiveAccess({ actor, session, messages = [], proposals = [], toolRegistry, liveRecheckVerdicts = null, modelInputId }) {
   const proposalList = Array.isArray(proposals) ? proposals : [];
   const messageList = Array.isArray(messages) ? messages : [];
 
@@ -457,9 +458,10 @@ export function sanitizeSessionForLiveAccess({ actor, session, messages = [], pr
       }
     }
 
+    const visibleTurn = [];
     for (const msg of turn) {
       if (turnDenied && msg?.role === 'tool') {
-        sanitizedMessages.push({
+        visibleTurn.push({
           ...msg,
           metadata: redactedMetadata(msg.metadata),
           content: JSON.stringify({
@@ -473,7 +475,7 @@ export function sanitizeSessionForLiveAccess({ actor, session, messages = [], pr
         // 旧工具消息是审计历史，不修改原始记录。只在可见副本中用当前核验替换冲突快照。
         const card = cardsById.get(msg.metadata.proposalId);
         const body = safeJsonParse(msg.content);
-        sanitizedMessages.push(card?.status === 'succeeded' && body?.status === 'succeeded'
+        visibleTurn.push(card?.status === 'succeeded' && body?.status === 'succeeded'
           ? { ...msg, content: JSON.stringify({ ...body, result: card.result, verification: card.verification }) }
           : msg);
       } else if (turnDenied && msg?.role === 'assistant') {
@@ -484,7 +486,7 @@ export function sanitizeSessionForLiveAccess({ actor, session, messages = [], pr
               : tc
           ))
           : msg.toolCalls;
-        sanitizedMessages.push({
+        visibleTurn.push({
           ...msg,
           metadata: redactedMetadata(msg.metadata),
           content: REDACTED_ASSISTANT_PLACEHOLDER,
@@ -494,14 +496,15 @@ export function sanitizeSessionForLiveAccess({ actor, session, messages = [], pr
           redacted: true,
         });
       } else if (msg?.role === 'assistant') {
-        sanitizedMessages.push({
+        visibleTurn.push({
           ...msg,
           uiBlocks: filterUiBlocksForActor(actor, msg.uiBlocks),
         });
       } else {
-        sanitizedMessages.push(msg);
+        visibleTurn.push(msg);
       }
     }
+    sanitizedMessages.push(...priceSafeTurn({ actor, turn: visibleTurn, modelInputId, callByToolMessage }));
   }
 
   // 会话摘要只要覆盖区间内存在失权消息/提案，或摘要存在但被汇总的早期消息不可核验且用户存在任一失权项，即整体隐藏摘要
@@ -520,7 +523,7 @@ export function sanitizeSessionForLiveAccess({ actor, session, messages = [], pr
   }
 
   return {
-    session: sanitizedSession,
+    session: priceSafeSession(sanitizedSession, messageList),
     messages: sanitizedMessages,
     proposals: sanitizedProposals,
     anyRedacted: anyProposalDenied || anyMessageDenied || Boolean(sanitizedSession?.summaryRedacted),
@@ -627,6 +630,7 @@ export async function sanitizeSessionForLiveAccessAsync({
   proposals = [],
   toolRegistry,
   client = null,
+  modelInputId,
 }) {
   const liveRecheckVerdicts = await recheckLegacySearchMessages({ actor, messages, client });
   return sanitizeSessionForLiveAccess({
@@ -636,6 +640,7 @@ export async function sanitizeSessionForLiveAccessAsync({
     proposals,
     toolRegistry,
     liveRecheckVerdicts,
+    modelInputId,
   });
 }
 
@@ -652,7 +657,7 @@ export async function sanitizeSessionOverviewForLiveAccess({
   client = null,
 }) {
   if (!session) return null;
-  if (!session.summaryText) return { ...session };
+  if (!session.summaryText) return priceSafeSession(session);
   const [messages, proposals] = await Promise.all([
     loadMessages(store, session.id, actor.id, 0),
     store.listSessionProposals(session.id, actor.id),
@@ -673,7 +678,7 @@ export async function sanitizeSessionOverviewForLiveAccess({
  */
 export function stripSessionSummaryForOverview(session) {
   if (!session) return null;
-  return { ...session, summaryText: null };
+  return priceSafeSession({ ...session, summaryText: null });
 }
 
 /**

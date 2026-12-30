@@ -2,6 +2,9 @@
 // - 无前置正则路由、无硬编码意图分类、无固定任务图；
 // - 原生流式推理 + 并行只读工具调用 + R2 写入自动挂起生成通用确认卡 + 确认/拒绝后无缝续跑。
 import { config } from './config.js';
+import { createPriceEvidence, deniedPriceAnswer, interruptedAnswer, isPriceOnlyAction, PRICE_DENIED, PRICE_HIDDEN, protectPriceText,
+  purchasePriceAccess, withoutPurchasePrices } from './purchase-price.js';
+import { summaryContainsPrice, visibleToolCalls } from './purchase-price-context.js';
 import { streamModelCompletion, callFastModel } from './llm.js';
 import {
   buildSystemPrompt,
@@ -81,10 +84,10 @@ async function maybeGenerateTitle({ store, session, userText, fastLlmCall, signa
     signal,
     messages: [
       { role: 'system', content: '请为下面这条极序 ERP 对话生成一个不超过 16 个字的简洁中文标题，只输出标题本身，不要引号或标点。' },
-      { role: 'user', content: cleanText.slice(0, 400) },
+      { role: 'user', content: protectPriceText(cleanText, '商品查询').slice(0, 400) },
     ],
   });
-  const title = (res?.content || '').trim().replace(/^["'「《]+|["'」》]+$/g, '').slice(0, 36) || session.title;
+  const title = (protectPriceText(res?.content, null) || '').trim().replace(/^["'「《]+|["'」》]+$/g, '').slice(0, 36) || session.title;
   await store.updateSession(session.id, session.userId, {
     title, expectedTitle: session.title, addInputTokens: res?.usage?.inputTokens, addOutputTokens: res?.usage?.outputTokens,
   });
@@ -117,7 +120,7 @@ export async function loadAllMessagesSince(store, sessionId, userId, startAfterS
       cursor = seq;
       // 摘要之前只丢弃不再发给模型的正文和推理。权限来源、原工具参数和回执必须保留。
       all.push(seq <= summaryThroughSeq && row.role !== 'tool'
-        ? { ...row, content: '', reasoningContent: null, uiBlocks: [] }
+        ? { ...row, content: '', reasoningContent: null, uiBlocks: [], ...(summaryContainsPrice(row) ? { summaryContainsPrice: true } : {}) }
         : row);
     }
     if (batch.length < size || (ceiling != null && cursor >= ceiling)) break;
@@ -164,6 +167,7 @@ export async function runAgentLoop({
   triggerText = '',
   approval = null,
   assertCurrentInput = null,
+  checkPrice = null,
   llmCall = streamModelCompletion,
   fastLlmCall = callFastModel,
   emit = () => {},
@@ -171,6 +175,12 @@ export async function runAgentLoop({
   maxSteps = config.maxSteps,
   maxConcurrentTools = config.maxConcurrentTools,
 }) {
+  const priceAccess = purchasePriceAccess(actor, triggerText, approval);
+  const priceDenied = priceAccess.requested && !priceAccess.allowed;
+  const priceNotice = priceDenied ? PRICE_DENIED : PRICE_HIDDEN;
+  const prices = priceAccess.allowed ? null : createPriceEvidence();
+  const visibleText = (text, fallback = priceNotice) => priceAccess.allowed ? text : protectPriceText(text, fallback, prices);
+  const visibleData = (data, name, args) => priceAccess.allowed ? data : withoutPurchasePrices(data, name, args, prices);
   let currentSession = assertCurrentInput ? session : await store.updateSession(session.id, actor.id, { status: 'running' });
   const unlockedTools = new Set(Array.isArray(currentSession.unlockedTools) ? currentSession.unlockedTools : []);
   const unlockTools = (names = []) => {
@@ -206,6 +216,7 @@ export async function runAgentLoop({
     ])];
     return {
       provenanceTracked: true,
+      ...(priceAccess.requested ? { priceAccess: priceAccess.allowed ? 'granted' : 'denied' } : {}),
       requiredPermissions: mergedPerms,
       warehouseIds: mergedWhIds,
       ...(mergedScopeSnapshots.length ? { warehouseScopeSnapshots: mergedScopeSnapshots } : {}),
@@ -236,7 +247,8 @@ export async function runAgentLoop({
   const grounded = (content, prefix = '') => {
     if (mixedResult) return mixedResult;
     const check = verifyResponseGrounding({ content: prefix + content, hasSucceededWrite: wroteBusinessData });
-    return check.ok ? content : check.safeNote;
+    if (!check.ok) return check.safeNote;
+    return priceDenied ? deniedPriceAnswer(content, prices) : visibleText(content);
   };
   let lastAssistantMessage = null;
   let pausedProposals = [];
@@ -248,7 +260,7 @@ export async function runAgentLoop({
   let immediateTitle;
   if (triggerText && (!currentSession.title || currentSession.title === '新对话')) {
     const cleanTrigger = stripUntrustedBlocks(triggerText) || String(triggerText).trim();
-    immediateTitle = cleanTrigger.replace(/\s+/g, ' ').slice(0, 28).trim() || '新对话';
+    immediateTitle = protectPriceText(cleanTrigger, '商品查询').replace(/\s+/g, ' ').slice(0, 28).trim() || '新对话';
     currentSession = await store.updateSession(currentSession.id, actor.id, {
       title: immediateTitle, expectedTitle: currentSession.title,
     });
@@ -272,6 +284,7 @@ export async function runAgentLoop({
         actor,
         session: currentSession,
         messages: allPersistedMessages,
+        modelInputId: approval ? null : allPersistedMessages.findLast(m => m.role === 'user')?.id ?? null,
         proposals: sessionProposals,
         toolRegistry: registry,
         client,
@@ -299,7 +312,7 @@ export async function runAgentLoop({
         memoryItems,
         experienceItems,
         sessionSummary: activeSummaryText,
-        activeToolNames: names,
+        activeToolNames: names, priceAccess,
       });
 
       // 必要时自动压缩历史上下文（使用实时权限脱敏后的消息，防止已撤权业务明细进入摘要）
@@ -322,7 +335,7 @@ export async function runAgentLoop({
           memoryItems,
           experienceItems,
           sessionSummary: activeSummaryText,
-          activeToolNames: names,
+          activeToolNames: names, priceAccess,
         });
       }
 
@@ -349,18 +362,33 @@ export async function runAgentLoop({
       emit('step_status', { label: step === 0 ? '正在规划执行方案…' : '正在整理分析结果…' });
       streamedTextThisStep = '';
       streamedReasoningThisStep = '';
-      // 只暂存可能含写入声明的句尾，避免分片绕过事实检查，普通正文继续实时显示。
+      // 数字可能早于“进价”出现，Markdown 表头与数值也可能分片到达。
+      // 对普通对话只提前放行完整且不含数值的语句，余文和思考在整步检查后显示。
       let pendingText = '';
+      let sentText = 0;
+      let holdText = priceAccess.requested;
       const flushText = (final = false) => {
         if (!pendingText || mixedResult) return;
-        const end = final || wroteBusinessData ? pendingText.length : streamablePrefix(pendingText);
+        if (final) {
+          const safe = grounded(streamedTextThisStep);
+          const delta = safe.startsWith(streamedTextThisStep.slice(0, sentText)) ? safe.slice(sentText) : safe;
+          if (delta) emit('text_delta', { delta });
+          return;
+        }
+        const boundary = Math.max(...['。', '！', '？', '\n'].map(ch => pendingText.lastIndexOf(ch))) + 1;
+        if (!boundary) return;
+        const end = Math.min(boundary, wroteBusinessData ? pendingText.length : streamablePrefix(pendingText));
         if (end) {
           // 分片可能从“创建”或“提交”才开始暂存，保留本句的单据名称与条件词。
           const prefix = streamedTextThisStep.slice(0, -pendingText.length).slice(-64).split(/[。！？\n]/u).at(-1);
-          emit('text_delta', { delta: grounded(pendingText.slice(0, end), prefix) });
+          const part = pendingText.slice(0, end);
+          if (grounded(part, prefix) !== part) return;
+          emit('text_delta', { delta: part });
+          sentText += end;
         }
         pendingText = pendingText.slice(end);
       };
+      if (checkPrice && step > 0) await checkPrice();
       const completion = await llmCall({
         messages: modelMessages,
         tools: specs,
@@ -368,15 +396,18 @@ export async function runAgentLoop({
         onReasoningDelta: delta => {
           if (mixedResult) return;
           streamedReasoningThisStep += delta;
-          emit('reasoning_delta', { delta });
         },
         onTextDelta: delta => {
           streamedTextThisStep += delta;
           pendingText += delta;
-          flushText();
+          holdText ||= /[\p{N}¥￥$€|零一二三四五六七八九十壹贰叁肆伍陆柒捌玖拾]/u.test(delta);
+          if (!holdText && /[。！？\n]/u.test(delta)) flushText();
         },
       });
       if (signal?.aborted) throw Object.assign(new Error('已停止当前生成'), { name: 'AbortError' });
+      if (checkPrice) await checkPrice();
+      const visibleReasoning = priceDenied ? '' : visibleText(streamedReasoningThisStep, '');
+      if (visibleReasoning) emit('reasoning_delta', { delta: visibleReasoning });
       flushText(true);
       streamedTextThisStep = '';
       streamedReasoningThisStep = '';
@@ -400,7 +431,7 @@ export async function runAgentLoop({
         lastAssistantMessage = await store.appendMessage(currentSession.id, actor.id, {
           role: 'assistant',
           content: safeText,
-          reasoningContent: mixedResult ? null : completion.reasoningContent || null,
+          reasoningContent: mixedResult || priceDenied ? null : visibleText(completion.reasoningContent || null, null),
           uiBlocks: accumulatedUiBlocks,
           metadata: buildAssistantProvenanceMeta({
             steps: step + 1,
@@ -418,8 +449,8 @@ export async function runAgentLoop({
       const assistantStepMsg = await store.appendMessage(currentSession.id, actor.id, {
         role: 'assistant',
         content: safeText,
-        reasoningContent: mixedResult ? null : completion.reasoningContent || null,
-        toolCalls,
+        reasoningContent: mixedResult || priceDenied ? null : visibleText(completion.reasoningContent || null, null),
+        toolCalls: priceAccess.allowed ? toolCalls : visibleToolCalls(toolCalls),
         metadata: buildAssistantProvenanceMeta({ toolStep: true }),
       });
       lastAssistantMessage = assistantStepMsg;
@@ -462,6 +493,7 @@ export async function runAgentLoop({
           });
 
           let payload;
+          let rawResult;
           let status = 'ok';
           let errorCode = null;
           let errorMessage = null;
@@ -489,6 +521,11 @@ export async function runAgentLoop({
                 errorCode = 'INVALID_TOOL_ARGS';
                 errorMessage = parsed.error;
                 payload = { ok: false, code: errorCode, error: errorMessage };
+              } else if (!priceAccess.allowed && isPriceOnlyAction(toolName, parsed.value)) {
+                status = 'denied';
+                errorCode = priceAccess.requested ? 'PERMISSION_DENIED' : 'PURCHASE_PRICE_NOT_REQUESTED';
+                errorMessage = priceNotice;
+                payload = { ok: false, code: errorCode, error: errorMessage };
               } else {
                 const isCacheableR0 = tool.riskTier === 'R0' && !NON_CACHEABLE_R0_TOOLS.has(toolName);
                 const cacheKey = isCacheableR0 ? `${toolName}::${stableStringify(parsed.value)}` : null;
@@ -502,7 +539,8 @@ export async function runAgentLoop({
                     };
                     if (cacheKey) readCache.set(cacheKey, entry);
                   }
-                  const data = await entry.pending;
+                  rawResult = await entry.pending;
+                  const data = visibleData(rawResult, toolName, parsed.value);
                   if (cacheKey) readEntry = entry;
                   if (cacheHit && entry.step === step) sameStepSource = entry.toolCallId;
                   payload = cacheHit ? {
@@ -511,13 +549,13 @@ export async function runAgentLoop({
                     _note: '本轮此前已查过相同参数，直接复用结果；请勿重复调用该只读工具，直接基于已有结果推进。',
                   } : { ok: true, data };
                   if (tool.riskTier !== 'R0') readCache.clear();
-                  if (!cacheHit && typeof tool.toUiBlocks === 'function') uiBlocks = tool.toUiBlocks(data, parsed.value) || [];
+                  if (!cacheHit && typeof tool.toUiBlocks === 'function') uiBlocks = visibleData(tool.toUiBlocks(data, parsed.value) || [], toolName, parsed.value);
                 } catch (err) {
                   if (cacheKey && readCache.get(cacheKey) === entry) readCache.delete(cacheKey);
                   status = err?.status === 403 ? 'denied' : 'error';
                   errorCode = err?.code || 'TOOL_EXECUTION_ERROR';
-                  errorMessage = redactSensitiveText(err?.message || '工具调用失败');
-                  payload = { ok: false, code: errorCode, error: errorMessage, data: redactSensitiveValue(err?.data ?? null) };
+                  errorMessage = visibleText(redactSensitiveText(err?.message || '工具调用失败'));
+                  payload = { ok: false, code: errorCode, error: errorMessage, data: visibleData(redactSensitiveValue(err?.data ?? null), toolName, parsed.value) };
                 }
               }
             }
@@ -554,7 +592,7 @@ export async function runAgentLoop({
             emit('ui_block', block);
           }
 
-          return { tc, toolName, payload, status, durationMs, cached: cacheHit, sameStepSource, readEntry, args: parseToolArgs(tc?.function?.arguments).value };
+          return { tc, toolName, payload, rawResult, status, durationMs, cached: cacheHit, sameStepSource, readEntry, args: parseToolArgs(tc?.function?.arguments).value };
         });
 
         // 仅对本次输入里连续复用同一组成功只读结果的空步骤止损。
@@ -569,13 +607,14 @@ export async function runAgentLoop({
 
         for (const r of autoResults) {
           executedTraces.push({ toolName: r.toolName, status: r.status, durationMs: r.durationMs, cached: r.cached });
-          const whIds = extractWarehouseIdsDeep({ args: r.args, payload: r.payload });
+          const businessPayload = r.rawResult === undefined ? r.payload : { ...r.payload, data: r.rawResult };
+          const whIds = extractWarehouseIdsDeep({ args: r.args, payload: businessPayload });
           for (const wid of whIds) turnWarehouseIds.add(wid);
           const authMeta = collectToolExecutionAuthMeta({
             toolName: r.toolName,
             tool: registry.get(r.toolName),
             argsObj: r.args,
-            payload: r.payload,
+            payload: businessPayload,
             actor,
           });
           for (const perm of authMeta.requiredPermissions) turnRequiredPermissions.add(perm);
@@ -615,7 +654,7 @@ export async function runAgentLoop({
         const createdThisTurn = [];
         const reportIssue = async (item, err, audit) => {
           const code = err?.code || 'PREFLIGHT_FAILED';
-          const error = redactSensitiveText(err?.message || '写入前核验未通过');
+          const error = visibleText(redactSensitiveText(err?.message || '写入前核验未通过'));
           const status = err?.status === 403 ? 'denied' : 'error';
           preflightIssues.push(item.tool.label + '，' + error);
           if (audit) {
@@ -630,7 +669,7 @@ export async function runAgentLoop({
           });
           await store.appendMessage(currentSession.id, actor.id, {
             role: 'tool', toolCallId: item.tc.id, toolName: item.toolName,
-            content: JSON.stringify({ ok: false, code, error, data: redactSensitiveValue(err?.data ?? null) }),
+            content: JSON.stringify({ ok: false, code, error, data: visibleData(redactSensitiveValue(err?.data ?? null), item.toolName) }),
           });
           markResponded(item.tc.id);
         };
@@ -766,8 +805,8 @@ export async function runAgentLoop({
     if (isAborted && streamedTextThisStep.trim()) {
       await store.appendMessage(currentSession.id, actor.id, {
         role: 'assistant',
-          content: `${grounded(streamedTextThisStep.trim())}\n\n> （已应要求停止继续生成）`,
-        reasoningContent: streamedReasoningThisStep || null,
+        content: `${interruptedAnswer(grounded(streamedTextThisStep.trim()))}\n\n> （已应要求停止继续生成）`,
+        reasoningContent: null,
         uiBlocks: accumulatedUiBlocks,
         metadata: buildAssistantProvenanceMeta({ aborted: true, toolCount: executedTraces.length }),
       }).catch(() => {});

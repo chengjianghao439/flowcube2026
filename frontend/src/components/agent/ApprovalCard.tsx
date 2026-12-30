@@ -1,6 +1,9 @@
 import { useEffect, useId, useState, type ReactNode } from 'react'
-import { AlertTriangle, CheckCircle2, Clock, Download, ExternalLink, Loader2, Pencil, RefreshCw, ShieldCheck, XCircle } from 'lucide-react'
-import { downloadProposalDraft } from '@/api/assistant'
+import { AlertTriangle, CheckCircle2, Clock, Download, ExternalLink, Eye, EyeOff, Loader2, Pencil, RefreshCw, ShieldCheck, XCircle } from 'lucide-react'
+import { downloadProposalDraft, getProposalPurchasePricesApi } from '@/api/assistant'
+import { Button } from '@/components/ui/button'
+import { useAuthStore } from '@/store/authStore'
+import { useCompanyStore } from '@/store/companyStore'
 import { SoftStatusLabel } from '@/components/shared/StatusBadge'
 import { useTableScroll } from '@/components/shared/useTableScroll'
 import type { StatusTone } from '@/lib/statusTone'
@@ -71,7 +74,66 @@ function PreviewTable({ children }: { children: ReactNode }) {
   )
 }
 
-export default function ApprovalCard({
+// 进价只存在当前确认卡中。切换预览、收起或离开窗口后，下次查看重新向服务端申请。
+function usePriceReview(proposal: AgentProposal) {
+  const [review, setReview] = useState<{
+    controller?: AbortController
+    denied?: boolean
+    preview?: AgentProposalPreview
+    error?: string
+  } | null>(null)
+  const controller = review?.controller
+  useEffect(() => {
+    if (!controller) return
+    const close = () => {
+      controller.abort()
+      setReview(null)
+    }
+    const offAuth = useAuthStore.subscribe((state, prev) => {
+      if (state.sessionGeneration !== prev.sessionGeneration || state.user !== prev.user) close()
+    })
+    const offCompany = useCompanyStore.subscribe((state, prev) => {
+      if (state.companyId !== prev.companyId) close()
+    })
+    window.addEventListener('blur', close)
+    document.addEventListener('visibilitychange', close)
+    return () => {
+      controller.abort()
+      offAuth()
+      offCompany()
+      window.removeEventListener('blur', close)
+      document.removeEventListener('visibilitychange', close)
+    }
+  }, [controller])
+
+  const toggle = async () => {
+    if (review?.preview) return setReview(null)
+    const request = new AbortController()
+    setReview({ controller: request })
+    try {
+      const data = await getProposalPurchasePricesApi(proposal.id, proposal.revision, request.signal)
+      if (request.signal.aborted) return
+      if (data.id !== proposal.id || data.revision !== proposal.revision || !data.preview) {
+        setReview({ controller: request, error: '采购草稿已更新，请刷新对话后重试。' })
+        return
+      }
+      setReview({ controller: request, preview: data.preview })
+    } catch (error) {
+      if (request.signal.aborted) return
+      const denied = error && typeof error === 'object' && 'status' in error && error.status === 403
+      setReview(denied ? { denied: true } : { error: '暂时无法查看进价，请刷新对话后重试。' })
+    }
+  }
+  return { toggle, preview: review?.preview, error: review?.error, denied: review?.denied, loading: !!controller && !review?.preview && !review?.error }
+}
+
+export default function ApprovalCard(props: ApprovalCardProps) {
+  const p = props.proposal
+  const key = [p.id, p.revision, p.status, p.updatedAt, p.purchasePriceReview, p.redacted].join(':')
+  return <ApprovalCardContent key={key} {...props} />
+}
+
+function ApprovalCardContent({
   proposal,
   busy = false,
   compact = false,
@@ -99,7 +161,12 @@ export default function ApprovalCard({
   const legacyIssue = !proposal.redacted && needsIssuePreview(proposal)
   const status = proposal.redacted ? 'hidden' : unverified ? 'unverified' : expired ? 'expired' : proposal.status
   const badge = STATUS_META[status] || { label: proposal.status, tone: 'draft' as StatusTone }
-  const preview = proposal.preview || { title: proposal.toolName }
+  const review = usePriceReview(proposal)
+  const denied = review.denied || proposal.purchasePriceReview === 'denied'
+  const priceReview = !proposal.redacted && proposal.toolName === 'purchase.create_draft'
+    && (status === 'pending_confirm' || status === 'succeeded') && proposal.purchasePriceReview
+  const reviewed = priceReview === 'available' && !!review.preview
+  const preview = (reviewed && review.preview) || proposal.preview || { title: proposal.toolName }
   const alerts = proposal.redacted ? [] : visibleAlerts(preview, status === 'pending_confirm')
 
   const handleDownload = async (format: 'xlsx' | 'pdf') => {
@@ -142,6 +209,20 @@ export default function ApprovalCard({
       </div>
 
       <div className="p-3.5 space-y-3">
+        {priceReview && (
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+            <span role="status">{denied ? '当前账号无权查看进价。'
+              : review.error || (reviewed ? '仅本次查看，离开窗口后自动隐藏。' : '进价和金额已隐藏。')}</span>
+            {!denied && (
+              <Button type="button" variant="outline" size="sm" className="h-8 gap-1 px-2.5 text-xs"
+                loading={review.loading} disabled={busy && !reviewed} aria-expanded={reviewed} onClick={review.toggle}>
+                {!review.loading && (reviewed ? <EyeOff size={14} aria-hidden /> : <Eye size={14} aria-hidden />)}
+                {reviewed ? '隐藏进价' : '查看进价'}
+              </Button>
+            )}
+          </div>
+        )}
+
         {preview.summaryFields && preview.summaryFields.length > 0 && (
           <div className={`grid gap-2 ${compact ? 'grid-cols-2' : 'grid-cols-2 sm:grid-cols-4'}`}>
             {preview.summaryFields.map((f, idx) => (
@@ -263,7 +344,7 @@ export default function ApprovalCard({
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5">
-            {!proposal.redacted && proposal.exportable && (proposal.status === 'pending_confirm' || verified) && (
+            {!proposal.redacted && !denied && proposal.exportable && (proposal.status === 'pending_confirm' || verified) && (
               <>
                 <button
                   type="button"

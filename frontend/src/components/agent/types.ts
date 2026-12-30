@@ -104,6 +104,7 @@ export interface AgentProposal {
   status: AgentProposalStatus
   revision: number
   preview: AgentProposalPreview
+  purchasePriceReview?: 'available' | 'denied'
   redacted?: boolean
   expiresAt: string
   result?: Record<string, unknown> | null

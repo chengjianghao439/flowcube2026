@@ -317,3 +317,29 @@ test('仅用可比普通成交，按基本单位合并数量并检查成本，�
   assert.deepEqual(Object.keys(check([{ ...box, kind: 'kit', unitPrice: 1 }])), ['KIT_PRICE_EXCLUDED'])
   assert.ok(check([{ ...each, unitPrice: 0 }]).ZERO_QTY_OR_PRICE)
 })
+
+test('桌面小满主动提醒保留风险但不报进价、采购均价和偏差百分比，销售历史成交价仍可核对', async () => {
+  const profile = async () => ({ topProducts: [{ productId: 1, orderCount: 4 }], summary: { orderCount: 4 } })
+  const { checkOrderAgainstHabits } = loadCommonJs('backend/src/modules/assistant/order-check.service.js', {
+    '../../config/db': { pool: { query: async () => [[{ id: 1, name: '合成滑轨', unit: '件', avg_cost: 31.4276 }]] } },
+    '../reports/reports.profile': { getSupplierProfile: profile, getCustomerProfile: profile },
+    './order-check-history': { loadComparableHistory: async () => new Map([[1, {
+      unit: '件', orderCount: 4, lastUnitPrice: 33.4521, avgUnitPrice: 32.4321,
+    }]]) },
+  })
+  const check = async (orderType, actor = { isSuper: true }) => {
+    const result = await checkOrderAgainstHabits({
+      orderType, partyId: 9, warehouseId: 3, items: [{ productId: 1, qty: 2, unit: '件', unitPrice: 15 }],
+    }, actor)
+    return Object.fromEntries(result.alerts.map(a => [a.code, a]))
+  }
+  const sale = await check('sale')
+  const purchase = await check('purchase')
+  assert.match(sale.BELOW_COST.title, /参考成本/)
+  assert.doesNotMatch(JSON.stringify(sale.BELOW_COST), /31\.4276/)
+  assert.match(sale.PRICE_DEVIATION.detail, /33\.4521/)
+  assert.match(purchase.PRICE_DEVIATION.title, /单价/)
+  assert.doesNotMatch(JSON.stringify(purchase.PRICE_DEVIATION), /33\.4521|32\.4321|%/)
+  const ordinary = await check('sale', { permissions: ['customer.view', 'sale.order.view'] })
+  assert.equal(ordinary.BELOW_COST, undefined)
+})

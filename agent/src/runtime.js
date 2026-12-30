@@ -1,5 +1,7 @@
 // 小满 2.0 统一运行入口：无端口监听、无本地文件锁、完全围绕 Session + Unified Agent Loop + R2 Proposal Gate。
 import { config } from './config.js';
+import { canViewPurchasePrice, explicitlyAsksPurchasePrice, PRICE_DENIED, purchasePriceAccess } from './purchase-price.js';
+import { priceSafeSession } from './purchase-price-context.js';
 import { registry } from './tools.js';
 import { createMemorySessionStore } from './store.js';
 import { isModelConfigured, streamModelCompletion, callFastModel } from './llm.js';
@@ -17,6 +19,12 @@ export { FlowClient, FlowError } from './flow.js';
 const failure = (status, code, message) => Object.assign(new Error(message), { status, code });
 const discardEvent = () => {};
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function stillCovers(current, latest) {
+  return latest?.id === current.id && (latest.isSuper || (!current.isSuper
+    && current.permissions.every(code => latest.permissions.includes(code))
+    && isWarehouseScopeSnapshotCovered(latest, current.warehouseIds ?? 'ALL')));
+}
 
 export function buildHealth() {
   return {
@@ -38,7 +46,7 @@ export function createAgentRuntime({
 } = {}) {
   // 同一次员工输入的全部续跑共享消息编号。服务失联后允许新输入接手，
   // 每次写入时仍在同一把短锁内核实归属，迟到的旧进程不能替新一轮收尾。
-  async function runClaimed({ session, input, actor, client, emit, signal, approval, rejected = [] }) {
+  async function runClaimed({ session, input, actor, client, emit, signal, approval, rejected = [], refreshActor }) {
     const scoped = Object.create(store);
     let settled = false;
     let renewing = false;
@@ -81,17 +89,36 @@ export function createAgentRuntime({
       for (const p of rejected) {
         emit('proposal_updated', { proposal: sanitizeProposalWithLiveAccess(actor, p, toolRegistry), status: 'rejected' });
       }
-      return await runAgentLoop({
+      const triggerText = String(input.content || '').trim();
+      // 长查询可能跨越撤权。仅在允许显示进价的轮次暂存业务帧，进度仍可实时显示。
+      const checkPrice = refreshActor && purchasePriceAccess(actor, triggerText, approval).allowed
+        ? async () => {
+          const latest = await refreshActor();
+          if (!canViewPurchasePrice(latest) || !stillCovers(actor, latest)) {
+            throw failure(403, 'PERMISSION_DENIED', '查看权限或仓库范围已变化，请重新核对。');
+          }
+        } : null;
+      const frames = [];
+      const result = await runAgentLoop({
         store: scoped, client, actor, session, registry: toolRegistry, assertCurrentInput,
-        triggerText: String(input.content || '').trim(), approval, llmCall, fastLlmCall, emit, signal,
+        triggerText, approval, llmCall, fastLlmCall, signal, checkPrice,
+        emit: checkPrice && emit !== discardEvent ? (name, data) => {
+          if (name === 'step_status' || name === 'tool_start') emit(name, data);
+          else frames.push([name, data]);
+        } : emit,
       });
+      if (checkPrice) {
+        await checkPrice();
+        for (const [name, data] of frames) emit(name, data);
+      }
+      return result;
     } finally {
       clearInterval(timer);
       if (!settled) await scoped.updateSession(session.id, actor.id, { status: 'idle' }).catch(() => {});
     }
   }
 
-  async function runTurn({ sessionId, message, activeContext, actor, client, emit, signal }) {
+  async function runTurn({ sessionId, message, activeContext, actor, client, emit, signal, refreshActor }) {
     const text = String(message || '').trim();
     if (!text || text.length > 8000) throw failure(400, 'INVALID_MESSAGE', '请输入 1 至 8000 字的目标或问题');
     if (sessionId && !UUID_RE.test(sessionId)) throw failure(400, 'INVALID_SESSION_ID', '会话编号格式无效');
@@ -127,7 +154,7 @@ export function createAgentRuntime({
       const session = await locked.updateSession(id, actor.id, { status: 'running', activeContext });
       return { session, input, rejected };
     });
-    return runClaimed({ ...claim, actor, client, emit, signal });
+    return runClaimed({ ...claim, actor, client, emit, signal, refreshActor });
   }
 
   // 即使关闭模型续跑或客户端已经断开，确定的工具结果仍须写回。存储层在会话锁内去重。
@@ -250,11 +277,12 @@ export function createAgentRuntime({
     } catch (error) {
       // 已写回的结果不能因会话失效、后续卡被拒或授权查询失败而丢失，也不能再交给模型续跑。
       await finishOutcomes({ proposal: lastProposal, resume: false, actor, client, emit, signal });
-      if (refreshActor && error?.proposal) {
+      if (error?.proposal) {
         // 版本冲突等异常附卡没有原始参数，必须回到本人原卡裁决。
         const raw = await store.getProposal(error.proposal.id, actor.id);
-        const latest = await refreshActor();
+        const latest = refreshActor ? await refreshActor() : current;
         if (!raw || !evaluateProposalLiveAccess(latest, raw, toolRegistry).allowed) delete error.proposal;
+        else error.proposal = sanitizeProposalWithLiveAccess(latest, raw, toolRegistry);
       }
       throw error;
     }
@@ -269,9 +297,7 @@ export function createAgentRuntime({
       });
       if (refreshActor) {
         const latest = await refreshActor();
-        const covered = latest.isSuper || (!current.isSuper
-          && current.permissions.every(code => latest.permissions.includes(code))
-          && isWarehouseScopeSnapshotCovered(latest, current.warehouseIds ?? 'ALL'));
+        const covered = stillCovers(current, latest);
         if (!covered) continued = null;
         else for (const [name, data] of frames) emit(name, data);
         current = latest;
@@ -352,7 +378,7 @@ export function createAgentRuntime({
           title: body?.title || '新对话',
           activeContext: body?.activeContext || null,
         });
-        return { session };
+        return { session: priceSafeSession(session) };
       }
 
       // ─── 统一对话 / 流式对话入口 ──────────────────────────────────────────────
@@ -361,6 +387,7 @@ export function createAgentRuntime({
           sessionId: body?.sessionId || null,
           message: body?.message,
           activeContext: body?.activeContext,
+          refreshActor,
           actor,
           client,
           emit,
@@ -379,8 +406,12 @@ export function createAgentRuntime({
             loadAllMessagesSince(store, sid, actor.id, 0, { signal }),
             store.listSessionProposals(sid, actor.id),
           ]);
+          const review = refreshActor && canViewPurchasePrice(actor)
+            && messages.some(m => m.role === 'user' && explicitlyAsksPurchasePrice(m.content));
+          const current = review ? await refreshActor() : actor;
+          if (current?.id !== actor.id) throw failure(403, 'PERMISSION_DENIED', PRICE_DENIED);
           const liveView = await sanitizeSessionForLiveAccessAsync({
-            actor,
+            actor: current,
             session,
             messages,
             proposals,
@@ -406,6 +437,7 @@ export function createAgentRuntime({
             sessionId: sid,
             message: body?.message,
             activeContext: body?.activeContext,
+            refreshActor,
             actor,
             client,
             emit,
@@ -425,16 +457,31 @@ export function createAgentRuntime({
       }
 
       // ─── 通用 R2 提案审批 / 拒绝 / 断网恢复 / 导出 ────────────────────────────
-      const proposalMatch = pathname.match(/^\/proposals\/([\w-]+)\/(approve|reject|recover|export-data)$/);
+      const proposalMatch = pathname.match(/^\/proposals\/([\w-]+)\/(approve|reject|recover|export-data|purchase-prices)$/);
       if (proposalMatch) {
         const [, pid, action] = proposalMatch;
         if (!UUID_RE.test(pid)) throw failure(400, 'INVALID_PROPOSAL_ID', '提案编号格式无效');
 
-        if (method === 'GET' && action === 'export-data') {
+        if (method === 'GET' && (action === 'export-data' || action === 'purchase-prices')) {
           const proposal = await store.getProposal(pid, actor.id);
           if (!proposal) throw failure(404, 'PROPOSAL_NOT_FOUND', '待确认操作不存在或无权访问');
-          const access = evaluateProposalLiveAccess(actor, proposal, toolRegistry);
+          const purchase = proposal.toolName === 'purchase.create_draft';
+          const current = purchase && refreshActor ? await refreshActor() : actor;
+          const access = evaluateProposalLiveAccess(current, proposal, toolRegistry);
           if (!access.allowed) throw failure(403, access.code, access.message);
+          if (purchase && (current.id !== actor.id || !canViewPurchasePrice(actor) || !canViewPurchasePrice(current))) {
+            throw failure(403, 'PERMISSION_DENIED', PRICE_DENIED);
+          }
+          if (action === 'purchase-prices') {
+            if (!purchase || !proposal.preview) throw failure(400, 'NOT_PURCHASE_DRAFT', '请在采购草稿中查看进价。');
+            if (!/^[1-9]\d*$/u.test(String(query.revision)) || !Number.isSafeInteger(Number(query.revision))) {
+              throw failure(400, 'INVALID_REVISION', '请指定采购草稿版本。');
+            }
+            if (proposal.revision !== Number(query.revision) || !['pending_confirm', 'succeeded'].includes(proposal.status)) {
+              throw failure(409, 'PREVIEW_REVISION_CONFLICT', '采购草稿已变更，请刷新后重新查看。');
+            }
+            return { id: proposal.id, revision: proposal.revision, preview: proposal.preview };
+          }
           if (!proposal.exportModel) throw failure(400, 'PROPOSAL_NOT_EXPORTABLE', '当前提案不支持导出单据文件');
           if (!['pending_confirm', 'succeeded'].includes(proposal.status)) {
             throw failure(409, 'PROPOSAL_EXPORT_NOT_READY', '当前提案状态不支持导出');

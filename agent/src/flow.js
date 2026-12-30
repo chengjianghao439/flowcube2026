@@ -100,3 +100,25 @@ export class FlowClient {
     throw new FlowError('unknown', { message: '回执格式无法核对' });
   }
 }
+
+// 仅独立调试入口使用。正式入口由极序后端的已登录请求和 refreshActor 提供相同结构。
+export async function resolveStandaloneActor(client) {
+  const [me, scope] = await Promise.all([
+    client.get('/api/auth/me'),
+    client.get('/api/users/me/warehouse-scope'),
+  ]);
+  const isSuper = Number(me.roleId) === 1;
+  const permissions = Array.isArray(me.permissions) ? me.permissions : [];
+  if (!isSuper && !permissions.includes('assistant.use')) {
+    throw new FlowError('auth', { status: 403, code: 'PERMISSION_DENIED', message: '当前账号无权使用小满。' });
+  }
+  // 仓库范围接口返回明细数组，是否不限仓以已认证的本人信息为准，不能从空表推断。
+  const unrestricted = isSuper || me.hasUnrestrictedWarehouseScope === true;
+  const warehouseIds = unrestricted ? null : (Array.isArray(scope) ? scope : [])
+    .map(row => Number(row?.warehouseId)).filter(id => Number.isSafeInteger(id) && id > 0);
+  return {
+    id: Number(me.id ?? me.userId), username: me.username, realName: me.realName || me.username,
+    roleId: Number(me.roleId), roleName: me.roleName, permissions,
+    warehouseIds, unrestrictedWarehouseScope: unrestricted, isSuper,
+  };
+}

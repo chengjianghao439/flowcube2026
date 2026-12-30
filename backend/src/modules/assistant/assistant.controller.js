@@ -321,6 +321,7 @@ function createAssistantController(activeService = service, {
     batchApproveProposalsStream: handleStream('POST', '/proposals/batch-approve'),
     rejectProposal: handle('POST', req => `/proposals/${encodeURIComponent(req.params.id)}/reject`),
     rejectProposalStream: handleStream('POST', req => `/proposals/${encodeURIComponent(req.params.id)}/reject`),
+    proposalPurchasePrices: handle('GET', req => `/proposals/${encodeURIComponent(req.params.id)}/purchase-prices`),
     recoverProposal: handle('POST', req => `/proposals/${encodeURIComponent(req.params.id)}/recover`),
     exportProposalDraft,
     auditLogs: handle('GET', '/audit-logs'),

@@ -462,6 +462,11 @@ export function streamRejectProposal(
   )
 }
 
+export const getProposalPurchasePricesApi = (id: string, revision: number, signal: AbortSignal) =>
+  assistantJson<Pick<AgentProposal, 'id' | 'revision' | 'preview'>>(
+    'GET', `/proposals/${encodeURIComponent(id)}/purchase-prices`, undefined, { revision }, signal,
+  )
+
 export const recoverProposalApi = (proposalId: string, signal?: AbortSignal) =>
   assistantJson<ProposalActionResult>('POST', `/proposals/${encodeURIComponent(proposalId)}/recover`, {}, undefined, signal, 60000)
 
