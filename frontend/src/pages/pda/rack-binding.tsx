@@ -7,31 +7,24 @@
  *  - 首条自动设为主位，已有绑定支持一键设为主位与二次确认解绑；
  *  - 同仓无写权限人员可只读查看货架/库位已绑商品。
  */
-import { useCallback, useEffect, useRef, useState } from 'react'
-import { useNavigate, useSearchParams } from 'react-router-dom'
+import { useSyncExternalStore } from 'react'
+import { useNavigate } from 'react-router-dom'
 import { Link2, MapPin, Layers, Star, Trash2, RefreshCw } from 'lucide-react'
 import PdaHeader from '@/components/pda/PdaHeader'
 import PdaCard from '@/components/pda/PdaCard'
 import PdaBottomBar from '@/components/pda/PdaBottomBar'
-import PdaScanner, { type PdaScanOutcome } from '@/components/pda/PdaScanner'
+import PdaScanner from '@/components/pda/PdaScanner'
 import PdaFlowSteps from '@/components/pda/PdaFlowSteps'
 import PdaFlash from '@/components/pda/PdaFlash'
 import PdaDialog from '@/components/pda/PdaDialog'
 import PdaProductIdentity from '@/components/pda/PdaProductIdentity'
 import { PdaEmptyCard } from '@/components/pda/PdaEmptyState'
 import { Button } from '@/components/ui/button'
-import { usePdaFeedback } from '@/hooks/usePdaFeedback'
+import { getDeviceBindingSnapshot, getDeviceSession, subscribeDeviceBinding } from '@/lib/pdaDeviceBinding'
 import { usePdaRole } from '@/hooks/usePdaRole'
 import { useAuthStore } from '@/store/authStore'
 import { PERMISSIONS } from '@/lib/permission-codes'
-import {
-  resolveRackBindingTargetApi,
-  createRackBindingApi,
-  setPrimaryRackBindingApi,
-  deleteRackBindingApi,
-} from '@/api/racks'
-import type { ProductRackBinding, RackBindingTarget } from '@/types/racks'
-import { formatPdaInventoryError } from '@/utils/displayFormatters'
+import { useRackBinding } from './useRackBinding'
 
 const STEPS = [
   { id: 'scan-target', label: '扫货架/库位' },
@@ -39,152 +32,25 @@ const STEPS = [
 ] as const
 
 export default function PdaRackBindingPage() {
-  const navigate = useNavigate()
-  const [searchParams, setSearchParams] = useSearchParams()
-  const { flash, ok, err, warn } = usePdaFeedback()
   const user = useAuthStore(s => s.user)
+  useSyncExternalStore(subscribeDeviceBinding, getDeviceBindingSnapshot, getDeviceBindingSnapshot)
+  const warehouseId = getDeviceSession()?.warehouseId ?? 0
   const { canAny } = usePdaRole()
-  const canWrite = !user || canAny([
+  const canWrite = !!user && warehouseId > 0 && canAny([
     PERMISSIONS.RACK_UPDATE,
     PERMISSIONS.LOCATION_UPDATE,
     PERMISSIONS.INVENTORY_CONTAINER_MOVE,
   ])
+  return <RackBindingSession key={`${user?.id}:${warehouseId}:${canWrite}`} warehouseId={warehouseId} canWrite={canWrite} />
+}
 
-  const [target, setTarget] = useState<RackBindingTarget | null>(null)
-  const [busy, setBusy] = useState(false)
-  const [actionId, setActionId] = useState<number | null>(null)
-  const [pendingUnbind, setPendingUnbind] = useState<ProductRackBinding | null>(null)
-  const [setNewAsPrimary, setSetNewAsPrimary] = useState(false)
-  const consumedTargetParamRef = useRef(false)
-
-  const resolveAndSelectTarget = useCallback(async (raw: string): Promise<PdaScanOutcome> => {
-    const code = raw.trim()
-    if (!code || busy) return 'ignored'
-    setBusy(true)
-    try {
-      const data = await resolveRackBindingTargetApi(code)
-      setTarget(data)
-      const label = data.location
-        ? `货架 ${data.rack.code} · 库位 ${data.location.code}`
-        : `货架 ${data.rack.code}`
-      ok(`已定位 ${label}（已绑 ${data.bindings.length} 项）`)
-      return 'accepted'
-    } catch (e: unknown) {
-      err(formatPdaInventoryError(e))
-      return 'rejected'
-    } finally {
-      setBusy(false)
-    }
-  }, [busy, err, ok])
-
-  useEffect(() => {
-    if (consumedTargetParamRef.current) return
-    const initialCode = searchParams.get('target')?.trim()
-    if (!initialCode) return
-    consumedTargetParamRef.current = true
-    setSearchParams(prev => {
-      const next = new URLSearchParams(prev)
-      next.delete('target')
-      return next
-    }, { replace: true })
-    void resolveAndSelectTarget(initialCode)
-  }, [resolveAndSelectTarget, searchParams, setSearchParams])
-
-  const refreshTarget = useCallback(async () => {
-    if (!target || busy) return
-    const lookupCode = target.location?.barcode || target.location?.code || target.rack.barcode || target.rack.code
-    if (!lookupCode) return
-    setBusy(true)
-    try {
-      const data = await resolveRackBindingTargetApi(lookupCode)
-      setTarget(data)
-    } catch (e: unknown) {
-      err(formatPdaInventoryError(e))
-    } finally {
-      setBusy(false)
-    }
-  }, [busy, err, target])
-
-  const handleScanProduct = useCallback(async (raw: string): Promise<PdaScanOutcome> => {
-    const code = raw.trim()
-    if (!code || busy || !target) return 'ignored'
-    if (!canWrite) {
-      warn('当前为同仓只读模式，无法绑定商品')
-      return 'rejected'
-    }
-    setBusy(true)
-    try {
-      const res = await createRackBindingApi({
-        rackId: target.rack.id,
-        locationId: target.location?.id ?? null,
-        scanCode: code,
-        setAsPrimary: setNewAsPrimary,
-      })
-      setTarget(prev => (prev ? { ...prev, bindings: res.targetBindings } : prev))
-      const prodLabel = res.binding.productName || res.binding.productCode || code
-      if (res.alreadyBound) {
-        if (res.promotedToPrimary) {
-          ok(`${prodLabel} 已设为主货架绑定`)
-        } else {
-          warn(`${prodLabel} 已绑定至此位置`)
-        }
-      } else {
-        ok(`已绑定 ${prodLabel}${res.binding.isPrimary ? '（主位）' : ''}`)
-      }
-      return 'accepted'
-    } catch (e: unknown) {
-      err(formatPdaInventoryError(e))
-      return 'rejected'
-    } finally {
-      setBusy(false)
-    }
-  }, [busy, canWrite, err, ok, setNewAsPrimary, target, warn])
-
-  const handleSetPrimary = useCallback(async (binding: ProductRackBinding) => {
-    if (!canWrite || actionId != null) return
-    setActionId(binding.id)
-    try {
-      await setPrimaryRackBindingApi(binding.id)
-      setTarget(prev => {
-        if (!prev) return prev
-        return {
-          ...prev,
-          bindings: prev.bindings.map(b => {
-            if (b.productId !== binding.productId) return b
-            return { ...b, isPrimary: b.id === binding.id }
-          }),
-        }
-      })
-      ok(`已将 ${binding.productName || binding.productCode} 设为当前位置主位`)
-    } catch (e: unknown) {
-      err(formatPdaInventoryError(e))
-    } finally {
-      setActionId(null)
-    }
-  }, [actionId, canWrite, err, ok])
-
-  const handleConfirmUnbind = useCallback(async () => {
-    if (!pendingUnbind || !canWrite || actionId != null) return
-    const item = pendingUnbind
-    setActionId(item.id)
-    try {
-      const res = await deleteRackBindingApi(item.id)
-      setPendingUnbind(null)
-      setTarget(prev => {
-        if (!prev) return prev
-        const nextList = prev.bindings
-          .filter(b => b.id !== item.id)
-          .map(b => (res.promotedBindingId && b.id === res.promotedBindingId ? { ...b, isPrimary: true } : b))
-        return { ...prev, bindings: nextList }
-      })
-      ok(`已解除 ${item.productName || item.productCode} 绑定`)
-    } catch (e: unknown) {
-      err(formatPdaInventoryError(e))
-    } finally {
-      setActionId(null)
-    }
-  }, [actionId, canWrite, err, ok, pendingUnbind])
-
+function RackBindingSession({ warehouseId, canWrite }: { warehouseId: number; canWrite: boolean }) {
+  const navigate = useNavigate()
+  const {
+    flash, target, pendingUnbind, setNewAsPrimary, action, review, busy, writePaused,
+    locate, refreshTarget, changeTarget, handleScanProduct, handleSetPrimary, confirmRemoval, handleConfirmUnbind, togglePrimary,
+  } = useRackBinding(warehouseId, canWrite)
+  const refreshing = action?.kind === 'refresh'
   const currentStepId = target ? 'scan-product' : 'scan-target'
   const directBindings = target
     ? target.bindings.filter(b => (target.location ? b.locationId === target.location.id : true))
@@ -202,11 +68,11 @@ export default function PdaRackBindingPage() {
           <button
             type="button"
             disabled={busy}
-            onClick={() => { void refreshTarget() }}
+            onClick={refreshTarget}
             aria-label="刷新当前货架绑定"
             className="inline-flex min-h-11 min-w-11 items-center justify-center rounded-md text-muted-foreground hover:text-foreground disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           >
-            <RefreshCw className={`h-4 w-4 ${busy ? 'animate-spin' : ''}`} aria-hidden="true" />
+            <RefreshCw className={`h-4 w-4 ${refreshing ? 'animate-spin' : ''}`} aria-hidden="true" />
           </button>
         ) : undefined}
       />
@@ -218,7 +84,7 @@ export default function PdaRackBindingPage() {
           <PdaEmptyCard
             icon={<Link2 className="h-12 w-12 text-muted-foreground" />}
             title="先扫描货架码或库位码"
-            description="货架码 H 绑定整组货架。库位码 R 或手输编码仅绑定该库位。"
+            description="扫货架码 H 选择整架，扫库位码 R 选择具体库位。"
           />
         ) : (
           <>
@@ -244,7 +110,7 @@ export default function PdaRackBindingPage() {
                 <button
                   type="button"
                   disabled={busy}
-                  onClick={() => setTarget(null)}
+                  onClick={changeTarget}
                   className="inline-flex min-h-11 shrink-0 items-center rounded-md border border-primary/30 bg-background px-3 text-xs font-medium text-primary disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 >
                   切换位置
@@ -260,15 +126,17 @@ export default function PdaRackBindingPage() {
               {canWrite && (
                 <div className="flex items-center justify-between gap-2 border-t border-border/60 pt-2.5">
                   <div className="min-w-0">
-                    <p className="text-xs font-medium text-foreground">新扫商品直接设为主位</p>
-                    <p className="text-xs text-muted-foreground">首条绑定自动为主位；开启后可覆盖旧主位</p>
+                    <p className="text-xs font-medium text-foreground">新扫码设为主位</p>
+                    <p className="text-xs text-muted-foreground">{setNewAsPrimary ? '仅在此位置覆盖原主位' : '首次绑定自动设为主位'}</p>
                   </div>
                   <button
                     type="button"
                     role="switch"
                     aria-checked={setNewAsPrimary}
-                    onClick={() => setSetNewAsPrimary(v => !v)}
-                    className={`min-h-11 shrink-0 rounded-md border px-3 text-xs font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+                    aria-label="新扫码设为主位"
+                    disabled={writePaused}
+                    onClick={togglePrimary}
+                    className={`min-h-11 shrink-0 rounded-md border px-3 text-xs font-semibold disabled:opacity-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
                       setNewAsPrimary
                         ? 'border-primary bg-primary text-primary-foreground'
                         : 'border-border bg-muted/50 text-muted-foreground'
@@ -285,7 +153,7 @@ export default function PdaRackBindingPage() {
                 <p className="text-xs font-semibold text-foreground tabular-nums">
                   {target.location ? `本库位已绑商品（${directBindings.length}）` : `本货架已绑商品（${directBindings.length}）`}
                 </p>
-                <span className="text-xs text-muted-foreground">主位优先用于上架推荐</span>
+                <span className="text-xs text-muted-foreground">上架优先推荐主位</span>
               </div>
 
               {directBindings.length === 0 ? (
@@ -315,11 +183,11 @@ export default function PdaRackBindingPage() {
                               <span className="rounded-label bg-muted px-1.5 py-0.5 text-muted-foreground">备选</span>
                             )}
                             {!target.location && (
-                              <span className="rounded-label bg-muted/60 px-1.5 py-0.5 font-mono text-foreground">
+                              <span className="min-w-0 rounded-label bg-muted/60 px-1.5 py-0.5 font-mono text-foreground [overflow-wrap:anywhere]">
                                 {b.locationCode ? `库位 ${b.locationCode}` : '整架通用'}
                               </span>
                             )}
-                            {b.articleNumber && <span>货号 {b.articleNumber}</span>}
+                            {b.articleNumber && <span className="min-w-0 [overflow-wrap:anywhere]">货号 {b.articleNumber}</span>}
                           </div>
                         </div>
 
@@ -328,18 +196,19 @@ export default function PdaRackBindingPage() {
                             {!b.isPrimary && (
                               <button
                                 type="button"
-                                disabled={actionId != null}
-                                onClick={() => { void handleSetPrimary(b) }}
+                                disabled={writePaused}
+                                aria-busy={action?.kind === 'primary' && action.item?.id === b.id}
+                                onClick={() => handleSetPrimary(b)}
                                 className="inline-flex min-h-11 items-center rounded-md border border-primary/30 bg-primary/10 px-2.5 text-xs font-medium text-primary disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                               >
-                                设为主位
+                                {action?.kind === 'primary' && action.item?.id === b.id ? '设置中…' : '设为主位'}
                               </button>
                             )}
                             <button
                               type="button"
-                              disabled={actionId != null}
+                              disabled={writePaused}
                               aria-label={`解除 ${b.productName || b.productCode} 绑定`}
-                              onClick={() => setPendingUnbind(b)}
+                              onClick={() => confirmRemoval(b)}
                               className="inline-flex min-h-11 min-w-11 items-center justify-center rounded-md border border-destructive/30 bg-destructive/10 text-destructive-ink disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                             >
                               <Trash2 className="h-4 w-4" aria-hidden="true" />
@@ -374,20 +243,33 @@ export default function PdaRackBindingPage() {
       {!target ? (
         <PdaBottomBar>
           <PdaScanner
-            onScan={resolveAndSelectTarget}
-            placeholder="扫描货架码（H…）或库位码（R…）"
+            onScan={locate}
+            placeholder="扫货架码或库位码"
             disabled={busy}
             busy={busy}
           />
         </PdaBottomBar>
       ) : canWrite ? (
         <PdaBottomBar>
-          <PdaScanner
-            onScan={handleScanProduct}
-            placeholder="扫描商品条码（P…）或库存箱码（I…/B…）绑定"
-            disabled={busy || pendingUnbind != null}
-            busy={busy}
-          />
+          {review ? (
+            <div role="alert" className="flex items-center justify-between gap-2 rounded-xl border border-warning/40 bg-warning/10 px-3 py-2">
+              <div className="min-w-0 space-y-0.5">
+                <p className="text-sm font-semibold text-warning-ink">{review}</p>
+                <p className="text-xs text-foreground">核对清单后再继续扫码</p>
+              </div>
+              <Button type="button" size="pda" className="shrink-0" disabled={busy} onClick={refreshTarget}>
+                {refreshing ? '核对中…' : '核对绑定'}
+              </Button>
+            </div>
+          ) : (
+            <PdaScanner
+              onScan={handleScanProduct}
+              placeholder="扫商品条码或箱码"
+              disabled={writePaused}
+              disabledReason={refreshing ? '正在刷新绑定清单' : '正在更新绑定，扫码已暂停'}
+              busy={action?.kind === 'bind'}
+            />
+          )}
         </PdaBottomBar>
       ) : (
         <div className="mx-auto w-full max-w-md px-4 pb-[max(1.5rem,env(safe-area-inset-bottom))]">
@@ -400,16 +282,16 @@ export default function PdaRackBindingPage() {
       {pendingUnbind && (
         <PdaDialog
           title="确认解除货架绑定"
-          description={`解除「${pendingUnbind.productName || pendingUnbind.productCode}」与「${pendingUnbind.locationCode ? `货架 ${pendingUnbind.rackCode} / 库位 ${pendingUnbind.locationCode}` : `货架 ${pendingUnbind.rackCode}`}」的绑定关系？${pendingUnbind.isPrimary ? '若该商品在本仓仍有备选货架，系统会自动将其递补为主位。' : ''}`}
-          onDismiss={() => { if (actionId == null) setPendingUnbind(null) }}
+          description={pendingUnbind.isPrimary ? '解绑后，最早可用的备选位置将递补。' : '解绑后，实物库存不变。'}
+          onDismiss={() => confirmRemoval(null)}
           footer={
             <div className="grid grid-cols-2 gap-2.5">
               <Button
                 type="button"
                 variant="outline"
                 size="pda"
-                disabled={actionId != null}
-                onClick={() => setPendingUnbind(null)}
+                disabled={busy}
+                onClick={() => confirmRemoval(null)}
               >
                 取消
               </Button>
@@ -417,14 +299,25 @@ export default function PdaRackBindingPage() {
                 type="button"
                 variant="destructive"
                 size="pda"
-                disabled={actionId != null}
-                onClick={() => { void handleConfirmUnbind() }}
+                disabled={busy}
+                onClick={handleConfirmUnbind}
               >
-                确认解绑
+                {busy ? '解绑中…' : '确认解绑'}
               </Button>
             </div>
           }
-        />
+        >
+          <div className="space-y-2 [overflow-wrap:anywhere]">
+            <PdaProductIdentity code={pendingUnbind.productCode} name={pendingUnbind.productName} view="detail" />
+            {(pendingUnbind.spec || pendingUnbind.color) && (
+              <p className="text-sm text-muted-foreground">{[pendingUnbind.spec, pendingUnbind.color].filter(Boolean).join(' · ')}</p>
+            )}
+            <p className="text-sm font-medium">
+              {target?.warehouseName || '当前仓'} · 货架 {pendingUnbind.rackCode}
+              {pendingUnbind.locationCode ? ' · 库位 ' + pendingUnbind.locationCode : ' · 整架通用'}
+            </p>
+          </div>
+        </PdaDialog>
       )}
     </div>
   )
