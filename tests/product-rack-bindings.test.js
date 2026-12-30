@@ -72,6 +72,7 @@ test('移库查货与商品绑货架先按编码或条码解析，多个商品�
   const conn = {
     async beginTransaction() {}, async rollback() {}, release() {},
     async query(sql, args) {
+      if (sql === 'SET TRANSACTION ISOLATION LEVEL READ COMMITTED') return []
       if (sql.includes('FROM warehouse_racks')) return [[{ id: 10, warehouse_id: 1, code: 'A01', status: 1 }]]
       assert.match(sql, /FROM product_items/)
       if (sql.includes('barcode = ? OR code = ?')) {
@@ -119,6 +120,7 @@ test('rack-bindings.service：首次绑定自动设主、重复扫幂等返回�
         return [[{ id: 20, warehouse_id: 1, code: 'A01-01-0101', rack: 'A01', status: 1 }]]
       }
       if (s.includes('FROM product_items WHERE id = ? AND deleted_at IS NULL')) {
+        assert.match(s, /FOR UPDATE$/)
         return [[{ id: 5, code: 'SKU-5', name: '铝合金导轨', barcode: '690005', article_number: 'ART-5', spec: '2m', color: '银', unit: '根', is_active: 1 }]]
       }
       if (s.startsWith('SELECT id FROM product_items WHERE id = ? FOR UPDATE')) {
@@ -165,37 +167,9 @@ test('rack-bindings.service：首次绑定自动设主、重复扫幂等返回�
         return [{ insertId: id }]
       }
       if (s.includes('FROM product_rack_bindings b JOIN inventory_warehouses')) {
-        const id = Number(params[0])
-        const b = bindingsTable.find(item => item.id === id && !item.deleted_at)
-        if (!b) return [[]]
-        return [[{
-          ...b,
-          warehouse_name: '一仓',
-          product_code: 'SKU-5',
-          product_name: '铝合金导轨',
-          product_barcode: '690005',
-          article_number: 'ART-5',
-          spec: '2m',
-          color: '银',
-          unit: '根',
-          rack_code: 'A01',
-          rack_name: '主货架',
-          rack_barcode: 'H000010',
-          rack_zone: 'A',
-          location_code: b.location_id ? 'A01-01-0101' : null,
-          location_barcode: b.location_id ? 'R000020' : null,
-        }]]
-      }
-      throw new Error(`Unexpected conn SQL: ${s}`)
-    },
-  }
-
-  const stubPool = {
-    async getConnection() { return conn },
-    async query(sql) {
-      const s = sql.replace(/\s+/g, ' ').trim()
-      if (s.includes('FROM product_rack_bindings b JOIN inventory_warehouses')) {
-        const active = bindingsTable.filter(b => !b.deleted_at)
+        assert.match(s, /b\.warehouse_id = \? AND b\.rack_id = \?/)
+        const active = bindingsTable.filter(b => !b.deleted_at && b.warehouse_id === params[0] && b.rack_id === params[1]
+          && (params[2] == null || b.location_id == null || b.location_id === params[2]))
         return [active.map(b => ({
           ...b,
           warehouse_name: '一仓',
@@ -214,8 +188,12 @@ test('rack-bindings.service：首次绑定自动设主、重复扫幂等返回�
           location_barcode: b.location_id ? 'R000020' : null,
         }))]
       }
-      throw new Error(`Unexpected pool SQL: ${s}`)
+      throw new Error(`Unexpected conn SQL: ${s}`)
     },
+  }
+  const stubPool = {
+    async getConnection() { return conn },
+    async query() { throw new Error('绑定事务不得另借连接回读清单') },
   }
 
   await withStubbedPool(stubPool, async () => {
@@ -225,6 +203,7 @@ test('rack-bindings.service：首次绑定自动设主、重复扫幂等返回�
     const first = await svc.bindProductToRack({ rackId: 10, productId: 5 }, { userId: 1, realName: '仓管' }, { scopeWarehouseIds: [1], pdaWarehouseId: 1 })
     assert.equal(first.alreadyBound, false)
     assert.equal(first.binding.isPrimary, true)
+    assert.deepEqual(first.targetBindings, [first.binding])
 
     // 2) 同组合重复扫幂等返回，不新增行
     const dup = await svc.bindProductToRack({ rackId: 10, productId: 5 }, { userId: 1, realName: '仓管' }, { scopeWarehouseIds: [1], pdaWarehouseId: 1 })
@@ -236,6 +215,7 @@ test('rack-bindings.service：首次绑定自动设主、重复扫幂等返回�
     const second = await svc.bindProductToRack({ rackId: 10, locationId: 20, productId: 5 }, { userId: 1, realName: '仓管' }, { scopeWarehouseIds: [1], pdaWarehouseId: 1 })
     assert.equal(second.alreadyBound, false)
     assert.equal(second.binding.isPrimary, false)
+    assert.deepEqual(second.targetBindings.map(b => b.id), [first.binding.id, second.binding.id])
     assert.equal(bindingsTable.length, 2)
 
     // 4) 解绑原主位，备选自动递补为主位

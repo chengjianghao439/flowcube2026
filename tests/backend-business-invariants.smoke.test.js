@@ -102,6 +102,10 @@ test('商品软删除逐类保护业务引用，持有主档锁到提交', { tim
   await require('./helpers/productDeleteReferences').verifyProductDeletion(t, pool)
 })
 
+test('货架绑定复核扫码商品和容器，回包失败不留下绑定', { timeout: 30000 }, async t => {
+  await require('./helpers/rackBindingWrites').verifyRackBindingWrites(t, pool)
+})
+
 test('库位换仓保留带货库位的归属', async t => {
   const locations = require('../backend/src/modules/locations/locations.service')
   const [a] = await pool.query('INSERT INTO inventory_warehouses(code,name) VALUES (?,?)', [prefix + 'A', prefix])
