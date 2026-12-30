@@ -1,6 +1,6 @@
 'use strict'
 
-const { deductFromSpecificContainers, lockStockDimension } = require('../../engine/containerEngine')
+const { deductSpecificGroups } = require('../../engine/containerEngine')
 const { movementMismatch } = require('../../engine/inventoryEngine')
 
 const AppError = require('../../utils/AppError')
@@ -85,17 +85,14 @@ async function prepareLines(conn, items, scans, disposal) {
 async function deductOrderLines(conn, { warehouseId, items, scans, disposal = false }) {
   const groups = await prepareLines(conn, items, scans, disposal)
   const productIds = [...groups.keys()].sort((a, b) => a - b)
-  for (const productId of productIds) {
-    groups.get(productId).held = await lockStockDimension(conn, productId, warehouseId)
-  }
+  const demands = productIds.map(productId => {
+    const group = groups.get(productId)
+    return { productId, productName: group.productName, allocations: group.lines.flatMap(line => line.allocations) }
+  })
+  const deductions = await deductSpecificGroups(conn, warehouseId, demands)
   const byItem = new Map()
   for (const productId of productIds) {
-    const group = groups.get(productId)
-    const result = await deductFromSpecificContainers(conn, {
-      productId, productName: group.productName, warehouseId, held: group.held,
-      allocations: group.lines.flatMap(line => line.allocations), respectReserved: true,
-    })
-    allocateLines(group, result, byItem)
+    allocateLines(groups.get(productId), deductions.get(productId), byItem)
   }
   return { byItem, productIds }
 }

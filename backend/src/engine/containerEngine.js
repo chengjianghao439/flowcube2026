@@ -592,14 +592,39 @@ async function readLockedContainerQuantity(conn, productId, warehouseId, held) {
  * 写入 inventory_stock.quantity（缓存更新）。
  *
  * 这是唯一允许修改 inventory_stock.quantity 的途径（采购与销售路径）。
- * 查询严格限定到单个 product_id + warehouse_id，禁止全表 SUM。
+ * 查询严格限定到本仓指定商品，禁止全表 SUM。
  *
  * @param {object} conn
- * @param {number} productId
+ * @param {number|number[]} productId 单商品或同一事务内已上锁的商品组
  * @param {number} warehouseId
- * @returns {number} 汇总后的库存数量
+ * @returns {Promise<number|Map<number,number>>} 汇总后的库存数量
  */
 async function syncStockFromContainers(conn, productId, warehouseId, held) {
+  if (Array.isArray(productId)) {
+    // 仅整单实扣传入同一事务持有的完整商品列表。仍以锁内实际余量写回，禁止按扣减量推算缓存。
+    const productIds = productId
+    const { activeBalances, dimensionChanged } = require('./specificContainerPlan')
+    if (held?.[stockLockOwner] !== conn || held.productIds !== productIds || held.warehouseId !== warehouseId) {
+      throw dimensionChanged()
+    }
+    const quantities = await activeBalances(conn, warehouseId, productIds, held.policies)
+    const cases = productIds.map(() => 'WHEN ? THEN ?').join(' ')
+    const [result] = await conn.query(
+      `UPDATE inventory_stock SET quantity=CASE product_id ${cases} END WHERE product_id IN (?) AND warehouse_id=?`,
+      [...productIds.flatMap(id => [id, quantities.get(id)]), productIds, warehouseId],
+    )
+    if (result.affectedRows !== productIds.length) {
+      const changed = productIds.filter(id => held.cached.get(id) !== quantities.get(id)).length
+      if (result.affectedRows !== changed) throw dimensionChanged()
+      const [rows] = await conn.query(
+        'SELECT product_id,quantity FROM inventory_stock WHERE product_id IN (?) AND warehouse_id=? ORDER BY product_id FOR UPDATE',
+        [productIds, warehouseId],
+      )
+      if (rows.length !== productIds.length || rows.some((r, i) =>
+        Number(r.product_id) !== productIds[i] || Number(r.quantity) !== quantities.get(productIds[i]))) throw dimensionChanged()
+    }
+    return quantities
+  }
   if (held) assertStockLock(held, conn, productId, warehouseId)
   const { qty, policy } = await activeContainerBalance(conn, productId, warehouseId)
   assertQtyPrecisionWith(policy, qty, '同步库存数量')
@@ -979,20 +1004,9 @@ async function adjustContainerStock(conn, {
   return { before, after, createdContainerId, createdBarcode, createdQty, primaryDeductContainerId, deducted }
 }
 
-/**
- * 精准按 PDA 实扫来源容器扣减库存（其他出库 / 报废出库专用）：
- * 杜绝「仓员拿 A 箱、系统 FIFO 扣 B 箱」。
- * 锁序：始终先锁 inventory_stock 维度，再按 container.id 升序锁目标容器。
- */
-async function deductFromSpecificContainers(conn, {
-  productId,
-  productName = '该商品',
-  warehouseId,
-  allocations,
-  respectReserved = true,
-  held = null,
-}) {
-  const changed = () => new AppError('扫码实扣与容器或整仓余量不一致，请核对后重试', 409, 'INVENTORY_MOVEMENT_MISMATCH')
+const specificMismatch = () => new AppError('扫码实扣与容器或整仓余量不一致，请核对后重试', 409, 'INVENTORY_MOVEMENT_MISMATCH')
+
+function specificDemand({ productId, productName = '该商品', allocations }) {
   if (!Array.isArray(allocations) || !allocations.length) {
     throw new AppError('请至少扫描 1 个来源库存条码', 400, 'SCANS_REQUIRED')
   }
@@ -1004,41 +1018,26 @@ async function deductFromSpecificContainers(conn, {
     assertQtyScale(q, '扣减数量')
     if (!(q > 0)) throw new AppError('每箱扣减数量必须大于 0', 400, 'INVALID_DEDUCTION_QTY')
     const units = (byContainer.get(cid) || 0) + Math.round(q * 100)
-    if (!Number.isSafeInteger(units) || units <= 0) throw changed()
+    if (!Number.isSafeInteger(units) || units <= 0) throw specificMismatch()
     byContainer.set(cid, units)
   }
   const containerIds = [...byContainer.keys()].sort((a, b) => a - b)
   const total = [...byContainer.values()].reduce((sum, units) => sum + units, 0)
-  if (!Number.isSafeInteger(total)) throw changed()
-  const totalQty = total / 100
-  await assertQtyPrecision(conn, [
-    { productId, qty: totalQty, label: '出库扣减数量' },
-    ...[...byContainer.values()].map(units => ({ productId, qty: units / 100, label: '单箱扣减数量' })),
-  ])
+  if (!Number.isSafeInteger(total)) throw specificMismatch()
+  return { productId, productName, byContainer, containerIds, total }
+}
 
-  if (held) assertStockLock(held, conn, productId, warehouseId)
-  else held = await lockStockDimension(conn, productId, warehouseId)
-  const before = await readLockedContainerQuantity(conn, productId, warehouseId, held)
-  const [[stock]] = await conn.query(
-    'SELECT COALESCE(reserved, 0) AS reserved FROM inventory_stock WHERE product_id=? AND warehouse_id=? FOR UPDATE',
-    [productId, warehouseId],
-  )
-  if (!stock) throw changed()
-  const reserved = Number(stock.reserved)
-  const beforeUnits = Math.round(before * 100)
-  const availableUnits = Math.max(0, beforeUnits - Math.round(reserved * 100))
-  if (respectReserved) {
-    // 其他出库和报废不核销任何预占。核对锁内有效明细，仍按现货减全部预占，不加回预计到货。
-    const { lockedReservationCoverage } = require('./reservationCoverage')
-    await lockedReservationCoverage(conn, { productId, warehouseId, reserved })
-  }
-  if (respectReserved && availableUnits < total) {
+function assertSpecificAvailable({ total, productName }, before, reserved) {
+  const availableUnits = Math.max(0, Math.round(before * 100) - Math.round(reserved * 100))
+  if (availableUnits < total) {
     throw new AppError(
-      `商品「${productName}」可用库存不足（已扣除销售预留占用），无法出库：可用 ${availableUnits / 100}，需要 ${totalQty}`,
+      `商品「${productName}」可用库存不足（已扣除销售预留占用），无法出库：可用 ${availableUnits / 100}，需要 ${total / 100}`,
       400,
     )
   }
+}
 
+async function lockSpecificTargets(conn, containerIds) {
   const [containers] = await conn.query(
     `SELECT id, barcode, product_id, warehouse_id, status, remaining_qty, unit, container_type,
             locked_by_task_id, transfer_order_id
@@ -1048,7 +1047,10 @@ async function deductFromSpecificContainers(conn, {
       FOR UPDATE`,
     [containerIds],
   )
-  const containerMap = new Map(containers.map(c => [Number(c.id), c]))
+  return new Map(containers.map(c => [Number(c.id), c]))
+}
+
+function planSpecificBoxes(warehouseId, { productId, productName, byContainer, containerIds }, containerMap) {
   const deducted = []
   const updates = []
 
@@ -1089,15 +1091,112 @@ async function deductFromSpecificContainers(conn, {
       unit: c.unit,
     })
   }
+  return { deducted, updates }
+}
 
-  const after = await applyLockedBalances(conn, { productId, warehouseId, held, updates, changed })
-  if (beforeUnits - Math.round(after * 100) !== total) throw changed()
+/**
+ * 精准按 PDA 实扫来源容器扣减库存（其他出库 / 报废出库专用）：
+ * 杜绝「仓员拿 A 箱、系统 FIFO 扣 B 箱」。
+ * 锁序：始终先锁 inventory_stock 维度，再按 container.id 升序锁目标容器。
+ */
+async function deductFromSpecificContainers(conn, {
+  productId,
+  productName = '该商品',
+  warehouseId,
+  allocations,
+  respectReserved = true,
+  held = null,
+}) {
+  const demand = specificDemand({ productId, productName, allocations })
+  const { total, byContainer, containerIds } = demand
+  const totalQty = total / 100
+  await assertQtyPrecision(conn, [
+    { productId, qty: totalQty, label: '出库扣减数量' },
+    ...[...byContainer.values()].map(units => ({ productId, qty: units / 100, label: '单箱扣减数量' })),
+  ])
+
+  if (held) assertStockLock(held, conn, productId, warehouseId)
+  else held = await lockStockDimension(conn, productId, warehouseId)
+  const before = await readLockedContainerQuantity(conn, productId, warehouseId, held)
+  const [[stock]] = await conn.query(
+    'SELECT COALESCE(reserved, 0) AS reserved FROM inventory_stock WHERE product_id=? AND warehouse_id=? FOR UPDATE',
+    [productId, warehouseId],
+  )
+  if (!stock) throw specificMismatch()
+  const reserved = Number(stock.reserved)
+  if (respectReserved) {
+    // 其他出库和报废不核销任何预占。核对锁内有效明细，仍按现货减全部预占，不加回预计到货。
+    const { lockedReservationCoverage } = require('./reservationCoverage')
+    await lockedReservationCoverage(conn, { productId, warehouseId, reserved })
+    assertSpecificAvailable(demand, before, reserved)
+  }
+  const containerMap = await lockSpecificTargets(conn, containerIds)
+  const { deducted, updates } = planSpecificBoxes(warehouseId, demand, containerMap)
+  const after = await applyLockedBalances(conn, { productId, warehouseId, held, updates, changed: specificMismatch })
+  if (Math.round(before * 100) - Math.round(after * 100) !== total) throw specificMismatch()
   return {
     before,
     after,
     primaryDeductContainerId: deducted[0]?.containerId ?? null,
     deducted,
   }
+}
+
+// 同仓多商品整单实扣。整单核对完毕之前不写任何箱余量。单商品保留原有锁与实扣入口。
+async function deductSpecificGroups(conn, warehouseId, lines) {
+  const results = new Map()
+  if (lines.length === 1) {
+    const { productId, productName, allocations } = lines[0]
+    const result = await deductFromSpecificContainers(conn, { warehouseId, productId, productName, allocations })
+    return results.set(productId, result)
+  }
+  const demands = lines.map(specificDemand).sort((a, b) => a.productId - b.productId)
+  const productIds = demands.map(d => d.productId)
+  const targets = demands.flatMap(d => d.containerIds).sort((a, b) => a - b)
+  // 业务上限由扫码入口校验，底层更新与其他改箱操作共用每批 500 行的保护。
+  if (!demands.length || targets.length > 500) throw specificMismatch()
+
+  const { lockProducts, activeBalances } = require('./specificContainerPlan')
+  const { checkOutboundReservations } = require('./reservationCoverage')
+  const { policies, reserved, cached } = await lockProducts(conn, warehouseId, demands)
+  const held = { [stockLockOwner]: conn, productIds, warehouseId, policies, cached }
+  const before = await activeBalances(conn, warehouseId, productIds, policies)
+  await checkOutboundReservations(conn, warehouseId, reserved)
+  for (const demand of demands) {
+    assertSpecificAvailable(demand, before.get(demand.productId), reserved.get(demand.productId))
+  }
+  const containerMap = await lockSpecificTargets(conn, targets)
+  const updates = []
+  for (const demand of demands) {
+    const { productId } = demand
+    const plan = planSpecificBoxes(warehouseId, demand, containerMap)
+    for (const update of plan.updates) updates.push({ ...update, productId })
+    results.set(productId, {
+      before: before.get(productId), deducted: plan.deducted, primaryDeductContainerId: plan.deducted[0].containerId,
+    })
+  }
+
+  updates.sort((a, b) => a.id - b.id)
+  const cases = updates.map(() => 'WHEN ? THEN ?').join(' ')
+  const [written] = await conn.query(
+    `UPDATE inventory_containers SET remaining_qty=CASE id ${cases} END, status=CASE id ${cases} END
+      WHERE id IN (?) AND warehouse_id=? AND status=1 AND deleted_at IS NULL
+        AND locked_by_task_id IS NULL AND transfer_order_id IS NULL
+        AND (id, product_id, remaining_qty, CAST(barcode AS BINARY)) IN (?)`,
+    [
+      ...updates.flatMap(r => [r.id, r.nextQty]),
+      ...updates.flatMap(r => [r.id, r.nextQty === 0 ? CONTAINER_STATUS.EMPTY : CONTAINER_STATUS.ACTIVE]),
+      targets, warehouseId, updates.map(r => [r.id, r.productId, r.expectedQty, r.barcode]),
+    ],
+  )
+  if (written.affectedRows !== updates.length) throw specificMismatch()
+  const after = await syncStockFromContainers(conn, productIds, warehouseId, held)
+  for (const { productId, total } of demands) {
+    const result = results.get(productId)
+    result.after = after.get(productId)
+    if (Math.round(result.before * 100) - Math.round(result.after * 100) !== total) throw specificMismatch()
+  }
+  return results
 }
 
 /**
@@ -2386,6 +2485,7 @@ module.exports = {
   applyCountedContainers,
   deductFromContainers,
   deductFromSpecificContainers,
+  deductSpecificGroups,
   deductFromTaskLockedContainers,
   syncStockFromContainers,
   readLockedContainerQuantity,

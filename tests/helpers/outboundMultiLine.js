@@ -58,7 +58,7 @@ async function example({ warehouseId, prefix, operator }, fail) {
   assert.deepEqual(after.logs.map(row => [row.product_id, row.container_id, row.quantity, row.unit_price, row.before_qty, row.after_qty].map(Number)), [
     [a, x, 0.75, 1.2001, 10, 9.25], [b, z, 0.2, 2.3456, 2.5, 2.3], [a, x, 1.12, 2.2222, 9.25, 8.13],
   ])
-  assert.deepEqual(calls, { items: 1, logs: 1, scans: 1, boxes: 2, sync: 2, ledger: 2 })
+  assert.deepEqual(calls, { items: 1, logs: 1, scans: 1, boxes: 1, sync: 1, ledger: 1 })
 }
 
 module.exports = async function outboundMultiLine(t, options) {

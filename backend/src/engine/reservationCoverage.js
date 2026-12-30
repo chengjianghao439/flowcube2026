@@ -28,6 +28,35 @@ async function lockedReservationCoverage(conn, { productId, warehouseId, reserve
       GROUP BY ref_type,ref_id FOR UPDATE`,
     [productId, warehouseId],
   )
+  return verifyCoverage({ productId, warehouseId, reserved, refType, refId }, ledger, bindings)
+}
+
+// 同一仓的整单出库已按商品升序持有全部维度锁。不能在不同商品间凑平预占，也不能共用一张销售单的绑定余额。
+async function checkOutboundReservations(conn, warehouseId, reservedByProduct) {
+  const productIds = [...reservedByProduct.keys()].sort((a, b) => a - b)
+  if (!productIds.length) return
+  const [bindings] = await conn.query(
+    `SELECT product_id,sale_order_id,SUM(qty) qty,MIN(qty) smallest
+       FROM sale_order_expected_bindings FORCE INDEX (idx_seb_wh_live_sale)
+      WHERE product_id IN (?) AND warehouse_id=? AND released_at IS NULL
+      GROUP BY product_id,sale_order_id FOR UPDATE`,
+    [productIds, warehouseId],
+  )
+  const [ledger] = await conn.query(
+    `SELECT product_id,ref_type,ref_id,SUM(qty) qty,MIN(qty) smallest
+       FROM stock_reservations FORCE INDEX (idx_sr_wh_active_ref)
+      WHERE product_id IN (?) AND warehouse_id=? AND status=1
+      GROUP BY product_id,ref_type,ref_id FOR UPDATE`,
+    [productIds, warehouseId],
+  )
+  const entries = Map.groupBy(ledger, row => Number(row.product_id))
+  const allocations = Map.groupBy(bindings, row => Number(row.product_id))
+  for (const [productId, reserved] of reservedByProduct) {
+    verifyCoverage({ productId, warehouseId, reserved }, entries.get(productId) || [], allocations.get(productId) || [])
+  }
+}
+
+function verifyCoverage({ productId, warehouseId, reserved, refType, refId }, ledger, bindings) {
   let total = 0, own = 0, bound = 0, ownBound = 0
   const bySale = new Map()
   for (const row of ledger) {
@@ -66,4 +95,4 @@ async function lockedPhysicalCoverage(conn, { productId, warehouseId, projection
   return { physicalAvailable, ownReserved: coverage.ownReserved }
 }
 
-module.exports = { lockedReservationCoverage, lockedPhysicalCoverage, reservationMismatch }
+module.exports = { lockedReservationCoverage, lockedPhysicalCoverage, checkOutboundReservations, reservationMismatch }

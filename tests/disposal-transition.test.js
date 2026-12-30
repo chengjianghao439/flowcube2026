@@ -33,6 +33,7 @@ const coverage = load('engine/reservationCoverage.js', {
 })
 const engine = load('engine/containerEngine.js', {
   './reservationCoverage': coverage,
+  './specificContainerPlan': load('engine/specificContainerPlan.js', { '../utils/AppError': AppError, '../utils/qtyPrecision': precision }),
   '../utils/AppError': AppError, '../utils/logger': {}, '../utils/codeGenerator': {}, '../utils/expectedStock': {},
   '../utils/qtyPrecision': precision, '../utils/unitConversion': units,
 })
@@ -55,6 +56,17 @@ function fixture({ items = [item()], foreignBox = false, state = 3, replay = fal
       if (sql.includes('FROM inventory_disposal_items')) { events.push('items'); return [beforeLockItems && !/FOR SHARE|FOR UPDATE/.test(sql) ? beforeLockItems : items] }
       if (sql.includes('FROM operation_requests')) return [[{ id: 31, action: receiptAction, resource_type: oldSnapshotReceipt && !/FOR SHARE|FOR UPDATE/.test(sql) ? 'wrong' : receiptType, resource_id: receiptId, status: 1, user_id: 9, response_json: JSON.stringify(original) }]]
       if (sql.includes('FROM product_items')) return [items.map(i => ({ id: i.product_id, code: i.product_code, name: 'fixture', unit: '个', unit_value: 5, pure_unit_cost: 4, allow_decimal_qty: 0 }))]
+      if (sql.startsWith('INSERT INTO inventory_stock') && sql.includes('VALUES ?')) {
+        assert.match(sql, /ON DUPLICATE KEY UPDATE product_id = product_id/)
+        assert.deepEqual(clean(params), [[[3, 8, 0, 0], [9, 8, 0, 0]]])
+        return [{ affectedRows: 2 }]
+      }
+      if (sql.startsWith('SELECT product_id,quantity,COALESCE(reserved')) {
+        assert.deepEqual(clean(params), [[3, 9], 8])
+        assert.match(sql, /ORDER BY product_id FOR UPDATE/)
+        for (const id of params[0]) events.push('dimension:' + id)
+        return [params[0].map(product_id => ({ product_id, quantity: 10, reserved: 0 }))]
+      }
       if (sql.startsWith('INSERT INTO inventory_stock')) {
         assert.equal(params[1], 8)
         if (sql.includes('UPDATE quantity=?')) {
@@ -85,10 +97,38 @@ function fixture({ items = [item()], foreignBox = false, state = 3, replay = fal
           assert.match(sql, /ORDER BY id ASC/)
           return [containers.filter(c => params[0].includes(c.id))]
         }
+        if (Array.isArray(params[0]) && sql.includes('SUM(remaining_qty)')) {
+          assert.deepEqual(clean(params), [[3, 9], 8])
+          assert.match(sql, /status=1 AND deleted_at IS NULL/)
+          assert.match(sql, /GROUP BY product_id ORDER BY product_id FOR UPDATE/)
+          return [params[0].map(product_id => {
+            const rows = containers.filter(c => c.product_id === product_id && c.warehouse_id === params[1] && c.status === 1)
+            return { product_id, total: rows.reduce((sum, c) => sum + c.remaining_qty, 0), smallest: Math.min(...rows.map(c => c.remaining_qty)) }
+          })]
+        }
         const rows = containers.filter(c => c.product_id === params[0] && c.warehouse_id === params[1] && c.status === 1)
         if (sql.includes('SUM(remaining_qty)')) return [[{ total: rows.reduce((sum, c) => sum + c.remaining_qty, 0) }]]
         assert.match(sql, /SELECT remaining_qty/)
         return [rows]
+      }
+      if (sql.startsWith('UPDATE inventory_containers SET remaining_qty=CASE id ') && sql.includes('(id, product_id, remaining_qty,')) {
+        assert.match(sql, /AND warehouse_id=\? AND status=1 AND deleted_at IS NULL/)
+        assert.match(sql, /locked_by_task_id IS NULL AND transfer_order_id IS NULL/)
+        assert.match(sql, /remaining_qty, CAST\(barcode AS BINARY\)/)
+        assert.deepEqual(clean(params), [53, 8, 59, 8, 53, 1, 59, 1, [53, 59], 8, [[53, 3, 10, 'I53'], [59, 9, 10, 'I59']]])
+        for (const box of containers) {
+          assert.equal(box.warehouse_id, 8)
+          assert.equal(box.remaining_qty, 10)
+          box.remaining_qty = 8
+        }
+        events.push('stock')
+        return [{ affectedRows: 2 }]
+      }
+      if (sql.startsWith('UPDATE inventory_stock SET quantity=CASE product_id')) {
+        assert.deepEqual(clean(params), [3, 8, 9, 8, [3, 9], 8])
+        assert.ok(containers.every(c => c.remaining_qty === 8))
+        events.push('sync')
+        return [{ affectedRows: 2 }]
       }
       if (sql.startsWith('UPDATE inventory_containers SET remaining_qty=CASE id ')) {
         assert.match(sql, /AND product_id=\? AND warehouse_id=\? AND status=1 AND deleted_at IS NULL/)

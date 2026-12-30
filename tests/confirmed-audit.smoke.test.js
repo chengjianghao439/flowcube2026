@@ -280,3 +280,7 @@ test('报废分行实扣、成本和台账在同一事务，任何缺行都须�
     })
   } finally { await unbind() }
 })
+
+test('多商品实扣必须先整单核对，拒绝跨商品抵销、逐组漏账和附带变动', t => require('./helpers/outboundProductGroup')(t, {
+  warehouseId: wh2, otherWarehouseId: ctx.warehouse.id, prefix,
+}))

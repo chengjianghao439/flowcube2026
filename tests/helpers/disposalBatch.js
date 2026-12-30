@@ -77,7 +77,7 @@ async function example({ warehouseId, prefix, operator, approver }, fail) {
   assert.deepEqual(after.jobs.map(job => job[2]), [4, 4, 4])
   assert.deepEqual([...result.printJobIds].sort((a, b) => a - b), after.jobs.map(job => job[0]))
   assert.equal(after.receipt.length, 1)
-  assert.deepEqual(calls, { cost: 1, logs: 1, scans: 1, scrap: 1, boxes: 2, sync: 2, reservations: 2 })
+  assert.deepEqual(calls, { cost: 1, logs: 1, scans: 1, scrap: 1, boxes: 1, sync: 1, reservations: 1 })
 }
 
 module.exports = async function disposalBatch(t, options) {
