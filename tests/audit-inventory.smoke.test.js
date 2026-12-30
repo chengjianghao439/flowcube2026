@@ -142,9 +142,18 @@ async function main() {
     } }
     const held = await ce.lockStockDimension(traced, f.productId, wh)
     rereads = 0
+    await conn.query('UPDATE inventory_stock SET quantity=39 WHERE product_id=? AND warehouse_id=?', [f.productId, wh])
+    assert.equal(await ce.readLockedContainerQuantity(traced, f.productId, wh, held), 0)
+    const [[unchanged]] = await conn.query('SELECT quantity FROM inventory_stock WHERE product_id=? AND warehouse_id=?', [f.productId, wh])
+    assert.equal(+unchanged.quantity, 39, '锁读容器前量不覆盖原缓存')
+    await assert.rejects(ce.readLockedContainerQuantity(traced, f.productId, wh), { code: 'STOCK_DIMENSION_CHANGED' })
     assert.equal(await ce.syncStockFromContainers(traced, f.productId, wh, held), 0)
     assert.equal(rereads, 1)
+    rereads = 0
+    assert.equal(await ce.syncStockFromContainers(traced, f.productId, wh, held), 0)
+    assert.equal(rereads, 1, '同量写回仍以锁读确认')
     for (const args of [[conn, f.productId, wh], [traced, f.productId + 1, wh], [traced, f.productId, wh + 1]]) {
+      await assert.rejects(ce.readLockedContainerQuantity(...args, held), { code: 'STOCK_DIMENSION_CHANGED' })
       await assert.rejects(ce.syncStockFromContainers(...args, held), { code: 'STOCK_DIMENSION_CHANGED' })
     }
     await conn.query('DELETE FROM inventory_stock WHERE product_id=? AND warehouse_id=?', [f.productId, wh])

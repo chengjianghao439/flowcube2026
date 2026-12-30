@@ -16,6 +16,7 @@ const {
   promotePendingContainerToActive,
   lockStockDimension,
   syncStockFromContainers,
+  readLockedContainerQuantity,
 } = require('../../engine/containerEngine')
 
 const BATCH_STATUS_NAME = {
@@ -1221,13 +1222,9 @@ async function completeInitBatch(batchId, operator, { requestKey, scopeWarehouse
     await lockInitLabels(conn, batch, labels, { execute: true })
     for (const item of items) {
       const { itemScans, snapshot } = evidence.get(Number(item.id))
-      // 已按商品顺序取得维度锁。领取回执后的旧快照可能漏掉等锁期间提交的上架，
-      // 流水前量必须从当前锁定的行读取，不能把这段增量再计到期初。
-      const [[stockBeforeRow]] = await conn.query(
-        'SELECT COALESCE(quantity, 0) AS qty FROM inventory_stock WHERE product_id = ? AND warehouse_id = ? FOR UPDATE',
-        [item.product_id, batch.warehouse_id],
-      )
-      const before = roundQty(Number(stockBeforeRow?.qty || 0))
+      // 取当前在库量，保留等锁期间已提交的上架，历史缓存偏差不记入本批流水。
+      const stockLock = stockLocks.get(Number(item.product_id))
+      const before = await readLockedContainerQuantity(conn, Number(item.product_id), Number(batch.warehouse_id), stockLock)
       const existingMap = new Map(
         itemScans.filter(s => s.entry_type === 'existing').map(s => [Number(s.container_id), roundQty(Number(s.qty))]),
       )
@@ -1321,13 +1318,15 @@ async function completeInitBatch(batchId, operator, { requestKey, scopeWarehouse
         }
       }
 
-      const stockLock = stockLocks.get(Number(item.product_id))
       for (const s of newScans) {
         await promotePendingContainerToActive(conn, Number(s.container_id), Number(item.product_id), Number(batch.warehouse_id), stockLock)
       }
 
       const after = await syncStockFromContainers(conn, Number(item.product_id), Number(batch.warehouse_id), stockLock)
       const diff = roundQty(after - before)
+      if (diff !== netDelta) {
+        throw new AppError('期初容器变动与逐箱核实净额不符，已取消本次落账', 409, 'STOCK_INIT_BALANCE_MISMATCH')
+      }
       if (Math.abs(diff) > 1e-6) {
         await writeInventoryLog(conn, {
           moveType: MOVE_TYPE.STOCKCHECK,

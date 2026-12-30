@@ -793,6 +793,10 @@ async function run() {
         headers: { ...pdaHeaders(), 'X-Request-Key': key },
         json: {},
       })
+      if (!concurrent) {
+        await proof.balanceRace(complete)
+        assert.equal(await getStockQty(pool, prod.id, warehouse.id), 0)
+      }
       const inbound = concurrent && await seedStockViaInbound(ctx, token, { product: prod, qtyList: [7] })
       const completeRes = !concurrent ? await complete() : await completeDuringPutaway(key, complete, async () => {
         const put = await http.post(`/api/inbound-tasks/${inbound.taskId}/putaway`, {
@@ -1053,6 +1057,12 @@ async function run() {
       })
       assert.ok(erpRecApp.ok, `ERP 批准期初差异失败: ${JSON.stringify(erpRecApp.data)}`)
 
+      // 模拟旧缓存偏大。原箱 A 6 件、后上架 B 4 件，期初仅新增 2 件，不能记成盘亏 29.25。
+      const [corrupt] = await pool.query(
+        'UPDATE inventory_stock SET quantity=41.25 WHERE product_id=? AND warehouse_id=? AND quantity=10',
+        [prodRec.id, warehouse.id],
+      )
+      assert.equal(corrupt.affectedRows, 1)
       const compRec = await http.post(`/api/import/stock-batches/${recBatch.id}/complete`, {
         token,
         headers: { ...pdaHeaders(), 'X-Request-Key': randomRef('init-rec-comp') },
@@ -1063,6 +1073,13 @@ async function run() {
       assert.equal(Number(boxBAfter.remaining_qty), 4, `后上架 B 箱绝不可被清零，实得 ${boxBAfter.remaining_qty}`)
       assert.equal(Number(boxBAfter.status), CONTAINER_STATUS.ACTIVE)
       assert.equal(await getStockQty(pool, prodRec.id, warehouse.id), 12)
+      const [moves] = await pool.query(
+        "SELECT type, before_qty, quantity, after_qty FROM inventory_logs WHERE product_id=? AND warehouse_id=? AND ref_type='import' AND ref_id=?",
+        [prodRec.id, warehouse.id, recBatch.id],
+      )
+      const delta = moves.map(m => [+m.type, +m.before_qty, +m.quantity, +m.after_qty])
+      console.log('期初缓存 41.25，实物 10，新增 2 的实际流水（方向、前量、变动、后量）', delta)
+      assert.deepEqual(delta, [[1, 10, 2, 12]], '期初只记实际增减，缓存校正不入流水')
 
       // 9.2 其他出库创建幂等 + 三位小数拦截 + 部分扣减返回 printJobIds
       const badScaleOut = await http.post('/api/stock-outbound-orders', {

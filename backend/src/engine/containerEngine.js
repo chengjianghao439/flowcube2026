@@ -186,7 +186,7 @@ async function createContainer(conn, {
 // 只在本次事务的调用栈中传递，禁止挂到连接池、请求或跨事务缓存上。
 const stockLockOwner = Symbol('stockLockOwner')
 function assertStockLock(held, conn, productId, warehouseId) {
-  if (held[stockLockOwner] !== conn || String(held.productId) !== String(productId)
+  if (held?.[stockLockOwner] !== conn || String(held.productId) !== String(productId)
     || String(held.warehouseId) !== String(warehouseId)) {
     throw new AppError('库存维度已变化，请刷新后重试', 409, 'STOCK_DIMENSION_CHANGED')
   }
@@ -469,20 +469,7 @@ async function deductFromTaskLockedContainers(conn, {
   return deducted
 }
 
-/**
- * 汇总指定 product_id + warehouse_id 的所有 ACTIVE 容器 remaining_qty，
- * 写入 inventory_stock.quantity（缓存更新）。
- *
- * 这是唯一允许修改 inventory_stock.quantity 的途径（采购与销售路径）。
- * 查询严格限定到单个 product_id + warehouse_id，禁止全表 SUM。
- *
- * @param {object} conn
- * @param {number} productId
- * @param {number} warehouseId
- * @returns {number} 汇总后的库存数量
- */
-async function syncStockFromContainers(conn, productId, warehouseId, held) {
-  if (held) assertStockLock(held, conn, productId, warehouseId)
+async function activeContainerBalance(conn, productId, warehouseId) {
   // 聚合前在本事务共享锁下取得当前策略。单箱和总量共用同一次读，锁一直持有到提交。
   const policy = (await loadQtyPolicies(conn, [productId])).get(Number(productId))
   // 仅汇总指定商品+仓库维度，禁止全表扫描。
@@ -514,6 +501,32 @@ async function syncStockFromContainers(conn, productId, warehouseId, held) {
   }
   // 字段为两位 DECIMAL。任一非整数余量都能阻止仅整数商品的小数箱凑整。
   if (fractional != null) assertQtyPrecisionWith(policy, fractional, '在库条码余量')
+  return { qty, policy }
+}
+
+// 取得变动前的实际在库量，不能把历史缓存偏差计入业务流水。
+async function readLockedContainerQuantity(conn, productId, warehouseId, held) {
+  assertStockLock(held, conn, productId, warehouseId)
+  const { qty, policy } = await activeContainerBalance(conn, productId, warehouseId)
+  assertQtyPrecisionWith(policy, qty, '变动前在库数量')
+  return qty
+}
+
+/**
+ * 汇总指定 product_id + warehouse_id 的所有 ACTIVE 容器 remaining_qty，
+ * 写入 inventory_stock.quantity（缓存更新）。
+ *
+ * 这是唯一允许修改 inventory_stock.quantity 的途径（采购与销售路径）。
+ * 查询严格限定到单个 product_id + warehouse_id，禁止全表 SUM。
+ *
+ * @param {object} conn
+ * @param {number} productId
+ * @param {number} warehouseId
+ * @returns {number} 汇总后的库存数量
+ */
+async function syncStockFromContainers(conn, productId, warehouseId, held) {
+  if (held) assertStockLock(held, conn, productId, warehouseId)
+  const { qty, policy } = await activeContainerBalance(conn, productId, warehouseId)
   assertQtyPrecisionWith(policy, qty, '同步库存数量')
 
   if (held) {
@@ -2290,6 +2303,7 @@ module.exports = {
   deductFromSpecificContainers,
   deductFromTaskLockedContainers,
   syncStockFromContainers,
+  readLockedContainerQuantity,
   getStockProjection,
   getStockProjections,
   getAvailableStockForDecision,

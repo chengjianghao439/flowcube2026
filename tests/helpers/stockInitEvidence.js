@@ -121,7 +121,45 @@ function stockInitEvidence(ctx, token, batchId, itemId, scanId, requestKey) {
     )
     assert.deepEqual([after.box, after.batch], [3, 4])
   }
-  return { discrepancy, labelDrift, editAndCancel }
+  // 只在本次合成期初箱激活之后、同一事务同步缓存之前制造少一件的故障。
+  async function balanceRace(complete) {
+    const [[s]] = await pool.query('SELECT container_id FROM stock_init_scans WHERE batch_id=? AND id=?', [batchId, scanId])
+    const { pool: appPool } = require('../../backend/src/config/db')
+    const acquire = appPool.getConnection
+    let changed = 0
+    appPool.getConnection = async function (...args) {
+      const conn = await acquire.apply(this, args)
+      return new Proxy(conn, {
+        get(target, name) {
+          if (name !== 'query') {
+            const value = target[name]
+            return typeof value === 'function' ? value.bind(target) : value
+          }
+          return async (sql, ...values) => {
+            const result = await target.query(sql, ...values)
+            if (!changed && /UPDATE inventory_containers\s+SET status[^]*putaway_deadline_at/i.test(sql)) {
+              const [write] = await target.query(
+                "UPDATE inventory_containers SET remaining_qty=11 WHERE id=? AND status=1 AND source_ref_type='stock_init' AND source_ref_id=?",
+                [s.container_id, batchId],
+              )
+              changed += write.affectedRows
+            }
+            return result
+          }
+        },
+      })
+    }
+    try {
+      const r = await complete()
+      assert.equal(changed, 1, '必须在落账事务内改变一只箱')
+      assert.equal(r.status, 409, '必须回滚不等于现场实盘净增的库存变化')
+      assert.equal(r.data.code, 'STOCK_INIT_BALANCE_MISMATCH')
+      await unchanged(6)
+    } finally {
+      appPool.getConnection = acquire
+    }
+  }
+  return { discrepancy, labelDrift, editAndCancel, balanceRace }
 }
 
 module.exports = { stockInitEvidence }
