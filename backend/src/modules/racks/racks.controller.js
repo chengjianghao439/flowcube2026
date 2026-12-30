@@ -1,12 +1,10 @@
 const racksService = require('./racks.service')
 const rackBindingsService = require('./rack-bindings.service')
 const { successResponse } = require('../../utils/response')
-const { effectiveWarehouseScope } = require('../../utils/warehouseScope')
-const { queryId, queryText, rackFilters, rackBody } = require('../../utils/warehouseMasterParams')
+const { masterScope, queryId, queryText, rackFilters, rackBody } = require('../../utils/warehouseMasterParams')
 const { listPagination } = require('../../utils/pagination')
 
 const scopeOf = (req) => req.user?.warehouseIds ?? null
-const effectiveScopeOf = (req) => effectiveWarehouseScope(scopeOf(req), req.pda?.warehouseId)
 const operatorOf = (req) => ({
   userId: req.user?.userId ?? null,
   username: req.user?.username ?? null,
@@ -18,7 +16,7 @@ async function list(req, res, next) {
     const result = await racksService.findAll({
       ...listPagination(req.query),
       ...rackFilters(req.query),
-      scopeWarehouseIds: effectiveScopeOf(req),
+      scopeWarehouseIds: masterScope(req),
     })
     return successResponse(res, result, '查询成功')
   } catch (err) { next(err) }
@@ -27,35 +25,35 @@ async function list(req, res, next) {
 async function listActive(req, res, next) {
   try {
     const warehouseId = queryId(req.query, 'warehouseId', '仓库编号')
-    const data = await racksService.findActive(warehouseId, effectiveScopeOf(req))
+    const data = await racksService.findActive(warehouseId, masterScope(req))
     return successResponse(res, data, '查询成功')
   } catch (err) { next(err) }
 }
 
 async function detail(req, res, next) {
   try {
-    const data = await racksService.findById(Number(req.params.id), effectiveScopeOf(req))
+    const data = await racksService.findById(Number(req.params.id), masterScope(req))
     return successResponse(res, data, '查询成功')
   } catch (err) { next(err) }
 }
 
 async function create(req, res, next) {
   try {
-    const result = await racksService.create(rackBody(req.body, { create: true }), scopeOf(req))
+    const result = await racksService.create(rackBody(req.body, { create: true }), masterScope(req))
     return successResponse(res, result, '创建成功', 201)
   } catch (err) { next(err) }
 }
 
 async function update(req, res, next) {
   try {
-    const result = await racksService.update(Number(req.params.id), rackBody(req.body), scopeOf(req))
+    const result = await racksService.update(Number(req.params.id), rackBody(req.body), masterScope(req))
     return successResponse(res, result, '更新成功')
   } catch (err) { next(err) }
 }
 
 async function remove(req, res, next) {
   try {
-    await racksService.softDelete(Number(req.params.id), scopeOf(req))
+    await racksService.softDelete(Number(req.params.id), masterScope(req))
     return successResponse(res, null, '删除成功')
   } catch (err) { next(err) }
 }
@@ -65,7 +63,7 @@ async function printLabel(req, res, next) {
     const id = Number(req.params.id)
     const slim = await racksService.enqueuePrintLabel(id, {
       userId: req.user?.userId ?? null,
-      scopeWarehouseIds: scopeOf(req),
+      scopeWarehouseIds: masterScope(req),
     })
     if (!slim) {
       return successResponse(
@@ -101,7 +99,7 @@ async function printLabel(req, res, next) {
 
 async function scanHint(req, res, next) {
   try {
-    const result = await racksService.scanHint(req.body, scopeOf(req))
+    const result = await racksService.scanHint(req.body, masterScope(req))
     return successResponse(res, result, 'ok')
   } catch (err) { next(err) }
 }
@@ -165,10 +163,14 @@ async function deleteBinding(req, res, next) {
 
 module.exports = {
   async areas(req, res, next) {
-    try { return successResponse(res, await require('./areas').list(scopeOf(req))) } catch (err) { next(err) }
+    try { return successResponse(res, await require('./areas').list(masterScope(req))) } catch (err) { next(err) }
   },
   async saveArea(req, res, next) {
-    try { return successResponse(res, await require('./areas').save(req.body, scopeOf(req), require('../printer-bindings/config-request').configRequest(req))) } catch (err) { next(err) }
+    try {
+      const scope = masterScope(req)
+      const context = { ...require('../printer-bindings/config-request').configRequest(req), scopeWarehouseIds: scope }
+      return successResponse(res, await require('./areas').save(req.body, scope, context))
+    } catch (err) { next(err) }
   },
   list, listActive, detail, create, update, remove, printLabel, scanHint,
   resolveBindingTarget, listBindings, createBinding, setPrimaryBinding, deleteBinding,

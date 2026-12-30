@@ -96,15 +96,18 @@ async function main() {
     app.use('/api/export', require('../backend/src/modules/export/export.routes'))
     app.use(require('../backend/src/middleware/errorHandler'))
     server = await new Promise(resolve => { const s = app.listen(0, '127.0.0.1', () => resolve(s)) })
-    const req = async (mod, path='', method='GET', body, user=actor, requestKey) => {
+    const req = async (mod, path='', method='GET', body, user=actor, requestKey, deviceSession) => {
       const headers = { 'Content-Type': 'application/json' }
+      if (deviceSession !== undefined) headers['X-Client'] = 'pda'
+      if (deviceSession) headers['X-PDA-Session'] = deviceSession
       if (requestKey) headers['X-Request-Key'] = requestKey
       if (user) headers.Authorization = `Bearer ${await issueFixtureAccessToken(pool, user, { expiresIn: '10m' })}`
       const r = await fetch(`http://127.0.0.1:${server.address().port}/api/${mod}${path}`, { method, headers, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(10000) })
       if (mod === 'export' && r.ok) {
         const book = new (require('../backend/node_modules/exceljs').Workbook)()
         await book.xlsx.load(Buffer.from(await r.arrayBuffer()))
-        return { status: r.status, codes: book.worksheets[0].getColumn(1).values.slice(2) }
+        return { status: r.status, codes: book.worksheets[0].getColumn(1).values.slice(2),
+          warehouses: book.worksheets[0].getColumn(4).values.slice(2) }
       }
       const payload = await r.json()
       if (method === 'POST' && path === '' && payload.data?.id) remember(tables[mod], payload.data.id)
@@ -269,6 +272,9 @@ async function main() {
     }
     await expect('warehouses','删除后详情404',`/${guardWh.id}`,'GET',undefined,404)
     await checkMasterIds({ check, req, create, denied, reader, locBody, rackBody, locB })
+    await require('./helpers/warehouseMasterDevices')({
+      actor, areaA, areaB, check, create, locBody, mark, pool, rackBody, remember, req, whA, whB, warehouseName: whBody.name,
+    })
     for(const mod of ['warehouses','locations','racks']){
       check(mod,'分页上限',(await req(mod,'?pageSize=999999')).data.pagination.pageSize,500)
       check(mod,'筛选参数化',(await req(mod,`?keyword=${encodeURIComponent("' OR 1=1 --")}`)).data.pagination.total,0)
@@ -283,8 +289,8 @@ async function main() {
         const [[row]] = await pool.query('SELECT COUNT(*) n FROM operation_requests WHERE ' + where, params)
         assert.equal(Number(row.n), 0, 'cleanup sorting bin receipt')
       }
-      for(const [table,col,values] of [['auth_audit_logs','user_id',ids('sys_users')],['user_warehouse_scope','user_id',ids('sys_users')],['sys_role_permissions','role_id',ids('sys_roles')]])if(values.length){await pool.query(`DELETE FROM ${table} WHERE ${col} IN (?)`,[values]);const [[r]]=await pool.query(`SELECT COUNT(*) n FROM ${table} WHERE ${col} IN (?)`,[values]);assert.equal(Number(r.n),0)}
-      for(const table of ['warehouse_task_items','warehouse_tasks','sorting_bins','inventory_containers','inventory_stock','inventory_logs','warehouse_locations','warehouse_racks','warehouse_areas','product_items','inventory_warehouses','sys_users','sys_roles'])if(ids(table).length){await pool.query(`DELETE FROM ${table} WHERE id IN (?)`,[ids(table)]);const [[r]]=await pool.query(`SELECT COUNT(*) n FROM ${table} WHERE id IN (?)`,[ids(table)]);assert.equal(Number(r.n),0,`cleanup ${table}`)}
+      for(const [table,col,values] of [['pda_device_sessions','device_id',ids('pda_devices')],['auth_audit_logs','user_id',ids('sys_users')],['user_warehouse_scope','user_id',ids('sys_users')],['sys_role_permissions','role_id',ids('sys_roles')]])if(values.length){await pool.query(`DELETE FROM ${table} WHERE ${col} IN (?)`,[values]);const [[r]]=await pool.query(`SELECT COUNT(*) n FROM ${table} WHERE ${col} IN (?)`,[values]);assert.equal(Number(r.n),0)}
+      for(const table of ['pda_devices','warehouse_task_items','warehouse_tasks','sorting_bins','inventory_containers','inventory_stock','inventory_logs','warehouse_locations','warehouse_racks','warehouse_areas','product_items','inventory_warehouses','sys_users','sys_roles'])if(ids(table).length){await pool.query(`DELETE FROM ${table} WHERE id IN (?)`,[ids(table)]);const [[r]]=await pool.query(`SELECT COUNT(*) n FROM ${table} WHERE id IN (?)`,[ids(table)]);assert.equal(Number(r.n),0,`cleanup ${table}`)}
       console.log('[warehouse-masterdata] cleanup verified: all owned IDs removed; no whole-table delete; sequences preserved')
     } finally {try { await cleanupFixtureSessionFamilies(pool) } finally { await pool.end() }}
   }

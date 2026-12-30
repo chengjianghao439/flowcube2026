@@ -13,8 +13,8 @@ router.use(authMiddleware)
 const BINDING_VIEW_PERMS = [PERMISSIONS.RACK_VIEW, PERMISSIONS.LOCATION_VIEW, PERMISSIONS.INVENTORY_VIEW]
 const BINDING_WRITE_PERMS = [PERMISSIONS.RACK_UPDATE, PERMISSIONS.LOCATION_UPDATE, PERMISSIONS.INVENTORY_CONTAINER_MOVE]
 
-router.get('/areas', requireAnyPermission([PERMISSIONS.RACK_VIEW, PERMISSIONS.PRINT_PRINTER_VIEW]), ctrl.areas)
-router.post('/areas', requirePermission(PERMISSIONS.RACK_UPDATE), validateBody(z.object({
+router.get('/areas', pdaSessionOptional(), requireAnyPermission([PERMISSIONS.RACK_VIEW, PERMISSIONS.PRINT_PRINTER_VIEW]), ctrl.areas)
+router.post('/areas', pdaSessionOptional(), requirePermission(PERMISSIONS.RACK_UPDATE), validateBody(z.object({
   warehouseId: z.number().int().positive(), name: z.string().trim().min(1).max(20),
   status: z.union([z.literal(0), z.literal(1)]), id: z.number().int().positive().optional(),
 }).strict()), ctrl.saveArea)
@@ -62,6 +62,7 @@ router.delete('/bindings/:bindingId',
 )
 router.get('/',       pdaSessionOptional(), requirePermission(PERMISSIONS.RACK_VIEW), ctrl.list)
 router.post('/scan-hint',
+  pdaSessionOptional(),
   requirePermission(PERMISSIONS.RACK_VIEW),
   validateBody(z.object({
     warehouseId:   z.number().int().positive('请选择仓库'),
@@ -72,9 +73,9 @@ router.post('/scan-hint',
   ctrl.scanHint,
 )
 router.get('/:id',    pdaSessionOptional(), requirePermission(PERMISSIONS.RACK_VIEW), validatePositiveIntParam('id', '货架编号'), ctrl.detail)
-router.post('/',      requirePermission(PERMISSIONS.RACK_CREATE), ctrl.create)
-router.put('/:id',    requirePermission(PERMISSIONS.RACK_UPDATE), validatePositiveIntParam('id', '货架编号'), ctrl.update)
-router.delete('/:id', requirePermission(PERMISSIONS.RACK_DELETE), validatePositiveIntParam('id', '货架编号'), ctrl.remove)
-router.post('/:id/print-label', requirePermission(PERMISSIONS.RACK_PRINT_LABEL), validatePositiveIntParam('id', '货架编号'), ctrl.printLabel)
+router.post('/',      pdaSessionOptional(), requirePermission(PERMISSIONS.RACK_CREATE), ctrl.create)
+router.put('/:id',    pdaSessionOptional(), requirePermission(PERMISSIONS.RACK_UPDATE), validatePositiveIntParam('id', '货架编号'), ctrl.update)
+router.delete('/:id', pdaSessionOptional(), requirePermission(PERMISSIONS.RACK_DELETE), validatePositiveIntParam('id', '货架编号'), ctrl.remove)
+router.post('/:id/print-label', pdaSessionOptional(), requirePermission(PERMISSIONS.RACK_PRINT_LABEL), validatePositiveIntParam('id', '货架编号'), ctrl.printLabel)
 
 module.exports = router
