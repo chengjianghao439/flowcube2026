@@ -326,3 +326,43 @@ test.each([
   expect(useAuthStore.getState().token).toBe('A-access')
   expect((await import('./pda-session')).ensureDeviceSession).not.toHaveBeenCalled()
 })
+
+test('审批操作已固定权限范围，撤权再恢复也不能发起原写入', async () => {
+  const { getOperatorAccessRevision } = await import('@/lib/operatorAccess')
+  const config = { _operatorAccessRevision: getOperatorAccessRevision() }
+  useAuthStore.getState().updateUser({ roleId: 4 })
+  useAuthStore.getState().updateUser({ roleId: user.roleId })
+  const outcome = await api.post('/import/stock-batches/19/approve', {}, config).catch(e => e)
+  expect(axios.isCancel(outcome)).toBe(true)
+  expect(calls).toHaveLength(0)
+})
+
+test.each([200, 401, 409])('撤权并恢复后忽略在途审批响应 %i，不触发刷新或重放', async status => {
+  const { getOperatorAccessRevision } = await import('@/lib/operatorAccess')
+  const gate = deferred(), sent = deferred()
+  transport = async config => {
+    if (config.url !== '/import/stock-batches') return ok(config)
+    sent.release()
+    await gate.promise
+    if (status !== 200) throw failure(config, status)
+    return ok(config)
+  }
+  const pending = api.get('/import/stock-batches', { _operatorAccessRevision: getOperatorAccessRevision() }).catch(e => e)
+  await sent.promise
+  useAuthStore.getState().updateUser({ permissions: ['approve'] })
+  useAuthStore.getState().updateUser({ permissions: user.permissions })
+  gate.release()
+  expect(axios.isCancel(await pending)).toBe(true)
+  expect(calls).toHaveLength(1)
+  expect(useAuthStore.getState().user?.id).toBe(user.id)
+})
+
+test('审批等待期间续票并调整权限顺序，同权限的原请求可以完成', async () => {
+  const { getOperatorAccessRevision } = await import('@/lib/operatorAccess')
+  useAuthStore.getState().updateUser({ permissions: ['read', 'approve'] })
+  const config = { _operatorAccessRevision: getOperatorAccessRevision() }
+  useAuthStore.getState().setTokens(crypto.randomUUID(), null)
+  useAuthStore.getState().updateUser({ permissions: ['approve', 'read'] })
+  await api.get('/import/stock-batches', config)
+  expect(calls).toHaveLength(1)
+})

@@ -5,6 +5,7 @@ import type { AxiosError, AxiosRequestConfig, AxiosResponse, InternalAxiosReques
 import { Capacitor } from '@capacitor/core'
 import { IS_CAPACITOR_PDA } from '@/lib/platform'
 import { useAuthStore } from '@/store/authStore'
+import { getOperatorAccessRevision } from '@/lib/operatorAccess'
 import { useCompanyStore } from '@/store/companyStore'
 import { isAccountingRequest } from '@/lib/companyScope'
 import { toast } from '@/lib/toast'
@@ -205,6 +206,8 @@ declare module 'axios' {
     _companyScopeId?: number
     /** 首次派发的登录会话；正常令牌轮换不改变归属。禁止持久化。 */
     _authSessionGeneration?: number
+    /** 仅由需固定原权限的业务显式传入，正常续票不变。 */
+    _operatorAccessRevision?: number
     _apiBaseRevision?: number
     /** PDA 作业与换票均绑定原设备代次。 */
     _pdaBindingGeneration?: number
@@ -219,6 +222,9 @@ function assertCurrentAuthSession(config?: AxiosRequestConfig): void {
   }
   if (config?._authSessionGeneration != null && config._authSessionGeneration !== useAuthStore.getState().sessionGeneration) {
     throw new axios.CanceledError('登录状态已变化，请重新操作')
+  }
+  if (config?._operatorAccessRevision != null && config._operatorAccessRevision !== getOperatorAccessRevision()) {
+    throw new axios.CanceledError('操作权限已变化，请重新核对')
   }
 }
 

@@ -1,15 +1,33 @@
 import { useSyncExternalStore } from 'react'
-import { getApiClientBaseURL, subscribeApiClientBaseURL } from '@/api/client'
+import { getApiClientBaseRevision, getApiClientBaseURL, subscribeApiClientBaseURL } from '@/api/clientBase'
+import { getOperatorAccessRevision } from '@/lib/operatorAccess'
 import { useAuthStore } from '@/store/authStore'
 
-/** 只读交接的缓存与在途请求按当前会话、权限和服务器隔离。 */
+function subscribe(listener: () => void) {
+  const stopAuth = useAuthStore.subscribe(listener)
+  const stopServer = subscribeApiClientBaseURL(listener)
+  return () => { stopAuth(); stopServer() }
+}
+
+function scopeKey() {
+  const { user, sessionGeneration } = useAuthStore.getState()
+  return JSON.stringify([sessionGeneration, user?.id, getOperatorAccessRevision(), getApiClientBaseRevision()])
+}
+
+/** 审批原单、输入与反馈按首次操作的登录、权限和服务器隔离，不在缓存键里存储凭据。 */
 export function useApprovalReadScope() {
-  const generation = useAuthStore(s => s.sessionGeneration)
-  const user = useAuthStore(s => s.user)
-  const server = useSyncExternalStore(subscribeApiClientBaseURL, getApiClientBaseURL)
-  const key = JSON.stringify([generation, user?.id, user?.roleId, user?.permissions, server])
-  return { key, server, generation, isCurrent: () => {
-    const current = useAuthStore.getState()
-    return key === JSON.stringify([current.sessionGeneration, current.user?.id, current.user?.roleId, current.user?.permissions, getApiClientBaseURL()])
-  } }
+  const key = useSyncExternalStore(subscribe, scopeKey)
+  const generation = useAuthStore.getState().sessionGeneration
+  const server = getApiClientBaseURL()
+  return {
+    key, server, generation,
+    config: {
+      baseURL: server,
+      _authSessionGeneration: generation,
+      _operatorAccessRevision: getOperatorAccessRevision(),
+      _apiBaseRevision: getApiClientBaseRevision(),
+      _erpApiFallbackTried: true,
+    },
+    isCurrent: () => key === scopeKey() && server === getApiClientBaseURL(),
+  }
 }

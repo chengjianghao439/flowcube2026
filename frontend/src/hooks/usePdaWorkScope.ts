@@ -6,16 +6,7 @@ import { useAuthStore } from '@/store/authStore'
 import {
   getDeviceBindingGeneration, getDeviceSession, getLastKnownDeviceWarehouseId, subscribeDeviceBinding,
 } from '@/lib/pdaDeviceBinding'
-import type { User } from '@/types'
-
-// 只记录有效权限变化。头像、展示名、普通续票与权限排序变化都不丢弃正在核实的数量。
-const access = (user: User | null) => JSON.stringify([
-  user?.id, user?.roleId, user?.roleCode, Array.isArray(user?.permissions) ? [...user.permissions].sort() : null,
-])
-let accessRevision = 0
-useAuthStore.subscribe((next, prev) => {
-  if (next.user !== prev.user && access(next.user) !== access(prev.user)) accessRevision++
-})
+import { getOperatorAccessRevision } from '@/lib/operatorAccess'
 
 function workWarehouse() {
   const device = getDeviceSession()
@@ -24,7 +15,7 @@ function workWarehouse() {
 
 function workKey() {
   return [
-    useAuthStore.getState().sessionGeneration, accessRevision, getApiClientBaseRevision(),
+    useAuthStore.getState().sessionGeneration, getOperatorAccessRevision(), getApiClientBaseRevision(),
     getDeviceBindingGeneration(), workWarehouse(),
   ].join(':')
 }
@@ -43,6 +34,7 @@ export function usePdaWorkScope() {
       key,
       config: {
         _authSessionGeneration: useAuthStore.getState().sessionGeneration,
+        _operatorAccessRevision: getOperatorAccessRevision(),
         _apiBaseRevision: getApiClientBaseRevision(),
         _erpApiFallbackTried: true,
         _pdaBindingGeneration: getDeviceBindingGeneration(),
