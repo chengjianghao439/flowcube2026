@@ -91,9 +91,10 @@ test('PDA ticket rejects other JWT for work and renewal while owner works', asyn
 })
 test('outbound retries once, same key on another warehouse performs its own deduction', async () => {
   for (const [index, warehouseId] of [ctx.warehouse.id, wh2].entries()) {
-    const order = await outbound.create({
+    const application = {
       warehouseId, items: [{ productId, quantity: 1 }], operator, requestKey: prefix + 'createOut' + index,
-    })
+    }
+    const order = await outbound.create(application)
     assert.equal(order.status, 2)
     const [[before]] = await q('SELECT quantity FROM inventory_stock WHERE product_id=? AND warehouse_id=?', [productId, warehouseId])
     assert.equal(Number(before.quantity), 10)
@@ -101,10 +102,27 @@ test('outbound retries once, same key on another warehouse performs its own dedu
       operator, pdaWarehouseId: warehouseId, scopeWarehouseIds: [warehouseId], requestKey: prefix + 'out',
       scans: [{ itemId: order.items[0].id, containerId: containers[index].containerId, qty: 1 }],
     }
-    const executed = await outbound.executeByPda(order.id, input)
+    // 两仓分别读取详情与列表。取完单头、尚未取明细时，另一连接实际整单出库。
+    const readOrder = async () => index === 0
+      ? outbound.findById(order.id, [warehouseId])
+      : (await outbound.findAll({ keyword: order.orderNo, scopeWarehouseIds: [warehouseId] })).list[0]
+    let executed
+    const prior = await require('./helpers/interleaved-read').interleave(
+      /SELECT \* FROM stock_outbound_orders\b/i, readOrder,
+      async () => { executed = await outbound.executeByPda(order.id, input) },
+    )
     assert.equal(executed.id, order.id)
     assert.equal(executed.status, 3)
     assert.deepEqual(await outbound.executeByPda(order.id, input), executed)
+    assert.equal(prior.status, 2)
+    assert.equal(prior.items[0].executedQty, 0, '旧单头不拼入新实扣')
+    assert.deepEqual(prior.scans, [])
+    const current = await readOrder()
+    assert.equal(current.status, 3)
+    assert.equal(current.items[0].executedQty, 1)
+    assert.equal(current.scans.length, 1)
+    const original = JSON.parse(JSON.stringify(order))
+    assert.deepEqual(JSON.parse(JSON.stringify(await outbound.create(application))), original)
   }
   const [rows] = await q('SELECT quantity FROM inventory_stock WHERE product_id=? ORDER BY warehouse_id', [productId])
   assert.deepEqual(rows.map(r => Number(r.quantity)), [9, 9])

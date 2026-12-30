@@ -7,7 +7,7 @@ module.exports = async function outboundWarehouseScope({
 }) {
   const path = '/api/stock-outbound-orders'
   const key = { 'X-Request-Key': randomRef('outbound-draft') }
-  const body = { warehouseId, submit: false, items: [{ productId, quantity: 1 }] }
+  const body = { warehouseId, submit: false, items: [{ productId, quantity: 1, unitPrice: 3.1401, remark: '创建回执' }] }
   const create = (headers, request = key) => http.post(path, { token, headers: { ...headers, ...request }, json: body })
   const draft = await create({})
   assert.equal(draft.status, 201)
@@ -33,6 +33,9 @@ module.exports = async function outboundWarehouseScope({
   const replay = await create(local)
   assert.equal(replay.status, 201)
   assert.equal(Number(replay.data.data.id), id)
+  assert.ok(draft.data.data.items[0].id > 0)
+  assert.equal(draft.data.data.items[0].unitPrice, 3.1401)
+  assert.deepEqual(replay.data.data, draft.data.data, '原键须带回原明细编号和完整创建结果')
   for (const action of ['cancel', 'submit']) {
     deny(await post(action, remote))
     deny(await post(action, missing), 'PDA_SESSION_REQUIRED')
@@ -45,4 +48,7 @@ module.exports = async function outboundWarehouseScope({
   assert.deepEqual(await current(), submitted)
   assert.equal((await post('cancel', local)).status, 200)
   assert.equal(Number((await current()).status), 4)
+  const original = await create(local)
+  assert.equal(original.status, 201)
+  assert.deepEqual(original.data.data, draft.data.data, '取消后重试仍返回首次草稿')
 }

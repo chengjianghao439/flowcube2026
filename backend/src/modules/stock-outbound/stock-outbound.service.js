@@ -1,4 +1,5 @@
 const { pool } = require('../../config/db')
+const { withReadSnapshot } = require('../../utils/readSnapshot')
 const AppError = require('../../utils/AppError')
 const { assertQtyPrecision, assertQtyScale } = require('../../utils/qtyPrecision')
 const { roundQty } = require('../../utils/unitConversion')
@@ -43,11 +44,11 @@ function fmtOrder(r, items = [], scans = []) {
   }
 }
 
-async function loadItemsAndScans(connOrPool, orderIds) {
+async function loadItemsAndScans(conn, orderIds) {
   const itemsByOrder = new Map()
   const scansByOrder = new Map()
   if (!orderIds.length) return { itemsByOrder, scansByOrder }
-  const [itemRows] = await connOrPool.query(
+  const [itemRows] = await conn.query(
     `SELECT id, order_id, product_id, product_code, product_name, unit,
             required_qty, executed_qty, supplier_id, unit_price, remark
        FROM stock_outbound_order_items
@@ -73,7 +74,7 @@ async function loadItemsAndScans(connOrPool, orderIds) {
     })
     itemsByOrder.set(oid, arr)
   }
-  const [scanRows] = await connOrPool.query(
+  const [scanRows] = await conn.query(
     `SELECT id, order_id, item_id, container_id, barcode, deducted_qty, remaining_after,
             device_id, scanned_by, scanned_by_name, scanned_at
        FROM stock_outbound_order_scans
@@ -112,19 +113,21 @@ async function findAll({ page = 1, pageSize = 20, status = null, warehouseId = n
     where += ' AND (order_no LIKE ? OR warehouse_name LIKE ? OR remark LIKE ?)'
     params.push(like, like, like)
   }
-  const [[{ total }]] = await pool.query(`SELECT COUNT(*) AS total FROM stock_outbound_orders WHERE ${where}`, params)
-  const [rows] = await pool.query(
-    `SELECT * FROM stock_outbound_orders WHERE ${where} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`,
-    [...params, ps, offset],
-  )
-  const orderIds = rows.map(r => Number(r.id))
-  const { itemsByOrder, scansByOrder } = await loadItemsAndScans(pool, orderIds)
-  return {
-    list: rows.map(r => fmtOrder(r, itemsByOrder.get(Number(r.id)) || [], scansByOrder.get(Number(r.id)) || [])),
-    total: Number(total),
-    page: p,
-    pageSize: ps,
-  }
+  return withReadSnapshot(pool, async conn => {
+    const [[{ total }]] = await conn.query(`SELECT COUNT(*) AS total FROM stock_outbound_orders WHERE ${where}`, params)
+    const [rows] = await conn.query(
+      `SELECT * FROM stock_outbound_orders WHERE ${where} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`,
+      [...params, ps, offset],
+    )
+    const orderIds = rows.map(r => Number(r.id))
+    const { itemsByOrder, scansByOrder } = await loadItemsAndScans(conn, orderIds)
+    return {
+      list: rows.map(r => fmtOrder(r, itemsByOrder.get(Number(r.id)) || [], scansByOrder.get(Number(r.id)) || [])),
+      total: Number(total),
+      page: p,
+      pageSize: ps,
+    }
+  })
 }
 
 async function listPendingForPda({ scopeWarehouseIds = null, page = 1, pageSize = 100 } = {}) {
@@ -132,10 +135,14 @@ async function listPendingForPda({ scopeWarehouseIds = null, page = 1, pageSize 
 }
 
 async function findById(id, scopeWarehouseIds = null) {
-  const [[row]] = await pool.query('SELECT * FROM stock_outbound_orders WHERE id = ? AND deleted_at IS NULL', [id])
+  return withReadSnapshot(pool, conn => readOrder(conn, id, scopeWarehouseIds))
+}
+
+async function readOrder(conn, id, scopeWarehouseIds) {
+  const [[row]] = await conn.query('SELECT * FROM stock_outbound_orders WHERE id = ? AND deleted_at IS NULL', [id])
   if (!row) throw new AppError('其他出库申请单不存在', 404)
   assertInScope(scopeWarehouseIds, row.warehouse_id, '其他出库申请单')
-  const { itemsByOrder, scansByOrder } = await loadItemsAndScans(pool, [Number(row.id)])
+  const { itemsByOrder, scansByOrder } = await loadItemsAndScans(conn, [Number(row.id)])
   return fmtOrder(row, itemsByOrder.get(Number(row.id)) || [], scansByOrder.get(Number(row.id)) || [])
 }
 
@@ -270,29 +277,8 @@ async function create({ warehouseId, reasonType = 'other', remark = null, items 
         [itemValues],
       )
     }
-    const result = {
-      id: orderId,
-      orderNo,
-      warehouseId: Number(warehouseId),
-      warehouseName: wh.name || '',
-      reasonType: REASON_LABELS[reasonType] ? reasonType : 'other',
-      reasonLabel: REASON_LABELS[reasonType] || '其他出库',
-      remark: remark || null,
-      status: initialStatus,
-      statusName: STATUS_NAME[initialStatus] || String(initialStatus),
-      items: normalizedItems.map(it => ({
-        orderId,
-        productId: it.productId,
-        productCode: it.productCode,
-        productName: it.productName,
-        unit: it.unit,
-        requiredQty: it.requiredQty,
-        executedQty: 0,
-        supplierId: it.supplierId,
-        unitPrice: it.unitPrice,
-        remark: it.remark,
-      })),
-    }
+    // 明细编号和时间由数据库生成。在首次提交前固定创建回执，后续状态变更不改写首个响应。
+    const result = await readOrder(conn, orderId, scopeWarehouseIds)
     await completeOperationRequest(conn, requestState, {
       data: result,
       message: submit ? '已提交至 PDA 待出库' : '草稿已保存',
@@ -300,7 +286,7 @@ async function create({ warehouseId, reasonType = 'other', remark = null, items 
       resourceId: orderId,
     })
     await conn.commit()
-    return findById(orderId, scopeWarehouseIds)
+    return result
   } catch (e) {
     await conn.rollback()
     throw e
@@ -327,8 +313,9 @@ async function submitOrder(id, scopeWarehouseIds = null) {
       table: 'stock_outbound_orders', id, fromStatus: 1, toStatus: 2, entityName: '其他出库申请单',
       extraSet: { submitted_at: new Date() },
     })
+    const result = await readOrder(conn, id, scopeWarehouseIds)
     await conn.commit()
-    return findById(id, scopeWarehouseIds)
+    return result
   } catch (e) {
     await conn.rollback()
     throw e
