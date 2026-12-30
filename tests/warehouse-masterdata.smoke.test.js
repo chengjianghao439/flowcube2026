@@ -275,6 +275,7 @@ async function main() {
     await require('./helpers/warehouseMasterDevices')({
       actor, areaA, areaB, check, create, locBody, mark, pool, rackBody, remember, req, whA, whB, warehouseName: whBody.name,
     })
+    await require('./helpers/locationDetails')({ check, create, insert, mark, pool, req, whA, whB })
     for(const mod of ['warehouses','locations','racks']){
       check(mod,'分页上限',(await req(mod,'?pageSize=999999')).data.pagination.pageSize,500)
       check(mod,'筛选参数化',(await req(mod,`?keyword=${encodeURIComponent("' OR 1=1 --")}`)).data.pagination.total,0)

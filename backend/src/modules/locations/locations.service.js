@@ -3,16 +3,7 @@ const AppError = require('../../utils/AppError')
 const { withTransaction } = require('../../utils/tx')
 const { normalizePagination } = require('../../utils/pagination')
 const { assertInScope, scopeFilter } = require('../../utils/warehouseScope')
-
-function pad(val) {
-  if (!val) return ''
-  return String(val).padStart(2, '0')
-}
-
-function generateCode({ zone, aisle, rack, level, position }) {
-  if (!zone || !aisle || !rack || !level || !position) return ''
-  return `${zone}${pad(aisle)}-${pad(rack)}-${pad(level)}${pad(position)}`
-}
+const fields = require('./location-fields')
 
 function makeLocationBarcode(id) {
   return `R${String(id).padStart(6, '0')}`
@@ -31,6 +22,8 @@ function formatRow(row) {
     level: row.level,
     position: row.position,
     name: row.name,
+    capacity: row.capacity,
+    editVersion: fields.editVersion(row),
     remark: row.remark,
     status: row.status,
     createdAt: row.created_at,
@@ -39,7 +32,7 @@ function formatRow(row) {
 
 async function lockLocation(conn, id, scopeWarehouseIds) {
   const [[current]] = await conn.query(
-    'SELECT id, warehouse_id, rack FROM warehouse_locations WHERE id=? AND deleted_at IS NULL FOR UPDATE', [id],
+    'SELECT * FROM warehouse_locations WHERE id=? AND deleted_at IS NULL FOR UPDATE', [id],
   )
   if (!current) throw new AppError('库位不存在', 404)
   assertInScope(scopeWarehouseIds, current.warehouse_id, '库位')
@@ -155,7 +148,7 @@ async function writeLocation(code, command) {
 // 旧库位允许使用没有货架主档的文本。已登记时必须锁住同一货架到写入提交，
 // 防止核对期间改码、软删或同码重建。定位在事务外，避免提前固定库位引用的读快照。
 async function writeAtRack(code, warehouseId, rack, command) {
-  const args = [warehouseId, pad(rack).trim()]
+  const args = [warehouseId, rack]
   const [[hint]] = await pool.query(
     'SELECT id FROM warehouse_racks WHERE warehouse_id=? AND code=? AND active_unique_guard=1 AND deleted_at IS NULL', args,
   )
@@ -170,16 +163,16 @@ async function writeAtRack(code, warehouseId, rack, command) {
 }
 
 async function create(data, scopeWarehouseIds = null) {
-  const { warehouseId, zone, aisle, rack, level, position, name, remark } = data
+  const { warehouseId } = data
   validateWarehouse(warehouseId, scopeWarehouseIds)
-  const code = generateCode({ zone, aisle, rack, level, position })
-  if (!code) throw new AppError('库位编码字段不完整', 400)
+  const { code, zone, aisle, rack, level, position } = fields.address(data)
+  const { name, remark, capacity, status } = fields.details(data)
   return writeAtRack(code, warehouseId, rack, async conn => {
     const [{ insertId }] = await conn.query(
       `INSERT INTO warehouse_locations
-         (warehouse_id, code, zone, aisle, rack, level, position, name, remark)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [warehouseId, code, zone, pad(aisle), pad(rack), pad(level), pad(position), name || '', remark || ''],
+         (warehouse_id, code, zone, aisle, rack, level, position, name, remark, capacity, status)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [warehouseId, code, zone, aisle, rack, level, position, name, remark, capacity, status],
     )
     // 自增编号生成库位条码。条码回填和返回的本仓资料必须与建档一起成功。
     const [result] = await conn.query('UPDATE warehouse_locations SET barcode = ? WHERE id = ?', [makeLocationBarcode(insertId), insertId])
@@ -189,24 +182,25 @@ async function create(data, scopeWarehouseIds = null) {
 }
 
 async function update(id, data, scopeWarehouseIds = null) {
-  const { warehouseId, zone, aisle, rack, level, position, name, remark, status } = data
+  const { warehouseId } = data
   validateWarehouse(warehouseId, scopeWarehouseIds)
-  const code = generateCode({ zone, aisle, rack, level, position })
-  if (!code) throw new AppError('库位编码字段不完整', 400)
-  return writeAtRack(code, warehouseId, rack, async conn => {
+  const target = fields.address(data, true)
+  return writeAtRack(target.code, warehouseId, target.rack, async conn => {
     const current = await lockLocation(conn, id, scopeWarehouseIds)
+    const { code, zone, aisle, rack, level, position, name, remark, capacity, status } = fields.applyEdit(data, target, current)
     const moving = Number(current.warehouse_id) !== Number(warehouseId)
     if (moving && await hasContainers(conn, id)) {
       throw new AppError('库位仍被库存条码引用，不能更换仓库', 409, 'LOCATION_HAS_CONTAINERS')
     }
-    if ((moving || String(current.rack ?? '').trim() !== pad(rack).trim()) && await hasBindings(conn, id)) {
+    if ((moving || String(current.rack ?? '').trim() !== String(rack ?? '').trim()) && await hasBindings(conn, id)) {
       throw new AppError('该库位仍有商品绑定，换仓或换架前请先在 PDA 解除绑定', 409, 'LOCATION_HAS_BINDINGS')
     }
-    await conn.query(
-      `UPDATE warehouse_locations SET warehouse_id=?, code=?, zone=?, aisle=?, rack=?, level=?, position=?, name=?, remark=?, status=?
+    const [result] = await conn.query(
+      `UPDATE warehouse_locations SET warehouse_id=?, code=?, zone=?, aisle=?, rack=?, level=?, position=?, name=?, remark=?, capacity=?, status=?
        WHERE id=? AND warehouse_id=? AND deleted_at IS NULL`,
-      [warehouseId, code, zone, pad(aisle), pad(rack), pad(level), pad(position), name || '', remark || '', status ?? 1, id, current.warehouse_id],
+      [warehouseId, code, zone, aisle, rack, level, position, name, remark, capacity, status, id, current.warehouse_id],
     )
+    if (result.affectedRows !== 1) throw new AppError('库位已变化，请刷新后重新核对', 409, 'LOCATION_CHANGED')
     return findById(id, scopeWarehouseIds, conn)
   })
 }
