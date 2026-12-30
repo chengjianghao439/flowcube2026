@@ -206,11 +206,21 @@ for (const [reference, reason] of [
 }
 
 // 真实保存入口，模拟已在表单打开后删除的目标 8。停用但未删的档案仍沿用原规则。
-function bindingFixture(kind, { missing = false, replay = false, duplicate = false } = {}) {
-  const events = [], locks = []
+function bindingFixture(kind, {
+  missing = false, replay = false, duplicate = false, resourceId = 4,
+  action = 'transfer.create', currentFrom = 8,
+} = {}) {
+  const events = [], locks = [], replayReads = []
   const product = { id: 4, supplier_id: '7', revision: 1, cost_price: 2, allow_decimal_qty: 1 }
   const draft = { id: 4, status: 1, from_warehouse_id: '7', to_warehouse_id: '3' }
-  const receipt = async () => ({ replay, responseData: { id: 4 } })
+  const receipt = async (db, options) => {
+    if (kind !== 'transfer' || !replay) return { replay, responseData: { id: 4 } }
+    assert.equal(db, conn)
+    assert.equal(options.action, 'transfer.create')
+    assert.equal(options.userId, 1)
+    assert.equal(options.requestKey, 'fixture-transfer-create')
+    return { id: 61, requestKey: options.requestKey, action, userId: options.userId, replay, responseData: { id: 4 } }
+  }
   async function query(sql, params, inTransaction) {
     if (/FROM (supply_suppliers|inventory_warehouses) WHERE/.test(sql)) {
       assert.ok(inTransaction && events[0] === 'begin')
@@ -232,7 +242,21 @@ function bindingFixture(kind, { missing = false, replay = false, duplicate = fal
       }
       return [[product]]
     }
-    if (sql.includes('FROM transfer_orders')) return [[draft]]
+    if (kind === 'transfer' && replay && sql.includes('FROM operation_requests')) {
+      assert.ok(inTransaction && events[0] === 'begin')
+      assert.match(sql, /resource_type, resource_id FROM operation_requests\s+WHERE id=\? AND request_key=\? AND action=\? AND user_id <=> \? AND status=1 FOR SHARE$/)
+      assert.deepEqual(params, [61, 'fixture-transfer-create', action, 1])
+      replayReads.push('binding')
+      return [[{ resource_type: 'transfer_order', resource_id: resourceId }]]
+    }
+    if (sql.includes('FROM transfer_orders')) {
+      if (!replay) return [[draft]]
+      assert.ok(inTransaction && events[0] === 'begin')
+      assert.match(sql, /from_warehouse_id, to_warehouse_id FROM transfer_orders WHERE id = \? FOR SHARE$/)
+      assert.deepEqual(params, [4])
+      replayReads.push('order')
+      return [[{ ...draft, from_warehouse_id: String(currentFrom) }]]
+    }
     if (/FROM transfer_(order_items|discrepancies)/.test(sql)) return [[]]
     if (sql.includes('FROM warehouse_racks r')) return [[{ id: 4, warehouse_id: 8 }]]
     if (sql.includes('FROM warehouse_racks WHERE')) return [[]]
@@ -249,8 +273,10 @@ function bindingFixture(kind, { missing = false, replay = false, duplicate = fal
     query: (sql, params) => query(sql, params, true),
   }
   const pool = { getConnection: async () => conn, query: (sql, params) => query(sql, params, false) }
+  const scope = load('backend/src/utils/warehouseScope.js', { '../config/db': { pool } })
   const service = load('backend/src/modules/' + kind + '/' + kind + '.service.js', {
-    '../../config/db': { pool }, '../../utils/warehouseScope': load('backend/src/utils/warehouseScope.js', { '../config/db': { pool } }),
+    '../../config/db': { pool }, '../../utils/warehouseScope': scope,
+    './transfer.create-receipt': load('backend/src/modules/transfer/transfer.create-receipt.js', { '../../utils/warehouseScope': scope }),
     '../../utils/operationRequest': { beginCreationOperationRequest: receipt, beginOperationRequest: receipt, completeOperationRequest: noop },
     '../../utils/codeGenerator': { generateMasterCode: () => 'P', generateDailyCode: () => 'TR' },
     '../../utils/priceLevels': { loadPriceRates: noop, computeTierPrices: () => ({}) },
@@ -263,10 +289,10 @@ function bindingFixture(kind, { missing = false, replay = false, duplicate = fal
     './areas': { forRack: async () => { events.push('area'); return { id: null, name: '' } } },
     '../warehouse-tasks/warehouse-tasks.sorting-bin': { autoAssignAfterCommit: async () => events.push('assign') },
   })
-  return { service, events, locks }
+  return { service, events, locks, replayReads }
 }
 const newProduct = { name: '合成商品', categoryId: 1, unit: '件', supplierId: 8, costPrice: 2, revision: 1, isActive: true }
-const transferDraft = { fromWarehouseId: 8, toWarehouseId: 3, operator: { userId: 1 }, items: [{ productId: 4, quantity: 1 }] }
+const transferDraft = { requestKey: 'fixture-transfer-create', fromWarehouseId: 8, toWarehouseId: 3, operator: { userId: 1 }, items: [{ productId: 4, quantity: 1 }] }
 const bins = { warehouseId: 8, prefix: 'Q', from: 1, to: 2 }
 for (const [kind, action, save, ids] of [
   ['products', '创建', s => s.create(newProduct), [8]],
@@ -312,7 +338,28 @@ test('保留原档案、内部无供应商与旧键回放不新增绑定，也�
     assert.equal(result.id, 4)
     assert.deepEqual(f.locks, [])
     assert.deepEqual(f.events, kind === 'products' ? ['begin', 'product', 'rollback', 'release'] : ['begin', 'rollback', 'release'])
+    assert.deepEqual(f.replayReads, kind === 'transfer' ? ['binding', 'order'] : [])
   }
+})
+test('调拨创建重试独立核对绑定和原调拨单，不用响应正文自证或另写主档', async () => {
+  const hashed = 'transfer.create.0123456789abcdef'
+  for (const [options, visibleWarehouse, code, reads] of [
+    [{ resourceId: 5 }, 8, 'TRANSFER_CREATE_RECEIPT_INVALID', ['binding']],
+    [{ currentFrom: 7 }, 3, 'TRANSFER_CREATE_RECEIPT_INVALID', ['binding', 'order']],
+    [{ currentFrom: 7 }, 8, 'WAREHOUSE_SCOPE_DENIED', ['binding', 'order']],
+    [{ currentFrom: 7, action: hashed }, 8, 'WAREHOUSE_SCOPE_DENIED', ['binding', 'order']],
+  ]) {
+    const f = bindingFixture('transfer', { ...options, replay: true })
+    await assert.rejects(f.service.create({ ...transferDraft, scopeWarehouseIds: [visibleWarehouse] }), { code })
+    assert.deepEqual(f.replayReads, reads)
+    assert.deepEqual(f.events, ['begin', 'rollback', 'release'])
+    assert.deepEqual(f.locks, [])
+  }
+  const ok = bindingFixture('transfer', { currentFrom: 7, action: hashed, replay: true })
+  assert.equal((await ok.service.create({ ...transferDraft, scopeWarehouseIds: [3] })).id, 4)
+  assert.deepEqual(ok.replayReads, ['binding', 'order'])
+  assert.deepEqual(ok.events, ['begin', 'rollback', 'release'])
+  assert.deepEqual(ok.locks, [])
 })
 test('版本冲突和调拨范围仍优先处理，分拣格全部重号时不新增也不触发分配', async () => {
   const item = bindingFixture('products', { missing: true })
