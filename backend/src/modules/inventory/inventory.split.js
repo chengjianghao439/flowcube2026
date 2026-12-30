@@ -1,14 +1,12 @@
 const { pool } = require('../../config/db')
 const AppError = require('../../utils/AppError')
-const { assertInScope, scopeFilter } = require('../../utils/warehouseScope')
+const { assertInScope } = require('../../utils/warehouseScope')
 const {
   splitContainer,
   splitContainerToCases,
   mergeContainersToCase,
   confirmSplitContainer,
   lockStockDimension,
-  CONTAINER_STATUS,
-  SOURCE_TYPE,
 } = require('../../engine/containerEngine')
 const { beginResourceOperationRequest, completeOperationRequest } = require('../../utils/operationRequest')
 const { enqueueContainerLabelJob } = require('../print-jobs/print-jobs.service')
@@ -350,61 +348,8 @@ async function mergeContainersToCasesOp(
  * 查询当前仓库范围内所有「待扫码确认」的拆合/还原新条码（status=4 且 source_type='container_split'）。
  * 供 PDA「待确认新条码」页使用：即使操作员中途退出，也能随时打印并逐码扫码确认生效。
  */
-const PENDING_CONFIRM_PAGE_SIZE = 100
-const PENDING_CONFIRM_PAGE_SIZE_MAX = 200
-
-async function listPendingConfirmContainersOp(
-  scopeWarehouseIds = null,
-  { pdaWarehouseId = null, page = null, pageSize = null } = {},
-) {
-  const effectiveScope = pdaWarehouseId != null
-    ? (Array.isArray(scopeWarehouseIds)
-      ? (scopeWarehouseIds.map(Number).includes(Number(pdaWarehouseId)) ? [Number(pdaWarehouseId)] : [])
-      : [Number(pdaWarehouseId)])
-    : scopeWarehouseIds
-  const scope = scopeFilter(effectiveScope, 'c.warehouse_id')
-  const paged = page != null || pageSize != null
-  const current = Math.max(Number(page) || 1, 1)
-  const size = paged
-    ? Math.min(Math.max(Number(pageSize) || PENDING_CONFIRM_PAGE_SIZE, 1), PENDING_CONFIRM_PAGE_SIZE_MAX)
-    : PENDING_CONFIRM_PAGE_SIZE_MAX
-  const offset = paged ? (current - 1) * size : 0
-  const baseWhere = `WHERE c.deleted_at IS NULL
-       AND c.status = ?
-       AND c.source_type = ?
-       AND c.transfer_order_id IS NULL
-       ${scope.sql}`
-  const baseParams = [CONTAINER_STATUS.PENDING_PUTAWAY, SOURCE_TYPE.CONTAINER_SPLIT, ...scope.params]
-
-  const [rows] = await pool.query(
-    `SELECT c.id, c.barcode, c.container_type, c.product_id, c.warehouse_id, loc.id AS location_id,
-            c.remaining_qty, c.unit, c.source_ref_type, c.source_ref_id, c.parent_id, c.created_at,
-            p.code AS product_code, p.name AS product_name,
-            w.name AS warehouse_name,
-            loc.code AS location_code,
-            parent_c.barcode AS parent_barcode,
-            pj.id AS latest_print_job_id,
-            pj.status AS latest_print_status
-     FROM inventory_containers c
-     LEFT JOIN product_items p ON p.id = c.product_id
-     LEFT JOIN inventory_warehouses w ON w.id = c.warehouse_id
-     LEFT JOIN warehouse_locations loc ON loc.id = c.location_id AND loc.warehouse_id = c.warehouse_id AND loc.deleted_at IS NULL
-     LEFT JOIN inventory_containers parent_c ON parent_c.id = c.parent_id
-     LEFT JOIN (
-       SELECT j.id, j.ref_id, j.status
-       FROM print_jobs j
-       INNER JOIN (
-         SELECT ref_id, MAX(id) AS max_id
-         FROM print_jobs
-         WHERE ref_type = 'inventory_container'
-         GROUP BY ref_id
-       ) latest ON latest.max_id = j.id
-     ) pj ON pj.ref_id = c.id
-     ${baseWhere}
-     ORDER BY c.id DESC
-     LIMIT ? OFFSET ?`,
-    [...baseParams, size, offset],
-  )
+async function listPendingConfirmContainersOp(scopeWarehouseIds = null, options = {}) {
+  const { rows, counts } = await require('./inventory.pending-confirm').readPendingRows(pool, scopeWarehouseIds, options)
   const list = rows.map((r) => ({
     containerId: Number(r.id),
     barcode: r.barcode,
@@ -424,34 +369,7 @@ async function listPendingConfirmContainersOp(
     latestPrintStatus: r.latest_print_status != null ? Number(r.latest_print_status) : null,
     createdAt: r.created_at,
   }))
-  if (!paged) return list
-  const [[{ total }]] = await pool.query(
-    `SELECT COUNT(*) AS total FROM inventory_containers c ${baseWhere}`,
-    baseParams,
-  )
-  const [[{ awaiting_print_total: awaitingPrintTotal }]] = await pool.query(
-    `SELECT COUNT(*) AS awaiting_print_total
-     FROM inventory_containers c
-     INNER JOIN (
-       SELECT j.ref_id, j.status
-       FROM print_jobs j
-       INNER JOIN (
-         SELECT ref_id, MAX(id) AS max_id
-         FROM print_jobs
-         WHERE ref_type = 'inventory_container'
-         GROUP BY ref_id
-       ) latest ON latest.max_id = j.id
-     ) pj ON pj.ref_id = c.id AND pj.status = 4
-     ${baseWhere}`,
-    baseParams,
-  )
-  return {
-    list,
-    total: Number(total || 0),
-    awaitingPrintTotal: Number(awaitingPrintTotal || 0),
-    page: current,
-    pageSize: size,
-  }
+  return counts ? { list, ...counts } : list
 }
 
 /**

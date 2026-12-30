@@ -43,6 +43,13 @@ module.exports = async function inventoryIdentifiers({ productId, boxes, own, ot
       verify('路径编号必须为正整数 ' + path, [result.status, result.code], [400, 'INVALID_ID'])
     }
   }
+  const pending = '/containers/pending-confirm'
+  for (const query of ['page=1.5','page=1&page=2','pageSize[]=1','page=-1','page=','pageSize=0','page=9007199254740991&pageSize=2']) {
+    verify('待确认条码拒绝无效页码 ' + query, (await pda(pending + '?' + query)).status, 400)
+  }
+  const first = await pda(pending + '?page=1&pageSize=500')
+  verify('分页保留历史上限', [first.status, first.data?.page, first.data?.pageSize], [200, 1, 200])
+  verify('不传分页仍返回数组', Array.isArray((await pda(pending)).data), true)
   verify('路径无效时先验证设备', (await read('/trace/1e0', '')).status, 403)
   verify('设备不能定位其他仓库的容器', (await pda(trace + '?containerId=' + boxes[1])).data?.containers, [])
 }

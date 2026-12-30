@@ -72,4 +72,5 @@ module.exports = async function verifyContainerLocations(t, pool) {
     assert.equal(result.summary.containerCount, 1)
     assert.equal(result.containers[0].containerId, active)
   })
+  await require('./pendingContainerReads')({ t, pool, insert, a, b, active, pending, productId, tag, barcode })
 }
