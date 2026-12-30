@@ -45,6 +45,7 @@ import { createRequestKey } from '@/lib/requestKey'
 import { qty as formatQty } from '@/lib/format'
 import { roundQuantity } from '@/lib/qtyStep'
 import { formatPdaActionError } from '@/utils/displayFormatters'
+import { stockInitItemProgress, stockInitProgress } from './stockInitProgress'
 
 const MAX_TWO_DECIMAL_RE = /^\d+(\.\d{1,2})?$/
 
@@ -94,6 +95,7 @@ export default function PdaStockInitPage() {
   const [busy, setBusy] = useState(false)
   const [verifyKey, setVerifyKey] = useState<string | null>(null)
   const [reloadReason, setReloadReason] = useState<string | null>(null)
+  const batchActionRef = useRef(false)
   const completeKeyRef = useRef<string | null>(null)
 
   const query = useQuery({
@@ -391,40 +393,33 @@ export default function PdaStockInitPage() {
     }
   }
 
-  const handleRequestApproval = async () => {
-    if (!editable || busy) return
+  const progress = batch && !activeItem ? stockInitProgress(batch, canExecute) : null
+  const batchBlocked = busy || query.isError || !isOnline
+  const handleBatchAction = async () => {
+    if (!canProcess || !progress?.ready || batchBlocked || batchActionRef.current) return
+    if (!editable && !progress.approved) return
+    batchActionRef.current = true
     setBusy(true)
     try {
-      await requestStockInitApprovalApi(batch.id)
-      ok(`期初批次 ${batch.batchNo} 已提交 ERP 确认，审批通过后再执行落账`)
+      if (progress.approved) {
+        completeKeyRef.current ??= createRequestKey(`stock_init.${batch.id}`)
+        await completeStockInitBatchApi(batch.id, completeKeyRef.current)
+        completeKeyRef.current = null
+        ok(`期初批次 ${batch.batchNo} 已按 ERP 确认结果执行落账`)
+      } else {
+        await requestStockInitApprovalApi(batch.id)
+        ok(`期初批次 ${batch.batchNo} 已提交 ERP 确认，审批通过后再执行落账`)
+      }
       setSelectedBatchId(null)
       setActiveItem(null)
-      await query.refetch()
       void qc.invalidateQueries({ queryKey: ['pda-todo-counts'] })
     } catch (e: unknown) {
-      err(formatPdaActionError(e, '提交 ERP 确认失败，请核对是否还有未核实商品或未复扫新条码'))
+      err(formatPdaActionError(e, progress.approved
+        ? '期初落账失败，请核对 ERP 确认状态或核实依据是否变化'
+        : '提交 ERP 确认失败，请核对是否还有未核实商品或未复扫新条码'))
     } finally {
-      setBusy(false)
-    }
-  }
-
-  const handleCompleteBatch = async () => {
-    if (!canProcess || batch.status !== 6 || busy) return
-    if (!completeKeyRef.current) {
-      completeKeyRef.current = createRequestKey(`stock_init.${batch.id}`)
-    }
-    setBusy(true)
-    try {
-      await completeStockInitBatchApi(batch.id, completeKeyRef.current)
-      completeKeyRef.current = null
-      ok(`期初批次 ${batch.batchNo} 已按 ERP 确认结果执行落账`)
-      setSelectedBatchId(null)
-      setActiveItem(null)
       await query.refetch()
-      void qc.invalidateQueries({ queryKey: ['pda-todo-counts'] })
-    } catch (e: unknown) {
-      err(formatPdaActionError(e, '期初落账失败，请核对 ERP 确认状态或核实依据是否变化'))
-    } finally {
+      batchActionRef.current = false
       setBusy(false)
     }
   }
@@ -786,50 +781,46 @@ export default function PdaStockInitPage() {
     )
   }
 
-  if (batch) {
-    const allVerified = batch.itemCount > 0 && batch.verifiedItemCount >= batch.itemCount
-    const unconfirmedCount = batch.items.reduce(
-      (sum, it) => sum + it.scans.filter(s => s.entryType === 'new_container' && !s.labelConfirmedAt).length,
-      0,
-    )
-    const isAwaitingErp = batch.status === 5
-    const isApproved = batch.status === 6
-    const driftedCount = batch.items.reduce((sum, it) => sum + (it.driftedBoxes?.length ?? 0), 0)
+  if (batch && progress) {
+    const { approved, ready, notice } = progress
+    const actionLabel = () => {
+      if (busy) return approved ? '落账中…' : '提交中…'
+      if (!isOnline) return '请先连接网络'
+      if (query.isError) return '请先刷新核实进度'
+      if (!progress.allVerified) return '请先逐箱核实全部商品'
+      if (progress.pending) return `还有 ${progress.pending} 个新建条码未复扫`
+      return approved ? 'ERP 已确认 · 执行期初核实落账' : '提交 ERP 差异确认'
+    }
     return (
       <div className="flex min-h-screen flex-1 flex-col bg-background">
         <PdaHeader
           title={canProcess ? '期初核实' : '期初进度'}
           subtitle={batch.batchNo}
-          onBack={() => { completeKeyRef.current = null; setSelectedBatchId(null) }}
+          onBack={() => { if (!busy) { completeKeyRef.current = null; setSelectedBatchId(null) } }}
           right={<PdaRefreshButton loading={query.isFetching} onRefresh={() => query.refetch()} />}
         />
         <PdaFlash flash={flash} />
         <div className="mx-auto w-full max-w-md flex-1 space-y-3 px-4 py-4">
           <div className="rounded-2xl border border-border bg-card p-3.5 text-xs space-y-1">
             <div className="flex items-center justify-between gap-2">
-              <span className="font-semibold">{batch.warehouseName} · 已核 {batch.verifiedItemCount}/{batch.itemCount} 项</span>
-              <SoftStatusLabel
-                label={batch.statusName}
-                tone={isApproved ? 'success' : (isAwaitingErp ? 'warning' : (batch.mode === 'opening' ? 'info' : 'warning'))}
-              />
+              <span className="font-semibold">{batch.warehouseName} · 已核 {progress.verified}/{batch.itemCount} 项</span>
+              <SoftStatusLabel label={progress.status} tone={progress.tone} />
             </div>
             {batch.warehouseDeleted && (
               <p className="font-medium text-warning-ink">仓库已删除，仅可查看进度。如需取消批次，请联系 ERP 操作员。</p>
             )}
-            {!batch.warehouseDeleted && isAwaitingErp && (
-              <p className="text-warning-ink font-medium">已提交 ERP 差异确认，请等待电脑端 ERP 审核通过后由 PDA 执行落账</p>
+            {!batch.warehouseDeleted && !notice && progress.awaiting && (
+              <p className="text-warning-ink font-medium">已提交 ERP，审批通过后由 PDA 执行落账。</p>
             )}
-            {!batch.warehouseDeleted && batch.approvedByName && isApproved && (
-              <p className="text-success-ink font-medium">ERP 已确认（{batch.approvedByName}），可执行期初落账</p>
+            {!batch.warehouseDeleted && !notice && batch.approvedByName && approved && (
+              <p className="text-success-ink font-medium">ERP 审批人：{batch.approvedByName}</p>
             )}
           </div>
-          {!batch.warehouseDeleted && driftedCount > 0 && (
+          {query.isError && <PdaQueryError onRetry={() => { void query.refetch() }} />}
+          {notice && (
             <div role="alert" className="flex items-start gap-2 rounded-2xl border border-warning/40 bg-warning/10 px-3.5 py-2.5 text-xs text-warning-ink">
               <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
-              <span>
-                有 {driftedCount} 只原箱在核实后发生变动
-                {isApproved ? '：请先在电脑端 ERP「期初待确认」撤回批准并退回重核，再复扫变动箱。' : '：请点进标有变动的商品重新扫码核实。'}
-              </span>
+              <span>{notice}</span>
             </div>
           )}
           {batch.rejectReason && (
@@ -839,14 +830,13 @@ export default function PdaStockInitPage() {
             </div>
           )}
           {batch.items.map(it => {
-            const done = it.status === 2
-            const pendingLabels = it.scans.filter(s => s.entryType === 'new_container' && !s.labelConfirmedAt).length
+            const { verified: done, pending: pendingLabels, drift: itemDrift } = stockInitItemProgress(it)
             const missingCount = it.scans.filter(s => s.entryType === 'missing').length
-            const itemDrift = it.driftedBoxes?.length ?? 0
             return (
               <button
                 key={it.id}
                 type="button"
+                disabled={busy}
                 onClick={() => openItem(it)}
                 className="block w-full rounded-2xl border border-border bg-card p-3.5 text-left space-y-1.5"
               >
@@ -872,35 +862,17 @@ export default function PdaStockInitPage() {
             )
           })}
         </div>
-        {(editable || (canProcess && isApproved)) && (
+        {!notice && (editable || (canProcess && approved)) && (
           <PdaBottomBar>
-            {isApproved ? (
-              <Button
-                type="button"
-                size="pda"
-                className="w-full"
-                disabled={!allVerified || unconfirmedCount > 0 || busy}
-                onClick={() => { void handleCompleteBatch() }}
-              >
-                {busy ? '落账中…' : 'ERP 已确认 · 执行期初核实落账'}
-              </Button>
-            ) : (
-              <Button
-                type="button"
-                size="pda"
-                className="w-full"
-                disabled={!allVerified || unconfirmedCount > 0 || busy}
-                onClick={() => { void handleRequestApproval() }}
-              >
-                {busy
-                  ? '提交中…'
-                  : !allVerified
-                    ? '请先逐箱核实全部商品'
-                    : unconfirmedCount > 0
-                      ? `还有 ${unconfirmedCount} 个新建条码未复扫`
-                      : '提交 ERP 差异确认'}
-              </Button>
-            )}
+            <Button
+              type="button"
+              size="pda"
+              className="w-full"
+              disabled={!ready || batchBlocked}
+              onClick={() => { void handleBatchAction() }}
+            >
+              {actionLabel()}
+            </Button>
           </PdaBottomBar>
         )}
       </div>
@@ -925,29 +897,31 @@ export default function PdaStockInitPage() {
             description="在 ERP「库存管理」上传库存初始化模板后，待核清单会显示在这里"
           />
         )}
-        {!query.isLoading && !query.isError && batches.map(b => (
-          <PdaTaskListCard
-            key={b.id}
-            code={b.batchNo}
-            title={b.mode === 'opening' ? '期初建账核实' : '导入盘差核实'}
-            meta={[b.warehouseName, b.warehouseDeleted ? '仓库已删除' : null, b.createdByName ? `导入人：${b.createdByName}` : null].filter(Boolean).join(' · ')}
-            badges={<SoftStatusLabel label={b.statusName} tone={b.status === 6 ? 'success' : (b.status === 5 ? 'warning' : 'info')} />}
-            actionLabel={b.warehouseDeleted || !canExecute ? '查看进度 →'
-              : b.status === 6 ? '执行落账 →' : b.status === 5 ? '等待 ERP 确认 →' : '去核实 →'}
-            progress={{
-              summary: `已核 ${b.verifiedItemCount} / ${b.itemCount} 种商品`,
-              pct: progressPercent(b.verifiedItemCount, b.itemCount),
-              barTone: b.status === 6 || b.verifiedItemCount >= b.itemCount ? 'success' : 'primary',
-            }}
-            time={b.createdAt}
-            onClick={() => {
-              // 原批次可能由其他设备处理完成或由 ERP 取消，旧明细不能带入下一批。
-              completeKeyRef.current = null
-              setActiveItem(null)
-              setSelectedBatchId(b.id)
-            }}
-          />
-        ))}
+        {!query.isLoading && !query.isError && batches.map(b => {
+          const state = stockInitProgress(b, canExecute)
+          return (
+            <PdaTaskListCard
+              key={b.id}
+              code={b.batchNo}
+              title={b.mode === 'opening' ? '期初建账核实' : '导入盘差核实'}
+              meta={[b.warehouseName, b.warehouseDeleted ? '仓库已删除' : null, b.createdByName ? `导入人：${b.createdByName}` : null].filter(Boolean).join(' · ')}
+              badges={<SoftStatusLabel label={state.status} tone={state.tone} />}
+              actionLabel={state.action}
+              progress={{
+                summary: `已核 ${state.verified} / ${b.itemCount} 种商品`,
+                pct: progressPercent(state.verified, b.itemCount),
+                barTone: state.ready && !b.warehouseDeleted ? 'success' : 'primary',
+              }}
+              time={b.createdAt}
+              onClick={() => {
+                // 原批次可能由其他设备处理完成或由 ERP 取消，旧明细不能带入下一批。
+                completeKeyRef.current = null
+                setActiveItem(null)
+                setSelectedBatchId(b.id)
+              }}
+            />
+          )
+        })}
       </div>
     </div>
   )

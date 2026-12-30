@@ -8,6 +8,9 @@ import PdaStockInitPage from './stock-init'
 
 const mocks = vi.hoisted(() => ({
   canExecute: true,
+  listApi: vi.fn(),
+  requestApi: vi.fn(),
+  completeApi: vi.fn(),
   batches: [] as Array<Record<string, unknown>>,
   containerApi: vi.fn(),
   verifyApi: vi.fn(),
@@ -27,11 +30,11 @@ vi.mock('@/hooks/usePdaFeedback', () => ({
 vi.mock('@/api/inventory', () => ({ getContainerByBarcodeApi: mocks.containerApi }))
 vi.mock('@/api/locations', () => ({ getLocationByCodeApi: vi.fn() }))
 vi.mock('@/api/stock-init', () => ({
-  getPendingStockInitBatchesApi: vi.fn(async () => mocks.batches),
+  getPendingStockInitBatchesApi: mocks.listApi,
   verifyStockInitItemApi: mocks.verifyApi,
   confirmStockInitScanBarcodeApi: mocks.confirmApi,
-  requestStockInitApprovalApi: vi.fn(),
-  completeStockInitBatchApi: vi.fn(),
+  requestStockInitApprovalApi: mocks.requestApi,
+  completeStockInitBatchApi: mocks.completeApi,
 }))
 
 let host: HTMLDivElement
@@ -40,6 +43,9 @@ let qc: QueryClient
 
 beforeEach(() => {
   mocks.canExecute = true
+  mocks.listApi.mockReset().mockImplementation(async () => mocks.batches)
+  mocks.requestApi.mockReset()
+  mocks.completeApi.mockReset()
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
   window.localStorage.clear()
   qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
@@ -367,4 +373,84 @@ test('换码后余量不变也不沿用上次核实，按新箱码复扫才可�
   expect(mocks.verifyApi).toHaveBeenCalledWith(20, 201, expect.objectContaining({
     existingScans: [{ containerId: 9919, qty: 8, reverified: true }],
   }), expect.any(String))
+})
+
+function verifiedBatch(status: 2 | 5 | 6, drift = false) {
+  const batch = mocks.batches[0]
+  const item = (batch.items as Array<Record<string, unknown>>)[0]
+  Object.assign(batch, { status, statusName: { 2: '核实中', 5: '待ERP确认', 6: 'ERP已确认待落账' }[status],
+    approvedByName: status === 6 ? '审批人' : null, verifiedItemCount: 1 })
+  Object.assign(item, { status: 2, driftedBoxes: drift ? item.driftedBoxes : [] })
+  return item
+}
+
+async function viewBatch() {
+  await act(async () => [...host.querySelectorAll('button')].find(b => b.textContent?.includes('INIT-RECOUNT-1'))!.click())
+  await vi.waitFor(() => expect(host.textContent).toContain('QA-RECOUNT'))
+}
+
+test.each([
+  [2, '重新扫码'], [5, '驳回'], [6, '撤回批准'],
+] as const)('期初状态 %i 原箱变动后列表、进度和可做操作一致', async (status, instruction) => {
+  verifiedBatch(status, true)
+  await openBatches()
+  expect(host.textContent).toContain('重核')
+  expect(host.textContent).toContain('已核 0 / 1')
+  expect(host.textContent).not.toMatch(/执行落账|待落账|等待 ERP 确认/)
+  await viewBatch()
+  expect(host.textContent).toContain('已核 0/1')
+  expect(host.textContent).toContain(instruction)
+  expect(host.textContent).not.toMatch(/执行期初核实落账|可执行期初落账|提交 ERP 差异确认|待落账/)
+  if (status !== 2) expect(host.textContent).not.toMatch(/点进|重新扫码/)
+  expect(mocks.requestApi).not.toHaveBeenCalled()
+  expect(mocks.completeApi).not.toHaveBeenCalled()
+})
+
+test.each([true, false])('只读查看已批准批次不引导操作，原箱变动 %s', async drift => {
+  mocks.canExecute = false
+  verifiedBatch(6, drift)
+  await openBatches()
+  expect(host.textContent).toContain('查看进度')
+  await viewBatch()
+  expect(host.textContent).not.toMatch(/执行期初核实落账|可执行期初落账|点进|请先|请联系/)
+})
+
+test.each(['无实核量', '漏行', '未核实', '新标未复扫'])('汇总虽满但明细%s不可落账', async reason => {
+  const item = verifiedBatch(6)
+  if (reason === '无实核量') item.verifiedQty = null
+  if (reason === '漏行') Object.assign(mocks.batches[0], { itemCount: 2, verifiedItemCount: 2 })
+  if (reason === '未核实') item.status = 1
+  if (reason === '新标未复扫') item.scans = [{ entryType: 'new_container', labelConfirmedAt: null }]
+  await openBatches()
+  expect(host.textContent).not.toContain('执行落账')
+  await viewBatch()
+  expect(host.textContent).not.toMatch(/执行期初核实落账|可执行期初落账/)
+  expect(host.querySelector('[role=alert]')?.textContent).toContain('撤回批准')
+})
+
+test.each([2, 6] as const)('状态 %i 核实完成允许操作，一次只发一个指令', async status => {
+  const item = verifiedBatch(status)
+  Object.assign(item, { verifiedQty: 0, zeroConfirmed: true })
+  await openBatches()
+  await viewBatch()
+  const action = button(status === 6 ? 'ERP 已确认 · 执行期初核实落账' : '提交 ERP 差异确认')
+  expect(action.disabled).toBe(false)
+  await act(async () => { action.click(); action.click() })
+  expect(status === 6 ? mocks.completeApi : mocks.requestApi).toHaveBeenCalledTimes(1)
+  expect(status === 6 ? mocks.requestApi : mocks.completeApi).not.toHaveBeenCalled()
+})
+
+test('落账失败刷新当前批次，结果未知时保留相同请求键供手动重试', async () => {
+  verifiedBatch(6)
+  mocks.completeApi.mockRejectedValueOnce(new Error('network timeout'))
+  await openBatches()
+  await viewBatch()
+  const submit = () => button('ERP 已确认 · 执行期初核实落账').click()
+  await act(async () => { submit() })
+  expect(mocks.listApi).toHaveBeenCalledTimes(2)
+  expect(mocks.completeApi).toHaveBeenCalledTimes(1)
+  await act(async () => { submit() })
+  const calls = mocks.completeApi.mock.calls
+  expect(calls[0]).toEqual([20, expect.any(String)])
+  expect(calls[1]).toEqual(calls[0])
 })
