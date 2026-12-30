@@ -96,6 +96,23 @@ export const getInventoryProductByBarcodeApi = async (
 
 // ─── PDA 只读库存查询（无副作用）──────────────────────────────────────────
 
+export interface InventoryPageParams { page: number; pageSize: number }
+export interface InventoryContainerPage extends InventoryPageParams { total: number }
+export interface InventoryUnitTotal {
+  unit: string | null
+  containerCount: number
+  skuCount: number
+  totalQty: number | null
+}
+export interface InventoryPlaceSummary {
+  containerCount: number
+  skuCount: number
+  totalQty: number | null
+  unitTotals?: InventoryUnitTotal[]
+}
+
+export const inventoryFirstPage: InventoryPageParams = Object.freeze({ page: 1, pageSize: 10 })
+
 export interface InventoryQueryContainer {
   containerId: number
   barcode: string
@@ -113,6 +130,7 @@ export interface InventoryQueryContainer {
   /** 旧服务缺省。查询页只展示调拨在途状态，不读取调拨单号。 */
   inTransit?: boolean
   individual: boolean
+  locked?: boolean
   lockedByTaskId: number | null
   lockedByTaskNo: string | null
   isLegacy?: boolean
@@ -136,17 +154,14 @@ export interface InventoryLocationQueryResult {
     warehouseName: string
     status: number
   }
-  summary: {
-    containerCount: number
-    skuCount: number
-    totalQty: number
-  }
+  summary: InventoryPlaceSummary
+  containerPage?: InventoryContainerPage
   containers: InventoryQueryContainer[]
 }
 
-export const queryInventoryByLocationApi = async (code: string, signal?: AbortSignal) =>
+export const queryInventoryByLocationApi = async (code: string, signal?: AbortSignal, paging = inventoryFirstPage) =>
   apiClient.get<InventoryLocationQueryResult>('/inventory/query-by-location', {
-    params: { code }, signal,
+    params: { code, ...paging }, signal, listMode: 'paged',
     skipGlobalError: true,
     headers: { 'X-Client': 'pda' },
   })
@@ -173,6 +188,7 @@ export interface ProductInventoryContainer {
   remainingQty: number
   containerKind: 'inventory' | 'plastic_box'
   individual: boolean
+  locked?: boolean
   lockedByTaskId: number | null
   lockedByTaskNo: string | null
 }
@@ -190,6 +206,8 @@ export interface ProductInventoryQueryGroup {
   availableQty: number
   lockedQty: number
   bindings: InventoryProductBindingSummary[]
+  containerPage?: InventoryContainerPage
+  hasMoreProducts?: boolean
   containers: ProductInventoryContainer[]
 }
 
@@ -204,12 +222,8 @@ export interface InventoryRackQueryResult {
     warehouseName: string
     activeLocationCount: number
   }
-  summary: {
-    containerCount: number
-    skuCount: number
-    totalQty: number
-    bindingCount: number
-  }
+  summary: InventoryPlaceSummary & { bindingCount: number }
+  containerPage?: InventoryContainerPage
   bindings: Array<{
     id: number
     productId: number
@@ -228,14 +242,21 @@ export interface InventoryRackQueryResult {
 
 export const queryInventoryByProductKeywordApi = async (keyword: string, signal?: AbortSignal) =>
   apiClient.get<ProductInventoryQueryGroup[]>('/inventory/query-by-product', {
-    params: { keyword }, signal,
+    params: { keyword, ...inventoryFirstPage }, signal, listMode: 'paged',
     skipGlobalError: true,
     headers: { 'X-Client': 'pda' },
   })
 
-export const queryInventoryByRackApi = async (code: string, signal?: AbortSignal) =>
+export const queryInventoryProductPageApi = async (productId: number, paging: InventoryPageParams, signal: AbortSignal) =>
+  apiClient.get<ProductInventoryQueryGroup | []>('/inventory/query-by-product', {
+    params: { productId, ...paging }, signal, listMode: 'paged',
+    skipGlobalError: true,
+    headers: { 'X-Client': 'pda' },
+  })
+
+export const queryInventoryByRackApi = async (code: string, signal?: AbortSignal, paging = inventoryFirstPage) =>
   apiClient.get<InventoryRackQueryResult>('/inventory/query-by-rack', {
-    params: { code }, signal,
+    params: { code, ...paging }, signal, listMode: 'paged',
     skipGlobalError: true,
     headers: { 'X-Client': 'pda' },
   })

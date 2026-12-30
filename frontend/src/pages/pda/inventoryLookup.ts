@@ -1,7 +1,8 @@
 import {
-  queryInventoryByBarcodeApi, queryInventoryByLocationApi, queryInventoryByRackApi, queryInventoryByProductKeywordApi,
+  queryInventoryByBarcodeApi, queryInventoryByLocationApi, queryInventoryByRackApi, queryInventoryByProductKeywordApi, queryInventoryProductPageApi,
   type InventoryLocationQueryResult, type InventoryRackQueryResult, type InventoryQueryContainer, type ProductInventoryQueryGroup,
 } from '@/api/inventory'
+import { checkContainers, checkPlace, checkProducts, invalid, rackMayBeLimited } from './inventoryPages'
 import { parseBarcode } from '@/utils/barcode'
 import { PDA_INVENTORY_NOT_FOUND } from '@/utils/displayFormatters'
 
@@ -21,46 +22,6 @@ function isMissing(error: unknown, kind: 'location' | 'rack', query: string) {
   return e.code === 'LOCATION_NOT_FOUND' || (e.code === 'NOT_FOUND' && e.message === `库位编码 ${query} 不存在`)
 }
 
-function invalid(): never {
-  throw new Error('库存查询结果不完整，请重新扫码')
-}
-
-function checkWarehouse(actual: number, warehouseId: number) {
-  if (!Number.isSafeInteger(actual) || actual <= 0) invalid()
-  if (warehouseId && actual !== warehouseId) throw new Error('查询结果与设备仓不符，请核对当前仓库')
-}
-
-function checkContainers(containers: { containerId: number; warehouseId: number; remainingQty: number }[], warehouseId: number) {
-  if (!Array.isArray(containers)) invalid()
-  const seen = new Set<number>()
-  for (const c of containers) {
-    if (!Number.isSafeInteger(c?.containerId) || c.containerId <= 0 || seen.has(c.containerId)
-        || !Number.isFinite(c.remainingQty) || c.remainingQty < 0) invalid()
-    seen.add(c.containerId)
-    checkWarehouse(c.warehouseId, warehouseId)
-  }
-}
-
-function checkPlace(result: InventoryLocationQueryResult | InventoryRackQueryResult, warehouseId: number) {
-  if (!result || !Number.isSafeInteger(result.summary?.containerCount) || result.summary.containerCount < 0) invalid()
-  const target = 'rack' in result ? result.rack : result.location
-  if (!target?.code || !Number.isSafeInteger(target.id) || target.id <= 0) invalid()
-  checkWarehouse(target.warehouseId, warehouseId)
-  checkContainers(result.containers, target.warehouseId)
-}
-
-function checkProducts(groups: ProductInventoryQueryGroup[], warehouseId: number) {
-  if (!Array.isArray(groups)) invalid()
-  const seen = new Set<number>()
-  for (const g of groups) {
-    if (!Number.isSafeInteger(g?.productId) || g.productId <= 0 || seen.has(g.productId)
-        || !Array.isArray(g.bindings) || ![g.availableQty, g.lockedQty, g.totalQty].every(v => Number.isFinite(v) && v >= 0)) invalid()
-    seen.add(g.productId)
-    checkContainers(g.containers, warehouseId)
-    for (const b of g.bindings) if (b.warehouseId != null) checkWarehouse(b.warehouseId, warehouseId)
-  }
-}
-
 export async function readInventory(query: string, mode: QueryMode, warehouseId: number, signal: AbortSignal): Promise<InventoryLookup> {
   const type = mode === 'product' ? 'product' : parseBarcode(query).type
   const auto = type !== 'location' && type !== 'rack' && type !== 'product' && type !== 'container'
@@ -77,7 +38,7 @@ export async function readInventory(query: string, mode: QueryMode, warehouseId:
   if (type === 'rack' || auto) {
     try {
       const data = await queryInventoryByRackApi(query, signal)
-      if (!data?.rack || !Array.isArray(data.bindings)) invalid()
+      if (!data?.rack) invalid()
       checkPlace(data, warehouseId)
       return { kind: 'rack', query, data }
     } catch (error) {
@@ -103,6 +64,7 @@ export function describeInventory(result: InventoryLookup) {
     }
     case 'rack': {
       const { rack, summary } = result.data
+      if (rackMayBeLimited(result.data)) return { ok: true, text: `货架 ${rack.code} 返回箱码已达上限，结果可能不完整` }
       return { ok: true, text: `货架 ${rack.code}：已绑 ${summary.bindingCount} 项，在库 ${summary.containerCount} 箱` }
     }
     case 'product':
@@ -112,4 +74,41 @@ export function describeInventory(result: InventoryLookup) {
       return result.data.length ? { ok: true, text: `找到 ${result.data.length} 个库存条码` }
         : { ok: false, text: PDA_INVENTORY_NOT_FOUND }
   }
+}
+
+export interface InventoryPageTurn {
+  page: number
+  productId?: number
+}
+
+export async function readInventoryPage(result: InventoryLookup, turn: InventoryPageTurn, warehouseId: number,
+  signal: AbortSignal): Promise<InventoryLookup> {
+  const { page, productId } = turn
+  const { query } = result
+  const current = result.kind === 'product' ? result.data.find(g => g.productId === productId)?.containerPage
+    : result.kind !== 'barcode' && productId == null ? result.data.containerPage : null
+  if (!current || !Number.isSafeInteger(page) || page < 1 || page === current.page
+      || page > Math.max(1, Math.ceil(current.total / current.pageSize))) invalid()
+  const paging = { page, pageSize: current.pageSize }
+  if (result.kind === 'product' && productId) {
+    const group = await queryInventoryProductPageApi(productId, paging, signal)
+    if (!group || Array.isArray(group) || group.productId !== productId) invalid()
+    checkProducts([group], warehouseId, paging)
+    // 精确查询不会返回搜索截断标记，沿用原关键词的提示，整组替换，不叠加跨请求的数量。
+    const data = result.data.map(g => g.productId === productId ? { ...group, hasMoreProducts: g.hasMoreProducts } : g)
+    return { kind: 'product', query, data }
+  }
+  if (result.kind === 'location') {
+    const data = await queryInventoryByLocationApi(query, signal, paging)
+    if (data?.location?.id !== result.data.location.id) invalid()
+    checkPlace(data, result.data.location.warehouseId, paging)
+    return { kind: 'location', query, data }
+  }
+  if (result.kind === 'rack') {
+    const data = await queryInventoryByRackApi(query, signal, paging)
+    if (data?.rack?.id !== result.data.rack.id) invalid()
+    checkPlace(data, result.data.rack.warehouseId, paging)
+    return { kind: 'rack', query, data }
+  }
+  return invalid()
 }
