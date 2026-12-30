@@ -50,6 +50,25 @@ module.exports = async function reservationProjection({ insert, mark, other, own
     await pool.query('UPDATE stock_reservations SET status=3 WHERE id IN (?,?)', [first, second])
     const empty = await run()
     verify('有效账本清空后可以归零', [empty.status, (await cache()).at(-1)], [200, [invalid, own, 0, 0]])
+    const box = (suffix, qty, status = 1) => insert('inventory_containers', {
+      product_id: invalid, warehouse_id: own, barcode: 'I' + mark + suffix, initial_qty: 4, remaining_qty: qty, status,
+    })
+    const left = await box('L', -1), right = await box('R', 4)
+    await box('P', 0.25, 4)
+    await box('E', 0, 2)
+    for (const [a, b, status, code, reason] of [
+      [-1, 4, 409, 'INVALID_CONTAINER_BALANCE', '单箱负量被其他箱抵消'],
+      [0.25, 2.75, 400, 'QTY_INTEGER_REQUIRED', '两只整箱商品的小数余量相加为整数'],
+    ]) {
+      await pool.query('UPDATE inventory_containers SET remaining_qty=IF(id=?, ?, ?) WHERE id IN (?,?)', [left, a, b, left, right])
+      await pool.query('UPDATE inventory_stock SET quantity=2,reserved=1 WHERE product_id=? AND warehouse_id=?', [invalid, own])
+      const denied = await run()
+      verify('库存同步拒绝' + reason, [denied.status, denied.code], [status, code])
+      verify('异常在库明细不覆盖数量和预占 ' + reason, (await cache()).at(-1), [invalid, own, 2, 1])
+    }
+    await pool.query('UPDATE inventory_containers SET remaining_qty=IF(id=?, 1, 2) WHERE id IN (?,?)', [left, left, right])
+    const corrected = await run()
+    verify('同步只按当前在库箱核对，排除待上架和历史空箱', [corrected.status, (await cache()).at(-1)], [200, [invalid, own, 3, 0]])
   } finally {
     const [added] = await pool.query('SELECT id FROM inventory_stock WHERE product_id IN (?)', [ids])
     for (const row of added) remember('inventory_stock', row.id)

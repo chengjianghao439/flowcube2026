@@ -250,7 +250,11 @@ test('真实引擎拒绝目标为来源自身，拒绝前没有任何库存写�
   const source = { id: 11, barcode: 'B11', product_id: 3, warehouse_id: 8, remaining_qty: 30, status: 1, container_type: 2, initial_qty: 30 }
   const target = { ...source, id: 12, barcode: 'B12', remaining_qty: 0 }
   const conn = { async query(sql, params) {
-    if (sql.includes('SUM(remaining_qty)')) return [[{ total: 30 }]]
+    if (sql.includes('allow_decimal_qty')) {
+      assert.match(sql, /FOR SHARE/)
+      return [[{ id: 3, allow_decimal_qty: 0 }]]
+    }
+    if (sql.includes('SUM(remaining_qty)')) return [[{ total: 30, smallest: 30, fractional: null }]]
     if (sql.includes('SELECT quantity FROM inventory_stock')) return [[{ quantity: 30 }]]
     if (/^SELECT/.test(sql.trim())) {
       if (sql.includes('id IN (?, ?)')) return [params.map(id => (id === 12 ? target : source))]
@@ -258,7 +262,7 @@ test('真实引擎拒绝目标为来源自身，拒绝前没有任何库存写�
     }
     writes.push({ sql, params }); return [{ affectedRows: 1, insertId: 22 }]
   } }
-  const engine = load('engine/containerEngine.js', { '../utils/logger': {}, '../utils/codeGenerator': {}, '../utils/expectedStock': {}, '../utils/qtyPrecision': { assertQtyScale: () => {}, assertQtyPrecision: async () => {} }, './inventoryEngine': { MOVE_TYPE: { CONTAINER_SPLIT: 9 } } })
+  const engine = load('engine/containerEngine.js', { '../utils/logger': {}, '../utils/codeGenerator': {}, '../utils/expectedStock': {}, '../utils/qtyPrecision': require('../backend/src/utils/qtyPrecision'), './inventoryEngine': { MOVE_TYPE: { CONTAINER_SPLIT: 9 } } })
   await assert.rejects(engine.splitContainer(conn, { containerId: 11, targetContainerId: 11, qty: 20 }), e => e.code === 'CONTAINER_SELF_MERGE_FORBIDDEN')
   assert.equal(writes.length, 0)
   const data = await engine.splitContainer(conn, { containerId: 11, targetContainerId: 12, qty: 30 })

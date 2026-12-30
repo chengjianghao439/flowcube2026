@@ -17,7 +17,7 @@ const AppError = require('../utils/AppError')
 const logger   = require('../utils/logger')
 const { generateContainerCode, generateContainerCodes } = require('../utils/codeGenerator')
 const { getExpectedStock, lockExpectedPurchaseOrders } = require('../utils/expectedStock')
-const { assertQtyPrecision, assertQtyScale } = require('../utils/qtyPrecision')  // 商品级数量精度开关（迁移 254）
+const { assertQtyPrecision, assertQtyScale, loadQtyPolicies, assertQtyPrecisionWith } = require('../utils/qtyPrecision')  // 商品级数量精度开关（迁移 254）
 
 /** 与 inventory_containers.status 一致 */
 const CONTAINER_STATUS = {
@@ -483,7 +483,8 @@ async function deductFromTaskLockedContainers(conn, {
  */
 async function syncStockFromContainers(conn, productId, warehouseId, held) {
   if (held) assertStockLock(held, conn, productId, warehouseId)
-  await assertQtyPrecision(conn, [{productId,qty:0,label:'数量策略'}])
+  // 聚合前在本事务共享锁下取得当前策略。单箱和总量共用同一次读，锁一直持有到提交。
+  const policy = (await loadQtyPolicies(conn, [productId])).get(Number(productId))
   // 仅汇总指定商品+仓库维度，禁止全表扫描。
   //
   // 汇总本身必须持锁（FOR UPDATE），并发的 sync 才会在容器行上串行化。
@@ -496,15 +497,24 @@ async function syncStockFromContainers(conn, productId, warehouseId, held) {
   //
   // 改为让 SUM 持锁后，上述两个问题一并消除；配合迁移 131 的 idx_container_hot，
   // 锁范围收敛在「该商品+仓库的在库容器」这一精确区间内，不会波及 EMPTY 历史行。
-  const [[{ total }]] = await conn.query(
-    `SELECT COALESCE(SUM(remaining_qty), 0) AS total
+  const sample = policy?.allowDecimal === false
+    ? 'MAX(CASE WHEN remaining_qty <> TRUNCATE(remaining_qty, 0) THEN remaining_qty END)'
+    : 'NULL'
+  const [[{ total, smallest, fractional }]] = await conn.query(
+    `SELECT COALESCE(SUM(remaining_qty), 0) AS total, MIN(remaining_qty) AS smallest,
+            ${sample} AS fractional
      FROM inventory_containers
      WHERE product_id=? AND warehouse_id=? AND status=1 AND deleted_at IS NULL
      FOR UPDATE`,
     [productId, warehouseId]
   )
   const qty = Number(total)
-  await assertQtyPrecision(conn, [{ productId, qty, label: '同步库存数量' }])
+  if (smallest != null && !(Number(smallest) >= 0)) {
+    throw new AppError('在库条码余量异常，请核对本仓实物明细', 409, 'INVALID_CONTAINER_BALANCE')
+  }
+  // 字段为两位 DECIMAL。任一非整数余量都能阻止仅整数商品的小数箱凑整。
+  if (fractional != null) assertQtyPrecisionWith(policy, fractional, '在库条码余量')
+  assertQtyPrecisionWith(policy, qty, '同步库存数量')
 
   if (held) {
     const [result] = await conn.query(
