@@ -16,6 +16,7 @@ const { appendSaleEvent } = require('./sale.events')
 const { pool } = require('../../config/db')
 const { assertInScope } = require('../../utils/warehouseScope')
 const AppError = require('../../utils/AppError')
+const { assertReservationLedger } = require('./sale.reservation-ledger')
 const { partialReleaseByProduct } = require('../../engine/reservationEngine')
 const { lockStockDimensions } = require('../../engine/containerEngine')
 const { generateDailyCode } = require('../../utils/codeGenerator')
@@ -657,7 +658,9 @@ async function executeAdjustmentWithConn(conn, id, input, helpers, { ownsTransac
   const handlingLink = await handlingGuards.readLink(conn, orderRow, 'sale_order', scopeWarehouseIds)
   commercialStore.assertModel(orderRow, { commercialModel, expectedRevision, expectedEditFingerprint }, { allowEdit: true })
   commercialStore.assertRequestKey(commercialModel || orderRow.commercial_model, requestKey)
-  const [authRows] = await conn.query('SELECT warehouse_id FROM sale_order_items WHERE order_id=?', [id])
+  const [authRows] = await conn.query(
+    'SELECT product_id, warehouse_id, reserved_qty, shipped_qty FROM sale_order_items WHERE order_id=?', [id],
+  )
   for (const r of authRows) assertInScope(scopeWarehouseIds, r.warehouse_id ?? orderRow.warehouse_id, '销售单')
   const action = operationAction('adjust', id, { ...orderRow, commercial_model: commercialModel || orderRow.commercial_model })
   const { operator: _operator, requestKey: _requestKey, scopeWarehouseIds: _scope, approvedByPdaRequest: _approvedFlag, ...intent } = input
@@ -719,6 +722,8 @@ async function executeAdjustmentWithConn(conn, id, input, helpers, { ownsTransac
       'SALE_ADJUSTMENT_APPROVAL_REQUIRED',
     )
   }
+  // 申请至确认之间可能有其他任务完成。已锁定销售单，在重建行或释放预占前重新核对。
+  await assertReservationLedger(conn, orderRow, authRows)
   const hydrated = await hydrateSaleInput(conn, {
     customerId: orderRow.customer_id,
     warehouseId: orderRow.warehouse_id,

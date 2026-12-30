@@ -7,6 +7,7 @@
 
 const { pool } = require('../../config/db')
 const AppError = require('../../utils/AppError')
+const { assertReservationLedger } = require('./sale.reservation-ledger')
 const { assertInScope, scopeFilter } = require('../../utils/warehouseScope')
 const { assertSaleDocumentInScope } = require('../../utils/saleDocumentScope')
 const { lockStatusRow } = require('../../utils/statusTransition')
@@ -343,6 +344,7 @@ async function submitAdjustmentRequest(saleOrderId, input, helpers) {
         [id],
       ))[0]
       : await originalSaleItems(conn, id)
+    await assertReservationLedger(conn, orderRow, oldItemRows)
     const folded = commercial ? commercial.items : normalizeFixedSaleItems(items, oldItemRows)
 
     if (targetTaskId == null) {

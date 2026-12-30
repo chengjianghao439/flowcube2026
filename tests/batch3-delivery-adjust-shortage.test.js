@@ -71,7 +71,7 @@ function adjustmentFixture({
   const creditAmounts = []
   const task = { id: 8, warehouse_id: taskWarehouse, sale_order_id: 77, status: 2 }
   const line = { id: 51, order_id: 77, warehouse_id: lineWarehouse, product_id: 42, product_name: '合成商品', unit: '件',
-    unit_price: 10, quantity: 10, shipped_qty: 6, dispatched_qty: 10, amount: 100 }
+    unit_price: 10, quantity: 10, shipped_qty: 6, reserved_qty: 10, dispatched_qty: 10, amount: 100 }
   order.total_amount += extraLines.reduce((total, row) => total + row.amount, 0)
   const request = { id: 22, sale_order_id: 77, warehouse_task_id: 8, warehouse_id: requestWarehouse, task_warehouse_id: taskWarehouse, status: 1 }
   const events = []
@@ -94,6 +94,10 @@ function adjustmentFixture({
         return [frozen ? [frozen] : []]
       }
       if (sql.includes('FROM sale_order_items')) return [[line, ...extraLines]]
+      if (sql.includes('FROM stock_reservations')) {
+        assert.deepEqual([...params], [order.id])
+        return [[{ product_id: 42, warehouse_id: lineWarehouse, active_qty: 4, minimum_qty: 4 }]]
+      }
       if (sql.includes('FROM warehouse_task_items')) return [taskParts.map(required_qty => ({ product_id: 42, required_qty }))]
       if (sql.includes('FROM sale_order_adjustment_requests WHERE warehouse_task_id')) return [[]]
       if (sql.includes('FROM sale_order_adjustment_requests')) return [[request]]
@@ -111,6 +115,7 @@ function adjustmentFixture({
     '../../config/db': { pool }, '../config/db': { pool }, './runtimeLifecycle': {},
     '../../utils/statusTransition': { lockStatusRow: async (_, { table, id }) => table === 'sale_orders' ? { ...order, id } : task },
     '../../utils/codeGenerator': { generateDailyCode: async () => 'ADR' }, '../../utils/lockOrder': { resetLockOrder() {} },
+    './sale.reservation-ledger': require('../backend/src/modules/sale/sale.reservation-ledger'),
     './sale.events': { appendSaleEvent: async () => {} }, './sale.commercial-store': require('../backend/src/modules/sale/sale.edit-baseline'),
     '../disposal/disposal.handling.target-guards': { readLink: async () => null, assertEditable() {} },
     '../warehouse-tasks/warehouse-task-events.service': { WT_EVENT: {}, record: async () => {} },
@@ -190,8 +195,8 @@ test('首发已冻结的原成交行不接受超量、换价、换源或新增�
 
 test('同品任务行合计作基准，其他仓同品和本仓其他商品保留金额且不混入任务差异', async () => {
   const f = adjustmentFixture({ taskParts: [1, 3], extraLines: [
-    { id: 52, product_id: 42, warehouse_id: 2, quantity: 2, amount: 20 },
-    { id: 53, product_id: 43, warehouse_id: 1, quantity: 7, amount: 70 },
+    { id: 52, product_id: 42, warehouse_id: 2, quantity: 2, amount: 20, reserved_qty: 0, shipped_qty: 0 },
+    { id: 53, product_id: 43, warehouse_id: 1, quantity: 7, amount: 70, reserved_qty: 0, shipped_qty: 0 },
   ] })
   const { diffSnapshot: snapshot } = await f.submit(5)
   assert.deepEqual([snapshot.oldTotal, snapshot.newTotal], [190, 200])
@@ -273,7 +278,7 @@ test('首发后改单按全部原行预算计算用信，未改单仓的金额�
   const second = { ...first, id: 52, warehouseId: 2, quantity: '5.00', amount: '50.00' }
   const frozen = { order_id: 77, basis_origin: 'first_real_ship', gross_basis: '150.00', discount_basis: '3.00',
     net_basis: '147.00', source_snapshot: JSON.stringify({version:2,items:[first,second]}) }
-  const extraLines = [{ id:52, order_id:77, warehouse_id:2, product_id:42, quantity:5, amount:50, shipped_qty:2, unit_price:10 }]
+  const extraLines = [{ id:52, order_id:77, warehouse_id:2, product_id:42, quantity:5, amount:50, reserved_qty:2, shipped_qty:2, unit_price:10 }]
   const f = adjustmentFixture({ frozen, discount:3, extraLines })
   const result = await f.submit(3)
   assert.equal(result.diffSnapshot.newTotal,140)
