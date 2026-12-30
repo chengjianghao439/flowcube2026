@@ -30,9 +30,16 @@ function fixture(quantities) {
       if (sql.startsWith('UPDATE inventory_containers')) {
         if (sql.includes('id IN (?)')) {
           assert.match(sql, /SET remaining_qty=\?, status=\? WHERE id IN \(\?\)/)
-          assert.match(sql, /product_id=\? AND warehouse_id=\? AND locked_by_task_id=\?/)
+          if (sql.includes('locked_by_task_id IS NULL')) {
+            assert.match(sql, /product_id=\? AND warehouse_id=\? AND locked_by_task_id IS NULL/)
+            assert.deepEqual(Array.from(params.slice(3, 5)), [7, 1])
+            assert.equal(params[5].length, params[2].length)
+          } else {
+            assert.match(sql, /product_id=\? AND warehouse_id=\? AND locked_by_task_id=\?/)
+            assert.deepEqual(Array.from(params.slice(3)), [7, 1, 3])
+          }
+          assert.match(sql, /transfer_order_id IS NULL/)
           assert.match(sql, /status=1 AND deleted_at IS NULL AND remaining_qty>0/)
-          assert.deepEqual(Array.from(params.slice(3)), [7, 1, 3])
           assert.ok(params[2].length && params[2].length <= 500)
           for (const id of params[2]) writes.push({ qty: params[0], status: params[1], id })
           return [{ affectedRows: params[2].length }]
@@ -176,8 +183,11 @@ test('任务锁定出库的末批数量必须准确，部分扣减仍保留原�
     const batches = []
     const conn = { async query(sql, params) {
       if (sql.startsWith('UPDATE inventory_containers')) {
-        if (Array.isArray(params[2])) batches.push(params[2].length)
-        else {
+        if (Array.isArray(params[2])) {
+          assert.match(sql, /product_id=\? AND warehouse_id=\? AND locked_by_task_id=\? AND transfer_order_id IS NULL/)
+          assert.deepEqual(Array.from(params.slice(3)), [7, 1, 3])
+          batches.push(params[2].length)
+        } else {
           assert.match(sql, /id=\? AND product_id=\? AND warehouse_id=\? AND locked_by_task_id=\?/)
           assert.deepEqual(Array.from(params), [0.06, 1, 502, 7, 1, 3, 0.08])
           batches.push('partial')
@@ -221,4 +231,38 @@ test('任务出库按锁后的箱号、条码和逐箱数量复核，在写入�
     productId: 7, warehouseId: 1, taskId: 3, qty: 0.1 + 0.2, pickedContainers: new Map([b, a]),
   })
   assert.deepEqual(ok.writes.map(row => row.id), [1,2])
+})
+
+test('先进先出跨批扣减复核整箱和尾箱，任一批少行即失败', async () => {
+  const deduct = module_.exports.deductFromContainers
+  const run = async failAt => {
+    const f = fixture([...Array(501).fill(0.01), 0.08, 0.12])
+    const calls = []
+    const conn = { async query(sql, params) {
+      if (sql.startsWith('UPDATE inventory_containers')) {
+        assert.match(sql, /locked_by_task_id IS NULL AND transfer_order_id IS NULL/)
+        if (Array.isArray(params[2])) {
+          calls.push(params[2].length)
+          assert.match(sql, /\(id, remaining_qty, CAST\(barcode AS BINARY\)\) IN \(\?\)/)
+          assert.deepEqual(Array.from(params.slice(3, 5)), [7, 1])
+          assert.deepEqual(Array.from(params[5], entry => Array.from(entry)), Array.from(params[2], id => [id, 0.01, 'B' + id]))
+        } else {
+          calls.push('partial')
+          assert.match(sql, /remaining_qty=\? AND CAST\(barcode AS BINARY\)=\?/)
+          assert.deepEqual(Array.from(params), [0.06, 1, 502, 7, 1, 0.08, 'B502'])
+        }
+        if (calls.length === failAt) return [{ affectedRows: 0 }]
+      }
+      return f.conn.query(sql, params)
+    } }
+    const rows = await deduct(conn, { productId: 7, warehouseId: 1, qty: 5.03 })
+    assert.deepEqual(calls, [500, 1, 'partial'])
+    assert.equal(rows.length, 502)
+    assert.equal(rows.at(-1).remainingAfter, 0.06)
+    assert.equal(f.writes.length, 502)
+  }
+  await run(null)
+  for (const n of [1, 2, 3]) {
+    await assert.rejects(run(n), { statusCode: 409, code: 'INVENTORY_MOVEMENT_MISMATCH' })
+  }
 })
