@@ -86,6 +86,10 @@ test('明细表只纵向溢出时不显示列导航，横向溢出时按当前�
   expect(page.queryByRole('button')).toBeNull()
   width = 800
   act(() => measure())
+  const hint = page.getByText(/可横向滚动/)
+  expect(hint.classList.contains('sr-only')).toBe(true)
+  expect(region.getAttribute('aria-describedby')).toBe(hint.id)
+  expect(hint.textContent).toContain('左右方向键')
   const first = page.getByRole('button', { name: '查看首列' }) as HTMLButtonElement
   const last = page.getByRole('button', { name: '查看末列' }) as HTMLButtonElement
   expect([first.disabled, last.disabled]).toEqual([true, false])
