@@ -26,7 +26,7 @@
     "electron": "44.12.2",
     "electron-builder": "26.15.3",
     "http-proxy-agent": "7.0.2",
-    "https-proxy-agent": "7.0.6",
+    "https-proxy-agent": "9.1.1",
     "undici": "7.30.5",
     "temp": "file:build-support/installer-temp"
   },
