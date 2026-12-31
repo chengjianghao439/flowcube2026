@@ -19,7 +19,15 @@ export function petAlertKey(alert: OrderHabitAlert): string {
   return `${alert.code}:${alert.productId ?? ''}:${alert.lineIndex ?? ''}:${alert.noteId ?? ''}:${alert.detail}`
 }
 
+export interface OrderInspection {
+  status: 'checking' | 'checked' | 'failed' | 'limited'
+  warehouseId: number | null
+  lines: { line: number; productId: number; productName: string; quantity: number | null; unit: string; warehouseId?: number }[]
+  retry: () => void
+}
+
 interface XiaomanPetState {
+  inspection: OrderInspection | null
   activeSourceKey: string | null
   orderType: 'sale' | 'purchase' | null
   partyId: number | null
@@ -35,6 +43,7 @@ interface XiaomanPetState {
     orderType: 'sale' | 'purchase'
     partyId: number | null
     alerts: OrderHabitAlert[]
+    inspection?: OrderInspection
   }) => void
   clearSourceAlerts: (sourceKey: string) => void
   resetPartyState: (sourceKey: string) => void
@@ -52,6 +61,7 @@ interface XiaomanPetState {
 
 export const useXiaomanPetStore = create<XiaomanPetState>((set, get) => ({
   activeSourceKey: null,
+  inspection: null,
   orderType: null,
   partyId: null,
   alerts: [],
@@ -62,9 +72,9 @@ export const useXiaomanPetStore = create<XiaomanPetState>((set, get) => ({
   pendingSessionId: null,
   pendingTaskId: null,
 
-  setSourceAlerts: ({ sourceKey, orderType, partyId, alerts }) => {
+  setSourceAlerts: ({ sourceKey, orderType, partyId, alerts, inspection }) => {
     // 巡检可能在员工输入时返回。只更新当前单据的提醒，由用户主动展开聊天。
-    set({ activeSourceKey: sourceKey, orderType, partyId, alerts })
+    set({ activeSourceKey: sourceKey, orderType, partyId, alerts, inspection: inspection ?? null })
   },
 
   clearSourceAlerts: (sourceKey) => {
@@ -72,6 +82,7 @@ export const useXiaomanPetStore = create<XiaomanPetState>((set, get) => ({
     if (state.activeSourceKey !== sourceKey) return
     set({
       activeSourceKey: null,
+      inspection: null,
       orderType: null,
       partyId: null,
       alerts: [],

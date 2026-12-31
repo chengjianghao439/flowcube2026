@@ -10,6 +10,7 @@ export function createFinanceWriteTools() {
   return [
     {
       name: 'expense.create_draft',
+      effect: { verb: '新建', object: '费用报销单草稿' },
       label: '新建费用报销单草稿',
       domain: 'finance',
       tier: 'extended',

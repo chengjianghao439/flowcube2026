@@ -483,7 +483,9 @@ test('停止生成（AbortError）时保留已流出的半截正文并重置会�
   const store = createMemorySessionStore();
   const ctrl = new AbortController();
 
-  const llmCall = async ({ onTextDelta, signal }) => {
+  const llmCall = async ({ messages, onTextDelta, signal }) => {
+    if (messages.at(-1).role === 'user') return {content:'',toolCalls:[{id:'checked',function:{name:'inventory__inspect',arguments:'{"action":"product_stock","productId":56}'}}]};
+    assert.equal(JSON.parse(messages.at(-1).content).data.onHand, 150);
     onTextDelta('已核查华东主仓现存 150 个');
     ctrl.abort();
     const err = new Error('aborted');
@@ -501,7 +503,7 @@ test('停止生成（AbortError）时保留已流出的半截正文并重置会�
       pathname: `/sessions/${created.session.id}/turns`,
       body: { message: '查库存并写详细报告' },
       actor: SUPER_ACTOR,
-      client: { get: async () => ({ memoryItems: [], experienceItems: [] }) },
+      client: { get: async () => ({}), stockFacts: async () => ({ productId:56,warehouseIds:[1],onHand:150 }) },
       signal: ctrl.signal,
     }),
     err => err.name === 'AbortError',

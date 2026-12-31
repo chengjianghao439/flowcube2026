@@ -5,6 +5,7 @@ export function createWarehouseWriteTools() {
   return [
     {
       name: 'transfer.create_draft',
+      effect: { verb: '新建', object: '仓库调拨单草稿' },
       label: '新建仓库调拨单草稿',
       domain: 'warehouse',
       tier: 'extended',
@@ -33,7 +34,7 @@ export function createWarehouseWriteTools() {
         },
         required: ['fromWarehouseId', 'toWarehouseId', 'items'],
       },
-      async preflight(client, args) {
+      async preflight(client, args, _actor, { verifyQuantity } = {}) {
         if (Number(args.fromWarehouseId) === Number(args.toWarehouseId)) {
           throw Object.assign(new Error('调出仓库与调入仓库不能相同'), { status: 400 });
         }
@@ -47,6 +48,7 @@ export function createWarehouseWriteTools() {
         for (const i of args.items || []) {
           const p = await loadOrderProduct(client, i.productId);
           assertCleanResult(validateQty(i.quantity, { allowDecimal: p.allowDecimalQty, label: `商品#${i.productId} 调拨量` }));
+          verifyQuantity?.(p, i.quantity);
           rows.push({
             productId: Number(i.productId),
             productCode: p?.code || `P${i.productId}`,
@@ -103,6 +105,7 @@ export function createWarehouseWriteTools() {
 
     {
       name: 'stockcheck.create_draft',
+      effect: { verb: '下发', object: '盘点任务' },
       label: '下发盘点任务到 PDA',
       domain: 'warehouse',
       tier: 'extended',

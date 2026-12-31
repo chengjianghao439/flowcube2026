@@ -1,7 +1,7 @@
 {
-  "version": "0.20.1",
-  "versionCode": 182,
+  "version": "0.21.0",
+  "versionCode": 183,
   "filename": "app-release.apk",
-  "releaseNote": "改善扫码识别、分拣格释放和调拨差异处理，修复采购历史价换算及 Windows 开始菜单重复入口。",
-  "publishedAt": "2026-12-29T09:57:36.940Z"
+  "releaseNote": "小满支持跨业务协作查询，桌面端与 PDA 同步优化弹窗、表格和小屏操作。",
+  "publishedAt": "2026-12-30T21:07:39.028Z"
 }

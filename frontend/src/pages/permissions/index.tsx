@@ -20,7 +20,10 @@ import {
   type Role,
 } from '@/hooks/usePermissions'
 import { PERMISSIONS, PERMISSION_GROUPS } from '@/lib/permission-codes'
-import { resolveXiaomanCapabilities } from '@/lib/xiaomanPermissions'
+import { useQuery } from '@tanstack/react-query'
+import { payloadClient } from '@/api/client'
+import { coverage, permissionHint } from '@/components/agent/capabilities'
+import type { AgentCapabilitiesResponse } from '@/components/agent/types'
 import { allowsWarehouseDuty, REVIEWER_ROLE } from '@/lib/warehouseDuties'
 import { visibleRoles } from '@/lib/visibleRoles'
 
@@ -250,10 +253,22 @@ export default function PermissionsPage() {
       setSelectedRole(roleList[0].id)
     }
   }, [roleList, selectedRole])
-  const xiaomanPreview = useMemo(
-    () => resolveXiaomanCapabilities(perms, { isSuperAdmin: currentRole?.code === 'admin' }),
-    [perms, currentRole?.code],
-  )
+  const permissions = [...perms].sort()
+  const isSuper = currentRole?.code === 'admin'
+  const preview = useQuery({
+    queryKey: ['role-assistant-preview', isSuper, permissions],
+    enabled: !!ready,
+    queryFn: ({ signal }) => payloadClient.post<AgentCapabilitiesResponse>('/roles/assistant-preview', { permissions, isSuper }, { signal }),
+    staleTime: 30_000,
+    retry: false,
+  })
+  const xiaomanPreview = {
+    entryEnabled: isSuper || perms.has(PERMISSIONS.ASSISTANT_USE),
+    items: (preview.data?.items || []).map(item => ({
+      id: item.name, label: item.label + (coverage(item).startsWith('部分') ? ' · ' + coverage(item) : ''),
+      enabled: item.allowed, description: permissionHint(item),
+    })),
+  }
   const enabledXiaomanCount = xiaomanPreview.items.filter(item => item.enabled).length
 
   return (
@@ -394,20 +409,21 @@ export default function PermissionsPage() {
                     <h3 className="text-sm font-semibold text-foreground">小满能力联动预览</h3>
                     <SoftStatusLabel
                       tone={xiaomanPreview.entryEnabled ? 'success' : 'draft'}
-                      label={xiaomanPreview.entryEnabled ? `已开通 ${enabledXiaomanCount}/${xiaomanPreview.items.length} 项能力` : '未开通「使用小满」总开关'}
+                      label={preview.isError ? '预览加载失败' : !preview.data ? '正在核对动作权限' : xiaomanPreview.entryEnabled ? `已开通 ${enabledXiaomanCount}/${xiaomanPreview.items.length} 项能力` : '未开通「使用小满」总开关'}
                     />
                   </div>
                   <span className="text-xs text-primary group-open:hidden">查看详情</span>
                   <span className="hidden text-xs text-primary group-open:inline">收起</span>
                 </summary>
                 <p className="my-2 text-xs text-foreground/80">
-                    小满自动跟随本页业务权限与账号仓库范围生效，无需单独维护第二套权限
+                    小满按本页权限与账号仓库范围生效。{preview.data && (preview.data.purchasePrice ? '进价仅限明确询问指定商品或主动查看采购卡。' : '当前无进价查看权。')}
+                    {preview.isError && <button type="button" onClick={() => void preview.refetch()}>重新核对</button>}
                 </p>
                 <div className="flex flex-wrap gap-1.5">
                   {xiaomanPreview.items.map(item => (
                     <span
                       key={item.id}
-                      title={item.enabled ? item.description : `需勾选：${item.missingLabels.join('、')}`}
+                      title={item.description}
                       className={`inline-flex items-center gap-1 rounded-label border px-2.5 py-1 text-xs transition-colors ${
                         item.enabled
                           ? 'border-success/30 bg-success/10 font-medium text-success-ink'

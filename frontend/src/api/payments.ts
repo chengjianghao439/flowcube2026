@@ -190,6 +190,8 @@ interface StatementItem {
 
 /** 待建对账单的原始账款；与已建对账单明细的 recordId 分开。 */
 interface StatementCandidate {
+  partyId?: number | null
+  partyName?: string
   id: number
   orderNo: string
   totalAmount: number
@@ -204,14 +206,14 @@ export const getStatementsApi = (p: object) =>
   client.get<{ list: ReconciliationStatement[]; pagination: unknown }>('/payments/statements', { params: p })
 
 /** 某往来方在期间内、尚未进过任何对账单的月结账款 */
-export const getStatementCandidatesApi = (p: { type:number; partyName:string; startDate?:string; endDate?:string }) =>
+export const getStatementCandidatesApi = (p: { type:number; partyId?:number; partyName:string; startDate?:string; endDate?:string }) =>
   client.get<StatementCandidate[]>('/payments/statements/candidates', { params: p })
 
 export const getStatementDetailApi = (id: number) =>
   client.get<ReconciliationStatement & { items: StatementItem[] }>(`/payments/statements/${id}`)
 
 export const createStatementApi = (d: {
-  type: 1 | 2; partyName: string; periodStart?: string; periodEnd?: string
+  type: 1 | 2; partyId?: number; partyName: string; periodStart?: string; periodEnd?: string
   recordIds: number[]; remark?: string
 }) => client.post<{ id:number; statementNo:string }>('/payments/statements', d)
 

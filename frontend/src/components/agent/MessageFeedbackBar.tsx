@@ -43,7 +43,7 @@ export default function MessageFeedbackBar({
   }
   const [issueType, setIssueType] = useState<AssistantFeedbackIssueType>('wrong_intent')
   const [note, setNote] = useState('')
-  const [createPersonal, setCreatePersonal] = useState(true)
+  const [createPersonal, setCreatePersonal] = useState(false)
   const [busy, setBusy] = useState(false)
 
   async function handleUp() {

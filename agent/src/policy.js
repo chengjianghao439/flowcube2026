@@ -162,6 +162,8 @@ export async function createR2Proposal({
   messageId = null,
   toolCallId = null,
   previousInBatch = [],
+  verifyQuantity,
+  revisionTarget = null,
   tool,
   args,
 }) {
@@ -186,9 +188,18 @@ export async function createR2Proposal({
   let preflightData;
   try {
     tool.validateProposalArgs?.(args || {});
-    preflightData = await tool.preflight(client, args || {}, actor);
+    preflightData = await tool.preflight(client, args || {}, actor, { verifyQuantity });
     assertActorWarehouseSnapshot(actor, preflightData.warehouseIdsSnapshot);
     const history = await store.listSessionProposals(sessionId, actor.id);
+    if (revisionTarget) {
+      const original = history.find(p => p.id === revisionTarget.id);
+      if (!original || original.status !== 'pending_confirm' || original.toolName !== tool.name
+        || original.revision !== revisionTarget.revision || previousInBatch.length
+        || history.some(p => p.status === 'pending_confirm' && p.preview?.replacementFor?.id === original.id)) {
+        throw failure(409, 'PREVIEW_REVISION_CONFLICT', '每次只能修改同一张有效预览，请先处理已生成的修改版。');
+      }
+      preflightData.preview = { ...preflightData.preview, replacementFor: revisionTarget };
+    }
     assertNoPendingMatch(history, tool.name, preflightData.preflightHash, args);
     checkNotCancelled(client.signal);
   } catch (err) {
@@ -321,6 +332,13 @@ export async function approveProposal({ store, client, actor, proposalId, revisi
     return recoverProposal({ store, client, actor, proposalId, registry });
   }
   tool = precheck.tool;
+  const target = precheck.proposal.preview?.replacementFor;
+  if (target) {
+    const original = await store.getProposal(target.id, actor.id);
+    if (original?.sessionId !== precheck.proposal.sessionId || original?.status !== 'rejected' || original.revision !== target.revision) {
+      throw failure(409, 'ORIGINAL_NOT_REPLACED', '请先比对并取消指定版本的原卡。如原卡已变更或执行，请取消修改版并重新核对。');
+    }
+  }
 
   // 第二阶段（无 DB 锁）：执行预检与最新仓域校验，彻底避免持连接池发起回环 HTTP 导致连接池自锁
   const fresh = await tool.preflight(client, precheck.proposal.args, actor);
@@ -351,6 +369,7 @@ export async function approveProposal({ store, client, actor, proposalId, revisi
         revision: nextRev,
         preview: previewWithRepeatWarning({
           ...fresh.preview,
+          ...(target ? { replacementFor: target } : {}),
           alerts: [
             ...(fresh.preview.alerts || []),
             previewRefreshAlert(proposal, fresh, isExpired),
@@ -549,11 +568,12 @@ export async function recoverProposal({ store, client, actor, proposalId, regist
   return outcome;
 }
 
-export async function rejectProposal({ store, actor, proposalId, reason = '' }) {
+export async function rejectProposal({ store, actor, proposalId, revision, reason = '' }) {
   let newlyRejected = null;
   const safeReason = reason ? redactSensitiveText(String(reason)).slice(0, 300) : '';
   const result = await store.withProposalLock(proposalId, actor.id, async (proposal, update) => {
     if (proposal.status === 'rejected') return proposal;
+    if (revision != null && revision !== proposal.revision) throw failure(409, 'PREVIEW_REVISION_CONFLICT', '预览已变更，请重新核对。');
     if (proposal.status !== 'pending_confirm') {
       throw failure(409, 'PROPOSAL_CANNOT_REJECT', '只能取消尚未提交的待确认操作');
     }

@@ -5,7 +5,8 @@ export function needsIssuePreview(card: AgentProposal) {
 }
 
 export function canBatchApprove(card: AgentProposal) {
-  return card.status === 'pending_confirm' && !card.redacted && !needsIssuePreview(card)
+  return card.status === 'pending_confirm' && !card.redacted && !card.preview?.replacementFor
+    && !['sale.reserve', 'stockcheck.create_draft'].includes(card.toolName)
 }
 
 export function batchApprovalLabel(cards: AgentProposal[]) {

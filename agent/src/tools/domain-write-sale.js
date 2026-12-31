@@ -1,7 +1,7 @@
 import { validateQty, amountCents, formatYuan, computePreflightHash } from '../guards.js';
 import { evaluateToolActionAuthorization } from './action-permissions.js';
 import { qs } from './core-read.js';
-import { collectWarehouseIds, assertCleanResult, documentVerification, loadOrderProduct } from './domain-write-shared.js';
+import { collectWarehouseIds, assertCleanResult, documentVerification, loadOrderProduct, orderReader, inspectionAlerts, unavailableInspection } from './domain-write-shared.js';
 
 // 销售服务按编号从有效档案回填名称。预览与确认时均重新读取完整列表，不能在关键词搜索的某一页判定唯一。
 async function resolveSaleCarrier(client, { carrierId, carrierName }, actor) {
@@ -51,6 +51,7 @@ export function createSaleWriteTools() {
   return [
     {
       name: 'sale.create_draft',
+      effect: { verb: '新建', object: '销售订单草稿' },
       label: '新建销售订单草稿',
       domain: 'sale',
       tier: 'extended',
@@ -86,7 +87,7 @@ export function createSaleWriteTools() {
         },
         required: ['customerId', 'items'],
       },
-      async preflight(client, args, actor) {
+      async preflight(client, args, actor, { verifyQuantity } = {}) {
         if (!Array.isArray(args?.items) || !args.items.length || args.items.length > 30) {
           throw Object.assign(new Error('销售草稿必须包含 1 至 30 行商品明细'), { status: 400, code: 'INVALID_ITEMS' });
         }
@@ -96,19 +97,26 @@ export function createSaleWriteTools() {
         const warehouses = Array.isArray(warehousesRes) ? warehousesRes : (warehousesRes?.list ?? []);
         const whMap = new Map(warehouses.map(w => [Number(w.id), w.name]));
 
+        const only = warehouses.length === 1 && Number(warehousesRes?.pagination?.total ?? warehousesRes?.total ?? 1) === 1;
+        const chosen = args.warehouseId ?? (args.items.every(row => row.warehouseId)
+          ? args.items[0].warehouseId : only ? warehouses[0].id : null);
+        if (!chosen) throw Object.assign(new Error('请先指定发货仓库，或逐行选定发货仓。'), { status: 400, code: 'WAREHOUSE_REQUIRED' });
+        const defaultWhId = Number(chosen);
+        const reader = orderReader(client);
         const resolvedLines = [];
         let totalCents = 0;
         const warehouseIds = [];
         for (const item of args.items) {
-          const prod = await loadOrderProduct(client, item.productId);
+          const prod = await loadOrderProduct(reader, item.productId);
           assertCleanResult(validateQty(item.qty, { allowDecimal: prod.allowDecimalQty, label: `${prod.name || item.productId} 数量` }));
+          verifyQuantity?.(prod, item.qty);
           let unitPrice = item.unitPrice;
           let priceSource = '指定单价';
           if (unitPrice == null) {
             const standardPrice = (prod?.salePrice ?? prod?.sale_price ?? prod?.salePriceA ?? prod?.sale_price_a);
             let quoted;
             try {
-              quoted = await client.get(`/api/price-lists/customer-price?${qs({ customerId: args.customerId, productId: item.productId })}`);
+              quoted = await reader.get(`/api/price-lists/customer-price?${qs({ customerId: args.customerId, productId: item.productId })}`);
             } catch (priceErr) {
               const prodLabel = prod?.name || `商品#${item.productId}`;
               const isAuthErr = priceErr?.status === 403 || priceErr?.status === 401 || priceErr?.kind === 'auth';
@@ -144,7 +152,7 @@ export function createSaleWriteTools() {
           }
           const lineCents = amountCents(unitPrice, item.qty);
           totalCents += lineCents;
-          const lineWh = item.warehouseId ?? args.warehouseId ?? null;
+          const lineWh = item.warehouseId ?? defaultWhId;
           if (lineWh) warehouseIds.push(Number(lineWh));
           resolvedLines.push({
             productId: Number(item.productId),
@@ -166,18 +174,14 @@ export function createSaleWriteTools() {
         const habitRes = await client.post('/api/assistant/order-check', {
           orderType: 'sale',
           partyId: Number(args.customerId),
-          warehouseId: args.warehouseId ? Number(args.warehouseId) : undefined,
+          warehouseId: defaultWhId,
           carrier: carrier?.name,
           items: resolvedLines.map(l => ({
-            productId: l.productId, qty: l.qty, unitPrice: l.unitPrice,
+            productId: l.productId, qty: l.qty, unitPrice: l.unitPrice, warehouseId: l.warehouseId,
             kind: 'ordinary', unit: l.unit, entryUnit: l.unit, conversionRate: 1,
           })),
-        }).catch(() => ({ alerts: [] }));
+        }).catch(unavailableInspection);
 
-        const defaultWhId = args.warehouseId ? Number(args.warehouseId) : (resolvedLines[0]?.warehouseId ?? Number(warehouses[0]?.id || 0));
-        if (!defaultWhId) {
-          throw Object.assign(new Error('销售草稿必须指定发货仓库 warehouseId'), { status: 400, code: 'WAREHOUSE_REQUIRED' });
-        }
         const defaultWhName = whMap.get(defaultWhId) || `仓库#${defaultWhId}`;
 
         const payload = {
@@ -208,6 +212,7 @@ export function createSaleWriteTools() {
           summaryFields: [
             { label: '客户', value: customer?.name || `#${args.customerId}` },
             { label: '发货仓库', value: warehouseSummary },
+            ...(!args.warehouseId ? [{label:'仓库来源',value:args.items.every(row => row.warehouseId) ? '明细指定' : '唯一可选仓库'}] : []),
             ...(carrier ? [{ label: '承运商', value: `${payload.carrier}（档案编号 ${payload.carrierId}）` }] : []),
             ...(payload.remark ? [{ label: '备注', value: payload.remark }] : []),
             { label: '商品行数', value: `${resolvedLines.length} 行` },
@@ -231,7 +236,7 @@ export function createSaleWriteTools() {
               warehouseId: payload.items[index].warehouseId, warehouseName: payload.items[index].warehouseName,
             })),
           },
-          alerts: (habitRes?.alerts || []).map(a => ({
+          alerts: inspectionAlerts(habitRes).map(a => ({
             severity: a.severity === 'warning' ? 'warning' : 'info',
             title: a.title || a.code || '习惯提醒',
             detail: a.message || a.detail || '',
@@ -285,6 +290,7 @@ export function createSaleWriteTools() {
 
     {
       name: 'sale.reserve',
+      effect: { verb: '预占', object: '销售订单库存' },
       label: '销售订单占库（预占可承诺库存）',
       domain: 'sale',
       tier: 'extended',
