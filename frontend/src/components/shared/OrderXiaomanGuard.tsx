@@ -115,6 +115,7 @@ export function OrderXiaomanGuard({
           if (!controller.signal.aborted) setSourceAlerts({ ...source, alerts: [], inspection: { ...details, status: 'failed' } })
         })
     }, 450)
+    // payloadKey 已包含完整请求及仓库。直接依赖 requestPayload 的引用，会在父表单重建同值明细时反复取消巡检并重置防抖。
     return () => {
       window.clearTimeout(timer)
       controller.abort()

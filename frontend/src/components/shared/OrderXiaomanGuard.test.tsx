@@ -28,6 +28,10 @@ test.each(['sale', 'purchase'] as const)('%s 数字相同只改单位也重新�
   try {
     await render(item)
     expect(api.mock.calls[0][0].items[0]).toMatchObject(item)
+    // 父表单可用全新的对象重新渲染相同内容。进行中的巡检应保持有效。
+    await render({ ...item })
+    expect(api).toHaveBeenCalledTimes(1)
+    expect(api.mock.calls[0][1]?.aborted).toBe(false)
     const box = { ...item, entryUnit: '箱', conversionRate: 12 }
     await render(box)
     expect(api.mock.calls[0][1]?.aborted).toBe(true)
