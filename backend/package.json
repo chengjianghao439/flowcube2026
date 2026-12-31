@@ -32,7 +32,7 @@
     "mysql2": "^3.26.6",
     "pdf-parse": "^2.4.5",
     "proxy-addr": "^2.0.8",
-    "saxes": "5.0.1",
+    "saxes": "6.0.0",
     "zod": "^4.6.7"
   },
   "devDependencies": {
