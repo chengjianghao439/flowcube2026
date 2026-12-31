@@ -66,7 +66,7 @@ test('报表请求中或查询不可用时禁止再次刷新', () => {
   }
 })
 
-test('明细表只纵向溢出时不显示列导航，横向溢出时按当前边缘禁用按钮', async () => {
+test('明细表横向溢出时不显示导航栏，保留读屏说明、键盘横移和边缘状态', () => {
   let measure: () => void
   vi.stubGlobal('ResizeObserver', class {
     constructor(callback: () => void) { measure = callback }
@@ -84,23 +84,32 @@ test('明细表只纵向溢出时不显示列导航，横向溢出时按当前�
   act(() => measure())
   expect(region.tabIndex).toBe(0)
   expect(page.queryByRole('button')).toBeNull()
+  expect(region.hasAttribute('aria-describedby')).toBe(false)
   width = 800
   act(() => measure())
+  expect(page.queryByRole('button')).toBeNull()
+  expect(region.parentElement!.querySelector(':scope > :not(.sr-only)')).toBe(region)
   const hint = page.getByText(/可横向滚动/)
   expect(hint.classList.contains('sr-only')).toBe(true)
   expect(region.getAttribute('aria-describedby')).toBe(hint.id)
   expect(hint.textContent).toContain('左右方向键')
-  const first = page.getByRole('button', { name: '查看首列' }) as HTMLButtonElement
-  const last = page.getByRole('button', { name: '查看末列' }) as HTMLButtonElement
-  expect([first.disabled, last.disabled]).toEqual([true, false])
-  act(() => last.click())
+  const checkEdges = (left: boolean, right: boolean) => {
+    region.dispatchEvent(new Event('scroll'))
+    expect(region.hasAttribute('data-scroll-left')).toBe(left)
+    expect(region.hasAttribute('data-scroll-right')).toBe(right)
+  }
+  checkEdges(false, true)
+  region.dispatchEvent(new KeyboardEvent('keydown', { key: 'End' }))
   expect(region.scrollLeft).toBe(300)
-  expect([first.disabled, last.disabled]).toEqual([false, true])
-  await act(async () => { region.scrollLeft = 120; region.dispatchEvent(new Event('scroll')) })
-  expect([first.disabled, last.disabled]).toEqual([false, false])
-  act(() => first.click())
+  checkEdges(true, false)
+  region.scrollLeft = 120
+  checkEdges(true, true)
+  region.dispatchEvent(new KeyboardEvent('keydown', { key: 'Home' }))
   expect(region.scrollLeft).toBe(0)
+  checkEdges(false, true)
   width = 500
   act(() => measure())
   expect(page.queryByRole('button')).toBeNull()
+  expect(region.hasAttribute('aria-describedby')).toBe(false)
+  checkEdges(false, false)
 })

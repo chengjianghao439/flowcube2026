@@ -431,7 +431,7 @@ test('操作列拖到最右前支持键盘调整，最右列无外侧拖柄且�
   expect(onRowDoubleClick).not.toHaveBeenCalled()
 })
 
-test('宽表一键查看首末列，键盘不截获输入框或修改键', () => {
+test('宽表上方没有导航栏，Home 和 End 可横移且不截获输入框或修改键', () => {
   vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(380)
   vi.spyOn(HTMLElement.prototype, 'scrollWidth', 'get').mockReturnValue(910)
   render()
@@ -441,19 +441,19 @@ test('宽表一键查看首末列，键盘不截获输入框或修改键', () =>
     target.dispatchEvent(event)
     return event.defaultPrevented
   }
-  const last = host.querySelector<HTMLButtonElement>('[aria-label="查看末列"]')
-  expect(last).toBeTruthy()
-  act(() => last!.click())
-  expect(scroll.scrollLeft).toBe(530)
+  expect(host.querySelector('[aria-label="查看首列"], [aria-label="查看末列"]')).toBeNull()
+  expect(scroll.parentElement!.querySelector(':scope > :not(.sr-only)')).toBe(scroll)
+  expect(scroll.classList.contains('overflow-x-auto')).toBe(true)
   const input = document.createElement('input')
   scroll.append(input)
+  expect(key(input, 'End')).toBe(false)
+  expect(key(scroll, 'End', true)).toBe(false)
+  expect(scroll.scrollLeft).toBe(0)
+  expect(key(scroll, 'End')).toBe(true)
+  expect(scroll.scrollLeft).toBe(530)
   expect(key(input, 'Home')).toBe(false)
   expect(key(scroll, 'Home', true)).toBe(false)
   expect(scroll.scrollLeft).toBe(530)
   expect(key(scroll, 'Home')).toBe(true)
-  expect(scroll.scrollLeft).toBe(0)
-  expect(key(scroll, 'End')).toBe(true)
-  expect(scroll.scrollLeft).toBe(530)
-  act(() => host.querySelector<HTMLButtonElement>('[aria-label="查看首列"]')!.click())
   expect(scroll.scrollLeft).toBe(0)
 })

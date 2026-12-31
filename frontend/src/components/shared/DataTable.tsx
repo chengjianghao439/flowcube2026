@@ -1,10 +1,10 @@
-import { TableColumnControls } from './TableColumnControls'
 import { useCallback, useEffect, useId, useMemo, type ReactNode } from 'react'
 import { useTableColumns, isAction } from './useTableColumns'
 import { VirtualTableBody, VIRTUAL_LIST_THRESHOLD } from './VirtualTableBody'
 import { Inbox } from 'lucide-react'
 import { TableTextPreview } from './TableTextPreview'
 import { TableColumnHeader } from './TableColumnHeader'
+import { TableScrollDescription } from './TableScrollDescription'
 import { useSectionActive } from '@/components/layout/SectionVisibilityContext'
 import type { TableColumn } from '@/types'
 import { useTableScroll } from './useTableScroll'
@@ -226,7 +226,7 @@ export default function DataTable<T extends object>({
       {isFetching && !loading && (
         <div className="pointer-events-none absolute inset-x-0 top-0 z-20 h-0.5 bg-primary/80 motion-safe:animate-pulse" aria-hidden="true" />
       )}
-      {scrollable && <TableColumnControls scrollRef={scrollRef} hintId={scrollHintId} />}
+      {scrollable && <TableScrollDescription id={scrollHintId} />}
       <div ref={scrollRef} className="overflow-x-auto focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring" data-table-scroll
         style={{ containerType: 'inline-size' }}
         role={scrollName ? 'region' : undefined} aria-label={scrollName}
