@@ -22,6 +22,7 @@ import {
   buildDefaultLayout, buildAllLayout, mergeLayout, addWidget, inWidgetLibrary, type WidgetCategory,
 } from '@/components/dashboard/registry'
 import type { DashboardLayout, DashboardWidgetLayout } from '@/types/dashboard'
+import { useDashboardGrid } from './useDashboardGrid'
 import '@/components/dashboard/dashboard.css'
 import '@/components/dashboard/dashboard-surface.css'
 
@@ -40,18 +41,10 @@ const WIDTH_LABEL: Record<number, string> = {
   4: '整行',
 }
 
-// 列表按内容决定高度并设置滚动上限；图表保持有界尺寸。
-function widgetHeight(id: string, editing = false) {
-  const definition = WIDGET_MAP[id]
-  if (definition.category === 'list') return undefined
-  const height = definition.size === 'lg' ? 380 : definition.category === 'kpi' ? 160 : 260
-  return height + (editing ? 36 : 0)
-}
-
 function ReadOnlyWidget({ widget, className }: { widget: DashboardWidgetLayout; className: string }) {
   const Body = WIDGET_MAP[widget.id].Component
   return (
-    <div data-widget-id={widget.id} data-widget-width={widget.w} data-widget-sizing={WIDGET_MAP[widget.id].category === 'list' ? 'content' : undefined} style={{ height: widgetHeight(widget.id) }} className={cn('dashboard-item min-w-0', className)}>
+    <div data-widget-id={widget.id} data-widget-width={widget.w} data-widget-sizing="content" className={cn('dashboard-item min-w-0', className)}>
       <Suspense fallback={<div className="flex h-full items-center justify-center text-xs text-muted-foreground">加载中…</div>}>
         <Body />
       </Suspense>
@@ -87,19 +80,8 @@ export default function DashboardPage() {
   const dragId = useRef<string | null>(null)
   const [dragging, setDragging] = useState<string | null>(null)
   const [dragOverId, setDragOverId] = useState<string | null>(null)
-  const editorGrid = useRef<HTMLDivElement>(null)
   const movedFocus = useRef<{ id: string; direction: 'up' | 'down' } | null>(null)
   const [moveAnnouncement, setMoveAnnouncement] = useState('')
-  useLayoutEffect(() => {
-    const moved = movedFocus.current
-    if (!moved) return
-    movedFocus.current = null
-    const widget = Array.from(editorGrid.current?.querySelectorAll<HTMLElement>('[data-widget-id]') ?? [])
-      .find(element => element.dataset.widgetId === moved.id)
-    const buttons = Array.from(widget?.querySelectorAll<HTMLButtonElement>('[data-widget-move]:not(:disabled)') ?? [])
-    const target = buttons.find(button => button.dataset.widgetMove === moved.direction) ?? buttons[0]
-    target?.focus()
-  }, [draft])
 
   // 有权限访问某小组件？无 permission 字段=所有登录用户可见。
   const allowed = useMemo(() => {
@@ -126,6 +108,22 @@ export default function DashboardPage() {
 
   // 渲染的可见小组件：显示 + 有权限
   const visible = layout.widgets.filter(w => WIDGET_MAP[w.id] && w.visible && allowed[w.id])
+  const showSkeleton = isLoading && layoutMode === 'view'
+  const showLoadError = error && !saved && !editing
+  const gridRef = useDashboardGrid(
+    showSkeleton || showLoadError ? '' : layoutMode + ':' + visible.map(w => w.id).join(',')
+  )
+  useLayoutEffect(() => {
+    const moved = movedFocus.current
+    if (!moved) return
+    movedFocus.current = null
+    const widget = Array.from(gridRef.current?.querySelectorAll<HTMLElement>('[data-widget-id]') ?? [])
+      .find(element => element.dataset.widgetId === moved.id)
+    const buttons = Array.from(widget?.querySelectorAll<HTMLButtonElement>('[data-widget-move]:not(:disabled)') ?? [])
+    const target = buttons.find(button => button.dataset.widgetMove === moved.direction) ?? buttons[0]
+    target?.focus()
+  }, [draft, gridRef])
+
   // 组件库可添加：隐藏 + 有权限
   const addable = layout.widgets.filter(w => inWidgetLibrary(w.id) && !w.visible && allowed[w.id])
 
@@ -201,7 +199,7 @@ export default function DashboardPage() {
     reorder(current.id, target.id)
   }
 
-  if (error && !saved && !editing) {
+  if (showLoadError) {
     return <QueryErrorState error={error} onRetry={() => void refetch()} />
   }
 
@@ -298,7 +296,7 @@ export default function DashboardPage() {
       )}
 
       {/* 加载骨架 */}
-      {isLoading && layoutMode === 'view' ? (
+      {showSkeleton ? (
         <div className="space-y-8">
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
             {Array.from({ length: 4 }).map((_, i) => <div key={i} className="card-base h-36 motion-safe:animate-pulse bg-muted/40" />)}
@@ -316,7 +314,7 @@ export default function DashboardPage() {
           {layoutMode === 'view' && <Button size="sm" variant="outline" onClick={() => startEdit()}>编辑仪表盘</Button>}
         </div>
       ) : editing ? (
-        <div ref={editorGrid} className="dashboard-grid grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+        <div ref={gridRef} className="dashboard-grid grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
           {visible.map((w, index) => {
             const def = WIDGET_MAP[w.id]
             const Body = def.Component
@@ -326,8 +324,7 @@ export default function DashboardPage() {
                 key={w.id}
                 data-widget-id={w.id}
                 data-widget-width={w.w}
-                data-widget-sizing={def.category === 'list' ? 'content' : undefined}
-                style={{ height: widgetHeight(w.id, true) }}
+                data-widget-sizing="content"
                 className={cn(
                   SPAN[w.w] ?? SPAN[2],
                   'desktop-widget-editor card-base relative flex min-w-0 flex-col transition-shadow',
@@ -367,7 +364,7 @@ export default function DashboardPage() {
           })}
         </div>
       ) : (
-        <div className="dashboard-grid grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+        <div ref={gridRef} className="dashboard-grid grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
           {visible.map(widget => <ReadOnlyWidget key={widget.id} widget={widget} className={SPAN[widget.w] ?? SPAN[2]} />)}
         </div>
       )}

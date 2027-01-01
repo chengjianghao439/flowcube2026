@@ -15,6 +15,8 @@ export function splitChartLabel(value: string): string[] {
 }
 
 export function categoryChartHeight(names: string[]): number {
+  // 暂无分类时沿用图表占位，已有数据时由分类行和完整标签撑开。
+  if (names.length === 0) return 240
   const lineCount = names.reduce((max, name) => Math.max(max, splitChartLabel(name).length), 1)
-  return Math.max(240, names.length * (lineCount * LINE_HEIGHT + 20) + 40)
+  return Math.max(128, names.length * (lineCount * LINE_HEIGHT + 20) + 40)
 }

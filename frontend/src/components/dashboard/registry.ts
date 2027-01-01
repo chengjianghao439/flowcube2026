@@ -160,7 +160,8 @@ export function addWidget(widgets: DashboardLayout['widgets'], id: string, allow
 }
 
 export function buildAllLayout(): DashboardLayout {
-  return { widgets: catalog.map(id => ({ id, visible: true, w: id === 'board-incoming' ? 4 : WIDGET_MAP[id].defaultW })) }
+  const previewWidth: Record<string, number> = { 'board-workbench': 4, 'board-incoming': 4, 'kpi-total-value': 2 }
+  return { widgets: catalog.map(id => ({ id, visible: true, w: previewWidth[id] ?? WIDGET_MAP[id].defaultW })) }
 }
 
 export function buildDefaultLayout(roleCode = 'admin', can: DashboardCan = () => true, roleId?: number): DashboardLayout {
@@ -171,7 +172,7 @@ export function buildDefaultLayout(roleCode = 'admin', can: DashboardCan = () =>
   const ids = recommendedIds(roleCode, roleId, allowed)
   const fullFirst = ids.length % 2 === 1 || ids[0] === 'board-workbench' || ids[0] === 'board-incoming'
   const visible = ids.map((id, i) => {
-    const full = fullFirst && (i === 0 || (i === ids.length - 1 && ids.length % 2 === 0))
+    const full = fullFirst && i === 0
     return { id, visible: true, w: full ? 4 : 2 }
   })
   const rest = catalog.filter(id => !ids.includes(id)).map(id => ({ id, visible: false, w: WIDGET_MAP[id].defaultW }))

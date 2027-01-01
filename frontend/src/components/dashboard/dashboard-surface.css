@@ -10,24 +10,26 @@
   box-shadow: 0 2px 5px rgb(var(--shadow-ink) / .035);
 }
 
-.dashboard-page .dashboard-item[data-widget-sizing="content"] { display: flex; }
-
-.dashboard-page .dashboard-grid [data-widget-sizing="content"] > .dashboard-widget {
-  width: 100%;
-  height: auto;
-  min-height: 148px;
-  max-height: 26.5rem;
+/* 未测量或不支持 ResizeObserver 时仍按普通网格排版，卡片保持自然高度。 */
+.dashboard-page .dashboard-grid {
+  align-items: start;
+  align-content: start;
+  gap: 14px;
 }
-
-.dashboard-page .dashboard-grid [data-widget-id="chart-receivable-due"] { min-height: 26.5rem; }
-.dashboard-page .dashboard-grid .desktop-widget-editor[data-widget-id="chart-receivable-due"] { min-height: calc(26.5rem + 36px); }
-.dashboard-page .dashboard-grid .dashboard-widget { padding: 1.125rem; }
+.dashboard-page .dashboard-grid [data-widget-sizing="content"] > :is(.dashboard-widget, .dashboard-stat) {
+  height: auto;
+  min-height: 0;
+  max-height: none;
+}
+.dashboard-page .dashboard-grid .dashboard-widget { padding: 1rem; }
+.dashboard-page .dashboard-grid .dashboard-widget > :last-child { flex: 0 1 auto; }
+.dashboard-page .dashboard-grid .dashboard-widget > [role="region"] { max-height: 30rem; }
 .dashboard-page .dashboard-widget :is(.border-b, .border-t), .dashboard-page .dashboard-widget .divide-y > * {
   border-color: var(--dashboard-line);
 }
 .dashboard-page .dashboard-grid .dashboard-widget-header {
   padding: 0;
-  margin-bottom: .875rem;
+  margin-bottom: .625rem;
   border: 0;
 }
 
@@ -65,39 +67,37 @@
   padding: .5rem 0;
 }
 .dashboard-clear svg { flex-shrink: 0; width: 1.25rem; color: hsl(var(--success-ink)); }
-.dashboard-page .dashboard-grid [data-widget-sizing] > .dashboard-widget.dashboard-workbench-empty { min-height: 0; }
-
-@container dashboard (min-width: 760px) {
-  .dashboard-page [data-widget-width="2"] .dashboard-clear { flex-direction: column; gap: .625rem; }
-  .dashboard-page [data-widget-width="2"] .dashboard-clear svg {
-    width: 2.5rem;
-    height: 2.5rem;
-    padding: .5rem;
-    border-radius: 50%;
-    background: hsl(var(--success) / .1);
-  }
-}
-
-@container (min-width: 460px) {
-  .dashboard-page [data-widget-width="4"] .dashboard-workbench-empty {
+@container (min-width: 420px) {
+  .dashboard-page [data-widget-id] .dashboard-workbench-empty {
     flex-direction: row;
     align-items: center;
     gap: 1rem;
   }
-  .dashboard-page [data-widget-width="4"] .dashboard-workbench-empty .dashboard-widget-header { margin: 0; }
-  .dashboard-page [data-widget-width="4"] .dashboard-clear { justify-content: flex-end; }
+  .dashboard-page [data-widget-id] .dashboard-workbench-empty .dashboard-widget-header { margin: 0; }
+  .dashboard-page [data-widget-id] .dashboard-workbench-empty > [role="region"] { flex: 1; }
+  .dashboard-page [data-widget-id] .dashboard-clear { justify-content: flex-end; }
 }
 
 @container dashboard (max-width: 759px) {
   .dashboard-page .dashboard-grid { grid-template-columns: 1fr; gap: .75rem; }
   .dashboard-page .dashboard-grid > [data-widget-id] { grid-column: 1 / -1; }
   .dashboard-page .dashboard-grid .dashboard-widget { padding: .875rem; }
-  .dashboard-page .dashboard-grid [data-widget-sizing="content"] > .dashboard-widget { max-height: 38rem; }
+  .dashboard-page .dashboard-grid .dashboard-widget > [role="region"] { max-height: 34rem; }
   .dashboard-page .dashboard-grid .dashboard-workbench-empty .dashboard-widget-header { margin-bottom: .25rem; }
 }
 
 @container dashboard (min-width: 760px) {
-  .dashboard-page .dashboard-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .dashboard-page .dashboard-grid {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+  /* 行间距已计入每张卡的占位。按文档顺序向前排，不回填到前面卡片之上。 */
+  .dashboard-page .dashboard-grid[data-measured] {
+    grid-auto-rows: var(--dashboard-row);
+    row-gap: 0;
+  }
+  .dashboard-page .dashboard-grid[data-measured] > [data-widget-id] {
+    grid-row-end: span var(--dashboard-span, 1);
+  }
   .dashboard-page [data-widget-width="1"] { grid-column: span 1; }
   .dashboard-page [data-widget-width="2"] { grid-column: span 2; }
   .dashboard-page [data-widget-width="3"] { grid-column: span 3; }
@@ -220,14 +220,19 @@
   background: var(--dashboard-tint);
   padding: 1rem;
   border-radius: .625rem;
-  min-height: 6rem;
+  min-height: 4.5rem;
 }
 .dashboard-task:only-child > span:first-child { display: none; }
 .dashboard-task:only-child strong { font-size: 1.625rem; color: hsl(var(--primary-ink)); }
 .dashboard-page .dashboard-widget .dashboard-task:only-child:enabled:hover { background: hsl(var(--primary) / .1); }
 
+/* 保持八杯一行或两行，窄卡片中避免最后一杯单独换行。 */
+@container (min-width: 14rem) {
+  .dashboard-water-cups { grid-template-columns: repeat(8, minmax(0, 1fr)); }
+}
+
 /* 编辑工具与内容共用外框，保留拖放高亮和键盘焦点。 */
-.dashboard-page .desktop-widget-editor { overflow: hidden; }
+.dashboard-page .desktop-widget-editor { container-type: inline-size; overflow: hidden; }
 .dashboard-page .desktop-widget-editor > .card-base {
   border: 0;
   border-radius: 0;

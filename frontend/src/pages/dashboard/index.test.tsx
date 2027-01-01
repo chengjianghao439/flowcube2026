@@ -93,6 +93,48 @@ test('已有旧卡仍可调整，组件库只提供合并版，取消不会覆�
   expect(state.save).not.toHaveBeenCalled()
 })
 
+test('按可见卡片实际高度收放，切换编辑后重新测量，不改保存顺序和宽度', async () => {
+  const watch = vi.fn()
+  const stop = vi.fn()
+  let measure!: (target: Element, height: number) => void
+  vi.stubGlobal('ResizeObserver', class {
+    constructor(callback: ResizeObserverCallback) {
+      measure = (target, blockSize) => callback([{ target, borderBoxSize: [{ blockSize }] } as unknown as ResizeObserverEntry], this)
+    }
+    observe = watch
+    unobserve = vi.fn()
+    disconnect = stop
+  })
+  try {
+    const order = ['fun-todo', 'chart-sale-trend', 'kpi-total-value', 'board-alerts']
+    state.saved = { widgets: order.map(id => ({ id, visible: true, w: 2 })) }
+    await drawDashboard()
+    const cards = Array.from(host.querySelectorAll<HTMLElement>('[data-widget-id]'))
+    expect(cards.map(c => c.style.height)).toEqual(['', '', '', ''])
+    expect(watch.mock.calls.map(([c]) => c)).toEqual(cards)
+    const span = (card: HTMLElement) => Number(card.style.getPropertyValue('--dashboard-span'))
+    measure(cards[0], 125.5)
+    measure(cards[1], 300)
+    expect(span(cards[0])).toBeGreaterThan(0)
+    expect(span(cards[0])).toBeLessThan(span(cards[1]))
+    measure(cards[0], 360)
+    expect(span(cards[0])).toBeGreaterThan(span(cards[1]))
+    measure(cards[0], 80)
+    expect(span(cards[0])).toBeLessThan(span(cards[1]))
+    expect(ids()).toEqual(order)
+    await click('编辑仪表盘')
+    expect(stop).toHaveBeenCalled()
+    const editor = host.querySelector<HTMLElement>('.desktop-widget-editor')!
+    expect(editor.dataset.widgetWidth).toBe('2')
+    measure(editor, 160)
+    expect(span(editor)).toBeGreaterThan(0)
+    expect(isDirty()).toBe(false)
+    expect(state.save).not.toHaveBeenCalled()
+  } finally {
+    vi.unstubAllGlobals()
+  }
+})
+
 test('编辑时按名称和用途筛选可添加的小组件，不改动布局，退出后重置搜索', async () => {
   state.saved = { widgets: [] }
   state.permissions = new Set([PERMISSIONS.DASHBOARD_VIEW, PERMISSIONS.PURCHASE_ORDER_VIEW])

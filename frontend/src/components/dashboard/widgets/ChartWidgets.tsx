@@ -29,7 +29,7 @@ export function ChartIoTrend() {
   return (
     <ChartWidgetShell loading={isLoading} error={error} onRetry={() => void refetch()} title="近 7 天出入库趋势" icon={Activity} tone="info">
       {rows.length === 0 ? <p className={EMPTY_HINT}>暂无出入库流水</p> : (
-        <ChartContainer width="100%" height="100%">
+        <ChartContainer width="100%" height={224}>
           <AreaChart data={rows} margin={{ top: 8, right: 12, left: 0, bottom: 4 }}>
             <defs>
               <linearGradient id="dash-grad-in" x1="0" y1="0" x2="0" y2="1">
@@ -123,14 +123,14 @@ export function ChartSaleTrend() {
     </Select>
   }>
     <p className="mb-2 text-xs text-muted-foreground">按订单创建月份归集 · {count ? '单位：单' : '单位：元，沿用报表订单金额'}{metric === 'shippedAmount' && ' · 仅统计已出库状态订单'}</p>
-    {error ? <QueryErrorState error={error} onRetry={()=>void refetch()} compact/> : isLoading ? <div className="h-40 rounded bg-muted motion-safe:animate-pulse"/> : !data?.byMonth.length ? <p className={EMPTY_HINT}>该区间内暂无销售</p> : <div className="min-h-0 flex-1"><ChartContainer width="100%" height="100%">
+    {error ? <QueryErrorState error={error} onRetry={()=>void refetch()} compact/> : isLoading ? <div className="h-40 rounded bg-muted motion-safe:animate-pulse"/> : !data?.byMonth.length ? <p className={EMPTY_HINT}>该区间内暂无销售</p> : <ChartContainer width="100%" height={196}>
       <BarChart data={data.byMonth} margin={{top:12,right:12,left:0,bottom:4}}>
         <CartesianGrid {...chartGrid}/>
         <XAxis axisLine={false} tickLine={false} dataKey="month" padding={{ left: 12, right: 24 }} tick={axisTick} tickMargin={10}/><YAxis axisLine={false} tickLine={false} tick={axisTick} width={52} allowDecimals={!count} tickFormatter={count ? v=>String(v) : wan}/>
         <Tooltip formatter={v=>[count ? `${Number(v)} 单` : money(Number(v)),label]} content={<ChartTooltipContent />} cursor={chartBarCursor} />
         <Bar isAnimationActive={false} dataKey={metric} name={label} fill="hsl(var(--primary))" radius={[5,5,0,0]} maxBarSize={32}/>
       </BarChart>
-    </ChartContainer></div>}
+    </ChartContainer>}
   </ChartWidgetShell>
 }
 
@@ -141,7 +141,7 @@ export function ChartPurchaseTrend() {
   return (
     <ChartWidgetShell loading={isLoading} error={error} onRetry={() => void refetch()} title="月度采购趋势" icon={ShoppingBag} tone="warning">
       {rows.length === 0 ? <p className={EMPTY_HINT}>该区间内暂无采购</p> : (
-        <ChartContainer width="100%" height="100%">
+        <ChartContainer width="100%" height={224}>
           <ComposedChart data={rows} margin={{ top: 8, right: 12, left: 4, bottom: 4 }}>
             <CartesianGrid {...chartGrid} />
             <XAxis axisLine={false} tickLine={false} dataKey="month" padding={{ left: 12, right: 24 }} tick={axisTick} />
@@ -172,7 +172,7 @@ export function ChartAging() {
   return (
     <ChartWidgetShell loading={isLoading} error={error} onRetry={() => void refetch()} title="应收 / 应付账龄" icon={CalendarClock} tone="info">
       {empty ? <p className={EMPTY_HINT}>当前没有未结清账款</p> : (
-        <ChartContainer width="100%" height="100%">
+        <ChartContainer width="100%" height={224}>
           <BarChart data={rows} margin={{ top: 8, right: 12, left: 4, bottom: 4 }}>
             <CartesianGrid {...chartGrid} />
             <XAxis axisLine={false} tickLine={false} dataKey="label" tick={axisTick} />
@@ -195,7 +195,7 @@ export function ChartCashflow() {
   return (
     <ChartWidgetShell loading={isLoading} error={error} onRetry={() => void refetch()} title="月度现金流" icon={Coins} tone="primary">
       {rows.length === 0 ? <p className={EMPTY_HINT}>该区间内没有资金流水</p> : (
-        <ChartContainer width="100%" height="100%">
+        <ChartContainer width="100%" height={224}>
           <ComposedChart data={rows} margin={{ top: 8, right: 12, left: 4, bottom: 4 }}>
             <CartesianGrid {...chartGrid} />
             <XAxis axisLine={false} tickLine={false} dataKey="month" padding={{ left: 12, right: 24 }} tick={axisTick} />

@@ -28,6 +28,11 @@ describe('全部仪表盘布局', () => {
     expect(new Set(layout.widgets.map(w => w.id)).size).toBe(catalog.length)
     expect(layout.widgets.every(w => w.visible && w.w >= 1 && w.w <= 4)).toBe(true)
   })
+  it('全部预览为工作台和到货看板留整行，库存总价值与其他半宽卡片配对', () => {
+    const widths = Object.fromEntries(buildAllLayout().widgets.map(w => [w.id, w.w]))
+    expect(widths).toMatchObject({ 'board-workbench': 4, 'board-incoming': 4, 'kpi-total-value': 2 })
+    expect(buildDefaultLayout().widgets.find(w => w.id === 'chart-sale-trend')?.w).toBe(2)
+  })
   it('全部展示及随后隐藏一张卡片的布局不会被旧趣味卡片标记重置', () => {
     const all = buildAllLayout()
     expect(mergeLayout(all)).toEqual(all)
