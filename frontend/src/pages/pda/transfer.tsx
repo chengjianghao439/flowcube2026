@@ -5,6 +5,7 @@
  * 两段：待出库（status=2，或 status=3 且仍有未出完明细） / 待入库（status=3）。
  * 库存变动全部经 PDA 扫码，ERP 端不再直接执行调拨。
  */
+import { pdaWorkRead } from '@/hooks/usePdaWorkResume'
 import { progressPercent } from '@/lib/progressPercent'
 import { ArrowUpFromLine, ArrowDownToLine, ArrowLeftRight } from 'lucide-react'
 import { useNavigate } from 'react-router-dom'
@@ -80,6 +81,7 @@ export default function PdaTransferPage() {
     queryKey: ['pda-transfers'],
     // 重进列表必须立刻取最新数据（2026-09-17 验收 ISSUE-017：新派发单据长时间看不到）
     refetchOnMount: 'always',
+    ...pdaWorkRead,
     queryFn: () => getTransferListApi({ page: 1, pageSize: 200, status: '2,3' }).then(r => r?.list ?? []),
     refetchInterval: isOnline ? 30_000 : false,
   })

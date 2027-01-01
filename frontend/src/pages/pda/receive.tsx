@@ -1,6 +1,7 @@
 /**
  * PDA 收货 — 按商品逐箱录入并批量打印库存条码
  */
+import { pdaWorkRead } from '@/hooks/usePdaWorkResume'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
@@ -1027,8 +1028,7 @@ export default function PdaReceivePage() {
     queryFn: () => getInboundTaskByIdApi(taskId),
     enabled: taskId > 0,
     refetchOnMount: 'always',
-    refetchOnWindowFocus: true,
-    refetchOnReconnect: true,
+    ...pdaWorkRead,
   })
 
   if (!taskId) {

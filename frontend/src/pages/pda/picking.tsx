@@ -1,3 +1,4 @@
+import { pdaWorkRead } from '@/hooks/usePdaWorkResume'
 import { progressPercent } from '@/lib/progressPercent'
 import PdaProductIdentity from '@/components/pda/PdaProductIdentity'
 /**
@@ -150,6 +151,8 @@ export default function PdaPickingPage() {
     refetch,
   } = useInfiniteQuery<MyTaskPagedList>({
     queryKey: ['pda-my-tasks'],
+    enabled: viewMode === 'order',
+    staleTime: 0,
     initialPageParam: 1,
     queryFn: async ({ pageParam }) => {
       const res = await getMyTasksApi({ page: Number(pageParam), pageSize: MY_TASKS_PAGE_SIZE }) as MyTaskPagedList | MyTask[] | null | undefined
@@ -167,12 +170,11 @@ export default function PdaPickingPage() {
     },
     // 按当前视图与在线态按需轮询，避免离线空转与 sku 视图并发双轮询
     refetchInterval: isOnline && viewMode === 'order' ? 10_000 : false,
-    refetchOnWindowFocus: true,
-    refetchOnReconnect: true,
     // 重进列表（keep-alive 下组件仍在挂载）必须立刻取一次最新状态，
     // 否则会出现「商品列表还显示已完成任务、订单列表已经没有」的自相矛盾
     //（2026-09-17 验收 ISSUE-001 / ISSUE-017）。
     refetchOnMount: 'always',
+    ...pdaWorkRead,
     retry: 1,
   })
   const tasks = useMemo(() => {
@@ -202,10 +204,10 @@ export default function PdaPickingPage() {
     queryKey: ['pda-my-task-sku-summary'],
     queryFn: () => getMyTaskSkuSummaryApi().then(r => r ?? []),
     enabled: viewMode === 'sku',
+    staleTime: 0,
     refetchInterval: isOnline && viewMode === 'sku' ? 10_000 : false,
     refetchOnMount: 'always',
-    refetchOnWindowFocus: true,
-    refetchOnReconnect: true,
+    ...pdaWorkRead,
     retry: 1,
   })
   const skuList = (skuData ?? []).filter(s => Math.max(0, Math.round((s.totalRequired - s.totalPicked) * 100) / 100) > 0)
@@ -244,12 +246,15 @@ export default function PdaPickingPage() {
     else startMut.mutate(t.id)
   }
 
+  const loadingView = viewMode === 'sku' ? skuLoading : isLoading
+  const refreshingView = viewMode === 'sku' ? skuFetching : isFetching && !isFetchingNextPage
+
   // ── 渲染 ──────────────────────────────────────────────────────────────────
   return (
     <div className="min-h-screen bg-background">
       <PdaHeader title={canPick ? '拣货任务' : '拣货进度'}
         onBack={() => navigate('/pda')}
-        right={<PdaRefreshButton loading={(isFetching && !isFetchingNextPage) || skuFetching} onRefresh={() => refreshAll()} />}
+        right={<PdaRefreshButton loading={refreshingView} onRefresh={() => refreshAll()} />}
       />
       <PdaFlash flash={flash} />
 
@@ -267,7 +272,7 @@ export default function PdaPickingPage() {
       </div>
 
       <div className="max-w-md mx-auto px-4 pt-1 pb-[max(1.5rem,var(--pda-padding-bottom,0px))] space-y-3">
-        {!isLoading && !(viewMode === 'sku' && skuLoading)
+        {!loadingView
           && !(viewMode === 'sku' ? skuError : orderInitialError)
           && (viewMode === 'sku' ? skuList.length > 0 : tasks.length > 0) && (
           <p className="text-xs text-muted-foreground tabular-nums">
@@ -280,7 +285,7 @@ export default function PdaPickingPage() {
         )}
 
         {/* 加载中 */}
-        {(isLoading || (viewMode === 'sku' && skuLoading)) && <PdaListSkeleton />}
+        {loadingView && <PdaListSkeleton />}
 
         {/* 加载失败 */}
         {(viewMode === 'sku' ? skuError : orderInitialError) && (
@@ -288,7 +293,7 @@ export default function PdaPickingPage() {
         )}
 
         {/* SKU 视图 */}
-        {viewMode === 'sku' && !isLoading && !skuLoading && !skuError && (
+        {viewMode === 'sku' && !skuLoading && !skuError && (
           skuList.length === 0
             ? <PdaEmptyCard icon={<Package className="h-12 w-12 text-muted-foreground" />} title="暂无待拣商品" description="订单确认后会自动显示在这里" />
             : <div className="flex flex-col gap-3">

@@ -1,3 +1,4 @@
+import { pdaWorkRead } from '@/hooks/usePdaWorkResume'
 import { PdaTaskCount } from '@/components/pda/PdaTaskCount'
 /**
  * PDA 上架（收货订单）— 路由 /pda/putaway 与 /pda/putaway/:id
@@ -48,6 +49,7 @@ function PutawaySelectStep() {
   const { data, isLoading, isFetching, isError, refetch } = useQuery({
     queryKey: ['pda-putaway-tasks'],
     refetchOnMount: 'always',
+    ...pdaWorkRead,
     queryFn: () => getInboundTasksApi({ page: 1, pageSize: 200, status: [2, 3], submittedOnly: 1 }).then(r => r?.list ?? []),
     refetchInterval: isOnline ? 30_000 : false,
   })
@@ -183,8 +185,7 @@ function PutawayRunner({ taskId, task }: { taskId: number; task: InboundTask }) 
     queryFn: () => getInboundTaskContainersApi(taskId, { skipGlobalError: true }),
     enabled: taskId > 0,
     refetchOnMount: 'always',
-    refetchOnWindowFocus: true,
-    refetchOnReconnect: true,
+    ...pdaWorkRead,
   })
   const putawayAction = useCriticalPdaAction<void>({
     action: `inbound.putaway.${taskId}`,
@@ -529,8 +530,7 @@ export default function PdaPutawayPage() {
     queryFn: () => getInboundTaskByIdApi(taskId),
     enabled: taskId > 0,
     refetchOnMount: 'always',
-    refetchOnWindowFocus: true,
-    refetchOnReconnect: true,
+    ...pdaWorkRead,
   })
 
   if (!taskId) {

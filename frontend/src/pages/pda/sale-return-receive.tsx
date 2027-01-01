@@ -1,3 +1,4 @@
+import { pdaWorkRead } from '@/hooks/usePdaWorkResume'
 import { PdaQuantityBadge } from '@/components/pda/PdaQuantityBadge'
 import { progressPercent } from '@/lib/progressPercent'
 import { useState, useCallback, useLayoutEffect, useRef } from 'react'
@@ -82,8 +83,7 @@ function SaleReturnReceive({ taskId }: { taskId: number }) {
     queryFn: () => getReturnTaskByIdApi(taskId),
     enabled: !!taskId,
     refetchOnMount: 'always',
-    refetchOnWindowFocus: true,
-    refetchOnReconnect: true,
+    ...pdaWorkRead,
     refetchInterval: isOnline ? 10_000 : false,
   })
 
