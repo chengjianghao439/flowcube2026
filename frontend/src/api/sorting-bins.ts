@@ -145,7 +145,7 @@ export const getSortingBinsApi = (params?: { keyword?: string; status?: number; 
   client.get<SortingBin[]>('/sorting-bins', { params })
 
 export const getSortingBinDetailApi = (binId: number) =>
-  client.get<SortingBinDetail>(`/sorting-bins/${binId}/detail`)
+  client.get<SortingBinDetail>(`/sorting-bins/${binId}/detail`, { skipGlobalError: true })
 
 export const createSortingBinApi = (data: { code: string; warehouseId: number; remark?: string }) =>
   client.post<{ id: number; code: string }>('/sorting-bins', data)

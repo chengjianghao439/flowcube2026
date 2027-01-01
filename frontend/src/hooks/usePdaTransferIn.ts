@@ -1,3 +1,4 @@
+import { pdaWorkRead } from '@/hooks/usePdaWorkResume'
 import { useQuery } from '@tanstack/react-query'
 import { getTransferDetailApi } from '@/api/transfer'
 
@@ -8,7 +9,6 @@ export function usePdaTransferInDetail(transferId: number) {
     queryFn: () => getTransferDetailApi(transferId),
     enabled: transferId > 0,
     refetchOnMount: 'always',
-    refetchOnWindowFocus: true,
-    refetchOnReconnect: true,
+    ...pdaWorkRead,
   })
 }

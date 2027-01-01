@@ -1,3 +1,4 @@
+import { pdaWorkRead } from '@/hooks/usePdaWorkResume'
 import { useState, useCallback, useRef, useEffect, useMemo } from 'react'
 import { MapPin } from 'lucide-react'
 import { qty as formatQty } from '@/lib/format'
@@ -71,8 +72,7 @@ export default function PdaSaleReturnPutawayPage() {
     queryFn: () => getReturnTaskByIdApi(taskId),
     enabled: !!taskId,
     refetchOnMount: 'always',
-    refetchOnWindowFocus: true,
-    refetchOnReconnect: true,
+    ...pdaWorkRead,
     refetchInterval: isOnline ? 10_000 : false,
   })
 

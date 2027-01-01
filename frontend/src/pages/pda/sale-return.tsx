@@ -1,3 +1,4 @@
+import { pdaWorkRead } from '@/hooks/usePdaWorkResume'
 import { progressPercent } from '@/lib/progressPercent'
 import { ArrowDownToLine } from 'lucide-react'
 import { useNavigate } from 'react-router-dom'
@@ -95,6 +96,7 @@ export default function PdaSaleReturnListPage() {
     queryKey: ['pda-return-tasks'],
     // 重进列表必须立刻取最新数据（2026-09-17 验收 ISSUE-017）
     refetchOnMount: 'always',
+    ...pdaWorkRead,
     queryFn: getPdaReturnTasksApi,
     refetchInterval: isOnline ? 15_000 : false,
   })

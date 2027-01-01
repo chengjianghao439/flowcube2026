@@ -143,8 +143,8 @@ async function settle(ms = 15, rounds = 3) {
   }
 }
 
-async function mount(initialEntry: string) {
-  qc = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } })
+async function mount(initialEntry: string, staleTime = 0) {
+  qc = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0, staleTime } } })
   host = document.createElement('div')
   document.body.append(host)
   root = createRoot(host)
@@ -271,4 +271,62 @@ test('分拣格汇总按实际单位展示，页签明确商品种数和记录�
   expect(host.textContent).toContain('待入格 1 笔')
   expect(host.textContent).toContain('已入格 1 笔')
   expect(host.textContent).toContain('10 盒 + 10 包')
+})
+
+test('回到分拣格立即读取新任务，换单后不沿用旧分类和旧入口', async () => {
+  await mount('/pda/sort/bin/1', 300_000)
+  const tab = [...host.querySelectorAll('button')].find(b => b.textContent?.startsWith('已入格'))!
+  await act(async () => tab.click())
+  expect(tab.getAttribute('aria-pressed')).toBe('true')
+  api.detail.mockResolvedValue({ ...BIN_DETAIL, task: { ...BIN_DETAIL.task, id: 32, saleOrderNo: 'SL-NEW' } })
+  await act(async () => { document.dispatchEvent(new Event('visibilitychange', { bubbles: true })) })
+  await settle()
+  expect(api.detail).toHaveBeenCalledTimes(2)
+  expect(host.textContent).toContain('SL-NEW')
+  expect(host.textContent).not.toContain(BIN_DETAIL.task!.saleOrderNo)
+  expect(host.querySelector('button[aria-pressed=true]')?.textContent).toBe('全部')
+  expect(host.textContent).toContain('已更换任务')
+  expect(api.scan).not.toHaveBeenCalled()
+})
+
+test('分拣格重读失败不沿用旧客户、进度和作业入口，重试后恢复', async () => {
+  await mount('/pda/sort/bin/1')
+  api.detail.mockRejectedValueOnce(new Error('暂时无法读取'))
+  await act(async () => { await qc.refetchQueries({ queryKey: ['pda-sorting-bin-detail'] }) })
+  await settle()
+  expect(host.textContent).not.toContain(BIN_DETAIL.task!.customerName)
+  expect(host.textContent).not.toContain('空闲')
+  expect(host.textContent).toContain('进度待核对')
+  expect(host.textContent).not.toMatch(/去分拣入格|查看分拣进度/)
+  const retry = [...host.querySelectorAll('button')].find(b => b.textContent?.includes('重试'))!
+  await act(async () => retry.click())
+  await settle()
+  expect(host.textContent).toContain(BIN_DETAIL.task!.saleOrderNo)
+})
+
+test('同格同单的自动更新保留当前分类', async () => {
+  await mount('/pda/sort/bin/1', 300_000)
+  const tab = [...host.querySelectorAll('button')].find(b => b.textContent?.startsWith('已入格'))!
+  await act(async () => tab.click())
+  vi.useFakeTimers()
+  try {
+    await act(async () => { await qc.refetchQueries({ queryKey: ['pda-sorting-bin-detail'] }) })
+    const previous = api.detail.mock.calls.length
+    await act(async () => { await vi.advanceTimersByTimeAsync(15_050) })
+    expect(api.detail).toHaveBeenCalledTimes(previous + 1)
+    expect(tab.getAttribute('aria-pressed')).toBe('true')
+    expect(host.textContent).not.toContain('已更换任务')
+  } finally { vi.useRealTimers() }
+})
+
+test('同格任务已释放，刷新后不再显示原订单和操作按钮', async () => {
+  await mount('/pda/sort/bin/1', 300_000)
+  expect(host.textContent).toContain(BIN_DETAIL.task!.saleOrderNo)
+  api.detail.mockResolvedValueOnce({ ...BIN_DETAIL, task: null, orderItems: [], pendingSortRecords: [] })
+  await act(async () => { document.dispatchEvent(new Event('visibilitychange', { bubbles: true })) })
+  await settle()
+  expect(host.textContent).toContain('当前空闲')
+  expect(host.textContent).not.toContain(BIN_DETAIL.task!.saleOrderNo)
+  expect(host.textContent).not.toMatch(/去分拣入格|查看分拣进度|已更换任务/)
+  expect(api.scan).not.toHaveBeenCalled()
 })

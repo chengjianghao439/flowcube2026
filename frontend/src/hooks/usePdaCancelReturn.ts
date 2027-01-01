@@ -1,3 +1,4 @@
+import { pdaWorkRead } from '@/hooks/usePdaWorkResume'
 import { useQuery } from '@tanstack/react-query'
 import { getPendingCancelReturnsApi, getCancelReturnDetailApi } from '@/api/warehouse-tasks'
 import type { KitReadOwner } from '@/api/kits'
@@ -12,8 +13,7 @@ export function usePdaPendingCancelReturns() {
     queryKey: ['pda-cancel-returns-pending'],
     queryFn: () => getPendingCancelReturnsApi().then(r => r ?? []),
     refetchOnMount: 'always',
-    refetchOnWindowFocus: true,
-    refetchOnReconnect: true,
+    ...pdaWorkRead,
     refetchInterval: isOnline ? 15_000 : false,
   })
 }
@@ -34,7 +34,6 @@ export function usePdaCancelReturnDetail(taskId: number, owner?: KitReadOwner) {
     },
     enabled: taskId > 0,
     refetchOnMount: 'always',
-    refetchOnWindowFocus: true,
-    refetchOnReconnect: true,
+    ...pdaWorkRead,
   })
 }

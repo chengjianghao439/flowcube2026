@@ -2,6 +2,7 @@
  * PDA 打包作业
  * 路由：/pda/pack
  */
+import { pdaWorkRead } from '@/hooks/usePdaWorkResume'
 import { PdaDocumentSummary } from '@/components/pda/PdaCard'
 import { CircleCheck, Package as PackageIcon } from 'lucide-react'
 import { useState, useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from 'react'
@@ -101,8 +102,7 @@ export default function PdaPackPage() {
     queryFn: () => getTaskByIdApi(taskId),
     enabled: taskId > 0,
     refetchOnMount: 'always',
-    refetchOnWindowFocus: true,
-    refetchOnReconnect: true,
+    ...pdaWorkRead,
     refetchInterval: isOnline && taskId > 0 ? 15_000 : false,
   })
 
@@ -249,8 +249,7 @@ export default function PdaPackPage() {
     queryFn:  () => getPackagesApi(taskId),
     enabled:  taskId > 0 && !taskLoading,
     refetchOnMount: 'always',
-    refetchOnWindowFocus: true,
-    refetchOnReconnect: true,
+    ...pdaWorkRead,
     refetchInterval: (query) => {
       if (!isOnline) return false
       const list = (query.state.data ?? []) as Package[]

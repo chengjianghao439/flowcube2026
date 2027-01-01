@@ -6,6 +6,7 @@
  * - 期初建账：扫库位码建标、打印贴标并逐一复扫确认；
  * - 全部核实并复扫后提交 ERP 确认差异（1/2 → 5 → 6），ERP 确认通过后再由本仓 PDA 单事务落账（6 → 3）。
  */
+import { pdaWorkRead } from '@/hooks/usePdaWorkResume'
 import { progressPercent } from '@/lib/progressPercent'
 import { useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
@@ -108,8 +109,7 @@ function StockInitWorkspace({ scope }: { scope: PdaWorkScope }) {
     queryKey: ['pda-stock-init-pending'],
     queryFn: getPendingStockInitBatchesApi,
     refetchOnMount: 'always',
-    refetchOnWindowFocus: true,
-    refetchOnReconnect: true,
+    ...pdaWorkRead,
     refetchInterval: isOnline ? 15_000 : false,
   })
 

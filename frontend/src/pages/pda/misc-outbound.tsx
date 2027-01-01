@@ -6,6 +6,7 @@
  * - 报废出库：消费 ERP 已批准的 inventory_disposal_orders（status=3，纯报废）
  * 防止仓员现场拿 A 箱、系统却按 FIFO 扣 B 箱。
  */
+import { pdaWorkRead } from '@/hooks/usePdaWorkResume'
 import { useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useInfiniteQuery } from '@tanstack/react-query'
@@ -160,6 +161,7 @@ function OutboundPage() {
     },
     enabled: canOther && mode === 'other' && !selected,
     refetchOnMount: 'always',
+    ...pdaWorkRead,
     refetchInterval: isOnline && canOther && mode === 'other' && !selected ? 30_000 : false,
   })
 
@@ -176,6 +178,7 @@ function OutboundPage() {
     },
     enabled: canDisposal && mode === 'disposal' && !selected,
     refetchOnMount: 'always',
+    ...pdaWorkRead,
     refetchInterval: isOnline && canDisposal && mode === 'disposal' && !selected ? 30_000 : false,
   })
 

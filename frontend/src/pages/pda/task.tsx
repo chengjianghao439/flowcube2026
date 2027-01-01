@@ -1,3 +1,4 @@
+import { pdaWorkRead } from '@/hooks/usePdaWorkResume'
 import { progressPercent } from '@/lib/progressPercent'
 import { roundQuantity } from '@/lib/qtyStep'
 import { qty as formatQty } from '@/lib/format'
@@ -352,8 +353,7 @@ export default function PdaTaskPage() {
     queryFn:  () => getTaskByIdApi(taskId),
     enabled:  taskId > 0,
     refetchOnMount: 'always',
-    refetchOnWindowFocus: true,
-    refetchOnReconnect: true,
+    ...pdaWorkRead,
     // 双人/双设备协同拣货：进行中按 5 秒保活同步进度与状态，结束后停止轮询
     refetchInterval: (query) => {
       const current = query.state.data
@@ -378,8 +378,7 @@ export default function PdaTaskPage() {
     queryFn:  () => getPickSuggestionsApi(taskId),
     enabled:  taskId > 0 && task?.status === WT_STATUS.PICKING,
     refetchOnMount: 'always',
-    refetchOnWindowFocus: true,
-    refetchOnReconnect: true,
+    ...pdaWorkRead,
     // 兜底刷新同仓其他订单消耗的库存推荐；本单已拣变化由下方指纹联动立即刷新
     refetchInterval: isOnline && taskId > 0 && task?.status === WT_STATUS.PICKING ? 15_000 : false,
   })

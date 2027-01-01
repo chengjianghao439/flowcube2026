@@ -9,6 +9,7 @@
  *   2. 监听 popstate；若目标路径不在 /pda，强制 replace 到 /pda
  *   3. PDA 内部页面之间的 navigate() 不受影响
  */
+import { usePdaWorkResume } from '@/hooks/usePdaWorkResume'
 import { Suspense, useEffect, useRef, useState } from 'react'
 import { Capacitor } from '@capacitor/core'
 import { Outlet, useLocation, useNavigate, useNavigationType } from 'react-router-dom'
@@ -27,6 +28,7 @@ import {
 import { getHashRouterWindowLocation } from '@/router/hashLocation'
 
 export default function PdaLayout() {
+  usePdaWorkResume()
   const navigate  = useNavigate()
   const location  = useLocation()
   const navigationType = useNavigationType()

@@ -1,3 +1,4 @@
+import { pdaWorkRead } from '@/hooks/usePdaWorkResume'
 import { qty as formatQty } from '@/lib/format'
 import PdaProductIdentity from '@/components/pda/PdaProductIdentity'
 /**
@@ -247,8 +248,7 @@ function ShipTaskView({ routeTaskId }: { routeTaskId: number }) {
     queryFn: () => getTaskByIdApi(pendingShipTask!.id, { skipGlobalError: true }),
     enabled: Boolean(pendingShipTask?.id),
     refetchOnMount: 'always',
-    refetchOnWindowFocus: true,
-    refetchOnReconnect: true,
+    ...pdaWorkRead,
   })
 
   useEffect(() => {
@@ -365,6 +365,7 @@ function ShipTaskView({ routeTaskId }: { routeTaskId: number }) {
       return loaded < (allPages[0]?.total ?? 0) ? allPages.length + 1 : undefined
     },
     enabled: routeTaskId === 0,
+    ...pdaWorkRead,
     refetchInterval: isOnline && routeTaskId === 0 ? 15_000 : false,
   })
   const returnOutTasks = returnOutQuery.data?.pages.flatMap(p => p.list) ?? []

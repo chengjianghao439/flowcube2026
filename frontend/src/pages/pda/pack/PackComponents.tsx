@@ -1,3 +1,4 @@
+import { pdaWorkRead } from '@/hooks/usePdaWorkResume'
 import { PdaTaskCount } from '@/components/pda/PdaTaskCount'
 import { useNavigate } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
@@ -31,6 +32,7 @@ export function TaskSelectStep({ onSelect }: { onSelect: (t: WarehouseTask) => v
     queryKey: ['pda-pack-tasks'],
     // 重进列表必须立刻取最新数据（2026-09-17 验收 ISSUE-017：新派发单据长时间看不到）
     refetchOnMount: 'always',
+    ...pdaWorkRead,
     refetchInterval: isOnline ? 20_000 : false,
     queryFn: () => getTasksApi({ status: WT_STATUS.PACKING, pageSize: 200 }),
   })

@@ -5,6 +5,7 @@
  * - 全部商品条码核对完成后，后端自动将任务从「待复核(4)」推进至「待打包(5)」，方可装箱打包。
  * - 列表支持按分拣格/订单点击进入，也支持直接扫分拣格条码快速锁定对应待复核订单。
  */
+import { pdaWorkRead } from '@/hooks/usePdaWorkResume'
 import { progressPercent } from '@/lib/progressPercent'
 import { useCallback, useMemo, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
@@ -108,6 +109,7 @@ export default function SortCheckPanel({
     queryKey: ['pda-check-tasks'],
     queryFn: () => getTasksApi({ status: WT_STATUS.CHECKING, pageSize: 200 }),
     refetchOnMount: 'always',
+    ...pdaWorkRead,
     refetchInterval: isOnline && !selectedTaskId ? 15_000 : false,
   })
   const checkingTasks = useMemo(
@@ -125,8 +127,7 @@ export default function SortCheckPanel({
     queryFn: () => getTaskByIdApi(selectedTaskId!),
     enabled: Boolean(selectedTaskId && selectedTaskId > 0),
     refetchOnMount: 'always',
-    refetchOnWindowFocus: true,
-    refetchOnReconnect: true,
+    ...pdaWorkRead,
     refetchInterval: isOnline && Boolean(selectedTaskId && selectedTaskId > 0) ? 15_000 : false,
   })
 
