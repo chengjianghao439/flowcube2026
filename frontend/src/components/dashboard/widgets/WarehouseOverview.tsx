@@ -1,5 +1,5 @@
 import { useQuery } from '@tanstack/react-query'
-import { AlertTriangle, ChevronRight, ClipboardList, Warehouse } from 'lucide-react'
+import { AlertTriangle, CheckCircle2, ChevronRight, ClipboardList, Warehouse } from 'lucide-react'
 import { useNavigate } from 'react-router-dom'
 import { getInboundProgress, getOutboundProgress, getRecentChecks } from '@/api/dashboardOperations'
 import { getNotificationsApi } from '@/api/notifications'
@@ -39,7 +39,7 @@ function InboundProgress() {
   return <section>
     <h3 className="mb-1 text-xs font-medium text-muted-foreground">收货订单 · 待收货含草稿</h3>
     {error ? <QueryErrorState compact error={error} onRetry={() => void refetch()} /> :
-      <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,96px),1fr))] gap-1">
+      <div className="dashboard-inbound grid grid-cols-[repeat(auto-fit,minmax(min(100%,96px),1fr))] gap-1">
         {data?.map(({ status, count }) =>
           <button type="button" key={status} className="dashboard-row-action flex flex-col gap-1 px-1 py-1 text-left"
             onClick={() => open('/inbound-tasks?status=' + status + '&range=all', '收货订单')}>
@@ -54,13 +54,17 @@ function OutboundProgress() {
   const { data, error, refetch } = useQuery({
     queryKey: ['warehouse-tasks', 'dashboard-progress'], queryFn: ({ signal }) => getOutboundProgress(signal), ...useRefresh(),
   })
+  const peak = Math.max(1, ...stages.map(([key]) => data?.[key] ?? 0))
   return <section>
-    <h3 className="mb-2 text-xs font-medium text-muted-foreground">出库任务{data && data.urgent > 0 && <span className="ml-3 text-warning-ink">加急 {data.urgent} 单</span>}</h3>
+    <h3 className="mb-2 text-xs font-medium text-muted-foreground">出库任务量{data && data.urgent > 0 && <span className="ml-3 text-warning-ink">加急 {data.urgent} 单</span>}</h3>
     {error ? <QueryErrorState compact error={error} onRetry={() => void refetch()} /> :
-      <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,60px),1fr))] gap-1">
+      <div className="dashboard-outbound grid grid-cols-[repeat(auto-fit,minmax(min(100%,56px),1fr))] gap-1">
         {stages.map(([key, label]) => <div className="px-1 py-1" key={key}>
           <div className="text-sm">{label}</div>
           <strong className="mt-1 block text-xl tabular-nums">{data?.[key] ?? '—'}</strong>
+          {data && <div aria-hidden className="mt-2 h-1 rounded bg-muted">
+            <div className="h-full rounded bg-primary" style={{ width: `${(data[key] ?? 0) / peak * 100}%` }} />
+          </div>}
         </div>)}
       </div>}
   </section>
@@ -92,7 +96,7 @@ export function BoardChecks() {
           <span className="block text-xs font-normal text-muted-foreground">{row.warehouseName}</span>
         </span>
         <span className="text-sm">{row.statusName}</span><ChevronRight className="size-4 text-muted-foreground" aria-hidden />
-      </button>) : <p className="text-sm text-muted-foreground">暂无盘点单</p>}
+      </button>) : <p className="dashboard-clear">暂无盘点单</p>}
   </WidgetShell>
 }
 
@@ -115,9 +119,9 @@ export function BoardAlerts() {
     loading={isLoading} error={error} onRetry={() => void refetch()} scrollBody>
     {alerts.length ? alerts.map(item =>
       <button type="button" key={item.dedupeKey} onClick={() => open(item.path, '作业提醒')}
-        className="dashboard-row-action flex w-full items-center gap-3 border-b border-border px-2 py-3 text-left text-sm">
+        data-severity={item.type} className="dashboard-alert dashboard-row-action flex w-full items-center gap-3 border-b border-border px-2 py-3 text-left text-sm">
         <span className="min-w-0 flex-1 break-words">{item.text}</span>
         <ChevronRight className="size-4 shrink-0 text-muted-foreground" aria-hidden />
-      </button>) : <p className="text-sm text-muted-foreground">暂无新的作业提醒</p>}
+      </button>) : <p className="dashboard-clear"><CheckCircle2 aria-hidden />暂无新的作业提醒</p>}
   </WidgetShell>
 }

@@ -3,7 +3,7 @@ import { usePermission } from '@/hooks/usePermission'
 import { PERMISSIONS } from '@/lib/permission-codes'
 import { Link, useNavigate } from 'react-router-dom'
 import {
-  AlertTriangle, Truck, ScanLine, HandCoins, Wallet, ListTodo, Users, Building2, TriangleAlert, ChevronRight, ClipboardCheck,
+  AlertTriangle, Truck, ArrowUpRight, ScanLine, HandCoins, Wallet, ListTodo, Users, Building2, TriangleAlert, ChevronRight, ClipboardCheck, CheckCircle2,
 } from 'lucide-react'
 import { WidgetShell } from '../WidgetShell'
 import { canOpenWorkbenchPath } from '@/lib/workbench'
@@ -100,15 +100,17 @@ export function BoardIncoming() {
   }
   return (
     <WidgetShell loading={isLoading} error={error} onRetry={() => void refetch()} title="到货看板" icon={Truck} tone="warning" scrollBody
-      action={data && data.overdue.length > 0 ? <SoftStatusLabel label={`${data.overdue.length} 单已过预计日期`} tone="danger" /> : undefined}>
+      action={<span className="text-xs text-muted-foreground">含草稿和已提交的未收清采购单</span>}>
       {total === 0 ? <p className={EMPTY_HINT}>近期无待到货采购单</p> : (
-        <div className="dashboard-incoming-grid grid grid-cols-1 gap-4">
-          <p className="col-span-full text-xs text-muted-foreground">按预计到货日分组，包含草稿和已提交的未收清采购单。</p>
+        <div className="dashboard-incoming-grid grid grid-cols-1">
           {cols.map(col => (
-            <div key={col.key}>
-              <p className={`mb-2 text-xs font-medium ${col.tone}`}>{col.label}（{data?.[col.key].length ?? 0}）</p>
+            <div key={col.key} className="min-w-0">
+              <p className="dashboard-incoming-label">
+                <span>{col.label}</span>
+                <strong className={col.tone}>{data?.[col.key].length ?? 0}</strong>
+              </p>
               {!data?.[col.key].length ? <p className="text-xs text-muted-foreground">无</p> : (
-                <div className="space-y-1">
+                <div className="dashboard-incoming-orders space-y-1">
                   {data[col.key].map(po => (
                     canPurchase ? (
                       <button
@@ -217,12 +219,12 @@ export function ListPayTop() {
   const payable = data?.payable
   return (
     <WidgetShell loading={isLoading} error={error} onRetry={() => void refetch()} title="应付跟进" icon={Wallet} tone="warning" scrollBody
-      action={<button type="button" className="text-sm text-primary hover:underline" onClick={() => {
+      action={<button type="button" className="inline-flex h-8 items-center gap-2 px-2 text-xs font-medium text-primary hover:underline" onClick={() => {
         if (addTab({ key: path, title: '供应商账款', path })) navigate(path)
-      }}>查看账款</button>}>
+      }}>查看账款 <ArrowUpRight className="size-4" aria-hidden /></button>}>
       {payable && <div className="mb-3">
         <p className="text-xs text-muted-foreground">未清应付 · {payable.totalCount} 笔</p>
-        <strong className="text-xl tabular-nums">{money(payable.total)}</strong>
+        <strong className="dashboard-amount">{money(payable.total)}</strong>
         <p className="mt-2 text-xs text-muted-foreground">按账龄逾期 {payable.overdueCount} 笔 · {money(payable.overdueAmount)}</p>
         <p className="mt-1 text-xs text-muted-foreground">未填到期日的账款按创建日计算账龄。</p>
       </div>}
@@ -242,16 +244,13 @@ export function BoardWorkbench() {
   function go(path: string, title: string) { addTab({ key: path, title, path }); navigate(path) }
   return (
     <WidgetShell loading={isLoading} error={error} onRetry={() => void refetch()} title="待处理与关注" className={data && !error && !isLoading && cards.length === 0 ? 'dashboard-workbench-empty' : undefined} icon={ListTodo} tone="primary" scrollBody
-      action={<div className="flex items-center gap-3">
-        {data && data.summary.totalAlerts > 0 && <SoftStatusLabel label="有岗位关注事项" tone="warning" />}
-        {canOpenWorkbenchPath('/approvals/pending', can) && <button type="button" className="text-sm text-primary hover:underline" onClick={() => go('/approvals/pending', '待我审批')}>进入审批中心</button>}
-      </div>}>
-      {cards.length === 0 ? <p className="text-sm text-muted-foreground">当前没有需要跟进的仓库或销售事项。</p> : (
-        <div className="grid gap-x-4 gap-y-1 grid-cols-[repeat(auto-fit,minmax(min(100%,240px),1fr))]">
+      action={canOpenWorkbenchPath('/approvals/pending', can) && <button type="button" className="text-sm text-primary hover:underline" onClick={() => go('/approvals/pending', '待我审批')}>进入审批中心</button>}>
+      {cards.length === 0 ? <p className="dashboard-clear"><CheckCircle2 aria-hidden />当前没有需要跟进的仓库或销售事项。</p> : (
+        <div className="dashboard-workload">
           {cards.map(c => (
             <button key={c.key} type="button" onClick={() => c.count > 1 ? go('/reports/role-workbench', '待办中心') : go(c.path, c.title)}
-              className="flex w-full items-center gap-3 dashboard-row-action border-b border-border px-2 py-3 text-left">
-              <SoftStatusLabel label={String(c.count)} tone={c.accent === 'rose' ? 'danger' : c.accent === 'amber' ? 'warning' : c.accent === 'emerald' ? 'success' : 'info'} />
+              className="dashboard-row-action flex min-w-0 items-center gap-3 text-left">
+              <strong data-accent={c.accent}>{c.count}</strong>
               <div className="min-w-0 flex-1">
                 <p className="min-w-0 whitespace-normal [overflow-wrap:anywhere] text-sm font-medium text-foreground">{c.title}</p>
                 <p className="min-w-0 whitespace-normal [overflow-wrap:anywhere] text-xs text-muted-foreground">{c.description}</p>
@@ -320,7 +319,7 @@ export function ListPendingApprovals() {
     <WidgetShell loading={isLoading} error={error} onRetry={() => void refetch()} title="待我审批" icon={ClipboardCheck} tone={total ? 'warning' : 'primary'} scrollBody
       className={!isLoading && !error && !total ? 'dashboard-workbench-empty' : undefined}
       action={total > 0 ? <SoftStatusLabel label={`${total} 件待办`} tone="warning" /> : undefined}>
-      {list.length === 0 ? <p className="text-sm text-muted-foreground">暂无待你审批的单据</p> : (
+      {list.length === 0 ? <p className="dashboard-clear"><CheckCircle2 aria-hidden />暂无待你审批的单据</p> : (
         <div className="space-y-1">
           {list.slice(0, 5).map(item => (
             <button
@@ -329,21 +328,21 @@ export function ListPendingApprovals() {
               disabled={!approvalSource(item.bizType, item.bizId, can).path}
               title={approvalSource(item.bizType, item.bizId, can).reason || undefined}
               onClick={() => { const source = approvalSource(item.bizType, item.bizId, can); if (source.path) go(approvalNavigationPath(source.path, useWorkspaceStore.getState().tabs), source.label) }}
-              className="flex w-full items-center gap-3 dashboard-row-action border-b border-border px-2 py-3 text-left disabled:cursor-not-allowed disabled:opacity-50"
+              className="dashboard-approval dashboard-row-action grid w-full items-center gap-x-2 gap-y-1.5 border-b border-border px-2 py-3 text-left disabled:cursor-not-allowed disabled:opacity-50"
             >
               <SoftStatusLabel label={approvalSource(item.bizType, item.bizId, can).label} tone="info" />
-              <div className="min-w-0 flex-1">
-                <p className="min-w-0 whitespace-normal [overflow-wrap:anywhere] text-sm font-medium text-foreground">{item.no || `#${item.bizId}`}</p>
-                <p className="min-w-0 whitespace-normal [overflow-wrap:anywhere] text-xs text-muted-foreground">
-                  {item.title || '—'} · {item.applicantName} · {pendingApprovalAmountLabel(item)} {pendingApprovalAmount(item)}
-                  {approvalSource(item.bizType, item.bizId, can).reason && <span className="block">{approvalSource(item.bizType, item.bizId, can).reason}</span>}
-                </p>
-              </div>
-              <div className="shrink-0 text-right">
-                <p className="text-xs text-muted-foreground">{pendingApprovalProgress(item)}</p>
-                <p className="text-xs text-muted-foreground">{pendingApprovalTime(item).label} {pendingApprovalTime(item).value ? formatDisplayDate(pendingApprovalTime(item).value) : '未记录'}</p>
-              </div>
-              <ChevronRight className="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden />
+              <strong className="min-w-0 text-sm font-semibold text-foreground [overflow-wrap:anywhere]">{item.no || `#${item.bizId}`}</strong>
+              <span className="text-sm font-medium tabular-nums">
+                {pendingApprovalAmountLabel(item)} {pendingApprovalAmount(item)}
+              </span>
+              <span className="dashboard-approval-name text-xs text-muted-foreground">
+                {item.title || '—'} · {item.applicantName}
+                {approvalSource(item.bizType, item.bizId, can).reason && <span className="block">{approvalSource(item.bizType, item.bizId, can).reason}</span>}
+              </span>
+              <span className="dashboard-approval-time text-xs text-muted-foreground">
+                {pendingApprovalProgress(item)} · {pendingApprovalTime(item).label} {pendingApprovalTime(item).value ? formatDisplayDate(pendingApprovalTime(item).value) : '未记录'}
+              </span>
+              <ChevronRight className="size-4 text-muted-foreground" aria-hidden />
             </button>
           ))}
         </div>

@@ -1,7 +1,8 @@
 import { Suspense, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
-  X, GripVertical, Plus, Minus, LayoutGrid, Check, Sparkles, ArrowUp, ArrowDown,
+  X, GripVertical, Plus, Minus, LayoutGrid, Check, Search, SlidersHorizontal, PanelsTopLeft, ArrowUp, ArrowDown,
 } from 'lucide-react'
+import { Input } from '@/components/ui/input'
 import { Button } from '@/components/ui/button'
 import { IconButton } from '@/components/shared/IconButton'
 import PageHeader from '@/components/shared/PageHeader'
@@ -22,6 +23,7 @@ import {
 } from '@/components/dashboard/registry'
 import type { DashboardLayout, DashboardWidgetLayout } from '@/types/dashboard'
 import '@/components/dashboard/dashboard.css'
+import '@/components/dashboard/dashboard-surface.css'
 
 // 列跨度 → Tailwind col-span（静态映射，避免动态拼接被 purge）。
 // sm 只有 2 列，故 w≥2 一律占满 sm；lg 4 列按 w 展开。
@@ -49,7 +51,7 @@ function widgetHeight(id: string, editing = false) {
 function ReadOnlyWidget({ widget, className }: { widget: DashboardWidgetLayout; className: string }) {
   const Body = WIDGET_MAP[widget.id].Component
   return (
-    <div data-widget-id={widget.id} data-widget-sizing={WIDGET_MAP[widget.id].category === 'list' ? 'content' : undefined} style={{ height: widgetHeight(widget.id) }} className={cn('dashboard-item min-w-0', className)}>
+    <div data-widget-id={widget.id} data-widget-width={widget.w} data-widget-sizing={WIDGET_MAP[widget.id].category === 'list' ? 'content' : undefined} style={{ height: widgetHeight(widget.id) }} className={cn('dashboard-item min-w-0', className)}>
       <Suspense fallback={<div className="flex h-full items-center justify-center text-xs text-muted-foreground">加载中…</div>}>
         <Body />
       </Suspense>
@@ -59,7 +61,9 @@ function ReadOnlyWidget({ widget, className }: { widget: DashboardWidgetLayout; 
 
 export default function DashboardPage() {
   const { can, roleId } = usePermission()
-  const roleCode = useAuthStore(s => s.user?.roleCode) ?? ''
+  const user = useAuthStore(s => s.user)
+  const roleCode = user?.roleCode ?? ''
+  const roleName = user?.roleName
   const { data: saved, isLoading, error, refetch } = useDashboardLayout()
   const saveMut = useSaveDashboardLayout()
 
@@ -79,6 +83,7 @@ export default function DashboardPage() {
     })
   ))
   const [libOpen, setLibOpen] = useState(false)
+  const [librarySearch, setLibrarySearch] = useState('')
   const dragId = useRef<string | null>(null)
   const [dragging, setDragging] = useState<string | null>(null)
   const [dragOverId, setDragOverId] = useState<string | null>(null)
@@ -124,6 +129,12 @@ export default function DashboardPage() {
   // 组件库可添加：隐藏 + 有权限
   const addable = layout.widgets.filter(w => inWidgetLibrary(w.id) && !w.visible && allowed[w.id])
 
+  const search = librarySearch.trim().toLowerCase()
+  const matches = addable.filter(({ id }) => {
+    const { title, description } = WIDGET_MAP[id]
+    return !search || (title + ' ' + description).toLowerCase().includes(search)
+  })
+
   // ── 编辑操作 ──────────────────────────────────────────────────────────────
   function startEdit(layout = merged) {
     setEditBaseline(merged)
@@ -135,6 +146,7 @@ export default function DashboardPage() {
     setDraft(null)
     setEditBaseline(null)
     setLibOpen(false)
+    setLibrarySearch('')
     setMoveAnnouncement('')
   }
   function editPreview() {
@@ -144,6 +156,7 @@ export default function DashboardPage() {
   function resetDefault() {
     setDraft(recommended)
     setLibOpen(false)
+    setLibrarySearch('')
     toast.success('已载入岗位推荐，保存后生效')
   }
   async function save() {
@@ -194,11 +207,11 @@ export default function DashboardPage() {
 
   // ── 渲染 ──────────────────────────────────────────────────────────────────
   return (
-    <div className="space-y-4">
+    <div className="dashboard-page space-y-4">
       <PageHeader title="仪表盘"
         description={previewing ? '查看当前权限下的全部卡片。'
           : editing ? '可调整卡片顺序和宽度，或载入岗位推荐。保存后生效。'
-          : saved ? '自定义布局' : '按当前岗位和权限推荐'}
+          : <span>{roleName && <>{roleName} · </>}{saved ? '自定义布局' : '岗位推荐'}</span>}
         status={previewing ? <EditModeBadge label="布局预览" /> : editing ? <EditModeBadge /> : undefined}
         actions={<div className="flex flex-wrap items-center gap-2">
           {previewing ? (
@@ -208,19 +221,19 @@ export default function DashboardPage() {
             </>
           ) : !editing ? (
             <>
-              <Button variant="outline" disabled={isLoading} onClick={() => setLayoutMode('preview')}>预览全部卡片</Button>
-              <Button variant="outline" disabled={isLoading} onClick={() => startEdit()}>编辑仪表盘</Button>
+              <Button variant="ghost" disabled={isLoading} onClick={() => setLayoutMode('preview')}><PanelsTopLeft aria-hidden />预览全部卡片</Button>
+              <Button disabled={isLoading} onClick={() => startEdit()}><SlidersHorizontal aria-hidden />编辑仪表盘</Button>
             </>
           ) : (
             <>
-              <Button variant="outline" onClick={() => setLibOpen(v => !v)}>
-                组件库
+              <Button variant="outline" aria-expanded={libOpen} onClick={() => { setLibOpen(v => !v); setLibrarySearch('') }}>
+                <LayoutGrid aria-hidden />组件库
                 {addable.length > 0 && <span className="ml-1 rounded-[6px] bg-accent px-1.5 text-xs text-accent-foreground tabular-nums">{addable.length}</span>}
               </Button>
               <Button variant="outline" title="按当前岗位和权限载入推荐布局" onClick={resetDefault}>
                 载入推荐
               </Button>
-              <Button variant="outline" onClick={cancelEdit}>
+              <Button variant="ghost" onClick={cancelEdit}>
                 取消
               </Button>
               <Button onClick={() => void save()} disabled={!hasChanges || saveMut.isPending}>
@@ -234,30 +247,37 @@ export default function DashboardPage() {
 
       {/* 组件库（编辑态内联展开，非模态） */}
       {editing && libOpen && (
-        <div className="card-base p-4">
-          <div className="mb-3 flex items-center gap-2">
-            <Sparkles className="h-4 w-4 text-primary" />
-            <h2 className="text-section-title">组件库</h2>
-            <span className="text-xs text-muted-foreground">点击添加到仪表盘</span>
+        <div className="card-base dashboard-library">
+          <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-3">
+              <h2 className="text-base font-semibold">组件库</h2>
+              <span className="text-xs text-muted-foreground">点击添加到仪表盘</span>
+            </div>
+            {addable.length > 0 && <label className="relative w-full sm:w-64">
+              <Search className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" aria-hidden />
+              <Input type="search" aria-label="搜索小组件" placeholder="搜索名称或用途" className="h-9 pl-9"
+                value={librarySearch} onChange={event => setLibrarySearch(event.target.value)} />
+            </label>}
           </div>
           {addable.length === 0 ? (
             <p className="py-6 text-center text-sm text-muted-foreground">已添加全部可用小组件</p>
           ) : (
-            <div className="space-y-4">
+            <div className="dashboard-library-results space-y-4">
+              {!matches.length && <p role="status" className="py-6 text-center text-sm text-muted-foreground">没有匹配的小组件</p>}
               {CATEGORY_ORDER.map(cat => {
-                const items = addable.filter(w => WIDGET_MAP[w.id].category === cat)
+                const items = matches.filter(w => WIDGET_MAP[w.id].category === cat)
                 if (!items.length) return null
                 return (
                   <div key={cat}>
                     <p className="mb-2 text-xs font-medium text-muted-foreground">{CATEGORY_LABEL[cat as WidgetCategory]}</p>
-                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                    <div className="grid grid-cols-[repeat(auto-fill,minmax(min(100%,280px),1fr))] gap-x-4 gap-y-1">
                       {items.map(w => {
                         const def = WIDGET_MAP[w.id]
                         const Icon = def.icon
                         return (
                           <button key={w.id} type="button" onClick={() => add(w.id)}
-                            className="flex items-center gap-3 rounded-lg border border-border px-3 py-2 text-left transition-colors hover:border-primary/40 hover:bg-primary/[0.03]">
-                            <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-muted text-muted-foreground">
+                            className="dashboard-row-action flex min-w-0 items-center gap-3 px-2 py-2 text-left">
+                            <span className="dashboard-widget-icon flex size-8 shrink-0 items-center justify-center rounded-lg bg-muted text-primary">
                               <Icon className="h-4 w-4" />
                             </span>
                             <div className="min-w-0 flex-1">
@@ -296,7 +316,7 @@ export default function DashboardPage() {
           {layoutMode === 'view' && <Button size="sm" variant="outline" onClick={() => startEdit()}>编辑仪表盘</Button>}
         </div>
       ) : editing ? (
-        <div ref={editorGrid} className="grid grid-cols-1 items-start gap-4 sm:grid-cols-2 lg:grid-cols-4">
+        <div ref={editorGrid} className="dashboard-grid grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
           {visible.map((w, index) => {
             const def = WIDGET_MAP[w.id]
             const Body = def.Component
@@ -305,11 +325,12 @@ export default function DashboardPage() {
               <div
                 key={w.id}
                 data-widget-id={w.id}
+                data-widget-width={w.w}
                 data-widget-sizing={def.category === 'list' ? 'content' : undefined}
                 style={{ height: widgetHeight(w.id, true) }}
                 className={cn(
                   SPAN[w.w] ?? SPAN[2],
-                  'desktop-widget-editor relative flex min-w-0 flex-col rounded-lg transition-shadow',
+                  'desktop-widget-editor card-base relative flex min-w-0 flex-col transition-shadow',
                   dragging === w.id && 'opacity-40',
                   isDropTarget && 'ring-2 ring-primary ring-offset-2',
                 )}
@@ -319,8 +340,7 @@ export default function DashboardPage() {
                 onDragOver={e => e.preventDefault()}
                 onDragEnd={() => { dragId.current = null; setDragging(null); setDragOverId(null) }}
               >
-                <div className="pointer-events-none absolute inset-0 z-10 rounded-lg border-2 border-dashed border-primary/40" />
-                <div className="desktop-widget-controls relative z-20 flex shrink-0 items-center gap-0.5 px-2 py-1">
+                <div className="desktop-widget-controls flex shrink-0 flex-wrap items-center gap-0.5 px-2 py-1">
                   <span title="拖拽排序" className="mr-auto flex h-7 w-7 cursor-grab items-center justify-center rounded text-muted-foreground active:cursor-grabbing">
                     <GripVertical aria-hidden="true" className="h-3.5 w-3.5" />
                   </span>
@@ -347,7 +367,7 @@ export default function DashboardPage() {
           })}
         </div>
       ) : (
-        <div className="grid grid-cols-1 items-start gap-4 sm:grid-cols-2 lg:grid-cols-4">
+        <div className="dashboard-grid grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
           {visible.map(widget => <ReadOnlyWidget key={widget.id} widget={widget} className={SPAN[widget.w] ?? SPAN[2]} />)}
         </div>
       )}

@@ -93,6 +93,34 @@ test('已有旧卡仍可调整，组件库只提供合并版，取消不会覆�
   expect(state.save).not.toHaveBeenCalled()
 })
 
+test('编辑时按名称和用途筛选可添加的小组件，不改动布局，退出后重置搜索', async () => {
+  state.saved = { widgets: [] }
+  state.permissions = new Set([PERMISSIONS.DASHBOARD_VIEW, PERMISSIONS.PURCHASE_ORDER_VIEW])
+  await drawDashboard()
+  const user = userEvent.setup()
+  const showLibrary = async () => {
+    await click('编辑仪表盘')
+    await act(async () => getByRole(host, 'button', { name: /组件库/ }).click())
+    return getByRole(host, 'searchbox', { name: '搜索小组件' }) as HTMLInputElement
+  }
+  const search = await showLibrary()
+  await act(async () => user.type(search, '预计日期'))
+  expect(host.textContent).toContain('到货看板')
+  expect(host.textContent).not.toContain('待办便签')
+  await act(async () => user.clear(search))
+  await act(async () => user.type(search, '到货看板'))
+  expect(host.textContent).toContain('到货看板')
+  await act(async () => user.clear(search))
+  await act(async () => user.type(search, '月度销售趋势'))
+  expect(host.textContent).not.toContain('月度销售趋势')
+  expect(host.textContent).toContain('没有匹配的小组件')
+  expect(isDirty()).toBe(false)
+  await click('取消')
+  expect((await showLibrary()).value).toBe('')
+  expect(host.textContent).toContain('待办便签')
+  expect(state.save).not.toHaveBeenCalled()
+})
+
 test('系统版本从末尾拖到开头，保存及重新挂载后均保持第一张', async () => {
   state.saved = { widgets: ['kpi-pending-sale', 'board-workbench', 'system-version'].map(id => ({ id, visible: true, w: 2 })) }
   await act(async () => root.render(<MemoryRouter initialEntries={['/dashboard']}><DashboardPage /></MemoryRouter>))

@@ -88,6 +88,22 @@ test('出库汇总失败仍显示收货数据，重试只补出库，撤销收�
   expect(host.textContent).not.toContain('查看批次')
 })
 
+test('出库任务量按最多的环节缩放，全部为零时保留数字并清空色条', async () => {
+  grant('warehouse.task.view')
+  await draw(<BoardWarehouse />)
+  const widths = () => [...host.querySelectorAll<HTMLElement>('.dashboard-outbound [aria-hidden] > div')]
+    .map(bar => Number.parseFloat(bar.style.width))
+  expect(widths()).toEqual([100, 2 / 11 * 100, 3 / 11 * 100, 1 / 11 * 100, 4 / 11 * 100])
+  await act(async () => {
+    client.setQueryData(['warehouse-tasks', 'dashboard-progress'], {
+      picking: 0, sorting: 0, checking: 0, packing: 0, shipping: 0, urgent: 0,
+    })
+    await vi.advanceTimersByTimeAsync(10)
+  })
+  expect(host.textContent).toContain('拣货中0')
+  expect(widths()).toEqual([0, 0, 0, 0, 0])
+})
+
 test('盘点最多取五单，提醒去重且只显示可访问的站内业务路径', async () => {
   grant('stockcheck.view')
   await draw(<><BoardChecks /><BoardAlerts /></>)

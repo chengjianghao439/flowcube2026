@@ -115,7 +115,7 @@ export function BoardSalesActions() {
             type="button"
             key={row.label}
             onClick={() => open(row.path, row.label)}
-            className="dashboard-row-action flex w-full items-center gap-3 border-b border-border px-2 py-2.5 text-left disabled:opacity-60"
+            className="dashboard-task dashboard-row-action flex w-full items-center gap-3 border-b border-border px-2 py-2.5 text-left disabled:opacity-60"
             disabled={isLoading}
           >
             <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-muted text-muted-foreground">
@@ -153,15 +153,15 @@ function RiskRow({ label, hint, count, unit, icon: Icon, error, onClick }: {
 }) {
   return (
     <button type="button" onClick={onClick} className="dashboard-row-action flex w-full items-center gap-3 border-b border-border px-2 py-2.5 text-left">
-      <span className={cn('flex h-9 w-9 shrink-0 items-center justify-center rounded-lg', count && count > 0 ? 'bg-warning/10 text-foreground' : 'bg-muted text-muted-foreground')}>
+      <span className={cn('flex h-9 w-9 shrink-0 items-center justify-center rounded-lg', count && count > 0 ? 'bg-warning/10 text-warning-ink' : 'bg-muted text-muted-foreground')}>
         <Icon className="h-4 w-4" aria-hidden />
       </span>
       <span className="min-w-0 flex-1">
         <span className="block text-sm font-medium">{error ? `${label}加载失败` : label}</span>
         <span className="mt-1 block text-xs leading-5 text-muted-foreground">{hint}</span>
       </span>
-      <span className="shrink-0 text-right">
-        <strong className="block text-xl font-semibold leading-6 tabular-nums">{error ? '—' : count?.toLocaleString('zh-CN') ?? '—'}</strong>
+      <span className="flex shrink-0 items-baseline gap-1">
+        <strong className="text-xl font-semibold leading-6 tabular-nums">{error ? '—' : count?.toLocaleString('zh-CN') ?? '—'}</strong>
         <span className="text-xs text-muted-foreground">{unit}</span>
       </span>
       <ChevronRight className="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden />
@@ -203,7 +203,7 @@ export function BoardBusinessRisk() {
       {can(PERMISSIONS.PAYMENT_VIEW) && <ReceivableRisk />}
       {can(PERMISSIONS.SALE_CREDIT_VIEW) && <CreditRisk onOpen={()=>setRisk('credit')}/>}
       {can(PERMISSIONS.DASHBOARD_VIEW) && <StockRisk onOpen={()=>setRisk('stock')}/>}
-      <div className="flex flex-wrap gap-2 px-2 pt-2 empty:hidden">
+      <div className="flex flex-wrap gap-2 px-2 pt-4 empty:hidden">
         {canReplenish && <Button size="sm" variant="outline" onClick={() => open('/procurement', '采购计划与补货')}>补货建议</Button>}
         {can(PERMISSIONS.SALE_ORDER_CREATE) && (
           <Button size="sm" onClick={() => open('/sale/new', '新建销售单')}>
@@ -261,7 +261,7 @@ export function ReceivableDueDistribution() {
       ) : (
         <>
           <p className="text-xs text-muted-foreground">未清应收 · {data?.receivable.totalCount} 笔</p>
-          <strong className="text-xl tabular-nums">{money(data?.receivable.total)}</strong>
+          <strong className="dashboard-amount">{money(data?.receivable.total)}</strong>
           <div
             className="my-4 flex h-2 overflow-hidden rounded bg-muted"
             aria-hidden
