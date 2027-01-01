@@ -23,7 +23,7 @@
     "express": "^4.22.3",
     "express-rate-limit": "^8.7.6",
     "fast-csv": "5.0.5",
-    "helmet": "^8.0.0",
+    "helmet": "^9.0.0",
     "jsbarcode": "3.12.3",
     "jsonwebtoken": "^9.0.2",
     "jszip": "3.10.1",
